@@ -17,6 +17,68 @@ pub(crate) struct ProjectionRows {
 }
 
 impl ProjectionRows {
+    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` direct Q8_0 prefill
+    /// GEMM path can serve `sets` using `scratch` in place of BF16 `prepare`.
+    #[cfg(target_os = "linux")]
+    pub fn can_use_i8_q8_0(
+        self,
+        ctx: &MetalContext,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+    ) -> bool {
+        if self.len <= self.gemv_limit
+            || self.len < 32
+            || !ctx.matrix16_int8()
+            || sets.is_empty()
+            || x.dtype() != crate::tensor::DType::F32
+        {
+            return false;
+        }
+        if std::env::var("LILY_PROJECTION_I8")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        {
+            return false;
+        }
+        let w0 = sets[0].0;
+        let k = w0.cols;
+        if w0.ty != crate::gguf::GgmlType::Q8_0 || !k.is_multiple_of(32) {
+            return false;
+        }
+        if !sets.iter().all(|&(w, y)| {
+            w.ty == crate::gguf::GgmlType::Q8_0
+                && w.cols == k
+                && w.row_bytes == w0.row_bytes
+                && y.dtype() == crate::tensor::DType::F32
+        }) {
+            return false;
+        }
+        super::embeddinggemma2::i8_scratch_bytes(self.len, k, false)
+            .is_some_and(|need| scratch.byte_len() >= need)
+    }
+
+    /// Runs `prepare` + `project`, taking the M5 `SINT8 x SINT8 -> SINT32`
+    /// direct Q8_0 GEMM path (quantizing F32 `x` directly into `scratch`,
+    /// skipping BF16 conversion) whenever `can_use_i8_q8_0` holds.
+    pub fn project_with_scratch(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        scratch: &Tensor,
+        x: &Tensor,
+        sets: &[(&QWeight, &Tensor)],
+        mode: GemvMode,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.can_use_i8_q8_0(ctx, sets, x, scratch) {
+            return super::embeddinggemma2::dispatch_i8_q8_0_sets_f32(
+                ctx, pass, x, scratch, sets, self.len,
+            );
+        }
+        let bf16 = self.prepare(ctx, pass, x, sets[0].0.cols, scratch)?;
+        self.project(ctx, pass, sets, x, bf16, mode)
+    }
+
     /// Prepare an input once for all projection groups reading it. On
     /// devices without matrix units the prompt kernels consume F32 directly.
     pub fn prepare<'a>(

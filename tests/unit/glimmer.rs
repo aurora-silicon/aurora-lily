@@ -1182,3 +1182,79 @@ fn glimmer_dflash2_batched_assistant_matches_serial() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn projection_i8_q8_0_matches_bf16_gemm() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::kernels::glm53::{GemvMode, QWeight};
+        use crate::kernels::projection::ProjectionRows;
+        let ctx = MetalContext::new()?;
+        if !ctx.matrix16_int8() {
+            return Ok(());
+        }
+        // Non-multiple-of-64 M and N, plus 4 sibling sets to cover chunks(3) (3 + 1).
+        let m = 37usize;
+        let k = 256usize;
+        let ns = [70usize, 128, 64, 96];
+        let x_cpu = data(m * k, 7);
+        let x_t = Tensor::from_f32(&ctx, &x_cpu, &[m * k])?;
+        let mut weights = Vec::new();
+        for (idx, &n) in ns.iter().enumerate() {
+            let w_f32 = data(n * k, 19 + idx * 31);
+            let mut q8_bytes = Vec::with_capacity(n * (k / 32) * 34);
+            for blk in w_f32.chunks_exact(32) {
+                let amax = blk.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                let d = amax / 127.0;
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                q8_bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                for &v in blk {
+                    let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    q8_bytes.push(q as u8);
+                }
+            }
+            weights.push(QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n)?);
+        }
+        let ys_i8: Vec<Tensor> =
+            ns.iter().map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32)).collect::<Result<_>>()?;
+        let ys_bf16: Vec<Tensor> =
+            ns.iter().map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32)).collect::<Result<_>>()?;
+        let scratch = Tensor::uninit(&ctx, &[m * k], DType::BF16)?;
+
+        let sets_i8: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&ys_i8).collect();
+        let sets_bf16: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&ys_bf16).collect();
+        let policy = ProjectionRows { len: m, gemv_limit: 16 };
+        assert!(policy.can_use_i8_q8_0(&ctx, &sets_i8, &x_t, &scratch));
+
+        let p = ctx.begin()?;
+        policy.project_with_scratch(&ctx, &p, &scratch, &x_t, &sets_i8, GemvMode::Standard)?;
+        p.commit_wait()?;
+
+        let p = ctx.begin()?;
+        let bf16 = policy.prepare(&ctx, &p, &x_t, k, &scratch)?;
+        policy.project(&ctx, &p, &sets_bf16, &x_t, bf16, GemvMode::Standard)?;
+        p.commit_wait()?;
+
+        for (idx, (a_t, b_t)) in ys_i8.iter().zip(&ys_bf16).enumerate() {
+            let a = a_t.to_f32()?;
+            let b = b_t.to_f32()?;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for (&x, &y) in a.iter().zip(&b) {
+                assert!(x.is_finite(), "set {idx}: non-finite output");
+                max_abs = max_abs.max((x - y).abs());
+                dot += x as f64 * y as f64;
+                na += x as f64 * x as f64;
+                nb += y as f64 * y as f64;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            assert!(
+                cos > 0.9999 && max_abs < 0.25,
+                "set {idx}: cos={cos:.6}, max_abs={max_abs:.4}"
+            );
+        }
+    }
+    Ok(())
+}

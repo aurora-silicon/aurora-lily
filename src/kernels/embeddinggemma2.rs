@@ -1215,6 +1215,86 @@ fn dispatch_i8_sets_shader(
     )
 }
 
+/// Quantizes an F32 activation matrix `x [m, k]` directly into `scratch` once
+/// (`eg2_quant_f32_to_i8_g32_b_m32`) and dispatches one or more `Q8_0`
+/// projections in chunks of up to 3 (`eg2_i8_q8_0_sets_m64`), writing F32
+/// outputs. Requires `ctx.matrix16_int8()` and `scratch.byte_len() >=
+/// i8_scratch_bytes(m, k, false)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn dispatch_i8_q8_0_sets_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    scratch: &Tensor,
+    sets: &[(&glm53::QWeight, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "i8 q8_0 sets empty");
+    let w0 = sets[0].0;
+    let k = w0.cols;
+    ensure!(x_f32.dtype() == DType::F32 && x_f32.numel() >= m * k, "i8 q8_0 F32 input");
+    let (aq_b, am_b, _) = i8_scratch_bindings(scratch, m, k, false)
+        .ok_or_else(|| anyhow::anyhow!("i8 scratch too small for {m}x{k}"))?;
+    crate::kernels::ensure_disjoint(x_f32, scratch, "eg2 quant_f32_i8 x/scratch")?;
+    let q_pipe =
+        ctx.pipeline("eg2_quant_f32_to_i8_g32_b_m32", SOURCE_GEMM, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &q_pipe,
+        &[x_f32.binding(), aq_b, am_b],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 32, m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+
+    let gemm_pipe =
+        ctx.pipeline("eg2_i8_q8_0_sets_m64", SOURCE_GEMM, MslVersion::V4_0)?;
+    for chunk in sets.chunks(3) {
+        let y0b = chunk[0].1.binding();
+        let mut w_binds = [w0.t.binding(); 3];
+        let mut y_binds = [y0b; 3];
+        let mut groups_x = 0usize;
+        let mut ns = [0usize; 3];
+        for (s, &(w, y)) in chunk.iter().enumerate() {
+            ensure!(
+                w.ty == GgmlType::Q8_0 && w.cols == k && w.row_bytes == w0.row_bytes,
+                "i8 q8_0 weight mismatch"
+            );
+            check_f32(&[y], "i8 q8_0 out")?;
+            ensure!(y.numel() >= m * w.rows);
+            crate::kernels::ensure_disjoint(scratch, y, "i8 q8_0 scratch/y")?;
+            crate::kernels::ensure_disjoint(&w.t, y, "i8 q8_0 w/y")?;
+            w_binds[s] = w.t.binding();
+            y_binds[s] = y.binding();
+            ns[s] = w.rows;
+            groups_x += w.rows.div_ceil(64);
+        }
+        let params = [
+            &u32_bytes(k)[..],
+            &u32_bytes(m),
+            &u32_bytes(w0.row_bytes),
+            &u32_bytes(ns[0]),
+            &u32_bytes(ns[1]),
+            &u32_bytes(ns[2]),
+        ];
+        pass.dispatch_at(
+            &gemm_pipe,
+            &[
+                aq_b, am_b, w_binds[0], w_binds[1], w_binds[2], y_binds[0], y_binds[1],
+                y_binds[2],
+            ],
+            &params,
+            Grid::Threadgroups {
+                groups: (groups_x, m.div_ceil(64), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_sets_shader(
     ctx: &MetalContext,

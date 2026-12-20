@@ -87,8 +87,7 @@ pub(super) fn project(
     mode: GemvMode,
 ) -> Result<()> {
     let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
-    let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
-    policy.project(ctx, p, sets, x, bf16, mode)?;
+    policy.project_with_scratch(ctx, p, xb, x, sets, mode)?;
     p.memory_barrier()
 }
 
