@@ -2831,3 +2831,206 @@ fn moe_gate_up_iq2_xxs_xh_multirow_timing() {
         );
     }
 }
+
+/// Bitwise parity test for `gemma4_moe_down_iq4_nl_xh_r{2,4}` vs baseline
+/// `R = 1` across `m = 1, 4, 8`, `F = 128, 704`, `H = 24, 37, 38, 39, 96, 3840`
+/// (including odd, non-multiple-of-16, and non-multiple-of-32 tails covering
+/// both `R = 2` and `R = 4` clamping with sentinel values past `m * H`), and
+/// `used = 4, 8`.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_down_iq4_nl_xh_multirow_matches_r1_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x64_0008_0001);
+    let experts = 16usize;
+    let sentinel_f32 = f32::from_bits(0x7fc0_1234);
+    for &(ff, hidden) in &[
+        (128usize, 24usize),
+        (128, 37),
+        (128, 38),
+        (704, 24),
+        (704, 38),
+        (704, 39),
+        (704, 96),
+        (704, 3840),
+    ] {
+        let raw = random_blocks(&mut rng, GgmlType::Iq4Nl, experts * hidden * ff);
+        let down =
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Iq4Nl, ff, experts * hidden)
+                .unwrap();
+        for &used in &[4usize, 8] {
+            for &m in &[1usize, 4, 8] {
+                let sel: Vec<u32> = (0..m * used)
+                    .map(|idx| ((idx / used * 5 + (idx % used) * 3) % experts) as u32)
+                    .collect();
+                let ts = u32s(&ctx, &sel);
+                let rw = f32s(&mut rng, m * used, 0.01, 0.5);
+                let tw = tensor(&ctx, &rw);
+                let mid_h_vals: Vec<f16> = f32s(&mut rng, m * used * ff, -1.0, 1.0)
+                    .into_iter()
+                    .map(f16::from_f32)
+                    .collect();
+                let mid_h = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&mid_h_vals),
+                    &[m * used * ff],
+                    DType::F16,
+                )
+                .unwrap();
+                let out_elems = m * hidden;
+                let buf_elems = out_elems + 64;
+                let init_out = vec![sentinel_f32; buf_elems];
+                let run_r = |r: usize| {
+                    let out = Tensor::from_bytes(
+                        &ctx,
+                        bytemuck::cast_slice(&init_out),
+                        &[buf_elems],
+                        DType::F32,
+                    )
+                    .unwrap();
+                    run(&ctx, |p| {
+                        moe_down_iq4_nl_xh_with_r(
+                            &ctx, p, &down, hidden, &mid_h, &ts, &tw, &out, m, used, r,
+                        )
+                        .unwrap();
+                    });
+                    out.raw_bytes().to_vec()
+                };
+                let ref_out = run_r(1);
+                let exp_tail: &[u8] = bytemuck::cast_slice(&init_out[out_elems..]);
+                assert_eq!(
+                    &ref_out[out_elems * 4..],
+                    exp_tail,
+                    "r1 out tail touched F={ff} H={hidden} used={used} m={m}"
+                );
+                let ref_f32: &[f32] = bytemuck::cast_slice(&ref_out);
+                for &r in &[2usize, 4] {
+                    let got_out = run_r(r);
+                    let got_f32: &[f32] = bytemuck::cast_slice(&got_out);
+                    assert_eq!(
+                        &got_out[out_elems * 4..],
+                        exp_tail,
+                        "r={r} out tail touched F={ff} H={hidden} used={used} m={m}"
+                    );
+                    for i in 0..out_elems {
+                        assert_eq!(
+                            got_f32[i].to_bits(),
+                            ref_f32[i].to_bits(),
+                            "out[{i}] mismatch r={r} vs r=1 for F={ff} H={hidden} used={used} m={m}: got={} ({:#010x}) ref={} ({:#010x})",
+                            got_f32[i],
+                            got_f32[i].to_bits(),
+                            ref_f32[i],
+                            ref_f32[i].to_bits(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Interleaved ABBA timing probe for `gemma4_moe_down_iq4_nl_xh` at
+/// `R = 1, 2, 4` on Gemma-4's routed-expert shape (`F=704, H=3840, used=8,
+/// E=128`, weight-copy count sized from a >= 256 MiB budget so even `m = 1`
+/// streams from DRAM, `m = 1, 4, 8, 16`). Reports `us/layer`, speedup vs
+/// `r1`, and effective `GB/s` (based on unique expert bytes read per dispatch).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn moe_down_iq4_nl_xh_multirow_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x64_0008_0002);
+    let repeat: usize = std::env::var("LILY_GEMMA4_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let (experts, ff, hidden, used) = (128usize, 704usize, 3840usize, 8usize);
+    let row_bytes =
+        (ff / GgmlType::Iq4Nl.block_values()) * GgmlType::Iq4Nl.block_bytes();
+    let layer_bytes = experts * hidden * row_bytes;
+    let min_budget = 256usize * 1024 * 1024;
+    let copies = min_budget.div_ceil(layer_bytes);
+    let layers: Vec<QWeight> = (0..copies)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Iq4Nl, experts * hidden * ff);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Iq4Nl, ff, experts * hidden)
+                .unwrap()
+        })
+        .collect();
+    let rs = [1usize, 2, 4];
+    let order = [0usize, 1, 2, 2, 1, 0];
+    let rounds = 4usize;
+
+    for &m in &[1usize, 4, 8, 16] {
+        // Rotate disjoint expert sets across repetitions so small `m` streams
+        // across all `copies * layer_bytes` (>= 256 MiB) rather than SLC.
+        let num_sels = experts.div_ceil(m * used);
+        let sels: Vec<Tensor> = (0..num_sels)
+            .map(|k| {
+                let sel: Vec<u32> = (0..m * used)
+                    .map(|idx| ((k * m * used + idx) % experts) as u32)
+                    .collect();
+                u32s(&ctx, &sel)
+            })
+            .collect();
+        let unique_experts = (m * used).min(experts);
+        let bytes_per_dispatch = (unique_experts * hidden * row_bytes) as f64;
+        let tw = tensor(&ctx, &f32s(&mut rng, m * used, 0.01, 0.5));
+        let mid_h_vals: Vec<f16> = f32s(&mut rng, m * used * ff, -1.0, 1.0)
+            .into_iter()
+            .map(f16::from_f32)
+            .collect();
+        let mid_h = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&mid_h_vals),
+            &[m * used * ff],
+            DType::F16,
+        )
+        .unwrap();
+        let out = zeros(&ctx, m * hidden);
+        // Warm up all three pipelines before timing.
+        for &r in &rs {
+            run(&ctx, |p| {
+                moe_down_iq4_nl_xh_with_r(
+                    &ctx, p, &layers[0], hidden, &mid_h, &sels[0], &tw, &out, m, used,
+                    r,
+                )
+                .unwrap();
+            });
+        }
+        let iter_repeat = repeat.max(copies * num_sels);
+        let mut best = [f64::MAX; 3];
+        for _ in 0..rounds {
+            for &idx in &order {
+                let r = rs[idx];
+                let pass = ctx.begin().unwrap();
+                for rep in 0..iter_repeat {
+                    let down = &layers[rep % layers.len()];
+                    let ts = &sels[(rep / layers.len()) % sels.len()];
+                    moe_down_iq4_nl_xh_with_r(
+                        &ctx, &pass, down, hidden, &mid_h, ts, &tw, &out, m, used, r,
+                    )
+                    .unwrap();
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                best[idx] = best[idx].min(t.elapsed().as_secs_f64());
+            }
+        }
+        let us: [f64; 3] = std::array::from_fn(|i| best[i] / iter_repeat as f64 * 1e6);
+        let gbs: [f64; 3] = std::array::from_fn(|i| {
+            bytes_per_dispatch / (best[i] / iter_repeat as f64) / 1e9
+        });
+        println!(
+            "g4_down_iq4_xh m={m:2} (copies={copies}, uniq={unique_experts:3}) | r1={:7.1} us ({:5.1} GB/s) | r2={:7.1} us ({:4.2}x, {:5.1} GB/s) | r4={:7.1} us ({:4.2}x, {:5.1} GB/s)",
+            us[0],
+            gbs[0],
+            us[1],
+            us[0] / us[1],
+            gbs[1],
+            us[2],
+            us[0] / us[2],
+            gbs[2],
+        );
+    }
+}

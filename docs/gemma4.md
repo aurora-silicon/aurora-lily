@@ -75,7 +75,10 @@ Run with `hk_host_memory_read_only=true hk_host_memory_import_read_only=true`:
 the weights are mapped read-only from the page cache. On Linux Vulkan without
 G16 kernels (`!ctx.g16()`), `LILY_GEMMA4_MOE_GU_IQ2_R` selects the output rows
 per subgroup (`1`, `2`, or `4`; default `2`) for the bit-exact IQ2_XXS routed
-expert gate/up kernel.
+expert gate/up kernel, and `LILY_GEMMA4_MOE_DOWN_IQ4_R` selects the output rows
+per subgroup (`1`, `2`, or `4`; auto default on matrix-unit GPUs: `1` at `m=1`,
+`2` for `m=2..=7`, `4` for `m>=8`; `1` elsewhere) for the bit-exact IQ4_NL
+routed expert down kernel.
 
 - `--memory-limit-gb` (GiB): when omitted on 16–32 GB machines, lily derives
   an automatic memory limit from physical RAM, live `MemAvailable`, Vulkan
