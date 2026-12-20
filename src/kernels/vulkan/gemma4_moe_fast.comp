@@ -1,0 +1,175 @@
+#version 460
+// Multi-row-per-subgroup (R = 2 and R = 4) Vulkan compute kernels for Gemma 4
+// IQ2_XXS routed-expert gate/up over paired f16 activations
+// (src/kernels/gemma4.rs dispatches them on Linux when !ctx.g16()):
+//   - KERNEL_gemma4_moe_gate_up_iq2_xxs_xh_r2 (2 rows/subgroup, 16 rows/WG)
+//   - KERNEL_gemma4_moe_gate_up_iq2_xxs_xh_r4 (4 rows/subgroup, 32 rows/WG)
+//
+// Each kernel matches the exact ABI, floating-point arithmetic, reduction
+// order, tail handling, tanh-GELU activation, F32 mid store, and paired F16
+// mid_h store of gemma4_moe_gate_up_iq2_xxs_xh in gemma4.comp so both mid and
+// mid_h are bit-identical to R = 1. No cooperative-matrix extension is used,
+// so these run on M5 Max, M4, and M1.
+//
+// LILY_PRECISE_ISOLATED keeps glslang from leaking NoContraction across
+// unrelated helpers, while every dot/accumulation/activation op below is
+// explicitly marked `precise` to match baseline gemma4.comp's NoContraction
+// behavior under LILY_PRECISE_LEGACY.
+#define LILY_PRECISE_ISOLATED
+#define GLM53_NO_IQ2_XXS_DOT
+#include "common.glsl"
+#include "glm53_quant.glsl"
+#include "gemma4_half.glsl"
+
+// ---------------------------------------------------------------------------
+// IQ2_XXS routed expert gate/up over paired f16 activations, R output rows
+// per subgroup.
+// ABI matches gemma4_moe_gate_up_iq2_xxs_xh:
+//   Buffers: 0 gate_up experts, 1 xh f16 [m][K] (paired),
+//            2 sel u32 [m][used], 3 mid f32 [m * used][F],
+//            4 mid_h f16 [m * used][F] (paired).
+//   Params:  5 K, 6 F, 7 row_bytes, 8 used.
+//   Grid:    (ceil(F / (8 * R)), m * used, 1), threadgroup (256, 1, 1).
+//
+// Loads each 16-byte xh[l] slice and unpacks a0..a3 (vec2) once per (t, l),
+// reusing them across all 2 * R weight rows (gate and up). Loading xh[l] per
+// l instead of holding all xh[4] saves 12 GPRs on R = 4.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_gemma4_moe_gate_up_iq2_xxs_xh_r2)
+#define G4_MOE_GU_IQ2_R 2u
+#elif defined(KERNEL_gemma4_moe_gate_up_iq2_xxs_xh_r4)
+#define G4_MOE_GU_IQ2_R 4u
+#endif
+
+#ifdef G4_MOE_GU_IQ2_R
+// 66-byte IQ2_XXS blocks are 2-byte aligned; read each task's 8-byte
+// (aux0, aux1) pair as a u16vec4 (align 2) rather than four scalar U16 loads.
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G4U16x4 { u16vec4 v[]; };
+
+// Matches gemma4_tanh in gemma4.comp:61-65 without overflow of (e^2x - 1)/(e^2x + 1).
+// Intentionally omits `precise` because baseline gemma4.comp leaves
+// gemma4_tanh undecorated (NoContraction stops at the function boundary), so
+// matching both decoration and expression shape preserves bit-exactness even if
+// the compiler fuses inside tanh/gelu.
+float g4_moe_fast_tanh(float x) {
+    const float t = exp(-2.0 * abs(x));
+    const float r = (1.0 - t) / (1.0 + t);
+    return x < 0.0 ? -r : r;
+}
+
+// Matches gemma4_gelu in gemma4.comp:68-71 (gelu_pytorch_tanh, ggml_gelu_f32).
+// Intentionally omits `precise` to match baseline gemma4.comp's NoContraction
+// set exactly; the final `g4_moe_fast_gelu(ag) * au` multiply stays `precise`.
+float g4_moe_fast_gelu(float x) {
+    const float c = 0.79788456080286535587989211986876;
+    return 0.5 * x * (1.0 + g4_moe_fast_tanh(c * x * (1.0 + 0.044715 * x * x)));
+}
+
+// Matches one l-slice of g4_dot_iq2_xxs_xh in gemma4.comp:752-763.
+float g4_iq2_xxs_xh_subdot(
+    uint aux0,
+    uint aux1,
+    uint l,
+    vec2 a0,
+    vec2 a1,
+    vec2 a2,
+    vec2 a3
+) {
+    const uint gi = (aux0 >> (8u * l)) & 0xffu;
+    const uint si = (aux1 >> (7u * l)) & 127u;
+    const uvec4 g = glm53_iq2xxs_grid_h[gi] ^ glm53_iq2xxs_signs_h[si];
+    const vec2 p0 = unpackHalf2x16(g.x), p1 = unpackHalf2x16(g.y);
+    const vec2 p2 = unpackHalf2x16(g.z), p3 = unpackHalf2x16(g.w);
+    precise float e = ((p0.x * a0.x + p0.y * a0.y) + (p1.x * a1.x + p1.y * a1.y))
+                    + ((p2.x * a2.x + p2.y * a2.y) + (p3.x * a3.x + p3.y * a3.y));
+    return e;
+}
+
+void main() {
+    const uint K = arg_u32(5);
+    const uint F = arg_u32(6);
+    const uint row_bytes = arg_u32(7);
+    const uint used = arg_u32(8);
+    const uint slot = gl_WorkGroupID.y;
+    const uint i = slot / used;
+    const uint r0 = gl_WorkGroupID.x * (8u * G4_MOE_GU_IQ2_R) + gl_SubgroupID * G4_MOE_GU_IQ2_R;
+    if (r0 >= F) return;
+    const uint e = U32(arg(2)).v[slot];
+    uint64_t gate[G4_MOE_GU_IQ2_R];
+    uint64_t up[G4_MOE_GU_IQ2_R];
+    const uint64_t up_stride = uint64_t(F) * row_bytes;
+    [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+        // Clamp tail rows to F - 1 so out-of-range lanes never read past the
+        // end of the weight buffer; final stores guard r0 + m_r < F.
+        const uint rr = min(r0 + m_r, F - 1u);
+        const uint64_t g_addr = arg(0) + (uint64_t(e) * 2u * F + rr) * row_bytes;
+        gate[m_r] = g_addr;
+        up[m_r] = g_addr + up_stride;
+    }
+    U32x4 X = U32x4(arg(1) + 2u * uint64_t(i) * K);
+    const uint tasks = K / GLM53_TASK;
+    precise float ag[G4_MOE_GU_IQ2_R];
+    precise float au[G4_MOE_GU_IQ2_R];
+    [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+        ag[m_r] = 0.0;
+        au[m_r] = 0.0;
+    }
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
+        const uint bw = (t >> 3u) * 33u;
+        const uint qw = bw + 1u + 4u * (t & 7u);
+        uint aux0_g[G4_MOE_GU_IQ2_R], aux1_g[G4_MOE_GU_IQ2_R];
+        uint aux0_u[G4_MOE_GU_IQ2_R], aux1_u[G4_MOE_GU_IQ2_R];
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+            const u16vec4 gw = G4U16x4(gate[m_r] + 2u * qw).v[0];
+            aux0_g[m_r] = uint(gw.x) | (uint(gw.y) << 16u);
+            aux1_g[m_r] = uint(gw.z) | (uint(gw.w) << 16u);
+            const u16vec4 uw = G4U16x4(up[m_r] + 2u * qw).v[0];
+            aux0_u[m_r] = uint(uw.x) | (uint(uw.y) << 16u);
+            aux1_u[m_r] = uint(uw.z) | (uint(uw.w) << 16u);
+        }
+        precise float sg[G4_MOE_GU_IQ2_R];
+        precise float su[G4_MOE_GU_IQ2_R];
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+            sg[m_r] = 0.0;
+            su[m_r] = 0.0;
+        }
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uvec4 xhl = X.v[4u * t + l];
+            const vec2 a0 = unpackHalf2x16(xhl.x), a1 = unpackHalf2x16(xhl.y);
+            const vec2 a2 = unpackHalf2x16(xhl.z), a3 = unpackHalf2x16(xhl.w);
+            [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+                sg[m_r] += g4_iq2_xxs_xh_subdot(aux0_g[m_r], aux1_g[m_r], l, a0, a1, a2, a3);
+                su[m_r] += g4_iq2_xxs_xh_subdot(aux0_u[m_r], aux1_u[m_r], l, a0, a1, a2, a3);
+            }
+        }
+        // Load block scale d after the l loop to save 2 * R GPRs; it shares
+        // the 66-byte IQ2_XXS block cache line with aux0/aux1.
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+            const float dg = glm53_h2f(uint(U16(gate[m_r]).v[bw]));
+            precise float kg = 0.125 * dg * float(2u * (aux1_g[m_r] >> 28u) + 1u);
+            precise float vg = kg * sg[m_r];
+            ag[m_r] += vg;
+            const float du = glm53_h2f(uint(U16(up[m_r]).v[bw]));
+            precise float ku = 0.125 * du * float(2u * (aux1_u[m_r] >> 28u) + 1u);
+            precise float vu = ku * su[m_r];
+            au[m_r] += vu;
+        }
+    }
+    [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+        ag[m_r] = subgroupAdd(ag[m_r]);
+        au[m_r] = subgroupAdd(au[m_r]);
+    }
+    if (gl_SubgroupInvocationID == 0u) {
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_GU_IQ2_R; m_r++) {
+            const uint r = r0 + m_r;
+            if (r < F) {
+                precise float v = g4_moe_fast_gelu(ag[m_r]) * au[m_r];
+                F32(arg(3)).v[slot * F + r] = v;
+                const uint j = r & 31u;
+                U16(arg(4)).v[slot * F + (r - j) + 2u * (j & 15u) + (j >> 4u)] =
+                    uint16_t(g4_half(v));
+            }
+        }
+    }
+}
+#endif

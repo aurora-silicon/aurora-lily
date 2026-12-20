@@ -2655,3 +2655,179 @@ fn grouped_gemma_attention(timing: bool, lengths: [usize; 4]) -> Result<()> {
     }
     Ok(())
 }
+
+/// Multi-row `gemma4_moe_gate_up_iq2_xxs_xh_r{2,4}` (gemma4_moe_fast.comp)
+/// must be bit-identical to baseline `r1` on both F32 `mid` and paired F16
+/// `mid_h` (plus unwritten sentinel tails) across `m = 1, 4, 8`, `K = 512,
+/// 2816`, and `F = 32, 96, 704` (`F % 32 == 0` is required by the paired F16
+/// layout of `mid_h`).
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_gate_up_iq2_xxs_xh_multirow_matches_r1_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x64_0002_0004);
+    let experts = 10usize;
+    let used = 8usize;
+    let sentinel_f32 = 0x7fc1_2345u32;
+    let sentinel_f16 = 0x7e21u16;
+    for &k in &[512usize, 2816] {
+        for &ff in &[32usize, 96, 704] {
+            let gu_raw =
+                random_blocks(&mut rng, GgmlType::Iq2Xxs, experts * 2 * ff * k);
+            let gu = QWeight::from_bytes(
+                &ctx,
+                &gu_raw,
+                GgmlType::Iq2Xxs,
+                k,
+                experts * 2 * ff,
+            )
+            .unwrap();
+            for &m in &[1usize, 4, 8] {
+                let xv: Vec<f32> = f32s(&mut rng, m * k, -1.5, 1.5);
+                let tx = tensor(&ctx, &xv);
+                let xh = Tensor::zeros(&ctx, &[m * k], DType::F16).unwrap();
+                run(&ctx, |p| {
+                    crate::kernels::deepseek4::x_f16_iq2(&ctx, p, &tx, &xh, m, k)
+                        .unwrap();
+                });
+                let sel: Vec<u32> = (0..m * used)
+                    .map(|idx| match idx {
+                        0 => (experts - 1) as u32,
+                        1 if m * used > 1 => (experts - 1) as u32,
+                        _ => rng.gen_range(0..experts as u32),
+                    })
+                    .collect();
+                let ts = u32s(&ctx, &sel);
+                let out_elems = m * used * ff;
+                let tail_elems = 64usize;
+                let buf_elems = out_elems + tail_elems;
+                let init_mid = vec![sentinel_f32; buf_elems];
+                let init_mid_h = vec![sentinel_f16; buf_elems];
+                let run_r = |r: usize| {
+                    let mid = Tensor::from_bytes(
+                        &ctx,
+                        bytemuck::cast_slice(&init_mid),
+                        &[buf_elems],
+                        DType::F32,
+                    )
+                    .unwrap();
+                    let mid_h = Tensor::from_bytes(
+                        &ctx,
+                        bytemuck::cast_slice(&init_mid_h),
+                        &[buf_elems],
+                        DType::F16,
+                    )
+                    .unwrap();
+                    run(&ctx, |p| {
+                        moe_gate_up_iq2_xxs_xh_with_r(
+                            &ctx, p, &gu, ff, &xh, &ts, &mid, &mid_h, m, used, r,
+                        )
+                        .unwrap();
+                    });
+                    (mid.raw_bytes().to_vec(), mid_h.raw_bytes().to_vec())
+                };
+                let (ref_mid, ref_mid_h) = run_r(1);
+                let exp_tail_mid: &[u8] = bytemuck::cast_slice(&init_mid[out_elems..]);
+                let exp_tail_mid_h: &[u8] =
+                    bytemuck::cast_slice(&init_mid_h[out_elems..]);
+                assert_eq!(
+                    &ref_mid[out_elems * 4..],
+                    exp_tail_mid,
+                    "r1 mid tail touched K={k} F={ff} m={m}"
+                );
+                assert_eq!(
+                    &ref_mid_h[out_elems * 2..],
+                    exp_tail_mid_h,
+                    "r1 mid_h tail touched K={k} F={ff} m={m}"
+                );
+                for &r in &[2usize, 4] {
+                    let (got_mid, got_mid_h) = run_r(r);
+                    assert!(
+                        got_mid == ref_mid,
+                        "mid mismatch r={r} vs r=1 for K={k} F={ff} m={m}"
+                    );
+                    assert!(
+                        got_mid_h == ref_mid_h,
+                        "mid_h mismatch r={r} vs r=1 for K={k} F={ff} m={m}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Interleaved ABBA timing probe for `gemma4_moe_gate_up_iq2_xxs_xh` at
+/// `R = 1, 2, 4` on Gemma-4's routed-expert shape (`K=2816, F=704, used=8,
+/// E=16`, 4 weight copies so weights stream from DRAM, `m = 1, 4, 8`).
+/// Reports `us/layer` and speedup vs `r1`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn moe_gate_up_iq2_xxs_xh_multirow_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x64_0007_0001);
+    let repeat: usize = std::env::var("LILY_GEMMA4_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let (experts, k, ff, used) = (16usize, 2816usize, 704usize, 8usize);
+    let layers: Vec<QWeight> = (0..4)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Iq2Xxs, experts * 2 * ff * k);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Iq2Xxs, k, experts * 2 * ff)
+                .unwrap()
+        })
+        .collect();
+    let rs = [1usize, 2, 4];
+    let order = [0usize, 1, 2, 2, 1, 0];
+    let rounds = 4usize;
+
+    for &m in &[1usize, 4, 8] {
+        let sel: Vec<u32> = (0..m * used)
+            .map(|idx| ((idx / used * 5 + (idx % used) * 2) % experts) as u32)
+            .collect();
+        let ts = u32s(&ctx, &sel);
+        let tx = tensor(&ctx, &f32s(&mut rng, m * k, -1.0, 1.0));
+        let xh = Tensor::zeros(&ctx, &[m * k], DType::F16).unwrap();
+        let mid = zeros(&ctx, m * used * ff);
+        let mid_h = Tensor::zeros(&ctx, &[m * used * ff], DType::F16).unwrap();
+        run(&ctx, |p| {
+            crate::kernels::deepseek4::x_f16_iq2(&ctx, p, &tx, &xh, m, k).unwrap();
+        });
+        // Warm up all three pipelines before timing.
+        for &r in &rs {
+            run(&ctx, |p| {
+                moe_gate_up_iq2_xxs_xh_with_r(
+                    &ctx, p, &layers[0], ff, &xh, &ts, &mid, &mid_h, m, used, r,
+                )
+                .unwrap();
+            });
+        }
+        let mut best = [f64::MAX; 3];
+        for _ in 0..rounds {
+            for &idx in &order {
+                let r = rs[idx];
+                let pass = ctx.begin().unwrap();
+                for rep in 0..repeat {
+                    let gu = &layers[rep % layers.len()];
+                    moe_gate_up_iq2_xxs_xh_with_r(
+                        &ctx, &pass, gu, ff, &xh, &ts, &mid, &mid_h, m, used, r,
+                    )
+                    .unwrap();
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                best[idx] = best[idx].min(t.elapsed().as_secs_f64());
+            }
+        }
+        let us: [f64; 3] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+        println!(
+            "g4_gu_iq2_xh m={m} | r1={:7.1} us/layer | r2={:7.1} us/layer ({:4.2}x) | r4={:7.1} us/layer ({:4.2}x)",
+            us[0],
+            us[1],
+            us[0] / us[1],
+            us[2],
+            us[0] / us[2],
+        );
+    }
+}
