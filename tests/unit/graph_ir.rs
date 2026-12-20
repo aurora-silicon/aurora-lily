@@ -925,19 +925,6 @@ fn assert_logits_close(label: &str, gpu: &[f32], cpu: &[f32]) {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    struct EnvGuard;
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: serialized by ENV_LOCK within this test process.
-            unsafe { std::env::remove_var("LILY_USE_GRAPH_IR") };
-        }
-    }
-    let _env_guard = EnvGuard;
-    // SAFETY: serialized by ENV_LOCK within this test process.
-    unsafe { std::env::remove_var("LILY_USE_GRAPH_IR") };
-
     let mut spec = example_llama_spec();
     spec.dims.eos_token_ids = vec![2, 9];
     spec.dims.max_position_embeddings = 128;
@@ -950,46 +937,64 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
         serde_json::to_vec(&json!({ "model_type": "custom_unseen_mlx" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(crate::serve::needs_auto_wire(unknown_dir.path()));
+    assert!(crate::serve::needs_auto_wire_with(unknown_dir.path(), false));
     fs::write(unknown_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
-    assert!(!crate::serve::needs_auto_wire(unknown_dir.path()));
+    assert!(!crate::serve::needs_auto_wire_with(unknown_dir.path(), false));
     assert_eq!(
-        crate::serve::checkpoint_model_type(unknown_dir.path()).expect("type"),
+        crate::serve::checkpoint_model_type_with(unknown_dir.path(), false)
+            .expect("type"),
         crate::graph_ir::ARCH
     );
 
-    // 2. Native model_type with lily-graph.json -> preserves native unless overridden.
+    // 2. Directory-native model_type (qwen4_exp) preserves native unless overridden.
     let native_dir = TempDir::new("detect-native");
     fs::write(
         native_dir.path().join("config.json"),
-        serde_json::to_vec(&json!({ "model_type": "gemma4" })).expect("cfg"),
+        serde_json::to_vec(&json!({ "model_type": "qwen4_exp" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(!crate::serve::needs_auto_wire(native_dir.path()));
+    assert!(!crate::serve::needs_auto_wire_with(native_dir.path(), false));
+    assert!(crate::serve::needs_auto_wire_with(native_dir.path(), true));
     fs::write(native_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
     assert_eq!(
-        crate::serve::checkpoint_model_type(native_dir.path()).expect("native"),
-        "gemma4"
+        crate::serve::checkpoint_model_type_with(native_dir.path(), false)
+            .expect("native"),
+        "qwen4_exp"
     );
 
-    // 3. LILY_USE_GRAPH_IR=1 overrides native model_type when lily-graph.json exists.
-    // SAFETY: serialized by ENV_LOCK within this test process.
-    unsafe { std::env::set_var("LILY_USE_GRAPH_IR", "1") };
+    // 3. LILY_USE_GRAPH_IR=1 (force_graph = true) overrides native when lily-graph.json exists.
     assert_eq!(
-        crate::serve::checkpoint_model_type(native_dir.path()).expect("override"),
+        crate::serve::checkpoint_model_type_with(native_dir.path(), true)
+            .expect("override"),
         crate::graph_ir::ARCH
     );
-    // SAFETY: serialized by ENV_LOCK within this test process.
-    unsafe { std::env::remove_var("LILY_USE_GRAPH_IR") };
 
-    // 4. Directory with lily-graph.json and no config.json -> graph_ir.
+    // 4. Directory with a GGUF-only model_type (e.g. gemma4) still routes to graph_ir
+    //    because the native gemma4 backend does not load safetensors directories yet.
+    let gguf_only_dir = TempDir::new("detect-gguf-only");
+    fs::write(
+        gguf_only_dir.path().join("config.json"),
+        serde_json::to_vec(&json!({ "model_type": "gemma4" })).expect("cfg"),
+    )
+    .expect("write config");
+    assert!(crate::serve::needs_auto_wire_with(gguf_only_dir.path(), false));
+    fs::write(gguf_only_dir.path().join("lily-graph.json"), &spec_json)
+        .expect("write graph");
+    assert!(!crate::serve::needs_auto_wire_with(gguf_only_dir.path(), false));
+    assert_eq!(
+        crate::serve::checkpoint_model_type_with(gguf_only_dir.path(), false)
+            .expect("gemma4 dir"),
+        crate::graph_ir::ARCH
+    );
+
+    // 5. Directory with lily-graph.json and no config.json -> graph_ir.
     let bare_dir = TempDir::new("detect-bare");
     fs::write(bare_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
     assert_eq!(
-        crate::serve::checkpoint_model_type(bare_dir.path()).expect("bare"),
+        crate::serve::checkpoint_model_type_with(bare_dir.path(), false).expect("bare"),
         crate::graph_ir::ARCH
     );
 }
@@ -1037,8 +1042,9 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
     );
 
     let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
-    let model = GraphModel::load(&ctx, dir.path(), &LoadOptions::default())
-        .expect("GraphModel::load");
+    let model =
+        GraphModel::load_locked(&ctx, dir.path(), &LoadOptions::default(), || Ok(()))
+            .expect("GraphModel::load_locked");
     assert_eq!(model.vocab_size(), 128);
     assert_eq!(model.eos_token_ids(), vec![2, 15]);
     assert_eq!(model.max_position_embeddings(), 128);

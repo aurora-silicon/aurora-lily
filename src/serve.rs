@@ -1841,11 +1841,34 @@ fn warm_up<M: LanguageModel>(
 
 // --- startup -----------------------------------------------------------------
 
-/// Whether `model_type` is already served by a native hand-tuned or embedding
-/// backend rather than the declarative [`crate::graph_ir::GraphModel`] fallback.
-fn has_native_backend(model_type: &str) -> bool {
+/// Whether `model_type` at `model_dir` is already served by a native
+/// hand-tuned or embedding backend rather than the declarative
+/// [`crate::graph_ir::GraphModel`] fallback.
+///
+/// For safetensors directories, only backends that actually implement directory
+/// loading return `true`; GGUF-only backends (such as `gemma4`, `glm53`,
+/// `qwen35moe`, `deepseek4`, or `muse-glimmer`) return `false` so directory
+/// checkpoints with those `model_type` values can still be wired and served via
+/// `lily-graph.json`.
+fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
     if model_type == crate::graph_ir::ARCH {
         return false;
+    }
+    if model_dir.is_dir() {
+        if EmbeddingBackend::identify(model_type) == Some(EmbeddingBackend::Mistral) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if model_type == crate::mistral5::ARCH {
+            return crate::mistral5::candidate(model_dir);
+        }
+        return matches!(
+            model_type,
+            "qwen4_exp"
+                | "qwen4_moe"
+                | crate::inkling2::config::ARCH_LOOP
+                | crate::inkling2::config::ARCH_PLAIN
+        );
     }
     if EmbeddingBackend::identify(model_type).is_some() {
         return true;
@@ -1853,16 +1876,31 @@ fn has_native_backend(model_type: &str) -> bool {
     crate::dispatch_generation_model!(model_type, |_M| true, |_other| false)
 }
 
+fn use_graph_ir_env() -> bool {
+    std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1")
+}
+
+/// Pure helper backing [`needs_auto_wire`] so tests can exercise both
+/// `force_graph = false` and `force_graph = true` without mutating process env.
+pub(crate) fn needs_auto_wire_with(model_dir: &Path, force_graph: bool) -> bool {
+    if !model_dir.is_dir()
+        || model_dir.join("lily-graph.json").symlink_metadata().is_ok()
+    {
+        return false;
+    }
+    if force_graph {
+        return true;
+    }
+    !matches!(
+        checkpoint_model_type_with(model_dir, false),
+        Ok(arch) if has_native_backend(model_dir, &arch)
+    )
+}
+
 /// Whether `model_dir` is a directory without `lily-graph.json` that is not
 /// already handled by a native hand-tuned or embedding backend.
 pub fn needs_auto_wire(model_dir: &Path) -> bool {
-    if !model_dir.is_dir() || model_dir.join("lily-graph.json").is_file() {
-        return false;
-    }
-    if std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1") {
-        return true;
-    }
-    !matches!(checkpoint_model_type(model_dir), Ok(arch) if has_native_backend(&arch))
+    needs_auto_wire_with(model_dir, use_graph_ir_env())
 }
 
 fn read_graph_dims(model_dir: &Path) -> Option<crate::graph_ir::ModelDims> {
@@ -1871,19 +1909,21 @@ fn read_graph_dims(model_dir: &Path) -> Option<crate::graph_ir::ModelDims> {
     Some(spec.dims)
 }
 
-/// The `model_type` a checkpoint's `config.json` declares, or `"graph_ir"` when
-/// `lily-graph.json` is present and either no native backend matches or
-/// `LILY_USE_GRAPH_IR=1` is set.
-pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
+/// Pure helper backing [`checkpoint_model_type`] so unit tests can exercise
+/// `LILY_USE_GRAPH_IR=1` without mutating process environment variables.
+pub(crate) fn checkpoint_model_type_with(
+    model_dir: &Path,
+    force_graph: bool,
+) -> Result<String> {
     let has_graph = model_dir.is_dir() && model_dir.join("lily-graph.json").is_file();
-    if has_graph && std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1") {
+    if has_graph && force_graph {
         return Ok(crate::graph_ir::ARCH.to_string());
     }
     if has_graph {
         match read_config(model_dir).ok().and_then(|c| {
             c.get("model_type").and_then(Value::as_str).map(str::to_string)
         }) {
-            Some(native) if has_native_backend(&native) => return Ok(native),
+            Some(native) if has_native_backend(model_dir, &native) => return Ok(native),
             _ => return Ok(crate::graph_ir::ARCH.to_string()),
         }
     }
@@ -1891,6 +1931,13 @@ pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
     config.get("model_type").and_then(|v| v.as_str()).map(str::to_string).with_context(
         || format!("{} has no model_type", model_dir.join("config.json").display()),
     )
+}
+
+/// The `model_type` a checkpoint's `config.json` declares, or `"graph_ir"` when
+/// `lily-graph.json` is present and either no native backend matches or
+/// `LILY_USE_GRAPH_IR=1` is set.
+pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
+    checkpoint_model_type_with(model_dir, use_graph_ir_env())
 }
 
 fn read_config(model_dir: &Path) -> Result<Value> {
@@ -1949,7 +1996,8 @@ fn gguf_config(path: &Path) -> Result<Value> {
 }
 
 /// `eos_token_id` from `config.json` (top level or `text_config`), int or list,
-/// falling back to `lily-graph.json`'s `dims.eos_token_ids` when absent/empty.
+/// falling back to `lily-graph.json`'s `dims.eos_token_ids` only when the
+/// `graph_ir` backend is selected.
 fn checkpoint_eos_ids(model_dir: &Path) -> Result<Vec<u32>> {
     let config = read_config(model_dir)?;
     let value = config
@@ -1965,12 +2013,18 @@ fn checkpoint_eos_ids(model_dir: &Path) -> Result<Vec<u32>> {
     if !ids.is_empty() {
         return Ok(ids);
     }
-    Ok(read_graph_dims(model_dir).map(|d| d.eos_token_ids).unwrap_or_default())
+    if checkpoint_model_type(model_dir).ok().as_deref() == Some(crate::graph_ir::ARCH)
+        && let Some(dims) = read_graph_dims(model_dir)
+    {
+        return Ok(dims.eos_token_ids);
+    }
+    Ok(Vec::new())
 }
 
-/// `max_position_embeddings` from `config.json` (top level or `text_config`),
-/// falling back to `lily-graph.json`'s `dims.max_position_embeddings`; zero
-/// when neither declares one.
+/// `max_position_embeddings` from `config.json` (top level or `text_config`).
+/// When `graph_ir` is selected, falls back to (and is capped by)
+/// `lily-graph.json`'s `dims.max_position_embeddings` so the server limit agrees
+/// with `GraphModel::max_position_embeddings()`.
 fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
     let config = read_config(model_dir)?;
     let declared = config
@@ -1982,10 +2036,17 @@ fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
         })
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize;
-    if declared > 0 {
-        return Ok(declared);
+    if checkpoint_model_type(model_dir).ok().as_deref() == Some(crate::graph_ir::ARCH)
+        && let Some(dims) = read_graph_dims(model_dir)
+        && dims.max_position_embeddings > 0
+    {
+        return Ok(if declared > 0 {
+            declared.min(dims.max_position_embeddings)
+        } else {
+            dims.max_position_embeddings
+        });
     }
-    Ok(read_graph_dims(model_dir).map_or(0, |d| d.max_position_embeddings))
+    Ok(declared)
 }
 
 /// The per-request context the server enforces: the flag, capped by the

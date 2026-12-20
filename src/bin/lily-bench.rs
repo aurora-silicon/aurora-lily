@@ -152,10 +152,18 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     auto_wire_model: Option<String>,
     /// Maximum synthesis + validation repair rounds for `--auto-wire`.
-    #[arg(long, default_value_t = 5)]
+    #[arg(long, default_value_t = 5, value_parser = parse_positive_usize)]
     auto_wire_max_rounds: usize,
     #[arg(long)]
     json_out: PathBuf,
+}
+
+fn parse_positive_usize(text: &str) -> Result<usize, String> {
+    let n: usize = text.parse().map_err(|e| format!("{e}"))?;
+    if n == 0 {
+        return Err("must be at least 1".to_owned());
+    }
+    Ok(n)
 }
 
 /// [`Cli::tokens_out`]: `prompt` then `drawn` (the prefill's draw first).
@@ -259,29 +267,37 @@ fn run() -> Result<()> {
         None => 0,
     };
     let _activity = lily::activity::Activity::begin("lily-bench");
-    if let Some(ref url) = cli.auto_wire
-        && lily::serve::needs_auto_wire(&cli.model)
-    {
-        let api_key = std::env::var("LILY_WIRE_API_KEY").ok();
-        let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(url.clone())
-            .with_model(cli.auto_wire_model.clone())
-            .with_api_key(api_key);
-        let opts = lily::graph_ir::WireOptions {
-            max_rounds: cli.auto_wire_max_rounds,
-            out_path: None,
-        };
-        let outcome =
-            lily::graph_ir::auto_wire_with_options(&cli.model, &mut synth, opts)?;
-        eprintln!(
-            "auto-wired {} in {} round(s): {} tensors consumed, {} skipped, {} fused group(s) ({} dispatches saved/layer) -> {}",
-            outcome.optimized_spec.name,
-            outcome.rounds_used,
-            outcome.validated.consumed_tensors,
-            outcome.validated.skipped_tensors,
-            outcome.optimization.fused_groups,
-            outcome.optimization.dispatches_saved_per_layer,
-            outcome.output_path.display()
-        );
+    if let Some(ref url) = cli.auto_wire {
+        if lily::serve::needs_auto_wire(&cli.model) {
+            let api_key = std::env::var("LILY_WIRE_API_KEY").ok();
+            let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(url.clone())
+                .with_model(cli.auto_wire_model.clone())
+                .with_api_key(api_key);
+            let opts = lily::graph_ir::WireOptions {
+                max_rounds: cli.auto_wire_max_rounds,
+                out_path: None,
+            };
+            let outcome =
+                lily::graph_ir::auto_wire_with_options(&cli.model, &mut synth, opts)
+                    .with_context(|| {
+                        format!("--auto-wire failed for {}", cli.model.display())
+                    })?;
+            eprintln!(
+                "auto-wired {} in {} round(s): {} tensors consumed, {} skipped, {} fused group(s) ({} dispatches saved/layer) -> {}",
+                outcome.optimized_spec.name,
+                outcome.rounds_used,
+                outcome.validated.consumed_tensors,
+                outcome.validated.skipped_tensors,
+                outcome.optimization.fused_groups,
+                outcome.optimization.dispatches_saved_per_layer,
+                outcome.output_path.display()
+            );
+        } else {
+            eprintln!(
+                "--auto-wire skipped for {} (already has lily-graph.json or uses a native backend)",
+                cli.model.display()
+            );
+        }
     }
     let params = if cli.sample {
         SamplingParams {

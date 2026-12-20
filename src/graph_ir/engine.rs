@@ -343,11 +343,18 @@ impl Scheduling for GraphModel {
     }
 }
 
-impl LanguageModel for GraphModel {
-    const MODEL_ID: &'static str = ARCH;
-
-    fn load(ctx: &MetalContext, dir: &Path, _options: &LoadOptions) -> Result<Self> {
-        crate::instance::acquire()?;
+impl GraphModel {
+    /// Loads a `lily-graph.json` checkpoint using a caller-supplied instance
+    /// lock hook. Production callers use [`LanguageModel::load`] (which takes
+    /// the machine-wide [`crate::instance::acquire`] lock); unit tests pass a
+    /// no-op hook so they can run alongside a live server.
+    pub(crate) fn load_locked(
+        ctx: &MetalContext,
+        dir: &Path,
+        _options: &LoadOptions,
+        acquire: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
+        acquire()?;
         let graph_path = dir.join("lily-graph.json");
         let bytes = std::fs::read(&graph_path)
             .with_context(|| format!("reading {}", graph_path.display()))?;
@@ -365,6 +372,14 @@ impl LanguageModel for GraphModel {
             validated.spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
         let graph = LoadedGraph::load(ctx, ckpt, &validated.spec)?;
         Ok(Self { graph, max_seq })
+    }
+}
+
+impl LanguageModel for GraphModel {
+    const MODEL_ID: &'static str = ARCH;
+
+    fn load(ctx: &MetalContext, dir: &Path, options: &LoadOptions) -> Result<Self> {
+        Self::load_locked(ctx, dir, options, crate::instance::acquire)
     }
 
     fn max_position_embeddings(&self) -> usize {

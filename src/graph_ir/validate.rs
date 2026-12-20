@@ -568,9 +568,13 @@ pub fn validate_spec(
 
 fn validate_dims(spec: &ModelGraphSpec, errors: &mut Vec<ValidationError>) {
     let d = &spec.dims;
-    if d.vocab_size == 0 || d.hidden_size == 0 || d.head_dim == 0 {
+    if d.vocab_size == 0
+        || d.hidden_size == 0
+        || d.head_dim == 0
+        || d.max_position_embeddings == 0
+    {
         errors.push(ValidationError::InvalidDims {
-            message: "vocab_size, hidden_size, and head_dim must be > 0".into(),
+            message: "vocab_size, hidden_size, head_dim, and max_position_embeddings must be > 0".into(),
         });
     }
     if d.num_attention_heads == 0
