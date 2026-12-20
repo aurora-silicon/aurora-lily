@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::gguf::Gguf;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
@@ -35,6 +36,43 @@ pub fn optimize_spec(spec: &ModelGraphSpec, ckpt: &Checkpoint) -> ModelGraphSpec
 pub fn optimize_spec_with_report(
     spec: &ModelGraphSpec,
     ckpt: &Checkpoint,
+) -> (ModelGraphSpec, OptimizationReport) {
+    optimize_inner(spec, |wa, wb, layers, in_features| {
+        all_layers_storage_compatible(ckpt, layers, wa, wb, in_features)
+    })
+}
+
+/// Runs the linear-fusion pass against a GGUF checkpoint, fusing consecutive
+/// bias-free [`GraphOp::Linear`] projections whose GGUF tensor types match
+/// across every layer using the template.
+pub fn optimize_spec_gguf(
+    spec: &ModelGraphSpec,
+    gguf: &Gguf,
+) -> (ModelGraphSpec, OptimizationReport) {
+    optimize_inner(spec, |wa, wb, layers, _in_features| {
+        if layers.is_empty() {
+            return false;
+        }
+        layers.iter().all(|&layer| {
+            let a_name = format!(
+                "{}.weight",
+                strip_weight_suffix(&expand_layer_template(wa, layer))
+            );
+            let b_name = format!(
+                "{}.weight",
+                strip_weight_suffix(&expand_layer_template(wb, layer))
+            );
+            match (gguf.tensor(&a_name), gguf.tensor(&b_name)) {
+                (Some(ta), Some(tb)) => ta.ty == tb.ty,
+                _ => false,
+            }
+        })
+    })
+}
+
+fn optimize_inner(
+    spec: &ModelGraphSpec,
+    compat: impl Fn(&str, &str, &[usize], usize) -> bool,
 ) -> (ModelGraphSpec, OptimizationReport) {
     let mut out = spec.clone();
     let mut report = OptimizationReport::default();
@@ -76,9 +114,12 @@ pub fn optimize_spec_with_report(
                         break;
                     }
                     // Verify storage compatibility across EVERY layer executing this template.
-                    if !all_layers_storage_compatible(
-                        ckpt, layers, &ops[i], &ops[end], in_f,
-                    ) {
+                    let (Some((_, _, _, _, wa)), Some((_, _, _, _, wb))) =
+                        (as_fusable_linear(&ops[i]), as_fusable_linear(&ops[end]))
+                    else {
+                        break;
+                    };
+                    if !compat(wa, wb, layers, in_f) {
                         break;
                     }
                     end += 1;
@@ -153,15 +194,10 @@ fn as_fusable_linear(op: &GraphOp) -> Option<(&str, usize, &str, usize, &str)> {
 fn all_layers_storage_compatible(
     ckpt: &Checkpoint,
     layers: &[usize],
-    a: &GraphOp,
-    b: &GraphOp,
+    wa: &str,
+    wb: &str,
     in_features: usize,
 ) -> bool {
-    let (Some((_, _, _, _, wa)), Some((_, _, _, _, wb))) =
-        (as_fusable_linear(a), as_fusable_linear(b))
-    else {
-        return false;
-    };
     if layers.is_empty() {
         return false;
     }
