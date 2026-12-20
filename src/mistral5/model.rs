@@ -28,6 +28,13 @@ use spec::{DraftHead, MAX_DRAFTS, MtpScratch, Verified};
 use std::{io::Read as IoRead, path::Path};
 
 const GDP_WORDS: usize = 24 * 64 * 128 + 3 * (3072 + 9216 + 4608);
+// Split-K MQA for short passes: at most four rows, eight position
+// splits, and 258 partial floats (peak, denominator, 256 values) per
+// (row, head, split). Only used when the longest key count in the run
+// reaches MQA_SPLIT_MIN_LEN.
+const MQA_SPLITS: usize = 8;
+const MQA_SPLIT_MIN_LEN: usize = 256;
+const MQA_PARTIAL_WORDS: usize = 4 * 16 * MQA_SPLITS * 258;
 const RECURRENT: usize = 32 * GDP_WORDS;
 const EXPERT_WIDTH: usize = 10 * 4096;
 const KV_WIDTHS: [usize; 3] = [256, 256, 128];
@@ -104,6 +111,22 @@ fn nano_mx_fast() -> bool {
         Some(other) => {
             eprintln!(
                 "LILY_NANO_MX_FAST={other}: unknown value (expected 0 or 1), using default 1"
+            );
+            true
+        }
+    })
+}
+
+/// Toggle split-K sparse attention (`LILY_NANO_MQA_SPLIT`: `0` or `1`;
+/// default `1`). The single-workgroup `nano_mqa` stays the fallback.
+fn nano_mqa_split() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| match std::env::var("LILY_NANO_MQA_SPLIT").ok().as_deref() {
+        None | Some("") | Some("1") => true,
+        Some("0") => false,
+        Some(other) => {
+            eprintln!(
+                "LILY_NANO_MQA_SPLIT={other}: unknown value (expected 0 or 1), using default 1"
             );
             true
         }
@@ -312,6 +335,7 @@ pub struct Scratch {
     expert: Tensor,
     groups: Tensor,
     split: Option<Tensor>,
+    mqa_partial: Tensor,
     routed: Tensor,
 }
 impl ScratchApi for Scratch {
@@ -951,6 +975,7 @@ impl LanguageModel for Nano {
             // At most one descriptor per slot for either tile width.
             groups: u(rows * 10 * 20 + 4)?,
             split,
+            mqa_partial: f32s(ctx, MQA_PARTIAL_WORDS)?,
             routed: f(3072)?,
         })
     }
@@ -1425,21 +1450,53 @@ impl Graph<'_> {
                 self.pass.memory_barrier()?;
             }
         }
+        // Short passes get only 16 attention workgroups from the
+        // single-head-per-workgroup kernel. Split the position range
+        // when the run is long enough for the combine to pay for
+        // itself; prefill already has one workgroup per row. Partials
+        // are indexed by run offset, so every run's splits can land
+        // before one barrier, then every combine can follow it.
+        let split = nano_mqa_split() && self.rows <= 4;
+        let mut split_dispatched = false;
         for run in layout.runs() {
             let (kv, pos) = cache.get(run.state);
-            self.dispatch(
-                "nano_mqa",
-                &[
-                    &*run.packed(&s.q, 4096)?,
-                    &kv[0],
-                    &kv[1],
-                    &*run.packed(&s.selected, 2048)?,
-                    &*run.packed(&s.mixed, 4096)?,
-                ],
-                &[pos + 1],
-                (16, 1, run.len),
-                256,
-            )?;
+            let q = run.packed(&s.q, 4096)?;
+            let selected = run.packed(&s.selected, 2048)?;
+            let mixed = run.packed(&s.mixed, 4096)?;
+            if split && pos + run.len >= MQA_SPLIT_MIN_LEN {
+                self.dispatch(
+                    "nano_mqa_split",
+                    &[&*q, &kv[0], &kv[1], &*selected, &s.mqa_partial],
+                    &[pos + 1, run.offset, MQA_SPLITS],
+                    (16, MQA_SPLITS, run.len),
+                    256,
+                )?;
+                split_dispatched = true;
+            } else {
+                self.dispatch(
+                    "nano_mqa",
+                    &[&*q, &kv[0], &kv[1], &*selected, &*mixed],
+                    &[pos + 1],
+                    (16, 1, run.len),
+                    256,
+                )?;
+            }
+        }
+        if split_dispatched {
+            self.pass.memory_barrier()?;
+            for run in layout.runs() {
+                let (_, pos) = cache.get(run.state);
+                if split && pos + run.len >= MQA_SPLIT_MIN_LEN {
+                    let mixed = run.packed(&s.mixed, 4096)?;
+                    self.dispatch(
+                        "nano_mqa_combine",
+                        &[&s.mqa_partial, &*mixed],
+                        &[MQA_SPLITS, run.offset],
+                        (16, 1, run.len),
+                        256,
+                    )?;
+                }
+            }
         }
         if !indexed && let Some(r) = route {
             self.pass.memory_barrier()?;

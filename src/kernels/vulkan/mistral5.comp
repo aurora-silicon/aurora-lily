@@ -764,6 +764,115 @@ void main() {
 }
 #endif
 
+// Split-K MQA for short passes. One workgroup per head (16) leaves most
+// of the GPU idle while a single decode token scans up to 2,048 keys
+// and values per sparse layer. Splitting the position range across
+// several workgroups per head restores parallelism; each partial is
+// kept in its own peak/denominator frame and nano_mqa_combine rescales
+// the partials into the global frame. The score and value sums keep
+// the original order within each chunk, so the result matches the
+// single-workgroup kernel to the usual f32 softmax tolerance, not
+// bit-for-bit. Only dispatched for at most four rows and at least 256
+// positions, where the extra combine dispatch pays for itself.
+// Partials are 258 floats per (row, head, split): peak, denominator,
+// then one weighted value per thread. Params: arg 5 is the first
+// token's key count, arg 6 the run offset, arg 7 the split count.
+#ifdef KERNEL_nano_mqa_split
+shared float probs[256], partial[8];
+uint mqa_pos(uint i, uint n) { return n > 2048u ? U32(arg(3)).v[TOKEN * 2048u + i] : i; }
+void main() {
+    uint h = gl_WorkGroupID.x, split = gl_WorkGroupID.y, splits = arg_u32_ro(7);
+    uint n = arg_u32_ro(5) + TOKEN, len = min(n, 2048u);
+    uint start = split * len / splits, end = (split + 1u) * len / splits;
+    uint chunk = end - start;
+    vec4 q0 = F32x4(arg(0)).v[TOKEN * 1024 + h * 64 + LANE],
+         q1 = F32x4(arg(0)).v[TOKEN * 1024 + h * 64 + 32 + LANE];
+    float peak = -1e38;
+    uint j = gl_SubgroupID;
+    for (; j + 24 < chunk; j += 32) {
+        uint at[4];
+        vec4 ka[4], kb[4];
+        [[unroll]] for (uint r = 0; r < 4; r++)
+            at[r] = mqa_pos(start + j + r * 8, n) * 64 + LANE;
+        [[unroll]] for (uint r = 0; r < 4; r++) {
+            ka[r] = F32x4(arg(1)).v[at[r]];
+            kb[r] = F32x4(arg(1)).v[at[r] + 32];
+        }
+        [[unroll]] for (uint r = 0; r < 4; r++) {
+            float s = subgroupAdd(dot(q0, ka[r]) + dot(q1, kb[r])) / 16.0;
+            if (LANE == 0)
+                probs[j + r * 8] = s;
+            peak = max(peak, s);
+        }
+    }
+    for (; j < chunk; j += 8) {
+        uint base = mqa_pos(start + j, n) * 64 + LANE;
+        float s =
+            subgroupAdd(dot(q0, F32x4(arg(1)).v[base]) + dot(q1, F32x4(arg(1)).v[base + 32])) /
+            16.0;
+        if (LANE == 0)
+            probs[j] = s;
+        peak = max(peak, s);
+    }
+    if (LANE == 0)
+        partial[gl_SubgroupID] = peak;
+    barrier();
+    for (uint i = 0; i < 8; i++)
+        peak = max(peak, partial[i]);
+    barrier();
+    float denom = 0;
+    for (j = TID; j < chunk; j += 256) {
+        float p = exp(probs[j] - peak);
+        probs[j] = p;
+        denom += p;
+    }
+    denom = subgroupAdd(denom);
+    if (LANE == 0)
+        partial[gl_SubgroupID] = denom;
+    barrier();
+    denom = 0;
+    for (uint i = 0; i < 8; i++)
+        denom += partial[i];
+    float y = 0;
+    j = 0;
+    for (; j + 15 < chunk; j += 16) {
+        float v[16];
+        [[unroll]] for (uint r = 0; r < 16; r++)
+            v[r] = F(2, mqa_pos(start + j + r, n) * 256 + TID);
+        [[unroll]] for (uint r = 0; r < 16; r++)
+            y += probs[j + r] * v[r];
+    }
+    for (; j < chunk; j++)
+        y += probs[j] * F(2, mqa_pos(start + j, n) * 256 + TID);
+    uint base = ((arg_u32_ro(6) + TOKEN) * 16u + h) * splits + split;
+    base *= 258u;
+    if (TID == 0) {
+        F32(arg(4)).v[base] = peak;
+        F32(arg(4)).v[base + 1] = denom;
+    }
+    F32(arg(4)).v[base + 2 + TID] = y;
+}
+#endif
+
+// Rescale the split-K partials into the global softmax frame. Params:
+// arg 2 is the split count, arg 3 the run offset.
+#ifdef KERNEL_nano_mqa_combine
+void main() {
+    uint h = gl_WorkGroupID.x, splits = arg_u32_ro(2);
+    uint base = ((arg_u32_ro(3) + TOKEN) * 16u + h) * splits;
+    float peak = -1e38;
+    for (uint s = 0; s < splits; s++)
+        peak = max(peak, F(0, (base + s) * 258u));
+    float denom = 0, y = 0;
+    for (uint s = 0; s < splits; s++) {
+        float scale = exp(F(0, (base + s) * 258u) - peak);
+        denom += scale * F(0, (base + s) * 258u + 1u);
+        y += scale * F(0, (base + s) * 258u + 2u + TID);
+    }
+    F(1, TOKEN * 4096u + h * 256u + TID) = y / denom;
+}
+#endif
+
 // Single-stream residual connections in the MTP block.
 #ifdef KERNEL_nano_mtp_add
 void main() {

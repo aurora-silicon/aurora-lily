@@ -308,6 +308,16 @@ per thread at a time. Dense and indexed reads both accumulate values
 in their original order. These kernels also serve short prompt chunks
 and verification, including long copies.
 
+For at most four rows with at least 256 keys, sparse attention splits
+the position range across eight workgroups per head instead of one.
+Each split keeps its own softmax peak and denominator, and a combine
+pass rescales the partials into the global frame. The sums keep the
+original order inside each split, so the result matches the
+single-workgroup kernel to f32 softmax tolerance rather than
+bit-for-bit. Set `LILY_NANO_MQA_SPLIT=0` to restore the original
+kernel. Prefill uses the original kernel, since it already has one
+workgroup per row.
+
 ## Multi-token prediction
 
 The server uses the checkpoint's MTP layer when all experts fit and
