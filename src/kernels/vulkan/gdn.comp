@@ -16,6 +16,7 @@
 #if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gdn_step_gated_coalesced) || \
     defined(KERNEL_gdn_step_conv_gated_coalesced) || \
     defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode) || \
+    defined(KERNEL_gdn_verify_conv_gated_decode_packed) || \
     defined(KERNEL_gated_rmsnorm_bf16) || \
     defined(KERNEL_gated_rmsnorm_bf16_sg128) || defined(KERNEL_gated_rmsnorm_bf16_sg)
 float gate_activation(float gate, uint gate_act) {
@@ -327,19 +328,27 @@ void main() {
 // fused gated RMSNorm (grid (H, 1, 1), threadgroup (512, 1, 1) = 16 subgroups:
 // 4 dv-tiles of 32 columns x 4 K-quarters of 32 rows).
 // Buffers: 0 qkv_in, 1 win_in, 2 win_out, 3 conv_w, 4 a, 5 b, 6 a_log,
-//          7 dt_bias, 8 state, 9 z, 10 norm_w, 11 out, 12 mid, 13 conv_in_out.
-// Params: 14 scale, 15 M, 16 H, 17 vpk, 18 mid_count, 19 eps, 20 gate_act_flags.
+//          7 dt_bias, 8 state, 9 z, 10 norm_w, 11 out, 12 mid_or_state_before,
+//          13 conv_in_out, 14 gates_out.
+// Params: 15 scale, 16 M, 17 H, 18 vpk, 19 mid_count, 20 eps, 21 gate_act_flags.
 // Bit 16 of gate_act_flags requests writing raw `qkv_in` into `conv_in_out`
 // (eliminating the separate `copy_words(&ps.qkv, &c.conv_in)` dispatch).
-#if defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode)
+// Bit 17 of gate_act_flags requests saving the pre-verify state into arg(12)
+// and the per-row FP32 (decay, beta) gates into arg(14) (`[M, 2, H]`), so
+// speculative verify runs with `mid_count == 0` and rolls back by replaying
+// only the accepted prefix on partial acceptance.
+#if defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode) || \
+    defined(KERNEL_gdn_verify_conv_gated_decode_packed)
 shared uint16_t q_norm_vc[16][DIM];
 shared uint16_t k_norm_vc[16][DIM];
 shared uint16_t v_conv_vc[16][DIM];
+#ifndef KERNEL_gdn_verify_conv_gated_decode_packed
 // Separate arrays let the two reduction barriers also protect reuse.
 // The output barrier completes all KV reads before the next row writes KV.
 // That row's KV barrier completes all output reads before it writes output.
 shared float out_part_vc[4][DIM];
 shared float kv_part_vc[4][DIM];
+#endif
 shared uint16_t o_raw_vc[16][DIM];
 shared float part_q_vc[16][DIM / 32];
 shared float part_k_vc[16][DIM / 32];
@@ -348,12 +357,13 @@ shared float beta_vc[16];
 shared float norm_part_vc[16][DIM / 32];
 
 void main() {
-    const float scale = arg_f32(14), eps = arg_f32(19);
-    const uint M = arg_u32(15), H = arg_u32(16), vpk = arg_u32(17);
-    const uint mid_count = arg_u32(18);
-    const uint gate_flags = arg_u32(20);
+    const float scale = arg_f32(15), eps = arg_f32(20);
+    const uint M = arg_u32(16), H = arg_u32(17), vpk = arg_u32(18);
+    const uint mid_count = arg_u32(19);
+    const uint gate_flags = arg_u32(21);
     const uint gate_act = gate_flags & 0xffffu;
     const bool save_conv_in = (gate_flags & 0x10000u) != 0u;
+    const bool save_state_before = (gate_flags & 0x20000u) != 0u;
     const uint HK = H / vpk;
     const uint C = (2u * HK + H) * DIM;
     const uint h = threadgroup_position_in_grid.x;
@@ -464,23 +474,43 @@ void main() {
         const uint tr = tid - 3u * DIM;
         const float x = bf16_value(U16(arg(4)).v[tr * H + h]) + bf16_value(U16(arg(7)).v[h]);
         const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
-        decay_vc[tr] = exp(-exp(F32(arg(6)).v[h]) * softplus);
-        beta_vc[tr] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(5)).v[tr * H + h])));
+        const float dec = exp(-exp(F32(arg(6)).v[h]) * softplus);
+        const float bet = 1.0 / (1.0 + exp(-bf16_value(U16(arg(5)).v[tr * H + h])));
+        decay_vc[tr] = dec;
+        beta_vc[tr] = bet;
+        if (save_state_before) {
+            F32(arg(14)).v[(tr * 2u + 0u) * H + h] = dec;
+            F32(arg(14)).v[(tr * 2u + 1u) * H + h] = bet;
+        }
     }
 
+#ifdef KERNEL_gdn_verify_conv_gated_decode_packed
+    // Packed subgroup layout: 8 dv columns per subgroup, with all 4 k_qtr
+    // slices of each dv in 4 consecutive lanes (`lane & 3`). Replaces both
+    // per-token workgroup barriers with exact pairwise subgroupShuffleXor
+    // reductions while keeping identical FP32 summation order.
+    const uint dv = sg * 8u + (lane >> 2u);
+    const uint k_qtr = lane & 3u;
+    const uint k_base = k_qtr * 32u;
+#else
     const uint dv_tile = sg >> 2u;   // 0..3
     const uint k_qtr = sg & 3u;      // 0..3
     const uint dv = dv_tile * 32u + lane;
     const uint k_base = k_qtr * 32u;
+#endif
     const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
     F32 st = F32(arg(8) + 4u * row_base);
 
     // Overlap the 64 KB/head DRAM state read with conv4 + gate setup before barrier #1.
     float s[32];
     [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
+    if (save_state_before) {
+        F32 sb = F32(arg(12) + 4u * row_base);
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) sb.v[i * DIM] = s[i];
+    }
     barrier();
 
-#ifndef KERNEL_gdn_verify_conv_gated_decode
+#if !defined(KERNEL_gdn_verify_conv_gated_decode) && !defined(KERNEL_gdn_verify_conv_gated_decode_packed)
     if (tid < DIM) {
         for (uint tr = 0u; tr < M; ++tr) {
             const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
@@ -499,7 +529,7 @@ void main() {
 #endif
 
     for (uint tr = 0u; tr < M; ++tr) {
-#ifdef KERNEL_gdn_verify_conv_gated_decode
+#if defined(KERNEL_gdn_verify_conv_gated_decode) || defined(KERNEL_gdn_verify_conv_gated_decode_packed)
         // Match the single-token step. Only the convolution output is BF16.
         const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
         const float tk = (part_k_vc[tr][0] + part_k_vc[tr][1]) + (part_k_vc[tr][2] + part_k_vc[tr][3]);
@@ -516,11 +546,16 @@ void main() {
             s[i] = sv;
             kv_p += (bf16_value(k_norm_vc[tr][k_base + i]) * inv_k) * sv;
         }
+#ifdef KERNEL_gdn_verify_conv_gated_decode_packed
+        const float kv01 = kv_p + subgroupShuffleXor(kv_p, 1u);
+        const float kv_all = kv01 + subgroupShuffleXor(kv01, 2u);
+#else
         kv_part_vc[k_qtr][dv] = kv_p;
         barrier();
 
         const float kv_all = (kv_part_vc[0][dv] + kv_part_vc[1][dv]) +
             (kv_part_vc[2][dv] + kv_part_vc[3][dv]);
+#endif
         const float v_new = (bf16_value(v_conv_vc[tr][dv]) - kv_all) * beta;
         float o_p = 0.0;
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
@@ -532,6 +567,13 @@ void main() {
             F32 md = F32(arg(12) + 4u * (uint64_t(tr) * uint64_t(H) * (DIM * DIM) + row_base));
             [[unroll]] for (uint i = 0u; i < 32u; ++i) md.v[i * DIM] = s[i];
         }
+#ifdef KERNEL_gdn_verify_conv_gated_decode_packed
+        const float o01 = o_p + subgroupShuffleXor(o_p, 1u);
+        const float o_all = o01 + subgroupShuffleXor(o01, 2u);
+        if (k_qtr == 0u) {
+            o_raw_vc[tr][dv] = bf16_bits(o_all);
+        }
+#else
         out_part_vc[k_qtr][dv] = o_p;
         barrier();
 
@@ -544,10 +586,21 @@ void main() {
             const float ss = subgroupAdd(rv * rv);
             if (lane == 0u) norm_part_vc[tr][sg] = ss;
         }
+#endif
     }
 
     [[unroll]] for (uint i = 0u; i < 32u; ++i) st.v[i * DIM] = s[i];
     barrier();
+#ifdef KERNEL_gdn_verify_conv_gated_decode_packed
+    if (tid < DIM) {
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float rv = bf16_value(o_raw_vc[tr][tid]);
+            const float ss = subgroupAdd(rv * rv);
+            if (lane == 0u) norm_part_vc[tr][sg] = ss;
+        }
+    }
+    barrier();
+#endif
     if (tid < DIM) {
         const float nw = F32(arg(10)).v[tid];
         for (uint tr = 0u; tr < M; ++tr) {
@@ -560,6 +613,153 @@ void main() {
                 bf16_bits(nw * rv * inv_rms * act);
         }
     }
+}
+#endif
+
+// Batched multi-layer GDN speculative rollback via prefix replay (grid
+// (H, layers, 1), threadgroup (512, 1, 1) = 16 subgroups of 32 lanes).
+// Replays `keep` verified rows (`1 <= keep < M`) from each layer's saved
+// pre-verify state into its live state using the exact same K/V conv1d, L2
+// normalization, and packed subgroup-shuffle recurrence as
+// `gdn_verify_conv_gated_*`, skipping Q conv, output dot products, and
+// gated RMSNorm. When `keep >= M` (full acceptance) every threadgroup exits
+// immediately without touching state memory.
+// Buffers: 0 ptrs (6 u64 per layer: state_in, state_out, win_in, conv_in,
+//                  conv_w, gates).
+// Params: 1 M, 2 H, 3 vpk, 4 keep (host or GPU U32 word), 5 decode_precision.
+#ifdef KERNEL_gdn_rollback_replay_batched
+shared uint16_t k_norm_rb[16][DIM];
+shared uint16_t v_conv_rb[16][DIM];
+shared float part_k_rb[16][DIM / 32];
+shared float decay_rb[16];
+shared float beta_rb[16];
+
+void main() {
+    const uint M = arg_u32(1), H = arg_u32(2), vpk = arg_u32(3);
+    const uint keep = arg_u32(4);
+    const bool decode_prec = arg_u32(5) != 0u;
+    if (keep == 0u || keep >= M || keep > 16u) return;
+
+    const uint h = threadgroup_position_in_grid.x;
+    const uint layer = threadgroup_position_in_grid.y;
+    const uint HK = H / vpk;
+    const uint C = (2u * HK + H) * DIM;
+    const uint hk = h / vpk;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    U64 ptrs = U64(arg(0));
+    const uint p_base = layer * 6u;
+    const uint64_t state_in_addr = ptrs.v[p_base + 0u];
+    const uint64_t state_out_addr = ptrs.v[p_base + 1u];
+    U16 win_in = U16(ptrs.v[p_base + 2u]);
+    const uint64_t conv_in_addr = ptrs.v[p_base + 3u];
+    U16 cw = U16(ptrs.v[p_base + 4u]);
+    F32 gates = F32(ptrs.v[p_base + 5u]);
+
+    if (tid < DIM) {
+        const uint c = (HK + hk) * DIM + tid;
+        const float w0 = bf16_value(cw.v[0u * C + c]);
+        const float w1 = bf16_value(cw.v[1u * C + c]);
+        const float w2 = bf16_value(cw.v[2u * C + c]);
+        const float w3 = bf16_value(cw.v[3u * C + c]);
+        uint16_t b0 = win_in.v[c * 3u + 0u];
+        uint16_t b1 = win_in.v[c * 3u + 1u];
+        uint16_t b2 = win_in.v[c * 3u + 2u];
+        for (uint tr = 0u; tr < keep; ++tr) {
+            const uint64_t row_off = 2u * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(conv_in_addr + row_off).v[c];
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            const uint16_t kb = bf16_bits(acc / (1.0 + exp(-acc)));
+            k_norm_rb[tr][tid] = kb;
+            const float kv_in = bf16_value(kb);
+            const float sk = subgroupAdd(kv_in * kv_in);
+            if (lane == 0u) part_k_rb[tr][sg] = sk;
+            b0 = b1;
+            b1 = b2;
+            b2 = bx;
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        const uint c = (2u * HK + h) * DIM + d;
+        const float w0 = bf16_value(cw.v[0u * C + c]);
+        const float w1 = bf16_value(cw.v[1u * C + c]);
+        const float w2 = bf16_value(cw.v[2u * C + c]);
+        const float w3 = bf16_value(cw.v[3u * C + c]);
+        uint16_t b0 = win_in.v[c * 3u + 0u];
+        uint16_t b1 = win_in.v[c * 3u + 1u];
+        uint16_t b2 = win_in.v[c * 3u + 2u];
+        for (uint tr = 0u; tr < keep; ++tr) {
+            const uint64_t row_off = 2u * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(conv_in_addr + row_off).v[c];
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            v_conv_rb[tr][d] = bf16_bits(acc / (1.0 + exp(-acc)));
+            b0 = b1;
+            b1 = b2;
+            b2 = bx;
+        }
+    } else if (tid >= 2u * DIM && tid < 2u * DIM + keep) {
+        const uint tr = tid - 2u * DIM;
+        decay_rb[tr] = gates.v[(tr * 2u + 0u) * H + h];
+        beta_rb[tr] = gates.v[(tr * 2u + 1u) * H + h];
+    }
+
+    const uint dv = sg * 8u + (lane >> 2u);
+    const uint k_qtr = lane & 3u;
+    const uint k_base = k_qtr * 32u;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    F32 st_in = F32(state_in_addr + 4u * row_base);
+    F32 st_out = F32(state_out_addr + 4u * row_base);
+
+    // Overlap the 64 KB/head pre-verify state load with K/V conv1d setup.
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st_in.v[i * DIM];
+    barrier();
+
+    if (!decode_prec) {
+        if (tid < DIM) {
+            for (uint tr = 0u; tr < keep; ++tr) {
+                const float tk = (part_k_rb[tr][0] + part_k_rb[tr][1]) + (part_k_rb[tr][2] + part_k_rb[tr][3]);
+                const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+                k_norm_rb[tr][tid] = bf16_bits(bf16_value(k_norm_rb[tr][tid]) * inv_k);
+            }
+        }
+        barrier();
+    }
+
+    for (uint tr = 0u; tr < keep; ++tr) {
+        float inv_k = 1.0;
+        if (decode_prec) {
+            const float tk = (part_k_rb[tr][0] + part_k_rb[tr][1]) + (part_k_rb[tr][2] + part_k_rb[tr][3]);
+            inv_k = 1.0 / max(sqrt(tk), 1e-12);
+        }
+        const float decay = decay_rb[tr];
+        const float beta = beta_rb[tr];
+        float kv_p = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            precise float sv = s[i] * decay;
+            s[i] = sv;
+            kv_p += (bf16_value(k_norm_rb[tr][k_base + i]) * inv_k) * sv;
+        }
+        const float kv01 = kv_p + subgroupShuffleXor(kv_p, 1u);
+        const float kv_all = kv01 + subgroupShuffleXor(kv01, 2u);
+        const float v_new = (bf16_value(v_conv_rb[tr][dv]) - kv_all) * beta;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            const float sv = s[i] + (bf16_value(k_norm_rb[tr][k_base + i]) * inv_k) * v_new;
+            s[i] = sv;
+        }
+    }
+
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) st_out.v[i * DIM] = s[i];
 }
 #endif
 

@@ -61,6 +61,8 @@ use super::model::{
     SpecPending,
 };
 use super::ngram::NgramHasher;
+#[cfg(target_os = "linux")]
+use super::weights::Mixer;
 
 fn profiling() -> bool {
     std::env::var_os("LILY_PROFILE").is_some()
@@ -1075,13 +1077,110 @@ impl Qwen4ExpModel {
         Proposals::new(&sp.draft_tokens, &sp.draft_probs).read(drafts, gate)
     }
 
+    /// Populates the per-`conv_slot` batched GDN replay and conv-window
+    /// rollback pointer tables lazily for `state`, returning `(gdn_count,
+    /// conv_batched_ok)`.
+    #[cfg(target_os = "linux")]
+    fn populate_replay_rollback_ptrs(
+        &self,
+        state: &DecodeState,
+        sp: &super::model::SpecScratch,
+    ) -> Result<(usize, bool)> {
+        let cfg = &self.config;
+        let gdn_count = sp.state_before.len();
+        if gdn_count == 0 {
+            return Ok((0, false));
+        }
+        let conv_c = cfg.gdn_conv_channels();
+        let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+        let (sb0_buf, sb0_off) = sp.state_before[0].binding();
+        let raw_tag = state.id ^ (sb0_buf.address() + sb0_off as u64).rotate_left(17);
+        let tag = if raw_tag == 0 { 1 } else { raw_tag };
+        let mut conv_ok = conv_c.is_multiple_of(4);
+        if conv_ok {
+            for (idx, lstate) in state
+                .layers
+                .iter()
+                .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                .enumerate()
+            {
+                if let LayerState::Gdn { conv_windows, .. } = lstate {
+                    let (_, xo) = sp.conv_in[idx].binding();
+                    let (_, w0o) = conv_windows[0].binding();
+                    let (_, w1o) = conv_windows[1].binding();
+                    if !xo.is_multiple_of(4)
+                        || !w0o.is_multiple_of(4)
+                        || !w1o.is_multiple_of(4)
+                        || conv_windows[0].shape() != [conv_c, conv_s]
+                    {
+                        conv_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if sp.rollback_ptrs_tag.load(std::sync::atomic::Ordering::Relaxed) != tag {
+            let mut replay_addrs = [
+                Vec::with_capacity(gdn_count * 6),
+                Vec::with_capacity(gdn_count * 6),
+            ];
+            let mut conv_addrs = [
+                Vec::with_capacity(gdn_count * 3),
+                Vec::with_capacity(gdn_count * 3),
+            ];
+            let mut gi = 0usize;
+            for (layer, lstate) in self.weights.layers.iter().zip(&state.layers) {
+                if let (Mixer::Gdn(w), LayerState::Gdn { state: st, conv_windows }) =
+                    (&layer.mixer, lstate)
+                {
+                    let (sbb, sbo) = sp.state_before[gi].binding();
+                    let (stb, sto) = st.binding();
+                    let (xb, xo) = sp.conv_in[gi].binding();
+                    let (cwb, cwo) = w.conv_w.binding();
+                    let (gb, go) = sp.gdn_gates[gi].binding();
+                    let (w0b, w0o) = conv_windows[0].binding();
+                    let (w1b, w1o) = conv_windows[1].binding();
+                    let sb_addr = sbb.address() + sbo as u64;
+                    let st_addr = stb.address() + sto as u64;
+                    let x_addr = xb.address() + xo as u64;
+                    let cw_addr = cwb.address() + cwo as u64;
+                    let g_addr = gb.address() + go as u64;
+                    let w0_addr = w0b.address() + w0o as u64;
+                    let w1_addr = w1b.address() + w1o as u64;
+                    // slot = 0 reads win[1], writes win[0]
+                    replay_addrs[0].extend_from_slice(&[
+                        sb_addr, st_addr, w1_addr, x_addr, cw_addr, g_addr,
+                    ]);
+                    conv_addrs[0].extend_from_slice(&[w1_addr, x_addr, w0_addr]);
+                    // slot = 1 reads win[0], writes win[1]
+                    replay_addrs[1].extend_from_slice(&[
+                        sb_addr, st_addr, w0_addr, x_addr, cw_addr, g_addr,
+                    ]);
+                    conv_addrs[1].extend_from_slice(&[w0_addr, x_addr, w1_addr]);
+                    gi += 1;
+                }
+            }
+            ensure!(gi == gdn_count, "GDN layer count mismatch in rollback table");
+            sp.rollback_replay_ptrs[0]
+                .write_bytes(bytemuck::cast_slice(&replay_addrs[0]))?;
+            sp.rollback_replay_ptrs[1]
+                .write_bytes(bytemuck::cast_slice(&replay_addrs[1]))?;
+            sp.rollback_conv_ptrs[0]
+                .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+            sp.rollback_conv_ptrs[1]
+                .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+            sp.rollback_ptrs_tag.store(tag, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok((gdn_count, conv_ok))
+    }
+
     /// Rolls back trunk GDN and PLE recurrent states to the GPU-selected
-    /// `accepted` / `keep_rows` prefix (`m > 1`). Uses the 2-dispatch batched
-    /// pointer-table kernels on Linux Vulkan (`copy_row_batched` +
-    /// `conv_window_rollback_batched_if_lt`), falling back to per-layer
-    /// dispatches otherwise. Does not insert a trailing barrier so callers
-    /// with disjoint downstream work (such as DFlash2 `materialize_ctx`) can
-    /// overlap it with the rollback.
+    /// `accepted` / `keep_rows` prefix of `m` verified rows. Uses the batched
+    /// pointer-table kernels on Linux Vulkan (`gdn_rollback_replay_batched` or
+    /// `copy_row_batched` + `conv_window_rollback_batched_if_lt`), falling back
+    /// to per-layer dispatches otherwise. Does not insert a trailing barrier so
+    /// callers with disjoint downstream work (MTP or DFlash2) can overlap it
+    /// with the rollback.
     #[allow(clippy::too_many_arguments)]
     fn encode_trunk_rollback_selected(
         &self,
@@ -1100,7 +1199,58 @@ impl Qwen4ExpModel {
         let heads = cfg.linear_num_value_heads;
         let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
         #[cfg(target_os = "linux")]
-        let batched_done = {
+        let replay_done = if !sp.state_before.is_empty() {
+            let (gdn_count, conv_ok) = self.populate_replay_rollback_ptrs(state, sp)?;
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            crate::kernels::gdn::gdn_rollback_replay_batched(
+                ctx,
+                pass,
+                &sp.rollback_replay_ptrs[state.conv_slot],
+                gdn_count,
+                m,
+                heads,
+                cfg.linear_num_key_heads,
+                Pos::gpu(keep_rows, 1, m),
+                true,
+            )?;
+            if conv_ok {
+                crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                    ctx,
+                    pass,
+                    &sp.rollback_conv_ptrs[state.conv_slot],
+                    gdn_count,
+                    conv_c,
+                    conv_s,
+                    Pos::gpu(keep_rows, 1, m),
+                    m,
+                )?;
+            } else {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { conv_windows, .. } = lstate {
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback_if_lt(
+                            ctx,
+                            pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            Pos::gpu(keep_rows, 1, m),
+                            m,
+                        )?;
+                        gdn_index += 1;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(target_os = "linux")]
+        let batched_done = if replay_done {
+            true
+        } else {
             let gdn_count = sp.mid.len();
             let words = state
                 .layers
@@ -1128,7 +1278,9 @@ impl Qwen4ExpModel {
                         let (_, w0o) = conv_windows[0].binding();
                         let (_, w1o) = conv_windows[1].binding();
                         if idx == 0 {
-                            tag = state.id ^ (mb.address() + mo as u64).rotate_left(17);
+                            let raw =
+                                state.id ^ (mb.address() + mo as u64).rotate_left(17);
+                            tag = if raw == 0 { 1 } else { raw };
                         }
                         if !mo.is_multiple_of(16)
                             || !so.is_multiple_of(16)
@@ -1250,6 +1402,108 @@ impl Qwen4ExpModel {
         Ok(())
     }
 
+    /// Host-driven rollback of trunk GDN and PLE recurrent states to `accepted`
+    /// of `m` verified rows (used when a stop token truncates generation before
+    /// the GPU-accepted prefix).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_trunk_rollback_host(
+        &self,
+        ctx: &MetalContext,
+        pass: &crate::metal::ComputePass<'_>,
+        state: &DecodeState,
+        sp: &super::model::SpecScratch,
+        accepted: usize,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        #[cfg(target_os = "linux")]
+        let replay_done = if !sp.state_before.is_empty() {
+            let (gdn_count, conv_ok) = self.populate_replay_rollback_ptrs(state, sp)?;
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            crate::kernels::gdn::gdn_rollback_replay_batched(
+                ctx,
+                pass,
+                &sp.rollback_replay_ptrs[state.conv_slot],
+                gdn_count,
+                m,
+                heads,
+                cfg.linear_num_key_heads,
+                Pos::host(accepted + 1),
+                true,
+            )?;
+            if conv_ok {
+                crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                    ctx,
+                    pass,
+                    &sp.rollback_conv_ptrs[state.conv_slot],
+                    gdn_count,
+                    conv_c,
+                    conv_s,
+                    Pos::host(accepted + 1),
+                    m,
+                )?;
+            } else {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { conv_windows, .. } = lstate {
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback(
+                            ctx,
+                            pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            accepted + 1,
+                        )?;
+                        gdn_index += 1;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let replay_done = false;
+        if !replay_done {
+            let mut gdn_index = 0usize;
+            for lstate in &state.layers {
+                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                    let mid = sp.mid[gdn_index].view(
+                        accepted * per_state,
+                        &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                    )?;
+                    copy_words(ctx, pass, &mid, st)?;
+                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                    conv_window_rollback(
+                        ctx,
+                        pass,
+                        &conv_windows[1 - state.conv_slot],
+                        &x,
+                        &conv_windows[state.conv_slot],
+                        accepted + 1,
+                    )?;
+                    gdn_index += 1;
+                }
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback(
+                ctx,
+                pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                accepted + 1,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Encodes the draft pass that follows a verify pass of `m` rows at
     /// `pos0` (its first input `pending`), without committing. Nothing about the accepted count is known
     /// on the host: the pass decides it (`spec_accept`) and its dispatches
@@ -1327,14 +1581,15 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[ctrl])?;
 
         // Rollback to the accepted prefix. With every draft accepted the
-        // state is already right: the mid-state copy skips (that row does
-        // not exist) and the conv rewind keeping all m rows reproduces the
-        // window the verify pass wrote.
+        // state is already right: replay / mid-state copy skips and conv
+        // rollback skips. No trailing barrier is needed because trunk GDN
+        // and PLE buffers are disjoint from MTP and DFlash2 buffers; the
+        // pass's later barriers and trailing `signal_done` order everything
+        // before the next verify pass.
         if m > 1 {
             self.encode_trunk_rollback_selected(
                 ctx, &pass, state, sp, m, &accepted, &keep_rows,
             )?;
-            pass.level_barrier(&[])?;
         }
         // In hybrid mode (both DFlash2 and `blk.40` MTP loaded), keep
         // DFlash2's sliding KV ring synchronized on accepted verify rows while
@@ -1710,39 +1965,7 @@ impl Qwen4ExpModel {
         #[cfg(target_os = "linux")]
         pass.set_short();
         if let Some((accepted, m)) = rollback {
-            let heads = cfg.linear_num_value_heads;
-            let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
-            let mut gdn_index = 0usize;
-            for lstate in &state.layers {
-                if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                    let mid = sp.mid[gdn_index].view(
-                        accepted * per_state,
-                        &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
-                    )?;
-                    copy_words(ctx, &pass, &mid, st)?;
-                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
-                    conv_window_rollback(
-                        ctx,
-                        &pass,
-                        &conv_windows[1 - state.conv_slot],
-                        &x,
-                        &conv_windows[state.conv_slot],
-                        accepted + 1,
-                    )?;
-                    gdn_index += 1;
-                }
-            }
-            if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
-                let x = prefix_rows(x, m)?;
-                conv_window_rollback(
-                    ctx,
-                    &pass,
-                    &pst.conv_windows[1 - state.conv_slot],
-                    &x,
-                    &pst.conv_windows[state.conv_slot],
-                    accepted + 1,
-                )?;
-            }
+            self.encode_trunk_rollback_host(ctx, &pass, state, sp, accepted, m)?;
             pass.level_barrier(&[])?;
         }
         if let Some(keep) = keep {
@@ -2161,37 +2384,7 @@ impl Qwen4ExpModel {
         pass.set_label("dflash2_rollback");
         #[cfg(target_os = "linux")]
         pass.set_short();
-        let heads = cfg.linear_num_value_heads;
-        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
-        let mut gdn_index = 0usize;
-        for lstate in &state.layers {
-            if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                let mid = sp.mid[gdn_index]
-                    .view(accepted * per_state, &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM])?;
-                copy_words(ctx, &pass, &mid, st)?;
-                let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
-                conv_window_rollback(
-                    ctx,
-                    &pass,
-                    &conv_windows[1 - state.conv_slot],
-                    &x,
-                    &conv_windows[state.conv_slot],
-                    accepted + 1,
-                )?;
-                gdn_index += 1;
-            }
-        }
-        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
-            let x = prefix_rows(x, m)?;
-            conv_window_rollback(
-                ctx,
-                &pass,
-                &pst.conv_windows[1 - state.conv_slot],
-                &x,
-                &pst.conv_windows[state.conv_slot],
-                accepted + 1,
-            )?;
-        }
+        self.encode_trunk_rollback_host(ctx, &pass, state, sp, accepted, m)?;
         if let Some(mst) = &state.mtp {
             let capacity = s
                 .prefill

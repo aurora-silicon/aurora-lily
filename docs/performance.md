@@ -889,8 +889,11 @@ clock state, about 415 GB/s. What got it there:
 ### Speculative decoding
 
 The draft head's proposals verified in one batched trunk pass with
-acceptance by exact equality; the accepted count decided on the GPU; the
-rollback from recorded per-row GDN states with no recomputation; and, under
+acceptance by exact equality; the accepted count decided on the GPU; GDN
+rollback from recorded per-row states on macOS (or `LILY_GDN_REPLAY=0`), or
+via single-dispatch prefix replay from the saved pre-verify state and scalar
+gates on Linux Vulkan (`gdn_rollback_replay_batched`, avoiding `M - 1`
+per-row FP32 state writes during verify); and, under
 sampling, the head drawing its proposals from its own distribution with the
 request's sampler and the verify rows running exact speculative sampling
 against them (`min(1, p / q)`, the residual `max(0, p - q)`), which changes
