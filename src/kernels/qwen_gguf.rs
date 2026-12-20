@@ -146,6 +146,253 @@ fn cmat_bf16_all_eligible(
     cmat_bf16_eligible_type(ctx, GgmlType::Bf16, k, max_n, m, x_row_stride)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmatQ8Mode {
+    Off,
+    /// Default: route `m = 9..=16` automatically, preserving all `m = 1..=8`
+    /// exact-F32 Q8_0 contracts and byte-equality guarantees against fused
+    /// SwiGLU / HC-inject and mixed Q8/BF16 dispatches.
+    WideOnly,
+    /// `LILY_QG_CMAT_Q8_0=all`: route `m = 1..=16` automatically for A/B testing.
+    All,
+}
+
+/// Cooperative-matrix Q8_0 GEMV/small-batch GEMM (`qwen_gguf_cmat_q8_0.comp`)
+/// mode (`LILY_QG_CMAT_Q8_0=0|all`; default routes `m = 9..=16`).
+fn cmat_q8_0_mode() -> CmatQ8Mode {
+    static MODE: std::sync::OnceLock<CmatQ8Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LILY_QG_CMAT_Q8_0").ok().as_deref() {
+        Some("0") => CmatQ8Mode::Off,
+        Some("all") => CmatQ8Mode::All,
+        _ => CmatQ8Mode::WideOnly,
+    })
+}
+
+fn cmat_q8_0_enabled() -> bool {
+    cmat_q8_0_mode() != CmatQ8Mode::Off
+}
+
+fn cmat_q8_0_auto_allowed(m: usize) -> bool {
+    match cmat_q8_0_mode() {
+        CmatQ8Mode::Off => false,
+        CmatQ8Mode::WideOnly => m > GEMV_MAX_ROWS_WIDE,
+        CmatQ8Mode::All => true,
+    }
+}
+
+fn cmat_q8_0_eligible_type(
+    ctx: &MetalContext,
+    ty: GgmlType,
+    k: usize,
+    max_n: usize,
+    m: usize,
+    x_row_stride: usize,
+) -> bool {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || !cmat_q8_0_enabled()
+        || !(1..=GEMV_MAX_ROWS_CMAT).contains(&m)
+        || ctx.max_workgroup_invocations() < 256
+        || ty != GgmlType::Q8_0
+        || k < 64
+        || !k.is_multiple_of(32)
+        || x_row_stride < k
+        || !x_row_stride.is_multiple_of(4)
+        || u32::try_from(k).is_err()
+        || u32::try_from(x_row_stride).is_err()
+        || u32::try_from(max_n).is_err()
+    {
+        return false;
+    }
+    let Some(row_bytes) = (k / 32).checked_mul(34) else {
+        return false;
+    };
+    if u32::try_from(row_bytes).is_err() {
+        return false;
+    }
+    // Signed 32-bit OpAccessChain index bounds for U32x2RO activations
+    // (`16 * (x_row_stride / 4)`) and CmatU16RO weights (`max_n * (row_bytes / 2)`).
+    let x_uvec2 = GEMV_MAX_ROWS_CMAT
+        .checked_mul(x_row_stride / 4)
+        .and_then(|v| i32::try_from(v).ok());
+    let w_u16 = max_n.checked_mul(row_bytes / 2).and_then(|v| i32::try_from(v).ok());
+    x_uvec2.is_some() && w_u16.is_some()
+}
+
+fn cmat_q8_0_variant(rows: usize) -> (&'static str, usize, usize) {
+    // Select strictly by each weight's own row count (never by `m` or by
+    // aggregate multi-set width) so decode and speculative verify always run
+    // the exact same kernel and split-K reduction order whether a weight is
+    // grouped with siblings or projected alone. On M5 Max, `n16_sk4` (NB=1)
+    // keeps lower register pressure than `n32_sg4` (NB=2) and hits 500+ GB/s
+    // even at N = 16384..151936, matching `glm53_cmat_q8_0`.
+    if rows >= 1024 {
+        ("qg_cmat_q8_0_n16_sk4", 16, 128)
+    } else {
+        ("qg_cmat_q8_0_n16_sk8", 16, 256)
+    }
+}
+
+fn cmat_q8_0_weight_ok(w: &QWeight, k: usize) -> bool {
+    w.ty == GgmlType::Q8_0
+        && w.cols == k
+        && k.is_multiple_of(32)
+        && (k / 32).checked_mul(34) == Some(w.row_bytes)
+        && w.t.binding().1.is_multiple_of(2)
+        && u32::try_from(w.rows).is_ok()
+}
+
+fn cmat_q8_0_select(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    x_row_stride: usize,
+) -> Option<(&'static str, usize, usize)> {
+    if !(1..=4).contains(&sets.len()) || !x.binding().1.is_multiple_of(4) {
+        return None;
+    }
+    let k = sets[0].0.cols;
+    let first_variant = cmat_q8_0_variant(sets[0].0.rows);
+    let mut max_n = 0usize;
+    for &(w, _) in sets {
+        if !cmat_q8_0_weight_ok(w, k) || cmat_q8_0_variant(w.rows) != first_variant {
+            return None;
+        }
+        max_n = max_n.max(w.rows);
+    }
+    if !cmat_q8_0_eligible_type(ctx, GgmlType::Q8_0, k, max_n, m, x_row_stride) {
+        return None;
+    }
+    Some(first_variant)
+}
+
+fn cmat_q8_0_all_eligible(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    x_row_stride: usize,
+) -> bool {
+    if !(1..=4).contains(&sets.len()) || !x.binding().1.is_multiple_of(4) {
+        return false;
+    }
+    let k = sets[0].0.cols;
+    let mut max_n = 0usize;
+    for &(w, _) in sets {
+        if !cmat_q8_0_weight_ok(w, k) {
+            return false;
+        }
+        max_n = max_n.max(w.rows);
+    }
+    cmat_q8_0_eligible_type(ctx, GgmlType::Q8_0, k, max_n, m, x_row_stride)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cmat_q8_0_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    x_row_stride: usize,
+    y_row_stride: Option<usize>,
+) -> Result<bool> {
+    let y_row_stride = y_row_stride.filter(|&ys| ys != 0);
+    let y_stride_ok =
+        y_row_stride.is_none_or(|ys| sets.iter().all(|(w, _)| ys >= w.rows));
+    if !y_stride_ok || !cmat_q8_0_all_eligible(ctx, sets, x, m, x_row_stride) {
+        return Ok(false);
+    }
+    // Validate every set's output capacity and dtype up front before
+    // partitioning so a later invalid tier never leaves an earlier tier encoded.
+    for &(w, y) in sets {
+        let stride = y_row_stride.unwrap_or(w.rows);
+        ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
+        ensure!(
+            matches!(y.dtype(), DType::BF16 | DType::F32),
+            "GEMV output of {:?}",
+            y.dtype()
+        );
+    }
+    if cmat_q8_0_select(ctx, sets, x, m, x_row_stride).is_none() {
+        // Sets span different per-weight split-K tiers: group by individual
+        // variant so every weight keeps the exact same reduction order whether
+        // grouped in decode or projected alone in verify.
+        let mut dispatched = [false; 4];
+        for i in 0..sets.len() {
+            if dispatched[i] {
+                continue;
+            }
+            let var = cmat_q8_0_variant(sets[i].0.rows);
+            let mut batch: Vec<(&QWeight, &Tensor)> = Vec::with_capacity(sets.len());
+            for j in i..sets.len() {
+                if !dispatched[j] && cmat_q8_0_variant(sets[j].0.rows) == var {
+                    dispatched[j] = true;
+                    batch.push(sets[j]);
+                }
+            }
+            let ok = dispatch_cmat_q8_0_sets(
+                ctx,
+                pass,
+                x,
+                &batch,
+                m,
+                x_row_stride,
+                y_row_stride,
+            )?;
+            ensure!(ok, "partitioned cmat Q8_0 batch unexpectedly ineligible");
+        }
+        return Ok(true);
+    }
+    let Some((name, rows_per_tg, tg_threads)) =
+        cmat_q8_0_select(ctx, sets, x, m, x_row_stride)
+    else {
+        return Ok(false);
+    };
+    let k = sets[0].0.cols;
+    let mut groups = 0usize;
+    let mut bf_mask = 0usize;
+    for (s, &(w, y)) in sets.iter().enumerate() {
+        let stride = y_row_stride.unwrap_or(w.rows);
+        ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
+        match y.dtype() {
+            DType::BF16 => bf_mask |= 1 << s,
+            DType::F32 => {}
+            other => anyhow::bail!("GEMV output of {other:?}"),
+        }
+        groups += w.rows.div_ceil(rows_per_tg);
+    }
+    let mut bindings = vec![x.binding()];
+    for s in 0..4 {
+        bindings.push(sets.get(s).map_or(x.binding(), |(w, _)| w.t.binding()));
+    }
+    for s in 0..4 {
+        bindings.push(sets.get(s).map_or(x.binding(), |(_, y)| y.binding()));
+    }
+    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+    let p_k = u32_bytes(k);
+    let p_m = u32_bytes(m);
+    let p_rb = u32_bytes((k / 32) * 34);
+    let p_r0 = rows(0);
+    let p_r1 = rows(1);
+    let p_r2 = rows(2);
+    let p_r3 = rows(3);
+    let p_xs = u32_bytes(x_row_stride);
+    let p_ys = u32_bytes(y_row_stride.unwrap_or(0));
+    let p_bf = u32_bytes(bf_mask);
+    let params: [&[u8]; 10] =
+        [&p_k, &p_m, &p_rb, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs, &p_ys, &p_bf];
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg_threads, 1, 1) },
+    )?;
+    Ok(true)
+}
+
 /// Whether the G16 / non-matrix-unit fast kernels (`qwen_gguf_g16.comp`)
 /// are enabled for this context (on whenever the device lacks matrix units,
 /// unless `LILY_G16_KERNELS=0` is set for A/B testing).
@@ -654,6 +901,12 @@ fn gemv_sets_inner(
                 threadgroup: (tg_threads, 1, 1),
             },
         );
+    }
+    if indirect.is_none()
+        && cmat_q8_0_auto_allowed(m)
+        && dispatch_cmat_q8_0_sets(ctx, pass, x, sets, m, x_row_stride, y_row_stride)?
+    {
+        return Ok(());
     }
     ensure!((1..=GEMV_MAX_ROWS_WIDE).contains(&m), "GEMV of {m} rows");
     let tasks = k / 32;

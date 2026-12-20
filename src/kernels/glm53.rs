@@ -258,8 +258,8 @@ fn cmat_q8_0_dispatch_enabled() -> bool {
 }
 
 /// On Apple G13..G16 (`ctx.g16()`) or Linux matrix-unit GPUs for wide Q4_K and Q8_0,
-/// the `gemv_g16.comp` kernel of a type, row count, width and activation
-/// layout, plus `(rows_per_tg, threads_per_tg)`; `None` keeps `glm53_gemv`.
+/// the `gemv_g16.comp` kernel of a type, row count, width and activation layout,
+/// plus `(rows_per_tg, threads_per_tg)`; `None` keeps `glm53_gemv`.
 fn g16_gemv_name(
     ctx: &MetalContext,
     ty: GgmlType,
@@ -274,6 +274,11 @@ fn g16_gemv_name(
         && ctx.matrix_units()
         && g16_wide_enabled()
         && x_row_stride.is_multiple_of(4)
+        && GEMV_MAX_ROWS_VERIFY
+            .checked_mul(x_row_stride / 4)
+            .and_then(|v| v.checked_add(12))
+            .and_then(|v| i32::try_from(v).ok())
+            .is_some()
     {
         if ty == GgmlType::Q8_0
             && mode == GemvMode::WideVerify
@@ -1462,13 +1467,22 @@ fn gemv_dispatch(
             Grid::Threadgroups { groups: (w.rows, m, 1), threadgroup: (96, 1, 1) },
         );
     }
+    let g16_ok = x.binding().1.is_multiple_of(4)
+        && (w0.ty != GgmlType::Q4K
+            || sets.iter().all(|(w, _)| {
+                w.t.binding().1.is_multiple_of(4) && w.row_bytes == (w.cols / 256) * 144
+            }));
+    let g16_for = |rows: usize| {
+        if g16_ok {
+            g16_gemv_name(ctx, w0.ty, w0.cols, rows, max_rows, l, mode)
+        } else {
+            None
+        }
+    };
     // Wide G16 dispatches (m in 5..=8 for types with G16 m1..m4 kernels:
     // Q4_K, Q5_K, Q6_K, Q8_0) chunk into <= 4 rows so they use the exact
     // same G16 summation order as m=1.
-    if m > GEMV_MAX_ROWS
-        && g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l, mode).is_none()
-        && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l, mode).is_some()
-    {
+    if m > GEMV_MAX_ROWS && g16_for(m).is_none() && g16_for(1).is_some() {
         for (off, chunk) in row_chunks(m, GEMV_MAX_ROWS) {
             let x_groups = max_rows.div_ceil(l.x_group);
             let xv = x.view(
@@ -1485,9 +1499,7 @@ fn gemv_dispatch(
     // max_rows_for() = 16 yet miss both cmat_bf16 and g16_gemv_name; chunk
     // them through the standard m <= gemv_max_rows(ty) path so they still
     // run with the same reduction order as m = 1.
-    if m > gemv_max_rows(w0.ty)
-        && g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l, mode).is_none()
-    {
+    if m > gemv_max_rows(w0.ty) && g16_for(m).is_none() {
         for (off, chunk) in row_chunks(m, gemv_max_rows(w0.ty)) {
             let x_groups = max_rows.div_ceil(l.x_group);
             let xv = x.view(
@@ -1500,7 +1512,7 @@ fn gemv_dispatch(
         }
         return Ok(());
     }
-    let g16 = g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l, mode);
+    let g16 = g16_for(m);
     // DeepSeek V4's two-weight-rows Q8_0 kernel (`r2`: gemv_sets_r2,
     // gemv_with_r2), for any activation row count so that a row computes
     // the same in any run: rows of 1 024 values, a lane one task, sixteen
@@ -1914,12 +1926,22 @@ pub fn to_bf16(
         n.is_multiple_of(2) && x.numel() >= n && out.numel() >= n,
         "bfloat copy of {n} values"
     );
-    let to_bf16 = ctx.pipeline("glm53_to_bf16", SOURCE, MslVersion::V3_1)?;
+    let (name, count) = if cfg!(target_os = "linux")
+        && n.is_multiple_of(4)
+        && n / 4 <= i32::MAX as usize
+        && x.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        ("glm53_to_bf16_vec4", n / 4)
+    } else {
+        ("glm53_to_bf16", n / 2)
+    };
+    let to_bf16 = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &to_bf16,
         &[x.binding(), out.binding()],
         &[],
-        Grid::Threads { grid: (n / 2, 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (count, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -2835,12 +2857,23 @@ pub fn swiglu(
     limit: f32,
 ) -> Result<()> {
     check_f32(&[g, u, out])?;
-    let pipeline = ctx.pipeline("glm53_swiglu", SOURCE, MslVersion::V3_1)?;
+    let (name, count) = if cfg!(target_os = "linux")
+        && n.is_multiple_of(4)
+        && n / 4 <= i32::MAX as usize
+        && g.binding().1.is_multiple_of(4)
+        && u.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        ("glm53_swiglu_vec4", n / 4)
+    } else {
+        ("glm53_swiglu", n)
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[g.binding(), u.binding(), out.binding()],
         &[&f32_bytes(limit)],
-        Grid::Threads { grid: (n, 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (count, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -2854,12 +2887,23 @@ pub fn add(
     n: usize,
 ) -> Result<()> {
     check_f32(&[a, b, out])?;
-    let pipeline = ctx.pipeline("glm53_add", SOURCE, MslVersion::V3_1)?;
+    let (name, count) = if cfg!(target_os = "linux")
+        && n.is_multiple_of(4)
+        && n / 4 <= i32::MAX as usize
+        && a.binding().1.is_multiple_of(4)
+        && b.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        ("glm53_add_vec4", n / 4)
+    } else {
+        ("glm53_add", n)
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[a.binding(), b.binding(), out.binding()],
         &[],
-        Grid::Threads { grid: (n, 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (count, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
 

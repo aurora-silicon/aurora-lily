@@ -8121,3 +8121,466 @@ fn gguf_project_mat_bf16_noncontiguous_m6_falls_back_cleanly() {
         "sk8 tier must not encode before validating sk4 tier output"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+        || !cmat_q8_0_enabled()
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xC4A7_0800);
+
+    // Threshold selection must depend strictly on each weight's rows (never on m).
+    for m in 1..=GEMV_MAX_ROWS_CMAT {
+        assert_eq!(cmat_q8_0_variant(1023).0, "qg_cmat_q8_0_n16_sk8");
+        assert_eq!(cmat_q8_0_variant(1024).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(4096).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(6144).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(16383).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(16384).0, "qg_cmat_q8_0_n16_sk4");
+        assert!(cmat_q8_0_eligible_type(&ctx, GgmlType::Q8_0, 64, 256, m, 64));
+        assert!(cmat_q8_0_eligible_type(&ctx, GgmlType::Q8_0, 96, 256, m, 100));
+    }
+    assert!(!cmat_q8_0_eligible_type(&ctx, GgmlType::Q8_0, 32, 256, 1, 32));
+    assert!(!cmat_q8_0_eligible_type(&ctx, GgmlType::Q8_0, 64, 256, 1, 66));
+    assert!(!cmat_q8_0_eligible_type(
+        &ctx,
+        GgmlType::Q8_0,
+        64,
+        256,
+        GEMV_MAX_ROWS_CMAT + 1,
+        64
+    ));
+    assert!(!cmat_q8_0_eligible_type(&ctx, GgmlType::Bf16, 64, 256, 1, 64));
+
+    struct Case {
+        label: &'static str,
+        k: usize,
+        x_stride_pad: usize,
+        y_stride_pad: Option<usize>,
+        rows: &'static [usize],
+        out_dtypes: &'static [DType],
+        expected_kernel: &'static str,
+        check_cpu_rows: usize,
+    }
+    let cases = [
+        Case {
+            label: "q8_n16_sk8_k64_zero_iter_subgroups",
+            k: 64,
+            x_stride_pad: 0,
+            y_stride_pad: None,
+            rows: &[256],
+            out_dtypes: &[DType::BF16],
+            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            check_cpu_rows: 256,
+        },
+        Case {
+            label: "q8_n16_sk8_k96_strided4_tail_f32",
+            k: 96,
+            x_stride_pad: 4,
+            y_stride_pad: Some(7),
+            rows: &[333],
+            out_dtypes: &[DType::F32],
+            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            check_cpu_rows: 333,
+        },
+        Case {
+            label: "q8_n16_sk8_4sets_mixed_out_and_strides",
+            k: 128,
+            x_stride_pad: 12,
+            y_stride_pad: Some(11),
+            rows: &[113, 256, 65, 19],
+            out_dtypes: &[DType::BF16, DType::F32, DType::BF16, DType::F32],
+            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            check_cpu_rows: 256,
+        },
+        Case {
+            label: "q8_n16_sk8_k544_multi_iter_f32",
+            k: 544,
+            x_stride_pad: 0,
+            y_stride_pad: None,
+            rows: &[256],
+            out_dtypes: &[DType::F32],
+            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            check_cpu_rows: 256,
+        },
+        Case {
+            label: "q8_n16_sk4_k544_multi_iter_f32",
+            k: 544,
+            x_stride_pad: 4,
+            y_stride_pad: None,
+            rows: &[1024],
+            out_dtypes: &[DType::F32],
+            expected_kernel: "qg_cmat_q8_0_n16_sk4",
+            check_cpu_rows: 256,
+        },
+        Case {
+            label: "q8_n16_sk4_2048_strided4",
+            k: 128,
+            x_stride_pad: 4,
+            y_stride_pad: None,
+            rows: &[2048],
+            out_dtypes: &[DType::BF16],
+            expected_kernel: "qg_cmat_q8_0_n16_sk4",
+            check_cpu_rows: 517,
+        },
+        Case {
+            label: "q8_n16_sk4_4097_tail_mixed_out",
+            k: 64,
+            x_stride_pad: 0,
+            y_stride_pad: Some(5),
+            rows: &[4097, 1025],
+            out_dtypes: &[DType::BF16, DType::F32],
+            expected_kernel: "qg_cmat_q8_0_n16_sk4",
+            check_cpu_rows: 4097,
+        },
+        Case {
+            label: "q8_n16_sk4_16385_tail_f32",
+            k: 64,
+            x_stride_pad: 0,
+            y_stride_pad: None,
+            rows: &[16385],
+            out_dtypes: &[DType::F32],
+            expected_kernel: "qg_cmat_q8_0_n16_sk4",
+            check_cpu_rows: 16385,
+        },
+        Case {
+            label: "q8_n16_sk4_16385_tail_bf16_strided4",
+            k: 96,
+            x_stride_pad: 4,
+            y_stride_pad: Some(3),
+            rows: &[16385],
+            out_dtypes: &[DType::BF16],
+            expected_kernel: "qg_cmat_q8_0_n16_sk4",
+            check_cpu_rows: 517,
+        },
+    ];
+
+    for case in cases {
+        let k = case.k;
+        let x_stride = k + case.x_stride_pad;
+        let max_n = case.rows.iter().copied().max().unwrap();
+        let y_stride = case.y_stride_pad.map(|p| max_n + p);
+
+        let mut ws = Vec::with_capacity(case.rows.len());
+        let mut ws_bf16_f32 = Vec::with_capacity(case.rows.len());
+        for &n in case.rows {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+            let w_bf16_f32: Vec<f32> = decode(GgmlType::Q8_0, &raw)
+                .into_iter()
+                .map(|v| bf16::from_f32(v).to_f32())
+                .collect();
+            let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+            ws.push(w);
+            ws_bf16_f32.push(w_bf16_f32);
+        }
+
+        // Prepare 16 BF16 activation rows with explicit stride padding.
+        let mut x_host = vec![0.0f32; GEMV_MAX_ROWS_CMAT * x_stride];
+        for r in 0..GEMV_MAX_ROWS_CMAT {
+            for c in 0..k {
+                x_host[r * x_stride + c] =
+                    bf16::from_f32(rng.gen_range(-1.0..1.0)).to_f32();
+            }
+        }
+        let x_all =
+            Tensor::from_f32_as_bf16(&ctx, &x_host, &[GEMV_MAX_ROWS_CMAT * x_stride])
+                .unwrap();
+
+        // Run m = 1 for every row r in 0..16 as the bit-exact reference.
+        let mut ref_bytes: Vec<Vec<Vec<u8>>> =
+            vec![Vec::with_capacity(GEMV_MAX_ROWS_CMAT); case.rows.len()];
+        for r in 0..GEMV_MAX_ROWS_CMAT {
+            let x_r = x_all.view(r * x_stride, &[k]).unwrap();
+            let ys: Vec<Tensor> = case
+                .rows
+                .iter()
+                .zip(case.out_dtypes)
+                .map(|(&n, &dt)| Tensor::zeros(&ctx, &[n], dt).unwrap())
+                .collect();
+            let sets: Vec<(&QWeight, &Tensor)> = ws.iter().zip(&ys).collect();
+            let sel = cmat_q8_0_select(&ctx, &sets, &x_r, 1, x_stride)
+                .expect("cmat_q8_0_select must match");
+            assert_eq!(sel.0, case.expected_kernel, "{} m=1", case.label);
+            run(&ctx, |p| {
+                assert!(
+                    dispatch_cmat_q8_0_sets(
+                        &ctx, p, &x_r, &sets, 1, x_stride, y_stride
+                    )
+                    .unwrap()
+                );
+            });
+            for (s, (y, &dt)) in ys.iter().zip(case.out_dtypes).enumerate() {
+                let n = case.rows[s];
+                let bytes = y.raw_bytes();
+                let elem_bytes = if dt == DType::BF16 { 2 } else { 4 };
+                ref_bytes[s].push(bytes[..n * elem_bytes].to_vec());
+
+                // CPU parity check against Q8_0 weights decoded to BF16 with BF16 X.
+                let vals = y.to_f32().unwrap();
+                let x_row = &x_host[r * x_stride..r * x_stride + k];
+                let check_n = n.min(case.check_cpu_rows);
+                for col in 0..check_n {
+                    let want = dot(&ws_bf16_f32[s][col * k..(col + 1) * k], x_row);
+                    let got = vals[col];
+                    let tol = if dt == DType::BF16 {
+                        2.0 * (want.abs() * (1.0 / 128.0)).max(1e-5)
+                    } else {
+                        1e-4 + 1e-5 * want.abs()
+                    };
+                    assert!(
+                        (got - want).abs() <= tol,
+                        "{} set={s} r={r} col={col} dt={dt:?}: got={got} want={want} tol={tol}",
+                        case.label
+                    );
+                }
+            }
+        }
+
+        // Run m = 2..=16 and assert strict bit-exact row invariance against m = 1.
+        for m in 2..=GEMV_MAX_ROWS_CMAT {
+            let ys: Vec<Tensor> = case
+                .rows
+                .iter()
+                .zip(case.out_dtypes)
+                .map(|(&n, &dt)| {
+                    let stride = y_stride.unwrap_or(n);
+                    Tensor::zeros(&ctx, &[m * stride], dt).unwrap()
+                })
+                .collect();
+            let sets: Vec<(&QWeight, &Tensor)> = ws.iter().zip(&ys).collect();
+            let sel = cmat_q8_0_select(&ctx, &sets, &x_all, m, x_stride)
+                .expect("cmat_q8_0_select must match");
+            assert_eq!(sel.0, case.expected_kernel, "{} m={m}", case.label);
+            run(&ctx, |p| {
+                if m > GEMV_MAX_ROWS_WIDE {
+                    // m = 9..=16 must auto-route through gemv_sets.
+                    gemv_sets(&ctx, p, &x_all, &sets, m, x_stride, y_stride).unwrap();
+                } else {
+                    assert!(
+                        dispatch_cmat_q8_0_sets(
+                            &ctx, p, &x_all, &sets, m, x_stride, y_stride
+                        )
+                        .unwrap()
+                    );
+                }
+            });
+            for (s, (y, &dt)) in ys.iter().zip(case.out_dtypes).enumerate() {
+                let n = case.rows[s];
+                let stride = y_stride.unwrap_or(n);
+                let elem_bytes = if dt == DType::BF16 { 2 } else { 4 };
+                let got_all = y.raw_bytes();
+                for r in 0..m {
+                    let off = r * stride * elem_bytes;
+                    let got_row = &got_all[off..off + n * elem_bytes];
+                    assert_eq!(
+                        got_row,
+                        ref_bytes[s][r].as_slice(),
+                        "{} set={s} m={m} r={r} dt={dt:?}: not bit-exact with m=1",
+                        case.label
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify grouped-vs-separate bit-exact invariance across mixed split-K
+    // tiers: (512, 2048) spans n16_sk8 + n16_sk4.
+    let (km, mm) = (128usize, 4usize);
+    let (_, xm) = bf16_input(&ctx, &mut rng, mm * km);
+    for (label, na, nb) in [("sk8_sk4", 512usize, 2048usize)] {
+        assert_ne!(
+            cmat_q8_0_variant(na),
+            cmat_q8_0_variant(nb),
+            "mixed-tier case {label} must span distinct variants"
+        );
+        let rawa = random_blocks(&mut rng, GgmlType::Q8_0, na * km);
+        let rawb = random_blocks(&mut rng, GgmlType::Q8_0, nb * km);
+        let wa = QWeight::from_bytes(&ctx, &rawa, GgmlType::Q8_0, km, na).unwrap();
+        let wb = QWeight::from_bytes(&ctx, &rawb, GgmlType::Q8_0, km, nb).unwrap();
+        let ya_grp = Tensor::zeros(&ctx, &[mm * na], DType::BF16).unwrap();
+        let yb_grp = Tensor::zeros(&ctx, &[mm * nb], DType::BF16).unwrap();
+        let ya_sep = Tensor::zeros(&ctx, &[mm * na], DType::BF16).unwrap();
+        let yb_sep = Tensor::zeros(&ctx, &[mm * nb], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            assert!(
+                dispatch_cmat_q8_0_sets(
+                    &ctx,
+                    p,
+                    &xm,
+                    &[(&wa, &ya_grp), (&wb, &yb_grp)],
+                    mm,
+                    km,
+                    None
+                )
+                .unwrap()
+            );
+            assert!(
+                dispatch_cmat_q8_0_sets(&ctx, p, &xm, &[(&wa, &ya_sep)], mm, km, None)
+                    .unwrap()
+            );
+            assert!(
+                dispatch_cmat_q8_0_sets(&ctx, p, &xm, &[(&wb, &yb_sep)], mm, km, None)
+                    .unwrap()
+            );
+        });
+        assert_eq!(
+            ya_grp.raw_bytes(),
+            ya_sep.raw_bytes(),
+            "mixed-tier {label} grouped vs separate set a"
+        );
+        assert_eq!(
+            yb_grp.raw_bytes(),
+            yb_sep.raw_bytes(),
+            "mixed-tier {label} grouped vs separate set b"
+        );
+    }
+
+    // Verify y_row_stride = Some(0) is normalized to per-set N (not rejected or zero-strided).
+    let (k0, n0, m0) = (64usize, 256usize, 3usize);
+    let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, n0 * k0);
+    let w0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q8_0, k0, n0).unwrap();
+    let (_, x0) = bf16_input(&ctx, &mut rng, m0 * k0);
+    let y0_none = Tensor::zeros(&ctx, &[m0 * n0], DType::BF16).unwrap();
+    let y0_zero = Tensor::zeros(&ctx, &[m0 * n0], DType::BF16).unwrap();
+    run(&ctx, |p| {
+        assert!(
+            dispatch_cmat_q8_0_sets(&ctx, p, &x0, &[(&w0, &y0_none)], m0, k0, None)
+                .unwrap()
+        );
+        assert!(
+            dispatch_cmat_q8_0_sets(&ctx, p, &x0, &[(&w0, &y0_zero)], m0, k0, Some(0))
+                .unwrap()
+        );
+    });
+    assert_eq!(
+        y0_zero.raw_bytes(),
+        y0_none.raw_bytes(),
+        "y_row_stride=Some(0) must match None"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn qg_cmat_q8_0_timing() {
+    let ctx = ctx();
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x0800_7131);
+    let repeat = timing_repeat();
+    let shapes = [
+        ("Q8_0 256x2048", 2048usize, 256usize),
+        ("Q8_0 2048x2048", 2048, 2048),
+        ("Q8_0 4096x2048", 2048, 4096),
+        ("Q8_0 6144x2048", 2048, 6144),
+        ("Q8_0 16384x2048", 2048, 16384),
+        ("Q8_0 151936x2048", 2048, 151936),
+    ];
+    for (label, k, n) in shapes {
+        let copies = if n >= 32768 { 1 } else { 4 };
+        let ws: Vec<QWeight> = (0..copies)
+            .map(|_| {
+                let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+                QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap()
+            })
+            .collect();
+        let (cmat_name, cmat_rpt, cmat_tg) = cmat_q8_0_variant(n);
+        let cmat_pipe = ctx.pipeline(cmat_name, SOURCE, MslVersion::V3_1).unwrap();
+        let cmat_groups = n.div_ceil(cmat_rpt);
+        let row_bytes = (k / 32) * 34;
+        let bytes = (n * row_bytes) as f64;
+        for m in [1usize, 2, 4, 6, 8, 16] {
+            let (_, x) = bf16_input(&ctx, &mut rng, m * k);
+            let y = Tensor::zeros(&ctx, &[m * n], DType::BF16).unwrap();
+            let p_k = u32_bytes(k);
+            let p_m = u32_bytes(m);
+            let p_rb = u32_bytes(row_bytes);
+            let p_n = u32_bytes(n);
+            let p_0 = u32_bytes(0);
+            let p_bf = u32_bytes(1);
+            let cmat_params: [&[u8]; 10] =
+                [&p_k, &p_m, &p_rb, &p_n, &p_0, &p_0, &p_0, &p_k, &p_0, &p_bf];
+            let per_cmat = best_pass(&ctx, repeat, |p, r| {
+                let wb = ws[r % copies].t.binding();
+                let bindings = [
+                    x.binding(),
+                    wb,
+                    x.binding(),
+                    x.binding(),
+                    x.binding(),
+                    y.binding(),
+                    x.binding(),
+                    x.binding(),
+                    x.binding(),
+                ];
+                p.dispatch_at(
+                    &cmat_pipe,
+                    &bindings,
+                    &cmat_params,
+                    Grid::Threadgroups {
+                        groups: (cmat_groups, 1, 1),
+                        threadgroup: (cmat_tg, 1, 1),
+                    },
+                )
+                .unwrap();
+            });
+            if m <= GEMV_MAX_ROWS_WIDE {
+                let (g16_name, g16_rpt, g16_tg) =
+                    g16_gemv_name(GgmlType::Q8_0, k, m, n, true, ctx.shader_int8())
+                        .unwrap();
+                let g16_pipe =
+                    ctx.pipeline(g16_name, SOURCE, MslVersion::V3_1).unwrap();
+                let g16_groups = n.div_ceil(g16_rpt);
+                let p_sp = u32_bytes(1);
+                let g16_params: [&[u8]; 13] = [
+                    &p_k, &p_rb, &p_0, &p_0, &p_0, &p_n, &p_0, &p_0, &p_0, &p_k, &p_0,
+                    &p_bf, &p_sp,
+                ];
+                let per_g16 = best_pass(&ctx, repeat, |p, r| {
+                    let wb = ws[r % copies].t.binding();
+                    let bindings = [
+                        x.binding(),
+                        wb,
+                        x.binding(),
+                        x.binding(),
+                        x.binding(),
+                        y.binding(),
+                        x.binding(),
+                        x.binding(),
+                        x.binding(),
+                    ];
+                    p.dispatch_at(
+                        &g16_pipe,
+                        &bindings,
+                        &g16_params,
+                        Grid::Threadgroups {
+                            groups: (g16_groups, 1, 1),
+                            threadgroup: (g16_tg, 1, 1),
+                        },
+                    )
+                    .unwrap();
+                });
+                println!(
+                    "{label:18} m={m:2}  cmat({cmat_name}): {:6.1} us ({:5.1} GB/s)  g16({g16_name}): {:6.1} us ({:5.1} GB/s)  speedup={:.2}x",
+                    per_cmat * 1e6,
+                    bytes / per_cmat / 1e9,
+                    per_g16 * 1e6,
+                    bytes / per_g16 / 1e9,
+                    per_g16 / per_cmat,
+                );
+            } else {
+                println!(
+                    "{label:18} m={m:2}  cmat({cmat_name}): {:6.1} us ({:5.1} GB/s)",
+                    per_cmat * 1e6,
+                    bytes / per_cmat / 1e9,
+                );
+            }
+        }
+    }
+}

@@ -226,24 +226,32 @@ void gd_decode8(uint64_t row, uint k, out float w[8]) {
 #if defined(KERNEL_glm53_gemm_q5_k)
     // Q5_K values k .. k + 8 of their 32-value sub-block j: nibbles of
     // bytes 32 (j / 2) + l .., high bit j of bytes l .. (l = k % 32).
+    // 128-bit factor load + exact dual-rate biased-FP16 decode (0..31).
     const uint64_t b = row + uint64_t(k >> 8u) * 176u;
     const uint j = (k >> 5u) & 7u, l = k & 31u;
-    uint sc, mn;
-    glm53_k4_scale_min(b, j, sc, mn);
-    const uint dd = U32(b).v[0];
-    const float scale = glm53_h2f(dd & 0xffffu) * float(sc);
-    const float minv = glm53_h2f(dd >> 16u) * float(mn);
+    const vec2 factors = glm53_q4k_factors(b, j);
     const uvec2 q = U32x2(b + 48u + (j >> 1u) * 32u + l).v[0] >> ((j & 1u) * 4u);
     const uvec2 h = U32x2(b + 16u + l).v[0] >> j;
-    [[unroll]] for (uint i = 0u; i < 8u; i++) {
-        const uint c = ((q[i >> 2u] >> (8u * (i & 3u))) & 0xfu) | (((h[i >> 2u] >> (8u * (i & 3u))) & 1u) << 4u);
-        w[i] = scale * float(c) - minv;
-    }
+    const uint c0 = (q.x & 0x0f0f0f0fu) | ((h.x & 0x01010101u) << 4u);
+    const uint c1 = (q.y & 0x0f0f0f0fu) | ((h.y & 0x01010101u) << 4u);
+    const f16vec2 a0 = uint16BitsToFloat16(unpack16(0x64006400u | (c0 & 0x00ff00ffu))) - f16vec2(1024.0);
+    const f16vec2 b0 = uint16BitsToFloat16(unpack16(0x64006400u | ((c0 >> 8u) & 0x00ff00ffu))) - f16vec2(1024.0);
+    const f16vec2 a1 = uint16BitsToFloat16(unpack16(0x64006400u | (c1 & 0x00ff00ffu))) - f16vec2(1024.0);
+    const f16vec2 b1 = uint16BitsToFloat16(unpack16(0x64006400u | ((c1 >> 8u) & 0x00ff00ffu))) - f16vec2(1024.0);
+    w[0] = factors.x * float(a0.x) - factors.y;
+    w[1] = factors.x * float(b0.x) - factors.y;
+    w[2] = factors.x * float(a0.y) - factors.y;
+    w[3] = factors.x * float(b0.y) - factors.y;
+    w[4] = factors.x * float(a1.x) - factors.y;
+    w[5] = factors.x * float(b1.x) - factors.y;
+    w[6] = factors.x * float(a1.y) - factors.y;
+    w[7] = factors.x * float(b1.y) - factors.y;
     return;
 #elif defined(KERNEL_glm53_gemm_q6_k)
     // Q6_K values 8 o .. 8 o + 8 of task t (o = k / 8 % 4), as
     // glm53_decode_q6_k computes them: low nibbles of bytes ql + 8 o ..,
     // two high bits of bytes qh + 8 o .., the scale of their 16-value half.
+    // Two 8-byte loads + exact dual-rate biased-FP16 decode folding -32.
     const uint ts = k >> 5u, o = (k >> 3u) & 3u;
     const uint64_t b = row + uint64_t(ts >> 3u) * 210u;
     const uint n = (ts >> 2u) & 1u, q = ts & 3u;
@@ -253,15 +261,22 @@ void gd_decode8(uint64_t row, uint k, out float w[8]) {
     const uint64_t ql = b + 64u * n + 32u * (q & 1u) + 8u * o;
     const uint64_t qh = b + 128u + 32u * n + 8u * o;
     const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
-    [[unroll]] for (uint i = 0u; i < 4u; i++) {
-        const uint lo = uint(U16(ql).v[i]) >> lshift;
-        const uint hi = uint(U16(qh).v[i]) >> hshift;
-        [[unroll]] for (uint c2 = 0u; c2 < 2u; c2++) {
-            const uint c = ((lo >> (8u * c2)) & 0xfu) | (((hi >> (8u * c2)) & 3u) << 4u);
-            precise float v = s * float(int(c) - 32);
-            w[2u * i + c2] = v;
-        }
-    }
+    const u16vec4 lo16 = GlmU16x4(ql).v[0];
+    const u16vec4 hi16 = GlmU16x4(qh).v[0];
+    const uint c0 = ((pack32(lo16.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi16.xy) >> hshift) & 0x03030303u) << 4u);
+    const uint c1 = ((pack32(lo16.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi16.zw) >> hshift) & 0x03030303u) << 4u);
+    const f16vec2 a0 = uint16BitsToFloat16(unpack16(0x64006400u | (c0 & 0x00ff00ffu))) - f16vec2(1056.0);
+    const f16vec2 b0 = uint16BitsToFloat16(unpack16(0x64006400u | ((c0 >> 8u) & 0x00ff00ffu))) - f16vec2(1056.0);
+    const f16vec2 a1 = uint16BitsToFloat16(unpack16(0x64006400u | (c1 & 0x00ff00ffu))) - f16vec2(1056.0);
+    const f16vec2 b1 = uint16BitsToFloat16(unpack16(0x64006400u | ((c1 >> 8u) & 0x00ff00ffu))) - f16vec2(1056.0);
+    precise float v0 = s * float(a0.x); w[0] = v0;
+    precise float v1 = s * float(b0.x); w[1] = v1;
+    precise float v2 = s * float(a0.y); w[2] = v2;
+    precise float v3 = s * float(b0.y); w[3] = v3;
+    precise float v4 = s * float(a1.x); w[4] = v4;
+    precise float v5 = s * float(b1.x); w[5] = v5;
+    precise float v6 = s * float(a1.y); w[6] = v6;
+    precise float v7 = s * float(b1.y); w[7] = v7;
     return;
 #elif defined(KERNEL_glm53_gemm_q4_0)
     // Q4_0 values k .. k + 8 (18-byte blocks, 2-byte aligned): elements
@@ -936,6 +951,22 @@ void main() {
     const uint i = gl_GlobalInvocationID.x;
     const vec2 v = vec2(F32(arg(0)).v[2u * i], F32(arg(0)).v[2u * i + 1u]);
     U32(arg(1)).v[i] = glm53_bf16_bits(v.x) | (glm53_bf16_bits(v.y) << 16u);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// x as bfloat bits (glm53_bf16_bits), four values a thread (two words):
+// Grid::Threads (n / 4). Buffers: 0 x f32, 1 out (bfloat).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_glm53_to_bf16_vec4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint i = gl_GlobalInvocationID.x;
+    const vec4 v = F32x4(arg(0)).v[i];
+    const uvec4 u = floatBitsToUint(v);
+    const uvec4 r = u + 0x7fffu + ((u >> 16u) & 1u);
+    const uvec4 b = mix(r, u | 0x00400000u, greaterThan(u & 0x7fffffffu, uvec4(0x7f800000u))) >> 16u;
+    U32x2(arg(1)).v[i] = uvec2(b.x | (b.y << 16u), b.z | (b.w << 16u));
 }
 #endif
 
