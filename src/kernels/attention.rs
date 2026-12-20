@@ -2149,8 +2149,35 @@ fn sdpa_decode_q8_gated_rows(
     )
 }
 
+/// Chunks of [`sdpa_verify_q8_gated`] as `(start, rows, len)`, where `len`
+/// is the last row's causal length. Only the single/split-kernel boundary
+/// (`len <= SDPA_SPLIT`) splits a batch: the split kernel takes every row's
+/// own causal prefix through its Z dimension and writes empty splits for
+/// the shorter rows, so rows past the boundary share one stage-1 dispatch
+/// and one combine barrier regardless of 64-key split boundaries.
+#[cfg(target_os = "linux")]
+fn verify_chunk_plan(pos: usize, m: usize) -> Vec<(usize, usize, usize)> {
+    if m == 0 {
+        return Vec::new();
+    }
+    if pos + m <= SDPA_SPLIT {
+        return vec![(0, m, pos + m)];
+    }
+    if pos + 1 > SDPA_SPLIT {
+        return vec![(0, m, pos + m)];
+    }
+    // Straddling the single-kernel boundary: rows up to `SDPA_SPLIT` take
+    // the single kernel, the rest the split kernel.
+    let first_rows = SDPA_SPLIT - pos;
+    vec![
+        (0, first_rows, SDPA_SPLIT),
+        (first_rows, m - first_rows, pos + m),
+    ]
+}
+
 /// Verify with the same Q8/NVFP4 dequantization, reduction order and gate as
-/// single-token decode. Split a batch only where decode changes its tiling.
+/// single-token decode. Split a batch only where decode changes its tiling
+/// (the single/split-kernel boundary at `SDPA_SPLIT` keys).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_verify_q8_gated<'c>(
@@ -2187,13 +2214,8 @@ pub fn sdpa_verify_q8_gated<'c>(
             .all(|t| t.dtype() == DType::BF16 && t.numel() == m * nq * d),
         "expected BF16 Q/gate/output"
     );
-    let mut start = 0;
     let mut offset = 0;
-    while start < m {
-        let first = pos + start + 1;
-        let limit = SDPA_SPLIT.max(first.next_multiple_of(SDPA_SPLIT64));
-        let rows = (limit - first + 1).min(m - start);
-        let len = pos + start + rows;
+    for (start, rows, len) in verify_chunk_plan(pos, m) {
         let n =
             if len <= SDPA_SPLIT { 0 } else { rows * nq * len.div_ceil(SDPA_SPLIT64) };
         let view = |t: &Tensor| t.view(start * nq * d, &[rows, nq, d]);
@@ -2213,7 +2235,6 @@ pub fn sdpa_verify_q8_gated<'c>(
                 &scratch.view(offset + n * d, &[n * 2])?,
             ),
         )?;
-        start += rows;
         offset += n * (d + 2);
     }
     Ok(())
