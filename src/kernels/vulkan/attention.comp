@@ -878,9 +878,14 @@ void main() {
     F32x4 part = F32x4(arg(0));
     for (uint s = 0; s < n; ++s) {
         vec2 st = vec2(stats.v[2 * (first + s)], stats.v[2 * (first + s) + 1]);
-        float w = exp(st.x - m);
-        l += w * st.y;
-        acc += w * part.v[(first + s) * 64 + d4];
+        // A tile past a row's keys holds `(-inf, 0)`; skip it (as
+        // `sdpa_rows_split_combine_bits` does) so stale scratch cannot
+        // poison the row through `0.0 * partials`.
+        if (st.y > 0.0) {
+            float w = exp(st.x - m);
+            l += w * st.y;
+            acc += w * part.v[(first + s) * 64 + d4];
+        }
     }
     uint64_t o_row = arg(1) + 2 * (uint64_t(row * nq + hq) * 256);
     U32x2(o_row).v[d4] = mat_bf16_words(acc / l);
@@ -1734,8 +1739,15 @@ void main() {
         for (uint s = 0; s < splits; ++s) m = max(m, stats.v[(hq * splits + s) * 2]);
         float l = 0.0;
         for (uint s = 0; s < splits; ++s) {
-            float w = stats.v[(hq * splits + s) * 2 + 1] * exp(stats.v[(hq * splits + s) * 2] - m);
-            l += w;
+            // Empty splits (a shorter row's trailing split) write
+            // `(-inf, 0)` and leave `partials` unwritten: skip them so a
+            // stale NaN/Inf in reused scratch cannot poison the head
+            // through `0.0 * partials`, and so `exp(-inf - m)` is never
+            // evaluated when every split is empty.
+            if (stats.v[(hq * splits + s) * 2 + 1] > 0.0) {
+                float w = stats.v[(hq * splits + s) * 2 + 1] * exp(stats.v[(hq * splits + s) * 2] - m);
+                l += w;
+            }
         }
         m_max = m;
         inv_l = 1.0 / l;
@@ -1748,7 +1760,9 @@ void main() {
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
         for (uint s = 0; s < splits; ++s) {
-            acc += exp(stats.v[(hq * splits + s) * 2] - m) * partials.v[s * D + d];
+            if (stats.v[(hq * splits + s) * 2 + 1] > 0.0) {
+                acc += exp(stats.v[(hq * splits + s) * 2] - m) * partials.v[s * D + d];
+            }
         }
 #if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
         // Round through bf16 before gating so output matches the unfused

@@ -57,6 +57,51 @@ fn decode_scratch_covers_every_route_to_max_seq() {
     );
 }
 
+/// Pure arithmetic: the verify chunk plan splits only at the
+/// single/split-kernel boundary (`SDPA_SPLIT`), never at a 64-key split
+/// boundary — the split kernel adjusts each row's causal length through
+/// its Z dimension. Runs on any device.
+#[cfg(target_os = "linux")]
+#[test]
+fn verify_chunk_plan_splits_only_at_single_kernel_boundary() {
+    assert_eq!(verify_chunk_plan(0, 0), Vec::new());
+    assert_eq!(verify_chunk_plan(0, 1), vec![(0, 1, 1)]);
+    assert_eq!(verify_chunk_plan(0, 16), vec![(0, 16, 16)]);
+    assert_eq!(verify_chunk_plan(255, 1), vec![(0, 1, 256)]);
+    assert_eq!(verify_chunk_plan(255, 2), vec![(0, 1, 256), (1, 1, 257)]);
+    assert_eq!(verify_chunk_plan(250, 16), vec![(0, 6, 256), (6, 10, 266)]);
+    assert_eq!(verify_chunk_plan(256, 16), vec![(0, 16, 272)]);
+    // Straddling a 64-key split boundary is one chunk: one stage-1
+    // dispatch and one combine barrier instead of two of each.
+    assert_eq!(verify_chunk_plan(316, 6), vec![(0, 6, 322)]);
+    assert_eq!(verify_chunk_plan(510, 6), vec![(0, 6, 516)]);
+    assert_eq!(verify_chunk_plan(8191, 1), vec![(0, 1, 8192)]);
+    for pos in [0usize, 63, 64, 127, 128, 191, 192, 255, 256, 257, 319, 320, 1000, 2048, 8191] {
+        for m in 1..=16usize {
+            if pos + m >= GQA_FOLD_MIN_CONTEXT {
+                continue;
+            }
+            let plan = verify_chunk_plan(pos, m);
+            assert!(plan.len() <= 2, "pos={pos} m={m}: {plan:?}");
+            let mut start = 0;
+            for (s, rows, len) in &plan {
+                assert_eq!(*s, start, "pos={pos} m={m}: {plan:?}");
+                assert_eq!(*len, pos + s + rows, "pos={pos} m={m}: {plan:?}");
+                assert!(*rows > 0, "pos={pos} m={m}: {plan:?}");
+                start += rows;
+            }
+            assert_eq!(start, m, "pos={pos} m={m}: {plan:?}");
+            if pos + 1 > SDPA_SPLIT {
+                assert_eq!(plan.len(), 1, "pos={pos} m={m}: {plan:?}");
+            }
+            if pos + m <= SDPA_SPLIT {
+                assert_eq!(plan.len(), 1, "pos={pos} m={m}: {plan:?}");
+                assert!(plan[0].2 <= SDPA_SPLIT);
+            }
+        }
+    }
+}
+
 #[test]
 fn production_split_route_boundaries_are_pinned() {
     let route = |len| {
@@ -1095,6 +1140,30 @@ pub(crate) fn q8_cache_of(
     kv_dequant_q8(ctx, &pass, &cache, &staged, max_seq).expect("dequant");
     pass.commit_wait().expect("commit");
     (cache, staged)
+}
+
+/// An NVFP4 cache `[kvh, max_seq, d]` whose first `len` positions hold
+/// `x`'s rows (`[kvh, max_seq, d]` f32, bf16-rounded) quantized by the GPU
+/// writer.
+fn nvfp4_cache_of(
+    ctx: &MetalContext,
+    x: &[f32],
+    (kvh, max_seq, d): (usize, usize, usize),
+    len: usize,
+) -> KvCache {
+    let cache = KvCache::zeros(ctx, KvFormat::Nvfp4, kvh, max_seq, d).expect("nvfp4 cache");
+    let mut rows = vec![0.0f32; len * kvh * d];
+    for h in 0..kvh {
+        for t in 0..len {
+            rows[(t * kvh + h) * d..(t * kvh + h + 1) * d]
+                .copy_from_slice(&x[(h * max_seq + t) * d..(h * max_seq + t + 1) * d]);
+        }
+    }
+    let rows = Tensor::from_f32_as_bf16(ctx, &rows, &[len, kvh, d]).expect("rows");
+    let pass = ctx.begin().expect("pass");
+    scatter_kv(ctx, &pass, &cache, &rows, 0).expect("scatter");
+    pass.commit_wait().expect("commit");
+    cache
 }
 
 /// Asserts a GPU-written q8 row equals the CPU q8_0 of `x`: the scales
@@ -2875,6 +2944,104 @@ fn sdpa_verify_q8_matches_individual_rows_bitwise() {
                 );
             }
         }
+    }
+}
+
+/// A reused verify scratch may hold NaN/Inf from a prior run. A batch
+/// straddling a 64-key split boundary leaves the trailing splits of its
+/// shorter rows unwritten (the split kernel writes `(-inf, 0)` stats and
+/// returns), so the combine must skip empty splits instead of multiplying
+/// stale partials by `0.0`. Stage 1 overwrites every split's stats, so a
+/// NaN-poisoned scratch differs from a zeroed one only in those unwritten
+/// partials: the outputs must still be bitwise identical.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_verify_q8_nan_poisoned_scratch_matches_clean() {
+    let ctx = MetalContext::new().unwrap();
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(713);
+    let (nq, kvh, d, cap, m) = (16usize, 2usize, 256usize, 524usize, 6usize);
+    let mut data =
+        |len| (0..len).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>();
+    let (k, _) = q8_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let (v, _) = q8_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let q = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let gate = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let numel = sdpa_rows_split_q8_scratch_numel(m, nq, d, cap);
+    let clean = Tensor::zeros(&ctx, &[numel], DType::F32).unwrap();
+    let poisoned =
+        Tensor::from_f32(&ctx, &vec![f32::NAN; numel], &[numel]).unwrap();
+    let out_clean = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+    let out_poisoned = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+    let scale = (d as f32).sqrt().recip();
+    for pos in [63, 256, 316, 319, 320, 510, 512] {
+        let pass = ctx.begin().unwrap();
+        sdpa_verify_q8_gated(&ctx, &pass, &q, &k, &v, &gate, &out_clean, pos, scale, &clean)
+            .unwrap();
+        pass.commit_wait().unwrap();
+        let pass = ctx.begin().unwrap();
+        sdpa_verify_q8_gated(
+            &ctx, &pass, &q, &k, &v, &gate, &out_poisoned, pos, scale, &poisoned,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        assert!(
+            out_clean.contents() == out_poisoned.contents(),
+            "pos={pos}: NaN-poisoned scratch changed the verify output"
+        );
+        assert!(
+            out_poisoned.to_f32().unwrap().iter().all(|x| x.is_finite()),
+            "pos={pos}: verify output contains NaN/Inf"
+        );
+    }
+}
+
+/// The NVFP4 twin of `sdpa_verify_q8_nan_poisoned_scratch_matches_clean`:
+/// the NVFP4 split kernel leaves the same empty-split partials unwritten
+/// and the combine is the same shader body.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_verify_nvfp4_nan_poisoned_scratch_matches_clean() {
+    let ctx = MetalContext::new().unwrap();
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(713);
+    let (nq, kvh, d, cap, m) = (16usize, 2usize, 256usize, 524usize, 6usize);
+    let mut data =
+        |len| (0..len).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>();
+    let k = nvfp4_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let v = nvfp4_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let q = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let gate = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let numel = sdpa_rows_split_q8_scratch_numel(m, nq, d, cap);
+    let clean = Tensor::zeros(&ctx, &[numel], DType::F32).unwrap();
+    let poisoned =
+        Tensor::from_f32(&ctx, &vec![f32::NAN; numel], &[numel]).unwrap();
+    let out_clean = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+    let out_poisoned = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+    let scale = (d as f32).sqrt().recip();
+    for pos in [63, 256, 316, 319, 320, 510, 512] {
+        let pass = ctx.begin().unwrap();
+        sdpa_verify_q8_gated(&ctx, &pass, &q, &k, &v, &gate, &out_clean, pos, scale, &clean)
+            .unwrap();
+        pass.commit_wait().unwrap();
+        let pass = ctx.begin().unwrap();
+        sdpa_verify_q8_gated(
+            &ctx, &pass, &q, &k, &v, &gate, &out_poisoned, pos, scale, &poisoned,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        assert!(
+            out_clean.contents() == out_poisoned.contents(),
+            "pos={pos}: NaN-poisoned scratch changed the NVFP4 verify output"
+        );
+        assert!(
+            out_poisoned.to_f32().unwrap().iter().all(|x| x.is_finite()),
+            "pos={pos}: NVFP4 verify output contains NaN/Inf"
+        );
     }
 }
 
