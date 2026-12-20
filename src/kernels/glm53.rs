@@ -614,7 +614,19 @@ pub(crate) fn repacked_q8_0_fits_u32(w: &QWeight) -> bool {
     repacked_q8_0_fits_i32(w.rows, w.cols)
 }
 
-fn cmat_q8_0_repacked_f32_variant(_rows: usize, _cols: usize) -> CmatKernel {
+fn cmat_q8_0_repacked_f32_variant(
+    _rows: usize,
+    _cols: usize,
+    m: usize,
+    mode: GemvMode,
+) -> CmatKernel {
+    if m == 1 && mode == GemvMode::Standard {
+        return CmatKernel {
+            name: "glm53_gemv_q8_0_repacked_m1_sk4",
+            rows_per_wg: 16,
+            tg: 128,
+        };
+    }
     if q8_repack_use_sk4() {
         CmatKernel {
             name: "glm53_cmat_q8_0_repacked_f32_n16_sk4",
@@ -1650,7 +1662,15 @@ pub fn gemv_cmat_q8_0_repacked_f32_sets(
     let cols = sets.first().map_or(0, |(w, _)| w.cols);
     let l =
         GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
-    gemv_cmat_q8_0_repacked_f32_sets_with_layout(ctx, pass, sets, x, m, l)
+    gemv_cmat_q8_0_repacked_f32_sets_with_layout(
+        ctx,
+        pass,
+        sets,
+        x,
+        m,
+        l,
+        GemvMode::WideVerify,
+    )
 }
 
 fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
@@ -1660,6 +1680,7 @@ fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
     x: &Tensor,
     m: usize,
     l: GemvLayout,
+    mode: GemvMode,
 ) -> Result<()> {
     ensure!(ctx.matrix_units(), "cmat_q8_0_repacked_f32 requires matrix units");
     ensure!(
@@ -1717,7 +1738,7 @@ fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
         );
         ensure!(
             ctx.max_workgroup_invocations()
-                >= cmat_q8_0_repacked_f32_variant(w.rows, w.cols).tg,
+                >= cmat_q8_0_repacked_f32_variant(w.rows, w.cols, m, mode).tg,
             "cmat_q8_0_repacked_f32 exceeds max_workgroup_invocations"
         );
         check_f32(&[y])?;
@@ -1736,11 +1757,10 @@ fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
             })?;
         ensure!(y.numel() >= min_y, "cmat_q8_0_repacked_f32 output of {}", y.numel());
     }
-    let first = cmat_q8_0_repacked_f32_variant(w0.rows, w0.cols);
-    if sets
-        .iter()
-        .all(|(w, _)| cmat_q8_0_repacked_f32_variant(w.rows, w.cols).name == first.name)
-    {
+    let first = cmat_q8_0_repacked_f32_variant(w0.rows, w0.cols, m, mode);
+    if sets.iter().all(|(w, _)| {
+        cmat_q8_0_repacked_f32_variant(w.rows, w.cols, m, mode).name == first.name
+    }) {
         return gemv_cmat_quant_group(ctx, pass, first, sets, x, m, l);
     }
     let mut dispatched = [false; 4];
@@ -1748,11 +1768,12 @@ fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
         if dispatched[i] {
             continue;
         }
-        let var = cmat_q8_0_repacked_f32_variant(sets[i].0.rows, sets[i].0.cols);
+        let var = cmat_q8_0_repacked_f32_variant(sets[i].0.rows, sets[i].0.cols, m, mode);
         let mut batch: Vec<GemvSet<'_>> = Vec::with_capacity(sets.len());
         for j in i..sets.len() {
             if !dispatched[j]
-                && cmat_q8_0_repacked_f32_variant(sets[j].0.rows, sets[j].0.cols).name
+                && cmat_q8_0_repacked_f32_variant(sets[j].0.rows, sets[j].0.cols, m, mode)
+                    .name
                     == var.name
             {
                 dispatched[j] = true;
@@ -2155,7 +2176,8 @@ pub(crate) fn cmat_quant_path(
         return None;
     }
     if key.is_repacked_q8_0() {
-        let variant = cmat_q8_0_repacked_f32_variant(w.rows, w.cols);
+        let variant =
+            cmat_q8_0_repacked_f32_variant(w.rows, w.cols, m, GemvMode::WideVerify);
         return (key.weight_dtype == GgmlType::Q8_0
             && w.cols >= 32
             && w.cols.is_multiple_of(32)
@@ -2708,7 +2730,7 @@ fn gemv_dispatch(
         );
     }
     if w0.layout == QWeightLayout::Q8_0NaxTile16x32 {
-        return gemv_cmat_q8_0_repacked_f32_sets_with_layout(ctx, pass, sets, x, m, l);
+        return gemv_cmat_q8_0_repacked_f32_sets_with_layout(ctx, pass, sets, x, m, l, mode);
     }
     if let Some(CmatQ8F32Split { eligible, rest }) =
         cmat_q8_0_f32_partition(ctx, w0, sets, x, m, l, max_rows, mode)

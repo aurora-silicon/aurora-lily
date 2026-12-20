@@ -9,6 +9,11 @@
 //           cooperative-matrix `MatB` lane order).
 //         - bytes 512..544: 16 x uint16_t f16 block scales (one 8-byte uvec2
 //           load per lane for its 4 output columns).
+//   - glm53_gemv_q8_0_repacked_m1_sk4:
+//       Pure-FP32 vectorized M=1 decode GEMV (`GemvMode::Standard`, 1..=4
+//       sets) streaming 544-byte tiles with coalesced 16B `uvec4` + 8B `uvec2`
+//       loads, exact biased-FP16 signed-int8 decode, 3x subgroup butterfly
+//       reductions, and 4-SG Split-K over 256B SMEM (zero Ozaki/NAX overhead).
 //   - glm53_cmat_q8_0_repacked_f32_n16_sk4 / _sk8 / _n32_sk4 / _n32_sk8:
 //       Ozaki FP32-accurate cooperative-matrix Q8_0 GEMV / small-batch GEMM
 //       (`M = 1..=16`, 1..=4 weight sets). Bit-identical arithmetic and
@@ -23,6 +28,7 @@
 #include "common.glsl"
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Rq8U16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Rq8F32x2RO { vec2 v[]; };
 
 // ===========================================================================
 // 1. Load-time GPU repacker: raw Q8_0 -> 544-byte NAX 16x32 tiles
@@ -73,6 +79,103 @@ void main() {
     if (lane_row == 0u) {
         U32x2(dst_addr + tile_byte + 512ul).v[lane_col >> 2u] =
             uvec2(dh[0] | (dh[1] << 16u), dh[2] | (dh[3] << 16u));
+    }
+}
+#elif defined(KERNEL_glm53_gemv_q8_0_repacked_m1_sk4)
+
+// ===========================================================================
+// 1b. M=1 pure-FP32 vectorized GEMV over repacked Q8_0NaxTile16x32 (1..4 sets)
+// ===========================================================================
+// Matches glm53_cmat_q8_0_repacked_f32_* ABI (Buffers 0 X, 1..4 W0..W3,
+// 5..8 Y0..Y3; Params 9 K, 10 M==1, 11 unused, 12..15 N0..N3, 16 x_stride,
+// 17 y_stride). Streams 544-byte tiles with 100% coalesced 16B uvec4 + 8B
+// uvec2 loads and exact biased-FP16 signed-int8 decode — zero Ozaki/NAX.
+shared vec4 rq8_m1_red[4][4];
+
+vec4 rq8_m1_i8x4(uint w) {
+    const uint p = w ^ 0x80808080u;
+    const f16vec2 lo = uint16BitsToFloat16(unpack16(0x64006400u | (p & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 hi = uint16BitsToFloat16(unpack16(0x64006400u | ((p >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    return vec4(float(lo.x), float(hi.x), float(lo.y), float(hi.y));
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + 15u) >> 4u;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+
+    const uint sg = gl_SubgroupID;
+    const uint nt = wg;
+    const uint col0 = nt * 16u;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lane_row = (lane & 6u) | ((lane >> 1u) & 8u);
+    const uint lane_col = ((lane & 1u) << 2u) | (lane & 8u);
+    const uint d_lane = lane_col >> 2u;
+
+    vec4 acc = vec4(0.0);
+    if (col0 < N) {
+        const uint K = arg_u32(9);
+        const uint n_blocks = K >> 5u;
+        const uint64_t W_addr = arg(1u + set);
+        Rq8F32x2RO x2 = Rq8F32x2RO(arg(0));
+        RO_U32x4 w4 = RO_U32x4(W_addr);
+        U32x2RO w2 = U32x2RO(W_addr);
+
+        const uint base_u4 = nt * n_blocks * 34u;
+        const uint lr_half = lane_row >> 1u;
+        uint w_idx = base_u4 + sg * 34u + lane;
+        uint d_idx = base_u4 * 2u + sg * 68u + 64u + d_lane;
+        uint x_idx = sg * 16u + lr_half;
+
+        for (uint blk = sg; blk < n_blocks; blk += 4u) {
+            const uvec4 q0 = w4.v[w_idx];
+            const uvec2 dh0 = w2.v[d_idx];
+            const vec2 x_lo = x2.v[x_idx];
+            const vec2 x_hi = x2.v[x_idx + 8u];
+            w_idx += 136u;
+            d_idx += 272u;
+            x_idx += 64u;
+
+            vec4 p = rq8_m1_i8x4(q0.x) * x_lo.x;
+            p = fma(rq8_m1_i8x4(q0.y), vec4(x_lo.y), p);
+            p = fma(rq8_m1_i8x4(q0.z), vec4(x_hi.x), p);
+            p = fma(rq8_m1_i8x4(q0.w), vec4(x_hi.y), p);
+            const vec4 d = vec4(unpackHalf2x16(dh0.x), unpackHalf2x16(dh0.y));
+            acc = fma(p, d, acc);
+        }
+
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 16u);
+    }
+
+    if (lane_row == 0u) {
+        rq8_m1_red[sg][d_lane] = acc;
+    }
+    barrier();
+    if (sg == 0u && col0 < N && lane < 4u) {
+        const vec4 sum = (rq8_m1_red[0][lane] + rq8_m1_red[1][lane])
+                       + (rq8_m1_red[2][lane] + rq8_m1_red[3][lane]);
+        const uint64_t Y_addr = arg(5u + set);
+        const uint col = col0 + lane * 4u;
+        if (col + 3u < N && (Y_addr & 15ul) == 0ul) {
+            F32x4(Y_addr).v[col >> 2u] = sum;
+        } else {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                if (col + j < N) {
+                    F32(Y_addr).v[col + j] = sum[j];
+                }
+            }
+        }
     }
 }
 #else
