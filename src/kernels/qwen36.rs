@@ -22,49 +22,37 @@ pub const GDN_DIM: usize = 128;
 const GDN_SCAN_COLS: usize = 16;
 /// The attention head width the kernels are written for.
 pub const HEAD_DIM: usize = 256;
-/// Maximum rows supported by [`gdn_step_wide`] and [`gdn_replay_batched`].
-pub const GDN_STEP_WIDE_MAX_ROWS: usize = 16;
+/// Maximum rows supported by [`gdn_replay_batched`].
+pub const GDN_REPLAY_BATCHED_MAX_ROWS: usize = 16;
 /// Number of `u64` device addresses per GDN layer in the batched replay
 /// pointer table (`qkv_base`, `conv_w`, `conv_state`, `ga_base`, `gb_base`,
 /// `ssm_a`, `dt_bias`, `s_state`).
 #[cfg(target_os = "linux")]
 pub const GDN_REPLAY_PTRS_PER_LAYER: usize = 8;
 
-/// Whether multi-layer batched GDN rollback replay is enabled on this device
-/// (Linux Vulkan, `max_workgroup_invocations >= 1024`, unless
-/// `LILY_QWEN36_GDN_REPLAY_BATCHED=0`).
-pub fn gdn_replay_batched_enabled(ctx: &MetalContext) -> bool {
+/// Maximum rows for which multi-layer batched GDN rollback replay beats the
+/// per-layer loop on this device (`0` when disabled or unsupported):
+/// - Matrix-unit GPUs (M5 Max): `16` (1.77x faster at 3 rows, 2.43x at 7 rows).
+/// - Non-matrix-unit GPUs (M4/M1): `4` (1.54x faster at 3 rows; at 5+ rows,
+///   barrier-free `k::gdn` beats 1024-thread workgroups on narrower GPUs).
+///
+/// Disable with `LILY_QWEN36_GDN_REPLAY_BATCHED=0`.
+pub fn gdn_replay_batched_max_rows(ctx: &MetalContext) -> usize {
     #[cfg(target_os = "linux")]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let env_on = *ENABLED.get_or_init(|| {
             std::env::var_os("LILY_QWEN36_GDN_REPLAY_BATCHED").is_none_or(|v| v != "0")
         });
-        env_on && ctx.max_workgroup_invocations() >= 1024
+        if !env_on || ctx.max_workgroup_invocations() < 1024 {
+            return 0;
+        }
+        if ctx.matrix_units() { GDN_REPLAY_BATCHED_MAX_ROWS } else { 4 }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = ctx;
-        false
-    }
-}
-
-/// Whether the fused wide GDN step (`m = 5..=16`) is enabled on this device
-/// (Linux Vulkan, `max_workgroup_invocations >= 1024`, unless
-/// `LILY_QWEN36_GDN_STEP_WIDE=0`).
-pub fn gdn_step_wide_enabled(ctx: &MetalContext) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let env_on = *ENABLED.get_or_init(|| {
-            std::env::var_os("LILY_QWEN36_GDN_STEP_WIDE").is_none_or(|v| v != "0")
-        });
-        env_on && ctx.max_workgroup_invocations() >= 1024
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = ctx;
-        false
+        0
     }
 }
 
@@ -1040,47 +1028,6 @@ pub fn gdn_step(
     )
 }
 
-/// Fused single-dispatch GDN step for `1..=16` rows (`qwen36_gdn_step_wide`):
-/// streams one token at a time through 2.0 KiB of shared memory and runs the
-/// gated RMSNorm in subgroup 0 with the exact reduction order of
-/// [`gdn_step`] and `qwen36_gdn_out`. Follow with a barrier and
-/// [`gdn_conv_window`].
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-pub fn gdn_step_wide(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    p: &GdnParams<'_>,
-    st: &GdnState<'_>,
-    snap: Option<&GdnSnapshot<'_>>,
-    qkv: &Tensor,
-    alpha: &Tensor,
-    beta: &Tensor,
-    z: &Tensor,
-    y: &Tensor,
-    m: usize,
-    k_heads: usize,
-    eps: f32,
-) -> Result<()> {
-    dispatch_gdn_step(
-        ctx,
-        pass,
-        "qwen36_gdn_step_wide",
-        GDN_STEP_WIDE_MAX_ROWS,
-        p,
-        st,
-        snap,
-        qkv,
-        alpha,
-        beta,
-        z,
-        y,
-        m,
-        k_heads,
-        eps,
-    )
-}
-
 /// Multi-layer batched GDN rollback replay (`qwen36_gdn_replay_batched`):
 /// replays `rows` (`1..=16`) accepted draft rows starting at `row_offset`
 /// across all `layers` GDN layers in a single dispatch using `ptrs` (8 `u64`
@@ -1105,8 +1052,8 @@ pub fn gdn_replay_batched(
         return Ok(());
     }
     ensure!(
-        rows <= GDN_STEP_WIDE_MAX_ROWS,
-        "gdn_replay_batched supports rows <= {GDN_STEP_WIDE_MAX_ROWS}, got {rows}"
+        rows <= GDN_REPLAY_BATCHED_MAX_ROWS,
+        "gdn_replay_batched supports rows <= {GDN_REPLAY_BATCHED_MAX_ROWS}, got {rows}"
     );
     ensure!(
         k_heads > 0 && v_heads.is_multiple_of(k_heads),
@@ -1157,8 +1104,8 @@ pub fn gdn_conv_window_batched(
         return Ok(());
     }
     ensure!(
-        rows <= GDN_STEP_WIDE_MAX_ROWS,
-        "gdn_conv_window_batched supports rows <= {GDN_STEP_WIDE_MAX_ROWS}, got {rows}"
+        rows <= GDN_REPLAY_BATCHED_MAX_ROWS,
+        "gdn_conv_window_batched supports rows <= {GDN_REPLAY_BATCHED_MAX_ROWS}, got {rows}"
     );
     ensure!(
         k_heads > 0 && v_heads.is_multiple_of(k_heads),

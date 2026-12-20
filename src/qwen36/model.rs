@@ -1639,27 +1639,8 @@ impl Qwen36Model {
             dt_bias: &w.dt_bias,
             norm: &w.norm,
         };
-        let wide_step = m > MAX_ROWS
-            && m <= k::GDN_STEP_WIDE_MAX_ROWS
-            && k::gdn_step_wide_enabled(ctx);
         if m <= MAX_ROWS {
             k::gdn_step(
-                ctx,
-                &pass,
-                &p,
-                st,
-                snap,
-                &input.qkv,
-                &input.ga,
-                &input.gb,
-                &input.z,
-                &sc.y,
-                m,
-                cfg.gdn_k_heads,
-                cfg.rms_eps,
-            )?;
-        } else if wide_step {
-            k::gdn_step_wide(
                 ctx,
                 &pass,
                 &p,
@@ -1702,7 +1683,7 @@ impl Qwen36Model {
             )?;
         }
         pass.memory_barrier()?;
-        if m <= MAX_ROWS || wide_step {
+        if m <= MAX_ROWS {
             k::gdn_conv_window(ctx, &pass, &p, st, snap, &input.qkv, m)?;
         }
 
@@ -2833,28 +2814,6 @@ impl Qwen36Model {
         }
         for run in rows.runs() {
             let (st, snap) = state(run.state, il, run.len)?;
-            #[cfg(target_os = "linux")]
-            if run.len > MAX_ROWS
-                && run.len <= k::GDN_STEP_WIDE_MAX_ROWS
-                && k::gdn_step_wide_enabled(ctx)
-            {
-                k::gdn_step_wide(
-                    ctx,
-                    pass,
-                    &p,
-                    &st,
-                    snap.as_ref(),
-                    &*run.packed(&input.qkv, cfg.gdn_qkv())?,
-                    &*run.packed(&input.ga, cfg.gdn_v_heads)?,
-                    &*run.packed(&input.gb, cfg.gdn_v_heads)?,
-                    &*run.packed(&input.z, cfg.gdn_inner())?,
-                    &*run.packed(&sc.y, cfg.gdn_inner())?,
-                    run.len,
-                    cfg.gdn_k_heads,
-                    cfg.rms_eps,
-                )?;
-                continue;
-            }
             k::gdn_step(
                 ctx,
                 pass,
@@ -2904,31 +2863,8 @@ impl Qwen36Model {
         let p = self.gdn_project(ctx, pass, sc, input, w, m)?;
         // Decode and verify rows: the conv, the delta rule and the gated
         // norm in one level (a threadgroup a value head).
-        #[cfg(target_os = "linux")]
-        let wide_step = m > MAX_ROWS
-            && m <= k::GDN_STEP_WIDE_MAX_ROWS
-            && k::gdn_step_wide_enabled(ctx);
-        #[cfg(not(target_os = "linux"))]
-        let wide_step = false;
         if m <= MAX_ROWS {
             k::gdn_step(
-                ctx,
-                pass,
-                &p,
-                st,
-                snap,
-                &input.qkv,
-                &input.ga,
-                &input.gb,
-                &input.z,
-                &sc.y,
-                m,
-                cfg.gdn_k_heads,
-                cfg.rms_eps,
-            )?;
-        } else if wide_step {
-            #[cfg(target_os = "linux")]
-            k::gdn_step_wide(
                 ctx,
                 pass,
                 &p,
@@ -2971,7 +2907,7 @@ impl Qwen36Model {
             )?;
         }
         pass.memory_barrier()?;
-        if m <= MAX_ROWS || wide_step {
+        if m <= MAX_ROWS {
             // The step only read the conv window; it moves beside the output
             // projection, which does not read it.
             k::gdn_conv_window(ctx, pass, &p, st, snap, &input.qkv, m)?;
@@ -3004,15 +2940,14 @@ impl Qwen36Model {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
-        if rows <= k::GDN_STEP_WIDE_MAX_ROWS && k::gdn_replay_batched_enabled(ctx) {
+        if rows <= k::gdn_replay_batched_max_rows(ctx) {
             let row_offset = offset + 1;
             let qkv_w = cfg.gdn_qkv();
             let v_heads = cfg.gdn_v_heads;
             let s_len = v_heads * k::GDN_DIM * k::GDN_DIM;
             let need_rows = row_offset + rows;
-            let mut addrs = Vec::with_capacity(
-                self.layers.len() * k::GDN_REPLAY_PTRS_PER_LAYER,
-            );
+            let mut addrs =
+                Vec::with_capacity(self.layers.len() * k::GDN_REPLAY_PTRS_PER_LAYER);
             let mut gdn_layers = 0usize;
             for ((layer, state), input) in
                 self.layers.iter().zip(&st.layers).zip(&sc.replay)
