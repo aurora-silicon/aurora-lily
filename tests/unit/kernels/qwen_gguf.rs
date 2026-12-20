@@ -7376,7 +7376,10 @@ fn moe_router_topk_group_e8_matches_unfused() {
 }
 
 /// Fused SwiGLU + Q8_0 GEMV (`gemv_q8_0_from_swiglu`) matches unfused
-/// `silu_mul_bf16` + `gemv_sets` bit-for-bit across `m = 1..=8`.
+/// `silu_mul_bf16` + `gemv_sets` across `m = 1..=8`: bit-for-bit on G16 when
+/// `gemv_sets` uses the same G16 Q8_0 reduction order, and within BF16
+/// rounding (plus bit-for-bit row invariance across `m = 1..=8`) when
+/// `gemv_sets` routes through exact-F32 NAX `qg_cmat_q8_0`.
 #[cfg(target_os = "linux")]
 #[test]
 fn gemv_q8_0_from_swiglu_matches_unfused() {
@@ -7385,9 +7388,21 @@ fn gemv_q8_0_from_swiglu_matches_unfused() {
     let (n, k) = (64usize, 512usize);
     let raw_w = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
     let w = QWeight::from_bytes(&ctx, &raw_w, GgmlType::Q8_0, k, n).unwrap();
+    let (_, t_gate_all) = bf16_input(&ctx, &mut rng, GEMV_MAX_ROWS_WIDE * k);
+    let (_, t_up_all) = bf16_input(&ctx, &mut rng, GEMV_MAX_ROWS_WIDE * k);
+    let mut ref_m1_rows: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_WIDE);
+    for r in 0..GEMV_MAX_ROWS_WIDE {
+        let g_r = t_gate_all.view(r * k, &[1, k]).unwrap();
+        let u_r = t_up_all.view(r * k, &[1, k]).unwrap();
+        let y_r = Tensor::zeros(&ctx, &[1, n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemv_q8_0_from_swiglu(&ctx, p, &g_r, &u_r, &w, &y_r, 1).unwrap();
+        });
+        ref_m1_rows.push(y_r.raw_bytes().to_vec());
+    }
     for m in 1..=GEMV_MAX_ROWS_WIDE {
-        let (_, t_gate) = bf16_input(&ctx, &mut rng, m * k);
-        let (_, t_up) = bf16_input(&ctx, &mut rng, m * k);
+        let t_gate = t_gate_all.view(0, &[m, k]).unwrap();
+        let t_up = t_up_all.view(0, &[m, k]).unwrap();
         let t_act = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
         let y_ref = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
         let y_fused = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
@@ -7398,16 +7413,32 @@ fn gemv_q8_0_from_swiglu_matches_unfused() {
             gemv_sets(&ctx, p, &t_act, &[(&w, &y_ref)], m, k, None).unwrap();
             gemv_q8_0_from_swiglu(&ctx, p, &t_gate, &t_up, &w, &y_fused, m).unwrap();
         });
-        assert_eq!(
-            y_fused.raw_bytes(),
-            y_ref.raw_bytes(),
-            "gemv_q8_0_from_swiglu m={m}"
-        );
+        let fused_bytes = y_fused.raw_bytes();
+        for (r, want_row) in ref_m1_rows.iter().enumerate().take(m) {
+            assert_eq!(
+                &fused_bytes[r * n * 2..(r + 1) * n * 2],
+                want_row.as_slice(),
+                "gemv_q8_0_from_swiglu m={m} row={r} not bit-exact with m=1"
+            );
+        }
+        if ctx.matrix_units() && cmat_q8_0_auto_allowed(m) {
+            assert_close(
+                &y_fused.to_f32().unwrap(),
+                &y_ref.to_f32().unwrap(),
+                2e-2,
+                2e-2,
+            );
+        } else {
+            assert_eq!(fused_bytes, y_ref.raw_bytes(), "gemv_q8_0_from_swiglu m={m}");
+        }
     }
 }
 
 /// Fused Q8_0 GEMV + HC inject (`gemv_q8_0_hc_inject`) matches unfused
-/// `gemv_sets` + `hc_inject_bf16` bit-for-bit across `m = 1..=8`.
+/// `gemv_sets` + `hc_inject_bf16` across `m = 1..=8`: bit-for-bit on G16 when
+/// `gemv_sets` uses the same G16 Q8_0 reduction order, and within BF16
+/// rounding (plus bit-for-bit row invariance across `m = 1..=8`) when
+/// `gemv_sets` routes through exact-F32 NAX `qg_cmat_q8_0`.
 #[cfg(target_os = "linux")]
 #[test]
 fn gemv_q8_0_hc_inject_matches_unfused() {
@@ -7416,12 +7447,41 @@ fn gemv_q8_0_hc_inject_matches_unfused() {
     let (h, k, g) = (64usize, 256usize, 4usize);
     let raw_w = random_blocks(&mut rng, GgmlType::Q8_0, h * k);
     let w = QWeight::from_bytes(&ctx, &raw_w, GgmlType::Q8_0, k, h).unwrap();
+    let (_, t_x_all) = bf16_input(&ctx, &mut rng, GEMV_MAX_ROWS_WIDE * k);
+    let (_, t_inj_all) = bf16_input(&ctx, &mut rng, GEMV_MAX_ROWS_WIDE * g);
+    let (h_vals_all, _) = bf16_input(&ctx, &mut rng, GEMV_MAX_ROWS_WIDE * g * h);
+    let mut ref_m1_rows: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_WIDE);
+    for r in 0..GEMV_MAX_ROWS_WIDE {
+        let x_r = t_x_all.view(r * k, &[1, k]).unwrap();
+        let inj_r = t_inj_all.view(r * g, &[1, g]).unwrap();
+        let h_r = Tensor::from_f32_as_bf16(
+            &ctx,
+            &h_vals_all[r * g * h..(r + 1) * g * h],
+            &[1, g * h],
+        )
+        .unwrap();
+        run(&ctx, |p| {
+            gemv_q8_0_hc_inject(
+                &ctx,
+                p,
+                &x_r,
+                &w,
+                HcInjectTarget { hyper: &h_r, inj: &inj_r, g },
+                1,
+            )
+            .unwrap();
+        });
+        ref_m1_rows.push(h_r.raw_bytes().to_vec());
+    }
     for m in 1..=GEMV_MAX_ROWS_WIDE {
-        let (_, t_x) = bf16_input(&ctx, &mut rng, m * k);
-        let (_, t_inj) = bf16_input(&ctx, &mut rng, m * g);
-        let (h_vals, t_hyper_ref) = bf16_input(&ctx, &mut rng, m * g * h);
+        let t_x = t_x_all.view(0, &[m, k]).unwrap();
+        let t_inj = t_inj_all.view(0, &[m, g]).unwrap();
+        let t_hyper_ref =
+            Tensor::from_f32_as_bf16(&ctx, &h_vals_all[..m * g * h], &[m, g * h])
+                .unwrap();
         let t_hyper_fused =
-            Tensor::from_f32_as_bf16(&ctx, &h_vals, &[m, g * h]).unwrap();
+            Tensor::from_f32_as_bf16(&ctx, &h_vals_all[..m * g * h], &[m, g * h])
+                .unwrap();
         let t_branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
         run(&ctx, |p| {
             gemv_sets(&ctx, p, &t_x, &[(&w, &t_branch)], m, k, None).unwrap();
@@ -7446,11 +7506,29 @@ fn gemv_q8_0_hc_inject_matches_unfused() {
             )
             .unwrap();
         });
-        assert_eq!(
-            t_hyper_fused.raw_bytes(),
-            t_hyper_ref.raw_bytes(),
-            "gemv_q8_0_hc_inject m={m}"
-        );
+        let fused_bytes = t_hyper_fused.raw_bytes();
+        let row_bytes = g * h * 2;
+        for (r, want_row) in ref_m1_rows.iter().enumerate().take(m) {
+            assert_eq!(
+                &fused_bytes[r * row_bytes..(r + 1) * row_bytes],
+                want_row.as_slice(),
+                "gemv_q8_0_hc_inject m={m} row={r} not bit-exact with m=1"
+            );
+        }
+        if ctx.matrix_units() && cmat_q8_0_auto_allowed(m) {
+            assert_close(
+                &t_hyper_fused.to_f32().unwrap(),
+                &t_hyper_ref.to_f32().unwrap(),
+                2e-2,
+                2e-2,
+            );
+        } else {
+            assert_eq!(
+                fused_bytes,
+                t_hyper_ref.raw_bytes(),
+                "gemv_q8_0_hc_inject m={m}"
+            );
+        }
     }
 }
 
@@ -8267,16 +8345,16 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
         let y_stride = case.y_stride_pad.map(|p| max_n + p);
 
         let mut ws = Vec::with_capacity(case.rows.len());
-        let mut ws_bf16_f32 = Vec::with_capacity(case.rows.len());
+        let mut ws_f32 = Vec::with_capacity(case.rows.len());
         for &n in case.rows {
             let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
-            let w_bf16_f32: Vec<f32> = decode(GgmlType::Q8_0, &raw)
-                .into_iter()
-                .map(|v| bf16::from_f32(v).to_f32())
-                .collect();
+            // Exact-F32 scale path: int8 weights are exact in BF16 and the
+            // per-block FP16 scale is applied in FP32, so GPU results match
+            // exact FP32 Q8_0 decode without BF16 weight rounding.
+            let w_f32: Vec<f32> = decode(GgmlType::Q8_0, &raw);
             let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
             ws.push(w);
-            ws_bf16_f32.push(w_bf16_f32);
+            ws_f32.push(w_f32);
         }
 
         // Prepare 16 BF16 activation rows with explicit stride padding.
@@ -8320,12 +8398,12 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 let elem_bytes = if dt == DType::BF16 { 2 } else { 4 };
                 ref_bytes[s].push(bytes[..n * elem_bytes].to_vec());
 
-                // CPU parity check against Q8_0 weights decoded to BF16 with BF16 X.
+                // CPU parity check against exact-F32 Q8_0 weights with BF16 X.
                 let vals = y.to_f32().unwrap();
                 let x_row = &x_host[r * x_stride..r * x_stride + k];
                 let check_n = n.min(case.check_cpu_rows);
                 for col in 0..check_n {
-                    let want = dot(&ws_bf16_f32[s][col * k..(col + 1) * k], x_row);
+                    let want = dot(&ws_f32[s][col * k..(col + 1) * k], x_row);
                     let got = vals[col];
                     let tol = if dt == DType::BF16 {
                         2.0 * (want.abs() * (1.0 / 128.0)).max(1e-5)
@@ -8357,8 +8435,8 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 .expect("cmat_q8_0_select must match");
             assert_eq!(sel.0, case.expected_kernel, "{} m={m}", case.label);
             run(&ctx, |p| {
-                if m > GEMV_MAX_ROWS_WIDE {
-                    // m = 9..=16 must auto-route through gemv_sets.
+                if cmat_q8_0_auto_allowed(m) {
+                    // Auto-routed m values must go through gemv_sets directly.
                     gemv_sets(&ctx, p, &x_all, &sets, m, x_stride, y_stride).unwrap();
                 } else {
                     assert!(
@@ -8581,6 +8659,654 @@ fn qg_cmat_q8_0_timing() {
                     bytes / per_cmat / 1e9,
                 );
             }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn qg_cmat_hc_matches_cpu_and_is_row_invariant_m1_to_m16() {
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+        || cmat_hc_mode() == CmatHcMode::Off
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xC4A7_4C01);
+    let (eps, w_bias) = (1e-6f32, 1.0f32);
+
+    struct HcCase {
+        label: &'static str,
+        h: usize,
+        g: usize,
+        r: usize,
+        ni: usize,
+        down_ty: GgmlType,
+        up_ty: GgmlType,
+    }
+    let cases = [
+        HcCase {
+            label: "qwen4_q8_bf16_g4_inj4",
+            h: 256,
+            g: 4,
+            r: 64,
+            ni: 4,
+            down_ty: GgmlType::Q8_0,
+            up_ty: GgmlType::Bf16,
+        },
+        HcCase {
+            label: "q8_bf16_g3_no_inj",
+            h: 96,
+            g: 3,
+            r: 64,
+            ni: 0,
+            down_ty: GgmlType::Q8_0,
+            up_ty: GgmlType::Bf16,
+        },
+        HcCase {
+            label: "q8_bf16_g1_inj1",
+            h: 64,
+            g: 1,
+            r: 64,
+            ni: 1,
+            down_ty: GgmlType::Q8_0,
+            up_ty: GgmlType::Bf16,
+        },
+        HcCase {
+            label: "q8_q8_g4_r32_inj3",
+            h: 64,
+            g: 4,
+            r: 32,
+            ni: 3,
+            down_ty: GgmlType::Q8_0,
+            up_ty: GgmlType::Q8_0,
+        },
+        HcCase {
+            label: "bf16_bf16_g4_r64_inj4",
+            h: 128,
+            g: 4,
+            r: 64,
+            ni: 4,
+            down_ty: GgmlType::Bf16,
+            up_ty: GgmlType::Bf16,
+        },
+    ];
+
+    for case in cases {
+        let wide = case.g * case.h;
+        let inv_g = 1.0f32 / case.g as f32;
+        let raw_down = random_blocks(&mut rng, case.down_ty, case.r * wide);
+        let down_f32 = decode(case.down_ty, &raw_down);
+        let w_down =
+            QWeight::from_bytes(&ctx, &raw_down, case.down_ty, wide, case.r).unwrap();
+
+        let (w_inj, inj_f32) = if case.ni > 0 {
+            let raw_inj = random_blocks(&mut rng, case.down_ty, case.ni * wide);
+            let f32_v = decode(case.down_ty, &raw_inj);
+            let w = QWeight::from_bytes(&ctx, &raw_inj, case.down_ty, wide, case.ni)
+                .unwrap();
+            (Some(w), Some(f32_v))
+        } else {
+            (None, None)
+        };
+
+        let raw_up = random_blocks(&mut rng, case.up_ty, wide * case.r);
+        let up_f32 = decode(case.up_ty, &raw_up);
+        let w_up =
+            QWeight::from_bytes(&ctx, &raw_up, case.up_ty, case.r, wide).unwrap();
+
+        let (_, norm) = bf16_input(&ctx, &mut rng, wide);
+        let mut hyper_host = Vec::with_capacity(GEMV_MAX_ROWS_CMAT * wide);
+        for _ in 0..GEMV_MAX_ROWS_CMAT * wide {
+            hyper_host.push(bf16::from_f32(rng.gen_range(-1.0..1.0)).to_f32());
+        }
+        let hyper_all =
+            Tensor::from_f32_as_bf16(&ctx, &hyper_host, &[GEMV_MAX_ROWS_CMAT, wide])
+                .unwrap();
+
+        let out_hn_chk =
+            Tensor::zeros(&ctx, &[GEMV_MAX_ROWS_CMAT, wide], DType::BF16).unwrap();
+        let out_act_chk =
+            Tensor::zeros(&ctx, &[GEMV_MAX_ROWS_CMAT, case.r], DType::BF16).unwrap();
+        assert_eq!(
+            hc_read_fast_max_rows(
+                &ctx,
+                &w_down,
+                &w_up,
+                w_inj.as_ref(),
+                &out_hn_chk,
+                &out_act_chk,
+                case.h,
+                case.g,
+            ),
+            GEMV_MAX_ROWS_CMAT,
+            "{} must qualify for m=16 NAX HC",
+            case.label
+        );
+
+        // Run m = 1 for all 16 rows as the bit-exact reference and check CPU parity.
+        let mut ref_act: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_CMAT);
+        let mut ref_inj: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_CMAT);
+        let mut ref_mixed: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_CMAT);
+        for row in 0..GEMV_MAX_ROWS_CMAT {
+            let hyper_r = hyper_all.view(row * wide, &[1, wide]).unwrap();
+            let out_hn = Tensor::zeros(&ctx, &[1, wide], DType::BF16).unwrap();
+            let out_act = Tensor::zeros(&ctx, &[1, case.r], DType::BF16).unwrap();
+            let out_inj =
+                Tensor::zeros(&ctx, &[1, case.ni.max(1)], DType::BF16).unwrap();
+            let mixed = Tensor::zeros(&ctx, &[1, case.h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                hc_read_fast_q8_0(
+                    &ctx,
+                    p,
+                    &hyper_r,
+                    None,
+                    &norm,
+                    &w_down,
+                    w_inj.as_ref(),
+                    &w_up,
+                    &out_hn,
+                    &out_act,
+                    &out_inj,
+                    &mixed,
+                    case.h,
+                    case.g,
+                    eps,
+                    w_bias,
+                    1,
+                )
+                .unwrap();
+            });
+            ref_act.push(out_act.raw_bytes().to_vec());
+            ref_inj.push(out_inj.raw_bytes()[..case.ni * 2].to_vec());
+            ref_mixed.push(mixed.raw_bytes().to_vec());
+
+            // Check CPU parity against the exact `out_hn` produced by Step 1.
+            let hn_vals = out_hn.to_f32().unwrap();
+            let act_vals = out_act.to_f32().unwrap();
+            let mut act_cpu = vec![0.0f32; case.r];
+            for o in 0..case.r {
+                let s = dot(&down_f32[o * wide..(o + 1) * wide], &hn_vals);
+                let v = bf16::from_f32(s).to_f32() * inv_g;
+                act_cpu[o] = bf16::from_f32(v / (1.0 + (-v).exp())).to_f32();
+                let tol = (act_cpu[o].abs() * 0.02).max(2e-2);
+                assert!(
+                    (act_vals[o] - act_cpu[o]).abs() <= tol,
+                    "{} row={row} act[{o}]: got={} want={} tol={tol}",
+                    case.label,
+                    act_vals[o],
+                    act_cpu[o]
+                );
+            }
+            if let Some(ref f32_v) = inj_f32 {
+                let inj_vals = out_inj.to_f32().unwrap();
+                for o in 0..case.ni {
+                    let want =
+                        bf16::from_f32(dot(&f32_v[o * wide..(o + 1) * wide], &hn_vals))
+                            .to_f32();
+                    let tol = (want.abs() * 0.02).max(2e-2);
+                    assert!(
+                        (inj_vals[o] - want).abs() <= tol,
+                        "{} row={row} inj[{o}]: got={} want={} tol={tol}",
+                        case.label,
+                        inj_vals[o],
+                        want
+                    );
+                }
+            }
+            let mixed_vals = mixed.to_f32().unwrap();
+            for (col, &got_mix) in mixed_vals.iter().enumerate().take(case.h) {
+                let mut sum = 0.0f32;
+                for g in 0..case.g {
+                    let idx = g * case.h + col;
+                    let logit =
+                        dot(&up_f32[idx * case.r..(idx + 1) * case.r], &act_vals);
+                    let w = 1.0 / (1.0 + (-bf16::from_f32(logit).to_f32()).exp());
+                    sum += w * hn_vals[idx];
+                }
+                let want = bf16::from_f32(sum * inv_g).to_f32();
+                let tol = (want.abs() * 0.02).max(2e-2);
+                assert!(
+                    (got_mix - want).abs() <= tol,
+                    "{} row={row} mixed[{col}]: got={got_mix} want={want} tol={tol}",
+                    case.label,
+                );
+            }
+        }
+
+        // Verify strict bit-for-bit row invariance across m = 2..=16.
+        for m in [2usize, 3, 4, 5, 7, 8, 9, 12, 16] {
+            let hyper_m = hyper_all.view(0, &[m, wide]).unwrap();
+            let out_hn = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+            let out_act = Tensor::zeros(&ctx, &[m, case.r], DType::BF16).unwrap();
+            let out_inj =
+                Tensor::zeros(&ctx, &[m, case.ni.max(1)], DType::BF16).unwrap();
+            let mixed = Tensor::zeros(&ctx, &[m, case.h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                hc_read_fast_q8_0(
+                    &ctx,
+                    p,
+                    &hyper_m,
+                    None,
+                    &norm,
+                    &w_down,
+                    w_inj.as_ref(),
+                    &w_up,
+                    &out_hn,
+                    &out_act,
+                    &out_inj,
+                    &mixed,
+                    case.h,
+                    case.g,
+                    eps,
+                    w_bias,
+                    m,
+                )
+                .unwrap();
+            });
+            let act_bytes = out_act.raw_bytes();
+            let inj_bytes = out_inj.raw_bytes();
+            let mix_bytes = mixed.raw_bytes();
+            for r in 0..m {
+                assert_eq!(
+                    &act_bytes[r * case.r * 2..(r + 1) * case.r * 2],
+                    ref_act[r].as_slice(),
+                    "{} m={m} row={r} act not bit-exact with m=1",
+                    case.label
+                );
+                if case.ni > 0 {
+                    assert_eq!(
+                        &inj_bytes[r * case.ni * 2..(r + 1) * case.ni * 2],
+                        ref_inj[r].as_slice(),
+                        "{} m={m} row={r} inj not bit-exact with m=1",
+                        case.label
+                    );
+                }
+                assert_eq!(
+                    &mix_bytes[r * case.h * 2..(r + 1) * case.h * 2],
+                    ref_mixed[r].as_slice(),
+                    "{} m={m} row={r} mixed not bit-exact with m=1",
+                    case.label
+                );
+            }
+        }
+    }
+
+    // Verify sk16 and sk32 Q8_0 down kernels both match CPU parity (and sk16
+    // runs cleanly even when the default mode picks sk32).
+    if ctx.max_workgroup_invocations() >= 1024 {
+        let (h, g, r, ni, m) = (128usize, 4usize, 64usize, 4usize, 8usize);
+        let wide = g * h;
+        let inv_g = 1.0f32 / g as f32;
+        let raw_down = random_blocks(&mut rng, GgmlType::Q8_0, r * wide);
+        let raw_inj = random_blocks(&mut rng, GgmlType::Q8_0, ni * wide);
+        let w_down =
+            QWeight::from_bytes(&ctx, &raw_down, GgmlType::Q8_0, wide, r).unwrap();
+        let w_inj =
+            QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, ni).unwrap();
+        let (_, hn) = bf16_input(&ctx, &mut rng, m * wide);
+        let act_sk16 = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
+        let inj_sk16 = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
+        let act_sk32 = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
+        let inj_sk32 = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
+        let p_sk16 = ctx
+            .pipeline("qg_cmat_hc_down_silu_q8_0_n8_sk16", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let p_sk32 = ctx
+            .pipeline("qg_cmat_hc_down_silu_q8_0_n8_sk32", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        run(&ctx, |p| {
+            p.dispatch_at(
+                &p_sk16,
+                &[
+                    hn.binding(),
+                    w_down.t.binding(),
+                    w_inj.t.binding(),
+                    act_sk16.binding(),
+                    inj_sk16.binding(),
+                ],
+                &[
+                    &u32_bytes(wide),
+                    &u32_bytes(r),
+                    &u32_bytes(ni),
+                    &u32_bytes(m),
+                    &u32_bytes(w_down.row_bytes),
+                    &u32_bytes(w_inj.row_bytes),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
+                    threadgroup: (512, 1, 1),
+                },
+            )
+            .unwrap();
+            p.dispatch_at(
+                &p_sk32,
+                &[
+                    hn.binding(),
+                    w_down.t.binding(),
+                    w_inj.t.binding(),
+                    act_sk32.binding(),
+                    inj_sk32.binding(),
+                ],
+                &[
+                    &u32_bytes(wide),
+                    &u32_bytes(r),
+                    &u32_bytes(ni),
+                    &u32_bytes(m),
+                    &u32_bytes(w_down.row_bytes),
+                    &u32_bytes(w_inj.row_bytes),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
+                    threadgroup: (1024, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        assert_close(
+            &act_sk16.to_f32().unwrap(),
+            &act_sk32.to_f32().unwrap(),
+            2e-2,
+            2e-2,
+        );
+        assert_close(
+            &inj_sk16.to_f32().unwrap(),
+            &inj_sk32.to_f32().unwrap(),
+            2e-2,
+            2e-2,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn qg_cmat_hc_timing() {
+    let ctx = ctx();
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x4C_7131);
+    let repeat = timing_repeat();
+    let (h, g, r, ni) = (2048usize, 4usize, 256usize, 4usize);
+    let wide = g * h;
+    let inv_g = 1.0f32 / g as f32;
+    let copies = 4usize;
+
+    let downs_q8: Vec<QWeight> = (0..copies)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, r * wide);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, wide, r).unwrap()
+        })
+        .collect();
+    let injs_q8: Vec<QWeight> = (0..copies)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, ni * wide);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, wide, ni).unwrap()
+        })
+        .collect();
+    let downs_bf16: Vec<QWeight> = (0..copies)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Bf16, r * wide);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, wide, r).unwrap()
+        })
+        .collect();
+    let injs_bf16: Vec<QWeight> = (0..copies)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Bf16, ni * wide);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, wide, ni).unwrap()
+        })
+        .collect();
+    let ups_bf16: Vec<QWeight> = (0..copies)
+        .map(|_| {
+            let raw = random_blocks(&mut rng, GgmlType::Bf16, wide * r);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, r, wide).unwrap()
+        })
+        .collect();
+
+    let p_down_sk32 = ctx
+        .pipeline("qg_cmat_hc_down_silu_q8_0_n8_sk32", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_down_sk16 = ctx
+        .pipeline("qg_cmat_hc_down_silu_q8_0_n8_sk16", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_down_bf16 = ctx
+        .pipeline("qg_cmat_hc_down_silu_bf16_n8_sk16", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_up_bf =
+        ctx.pipeline("qg_cmat_hc_up_mix_hn_bf16", SOURCE, MslVersion::V3_1).unwrap();
+
+    let q8_down_bytes = ((r + ni) * downs_q8[0].row_bytes) as f64;
+    let bf_down_bytes = ((r + ni) * downs_bf16[0].row_bytes) as f64;
+    let bf_up_bytes = (wide * ups_bf16[0].row_bytes) as f64;
+
+    for m in [1usize, 4, 8, 16] {
+        let (_, hn) = bf16_input(&ctx, &mut rng, m * wide);
+        let (_, act_in) = bf16_input(&ctx, &mut rng, m * r);
+        let out_act = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
+        let out_inj = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
+        let mixed = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+
+        let t_sk32 = best_pass(&ctx, repeat, |p, i| {
+            let c = i % copies;
+            p.dispatch_at(
+                &p_down_sk32,
+                &[
+                    hn.binding(),
+                    downs_q8[c].t.binding(),
+                    injs_q8[c].t.binding(),
+                    out_act.binding(),
+                    out_inj.binding(),
+                ],
+                &[
+                    &u32_bytes(wide),
+                    &u32_bytes(r),
+                    &u32_bytes(ni),
+                    &u32_bytes(m),
+                    &u32_bytes(downs_q8[c].row_bytes),
+                    &u32_bytes(injs_q8[c].row_bytes),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
+                    threadgroup: (1024, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        let t_sk16 = best_pass(&ctx, repeat, |p, i| {
+            let c = i % copies;
+            p.dispatch_at(
+                &p_down_sk16,
+                &[
+                    hn.binding(),
+                    downs_q8[c].t.binding(),
+                    injs_q8[c].t.binding(),
+                    out_act.binding(),
+                    out_inj.binding(),
+                ],
+                &[
+                    &u32_bytes(wide),
+                    &u32_bytes(r),
+                    &u32_bytes(ni),
+                    &u32_bytes(m),
+                    &u32_bytes(downs_q8[c].row_bytes),
+                    &u32_bytes(injs_q8[c].row_bytes),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
+                    threadgroup: (512, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        let t_dbf16 = best_pass(&ctx, repeat, |p, i| {
+            let c = i % copies;
+            p.dispatch_at(
+                &p_down_bf16,
+                &[
+                    hn.binding(),
+                    downs_bf16[c].t.binding(),
+                    injs_bf16[c].t.binding(),
+                    out_act.binding(),
+                    out_inj.binding(),
+                ],
+                &[
+                    &u32_bytes(wide),
+                    &u32_bytes(r),
+                    &u32_bytes(ni),
+                    &u32_bytes(m),
+                    &u32_bytes(downs_bf16[c].row_bytes),
+                    &u32_bytes(injs_bf16[c].row_bytes),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (r.div_ceil(8) + ni.div_ceil(8), 1, 1),
+                    threadgroup: (512, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        let t_ubf = best_pass(&ctx, repeat, |p, i| {
+            let c = i % copies;
+            p.dispatch_at(
+                &p_up_bf,
+                &[
+                    act_in.binding(),
+                    ups_bf16[c].t.binding(),
+                    hn.binding(),
+                    mixed.binding(),
+                ],
+                &[
+                    &u32_bytes(h),
+                    &u32_bytes(g),
+                    &u32_bytes(r),
+                    &u32_bytes(m),
+                    &u32_bytes(ups_bf16[c].row_bytes),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (h.div_ceil(16), 1, 1),
+                    threadgroup: (128, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+
+        if m <= GEMV_MAX_ROWS_WIDE {
+            const G16_DOWN_Q8: [&str; 8] = [
+                "qg_hc_down_silu_q8_0_i8_m1",
+                "qg_hc_down_silu_q8_0_i8_m2",
+                "qg_hc_down_silu_q8_0_i8_m3",
+                "qg_hc_down_silu_q8_0_i8_m4",
+                "qg_hc_down_silu_q8_0_i8_m5",
+                "qg_hc_down_silu_q8_0_i8_m6",
+                "qg_hc_down_silu_q8_0_i8_m7",
+                "qg_hc_down_silu_q8_0_i8_m8",
+            ];
+            const G16_UP_BF16: [&str; 8] = [
+                "qg_hc_up_mix_hn_bf16_m1",
+                "qg_hc_up_mix_hn_bf16_m2",
+                "qg_hc_up_mix_hn_bf16_m3",
+                "qg_hc_up_mix_hn_bf16_m4",
+                "qg_hc_up_mix_hn_bf16_m5",
+                "qg_hc_up_mix_hn_bf16_m6",
+                "qg_hc_up_mix_hn_bf16_m7",
+                "qg_hc_up_mix_hn_bf16_m8",
+            ];
+            let g16_down_q8 =
+                ctx.pipeline(G16_DOWN_Q8[m - 1], SOURCE, MslVersion::V3_1).unwrap();
+            let g16_up_bf =
+                ctx.pipeline(G16_UP_BF16[m - 1], SOURCE, MslVersion::V3_1).unwrap();
+            let t_g16_dq8 = best_pass(&ctx, repeat, |p, i| {
+                let c = i % copies;
+                p.dispatch_at(
+                    &g16_down_q8,
+                    &[
+                        hn.binding(),
+                        downs_q8[c].t.binding(),
+                        injs_q8[c].t.binding(),
+                        out_act.binding(),
+                        out_inj.binding(),
+                    ],
+                    &[
+                        &u32_bytes(wide),
+                        &u32_bytes(r),
+                        &u32_bytes(ni),
+                        &u32_bytes(downs_q8[c].row_bytes),
+                        &u32_bytes(injs_q8[c].row_bytes),
+                        &inv_g.to_ne_bytes(),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (r + ni, 1, 1),
+                        threadgroup: (256, 1, 1),
+                    },
+                )
+                .unwrap();
+            });
+            let t_g16_ubf = best_pass(&ctx, repeat, |p, i| {
+                let c = i % copies;
+                p.dispatch_at(
+                    &g16_up_bf,
+                    &[
+                        act_in.binding(),
+                        ups_bf16[c].t.binding(),
+                        hn.binding(),
+                        mixed.binding(),
+                    ],
+                    &[
+                        &u32_bytes(h),
+                        &u32_bytes(g),
+                        &u32_bytes(r),
+                        &u32_bytes(ups_bf16[c].row_bytes),
+                        &inv_g.to_ne_bytes(),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (h.div_ceil(8), 1, 1),
+                        threadgroup: (256, 1, 1),
+                    },
+                )
+                .unwrap();
+            });
+            println!(
+                "HC down Q8_0 m={m:2}: sk32={:5.1}us ({:5.1} GB/s) sk16={:5.1}us ({:5.1} GB/s) g16={:5.1}us ({:5.1} GB/s)  sk32_vs_g16={:.2}x",
+                t_sk32 * 1e6,
+                q8_down_bytes / t_sk32 / 1e9,
+                t_sk16 * 1e6,
+                q8_down_bytes / t_sk16 / 1e9,
+                t_g16_dq8 * 1e6,
+                q8_down_bytes / t_g16_dq8 / 1e9,
+                t_g16_dq8 / t_sk32,
+            );
+            println!(
+                "HC up   BF16 m={m:2}: cmat={:5.1}us ({:5.1} GB/s) g16={:5.1}us ({:5.1} GB/s)  speedup={:.2}x",
+                t_ubf * 1e6,
+                bf_up_bytes / t_ubf / 1e9,
+                t_g16_ubf * 1e6,
+                bf_up_bytes / t_g16_ubf / 1e9,
+                t_g16_ubf / t_ubf,
+            );
+            println!(
+                "HC down BF16 m={m:2}: sk16={:5.1}us ({:5.1} GB/s)",
+                t_dbf16 * 1e6,
+                bf_down_bytes / t_dbf16 / 1e9,
+            );
+        } else {
+            println!(
+                "HC down Q8_0 m={m:2}: sk32={:5.1}us ({:5.1} GB/s) sk16={:5.1}us ({:5.1} GB/s) | down BF16 sk16={:5.1}us ({:5.1} GB/s) | up BF16={:5.1}us ({:5.1} GB/s)",
+                t_sk32 * 1e6,
+                q8_down_bytes / t_sk32 / 1e9,
+                t_sk16 * 1e6,
+                q8_down_bytes / t_sk16 / 1e9,
+                t_dbf16 * 1e6,
+                bf_down_bytes / t_dbf16 / 1e9,
+                t_ubf * 1e6,
+                bf_up_bytes / t_ubf / 1e9,
+            );
         }
     }
 }
