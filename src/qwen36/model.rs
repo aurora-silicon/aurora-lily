@@ -948,6 +948,10 @@ pub struct Scratch {
     // GDN
     gdn_input: GdnInputs,
     replay: Vec<Option<GdnInputs>>,
+    #[cfg(target_os = "linux")]
+    replay_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    replay_ptrs_cache: std::sync::Mutex<Vec<u64>>,
     c: Tensor,
     o: Tensor,
     y: Tensor,
@@ -1120,6 +1124,18 @@ impl Scratch {
                         .transpose()
                 })
                 .collect::<Result<_>>()?,
+            #[cfg(target_os = "linux")]
+            replay_ptrs: {
+                let gdn_layers = cfg.recurrent.iter().filter(|&&r| r).count();
+                let words = if wide_verify && gdn_layers > 0 {
+                    gdn_layers * k::GDN_REPLAY_PTRS_PER_LAYER * 2
+                } else {
+                    1
+                };
+                u(words)?
+            },
+            #[cfg(target_os = "linux")]
+            replay_ptrs_cache: std::sync::Mutex::new(Vec::new()),
             c: f(r * ch)?,
             o: f(r * inner)?,
             y: f(r * inner)?,
@@ -2903,6 +2919,13 @@ impl Qwen36Model {
 
     /// Replay the accepted drafts after restoring this run's pending row.
     /// Its projected inputs start at `offset` in each layer's packed scratch.
+    /// Replays `rows` verified tokens (`offset + 1 .. offset + 1 + rows`) into
+    /// each GDN layer's state and conv window.
+    ///
+    /// On Linux Vulkan, `sc.replay_ptrs` is a single shared scratch table
+    /// written on the host at encode time, so callers must let each replay pass
+    /// complete before encoding another replay for a different session state
+    /// (both callers in `engine.rs` commit and wait on their replay pass).
     pub(super) fn encode_replay_gdn(
         &self,
         ctx: &MetalContext,
@@ -2913,6 +2936,95 @@ impl Qwen36Model {
         rows: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
+        if rows == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if rows <= k::gdn_replay_batched_max_rows(ctx) {
+            let row_offset = offset + 1;
+            let qkv_w = cfg.gdn_qkv();
+            let v_heads = cfg.gdn_v_heads;
+            let s_len = v_heads * k::GDN_DIM * k::GDN_DIM;
+            let need_rows = row_offset + rows;
+            let mut addrs =
+                Vec::with_capacity(self.layers.len() * k::GDN_REPLAY_PTRS_PER_LAYER);
+            let mut gdn_layers = 0usize;
+            for ((layer, state), input) in
+                self.layers.iter().zip(&st.layers).zip(&sc.replay)
+            {
+                let (Mixer::Gdn(w), LayerState::Gdn { conv, s, .. }) =
+                    (&layer.mixer, state)
+                else {
+                    continue;
+                };
+                let input = input
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing GDN verify inputs"))?;
+                ensure!(
+                    input.qkv.numel() >= need_rows * qkv_w
+                        && input.ga.numel() >= need_rows * v_heads
+                        && input.gb.numel() >= need_rows * v_heads,
+                    "GDN replay inputs too small for offset {offset} + {rows} rows"
+                );
+                ensure!(
+                    conv.numel() == 3 * qkv_w
+                        && s.numel() == s_len
+                        && w.conv.numel() == 4 * qkv_w,
+                    "GDN replay state/weight shape mismatch"
+                );
+                let addr = |t: &Tensor| {
+                    let (b, o) = t.binding();
+                    b.address() + o as u64
+                };
+                addrs.extend_from_slice(&[
+                    addr(&input.qkv),
+                    addr(&w.conv),
+                    addr(conv),
+                    addr(&input.ga),
+                    addr(&input.gb),
+                    addr(&w.ssm_a),
+                    addr(&w.dt_bias),
+                    addr(s),
+                ]);
+                gdn_layers += 1;
+            }
+            let ptr_words = gdn_layers * k::GDN_REPLAY_PTRS_PER_LAYER * 2;
+            if gdn_layers > 0 && sc.replay_ptrs.numel() >= ptr_words {
+                let ptrs_view = sc.replay_ptrs.view(0, &[ptr_words])?;
+                {
+                    let mut cache =
+                        sc.replay_ptrs_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if *cache != addrs {
+                        ptrs_view.write_bytes(bytemuck::cast_slice(&addrs))?;
+                        cache.clear();
+                        cache.extend_from_slice(&addrs);
+                    }
+                }
+                k::gdn_replay_batched(
+                    ctx,
+                    pass,
+                    &ptrs_view,
+                    gdn_layers,
+                    cfg.gdn_k_heads,
+                    v_heads,
+                    rows,
+                    row_offset,
+                    cfg.rms_eps,
+                )?;
+                pass.memory_barrier()?;
+                k::gdn_conv_window_batched(
+                    ctx,
+                    pass,
+                    &ptrs_view,
+                    gdn_layers,
+                    cfg.gdn_k_heads,
+                    v_heads,
+                    rows,
+                    row_offset,
+                )?;
+                return Ok(());
+            }
+        }
         for ((layer, state), input) in
             self.layers.iter().zip(&st.layers).zip(&sc.replay)
         {

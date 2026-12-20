@@ -1980,3 +1980,327 @@ fn omarchy_wins_timing() {
         );
     }
 }
+
+/// Bit-exact multi-layer test for `qwen36_gdn_replay_batched` +
+/// `qwen36_gdn_conv_window_batched` against per-layer `gdn_step` +
+/// `gdn_conv_window` (`rows <= 4`) and token-serial `gdn` (`rows > 4`) across
+/// `rows in [1, 2, 4, 5, 8, 15]` and `row_offset in [0, 1, 5]`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_replay_batched_matches_step_and_gdn_bitwise() {
+    let ctx = ctx();
+    if ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x36_52_42);
+    let eps = 1e-6f32;
+    let assert_bits_eq = |a: &Tensor, b: &Tensor, what: &str| {
+        let (ab, bb) = (a.contents(), b.contents());
+        if ab != bb {
+            let af = a.to_f32().unwrap();
+            let bf = b.to_f32().unwrap();
+            for (k, (x, y)) in af.iter().zip(&bf).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "{what} at {k}: {x} vs {y}");
+            }
+            assert_eq!(ab, bb, "{what}: byte mismatch");
+        }
+    };
+
+    for (hk, h, layers) in [(4usize, 8usize, 4usize), (16, 32, 3), (16, 48, 2)] {
+        let ch = (2 * hk + h) * GDN_DIM;
+        let inner = h * GDN_DIM;
+        let s_len = h * GDN_DIM * GDN_DIM;
+        let max_total = 5 + 16 + 2;
+        let t = |v: &[f32]| tensor(&ctx, v);
+
+        struct LayerData {
+            conv_w: Tensor,
+            ssm_a: Tensor,
+            dt_bias: Tensor,
+            norm: Tensor,
+            qkv: Tensor,
+            ga: Tensor,
+            gb: Tensor,
+            z: Tensor,
+            conv0: Vec<f32>,
+            s0: Vec<f32>,
+        }
+        let data: Vec<LayerData> = (0..layers)
+            .map(|_| LayerData {
+                conv_w: t(&f32s(&mut rng, 4 * ch, -0.5, 0.5)),
+                ssm_a: t(&f32s(&mut rng, h, -2.0, -0.1)),
+                dt_bias: t(&f32s(&mut rng, h, -1.0, 1.0)),
+                norm: t(&f32s(&mut rng, GDN_DIM, 0.5, 1.5)),
+                qkv: t(&f32s(&mut rng, max_total * ch, -1.0, 1.0)),
+                ga: t(&f32s(&mut rng, max_total * h, -2.0, 2.0)),
+                gb: t(&f32s(&mut rng, max_total * h, -2.0, 2.0)),
+                z: t(&f32s(&mut rng, max_total * inner, -2.0, 2.0)),
+                conv0: f32s(&mut rng, 3 * ch, -1.0, 1.0),
+                s0: f32s(&mut rng, s_len, -0.1, 0.1),
+            })
+            .collect();
+
+        let c_scratch = zeros(&ctx, 16 * ch, DType::F32);
+        let o_scratch = zeros(&ctx, 16 * inner, DType::F32);
+        let y_scratch = zeros(&ctx, 16 * inner, DType::F32);
+
+        for &rows in &[1usize, 2, 4, 5, 8, 15, 16] {
+            for &row_offset in &[0usize, 1, 5] {
+                if (hk, h) == (16, 48) && !(rows == 5 || rows == 16) {
+                    continue;
+                }
+                let conv_ref: Vec<Tensor> = data.iter().map(|d| t(&d.conv0)).collect();
+                let s_ref: Vec<Tensor> = data.iter().map(|d| t(&d.s0)).collect();
+                let conv_bat: Vec<Tensor> = data.iter().map(|d| t(&d.conv0)).collect();
+                let s_bat: Vec<Tensor> = data.iter().map(|d| t(&d.s0)).collect();
+
+                let mut addrs = Vec::with_capacity(layers * GDN_REPLAY_PTRS_PER_LAYER);
+                let addr = |x: &Tensor| {
+                    let (b, o) = x.binding();
+                    b.address() + o as u64
+                };
+                for (l, d) in data.iter().enumerate() {
+                    addrs.extend_from_slice(&[
+                        addr(&d.qkv),
+                        addr(&d.conv_w),
+                        addr(&conv_bat[l]),
+                        addr(&d.ga),
+                        addr(&d.gb),
+                        addr(&d.ssm_a),
+                        addr(&d.dt_bias),
+                        addr(&s_bat[l]),
+                    ]);
+                }
+                let ptrs = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&addrs),
+                    &[addrs.len() * 2],
+                    DType::U32,
+                )
+                .unwrap();
+
+                run(&ctx, |pass| {
+                    for (l, d) in data.iter().enumerate() {
+                        let p = GdnParams {
+                            conv_w: &d.conv_w,
+                            ssm_a: &d.ssm_a,
+                            dt_bias: &d.dt_bias,
+                            norm: &d.norm,
+                        };
+                        let st = GdnState { conv: &conv_ref[l], s: &s_ref[l] };
+                        let qkv = d.qkv.view(row_offset * ch, &[rows * ch]).unwrap();
+                        let ga = d.ga.view(row_offset * h, &[rows * h]).unwrap();
+                        let gb = d.gb.view(row_offset * h, &[rows * h]).unwrap();
+                        let z = d.z.view(row_offset * inner, &[rows * inner]).unwrap();
+                        if rows <= 4 {
+                            gdn_step(
+                                &ctx, pass, &p, &st, None, &qkv, &ga, &gb, &z,
+                                &y_scratch, rows, hk, eps,
+                            )
+                            .unwrap();
+                            pass.memory_barrier().unwrap();
+                            gdn_conv_window(&ctx, pass, &p, &st, None, &qkv, rows)
+                                .unwrap();
+                        } else {
+                            gdn(
+                                &ctx, pass, &p, &st, None, None, &qkv, &ga, &gb, &z,
+                                &c_scratch, &o_scratch, &y_scratch, rows, hk, eps,
+                            )
+                            .unwrap();
+                            pass.memory_barrier().unwrap();
+                        }
+                    }
+                    gdn_replay_batched(
+                        &ctx, pass, &ptrs, layers, hk, h, rows, row_offset, eps,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                    gdn_conv_window_batched(
+                        &ctx, pass, &ptrs, layers, hk, h, rows, row_offset,
+                    )
+                    .unwrap();
+                });
+
+                for l in 0..layers {
+                    let tag = format!(
+                        "hk={hk} h={h} layer={l} rows={rows} row_offset={row_offset}"
+                    );
+                    assert_bits_eq(&s_ref[l], &s_bat[l], &format!("{tag} s"));
+                    assert_bits_eq(&conv_ref[l], &conv_bat[l], &format!("{tag} conv"));
+                }
+                // Check against the plain-Rust f64 CPU reference on a representative
+                // boundary case (CONTRIBUTING gate 4).
+                if (hk, h) == (4, 8) && rows == 16 && row_offset == 5 {
+                    let d0 = &data[0];
+                    let mut conv_cpu = d0.conv0.clone();
+                    let mut s_cpu: Vec<f64> = d0.s0.iter().map(|&v| v as f64).collect();
+                    let qkv_v = d0.qkv.to_f32().unwrap();
+                    let ga_v = d0.ga.to_f32().unwrap();
+                    let gb_v = d0.gb.to_f32().unwrap();
+                    let z_v = d0.z.to_f32().unwrap();
+                    let cw_v = d0.conv_w.to_f32().unwrap();
+                    let a_v = d0.ssm_a.to_f32().unwrap();
+                    let dt_v = d0.dt_bias.to_f32().unwrap();
+                    let nw_v = d0.norm.to_f32().unwrap();
+                    let _ = gdn_ref(
+                        &qkv_v[row_offset * ch..(row_offset + rows) * ch],
+                        &ga_v[row_offset * h..(row_offset + rows) * h],
+                        &gb_v[row_offset * h..(row_offset + rows) * h],
+                        &z_v[row_offset * inner..(row_offset + rows) * inner],
+                        &cw_v,
+                        &a_v,
+                        &dt_v,
+                        &nw_v,
+                        &mut conv_cpu,
+                        &mut s_cpu,
+                        rows,
+                        hk,
+                        eps as f64,
+                    );
+                    let s_cpu_f32: Vec<f32> = s_cpu.iter().map(|&v| v as f32).collect();
+                    assert_close(&s_bat[0].to_f32().unwrap(), &s_cpu_f32, 1e-4, 1e-4);
+                    assert_close(&conv_bat[0].to_f32().unwrap(), &conv_cpu, 1e-5, 1e-5);
+                }
+            }
+        }
+    }
+}
+
+/// Interleaved A/B timing benchmark across 30 Qwen3.6 GDN layers (`HK=16, H=32`):
+/// `gdn_replay_batched` + `gdn_conv_window_batched` vs per-layer replay loop
+/// for `rows = 3, 7`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn bench_gdn_replay_batched() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x36_BE_11);
+    let layers = 30usize;
+    let hk = 16usize;
+    let h = 32usize;
+    let ch = (2 * hk + h) * GDN_DIM;
+    let inner = h * GDN_DIM;
+    let s_len = h * GDN_DIM * GDN_DIM;
+    let eps = 1e-6f32;
+    let max_m = 16usize;
+    let t = |v: &[f32]| tensor(&ctx, v);
+
+    struct BenchLayer {
+        conv_w: Tensor,
+        ssm_a: Tensor,
+        dt_bias: Tensor,
+        norm: Tensor,
+        qkv: Tensor,
+        ga: Tensor,
+        gb: Tensor,
+        z: Tensor,
+        conv: Tensor,
+        s: Tensor,
+    }
+    let layer_data: Vec<BenchLayer> = (0..layers)
+        .map(|_| BenchLayer {
+            conv_w: t(&f32s(&mut rng, 4 * ch, -0.5, 0.5)),
+            ssm_a: t(&f32s(&mut rng, h, -2.0, -0.1)),
+            dt_bias: t(&f32s(&mut rng, h, -1.0, 1.0)),
+            norm: t(&f32s(&mut rng, GDN_DIM, 0.5, 1.5)),
+            qkv: t(&f32s(&mut rng, max_m * ch, -1.0, 1.0)),
+            ga: t(&f32s(&mut rng, max_m * h, -2.0, 2.0)),
+            gb: t(&f32s(&mut rng, max_m * h, -2.0, 2.0)),
+            z: t(&f32s(&mut rng, max_m * inner, -2.0, 2.0)),
+            conv: t(&f32s(&mut rng, 3 * ch, -1.0, 1.0)),
+            s: t(&f32s(&mut rng, s_len, -0.1, 0.1)),
+        })
+        .collect();
+
+    let mut addrs = Vec::with_capacity(layers * GDN_REPLAY_PTRS_PER_LAYER);
+    let addr = |x: &Tensor| {
+        let (b, o) = x.binding();
+        b.address() + o as u64
+    };
+    for d in &layer_data {
+        addrs.extend_from_slice(&[
+            addr(&d.qkv),
+            addr(&d.conv_w),
+            addr(&d.conv),
+            addr(&d.ga),
+            addr(&d.gb),
+            addr(&d.ssm_a),
+            addr(&d.dt_bias),
+            addr(&d.s),
+        ]);
+    }
+    let ptrs = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&addrs),
+        &[addrs.len() * 2],
+        DType::U32,
+    )
+    .unwrap();
+    let c_tmp = zeros(&ctx, max_m * ch, DType::F32);
+    let o_tmp = zeros(&ctx, max_m * inner, DType::F32);
+    let y_tmp = zeros(&ctx, max_m * inner, DType::F32);
+
+    let time_it = |iters: usize, f: &dyn Fn(&ComputePass<'_>)| -> f64 {
+        let t0 = std::time::Instant::now();
+        run(&ctx, |pass| {
+            for _ in 0..iters {
+                f(pass);
+                pass.memory_barrier().unwrap();
+            }
+        });
+        t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+    };
+
+    for &rows in &[3usize, 7] {
+        let old_fn = |pass: &ComputePass<'_>| {
+            for d in &layer_data {
+                let p = GdnParams {
+                    conv_w: &d.conv_w,
+                    ssm_a: &d.ssm_a,
+                    dt_bias: &d.dt_bias,
+                    norm: &d.norm,
+                };
+                let st = GdnState { conv: &d.conv, s: &d.s };
+                if rows <= 4 {
+                    gdn_step(
+                        &ctx, pass, &p, &st, None, &d.qkv, &d.ga, &d.gb, &d.z, &y_tmp,
+                        rows, hk, eps,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                    gdn_conv_window(&ctx, pass, &p, &st, None, &d.qkv, rows).unwrap();
+                } else {
+                    gdn(
+                        &ctx, pass, &p, &st, None, None, &d.qkv, &d.ga, &d.gb, &d.z,
+                        &c_tmp, &o_tmp, &y_tmp, rows, hk, eps,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                }
+            }
+        };
+        let new_fn = |pass: &ComputePass<'_>| {
+            gdn_replay_batched(&ctx, pass, &ptrs, layers, hk, h, rows, 0, eps).unwrap();
+            pass.memory_barrier().unwrap();
+            gdn_conv_window_batched(&ctx, pass, &ptrs, layers, hk, h, rows, 0).unwrap();
+        };
+        for _ in 0..2 {
+            time_it(1, &old_fn);
+            time_it(1, &new_fn);
+        }
+        let (mut old_ms, mut new_ms) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            old_ms.push(time_it(4, &old_fn));
+            new_ms.push(time_it(4, &new_fn));
+            new_ms.push(time_it(4, &new_fn));
+            old_ms.push(time_it(4, &old_fn));
+        }
+        old_ms.sort_by(f64::total_cmp);
+        new_ms.sort_by(f64::total_cmp);
+        let (om, nm) = (old_ms[old_ms.len() / 2], new_ms[new_ms.len() / 2]);
+        eprintln!(
+            "qwen36_gdn_replay 30L rows={rows:2}: per_layer={om:6.3} ms  batched={nm:6.3} ms  speedup={:.2}x",
+            om / nm
+        );
+    }
+}
