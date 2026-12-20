@@ -77,17 +77,17 @@ fn nano_expert_r() -> usize {
 }
 
 /// Toggle multi-subgroup shared-LUT `nano_mx_fast` (`LILY_NANO_MX_FAST`:
-/// `0` or `1`; default `0` until measured on ewb-m5).
+/// `0` or `1`; default `1`).
 fn nano_mx_fast() -> bool {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FAST.get_or_init(|| match std::env::var("LILY_NANO_MX_FAST").ok().as_deref() {
-        None | Some("") | Some("0") => false,
-        Some("1") => true,
+        None | Some("") | Some("1") => true,
+        Some("0") => false,
         Some(other) => {
             eprintln!(
-                "LILY_NANO_MX_FAST={other}: unknown value (expected 0 or 1), using default 0"
+                "LILY_NANO_MX_FAST={other}: unknown value (expected 0 or 1), using default 1"
             );
-            false
+            true
         }
     })
 }

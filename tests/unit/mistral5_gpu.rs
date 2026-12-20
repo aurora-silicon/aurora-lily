@@ -1633,18 +1633,25 @@ fn nano_mx_fast_matches_baseline_bitwise() -> Result<()> {
     // Launch extra tiles past active_tiles to test the WG-uniform early return.
     let tiles = slots.min(512 + slots.saturating_sub(512) / 16);
     let groups = Tensor::zeros(&ctx, &[4 + 20 * tiles], DType::U32)?;
+    const FINITE_FALLBACK_EXPS: [u8; 5] = [0, 1, 2, 126, 127];
     const EDGE_EXPS: [u8; 10] = [0, 1, 2, 126, 127, 251, 252, 253, 254, 255];
 
-    for (mode, scale_fn) in [
-        ("normal", (|i: usize| 119 + (i % 14) as u8) as fn(usize) -> u8),
-        ("edge", |i: usize| EDGE_EXPS[i % EDGE_EXPS.len()]),
+    for (label, k, n, in_buf, in_rows, gx_base, gx_fast) in [
+        ("up", 768usize, 4096usize, &latent, rows, 64usize, 16usize),
+        ("down", 4096, 768, &mid_in, slots, 12, 3),
     ] {
-        let scales: Vec<u8> = (0..experts * s_per_exp).map(scale_fn).collect();
-        let exps = Tensor::from_bytes(&ctx, &scales, &[scales.len()], DType::I8)?;
-        for (label, k, n, in_buf, in_rows, gx_base, gx_fast) in [
-            ("up", 768usize, 4096usize, &latent, rows, 64usize, 16usize),
-            ("down", 4096, 768, &mid_in, slots, 12, 3),
-        ] {
+        let blocks_per_col = k / 32;
+        for mode in ["normal", "fallback_finite", "edge_per_col"] {
+            let scales: Vec<u8> = (0..experts * s_per_exp)
+                .map(|i| match mode {
+                    "normal" => 119 + (i % 14) as u8,
+                    "fallback_finite" => {
+                        FINITE_FALLBACK_EXPS[i % FINITE_FALLBACK_EXPS.len()]
+                    }
+                    _ => EDGE_EXPS[(i / blocks_per_col) % EDGE_EXPS.len()],
+                })
+                .collect();
+            let exps = Tensor::from_bytes(&ctx, &scales, &[scales.len()], DType::I8)?;
             let sentinel = vec![0x7fc0_1234u32; slots * n];
             let out_base = Tensor::from_bytes(
                 &ctx,
@@ -1679,6 +1686,8 @@ fn nano_mx_fast_matches_baseline_bitwise() -> Result<()> {
             let a = out_base.to_f32()?;
             let b = out_fast.to_f32()?;
             let mut changed = 0usize;
+            let mut finite = 0usize;
+            let mut nonzero = 0usize;
             for (i, (x, y)) in a.iter().zip(&b).enumerate() {
                 assert_eq!(
                     x.to_bits(),
@@ -1690,8 +1699,23 @@ fn nano_mx_fast_matches_baseline_bitwise() -> Result<()> {
                 if x.to_bits() != 0x7fc0_1234 {
                     changed += 1;
                 }
+                if x.is_finite() {
+                    finite += 1;
+                    if *x != 0.0 {
+                        nonzero += 1;
+                    }
+                }
             }
             assert_eq!(changed, slots * n, "{mode}/{label} left sentinel unwritten");
+            if mode == "edge_per_col" {
+                assert!(
+                    finite >= slots * n / 2 && nonzero > 0,
+                    "{mode}/{label} expected finite non-zero columns (finite={finite}, nonzero={nonzero})"
+                );
+            } else {
+                assert_eq!(finite, slots * n, "{mode}/{label} had non-finite outputs");
+                assert!(nonzero > 0, "{mode}/{label} produced all zeros");
+            }
         }
     }
     Ok(())
