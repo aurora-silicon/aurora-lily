@@ -213,7 +213,7 @@ fn router_threadgroup(e: usize, renorm: bool) -> usize {
     if renorm { 32 } else { e.clamp(32, 256).next_multiple_of(32) }
 }
 
-/// Fused Q4 gate/up gather GEMV with SwiGLU output.
+/// Fused Q4 (or Q8 on Linux) gate/up gather GEMV with SwiGLU output.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gather_gemv_gate_up(
     ctx: &MetalContext,
@@ -225,10 +225,15 @@ pub fn moe_gather_gemv_gate_up(
     indices: &Tensor,
     y: &Tensor,
 ) -> Result<()> {
+    let name = if cfg!(target_os = "linux") && gate.bits == 8 {
+        "moe_gather_gemv_q8_gate_up"
+    } else {
+        "moe_gather_gemv_q4_gate_up"
+    };
     moe_gather_gemv_gate_up_named(
         ctx,
         pass,
-        "moe_gather_gemv_q4_gate_up",
+        name,
         gate,
         up,
         n_per_expert,
@@ -252,7 +257,21 @@ pub fn moe_gather_gemv_gate_up_named(
     indices: &Tensor,
     y: &Tensor,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    ensure!(
+        gate.bits == up.bits && matches!(gate.bits, 4 | 8),
+        "expert gate/up fusion supports matching Q4 or Q8 weights (got {}/{})",
+        gate.bits,
+        up.bits
+    );
+    #[cfg(not(target_os = "linux"))]
     ensure!(gate.bits == 4 && up.bits == 4, "expert gate/up fusion is Q4 only");
+    #[cfg(target_os = "linux")]
+    ensure!(
+        (gate.bits == 8) == name.contains("_q8_"),
+        "kernel {name} does not match {}-bit expert weights",
+        gate.bits
+    );
     ensure!(
         (gate.out_features(), gate.in_features(), gate.group_size)
             == (up.out_features(), up.in_features(), up.group_size),
@@ -333,7 +352,7 @@ pub fn moe_smallm_chunked_supported(
     {
         return false;
     }
-    if gate.bits != 4 || up.bits != 4 || down.bits != 4 {
+    if !matches!(gate.bits, 4 | 8) || up.bits != gate.bits || down.bits != gate.bits {
         return false;
     }
     if gate.group_size == 0 || down.group_size == 0 {
@@ -363,7 +382,9 @@ pub fn moe_smallm_chunked_supported(
     // and off * 2 (off is a multiple of MOE_SMALLM_MAX_M = 8, so off * 2 is
     // 16-aligned); even h and inter guarantee 4-byte alignment for every slice.
     let gate_r4 = if h > 512 { 1 } else { 8 };
-    let down_r4 = if inter <= 512 {
+    let down_r4 = if down.bits == 8 {
+        if inter <= 1024 { 1 } else { 4 }
+    } else if inter <= 512 {
         8
     } else if inter <= 1024 {
         1
@@ -445,9 +466,9 @@ const MOE_SMALLM_MAX_S: usize = 256;
 /// (`MOE_SMALLM_DOWN_PSG` in moe.metal).
 const MOE_SMALLM_DOWN_PSG: usize = 4;
 
-/// Shape checks shared by the small-batch expert kernels: Q4 stacked experts
-/// with block-packable groups, `S = m * top_k` routed pairs with
-/// `m <= MOE_SMALLM_MAX_M`, and `n_per_expert` a multiple of the `2 * r4`
+/// Shape checks shared by the small-batch expert kernels: Q4 (or Q8 on Linux)
+/// stacked experts with block-packable groups, `S = m * top_k` routed pairs
+/// with `m <= MOE_SMALLM_MAX_M`, and `n_per_expert` a multiple of the `2 * r4`
 /// rows a threadgroup walks. Returns `(k_in, m, s)`.
 fn check_smallm(
     w: &QuantWeights,
@@ -457,6 +478,13 @@ fn check_smallm(
     r4: usize,
 ) -> Result<(usize, usize, usize)> {
     let (rows, k_in) = (w.out_features(), w.in_features());
+    #[cfg(target_os = "linux")]
+    ensure!(
+        matches!(w.bits, 4 | 8),
+        "small-m expert kernels are 4-bit or 8-bit only (got {})",
+        w.bits
+    );
+    #[cfg(not(target_os = "linux"))]
     ensure!(w.bits == 4, "small-m expert kernels are 4-bit only");
     ensure!(
         rows.is_multiple_of(n_per_expert),
@@ -523,14 +551,19 @@ pub fn moe_smallm_gate_up(
     );
     let k_in = gate.in_features();
     let m = indices.numel() / top_k.max(1);
+    let q8 = cfg!(target_os = "linux") && gate.bits == 8;
     // Rows per simdgroup: 8 on the wide walk (K <= 512), else 4 for the
     // m <= 4 tier and 2 for the 8-row tier (64 accumulators per lane at 4
     // rows changed the compiler's f32 scheduling against the reference).
-    let (name, r4) = match (m <= 4, k_in <= 512) {
-        (true, false) => ("moe_smallm_q4_gate_up_r4", 4),
-        (true, true) => ("moe_smallm_q4_gate_up_r4_w", 8),
-        (false, false) => ("moe_smallm_q4_gate_up_r8", 2),
-        (false, true) => ("moe_smallm_q4_gate_up_r8_w", 8),
+    let (name, r4) = match (q8, m <= 4, k_in <= 512) {
+        (true, true, false) => ("moe_smallm_q8_gate_up_r4", 4),
+        (true, true, true) => ("moe_smallm_q8_gate_up_r4_w", 8),
+        (true, false, false) => ("moe_smallm_q8_gate_up_r8", 2),
+        (true, false, true) => ("moe_smallm_q8_gate_up_r8_w", 8),
+        (false, true, false) => ("moe_smallm_q4_gate_up_r4", 4),
+        (false, true, true) => ("moe_smallm_q4_gate_up_r4_w", 8),
+        (false, false, false) => ("moe_smallm_q4_gate_up_r8", 2),
+        (false, false, true) => ("moe_smallm_q4_gate_up_r8_w", 8),
     };
     // On Vulkan the K > 512 tiers are one kernel that walks two rows per
     // threadgroup of one simdgroup, each pair's threadgroups its own expert
@@ -538,7 +571,11 @@ pub fn moe_smallm_gate_up(
     let (name, r4, threads) = if cfg!(target_os = "linux") && k_in > 512 {
         // Both row tiers use the same pair-parallel walk on Vulkan.
         let name = if large_stack(gate) || large_stack(up) {
-            "moe_smallm_q4_gate_up_large"
+            if q8 {
+                "moe_smallm_q8_gate_up_large"
+            } else {
+                "moe_smallm_q4_gate_up_large"
+            }
         } else {
             name
         };
@@ -616,13 +653,26 @@ pub fn moe_smallm_down_combine(
     out: &Tensor,
     top_k: usize,
 ) -> Result<()> {
-    // On Vulkan the kernel of Metal's name takes 512 < K <= 1024 on a grid
-    // of its own: `VULKAN_SMALLM_DOWN_ROWS` columns per threadgroup, one
-    // simdgroup per pair of the row. Metal's kernel is `_l` there, for the K
-    // past it.
-    let vulkan_rows =
-        cfg!(target_os = "linux") && (513..=1024).contains(&w.in_features());
-    let (name, r4) = if w.in_features() <= 512 {
+    // On Vulkan the kernel of Metal's name takes 512 < K <= 1024 for Q4 (and
+    // K <= 1024 for Q8, where one lane holds one 16-element block at K <= 512)
+    // on a grid of its own: `VULKAN_SMALLM_DOWN_ROWS` columns per threadgroup,
+    // one simdgroup per pair of the row.
+    let q8 = cfg!(target_os = "linux") && w.bits == 8;
+    let vulkan_rows = cfg!(target_os = "linux")
+        && if q8 {
+            w.in_features() <= 1024
+        } else {
+            (513..=1024).contains(&w.in_features())
+        };
+    let (name, r4) = if q8 {
+        if !vulkan_rows {
+            ("moe_smallm_q8_down_combine_l", 4)
+        } else if large_stack(w) {
+            ("moe_smallm_q8_down_combine_large", 4)
+        } else {
+            ("moe_smallm_q8_down_combine", 4)
+        }
+    } else if w.in_features() <= 512 {
         ("moe_smallm_q4_down_combine_w", 8)
     } else if cfg!(target_os = "linux") && !vulkan_rows {
         ("moe_smallm_q4_down_combine_l", 4)
@@ -688,8 +738,9 @@ pub fn moe_smallm_down_combine(
 }
 
 /// Whether [`moe_smallm_down_combine_hc_inject`] supports this down weight,
-/// batch size `m`, and hyper-connection stream count (Vulkan `513 <= K <= 1024`,
-/// `2 <= m <= 4`, Q4, `g > 0`).
+/// batch size `m`, and hyper-connection stream count (Vulkan Q4:
+/// `513 <= K <= 1024`, `2 <= m <= 4`; Q8: `32 <= K <= 1024`, `2 <= m <= 8`,
+/// `g > 0`).
 #[cfg(target_os = "linux")]
 pub fn moe_smallm_down_combine_hc_inject_supported(
     w: &QuantWeights,
@@ -697,14 +748,23 @@ pub fn moe_smallm_down_combine_hc_inject_supported(
     m: usize,
     g: usize,
 ) -> bool {
-    (2..=4).contains(&m)
-        && g > 0
+    let shape_ok = g > 0
         && u32::try_from(g).is_ok()
         && u32::try_from(h).is_ok()
         && u32::try_from(w.group_size).is_ok()
-        && m.checked_mul(g).and_then(|mg| mg.checked_mul(h)).is_some()
-        && w.bits == 4
-        && (513..=1024).contains(&w.in_features())
+        && m.checked_mul(g).and_then(|mg| mg.checked_mul(h)).is_some();
+    let quant_ok = match w.bits {
+        4 => (2..=4).contains(&m) && (513..=1024).contains(&w.in_features()),
+        8 => {
+            (2..=MOE_SMALLM_MAX_M).contains(&m)
+                && (32..=1024).contains(&w.in_features())
+                && w.group_size > 0
+                && w.group_size.is_multiple_of(32)
+                && w.in_features().is_multiple_of(w.group_size)
+        }
+        _ => false,
+    };
+    shape_ok && quant_ok
 }
 
 /// Fused small-M MoE down projection + combine + gated shared add +
@@ -776,10 +836,11 @@ pub fn moe_smallm_down_combine_hc_inject(
     crate::kernels::ensure_disjoint(shared_gate, hyper, "moe shared_gate/hyper")?;
     crate::kernels::ensure_disjoint(inj, hyper, "moe inj/hyper")?;
     let inv_g = 1.0f32 / g as f32;
-    let name = if large_stack(w) {
-        "moe_smallm_q4_down_combine_hc_inject_large"
-    } else {
-        "moe_smallm_q4_down_combine_hc_inject"
+    let name = match (w.bits, large_stack(w)) {
+        (8, true) => "moe_smallm_q8_down_combine_hc_inject_large",
+        (8, false) => "moe_smallm_q8_down_combine_hc_inject",
+        (_, true) => "moe_smallm_q4_down_combine_hc_inject_large",
+        (_, false) => "moe_smallm_q4_down_combine_hc_inject",
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -823,12 +884,14 @@ pub fn moe_gather_gemv_down_combine(
     shared: Option<(&Tensor, &Tensor)>,
     out: &Tensor,
 ) -> Result<()> {
-    // On Vulkan the kernel of Metal's name takes K <= 1024 (moe.comp says
-    // why); Metal's kernel is `_sg4` there, for the K past it.
-    let name = if cfg!(target_os = "linux") && w.in_features() > 1024 {
-        "moe_gather_gemv_q4_down_combine_sg4"
-    } else {
-        "moe_gather_gemv_q4_down_combine"
+    // On Vulkan the kernel of Metal's name takes K <= 1024 for Q4 and K <= 512
+    // for Q8 (moe.comp / moe_q8.comp say why); Metal's kernel is `_sg4` there,
+    // for the K past it.
+    let name = match (cfg!(target_os = "linux"), w.bits, w.in_features()) {
+        (true, 8, 513..) => "moe_gather_gemv_q8_down_combine_sg4",
+        (true, 8, _) => "moe_gather_gemv_q8_down_combine",
+        (true, _, 1025..) => "moe_gather_gemv_q4_down_combine_sg4",
+        _ => "moe_gather_gemv_q4_down_combine",
     };
     moe_gather_gemv_down_combine_named(
         ctx, pass, name, w, h, x, indices, scores, shared, out,
@@ -851,7 +914,20 @@ pub fn moe_gather_gemv_down_combine_named(
     out: &Tensor,
 ) -> Result<()> {
     let k_in = w.in_features();
+    #[cfg(target_os = "linux")]
+    ensure!(
+        matches!(w.bits, 4 | 8),
+        "fused down/combine requires Q4 or Q8 weights (got {})",
+        w.bits
+    );
+    #[cfg(not(target_os = "linux"))]
     ensure!(w.bits == 4, "fused down/combine requires Q4 weights");
+    #[cfg(target_os = "linux")]
+    ensure!(
+        (w.bits == 8) == name.contains("_q8_"),
+        "kernel {name} does not match {}-bit expert weights",
+        w.bits
+    );
     ensure!(h.is_multiple_of(2), "fused down/combine requires even H");
     ensure!(indices.dtype() == DType::U32, "indices must be U32");
     let slots = indices.numel();
@@ -869,13 +945,18 @@ pub fn moe_gather_gemv_down_combine_named(
         "in {k_in} / group size {} not block-packable",
         w.group_size
     );
-    let vulkan_rows =
-        cfg!(target_os = "linux") && name == "moe_gather_gemv_q4_down_combine";
+    let vulkan_rows = cfg!(target_os = "linux")
+        && matches!(
+            name,
+            "moe_gather_gemv_q4_down_combine" | "moe_gather_gemv_q8_down_combine"
+        );
     if vulkan_rows {
+        let max_k = if w.bits == 8 { 512 } else { 1024 };
         ensure!(
-            k_in <= 1024 && slots <= MAX_K,
-            "the Vulkan down gather takes K <= 1024 and at most {MAX_K} slots \
-             (got K={k_in}, {slots} slots)"
+            k_in <= max_k && slots <= MAX_K,
+            "the Vulkan Q{} down gather takes K <= {max_k} and at most {MAX_K} slots \
+             (got K={k_in}, {slots} slots)",
+            w.bits
         );
     }
     if let Some((shared_out, gate)) = shared {
