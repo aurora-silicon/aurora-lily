@@ -45,6 +45,7 @@ pub fn optimize_spec_with_report(
         tpl_layers.entry(tpl_name.clone()).or_default().push(layer);
     }
 
+    let mut total_saved_schedule = 0usize;
     let mut new_templates = BTreeMap::new();
     for (tpl_name, ops) in &spec.layer_templates {
         let layers = tpl_layers.get(tpl_name).map(Vec::as_slice).unwrap_or(&[]);
@@ -61,16 +62,16 @@ pub fn optimize_spec_with_report(
                     else {
                         break;
                     };
-                    // Cannot fuse if input/in_features differ or if any prior op
-                    // in the run overwrote the shared input activation.
+                    // Cannot fuse if input/in_features differ, if any prior op
+                    // in the run overwrote the shared input activation, or if
+                    // two ops in the run write to the same output activation.
                     if next_in != input || next_in_f != in_f || next_out == input {
                         break;
                     }
-                    // Verify every previous op in this run also did not overwrite `input`.
                     if ops[i..end]
                         .iter()
                         .filter_map(as_fusable_linear)
-                        .any(|(_, _, o, _, _)| o == input)
+                        .any(|(_, _, o, _, _)| o == input || o == next_out)
                     {
                         break;
                     }
@@ -101,9 +102,7 @@ pub fn optimize_spec_with_report(
                         names.join(", ")
                     ));
                     if !layers.is_empty() {
-                        // Track total dispatches saved across a full layer pass on average:
-                        // for uniform templates this equals `saved` exactly.
-                        report.dispatches_saved_per_layer += saved;
+                        total_saved_schedule += saved * layers.len();
                     }
                     fused_ops.push(GraphOp::FusedLinear {
                         input: input.to_string(),
@@ -121,6 +120,10 @@ pub fn optimize_spec_with_report(
         new_templates.insert(tpl_name.clone(), fused_ops);
     }
 
+    if !spec.layer_schedule.is_empty() {
+        report.dispatches_saved_per_layer =
+            total_saved_schedule / spec.layer_schedule.len();
+    }
     out.layer_templates = new_templates;
     (out, report)
 }

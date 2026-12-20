@@ -548,19 +548,8 @@ impl Loader<'_> {
         self.linear_inner(bases, k, None, self.native_ext_bits)
     }
 
-    /// [`Self::linear`] requiring an explicit quantization group size.
-    #[allow(dead_code)]
-    pub(crate) fn linear_grouped(
-        &self,
-        bases: &[&str],
-        k: usize,
-        group_size: usize,
-    ) -> Result<LinearWeights> {
-        self.linear_inner(bases, k, Some(group_size), self.native_ext_bits)
-    }
-
-    /// [`Self::linear_grouped`] preserving native `2/3/5/6`-bit packing when
-    /// not fusing with an 8-bit sibling.
+    /// Loads a quantized projection with an explicit group size, preserving
+    /// native `2/3/5/6`-bit packing when not fusing with an 8-bit sibling.
     pub(crate) fn linear_grouped_native(
         &self,
         bases: &[&str],

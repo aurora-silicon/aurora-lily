@@ -183,6 +183,19 @@ impl Tokenizer {
                     format!("loading tokenizer from {}", tokenizer_path.display())
                 })?
         } else if dir.join("tiktoken.model").exists() {
+            let model_type = std::fs::read(dir.join("config.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| {
+                    v.get("model_type").and_then(|m| m.as_str()).map(str::to_string)
+                });
+            ensure!(
+                matches!(model_type.as_deref(), Some("qwen4_moe" | "qwen4_exp")),
+                "tiktoken.model fallback in {} uses the Qwen4 split pattern and only \
+                 supports model_type qwen4_moe/qwen4_exp (got {:?})",
+                dir.display(),
+                model_type
+            );
             crate::qwen4exp::tokenizer::load_tiktoken_dir(dir, &config)?
         } else {
             bail!(

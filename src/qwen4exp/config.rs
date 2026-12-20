@@ -759,6 +759,9 @@ impl Qwen4ExpConfig {
             "QSA requires one indexer key head, got {}",
             t.indexer_kv_heads
         );
+        // oMLX `config.json` files omit `output_gate_type` when using the
+        // architecture default (SiLU on Qwen3.8-Flash-Next `qwen4_exp`,
+        // Sigmoid on Qwen4-35B-A3B `qwen4_moe`).
         let gate_name = t.output_gate_type.as_deref().or(t.hidden_act.as_deref());
         let gdn_gate = match gate_name {
             Some("silu") => GateAct::Silu,
@@ -941,10 +944,12 @@ impl Qwen4ExpConfig {
                     wrapper.model_type,
                     q.mode
                 );
+                #[cfg(target_os = "linux")]
+                let bits_ok = matches!(q.bits, 2 | 3 | 4 | 5 | 6 | 8);
+                #[cfg(not(target_os = "linux"))]
+                let bits_ok = matches!(q.bits, 4 | 6 | 8);
                 ensure!(
-                    matches!(q.bits, 2 | 3 | 4 | 5 | 6 | 8)
-                        && q.group_size.is_power_of_two()
-                        && q.group_size >= 8,
+                    bits_ok && q.group_size.is_power_of_two() && q.group_size >= 8,
                     "unsupported {} quantization: {} bits, group {}",
                     wrapper.model_type,
                     q.bits,

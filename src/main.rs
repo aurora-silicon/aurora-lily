@@ -20,18 +20,20 @@ const DEFAULT_THINKING_BUDGET: &str = "low=8000,medium=8000,xhigh=16000";
 /// The `--help` epilogue, naming the platform's instance lock
 /// (`lily::instance::default_path`).
 #[cfg(target_os = "macos")]
-const AFTER_HELP: &str = "Only one lily instance runs at a time: a server, lily-bench or lily-probe started \
-                  while another one, of any user, holds /Users/Shared/lily-instance.lock refuses \
-                  to start and exits with status 75 (EX_TEMPFAIL). Stop the background service first \
-                  with tools/service/lily-service.sh stop.";
+const AFTER_HELP: &str = "Only one lily instance runs at a time: a server, lily-bench, lily-probe, or \
+                  `lily wire --verify-gpu` started while another one, of any user, holds \
+                  /Users/Shared/lily-instance.lock refuses to start and exits with status 75 \
+                  (EX_TEMPFAIL). Stop the background service first with \
+                  tools/service/lily-service.sh stop. Run `lily wire --help` to inspect and \
+                  self-wire an arbitrary safetensors checkpoint into lily-graph.json.";
 #[cfg(target_os = "linux")]
-const AFTER_HELP: &str = "Only one lily instance per account runs at a time: a server, lily-bench or \
-                  lily-probe started while another one of the same account holds its instance lock \
-                  (~/.cache/lily/instance.<host>.lock, the home being the user \
-                  database's; /dev/shm/lily-<uid>/instance.lock for an account without a home \
-                  of its own) \
-                  refuses to start and exits with status 75 (EX_TEMPFAIL). Stop the other \
-                  instance first.";
+const AFTER_HELP: &str = "Only one lily instance per account runs at a time: a server, lily-bench, \
+                  lily-probe, or `lily wire --verify-gpu` started while another one of the same \
+                  account holds its instance lock (~/.cache/lily/instance.<host>.lock, the home \
+                  being the user database's; /dev/shm/lily-<uid>/instance.lock for an account \
+                  without a home of its own) refuses to start and exits with status 75 \
+                  (EX_TEMPFAIL). Stop the other instance first. Run `lily wire --help` to inspect \
+                  and self-wire an arbitrary safetensors checkpoint into lily-graph.json.";
 
 #[derive(Parser)]
 #[command(
@@ -539,7 +541,8 @@ struct WireCli {
     #[arg(long)]
     wire_model: Option<String>,
 
-    /// Optional bearer token for the synthesizer endpoint.
+    /// Optional bearer token for the synthesizer endpoint (prefer
+    /// LILY_WIRE_API_KEY in the environment to avoid exposing secrets in argv).
     #[arg(long)]
     wire_api_key: Option<String>,
 
@@ -554,6 +557,11 @@ struct WireCli {
     /// Load the wired graph onto the GPU and run a finite-logit smoke test.
     #[arg(long)]
     verify_gpu: bool,
+
+    /// KV-cache sequence length cap used by `--verify-gpu` (avoids allocating
+    /// full context caches for a 3-token smoke test).
+    #[arg(long, default_value_t = 4096)]
+    verify_max_seq: usize,
 }
 
 /// Exits 75 when another lily instance holds the lock (`lily::instance`), 1
@@ -565,9 +573,10 @@ fn main() -> std::process::ExitCode {
 
 fn run_wire(args: Vec<std::ffi::OsString>) -> Result<()> {
     let cli = WireCli::parse_from(args);
+    let api_key = cli.wire_api_key.or_else(|| std::env::var("LILY_WIRE_API_KEY").ok());
     let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(cli.wire_url)
         .with_model(cli.wire_model)
-        .with_api_key(cli.wire_api_key);
+        .with_api_key(api_key);
     let opts =
         lily::graph_ir::WireOptions { max_rounds: cli.max_rounds, out_path: cli.out };
     let outcome =
@@ -585,11 +594,15 @@ fn run_wire(args: Vec<std::ffi::OsString>) -> Result<()> {
     if cli.verify_gpu {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            lily::instance::acquire()?;
+            #[allow(clippy::arc_with_non_send_sync)]
             let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
-            let mut runner = lily::graph_ir::GraphRunner::load(
+            let ckpt = lily::safetensors::Checkpoint::open(&cli.model_dir)?;
+            let mut runner = lily::graph_ir::GraphRunner::load_from_checkpoint(
                 ctx,
-                &cli.model_dir,
+                ckpt,
                 &outcome.optimized_spec,
+                cli.verify_max_seq,
             )?;
             let report = runner.smoke_test(&[1, 2, 3])?;
             println!(

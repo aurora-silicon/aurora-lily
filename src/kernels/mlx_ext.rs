@@ -133,8 +133,8 @@ fn validate_mxfp8_layout(
         scales.shape()
     );
     ensure!(
-        codes.binding().1.is_multiple_of(4),
-        "{what}: codes offset must be 4-byte aligned"
+        codes.binding().1.is_multiple_of(16),
+        "{what}: MXFP8 codes offset must be 16-byte aligned (kernels read U32x4)"
     );
     Ok(())
 }
@@ -764,6 +764,10 @@ pub fn gemm_mlx_grouped_nt_ext(
     }
     #[cfg(target_os = "linux")]
     {
+        ensure!(
+            ctx.matrix_units(),
+            "gemm_mlx_grouped_nt_ext requires matrix units (AGX3 NAX)"
+        );
         let stacked_rows = codes.shape().first().copied().unwrap_or(0);
         ensure!(
             k > 0 && k.is_multiple_of(64),

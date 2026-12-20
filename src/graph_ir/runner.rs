@@ -727,7 +727,7 @@ impl GraphRunner {
     /// Runs a single decode step for `token` and returns next-token logits.
     pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>> {
         ensure!(
-            self.pos + 1 <= self.max_seq,
+            self.pos < self.max_seq,
             "decode position {} exceeds max_seq {}",
             self.pos,
             self.max_seq
@@ -1687,25 +1687,25 @@ fn matvec_linear_rows(
     match w {
         LinearWeights::Affine(qw) => {
             let mut row_buf = vec![bf16::from_f32(0.0); k];
-            for r in 0..rows {
+            for (r, slot) in out.iter_mut().take(rows).enumerate() {
                 dequant_affine_row_into(qw, row_start + r, &mut row_buf)?;
                 let mut acc = 0.0f32;
                 for i in 0..k {
                     acc += row_buf[i].to_f32() * x[i];
                 }
-                out[r] = acc;
+                *slot = acc;
             }
         }
         LinearWeights::Gguf(gw) => {
             let q = gw.parts.first().context("empty GgufLinear")?;
             let raw: &[bf16] = bytemuck::cast_slice(q.t.raw_bytes());
-            for r in 0..rows {
+            for (r, slot) in out.iter_mut().take(rows).enumerate() {
                 let base = (row_start + r) * k;
                 let mut acc = 0.0f32;
                 for i in 0..k {
                     acc += raw[base + i].to_f32() * x[i];
                 }
-                out[r] = acc;
+                *slot = acc;
             }
         }
     }
@@ -1740,7 +1740,8 @@ fn dequant_affine_row_into(
             } else if exp == 0 {
                 sign * man * f32::from_bits((127 - 9) << 23)
             } else {
-                sign * (1.0 + man / 8.0) * f32::from_bits((127 + u32::from(exp) - 7) << 23)
+                sign * (1.0 + man / 8.0)
+                    * f32::from_bits((127 + u32::from(exp) - 7) << 23)
             };
             *d = bf16::from_f32(q * s);
         }

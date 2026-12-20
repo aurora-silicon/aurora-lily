@@ -163,11 +163,30 @@ vec4 mlx_fp8_e4m3fn_x4(uint word) {
     return mix(val, uintBitsToFloat(sign_bit | uvec4(0x7FC00000u)), equal(mag, uvec4(0x7Fu)));
 }
 
-// E8M0 shared exponent: 0 -> 2^-127, 255 -> NaN, 1..=254 -> 2^(e - 127).
-float mlx_e8m0_scale(uint e) {
-    if (e == 0u) return uintBitsToFloat(0x00400000u);
-    if (e == 255u) return uintBitsToFloat(0x7FC00000u);
-    return uintBitsToFloat(e << 23u);
+// OCP E8M0 shared exponent: 0 -> 2^-127, 255 -> NaN, 1..=254 -> 2^(e - 127).
+// For e == 0, multiply by 0.5 first then normal 2^-126 so AGX FTZ does not
+// flush normal products (e.g. 448.0 * 2^-127 = 2.63e-36) to zero.
+float mlx_fold_e8m0(float acc, uint e, float qx) {
+    precise float prod = (e == 0u)
+        ? ((qx * 0.5) * uintBitsToFloat(1u << 23u))
+        : (e == 255u)
+            ? (qx * uintBitsToFloat(0x7FC00000u))
+            : (qx * uintBitsToFloat(e << 23u));
+    precise float r = acc + prod;
+    return r;
+}
+
+vec4 mlx_scale_e8m0_vec4(vec4 q, uint e) {
+    if (e == 0u) {
+        precise vec4 r = (q * 0.5) * uintBitsToFloat(1u << 23u);
+        return r;
+    }
+    if (e == 255u) {
+        precise vec4 r = q * uintBitsToFloat(0x7FC00000u);
+        return r;
+    }
+    precise vec4 r = q * uintBitsToFloat(e << 23u);
+    return r;
 }
 
 // ---- Kernel selection ------------------------------------------------------
@@ -394,7 +413,7 @@ void main() {
             for (uint blk = lane; blk < blocks32; blk += 32u) {
                 uvec4 wa = wrow.v[2u * blk];
                 uvec4 wb = wrow.v[2u * blk + 1u];
-                float s = mlx_e8m0_scale(uint(srow.v[blk]));
+                uint e = uint(srow.v[blk]);
                 vec4 q0 = mlx_fp8_e4m3fn_x4(wa.x), q1 = mlx_fp8_e4m3fn_x4(wa.y);
                 vec4 q2 = mlx_fp8_e4m3fn_x4(wa.z), q3 = mlx_fp8_e4m3fn_x4(wa.w);
                 vec4 q4 = mlx_fp8_e4m3fn_x4(wb.x), q5 = mlx_fp8_e4m3fn_x4(wb.y);
@@ -408,7 +427,7 @@ void main() {
                     q0, q1, q2, q3, q4, q5, q6, q7,
                     mlx_bf16x8_lo(xa), mlx_bf16x8_hi(xa), mlx_bf16x8_lo(xb), mlx_bf16x8_hi(xb),
                     mlx_bf16x8_lo(xc), mlx_bf16x8_hi(xc), mlx_bf16x8_lo(xd), mlx_bf16x8_hi(xd));
-                acc = mlx_fold_scale(acc, s, qx);
+                acc = mlx_fold_e8m0(acc, e, qx);
             }
             acc = subgroupAdd(acc);
             if (lane == 0u) {
@@ -427,7 +446,7 @@ void main() {
             for (uint blk = lane; blk < blocks32; blk += 32u) {
                 uvec4 wa = wrow.v[2u * blk];
                 uvec4 wb = wrow.v[2u * blk + 1u];
-                float s = mlx_e8m0_scale(uint(srow.v[blk]));
+                uint e = uint(srow.v[blk]);
                 vec4 q0 = mlx_fp8_e4m3fn_x4(wa.x), q1 = mlx_fp8_e4m3fn_x4(wa.y);
                 vec4 q2 = mlx_fp8_e4m3fn_x4(wa.z), q3 = mlx_fp8_e4m3fn_x4(wa.w);
                 vec4 q4 = mlx_fp8_e4m3fn_x4(wb.x), q5 = mlx_fp8_e4m3fn_x4(wb.y);
@@ -444,7 +463,7 @@ void main() {
                         q0, q1, q2, q3, q4, q5, q6, q7,
                         mlx_bf16x8_lo(xa), mlx_bf16x8_hi(xa), mlx_bf16x8_lo(xb), mlx_bf16x8_hi(xb),
                         mlx_bf16x8_lo(xc), mlx_bf16x8_hi(xc), mlx_bf16x8_lo(xd), mlx_bf16x8_hi(xd));
-                    acc[r] = mlx_fold_scale(acc[r], s, qx);
+                    acc[r] = mlx_fold_e8m0(acc[r], e, qx);
                 }
             }
             [[unroll]] for (uint r = 0u; r < 8u; ++r) {
@@ -524,18 +543,17 @@ void main() {
         U32x4RO wrow = U32x4RO(codes_base + uint64_t(row) * uint64_t(K));
         uvec4 wa = wrow.v[2u * blk];
         uvec4 wb = wrow.v[2u * blk + 1u];
-        float s = mlx_e8m0_scale(
-            uint(U8RO(scales_base + uint64_t(row) * uint64_t(blocks32)).v[blk]));
+        uint e = uint(U8RO(scales_base + uint64_t(row) * uint64_t(blocks32)).v[blk]);
         U32x4 dst = U32x4(out_base + uint64_t(row) * uint64_t(K) * 2ul);
         uint d = 4u * blk;
-        dst.v[d] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.x), s),
-                                    mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.y), s));
-        dst.v[d + 1u] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.z), s),
-                                         mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.w), s));
-        dst.v[d + 2u] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.x), s),
-                                         mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.y), s));
-        dst.v[d + 3u] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.z), s),
-                                         mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.w), s));
+        dst.v[d] = mlx_pack_bf16x8(mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wa.x), e),
+                                    mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wa.y), e));
+        dst.v[d + 1u] = mlx_pack_bf16x8(mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wa.z), e),
+                                         mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wa.w), e));
+        dst.v[d + 2u] = mlx_pack_bf16x8(mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wb.x), e),
+                                         mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wb.y), e));
+        dst.v[d + 3u] = mlx_pack_bf16x8(mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wb.z), e),
+                                         mlx_scale_e8m0_vec4(mlx_fp8_e4m3fn_x4(wb.w), e));
     }
 }
 #endif

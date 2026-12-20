@@ -223,7 +223,11 @@ pub fn fused_read_supported(
     h: usize,
     groups: usize,
 ) -> bool {
-    let q8 = |w: &QuantWeights| w.bits == 8 && w.group_size.is_multiple_of(16);
+    let q8 = |w: &QuantWeights| {
+        w.mode() == crate::weights::QuantMode::Affine
+            && w.bits == 8
+            && w.group_size.is_multiple_of(16)
+    };
     // The Vulkan kernels' layout (hc.comp) takes less: quant groups of a
     // power of two, a low rank its quads tile and its staging holds.
     #[cfg(target_os = "linux")]

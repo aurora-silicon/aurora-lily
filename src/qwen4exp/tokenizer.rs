@@ -95,14 +95,19 @@ pub fn tiktoken_to_tokenizer_json(
         prev_rank = Some(rank);
 
         let spelling: String = bytes.iter().map(|&b| alphabet[b as usize]).collect();
+        let mut splits: Vec<(usize, usize)> = Vec::new();
         for at in 1..bytes.len() {
             if let (Some(&ra), Some(&rb)) =
                 (ranks_by_bytes.get(&bytes[..at]), ranks_by_bytes.get(&bytes[at..]))
             {
-                let a = &spellings_by_rank[&ra];
-                let b = &spellings_by_rank[&rb];
-                merges.push(format!("{a} {b}"));
+                splits.push((ra, rb));
             }
+        }
+        splits.sort_unstable();
+        for (ra, rb) in splits {
+            let a = &spellings_by_rank[&ra];
+            let b = &spellings_by_rank[&rb];
+            merges.push(format!("{a} {b}"));
         }
         ensure!(
             !vocab.contains_key(&spelling),
@@ -139,6 +144,12 @@ pub fn tiktoken_to_tokenizer_json(
             // `tokenizers` 0.21 assigns new sequential IDs to added tokens not
             // present in `model.vocab`; insert them at their exact ID so sparse
             // HF `added_tokens_decoder` IDs (e.g. `<|im_end|>`, `<think>`) survive.
+            if let Some(existing) = spellings_by_rank.get(&(id as usize)) {
+                ensure!(
+                    existing == content,
+                    "added_tokens_decoder[{id}] ({content:?}) collides with BPE token {existing:?}"
+                );
+            }
             if !vocab.contains_key(content) {
                 vocab.insert(content.to_string(), json!(id));
             }

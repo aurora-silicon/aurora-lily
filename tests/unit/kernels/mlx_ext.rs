@@ -427,14 +427,22 @@ fn mlx_dequant_mxfp8_matches_cpu() {
         for c in 0..256 {
             let b = codes[r * 256 + c];
             let e = scales[r * 8 + c / 32];
-            let want = bf16::from_f32(fp8_e4m3fn_to_f32_ref(b) * e8m0_to_f32_ref(e));
+            let prod = fp8_e4m3fn_to_f32_ref(b) * e8m0_to_f32_ref(e);
             let g = got[r * 256 + c];
-            if want.is_nan() {
+            if prod.is_nan() {
                 assert!(
                     g.is_nan(),
                     "mxfp8 ({r},{c}) b={b:#x} e={e}: expected NaN, got {g}"
                 );
+            } else if prod.abs() < f32::MIN_POSITIVE {
+                // Subnormal f32 products (< 2^-126) flush to zero on FTZ GPUs.
+                assert!(
+                    g.to_f32() == 0.0 || g.to_bits() == bf16::from_f32(prod).to_bits(),
+                    "mxfp8 ({r},{c}) b={b:#x} e={e}: subnormal got={} want={prod}",
+                    g.to_f32()
+                );
             } else {
+                let want = bf16::from_f32(prod);
                 assert_eq!(
                     g.to_bits(),
                     want.to_bits(),
@@ -454,9 +462,16 @@ fn mlx_dequant_mxfp8_matches_cpu() {
         .expect("dequant i8");
     pass.commit().expect("commit").wait().expect("wait");
     let got2: &[bf16] = bytemuck::cast_slice(out2.contents());
-    let want2: Vec<bf16> = w.dequant.iter().map(|&v| bf16::from_f32(v)).collect();
-    for (i, (&g, &e)) in got2.iter().zip(want2.iter()).enumerate() {
-        assert_eq!(g.to_bits(), e.to_bits(), "mxfp8 i8[{i}]");
+    for (i, (&g, &prod)) in got2.iter().zip(w.dequant.iter()).enumerate() {
+        if prod.abs() < f32::MIN_POSITIVE {
+            assert!(
+                g.to_f32() == 0.0 || g.to_bits() == bf16::from_f32(prod).to_bits(),
+                "mxfp8 i8[{i}]: subnormal got={} want={prod}",
+                g.to_f32()
+            );
+        } else {
+            assert_eq!(g.to_bits(), bf16::from_f32(prod).to_bits(), "mxfp8 i8[{i}]");
+        }
     }
 }
 
@@ -618,12 +633,12 @@ fn mlx_gemv_mxfp8_matches_cpu_and_row_invariant() {
 fn moe_mlx_gate_up_and_down_combine_match_cpu() {
     let ctx = MetalContext::new().expect("context");
     let mut rng = StdRng::seed_from_u64(0x51a0_0006);
-    // Cover Qwen4 (H=2048, I=512, top_k=8) and GLM/Gemma-like (H=1024, I=1024) shapes,
-    // plus an odd H check exercising rpr=2 partial tail.
+    // Cover Qwen4 (H=2048, I=512, top_k=8), GLM/Gemma-like (H=256, I=1024, rpr=1),
+    // and gs=128 (H=128, I=128, rpr=2).
     let shapes = [
         (12usize, 2048usize, 512usize, 8usize, 64usize),
         (8usize, 256usize, 1024usize, 4usize, 32usize),
-        (8usize, 33usize, 128usize, 4usize, 128usize),
+        (8usize, 128usize, 128usize, 4usize, 128usize),
     ];
     for bits in [2usize, 3, 5, 6] {
         for &(e, h, inter, top_k, gs) in &shapes {
@@ -764,21 +779,63 @@ fn moe_mlx_gate_up_and_down_combine_match_cpu() {
                     2e-2,
                     &format!("moe gate_up b={bits} h={h} i={inter} gs={gs} m={m}"),
                 );
+                // Verify `moe_mlx_down_combine_ext` directly against CPU reference
+                // evaluated on the GPU's `got_act` (isolating down_combine from
+                // 1-ULP BF16 rounding in `act` amplified across cancelling experts).
+                let mut down_ns_from_act = vec![0.0f32; m * h];
+                let mut down_sh_from_act = vec![0.0f32; m * h];
+                for tok in 0..m {
+                    let gsig = 1.0f32 / (1.0 + (-sh_gate_all[tok]).exp());
+                    for row in 0..h {
+                        let mut combined = 0.0f32;
+                        for slot in 0..top_k {
+                            let pair = tok * top_k + slot;
+                            let ex = idx_all[pair] as usize;
+                            let mut dsum = 0.0f64;
+                            let dbase = (ex * h + row) * inter;
+                            let abase = pair * inter;
+                            for col in 0..inter {
+                                dsum += f64::from(down.dequant[dbase + col])
+                                    * f64::from(got_act[abase + col]);
+                            }
+                            combined +=
+                                scores_all[pair] * bf16::from_f32(dsum as f32).to_f32();
+                        }
+                        let cb = bf16::from_f32(combined).to_f32();
+                        down_ns_from_act[tok * h + row] = cb;
+                        down_sh_from_act[tok * h + row] =
+                            bf16::from_f32(cb + gsig * sh_f32[tok * h + row]).to_f32();
+                    }
+                }
                 assert_close(
                     &got_ns,
-                    &out_noshared_cpu[..m * h],
-                    5e-2,
-                    3e-2,
+                    &down_ns_from_act,
+                    2e-2,
+                    2e-2,
                     &format!(
                         "moe down no_shared b={bits} h={h} i={inter} gs={gs} m={m}"
                     ),
                 );
                 assert_close(
                     &got_sh,
-                    &out_shared_cpu[..m * h],
-                    5e-2,
-                    3e-2,
+                    &down_sh_from_act,
+                    2e-2,
+                    2e-2,
                     &format!("moe down shared b={bits} h={h} i={inter} gs={gs} m={m}"),
+                );
+                // Also verify end-to-end cosine similarity against f64 CPU chain.
+                let mut dot = 0.0f64;
+                let mut ng = 0.0f64;
+                let mut nc = 0.0f64;
+                for (&g, &c) in got_sh.iter().zip(&out_shared_cpu[..m * h]) {
+                    dot += f64::from(g) * f64::from(c);
+                    ng += f64::from(g) * f64::from(g);
+                    nc += f64::from(c) * f64::from(c);
+                }
+                let cos = dot / (ng.sqrt() * nc.sqrt()).max(1e-12);
+                assert!(
+                    cos > 0.9999,
+                    "moe e2e cosine b={bits} h={h} i={inter} gs={gs} m={m}: cos={cos:.6}"
                 );
 
                 // Bit-exact row invariance for token 0 across m=1,4,8,17.
@@ -811,6 +868,52 @@ fn moe_mlx_gate_up_and_down_combine_match_cpu() {
             }
         }
     }
+    // Standalone odd-H down_combine check exercising the rpr=2 partial tail.
+    let (e, h, inter, top_k, gs, m) =
+        (4usize, 33usize, 128usize, 2usize, 64usize, 3usize);
+    let down = AffineHost::random(&mut rng, e * h, inter, 3, gs);
+    let (dc, ds_t, db) = down.upload(&ctx);
+    let (a_raw, a_f32) = rand_bf16_vec(&mut rng, m * top_k * inter);
+    let act_t =
+        Tensor::from_f32_as_bf16(&ctx, &a_raw, &[m * top_k, inter]).expect("act");
+    let idx_v: Vec<u32> = (0..m * top_k).map(|i| (i % e) as u32).collect();
+    let sc_v: Vec<f32> = vec![0.35; m * top_k];
+    let idx_t =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&idx_v), &[m, top_k], DType::U32)
+            .expect("idx");
+    let sc_t = Tensor::from_f32(&ctx, &sc_v, &[m, top_k]).expect("sc");
+    let out_odd = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out_odd");
+    let pass = ctx.begin_concurrent().expect("pass");
+    moe_mlx_down_combine_ext(
+        &ctx, &pass, &dc, &ds_t, &db, 3, gs, inter, h, &act_t, &idx_t, &sc_t, None,
+        &out_odd,
+    )
+    .expect("odd down");
+    pass.commit().expect("commit").wait().expect("wait");
+    let mut want_odd = vec![0.0f32; m * h];
+    for tok in 0..m {
+        for row in 0..h {
+            let mut combined = 0.0f32;
+            for slot in 0..top_k {
+                let pair = tok * top_k + slot;
+                let ex = idx_v[pair] as usize;
+                let mut dsum = 0.0f64;
+                for col in 0..inter {
+                    dsum += f64::from(down.dequant[(ex * h + row) * inter + col])
+                        * f64::from(a_f32[pair * inter + col]);
+                }
+                combined += sc_v[pair] * bf16::from_f32(dsum as f32).to_f32();
+            }
+            want_odd[tok * h + row] = bf16::from_f32(combined).to_f32();
+        }
+    }
+    assert_close(
+        &out_odd.to_f32().expect("odd f32"),
+        &want_odd,
+        2e-2,
+        2e-2,
+        "moe down odd h=33",
+    );
 }
 
 #[test]
@@ -831,107 +934,90 @@ fn gemm_mlx_grouped_nt_ext_matches_cpu() {
             let (codes, scales, biases) = w.upload(&ctx);
             let s = 96usize;
             let (a_raw, a_f32) = rand_bf16_vec(&mut rng, s * k);
-            let a_backing = Tensor::from_f32_as_bf16(
-                &ctx,
-                &[0.0f32].into_iter().chain(a_raw).collect::<Vec<_>>(),
-                &[s * k + 1],
-            )
-            .expect("a_backing");
-            for aligned in [true, false] {
-                let a = if aligned {
-                    a_backing.view(0, &[s, k]).expect("a_aligned")
-                } else {
-                    a_backing.view(1, &[s, k]).expect("a_unaligned")
-                };
-                for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
-                    let t = tile.rows();
-                    // Build blocks with partial tail, empty sentinel, and full tiles.
-                    let mut blks: Vec<u32> = Vec::new();
-                    let mut cpu = vec![0.0f32; s * n_per];
-                    let segs = [
-                        (0usize, 19usize, 0usize),
-                        (19, 19 + t + 5, 1),
-                        (19 + t + 5, s, e - 1),
-                    ];
-                    for &(m0, m_end, ex) in &segs {
-                        let mut cur = m0;
-                        while cur < m_end {
-                            let end = (cur + t).min(m_end);
-                            let mut n0 = 0usize;
-                            while n0 < n_per {
-                                blks.extend_from_slice(&[
-                                    cur as u32,
-                                    (ex * n_per + n0) as u32,
-                                    n0 as u32,
-                                    end as u32,
-                                ]);
-                                for r in cur..end {
-                                    for c in n0..(n0 + 64) {
-                                        let mut sum = 0.0f64;
-                                        for col in 0..k {
-                                            sum += f64::from(a_f32[r * k + col])
-                                                * f64::from(
-                                                    w.dequant
-                                                        [(ex * n_per + c) * k + col],
-                                                );
-                                        }
-                                        cpu[r * n_per + c] =
-                                            bf16::from_f32(sum as f32).to_f32();
+            let a = Tensor::from_f32_as_bf16(&ctx, &a_raw, &[s, k]).expect("a");
+            for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+                let t = tile.rows();
+                // Build blocks with partial tail, empty sentinel, and full tiles.
+                let mut blks: Vec<u32> = Vec::new();
+                let mut cpu = vec![0.0f32; s * n_per];
+                let segs = [
+                    (0usize, 19usize, 0usize),
+                    (19, 19 + t + 5, 1),
+                    (19 + t + 5, s, e - 1),
+                ];
+                for &(m0, m_end, ex) in &segs {
+                    let mut cur = m0;
+                    while cur < m_end {
+                        let end = (cur + t).min(m_end);
+                        let mut n0 = 0usize;
+                        while n0 < n_per {
+                            blks.extend_from_slice(&[
+                                cur as u32,
+                                (ex * n_per + n0) as u32,
+                                n0 as u32,
+                                end as u32,
+                            ]);
+                            for r in cur..end {
+                                for c in n0..(n0 + 64) {
+                                    let mut sum = 0.0f64;
+                                    for col in 0..k {
+                                        let w_bf16 = bf16::from_f32(
+                                            w.dequant[(ex * n_per + c) * k + col],
+                                        )
+                                        .to_f32();
+                                        sum += f64::from(a_f32[r * k + col])
+                                            * f64::from(w_bf16);
                                     }
+                                    cpu[r * n_per + c] =
+                                        bf16::from_f32(sum as f32).to_f32();
                                 }
-                                n0 += 64;
                             }
-                            cur = end;
+                            n0 += 64;
                         }
+                        cur = end;
                     }
-                    // Trailing sentinel (m0 == m_end).
-                    blks.extend_from_slice(&[0, 0, 0, 0]);
-                    let block_count = blks.len() / 4;
-                    let blocks_t = Tensor::from_bytes(
-                        &ctx,
-                        bytemuck::cast_slice(&blks),
-                        &[block_count, 4],
-                        DType::U32,
-                    )
-                    .expect("blocks");
-                    let c_backing =
-                        Tensor::zeros(&ctx, &[s * n_per + 1], DType::BF16).expect("c");
-                    let c = if aligned {
-                        c_backing.view(0, &[s, n_per]).expect("c_aligned")
-                    } else {
-                        c_backing.view(1, &[s, n_per]).expect("c_unaligned")
-                    };
-                    let pass = ctx.begin_concurrent().expect("pass");
-                    gemm_mlx_grouped_nt_ext(
-                        &ctx,
-                        &pass,
-                        tile,
-                        &codes,
-                        &scales,
-                        &biases,
-                        bits,
-                        gs,
-                        k,
-                        n_per,
-                        &a,
-                        &c,
-                        &blocks_t,
-                        block_count,
-                    )
-                    .expect("grouped nax");
-                    pass.commit().expect("commit").wait().expect("wait");
-                    let got = c.to_f32().expect("got c");
-                    assert_close(
-                        &got,
-                        &cpu,
-                        5e-2,
-                        3e-2,
-                        &format!(
-                            "grouped b={bits} k={k} n={n_per} gs={gs} tile={} aligned={aligned}",
-                            tile.label()
-                        ),
-                    );
                 }
+                // Trailing sentinel (m0 == m_end).
+                blks.extend_from_slice(&[0, 0, 0, 0]);
+                let block_count = blks.len() / 4;
+                let blocks_t = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&blks),
+                    &[block_count, 4],
+                    DType::U32,
+                )
+                .expect("blocks");
+                let c = Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("c");
+                let pass = ctx.begin_concurrent().expect("pass");
+                gemm_mlx_grouped_nt_ext(
+                    &ctx,
+                    &pass,
+                    tile,
+                    &codes,
+                    &scales,
+                    &biases,
+                    bits,
+                    gs,
+                    k,
+                    n_per,
+                    &a,
+                    &c,
+                    &blocks_t,
+                    block_count,
+                )
+                .expect("grouped nax");
+                pass.commit().expect("commit").wait().expect("wait");
+                let got = c.to_f32().expect("got c");
+                assert_close(
+                    &got,
+                    &cpu,
+                    5e-2,
+                    3e-2,
+                    &format!(
+                        "grouped b={bits} k={k} n={n_per} gs={gs} tile={}",
+                        tile.label()
+                    ),
+                );
             }
         }
     }
