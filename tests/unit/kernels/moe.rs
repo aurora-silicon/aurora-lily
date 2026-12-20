@@ -2890,3 +2890,936 @@ fn moe_smallm_chunked_m9_to_m16_timing() {
         );
     }
 }
+
+/// Random 8-bit MLX affine stacked expert weight (`[rows, k_in]`, group size
+/// `gs`) along with the host copies for selective per-expert dequantization.
+#[cfg(target_os = "linux")]
+struct HostQ8Stack {
+    w: QuantWeights,
+    codes: Vec<u32>,
+    scales: Vec<f32>,
+    biases: Vec<f32>,
+    k_in: usize,
+    gs: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl HostQ8Stack {
+    fn dequant_expert(&self, e: usize, n_per: usize) -> Vec<f32> {
+        let words = self.k_in / 4;
+        let groups = self.k_in / self.gs;
+        let r0 = e * n_per;
+        let r1 = r0 + n_per;
+        cpu_ref::dequant_affine(
+            &self.codes[r0 * words..r1 * words],
+            &self.scales[r0 * groups..r1 * groups],
+            &self.biases[r0 * groups..r1 * groups],
+            n_per,
+            self.k_in,
+            self.gs,
+            8,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn random_q8_stack(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    rows: usize,
+    k_in: usize,
+    gs: usize,
+) -> HostQ8Stack {
+    let words = k_in / 4;
+    let groups = k_in / gs;
+    let mut codes = vec![0u32; rows * words];
+    rng.fill(&mut codes[..]);
+    let scales_bf16: Vec<bf16> = (0..rows * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(0.001f32..0.02)))
+        .collect();
+    let biases_bf16: Vec<bf16> = (0..rows * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(-2.0f32..0.0)))
+        .collect();
+    let upload = |v: &[u8], shape: &[usize], dtype| {
+        Tensor::from_bytes(ctx, v, shape, dtype).expect("q8 weight upload")
+    };
+    let w = QuantWeights {
+        codes: upload(bytemuck::cast_slice(&codes), &[rows, words], DType::U32),
+        scales: upload(
+            bytemuck::cast_slice(&scales_bf16),
+            &[rows, groups],
+            DType::BF16,
+        ),
+        biases: upload(
+            bytemuck::cast_slice(&biases_bf16),
+            &[rows, groups],
+            DType::BF16,
+        ),
+        group_size: gs,
+        bits: 8,
+    };
+    let scales = scales_bf16.iter().map(|v| v.to_f32()).collect();
+    let biases = biases_bf16.iter().map(|v| v.to_f32()).collect();
+    HostQ8Stack { w, codes, scales, biases, k_in, gs }
+}
+
+/// CPU-only Q8 weight upload for large timing tests (avoids keeping a second
+/// host copy of gigabyte stacks in memory).
+#[cfg(target_os = "linux")]
+fn random_q8_stack_gpu(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    rows: usize,
+    k_in: usize,
+    gs: usize,
+) -> QuantWeights {
+    let words = k_in / 4;
+    let groups = k_in / gs;
+    let mut codes = vec![0u32; rows * words];
+    rng.fill(&mut codes[..]);
+    let scales: Vec<bf16> = (0..rows * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(0.001f32..0.02)))
+        .collect();
+    let biases: Vec<bf16> = (0..rows * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(-2.0f32..0.0)))
+        .collect();
+    let upload = |v: &[u8], shape: &[usize], dtype| {
+        Tensor::from_bytes(ctx, v, shape, dtype).expect("q8 weight upload")
+    };
+    QuantWeights {
+        codes: upload(bytemuck::cast_slice(&codes), &[rows, words], DType::U32),
+        scales: upload(bytemuck::cast_slice(&scales), &[rows, groups], DType::BF16),
+        biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),
+        group_size: gs,
+        bits: 8,
+    }
+}
+
+/// CPU reference for fused gate + up + SwiGLU over selected experts.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn ref_q8_gate_up(
+    gate: &HostQ8Stack,
+    up: &HostQ8Stack,
+    n_per: usize,
+    x_bf16: &[f32],
+    indices: &[u32],
+    top_k: usize,
+) -> Vec<f32> {
+    let k_in = gate.k_in;
+    let mut out = vec![0.0f32; indices.len() * n_per];
+    for (p, &ei) in indices.iter().enumerate() {
+        let xr = p / top_k;
+        let x_row = &x_bf16[xr * k_in..(xr + 1) * k_in];
+        let gw = gate.dequant_expert(ei as usize, n_per);
+        let uw = up.dequant_expert(ei as usize, n_per);
+        let g = cpu_ref::round_bf16(&cpu_ref::gemm_nt(x_row, &gw, 1, k_in, n_per));
+        let u = cpu_ref::round_bf16(&cpu_ref::gemm_nt(x_row, &uw, 1, k_in, n_per));
+        for r in 0..n_per {
+            out[p * n_per + r] = bf16::from_f32(cpu_ref::silu(g[r]) * u[r]).to_f32();
+        }
+    }
+    out
+}
+
+/// CPU reference for fused down + combine + optional gated shared add.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn ref_q8_down_combine(
+    down: &HostQ8Stack,
+    h: usize,
+    ea_bf16: &[f32],
+    indices: &[u32],
+    scores: &[f32],
+    shared_out_bf16: Option<&[f32]>,
+    shared_gate: Option<&[f32]>,
+    top_k: usize,
+) -> Vec<f32> {
+    let k_in = down.k_in;
+    let m = indices.len() / top_k;
+    let mut out = vec![0.0f32; m * h];
+    for row in 0..m {
+        let mut combined = vec![0.0f32; h];
+        for k in 0..top_k {
+            let p = row * top_k + k;
+            let ei = indices[p] as usize;
+            let sc = scores[p];
+            let dw = down.dequant_expert(ei, h);
+            let x_row = &ea_bf16[p * k_in..(p + 1) * k_in];
+            let d = cpu_ref::round_bf16(&cpu_ref::gemm_nt(x_row, &dw, 1, k_in, h));
+            for col in 0..h {
+                combined[col] += sc * d[col];
+            }
+        }
+        let g = shared_gate.map(|sg| cpu_ref::sigmoid(sg[row])).unwrap_or(0.0);
+        for col in 0..h {
+            let mut v = bf16::from_f32(combined[col]).to_f32();
+            if let Some(sh) = shared_out_bf16 {
+                v += g * sh[row * h + col];
+            }
+            out[row * h + col] = bf16::from_f32(v).to_f32();
+        }
+    }
+    out
+}
+
+/// Checks `moe_gather_gemv_q8_gate_up` and `moe_gather_gemv_q8_down_combine`
+/// (both fast `DOWN_ROWS` and `_sg4`/`_sg1` paths) against the f32 CPU
+/// reference across `gs = 32, 64, 128`, non-power-of-two `gs = 96`, and Qwen4
+/// shapes (`H = 2048, I = 512, E = 256, top_k = 8`). Also checks bit-identity
+/// between `down_combine`, `_sg4`, and `_sg1`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gather_gemv_q8_matches_cpu_and_variants_bit_identical() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x08a0_0001);
+    let cases: &[(usize, usize, usize, usize, usize)] = &[
+        (8, 256, 64, 32, 4),
+        (8, 256, 64, 64, 4),
+        (8, 256, 128, 128, 4),
+        (8, 192, 192, 96, 4),
+        // Partial H tail on the DOWN_ROWS=16 path.
+        (8, 260, 128, 64, 6),
+        // K > 512 routes through `_sg4`.
+        (8, 128, 640, 64, 4),
+        // Qwen4-35B-A3B oQ8e-mtp target shape.
+        (256, 2048, 512, 64, 8),
+    ];
+    for &(e, h, inter, gs, top_k) in cases {
+        let gate = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+        let up = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+        let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
+        let routing = smallm_routing(&mut rng, 1, top_k, e, "random");
+        let x_vec = random_vec(&mut rng, h, -1.0, 1.0);
+        let x_bf16 = cpu_ref::round_bf16(&x_vec);
+        let scores = random_vec(&mut rng, top_k, 0.0, 1.0);
+        let sh_out_vec = random_vec(&mut rng, h, -1.0, 1.0);
+        let sh_out_bf16 = cpu_ref::round_bf16(&sh_out_vec);
+        let sh_gate_val = 0.35f32;
+
+        let t_x = Tensor::from_f32_as_bf16(&ctx, &x_vec, &[h]).expect("x");
+        let t_idx = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&routing),
+            &[top_k],
+            DType::U32,
+        )
+        .expect("idx");
+        let t_scores = Tensor::from_f32(&ctx, &scores, &[top_k]).expect("scores");
+        let t_sh_out =
+            Tensor::from_f32_as_bf16(&ctx, &sh_out_vec, &[h]).expect("shared_out");
+        let t_sh_gate = Tensor::from_f32(&ctx, &[sh_gate_val], &[1]).expect("gate");
+        let t_act = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
+
+        let pass = ctx.begin_concurrent().expect("pass");
+        moe_gather_gemv_gate_up(
+            &ctx, &pass, &gate.w, &up.w, inter, &t_x, &t_idx, &t_act,
+        )
+        .expect("q8 gate_up");
+        pass.commit_wait().expect("commit");
+
+        let want_act = ref_q8_gate_up(&gate, &up, inter, &x_bf16, &routing, top_k);
+        let got_act = t_act.to_f32().expect("act read");
+        let act_scale = want_act.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        cpu_ref::assert_close(
+            &got_act,
+            &want_act,
+            (3e-2f32).max(2e-2 * act_scale),
+            2e-2,
+        );
+
+        let ea_bf16 = cpu_ref::round_bf16(&got_act);
+        for with_shared in [true, false] {
+            let shared = if with_shared { Some((&t_sh_out, &t_sh_gate)) } else { None };
+            let out_ship = Tensor::zeros(&ctx, &[h], DType::BF16).expect("out ship");
+            let out_sg4 = Tensor::zeros(&ctx, &[h], DType::BF16).expect("out sg4");
+            let out_sg1 = Tensor::zeros(&ctx, &[h], DType::BF16).expect("out sg1");
+            let pass = ctx.begin_concurrent().expect("pass");
+            moe_gather_gemv_down_combine(
+                &ctx, &pass, &down.w, h, &t_act, &t_idx, &t_scores, shared, &out_ship,
+            )
+            .expect("q8 down shipped");
+            moe_gather_gemv_down_combine_named(
+                &ctx,
+                &pass,
+                "moe_gather_gemv_q8_down_combine_sg4",
+                &down.w,
+                h,
+                &t_act,
+                &t_idx,
+                &t_scores,
+                shared,
+                &out_sg4,
+            )
+            .expect("q8 down sg4");
+            moe_gather_gemv_down_combine_named(
+                &ctx,
+                &pass,
+                "moe_gather_gemv_q8_down_combine_sg1",
+                &down.w,
+                h,
+                &t_act,
+                &t_idx,
+                &t_scores,
+                shared,
+                &out_sg1,
+            )
+            .expect("q8 down sg1");
+            pass.commit_wait().expect("commit");
+
+            let tag = format!(
+                "E={e} H={h} I={inter} gs={gs} top_k={top_k} shared={with_shared}"
+            );
+            assert_eq!(out_ship.contents(), out_sg1.contents(), "ship vs sg1 {tag}");
+            assert_eq!(out_sg4.contents(), out_sg1.contents(), "sg4 vs sg1 {tag}");
+
+            let sh_gate_slice = [sh_gate_val];
+            let want_out = ref_q8_down_combine(
+                &down,
+                h,
+                &ea_bf16,
+                &routing,
+                &scores,
+                if with_shared { Some(&sh_out_bf16) } else { None },
+                if with_shared { Some(&sh_gate_slice) } else { None },
+                top_k,
+            );
+            let got_out = out_ship.to_f32().expect("out read");
+            let out_scale = want_out.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            cpu_ref::assert_close(
+                &got_out,
+                &want_out,
+                (3e-2f32).max(2e-2 * out_scale),
+                2e-2,
+            );
+        }
+    }
+}
+
+/// Checks `moe_smallm_q8_gate_up` (`r4_w`, `r8_w`, `r4`, `r8`, `large`),
+/// `moe_smallm_q8_down_combine` (default, `large`, `_w`, `_l`), and
+/// `moe_smallm_chunked` across `m = 1, 2, 4, 8, 12, 16` against the f32 CPU
+/// reference, and verifies bit-exact row invariance (`m = 1` vs `4, 8, 12, 16`).
+#[cfg(target_os = "linux")]
+#[test]
+fn smallm_q8_and_chunked_match_cpu_and_row_invariant() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x08a0_0016);
+    // (E, H, I, gs, top_k) covering K <= 512 (r4_w/r8_w), 513..=1024, and K > 1024 (_l).
+    let shapes: &[(usize, usize, usize, usize, usize)] = &[
+        (8, 128, 128, 32, 4),
+        (8, 256, 256, 64, 4),
+        (8, 640, 512, 64, 4),
+        (8, 128, 1088, 64, 4),
+        (8, 192, 192, 96, 4),
+    ];
+    for &(e, h, inter, gs, top_k) in shapes {
+        let gate = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+        let up = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+        let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
+        let w3 = (&gate.w, &up.w, &down.w);
+
+        for m in 9..=16 {
+            assert!(
+                moe_smallm_chunked_supported(
+                    &gate.w, &up.w, &down.w, h, inter, m, top_k
+                ),
+                "expected Q8 chunked support for H={h} I={inter} gs={gs} m={m}"
+            );
+        }
+        assert!(!moe_smallm_chunked_supported(
+            &gate.w, &up.w, &down.w, h, inter, 8, top_k
+        ));
+        assert!(!moe_smallm_chunked_supported(
+            &gate.w, &up.w, &down.w, h, inter, 17, top_k
+        ));
+
+        for m in [1usize, 2, 4, 8, 12, 16] {
+            let mode = if m <= 8 && m >= 4 { "draft" } else { "random" };
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, mode);
+            let s = m * top_k;
+            let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");
+            let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+            let ea_single =
+                Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea single");
+            let out_single =
+                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out single");
+
+            let pass = ctx.begin_concurrent().expect("pass");
+            if m <= MOE_SMALLM_MAX_M {
+                moe_smallm_gate_up(
+                    &ctx,
+                    &pass,
+                    &gate.w,
+                    &up.w,
+                    inter,
+                    &inp.x,
+                    &inp.indices,
+                    &ea,
+                    top_k,
+                )
+                .expect("smallm q8 gate_up");
+                pass.level_barrier(&[&ea]).expect("barrier");
+                moe_smallm_down_combine(
+                    &ctx,
+                    &pass,
+                    &down.w,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &out,
+                    top_k,
+                )
+                .expect("smallm q8 down");
+            } else {
+                encode_chunked_smallm(
+                    &ctx, &pass, w3, inter, h, m, top_k, &inp, &ea, &out,
+                )
+                .expect("smallm q8 chunked");
+            }
+            let sh_g_bytes = inp.shared_gate.contents();
+            let mut sh_g_keep = Vec::with_capacity(m);
+            for r in 0..m {
+                let x_r = inp.x.view(r * h, &[1, h]).expect("x_r");
+                let idx_r = inp.indices.view(r * top_k, &[1, top_k]).expect("idx_r");
+                let sc_r = inp.scores.view(r * top_k, &[1, top_k]).expect("sc_r");
+                let sh_o_r = inp.shared_out.view(r * h, &[1, h]).expect("sh_o_r");
+                let sh_g_r = Tensor::from_bytes(
+                    &ctx,
+                    &sh_g_bytes[2 * r..2 * (r + 1)],
+                    &[1],
+                    DType::BF16,
+                )
+                .expect("sh_g_r");
+                let ea_r =
+                    ea_single.view(r * top_k * inter, &[top_k, inter]).expect("ea_r");
+                let out_r = out_single.view(r * h, &[1, h]).expect("out_r");
+                moe_smallm_gate_up(
+                    &ctx, &pass, &gate.w, &up.w, inter, &x_r, &idx_r, &ea_r, top_k,
+                )
+                .expect("single gate_up");
+                pass.level_barrier(&[&ea_r]).expect("barrier");
+                moe_smallm_down_combine(
+                    &ctx, &pass, &down.w, h, &ea_r, &idx_r, &sc_r, &sh_o_r, &sh_g_r,
+                    &out_r, top_k,
+                )
+                .expect("single down");
+                pass.level_barrier(&[&out_r]).expect("barrier");
+                sh_g_keep.push(sh_g_r);
+            }
+            pass.commit_wait().expect("commit");
+            drop(sh_g_keep);
+
+            let tag = format!("H={h} I={inter} gs={gs} top_k={top_k} m={m}");
+            assert_eq!(ea.contents(), ea_single.contents(), "ea row-inv {tag}");
+            assert_eq!(out.contents(), out_single.contents(), "out row-inv {tag}");
+
+            // CPU reference check.
+            let x_bf16 = inp.x.to_f32().expect("x f32");
+            let indices = inp.indices.to_u32().expect("idx u32");
+            let scores = inp.scores.to_f32().expect("scores f32");
+            let sh_out_bf16 = inp.shared_out.to_f32().expect("sh out f32");
+            let sh_gate_bf16 = inp.shared_gate.to_f32().expect("sh gate f32");
+            let want_ea = ref_q8_gate_up(&gate, &up, inter, &x_bf16, &indices, top_k);
+            let got_ea = ea.to_f32().expect("ea f32");
+            let ea_scale = want_ea.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            cpu_ref::assert_close(
+                &got_ea,
+                &want_ea,
+                (3e-2f32).max(2e-2 * ea_scale),
+                2e-2,
+            );
+            let want_out = ref_q8_down_combine(
+                &down,
+                h,
+                &got_ea,
+                &indices,
+                &scores,
+                Some(&sh_out_bf16),
+                Some(&sh_gate_bf16),
+                top_k,
+            );
+            let got_out = out.to_f32().expect("out f32");
+            let out_scale = want_out.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            cpu_ref::assert_close(
+                &got_out,
+                &want_out,
+                (3e-2f32).max(2e-2 * out_scale),
+                2e-2,
+            );
+        }
+    }
+
+    // Direct dispatch checks for Q8 `gate_up_large` and `down_combine_w` / `down_combine_large`.
+    let (e, h, inter, gs, m, top_k) =
+        (8usize, 640usize, 512usize, 64usize, 4usize, 4usize);
+    let s = m * top_k;
+    let gate = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+    let up = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+    let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
+    let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+    let ea_ref = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea ref");
+    let ea_lg = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea lg");
+    let out_ref = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out ref");
+    let out_lg = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out lg");
+    let out_w = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out w");
+    let pass = ctx.begin_concurrent().expect("pass");
+    moe_smallm_gate_up(
+        &ctx,
+        &pass,
+        &gate.w,
+        &up.w,
+        inter,
+        &inp.x,
+        &inp.indices,
+        &ea_ref,
+        top_k,
+    )
+    .expect("ref gu");
+    let p_gu_lg =
+        ctx.pipeline("moe_smallm_q8_gate_up_large", SOURCE, MslVersion::V3_1).unwrap();
+    pass.dispatch_at(
+        &p_gu_lg,
+        &[
+            gate.w.codes.binding(),
+            gate.w.scales.binding(),
+            gate.w.biases.binding(),
+            up.w.codes.binding(),
+            up.w.scales.binding(),
+            up.w.biases.binding(),
+            inp.x.binding(),
+            inp.indices.binding(),
+            ea_lg.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(gs),
+            &u32_bytes(inter),
+            &u32_bytes(s),
+            &u32_bytes(top_k),
+        ],
+        Grid::Threadgroups { groups: (inter / 2, s, 1), threadgroup: (32, 1, 1) },
+    )
+    .expect("gu large");
+    pass.level_barrier(&[&ea_ref, &ea_lg]).expect("barrier");
+    moe_smallm_down_combine(
+        &ctx,
+        &pass,
+        &down.w,
+        h,
+        &ea_ref,
+        &inp.indices,
+        &inp.scores,
+        &inp.shared_out,
+        &inp.shared_gate,
+        &out_ref,
+        top_k,
+    )
+    .expect("ref down");
+    let p_dn_lg = ctx
+        .pipeline("moe_smallm_q8_down_combine_large", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    pass.dispatch_at(
+        &p_dn_lg,
+        &[
+            down.w.codes.binding(),
+            down.w.scales.binding(),
+            down.w.biases.binding(),
+            ea_lg.binding(),
+            inp.indices.binding(),
+            inp.scores.binding(),
+            inp.shared_out.binding(),
+            inp.shared_gate.binding(),
+            out_lg.binding(),
+        ],
+        &[&u32_bytes(inter), &u32_bytes(gs), &u32_bytes(h), &u32_bytes(top_k)],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
+            threadgroup: (32 * top_k, 1, 1),
+        },
+    )
+    .expect("dn large");
+    let p_dn_w =
+        ctx.pipeline("moe_smallm_q8_down_combine_w", SOURCE, MslVersion::V3_1).unwrap();
+    pass.dispatch_at(
+        &p_dn_w,
+        &[
+            down.w.codes.binding(),
+            down.w.scales.binding(),
+            down.w.biases.binding(),
+            ea_ref.binding(),
+            inp.indices.binding(),
+            inp.scores.binding(),
+            inp.shared_out.binding(),
+            inp.shared_gate.binding(),
+            out_w.binding(),
+        ],
+        &[&u32_bytes(inter), &u32_bytes(gs), &u32_bytes(h), &u32_bytes(top_k)],
+        Grid::Threadgroups {
+            groups: (h / 16, m, 1),
+            threadgroup: (64 * MOE_SMALLM_DOWN_PSG, 1, 1),
+        },
+    )
+    .expect("dn w");
+    pass.commit_wait().expect("commit");
+    assert_eq!(ea_lg.contents(), ea_ref.contents(), "q8 gate_up_large mismatch");
+    assert_eq!(out_lg.contents(), out_ref.contents(), "q8 down_combine_large mismatch");
+    let ea_bf16 = ea_ref.to_f32().expect("ea f32");
+    let want_w = ref_q8_down_combine(
+        &down,
+        h,
+        &ea_bf16,
+        &inp.indices.to_u32().expect("idx"),
+        &inp.scores.to_f32().expect("scores"),
+        Some(&inp.shared_out.to_f32().expect("sh out")),
+        Some(&inp.shared_gate.to_f32().expect("sh gate")),
+        top_k,
+    );
+    let got_w = out_w.to_f32().expect("out w f32");
+    let w_scale = want_w.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    cpu_ref::assert_close(&got_w, &want_w, (3e-2f32).max(2e-2 * w_scale), 2e-2);
+}
+
+/// Checks `moe_smallm_q8_down_combine_hc_inject` (default and `_large`)
+/// against standalone `moe_smallm_down_combine` + `hc_inject_bf16` bit-for-bit
+/// at Qwen4 `I = 512` and `I = 640`, partial `H = 260`, `gs = 64, 96`, and
+/// `m = 2, 4, 8`.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x0868_6369);
+    let (e, g) = (16usize, 4usize);
+    for &(inter, h, top_k, gs) in &[
+        (512usize, 256usize, 8usize, 64usize),
+        (576usize, 260usize, 4usize, 96usize),
+        (640usize, 256usize, 8usize, 64usize),
+    ] {
+        let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
+        for m in 2..=8 {
+            assert!(moe_smallm_down_combine_hc_inject_supported(&down.w, h, m, g));
+        }
+        assert!(!moe_smallm_down_combine_hc_inject_supported(&down.w, h, 1, g));
+        assert!(!moe_smallm_down_combine_hc_inject_supported(&down.w, h, 9, g));
+        let mut bad_gs = down.w.clone();
+        bad_gs.group_size = 0;
+        assert!(!moe_smallm_down_combine_hc_inject_supported(&bad_gs, h, 2, g));
+
+        for m in [2usize, 4, 8] {
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+            let s = m * top_k;
+            let ea = Tensor::from_f32_as_bf16(
+                &ctx,
+                &random_vec(&mut rng, s * inter, -1.5, 1.5),
+                &[s, inter],
+            )
+            .expect("ea");
+            let branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("branch");
+            let pass = ctx.begin().expect("pass");
+            moe_smallm_down_combine(
+                &ctx,
+                &pass,
+                &down.w,
+                h,
+                &ea,
+                &inp.indices,
+                &inp.scores,
+                &inp.shared_out,
+                &inp.shared_gate,
+                &branch,
+                top_k,
+            )
+            .expect("ref down");
+            pass.commit_wait().expect("commit ref");
+
+            let branch_f32 = branch.to_f32().expect("branch f32");
+            let mut hv = random_vec(&mut rng, m * g * h, -2.0, 2.0);
+            let iv = random_vec(&mut rng, m * g, -3.0, 3.0);
+            for row in 0..m {
+                for gg in 0..g {
+                    let logit = bf16::from_f32(iv[row * g + gg]).to_f32() / g as f32;
+                    let w = 2.0f32 / (1.0 + (-logit).exp());
+                    for col in 0..16.min(h) {
+                        hv[(row * g + gg) * h + col] = -branch_f32[row * h + col] * w;
+                    }
+                }
+            }
+            let inj = Tensor::from_f32_as_bf16(&ctx, &iv, &[m, g]).expect("inj");
+            let hyper_ref =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("href");
+            let hyper_got =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hgot");
+            let hyper_lg =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hlg");
+
+            let pass = ctx.begin().expect("pass");
+            crate::kernels::hc::hc_inject_bf16(
+                &ctx, &pass, &hyper_ref, &branch, &inj, h, g,
+            )
+            .expect("ref inject");
+            moe_smallm_down_combine_hc_inject(
+                &ctx,
+                &pass,
+                &down.w,
+                h,
+                &ea,
+                &inp.indices,
+                &inp.scores,
+                &inp.shared_out,
+                &inp.shared_gate,
+                &hyper_got,
+                &inj,
+                g,
+                top_k,
+            )
+            .expect("q8 fused inject");
+            let p_lg = ctx
+                .pipeline(
+                    "moe_smallm_q8_down_combine_hc_inject_large",
+                    SOURCE,
+                    MslVersion::V3_1,
+                )
+                .unwrap();
+            let inv_g = 1.0f32 / g as f32;
+            pass.dispatch_at(
+                &p_lg,
+                &[
+                    down.w.codes.binding(),
+                    down.w.scales.binding(),
+                    down.w.biases.binding(),
+                    ea.binding(),
+                    inp.indices.binding(),
+                    inp.scores.binding(),
+                    inp.shared_out.binding(),
+                    inp.shared_gate.binding(),
+                    hyper_lg.binding(),
+                    inj.binding(),
+                ],
+                &[
+                    &u32_bytes(inter),
+                    &u32_bytes(gs),
+                    &u32_bytes(h),
+                    &u32_bytes(top_k),
+                    &u32_bytes(g),
+                    &inv_g.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
+                    threadgroup: (32 * top_k, 1, 1),
+                },
+            )
+            .expect("q8 fused inject large");
+            pass.commit_wait().expect("commit");
+            assert_eq!(
+                hyper_got.contents(),
+                hyper_ref.contents(),
+                "q8 hc_inject mismatch I={inter} H={h} gs={gs} m={m}"
+            );
+            assert_eq!(
+                hyper_lg.contents(),
+                hyper_ref.contents(),
+                "q8 hc_inject_large mismatch I={inter} H={h} gs={gs} m={m}"
+            );
+        }
+    }
+}
+
+/// Kernel-level timing probe for 8-bit MLX affine MoE at Qwen4-35B-A3B
+/// `oQ8e-mtp` shapes (`E = 256, H = 2048, I = 512, top_k = 8, gs = 64`) for
+/// `m = 1, 4, 8`. Prints microseconds per layer and effective GB/s (raw pair
+/// weight bytes streamed). Run with `--ignored --nocapture moe_q8_timing`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn moe_q8_timing() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x08be_0001);
+    let (e, h, inter, gs, top_k, layers) =
+        (256usize, 2048usize, 512usize, 64usize, 8usize, 4usize);
+    let stacks: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..layers)
+        .map(|_| {
+            (
+                random_q8_stack_gpu(&ctx, &mut rng, e * inter, h, gs),
+                random_q8_stack_gpu(&ctx, &mut rng, e * inter, h, gs),
+                random_q8_stack_gpu(&ctx, &mut rng, e * h, inter, gs),
+            )
+        })
+        .collect();
+    let q8_bytes = |rows: usize, k: usize| (rows * k + 4 * rows * k / gs) as f64;
+    let gu_per_pair = 2.0 * q8_bytes(inter, h);
+    let dn_per_pair = q8_bytes(h, inter);
+    let iters = 64usize;
+    let g = 4usize;
+
+    for m in [1usize, 4, 8] {
+        let s = m * top_k;
+        let routings = 16usize;
+        let inputs: Vec<SmallmInputs> = (0..routings)
+            .map(|_| smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random"))
+            .collect();
+        let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");
+        let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+        let sh_gate_f32 = Tensor::zeros(&ctx, &[1], DType::F32).expect("sg");
+        let hyper = Tensor::zeros(&ctx, &[m, g * h], DType::BF16).expect("hyper");
+        let inj = Tensor::zeros(&ctx, &[m, g], DType::BF16).expect("inj");
+        let gu_bytes = s as f64 * gu_per_pair;
+        let dn_bytes = s as f64 * dn_per_pair;
+
+        let time_us = |f: &dyn Fn(&ComputePass<'_>, usize)| -> f64 {
+            let mut best = f64::INFINITY;
+            for _ in 0..4 {
+                let pass = ctx.begin_concurrent().expect("pass");
+                for i in 0..iters {
+                    f(&pass, i);
+                }
+                let done = pass.commit().expect("commit").wait_retain().expect("wait");
+                let secs = done
+                    .timing()
+                    .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                    .unwrap_or(0.0);
+                if secs > 0.0 {
+                    best = best.min(secs * 1e6 / iters as f64);
+                }
+            }
+            best
+        };
+
+        if m == 1 {
+            let gu_us = time_us(&|pass, i| {
+                let (gate, up, _) = &stacks[i % layers];
+                let inp = &inputs[i % routings];
+                moe_gather_gemv_gate_up(
+                    &ctx,
+                    pass,
+                    gate,
+                    up,
+                    inter,
+                    &inp.x,
+                    &inp.indices,
+                    &ea,
+                )
+                .unwrap();
+                pass.level_barrier(&[&ea]).unwrap();
+            });
+            let dn_us = time_us(&|pass, i| {
+                let (_, _, down) = &stacks[i % layers];
+                let inp = &inputs[i % routings];
+                moe_gather_gemv_down_combine(
+                    &ctx,
+                    pass,
+                    down,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    Some((&inp.shared_out, &sh_gate_f32)),
+                    &out,
+                )
+                .unwrap();
+                pass.level_barrier(&[&out]).unwrap();
+            });
+            let pair_us = time_us(&|pass, i| {
+                let (gate, up, down) = &stacks[i % layers];
+                let inp = &inputs[i % routings];
+                moe_gather_gemv_gate_up(
+                    &ctx,
+                    pass,
+                    gate,
+                    up,
+                    inter,
+                    &inp.x,
+                    &inp.indices,
+                    &ea,
+                )
+                .unwrap();
+                pass.level_barrier(&[&ea]).unwrap();
+                moe_gather_gemv_down_combine(
+                    &ctx,
+                    pass,
+                    down,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    Some((&inp.shared_out, &sh_gate_f32)),
+                    &out,
+                )
+                .unwrap();
+                pass.level_barrier(&[&out]).unwrap();
+            });
+            eprintln!(
+                "q8 decode m=1: pair {pair_us:.2} us ({:.0} GB/s) | gate_up {gu_us:.2} us ({:.0} GB/s) | down {dn_us:.2} us ({:.0} GB/s)",
+                (gu_bytes + dn_bytes) / (pair_us * 1e3),
+                gu_bytes / (gu_us * 1e3),
+                dn_bytes / (dn_us * 1e3),
+            );
+        } else {
+            let gu_us = time_us(&|pass, i| {
+                let (gate, up, _) = &stacks[i % layers];
+                let inp = &inputs[i % routings];
+                moe_smallm_gate_up(
+                    &ctx,
+                    pass,
+                    gate,
+                    up,
+                    inter,
+                    &inp.x,
+                    &inp.indices,
+                    &ea,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&ea]).unwrap();
+            });
+            let dn_us = time_us(&|pass, i| {
+                let (_, _, down) = &stacks[i % layers];
+                let inp = &inputs[i % routings];
+                moe_smallm_down_combine(
+                    &ctx,
+                    pass,
+                    down,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &out,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&out]).unwrap();
+            });
+            let hc_us = time_us(&|pass, i| {
+                let (_, _, down) = &stacks[i % layers];
+                let inp = &inputs[i % routings];
+                moe_smallm_down_combine_hc_inject(
+                    &ctx,
+                    pass,
+                    down,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &hyper,
+                    &inj,
+                    g,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&hyper]).unwrap();
+            });
+            eprintln!(
+                "q8 smallm m={m}: gate_up {gu_us:.2} us ({:.0} GB/s) | down {dn_us:.2} us ({:.0} GB/s) | down+hc_inject {hc_us:.2} us ({:.0} GB/s)",
+                gu_bytes / (gu_us * 1e3),
+                dn_bytes / (dn_us * 1e3),
+                dn_bytes / (hc_us * 1e3),
+            );
+        }
+    }
+}
