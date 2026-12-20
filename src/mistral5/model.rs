@@ -34,6 +34,39 @@ const KV_WIDTHS: [usize; 3] = [256, 256, 128];
 const LAYER_BYTES: usize = (256 + 256 + 128) * 4;
 const TOKEN_BYTES: usize = 8 * LAYER_BYTES;
 
+fn parse_row_factor(var: &str) -> usize {
+    match std::env::var(var).ok().as_deref() {
+        None | Some("") | Some("1") => 1,
+        Some("2") => 2,
+        Some("4") => 4,
+        Some(other) => {
+            eprintln!("{var}={other}: unknown value (expected 1, 2, or 4), using 1");
+            1
+        }
+    }
+}
+
+/// Output rows per subgroup for decode `nano_linear` (`LILY_NANO_LINEAR_R`:
+/// `1`, `2`, or `4`; default `1` until measured across target GPUs).
+fn nano_linear_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| parse_row_factor("LILY_NANO_LINEAR_R"))
+}
+
+/// Output rows per subgroup for decode `nano_gdp_proj1` (`LILY_NANO_GDP_R`:
+/// `1`, `2`, or `4`; default `1` until measured across target GPUs).
+fn nano_gdp_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| parse_row_factor("LILY_NANO_GDP_R"))
+}
+
+/// Output rows per subgroup for decode `nano_expert` (`LILY_NANO_EXPERT_R`:
+/// `1`, `2`, or `4`; default `1` until measured across target GPUs).
+fn nano_expert_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| parse_row_factor("LILY_NANO_EXPERT_R"))
+}
+
 // Each pending token plus one draft needs two activation rows and one
 // checkpoint. Borrow only the unused tail of a prefill buffer. Short
 // verification never uses matrix scratch, even when it backs the scores.
@@ -1039,9 +1072,23 @@ impl Graph<'_> {
                 32,
             );
         }
+        if rows == 1 {
+            let r = nano_linear_r();
+            let (name, param5, gx) = match r {
+                2 => ("nano_linear_r2", n, n.min(131072).div_ceil(8)),
+                4 => ("nano_linear_r4", n, n.min(131072).div_ceil(16)),
+                _ => ("nano_linear", rows, n.min(131072) / 4),
+            };
+            return self.dispatch(
+                name,
+                &[w, x, y],
+                &[k, activate as usize, param5],
+                (gx, n.div_ceil(131072), 1),
+                128,
+            );
+        }
         self.dispatch(
             match rows {
-                1 => "nano_linear",
                 2 => "nano_linear2",
                 3 => "nano_linear3",
                 4 => "nano_linear4",
@@ -1075,12 +1122,16 @@ impl Graph<'_> {
     // passes without repacking the original tensors or changing the ANE path.
     fn gdp_inputs(&self, s: &Scratch, a: &Projections, m: &Gdp) -> Result<()> {
         if self.rows <= 4 {
-            let name = [
-                "nano_gdp_proj1",
-                "nano_gdp_proj2",
-                "nano_gdp_proj3",
-                "nano_gdp_proj4",
-            ][self.rows - 1];
+            let (name, gx) = if self.rows == 1 {
+                match nano_gdp_r() {
+                    2 => ("nano_gdp_proj1_r2", 18528 / 8),
+                    4 => ("nano_gdp_proj1_r4", 18528 / 16),
+                    _ => ("nano_gdp_proj1", 18528 / 4),
+                }
+            } else {
+                let names = ["nano_gdp_proj2", "nano_gdp_proj3", "nano_gdp_proj4"];
+                (names[self.rows - 2], 18528 / 4)
+            };
             return self.dispatch(
                 name,
                 &[
@@ -1088,7 +1139,7 @@ impl Graph<'_> {
                     &s.v, &s.gate, &s.beta, &s.decay,
                 ],
                 &[],
-                (18528 / 4, 1, 1),
+                (gx, 1, 1),
                 128,
             );
         }
@@ -1345,21 +1396,31 @@ impl Graph<'_> {
     }
     fn expert_first(&self, s: &Scratch, r: &Routed) -> Result<()> {
         let b = &r.bank.data;
+        let (name, row_r) = match nano_expert_r() {
+            2 => ("nano_expert_r2", 2),
+            4 => ("nano_expert_r4", 4),
+            _ => ("nano_expert", 1),
+        };
         self.run(
-            "nano_expert",
+            name,
             &[&b[0], &b[1], &s.ids, &s.latent, &s.mid],
             &[768],
-            (1024, 10),
+            (1024 / row_r, 10),
             128,
         )
     }
     fn expert_second(&self, s: &Scratch, r: &Routed) -> Result<()> {
         let b = &r.bank.data;
+        let (name, row_r) = match nano_expert_r() {
+            2 => ("nano_expert_r2", 2),
+            4 => ("nano_expert_r4", 4),
+            _ => ("nano_expert", 1),
+        };
         self.run(
-            "nano_expert",
+            name,
             &[&b[2], &b[3], &s.ids, &s.mid, &s.expert],
             &[4096],
-            (192, 10),
+            (192 / row_r, 10),
             128,
         )
     }
