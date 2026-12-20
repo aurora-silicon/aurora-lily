@@ -8284,6 +8284,33 @@ fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
             y_m6.raw_bytes()[..rep_ws[2].rows * 4],
             "repacked GEMV row 0 differed between m=1 and m=6"
         );
+
+        // Verify GemvMode::Standard m=1 vectorized repacked GEMV matches raw Q8_0 across all 4 sets.
+        let std_raw_ys: Vec<Tensor> = raw_ws.iter().map(|w| out(w.rows)).collect();
+        let std_rep_ys: Vec<Tensor> = rep_ws.iter().map(|w| out(w.rows)).collect();
+        let std_raw_sets: Vec<(&QWeight, &Tensor)> = raw_ws.iter().zip(&std_raw_ys).collect();
+        let std_rep_sets: Vec<(&QWeight, &Tensor)> = rep_ws.iter().zip(&std_rep_ys).collect();
+        run(&ctx, |p| {
+            GemvMode::Standard
+                .sets_chunked(&ctx, p, &std_raw_sets, &tx1, 1)
+                .unwrap();
+            GemvMode::Standard
+                .sets_chunked(&ctx, p, &std_rep_sets, &tx1, 1)
+                .unwrap();
+        });
+        for (si, (ra, rb)) in std_raw_ys.iter().zip(&std_rep_ys).enumerate() {
+            let a = ra.to_f32().unwrap();
+            let b = rb.to_f32().unwrap();
+            let max_err = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "Standard m=1 repacked GEMV set {si} (cols={cols}) max_err={max_err}"
+            );
+        }
     }
 }
 
