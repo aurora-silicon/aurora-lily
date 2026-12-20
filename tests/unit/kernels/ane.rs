@@ -10,6 +10,7 @@ fn ane_interop_spirv_built_without_matrix_unit_caps() {
         "ane_swiglu_f16",
         "ane_gelu_erf_f16",
         "ane_unpack_f16_to_f32",
+        "ane_unpack_add_f16_to_f32",
         "ane_unpack_f16_to_bf16",
     ] {
         let bytes = crate::metal::kernel_spirv(name)
@@ -105,6 +106,34 @@ fn ane_interop_kernels_match_cpu_ref() {
         cpu_ref::assert_close(&rt_tensor.to_f32().unwrap(), &ref_rt, 1e-4, 1e-3);
         cpu_ref::assert_close(&slice_a.to_f32().unwrap(), &ref_a, 1e-4, 1e-3);
         cpu_ref::assert_close(&slice_b.to_f32().unwrap(), &ref_b, 1e-4, 1e-3);
+
+        // 1b. Fused unpack-accumulate: dst += unpack(surf).
+        let seed: Vec<f32> =
+            (0..m * hidden).map(|i| ((i as f32) * 0.23 + 0.4).cos() * 1.25).collect();
+        let acc_tensor = Tensor::from_f32(&ctx, &seed, &[m * hidden]).unwrap();
+        let pass = ctx.begin().unwrap();
+        unpack_add_f16_to_f32(
+            &ctx,
+            &pass,
+            &surf_buf,
+            stride_bytes,
+            0,
+            &acc_tensor,
+            m,
+            hidden,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        let mut ref_acc = seed;
+        cpu_ref::ane_unpack_add_f16_to_f32(
+            &ref_packed,
+            stride_u16,
+            0,
+            m,
+            hidden,
+            &mut ref_acc,
+        );
+        cpu_ref::assert_close(&acc_tensor.to_f32().unwrap(), &ref_acc, 1e-4, 1e-3);
 
         // 2. Fused [gate; up] SwiGLU directly in ANE FP16 surface layout.
         let gu: Vec<f32> =

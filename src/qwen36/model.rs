@@ -151,6 +151,21 @@ struct LayerW {
     ffn: FfnW,
 }
 
+/// Complementary Borealis GPU channel slice (`i_ane..ff`) for channel-split
+/// concurrent GPU + ANE dense FFN prefill.
+///
+/// `gate` and `up` are zero-copy row views into `LayerW`'s mapped weights;
+/// `down` is a compact raw-block column copy (`down[:, i_ane..ff]`) so
+/// existing quantized GEMM shaders run at full coalesced bandwidth with zero
+/// re-quantization.
+#[cfg(target_os = "linux")]
+struct GpuFfnSlice {
+    gate: QWeight,
+    up: QWeight,
+    down: QWeight,
+    i_gpu: usize,
+}
+
 /// The model's weights on the GPU.
 pub struct Qwen36Model {
     pub cfg: Config,
@@ -198,6 +213,9 @@ pub struct Qwen36Model {
     /// Optional ANE-accelerated dense FFN layers for prefill (`LILY_ANE_PREFILL`).
     #[cfg(target_os = "linux")]
     ane_ffn: Option<crate::ane_ffn::AneDenseFfn>,
+    /// Complementary GPU slices (`i_ane..ff`) for channel-split ANE prefill.
+    #[cfg(target_os = "linux")]
+    ane_gpu_ffn: Vec<Option<GpuFfnSlice>>,
 }
 
 /// Cache rows a session needs past its request's tokens: a verify pass's
@@ -313,7 +331,7 @@ impl Qwen36Model {
         let draft_prefix = format!("blk.{}.", cfg.n_layer);
         let mapped =
             Mapped::map_only(ctx, &gguf, |t| !t.name.starts_with(&draft_prefix))?;
-        let layers = (0..cfg.n_layer)
+        let layers: Vec<LayerW> = (0..cfg.n_layer)
             .map(|il| load_block(&mapped, &cfg, il, cfg.recurrent[il]))
             .collect::<Result<_>>()?;
         let embed = mapped.q("token_embd.weight")?;
@@ -326,18 +344,82 @@ impl Qwen36Model {
         let context_cap = cfg.context_length.min(attn::MAX_SEQ);
         let draft_narrow = cfg.vocab == QWEN38_VOCAB && narrow_head_env();
         #[cfg(target_os = "linux")]
-        let ane_ffn = if !cfg.is_moe() && !ctx.matrix_units() {
+        let (ane_ffn, ane_gpu_ffn) = if !cfg.is_moe() && !ctx.matrix_units() {
             match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg) {
-                Ok(ane) => ane,
+                Ok(Some(ane)) => {
+                    let mut slices: Vec<Option<GpuFfnSlice>> =
+                        (0..cfg.n_layer).map(|_| None).collect();
+                    let mut slice_ok = true;
+                    if ane.i_gpu > 0 {
+                        let i_ane = ane.i_ane;
+                        let i_gpu = ane.i_gpu;
+                        for (il, layer) in layers.iter().enumerate() {
+                            if !ane.has_layer(il) {
+                                continue;
+                            }
+                            let FfnW::Dense { gate, up, down } = &layer.ffn else {
+                                continue;
+                            };
+                            let build = (|| -> Result<GpuFfnSlice> {
+                                let g_off = i_ane * gate.row_bytes;
+                                let g_bytes = i_gpu * gate.row_bytes;
+                                let u_off = i_ane * up.row_bytes;
+                                let u_bytes = i_gpu * up.row_bytes;
+                                let gate_s = QWeight::new(
+                                    gate.t.view(g_off, &[g_bytes])?,
+                                    gate.ty,
+                                    gate.cols,
+                                    i_gpu,
+                                )?;
+                                let up_s = QWeight::new(
+                                    up.t.view(u_off, &[u_bytes])?,
+                                    up.ty,
+                                    up.cols,
+                                    i_gpu,
+                                )?;
+                                let down_raw =
+                                    crate::ane_ffn::calibration::slice_quant_cols(
+                                        down.t.contents(),
+                                        down.ty,
+                                        down.rows,
+                                        down.cols,
+                                        i_ane,
+                                        i_gpu,
+                                    )?;
+                                let down_s = QWeight::from_bytes(
+                                    ctx, &down_raw, down.ty, i_gpu, down.rows,
+                                )?;
+                                Ok(GpuFfnSlice {
+                                    gate: gate_s,
+                                    up: up_s,
+                                    down: down_s,
+                                    i_gpu,
+                                })
+                            })();
+                            match build {
+                                Ok(gs) => slices[il] = Some(gs),
+                                Err(e) => {
+                                    eprintln!(
+                                        "ane_ffn: failed to build GPU slice for layer {il} ({e:#}); falling back to GPU prefill"
+                                    );
+                                    slice_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if slice_ok { (Some(ane), slices) } else { (None, Vec::new()) }
+                }
+                Ok(None) => (None, Vec::new()),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: initialization failed ({e:#}); falling back to GPU prefill"
                     );
-                    None
+                    (None, Vec::new())
                 }
             }
         } else {
-            None
+            (None, Vec::new())
         };
         #[cfg(target_os = "linux")]
         let prefill_rows = ane_ffn.as_ref().map_or(PREFILL_ROWS, |a| a.chunk_m);
@@ -354,6 +436,9 @@ impl Qwen36Model {
                 a.chunk_m,
                 a.min_rows
             ));
+            if a.i_gpu > 0 {
+                checkpoint_id.push_str(&format!("split-{}-", a.i_ane));
+            }
             for il in 0..cfg.n_layer {
                 let mask = u8::from(a.has_layer(il))
                     | (u8::from(a.has_mixer_in(il)) << 1)
@@ -383,6 +468,8 @@ impl Qwen36Model {
             prefill_rows,
             #[cfg(target_os = "linux")]
             ane_ffn,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn,
         })
     }
 
@@ -1504,16 +1591,30 @@ impl Qwen36Model {
             let next_norm =
                 (fuse && il + 1 < n).then(|| &self.layers[il + 1].attn_norm);
             if ane.has_layer(il) {
-                pass = ane.run_ffn_layer(
-                    ctx,
-                    pass,
-                    &mut ring,
-                    |c| self.begin(c),
-                    il,
-                    &sc.xn,
-                    &sc.sout,
-                    m,
-                )?;
+                if let Some(gs) = self.ane_gpu_ffn.get(il).and_then(|o| o.as_ref()) {
+                    pass = ane.run_ffn_layer_split(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| self.begin(c),
+                        il,
+                        &sc.xn,
+                        &sc.sout,
+                        m,
+                        |p| self.dense_ffn_gpu_slice(ctx, p, sc, gs, m),
+                    )?;
+                } else {
+                    pass = ane.run_ffn_layer(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| self.begin(c),
+                        il,
+                        &sc.xn,
+                        &sc.sout,
+                        m,
+                    )?;
+                }
                 match next_norm {
                     Some(w) => {
                         k::residual_norm(
@@ -3338,6 +3439,33 @@ impl Qwen36Model {
             )?,
             None => g::add(ctx, pass, &sc.x, &sc.sout, &sc.x, m * cfg.hidden)?,
         }
+        pass.memory_barrier()
+    }
+
+    /// Runs the GPU slice (`i_ane..ff`) of a channel-split dense SwiGLU FFN,
+    /// writing `y_gpu` into `sc.sout` concurrently with the ANE's `0..i_ane`
+    /// evaluation. `ane_unpack_add_f16_to_f32` then accumulates `y_ane` in
+    /// place.
+    #[cfg(target_os = "linux")]
+    fn dense_ffn_gpu_slice(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        gs: &GpuFfnSlice,
+        m: usize,
+    ) -> Result<()> {
+        let i_gpu = gs.i_gpu;
+        let sfg = sc.sfg.view(0, &[m * i_gpu])?;
+        let sfu = sc.sfu.view(0, &[m * i_gpu])?;
+        let sfm = sc.sfm.view(0, &[m * i_gpu])?;
+        let xb = self.bf16_input(ctx, pass, sc, &sc.xn, self.cfg.hidden, m)?;
+        self.proj(ctx, pass, &[(&gs.gate, &sfg), (&gs.up, &sfu)], &sc.xn, xb, m, sc)?;
+        pass.memory_barrier()?;
+        g::swiglu(ctx, pass, &sfg, &sfu, &sfm, m * i_gpu, 0.0)?;
+        pass.memory_barrier()?;
+        let xb = self.bf16_input(ctx, pass, sc, &sfm, i_gpu, m)?;
+        self.proj(ctx, pass, &[(&gs.down, &sc.sout)], &sfm, xb, m, sc)?;
         pass.memory_barrier()
     }
 

@@ -46,8 +46,9 @@ preparation, batching, shutdown and optional timing fields.
 - Reuse the projection and grouped MoE helpers in `src/kernels/` for
   compatible weight layouts. The model selects the kernel family and
   workgroup sizes. On Linux, `ane_ffn` also handles projection loading,
-  memory admission and row splits. Keep overlap and synchronization
-  decisions with the graph.
+  memory admission, row splits and channel-split dense FFN calibration
+  (`ane_ffn::calibration`, controlled by `LILY_ANE_FFN_SPLIT`). Keep overlap
+  and synchronization decisions with the graph.
 - Use `engine::prefill` for resumable prompt chunks and `engine::cache` for
   circular windows, byte ranges and grouped copies. The graph owns the
   layout and submission boundaries. Image spans and three-axis positions
