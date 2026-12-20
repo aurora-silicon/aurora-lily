@@ -6901,9 +6901,6 @@ fn projection_short_prompt_routes_to_cmat_raw_and_q8_f32() {
         let xb = Tensor::zeros(&ctx, &[m * cols], DType::BF16).unwrap();
 
         let expect_path = |w: &QWeight| match (w.ty, w.rows) {
-            (Q4K, 512) if cmat_q4_k_raw_mode() != CmatKquantRawMode::Off => {
-                Some(CmatQuantPath::Q4KRaw)
-            }
             (Q4K, 512) if cmat_q4_k_dispatch_enabled() => {
                 Some(CmatQuantPath::Q4KLegacy)
             }

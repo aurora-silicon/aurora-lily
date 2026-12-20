@@ -1842,7 +1842,6 @@ struct CmatQuantSplit<'a> {
 /// `ProjectionRows::project`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CmatQuantPath {
-    Q4KRaw,
     Q5KRaw,
     Q6KRaw,
     Q4KLegacy,
@@ -1851,8 +1850,7 @@ pub(crate) enum CmatQuantPath {
 }
 
 impl CmatQuantPath {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::Q4KRaw,
+    pub(crate) const ALL: [Self; 5] = [
         Self::Q5KRaw,
         Self::Q6KRaw,
         Self::Q4KLegacy,
@@ -1869,7 +1867,6 @@ impl CmatQuantPath {
         m: usize,
     ) -> Result<()> {
         match self {
-            Self::Q4KRaw => gemv_cmat_q4_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q5KRaw => gemv_cmat_q5_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q6KRaw => gemv_cmat_q6_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q4KLegacy => gemv_cmat_q4_k_sets(ctx, pass, sets, x, m),
@@ -1903,18 +1900,11 @@ pub(crate) fn cmat_quant_path(
     }
     match w.ty {
         GgmlType::Q4K => {
-            if cmat_q4_k_raw_mode() != CmatKquantRawMode::Off
-                && cmat_kquant_raw_weight_ok(
-                    w,
-                    GgmlType::Q4K,
-                    w.cols,
-                    CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS,
-                )
-                && ctx.max_workgroup_invocations()
-                    >= cmat_kquant_raw_variant(GgmlType::Q4K, w.rows, w.cols).tg
-            {
-                Some(CmatQuantPath::Q4KRaw)
-            } else if cmat_q4_k_dispatch_enabled()
+            // Keep short-prompt Q4_K on `cmat_q4_k_n16_sk4` (`Q4KLegacy`), which
+            // avoids `sum(x)` shuffles and runs 7.3% faster than `raw_sk8` on
+            // wide Agnes-3.0-Flash-Q4_K `p=12` prompts (176.2 vs 163.4 tok/s on
+            // M5 Max, 2026-12-20).
+            if cmat_q4_k_dispatch_enabled()
                 && ctx.max_workgroup_invocations() >= 128
                 && w.rows >= CMAT_Q4K_DISPATCH_MIN_ROWS
                 && w.cols >= 256
