@@ -37,6 +37,7 @@ pub mod qwen_gguf;
 pub mod sample;
 pub mod skinny;
 pub mod spec;
+pub mod state_codec;
 #[cfg(target_os = "linux")]
 pub(crate) mod tuning;
 pub mod vision;

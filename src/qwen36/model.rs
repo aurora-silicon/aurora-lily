@@ -184,6 +184,8 @@ pub struct Qwen36Model {
     output_norm: Tensor,
     /// K/V cache element format.
     pub kv_format: KvFormat,
+    /// Storage format for cached GDN recurrent-state checkpoints (`--cached-states`).
+    pub cached_states: crate::kernels::state_codec::CachedStates,
     /// The multi-token-prediction head, when loaded ([`Self::load_mtp`]).
     pub mtp: Option<MtpW>,
     /// Optional external DFlash / DFlash2 parallel block-diffusion drafter
@@ -457,6 +459,8 @@ impl Qwen36Model {
             draft_head: None,
             output_norm,
             kv_format: KvFormat::Bf16,
+            cached_states: crate::kernels::state_codec::CachedStates::from_env()?
+                .unwrap_or_default(),
             mtp: None,
             dflash2: None,
             memory_limit: None,
@@ -624,6 +628,7 @@ impl Qwen36Model {
             capacity_cap(self.context_cap),
             self.mtp.is_some(),
         )?;
+        st.cached_states = self.cached_states;
         if let Some(df) = &self.dflash2 {
             let full_slots = if df.config.has_full_attention() {
                 crate::dflash2::ring_slots_for_window(
@@ -657,9 +662,20 @@ impl Qwen36Model {
         let row = self.kv_format.row_bytes(c.head_dim) as u64;
         let kv = 2 * kv_layers * c.n_head_kv as u64 * cap * row;
         let gdn_layers = c.recurrent.iter().filter(|r| **r).count() as u64;
-        let gdn = gdn_layers
-            * 4
-            * (3 * c.gdn_qkv() + c.gdn_v_heads * c.gdn_dim * c.gdn_dim) as u64;
+        let gdn_conv = gdn_layers * 4 * (3 * c.gdn_qkv()) as u64;
+        let gdn_state = gdn_layers * 4 * (c.gdn_v_heads * c.gdn_dim * c.gdn_dim) as u64;
+        let gdn_state_snap = match self.cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => gdn_state,
+            crate::kernels::state_codec::CachedStates::Int8 => {
+                gdn_layers
+                    * crate::kernels::state_codec::state_codec_layer_bytes(
+                        c.gdn_v_heads * c.gdn_dim,
+                        c.gdn_dim,
+                    ) as u64
+            }
+        };
+        let gdn_live = gdn_conv + gdn_state;
+        let gdn_snap = gdn_conv + gdn_state_snap;
         let pending = if mtp { 4 * c.hidden as u64 } else { 0 };
         let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
             let full_slots = if df.config.has_full_attention() {
@@ -683,10 +699,10 @@ impl Qwen36Model {
                 })
                 .sum()
         });
-        kv + 2 * gdn
+        kv + 2 * gdn_live
             + pending
             + df_ring
-            + checkpoints as u64 * (gdn + pending + df_ring)
+            + checkpoints as u64 * (gdn_snap + pending + df_ring)
     }
 
     /// Under `--memory-limit-gb`: the longest context whose session (with
@@ -853,6 +869,8 @@ pub struct Qwen36State {
     /// next drafts in `mtp_io`), until `finish_speculation` decides what
     /// stays.
     pub(super) spec: Option<VerifiedRows>,
+    /// Storage format for cached GDN recurrent-state checkpoints.
+    pub cached_states: crate::kernels::state_codec::CachedStates,
 }
 
 impl Qwen36State {
@@ -930,6 +948,7 @@ impl Qwen36State {
             draft_vocab: DraftVocab::default(),
             last_mtp_drafts: Vec::new(),
             spec: None,
+            cached_states: crate::kernels::state_codec::CachedStates::default(),
         })
     }
 

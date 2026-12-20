@@ -9,11 +9,13 @@
     defined(KERNEL_sdpa_decode_combine_bits) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
     defined(KERNEL_sdpa_decode_combine_bf16_gate_bits) || \
     defined(KERNEL_sdpa_prefill_rows) || defined(KERNEL_sdpa_prefill_tiled) || \
-    defined(KERNEL_sdpa_rows_split_q8) || defined(KERNEL_sdpa_rows_split_combine_bits)
+    defined(KERNEL_sdpa_rows_split_q8) || defined(KERNEL_sdpa_rows_split_nvfp4) || \
+    defined(KERNEL_sdpa_rows_split_combine_bits)
 #define LILY_BF16_BITS
 #endif
 #include "common.glsl"
 #include "attention_common.glsl"
+#include "nvfp4_common.glsl"
 #if defined(KERNEL_sdpa_prefill_nax_qdev128) || defined(KERNEL_sdpa_rows_split_nax) || \
     defined(KERNEL_sdpa_rows_split_combine)
 #include "matmul.glsl"
@@ -172,9 +174,54 @@ void main() {
 }
 #endif
 
+// --- NVFP4 block-16 K/V cache (nvfp4) -----------------------------------------
+// Threads past the grid are whole subgroups (grid is a multiple of 32), and
+// D is a multiple of 16, so each 16-lane half-subgroup holds one complete
+// (row, block) of 16 consecutive dimensions.
+#ifdef KERNEL_scatter_kv_nvfp4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint D = arg_u32(3), max_seq = arg_u32(4), base_pos = arg_u32(5), kvh = arg_u32(6);
+    uint gid = thread_position_in_grid.x, lane = thread_index_in_simdgroup;
+    uint d = gid % D;
+    uint h = (gid / D) % kvh;
+    uint m = gid / (D * kvh);
+    uint64_t row = uint64_t(h) * max_seq + base_pos + m;
+    uint code, scale_byte;
+    nvfp4_quantize_lane(U16(arg(2)).v[gid], code, scale_byte);
+    uint peer_code = subgroupShuffleXor(code, 1u);
+    if ((lane & 1u) == 0u) {
+        U8(arg(0) + row * (D / 2u)).v[d >> 1u] = uint8_t(code | (peer_code << 4u));
+    }
+    if ((lane & 15u) == 0u) {
+        U8(arg(1) + row * (D / KV_NVFP4_GROUP)).v[d >> 4u] = uint8_t(scale_byte);
+    }
+}
+#endif
+
+#ifdef KERNEL_kv_dequant_nvfp4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint D = arg_u32(3), max_seq = arg_u32(4), len = arg_u32(5), out_cap = arg_u32(6);
+    uint gid = thread_position_in_grid.x;
+    uint d = gid % D;
+    uint t = (gid / D) % len;
+    uint h = gid / (D * len);
+    uint64_t row = uint64_t(h) * max_seq + t;
+    uint packed = uint(U8(arg(0) + row * (D / 2u)).v[d >> 1u]);
+    uint code = ((d & 1u) == 0u) ? (packed & 0xFu) : (packed >> 4u);
+    uint sb = uint(U8(arg(1) + row * (D / KV_NVFP4_GROUP)).v[d >> 4u]);
+    uint16_t out_bits = ((sb & 0x7Fu) == NVFP4_NAN_SCALE)
+        ? uint16_t(0x7FC0u)
+        : bf16_bits(nvfp4_decode_code(code, nvfp4_e4m3_to_f32(sb)));
+    U16(arg(2) + 2u * ((uint64_t(h) * out_cap + t) * D)).v[d] = out_bits;
+}
+#endif
+
 // --- Decode-step Q and K prep --------------------------------------------------
 #if defined(KERNEL_q_norm_rope_split_decode_bf16) || defined(KERNEL_k_norm_rope_scatter_decode_bf16) || \
-    defined(KERNEL_k_norm_rope_scatter_decode_q8) || defined(KERNEL_attn_qkv_qsa_prep_q8)
+    defined(KERNEL_k_norm_rope_scatter_decode_q8) || defined(KERNEL_k_norm_rope_scatter_decode_nvfp4) || \
+    defined(KERNEL_attn_qkv_qsa_prep_q8)
 shared float partial[8];
 shared float inv_rms;
 shared uint16_t normed[256];
@@ -277,6 +324,36 @@ void main() {
     I8(arg(2) + cache_row * D).v[tid] = kv_q8(bf16_value(roped[tid]), scale);
     if (thread_index_in_simdgroup == 0) {
         U16(arg(3) + 2 * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+    }
+}
+#endif
+
+#ifdef KERNEL_k_norm_rope_scatter_decode_nvfp4
+shared uint16_t roped_nvfp4[256];
+void main() {
+    uint D = arg_u32(4), rot = arg_u32(5);
+    float theta = arg_f32(7), eps = arg_f32(8);
+    uint max_seq = arg_u32(9);
+    int rope_delta = arg_i32(10);
+    uint head = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint pos = arg_u32(6) + row;
+    uint k_idx = row * gl_NumWorkGroups.x + head;
+    uint tid = thread_index_in_threadgroup;
+    U16 k = U16(arg(0) + 2 * (uint64_t(k_idx) * D));
+    uint64_t cache_row = uint64_t(head) * max_seq + pos;
+    prep_norm(bf16_value(k.v[tid]), U16(arg(1)), D, eps);
+#define ROPED_NVFP4_AT(i) roped_nvfp4[i]
+    PREP_ROPE(ROPED_NVFP4_AT)
+    barrier();
+    uint code, scale_byte;
+    nvfp4_quantize_lane(roped_nvfp4[tid], code, scale_byte);
+    uint peer_code = subgroupShuffleXor(code, 1u);
+    if ((tid & 1u) == 0u) {
+        U8(arg(2) + cache_row * (D / 2u)).v[tid >> 1u] = uint8_t(code | (peer_code << 4u));
+    }
+    if ((tid & 15u) == 0u) {
+        U8(arg(3) + cache_row * (D / KV_NVFP4_GROUP)).v[tid >> 4u] = uint8_t(scale_byte);
     }
 }
 #endif
@@ -900,6 +977,14 @@ void main() {
 #define KERNEL_sdpa_decode_split64_q8
 #define Q8_VERIFY_ROWS
 #endif
+#ifdef KERNEL_sdpa_verify_single_nvfp4_gate
+#define KERNEL_sdpa_decode_single_nvfp4_gate
+#define NVFP4_VERIFY_ROWS
+#endif
+#ifdef KERNEL_sdpa_verify_split64_nvfp4
+#define KERNEL_sdpa_decode_split64_nvfp4
+#define NVFP4_VERIFY_ROWS
+#endif
 
 // Split-K decode emits local softmax statistics and weighted-V partials.
 // sdpa_decode_split64_bf16 (Qwen3.6's decode) takes splits of 64 keys: a
@@ -915,6 +1000,12 @@ void main() {
 #elif defined(KERNEL_sdpa_decode_single_q8_gate)
 #define SDPA_SPLIT 256
 #define KERNEL_sdpa_decode_split_q8
+#elif defined(KERNEL_sdpa_decode_split64_nvfp4)
+#define SDPA_SPLIT 64
+#define KERNEL_sdpa_decode_split_nvfp4
+#elif defined(KERNEL_sdpa_decode_single_nvfp4_gate)
+#define SDPA_SPLIT 256
+#define KERNEL_sdpa_decode_split_nvfp4
 #else
 #define SDPA_SPLIT 256
 #endif
@@ -1185,6 +1276,136 @@ void main() {
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
         for (uint s = 0; s < TG / 32; ++s) acc += v_stage[s * D + d];
+        partials.v[d] = acc;
+    }
+#endif
+}
+#endif
+
+// sdpa_decode_split over an NVFP4 block-16 cache (D = 256: lane l holds dims
+// 8l..8l+7 = 4 packed bytes = 1 uint, sharing E4M3 scale byte l / 2).
+#ifdef KERNEL_sdpa_decode_split_nvfp4
+shared float scores[SDPA_SPLIT];
+shared float part[TG / 32];
+shared float part_sum[TG / 32];
+shared float v_stage[(TG / 32) * 256];
+void main() {
+#ifdef KERNEL_sdpa_decode_single_nvfp4_gate
+    uint D = arg_u32(7), max_seq = arg_u32(8), len = arg_u32(9), group = arg_u32(10);
+    float scale = arg_f32(11);
+#else
+    uint D = arg_u32(7), max_seq = arg_u32(8), len = arg_u32(9), splits = arg_u32(10), group = arg_u32(11);
+    float scale = arg_f32(12);
+    F32 stats = F32(arg(6));
+#endif
+    uvec2 tg = threadgroup_position_in_grid.xy;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+
+#ifdef NVFP4_VERIFY_ROWS
+    uint row = gl_WorkGroupID.z;
+    uint hq = row * gl_NumWorkGroups.x + tg.x;
+    len -= gl_NumWorkGroups.z - 1u - row;
+#else
+    uint hq = tg.x;
+#endif
+    uint groups = D / KV_NVFP4_GROUP;
+    uint64_t head_row = uint64_t(tg.x / group) * max_seq;
+    // Lane l holds 4 packed bytes (8 dims) of a row: row stride in uints is D / 8.
+    U32 k_head = U32(arg(1) + head_row * (D / 2u) + lane * 4u);
+    U32 v_head = U32(arg(3) + head_row * (D / 2u) + lane * 4u);
+    U8 ks_head = U8(arg(2) + head_row * groups);
+    U8 vs_head = U8(arg(4) + head_row * groups);
+#ifdef KERNEL_sdpa_decode_single_nvfp4_gate
+    uint base = 0u;
+    uint count = len;
+#else
+    uint split = tg.y;
+    uint base = split * SDPA_SPLIT;
+    uint count = base < len ? min(uint(SDPA_SPLIT), len - base) : 0u;
+
+    if (count == 0u) {
+        if (tid == 0u) {
+            stats.v[(hq * splits + split) * 2u] = NEG_INFINITY;
+            stats.v[(hq * splits + split) * 2u + 1u] = 0.0;
+        }
+        return;
+    }
+#endif
+
+    const uvec4 qv = U32x4(arg(0) + 2u * (uint64_t(hq) * D + uint64_t(lane) * 8u)).v[0];
+    vec4 qa = bf4(qv.xy);
+    vec4 qb = bf4(qv.zw);
+    float local_max = NEG_INFINITY;
+    for (uint p = sg; p < count; p += TG / 32) {
+        uint t = base + p;
+        uint kp = k_head.v[t * (D / 8u)];
+        uint ksb = uint(ks_head.v[t * groups + (lane >> 1u)]);
+        vec4 ka, kb;
+        nvfp4_decode_u32_vec(kp, ksb, ka, kb);
+        float dp = subgroupAdd(dot(ka, qa) + dot(kb, qb));
+        float s = dp * scale;
+        if (lane == 0u) scores[p] = s;
+        local_max = max(local_max, s);
+    }
+    local_max = subgroupMax(local_max);
+    if (lane == 0u) part[sg] = local_max;
+    barrier();
+    float chunk_max = NEG_INFINITY;
+    for (uint i = 0u; i < TG / 32; ++i) chunk_max = max(chunk_max, part[i]);
+
+    float e = 0.0;
+    if (tid < count) {
+        e = exp(scores[tid] - chunk_max);
+        scores[tid] = e;
+    }
+    float local_sum = subgroupAdd(e);
+    if (lane == 0u) part_sum[sg] = local_sum;
+    barrier();
+#ifndef KERNEL_sdpa_decode_single_nvfp4_gate
+    if (tid == 0u) {
+        float s = 0.0;
+        for (uint i = 0u; i < TG / 32; ++i) s += part_sum[i];
+        stats.v[(hq * splits + split) * 2u] = chunk_max;
+        stats.v[(hq * splits + split) * 2u + 1u] = s;
+    }
+#endif
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    for (uint p = sg; p < count; p += TG / 32) {
+        uint t = base + p;
+        float wgt = scores[p];
+        uint vp = v_head.v[t * (D / 8u)];
+        uint vsb = uint(vs_head.v[t * groups + (lane >> 1u)]);
+        vec4 va, vb;
+        nvfp4_decode_u32_vec(vp, vsb, va, vb);
+        acc0 += wgt * va;
+        acc1 += wgt * vb;
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        v_stage[sg * D + lane * 8u + j] = acc0[j];
+        v_stage[sg * D + lane * 8u + 4u + j] = acc1[j];
+    }
+    barrier();
+#ifdef KERNEL_sdpa_decode_single_nvfp4_gate
+    float sum_l = 0.0;
+    for (uint i = 0u; i < TG / 32; ++i) sum_l += part_sum[i];
+    float inv_l = 1.0 / sum_l;
+    U16 gate_row = U16(arg(5) + 2u * (uint64_t(hq) * D));
+    U16 out_row = U16(arg(6) + 2u * (uint64_t(hq) * D));
+    for (uint d = tid; d < D; d += TG) {
+        float acc = 0.0;
+        for (uint s = 0u; s < TG / 32; ++s) acc += v_stage[s * D + d];
+        float val = bf16_value(bf16_bits(acc * inv_l));
+        float g = bf16_value(gate_row.v[d]);
+        out_row.v[d] = bf16_bits(val / (1.0 + exp(-g)));
+    }
+#else
+    F32 partials = F32(arg(5) + 4u * ((uint64_t(hq) * splits + split) * D));
+    for (uint d = tid; d < D; d += TG) {
+        float acc = 0.0;
+        for (uint s = 0u; s < TG / 32; ++s) acc += v_stage[s * D + d];
         partials.v[d] = acc;
     }
 #endif
@@ -1987,6 +2208,143 @@ void main() {
             l1 = l1 * cr1 + w1;
             a1_0 = fma(vec4(w1 * vs), char4(vq.x), a1_0 * cr1);
             a1_1 = fma(vec4(w1 * vs), char4(vq.y), a1_1 * cr1);
+            m1 = mn1;
+        }
+        if (l1 > 0.0) {
+            part.v[slot1 * 64u + 2u * lane] = a1_0;
+            part.v[slot1 * 64u + 2u * lane + 1u] = a1_1;
+        }
+        if (lane == 0u) {
+            stats.v[2u * slot1] = m1;
+            stats.v[2u * slot1 + 1u] = l1;
+        }
+    }
+}
+#endif
+
+// Split-K register-tiled causal attention over NVFP4 KV caches for
+// non-matrix-unit GPUs (M1-M4, RADV): D = 256, KV_NVFP4_GROUP = 16.
+// Buffers: 0 q bf16 [m][NQ][256], 1 k_vals u8 [KVH][max_seq][128],
+//   2 k_scales u8 [KVH][max_seq][16], 3 v_vals u8 [KVH][max_seq][128],
+//   4 v_scales u8 [KVH][max_seq][16], 5 scratch f32.
+// Params: 6 max_seq, 7 base, 8 m, 9 NQ, 10 group, 11 scale, 12 splits.
+// Grid: (splits, KVH, ceil(m / 2)), threadgroup: (32 * group, 1, 1).
+#ifdef KERNEL_sdpa_rows_split_nvfp4
+void main() {
+    const uint D = 256u;
+    const uint SPLIT_KEYS = 64u;
+    const uint GROUPS = D / KV_NVFP4_GROUP; // 16
+    const uint max_seq = arg_u32(6), base = arg_u32(7), m = arg_u32(8);
+    const uint NQ = arg_u32(9), group = arg_u32(10);
+    const float scale = arg_f32(11);
+    const uint splits = arg_u32(12);
+
+    const uint split = gl_WorkGroupID.x;
+    const uint kh = gl_WorkGroupID.y;
+    const uint t0 = gl_WorkGroupID.z * 2u;
+    const uint t1 = t0 + 1u;
+    const bool has1 = t1 < m;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (sg >= group || split >= splits || t0 >= m) return;
+    const uint hq = kh * group + sg;
+
+    const uint k_start = split * SPLIT_KEYS;
+    const uint k_limit = k_start + SPLIT_KEYS;
+    const uint len0 = base + t0 + 1u;
+    const uint len1 = base + t1 + 1u;
+
+    F32x4 part = F32x4(arg(5));
+    F32 stats = F32(arg(5) + 4u * (uint64_t(m * NQ * splits) * D));
+    const uint slot0 = (t0 * NQ + hq) * splits + split;
+    const uint slot1 = (t1 * NQ + hq) * splits + split;
+
+    if (k_start >= len0 && (!has1 || k_start >= len1)) {
+        if (lane == 0u) {
+            stats.v[2u * slot0] = NEG_INFINITY;
+            stats.v[2u * slot0 + 1u] = 0.0;
+            if (has1) {
+                stats.v[2u * slot1] = NEG_INFINITY;
+                stats.v[2u * slot1 + 1u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    const uvec4 q0 = U32x4(arg(0) + 2u * uint64_t(t0 * NQ + hq) * D).v[lane];
+    const vec4 qa0 = bf4(q0.xy), qb0 = bf4(q0.zw);
+    const uvec4 q1 = U32x4(arg(0) + 2u * uint64_t((has1 ? t1 : t0) * NQ + hq) * D).v[lane];
+    const vec4 qa1 = bf4(q1.xy), qb1 = bf4(q1.zw);
+
+    const uint64_t head_row = uint64_t(kh) * uint64_t(max_seq);
+    const uint g_idx = lane >> 1u;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u) + lane * 4u);
+    U8 ks_head = U8(arg(2) + head_row * GROUPS);
+    U32 v_head = U32(arg(3) + head_row * (D / 2u) + lane * 4u);
+    U8 vs_head = U8(arg(4) + head_row * GROUPS);
+
+    float m0 = NEG_INFINITY, l0 = 0.0;
+    vec4 a0_0 = vec4(0.0), a0_1 = vec4(0.0);
+    float m1 = NEG_INFINITY, l1 = 0.0;
+    vec4 a1_0 = vec4(0.0), a1_1 = vec4(0.0);
+
+    if (k_start < len0) {
+        const uint end0 = min(k_limit, len0);
+        for (uint j = k_start; j < end0; ++j) {
+            const uint kp = k_head.v[j * (D / 8u)];
+            const uint ksb = uint(ks_head.v[j * GROUPS + g_idx]);
+            vec4 ka, kb;
+            nvfp4_decode_u32_vec(kp, ksb, ka, kb);
+            const float s0 = subgroupAdd(dot(ka, qa0) + dot(kb, qb0)) * scale;
+            const float s1 = subgroupAdd(dot(ka, qa1) + dot(kb, qb1)) * scale;
+            const uint vp = v_head.v[j * (D / 8u)];
+            const uint vsb = uint(vs_head.v[j * GROUPS + g_idx]);
+            vec4 va, vb;
+            nvfp4_decode_u32_vec(vp, vsb, va, vb);
+
+            const float mn0 = max(m0, s0);
+            const float cr0 = exp(m0 - mn0);
+            const float w0 = exp(s0 - mn0);
+            l0 = l0 * cr0 + w0;
+            a0_0 = fma(vec4(w0), va, a0_0 * cr0);
+            a0_1 = fma(vec4(w0), vb, a0_1 * cr0);
+            m0 = mn0;
+
+            const float mn1 = max(m1, s1);
+            const float cr1 = exp(m1 - mn1);
+            const float w1 = exp(s1 - mn1);
+            l1 = l1 * cr1 + w1;
+            a1_0 = fma(vec4(w1), va, a1_0 * cr1);
+            a1_1 = fma(vec4(w1), vb, a1_1 * cr1);
+            m1 = mn1;
+        }
+    }
+
+    if (l0 > 0.0) {
+        part.v[slot0 * 64u + 2u * lane] = a0_0;
+        part.v[slot0 * 64u + 2u * lane + 1u] = a0_1;
+    }
+    if (lane == 0u) {
+        stats.v[2u * slot0] = m0;
+        stats.v[2u * slot0 + 1u] = l0;
+    }
+
+    if (has1) {
+        if (len0 >= k_start && len0 < k_limit) {
+            const uint kp = k_head.v[len0 * (D / 8u)];
+            const uint ksb = uint(ks_head.v[len0 * GROUPS + g_idx]);
+            vec4 ka, kb;
+            nvfp4_decode_u32_vec(kp, ksb, ka, kb);
+            const float s1 = subgroupAdd(dot(ka, qa1) + dot(kb, qb1)) * scale;
+            const uint vp = v_head.v[len0 * (D / 8u)];
+            const uint vsb = uint(vs_head.v[len0 * GROUPS + g_idx]);
+            vec4 va, vb;
+            nvfp4_decode_u32_vec(vp, vsb, va, vb);
+            const float mn1 = max(m1, s1);
+            const float cr1 = exp(m1 - mn1);
+            const float w1 = exp(s1 - mn1);
+            l1 = l1 * cr1 + w1;
+            a1_0 = fma(vec4(w1), va, a1_0 * cr1);
+            a1_1 = fma(vec4(w1), vb, a1_1 * cr1);
             m1 = mn1;
         }
         if (l1 > 0.0) {

@@ -147,8 +147,8 @@ fn check_memory_options(
     }
     if small_machine {
         ensure!(
-            kv_format == KvFormat::Q8,
-            "--kv-cache bf16: the expert cache (small-machine mode) runs q8 K/V caches only"
+            matches!(kv_format, KvFormat::Q8 | KvFormat::Nvfp4),
+            "--kv-cache bf16: the expert cache (small-machine mode) runs q8 or nvfp4 K/V caches only"
         );
         if let Some(n) = max_batch {
             ensure!(
@@ -247,6 +247,8 @@ pub struct ServeOptions {
     pub cache_bytes: Option<usize>,
     /// The attention K/V caches' element format (`None`: the default, q8).
     pub kv_format: Option<KvFormat>,
+    /// Storage format for cached GDN recurrent-state checkpoints (`None`: the default, int8).
+    pub cached_states: Option<crate::kernels::state_codec::CachedStates>,
     pub max_sessions: usize,
     pub ngram_storage: NgramStorage,
     /// A Qwen GGUF's n-gram table checkpoint (`--ngram-checkpoint`).
@@ -1062,6 +1064,7 @@ impl<M: LanguageModel> Engine<M> {
                     kv_format: options.kv_format.unwrap_or_default(),
                 }),
                 kv_format: options.kv_format.unwrap_or_default(),
+                cached_states: options.cached_states.unwrap_or_default(),
                 session_checkpoints: Some(session_checkpoints),
                 repack_q8: options.repack_q8,
             },
@@ -1798,15 +1801,8 @@ fn warm_up<M: LanguageModel>(
     // the first live request does not absorb cold shader compilation.
     if model.max_drafts() > 0 {
         let warm_k = model.max_drafts().min(3);
-        let init_drafts = model.draft_initial(
-            ctx,
-            &mut state,
-            scratch,
-            1,
-            warm_k,
-            &greedy,
-            1,
-        )?;
+        let init_drafts =
+            model.draft_initial(ctx, &mut state, scratch, 1, warm_k, &greedy, 1)?;
         if !init_drafts.is_empty() {
             let (_sampled, pending) = model.verify(
                 ctx,
@@ -2050,13 +2046,11 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             });
         }
         if g.architecture().ok() == Some(crate::glimmer::ARCH) {
-            let hidden = g
-                .u64(&format!("{}.embedding_length", crate::glimmer::ARCH))?
-                as usize;
-            let no_audio = Err(
-                "this checkpoint carries no audio tower; audio is not supported"
-                    .to_owned(),
-            );
+            let hidden =
+                g.u64(&format!("{}.embedding_length", crate::glimmer::ARCH))? as usize;
+            let no_audio =
+                Err("this checkpoint carries no audio tower; audio is not supported"
+                    .to_owned());
             if options.vision == VisionMode::Off {
                 return Ok(ImagePolicy {
                     limits,

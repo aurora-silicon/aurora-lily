@@ -22,15 +22,15 @@ use crate::engine::{
     VisionMode, VisionTower,
 };
 use crate::kernels::attention::{
-    Kv, KvCache, KvFormat, MAX_SEQ, k_norm_rope_scatter_decode, kv_dequant_q8,
-    q_norm_rope_split_decode, rope_neox, scatter_kv, sdpa_decode, sdpa_prefill,
-    sdpa_split_scratch_splits, split_q_gate,
+    Kv, KvCache, KvFormat, MAX_SEQ, k_norm_rope_scatter_decode, kv_dequant_nvfp4,
+    kv_dequant_q8, q_norm_rope_split_decode, rope_neox, scatter_kv, sdpa_decode,
+    sdpa_prefill, sdpa_split_scratch_splits, split_q_gate,
 };
 #[cfg(target_os = "linux")]
 use crate::kernels::attention::{
     SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows, q_norm_rope_split_rows,
-    sdpa_rows_split, sdpa_rows_split_q8, sdpa_rows_split_q8_scratch_numel,
-    sdpa_rows_split_scratch_numel,
+    sdpa_rows_split, sdpa_rows_split_nvfp4, sdpa_rows_split_q8,
+    sdpa_rows_split_q8_scratch_numel, sdpa_rows_split_scratch_numel,
 };
 use crate::kernels::elementwise::{
     add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
@@ -56,6 +56,7 @@ use crate::kernels::sample::{
 };
 use crate::kernels::skinny;
 use crate::kernels::spec::ctrl_words;
+use crate::kernels::state_codec::{self, CachedStates, state_codec_layer_bytes};
 use crate::kernels::{Arg, Pos, Rope};
 use crate::metal::{
     BlitCopy, ComputePass, EncodedPass, MetalContext, PendingPass, SharedEvent,
@@ -280,6 +281,8 @@ pub struct Qwen4ExpModel {
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
+    /// Storage format of cached GDN recurrent-state checkpoints (`--cached-states`).
+    cached_states: CachedStates,
     /// Which checkpoint this is ([`super::config::checkpoint_identity`],
     /// [`super::gguf::gguf_identity`]), part of the disk tier's key.
     checkpoint_id: String,
@@ -409,9 +412,27 @@ pub struct DecodeState {
     /// (`spec.rs`, [`super::spec::DraftVocab`]).
     pub(super) draft_vocab: super::spec::DraftVocab,
     kv_format: KvFormat,
+    cached_states: CachedStates,
     kv_heads: usize,
     head_dim: usize,
     ratio: usize,
+}
+
+/// Cached GDN recurrent states inside a [`Snapshot`].
+enum CachedGdnStates {
+    /// Uncompressed FP32 tensors, one per GDN layer.
+    Exact(Vec<Tensor>),
+    /// Packed INT8 block-32 codes + BF16 scales across all GDN layers.
+    Int8 { codes: Tensor, layers: usize, rows: usize, cols: usize },
+}
+
+impl CachedGdnStates {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Exact(ts) => ts.iter().map(Tensor::byte_len).sum(),
+            Self::Int8 { codes, .. } => codes.byte_len(),
+        }
+    }
 }
 
 /// The recurrent part of a [`DecodeState`] at one position: GDN states and
@@ -419,8 +440,9 @@ pub struct DecodeState {
 /// last hidden.
 pub struct Snapshot {
     pos: usize,
-    /// Per GDN layer, in layer order: `(state, conv_window)`.
-    gdn: Vec<(Tensor, Tensor)>,
+    gdn_states: CachedGdnStates,
+    /// Per GDN layer, in layer order: conv window BF16 `[C, KD-1]`.
+    gdn_windows: Vec<Tensor>,
     ple: Option<([u32; 2], Tensor)>,
     mtp_hidden: Option<Tensor>,
     dflash2: Option<super::dflash2::DFlash2Snapshot>,
@@ -438,7 +460,8 @@ impl SnapshotApi for Snapshot {
     }
 
     fn bytes(&self) -> usize {
-        self.gdn.iter().map(|(a, b)| a.byte_len() + b.byte_len()).sum::<usize>()
+        self.gdn_states.byte_len()
+            + self.gdn_windows.iter().map(Tensor::byte_len).sum::<usize>()
             + self.ple.as_ref().map_or(0, |(_, w)| w.byte_len())
             + self.mtp_hidden.as_ref().map_or(0, Tensor::byte_len)
             + self.dflash2.as_ref().map_or(0, |d| d.bytes())
@@ -449,13 +472,48 @@ impl SnapshotApi for Snapshot {
             self.dflash2.is_none(),
             "sessions with DFlash2 do not persist to the disk tier"
         );
-        Ok(recurrent_layout(
-            self.pos,
-            self.gdn.iter().map(|(state, window)| (state, window)),
-            self.ple.as_ref().map(|(hist, window)| (*hist, window)),
-            self.mtp_hidden.as_ref(),
-        ))
+        match &self.gdn_states {
+            CachedGdnStates::Exact(states) => Ok(recurrent_layout(
+                self.pos,
+                states.iter().zip(&self.gdn_windows),
+                self.ple.as_ref().map(|(hist, window)| (*hist, window)),
+                self.mtp_hidden.as_ref(),
+            )),
+            CachedGdnStates::Int8 { codes, .. } => Ok(recurrent_layout_int8(
+                self.pos,
+                Segment::tensor(codes),
+                self.gdn_windows.iter(),
+                self.ple.as_ref().map(|(hist, window)| (*hist, window)),
+                self.mtp_hidden.as_ref(),
+            )),
+        }
     }
+}
+
+/// Persisted recurrent state for `CachedStates::Int8`: position (u64 LE);
+/// one contiguous block of encoded GDN states; per GDN layer the conv window;
+/// PLE hash history and window; draft head's hidden.
+fn recurrent_layout_int8<'t>(
+    pos: usize,
+    codes: Segment,
+    windows: impl Iterator<Item = &'t Tensor>,
+    ple: Option<([u32; 2], &'t Tensor)>,
+    mtp_hidden: Option<&'t Tensor>,
+) -> Vec<Segment> {
+    let mut out = vec![Segment::Bytes((pos as u64).to_le_bytes().to_vec()), codes];
+    for window in windows {
+        out.push(Segment::tensor(window));
+    }
+    if let Some((hist, window)) = ple {
+        let mut bytes = hist[0].to_le_bytes().to_vec();
+        bytes.extend_from_slice(&hist[1].to_le_bytes());
+        out.push(Segment::Bytes(bytes));
+        out.push(Segment::tensor(window));
+    }
+    if let Some(hidden) = mtp_hidden {
+        out.push(Segment::tensor(hidden));
+    }
+    out
 }
 
 /// The persisted recurrent state: position (u64 LE); per GDN layer the state
@@ -594,7 +652,7 @@ fn attn_prefix_regions(
     let plan = attn_prefix_plan(
         heads,
         capacity,
-        format == KvFormat::Q8,
+        format != KvFormat::Bf16,
         blk_keys.shape()[0],
         ratio,
         tokens,
@@ -1645,8 +1703,8 @@ impl PrefillScratch {
             #[cfg(target_os = "linux")]
             attn_rows_split: Tensor::zeros(
                 ctx,
-                &[if kv_format == KvFormat::Q8 {
-                    // Q8 verification uses decode's 64-key splits, which
+                &[if matches!(kv_format, KvFormat::Q8 | KvFormat::Nvfp4) {
+                    // Quantized verification uses decode's 64-key splits, which
                     // also cover the prefill kernel's 128-key tiles.
                     sdpa_rows_split_q8_scratch_numel(
                         m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
@@ -1668,7 +1726,7 @@ impl PrefillScratch {
             )?,
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
-                KvFormat::Q8 => {
+                KvFormat::Q8 | KvFormat::Nvfp4 => {
                     let cap = if cfg!(target_os = "linux")
                         && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
                     {
@@ -1686,7 +1744,11 @@ impl PrefillScratch {
             embed,
             loop_prefill: loop_sidecar
                 .filter(|sc| sc.num_passes > 1)
-                .map(|sc| super::loop_sidecar::LoopPrefillScratch::new(ctx, cfg, sc, kv_format, m))
+                .map(|sc| {
+                    super::loop_sidecar::LoopPrefillScratch::new(
+                        ctx, cfg, sc, kv_format, m,
+                    )
+                })
                 .transpose()?,
         })
     }
@@ -1829,11 +1891,8 @@ pub(super) fn prefill_pipeline_scratch_budget_bytes(
 
     let ids = m.saturating_mul(u32_b);
     let x = if embed_paged { m.saturating_mul(h).saturating_mul(bf16_b) } else { 0 };
-    let per_tok_bf16 = w
-        .saturating_add(h)
-        .saturating_add(g)
-        .saturating_add(h)
-        .saturating_add(gated_w);
+    let per_tok_bf16 =
+        w.saturating_add(h).saturating_add(g).saturating_add(h).saturating_add(gated_w);
     let rows_bf16 = m.saturating_mul(per_tok_bf16).saturating_mul(bf16_b);
     let mid_conv = conv_c.saturating_mul(kd_minus_1).saturating_mul(bf16_b);
     let ple_extra = cfg.ple.as_ref().map_or(0u64, |p| {
@@ -1913,9 +1972,7 @@ impl PrefillPipelineScratch {
         let mid_ple_conv_window = cfg
             .ple
             .as_ref()
-            .map(|ple| {
-                Tensor::zeros(ctx, &[cfg.hc_width(), ple.conv_state_len()], bf)
-            })
+            .map(|ple| Tensor::zeros(ctx, &[cfg.hc_width(), ple.conv_state_len()], bf))
             .transpose()?;
         Ok(Self {
             m,
@@ -1932,7 +1989,9 @@ impl PrefillPipelineScratch {
             loop_pipe: loop_sidecar
                 .filter(|sc| sc.num_passes > 1)
                 .map(|sc| {
-                    super::loop_sidecar::LoopPipeScratch::new(ctx, cfg, sc, kv_format, m)
+                    super::loop_sidecar::LoopPipeScratch::new(
+                        ctx, cfg, sc, kv_format, m,
+                    )
                 })
                 .transpose()?,
         })
@@ -1949,7 +2008,11 @@ impl PrefillPipelineScratch {
         tokens_b: &[u32],
     ) -> Result<PrefillScratch> {
         let m = tokens_b.len();
-        ensure!(m <= self.m, "microbatch B rows {m} exceed pipeline scratch {}", self.m);
+        ensure!(
+            m <= self.m,
+            "microbatch B rows {m} exceed pipeline scratch {}",
+            self.m
+        );
         let dim_v = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
         let attn_hq = cfg.num_attention_heads * cfg.head_dim;
         let mut ps_b = capacity.rows(m)?;
@@ -2315,6 +2378,7 @@ impl Qwen4ExpModel {
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
+            cached_states: CachedStates::from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
             prefill_upfront: false,
@@ -2348,7 +2412,8 @@ impl Qwen4ExpModel {
         let affine = self.config.gguf_down_cols.is_none()
             && self.config.hc_count == 4
             && ((self.config.hidden_size == 2560 && self.weights.layers.len() == 48)
-                || (self.config.hidden_size == 2048 && self.weights.layers.len() == 40))
+                || (self.config.hidden_size == 2048
+                    && self.weights.layers.len() == 40))
             && self.draft_gate
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && self.weights.layers.iter().all(|layer| {
@@ -2851,6 +2916,7 @@ impl Qwen4ExpModel {
             ahead: Default::default(),
             draft_vocab: Default::default(),
             kv_format: self.kv_format,
+            cached_states: self.cached_states,
             kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
             ratio,
@@ -4316,10 +4382,8 @@ impl Qwen4ExpModel {
                             .then(|| {
                                 Ok::<_, anyhow::Error>((
                                     sp.state_before[gi].clone(),
-                                    sp.gdn_gates[gi].view(
-                                        0,
-                                        &[m, 2, cfg.linear_num_value_heads],
-                                    )?,
+                                    sp.gdn_gates[gi]
+                                        .view(0, &[m, 2, cfg.linear_num_value_heads])?,
                                 ))
                             })
                             .transpose()?;
@@ -4463,14 +4527,7 @@ impl Qwen4ExpModel {
                 for lid in cs..ce {
                     if sidecar.has_mixer(lid) {
                         sidecar.apply_mixer(
-                            ctx,
-                            &pass,
-                            pass_idx,
-                            lid,
-                            &ps.hyper,
-                            &lp.s_prev,
-                            &work,
-                            m,
+                            ctx, &pass, pass_idx, lid, &ps.hyper, &lp.s_prev, &work, m,
                             true,
                         )?;
                     }
@@ -4478,7 +4535,12 @@ impl Qwen4ExpModel {
                     pending_inject =
                         run_batch_layer(lid, None, false, pending_inject, allow_defer)?;
                 }
-                sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+                sidecar.barrier_core_state(
+                    &pass,
+                    &state.layers,
+                    1 - conv_slot,
+                    true,
+                )?;
                 if sidecar.adaptive {
                     if pass_idx == 0 {
                         copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
@@ -4497,10 +4559,7 @@ impl Qwen4ExpModel {
                             0,
                         )?;
                         pass.level_barrier(&[
-                            &lp.s_prev,
-                            &lp.syn2,
-                            &lp.out_h,
-                            &ps.hyper,
+                            &lp.s_prev, &lp.syn2, &lp.out_h, &ps.hyper,
                         ])?;
                     } else {
                         loop_select_rows(
@@ -5241,22 +5300,25 @@ impl Qwen4ExpModel {
                 for lid in cs..ce {
                     if sidecar.has_mixer(lid) {
                         sidecar.apply_mixer(
-                            ctx,
-                            &pass,
-                            pass_idx,
-                            lid,
-                            &ps.hyper,
-                            &lp.s_prev,
-                            &work,
-                            m,
+                            ctx, &pass, pass_idx, lid, &ps.hyper, &lp.s_prev, &work, m,
                             true,
                         )?;
                     }
                     let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
-                    (pass, pending_inject) =
-                        run_ane_layer(pass, &mut ring, lid, pending_inject, allow_defer)?;
+                    (pass, pending_inject) = run_ane_layer(
+                        pass,
+                        &mut ring,
+                        lid,
+                        pending_inject,
+                        allow_defer,
+                    )?;
                 }
-                sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+                sidecar.barrier_core_state(
+                    &pass,
+                    &state.layers,
+                    1 - conv_slot,
+                    true,
+                )?;
                 if sidecar.adaptive {
                     if pass_idx == 0 {
                         copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
@@ -5275,10 +5337,7 @@ impl Qwen4ExpModel {
                             0,
                         )?;
                         pass.level_barrier(&[
-                            &lp.s_prev,
-                            &lp.syn2,
-                            &lp.out_h,
-                            &ps.hyper,
+                            &lp.s_prev, &lp.syn2, &lp.out_h, &ps.hyper,
                         ])?;
                     } else {
                         loop_select_rows(
@@ -6876,7 +6935,6 @@ impl Qwen4ExpModel {
         Ok(())
     }
 
-
     /// One decoder block over the rows of `ps` on the residual `hyper`
     /// (`[m, G*H]`): the optional PLE, the mixer branch, the MoE, each read
     /// and written through its hyper-connection. `capture` (verify passes)
@@ -7781,15 +7839,7 @@ impl Qwen4ExpModel {
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
         }
-        conv1d_prefill(
-            ctx,
-            pass,
-            conv_in,
-            conv_out,
-            &ps.qkv,
-            &w.conv_w,
-            &ps.qkv_conv,
-        )?;
+        conv1d_prefill(ctx, pass, conv_in, conv_out, &ps.qkv, &w.conv_w, &ps.qkv_conv)?;
         pass.level_barrier(&[&ps.qkv_conv, conv_out])?;
         let staging = ps.gdn_stage.staging();
         gdn_prefill_mid(
@@ -8245,8 +8295,17 @@ impl Qwen4ExpModel {
             match &ps.kv_staging {
                 None => Ok((&k_cache.values, &v_cache.values)),
                 Some([ks, vs]) => {
-                    kv_dequant_q8(ctx, pass, k_cache, ks, len)?;
-                    kv_dequant_q8(ctx, pass, v_cache, vs, len)?;
+                    match k_cache.kv().format()? {
+                        KvFormat::Q8 => {
+                            kv_dequant_q8(ctx, pass, k_cache, ks, len)?;
+                            kv_dequant_q8(ctx, pass, v_cache, vs, len)?;
+                        }
+                        KvFormat::Nvfp4 => {
+                            kv_dequant_nvfp4(ctx, pass, k_cache, ks, len)?;
+                            kv_dequant_nvfp4(ctx, pass, v_cache, vs, len)?;
+                        }
+                        KvFormat::Bf16 => unreachable!("bf16 has no kv_staging"),
+                    }
                     pass.level_barrier(&[ks, vs])?;
                     Ok((ks, vs))
                 }
@@ -8301,18 +8360,37 @@ impl Qwen4ExpModel {
                             pos.max + q_rows,
                         )
                 {
-                    sdpa_rows_split_q8(
-                        ctx,
-                        pass,
-                        q,
-                        k_cache,
-                        v_cache,
-                        out,
-                        pos,
-                        self.attn_scale,
-                        &ps.attn_rows_split,
-                    )?;
-                    return Ok(true);
+                    match k_cache.kv().format()? {
+                        KvFormat::Q8 => {
+                            sdpa_rows_split_q8(
+                                ctx,
+                                pass,
+                                q,
+                                k_cache,
+                                v_cache,
+                                out,
+                                pos,
+                                self.attn_scale,
+                                &ps.attn_rows_split,
+                            )?;
+                            return Ok(true);
+                        }
+                        KvFormat::Nvfp4 => {
+                            sdpa_rows_split_nvfp4(
+                                ctx,
+                                pass,
+                                q,
+                                k_cache,
+                                v_cache,
+                                out,
+                                pos,
+                                self.attn_scale,
+                                &ps.attn_rows_split,
+                            )?;
+                            return Ok(true);
+                        }
+                        KvFormat::Bf16 => {}
+                    }
                 }
             }
             let _ = (q, out);
@@ -8496,9 +8574,10 @@ impl Qwen4ExpModel {
                             base,
                             self.attn_scale,
                         )?,
-                        None if !ctx.matrix_units()
-                            && k_cache.scales.is_some()
-                            && !ctx.shader_int8() =>
+                        None if k_cache.kv().format()? == KvFormat::Nvfp4
+                            || (!ctx.matrix_units()
+                                && k_cache.scales.is_some()
+                                && !ctx.shader_int8()) =>
                         {
                             qsa::qsa_attention(
                                 ctx,
@@ -8982,8 +9061,7 @@ impl Qwen4ExpModel {
         let layer = &self.weights.layers[layer_index];
         let lstate = &state.layers[layer_index];
 
-        if let (Some(ple_w), Some(ple_s), Some(pst)) =
-            (&layer.ple, &s.ple, &state.ple)
+        if let (Some(ple_w), Some(ple_s), Some(pst)) = (&layer.ple, &s.ple, &state.ple)
         {
             if let Some(value) = park.filter(|_| s.embed_row.is_none()) {
                 // First use of host-staged data: the n-gram rows. The
@@ -9094,15 +9172,17 @@ impl Qwen4ExpModel {
             },
             &s.moe,
         )?;
-        let hc_mean_tap = record_logs.then(|| {
-            s.dflash2.as_ref().and_then(|dsc| {
-                self.weights.dflash2.as_ref().and_then(|df| {
-                    df.config
-                        .tap_index_at_layer_exit(layer_index)
-                        .map(|tap| (df, dsc, tap))
+        let hc_mean_tap = record_logs
+            .then(|| {
+                s.dflash2.as_ref().and_then(|dsc| {
+                    self.weights.dflash2.as_ref().and_then(|df| {
+                        df.config
+                            .tap_index_at_layer_exit(layer_index)
+                            .map(|tap| (df, dsc, tap))
+                    })
                 })
             })
-        }).flatten();
+            .flatten();
         if moe_injected {
             pass.level_barrier(&[&s.hyper])?;
             if let Some((df, dsc, tap)) = hc_mean_tap {
@@ -9160,7 +9240,15 @@ impl Qwen4ExpModel {
                 pending_inject = true;
             } else {
                 if !crate::ablate::on(crate::ablate::Group::Inject) {
-                    hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+                    hc_inject_bf16(
+                        ctx,
+                        pass,
+                        &s.hyper,
+                        &s.branch_out,
+                        &s.hc.inj,
+                        h,
+                        g,
+                    )?;
                     pass.level_barrier(&[&s.hyper])?;
                 }
                 if let Some((df, dsc, tap)) = hc_mean_tap {
@@ -9377,14 +9465,7 @@ impl Qwen4ExpModel {
                 for lid in cs..ce {
                     if sidecar.has_mixer(lid) {
                         sidecar.apply_mixer(
-                            ctx,
-                            pass,
-                            pass_idx,
-                            lid,
-                            &s.hyper,
-                            &ld.s_prev,
-                            &work,
-                            1,
+                            ctx, pass, pass_idx, lid, &s.hyper, &ld.s_prev, &work, 1,
                             false,
                         )?;
                     }
@@ -9420,10 +9501,7 @@ impl Qwen4ExpModel {
                             0,
                         )?;
                         pass.level_barrier(&[
-                            &ld.s_prev,
-                            &ld.syn2,
-                            &ld.out_h,
-                            &s.hyper,
+                            &ld.s_prev, &ld.syn2, &ld.out_h, &s.hyper,
                         ])?;
                     } else {
                         loop_select_rows(
@@ -9571,15 +9649,7 @@ impl Qwen4ExpModel {
             let mut pending = false;
             for lid in ce..num_layers {
                 pending = self.encode_decode_layer(
-                    ctx,
-                    &pass,
-                    state,
-                    s,
-                    lid,
-                    None,
-                    pending,
-                    true,
-                    true,
+                    ctx, &pass, state, s, lid, None, pending, true, true,
                 )?;
             }
             self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
@@ -9619,15 +9689,7 @@ impl Qwen4ExpModel {
             for lid in cs..ce {
                 if sidecar.has_mixer(lid) {
                     sidecar.apply_mixer(
-                        ctx,
-                        &pass,
-                        0,
-                        lid,
-                        &s.hyper,
-                        &ld.s_prev,
-                        &work,
-                        1,
-                        false,
+                        ctx, &pass, 0, lid, &s.hyper, &ld.s_prev, &work, 1, false,
                     )?;
                 }
                 let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
@@ -9665,15 +9727,7 @@ impl Qwen4ExpModel {
             let mut pending = false;
             for lid in ce..num_layers {
                 pending = self.encode_decode_layer(
-                    ctx,
-                    &pass,
-                    state,
-                    s,
-                    lid,
-                    None,
-                    pending,
-                    true,
-                    true,
+                    ctx, &pass, state, s, lid, None, pending, true, true,
                 )?;
             }
             self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
@@ -9704,15 +9758,7 @@ impl Qwen4ExpModel {
         for lid in cs..ce {
             if sidecar.has_mixer(lid) {
                 sidecar.apply_mixer(
-                    ctx,
-                    &pass,
-                    1,
-                    lid,
-                    &s.hyper,
-                    &ld.s_prev,
-                    &work,
-                    1,
-                    false,
+                    ctx, &pass, 1, lid, &s.hyper, &ld.s_prev, &work, 1, false,
                 )?;
             }
             let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
@@ -9740,15 +9786,7 @@ impl Qwen4ExpModel {
         )?;
         for lid in ce..num_layers {
             pending = self.encode_decode_layer(
-                ctx,
-                &pass,
-                state,
-                s,
-                lid,
-                None,
-                pending,
-                true,
-                true,
+                ctx, &pass, state, s, lid, None, pending, true, true,
             )?;
         }
         self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
@@ -10321,6 +10359,17 @@ pub(crate) fn session_bytes(
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
+    session_bytes_for(cfg, mtp, kv_format, CachedStates::Exact, capacity, checkpoints)
+}
+
+pub(crate) fn session_bytes_for(
+    cfg: &Qwen4ExpConfig,
+    mtp: bool,
+    kv_format: KvFormat,
+    cached_states: CachedStates,
+    capacity: usize,
+    checkpoints: usize,
+) -> Result<u64> {
     use super::config::LayerType;
     let capacity = round_capacity(capacity)?;
     let count =
@@ -10335,6 +10384,13 @@ pub(crate) fn session_bytes(
         * GDN_HEAD_DIM
         * GDN_HEAD_DIM
         * GDN_STATE_DTYPE.size();
+    let state_snap = match cached_states {
+        CachedStates::Exact => state,
+        CachedStates::Int8 => state_codec_layer_bytes(
+            cfg.linear_num_value_heads * GDN_HEAD_DIM,
+            GDN_HEAD_DIM,
+        ),
+    };
     let conv =
         cfg.gdn_conv_channels() * (cfg.linear_conv_kernel_dim - 1) * DType::BF16.size();
     let ple = cfg
@@ -10344,7 +10400,7 @@ pub(crate) fn session_bytes(
     let hidden = if mtp { cfg.hc_width() * DType::BF16.size() } else { 0 };
     let gdn_layers = count(LayerType::LinearAttention);
     let live = caches + gdn_layers * (state + 2 * conv) + 2 * ple + hidden;
-    let snapshot = gdn_layers * (state + conv) + ple + hidden;
+    let snapshot = gdn_layers * (state_snap + conv) + ple + hidden;
     Ok((live + checkpoints * snapshot) as u64)
 }
 
@@ -10486,30 +10542,64 @@ impl DecodeStateApi for DecodeState {
         // roll back, and the position counts them.
         ensure!(self.spec.is_none(), "snapshot while a speculative step is pending");
         let slot = self.conv_slot;
-        let mut sources = Vec::new();
+        let gdn_state_refs: Vec<&Tensor> = self
+            .layers
+            .iter()
+            .filter_map(|lstate| match lstate {
+                LayerState::Gdn { state, .. } => Some(state),
+                LayerState::Attn { .. } => None,
+            })
+            .collect();
+        let mut aux_sources = Vec::new();
         for lstate in &self.layers {
-            if let LayerState::Gdn { state, conv_windows } = lstate {
-                sources.push(state);
-                sources.push(&conv_windows[slot]);
+            if let LayerState::Gdn { conv_windows, .. } = lstate {
+                aux_sources.push(&conv_windows[slot]);
             }
         }
-        sources.extend(self.ple.as_ref().map(|p| &p.conv_windows[slot]));
-        sources.extend(self.mtp.as_ref().map(|m| &m.hidden));
-        let mut copies = clone_tensors(ctx, &sources)?.into_iter();
+        aux_sources.extend(self.ple.as_ref().map(|p| &p.conv_windows[slot]));
+        aux_sources.extend(self.mtp.as_ref().map(|m| &m.hidden));
+
+        let gdn_states = match self.cached_states {
+            CachedStates::Exact => {
+                CachedGdnStates::Exact(clone_tensors(ctx, &gdn_state_refs)?)
+            }
+            CachedStates::Int8 => {
+                if let Some(first) = gdn_state_refs.first() {
+                    let s = first.shape();
+                    ensure!(s.len() == 3, "unexpected GDN state shape {s:?}");
+                    let (rows, cols) = (s[0] * s[1], s[2]);
+                    let layers = gdn_state_refs.len();
+                    let total = layers * state_codec_layer_bytes(rows, cols);
+                    let codes = Tensor::uninit(ctx, &[total], DType::I8)?;
+                    state_codec::quantize_f32_ptrs(
+                        ctx,
+                        &gdn_state_refs,
+                        &codes,
+                        rows,
+                        cols,
+                    )?;
+                    CachedGdnStates::Int8 { codes, layers, rows, cols }
+                } else {
+                    CachedGdnStates::Exact(Vec::new())
+                }
+            }
+        };
+
+        let mut copies = clone_tensors(ctx, &aux_sources)?.into_iter();
         let mut next = || copies.next().expect("one copy per source");
-        let mut gdn = Vec::new();
-        for lstate in &self.layers {
-            if matches!(lstate, LayerState::Gdn { .. }) {
-                gdn.push((next(), next()));
-            }
-        }
+        let gdn_windows = self
+            .layers
+            .iter()
+            .filter_map(|l| matches!(l, LayerState::Gdn { .. }).then(&mut next))
+            .collect();
         let ple = self.ple.as_ref().map(|p| (p.hist, next()));
         let mtp_hidden = self.mtp.as_ref().map(|_| next());
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
         let hybrid_mtp_valid = self.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
         Ok(Snapshot {
             pos: self.pos,
-            gdn,
+            gdn_states,
+            gdn_windows,
             ple,
             mtp_hidden,
             dflash2,
@@ -10525,30 +10615,64 @@ impl DecodeStateApi for DecodeState {
             snapshot.pos,
             self.capacity
         );
+        let live_gdn: Vec<(&Tensor, &Tensor)> = self
+            .layers
+            .iter()
+            .filter_map(|lstate| match lstate {
+                LayerState::Gdn { state, conv_windows } => {
+                    Some((state, &conv_windows[0]))
+                }
+                LayerState::Attn { .. } => None,
+            })
+            .collect();
+        ensure!(
+            live_gdn.len() == snapshot.gdn_windows.len(),
+            "snapshot GDN window count mismatch"
+        );
         let mut copies = Vec::new();
-        let mut saved = snapshot.gdn.iter();
-        for lstate in &self.layers {
-            if let LayerState::Gdn { state, conv_windows } = lstate {
-                let (s, w) = saved.next().ok_or_else(|| {
-                    anyhow::anyhow!("snapshot has too few GDN layers")
-                })?;
-                copies.push(BlitCopy {
-                    src: s,
-                    src_offset: 0,
-                    dst: state,
-                    dst_offset: 0,
-                    len: state.byte_len(),
-                });
-                copies.push(BlitCopy {
-                    src: w,
-                    src_offset: 0,
-                    dst: &conv_windows[0],
-                    dst_offset: 0,
-                    len: w.byte_len(),
-                });
+        match &snapshot.gdn_states {
+            CachedGdnStates::Exact(states) => {
+                ensure!(
+                    live_gdn.len() == states.len(),
+                    "snapshot GDN layer count mismatch"
+                );
+                for ((state, _), src) in live_gdn.iter().zip(states) {
+                    copies.push(BlitCopy {
+                        src,
+                        src_offset: 0,
+                        dst: state,
+                        dst_offset: 0,
+                        len: state.byte_len(),
+                    });
+                }
+            }
+            CachedGdnStates::Int8 { codes, layers, rows, cols } => {
+                let state_refs: Vec<&Tensor> =
+                    live_gdn.iter().map(|(s, _)| *s).collect();
+                ensure!(
+                    state_refs.len() == *layers,
+                    "snapshot INT8 GDN layer count mismatch"
+                );
+                if *layers > 0 {
+                    state_codec::dequantize_f32_ptrs(
+                        ctx,
+                        codes,
+                        &state_refs,
+                        *rows,
+                        *cols,
+                    )?;
+                }
             }
         }
-        ensure!(saved.next().is_none(), "snapshot has too many GDN layers");
+        for ((_, window), src_w) in live_gdn.iter().zip(&snapshot.gdn_windows) {
+            copies.push(BlitCopy {
+                src: src_w,
+                src_offset: 0,
+                dst: window,
+                dst_offset: 0,
+                len: src_w.byte_len(),
+            });
+        }
         match (&mut self.ple, &snapshot.ple) {
             (Some(p), Some((hist, w))) => {
                 p.hist = *hist;
@@ -10652,17 +10776,45 @@ impl DecodeStateApi for DecodeState {
             "sessions with DFlash2 do not persist to the disk tier"
         );
         let slot = self.conv_slot;
-        Ok(recurrent_layout(
-            self.pos,
-            self.layers.iter().filter_map(|l| match l {
-                LayerState::Gdn { state, conv_windows } => {
-                    Some((state, &conv_windows[slot]))
+        match self.cached_states {
+            CachedStates::Exact => Ok(recurrent_layout(
+                self.pos,
+                self.layers.iter().filter_map(|l| match l {
+                    LayerState::Gdn { state, conv_windows } => {
+                        Some((state, &conv_windows[slot]))
+                    }
+                    LayerState::Attn { .. } => None,
+                }),
+                self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
+                self.mtp.as_ref().map(|m| &m.hidden),
+            )),
+            CachedStates::Int8 => {
+                let mut codes = Vec::new();
+                let mut windows = Vec::new();
+                for l in &self.layers {
+                    if let LayerState::Gdn { state, conv_windows } = l {
+                        let s = state.shape();
+                        ensure!(s.len() == 3, "unexpected GDN state shape {s:?}");
+                        let (rows, cols) = (s[0] * s[1], s[2]);
+                        codes.extend_from_slice(
+                            &state_codec::quantize_f32_bytes_to_codec_bytes(
+                                state.raw_bytes(),
+                                rows,
+                                cols,
+                            )?,
+                        );
+                        windows.push(&conv_windows[slot]);
+                    }
                 }
-                LayerState::Attn { .. } => None,
-            }),
-            self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
-            self.mtp.as_ref().map(|m| &m.hidden),
-        ))
+                Ok(recurrent_layout_int8(
+                    self.pos,
+                    Segment::Bytes(codes),
+                    windows.into_iter(),
+                    self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
+                    self.mtp.as_ref().map(|m| &m.hidden),
+                ))
+            }
+        }
     }
 }
 
@@ -10760,10 +10912,11 @@ impl crate::engine::MemoryPolicy for Qwen4ExpModel {
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        let base = session_bytes(
+        let base = session_bytes_for(
             &self.config,
             self.weights.mtp.is_some(),
             self.kv_format,
+            self.cached_states,
             capacity,
             checkpoints,
         )
@@ -10831,8 +10984,12 @@ impl crate::engine::Persistence for Qwen4ExpModel {
             KvFormat::Bf16 => String::new(),
             other => format!(";kv_format={}", other.name()),
         };
+        let cached_states = match self.cached_states {
+            CachedStates::Exact => String::new(),
+            CachedStates::Int8 => ";states=int8".to_string(),
+        };
         Some(format!(
-            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format};checkpoint={}",
+            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format}{cached_states};checkpoint={}",
             super::config::FORMAT,
             cfg.num_hidden_layers,
             cfg.num_key_value_heads,
@@ -10857,22 +11014,47 @@ impl crate::engine::Persistence for Qwen4ExpModel {
         let heads = cfg.linear_num_value_heads;
         let c = cfg.gdn_conv_channels();
         let kd = cfg.linear_conv_kernel_dim;
-        let mut gdn = Vec::new();
-        for _ in cfg
+        let gdn_layers = cfg
             .layer_types
             .iter()
             .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
-        {
-            let state = Tensor::zeros(
-                ctx,
-                &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
-                GDN_STATE_DTYPE,
-            )?;
-            state.fill_from(r)?;
-            let window = Tensor::zeros(ctx, &[c, kd - 1], DType::BF16)?;
-            window.fill_from(r)?;
-            gdn.push((state, window));
-        }
+            .count();
+        let (gdn_states, gdn_windows) = match self.cached_states {
+            CachedStates::Exact => {
+                let mut states = Vec::with_capacity(gdn_layers);
+                let mut windows = Vec::with_capacity(gdn_layers);
+                for _ in 0..gdn_layers {
+                    let state = Tensor::zeros(
+                        ctx,
+                        &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                        GDN_STATE_DTYPE,
+                    )?;
+                    state.fill_from(r)?;
+                    let window = Tensor::zeros(ctx, &[c, kd - 1], DType::BF16)?;
+                    window.fill_from(r)?;
+                    states.push(state);
+                    windows.push(window);
+                }
+                (CachedGdnStates::Exact(states), windows)
+            }
+            CachedStates::Int8 => {
+                let rows = heads * GDN_HEAD_DIM;
+                let cols = GDN_HEAD_DIM;
+                let total = gdn_layers * state_codec_layer_bytes(rows, cols);
+                let codes = Tensor::uninit(ctx, &[total], DType::I8)?;
+                codes.fill_from(r)?;
+                let mut windows = Vec::with_capacity(gdn_layers);
+                for _ in 0..gdn_layers {
+                    let window = Tensor::zeros(ctx, &[c, kd - 1], DType::BF16)?;
+                    window.fill_from(r)?;
+                    windows.push(window);
+                }
+                (
+                    CachedGdnStates::Int8 { codes, layers: gdn_layers, rows, cols },
+                    windows,
+                )
+            }
+        };
         let ple = match &cfg.ple {
             Some(p) => {
                 let mut hist = [0u8; 8];
@@ -10903,7 +11085,8 @@ impl crate::engine::Persistence for Qwen4ExpModel {
         let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
         Ok(Snapshot {
             pos,
-            gdn,
+            gdn_states,
+            gdn_windows,
             ple,
             mtp_hidden,
             dflash2: None,
@@ -11293,6 +11476,8 @@ impl LanguageModel for Qwen4ExpModel {
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
+            model.cached_states =
+                CachedStates::from_env()?.unwrap_or(options.cached_states);
             if let Some(df) = &model.weights.dflash2 {
                 if options.mtp_drafts > 0 {
                     model.spec_max_drafts =
