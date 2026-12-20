@@ -101,53 +101,21 @@ pub fn quant_dims(qw: &QuantWeights) -> Result<(usize, usize)> {
 #[cfg(target_os = "linux")]
 fn validate_quant(qw: &QuantWeights, what: &str) -> Result<(usize, usize)> {
     let (rows, cols) = quant_dims(qw)?;
-    ensure!(rows > 0, "{what}: row count must be positive");
-    ensure!(
-        qw.codes.binding().1.is_multiple_of(4),
-        "{what}: codes offset must be 4-byte aligned"
-    );
     match qw.mode() {
-        QuantMode::Affine => {
-            let words_per_row = (cols / 32) * qw.bits;
-            let groups = cols / qw.group_size;
-            ensure!(
-                qw.codes.dtype() == DType::U32
-                    && qw.codes.shape() == [rows, words_per_row],
-                "{what}: codes must be U32 [{rows}, {words_per_row}], got {:?} {:?}",
-                qw.codes.dtype(),
-                qw.codes.shape()
-            );
-            ensure!(
-                qw.scales.dtype() == DType::BF16 && qw.scales.shape() == [rows, groups],
-                "{what}: scales must be BF16 [{rows}, {groups}], got {:?} {:?}",
-                qw.scales.dtype(),
-                qw.scales.shape()
-            );
-            ensure!(
-                qw.biases.dtype() == DType::BF16 && qw.biases.shape() == [rows, groups],
-                "{what}: biases must be BF16 [{rows}, {groups}], got {:?} {:?}",
-                qw.biases.dtype(),
-                qw.biases.shape()
-            );
-        }
-        QuantMode::Mxfp8 => {
-            let codes_bytes = rows * cols;
-            let scale_bytes = rows * (cols / 32);
-            ensure!(
-                matches!(qw.codes.dtype(), DType::U32 | DType::I8)
-                    && qw.codes.byte_len() == codes_bytes,
-                "{what}: MXFP8 codes must hold {codes_bytes} bytes, got {:?} ({})",
-                qw.codes.dtype(),
-                qw.codes.byte_len()
-            );
-            ensure!(
-                matches!(qw.scales.dtype(), DType::I8 | DType::U32)
-                    && qw.scales.byte_len() == scale_bytes,
-                "{what}: MXFP8 scales must hold {scale_bytes} bytes, got {:?} ({})",
-                qw.scales.dtype(),
-                qw.scales.byte_len()
-            );
-        }
+        QuantMode::Affine => crate::kernels::linear::validate_mlx_affine_layout(
+            &qw.codes,
+            &qw.scales,
+            &qw.biases,
+            qw.bits,
+            qw.group_size,
+            cols,
+            rows,
+            true,
+            what,
+        )?,
+        QuantMode::Mxfp8 => crate::kernels::linear::validate_mlx_mxfp8_layout(
+            &qw.codes, &qw.scales, cols, rows, false, what,
+        )?,
         other => bail!("{what}: unsupported MLX mode {other:?}"),
     }
     Ok((rows, cols))

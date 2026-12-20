@@ -8,6 +8,16 @@ use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
 use crate::kernels::grouped_moe::{GroupTiles, Grouping};
+use crate::kernels::linear::{
+    ActDType, GpuCaps, LinearDispatchKey, env_flag_strict_on,
+    g16_kernels_enabled as linear_g16_kernels_enabled, qg_cmat_bf16_enabled,
+    u16_weight_fits_i32, vec_rows_fit_i32,
+};
+use crate::kernels::moe_dispatch::{
+    int8_moe_gguf_enabled, qg_old_moe, qwen_i8_dense_enabled,
+    qwen_use_verify_grouped_moe, qwen_use_verify_grouped_q6k, select_r128_tile,
+    validate_grouped_expert_rows,
+};
 use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
@@ -30,9 +40,7 @@ pub const GEMV_MAX_ROWS_CMAT: usize = 16;
 /// (`qwen_gguf_cmat_bf16.comp`) are enabled (on whenever the device has
 /// matrix units, unless `LILY_QG_CMAT_BF16=0` is set for A/B testing).
 fn cmat_bf16_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("LILY_QG_CMAT_BF16").is_none_or(|v| v != "0"))
+    qg_cmat_bf16_enabled()
 }
 
 fn cmat_bf16_eligible_type(
@@ -43,12 +51,19 @@ fn cmat_bf16_eligible_type(
     m: usize,
     x_row_stride: usize,
 ) -> bool {
-    if !cfg!(target_os = "linux")
-        || !ctx.matrix_units()
+    let key = LinearDispatchKey::new(
+        ty,
+        crate::kernels::linear::QWeightLayout::RowMajor,
+        ActDType::Bf16,
+        m,
+        GpuCaps::from_ctx(ctx),
+    );
+    if !key.gpu_caps.is_linux
+        || !key.gpu_caps.matrix_units
         || !cmat_bf16_enabled()
-        || !(1..=GEMV_MAX_ROWS_CMAT).contains(&m)
-        || ctx.max_workgroup_invocations() < 256
-        || ty != GgmlType::Bf16
+        || !(1..=GEMV_MAX_ROWS_CMAT).contains(&key.m)
+        || key.gpu_caps.max_wg < 256
+        || key.weight_dtype != GgmlType::Bf16
         || k < 64
         || !k.is_multiple_of(64)
         || x_row_stride < k
@@ -56,9 +71,7 @@ fn cmat_bf16_eligible_type(
     {
         return false;
     }
-    let x_vecs = m.checked_mul(x_row_stride / 8).and_then(|v| i32::try_from(v).ok());
-    let w_vecs = max_n.checked_mul(k / 8).and_then(|v| i32::try_from(v).ok());
-    x_vecs.is_some() && w_vecs.is_some()
+    vec_rows_fit_i32(m, x_row_stride, 8) && vec_rows_fit_i32(max_n, k, 8)
 }
 
 fn cmat_bf16_variant(rows: usize) -> (&'static str, usize, usize) {
@@ -216,11 +229,8 @@ fn cmat_q8_0_eligible_type(
     }
     // Signed 32-bit OpAccessChain index bounds for U32x2RO activations
     // (`16 * (x_row_stride / 4)`) and CmatU16RO weights (`max_n * (row_bytes / 2)`).
-    let x_uvec2 = GEMV_MAX_ROWS_CMAT
-        .checked_mul(x_row_stride / 4)
-        .and_then(|v| i32::try_from(v).ok());
-    let w_u16 = max_n.checked_mul(row_bytes / 2).and_then(|v| i32::try_from(v).ok());
-    x_uvec2.is_some() && w_u16.is_some()
+    vec_rows_fit_i32(GEMV_MAX_ROWS_CMAT, x_row_stride, 4)
+        && u16_weight_fits_i32(max_n, row_bytes)
 }
 
 fn cmat_q8_0_variant(rows: usize) -> (&'static str, usize, usize) {
@@ -445,9 +455,7 @@ pub(crate) fn use_g16_kernels(ctx: &MetalContext) -> bool {
 }
 
 fn g16_kernels_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
+    linear_g16_kernels_enabled()
 }
 
 /// Whether the exact-F32 G16 verify kernels (`qg_g16_gemv_*` and
@@ -467,7 +475,7 @@ pub(crate) fn use_g16_moe(ctx: &MetalContext) -> bool {
 /// non-matrix-unit GPUs (M1/M4) running IQ2/IQ1 MoE weights where LUT-decoded
 /// expert reads benefit from deduplication.
 pub(crate) fn use_verify_grouped_moe(ctx: &MetalContext) -> bool {
-    !ctx.matrix_units() && g16_kernels_enabled() && !old_moe()
+    qwen_use_verify_grouped_moe(GpuCaps::from_ctx(ctx))
 }
 
 /// Whether exact-F32 grouped verify MoE (`moe_verify_grouped`) should run for
@@ -481,11 +489,11 @@ pub(crate) fn use_verify_grouped_moe_for(
     m: usize,
 ) -> bool {
     if gate == GgmlType::Q6K && down == GgmlType::Q6K {
-        return g16_kernels_enabled()
-            && i8_decode_enabled()
-            && ctx.shader_int8()
-            && !old_moe()
-            && (2..=GEMV_MAX_ROWS_WIDE).contains(&m);
+        return qwen_use_verify_grouped_q6k(
+            GpuCaps::from_ctx(ctx),
+            i8_decode_enabled(),
+            m,
+        );
     }
     use_verify_grouped_moe(ctx)
         && moe_verify_grouped_supports_ctx(ctx, gate, down)
@@ -1665,8 +1673,7 @@ pub fn moe_gate_up_slotted(
 
 /// `LILY_QG_MOE=old`: the one-row-a-subgroup expert kernels (A/B).
 fn old_moe() -> bool {
-    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OLD.get_or_init(|| std::env::var("LILY_QG_MOE").is_ok_and(|v| v == "old"))
+    qg_old_moe()
 }
 
 /// The shared expert a routed combine adds: its output `[m, hidden]`
@@ -2196,27 +2203,15 @@ fn validate_grouped_weights(
         up.cols,
         up.row_bytes,
     );
-    if slot_of.is_some() {
-        ensure!(
-            gate.rows >= ff
-                && up.rows == gate.rows
-                && gate.rows.is_multiple_of(ff)
-                && down.rows.is_multiple_of(hidden)
-                && gate.rows / ff == down.rows / hidden,
-            "grouped MoE slab rows inconsistent ({} / {ff}, {} / {hidden})",
-            gate.rows,
-            down.rows
-        );
-        Ok(gate.rows / ff)
-    } else {
-        ensure!(
-            gate.rows >= experts * ff
-                && up.rows >= experts * ff
-                && down.rows >= experts * hidden,
-            "grouped MoE weight rows too small for {experts} experts"
-        );
-        Ok(experts)
-    }
+    validate_grouped_expert_rows(
+        gate.rows,
+        up.rows,
+        down.rows,
+        ff,
+        hidden,
+        experts,
+        slot_of.is_some(),
+    )
 }
 
 /// Routed experts over a run of `m` rows grouped by expert, on the matrix
@@ -2332,7 +2327,7 @@ fn validate_moe_grouped_routed(
     );
     // Tiles of up to 128 rows once an expert averages 48 pairs or more
     // (GLM's rule; the sums are the same either way).
-    let r128 = pairs >= 48 * experts;
+    let r128 = select_r128_tile(pairs, experts, None);
     Ok((pairs, n_slots, r128))
 }
 
@@ -5146,21 +5141,14 @@ fn gemv_affine_q4_g64_sets_inner(
 /// `LILY_QWEN_I8_DENSE=0` disables it).
 #[cfg(target_os = "linux")]
 pub fn i8_dense_enabled(ctx: &MetalContext) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ctx.matrix16_int8()
-        && *ENABLED.get_or_init(|| {
-            std::env::var_os("LILY_INT8_PREFILL").is_none_or(|v| v != "0")
-                && std::env::var_os("LILY_QWEN_I8_PREFILL").is_none_or(|v| v != "0")
-                && std::env::var_os("LILY_QWEN_I8_DENSE").is_none_or(|v| v != "0")
-        })
+    ctx.matrix16_int8() && qwen_i8_dense_enabled()
 }
 
 /// Whether opt-in M5 16x16x16 `SINT8 x SINT8 -> SINT32` Q4_K dense prefill
 /// GEMM is enabled (`LILY_INT8_PREFILL=1`).
 #[cfg(target_os = "linux")]
 pub fn i8_q4k_dense_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix16_int8()
-        && std::env::var_os("LILY_INT8_PREFILL").as_deref() == Some("1".as_ref())
+    ctx.matrix16_int8() && env_flag_strict_on("LILY_INT8_PREFILL")
 }
 
 /// Whether M5 16x16x16 `SINT8 x SINT8 -> SINT32` grouped Q8_0/Q4_K MoE prefill
@@ -5169,7 +5157,7 @@ pub fn i8_q4k_dense_enabled(ctx: &MetalContext) -> bool {
 /// with bit-identical greedy digest and 17/17 probe token match.
 #[cfg(target_os = "linux")]
 pub fn i8_moe_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").is_none_or(|v| v != "0")
+    int8_moe_gguf_enabled(GpuCaps::from_ctx(ctx))
 }
 
 /// Minimum scratch byte length needed by [`gemm_q4_k_i8_sets`] for `[m, k]`
