@@ -3084,6 +3084,17 @@ fn glimmer_gqa16_max_r() -> usize {
     })
 }
 
+/// Bytes per prefill row for pre-packed FP16 `Q` (`2 KV heads * 256 uvec4 = 8 KB/row`).
+const GLIMMER_PREFILL_Q_PACK_BYTES: usize = 2 * 256 * 16;
+
+fn glimmer_prefill_attn_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("LILY_GLIMMER_PREFILL_R").ok().as_deref() {
+        Some("0") | Some("1") => 1,
+        _ => 4,
+    })
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glimmer_attention(
@@ -3107,6 +3118,42 @@ pub(crate) fn glimmer_attention(
         "Glimmer cache too small"
     );
     if mu {
+        let prefill_r = glimmer_prefill_attn_r();
+        if window == 0
+            && out.dtype() == DType::F32
+            && ctx.matrix_units()
+            && ctx.max_workgroup_invocations() >= 256
+            && prefill_r >= 4
+            && rows >= 4
+            && partial.byte_len() >= rows * GLIMMER_PREFILL_Q_PACK_BYTES
+        {
+            let p_pack =
+                ctx.pipeline("glimmer_attn_mu_pack_q", "", MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &p_pack,
+                &[q.binding(), partial.binding()],
+                &[&u32_bytes(rows)],
+                Grid::Threadgroups { groups: (rows, 2, 1), threadgroup: (128, 1, 1) },
+            )?;
+            pass.level_barrier(&[partial])?;
+            let p_attn =
+                ctx.pipeline("glimmer_attn_mu_r4", "", MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &p_attn,
+                &[
+                    partial.binding(),
+                    k.binding(),
+                    v.binding(),
+                    out.binding(),
+                    gate.binding(),
+                ],
+                &[&u32_bytes(pos), &u32_bytes(rows)],
+                Grid::Threadgroups {
+                    groups: (rows.div_ceil(4), 2, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            );
+        }
         attention_mu_inner::<false>(
             ctx,
             pass,

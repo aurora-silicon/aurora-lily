@@ -1096,6 +1096,166 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
 }
 
 #[test]
+fn glimmer_prefill_attn_mu_matches_cpu() -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
+        return Ok(());
+    }
+    let mut rng = StdRng::seed_from_u64(0x611a_0051);
+    for &(pos, rows) in &[(0usize, 17usize), (0, 32), (17, 37), (64, 128), (513, 67)] {
+        let slots = pos + rows;
+        let q_data: Vec<f32> =
+            (0..rows * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> =
+            (0..rows * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let k_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+        let v_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+
+        let q = Tensor::from_f32(&ctx, &q_data, &[rows * Q])?;
+        let gate = Tensor::from_f32(&ctx, &g_data, &[rows * Q])?;
+        let k = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&k_f16), &[slots, KV], DType::F16)?;
+        let v = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&v_f16), &[slots, KV], DType::F16)?;
+        let out = Tensor::zeros(&ctx, &[rows * Q], DType::F32)?;
+        let partial = Tensor::zeros(&ctx, &[rows * 2 * 256 * 4], DType::F32)?;
+
+        let p = ctx.begin()?;
+        inkling2::glimmer_attention(
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, rows, pos, 0, true,
+        )?;
+        p.commit_wait()?;
+        let got = out.to_f32()?;
+
+        // Check first, middle, and last rows against CPU F64 reference.
+        let check_rows = [0usize, rows / 2, rows - 1];
+        let scale = 1.0f64 / 128.0f64.sqrt();
+        for &r in &check_rows {
+            let n_keys = pos + r + 1;
+            for h in 0..32 {
+                let kv = h / 16;
+                let q_off = (r * 32 + h) * 128;
+                let mut scores = vec![0.0f64; n_keys];
+                let mut mx = f64::NEG_INFINITY;
+                for ki in 0..n_keys {
+                    let k_off = ki * KV + kv * 128;
+                    let mut dot = 0.0f64;
+                    for d in 0..128 {
+                        dot += f64::from(q_data[q_off + d])
+                            * f64::from(k_f16[k_off + d].to_f32());
+                    }
+                    let s = dot * scale;
+                    scores[ki] = s;
+                    mx = mx.max(s);
+                }
+                let mut sum = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                for d in 0..128 {
+                    let mut acc = 0.0f64;
+                    for ki in 0..n_keys {
+                        let v_off = ki * KV + kv * 128;
+                        acc += scores[ki] * f64::from(v_f16[v_off + d].to_f32());
+                    }
+                    let gv = f64::from(g_data[q_off + d]);
+                    let sig = 1.0 / (1.0 + (-gv).exp());
+                    let expected = (acc / sum) * sig;
+                    let actual = f64::from(got[q_off + d]);
+                    let err = (actual - expected).abs();
+                    assert!(
+                        err < 2e-3,
+                        "prefill attn mismatch pos={pos} rows={rows} r={r} h={h} d={d}: \
+                         got={actual} expected={expected} err={err}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "16k-1M Glimmer global prefill attention benchmark (rows=512)"]
+fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    const GLOBAL_LAYERS: usize = 13;
+    const ROWS: usize = 512;
+    const CONTEXTS: &[usize] = &[16_384, 102_400, 262_144, 524_288, 1_048_576];
+    let max_slots = *CONTEXTS.last().unwrap() + ROWS;
+
+    let seed_toks = 1024usize;
+    let mut k_chunk = vec![f16::ZERO; seed_toks * KV];
+    let mut v_chunk = vec![f16::ZERO; seed_toks * KV];
+    for i in 0..seed_toks * KV {
+        k_chunk[i] = f16::from_f32((((i * 37) % 97) as f32 - 48.0) * 0.02);
+        v_chunk[i] = f16::from_f32((((i * 53) % 89) as f32 - 44.0) * 0.02);
+    }
+    let k_bytes: &[u8] = bytemuck::cast_slice(&k_chunk);
+    let v_bytes: &[u8] = bytemuck::cast_slice(&v_chunk);
+
+    let mut ks = Vec::with_capacity(GLOBAL_LAYERS);
+    let mut vs = Vec::with_capacity(GLOBAL_LAYERS);
+    for _ in 0..GLOBAL_LAYERS {
+        let k = Tensor::zeros(&ctx, &[max_slots, KV], DType::F16)?;
+        let v = Tensor::zeros(&ctx, &[max_slots, KV], DType::F16)?;
+        for off in (0..max_slots).step_by(seed_toks) {
+            let n = (max_slots - off).min(seed_toks);
+            let bytes = n * KV * 2;
+            k.view(off * KV, &[n * KV])?.write_bytes(&k_bytes[..bytes])?;
+            v.view(off * KV, &[n * KV])?.write_bytes(&v_bytes[..bytes])?;
+        }
+        ks.push(k);
+        vs.push(v);
+    }
+
+    let q_data: Vec<f32> = (0..ROWS * Q)
+        .map(|i| (((i * 19) % 61) as f32 - 30.0) * 0.03)
+        .collect();
+    let g_data: Vec<f32> = (0..ROWS * Q)
+        .map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.05)
+        .collect();
+    let q = Tensor::from_f32(&ctx, &q_data, &[ROWS * Q])?;
+    let gate = Tensor::from_f32(&ctx, &g_data, &[ROWS * Q])?;
+    let out = Tensor::zeros(&ctx, &[ROWS * Q], DType::F32)?;
+    let partial = Tensor::zeros(&ctx, &[ROWS * 2 * 256 * 4], DType::F32)?;
+
+    let mode = std::env::var("LILY_GLIMMER_PREFILL_R").unwrap_or_else(|_| "4".to_string());
+    eprintln!("=== Glimmer 13-layer global PREFILL attention benchmark (R={mode}, rows={ROWS}) ===");
+    for &pos in CONTEXTS {
+        let run_once = || -> Result<()> {
+            for l in 0..GLOBAL_LAYERS {
+                let p = ctx.begin()?;
+                inkling2::glimmer_attention(
+                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, ROWS, pos, 0,
+                    true,
+                )?;
+                p.commit_wait()?;
+            }
+            Ok(())
+        };
+        run_once()?;
+        let iters = if pos >= 262_144 { 2 } else { 3 };
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            run_once()?;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let flops = (GLOBAL_LAYERS as f64) * 32.0 * (ROWS as f64) * ((pos + ROWS / 2) as f64) * 128.0 * 4.0;
+        let tflops = flops / (ms * 1e9);
+        eprintln!(
+            "R={mode:<2} ctx={pos:>7} rows={ROWS} : {ms:8.2} ms (13 layers) | {tflops:5.1} TFLOP/s"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires LILY_GLIMMER_GGUF and LILY_DFLASH2"]
 fn glimmer_dflash2_batched_assistant_matches_serial() -> Result<()> {
     use super::cache::State;

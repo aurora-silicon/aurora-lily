@@ -1,0 +1,428 @@
+#version 460
+// Multi-row shared-KV FP16 NAX FlashAttention for Muse Glimmer 1.5 global prefill
+// (32 Q heads, 2 KV heads -> G = 16 Q heads per KV head, head_dim = 128, window = 0).
+//
+// `glimmer_attn_mu` packs BQ = 16 query-head rows per workgroup, which for G = 16
+// is only 1 query token per workgroup (512 redundant full-KV DRAM passes per
+// 512-token prefill chunk at 100k-1M context).
+//
+// These kernels pre-pack FP16 Q once per layer (`glimmer_attn_mu_pack_q`, 8 KB/row,
+// 4 MB for 512 rows -> L2/SLC-resident) and process R = 4 query tokens per
+// 256-thread workgroup (8 subgroups, NB = 1 -> 16 D-dims/subgroup, `acc[4] = 32 GPRs`),
+// loading each 32-key block of K once into padded shared memory and V once into
+// registers across all 4 query rows (4x lower KV DRAM traffic, exact same FP16
+// Q/K/P/V + F32 softmax/acc precision as `glimmer_attn_mu`).
+//
+// The K loop splits into:
+//   1. Branchless full-block loop [0, k_full_end) where every key is causally valid
+//      for every row in the tile (99.9% of iterations at 100k-1M).
+//   2. Causal tail loop [k_full_end, k_end_max) (at most 1-2 iterations).
+#include "common.glsl"
+
+#define AD 128u
+#define BQ 16u
+#define BK 32u
+
+// ===========================================================================
+// 1. Pre-pack scaled FP16 Q into L2/SLC-resident MAT_K64 layout
+// ===========================================================================
+// Buffers: 0 q [m, 32, 128] f32, 1 q_pack [m, 2, 256] uvec4.
+// Params:  2 total_rows.
+// Grid:    (total_rows, 2, 1), threadgroup: (128, 1, 1).
+#if defined(KERNEL_glimmer_attn_mu_pack_q)
+void main() {
+    const uint gr = gl_WorkGroupID.x;
+    const uint kv = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint total_rows = arg_u32(2);
+    if (gr >= total_rows) return;
+
+    const float inv_sqrt_d = inversesqrt(128.0);
+    const uint q_base = (gr * 2u + kv) * 256u;
+    U32x4 qp = U32x4(arg(1));
+
+    for (uint idx = tid; idx < 256u; idx += 128u) {
+        const uint s = idx >> 5u;
+        const uint l = idx & 31u;
+        const uint g = s >> 2u;
+        const uint t = s & 3u;
+        const uint r0 = (l & 6u) | ((l >> 1u) & 8u);
+        const uint half_ = l & 1u;
+        const uint odd = (l >> 3u) & 1u;
+        const uint d0 = 64u * g + 32u * half_ + 2u * t + odd;
+        uint wh[4];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint head = kv * 16u + r0 + h;
+            const uint64_t Q = arg(0) + 4ul * ((uint64_t(gr) * 32ul + uint64_t(head)) * uint64_t(AD));
+            F32RO q = F32RO(Q);
+            const vec4 vf = vec4(q.v[d0], q.v[d0 + 8u], q.v[d0 + 16u], q.v[d0 + 24u]) * inv_sqrt_d;
+            wh[2u * h] = packHalf2x16(vf.xy);
+            wh[2u * h + 1u] = packHalf2x16(vf.zw);
+        }
+        qp.v[q_base + idx] = uvec4(wh[0], wh[1], wh[2], wh[3]);
+    }
+}
+#else
+
+#include "matmul.glsl"
+
+// ===========================================================================
+// 2. 4-row shared-KV FP16 NAX Global Prefill Attention (R = 4; BK = 32)
+// ===========================================================================
+// Buffers: 0 q_pack [m, 2, 256] uvec4, 1 k_cache [slots, 2, 128] f16,
+//          2 v_cache [slots, 2, 128] f16, 3 out [m, 32, 128] f32,
+//          4 gate [m, 32, 128] f32.
+// Params:  5 pos0, 6 total_rows.
+// Grid:    (ceil(total_rows / 4), 2, 1), threadgroup: (256, 1, 1).
+#if defined(KERNEL_glimmer_attn_mu_r4)
+#define G16P_R 4u
+#define G16P_PASSES 1u
+#endif
+
+#ifdef G16P_R
+#define K_STRIDE 17u
+#define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatCf coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define H_LO(w) uint16BitsToHalf(uint16_t(w))
+#define H_HI(w) uint16BitsToHalf(uint16_t((w) >> 16))
+
+// Padded K[32, 128] F16 shared tile: 32 * 17 * 16 B = 8,704 B (zero bank conflicts).
+shared uvec4 k_smem[BK * K_STRIDE];
+// Scores for 4 rows in parallel: 4 * [16, 32] vec4 = 8,192 B.
+shared vec4 s_tile[4u][128u];
+// Packed FP16 P tiles as pure uint32 (zero F32 subnormal FTZ): 1 KB/row (4 / 8 KB).
+shared uvec4 p_tile[G16P_R][64u];
+shared float row_max[G16P_R][BQ];
+shared float row_sum[G16P_R][BQ];
+shared float row_alpha[G16P_R][BQ];
+
+void main() {
+    // Launch longest causal tiles first to avoid tail-wave imbalance on early chunks.
+    const uint tile_r = gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x;
+    const uint kv = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint pos0 = arg_u32(5);
+    const uint total_rows = arg_u32(6);
+
+    const uint row_base = tile_r * G16P_R;
+    if (row_base >= total_rows) return;
+    const uint tile_rows = min(G16P_R, total_rows - row_base);
+    const uint k_end_max = pos0 + row_base + tile_rows;
+    const uint k_full_end = (pos0 + row_base + 1u) & ~(BK - 1u);
+
+    if (tid < G16P_R * BQ) {
+        const uint rr = tid >> 4u;
+        const uint hh = tid & 15u;
+        row_max[rr][hh] = -1.0 / 0.0;
+        row_sum[rr][hh] = 0.0;
+        row_alpha[rr][hh] = 0.0;
+    }
+    barrier();
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+    const uint dcol = 16u * sg + lane_col;
+    const uint p_read_base = lane_row * 2u + a_half;
+
+    // Stage 1A K-load: 256 threads = 16 keys x 16 uvec4 (2 loads/thread for BK=32).
+    const uint kl_base = tid >> 4u;
+    const uint d_u4 = tid & 15u;
+
+    // Stage 1B: 8 subgroups = 4 rows x 2 K-halves (keys 0..15, 16..31).
+    const uint sg_row = sg >> 1u;
+    const uint k_half = sg & 1u;
+
+    // Stage 2: 256 threads = 4 rows x 64 threads/row (4 lanes/Q-head, 8 keys/lane).
+    const uint pr = tid >> 6u;
+    const uint lt = tid & 63u;
+    const uint srow = lt >> 2u;
+    const uint sblk = lt & 3u;
+    const uint pb = sblk >> 1u;
+    const uint ph = sblk & 1u;
+    const uint p_write_slot = (16u * pb + srow) * 2u + ph;
+
+    RO_U32x4 qpack = RO_U32x4(arg(0));
+    RO_U32x4 kc = RO_U32x4(arg(1) + 256ul * uint64_t(kv));
+    U32x2RO vc = U32x2RO(arg(2) + 256ul * uint64_t(kv));
+
+    MatCf acc[G16P_R];
+    [[unroll]] for (uint r = 0u; r < G16P_R; r++) {
+        acc[r] = MatCf(0.0);
+    }
+
+    // =========================================================================
+    // Fast path: full unmasked 32-key blocks [0, k_full_end) (zero causal branches)
+    // =========================================================================
+    [[dont_unroll]] for (uint k0 = 0u; k0 < k_full_end; k0 += BK) {
+        // Stage 1A: load K[32, 128] ONCE into padded shared memory.
+        k_smem[kl_base * K_STRIDE + d_u4] = kc.v[(k0 + kl_base) * 32u + d_u4];
+        k_smem[(kl_base + 16u) * K_STRIDE + d_u4] = kc.v[(k0 + kl_base + 16u) * 32u + d_u4];
+        barrier();
+
+        // Stage 1B + Stage 2: process 4 rows at a time in parallel.
+        [[unroll]] for (uint p = 0u; p < G16P_PASSES; p++) {
+            const uint r_sg = 4u * p + sg_row;
+            const uint gr = min(row_base + r_sg, total_rows - 1u);
+            const uint q_base = (gr * 2u + kv) * 256u;
+            MatCf s = MatCf(0.0);
+            [[unroll]] for (uint g = 0u; g < 2u; g++) {
+                const uint at = 8u * g + (lane_row >> 1u);
+                uvec4 kw[4];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    kw[j] = k_smem[(16u * k_half + lane_col + j) * K_STRIDE + at];
+                }
+                [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                    MatBh b;
+                    b[0] = H_LO(kw[0][t]); b[1] = H_LO(kw[1][t]); b[2] = H_LO(kw[2][t]); b[3] = H_LO(kw[3][t]);
+                    b[4] = H_HI(kw[0][t]); b[5] = H_HI(kw[1][t]); b[6] = H_HI(kw[2][t]); b[7] = H_HI(kw[3][t]);
+                    const uint q_idx = 32u * (4u * g + t) + lane;
+                    const uvec4 qh = qpack.v[q_base + q_idx];
+                    MatAh ah;
+                    ah[0] = H_LO(qh[0]); ah[1] = H_HI(qh[0]); ah[2] = H_LO(qh[1]); ah[3] = H_HI(qh[1]);
+                    ah[4] = H_LO(qh[2]); ah[5] = H_HI(qh[2]); ah[6] = H_LO(qh[3]); ah[7] = H_HI(qh[3]);
+                    s = coopMatMulAdd(ah, b, s);
+                }
+            }
+            coopMatStore(s, s_tile[sg_row], 4u * k_half, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+
+            const uint r_sm = 4u * p + pr;
+            const uint s_base = srow * 8u + 2u * sblk;
+            const vec4 sv0 = s_tile[pr][s_base + 0u];
+            const vec4 sv1 = s_tile[pr][s_base + 1u];
+
+            const float prev = row_max[r_sm][srow];
+            const vec4 m4 = max(sv0, sv1);
+            float mx = max(prev, max(max(m4.x, m4.y), max(m4.z, m4.w)));
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(mx, subgroupShuffleXor(mx, 2u));
+
+            const vec4 p0 = exp(sv0 - vec4(mx));
+            const vec4 p1 = exp(sv1 - vec4(mx));
+            const vec4 ps4 = p0 + p1;
+            float psum = (ps4.x + ps4.y) + (ps4.z + ps4.w);
+
+            p_tile[r_sm][p_write_slot] = uvec4(
+                packHalf2x16(vec2(p0.x, p0.z)),
+                packHalf2x16(vec2(p1.x, p1.z)),
+                packHalf2x16(vec2(p0.y, p0.w)),
+                packHalf2x16(vec2(p1.y, p1.w))
+            );
+
+            psum += subgroupShuffleXor(psum, 1u);
+            psum += subgroupShuffleXor(psum, 2u);
+            if (sblk == 0u) {
+                const float alpha = (prev == -1.0 / 0.0) ? 0.0 : (mx == prev ? 1.0 : exp(prev - mx));
+                row_sum[r_sm][srow] = row_sum[r_sm][srow] * alpha + psum;
+                row_max[r_sm][srow] = mx;
+                row_alpha[r_sm][srow] = alpha;
+            }
+            barrier();
+        }
+
+        // Stage 3: rescale accumulators, then load V[32, 128] ONCE across all R rows.
+        [[unroll]] for (uint r = 0u; r < G16P_R; r++) {
+            const float alpha0 = row_alpha[r][lane_row];
+            const float alpha1 = row_alpha[r][lane_row + 1u];
+            [[unroll]] for (uint e = 0u; e < 4u; e++) acc[r][e] *= alpha0;
+            [[unroll]] for (uint e = 4u; e < 8u; e++) acc[r][e] *= alpha1;
+        }
+
+        [[unroll]] for (uint b = 0u; b < 2u; b++) {
+            const uint key0 = 16u * b;
+            const uint va0 = ((k0 + key0 + lane_row) * 256u + dcol) >> 2u;
+            const uint va1 = ((k0 + key0 + lane_row + 1u) * 256u + dcol) >> 2u;
+            const uvec2 v0 = vc.v[va0];
+            const uvec2 v1 = vc.v[va1];
+            MatBh vb;
+            vb[0] = H_LO(v0.x); vb[1] = H_HI(v0.x); vb[2] = H_LO(v0.y); vb[3] = H_HI(v0.y);
+            vb[4] = H_LO(v1.x); vb[5] = H_HI(v1.x); vb[6] = H_LO(v1.y); vb[7] = H_HI(v1.y);
+
+            const uint sl0 = 32u * b + p_read_base;
+            const uint sl1 = sl0 + 2u;
+            [[unroll]] for (uint r = 0u; r < G16P_R; r++) {
+                const uvec4 h0 = p_tile[r][sl0];
+                const uvec4 h1 = p_tile[r][sl1];
+                const uvec2 hu0 = a_odd != 0u ? h0.zw : h0.xy;
+                const uvec2 hu1 = a_odd != 0u ? h1.zw : h1.xy;
+                MatAh pa;
+                pa[0] = H_LO(hu0.x); pa[1] = H_HI(hu0.x); pa[2] = H_LO(hu0.y); pa[3] = H_HI(hu0.y);
+                pa[4] = H_LO(hu1.x); pa[5] = H_HI(hu1.x); pa[6] = H_LO(hu1.y); pa[7] = H_HI(hu1.y);
+                acc[r] = coopMatMulAdd(pa, vb, acc[r]);
+            }
+        }
+        barrier();
+    }
+
+    // =========================================================================
+    // Causal tail path: [k_full_end, k_end_max) (1-2 iterations max)
+    // =========================================================================
+    [[dont_unroll]] for (uint k0 = k_full_end; k0 < k_end_max; k0 += BK) {
+        const uint k_rem = k_end_max - 1u - k0;
+        k_smem[kl_base * K_STRIDE + d_u4] = kc.v[(k0 + min(kl_base, k_rem)) * 32u + d_u4];
+        k_smem[(kl_base + 16u) * K_STRIDE + d_u4] = kc.v[(k0 + min(kl_base + 16u, k_rem)) * 32u + d_u4];
+        barrier();
+
+        [[unroll]] for (uint p = 0u; p < G16P_PASSES; p++) {
+            const uint r_sg = 4u * p + sg_row;
+            if (r_sg < tile_rows && k0 + 16u * k_half < k_end_max) {
+                const uint gr = row_base + r_sg;
+                const uint q_base = (gr * 2u + kv) * 256u;
+                MatCf s = MatCf(0.0);
+                [[unroll]] for (uint g = 0u; g < 2u; g++) {
+                    const uint at = 8u * g + (lane_row >> 1u);
+                    uvec4 kw[4];
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        kw[j] = k_smem[(16u * k_half + lane_col + j) * K_STRIDE + at];
+                    }
+                    [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                        MatBh b;
+                        b[0] = H_LO(kw[0][t]); b[1] = H_LO(kw[1][t]); b[2] = H_LO(kw[2][t]); b[3] = H_LO(kw[3][t]);
+                        b[4] = H_HI(kw[0][t]); b[5] = H_HI(kw[1][t]); b[6] = H_HI(kw[2][t]); b[7] = H_HI(kw[3][t]);
+                        const uint q_idx = 32u * (4u * g + t) + lane;
+                        const uvec4 qh = qpack.v[q_base + q_idx];
+                        MatAh ah;
+                        ah[0] = H_LO(qh[0]); ah[1] = H_HI(qh[0]); ah[2] = H_LO(qh[1]); ah[3] = H_HI(qh[1]);
+                        ah[4] = H_LO(qh[2]); ah[5] = H_HI(qh[2]); ah[6] = H_LO(qh[3]); ah[7] = H_HI(qh[3]);
+                        s = coopMatMulAdd(ah, b, s);
+                    }
+                }
+                coopMatStore(s, s_tile[sg_row], 4u * k_half, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            barrier();
+
+            const uint r_sm = 4u * p + pr;
+            const uint r_pos = pos0 + row_base + r_sm;
+            if (r_sm < tile_rows && k0 <= r_pos) {
+                const uint r_end = min(r_pos + 1u, k_end_max);
+                const uint s_base = srow * 8u + 2u * sblk;
+                const vec4 sv0 = s_tile[pr][s_base + 0u];
+                const vec4 sv1 = s_tile[pr][s_base + 1u];
+
+                const float prev = row_max[r_sm][srow];
+                float mx = prev;
+                const uint kfirst = k0 + 8u * sblk;
+                vec4 e0 = vec4(-1.0 / 0.0);
+                vec4 e1 = vec4(-1.0 / 0.0);
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    if (kfirst + c < r_end) {
+                        e0[c] = sv0[c];
+                        mx = max(mx, sv0[c]);
+                    }
+                }
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    if (kfirst + 4u + c < r_end) {
+                        e1[c] = sv1[c];
+                        mx = max(mx, sv1[c]);
+                    }
+                }
+                mx = max(mx, subgroupShuffleXor(mx, 1u));
+                mx = max(mx, subgroupShuffleXor(mx, 2u));
+
+                const vec4 p0 = vec4(
+                    e0.x != -1.0 / 0.0 ? exp(e0.x - mx) : 0.0,
+                    e0.y != -1.0 / 0.0 ? exp(e0.y - mx) : 0.0,
+                    e0.z != -1.0 / 0.0 ? exp(e0.z - mx) : 0.0,
+                    e0.w != -1.0 / 0.0 ? exp(e0.w - mx) : 0.0
+                );
+                const vec4 p1 = vec4(
+                    e1.x != -1.0 / 0.0 ? exp(e1.x - mx) : 0.0,
+                    e1.y != -1.0 / 0.0 ? exp(e1.y - mx) : 0.0,
+                    e1.z != -1.0 / 0.0 ? exp(e1.z - mx) : 0.0,
+                    e1.w != -1.0 / 0.0 ? exp(e1.w - mx) : 0.0
+                );
+                const vec4 ps4 = p0 + p1;
+                float psum = (ps4.x + ps4.y) + (ps4.z + ps4.w);
+
+                p_tile[r_sm][p_write_slot] = uvec4(
+                    packHalf2x16(vec2(p0.x, p0.z)),
+                    packHalf2x16(vec2(p1.x, p1.z)),
+                    packHalf2x16(vec2(p0.y, p0.w)),
+                    packHalf2x16(vec2(p1.y, p1.w))
+                );
+
+                psum += subgroupShuffleXor(psum, 1u);
+                psum += subgroupShuffleXor(psum, 2u);
+                if (sblk == 0u) {
+                    const float alpha = (prev == -1.0 / 0.0 || mx == -1.0 / 0.0)
+                        ? 0.0
+                        : (mx == prev ? 1.0 : exp(prev - mx));
+                    row_sum[r_sm][srow] = row_sum[r_sm][srow] * alpha + psum;
+                    row_max[r_sm][srow] = mx;
+                    row_alpha[r_sm][srow] = alpha;
+                }
+            }
+            barrier();
+        }
+
+        [[unroll]] for (uint r = 0u; r < G16P_R; r++) {
+            const uint r_pos = pos0 + row_base + r;
+            if (r < tile_rows && k0 <= r_pos) {
+                const float alpha0 = row_alpha[r][lane_row];
+                const float alpha1 = row_alpha[r][lane_row + 1u];
+                [[unroll]] for (uint e = 0u; e < 4u; e++) acc[r][e] *= alpha0;
+                [[unroll]] for (uint e = 4u; e < 8u; e++) acc[r][e] *= alpha1;
+            }
+        }
+
+        [[unroll]] for (uint b = 0u; b < 2u; b++) {
+            const uint key0 = 16u * b;
+            if (k0 + key0 >= k_end_max) break;
+            const uint va0 = ((k0 + min(key0 + lane_row, k_rem)) * 256u + dcol) >> 2u;
+            const uint va1 = ((k0 + min(key0 + lane_row + 1u, k_rem)) * 256u + dcol) >> 2u;
+            const uvec2 v0 = vc.v[va0];
+            const uvec2 v1 = vc.v[va1];
+            MatBh vb;
+            vb[0] = H_LO(v0.x); vb[1] = H_HI(v0.x); vb[2] = H_LO(v0.y); vb[3] = H_HI(v0.y);
+            vb[4] = H_LO(v1.x); vb[5] = H_HI(v1.x); vb[6] = H_LO(v1.y); vb[7] = H_HI(v1.y);
+
+            const uint sl0 = 32u * b + p_read_base;
+            const uint sl1 = sl0 + 2u;
+            [[unroll]] for (uint r = 0u; r < G16P_R; r++) {
+                const uint r_pos = pos0 + row_base + r;
+                if (r < tile_rows && k0 + key0 <= r_pos) {
+                    const uvec4 h0 = p_tile[r][sl0];
+                    const uvec4 h1 = p_tile[r][sl1];
+                    const uvec2 hu0 = a_odd != 0u ? h0.zw : h0.xy;
+                    const uvec2 hu1 = a_odd != 0u ? h1.zw : h1.xy;
+                    MatAh pa;
+                    pa[0] = H_LO(hu0.x); pa[1] = H_HI(hu0.x); pa[2] = H_LO(hu0.y); pa[3] = H_HI(hu0.y);
+                    pa[4] = H_LO(hu1.x); pa[5] = H_HI(hu1.x); pa[6] = H_LO(hu1.y); pa[7] = H_HI(hu1.y);
+                    acc[r] = coopMatMulAdd(pa, vb, acc[r]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Epilogue: normalize + fused sigmoid(gate) + store F32x4.
+    [[unroll]] for (uint r = 0u; r < G16P_R; r++) {
+        if (r >= tile_rows) break;
+        const uint gr = row_base + r;
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint qh_idx = lane_row + h;
+            const uint head = kv * 16u + qh_idx;
+            const float inv = 1.0 / row_sum[r][qh_idx];
+            const uint64_t off = 4ul * ((uint64_t(gr) * 32ul + uint64_t(head)) * uint64_t(AD));
+            F32x4 O = F32x4(arg(3) + off);
+            F32x4 G = F32x4(arg(4) + off);
+            vec4 res = vec4(
+                acc[r][4u * h + 0u],
+                acc[r][4u * h + 1u],
+                acc[r][4u * h + 2u],
+                acc[r][4u * h + 3u]
+            ) * inv;
+            const vec4 gv = G.v[dcol >> 2u];
+            res = res / (vec4(1.0) + exp(-gv));
+            O.v[dcol >> 2u] = res;
+        }
+    }
+}
+#endif
+#endif
