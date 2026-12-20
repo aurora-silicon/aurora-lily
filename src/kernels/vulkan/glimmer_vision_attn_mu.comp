@@ -1,0 +1,317 @@
+#version 460
+// Matrix-unit (Ozaki FP32-accurate FP16 cooperative-matrix) bidirectional
+// FlashAttention for Muse Glimmer 1.5 vision encoder (head_dim = 96, arbitrary
+// per-row [start, end) sparse-window or global bounds, F32 online softmax and F32 I/O).
+//
+// Each F32 operand x is split into two FP16 terms:
+//   x_hi = float16_t(x)
+//   x_lo = float16_t((x - float(x_hi)) * 1024.0)
+// so x ~= x_hi + x_lo * 2^-10 (~21-bit mantissa), and each dot product uses
+// 3 FP16 cooperative-matrix multiplies: hi*hi + (hi*lo + lo*hi) * 2^-10.
+//
+// Tile geometry: BQ = 32 query rows, BK = 16 key/value rows, HD = 96 (6 x 16),
+// 4 subgroups (128 threads) per workgroup:
+//   - QK^T: [32, 16] split across 2 row-blocks x 2 depth-halves (3 depth blocks each)
+//   - Softmax: 4 lanes per query row (4 keys/lane), 2 subgroupShuffleXor steps
+//   - PV:   [32, 96] = 12 tiles across 4 subgroups (3 MatCf accumulators = 24 GPRs)
+// Shared memory: 12 KB Q + 6 KB K/V + 4 KB S + 2 KB P + 0.4 KB state = 24.4 KB (< 32 KB).
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+#ifdef KERNEL_glimmer_v_attn_mu
+#define V_BQ 32u
+#define V_BK 16u
+#define V_HD 96u
+#define V_NEG_INF (-3.402823466e+38)
+#define OZ_SCALE 1024.0
+#define OZ_INV (1.0 / 1024.0)
+
+float v_ozaki_lo1(float x, float hi) {
+    precise float lo = (x - hi) * OZ_SCALE;
+    return lo;
+}
+
+vec4 v_ozaki_lo4(vec4 x, vec4 hi) {
+    precise vec4 lo = (x - hi) * OZ_SCALE;
+    return lo;
+}
+
+#define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatCf coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared float16_t q_hi[V_BQ * V_HD];
+shared float16_t q_lo[V_BQ * V_HD];
+shared float16_t kv_hi[V_BK * V_HD];
+shared float16_t kv_lo[V_BK * V_HD];
+shared float s_tile[2u * V_BQ * V_BK];
+shared float16_t p_hi[V_BQ * V_BK];
+shared float16_t p_lo[V_BQ * V_BK];
+shared float row_max[V_BQ];
+shared float row_sum[V_BQ];
+shared float row_alpha[V_BQ];
+shared uint wg_min[4];
+shared uint wg_max[4];
+
+void main() {
+    const uint64_t q_addr = arg(0);
+    const uint64_t k_addr = arg(1);
+    const uint64_t v_addr = arg(2);
+    const uint64_t bounds_addr = arg(3);
+    const uint64_t out_addr = arg(4);
+    const uint m = arg_u32(5);
+    const uint n_head = arg_u32(6);
+    const uint head_dim = arg_u32(7);
+    const float scale = arg_f32(8);
+
+    if (head_dim != V_HD || gl_WorkGroupSize.x != 128u) return;
+
+    const uint head = gl_WorkGroupID.x;
+    const uint q0 = gl_WorkGroupID.y * V_BQ;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = n_head * V_HD;
+
+    const uint my_r = sg >> 1u;
+    const uint my_d = sg & 1u;
+
+    // 4 lanes per query row for online softmax (all 4 lie inside one subgroup).
+    const uint sm_row = tid >> 2u;
+    const uint sm_lane = tid & 3u;
+    const uint sm_q_row = q0 + sm_row;
+    const bool sm_valid = sm_q_row < m;
+    const uint my_start = sm_valid ? U32(bounds_addr).v[2u * sm_q_row] : m;
+    const uint my_end = sm_valid ? U32(bounds_addr).v[2u * sm_q_row + 1u] : 0u;
+
+    const uint sg_lo = subgroupMin(my_start);
+    const uint sg_hi = subgroupMax(my_end);
+    if (lane == 0u) {
+        wg_min[sg] = sg_lo;
+        wg_max[sg] = sg_hi;
+    }
+    if (tid < V_BQ) {
+        row_max[tid] = V_NEG_INF;
+        row_sum[tid] = 0.0;
+    }
+
+    // Load Q[q0..q0+32, head*96..] once into Ozaki FP16 hi/lo shared memory (6 vec4s/thread).
+    [[unroll]] for (uint idx = tid; idx < V_BQ * 24u; idx += 128u) {
+        const uint r = idx / 24u;
+        const uint c4 = (idx - r * 24u) * 4u;
+        vec4 qv = vec4(0.0);
+        if (q0 + r < m) {
+            const uint64_t ptr = q_addr
+                + 4u * (uint64_t(q0 + r) * uint64_t(H) + uint64_t(head) * V_HD + uint64_t(c4));
+            qv = F32x4(ptr).v[0];
+        }
+        const uint h_xy = packHalf2x16(qv.xy);
+        const uint h_zw = packHalf2x16(qv.zw);
+        const vec4 vh = vec4(unpackHalf2x16(h_xy), unpackHalf2x16(h_zw));
+        const f16vec4 h4 = f16vec4(vh);
+        const f16vec4 l4 = f16vec4(v_ozaki_lo4(qv, vh));
+        const uint dst = r * V_HD + c4;
+        q_hi[dst + 0u] = h4.x; q_hi[dst + 1u] = h4.y; q_hi[dst + 2u] = h4.z; q_hi[dst + 3u] = h4.w;
+        q_lo[dst + 0u] = l4.x; q_lo[dst + 1u] = l4.y; q_lo[dst + 2u] = l4.z; q_lo[dst + 3u] = l4.w;
+    }
+    barrier();
+
+    uint tile_lo = min(min(wg_min[0], wg_min[1]), min(wg_min[2], wg_min[3]));
+    uint tile_hi = max(max(wg_max[0], wg_max[1]), max(wg_max[2], wg_max[3]));
+    tile_hi = min(tile_hi, m);
+
+    // Output accumulators (24 GPRs):
+    //   acc0: (r = 0, c = sg)
+    //   acc1: (r = 1, c = sg)
+    //   acc2: (r = sg >> 1, c = 4 + (sg & 1))
+    MatCf acc0 = MatCf(0.0);
+    MatCf acc1 = MatCf(0.0);
+    MatCf acc2 = MatCf(0.0);
+
+    const uint r0 = my_r * 16u;
+    const uint d_start = my_d * 3u;
+    const uint q_base = r0 * V_HD;
+    const uint s_half_off = my_d * (V_BQ * V_BK);
+    const uint sm_j0 = sm_lane * 4u;
+    const uint tail_r0 = my_r * 16u;
+    const uint tail_c0 = (4u + my_d) * 16u;
+
+    for (uint k0 = tile_lo; k0 < tile_hi; k0 += V_BK) {
+        // 1. Load K[k0..k0+16, head*96..] into Ozaki hi/lo kv_smem (3 vec4s/thread).
+        [[unroll]] for (uint idx = tid; idx < V_BK * 24u; idx += 128u) {
+            const uint r = idx / 24u;
+            const uint c4 = (idx - r * 24u) * 4u;
+            vec4 kv = vec4(0.0);
+            if (k0 + r < tile_hi) {
+                const uint64_t ptr = k_addr
+                    + 4u * (uint64_t(k0 + r) * uint64_t(H) + uint64_t(head) * V_HD + uint64_t(c4));
+                kv = F32x4(ptr).v[0];
+            }
+            const uint h_xy = packHalf2x16(kv.xy);
+            const uint h_zw = packHalf2x16(kv.zw);
+            const vec4 vh = vec4(unpackHalf2x16(h_xy), unpackHalf2x16(h_zw));
+            const f16vec4 h4 = f16vec4(vh);
+            const f16vec4 l4 = f16vec4(v_ozaki_lo4(kv, vh));
+            const uint dst = r * V_HD + c4;
+            kv_hi[dst + 0u] = h4.x; kv_hi[dst + 1u] = h4.y; kv_hi[dst + 2u] = h4.z; kv_hi[dst + 3u] = h4.w;
+            kv_lo[dst + 0u] = l4.x; kv_lo[dst + 1u] = l4.y; kv_lo[dst + 2u] = l4.z; kv_lo[dst + 3u] = l4.w;
+        }
+        barrier();
+
+        // 2. S = Q * K^T (Ozaki 3-term FP32, split across 2 row-blocks x 2 depth-halves).
+        MatCf s_hi = MatCf(0.0);
+        MatCf s_lo = MatCf(0.0);
+        [[unroll]] for (uint d = 0u; d < 3u; ++d) {
+            const uint d_off = (d_start + d) * 16u;
+            MatAh qh, ql;
+            MatBh kh, kl;
+            coopMatLoad(qh, q_hi, q_base + d_off, V_HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ql, q_lo, q_base + d_off, V_HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(kh, kv_hi, d_off, V_HD, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(kl, kv_lo, d_off, V_HD, gl_CooperativeMatrixLayoutColumnMajor);
+            s_hi = coopMatMulAdd(qh, kh, s_hi);
+            s_lo = coopMatMulAdd(qh, kl, s_lo);
+            s_lo = coopMatMulAdd(ql, kh, s_lo);
+        }
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            s_tile[s_half_off + (r0 + mat_row(e)) * V_BK + mat_col(e)] = s_hi[e] + s_lo[e] * OZ_INV;
+        }
+        barrier();
+
+        // 3. F32 online softmax (s_tile -> p_hi/p_lo) overlapped with loading V into kv_hi/kv_lo.
+        const float prev_max = row_max[sm_row];
+        float local_m = prev_max;
+        float sv_arr[4];
+        bool vis_arr[4];
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const uint j = sm_j0 + c;
+            const uint k_pos = k0 + j;
+            const bool vis = sm_valid && (k_pos >= my_start) && (k_pos < my_end);
+            vis_arr[c] = vis;
+            const uint s_idx = sm_row * V_BK + j;
+            const float sc = (s_tile[s_idx] + s_tile[V_BQ * V_BK + s_idx]) * scale;
+            sv_arr[c] = sc;
+            if (vis) local_m = max(local_m, sc);
+        }
+        local_m = max(local_m, subgroupShuffleXor(local_m, 1u));
+        local_m = max(local_m, subgroupShuffleXor(local_m, 2u));
+
+        const bool had_prev = prev_max > -1.0e30;
+        const float alpha = had_prev ? exp(prev_max - local_m) : 0.0;
+        float psum = 0.0;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const float p = vis_arr[c] ? exp(sv_arr[c] - local_m) : 0.0;
+            const uint ph_bits = packHalf2x16(vec2(p, 0.0));
+            const float ph_f = unpackHalf2x16(ph_bits).x;
+            const float16_t ph = float16_t(ph_f);
+            const float16_t pl = float16_t(v_ozaki_lo1(p, ph_f));
+            const uint p_idx = sm_row * V_BK + sm_j0 + c;
+            p_hi[p_idx] = ph;
+            p_lo[p_idx] = pl;
+            psum += p;
+        }
+        psum += subgroupShuffleXor(psum, 1u);
+        psum += subgroupShuffleXor(psum, 2u);
+        if (sm_lane == 0u) {
+            row_sum[sm_row] = row_sum[sm_row] * alpha + psum;
+            row_max[sm_row] = local_m;
+            row_alpha[sm_row] = had_prev ? alpha : 1.0;
+        }
+
+        // Load V[k0..k0+16, head*96..] into Ozaki hi/lo kv_smem before the softmax barrier.
+        [[unroll]] for (uint idx = tid; idx < V_BK * 24u; idx += 128u) {
+            const uint r = idx / 24u;
+            const uint c4 = (idx - r * 24u) * 4u;
+            vec4 vv = vec4(0.0);
+            if (k0 + r < tile_hi) {
+                const uint64_t ptr = v_addr
+                    + 4u * (uint64_t(k0 + r) * uint64_t(H) + uint64_t(head) * V_HD + uint64_t(c4));
+                vv = F32x4(ptr).v[0];
+            }
+            const uint h_xy = packHalf2x16(vv.xy);
+            const uint h_zw = packHalf2x16(vv.zw);
+            const vec4 vh = vec4(unpackHalf2x16(h_xy), unpackHalf2x16(h_zw));
+            const f16vec4 h4 = f16vec4(vh);
+            const f16vec4 l4 = f16vec4(v_ozaki_lo4(vv, vh));
+            const uint dst = r * V_HD + c4;
+            kv_hi[dst + 0u] = h4.x; kv_hi[dst + 1u] = h4.y; kv_hi[dst + 2u] = h4.z; kv_hi[dst + 3u] = h4.w;
+            kv_lo[dst + 0u] = l4.x; kv_lo[dst + 1u] = l4.y; kv_lo[dst + 2u] = l4.z; kv_lo[dst + 3u] = l4.w;
+        }
+        barrier();
+
+        // 4. Rescale accumulators and compute O += P * V (Ozaki 3-term FP32).
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            const uint mr = mat_row(e);
+            acc0[e] *= row_alpha[mr];
+            acc1[e] *= row_alpha[16u + mr];
+            acc2[e] *= row_alpha[tail_r0 + mr];
+        }
+
+        MatAh ph0, pl0, ph1, pl1;
+        coopMatLoad(ph0, p_hi, 0u, V_BK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(pl0, p_lo, 0u, V_BK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ph1, p_hi, 16u * V_BK, V_BK, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(pl1, p_lo, 16u * V_BK, V_BK, gl_CooperativeMatrixLayoutRowMajor);
+
+        // Columns 16*sg for both row-blocks 0 and 1.
+        {
+            MatBh vh, vl;
+            coopMatLoad(vh, kv_hi, sg * 16u, V_HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(vl, kv_lo, sg * 16u, V_HD, gl_CooperativeMatrixLayoutRowMajor);
+            acc0 = coopMatMulAdd(ph0, vh, acc0);
+            MatCf lo0 = coopMatMulAdd(ph0, vl, MatCf(0.0));
+            lo0 = coopMatMulAdd(pl0, vh, lo0);
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) acc0[e] += lo0[e] * OZ_INV;
+
+            acc1 = coopMatMulAdd(ph1, vh, acc1);
+            MatCf lo1 = coopMatMulAdd(ph1, vl, MatCf(0.0));
+            lo1 = coopMatMulAdd(pl1, vh, lo1);
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) acc1[e] += lo1[e] * OZ_INV;
+        }
+        // Tail columns 64..95: (r = my_r, c = 4 + my_d).
+        {
+            MatBh vh, vl;
+            coopMatLoad(vh, kv_hi, tail_c0, V_HD, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(vl, kv_lo, tail_c0, V_HD, gl_CooperativeMatrixLayoutRowMajor);
+            MatCf lo2;
+            if (my_r == 0u) {
+                acc2 = coopMatMulAdd(ph0, vh, acc2);
+                lo2 = coopMatMulAdd(ph0, vl, MatCf(0.0));
+                lo2 = coopMatMulAdd(pl0, vh, lo2);
+            } else {
+                acc2 = coopMatMulAdd(ph1, vh, acc2);
+                lo2 = coopMatMulAdd(ph1, vl, MatCf(0.0));
+                lo2 = coopMatMulAdd(pl1, vh, lo2);
+            }
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) acc2[e] += lo2[e] * OZ_INV;
+        }
+        barrier();
+    }
+
+    // 5. Normalize and store F32 output.
+    const uint c_main = sg * 16u;
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        const uint mr = mat_row(e);
+        const uint mc = mat_col(e);
+        if (q0 + mr < m) {
+            const float inv_l = (row_sum[mr] > 0.0) ? (1.0 / row_sum[mr]) : 0.0;
+            const uint64_t o_ptr = out_addr
+                + 4u * (uint64_t(q0 + mr) * uint64_t(H) + uint64_t(head) * V_HD);
+            F32(o_ptr).v[c_main + mc] = acc0[e] * inv_l;
+        }
+        if (q0 + 16u + mr < m) {
+            const float inv_l = (row_sum[16u + mr] > 0.0) ? (1.0 / row_sum[16u + mr]) : 0.0;
+            const uint64_t o_ptr = out_addr
+                + 4u * (uint64_t(q0 + 16u + mr) * uint64_t(H) + uint64_t(head) * V_HD);
+            F32(o_ptr).v[c_main + mc] = acc1[e] * inv_l;
+        }
+        if (q0 + tail_r0 + mr < m) {
+            const float inv_l = (row_sum[tail_r0 + mr] > 0.0) ? (1.0 / row_sum[tail_r0 + mr]) : 0.0;
+            const uint64_t o_ptr = out_addr
+                + 4u * (uint64_t(q0 + tail_r0 + mr) * uint64_t(H) + uint64_t(head) * V_HD);
+            F32(o_ptr).v[tail_c0 + mc] = acc2[e] * inv_l;
+        }
+    }
+}
+#endif

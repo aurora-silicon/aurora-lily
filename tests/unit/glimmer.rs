@@ -1563,3 +1563,157 @@ fn projection_i8_q8_0_matches_bf16_gemm() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn glimmer_vision_attn_mu_matches_scalar() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
+        return Ok(());
+    }
+    let m = 137usize;
+    let n_head = 4usize;
+    let head_dim = 96usize;
+    let h = n_head * head_dim;
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_f32 = || -> f32 {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((rng_state >> 40) as f32) / ((1u32 << 24) as f32);
+        (u - 0.5) * 2.0
+    };
+    let q_data: Vec<f32> = (0..m * h).map(|_| next_f32()).collect();
+    let k_data: Vec<f32> = (0..m * h).map(|_| next_f32()).collect();
+    let v_data: Vec<f32> = (0..m * h).map(|_| next_f32()).collect();
+
+    // Test both full global bounds and ragged multi-window sparse bounds where a single
+    // 64-row Q tile [64..128) straddles three disjoint windows.
+    let global_bounds: Vec<u32> = (0..m).flat_map(|_| [0u32, m as u32]).collect();
+    let windows = [(0usize, 19usize), (19, 83), (83, 100), (100, m)];
+    let mut sparse_bounds = Vec::with_capacity(2 * m);
+    for r in 0..m {
+        let &(lo, hi) = windows.iter().find(|&&(a, b)| r >= a && r < b).unwrap();
+        sparse_bounds.push(lo as u32);
+        sparse_bounds.push(hi as u32);
+    }
+
+    let q_t = Tensor::from_f32(&ctx, &q_data, &[m * h])?;
+    let k_t = Tensor::from_f32(&ctx, &k_data, &[m * h])?;
+    let v_t = Tensor::from_f32(&ctx, &v_data, &[m * h])?;
+    let out_ref = Tensor::uninit(&ctx, &[m * h], DType::F32)?;
+    let out_mu = Tensor::uninit(&ctx, &[m * h], DType::F32)?;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    let pipe_ref = ctx.pipeline("glimmer_v_attn", "", crate::metal::MslVersion::V3_1)?;
+    let pipe_mu = ctx.pipeline("glimmer_v_attn_mu", "", crate::metal::MslVersion::V4_0)?;
+
+    for (label, b_vec) in [("global", &global_bounds), ("sparse_ragged", &sparse_bounds)] {
+        let b_t = Tensor::uninit(&ctx, &[b_vec.len()], DType::U32)?;
+        b_t.write_bytes(bytemuck::cast_slice(b_vec))?;
+        let p = ctx.begin_concurrent()?;
+        p.dispatch_at(
+            &pipe_ref,
+            &[q_t.binding(), k_t.binding(), v_t.binding(), b_t.binding(), out_ref.binding()],
+            &[
+                &crate::kernels::u32_bytes(m),
+                &crate::kernels::u32_bytes(n_head),
+                &crate::kernels::u32_bytes(head_dim),
+                &crate::kernels::f32_bytes(scale),
+            ],
+            crate::metal::Grid::Threadgroups {
+                groups: (n_head, m.div_ceil(8), 1),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+        p.dispatch_at(
+            &pipe_mu,
+            &[q_t.binding(), k_t.binding(), v_t.binding(), b_t.binding(), out_mu.binding()],
+            &[
+                &crate::kernels::u32_bytes(m),
+                &crate::kernels::u32_bytes(n_head),
+                &crate::kernels::u32_bytes(head_dim),
+                &crate::kernels::f32_bytes(scale),
+            ],
+            crate::metal::Grid::Threadgroups {
+                groups: (n_head, m.div_ceil(32), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        p.commit_wait()?;
+
+        let r_vec = out_ref.to_f32()?;
+        let m_vec = out_mu.to_f32()?;
+        let mut max_abs = 0.0f32;
+        let mut dot = 0.0f64;
+        let mut nr = 0.0f64;
+        let mut nm = 0.0f64;
+        for (&a, &b) in r_vec.iter().zip(&m_vec) {
+            assert!(b.is_finite(), "{label}: non-finite output in glimmer_v_attn_mu");
+            max_abs = max_abs.max((a - b).abs());
+            dot += a as f64 * b as f64;
+            nr += a as f64 * a as f64;
+            nm += b as f64 * b as f64;
+        }
+        let cos = dot / (nr.sqrt() * nm.sqrt());
+        assert!(
+            max_abs < 2e-5 && cos > 0.9999999,
+            "{label}: max_abs={max_abs:.6e}, cos={cos:.8}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires LILY_GLIMMER_MMPROJ"]
+fn glimmer_vision_mmproj_bench() -> Result<()> {
+    let path = std::env::var("LILY_GLIMMER_MMPROJ")?;
+    let prof = std::env::var("LILY_KERNEL_PROFILE").is_ok_and(|v| v == "1");
+    let ctx = MetalContext::new_with_profile(prof)?;
+    let vision = super::vision::GlimmerVision::load(&ctx, path.as_ref(), H)?;
+    let grid_w = 64usize;
+    let grid_h = 64usize;
+    let n_patches = grid_w * grid_h;
+    let patch_dim = 3 * 14 * 14;
+    let patches: Vec<f32> =
+        (0..n_patches * patch_dim).map(|i| ((i % 97) as f32 - 48.0) * 0.02).collect();
+    let input = crate::embeddinggemma2::media::VisionInput {
+        patches,
+        pos_x: (0..n_patches).map(|i| (i % grid_w) as u32).collect(),
+        pos_y: (0..n_patches).map(|i| (i / grid_w) as u32).collect(),
+        grid_w,
+        grid_h,
+        n_patches,
+        soft_tokens: n_patches / 4,
+    };
+    let _warm = vision.encode(&ctx, &input)?;
+    let _ = crate::metal::profile::take();
+    let mut times = Vec::new();
+    let runs = if prof { 1 } else { 3 };
+    let mut out = Vec::new();
+    for _ in 0..runs {
+        let t0 = std::time::Instant::now();
+        out = vision.encode(&ctx, &input)?;
+        times.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    let norm: f64 = out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    eprintln!(
+        "GlimmerVision 896x896 (4096 patches -> 1024 soft tokens): {:.1} ms (runs={times:.1?}, l2={norm:.4})",
+        times.iter().sum::<f64>() / times.len() as f64
+    );
+    if prof {
+        let mut by_kernel: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+        for pass in crate::metal::profile::take() {
+            for k in &pass.kernels {
+                let e = by_kernel.entry(k.name.to_string()).or_default();
+                e.0 += k.gpu_secs * 1e3;
+                e.1 += 1;
+            }
+        }
+        let mut rows: Vec<_> = by_kernel.into_iter().collect();
+        rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        let total: f64 = rows.iter().map(|(_, (ms, _))| *ms).sum();
+        eprintln!("GlimmerVision GPU kernel profile (total={total:.1} ms):");
+        for (name, (ms, calls)) in rows {
+            eprintln!("  {ms:8.2} ms ({:5.1}%)  {calls:4} calls  {name}", ms / total * 100.0);
+        }
+    }
+    Ok(())
+}

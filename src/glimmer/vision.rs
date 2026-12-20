@@ -913,6 +913,14 @@ pub(super) fn dispatch_rope2d(
     p.memory_barrier()
 }
 
+fn vision_attn_mu_enabled(ctx: &MetalContext, head_dim: usize) -> bool {
+    if !ctx.matrix_units() || head_dim != 96 {
+        return false;
+    }
+    !std::env::var("LILY_GLIMMER_VISION_ATTN_MU")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_attn(
     ctx: &MetalContext,
@@ -926,8 +934,21 @@ pub(super) fn dispatch_attn(
     n_head: usize,
     head_dim: usize,
 ) -> Result<()> {
-    let pipe = ctx.pipeline("glimmer_v_attn", "", MslVersion::V3_1)?;
     let scale = 1.0 / (head_dim as f32).sqrt();
+    if vision_attn_mu_enabled(ctx, head_dim) {
+        let pipe = ctx.pipeline("glimmer_v_attn_mu", "", MslVersion::V4_0)?;
+        p.dispatch_at(
+            &pipe,
+            &[q.binding(), k.binding(), v.binding(), bounds.binding(), out.binding()],
+            &[&u32_bytes(m), &u32_bytes(n_head), &u32_bytes(head_dim), &f32_bytes(scale)],
+            Grid::Threadgroups {
+                groups: (n_head, m.div_ceil(32), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        return p.memory_barrier();
+    }
+    let pipe = ctx.pipeline("glimmer_v_attn", "", MslVersion::V3_1)?;
     p.dispatch_at(
         &pipe,
         &[q.binding(), k.binding(), v.binding(), bounds.binding(), out.binding()],
