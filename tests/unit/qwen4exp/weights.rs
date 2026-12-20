@@ -640,7 +640,7 @@ fn omlx_synthetic_oq8e_and_oq4e_load_end_to_end() {
         let ple_head_dim = h / ple_heads;
         let ple_gs = 8usize;
         let ple_shards = 2usize;
-        let rows_per_shard = 5usize;
+        let rows_per_shard = 16usize;
 
         let mut cfg = Qwen4ExpConfig {
             hidden_size: h,

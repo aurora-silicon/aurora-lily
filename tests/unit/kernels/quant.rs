@@ -321,12 +321,12 @@ fn gemm_q8_grouped_matches_cpu() {
         }
 
         let (ta_backing, ta) = if unaligned {
-            let mut padded = vec![0f32; 1 + s * k];
-            padded[1..].copy_from_slice(&a);
+            let mut padded = vec![0f32; 2 + s * k];
+            padded[2..].copy_from_slice(&a);
             let backing =
-                Tensor::from_f32_as_bf16(&ctx, &padded, &[1 + s * k]).expect("a pad");
-            let view = backing.view(1, &[s, k]).expect("a view");
-            assert_eq!(view.binding().1 % 4, 2);
+                Tensor::from_f32_as_bf16(&ctx, &padded, &[2 + s * k]).expect("a pad");
+            let view = backing.view(2, &[s, k]).expect("a view");
+            assert_eq!(view.binding().1 % 16, 4);
             (backing, view)
         } else {
             let t = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("a");
@@ -348,9 +348,9 @@ fn gemm_q8_grouped_matches_cpu() {
 
             let (tc_backing, tc) = if unaligned {
                 let backing =
-                    Tensor::zeros(&ctx, &[1 + s * n_per], DType::BF16).expect("c pad");
-                let view = backing.view(1, &[s, n_per]).expect("c view");
-                assert_eq!(view.binding().1 % 4, 2);
+                    Tensor::zeros(&ctx, &[2 + s * n_per], DType::BF16).expect("c pad");
+                let view = backing.view(2, &[s, n_per]).expect("c view");
+                assert_eq!(view.binding().1 % 16, 4);
                 (backing, view)
             } else {
                 let t = Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("c");

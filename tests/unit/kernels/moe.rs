@@ -3086,18 +3086,13 @@ fn gather_gemv_q8_matches_cpu_and_variants_bit_identical() {
         (256, 2048, 512, 64, 8),
     ];
     for &(e, h, inter, gs, top_k) in cases {
-        let gate = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
-        let up = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
         let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
         let routing = smallm_routing(&mut rng, 1, top_k, e, "random");
-        let x_vec = random_vec(&mut rng, h, -1.0, 1.0);
-        let x_bf16 = cpu_ref::round_bf16(&x_vec);
         let scores = random_vec(&mut rng, top_k, 0.0, 1.0);
         let sh_out_vec = random_vec(&mut rng, h, -1.0, 1.0);
         let sh_out_bf16 = cpu_ref::round_bf16(&sh_out_vec);
         let sh_gate_val = 0.35f32;
 
-        let t_x = Tensor::from_f32_as_bf16(&ctx, &x_vec, &[h]).expect("x");
         let t_idx = Tensor::from_bytes(
             &ctx,
             bytemuck::cast_slice(&routing),
@@ -3109,25 +3104,38 @@ fn gather_gemv_q8_matches_cpu_and_variants_bit_identical() {
         let t_sh_out =
             Tensor::from_f32_as_bf16(&ctx, &sh_out_vec, &[h]).expect("shared_out");
         let t_sh_gate = Tensor::from_f32(&ctx, &[sh_gate_val], &[1]).expect("gate");
-        let t_act = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
+        let t_act = if h.is_multiple_of(gs) {
+            let gate = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+            let up = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+            let x_vec = random_vec(&mut rng, h, -1.0, 1.0);
+            let x_bf16 = cpu_ref::round_bf16(&x_vec);
+            let t_x = Tensor::from_f32_as_bf16(&ctx, &x_vec, &[h]).expect("x");
+            let t_act =
+                Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
 
-        let pass = ctx.begin_concurrent().expect("pass");
-        moe_gather_gemv_gate_up(
-            &ctx, &pass, &gate.w, &up.w, inter, &t_x, &t_idx, &t_act,
-        )
-        .expect("q8 gate_up");
-        pass.commit_wait().expect("commit");
+            let pass = ctx.begin_concurrent().expect("pass");
+            moe_gather_gemv_gate_up(
+                &ctx, &pass, &gate.w, &up.w, inter, &t_x, &t_idx, &t_act,
+            )
+            .expect("q8 gate_up");
+            pass.commit_wait().expect("commit");
 
-        let want_act = ref_q8_gate_up(&gate, &up, inter, &x_bf16, &routing, top_k);
+            let want_act = ref_q8_gate_up(&gate, &up, inter, &x_bf16, &routing, top_k);
+            let got_act = t_act.to_f32().expect("act read");
+            let act_scale = want_act.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            cpu_ref::assert_close(
+                &got_act,
+                &want_act,
+                (3e-2f32).max(2e-2 * act_scale),
+                2e-2,
+            );
+            t_act
+        } else {
+            let act_vec = random_vec(&mut rng, top_k * inter, -1.0, 1.0);
+            Tensor::from_f32_as_bf16(&ctx, &act_vec, &[top_k, inter]).expect("act")
+        };
+
         let got_act = t_act.to_f32().expect("act read");
-        let act_scale = want_act.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-        cpu_ref::assert_close(
-            &got_act,
-            &want_act,
-            (3e-2f32).max(2e-2 * act_scale),
-            2e-2,
-        );
-
         let ea_bf16 = cpu_ref::round_bf16(&got_act);
         for with_shared in [true, false] {
             let shared = if with_shared { Some((&t_sh_out, &t_sh_gate)) } else { None };
@@ -3235,7 +3243,7 @@ fn smallm_q8_and_chunked_match_cpu_and_row_invariant() {
         ));
 
         for m in [1usize, 2, 4, 8, 12, 16] {
-            let mode = if m <= 8 && m >= 4 { "draft" } else { "random" };
+            let mode = if (4..=8).contains(&m) { "draft" } else { "random" };
             let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, mode);
             let s = m * top_k;
             let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");

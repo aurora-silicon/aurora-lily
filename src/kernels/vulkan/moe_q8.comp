@@ -577,7 +577,7 @@ void main() {
         BF16RO inj = BF16RO(arg(9) + uint64_t(2) * uint64_t(row) * uint64_t(G));
         for (uint g = 0u; g < G; ++g) {
             float logit = float(inj.v[g]) * inv_g;
-            float w_inj = 2.0 * q8_sigmoid(logit);
+            float w_inj = 2.0 / (1.0 + exp(-logit));
             uint64_t hp = arg(8) + uint64_t(2) * ((uint64_t(row) * uint64_t(G) + uint64_t(g)) * uint64_t(N) + uint64_t(row0 + r));
             BF16(hp).v[0] = bfloat16_t(fma(bv, w_inj, float(BF16(hp).v[0])));
         }

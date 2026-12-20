@@ -1267,13 +1267,14 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
     } else {
-        let grouped = |a: &Tensor, w: &QuantWeights, c: &Tensor, blocks: &Tensor, nb: usize| {
-            if w.bits == 8 {
-                quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
-            } else {
-                quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
-            }
-        };
+        let grouped =
+            |a: &Tensor, w: &QuantWeights, c: &Tensor, blocks: &Tensor, nb: usize| {
+                if w.bits == 8 {
+                    quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
+                } else {
+                    quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
+                }
+            };
         grouped(&ms.gx, moe_w.expert_gate.affine()?, &ms.eg, &ms.blocks_gu, nb_gu)?;
         grouped(&ms.gx, moe_w.expert_up.affine()?, &ms.eu, &ms.blocks_gu, nb_gu)?;
         pass.level_barrier(&[&ms.eg, &ms.eu])?;
