@@ -5,6 +5,7 @@
 // w = scale * q + bias. The comments there say why each kernel is as it is;
 // this is the same arithmetic in the same order, except where a comment here
 // says what differs (the Q4 GEMVs: quant_rows.glsl).
+#define LILY_PRECISE_ISOLATED
 #include "common.glsl"
 #include "quant_common.glsl"
 
@@ -268,7 +269,9 @@ void qg_fill(uint64_t codes, BF16 scales, BF16 biases, uint words, uint groups, 
     defined(KERNEL_quant_bf16_to_i8_g32) || defined(KERNEL_gather_quant_i8_g32) || \
     defined(KERNEL_silu_mul_quant_i8_g32) || \
     defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t32x4) || \
-    defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t64x4)
+    defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t64x4) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t32x4) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t64x4)
 #include "quant_grouped_i8.glsl"
 #endif
 
