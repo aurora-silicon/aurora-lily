@@ -140,62 +140,17 @@ void main() {
 #if defined(KERNEL_quant_bf16_to_i8_g32) || defined(KERNEL_gather_quant_i8_g32) || \
     defined(KERNEL_silu_mul_quant_i8_g32)
 
-// Loads 4 consecutive BF16 values as vec4, using a single 8-byte U32x2 load
-// when the base pointer is 4-byte aligned (always true for 64-aligned rows on
-// normal tensors) and falling back to 2-byte U16 loads otherwise.
-vec4 qgi_load_bf4(uint64_t row_ptr, uint idx4, bool aligned4) {
-    if (aligned4) return bf4_bits(U32x2(row_ptr).v[idx4]);
+#include "int8_act.glsl"
+
+// Loads 4 consecutive BF16 values as vec4 with explicit exponent-bit Inf/NaN
+// detection (`fault`), using a single 8-byte U32x2 load when 4-byte aligned.
+vec4 qgi_load_bf4(uint64_t row_ptr, uint idx4, bool aligned4, out bool fault) {
+    if (aligned4) return i8a_bf4_bits(U32x2(row_ptr).v[idx4], fault);
     U16 u = U16(row_ptr);
     uint at = idx4 * 4u;
     uint w0 = uint(u.v[at]) | (uint(u.v[at + 1u]) << 16u);
     uint w1 = uint(u.v[at + 2u]) | (uint(u.v[at + 3u]) << 16u);
-    return bf4_bits(uvec2(w0, w1));
-}
-
-// Quantizes one 32-element group across 8 consecutive lanes (`sub = lane & 7`,
-// 4 groups per subgroup) from `v` (4 elements per lane) into MAT_I8_G32 lane
-// order at `aq_row` (4 uvec2s per group) and `meta_row` (vec2(sx, xsum) per
-// group). Only 8 subgroupShuffleXor ops and 4x 8-byte coalesced stores per
-// group (all 8 lanes active on loads; 4 of 8 write 8-byte uvec2 stores).
-void quant_group_i8_g32_x4(vec4 v, uint64_t aq_row, uint64_t meta_row, uint g) {
-    uint sub = gl_SubgroupInvocationID & 7u;
-    bvec4 fin = bvec4(!isnan(v.x) && !isinf(v.x), !isnan(v.y) && !isinf(v.y),
-                      !isnan(v.z) && !isinf(v.z), !isnan(v.w) && !isinf(v.w));
-    vec4 vf = mix(vec4(0.0), v, fin);
-    vec4 av = abs(vf);
-    float amax = max(max(av.x, av.y), max(av.z, av.w));
-    amax = max(amax, subgroupShuffleXor(amax, 1u));
-    amax = max(amax, subgroupShuffleXor(amax, 2u));
-    amax = max(amax, subgroupShuffleXor(amax, 4u));
-
-    float sx = 0.0;
-    float inv = 0.0;
-    if (amax > 1e-30 && !isinf(amax)) {
-        sx = amax * (1.0 / 127.0);
-        inv = 127.0 / amax;
-    }
-    ivec4 q = ivec4(roundEven(clamp(vf * inv, -127.0, 127.0)));
-    int qsum = q.x + q.y + q.z + q.w;
-    qsum += subgroupShuffleXor(qsum, 1u);
-    qsum += subgroupShuffleXor(qsum, 2u);
-    qsum += subgroupShuffleXor(qsum, 4u);
-    float qs = float(qsum);
-
-    uvec4 qb = uvec4(q) & 0xffu;
-    uint even16 = qb.x | (qb.z << 8u);
-    uint odd16 = qb.y | (qb.w << 8u);
-    uint peer_even = subgroupShuffleXor(even16, 1u);
-    uint peer_odd = subgroupShuffleXor(odd16, 1u);
-    uint w = ((sub & 1u) == 0u) ? (even16 | (peer_even << 16u)) : (peer_odd | (odd16 << 16u));
-    uint w_hi = subgroupShuffleXor(w, 4u);
-
-    if (sub < 4u) {
-        uint pair_idx = ((sub & 1u) << 1u) | (sub >> 1u);
-        U32x2(aq_row).v[g * 4u + pair_idx] = uvec2(w, w_hi);
-    }
-    if (sub == 0u) {
-        U32x2(meta_row).v[g] = uvec2(floatBitsToUint(sx), floatBitsToUint(qs));
-    }
+    return i8a_bf4_bits(uvec2(w0, w1), fault);
 }
 
 #ifdef KERNEL_quant_bf16_to_i8_g32
@@ -207,15 +162,21 @@ void main() {
     uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
     uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
-    if (row >= S || g >= groups) return;
-    uint sub = gl_SubgroupInvocationID & 7u;
-    uint64_t x_base = arg(0);
-    bool aligned4 = (x_base & 3u) == 0u;
-    uint64_t x_row = x_base + uint64_t(row) * (2u * K);
-    uint64_t aq_row = arg(1) + uint64_t(row) * K;
-    uint64_t meta_row = arg(2) + uint64_t(row) * (8u * groups);
-    vec4 v = qgi_load_bf4(x_row, g * 8u + sub, aligned4);
-    quant_group_i8_g32_x4(v, aq_row, meta_row, g);
+    bool live = (row < S && g < groups);
+    vec4 v = vec4(0.0);
+    bool fault = false;
+    uint64_t aq_row = 0ul;
+    uint64_t meta_row = 0ul;
+    if (live) {
+        uint sub = gl_SubgroupInvocationID & 7u;
+        uint64_t x_base = arg(0);
+        bool aligned4 = (x_base & 3u) == 0u;
+        uint64_t x_row = x_base + uint64_t(row) * (2u * K);
+        aq_row = arg(1) + uint64_t(row) * K;
+        meta_row = arg(2) + uint64_t(row) * (8u * groups);
+        v = qgi_load_bf4(x_row, g * 8u + sub, aligned4, fault);
+    }
+    i8a_quant_group_g32_x4(v, fault, live, aq_row, meta_row, g);
 }
 #endif
 
@@ -229,16 +190,22 @@ void main() {
     uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
     uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
-    if (row >= S || g >= groups) return;
-    uint sub = gl_SubgroupInvocationID & 7u;
-    uint src_row = U32(arg(1)).v[row];
-    uint64_t x_base = arg(0);
-    bool aligned4 = (x_base & 3u) == 0u;
-    uint64_t x_row = x_base + uint64_t(src_row) * (2u * K);
-    uint64_t aq_row = arg(2) + uint64_t(row) * K;
-    uint64_t meta_row = arg(3) + uint64_t(row) * (8u * groups);
-    vec4 v = qgi_load_bf4(x_row, g * 8u + sub, aligned4);
-    quant_group_i8_g32_x4(v, aq_row, meta_row, g);
+    bool live = (row < S && g < groups);
+    vec4 v = vec4(0.0);
+    bool fault = false;
+    uint64_t aq_row = 0ul;
+    uint64_t meta_row = 0ul;
+    if (live) {
+        uint sub = gl_SubgroupInvocationID & 7u;
+        uint src_row = U32(arg(1)).v[row];
+        uint64_t x_base = arg(0);
+        bool aligned4 = (x_base & 3u) == 0u;
+        uint64_t x_row = x_base + uint64_t(src_row) * (2u * K);
+        aq_row = arg(2) + uint64_t(row) * K;
+        meta_row = arg(3) + uint64_t(row) * (8u * groups);
+        v = qgi_load_bf4(x_row, g * 8u + sub, aligned4, fault);
+    }
+    i8a_quant_group_g32_x4(v, fault, live, aq_row, meta_row, g);
 }
 #endif
 
@@ -252,26 +219,40 @@ void main() {
     uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
     uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
-    if (row >= S || g >= groups) return;
-    uint sub = gl_SubgroupInvocationID & 7u;
-    uint64_t off = uint64_t(row) * (2u * K);
-    uint64_t g_base = arg(0), u_base = arg(1);
-    vec4 gv = qgi_load_bf4(g_base + off, g * 8u + sub, (g_base & 3u) == 0u);
-    vec4 uv = qgi_load_bf4(u_base + off, g * 8u + sub, (u_base & 3u) == 0u);
-    vec4 v = (gv / (1.0 + exp(-gv))) * uv;
-    uint64_t aq_row = arg(2) + uint64_t(row) * K;
-    uint64_t meta_row = arg(3) + uint64_t(row) * (8u * groups);
-    quant_group_i8_g32_x4(v, aq_row, meta_row, g);
+    bool live = (row < S && g < groups);
+    vec4 v = vec4(0.0);
+    bool fault = false;
+    uint64_t aq_row = 0ul;
+    uint64_t meta_row = 0ul;
+    if (live) {
+        uint sub = gl_SubgroupInvocationID & 7u;
+        uint64_t off = uint64_t(row) * (2u * K);
+        uint64_t g_base = arg(0), u_base = arg(1);
+        bool g_fault = false, u_fault = false;
+        vec4 gv = qgi_load_bf4(g_base + off, g * 8u + sub, (g_base & 3u) == 0u, g_fault);
+        vec4 uv = qgi_load_bf4(u_base + off, g * 8u + sub, (u_base & 3u) == 0u, u_fault);
+        v = (gv / (1.0 + exp(-gv))) * uv;
+        fault = g_fault || u_fault || i8a_f32x4_not_finite(v);
+        aq_row = arg(2) + uint64_t(row) * K;
+        meta_row = arg(3) + uint64_t(row) * (8u * groups);
+    }
+    i8a_quant_group_g32_x4(v, fault, live, aq_row, meta_row, g);
 }
 #endif
 
 #endif
 
-#if defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t32x4) || defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t64x4)
-#ifdef KERNEL_gemm_q4_nt_nax_i8_grouped_t32x4
+#if defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t32x4) || defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t64x4) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t32x4) || defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t64x4)
+#if defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t32x4) || defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t32x4)
 #define QGI_BM 32u
 #else
 #define QGI_BM 64u
+#endif
+#if defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t32x4) || defined(KERNEL_gemm_q8_nt_nax_i8_grouped_t64x4)
+#define QGI_BITS 8
+#else
+#define QGI_BITS 4
 #endif
 
 #include "matmul.glsl"
@@ -314,6 +295,7 @@ void qgi_unpack_u8(uint64_t codes, BF16 scales, BF16 biases, uint words, uint gr
                 vec2(float(scales.v[p + r * groups]), float(biases.v[p + r * groups]));
         }
     }
+#if QGI_BITS == 4
     U32 code = U32(codes);
     uint c = 4u * quad * words + (k0 + k_off) / 8u;
     uvec4 word = uvec4(code.v[c], code.v[c + words], code.v[c + 2u * words], code.v[c + 3u * words]);
@@ -325,6 +307,38 @@ void qgi_unpack_u8(uint64_t codes, BF16 scales, BF16 biases, uint words, uint gr
         uint p1 = q1.x | (q1.y << 8u) | (q1.z << 16u) | (q1.w << 24u);
         qgi_tile[at + 16u * i] = uvec2(p0, p1);
     }
+#else
+    // Raw unsigned 8-bit MLX affine codes (4 bytes per uint32 word), unpacked
+    // directly as uint8 into the same double-buffered 4 KB tile (zero FP
+    // dequant, zero XOR flip: SINT8 x UINT8 -> SINT32 handles 0..255 natively;
+    // max |iacc| per 32-group is 32 * 127 * 255 = 1,036,320 << 2^31).
+    U32x2 code2 = U32x2(codes);
+    uint w2 = words >> 1u;
+    uint c = 4u * quad * w2 + (k0 + k_off) / 8u;
+    uvec2 r0 = code2.v[c];
+    uvec2 r1 = code2.v[c + w2];
+    uvec2 r2 = code2.v[c + 2u * w2];
+    uvec2 r3 = code2.v[c + 3u * w2];
+    uint at = tile_at + k_off * 8u + quad;
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint sh0 = 16u * i;
+        uint sh1 = sh0 + 8u;
+        uint p0 = ((r0.x >> sh0) & 0xffu) | (((r1.x >> sh0) & 0xffu) << 8u)
+                | (((r2.x >> sh0) & 0xffu) << 16u) | (((r3.x >> sh0) & 0xffu) << 24u);
+        uint p1 = ((r0.x >> sh1) & 0xffu) | (((r1.x >> sh1) & 0xffu) << 8u)
+                | (((r2.x >> sh1) & 0xffu) << 16u) | (((r3.x >> sh1) & 0xffu) << 24u);
+        qgi_tile[at + 16u * i] = uvec2(p0, p1);
+    }
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint sh0 = 16u * i;
+        uint sh1 = sh0 + 8u;
+        uint p0 = ((r0.y >> sh0) & 0xffu) | (((r1.y >> sh0) & 0xffu) << 8u)
+                | (((r2.y >> sh0) & 0xffu) << 16u) | (((r3.y >> sh0) & 0xffu) << 24u);
+        uint p1 = ((r0.y >> sh1) & 0xffu) | (((r1.y >> sh1) & 0xffu) << 8u)
+                | (((r2.y >> sh1) & 0xffu) << 16u) | (((r3.y >> sh1) & 0xffu) << 24u);
+        qgi_tile[at + 16u * (i + 2u)] = uvec2(p0, p1);
+    }
+#endif
 }
 
 // Buffers: 0 codes, 1 scales, 2 biases, 3 aq (U32 [S, K/4]), 4 meta (F32 [S, K/16]),
@@ -338,7 +352,8 @@ void main() {
     uint K = arg_u32(7), N = arg_u32(8), GS = arg_u32(9);
     uint m0 = blk.x, b_row0 = blk.y, n0 = blk.z, m_end = blk.w;
     uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-    uint words = K / 8u, groups = K / GS, g_shift = uint(findMSB(GS));
+    uint words = (QGI_BITS == 4) ? (K / 8u) : (K / 4u);
+    uint groups = K / GS, g_shift = uint(findMSB(GS));
 
     uint rows = min(m_end - m0, QGI_BM);
     codes += uint64_t(b_row0) * (4u * words);

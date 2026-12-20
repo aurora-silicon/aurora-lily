@@ -629,7 +629,8 @@ fn gemm_q4_grouped_i8_matches_cpu() {
     // quant_bf16_to_i8_g32 on CPU-gathered / CPU-SiLU-multiplied inputs.
     {
         let (m_src, s_g, k_g) = (8usize, 12usize, 128usize);
-        let src: Vec<f32> = (0..m_src * k_g).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let src: Vec<f32> =
+            (0..m_src * k_g).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
         let ids: Vec<u32> = (0..s_g).map(|i| ((i * 5 + 3) % m_src) as u32).collect();
         let mut gathered = vec![0f32; s_g * k_g];
         for (r, &id) in ids.iter().enumerate() {
@@ -637,10 +638,13 @@ fn gemm_q4_grouped_i8_matches_cpu() {
                 .copy_from_slice(&src[id as usize * k_g..(id as usize + 1) * k_g]);
         }
         let t_src = Tensor::from_f32_as_bf16(&ctx, &src, &[m_src, k_g]).expect("t_src");
-        let t_ids = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[s_g], DType::U32)
-            .expect("t_ids");
-        let t_gath = Tensor::from_f32_as_bf16(&ctx, &gathered, &[s_g, k_g]).expect("t_gath");
-        let out_fused = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_fused");
+        let t_ids =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[s_g], DType::U32)
+                .expect("t_ids");
+        let t_gath =
+            Tensor::from_f32_as_bf16(&ctx, &gathered, &[s_g, k_g]).expect("t_gath");
+        let out_fused =
+            Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_fused");
         let out_ref = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_ref");
         let pass = ctx.begin().expect("pass_g");
         gather_quant_i8_g32(&ctx, &pass, &t_src, &t_ids, &out_fused, s_g, k_g)
@@ -654,8 +658,10 @@ fn gemm_q4_grouped_i8_matches_cpu() {
             "gather_quant_i8_g32 differed from gather + quant_bf16_to_i8_g32"
         );
 
-        let gate: Vec<f32> = (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
-        let up: Vec<f32> = (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let gate: Vec<f32> =
+            (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let up: Vec<f32> =
+            (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
         let gate_r = cpu_ref::round_bf16(&gate);
         let up_r = cpu_ref::round_bf16(&up);
         let silu_cpu: Vec<f32> = gate_r
@@ -663,7 +669,8 @@ fn gemm_q4_grouped_i8_matches_cpu() {
             .zip(&up_r)
             .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
             .collect();
-        let t_gate = Tensor::from_f32_as_bf16(&ctx, &gate, &[s_g, k_g]).expect("t_gate");
+        let t_gate =
+            Tensor::from_f32_as_bf16(&ctx, &gate, &[s_g, k_g]).expect("t_gate");
         let t_up = Tensor::from_f32_as_bf16(&ctx, &up, &[s_g, k_g]).expect("t_up");
         let out_silu = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_silu");
         let pass = ctx.begin().expect("pass_s");
@@ -674,7 +681,9 @@ fn gemm_q4_grouped_i8_matches_cpu() {
         for r in 0..s_g {
             for g in 0..(k_g / 32) {
                 let meta_off = s_g * k_g + (r * (k_g / 32) + g) * 8;
-                let sx_gpu = f32::from_le_bytes(raw_s[meta_off..meta_off + 4].try_into().unwrap());
+                let sx_gpu = f32::from_le_bytes(
+                    raw_s[meta_off..meta_off + 4].try_into().unwrap(),
+                );
                 let sl = &silu_cpu[r * k_g + g * 32..r * k_g + (g + 1) * 32];
                 let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
                 assert!(
@@ -695,8 +704,10 @@ fn gemm_q4_grouped_i8_matches_cpu() {
         a_big[row * k_big] = 1.0 + (row % 7) as f32;
         a_big[row * k_big + 32] = -2.0;
     }
-    let ta_big = Tensor::from_f32_as_bf16(&ctx, &a_big, &[s_big, k_big]).expect("ta_big");
-    let ta_big_i8 = Tensor::zeros(&ctx, &[s_big, k_big], DType::BF16).expect("ta_big_i8");
+    let ta_big =
+        Tensor::from_f32_as_bf16(&ctx, &a_big, &[s_big, k_big]).expect("ta_big");
+    let ta_big_i8 =
+        Tensor::zeros(&ctx, &[s_big, k_big], DType::BF16).expect("ta_big_i8");
     let pass = ctx.begin().expect("pass_big");
     quant_bf16_to_i8_g32(&ctx, &pass, &ta_big, &ta_big_i8).expect("quant_big");
     pass.commit_wait().expect("commit_big");
@@ -716,6 +727,257 @@ fn gemm_q4_grouped_i8_matches_cpu() {
         let m1 = m0 + 8;
         let qs1 = f32::from_le_bytes(raw_big[m1 + 4..m1 + 8].try_into().unwrap());
         assert_eq!(qs1, -127.0, "row {row} g1 qsum={qs1}");
+    }
+}
+
+/// Pure host CPU test verifying Splash `int8_activations.h` rules used by
+/// `src/kernels/vulkan/int8_act.glsl`: zero, subnormal, `2^-100` boundary,
+/// `2^-99`, extreme finite, `+Inf`, `-Inf`, and quiet/signaling NaN.
+#[test]
+fn int8_activation_block_splash_rules() {
+    let mk = |bits: u16| -> [bf16; 32] {
+        let mut g = [bf16::ZERO; 32];
+        g[0] = bf16::from_bits(bits);
+        g
+    };
+    // Exact zero, subnormal, and 2^-100 (<= 2^-100) code as zeros with scale 0.
+    for (bits, label) in [
+        (0x0000u16, "zero"),
+        (0x0001u16, "bf16 min subnormal"),
+        (0x007fu16, "bf16 max subnormal"),
+        (0x0080u16, "2^-126"),
+        (0x0d80u16, "2^-100 exact threshold"),
+        (0x8d80u16, "-2^-100 exact threshold"),
+    ] {
+        let (codes, scale, qsum) = cpu_ref::quant_i8_g32_splash(&mk(bits));
+        assert_eq!(scale, 0.0, "{label}: scale={scale}");
+        assert_eq!(qsum, 0.0, "{label}: qsum={qsum}");
+        assert!(codes.iter().all(|&c| c == 0), "{label}: codes={codes:?}");
+    }
+    // Just above threshold (2^-99) and large finite (2^110) code cleanly to +-127.
+    for (bits, expect_code, label) in [
+        (0x0e00u16, 127i8, "2^-99"),
+        (0x8e00u16, -127i8, "-2^-99"),
+        (0x7680u16, 127i8, "2^110"),
+        (0xf680u16, -127i8, "-2^110"),
+    ] {
+        let (codes, scale, qsum) = cpu_ref::quant_i8_g32_splash(&mk(bits));
+        let expect = bf16::from_bits(bits).to_f32().abs() / 127.0;
+        assert!(scale.is_finite() && scale > 0.0, "{label}: scale={scale}");
+        assert_eq!(scale.to_bits(), expect.to_bits(), "{label}: exact scale");
+        assert_eq!(codes[0], expect_code, "{label}: code[0]");
+        assert_eq!(qsum, f32::from(expect_code), "{label}: qsum");
+    }
+    // Inf and NaN propagate qNaN (0x7fc00000) into both scale and qsum.
+    for (bits, label) in [
+        (0x7f80u16, "+Inf"),
+        (0xff80u16, "-Inf"),
+        (0x7fc0u16, "qNaN"),
+        (0x7f81u16, "sNaN"),
+    ] {
+        let (_, scale, qsum) = cpu_ref::quant_i8_g32_splash(&mk(bits));
+        assert_eq!(scale.to_bits(), 0x7fc0_0000, "{label}: scale qNaN");
+        assert_eq!(qsum.to_bits(), 0x7fc0_0000, "{label}: qsum qNaN");
+    }
+}
+
+/// Verifies `quant_bf16_to_i8_g32` propagates NaN/Inf as qNaN and zeroes
+/// groups with `amax <= 2^-100` (Splash `int8_activations.h` hygiene).
+#[cfg(target_os = "linux")]
+#[test]
+fn quant_bf16_to_i8_g32_nan_and_underflow_hygiene() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let s = 8usize;
+    let k = 64usize;
+    let mut raw_bf16 = vec![0u16; s * k];
+    // Row 0 g0: zero; g1: 2^-100 (must zero).
+    raw_bf16[32] = 0x0d80;
+    // Row 1 g0: 2^-99 (must code); g1: +Inf (must qNaN).
+    raw_bf16[k] = 0x0e00;
+    raw_bf16[k + 32] = 0x7f80;
+    // Row 2 g0: qNaN (must qNaN); g1: -Inf (must qNaN).
+    raw_bf16[2 * k + 5] = 0x7fc0;
+    raw_bf16[2 * k + 35] = 0xff80;
+    // Row 3 g0: subnormal (must zero); g1: 2^110 (must code).
+    raw_bf16[3 * k + 1] = 0x0040;
+    raw_bf16[3 * k + 33] = 0x7680;
+    // Row 4 g0: sNaN (must qNaN); g1: 1.0.
+    raw_bf16[4 * k + 3] = 0x7f81;
+    raw_bf16[4 * k + 32] = 0x3f80;
+    let tx = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("tx");
+    tx.write_bytes(bytemuck::cast_slice(&raw_bf16)).expect("write");
+    let out = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("out");
+    let pass = ctx.begin().expect("pass");
+    quant_bf16_to_i8_g32(&ctx, &pass, &tx, &out).expect("quant");
+    pass.commit_wait().expect("commit");
+    let bytes = out.contents();
+    let meta = |r: usize, g: usize| -> (u32, u32) {
+        let off = s * k + (r * (k / 32) + g) * 8;
+        (
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()),
+            u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()),
+        )
+    };
+    assert_eq!(meta(0, 0), (0, 0));
+    assert_eq!(meta(0, 1), (0, 0));
+    assert!(f32::from_bits(meta(1, 0).0) > 0.0);
+    assert_eq!(meta(1, 1), (0x7fc0_0000, 0x7fc0_0000));
+    assert_eq!(meta(2, 0), (0x7fc0_0000, 0x7fc0_0000));
+    assert_eq!(meta(2, 1), (0x7fc0_0000, 0x7fc0_0000));
+    assert_eq!(meta(3, 0), (0, 0));
+    assert!(
+        f32::from_bits(meta(3, 1).0).is_finite() && f32::from_bits(meta(3, 1).0) > 0.0
+    );
+    assert_eq!(meta(4, 0), (0x7fc0_0000, 0x7fc0_0000));
+    assert!(f32::from_bits(meta(4, 1).0) > 0.0);
+}
+
+/// Grouped affine Q8 INT8 MoE (`gemm_q8_grouped_i8_nt`) vs CPU reference over
+/// ragged/empty/multi-tile expert counts for both T32Sg4 and T64Sg4, plus NaN
+/// row propagation.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_grouped_i8_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(3141);
+    for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+        let (k, n_per) = (128usize, 128usize);
+        let counts = [0usize, 3, 32, 33, 68];
+        let e = counts.len();
+        let s: usize = counts.iter().sum();
+        let mut a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        // Inject a NaN into row 0 (expert 1) to verify propagation.
+        a[0] = f32::NAN;
+        let (w, w_deq) = random_quant_q8_gs(&ctx, &mut rng, e * n_per, k, 64);
+
+        let mut blocks: Vec<u32> = Vec::new();
+        let mut base = 0u32;
+        for (expert, &t) in counts.iter().enumerate() {
+            for m0 in (0..t as u32).step_by(tile.rows()) {
+                for n0 in (0..n_per as u32).step_by(64) {
+                    blocks.extend_from_slice(&[
+                        base + m0,
+                        (expert * n_per) as u32 + n0,
+                        n0,
+                        base + t as u32,
+                    ]);
+                }
+            }
+            base += t as u32;
+        }
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("a");
+        let ta_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("a_i8");
+        let tc = Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("c");
+        let tblocks = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&blocks),
+            &[blocks.len()],
+            DType::U32,
+        )
+        .expect("blocks");
+
+        let pass = ctx.begin().expect("pass");
+        quant_bf16_to_i8_g32(&ctx, &pass, &ta, &ta_i8).expect("quant");
+        pass.level_barrier(&[&ta_i8]).expect("barrier");
+        gemm_q8_grouped_i8_nt(
+            &ctx,
+            &pass,
+            &ta_i8,
+            s,
+            &w,
+            &tc,
+            &tblocks,
+            blocks.len() / 4,
+            tile,
+        )
+        .expect("q8 grouped i8");
+        pass.commit_wait().expect("commit");
+
+        let got = tc.to_f32().expect("read");
+        assert!(
+            got[..n_per].iter().all(|v| v.is_nan()),
+            "q8 grouped i8 {tile:?}: NaN row 0 did not propagate"
+        );
+        let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
+        let mut expected = vec![0f32; s * n_per];
+        let mut base = 0usize;
+        for (expert, &t) in counts.iter().enumerate() {
+            if t == 0 {
+                continue;
+            }
+            let sub = cpu_ref::gemm_nt(
+                &a_ref[base * k..(base + t) * k],
+                &w_deq[expert * n_per * k..(expert + 1) * n_per * k],
+                t,
+                k,
+                n_per,
+            );
+            expected[base * n_per..(base + t) * n_per].copy_from_slice(&sub);
+            base += t;
+        }
+        cpu_ref::assert_close(&got[n_per..], &expected[n_per..], 2e-2, 2e-2);
+    }
+}
+
+/// Direct zero-SMEM dense affine Q4 and Q8 INT8 NAX GEMMs (`gemm_quant_i8_sets`,
+/// both `M <= 16` and `M > 16`) vs CPU reference, plus NaN/Inf propagation and
+/// `amax <= 2^-100` zeroing.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_i8_sets_matches_cpu_and_propagates_nan() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4242);
+    for &m in &[1usize, 7, 16, 17, 65] {
+        let k = 128usize;
+        let (n4, n8) = (70usize, 96usize);
+        let mut a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        // Inject NaN in row 0 and 2^-100 in last row (if distinct).
+        a[0] = f32::NAN;
+        if m > 1 {
+            for v in &mut a[(m - 1) * k..m * k] {
+                *v = cpu_ref::INT8_ACT_MIN_AMAX;
+            }
+        }
+        let (w4, w4_deq) = random_quant(&ctx, &mut rng, n4, k);
+        let (w8, w8_deq) = random_quant_q8_gs(&ctx, &mut rng, n8, k, 64);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let c4 = Tensor::zeros(&ctx, &[m, n4], DType::BF16).expect("c4");
+        let c8 = Tensor::zeros(&ctx, &[m, n8], DType::BF16).expect("c8");
+        let need = i8_b_qs_scratch_bytes(m, k).expect("need");
+        let scratch =
+            Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("scratch");
+        let pass = ctx.begin().expect("pass");
+        gemm_quant_i8_sets(&ctx, &pass, &ta, &[(&w4, &c4), (&w8, &c8)], &scratch)
+            .expect("gemm_quant_i8_sets");
+        pass.commit_wait().expect("commit");
+
+        let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
+        for (label, got_t, w_deq, n) in
+            [("q4", &c4, &w4_deq, n4), ("q8", &c8, &w8_deq, n8)]
+        {
+            let got = got_t.to_f32().expect("read");
+            assert!(
+                got[..n].iter().all(|v| v.is_nan()),
+                "{label} m={m}: NaN row 0 did not propagate"
+            );
+            if m > 1 {
+                assert!(
+                    got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
+                    "{label} m={m}: 2^-100 row did not zero"
+                );
+                let expect = cpu_ref::gemm_nt(&a_ref[k..], w_deq, m - 1, k, n);
+                cpu_ref::assert_close(&got[n..], &expect, 2e-2, 2e-2);
+            }
+        }
     }
 }
 
@@ -1004,7 +1266,8 @@ fn gemv_q4_matches_cpu_both_dtypes() {
 fn gemv_large_matches_cpu_both_dtypes() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(15);
-    for (bits, n, k) in [(4usize, 4097usize, 2560usize), (4, 1025, 6144), (8, 2049, 2560)]
+    for (bits, n, k) in
+        [(4usize, 4097usize, 2560usize), (4, 1025, 6144), (8, 2049, 2560)]
     {
         let (w, dequant) = if bits == 4 {
             random_quant(&ctx, &mut rng, n, k)
@@ -1049,13 +1312,16 @@ fn gemv_model_shapes_match_f64_reference() {
         let words = k / per_word;
         let groups = k / GROUP_SIZE;
         let codes: Vec<u32> = (0..n * words)
-            .map(|i| (i as u32 ^ 0x5bd1_e995).wrapping_mul(2_654_435_761).rotate_left(7))
+            .map(|i| {
+                (i as u32 ^ 0x5bd1_e995).wrapping_mul(2_654_435_761).rotate_left(7)
+            })
             .collect();
         let scales: Vec<bf16> = (0..n * groups)
             .map(|i| bf16::from_f32(0.001 + (i % 97) as f32 * 0.0004))
             .collect();
-        let biases: Vec<bf16> =
-            (0..n * groups).map(|i| bf16::from_f32(-1.0 + (i % 89) as f32 * 0.02)).collect();
+        let biases: Vec<bf16> = (0..n * groups)
+            .map(|i| bf16::from_f32(-1.0 + (i % 89) as f32 * 0.02))
+            .collect();
         let upload = |v: &[bf16]| {
             Tensor::from_bytes(&ctx, bytemuck::cast_slice(v), &[n, groups], DType::BF16)
                 .expect("bf16")
@@ -1082,7 +1348,8 @@ fn gemv_model_shapes_match_f64_reference() {
         gemv_quant(&ctx, &pass, &w, &tx, &ty).expect("gemv_quant");
         pass.commit_wait().expect("commit");
         let got = ty.to_f32().expect("read");
-        let mut rows: Vec<usize> = (0..n.min(40)).chain(n.saturating_sub(40)..n).collect();
+        let mut rows: Vec<usize> =
+            (0..n.min(40)).chain(n.saturating_sub(40)..n).collect();
         rows.extend((0..n).step_by(997));
         for row in rows {
             let (mut sum, mut l1) = (0.0f64, 0.0f64);
@@ -1116,7 +1383,16 @@ fn gemv_quant_sets_match_separate_bits() {
     let cases: [(usize, &[(usize, usize, bool)]); 4] = [
         (2560, &[(8, 512, true), (8, 1280, false), (8, 1, true)]),
         (2560, &[(8, 1283, false), (8, 2049, false), (8, 7, true), (8, 33, false)]),
-        (640, &[(8, 515, false), (4, 258, false), (8, 2, true), (4, 1, true), (4, 77, false)]),
+        (
+            640,
+            &[
+                (8, 515, false),
+                (4, 258, false),
+                (8, 2, true),
+                (4, 1, true),
+                (4, 77, false),
+            ],
+        ),
         (1024, &[(4, 5, false)]),
     ];
     for (k, sets) in cases {
@@ -1142,14 +1418,16 @@ fn gemv_quant_sets_match_separate_bits() {
         };
         let (together, apart) = (outputs(), outputs());
         let pass = ctx.begin().expect("pass");
-        let pairs: Vec<(&QuantWeights, &Tensor)> = weights.iter().zip(&together).collect();
+        let pairs: Vec<(&QuantWeights, &Tensor)> =
+            weights.iter().zip(&together).collect();
         gemv_quant_sets(&ctx, &pass, &tx, &pairs).expect("sets");
         for (w, y) in weights.iter().zip(&apart) {
             gemv_quant(&ctx, &pass, w, &tx, y).expect("gemv");
         }
         pass.commit_wait().expect("commit");
         for (s, (got, want)) in together.iter().zip(&apart).enumerate() {
-            let (got, want) = (got.to_f32().expect("read"), want.to_f32().expect("read"));
+            let (got, want) =
+                (got.to_f32().expect("read"), want.to_f32().expect("read"));
             for (row, (g, w)) in got.iter().zip(&want).enumerate() {
                 assert_eq!(
                     g.to_bits(),
@@ -2003,7 +2281,8 @@ fn gemm_quant_fused_matches_staged() {
         let w = random_weights(&ctx, &mut rng, bits, n, k);
         let scratch = Tensor::zeros(&ctx, &[n, k], DType::BF16).expect("scratch");
         for m in [17usize, 32, 45, 64, 100, 200] {
-            let av: Vec<f32> = (0..(m + 1) * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let av: Vec<f32> =
+                (0..(m + 1) * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
             // A and C into their buffers, by a row and by two.
             let a_all = Tensor::from_f32_as_bf16(&ctx, &av, &[m + 1, k]).expect("a");
             let a = a_all.view(k, &[m, k]).expect("a view");
@@ -2020,7 +2299,10 @@ fn gemm_quant_fused_matches_staged() {
             }
             pass.commit_wait().expect("commit");
             let want = output_bits(&staged);
-            assert!(want.iter().any(|&b| b != 0), "{bits}-bit [{n} x {k}] m={m}: empty output");
+            assert!(
+                want.iter().any(|&b| b != 0),
+                "{bits}-bit [{n} x {k}] m={m}: empty output"
+            );
             for (tile, c) in FUSED_TILES.iter().zip(&fused) {
                 let got = output_bits(&c.view(2 * n, &[m, n]).expect("c view"));
                 let differ = got.iter().zip(&want).filter(|(g, w)| g != w).count();
@@ -2409,7 +2691,8 @@ fn dense_quant_gemm_timing() {
         .map(|v| {
             v.split(',')
                 .map(|s| {
-                    let p: Vec<usize> = s.split(':').map(|x| x.parse().expect("shape")).collect();
+                    let p: Vec<usize> =
+                        s.split(':').map(|x| x.parse().expect("shape")).collect();
                     (p[0], p[1], p[2], 1)
                 })
                 .collect()
@@ -2433,9 +2716,11 @@ fn dense_quant_gemm_timing() {
     for &m in &ms {
         let mut totals = vec![0.0f64; tiles.len() + 1];
         for &(bits, n, k, calls) in &shapes {
-            let ws: Vec<QuantWeights> =
-                (0..copies).map(|_| random_weights(&ctx, &mut rng, bits, n, k)).collect();
-            let av: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let ws: Vec<QuantWeights> = (0..copies)
+                .map(|_| random_weights(&ctx, &mut rng, bits, n, k))
+                .collect();
+            let av: Vec<f32> =
+                (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
             let a = Tensor::from_f32_as_bf16(&ctx, &av, &[m, k]).expect("a");
             let c = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
             let scratch = Tensor::zeros(&ctx, &[n, k], DType::BF16).expect("scratch");
@@ -2452,11 +2737,14 @@ fn dense_quant_gemm_timing() {
                             pass.level_barrier(&[&c]).expect("barrier");
                         }
                     }
-                    let done = pass.commit().expect("commit").wait_retain().expect("wait");
+                    let done =
+                        pass.commit().expect("commit").wait_retain().expect("wait");
                     let t = done.timing().expect("timing");
-                    let per = (t.gpu_end_secs - t.gpu_start_secs) / (reps * copies) as f64;
+                    let per =
+                        (t.gpu_end_secs - t.gpu_start_secs) / (reps * copies) as f64;
                     if i == 0 {
-                        reps = ((0.06 / (per.max(1e-6) * copies as f64)) as usize).clamp(8, 4000);
+                        reps = ((0.06 / (per.max(1e-6) * copies as f64)) as usize)
+                            .clamp(8, 4000);
                     } else {
                         best = best.min(per);
                     }

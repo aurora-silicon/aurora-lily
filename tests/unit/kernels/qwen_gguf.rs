@@ -9318,3 +9318,215 @@ fn qg_cmat_hc_timing() {
         }
     }
 }
+
+/// Direct zero-SMEM Q4_K INT8 dense prefill GEMM (`gemm_q4_k_i8_sets`, both
+/// `_m16` and 64x64 direct) vs f32 CPU reference over ragged/aligned shapes,
+/// multi-part outputs, NaN/Inf propagation, and `amax <= 2^-100` zeroing.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q4_k_i8_sets_matches_cpu_and_propagates_nan() {
+    let ctx = ctx();
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9501);
+    for (m, k, part_ns) in [
+        (1usize, 256usize, vec![17usize]),
+        (7, 256, vec![33, 64]),
+        (16, 512, vec![64]),
+        (17, 256, vec![70]),
+        (65, 512, vec![64, 130]),
+    ] {
+        let total_n: usize = part_ns.iter().sum();
+        let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * k);
+        x_cpu[0] = f32::NAN;
+        if m > 1 {
+            for v in &mut x_cpu[(m - 1) * k..m * k] {
+                *v = crate::cpu_ref::INT8_ACT_MIN_AMAX;
+            }
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_cpu, &[m, k]).unwrap();
+        let mut parts = Vec::new();
+        let mut w_cpu = Vec::with_capacity(total_n * k);
+        for &pn in &part_ns {
+            let raw = random_blocks(&mut rng, GgmlType::Q4K, pn * k);
+            w_cpu.extend_from_slice(&decode(GgmlType::Q4K, &raw));
+            parts.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, pn).unwrap());
+        }
+        let need = gemm_q4_k_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, total_n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemm_q4_k_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        assert!(
+            got[..total_n].iter().all(|v| v.is_nan()),
+            "q4_k_i8 ({m}x{total_n}x{k}): NaN row 0 did not propagate"
+        );
+        if m > 1 {
+            assert!(
+                got[(m - 1) * total_n..m * total_n].iter().all(|&v| v == 0.0),
+                "q4_k_i8 ({m}x{total_n}x{k}): 2^-100 row did not zero"
+            );
+            let x_ref = crate::cpu_ref::quant_dequant_i8_g32_splash(&x_cpu, k);
+            let mut expect = vec![0f32; (m - 1) * total_n];
+            for r in 1..m {
+                for c in 0..total_n {
+                    expect[(r - 1) * total_n + c] =
+                        dot(&x_ref[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+                }
+            }
+            let got_mid = &got[total_n..(m - 1) * total_n];
+            let exp_mid = &expect[..(m - 2) * total_n];
+            if !got_mid.is_empty() {
+                let rms = (got_mid
+                    .iter()
+                    .zip(exp_mid)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / got_mid.len() as f64)
+                    .sqrt();
+                let out_rms =
+                    (exp_mid.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                        / exp_mid.len() as f64)
+                        .sqrt();
+                assert!(
+                    rms <= 1.5e-2 * out_rms.max(1e-6),
+                    "q4_k_i8 ({m}x{total_n}x{k}): rms {rms} of {out_rms}"
+                );
+            }
+        }
+    }
+}
+
+/// Grouped MoE INT8 NAX prefill (`moe_grouped_i8`) for `Q8_0`, `Q4_K`, and
+/// mixed `Q4_K` gate/up + `Q8_0` down against the f32 CPU reference, plus NaN
+/// row propagation and `slot_of` unmapped sentinel handling.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_grouped_i8_q8_0_and_q4_k_match_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9502);
+    for (gu_ty, dn_ty) in [
+        (GgmlType::Q8_0, GgmlType::Q8_0),
+        (GgmlType::Q4K, GgmlType::Q4K),
+        (GgmlType::Q4K, GgmlType::Q8_0),
+    ] {
+        let (m, used, experts, ff, hidden) =
+            (35usize, 2usize, 4usize, 256usize, 256usize);
+        let pairs = m * used;
+        let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * hidden);
+        x_cpu[0] = f32::NAN;
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_cpu, &[m, hidden]).unwrap();
+        let g_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let u_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let d_raw = random_blocks(&mut rng, dn_ty, experts * hidden * ff);
+        let gate =
+            QWeight::from_bytes(&ctx, &g_raw, gu_ty, hidden, experts * ff).unwrap();
+        let up =
+            QWeight::from_bytes(&ctx, &u_raw, gu_ty, hidden, experts * ff).unwrap();
+        let down =
+            QWeight::from_bytes(&ctx, &d_raw, dn_ty, ff, experts * hidden).unwrap();
+        let g_dec = decode(gu_ty, &g_raw);
+        let u_dec = decode(gu_ty, &u_raw);
+        let d_dec = decode(dn_ty, &d_raw);
+        let sel_cpu: Vec<u32> =
+            (0..pairs).map(|p| ((p * 3 + p / used) % experts) as u32).collect();
+        let scores_cpu: Vec<f32> =
+            (0..pairs).map(|_| rng.gen_range(0.1f32..0.9)).collect();
+        let (sh_out_cpu, t_sh_out) = bf16_input(&ctx, &mut rng, m * hidden);
+        let (sh_gate_cpu, t_sh_gate) = bf16_input(&ctx, &mut rng, m);
+        let t_sel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel_cpu),
+            &[pairs],
+            DType::U32,
+        )
+        .unwrap();
+        let t_scores = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&scores_cpu),
+            &[pairs],
+            DType::F32,
+        )
+        .unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, hidden).unwrap();
+        let need_x = moe_grouped_i8_x_bytes(m, hidden).unwrap();
+        let x_i8 = Tensor::zeros(&ctx, &[need_x.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, hidden], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_i8(
+                &ctx,
+                p,
+                &gate,
+                &up,
+                &down,
+                ff,
+                hidden,
+                &tx,
+                &t_sel,
+                &t_scores,
+                SharedAdd { out: &t_sh_out, gate: &t_sh_gate },
+                &out,
+                &sc,
+                &x_i8,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        assert!(
+            got[..hidden].iter().all(|v| v.is_nan()),
+            "moe_grouped_i8 ({gu_ty:?}/{dn_ty:?}): NaN row 0 did not propagate"
+        );
+        let mut sq = 0.0f64;
+        let mut norm = 0.0f64;
+        for r in 1..m {
+            let sg = 1.0 / (1.0 + (-sh_gate_cpu[r]).exp());
+            let mut acc = vec![0.0f32; hidden];
+            for s in 0..used {
+                let p = r * used + s;
+                let e = sel_cpu[p] as usize;
+                let sc_w = scores_cpu[p];
+                let mut act = vec![0.0f32; ff];
+                for j in 0..ff {
+                    let gv = dot(
+                        &x_cpu[r * hidden..(r + 1) * hidden],
+                        &g_dec[(e * ff + j) * hidden..(e * ff + j + 1) * hidden],
+                    );
+                    let uv = dot(
+                        &x_cpu[r * hidden..(r + 1) * hidden],
+                        &u_dec[(e * ff + j) * hidden..(e * ff + j + 1) * hidden],
+                    );
+                    act[j] = (gv / (1.0 + (-gv).exp())) * uv;
+                }
+                for c in 0..hidden {
+                    let dv = dot(
+                        &act,
+                        &d_dec[(e * hidden + c) * ff..(e * hidden + c + 1) * ff],
+                    );
+                    acc[c] += sc_w * dv;
+                }
+            }
+            for c in 0..hidden {
+                let expect = acc[c] + sg * sh_out_cpu[r * hidden + c];
+                let actual = got[r * hidden + c];
+                sq += f64::from(actual - expect).powi(2);
+                norm += f64::from(expect).powi(2);
+            }
+        }
+        let rms = (sq / ((m - 1) * hidden) as f64).sqrt();
+        let out_rms = (norm / ((m - 1) * hidden) as f64).sqrt();
+        assert!(
+            rms <= 2.5e-2 * out_rms.max(1e-6),
+            "moe_grouped_i8 ({gu_ty:?}/{dn_ty:?}): rms {rms} of {out_rms}"
+        );
+    }
+}
