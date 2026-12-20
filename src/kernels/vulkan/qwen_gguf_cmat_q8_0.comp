@@ -1,0 +1,290 @@
+#version 460
+// Direct-load cooperative-matrix Q8_0 GEMV / small-batch GEMM for
+// `qwen_gguf::gemv_sets` (M = 1..=16, K >= 64 and K % 32 == 0, x_row_stride
+// % 4 == 0, 1..=4 Q8_0 weight sets, optional workgroup Split-K).
+//
+// Activations X are already BF16, so `U32x2RO` loads feed `MatA` directly
+// with zero F32->BF16 conversion (and `r0 == r1` skips half the X loads for
+// small M). Weights are decoded straight from Q8_0 blocks via signed-32-bit
+// `CmatU16RO` indices into a single BF16 `MatB` tile with zero shared memory
+// for weights.
+//
+// Bit-exact row invariance across M in 1..=16: every row i in 0..M computes
+// the same coopMatMulAdd sequence and deterministic Split-K reduction order
+// (0..CMATQ_SK-1) regardless of M, and the host selects the variant strictly
+// by each weight's own row count (never by M).
+//
+// Variants:
+//   - qg_cmat_q8_0_n16_sk8: NB=1, SK=8, SG_N=1,  16 rows/WG, 256 threads/WG
+//   - qg_cmat_q8_0_n16_sk4: NB=1, SK=4, SG_N=1,  16 rows/WG, 128 threads/WG
+//
+// Buffers: 0 X (BF16 [M, x_row_stride]), 1..4 W0..W3 (Q8_0 [N_s, K]),
+//          5..8 Y0..Y3 (BF16 or F32 [M, y_stride]).
+// Params:  9 K, 10 M, 11 row_bytes ((K / 32) * 34), 12..15 N0..N3 (0 = unused),
+//          16 x_row_stride (elements), 17 y_row_stride (elements; 0 = N of set),
+//          18 bf_mask (bit s = 1 => Y_s is BF16, else F32).
+// Grid:    (sum_s ceil(N_s / CMATQ_WG_ROWS), 1, 1), 32 * CMATQ_SK * CMATQ_SG_N threads.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmatU16RO { uint16_t v[]; };
+
+#if defined(KERNEL_qg_cmat_q8_0_n16_sk8)
+#define CMATQ_NB 1
+#define CMATQ_SK 8
+#define CMATQ_SG_N 1
+#elif defined(KERNEL_qg_cmat_q8_0_n16_sk4)
+#define CMATQ_NB 1
+#define CMATQ_SK 4
+#define CMATQ_SG_N 1
+#endif
+
+#ifdef CMATQ_NB
+#define CMATQ_ROWS (16u * uint(CMATQ_NB))
+#define CMATQ_WG_ROWS (CMATQ_ROWS * uint(CMATQ_SG_N))
+
+#if CMATQ_SK > 1
+shared float cmatq_red[CMATQ_SK][16][CMATQ_ROWS];
+#endif
+
+float cmatq_h2f(uint bits) { return unpackHalf2x16(bits).x; }
+
+// Load a single contiguous 16-element K slice (one MatA 16x16 tile) starting at
+// vec2-of-u32 offset `k4` (K element offset `4 * k4`) directly from BF16 X.
+// `x_row_stride` is guaranteed to be a multiple of 4 elements (8 bytes) and
+// `X_addr` 4-byte aligned, so `U32x2RO` is always aligned and exact.
+#define QG_CMATQ_LOAD_A_16(ma, xa, a0, a1, k4, r0, r1, odd16)                         \
+    {                                                                                 \
+        const uvec2 v00 = (xa).v[(a0) + (k4) + 0u];                                   \
+        const uvec2 v01 = (xa).v[(a0) + (k4) + 1u];                                   \
+        (ma)[0] = MAT_LO(v00.x >> (odd16));                                           \
+        (ma)[1] = MAT_LO(v00.y >> (odd16));                                           \
+        (ma)[2] = MAT_LO(v01.x >> (odd16));                                           \
+        (ma)[3] = MAT_LO(v01.y >> (odd16));                                           \
+        if ((r0) == (r1)) {                                                           \
+            (ma)[4] = (ma)[0];                                                        \
+            (ma)[5] = (ma)[1];                                                        \
+            (ma)[6] = (ma)[2];                                                        \
+            (ma)[7] = (ma)[3];                                                        \
+        } else {                                                                      \
+            const uvec2 v10 = (xa).v[(a1) + (k4) + 0u];                               \
+            const uvec2 v11 = (xa).v[(a1) + (k4) + 1u];                               \
+            (ma)[4] = MAT_LO(v10.x >> (odd16));                                       \
+            (ma)[5] = MAT_LO(v10.y >> (odd16));                                       \
+            (ma)[6] = MAT_LO(v11.x >> (odd16));                                       \
+            (ma)[7] = MAT_LO(v11.y >> (odd16));                                       \
+        }                                                                             \
+    }
+
+#define QG_CMATQ_Q8_DECODE_HALF(mb, d_arr, q_arr)                                     \
+    {                                                                                 \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                   \
+            const float d = (d_arr)[c];                                               \
+            const int q = int((q_arr)[c]);                                            \
+            (mb)[c]      = bf16_native(d * float(bitfieldExtract(q, 0, 8)));          \
+            (mb)[4u + c] = bf16_native(d * float(bitfieldExtract(q, 8, 8)));          \
+        }                                                                             \
+    }
+
+#if CMATQ_SK == 1
+#define QG_CMATQ_STORE(acc, bb)                                                       \
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {                                       \
+        const uint row = lane_row + h;                                                \
+        const uint col = col0 + 16u * (bb) + lane_col;                                \
+        if (row < M && col < N) {                                                     \
+            if (out_bf) {                                                             \
+                const uint64_t y_row = Y_addr + 2u * uint64_t(row) * y_stride;        \
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {                           \
+                    if (col + j < N) {                                                \
+                        U16(y_row).v[col + j] = bf16_bits((acc)[4u * h + j]);         \
+                    }                                                                 \
+                }                                                                     \
+            } else {                                                                  \
+                const uint64_t y_row = Y_addr + 4u * uint64_t(row) * y_stride;        \
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {                           \
+                    if (col + j < N) {                                                \
+                        F32(y_row).v[col + j] = (acc)[4u * h + j];                    \
+                    }                                                                 \
+                }                                                                     \
+            }                                                                         \
+        }                                                                             \
+    }
+#endif
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32_ro(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + CMATQ_WG_ROWS - 1u) / CMATQ_WG_ROWS;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32_ro(13u + s);
+        }
+    }
+    const uint sg = gl_SubgroupID;
+#if CMATQ_SG_N > 1
+    const uint col0 = wg * CMATQ_WG_ROWS + sg * CMATQ_ROWS;
+#else
+    const uint col0 = wg * CMATQ_ROWS;
+#endif
+    if (col0 >= N) return;
+
+    const uint64_t X_addr = arg(0);
+    const uint64_t W_addr = arg(1u + set);
+    const uint64_t Y_addr = arg(5u + set);
+
+    const uint K = arg_u32_ro(9);
+    const uint M = arg_u32_ro(10);
+    const uint row_bytes = arg_u32_ro(11);
+    const uint x_row_stride = arg_u32_ro(16);
+    const uint y_stride_param = arg_u32_ro(17);
+    const uint bf_mask = arg_u32_ro(18);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+    const uint odd16 = 16u * a_odd;
+
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+    const uint x4_stride = x_row_stride >> 2u;
+    const uint a0_base = r0 * x4_stride + 2u * a_half;
+    const uint a1_base = r1 * x4_stride + 2u * a_half;
+    U32x2RO xa = U32x2RO(X_addr);
+    CmatU16RO w16 = CmatU16RO(W_addr);
+
+    const uint row_stride_idx = row_bytes >> 1u;
+    uint wrow0[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        wrow0[c] = min(col0 + lane_col + c, N - 1u) * row_stride_idx;
+    }
+#if CMATQ_NB >= 2
+    uint wrow1[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        wrow1[c] = min(col0 + 16u + lane_col + c, N - 1u) * row_stride_idx;
+    }
+#endif
+
+    MatC acc0 = MatC(0.0);
+#if CMATQ_NB >= 2
+    MatC acc1 = MatC(0.0);
+#endif
+
+    const uint n_blocks = K >> 5u;
+    const uint q_lane_u16 = 1u + (lane_row >> 1u);
+#if CMATQ_SK > 1
+    for (uint blk = sg; blk < n_blocks; blk += uint(CMATQ_SK)) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_lane_u16;
+        const uint q1o = q0o + 8u;
+        uint dh[4], pq0[4], pq1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint rb = wrow0[c];
+            dh[c]  = uint(w16.v[rb + boff]);
+            pq0[c] = uint(w16.v[rb + q0o]);
+            pq1[c] = uint(w16.v[rb + q1o]);
+        }
+        float d[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) d[c] = cmatq_h2f(dh[c]);
+        const uint k4 = blk * 8u;
+        {
+            MatA ma;
+            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, odd16)
+            MatB mb;
+            QG_CMATQ_Q8_DECODE_HALF(mb, d, pq0)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+        }
+        {
+            MatA ma;
+            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, odd16)
+            MatB mb;
+            QG_CMATQ_Q8_DECODE_HALF(mb, d, pq1)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+        }
+    }
+#else
+    for (uint blk = 0u; blk < n_blocks; blk++) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_lane_u16;
+        const uint q1o = q0o + 8u;
+        uint dh0[4], dh1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            dh0[c] = uint(w16.v[wrow0[c] + boff]);
+            dh1[c] = uint(w16.v[wrow1[c] + boff]);
+        }
+        float d0[4], d1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            d0[c] = cmatq_h2f(dh0[c]);
+            d1[c] = cmatq_h2f(dh1[c]);
+        }
+        const uint k4 = blk * 8u;
+        {
+            uint pq0[4], pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                pq0[c] = uint(w16.v[wrow0[c] + q0o]);
+                pq1[c] = uint(w16.v[wrow1[c] + q0o]);
+            }
+            MatA ma;
+            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, odd16)
+            MatB mb;
+            QG_CMATQ_Q8_DECODE_HALF(mb, d0, pq0)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+            QG_CMATQ_Q8_DECODE_HALF(mb, d1, pq1)
+            acc1 = coopMatMulAdd(ma, mb, acc1);
+        }
+        {
+            uint pq0[4], pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                pq0[c] = uint(w16.v[wrow0[c] + q1o]);
+                pq1[c] = uint(w16.v[wrow1[c] + q1o]);
+            }
+            MatA ma;
+            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, odd16)
+            MatB mb;
+            QG_CMATQ_Q8_DECODE_HALF(mb, d0, pq0)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+            QG_CMATQ_Q8_DECODE_HALF(mb, d1, pq1)
+            acc1 = coopMatMulAdd(ma, mb, acc1);
+        }
+    }
+#endif
+
+#if CMATQ_SK == 1
+    QG_CMATQ_STORE(acc0, 0u)
+#if CMATQ_NB >= 2
+    QG_CMATQ_STORE(acc1, 1u)
+#endif
+#else
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint row = lane_row + h;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                cmatq_red[sg][row][lane_col + j] = acc0[4u * h + j];
+            }
+        }
+    }
+    barrier();
+    const uint total_out = M * CMATQ_ROWS;
+    for (uint idx = gl_LocalInvocationIndex; idx < total_out; idx += uint(CMATQ_SK) * 32u) {
+        const uint row = idx >> 4u;
+        const uint lc = idx & 15u;
+        const uint col = col0 + lc;
+        if (col < N) {
+            float sum = 0.0;
+            [[unroll]] for (uint s = 0u; s < uint(CMATQ_SK); s++) sum += cmatq_red[s][row][lc];
+            if (out_bf) {
+                U16(Y_addr + 2u * (uint64_t(row) * y_stride + uint64_t(col))).v[0] = bf16_bits(sum);
+            } else {
+                F32(Y_addr + 4u * (uint64_t(row) * y_stride + uint64_t(col))).v[0] = sum;
+            }
+        }
+    }
+#endif
+}
+#endif
