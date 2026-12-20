@@ -247,7 +247,7 @@ impl<'a> MlxReader<'a> {
                 .chunks_exact(2)
                 .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())
                 .collect(),
-            SafetensorsDType::Other(s) if s == "F16" => raw
+            SafetensorsDType::F16 => raw
                 .chunks_exact(2)
                 .map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32())
                 .collect(),
@@ -302,7 +302,7 @@ impl<'a> MlxReader<'a> {
     /// compressor `ape`).
     pub fn tensor_f16(&mut self, name: &str, expected_len: usize) -> Result<Tensor> {
         let meta = self.meta(name)?;
-        if matches!(&meta.dtype, SafetensorsDType::Other(s) if s == "F16") {
+        if meta.dtype == SafetensorsDType::F16 {
             let numel: usize = meta.shape.iter().product();
             ensure!(
                 numel == expected_len,
@@ -368,16 +368,18 @@ impl<'a> MlxReader<'a> {
                     wm.dtype
                 );
                 ensure!(
-                    sm.dtype == SafetensorsDType::BF16,
-                    "{s_name}: expected BF16, got {:?}",
+                    matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+                    "{s_name}: expected BF16 or F16, got {:?}",
                     sm.dtype
                 );
                 let bm = self.meta(&b_name)?;
                 ensure!(
-                    bm.dtype == SafetensorsDType::BF16,
-                    "{b_name}: expected BF16, got {:?}",
+                    matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+                    "{b_name}: expected BF16 or F16, got {:?}",
                     bm.dtype
                 );
+                let s_is_f16 = sm.dtype == SafetensorsDType::F16;
+                let b_is_f16 = bm.dtype == SafetensorsDType::F16;
                 ensure!(
                     expected_cols.is_multiple_of(32),
                     "{base}: affine cols {expected_cols} not divisible by 32"
@@ -389,10 +391,20 @@ impl<'a> MlxReader<'a> {
                 );
                 let bits = w_last / block_words;
                 let codes = self.read_to_gpu(&w_name, &[w_rows, w_last], DType::U32)?;
-                let scales =
-                    self.read_to_gpu(&s_name, &[s_rows, s_last], DType::BF16)?;
-                let biases =
-                    self.read_to_gpu(&b_name, &[s_rows, s_last], DType::BF16)?;
+                let scales = if s_is_f16 {
+                    let mut raw = self.ckpt.read(&s_name)?;
+                    crate::weights::f16_bytes_to_bf16_in_place(&mut raw);
+                    self.alloc_bytes(&raw, &[s_rows, s_last], DType::BF16)?
+                } else {
+                    self.read_to_gpu(&s_name, &[s_rows, s_last], DType::BF16)?
+                };
+                let biases = if b_is_f16 {
+                    let mut raw = self.ckpt.read(&b_name)?;
+                    crate::weights::f16_bytes_to_bf16_in_place(&mut raw);
+                    self.alloc_bytes(&raw, &[s_rows, s_last], DType::BF16)?
+                } else {
+                    self.read_to_gpu(&b_name, &[s_rows, s_last], DType::BF16)?
+                };
                 let qw = QuantWeights { codes, scales, biases, group_size, bits };
                 return QWeight::from_mlx(qw);
             }
@@ -453,7 +465,7 @@ impl<'a> MlxReader<'a> {
         let (dtype, gty) = match &wm.dtype {
             SafetensorsDType::BF16 => (DType::BF16, GgmlType::Bf16),
             SafetensorsDType::F32 => (DType::F32, GgmlType::F32),
-            SafetensorsDType::Other(s) if s == "F16" => (DType::F16, GgmlType::F16),
+            SafetensorsDType::F16 => (DType::F16, GgmlType::F16),
             other => bail!("{w_name}: unsupported unquantized dtype {other:?}"),
         };
         let t = self.read_to_gpu(&w_name, &[rows * cols], dtype)?;
@@ -493,7 +505,7 @@ impl<'a> MlxReader<'a> {
                 let t = self.read_to_gpu(&name, &[hc_mix * hc_dim], DType::BF16)?;
                 QWeight::new(t, GgmlType::Bf16, hc_dim, hc_mix)
             }
-            SafetensorsDType::Other(s) if s == "F16" => {
+            SafetensorsDType::F16 => {
                 let t = self.read_to_gpu(&name, &[hc_mix * hc_dim], DType::F16)?;
                 QWeight::new(t, GgmlType::F16, hc_dim, hc_mix)
             }

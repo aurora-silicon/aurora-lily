@@ -26,7 +26,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::bf16;
+use half::{bf16, f16};
 use serde_json::Value;
 
 use super::config::{Config, k_rot_of, resolve_kv_source};
@@ -780,6 +780,37 @@ impl<'a> MlxLoader<'a> {
         Tensor::from_buffer(buf, shape, dtype)
     }
 
+    fn read_bf16_to_buffer(&self, name: &str, shape: &[usize]) -> Result<Tensor> {
+        self.mark(name);
+        let meta = self.require(name)?;
+        match meta.dtype {
+            SafetensorsDType::BF16 => self.read_to_buffer(name, shape, DType::BF16),
+            SafetensorsDType::F16 => {
+                let buf = self.ctx.new_buffer(meta.byte_len())?;
+                self.ckpt.read_with(name, |m| {
+                    // SAFETY: freshly allocated shared buffer of exactly `m.byte_len()` bytes.
+                    Ok(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            buf.contents().as_ptr().cast::<u8>(),
+                            m.byte_len(),
+                        )
+                    })
+                })?;
+                // SAFETY: freshly allocated buffer not yet shared with the GPU.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        buf.contents().as_ptr().cast::<u8>(),
+                        meta.byte_len(),
+                    )
+                };
+                crate::weights::f16_bytes_to_bf16_in_place(dst);
+                self.buffers.borrow_mut().push(buf.clone());
+                Tensor::from_buffer(buf, shape, DType::BF16)
+            }
+            ref other => bail!("{name} has dtype {other:?}, expected BF16 or F16"),
+        }
+    }
+
     fn read_f32_vec(&self, name: &str, expected_numel: usize) -> Result<Vec<f32>> {
         self.mark(name);
         let meta = self.require(name)?;
@@ -799,7 +830,13 @@ impl<'a> MlxLoader<'a> {
                 .chunks_exact(2)
                 .map(|c| bf16::from_le_bytes(c.try_into().expect("2 bytes")).to_f32())
                 .collect()),
-            ref other => bail!("{name} has dtype {other:?}, expected F32 or BF16"),
+            SafetensorsDType::F16 => Ok(raw
+                .chunks_exact(2)
+                .map(|c| f16::from_le_bytes(c.try_into().expect("2 bytes")).to_f32())
+                .collect()),
+            ref other => {
+                bail!("{name} has dtype {other:?}, expected F32, BF16, or F16")
+            }
         }
     }
 
@@ -849,12 +886,20 @@ impl<'a> MlxLoader<'a> {
             "{w_name} has shape {:?}, expected [{rows}, {cols}]",
             wm.shape
         );
-        let (dt, ty) = match wm.dtype {
-            SafetensorsDType::BF16 => (DType::BF16, GgmlType::Bf16),
-            SafetensorsDType::F32 => (DType::F32, GgmlType::F32),
+        let (t, ty) = match wm.dtype {
+            SafetensorsDType::BF16 => (
+                self.read_to_buffer(&w_name, &[rows, cols], DType::BF16)?,
+                GgmlType::Bf16,
+            ),
+            SafetensorsDType::F16 => {
+                (self.read_bf16_to_buffer(&w_name, &[rows, cols])?, GgmlType::Bf16)
+            }
+            SafetensorsDType::F32 => (
+                self.read_to_buffer(&w_name, &[rows, cols], DType::F32)?,
+                GgmlType::F32,
+            ),
             ref other => bail!("{w_name} has unsupported unquantized dtype {other:?}"),
         };
-        let t = self.read_to_buffer(&w_name, &[rows, cols], dt)?;
         QWeight::new(t, ty, cols, rows)
     }
 
@@ -875,8 +920,9 @@ impl<'a> MlxLoader<'a> {
             wm.dtype
         );
         ensure!(
-            sm.dtype == SafetensorsDType::BF16 && bm.dtype == SafetensorsDType::BF16,
-            "{s_name}/{b_name} must be BF16, got {:?}/{:?}",
+            matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                && matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{s_name}/{b_name} must be BF16 or F16, got {:?}/{:?}",
             sm.dtype,
             bm.dtype
         );
@@ -894,8 +940,8 @@ impl<'a> MlxLoader<'a> {
             cols,
         )?;
         let codes = self.read_to_buffer(w_name, &[rows, wm.shape[1]], DType::U32)?;
-        let scales = self.read_to_buffer(s_name, &[rows, cols / gs], DType::BF16)?;
-        let biases = self.read_to_buffer(b_name, &[rows, cols / gs], DType::BF16)?;
+        let scales = self.read_bf16_to_buffer(s_name, &[rows, cols / gs])?;
+        let biases = self.read_bf16_to_buffer(b_name, &[rows, cols / gs])?;
         Ok(QuantWeights { codes, scales, biases, group_size: gs, bits })
     }
 
@@ -989,6 +1035,8 @@ impl<'a> MlxLoader<'a> {
         g_file.seek(SeekFrom::Start(gm.start()))?;
         u_file.seek(SeekFrom::Start(um.start()))?;
 
+        let g_is_f16 = dtype == DType::BF16 && gm.dtype == SafetensorsDType::F16;
+        let u_is_f16 = dtype == DType::BF16 && um.dtype == SafetensorsDType::F16;
         let base = buf.contents().as_ptr().cast::<u8>();
         for e in 0..n_expert {
             let g_off = (2 * e) * expert_bytes;
@@ -1001,12 +1049,18 @@ impl<'a> MlxLoader<'a> {
             g_file
                 .read_exact(g_dst)
                 .with_context(|| format!("reading {g_name} expert {e}"))?;
+            if g_is_f16 {
+                crate::weights::f16_bytes_to_bf16_in_place(g_dst);
+            }
             let u_dst = unsafe {
                 core::slice::from_raw_parts_mut(base.add(u_off), expert_bytes)
             };
             u_file
                 .read_exact(u_dst)
                 .with_context(|| format!("reading {u_name} expert {e}"))?;
+            if u_is_f16 {
+                crate::weights::f16_bytes_to_bf16_in_place(u_dst);
+            }
         }
         self.buffers.borrow_mut().push(buf.clone());
         Tensor::from_buffer(buf, &[n_expert * 2 * ff, cols], dtype)
@@ -1104,12 +1158,21 @@ impl<'a> MlxLoader<'a> {
                     let ubm = self.require(&ub)?;
                     ensure!(
                         gwm.dtype == SafetensorsDType::U32
-                            && gsm.dtype == SafetensorsDType::BF16
-                            && gbm.dtype == SafetensorsDType::BF16
-                            && ubm.dtype == SafetensorsDType::BF16
+                            && matches!(
+                                gsm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && matches!(
+                                gbm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && matches!(
+                                ubm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
                             && gbm.shape == gsm.shape
                             && ubm.shape == usm.shape,
-                        "{g_base}/{u_base}: affine scales/biases must be matching BF16"
+                        "{g_base}/{u_base}: affine scales/biases must be matching BF16/F16"
                     );
                     let (bits, group_size) = infer_affine_spec(
                         &gw,
@@ -1167,7 +1230,9 @@ impl<'a> MlxLoader<'a> {
                     uwm.shape
                 );
                 let (dt, ty, elem) = match gwm.dtype {
-                    SafetensorsDType::BF16 => (DType::BF16, GgmlType::Bf16, 2),
+                    SafetensorsDType::BF16 | SafetensorsDType::F16 => {
+                        (DType::BF16, GgmlType::Bf16, 2)
+                    }
                     SafetensorsDType::F32 => (DType::F32, GgmlType::F32, 4),
                     ref other => bail!("{gw} unsupported dtype {other:?}"),
                 };
@@ -1234,10 +1299,16 @@ impl<'a> MlxLoader<'a> {
                     let dbm = self.require(&db)?;
                     ensure!(
                         dwm.dtype == SafetensorsDType::U32
-                            && dsm.dtype == SafetensorsDType::BF16
-                            && dbm.dtype == SafetensorsDType::BF16
+                            && matches!(
+                                dsm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && matches!(
+                                dbm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
                             && dbm.shape == dsm.shape,
-                        "{d_base}: affine scales/biases must be matching BF16"
+                        "{d_base}: affine scales/biases must be matching BF16/F16"
                     );
                     let (bits, group_size) = infer_affine_spec(
                         &dw,
@@ -1253,10 +1324,8 @@ impl<'a> MlxLoader<'a> {
                         &[flat_rows, dwm.shape[2]],
                         DType::U32,
                     )?;
-                    let scales =
-                        self.read_to_buffer(&ds, &[flat_rows, s_cols], DType::BF16)?;
-                    let biases =
-                        self.read_to_buffer(&db, &[flat_rows, s_cols], DType::BF16)?;
+                    let scales = self.read_bf16_to_buffer(&ds, &[flat_rows, s_cols])?;
+                    let biases = self.read_bf16_to_buffer(&db, &[flat_rows, s_cols])?;
                     QWeight::from_mlx(QuantWeights {
                         codes,
                         scales,
@@ -1271,12 +1340,21 @@ impl<'a> MlxLoader<'a> {
                     "{dw} shape {:?}, expected [{n_expert}, {hidden}, {ff}]",
                     dwm.shape
                 );
-                let (dt, ty) = match dwm.dtype {
-                    SafetensorsDType::BF16 => (DType::BF16, GgmlType::Bf16),
-                    SafetensorsDType::F32 => (DType::F32, GgmlType::F32),
+                let (t, ty) = match dwm.dtype {
+                    SafetensorsDType::BF16 => (
+                        self.read_to_buffer(&dw, &[flat_rows, ff], DType::BF16)?,
+                        GgmlType::Bf16,
+                    ),
+                    SafetensorsDType::F16 => (
+                        self.read_bf16_to_buffer(&dw, &[flat_rows, ff])?,
+                        GgmlType::Bf16,
+                    ),
+                    SafetensorsDType::F32 => (
+                        self.read_to_buffer(&dw, &[flat_rows, ff], DType::F32)?,
+                        GgmlType::F32,
+                    ),
                     ref other => bail!("{dw} unsupported dtype {other:?}"),
                 };
-                let t = self.read_to_buffer(&dw, &[flat_rows, ff], dt)?;
                 QWeight::new(t, ty, ff, flat_rows)?
             }
         };

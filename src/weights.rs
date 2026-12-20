@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result, ensure};
-use half::bf16;
+use half::{bf16, f16};
 
 use crate::config::QuantizationConfig;
 use crate::metal::MetalContext;
@@ -235,6 +235,7 @@ pub struct MoeWeights {
 fn to_dtype(dtype: &SafetensorsDType) -> Result<DType> {
     match dtype {
         SafetensorsDType::BF16 => Ok(DType::BF16),
+        SafetensorsDType::F16 => Ok(DType::F16),
         SafetensorsDType::F32 => Ok(DType::F32),
         SafetensorsDType::U32 => Ok(DType::U32),
         SafetensorsDType::U8 | SafetensorsDType::F8E4M3 | SafetensorsDType::I64 => {
@@ -330,14 +331,39 @@ impl Loader<'_> {
         Tensor::from_buffer(buf, &shape, dtype)
     }
 
-    /// Like [`Self::tensor`] but upcasts BF16 to F32 host-side — for the few
+    /// Like [`Self::tensor`] but upcasts BF16/F16 to F32 host-side — for the few
     /// small parameters whose kernels want f32 while mlx checkpoints store
-    /// bf16 (the GDN GatedNorm weight).
+    /// bf16 or f16 (the GDN GatedNorm weight).
     pub(crate) fn tensor_f32(&self, name: &str) -> Result<Tensor> {
         let t = self.tensor(name)?;
         match t.dtype() {
             DType::F32 => Ok(t),
-            DType::BF16 => Tensor::from_f32(self.ctx, &t.to_f32()?, t.shape()),
+            DType::BF16 | DType::F16 => {
+                Tensor::from_f32(self.ctx, &t.to_f32()?, t.shape())
+            }
+            other => anyhow::bail!("{name} is {other:?}, expected float"),
+        }
+    }
+
+    /// Reads a float tensor (`BF16`, `F16`, or `F32`) into a `BF16` device
+    /// tensor, converting `F16` and `F32` on load.
+    pub(crate) fn tensor_bf16(&self, name: &str) -> Result<Tensor> {
+        let t = self.tensor(name)?;
+        match t.dtype() {
+            DType::BF16 => Ok(t),
+            DType::F16 => {
+                let buf = self.ctx.new_buffer(t.numel() * DType::BF16.size())?;
+                // SAFETY: freshly allocated shared buffer of exactly numel * 2 bytes.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        buf.contents().as_ptr().cast::<u8>(),
+                        t.numel() * 2,
+                    )
+                };
+                f16_bytes_to_bf16(t.raw_bytes(), dst);
+                Tensor::from_buffer(buf, t.shape(), DType::BF16)
+            }
+            DType::F32 => Tensor::from_f32_as_bf16(self.ctx, &t.to_f32()?, t.shape()),
             other => anyhow::bail!("{name} is {other:?}, expected float"),
         }
     }
@@ -423,7 +449,7 @@ impl Loader<'_> {
         Ok(out)
     }
 
-    /// Consumes a scalar BF16 `weight_scale` tensor and verifies it equals 1.0.
+    /// Consumes a scalar BF16/F16 `weight_scale` tensor and verifies it equals 1.0.
     pub(crate) fn check_weight_scale_one(&self, name: &str) -> Result<()> {
         self.consumed.borrow_mut().insert(name.to_string());
         let meta = self
@@ -431,8 +457,8 @@ impl Loader<'_> {
             .meta(name)
             .with_context(|| format!("tensor {name} not in checkpoint"))?;
         ensure!(
-            meta.dtype == SafetensorsDType::BF16,
-            "{name} is {:?}, expected BF16",
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{name} is {:?}, expected BF16 or F16",
             meta.dtype
         );
         ensure!(
@@ -441,7 +467,15 @@ impl Loader<'_> {
             meta.shape
         );
         let bytes = self.ckpt.read(name)?;
-        let val = bf16::from_le_bytes(bytes[..2].try_into().expect("2 bytes")).to_f32();
+        let val = match meta.dtype {
+            SafetensorsDType::BF16 => {
+                bf16::from_le_bytes(bytes[..2].try_into().expect("2 bytes")).to_f32()
+            }
+            SafetensorsDType::F16 => {
+                f16::from_le_bytes(bytes[..2].try_into().expect("2 bytes")).to_f32()
+            }
+            _ => unreachable!(),
+        };
         ensure!(
             (val - 1.0).abs() < 1e-6,
             "{name} = {val}; only weight_scale == 1.0 is supported"
@@ -449,7 +483,7 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// Loads an unquantized BF16 `[rows, cols]` projection as a single-part
+    /// Loads an unquantized BF16/F16 `[rows, cols]` projection as a single-part
     /// [`LinearWeights::Gguf`] (`GgmlType::Bf16`) so existing BF16 dispatch
     /// paths handle it without new kernels.
     pub(crate) fn linear_bf16(
@@ -459,8 +493,7 @@ impl Loader<'_> {
         cols: usize,
     ) -> Result<LinearWeights> {
         let name = format!("{base}.weight");
-        let t = self.tensor(&name)?;
-        ensure!(t.dtype() == DType::BF16, "{name} must be BF16, got {:?}", t.dtype());
+        let t = self.tensor_bf16(&name)?;
         expect_shape(&t, &[rows, cols], &name)?;
         let q = crate::kernels::qwen_gguf::QWeight::new(
             t,
@@ -471,10 +504,11 @@ impl Loader<'_> {
         Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
     }
 
-    /// Loads several `[n_i, k]` BF16 tensors with possibly different group sizes
-    /// (all powers of two `>= min_gs`) into one `[sum(n_i), k / min_gs]` buffer,
-    /// repeating each coarser group value `gs_i / min_gs` times so fused
-    /// projections remain mathematically bit-identical.
+    /// Loads several `[n_i, k]` BF16/F16 tensors with possibly different group
+    /// sizes (all powers of two `>= min_gs`) into one `[sum(n_i), k / min_gs]`
+    /// BF16 buffer, converting `F16 -> BF16` and repeating each coarser group
+    /// value `gs_i / min_gs` times so fused projections remain mathematically
+    /// identical.
     fn concat_rows_upscaled(
         &self,
         names: &[String],
@@ -492,7 +526,10 @@ impl Loader<'_> {
                 .meta(name)
                 .with_context(|| format!("tensor {name} not in checkpoint"))?;
             let d = to_dtype(&meta.dtype)?;
-            ensure!(d == DType::BF16, "{name} must be BF16, got {d:?}");
+            ensure!(
+                matches!(d, DType::BF16 | DType::F16),
+                "{name} must be BF16 or F16, got {d:?}"
+            );
             let src_cols = k / gs;
             ensure!(
                 meta.shape.len() >= 2 && *meta.shape.last().expect("shape") == src_cols,
@@ -500,14 +537,14 @@ impl Loader<'_> {
                 meta.shape
             );
             let rows = meta.shape[..meta.shape.len() - 1].iter().product::<usize>();
-            meta_rows.push((rows, src_cols, gs / min_gs));
+            meta_rows.push((rows, src_cols, gs / min_gs, d));
             total_rows += rows;
         }
         let buf = self.ctx.new_buffer(total_rows * target_cols * DType::BF16.size())?;
         let mut byte_offset = 0usize;
-        for (name, (rows, src_cols, repeat)) in names.iter().zip(meta_rows) {
+        for (name, (rows, src_cols, repeat, d)) in names.iter().zip(meta_rows) {
             let dst_bytes = rows * target_cols * 2;
-            if repeat == 1 {
+            if repeat == 1 && d == DType::BF16 {
                 self.ckpt.read_with(name, |meta| {
                     let start = byte_offset;
                     // SAFETY: freshly allocated shared buffer; [start, start + byte_len)
@@ -529,7 +566,17 @@ impl Loader<'_> {
                         dst_bytes,
                     )
                 };
-                upscale_bf16_groups(&raw, dst, rows, src_cols, repeat);
+                if d == DType::F16 {
+                    if repeat == 1 {
+                        f16_bytes_to_bf16(&raw, dst);
+                    } else {
+                        let mut bf = vec![0u8; raw.len()];
+                        f16_bytes_to_bf16(&raw, &mut bf);
+                        upscale_bf16_groups(&bf, dst, rows, src_cols, repeat);
+                    }
+                } else {
+                    upscale_bf16_groups(&raw, dst, rows, src_cols, repeat);
+                }
             }
             byte_offset += dst_bytes;
         }
@@ -734,9 +781,12 @@ impl Loader<'_> {
                 .with_context(|| format!("tensor {} not in checkpoint", biases[i]))?;
             ensure!(wm.dtype == SafetensorsDType::U32, "quantized codes must be U32");
             ensure!(
-                sm.dtype == SafetensorsDType::BF16
-                    && bm.dtype == SafetensorsDType::BF16,
-                "quantized scales/biases must be BF16"
+                matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                    && matches!(
+                        bm.dtype,
+                        SafetensorsDType::BF16 | SafetensorsDType::F16
+                    ),
+                "quantized scales/biases must be BF16 or F16"
             );
             ensure!(
                 wm.shape.len() >= 2 && sm.shape.len() >= 2 && bm.shape == sm.shape,
@@ -853,18 +903,8 @@ impl Loader<'_> {
             self.concat_rows(&weights, src_bits[0].1)?
         };
 
-        let (scales, biases) = if group_sizes.iter().all(|&g| g == min_gs) {
-            let target_cols = k / min_gs;
-            (
-                self.concat_rows(&scales, target_cols)?,
-                self.concat_rows(&biases, target_cols)?,
-            )
-        } else {
-            (
-                self.concat_rows_upscaled(&scales, &group_sizes, min_gs, k)?,
-                self.concat_rows_upscaled(&biases, &group_sizes, min_gs, k)?,
-            )
-        };
+        let scales = self.concat_rows_upscaled(&scales, &group_sizes, min_gs, k)?;
+        let biases = self.concat_rows_upscaled(&biases, &group_sizes, min_gs, k)?;
         Ok(LinearWeights::Affine(QuantWeights {
             codes,
             scales,
@@ -882,18 +922,30 @@ impl Loader<'_> {
         let bytes = self.ckpt.read(name)?;
         let meta =
             self.ckpt.meta(name).with_context(|| format!("tensor {name} missing"))?;
-        ensure!(meta.dtype == SafetensorsDType::BF16, "conv weight must be BF16");
+        ensure!(
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "conv weight must be BF16 or F16"
+        );
         ensure!(
             meta.shape.len() == 3 && (meta.shape[1] == 1 || meta.shape[2] == 1),
             "conv weight shape {:?} != [C, 1, KD] or [C, KD, 1]",
             meta.shape
         );
         let (c, kd) = (meta.shape[0], meta.shape[1].max(meta.shape[2]));
-        let src: &[bf16] = bytemuck::cast_slice(&bytes);
         let mut transposed = vec![bf16::from_f32(0.0); kd * c];
-        for ch in 0..c {
-            for t in 0..kd {
-                transposed[t * c + ch] = src[ch * kd + t];
+        if meta.dtype == SafetensorsDType::F16 {
+            let src: &[f16] = bytemuck::cast_slice(&bytes);
+            for ch in 0..c {
+                for t in 0..kd {
+                    transposed[t * c + ch] = bf16::from_f32(src[ch * kd + t].to_f32());
+                }
+            }
+        } else {
+            let src: &[bf16] = bytemuck::cast_slice(&bytes);
+            for ch in 0..c {
+                for t in 0..kd {
+                    transposed[t * c + ch] = src[ch * kd + t];
+                }
             }
         }
         Tensor::from_bytes(
@@ -1029,6 +1081,26 @@ pub(crate) fn unpack_q6_to_q8_bytes(
         dst_chunk[15] = ((w2 >> 26) & 0x3F) as u8;
     }
     Ok(())
+}
+
+/// Converts little-endian IEEE 754 `f16` bytes into little-endian `bf16` bytes.
+pub(crate) fn f16_bytes_to_bf16(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    debug_assert!(src.len().is_multiple_of(2));
+    for (s, d) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
+        let v = f16::from_le_bytes([s[0], s[1]]).to_f32();
+        d.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+}
+
+/// Converts little-endian IEEE 754 `f16` bytes into little-endian `bf16` bytes
+/// in place.
+pub(crate) fn f16_bytes_to_bf16_in_place(buf: &mut [u8]) {
+    debug_assert!(buf.len().is_multiple_of(2));
+    for elem in buf.chunks_exact_mut(2) {
+        let v = f16::from_le_bytes([elem[0], elem[1]]).to_f32();
+        elem.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
 }
 
 /// Repeats each BF16 group value in `[rows, src_cols]` `repeat` times along

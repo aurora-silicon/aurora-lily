@@ -1179,12 +1179,15 @@ fn check_1d_or_flat_float(
         return;
     };
     consumed.insert(name.into());
-    if !matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F32) {
+    if !matches!(
+        meta.dtype,
+        SafetensorsDType::BF16 | SafetensorsDType::F16 | SafetensorsDType::F32
+    ) {
         errors.push(ValidationError::DTypeMismatch {
             context: ctx.into(),
             name: name.into(),
             found: format!("{:?}", meta.dtype),
-            expected: "BF16 | F32".into(),
+            expected: "BF16 | F16 | F32".into(),
         });
         return;
     }
@@ -1566,12 +1569,15 @@ fn check_1d_float(
         return;
     };
     consumed.insert(name.to_string());
-    if !matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F32) {
+    if !matches!(
+        meta.dtype,
+        SafetensorsDType::BF16 | SafetensorsDType::F16 | SafetensorsDType::F32
+    ) {
         errors.push(ValidationError::DTypeMismatch {
             context: ctx.into(),
             name: name.into(),
             found: format!("{:?}", meta.dtype),
-            expected: "BF16 or F32".into(),
+            expected: "BF16, F16, or F32".into(),
         });
     }
     if meta.shape != [expected_len] {
@@ -1715,21 +1721,21 @@ fn check_linear_or_bf16(
             });
             return None;
         }
-        if sm.dtype != SafetensorsDType::BF16 {
+        if !matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16) {
             errors.push(ValidationError::DTypeMismatch {
                 context: ctx.into(),
                 name: s_name.clone(),
                 found: format!("{:?}", sm.dtype),
-                expected: "BF16".into(),
+                expected: "BF16 | F16".into(),
             });
             return None;
         }
-        if bm.dtype != SafetensorsDType::BF16 {
+        if !matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16) {
             errors.push(ValidationError::DTypeMismatch {
                 context: ctx.into(),
                 name: b_name.clone(),
                 found: format!("{:?}", bm.dtype),
-                expected: "BF16".into(),
+                expected: "BF16 | F16".into(),
             });
             return None;
         }
@@ -1806,12 +1812,12 @@ fn check_linear_or_bf16(
         Some(storage)
     } else {
         consumed.insert(w_name.clone());
-        if wm.dtype != SafetensorsDType::BF16 {
+        if !matches!(wm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16) {
             errors.push(ValidationError::DTypeMismatch {
                 context: ctx.into(),
                 name: w_name.clone(),
                 found: format!("{:?}", wm.dtype),
-                expected: "BF16 (or U32 with .scales/.biases)".into(),
+                expected: "BF16 | F16 (or U32 with .scales/.biases)".into(),
             });
             return None;
         }

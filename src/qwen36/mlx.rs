@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use half::bf16;
+use half::{bf16, f16};
 
 use super::config::{Config, is_mlx_model_type};
 use super::model::{AttnW, FfnW, GdnW, LayerW, Mixer, MoeW, Qwen36Model};
@@ -361,7 +361,7 @@ fn detect_shift_norm_one(ckpt: &Checkpoint, cfg: &Config, prefix: &str) -> bool 
     true
 }
 
-/// Reads a BF16 or F32 safetensors tensor straight into a host `Vec<f32>`.
+/// Reads a BF16, F16, or F32 safetensors tensor straight into a host `Vec<f32>`.
 fn read_as_f32(loader: &Loader<'_>, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
     loader.mark_consumed(name);
     let ckpt = loader.checkpoint();
@@ -375,7 +375,10 @@ fn read_as_f32(loader: &Loader<'_>, name: &str) -> Result<(Vec<f32>, Vec<usize>)
             .iter()
             .map(|v| v.to_f32())
             .collect(),
-        ref other => bail!("{name} has dtype {other:?}, expected BF16 or F32"),
+        SafetensorsDType::F16 => {
+            bytemuck::cast_slice::<u8, f16>(&bytes).iter().map(|v| v.to_f32()).collect()
+        }
+        ref other => bail!("{name} has dtype {other:?}, expected BF16, F16, or F32"),
     };
     Ok((vals, shape))
 }

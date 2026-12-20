@@ -250,7 +250,7 @@ fn probe_storage(
         };
         let group_size = in_features / s_cols;
         Some(WeightStorage::Affine { bits, group_size })
-    } else if wm.dtype == SafetensorsDType::BF16 {
+    } else if matches!(wm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16) {
         Some(WeightStorage::Bf16)
     } else {
         None

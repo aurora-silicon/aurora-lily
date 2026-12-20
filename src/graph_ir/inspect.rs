@@ -423,6 +423,7 @@ fn is_likely_q8_vs_q4(w_cols: usize, s_cols: usize) -> bool {
 fn dtype_str(dtype: &SafetensorsDType) -> String {
     match dtype {
         SafetensorsDType::BF16 => "BF16".into(),
+        SafetensorsDType::F16 => "F16".into(),
         SafetensorsDType::F32 => "F32".into(),
         SafetensorsDType::U32 => "U32".into(),
         SafetensorsDType::U8 => "U8".into(),
