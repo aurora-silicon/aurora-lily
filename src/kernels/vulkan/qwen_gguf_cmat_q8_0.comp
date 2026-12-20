@@ -5,9 +5,10 @@
 //
 // Activations X are already BF16, so `U32x2RO` loads feed `MatA` directly
 // with zero F32->BF16 conversion (and `r0 == r1` skips half the X loads for
-// small M). Weights are decoded straight from Q8_0 blocks via signed-32-bit
-// `CmatU16RO` indices into a single BF16 `MatB` tile with zero shared memory
-// for weights.
+// small M). Every signed int8 weight q in [-128, 127] is exact in BF16, so
+// each 32-element Q8_0 block accumulates raw `A * q` into a fresh FP32
+// `MatC` tile and applies the exact FP32 block scale `d` via `fma`, keeping
+// full FP32 scale precision with zero shared memory for weights.
 //
 // Bit-exact row invariance across M in 1..=16: every row i in 0..M computes
 // the same coopMatMulAdd sequence and deterministic Split-K reduction order
@@ -77,13 +78,12 @@ float cmatq_h2f(uint bits) { return unpackHalf2x16(bits).x; }
         }                                                                             \
     }
 
-#define QG_CMATQ_Q8_DECODE_HALF(mb, d_arr, q_arr)                                     \
+#define QG_CMATQ_Q8_RAW_HALF(mb, q_arr)                                               \
     {                                                                                 \
         [[unroll]] for (uint c = 0u; c < 4u; c++) {                                   \
-            const float d = (d_arr)[c];                                               \
             const int q = int((q_arr)[c]);                                            \
-            (mb)[c]      = bf16_native(d * float(bitfieldExtract(q, 0, 8)));          \
-            (mb)[4u + c] = bf16_native(d * float(bitfieldExtract(q, 8, 8)));          \
+            (mb)[c]      = bf16_native(float(bitfieldExtract(q, 0, 8)));              \
+            (mb)[4u + c] = bf16_native(float(bitfieldExtract(q, 8, 8)));              \
         }                                                                             \
     }
 
@@ -183,29 +183,37 @@ void main() {
         const uint boff = blk * 17u;
         const uint q0o = boff + q_lane_u16;
         const uint q1o = q0o + 8u;
-        uint dh[4], pq0[4], pq1[4];
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            const uint rb = wrow0[c];
-            dh[c]  = uint(w16.v[rb + boff]);
-            pq0[c] = uint(w16.v[rb + q0o]);
-            pq1[c] = uint(w16.v[rb + q1o]);
-        }
-        float d[4];
-        [[unroll]] for (uint c = 0u; c < 4u; c++) d[c] = cmatq_h2f(dh[c]);
         const uint k4 = blk * 8u;
+        MatC blk_acc = MatC(0.0);
         {
+            uint pq0[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                pq0[c] = uint(w16.v[wrow0[c] + q0o]);
+            }
             MatA ma;
             QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, odd16)
             MatB mb;
-            QG_CMATQ_Q8_DECODE_HALF(mb, d, pq0)
-            acc0 = coopMatMulAdd(ma, mb, acc0);
+            QG_CMATQ_Q8_RAW_HALF(mb, pq0)
+            blk_acc = coopMatMulAdd(ma, mb, blk_acc);
         }
+        uint dh[4];
         {
+            uint pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                const uint rb = wrow0[c];
+                pq1[c] = uint(w16.v[rb + q1o]);
+                dh[c]  = uint(w16.v[rb + boff]);
+            }
             MatA ma;
             QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, odd16)
             MatB mb;
-            QG_CMATQ_Q8_DECODE_HALF(mb, d, pq1)
-            acc0 = coopMatMulAdd(ma, mb, acc0);
+            QG_CMATQ_Q8_RAW_HALF(mb, pq1)
+            blk_acc = coopMatMulAdd(ma, mb, blk_acc);
+        }
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const float dc = cmatq_h2f(dh[c]);
+            acc0[c]      = fma(dc, blk_acc[c],      acc0[c]);
+            acc0[4u + c] = fma(dc, blk_acc[4u + c], acc0[4u + c]);
         }
     }
 #else
@@ -213,44 +221,72 @@ void main() {
         const uint boff = blk * 17u;
         const uint q0o = boff + q_lane_u16;
         const uint q1o = q0o + 8u;
-        uint dh0[4], dh1[4];
+        uint dh0[4];
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             dh0[c] = uint(w16.v[wrow0[c] + boff]);
+        }
+#if CMATQ_NB >= 2
+        uint dh1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
             dh1[c] = uint(w16.v[wrow1[c] + boff]);
         }
-        float d0[4], d1[4];
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            d0[c] = cmatq_h2f(dh0[c]);
-            d1[c] = cmatq_h2f(dh1[c]);
-        }
+#endif
         const uint k4 = blk * 8u;
+        MatC blk_acc0 = MatC(0.0);
+#if CMATQ_NB >= 2
+        MatC blk_acc1 = MatC(0.0);
+#endif
         {
-            uint pq0[4], pq1[4];
+            uint pq0[4];
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 pq0[c] = uint(w16.v[wrow0[c] + q0o]);
+            }
+#if CMATQ_NB >= 2
+            uint pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 pq1[c] = uint(w16.v[wrow1[c] + q0o]);
             }
+#endif
             MatA ma;
             QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, odd16)
             MatB mb;
-            QG_CMATQ_Q8_DECODE_HALF(mb, d0, pq0)
-            acc0 = coopMatMulAdd(ma, mb, acc0);
-            QG_CMATQ_Q8_DECODE_HALF(mb, d1, pq1)
-            acc1 = coopMatMulAdd(ma, mb, acc1);
+            QG_CMATQ_Q8_RAW_HALF(mb, pq0)
+            blk_acc0 = coopMatMulAdd(ma, mb, blk_acc0);
+#if CMATQ_NB >= 2
+            QG_CMATQ_Q8_RAW_HALF(mb, pq1)
+            blk_acc1 = coopMatMulAdd(ma, mb, blk_acc1);
+#endif
         }
         {
-            uint pq0[4], pq1[4];
+            uint pq0[4];
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 pq0[c] = uint(w16.v[wrow0[c] + q1o]);
+            }
+#if CMATQ_NB >= 2
+            uint pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 pq1[c] = uint(w16.v[wrow1[c] + q1o]);
             }
+#endif
             MatA ma;
             QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, odd16)
             MatB mb;
-            QG_CMATQ_Q8_DECODE_HALF(mb, d0, pq0)
-            acc0 = coopMatMulAdd(ma, mb, acc0);
-            QG_CMATQ_Q8_DECODE_HALF(mb, d1, pq1)
-            acc1 = coopMatMulAdd(ma, mb, acc1);
+            QG_CMATQ_Q8_RAW_HALF(mb, pq0)
+            blk_acc0 = coopMatMulAdd(ma, mb, blk_acc0);
+#if CMATQ_NB >= 2
+            QG_CMATQ_Q8_RAW_HALF(mb, pq1)
+            blk_acc1 = coopMatMulAdd(ma, mb, blk_acc1);
+#endif
+        }
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const float dc0 = cmatq_h2f(dh0[c]);
+            acc0[c]      = fma(dc0, blk_acc0[c],      acc0[c]);
+            acc0[4u + c] = fma(dc0, blk_acc0[4u + c], acc0[4u + c]);
+#if CMATQ_NB >= 2
+            const float dc1 = cmatq_h2f(dh1[c]);
+            acc1[c]      = fma(dc1, blk_acc1[c],      acc1[c]);
+            acc1[4u + c] = fma(dc1, blk_acc1[4u + c], acc1[4u + c]);
+#endif
         }
     }
 #endif

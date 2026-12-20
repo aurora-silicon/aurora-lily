@@ -149,22 +149,26 @@ fn cmat_bf16_all_eligible(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CmatQ8Mode {
     Off,
-    /// Default: route `m = 9..=16` automatically, preserving all `m = 1..=8`
-    /// exact-F32 Q8_0 contracts and byte-equality guarantees against fused
-    /// SwiGLU / HC-inject and mixed Q8/BF16 dispatches.
+    /// `LILY_QG_CMAT_Q8_0=wide`: route `m = 9..=16` only, keeping `m = 1..=8`
+    /// on the scalar G16 Q8_0 kernels for A/B testing.
     WideOnly,
-    /// `LILY_QG_CMAT_Q8_0=all`: route `m = 1..=16` automatically for A/B testing.
+    /// Default: route `m = 1..=16` automatically through exact-F32-scale NAX
+    /// cooperative-matrix Q8_0 (`qwen_gguf_cmat_q8_0.comp`). Standalone and
+    /// partitioned mixed `gemv_sets` stay bit-for-bit row-invariant across
+    /// `m = 1..=16`; fused G16 epilogues (`gemv_q8_0_from_swiglu`,
+    /// `gemv_q8_0_hc_inject`) keep their own bit-invariant G16 reduction order
+    /// at `m = 1..=8` and agree to BF16/FP32 precision.
     All,
 }
 
 /// Cooperative-matrix Q8_0 GEMV/small-batch GEMM (`qwen_gguf_cmat_q8_0.comp`)
-/// mode (`LILY_QG_CMAT_Q8_0=0|all`; default routes `m = 9..=16`).
+/// mode (`LILY_QG_CMAT_Q8_0=0|wide|all`; default routes `m = 1..=16`).
 fn cmat_q8_0_mode() -> CmatQ8Mode {
     static MODE: std::sync::OnceLock<CmatQ8Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LILY_QG_CMAT_Q8_0").ok().as_deref() {
         Some("0") => CmatQ8Mode::Off,
-        Some("all") => CmatQ8Mode::All,
-        _ => CmatQ8Mode::WideOnly,
+        Some("wide") => CmatQ8Mode::WideOnly,
+        _ => CmatQ8Mode::All,
     })
 }
 
@@ -298,10 +302,36 @@ fn dispatch_cmat_q8_0_sets(
     x_row_stride: usize,
     y_row_stride: Option<usize>,
 ) -> Result<bool> {
+    dispatch_cmat_q8_0_sets_inner(
+        ctx,
+        pass,
+        x,
+        sets,
+        m,
+        x_row_stride,
+        y_row_stride,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cmat_q8_0_sets_inner(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    x_row_stride: usize,
+    y_row_stride: Option<usize>,
+    indirect: Option<&Tensor>,
+) -> Result<bool> {
     let y_row_stride = y_row_stride.filter(|&ys| ys != 0);
     let y_stride_ok =
         y_row_stride.is_none_or(|ys| sets.iter().all(|(w, _)| ys >= w.rows));
     if !y_stride_ok || !cmat_q8_0_all_eligible(ctx, sets, x, m, x_row_stride) {
+        return Ok(false);
+    }
+    if indirect.is_some() && cmat_q8_0_select(ctx, sets, x, m, x_row_stride).is_none() {
         return Ok(false);
     }
     // Validate every set's output capacity and dtype up front before
@@ -332,7 +362,7 @@ fn dispatch_cmat_q8_0_sets(
                     batch.push(sets[j]);
                 }
             }
-            let ok = dispatch_cmat_q8_0_sets(
+            let ok = dispatch_cmat_q8_0_sets_inner(
                 ctx,
                 pass,
                 x,
@@ -340,6 +370,7 @@ fn dispatch_cmat_q8_0_sets(
                 m,
                 x_row_stride,
                 y_row_stride,
+                None,
             )?;
             ensure!(ok, "partitioned cmat Q8_0 batch unexpectedly ineligible");
         }
@@ -384,6 +415,19 @@ fn dispatch_cmat_q8_0_sets(
     let params: [&[u8]; 10] =
         [&p_k, &p_m, &p_rb, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs, &p_ys, &p_bf];
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    #[cfg(target_os = "linux")]
+    if let Some(ind) = indirect {
+        pass.dispatch_indirect_at(
+            &pipeline,
+            &bindings,
+            &params,
+            ind.binding(),
+            (groups, 1, 1),
+            (tg_threads, 1, 1),
+        )?;
+        return Ok(true);
+    }
+    let _ = indirect;
     pass.dispatch_at(
         &pipeline,
         &bindings,
@@ -625,6 +669,13 @@ pub(crate) fn gemv_supports_part(
     {
         return true;
     }
+    if cmat_q8_0_auto_allowed(m)
+        && cmat_q8_0_weight_ok(p, p.cols)
+        && a.binding().1.is_multiple_of(4)
+        && cmat_q8_0_eligible_type(ctx, p.ty, p.cols, p.rows, m, p.cols)
+    {
+        return true;
+    }
     a.binding().1.is_multiple_of(4)
         && gemv_supports_g16_wide(ctx, p.ty, p.cols, p.rows, m)
 }
@@ -694,6 +745,12 @@ pub fn gemv_sets_groups_x(
     x_row_stride: usize,
 ) -> Result<usize> {
     if let Some((_, rows_per_tg, _)) = cmat_bf16_select(ctx, sets, x, m, x_row_stride) {
+        return Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum());
+    }
+    if cmat_q8_0_auto_allowed(m)
+        && let Some((_, rows_per_tg, _)) =
+            cmat_q8_0_select(ctx, sets, x, m, x_row_stride)
+    {
         return Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum());
     }
     let w0 = sets[0].0;
@@ -902,11 +959,112 @@ fn gemv_sets_inner(
             },
         );
     }
-    if indirect.is_none()
-        && cmat_q8_0_auto_allowed(m)
-        && dispatch_cmat_q8_0_sets(ctx, pass, x, sets, m, x_row_stride, y_row_stride)?
+    if cmat_q8_0_auto_allowed(m)
+        && dispatch_cmat_q8_0_sets_inner(
+            ctx,
+            pass,
+            x,
+            sets,
+            m,
+            x_row_stride,
+            y_row_stride,
+            indirect,
+        )?
     {
         return Ok(());
+    }
+    // Partition mixed Q8_0 + (BF16|F32) sets when Q8_0 is eligible for NAX
+    // and the companion sets can dispatch cleanly on their own (validated up
+    // front before encoding either half). Rare m=5..8 F32 shapes with
+    // other_split == 8 fall through to the combined G16 mixed kernel below.
+    if indirect.is_none()
+        && cmat_q8_0_auto_allowed(m)
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Q8_0)
+        && sets.iter().any(|(w, _)| w.ty != GgmlType::Q8_0)
+        && (sets.iter().all(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::Bf16))
+            || sets.iter().all(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::F32)))
+        && sets.iter().all(|(w, _)| w.cols == k)
+        && y_row_stride.is_none_or(|ys| sets.iter().all(|(w, _)| ys >= w.rows))
+    {
+        let q8_sets: Vec<(&QWeight, &Tensor)> =
+            sets.iter().copied().filter(|(w, _)| w.ty == GgmlType::Q8_0).collect();
+        let other_sets: Vec<(&QWeight, &Tensor)> =
+            sets.iter().copied().filter(|(w, _)| w.ty != GgmlType::Q8_0).collect();
+        if cmat_q8_0_all_eligible(ctx, &q8_sets, x, m, x_row_stride) {
+            let other_can_dispatch =
+                cmat_bf16_all_eligible(ctx, &other_sets, x, m, x_row_stride)
+                    || m <= GEMV_MAX_ROWS
+                    || (m <= GEMV_MAX_ROWS_WIDE && {
+                        let tasks = k / 32;
+                        let mut width = 32;
+                        while width > tasks {
+                            width /= 2;
+                        }
+                        let other_rows: usize =
+                            other_sets.iter().map(|(w, _)| w.rows).sum();
+                        let other_split =
+                            if other_rows < 1024 * width / 32 && tasks >= 128 {
+                                8
+                            } else {
+                                1
+                            };
+                        let other_w_aligned4 = other_sets
+                            .iter()
+                            .all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+                        g16_kernels_enabled()
+                            && other_split == 1
+                            && ctx.max_workgroup_invocations() >= 256
+                            && x_row_stride.is_multiple_of(4)
+                            && x.binding().1.is_multiple_of(4)
+                            && g16_gemv_name(
+                                other_sets[0].0.ty,
+                                k,
+                                m,
+                                other_rows,
+                                other_w_aligned4,
+                                ctx.shader_int8(),
+                            )
+                            .is_some()
+                    });
+            if other_can_dispatch {
+                for &(w, y) in sets {
+                    let stride = y_row_stride.unwrap_or(w.rows);
+                    ensure!(
+                        y.numel() >= (m - 1) * stride + w.rows,
+                        "GEMV output of {}",
+                        y.numel()
+                    );
+                    ensure!(
+                        matches!(y.dtype(), DType::BF16 | DType::F32),
+                        "GEMV output of {:?}",
+                        y.dtype()
+                    );
+                }
+                let ok = dispatch_cmat_q8_0_sets(
+                    ctx,
+                    pass,
+                    x,
+                    &q8_sets,
+                    m,
+                    x_row_stride,
+                    y_row_stride,
+                )?;
+                ensure!(
+                    ok,
+                    "partitioned mixed cmat Q8_0 batch unexpectedly ineligible"
+                );
+                return gemv_sets_inner(
+                    ctx,
+                    pass,
+                    x,
+                    &other_sets,
+                    m,
+                    x_row_stride,
+                    y_row_stride,
+                    None,
+                );
+            }
+        }
     }
     ensure!((1..=GEMV_MAX_ROWS_WIDE).contains(&m), "GEMV of {m} rows");
     let tasks = k / 32;
@@ -4415,6 +4573,218 @@ pub fn hc_read_fast_supports(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmatHcMode {
+    Off,
+    /// Default: NAX HC down (`n8_sk32`, 1024t/WG when supported, else `n8_sk16`) and NAX HC up.
+    Sk32,
+    /// `LILY_QG_CMAT_HC=sk16`: NAX HC down (`n8_sk16`, 512t/WG) and NAX HC up for A/B testing.
+    Sk16,
+    /// `LILY_QG_CMAT_HC=up`: NAX HC up only, keeping G16 scalar HC down for A/B testing.
+    UpOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn cmat_hc_mode() -> CmatHcMode {
+    static MODE: std::sync::OnceLock<CmatHcMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LILY_QG_CMAT_HC").ok().as_deref() {
+        Some("0") => CmatHcMode::Off,
+        Some("sk16") => CmatHcMode::Sk16,
+        Some("up") => CmatHcMode::UpOnly,
+        _ => CmatHcMode::Sk32,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cmat_hc_down_select(
+    ctx: &MetalContext,
+    down: &QWeight,
+    inject: Option<&QWeight>,
+    out_hn: &Tensor,
+    k: usize,
+    m: usize,
+) -> Option<(&'static str, usize, usize)> {
+    let mode = cmat_hc_mode();
+    if matches!(mode, CmatHcMode::Off | CmatHcMode::UpOnly)
+        || !ctx.matrix_units()
+        || !(1..=GEMV_MAX_ROWS_CMAT).contains(&m)
+        || ctx.max_workgroup_invocations() < 512
+        || !out_hn.binding().1.is_multiple_of(4)
+        || u32::try_from(k).is_err()
+        || u32::try_from(down.rows).is_err()
+    {
+        return None;
+    }
+    let use_sk32 = mode == CmatHcMode::Sk32 && ctx.max_workgroup_invocations() >= 1024;
+    let tg = if use_sk32 { 1024 } else { 512 };
+    let max_n = down.rows.max(inject.map_or(0, |i| i.rows));
+    match down.ty {
+        GgmlType::Q8_0 => {
+            if k < 32 || !k.is_multiple_of(32) {
+                return None;
+            }
+            let rb = (k / 32).checked_mul(34)?;
+            if u32::try_from(rb).is_err()
+                || down.row_bytes != rb
+                || !down.t.binding().1.is_multiple_of(2)
+                || inject.is_some_and(|i| {
+                    i.ty != GgmlType::Q8_0
+                        || i.row_bytes != rb
+                        || !i.t.binding().1.is_multiple_of(2)
+                        || u32::try_from(i.rows).is_err()
+                })
+            {
+                return None;
+            }
+            let x_ok = GEMV_MAX_ROWS_CMAT
+                .checked_mul(k / 4)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some();
+            let w_ok =
+                max_n.checked_mul(rb / 2).and_then(|v| i32::try_from(v).ok()).is_some();
+            if !(x_ok && w_ok) {
+                return None;
+            }
+            let name = if use_sk32 {
+                "qg_cmat_hc_down_silu_q8_0_n8_sk32"
+            } else {
+                "qg_cmat_hc_down_silu_q8_0_n8_sk16"
+            };
+            Some((name, 8, tg))
+        }
+        GgmlType::Bf16 => {
+            if k < 64 || !k.is_multiple_of(64) {
+                return None;
+            }
+            let rb = k.checked_mul(2)?;
+            if u32::try_from(rb).is_err()
+                || down.row_bytes != rb
+                || !down.t.binding().1.is_multiple_of(4)
+                || inject.is_some_and(|i| {
+                    i.ty != GgmlType::Bf16
+                        || i.row_bytes != rb
+                        || !i.t.binding().1.is_multiple_of(4)
+                        || u32::try_from(i.rows).is_err()
+                })
+            {
+                return None;
+            }
+            let x_ok = GEMV_MAX_ROWS_CMAT
+                .checked_mul(k / 8)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some();
+            let w_ok =
+                max_n.checked_mul(k / 8).and_then(|v| i32::try_from(v).ok()).is_some();
+            if !(x_ok && w_ok) {
+                return None;
+            }
+            // SK=16 (512t/WG) matches SK=32 at m=8 (14.8 vs 14.9 us) while
+            // running 20% faster at m=1 (12.7 vs 15.3 us) for draft steps.
+            Some(("qg_cmat_hc_down_silu_bf16_n8_sk16", 8, 512))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cmat_hc_up_select(
+    ctx: &MetalContext,
+    up: &QWeight,
+    out_act: &Tensor,
+    h: usize,
+    g: usize,
+    r: usize,
+    m: usize,
+) -> Option<&'static str> {
+    if cmat_hc_mode() == CmatHcMode::Off
+        || !ctx.matrix_units()
+        || !(1..=GEMV_MAX_ROWS_CMAT).contains(&m)
+        || ctx.max_workgroup_invocations() < 128
+        || !out_act.binding().1.is_multiple_of(4)
+    {
+        return None;
+    }
+    let gh = g.checked_mul(h)?;
+    if u32::try_from(h).is_err()
+        || u32::try_from(g).is_err()
+        || u32::try_from(r).is_err()
+        || u32::try_from(gh).is_err()
+    {
+        return None;
+    }
+    match up.ty {
+        GgmlType::Bf16 => {
+            if r < 64 || !r.is_multiple_of(64) {
+                return None;
+            }
+            let rb = r.checked_mul(2)?;
+            if u32::try_from(rb).is_err()
+                || up.row_bytes != rb
+                || !up.t.binding().1.is_multiple_of(4)
+            {
+                return None;
+            }
+            let x_ok = GEMV_MAX_ROWS_CMAT
+                .checked_mul(r / 8)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some();
+            let w_ok =
+                gh.checked_mul(r / 8).and_then(|v| i32::try_from(v).ok()).is_some();
+            (x_ok && w_ok).then_some("qg_cmat_hc_up_mix_hn_bf16")
+        }
+        GgmlType::Q8_0 => {
+            if r < 32 || !r.is_multiple_of(32) {
+                return None;
+            }
+            let rb = (r / 32).checked_mul(34)?;
+            if u32::try_from(rb).is_err()
+                || up.row_bytes != rb
+                || !up.t.binding().1.is_multiple_of(2)
+            {
+                return None;
+            }
+            let x_ok = GEMV_MAX_ROWS_CMAT
+                .checked_mul(r / 4)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some();
+            let w_ok =
+                gh.checked_mul(rb / 2).and_then(|v| i32::try_from(v).ok()).is_some();
+            (x_ok && w_ok).then_some("qg_cmat_hc_up_mix_hn_q8_0")
+        }
+        _ => None,
+    }
+}
+
+/// Maximum row count accepted by [`hc_read_fast_q8_0`] for this weight/scratch
+/// layout: up to [`GEMV_MAX_ROWS_CMAT`] (16) when both `down` and `up` take the
+/// NAX cooperative-matrix HC kernels, else [`GEMV_MAX_ROWS_WIDE`] (8).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn hc_read_fast_max_rows(
+    ctx: &MetalContext,
+    down: &QWeight,
+    up: &QWeight,
+    inject: Option<&QWeight>,
+    out_hn: &Tensor,
+    out_act: &Tensor,
+    h: usize,
+    g: usize,
+) -> usize {
+    let Some(wide) = g.checked_mul(h) else {
+        return GEMV_MAX_ROWS_WIDE;
+    };
+    if cmat_hc_down_select(ctx, down, inject, out_hn, wide, GEMV_MAX_ROWS_CMAT)
+        .is_some()
+        && cmat_hc_up_select(ctx, up, out_act, h, g, down.rows, GEMV_MAX_ROWS_CMAT)
+            .is_some()
+    {
+        GEMV_MAX_ROWS_CMAT
+    } else {
+        GEMV_MAX_ROWS_WIDE
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn hc_read_fast_q8_0(
     ctx: &MetalContext,
@@ -4439,12 +4809,23 @@ pub fn hc_read_fast_q8_0(
     let r = down.rows;
     let ni = inject.map_or(0, |w| w.rows);
     let inv_g = 1.0f32 / g as f32;
+    let max_m = hc_read_fast_max_rows(ctx, down, up, inject, out_hn, out_act, h, g);
     ensure!(
-        (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
-            && hc_read_fast_supports(ctx, down, up, inject, h, g),
-        "hc_read_fast_q8_0 invalid shape m={m} h={h} g={g} r={r} ni={ni} down={:?} up={:?}",
+        (1..=max_m).contains(&m) && hc_read_fast_supports(ctx, down, up, inject, h, g),
+        "hc_read_fast_q8_0 invalid shape m={m} (max={max_m}) h={h} g={g} r={r} ni={ni} down={:?} up={:?}",
         down.ty,
         up.ty
+    );
+    let inj_cols = if prev_branch.is_some() { ni.max(g) } else { ni };
+    ensure!(
+        hyper.numel() >= m * wide
+            && norm.numel() >= wide
+            && out_hn.numel() >= m * wide
+            && out_act.numel() >= m * r
+            && out_inj.numel() >= m * inj_cols
+            && mixed.numel() >= m * h
+            && prev_branch.is_none_or(|b| b.numel() >= m * h),
+        "hc_read_fast_q8_0 buffer too small for m={m} h={h} g={g} r={r} ni={ni}"
     );
 
     // Step 1: optional hc_inject + grouped RMSNorm -> out_hn
@@ -4481,115 +4862,162 @@ pub fn hc_read_fast_q8_0(
     }
 
     // Step 2: fused Q8_0/BF16/Q5_K down (+ silu_scaled) + optional inject over out_hn
-    const DOWN_Q8_NAMES: [&str; 8] = [
-        "qg_hc_down_silu_q8_0_i8_m1",
-        "qg_hc_down_silu_q8_0_i8_m2",
-        "qg_hc_down_silu_q8_0_i8_m3",
-        "qg_hc_down_silu_q8_0_i8_m4",
-        "qg_hc_down_silu_q8_0_i8_m5",
-        "qg_hc_down_silu_q8_0_i8_m6",
-        "qg_hc_down_silu_q8_0_i8_m7",
-        "qg_hc_down_silu_q8_0_i8_m8",
-    ];
-    const DOWN_BF16_NAMES: [&str; 8] = [
-        "qg_hc_down_silu_bf16_m1",
-        "qg_hc_down_silu_bf16_m2",
-        "qg_hc_down_silu_bf16_m3",
-        "qg_hc_down_silu_bf16_m4",
-        "qg_hc_down_silu_bf16_m5",
-        "qg_hc_down_silu_bf16_m6",
-        "qg_hc_down_silu_bf16_m7",
-        "qg_hc_down_silu_bf16_m8",
-    ];
-    const DOWN_Q5K_NAMES: [&str; 8] = [
-        "qg_hc_down_silu_q5_k_m1",
-        "qg_hc_down_silu_q5_k_m2",
-        "qg_hc_down_silu_q5_k_m3",
-        "qg_hc_down_silu_q5_k_m4",
-        "qg_hc_down_silu_q5_k_m5",
-        "qg_hc_down_silu_q5_k_m6",
-        "qg_hc_down_silu_q5_k_m7",
-        "qg_hc_down_silu_q5_k_m8",
-    ];
-    let down_name = match down.ty {
-        GgmlType::Q8_0 => DOWN_Q8_NAMES[m - 1],
-        GgmlType::Bf16 => DOWN_BF16_NAMES[m - 1],
-        GgmlType::Q5K => DOWN_Q5K_NAMES[m - 1],
-        _ => unreachable!(),
-    };
     let inj_w = inject.unwrap_or(down);
-    let p2 = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p2,
-        &[
-            out_hn.binding(),
-            down.t.binding(),
-            inj_w.t.binding(),
-            out_act.binding(),
-            out_inj.binding(),
-        ],
-        &[
-            &u32_bytes(wide),
-            &u32_bytes(r),
-            &u32_bytes(ni),
-            &u32_bytes(down.row_bytes),
-            &u32_bytes(inj_w.row_bytes),
-            &inv_g.to_ne_bytes(),
-        ],
-        Grid::Threadgroups { groups: (r + ni, 1, 1), threadgroup: (256, 1, 1) },
-    )?;
+    if let Some((down_name, rows_per_wg, tg_threads)) =
+        cmat_hc_down_select(ctx, down, inject, out_hn, wide, m)
+    {
+        let p2 = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
+        let groups = r.div_ceil(rows_per_wg) + ni.div_ceil(rows_per_wg);
+        pass.dispatch_at(
+            &p2,
+            &[
+                out_hn.binding(),
+                down.t.binding(),
+                inj_w.t.binding(),
+                out_act.binding(),
+                out_inj.binding(),
+            ],
+            &[
+                &u32_bytes(wide),
+                &u32_bytes(r),
+                &u32_bytes(ni),
+                &u32_bytes(m),
+                &u32_bytes(down.row_bytes),
+                &u32_bytes(inj_w.row_bytes),
+                &inv_g.to_ne_bytes(),
+            ],
+            Grid::Threadgroups {
+                groups: (groups, 1, 1),
+                threadgroup: (tg_threads, 1, 1),
+            },
+        )?;
+    } else {
+        const DOWN_Q8_NAMES: [&str; 8] = [
+            "qg_hc_down_silu_q8_0_i8_m1",
+            "qg_hc_down_silu_q8_0_i8_m2",
+            "qg_hc_down_silu_q8_0_i8_m3",
+            "qg_hc_down_silu_q8_0_i8_m4",
+            "qg_hc_down_silu_q8_0_i8_m5",
+            "qg_hc_down_silu_q8_0_i8_m6",
+            "qg_hc_down_silu_q8_0_i8_m7",
+            "qg_hc_down_silu_q8_0_i8_m8",
+        ];
+        const DOWN_BF16_NAMES: [&str; 8] = [
+            "qg_hc_down_silu_bf16_m1",
+            "qg_hc_down_silu_bf16_m2",
+            "qg_hc_down_silu_bf16_m3",
+            "qg_hc_down_silu_bf16_m4",
+            "qg_hc_down_silu_bf16_m5",
+            "qg_hc_down_silu_bf16_m6",
+            "qg_hc_down_silu_bf16_m7",
+            "qg_hc_down_silu_bf16_m8",
+        ];
+        const DOWN_Q5K_NAMES: [&str; 8] = [
+            "qg_hc_down_silu_q5_k_m1",
+            "qg_hc_down_silu_q5_k_m2",
+            "qg_hc_down_silu_q5_k_m3",
+            "qg_hc_down_silu_q5_k_m4",
+            "qg_hc_down_silu_q5_k_m5",
+            "qg_hc_down_silu_q5_k_m6",
+            "qg_hc_down_silu_q5_k_m7",
+            "qg_hc_down_silu_q5_k_m8",
+        ];
+        let down_name = match down.ty {
+            GgmlType::Q8_0 => DOWN_Q8_NAMES[m - 1],
+            GgmlType::Bf16 => DOWN_BF16_NAMES[m - 1],
+            GgmlType::Q5K => DOWN_Q5K_NAMES[m - 1],
+            _ => unreachable!(),
+        };
+        let p2 = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p2,
+            &[
+                out_hn.binding(),
+                down.t.binding(),
+                inj_w.t.binding(),
+                out_act.binding(),
+                out_inj.binding(),
+            ],
+            &[
+                &u32_bytes(wide),
+                &u32_bytes(r),
+                &u32_bytes(ni),
+                &u32_bytes(down.row_bytes),
+                &u32_bytes(inj_w.row_bytes),
+                &inv_g.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (r + ni, 1, 1), threadgroup: (256, 1, 1) },
+        )?;
+    }
     pass.level_barrier(&[out_act, out_inj])?;
 
     // Step 3: fused Q8_0/BF16/Q5_K up + sigmoid stream mix over out_act and out_hn
-    const UP_Q8_NAMES: [&str; 8] = [
-        "qg_hc_up_mix_hn_q8_0_i8_m1",
-        "qg_hc_up_mix_hn_q8_0_i8_m2",
-        "qg_hc_up_mix_hn_q8_0_i8_m3",
-        "qg_hc_up_mix_hn_q8_0_i8_m4",
-        "qg_hc_up_mix_hn_q8_0_i8_m5",
-        "qg_hc_up_mix_hn_q8_0_i8_m6",
-        "qg_hc_up_mix_hn_q8_0_i8_m7",
-        "qg_hc_up_mix_hn_q8_0_i8_m8",
-    ];
-    const UP_BF16_NAMES: [&str; 8] = [
-        "qg_hc_up_mix_hn_bf16_m1",
-        "qg_hc_up_mix_hn_bf16_m2",
-        "qg_hc_up_mix_hn_bf16_m3",
-        "qg_hc_up_mix_hn_bf16_m4",
-        "qg_hc_up_mix_hn_bf16_m5",
-        "qg_hc_up_mix_hn_bf16_m6",
-        "qg_hc_up_mix_hn_bf16_m7",
-        "qg_hc_up_mix_hn_bf16_m8",
-    ];
-    const UP_Q5K_NAMES: [&str; 8] = [
-        "qg_hc_up_mix_hn_q5_k_m1",
-        "qg_hc_up_mix_hn_q5_k_m2",
-        "qg_hc_up_mix_hn_q5_k_m3",
-        "qg_hc_up_mix_hn_q5_k_m4",
-        "qg_hc_up_mix_hn_q5_k_m5",
-        "qg_hc_up_mix_hn_q5_k_m6",
-        "qg_hc_up_mix_hn_q5_k_m7",
-        "qg_hc_up_mix_hn_q5_k_m8",
-    ];
-    let up_name = match up.ty {
-        GgmlType::Bf16 => UP_BF16_NAMES[m - 1],
-        GgmlType::Q5K => UP_Q5K_NAMES[m - 1],
-        GgmlType::Q8_0 => UP_Q8_NAMES[m - 1],
-        _ => unreachable!(),
-    };
-    let p3 = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p3,
-        &[out_act.binding(), up.t.binding(), out_hn.binding(), mixed.binding()],
-        &[
-            &u32_bytes(h),
-            &u32_bytes(g),
-            &u32_bytes(r),
-            &u32_bytes(up.row_bytes),
-            &inv_g.to_ne_bytes(),
-        ],
-        Grid::Threadgroups { groups: (h.div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
-    )
+    if let Some(up_name) = cmat_hc_up_select(ctx, up, out_act, h, g, r, m) {
+        let p3 = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p3,
+            &[out_act.binding(), up.t.binding(), out_hn.binding(), mixed.binding()],
+            &[
+                &u32_bytes(h),
+                &u32_bytes(g),
+                &u32_bytes(r),
+                &u32_bytes(m),
+                &u32_bytes(up.row_bytes),
+                &inv_g.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (h.div_ceil(16), 1, 1), threadgroup: (128, 1, 1) },
+        )
+    } else {
+        const UP_Q8_NAMES: [&str; 8] = [
+            "qg_hc_up_mix_hn_q8_0_i8_m1",
+            "qg_hc_up_mix_hn_q8_0_i8_m2",
+            "qg_hc_up_mix_hn_q8_0_i8_m3",
+            "qg_hc_up_mix_hn_q8_0_i8_m4",
+            "qg_hc_up_mix_hn_q8_0_i8_m5",
+            "qg_hc_up_mix_hn_q8_0_i8_m6",
+            "qg_hc_up_mix_hn_q8_0_i8_m7",
+            "qg_hc_up_mix_hn_q8_0_i8_m8",
+        ];
+        const UP_BF16_NAMES: [&str; 8] = [
+            "qg_hc_up_mix_hn_bf16_m1",
+            "qg_hc_up_mix_hn_bf16_m2",
+            "qg_hc_up_mix_hn_bf16_m3",
+            "qg_hc_up_mix_hn_bf16_m4",
+            "qg_hc_up_mix_hn_bf16_m5",
+            "qg_hc_up_mix_hn_bf16_m6",
+            "qg_hc_up_mix_hn_bf16_m7",
+            "qg_hc_up_mix_hn_bf16_m8",
+        ];
+        const UP_Q5K_NAMES: [&str; 8] = [
+            "qg_hc_up_mix_hn_q5_k_m1",
+            "qg_hc_up_mix_hn_q5_k_m2",
+            "qg_hc_up_mix_hn_q5_k_m3",
+            "qg_hc_up_mix_hn_q5_k_m4",
+            "qg_hc_up_mix_hn_q5_k_m5",
+            "qg_hc_up_mix_hn_q5_k_m6",
+            "qg_hc_up_mix_hn_q5_k_m7",
+            "qg_hc_up_mix_hn_q5_k_m8",
+        ];
+        let up_name = match up.ty {
+            GgmlType::Bf16 => UP_BF16_NAMES[m - 1],
+            GgmlType::Q5K => UP_Q5K_NAMES[m - 1],
+            GgmlType::Q8_0 => UP_Q8_NAMES[m - 1],
+            _ => unreachable!(),
+        };
+        let p3 = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p3,
+            &[out_act.binding(), up.t.binding(), out_hn.binding(), mixed.binding()],
+            &[
+                &u32_bytes(h),
+                &u32_bytes(g),
+                &u32_bytes(r),
+                &u32_bytes(up.row_bytes),
+                &inv_g.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (h.div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
+        )
+    }
 }
 
 /// Workgroup count in X for [`gemv_affine_q4_g64_sets`] / [`gemv_affine_q4_g64_sets_indirect`].

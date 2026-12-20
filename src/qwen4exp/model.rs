@@ -7049,10 +7049,13 @@ impl Qwen4ExpModel {
         #[cfg(target_os = "linux")]
         if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
-            && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
             && crate::kernels::qwen_gguf::hc_read_fast_supports(
                 ctx, down, up, inject, h, g,
             )
+            && (1..=crate::kernels::qwen_gguf::hc_read_fast_max_rows(
+                ctx, down, up, inject, &out.hn, &out.act, h, g,
+            ))
+                .contains(&m)
             && hyper.binding().1.is_multiple_of(16)
             && hc.norm.binding().1.is_multiple_of(16)
             && out.hn.binding().1.is_multiple_of(16)
