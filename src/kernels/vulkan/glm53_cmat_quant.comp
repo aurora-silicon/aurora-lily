@@ -1,0 +1,409 @@
+#version 460
+// Direct-load cooperative-matrix GEMV / small-batch GEMM (M = 1..=16) for
+// Q4_K and Q8_0 weights with F32 activations (`glm53.rs` `gemv_cmat_q4_k_sets`,
+// `gemv_cmat_q8_0_sets`).
+//
+// Reads F32 X [M, x_row_stride] directly into a single BF16 MatA tile
+// (contiguous 16-element K tiles, skipping the second row load when r0 == r1)
+// and decodes Q4_K / Q8_0 weight rows via 32-bit u16/uvec4 indices straight
+// into a single BF16 MatB tile with zero shared memory for weights. Uses
+// hardware `bf16_native` F32->BF16 conversion (`common.glsl`) and F32 MatC
+// accumulators to keep live register count low (~38-48 GPRs).
+//
+// Kernels:
+//   - glm53_cmat_q4_k_n16_sk4:  NB=1, SK=4, SG_N=1, 16 rows/WG, 128 threads/WG
+//   - glm53_cmat_q8_0_n16_sk4:  NB=1, SK=4, SG_N=1, 16 rows/WG, 128 threads/WG
+//
+// Common ABI (9 buffer bindings + 9 u32 params = 18 slots):
+//   Buffers: 0 X (F32), 1..4 W0..W3, 5..8 Y0..Y3 (F32)
+//   Params:  9 K, 10 M, 11 row_bytes, 12..15 N0..N3, 16 x_row_stride,
+//            17 y_row_stride (0 means N per set).
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmatU16RO { uint16_t v[]; };
+
+#if defined(KERNEL_glm53_cmat_q4_k_n16_sk4)
+#define CMATQ_Q4K
+#define CMATQ_NB 1
+#define CMATQ_SK 4
+#define CMATQ_SG_N 1
+#elif defined(KERNEL_glm53_cmat_q8_0_n16_sk4)
+#define CMATQ_Q8_0
+#define CMATQ_NB 1
+#define CMATQ_SK 4
+#define CMATQ_SG_N 1
+#endif
+
+#ifdef CMATQ_NB
+#define CMATQ_ROWS (16u * uint(CMATQ_NB))
+#define CMATQ_WG_ROWS (CMATQ_ROWS * uint(CMATQ_SG_N))
+
+#if CMATQ_SK > 1
+shared float cmatq_red[CMATQ_SK][16][CMATQ_ROWS];
+#endif
+
+float cmatq_h2f(uint bits) { return unpackHalf2x16(bits).x; }
+
+// Load a single contiguous 16-element K slice (one MatA 16x16 tile) starting at
+// vec4 offset `k4` (K element offset `4 * k4`) from F32 X into BF16 registers
+// via native hardware conversion.
+#define CMATQ_LOAD_A_16(ma, xa, a0, a1, k4, r0, r1, a_odd)                                  \
+    {                                                                                       \
+        const vec4 f00 = (xa).v[(a0) + (k4) + 0u];                                          \
+        const vec4 f01 = (xa).v[(a0) + (k4) + 1u];                                          \
+        const vec4 s0 = (a_odd) != 0u ? vec4(f00.y, f00.w, f01.y, f01.w)                    \
+                                      : vec4(f00.x, f00.z, f01.x, f01.z);                   \
+        const bf16vec4 b0 = bf16_native(s0);                                                \
+        (ma)[0] = b0.x; (ma)[1] = b0.y; (ma)[2] = b0.z; (ma)[3] = b0.w;                     \
+        if ((r0) == (r1)) {                                                                 \
+            (ma)[4] = b0.x; (ma)[5] = b0.y; (ma)[6] = b0.z; (ma)[7] = b0.w;                 \
+        } else {                                                                            \
+            const vec4 f10 = (xa).v[(a1) + (k4) + 0u];                                      \
+            const vec4 f11 = (xa).v[(a1) + (k4) + 1u];                                      \
+            const vec4 s1 = (a_odd) != 0u ? vec4(f10.y, f10.w, f11.y, f11.w)                \
+                                          : vec4(f10.x, f10.z, f11.x, f11.z);               \
+            const bf16vec4 b1 = bf16_native(s1);                                            \
+            (ma)[4] = b1.x; (ma)[5] = b1.y; (ma)[6] = b1.z; (ma)[7] = b1.w;                 \
+        }                                                                                   \
+    }
+
+#ifdef CMATQ_Q4K
+vec2 cmatq_qk_factors(uvec4 hdr, float d, float dmin, uint j) {
+    const uint shift = 8u * (j & 3u);
+    const uint sc_b = hdr.y >> shift;
+    const uint mn_b = hdr.z >> shift;
+    const uint ex_b = hdr.w >> shift;
+    const uint sc = j < 4u ? (sc_b & 63u) : ((ex_b & 15u) | ((sc_b >> 2u) & 48u));
+    const uint mn = j < 4u ? (mn_b & 63u) : (((ex_b >> 4u) & 15u) | ((mn_b >> 2u) & 48u));
+    return vec2(d * float(sc), dmin * float(mn));
+}
+
+#define CMATQ_Q4K_LOAD_PAIR(w_sb, sb, qs_off, j0, j1, f0, f1, p01)                          \
+    {                                                                                       \
+        uvec4 hdr[4];                                                                       \
+        uint p0[4], p1[4];                                                                  \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                         \
+            const uint sbi = (w_sb)[c] + (sb);                                              \
+            const uint sb_u16 = sbi * 72u + (qs_off);                                       \
+            hdr[c] = w32x4.v[sbi * 9u];                                                     \
+            p0[c] = uint(w16.v[sb_u16]);                                                    \
+            p1[c] = uint(w16.v[sb_u16 + 8u]);                                               \
+        }                                                                                   \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                         \
+            const float d = cmatq_h2f(hdr[c].x & 0xffffu);                                  \
+            const float dm = cmatq_h2f(hdr[c].x >> 16u);                                    \
+            (f0)[c] = cmatq_qk_factors(hdr[c], d, dm, j0);                                  \
+            (f1)[c] = cmatq_qk_factors(hdr[c], d, dm, j1);                                  \
+            (p01)[c] = p0[c] | (p1[c] << 16u);                                              \
+        }                                                                                   \
+    }
+
+#define CMATQ_Q4K_TILE(acc, k4_off, fa, pa, shift_lo, shift_hi)                             \
+    {                                                                                       \
+        MatA ma;                                                                            \
+        CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4_off, r0, r1, a_odd)                    \
+        MatB mb;                                                                            \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                         \
+            const uint pv = (pa)[c];                                                        \
+            const vec2 fv = (fa)[c];                                                        \
+            mb[c]      = bf16_native(fma(fv.x, float((pv >> (shift_lo)) & 0xfu), -fv.y));   \
+            mb[4u + c] = bf16_native(fma(fv.x, float((pv >> (shift_hi)) & 0xfu), -fv.y));   \
+        }                                                                                   \
+        (acc) = coopMatMulAdd(ma, mb, (acc));                                               \
+    }
+
+#define CMATQ_Q4K_RUN_BLOCK(acc, f0, f1, p01, k4)                                           \
+    CMATQ_Q4K_TILE(acc, (k4) + 0u,  f0, p01,  0u,  8u)                                      \
+    CMATQ_Q4K_TILE(acc, (k4) + 4u,  f0, p01, 16u, 24u)                                      \
+    CMATQ_Q4K_TILE(acc, (k4) + 8u,  f1, p01,  4u, 12u)                                      \
+    CMATQ_Q4K_TILE(acc, (k4) + 12u, f1, p01, 20u, 28u)
+#endif
+
+#ifdef CMATQ_Q8_0
+#define CMATQ_Q8_DECODE_HALF(mb, d_arr, q_arr)                                              \
+    {                                                                                       \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                         \
+            const float d = (d_arr)[c];                                                     \
+            const int q = int((q_arr)[c]);                                                  \
+            (mb)[c]      = bf16_native(d * float(bitfieldExtract(q, 0, 8)));                \
+            (mb)[4u + c] = bf16_native(d * float(bitfieldExtract(q, 8, 8)));                \
+        }                                                                                   \
+    }
+#endif
+
+#if CMATQ_SK == 1
+#define CMATQ_STORE_ACC(acc, bb)                                                             \
+    {                                                                                        \
+        const uint col = col0 + 16u * (bb) + lane_col;                                       \
+        if (col < N) {                                                                       \
+            if (vec4_store) {                                                                \
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {                                  \
+                    const uint row = lane_row + h;                                           \
+                    if (row < M) {                                                           \
+                        const uint64_t y_row = Y_addr + 4ul * uint64_t(row) * uint64_t(y_row_stride); \
+                        F32x4(y_row).v[col >> 2u] = vec4(                                    \
+                            (acc)[4u * h + 0u],                                              \
+                            (acc)[4u * h + 1u],                                              \
+                            (acc)[4u * h + 2u],                                              \
+                            (acc)[4u * h + 3u]);                                             \
+                    }                                                                        \
+                }                                                                            \
+            } else {                                                                         \
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {                                  \
+                    const uint row = lane_row + h;                                           \
+                    if (row < M) {                                                           \
+                        const uint64_t y_row = Y_addr + 4ul * uint64_t(row) * uint64_t(y_row_stride); \
+                        [[unroll]] for (uint j = 0u; j < 4u; j++) {                          \
+                            if (col + j < N) F32(y_row).v[col + j] = (acc)[4u * h + j];      \
+                        }                                                                    \
+                    }                                                                        \
+                }                                                                            \
+            }                                                                                \
+        }                                                                                    \
+    }
+#endif
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + CMATQ_WG_ROWS - 1u) / CMATQ_WG_ROWS;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint sg = gl_SubgroupID;
+#if CMATQ_SG_N > 1
+    const uint col0 = wg * CMATQ_WG_ROWS + sg * CMATQ_ROWS;
+#else
+    const uint col0 = wg * CMATQ_ROWS;
+#endif
+    if (col0 >= N) return;
+
+    const uint64_t X_addr = arg(0);
+    const uint64_t W_addr = arg(1u + set);
+    const uint64_t Y_addr = arg(5u + set);
+    const uint K = arg_u32(9);
+    const uint M = arg_u32(10);
+    const uint x_row_stride = arg_u32(16);
+    const uint y_stride_param = arg_u32(17);
+    const uint y_row_stride = y_stride_param != 0u ? y_stride_param : N;
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+    const uint x4_stride = x_row_stride >> 2u;
+    const uint a0_base = r0 * x4_stride + 2u * a_half;
+    const uint a1_base = r1 * x4_stride + 2u * a_half;
+    F32x4 xa = F32x4(X_addr);
+    CmatU16RO w16 = CmatU16RO(W_addr);
+
+#ifdef CMATQ_Q4K
+    // 144 bytes = 9 uvec4 = 72 u16 per superblock; 32-bit indices keep
+    // address math out of 64-bit registers inside the K-loop.
+    U32x4RO w32x4 = U32x4RO(W_addr);
+    const uint row_stride_idx = K >> 8u;
+#else
+    const uint row_bytes = arg_u32(11);
+    const uint row_stride_idx = row_bytes >> 1u;
+#endif
+
+    uint wrow0[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        wrow0[c] = min(col0 + lane_col + c, N - 1u) * row_stride_idx;
+    }
+#if CMATQ_NB >= 2
+    uint wrow1[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        wrow1[c] = min(col0 + 16u + lane_col + c, N - 1u) * row_stride_idx;
+    }
+#endif
+
+    MatC acc0 = MatC(0.0);
+#if CMATQ_NB >= 2
+    MatC acc1 = MatC(0.0);
+#endif
+
+#ifdef CMATQ_Q4K
+    const uint n_pairs = K >> 6u;
+    const uint q_lane_u16 = lane_row >> 1u;
+#if CMATQ_SK > 1
+    // Pair-strided K keeps all 4 subgroups in the same superblock (L1 header hit)
+    // and avoids hoisting hdr[4]+d[4]+dm[4] across all 4 pairs.
+    for (uint pid = sg; pid < n_pairs; pid += uint(CMATQ_SK)) {
+        const uint sb = pid >> 2u;
+        const uint p = pid & 3u;
+        const uint j0 = 2u * p;
+        const uint j1 = j0 + 1u;
+        const uint k4 = pid * 16u;
+        const uint qs_off = 8u + 16u * p + q_lane_u16;
+        vec2 f0[4], f1[4];
+        uint p01[4];
+        CMATQ_Q4K_LOAD_PAIR(wrow0, sb, qs_off, j0, j1, f0, f1, p01)
+        CMATQ_Q4K_RUN_BLOCK(acc0, f0, f1, p01, k4)
+    }
+#else
+    for (uint pid = 0u; pid < n_pairs; pid++) {
+        const uint sb = pid >> 2u;
+        const uint p = pid & 3u;
+        const uint j0 = 2u * p;
+        const uint j1 = j0 + 1u;
+        const uint k4 = pid * 16u;
+        const uint qs_off = 8u + 16u * p + q_lane_u16;
+        {
+            vec2 f0[4], f1[4];
+            uint p01[4];
+            CMATQ_Q4K_LOAD_PAIR(wrow0, sb, qs_off, j0, j1, f0, f1, p01)
+            CMATQ_Q4K_RUN_BLOCK(acc0, f0, f1, p01, k4)
+        }
+        {
+            vec2 f0[4], f1[4];
+            uint p01[4];
+            CMATQ_Q4K_LOAD_PAIR(wrow1, sb, qs_off, j0, j1, f0, f1, p01)
+            CMATQ_Q4K_RUN_BLOCK(acc1, f0, f1, p01, k4)
+        }
+    }
+#endif
+#endif
+
+#ifdef CMATQ_Q8_0
+    const uint n_blocks = K >> 5u;
+    const uint q_lane_u16 = 1u + (lane_row >> 1u);
+#if CMATQ_SK > 1
+    for (uint blk = sg; blk < n_blocks; blk += uint(CMATQ_SK)) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_lane_u16;
+        const uint q1o = q0o + 8u;
+        uint dh[4], pq0[4], pq1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint rb = wrow0[c];
+            dh[c]  = uint(w16.v[rb + boff]);
+            pq0[c] = uint(w16.v[rb + q0o]);
+            pq1[c] = uint(w16.v[rb + q1o]);
+        }
+        float d[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) d[c] = cmatq_h2f(dh[c]);
+        const uint k4 = blk * 8u;
+        {
+            MatA ma;
+            CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, a_odd)
+            MatB mb;
+            CMATQ_Q8_DECODE_HALF(mb, d, pq0)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+        }
+        {
+            MatA ma;
+            CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, a_odd)
+            MatB mb;
+            CMATQ_Q8_DECODE_HALF(mb, d, pq1)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+        }
+    }
+#else
+    for (uint blk = 0u; blk < n_blocks; blk++) {
+        const uint boff = blk * 17u;
+        const uint q0o = boff + q_lane_u16;
+        const uint q1o = q0o + 8u;
+        uint dh0[4], dh1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            dh0[c] = uint(w16.v[wrow0[c] + boff]);
+            dh1[c] = uint(w16.v[wrow1[c] + boff]);
+        }
+        float d0[4], d1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            d0[c] = cmatq_h2f(dh0[c]);
+            d1[c] = cmatq_h2f(dh1[c]);
+        }
+        const uint k4 = blk * 8u;
+        {
+            uint pq0[4], pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                pq0[c] = uint(w16.v[wrow0[c] + q0o]);
+                pq1[c] = uint(w16.v[wrow1[c] + q0o]);
+            }
+            MatA ma;
+            CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, a_odd)
+            MatB mb;
+            CMATQ_Q8_DECODE_HALF(mb, d0, pq0)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+            CMATQ_Q8_DECODE_HALF(mb, d1, pq1)
+            acc1 = coopMatMulAdd(ma, mb, acc1);
+        }
+        {
+            uint pq0[4], pq1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                pq0[c] = uint(w16.v[wrow0[c] + q1o]);
+                pq1[c] = uint(w16.v[wrow1[c] + q1o]);
+            }
+            MatA ma;
+            CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, a_odd)
+            MatB mb;
+            CMATQ_Q8_DECODE_HALF(mb, d0, pq0)
+            acc0 = coopMatMulAdd(ma, mb, acc0);
+            CMATQ_Q8_DECODE_HALF(mb, d1, pq1)
+            acc1 = coopMatMulAdd(ma, mb, acc1);
+        }
+    }
+#endif
+#endif
+
+    const bool vec4_store = (y_row_stride & 3u) == 0u && (N & 3u) == 0u && (Y_addr & 15ul) == 0ul;
+#if CMATQ_SK == 1
+    CMATQ_STORE_ACC(acc0, 0u)
+#if CMATQ_NB >= 2
+    CMATQ_STORE_ACC(acc1, 1u)
+#endif
+#else
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint row = lane_row + h;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                cmatq_red[sg][row][lane_col + j] = acc0[4u * h + j];
+            }
+        }
+    }
+    barrier();
+    if (vec4_store) {
+        const uint total_v4 = M * 4u;
+        for (uint idx = gl_LocalInvocationIndex; idx < total_v4; idx += uint(CMATQ_SK) * 32u) {
+            const uint row = idx >> 2u;
+            const uint c0 = (idx & 3u) * 4u;
+            const uint col = col0 + c0;
+            if (col < N) {
+                vec4 sum = vec4(0.0);
+                [[unroll]] for (uint s = 0u; s < uint(CMATQ_SK); s++) {
+                    sum += vec4(
+                        cmatq_red[s][row][c0],
+                        cmatq_red[s][row][c0 + 1u],
+                        cmatq_red[s][row][c0 + 2u],
+                        cmatq_red[s][row][c0 + 3u]);
+                }
+                const uint64_t y_row = Y_addr + 4ul * uint64_t(row) * uint64_t(y_row_stride);
+                F32x4(y_row).v[col >> 2u] = sum;
+            }
+        }
+    } else {
+        const uint total = M * CMATQ_ROWS;
+        for (uint idx = gl_LocalInvocationIndex; idx < total; idx += uint(CMATQ_SK) * 32u) {
+            const uint row = idx >> 4u;
+            const uint lc = idx & 15u;
+            const uint col = col0 + lc;
+            if (col < N) {
+                float sum = 0.0;
+                [[unroll]] for (uint s = 0u; s < uint(CMATQ_SK); s++) sum += cmatq_red[s][row][lc];
+                const uint64_t y_row = Y_addr + 4ul * uint64_t(row) * uint64_t(y_row_stride);
+                F32(y_row).v[col] = sum;
+            }
+        }
+    }
+#endif
+}
+#endif

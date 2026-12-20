@@ -1985,6 +1985,337 @@ impl DFlash2Weights {
         x_norm.view(h, &[num_pred, h])
     }
 
+    /// Batched variant of [`Self::encode_draft_block_body`] for `states.len()`
+    /// concurrent sessions sharing one GPU pass over the 5 DFlash2 layers.
+    ///
+    /// Expects `sc.x[0..batch * block_size]` to already hold the stacked
+    /// `[anchor, mask, ..., mask]` embeddings for each session (one `block_size`
+    /// block per session). Linear projections and grouped convolutions execute
+    /// once across all `batch * block_size` rows, sharing assistant weights
+    /// across all sessions; QK-norm/RoPE and sliding-window attention execute
+    /// per session against each session's own KV ring.
+    ///
+    /// Returns the `[batch * block_size, hidden_size]` BF16 post-final-norm view;
+    /// session `bi`'s prediction rows live at rows `bi * block_size + 1 ..`.
+    pub fn encode_draft_block_body_batch(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        states: &[(&DFlash2State, usize)],
+        sc: &DFlash2Scratch,
+        rope_delta: i64,
+        dequant: &Tensor,
+    ) -> Result<Tensor> {
+        let batch = states.len();
+        ensure!(
+            batch >= 1 && batch <= sc.max_batch,
+            "DFlash2 batch={batch} outside 1..={}",
+            sc.max_batch
+        );
+        let cfg = &self.config;
+        let block_len = cfg.block_size;
+        let total_rows = batch * block_len;
+        let h = cfg.hidden_size;
+        let nq = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let q_w = nq * hd;
+        let kv_w = nkv * hd;
+
+        let x = prefix_rows(&sc.x, total_rows)?;
+        let x_norm = prefix_rows(&sc.x_norm, total_rows)?;
+        let x_conv = prefix_rows(&sc.x_conv, total_rows)?;
+        let conv_delta = prefix_rows(&sc.conv_delta, total_rows)?;
+        let q = prefix_rows(&sc.q, total_rows)?;
+        let k = prefix_rows(&sc.k, total_rows)?;
+        let v = prefix_rows(&sc.v, total_rows)?;
+        let attn_out = prefix_rows(&sc.attn_out, total_rows)?;
+        let o_out = prefix_rows(&sc.o_out, total_rows)?;
+        let mlp_gate = prefix_rows(&sc.mlp_gate, total_rows)?;
+        let mlp_up = prefix_rows(&sc.mlp_up, total_rows)?;
+        let mlp_act = prefix_rows(&sc.mlp_act, total_rows)?;
+        let mlp_out = prefix_rows(&sc.mlp_out, total_rows)?;
+
+        rmsnorm_bf16(
+            ctx,
+            pass,
+            &x,
+            &self.layers[0].input_layernorm,
+            &x_norm,
+            cfg.rms_norm_eps,
+            0.0,
+        )?;
+        pass.level_barrier(&[&x_norm])?;
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            let qkv_in = if let Some(aconv) = &layer.attention_conv {
+                dflash2_project_sets(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &[(&aconv.kernel_projection, &conv_delta)],
+                    dequant,
+                )?;
+                pass.level_barrier(&[&conv_delta])?;
+                kd::grouped_conv_bf16(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &conv_delta,
+                    &aconv.base_kernel,
+                    &x_conv,
+                    total_rows,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    0,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&x_conv])?;
+                &x_conv
+            } else {
+                &x_norm
+            };
+
+            let qkv_sets =
+                [(&layer.q_proj, &q), (&layer.k_proj, &k), (&layer.v_proj, &v)];
+            dflash2_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
+            pass.level_barrier(&[&q, &k, &v])?;
+
+            for (bi, &(_, pos)) in states.iter().enumerate() {
+                let qb = q.view(bi * block_len * q_w, &[block_len, nq, hd])?;
+                let kb = k.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
+                kd::qk_norm_rope_bf16(
+                    ctx,
+                    pass,
+                    &qb,
+                    &kb,
+                    &layer.q_norm,
+                    &layer.k_norm,
+                    block_len,
+                    Pos::host(pos),
+                    rope_delta,
+                    nq,
+                    nkv,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+            }
+            pass.level_barrier(&[&q, &k])?;
+
+            for (bi, &(state, pos)) in states.iter().enumerate() {
+                let qb = q.view(bi * block_len * q_w, &[block_len, nq, hd])?;
+                let kb = k.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
+                let vb = v.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
+                let ob = attn_out.view(bi * block_len * q_w, &[block_len, nq, hd])?;
+                let layer_ring = state.layer_ring_slots[l];
+                let layer_window = cfg.layer_sliding_window[l]
+                    .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
+                let chunks = attention_chunks(pos);
+                kd::attn_bf16(
+                    ctx,
+                    pass,
+                    &qb,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    &kb,
+                    &vb,
+                    &sc.attn_partial,
+                    &ob,
+                    block_len,
+                    Pos::host(pos),
+                    nq,
+                    nkv,
+                    layer_ring,
+                    layer_window,
+                    chunks,
+                    cfg.layer_is_causal[l],
+                )?;
+                if bi + 1 < batch && chunks > 1 {
+                    pass.level_barrier(&[&sc.attn_partial])?;
+                }
+            }
+
+            dflash2_project_sets(
+                ctx,
+                pass,
+                &attn_out,
+                &[(&layer.o_proj, &o_out)],
+                dequant,
+            )?;
+            pass.level_barrier(&[&o_out])?;
+            if let Some(aconv) = &layer.attention_conv {
+                if h <= 4096 {
+                    kd::conv_add_rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &o_out,
+                        &conv_delta,
+                        &aconv.base_kernel,
+                        &x,
+                        &layer.post_attention_layernorm,
+                        &x_norm,
+                        total_rows,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                        cfg.rms_norm_eps,
+                    )?;
+                    pass.level_barrier(&[&x, &x_norm])?;
+                } else {
+                    kd::grouped_conv_bf16(
+                        ctx,
+                        pass,
+                        &o_out,
+                        &conv_delta,
+                        &aconv.base_kernel,
+                        &x_conv,
+                        total_rows,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                    )?;
+                    pass.level_barrier(&[&x_conv])?;
+                    add_bf16(ctx, pass, &x, &x_conv, &x)?;
+                    pass.level_barrier(&[&x])?;
+                    rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &x,
+                        &layer.post_attention_layernorm,
+                        &x_norm,
+                        cfg.rms_norm_eps,
+                        0.0,
+                    )?;
+                    pass.level_barrier(&[&x_norm])?;
+                }
+            } else {
+                add_bf16(ctx, pass, &x, &o_out, &x)?;
+                pass.level_barrier(&[&x])?;
+                rmsnorm_bf16(
+                    ctx,
+                    pass,
+                    &x,
+                    &layer.post_attention_layernorm,
+                    &x_norm,
+                    cfg.rms_norm_eps,
+                    0.0,
+                )?;
+                pass.level_barrier(&[&x_norm])?;
+            }
+
+            let mlp_in = if let Some(mconv) = &layer.mlp_conv {
+                dflash2_project_sets(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &[(&mconv.kernel_projection, &conv_delta)],
+                    dequant,
+                )?;
+                pass.level_barrier(&[&conv_delta])?;
+                kd::grouped_conv_bf16(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &conv_delta,
+                    &mconv.base_kernel,
+                    &x_conv,
+                    total_rows,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    0,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&x_conv])?;
+                &x_conv
+            } else {
+                &x_norm
+            };
+
+            let gu_sets = [(&layer.gate_proj, &mlp_gate), (&layer.up_proj, &mlp_up)];
+            dflash2_project_sets(ctx, pass, mlp_in, &gu_sets, dequant)?;
+            pass.level_barrier(&[&mlp_gate, &mlp_up])?;
+            silu_mul_bf16(ctx, pass, &mlp_gate, &mlp_up, &mlp_act)?;
+            pass.level_barrier(&[&mlp_act])?;
+            dflash2_project_sets(
+                ctx,
+                pass,
+                &mlp_act,
+                &[(&layer.down_proj, &mlp_out)],
+                dequant,
+            )?;
+            pass.level_barrier(&[&mlp_out])?;
+
+            let next_norm = if l + 1 < self.layers.len() {
+                &self.layers[l + 1].input_layernorm
+            } else {
+                &self.norm
+            };
+            if let Some(mconv) = &layer.mlp_conv {
+                if h <= 4096 {
+                    kd::conv_add_rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &mlp_out,
+                        &conv_delta,
+                        &mconv.base_kernel,
+                        &x,
+                        next_norm,
+                        &x_norm,
+                        total_rows,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                        cfg.rms_norm_eps,
+                    )?;
+                    pass.level_barrier(&[&x, &x_norm])?;
+                } else {
+                    kd::grouped_conv_bf16(
+                        ctx,
+                        pass,
+                        &mlp_out,
+                        &conv_delta,
+                        &mconv.base_kernel,
+                        &x_conv,
+                        total_rows,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                    )?;
+                    pass.level_barrier(&[&x_conv])?;
+                    add_bf16(ctx, pass, &x, &x_conv, &x)?;
+                    pass.level_barrier(&[&x])?;
+                    rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &x,
+                        next_norm,
+                        &x_norm,
+                        cfg.rms_norm_eps,
+                        0.0,
+                    )?;
+                    pass.level_barrier(&[&x_norm])?;
+                }
+            } else {
+                add_bf16(ctx, pass, &x, &mlp_out, &x)?;
+                pass.level_barrier(&[&x])?;
+                rmsnorm_bf16(ctx, pass, &x, next_norm, &x_norm, cfg.rms_norm_eps, 0.0)?;
+                pass.level_barrier(&[&x_norm])?;
+            }
+        }
+
+        Ok(x_norm)
+    }
+
     /// Runs `candidate_selector.hidden_projection`, exact row-wise `topk16_f32`
     /// over already-projected `pred_logits`, and the bilinear Markov selector
     /// into `out_tokens`, `out_probs`, and `dists`.
@@ -2460,6 +2791,7 @@ impl DFlash2State {
 pub struct DFlash2Scratch {
     pub ctx_cap: usize,
     pub max_verify_rows: usize,
+    pub max_batch: usize,
     pub aux_prefill: Tensor,
     pub aux_verify: Tensor,
     pub ctx_hidden: Tensor,
@@ -2518,10 +2850,30 @@ impl DFlash2Scratch {
         max_verify_rows: usize,
         narrow_range: Option<(usize, usize)>,
     ) -> Result<Self> {
+        Self::new_with_batch(
+            ctx,
+            cfg,
+            max_prefill_rows,
+            max_verify_rows,
+            1,
+            narrow_range,
+        )
+    }
+
+    pub fn new_with_batch(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        max_prefill_rows: usize,
+        max_verify_rows: usize,
+        max_batch: usize,
+        narrow_range: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        let max_batch = max_batch.max(1);
         let h = cfg.hidden_size;
         let k_taps = cfg.target_layer_ids.len();
         let ctx_cap = max_prefill_rows.max(max_verify_rows);
         let b = cfg.block_size;
+        let batch_b = b * max_batch;
         let max_pred = b - 1;
         let q_w = cfg.num_attention_heads * cfg.head_dim;
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
@@ -2532,30 +2884,31 @@ impl DFlash2Scratch {
         Ok(Self {
             ctx_cap,
             max_verify_rows,
+            max_batch,
             aux_prefill: Tensor::zeros(ctx, &[ctx_cap, k_taps * h], bf)?,
             aux_verify: Tensor::zeros(ctx, &[max_verify_rows, k_taps * h], bf)?,
             ctx_hidden: Tensor::zeros(ctx, &[ctx_cap, h], bf)?,
             ctx_k: Tensor::zeros(ctx, &[ctx_cap, kv_w], bf)?,
             ctx_v: Tensor::zeros(ctx, &[ctx_cap, kv_w], bf)?,
-            block_ids: Tensor::zeros(ctx, &[b], DType::U32)?,
-            x: Tensor::zeros(ctx, &[b, h], bf)?,
-            x_norm: Tensor::zeros(ctx, &[b, h], bf)?,
-            x_conv: Tensor::zeros(ctx, &[b, h], bf)?,
-            conv_delta: Tensor::zeros(ctx, &[b, cfg.conv_proj_out().max(1)], bf)?,
-            q: Tensor::zeros(ctx, &[b, q_w], bf)?,
-            k: Tensor::zeros(ctx, &[b, kv_w], bf)?,
-            v: Tensor::zeros(ctx, &[b, kv_w], bf)?,
+            block_ids: Tensor::zeros(ctx, &[batch_b], DType::U32)?,
+            x: Tensor::zeros(ctx, &[batch_b, h], bf)?,
+            x_norm: Tensor::zeros(ctx, &[batch_b, h], bf)?,
+            x_conv: Tensor::zeros(ctx, &[batch_b, h], bf)?,
+            conv_delta: Tensor::zeros(ctx, &[batch_b, cfg.conv_proj_out().max(1)], bf)?,
+            q: Tensor::zeros(ctx, &[batch_b, q_w], bf)?,
+            k: Tensor::zeros(ctx, &[batch_b, kv_w], bf)?,
+            v: Tensor::zeros(ctx, &[batch_b, kv_w], bf)?,
             attn_partial: Tensor::zeros(
                 ctx,
                 &[b, cfg.num_attention_heads, kd::ATTN_SPLIT_CHUNKS, 130],
                 DType::F32,
             )?,
-            attn_out: Tensor::zeros(ctx, &[b, q_w], bf)?,
-            o_out: Tensor::zeros(ctx, &[b, h], bf)?,
-            mlp_gate: Tensor::zeros(ctx, &[b, cfg.intermediate_size], bf)?,
-            mlp_up: Tensor::zeros(ctx, &[b, cfg.intermediate_size], bf)?,
-            mlp_act: Tensor::zeros(ctx, &[b, cfg.intermediate_size], bf)?,
-            mlp_out: Tensor::zeros(ctx, &[b, h], bf)?,
+            attn_out: Tensor::zeros(ctx, &[batch_b, q_w], bf)?,
+            o_out: Tensor::zeros(ctx, &[batch_b, h], bf)?,
+            mlp_gate: Tensor::zeros(ctx, &[batch_b, cfg.intermediate_size], bf)?,
+            mlp_up: Tensor::zeros(ctx, &[batch_b, cfg.intermediate_size], bf)?,
+            mlp_act: Tensor::zeros(ctx, &[batch_b, cfg.intermediate_size], bf)?,
+            mlp_out: Tensor::zeros(ctx, &[batch_b, h], bf)?,
             h_proj: Tensor::zeros(ctx, &[max_pred, cfg.selector_rank.max(1)], bf)?,
             pred_logits: Tensor::zeros(ctx, &[max_pred, cfg.vocab_size], DType::F32)?,
             narrow_range,

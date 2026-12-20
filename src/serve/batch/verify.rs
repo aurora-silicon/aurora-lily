@@ -195,9 +195,11 @@ impl<M: LanguageModel> Engine<M> {
         let width = rows.len();
         let depth = pace.depth(self.model.max_verify_block_drafts());
         let policy = self.batch_verify;
-        let mut proposed = Vec::with_capacity(width);
+        let mut proposed: Vec<Vec<u32>> = vec![Vec::new(); width];
         let mut spare = total - width;
         let mut from_copy = [false; crate::engine::scheduling::DEFAULT_MAX_BATCH];
+        let mut lefts = vec![0usize; width];
+        let mut neural_rows: Vec<usize> = Vec::new();
         for (i, row) in rows.iter_mut().enumerate() {
             let state = &row.req.session.state;
             let pos = state.pos();
@@ -205,6 +207,7 @@ impl<M: LanguageModel> Engine<M> {
                 .min(row.req.p.max_tokens.saturating_sub(row.generated.len()))
                 .min(self.max_seq.saturating_sub(pos));
             let left = left.min(row.req.decode_checkpoints.until_checkpoint(pos));
+            lefts[i] = left;
             // Lend unused rows to later requests, including the three
             // clients sharing four activation rows case.
             let cap = allowance(spare, width - i, left).min(depth);
@@ -221,6 +224,72 @@ impl<M: LanguageModel> Engine<M> {
                 if let Some(t) = turn {
                     ids = t.into_proposals();
                 } else if policy.neural && self.drafts > 0 {
+                    neural_rows.push(i);
+                    continue;
+                }
+            }
+            ids.truncate(cap);
+            spare -= ids.len();
+            proposed[i] = ids;
+        }
+        if !neural_rows.is_empty() {
+            let mut neural_caps = Vec::with_capacity(neural_rows.len());
+            let mut rem_spare = spare;
+            for (k, &i) in neural_rows.iter().enumerate() {
+                let cap = allowance(rem_spare, neural_rows.len() - k, lefts[i])
+                    .min(depth)
+                    .min(self.drafts);
+                neural_caps.push(cap);
+                rem_spare = rem_spare.saturating_sub(cap);
+            }
+            let batched = if neural_rows.len() >= 2 {
+                let Self { model, ctx, scratch, .. } = self;
+                let mut cap_by_row = vec![0usize; width];
+                for (&i, &cap) in neural_rows.iter().zip(&neural_caps) {
+                    cap_by_row[i] = cap;
+                }
+                let mut reqs: Vec<crate::engine::DraftRequest<'_, M::State>> = rows
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| cap_by_row[*i] > 0)
+                    .map(|(i, row)| crate::engine::DraftRequest {
+                        state: &mut row.req.session.state,
+                        slot: row.slot,
+                        first: *row.generated.last().expect("a row has drawn"),
+                        drafts: cap_by_row[i],
+                        params: row.req.p.sampling,
+                        step0: row.generated.len(),
+                    })
+                    .collect();
+                if reqs.len() >= 2 {
+                    let out = model.draft_initial_batch(ctx, scratch, &mut reqs)?;
+                    out.map(|batch_ids| {
+                        let active_rows: Vec<usize> = (0..width)
+                            .filter(|i| cap_by_row[*i] > 0)
+                            .collect();
+                        (active_rows, batch_ids)
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((active_rows, batch_ids)) = batched {
+                for (i, mut ids) in active_rows.into_iter().zip(batch_ids) {
+                    let cap = neural_caps
+                        [neural_rows.iter().position(|&r| r == i).unwrap()];
+                    ids.truncate(cap);
+                    proposed[i] = ids;
+                }
+            } else {
+                for (k, &i) in neural_rows.iter().enumerate() {
+                    let cap = allowance(spare, neural_rows.len() - k, lefts[i])
+                        .min(depth);
+                    if cap == 0 {
+                        continue;
+                    }
+                    let row = &mut rows[i];
                     let slot = CountsSlot::Batch(row.slot);
                     let Self { model, ctx, scratch, .. } = self;
                     model.move_sampler_counts(
@@ -229,7 +298,7 @@ impl<M: LanguageModel> Engine<M> {
                         slot,
                         CountsSlot::Engine,
                     )?;
-                    ids = model.draft_initial(
+                    let mut ids = model.draft_initial(
                         ctx,
                         &mut row.req.session.state,
                         scratch,
@@ -244,11 +313,11 @@ impl<M: LanguageModel> Engine<M> {
                         CountsSlot::Engine,
                         slot,
                     )?;
+                    ids.truncate(cap);
+                    spare -= ids.len();
+                    proposed[i] = ids;
                 }
             }
-            ids.truncate(cap);
-            spare -= ids.len();
-            proposed.push(ids);
         }
         let predictions: usize = proposed.iter().map(Vec::len).sum();
         if predictions == 0 {
