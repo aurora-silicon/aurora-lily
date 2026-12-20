@@ -74,19 +74,13 @@ impl LanguageModel for Glimmer {
         );
         let g = Gguf::open(path)?;
         validate(&g)?;
-        let mmproj_path = if opts.vision != VisionMode::Off {
-            match opts.mmproj.as_ref() {
-                Some(p) => Some(p.clone()),
-                None => vision::find_mmproj_beside(path, H)?,
-            }
-        } else {
-            None
-        };
+        let (mmproj_path, limit) = plan_memory(path, opts, |mmproj| {
+            plan::memory_limit(ctx, path, opts.memory_limit, mmproj)
+        })?;
         let mmproj_len = mmproj_path
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .unwrap_or(0);
-        let limit = plan::memory_limit(ctx, path, opts.memory_limit, None);
         ensure!(
             limit.is_none_or(|n| n >= g.file_len + mmproj_len),
             "Glimmer weights alone exceed memory limit"
@@ -351,6 +345,26 @@ impl LanguageModel for Glimmer {
         )?;
         p.end()
     }
+}
+
+/// Find the projector the vision tower will map, then plan the memory limit.
+/// An automatic limit has to count that file next to the text weights, as the
+/// size check in `load` does.
+pub(super) fn plan_memory(
+    path: &Path,
+    opts: &LoadOptions,
+    limit: impl FnOnce(Option<&Path>) -> Option<u64>,
+) -> Result<(Option<std::path::PathBuf>, Option<u64>)> {
+    let mmproj = if opts.vision != VisionMode::Off {
+        match opts.mmproj.as_ref() {
+            Some(p) => Some(p.clone()),
+            None => vision::find_mmproj_beside(path, H)?,
+        }
+    } else {
+        None
+    };
+    let limit = limit(mmproj.as_deref());
+    Ok((mmproj, limit))
 }
 
 impl MemoryPolicy for Glimmer {
