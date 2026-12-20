@@ -658,7 +658,7 @@ fn cmat_q8_0_f32_min_rows() -> usize {
 
 /// Ensures repacked `Q8_0NaxTile16x32` 32-bit `uvec2` indices stay within
 /// signed 32-bit range (`i32::MAX`, ~17 GiB per tensor).
-fn repacked_q8_0_fits_u32(w: &QWeight) -> bool {
+pub(crate) fn repacked_q8_0_fits_u32(w: &QWeight) -> bool {
     let n_tiles = w.rows.div_ceil(16);
     let n_blocks = w.cols / 32;
     n_tiles

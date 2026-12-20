@@ -1300,10 +1300,15 @@ fn glimmer_prefill_attn_mu_matches_cpu() -> Result<()> {
         let v = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&v_f16), &[slots, KV], DType::F16)?;
         let out = Tensor::zeros(&ctx, &[rows * Q], DType::F32)?;
         let partial = Tensor::zeros(&ctx, &[rows * 2 * 256 * 4], DType::F32)?;
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )?;
 
         let p = ctx.begin()?;
         inkling2::glimmer_attention(
-            &ctx, &p, &q, &k, &v, &gate, &out, &partial, rows, pos, 0, true,
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &q_pack, rows, pos, 0, true,
         )?;
         p.commit_wait()?;
         let got = out.to_f32()?;
@@ -1401,6 +1406,11 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
     let gate = Tensor::from_f32(&ctx, &g_data, &[ROWS * Q])?;
     let out = Tensor::zeros(&ctx, &[ROWS * Q], DType::F32)?;
     let partial = Tensor::zeros(&ctx, &[ROWS * 2 * 256 * 4], DType::F32)?;
+    let q_pack = Tensor::zeros(
+        &ctx,
+        &[ROWS * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+        DType::U32,
+    )?;
 
     let mode = std::env::var("LILY_GLIMMER_PREFILL_R").unwrap_or_else(|_| "4".to_string());
     eprintln!("=== Glimmer 13-layer global PREFILL attention benchmark (R={mode}, rows={ROWS}) ===");
@@ -1409,7 +1419,7 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
             for l in 0..GLOBAL_LAYERS {
                 let p = ctx.begin()?;
                 inkling2::glimmer_attention(
-                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, ROWS, pos, 0,
+                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, &q_pack, ROWS, pos, 0,
                     true,
                 )?;
                 p.commit_wait()?;
@@ -1617,6 +1627,186 @@ fn projection_i8_q8_0_matches_bf16_gemm() -> Result<()> {
                 "set {idx}: cos={cos:.6}, max_abs={max_abs:.4}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn projection_i8_q8_0_repacked_matches_row_major() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::kernels::glm53::{
+            GemvMode, QWeight, repack_q8_0_nax_tile_bytes, repack_q8_0_nax_tile_into,
+        };
+        use crate::kernels::projection::ProjectionRows;
+        let ctx = MetalContext::new()?;
+        if !ctx.matrix16_int8() {
+            return Ok(());
+        }
+
+        for &(m, k, ns) in &[
+            (37usize, 256usize, [70usize, 128, 64, 96]),
+            (131usize, 320usize, [17usize, 131, 256, 300]),
+        ] {
+            let mut x_cpu = data(m * k, 11 + m);
+            // Include a subnormal/tiny row to exercise the 1e-35 prescale path.
+            for j in 0..k {
+                x_cpu[j] *= 1e-37;
+            }
+            let x_t = Tensor::from_f32(&ctx, &x_cpu, &[m * k])?;
+            let mut raw_weights = Vec::new();
+            let mut rep_weights = Vec::new();
+            for (idx, &n) in ns.iter().enumerate() {
+                let w_f32 = data(n * k, 23 + idx * 37 + m);
+                let mut q8_bytes = Vec::with_capacity(n * (k / 32) * 34);
+                for blk in w_f32.chunks_exact(32) {
+                    let amax = blk.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                    let d = amax / 127.0;
+                    let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    q8_bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+                    for &v in blk {
+                        let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                        q8_bytes.push(q as u8);
+                    }
+                }
+                let raw = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n)?;
+                let rep_bytes = repack_q8_0_nax_tile_bytes(k, n)?;
+                let dst = Tensor::uninit(&ctx, &[rep_bytes], DType::I8)?;
+                let p = ctx.begin()?;
+                let rep = repack_q8_0_nax_tile_into(&ctx, &p, &raw, dst)?;
+                p.commit_wait()?;
+                raw_weights.push(raw);
+                rep_weights.push(rep);
+            }
+
+            let ys_raw: Vec<Tensor> = ns
+                .iter()
+                .map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32))
+                .collect::<Result<_>>()?;
+            let ys_rep: Vec<Tensor> = ns
+                .iter()
+                .map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32))
+                .collect::<Result<_>>()?;
+            let scratch = Tensor::uninit(&ctx, &[m * k], DType::BF16)?;
+
+            let sets_raw: Vec<(&QWeight, &Tensor)> = raw_weights.iter().zip(&ys_raw).collect();
+            let sets_rep: Vec<(&QWeight, &Tensor)> = rep_weights.iter().zip(&ys_rep).collect();
+            let policy = ProjectionRows { len: m, gemv_limit: 16 };
+            assert!(policy.can_use_i8_q8_0(&ctx, &sets_raw, &x_t, &scratch));
+            assert!(policy.can_use_i8_q8_0(&ctx, &sets_rep, &x_t, &scratch));
+            // Mixed RowMajor + Q8_0NaxTile16x32 must not take the homogeneous i8 path.
+            let mixed = [(&raw_weights[0], &ys_raw[0]), (&rep_weights[1], &ys_rep[1])];
+            assert!(!policy.can_use_i8_q8_0(&ctx, &mixed, &x_t, &scratch));
+
+            let p = ctx.begin()?;
+            policy.project_with_scratch(&ctx, &p, &scratch, &x_t, &sets_raw, GemvMode::Standard)?;
+            p.commit_wait()?;
+
+            let p = ctx.begin()?;
+            policy.project_with_scratch(&ctx, &p, &scratch, &x_t, &sets_rep, GemvMode::Standard)?;
+            p.commit_wait()?;
+
+            for (idx, (a_t, b_t)) in ys_raw.iter().zip(&ys_rep).enumerate() {
+                let a = a_t.to_f32()?;
+                let b = b_t.to_f32()?;
+                for (elem, (&av, &bv)) in a.iter().zip(&b).enumerate() {
+                    assert!(bv.is_finite(), "m={m} set={idx} elem={elem}: non-finite");
+                    assert_eq!(
+                        av.to_bits(),
+                        bv.to_bits(),
+                        "m={m} set={idx} elem={elem}: raw={av:?} ({:#010x}) != repacked={bv:?} ({:#010x})",
+                        av.to_bits(),
+                        bv.to_bits()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "benchmark only: raw vs repacked INT8 Q8_0 prefill GEMM on Glimmer 30B shapes"]
+fn projection_i8_q8_0_repacked_bench() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::kernels::embeddinggemma2::dispatch_i8_q8_0_sets_f32;
+        use crate::kernels::glm53::{
+            QWeight, repack_q8_0_nax_tile_bytes, repack_q8_0_nax_tile_into,
+        };
+        let ctx = MetalContext::new()?;
+        if !ctx.matrix16_int8() {
+            return Ok(());
+        }
+        let m = 512usize;
+        let shapes: [(&str, usize, &[usize]); 4] = [
+            ("Q+K+V+Gate", H, &[Q, KV, KV, Q]),
+            ("O_proj", Q, &[H]),
+            ("Up+FFGate", H, &[FF, FF]),
+            ("Down_proj", FF, &[H]),
+        ];
+        let scratch = Tensor::uninit(&ctx, &[m * FF], DType::BF16)?;
+
+        let mut raw_total = 0.0f64;
+        let mut rep_total = 0.0f64;
+        let mut total_flops = 0.0f64;
+
+        eprintln!("=== Glimmer 30B Q8_0 INT8 Prefill GEMM A/B (M={m}) ===");
+        for (name, k, ns) in shapes {
+            let x_t = Tensor::from_f32(&ctx, &data(m * k, 13), &[m * k])?;
+            let mut raw_ws = Vec::new();
+            let mut rep_ws = Vec::new();
+            let mut ys = Vec::new();
+            for &n in ns {
+                let q8_bytes = vec![0x3cu8; n * (k / 32) * 34];
+                let raw = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n)?;
+                let dst = Tensor::uninit(&ctx, &[repack_q8_0_nax_tile_bytes(k, n)?], DType::I8)?;
+                let p = ctx.begin()?;
+                let rep = repack_q8_0_nax_tile_into(&ctx, &p, &raw, dst)?;
+                p.commit_wait()?;
+                raw_ws.push(raw);
+                rep_ws.push(rep);
+                ys.push(Tensor::zeros(&ctx, &[m * n], DType::F32)?);
+            }
+            let raw_sets: Vec<(&QWeight, &Tensor)> = raw_ws.iter().zip(&ys).collect();
+            let rep_sets: Vec<(&QWeight, &Tensor)> = rep_ws.iter().zip(&ys).collect();
+            let n_sum: usize = ns.iter().sum();
+            let flops = 2.0 * (m as f64) * (n_sum as f64) * (k as f64);
+            total_flops += flops;
+
+            let time_it = |sets: &[(&QWeight, &Tensor)]| -> Result<f64> {
+                for _ in 0..4 {
+                    let p = ctx.begin()?;
+                    dispatch_i8_q8_0_sets_f32(&ctx, &p, &x_t, &scratch, sets, m)?;
+                    p.commit_wait()?;
+                }
+                let iters = 10;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let p = ctx.begin()?;
+                    dispatch_i8_q8_0_sets_f32(&ctx, &p, &x_t, &scratch, sets, m)?;
+                    p.commit_wait()?;
+                }
+                Ok(t0.elapsed().as_secs_f64() * 1e3 / iters as f64)
+            };
+
+            let ms_raw = time_it(&raw_sets)?;
+            let ms_rep = time_it(&rep_sets)?;
+            raw_total += ms_raw;
+            rep_total += ms_rep;
+            eprintln!(
+                "{name:<10} | raw={ms_raw:5.2}ms ({:4.1} TF/s) | repacked={ms_rep:5.2}ms ({:4.1} TF/s, {:.2}x)",
+                flops / (ms_raw * 1e9),
+                flops / (ms_rep * 1e9),
+                ms_raw / ms_rep,
+            );
+        }
+        eprintln!(
+            "LAYER TOT  | raw={raw_total:5.2}ms ({:4.1} TF/s) | repacked={rep_total:5.2}ms ({:4.1} TF/s, {:.2}x)",
+            total_flops / (raw_total * 1e9),
+            total_flops / (rep_total * 1e9),
+            raw_total / rep_total,
+        );
     }
     Ok(())
 }

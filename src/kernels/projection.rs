@@ -45,12 +45,24 @@ impl ProjectionRows {
         if w0.ty != crate::gguf::GgmlType::Q8_0 || !k.is_multiple_of(32) {
             return false;
         }
+        if !matches!(
+            w0.layout,
+            glm53::QWeightLayout::RowMajor | glm53::QWeightLayout::Q8_0NaxTile16x32
+        ) {
+            return false;
+        }
         if !sets.iter().all(|&(w, y)| {
             w.ty == crate::gguf::GgmlType::Q8_0
+                && w.layout == w0.layout
                 && w.cols == k
                 && w.row_bytes == w0.row_bytes
                 && y.dtype() == crate::tensor::DType::F32
         }) {
+            return false;
+        }
+        if w0.layout == glm53::QWeightLayout::Q8_0NaxTile16x32
+            && !sets.iter().all(|&(w, _)| glm53::repacked_q8_0_fits_u32(w))
+        {
             return false;
         }
         super::embeddinggemma2::i8_scratch_bytes(self.len, k, false)
