@@ -19,31 +19,62 @@ use crate::metal::MetalContext;
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
 
-/// One linear layer's weights in MLX affine form: `codes` packs `32 / bits`
-/// elements per u32 along the input dim (low element first), dequantized per
-/// `group_size` input elements as `w = scale * q + bias`. `bits` is 4 or 8,
-/// per tensor as the checkpoint stores it (the routers, gates and mixers are
-/// always 8-bit; a `--q8-dense` conversion makes the dense projections 8-bit
-/// too).
+/// Quantization encoding carried by [`QuantWeights`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QuantMode {
+    /// MLX affine: packed `U32` codes, `BF16` scales and biases (`w = s * q + b`).
+    #[default]
+    Affine,
+    /// OCP MXFP8: FP8 E4M3 codes (4 per `U32`), UE8M0 byte scales (`group_size = 32`), no bias.
+    Mxfp8,
+    /// NVIDIA NVFP4: packed FP4 codes, FP8 E4M3 byte scales (`group_size = 16`), no bias.
+    Nvfp4,
+    /// OCP MXFP4: packed FP4 codes, UE8M0 byte scales (`group_size = 32`), no bias.
+    Mxfp4,
+}
+
+/// One linear layer's weights in MLX packed form: `codes` packs elements
+/// LSB-first across `U32` words along the input dim, dequantized per
+/// `group_size` input elements. Affine tensors use `BF16` `scales` and `biases`
+/// (`w = scale * q + bias`) with `bits ∈ {2, 3, 4, 5, 6, 8}`; block-FP tensors
+/// ([`QuantMode::Mxfp8`], [`QuantMode::Nvfp4`], [`QuantMode::Mxfp4`]) store raw
+/// byte scales as `DType::I8` with an empty `biases` tensor.
 #[derive(Clone)]
 pub struct QuantWeights {
     /// U32 `[out, in * bits / 32]`.
     pub codes: Tensor,
-    /// BF16 `[out, in/group_size]`.
+    /// BF16 `[out, in/group_size]` for affine, or I8 (raw bytes) for MX/NVFP.
     pub scales: Tensor,
-    /// BF16 `[out, in/group_size]`.
+    /// BF16 `[out, in/group_size]` for affine, or empty for MX/NVFP.
     pub biases: Tensor,
     pub group_size: usize,
     pub bits: usize,
 }
 
 impl QuantWeights {
+    /// Infers the quantization encoding from `scales` dtype, `bits`, and
+    /// `group_size`. Existing struct literals stay unchanged because affine
+    /// tensors store `BF16` scales while MX/NVFP tensors store raw byte scales
+    /// as `DType::I8`.
+    pub fn mode(&self) -> QuantMode {
+        if self.scales.dtype() == DType::I8 {
+            match (self.bits, self.group_size) {
+                (8, 32) => QuantMode::Mxfp8,
+                (4, 16) => QuantMode::Nvfp4,
+                (4, 32) => QuantMode::Mxfp4,
+                _ => QuantMode::Affine,
+            }
+        } else {
+            QuantMode::Affine
+        }
+    }
+
     pub fn out_features(&self) -> usize {
         self.codes.shape()[0]
     }
 
     pub fn in_features(&self) -> usize {
-        self.codes.shape()[1] * (32 / self.bits)
+        (self.codes.shape()[1] * 32) / self.bits
     }
 
     /// A row-range view (`[rows, in]` starting at `start_row`) sharing the
@@ -51,10 +82,16 @@ impl QuantWeights {
     pub fn view_rows(&self, start_row: usize, rows: usize) -> Result<Self> {
         let words = self.codes.shape()[1];
         let groups = self.scales.shape()[1];
+        let biases = if self.biases.numel() == 0 {
+            self.biases.clone()
+        } else {
+            let b_groups = self.biases.shape()[1];
+            self.biases.view(start_row * b_groups, &[rows, b_groups])?
+        };
         Ok(Self {
             codes: self.codes.view(start_row * words, &[rows, words])?,
             scales: self.scales.view(start_row * groups, &[rows, groups])?,
-            biases: self.biases.view(start_row * groups, &[rows, groups])?,
+            biases,
             group_size: self.group_size,
             bits: self.bits,
         })
@@ -222,6 +259,7 @@ pub(crate) struct Loader<'a> {
     skip_prefixes: &'static [&'static str],
     expected_bits: BitsPolicy<'a>,
     infer_bits: bool,
+    native_ext_bits: bool,
     consumed: RefCell<HashSet<String>>,
 }
 
@@ -239,6 +277,7 @@ impl<'a> Loader<'a> {
             skip_prefixes,
             expected_bits,
             infer_bits: false,
+            native_ext_bits: false,
             consumed: RefCell::new(HashSet::new()),
         }
     }
@@ -248,6 +287,14 @@ impl<'a> Loader<'a> {
     /// whose per-tensor quantization varies by layer).
     pub(crate) fn with_inferred_bits(mut self) -> Self {
         self.infer_bits = true;
+        self
+    }
+
+    /// Keep 6-bit affine tensors in native 6-bit storage instead of unpacking
+    /// them to 8-bit (unless fused with an 8-bit sibling).
+    #[allow(dead_code)]
+    pub(crate) fn with_native_ext_bits(mut self) -> Self {
+        self.native_ext_bits = true;
         self
     }
 }
@@ -494,19 +541,167 @@ impl Loader<'_> {
     /// Loads one quantized projection, or several fused along the output dim,
     /// inferring each tensor's group size from its `.scales` shape. Mixed group
     /// sizes are upscaled to the minimum group size; 6-bit affine codes are
-    /// unpacked losslessly to 8-bit.
+    /// unpacked losslessly to 8-bit unless [`Self::with_native_ext_bits`] is set.
+    /// MXFP8 projections (`U8`/`U32` weight, `U8` `[N, K/32]` scales, no biases)
+    /// are loaded with [`QuantMode::Mxfp8`].
     pub(crate) fn linear(&self, bases: &[&str], k: usize) -> Result<LinearWeights> {
-        self.linear_inner(bases, k, None)
+        self.linear_inner(bases, k, None, self.native_ext_bits)
     }
 
     /// [`Self::linear`] requiring an explicit quantization group size.
+    #[allow(dead_code)]
     pub(crate) fn linear_grouped(
         &self,
         bases: &[&str],
         k: usize,
         group_size: usize,
     ) -> Result<LinearWeights> {
-        self.linear_inner(bases, k, Some(group_size))
+        self.linear_inner(bases, k, Some(group_size), self.native_ext_bits)
+    }
+
+    /// [`Self::linear_grouped`] preserving native `2/3/5/6`-bit packing when
+    /// not fusing with an 8-bit sibling.
+    pub(crate) fn linear_grouped_native(
+        &self,
+        bases: &[&str],
+        k: usize,
+        group_size: usize,
+    ) -> Result<LinearWeights> {
+        self.linear_inner(bases, k, Some(group_size), true)
+    }
+
+    fn load_mxfp8(
+        &self,
+        bases: &[&str],
+        weights: &[String],
+        scales: &[String],
+        k: usize,
+        explicit_gs: Option<usize>,
+    ) -> Result<LinearWeights> {
+        ensure!(k.is_multiple_of(32), "MXFP8 in_features {k} must be divisible by 32");
+        if let Some(req) = explicit_gs {
+            ensure!(req == 32, "{}: MXFP8 group size is 32, expected {req}", bases[0]);
+        }
+        if !self.infer_bits {
+            let expected_bits = (self.expected_bits)(bases);
+            ensure!(
+                expected_bits == 8,
+                "{} uses MXFP8 (8-bit) storage; expected {expected_bits}-bit for this projection",
+                weights[0]
+            );
+        }
+        let s_cols = k / 32;
+        let w_words = k / 4;
+        let mut total_rows = 0usize;
+        let mut w_meta = Vec::with_capacity(bases.len());
+        let mut s_meta = Vec::with_capacity(bases.len());
+        for i in 0..bases.len() {
+            ensure!(
+                self.ckpt.meta(&format!("{}.biases", bases[i])).is_none(),
+                "{}: cannot fuse MXFP8 tensor with affine tensor carrying .biases",
+                bases[i]
+            );
+            let wm = self
+                .ckpt
+                .meta(&weights[i])
+                .with_context(|| format!("tensor {} not in checkpoint", weights[i]))?;
+            let sm = self
+                .ckpt
+                .meta(&scales[i])
+                .with_context(|| format!("tensor {} not in checkpoint", scales[i]))?;
+            ensure!(
+                sm.dtype == SafetensorsDType::U8,
+                "{}: MXFP8 scales must be U8, got {:?}",
+                scales[i],
+                sm.dtype
+            );
+            ensure!(
+                wm.shape.len() >= 2 && sm.shape.len() >= 2,
+                "{}: MXFP8 shapes must be [.., cols]",
+                bases[i]
+            );
+            let w_rows: usize = wm.shape[..wm.shape.len() - 1].iter().product();
+            let s_rows: usize = sm.shape[..sm.shape.len() - 1].iter().product();
+            ensure!(
+                w_rows == s_rows,
+                "{}: weight rows {w_rows} != scale rows {s_rows}",
+                bases[i]
+            );
+            let wc = *wm.shape.last().expect("shape");
+            let sc = *sm.shape.last().expect("shape");
+            ensure!(
+                sc == s_cols,
+                "{}: MXFP8 scale cols {sc} != expected {s_cols}",
+                scales[i]
+            );
+            match wm.dtype {
+                SafetensorsDType::U32 => ensure!(
+                    wc == w_words,
+                    "{}: MXFP8 U32 weight cols {wc} != expected {w_words}",
+                    weights[i]
+                ),
+                SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => ensure!(
+                    wc == k,
+                    "{}: MXFP8 byte weight cols {wc} != expected {k}",
+                    weights[i]
+                ),
+                ref other => anyhow::bail!(
+                    "{}: MXFP8 weight must be U32, U8 or F8E4M3, got {other:?}",
+                    weights[i]
+                ),
+            }
+            w_meta.push(w_rows * w_words * 4);
+            s_meta.push(s_rows * s_cols);
+            total_rows += w_rows;
+        }
+        let codes_buf = self.ctx.new_buffer(total_rows * w_words * 4)?;
+        let scales_buf = self.ctx.new_buffer(total_rows * s_cols)?;
+        let mut c_off = 0usize;
+        let mut s_off = 0usize;
+        for i in 0..bases.len() {
+            self.consumed.borrow_mut().insert(weights[i].clone());
+            self.consumed.borrow_mut().insert(scales[i].clone());
+            let c_len = w_meta[i];
+            self.ckpt.read_with(&weights[i], |meta| {
+                ensure!(
+                    meta.byte_len() == c_len,
+                    "{} byte length mismatch",
+                    weights[i]
+                );
+                let start = c_off;
+                // SAFETY: freshly allocated shared buffer; disjoint row range.
+                Ok(unsafe {
+                    core::slice::from_raw_parts_mut(
+                        codes_buf.contents().as_ptr().cast::<u8>().add(start),
+                        c_len,
+                    )
+                })
+            })?;
+            c_off += c_len;
+            let s_len = s_meta[i];
+            self.ckpt.read_with(&scales[i], |meta| {
+                ensure!(meta.byte_len() == s_len, "{} byte length mismatch", scales[i]);
+                let start = s_off;
+                // SAFETY: freshly allocated shared buffer; disjoint row range.
+                Ok(unsafe {
+                    core::slice::from_raw_parts_mut(
+                        scales_buf.contents().as_ptr().cast::<u8>().add(start),
+                        s_len,
+                    )
+                })
+            })?;
+            s_off += s_len;
+        }
+        let codes = Tensor::from_buffer(codes_buf, &[total_rows, w_words], DType::U32)?;
+        let scales = Tensor::from_buffer(scales_buf, &[total_rows, s_cols], DType::I8)?;
+        let biases = Tensor::zeros(self.ctx, &[total_rows, 0], DType::BF16)?;
+        Ok(LinearWeights::Affine(QuantWeights {
+            codes,
+            scales,
+            biases,
+            group_size: 32,
+            bits: 8,
+        }))
     }
 
     fn linear_inner(
@@ -514,24 +709,28 @@ impl Loader<'_> {
         bases: &[&str],
         k: usize,
         explicit_gs: Option<usize>,
+        native_ext_bits: bool,
     ) -> Result<LinearWeights> {
         ensure!(!bases.is_empty(), "empty projection fuse list");
         let weights: Vec<String> =
             bases.iter().map(|b| format!("{b}.weight")).collect();
         let scales: Vec<String> = bases.iter().map(|b| format!("{b}.scales")).collect();
         let biases: Vec<String> = bases.iter().map(|b| format!("{b}.biases")).collect();
-        ensure!(
-            self.ckpt.meta(&scales[0]).is_some(),
-            "{} is not an MLX quantized projection",
-            bases[0]
-        );
+        let first_scale = self.ckpt.meta(&scales[0]).with_context(|| {
+            format!("{} is not an MLX quantized projection", bases[0])
+        })?;
         ensure!(k.is_multiple_of(8), "in_features {k} not divisible by 8");
+
+        if self.ckpt.meta(&biases[0]).is_none()
+            && first_scale.dtype == SafetensorsDType::U8
+        {
+            return self.load_mxfp8(bases, &weights, &scales, k, explicit_gs);
+        }
 
         let mut src_bits = Vec::with_capacity(bases.len());
         let mut group_sizes = Vec::with_capacity(bases.len());
         let mut rows_per_part = Vec::with_capacity(bases.len());
         let mut total_rows = 0usize;
-        let mut target_bits: Option<usize> = None;
 
         for i in 0..bases.len() {
             let wm = self
@@ -565,28 +764,12 @@ impl Loader<'_> {
                 bases[i]
             );
             let cols = *wm.shape.last().expect("shape");
-            let b_raw =
-                if cols > 0 && k.is_multiple_of(cols) && matches!(32 * cols / k, 4 | 8)
-                {
-                    32 * cols / k
-                } else if 32 * cols == 6 * k && k.is_multiple_of(16) {
-                    6
-                } else {
-                    anyhow::bail!(
-                        "cannot infer bit width for {} ({cols} packed cols, in={k})",
-                        weights[i]
-                    );
-                };
-            let b_eff = if b_raw == 6 { 8 } else { b_raw };
-            if let Some(prev) = target_bits {
-                ensure!(
-                    prev == b_eff,
-                    "{}: effective bit width {b_eff} mismatches {prev} in fuse",
-                    bases[i]
-                );
-            } else {
-                target_bits = Some(b_eff);
-            }
+            let b_raw = infer_affine_bits(cols, k).with_context(|| {
+                format!(
+                    "cannot infer bit width for {} ({cols} packed cols, in={k})",
+                    weights[i]
+                )
+            })?;
             let s_cols = *sm.shape.last().expect("shape");
             ensure!(
                 s_cols > 0 && k.is_multiple_of(s_cols),
@@ -612,6 +795,22 @@ impl Loader<'_> {
             total_rows += w_rows;
         }
 
+        let has_q6 = src_bits.iter().any(|&(b, _)| b == 6);
+        let has_q8 = src_bits.iter().any(|&(b, _)| b == 8);
+        let unpack_q6 = has_q6 && (!native_ext_bits || has_q8);
+        let mut target_bits: Option<usize> = None;
+        for (i, &(b_raw, _)) in src_bits.iter().enumerate() {
+            let b_eff = if unpack_q6 && b_raw == 6 { 8 } else { b_raw };
+            if let Some(prev) = target_bits {
+                ensure!(
+                    prev == b_eff,
+                    "{}: effective bit width {b_eff} mismatches {prev} in fuse",
+                    bases[i]
+                );
+            } else {
+                target_bits = Some(b_eff);
+            }
+        }
         let bits = target_bits.expect("non-empty bases");
         if !self.infer_bits {
             let expected_bits = (self.expected_bits)(bases);
@@ -628,7 +827,7 @@ impl Loader<'_> {
             "in_features {k} not divisible by group size {min_gs}"
         );
 
-        let codes = if src_bits.iter().any(|&(b, _)| b == 6) {
+        let codes = if unpack_q6 {
             let dst_words = k / 4;
             let buf =
                 self.ctx.new_buffer(total_rows * dst_words * DType::U32.size())?;
@@ -745,6 +944,56 @@ impl Loader<'_> {
 pub(crate) fn expect_shape(t: &Tensor, shape: &[usize], name: &str) -> Result<()> {
     ensure!(t.shape() == shape, "{name} shape {:?} != expected {shape:?}", t.shape());
     Ok(())
+}
+
+/// Greatest common divisor for word-alignment checks in [`infer_affine_bits`].
+const fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Infers MLX packed affine bit width in `{2, 3, 4, 5, 6, 8}` from packed
+/// `U32` column count `cols` and logical input width `k`.
+pub(crate) fn infer_affine_bits(cols: usize, k: usize) -> Option<usize> {
+    if cols == 0 || k == 0 {
+        return None;
+    }
+    let num = 32usize.checked_mul(cols)?;
+    if !num.is_multiple_of(k) {
+        return None;
+    }
+    let bits = num / k;
+    match bits {
+        2 | 3 | 4 | 5 | 6 | 8 => {
+            let elem_align = 32 / gcd(32, bits);
+            k.is_multiple_of(elem_align).then_some(bits)
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `k` unsigned `bits`-wide LSB-first codes from one packed `U32` row
+/// (`bits ∈ {2, 3, 4, 5, 6, 8}`). Matches MLX's packed bit-stream layout across
+/// 32-bit word boundaries.
+#[cfg(test)]
+pub(crate) fn unpack_qbits_u32_row(words: &[u32], k: usize, bits: usize) -> Vec<u32> {
+    let mask = (1u32 << bits) - 1;
+    let mut out = Vec::with_capacity(k);
+    for i in 0..k {
+        let bit_pos = i * bits;
+        let w_idx = bit_pos / 32;
+        let bit_off = bit_pos % 32;
+        let mut q = (words[w_idx] >> bit_off) & mask;
+        if bit_off + bits > 32 {
+            q |= (words[w_idx + 1] << (32 - bit_off)) & mask;
+        }
+        out.push(q);
+    }
+    out
 }
 
 /// Losslessly unpacks MLX 6-bit affine codes (little-endian 16 codes per 3

@@ -499,15 +499,11 @@ impl PagedTable {
         let words = words.context("no shards")?;
         let groups = groups.context("no shards")?;
         let width = groups * group_size;
-        ensure!(
-            width > 0 && words > 0 && width.is_multiple_of(words),
-            "table width ({width} from {groups} groups of {group_size}) not divisible by {words} code words"
-        );
-        let bits = 32 * words / width;
-        ensure!(
-            matches!(bits, 4 | 8) && 32 * words == bits * width,
-            "table width {width} ({words} words, {groups} groups of {group_size}) is neither 4-bit nor 8-bit affine"
-        );
+        let bits = crate::weights::infer_affine_bits(words, width).with_context(|| {
+            format!(
+                "table width {width} ({words} words, {groups} groups of {group_size}) is not a supported affine bit width (2, 3, 4, 5, 6, or 8)"
+            )
+        })?;
         Ok(Self {
             backing: PagedBacking::Affine {
                 regions,
@@ -566,12 +562,13 @@ impl PagedTable {
     /// Row width in elements.
     pub fn width(&self) -> usize {
         match &self.backing {
-            PagedBacking::Affine { words, bits, .. } => words * (32 / bits),
+            PagedBacking::Affine { words, bits, .. } => (words * 32) / bits,
             PagedBacking::Gguf { cols, .. } => *cols,
         }
     }
 
-    /// Affine quantization bit width (4 or 8) if this table is affine-backed.
+    /// Affine quantization bit width (`2, 3, 4, 5, 6`, or `8`) if this table
+    /// is affine-backed.
     pub fn affine_bits(&self) -> Option<usize> {
         match &self.backing {
             PagedBacking::Affine { bits, .. } => Some(*bits),

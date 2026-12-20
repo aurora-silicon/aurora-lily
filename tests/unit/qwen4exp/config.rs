@@ -433,5 +433,36 @@ fn omlx_qwen4_moe_configs_parse_for_oq8e_and_oq4e() {
     assert!(error_of(&bad).contains("affine"));
     let mut no_lily = fixture();
     no_lily.as_object_mut().unwrap().remove("lily");
-    assert!(error_of(&no_lily).contains("lily block"));
+    assert!(error_of(&no_lily).contains("missing quantization"));
+}
+
+#[test]
+fn omlx_qwen4_exp_without_lily_selects_omlx_and_silu_default() {
+    let mut v = fixture();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("lily");
+    obj.insert(
+        "quantization".to_string(),
+        json!({"group_size": 64, "bits": 4, "mode": "affine"}),
+    );
+    let text = v["text_config"].as_object_mut().unwrap();
+    text.remove("output_gate_type");
+    text.remove("hidden_act");
+    let cfg = parse(&v).expect("qwen4_exp without lily parses as oMLX");
+    assert_eq!(cfg.checkpoint_layout, CheckpointLayout::Omlx);
+    assert_eq!(cfg.gdn_gate, GateAct::Silu);
+    assert_eq!((cfg.quantization.bits, cfg.quantization.group_size), (4, 64));
+
+    v["text_config"]["output_gate_type"] = json!("sigmoid");
+    let cfg_sig = parse(&v).expect("explicit sigmoid parses");
+    assert_eq!(cfg_sig.checkpoint_layout, CheckpointLayout::Omlx);
+    assert_eq!(cfg_sig.gdn_gate, GateAct::Sigmoid);
+
+    for bits in [2usize, 3, 4, 5, 6, 8] {
+        let mut q = omlx_qwen4_config(bits);
+        q["quantization"]["bits"] = json!(bits);
+        let cfg = parse(&q).expect("omlx bits parse");
+        assert_eq!(cfg.checkpoint_layout, CheckpointLayout::Omlx);
+        assert_eq!(cfg.quantization.bits, bits);
+    }
 }

@@ -80,6 +80,44 @@ kernel void ple_gather_q8_bf16(device const uint*   codes  [[buffer(0)]],
     ple_store_word_q8(word, s, b, (device bfloat4*)dst, w);
 }
 
+// Generalized affine gather for bits in {2, 3, 5, 6} (and works for 4/8 too):
+// one thread per (element i, head j, row r). Extracts LSB-first codes across
+// 32-bit word boundaries matching MLX's packed stream layout.
+kernel void ple_gather_qbits_bf16(device const uint*   codes  [[buffer(0)]],
+                                  device const bfloat* scales [[buffer(1)]],
+                                  device const bfloat* biases [[buffer(2)]],
+                                  device const uint*   ids    [[buffer(3)]],  // [M, NH]
+                                  device bfloat*       out    [[buffer(4)]],  // [M, NH*K]
+                                  constant uint&       K      [[buffer(5)]],
+                                  constant uint&       GS     [[buffer(6)]],
+                                  constant uint&       NH     [[buffer(7)]],
+                                  constant uint&       BITS   [[buffer(8)]],
+                                  uint3 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x;
+    const uint j = gid.y;
+    const uint r = gid.z;
+    if (i >= K) {
+        return;
+    }
+    const uint words = (K * BITS) / 32u;
+    const ulong row = ids[(ulong)r * NH + j];
+    const uint groups = K / GS;
+    const uint g = i / GS;
+    const float s = float(scales[row * groups + g]);
+    const float b = float(biases[row * groups + g]);
+    const uint bit_pos = i * BITS;
+    const uint w_idx = bit_pos >> 5u;
+    const uint bit_off = bit_pos & 31u;
+    const uint mask = (1u << BITS) - 1u;
+    device const uint* code_row = codes + row * words;
+    uint q = (code_row[w_idx] >> bit_off) & mask;
+    if (bit_off + BITS > 32u) {
+        q |= (code_row[w_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    device bfloat* dst = out + ((ulong)r * NH + j) * K;
+    dst[i] = bfloat(float(q) * s + b);
+}
+
 // gate_g = <key[r, g], query[r, g]> / sqrt(H), signed-sqrt'ed, then
 // gated[r, g*H + i] = sigmoid(gate_g) * value[r, i]. One threadgroup per (row, g).
 kernel void ple_gate_value_bf16(device const bfloat* key   [[buffer(0)]],  // [rows, G*H] normed
