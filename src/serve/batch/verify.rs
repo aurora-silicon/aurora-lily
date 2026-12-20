@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::engine::VerifyBlock;
-use crate::spec_control::{ContextCopy, context_copy_env, verified_prefix};
+use crate::spec::control::{
+    ContextCopy, context_copy_env, trace_spec_env, verified_prefix,
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::serve) struct Policy {
@@ -34,7 +36,7 @@ impl Policy {
             enabled,
             neural: enabled && mode == "neural",
             copy: enabled && copy,
-            trace: std::env::var_os("LILY_TRACE_SPEC").is_some(),
+            trace: trace_spec_env(),
         }
     }
 }
@@ -264,9 +266,8 @@ impl<M: LanguageModel> Engine<M> {
                 if reqs.len() >= 2 {
                     let out = model.draft_initial_batch(ctx, scratch, &mut reqs)?;
                     out.map(|batch_ids| {
-                        let active_rows: Vec<usize> = (0..width)
-                            .filter(|i| cap_by_row[*i] > 0)
-                            .collect();
+                        let active_rows: Vec<usize> =
+                            (0..width).filter(|i| cap_by_row[*i] > 0).collect();
                         (active_rows, batch_ids)
                     })
                 } else {
@@ -277,15 +278,15 @@ impl<M: LanguageModel> Engine<M> {
             };
             if let Some((active_rows, batch_ids)) = batched {
                 for (i, mut ids) in active_rows.into_iter().zip(batch_ids) {
-                    let cap = neural_caps
-                        [neural_rows.iter().position(|&r| r == i).unwrap()];
+                    let cap =
+                        neural_caps[neural_rows.iter().position(|&r| r == i).unwrap()];
                     ids.truncate(cap);
                     proposed[i] = ids;
                 }
             } else {
                 for (k, &i) in neural_rows.iter().enumerate() {
-                    let cap = allowance(spare, neural_rows.len() - k, lefts[i])
-                        .min(depth);
+                    let cap =
+                        allowance(spare, neural_rows.len() - k, lefts[i]).min(depth);
                     if cap == 0 {
                         continue;
                     }

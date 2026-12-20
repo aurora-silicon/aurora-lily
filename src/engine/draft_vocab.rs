@@ -21,9 +21,7 @@ pub(crate) const QWEN38_VOCAB: usize = 248_320;
 const WIDE_WINDOW: usize = 96;
 
 /// `LILY_DRAFT_HEAD=full`: the draft head always takes the whole LM head.
-pub(crate) fn narrow_head_env() -> bool {
-    !std::env::var("LILY_DRAFT_HEAD").is_ok_and(|v| v == "full")
-}
+pub(crate) use crate::spec::control::narrow_head_env;
 
 pub(crate) fn in_narrow_head(token: u32) -> bool {
     let t = token as usize;

@@ -1,0 +1,1472 @@
+//! Dynamic speculative decoding control: shared environment parsing,
+//! cost-aware adaptive draft budgeting, acceptance tracking, draft policies,
+//! hybrid DFlash2/MTP switching, confidence gating, and zero-compute n-gram
+//! context-copy suffix drafting.
+//!
+//! - [`AcceptanceTracker`] tracks the truncated-geometric Wald-identity
+//!   acceptance EWMA (`alpha`, a slower twin `long_alpha`, and neural-only
+//!   `mtp_alpha`).
+//! - [`AdaptiveDepth`] (aliased as [`AdaptiveDraftBudget`]) models expected
+//!   tokens per second across depths `1..=max_drafts` (and optionally depth 0)
+//!   using [`AcceptanceTracker`] and online per-depth step wall-clock timings.
+//! - [`DraftPolicy`] summarizes the active drafting strategy (none, MTP,
+//!   DFlash2, hybrid, or context-copy) without duplicating flags per model.
+//! - [`HybridDrafter`] performs reactive switching between sliding-window
+//!   DFlash2 and full-context MTP with hysteresis cooldown.
+//! - [`ContextCopy`] maintains a compact two-way rolling 3-gram/4-gram suffix
+//!   table over the prompt and generated tokens, proposing verbatim
+//!   continuations at zero GPU draft cost.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// Shared environment parsing
+// ---------------------------------------------------------------------------
+
+/// Parses a boolean env var that defaults to `true` when unset. Values `"0"`,
+/// `"off"`, and `"false"` (case-insensitive for the common spellings) disable it.
+pub fn parse_env_bool_default_on(name: &str) -> bool {
+    !std::env::var(name)
+        .is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "OFF" | "FALSE"))
+}
+
+/// Whether dynamic adaptive depth is enabled by environment (`LILY_ADAPTIVE_DEPTH`).
+/// Enabled by default; set `LILY_ADAPTIVE_DEPTH=0` (or `off`/`false`) for fixed depth.
+pub fn adaptive_depth_env() -> bool {
+    parse_env_bool_default_on("LILY_ADAPTIVE_DEPTH")
+}
+
+/// Whether context-copy n-gram suffix drafting is enabled by environment
+/// (`LILY_CONTEXT_COPY`). Enabled by default; set `LILY_CONTEXT_COPY=0` to disable.
+pub fn context_copy_env() -> bool {
+    parse_env_bool_default_on("LILY_CONTEXT_COPY")
+}
+
+/// Whether draft confidence gating is enabled by environment (`LILY_DRAFT_GATE`).
+/// Enabled by default; set `LILY_DRAFT_GATE=0` to verify every proposal.
+pub fn draft_gate_env() -> bool {
+    std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+}
+
+/// Whether hybrid DFlash2/MTP fallback is enabled (`LILY_DFLASH2_HYBRID`).
+/// Enabled by default; set `LILY_DFLASH2_HYBRID=0` to disable.
+pub fn dflash2_hybrid_env() -> bool {
+    std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
+}
+
+/// Whether the narrow draft vocabulary head is enabled (`LILY_DRAFT_HEAD`).
+/// Set `LILY_DRAFT_HEAD=full` to force the whole LM head.
+pub fn narrow_head_env() -> bool {
+    !std::env::var("LILY_DRAFT_HEAD").is_ok_and(|v| v == "full")
+}
+
+/// Whether speculative decoding trace logging is enabled (`LILY_TRACE_SPEC`).
+pub fn trace_spec_env() -> bool {
+    std::env::var_os("LILY_TRACE_SPEC").is_some()
+}
+
+/// Whether a tree-speculation env var (e.g. `LILY_GLIMMER_TREE`) is enabled.
+/// Enabled by default; set `<name>=0` to disable.
+pub fn tree_enabled_env(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v != "0")
+}
+
+/// Parses an optional bounded `usize` tree-speculation env var, clamped into
+/// `[min, max]`.
+pub fn tree_usize_env(name: &str, min: usize, max: usize) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(min, max))
+}
+
+/// Parses an optional probability threshold `(0, 1)` from `name` and returns
+/// its natural log (`min_logp`).
+pub fn tree_min_logp_env(name: &str) -> Option<f32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|&v| v > 0.0 && v < 1.0)
+        .map(f32::ln)
+}
+
+// ---------------------------------------------------------------------------
+// Verified prefix & kept rows
+// ---------------------------------------------------------------------------
+
+/// A verifier can shorten the proposal at the context boundary. The last
+/// row always supplies a fresh draw, even if it happens to equal the first
+/// proposal that did not fit. Only the preceding rows can confirm drafts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedPrefix {
+    pub verified: usize,
+    pub confirmed: usize,
+}
+
+pub fn verified_prefix(
+    proposals: &[u32],
+    draws: &[u32],
+) -> anyhow::Result<VerifiedPrefix> {
+    anyhow::ensure!(
+        !draws.is_empty() && draws.len() - 1 <= proposals.len(),
+        "verify returned {} draws for {} proposals",
+        draws.len(),
+        proposals.len()
+    );
+    let verified = draws.len() - 1;
+    let confirmed = proposals[..verified]
+        .iter()
+        .zip(draws)
+        .take_while(|(draft, draw)| draft == draw)
+        .count();
+    Ok(VerifiedPrefix { verified, confirmed })
+}
+
+/// The pending input and one row per accepted draft stay fed. Their draws
+/// include the token that starts the next step. An early stop can shorten
+/// this prefix further than the first mismatch.
+pub fn kept_rows(accepted: usize, rows: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(accepted < rows, "{accepted} drafts accepted in {rows} rows");
+    Ok(accepted + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance tracking
+// ---------------------------------------------------------------------------
+
+/// Decay of the slow acceptance estimate that must also favour depth 0 before
+/// a plain stretch starts. A stretch lasts at least [`PLAIN_INTERVAL_MIN`]
+/// steps, so it is decided over a similar window (about 33 trials, which are
+/// steps at depth 1) rather than the six or so of the depth choice: alone,
+/// that one's chance dips cost 2.8% at an acceptance of 0.6 in the same
+/// simulations with 4% timing noise.
+const LONG_DECAY: f64 = 0.97;
+const FAST_DECAY: f64 = 0.84;
+
+/// Truncated-geometric acceptance estimator shared across adaptive draft
+/// controllers.
+///
+/// Tracks discounted cumulative accepted tokens and conditional Bernoulli
+/// trials (`accepted + 1` on rejection, `proposed` on full-chain acceptance).
+/// By Wald's identity, `E[accepted] / E[trials] == alpha` unbiasedly at every
+/// truncation depth `k`.
+#[derive(Clone, Debug)]
+pub struct AcceptanceTracker {
+    alpha: f64,
+    ewma_acc: f64,
+    ewma_trials: f64,
+    /// Separate estimate for neural steps only (excluding context-copy steps).
+    mtp_alpha: f64,
+    mtp_ewma_acc: f64,
+    mtp_ewma_trials: f64,
+    /// Slower twin over the same steps as `alpha` (`LONG_DECAY`).
+    long_alpha: f64,
+    long_ewma_acc: f64,
+    long_ewma_trials: f64,
+}
+
+impl Default for AcceptanceTracker {
+    fn default() -> Self {
+        Self::new(0.78, 4.0)
+    }
+}
+
+impl AcceptanceTracker {
+    pub fn new(prior_alpha: f64, prior_trials: f64) -> Self {
+        let p = prior_alpha.clamp(0.05, 0.99);
+        let t = prior_trials.max(1e-6);
+        let acc = p * t;
+        Self {
+            alpha: p,
+            ewma_acc: acc,
+            ewma_trials: t,
+            mtp_alpha: p,
+            mtp_ewma_acc: acc,
+            mtp_ewma_trials: t,
+            long_alpha: p,
+            long_ewma_acc: acc,
+            long_ewma_trials: t,
+        }
+    }
+
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    pub fn mtp_alpha(&self) -> f64 {
+        self.mtp_alpha
+    }
+
+    pub fn long_alpha(&self) -> f64 {
+        self.long_alpha
+    }
+
+    /// Updates all acceptance estimates from one verified step and returns
+    /// `(proposed_clamped, accepted_clamped)`.
+    pub fn update(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        max_drafts: usize,
+        from_copy: bool,
+    ) -> (usize, usize) {
+        let proposed_clamped = proposed.min(max_drafts);
+        let accepted = accepted.min(proposed_clamped);
+        let trials = if accepted < proposed_clamped {
+            (accepted + 1) as f64
+        } else {
+            proposed_clamped as f64
+        };
+        self.ewma_acc = FAST_DECAY * self.ewma_acc + accepted as f64;
+        self.ewma_trials = FAST_DECAY * self.ewma_trials + trials;
+        self.alpha = (self.ewma_acc / self.ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        self.long_ewma_acc = LONG_DECAY * self.long_ewma_acc + accepted as f64;
+        self.long_ewma_trials = LONG_DECAY * self.long_ewma_trials + trials;
+        self.long_alpha =
+            (self.long_ewma_acc / self.long_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        if !from_copy {
+            self.mtp_ewma_acc = FAST_DECAY * self.mtp_ewma_acc + accepted as f64;
+            self.mtp_ewma_trials = FAST_DECAY * self.mtp_ewma_trials + trials;
+            self.mtp_alpha =
+                (self.mtp_ewma_acc / self.mtp_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        }
+        (proposed_clamped, accepted)
+    }
+
+    /// Shrinks the fast and neural estimates' effective weight to `prior_trials`
+    /// while keeping their current ratio so a short probe can move them quickly.
+    pub fn rescale_for_probe(&mut self, prior_trials: f64) {
+        for (acc, trials) in [
+            (&mut self.ewma_acc, &mut self.ewma_trials),
+            (&mut self.mtp_ewma_acc, &mut self.mtp_ewma_trials),
+        ] {
+            if *trials > prior_trials {
+                *acc *= prior_trials / *trials;
+                *trials = prior_trials;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Draft policy & confidence gating
+// ---------------------------------------------------------------------------
+
+/// Active speculative drafter when both DFlash2 and full-context MTP are loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterKind {
+    DFlash2,
+    Mtp,
+}
+
+impl DrafterKind {
+    pub fn other(self) -> Self {
+        match self {
+            Self::DFlash2 => Self::Mtp,
+            Self::Mtp => Self::DFlash2,
+        }
+    }
+}
+
+/// Declarative summary of the drafting mechanism configured for a model or
+/// session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftPolicy {
+    None,
+    Mtp {
+        max_drafts: usize,
+        gated: bool,
+        narrow_head: bool,
+        serial_ramp: bool,
+    },
+    DFlash2 {
+        max_drafts: usize,
+        gated: bool,
+        tree_enabled: bool,
+    },
+    Hybrid {
+        max_drafts: usize,
+        mtp_max_drafts: usize,
+        gated: bool,
+        narrow_head: bool,
+        window: usize,
+    },
+    ContextCopy {
+        max_drafts: usize,
+        sampled: bool,
+        wide_window: bool,
+    },
+}
+
+impl DraftPolicy {
+    pub fn max_drafts(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Mtp { max_drafts, .. }
+            | Self::DFlash2 { max_drafts, .. }
+            | Self::Hybrid { max_drafts, .. }
+            | Self::ContextCopy { max_drafts, .. } => max_drafts,
+        }
+    }
+
+    pub fn is_gated(self) -> bool {
+        match self {
+            Self::Mtp { gated, .. }
+            | Self::DFlash2 { gated, .. }
+            | Self::Hybrid { gated, .. } => gated,
+            Self::None | Self::ContextCopy { .. } => false,
+        }
+    }
+
+    pub fn uses_dflash2(self) -> bool {
+        matches!(self, Self::DFlash2 { .. } | Self::Hybrid { .. })
+    }
+
+    pub fn uses_mtp(self) -> bool {
+        matches!(self, Self::Mtp { .. } | Self::Hybrid { .. })
+    }
+
+    pub fn effective_draft_cap(self, active: DrafterKind) -> usize {
+        match (self, active) {
+            (Self::Hybrid { max_drafts, .. }, DrafterKind::DFlash2) => max_drafts,
+            (Self::Hybrid { mtp_max_drafts, .. }, DrafterKind::Mtp) => mtp_max_drafts,
+            (other, _) => other.max_drafts(),
+        }
+    }
+}
+
+/// Default DFlash2 verify cost curve (matching `engine::calibration::VerifyCost::DEFAULT`).
+const DEFAULT_FIRST_STEP_COST: f32 = 1.16;
+const DEFAULT_MARGINAL_SLOPE: f32 = 0.16;
+
+/// Truncates a DFlash2 proposal sequence (`tokens`, paired with top-1 selector
+/// softmax probabilities `probs`) to the prefix maximizing expected emitted
+/// tokens per verify step (`exp_tok / cost(k)`).
+///
+/// `cost(0) = 1.0`, `cost(1) = first_step_cost`, and
+/// `cost(k) = first_step_cost + marginal_slope * (k - 1)` for `k >= 1`. When
+/// `allow_zero` is `true`, low-confidence steps where `exp_tok(1) / cost(1) < 1.0`
+/// drop to `0` proposals to avoid paying a steep `m = 1 -> 2` verify jump.
+pub fn gate_dflash2_proposals_with_cost(
+    mut tokens: Vec<u32>,
+    probs: &[f32],
+    first_step_cost: f32,
+    marginal_slope: f32,
+    allow_zero: bool,
+) -> Vec<u32> {
+    if tokens.is_empty() || probs.is_empty() || (!allow_zero && tokens.len() <= 1) {
+        return tokens;
+    }
+    const CAL: f32 = 0.85;
+    let n = tokens.len().min(probs.len());
+    let mut cum_p = 1.0f32;
+    let mut exp_tok = 1.0f32;
+    let mut best_k = if allow_zero { 0usize } else { 1usize };
+    let mut best_score = if allow_zero { 1.0f32 } else { 0.0f32 };
+    for (i, &p) in probs[..n].iter().enumerate() {
+        let k = i + 1;
+        cum_p *= (p.clamp(0.0, 1.0) * CAL).min(1.0);
+        exp_tok += cum_p;
+        let cost = first_step_cost + marginal_slope * ((k - 1) as f32);
+        let score = exp_tok / cost;
+        if (!allow_zero && k == 1) || score > best_score {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    tokens.truncate(best_k);
+    tokens
+}
+
+/// Default DFlash2 proposal gate (`first = 1.16`, `marginal = 0.16`, `min_k = 1`).
+pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
+    gate_dflash2_proposals_with_cost(
+        tokens,
+        probs,
+        DEFAULT_FIRST_STEP_COST,
+        DEFAULT_MARGINAL_SLOPE,
+        false,
+    )
+}
+
+/// Truncates an MTP proposal sequence using per-position raw softmax confidence
+/// thresholds (`thresholds[i]` is the minimum probability required to keep
+/// proposal `i`). Always stops at the first position below its threshold.
+pub fn gate_mtp_proposals(
+    mut tokens: Vec<u32>,
+    probs: &[f32],
+    thresholds: &[f32],
+) -> Vec<u32> {
+    let keep =
+        probs.iter().zip(thresholds.iter()).take_while(|(p, min)| **p >= **min).count();
+    tokens.truncate(keep);
+    tokens
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid DFlash2 <-> MTP switcher
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum HybridMode {
+    Locked {
+        steps: usize,
+        ewma_acc: f64,
+        ewma_tok: f64,
+        ewma_ms: f64,
+        ewma_w: f64,
+        cooldown: usize,
+    },
+    Probing {
+        baseline_tps: f64,
+        steps: usize,
+        tok_sum: usize,
+        ms_sum: f64,
+        acc_sum: usize,
+    },
+}
+
+/// Reactive per-session drafter selector between DFlash2 (fast inside its
+/// `sliding_window`, e.g. 2048 tokens) and the checkpoint's full-context MTP
+/// layer (higher acceptance when recalling evicted prompt prefix).
+///
+/// Starts on DFlash2. While `pos <= window`, stays on DFlash2 with zero
+/// switching overhead. Past `window`, if rolling accepted drafts per neural
+/// step drops below [`Self::TRIGGER_ACC_PER_STEP`], probes the alternate
+/// drafter for [`Self::PROBE_STEPS`] steps and locks onto whichever delivers
+/// higher measured `tok/s` with hysteresis cooldown.
+#[derive(Clone, Debug)]
+pub struct HybridDrafter {
+    active: DrafterKind,
+    window: usize,
+    /// `false` if this session executed a plain-decode (`drafts = 0`) stretch
+    /// that advanced DFlash2's ring without updating MTP's caches; while
+    /// `false`, the switcher stays permanently on DFlash2 until reset.
+    mtp_valid: Cell<bool>,
+    /// Monotonic proposal RNG counter for MTP drafts in hybrid mode so varying
+    /// verify widths across DFlash2 <-> MTP handoffs never reuse a draw index
+    /// inside MTP's `0x4000_0000..=0x7FFF_FFFF` RNG namespace.
+    mtp_rng_counter: Cell<u32>,
+    mode: HybridMode,
+}
+
+impl HybridDrafter {
+    const DECAY: f64 = 0.88;
+    const MIN_DECIDE_STEPS: usize = 8;
+    const PROBE_STEPS: usize = 6;
+    const TRIGGER_ACC_PER_STEP: f64 = 1.35;
+    const TRIGGER_FRAC_OF_MAX_DRAFTS: f64 = 0.65;
+    const WIN_RATIO: f64 = 1.03;
+    const COOLDOWN_STEPS: usize = 24;
+
+    pub fn new(window: usize) -> Self {
+        Self {
+            active: DrafterKind::DFlash2,
+            window,
+            mtp_valid: Cell::new(true),
+            mtp_rng_counter: Cell::new(0),
+            mode: Self::fresh_locked(0),
+        }
+    }
+
+    /// Allocates `count` fresh MTP proposal RNG slots monotonically within a
+    /// hybrid generation so shrinking verify widths across DFlash2 -> MTP
+    /// handoffs never reuse a proposal draw.
+    pub fn next_mtp_rng_step(&self, count: usize) -> usize {
+        let cur = self.mtp_rng_counter.get();
+        let next = cur.wrapping_add(count as u32) & 0x3FFF_FFFF;
+        self.mtp_rng_counter.set(next);
+        cur as usize
+    }
+
+    fn fresh_locked(cooldown: usize) -> HybridMode {
+        HybridMode::Locked {
+            steps: 0,
+            ewma_acc: 0.0,
+            ewma_tok: 0.0,
+            ewma_ms: 0.0,
+            ewma_w: 0.0,
+            cooldown,
+        }
+    }
+
+    pub fn active(&self) -> DrafterKind {
+        if !self.mtp_valid.get() {
+            return DrafterKind::DFlash2;
+        }
+        self.active
+    }
+
+    pub fn mtp_valid(&self) -> bool {
+        self.mtp_valid.get()
+    }
+
+    pub fn set_mtp_valid(&self, valid: bool) {
+        self.mtp_valid.set(valid);
+    }
+
+    /// Marks MTP caches stale after a plain-decode (`drafts = 0`) step so
+    /// subsequent speculative resumes stay on DFlash2.
+    pub fn invalidate_mtp(&self) {
+        self.mtp_valid.set(false);
+    }
+
+    pub fn reset(&mut self) {
+        self.active = DrafterKind::DFlash2;
+        self.mtp_valid.set(true);
+        self.mtp_rng_counter.set(0);
+        self.mode = Self::fresh_locked(0);
+    }
+
+    /// Resets switching state at the start of a new generation on an existing
+    /// prefix-cached session while preserving `mtp_valid`.
+    pub fn reset_for_generation(&mut self) {
+        self.active = DrafterKind::DFlash2;
+        self.mtp_rng_counter.set(0);
+        self.mode = Self::fresh_locked(0);
+    }
+
+    /// Observes one completed speculative verify step whose proposals were
+    /// produced by `verified` (`max_drafts` is the configured ceiling;
+    /// `from_copy` excludes context-copy steps). Returns the active drafter to
+    /// queue for the next verify step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        pos: usize,
+        verified: DrafterKind,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) -> DrafterKind {
+        if !self.mtp_valid.get() {
+            self.active = DrafterKind::DFlash2;
+            return DrafterKind::DFlash2;
+        }
+        if from_copy || proposed == 0 || !step_ms.is_finite() || step_ms <= 0.01 {
+            return self.active;
+        }
+        // Skip the 1-step pipeline handoff whose verified proposals came from
+        // the previous drafter so probe metrics are never cross-contaminated.
+        if verified != self.active {
+            return self.active;
+        }
+        if pos <= self.window && self.active == DrafterKind::DFlash2 {
+            return self.active;
+        }
+        let trigger = Self::TRIGGER_ACC_PER_STEP
+            .min(Self::TRIGGER_FRAC_OF_MAX_DRAFTS * max_drafts.max(1) as f64);
+        let emitted = (accepted + 1) as f64;
+        match &mut self.mode {
+            HybridMode::Locked {
+                steps,
+                ewma_acc,
+                ewma_tok,
+                ewma_ms,
+                ewma_w,
+                cooldown,
+            } => {
+                *ewma_acc = Self::DECAY * *ewma_acc + accepted as f64;
+                *ewma_tok = Self::DECAY * *ewma_tok + emitted;
+                *ewma_ms = Self::DECAY * *ewma_ms + step_ms;
+                *ewma_w = Self::DECAY * *ewma_w + 1.0;
+                *steps += 1;
+                if *cooldown > 0 {
+                    *cooldown -= 1;
+                    return self.active;
+                }
+                if *steps >= Self::MIN_DECIDE_STEPS {
+                    let mean_acc = *ewma_acc / ewma_w.max(1e-6);
+                    if mean_acc < trigger {
+                        let baseline_tps = (*ewma_tok / ewma_ms.max(1e-3)) * 1000.0;
+                        let next = self.active.other();
+                        if trace_spec_env()
+                            || std::env::var_os("LILY_PROFILE").is_some()
+                        {
+                            eprintln!(
+                                "hybrid drafter: pos={pos} {:?} acc/step={mean_acc:.2} ({baseline_tps:.1} tok/s) -> probing {:?}",
+                                self.active, next
+                            );
+                        }
+                        self.active = next;
+                        self.mode = HybridMode::Probing {
+                            baseline_tps,
+                            steps: 0,
+                            tok_sum: 0,
+                            ms_sum: 0.0,
+                            acc_sum: 0,
+                        };
+                    }
+                }
+            }
+            HybridMode::Probing { baseline_tps, steps, tok_sum, ms_sum, acc_sum } => {
+                *steps += 1;
+                *tok_sum += accepted + 1;
+                *ms_sum += step_ms;
+                *acc_sum += accepted;
+                if *steps >= Self::PROBE_STEPS {
+                    let probe_tps = (*tok_sum as f64 / ms_sum.max(1e-3)) * 1000.0;
+                    let won = probe_tps >= *baseline_tps * Self::WIN_RATIO;
+                    if trace_spec_env() || std::env::var_os("LILY_PROFILE").is_some() {
+                        eprintln!(
+                            "hybrid drafter: probe {:?} {:.1} tok/s vs baseline {:.1} tok/s -> {}",
+                            self.active,
+                            probe_tps,
+                            *baseline_tps,
+                            if won { "keep" } else { "revert" }
+                        );
+                    }
+                    if won {
+                        let n = *steps as f64;
+                        self.mode = HybridMode::Locked {
+                            steps: 1,
+                            ewma_acc: *acc_sum as f64 / n,
+                            ewma_tok: *tok_sum as f64 / n,
+                            ewma_ms: *ms_sum / n,
+                            ewma_w: 1.0,
+                            cooldown: Self::COOLDOWN_STEPS,
+                        };
+                    } else {
+                        self.active = self.active.other();
+                        self.mode = Self::fresh_locked(Self::COOLDOWN_STEPS);
+                    }
+                }
+            }
+        }
+        self.active
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive draft budget (depth controller)
+// ---------------------------------------------------------------------------
+
+/// Plain steps between two probes of drafting at the start of a plain stretch,
+/// and the fewest timed plain steps before their measured cost may end one.
+const PLAIN_INTERVAL_MIN: usize = 16;
+/// The longest interval: each probe that ends back at depth 0 doubles it.
+const PLAIN_INTERVAL_MAX: usize = 64;
+/// Drafting steps a probe takes before depth 0 may be chosen again.
+const PROBE_STEPS: usize = 4;
+/// Weight, in trials, the frozen acceptance estimate keeps when a probe starts.
+const PROBE_PRIOR_TRIALS: f64 = 2.0;
+
+/// Alias for [`AdaptiveDepth`] reflecting its role as the unified per-sequence
+/// adaptive draft budget controller.
+pub type AdaptiveDraftBudget = AdaptiveDepth;
+
+/// Per-sequence cost-aware adaptive draft-depth controller.
+///
+/// Tracks:
+/// 1. An [`AcceptanceTracker`] EWMA of per-token acceptance probability
+///    `alpha`, updated with the geometric-truncation MLE.
+/// 2. Online EWMA step wall-clock latency `step_ms[k]` per active draft depth,
+///    interpolating unmeasured depths via a live marginal-cost slope.
+///
+/// Depth switches require a 2% expected-TPS advantage and a short cooldown so
+/// `VerifyAhead` command-buffer caching stays hot, while consecutive full-chain
+/// acceptances probe upward and consecutive zero-accept steps step down
+/// immediately.
+#[derive(Clone, Debug)]
+pub struct AdaptiveDepth {
+    enabled: bool,
+    min_drafts: usize,
+    max_drafts: usize,
+    current: usize,
+    serial_ramp: bool,
+    acc: AcceptanceTracker,
+    step_ms: Vec<Option<f64>>,
+    /// Marginal fractional cost per additional draft token relative to a
+    /// 1-draft step, refined online as multiple depths are observed.
+    slope: f64,
+    steps_since_change: usize,
+    zero_streak: usize,
+    full_streak: usize,
+    /// Whether depth 0 (a plain step without drafts) is one of the choices.
+    plain: bool,
+    /// Plain steps in the current plain stretch (or in the last one, while
+    /// its probe runs), and how many a stretch takes before its probe.
+    plain_steps: usize,
+    plain_interval: usize,
+    /// Drafting steps left in the current probe, during which depth 0 is not
+    /// chosen.
+    probe_left: usize,
+}
+
+impl AdaptiveDepth {
+    /// Creates a controller with ceiling `max_drafts`. When `enabled` is false
+    /// or `max_drafts <= 1`, [`Self::depth`] stays pinned at `max_drafts.max(1)`.
+    pub fn new(max_drafts: usize, enabled: bool) -> Self {
+        let max_drafts = max_drafts.max(1);
+        let enabled = enabled && max_drafts > 1;
+        // Start at 3 for deep ceilings (4..7) so step 0 does not pay a wide
+        // verify pass on unknown text; ramp up within 2-3 high-acceptance steps.
+        let current = if enabled && max_drafts > 3 { 3 } else { max_drafts };
+        Self {
+            enabled,
+            min_drafts: 1,
+            max_drafts,
+            current,
+            serial_ramp: false,
+            acc: AcceptanceTracker::default(),
+            step_ms: vec![None; max_drafts + 1],
+            slope: 0.12,
+            steps_since_change: 0,
+            zero_streak: 0,
+            full_streak: 0,
+            plain: false,
+            plain_steps: 0,
+            plain_interval: PLAIN_INTERVAL_MIN,
+            probe_left: 0,
+        }
+    }
+
+    /// Lets the controller choose depth 0, a plain step without drafts, where
+    /// drafting is expected to emit fewer tokens per second.
+    pub fn with_plain_steps(mut self, plain: bool) -> Self {
+        self.plain = plain && self.enabled;
+        self
+    }
+
+    pub fn with_serial_ramp(mut self, enabled: bool) -> Self {
+        self.serial_ramp = enabled && self.enabled && self.max_drafts > 2;
+        if self.serial_ramp {
+            self.current = 2;
+        }
+        self
+    }
+
+    /// Creates a controller honoring `LILY_ADAPTIVE_DEPTH`.
+    pub fn from_env(max_drafts: usize) -> Self {
+        Self::new(max_drafts, adaptive_depth_env())
+    }
+
+    /// Currently active draft depth (`1..=max_drafts`, or 0 for a plain step
+    /// when [`Self::with_plain_steps`] allows it).
+    pub fn depth(&self) -> usize {
+        self.current
+    }
+
+    /// Current per-token acceptance probability estimate (`0.0..=1.0`).
+    pub fn alpha(&self) -> f64 {
+        self.acc.alpha()
+    }
+
+    /// Current per-token acceptance probability estimate for neural MTP steps
+    /// only (`0.0..=1.0`), unaffected by context-copy hits.
+    pub fn mtp_alpha(&self) -> f64 {
+        self.acc.mtp_alpha()
+    }
+
+    /// Read-only view of the underlying [`AcceptanceTracker`].
+    pub fn acceptance(&self) -> &AcceptanceTracker {
+        &self.acc
+    }
+
+    /// Expected emitted tokens per verify step for `k` drafts at acceptance `alpha`:
+    /// `1 + alpha + alpha^2 + ... + alpha^k`.
+    pub fn expected_tokens(k: usize, alpha: f64) -> f64 {
+        let a = alpha.clamp(0.0, 1.0);
+        if (1.0 - a).abs() < 1e-6 {
+            (k + 1) as f64
+        } else {
+            (1.0 - a.powi((k + 1) as i32)) / (1.0 - a)
+        }
+    }
+
+    /// Estimated wall-clock step time (ms) at depth `k`, using the measured
+    /// EWMA if available or scaling from the nearest measured drafting depth via
+    /// `slope`; depth 0 uses [`Self::plain_ms`] and is infinite before two
+    /// drafting depths have been timed.
+    pub fn estimated_ms(&self, k: usize) -> f64 {
+        if let Some(Some(ms)) = self.step_ms.get(k) {
+            return *ms;
+        }
+        if k == 0 {
+            return self.plain_ms().unwrap_or(f64::INFINITY);
+        }
+        let anchor = self
+            .step_ms
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, v)| v.map(|ms| (i, ms)))
+            .min_by_key(|&(i, _)| i.abs_diff(k));
+        match anchor {
+            Some((ref_k, ref_ms)) => {
+                let ref_factor = 1.0 + self.slope * ref_k.saturating_sub(1) as f64;
+                let k_factor = 1.0 + self.slope * k.saturating_sub(1) as f64;
+                (ref_ms * (k_factor / ref_factor)).max(0.05)
+            }
+            None => 1.0 + self.slope * k.saturating_sub(1) as f64,
+        }
+    }
+
+    fn plain_ms(&self) -> Option<f64> {
+        if let Some(ms) = self.step_ms[0] {
+            return Some(ms);
+        }
+        let mut measured = self
+            .step_ms
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(k, v)| v.map(|ms| (k as f64, ms)));
+        let (k1, t1) = measured.next()?;
+        let (k2, t2) = measured.next()?;
+        let per_draft = (t2 - t1) / (k2 - k1);
+        Some((t1 - k1 * per_draft).max(t1 / (k1 + 1.0)))
+    }
+
+    fn expected_tps(&self, k: usize) -> f64 {
+        self.expected_tps_at(k, self.acc.alpha())
+    }
+
+    fn expected_tps_at(&self, k: usize, alpha: f64) -> f64 {
+        Self::expected_tokens(k, alpha) / self.estimated_ms(k)
+    }
+
+    fn drafting_tps(&self) -> f64 {
+        let long = self.acc.long_alpha();
+        (self.min_drafts..=self.max_drafts)
+            .flat_map(|k| [self.expected_tps(k), self.expected_tps_at(k, long)])
+            .fold(0.0, f64::max)
+    }
+
+    /// Records one completed speculative step and returns the next depth.
+    pub fn observe(&mut self, proposed: usize, accepted: usize, step_ms: f64) -> usize {
+        self.observe_step(proposed, accepted, step_ms, false)
+    }
+
+    /// Resets adaptive depth, latency, and acceptance EWMAs to a clean baseline
+    /// when a hybrid session hands off from DFlash2 to MTP.
+    pub fn reset_for_drafter_switch(&mut self) {
+        *self = Self::new(self.max_drafts, self.enabled)
+            .with_plain_steps(self.plain)
+            .with_serial_ramp(self.serial_ramp);
+    }
+
+    /// Updates only the acceptance estimates for [`ContextCopy`] without
+    /// mutating adaptive depth or latency state.
+    pub fn observe_alpha_only(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        from_copy: bool,
+    ) {
+        if proposed == 0 {
+            return;
+        }
+        self.acc.update(proposed, accepted, self.max_drafts, from_copy);
+    }
+
+    fn record_ms(&mut self, k: usize, step_ms: f64) {
+        if step_ms.is_finite() && step_ms > 0.01 {
+            let slot = &mut self.step_ms[k];
+            match slot {
+                Some(prev) => {
+                    let clamped = step_ms.min(*prev * 4.0);
+                    *prev = 0.75 * *prev + 0.25 * clamped;
+                }
+                None => *slot = Some(step_ms),
+            }
+        }
+    }
+
+    /// Like [`Self::observe`], distinguishing context-copy steps (`from_copy`)
+    /// from neural MTP steps.
+    pub fn observe_step(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) -> usize {
+        if proposed == 0 {
+            if self.plain && self.current == 0 {
+                self.observe_plain(step_ms);
+            }
+            return self.current;
+        }
+        let (proposed_clamped, accepted) =
+            self.acc.update(proposed, accepted, self.max_drafts, from_copy);
+
+        if !self.enabled {
+            return self.current;
+        }
+
+        if step_ms.is_finite() && step_ms > 0.01 {
+            self.record_ms(proposed_clamped, step_ms);
+            self.update_slope();
+        }
+
+        self.steps_since_change += 1;
+        if self.probe_left > 0 {
+            self.probe_left -= 1;
+        }
+        if accepted == 0 {
+            self.zero_streak += 1;
+            self.full_streak = 0;
+        } else if accepted == proposed_clamped && proposed_clamped == self.current {
+            self.full_streak += 1;
+            self.zero_streak = 0;
+        } else {
+            self.zero_streak = 0;
+            self.full_streak = 0;
+        }
+
+        if self.serial_ramp && self.current > 2 && accepted < proposed_clamped {
+            self.current = 2;
+            self.steps_since_change = 0;
+            return self.current;
+        }
+
+        if self.zero_streak >= 2 && self.current > self.min_drafts {
+            self.current = (self.current / 2).max(self.min_drafts);
+            self.steps_since_change = 0;
+            self.zero_streak = 0;
+            return self.current;
+        }
+
+        if self.full_streak >= 3 && self.current < self.max_drafts {
+            let next_k = (self.current + 1).min(self.max_drafts);
+            let alpha = self.acc.alpha();
+            let cur_tps = Self::expected_tokens(self.current, alpha)
+                / self.estimated_ms(self.current);
+            let next_tps =
+                Self::expected_tokens(next_k, alpha) / self.estimated_ms(next_k);
+            if self.step_ms[next_k].is_none() || next_tps >= cur_tps * 0.99 {
+                self.current = next_k;
+                self.steps_since_change = 0;
+                self.full_streak = 0;
+                return self.current;
+            }
+        }
+
+        if self.steps_since_change < 2 {
+            return self.current;
+        }
+
+        let mut best_k = self.current;
+        let cur_tps = self.expected_tps(self.current);
+        let mut best_tps = cur_tps;
+        for k in self.min_drafts..=self.max_drafts {
+            let tps = self.expected_tps(k);
+            if tps > best_tps {
+                best_tps = tps;
+                best_k = k;
+            }
+        }
+        if self.plain && self.probe_left == 0 {
+            let plain_tps = self.expected_tps(0);
+            if plain_tps > best_tps.max(self.drafting_tps()) * 1.02 {
+                best_tps = plain_tps;
+                best_k = 0;
+            }
+        }
+        if self.serial_ramp
+            && best_k > 2
+            && best_k > self.current
+            && self.full_streak < 2
+        {
+            return self.current;
+        }
+        if best_k != self.current && best_tps > cur_tps * 1.02 {
+            self.current = if best_k > self.current {
+                best_k.min(self.current + 2)
+            } else {
+                best_k
+            };
+            self.steps_since_change = 0;
+            if self.current == 0 {
+                self.plain_steps = 0;
+            }
+        }
+        if self.plain
+            && self.probe_left == 0
+            && self.plain_steps > 0
+            && self.current != 0
+        {
+            self.plain_steps = 0;
+            self.plain_interval = PLAIN_INTERVAL_MIN;
+        }
+        self.current
+    }
+
+    fn observe_plain(&mut self, step_ms: f64) {
+        self.record_ms(0, step_ms);
+        self.plain_steps += 1;
+        let slower = self.plain_steps >= PLAIN_INTERVAL_MIN
+            && self.drafting_tps() > self.expected_tps(0) * 1.02;
+        if slower {
+            self.plain_interval = PLAIN_INTERVAL_MIN;
+        } else if self.plain_steps < self.plain_interval {
+            return;
+        } else {
+            self.plain_interval = (self.plain_interval * 2).min(PLAIN_INTERVAL_MAX);
+        }
+        self.current = self.min_drafts;
+        self.probe_left = PROBE_STEPS;
+        self.steps_since_change = 0;
+        self.zero_streak = 0;
+        self.full_streak = 0;
+        self.acc.rescale_for_probe(PROBE_PRIOR_TRIALS);
+    }
+
+    fn update_slope(&mut self) {
+        let mut lo: Option<(usize, f64)> = None;
+        let mut hi: Option<(usize, f64)> = None;
+        for (k, v) in self.step_ms.iter().enumerate().skip(1) {
+            if let Some(ms) = *v {
+                if lo.is_none() {
+                    lo = Some((k, ms));
+                }
+                hi = Some((k, ms));
+            }
+        }
+        if let (Some((k1, t1)), Some((k2, t2))) = (lo, hi)
+            && k2 > k1
+            && t1 > 0.05
+        {
+            let ratio = t2 / t1;
+            let num = ratio - 1.0;
+            let den = (k2 - 1) as f64 - ratio * (k1 - 1) as f64;
+            if den > 1e-4 {
+                let s = (num / den).clamp(0.02, 0.60);
+                self.slope = 0.70 * self.slope + 0.30 * s;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-compute n-gram context-copy suffix drafting
+// ---------------------------------------------------------------------------
+
+/// Zero-compute n-gram suffix drafter over the prompt and generated tokens.
+pub struct ContextCopy {
+    enabled: bool,
+    wide_window: bool,
+    history: Vec<u32>,
+    /// Two most recent 1-based end positions `[latest, previous]` per hash bucket.
+    table4: Vec<[u32; 2]>,
+    table3: Vec<[u32; 2]>,
+    /// Recent end indices (0-based) per packed 3-gram key, capped per bucket.
+    buckets3: HashMap<u64, Vec<u32>>,
+    prev_full_copy: bool,
+    miss_streak: usize,
+    cooldown: usize,
+    copy_alpha: f64,
+    copy_steps: usize,
+}
+
+const TABLE_SIZE: usize = 1 << 16;
+const TABLE_MASK: usize = TABLE_SIZE - 1;
+const MAX_HISTORY: usize = 131_072;
+/// Minimum exact backward suffix match length to override MTP with a copy.
+pub const SUFFIX_ENTER_MATCH: usize = 12;
+/// Maximum backward suffix scan length; hitting it unlocks wide 15-token copies.
+pub const SUFFIX_MAX_MATCH: usize = 64;
+/// Maximum recent candidate occurrences checked per 3-gram.
+const SUFFIX_CANDIDATES: usize = 32;
+/// Maximum stored end indices per 3-gram bucket (keeps memory bounded).
+const BUCKET_CAP: usize = 64;
+/// Standard suffix-copy burst length (fits in an 8-row verify window).
+pub const NARROW_COPY: usize = 7;
+/// Wide verbatim copy burst length (fits in a 16-row verify window).
+pub const MAX_COPY: usize = 15;
+const MIN_COPY: usize = 2;
+
+#[inline]
+fn key3(a: u32, b: u32, c: u32) -> u64 {
+    const MASK: u64 = (1u64 << 21) - 1;
+    (((a as u64) & MASK) << 42) | (((b as u64) & MASK) << 21) | ((c as u64) & MASK)
+}
+
+#[inline]
+fn hash3(a: u32, b: u32, c: u32) -> usize {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((h ^ (h >> 32)) as usize) & TABLE_MASK
+}
+
+#[inline]
+fn hash4(a: u32, b: u32, c: u32, d: u32) -> usize {
+    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    ((h ^ (h >> 32)) as usize) & TABLE_MASK
+}
+
+impl ContextCopy {
+    /// Creates an empty context-copy index (narrow window).
+    pub fn new(enabled: bool) -> Self {
+        Self::with_wide_window(enabled, false)
+    }
+
+    /// Creates an empty context-copy index, optionally enabling 15-token wide
+    /// verbatim copy windows (`MAX_COPY`).
+    pub fn with_wide_window(enabled: bool, wide_window: bool) -> Self {
+        if !enabled {
+            return Self {
+                enabled: false,
+                wide_window: false,
+                history: Vec::new(),
+                table4: Vec::new(),
+                table3: Vec::new(),
+                buckets3: HashMap::new(),
+                prev_full_copy: false,
+                miss_streak: 0,
+                cooldown: 0,
+                copy_alpha: 0.80,
+                copy_steps: 0,
+            };
+        }
+        Self {
+            wide_window,
+            table4: vec![[0, 0]; TABLE_SIZE],
+            table3: vec![[0, 0]; TABLE_SIZE],
+            ..Self::suffix_only()
+        }
+    }
+
+    /// Shared verification only proposes exact suffixes. Omit the two
+    /// short-match tables and their per-token writes, saving 1 MiB per request.
+    pub fn suffix_only() -> Self {
+        Self {
+            enabled: true,
+            wide_window: false,
+            history: Vec::with_capacity(4096),
+            table4: Vec::new(),
+            table3: Vec::new(),
+            buckets3: HashMap::with_capacity(4096),
+            prev_full_copy: false,
+            miss_streak: 0,
+            cooldown: 0,
+            copy_alpha: 0.80,
+            copy_steps: 0,
+        }
+    }
+
+    /// Creates an index honoring `LILY_CONTEXT_COPY`.
+    pub fn from_env() -> Self {
+        Self::new(context_copy_env())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// True when the drafter is locked onto a wide verbatim suffix streak so
+    /// the caller can skip neural MTP chaining (`next_k = 0`) on the next step.
+    pub fn in_verbatim_streak(&self) -> bool {
+        self.enabled && self.wide_window && self.prev_full_copy && self.cooldown == 0
+    }
+
+    /// Index the new suffixes and any short matches needed by greedy drafting.
+    pub fn ingest(&mut self, tokens: &[u32]) {
+        if !self.enabled || tokens.is_empty() {
+            return;
+        }
+        let slice = if tokens.len() > MAX_HISTORY {
+            &tokens[tokens.len() - MAX_HISTORY..]
+        } else {
+            tokens
+        };
+        let mut start = self.history.len();
+        if start + slice.len() > 2 * MAX_HISTORY {
+            let keep = MAX_HISTORY.saturating_sub(slice.len());
+            self.history.drain(..start.saturating_sub(keep));
+            self.table3.fill([0, 0]);
+            self.table4.fill([0, 0]);
+            self.buckets3.clear();
+            start = 0;
+        }
+        self.history.extend_from_slice(slice);
+        if self.table3.is_empty() {
+            for end in start..self.history.len() {
+                self.index_at::<false>(end);
+            }
+        } else {
+            for end in start..self.history.len() {
+                self.index_at::<true>(end);
+            }
+        }
+    }
+
+    #[inline]
+    fn index_at<const SHORT: bool>(&mut self, end: usize) {
+        let pos1 = (end + 1) as u32;
+        if end >= 2 {
+            let (a, b, c) =
+                (self.history[end - 2], self.history[end - 1], self.history[end]);
+            if SHORT {
+                let slot = &mut self.table3[hash3(a, b, c)];
+                if slot[0] != pos1 {
+                    slot[1] = slot[0];
+                    slot[0] = pos1;
+                }
+            }
+            let entry = self.buckets3.entry(key3(a, b, c)).or_default();
+            if entry.last().copied() != Some(end as u32) {
+                if entry.len() >= BUCKET_CAP {
+                    entry.drain(..BUCKET_CAP / 2);
+                }
+                entry.push(end as u32);
+            }
+        }
+        if SHORT && end >= 3 {
+            let b = hash4(
+                self.history[end - 3],
+                self.history[end - 2],
+                self.history[end - 1],
+                self.history[end],
+            );
+            let slot = &mut self.table4[b];
+            if slot[0] != pos1 {
+                slot[1] = slot[0];
+                slot[0] = pos1;
+            }
+        }
+    }
+
+    /// Finds the longest exact earlier match (up to [`SUFFIX_MAX_MATCH`] = 64
+    /// tokens, scanning up to 32 recent 3-gram occurrences) of the current
+    /// history tail.
+    pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
+        if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
+            return None;
+        }
+        let n = self.history.len();
+        if n <= SUFFIX_ENTER_MATCH {
+            return None;
+        }
+        let tail = n - 1;
+        let k =
+            key3(self.history[tail - 2], self.history[tail - 1], self.history[tail]);
+        let candidates = self.buckets3.get(&k)?;
+        let mut best_end: Option<usize> = None;
+        let mut best_len = 0usize;
+        let mut checked = 0usize;
+        for &end_u32 in candidates.iter().rev() {
+            let end = end_u32 as usize;
+            if end >= tail || end < 2 {
+                continue;
+            }
+            if checked >= SUFFIX_CANDIDATES {
+                break;
+            }
+            checked += 1;
+            if self.history[end] != self.history[tail]
+                || self.history[end - 1] != self.history[tail - 1]
+                || self.history[end - 2] != self.history[tail - 2]
+            {
+                continue;
+            }
+            let cap = SUFFIX_MAX_MATCH.min(end + 1);
+            let mut len = 3usize;
+            while len < cap && self.history[end - len] == self.history[tail - len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_end = Some(end);
+                if len == SUFFIX_MAX_MATCH {
+                    break;
+                }
+            }
+        }
+        if best_len < SUFFIX_ENTER_MATCH {
+            return None;
+        }
+        let end = best_end?;
+        let verbatim =
+            self.wide_window && self.prev_full_copy && best_len == SUFFIX_MAX_MATCH;
+        let take = if verbatim {
+            wide_limit.min(MAX_COPY)
+        } else {
+            wide_limit.min(NARROW_COPY)
+        };
+        let avail = n - (end + 1);
+        let len = take.min(avail);
+        if len < MIN_COPY {
+            return None;
+        }
+        Some((self.history[end + 1..end + 1 + len].to_vec(), best_len))
+    }
+
+    /// Looks up the most recent earlier match of the current trailing 4-gram
+    /// (falling back to 3-gram when `allow_trigram` is true).
+    pub fn propose(
+        &self,
+        max_len: usize,
+        allow_trigram: bool,
+    ) -> Option<(Vec<u32>, usize)> {
+        if self.table3.is_empty() || self.cooldown > 0 || max_len == 0 {
+            return None;
+        }
+        let n = self.history.len();
+        if n >= 4 {
+            let b = hash4(
+                self.history[n - 4],
+                self.history[n - 3],
+                self.history[n - 2],
+                self.history[n - 1],
+            );
+            for &pos1 in &self.table4[b] {
+                let m = pos1 as usize;
+                if m < 4 || m >= n {
+                    continue;
+                }
+                let end = m - 1;
+                if self.history[end - 3..=end] == self.history[n - 4..n] {
+                    return Some((self.copy_span(end + 1, n, max_len), 4));
+                }
+            }
+        }
+        if allow_trigram && n >= 3 {
+            let b =
+                hash3(self.history[n - 3], self.history[n - 2], self.history[n - 1]);
+            for &pos1 in &self.table3[b] {
+                let m = pos1 as usize;
+                if m < 3 || m >= n {
+                    continue;
+                }
+                let end = m - 1;
+                if self.history[end - 2..=end] == self.history[n - 3..n] {
+                    return Some((self.copy_span(end + 1, n, max_len), 3));
+                }
+            }
+        }
+        None
+    }
+
+    fn copy_span(&self, start: usize, n: usize, max_len: usize) -> Vec<u32> {
+        let period = n - start;
+        let mut out = Vec::with_capacity(max_len);
+        for i in 0..max_len {
+            let idx = start + (i % period);
+            out.push(self.history[idx]);
+        }
+        out
+    }
+
+    /// Combines MTP head proposals with a context-copy match (greedy mode).
+    pub fn merge_greedy(&self, mtp: &[u32], max_len: usize) -> (Vec<u32>, bool) {
+        self.merge_greedy_with_alpha(mtp, max_len, 0.0)
+    }
+
+    /// Combines neural MTP head proposals with a zero-compute context-copy
+    /// match (greedy mode), respecting the live MTP acceptance rate `mtp_alpha`.
+    pub fn merge_greedy_with_alpha(
+        &self,
+        mtp: &[u32],
+        max_len: usize,
+        mtp_alpha: f64,
+    ) -> (Vec<u32>, bool) {
+        self.merge_with_alpha(mtp, max_len, max_len, mtp_alpha, true)
+    }
+
+    /// Combines neural MTP head proposals with `ContextCopy` for both greedy
+    /// and sampled (`T > 0`) decoding.
+    pub fn merge_with_alpha(
+        &self,
+        mtp: &[u32],
+        mtp_limit: usize,
+        wide_limit: usize,
+        mtp_alpha: f64,
+        allow_short_greedy: bool,
+    ) -> (Vec<u32>, bool) {
+        let mtp_capped = &mtp[..mtp.len().min(mtp_limit)];
+        if !self.enabled || self.cooldown > 0 || (mtp_limit == 0 && wide_limit == 0) {
+            return (mtp_capped.to_vec(), false);
+        }
+        if let Some((suffix_copy, _match_len)) = self.propose_suffix(wide_limit) {
+            return (suffix_copy, true);
+        }
+        if !allow_short_greedy || mtp_limit == 0 {
+            return (mtp_capped.to_vec(), false);
+        }
+        let Some((copy, order)) = self.propose(mtp_limit, true) else {
+            return (mtp_capped.to_vec(), false);
+        };
+        if copy.is_empty() {
+            return (mtp_capped.to_vec(), false);
+        }
+        let full_prefix_agrees = !mtp_capped.is_empty()
+            && copy.len() > mtp_capped.len()
+            && copy.starts_with(mtp_capped);
+        if full_prefix_agrees {
+            return (copy, true);
+        }
+        if mtp_capped.is_empty() && order == 4 {
+            return (copy, true);
+        }
+        let weak_mtp = mtp_alpha < 0.65
+            || (self.copy_steps >= 2 && self.copy_alpha > mtp_alpha + 0.05);
+        if weak_mtp && order == 4 {
+            let agrees0 = mtp_capped.first().is_some_and(|&t| t == copy[0]);
+            if agrees0 || (copy.len() >= 2 && copy.len() > mtp_capped.len()) {
+                return (copy, true);
+            }
+        }
+        (mtp_capped.to_vec(), false)
+    }
+
+    /// Records the verify outcome so spurious matches cool down cleanly.
+    pub fn note_outcome(&mut self, used_copy: bool, accepted: usize) {
+        self.note_outcome_with_mtp(used_copy, accepted.max(1), accepted, 0.0);
+    }
+
+    /// Like [`Self::note_outcome`], tracking full verbatim copy acceptance to
+    /// unlock 15-token wide copies and cooling down after repeated misses.
+    pub fn note_outcome_with_mtp(
+        &mut self,
+        used_copy: bool,
+        drafted: usize,
+        accepted: usize,
+        mtp_alpha: f64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.prev_full_copy =
+            used_copy && drafted >= NARROW_COPY && accepted == drafted;
+        if used_copy {
+            if drafted == 0 {
+                return;
+            }
+            let obs = (accepted as f64 / drafted as f64).clamp(0.0, 1.0);
+            self.copy_alpha = 0.70 * self.copy_alpha + 0.30 * obs;
+            self.copy_steps += 1;
+            if accepted == 0 {
+                self.miss_streak += 1;
+                if self.miss_streak >= 2 {
+                    self.cooldown = 4;
+                    self.miss_streak = 0;
+                }
+            } else {
+                self.miss_streak = 0;
+                if self.copy_steps >= 3
+                    && !self.prev_full_copy
+                    && mtp_alpha > 0.0
+                    && self.copy_alpha + 0.12 < mtp_alpha
+                {
+                    self.cooldown = 8;
+                    self.copy_steps = 0;
+                }
+            }
+        } else if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/spec_control.rs"]
+mod tests;

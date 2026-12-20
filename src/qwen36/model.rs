@@ -640,9 +640,10 @@ impl Qwen36Model {
             st.dflash2 = Some(crate::dflash2::DFlash2State::new_with_full_slots(
                 ctx, &df.config, full_slots,
             )?);
-            if self.mtp.is_some() && crate::dflash2::dflash2_hybrid_env() {
-                st.hybrid =
-                    Some(crate::dflash2::HybridDrafter::new(df.config.sliding_window));
+            if self.mtp.is_some() && crate::spec::control::dflash2_hybrid_env() {
+                st.hybrid = Some(crate::spec::control::HybridDrafter::new(
+                    df.config.sliding_window,
+                ));
             }
             st.last_draft_dflash2 = true;
             st.last_verified_dflash2 = true;
@@ -855,7 +856,7 @@ pub struct Qwen36State {
     /// Per-session DFlash / DFlash2 sliding (and optional full-attention) KV state.
     pub dflash2: Option<crate::dflash2::DFlash2State>,
     /// Reactive hybrid switcher between DFlash and built-in MTP when both are loaded.
-    pub hybrid: Option<crate::dflash2::HybridDrafter>,
+    pub hybrid: Option<crate::spec::control::HybridDrafter>,
     pub(super) last_draft_dflash2: bool,
     pub(super) last_verified_dflash2: bool,
     /// Tracks whether recent tokens fall outside the narrow 98.6k draft head.
@@ -959,7 +960,7 @@ impl Qwen36State {
             return false;
         }
         match &self.hybrid {
-            Some(h) => h.active() == crate::dflash2::DrafterKind::DFlash2,
+            Some(h) => h.active() == crate::spec::control::DrafterKind::DFlash2,
             None => true,
         }
     }
