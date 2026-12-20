@@ -52,6 +52,18 @@ void main() {
     else if (row < 18504) { part = 4; stride = 72;   row -= 18432; }
     else                  { part = 5; stride = 24;   row -= 18504; }
     uint64_t weights = arg(1 + part), dst = arg(7 + part);
+#if GDP_ROWS == 1
+    float acc = 0;
+    // Keep the same loop as nano_linear. Unrolling the constant trip count
+    // changed low bits on M5 for two-row verification (2026-12-17).
+    [[dont_unroll]] for (uint j = LANE; j < 768; j += 32) {
+        uvec2 w = U32x2(weights).v[row * 768 + j];
+        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+        acc += dot(v, F32x4(arg(0)).v[j]);
+    }
+    float y = subgroupAdd(acc);
+    if (LANE == 0) F32(dst).v[row] = y;
+#else
     float acc[GDP_ROWS];
     for (uint r = 0; r < GDP_ROWS; r++) acc[r] = 0;
     // Keep the same loop as nano_linear. Unrolling the constant trip count
@@ -65,6 +77,69 @@ void main() {
     [[unroll]] for (uint r = 0; r < GDP_ROWS; r++) {
         float y = subgroupAdd(acc[r]);
         if (LANE == 0) F32(dst).v[r * stride + row] = y;
+    }
+#endif
+}
+#endif
+
+// Multi-row decode GDP projection: one input vector (3072 f32), R output rows
+// per subgroup. Every part boundary (3072, 12288, 16896, 18432, 18504, 18528)
+// is a multiple of 8, so all R rows in a subgroup share one part. Keep
+// [[dont_unroll]] and scalar accumulators so glslc emits zero Function-scope
+// variables and preserves bit-exact sums vs nano_gdp_proj1.
+#if defined(KERNEL_nano_gdp_proj1_r2)
+#define GDP_DECODE_R 2
+#elif defined(KERNEL_nano_gdp_proj1_r4)
+#define GDP_DECODE_R 4
+#endif
+#ifdef GDP_DECODE_R
+void main() {
+    uint row = ROW * uint(GDP_DECODE_R);
+    uint part;
+    if (row < 3072u)       { part = 0u; }
+    else if (row < 12288u) { part = 1u; row -= 3072u; }
+    else if (row < 16896u) { part = 2u; row -= 12288u; }
+    else if (row < 18432u) { part = 3u; row -= 16896u; }
+    else if (row < 18504u) { part = 4u; row -= 18432u; }
+    else                   { part = 5u; row -= 18504u; }
+    uint64_t weights = arg(1u + part), dst = arg(7u + part);
+    uint base0 = row * 768u;
+    float acc0 = 0.0, acc1 = 0.0;
+#if GDP_DECODE_R == 4
+    float acc2 = 0.0, acc3 = 0.0;
+#endif
+    [[dont_unroll]] for (uint j = LANE; j < 768u; j += 32u) {
+        uvec2 w0 = U32x2(weights).v[base0 + j];
+        uvec2 w1 = U32x2(weights).v[base0 + 768u + j];
+#if GDP_DECODE_R == 4
+        uvec2 w2 = U32x2(weights).v[base0 + 1536u + j];
+        uvec2 w3 = U32x2(weights).v[base0 + 2304u + j];
+#endif
+        vec4 x = F32x4(arg(0)).v[j];
+        vec4 v0 = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
+        vec4 v1 = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
+        acc0 += dot(v0, x);
+        acc1 += dot(v1, x);
+#if GDP_DECODE_R == 4
+        vec4 v2 = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
+        vec4 v3 = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
+        acc2 += dot(v2, x);
+        acc3 += dot(v3, x);
+#endif
+    }
+    float y0 = subgroupAdd(acc0);
+    float y1 = subgroupAdd(acc1);
+#if GDP_DECODE_R == 4
+    float y2 = subgroupAdd(acc2);
+    float y3 = subgroupAdd(acc3);
+#endif
+    if (LANE == 0u) {
+        F32(dst).v[row] = y0;
+        F32(dst).v[row + 1u] = y1;
+#if GDP_DECODE_R == 4
+        F32(dst).v[row + 2u] = y2;
+        F32(dst).v[row + 3u] = y3;
+#endif
     }
 }
 #endif
@@ -124,6 +199,66 @@ void main() {
     acc = subgroupAdd(acc);
     if (LANE == 0)
         F(2, row) = arg_u32_ro(4) != 0 ? relu2(acc) : acc;
+}
+#endif
+
+// Multi-row decode linear projection: one input vector, R output rows per
+// subgroup. Param 5 is `n` (total output rows); tail rows past n-1 are
+// clamped for safe loads and skipped on store. Keep the exact loop order and
+// dot(v, x) + subgroupAdd reduction for bit-exact parity with nano_linear.
+#if defined(KERNEL_nano_linear_r2)
+#define LINEAR_DECODE_R 2
+#elif defined(KERNEL_nano_linear_r4)
+#define LINEAR_DECODE_R 4
+#endif
+#ifdef LINEAR_DECODE_R
+void main() {
+    uint k = arg_u32_ro(3), n = arg_u32_ro(5), k4 = k / 4u;
+    uint row0 = ROW * uint(LINEAR_DECODE_R) + gl_WorkGroupID.y * 131072u;
+    uint r0 = min(row0, n - 1u) * k4;
+    uint r1 = min(row0 + 1u, n - 1u) * k4;
+#if LINEAR_DECODE_R == 4
+    uint r2 = min(row0 + 2u, n - 1u) * k4;
+    uint r3 = min(row0 + 3u, n - 1u) * k4;
+#endif
+    float acc0 = 0.0, acc1 = 0.0;
+#if LINEAR_DECODE_R == 4
+    float acc2 = 0.0, acc3 = 0.0;
+#endif
+    for (uint j = LANE; j < k4; j += 32u) {
+        uvec2 w0 = U32x2(arg(0)).v[r0 + j];
+        uvec2 w1 = U32x2(arg(0)).v[r1 + j];
+#if LINEAR_DECODE_R == 4
+        uvec2 w2 = U32x2(arg(0)).v[r2 + j];
+        uvec2 w3 = U32x2(arg(0)).v[r3 + j];
+#endif
+        vec4 x = F32x4(arg(1)).v[j];
+        vec4 v0 = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
+        vec4 v1 = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
+        acc0 += dot(v0, x);
+        acc1 += dot(v1, x);
+#if LINEAR_DECODE_R == 4
+        vec4 v2 = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
+        vec4 v3 = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
+        acc2 += dot(v2, x);
+        acc3 += dot(v3, x);
+#endif
+    }
+    bool act = arg_u32_ro(4) != 0u;
+    float y0 = subgroupAdd(acc0);
+    float y1 = subgroupAdd(acc1);
+#if LINEAR_DECODE_R == 4
+    float y2 = subgroupAdd(acc2);
+    float y3 = subgroupAdd(acc3);
+#endif
+    if (LANE == 0u) {
+        if (row0 < n) F(2, row0) = act ? relu2(y0) : y0;
+        if (row0 + 1u < n) F(2, row0 + 1u) = act ? relu2(y1) : y1;
+#if LINEAR_DECODE_R == 4
+        if (row0 + 2u < n) F(2, row0 + 2u) = act ? relu2(y2) : y2;
+        if (row0 + 3u < n) F(2, row0 + 3u) = act ? relu2(y3) : y3;
+#endif
+    }
 }
 #endif
 
@@ -355,44 +490,96 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_nano_expert
-// One byte selects two exact E2M1 values. Each row fixes the upper
-// nibble and walks the lower nibble through the signed half patterns
-// for 0, 0.5, 1, 1.5, 2, 3, 4 and 6. Keep this in shader constant
-// data so every lane can decode eight weights with four lookups.
-#define PAIRS(h) \
-    h | 0x0000u, h | 0x3800u, h | 0x3c00u, h | 0x3e00u, \
-    h | 0x4000u, h | 0x4200u, h | 0x4400u, h | 0x4600u, \
-    h | 0x8000u, h | 0xb800u, h | 0xbc00u, h | 0xbe00u, \
-    h | 0xc000u, h | 0xc200u, h | 0xc400u, h | 0xc600u
-uint pairs[256] = uint[256](
-    PAIRS(0x00000000u), PAIRS(0x38000000u), PAIRS(0x3c000000u), PAIRS(0x3e000000u),
-    PAIRS(0x40000000u), PAIRS(0x42000000u), PAIRS(0x44000000u), PAIRS(0x46000000u),
-    PAIRS(0x80000000u), PAIRS(0xb8000000u), PAIRS(0xbc000000u), PAIRS(0xbe000000u),
-    PAIRS(0xc0000000u), PAIRS(0xc2000000u), PAIRS(0xc4000000u), PAIRS(0xc6000000u)
-);
-#undef PAIRS
+#if defined(KERNEL_nano_expert)
+#define EXPERT_R 1
+#elif defined(KERNEL_nano_expert_r2)
+#define EXPERT_R 2
+#elif defined(KERNEL_nano_expert_r4)
+#define EXPERT_R 4
+#endif
+#ifdef EXPERT_R
+// One byte selects two exact E2M1 half-float values (low nibble in the low
+// 16 bits, high nibble in the high 16 bits). Build the 256-entry table in
+// workgroup shared memory once per dispatch to avoid the 1 KB Function-scope
+// array spill that a shader-scope constant initializer lowers to under glslc.
+shared uint sh_pairs[256];
+uint e2m1_half(uint n) {
+    uint m = n & 7u;
+    uint mag = m >= 4u ? (0x4000u | ((m & 3u) << 9u))
+                       : (m == 0u ? 0u : (0x4000u - (0x1000u >> m)));
+    return mag | ((n & 8u) << 12u);
+}
+uint e2m1_pair(uint b) {
+    return e2m1_half(b & 15u) | (e2m1_half(b >> 4u) << 16u);
+}
 vec4 fp4x4(uint w) {
-    return vec4(unpackHalf2x16(pairs[w & 255u]), unpackHalf2x16(pairs[(w >> 8) & 255u]));
+    return vec4(unpackHalf2x16(sh_pairs[w & 255u]), unpackHalf2x16(sh_pairs[(w >> 8) & 255u]));
 }
 void main() {
-    uint slot = TOKEN * 10 + gl_WorkGroupID.y, k = arg_u32_ro(5);
+    sh_pairs[TID] = e2m1_pair(TID);
+    sh_pairs[TID + 128u] = e2m1_pair(TID + 128u);
+    barrier();
+    uint slot = TOKEN * 10u + gl_WorkGroupID.y, k = arg_u32_ro(5);
     uint expert = U32(arg(2)).v[slot];
-    bool up = k == 768;
-    uint row = ROW, n = up ? 4096 : 768;
-    uint base = (expert * n + row) * (k / 8);
-    uint input_base = up ? TOKEN * (k / 4) : slot * (k / 4);
-    float acc = 0;
-    for (uint i = LANE; i < k / 8; i += 32) {
-        uint w = U32(arg(0)).v[base + i];
-        uint e = uint(U8(arg(1)).v[(base + i) / 4]);
-        float scale = uintBitsToFloat(e << 23);
-        acc += scale * (dot(fp4x4(w), F32x4(arg(3)).v[input_base + 2 * i]) +
-                        dot(fp4x4(w >> 16u), F32x4(arg(3)).v[input_base + 2 * i + 1]));
+    bool up = k == 768u;
+    uint row0 = ROW * uint(EXPERT_R), n = up ? 4096u : 768u;
+    uint stride = k / 8u, s_stride = stride / 4u;
+    uint base0 = (expert * n + row0) * stride;
+    uint sbase0 = (expert * n + row0) * s_stride;
+    uint input_base = up ? TOKEN * (k / 4u) : slot * (k / 4u);
+    float acc0 = 0.0;
+#if EXPERT_R >= 2
+    float acc1 = 0.0;
+#endif
+#if EXPERT_R == 4
+    float acc2 = 0.0, acc3 = 0.0;
+#endif
+    for (uint i = LANE; i < stride; i += 32u) {
+        uint w0 = U32(arg(0)).v[base0 + i];
+#if EXPERT_R >= 2
+        uint w1 = U32(arg(0)).v[base0 + stride + i];
+#endif
+#if EXPERT_R == 4
+        uint w2 = U32(arg(0)).v[base0 + 2u * stride + i];
+        uint w3 = U32(arg(0)).v[base0 + 3u * stride + i];
+#endif
+        uint e0 = uint(U8(arg(1)).v[sbase0 + (i >> 2u)]);
+#if EXPERT_R >= 2
+        uint e1 = uint(U8(arg(1)).v[sbase0 + s_stride + (i >> 2u)]);
+#endif
+#if EXPERT_R == 4
+        uint e2 = uint(U8(arg(1)).v[sbase0 + 2u * s_stride + (i >> 2u)]);
+        uint e3 = uint(U8(arg(1)).v[sbase0 + 3u * s_stride + (i >> 2u)]);
+#endif
+        vec4 x0 = F32x4(arg(3)).v[input_base + 2u * i];
+        vec4 x1 = F32x4(arg(3)).v[input_base + 2u * i + 1u];
+        acc0 += uintBitsToFloat(e0 << 23) * (dot(fp4x4(w0), x0) + dot(fp4x4(w0 >> 16u), x1));
+#if EXPERT_R >= 2
+        acc1 += uintBitsToFloat(e1 << 23) * (dot(fp4x4(w1), x0) + dot(fp4x4(w1 >> 16u), x1));
+#endif
+#if EXPERT_R == 4
+        acc2 += uintBitsToFloat(e2 << 23) * (dot(fp4x4(w2), x0) + dot(fp4x4(w2 >> 16u), x1));
+        acc3 += uintBitsToFloat(e3 << 23) * (dot(fp4x4(w3), x0) + dot(fp4x4(w3 >> 16u), x1));
+#endif
     }
-    acc = subgroupAdd(acc);
-    if (LANE == 0)
-        F(4, slot * n + row) = up ? relu2(acc) : acc;
+    acc0 = subgroupAdd(acc0);
+#if EXPERT_R >= 2
+    acc1 = subgroupAdd(acc1);
+#endif
+#if EXPERT_R == 4
+    acc2 = subgroupAdd(acc2);
+    acc3 = subgroupAdd(acc3);
+#endif
+    if (LANE == 0u) {
+        F(4, slot * n + row0) = up ? relu2(acc0) : acc0;
+#if EXPERT_R >= 2
+        F(4, slot * n + row0 + 1u) = up ? relu2(acc1) : acc1;
+#endif
+#if EXPERT_R == 4
+        F(4, slot * n + row0 + 2u) = up ? relu2(acc2) : acc2;
+        F(4, slot * n + row0 + 3u) = up ? relu2(acc3) : acc3;
+#endif
+    }
 }
 #endif
 

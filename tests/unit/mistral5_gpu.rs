@@ -1101,3 +1101,395 @@ fn nano_batch_matches_serial() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nano_linear_multirow_matches_r1_bitwise() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let sentinel = f32::from_bits(0x7fc0_1234);
+    for k in [768usize, 3072, 4096] {
+        let inputs: Vec<f32> =
+            (0..k).map(|i| (((i * 37 + i / 13) % 541) as f32 - 270.) / 173.).collect();
+        let x = Tensor::from_f32(&ctx, &inputs, &[k])?;
+        for n in [20usize, 72, 3072, 4096] {
+            let weights: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 19 + i / 97) % 127) as f32 - 63.) / 19.)
+                .collect();
+            let w = Tensor::from_f32_as_bf16(&ctx, &weights, &[n, k])?;
+            let padded = n + 16;
+            for activate in [false, true] {
+                let y1 = Tensor::from_f32(&ctx, &vec![sentinel; padded], &[padded])?;
+                let y2 = Tensor::from_f32(&ctx, &vec![sentinel; padded], &[padded])?;
+                let y4 = Tensor::from_f32(&ctx, &vec![sentinel; padded], &[padded])?;
+                let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+                g.dispatch(
+                    "nano_linear",
+                    &[&w, &x, &y1],
+                    &[k, activate as usize, 1],
+                    (n.min(131072) / 4, n.div_ceil(131072), 1),
+                    128,
+                )?;
+                g.dispatch(
+                    "nano_linear_r2",
+                    &[&w, &x, &y2],
+                    &[k, activate as usize, n],
+                    (n.min(131072).div_ceil(8), n.div_ceil(131072), 1),
+                    128,
+                )?;
+                g.dispatch(
+                    "nano_linear_r4",
+                    &[&w, &x, &y4],
+                    &[k, activate as usize, n],
+                    (n.min(131072).div_ceil(16), n.div_ceil(131072), 1),
+                    128,
+                )?;
+                g.pass.commit_wait()?;
+                let r1 = y1.to_f32()?;
+                for (label, got) in [("r2", y2.to_f32()?), ("r4", y4.to_f32()?)] {
+                    for i in 0..n {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            r1[i].to_bits(),
+                            "nano_linear_{label} mismatch k={k} n={n} act={activate} row={i}"
+                        );
+                    }
+                    for i in n..padded {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            sentinel.to_bits(),
+                            "nano_linear_{label} overwrote sentinel k={k} n={n} act={activate} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_gdp_proj1_multirow_matches_r1_bitwise() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let widths = [3072usize, 9216, 4608, 1536, 72, 24];
+    let inputs: Vec<f32> =
+        (0..3072).map(|i| (((i * 37 + i / 11) % 541) as f32 - 270.) / 173.).collect();
+    let x = Tensor::from_f32(&ctx, &inputs, &[3072])?;
+    let mut weights = Vec::new();
+    let mut ref_out = Vec::new();
+    let mut out_r2 = Vec::new();
+    let mut out_r4 = Vec::new();
+    for (i, &n) in widths.iter().enumerate() {
+        let w: Vec<f32> = (0..n * 3072)
+            .map(|j| (((i * 43 + j * 17) % 127) as f32 - 63.) / 19.)
+            .collect();
+        weights.push(Tensor::from_f32_as_bf16(&ctx, &w, &[n, 3072])?);
+        ref_out.push(f32s(&ctx, n)?);
+        out_r2.push(f32s(&ctx, n)?);
+        out_r4.push(f32s(&ctx, n)?);
+    }
+    let total: usize = widths.iter().sum();
+    let mut args1 = vec![&x];
+    args1.extend(&weights);
+    args1.extend(&ref_out);
+    let mut args2 = vec![&x];
+    args2.extend(&weights);
+    args2.extend(&out_r2);
+    let mut args4 = vec![&x];
+    args4.extend(&weights);
+    args4.extend(&out_r4);
+    let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    g.dispatch("nano_gdp_proj1", &args1, &[], (total / 4, 1, 1), 128)?;
+    g.dispatch("nano_gdp_proj1_r2", &args2, &[], (total / 8, 1, 1), 128)?;
+    g.dispatch("nano_gdp_proj1_r4", &args4, &[], (total / 16, 1, 1), 128)?;
+    g.pass.commit_wait()?;
+    for (part, &n) in widths.iter().enumerate() {
+        let r1 = ref_out[part].to_f32()?;
+        for (label, got) in
+            [("r2", out_r2[part].to_f32()?), ("r4", out_r4[part].to_f32()?)]
+        {
+            for i in 0..n {
+                assert_eq!(
+                    got[i].to_bits(),
+                    r1[i].to_bits(),
+                    "nano_gdp_proj1_{label} mismatch part={part} row={i}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_expert_multirow_matches_r1_bitwise() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let experts = 2usize;
+    let slots = 10usize;
+    let ids: Vec<u32> = vec![0, 1, 1, 0, 1, 0, 0, 1, 1, 0];
+    let idx =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[slots], DType::U32)?;
+    for (k, n) in [(768usize, 4096usize), (4096, 768)] {
+        let bytes: Vec<u8> =
+            (0..experts * n * k / 2).map(|i| (i * 29 + i / 137) as u8).collect();
+        let exps: Vec<u8> =
+            (0..experts * n * k / 32).map(|i| 123 + (i % 6) as u8).collect();
+        let x_len = if k == 768 { k } else { slots * k };
+        let values: Vec<f32> = (0..x_len)
+            .map(|i| (((i * 13 + i / 71) % 251) as f32 - 125.) / 417.)
+            .collect();
+        let w = Tensor::from_bytes(&ctx, &bytes, &[bytes.len()], DType::I8)?;
+        let scales = Tensor::from_bytes(&ctx, &exps, &[exps.len()], DType::I8)?;
+        let x = Tensor::from_f32(&ctx, &values, &[x_len])?;
+        let y1 = f32s(&ctx, slots * n)?;
+        let y2 = f32s(&ctx, slots * n)?;
+        let y4 = f32s(&ctx, slots * n)?;
+        let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+        g.run("nano_expert", &[&w, &scales, &idx, &x, &y1], &[k], (n / 4, slots), 128)?;
+        g.run(
+            "nano_expert_r2",
+            &[&w, &scales, &idx, &x, &y2],
+            &[k],
+            (n / 8, slots),
+            128,
+        )?;
+        g.run(
+            "nano_expert_r4",
+            &[&w, &scales, &idx, &x, &y4],
+            &[k],
+            (n / 16, slots),
+            128,
+        )?;
+        g.pass.commit_wait()?;
+        let r1 = y1.to_f32()?;
+        for (label, got) in [("r2", y2.to_f32()?), ("r4", y4.to_f32()?)] {
+            for i in 0..slots * n {
+                assert_eq!(
+                    got[i].to_bits(),
+                    r1[i].to_bits(),
+                    "nano_expert_{label} mismatch k={k} n={n} idx={i}"
+                );
+            }
+        }
+        // Check r1 (hence r2 and r4) against the CPU MXFP4 reference.
+        let mut rows: Vec<usize> = (0..n).step_by(61).collect();
+        rows.extend([1, 2, 3, 4, 7, 15, 16, n - 4, n - 3, n - 2, n - 1]);
+        rows.sort_unstable();
+        rows.dedup();
+        for (slot, &expert) in ids.iter().enumerate() {
+            let x_off = if k == 768 { 0 } else { slot * k };
+            for &row in &rows {
+                let w_off = (expert as usize * n + row) * k;
+                let dot = crate::cpu_ref::nano_mxfp4_dot(
+                    &values[x_off..x_off + k],
+                    &bytes[w_off / 2..],
+                    &exps[w_off / 32..],
+                );
+                let expected = if k == 768 {
+                    (16. * (dot.max(0.) / 16.).tanh()).powi(2)
+                } else {
+                    dot
+                };
+                let got = r1[slot * n + row];
+                assert!(
+                    (got - expected).abs() < 1e-4 * (1. + expected.abs()),
+                    "nano_expert CPU ref mismatch k={k} slot={slot} row={row}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "timing only"]
+fn nano_decode_multirow_timing() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let median = |mut xs: Vec<f64>| -> f64 {
+        xs.sort_by(|a, b| a.total_cmp(b));
+        xs[xs.len() / 2]
+    };
+    let min_bytes = 256usize << 20;
+    let rounds = 4usize;
+    let report = |label: &str, bytes_per_call: f64, samples: [Vec<f64>; 3]| {
+        let m = [
+            median(samples[0].clone()),
+            median(samples[1].clone()),
+            median(samples[2].clone()),
+        ];
+        eprintln!(
+            "{label:24} | r1 {:7.1} us ({:6.1} GB/s) | r2 {:7.1} us ({:.3}x, {:6.1} GB/s) | r4 {:7.1} us ({:.3}x, {:6.1} GB/s)",
+            m[0],
+            bytes_per_call / (m[0] * 1e-6) / 1e9,
+            m[1],
+            m[0] / m[1],
+            bytes_per_call / (m[1] * 1e-6) / 1e9,
+            m[2],
+            m[0] / m[2],
+            bytes_per_call / (m[2] * 1e-6) / 1e9,
+        );
+    };
+    // Interleaved ABBA schedule across r1, r2, r4.
+    fn run_bench<'c>(
+        rounds: usize,
+        build_pass: impl Fn(usize) -> Result<ComputePass<'c>>,
+    ) -> Result<[Vec<f64>; 3]> {
+        for r in 0..3 {
+            build_pass(r)?.commit_wait()?;
+        }
+        let mut out: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let order = [0usize, 1, 2, 2, 1, 0];
+        for _ in 0..rounds {
+            for &r in &order {
+                let pass = build_pass(r)?;
+                let t0 = std::time::Instant::now();
+                pass.commit_wait()?;
+                out[r].push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        Ok(out)
+    }
+
+    // 1. nano_linear
+    for (n, k) in [(3072usize, 3072usize), (12288, 3072), (131072, 3072)] {
+        let w_bytes = n * k * 2;
+        let copies = min_bytes.div_ceil(w_bytes).max(1);
+        let ws: Vec<Tensor> = (0..copies)
+            .map(|c| {
+                Tensor::from_bytes(
+                    &ctx,
+                    &vec![((c * 17 + 5) & 0x3f) as u8; w_bytes],
+                    &[n, k],
+                    DType::BF16,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let x = Tensor::from_f32(&ctx, &vec![0.01f32; k], &[k])?;
+        let y = f32s(&ctx, n)?;
+        let kernels = ["nano_linear", "nano_linear_r2", "nano_linear_r4"];
+        let r_vals = [1usize, 2, 4];
+        let samples = run_bench(rounds, |ri| {
+            let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+            let r = r_vals[ri];
+            let param5 = if r == 1 { 1 } else { n };
+            let gx = n.min(131072).div_ceil(4 * r);
+            let gy = n.div_ceil(131072);
+            for w in &ws {
+                g.dispatch(
+                    kernels[ri],
+                    &[w, &x, &y],
+                    &[k, 0, param5],
+                    (gx, gy, 1),
+                    128,
+                )?;
+            }
+            Ok(g.pass)
+        })?;
+        let per_call: [Vec<f64>; 3] = [
+            samples[0].iter().map(|t| t / copies as f64).collect(),
+            samples[1].iter().map(|t| t / copies as f64).collect(),
+            samples[2].iter().map(|t| t / copies as f64).collect(),
+        ];
+        report(&format!("linear {n}x{k} x{copies}"), w_bytes as f64, per_call);
+    }
+
+    // 2. nano_gdp_proj1
+    {
+        let widths = [3072usize, 9216, 4608, 1536, 72, 24];
+        let total: usize = widths.iter().sum();
+        let copy_bytes: usize = widths.iter().map(|&n| n * 3072 * 2).sum();
+        let copies = min_bytes.div_ceil(copy_bytes).max(1);
+        let sets: Vec<Vec<Tensor>> = (0..copies)
+            .map(|c| {
+                widths
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &n)| {
+                        Tensor::from_bytes(
+                            &ctx,
+                            &vec![((c * 23 + p * 7 + 3) & 0x3f) as u8; n * 3072 * 2],
+                            &[n, 3072],
+                            DType::BF16,
+                        )
+                    })
+                    .collect::<Result<_>>()
+            })
+            .collect::<Result<_>>()?;
+        let x = Tensor::from_f32(&ctx, &vec![0.01f32; 3072], &[3072])?;
+        let outs: Vec<Tensor> =
+            widths.iter().map(|&n| f32s(&ctx, n)).collect::<Result<_>>()?;
+        let kernels = ["nano_gdp_proj1", "nano_gdp_proj1_r2", "nano_gdp_proj1_r4"];
+        let r_vals = [1usize, 2, 4];
+        let samples = run_bench(rounds, |ri| {
+            let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+            let gx = total / (4 * r_vals[ri]);
+            for ws in &sets {
+                let mut args = vec![&x];
+                args.extend(ws);
+                args.extend(&outs);
+                g.dispatch(kernels[ri], &args, &[], (gx, 1, 1), 128)?;
+            }
+            Ok(g.pass)
+        })?;
+        let per_call: [Vec<f64>; 3] = [
+            samples[0].iter().map(|t| t / copies as f64).collect(),
+            samples[1].iter().map(|t| t / copies as f64).collect(),
+            samples[2].iter().map(|t| t / copies as f64).collect(),
+        ];
+        report(&format!("gdp_proj1 18528x3072 x{copies}"), copy_bytes as f64, per_call);
+    }
+
+    // 3. nano_expert (10 experts/call over >= 256 MiB weight bank)
+    for (label, k, n) in [
+        ("expert_up 768->4096", 768usize, 4096usize),
+        ("expert_dn 4096->768", 4096, 768),
+    ] {
+        let slots = 10usize;
+        let w_per_exp = n * k / 2;
+        let s_per_exp = n * k / 32;
+        let experts = min_bytes.div_ceil(w_per_exp).next_multiple_of(slots);
+        let calls = experts / slots;
+        let w = Tensor::from_bytes(
+            &ctx,
+            &vec![0x93u8; experts * w_per_exp],
+            &[experts * w_per_exp],
+            DType::I8,
+        )?;
+        let sc = Tensor::from_bytes(
+            &ctx,
+            &vec![126u8; experts * s_per_exp],
+            &[experts * s_per_exp],
+            DType::I8,
+        )?;
+        let id_bufs: Vec<Tensor> = (0..calls)
+            .map(|c| {
+                let ids: Vec<u32> =
+                    (0..slots).map(|s| (c * slots + s) as u32).collect();
+                Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&ids),
+                    &[slots],
+                    DType::U32,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let x_len = if k == 768 { k } else { slots * k };
+        let x = Tensor::from_f32(&ctx, &vec![0.01f32; x_len], &[x_len])?;
+        let y = f32s(&ctx, slots * n)?;
+        let kernels = ["nano_expert", "nano_expert_r2", "nano_expert_r4"];
+        let r_vals = [1usize, 2, 4];
+        let samples = run_bench(rounds, |ri| {
+            let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+            let gx = n / (4 * r_vals[ri]);
+            for ids in &id_bufs {
+                g.run(kernels[ri], &[&w, &sc, ids, &x, &y], &[k], (gx, slots), 128)?;
+            }
+            Ok(g.pass)
+        })?;
+        let bytes_per_call = (slots * (w_per_exp + s_per_exp)) as f64;
+        let per_call: [Vec<f64>; 3] = [
+            samples[0].iter().map(|t| t / calls as f64).collect(),
+            samples[1].iter().map(|t| t / calls as f64).collect(),
+            samples[2].iter().map(|t| t / calls as f64).collect(),
+        ];
+        report(&format!("{label} x{calls}"), bytes_per_call, per_call);
+    }
+    Ok(())
+}
