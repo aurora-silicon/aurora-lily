@@ -22,6 +22,52 @@ pub const GDN_DIM: usize = 128;
 const GDN_SCAN_COLS: usize = 16;
 /// The attention head width the kernels are written for.
 pub const HEAD_DIM: usize = 256;
+/// Maximum rows supported by [`gdn_step_wide`] and [`gdn_replay_batched`].
+pub const GDN_STEP_WIDE_MAX_ROWS: usize = 16;
+/// Number of `u64` device addresses per GDN layer in the batched replay
+/// pointer table (`qkv_base`, `conv_w`, `conv_state`, `ga_base`, `gb_base`,
+/// `ssm_a`, `dt_bias`, `s_state`).
+#[cfg(target_os = "linux")]
+pub const GDN_REPLAY_PTRS_PER_LAYER: usize = 8;
+
+/// Whether multi-layer batched GDN rollback replay is enabled on this device
+/// (Linux Vulkan, `max_workgroup_invocations >= 1024`, unless
+/// `LILY_QWEN36_GDN_REPLAY_BATCHED=0`).
+pub fn gdn_replay_batched_enabled(ctx: &MetalContext) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let env_on = *ENABLED.get_or_init(|| {
+            std::env::var_os("LILY_QWEN36_GDN_REPLAY_BATCHED").is_none_or(|v| v != "0")
+        });
+        env_on && ctx.max_workgroup_invocations() >= 1024
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        false
+    }
+}
+
+/// Whether the fused wide GDN step (`m = 5..=16`) is enabled on this device
+/// (Linux Vulkan, `max_workgroup_invocations >= 1024`, unless
+/// `LILY_QWEN36_GDN_STEP_WIDE=0`).
+pub fn gdn_step_wide_enabled(ctx: &MetalContext) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let env_on = *ENABLED.get_or_init(|| {
+            std::env::var_os("LILY_QWEN36_GDN_STEP_WIDE").is_none_or(|v| v != "0")
+        });
+        env_on && ctx.max_workgroup_invocations() >= 1024
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        false
+    }
+}
+
 /// `snap_row` meaning "no snapshot".
 pub const NO_SNAPSHOT: u32 = u32::MAX;
 
@@ -881,15 +927,12 @@ pub fn gdn_conv_window(
     )
 }
 
-/// [`gdn`] of up to 4 rows (decode and verify) in one dispatch and level
-/// (`qwen36_gdn_step`: the conv, the delta rule and the gated norm of a
-/// value head in one threadgroup), the same bits; no `c` or `o` written.
-/// It only reads the conv window (value heads sharing a key head read the
-/// same channels): [`gdn_conv_window`] moves it in a later level.
 #[allow(clippy::too_many_arguments)]
-pub fn gdn_step(
+fn dispatch_gdn_step(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
+    kernel: &'static str,
+    max_m: usize,
     p: &GdnParams<'_>,
     st: &GdnState<'_>,
     snap: Option<&GdnSnapshot<'_>>,
@@ -903,7 +946,7 @@ pub fn gdn_step(
     eps: f32,
 ) -> Result<()> {
     let h = p.ssm_a.numel();
-    ensure!((1..=4).contains(&m), "a GDN step of {m} rows");
+    ensure!((1..=max_m).contains(&m), "a GDN step of {m} rows (max {max_m})");
     ensure!(k_heads > 0 && h.is_multiple_of(k_heads), "{h} value heads over {k_heads}");
     let ch = (2 * k_heads + h) * GDN_DIM;
     for t in [qkv, alpha, beta, z, y, p.conv_w, p.ssm_a, p.dt_bias, p.norm] {
@@ -928,7 +971,7 @@ pub fn gdn_step(
             "snapshot shapes"
         );
     }
-    let pipeline = ctx.pipeline("qwen36_gdn_step", SOURCE, MslVersion::V3_1)?;
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -954,6 +997,193 @@ pub fn gdn_step(
             &f32_bytes(eps),
         ],
         Grid::Threadgroups { groups: (h, 1, 1), threadgroup: (1024, 1, 1) },
+    )
+}
+
+/// [`gdn`] of up to 4 rows (decode and verify) in one dispatch and level
+/// (`qwen36_gdn_step`: the conv, the delta rule and the gated norm of a
+/// value head in one threadgroup), the same bits; no `c` or `o` written.
+/// It only reads the conv window (value heads sharing a key head read the
+/// same channels): [`gdn_conv_window`] moves it in a later level.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    p: &GdnParams<'_>,
+    st: &GdnState<'_>,
+    snap: Option<&GdnSnapshot<'_>>,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    z: &Tensor,
+    y: &Tensor,
+    m: usize,
+    k_heads: usize,
+    eps: f32,
+) -> Result<()> {
+    dispatch_gdn_step(
+        ctx,
+        pass,
+        "qwen36_gdn_step",
+        4,
+        p,
+        st,
+        snap,
+        qkv,
+        alpha,
+        beta,
+        z,
+        y,
+        m,
+        k_heads,
+        eps,
+    )
+}
+
+/// Fused single-dispatch GDN step for `1..=16` rows (`qwen36_gdn_step_wide`):
+/// streams one token at a time through 2.0 KiB of shared memory and runs the
+/// gated RMSNorm in subgroup 0 with the exact reduction order of
+/// [`gdn_step`] and `qwen36_gdn_out`. Follow with a barrier and
+/// [`gdn_conv_window`].
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_wide(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    p: &GdnParams<'_>,
+    st: &GdnState<'_>,
+    snap: Option<&GdnSnapshot<'_>>,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    z: &Tensor,
+    y: &Tensor,
+    m: usize,
+    k_heads: usize,
+    eps: f32,
+) -> Result<()> {
+    dispatch_gdn_step(
+        ctx,
+        pass,
+        "qwen36_gdn_step_wide",
+        GDN_STEP_WIDE_MAX_ROWS,
+        p,
+        st,
+        snap,
+        qkv,
+        alpha,
+        beta,
+        z,
+        y,
+        m,
+        k_heads,
+        eps,
+    )
+}
+
+/// Multi-layer batched GDN rollback replay (`qwen36_gdn_replay_batched`):
+/// replays `rows` (`1..=16`) accepted draft rows starting at `row_offset`
+/// across all `layers` GDN layers in a single dispatch using `ptrs` (8 `u64`
+/// base addresses per layer: `qkv_base`, `conv_w`, `conv_state`, `ga_base`,
+/// `gb_base`, `ssm_a`, `dt_bias`, `s_state`). Only updates each layer's `s`
+/// state (skipping Q conv, O dot products, norm, Z gate, and Y output).
+/// Follow with one barrier and [`gdn_conv_window_batched`].
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_replay_batched(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ptrs: &Tensor,
+    layers: usize,
+    k_heads: usize,
+    v_heads: usize,
+    rows: usize,
+    row_offset: usize,
+    eps: f32,
+) -> Result<()> {
+    if layers == 0 || rows == 0 {
+        return Ok(());
+    }
+    ensure!(
+        rows <= GDN_STEP_WIDE_MAX_ROWS,
+        "gdn_replay_batched supports rows <= {GDN_STEP_WIDE_MAX_ROWS}, got {rows}"
+    );
+    ensure!(
+        k_heads > 0 && v_heads.is_multiple_of(k_heads),
+        "{v_heads} value heads over {k_heads}"
+    );
+    ensure!(
+        ptrs.dtype() == DType::U32
+            && ptrs.numel() >= layers * GDN_REPLAY_PTRS_PER_LAYER * 2
+            && ptrs.binding().1.is_multiple_of(8),
+        "gdn_replay_batched ptrs invalid (dtype {:?}, numel {}, offset {})",
+        ptrs.dtype(),
+        ptrs.numel(),
+        ptrs.binding().1
+    );
+    let pipeline =
+        ctx.pipeline("qwen36_gdn_replay_batched", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[ptrs.binding()],
+        &[
+            &u32_bytes(k_heads),
+            &u32_bytes(v_heads),
+            &u32_bytes(rows),
+            &u32_bytes(row_offset),
+            &f32_bytes(eps),
+        ],
+        Grid::Threadgroups { groups: (v_heads, layers, 1), threadgroup: (1024, 1, 1) },
+    )
+}
+
+/// Multi-layer batched GDN conv-window advance
+/// (`qwen36_gdn_conv_window_batched`): advances every GDN layer's `[3][C]`
+/// conv window past `rows` tokens starting at `row_offset` using the same
+/// 8-`u64`-per-layer pointer table as [`gdn_replay_batched`].
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv_window_batched(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ptrs: &Tensor,
+    layers: usize,
+    k_heads: usize,
+    v_heads: usize,
+    rows: usize,
+    row_offset: usize,
+) -> Result<()> {
+    if layers == 0 || rows == 0 {
+        return Ok(());
+    }
+    ensure!(
+        rows <= GDN_STEP_WIDE_MAX_ROWS,
+        "gdn_conv_window_batched supports rows <= {GDN_STEP_WIDE_MAX_ROWS}, got {rows}"
+    );
+    ensure!(
+        k_heads > 0 && v_heads.is_multiple_of(k_heads),
+        "{v_heads} value heads over {k_heads}"
+    );
+    ensure!(
+        ptrs.dtype() == DType::U32
+            && ptrs.numel() >= layers * GDN_REPLAY_PTRS_PER_LAYER * 2
+            && ptrs.binding().1.is_multiple_of(8),
+        "gdn_conv_window_batched ptrs invalid (dtype {:?}, numel {}, offset {})",
+        ptrs.dtype(),
+        ptrs.numel(),
+        ptrs.binding().1
+    );
+    let ch = (2 * k_heads + v_heads) * GDN_DIM;
+    let pipeline =
+        ctx.pipeline("qwen36_gdn_conv_window_batched", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[ptrs.binding()],
+        &[&u32_bytes(ch), &u32_bytes(rows), &u32_bytes(row_offset)],
+        Grid::Threadgroups {
+            groups: (ch.div_ceil(256), layers, 1),
+            threadgroup: (256, 1, 1),
+        },
     )
 }
 

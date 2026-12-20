@@ -756,7 +756,7 @@ void main() {
 // Grid threads (C, m) / (C). Buffers and params as qwen36_gdn_conv.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qwen36_gdn_conv_rows) || defined(KERNEL_qwen36_gdn_conv_window) || \
-    defined(KERNEL_qwen36_gdn_conv_rows_prep)
+    defined(KERNEL_qwen36_gdn_conv_window_batched) || defined(KERNEL_qwen36_gdn_conv_rows_prep)
 // Value k of the run's sequence: rows of `in` from 0, the window's 3 before.
 float qwen36_conv_x(F32 in_rows, F32 st, uint C, uint ch, int k) {
     return k >= 0 ? in_rows.v[uint(k) * C + ch] : st.v[uint(3 + k) * C + ch];
@@ -976,6 +976,306 @@ void main() {
             F32(arg(12)).v[i] = y;
         }
     }
+}
+#endif
+// ---------------------------------------------------------------------------
+// Fused GDN step for wide verify / replay runs (1 <= m <= 16): same arithmetic
+// and threadgroup layout (1024 threads = 32 subgroups x 4 state columns) as
+// qwen36_gdn_step, but streams one token at a time through shared float
+// gs_c[384] and gs_o[128] (2.0 KiB total) instead of staging [4][384] + [4][128].
+// The per-token gated RMSNorm runs in subgroup 0 with the exact
+// `(s0 + s1) + (s2 + s3)` reduction tree of qwen36_gdn_out and qwen36_gdn_step,
+// needing only 2 barriers per token and no gs_part array.
+// Grid (H, 1, 1), 1024 threads. Buffers and params identical to qwen36_gdn_step:
+// 0 qkv [m][C], 1 conv w [C][4], 2 conv window [3][C] (read only), 3 unused,
+// 4 alpha [m][H], 5 b [m][H], 6 ssm_a [H], 7 dt_bias [H], 8 state [H][128][128],
+// 9 state snapshot, 10 z [m][H][128], 11 norm w [128], 12 y [m][H][128].
+// Params: 13 HK, 14 H, 15 m (1..=16), 16 snap_row, 17 eps.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_qwen36_gdn_step_wide
+#define COLS 4u
+shared float gs_c[384];
+shared float gs_o[128];
+void main() {
+    const uint D = 128u;
+    const uint HK = arg_u32(13);
+    const uint H = arg_u32(14);
+    const uint m = arg_u32(15);
+    const uint snap_row = arg_u32(16);
+    const float eps = arg_f32(17);
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint kh = h % HK;
+    const uint C = (2u * HK + H) * D;
+
+    // Conv state for threads 0..383 (q and k of kh, v of h), loaded once.
+    vec4 conv_w = vec4(0.0);
+    float cx0 = 0.0, cx1 = 0.0, cx2 = 0.0;
+    uint conv_ch = 0u;
+    F32 in_rows = F32(arg(0));
+    if (tid < 384u) {
+        const uint part = tid / 128u, at = tid % 128u;
+        conv_ch = part == 0u ? kh * D + at : (part == 1u ? (HK + kh) * D + at : (2u * HK + h) * D + at);
+        conv_w = F32x4(arg(1)).v[conv_ch];
+        F32 st = F32(arg(2));
+        cx0 = st.v[conv_ch];
+        cx1 = st.v[C + conv_ch];
+        cx2 = st.v[2u * C + conv_ch];
+    }
+
+    // Norm weights for subgroup 0 (handles the per-token gated RMSNorm).
+    float nw0 = 0.0, nw1 = 0.0, nw2 = 0.0, nw3 = 0.0;
+    if (tid < 32u) {
+        F32 wb = F32(arg(11));
+        nw0 = wb.v[tid];
+        nw1 = wb.v[tid + 32u];
+        nw2 = wb.v[tid + 64u];
+        nw3 = wb.v[tid + 96u];
+    }
+
+    // Load the head's state slice once across all 32 subgroups.
+    const uint lane = gl_SubgroupInvocationID;
+    const uint j0 = gl_SubgroupID * COLS;
+    const float a_h = F32(arg(6)).v[h];
+    const float dt_h = F32(arg(7)).v[h];
+    const uint64_t state = arg(8) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
+    vec4 s[COLS];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) s[c] = F32x4(state + 4u * c * D).v[0];
+    const float q_scale = inversesqrt(float(D));
+
+    [[dont_unroll]] for (uint t = 0u; t < m; t++) {
+        // Phase A: causal depthwise conv1d for token t into gs_c.
+        if (tid < 384u) {
+            const float xn = in_rows.v[t * C + conv_ch];
+            precise float acc = cx0 * conv_w.x;
+            acc += cx1 * conv_w.y;
+            acc += cx2 * conv_w.z;
+            acc += xn * conv_w.w;
+            gs_c[tid] = qwen36_silu(acc);
+            cx0 = cx1;
+            cx1 = cx2;
+            cx2 = xn;
+        }
+        // Ensures gs_c is written and previous token's norm finished reading gs_o.
+        barrier();
+
+        // Phase B: delta-rule update for token t.
+        vec4 q = vec4(gs_c[4u * lane], gs_c[4u * lane + 1u], gs_c[4u * lane + 2u], gs_c[4u * lane + 3u]);
+        vec4 k = vec4(gs_c[128u + 4u * lane], gs_c[129u + 4u * lane], gs_c[130u + 4u * lane], gs_c[131u + 4u * lane]);
+        const float alpha = F32(arg(4)).v[t * H + h];
+        const float braw = F32(arg(5)).v[t * H + h];
+        const float qq = subgroupAdd(dot(q, q));
+        const float kk = subgroupAdd(dot(k, k));
+        q *= inversesqrt(qq + eps);
+        k *= inversesqrt(kk + eps);
+        const float x = alpha + dt_h;
+        const float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        const float decay = exp(sp * a_h);
+        const float beta = qwen36_sigmoid(braw);
+        float o[COLS];
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            const float v = gs_c[256u + j0 + c];
+            s[c] *= decay;
+            const float kv = subgroupAdd(dot(s[c], k));
+            const float d = (v - kv) * beta;
+            s[c] = fma(k, vec4(d), s[c]);
+            o[c] = subgroupAdd(dot(s[c], q)) * q_scale;
+        }
+        if (lane < COLS) {
+            float mine = o[0];
+            [[unroll]] for (uint c = 1u; c < COLS; c++) {
+                if (lane == c) mine = o[c];
+            }
+            gs_o[j0 + lane] = mine;
+        }
+        if (t == snap_row) {
+            const uint64_t sn = arg(9) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
+            [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(sn + 4u * c * D).v[0] = s[c];
+        }
+        // Ensures gs_o is written and all subgroups finished reading gs_c.
+        barrier();
+
+        // Phase C: gated RMSNorm for token t in subgroup 0 (exact qwen36_gdn_out tree).
+        if (tid < 32u) {
+            const float o0 = gs_o[tid];
+            const float o1 = gs_o[tid + 32u];
+            const float o2 = gs_o[tid + 64u];
+            const float o3 = gs_o[tid + 96u];
+            const float s0 = subgroupAdd(o0 * o0);
+            const float s1 = subgroupAdd(o1 * o1);
+            const float s2 = subgroupAdd(o2 * o2);
+            const float s3 = subgroupAdd(o3 * o3);
+            const float total = (s0 + s1) + (s2 + s3);
+            const float y_scale = inversesqrt(total / float(D) + eps);
+            const uint64_t row_off = 4u * uint64_t(t * H + h) * D;
+            F32 zb = F32(arg(10) + row_off);
+            F32 yb = F32(arg(12) + row_off);
+            precise float y0 = o0 * y_scale * nw0;
+            y0 = y0 * qwen36_silu(zb.v[tid]);
+            yb.v[tid] = y0;
+            precise float y1 = o1 * y_scale * nw1;
+            y1 = y1 * qwen36_silu(zb.v[tid + 32u]);
+            yb.v[tid + 32u] = y1;
+            precise float y2 = o2 * y_scale * nw2;
+            y2 = y2 * qwen36_silu(zb.v[tid + 64u]);
+            yb.v[tid + 64u] = y2;
+            precise float y3 = o3 * y_scale * nw3;
+            y3 = y3 * qwen36_silu(zb.v[tid + 96u]);
+            yb.v[tid + 96u] = y3;
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(state + 4u * c * D).v[0] = s[c];
+}
+#endif
+// ---------------------------------------------------------------------------
+// Multi-layer batched GDN rollback replay (1 <= rows <= 16): replays all GDN
+// layers in a single dispatch using a per-layer U64 pointer table (8 u64s per
+// layer: qkv_base, conv_w, conv_state, ga_base, gb_base, ssm_a, dt_bias, s_state).
+// Only computes K and V conv1d (skipping Q conv, O dot products, norm, Z gate,
+// and Y output) and double-buffers K/V in shared float gs_kv[2][256] (2.0 KiB)
+// so token t+1's conv overlaps token t's delta-rule update with one barrier
+// per token. Exact same FP32 arithmetic and subgroupAdd order as qwen36_gdn_step.
+// `row_offset` (offset + 1) is passed as a push constant so the pointer table
+// holds base addresses independent of batch offset.
+// Follow with one barrier and qwen36_gdn_conv_window_batched.
+// Grid (H, num_gdn_layers, 1), 1024 threads.
+// Buffers: 0 ptrs (8 u64 per layer).
+// Params: 1 HK, 2 H, 3 rows (1..=16), 4 row_offset, 5 eps.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_qwen36_gdn_replay_batched
+#define COLS 4u
+shared float gs_kv[2][256];
+void main() {
+    const uint D = 128u;
+    const uint HK = arg_u32(1);
+    const uint H = arg_u32(2);
+    const uint rows = arg_u32(3);
+    if (rows == 0u) return;
+    const uint row_offset = arg_u32(4);
+    const float eps = arg_f32(5);
+    const uint h = gl_WorkGroupID.x;
+    const uint layer = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint kh = h % HK;
+    const uint C = (2u * HK + H) * D;
+
+    U64 ptrs = U64(arg(0));
+    const uint p_base = layer * 8u;
+    const uint64_t qkv_addr = ptrs.v[p_base + 0u] + 4u * uint64_t(row_offset) * C;
+    const uint64_t conv_w_addr = ptrs.v[p_base + 1u];
+    const uint64_t conv_st_addr = ptrs.v[p_base + 2u];
+    const uint64_t ga_addr = ptrs.v[p_base + 3u] + 4u * uint64_t(row_offset) * H;
+    const uint64_t gb_addr = ptrs.v[p_base + 4u] + 4u * uint64_t(row_offset) * H;
+    const uint64_t ssm_a_addr = ptrs.v[p_base + 5u];
+    const uint64_t dt_bias_addr = ptrs.v[p_base + 6u];
+    const uint64_t s_addr = ptrs.v[p_base + 7u];
+
+    F32 in_rows = F32(qkv_addr);
+    vec4 conv_w = vec4(0.0);
+    float cx0 = 0.0, cx1 = 0.0, cx2 = 0.0;
+    uint conv_ch = 0u;
+    if (tid < 256u) {
+        const uint part = tid >> 7u;
+        const uint at = tid & 127u;
+        conv_ch = part == 0u ? (HK + kh) * D + at : (2u * HK + h) * D + at;
+        conv_w = F32x4(conv_w_addr).v[conv_ch];
+        F32 cst = F32(conv_st_addr);
+        cx0 = cst.v[conv_ch];
+        cx1 = cst.v[C + conv_ch];
+        cx2 = cst.v[2u * C + conv_ch];
+        const float xn = in_rows.v[conv_ch];
+        precise float acc = cx0 * conv_w.x;
+        acc += cx1 * conv_w.y;
+        acc += cx2 * conv_w.z;
+        acc += xn * conv_w.w;
+        gs_kv[0][tid] = qwen36_silu(acc);
+        cx0 = cx1;
+        cx1 = cx2;
+        cx2 = xn;
+    }
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint j0 = gl_SubgroupID * COLS;
+    const float a_h = F32(ssm_a_addr).v[h];
+    const float dt_h = F32(dt_bias_addr).v[h];
+    const uint64_t state = s_addr + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
+    vec4 s[COLS];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) s[c] = F32x4(state + 4u * c * D).v[0];
+    barrier();
+
+    F32 ga = F32(ga_addr);
+    F32 gb = F32(gb_addr);
+    [[dont_unroll]] for (uint t = 0u; t < rows; t++) {
+        const uint cur = t & 1u;
+        vec4 k = vec4(
+            gs_kv[cur][4u * lane],
+            gs_kv[cur][4u * lane + 1u],
+            gs_kv[cur][4u * lane + 2u],
+            gs_kv[cur][4u * lane + 3u]);
+        float v[COLS];
+        [[unroll]] for (uint c = 0u; c < COLS; c++) v[c] = gs_kv[cur][128u + j0 + c];
+
+        // Prefetch token t+1's K/V conv into the alternate buffer while running t.
+        if (t + 1u < rows && tid < 256u) {
+            const float xn = in_rows.v[(t + 1u) * C + conv_ch];
+            precise float acc = cx0 * conv_w.x;
+            acc += cx1 * conv_w.y;
+            acc += cx2 * conv_w.z;
+            acc += xn * conv_w.w;
+            gs_kv[cur ^ 1u][tid] = qwen36_silu(acc);
+            cx0 = cx1;
+            cx1 = cx2;
+            cx2 = xn;
+        }
+
+        const float alpha = ga.v[t * H + h];
+        const float braw = gb.v[t * H + h];
+        const float kk = subgroupAdd(dot(k, k));
+        k *= inversesqrt(kk + eps);
+        const float x = alpha + dt_h;
+        const float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        const float decay = exp(sp * a_h);
+        const float beta = qwen36_sigmoid(braw);
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            s[c] *= decay;
+            const float kv = subgroupAdd(dot(s[c], k));
+            const float d = (v[c] - kv) * beta;
+            s[c] = fma(k, vec4(d), s[c]);
+        }
+        if (t + 1u < rows) barrier();
+    }
+    [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(state + 4u * c * D).v[0] = s[c];
+}
+#endif
+// ---------------------------------------------------------------------------
+// Multi-layer batched GDN conv-window advance (companion to
+// qwen36_gdn_replay_batched): advances every GDN layer's [3][C] conv window
+// past `rows` tokens starting at `row_offset` in one dispatch. Shares the
+// same 8-u64-per-layer pointer table (slot 0: qkv_base, slot 2: conv_state).
+// Grid (ceil(C / 256), num_gdn_layers, 1), 256 threads.
+// Buffers: 0 ptrs (8 u64 per layer).
+// Params: 1 C, 2 rows (1..=16), 3 row_offset.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_qwen36_gdn_conv_window_batched
+void main() {
+    const uint ch = gl_GlobalInvocationID.x;
+    const uint C = arg_u32(1);
+    if (ch >= C) return;
+    const uint rows = arg_u32(2);
+    if (rows == 0u) return;
+    const uint layer = gl_WorkGroupID.y;
+    const uint row_offset = arg_u32(3);
+    U64 ptrs = U64(arg(0));
+    const uint p_base = layer * 8u;
+    F32 in_rows = F32(ptrs.v[p_base + 0u] + 4u * uint64_t(row_offset) * C);
+    F32 st = F32(ptrs.v[p_base + 2u]);
+    const int m = int(rows);
+    const float a = qwen36_conv_x(in_rows, st, C, ch, m - 3);
+    const float b = qwen36_conv_x(in_rows, st, C, ch, m - 2);
+    const float c = qwen36_conv_x(in_rows, st, C, ch, m - 1);
+    st.v[ch] = a;
+    st.v[C + ch] = b;
+    st.v[2u * C + ch] = c;
 }
 #endif
 // ---------------------------------------------------------------------------

@@ -948,6 +948,10 @@ pub struct Scratch {
     // GDN
     gdn_input: GdnInputs,
     replay: Vec<Option<GdnInputs>>,
+    #[cfg(target_os = "linux")]
+    replay_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    replay_ptrs_cache: std::sync::Mutex<Vec<u64>>,
     c: Tensor,
     o: Tensor,
     y: Tensor,
@@ -1120,6 +1124,18 @@ impl Scratch {
                         .transpose()
                 })
                 .collect::<Result<_>>()?,
+            #[cfg(target_os = "linux")]
+            replay_ptrs: {
+                let gdn_layers = cfg.recurrent.iter().filter(|&&r| r).count();
+                let words = if wide_verify && gdn_layers > 0 {
+                    gdn_layers * k::GDN_REPLAY_PTRS_PER_LAYER * 2
+                } else {
+                    1
+                };
+                u(words)?
+            },
+            #[cfg(target_os = "linux")]
+            replay_ptrs_cache: std::sync::Mutex::new(Vec::new()),
             c: f(r * ch)?,
             o: f(r * inner)?,
             y: f(r * inner)?,
@@ -1623,8 +1639,27 @@ impl Qwen36Model {
             dt_bias: &w.dt_bias,
             norm: &w.norm,
         };
+        let wide_step = m > MAX_ROWS
+            && m <= k::GDN_STEP_WIDE_MAX_ROWS
+            && k::gdn_step_wide_enabled(ctx);
         if m <= MAX_ROWS {
             k::gdn_step(
+                ctx,
+                &pass,
+                &p,
+                st,
+                snap,
+                &input.qkv,
+                &input.ga,
+                &input.gb,
+                &input.z,
+                &sc.y,
+                m,
+                cfg.gdn_k_heads,
+                cfg.rms_eps,
+            )?;
+        } else if wide_step {
+            k::gdn_step_wide(
                 ctx,
                 &pass,
                 &p,
@@ -1667,7 +1702,7 @@ impl Qwen36Model {
             )?;
         }
         pass.memory_barrier()?;
-        if m <= MAX_ROWS {
+        if m <= MAX_ROWS || wide_step {
             k::gdn_conv_window(ctx, &pass, &p, st, snap, &input.qkv, m)?;
         }
 
@@ -2798,6 +2833,28 @@ impl Qwen36Model {
         }
         for run in rows.runs() {
             let (st, snap) = state(run.state, il, run.len)?;
+            #[cfg(target_os = "linux")]
+            if run.len > MAX_ROWS
+                && run.len <= k::GDN_STEP_WIDE_MAX_ROWS
+                && k::gdn_step_wide_enabled(ctx)
+            {
+                k::gdn_step_wide(
+                    ctx,
+                    pass,
+                    &p,
+                    &st,
+                    snap.as_ref(),
+                    &*run.packed(&input.qkv, cfg.gdn_qkv())?,
+                    &*run.packed(&input.ga, cfg.gdn_v_heads)?,
+                    &*run.packed(&input.gb, cfg.gdn_v_heads)?,
+                    &*run.packed(&input.z, cfg.gdn_inner())?,
+                    &*run.packed(&sc.y, cfg.gdn_inner())?,
+                    run.len,
+                    cfg.gdn_k_heads,
+                    cfg.rms_eps,
+                )?;
+                continue;
+            }
             k::gdn_step(
                 ctx,
                 pass,
@@ -2847,8 +2904,31 @@ impl Qwen36Model {
         let p = self.gdn_project(ctx, pass, sc, input, w, m)?;
         // Decode and verify rows: the conv, the delta rule and the gated
         // norm in one level (a threadgroup a value head).
+        #[cfg(target_os = "linux")]
+        let wide_step = m > MAX_ROWS
+            && m <= k::GDN_STEP_WIDE_MAX_ROWS
+            && k::gdn_step_wide_enabled(ctx);
+        #[cfg(not(target_os = "linux"))]
+        let wide_step = false;
         if m <= MAX_ROWS {
             k::gdn_step(
+                ctx,
+                pass,
+                &p,
+                st,
+                snap,
+                &input.qkv,
+                &input.ga,
+                &input.gb,
+                &input.z,
+                &sc.y,
+                m,
+                cfg.gdn_k_heads,
+                cfg.rms_eps,
+            )?;
+        } else if wide_step {
+            #[cfg(target_os = "linux")]
+            k::gdn_step_wide(
                 ctx,
                 pass,
                 &p,
@@ -2891,7 +2971,7 @@ impl Qwen36Model {
             )?;
         }
         pass.memory_barrier()?;
-        if m <= MAX_ROWS {
+        if m <= MAX_ROWS || wide_step {
             // The step only read the conv window; it moves beside the output
             // projection, which does not read it.
             k::gdn_conv_window(ctx, pass, &p, st, snap, &input.qkv, m)?;
@@ -2913,6 +2993,88 @@ impl Qwen36Model {
         rows: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
+        if rows == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if rows <= k::GDN_STEP_WIDE_MAX_ROWS && k::gdn_replay_batched_enabled(ctx) {
+            let row_offset = offset + 1;
+            let qkv_w = cfg.gdn_qkv();
+            let v_heads = cfg.gdn_v_heads;
+            let need_rows = row_offset + rows;
+            let mut addrs = Vec::new();
+            let mut gdn_layers = 0usize;
+            for ((layer, state), input) in
+                self.layers.iter().zip(&st.layers).zip(&sc.replay)
+            {
+                let (Mixer::Gdn(w), LayerState::Gdn { conv, s, .. }) =
+                    (&layer.mixer, state)
+                else {
+                    continue;
+                };
+                let input = input
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing GDN verify inputs"))?;
+                ensure!(
+                    input.qkv.numel() >= need_rows * qkv_w
+                        && input.ga.numel() >= need_rows * v_heads
+                        && input.gb.numel() >= need_rows * v_heads,
+                    "GDN replay inputs too small for offset {offset} + {rows} rows"
+                );
+                let addr = |t: &Tensor| {
+                    let (b, o) = t.binding();
+                    b.address() + o as u64
+                };
+                addrs.extend_from_slice(&[
+                    addr(&input.qkv),
+                    addr(&w.conv),
+                    addr(conv),
+                    addr(&input.ga),
+                    addr(&input.gb),
+                    addr(&w.ssm_a),
+                    addr(&w.dt_bias),
+                    addr(s),
+                ]);
+                gdn_layers += 1;
+            }
+            if gdn_layers > 0
+                && sc.replay_ptrs.numel()
+                    >= gdn_layers * k::GDN_REPLAY_PTRS_PER_LAYER * 2
+            {
+                {
+                    let mut cache =
+                        sc.replay_ptrs_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if *cache != addrs {
+                        sc.replay_ptrs.write_bytes(bytemuck::cast_slice(&addrs))?;
+                        cache.clear();
+                        cache.extend_from_slice(&addrs);
+                    }
+                }
+                k::gdn_replay_batched(
+                    ctx,
+                    pass,
+                    &sc.replay_ptrs,
+                    gdn_layers,
+                    cfg.gdn_k_heads,
+                    v_heads,
+                    rows,
+                    row_offset,
+                    cfg.rms_eps,
+                )?;
+                pass.memory_barrier()?;
+                k::gdn_conv_window_batched(
+                    ctx,
+                    pass,
+                    &sc.replay_ptrs,
+                    gdn_layers,
+                    cfg.gdn_k_heads,
+                    v_heads,
+                    rows,
+                    row_offset,
+                )?;
+                return Ok(());
+            }
+        }
         for ((layer, state), input) in
             self.layers.iter().zip(&st.layers).zip(&sc.replay)
         {
