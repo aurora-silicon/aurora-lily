@@ -99,28 +99,28 @@ pub const PREFILL_ROWS: usize = 2048;
 /// as full).
 pub const PREFILL_ROWS_LIMITED: usize = 1024;
 
-struct GdnW {
-    qkv: QWeight,
-    gate: QWeight,
-    alpha: QWeight,
-    beta: QWeight,
-    out: QWeight,
-    conv: Tensor,
-    ssm_a: Tensor,
-    dt_bias: Tensor,
-    norm: Tensor,
+pub(super) struct GdnW {
+    pub qkv: QWeight,
+    pub gate: QWeight,
+    pub alpha: QWeight,
+    pub beta: QWeight,
+    pub out: QWeight,
+    pub conv: Tensor,
+    pub ssm_a: Tensor,
+    pub dt_bias: Tensor,
+    pub norm: Tensor,
 }
 
-struct AttnW {
-    q: QWeight,
-    k: QWeight,
-    v: QWeight,
-    o: QWeight,
-    q_norm: Tensor,
-    k_norm: Tensor,
+pub(super) struct AttnW {
+    pub q: QWeight,
+    pub k: QWeight,
+    pub v: QWeight,
+    pub o: QWeight,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
 }
 
-enum Mixer {
+pub(super) enum Mixer {
     Gdn(GdnW),
     Attn(AttnW),
 }
@@ -128,27 +128,27 @@ enum Mixer {
 /// The MLP: the MoE ([`MoeW`]) or one SwiGLU. One a layer, built at load
 /// and only borrowed after, so the variants' sizes do not matter.
 #[allow(clippy::large_enum_variant)]
-enum FfnW {
+pub(super) enum FfnW {
     Moe(MoeW),
     Dense { gate: QWeight, up: QWeight, down: QWeight },
 }
 
-struct MoeW {
-    router: QWeight,
-    sh_gate_inp: QWeight,
-    gate: QWeight,
-    up: QWeight,
-    down: QWeight,
-    sh_gate: QWeight,
-    sh_up: QWeight,
-    sh_down: QWeight,
+pub(super) struct MoeW {
+    pub router: QWeight,
+    pub sh_gate_inp: QWeight,
+    pub gate: QWeight,
+    pub up: QWeight,
+    pub down: QWeight,
+    pub sh_gate: QWeight,
+    pub sh_up: QWeight,
+    pub sh_down: QWeight,
 }
 
-struct LayerW {
-    attn_norm: Tensor,
-    post_norm: Tensor,
-    mixer: Mixer,
-    ffn: FfnW,
+pub(super) struct LayerW {
+    pub attn_norm: Tensor,
+    pub post_norm: Tensor,
+    pub mixer: Mixer,
+    pub ffn: FfnW,
 }
 
 /// Complementary Borealis GPU channel slice (`i_ane..ff`) for channel-split
@@ -169,11 +169,14 @@ struct GpuFfnSlice {
 /// The model's weights on the GPU.
 pub struct Qwen36Model {
     pub cfg: Config,
-    pub gguf: Gguf,
+    pub gguf: Option<Gguf>,
     /// Identity of the loaded trunk and prefill implementation, captured
     /// before the checkpoint path can be reused for a different model.
     pub(super) checkpoint_id: String,
-    mapped: Mapped,
+    mapped: Option<Mapped>,
+    /// GPU buffers owned by native MLX/oMLX safetensors loads (`None` / empty
+    /// for GGUF loads, whose buffers live in `mapped`).
+    mlx_buffers: Vec<Buffer>,
     layers: Vec<LayerW>,
     embed: QWeight,
     output: QWeight,
@@ -313,9 +316,54 @@ enum BlockState<'a, 'r> {
 }
 
 impl Qwen36Model {
-    /// Opens and maps `path` (the GGUF file).
+    /// Opens and maps `path` (a GGUF file or an MLX/oMLX safetensors directory).
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            return super::mlx::load_model(ctx, path);
+        }
         Self::load_locked(ctx, path, crate::instance::acquire)
+    }
+
+    /// Constructs a [`Qwen36Model`] from native MLX/oMLX safetensors weights.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_mlx(
+        cfg: Config,
+        checkpoint_id: String,
+        layers: Vec<LayerW>,
+        embed: QWeight,
+        output: QWeight,
+        output_norm: Tensor,
+        mlx_buffers: Vec<Buffer>,
+    ) -> Result<Self> {
+        let context_cap = cfg.context_length.min(attn::MAX_SEQ);
+        Ok(Self {
+            cfg,
+            gguf: None,
+            checkpoint_id,
+            mapped: None,
+            mlx_buffers,
+            layers,
+            embed,
+            output,
+            draft_head: None,
+            output_norm,
+            kv_format: KvFormat::Bf16,
+            cached_states: crate::kernels::state_codec::CachedStates::from_env()?
+                .unwrap_or_default(),
+            mtp: None,
+            dflash2: None,
+            memory_limit: None,
+            context_cap,
+            draft_min_prob: 0.0,
+            draft_narrow: false,
+            draft_depth: 1,
+            verify_max_drafts: 1,
+            prefill_rows: PREFILL_ROWS,
+            #[cfg(target_os = "linux")]
+            ane_ffn: None,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn: Vec::new(),
+        })
     }
 
     /// [`Self::load`] with the instance lock taken by `lock`, first (one
@@ -450,9 +498,10 @@ impl Qwen36Model {
         }
         Ok(Self {
             cfg,
-            gguf,
+            gguf: Some(gguf),
             checkpoint_id,
-            mapped,
+            mapped: Some(mapped),
+            mlx_buffers: Vec::new(),
             layers,
             embed,
             output,
@@ -480,11 +529,13 @@ impl Qwen36Model {
     /// The MTP file for the model at `path`: `LILY_QWEN36_MTP`, else the one
     /// `mtp-*.gguf` in its directory of the same architecture and width.
     pub fn find_mtp(&self, path: &Path) -> Result<Option<std::path::PathBuf>> {
+        let Some(gguf) = self.gguf.as_ref() else {
+            return Ok(None);
+        };
         if let Some(p) = std::env::var_os("LILY_QWEN36_MTP") {
             return Ok(Some(p.into()));
         }
-        if self
-            .gguf
+        if gguf
             .tensor(&format!("blk.{}.nextn.eh_proj.weight", self.cfg.n_layer))
             .is_some()
         {
@@ -600,9 +651,10 @@ impl Qwen36Model {
         Ok(())
     }
 
-    /// The buffers holding the mapped file.
+    /// The buffers holding the mapped file or MLX weight tensors.
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        let mut b = self.mapped.buffers();
+        let mut b = self.mapped.as_ref().map_or_else(Vec::new, Mapped::buffers);
+        b.extend(self.mlx_buffers.iter().cloned());
         if let Some(m) = &self.mtp {
             b.extend(m.mapped.buffers());
         }
@@ -2256,7 +2308,7 @@ impl Qwen36Model {
                 limit * h,
             )?;
             pass.memory_barrier()?;
-            if narrow && head.rows == vocab {
+            if narrow && head.rows == vocab && head.mlx.is_none() {
                 let low_rows = DRAFT_LOW_ROWS;
                 let spec_from = DRAFT_SPECIAL_FROM;
                 let spec_rows = vocab - spec_from;
@@ -2439,7 +2491,8 @@ impl Qwen36Model {
         wide: bool,
     ) -> Result<Tensor> {
         let head = self.draft_head.as_ref().unwrap_or(&self.output);
-        if !wide && self.draft_narrow && head.rows == QWEN38_VOCAB {
+        if !wide && self.draft_narrow && head.rows == QWEN38_VOCAB && head.mlx.is_none()
+        {
             let low_bytes = DRAFT_LOW_ROWS * head.row_bytes;
             let spec_rows = QWEN38_VOCAB - DRAFT_SPECIAL_FROM;
             let spec_off = DRAFT_SPECIAL_FROM * head.row_bytes;
@@ -3513,9 +3566,20 @@ impl Qwen36Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("a MoE step without the MoE scratch"))?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        if m <= sc.gemv_limit() {
+        if m <= sc.gemv_limit() && f.router.mlx.is_none() && f.sh_gate_inp.mlx.is_none()
+        {
             let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
             gemv_sets_chunked(ctx, pass, &sets, &sc.xn, m)?;
+        } else if f.router.mlx.is_some() || f.sh_gate_inp.mlx.is_some() {
+            let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
+            ProjectionRows { len: m, gemv_limit: m }.project(
+                ctx,
+                pass,
+                &sets,
+                &sc.xn,
+                None,
+                g::GemvMode::Standard,
+            )?;
         } else {
             k::router_logits(
                 ctx,
@@ -3545,7 +3609,7 @@ impl Qwen36Model {
         }
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * cfg.ff_shared, 0.0)?;
         pass.memory_barrier()?;
-        if m > sc.gemv_limit() {
+        if m > sc.gemv_limit() && self.fused_experts() {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;

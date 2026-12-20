@@ -1666,6 +1666,9 @@ impl LanguageModel for Qwen36Model {
     /// is `agnes-3.0-flash`), or `qwen3.5` without one. Leaked once: a
     /// process serves one model.
     fn served_id(path: &Path) -> &'static str {
+        if path.is_dir() {
+            return super::mlx::served_id(path);
+        }
         let Ok(g) = crate::gguf::Gguf::open(path) else { return Self::MODEL_ID };
         if g.architecture().ok() != Some(super::config::ARCH_DENSE) {
             return Self::MODEL_ID;
@@ -1740,15 +1743,22 @@ impl LanguageModel for Qwen36Model {
             );
             model.dflash2 = Some(Box::new(df));
         } else if options.mtp_drafts > 0 {
-            match model.find_mtp(path)? {
-                Some(p) => {
-                    model.load_mtp(ctx, &p)?;
-                    eprintln!("{arch}: MTP head from {}", p.display());
-                }
-                None => eprintln!(
-                    "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+            if model.gguf.is_none() {
+                eprintln!(
+                    "{arch}: skipping GGUF MTP lookup for MLX directory {}: decoding without drafts",
                     path.display()
-                ),
+                );
+            } else {
+                match model.find_mtp(path)? {
+                    Some(p) => {
+                        model.load_mtp(ctx, &p)?;
+                        eprintln!("{arch}: MTP head from {}", p.display());
+                    }
+                    None => eprintln!(
+                        "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                        path.display()
+                    ),
+                }
             }
         }
         let (draft_depth, verify_max_drafts) = if let Some(df) = &model.dflash2 {
