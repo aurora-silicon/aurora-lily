@@ -17,6 +17,40 @@ use crate::metal::{EncodedPass, MetalContext};
 use anyhow::Context as _;
 use std::path::Path;
 
+/// Fits Glimmer's context length and session reserve under `limit`,
+/// accounting for both Vulkan allocations (`vulkan_bytes`) and non-Vulkan
+/// ANE kernel allocations (`extra_resident_bytes`).
+pub(super) fn fit_context_for_limit(
+    limit: u64,
+    vulkan_bytes: usize,
+    extra_resident_bytes: usize,
+    scratch: u64,
+    base_session: u64,
+) -> Result<(usize, u64)> {
+    let fixed = (vulkan_bytes as u64)
+        .saturating_add(extra_resident_bytes as u64)
+        .saturating_add(scratch)
+        .saturating_add(base_session);
+    // Grow one global K/V pair at a time. Reserve its old allocation
+    // until the copy finishes as well as the verifier's lookahead.
+    let peak = (PER_TOKEN + 4 * KV) as u64;
+    let capacity = (limit.saturating_sub(fixed) / peak) as usize;
+    let context = capacity.saturating_sub(VERIFY).min(CONTEXT);
+    ensure!(
+        context >= 512,
+        "Glimmer weights, scratch and one session exceed the memory limit"
+    );
+    let reserve = base_session + (context + VERIFY).min(CONTEXT) as u64 * peak;
+    Ok((context, reserve))
+}
+
+impl Glimmer {
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        self.vision.as_ref().map_or(0, vision::GlimmerVision::ane_non_vulkan_bytes)
+    }
+}
+
 impl ModelState for Glimmer {
     type State = State;
     type Scratch = Scratch;
@@ -230,24 +264,39 @@ impl LanguageModel for Glimmer {
                 crate::serve::CHECKPOINTS_PER_SESSION
                     + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
             );
-            let before = ctx.current_allocated();
-            let scratch =
-                plan::scratch_bytes(ctx, before, || Scratch::new(ctx, &model))?;
-            let fixed =
-                before as u64 + scratch + model.session_cost(0, checkpoints * WINDOW);
-            // Grow one global K/V pair at a time. Reserve its old allocation
-            // until the copy finishes as well as the verifier's lookahead.
-            let peak = (PER_TOKEN + 4 * KV) as u64;
-            let capacity = (limit.saturating_sub(fixed) / peak) as usize;
-            model.context = capacity.saturating_sub(VERIFY).min(CONTEXT);
-            ensure!(
-                model.context >= 512,
-                "Glimmer weights, scratch and one session exceed the memory limit"
-            );
-            model.reserve = Some(
-                model.session_cost(0, checkpoints * WINDOW)
-                    + (model.context + VERIFY).min(CONTEXT) as u64 * peak,
-            );
+            let base_session = model.session_cost(0, checkpoints * WINDOW);
+            let fit_for_model = |m: &Self| -> Result<(usize, u64)> {
+                let before = ctx.current_allocated();
+                let scratch =
+                    plan::scratch_bytes(ctx, before, || Scratch::new(ctx, m))?;
+                fit_context_for_limit(
+                    limit,
+                    before,
+                    m.ane_non_vulkan_bytes(),
+                    scratch,
+                    base_session,
+                )
+            };
+            let (context, reserve) = match fit_for_model(&model) {
+                Ok(fit) => fit,
+                Err(e)
+                    if model
+                        .vision
+                        .as_ref()
+                        .is_some_and(vision::GlimmerVision::has_auto_ane) =>
+                {
+                    eprintln!(
+                        "glimmer_ane_vision: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    if let Some(v) = model.vision.as_mut() {
+                        v.drop_ane();
+                    }
+                    fit_for_model(&model)?
+                }
+                Err(e) => return Err(e),
+            };
+            model.context = context;
+            model.reserve = Some(reserve);
         }
         Ok(model)
     }
@@ -314,6 +363,9 @@ impl MemoryPolicy for Glimmer {
             out.extend_from_slice(&d.buffers);
         }
         out
+    }
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
     }
     fn bytes_per_token(&self) -> usize {
         PER_TOKEN
