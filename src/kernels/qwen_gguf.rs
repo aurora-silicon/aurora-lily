@@ -5163,12 +5163,13 @@ pub fn i8_q4k_dense_enabled(ctx: &MetalContext) -> bool {
         && std::env::var_os("LILY_INT8_PREFILL").as_deref() == Some("1".as_ref())
 }
 
-/// Whether opt-in M5 16x16x16 `SINT8 x SINT8 -> SINT32` grouped Q8_0/Q4_K MoE
-/// prefill is enabled (`LILY_INT8_MOE=1`).
+/// Whether M5 16x16x16 `SINT8 x SINT8 -> SINT32` grouped Q8_0/Q4_K MoE prefill
+/// is enabled (default-on on `ctx.matrix16_int8()`; `LILY_INT8_MOE=0` disables
+/// it). Measured +6.2% on J716c M5 Max (`Qwen4-35B-A3B-UD-Q8_K_XL` 4096p ABBA)
+/// with bit-identical greedy digest and 17/17 probe token match.
 #[cfg(target_os = "linux")]
 pub fn i8_moe_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix16_int8()
-        && std::env::var_os("LILY_INT8_MOE").as_deref() == Some("1".as_ref())
+    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").is_none_or(|v| v != "0")
 }
 
 /// Minimum scratch byte length needed by [`gemm_q4_k_i8_sets`] for `[m, k]`
