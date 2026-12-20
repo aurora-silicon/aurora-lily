@@ -6802,9 +6802,13 @@ fn cmat_q8_0_f32_ds4_kv_a_576x4096_matches_cpu_and_is_row_invariant() {
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
         let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
         let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
-        if cmat_q8_0_f32_enabled() && cmat_q8_0_f32_min_rows() <= rows {
-            assert_eq!(GemvMode::Standard.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
-            assert_eq!(GemvMode::R2.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+        if cmat_q8_0_f32_min_rows() <= rows {
+            if cmat_q8_0_f32_min_m(GemvMode::Standard).is_some() {
+                assert_eq!(GemvMode::Standard.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+            }
+            if cmat_q8_0_f32_min_m(GemvMode::R2).is_some() {
+                assert_eq!(GemvMode::R2.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+            }
         }
         let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
         let mut m1_bytes: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_VERIFY);
@@ -6826,11 +6830,11 @@ fn cmat_q8_0_f32_ds4_kv_a_576x4096_matches_cpu_and_is_row_invariant() {
                 gemv_cmat_q8_0_f32_sets(&ctx, p, &[(&w, &y)], &tx, m).unwrap()
             });
             let raw_out = y.raw_bytes();
-            for r in 0..m {
+            for (r, want) in m1_bytes.iter().enumerate().take(m) {
                 let off = r * rows * 4;
                 assert_eq!(
                     &raw_out[off..off + rows * 4],
-                    m1_bytes[r].as_slice(),
+                    want.as_slice(),
                     "cmat_q8_0_f32 {rows}x{cols} m={m} r={r} raw_bytes != m=1"
                 );
             }

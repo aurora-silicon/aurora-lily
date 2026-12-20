@@ -1961,8 +1961,7 @@ pub(crate) fn cmat_quant_path(
                 && cmat_quant_fits_u16(w)
             {
                 Some(CmatQuantPath::Q8_0Legacy)
-            } else if w.rows < CMAT_Q8_0_DISPATCH_MIN_ROWS
-                && cmat_q8_0_f32_mode() != CmatQ8F32Mode::Off
+            } else if cmat_q8_0_f32_mode() != CmatQ8F32Mode::Off
                 && cmat_q8_0_f32_weight_ok(w, w.cols, cmat_q8_0_f32_min_rows())
                 && ctx.max_workgroup_invocations()
                     >= cmat_q8_0_f32_variant(w.rows, w.cols).tg
@@ -1974,19 +1973,6 @@ pub(crate) fn cmat_quant_path(
         }
         _ => None,
     }
-}
-
-/// Whether a single dense quantized projection `w` with contiguous F32 input
-/// `x` and `m` in `1..=GEMV_MAX_ROWS_VERIFY` can take a direct-load NAX
-/// cooperative-matrix path.
-#[cfg(test)]
-pub(crate) fn cmat_quant_takes(
-    ctx: &MetalContext,
-    w: &QWeight,
-    x: &Tensor,
-    m: usize,
-) -> bool {
-    cmat_quant_path(ctx, w, x, m).is_some()
 }
 
 fn cmat_quant_partition<'a>(
