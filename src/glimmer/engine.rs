@@ -57,20 +57,134 @@ impl LanguageModel for Glimmer {
             limit.is_none_or(|n| n >= g.file_len + mmproj_len),
             "Glimmer weights alone exceed memory limit"
         );
-        let mapped = Mapped::map(ctx, &g)?;
+        let do_repack = cfg!(target_os = "linux")
+            && ctx.matrix_units()
+            && crate::kernels::glm53::repack_q8_enabled(opts.repack_q8);
+        let mut repack_names: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if do_repack {
+            let mut consider = |name: String| {
+                if let Ok(t) = g.require(&name)
+                    && t.ty == GgmlType::Q8_0
+                    && t.row_len() >= 32
+                    && t.row_len().is_multiple_of(32)
+                {
+                    repack_names.insert(name);
+                }
+            };
+            for i in 0..LAYERS {
+                for w in [
+                    "attn_q",
+                    "attn_k",
+                    "attn_v",
+                    "attn_gate",
+                    "attn_output",
+                    "ffn_up",
+                    "ffn_gate",
+                    "ffn_down",
+                ] {
+                    consider(format!("blk.{i}.{w}.weight"));
+                }
+            }
+            consider("output.weight".to_owned());
+        }
+        let mapped = if repack_names.is_empty() {
+            Mapped::map(ctx, &g)?
+        } else {
+            Mapped::map_only(ctx, &g, |t| !repack_names.contains(t.name.as_str()))?
+        };
+        let mut repacked: std::collections::HashMap<String, QWeight> =
+            std::collections::HashMap::with_capacity(repack_names.len());
+        if !repack_names.is_empty() {
+            let t0 = std::time::Instant::now();
+            let mut total_bytes: u64 = 0;
+            // Repack in 4-layer chunks (~2 GiB temporary mapping peak) so steady-
+            // state memory matches raw Q8_0 with minimal load-time overhead.
+            let mut batches: Vec<Vec<String>> = Vec::new();
+            for chunk in (0..LAYERS).collect::<Vec<_>>().chunks(4) {
+                let mut names = Vec::new();
+                for &i in chunk {
+                    for w in [
+                        "attn_q",
+                        "attn_k",
+                        "attn_v",
+                        "attn_gate",
+                        "attn_output",
+                        "ffn_up",
+                        "ffn_gate",
+                        "ffn_down",
+                    ] {
+                        let name = format!("blk.{i}.{w}.weight");
+                        if repack_names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                if !names.is_empty() {
+                    batches.push(names);
+                }
+            }
+            if repack_names.contains("output.weight") {
+                batches.push(vec!["output.weight".to_owned()]);
+            }
+            for batch in batches {
+                let batch_set: std::collections::HashSet<&str> =
+                    batch.iter().map(String::as_str).collect();
+                let tmp =
+                    Mapped::map_only(ctx, &g, |t| batch_set.contains(t.name.as_str()))?;
+                // Pack each batch into a single contiguous uninitialized GPU
+                // slab (256-byte aligned views) instead of 417 small buffers.
+                let mut plan = Vec::with_capacity(batch.len());
+                let mut slab_bytes = 0usize;
+                for name in &batch {
+                    let src = tmp.q(name)?;
+                    let bytes =
+                        crate::kernels::glm53::repack_q8_0_nax_tile_bytes(src.cols, src.rows)?;
+                    let off = slab_bytes.next_multiple_of(512);
+                    slab_bytes = off + bytes;
+                    plan.push((name.clone(), src, off, bytes));
+                }
+                let slab_buf = ctx.new_buffer_uninit(slab_bytes)?;
+                let slab_t =
+                    Tensor::from_buffer(slab_buf, &[slab_bytes], crate::tensor::DType::I8)?;
+                let p = ctx.begin_concurrent()?;
+                let mut out_batch = Vec::with_capacity(plan.len());
+                for (name, src, off, bytes) in plan {
+                    let view = slab_t.view(off, &[bytes])?;
+                    let dst = crate::kernels::glm53::repack_q8_0_nax_tile_into(
+                        ctx, &p, &src, view,
+                    )?;
+                    total_bytes += bytes as u64;
+                    out_batch.push((name, dst));
+                }
+                p.commit_wait()?;
+                drop(tmp);
+                for (name, dst) in out_batch {
+                    repacked.insert(name, dst);
+                }
+            }
+            eprintln!(
+                "glimmer: repacked {} Q8_0 tensors ({:.2} GiB) into NAX 16x32 tiles in {:.2}s",
+                repacked.len(),
+                total_bytes as f64 / (1u64 << 30) as f64,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        let mut take_q = |name: &str| -> Result<QWeight> {
+            if let Some(w) = repacked.remove(name) { Ok(w) } else { mapped.q(name) }
+        };
         let mut layers = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
-            let q = |name: &str| mapped.q(&format!("blk.{i}.{name}.weight"));
             let f = |name: &str| mapped.f32(&format!("blk.{i}.{name}.weight"));
             layers.push(Layer {
-                q: q("attn_q")?,
-                k: q("attn_k")?,
-                v: q("attn_v")?,
-                gate: q("attn_gate")?,
-                o: q("attn_output")?,
-                up: q("ffn_up")?,
-                ff_gate: q("ffn_gate")?,
-                down: q("ffn_down")?,
+                q: take_q(&format!("blk.{i}.attn_q.weight"))?,
+                k: take_q(&format!("blk.{i}.attn_k.weight"))?,
+                v: take_q(&format!("blk.{i}.attn_v.weight"))?,
+                gate: take_q(&format!("blk.{i}.attn_gate.weight"))?,
+                o: take_q(&format!("blk.{i}.attn_output.weight"))?,
+                up: take_q(&format!("blk.{i}.ffn_up.weight"))?,
+                ff_gate: take_q(&format!("blk.{i}.ffn_gate.weight"))?,
+                down: take_q(&format!("blk.{i}.ffn_down.weight"))?,
                 pre_attn: f("attn_norm")?,
                 post_attn: f("post_attention_norm")?,
                 q_norm: f("attn_q_norm")?,
@@ -95,10 +209,11 @@ impl LanguageModel for Glimmer {
         } else {
             None
         };
+        let output = take_q("output.weight")?;
         let mut model = Self {
             layers,
             embed: mapped.q("token_embd.weight")?,
-            output: mapped.q("output.weight")?,
+            output,
             norm: mapped.f32("output_norm.weight")?,
             buffers: mapped.buffers(),
             vision,

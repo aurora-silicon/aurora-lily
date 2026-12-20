@@ -135,6 +135,10 @@ struct Cli {
     /// Override adaptive early-exit (`true`/`false`) when `--loop-sidecar` is set.
     #[arg(long)]
     loop_adaptive: Option<bool>,
+    /// Repack `Q8_0` projection weights into 16x32 NAX tiles at load time
+    /// (also enabled via `LILY_REPACK_Q8=1`).
+    #[arg(long, default_value_t = false)]
+    repack_q8: bool,
     #[arg(long)]
     json_out: PathBuf,
 }
@@ -524,6 +528,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             )?,
             expert_usage_out: cli.expert_usage_out.clone(),
             kv_format: cli.kv_cache,
+            repack_q8: cli.repack_q8,
             ..LoadOptions::default()
         },
     )?;
