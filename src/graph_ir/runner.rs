@@ -3,7 +3,7 @@
 //! Loads weights directly through [`crate::weights::Loader`] (supporting both
 //! MLX 4/6/8-bit affine triples and raw BF16 matrices), allocates per-attention
 //! KV caches and reusable scratch buffers on [`MetalContext`], and dispatches
-//! Lily's native Vulkan/Metal kernels.
+//! Lily's native Vulkan (Borealis) kernels.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,15 +11,12 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::bf16;
-#[cfg(target_os = "macos")]
-use objc2_metal::MTLBuffer as _;
 
 use crate::gguf::GgmlType;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
 use crate::kernels::attention::{self, KvCache, KvFormat};
-#[cfg(target_os = "linux")]
 use crate::kernels::mlx_ext;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::kernels::{Rope, elementwise, gemm, moe, norm, quant, qwen_gguf, skinny};

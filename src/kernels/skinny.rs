@@ -8,7 +8,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/skinny.metal");
+const SOURCE: &str = "";
 
 /// Weight rows per threadgroup; must match `SKINNY_SG` in skinny.metal.
 const ROWS_PER_TG: usize = 4;

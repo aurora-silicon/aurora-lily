@@ -689,7 +689,6 @@ fn auto_wire_self_repairs_broken_draft() {
     assert_eq!(saved, outcome.optimized_spec);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cpu_rmsnorm_rows(x: &[f32], w: &[f32], h: usize, eps: f32) -> Vec<f32> {
     let m = x.len() / h;
     let mut out = vec![0.0f32; x.len()];
@@ -704,7 +703,6 @@ fn cpu_rmsnorm_rows(x: &[f32], w: &[f32], h: usize, eps: f32) -> Vec<f32> {
     out
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cpu_matmul_nt(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
     for r in 0..m {
@@ -719,7 +717,6 @@ fn cpu_matmul_nt(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32>
     out
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cpu_rope_neox(x: &mut [f32], heads: usize, hd: usize, base_pos: usize, theta: f32) {
     let stride = heads * hd;
     let m = x.len() / stride;
@@ -740,7 +737,6 @@ fn cpu_rope_neox(x: &mut [f32], heads: usize, hd: usize, base_pos: usize, theta:
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct CpuRefModel<'a> {
     spec: &'a ModelGraphSpec,
     w: &'a SynthModelWeights,
@@ -748,7 +744,6 @@ struct CpuRefModel<'a> {
     v_cache: Vec<Vec<Vec<f32>>>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl<'a> CpuRefModel<'a> {
     fn new(spec: &'a ModelGraphSpec, w: &'a SynthModelWeights) -> Self {
         let nl = spec.dims.num_layers;
@@ -848,7 +843,6 @@ impl<'a> CpuRefModel<'a> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn graph_runner_matches_cpu_reference() {
     let dir = TempDir::new("gpu-parity");
@@ -895,7 +889,6 @@ fn graph_runner_matches_cpu_reference() {
     assert_eq!(smoke.top5.len(), 5);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn assert_logits_close(label: &str, gpu: &[f32], cpu: &[f32]) {
     assert_eq!(gpu.len(), cpu.len());
     let mut max_abs = 0.0f32;
@@ -922,7 +915,6 @@ fn assert_logits_close(label: &str, gpu: &[f32], cpu: &[f32]) {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
     let mut spec = example_llama_spec();
@@ -999,7 +991,6 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn graph_model_serves_synthetic_mlx_checkpoint() {
     use crate::engine::{

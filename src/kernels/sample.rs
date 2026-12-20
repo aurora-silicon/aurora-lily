@@ -8,7 +8,7 @@ use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
-const SOURCE: &str = include_str!("metal/sample.metal");
+const SOURCE: &str = "";
 const TG: usize = 1024;
 const PREP_TG: usize = 256;
 const PREP_GROUPS: usize = 64;

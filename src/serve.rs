@@ -3805,7 +3805,7 @@ fn run_with<M: LanguageModel + 'static>(
             .context("spawning the engine thread")?
     };
     {
-        // SIGTERM (launchd's stop) or SIGINT: close the door, give the
+        // SIGTERM or SIGINT: close the door, give the
         // running request its grace, then cancel it. The engine thread and
         // the listener notice the flag; a loopback connection wakes the
         // listener out of `accept`.

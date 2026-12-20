@@ -3,14 +3,12 @@
 
 /// Embedding engines have separate preprocessing, worker and shutdown
 /// requirements. Keep their startup dispatch disjoint from generation.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EmbeddingBackend {
     Gemma2,
     Mistral,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl EmbeddingBackend {
     pub(crate) fn identify(arch: &str) -> Option<Self> {
         match arch {
@@ -41,10 +39,8 @@ macro_rules! generation_backends {
                 $crate::deepseek4::config::ARCH,
             inkling2, $crate::inkling2::Inkling2Model, "LILY_INKLING2_GGUF", true,
                 $crate::inkling2::config::ARCH_LOOP | $crate::inkling2::config::ARCH_PLAIN,
-            #[cfg(target_os = "linux")]
             mistral5, $crate::mistral5::Nano, "LILY_MISTRAL5_DIR", true,
                 $crate::mistral5::ARCH,
-            #[cfg(target_os = "linux")]
             glimmer, $crate::glimmer::Glimmer, "LILY_GLIMMER_GGUF", true,
                 $crate::glimmer::ARCH,
             graph_ir, $crate::graph_ir::GraphModel, "LILY_GRAPH_IR_DIR", false,

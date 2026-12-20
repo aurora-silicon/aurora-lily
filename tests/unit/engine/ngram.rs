@@ -492,20 +492,12 @@ fn write_cold_shard(dir: &Path, rows: usize) -> ([usize; 3], Vec<u8>) {
     let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
     let data: Vec<u8> = (0..offset).map(|i| (i % 251) as u8).collect();
     let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
-    // SAFETY: an fcntl on a file this test owns.
-    #[cfg(target_os = "macos")]
-    unsafe {
-        libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1)
-    };
     f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
     f.write_all(&header).unwrap();
     f.write_all(&data).unwrap();
     f.sync_all().unwrap();
     // SAFETY: advice on a file this test owns; its pages are clean now.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
-    };
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     (lens, data)
 }
 

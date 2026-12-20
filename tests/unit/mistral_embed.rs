@@ -145,7 +145,6 @@ fn reference_patch_merge_unfold_order() {
 // GPU kernel tests (run on any machine with a Vulkan/Metal GPU: M5, M4, M1)
 // ---------------------------------------------------------------------------
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod gpu_tests {
     use super::*;
     use crate::kernels::mistral_embed as k;

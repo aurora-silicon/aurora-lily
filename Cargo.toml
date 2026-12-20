@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
-description = "A Metal LLM inference engine for Apple Silicon"
+description = "A Vulkan LLM inference engine for Apple Silicon running Aurora Linux"
 repository = "https://github.com/fabiogreter/lily-qwen3.8-flash-next"
 readme = "README.md"
-keywords = ["llm", "inference", "metal", "apple-silicon", "gpu"]
+keywords = ["llm", "inference", "vulkan", "apple-silicon", "gpu"]
 categories = ["science"]
 exclude = ["tools/"]
 
@@ -101,31 +101,12 @@ rayon = "1.12.0"
 # `fallible_uint` reads and writes `u64` columns (ids, counts, unix ms) as
 # SQLite's i64, refusing a value out of range instead of wrapping it.
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
-
-# Metal and the Objective-C runtime. The engine is macOS-only; `lib.rs` gates
-# every GPU module on `target_os = "macos"` so the crate still type-checks
-# elsewhere.
-[target.'cfg(target_os = "macos")'.dependencies]
-# `block2` builds the Objective-C block the Metal 4 commit feedback handler
-# needs (GPU errors and timestamps); the version is the one objc2-metal
-# already pulls in.
-block2 = "0.6.2"
-# Stop-signal handling in the server (`pthread_sigmask`/`sigwait`); the
-# version is the one the dependency tree already pulls in.
-libc = "0.2.189"
-objc2 = "0.6.4"
-objc2-foundation = "0.3.2"
-objc2-metal = "0.3.2"
-# The dashboard's machine figures (`serve::machine`): CPU, GPU and system
-# power, frequencies and temperatures from IOReport and the SMC, without
-# root. Library only: the default `app` feature is the TUI.
-macmon = { version = "=0.9.0", default-features = false }
-
-# Vulkan (Honeykrisp on Apple GPUs under Linux): `src/vulkan.rs` is this
-# system's `crate::metal`. `ash` is the thin binding; it loads the system's
+# Vulkan (Borealis on Apple GPUs under Aurora Linux): `src/vulkan.rs` is
+# mounted as `crate::metal`. `ash` is the thin binding; it loads the system's
 # Vulkan loader at run time. The kernels are built by `build.rs` with `glslc`.
-[target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38", features = ["loaded"] }
+# Stop-signal handling (`pthread_sigmask`/`sigwait`), `getpwuid_r`, `statvfs`,
+# `posix_fadvise`, `setpriority`, and `mmap` helpers.
 libc = "0.2.189"
 
 [dev-dependencies]

@@ -10,7 +10,7 @@ use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
-const SOURCE: &str = include_str!("metal/gemm.metal");
+const SOURCE: &str = "";
 
 /// Threads of a threadgroup, which computes a 64x64 tile of C. Metal's
 /// kernel runs one `matmul2d` on four simdgroups. The Vulkan kernel's

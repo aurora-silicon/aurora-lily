@@ -151,7 +151,6 @@ impl Tokenizer {
     /// `tokenizer_config.json`'s `chat_template` second — newer HF exports
     /// use the standalone file, older ones inline it.
     pub fn from_model_dir(dir: &Path) -> Result<Self> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if crate::gguf::is_gguf(dir) {
             return Self::from_gguf(dir);
         }
@@ -225,7 +224,6 @@ impl Tokenizer {
     /// turns, the empty one included, which no rewrite of the content can
     /// bring back; the server takes the follow-up's checkpoint before the
     /// channel instead ([`ChatPrompt::reply_suffix`]).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn from_gguf(path: &Path) -> Result<Self> {
         let g = crate::gguf::Gguf::open(path)?;
         if g.architecture()? == crate::qwen4exp::gguf::ARCH {
@@ -330,7 +328,6 @@ impl Tokenizer {
     /// Qwen3.6's tokenizer and template from its GGUF (`crate::qwen36::
     /// tokenizer`): Qwen's template, so lily's Qwen chat handling applies
     /// as for Qwen3.8.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_gguf_qwen36(g: &crate::gguf::Gguf) -> Result<Self> {
         let json = crate::qwen36::tokenizer::tokenizer_json(g)?;
         let inner = tokenizers::Tokenizer::from_bytes(json.as_bytes())

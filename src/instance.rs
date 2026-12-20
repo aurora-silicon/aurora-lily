@@ -5,13 +5,9 @@
 //! two full models on a 128 GB machine panicked it on 2026-09-12 (102.8 GB
 //! and 68.6 GB resident, 62 MB free).
 //!
-//! On macOS the lock is machine-wide, not per account: the memory a second
-//! model would take is the machine's, whoever starts it, so a lily of
-//! another user (root under `sudo` included) is refused the same way. On
-//! Linux it is per account ([`default_path`]), in the account's own home
+//! The lock is per account ([`default_path`]), in the account's own home
 //! (or, for an account without one, in a directory of its own under
-//! `/dev/shm`): a multi-user Linux host is not one owner's machine, and its
-//! accounts do not share a lock.
+//! `/dev/shm`).
 //!
 //! The lock is `flock(LOCK_EX | LOCK_NB)` on [`default_path`], taken once per
 //! process ([`acquire`], from the load path, so a reload after an idle unload
@@ -21,9 +17,7 @@
 //! the contents are informational only, the lock is what counts.
 //!
 //! A refused process exits with [`EXIT_ALREADY_RUNNING`] (75, `EX_TEMPFAIL`
-//! in `sysexits.h`: try again later). Under the launchd agent that is a
-//! failed exit, so launchd starts it again after its 30 s throttle and the
-//! service comes back by itself once the other instance has exited.
+//! in `sysexits.h`: try again later).
 
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
@@ -43,22 +37,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 /// The exit status of a process refused because another instance runs.
 pub const EXIT_ALREADY_RUNNING: u8 = 75;
 
-/// macOS: the lock every weight-loading process of any user takes,
-/// `/Users/Shared/lily-instance.lock`. `/Users/Shared` is macOS's directory
-/// for data shared between accounts, world-writable with the sticky bit
-/// (`drwxrwxrwt`), so every account can create the file and nobody but its
-/// owner (or root) can remove or replace it; the file sits directly in it
-/// because a subdirectory would carry its creator's mode. Until 2026-10-22
-/// the lock was `~/Library/Caches/lily/instance.lock`, per account, so a
-/// lily of another user did not see it. Deliberately not configurable, so no
-/// two processes can disagree about it; tests lock their own file through
-/// [`InstanceLock::acquire_at`].
-#[cfg(target_os = "macos")]
-pub fn default_path() -> Result<PathBuf> {
-    Ok(PathBuf::from(DEFAULT_PATH))
-}
-
-/// Linux: the account's own lock, `<home>/.cache/lily/instance.<host>.lock`,
+/// The account's own lock, `<home>/.cache/lily/instance.<host>.lock`,
 /// the home being the user database's ([`account_home`]), never `HOME`: one
 /// path per account and machine whatever the environment or the session, so
 /// a lily started from cron, from a login session or from a terminal
@@ -88,7 +67,6 @@ pub fn default_path() -> Result<PathBuf> {
 /// the home's owner, not from the environment. Anything else that is wrong
 /// (a `.cache` of another account, a directory that cannot be created) is
 /// an error that says what, never a third place.
-#[cfg(target_os = "linux")]
 pub fn default_path() -> Result<PathBuf> {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -97,9 +75,8 @@ pub fn default_path() -> Result<PathBuf> {
     account_lock_path(account_home(), Path::new(HOMELESS_LOCK_ROOT), uid, &host)
 }
 
-/// Linux: the machine's identity as systemd and D-Bus keep it, 32
-/// hexadecimal digits set once when the system is installed.
-#[cfg(target_os = "linux")]
+/// The machine's identity as systemd and D-Bus keep it, 32 hexadecimal digits
+/// set once when the system is installed.
 const MACHINE_ID: &str = "/etc/machine-id";
 
 /// The `<host>` of the lock's file name under a home ([`default_path`]):
@@ -109,7 +86,6 @@ const MACHINE_ID: &str = "/etc/machine-id";
 /// container is), with every byte that is not an ASCII letter, a digit, `-`
 /// or `_` replaced by `_`; `unnamed` when that is empty too. Which one
 /// applies follows from the machine, not from the environment.
-#[cfg(target_os = "linux")]
 fn host_tag(machine_id: Option<&str>, name: &[u8]) -> String {
     if let Some(id) = machine_id.map(str::trim)
         && id.len() == 32
@@ -303,16 +279,8 @@ fn own_lock_dir(dir: &Path, uid: u32, follow: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// [`default_path`] as a string, for messages.
-#[cfg(target_os = "macos")]
-pub const DEFAULT_PATH: &str = "/Users/Shared/lily-instance.lock";
-
-/// The mode the holder gives a lock file it owns. macOS: `0666`, so the
-/// next lily of another account can open the machine-wide file for writing
-/// too. Linux: `0600`, the account's own file.
-#[cfg(target_os = "macos")]
-const LOCK_MODE: u32 = 0o666;
-#[cfg(target_os = "linux")]
+/// The mode the holder gives a lock file it owns: `0600`, the account's own
+/// file.
 const LOCK_MODE: u32 = 0o600;
 
 /// The account's home directory from the user database, not `HOME`: a
@@ -412,16 +380,10 @@ impl fmt::Display for AlreadyRunning {
             Some(h) => format!("pid {}", h.pid),
             None => "a process that has not written its pid yet".to_owned(),
         };
-        #[cfg(target_os = "macos")]
-        let stop = "If it is the background service, stop it with \
-                    `tools/service/lily-service.sh stop` (it stays down until `start`)";
-        // `lily-service.sh` manages the launchd agent, which Linux does not have.
-        #[cfg(not(target_os = "macos"))]
-        let stop = "Stop it first";
         write!(
             f,
             "another lily instance is running: {who} holds {}. Only one process may load the model \
-             at a time (two full models do not fit this machine). {stop}",
+             at a time (two full models do not fit this machine). Stop it first",
             self.path.display()
         )
     }
