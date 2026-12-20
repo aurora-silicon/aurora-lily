@@ -1,4 +1,5 @@
-//! Small-M Q4 and Q8 GEMMs with staged-A and register-A variants.
+//! Small-M Q4 and Q8 GEMMs with staged-A, register-A, and Linux AGX3 NAX
+//! cooperative-matrix (`m = 5..=16` by default) variants.
 
 use anyhow::{Result, ensure};
 
@@ -137,8 +138,8 @@ fn cmat_supported(
     u32::try_from(k).is_ok()
         && u32::try_from(gs).is_ok()
         && n.checked_add(16).is_some_and(|v| u32::try_from(v).is_ok())
-        && n.checked_mul(k / gs).is_some_and(|v| v <= u32::MAX as usize)
-        && n.checked_mul(k / idx_div).is_some_and(|v| v <= u32::MAX as usize)
+        && n.checked_mul(k / gs).is_some_and(|v| v <= i32::MAX as usize)
+        && n.checked_mul(k / idx_div).is_some_and(|v| v <= i32::MAX as usize)
 }
 
 /// Whether `gemm_skinny_q{4,8}_nt` routes this dispatch to the NAX
@@ -772,6 +773,7 @@ pub fn gemm_skinny_quant_hc_inject_supported(
         || g == 0
         || a.dtype() != DType::BF16
         || !a.binding().1.is_multiple_of(4)
+        || skinny_cmat_mode().min_m().is_some_and(|min_m| m >= min_m)
     {
         return false;
     }

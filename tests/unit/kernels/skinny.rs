@@ -198,7 +198,7 @@ fn routed_raw_q4(ctx: &MetalContext, a: &Tensor, w: &QuantWeights, c: &Tensor) -
     if cmat_routes(ctx, a, w, c) {
         return true;
     }
-    let _ = ctx;
+    let _ = (ctx, c);
     reg_routes(m, n, q4_block_walk_ok(k, w.group_size))
 }
 
@@ -2895,7 +2895,7 @@ fn gemm_skinny_cmat_timing() {
         (4, 6144, 2560, DType::BF16, "q4_6144x2560"),
         (4, 2560, 4096, DType::BF16, "q4_2560x4096"),
     ];
-    let rounds = 5usize;
+    let rounds = 6usize;
     for (bits, n, k, dt, label) in shapes {
         let bytes = n * k * bits / 8 + 2 * n * (k / gs) * 2;
         let sets = (512usize << 20).div_ceil(bytes).clamp(2, 32);
@@ -2903,7 +2903,7 @@ fn gemm_skinny_cmat_timing() {
             .map(|_| random_quant_bits(&ctx, &mut rng, n, k, gs, bits))
             .collect();
         let iters = (sets * 2).clamp(8, 64);
-        for m in [1usize, 2, 4, 8, 16] {
+        for m in [1usize, 2, 3, 4, 5, 6, 8, 16] {
             let scalar_name = if m <= REG_MAX_M { "reg" } else { "staged" };
             let a =
                 Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * k), &[m, k])
@@ -2955,6 +2955,7 @@ fn gemm_skinny_cmat_timing() {
                 let pass = ctx.begin().expect("pass");
                 for i in 0..iters {
                     f(&pass, &weights[i % sets]);
+                    pass.level_barrier(&[&c]).expect("barrier");
                 }
                 let t0 = std::time::Instant::now();
                 pass.commit_wait().expect("commit");
