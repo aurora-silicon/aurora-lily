@@ -316,6 +316,235 @@ fn cmat_q8_0_f32_min_m(mode: GemvMode) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmatKquantRawMode {
+    /// Disabled (`0`, `off`, `false`, unknown value, or `LILY_CMAT_Q4K=0` for Q4_K).
+    /// Unknown env values log a warning and fall back to `Off`.
+    Off,
+    /// `all` / `m1`: route `Standard` at `m = 1..=16`.
+    All,
+    /// `m3`: route `Standard` at `m = 3..=16`.
+    M3,
+    /// `m5`: route `Standard` at `m = 5..=16` (default for `Q6_K`).
+    M5,
+    /// `m8`: route `Standard` at `m = 8..=16` (default for `Q4_K` and `Q5_K`).
+    M8,
+    /// `m9`: route `Standard` at `m = 9..=16`.
+    M9,
+}
+
+impl CmatKquantRawMode {
+    fn from_env(var: &str, allowed: bool, default: Self) -> Self {
+        if !allowed {
+            return Self::Off;
+        }
+        match std::env::var(var).ok().as_deref() {
+            None | Some("1") => default,
+            Some("0") | Some("off") | Some("false") => Self::Off,
+            Some("all") | Some("m1") => Self::All,
+            Some("m3") => Self::M3,
+            Some("m5") => Self::M5,
+            Some("m8") => Self::M8,
+            Some("m9") => Self::M9,
+            Some(other) => {
+                eprintln!(
+                    "warning: unknown {var}={other:?}; disabling raw cmat k-quant"
+                );
+                Self::Off
+            }
+        }
+    }
+
+    fn min_m(self) -> Option<usize> {
+        match self {
+            Self::Off => None,
+            Self::All => Some(1),
+            Self::M3 => Some(3),
+            Self::M5 => Some(5),
+            Self::M8 => Some(8),
+            Self::M9 => Some(9),
+        }
+    }
+}
+
+fn cmat_q4_k_raw_mode() -> CmatKquantRawMode {
+    static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
+    // Measured on M5 Max (2026-12-20): `raw_sk8` beats scalar `g16_gemv_q4_k_r4_m*`
+    // on every shape at `m >= 8` (1.20x-3.52x at m=8, 2.31x-6.91x at m=16) and
+    // beats legacy `cmat_q4_k_n16_sk4` by up to 1.71x, whereas scalar wins large
+    // shapes (`5120x5120`, `15360x5120`, `5120x17408`) at `m <= 5`.
+    *MODE.get_or_init(|| {
+        CmatKquantRawMode::from_env(
+            "LILY_GLM53_CMAT_Q4K_RAW",
+            cmat_q4_k_dispatch_enabled(),
+            CmatKquantRawMode::M8,
+        )
+    })
+}
+
+fn cmat_q5_k_raw_mode() -> CmatKquantRawMode {
+    static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
+    // Measured on M5 Max (2026-12-20): `raw_sk8` beats both scalar (1.34x-1.70x)
+    // and Gemma-4 `q8x` (1.08x-1.23x) at `m >= 8` (2.0x-3.36x at m=16).
+    *MODE.get_or_init(|| {
+        CmatKquantRawMode::from_env(
+            "LILY_GLM53_CMAT_Q5K_RAW",
+            true,
+            CmatKquantRawMode::M8,
+        )
+    })
+}
+
+fn cmat_q6_k_raw_mode() -> CmatKquantRawMode {
+    static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
+    // Measured on M5 Max (2026-12-20): `raw_sk8` beats scalar on every shape
+    // from `m = 4` upward (1.23x-1.31x at m=5, 1.83x-2.14x at m=8, 3.62x-4.11x
+    // at m=16).
+    *MODE.get_or_init(|| {
+        CmatKquantRawMode::from_env(
+            "LILY_GLM53_CMAT_Q6K_RAW",
+            true,
+            CmatKquantRawMode::M5,
+        )
+    })
+}
+
+fn cmat_kquant_raw_mode(ty: GgmlType) -> CmatKquantRawMode {
+    match ty {
+        GgmlType::Q4K => cmat_q4_k_raw_mode(),
+        GgmlType::Q5K => cmat_q5_k_raw_mode(),
+        GgmlType::Q6K => cmat_q6_k_raw_mode(),
+        _ => CmatKquantRawMode::Off,
+    }
+}
+
+fn cmat_kquant_raw_min_m(ty: GgmlType, mode: GemvMode) -> Option<usize> {
+    if !cfg!(target_os = "linux") || mode != GemvMode::Standard {
+        return None;
+    }
+    cmat_kquant_raw_mode(ty).min_m()
+}
+
+fn cmat_kquant_raw_layout(ty: GgmlType) -> Option<(usize, usize)> {
+    match ty {
+        GgmlType::Q4K => Some((144, 4)),
+        GgmlType::Q5K => Some((176, 4)),
+        GgmlType::Q6K => Some((210, 2)),
+        _ => None,
+    }
+}
+
+fn cmat_kquant_raw_variant(ty: GgmlType, _rows: usize, cols: usize) -> CmatKernel {
+    // Strictly per-weight selection so grouped and standalone dispatches run
+    // the exact same kernel and pairwise Split-K reduction order. Measured on
+    // M5 Max (2026-12-20): `sk8` beats `sk4` across all tested `cols >= 512`
+    // shapes for Q4_K, Q5_K, and Q6_K (up to 1.6x on smaller-N matrices), while
+    // `cols == 256` only has 1 superblock (4 Q4/Q5 pairs) so `sk4` avoids 4
+    // idle subgroups.
+    let sk4 = cols < 512;
+    let name = match (ty, sk4) {
+        (GgmlType::Q4K, true) => "glm53_cmat_q4_k_raw_n16_sk4",
+        (GgmlType::Q4K, false) => "glm53_cmat_q4_k_raw_n16_sk8",
+        (GgmlType::Q5K, true) => "glm53_cmat_q5_k_raw_n16_sk4",
+        (GgmlType::Q5K, false) => "glm53_cmat_q5_k_raw_n16_sk8",
+        (GgmlType::Q6K, true) => "glm53_cmat_q6_k_raw_n16_sk4",
+        (GgmlType::Q6K, false) => "glm53_cmat_q6_k_raw_n16_sk8",
+        _ => unreachable!("unsupported raw cmat k-quant type {ty:?}"),
+    };
+    CmatKernel { name, rows_per_wg: 16, tg: if sk4 { 128 } else { 256 } }
+}
+
+const CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS: usize = 512;
+
+fn cmat_kquant_raw_weight_ok(
+    w: &QWeight,
+    ty: GgmlType,
+    k: usize,
+    min_rows: usize,
+) -> bool {
+    let Some((block_bytes, align)) = cmat_kquant_raw_layout(ty) else {
+        return false;
+    };
+    w.ty == ty
+        && w.rows >= min_rows
+        && w.cols == k
+        && k >= 256
+        && k.is_multiple_of(256)
+        && (k / 256).checked_mul(block_bytes) == Some(w.row_bytes)
+        && w.t.binding().1.is_multiple_of(align)
+        && cmat_quant_fits_u16(w)
+        && u32::try_from(w.rows).is_ok()
+}
+
+fn cmat_kquant_raw_max_rows_ok(
+    ctx: &MetalContext,
+    w: &QWeight,
+    mode: GemvMode,
+) -> bool {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || cmat_kquant_raw_min_m(w.ty, mode).is_none()
+    {
+        return false;
+    }
+    cmat_kquant_raw_weight_ok(w, w.ty, w.cols, CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS)
+        && u32::try_from(w.cols).is_ok()
+        && u32::try_from(w.row_bytes).is_ok()
+        && ctx.max_workgroup_invocations()
+            >= cmat_kquant_raw_variant(w.ty, w.rows, w.cols).tg
+}
+
+/// Whether `gemma4::model::proj_q8` should bypass `q8x` so the entire `Q5_K`
+/// projection set runs through `glm53_cmat_q5_k_raw_n16_*` from F32 inputs.
+/// Bypasses when `LILY_GLM53_CMAT_Q5K_RAW` is `m8` (default), `m5`, `m3`, or
+/// `all`; `0`/`off` and `m9` keep `q8x` for `m <= 8`.
+pub fn cmat_q5_k_raw_takes(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> bool {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || sets.is_empty()
+        || !x.binding().1.is_multiple_of(4)
+    {
+        return false;
+    }
+    let mode = cmat_q5_k_raw_mode();
+    if !matches!(
+        mode,
+        CmatKquantRawMode::M8
+            | CmatKquantRawMode::M5
+            | CmatKquantRawMode::M3
+            | CmatKquantRawMode::All
+    ) {
+        return false;
+    }
+    let Some(min_m) = mode.min_m() else {
+        return false;
+    };
+    if !(min_m..=GEMV_MAX_ROWS_VERIFY).contains(&m) {
+        return false;
+    }
+    let cols = sets[0].0.cols;
+    if u32::try_from(cols).is_err()
+        || u32::try_from(sets[0].0.row_bytes).is_err()
+        || m.checked_mul(cols / 4).and_then(|v| i32::try_from(v).ok()).is_none()
+    {
+        return false;
+    }
+    sets.iter().all(|(w, _)| {
+        cmat_kquant_raw_weight_ok(
+            w,
+            GgmlType::Q5K,
+            cols,
+            CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS,
+        ) && ctx.max_workgroup_invocations()
+            >= cmat_kquant_raw_variant(GgmlType::Q5K, w.rows, w.cols).tg
+    })
+}
+
 fn cmat_q8_0_f32_variant(rows: usize, cols: usize) -> CmatKernel {
     // Select strictly by each weight's own `(rows, cols)` (never by `m` or by
     // aggregate multi-set width) so standalone and grouped dispatches always
@@ -594,9 +823,13 @@ impl GemvMode {
     /// `cols % 32 == 0`) to `glm53_cmat_q8_0_f32_*` across `m = 1..=16`
     /// (`WideVerify` joins under `LILY_GLM53_CMAT_Q8_F32=verify`, otherwise
     /// stays on `LILY_Q8_OZAKI` / exact-F32 `r1`; `=m9` restricts F32 cmat to
-    /// `Standard` `m = 9..=16`).
+    /// `Standard` `m = 9..=16`). `Standard` also promotes eligible `Q4_K`,
+    /// `Q5_K`, and `Q6_K` (`rows >= 512`, `cols % 256 == 0`) to single-MMA
+    /// raw-integer BF16 `glm53_cmat_q{4,5,6}_k_raw_n16_*` up to `m = 16`.
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
-        if cmat_q8_0_f32_max_rows_ok(ctx, w, self) {
+        if cmat_q8_0_f32_max_rows_ok(ctx, w, self)
+            || cmat_kquant_raw_max_rows_ok(ctx, w, self)
+        {
             return GEMV_MAX_ROWS_VERIFY;
         }
         if self == Self::R2 {
@@ -1232,6 +1465,257 @@ fn cmat_q8_0_f32_partition<'a>(
     Some(CmatQ8F32Split { eligible, rest })
 }
 
+struct CmatKquantRawSplit<'a> {
+    ty: GgmlType,
+    eligible: Vec<GemvSet<'a>>,
+    rest: Vec<GemvSet<'a>>,
+}
+
+/// Single-MMA raw-integer BF16 cooperative-matrix `Q4_K` GEMV/small-batch GEMM
+/// (`sk4` for `rows >= 1024 && cols < 4096`, else `sk8`) for `m` in `1..=16`.
+pub fn gemv_cmat_q4_k_raw_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_q4_k_raw_sets_with_layout(ctx, pass, sets, x, m, l)
+}
+
+/// [`gemv_cmat_q4_k_raw_sets`] with an explicit activation/output layout.
+pub fn gemv_cmat_q4_k_raw_sets_with_layout(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    gemv_cmat_kquant_raw_sets_with_layout(ctx, pass, GgmlType::Q4K, sets, x, m, l)
+}
+
+/// Single-MMA raw-integer BF16 cooperative-matrix `Q5_K` GEMV/small-batch GEMM
+/// (`sk4` for `rows >= 1024 && cols < 4096`, else `sk8`) for `m` in `1..=16`.
+pub fn gemv_cmat_q5_k_raw_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_q5_k_raw_sets_with_layout(ctx, pass, sets, x, m, l)
+}
+
+/// [`gemv_cmat_q5_k_raw_sets`] with an explicit activation/output layout.
+pub fn gemv_cmat_q5_k_raw_sets_with_layout(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    gemv_cmat_kquant_raw_sets_with_layout(ctx, pass, GgmlType::Q5K, sets, x, m, l)
+}
+
+/// Single-MMA raw-integer BF16 cooperative-matrix `Q6_K` GEMV/small-batch GEMM
+/// (`sk4` for `rows >= 1024 && cols < 4096`, else `sk8`) for `m` in `1..=16`.
+pub fn gemv_cmat_q6_k_raw_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_q6_k_raw_sets_with_layout(ctx, pass, sets, x, m, l)
+}
+
+/// [`gemv_cmat_q6_k_raw_sets`] with an explicit activation/output layout.
+pub fn gemv_cmat_q6_k_raw_sets_with_layout(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    gemv_cmat_kquant_raw_sets_with_layout(ctx, pass, GgmlType::Q6K, sets, x, m, l)
+}
+
+fn gemv_cmat_kquant_raw_sets_with_layout(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ty: GgmlType,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    let Some((block_bytes, _align)) = cmat_kquant_raw_layout(ty) else {
+        anyhow::bail!("cmat_kquant_raw unsupported type {ty:?}");
+    };
+    ensure!(ctx.matrix_units(), "cmat_kquant_raw requires matrix units");
+    ensure!((1..=4).contains(&sets.len()), "cmat_kquant_raw of {} sets", sets.len());
+    ensure!((1..=GEMV_MAX_ROWS_VERIFY).contains(&m), "cmat_kquant_raw of {m} rows");
+    check_f32(&[x])?;
+    let w0 = sets[0].0;
+    ensure!(
+        u32::try_from(w0.cols).is_ok()
+            && u32::try_from(w0.row_bytes).is_ok()
+            && u32::try_from(l.x_row_stride).is_ok()
+            && u32::try_from(l.y_row_stride).is_ok(),
+        "cmat_kquant_raw layout exceeds u32 kernel parameter range"
+    );
+    ensure!(
+        w0.ty == ty
+            && w0.cols >= 256
+            && w0.cols.is_multiple_of(256)
+            && (w0.cols / 256).checked_mul(block_bytes) == Some(w0.row_bytes),
+        "cmat_kquant_raw incompatible weight layout: ty={:?}, cols={}, row_bytes={}",
+        w0.ty,
+        w0.cols,
+        w0.row_bytes
+    );
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    ensure!(
+        l.x_group >= max_rows
+            && l.x_row_stride >= w0.cols
+            && l.x_row_stride.is_multiple_of(4)
+            && m.checked_mul(l.x_row_stride / 4)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some(),
+        "cmat_kquant_raw unsupported activation layout"
+    );
+    ensure!(
+        x.binding().1.is_multiple_of(4),
+        "cmat_kquant_raw x must be 4-byte aligned"
+    );
+    let min_x = (m - 1)
+        .checked_mul(l.x_row_stride)
+        .and_then(|v| v.checked_add(w0.cols))
+        .ok_or_else(|| anyhow::anyhow!("cmat_kquant_raw input size overflow"))?;
+    ensure!(x.numel() >= min_x, "cmat_kquant_raw input of {} values", x.numel());
+    for &(w, y) in sets {
+        ensure!(
+            cmat_kquant_raw_weight_ok(w, ty, w0.cols, 1) && w.row_bytes == w0.row_bytes,
+            "cmat_kquant_raw incompatible or mismatched set weight"
+        );
+        let var = cmat_kquant_raw_variant(ty, w.rows, w.cols);
+        ensure!(
+            ctx.max_workgroup_invocations() >= var.tg,
+            "cmat_kquant_raw requires max_workgroup_invocations >= {}",
+            var.tg
+        );
+        check_f32(&[y])?;
+        let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
+        ensure!(
+            l.y_row_stride == 0 || l.y_row_stride >= w.rows,
+            "cmat_kquant_raw y_row_stride {} < rows {}",
+            l.y_row_stride,
+            w.rows
+        );
+        let min_y = (m - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(w.rows))
+            .ok_or_else(|| anyhow::anyhow!("cmat_kquant_raw output size overflow"))?;
+        ensure!(y.numel() >= min_y, "cmat_kquant_raw output of {}", y.numel());
+    }
+    let first = cmat_kquant_raw_variant(ty, w0.rows, w0.cols);
+    if sets
+        .iter()
+        .all(|(w, _)| cmat_kquant_raw_variant(ty, w.rows, w.cols).name == first.name)
+    {
+        return gemv_cmat_quant_group(ctx, pass, first, sets, x, m, l);
+    }
+    // Partition by per-weight variant so mixed-row-count calls match standalone
+    // dispatches bit-for-bit.
+    let mut dispatched = [false; 4];
+    for i in 0..sets.len() {
+        if dispatched[i] {
+            continue;
+        }
+        let var = cmat_kquant_raw_variant(ty, sets[i].0.rows, sets[i].0.cols);
+        let mut batch: Vec<GemvSet<'_>> = Vec::with_capacity(sets.len());
+        for j in i..sets.len() {
+            if !dispatched[j]
+                && cmat_kquant_raw_variant(ty, sets[j].0.rows, sets[j].0.cols).name
+                    == var.name
+            {
+                dispatched[j] = true;
+                batch.push(sets[j]);
+            }
+        }
+        gemv_cmat_quant_group(ctx, pass, var, &batch, x, m, l)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmat_kquant_raw_partition<'a>(
+    ctx: &MetalContext,
+    w0: &QWeight,
+    sets: &[GemvSet<'a>],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+    max_rows: usize,
+    mode: GemvMode,
+) -> Option<CmatKquantRawSplit<'a>> {
+    let min_m = cmat_kquant_raw_min_m(w0.ty, mode)?;
+    let (block_bytes, _align) = cmat_kquant_raw_layout(w0.ty)?;
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || !(min_m..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        || w0.cols < 256
+        || !w0.cols.is_multiple_of(256)
+        || (w0.cols / 256).checked_mul(block_bytes) != Some(w0.row_bytes)
+        || l.x_group < max_rows
+        || l.x_row_stride < w0.cols
+        || !l.x_row_stride.is_multiple_of(4)
+        || m.checked_mul(l.x_row_stride / 4)
+            .and_then(|v| i32::try_from(v).ok())
+            .is_none()
+        || !x.binding().1.is_multiple_of(4)
+        || !(l.y_row_stride == 0 || sets.iter().all(|(w, _)| l.y_row_stride >= w.rows))
+    {
+        return None;
+    }
+    let mut eligible = Vec::with_capacity(sets.len());
+    let mut rest = Vec::new();
+    for &(w, y) in sets {
+        if cmat_kquant_raw_weight_ok(
+            w,
+            w0.ty,
+            w0.cols,
+            CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS,
+        ) && w.row_bytes == w0.row_bytes
+            && ctx.max_workgroup_invocations()
+                >= cmat_kquant_raw_variant(w0.ty, w.rows, w.cols).tg
+        {
+            eligible.push((w, y));
+        } else {
+            rest.push((w, y));
+        }
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    Some(CmatKquantRawSplit { ty: w0.ty, eligible, rest })
+}
+
 type GemvSet<'a> = (&'a QWeight, &'a Tensor);
 
 struct CmatQuantSplit<'a> {
@@ -1745,6 +2229,20 @@ fn gemv_dispatch(
         && max_rows.saturating_mul(w0.row_bytes / 2) < (1usize << 31)
     {
         return gemv_cmat_q8_0_ozaki_sets(ctx, pass, sets, x, m);
+    }
+    // Single-MMA raw-integer BF16 cooperative-matrix K-quant GEMV (`Q4_K`,
+    // `Q5_K`, `Q6_K`) runs before legacy `cmat_quant_partition` so `Q4_K` at
+    // `m = 9..=16` upgrades to the exact-weight raw-int kernel too (measured on
+    // M5 Max 2026-12-20: 1.08x-1.71x faster than legacy `cmat_q4_k_n16_sk4`
+    // using `raw_sk8`, and avoids BF16 weight dequant rounding).
+    if let Some(CmatKquantRawSplit { ty, eligible, rest }) =
+        cmat_kquant_raw_partition(ctx, w0, sets, x, m, l, max_rows, mode)
+    {
+        gemv_cmat_kquant_raw_sets_with_layout(ctx, pass, ty, &eligible, x, m, l)?;
+        if !rest.is_empty() {
+            dispatch_remaining_sets(ctx, pass, &rest, x, m, l, mode)?;
+        }
+        return Ok(());
     }
     // On Linux matrix-unit GPUs, route wide batches (`m = 9..=16`) of eligible
     // Q4_K (>= 512 rows) and non-WideVerify Q8_0 (>= 1024 rows) projections

@@ -5315,9 +5315,11 @@ fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
                     );
                 }
             }
-            // Verify `gemv()` routes m = 9..=16 through BF16 cmat when the
-            // F32-accurate Q8_0 cmat path is disabled.
-            if !(ty == GgmlType::Q8_0 && cmat_q8_0_f32_enabled()) {
+            // Verify `gemv()` routes m = 9..=16 through legacy BF16 cmat when
+            // neither F32 Q8_0 nor raw-integer Q4_K cmat supersedes it.
+            let superseded = (ty == GgmlType::Q8_0 && cmat_q8_0_f32_enabled())
+                || cmat_kquant_raw_min_m(ty, GemvMode::Standard).is_some();
+            if !superseded {
                 for m in [9usize, 12, 16] {
                     let tx = tensor(&ctx, &x_all[..m * cols]);
                     let y = out(m * w.rows);
@@ -5355,7 +5357,8 @@ fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
             let ys_sep: Vec<Tensor> = tier_ws.iter().map(|w| out(m * w.rows)).collect();
             let sets: Vec<(&QWeight, &Tensor)> = tier_ws.iter().zip(&ys_grp).collect();
             let use_auto_cmat = m > GEMV_MAX_ROWS_WIDE
-                && !(ty == GgmlType::Q8_0 && cmat_q8_0_f32_enabled());
+                && !(ty == GgmlType::Q8_0 && cmat_q8_0_f32_enabled())
+                && cmat_kquant_raw_min_m(ty, GemvMode::Standard).is_none();
             run(&ctx, |p| {
                 if use_auto_cmat {
                     gemv_sets(&ctx, p, &sets, &tx, m).unwrap();
@@ -5468,7 +5471,9 @@ fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
 
         // Strided X (cols + 4) and non-zero y_row_stride across `n16_sk4`
         // (both aligned F32x4 store and unaligned scalar store) at `m = 9, 12, 16`.
-        if !(ty == GgmlType::Q8_0 && cmat_q8_0_f32_enabled()) {
+        if !(ty == GgmlType::Q8_0 && cmat_q8_0_f32_enabled())
+            && cmat_kquant_raw_min_m(ty, GemvMode::Standard).is_none()
+        {
             for ((w, cpu), pad) in
                 [(&qws[0], &cpus[0]), (&qws[1], &cpus[1]), (&qws[2], &cpus[2])]
                     .into_iter()
@@ -6755,6 +6760,835 @@ fn gemv_cmat_q8_0_f32_timing() {
                 bw(mode_us[3]),
                 mode_us[4],
                 bw(mode_us[4]),
+            );
+        }
+    }
+}
+
+/// Single-MMA raw-integer BF16 cooperative-matrix K-quant GEMV
+/// (`glm53_cmat_{q4_k,q5_k,q6_k}_raw_n16_{sk4,sk8}`): covers CPU parity,
+/// strict `raw_bytes` invariance across `m = 1..=16`, mixed `sk4 + sk8` 4-set
+/// grouped-vs-standalone bit-exactness, strided X/Y (aligned `vec4` and scalar
+/// stores), `Standard` dispatch routing (`m < min_m` scalar match), and upfront
+/// validation rejection with no partial writes.
+#[test]
+fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    const UNWRITTEN: f32 = 1234.5;
+    const TAIL: usize = 32;
+    let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
+    let mut rng = StdRng::seed_from_u64(0xB16F_0456);
+
+    // Variant selection must depend strictly on each weight's own `(ty, cols)`.
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q4K, 1024, 256).name,
+        "glm53_cmat_q4_k_raw_n16_sk4"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q4K, 1024, 2048).name,
+        "glm53_cmat_q4_k_raw_n16_sk8"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q5K, 1024, 256).name,
+        "glm53_cmat_q5_k_raw_n16_sk4"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q5K, 2816, 2816).name,
+        "glm53_cmat_q5_k_raw_n16_sk8"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q6K, 512, 256).name,
+        "glm53_cmat_q6_k_raw_n16_sk4"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q6K, 15360, 5120).name,
+        "glm53_cmat_q6_k_raw_n16_sk8"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q6K, 32768, 2816).name,
+        "glm53_cmat_q6_k_raw_n16_sk8"
+    );
+
+    let ms = [1usize, 2, 4, 5, 8, 9, 12, 16];
+    let call_raw = |p: &ComputePass<'_>,
+                    ty: GgmlType,
+                    sets: &[(&QWeight, &Tensor)],
+                    tx: &Tensor,
+                    m: usize| match ty {
+        GgmlType::Q4K => gemv_cmat_q4_k_raw_sets(&ctx, p, sets, tx, m).unwrap(),
+        GgmlType::Q5K => gemv_cmat_q5_k_raw_sets(&ctx, p, sets, tx, m).unwrap(),
+        GgmlType::Q6K => gemv_cmat_q6_k_raw_sets(&ctx, p, sets, tx, m).unwrap(),
+        _ => unreachable!(),
+    };
+    let call_raw_layout = |p: &ComputePass<'_>,
+                           ty: GgmlType,
+                           sets: &[(&QWeight, &Tensor)],
+                           tx: &Tensor,
+                           m: usize,
+                           l: GemvLayout| match ty {
+        GgmlType::Q4K => {
+            gemv_cmat_q4_k_raw_sets_with_layout(&ctx, p, sets, tx, m, l).unwrap()
+        }
+        GgmlType::Q5K => {
+            gemv_cmat_q5_k_raw_sets_with_layout(&ctx, p, sets, tx, m, l).unwrap()
+        }
+        GgmlType::Q6K => {
+            gemv_cmat_q6_k_raw_sets_with_layout(&ctx, p, sets, tx, m, l).unwrap()
+        }
+        _ => unreachable!(),
+    };
+
+    // Reference matching the kernel's exact arithmetic:
+    // - Q6_K: `W * bf16(x)`
+    // - Q4_K / Q5_K: `sum(a * q * bf16(x)) - sum(b * x)` = `W * bf16(x) + W_min * (x - bf16(x))`
+    //   where `W_min` decodes each block with its code bytes zeroed (`-b` per element).
+    let make_min_mat = |ty: GgmlType, raw: &[u8], rows: usize, cols: usize| -> Option<r::Mat> {
+        let block_bytes = match ty {
+            GgmlType::Q4K => 144usize,
+            GgmlType::Q5K => 176usize,
+            _ => return None,
+        };
+        let mut zeroed = raw.to_vec();
+        for blk in zeroed.chunks_exact_mut(block_bytes) {
+            blk[16..].fill(0);
+        }
+        Some(mat(ty, &zeroed, rows, cols))
+    };
+    let kernel_ref_mv = |cpu: &r::Mat, cpu_min: Option<&r::Mat>, x: &[f32]| -> Vec<f32> {
+        let x_bf16: Vec<f32> =
+            x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+        let mut out = cpu.mv(&x_bf16);
+        if let Some(cmin) = cpu_min {
+            let x_delta: Vec<f32> =
+                x.iter().zip(&x_bf16).map(|(&a, &b)| a - b).collect();
+            let corr = cmin.mv(&x_delta);
+            for (o, c) in out.iter_mut().zip(&corr) {
+                *o += *c;
+            }
+        }
+        out
+    };
+
+    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        let ks: &[usize] = if ty == GgmlType::Q5K {
+            &[256, 512, 2048, 2816]
+        } else {
+            &[256, 512, 2048]
+        };
+        let row_list = [512usize, 513, 1024, 1025];
+
+        for &cols in ks {
+            let mut ws = Vec::with_capacity(row_list.len());
+            let mut cpus = Vec::with_capacity(row_list.len());
+            let mut cpu_mins = Vec::with_capacity(row_list.len());
+            for &rows in &row_list {
+                let raw = random_blocks(&mut rng, ty, rows * cols);
+                cpus.push(mat(ty, &raw, rows, cols));
+                cpu_mins.push(make_min_mat(ty, &raw, rows, cols));
+                ws.push(QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap());
+            }
+            let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.5, 1.5);
+
+            // 1. Standalone 1-set exact kernel-arithmetic CPU parity + strict raw_bytes invariance.
+            let mut ref_bytes: Vec<Vec<Vec<u8>>> =
+                vec![Vec::with_capacity(GEMV_MAX_ROWS_VERIFY); ws.len()];
+            for (s, (w, (cpu, cpu_min))) in
+                ws.iter().zip(cpus.iter().zip(&cpu_mins)).enumerate()
+            {
+                for r in 0..GEMV_MAX_ROWS_VERIFY {
+                    let tx = tensor(&ctx, &x_all[r * cols..(r + 1) * cols]);
+                    let y = out(w.rows);
+                    run(&ctx, |p| call_raw(p, ty, &[(w, &y)], &tx, 1));
+                    let got = y.to_f32().unwrap();
+                    let mut want = kernel_ref_mv(
+                        cpu,
+                        cpu_min.as_ref(),
+                        &x_all[r * cols..(r + 1) * cols],
+                    );
+                    want.resize(w.rows + TAIL, UNWRITTEN);
+                    assert!(
+                        got.iter().all(|v| v.is_finite()),
+                        "{ty:?} K={cols} N={} r={r} produced non-finite output",
+                        w.rows
+                    );
+                    assert_close(&got, &want, 2e-3, 1e-3);
+                    ref_bytes[s].push(y.raw_bytes()[..w.rows * 4].to_vec());
+                }
+                for &m in &ms[1..] {
+                    let tx = tensor(&ctx, &x_all[..m * cols]);
+                    let y = out(m * w.rows);
+                    run(&ctx, |p| call_raw(p, ty, &[(w, &y)], &tx, m));
+                    let raw = y.raw_bytes();
+                    for (r, expected_row) in ref_bytes[s].iter().enumerate().take(m) {
+                        let off = r * w.rows * 4;
+                        assert_eq!(
+                            &raw[off..off + w.rows * 4],
+                            expected_row.as_slice(),
+                            "{ty:?} K={cols} N={} m={m} r={r} raw_bytes != m=1",
+                            w.rows
+                        );
+                    }
+                }
+            }
+
+            // 2. 4-set (sk8 + sk8 + sk4 + sk4) grouped == standalone bit-exact.
+            let m = 12usize;
+            let tx = tensor(&ctx, &x_all[..m * cols]);
+            let ys_grp: Vec<Tensor> = ws.iter().map(|w| out(m * w.rows)).collect();
+            let ys_sep: Vec<Tensor> = ws.iter().map(|w| out(m * w.rows)).collect();
+            let pairs: Vec<(&QWeight, &Tensor)> = ws.iter().zip(&ys_grp).collect();
+            run(&ctx, |p| {
+                call_raw(p, ty, &pairs, &tx, m);
+                for (w, y) in ws.iter().zip(&ys_sep) {
+                    call_raw(p, ty, &[(w, y)], &tx, m);
+                }
+            });
+            for (s, (w, (yg, ys))) in
+                ws.iter().zip(ys_grp.iter().zip(&ys_sep)).enumerate()
+            {
+                let gb = yg.raw_bytes();
+                let sb = ys.raw_bytes();
+                assert_eq!(
+                    gb, sb,
+                    "{ty:?} K={cols} mixed 4-set {s} grouped != standalone"
+                );
+                for (r, expected_row) in ref_bytes[s].iter().enumerate().take(m) {
+                    let off = r * w.rows * 4;
+                    assert_eq!(
+                        &gb[off..off + w.rows * 4],
+                        expected_row.as_slice(),
+                        "{ty:?} K={cols} mixed 4-set {s} r={r} != m=1"
+                    );
+                }
+            }
+
+            // 3. Strided X (cols + 4) and Y (aligned vec4 pad=4 and scalar pad=7).
+            for (idx, pad) in [(0usize, 4usize), (2, 4), (3, 7)] {
+                let (w, cpu, cpu_min) = (&ws[idx], &cpus[idx], cpu_mins[idx].as_ref());
+                let x_stride = cols + 4;
+                let y_stride = w.rows + pad;
+                let l = GemvLayout {
+                    x_group: w.rows,
+                    x_row_stride: x_stride,
+                    y_row_stride: y_stride,
+                };
+                let x_str = f32s(&mut rng, 15 * x_stride + cols, -1.0, 1.0);
+                let mut m1_str: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_VERIFY);
+                for r in 0..GEMV_MAX_ROWS_VERIFY {
+                    let tx = tensor(&ctx, &x_str[r * x_stride..r * x_stride + cols]);
+                    let y = out(w.rows);
+                    let l1 = GemvLayout {
+                        x_group: w.rows,
+                        x_row_stride: cols,
+                        y_row_stride: 0,
+                    };
+                    run(&ctx, |p| call_raw_layout(p, ty, &[(w, &y)], &tx, 1, l1));
+                    let got = y.to_f32().unwrap();
+                    let mut want =
+                        kernel_ref_mv(cpu, cpu_min, &x_str[r * x_stride..r * x_stride + cols]);
+                    want.resize(w.rows + TAIL, UNWRITTEN);
+                    assert_close(&got, &want, 2e-3, 1e-3);
+                    m1_str.push(y.raw_bytes()[..w.rows * 4].to_vec());
+                }
+                for m in [5usize, 12, 16] {
+                    let tx = tensor(&ctx, &x_str[..(m - 1) * x_stride + cols]);
+                    let y = out((m - 1) * y_stride + w.rows);
+                    run(&ctx, |p| call_raw_layout(p, ty, &[(w, &y)], &tx, m, l));
+                    let raw = y.raw_bytes();
+                    for (r, expected_row) in m1_str.iter().enumerate().take(m) {
+                        let off = r * y_stride * 4;
+                        assert_eq!(
+                            &raw[off..off + w.rows * 4],
+                            expected_row.as_slice(),
+                            "{ty:?} K={cols} N={} pad={pad} m={m} r={r} strided != m=1",
+                            w.rows
+                        );
+                    }
+                }
+            }
+
+            // 4. Standard dispatch routing + m < min_m scalar match.
+            if cols == 2048 {
+                let w = &ws[2]; // N = 1024 (sk4)
+                let Some(min_m) = cmat_kquant_raw_min_m(ty, GemvMode::Standard) else {
+                    continue;
+                };
+                assert_eq!(
+                    GemvMode::Standard.max_rows_for(&ctx, w),
+                    GEMV_MAX_ROWS_VERIFY
+                );
+                for m in [min_m, 9, 12, 16] {
+                    let tx = tensor(&ctx, &x_all[..m * cols]);
+                    let y = out(m * w.rows);
+                    run(&ctx, |p| gemv(&ctx, p, w, &tx, &y, m).unwrap());
+                    let raw = y.raw_bytes();
+                    for (r, expected_row) in ref_bytes[2].iter().enumerate().take(m) {
+                        let off = r * w.rows * 4;
+                        assert_eq!(
+                            &raw[off..off + w.rows * 4],
+                            expected_row.as_slice(),
+                            "{ty:?} Standard gemv m={m} r={r} != cmat_raw"
+                        );
+                    }
+                }
+                if min_m > 1 {
+                    let m_lo = min_m - 1;
+                    let tx = tensor(&ctx, &x_all[..m_lo * cols]);
+                    let y_gemv = out(m_lo * w.rows);
+                    let y_scalar = out(m_lo * w.rows);
+                    let (sname, rpt, tg) = match ty {
+                        GgmlType::Q4K if g16_wide_enabled() => {
+                            let names = [
+                                "g16_gemv_q4_k_r4_m1",
+                                "g16_gemv_q4_k_r4_m2",
+                                "g16_gemv_q4_k_r4_m3",
+                                "g16_gemv_q4_k_r4_m4",
+                                "g16_gemv_q4_k_r4_m5",
+                                "g16_gemv_q4_k_r4_m6",
+                                "g16_gemv_q4_k_r4_m7",
+                                "g16_gemv_q4_k_r4_m8",
+                            ];
+                            (names[m_lo.min(8) - 1], 16usize, 32usize)
+                        }
+                        _ => (gemv_name(ty, m_lo.min(8)).unwrap(), 8usize, 256usize),
+                    };
+                    let l_def = GemvLayout {
+                        x_group: w.rows,
+                        x_row_stride: cols,
+                        y_row_stride: 0,
+                    };
+                    run(&ctx, |p| {
+                        gemv(&ctx, p, w, &tx, &y_gemv, m_lo).unwrap();
+                        if m_lo <= 8 {
+                            let pipe =
+                                ctx.pipeline(sname, SOURCE, MslVersion::V3_1).unwrap();
+                            let mut bindings = [tx.binding(); 9];
+                            bindings[1] = w.t.binding();
+                            bindings[5] = y_scalar.binding();
+                            p.dispatch_at(
+                                &pipe,
+                                &bindings,
+                                &[
+                                    &u32_bytes(cols),
+                                    &u32_bytes(m_lo),
+                                    &u32_bytes(w.row_bytes),
+                                    &u32_bytes(w.rows),
+                                    &u32_bytes(0),
+                                    &u32_bytes(0),
+                                    &u32_bytes(0),
+                                    &u32_bytes(l_def.x_group),
+                                    &u32_bytes(l_def.x_row_stride),
+                                    &u32_bytes(0),
+                                ],
+                                Grid::Threadgroups {
+                                    groups: (w.rows.div_ceil(rpt), 1, 1),
+                                    threadgroup: (tg, 1, 1),
+                                },
+                            )
+                            .unwrap();
+                        }
+                    });
+                    if m_lo <= 8 {
+                        assert_eq!(
+                            y_gemv.raw_bytes(),
+                            y_scalar.raw_bytes(),
+                            "{ty:?} Standard gemv m={m_lo} (< min_m={min_m}) != scalar"
+                        );
+                    }
+                }
+                if ty == GgmlType::Q5K {
+                    let tx = tensor(&ctx, &x_all[..min_m * cols]);
+                    let y_dummy = out(w.rows);
+                    let expected = matches!(
+                        cmat_q5_k_raw_mode(),
+                        CmatKquantRawMode::M8
+                            | CmatKquantRawMode::M5
+                            | CmatKquantRawMode::M3
+                            | CmatKquantRawMode::All
+                    );
+                    assert_eq!(
+                        cmat_q5_k_raw_takes(&ctx, &[(w, &y_dummy)], &tx, min_m),
+                        expected
+                    );
+                    if min_m > 1 {
+                        assert!(!cmat_q5_k_raw_takes(
+                            &ctx,
+                            &[(w, &y_dummy)],
+                            &tx,
+                            min_m - 1
+                        ));
+                    }
+                }
+                // Mixed group: eligible (N >= 512) + ineligible (N = 256 < 512)
+                // through `gemv_sets` at m = 12 exercises `dispatch_remaining_sets`
+                // chunk-to-8 fallback for Q4_K, Q5_K, and Q6_K.
+                let raw_small = random_blocks(&mut rng, ty, 256 * cols);
+                let cpu_small = mat(ty, &raw_small, 256, cols);
+                let w_small =
+                    QWeight::from_bytes(&ctx, &raw_small, ty, cols, 256).unwrap();
+                let m_mix = 12usize;
+                let tx_mix = tensor(&ctx, &x_all[..m_mix * cols]);
+                let y_elig = out(m_mix * w.rows);
+                let y_inelig = out(m_mix * w_small.rows);
+                run(&ctx, |p| {
+                    gemv_sets(
+                        &ctx,
+                        p,
+                        &[(w, &y_elig), (&w_small, &y_inelig)],
+                        &tx_mix,
+                        m_mix,
+                    )
+                    .unwrap();
+                });
+                let raw_elig = y_elig.raw_bytes();
+                for (r, expected_row) in ref_bytes[2].iter().enumerate().take(m_mix) {
+                    let off = r * w.rows * 4;
+                    assert_eq!(
+                        &raw_elig[off..off + w.rows * 4],
+                        expected_row.as_slice(),
+                        "{ty:?} mixed-group eligible r={r} != cmat_raw"
+                    );
+                }
+                let got_small = y_inelig.to_f32().unwrap();
+                let mut want_small: Vec<f32> = (0..m_mix)
+                    .flat_map(|r| cpu_small.mv(&x_all[r * cols..(r + 1) * cols]))
+                    .collect();
+                want_small.resize(m_mix * w_small.rows + TAIL, UNWRITTEN);
+                assert_close(&got_small, &want_small, 1e-3, 1e-3);
+            }
+        }
+    }
+
+    // 5. Upfront validation rejection must leave output buffers untouched.
+    let cols = 256usize;
+    let raw_q4 = random_blocks(&mut rng, GgmlType::Q4K, 512 * cols);
+    let raw_q5 = random_blocks(&mut rng, GgmlType::Q5K, 512 * cols);
+    let raw_q6 = random_blocks(&mut rng, GgmlType::Q6K, 512 * cols);
+    let w_q4 = QWeight::from_bytes(&ctx, &raw_q4, GgmlType::Q4K, cols, 512).unwrap();
+    let w_q5 = QWeight::from_bytes(&ctx, &raw_q5, GgmlType::Q5K, cols, 512).unwrap();
+    let w_q6 = QWeight::from_bytes(&ctx, &raw_q6, GgmlType::Q6K, cols, 512).unwrap();
+    let x_f32 = tensor(&ctx, &f32s(&mut rng, 4 * cols, -1.0, 1.0));
+    let y0 = out(4 * 512);
+    let y1 = out(4 * 512);
+    let before0 = y0.raw_bytes().to_vec();
+    let before1 = y1.raw_bytes().to_vec();
+    let mut err_seen = false;
+    let pass = ctx.begin().unwrap();
+    if gemv_cmat_q4_k_raw_sets(&ctx, &pass, &[(&w_q4, &y0), (&w_q5, &y1)], &x_f32, 4)
+        .is_err()
+    {
+        err_seen = true;
+    }
+    pass.commit_wait().unwrap();
+    assert!(err_seen, "expected type mismatch rejection in gemv_cmat_q4_k_raw_sets");
+    assert_eq!(y0.raw_bytes(), before0.as_slice());
+    assert_eq!(y1.raw_bytes(), before1.as_slice());
+
+    // Bad y_row_stride (< rows) must fail without writing.
+    let pass = ctx.begin().unwrap();
+    let bad_l = GemvLayout { x_group: 512, x_row_stride: cols, y_row_stride: 256 };
+    assert!(
+        gemv_cmat_q6_k_raw_sets_with_layout(
+            &ctx,
+            &pass,
+            &[(&w_q6, &y0)],
+            &x_f32,
+            4,
+            bad_l
+        )
+        .is_err()
+    );
+    pass.commit_wait().unwrap();
+    assert_eq!(y0.raw_bytes(), before0.as_slice());
+}
+
+/// Interleaved ABBA bandwidth probe for single-MMA raw-integer BF16 cmat
+/// K-quant kernels (`Q4_K`, `Q5_K`, `Q6_K`) against their scalar, legacy BF16
+/// cmat (`Q4_K`), and `q8x` (`Q5_K`) baselines.
+#[test]
+#[ignore = "timing only"]
+fn gemv_cmat_kquant_raw_timing() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xB16F_7141);
+    let repeat = 32usize;
+    let rounds = 4usize;
+    let ms = [1usize, 4, 5, 8, 16];
+
+    let dispatch_scalar = |pass: &ComputePass<'_>,
+                           ty: GgmlType,
+                           w: &QWeight,
+                           x: &Tensor,
+                           y: &Tensor,
+                           m: usize| {
+        let cols = w.cols;
+        let rows = w.rows;
+        let chunk_m = m.min(8);
+        let chunks = m.div_ceil(8);
+        let (name, rpt, tg) = match ty {
+            GgmlType::Q4K => {
+                let names = [
+                    "g16_gemv_q4_k_r4_m1",
+                    "g16_gemv_q4_k_r4_m2",
+                    "g16_gemv_q4_k_r4_m3",
+                    "g16_gemv_q4_k_r4_m4",
+                    "g16_gemv_q4_k_r4_m5",
+                    "g16_gemv_q4_k_r4_m6",
+                    "g16_gemv_q4_k_r4_m7",
+                    "g16_gemv_q4_k_r4_m8",
+                ];
+                (names[chunk_m - 1], 16usize, 32usize)
+            }
+            _ => (gemv_name(ty, chunk_m).unwrap(), 8usize, 256usize),
+        };
+        let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+        for c in 0..chunks {
+            let xv = x.view(c * chunk_m * cols, &[chunk_m * cols]).unwrap();
+            let yv = y.view(c * chunk_m * rows, &[chunk_m * rows]).unwrap();
+            let mut bindings = [xv.binding(); 9];
+            bindings[1] = w.t.binding();
+            bindings[5] = yv.binding();
+            pass.dispatch_at(
+                &p,
+                &bindings,
+                &[
+                    &u32_bytes(cols),
+                    &u32_bytes(chunk_m),
+                    &u32_bytes(w.row_bytes),
+                    &u32_bytes(rows),
+                    &u32_bytes(0),
+                    &u32_bytes(0),
+                    &u32_bytes(0),
+                    &u32_bytes(rows),
+                    &u32_bytes(cols),
+                    &u32_bytes(0),
+                ],
+                Grid::Threadgroups {
+                    groups: (rows.div_ceil(rpt), 1, 1),
+                    threadgroup: (tg, 1, 1),
+                },
+            )
+            .unwrap();
+        }
+    };
+
+    // --- Q4_K: scalar vs bf16_sk4 vs raw_sk4 vs raw_sk8 ---
+    let q4_shapes: &[(usize, usize)] = &[
+        (5120, 5120),
+        (15360, 5120),
+        (5120, 17408),
+        (1024, 5120),
+        (512, 4096),
+        (2048, 2048),
+    ];
+    for &(rows, cols) in q4_shapes {
+        let base_rows = 64usize;
+        let raw = random_blocks(&mut rng, GgmlType::Q4K, base_rows * cols)
+            .repeat(rows / base_rows);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, cols, rows).unwrap();
+        let x = tensor(&ctx, &f32s(&mut rng, 16 * cols, -1.0, 1.0));
+        let y = zeros(&ctx, 16 * rows);
+        let l = GemvLayout { x_group: rows, x_row_stride: cols, y_row_stride: 0 };
+        let bytes = (rows * w.row_bytes) as f64;
+        for &m in &ms {
+            let mut best = [f64::MAX; 4];
+            for round in 0..rounds {
+                let order: [usize; 4] =
+                    if round & 1 == 0 { [0, 1, 2, 3] } else { [3, 2, 1, 0] };
+                for mode_idx in order {
+                    let pass = ctx.begin().unwrap();
+                    for _ in 0..repeat {
+                        match mode_idx {
+                            0 => dispatch_scalar(&pass, GgmlType::Q4K, &w, &x, &y, m),
+                            1 => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q4_k_n16_sk4",
+                                    rows_per_wg: 16,
+                                    tg: 128,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                            2 => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q4_k_raw_n16_sk4",
+                                    rows_per_wg: 16,
+                                    tg: 128,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                            _ => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q4_k_raw_n16_sk8",
+                                    rows_per_wg: 16,
+                                    tg: 256,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                        }
+                        pass.level_barrier(&[&y]).unwrap();
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best[mode_idx] = best[mode_idx].min(t.elapsed().as_secs_f64());
+                }
+            }
+            let us: [f64; 4] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+            let bw = |u: f64| bytes / (u * 1e3);
+            eprintln!(
+                "Q4K {rows:>5}x{cols:<5} m={m:>2} | scalar={:6.1}us ({:5.0}GB/s) | bf16_sk4={:6.1}us ({:5.0}) | raw_sk4={:6.1}us ({:5.0}) | raw_sk8={:6.1}us ({:5.0})",
+                us[0],
+                bw(us[0]),
+                us[1],
+                bw(us[1]),
+                us[2],
+                bw(us[2]),
+                us[3],
+                bw(us[3]),
+            );
+        }
+    }
+
+    // --- Q5_K: scalar vs q8x_pre vs q8x+q vs raw_sk4 vs raw_sk8 ---
+    let q5_shapes: &[(usize, usize)] = &[
+        (2816, 2816),
+        (4096, 2816),
+        (8448, 2816),
+        (11264, 2816),
+        (2816, 4096),
+        (1024, 2816),
+    ];
+    for &(rows, cols) in q5_shapes {
+        let base_rows = 64usize;
+        let raw = random_blocks(&mut rng, GgmlType::Q5K, base_rows * cols)
+            .repeat(rows / base_rows);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q5K, cols, rows).unwrap();
+        let x = tensor(&ctx, &f32s(&mut rng, 16 * cols, -1.0, 1.0));
+        let y = zeros(&ctx, 16 * rows);
+        let xq8 =
+            Tensor::from_bytes(&ctx, &vec![0u8; 16 * cols], &[16 * cols], DType::I8)
+                .unwrap();
+        let xds = zeros(&ctx, 16 * cols / 16);
+        let l = GemvLayout { x_group: rows, x_row_stride: cols, y_row_stride: 0 };
+        let bytes = (rows * w.row_bytes) as f64;
+        for &m in &ms {
+            let chunk_m = m.min(8);
+            let chunks = m.div_ceil(8);
+            let ds_stride = cols / 16;
+            let mut best = [f64::MAX; 5];
+            for round in 0..rounds {
+                let order: [usize; 5] =
+                    if round & 1 == 0 { [0, 1, 2, 3, 4] } else { [4, 3, 2, 1, 0] };
+                for mode_idx in order {
+                    let pass = ctx.begin().unwrap();
+                    for _ in 0..repeat {
+                        match mode_idx {
+                            0 => dispatch_scalar(&pass, GgmlType::Q5K, &w, &x, &y, m),
+                            1 => {
+                                for c in 0..chunks {
+                                    let qv = xq8
+                                        .view(c * chunk_m * cols, &[chunk_m * cols])
+                                        .unwrap();
+                                    let dv = xds
+                                        .view(
+                                            c * chunk_m * ds_stride,
+                                            &[chunk_m * ds_stride],
+                                        )
+                                        .unwrap();
+                                    let yv = y
+                                        .view(c * chunk_m * rows, &[chunk_m * rows])
+                                        .unwrap();
+                                    crate::kernels::gemma4::gemv_q5_k_q8x(
+                                        &ctx,
+                                        &pass,
+                                        &[(&w, &yv)],
+                                        &qv,
+                                        &dv,
+                                        chunk_m,
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            2 => {
+                                crate::kernels::gemma4::quant_q8x(
+                                    &ctx, &pass, &x, &xq8, &xds, m, cols,
+                                )
+                                .unwrap();
+                                pass.memory_barrier().unwrap();
+                                for c in 0..chunks {
+                                    let qv = xq8
+                                        .view(c * chunk_m * cols, &[chunk_m * cols])
+                                        .unwrap();
+                                    let dv = xds
+                                        .view(
+                                            c * chunk_m * ds_stride,
+                                            &[chunk_m * ds_stride],
+                                        )
+                                        .unwrap();
+                                    let yv = y
+                                        .view(c * chunk_m * rows, &[chunk_m * rows])
+                                        .unwrap();
+                                    crate::kernels::gemma4::gemv_q5_k_q8x(
+                                        &ctx,
+                                        &pass,
+                                        &[(&w, &yv)],
+                                        &qv,
+                                        &dv,
+                                        chunk_m,
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            3 => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q5_k_raw_n16_sk4",
+                                    rows_per_wg: 16,
+                                    tg: 128,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                            _ => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q5_k_raw_n16_sk8",
+                                    rows_per_wg: 16,
+                                    tg: 256,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                        }
+                        pass.level_barrier(&[&y]).unwrap();
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best[mode_idx] = best[mode_idx].min(t.elapsed().as_secs_f64());
+                }
+            }
+            let us: [f64; 5] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+            let bw = |u: f64| bytes / (u * 1e3);
+            eprintln!(
+                "Q5K {rows:>5}x{cols:<5} m={m:>2} | scalar={:6.1}us ({:5.0}GB/s) | q8x_pre={:6.1}us ({:5.0}) | q8x+q={:6.1}us ({:5.0}) | raw_sk4={:6.1}us ({:5.0}) | raw_sk8={:6.1}us ({:5.0})",
+                us[0],
+                bw(us[0]),
+                us[1],
+                bw(us[1]),
+                us[2],
+                bw(us[2]),
+                us[3],
+                bw(us[3]),
+                us[4],
+                bw(us[4]),
+            );
+        }
+    }
+
+    // --- Q6_K: scalar vs raw_sk4 vs raw_sk8 ---
+    let q6_shapes: &[(usize, usize)] =
+        &[(2816, 2816), (4096, 2816), (15360, 5120), (32768, 2816)];
+    for &(rows, cols) in q6_shapes {
+        let base_rows = 64usize;
+        let raw = random_blocks(&mut rng, GgmlType::Q6K, base_rows * cols)
+            .repeat(rows / base_rows);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q6K, cols, rows).unwrap();
+        let x = tensor(&ctx, &f32s(&mut rng, 16 * cols, -1.0, 1.0));
+        let y = zeros(&ctx, 16 * rows);
+        let l = GemvLayout { x_group: rows, x_row_stride: cols, y_row_stride: 0 };
+        let bytes = (rows * w.row_bytes) as f64;
+        for &m in &ms {
+            let mut best = [f64::MAX; 3];
+            for round in 0..rounds {
+                let order: [usize; 3] =
+                    if round & 1 == 0 { [0, 1, 2] } else { [2, 1, 0] };
+                for mode_idx in order {
+                    let pass = ctx.begin().unwrap();
+                    for _ in 0..repeat {
+                        match mode_idx {
+                            0 => dispatch_scalar(&pass, GgmlType::Q6K, &w, &x, &y, m),
+                            1 => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q6_k_raw_n16_sk4",
+                                    rows_per_wg: 16,
+                                    tg: 128,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                            _ => gemv_cmat_quant_group(
+                                &ctx,
+                                &pass,
+                                CmatKernel {
+                                    name: "glm53_cmat_q6_k_raw_n16_sk8",
+                                    rows_per_wg: 16,
+                                    tg: 256,
+                                },
+                                &[(&w, &y)],
+                                &x,
+                                m,
+                                l,
+                            )
+                            .unwrap(),
+                        }
+                        pass.level_barrier(&[&y]).unwrap();
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best[mode_idx] = best[mode_idx].min(t.elapsed().as_secs_f64());
+                }
+            }
+            let us: [f64; 3] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+            let bw = |u: f64| bytes / (u * 1e3);
+            eprintln!(
+                "Q6K {rows:>5}x{cols:<5} m={m:>2} | scalar={:6.1}us ({:5.0}GB/s) | raw_sk4={:6.1}us ({:5.0}) | raw_sk8={:6.1}us ({:5.0})",
+                us[0],
+                bw(us[0]),
+                us[1],
+                bw(us[1]),
+                us[2],
+                bw(us[2]),
             );
         }
     }
