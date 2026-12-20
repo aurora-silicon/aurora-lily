@@ -44,9 +44,12 @@ struct Cli {
     /// Where to write the JSON record.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Element format of the attention K/V caches (`bf16` or `q8`).
+    /// Element format of the attention K/V caches (`bf16`, `q8`, or `nvfp4`).
     #[arg(long, default_value = "q8")]
     kv_cache: lily::kernels::attention::KvFormat,
+    /// Storage format for cached GDN recurrent-state checkpoints (`exact` or `int8`).
+    #[arg(long, default_value = "int8")]
+    cached_states: lily::kernels::state_codec::CachedStates,
 }
 
 #[derive(Serialize)]
@@ -110,7 +113,11 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
     let model = M::load(
         &ctx,
         &cli.model,
-        &LoadOptions { kv_format: cli.kv_cache, ..LoadOptions::default() },
+        &LoadOptions {
+            kv_format: cli.kv_cache,
+            cached_states: cli.cached_states,
+            ..LoadOptions::default()
+        },
     )?;
     let load_seconds = started.elapsed().as_secs_f64();
     let mut generator = Generator::from_model_dir(&cli.model)?;

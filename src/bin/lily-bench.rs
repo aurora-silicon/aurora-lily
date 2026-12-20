@@ -51,9 +51,12 @@ struct Cli {
     drafts_arg: Option<usize>,
     #[arg(skip)]
     drafts: usize,
-    /// Element format of the attention K/V caches (`bf16` or `q8`).
+    /// Element format of the attention K/V caches (`bf16`, `q8`, or `nvfp4`).
     #[arg(long, default_value = "q8")]
     kv_cache: lily::kernels::attention::KvFormat,
+    /// Storage format for cached GDN recurrent-state checkpoints (`exact` or `int8`).
+    #[arg(long, default_value = "int8")]
+    cached_states: lily::kernels::state_codec::CachedStates,
     /// Per-kernel GPU profile: runs the transport in its profile mode (one
     /// command buffer per dispatch) and prints, per pass label, GPU ms per
     /// pass by kernel. Wall-clock results under this flag are not comparable
@@ -529,6 +532,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             expert_usage_out: cli.expert_usage_out.clone(),
             kv_format: cli.kv_cache,
             repack_q8: cli.repack_q8,
+            cached_states: cli.cached_states,
             ..LoadOptions::default()
         },
     )?;

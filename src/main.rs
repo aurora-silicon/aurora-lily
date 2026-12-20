@@ -89,16 +89,21 @@ struct Cli {
     cache_bytes: Option<String>,
 
     /// Element format of the attention K/V caches: `q8` (the default: int8
-    /// with one f16 scale per 32 values, llama.cpp's q8_0, about 40 % less
-    /// memory per token of context than bf16 at the same speed and a small
-    /// loss of precision) or `bf16` (what the model computes; not with the
-    /// expert cache, which runs q8 only). Each format keeps its own disk tier directory,
-    /// each with the full `--disk-cache-bytes`. The `LILY_KV_CACHE`
-    /// environment variable (for tests and measurement) overrides this flag;
-    /// the log's memory line states the format in effect. Mistral 5 Nano
-    /// uses a fixed f32 cache and Muse Glimmer 1.5 uses fixed f16.
+    /// with one f16 scale per 32 values, llama.cpp's q8_0), `nvfp4` (block-16
+    /// packed E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller
+    /// than q8, matching Qwen4's native QAT KV format), or `bf16` (what the
+    /// model computes; not with the expert cache). Each format keeps its own
+    /// disk tier directory, each with the full `--disk-cache-bytes`. The
+    /// `LILY_KV_CACHE` environment variable overrides this flag.
     #[arg(long)]
     kv_cache: Option<lily::kernels::attention::KvFormat>,
+
+    /// Storage format for cached GDN recurrent-state checkpoints: `int8`
+    /// (the default: block-32 INT8 codes + BF16 scales, ~3.76x smaller than
+    /// FP32) or `exact` (uncompressed FP32). The `LILY_CACHED_STATES`
+    /// environment variable overrides this flag.
+    #[arg(long)]
+    cached_states: Option<lily::kernels::state_codec::CachedStates>,
 
     /// Most sessions kept in the cache.
     #[arg(long, default_value_t = 16)]
@@ -591,6 +596,7 @@ fn run() -> Result<()> {
         queue: cli.queue,
         max_batch: cli.max_batch,
         kv_format: cli.kv_cache,
+        cached_states: cli.cached_states,
         sampling: SamplingOverrides {
             temperature: cli.temperature,
             top_k: cli.top_k,
@@ -649,6 +655,21 @@ mod tests {
         assert_eq!((cli.kv_cache, cli.max_batch), (Some(KvFormat::Bf16), Some(1)));
         assert!(
             Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "q4"]).is_err()
+        );
+        let nvfp4 = Cli::try_parse_from([
+            "lily",
+            "--model",
+            "m",
+            "--kv-cache",
+            "nvfp4",
+            "--cached-states",
+            "exact",
+        ])
+        .unwrap();
+        assert_eq!(nvfp4.kv_cache, Some(KvFormat::Nvfp4));
+        assert_eq!(
+            nvfp4.cached_states,
+            Some(lily::kernels::state_codec::CachedStates::Exact)
         );
     }
 

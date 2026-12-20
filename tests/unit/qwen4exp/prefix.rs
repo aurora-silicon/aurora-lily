@@ -16,7 +16,7 @@ const HEADS: usize = 2;
 /// depend on it, and the round trip stays light.
 const HEAD_DIM: usize = 32;
 const BF16: usize = 2;
-const FORMATS: [KvFormat; 2] = [KvFormat::Bf16, KvFormat::Q8];
+const FORMATS: [KvFormat; 3] = [KvFormat::Bf16, KvFormat::Q8, KvFormat::Nvfp4];
 
 /// A region's row width in bytes.
 fn row_bytes(format: KvFormat, store: AttnStore) -> usize {
@@ -24,8 +24,13 @@ fn row_bytes(format: KvFormat, store: AttnStore) -> usize {
         AttnStore::K | AttnStore::V => match format {
             KvFormat::Bf16 => HEAD_DIM * BF16,
             KvFormat::Q8 => HEAD_DIM,
+            KvFormat::Nvfp4 => HEAD_DIM / 2,
         },
-        AttnStore::KScales | AttnStore::VScales => HEAD_DIM / 32 * 2,
+        AttnStore::KScales | AttnStore::VScales => match format {
+            KvFormat::Bf16 => 0,
+            KvFormat::Q8 => HEAD_DIM / 32 * 2,
+            KvFormat::Nvfp4 => HEAD_DIM / 16,
+        },
         AttnStore::IdxKeys | AttnStore::BlkKeys => INDEXER_D * BF16,
     }
 }
@@ -41,7 +46,7 @@ fn plan(
     attn_prefix_plan(
         HEADS,
         capacity,
-        format == KvFormat::Q8,
+        format != KvFormat::Bf16,
         block_key_rows(capacity, RATIO),
         RATIO,
         tokens,
@@ -134,16 +139,24 @@ fn restore_reads_each_region_where_the_writer_put_it(format: KvFormat) {
 #[test]
 fn a_prefix_the_state_cannot_hold_is_an_error_not_a_shorter_read() {
     for format in FORMATS {
-        let q8 = format == KvFormat::Q8;
+        let has_scales = format != KvFormat::Bf16;
         assert!(
             plan(format, 8192, 8193, 9000).is_err(),
             "more tokens than the capacity"
         );
         assert!(plan(format, 8192, 10, 9).is_err(), "a prefix longer than the layout");
         // Fewer block-key rows than the prefix starts blocks.
-        assert!(attn_prefix_plan(HEADS, 8192, q8, 1024, RATIO, 5000, 5000).is_err());
-        assert!(attn_prefix_plan(HEADS, 8192, q8, 1250, RATIO, 5000, 32_768).is_ok());
-        assert!(attn_prefix_plan(HEADS, 8192, q8, 1249, RATIO, 4997, 32_768).is_err());
+        assert!(
+            attn_prefix_plan(HEADS, 8192, has_scales, 1024, RATIO, 5000, 5000).is_err()
+        );
+        assert!(
+            attn_prefix_plan(HEADS, 8192, has_scales, 1250, RATIO, 5000, 32_768)
+                .is_ok()
+        );
+        assert!(
+            attn_prefix_plan(HEADS, 8192, has_scales, 1249, RATIO, 4997, 32_768)
+                .is_err()
+        );
     }
 }
 
@@ -163,6 +176,10 @@ fn a_q8_layout_adds_the_scale_regions_after_the_values() {
     assert_eq!(stores(KvFormat::Bf16), [K, K, V, V, IdxKeys, BlkKeys]);
     assert_eq!(
         stores(KvFormat::Q8),
+        [K, K, V, V, KScales, KScales, VScales, VScales, IdxKeys, BlkKeys]
+    );
+    assert_eq!(
+        stores(KvFormat::Nvfp4),
         [K, K, V, V, KScales, KScales, VScales, VScales, IdxKeys, BlkKeys]
     );
 }
@@ -235,6 +252,7 @@ fn synthetic_state(
         ahead: Default::default(),
         draft_vocab: Default::default(),
         kv_format: format,
+        cached_states: crate::kernels::state_codec::CachedStates::Exact,
         kv_heads: HEADS,
         head_dim: HEAD_DIM,
         ratio: RATIO,
