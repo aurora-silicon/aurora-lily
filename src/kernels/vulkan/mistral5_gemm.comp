@@ -132,3 +132,146 @@ void main() {
     }
 }
 #endif
+
+#ifdef KERNEL_nano_mx_fast
+// Shared-memory E2M1 -> BF16 pair lookup table (2 KB total). For exponents
+// 2 <= e <= 252, each byte expands to sh_base[b] + (e - 1) * sh_nz[b] with no
+// carry between the low and high 16-bit halves:
+//   - mag == 0: base = sign,             nz = 0x0000
+//   - mag == 1: base = sign,             nz = 0x0080
+//   - mag >= 2: base = sign | (mag<<6),  nz = 0x0080
+// At e = 252 the maximum half magnitude is 251 * 0x0080 + 0x01C0 = 0x7F40
+// (< 0x8000), so neither the sign bit nor bit 16 can overflow. Exponents 0, 1
+// and >= 253 fall back to exact unpack8_ref().
+shared uint sh_base[256];
+shared uint sh_nz[256];
+
+uint mx_lut_base(uint b) {
+    uint lo = b & 15u, hi = b >> 4u;
+    uint mlo = lo & 7u, mhi = hi & 7u;
+    uint slo = (lo & 8u) << 12u, shi = (hi & 8u) << 12u;
+    uint blo = slo | (mlo >= 2u ? (mlo << 6u) : 0u);
+    uint bhi = shi | (mhi >= 2u ? (mhi << 6u) : 0u);
+    return blo | (bhi << 16u);
+}
+uint mx_lut_nz(uint b) {
+    uint nlo = (b & 7u) != 0u ? 0x0080u : 0u;
+    uint nhi = ((b >> 4u) & 7u) != 0u ? 0x00800000u : 0u;
+    return nlo | nhi;
+}
+uvec4 unpack8_ref(uint w, uint e) {
+    uvec4 v = uvec4(w) >> uvec4(0, 8, 16, 24);
+    v = (v & 15) | ((v & 240) << 12);
+    uvec4 mag = v & 0x70007u;
+    uvec4 nonzero = ((mag + 0x70007u) & 0x80008u) >> 3;
+    uvec4 normal = ((mag & 0x60006u) + 0x60006u) & 0x80008u;
+    mag &= (normal >> 3) * 7;
+    uvec4 bits = (e - 1) * 128 * nonzero + (mag << 6);
+    if (e == 1) bits = (mag << 6) + ((nonzero - (normal >> 3)) << 6);
+    return (e == 0 ? uvec4(0) : bits) | ((v & 0x80008u) << 12);
+}
+uvec4 unpack8_lut_fast(uint w, uint e) {
+    uint d = e - 1u;
+    uint i0 = w & 255u, i1 = (w >> 8u) & 255u, i2 = (w >> 16u) & 255u, i3 = w >> 24u;
+    // Issue all 8 shared loads before the first multiply-add so they stay
+    // in flight together (matmul.glsl: up to 9 loads before first use).
+    uint b0 = sh_base[i0], n0 = sh_nz[i0];
+    uint b1 = sh_base[i1], n1 = sh_nz[i1];
+    uint b2 = sh_base[i2], n2 = sh_nz[i2];
+    uint b3 = sh_base[i3], n3 = sh_nz[i3];
+    return uvec4(b0 + d * n0, b1 + d * n1, b2 + d * n2, b3 + d * n3);
+}
+#define MXF_LOAD_COL(j, w0, w1, w2, w3, e0, e1, e2, e3) { \
+    uint mx_p = offset + 16u * (j) * stride; \
+    uint mx_s = mx_p >> 2u; \
+    w0 = U32(arg(0)).v[mx_p]; \
+    w1 = U32(arg(0)).v[mx_p + stride]; \
+    w2 = U32(arg(0)).v[mx_p + 2u * stride]; \
+    w3 = U32(arg(0)).v[mx_p + 3u * stride]; \
+    e0 = uint(U8(arg(1)).v[mx_s]); \
+    e1 = uint(U8(arg(1)).v[mx_s + s_stride]); \
+    e2 = uint(U8(arg(1)).v[mx_s + 2u * s_stride]); \
+    e3 = uint(U8(arg(1)).v[mx_s + 3u * s_stride]); \
+}
+#define MXF_UNPACK_COL(v0, v1, v2, v3, w0, w1, w2, w3, e0, e1, e2, e3) { \
+    uint mx_emax = max(max((e0) - 2u, (e1) - 2u), max((e2) - 2u, (e3) - 2u)); \
+    if (mx_emax <= 250u) { \
+        v0 = unpack8_lut_fast(w0, e0); \
+        v1 = unpack8_lut_fast(w1, e1); \
+        v2 = unpack8_lut_fast(w2, e2); \
+        v3 = unpack8_lut_fast(w3, e3); \
+    } else { \
+        [[dont_unroll]] for (uint mx_r = 0u; mx_r < 4u; mx_r++) { \
+            uint mx_w = mx_r == 0u ? (w0) : mx_r == 1u ? (w1) : mx_r == 2u ? (w2) : (w3); \
+            uint mx_e = mx_r == 0u ? (e0) : mx_r == 1u ? (e1) : mx_r == 2u ? (e2) : (e3); \
+            uvec4 mx_v = unpack8_ref(mx_w, mx_e); \
+            if (mx_r == 0u) v0 = mx_v; \
+            else if (mx_r == 1u) v1 = mx_v; \
+            else if (mx_r == 2u) v2 = mx_v; \
+            else v3 = mx_v; \
+        } \
+    } \
+}
+#define MXF_STEP(j,t) \
+    MAT_K64_B(bm, t, v0, v1, v2, v3) \
+    c##j = coopMatMulAdd(h##t, bm, c##j); \
+    c##j = coopMatMulAdd(l##t, bm, c##j);
+#define MXF_STORE(j) { \
+    vec4 v = vec4(c##j[4*i], c##j[4*i+1], c##j[4*i+2], c##j[4*i+3]); \
+    if (k == 768u) { v = 16.0 * tanh(max(v, 0.0) / 16.0); v *= v; } \
+    F32x4(arg(4)).v[(slots[i]*n + col + 16u*j)/4u] = v; \
+}
+// Multi-subgroup variant of nano_mx: 4 subgroups (128 threads/WG) cover
+// 4 x 64 = 256 N-columns per workgroup, sharing the 2 KB E2M1 BF16 LUT and
+// pipelining column j+1's raw loads behind column j's cooperative multiplies.
+void main() {
+    uint tile = gl_WorkGroupID.y;
+    // Uniform across the whole workgroup (gl_WorkGroupID.y), so returning
+    // before shared-memory initialization and barrier() is WG-uniform.
+    if (tile >= U32(arg(2)).v[0]) return;
+    uint tid = gl_LocalInvocationIndex;
+    sh_base[tid] = mx_lut_base(tid);
+    sh_nz[tid] = mx_lut_nz(tid);
+    sh_base[tid + 128u] = mx_lut_base(tid + 128u);
+    sh_nz[tid + 128u] = mx_lut_nz(tid + 128u);
+    barrier();
+    uint k = arg_u32_ro(5), n = k == 768u ? 4096u : 768u;
+    uint expert = U32(arg(2)).v[4u + tile * 20u];
+    uint row = mat_lane_row();
+    uint col = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 64u + mat_lane_col();
+    uvec2 slots = U32x2(arg(2)).v[4u + tile * 10u + row / 2u];
+    uvec2 inrow = mix(slots, uvec2(0), equal(slots, uvec2(0xffffffffu)));
+    if (k == 768u) inrow /= 10u;
+    uint stride = k / 8u, s_stride = stride >> 2u;
+    uint low = arg_u32_ro(6) * stride;
+    uint odd = 16u * mat_a_odd();
+    U32x4 a = U32x4(arg(3));
+    uvec2 x = inrow * stride + 4u * mat_a_half();
+    MatC c0 = MatC(0.), c1 = MatC(0.), c2 = MatC(0.), c3 = MatC(0.);
+    for (uint g = 0u; g < stride; g += 8u) {
+        uint offset = (expert * n + col) * stride + row / 2u + g;
+        uint cw0, cw1, cw2, cw3, ce0, ce1, ce2, ce3;
+        uint nw0, nw1, nw2, nw3, ne0, ne1, ne2, ne3;
+        MXF_LOAD_COL(0u, cw0, cw1, cw2, cw3, ce0, ce1, ce2, ce3)
+        READ_A(h, x.x + g, x.y + g)
+        READ_A(l, x.x + g + low, x.y + g + low)
+        uvec4 v0, v1, v2, v3;
+        MatB bm;
+        MXF_UNPACK_COL(v0, v1, v2, v3, cw0, cw1, cw2, cw3, ce0, ce1, ce2, ce3)
+        MXF_LOAD_COL(1u, nw0, nw1, nw2, nw3, ne0, ne1, ne2, ne3)
+        MXF_STEP(0, 0) MXF_STEP(0, 1) MXF_STEP(0, 2) MXF_STEP(0, 3)
+        MXF_UNPACK_COL(v0, v1, v2, v3, nw0, nw1, nw2, nw3, ne0, ne1, ne2, ne3)
+        MXF_LOAD_COL(2u, cw0, cw1, cw2, cw3, ce0, ce1, ce2, ce3)
+        MXF_STEP(1, 0) MXF_STEP(1, 1) MXF_STEP(1, 2) MXF_STEP(1, 3)
+        MXF_UNPACK_COL(v0, v1, v2, v3, cw0, cw1, cw2, cw3, ce0, ce1, ce2, ce3)
+        MXF_LOAD_COL(3u, nw0, nw1, nw2, nw3, ne0, ne1, ne2, ne3)
+        MXF_STEP(2, 0) MXF_STEP(2, 1) MXF_STEP(2, 2) MXF_STEP(2, 3)
+        MXF_UNPACK_COL(v0, v1, v2, v3, nw0, nw1, nw2, nw3, ne0, ne1, ne2, ne3)
+        MXF_STEP(3, 0) MXF_STEP(3, 1) MXF_STEP(3, 2) MXF_STEP(3, 3)
+    }
+    for (uint i = 0u; i < 2u; i++) {
+        if (slots[i] == 0xffffffffu) continue;
+        MXF_STORE(0) MXF_STORE(1) MXF_STORE(2) MXF_STORE(3)
+    }
+}
+#endif

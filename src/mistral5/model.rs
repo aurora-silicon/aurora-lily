@@ -76,6 +76,22 @@ fn nano_expert_r() -> usize {
         .unwrap_or(4)
 }
 
+/// Toggle multi-subgroup shared-LUT `nano_mx_fast` (`LILY_NANO_MX_FAST`:
+/// `0` or `1`; default `0` until measured on ewb-m5).
+fn nano_mx_fast() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAST.get_or_init(|| match std::env::var("LILY_NANO_MX_FAST").ok().as_deref() {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            eprintln!(
+                "LILY_NANO_MX_FAST={other}: unknown value (expected 0 or 1), using default 0"
+            );
+            false
+        }
+    })
+}
+
 // Each pending token plus one draft needs two activation rows and one
 // checkpoint. Borrow only the unused tail of a prefill buffer. Short
 // verification never uses matrix scratch, even when it backs the scores.
@@ -1029,21 +1045,39 @@ impl Graph<'_> {
         ensure!(groups.numel() >= 4 + 20 * tiles, "Nano route scratch too small");
         self.dispatch("nano_group16", &[ids, groups], &[slots], (1, 1, 1), 256)?;
         self.split_input(latent, split, self.rows * 768)?;
-        self.dispatch(
-            "nano_mx",
-            &[&b[0], &b[1], groups, split, mid],
-            &[768, self.rows],
-            (64, tiles, 1),
-            32,
-        )?;
-        self.split_input(mid, split, slots * 4096)?;
-        self.dispatch(
-            "nano_mx",
-            &[&b[2], &b[3], groups, split, expert],
-            &[4096, slots],
-            (12, tiles, 1),
-            32,
-        )
+        if nano_mx_fast() {
+            self.dispatch(
+                "nano_mx_fast",
+                &[&b[0], &b[1], groups, split, mid],
+                &[768, self.rows],
+                (16, tiles, 1),
+                128,
+            )?;
+            self.split_input(mid, split, slots * 4096)?;
+            self.dispatch(
+                "nano_mx_fast",
+                &[&b[2], &b[3], groups, split, expert],
+                &[4096, slots],
+                (3, tiles, 1),
+                128,
+            )
+        } else {
+            self.dispatch(
+                "nano_mx",
+                &[&b[0], &b[1], groups, split, mid],
+                &[768, self.rows],
+                (64, tiles, 1),
+                32,
+            )?;
+            self.split_input(mid, split, slots * 4096)?;
+            self.dispatch(
+                "nano_mx",
+                &[&b[2], &b[3], groups, split, expert],
+                &[4096, slots],
+                (12, tiles, 1),
+                32,
+            )
+        }
     }
 
     fn linear(&self, w: &Tensor, x: &Tensor, y: &Tensor, activate: bool) -> Result<()> {

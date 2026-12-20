@@ -1550,3 +1550,267 @@ fn nano_decode_multirow_timing() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nano_mx_fast_matches_baseline_bitwise() -> Result<()> {
+    // Exhaustive CPU proof that the shared-memory E2M1 -> BF16 pair LUT formula
+    // matches baseline unpack8() bit-for-bit across all 256 bytes and all 251
+    // fast-path exponents (2..=252).
+    let unpack_byte_ref = |b: u32, e: u32| -> u32 {
+        let v = (b & 15) | ((b & 240) << 12);
+        let mut mag = v & 0x7_0007;
+        let nonzero = ((mag + 0x7_0007) & 0x8_0008) >> 3;
+        let normal = ((mag & 0x6_0006) + 0x6_0006) & 0x8_0008;
+        mag &= (normal >> 3) * 7;
+        let bits = if e == 1 {
+            (mag << 6).wrapping_add((nonzero - (normal >> 3)) << 6)
+        } else {
+            e.wrapping_sub(1)
+                .wrapping_mul(128)
+                .wrapping_mul(nonzero)
+                .wrapping_add(mag << 6)
+        };
+        (if e == 0 { 0 } else { bits }) | ((v & 0x8_0008) << 12)
+    };
+    let lut_base = |b: u32| -> u32 {
+        let (lo, hi) = (b & 15, b >> 4);
+        let (mlo, mhi) = (lo & 7, hi & 7);
+        let (slo, shi) = ((lo & 8) << 12, (hi & 8) << 12);
+        let blo = slo | if mlo >= 2 { mlo << 6 } else { 0 };
+        let bhi = shi | if mhi >= 2 { mhi << 6 } else { 0 };
+        blo | (bhi << 16)
+    };
+    let lut_nz = |b: u32| -> u32 {
+        let nlo = if (b & 7) != 0 { 0x0080 } else { 0 };
+        let nhi = if ((b >> 4) & 7) != 0 { 0x0080_0000 } else { 0 };
+        nlo | nhi
+    };
+    for b in 0u32..256 {
+        let (base, nz) = (lut_base(b), lut_nz(b));
+        for e in 2u32..=252 {
+            let got = base.wrapping_add((e - 1).wrapping_mul(nz));
+            let want = unpack_byte_ref(b, e);
+            assert_eq!(got, want, "LUT mismatch for byte {b:#04x}, e={e}");
+        }
+    }
+
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() || ctx.max_workgroup_shared_memory() < 24 * 1024 {
+        return Ok(());
+    }
+    let rows = 16usize;
+    let slots = rows * 10;
+    // Deliberately create partial tiles (experts with 1, 7, 15, 16, 17, 33
+    // slots) so slots contains 0xffffffffu padding and tiles exceeds active_tiles.
+    let ids: Vec<u32> = (0..slots)
+        .map(|i| match i {
+            0 => 0,
+            1..=7 => 1,
+            8..=22 => 2,
+            23..=38 => 3,
+            39..=55 => 4,
+            56..=88 => 5,
+            _ => 6,
+        })
+        .collect();
+    let experts = 7usize;
+    let idx =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[slots], DType::U32)?;
+    let w_per_exp = 768 * 4096 / 2;
+    let s_per_exp = w_per_exp / 16;
+    let bytes: Vec<u8> = (0..experts * w_per_exp)
+        .map(|i| ((i * 37 + i / 131 + (i >> 9)) & 255) as u8)
+        .collect();
+    let weights = Tensor::from_bytes(&ctx, &bytes, &[bytes.len()], DType::I8)?;
+    let input_up: Vec<f32> =
+        (0..rows * 768).map(|i| ((i * 17 + i / 7) % 59) as f32 / 351. - 0.08).collect();
+    let input_dn: Vec<f32> = (0..slots * 4096)
+        .map(|i| ((i * 23 + i / 11) % 61) as f32 / 401. - 0.075)
+        .collect();
+    let latent = Tensor::from_f32(&ctx, &input_up, &[input_up.len()])?;
+    let mid_in = Tensor::from_f32(&ctx, &input_dn, &[input_dn.len()])?;
+    let split = f32s(&ctx, slots * 4096)?;
+    // Launch extra tiles past active_tiles to test the WG-uniform early return.
+    let tiles = slots.min(512 + slots.saturating_sub(512) / 16);
+    let groups = Tensor::zeros(&ctx, &[4 + 20 * tiles], DType::U32)?;
+    const EDGE_EXPS: [u8; 10] = [0, 1, 2, 126, 127, 251, 252, 253, 254, 255];
+
+    for (mode, scale_fn) in [
+        ("normal", (|i: usize| 119 + (i % 14) as u8) as fn(usize) -> u8),
+        ("edge", |i: usize| EDGE_EXPS[i % EDGE_EXPS.len()]),
+    ] {
+        let scales: Vec<u8> = (0..experts * s_per_exp).map(scale_fn).collect();
+        let exps = Tensor::from_bytes(&ctx, &scales, &[scales.len()], DType::I8)?;
+        for (label, k, n, in_buf, in_rows, gx_base, gx_fast) in [
+            ("up", 768usize, 4096usize, &latent, rows, 64usize, 16usize),
+            ("down", 4096, 768, &mid_in, slots, 12, 3),
+        ] {
+            let sentinel = vec![0x7fc0_1234u32; slots * n];
+            let out_base = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sentinel),
+                &[slots * n],
+                DType::F32,
+            )?;
+            let out_fast = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sentinel),
+                &[slots * n],
+                DType::F32,
+            )?;
+            let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+            g.dispatch("nano_group16", &[&idx, &groups], &[slots], (1, 1, 1), 256)?;
+            g.split_input(in_buf, &split, in_rows * k)?;
+            g.dispatch(
+                "nano_mx",
+                &[&weights, &exps, &groups, &split, &out_base],
+                &[k, in_rows],
+                (gx_base, tiles, 1),
+                32,
+            )?;
+            g.dispatch(
+                "nano_mx_fast",
+                &[&weights, &exps, &groups, &split, &out_fast],
+                &[k, in_rows],
+                (gx_fast, tiles, 1),
+                128,
+            )?;
+            g.pass.commit_wait()?;
+            let a = out_base.to_f32()?;
+            let b = out_fast.to_f32()?;
+            let mut changed = 0usize;
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(
+                    x.to_bits(),
+                    y.to_bits(),
+                    "{mode}/{label} mismatch at {i}: base={:#010x} fast={:#010x}",
+                    x.to_bits(),
+                    y.to_bits()
+                );
+                if x.to_bits() != 0x7fc0_1234 {
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, slots * n, "{mode}/{label} left sentinel unwritten");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "timing only"]
+fn nano_mx_prefill_timing() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() || ctx.max_workgroup_shared_memory() < 24 * 1024 {
+        return Ok(());
+    }
+    let rows = 1024usize;
+    let slots = rows * 10;
+    let experts = 512usize;
+    // Construct 10240 slots across 512 experts with 640 active tiles:
+    // 128 experts x 32 slots (256 tiles) + 384 experts x 16 slots (384 tiles).
+    let mut ids = Vec::with_capacity(slots);
+    for e in 0..128u32 {
+        ids.extend(std::iter::repeat_n(e, 32));
+    }
+    for e in 128..512u32 {
+        ids.extend(std::iter::repeat_n(e, 16));
+    }
+    assert_eq!(ids.len(), slots);
+    let idx =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[slots], DType::U32)?;
+    let w_per_exp = 768 * 4096 / 2;
+    let s_per_exp = w_per_exp / 16;
+    // 768 MiB MXFP4 bank (>= 256 MiB) with varied byte values across 0..255.
+    let pat: Vec<u8> = (0..4099usize).map(|i| (i * 29 + i / 137) as u8).collect();
+    let mut w_raw = vec![0u8; experts * w_per_exp];
+    for chunk in w_raw.chunks_mut(pat.len()) {
+        chunk.copy_from_slice(&pat[..chunk.len()]);
+    }
+    let scales: Vec<u8> =
+        (0..experts * s_per_exp).map(|i| 119 + (i % 12) as u8).collect();
+    let weights = Tensor::from_bytes(&ctx, &w_raw, &[w_raw.len()], DType::I8)?;
+    let exps = Tensor::from_bytes(&ctx, &scales, &[scales.len()], DType::I8)?;
+    let tiles = slots.min(512 + slots.saturating_sub(512) / 16);
+    let groups = Tensor::zeros(&ctx, &[4 + 20 * tiles], DType::U32)?;
+    let split = f32s(&ctx, slots * 4096)?;
+    let latent = Tensor::from_f32(&ctx, &vec![0.01f32; rows * 768], &[rows * 768])?;
+    let mid = f32s(&ctx, slots * 4096)?;
+    let expert = f32s(&ctx, slots * 768)?;
+
+    // Build the group16 table and split inputs once before timing kernels.
+    {
+        let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+        g.dispatch("nano_group16", &[&idx, &groups], &[slots], (1, 1, 1), 256)?;
+        g.split_input(&latent, &split, rows * 768)?;
+        g.pass.commit_wait()?;
+    }
+    let median = |mut xs: Vec<f64>| -> f64 {
+        xs.sort_by(|a, b| a.total_cmp(b));
+        xs[xs.len() / 2]
+    };
+    let rounds = 5usize;
+    let order = [0usize, 1, 1, 0];
+    let bytes_bank = (experts * (w_per_exp + s_per_exp)) as f64;
+    let mut totals = [vec![0.0f64; rounds * 2], vec![0.0f64; rounds * 2]];
+
+    for (label, k, in_rows, dst, gx_base, gx_fast) in [
+        ("nano_mx up   768->4096", 768usize, rows, &mid, 64usize, 16usize),
+        ("nano_mx down 4096->768", 4096, slots, &expert, 12, 3),
+    ] {
+        if k == 4096 {
+            let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+            g.split_input(&mid, &split, slots * 4096)?;
+            g.pass.commit_wait()?;
+        }
+        let dispatch = |ri: usize| -> Result<ComputePass<'_>> {
+            let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+            let (name, gx, tg) = if ri == 0 {
+                ("nano_mx", gx_base, 32)
+            } else {
+                ("nano_mx_fast", gx_fast, 128)
+            };
+            g.dispatch(
+                name,
+                &[&weights, &exps, &groups, &split, dst],
+                &[k, in_rows],
+                (gx, tiles, 1),
+                tg,
+            )?;
+            Ok(g.pass)
+        };
+        for ri in 0..2 {
+            dispatch(ri)?.commit_wait()?;
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..rounds {
+            for &ri in &order {
+                let pass = dispatch(ri)?;
+                let t0 = std::time::Instant::now();
+                pass.commit_wait()?;
+                samples[ri].push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        for ri in 0..2 {
+            for (i, &t) in samples[ri].iter().enumerate() {
+                totals[ri][i] += t;
+            }
+        }
+        let [s0, s1] = samples;
+        let m0 = median(s0);
+        let m1 = median(s1);
+        eprintln!(
+            "{label} (640 tiles) | base {m0:7.1} us ({:6.1} GB/s) | fast {m1:7.1} us ({:.3}x, {:6.1} GB/s)",
+            bytes_bank / (m0 * 1e-6) / 1e9,
+            m0 / m1,
+            bytes_bank / (m1 * 1e-6) / 1e9,
+        );
+    }
+    let t0 = median(totals[0].clone());
+    let t1 = median(totals[1].clone());
+    eprintln!(
+        "nano_mx total (up+down)    | base {t0:7.1} us | fast {t1:7.1} us ({:.3}x)",
+        t0 / t1
+    );
+    Ok(())
+}
