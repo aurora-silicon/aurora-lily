@@ -933,21 +933,38 @@ fn moe_gate_up_iq2_xxs_xh_with_r(
     moe_gate_up_xh_inner(ctx, pass, gate_up, ff, xh, sel, mid, mid_h, m, used, r)
 }
 
-/// Output rows per subgroup for Linux `gemma4_moe_down_iq4_nl_xh`
-/// (`LILY_GEMMA4_MOE_DOWN_IQ4_R`: `1`, `2`, or `4`; default `1` pending
-/// hardware measurement across M5 Max, M4, and M1).
+/// Explicit override for output rows per subgroup in Linux
+/// `gemma4_moe_down_iq4_nl_xh` (`LILY_GEMMA4_MOE_DOWN_IQ4_R`: `1`, `2`, or
+/// `4`; unset selects the measured auto policy: on matrix-unit GPUs — the sole
+/// default `!ctx.g16()` target, M5 Max — `1` at `m == 1`, `2` for `m = 2..=7`
+/// (`1.08x`), and `4` for `m >= 8` (`1.09x-1.13x`, up to `554 GB/s`); `1` on
+/// non-matrix GPUs reached via `LILY_G16_KERNELS=0`).
 #[cfg(target_os = "linux")]
-fn moe_down_iq4_r() -> usize {
-    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn moe_down_iq4_r_override() -> Option<usize> {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *R.get_or_init(|| match std::env::var("LILY_GEMMA4_MOE_DOWN_IQ4_R").ok().as_deref() {
-        None | Some("") | Some("1") => 1,
-        Some("2") => 2,
-        Some("4") => 4,
+        None | Some("") => None,
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("4") => Some(4),
         Some(other) => {
             eprintln!(
                 "LILY_GEMMA4_MOE_DOWN_IQ4_R={other}: unknown value (expected 1, 2, or 4), using 1"
             );
+            Some(1)
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn moe_down_iq4_r(ctx: &MetalContext, m: usize) -> usize {
+    moe_down_iq4_r_override().unwrap_or_else(|| {
+        if !ctx.matrix_units() || m <= 1 {
             1
+        } else if m >= 8 {
+            4
+        } else {
+            2
         }
     })
 }
@@ -1034,7 +1051,7 @@ pub fn moe_down_xh(
     used: usize,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let r = moe_down_iq4_r();
+    let r = moe_down_iq4_r(ctx, m);
     #[cfg(not(target_os = "linux"))]
     let r = 1usize;
     moe_down_iq4_nl_xh_inner(

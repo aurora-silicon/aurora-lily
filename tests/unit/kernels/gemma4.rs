@@ -2833,9 +2833,10 @@ fn moe_gate_up_iq2_xxs_xh_multirow_timing() {
 }
 
 /// Bitwise parity test for `gemma4_moe_down_iq4_nl_xh_r{2,4}` vs baseline
-/// `R = 1` across `m = 1, 4, 8`, `F = 128, 704`, `H = 24, 38, 96, 3840`
-/// (including non-multiple-of-32 and non-multiple-of-16 tails with sentinel
-/// values past `m * H`), and `used = 4, 8`.
+/// `R = 1` across `m = 1, 4, 8`, `F = 128, 704`, `H = 24, 37, 38, 39, 96, 3840`
+/// (including odd, non-multiple-of-16, and non-multiple-of-32 tails covering
+/// both `R = 2` and `R = 4` clamping with sentinel values past `m * H`), and
+/// `used = 4, 8`.
 #[cfg(target_os = "linux")]
 #[test]
 fn moe_down_iq4_nl_xh_multirow_matches_r1_bitwise() {
@@ -2843,9 +2844,16 @@ fn moe_down_iq4_nl_xh_multirow_matches_r1_bitwise() {
     let mut rng = StdRng::seed_from_u64(0x64_0008_0001);
     let experts = 16usize;
     let sentinel_f32 = f32::from_bits(0x7fc0_1234);
-    for &(ff, hidden) in
-        &[(128usize, 24usize), (128, 38), (704, 24), (704, 38), (704, 96), (704, 3840)]
-    {
+    for &(ff, hidden) in &[
+        (128usize, 24usize),
+        (128, 37),
+        (128, 38),
+        (704, 24),
+        (704, 38),
+        (704, 39),
+        (704, 96),
+        (704, 3840),
+    ] {
         let raw = random_blocks(&mut rng, GgmlType::Iq4Nl, experts * hidden * ff);
         let down =
             QWeight::from_bytes(&ctx, &raw, GgmlType::Iq4Nl, ff, experts * hidden)
@@ -2990,12 +2998,13 @@ fn moe_down_iq4_nl_xh_multirow_timing() {
                 .unwrap();
             });
         }
+        let iter_repeat = repeat.max(copies * num_sels);
         let mut best = [f64::MAX; 3];
         for _ in 0..rounds {
             for &idx in &order {
                 let r = rs[idx];
                 let pass = ctx.begin().unwrap();
-                for rep in 0..repeat {
+                for rep in 0..iter_repeat {
                     let down = &layers[rep % layers.len()];
                     let ts = &sels[(rep / layers.len()) % sels.len()];
                     moe_down_iq4_nl_xh_with_r(
@@ -3008,9 +3017,9 @@ fn moe_down_iq4_nl_xh_multirow_timing() {
                 best[idx] = best[idx].min(t.elapsed().as_secs_f64());
             }
         }
-        let us: [f64; 3] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+        let us: [f64; 3] = std::array::from_fn(|i| best[i] / iter_repeat as f64 * 1e6);
         let gbs: [f64; 3] = std::array::from_fn(|i| {
-            bytes_per_dispatch / (best[i] / repeat as f64) / 1e9
+            bytes_per_dispatch / (best[i] / iter_repeat as f64) / 1e9
         });
         println!(
             "g4_down_iq4_xh m={m:2} (copies={copies}, uniq={unique_experts:3}) | r1={:7.1} us ({:5.1} GB/s) | r2={:7.1} us ({:4.2}x, {:5.1} GB/s) | r4={:7.1} us ({:4.2}x, {:5.1} GB/s)",
