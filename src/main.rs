@@ -520,6 +520,42 @@ fn flag_values(matches: &ArgMatches) -> Vec<FlagValue> {
         .collect()
 }
 
+#[derive(Parser)]
+#[command(
+    name = "lily wire",
+    version,
+    about = "Inspect and self-wire a safetensors checkpoint into a declarative lily-graph.json"
+)]
+struct WireCli {
+    /// Model checkpoint directory containing config.json and safetensors shards.
+    #[arg(long)]
+    model_dir: PathBuf,
+
+    /// OpenAI-compatible chat completions endpoint to synthesize the graph spec.
+    #[arg(long, default_value = "http://127.0.0.1:8000/v1/chat/completions")]
+    wire_url: String,
+
+    /// Optional model name sent in the chat completions request body.
+    #[arg(long)]
+    wire_model: Option<String>,
+
+    /// Optional bearer token for the synthesizer endpoint.
+    #[arg(long)]
+    wire_api_key: Option<String>,
+
+    /// Output path for the optimized graph JSON (default: <model-dir>/lily-graph.json).
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// Maximum synthesis + validation repair rounds.
+    #[arg(long, default_value_t = 5)]
+    max_rounds: usize,
+
+    /// Load the wired graph onto the GPU and run a finite-logit smoke test.
+    #[arg(long)]
+    verify_gpu: bool,
+}
+
 /// Exits 75 when another lily instance holds the lock (`lily::instance`), 1
 /// on any other error.
 fn main() -> std::process::ExitCode {
@@ -527,7 +563,52 @@ fn main() -> std::process::ExitCode {
     lily::instance::exit_code(run())
 }
 
+fn run_wire(args: Vec<std::ffi::OsString>) -> Result<()> {
+    let cli = WireCli::parse_from(args);
+    let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(cli.wire_url)
+        .with_model(cli.wire_model)
+        .with_api_key(cli.wire_api_key);
+    let opts =
+        lily::graph_ir::WireOptions { max_rounds: cli.max_rounds, out_path: cli.out };
+    let outcome =
+        lily::graph_ir::auto_wire_with_options(&cli.model_dir, &mut synth, opts)?;
+    println!(
+        "wired {} in {} round(s): {} tensors consumed, {} skipped, {} fused group(s) ({} dispatches saved/layer) -> {}",
+        outcome.optimized_spec.name,
+        outcome.rounds_used,
+        outcome.validated.consumed_tensors,
+        outcome.validated.skipped_tensors,
+        outcome.optimization.fused_groups,
+        outcome.optimization.dispatches_saved_per_layer,
+        outcome.output_path.display()
+    );
+    if cli.verify_gpu {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
+            let mut runner = lily::graph_ir::GraphRunner::load(
+                ctx,
+                &cli.model_dir,
+                &outcome.optimized_spec,
+            )?;
+            let report = runner.smoke_test(&[1, 2, 3])?;
+            println!(
+                "gpu smoke test ok: prompt_len={}, vocab={}, all_finite={}, top5={:?}",
+                report.prompt_len, report.vocab_size, report.all_finite, report.top5
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        anyhow::bail!("--verify-gpu is only supported on macOS and Linux");
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
+    let mut raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).is_some_and(|a| a == "wire") {
+        raw_args.remove(1);
+        return run_wire(raw_args);
+    }
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let options = ServeOptions {

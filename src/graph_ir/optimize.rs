@@ -1,0 +1,215 @@
+//! Optimization pass over validated [`ModelGraphSpec`] graphs.
+//!
+//! Currently fuses consecutive bias-free [`GraphOp::Linear`] projections that
+//! share the same `input`, `in_features`, and physical storage (dtype,
+//! bit-width, and group size) across every layer where the template runs — e.g.
+//! `q_proj + k_proj + v_proj` and `gate_proj + up_proj` — into a single
+//! [`GraphOp::FusedLinear`].
+
+use std::collections::BTreeMap;
+
+use crate::graph_ir::spec::{
+    GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
+};
+use crate::graph_ir::validate::WeightStorage;
+use crate::safetensors::{Checkpoint, SafetensorsDType};
+
+/// Summary of optimizations applied by [`optimize_spec_with_report`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptimizationReport {
+    /// Number of [`GraphOp::FusedLinear`] groups created across templates.
+    pub fused_groups: usize,
+    /// Total linear dispatches eliminated per layer (weighted by template schedule).
+    pub dispatches_saved_per_layer: usize,
+    /// Human-readable descriptions of each fused group.
+    pub descriptions: Vec<String>,
+}
+
+/// Returns an optimized copy of `spec` with compatible consecutive `Linear`
+/// ops fused into `FusedLinear`.
+pub fn optimize_spec(spec: &ModelGraphSpec, ckpt: &Checkpoint) -> ModelGraphSpec {
+    optimize_spec_with_report(spec, ckpt).0
+}
+
+/// Runs [`optimize_spec`] and returns an [`OptimizationReport`].
+pub fn optimize_spec_with_report(
+    spec: &ModelGraphSpec,
+    ckpt: &Checkpoint,
+) -> (ModelGraphSpec, OptimizationReport) {
+    let mut out = spec.clone();
+    let mut report = OptimizationReport::default();
+
+    // Map each template name to the layer indices that execute it.
+    let mut tpl_layers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (layer, tpl_name) in spec.layer_schedule.iter().enumerate() {
+        tpl_layers.entry(tpl_name.clone()).or_default().push(layer);
+    }
+
+    let mut new_templates = BTreeMap::new();
+    for (tpl_name, ops) in &spec.layer_templates {
+        let layers = tpl_layers.get(tpl_name).map(Vec::as_slice).unwrap_or(&[]);
+        let mut fused_ops = Vec::with_capacity(ops.len());
+        let mut i = 0usize;
+        while i < ops.len() {
+            if let Some((input, in_f, _, _, _)) = as_fusable_linear(&ops[i]) {
+                let mut end = i + 1;
+                // Cap at 4 outputs so `elementwise::split_cols_bf16` handles every
+                // fused projection in a single GPU dispatch.
+                while end < ops.len() && end - i < 4 {
+                    let Some((next_in, next_in_f, next_out, _, _)) =
+                        as_fusable_linear(&ops[end])
+                    else {
+                        break;
+                    };
+                    // Cannot fuse if input/in_features differ or if any prior op
+                    // in the run overwrote the shared input activation.
+                    if next_in != input || next_in_f != in_f || next_out == input {
+                        break;
+                    }
+                    // Verify every previous op in this run also did not overwrite `input`.
+                    if ops[i..end]
+                        .iter()
+                        .filter_map(as_fusable_linear)
+                        .any(|(_, _, o, _, _)| o == input)
+                    {
+                        break;
+                    }
+                    // Verify storage compatibility across EVERY layer executing this template.
+                    if !all_layers_storage_compatible(
+                        ckpt, layers, &ops[i], &ops[end], in_f,
+                    ) {
+                        break;
+                    }
+                    end += 1;
+                }
+
+                if end - i >= 2 {
+                    let mut outputs = Vec::with_capacity(end - i);
+                    let mut weights = Vec::with_capacity(end - i);
+                    let mut names = Vec::with_capacity(end - i);
+                    for op in &ops[i..end] {
+                        let (_, _, out_name, out_f, w) =
+                            as_fusable_linear(op).expect("checked fusable");
+                        names.push(out_name.to_string());
+                        outputs.push((out_name.to_string(), out_f));
+                        weights.push(w.to_string());
+                    }
+                    let saved = (end - i) - 1;
+                    report.fused_groups += 1;
+                    report.descriptions.push(format!(
+                        "{tpl_name}: fused [{}] on input {input:?}",
+                        names.join(", ")
+                    ));
+                    if !layers.is_empty() {
+                        // Track total dispatches saved across a full layer pass on average:
+                        // for uniform templates this equals `saved` exactly.
+                        report.dispatches_saved_per_layer += saved;
+                    }
+                    fused_ops.push(GraphOp::FusedLinear {
+                        input: input.to_string(),
+                        outputs,
+                        weights,
+                        in_features: in_f,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            fused_ops.push(ops[i].clone());
+            i += 1;
+        }
+        new_templates.insert(tpl_name.clone(), fused_ops);
+    }
+
+    out.layer_templates = new_templates;
+    (out, report)
+}
+
+fn as_fusable_linear(op: &GraphOp) -> Option<(&str, usize, &str, usize, &str)> {
+    match op {
+        GraphOp::Linear {
+            input,
+            output,
+            weight,
+            bias: None,
+            out_features,
+            in_features,
+        } => Some((
+            input.as_str(),
+            *in_features,
+            output.as_str(),
+            *out_features,
+            weight.as_str(),
+        )),
+        _ => None,
+    }
+}
+
+/// Returns true iff `a` and `b` resolve to identical `(dtype, bits, group_size)`
+/// storage in every layer in `layers`.
+fn all_layers_storage_compatible(
+    ckpt: &Checkpoint,
+    layers: &[usize],
+    a: &GraphOp,
+    b: &GraphOp,
+    in_features: usize,
+) -> bool {
+    let (Some((_, _, _, _, wa)), Some((_, _, _, _, wb))) =
+        (as_fusable_linear(a), as_fusable_linear(b))
+    else {
+        return false;
+    };
+    if layers.is_empty() {
+        return false;
+    }
+    for &layer in layers {
+        let sa = probe_storage(ckpt, &expand_layer_template(wa, layer), in_features);
+        let sb = probe_storage(ckpt, &expand_layer_template(wb, layer), in_features);
+        match (sa, sb) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn probe_storage(
+    ckpt: &Checkpoint,
+    base_or_weight: &str,
+    in_features: usize,
+) -> Option<WeightStorage> {
+    let base = strip_weight_suffix(base_or_weight);
+    let w_name = format!("{base}.weight");
+    let s_name = format!("{base}.scales");
+    let b_name = format!("{base}.biases");
+    let wm = ckpt.meta(&w_name)?;
+    if let (Some(sm), Some(_bm)) = (ckpt.meta(&s_name), ckpt.meta(&b_name)) {
+        if wm.dtype != SafetensorsDType::U32 {
+            return None;
+        }
+        let w_cols = *wm.shape.last()?;
+        let s_cols = *sm.shape.last()?;
+        if in_features == 0
+            || w_cols == 0
+            || s_cols == 0
+            || !in_features.is_multiple_of(s_cols)
+        {
+            return None;
+        }
+        let bits = if in_features.is_multiple_of(w_cols)
+            && matches!(32 * w_cols / in_features, 4 | 8)
+        {
+            32 * w_cols / in_features
+        } else if 32 * w_cols == 6 * in_features && in_features.is_multiple_of(16) {
+            6
+        } else {
+            return None;
+        };
+        let group_size = in_features / s_cols;
+        Some(WeightStorage::Affine { bits, group_size })
+    } else if wm.dtype == SafetensorsDType::BF16 {
+        Some(WeightStorage::Bf16)
+    } else {
+        None
+    }
+}
