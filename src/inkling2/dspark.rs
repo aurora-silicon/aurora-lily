@@ -1061,8 +1061,8 @@ impl Inkling2Dspark {
         if Self::use_cmat_q4_0(ctx, &[w], rows) {
             return k::gemv_cmat_q4_0_sets(ctx, pass, &[(w, y)], x, rows);
         }
-        if rows <= k::gemv_max_rows(w.ty) {
-            k::gemv(ctx, pass, w, x, y, rows)
+        if rows <= k::GemvMode::Standard.max_rows_for(ctx, w) {
+            k::GemvMode::Standard.sets_chunked(ctx, pass, &[(w, y)], x, rows)
         } else {
             k::gemm(ctx, pass, w, x, y, rows)
         }
@@ -1146,8 +1146,17 @@ impl Inkling2Dspark {
         if Self::use_cmat_q4_0(ctx, &[w0, w1], rows) {
             return k::gemv_cmat_q4_0_sets(ctx, pass, &[(w0, y0), (w1, y1)], x, rows);
         }
-        if w0.ty == w1.ty && rows <= k::gemv_max_rows(w0.ty) {
-            k::gemv_sets(ctx, pass, &[(w0, y0), (w1, y1)], x, rows)
+        if w0.ty == w1.ty
+            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w0)
+            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w1)
+        {
+            k::GemvMode::Standard.sets_chunked(
+                ctx,
+                pass,
+                &[(w0, y0), (w1, y1)],
+                x,
+                rows,
+            )
         } else {
             Self::dispatch_linear(ctx, pass, w0, x, y0, rows)?;
             Self::dispatch_linear(ctx, pass, w1, x, y1, rows)
@@ -1186,8 +1195,19 @@ impl Inkling2Dspark {
         if Self::use_cmat_q4_0(ctx, &[w0, w1, w2], rows) {
             return k::gemv_cmat_q4_0_sets(ctx, pass, &[(w0, y0), (w1, y1), (w2, y2)], x, rows);
         }
-        if w0.ty == w1.ty && w0.ty == w2.ty && rows <= k::gemv_max_rows(w0.ty) {
-            k::gemv_sets(ctx, pass, &[(w0, y0), (w1, y1), (w2, y2)], x, rows)
+        if w0.ty == w1.ty
+            && w0.ty == w2.ty
+            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w0)
+            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w1)
+            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w2)
+        {
+            k::GemvMode::Standard.sets_chunked(
+                ctx,
+                pass,
+                &[(w0, y0), (w1, y1), (w2, y2)],
+                x,
+                rows,
+            )
         } else {
             Self::dispatch_linear(ctx, pass, w0, x, y0, rows)?;
             Self::dispatch_linear(ctx, pass, w1, x, y1, rows)?;

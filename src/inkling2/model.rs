@@ -493,8 +493,8 @@ fn linear(
     {
         return k::gemv_cmat_bf16_sets(ctx, pass, &[(w, y)], x, rows);
     }
-    if rows <= k::gemv_max_rows(w.ty) {
-        k::gemv(ctx, pass, w, x, y, rows)
+    if rows <= k::GemvMode::Standard.max_rows_for(ctx, w) {
+        k::GemvMode::Standard.sets_chunked(ctx, pass, &[(w, y)], x, rows)
     } else if rows > 12 && w.cols.is_multiple_of(64) {
         if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
             k::gemm_bf16_m8(ctx, pass, w, x, y, rows)
@@ -594,6 +594,23 @@ fn linear_multi(
                 } else {
                     k::gemv_sets(ctx, pass, batch, x, rows)?;
                 }
+            }
+            Ok(())
+        } else if rows <= k::GEMV_MAX_ROWS_VERIFY {
+            let mut eligible: Vec<(&QWeight, &Tensor)> = Vec::new();
+            let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
+            for &(gw, gy) in group {
+                if rows <= k::GemvMode::Standard.max_rows_for(ctx, gw) {
+                    eligible.push((gw, gy));
+                } else {
+                    rest.push((gw, gy));
+                }
+            }
+            for batch in eligible.chunks(4) {
+                k::GemvMode::Standard.sets_chunked(ctx, pass, batch, x, rows)?;
+            }
+            for &(gw, gy) in &rest {
+                linear(ctx, pass, gw, x, gy, rows)?;
             }
             Ok(())
         } else {
