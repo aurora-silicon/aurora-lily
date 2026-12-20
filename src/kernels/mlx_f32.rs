@@ -5,10 +5,14 @@
 //! shared exponents, `group_size = 32`) with no cooperative-matrix extensions,
 //! so the same shaders run on M1, M4, M5 Max, and RADV.
 //!
-//! These dispatchers power [`QWeight::from_mlx`](crate::kernels::glm53::QWeight::from_mlx)
-//! across Lily's five F32-graph backends (`glm53`, `gemma4`, `qwen36`,
-//! `deepseek4`, `inkling2`), allowing native MLX/oMLX checkpoints to execute
-//! directly with zero GGUF repacking.
+//! Dense projections stream up to 8 activation rows per workgroup tile with
+//! identical per-row F32 arithmetic (row-invariant across decode and prefill);
+//! this provides the F32-activation substrate for
+//! [`QWeight::from_mlx`](crate::kernels::glm53::QWeight::from_mlx) across
+//! Lily's five F32-graph backends (`glm53`, `gemma4`, `qwen36`, `deepseek4`,
+//! `inkling2`), allowing native MLX/oMLX checkpoints to run directly with zero
+//! GGUF repacking. Dedicated cooperative-matrix prefill GEMM paths can layer on
+//! top later without changing loader or caller ABIs.
 
 use anyhow::{Result, bail, ensure};
 
@@ -517,6 +521,15 @@ pub fn moe_gate_up(
         ensure_disjoint_qw(up, mid, "mlx_f32::moe_gate_up up/mid")?;
         ensure_disjoint(x, mid, "mlx_f32::moe_gate_up x/mid")?;
         ensure_disjoint(sel, mid, "mlx_f32::moe_gate_up sel/mid")?;
+        ensure!(
+            u32::try_from(h).is_ok()
+                && u32::try_from(ff).is_ok()
+                && u32::try_from(m).is_ok()
+                && u32::try_from(top_k).is_ok()
+                && u32::try_from(e_row_stride).is_ok()
+                && u32::try_from(up_row_off).is_ok(),
+            "mlx_f32::moe_gate_up: dimensions exceed u32 parameter range"
+        );
         let w_bind = weights.unwrap_or(x).binding();
         let act_kind = match act {
             MoeAct::SwiGlu => 0usize,
@@ -654,6 +667,11 @@ pub fn moe_down(
                 "mlx_f32::moe_down: add must be F32 with at least {} elements",
                 m * hidden
             );
+            let (ab, ao) = a.binding();
+            let (ob, oo) = out.binding();
+            if ab.address() + ao as u64 != ob.address() + oo as u64 {
+                ensure_disjoint(a, out, "mlx_f32::moe_down add/out")?;
+            }
             1usize
         } else {
             0usize
@@ -661,6 +679,13 @@ pub fn moe_down(
         ensure_disjoint_qw(down, out, "mlx_f32::moe_down down/out")?;
         ensure_disjoint(mid, out, "mlx_f32::moe_down mid/out")?;
         ensure_disjoint(sel, out, "mlx_f32::moe_down sel/out")?;
+        ensure!(
+            u32::try_from(f).is_ok()
+                && u32::try_from(hidden).is_ok()
+                && u32::try_from(m).is_ok()
+                && u32::try_from(top_k).is_ok(),
+            "mlx_f32::moe_down: dimensions exceed u32 parameter range"
+        );
         let w_bind = weights.unwrap_or(mid).binding();
         let add_bind = add.unwrap_or(out).binding();
 

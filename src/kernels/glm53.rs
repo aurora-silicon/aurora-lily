@@ -120,15 +120,19 @@ impl QWeight {
     /// tensor (affine `bits ∈ {2, 3, 4, 5, 6, 8}` or OCP MXFP8 `gs = 32`) so it
     /// can execute directly through Lily's F32-graph kernel dispatchers with
     /// zero GGUF repacking.
+    ///
+    /// Leaves the GGUF byte view empty (`t = codes.view(0, &[0])`, `row_bytes = 0`)
+    /// so any unguarded GGUF kernel immediately fails validation instead of
+    /// reading packed MLX codes as raw F32 words.
     pub fn from_mlx(qw: crate::weights::QuantWeights) -> Result<Self> {
         let (rows, cols) = crate::kernels::mlx_f32::quant_dims(&qw)?;
-        let row_bytes = qw.codes.shape()[1] * qw.codes.dtype().size();
+        let empty = qw.codes.view(0, &[0])?;
         Ok(Self {
-            t: qw.codes.clone(),
+            t: empty,
             ty: GgmlType::F32,
             cols,
             rows,
-            row_bytes,
+            row_bytes: 0,
             layout: QWeightLayout::RowMajor,
             mlx: Some(qw),
         })
@@ -3382,6 +3386,10 @@ pub fn gemm_bx_with(
     n: usize,
     l: GemmLayout,
 ) -> Result<()> {
+    ensure!(
+        w.mlx.is_none(),
+        "gemm_bx_with does not support native MLX QWeight; use gemm_with"
+    );
     ensure!(xb.dtype() == DType::BF16, "bfloat GEMM input is {:?}", xb.dtype());
     ensure!(w.cols.is_multiple_of(8), "bfloat GEMM rows of {} values", w.cols);
     ensure!(
@@ -3558,6 +3566,10 @@ fn gemm_any(
     threads: usize,
 ) -> Result<()> {
     check_f32(&[y])?;
+    ensure!(
+        w.mlx.is_none(),
+        "raw GEMM {name} does not accept native MLX QWeight"
+    );
     ensure!(
         w.layout == QWeightLayout::RowMajor,
         "raw GEMM {name} does not accept repacked layout {:?}",
@@ -3868,6 +3880,10 @@ fn moe_grouped_with(
     tiles: MoeTiles,
     dot_rows: usize,
 ) -> Result<()> {
+    ensure!(
+        gate.mlx.is_none() && up.mlx.is_none() && down.mlx.is_none(),
+        "grouped GGUF MoE does not accept native MLX QWeight; use moe_gate_up_f32/moe_down_f32"
+    );
     ensure!(dot_rows <= MOE_DOT_ROWS, "register path for {dot_rows} rows");
     let tile_rows = if tiles == MoeTiles::R64 { 64 } else { 128 };
     let r128 = tiles == MoeTiles::R128;

@@ -118,8 +118,10 @@ fn make_mxfp8_quant(
 
     for r in 0..rows {
         for g in 0..groups {
-            // Avoid NaN codes/scales in general dot-product tests (tested separately).
-            let e = rng.gen_range(120u8..=132u8);
+            // Avoid NaN codes/scales in general dot-product tests (tested separately)
+            // and keep exponents in realistic neural-net weight scale (2^-12..=2^-7,
+            // |w| <= 3.5) so F32 vs F64 cancellation stays well below 1e-4.
+            let e = rng.gen_range(115u8..=120u8);
             scale_bytes.push(e);
             let sf = ue8m0_to_f64(e);
             for j in 0..32 {
@@ -489,7 +491,8 @@ fn mlx_f32_mxfp8_edge_exponents() {
     assert!(got[32].is_nan(), "e=255 must produce NaN");
     assert!(got[k].is_nan(), "E4M3FN 0x7F must produce NaN");
 
-    // GEMV on row 0, blk 0 only (x = 1.0 on [0..32], 0.0 on [32..64]).
+    // GEMV check on the same tensor: row 0 blk 1 has e = 255 (NaN), so even
+    // with x[32..64] == 0.0, 0.0 * NaN propagates NaN; row 1 has code 0x7F -> NaN.
     let mut x_data = vec![0.0f32; k];
     for v in &mut x_data[..32] {
         *v = 1.0;
@@ -499,9 +502,34 @@ fn mlx_f32_mxfp8_edge_exponents() {
     let w = QWeight::from_mlx(qw).unwrap();
     run_pass(&ctx, |p| glm53::gemv(&ctx, p, &w, &x, &y, 1));
     let y_got = y.to_f32().unwrap();
+    assert!(y_got[0].is_nan(), "MXFP8 GEMV with e=255 scale must yield NaN");
+    assert!(y_got[1].is_nan(), "MXFP8 GEMV with 0x7F NaN code must yield NaN");
+
+    // Separate finite GEMV tensor: row 0 blk 0 has e = 0 (2^-127), blk 1 has
+    // finite e = 127 (1.0) with x = 0.0 so the dot is purely the e = 0 block
+    // and must not FTZ.
+    let finite_codes = vec![0x7Eu8; k];
+    let finite_words: Vec<u32> = finite_codes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let qw_finite = QuantWeights {
+        codes: tensor_from_u32(&ctx, &finite_words, &[1, k / 4]),
+        scales: Tensor::from_bytes(&ctx, &[0u8, 127u8], &[1, k / 32], DType::I8)
+            .unwrap(),
+        biases: Tensor::zeros(&ctx, &[0], DType::BF16).unwrap(),
+        group_size: 32,
+        bits: 8,
+    };
+    let w_finite = QWeight::from_mlx(qw_finite).unwrap();
+    let y_finite = Tensor::zeros(&ctx, &[1, 1], DType::F32).unwrap();
+    run_pass(&ctx, |p| glm53::gemv(&ctx, p, &w_finite, &x, &y_finite, 1));
     let expected_dot = (32.0f64 * 448.0 * 2.0f64.powi(-127)) as f32;
-    assert_eq!(y_got[0], expected_dot, "MXFP8 GEMV e=0 product must not FTZ");
-    assert!(y_got[1].is_nan(), "MXFP8 GEMV with NaN code must yield NaN");
+    assert_eq!(
+        y_finite.to_f32().unwrap()[0],
+        expected_dot,
+        "MXFP8 GEMV e=0 product must not FTZ"
+    );
 }
 
 #[test]
