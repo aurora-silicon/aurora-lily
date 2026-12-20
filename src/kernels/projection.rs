@@ -57,38 +57,42 @@ impl ProjectionRows {
             });
         }
         // For short prompt / continuation batches (`gemv_limit < len <= 16`)
-        // on Linux matrix-unit GPUs, direct-load NAX `cmat_q4_k` / `cmat_q8_0`
-        // (`n16_sk4`, up to 4 compatible weights per dispatch) runs 2-3x faster
-        // than the 256x64 shared-memory `gemm_bx` tile with identical BF16 NAX
-        // precision.
+        // on Linux matrix-unit GPUs, direct-load NAX cooperative-matrix kernels
+        // (`cmat_q{4,5,6}_k_raw`, legacy `cmat_q4_k`, `cmat_q8_0_f32` for
+        // `rows < 1024`, and BF16 `cmat_q8_0` for `rows >= 1024`; up to 4
+        // compatible weights per dispatch) run 2-4x faster than `gemm_bx` or
+        // `gemm`.
         if cfg!(target_os = "linux")
             && ctx.matrix_units()
             && self.len <= glm53::GEMV_MAX_ROWS_VERIFY
         {
-            let mut cmat_sets: Vec<(&QWeight, &Tensor)> = Vec::new();
+            let mut cmat_sets: Vec<(glm53::CmatQuantPath, (&QWeight, &Tensor))> =
+                Vec::new();
             let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
             for &(w, y) in sets {
-                if glm53::cmat_quant_takes(ctx, w, x, self.len) {
-                    cmat_sets.push((w, y));
+                if let Some(path) = glm53::cmat_quant_path(ctx, w, x, self.len) {
+                    cmat_sets.push((path, (w, y)));
                 } else {
                     rest.push((w, y));
                 }
             }
             if !cmat_sets.is_empty() {
-                compatible_groups(&cmat_sets, |group| {
-                    for chunk in group.chunks(4) {
-                        match chunk[0].0.ty {
-                            crate::gguf::GgmlType::Q4K => glm53::gemv_cmat_q4_k_sets(
-                                ctx, pass, chunk, x, self.len,
-                            )?,
-                            crate::gguf::GgmlType::Q8_0 => glm53::gemv_cmat_q8_0_sets(
-                                ctx, pass, chunk, x, self.len,
-                            )?,
-                            _ => unreachable!("cmat_quant_takes only accepts Q4K/Q8_0"),
-                        }
+                for path in glm53::CmatQuantPath::ALL {
+                    if !cmat_sets.iter().any(|(p, _)| *p == path) {
+                        continue;
                     }
-                    Ok(())
-                })?;
+                    let path_sets: Vec<(&QWeight, &Tensor)> = cmat_sets
+                        .iter()
+                        .filter(|(p, _)| *p == path)
+                        .map(|&(_, s)| s)
+                        .collect();
+                    compatible_groups(&path_sets, |group| {
+                        for chunk in group.chunks(4) {
+                            path.dispatch(ctx, pass, chunk, x, self.len)?;
+                        }
+                        Ok(())
+                    })?;
+                }
                 for &(w, y) in &rest {
                     match bf16 {
                         Some(b) if glm53::gemm_bx_takes(w) && ctx.matrix_units() => {

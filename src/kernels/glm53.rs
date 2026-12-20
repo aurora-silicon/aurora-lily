@@ -266,7 +266,8 @@ enum CmatQ8F32Mode {
     /// through `glm53_cmat_q8_0_f32_*`, keeping `m = 1..=8` and `R2` on scalar.
     M9,
     /// Default (`1`, `m5`, or unset): route `Standard` and `R2` Q8_0
-    /// (`rows >= CMAT_Q8_0_DISPATCH_MIN_ROWS`) through `glm53_cmat_q8_0_f32_*`
+    /// (`rows >= cmat_q8_0_f32_min_rows()`, default `512`, override via
+    /// `LILY_GLM53_CMAT_Q8_MIN_ROWS`) through `glm53_cmat_q8_0_f32_*`
     /// for `m = 5..=16`, keeping `m = 1..=4` on peak-bandwidth scalar decode
     /// (`528–653 GB/s` on M5 Max); leave `WideVerify` on `LILY_Q8_OZAKI` / `r1`.
     M5,
@@ -570,6 +571,32 @@ fn cmat_q8_0_f32_weight_ok(w: &QWeight, k: usize, min_rows: usize) -> bool {
         && u32::try_from(w.rows).is_ok()
 }
 
+const CMAT_Q8_0_F32_DEFAULT_MIN_ROWS: usize = 512;
+
+fn cmat_q8_0_f32_min_rows() -> usize {
+    static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_ROWS.get_or_init(|| match std::env::var("LILY_GLM53_CMAT_Q8_MIN_ROWS") {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(v) => v.max(1),
+            Err(_) => {
+                eprintln!(
+                    "warning: invalid LILY_GLM53_CMAT_Q8_MIN_ROWS={raw:?}; \
+                     using default {CMAT_Q8_0_F32_DEFAULT_MIN_ROWS}"
+                );
+                CMAT_Q8_0_F32_DEFAULT_MIN_ROWS
+            }
+        },
+        Err(std::env::VarError::NotPresent) => CMAT_Q8_0_F32_DEFAULT_MIN_ROWS,
+        Err(err) => {
+            eprintln!(
+                "warning: unreadable LILY_GLM53_CMAT_Q8_MIN_ROWS ({err}); \
+                 using default {CMAT_Q8_0_F32_DEFAULT_MIN_ROWS}"
+            );
+            CMAT_Q8_0_F32_DEFAULT_MIN_ROWS
+        }
+    })
+}
+
 fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) -> bool {
     if !cfg!(target_os = "linux")
         || !ctx.matrix_units()
@@ -579,7 +606,7 @@ fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) ->
     }
     let (min_rows, min_cols) = match mode {
         GemvMode::WideVerify => (1usize, 1024usize),
-        GemvMode::R2 | GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
+        GemvMode::R2 | GemvMode::Standard => (cmat_q8_0_f32_min_rows(), 32usize),
     };
     w.cols >= min_cols
         && cmat_q8_0_f32_weight_ok(w, w.cols, min_rows)
@@ -902,8 +929,9 @@ fn cmat_quant_fits_u16(w: &QWeight) -> bool {
 impl GemvMode {
     /// Maximum activation rows a single dispatch handles for `w` under `self`.
     /// When `LILY_GLM53_CMAT_Q8_F32` is enabled on Linux matrix-unit GPUs,
-    /// `Standard` and `R2` promote eligible Q8_0 (`rows >= 1024`,
-    /// `cols % 32 == 0`) to `glm53_cmat_q8_0_f32_*` across `m = 1..=16`
+    /// `Standard` and `R2` promote eligible Q8_0
+    /// (`rows >= LILY_GLM53_CMAT_Q8_MIN_ROWS` (default `512`), `cols % 32 == 0`)
+    /// to `glm53_cmat_q8_0_f32_*` across `m = 1..=16`
     /// (`WideVerify` joins under `LILY_GLM53_CMAT_Q8_F32=verify`, otherwise
     /// stays on `LILY_Q8_OZAKI` / exact-F32 `r1`; `=m9` restricts F32 cmat to
     /// `Standard` `m = 9..=16`). `Standard` also promotes eligible `Q4_K`,
@@ -1366,8 +1394,10 @@ pub fn gemv_cmat_q8_0_sets(
 }
 
 /// F32-accurate cooperative-matrix `Q8_0` GEMV/small-batch GEMM (`sk4` for
-/// `rows >= 1024`, `sk8` for `rows < 1024`) for `m` in `1..=16`, `K >= 32`,
-/// `K % 32 == 0`, and `1..=4` `Q8_0` weight sets sharing F32 `x`.
+/// `rows >= 1024 && cols < 4096`, `sk8` for `rows < 1024 || cols >= 4096`) for
+/// `m` in `1..=16`, `K >= 32`, `K % 32 == 0`, and `1..=4` `Q8_0` weight sets
+/// sharing F32 `x`. Auto-dispatch uses `LILY_GLM53_CMAT_Q8_MIN_ROWS` (default
+/// `512`) for `Standard` and `R2`.
 /// Uses 22-bit Ozaki FP16 activation splitting, exact signed `int8` weights in
 /// `float16_t`, exact per-block IEEE F32 scaling, split half-block loads, and
 /// a fixed pairwise Split-K reduction tree. Validates all sets up front and
@@ -1513,7 +1543,7 @@ fn cmat_q8_0_f32_partition<'a>(
     }
     let (min_rows, min_cols) = match mode {
         GemvMode::WideVerify => (1usize, 1024usize),
-        GemvMode::R2 | GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
+        GemvMode::R2 | GemvMode::Standard => (cmat_q8_0_f32_min_rows(), 32usize),
     };
     if w0.cols < min_cols
         || !w0.cols.is_multiple_of(32)
@@ -1807,44 +1837,156 @@ struct CmatQuantSplit<'a> {
     rest: Vec<GemvSet<'a>>,
 }
 
+/// Selected direct-load NAX cooperative-matrix kernel family for short prompt
+/// / continuation batches (`gemv_limit < m <= GEMV_MAX_ROWS_VERIFY`) in
+/// `ProjectionRows::project`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CmatQuantPath {
+    Q4KRaw,
+    Q5KRaw,
+    Q6KRaw,
+    Q4KLegacy,
+    Q8_0F32,
+    Q8_0Legacy,
+}
+
+impl CmatQuantPath {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Q4KRaw,
+        Self::Q5KRaw,
+        Self::Q6KRaw,
+        Self::Q4KLegacy,
+        Self::Q8_0F32,
+        Self::Q8_0Legacy,
+    ];
+
+    pub(crate) fn dispatch(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Q4KRaw => gemv_cmat_q4_k_raw_sets(ctx, pass, sets, x, m),
+            Self::Q5KRaw => gemv_cmat_q5_k_raw_sets(ctx, pass, sets, x, m),
+            Self::Q6KRaw => gemv_cmat_q6_k_raw_sets(ctx, pass, sets, x, m),
+            Self::Q4KLegacy => gemv_cmat_q4_k_sets(ctx, pass, sets, x, m),
+            Self::Q8_0F32 => gemv_cmat_q8_0_f32_sets(ctx, pass, sets, x, m),
+            Self::Q8_0Legacy => gemv_cmat_q8_0_sets(ctx, pass, sets, x, m),
+        }
+    }
+}
+
+/// Selects the direct-load NAX cooperative-matrix path for a single dense
+/// quantized projection `w` with contiguous F32 input `x` and `m` in
+/// `1..=GEMV_MAX_ROWS_VERIFY` (used by `ProjectionRows::project` for short
+/// prompts `m > gemv_limit && m <= 16`).
+pub(crate) fn cmat_quant_path(
+    ctx: &MetalContext,
+    w: &QWeight,
+    x: &Tensor,
+    m: usize,
+) -> Option<CmatQuantPath> {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || !(1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        || x.dtype() != DType::F32
+        || !x.binding().1.is_multiple_of(4)
+        || u32::try_from(w.cols).is_err()
+        || u32::try_from(w.row_bytes).is_err()
+        || u32::try_from(w.rows).is_err()
+        || m.checked_mul(w.cols / 4).and_then(|v| i32::try_from(v).ok()).is_none()
+    {
+        return None;
+    }
+    match w.ty {
+        GgmlType::Q4K => {
+            if cmat_q4_k_raw_mode() != CmatKquantRawMode::Off
+                && cmat_kquant_raw_weight_ok(
+                    w,
+                    GgmlType::Q4K,
+                    w.cols,
+                    CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS,
+                )
+                && ctx.max_workgroup_invocations()
+                    >= cmat_kquant_raw_variant(GgmlType::Q4K, w.rows, w.cols).tg
+            {
+                Some(CmatQuantPath::Q4KRaw)
+            } else if cmat_q4_k_dispatch_enabled()
+                && ctx.max_workgroup_invocations() >= 128
+                && w.rows >= CMAT_Q4K_DISPATCH_MIN_ROWS
+                && w.cols >= 256
+                && w.cols.is_multiple_of(256)
+                && w.row_bytes == (w.cols / 256) * 144
+                && w.t.binding().1.is_multiple_of(4)
+                && cmat_quant_fits_u16(w)
+            {
+                Some(CmatQuantPath::Q4KLegacy)
+            } else {
+                None
+            }
+        }
+        GgmlType::Q5K => (cmat_q5_k_raw_mode() != CmatKquantRawMode::Off
+            && cmat_kquant_raw_weight_ok(
+                w,
+                GgmlType::Q5K,
+                w.cols,
+                CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS,
+            )
+            && ctx.max_workgroup_invocations()
+                >= cmat_kquant_raw_variant(GgmlType::Q5K, w.rows, w.cols).tg)
+            .then_some(CmatQuantPath::Q5KRaw),
+        GgmlType::Q6K => (cmat_q6_k_raw_mode() != CmatKquantRawMode::Off
+            && cmat_kquant_raw_weight_ok(
+                w,
+                GgmlType::Q6K,
+                w.cols,
+                CMAT_KQUANT_RAW_DISPATCH_MIN_ROWS,
+            )
+            && ctx.max_workgroup_invocations()
+                >= cmat_kquant_raw_variant(GgmlType::Q6K, w.rows, w.cols).tg)
+            .then_some(CmatQuantPath::Q6KRaw),
+        GgmlType::Q8_0 => {
+            if !cmat_q8_0_dispatch_enabled() {
+                return None;
+            }
+            if w.rows >= CMAT_Q8_0_DISPATCH_MIN_ROWS
+                && ctx.max_workgroup_invocations() >= 128
+                && w.cols >= 32
+                && w.cols.is_multiple_of(32)
+                && w.row_bytes == (w.cols / 32) * 34
+                && w.t.binding().1.is_multiple_of(4)
+                && cmat_quant_fits_u16(w)
+            {
+                Some(CmatQuantPath::Q8_0Legacy)
+            } else if w.rows < CMAT_Q8_0_DISPATCH_MIN_ROWS
+                && cmat_q8_0_f32_mode() != CmatQ8F32Mode::Off
+                && cmat_q8_0_f32_weight_ok(w, w.cols, cmat_q8_0_f32_min_rows())
+                && ctx.max_workgroup_invocations()
+                    >= cmat_q8_0_f32_variant(w.rows, w.cols).tg
+            {
+                Some(CmatQuantPath::Q8_0F32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Whether a single dense quantized projection `w` with contiguous F32 input
-/// `x` and `m` in `1..=GEMV_MAX_ROWS_VERIFY` can take the direct-load NAX
-/// `cmat_q4_k` / `cmat_q8_0` fast path (used by `ProjectionRows::project` for
-/// short prompts `m > gemv_limit && m <= 16` where `cmat_*_n16_sk4` is 2-3x
-/// faster than the 256x64 shared-memory `gemm_bx` tile).
+/// `x` and `m` in `1..=GEMV_MAX_ROWS_VERIFY` can take a direct-load NAX
+/// cooperative-matrix path.
+#[cfg(test)]
 pub(crate) fn cmat_quant_takes(
     ctx: &MetalContext,
     w: &QWeight,
     x: &Tensor,
     m: usize,
 ) -> bool {
-    if !cfg!(target_os = "linux")
-        || !ctx.matrix_units()
-        || ctx.max_workgroup_invocations() < 128
-        || !(1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
-        || x.dtype() != DType::F32
-        || !x.binding().1.is_multiple_of(4)
-        || !w.t.binding().1.is_multiple_of(4)
-        || !cmat_quant_fits_u16(w)
-        || u32::try_from(w.cols).is_err()
-        || u32::try_from(w.row_bytes).is_err()
-        || u32::try_from(w.rows).is_err()
-    {
-        return false;
-    }
-    let (block_vals, block_bytes, min_rows) = match w.ty {
-        GgmlType::Q4K if cmat_q4_k_dispatch_enabled() => {
-            (256usize, 144usize, CMAT_Q4K_DISPATCH_MIN_ROWS)
-        }
-        GgmlType::Q8_0 if cmat_q8_0_dispatch_enabled() => {
-            (32usize, 34usize, CMAT_Q8_0_DISPATCH_MIN_ROWS)
-        }
-        _ => return false,
-    };
-    w.rows >= min_rows
-        && w.cols.is_multiple_of(block_vals)
-        && w.row_bytes == (w.cols / block_vals) * block_bytes
-        && m.checked_mul(w.cols / 4).and_then(|v| i32::try_from(v).ok()).is_some()
+    cmat_quant_path(ctx, w, x, m).is_some()
 }
 
 fn cmat_quant_partition<'a>(

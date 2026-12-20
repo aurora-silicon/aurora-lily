@@ -6491,7 +6491,8 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
         // 4. Standard, R2, and WideVerify modes via gemv_dispatch.
         if cols == 1024 && cmat_q8_0_f32_enabled() {
             let w_wide = &ws[2]; // 1024 x 1024
-            let w_narrow = &ws[1]; // 512 x 1024
+            let w_512 = &ws[1]; // 512 x 1024
+            let w_narrow = &ws[0]; // 257 x 1024
             let l = GemvLayout {
                 x_group: w_wide.rows,
                 x_row_stride: cols,
@@ -6506,6 +6507,18 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     continue;
                 };
                 assert_eq!(mode.max_rows_for(&ctx, w_wide), GEMV_MAX_ROWS_VERIFY);
+                let expect_512 = if mode == GemvMode::WideVerify
+                    || cmat_q8_0_f32_min_rows() <= 512
+                {
+                    GEMV_MAX_ROWS_VERIFY
+                } else {
+                    GEMV_MAX_ROWS_WIDE
+                };
+                assert_eq!(
+                    mode.max_rows_for(&ctx, w_512),
+                    expect_512,
+                    "mode={mode_name} max_rows_for(512)"
+                );
                 for &m in &ms {
                     if m < min_m {
                         continue;
@@ -6527,7 +6540,7 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     }
                 }
             }
-            // Cross-threshold Standard grouping (512 scalar + 1024 cmat_q8_0_f32).
+            // Cross-threshold Standard grouping (257 scalar + 1024 cmat_q8_0_f32).
             for m in [1usize, 4, 9, 12] {
                 let tx = tensor(&ctx, &x_all[..m * cols]);
                 let yn_g = out(m * w_narrow.rows);
@@ -6614,11 +6627,13 @@ fn gemv_cmat_q8_0_f32_timing() {
     }
     let mut rng = StdRng::seed_from_u64(0xF320_7141);
     let repeat = 6usize;
-    let ms = [1usize, 4, 8, 16];
+    let ms = [1usize, 4, 5, 8, 16];
     let shapes: &[(&str, usize, usize, bool)] = &[
         ("ds4_q_b_32768x1024", 32768, 1024, true),
         ("ds4_q_b_4096x1024", 4096, 1024, true),
+        ("ds4_kv_a_576x4096", 576, 4096, false),
         ("narrow_512x4096", 512, 4096, false),
+        ("narrow_512x2048", 512, 2048, false),
         ("attn_4096x2048", 4096, 2048, false),
         ("ffn_16384x4096", 16384, 4096, false),
         ("down_6656x19968", 6656, 19968, false),
@@ -6761,6 +6776,224 @@ fn gemv_cmat_q8_0_f32_timing() {
                 mode_us[4],
                 bw(mode_us[4]),
             );
+        }
+    }
+}
+
+/// Verifies `cmat_q8_0_f32` (`sk8`) on DeepSeek-V4 `kv_a` (`576x4096`) and
+/// `512x2048` shapes: CPU F32 parity, bit-exact `raw_bytes` invariance across
+/// `m = 1, 5, 8, 16`, and `Standard` / `R2` `max_rows_for` matching
+/// `LILY_GLM53_CMAT_Q8_MIN_ROWS` (default `512`).
+#[test]
+fn cmat_q8_0_f32_ds4_kv_a_576x4096_matches_cpu_and_is_row_invariant() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x5760_4096);
+    for (rows, cols) in [(512usize, 2048usize), (576usize, 4096usize)] {
+        assert_eq!(
+            cmat_q8_0_f32_variant(rows, cols).name,
+            "glm53_cmat_q8_0_f32_n16_sk8"
+        );
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+        let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
+        if cmat_q8_0_f32_enabled() && cmat_q8_0_f32_min_rows() <= rows {
+            assert_eq!(GemvMode::Standard.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+            assert_eq!(GemvMode::R2.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+        }
+        let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
+        let mut m1_bytes: Vec<Vec<u8>> = Vec::with_capacity(GEMV_MAX_ROWS_VERIFY);
+        for r in 0..GEMV_MAX_ROWS_VERIFY {
+            let tx = tensor(&ctx, &x_all[r * cols..(r + 1) * cols]);
+            let y = zeros(&ctx, rows);
+            run(&ctx, |p| {
+                gemv_cmat_q8_0_f32_sets(&ctx, p, &[(&w, &y)], &tx, 1).unwrap()
+            });
+            let got = y.to_f32().unwrap();
+            let want = cpu.mv(&x_all[r * cols..(r + 1) * cols]);
+            assert_close(&got, &want, 2e-4, 1e-5);
+            m1_bytes.push(y.raw_bytes().to_vec());
+        }
+        for m in [5usize, 8, 16] {
+            let tx = tensor(&ctx, &x_all[..m * cols]);
+            let y = zeros(&ctx, m * rows);
+            run(&ctx, |p| {
+                gemv_cmat_q8_0_f32_sets(&ctx, p, &[(&w, &y)], &tx, m).unwrap()
+            });
+            let raw_out = y.raw_bytes();
+            for r in 0..m {
+                let off = r * rows * 4;
+                assert_eq!(
+                    &raw_out[off..off + rows * 4],
+                    m1_bytes[r].as_slice(),
+                    "cmat_q8_0_f32 {rows}x{cols} m={m} r={r} raw_bytes != m=1"
+                );
+            }
+            if cmat_q8_0_f32_min_m(GemvMode::Standard).is_some_and(|mm| m >= mm)
+                && cmat_q8_0_f32_min_rows() <= rows
+            {
+                let y_disp = zeros(&ctx, m * rows);
+                run(&ctx, |p| {
+                    GemvMode::Standard
+                        .sets_chunked(&ctx, p, &[(&w, &y_disp)], &tx, m)
+                        .unwrap()
+                });
+                assert_eq!(
+                    y_disp.raw_bytes(),
+                    raw_out,
+                    "Standard dispatch {rows}x{cols} m={m} != cmat_q8_0_f32"
+                );
+            }
+        }
+    }
+}
+
+/// Short prompt / continuation batches (`gemv_limit = 8`, `len = 12, 16`) in
+/// `ProjectionRows::project` on Linux matrix-unit GPUs route `Q4_K`/`Q5_K`/
+/// `Q6_K` to `raw` cmat, `Q8_0` (`512..1023` rows) to `cmat_q8_0_f32`, `Q8_0`
+/// (`>= 1024` rows) to legacy BF16 `cmat_q8_0`, and keep narrow weights on
+/// `gemm_bx` / `gemm` with bit-identical grouped vs standalone outputs.
+#[test]
+fn projection_short_prompt_routes_to_cmat_raw_and_q8_f32() {
+    use crate::kernels::projection::ProjectionRows;
+    use GgmlType::{Q4K, Q5K, Q6K, Q8_0};
+
+    let ctx = ctx();
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    let cols = 1024usize;
+    let mut rng = StdRng::seed_from_u64(0x6A00_0016);
+    let specs = [
+        (Q4K, 512usize),
+        (Q5K, 512usize),
+        (Q6K, 512usize),
+        (Q8_0, 576usize),
+        (Q8_0, 1024usize),
+        (Q4K, 256usize), // narrow fallback
+    ];
+    let mut weights = Vec::with_capacity(specs.len());
+    for &(ty, rows) in &specs {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let cpu = mat(ty, &raw, rows, cols);
+        let cpu_bf16 = bf16_mat(ty, &raw, rows, cols);
+        weights.push((w, cpu, cpu_bf16));
+    }
+
+    for m in [12usize, 16] {
+        let x = f32s(&mut rng, m * cols, -1.0, 1.0);
+        let x_bf16: Vec<f32> =
+            x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+        let tx = tensor(&ctx, &x);
+        let xb = Tensor::zeros(&ctx, &[m * cols], DType::BF16).unwrap();
+
+        let expect_path = |w: &QWeight| match (w.ty, w.rows) {
+            (Q4K, 512) if cmat_q4_k_raw_mode() != CmatKquantRawMode::Off => {
+                Some(CmatQuantPath::Q4KRaw)
+            }
+            (Q4K, 512) if cmat_q4_k_dispatch_enabled() => {
+                Some(CmatQuantPath::Q4KLegacy)
+            }
+            (Q5K, 512) if cmat_q5_k_raw_mode() != CmatKquantRawMode::Off => {
+                Some(CmatQuantPath::Q5KRaw)
+            }
+            (Q6K, 512) if cmat_q6_k_raw_mode() != CmatKquantRawMode::Off => {
+                Some(CmatQuantPath::Q6KRaw)
+            }
+            (Q8_0, 576)
+                if cmat_q8_0_dispatch_enabled()
+                    && cmat_q8_0_f32_mode() != CmatQ8F32Mode::Off
+                    && cmat_q8_0_f32_min_rows() <= 576 =>
+            {
+                Some(CmatQuantPath::Q8_0F32)
+            }
+            (Q8_0, 1024) if cmat_q8_0_dispatch_enabled() => {
+                Some(CmatQuantPath::Q8_0Legacy)
+            }
+            _ => None,
+        };
+        for (w, _, _) in &weights {
+            assert_eq!(
+                cmat_quant_path(&ctx, w, &tx, m),
+                expect_path(w),
+                "unexpected path for {:?} {}x{} m={m}",
+                w.ty,
+                w.rows,
+                w.cols
+            );
+        }
+
+        let ys_proj: Vec<Tensor> =
+            weights.iter().map(|(w, _, _)| zeros(&ctx, m * w.rows)).collect();
+        let ys_ref: Vec<Tensor> =
+            weights.iter().map(|(w, _, _)| zeros(&ctx, m * w.rows)).collect();
+        let sets: Vec<(&QWeight, &Tensor)> =
+            weights.iter().map(|(w, _, _)| w).zip(&ys_proj).collect();
+
+        let plan = ProjectionRows { len: m, gemv_limit: 8 };
+        run(&ctx, |p| {
+            let prep = plan.prepare(&ctx, p, &tx, cols, &xb).unwrap();
+            assert!(prep.is_some());
+            plan.project(&ctx, p, &sets, &tx, prep, GemvMode::Standard).unwrap();
+            for ((w, _, _), yr) in weights.iter().zip(&ys_ref) {
+                if let Some(path) = expect_path(w) {
+                    path.dispatch(&ctx, p, &[(w, yr)], &tx, m).unwrap();
+                } else if let Some(b) = prep
+                    && gemm_bx_takes(w)
+                {
+                    gemm_bx(&ctx, p, w, b, yr, m).unwrap();
+                } else {
+                    gemm(&ctx, p, w, &tx, yr, m).unwrap();
+                }
+            }
+        });
+
+        for (((w, cpu, cpu_bf16), yp), yr) in weights.iter().zip(&ys_proj).zip(&ys_ref)
+        {
+            assert_eq!(
+                yp.raw_bytes(),
+                yr.raw_bytes(),
+                "ProjectionRows short-prompt {:?} {}x{} m={m} != standalone",
+                w.ty,
+                w.rows,
+                w.cols
+            );
+            let got = yp.to_f32().unwrap();
+            match expect_path(w) {
+                Some(CmatQuantPath::Q8_0F32) => {
+                    let want: Vec<f32> =
+                        x.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+                    assert_close(&got, &want, 2e-4, 1e-5);
+                }
+                Some(CmatQuantPath::Q8_0Legacy) | Some(CmatQuantPath::Q4KLegacy) => {
+                    let want: Vec<f32> = x_bf16
+                        .chunks_exact(cols)
+                        .flat_map(|row| cpu_bf16.mv(row))
+                        .collect();
+                    assert_close(&got, &want, 1e-3, 1e-3);
+                }
+                Some(_) => {
+                    let want: Vec<f32> =
+                        x_bf16.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+                    assert_close(&got, &want, 2e-2, 2e-2);
+                }
+                None => {
+                    let want: Vec<f32> = x_bf16
+                        .chunks_exact(cols)
+                        .flat_map(|row| cpu_bf16.mv(row))
+                        .collect();
+                    assert_close(&got, &want, 5e-3, 5e-3);
+                }
+            }
         }
     }
 }
