@@ -1,0 +1,541 @@
+#version 460
+// Standalone Vulkan dense quantization kernels for MLX affine bits in
+// {2, 3, 5, 6} and MXFP8 (E4M3FN codes + E8M0 shared exponent, gs = 32).
+//
+// Weight layouts:
+//   Affine (`bits` in {2, 3, 5, 6}, `gs` in {32, 64, 128}, `K % gs == 0`):
+//     codes:  U32  [N, K * bits / 32]  (little-endian packed bit stream, 32
+//                                       elements occupy exactly `bits` words)
+//     scales: BF16 [N, K / gs]
+//     biases: BF16 [N, K / gs]
+//     w = scale * float(q) + bias
+//   MXFP8 (`gs == 32`):
+//     codes:  U32  [N, K / 4]  or U8 [N, K] (4 E4M3FN bytes per u32, low first)
+//     scales: U8   [N, K / 32] (E8M0 shared exponent; 0 -> 0.0, 255 -> NaN,
+//                               1..=254 -> 2^(e - 127))
+//     w = fp8_e4m3fn(code) * e8m0_scale(scale)
+//
+// All `precise` arithmetic is kept in pure parameter-only helpers under
+// LILY_PRECISE_ISOLATED so glslang does not suppress FMAs across unrelated
+// buffer references (see common.glsl).
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer U8RO { uint8_t v[]; };
+
+// ---- Pure parameter-only math helpers --------------------------------------
+
+vec4 mlx_bf16x8_lo(uvec4 x) {
+    return uintBitsToFloat(uvec4(x.x << 16u, x.x & 0xFFFF0000u, x.y << 16u, x.y & 0xFFFF0000u));
+}
+
+vec4 mlx_bf16x8_hi(uvec4 x) {
+    return uintBitsToFloat(uvec4(x.z << 16u, x.z & 0xFFFF0000u, x.w << 16u, x.w & 0xFFFF0000u));
+}
+
+float mlx_xsum32(vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    precise float xs = dot(x0, vec4(1.0));
+    xs += dot(x1, vec4(1.0));
+    xs += dot(x2, vec4(1.0));
+    xs += dot(x3, vec4(1.0));
+    xs += dot(x4, vec4(1.0));
+    xs += dot(x5, vec4(1.0));
+    xs += dot(x6, vec4(1.0));
+    xs += dot(x7, vec4(1.0));
+    return xs;
+}
+
+float mlx_dot32_f(vec4 q0, vec4 q1, vec4 q2, vec4 q3, vec4 q4, vec4 q5, vec4 q6, vec4 q7,
+                  vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    precise float qx = dot(q0, x0);
+    qx += dot(q1, x1);
+    qx += dot(q2, x2);
+    qx += dot(q3, x3);
+    qx += dot(q4, x4);
+    qx += dot(q5, x5);
+    qx += dot(q6, x6);
+    qx += dot(q7, x7);
+    return qx;
+}
+
+float mlx_fold(float acc, float s, float qx, float b, float xs) {
+    precise float r = acc + (s * qx + b * xs);
+    return r;
+}
+
+float mlx_fold_scale(float acc, float s, float qx) {
+    precise float r = acc + s * qx;
+    return r;
+}
+
+vec4 mlx_dequant_vec4(vec4 q, float s, float b) {
+    precise vec4 r = q * s + b;
+    return r;
+}
+
+vec4 mlx_scale_vec4(vec4 q, float s) {
+    precise vec4 r = q * s;
+    return r;
+}
+
+uint mlx_pack_bf16_pair(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16(lo)), bfloat16BitsToUintEXT(bf16(hi))));
+}
+
+uvec4 mlx_pack_bf16x8(vec4 lo, vec4 hi) {
+    return uvec4(mlx_pack_bf16_pair(lo.x, lo.y), mlx_pack_bf16_pair(lo.z, lo.w),
+                 mlx_pack_bf16_pair(hi.x, hi.y), mlx_pack_bf16_pair(hi.z, hi.w));
+}
+
+// ---- Exact MLX bit-unpacking (32 elements per chunk) -----------------------
+
+void mlx_unpack_q2_16(uint w, out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3) {
+    q0 = vec4((uvec4(w) >> uvec4(0u, 2u, 4u, 6u)) & 0x3u);
+    q1 = vec4((uvec4(w) >> uvec4(8u, 10u, 12u, 14u)) & 0x3u);
+    q2 = vec4((uvec4(w) >> uvec4(16u, 18u, 20u, 22u)) & 0x3u);
+    q3 = vec4((uvec4(w) >> uvec4(24u, 26u, 28u, 30u)) & 0x3u);
+}
+
+void mlx_unpack_q3_32(uint w0, uint w1, uint w2,
+                      out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3,
+                      out vec4 q4, out vec4 q5, out vec4 q6, out vec4 q7) {
+    q0 = vec4(float((w0 >> 0u) & 0x7u), float((w0 >> 3u) & 0x7u),
+              float((w0 >> 6u) & 0x7u), float((w0 >> 9u) & 0x7u));
+    q1 = vec4(float((w0 >> 12u) & 0x7u), float((w0 >> 15u) & 0x7u),
+              float((w0 >> 18u) & 0x7u), float((w0 >> 21u) & 0x7u));
+    q2 = vec4(float((w0 >> 24u) & 0x7u), float((w0 >> 27u) & 0x7u),
+              float(((w0 >> 30u) | (w1 << 2u)) & 0x7u), float((w1 >> 1u) & 0x7u));
+    q3 = vec4(float((w1 >> 4u) & 0x7u), float((w1 >> 7u) & 0x7u),
+              float((w1 >> 10u) & 0x7u), float((w1 >> 13u) & 0x7u));
+    q4 = vec4(float((w1 >> 16u) & 0x7u), float((w1 >> 19u) & 0x7u),
+              float((w1 >> 22u) & 0x7u), float((w1 >> 25u) & 0x7u));
+    q5 = vec4(float((w1 >> 28u) & 0x7u), float(((w1 >> 31u) | (w2 << 1u)) & 0x7u),
+              float((w2 >> 2u) & 0x7u), float((w2 >> 5u) & 0x7u));
+    q6 = vec4(float((w2 >> 8u) & 0x7u), float((w2 >> 11u) & 0x7u),
+              float((w2 >> 14u) & 0x7u), float((w2 >> 17u) & 0x7u));
+    q7 = vec4(float((w2 >> 20u) & 0x7u), float((w2 >> 23u) & 0x7u),
+              float((w2 >> 26u) & 0x7u), float((w2 >> 29u) & 0x7u));
+}
+
+void mlx_unpack_q5_32(uint w0, uint w1, uint w2, uint w3, uint w4,
+                      out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3,
+                      out vec4 q4, out vec4 q5, out vec4 q6, out vec4 q7) {
+    q0 = vec4(float((w0 >> 0u) & 0x1Fu), float((w0 >> 5u) & 0x1Fu),
+              float((w0 >> 10u) & 0x1Fu), float((w0 >> 15u) & 0x1Fu));
+    q1 = vec4(float((w0 >> 20u) & 0x1Fu), float((w0 >> 25u) & 0x1Fu),
+              float(((w0 >> 30u) | (w1 << 2u)) & 0x1Fu), float((w1 >> 3u) & 0x1Fu));
+    q2 = vec4(float((w1 >> 8u) & 0x1Fu), float((w1 >> 13u) & 0x1Fu),
+              float((w1 >> 18u) & 0x1Fu), float((w1 >> 23u) & 0x1Fu));
+    q3 = vec4(float(((w1 >> 28u) | (w2 << 4u)) & 0x1Fu), float((w2 >> 1u) & 0x1Fu),
+              float((w2 >> 6u) & 0x1Fu), float((w2 >> 11u) & 0x1Fu));
+    q4 = vec4(float((w2 >> 16u) & 0x1Fu), float((w2 >> 21u) & 0x1Fu),
+              float((w2 >> 26u) & 0x1Fu), float(((w2 >> 31u) | (w3 << 1u)) & 0x1Fu));
+    q5 = vec4(float((w3 >> 4u) & 0x1Fu), float((w3 >> 9u) & 0x1Fu),
+              float((w3 >> 14u) & 0x1Fu), float((w3 >> 19u) & 0x1Fu));
+    q6 = vec4(float((w3 >> 24u) & 0x1Fu), float(((w3 >> 29u) | (w4 << 3u)) & 0x1Fu),
+              float((w4 >> 2u) & 0x1Fu), float((w4 >> 7u) & 0x1Fu));
+    q7 = vec4(float((w4 >> 12u) & 0x1Fu), float((w4 >> 17u) & 0x1Fu),
+              float((w4 >> 22u) & 0x1Fu), float((w4 >> 27u) & 0x1Fu));
+}
+
+void mlx_unpack_q6_16(uint w0, uint w1, uint w2,
+                      out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3) {
+    q0 = vec4(float((w0 >> 0u) & 0x3Fu), float((w0 >> 6u) & 0x3Fu),
+              float((w0 >> 12u) & 0x3Fu), float((w0 >> 18u) & 0x3Fu));
+    q1 = vec4(float((w0 >> 24u) & 0x3Fu), float(((w0 >> 30u) | (w1 << 2u)) & 0x3Fu),
+              float((w1 >> 4u) & 0x3Fu), float((w1 >> 10u) & 0x3Fu));
+    q2 = vec4(float((w1 >> 16u) & 0x3Fu), float((w1 >> 22u) & 0x3Fu),
+              float(((w1 >> 28u) | (w2 << 4u)) & 0x3Fu), float((w2 >> 2u) & 0x3Fu));
+    q3 = vec4(float((w2 >> 8u) & 0x3Fu), float((w2 >> 14u) & 0x3Fu),
+              float((w2 >> 20u) & 0x3Fu), float((w2 >> 26u) & 0x3Fu));
+}
+
+// Branchless OCP FP8 E4M3FN byte decoder (4 bytes packed low-first in `word`).
+// Subnormals: (-1)^s * 2^-6 * m/8 = (-1)^s * m * 2^-9; normals: bias 7;
+// exp=15, man=7 -> quiet NaN (no Inf in E4M3FN).
+vec4 mlx_fp8_e4m3fn_x4(uint word) {
+    uvec4 b = (uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xFFu;
+    uvec4 sign_bit = (b & 0x80u) << 24u;
+    uvec4 mag = b & 0x7Fu;
+    vec4 norm = uintBitsToFloat(sign_bit | ((mag + (120u << 3u)) << 20u));
+    vec4 sub = uintBitsToFloat(sign_bit | floatBitsToUint(vec4(mag) * (1.0 / 512.0)));
+    vec4 val = mix(norm, sub, lessThan(mag, uvec4(8u)));
+    return mix(val, uintBitsToFloat(sign_bit | uvec4(0x7FC00000u)), equal(mag, uvec4(0x7Fu)));
+}
+
+// E8M0 shared exponent: 0 -> 0.0, 255 -> NaN, 1..=254 -> 2^(e - 127).
+float mlx_e8m0_scale(uint e) {
+    if (e == 0u) return 0.0;
+    if (e == 255u) return uintBitsToFloat(0x7FC00000u);
+    return uintBitsToFloat(e << 23u);
+}
+
+// ---- Kernel selection ------------------------------------------------------
+
+#if defined(KERNEL_mlx_gemv_q2_bf16) || defined(KERNEL_mlx_gemv_q2_f32)
+#define MLX_GEMV_AFFINE
+#define MLX_BITS 2
+#elif defined(KERNEL_mlx_gemv_q3_bf16) || defined(KERNEL_mlx_gemv_q3_f32)
+#define MLX_GEMV_AFFINE
+#define MLX_BITS 3
+#elif defined(KERNEL_mlx_gemv_q5_bf16) || defined(KERNEL_mlx_gemv_q5_f32)
+#define MLX_GEMV_AFFINE
+#define MLX_BITS 5
+#elif defined(KERNEL_mlx_gemv_q6_bf16) || defined(KERNEL_mlx_gemv_q6_f32)
+#define MLX_GEMV_AFFINE
+#define MLX_BITS 6
+#endif
+
+#if defined(KERNEL_mlx_gemv_q2_f32) || defined(KERNEL_mlx_gemv_q3_f32) || \
+    defined(KERNEL_mlx_gemv_q5_f32) || defined(KERNEL_mlx_gemv_q6_f32) || \
+    defined(KERNEL_mlx_gemv_mxfp8_f32)
+#define MLX_F32_OUT
+#endif
+
+#if defined(KERNEL_mlx_gemv_mxfp8_bf16) || defined(KERNEL_mlx_gemv_mxfp8_f32)
+#define MLX_GEMV_MXFP8
+#endif
+
+#if defined(KERNEL_mlx_dequant_q2_bf16)
+#define MLX_DEQUANT_AFFINE
+#define MLX_BITS 2
+#elif defined(KERNEL_mlx_dequant_q3_bf16)
+#define MLX_DEQUANT_AFFINE
+#define MLX_BITS 3
+#elif defined(KERNEL_mlx_dequant_q5_bf16)
+#define MLX_DEQUANT_AFFINE
+#define MLX_BITS 5
+#elif defined(KERNEL_mlx_dequant_q6_bf16)
+#define MLX_DEQUANT_AFFINE
+#define MLX_BITS 6
+#elif defined(KERNEL_mlx_dequant_mxfp8_bf16)
+#define MLX_DEQUANT_MXFP8
+#endif
+
+#if defined(MLX_BITS)
+void mlx_load_unpack_32(U32RO wrow, uint blk,
+                        out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3,
+                        out vec4 q4, out vec4 q5, out vec4 q6, out vec4 q7) {
+    uint base = blk * uint(MLX_BITS);
+#if MLX_BITS == 2
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    mlx_unpack_q2_16(w0, q0, q1, q2, q3);
+    mlx_unpack_q2_16(w1, q4, q5, q6, q7);
+#elif MLX_BITS == 3
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    uint w2 = wrow.v[base + 2u];
+    mlx_unpack_q3_32(w0, w1, w2, q0, q1, q2, q3, q4, q5, q6, q7);
+#elif MLX_BITS == 5
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    uint w2 = wrow.v[base + 2u];
+    uint w3 = wrow.v[base + 3u];
+    uint w4 = wrow.v[base + 4u];
+    mlx_unpack_q5_32(w0, w1, w2, w3, w4, q0, q1, q2, q3, q4, q5, q6, q7);
+#elif MLX_BITS == 6
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    uint w2 = wrow.v[base + 2u];
+    uint w3 = wrow.v[base + 3u];
+    uint w4 = wrow.v[base + 4u];
+    uint w5 = wrow.v[base + 5u];
+    mlx_unpack_q6_16(w0, w1, w2, q0, q1, q2, q3);
+    mlx_unpack_q6_16(w3, w4, w5, q4, q5, q6, q7);
+#endif
+}
+#endif
+
+// ---- Dense GEMV / small-M (affine q2/q3/q5/q6) -----------------------------
+// Bindings: 0 codes (U32 [N, K*bits/32]), 1 scales (BF16 [N, K/GS]),
+//           2 biases (BF16 [N, K/GS]), 3 x (BF16 [M, K]),
+//           4 y (BF16 or F32 [M, N]).
+// Params:   5 K, 6 N, 7 M, 8 GS.
+// Grid:     (min(ceil(N/nsg), 65535), ceil(M/8), 1) x (32*nsg, 1, 1).
+#ifdef MLX_GEMV_AFFINE
+void main() {
+    uint K = arg_u32_ro(5), N = arg_u32_ro(6), M = arg_u32_ro(7), GS = arg_u32_ro(8);
+    uint nsg = threads_per_threadgroup.x / 32u;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint row_stride_wg = gl_NumWorkGroups.x * nsg;
+    uint m_base = threadgroup_position_in_grid.y * 8u;
+    if (m_base >= M) return;
+    uint m_cnt = min(8u, M - m_base);
+
+    uint blocks32 = K >> 5u;
+    uint words_per_row = blocks32 * uint(MLX_BITS);
+    uint g_sh = uint(findLSB(GS)) - 5u;
+    uint groups = K >> uint(findLSB(GS));
+    uint x_row_u4 = K >> 3u;
+
+    uint64_t codes_base = arg(0);
+    uint64_t scales_base = arg(1);
+    uint64_t biases_base = arg(2);
+    U32x4RO xv = U32x4RO(arg(3));
+    uint64_t y_base = arg(4);
+
+    for (uint row = threadgroup_position_in_grid.x * nsg + sg; row < N; row += row_stride_wg) {
+        U32RO wrow = U32RO(codes_base + uint64_t(row) * uint64_t(words_per_row) * 4ul);
+        BF16RO srow = BF16RO(scales_base + uint64_t(row) * uint64_t(groups) * 2ul);
+        BF16RO brow = BF16RO(biases_base + uint64_t(row) * uint64_t(groups) * 2ul);
+
+        if (m_cnt == 1u) {
+            uint x_off = m_base * x_row_u4;
+            float acc = 0.0;
+            for (uint blk = lane; blk < blocks32; blk += 32u) {
+                uint g = blk >> g_sh;
+                vec4 q0, q1, q2, q3, q4, q5, q6, q7;
+                mlx_load_unpack_32(wrow, blk, q0, q1, q2, q3, q4, q5, q6, q7);
+                float s = float(srow.v[g]);
+                float b = float(brow.v[g]);
+                uint xa_at = x_off + 4u * blk;
+                uvec4 xa = xv.v[xa_at];
+                uvec4 xb = xv.v[xa_at + 1u];
+                uvec4 xc = xv.v[xa_at + 2u];
+                uvec4 xd = xv.v[xa_at + 3u];
+                vec4 x0 = mlx_bf16x8_lo(xa), x1 = mlx_bf16x8_hi(xa);
+                vec4 x2 = mlx_bf16x8_lo(xb), x3 = mlx_bf16x8_hi(xb);
+                vec4 x4 = mlx_bf16x8_lo(xc), x5 = mlx_bf16x8_hi(xc);
+                vec4 x6 = mlx_bf16x8_lo(xd), x7 = mlx_bf16x8_hi(xd);
+                float xs = mlx_xsum32(x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx = mlx_dot32_f(q0, q1, q2, q3, q4, q5, q6, q7,
+                                       x0, x1, x2, x3, x4, x5, x6, x7);
+                acc = mlx_fold(acc, s, qx, b, xs);
+            }
+            acc = subgroupAdd(acc);
+            if (lane == 0u) {
+                uint64_t off = (uint64_t(m_base) * uint64_t(N) + uint64_t(row)) *
+#ifdef MLX_F32_OUT
+                               4ul;
+                F32(y_base + off).v[0] = acc;
+#else
+                               2ul;
+                BF16(y_base + off).v[0] = bfloat16_t(acc);
+#endif
+            }
+        } else {
+            float acc[8];
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) acc[r] = 0.0;
+            for (uint blk = lane; blk < blocks32; blk += 32u) {
+                uint g = blk >> g_sh;
+                vec4 q0, q1, q2, q3, q4, q5, q6, q7;
+                mlx_load_unpack_32(wrow, blk, q0, q1, q2, q3, q4, q5, q6, q7);
+                float s = float(srow.v[g]);
+                float b = float(brow.v[g]);
+                uint x_blk = 4u * blk;
+                [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                    if (r >= m_cnt) break;
+                    uint xa_at = (m_base + r) * x_row_u4 + x_blk;
+                    uvec4 xa = xv.v[xa_at];
+                    uvec4 xb = xv.v[xa_at + 1u];
+                    uvec4 xc = xv.v[xa_at + 2u];
+                    uvec4 xd = xv.v[xa_at + 3u];
+                    vec4 x0 = mlx_bf16x8_lo(xa), x1 = mlx_bf16x8_hi(xa);
+                    vec4 x2 = mlx_bf16x8_lo(xb), x3 = mlx_bf16x8_hi(xb);
+                    vec4 x4 = mlx_bf16x8_lo(xc), x5 = mlx_bf16x8_hi(xc);
+                    vec4 x6 = mlx_bf16x8_lo(xd), x7 = mlx_bf16x8_hi(xd);
+                    float xs = mlx_xsum32(x0, x1, x2, x3, x4, x5, x6, x7);
+                    float qx = mlx_dot32_f(q0, q1, q2, q3, q4, q5, q6, q7,
+                                           x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc[r] = mlx_fold(acc[r], s, qx, b, xs);
+                }
+            }
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                if (r >= m_cnt) break;
+                float sum = subgroupAdd(acc[r]);
+                if (lane == 0u) {
+                    uint64_t off = (uint64_t(m_base + r) * uint64_t(N) + uint64_t(row)) *
+#ifdef MLX_F32_OUT
+                                   4ul;
+                    F32(y_base + off).v[0] = sum;
+#else
+                                   2ul;
+                    BF16(y_base + off).v[0] = bfloat16_t(sum);
+#endif
+                }
+            }
+        }
+    }
+}
+#endif
+
+// ---- Dense GEMV / small-M (MXFP8, gs = 32) ---------------------------------
+// Bindings: 0 codes (U32 [N, K/4] or U8 [N, K]), 1 scales (U8 [N, K/32]),
+//           2 x (BF16 [M, K]), 3 y (BF16 or F32 [M, N]).
+// Params:   4 K, 5 N, 6 M.
+// Grid:     (min(ceil(N/nsg), 65535), ceil(M/8), 1) x (32*nsg, 1, 1).
+#ifdef MLX_GEMV_MXFP8
+void main() {
+    uint K = arg_u32_ro(4), N = arg_u32_ro(5), M = arg_u32_ro(6);
+    uint nsg = threads_per_threadgroup.x / 32u;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint row_stride_wg = gl_NumWorkGroups.x * nsg;
+    uint m_base = threadgroup_position_in_grid.y * 8u;
+    if (m_base >= M) return;
+    uint m_cnt = min(8u, M - m_base);
+
+    uint blocks32 = K >> 5u;
+    uint x_row_u4 = K >> 3u;
+    uint64_t codes_base = arg(0);
+    uint64_t scales_base = arg(1);
+    U32x4RO xv = U32x4RO(arg(2));
+    uint64_t y_base = arg(3);
+
+    for (uint row = threadgroup_position_in_grid.x * nsg + sg; row < N; row += row_stride_wg) {
+        U32x4RO wrow = U32x4RO(codes_base + uint64_t(row) * uint64_t(K));
+        U8RO srow = U8RO(scales_base + uint64_t(row) * uint64_t(blocks32));
+
+        if (m_cnt == 1u) {
+            uint x_off = m_base * x_row_u4;
+            float acc = 0.0;
+            for (uint blk = lane; blk < blocks32; blk += 32u) {
+                uvec4 wa = wrow.v[2u * blk];
+                uvec4 wb = wrow.v[2u * blk + 1u];
+                float s = mlx_e8m0_scale(uint(srow.v[blk]));
+                vec4 q0 = mlx_fp8_e4m3fn_x4(wa.x), q1 = mlx_fp8_e4m3fn_x4(wa.y);
+                vec4 q2 = mlx_fp8_e4m3fn_x4(wa.z), q3 = mlx_fp8_e4m3fn_x4(wa.w);
+                vec4 q4 = mlx_fp8_e4m3fn_x4(wb.x), q5 = mlx_fp8_e4m3fn_x4(wb.y);
+                vec4 q6 = mlx_fp8_e4m3fn_x4(wb.z), q7 = mlx_fp8_e4m3fn_x4(wb.w);
+                uint xa_at = x_off + 4u * blk;
+                uvec4 xa = xv.v[xa_at];
+                uvec4 xb = xv.v[xa_at + 1u];
+                uvec4 xc = xv.v[xa_at + 2u];
+                uvec4 xd = xv.v[xa_at + 3u];
+                float qx = mlx_dot32_f(
+                    q0, q1, q2, q3, q4, q5, q6, q7,
+                    mlx_bf16x8_lo(xa), mlx_bf16x8_hi(xa), mlx_bf16x8_lo(xb), mlx_bf16x8_hi(xb),
+                    mlx_bf16x8_lo(xc), mlx_bf16x8_hi(xc), mlx_bf16x8_lo(xd), mlx_bf16x8_hi(xd));
+                acc = mlx_fold_scale(acc, s, qx);
+            }
+            acc = subgroupAdd(acc);
+            if (lane == 0u) {
+                uint64_t off = (uint64_t(m_base) * uint64_t(N) + uint64_t(row)) *
+#ifdef MLX_F32_OUT
+                               4ul;
+                F32(y_base + off).v[0] = acc;
+#else
+                               2ul;
+                BF16(y_base + off).v[0] = bfloat16_t(acc);
+#endif
+            }
+        } else {
+            float acc[8];
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) acc[r] = 0.0;
+            for (uint blk = lane; blk < blocks32; blk += 32u) {
+                uvec4 wa = wrow.v[2u * blk];
+                uvec4 wb = wrow.v[2u * blk + 1u];
+                float s = mlx_e8m0_scale(uint(srow.v[blk]));
+                vec4 q0 = mlx_fp8_e4m3fn_x4(wa.x), q1 = mlx_fp8_e4m3fn_x4(wa.y);
+                vec4 q2 = mlx_fp8_e4m3fn_x4(wa.z), q3 = mlx_fp8_e4m3fn_x4(wa.w);
+                vec4 q4 = mlx_fp8_e4m3fn_x4(wb.x), q5 = mlx_fp8_e4m3fn_x4(wb.y);
+                vec4 q6 = mlx_fp8_e4m3fn_x4(wb.z), q7 = mlx_fp8_e4m3fn_x4(wb.w);
+                uint x_blk = 4u * blk;
+                [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                    if (r >= m_cnt) break;
+                    uint xa_at = (m_base + r) * x_row_u4 + x_blk;
+                    uvec4 xa = xv.v[xa_at];
+                    uvec4 xb = xv.v[xa_at + 1u];
+                    uvec4 xc = xv.v[xa_at + 2u];
+                    uvec4 xd = xv.v[xa_at + 3u];
+                    float qx = mlx_dot32_f(
+                        q0, q1, q2, q3, q4, q5, q6, q7,
+                        mlx_bf16x8_lo(xa), mlx_bf16x8_hi(xa), mlx_bf16x8_lo(xb), mlx_bf16x8_hi(xb),
+                        mlx_bf16x8_lo(xc), mlx_bf16x8_hi(xc), mlx_bf16x8_lo(xd), mlx_bf16x8_hi(xd));
+                    acc[r] = mlx_fold_scale(acc[r], s, qx);
+                }
+            }
+            [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+                if (r >= m_cnt) break;
+                float sum = subgroupAdd(acc[r]);
+                if (lane == 0u) {
+                    uint64_t off = (uint64_t(m_base + r) * uint64_t(N) + uint64_t(row)) *
+#ifdef MLX_F32_OUT
+                                   4ul;
+                    F32(y_base + off).v[0] = sum;
+#else
+                                   2ul;
+                    BF16(y_base + off).v[0] = bfloat16_t(sum);
+#endif
+                }
+            }
+        }
+    }
+}
+#endif
+
+// ---- Dense Dequant-to-BF16 (affine q2/q3/q5/q6) ----------------------------
+// One thread per 32-element block; writes 4 coalesced uvec4s (64 bytes).
+// Bindings: 0 codes, 1 scales, 2 biases, 3 out (BF16 [N, K]).
+// Params:   4 K, 5 N, 6 GS.
+// Grid:     (ceil((K/32)/64), min(N, 65535), 1) x (64, 1, 1).
+#ifdef MLX_DEQUANT_AFFINE
+void main() {
+    uint K = arg_u32_ro(4), N = arg_u32_ro(5), GS = arg_u32_ro(6);
+    uint blocks32 = K >> 5u;
+    uint blk = thread_position_in_grid.x;
+    if (blk >= blocks32) return;
+    uint words_per_row = blocks32 * uint(MLX_BITS);
+    uint g_sh = uint(findLSB(GS)) - 5u;
+    uint groups = K >> uint(findLSB(GS));
+    uint g = blk >> g_sh;
+
+    uint64_t codes_base = arg(0);
+    uint64_t scales_base = arg(1);
+    uint64_t biases_base = arg(2);
+    uint64_t out_base = arg(3);
+
+    for (uint row = threadgroup_position_in_grid.y; row < N; row += gl_NumWorkGroups.y) {
+        U32RO wrow = U32RO(codes_base + uint64_t(row) * uint64_t(words_per_row) * 4ul);
+        uint64_t s_off = (uint64_t(row) * uint64_t(groups) + uint64_t(g)) * 2ul;
+        float s = float(BF16RO(scales_base + s_off).v[0]);
+        float b = float(BF16RO(biases_base + s_off).v[0]);
+        vec4 q0, q1, q2, q3, q4, q5, q6, q7;
+        mlx_load_unpack_32(wrow, blk, q0, q1, q2, q3, q4, q5, q6, q7);
+        U32x4 dst = U32x4(out_base + uint64_t(row) * uint64_t(K) * 2ul);
+        uint d = 4u * blk;
+        dst.v[d] = mlx_pack_bf16x8(mlx_dequant_vec4(q0, s, b), mlx_dequant_vec4(q1, s, b));
+        dst.v[d + 1u] = mlx_pack_bf16x8(mlx_dequant_vec4(q2, s, b), mlx_dequant_vec4(q3, s, b));
+        dst.v[d + 2u] = mlx_pack_bf16x8(mlx_dequant_vec4(q4, s, b), mlx_dequant_vec4(q5, s, b));
+        dst.v[d + 3u] = mlx_pack_bf16x8(mlx_dequant_vec4(q6, s, b), mlx_dequant_vec4(q7, s, b));
+    }
+}
+#endif
+
+// ---- Dense Dequant-to-BF16 (MXFP8, gs = 32) --------------------------------
+// One thread per 32-element block; writes 4 coalesced uvec4s (64 bytes).
+// Bindings: 0 codes, 1 scales (U8 [N, K/32]), 2 out (BF16 [N, K]).
+// Params:   3 K, 4 N.
+// Grid:     (ceil((K/32)/64), min(N, 65535), 1) x (64, 1, 1).
+#ifdef MLX_DEQUANT_MXFP8
+void main() {
+    uint K = arg_u32_ro(3), N = arg_u32_ro(4);
+    uint blocks32 = K >> 5u;
+    uint blk = thread_position_in_grid.x;
+    if (blk >= blocks32) return;
+
+    uint64_t codes_base = arg(0);
+    uint64_t scales_base = arg(1);
+    uint64_t out_base = arg(2);
+
+    for (uint row = threadgroup_position_in_grid.y; row < N; row += gl_NumWorkGroups.y) {
+        U32x4RO wrow = U32x4RO(codes_base + uint64_t(row) * uint64_t(K));
+        uvec4 wa = wrow.v[2u * blk];
+        uvec4 wb = wrow.v[2u * blk + 1u];
+        float s = mlx_e8m0_scale(
+            uint(U8RO(scales_base + uint64_t(row) * uint64_t(blocks32)).v[blk]));
+        U32x4 dst = U32x4(out_base + uint64_t(row) * uint64_t(K) * 2ul);
+        uint d = 4u * blk;
+        dst.v[d] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.x), s),
+                                    mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.y), s));
+        dst.v[d + 1u] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.z), s),
+                                         mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wa.w), s));
+        dst.v[d + 2u] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.x), s),
+                                         mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.y), s));
+        dst.v[d + 3u] = mlx_pack_bf16x8(mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.z), s),
+                                         mlx_scale_vec4(mlx_fp8_e4m3fn_x4(wb.w), s));
+    }
+}
+#endif
