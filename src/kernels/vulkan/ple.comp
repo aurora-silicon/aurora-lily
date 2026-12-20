@@ -41,6 +41,28 @@ void main() {
 }
 #endif
 
+// 8-bit mirror of ple_gather_q4_bf16: one thread per (u32 code word = 4 bytes,
+// head, row). Offsets are 64-bit because full Q8 n-gram tables exceed 20 GB.
+#ifdef KERNEL_ple_gather_q8_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint K = arg_u32(5), GS = arg_u32(6), NH = arg_u32(7);
+    uint words = K / 4;
+    uint w = thread_position_in_grid.x, j = thread_position_in_grid.y, r = thread_position_in_grid.z;
+    if (w >= words) return;
+    uint64_t row = U32(arg(3)).v[r * NH + j];
+    uint groups = K / GS;
+    uint g = w / (GS / 4);
+    float s = bf16_value(U16(arg(1) + 2 * row * groups).v[g]);
+    float b = bf16_value(U16(arg(2) + 2 * row * groups).v[g]);
+    uint word = U32(arg(0) + 4 * row * words).v[w];
+    vec4 v = vec4(float((word >> 0) & 0xFFu), float((word >> 8) & 0xFFu),
+                  float((word >> 16) & 0xFFu), float((word >> 24) & 0xFFu));
+    U32x2 dst = U32x2(arg(4) + 2 * (uint64_t(r) * NH + j) * K);
+    dst.v[w] = ple_bf16x4(v * s + b);
+}
+#endif
+
 // gate_g = <key[r, g], query[r, g]> / sqrt(H), signed-sqrt'ed, then
 // gated[r, g*H + i] = sigmoid(gate_g) * value[r, i]. One threadgroup per (row, g).
 #ifdef KERNEL_ple_gate_value_bf16

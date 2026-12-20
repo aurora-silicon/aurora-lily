@@ -19,6 +19,18 @@ pub enum GateAct {
     Sigmoid,
 }
 
+/// Safetensors checkpoint layout for [`Qwen4ExpConfig`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CheckpointLayout {
+    /// Lily's converted `qwen4_exp-affine-v1` schema (`model.language_model.*`,
+    /// `mlp.experts.*`, `ngram_embedding.shard_*`, `lily` config block).
+    #[default]
+    Lily,
+    /// oMLX / mlx-community `qwen4_moe` affine schema (`language_model.model.*`,
+    /// `mlp.switch_mlp.*`, `ngram_embedding.shards.*`, no `lily` config block).
+    Omlx,
+}
+
 #[derive(Deserialize, Debug)]
 pub struct RopeParameters {
     pub rope_theta: f32,
@@ -228,6 +240,25 @@ impl PleConfig {
 }
 
 #[derive(Deserialize, Debug)]
+struct RopeParametersJson {
+    rope_theta: f32,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
+    #[serde(default)]
+    mrope_section: Option<Vec<usize>>,
+    #[serde(default)]
+    mrope_interleaved: Option<bool>,
+}
+
+#[derive(Deserialize, Debug)]
+struct TextMtpJson {
+    num_hidden_layers: usize,
+    #[serde(default)]
+    layer_types: Vec<LayerType>,
+    rope_theta: f32,
+}
+
+#[derive(Deserialize, Debug)]
 struct TextConfigJson {
     hidden_size: usize,
     num_hidden_layers: usize,
@@ -237,8 +268,9 @@ struct TextConfigJson {
     #[serde(default)]
     max_position_embeddings: usize,
     #[serde(default)]
-    tie_word_embeddings: bool,
-    eos_token_id: EosTokenIds,
+    tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    eos_token_id: Option<EosTokenIds>,
     num_experts: usize,
     num_experts_per_tok: usize,
     moe_intermediate_size: usize,
@@ -248,7 +280,9 @@ struct TextConfigJson {
     num_attention_heads: usize,
     num_key_value_heads: usize,
     head_dim: usize,
-    rope_parameters: RopeParameters,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
+    rope_parameters: RopeParametersJson,
     linear_num_key_heads: usize,
     linear_num_value_heads: usize,
     linear_key_head_dim: usize,
@@ -256,7 +290,8 @@ struct TextConfigJson {
     linear_conv_kernel_dim: usize,
     #[serde(default)]
     output_gate_type: Option<String>,
-    hidden_act: String,
+    #[serde(default)]
+    hidden_act: Option<String>,
     hc_count: usize,
     hc_lowrank: usize,
     #[serde(default)]
@@ -272,10 +307,17 @@ struct TextConfigJson {
     #[serde(default = "default_split_ngram_parts")]
     split_ngram_parts: usize,
     indexer_n_heads: usize,
+    #[serde(default = "default_one")]
     indexer_kv_heads: usize,
     indexer_head_dim: usize,
     indexer_budget: usize,
     indexer_compress_ratio: usize,
+    #[serde(default)]
+    mtp: Option<TextMtpJson>,
+}
+
+fn default_one() -> usize {
+    1
 }
 
 fn default_true() -> bool {
@@ -537,10 +579,24 @@ struct VisionConfigJson {
 }
 
 #[derive(Deserialize)]
+struct OmlxQuantJson {
+    bits: usize,
+    group_size: usize,
+    mode: String,
+}
+
+#[derive(Deserialize)]
 struct WrapperJson {
     model_type: String,
     text_config: TextConfigJson,
-    lily: LilyJson,
+    #[serde(default)]
+    lily: Option<LilyJson>,
+    #[serde(default)]
+    quantization: Option<OmlxQuantJson>,
+    #[serde(default)]
+    tie_word_embeddings: Option<bool>,
+    #[serde(default)]
+    eos_token_id: Option<EosTokenIds>,
     #[serde(default)]
     vision_config: Option<VisionConfigJson>,
     #[serde(default)]
@@ -553,8 +609,10 @@ struct WrapperJson {
     vision_end_token_id: Option<u32>,
 }
 
-/// The tensor name prefix of the vision tower.
+/// The tensor name prefix of the vision tower in lily checkpoints.
 pub const VISION_PREFIX: &str = "model.visual.";
+/// The tensor name prefix of the vision tower in oMLX checkpoints.
+pub const OMLX_VISION_PREFIX: &str = "vision_tower.";
 
 pub const FORMAT: &str = "qwen4_exp-affine-v1";
 
@@ -649,6 +707,8 @@ pub struct Qwen4ExpConfig {
     /// A GGUF checkpoint's routed down rows' stored width (ds4 pads 640 to
     /// 768 values); `None` for lily's checkpoints.
     pub gguf_down_cols: Option<usize>,
+    /// Safetensors naming and metadata layout.
+    pub checkpoint_layout: CheckpointLayout,
 }
 
 impl Qwen4ExpConfig {
@@ -659,20 +719,18 @@ impl Qwen4ExpConfig {
         Self::from_json(&bytes)
     }
 
-    /// Parses and validates the contents of a converted `config.json`.
+    /// Parses and validates the contents of a converted `config.json` (lily's
+    /// `qwen4_exp-affine-v1` or oMLX/MLX `qwen4_moe`).
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         let wrapper: WrapperJson =
             serde_json::from_slice(bytes).context("parsing config.json")?;
-        ensure!(
-            wrapper.model_type == "qwen4_exp",
-            "unsupported model_type {:?}; this loader is for Qwen3.8-Flash-Next (qwen4_exp)",
-            wrapper.model_type
-        );
-        ensure!(
-            wrapper.lily.format == FORMAT,
-            "checkpoint format {:?} != {FORMAT}; re-run tools/convert",
-            wrapper.lily.format
-        );
+        let checkpoint_layout = match wrapper.model_type.as_str() {
+            "qwen4_exp" => CheckpointLayout::Lily,
+            "qwen4_moe" => CheckpointLayout::Omlx,
+            other => anyhow::bail!(
+                "unsupported model_type {other:?}; this loader is for Qwen3.8-Flash-Next (qwen4_exp) and Qwen4-35B-A3B (qwen4_moe)"
+            ),
+        };
         let t = wrapper.text_config;
         ensure!(
             t.layer_types.len() == t.num_hidden_layers,
@@ -680,142 +738,267 @@ impl Qwen4ExpConfig {
             t.layer_types.len(),
             t.num_hidden_layers
         );
-        ensure!(!t.tie_word_embeddings, "tied embeddings are not supported");
+        let tie_word_embeddings =
+            t.tie_word_embeddings.or(wrapper.tie_word_embeddings).unwrap_or(false);
+        ensure!(!tie_word_embeddings, "tied embeddings are not supported");
+        let eos_token_id = t
+            .eos_token_id
+            .or(wrapper.eos_token_id)
+            .context("config.json is missing eos_token_id")?;
         ensure!(
             t.indexer_kv_heads == 1,
             "QSA requires one indexer key head, got {}",
             t.indexer_kv_heads
         );
-        let gdn_gate =
-            match t.output_gate_type.as_deref().unwrap_or(t.hidden_act.as_str()) {
-                "silu" => GateAct::Silu,
-                "sigmoid" => GateAct::Sigmoid,
-                other => {
-                    anyhow::bail!("unsupported GDN output gate activation {other:?}")
-                }
-            };
-        let q = &wrapper.lily.quantization;
-        let quantization = QuantizationConfig {
-            group_size: q.default.group_size,
-            bits: q.default.bits,
-        };
-        ensure!(
-            quantization.bits == 4 && quantization.group_size == 64,
-            "unsupported default quantization: {} bits, group {}",
-            quantization.bits,
-            quantization.group_size
-        );
-        let storage = StoragePolicy::from_json(q)?;
-
-        let ple = match t.ple_layer_ids.as_slice() {
-            [] => None,
-            [one_indexed] => {
-                let layer = one_indexed
-                    .checked_sub(1)
-                    .context("ple_layer_ids must be one-indexed")?;
-                if layer >= t.num_hidden_layers {
-                    // Truncated checkpoints may drop the PLE layer entirely.
-                    None
-                } else {
-                    let p = wrapper.lily.ple;
-                    let heads = (t.ngram_size - 1) * t.heads_per_ngram;
-                    ensure!(
-                        p.layer_multipliers.len() == t.ngram_size
-                            && p.ngram_heads_vocab_sizes.len() == heads
-                            && p.ngram_heads_offsets.len() == heads
-                            && p.padded_vocab_size > 0,
-                        "config.json lily.ple block is incomplete"
-                    );
-                    let embed_dim = t.ple_embed_dim.unwrap_or(t.hidden_size);
-                    ensure!(
-                        embed_dim.is_multiple_of(heads),
-                        "ple_embed_dim {embed_dim} not divisible by {heads} heads"
-                    );
-                    Some(PleConfig {
-                        layer,
-                        embed_dim,
-                        conv_kernel_size: t.ple_conv_kernel_size,
-                        ngram_size: t.ngram_size,
-                        heads_per_ngram: t.heads_per_ngram,
-                        eos_token_id: t.eos_token_id.as_vec()[0],
-                        layer_multipliers: p.layer_multipliers,
-                        head_vocab_sizes: p.ngram_heads_vocab_sizes,
-                        head_offsets: p.ngram_heads_offsets,
-                        padded_vocab_size: p.padded_vocab_size,
-                        table_shards: t.split_ngram_parts,
-                        quantization: QuantizationConfig {
-                            group_size: q.ngram_embedding.group_size,
-                            bits: q.ngram_embedding.bits,
-                        },
-                    })
-                }
-            }
-            more => anyhow::bail!("only one PLE layer is supported, got {more:?}"),
-        };
-
-        let mtp = match wrapper.lily.mtp {
-            None => None,
-            Some(m) => {
-                ensure!(
-                    m.layers == 1
-                        && m.layer_types.as_slice() == [LayerType::FullAttention],
-                    "unsupported MTP head: {} layers of {:?} (lily runs one full-attention block)",
-                    m.layers,
-                    m.layer_types
-                );
-                ensure!(
-                    m.rope_theta.is_finite() && m.rope_theta > 0.0,
-                    "invalid MTP rope_theta"
-                );
-                Some(MtpConfig { layers: m.layers, rope_theta: m.rope_theta })
+        let gate_name = t
+            .output_gate_type
+            .as_deref()
+            .or(t.hidden_act.as_deref())
+            .context("config.json is missing output_gate_type and hidden_act")?;
+        let gdn_gate = match gate_name {
+            "silu" => GateAct::Silu,
+            "sigmoid" => GateAct::Sigmoid,
+            other => {
+                anyhow::bail!("unsupported GDN output gate activation {other:?}")
             }
         };
+        let partial_rotary_factor = t
+            .rope_parameters
+            .partial_rotary_factor
+            .or(t.partial_rotary_factor)
+            .context("config.json is missing partial_rotary_factor")?;
+        let rope_parameters = RopeParameters {
+            rope_theta: t.rope_parameters.rope_theta,
+            partial_rotary_factor,
+            mrope_section: t.rope_parameters.mrope_section,
+            mrope_interleaved: t.rope_parameters.mrope_interleaved,
+        };
 
-        let vision = match wrapper.lily.vision {
-            None => None,
-            Some(v) => {
+        let (quantization, storage, ple, mtp, vision) = match checkpoint_layout {
+            CheckpointLayout::Lily => {
+                let lily = wrapper
+                    .lily
+                    .context("qwen4_exp config.json is missing the lily block")?;
                 ensure!(
-                    !wrapper.lily.dropped.iter().any(|p| p == VISION_PREFIX),
-                    "config.json declares lily.vision but lists {VISION_PREFIX} in lily.dropped"
+                    lily.format == FORMAT,
+                    "checkpoint format {:?} != {FORMAT}; re-run tools/convert",
+                    lily.format
                 );
-                ensure!(
-                    v.dtype == "bf16",
-                    "unsupported vision tower storage dtype {:?} (lily loads bf16)",
-                    v.dtype
-                );
-                let vc = wrapper.vision_config.context(
-                    "config.json declares lily.vision but has no vision_config",
-                )?;
-                let token = |id: Option<u32>, name: &str| {
-                    id.with_context(|| {
-                        format!("config.json declares lily.vision but has no {name}")
-                    })
+                let q = &lily.quantization;
+                let quantization = QuantizationConfig {
+                    group_size: q.default.group_size,
+                    bits: q.default.bits,
                 };
-                Some(VisionConfig {
-                    depth: vc.depth,
-                    hidden_size: vc.hidden_size,
-                    num_heads: vc.num_heads,
-                    intermediate_size: vc.intermediate_size,
-                    patch_size: vc.patch_size,
-                    temporal_patch_size: vc.temporal_patch_size,
-                    spatial_merge_size: vc.spatial_merge_size,
-                    in_channels: vc.in_channels,
-                    num_position_embeddings: vc.num_position_embeddings,
-                    out_hidden_size: vc.out_hidden_size,
-                    hidden_act: vc.hidden_act,
-                    deepstack_visual_indexes: vc.deepstack_visual_indexes,
-                    image_token_id: token(wrapper.image_token_id, "image_token_id")?,
-                    video_token_id: token(wrapper.video_token_id, "video_token_id")?,
-                    vision_start_token_id: token(
-                        wrapper.vision_start_token_id,
-                        "vision_start_token_id",
-                    )?,
-                    vision_end_token_id: token(
-                        wrapper.vision_end_token_id,
-                        "vision_end_token_id",
-                    )?,
-                    tensors: v.tensors,
-                })
+                ensure!(
+                    quantization.bits == 4 && quantization.group_size == 64,
+                    "unsupported default quantization: {} bits, group {}",
+                    quantization.bits,
+                    quantization.group_size
+                );
+                let storage = StoragePolicy::from_json(q)?;
+                let ple = match t.ple_layer_ids.as_slice() {
+                    [] => None,
+                    [one_indexed] => {
+                        let layer = one_indexed
+                            .checked_sub(1)
+                            .context("ple_layer_ids must be one-indexed")?;
+                        if layer >= t.num_hidden_layers {
+                            // Truncated checkpoints may drop the PLE layer entirely.
+                            None
+                        } else {
+                            let p = lily.ple;
+                            let heads = (t.ngram_size - 1) * t.heads_per_ngram;
+                            ensure!(
+                                p.layer_multipliers.len() == t.ngram_size
+                                    && p.ngram_heads_vocab_sizes.len() == heads
+                                    && p.ngram_heads_offsets.len() == heads
+                                    && p.padded_vocab_size > 0,
+                                "config.json lily.ple block is incomplete"
+                            );
+                            let embed_dim = t.ple_embed_dim.unwrap_or(t.hidden_size);
+                            ensure!(
+                                embed_dim.is_multiple_of(heads),
+                                "ple_embed_dim {embed_dim} not divisible by {heads} heads"
+                            );
+                            Some(PleConfig {
+                                layer,
+                                embed_dim,
+                                conv_kernel_size: t.ple_conv_kernel_size,
+                                ngram_size: t.ngram_size,
+                                heads_per_ngram: t.heads_per_ngram,
+                                eos_token_id: eos_token_id.as_vec()[0],
+                                layer_multipliers: p.layer_multipliers,
+                                head_vocab_sizes: p.ngram_heads_vocab_sizes,
+                                head_offsets: p.ngram_heads_offsets,
+                                padded_vocab_size: p.padded_vocab_size,
+                                table_shards: t.split_ngram_parts,
+                                quantization: QuantizationConfig {
+                                    group_size: q.ngram_embedding.group_size,
+                                    bits: q.ngram_embedding.bits,
+                                },
+                            })
+                        }
+                    }
+                    more => {
+                        anyhow::bail!("only one PLE layer is supported, got {more:?}")
+                    }
+                };
+                let mtp = match lily.mtp {
+                    None => None,
+                    Some(m) => {
+                        ensure!(
+                            m.layers == 1
+                                && m.layer_types.as_slice()
+                                    == [LayerType::FullAttention],
+                            "unsupported MTP head: {} layers of {:?} (lily runs one full-attention block)",
+                            m.layers,
+                            m.layer_types
+                        );
+                        ensure!(
+                            m.rope_theta.is_finite() && m.rope_theta > 0.0,
+                            "invalid MTP rope_theta"
+                        );
+                        Some(MtpConfig { layers: m.layers, rope_theta: m.rope_theta })
+                    }
+                };
+                let vision = match lily.vision {
+                    None => None,
+                    Some(v) => {
+                        ensure!(
+                            !lily.dropped.iter().any(|p| p == VISION_PREFIX),
+                            "config.json declares lily.vision but lists {VISION_PREFIX} in lily.dropped"
+                        );
+                        ensure!(
+                            v.dtype == "bf16",
+                            "unsupported vision tower storage dtype {:?} (lily loads bf16)",
+                            v.dtype
+                        );
+                        let vc = wrapper.vision_config.context(
+                            "config.json declares lily.vision but has no vision_config",
+                        )?;
+                        let token = |id: Option<u32>, name: &str| {
+                            id.with_context(|| {
+                                format!(
+                                    "config.json declares lily.vision but has no {name}"
+                                )
+                            })
+                        };
+                        Some(VisionConfig {
+                            depth: vc.depth,
+                            hidden_size: vc.hidden_size,
+                            num_heads: vc.num_heads,
+                            intermediate_size: vc.intermediate_size,
+                            patch_size: vc.patch_size,
+                            temporal_patch_size: vc.temporal_patch_size,
+                            spatial_merge_size: vc.spatial_merge_size,
+                            in_channels: vc.in_channels,
+                            num_position_embeddings: vc.num_position_embeddings,
+                            out_hidden_size: vc.out_hidden_size,
+                            hidden_act: vc.hidden_act,
+                            deepstack_visual_indexes: vc.deepstack_visual_indexes,
+                            image_token_id: token(
+                                wrapper.image_token_id,
+                                "image_token_id",
+                            )?,
+                            video_token_id: token(
+                                wrapper.video_token_id,
+                                "video_token_id",
+                            )?,
+                            vision_start_token_id: token(
+                                wrapper.vision_start_token_id,
+                                "vision_start_token_id",
+                            )?,
+                            vision_end_token_id: token(
+                                wrapper.vision_end_token_id,
+                                "vision_end_token_id",
+                            )?,
+                            tensors: v.tensors,
+                        })
+                    }
+                };
+                (quantization, storage, ple, mtp, vision)
+            }
+            CheckpointLayout::Omlx => {
+                let q = wrapper
+                    .quantization
+                    .context("qwen4_moe config.json is missing quantization")?;
+                ensure!(
+                    q.mode == "affine",
+                    "unsupported qwen4_moe quantization mode {:?}; expected \"affine\"",
+                    q.mode
+                );
+                ensure!(
+                    matches!(q.bits, 4 | 8)
+                        && q.group_size.is_power_of_two()
+                        && q.group_size >= 8,
+                    "unsupported qwen4_moe quantization: {} bits, group {}",
+                    q.bits,
+                    q.group_size
+                );
+                let quantization =
+                    QuantizationConfig { group_size: q.group_size, bits: q.bits };
+                let ple = match t.ple_layer_ids.as_slice() {
+                    [] => None,
+                    [one_indexed] => {
+                        let layer = one_indexed
+                            .checked_sub(1)
+                            .context("ple_layer_ids must be one-indexed")?;
+                        if layer >= t.num_hidden_layers {
+                            None
+                        } else {
+                            let heads = (t.ngram_size - 1) * t.heads_per_ngram;
+                            let embed_dim = t.ple_embed_dim.unwrap_or(t.hidden_size);
+                            ensure!(
+                                embed_dim.is_multiple_of(heads),
+                                "ple_embed_dim {embed_dim} not divisible by {heads} heads"
+                            );
+                            // oMLX checkpoints store the PLE hashing constants,
+                            // weight_scale, and shard row counts in safetensors;
+                            // `weights::load` fills these fields in from the file.
+                            Some(PleConfig {
+                                layer,
+                                embed_dim,
+                                conv_kernel_size: t.ple_conv_kernel_size,
+                                ngram_size: t.ngram_size,
+                                heads_per_ngram: t.heads_per_ngram,
+                                eos_token_id: eos_token_id.as_vec()[0],
+                                layer_multipliers: Vec::new(),
+                                head_vocab_sizes: Vec::new(),
+                                head_offsets: Vec::new(),
+                                padded_vocab_size: 0,
+                                table_shards: t.split_ngram_parts,
+                                quantization,
+                            })
+                        }
+                    }
+                    more => {
+                        anyhow::bail!("only one PLE layer is supported, got {more:?}")
+                    }
+                };
+                let mtp = match t.mtp {
+                    None => None,
+                    Some(m) => {
+                        ensure!(
+                            m.num_hidden_layers == 1
+                                && m.layer_types.as_slice()
+                                    == [LayerType::FullAttention],
+                            "unsupported MTP head: {} layers of {:?} (lily runs one full-attention block)",
+                            m.num_hidden_layers,
+                            m.layer_types
+                        );
+                        ensure!(
+                            m.rope_theta.is_finite() && m.rope_theta > 0.0,
+                            "invalid MTP rope_theta"
+                        );
+                        Some(MtpConfig {
+                            layers: m.num_hidden_layers,
+                            rope_theta: m.rope_theta,
+                        })
+                    }
+                };
+                // oMLX vision towers live under `vision_tower.*` and are skipped
+                // cleanly in this loader until vision mapping is added.
+                (quantization, StoragePolicy::Q4, ple, mtp, None)
             }
         };
 
@@ -826,7 +1009,7 @@ impl Qwen4ExpConfig {
             vocab_size: t.vocab_size,
             rms_norm_eps: t.rms_norm_eps,
             max_position_embeddings: t.max_position_embeddings,
-            eos_token_id: t.eos_token_id,
+            eos_token_id,
             num_experts: t.num_experts,
             num_experts_per_tok: t.num_experts_per_tok,
             moe_intermediate_size: t.moe_intermediate_size,
@@ -835,7 +1018,7 @@ impl Qwen4ExpConfig {
             num_attention_heads: t.num_attention_heads,
             num_key_value_heads: t.num_key_value_heads,
             head_dim: t.head_dim,
-            rope_parameters: t.rope_parameters,
+            rope_parameters,
             linear_num_key_heads: t.linear_num_key_heads,
             linear_num_value_heads: t.linear_num_value_heads,
             linear_key_head_dim: t.linear_key_head_dim,
@@ -856,6 +1039,7 @@ impl Qwen4ExpConfig {
             mtp,
             vision,
             gguf_down_cols: None,
+            checkpoint_layout,
         };
         config.validate_flash_next()?;
         config.validate_vision()?;
@@ -944,7 +1128,10 @@ impl Qwen4ExpConfig {
         if let Some(ple) = &self.ple {
             let expected_head_dim = self.hidden_size / 16;
             let affine_ok = ple.table_shards == 0
-                || (ple.quantization.bits == 4 && ple.quantization.group_size == 32);
+                || (matches!(ple.quantization.bits, 4 | 8)
+                    && ple.quantization.group_size.is_power_of_two()
+                    && ple.quantization.group_size >= 8
+                    && expected_head_dim.is_multiple_of(ple.quantization.group_size));
             ensure!(
                 ple.layer == 1
                     && ple.embed_dim == self.hidden_size

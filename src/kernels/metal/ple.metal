@@ -45,6 +45,41 @@ kernel void ple_gather_q4_bf16(device const uint*   codes  [[buffer(0)]],
     ple_store_word_q4(word, s, b, (device bfloat4*)dst, w);
 }
 
+// Dequantizes one Q8 code word (four little-endian bytes) to four BF16 values.
+static inline void ple_store_word_q8(uint word, float s, float b,
+                                     device bfloat4* out, uint w) {
+    float4 v = float4(float((word >> 0) & 0xFF), float((word >> 8) & 0xFF),
+                      float((word >> 16) & 0xFF), float((word >> 24) & 0xFF));
+    out[w] = bfloat4(v * s + b);
+}
+
+// 8-bit mirror of ple_gather_q4_bf16: one thread per (code word, head, row).
+kernel void ple_gather_q8_bf16(device const uint*   codes  [[buffer(0)]],
+                               device const bfloat* scales [[buffer(1)]],
+                               device const bfloat* biases [[buffer(2)]],
+                               device const uint*   ids    [[buffer(3)]],  // [M, NH]
+                               device bfloat*       out    [[buffer(4)]],  // [M, NH*K]
+                               constant uint&       K      [[buffer(5)]],
+                               constant uint&       GS     [[buffer(6)]],
+                               constant uint&       NH     [[buffer(7)]],
+                               uint3 gid [[thread_position_in_grid]]) {
+    const uint words = K / 4;
+    const uint w = gid.x;
+    const uint j = gid.y;
+    const uint r = gid.z;
+    if (w >= words) {
+        return;
+    }
+    const ulong row = ids[(ulong)r * NH + j];
+    const uint groups = K / GS;
+    const uint g = w / (GS / 4);
+    const float s = float(scales[row * groups + g]);
+    const float b = float(biases[row * groups + g]);
+    const uint word = codes[row * words + w];
+    device bfloat* dst = out + ((ulong)r * NH + j) * K;
+    ple_store_word_q8(word, s, b, (device bfloat4*)dst, w);
+}
+
 // gate_g = <key[r, g], query[r, g]> / sqrt(H), signed-sqrt'ed, then
 // gated[r, g*H + i] = sigmoid(gate_g) * value[r, i]. One threadgroup per (row, g).
 kernel void ple_gate_value_bf16(device const bfloat* key   [[buffer(0)]],  // [rows, G*H] normed

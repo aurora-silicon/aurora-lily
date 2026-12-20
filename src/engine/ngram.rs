@@ -371,6 +371,7 @@ enum PagedBacking {
         words: usize,
         groups: usize,
         group_size: usize,
+        bits: usize,
     },
     Gguf {
         region: Region,
@@ -497,10 +498,15 @@ impl PagedTable {
         }
         let words = words.context("no shards")?;
         let groups = groups.context("no shards")?;
+        let width = groups * group_size;
         ensure!(
-            words * (32 / Self::BITS) == groups * group_size,
-            "table width {} does not match {groups} groups of {group_size}",
-            words * (32 / Self::BITS)
+            width > 0 && words > 0 && width.is_multiple_of(words),
+            "table width ({width} from {groups} groups of {group_size}) not divisible by {words} code words"
+        );
+        let bits = 32 * words / width;
+        ensure!(
+            matches!(bits, 4 | 8) && 32 * words == bits * width,
+            "table width {width} ({words} words, {groups} groups of {group_size}) is neither 4-bit nor 8-bit affine"
         );
         Ok(Self {
             backing: PagedBacking::Affine {
@@ -509,6 +515,7 @@ impl PagedTable {
                 words,
                 groups,
                 group_size,
+                bits,
             },
         })
     }
@@ -559,8 +566,16 @@ impl PagedTable {
     /// Row width in elements.
     pub fn width(&self) -> usize {
         match &self.backing {
-            PagedBacking::Affine { words, .. } => words * (32 / Self::BITS),
+            PagedBacking::Affine { words, bits, .. } => words * (32 / bits),
             PagedBacking::Gguf { cols, .. } => *cols,
+        }
+    }
+
+    /// Affine quantization bit width (4 or 8) if this table is affine-backed.
+    pub fn affine_bits(&self) -> Option<usize> {
+        match &self.backing {
+            PagedBacking::Affine { bits, .. } => Some(*bits),
+            PagedBacking::Gguf { .. } => None,
         }
     }
 
@@ -1021,6 +1036,7 @@ enum StagedBacking {
         biases: Tensor,
         seq_ids: Tensor,
         group_size: usize,
+        bits: usize,
     },
     Gguf {
         raw: Tensor,
@@ -1046,7 +1062,7 @@ impl StagedRows {
     ) -> Result<Self> {
         ensure!(capacity > 0, "staging capacity must be nonzero");
         let backing = match &table.backing {
-            PagedBacking::Affine { words, groups, group_size, .. } => {
+            PagedBacking::Affine { words, groups, group_size, bits, .. } => {
                 let seq: Vec<u32> = (0..capacity as u32).collect();
                 StagedBacking::Affine {
                     codes: Tensor::zeros(ctx, &[capacity, *words], DType::U32)?,
@@ -1059,6 +1075,7 @@ impl StagedRows {
                         DType::U32,
                     )?,
                     group_size: *group_size,
+                    bits: *bits,
                 }
             }
             PagedBacking::Gguf { cols, row_bytes, ty, .. } => StagedBacking::Gguf {
@@ -1114,7 +1131,7 @@ impl StagedRows {
     /// The first `rows` staged rows as a table the affine gather kernel can
     /// read with `seq_ids(rows)`.
     pub fn as_table(&self, rows: usize) -> Result<QuantWeights> {
-        let StagedBacking::Affine { codes, scales, biases, group_size, .. } =
+        let StagedBacking::Affine { codes, scales, biases, group_size, bits, .. } =
             &self.backing
         else {
             anyhow::bail!("as_table called on GGUF staged n-gram rows");
@@ -1126,7 +1143,7 @@ impl StagedRows {
             scales: scales.view(0, &[rows, groups])?,
             biases: biases.view(0, &[rows, groups])?,
             group_size: *group_size,
-            bits: PagedTable::BITS,
+            bits: *bits,
         })
     }
 
@@ -1152,6 +1169,28 @@ pub fn shard_bases(prefix: &str, shards: usize) -> Vec<String> {
     (0..shards)
         .map(|i| format!("{prefix}ple_embedding.ngram_embedding.shard_{i}"))
         .collect()
+}
+
+/// Prefix of the checkpoint names of oMLX/HF table shards (`.shards.{i}`).
+pub fn shard_bases_dotted(prefix: &str, shards: usize) -> Vec<String> {
+    (0..shards)
+        .map(|i| format!("{prefix}ple_embedding.ngram_embedding.shards.{i}"))
+        .collect()
+}
+
+/// Detects whether a checkpoint names its n-gram shards `.shards.{i}` (oMLX)
+/// or `.shard_{i}` (lily) and returns all shard base names.
+pub fn detect_shard_bases(
+    ckpt: &Checkpoint,
+    prefix: &str,
+    shards: usize,
+) -> Vec<String> {
+    let dotted = format!("{prefix}ple_embedding.ngram_embedding.shards.0.weight");
+    if ckpt.meta(&dotted).is_some() {
+        shard_bases_dotted(prefix, shards)
+    } else {
+        shard_bases(prefix, shards)
+    }
 }
 
 /// Which storage the loader should use for the table.

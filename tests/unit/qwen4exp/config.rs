@@ -322,3 +322,116 @@ fn checkpoint_identity_tells_conversions_apart() {
     assert!(checkpoint_identity(&empty).is_err(), "no shard at all");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn omlx_qwen4_config(bits: usize) -> Value {
+    let layer_types: Vec<&str> = (0..40)
+        .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" })
+        .collect();
+    let text_config = json!({
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "layer_types": layer_types,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "partial_rotary_factor": 0.25,
+        "rope_parameters": {
+            "rope_theta": 10000000.0,
+            "mrope_section": [11, 11, 10],
+            "mrope_interleaved": true,
+        },
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_value_head_dim": 128,
+        "output_gate_type": "sigmoid",
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "indexer_n_heads": 4,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": 2048,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "split_ngram_parts": 128,
+        "mtp": {
+            "num_hidden_layers": 1,
+            "layer_types": ["full_attention"],
+            "rope_theta": 10000000.0,
+        },
+        "vocab_size": 248320,
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 1048576,
+    });
+    let vision_config = json!({
+        "depth": 27,
+        "hidden_size": 1152,
+        "num_heads": 16,
+        "intermediate_size": 4304,
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "spatial_merge_size": 2,
+        "in_channels": 3,
+        "num_position_embeddings": 2304,
+        "out_hidden_size": 2048,
+        "hidden_act": "gelu_pytorch_tanh",
+    });
+    json!({
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "tie_word_embeddings": false,
+        "eos_token_id": [248046, 248044],
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "quantization": {
+            "group_size": 64,
+            "bits": bits,
+            "mode": "affine",
+            "language_model.lm_head": {"bits": if bits == 4 { 6 } else { 8 }, "group_size": if bits == 4 { 64 } else { 128 }, "mode": "affine"},
+        },
+        "text_config": text_config,
+        "vision_config": vision_config,
+    })
+}
+
+#[test]
+fn omlx_qwen4_moe_configs_parse_for_oq8e_and_oq4e() {
+    for bits in [8usize, 4usize] {
+        let cfg = parse(&omlx_qwen4_config(bits)).expect("omlx config parses");
+        assert_eq!(cfg.checkpoint_layout, CheckpointLayout::Omlx);
+        assert_eq!(cfg.hidden_size, 2048);
+        assert_eq!(cfg.num_hidden_layers, 40);
+        assert_eq!(cfg.gdn_gate, GateAct::Sigmoid);
+        assert_eq!(cfg.quantization.bits, bits);
+        assert_eq!(cfg.quantization.group_size, 64);
+        assert_eq!(cfg.rotary_dim(), 64);
+        assert_eq!(cfg.eos_token_id.as_vec(), vec![248046, 248044]);
+        assert!(cfg.vision.is_none(), "omlx vision is skipped");
+        let mtp = cfg.mtp.expect("mtp config");
+        assert_eq!(mtp.layers, 1);
+        assert_eq!(mtp.rope_theta, 10_000_000.0);
+        let ple = cfg.ple.as_ref().expect("ple config");
+        assert_eq!(ple.layer, 1);
+        assert_eq!(ple.embed_dim, 2048);
+        assert_eq!(ple.ngram_heads(), 16);
+        assert_eq!(ple.head_dim(), 128);
+        assert_eq!(ple.table_shards, 128);
+        assert_eq!(ple.padded_vocab_size, 0, "filled from safetensors on load");
+    }
+    let mut bad = omlx_qwen4_config(8);
+    bad["quantization"]["mode"] = json!("mxfp4");
+    assert!(error_of(&bad).contains("affine"));
+    let mut no_lily = fixture();
+    no_lily.as_object_mut().unwrap().remove("lily");
+    assert!(error_of(&no_lily).contains("lily block"));
+}

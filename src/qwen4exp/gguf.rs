@@ -377,6 +377,7 @@ pub fn config_from_metadata(g: &dyn Meta, down_cols: usize) -> Result<Qwen4ExpCo
         mtp: (nextn > 0).then_some(MtpConfig { layers: nextn, rope_theta: theta }),
         vision: None,
         gguf_down_cols: Some(down_cols),
+        checkpoint_layout: super::config::CheckpointLayout::Lily,
     };
     config.validate_flash_next()?;
     Ok(config)

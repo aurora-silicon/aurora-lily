@@ -202,7 +202,7 @@ fn to_dtype(dtype: &SafetensorsDType) -> Result<DType> {
         SafetensorsDType::BF16 => Ok(DType::BF16),
         SafetensorsDType::F32 => Ok(DType::F32),
         SafetensorsDType::U32 => Ok(DType::U32),
-        SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => {
+        SafetensorsDType::U8 | SafetensorsDType::F8E4M3 | SafetensorsDType::I64 => {
             anyhow::bail!("unsupported checkpoint dtype {dtype:?}")
         }
         SafetensorsDType::Other(s) => anyhow::bail!("unsupported checkpoint dtype {s}"),
@@ -219,9 +219,9 @@ pub(crate) type BitsPolicy<'a> = Box<dyn Fn(&[&str]) -> usize + 'a>;
 pub(crate) struct Loader<'a> {
     ctx: &'a MetalContext,
     ckpt: Checkpoint,
-    quant: QuantizationConfig,
     skip_prefixes: &'static [&'static str],
     expected_bits: BitsPolicy<'a>,
+    infer_bits: bool,
     consumed: RefCell<HashSet<String>>,
 }
 
@@ -229,18 +229,26 @@ impl<'a> Loader<'a> {
     pub(crate) fn new(
         ctx: &'a MetalContext,
         ckpt: Checkpoint,
-        quant: QuantizationConfig,
+        _quant: QuantizationConfig,
         skip_prefixes: &'static [&'static str],
         expected_bits: BitsPolicy<'a>,
     ) -> Self {
         Self {
             ctx,
             ckpt,
-            quant,
             skip_prefixes,
             expected_bits,
+            infer_bits: false,
             consumed: RefCell::new(HashSet::new()),
         }
+    }
+
+    /// Infer each projection's bit width directly from its packed `.weight`
+    /// shape instead of checking `expected_bits` (for oMLX/MLX checkpoints
+    /// whose per-tensor quantization varies by layer).
+    pub(crate) fn with_inferred_bits(mut self) -> Self {
+        self.infer_bits = true;
+        self
     }
 }
 
@@ -338,68 +346,344 @@ impl Loader<'_> {
         Tensor::from_buffer(buf, &[rows, k], dtype)
     }
 
-    /// Loads one quantized projection, or several fused along the output dim,
-    /// at the loader's default group size.
-    pub(crate) fn linear(&self, bases: &[&str], k: usize) -> Result<LinearWeights> {
-        self.linear_grouped(bases, k, self.quant.group_size)
+    /// Reads a 1D `I64` metadata tensor (e.g. oMLX PLE hashing constants),
+    /// validates non-negative values, and returns them as `Vec<u64>`.
+    pub(crate) fn read_i64_as_u64(
+        &self,
+        name: &str,
+        expected_len: usize,
+    ) -> Result<Vec<u64>> {
+        self.consumed.borrow_mut().insert(name.to_string());
+        let meta = self
+            .ckpt
+            .meta(name)
+            .with_context(|| format!("tensor {name} not in checkpoint"))?;
+        ensure!(
+            meta.dtype == SafetensorsDType::I64,
+            "{name} is {:?}, expected I64",
+            meta.dtype
+        );
+        ensure!(
+            meta.shape == [expected_len],
+            "{name} shape {:?} != expected [{expected_len}]",
+            meta.shape
+        );
+        let bytes = self.ckpt.read(name)?;
+        let mut out = Vec::with_capacity(expected_len);
+        for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+            let v = i64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+            ensure!(v >= 0, "{name}[{i}] = {v} must be non-negative");
+            out.push(v as u64);
+        }
+        Ok(out)
     }
 
-    /// [`Self::linear`] with an explicit quantization group size, for the few
-    /// tensors whose row width is not a multiple of the default group.
+    /// Consumes a scalar BF16 `weight_scale` tensor and verifies it equals 1.0.
+    pub(crate) fn check_weight_scale_one(&self, name: &str) -> Result<()> {
+        self.consumed.borrow_mut().insert(name.to_string());
+        let meta = self
+            .ckpt
+            .meta(name)
+            .with_context(|| format!("tensor {name} not in checkpoint"))?;
+        ensure!(
+            meta.dtype == SafetensorsDType::BF16,
+            "{name} is {:?}, expected BF16",
+            meta.dtype
+        );
+        ensure!(
+            meta.shape.iter().product::<usize>() == 1,
+            "{name} shape {:?} is not a scalar",
+            meta.shape
+        );
+        let bytes = self.ckpt.read(name)?;
+        let val = bf16::from_le_bytes(bytes[..2].try_into().expect("2 bytes")).to_f32();
+        ensure!(
+            (val - 1.0).abs() < 1e-6,
+            "{name} = {val}; only weight_scale == 1.0 is supported"
+        );
+        Ok(())
+    }
+
+    /// Loads an unquantized BF16 `[rows, cols]` projection as a single-part
+    /// [`LinearWeights::Gguf`] (`GgmlType::Bf16`) so existing BF16 dispatch
+    /// paths handle it without new kernels.
+    pub(crate) fn linear_bf16(
+        &self,
+        base: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<LinearWeights> {
+        let name = format!("{base}.weight");
+        let t = self.tensor(&name)?;
+        ensure!(t.dtype() == DType::BF16, "{name} must be BF16, got {:?}", t.dtype());
+        expect_shape(&t, &[rows, cols], &name)?;
+        let q = crate::kernels::qwen_gguf::QWeight::new(
+            t,
+            crate::gguf::GgmlType::Bf16,
+            cols,
+            rows,
+        )?;
+        Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
+    }
+
+    /// Loads several `[n_i, k]` BF16 tensors with possibly different group sizes
+    /// (all powers of two `>= min_gs`) into one `[sum(n_i), k / min_gs]` buffer,
+    /// repeating each coarser group value `gs_i / min_gs` times so fused
+    /// projections remain mathematically bit-identical.
+    fn concat_rows_upscaled(
+        &self,
+        names: &[String],
+        group_sizes: &[usize],
+        min_gs: usize,
+        k: usize,
+    ) -> Result<Tensor> {
+        let target_cols = k / min_gs;
+        let mut total_rows = 0usize;
+        let mut meta_rows = Vec::with_capacity(names.len());
+        for (name, &gs) in names.iter().zip(group_sizes) {
+            self.consumed.borrow_mut().insert(name.clone());
+            let meta = self
+                .ckpt
+                .meta(name)
+                .with_context(|| format!("tensor {name} not in checkpoint"))?;
+            let d = to_dtype(&meta.dtype)?;
+            ensure!(d == DType::BF16, "{name} must be BF16, got {d:?}");
+            let src_cols = k / gs;
+            ensure!(
+                meta.shape.len() >= 2 && *meta.shape.last().expect("shape") == src_cols,
+                "{name} shape {:?} not [.., {src_cols}]",
+                meta.shape
+            );
+            let rows = meta.shape[..meta.shape.len() - 1].iter().product::<usize>();
+            meta_rows.push((rows, src_cols, gs / min_gs));
+            total_rows += rows;
+        }
+        let buf = self.ctx.new_buffer(total_rows * target_cols * DType::BF16.size())?;
+        let mut byte_offset = 0usize;
+        for (name, (rows, src_cols, repeat)) in names.iter().zip(meta_rows) {
+            let dst_bytes = rows * target_cols * 2;
+            if repeat == 1 {
+                self.ckpt.read_with(name, |meta| {
+                    let start = byte_offset;
+                    // SAFETY: freshly allocated shared buffer; [start, start + byte_len)
+                    // is this tensor's disjoint row range.
+                    Ok(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            buf.contents().as_ptr().cast::<u8>().add(start),
+                            meta.byte_len(),
+                        )
+                    })
+                })?;
+            } else {
+                let raw = self.ckpt.read(name)?;
+                // SAFETY: freshly allocated shared buffer; [byte_offset, byte_offset + dst_bytes)
+                // is this tensor's disjoint row range.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        buf.contents().as_ptr().cast::<u8>().add(byte_offset),
+                        dst_bytes,
+                    )
+                };
+                upscale_bf16_groups(&raw, dst, rows, src_cols, repeat);
+            }
+            byte_offset += dst_bytes;
+        }
+        Tensor::from_buffer(buf, &[total_rows, target_cols], DType::BF16)
+    }
+
+    /// Loads one quantized projection, or several fused along the output dim,
+    /// inferring each tensor's group size from its `.scales` shape. Mixed group
+    /// sizes are upscaled to the minimum group size; 6-bit affine codes are
+    /// unpacked losslessly to 8-bit.
+    pub(crate) fn linear(&self, bases: &[&str], k: usize) -> Result<LinearWeights> {
+        self.linear_inner(bases, k, None)
+    }
+
+    /// [`Self::linear`] requiring an explicit quantization group size.
     pub(crate) fn linear_grouped(
         &self,
         bases: &[&str],
         k: usize,
         group_size: usize,
     ) -> Result<LinearWeights> {
+        self.linear_inner(bases, k, Some(group_size))
+    }
+
+    fn linear_inner(
+        &self,
+        bases: &[&str],
+        k: usize,
+        explicit_gs: Option<usize>,
+    ) -> Result<LinearWeights> {
+        ensure!(!bases.is_empty(), "empty projection fuse list");
         let weights: Vec<String> =
             bases.iter().map(|b| format!("{b}.weight")).collect();
+        let scales: Vec<String> = bases.iter().map(|b| format!("{b}.scales")).collect();
+        let biases: Vec<String> = bases.iter().map(|b| format!("{b}.biases")).collect();
         ensure!(
-            self.ckpt.meta(&format!("{}.scales", bases[0])).is_some(),
+            self.ckpt.meta(&scales[0]).is_some(),
             "{} is not an MLX quantized projection",
             bases[0]
         );
-        let q = QuantizationConfig { group_size, bits: self.quant.bits };
+        ensure!(k.is_multiple_of(8), "in_features {k} not divisible by 8");
+
+        let mut src_bits = Vec::with_capacity(bases.len());
+        let mut group_sizes = Vec::with_capacity(bases.len());
+        let mut rows_per_part = Vec::with_capacity(bases.len());
+        let mut total_rows = 0usize;
+        let mut target_bits: Option<usize> = None;
+
+        for i in 0..bases.len() {
+            let wm = self
+                .ckpt
+                .meta(&weights[i])
+                .with_context(|| format!("tensor {} not in checkpoint", weights[i]))?;
+            let sm = self
+                .ckpt
+                .meta(&scales[i])
+                .with_context(|| format!("tensor {} not in checkpoint", scales[i]))?;
+            let bm = self
+                .ckpt
+                .meta(&biases[i])
+                .with_context(|| format!("tensor {} not in checkpoint", biases[i]))?;
+            ensure!(wm.dtype == SafetensorsDType::U32, "quantized codes must be U32");
+            ensure!(
+                sm.dtype == SafetensorsDType::BF16
+                    && bm.dtype == SafetensorsDType::BF16,
+                "quantized scales/biases must be BF16"
+            );
+            ensure!(
+                wm.shape.len() >= 2 && sm.shape.len() >= 2 && bm.shape == sm.shape,
+                "{}: quantized shapes must be [.., cols] with matching scales/biases",
+                bases[i]
+            );
+            let w_rows: usize = wm.shape[..wm.shape.len() - 1].iter().product();
+            let s_rows: usize = sm.shape[..sm.shape.len() - 1].iter().product();
+            ensure!(
+                w_rows == s_rows,
+                "{}: weight rows {w_rows} != scale rows {s_rows}",
+                bases[i]
+            );
+            let cols = *wm.shape.last().expect("shape");
+            let b_raw =
+                if cols > 0 && k.is_multiple_of(cols) && matches!(32 * cols / k, 4 | 8)
+                {
+                    32 * cols / k
+                } else if 32 * cols == 6 * k && k.is_multiple_of(16) {
+                    6
+                } else {
+                    anyhow::bail!(
+                        "cannot infer bit width for {} ({cols} packed cols, in={k})",
+                        weights[i]
+                    );
+                };
+            let b_eff = if b_raw == 6 { 8 } else { b_raw };
+            if let Some(prev) = target_bits {
+                ensure!(
+                    prev == b_eff,
+                    "{}: effective bit width {b_eff} mismatches {prev} in fuse",
+                    bases[i]
+                );
+            } else {
+                target_bits = Some(b_eff);
+            }
+            let s_cols = *sm.shape.last().expect("shape");
+            ensure!(
+                s_cols > 0 && k.is_multiple_of(s_cols),
+                "{}: in_features {k} not divisible by scale cols {s_cols}",
+                bases[i]
+            );
+            let gs = k / s_cols;
+            ensure!(
+                gs.is_power_of_two() && gs >= 8,
+                "{}: inferred group size {gs} must be a power of 2 >= 8",
+                bases[i]
+            );
+            if let Some(req) = explicit_gs {
+                ensure!(
+                    gs == req,
+                    "{}: inferred group size {gs} != expected {req}",
+                    bases[i]
+                );
+            }
+            src_bits.push((b_raw, cols));
+            group_sizes.push(gs);
+            rows_per_part.push(w_rows);
+            total_rows += w_rows;
+        }
+
+        let bits = target_bits.expect("non-empty bases");
+        if !self.infer_bits {
+            let expected_bits = (self.expected_bits)(bases);
+            ensure!(
+                src_bits[0].0 == expected_bits,
+                "{} uses {}-bit storage; expected {expected_bits}-bit for this projection",
+                weights[0],
+                src_bits[0].0
+            );
+        }
+        let min_gs = *group_sizes.iter().min().expect("non-empty bases");
         ensure!(
-            k.is_multiple_of(q.group_size) && k.is_multiple_of(8),
-            "in_features {k} not divisible by group size {} / packing",
-            q.group_size
+            k.is_multiple_of(min_gs),
+            "in_features {k} not divisible by group size {min_gs}"
         );
-        // Per-tensor bit width is inferred from the packed width so router /
-        // shared-expert-gate tensors that mlx keeps at 8 bits load correctly
-        // regardless of the config's global `bits`.
-        let meta = self
-            .ckpt
-            .meta(&weights[0])
-            .with_context(|| format!("tensor {} not in checkpoint", weights[0]))?;
-        let cols = *meta.shape.last().expect("shape");
-        ensure!(
-            k.is_multiple_of(cols) && matches!(32 * cols / k, 4 | 8),
-            "cannot infer bit width for {} ({cols} packed cols, in={k})",
-            weights[0]
-        );
-        let bits = 32 * cols / k;
-        let expected_bits = (self.expected_bits)(bases);
-        ensure!(
-            bits == expected_bits,
-            "{} uses {bits}-bit storage; expected {expected_bits}-bit for this projection",
-            weights[0]
-        );
-        let scales: Vec<String> = bases.iter().map(|b| format!("{b}.scales")).collect();
-        let biases: Vec<String> = bases.iter().map(|b| format!("{b}.biases")).collect();
-        let codes = self.concat_rows(&weights, cols)?;
-        let scales = self.concat_rows(&scales, k / q.group_size)?;
-        let biases = self.concat_rows(&biases, k / q.group_size)?;
-        ensure!(codes.dtype() == DType::U32, "quantized codes must be U32");
-        ensure!(
-            scales.dtype() == DType::BF16 && biases.dtype() == DType::BF16,
-            "quantized scales/biases must be BF16"
-        );
+
+        let codes = if src_bits.iter().any(|&(b, _)| b == 6) {
+            let dst_words = k / 4;
+            let buf =
+                self.ctx.new_buffer(total_rows * dst_words * DType::U32.size())?;
+            let mut byte_offset = 0usize;
+            for i in 0..bases.len() {
+                self.consumed.borrow_mut().insert(weights[i].clone());
+                let (b_raw, _) = src_bits[i];
+                let rows = rows_per_part[i];
+                let dst_bytes = rows * dst_words * 4;
+                if b_raw == 6 {
+                    let raw = self.ckpt.read(&weights[i])?;
+                    // SAFETY: freshly allocated shared buffer; disjoint row range.
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            buf.contents().as_ptr().cast::<u8>().add(byte_offset),
+                            dst_bytes,
+                        )
+                    };
+                    unpack_q6_to_q8_bytes(&raw, dst, rows, k)?;
+                } else {
+                    self.ckpt.read_with(&weights[i], |meta| {
+                        let start = byte_offset;
+                        // SAFETY: freshly allocated shared buffer; disjoint row range.
+                        Ok(unsafe {
+                            core::slice::from_raw_parts_mut(
+                                buf.contents().as_ptr().cast::<u8>().add(start),
+                                meta.byte_len(),
+                            )
+                        })
+                    })?;
+                }
+                byte_offset += dst_bytes;
+            }
+            Tensor::from_buffer(buf, &[total_rows, dst_words], DType::U32)?
+        } else {
+            self.concat_rows(&weights, src_bits[0].1)?
+        };
+
+        let (scales, biases) = if group_sizes.iter().all(|&g| g == min_gs) {
+            let target_cols = k / min_gs;
+            (
+                self.concat_rows(&scales, target_cols)?,
+                self.concat_rows(&biases, target_cols)?,
+            )
+        } else {
+            (
+                self.concat_rows_upscaled(&scales, &group_sizes, min_gs, k)?,
+                self.concat_rows_upscaled(&biases, &group_sizes, min_gs, k)?,
+            )
+        };
         Ok(LinearWeights::Affine(QuantWeights {
             codes,
             scales,
             biases,
-            group_size: q.group_size,
+            group_size: min_gs,
             bits,
         }))
     }
@@ -461,4 +745,73 @@ impl Loader<'_> {
 pub(crate) fn expect_shape(t: &Tensor, shape: &[usize], name: &str) -> Result<()> {
     ensure!(t.shape() == shape, "{name} shape {:?} != expected {shape:?}", t.shape());
     Ok(())
+}
+
+/// Losslessly unpacks MLX 6-bit affine codes (little-endian 16 codes per 3
+/// `u32` words = 12 bytes) into 8-bit affine codes (1 byte per element, 4
+/// elements per `u32` word, keeping identical scales and biases).
+pub(crate) fn unpack_q6_to_q8_bytes(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(k.is_multiple_of(16), "6-bit unpack requires k ({k}) divisible by 16");
+    let src_row_bytes = (k / 16) * 12;
+    let dst_row_bytes = k;
+    ensure!(
+        src.len() == rows * src_row_bytes,
+        "6-bit source len {} != expected {}",
+        src.len(),
+        rows * src_row_bytes
+    );
+    ensure!(
+        dst.len() == rows * dst_row_bytes,
+        "8-bit dest len {} != expected {}",
+        dst.len(),
+        rows * dst_row_bytes
+    );
+    for (src_chunk, dst_chunk) in src.chunks_exact(12).zip(dst.chunks_exact_mut(16)) {
+        let w0 = u32::from_le_bytes(src_chunk[0..4].try_into().expect("4 bytes"));
+        let w1 = u32::from_le_bytes(src_chunk[4..8].try_into().expect("4 bytes"));
+        let w2 = u32::from_le_bytes(src_chunk[8..12].try_into().expect("4 bytes"));
+        dst_chunk[0] = (w0 & 0x3F) as u8;
+        dst_chunk[1] = ((w0 >> 6) & 0x3F) as u8;
+        dst_chunk[2] = ((w0 >> 12) & 0x3F) as u8;
+        dst_chunk[3] = ((w0 >> 18) & 0x3F) as u8;
+        dst_chunk[4] = ((w0 >> 24) & 0x3F) as u8;
+        dst_chunk[5] = (((w0 >> 30) | (w1 << 2)) & 0x3F) as u8;
+        dst_chunk[6] = ((w1 >> 4) & 0x3F) as u8;
+        dst_chunk[7] = ((w1 >> 10) & 0x3F) as u8;
+        dst_chunk[8] = ((w1 >> 16) & 0x3F) as u8;
+        dst_chunk[9] = ((w1 >> 22) & 0x3F) as u8;
+        dst_chunk[10] = (((w1 >> 28) | (w2 << 4)) & 0x3F) as u8;
+        dst_chunk[11] = ((w2 >> 2) & 0x3F) as u8;
+        dst_chunk[12] = ((w2 >> 8) & 0x3F) as u8;
+        dst_chunk[13] = ((w2 >> 14) & 0x3F) as u8;
+        dst_chunk[14] = ((w2 >> 20) & 0x3F) as u8;
+        dst_chunk[15] = ((w2 >> 26) & 0x3F) as u8;
+    }
+    Ok(())
+}
+
+/// Repeats each BF16 group value in `[rows, src_cols]` `repeat` times along
+/// the group axis into `[rows, src_cols * repeat]` (raw little-endian bytes).
+pub(crate) fn upscale_bf16_groups(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    src_cols: usize,
+    repeat: usize,
+) {
+    debug_assert_eq!(src.len(), rows * src_cols * 2);
+    debug_assert_eq!(dst.len(), rows * src_cols * repeat * 2);
+    let mut out = dst.chunks_exact_mut(2);
+    for elem in src.chunks_exact(2) {
+        for _ in 0..repeat {
+            if let Some(d) = out.next() {
+                d.copy_from_slice(elem);
+            }
+        }
+    }
 }
