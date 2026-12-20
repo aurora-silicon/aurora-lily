@@ -207,6 +207,81 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// Fused unpack-and-accumulate a contiguous channel slice
+// `ch_offset..ch_offset + out_c` from an ANE 64B-row-strided FP16 surface
+// [1, total_c, 1, chunk_m] into row-major F32 [m, out_c]:
+//   dst[r, c] += float(src[ch_offset + c, r])
+// Used by channel-split concurrent GPU + ANE FFN prefill to fold the ANE's
+// partial down projection directly into the GPU slice's output buffer with
+// zero extra full-tensor scratch or separate add dispatch.
+// 32x32 shared-memory tiled transpose (8x32 threads, 4 elems/thread).
+// Buffers: 0 src (FP16 surface), 1 dst (F32 [m, out_c], read-modify-write).
+// Params: 2 m, 3 out_c, 4 src_stride_u16, 5 ch_offset.
+// Grid::Threadgroups { groups: (ceil(m/32), ceil(out_c/32), 1), threadgroup: (8, 32, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_unpack_add_f16_to_f32
+shared float16_t tile[32][33];
+
+void main() {
+    uint m = arg_u32(2);
+    uint out_c = arg_u32(3);
+    uint src_stride_u16 = arg_u32(4);
+    uint ch_offset = arg_u32(5);
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint br = threadgroup_position_in_grid.x * 32u;
+    uint bc = threadgroup_position_in_grid.y * 32u;
+
+    uint r_in = lx * 4u;
+    uint r0 = br + r_in;
+    uint c = bc + ly;
+    if (c < out_c) {
+        uint64_t src_row = arg(0) + 2u * ((uint64_t(ch_offset) + uint64_t(c)) * uint64_t(src_stride_u16));
+        if (r0 + 4u <= m && ((src_row + 2u * uint64_t(r0)) & 3u) == 0u) {
+            f16vec4 hv = F16x4(src_row + 2u * uint64_t(r0)).v[0];
+            tile[ly][r_in + 0u] = hv.x;
+            tile[ly][r_in + 1u] = hv.y;
+            tile[ly][r_in + 2u] = hv.z;
+            tile[ly][r_in + 3u] = hv.w;
+        } else {
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint r = r0 + k;
+                if (r < m) {
+                    tile[ly][r_in + k] = F16(src_row).v[r];
+                }
+            }
+        }
+    }
+    barrier();
+
+    uint c_in = lx * 4u;
+    uint c2_0 = bc + c_in;
+    uint r2 = br + ly;
+    if (r2 < m) {
+        uint64_t dst_row = arg(1) + 4u * (uint64_t(r2) * uint64_t(out_c));
+        if (c2_0 + 4u <= out_c) {
+            uint64_t dst_ptr = dst_row + 4u * uint64_t(c2_0);
+            vec4 prev = F32x4(dst_ptr).v[0];
+            vec4 addv = vec4(
+                float(tile[c_in + 0u][ly]),
+                float(tile[c_in + 1u][ly]),
+                float(tile[c_in + 2u][ly]),
+                float(tile[c_in + 3u][ly])
+            );
+            F32x4(dst_ptr).v[0] = prev + addv;
+        } else {
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint c2 = c2_0 + k;
+                if (c2 < out_c) {
+                    F32(dst_row).v[c2] = F32(dst_row).v[c2] + float(tile[c_in + k][ly]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Pack row-major BF16 [m, C] -> ANE 64B-row-strided FP16 [1, C, 1, chunk_m].
 // Clamps to [-65504, 65504] so finite BF16 outliers never turn into FP16 Inf.
 // 32x32 shared-memory tiled transpose (8x32 threads, 4 elems/thread) with

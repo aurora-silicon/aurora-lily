@@ -229,6 +229,68 @@ pub fn unpack_f16_to_f32(
     )
 }
 
+/// Unpacks channels `ch_offset..ch_offset + out_channels` from an imported ANE
+/// FP16 surface `src` (`[1, total_c, 1, chunk_m]`) and accumulates into
+/// row-major F32 `dst` (`[m, out_channels]`) in place:
+/// `dst[r, c] += float(src[ch_offset + c, r])`.
+#[allow(clippy::too_many_arguments)]
+pub fn unpack_add_f16_to_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &GpuBuffer,
+    src_stride_bytes: usize,
+    ch_offset: usize,
+    dst: &Tensor,
+    m: usize,
+    out_channels: usize,
+) -> Result<()> {
+    ensure!(
+        m > 0 && out_channels > 0,
+        "ane_unpack_add_f16_to_f32 empty shape [{m}, {out_channels}]"
+    );
+    checked_u32(m, "m")?;
+    checked_u32(out_channels, "out_channels")?;
+    checked_u32(ch_offset, "ch_offset")?;
+    ensure!(
+        dst.dtype() == DType::F32,
+        "ane_unpack_add_f16_to_f32 expects F32 dst, got {:?}",
+        dst.dtype()
+    );
+    let dst_elems = checked_mul(m, out_channels, "unpack_add dst elems")?;
+    ensure!(
+        dst.numel() >= dst_elems,
+        "ane_unpack_add_f16_to_f32 dst too small: {} < {dst_elems}",
+        dst.numel()
+    );
+    let min_row_bytes = checked_mul(2, m, "unpack_add min row bytes")?;
+    let ch_end = checked_add(ch_offset, out_channels, "unpack_add channel end")?;
+    let src_bytes = checked_mul(ch_end, src_stride_bytes, "unpack_add src bytes")?;
+    ensure!(
+        src_stride_bytes.is_multiple_of(2)
+            && src_stride_bytes >= min_row_bytes
+            && src.length() >= src_bytes,
+        "ane_unpack_add_f16_to_f32 src surface too small (len {}, need {src_bytes})",
+        src.length()
+    );
+    let src_stride_u16 = checked_u32(src_stride_bytes / 2, "src_stride_u16")?;
+    let pipeline =
+        ctx.pipeline("ane_unpack_add_f16_to_f32", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[(src, 0), dst.binding()],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(out_channels),
+            &u32_bytes(src_stride_u16),
+            &u32_bytes(ch_offset),
+        ],
+        Grid::Threadgroups {
+            groups: (m.div_ceil(32), out_channels.div_ceil(32), 1),
+            threadgroup: (8, 32, 1),
+        },
+    )
+}
+
 /// Packs row-major BF16 `src` (`[m, channels]`) into an imported ANE FP16
 /// surface `dst` (`[1, channels, 1, chunk_m]` with `row_stride_bytes`-aligned
 /// channel rows).

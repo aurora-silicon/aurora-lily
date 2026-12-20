@@ -546,6 +546,29 @@ pub fn ane_unpack_f16_to_f32(
     dst
 }
 
+/// Unpacks channels `ch_offset..ch_offset + out_channels` from an ANE FP16
+/// surface (`[1, total_c, 1, chunk_m]`, stride `src_stride_u16`) and
+/// accumulates into row-major F32 `dst` (`[m, out_channels]`).
+pub fn ane_unpack_add_f16_to_f32(
+    src: &[u16],
+    src_stride_u16: usize,
+    ch_offset: usize,
+    m: usize,
+    out_channels: usize,
+    dst: &mut [f32],
+) {
+    assert!(src.len() >= (ch_offset + out_channels) * src_stride_u16);
+    assert!(src_stride_u16 >= m);
+    assert!(dst.len() >= m * out_channels);
+    for r in 0..m {
+        for c in 0..out_channels {
+            dst[r * out_channels + c] +=
+                half::f16::from_bits(src[(ch_offset + c) * src_stride_u16 + r])
+                    .to_f32();
+        }
+    }
+}
+
 /// Asserts element-wise `|a - e| <= atol + rtol * |e|`, reporting the first
 /// offending index.
 pub fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32) {

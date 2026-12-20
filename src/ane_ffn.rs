@@ -49,6 +49,7 @@ use crate::metal::{Buffer, ComputePass, ExternalSemaphore, MetalContext, Pending
 use crate::qwen36::config::Config as Qwen36Config;
 use crate::tensor::{DType, Tensor};
 
+pub mod calibration;
 pub(crate) mod group;
 pub(crate) mod load;
 pub(crate) mod projection;
@@ -1511,11 +1512,8 @@ impl AneLinear {
                     &self.quarantined,
                     "kick bf16",
                 )?;
-                let handle = AneKickHandle {
-                    m,
-                    sem_slot,
-                    quarantine: guard.into_flag(),
-                };
+                let handle =
+                    AneKickHandle { m, sem_slot, quarantine: guard.into_flag() };
                 Ok((begin_pass(ctx)?, handle))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
@@ -1537,7 +1535,10 @@ impl AneLinear {
                     unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0, quarantine: None }))
+                Ok((
+                    begin_pass(ctx)?,
+                    AneKickHandle { m, sem_slot: 0, quarantine: None },
+                ))
             }
         }
     }
@@ -1697,11 +1698,8 @@ impl AneLinear {
                     &self.quarantined,
                     "kick f32",
                 )?;
-                let handle = AneKickHandle {
-                    m,
-                    sem_slot,
-                    quarantine: guard.into_flag(),
-                };
+                let handle =
+                    AneKickHandle { m, sem_slot, quarantine: guard.into_flag() };
                 Ok((begin_pass(ctx)?, handle))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
@@ -1716,7 +1714,10 @@ impl AneLinear {
                     unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0, quarantine: None }))
+                Ok((
+                    begin_pass(ctx)?,
+                    AneKickHandle { m, sem_slot: 0, quarantine: None },
+                ))
             }
         }
     }
@@ -1798,6 +1799,78 @@ impl AneLinear {
                     write_tensor_f32_prefix(dst, &dst_f32)?;
                 }
                 Ok(())
+            }
+        }
+    }
+
+    /// Two-phase F32 ANE join with fused unpack-accumulate: waits on the ANE
+    /// completion fence and adds the ANE output directly into `dst`
+    /// (`dst += y_ane`) in place, without an extra scratch buffer or add pass.
+    ///
+    /// On `DmaBufSync`, callers may encode independent GPU work (such as the
+    /// complementary `I_gpu` FFN slice) onto `pass` before calling this
+    /// method; `wait_external_semaphore` splits the command buffer so the GPU
+    /// executes that work concurrently with the ANE.
+    pub(crate) fn finish_f32_add<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        dst: &Tensor,
+        mut handle: AneKickHandle,
+    ) -> Result<ComputePass<'a>> {
+        let m = handle.m;
+        ensure!(
+            m > 0 && m <= self.chunk_m,
+            "ANE F32 finish_add rows {m} outside compiled 1..={}",
+            self.chunk_m
+        );
+        let width = self.out_channels;
+        ensure!(
+            dst.dtype() == DType::F32 && dst.numel() / width >= m,
+            "invalid ANE F32 accumulate output tensor"
+        );
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync { out_gpu, sems, .. } => {
+                let (_, sem_ane_to_gpu) = sems.pair(handle.sem_slot);
+                pass.wait_external_semaphore(sem_ane_to_gpu)?;
+                handle.transfer_to_pass(&pass);
+                pass.external_buffer_acquire(out_gpu)?;
+                ane_k::unpack_add_f16_to_f32(
+                    ctx,
+                    &pass,
+                    out_gpu,
+                    self.out_stride,
+                    0,
+                    dst,
+                    m,
+                    width,
+                )?;
+                pass.external_buffer_release(out_gpu)?;
+                pass.memory_barrier()?;
+                Ok(pass)
+            }
+            AneLinearBackend::MmapInPlace { out_map, .. } => {
+                handle.disarm();
+                pass.commit_wait()?;
+                let len = m * width;
+                let mut ane_f32 = vec![0.0f32; len];
+                // SAFETY: `exec_in_place` completed before reading output.
+                unpack_fp16_surface_slice_to_f32(
+                    unsafe { out_map.as_slice() },
+                    self.out_stride,
+                    0,
+                    m,
+                    width,
+                    &mut ane_f32,
+                )?;
+                let mut acc = read_tensor_f32_prefix(dst, len)?;
+                for (a, b) in acc.iter_mut().zip(&ane_f32) {
+                    *a += *b;
+                }
+                write_tensor_f32_prefix(dst, &acc)?;
+                begin_pass(ctx)
             }
         }
     }
@@ -2090,6 +2163,12 @@ pub struct AneDenseFfn {
     pub min_rows: usize,
     pub hidden: usize,
     pub ff: usize,
+    /// Intermediate channels executed on ANE (`0..i_ane`).
+    pub i_ane: usize,
+    /// Complementary intermediate channels executed concurrently on Borealis
+    /// Vulkan (`i_ane..ff`, `i_ane + i_gpu == ff`).
+    pub i_gpu: usize,
+    pub split_policy: calibration::SplitPolicy,
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
     ffn_layers: Vec<std::cell::RefCell<AneFfnLayer>>,
@@ -2468,6 +2547,53 @@ impl AneDenseFfn {
             .unwrap_or(max_layers)
             .min(n_layer);
 
+        let split_env = std::env::var("LILY_ANE_FFN_SPLIT").ok();
+        let split_policy = match calibration::parse_split_env(split_env.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("ane_ffn: {e:#}; keeping full ANE FFN");
+                calibration::SplitPolicy::FullAne
+            }
+        };
+        if split_policy == calibration::SplitPolicy::GpuOnly {
+            eprintln!("ane_ffn: LILY_ANE_FFN_SPLIT=0.0; staying on GPU");
+            return Ok(None);
+        }
+        // Align `i_ane` to both ANE tiling and every loaded layer's `ffn_down`
+        // GGUF block size so the GPU slice `down[:, i_ane..ff]` is a lossless,
+        // zero-requant raw-block copy even on mixed-quant checkpoints.
+        let mut down_block_values = 1usize;
+        for il in 0..max_layers {
+            let name = format!("blk.{il}.ffn_down.weight");
+            if let Some(info) = gguf.tensor(&name) {
+                let bv = info.ty.block_values();
+                down_block_values =
+                    calibration::lcm(down_block_values, bv).unwrap_or(bv);
+            }
+        }
+        let split_unit = calibration::ane_split_unit(ff, down_block_values);
+        let (i_ane, i_gpu) =
+            if !dmabuf_sync && split_policy == calibration::SplitPolicy::Auto {
+                // Without `dma-buf` + `SYNC_FD` there is no concurrent GPU/ANE overlap.
+                (ff, 0)
+            } else {
+                calibration::split_channels(ff, split_policy, split_unit, None, None)
+            };
+        if i_ane == 0 {
+            eprintln!(
+                "ane_ffn: split policy {} selected GPU-only (0/{ff} ANE channels)",
+                split_policy.label()
+            );
+            return Ok(None);
+        }
+        if i_gpu > 0 {
+            eprintln!(
+                "ane_ffn: channel-split enabled ({}): ANE={i_ane}/{ff} ({:.1}%), GPU={i_gpu}/{ff} (unit={split_unit})",
+                split_policy.label(),
+                100.0 * (i_ane as f64) / (ff as f64),
+            );
+        }
+
         let t0 = Instant::now();
         let use_shared_surfaces = dmabuf_sync && dev.supports_h16_external_surfaces();
         let ffn_pool = if use_shared_surfaces && !no_subgraph && max_layers > 0 {
@@ -2491,18 +2617,25 @@ impl AneDenseFfn {
         let mut fused_ffn_layers = 0usize;
 
         for il in 0..max_layers {
-            let gate_f32 =
+            let gate_full =
                 read_gguf_f32(&mut file, gguf, &format!("blk.{il}.ffn_gate.weight"))?;
-            let up_f32 =
+            let up_full =
                 read_gguf_f32(&mut file, gguf, &format!("blk.{il}.ffn_up.weight"))?;
-            let down_f32 =
+            let down_full =
                 read_gguf_f32(&mut file, gguf, &format!("blk.{il}.ffn_down.weight"))?;
             ensure!(
-                gate_f32.len() == ff * hidden
-                    && up_f32.len() == ff * hidden
-                    && down_f32.len() == hidden * ff,
+                gate_full.len() == ff * hidden
+                    && up_full.len() == ff * hidden
+                    && down_full.len() == hidden * ff,
                 "layer {il} dense FFN weight shape mismatch"
             );
+            let (gate_f32, up_f32, down_f32) = if i_gpu > 0 {
+                calibration::slice_f32_channel_range(
+                    &gate_full, &up_full, &down_full, hidden, ff, 0, i_ane,
+                )?
+            } else {
+                (gate_full, up_full, down_full)
+            };
 
             // Prefer compiling the full SwiGLU FFN (`gate -> SiLU -> up -> mul -> down`)
             // into a single multi-op HWX subgraph with on-chip L2 intermediates and
@@ -2513,7 +2646,7 @@ impl AneDenseFfn {
                     quant,
                     chunk_m,
                     hidden,
-                    ff,
+                    i_ane,
                     &gate_f32,
                     &up_f32,
                     &down_f32,
@@ -2545,7 +2678,7 @@ impl AneDenseFfn {
             }
 
             // Fallback: fused [gate; up] (or split gate + up) -> GPU SwiGLU -> down.
-            let mut fused_w = Vec::with_capacity(2 * ff * hidden);
+            let mut fused_w = Vec::with_capacity(2 * i_ane * hidden);
             fused_w.extend_from_slice(&gate_f32);
             fused_w.extend_from_slice(&up_f32);
             let fused_hwx = compile_weights(
@@ -2553,7 +2686,7 @@ impl AneDenseFfn {
                 quant,
                 chunk_m,
                 hidden,
-                2 * ff,
+                2 * i_ane,
                 &fused_w,
             );
             drop(fused_w);
@@ -2565,7 +2698,7 @@ impl AneDenseFfn {
                     &hwx,
                     chunk_m,
                     hidden,
-                    2 * ff,
+                    2 * i_ane,
                     dmabuf_sync,
                 ) {
                     Ok(m) => GateUpProj::Fused(m),
@@ -2582,7 +2715,7 @@ impl AneDenseFfn {
                         quant,
                         chunk_m,
                         hidden,
-                        ff,
+                        i_ane,
                         &gate_f32,
                     ) {
                         Ok(h) => h,
@@ -2598,7 +2731,7 @@ impl AneDenseFfn {
                         quant,
                         chunk_m,
                         hidden,
-                        ff,
+                        i_ane,
                         &up_f32,
                     ) {
                         Ok(h) => h,
@@ -2615,7 +2748,7 @@ impl AneDenseFfn {
                         &gate_hwx,
                         chunk_m,
                         hidden,
-                        ff,
+                        i_ane,
                         dmabuf_sync,
                     ) {
                         Ok(m) => m,
@@ -2632,7 +2765,7 @@ impl AneDenseFfn {
                         &up_hwx,
                         chunk_m,
                         hidden,
-                        ff,
+                        i_ane,
                         dmabuf_sync,
                     ) {
                         Ok(m) => m,
@@ -2651,7 +2784,7 @@ impl AneDenseFfn {
                 dev.chip_family,
                 quant,
                 chunk_m,
-                ff,
+                i_ane,
                 hidden,
                 &down_f32,
             ) {
@@ -2668,7 +2801,7 @@ impl AneDenseFfn {
                 &dev.path,
                 &down_hwx,
                 chunk_m,
-                ff,
+                i_ane,
                 hidden,
                 dmabuf_sync,
             ) {
@@ -2787,6 +2920,9 @@ impl AneDenseFfn {
             min_rows,
             hidden,
             ff,
+            i_ane,
+            i_gpu,
+            split_policy,
             quant,
             dmabuf_sync,
             ffn_layers,
@@ -3167,6 +3303,70 @@ impl AneDenseFfn {
         m: usize,
     ) -> Result<ComputePass<'a>> {
         ensure!(
+            self.i_gpu == 0,
+            "layer {il} is channel-split (i_ane={}, i_gpu={}); call run_ffn_layer_split",
+            self.i_ane,
+            self.i_gpu
+        );
+        self.run_ffn_layer_inner(
+            ctx,
+            pass,
+            ring,
+            begin_pass,
+            il,
+            xn,
+            sout,
+            m,
+            None::<fn(&ComputePass<'a>) -> Result<()>>,
+        )
+    }
+
+    /// Runs a channel-split dense SwiGLU FFN for layer `il` over `m` rows:
+    /// kicks the ANE's `0..i_ane` slice asynchronously over `dma-buf` +
+    /// `SYNC_FD`, immediately encodes and submits `run_gpu_slice` (`i_ane..ff`
+    /// writing `y_gpu` into `sout`) concurrently on Borealis Vulkan, then waits
+    /// on the ANE output fence and accumulates `sout += y_ane` in place via
+    /// `ane_unpack_add_f16_to_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ffn_layer_split<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        xn: &Tensor,
+        sout: &Tensor,
+        m: usize,
+        run_gpu_slice: impl FnOnce(&ComputePass<'a>) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        self.run_ffn_layer_inner(
+            ctx,
+            pass,
+            ring,
+            begin_pass,
+            il,
+            xn,
+            sout,
+            m,
+            Some(run_gpu_slice),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_ffn_layer_inner<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        xn: &Tensor,
+        sout: &Tensor,
+        m: usize,
+        gpu_slice: Option<impl FnOnce(&ComputePass<'a>) -> Result<()>>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(
             m > 0 && m <= self.chunk_m,
             "ANE FFN rows {m} outside 1..={}",
             self.chunk_m
@@ -3181,10 +3381,19 @@ impl AneDenseFfn {
             .ok_or_else(|| anyhow!("layer {il} is not loaded on ANE"))?;
         let mut layer = layer_cell.borrow_mut();
 
-        let ff = self.ff;
+        let ff = self.i_ane;
         let hidden = self.hidden;
         let (gate_up, down) = match &mut *layer {
             AneFfnLayer::FusedSubgraph(prog) => {
+                if let Some(run_gpu) = gpu_slice {
+                    let (next, handle) =
+                        prog.kick_f32(ctx, pass, ring, &begin_pass, xn, m)?;
+                    // Encode the complementary GPU FFN slice before waiting on
+                    // `sem_ane_to_gpu`; `finish_f32_add` splits the submit so
+                    // Borealis executes `run_gpu` concurrently with the ANE.
+                    run_gpu(&next)?;
+                    return prog.finish_f32_add(ctx, next, begin_pass, sout, handle);
+                }
                 return prog.run(
                     ctx,
                     pass,
@@ -3198,6 +3407,8 @@ impl AneDenseFfn {
             }
             AneFfnLayer::Split { gate_up, down } => (gate_up, down),
         };
+
+        let accumulate = gpu_slice.is_some();
 
         if down.is_dmabuf_sync() {
             down.ensure_healthy()?;
@@ -3427,25 +3638,44 @@ impl AneDenseFfn {
             )?;
 
             let next = begin_pass(ctx)?;
+            if let Some(run_gpu) = gpu_slice {
+                run_gpu(&next)?;
+            }
             next.wait_external_semaphore(down_sem_out)?;
             down_guard.transfer_to_pass(&next);
             next.external_buffer_acquire(down_out_gpu)?;
-            ane_k::unpack_f16_to_f32(
-                ctx,
-                &next,
-                down_out_gpu,
-                down.out_stride,
-                0,
-                sout,
-                m,
-                hidden,
-            )?;
+            if accumulate {
+                ane_k::unpack_add_f16_to_f32(
+                    ctx,
+                    &next,
+                    down_out_gpu,
+                    down.out_stride,
+                    0,
+                    sout,
+                    m,
+                    hidden,
+                )?;
+            } else {
+                ane_k::unpack_f16_to_f32(
+                    ctx,
+                    &next,
+                    down_out_gpu,
+                    down.out_stride,
+                    0,
+                    sout,
+                    m,
+                    hidden,
+                )?;
+            }
             next.external_buffer_release(down_out_gpu)?;
             next.memory_barrier()?;
             return Ok(next);
         }
 
         // Fallback: `drm_minor == 1` or `LILY_ANE_NO_DMABUF=1` CPU-mapped in-place path.
+        if let Some(run_gpu) = gpu_slice {
+            run_gpu(&pass)?;
+        }
         pass.commit_wait()?;
         let xn_f32 = read_tensor_f32_prefix(xn, m * hidden)?;
 
@@ -3533,7 +3763,15 @@ impl AneDenseFfn {
             hidden,
             &mut sout_f32,
         )?;
-        write_tensor_f32_prefix(sout, &sout_f32)?;
+        if accumulate {
+            let mut acc = read_tensor_f32_prefix(sout, m * hidden)?;
+            for (a, b) in acc.iter_mut().zip(&sout_f32) {
+                *a += *b;
+            }
+            write_tensor_f32_prefix(sout, &acc)?;
+        } else {
+            write_tensor_f32_prefix(sout, &sout_f32)?;
+        }
         begin_pass(ctx)
     }
 }
