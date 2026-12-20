@@ -17,16 +17,8 @@ use lily::serve::{ApiKey, SamplingOverrides, ServeOptions, parse_duration_secs};
 /// twice that, unmeasured.
 const DEFAULT_THINKING_BUDGET: &str = "low=8000,medium=8000,xhigh=16000";
 
-/// The `--help` epilogue, naming the platform's instance lock
+/// The `--help` epilogue, naming the instance lock
 /// (`lily::instance::default_path`).
-#[cfg(target_os = "macos")]
-const AFTER_HELP: &str = "Only one lily instance runs at a time: a server, lily-bench, lily-probe, or \
-                  `lily wire --verify-gpu` started while another one, of any user, holds \
-                  /Users/Shared/lily-instance.lock refuses to start and exits with status 75 \
-                  (EX_TEMPFAIL). Stop the background service first with \
-                  tools/service/lily-service.sh stop. Run `lily wire --help` to inspect and \
-                  self-wire an arbitrary safetensors checkpoint into lily-graph.json.";
-#[cfg(target_os = "linux")]
 const AFTER_HELP: &str = "Only one lily instance per account runs at a time: a server, lily-bench, \
                   lily-probe, or `lily wire --verify-gpu` started while another one of the same \
                   account holds its instance lock (~/.cache/lily/instance.<host>.lock, the home \
@@ -91,16 +83,21 @@ struct Cli {
     cache_bytes: Option<String>,
 
     /// Element format of the attention K/V caches: `q8` (the default: int8
-    /// with one f16 scale per 32 values, llama.cpp's q8_0, about 40 % less
-    /// memory per token of context than bf16 at the same speed and a small
-    /// loss of precision) or `bf16` (what the model computes; not with the
-    /// expert cache, which runs q8 only). Each format keeps its own disk tier directory,
-    /// each with the full `--disk-cache-bytes`. The `LILY_KV_CACHE`
-    /// environment variable (for tests and measurement) overrides this flag;
-    /// the log's memory line states the format in effect. Mistral 5 Nano
-    /// uses a fixed f32 cache and Muse Glimmer 1.5 uses fixed f16.
+    /// with one f16 scale per 32 values, llama.cpp's q8_0), `nvfp4` (block-16
+    /// packed E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller
+    /// than q8, matching Qwen4's native QAT KV format), or `bf16` (what the
+    /// model computes; not with the expert cache). Each format keeps its own
+    /// disk tier directory, each with the full `--disk-cache-bytes`. The
+    /// `LILY_KV_CACHE` environment variable overrides this flag.
     #[arg(long)]
     kv_cache: Option<lily::kernels::attention::KvFormat>,
+
+    /// Storage format for cached GDN recurrent-state checkpoints: `int8`
+    /// (the default: block-32 INT8 codes + BF16 scales, ~3.76x smaller than
+    /// FP32) or `exact` (uncompressed FP32). The `LILY_CACHED_STATES`
+    /// environment variable overrides this flag.
+    #[arg(long)]
+    cached_states: Option<lily::kernels::state_codec::CachedStates>,
 
     /// Most sessions kept in the cache.
     #[arg(long, default_value_t = 16)]
@@ -109,11 +106,7 @@ struct Cli {
     /// Directory for the disk tier of the session cache (sessions evicted
     /// from GPU memory are written here and read back when a prompt shares
     /// their prefix).
-    #[cfg_attr(target_os = "macos", doc = "Default: ~/Library/Caches/lily/sessions.")]
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "Default: $XDG_CACHE_HOME/lily/sessions (~/.cache/lily/sessions)."
-    )]
+    /// Default: $XDG_CACHE_HOME/lily/sessions (~/.cache/lily/sessions).
     #[arg(long)]
     disk_cache_dir: Option<PathBuf>,
 
@@ -185,29 +178,15 @@ struct Cli {
     /// (counts, durations, rates; never text or tokens), machine load and
     /// cache tiers per minute. `off` records nothing and the dashboard shows
     /// no history.
-    #[cfg_attr(
-        target_os = "macos",
-        doc = "Default: ~/Library/Application Support/lily/lily.sqlite."
-    )]
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "Default: $XDG_STATE_HOME/lily/lily.sqlite (~/.local/state/lily/lily.sqlite)."
-    )]
+    /// Default: $XDG_STATE_HOME/lily/lily.sqlite (~/.local/state/lily/lily.sqlite).
     #[arg(long, value_name = "PATH|off")]
     stats_db: Option<String>,
 
     /// The dashboard's machine figures: system, CPU, GPU and ANE power, the
-    /// GPU's activity and frequency and the temperatures, sampled by a thread
-    /// of its own (IOReport and the SMC through the `macmon` crate, no root
-    /// needed) every 2 s while the engine is busy or the dashboard is open
-    /// and every 30 s otherwise, and kept in the history. `off` starts no
-    /// sampler and the dashboard shows none of them. A sampler that cannot
-    /// start, or fails later, logs once and stops; serving is unaffected.
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "On Linux there is no source for these figures: the sampler logs that once and \
-               stops, and the dashboard shows them as unknown."
-    )]
+    /// GPU's activity and frequency and the temperatures. `off` starts no
+    /// sampler and the dashboard shows none of them. Currently there is no
+    /// Linux source for these figures: the sampler logs that once and stops,
+    /// and the dashboard shows them as unknown.
     #[arg(long, default_value = "on", value_name = "on|off")]
     machine_stats: lily::serve::machine::MachineStats,
 
@@ -421,11 +400,35 @@ struct Cli {
     #[arg(long)]
     repetition_penalty: Option<f32>,
 
+    /// OpenAI-compatible chat completions endpoint (e.g.
+    /// `http://127.0.0.1:8000/v1/chat/completions`) used to auto-synthesize
+    /// `<model>/lily-graph.json` when `--model` is an unknown safetensors
+    /// directory without one. Reads `LILY_WIRE_API_KEY` from the environment
+    /// if set.
+    #[arg(long, value_name = "URL")]
+    auto_wire: Option<String>,
+
+    /// Optional model name sent in `--auto-wire` chat completions requests.
+    #[arg(long, value_name = "NAME")]
+    auto_wire_model: Option<String>,
+
+    /// Maximum synthesis + validation repair rounds for `--auto-wire`.
+    #[arg(long, default_value_t = 5, value_parser = parse_positive_usize)]
+    auto_wire_max_rounds: usize,
+
     /// Testing only: record a Metal fault on the N-th request the engine
     /// serves (counted from 1 across reloads) so the fault recovery path can
     /// be exercised end to end.
     #[arg(long, hide = true)]
     debug_inject_metal_fault: Option<u64>,
+}
+
+fn parse_positive_usize(text: &str) -> Result<usize, String> {
+    let n: usize = text.parse().map_err(|e| format!("{e}"))?;
+    if n == 0 {
+        return Err("must be at least 1".to_owned());
+    }
+    Ok(n)
 }
 
 /// `--reasoning-effort` as the template names it, through the mapping
@@ -454,24 +457,11 @@ fn parse_bytes(text: &str) -> Result<usize> {
     Ok((value * scale) as usize)
 }
 
-/// The disk tier's default directory, under the account's home
-/// (`lily::instance::home_dir`): without `HOME` it used to be
-/// relative to the working directory, so a server started that way spilled
-/// its sessions there.
-#[cfg(target_os = "macos")]
-fn default_disk_cache_dir() -> Result<PathBuf> {
-    Ok(lily::instance::home_dir()?
-        .join("Library")
-        .join("Caches")
-        .join("lily")
-        .join("sessions"))
-}
-
-/// Linux: `$XDG_CACHE_HOME/lily/sessions`, or `.cache/lily/sessions` under
-/// the account's home (`lily::instance::home_dir`, for the reason above)
-/// when `XDG_CACHE_HOME` is unset or relative (the XDG base directory
-/// specification says to ignore a relative one).
-#[cfg(target_os = "linux")]
+/// The disk tier's default directory: `$XDG_CACHE_HOME/lily/sessions`, or
+/// `.cache/lily/sessions` under the account's home (`lily::instance::home_dir`,
+/// so without `HOME` it never falls back to the working directory) when
+/// `XDG_CACHE_HOME` is unset or relative (the XDG base directory specification
+/// says to ignore a relative one).
 fn default_disk_cache_dir() -> Result<PathBuf> {
     let cache = match std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir,
@@ -599,26 +589,21 @@ fn run_wire(args: Vec<std::ffi::OsString>) -> Result<()> {
         outcome.output_path.display()
     );
     if cli.verify_gpu {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            lily::instance::acquire()?;
-            #[allow(clippy::arc_with_non_send_sync)]
-            let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
-            let ckpt = lily::safetensors::Checkpoint::open(&cli.model_dir)?;
-            let mut runner = lily::graph_ir::GraphRunner::load_from_checkpoint(
-                ctx,
-                ckpt,
-                &outcome.optimized_spec,
-                cli.verify_max_seq,
-            )?;
-            let report = runner.smoke_test(&[1, 2, 3])?;
-            println!(
-                "gpu smoke test ok: prompt_len={}, vocab={}, all_finite={}, top5={:?}",
-                report.prompt_len, report.vocab_size, report.all_finite, report.top5
-            );
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        anyhow::bail!("--verify-gpu is only supported on macOS and Linux");
+        lily::instance::acquire()?;
+        #[allow(clippy::arc_with_non_send_sync)]
+        let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
+        let ckpt = lily::safetensors::Checkpoint::open(&cli.model_dir)?;
+        let mut runner = lily::graph_ir::GraphRunner::load_from_checkpoint(
+            ctx,
+            ckpt,
+            &outcome.optimized_spec,
+            cli.verify_max_seq,
+        )?;
+        let report = runner.smoke_test(&[1, 2, 3])?;
+        println!(
+            "gpu smoke test ok: prompt_len={}, vocab={}, all_finite={}, top5={:?}",
+            report.prompt_len, report.vocab_size, report.all_finite, report.top5
+        );
     }
     Ok(())
 }
@@ -685,6 +670,7 @@ fn run() -> Result<()> {
         queue: cli.queue,
         max_batch: cli.max_batch,
         kv_format: cli.kv_cache,
+        cached_states: cli.cached_states,
         sampling: SamplingOverrides {
             temperature: cli.temperature,
             top_k: cli.top_k,
@@ -704,6 +690,38 @@ fn run() -> Result<()> {
         machine_stats: cli.machine_stats,
         api_key: api_key(cli.api_key_file.as_deref(), cli.api_key)?,
     };
+    if let Some(url) = cli.auto_wire {
+        if lily::serve::needs_auto_wire(&cli.model) {
+            let api_key = std::env::var("LILY_WIRE_API_KEY").ok();
+            let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(url)
+                .with_model(cli.auto_wire_model)
+                .with_api_key(api_key);
+            let opts = lily::graph_ir::WireOptions {
+                max_rounds: cli.auto_wire_max_rounds,
+                out_path: None,
+            };
+            let outcome =
+                lily::graph_ir::auto_wire_with_options(&cli.model, &mut synth, opts)
+                    .with_context(|| {
+                        format!("--auto-wire failed for {}", cli.model.display())
+                    })?;
+            eprintln!(
+                "auto-wired {} in {} round(s): {} tensors consumed, {} skipped, {} fused group(s) ({} dispatches saved/layer) -> {}",
+                outcome.optimized_spec.name,
+                outcome.rounds_used,
+                outcome.validated.consumed_tensors,
+                outcome.validated.skipped_tensors,
+                outcome.optimization.fused_groups,
+                outcome.optimization.dispatches_saved_per_layer,
+                outcome.output_path.display()
+            );
+        } else {
+            eprintln!(
+                "--auto-wire skipped for {} (already has lily-graph.json or uses a native backend)",
+                cli.model.display()
+            );
+        }
+    }
     lily::serve::run(&cli.model, options)
 }
 
@@ -743,6 +761,21 @@ mod tests {
         assert_eq!((cli.kv_cache, cli.max_batch), (Some(KvFormat::Bf16), Some(1)));
         assert!(
             Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "q4"]).is_err()
+        );
+        let nvfp4 = Cli::try_parse_from([
+            "lily",
+            "--model",
+            "m",
+            "--kv-cache",
+            "nvfp4",
+            "--cached-states",
+            "exact",
+        ])
+        .unwrap();
+        assert_eq!(nvfp4.kv_cache, Some(KvFormat::Nvfp4));
+        assert_eq!(
+            nvfp4.cached_states,
+            Some(lily::kernels::state_codec::CachedStates::Exact)
         );
     }
 

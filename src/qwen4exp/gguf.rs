@@ -1516,6 +1516,7 @@ impl Load<'_> {
                     rows: h,
                     row_bytes: eh.row_bytes,
                     layout: eh.layout,
+                    mlx: None,
                 }],
             }))
         };

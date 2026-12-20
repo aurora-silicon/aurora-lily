@@ -11,7 +11,6 @@ pub(crate) fn root() -> PathBuf {
 
 /// Parse a GGUF tensor table with aligned offsets for schema checks.
 /// The weight data is a sparse hole. Remove the file after parsing.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn gguf_table(
     name: &str,
     tensors: &[(String, Vec<u64>, crate::gguf::GgmlType)],
@@ -21,7 +20,6 @@ pub(crate) fn gguf_table(
 
 /// Keep a private scratch directory and its GGUF alive while a test
 /// populates selected weights and exercises readers that reopen the file.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn with_gguf_table<T>(
     name: &str,
     tensors: &[(String, Vec<u64>, crate::gguf::GgmlType)],

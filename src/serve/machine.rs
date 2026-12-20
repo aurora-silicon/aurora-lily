@@ -381,59 +381,17 @@ pub trait Source {
     fn read(&mut self, window: Duration) -> Result<Reading, String>;
 }
 
-/// `macmon`'s sampler as a [`Source`]. Its `get_metrics(duration)` is exactly
-/// that contract.
-///
-/// Known costs of `macmon` 0.9.0, accepted rather than vendored: it creates
-/// IOHID and SMC handles that live as long as the sampler (one sampler for
-/// the life of the thread, never one per reading), and every `get_metrics`
-/// takes a `mach_host_self` send right, which a loop over thousands of calls
-/// can leak; the ignored real-hardware test measures lily's footprint over
-/// 300 calls so a leak that matters shows.
-#[cfg(target_os = "macos")]
-pub struct Macmon(macmon::Sampler);
-
-#[cfg(target_os = "macos")]
-impl Macmon {
-    /// Opens IOReport and the SMC; about 0.7 s. Fails where IOReport is
-    /// blocked (a sandbox).
-    pub fn new() -> Result<Self, String> {
-        macmon::Sampler::new().map(Self).map_err(|error| error.to_string())
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Source for Macmon {
-    fn read(&mut self, window: Duration) -> Result<Reading, String> {
-        let ms = window.as_millis().min(u32::MAX as u128) as u32;
-        let m = self.0.get_metrics(ms).map_err(|error| error.to_string())?;
-        Ok(Reading {
-            cpu_w: f64::from(m.cpu_power),
-            gpu_w: f64::from(m.gpu_power),
-            ane_w: f64::from(m.ane_power),
-            sys_w: Some(f64::from(m.sys_power)),
-            gpu_active: f64::from(m.gpu_active_ratio),
-            gpu_freq_mhz: f64::from(m.gpu_freq_mhz),
-            cpu_temp_c: m.temp.cpu_temp_avg.map(f64::from),
-            gpu_temp_c: m.temp.gpu_temp_avg.map(f64::from),
-            lily: None,
-        })
-    }
-}
-
 /// The production source on Linux, which cannot be created: a [`Reading`]
 /// needs the CPU, GPU and ANE power and the GPU's activity and frequency,
 /// and Linux on Apple Silicon exposes none of them (no IOReport; the SMC
 /// driver offers the battery's and the charger's figures, not the
 /// components'). Reporting 0 for them would show an idle GPU at 0 W, so the
-/// sampler fails at its start the way it does where IOReport is refused, and
-/// the dashboard shows the power, the GPU and the temperatures as unknown.
-/// What Linux does expose (the battery's discharge power, a CPU frequency
-/// per cluster in `cpufreq`) would need those fields to be optional first.
-#[cfg(target_os = "linux")]
+/// sampler fails at its start and the dashboard shows the power, the GPU and
+/// the temperatures as unknown. What Linux does expose (the battery's
+/// discharge power, a CPU frequency per cluster in `cpufreq`) would need
+/// those fields to be optional first.
 pub enum LinuxSensors {}
 
-#[cfg(target_os = "linux")]
 impl LinuxSensors {
     /// Always fails, saying why.
     pub fn new() -> Result<Self, String> {
@@ -443,7 +401,6 @@ impl LinuxSensors {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Source for LinuxSensors {
     fn read(&mut self, _window: Duration) -> Result<Reading, String> {
         match *self {}
@@ -608,15 +565,16 @@ impl Machine {
         machine
     }
 
-    /// Starts the production sampler ([`Macmon`], [`OwnCounters::read`], the
-    /// default [`Intervals`]); `busy` says whether the engine is working.
+    /// Starts the production sampler ([`LinuxSensors`], [`OwnCounters::read`],
+    /// the default [`Intervals`]); `busy` says whether the engine is working.
     /// Returns at once: the thread creates the sampler.
     pub fn start(busy: impl Fn() -> bool + Send + 'static) -> Arc<Self> {
-        #[cfg(target_os = "macos")]
-        let make = Macmon::new;
-        #[cfg(target_os = "linux")]
-        let make = LinuxSensors::new;
-        Self::spawn_counting(make, OwnCounters::read, busy, Intervals::default())
+        Self::spawn_counting(
+            LinuxSensors::new,
+            OwnCounters::read,
+            busy,
+            Intervals::default(),
+        )
     }
 
     /// Starts a sampler thread that creates its source with `make` (on the
@@ -1009,20 +967,8 @@ fn guarded<T>(
     }
 }
 
-/// Puts the calling thread at the utility quality of service: below the
-/// engine's threads, above the background class (which would also throttle
-/// its I/O). A failure is not worth a log line.
-#[cfg(target_os = "macos")]
-fn utility_priority() {
-    // SAFETY: a plain call on the current thread with a class from the enum.
-    let _ = unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0)
-    };
-}
-
-/// Linux: nice 10 and the lowest best-effort I/O priority
-/// (`crate::priority`). A failure is not worth a log line.
-#[cfg(target_os = "linux")]
+/// Nice 10 and the lowest best-effort I/O priority (`crate::priority`). A
+/// failure is not worth a log line.
 fn utility_priority() {
     crate::priority::lower_current_thread(crate::priority::Class::Utility);
 }

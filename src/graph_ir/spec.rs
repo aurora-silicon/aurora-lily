@@ -76,6 +76,9 @@ pub struct EmbeddingsSpec {
     /// Output projection weight (`None` when `dims.tie_word_embeddings` is true).
     #[serde(default)]
     pub lm_head: Option<String>,
+    /// Optional final logit multiplier applied before `logit_softcap`.
+    #[serde(default)]
+    pub logit_scale: Option<f32>,
     /// Optional final logit softcap: `c * tanh(x / c)`.
     #[serde(default)]
     pub logit_softcap: Option<f32>,
@@ -155,6 +158,14 @@ pub enum GraphOp {
         sliding_window: Option<usize>,
         #[serde(default)]
         logit_softcap: Option<f32>,
+        /// Optional output gate activation (`out = out * sigmoid(gate)`), used
+        /// by gated attention models such as Muse Glimmer.
+        #[serde(default)]
+        gate: Option<String>,
+        /// Optional earlier layer index whose KV cache this layer reuses
+        /// (Gemma 4 `shared_kv_layers`).
+        #[serde(default)]
+        kv_source_layer: Option<usize>,
     },
     SiluMul {
         gate: String,
@@ -165,6 +176,41 @@ pub enum GraphOp {
         gate: String,
         up: String,
         output: String,
+    },
+    /// Elementwise `output = input * sigmoid(gate)`.
+    SigmoidMul {
+        input: String,
+        gate: String,
+        output: String,
+    },
+    /// Squared ReLU (`relu(x)^2`), optionally followed by symmetric tanh
+    /// clamping `scale * tanh(v / scale)` (Mistral 5 Nano dense FFN).
+    SquaredRelu {
+        input: String,
+        output: String,
+        #[serde(default)]
+        tanh_clamp_scale: Option<f32>,
+    },
+    /// Gated DeltaNet recurrent linear-attention block (Qwen3.5/3.6 hybrid
+    /// GGUF layers). Owns one `[v_heads, head_dim, head_dim]` FP32 recurrent
+    /// state and one causal depthwise conv window per layer instance.
+    GdnBlock {
+        input: String,
+        output: String,
+        qkv_weight: String,
+        gate_weight: String,
+        alpha_weight: String,
+        beta_weight: String,
+        out_weight: String,
+        conv_weight: String,
+        ssm_a: String,
+        dt_bias: String,
+        norm_weight: String,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        conv_kernel: usize,
+        eps: f32,
     },
     Add {
         a: String,
@@ -275,6 +321,8 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             scale: None,
             sliding_window: None,
             logit_softcap: None,
+            gate: None,
+            kv_source_layer: None,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -348,6 +396,7 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             final_norm: "model.norm.weight".into(),
             final_norm_zero_centered: false,
             lm_head: Some("lm_head".into()),
+            logit_scale: None,
             logit_softcap: None,
         },
         skip_prefixes: vec![],
@@ -428,6 +477,8 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             scale: None,
             sliding_window: None,
             logit_softcap: None,
+            gate: None,
+            kv_source_layer: None,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -492,6 +543,7 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             final_norm: "model.norm.weight".into(),
             final_norm_zero_centered: false,
             lm_head: None,
+            logit_scale: None,
             logit_softcap: None,
         },
         skip_prefixes: vec!["vision_tower.".into(), "mtp.".into()],

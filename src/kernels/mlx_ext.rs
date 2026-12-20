@@ -52,48 +52,9 @@ fn validate_affine_layout(
     rows: usize,
     what: &str,
 ) -> Result<()> {
-    ensure!(
-        matches!(bits, 2 | 3 | 5 | 6),
-        "{what}: unsupported MLX affine bit width {bits} (expected 2, 3, 5, or 6)"
-    );
-    ensure!(
-        matches!(group_size, 32 | 64 | 128),
-        "{what}: unsupported group size {group_size} (expected 32, 64, or 128)"
-    );
-    ensure!(
-        k > 0 && k.is_multiple_of(32),
-        "{what}: k={k} must be a positive multiple of 32"
-    );
-    ensure!(
-        k.is_multiple_of(group_size),
-        "{what}: k={k} must be divisible by group_size={group_size}"
-    );
-    ensure!(rows > 0, "{what}: row count must be positive");
-    let words_per_row = (k / 32) * bits;
-    let groups = k / group_size;
-    ensure!(
-        codes.dtype() == DType::U32 && codes.shape() == [rows, words_per_row],
-        "{what}: codes must be U32 [{rows}, {words_per_row}], got {:?} {:?}",
-        codes.dtype(),
-        codes.shape()
-    );
-    ensure!(
-        scales.dtype() == DType::BF16 && scales.shape() == [rows, groups],
-        "{what}: scales must be BF16 [{rows}, {groups}], got {:?} {:?}",
-        scales.dtype(),
-        scales.shape()
-    );
-    ensure!(
-        biases.dtype() == DType::BF16 && biases.shape() == [rows, groups],
-        "{what}: biases must be BF16 [{rows}, {groups}], got {:?} {:?}",
-        biases.dtype(),
-        biases.shape()
-    );
-    ensure!(
-        codes.binding().1.is_multiple_of(4),
-        "{what}: codes offset must be 4-byte aligned"
-    );
-    Ok(())
+    crate::kernels::linear::validate_mlx_affine_layout(
+        codes, scales, biases, bits, group_size, k, rows, false, what,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -104,39 +65,9 @@ fn validate_mxfp8_layout(
     rows: usize,
     what: &str,
 ) -> Result<()> {
-    ensure!(
-        k > 0 && k.is_multiple_of(32),
-        "{what}: k={k} must be a positive multiple of 32"
-    );
-    ensure!(rows > 0, "{what}: row count must be positive");
-    let codes_bytes = rows * k;
-    let scale_bytes = rows * (k / 32);
-    ensure!(
-        matches!(codes.dtype(), DType::U32 | DType::I8)
-            && codes.byte_len() == codes_bytes
-            && !codes.shape().is_empty()
-            && codes.shape()[0] == rows,
-        "{what}: MXFP8 codes must be U32 [{rows}, {}] or I8 [{rows}, {k}], got {:?} {:?}",
-        k / 4,
-        codes.dtype(),
-        codes.shape()
-    );
-    ensure!(
-        matches!(scales.dtype(), DType::I8 | DType::U32)
-            && scales.byte_len() == scale_bytes
-            && !scales.shape().is_empty()
-            && scales.shape()[0] == rows,
-        "{what}: MXFP8 scales must be I8 [{rows}, {}] (or packed U32 of {scale_bytes} bytes), \
-         got {:?} {:?}",
-        k / 32,
-        scales.dtype(),
-        scales.shape()
-    );
-    ensure!(
-        codes.binding().1.is_multiple_of(16),
-        "{what}: MXFP8 codes offset must be 16-byte aligned (kernels read U32x4)"
-    );
-    Ok(())
+    crate::kernels::linear::validate_mlx_mxfp8_layout(
+        codes, scales, k, rows, true, what,
+    )
 }
 
 #[cfg(target_os = "linux")]

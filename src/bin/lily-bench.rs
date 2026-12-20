@@ -51,9 +51,12 @@ struct Cli {
     drafts_arg: Option<usize>,
     #[arg(skip)]
     drafts: usize,
-    /// Element format of the attention K/V caches (`bf16` or `q8`).
+    /// Element format of the attention K/V caches (`bf16`, `q8`, or `nvfp4`).
     #[arg(long, default_value = "q8")]
     kv_cache: lily::kernels::attention::KvFormat,
+    /// Storage format for cached GDN recurrent-state checkpoints (`exact` or `int8`).
+    #[arg(long, default_value = "int8")]
+    cached_states: lily::kernels::state_codec::CachedStates,
     /// Per-kernel GPU profile: runs the transport in its profile mode (one
     /// command buffer per dispatch) and prints, per pass label, GPU ms per
     /// pass by kernel. Wall-clock results under this flag are not comparable
@@ -139,8 +142,28 @@ struct Cli {
     /// (also enabled via `LILY_REPACK_Q8=1`).
     #[arg(long, default_value_t = false)]
     repack_q8: bool,
+    /// OpenAI-compatible chat completions endpoint used to auto-synthesize
+    /// `<model>/lily-graph.json` when `--model` is an unknown safetensors
+    /// directory without one. Reads `LILY_WIRE_API_KEY` from the environment
+    /// if set.
+    #[arg(long, value_name = "URL")]
+    auto_wire: Option<String>,
+    /// Optional model name sent in `--auto-wire` chat completions requests.
+    #[arg(long, value_name = "NAME")]
+    auto_wire_model: Option<String>,
+    /// Maximum synthesis + validation repair rounds for `--auto-wire`.
+    #[arg(long, default_value_t = 5, value_parser = parse_positive_usize)]
+    auto_wire_max_rounds: usize,
     #[arg(long)]
     json_out: PathBuf,
+}
+
+fn parse_positive_usize(text: &str) -> Result<usize, String> {
+    let n: usize = text.parse().map_err(|e| format!("{e}"))?;
+    if n == 0 {
+        return Err("must be at least 1".to_owned());
+    }
+    Ok(n)
 }
 
 /// [`Cli::tokens_out`]: `prompt` then `drawn` (the prefill's draw first).
@@ -244,6 +267,38 @@ fn run() -> Result<()> {
         None => 0,
     };
     let _activity = lily::activity::Activity::begin("lily-bench");
+    if let Some(ref url) = cli.auto_wire {
+        if lily::serve::needs_auto_wire(&cli.model) {
+            let api_key = std::env::var("LILY_WIRE_API_KEY").ok();
+            let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(url.clone())
+                .with_model(cli.auto_wire_model.clone())
+                .with_api_key(api_key);
+            let opts = lily::graph_ir::WireOptions {
+                max_rounds: cli.auto_wire_max_rounds,
+                out_path: None,
+            };
+            let outcome =
+                lily::graph_ir::auto_wire_with_options(&cli.model, &mut synth, opts)
+                    .with_context(|| {
+                        format!("--auto-wire failed for {}", cli.model.display())
+                    })?;
+            eprintln!(
+                "auto-wired {} in {} round(s): {} tensors consumed, {} skipped, {} fused group(s) ({} dispatches saved/layer) -> {}",
+                outcome.optimized_spec.name,
+                outcome.rounds_used,
+                outcome.validated.consumed_tensors,
+                outcome.validated.skipped_tensors,
+                outcome.optimization.fused_groups,
+                outcome.optimization.dispatches_saved_per_layer,
+                outcome.output_path.display()
+            );
+        } else {
+            eprintln!(
+                "--auto-wire skipped for {} (already has lily-graph.json or uses a native backend)",
+                cli.model.display()
+            );
+        }
+    }
     let params = if cli.sample {
         SamplingParams {
             seed: cli.seed,
@@ -372,13 +427,9 @@ fn kernel_profile_report(passes: &[PassProfile]) -> serde_json::Value {
 }
 
 /// A point of the loop's host work in the backend's trace (`LILY_VK_TRACE`).
-#[cfg(target_os = "linux")]
 fn mark(name: &'static str) {
     lily::metal::trace::mark(name);
 }
-
-#[cfg(not(target_os = "linux"))]
-fn mark(_name: &'static str) {}
 
 /// Encodes, prepares and commits one step (no lookahead): the warm-up cadence.
 fn submit_step<'a, M: LanguageModel>(
@@ -529,6 +580,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             expert_usage_out: cli.expert_usage_out.clone(),
             kv_format: cli.kv_cache,
             repack_q8: cli.repack_q8,
+            cached_states: cli.cached_states,
             ..LoadOptions::default()
         },
     )?;

@@ -147,8 +147,8 @@ fn check_memory_options(
     }
     if small_machine {
         ensure!(
-            kv_format == KvFormat::Q8,
-            "--kv-cache bf16: the expert cache (small-machine mode) runs q8 K/V caches only"
+            matches!(kv_format, KvFormat::Q8 | KvFormat::Nvfp4),
+            "--kv-cache bf16: the expert cache (small-machine mode) runs q8 or nvfp4 K/V caches only"
         );
         if let Some(n) = max_batch {
             ensure!(
@@ -247,6 +247,8 @@ pub struct ServeOptions {
     pub cache_bytes: Option<usize>,
     /// The attention K/V caches' element format (`None`: the default, q8).
     pub kv_format: Option<KvFormat>,
+    /// Storage format for cached GDN recurrent-state checkpoints (`None`: the default, int8).
+    pub cached_states: Option<crate::kernels::state_codec::CachedStates>,
     pub max_sessions: usize,
     pub ngram_storage: NgramStorage,
     /// A Qwen GGUF's n-gram table checkpoint (`--ngram-checkpoint`).
@@ -1062,6 +1064,7 @@ impl<M: LanguageModel> Engine<M> {
                     kv_format: options.kv_format.unwrap_or_default(),
                 }),
                 kv_format: options.kv_format.unwrap_or_default(),
+                cached_states: options.cached_states.unwrap_or_default(),
                 session_checkpoints: Some(session_checkpoints),
                 repack_q8: options.repack_q8,
             },
@@ -1744,20 +1747,18 @@ fn warm_up<M: LanguageModel>(
         Some(Draw { params: &greedy, step: 0 }),
     )?;
     let decode_started = Instant::now();
-    for (step, (slot_in, slot_out)) in [(0, 1), (1, 0)].into_iter().enumerate() {
+    for (step, (slot_in, _slot_out)) in [(0, 1), (1, 0)].into_iter().enumerate() {
         let token = scratch.next_token().view(slot_in, &[1])?.to_u32()?[0];
-        let encoded = model.encode_decode_step(
+        crate::engine::submit_decode(
+            model,
             ctx,
-            &state,
+            &mut state,
             scratch,
             slot_in,
-            slot_out,
+            token,
             Draw { params: &greedy, step: step + 1 },
-        )?;
-        model.prepare_step_inputs(&mut state, scratch, token)?;
-        let pending = encoded.commit()?;
-        state.advance(1);
-        pending.wait()?;
+        )?
+        .wait()?;
     }
     let decode_secs = decode_started.elapsed().as_secs_f64();
     // Snapshot/restore compile no shaders but exercise the blit path once.
@@ -1798,15 +1799,8 @@ fn warm_up<M: LanguageModel>(
     // the first live request does not absorb cold shader compilation.
     if model.max_drafts() > 0 {
         let warm_k = model.max_drafts().min(3);
-        let init_drafts = model.draft_initial(
-            ctx,
-            &mut state,
-            scratch,
-            1,
-            warm_k,
-            &greedy,
-            1,
-        )?;
+        let init_drafts =
+            model.draft_initial(ctx, &mut state, scratch, 1, warm_k, &greedy, 1)?;
         if !init_drafts.is_empty() {
             let (_sampled, pending) = model.verify(
                 ctx,
@@ -1847,12 +1841,121 @@ fn warm_up<M: LanguageModel>(
 
 // --- startup -----------------------------------------------------------------
 
-/// The `model_type` a checkpoint's `config.json` declares.
-pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
+/// Whether `model_type` at `model_dir` is already served by a native
+/// hand-tuned or embedding backend rather than the declarative
+/// [`crate::graph_ir::GraphModel`] fallback.
+///
+/// For safetensors directories, only backends that actually implement directory
+/// loading return `true`; GGUF-only backends (such as `muse-glimmer` or
+/// `gemma-embedding2`) return `false` so directory checkpoints with those
+/// `model_type` values can still be wired and served via `lily-graph.json`.
+fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
+    if model_type == crate::graph_ir::ARCH {
+        return false;
+    }
+    if model_dir.is_dir() {
+        if EmbeddingBackend::identify(model_type) == Some(EmbeddingBackend::Mistral) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if model_type == crate::mistral5::ARCH {
+            return crate::mistral5::candidate(model_dir);
+        }
+        if matches!(
+            model_type,
+            crate::qwen36::config::ARCH
+                | crate::qwen36::config::ARCH_DENSE
+                | "qwen3_5"
+                | "qwen3_5_text"
+                | "qwen3_5_moe"
+        ) {
+            return crate::qwen36::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::gemma4::config::ARCH | "gemma4_text") {
+            return crate::gemma4::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::glm53::config::ARCH | "glm5_next") {
+            return crate::glm53::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::deepseek4::config::ARCH | "deepseek_v4") {
+            return crate::deepseek4::mlx::is_mlx_dir(model_dir);
+        }
+        return matches!(
+            model_type,
+            "qwen4_exp"
+                | "qwen4_moe"
+                | crate::inkling2::config::ARCH_LOOP
+                | crate::inkling2::config::ARCH_PLAIN
+        );
+    }
+    if EmbeddingBackend::identify(model_type).is_some() {
+        return true;
+    }
+    crate::dispatch_generation_model!(model_type, |_M| true, |_other| false)
+}
+
+fn use_graph_ir_env() -> bool {
+    std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1")
+}
+
+/// Pure helper backing [`needs_auto_wire`] so tests can exercise both
+/// `force_graph = false` and `force_graph = true` without mutating process env.
+pub(crate) fn needs_auto_wire_with(model_dir: &Path, force_graph: bool) -> bool {
+    if !model_dir.is_dir()
+        || model_dir.join("lily-graph.json").symlink_metadata().is_ok()
+    {
+        return false;
+    }
+    if force_graph {
+        return true;
+    }
+    !matches!(
+        checkpoint_model_type_with(model_dir, false),
+        Ok(arch) if has_native_backend(model_dir, &arch)
+    )
+}
+
+/// Whether `model_dir` is a directory without `lily-graph.json` that is not
+/// already handled by a native hand-tuned or embedding backend.
+pub fn needs_auto_wire(model_dir: &Path) -> bool {
+    needs_auto_wire_with(model_dir, use_graph_ir_env())
+}
+
+fn read_graph_dims(model_dir: &Path) -> Option<crate::graph_ir::ModelDims> {
+    let bytes = std::fs::read(model_dir.join("lily-graph.json")).ok()?;
+    let spec: crate::graph_ir::ModelGraphSpec = serde_json::from_slice(&bytes).ok()?;
+    Some(spec.dims)
+}
+
+/// Pure helper backing [`checkpoint_model_type`] so unit tests can exercise
+/// `LILY_USE_GRAPH_IR=1` without mutating process environment variables.
+pub(crate) fn checkpoint_model_type_with(
+    model_dir: &Path,
+    force_graph: bool,
+) -> Result<String> {
+    let has_graph = model_dir.is_dir() && model_dir.join("lily-graph.json").is_file();
+    if has_graph && force_graph {
+        return Ok(crate::graph_ir::ARCH.to_string());
+    }
+    if has_graph {
+        match read_config(model_dir).ok().and_then(|c| {
+            c.get("model_type").and_then(Value::as_str).map(str::to_string)
+        }) {
+            Some(native) if has_native_backend(model_dir, &native) => return Ok(native),
+            _ => return Ok(crate::graph_ir::ARCH.to_string()),
+        }
+    }
     let config = read_config(model_dir)?;
     config.get("model_type").and_then(|v| v.as_str()).map(str::to_string).with_context(
         || format!("{} has no model_type", model_dir.join("config.json").display()),
     )
+}
+
+/// The `model_type` a checkpoint's `config.json` declares, or `"graph_ir"` when
+/// `lily-graph.json` is present and either no native backend matches or
+/// `LILY_USE_GRAPH_IR=1` is set.
+pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
+    checkpoint_model_type_with(model_dir, use_graph_ir_env())
 }
 
 fn read_config(model_dir: &Path) -> Result<Value> {
@@ -1863,6 +1966,15 @@ fn read_config(model_dir: &Path) -> Result<Value> {
         return crate::mistral5::config(model_dir);
     }
     let path = model_dir.join("config.json");
+    if !path.exists()
+        && let Some(dims) = read_graph_dims(model_dir)
+    {
+        return Ok(serde_json::json!({
+            "model_type": crate::graph_ir::ARCH,
+            "eos_token_id": dims.eos_token_ids,
+            "max_position_embeddings": dims.max_position_embeddings,
+        }));
+    }
     let bytes =
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).context("parsing config.json")
@@ -1901,26 +2013,39 @@ fn gguf_config(path: &Path) -> Result<Value> {
     Ok(config)
 }
 
-/// `eos_token_id` from `config.json` (top level or `text_config`), int or list.
+/// `eos_token_id` from `config.json` (top level or `text_config`), int or list,
+/// falling back to `lily-graph.json`'s `dims.eos_token_ids` only when the
+/// `graph_ir` backend is selected.
 fn checkpoint_eos_ids(model_dir: &Path) -> Result<Vec<u32>> {
     let config = read_config(model_dir)?;
     let value = config
         .get("eos_token_id")
         .or_else(|| config.get("text_config").and_then(|t| t.get("eos_token_id")));
-    Ok(match value {
+    let ids: Vec<u32> = match value {
         Some(Value::Number(n)) => n.as_u64().map(|v| v as u32).into_iter().collect(),
         Some(Value::Array(items)) => {
             items.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect()
         }
         _ => Vec::new(),
-    })
+    };
+    if !ids.is_empty() {
+        return Ok(ids);
+    }
+    if checkpoint_model_type(model_dir).ok().as_deref() == Some(crate::graph_ir::ARCH)
+        && let Some(dims) = read_graph_dims(model_dir)
+    {
+        return Ok(dims.eos_token_ids);
+    }
+    Ok(Vec::new())
 }
 
-/// `max_position_embeddings` from `config.json` (top level or `text_config`);
-/// zero when the checkpoint does not declare one.
+/// `max_position_embeddings` from `config.json` (top level or `text_config`).
+/// When `graph_ir` is selected, falls back to (and is capped by)
+/// `lily-graph.json`'s `dims.max_position_embeddings` so the server limit agrees
+/// with `GraphModel::max_position_embeddings()`.
 fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
     let config = read_config(model_dir)?;
-    Ok(config
+    let declared = config
         .get("max_position_embeddings")
         .or_else(|| {
             config.get("text_config").and_then(|t| {
@@ -1928,7 +2053,18 @@ fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
             })
         })
         .and_then(Value::as_u64)
-        .unwrap_or(0) as usize)
+        .unwrap_or(0) as usize;
+    if checkpoint_model_type(model_dir).ok().as_deref() == Some(crate::graph_ir::ARCH)
+        && let Some(dims) = read_graph_dims(model_dir)
+        && dims.max_position_embeddings > 0
+    {
+        return Ok(if declared > 0 {
+            declared.min(dims.max_position_embeddings)
+        } else {
+            dims.max_position_embeddings
+        });
+    }
+    Ok(declared)
 }
 
 /// The per-request context the server enforces: the flag, capped by the
@@ -2050,13 +2186,11 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             });
         }
         if g.architecture().ok() == Some(crate::glimmer::ARCH) {
-            let hidden = g
-                .u64(&format!("{}.embedding_length", crate::glimmer::ARCH))?
-                as usize;
-            let no_audio = Err(
-                "this checkpoint carries no audio tower; audio is not supported"
-                    .to_owned(),
-            );
+            let hidden =
+                g.u64(&format!("{}.embedding_length", crate::glimmer::ARCH))? as usize;
+            let no_audio =
+                Err("this checkpoint carries no audio tower; audio is not supported"
+                    .to_owned());
             if options.vision == VisionMode::Off {
                 return Ok(ImagePolicy {
                     limits,
@@ -3689,7 +3823,7 @@ fn run_with<M: LanguageModel + 'static>(
             .context("spawning the engine thread")?
     };
     {
-        // SIGTERM (launchd's stop) or SIGINT: close the door, give the
+        // SIGTERM or SIGINT: close the door, give the
         // running request its grace, then cancel it. The engine thread and
         // the listener notice the flag; a loopback connection wakes the
         // listener out of `accept`.

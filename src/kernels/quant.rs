@@ -11,7 +11,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{QuantMode, QuantWeights};
 
-const SOURCE: &str = include_str!("metal/quant.metal");
+const SOURCE: &str = "";
 
 /// Rows each thread of the Q4 gather GEMV accumulates.
 #[cfg(not(target_os = "linux"))]
@@ -107,6 +107,14 @@ impl MoeTile {
         match self {
             Self::T32Sg4 => "gemm_q4_nt_nax_i8_grouped_t32x4",
             Self::T64Sg4 => "gemm_q4_nt_nax_i8_grouped_t64x4",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn nax_i8_q8_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q8_nt_nax_i8_grouped_t32x4",
+            Self::T64Sg4 => "gemm_q8_nt_nax_i8_grouped_t64x4",
         }
     }
 
@@ -540,7 +548,8 @@ pub(crate) fn sets_dispatch_args<'a>(
     let rows_per_sg = (32 >> lanes_log2) * rows;
     let subgroups: usize =
         sets.iter().map(|(w, _)| w.out_features().div_ceil(rows_per_sg)).sum();
-    let grid = Grid::Threadgroups { groups: (subgroups, 1, 1), threadgroup: (32, 1, 1) };
+    let grid =
+        Grid::Threadgroups { groups: (subgroups, 1, 1), threadgroup: (32, 1, 1) };
     Ok((rows, buffers, params, grid))
 }
 
@@ -819,8 +828,12 @@ pub fn fused_tile(m: usize, n: usize, k: usize) -> FusedTile {
     };
     [1usize, 4, 8, 16]
         .into_iter()
-        .flat_map(|split| [1usize, 2, 4].into_iter().map(move |mb| FusedTile { mb, k: split }))
-        .filter(|t| t.k * t.mb <= 32 && (t.k == 1 || groups >= 2 * t.k) && 8 * t.mb < m.max(9))
+        .flat_map(|split| {
+            [1usize, 2, 4].into_iter().map(move |mb| FusedTile { mb, k: split })
+        })
+        .filter(|t| {
+            t.k * t.mb <= 32 && (t.k == 1 || groups >= 2 * t.k) && 8 * t.mb < m.max(9)
+        })
         .min_by(|x, y| cost(*x).total_cmp(&cost(*y)))
         .expect("the one-row-block tile always qualifies")
 }
@@ -982,17 +995,23 @@ pub fn gemm_q8_grouped_nt(
     )
 }
 
-/// Whether the opt-in INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 MoE
-/// prefill path is enabled for this context. Requires both verified hardware
-/// support (`ctx.matrix16_int8()`) and `LILY_INT8_MOE=1` (off by default so
-/// the standard path remains bit-exact BF16).
+/// Whether the INT8/UINT8 16x16x16 cooperative-matrix grouped Q4/Q8 MoE
+/// prefill path is enabled for `bits` on this context.
+///
+/// Measured on J716c M5 Max: affine Q4 MoE (`Qwen3.8-Flash-Next-lily-q4-xl`)
+/// wins +3.1–5.4% with bit-identical greedy digests, so Q4 defaults ON
+/// (`LILY_INT8_MOE=0` disables it). Affine Q8 MoE (`Qwen4-35B-A3B-oQ8e-mtp`)
+/// measured -0.6% vs BF16 NAX, so Q8 remains opt-in via `LILY_INT8_MOE=1`.
 #[cfg(target_os = "linux")]
-pub fn int8_moe_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").as_deref() == Some("1".as_ref())
+pub fn int8_moe_enabled(ctx: &MetalContext, bits: usize) -> bool {
+    crate::kernels::moe_dispatch::int8_moe_mlx_enabled(
+        crate::kernels::linear::GpuCaps::from_ctx(ctx),
+        bits,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn int8_moe_enabled(_ctx: &MetalContext) -> bool {
+pub fn int8_moe_enabled(_ctx: &MetalContext, _bits: usize) -> bool {
     false
 }
 
@@ -1014,7 +1033,8 @@ fn i8_g32_bindings(
     k: usize,
 ) -> Result<(BufferBinding<'_>, BufferBinding<'_>)> {
     ensure!(k.is_multiple_of(64), "INT8 g32 activations require K % 64 == 0 (got {k})");
-    let aq_bytes = s.checked_mul(k).ok_or_else(|| anyhow::anyhow!("aq_bytes overflow"))?;
+    let aq_bytes =
+        s.checked_mul(k).ok_or_else(|| anyhow::anyhow!("aq_bytes overflow"))?;
     let meta_bytes = (aq_bytes / 32) * 8;
     let total = aq_bytes + meta_bytes;
     ensure!(
@@ -1145,14 +1165,56 @@ pub fn gemm_q4_grouped_i8_nt(
     n_blocks: usize,
     tile: MoeTile,
 ) -> Result<()> {
+    ensure!(w.bits == 4, "gemm_q4_grouped_i8_nt needs 4-bit weights (got {})", w.bits);
+    gemm_quant_grouped_i8_nt(ctx, pass, a_packed, s, w, c, blocks, n_blocks, tile)
+}
+
+/// Block-mapped grouped Q8 affine GEMM using 16x16x16 `SINT8 x UINT8 -> SINT32`
+/// cooperative matrices over packed `MAT_I8_G32` activations in `a_packed`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q8_grouped_i8_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a_packed: &Tensor,
+    s: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+    blocks: &Tensor,
+    n_blocks: usize,
+    tile: MoeTile,
+) -> Result<()> {
+    ensure!(w.bits == 8, "gemm_q8_grouped_i8_nt needs 8-bit weights (got {})", w.bits);
+    gemm_quant_grouped_i8_nt(ctx, pass, a_packed, s, w, c, blocks, n_blocks, tile)
+}
+
+/// Shared block-mapped grouped Q4/Q8 affine INT8 GEMM (`SINT8 x UINT8 -> SINT32`)
+/// over packed `MAT_I8_G32` activations in `a_packed`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_quant_grouped_i8_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a_packed: &Tensor,
+    s: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+    blocks: &Tensor,
+    n_blocks: usize,
+    tile: MoeTile,
+) -> Result<()> {
     let (_, k) = check_quant(w)?;
     ensure!(
         ctx.matrix16_int8(),
         "grouped INT8 GEMM requires 16x16x16 INT8/UINT8 cooperative matrices"
     );
     ensure!(
-        w.bits == 4 && w.group_size == 64 && k.is_multiple_of(64),
-        "grouped INT8 GEMM needs 4-bit group-64 weights and K % 64 == 0"
+        matches!(w.bits, 4 | 8) && w.group_size == 64 && k.is_multiple_of(64),
+        "grouped INT8 GEMM needs 4- or 8-bit group-64 weights and K % 64 == 0"
+    );
+    ensure!(
+        w.codes.binding().1.is_multiple_of(4),
+        "grouped INT8 GEMM codes offset must be 4-byte aligned"
     );
     let n = c.shape()[1];
     ensure!(c.shape() == [s, n], "C shape {:?} != [{s}, {n}]", c.shape());
@@ -1160,7 +1222,9 @@ pub fn gemm_q4_grouped_i8_nt(
     ensure!(blocks.dtype() == DType::U32, "block map must be U32");
     ensure!(blocks.numel() >= n_blocks * 4 && n_blocks > 0, "bad block map");
     let (aq, meta) = i8_g32_bindings(a_packed, s, k)?;
-    let pipeline = ctx.pipeline(tile.nax_i8_kernel(), SOURCE, MslVersion::V4_0)?;
+    let kernel =
+        if w.bits == 4 { tile.nax_i8_kernel() } else { tile.nax_i8_q8_kernel() };
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1178,6 +1242,69 @@ pub fn gemm_q4_grouped_i8_nt(
             threadgroup: (32 * tile.simdgroups(), 1, 1),
         },
     )
+}
+
+/// Minimum scratch bytes required by [`quant_bf16_to_i8_g32_b_qs`],
+/// [`gemm_quant_i8_nt`], and [`gemm_quant_i8_sets`] for `[m, k]` activations.
+#[cfg(target_os = "linux")]
+pub fn i8_b_qs_scratch_bytes(m: usize, k: usize) -> Option<usize> {
+    if !k.is_multiple_of(32) || m == 0 || k == 0 {
+        return None;
+    }
+    let m_pad = m.div_ceil(16) * 16;
+    let aq_bytes = m_pad.checked_mul(k)?;
+    let sx_off = (aq_bytes + 255) & !255;
+    let meta_bytes = m_pad.checked_mul(k / 32)?.checked_mul(4)?;
+    let qs_off = (sx_off.checked_add(meta_bytes)? + 255) & !255;
+    qs_off.checked_add(meta_bytes)
+}
+
+/// Splits a scratch tensor into `(aq_b, sx_b, qs_b)` bindings matching
+/// `i8_quant_bf16_to_g32_b_qs` (`quant_dense_i8.comp`).
+#[cfg(target_os = "linux")]
+pub fn i8_b_qs_bindings(
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+) -> Result<(BufferBinding<'_>, BufferBinding<'_>, BufferBinding<'_>)> {
+    let need = i8_b_qs_scratch_bytes(m, k)
+        .ok_or_else(|| anyhow::anyhow!("invalid i8 b_qs shape {m}x{k}"))?;
+    ensure!(
+        scratch.byte_len() >= need,
+        "i8 b_qs scratch {} < {need}",
+        scratch.byte_len()
+    );
+    let m_pad = m.div_ceil(16) * 16;
+    let sx_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * (k / 32) * 4;
+    let qs_off = (sx_off + meta_bytes + 255) & !255;
+    let (buf, base) = scratch.binding();
+    Ok(((buf, base), (buf, base + sx_off), (buf, base + qs_off)))
+}
+
+/// Quantizes BF16 `a [m, k]` into zero-SMEM `MatB_i8` tiled codes + SoA
+/// `(sx_b, qs_b)` inside `scratch` using Splash's `int8_activations.h` rules.
+#[cfg(target_os = "linux")]
+pub fn quant_bf16_to_i8_g32_b_qs<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    scratch: &'a Tensor,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(a.dtype() == DType::BF16 && a.shape().len() == 2, "a must be 2D BF16");
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    let (aq_b, sx_b, qs_b) = i8_b_qs_bindings(scratch, m, k)?;
+    let pipe = ctx.pipeline("i8_quant_bf16_to_g32_b_qs", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[a.binding(), aq_b, sx_b, qs_b],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 32, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    Ok((aq_b, sx_b, qs_b))
 }
 
 /// `out[M, K]` = dequantized embedding rows for `ids` (batched prefill

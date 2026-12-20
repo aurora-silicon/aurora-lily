@@ -64,8 +64,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-#[cfg(target_os = "macos")]
-use objc2_metal::MTLBuffer as _;
 
 use crate::metal::Buffer;
 
@@ -266,28 +264,16 @@ pub fn page_ranges(buffers: &[Buffer]) -> (Vec<(usize, usize)>, u64) {
     (merged.into_iter().map(|(s, e)| (s, e - s)).collect(), total)
 }
 
-/// What the pin locks: the buffers' memory as [`page_ranges`], `mlock`ed.
-#[cfg(not(target_os = "linux"))]
-type Locks = Vec<(usize, usize)>;
-
-/// What the pin locks on Linux: each buffer's GPU memory, kept resident by
-/// its priority; `None` when the device cannot do that.
-#[cfg(target_os = "linux")]
+/// What the pin locks: each buffer's GPU memory, kept resident by its
+/// priority; `None` when the device cannot do that.
 type Locks = Option<Vec<crate::metal::Residency>>;
 
-#[cfg(not(target_os = "linux"))]
-fn locks_of(buffers: &[Buffer]) -> Locks {
-    page_ranges(buffers).0
-}
-
-#[cfg(target_os = "linux")]
 fn locks_of(buffers: &[Buffer]) -> Locks {
     buffers.iter().map(|b| b.residency()).collect()
 }
 
 /// Keeps every buffer resident (memory priority 1.0). Setting a priority
 /// cannot fail; a device without priorities cannot pin at all.
-#[cfg(target_os = "linux")]
 fn lock_all(locks: &Locks) -> std::result::Result<(), String> {
     let residencies = locks.as_ref().ok_or_else(|| {
         "the Vulkan device cannot keep memory resident \
@@ -301,46 +287,9 @@ fn lock_all(locks: &Locks) -> std::result::Result<(), String> {
 }
 
 /// Gives the buffers back to the driver's reclaim (the default priority).
-#[cfg(target_os = "linux")]
 fn unlock_all(locks: &Locks) {
     for residency in locks.iter().flatten() {
         residency.keep(false);
-    }
-}
-
-/// Locks every range, or none: on a failure the ranges locked before it are
-/// unlocked again (the failing call itself wires nothing; the kernel rolls a
-/// partial wiring back).
-#[cfg(not(target_os = "linux"))]
-fn lock_all(ranges: &[(usize, usize)]) -> std::result::Result<(), String> {
-    for (i, &(start, len)) in ranges.iter().enumerate() {
-        // SAFETY: a page-aligned range of buffers the pin keeps alive.
-        if unsafe { libc::mlock(start as *const libc::c_void, len) } != 0 {
-            let error = std::io::Error::last_os_error();
-            unlock_all(&ranges[..i]);
-            return Err(format!(
-                "mlock of {:.2} GB (range {} of {}, {:.1} GB locked before it): {error}",
-                gb(len as u64),
-                i + 1,
-                ranges.len(),
-                gb(ranges[..i].iter().map(|r| r.1 as u64).sum())
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn unlock_all(ranges: &[(usize, usize)]) {
-    for &(start, len) in ranges {
-        // SAFETY: a range this pin locked, of buffers it keeps alive.
-        if unsafe { libc::munlock(start as *const libc::c_void, len) } != 0 {
-            eprintln!(
-                "pin: munlock of {:.2} GB failed: {}",
-                gb(len as u64),
-                std::io::Error::last_os_error()
-            );
-        }
     }
 }
 

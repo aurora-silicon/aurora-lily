@@ -7,7 +7,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/moe.metal");
+const SOURCE: &str = "";
 
 /// Router limits compiled into moe.metal.
 const MAX_E: usize = 1024;

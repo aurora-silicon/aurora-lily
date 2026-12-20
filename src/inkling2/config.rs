@@ -4,10 +4,131 @@
 //! the kernels implement.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::gguf::{Gguf, Value};
+
+/// Per-tensor or default MLX quantization descriptor parsed from `config.json`
+/// (`quantization` or `quantization_config`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuantSpec {
+    pub bits: usize,
+    pub group_size: usize,
+    pub mode: String,
+}
+
+impl QuantSpec {
+    fn from_json(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        ctx: &str,
+    ) -> Result<Self> {
+        let mode = obj
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("affine")
+            .to_ascii_lowercase();
+        let bits = obj
+            .get("bits")
+            .and_then(|v| v.as_u64())
+            .with_context(|| format!("{ctx} missing integer bits"))?
+            as usize;
+        let group_size = obj
+            .get("group_size")
+            .and_then(|v| v.as_u64())
+            .with_context(|| format!("{ctx} missing integer group_size"))?
+            as usize;
+        match mode.as_str() {
+            "affine" => {
+                ensure!(
+                    matches!(bits, 2 | 3 | 4 | 5 | 6 | 8),
+                    "{ctx}: unsupported affine bits={bits} (expected 2,3,4,5,6,8)"
+                );
+                ensure!(
+                    matches!(group_size, 32 | 64 | 128),
+                    "{ctx}: unsupported affine group_size={group_size} (expected 32,64,128)"
+                );
+            }
+            "nvfp4" => {
+                ensure!(
+                    bits == 4 && group_size == 16,
+                    "{ctx}: unsupported nvfp4 bits={bits} group_size={group_size} (expected 4, 16)"
+                );
+            }
+            "mxfp8" => {
+                ensure!(
+                    bits == 8 && group_size == 32,
+                    "{ctx}: unsupported mxfp8 bits={bits} group_size={group_size} (expected 8, 32)"
+                );
+            }
+            other => bail!("{ctx}: unsupported quantization mode {other:?}"),
+        }
+        Ok(Self { bits, group_size, mode })
+    }
+}
+
+/// Default MLX quantization recipe plus per-module overrides (or explicit
+/// `false` exclusions) read from `config.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuantMap {
+    pub default: Option<QuantSpec>,
+    /// `Some(spec)` overrides the default; `None` marks an explicit `false` exclusion.
+    pub overrides: BTreeMap<String, Option<QuantSpec>>,
+}
+
+impl QuantMap {
+    pub fn from_hf_dir(dir: &Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let root: serde_json::Value =
+            serde_json::from_slice(&bytes).context("parsing config.json")?;
+        Self::from_json(&root)
+    }
+
+    pub fn from_json(root: &serde_json::Value) -> Result<Self> {
+        let Some(q) = root
+            .get("quantization")
+            .or_else(|| root.get("quantization_config"))
+            .and_then(|v| v.as_object())
+        else {
+            return Ok(Self::default());
+        };
+        let default = if q.contains_key("bits") && q.contains_key("group_size") {
+            Some(QuantSpec::from_json(q, "quantization default")?)
+        } else {
+            None
+        };
+        let mut overrides = BTreeMap::new();
+        for (k, v) in q {
+            match v {
+                serde_json::Value::Bool(false) => {
+                    overrides.insert(k.clone(), None);
+                }
+                serde_json::Value::Object(obj)
+                    if obj.contains_key("bits") && obj.contains_key("group_size") =>
+                {
+                    let spec =
+                        QuantSpec::from_json(obj, &format!("quantization[{k}]"))?;
+                    overrides.insert(k.clone(), Some(spec));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { default, overrides })
+    }
+
+    /// Resolves the quantization spec for a logical module prefix (e.g.
+    /// `model.layers.0.attn.in_proj`), honoring explicit `false` exclusions.
+    pub fn for_module(&self, name: &str) -> Option<&QuantSpec> {
+        match self.overrides.get(name) {
+            Some(Some(spec)) => Some(spec),
+            Some(None) => None,
+            None => self.default.as_ref(),
+        }
+    }
+}
 
 /// Mainline `llama.cpp` GGUF architecture name for Inkling 2 Mini.
 pub const ARCH_LOOP: &str = "inkling2_loop";
@@ -172,7 +293,8 @@ impl Config {
         let mut swa = vec![false; n_phys];
         if let Some(arr) = tc.get("local_layer_ids").and_then(|v| v.as_array()) {
             for id in arr {
-                let idx = id.as_u64().context("local_layer_ids entry not u64")? as usize;
+                let idx =
+                    id.as_u64().context("local_layer_ids entry not u64")? as usize;
                 ensure!(idx < n_phys, "local_layer_ids {idx} >= {n_phys}");
                 swa[idx] = true;
             }

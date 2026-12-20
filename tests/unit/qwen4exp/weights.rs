@@ -291,6 +291,53 @@ fn a_session_costs_its_tokens_plus_the_recurrent_state() {
     // x 2 B) + 256 B of indexer keys + 64 B of block keys).
     let q8 = |tokens| at_format(KvFormat::Q8, true, tokens, 0);
     assert_eq!((q8(long) - q8(short)) / (long - short) as u64, 18_304, "q8 B/token");
+    // nvfp4 K/V: 13 attention layers x (2 caches x 2 heads x (128 B + 16 B) + 256 B + 64 B).
+    let nvfp4 = |tokens| at_format(KvFormat::Nvfp4, true, tokens, 0);
+    assert_eq!(
+        (nvfp4(long) - nvfp4(short)) / (long - short) as u64,
+        11_648,
+        "nvfp4 B/token"
+    );
+    let exact_snap = super::super::model::session_bytes_for(
+        &cfg,
+        true,
+        KvFormat::Nvfp4,
+        crate::kernels::state_codec::CachedStates::Exact,
+        short,
+        1,
+    )
+    .unwrap()
+        - super::super::model::session_bytes_for(
+            &cfg,
+            true,
+            KvFormat::Nvfp4,
+            crate::kernels::state_codec::CachedStates::Exact,
+            short,
+            0,
+        )
+        .unwrap();
+    let int8_snap = super::super::model::session_bytes_for(
+        &cfg,
+        true,
+        KvFormat::Nvfp4,
+        crate::kernels::state_codec::CachedStates::Int8,
+        short,
+        1,
+    )
+    .unwrap()
+        - super::super::model::session_bytes_for(
+            &cfg,
+            true,
+            KvFormat::Nvfp4,
+            crate::kernels::state_codec::CachedStates::Int8,
+            short,
+            0,
+        )
+        .unwrap();
+    assert!(
+        int8_snap * 3 < exact_snap,
+        "int8_snap={int8_snap} exact_snap={exact_snap}"
+    );
     // Without the draft head, one attention layer fewer.
     assert!(at(false, long, 0) < at(true, long, 0));
     // Checkpoints add a snapshot each.

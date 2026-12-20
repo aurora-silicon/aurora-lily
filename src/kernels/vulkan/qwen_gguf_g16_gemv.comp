@@ -1,0 +1,1190 @@
+#version 460
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Qwen GGUF G16 Vulkan kernels: Decode GEMVs (m=1..8) and q4_g64_sets_m1.
+// Split from qwen_gguf_g16.comp; shared helpers live in qwen_gguf_g16_common.glsl.
+
+#if defined(KERNEL_qg_g16_gemv_q5_k_m1) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m2) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m3) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m4) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m5) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m6) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m7) || \
+    defined(KERNEL_qg_g16_gemv_q5_k_m8) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m1) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m2) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m3) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m4) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m5) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m6) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m7) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m8)
+#define GLM53_EXT_TYPES
+#endif
+#include "qwen_gguf_g16_common.glsl"
+
+// ===========================================================================
+// 1. Decode GEMVs (8 lanes/row, 4 rows/subgroup, 32 rows/WG, 256 threads/WG)
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// Q5_K GEMV (K % 256 == 0, x_row_stride % 4 == 0)
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_q5_k_m1)
+#define QG16_Q5K_M 1u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m2)
+#define QG16_Q5K_M 2u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m3)
+#define QG16_Q5K_M 3u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m4)
+#define QG16_Q5K_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m5)
+#define QG16_Q5K_M 5u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m6)
+#define QG16_Q5K_M 6u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m7)
+#define QG16_Q5K_M 7u
+#elif defined(KERNEL_qg_g16_gemv_q5_k_m8)
+#define QG16_Q5K_M 8u
+#endif
+#ifdef QG16_Q5K_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint rows_per_tg = 32u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint pg = l >> 1u, h = l & 1u;
+    const uint j0 = 2u * pg;
+    const uint ssh = 16u * (pg & 1u);
+    const bool hi_sc = pg >= 2u;
+    const uint nb = K >> 8u;
+    const uint n0 = (tg * 8u + gl_SubgroupID) * 4u;
+    if (n0 >= N) return;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t x_base = X + 2u * uint64_t(64u * pg + 16u * h);
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+    float acc[QG16_Q5K_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q5K_M; i++) acc[i] = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        const uint blk = 11u * b;
+        const uvec4 hd = U32x4(w_row).v[blk];
+        const uvec4 qs = U32x4(w_row).v[blk + 3u + 2u * pg + h];
+        const uvec4 hb = U32x4(w_row).v[blk + 1u + h] >> j0;
+        const uvec4 lo = (qs & 0x0f0f0f0fu) | ((hb << 4u) & 0x10101010u);
+        const uvec4 hi = ((qs >> 4u) & 0x0f0f0f0fu) | ((hb << 3u) & 0x10101010u);
+        const uint a = hd.y >> ssh, bb = hd.z >> ssh, cc = hd.w >> ssh;
+        const uint scales = hi_sc ? (cc & 0x0f0fu) | ((a >> 2u) & 0x3030u) : a & 0x3f3fu;
+        const uint mins = hi_sc ? ((cc >> 4u) & 0x0f0fu) | ((bb >> 2u) & 0x3030u) : bb & 0x3f3fu;
+        const float d = glm53_h2f(hd.x & 0xffffu);
+        const float dm = glm53_h2f(hd.x >> 16u);
+        const float d_sc0 = qg16_pmul(d, float(scales & 63u));
+        const float dm_mn0 = qg16_pmul(dm, float(mins & 63u));
+        const float d_sc1 = qg16_pmul(d, float(scales >> 8u));
+        const float dm_mn1 = qg16_pmul(dm, float(mins >> 8u));
+        const uint64_t xb_ptr = x_base + uint64_t(b) * 512u;
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint lw = lo[c], hw = hi[c];
+            const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (lw & 0x001f001fu))) - f16vec2(1024.0);
+            const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | ((lw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+            const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x64006400u | (hw & 0x001f001fu))) - f16vec2(1024.0);
+            const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x64006400u | ((hw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+            const vec4 wl = fma(vec4(d_sc0), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0));
+            const vec4 wh = fma(vec4(d_sc1), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1));
+            [[unroll]] for (uint i = 0u; i < QG16_Q5K_M; i++) {
+                const uint64_t xi = xb_ptr + uint64_t(i) * x_stride_b;
+                const vec4 xa = qg16_bf16_vec4(U32x2(xi).v[c]);
+                const vec4 xb = qg16_bf16_vec4(U32x2(xi).v[8u + c]);
+                acc[i] = qg16_padd(acc[i], qg16_sum4(qg16_pfma4(wh, xb, qg16_pmul4(wl, xa))));
+            }
+        }
+    }
+    float out_v[QG16_Q5K_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q5K_M; i++) out_v[i] = qg16_reduce8(acc[i]);
+    if (l == 0u && n < N) {
+        [[unroll]] for (uint i = 0u; i < QG16_Q5K_M; i++) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
+            else F32(Y + 4u * idx).v[0] = out_v[i];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Q4_K GEMV (K % 256 == 0, x_row_stride % 4 == 0)
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_q4_k_m1)
+#define QG16_Q4K_M 1u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m2)
+#define QG16_Q4K_M 2u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m3)
+#define QG16_Q4K_M 3u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m4)
+#define QG16_Q4K_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m5)
+#define QG16_Q4K_M 5u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m6)
+#define QG16_Q4K_M 6u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m7)
+#define QG16_Q4K_M 7u
+#elif defined(KERNEL_qg_g16_gemv_q4_k_m8)
+#define QG16_Q4K_M 8u
+#endif
+#ifdef QG16_Q4K_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint rows_per_tg = 32u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint pg = l >> 1u, h = l & 1u;
+    const uint ssh = 16u * (pg & 1u);
+    const bool hi_sc = pg >= 2u;
+    const uint nb = K >> 8u;
+    const uint n0 = (tg * 8u + gl_SubgroupID) * 4u;
+    if (n0 >= N) return;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t x_base = X + 2u * uint64_t(64u * pg + 16u * h);
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+    float acc[QG16_Q4K_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q4K_M; i++) acc[i] = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        const uint blk = 9u * b;
+        const uvec4 hd = U32x4(w_row).v[blk];
+        const uvec4 qs = U32x4(w_row).v[blk + 1u + 2u * pg + h];
+        const uint a = hd.y >> ssh, bb = hd.z >> ssh, cc = hd.w >> ssh;
+        const uint scales = hi_sc ? (cc & 0x0f0fu) | ((a >> 2u) & 0x3030u) : a & 0x3f3fu;
+        const uint mins = hi_sc ? ((cc >> 4u) & 0x0f0fu) | ((bb >> 2u) & 0x3030u) : bb & 0x3f3fu;
+        const float d = glm53_h2f(hd.x & 0xffffu), dm = glm53_h2f(hd.x >> 16u);
+        const float d_sc0 = qg16_pmul(d, float(scales & 63u));
+        const float dm_mn0 = qg16_pmul(dm, float(mins & 63u));
+        const float d_sc1 = qg16_pmul(d, float(scales >> 8u));
+        const float dm_mn1 = qg16_pmul(dm, float(mins >> 8u));
+        const uint64_t xb_ptr = x_base + uint64_t(b) * 512u;
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint w = qs[c];
+            const uint w8 = w >> 8u;
+            const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
+            const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
+            const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
+            const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
+            const vec4 wl = fma(vec4(d_sc0), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0));
+            const vec4 wh = fma(vec4(d_sc1), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1));
+            [[unroll]] for (uint i = 0u; i < QG16_Q4K_M; i++) {
+                const uint64_t xi = xb_ptr + uint64_t(i) * x_stride_b;
+                const vec4 xa = qg16_bf16_vec4(U32x2(xi).v[c]);
+                const vec4 xb = qg16_bf16_vec4(U32x2(xi).v[8u + c]);
+                acc[i] = qg16_padd(acc[i], qg16_sum4(qg16_pfma4(wh, xb, qg16_pmul4(wl, xa))));
+            }
+        }
+    }
+    float out_v[QG16_Q4K_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q4K_M; i++) out_v[i] = qg16_reduce8(acc[i]);
+    if (l == 0u && n < N) {
+        [[unroll]] for (uint i = 0u; i < QG16_Q4K_M; i++) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
+            else F32(Y + 4u * idx).v[0] = out_v[i];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Q6_K GEMV (K % 256 == 0, x_row_stride % 4 == 0)
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_q6_k_m1)
+#define QG16_Q6K_M 1u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m2)
+#define QG16_Q6K_M 2u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m3)
+#define QG16_Q6K_M 3u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m4)
+#define QG16_Q6K_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m5)
+#define QG16_Q6K_M 5u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m6)
+#define QG16_Q6K_M 6u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m7)
+#define QG16_Q6K_M 7u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m8)
+#define QG16_Q6K_M 8u
+#endif
+#ifdef QG16_Q6K_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint rows_per_tg = 32u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint n_half = l >> 2u, q_sub = l & 3u;
+    const uint64_t x_base = X + 2u * uint64_t(l) * 32u;
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+    const uint lshift = 4u * (q_sub >> 1u), hshift = 2u * q_sub;
+    const uint nb = K >> 8u;
+    const uint n0 = (tg * 8u + gl_SubgroupID) * 4u;
+    if (n0 >= N) return;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+    float acc[QG16_Q6K_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q6K_M; i++) acc[i] = 0.0;
+    for (uint b_idx = 0u; b_idx < nb; b_idx++) {
+        const uint64_t b = w_row + uint64_t(b_idx) * 210u;
+        const float d = glm53_h2f(uint(U16(b).v[104]));
+        const uint sw = uint(U16(b + 192u).v[4u * n_half + q_sub]);
+        const float s0 = qg16_pmul(d, float(int(sw << 24) >> 24));
+        const float s1 = qg16_pmul(d, float(int(sw << 16) >> 24));
+        const uint64_t ql = b + 64u * n_half + 32u * (q_sub & 1u);
+        const uint64_t qh = b + 128u + 32u * n_half;
+        const uint64_t xt = x_base + uint64_t(b_idx) * 512u;
+        float a0[QG16_Q6K_M], a1[QG16_Q6K_M];
+        [[unroll]] for (uint i = 0u; i < QG16_Q6K_M; i++) { a0[i] = 0.0; a1[i] = 0.0; }
+        [[unroll]] for (uint g = 0u; g < 4u; g++) {
+            const u16vec4 lo = QgU16x4(ql).v[g];
+            const u16vec4 hi = QgU16x4(qh).v[g];
+            const uint q0 = ((pack32(lo.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.xy) >> hshift) & 0x03030303u) << 4u);
+            const uint q1 = ((pack32(lo.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.zw) >> hshift) & 0x03030303u) << 4u);
+            const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (q0 & 0x003f003fu))) - f16vec2(1056.0);
+            const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+            const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
+            const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+            const vec4 wl = vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
+            const vec4 wh = vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y));
+            [[unroll]] for (uint i = 0u; i < QG16_Q6K_M; i++) {
+                const uvec4 xv = U32x4(xt + uint64_t(i) * x_stride_b + 16u * g).v[0];
+                const float dot_g = qg16_sum4(qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), qg16_pmul4(wl, qg16_bf16_vec4(xv.xy))));
+                if (g < 2u) a0[i] = qg16_padd(a0[i], dot_g);
+                else a1[i] = qg16_padd(a1[i], dot_g);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < QG16_Q6K_M; i++) {
+            const float blk_v = qg16_padd(qg16_pmul(s0, a0[i]), qg16_pmul(s1, a1[i]));
+            acc[i] = qg16_padd(acc[i], blk_v);
+        }
+    }
+    float out_v[QG16_Q6K_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q6K_M; i++) out_v[i] = qg16_reduce8(acc[i]);
+    if (l == 0u && n < N) {
+        [[unroll]] for (uint i = 0u; i < QG16_Q6K_M; i++) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
+            else F32(Y + 4u * idx).v[0] = out_v[i];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Q8_0 GEMV (K % 32 == 0, x_row_stride % 4 == 0):
+// 16 lanes/row, 16 rows/WG, streaming single-block `QgU16x4` loads with scalar
+// block accumulators (zero register spill across m = 1..8):
+// - m = 1, 5..8: 1 row/thread (256 threads/WG) -> full 8-subgroup latency hiding
+// - m = 2..4:    2 rows/thread (128 threads/WG) -> 2x X reuse with hoisted unpack
+// `_i8` uses native `unpack8` when `shaderInt8` is supported; base variants
+// use biased-FP16 decode with zero `Int8` capabilities.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_q8_0_m1) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m1) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m1) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m1)
+#define QG16_Q8_M 1u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m2) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m2)
+#define QG16_Q8_M 2u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m3) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m3)
+#define QG16_Q8_M 3u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m4) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m4) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m4) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m4)
+#define QG16_Q8_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m5) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m5) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m5) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m5)
+#define QG16_Q8_M 5u
+#define QG16_Q8_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m6) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m6) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m6) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m6)
+#define QG16_Q8_M 6u
+#define QG16_Q8_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m7) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m7) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m7) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m7)
+#define QG16_Q8_M 7u
+#define QG16_Q8_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m8) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m8) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m8) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m8)
+#define QG16_Q8_M 8u
+#define QG16_Q8_WIDE 1
+#endif
+#if defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m1) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m2) || \
+    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m4) || \
+    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m5) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m6) || \
+    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m7) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m8)
+#define QG16_Q8_MIXED 1
+#define QG16_Q8_MIXED_BF16 1
+#define QG16_Q8_I8 1
+#endif
+#if defined(KERNEL_qg_g16_gemv_q8_f32_i8_m1) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m2) || \
+    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m4) || \
+    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m5) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m6) || \
+    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m7) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m8)
+#define QG16_Q8_MIXED 1
+#define QG16_Q8_MIXED_F32 1
+#define QG16_Q8_I8 1
+#endif
+#if defined(KERNEL_qg_g16_gemv_q8_0_i8_m1) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m2) || \
+    defined(KERNEL_qg_g16_gemv_q8_0_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m4) || \
+    defined(KERNEL_qg_g16_gemv_q8_0_i8_m5) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m6) || \
+    defined(KERNEL_qg_g16_gemv_q8_0_i8_m7) || defined(KERNEL_qg_g16_gemv_q8_0_i8_m8)
+#define QG16_Q8_I8 1
+#endif
+#ifdef QG16_Q8_M
+#ifdef QG16_Q8_I8
+vec4 qg16_q8_u32(uint u) {
+    return vec4(unpack8(int(u)));
+}
+#else
+vec4 qg16_q8_u32(uint u) {
+    const uint pw = u ^ 0x80808080u;
+    const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    return vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
+}
+#endif
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint rows_per_tg = (QG16_Q8_M <= 4u) ? 8u : 16u;
+#ifdef QG16_Q8_MIXED
+#if defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m1) || \
+    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m3) || \
+    defined(KERNEL_qg_g16_gemv_q8_bf16_i8_m4) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m1) || \
+    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_f32_i8_m3) || \
+    defined(KERNEL_qg_g16_gemv_q8_f32_i8_m4)
+    const uint bf_rows_per_tg = 4u;
+#else
+    const uint bf_rows_per_tg = 8u;
+#endif
+#endif
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+#ifdef QG16_Q8_MIXED
+        const uint rpt = (((bf_mask >> (8u + s)) & 1u) != 0u) ? bf_rows_per_tg : rows_per_tg;
+        const uint tgs = (N + rpt - 1u) / rpt;
+#else
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+#endif
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+#ifdef QG16_Q8_MIXED
+    if (((bf_mask >> (8u + set)) & 1u) != 0u) {
+        const uint n = tg * bf_rows_per_tg + gl_SubgroupID;
+        if (n >= N) return;
+        const uint64_t w_row = W + uint64_t(n) * uint64_t(row_bytes);
+        float acc_bf[QG16_Q8_M];
+        [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) acc_bf[i] = 0.0;
+        for (uint k0 = 0u; k0 < K; k0 += 256u) {
+            const uint k = k0 + 8u * lane;
+            if (k < K) {
+                const uint64_t off0 = uint64_t(k) * 2u;
+#ifdef QG16_Q8_MIXED_F32
+                const vec4 wa0 = F32x4(w_row + 4u * uint64_t(k)).v[0];
+                const vec4 wb0 = F32x4(w_row + 4u * uint64_t(k) + 16u).v[0];
+#else
+                const uvec4 wv0 = U32x4(w_row + off0).v[0];
+                const vec4 wa0 = qg16_bf16_vec4(wv0.xy), wb0 = qg16_bf16_vec4(wv0.zw);
+#endif
+                [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) {
+                    const uvec4 xv0 = U32x4(X + uint64_t(i) * x_stride_b + off0).v[0];
+                    acc_bf[i] = qg16_padd(acc_bf[i], qg16_sum4(qg16_pfma4(wb0, qg16_bf16_vec4(xv0.zw), qg16_pmul4(wa0, qg16_bf16_vec4(xv0.xy)))));
+                }
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) {
+            const float out_v = qg16_reduce32(acc_bf[i]);
+            if (lane == 0u) {
+                const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+                if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
+                else F32(Y + 4u * idx).v[0] = out_v;
+            }
+        }
+        return;
+    }
+#endif
+    const uint grp = lane >> 4u;
+    const uint l = lane & 15u;
+    const uint tasks = K >> 5u;
+    const uint n0 = (tg * ((QG16_Q8_M <= 4u) ? 4u : 8u) + gl_SubgroupID) * 2u;
+    if (n0 >= N) return;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+    float acc[QG16_Q8_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) acc[i] = 0.0;
+    for (uint t0 = 0u; t0 < tasks; t0 += 16u) {
+        const uint t = t0 + l;
+        if (t < tasks) {
+            const uint64_t b = w_row + uint64_t(t) * 34u;
+            const float d = glm53_h2f(uint(U16(b).v[0]));
+            const uint64_t xt = X + uint64_t(t) * 64u;
+#ifdef QG16_Q8_WIDE
+            u16vec4 pb[4];
+            [[unroll]] for (uint g = 0u; g < 4u; g++) pb[g] = QgU16x4(b + 2u).v[g];
+            [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) {
+                const uint64_t xi = xt + uint64_t(i) * x_stride_b;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = pb[g];
+                    const vec4 wl = qg16_q8_u32(pack32(p.xy)), wh = qg16_q8_u32(pack32(p.zw));
+                    const uvec4 xv = U32x4(xi + 16u * g).v[0];
+                    s0 = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), s0);
+                    s1 = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), s1);
+                }
+                acc[i] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0, s1)), acc[i]);
+            }
+#else
+            [[unroll]] for (uint i0 = 0u; i0 < QG16_Q8_M; i0 += 4u) {
+                const uint cnt = min(4u, QG16_Q8_M - i0);
+                vec4 s0[4], s1[4];
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    s0[k] = vec4(0.0);
+                    s1[k] = vec4(0.0);
+                }
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = QgU16x4(b + 2u).v[g];
+                    const vec4 wl = qg16_q8_u32(pack32(p.xy)), wh = qg16_q8_u32(pack32(p.zw));
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        if (k < cnt) {
+                            const uvec4 xv = U32x4(xt + uint64_t(i0 + k) * x_stride_b + 16u * g).v[0];
+                            s0[k] = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), s0[k]);
+                            s1[k] = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), s1[k]);
+                        }
+                    }
+                }
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    if (k < cnt) {
+                        acc[i0 + k] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0[k], s1[k])), acc[i0 + k]);
+                    }
+                }
+            }
+#endif
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < QG16_Q8_M; i++) {
+        const float out_v = qg16_reduce16(acc[i]);
+        if (l == 0u && n < N) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
+            else F32(Y + 4u * idx).v[0] = out_v;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// F32 GEMV (K % 32 == 0, x_row_stride % 4 == 0)
+// 32 lanes/row, 1 row/subgroup, 8 rows/WG (256 threads): covers MoE routers
+// (N = 256) + shared_gate (N = 1) in a single fused exact-F32 dispatch across
+// m = 1..8 without falling back to FP16-FMA sgemm_small_f32.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_f32_m1)
+#define QG16_F32_M 1u
+#elif defined(KERNEL_qg_g16_gemv_f32_m2)
+#define QG16_F32_M 2u
+#elif defined(KERNEL_qg_g16_gemv_f32_m3)
+#define QG16_F32_M 3u
+#elif defined(KERNEL_qg_g16_gemv_f32_m4)
+#define QG16_F32_M 4u
+#elif defined(KERNEL_qg_g16_gemv_f32_m5)
+#define QG16_F32_M 5u
+#elif defined(KERNEL_qg_g16_gemv_f32_m6)
+#define QG16_F32_M 6u
+#elif defined(KERNEL_qg_g16_gemv_f32_m7)
+#define QG16_F32_M 7u
+#elif defined(KERNEL_qg_g16_gemv_f32_m8)
+#define QG16_F32_M 8u
+#endif
+#ifdef QG16_F32_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint rows_per_tg = 8u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint n = tg * rows_per_tg + gl_SubgroupID;
+    if (n >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint64_t w_row = W + uint64_t(n) * uint64_t(row_bytes);
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+    float acc[QG16_F32_M];
+    [[unroll]] for (uint i = 0u; i < QG16_F32_M; i++) acc[i] = 0.0;
+    for (uint k0 = 0u; k0 < K; k0 += 256u) {
+        const uint k = k0 + 8u * lane;
+        if (k < K) {
+            const vec4 w0 = F32x4(w_row + 4u * uint64_t(k)).v[0];
+            const vec4 w1 = F32x4(w_row + 4u * uint64_t(k) + 16u).v[0];
+            const uint64_t x_off = 2u * uint64_t(k);
+            [[unroll]] for (uint i = 0u; i < QG16_F32_M; i++) {
+                const uvec4 xv = U32x4(X + uint64_t(i) * x_stride_b + x_off).v[0];
+                acc[i] = qg16_padd(acc[i], qg16_sum4(qg16_pfma4(w1, qg16_bf16_vec4(xv.zw), qg16_pmul4(w0, qg16_bf16_vec4(xv.xy)))));
+            }
+        }
+    }
+    float out_v[QG16_F32_M];
+    [[unroll]] for (uint i = 0u; i < QG16_F32_M; i++) {
+        out_v[i] = qg16_reduce32(acc[i]);
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint i = 0u; i < QG16_F32_M; i++) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
+            else F32(Y + 4u * idx).v[0] = out_v[i];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Fused SwiGLU + Q8_0 GEMV (shared expert down_proj, m = 1..8, K <= 1024):
+// Cooperatively computes bf16(silu(gate) * up) into shared memory (only
+// 2 KB/row at K = 512) and runs the standard 16-lane/row Q8_0 GEMV over it.
+// Allows router + shared.gate + shared.up + shared_gate to stay one single
+// high-occupancy GEMV dispatch while eliminating all 40 silu_mul_bf16
+// dispatches, 40 barriers, and mlp_act DRAM round-trips per step.
+// Buffers: 0 GATE (BF16 [m, K]), 1 UP (BF16 [m, K]), 2 W (Q8_0 [N, K]), 3 Y (BF16 [m, N]).
+// Params: 4 N, 5 K (<= 1024, % 32 == 0), 6 row_bytes.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m1)
+#define QG16_Q8F_M 1u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m2)
+#define QG16_Q8F_M 2u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m3)
+#define QG16_Q8F_M 3u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m4)
+#define QG16_Q8F_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m5)
+#define QG16_Q8F_M 5u
+#define QG16_Q8F_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m6)
+#define QG16_Q8F_M 6u
+#define QG16_Q8F_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m7)
+#define QG16_Q8F_M 7u
+#define QG16_Q8F_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m8)
+#define QG16_Q8F_M 8u
+#define QG16_Q8F_WIDE 1
+#endif
+#ifdef QG16_Q8F_M
+shared uint qg16_sw_x[QG16_Q8F_M * 512u];
+void main() {
+    const uint64_t GATE = arg(0);
+    const uint64_t UP = arg(1);
+    const uint64_t W = arg(2);
+    const uint64_t Y = arg(3);
+    const uint N = arg_u32(4);
+    const uint K = arg_u32(5);
+    const uint row_bytes = arg_u32(6);
+    const uint k2 = K >> 1u;
+    const uint total_pairs = QG16_Q8F_M * k2;
+    for (uint idx = gl_LocalInvocationID.x; idx < total_pairs; idx += gl_WorkGroupSize.x) {
+        const uint g_pair = U32(GATE).v[idx];
+        const uint u_pair = U32(UP).v[idx];
+        const float g0 = uintBitsToFloat(g_pair << 16u);
+        const float g1 = uintBitsToFloat(g_pair & 0xffff0000u);
+        const float u0 = uintBitsToFloat(u_pair << 16u);
+        const float u1 = uintBitsToFloat(u_pair & 0xffff0000u);
+        const uint a0 = uint(bf16_bits(qg16_pmul(g0 / (1.0 + exp(-g0)), u0)));
+        const uint a1 = uint(bf16_bits(qg16_pmul(g1 / (1.0 + exp(-g1)), u1)));
+        qg16_sw_x[idx] = a0 | (a1 << 16u);
+    }
+    barrier();
+    const uint n0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 2u;
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 4u;
+    const uint l = lane & 15u;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+    const uint tasks = K >> 5u;
+    float acc[QG16_Q8F_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q8F_M; i++) acc[i] = 0.0;
+    for (uint t0 = 0u; t0 < tasks; t0 += 16u) {
+        const uint t = t0 + l;
+        if (t < tasks) {
+            const uint64_t b = w_row + uint64_t(t) * 34u;
+            const uint16_t d_h = U16(b).v[0];
+            const float d = glm53_h2f(uint(d_h));
+            const uint xt2 = t * 16u;
+#ifdef QG16_Q8F_WIDE
+            u16vec4 pb[4];
+            [[unroll]] for (uint g = 0u; g < 4u; g++) pb[g] = QgU16x4(b + 2u).v[g];
+            [[unroll]] for (uint i = 0u; i < QG16_Q8F_M; i++) {
+                const uint row_base = i * k2 + xt2;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = pb[g];
+                    const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
+                    const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+                    const uint row_x = row_base + 4u * g;
+                    const uvec2 xl = uvec2(qg16_sw_x[row_x], qg16_sw_x[row_x + 1u]);
+                    const uvec2 xh = uvec2(qg16_sw_x[row_x + 2u], qg16_sw_x[row_x + 3u]);
+                    s0 = qg16_pfma4(wl, qg16_bf16_vec4(xl), s0);
+                    s1 = qg16_pfma4(wh, qg16_bf16_vec4(xh), s1);
+                }
+                acc[i] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0, s1)), acc[i]);
+            }
+#else
+            [[unroll]] for (uint i0 = 0u; i0 < QG16_Q8F_M; i0 += 4u) {
+                const uint cnt = min(4u, QG16_Q8F_M - i0);
+                vec4 s0[4], s1[4];
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    s0[k] = vec4(0.0);
+                    s1[k] = vec4(0.0);
+                }
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = QgU16x4(b + 2u).v[g];
+                    const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
+                    const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+                    const uint base_x = xt2 + 4u * g;
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        if (k < cnt) {
+                            const uint row_x = (i0 + k) * k2 + base_x;
+                            const uvec2 xl = uvec2(qg16_sw_x[row_x], qg16_sw_x[row_x + 1u]);
+                            const uvec2 xh = uvec2(qg16_sw_x[row_x + 2u], qg16_sw_x[row_x + 3u]);
+                            s0[k] = qg16_pfma4(wl, qg16_bf16_vec4(xl), s0[k]);
+                            s1[k] = qg16_pfma4(wh, qg16_bf16_vec4(xh), s1[k]);
+                        }
+                    }
+                }
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    if (k < cnt) {
+                        acc[i0 + k] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0[k], s1[k])), acc[i0 + k]);
+                    }
+                }
+            }
+#endif
+        }
+    }
+    float out_v[QG16_Q8F_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q8F_M; i++) {
+        out_v[i] = qg16_reduce8(qg16_padd(acc[i], subgroupShuffleXor(acc[i], 8u)));
+    }
+    if (l == 0u && n < N) {
+        [[unroll]] for (uint i = 0u; i < QG16_Q8F_M; i++) {
+            const uint64_t idx = uint64_t(i) * uint64_t(N) + uint64_t(n);
+            U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Fused Q8_0 GEMV + in-place HC inject epilogue (mixer out_proj / o_proj,
+// m = 1..8): updates hyper[i, g, n] = bf16(hyper[i, g, n] + bf16(y[i, n]) *
+// 2*sigmoid(inj[i, g] * inv_g)) directly, eliminating 40 hc_inject_bf16
+// dispatches, 40 barriers, and 40 branch_out DRAM round-trips per step.
+// Buffers: 0 X (BF16), 1 W (Q8_0), 2 HYPER (BF16 in-place), 3 INJ (BF16).
+// Params: 4 N (H), 5 K, 6 row_bytes, 7 G (<= 16), 8 inv_g (f32).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m1)
+#define QG16_Q8I_M 1u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m2)
+#define QG16_Q8I_M 2u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m3)
+#define QG16_Q8I_M 3u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m4)
+#define QG16_Q8I_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m5)
+#define QG16_Q8I_M 5u
+#define QG16_Q8I_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m6)
+#define QG16_Q8I_M 6u
+#define QG16_Q8I_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m7)
+#define QG16_Q8I_M 7u
+#define QG16_Q8I_WIDE 1
+#elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m8)
+#define QG16_Q8I_M 8u
+#define QG16_Q8I_WIDE 1
+#endif
+#ifdef QG16_Q8I_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint64_t W = arg(1);
+    const uint64_t HYPER = arg(2);
+    const uint64_t INJ = arg(3);
+    const uint N = arg_u32(4);
+    const uint K = arg_u32(5);
+    const uint row_bytes = arg_u32(6);
+    const uint G = arg_u32(7);
+    const float inv_g = arg_f32(8);
+    const uint n0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 2u;
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 4u;
+    const uint l = lane & 15u;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t x_stride_b = 2u * uint64_t(K);
+    const uint tasks = K >> 5u;
+    float acc[QG16_Q8I_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) acc[i] = 0.0;
+    for (uint t0 = 0u; t0 < tasks; t0 += 16u) {
+        const uint t = t0 + l;
+        if (t < tasks) {
+            const uint64_t b = w_row + uint64_t(t) * 34u;
+            const uint16_t d_h = U16(b).v[0];
+            const float d = glm53_h2f(uint(d_h));
+            const uint64_t xt = X + uint64_t(t) * 64u;
+#ifdef QG16_Q8I_WIDE
+            u16vec4 pb[4];
+            [[unroll]] for (uint g = 0u; g < 4u; g++) pb[g] = QgU16x4(b + 2u).v[g];
+            [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) {
+                const uint64_t xi = xt + uint64_t(i) * x_stride_b;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = pb[g];
+                    const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
+                    const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+                    const uvec4 xv = U32x4(xi + 16u * g).v[0];
+                    s0 = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), s0);
+                    s1 = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), s1);
+                }
+                acc[i] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0, s1)), acc[i]);
+            }
+#else
+            [[unroll]] for (uint i0 = 0u; i0 < QG16_Q8I_M; i0 += 4u) {
+                const uint cnt = min(4u, QG16_Q8I_M - i0);
+                vec4 s0[4], s1[4];
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    s0[k] = vec4(0.0);
+                    s1[k] = vec4(0.0);
+                }
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = QgU16x4(b + 2u).v[g];
+                    const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
+                    const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        if (k < cnt) {
+                            const uvec4 xv = U32x4(xt + uint64_t(i0 + k) * x_stride_b + 16u * g).v[0];
+                            s0[k] = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), s0[k]);
+                            s1[k] = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), s1[k]);
+                        }
+                    }
+                }
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    if (k < cnt) {
+                        acc[i0 + k] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0[k], s1[k])), acc[i0 + k]);
+                    }
+                }
+            }
+#endif
+        }
+    }
+    float out_v[QG16_Q8I_M];
+    [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) {
+        const float a = qg16_padd(acc[i], subgroupShuffleXor(acc[i], 8u));
+        out_v[i] = qg16_reduce8(a);
+    }
+    if (l < G && n < N) {
+        [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) {
+            const float b_val = qg16_round_bf16(out_v[i]);
+            const float logit = bf16_value(U16(INJ).v[i * G + l]) * inv_g;
+            const float weight = 2.0 / (1.0 + exp(-logit));
+            const uint64_t hidx = (uint64_t(i) * uint64_t(G) + uint64_t(l)) * uint64_t(N) + uint64_t(n);
+            const float hval = bf16_value(U16(HYPER + 2u * hidx).v[0]);
+            U16(HYPER + 2u * hidx).v[0] = bf16_bits(hval + b_val * weight);
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Narrow BF16 GEMV (32 lanes/row, 1 row/subgroup, 8 rows/WG, 256 threads):
+// fills wide GPUs on narrow projections (N <= 640, K >= 512, K % 32 == 0)
+// where 32 rows/WG leaves most GPU cores idle.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_bf16_narrow_m1)
+#define QG16_BF16N_M 1u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m2)
+#define QG16_BF16N_M 2u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m3)
+#define QG16_BF16N_M 3u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m4)
+#define QG16_BF16N_M 4u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m5)
+#define QG16_BF16N_M 5u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m6)
+#define QG16_BF16N_M 6u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m7)
+#define QG16_BF16N_M 7u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m8)
+#define QG16_BF16N_M 8u
+#endif
+#ifdef QG16_BF16N_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint rows_per_tg = 8u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint n = tg * rows_per_tg + gl_SubgroupID;
+    if (n >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint64_t w_row = W + uint64_t(n) * uint64_t(row_bytes);
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+    float acc[QG16_BF16N_M];
+    [[unroll]] for (uint i = 0u; i < QG16_BF16N_M; i++) {
+        acc[i] = 0.0;
+    }
+    for (uint k0 = 0u; k0 < K; k0 += 256u) {
+        const uint k = k0 + 8u * lane;
+        if (k < K) {
+            const uint64_t off0 = uint64_t(k) * 2u;
+            const uvec4 wv0 = U32x4(w_row + off0).v[0];
+            const vec4 wa0 = qg16_bf16_vec4(wv0.xy), wb0 = qg16_bf16_vec4(wv0.zw);
+            [[unroll]] for (uint i = 0u; i < QG16_BF16N_M; i++) {
+                const uvec4 xv0 = U32x4(X + uint64_t(i) * x_stride_b + off0).v[0];
+                acc[i] = qg16_padd(acc[i], qg16_sum4(qg16_pfma4(wb0, qg16_bf16_vec4(xv0.zw), qg16_pmul4(wa0, qg16_bf16_vec4(xv0.xy)))));
+            }
+        }
+    }
+    float out_v[QG16_BF16N_M];
+    [[unroll]] for (uint i = 0u; i < QG16_BF16N_M; i++) {
+        out_v[i] = qg16_reduce32(acc[i]);
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint i = 0u; i < QG16_BF16N_M; i++) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
+            else F32(Y + 4u * idx).v[0] = out_v[i];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// BF16 GEMV (K % 32 == 0, x_row_stride % 4 == 0)
+// Multi-set BF16 GEMV (32 rows/WG, 8 lanes/row, K % 8 == 0).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_g16_gemv_bf16_m1)
+#define QG16_BF16_M 1u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m2)
+#define QG16_BF16_M 2u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m3)
+#define QG16_BF16_M 3u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m4)
+#define QG16_BF16_M 4u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m5)
+#define QG16_BF16_M 5u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m6)
+#define QG16_BF16_M 6u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m7)
+#define QG16_BF16_M 7u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m8)
+#define QG16_BF16_M 8u
+#endif
+#ifdef QG16_BF16_M
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint x_row_stride = arg_u32(18);
+    const uint y_stride_param = arg_u32(19);
+    const uint bf_mask = arg_u32(20);
+    const uint bf_rows_per_tg = (QG16_BF16_M <= 4u) ? 8u : 16u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + bf_rows_per_tg - 1u) / bf_rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint row_bytes = arg_u32(10u + set);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+    const uint n0 = (tg * ((QG16_BF16_M <= 4u) ? 2u : 4u) + gl_SubgroupID) * 4u;
+    if (n0 >= N) return;
+    const uint n = n0 + grp;
+    const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
+#if defined(KERNEL_qg_g16_gemv_bf16_m1)
+    vec2 acc = vec2(0.0);
+    const uint k256 = K & ~255u;
+    for (uint k0 = 0u; k0 < k256; k0 += 256u) {
+        const uint64_t off0 = uint64_t(k0 + 8u * l) * 2u;
+        const uvec4 wv0 = U32x4(w_row + off0).v[0];
+        const uvec4 wv1 = U32x4(w_row + off0 + 128u).v[0];
+        const uvec4 wv2 = U32x4(w_row + off0 + 256u).v[0];
+        const uvec4 wv3 = U32x4(w_row + off0 + 384u).v[0];
+        {
+            const uvec4 xv = U32x4(X + off0).v[0];
+            const vec4 wa = qg16_bf16_vec4(wv0.xy), xa = qg16_bf16_vec4(xv.xy);
+            const vec4 wb = qg16_bf16_vec4(wv0.zw), xb = qg16_bf16_vec4(xv.zw);
+            acc = qg16_pfma2(wa.xy, xa.xy, acc);
+            acc = qg16_pfma2(wa.zw, xa.zw, acc);
+            acc = qg16_pfma2(wb.xy, xb.xy, acc);
+            acc = qg16_pfma2(wb.zw, xb.zw, acc);
+        }
+        {
+            const uvec4 xv = U32x4(X + off0 + 128u).v[0];
+            const vec4 wa = qg16_bf16_vec4(wv1.xy), xa = qg16_bf16_vec4(xv.xy);
+            const vec4 wb = qg16_bf16_vec4(wv1.zw), xb = qg16_bf16_vec4(xv.zw);
+            acc = qg16_pfma2(wa.xy, xa.xy, acc);
+            acc = qg16_pfma2(wa.zw, xa.zw, acc);
+            acc = qg16_pfma2(wb.xy, xb.xy, acc);
+            acc = qg16_pfma2(wb.zw, xb.zw, acc);
+        }
+        {
+            const uvec4 xv = U32x4(X + off0 + 256u).v[0];
+            const vec4 wa = qg16_bf16_vec4(wv2.xy), xa = qg16_bf16_vec4(xv.xy);
+            const vec4 wb = qg16_bf16_vec4(wv2.zw), xb = qg16_bf16_vec4(xv.zw);
+            acc = qg16_pfma2(wa.xy, xa.xy, acc);
+            acc = qg16_pfma2(wa.zw, xa.zw, acc);
+            acc = qg16_pfma2(wb.xy, xb.xy, acc);
+            acc = qg16_pfma2(wb.zw, xb.zw, acc);
+        }
+        {
+            const uvec4 xv = U32x4(X + off0 + 384u).v[0];
+            const vec4 wa = qg16_bf16_vec4(wv3.xy), xa = qg16_bf16_vec4(xv.xy);
+            const vec4 wb = qg16_bf16_vec4(wv3.zw), xb = qg16_bf16_vec4(xv.zw);
+            acc = qg16_pfma2(wa.xy, xa.xy, acc);
+            acc = qg16_pfma2(wa.zw, xa.zw, acc);
+            acc = qg16_pfma2(wb.xy, xb.xy, acc);
+            acc = qg16_pfma2(wb.zw, xb.zw, acc);
+        }
+    }
+    for (uint k0 = k256; k0 < K; k0 += 64u) {
+        const uint k = k0 + 8u * l;
+        if (k < K) {
+            const uint64_t off0 = uint64_t(k) * 2u;
+            const uvec4 wv0 = U32x4(w_row + off0).v[0];
+            const uvec4 xv0 = U32x4(X + off0).v[0];
+            const vec4 wa = qg16_bf16_vec4(wv0.xy), xa = qg16_bf16_vec4(xv0.xy);
+            const vec4 wb = qg16_bf16_vec4(wv0.zw), xb = qg16_bf16_vec4(xv0.zw);
+            acc = qg16_pfma2(wa.xy, xa.xy, acc);
+            acc = qg16_pfma2(wa.zw, xa.zw, acc);
+            acc = qg16_pfma2(wb.xy, xb.xy, acc);
+            acc = qg16_pfma2(wb.zw, xb.zw, acc);
+        }
+    }
+    const float out_v = qg16_reduce8(qg16_padd(acc.x, acc.y));
+    if (l == 0u && n < N) {
+        const uint64_t idx = uint64_t(n);
+        if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
+        else F32(Y + 4u * idx).v[0] = out_v;
+    }
+#else
+    // Use 2-wide FP32 accumulators (identical reduction order to m=1) and a
+    // single 64-element weight load per K step so m=5..8 stay below the register
+    // spill threshold on wide verify and short-tail batches.
+    vec2 acc[QG16_BF16_M];
+    [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
+        acc[i] = vec2(0.0);
+    }
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        const uint k = k0 + 8u * l;
+        if (k < K) {
+            const uint64_t off0 = uint64_t(k) * 2u;
+            const uvec4 wv0 = U32x4(w_row + off0).v[0];
+            const vec4 wa = qg16_bf16_vec4(wv0.xy), wb = qg16_bf16_vec4(wv0.zw);
+            [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
+                const uvec4 xv0 = U32x4(X + uint64_t(i) * x_stride_b + off0).v[0];
+                const vec4 xa = qg16_bf16_vec4(xv0.xy), xb = qg16_bf16_vec4(xv0.zw);
+                acc[i] = qg16_pfma2(wa.xy, xa.xy, acc[i]);
+                acc[i] = qg16_pfma2(wa.zw, xa.zw, acc[i]);
+                acc[i] = qg16_pfma2(wb.xy, xb.xy, acc[i]);
+                acc[i] = qg16_pfma2(wb.zw, xb.zw, acc[i]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
+        const float out_v = qg16_reduce8(qg16_padd(acc[i].x, acc[i].y));
+        if (l == 0u && n < N) {
+            const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
+            else F32(Y + 4u * idx).v[0] = out_v;
+        }
+    }
+#endif
+}
+#endif
+
+// Fast 1-row affine 4-bit (group_size = 64) GEMV for draft LM-head logits
+// (1 or 2 weight sets, f32 output): 8 lanes/row, 1 row/thread, 256 threads/WG
+// (32 rows/WG), contiguous 128B block loads (8 lanes x 16B) + vec4 FMA.
+// Buffers: 0 x (bf16 [K]), 1..4 (codes0, scales0, biases0, y0),
+// 5..8 (codes1, scales1, biases1, y1). Params: 9 K, 10 N0, 11 N1 (0: unused).
+#ifdef KERNEL_qg_g16_gemv_q4_g64_sets_m1
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint N0 = arg_u32(10);
+    const uint N1 = arg_u32(11);
+    const uint tgs0 = (N0 + 31u) >> 5u;
+    uint tg = gl_WorkGroupID.x;
+    const bool use1 = (N1 > 0u) && (tg >= tgs0);
+    if (use1) tg -= tgs0;
+    const uint N = use1 ? N1 : N0;
+    const uint64_t CODES  = use1 ? arg(5) : arg(1);
+    const uint64_t SCALES = use1 ? arg(6) : arg(2);
+    const uint64_t BIASES = use1 ? arg(7) : arg(3);
+    const uint64_t Y      = use1 ? arg(8) : arg(4);
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint n = (tg * 8u + gl_SubgroupID) * 4u + grp;
+    if (n >= N) return;
+    const uint blocks = K >> 5u;
+    const uint groups = K >> 6u;
+    const uint64_t c_row = CODES + uint64_t(n) * uint64_t(K >> 1u);
+    const uint64_t s_row = SCALES + uint64_t(n) * uint64_t(groups) * 2u;
+    const uint64_t b_row = BIASES + uint64_t(n) * uint64_t(groups) * 2u;
+    float acc = 0.0;
+    for (uint blk = l; blk < blocks; blk += 8u) {
+        const uint g = blk >> 1u;
+        const float s = bf16_value(U16(s_row + 2u * uint64_t(g)).v[0]);
+        const float b = bf16_value(U16(b_row + 2u * uint64_t(g)).v[0]);
+        const uvec4 wv = U32x4(c_row + uint64_t(blk) * 16u).v[0];
+        const uint64_t x_off = uint64_t(blk) * 64u;
+        vec4 qx = vec4(0.0);
+        vec4 xs = vec4(0.0);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uvec4 xv = U32x4(X + x_off + 16u * k).v[0];
+            const vec4 x_lo = qg16_bf16_vec4(xv.xy);
+            const vec4 x_hi = qg16_bf16_vec4(xv.zw);
+            xs += x_lo + x_hi;
+            const uint w = wv[k];
+            const uint w8 = w >> 8u;
+            const f16vec2 e04 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
+            const f16vec2 e15 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
+            const f16vec2 e26 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
+            const f16vec2 e37 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
+            const vec4 ql = vec4(float(e04.x), float(e15.x), float(e26.x), float(e37.x));
+            const vec4 qh = vec4(float(e04.y), float(e15.y), float(e26.y), float(e37.y));
+            qx = fma(ql, x_lo, qx);
+            qx = fma(qh, x_hi, qx);
+        }
+        const float qx_s = (qx.x + qx.y) + (qx.z + qx.w);
+        const float xs_s = (xs.x + xs.y) + (xs.z + xs.w);
+        acc = fma(s, qx_s, fma(b, xs_s, acc));
+    }
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (l == 0u) {
+        F32(Y + 4u * uint64_t(n)).v[0] = acc;
+    }
+}
+#endif

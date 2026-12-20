@@ -55,6 +55,36 @@ pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
     Ok(ids)
 }
 
+/// Turn-ending ids for an oMLX / HF checkpoint directory: `cfg.eos` and
+/// `<｜User｜>` if present in `tokenizer.json`.
+pub fn stop_ids_from_dir(dir: &std::path::Path, cfg: &super::Config) -> Vec<u32> {
+    let mut ids = vec![cfg.eos];
+    if let Ok(tok) = crate::tokenizer::Tokenizer::from_model_dir(dir)
+        && let Some(user) = tok.token_id("<｜User｜>")
+        && !ids.contains(&user)
+    {
+        ids.push(user);
+    }
+    ids
+}
+
+/// Loads the tokenizer from a HuggingFace / oMLX checkpoint directory and
+/// registers DeepSeek V4 stop tokens (`eos` and `<｜User｜>`).
+pub fn from_dir(
+    dir: &std::path::Path,
+    cfg: &super::Config,
+) -> Result<crate::tokenizer::Tokenizer> {
+    let mut tok = crate::tokenizer::Tokenizer::from_model_dir(dir)?;
+    let mut ids = vec![cfg.eos];
+    if let Some(user) = tok.token_id("<｜User｜>")
+        && !ids.contains(&user)
+    {
+        ids.push(user);
+    }
+    tok.add_stop_tokens(&ids);
+    Ok(tok)
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/deepseek4/tokenizer.rs"]
 mod tests;

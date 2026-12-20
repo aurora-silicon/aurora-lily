@@ -260,11 +260,23 @@ fn disk_keys_separate_checkpoints_heads_backends_and_layouts() {
         key(&cfg, bf, "model-gpu", Some("other"), 256),
         key(&cfg, bf, "model-gpu", None, 256),
         key(&cfg, KvFormat::Q8, "model-gpu", Some("head"), 256),
+        key(&cfg, KvFormat::Nvfp4, "model-gpu", Some("head"), 256),
         key(&cfg, bf, "model-gpu", Some("head"), 1024),
         key(&reordered, bf, "model-gpu", Some("head"), 256),
     ] {
         assert_ne!(base, different);
     }
+    let int8 = disk_format_for(
+        &cfg,
+        bf,
+        crate::kernels::state_codec::CachedStates::Int8,
+        "model-gpu",
+        Some("head"),
+        256,
+    );
+    assert_ne!(base, int8);
+    assert!(int8.contains("-int8-"));
+    assert!(!base.contains("-int8-"));
 }
 
 #[test]
@@ -356,7 +368,11 @@ fn disk_snapshot_matches_live_bytes_and_restores_recurrent_state() -> Result<()>
     let ctx = MetalContext::new()?;
     let cfg = small();
     for mtp in [false, true] {
-        let state = || Qwen36State::new(&ctx, &cfg, KvFormat::Bf16, 12, 16, mtp);
+        let state = || {
+            let mut st = Qwen36State::new(&ctx, &cfg, KvFormat::Bf16, 12, 16, mtp)?;
+            st.cached_states = crate::kernels::state_codec::CachedStates::Exact;
+            Ok::<_, anyhow::Error>(st)
+        };
         let mut src = state()?;
         src.pos = 10;
         if let Some(head) = &mut src.mtp {
@@ -374,8 +390,16 @@ fn disk_snapshot_matches_live_bytes_and_restores_recurrent_state() -> Result<()>
         let taken = snap.layout()?;
         // SAFETY: both owners stay alive and no GPU work is pending.
         assert!(unsafe { crate::engine::layouts_equal(&live, &taken) });
-        let read =
-            |mut data: &[u8]| Qwen36Snapshot::read(&ctx, &cfg, 16, mtp, &mut data);
+        let read = |mut data: &[u8]| {
+            Qwen36Snapshot::read(
+                &ctx,
+                &cfg,
+                crate::kernels::state_codec::CachedStates::Exact,
+                16,
+                mtp,
+                &mut data,
+            )
+        };
         let saved = read(&bytes)?;
         let mut dst = state()?;
         dst.restore(&ctx, &saved)?;

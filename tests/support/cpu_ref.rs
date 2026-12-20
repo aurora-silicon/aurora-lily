@@ -546,6 +546,29 @@ pub fn ane_unpack_f16_to_f32(
     dst
 }
 
+/// Unpacks channels `ch_offset..ch_offset + out_channels` from an ANE FP16
+/// surface (`[1, total_c, 1, chunk_m]`, stride `src_stride_u16`) and
+/// accumulates into row-major F32 `dst` (`[m, out_channels]`).
+pub fn ane_unpack_add_f16_to_f32(
+    src: &[u16],
+    src_stride_u16: usize,
+    ch_offset: usize,
+    m: usize,
+    out_channels: usize,
+    dst: &mut [f32],
+) {
+    assert!(src.len() >= (ch_offset + out_channels) * src_stride_u16);
+    assert!(src_stride_u16 >= m);
+    assert!(dst.len() >= m * out_channels);
+    for r in 0..m {
+        for c in 0..out_channels {
+            dst[r * out_channels + c] +=
+                half::f16::from_bits(src[(ch_offset + c) * src_stride_u16 + r])
+                    .to_f32();
+        }
+    }
+}
+
 /// Asserts element-wise `|a - e| <= atol + rtol * |e|`, reporting the first
 /// offending index.
 pub fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32) {
@@ -920,6 +943,68 @@ pub fn nano_mqa(q: &[f32], k: &[f32], v: &[f32], ids: &[usize]) -> Vec<f32> {
     }
     for y in &mut out {
         *y /= denom;
+    }
+    out
+}
+
+/// Splash `int8_activations.h` / `src/kernels/vulkan/int8_act.glsl` threshold:
+/// exact `2^-100` (`0x0d800000u`). Groups with `amax <= 2^-100` code as zeros
+/// with scale `0.0` so `127.0 / amax` stays strictly finite.
+pub const INT8_ACT_MIN_AMAX: f32 = f32::from_bits(0x0d80_0000);
+
+/// CPU reference for per-32 dynamic INT8 activation quantization matching
+/// `src/kernels/vulkan/int8_act.glsl`: returns `(codes, scale, qsum)`.
+/// Any group holding a non-finite BF16 input (exponent bits `0x7f80`) sets
+/// `scale = NaN` and `qsum = NaN`.
+pub fn quant_i8_g32_splash(group_bf16: &[half::bf16]) -> ([i8; 32], f32, f32) {
+    assert_eq!(group_bf16.len(), 32);
+    let mut fault = false;
+    let mut vals = [0.0f32; 32];
+    let mut amax = 0.0f32;
+    for (i, &x) in group_bf16.iter().enumerate() {
+        if (x.to_bits() & 0x7f80) == 0x7f80 {
+            fault = true;
+        } else {
+            let v = x.to_f32();
+            vals[i] = v;
+            amax = amax.max(v.abs());
+        }
+    }
+    let (scale, inv) = if amax > INT8_ACT_MIN_AMAX && amax.is_finite() {
+        (amax / 127.0, 127.0 / amax)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut codes = [0i8; 32];
+    let mut qsum = 0i32;
+    for (i, &v) in vals.iter().enumerate() {
+        let q = (v * inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+        codes[i] = q;
+        qsum += i32::from(q);
+    }
+    if fault {
+        (codes, f32::from_bits(0x7fc0_0000), f32::from_bits(0x7fc0_0000))
+    } else {
+        (codes, scale, qsum as f32)
+    }
+}
+
+/// Quantizes a `[m, k]` f32 slice (rounded to BF16 first) with
+/// [`quant_i8_g32_splash`] and returns its dequantized f32 image for accuracy
+/// checks against `SINT8 x {SINT8, UINT8}` GEMMs.
+pub fn quant_dequant_i8_g32_splash(x: &[f32], k: usize) -> Vec<f32> {
+    assert_eq!(x.len() % k, 0);
+    assert_eq!(k % 32, 0);
+    let mut out = vec![0.0f32; x.len()];
+    let mut buf = [half::bf16::ZERO; 32];
+    for (src, dst) in x.chunks_exact(32).zip(out.chunks_exact_mut(32)) {
+        for (i, &v) in src.iter().enumerate() {
+            buf[i] = half::bf16::from_f32(v);
+        }
+        let (codes, scale, _) = quant_i8_g32_splash(&buf);
+        for (i, &q) in codes.iter().enumerate() {
+            dst[i] = scale * f32::from(q);
+        }
     }
     out
 }

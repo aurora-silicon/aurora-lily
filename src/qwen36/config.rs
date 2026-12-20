@@ -20,6 +20,15 @@ pub fn is_arch(arch: &str) -> bool {
     arch == ARCH || arch == ARCH_DENSE
 }
 
+/// Whether a HuggingFace / MLX `config.json` `model_type` names a Qwen3.5/3.6
+/// dense or MoE model supported by [`Config::from_mlx_json`].
+pub fn is_mlx_model_type(model_type: &str) -> bool {
+    matches!(
+        model_type,
+        "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen35" | "qwen35moe"
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// [`ARCH`] (MoE) or [`ARCH_DENSE`].
@@ -245,6 +254,233 @@ impl Config {
         Ok(c)
     }
 
+    /// Reads and validates a Qwen3.5 / Qwen3.6 configuration from an MLX / oMLX
+    /// checkpoint directory's `config.json`.
+    pub fn from_mlx_dir(dir: &std::path::Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let root: serde_json::Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", path.display()))?;
+        Self::from_mlx_json(&root)
+    }
+
+    /// Parses and validates a Qwen3.5 / Qwen3.6 configuration from a decoded
+    /// HuggingFace / MLX `config.json` value. Accepts multimodal wrappers with
+    /// `text_config` as well as text-only top-level configs, and validates any
+    /// `quantization` / `quantization_config` block (default and per-tensor
+    /// overrides).
+    pub fn from_mlx_json(root: &serde_json::Value) -> Result<Self> {
+        let root_obj =
+            root.as_object().context("MLX config.json must be a JSON object")?;
+        let text_obj = match root_obj.get("text_config") {
+            Some(v) => v.as_object().context("text_config must be a JSON object")?,
+            None => root_obj,
+        };
+        let get = |k: &str| text_obj.get(k).or_else(|| root_obj.get(k));
+        let model_type = root_obj
+            .get("model_type")
+            .or_else(|| text_obj.get("model_type"))
+            .and_then(|v| v.as_str())
+            .context("MLX config.json missing string model_type")?;
+        ensure!(
+            is_mlx_model_type(model_type),
+            "MLX model_type {model_type:?} is not a Qwen3.5/3.6 architecture"
+        );
+        validate_mlx_quant_block(root_obj)?;
+
+        let u_opt = |k: &str, max: usize| -> Result<Option<usize>> {
+            match get(k) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => {
+                    let n = v.as_u64().with_context(|| {
+                        format!("{k} must be a non-negative integer")
+                    })?;
+                    ensure!(n <= max as u64, "{k} is {n}, lily takes at most {max}");
+                    Ok(Some(n as usize))
+                }
+            }
+        };
+        let u_req = |k: &str, max: usize| -> Result<usize> {
+            u_opt(k, max)?.with_context(|| format!("MLX config.json missing {k}"))
+        };
+        let f_opt = |k: &str| -> Result<Option<f32>> {
+            match get(k) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => {
+                    let x =
+                        v.as_f64().with_context(|| format!("{k} must be a number"))?
+                            as f32;
+                    ensure!(x.is_finite(), "{k} is {x}");
+                    Ok(Some(x))
+                }
+            }
+        };
+
+        let n_layer = u_req("num_hidden_layers", MAX_LAYERS)?;
+        let hidden = u_req("hidden_size", 1 << 16)?;
+        let vocab = u_req("vocab_size", MAX_VOCAB)?;
+        let rms_eps = f_opt("rms_norm_eps")?.unwrap_or(1e-6);
+        let n_head = u_req("num_attention_heads", 1024)?;
+        let n_head_kv = u_req("num_key_value_heads", 1024)?;
+        let head_dim = u_opt("head_dim", 1 << 12)?
+            .unwrap_or_else(|| if n_head > 0 { hidden / n_head } else { 0 });
+        let context_length =
+            u_opt("max_position_embeddings", 1 << 30)?.unwrap_or(262144);
+
+        let rope_obj = get("rope_parameters")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_object().context("rope_parameters must be a JSON object"))
+            .transpose()?;
+        if let Some(rs) = get("rope_scaling").filter(|v| !v.is_null()) {
+            let ty = rs
+                .as_object()
+                .and_then(|o| o.get("type").or_else(|| o.get("rope_type")))
+                .and_then(|v| v.as_str());
+            ensure!(
+                matches!(ty, None | Some("none" | "default")),
+                "rope_scaling type {ty:?} is not supported"
+            );
+        }
+        let rope_theta = match rope_obj.and_then(|o| o.get("rope_theta")) {
+            Some(v) => {
+                v.as_f64().context("rope_parameters.rope_theta must be a number")?
+                    as f32
+            }
+            None => {
+                f_opt("rope_theta")?.context("MLX config.json missing rope_theta")?
+            }
+        };
+        let partial_rotary_factor =
+            match rope_obj.and_then(|o| o.get("partial_rotary_factor")) {
+                Some(v) => v
+                    .as_f64()
+                    .context("rope_parameters.partial_rotary_factor must be a number")?
+                    as f32,
+                None => f_opt("partial_rotary_factor")?.unwrap_or(1.0),
+            };
+        ensure!(
+            partial_rotary_factor.is_finite()
+                && partial_rotary_factor > 0.0
+                && partial_rotary_factor <= 1.0,
+            "partial_rotary_factor {partial_rotary_factor} is out of (0, 1]"
+        );
+        let rope_dim =
+            (head_dim as f64 * partial_rotary_factor as f64).round() as usize;
+
+        let gdn_k_heads = u_req("linear_num_key_heads", 1024)?;
+        let gdn_v_heads = u_req("linear_num_value_heads", 1024)?;
+        let gdn_dim = u_req("linear_key_head_dim", 1 << 12)?;
+        let gdn_v_dim = u_opt("linear_value_head_dim", 1 << 12)?.unwrap_or(gdn_dim);
+        ensure!(
+            gdn_v_dim == gdn_dim,
+            "linear_value_head_dim {gdn_v_dim} != linear_key_head_dim {gdn_dim}"
+        );
+        let gdn_conv = u_opt("linear_conv_kernel_dim", 64)?.unwrap_or(4);
+
+        let recurrent = match get("layer_types") {
+            Some(serde_json::Value::Array(arr)) => {
+                ensure!(
+                    arr.len() >= n_layer,
+                    "layer_types has {} entries for {n_layer} layers",
+                    arr.len()
+                );
+                arr[..n_layer]
+                    .iter()
+                    .map(|v| match v.as_str() {
+                        Some("linear_attention") => Ok(true),
+                        Some("full_attention") => Ok(false),
+                        other => {
+                            anyhow::bail!("unsupported layer_types entry {other:?}")
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+            Some(serde_json::Value::Null) | None => {
+                let interval =
+                    u_opt("full_attention_interval", MAX_LAYERS)?.unwrap_or(4);
+                ensure!(interval > 0, "full_attention_interval 0");
+                (0..n_layer).map(|il| (il + 1) % interval != 0).collect()
+            }
+            Some(other) => anyhow::bail!("layer_types must be an array, got {other:?}"),
+        };
+
+        let (eos, eos_second) = parse_eos_token_ids(get("eos_token_id"))?;
+        let pad = match get("pad_token_id") {
+            Some(v) if !v.is_null() => u32::try_from(
+                v.as_u64().context("pad_token_id must be a non-negative integer")?,
+            )
+            .context("pad_token_id does not fit in u32")?,
+            _ => eos_second.unwrap_or(eos),
+        };
+
+        let raw_n_expert = u_opt("num_experts", 1 << 12)?;
+        let is_moe = model_type.contains("moe") || raw_n_expert.unwrap_or(0) > 0;
+        let (arch, n_expert, n_expert_used, ff_expert, ff_shared, ff_dense) = if is_moe
+        {
+            if let Some(v) = get("norm_topk_prob") {
+                ensure!(
+                    v.as_bool() == Some(true),
+                    "norm_topk_prob {v:?} is not supported (qwen36 always normalizes top-k weights)"
+                );
+            }
+            (
+                ARCH,
+                raw_n_expert.unwrap_or(0),
+                u_req("num_experts_per_tok", 1 << 12)?,
+                u_req("moe_intermediate_size", 1 << 16)?,
+                u_req("shared_expert_intermediate_size", 1 << 16)?,
+                0,
+            )
+        } else {
+            (ARCH_DENSE, 0, 0, 0, 0, u_req("intermediate_size", 1 << 17)?)
+        };
+
+        let c = Self {
+            arch,
+            n_layer,
+            hidden,
+            vocab,
+            rms_eps,
+            n_head,
+            n_head_kv,
+            head_dim,
+            rope_dim,
+            rope_theta,
+            n_expert,
+            n_expert_used,
+            ff_expert,
+            ff_shared,
+            ff_dense,
+            gdn_k_heads,
+            gdn_v_heads,
+            gdn_dim,
+            gdn_conv,
+            recurrent,
+            context_length,
+            eos,
+            pad,
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Reads `tie_word_embeddings` from `text_config` or top level of an MLX
+    /// `config.json` (defaults to `false`).
+    pub fn mlx_tie_word_embeddings(root: &serde_json::Value) -> bool {
+        let root_obj = match root.as_object() {
+            Some(o) => o,
+            None => return false,
+        };
+        root_obj
+            .get("text_config")
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("tie_word_embeddings"))
+            .or_else(|| root_obj.get("tie_word_embeddings"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
     /// Qwen3.6-35B-A3B's shape as ggml-org's GGUFs declare it (tests build
     /// small variants from it).
     pub fn qwen36_35b_a3b() -> Self {
@@ -441,6 +677,101 @@ impl Config {
     pub fn attn_layers(&self) -> usize {
         self.recurrent.iter().filter(|r| !**r).count()
     }
+}
+
+fn parse_eos_token_ids(v: Option<&serde_json::Value>) -> Result<(u32, Option<u32>)> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok((248046, Some(248044))),
+        Some(serde_json::Value::Number(n)) => {
+            let id = u32::try_from(
+                n.as_u64().context("eos_token_id must be a non-negative integer")?,
+            )
+            .context("eos_token_id does not fit in u32")?;
+            Ok((id, None))
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            ensure!(!arr.is_empty(), "eos_token_id array is empty");
+            let first = u32::try_from(
+                arr[0]
+                    .as_u64()
+                    .context("eos_token_id entry must be a non-negative integer")?,
+            )
+            .context("eos_token_id entry does not fit in u32")?;
+            let second = if arr.len() >= 2 {
+                Some(
+                    u32::try_from(arr[1].as_u64().context(
+                        "eos_token_id entry must be a non-negative integer",
+                    )?)
+                    .context("eos_token_id entry does not fit in u32")?,
+                )
+            } else {
+                None
+            };
+            Ok((first, second))
+        }
+        Some(other) => {
+            anyhow::bail!("eos_token_id must be an integer or array, got {other:?}")
+        }
+    }
+}
+
+fn validate_mlx_quant_entry(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<()> {
+    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("affine");
+    ensure!(
+        matches!(mode, "affine" | "mxfp8"),
+        "{label}: unsupported MLX quantization mode {mode:?} (expected \"affine\" or \"mxfp8\")"
+    );
+    if let Some(bits_v) = obj.get("bits") {
+        let bits = bits_v
+            .as_u64()
+            .with_context(|| format!("{label}: bits must be an integer"))?;
+        if mode == "affine" {
+            ensure!(
+                matches!(bits, 2 | 3 | 4 | 5 | 6 | 8),
+                "{label}: unsupported MLX affine bits {bits} (expected 2, 3, 4, 5, 6, or 8)"
+            );
+        } else {
+            ensure!(bits == 8, "{label}: MXFP8 requires bits=8, got {bits}");
+        }
+    }
+    if let Some(gs_v) = obj.get("group_size") {
+        let gs = gs_v
+            .as_u64()
+            .with_context(|| format!("{label}: group_size must be an integer"))?;
+        if mode == "affine" {
+            ensure!(
+                matches!(gs, 32 | 64 | 128),
+                "{label}: unsupported MLX affine group_size {gs} (expected 32, 64, or 128)"
+            );
+        } else {
+            ensure!(gs == 32, "{label}: MXFP8 requires group_size=32, got {gs}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_mlx_quant_block(
+    root: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let Some(qval) =
+        root.get("quantization").or_else(|| root.get("quantization_config"))
+    else {
+        return Ok(());
+    };
+    if qval.is_null() {
+        return Ok(());
+    }
+    let qobj = qval.as_object().context("quantization config must be a JSON object")?;
+    validate_mlx_quant_entry(qobj, "quantization")?;
+    for (k, v) in qobj {
+        if let Some(entry) = v.as_object() {
+            validate_mlx_quant_entry(entry, &format!("quantization.{k}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -52,49 +52,49 @@ pub const PREFILL_ROWS: usize = 4096;
 /// The indexer's selection width (`indexer_top_k`).
 pub(super) const TOP_K: usize = 512;
 
-struct HcW {
-    fn_w: QWeight,
-    scale: Tensor,
-    base: Tensor,
+pub(super) struct HcW {
+    pub(super) fn_w: QWeight,
+    pub(super) scale: Tensor,
+    pub(super) base: Tensor,
 }
 
 /// A compressor's weights.
-struct CompW {
-    kv: QWeight,
-    gate: QWeight,
-    ape: Tensor,
-    norm: Tensor,
+pub(super) struct CompW {
+    pub(super) kv: QWeight,
+    pub(super) gate: QWeight,
+    pub(super) ape: Tensor,
+    pub(super) norm: Tensor,
 }
 
-struct IndexerW {
-    comp: CompW,
-    q_b: QWeight,
-    proj: QWeight,
+pub(super) struct IndexerW {
+    pub(super) comp: CompW,
+    pub(super) q_b: QWeight,
+    pub(super) proj: QWeight,
 }
 
-struct LayerW {
-    attn_norm: Tensor,
-    ffn_norm: Tensor,
-    hc: [HcW; 2],
-    q_a: QWeight,
-    q_a_norm: Tensor,
-    q_b: QWeight,
-    kv: QWeight,
-    kv_norm: Tensor,
-    sinks: Tensor,
-    out_a: QWeight,
-    out_b: QWeight,
-    comp: Option<CompW>,
-    indexer: Option<IndexerW>,
-    router: QWeight,
-    bias: Option<Tensor>,
-    hash: Option<QWeight>,
-    gate: QWeight,
-    up: QWeight,
-    down: QWeight,
-    sh_gate: QWeight,
-    sh_up: QWeight,
-    sh_down: QWeight,
+pub(super) struct LayerW {
+    pub(super) attn_norm: Tensor,
+    pub(super) ffn_norm: Tensor,
+    pub(super) hc: [HcW; 2],
+    pub(super) q_a: QWeight,
+    pub(super) q_a_norm: Tensor,
+    pub(super) q_b: QWeight,
+    pub(super) kv: QWeight,
+    pub(super) kv_norm: Tensor,
+    pub(super) sinks: Tensor,
+    pub(super) out_a: QWeight,
+    pub(super) out_b: QWeight,
+    pub(super) comp: Option<CompW>,
+    pub(super) indexer: Option<IndexerW>,
+    pub(super) router: QWeight,
+    pub(super) bias: Option<Tensor>,
+    pub(super) hash: Option<QWeight>,
+    pub(super) gate: QWeight,
+    pub(super) up: QWeight,
+    pub(super) down: QWeight,
+    pub(super) sh_gate: QWeight,
+    pub(super) sh_up: QWeight,
+    pub(super) sh_down: QWeight,
 }
 
 /// The model's weights on the GPU.
@@ -103,8 +103,10 @@ pub struct Ds4Model {
     pub(super) checkpoint_id: String,
     pub(super) fit: Option<crate::engine::memory::SessionFit>,
     pub gguf: Gguf,
-    mapped: Mapped,
-    layers: Vec<LayerW>,
+    mapped: Option<Mapped>,
+    extra_buffers: Vec<Buffer>,
+    pub(super) stop_ids: Option<Vec<u32>>,
+    pub(super) layers: Vec<LayerW>,
     embed: QWeight,
     output: QWeight,
     output_norm: Tensor,
@@ -207,6 +209,9 @@ impl Ds4Model {
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         lock()?;
+        if path.is_dir() {
+            return super::mlx::load_model(ctx, path);
+        }
         let generation = crate::engine::checkpoint::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
@@ -241,7 +246,9 @@ impl Ds4Model {
             fit: None,
             cfg,
             gguf,
-            mapped,
+            mapped: Some(mapped),
+            extra_buffers: Vec::new(),
+            stop_ids: None,
             layers,
             embed,
             output,
@@ -252,9 +259,43 @@ impl Ds4Model {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_mlx_parts(
+        cfg: Config,
+        checkpoint_id: String,
+        gguf: Gguf,
+        extra_buffers: Vec<Buffer>,
+        stop_ids: Option<Vec<u32>>,
+        layers: Vec<LayerW>,
+        embed: QWeight,
+        output: QWeight,
+        output_norm: Tensor,
+        out_hc: HcW,
+    ) -> Self {
+        Self {
+            checkpoint_id,
+            fit: None,
+            cfg,
+            gguf,
+            mapped: None,
+            extra_buffers,
+            stop_ids,
+            layers,
+            embed,
+            output,
+            output_norm,
+            out_hc,
+            dspark: None,
+            verify_max_rows: EXACT_ROWS,
+        }
+    }
+
     /// The buffers holding the mapped file.
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        let mut b = self.mapped.buffers();
+        let mut b = match &self.mapped {
+            Some(m) => m.buffers(),
+            None => self.extra_buffers.clone(),
+        };
         if let Some(ds) = &self.dspark {
             b.extend(ds.weight_buffers());
         }
@@ -1038,14 +1079,23 @@ impl Ds4Model {
             // f32 accumulation).
             for &(w, y) in sets {
                 match xb {
-                    Some(xb) if k::gemm_bx_with_takes(w) => k::gemm_bx(ctx, pass, w, xb, y, m)?,
+                    Some(xb) if k::gemm_bx_with_takes(w) => {
+                        k::gemm_bx(ctx, pass, w, xb, y, m)?
+                    }
                     _ => k::gemm(ctx, pass, w, x, y, m)?,
                 }
             }
             return Ok(());
         }
         // Keep the two-weight-row Q8_0 kernel for 1024-wide q_b in every
-        // chunk, including the final partial one.
+        // chunk, including the final partial one. Never mix MLX and non-MLX
+        // weights in a single `gemv_dispatch` call.
+        if sets.iter().any(|(w, _)| w.mlx.is_some()) {
+            for &(w, y) in sets {
+                k::GemvMode::R2.sets_chunked(ctx, pass, &[(w, y)], x, m)?;
+            }
+            return Ok(());
+        }
         k::GemvMode::R2.sets_chunked(ctx, pass, sets, x, m)
     }
 
@@ -1370,7 +1420,8 @@ impl Ds4Model {
             }
             pass.memory_barrier()?;
         }
-        let matrix = m > exact && cfg.n_head.is_multiple_of(16);
+        let matrix =
+            m > exact && cfg.n_head.is_multiple_of(16) && l.out_a.mlx.is_none();
         for run in layout.runs() {
             let st = run.state;
             let ls = &st.layers[il];
@@ -1485,7 +1536,7 @@ impl Ds4Model {
         // The grouped output projection.
         let group_in = cfg.o_group_heads() * cfg.head_dim;
         debug_assert_eq!(l.out_a.cols, group_in);
-        if m > exact {
+        if m > exact && l.out_a.mlx.is_none() {
             // Per group: low[i][g] (1024) = out_a[g] (1024 x 4096) . heads[i][g],
             // a dispatch a group: the eight as one batched grid ran at 25
             // TFLOP/s, apart at 36 (gemm_bx_timing_ds4: 5.3 -> 3.8 ms a
@@ -1506,7 +1557,9 @@ impl Ds4Model {
             for g in 0..cfg.o_groups {
                 let wt = l.out_a.t.view(g * n * rb, &[n * rb])?;
                 let w = QWeight::new(wt, l.out_a.ty, group_in, n)?;
-                let x = sc.headsb.view(g * group_in, &[sc.headsb.numel() - g * group_in])?;
+                let x = sc
+                    .headsb
+                    .view(g * group_in, &[sc.headsb.numel() - g * group_in])?;
                 let y = sc.low.view(g * n, &[sc.low.numel() - g * n])?;
                 k::gemm_bx_with(ctx, pass, &w, &x, &y, m, n, gl)?;
             }
@@ -1609,6 +1662,81 @@ impl Ds4Model {
         )?;
         k::swiglu(ctx, pass, &sc.fg, &sc.fu, &sc.fmid, m * cfg.ff_expert, lim)?;
         pass.memory_barrier()?;
+        let is_mxfp4_moe = l.gate.ty == GgmlType::Mxfp4
+            && l.up.ty == GgmlType::Mxfp4
+            && l.down.ty == GgmlType::Mxfp4;
+        if is_mxfp4_moe {
+            // Repacked OCP MXFP4 routed experts (from oMLX checkpoints) run
+            // through `inkling2::moe_proj` + `k::swiglu` +
+            // `inkling2::moe_down_sum`, which decode GGML `block_mxfp4`
+            // directly in F32.
+            let fb = if m > exact {
+                self.bf16_copy(ctx, pass, &sc.fmid, &sc.fmidb, m, cfg.ff_expert, exact)?
+            } else {
+                None
+            };
+            self.proj_b(
+                ctx,
+                pass,
+                &[(&l.sh_down, &sc.ffn_out)],
+                &sc.fmid,
+                fb,
+                m,
+                exact,
+            )?;
+            pass.memory_barrier()?;
+            for (off, chunk) in row_chunks(m, exact) {
+                let xn_v = sc.xn.view(off * cfg.hidden, &[chunk * cfg.hidden])?;
+                let rsel_v = sc.rsel.view(off * used, &[chunk * used])?;
+                let rw_v = sc.rw.view(off * used, &[chunk * used])?;
+                let out_v = sc.ffn_out.view(off * cfg.hidden, &[chunk * cfg.hidden])?;
+                let g_v = sc.moe_group.g.view(0, &[chunk * used * cfg.ff_expert])?;
+                let u_v = sc.moe_group.u.view(0, &[chunk * used * cfg.ff_expert])?;
+                let mid_v = sc.moe_mid.view(0, &[chunk * used * cfg.ff_expert])?;
+                let tmp_v = sc.moe_group.down.view(0, &[chunk * cfg.hidden])?;
+                crate::kernels::inkling2::moe_proj(
+                    ctx,
+                    pass,
+                    &xn_v,
+                    &l.gate,
+                    &rsel_v,
+                    &g_v,
+                    chunk * used,
+                    cfg.ff_expert,
+                    used,
+                )?;
+                crate::kernels::inkling2::moe_proj(
+                    ctx,
+                    pass,
+                    &xn_v,
+                    &l.up,
+                    &rsel_v,
+                    &u_v,
+                    chunk * used,
+                    cfg.ff_expert,
+                    used,
+                )?;
+                pass.memory_barrier()?;
+                k::swiglu(
+                    ctx,
+                    pass,
+                    &g_v,
+                    &u_v,
+                    &mid_v,
+                    chunk * used * cfg.ff_expert,
+                    lim,
+                )?;
+                pass.memory_barrier()?;
+                crate::kernels::inkling2::moe_down_sum(
+                    ctx, pass, &mid_v, &l.down, &rsel_v, &rw_v, None, &tmp_v, chunk,
+                    used, cfg.hidden,
+                )?;
+                pass.memory_barrier()?;
+                k::add(ctx, pass, &out_v, &tmp_v, &out_v, chunk * cfg.hidden)?;
+                pass.memory_barrier()?;
+            }
+            return Ok(());
+        }
         if m > exact {
             // A prompt run: the shared expert, then the routed experts
             // grouped by expert on the matrix units (adding to it).
@@ -1631,6 +1759,44 @@ impl Ds4Model {
                 exact,
             )?;
             pass.memory_barrier()?;
+            if l.gate.mlx.is_some() || l.up.mlx.is_some() || l.down.mlx.is_some() {
+                for (off, chunk) in row_chunks(m, exact) {
+                    let xn_v = sc.xn.view(off * cfg.hidden, &[chunk * cfg.hidden])?;
+                    let rsel_v = sc.rsel.view(off * used, &[chunk * used])?;
+                    let rw_v = sc.rw.view(off * used, &[chunk * used])?;
+                    let out_v =
+                        sc.ffn_out.view(off * cfg.hidden, &[chunk * cfg.hidden])?;
+                    k::moe_gate_up(
+                        ctx,
+                        pass,
+                        &l.gate,
+                        &l.up,
+                        cfg.ff_expert,
+                        &xn_v,
+                        &rsel_v,
+                        &rw_v,
+                        &sc.moe_mid,
+                        chunk,
+                        used,
+                        lim,
+                    )?;
+                    pass.memory_barrier()?;
+                    k::moe_down(
+                        ctx,
+                        pass,
+                        &l.down,
+                        cfg.hidden,
+                        &sc.moe_mid,
+                        &rsel_v,
+                        Some(&out_v),
+                        &out_v,
+                        chunk,
+                        used,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+                return Ok(());
+            }
             k::moe_grouped_tiles(
                 ctx,
                 pass,

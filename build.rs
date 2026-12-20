@@ -71,21 +71,17 @@ fn main() {
     vulkan_kernels(&root, &out);
 }
 
-/// Linux: compiles the Vulkan kernels (`src/kernels/vulkan/*.comp`, GLSL) to
-/// SPIR-V with `glslc` and writes `$OUT_DIR/vulkan_kernels.rs`, the table
-/// `KERNELS` of each kernel's name and SPIR-V, which `src/vulkan.rs` builds
-/// its pipelines from. A file holds the kernels of one Metal source: every
-/// `KERNEL_<name>` it mentions is a kernel `<name>` (the Metal function's
-/// name), compiled from the file with `-DKERNEL_<name>`.
+/// Compiles the Vulkan kernels (`src/kernels/vulkan/*.comp`, GLSL) to SPIR-V
+/// with `glslc` and writes `$OUT_DIR/vulkan_kernels.rs`, the table `KERNELS`
+/// of each kernel's name and SPIR-V, which `src/vulkan.rs` builds its
+/// pipelines from. Every `KERNEL_<name>` mentioned in a `.comp` file is a
+/// kernel `<name>`, compiled from the file with `-DKERNEL_<name>`.
 /// `src/kernels/vulkan/PORTING.md` has the rules the shaders follow.
 fn vulkan_kernels(root: &Path, out: &Path) {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
-        return;
-    }
     let dir = root.join("src").join("kernels").join("vulkan");
     println!("cargo:rerun-if-changed={}", dir.display());
-    // The tests' own kernels (`tests/metal/*.metal` on Metal) are
-    // `tests/vulkan/*.comp`, built the same way and with the same includes.
+    // The tests' own kernels live in `tests/vulkan/*.comp`, built the same way
+    // and with the same includes.
     let tests = root.join("tests").join("vulkan");
     let mut sources: Vec<PathBuf> = Vec::new();
     for from in [&dir, &tests] {

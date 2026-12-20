@@ -377,7 +377,8 @@ impl Inkling2Model {
         base_allocated: u64,
         checkpoints: usize,
     ) -> Result<usize> {
-        let per_tok = (self.bytes_per_token() + self.widest_global_kv_bytes_per_token()) as u64;
+        let per_tok =
+            (self.bytes_per_token() + self.widest_global_kv_bytes_per_token()) as u64;
         let rec = self.recurrent_bytes() as u64;
         let fixed = base_allocated + rec * (1 + checkpoints as u64);
         ensure!(
@@ -1456,10 +1457,7 @@ impl LanguageModel for Inkling2Model {
                 model.memory_limit.is_some() && !ctx.matrix_units(),
             );
             let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx,
-                df_dir,
-                &model.cfg,
-                pack,
+                ctx, df_dir, &model.cfg, pack,
             )?;
             // Inkling 2 Mini's target attention is mostly SWA-2048, so DFlash2's
             // 2048-token window outperforms DSpark across 1K (+17%), 4K (+28%
@@ -1498,7 +1496,9 @@ impl LanguageModel for Inkling2Model {
                 .mtp_drafts
                 .clamp(1, df.config.max_drafts().min(super::dspark::MAX_DRAFTS));
             model.dflash2 = Some(Box::new(df));
-            if model.output.ty == crate::gguf::GgmlType::Bf16 {
+            if model.output.ty == crate::gguf::GgmlType::Bf16
+                && model.output.mlx.is_none()
+            {
                 // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
                 // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
                 // one single-read INT8 G16 pass directly from BF16 `pred_hs`
@@ -1525,7 +1525,9 @@ impl LanguageModel for Inkling2Model {
             // When the main LM head is BF16 (~926 MB), build a Q8_0 copy (Q4_0
             // under a memory limit) for DSpark drafting only; verification still
             // uses exact BF16.
-            if model.output.ty == crate::gguf::GgmlType::Bf16 {
+            if model.output.ty == crate::gguf::GgmlType::Bf16
+                && model.output.mlx.is_none()
+            {
                 // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
                 // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
                 // one single-read INT8 G16 pass directly from BF16 `pred_hs`
@@ -1574,7 +1576,8 @@ impl LanguageModel for Inkling2Model {
                     let Some(limit) = model.memory_limit else {
                         return false;
                     };
-                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                    let used =
+                        (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
                     let min_session = model.recurrent_bytes() as u64
                         * (1 + checkpoints as u64)
                         + 4096 * model.bytes_per_token() as u64;
@@ -1586,7 +1589,8 @@ impl LanguageModel for Inkling2Model {
                     // experts fit resident), preserve the full headroom for
                     // resident GPU experts rather than stealing slab slots for
                     // automatic ANE prefill.
-                    avail.saturating_mul(4) < store.total_expert_bytes().saturating_mul(3)
+                    avail.saturating_mul(4)
+                        < store.total_expert_bytes().saturating_mul(3)
                 });
             if skip_auto_ane {
                 eprintln!(
@@ -1594,14 +1598,14 @@ impl LanguageModel for Inkling2Model {
                 );
             } else {
                 let max_ane_bytes = model.memory_limit.map(|limit| {
-                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                    let used =
+                        (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
                     let min_session = model.recurrent_bytes() as u64
                         * (1 + checkpoints as u64)
                         + 512 * model.bytes_per_token() as u64;
                     let min_scratch = 512u64 << 20;
-                    let min_slab = stream_store
-                        .as_ref()
-                        .map_or(0u64, |s| s.min_slab_bytes());
+                    let min_slab =
+                        stream_store.as_ref().map_or(0u64, |s| s.min_slab_bytes());
                     let spare = limit.saturating_sub(
                         used.saturating_add(min_session)
                             .saturating_add(min_scratch)

@@ -1,8 +1,4 @@
-const TEST_SOURCE: &str = concat!(
-    include_str!("../../../src/kernels/metal/skinny.metal"),
-    "\n",
-    include_str!("../../metal/skinny_test.metal")
-);
+const TEST_SOURCE: &str = "";
 
 /// Test-only explicit staged variant at K-chunk `kc`.
 fn gemm_skinny_q4_nt_staged(

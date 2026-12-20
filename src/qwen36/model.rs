@@ -99,28 +99,28 @@ pub const PREFILL_ROWS: usize = 2048;
 /// as full).
 pub const PREFILL_ROWS_LIMITED: usize = 1024;
 
-struct GdnW {
-    qkv: QWeight,
-    gate: QWeight,
-    alpha: QWeight,
-    beta: QWeight,
-    out: QWeight,
-    conv: Tensor,
-    ssm_a: Tensor,
-    dt_bias: Tensor,
-    norm: Tensor,
+pub(super) struct GdnW {
+    pub qkv: QWeight,
+    pub gate: QWeight,
+    pub alpha: QWeight,
+    pub beta: QWeight,
+    pub out: QWeight,
+    pub conv: Tensor,
+    pub ssm_a: Tensor,
+    pub dt_bias: Tensor,
+    pub norm: Tensor,
 }
 
-struct AttnW {
-    q: QWeight,
-    k: QWeight,
-    v: QWeight,
-    o: QWeight,
-    q_norm: Tensor,
-    k_norm: Tensor,
+pub(super) struct AttnW {
+    pub q: QWeight,
+    pub k: QWeight,
+    pub v: QWeight,
+    pub o: QWeight,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
 }
 
-enum Mixer {
+pub(super) enum Mixer {
     Gdn(GdnW),
     Attn(AttnW),
 }
@@ -128,37 +128,55 @@ enum Mixer {
 /// The MLP: the MoE ([`MoeW`]) or one SwiGLU. One a layer, built at load
 /// and only borrowed after, so the variants' sizes do not matter.
 #[allow(clippy::large_enum_variant)]
-enum FfnW {
+pub(super) enum FfnW {
     Moe(MoeW),
     Dense { gate: QWeight, up: QWeight, down: QWeight },
 }
 
-struct MoeW {
-    router: QWeight,
-    sh_gate_inp: QWeight,
+pub(super) struct MoeW {
+    pub router: QWeight,
+    pub sh_gate_inp: QWeight,
+    pub gate: QWeight,
+    pub up: QWeight,
+    pub down: QWeight,
+    pub sh_gate: QWeight,
+    pub sh_up: QWeight,
+    pub sh_down: QWeight,
+}
+
+pub(super) struct LayerW {
+    pub attn_norm: Tensor,
+    pub post_norm: Tensor,
+    pub mixer: Mixer,
+    pub ffn: FfnW,
+}
+
+/// Complementary Borealis GPU channel slice (`i_ane..ff`) for channel-split
+/// concurrent GPU + ANE dense FFN prefill.
+///
+/// `gate` and `up` are zero-copy row views into `LayerW`'s mapped weights;
+/// `down` is a compact raw-block column copy (`down[:, i_ane..ff]`) so
+/// existing quantized GEMM shaders run at full coalesced bandwidth with zero
+/// re-quantization.
+#[cfg(target_os = "linux")]
+struct GpuFfnSlice {
     gate: QWeight,
     up: QWeight,
     down: QWeight,
-    sh_gate: QWeight,
-    sh_up: QWeight,
-    sh_down: QWeight,
-}
-
-struct LayerW {
-    attn_norm: Tensor,
-    post_norm: Tensor,
-    mixer: Mixer,
-    ffn: FfnW,
+    i_gpu: usize,
 }
 
 /// The model's weights on the GPU.
 pub struct Qwen36Model {
     pub cfg: Config,
-    pub gguf: Gguf,
+    pub gguf: Option<Gguf>,
     /// Identity of the loaded trunk and prefill implementation, captured
     /// before the checkpoint path can be reused for a different model.
     pub(super) checkpoint_id: String,
-    mapped: Mapped,
+    mapped: Option<Mapped>,
+    /// GPU buffers owned by native MLX/oMLX safetensors loads (`None` / empty
+    /// for GGUF loads, whose buffers live in `mapped`).
+    mlx_buffers: Vec<Buffer>,
     layers: Vec<LayerW>,
     embed: QWeight,
     output: QWeight,
@@ -166,9 +184,11 @@ pub struct Qwen36Model {
     /// ([`Self::build_draft_head`]); trunk verification always reads `output`
     /// so greedy output stays bit-identical.
     draft_head: Option<QWeight>,
-    output_norm: Tensor,
+    pub(super) output_norm: Tensor,
     /// K/V cache element format.
     pub kv_format: KvFormat,
+    /// Storage format for cached GDN recurrent-state checkpoints (`--cached-states`).
+    pub cached_states: crate::kernels::state_codec::CachedStates,
     /// The multi-token-prediction head, when loaded ([`Self::load_mtp`]).
     pub mtp: Option<MtpW>,
     /// Optional external DFlash / DFlash2 parallel block-diffusion drafter
@@ -198,6 +218,9 @@ pub struct Qwen36Model {
     /// Optional ANE-accelerated dense FFN layers for prefill (`LILY_ANE_PREFILL`).
     #[cfg(target_os = "linux")]
     ane_ffn: Option<crate::ane_ffn::AneDenseFfn>,
+    /// Complementary GPU slices (`i_ane..ff`) for channel-split ANE prefill.
+    #[cfg(target_os = "linux")]
+    ane_gpu_ffn: Vec<Option<GpuFfnSlice>>,
 }
 
 /// Cache rows a session needs past its request's tokens: a verify pass's
@@ -293,9 +316,54 @@ enum BlockState<'a, 'r> {
 }
 
 impl Qwen36Model {
-    /// Opens and maps `path` (the GGUF file).
+    /// Opens and maps `path` (a GGUF file or an MLX/oMLX safetensors directory).
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            return super::mlx::load_model(ctx, path);
+        }
         Self::load_locked(ctx, path, crate::instance::acquire)
+    }
+
+    /// Constructs a [`Qwen36Model`] from native MLX/oMLX safetensors weights.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_mlx(
+        cfg: Config,
+        checkpoint_id: String,
+        layers: Vec<LayerW>,
+        embed: QWeight,
+        output: QWeight,
+        output_norm: Tensor,
+        mlx_buffers: Vec<Buffer>,
+    ) -> Result<Self> {
+        let context_cap = cfg.context_length.min(attn::MAX_SEQ);
+        Ok(Self {
+            cfg,
+            gguf: None,
+            checkpoint_id,
+            mapped: None,
+            mlx_buffers,
+            layers,
+            embed,
+            output,
+            draft_head: None,
+            output_norm,
+            kv_format: KvFormat::Bf16,
+            cached_states: crate::kernels::state_codec::CachedStates::from_env()?
+                .unwrap_or_default(),
+            mtp: None,
+            dflash2: None,
+            memory_limit: None,
+            context_cap,
+            draft_min_prob: 0.0,
+            draft_narrow: false,
+            draft_depth: 1,
+            verify_max_drafts: 1,
+            prefill_rows: PREFILL_ROWS,
+            #[cfg(target_os = "linux")]
+            ane_ffn: None,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn: Vec::new(),
+        })
     }
 
     /// [`Self::load`] with the instance lock taken by `lock`, first (one
@@ -313,7 +381,7 @@ impl Qwen36Model {
         let draft_prefix = format!("blk.{}.", cfg.n_layer);
         let mapped =
             Mapped::map_only(ctx, &gguf, |t| !t.name.starts_with(&draft_prefix))?;
-        let layers = (0..cfg.n_layer)
+        let layers: Vec<LayerW> = (0..cfg.n_layer)
             .map(|il| load_block(&mapped, &cfg, il, cfg.recurrent[il]))
             .collect::<Result<_>>()?;
         let embed = mapped.q("token_embd.weight")?;
@@ -326,18 +394,82 @@ impl Qwen36Model {
         let context_cap = cfg.context_length.min(attn::MAX_SEQ);
         let draft_narrow = cfg.vocab == QWEN38_VOCAB && narrow_head_env();
         #[cfg(target_os = "linux")]
-        let ane_ffn = if !cfg.is_moe() && !ctx.matrix_units() {
+        let (ane_ffn, ane_gpu_ffn) = if !cfg.is_moe() && !ctx.matrix_units() {
             match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg) {
-                Ok(ane) => ane,
+                Ok(Some(ane)) => {
+                    let mut slices: Vec<Option<GpuFfnSlice>> =
+                        (0..cfg.n_layer).map(|_| None).collect();
+                    let mut slice_ok = true;
+                    if ane.i_gpu > 0 {
+                        let i_ane = ane.i_ane;
+                        let i_gpu = ane.i_gpu;
+                        for (il, layer) in layers.iter().enumerate() {
+                            if !ane.has_layer(il) {
+                                continue;
+                            }
+                            let FfnW::Dense { gate, up, down } = &layer.ffn else {
+                                continue;
+                            };
+                            let build = (|| -> Result<GpuFfnSlice> {
+                                let g_off = i_ane * gate.row_bytes;
+                                let g_bytes = i_gpu * gate.row_bytes;
+                                let u_off = i_ane * up.row_bytes;
+                                let u_bytes = i_gpu * up.row_bytes;
+                                let gate_s = QWeight::new(
+                                    gate.t.view(g_off, &[g_bytes])?,
+                                    gate.ty,
+                                    gate.cols,
+                                    i_gpu,
+                                )?;
+                                let up_s = QWeight::new(
+                                    up.t.view(u_off, &[u_bytes])?,
+                                    up.ty,
+                                    up.cols,
+                                    i_gpu,
+                                )?;
+                                let down_raw =
+                                    crate::ane_ffn::calibration::slice_quant_cols(
+                                        down.t.contents(),
+                                        down.ty,
+                                        down.rows,
+                                        down.cols,
+                                        i_ane,
+                                        i_gpu,
+                                    )?;
+                                let down_s = QWeight::from_bytes(
+                                    ctx, &down_raw, down.ty, i_gpu, down.rows,
+                                )?;
+                                Ok(GpuFfnSlice {
+                                    gate: gate_s,
+                                    up: up_s,
+                                    down: down_s,
+                                    i_gpu,
+                                })
+                            })();
+                            match build {
+                                Ok(gs) => slices[il] = Some(gs),
+                                Err(e) => {
+                                    eprintln!(
+                                        "ane_ffn: failed to build GPU slice for layer {il} ({e:#}); falling back to GPU prefill"
+                                    );
+                                    slice_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if slice_ok { (Some(ane), slices) } else { (None, Vec::new()) }
+                }
+                Ok(None) => (None, Vec::new()),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: initialization failed ({e:#}); falling back to GPU prefill"
                     );
-                    None
+                    (None, Vec::new())
                 }
             }
         } else {
-            None
+            (None, Vec::new())
         };
         #[cfg(target_os = "linux")]
         let prefill_rows = ane_ffn.as_ref().map_or(PREFILL_ROWS, |a| a.chunk_m);
@@ -354,6 +486,9 @@ impl Qwen36Model {
                 a.chunk_m,
                 a.min_rows
             ));
+            if a.i_gpu > 0 {
+                checkpoint_id.push_str(&format!("split-{}-", a.i_ane));
+            }
             for il in 0..cfg.n_layer {
                 let mask = u8::from(a.has_layer(il))
                     | (u8::from(a.has_mixer_in(il)) << 1)
@@ -363,15 +498,18 @@ impl Qwen36Model {
         }
         Ok(Self {
             cfg,
-            gguf,
+            gguf: Some(gguf),
             checkpoint_id,
-            mapped,
+            mapped: Some(mapped),
+            mlx_buffers: Vec::new(),
             layers,
             embed,
             output,
             draft_head: None,
             output_norm,
             kv_format: KvFormat::Bf16,
+            cached_states: crate::kernels::state_codec::CachedStates::from_env()?
+                .unwrap_or_default(),
             mtp: None,
             dflash2: None,
             memory_limit: None,
@@ -383,17 +521,21 @@ impl Qwen36Model {
             prefill_rows,
             #[cfg(target_os = "linux")]
             ane_ffn,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn,
         })
     }
 
     /// The MTP file for the model at `path`: `LILY_QWEN36_MTP`, else the one
     /// `mtp-*.gguf` in its directory of the same architecture and width.
     pub fn find_mtp(&self, path: &Path) -> Result<Option<std::path::PathBuf>> {
+        let Some(gguf) = self.gguf.as_ref() else {
+            return Ok(None);
+        };
         if let Some(p) = std::env::var_os("LILY_QWEN36_MTP") {
             return Ok(Some(p.into()));
         }
-        if self
-            .gguf
+        if gguf
             .tensor(&format!("blk.{}.nextn.eh_proj.weight", self.cfg.n_layer))
             .is_some()
         {
@@ -509,9 +651,10 @@ impl Qwen36Model {
         Ok(())
     }
 
-    /// The buffers holding the mapped file.
+    /// The buffers holding the mapped file or MLX weight tensors.
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        let mut b = self.mapped.buffers();
+        let mut b = self.mapped.as_ref().map_or_else(Vec::new, Mapped::buffers);
+        b.extend(self.mlx_buffers.iter().cloned());
         if let Some(m) = &self.mtp {
             b.extend(m.mapped.buffers());
         }
@@ -537,6 +680,7 @@ impl Qwen36Model {
             capacity_cap(self.context_cap),
             self.mtp.is_some(),
         )?;
+        st.cached_states = self.cached_states;
         if let Some(df) = &self.dflash2 {
             let full_slots = if df.config.has_full_attention() {
                 crate::dflash2::ring_slots_for_window(
@@ -548,9 +692,10 @@ impl Qwen36Model {
             st.dflash2 = Some(crate::dflash2::DFlash2State::new_with_full_slots(
                 ctx, &df.config, full_slots,
             )?);
-            if self.mtp.is_some() && crate::dflash2::dflash2_hybrid_env() {
-                st.hybrid =
-                    Some(crate::dflash2::HybridDrafter::new(df.config.sliding_window));
+            if self.mtp.is_some() && crate::spec::control::dflash2_hybrid_env() {
+                st.hybrid = Some(crate::spec::control::HybridDrafter::new(
+                    df.config.sliding_window,
+                ));
             }
             st.last_draft_dflash2 = true;
             st.last_verified_dflash2 = true;
@@ -570,9 +715,20 @@ impl Qwen36Model {
         let row = self.kv_format.row_bytes(c.head_dim) as u64;
         let kv = 2 * kv_layers * c.n_head_kv as u64 * cap * row;
         let gdn_layers = c.recurrent.iter().filter(|r| **r).count() as u64;
-        let gdn = gdn_layers
-            * 4
-            * (3 * c.gdn_qkv() + c.gdn_v_heads * c.gdn_dim * c.gdn_dim) as u64;
+        let gdn_conv = gdn_layers * 4 * (3 * c.gdn_qkv()) as u64;
+        let gdn_state = gdn_layers * 4 * (c.gdn_v_heads * c.gdn_dim * c.gdn_dim) as u64;
+        let gdn_state_snap = match self.cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => gdn_state,
+            crate::kernels::state_codec::CachedStates::Int8 => {
+                gdn_layers
+                    * crate::kernels::state_codec::state_codec_layer_bytes(
+                        c.gdn_v_heads * c.gdn_dim,
+                        c.gdn_dim,
+                    ) as u64
+            }
+        };
+        let gdn_live = gdn_conv + gdn_state;
+        let gdn_snap = gdn_conv + gdn_state_snap;
         let pending = if mtp { 4 * c.hidden as u64 } else { 0 };
         let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
             let full_slots = if df.config.has_full_attention() {
@@ -596,10 +752,10 @@ impl Qwen36Model {
                 })
                 .sum()
         });
-        kv + 2 * gdn
+        kv + 2 * gdn_live
             + pending
             + df_ring
-            + checkpoints as u64 * (gdn + pending + df_ring)
+            + checkpoints as u64 * (gdn_snap + pending + df_ring)
     }
 
     /// Under `--memory-limit-gb`: the longest context whose session (with
@@ -752,7 +908,7 @@ pub struct Qwen36State {
     /// Per-session DFlash / DFlash2 sliding (and optional full-attention) KV state.
     pub dflash2: Option<crate::dflash2::DFlash2State>,
     /// Reactive hybrid switcher between DFlash and built-in MTP when both are loaded.
-    pub hybrid: Option<crate::dflash2::HybridDrafter>,
+    pub hybrid: Option<crate::spec::control::HybridDrafter>,
     pub(super) last_draft_dflash2: bool,
     pub(super) last_verified_dflash2: bool,
     /// Tracks whether recent tokens fall outside the narrow 98.6k draft head.
@@ -766,6 +922,8 @@ pub struct Qwen36State {
     /// next drafts in `mtp_io`), until `finish_speculation` decides what
     /// stays.
     pub(super) spec: Option<VerifiedRows>,
+    /// Storage format for cached GDN recurrent-state checkpoints.
+    pub cached_states: crate::kernels::state_codec::CachedStates,
 }
 
 impl Qwen36State {
@@ -843,6 +1001,7 @@ impl Qwen36State {
             draft_vocab: DraftVocab::default(),
             last_mtp_drafts: Vec::new(),
             spec: None,
+            cached_states: crate::kernels::state_codec::CachedStates::default(),
         })
     }
 
@@ -853,7 +1012,7 @@ impl Qwen36State {
             return false;
         }
         match &self.hybrid {
-            Some(h) => h.active() == crate::dflash2::DrafterKind::DFlash2,
+            Some(h) => h.active() == crate::spec::control::DrafterKind::DFlash2,
             None => true,
         }
     }
@@ -1504,16 +1663,30 @@ impl Qwen36Model {
             let next_norm =
                 (fuse && il + 1 < n).then(|| &self.layers[il + 1].attn_norm);
             if ane.has_layer(il) {
-                pass = ane.run_ffn_layer(
-                    ctx,
-                    pass,
-                    &mut ring,
-                    |c| self.begin(c),
-                    il,
-                    &sc.xn,
-                    &sc.sout,
-                    m,
-                )?;
+                if let Some(gs) = self.ane_gpu_ffn.get(il).and_then(|o| o.as_ref()) {
+                    pass = ane.run_ffn_layer_split(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| self.begin(c),
+                        il,
+                        &sc.xn,
+                        &sc.sout,
+                        m,
+                        |p| self.dense_ffn_gpu_slice(ctx, p, sc, gs, m),
+                    )?;
+                } else {
+                    pass = ane.run_ffn_layer(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| self.begin(c),
+                        il,
+                        &sc.xn,
+                        &sc.sout,
+                        m,
+                    )?;
+                }
                 match next_norm {
                     Some(w) => {
                         k::residual_norm(
@@ -2036,6 +2209,7 @@ impl Qwen36Model {
                 rows: low_rows,
                 row_bytes: self.output.row_bytes,
                 layout: self.output.layout,
+                mlx: None,
             };
             let spec_w = QWeight {
                 t: self.output.t.view(
@@ -2047,6 +2221,7 @@ impl Qwen36Model {
                 rows: spec_rows,
                 row_bytes: self.output.row_bytes,
                 layout: self.output.layout,
+                mlx: None,
             };
             let max_wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
             let max_base = crate::kernels::qwen_gguf::GEMV_MAX_ROWS;
@@ -2133,7 +2308,7 @@ impl Qwen36Model {
                 limit * h,
             )?;
             pass.memory_barrier()?;
-            if narrow && head.rows == vocab {
+            if narrow && head.rows == vocab && head.mlx.is_none() {
                 let low_rows = DRAFT_LOW_ROWS;
                 let spec_from = DRAFT_SPECIAL_FROM;
                 let spec_rows = vocab - spec_from;
@@ -2144,6 +2319,7 @@ impl Qwen36Model {
                     rows: low_rows,
                     row_bytes: head.row_bytes,
                     layout: head.layout,
+                    mlx: None,
                 };
                 let spec_w = QWeight {
                     t: head.t.view(
@@ -2155,6 +2331,7 @@ impl Qwen36Model {
                     rows: spec_rows,
                     row_bytes: head.row_bytes,
                     layout: head.layout,
+                    mlx: None,
                 };
                 let low_out = dsc.pred_logits.view(0, &[limit * low_rows])?;
                 let spec_out =
@@ -2314,7 +2491,8 @@ impl Qwen36Model {
         wide: bool,
     ) -> Result<Tensor> {
         let head = self.draft_head.as_ref().unwrap_or(&self.output);
-        if !wide && self.draft_narrow && head.rows == QWEN38_VOCAB {
+        if !wide && self.draft_narrow && head.rows == QWEN38_VOCAB && head.mlx.is_none()
+        {
             let low_bytes = DRAFT_LOW_ROWS * head.row_bytes;
             let spec_rows = QWEN38_VOCAB - DRAFT_SPECIAL_FROM;
             let spec_off = DRAFT_SPECIAL_FROM * head.row_bytes;
@@ -2325,6 +2503,7 @@ impl Qwen36Model {
                 rows: DRAFT_LOW_ROWS,
                 row_bytes: head.row_bytes,
                 layout: head.layout,
+                mlx: None,
             };
             let special = QWeight {
                 t: head.t.view(spec_off, &[spec_rows * head.row_bytes])?,
@@ -2333,6 +2512,7 @@ impl Qwen36Model {
                 rows: spec_rows,
                 row_bytes: head.row_bytes,
                 layout: head.layout,
+                mlx: None,
             };
             let low_out = sc.narrow_logits.view(0, &[DRAFT_LOW_ROWS])?;
             let spec_out = sc.narrow_logits.view(DRAFT_SPECIAL_FROM, &[spec_rows])?;
@@ -3341,6 +3521,33 @@ impl Qwen36Model {
         pass.memory_barrier()
     }
 
+    /// Runs the GPU slice (`i_ane..ff`) of a channel-split dense SwiGLU FFN,
+    /// writing `y_gpu` into `sc.sout` concurrently with the ANE's `0..i_ane`
+    /// evaluation. `ane_unpack_add_f16_to_f32` then accumulates `y_ane` in
+    /// place.
+    #[cfg(target_os = "linux")]
+    fn dense_ffn_gpu_slice(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        gs: &GpuFfnSlice,
+        m: usize,
+    ) -> Result<()> {
+        let i_gpu = gs.i_gpu;
+        let sfg = sc.sfg.view(0, &[m * i_gpu])?;
+        let sfu = sc.sfu.view(0, &[m * i_gpu])?;
+        let sfm = sc.sfm.view(0, &[m * i_gpu])?;
+        let xb = self.bf16_input(ctx, pass, sc, &sc.xn, self.cfg.hidden, m)?;
+        self.proj(ctx, pass, &[(&gs.gate, &sfg), (&gs.up, &sfu)], &sc.xn, xb, m, sc)?;
+        pass.memory_barrier()?;
+        g::swiglu(ctx, pass, &sfg, &sfu, &sfm, m * i_gpu, 0.0)?;
+        pass.memory_barrier()?;
+        let xb = self.bf16_input(ctx, pass, sc, &sfm, i_gpu, m)?;
+        self.proj(ctx, pass, &[(&gs.down, &sc.sout)], &sfm, xb, m, sc)?;
+        pass.memory_barrier()
+    }
+
     /// The MoE (`qwen35moe`): router, routed experts and the gated shared
     /// expert, the residual.
     fn moe(
@@ -3359,9 +3566,13 @@ impl Qwen36Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("a MoE step without the MoE scratch"))?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        if m <= sc.gemv_limit() {
+        if m <= sc.gemv_limit() && f.router.mlx.is_none() && f.sh_gate_inp.mlx.is_none()
+        {
             let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
             gemv_sets_chunked(ctx, pass, &sets, &sc.xn, m)?;
+        } else if f.router.mlx.is_some() || f.sh_gate_inp.mlx.is_some() {
+            let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
+            self.proj(ctx, pass, &sets, &sc.xn, xb, m, sc)?;
         } else {
             k::router_logits(
                 ctx,
@@ -3391,7 +3602,7 @@ impl Qwen36Model {
         }
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * cfg.ff_shared, 0.0)?;
         pass.memory_barrier()?;
-        if m > sc.gemv_limit() {
+        if m > sc.gemv_limit() && f.gate.mlx.is_none() {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;

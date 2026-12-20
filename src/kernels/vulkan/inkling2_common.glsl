@@ -1,0 +1,243 @@
+// Shared preamble and quantization helpers for the split inkling2_*.comp shaders.
+// Each .comp sets the relevant feature macros before including this header.
+
+#include "common.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROU32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer I2ROU64 { uint64_t v[]; };
+// Round-to-nearest-even F32x4 -> packed BF16x4 (matches glm53_bf16_bits bit-for-bit).
+uvec2 i2_bf16_words(vec4 f) {
+    const uvec4 u = floatBitsToUint(f);
+    const uvec4 r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return uvec2((r.x >> 16u) | (r.y & 0xffff0000u), (r.z >> 16u) | (r.w & 0xffff0000u));
+}
+
+#ifdef INKLING2_NEEDS_QUANT
+#include "glm53_quant.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2U16x2 { u16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2U16x4 { u16vec4 v[]; };
+
+#define i2_iq1s_grid_p glm53_iq1s_grid_p
+#define i2_iq2s_grid_p glm53_iq2s_grid_p
+#define i2_iq2xs_grid_p glm53_iq2xs_grid_p
+#ifdef INKLING2_HAS_IQ2_4LUT
+uvec2 i2_iq2_4lut_entry(uint li) {
+    // 0.125 * {8, 25, 43} = {1.0, 3.125, 5.375} = exact FP16 {0x3c00, 0x4240, 0x4560}.
+    const uint mag[4] = uint[4](0x3c00u, 0x4240u, 0x4560u, 0x0000u);
+    return uvec2(
+        mag[li & 3u] | (mag[(li >> 2u) & 3u] << 16u),
+        mag[(li >> 4u) & 3u] | (mag[li >> 6u] << 16u)
+    );
+}
+#endif
+#ifdef INKLING2_HAS_IQ1_4LUT
+uvec2 i2_iq1_4lut_entry(uint li) {
+    // 2-bit signed values {-1, 0, +1} packed as exact FP16 in uvec2 (2 KB shared table).
+    return uvec2(
+        packHalf2x16(vec2(float(bitfieldExtract(int(li), 0, 2)), float(bitfieldExtract(int(li), 2, 2)))),
+        packHalf2x16(vec2(float(bitfieldExtract(int(li), 4, 2)), float(bitfieldExtract(int(li), 6, 2))))
+    );
+}
+#endif
+#ifdef INKLING2_HAS_Q2_4LUT
+uvec2 i2_q2_4lut_entry(uint c) {
+    // 2-bit codes {0,1,2,3} - 1 = {-1, 0, +1, +2} packed as exact FP16 in uvec2 (2 KB shared table).
+    return uvec2(
+        packHalf2x16(vec2(float(int((c >> 0u) & 3u) - 1), float(int((c >> 2u) & 3u) - 1))),
+        packHalf2x16(vec2(float(int((c >> 4u) & 3u) - 1), float(int((c >> 6u) & 3u) - 1)))
+    );
+}
+#endif
+#ifdef INKLING2_HAS_NVFP4
+// Pure-ALU branchless SWAR E2M1 pair + UE4M3FN decoder for AoS block_nvfp4:
+// zero shared-memory LUT, zero bank conflicts, zero init barrier, bit-exact 2^-14 * 2^+14!
+vec2 i2_aos_e2m1_pair(uint p) {
+    const uint h2 = ((p & 0x00070007u) << 9u) | ((p & 0x00080008u) << 12u);
+    return unpackHalf2x16(h2);
+}
+
+float i2_aos_ue4m3_x16k(uint b) {
+    b &= 0x7fu;
+    const float norm = uintBitsToFloat((b + (134u << 3u)) << 20u);
+    const float sub = float(b) * 32.0;
+    return (b == 0x7fu) ? 0.0 : ((b < 8u) ? sub : norm);
+}
+
+void i2_nvfp4_decode_u1(uint word, out vec4 w_lo, out vec4 w_hi) {
+    const vec2 l02 = i2_aos_e2m1_pair(word);
+    const vec2 l13 = i2_aos_e2m1_pair(word >> 8u);
+    const vec2 h02 = i2_aos_e2m1_pair(word >> 4u);
+    const vec2 h13 = i2_aos_e2m1_pair(word >> 12u);
+    w_lo = vec4(l02.x, l13.x, l02.y, l13.y);
+    w_hi = vec4(h02.x, h13.x, h02.y, h13.y);
+}
+
+void i2_nvfp4_decode_u2(uvec2 words, out vec4 w0, out vec4 w1, out vec4 w2, out vec4 w3) {
+    i2_nvfp4_decode_u1(words.x, w0, w2);
+    i2_nvfp4_decode_u1(words.y, w1, w3);
+}
+
+void i2_nvfp4_dot64_single(uint64_t w_blk, uint64_t x_blk, inout float acc) {
+    const uint sw = I2ROU32(w_blk).v[0];
+    vec4 wa, wb;
+    {
+        const uvec4 q0 = I2ROU32x4(w_blk + 4u).v[0];
+        {
+            const float d = i2_aos_ue4m3_x16k(sw);
+            i2_nvfp4_decode_u1(q0.x, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk).v[0]) + dot(wb, I2ROF32x4(x_blk + 32u).v[0]);
+            i2_nvfp4_decode_u1(q0.y, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 16u).v[0]) + dot(wb, I2ROF32x4(x_blk + 48u).v[0]);
+            acc = fma(d, s, acc);
+        }
+        {
+            const float d = i2_aos_ue4m3_x16k(sw >> 8u);
+            i2_nvfp4_decode_u1(q0.z, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk + 64u).v[0]) + dot(wb, I2ROF32x4(x_blk + 96u).v[0]);
+            i2_nvfp4_decode_u1(q0.w, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 80u).v[0]) + dot(wb, I2ROF32x4(x_blk + 112u).v[0]);
+            acc = fma(d, s, acc);
+        }
+    }
+    {
+        const uvec4 q1 = I2ROU32x4(w_blk + 20u).v[0];
+        {
+            const float d = i2_aos_ue4m3_x16k(sw >> 16u);
+            i2_nvfp4_decode_u1(q1.x, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk + 128u).v[0]) + dot(wb, I2ROF32x4(x_blk + 160u).v[0]);
+            i2_nvfp4_decode_u1(q1.y, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 144u).v[0]) + dot(wb, I2ROF32x4(x_blk + 176u).v[0]);
+            acc = fma(d, s, acc);
+        }
+        {
+            const float d = i2_aos_ue4m3_x16k(sw >> 24u);
+            i2_nvfp4_decode_u1(q1.z, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk + 192u).v[0]) + dot(wb, I2ROF32x4(x_blk + 224u).v[0]);
+            i2_nvfp4_decode_u1(q1.w, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 208u).v[0]) + dot(wb, I2ROF32x4(x_blk + 240u).v[0]);
+            acc = fma(d, s, acc);
+        }
+    }
+}
+
+void i2_nvfp4_dot_pair_ptr(uint64_t w0, uint64_t w1, bool has1, uint t, uint64_t xt, inout float k0, inout float k1) {
+    const uint64_t off = uint64_t(t >> 1u) * 36u;
+    const uint half_idx = t & 1u;
+    const uint s0 = 2u * half_idx;
+    const uint sw0 = U32(w0 + off).v[0];
+    const uvec4 q0 = U32x4(w0 + off + 4u + 16u * half_idx).v[0];
+    const float d0a = i2_aos_ue4m3_x16k(sw0 >> (8u * s0));
+    const float d0b = i2_aos_ue4m3_x16k(sw0 >> (8u * (s0 + 1u)));
+    uint sw1 = 0u; uvec4 q1 = uvec4(0u);
+    float d1a = 0.0, d1b = 0.0;
+    if (has1) {
+        sw1 = U32(w1 + off).v[0];
+        q1 = U32x4(w1 + off + 4u + 16u * half_idx).v[0];
+        d1a = i2_aos_ue4m3_x16k(sw1 >> (8u * s0));
+        d1b = i2_aos_ue4m3_x16k(sw1 >> (8u * (s0 + 1u)));
+    }
+    vec4 wa, wb, xa, xb;
+    float s0a = 0.0, s1a = 0.0;
+    xa = F32x4(xt).v[0]; xb = F32x4(xt + 32u).v[0];
+    i2_nvfp4_decode_u1(q0.x, wa, wb); s0a += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.x, wa, wb); s1a += dot(wa, xa) + dot(wb, xb); }
+    xa = F32x4(xt + 16u).v[0]; xb = F32x4(xt + 48u).v[0];
+    i2_nvfp4_decode_u1(q0.y, wa, wb); s0a += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.y, wa, wb); s1a += dot(wa, xa) + dot(wb, xb); }
+    k0 += d0a * s0a;
+    if (has1) k1 += d1a * s1a;
+
+    float s0b = 0.0, s1b = 0.0;
+    xa = F32x4(xt + 64u).v[0]; xb = F32x4(xt + 96u).v[0];
+    i2_nvfp4_decode_u1(q0.z, wa, wb); s0b += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.z, wa, wb); s1b += dot(wa, xa) + dot(wb, xb); }
+    xa = F32x4(xt + 80u).v[0]; xb = F32x4(xt + 112u).v[0];
+    i2_nvfp4_decode_u1(q0.w, wa, wb); s0b += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.w, wa, wb); s1b += dot(wa, xa) + dot(wb, xb); }
+    k0 += d0b * s0b;
+    if (has1) k1 += d1b * s1b;
+}
+
+float i2_nvfp4_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
+    const uint64_t b = row + uint64_t(t >> 1u) * 36u;
+    const uint half_idx = t & 1u;
+    const uint sw = U32(b).v[0];
+    const uvec4 q = U32x4(b + 4u + 16u * half_idx).v[0];
+    const uint s0 = 2u * half_idx;
+    const float d0 = i2_aos_ue4m3_x16k(sw >> (8u * s0));
+    const float d1 = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + 1u)));
+    vec4 w0, w1, w2, w3;
+    i2_nvfp4_decode_u2(q.xy, w0, w1, w2, w3);
+    float acc = d0 * (dot(w0, xv[0]) + dot(w1, xv[1]) + dot(w2, xv[2]) + dot(w3, xv[3]));
+    i2_nvfp4_decode_u2(q.zw, w0, w1, w2, w3);
+    acc += d1 * (dot(w0, xv[4]) + dot(w1, xv[5]) + dot(w2, xv[6]) + dot(w3, xv[7]));
+    return acc;
+}
+#endif
+#else
+#define GLM53_Q8_0 8u
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8Pairs { u16vec4 v[]; };
+// A later draft may route to an expert already used by a confirmed token.
+// Keep the same eight vector FMAs and pairwise reduction whether a tile
+// decodes the weights for one row or shares them across several rows.
+float i2_q8_sum(vec4 s) {
+    return (s.x + s.y) + (s.z + s.w);
+}
+float i2_q8_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
+    const uint64_t b = row + uint64_t(t) * 34u;
+    const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
+    vec4 s = vec4(0.0);
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
+        const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
+        const vec4 w0 = vec4(
+            float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
+            float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
+        );
+        const vec4 w1 = vec4(
+            float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
+            float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
+        );
+        s = fma(w0, xv[2u * h], s);
+        s = fma(w1, xv[2u * h + 1u], s);
+    }
+    return d * i2_q8_sum(s);
+}
+float i2_q8_dot_ptr(uint64_t row, uint t, uint64_t x) {
+    const uint64_t b = row + uint64_t(t) * 34u;
+    const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
+    vec4 s = vec4(0.0);
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
+        const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
+        const vec4 w0 = vec4(
+            float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
+            float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
+        );
+        const vec4 w1 = vec4(
+            float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
+            float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
+        );
+        s = fma(w0, F32x4(x + 32u * h).v[0], s);
+        s = fma(w1, F32x4(x + 32u * h + 16u).v[0], s);
+    }
+    return d * i2_q8_sum(s);
+}
+void i2_q8_decode_raw(uint64_t row, uint t, out float d, out vec4 w[8]) {
+    const uint64_t b = row + uint64_t(t) * 34u;
+    d = unpackHalf2x16(uint(U16(b).v[0])).x;
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
+        const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
+        w[2u * h] = vec4(
+            float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
+            float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
+        );
+        w[2u * h + 1u] = vec4(
+            float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
+            float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
+        );
+    }
+}
+#endif

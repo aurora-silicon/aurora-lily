@@ -1053,6 +1053,12 @@ impl LanguageModel for Gemma4Model {
     }
 
     fn served_id(path: &Path) -> &'static str {
+        if path.is_dir() {
+            let Ok(hf) = super::mlx::parse_hf_dir(path) else {
+                return Self::MODEL_ID;
+            };
+            return served_id_of("", hf.cfg.ple_dim as u64, hf.cfg.n_layer as u64);
+        }
         let Ok(g) = crate::gguf::Gguf::open(path) else {
             return Self::MODEL_ID;
         };
@@ -1072,6 +1078,50 @@ impl LanguageModel for Gemma4Model {
             crate::serve::CHECKPOINTS_PER_SESSION
                 + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
         );
+        if path.is_dir() {
+            ensure!(
+                options.mmproj.is_none(),
+                "--mmproj is not supported for native MLX Gemma 4 directories"
+            );
+            let mut model = Gemma4Model::load(ctx, path)?;
+            model.memory_limit = options.memory_limit;
+            if options.mtp_drafts > 0 {
+                eprintln!(
+                    "draft model: GGUF gemma4-assistant drafting is not wired for native MLX directories yet; running without speculative decoding"
+                );
+            }
+            if let Some(limit) = model.memory_limit {
+                let before = ctx.current_allocated();
+                let resident = (before + PASS_ARENAS) as u64;
+                let shortest = PREFILL_ROWS / 4;
+                let fit = PROMPT_RUN_POLICY
+                    .select([PREFILL_ROWS, PREFILL_ROWS / 2, shortest], |rows| {
+                        model.prefill_rows = rows;
+                        let scratch = plan::scratch_bytes(ctx, before, || {
+                            model.new_scratch(ctx, 1)
+                        })?;
+                        let allocated = resident + scratch;
+                        match model.fit_context(limit, allocated, checkpoints) {
+                            Ok(context) => Ok(Some((allocated, context))),
+                            Err(e) if rows == shortest => Err(e),
+                            Err(_) => Ok(None),
+                        }
+                    })?
+                    .context("no Gemma prompt width fits")?;
+                model.prefill_rows = fit.rows;
+                let context = model.fit_context(limit, fit.allocated, checkpoints)?;
+                eprintln!(
+                    "gemma4 mlx: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
+                     scratch: contexts of up to {context} tokens, prompt runs of {} rows; --max-seq is capped there",
+                    limit as f64 / (1u64 << 30) as f64,
+                    limit as f64 / 1e9,
+                    limit.saturating_sub(fit.allocated) as f64 / 1e9,
+                    fit.allocated as f64 / 1e9,
+                    fit.rows,
+                );
+            }
+            return Ok(model);
+        }
         let explicit_slots = plan::explicit_slots(options);
 
         let mut effective_limit = plan::memory_limit(
@@ -1113,7 +1163,9 @@ impl LanguageModel for Gemma4Model {
                     checkpoints,
                     swa_est,
                 )
-                .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&probe_cfg)));
+                .saturating_add(
+                    4096u64.saturating_mul(partial_bytes_per_token(&probe_cfg)),
+                );
                 let min_scratch = (256u64 << 20).saturating_add(PASS_ARENAS as u64);
                 let need_streaming = explicit_slots.is_some()
                     || effective_limit.is_some_and(|limit| {
@@ -1167,10 +1219,8 @@ impl LanguageModel for Gemma4Model {
                     .with_context(|| format!("loading mmproj {}", mp.display()))?;
                     mm.prewarm(ctx)?;
                     m.mmproj = Some(mm);
-                    m.swa_ring_slots = super::model::ring_slots_for(
-                        &m.cfg,
-                        m.has_non_causal_vision(),
-                    );
+                    m.swa_ring_slots =
+                        super::model::ring_slots_for(&m.cfg, m.has_non_causal_vision());
                 }
             }
             m
@@ -1246,7 +1296,8 @@ impl LanguageModel for Gemma4Model {
                     // Borealis already hides the dense GeGLU MLP behind SSD
                     // expert reads. Keep the full headroom for resident experts
                     // unless the user explicitly sets `LILY_ANE_PREFILL`.
-                    avail.saturating_mul(4) < store.total_expert_bytes().saturating_mul(3)
+                    avail.saturating_mul(4)
+                        < store.total_expert_bytes().saturating_mul(3)
                 });
             if skip_auto_ane {
                 eprintln!(
@@ -1261,9 +1312,8 @@ impl LanguageModel for Gemma4Model {
                             4096u64.saturating_mul(partial_bytes_per_token(&model.cfg)),
                         );
                     let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
-                    let min_slab = stream_store
-                        .as_ref()
-                        .map_or(0u64, |s| s.min_slab_bytes());
+                    let min_slab =
+                        stream_store.as_ref().map_or(0u64, |s| s.min_slab_bytes());
                     let spare = limit.saturating_sub(
                         used.saturating_add(min_scratch)
                             .saturating_add(min_session)
@@ -1402,7 +1452,13 @@ impl LanguageModel for Gemma4Model {
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {
-        super::tokenizer::stop_ids(&self.gguf).unwrap_or_else(|_| vec![self.cfg.eos])
+        if !self.stop_ids.is_empty() {
+            return self.stop_ids.clone();
+        }
+        self.gguf
+            .as_ref()
+            .and_then(|g| super::tokenizer::stop_ids(g).ok())
+            .unwrap_or_else(|| vec![self.cfg.eos])
     }
 
     fn vocab_size(&self) -> usize {

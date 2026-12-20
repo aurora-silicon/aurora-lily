@@ -1,29 +1,39 @@
-//! Native `thinkingmachines/Inkling-2-Mini` HuggingFace safetensors loader.
+//! Native `thinkingmachines/Inkling-2-Mini` and oMLX / MLX Inkling-2
+//! safetensors loader.
 //!
-//! Loads the official ~19.5 GB mixed-precision checkpoint directory directly
-//! (zero offline conversion):
-//! - Dense attention, embeddings, unembed, loop controllers, router, and
-//!   `mtp.safetensors` (DSpark) BF16 matrices: zero-copy read-only `mmap`
-//!   backed by GPU buffers.
-//! - Layers 0..20 routed experts (native NVFP4): 100% lossless parallel repack
-//!   from interleaved `[E, 2*ff, H/2]` sequential-nibble + `F8_E4M3` scales into
-//!   GGML `block_nvfp4` (`[gate; up]` half-split nibbles) + per-expert outer
-//!   scale `amax[e] / outer_scale_denominator`.
-//! - Layers 20..24 routed experts (native MXFP8 `F8_E4M3` + `UE8M0` per 32
-//!   weights): lossy linear requantization into `Q8_0` blocks (34B vs 33B per
-//!   32 weights, one uniform `amax / 127` scale per block; weights below
-//!   `amax / 254` round to zero and small weights under `~amax / 16` are
-//!   coarser than the source `F8_E4M3` step) so they hit all existing `Q8_0`
-//!   kernels.
+//! Supports both:
+//! 1. Official `thinkingmachines/Inkling-2-Mini` (~19.5 GB):
+//!    - Dense attention, embeddings, unembed, loop controllers, router, and
+//!      `mtp.safetensors` (DSpark) BF16 matrices: zero-copy read-only `mmap`
+//!      backed by GPU buffers.
+//!    - Layers 0..20 routed experts (native NVFP4): 100% lossless parallel
+//!      repack from interleaved `[E, 2*ff, H/2]` sequential-nibble + `F8_E4M3`
+//!      scales into GGML `block_nvfp4` (`[gate; up]` half-split nibbles) +
+//!      per-expert outer scale `amax[e] / outer_scale_denominator`.
+//!    - Layers 20..24 routed experts (native MXFP8 `F8_E4M3` + `UE8M0` per 32
+//!      weights): lossy linear requantization into `Q8_0` blocks.
+//! 2. oMLX / `mlx-community/Inkling-2-Mini-oQ4e-mtp` (and arbitrary Inkling-2
+//!    MLX safetensors checkpoints with mixed 2/3/4/5/6/8-bit affine
+//!    `gs ∈ {32, 64, 128}`, OCP MXFP8 `gs = 32`, and MLX NVFP4 `gs = 16`):
+//!    - Dense quantized matrices (`model.embed`, `lm_head`, fused
+//!      `attn.{in_proj, q_proj, k_proj, v_proj}`, `attn.o_proj`, and optional
+//!      quantized routers): zero-copy `mmap` wrapped in [`QWeight::from_mlx`]
+//!      with zero-copy row slicing (`QuantWeights::view_rows`).
+//!    - NVFP4 experts (`U32 [E, N, K/8]` + `U8 [E, N, K/16]` + `F32`
+//!      `global_scale`): lossless parallel repack to GGML `block_nvfp4` with
+//!      outer scale `global_scale[e] / 2688.0`.
+//!    - Affine (`bits ∈ {2,3,4,5,6,8}`, `gs ∈ {32,64,128}`) and MXFP8 experts:
+//!      lossily requantized to `GgmlType::Q8_0` (using ~2x memory for 4-bit
+//!      stacks) so all existing Inkling-2 SITU MoE kernels run unchanged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
-use super::config::{Config, LoopLayout};
+use super::config::{Config, LoopLayout, QuantMap, QuantSpec};
 use super::dspark::{DsparkConfig, DsparkLayerW, DsparkScratch, Inkling2Dspark};
 use super::model::{
     Inkling2Model, LayerW, LoopCoreW, LoopCtrlW, PREFILL_ROWS, PREFILL_ROWS_MU,
@@ -36,6 +46,10 @@ use crate::kernels::sample::SamplerScratch;
 use crate::metal::{Buffer, MetalContext};
 use crate::safetensors::{Checkpoint, SafetensorsDType, TensorMeta};
 use crate::tensor::{DType, Tensor};
+use crate::weights::QuantWeights;
+
+/// Default NVFP4 outer scale denominator (`max(E2M1) * max(E4M3FN) = 6 * 448`).
+pub(crate) const NVFP4_OUTER_SCALE_DENOM: f32 = 2688.0;
 
 const REGION_BYTES: u64 = 1 << 30;
 
@@ -111,6 +125,210 @@ impl StMapped {
         let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
         let view = whole.view(*at, &[*len])?;
         QWeight::new(view, GgmlType::Bf16, cols, rows)
+    }
+
+    fn f32_qweight(&self, name: &str, cols: usize, rows: usize) -> Result<QWeight> {
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        let expected = rows * GgmlType::F32.row_bytes(cols)?;
+        ensure!(
+            *len == expected,
+            "tensor {name} is {len} bytes, expected {expected} ({rows}x{cols} F32)"
+        );
+        let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
+        let view = whole.view(*at, &[*len])?;
+        QWeight::new(view, GgmlType::F32, cols, rows)
+    }
+
+    fn qweight_slice(
+        &self,
+        name: &str,
+        ty: GgmlType,
+        start_row: usize,
+        rows: usize,
+        cols: usize,
+        total_rows: usize,
+    ) -> Result<QWeight> {
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        let row_bytes = ty.row_bytes(cols)?;
+        let expected = total_rows * row_bytes;
+        ensure!(
+            *len == expected,
+            "tensor {name} is {len} bytes, expected {expected} ({total_rows}x{cols} {ty:?})"
+        );
+        ensure!(
+            start_row + rows <= total_rows,
+            "tensor {name} slice {start_row}..{} exceeds {total_rows}",
+            start_row + rows
+        );
+        let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
+        let view = whole.view(*at + start_row * row_bytes, &[rows * row_bytes])?;
+        QWeight::new(view, ty, cols, rows)
+    }
+
+    fn typed_tensor(
+        &mut self,
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        name: &str,
+        dtype: DType,
+        shape: &[usize],
+        align: usize,
+    ) -> Result<Tensor> {
+        let elem = dtype.size();
+        let expected_bytes = shape
+            .iter()
+            .product::<usize>()
+            .checked_mul(elem)
+            .with_context(|| format!("tensor {name} byte size overflow"))?;
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        ensure!(
+            *len == expected_bytes,
+            "tensor {name} is {len} bytes, expected {expected_bytes} ({shape:?} {dtype:?})"
+        );
+        if at.is_multiple_of(align) {
+            let total_elems = buf.length() / elem;
+            let base = at / elem;
+            if at.is_multiple_of(elem) && base + expected_bytes / elem <= total_elems {
+                let whole = Tensor::from_buffer(buf.clone(), &[total_elems], dtype)?;
+                return whole.view(base, shape);
+            }
+        }
+        // Fallback when the safetensors header places the tensor at an unaligned offset.
+        let raw = ckpt.read(name)?;
+        ensure!(raw.len() == expected_bytes, "tensor {name} read len mismatch");
+        let aligned_buf = ctx.new_buffer_with_bytes(&raw)?;
+        self.buffers.push(aligned_buf.clone());
+        Tensor::from_buffer(aligned_buf, shape, dtype)
+    }
+
+    fn mlx_quant_weights(
+        &mut self,
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        prefix: &str,
+        cols: usize,
+        rows: usize,
+        spec: &QuantSpec,
+    ) -> Result<QuantWeights> {
+        let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scales");
+        match spec.mode.as_str() {
+            "affine" => {
+                let b_name = format!("{prefix}.biases");
+                ensure!(
+                    cols.is_multiple_of(32) && cols.is_multiple_of(spec.group_size),
+                    "{prefix}: cols={cols} incompatible with MLX affine bits={} gs={}",
+                    spec.bits,
+                    spec.group_size
+                );
+                let words = (cols / 32) * spec.bits;
+                let groups = cols / spec.group_size;
+                expect_meta(ckpt, &w_name, SafetensorsDType::U32, &[rows, words])?;
+                expect_meta(ckpt, &s_name, SafetensorsDType::BF16, &[rows, groups])?;
+                expect_meta(ckpt, &b_name, SafetensorsDType::BF16, &[rows, groups])?;
+                let codes = self.typed_tensor(
+                    ctx,
+                    ckpt,
+                    &w_name,
+                    DType::U32,
+                    &[rows, words],
+                    4,
+                )?;
+                let scales = self.typed_tensor(
+                    ctx,
+                    ckpt,
+                    &s_name,
+                    DType::BF16,
+                    &[rows, groups],
+                    2,
+                )?;
+                let biases = self.typed_tensor(
+                    ctx,
+                    ckpt,
+                    &b_name,
+                    DType::BF16,
+                    &[rows, groups],
+                    2,
+                )?;
+                Ok(QuantWeights {
+                    codes,
+                    scales,
+                    biases,
+                    group_size: spec.group_size,
+                    bits: spec.bits,
+                })
+            }
+            "mxfp8" => {
+                ensure!(
+                    cols.is_multiple_of(32),
+                    "{prefix}: cols={cols} not multiple of 32 for MXFP8"
+                );
+                let w_meta = ckpt
+                    .meta(&w_name)
+                    .with_context(|| format!("safetensors missing tensor {w_name}"))?;
+                let codes = match w_meta.dtype {
+                    SafetensorsDType::U32 => {
+                        let words = cols / 4;
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U32,
+                            &[rows, words],
+                        )?;
+                        self.typed_tensor(
+                            ctx,
+                            ckpt,
+                            &w_name,
+                            DType::U32,
+                            &[rows, words],
+                            4,
+                        )?
+                    }
+                    SafetensorsDType::F8E4M3 | SafetensorsDType::U8 => {
+                        ensure!(
+                            w_meta.shape == [rows, cols],
+                            "tensor {w_name} has shape {:?}, expected [{rows}, {cols}]",
+                            w_meta.shape
+                        );
+                        self.typed_tensor(
+                            ctx,
+                            ckpt,
+                            &w_name,
+                            DType::I8,
+                            &[rows, cols],
+                            4,
+                        )?
+                    }
+                    ref other => {
+                        bail!("unsupported MXFP8 weight dtype {other:?} for {w_name}")
+                    }
+                };
+                let groups = cols / 32;
+                expect_meta(ckpt, &s_name, SafetensorsDType::U8, &[rows, groups])?;
+                let scales = self.typed_tensor(
+                    ctx,
+                    ckpt,
+                    &s_name,
+                    DType::I8,
+                    &[rows, groups],
+                    1,
+                )?;
+                let biases = codes.view(0, &[0])?;
+                Ok(QuantWeights { codes, scales, biases, group_size: 32, bits: 8 })
+            }
+            other => bail!(
+                "{prefix}: unsupported dense MLX quantization mode {other:?} (dense nvfp4 is not yet supported by mlx_f32)"
+            ),
+        }
     }
 
     fn push_buffer(&mut self, buf: Buffer) {
@@ -602,11 +820,937 @@ fn load_expert_pair(
     }
 }
 
-/// Loads `thinkingmachines/Inkling-2-Mini` directly from its HF directory.
+/// Repacks MLX affine-quantized experts (`U32 [E, N, K * bits / 32]`,
+/// `BF16 [E, N, K / gs]` scales and biases; `bits ∈ {2, 3, 4, 5, 6, 8}`,
+/// `gs ∈ {32, 64, 128}`) into `GgmlType::Q8_0` (`34` bytes per `32` values).
+///
+/// When `deinterleave_gu` is true (`w13`), dim 1 is de-interleaved from
+/// `(g0, u0, g1, u1, ...)` into `[gate(0..N/2); up(0..N/2)]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn repack_mlx_affine_to_q8_0_experts(
+    w_bytes: &[u8],
+    scales_bytes: &[u8],
+    biases_bytes: &[u8],
+    n_expert: usize,
+    n_rows: usize,
+    cols: usize,
+    bits: usize,
+    group_size: usize,
+    deinterleave_gu: bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        matches!(bits, 2 | 3 | 4 | 5 | 6 | 8),
+        "unsupported MLX affine bits={bits} (expected 2, 3, 4, 5, 6, or 8)"
+    );
+    ensure!(
+        matches!(group_size, 32 | 64 | 128),
+        "unsupported MLX affine group_size={group_size} (expected 32, 64, or 128)"
+    );
+    ensure!(
+        cols.is_multiple_of(32) && cols.is_multiple_of(group_size),
+        "MLX affine cols {cols} must be divisible by 32 and group_size={group_size}"
+    );
+    ensure!(
+        !deinterleave_gu || n_rows.is_multiple_of(2),
+        "deinterleave_gu requires even n_rows ({n_rows})"
+    );
+    let words_per_row = (cols / 32) * bits;
+    let w_row_bytes = words_per_row * 4;
+    let groups_per_row = cols / group_size;
+    let sb_row_bytes = groups_per_row * 2;
+    ensure!(
+        w_bytes.len() == n_expert * n_rows * w_row_bytes,
+        "MLX affine weight byte len {} != {}",
+        w_bytes.len(),
+        n_expert * n_rows * w_row_bytes
+    );
+    ensure!(
+        scales_bytes.len() == n_expert * n_rows * sb_row_bytes,
+        "MLX affine scales byte len {} != {}",
+        scales_bytes.len(),
+        n_expert * n_rows * sb_row_bytes
+    );
+    ensure!(
+        biases_bytes.len() == n_expert * n_rows * sb_row_bytes,
+        "MLX affine biases byte len {} != {}",
+        biases_bytes.len(),
+        n_expert * n_rows * sb_row_bytes
+    );
+
+    let mask = (1u32 << bits) - 1;
+    let blocks_per_row = cols / 32;
+    let out_row_bytes = blocks_per_row * 34;
+    let mut out = vec![0u8; n_expert * n_rows * out_row_bytes];
+    let half_rows = n_rows / 2;
+
+    out.par_chunks_exact_mut(out_row_bytes)
+        .enumerate()
+        .try_for_each(|(global_row, dst_row)| -> Result<()> {
+            let e = global_row / n_rows;
+            let out_r = global_row % n_rows;
+            let src_r = if deinterleave_gu {
+                if out_r < half_rows { 2 * out_r } else { 2 * (out_r - half_rows) + 1 }
+            } else {
+                out_r
+            };
+            let src_idx = e * n_rows + src_r;
+            let w_row = &w_bytes[src_idx * w_row_bytes..(src_idx + 1) * w_row_bytes];
+            let s_row =
+                &scales_bytes[src_idx * sb_row_bytes..(src_idx + 1) * sb_row_bytes];
+            let b_row =
+                &biases_bytes[src_idx * sb_row_bytes..(src_idx + 1) * sb_row_bytes];
+
+            let mut vals = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let g = (b * 32) / group_size;
+                let s = bf16::from_le_bytes([s_row[2 * g], s_row[2 * g + 1]]).to_f32();
+                let bias =
+                    bf16::from_le_bytes([b_row[2 * g], b_row[2 * g + 1]]).to_f32();
+                ensure!(
+                    s.is_finite() && bias.is_finite(),
+                    "non-finite MLX affine scale/bias at expert {e} row {src_r} group {g}"
+                );
+                let chunk = &w_row[b * bits * 4..(b + 1) * bits * 4];
+                let mut amax = 0.0f32;
+                for j in 0..32 {
+                    let bit = j * bits;
+                    let wi = bit / 32;
+                    let bo = bit % 32;
+                    let lo_w = u32::from_le_bytes([
+                        chunk[4 * wi],
+                        chunk[4 * wi + 1],
+                        chunk[4 * wi + 2],
+                        chunk[4 * wi + 3],
+                    ]);
+                    let mut q = (lo_w >> bo) & mask;
+                    if bo + bits > 32 {
+                        let hi_w = u32::from_le_bytes([
+                            chunk[4 * (wi + 1)],
+                            chunk[4 * (wi + 1) + 1],
+                            chunk[4 * (wi + 1) + 2],
+                            chunk[4 * (wi + 1) + 3],
+                        ]);
+                        q |= (hi_w << (32 - bo)) & mask;
+                    }
+                    let v = s * (q as f32) + bias;
+                    vals[j] = v;
+                    amax = amax.max(v.abs());
+                }
+                let d = amax / 127.0;
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                let dst = &mut dst_row[b * 34..(b + 1) * 34];
+                let db = f16::from_f32(d).to_bits().to_le_bytes();
+                dst[0] = db[0];
+                dst[1] = db[1];
+                for j in 0..32 {
+                    let q = (vals[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                    dst[2 + j] = q as u8;
+                }
+            }
+            Ok(())
+        })?;
+
+    Ok(out)
+}
+
+/// Loads `thinkingmachines/Inkling-2-Mini` or an oMLX / MLX Inkling-2
+/// checkpoint directory directly.
 pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model> {
     let cfg = Config::from_hf_dir(dir)?;
     let ckpt = Checkpoint::open(dir)?;
+    if ckpt.meta("model.llm.embed.weight").is_some() {
+        return load_model_tm(ctx, cfg, ckpt);
+    }
+    if ckpt.meta("model.embed.weight").is_some() {
+        let qmap = QuantMap::from_hf_dir(dir)?;
+        return load_model_omlx(ctx, cfg, ckpt, &qmap);
+    }
+    bail!(
+        "unrecognized Inkling-2 safetensors layout in {} (expected model.llm.embed.weight or model.embed.weight)",
+        dir.display()
+    )
+}
 
+/// Resolves the quantization descriptor for a dense or expert module prefix.
+/// Returns `Ok(None)` when no `.scales` tensor exists (unquantized).
+fn resolve_quant_spec(
+    ckpt: &Checkpoint,
+    qmap: &QuantMap,
+    prefix: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Option<QuantSpec>> {
+    let s_name = format!("{prefix}.scales");
+    let Some(s_meta) = ckpt.meta(&s_name) else {
+        return Ok(None);
+    };
+    if let Some(spec) = qmap.for_module(prefix) {
+        return Ok(Some(spec.clone()));
+    }
+    let w_name = format!("{prefix}.weight");
+    let w_meta = ckpt.meta(&w_name).with_context(|| {
+        format!("missing weight tensor {w_name} alongside {s_name}")
+    })?;
+    let s_last = *s_meta.shape.last().context("empty scales shape")?;
+    let w_last = *w_meta.shape.last().context("empty weight shape")?;
+    ensure!(
+        s_last > 0 && cols.is_multiple_of(s_last),
+        "{prefix}: cols={cols} not divisible by scales width {s_last}"
+    );
+    let gs = cols / s_last;
+    match s_meta.dtype {
+        SafetensorsDType::BF16 => {
+            ensure!(
+                w_meta.dtype == SafetensorsDType::U32,
+                "{prefix}: BF16 scales expect U32 codes, got {:?}",
+                w_meta.dtype
+            );
+            let bits = (w_last * 32) / cols;
+            ensure!(
+                matches!(bits, 2 | 3 | 4 | 5 | 6 | 8)
+                    && matches!(gs, 32 | 64 | 128)
+                    && w_last * 32 == cols * bits,
+                "{prefix}: cannot infer affine quantization from shape {rows}x{cols} weight={:?} scales={:?}",
+                w_meta.shape,
+                s_meta.shape
+            );
+            Ok(Some(QuantSpec { bits, group_size: gs, mode: "affine".to_string() }))
+        }
+        SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => match gs {
+            16 => Ok(Some(QuantSpec {
+                bits: 4,
+                group_size: 16,
+                mode: "nvfp4".to_string(),
+            })),
+            32 => Ok(Some(QuantSpec {
+                bits: 8,
+                group_size: 32,
+                mode: "mxfp8".to_string(),
+            })),
+            _ => bail!("{prefix}: unsupported byte-scale group_size={gs}"),
+        },
+        ref other => bail!("{prefix}: unsupported scales dtype {other:?}"),
+    }
+}
+
+fn push_dense_names(ckpt: &Checkpoint, prefix: &str, out: &mut Vec<String>) {
+    out.push(format!("{prefix}.weight"));
+    if ckpt.meta(&format!("{prefix}.scales")).is_some() {
+        out.push(format!("{prefix}.scales"));
+    }
+    if ckpt.meta(&format!("{prefix}.biases")).is_some() {
+        out.push(format!("{prefix}.biases"));
+    }
+}
+
+/// Loads a dense module (`embed`, `lm_head`, `o_proj`, `router`, etc.) as
+/// either a zero-copy `QWeight::from_mlx` or an unquantized BF16/F32 `QWeight`.
+fn load_omlx_dense(
+    ctx: &MetalContext,
+    ckpt: &Checkpoint,
+    qmap: &QuantMap,
+    st: &mut StMapped,
+    prefix: &str,
+    cols: usize,
+    rows: usize,
+) -> Result<QWeight> {
+    if let Some(spec) = resolve_quant_spec(ckpt, qmap, prefix, rows, cols)? {
+        let qw = st.mlx_quant_weights(ctx, ckpt, prefix, cols, rows, &spec)?;
+        return QWeight::from_mlx(qw);
+    }
+    let w_name = format!("{prefix}.weight");
+    let meta =
+        ckpt.meta(&w_name).with_context(|| format!("missing tensor {w_name}"))?;
+    match meta.dtype {
+        SafetensorsDType::BF16 => st.bf16_qweight(&w_name, cols, rows),
+        SafetensorsDType::F32 => st.f32_qweight(&w_name, cols, rows),
+        ref other => bail!("unsupported dense dtype {other:?} for {w_name}"),
+    }
+}
+
+/// Enum abstraction over a zero-copy fused dense projection (`in_proj`,
+/// `q_proj`, `k_proj`, `v_proj`) that supports zero-copy row slicing.
+enum DenseOrMlx {
+    Mlx(QuantWeights),
+    Plain { name: String, ty: GgmlType, total_rows: usize, cols: usize },
+}
+
+impl DenseOrMlx {
+    fn open(
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        qmap: &QuantMap,
+        st: &mut StMapped,
+        prefix: &str,
+        cols: usize,
+        total_rows: usize,
+    ) -> Result<Self> {
+        if let Some(spec) = resolve_quant_spec(ckpt, qmap, prefix, total_rows, cols)? {
+            let qw =
+                st.mlx_quant_weights(ctx, ckpt, prefix, cols, total_rows, &spec)?;
+            return Ok(Self::Mlx(qw));
+        }
+        let name = format!("{prefix}.weight");
+        let meta =
+            ckpt.meta(&name).with_context(|| format!("missing tensor {name}"))?;
+        let ty = match meta.dtype {
+            SafetensorsDType::BF16 => GgmlType::Bf16,
+            SafetensorsDType::F32 => GgmlType::F32,
+            ref other => bail!("unsupported fused dense dtype {other:?} for {name}"),
+        };
+        Ok(Self::Plain { name, ty, total_rows, cols })
+    }
+
+    fn slice(&self, st: &StMapped, start_row: usize, rows: usize) -> Result<QWeight> {
+        match self {
+            Self::Mlx(qw) => QWeight::from_mlx(qw.view_rows(start_row, rows)?),
+            Self::Plain { name, ty, total_rows, cols } => {
+                st.qweight_slice(name, *ty, start_row, rows, *cols, *total_rows)
+            }
+        }
+    }
+}
+
+fn load_omlx_expert_pair(
+    ctx: &MetalContext,
+    ckpt: &Checkpoint,
+    qmap: &QuantMap,
+    prefix: &str,
+    n_expert: usize,
+    n_rows: usize,
+    cols: usize,
+    deinterleave_gu: bool,
+) -> Result<(QWeight, Option<Tensor>, Buffer)> {
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scales");
+    let b_name = format!("{prefix}.biases");
+    if let Some(spec) = resolve_quant_spec(ckpt, qmap, prefix, n_expert * n_rows, cols)?
+    {
+        match spec.mode.as_str() {
+            "nvfp4" => {
+                let w_meta = ckpt
+                    .meta(&w_name)
+                    .with_context(|| format!("missing expert tensor {w_name}"))?;
+                match w_meta.dtype {
+                    SafetensorsDType::U32 => {
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U32,
+                            &[n_expert, n_rows, cols / 8],
+                        )?;
+                    }
+                    SafetensorsDType::U8 => {
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U8,
+                            &[n_expert, n_rows, cols / 2],
+                        )?;
+                    }
+                    ref other => {
+                        bail!("unsupported NVFP4 weight dtype {other:?} for {w_name}")
+                    }
+                }
+                let s_meta = ckpt
+                    .meta(&s_name)
+                    .with_context(|| format!("missing expert scale {s_name}"))?;
+                ensure!(
+                    matches!(
+                        s_meta.dtype,
+                        SafetensorsDType::U8 | SafetensorsDType::F8E4M3
+                    ),
+                    "tensor {s_name} has dtype {:?}, expected U8/F8_E4M3",
+                    s_meta.dtype
+                );
+                ensure!(
+                    s_meta.shape == [n_expert, n_rows, cols / 16],
+                    "tensor {s_name} has shape {:?}, expected [{n_expert}, {n_rows}, {}]",
+                    s_meta.shape,
+                    cols / 16
+                );
+                // oMLX sometimes emits an empty or zero-filled dummy `.biases` tensor on NVFP4.
+                if ckpt.meta(&b_name).is_some() {
+                    let b_raw = ckpt.read(&b_name)?;
+                    ensure!(
+                        b_raw.iter().all(|&b| b == 0),
+                        "NVFP4 expert tensor {b_name} contains non-zero bias values"
+                    );
+                }
+                let w_raw = ckpt.read(&w_name)?;
+                let s_raw = ckpt.read(&s_name)?;
+                let packed = repack_nvfp4_experts(
+                    &w_raw,
+                    &s_raw,
+                    n_expert,
+                    n_rows,
+                    cols,
+                    deinterleave_gu,
+                )?;
+                let buf = ctx.new_buffer_with_bytes(&packed)?;
+                let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+                let qw = QWeight::new(t, GgmlType::Nvfp4, cols, n_expert * n_rows)?;
+
+                let gs_name = format!("{prefix}.global_scale");
+                let denom_name = format!("{prefix}_weight_outer_scale_denominator");
+                let scale_t = if ckpt.meta(&gs_name).is_some() {
+                    let mut gs = read_f32_vec(ckpt, &gs_name)?;
+                    if gs.len() == 1 {
+                        gs = vec![gs[0]; n_expert];
+                    }
+                    let denom = if ckpt.meta(&denom_name).is_some() {
+                        read_f32_vec(ckpt, &denom_name)?
+                    } else {
+                        vec![NVFP4_OUTER_SCALE_DENOM]
+                    };
+                    let scales = compute_nvfp4_outer_scales(
+                        &gs,
+                        &denom,
+                        n_expert,
+                        &gs_name,
+                        &denom_name,
+                    )?;
+                    Some(Tensor::from_f32(ctx, &scales, &[n_expert])?)
+                } else {
+                    None
+                };
+                Ok((qw, scale_t, buf))
+            }
+            "affine" => {
+                let words = (cols / 32) * spec.bits;
+                let groups = cols / spec.group_size;
+                expect_meta(
+                    ckpt,
+                    &w_name,
+                    SafetensorsDType::U32,
+                    &[n_expert, n_rows, words],
+                )?;
+                expect_meta(
+                    ckpt,
+                    &s_name,
+                    SafetensorsDType::BF16,
+                    &[n_expert, n_rows, groups],
+                )?;
+                expect_meta(
+                    ckpt,
+                    &b_name,
+                    SafetensorsDType::BF16,
+                    &[n_expert, n_rows, groups],
+                )?;
+                let w_raw = ckpt.read(&w_name)?;
+                let s_raw = ckpt.read(&s_name)?;
+                let b_raw = ckpt.read(&b_name)?;
+                let packed = repack_mlx_affine_to_q8_0_experts(
+                    &w_raw,
+                    &s_raw,
+                    &b_raw,
+                    n_expert,
+                    n_rows,
+                    cols,
+                    spec.bits,
+                    spec.group_size,
+                    deinterleave_gu,
+                )?;
+                let buf = ctx.new_buffer_with_bytes(&packed)?;
+                let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+                let qw = QWeight::new(t, GgmlType::Q8_0, cols, n_expert * n_rows)?;
+                Ok((qw, None, buf))
+            }
+            "mxfp8" => {
+                let w_meta = ckpt
+                    .meta(&w_name)
+                    .with_context(|| format!("missing expert tensor {w_name}"))?;
+                match w_meta.dtype {
+                    SafetensorsDType::U32 => {
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U32,
+                            &[n_expert, n_rows, cols / 4],
+                        )?;
+                    }
+                    SafetensorsDType::F8E4M3 | SafetensorsDType::U8 => {
+                        ensure!(
+                            w_meta.shape == [n_expert, n_rows, cols],
+                            "tensor {w_name} has shape {:?}, expected [{n_expert}, {n_rows}, {cols}]",
+                            w_meta.shape
+                        );
+                    }
+                    ref other => {
+                        bail!("unsupported MXFP8 expert dtype {other:?} for {w_name}")
+                    }
+                }
+                expect_meta(
+                    ckpt,
+                    &s_name,
+                    SafetensorsDType::U8,
+                    &[n_expert, n_rows, cols / 32],
+                )?;
+                let w_raw = ckpt.read(&w_name)?;
+                let s_raw = ckpt.read(&s_name)?;
+                let packed = repack_mxfp8_to_q8_0_experts(
+                    &w_raw,
+                    &s_raw,
+                    n_expert,
+                    n_rows,
+                    cols,
+                    deinterleave_gu,
+                )?;
+                let buf = ctx.new_buffer_with_bytes(&packed)?;
+                let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+                let qw = QWeight::new(t, GgmlType::Q8_0, cols, n_expert * n_rows)?;
+                Ok((qw, None, buf))
+            }
+            other => {
+                bail!("unsupported expert quantization mode {other:?} for {prefix}")
+            }
+        }
+    } else {
+        // Unquantized BF16/F32 experts (de-interleave gate/up if needed).
+        let meta = ckpt
+            .meta(&w_name)
+            .with_context(|| format!("missing expert tensor {w_name}"))?;
+        let (ty, elem_bytes) = match meta.dtype {
+            SafetensorsDType::BF16 => (GgmlType::Bf16, 2usize),
+            SafetensorsDType::F32 => (GgmlType::F32, 4usize),
+            ref other => {
+                bail!("unsupported unquantized expert dtype {other:?} for {w_name}")
+            }
+        };
+        ensure!(
+            meta.shape == [n_expert, n_rows, cols],
+            "tensor {w_name} has shape {:?}, expected [{n_expert}, {n_rows}, {cols}]",
+            meta.shape
+        );
+        let raw = ckpt.read(&w_name)?;
+        let row_bytes = cols * elem_bytes;
+        let data = if deinterleave_gu {
+            let mut out = vec![0u8; raw.len()];
+            let half = n_rows / 2;
+            for e in 0..n_expert {
+                for out_r in 0..n_rows {
+                    let src_r =
+                        if out_r < half { 2 * out_r } else { 2 * (out_r - half) + 1 };
+                    let s0 = (e * n_rows + src_r) * row_bytes;
+                    let d0 = (e * n_rows + out_r) * row_bytes;
+                    out[d0..d0 + row_bytes].copy_from_slice(&raw[s0..s0 + row_bytes]);
+                }
+            }
+            out
+        } else {
+            raw
+        };
+        let buf = ctx.new_buffer_with_bytes(&data)?;
+        let t = Tensor::from_buffer(buf.clone(), &[data.len()], DType::I8)?;
+        let qw = QWeight::new(t, ty, cols, n_expert * n_rows)?;
+        Ok((qw, None, buf))
+    }
+}
+
+/// Loads oMLX / `mlx-community/Inkling-2-Mini-oQ4e-mtp` (and arbitrary mixed
+/// MLX affine / MXFP8 / NVFP4 Inkling-2 checkpoints) directly.
+fn load_model_omlx(
+    ctx: &MetalContext,
+    cfg: Config,
+    ckpt: Checkpoint,
+    qmap: &QuantMap,
+) -> Result<Inkling2Model> {
+    let mut map_names = Vec::new();
+    push_dense_names(&ckpt, "model.embed", &mut map_names);
+    push_dense_names(&ckpt, "lm_head", &mut map_names);
+    for i in 0..cfg.n_phys {
+        let p = |s: &str| format!("model.layers.{i}.{s}");
+        if cfg.swa[i] {
+            push_dense_names(&ckpt, &p("attn.in_proj"), &mut map_names);
+        } else {
+            push_dense_names(&ckpt, &p("attn.q_proj"), &mut map_names);
+            push_dense_names(&ckpt, &p("attn.k_proj"), &mut map_names);
+            push_dense_names(&ckpt, &p("attn.v_proj"), &mut map_names);
+        }
+        push_dense_names(&ckpt, &p("attn.o_proj"), &mut map_names);
+        // Router is `mlp.router_weight` (unquantized F32/BF16 in oQ4e) or
+        // optional quantized `mlp.router.{weight,scales,biases}`.
+        if ckpt.meta(&p("mlp.router.weight")).is_some() {
+            push_dense_names(&ckpt, &p("mlp.router"), &mut map_names);
+        } else {
+            map_names.push(p("mlp.router_weight"));
+        }
+    }
+    let mut st = StMapped::map_names(ctx, &ckpt, &map_names)?;
+
+    let h = cfg.hidden;
+    let tok_embd =
+        load_omlx_dense(ctx, &ckpt, qmap, &mut st, "model.embed", h, cfg.vocab_padded)?;
+    let tok_norm = load_f32_gpu(ctx, &ckpt, "model.embed_norm.weight", &[h])?;
+    let output =
+        load_omlx_dense(ctx, &ckpt, qmap, &mut st, "lm_head", h, cfg.vocab_padded)?;
+    let output_norm = load_f32_gpu(ctx, &ckpt, "model.norm.weight", &[h])?;
+    let output_res_query = load_f32_gpu(ctx, &ckpt, "model.final_input.query", &[h])?;
+
+    let mut layers = Vec::with_capacity(cfg.n_phys);
+    for i in 0..cfg.n_phys {
+        let p = |s: &str| format!("model.layers.{i}.{s}");
+        let is_swa = cfg.swa[i];
+        let (qw, kw) = (cfg.q_width(i), cfg.kv_width(i));
+        let (nh, nkv, hd) = (cfg.n_head[i], cfg.n_head_kv[i], cfg.head_dim);
+        let n_conv = cfg.sconv_l_cache;
+        let extent = cfg.rel_extent_of(i);
+        let rel_rows = nh * cfg.rel_len;
+
+        // Transpose `attn.rel_proj` [rel_len, extent] -> [extent, rel_len] F32.
+        let rel_raw = read_f32_vec(&ckpt, &p("attn.rel_proj"))?;
+        ensure!(
+            rel_raw.len() == cfg.rel_len * extent,
+            "attn.rel_proj len {} != {}*{extent}",
+            rel_raw.len(),
+            cfg.rel_len
+        );
+        let mut rel_t = vec![0.0f32; extent * cfg.rel_len];
+        for r in 0..cfg.rel_len {
+            for e in 0..extent {
+                rel_t[e * cfg.rel_len + r] = rel_raw[r * extent + e];
+            }
+        }
+        let attn_rel_bias = QWeight::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&rel_t),
+            GgmlType::F32,
+            cfg.rel_len,
+            extent,
+        )?;
+
+        // SWA k_conv/v_conv: [kw, n_conv] (no flip).
+        // Global k_static/v_static: [n_conv, kw] -> flip(0).T -> [kw, n_conv].
+        let (attn_k_conv, attn_v_conv) = if is_swa {
+            (
+                load_f32_gpu(ctx, &ckpt, &p("attn.k_conv"), &[kw, n_conv])?,
+                load_f32_gpu(ctx, &ckpt, &p("attn.v_conv"), &[kw, n_conv])?,
+            )
+        } else {
+            let flip_t = |name: &str| -> Result<Tensor> {
+                let raw = read_f32_vec(&ckpt, name)?;
+                ensure!(
+                    raw.len() == n_conv * kw,
+                    "{name} len {} != {n_conv}*{kw}",
+                    raw.len()
+                );
+                let mut dst = vec![0.0f32; kw * n_conv];
+                for c in 0..kw {
+                    for tap in 0..n_conv {
+                        dst[c * n_conv + tap] = raw[(n_conv - 1 - tap) * kw + c];
+                    }
+                }
+                Tensor::from_f32(ctx, &dst, &[kw, n_conv])
+            };
+            (flip_t(&p("attn.k_static"))?, flip_t(&p("attn.v_static"))?)
+        };
+
+        // Fused attention input projections (verified byte-exact against TM):
+        // - SWA `in_proj`: [wq (qw), wk (kw), wv (kw), rel (nh*rel_len), gate (qw), sink (nh)]
+        // - Global `q_proj`: [wq (qw), rel (nh*rel_len), gate (qw), sink (nh)]
+        // - Global `k_proj`: [wk (kw), k_conv_proj (n_conv*nkv)]
+        // - Global `v_proj`: [wv (kw), v_conv_proj (n_conv*nkv)]
+        let (
+            wq,
+            wk,
+            wv,
+            attn_rel,
+            attn_gate,
+            attn_sink_proj,
+            attn_k_conv_proj,
+            attn_v_conv_proj,
+        ) = if is_swa {
+            let total = qw + kw + kw + rel_rows + qw + nh;
+            let fused = DenseOrMlx::open(
+                ctx,
+                &ckpt,
+                qmap,
+                &mut st,
+                &p("attn.in_proj"),
+                h,
+                total,
+            )?;
+            let mut off = 0usize;
+            let wq = fused.slice(&st, off, qw)?;
+            off += qw;
+            let wk = fused.slice(&st, off, kw)?;
+            off += kw;
+            let wv = fused.slice(&st, off, kw)?;
+            off += kw;
+            let attn_rel = fused.slice(&st, off, rel_rows)?;
+            off += rel_rows;
+            let attn_gate = fused.slice(&st, off, qw)?;
+            off += qw;
+            let attn_sink_proj = fused.slice(&st, off, nh)?;
+            (wq, wk, wv, attn_rel, attn_gate, attn_sink_proj, None, None)
+        } else {
+            let q_total = qw + rel_rows + qw + nh;
+            let kv_total = kw + n_conv * nkv;
+            let q_fused = DenseOrMlx::open(
+                ctx,
+                &ckpt,
+                qmap,
+                &mut st,
+                &p("attn.q_proj"),
+                h,
+                q_total,
+            )?;
+            let k_fused = DenseOrMlx::open(
+                ctx,
+                &ckpt,
+                qmap,
+                &mut st,
+                &p("attn.k_proj"),
+                h,
+                kv_total,
+            )?;
+            let v_fused = DenseOrMlx::open(
+                ctx,
+                &ckpt,
+                qmap,
+                &mut st,
+                &p("attn.v_proj"),
+                h,
+                kv_total,
+            )?;
+            let mut off = 0usize;
+            let wq = q_fused.slice(&st, off, qw)?;
+            off += qw;
+            let attn_rel = q_fused.slice(&st, off, rel_rows)?;
+            off += rel_rows;
+            let attn_gate = q_fused.slice(&st, off, qw)?;
+            off += qw;
+            let attn_sink_proj = q_fused.slice(&st, off, nh)?;
+            let wk = k_fused.slice(&st, 0, kw)?;
+            let kp = k_fused.slice(&st, kw, n_conv * nkv)?;
+            let wv = v_fused.slice(&st, 0, kw)?;
+            let vp = v_fused.slice(&st, kw, n_conv * nkv)?;
+            (wq, wk, wv, attn_rel, attn_gate, attn_sink_proj, Some(kp), Some(vp))
+        };
+        let wo = load_omlx_dense(ctx, &ckpt, qmap, &mut st, &p("attn.o_proj"), qw, h)?;
+
+        let loop_core = if cfg.loop_count > 1 && i >= cfg.loop_start && i < cfg.loop_end
+        {
+            let msg_query =
+                load_f32_gpu(ctx, &ckpt, &p("loop_message.query"), &[4, h])?;
+            let rank = cfg.loop_gate_rank;
+            let down_raw = read_f32_vec(&ckpt, &p("loop_down"))?;
+            ensure!(
+                down_raw.len() == 4 * 2 * h * rank,
+                "loop_down len {} != {}",
+                down_raw.len(),
+                4 * 2 * h * rank
+            );
+            let gf_raw = read_f32_vec(&ckpt, &p("loop_gain_forget"))?;
+            ensure!(
+                gf_raw.len() == 4 * rank * 2 * h,
+                "loop_gain_forget len {} != {}",
+                gf_raw.len(),
+                4 * rank * 2 * h
+            );
+            let ctrl = [0, 1, 2, 3].map(|m| {
+                // `loop_down[m, half, i, r]` -> `[r, half * h + i]`.
+                let mut down = vec![0.0f32; rank * 2 * h];
+                for r in 0..rank {
+                    for half in 0..2 {
+                        for col in 0..h {
+                            down[r * (2 * h) + half * h + col] =
+                                down_raw[((m * 2 + half) * h + col) * rank + r];
+                        }
+                    }
+                }
+                // `loop_gain_forget[m, r, 0..h]` -> `gain[i, r]`, `[m, r, h..2*h]` -> `forget[i, r]`.
+                let mut gain = vec![0.0f32; h * rank];
+                let mut forget = vec![0.0f32; h * rank];
+                for row in 0..h {
+                    for r in 0..rank {
+                        gain[row * rank + r] = gf_raw[(m * rank + r) * (2 * h) + row];
+                        forget[row * rank + r] =
+                            gf_raw[(m * rank + r) * (2 * h) + h + row];
+                    }
+                }
+                Ok::<_, anyhow::Error>(LoopCtrlW {
+                    down: QWeight::from_bytes(
+                        ctx,
+                        bytemuck::cast_slice(&down),
+                        GgmlType::F32,
+                        2 * h,
+                        rank,
+                    )?,
+                    gain: QWeight::from_bytes(
+                        ctx,
+                        bytemuck::cast_slice(&gain),
+                        GgmlType::F32,
+                        rank,
+                        h,
+                    )?,
+                    forget: QWeight::from_bytes(
+                        ctx,
+                        bytemuck::cast_slice(&forget),
+                        GgmlType::F32,
+                        rank,
+                        h,
+                    )?,
+                })
+            });
+            let [c0, c1, c2, c3] = ctrl;
+            Some(LoopCoreW { msg_query, ctrl: [c0?, c1?, c2?, c3?] })
+        } else {
+            None
+        };
+
+        let (gate_up_exps, gate_up_scale, gate_up_buf) = load_omlx_expert_pair(
+            ctx,
+            &ckpt,
+            qmap,
+            &p("mlp.experts.w13"),
+            cfg.n_expert,
+            2 * cfg.ff_expert,
+            h,
+            true,
+        )?;
+        let (down_exps, down_scale, down_buf) = load_omlx_expert_pair(
+            ctx,
+            &ckpt,
+            qmap,
+            &p("mlp.experts.w2"),
+            cfg.n_expert,
+            h,
+            cfg.ff_expert,
+            false,
+        )?;
+        st.push_buffer(gate_up_buf);
+        st.push_buffer(down_buf);
+
+        let router = if ckpt.meta(&p("mlp.router.weight")).is_some() {
+            load_omlx_dense(
+                ctx,
+                &ckpt,
+                qmap,
+                &mut st,
+                &p("mlp.router"),
+                h,
+                cfg.n_expert,
+            )?
+        } else {
+            let rw_name = p("mlp.router_weight");
+            let rw_meta = ckpt
+                .meta(&rw_name)
+                .with_context(|| format!("missing tensor {rw_name}"))?;
+            match rw_meta.dtype {
+                SafetensorsDType::F32 => st.f32_qweight(&rw_name, h, cfg.n_expert)?,
+                SafetensorsDType::BF16 => st.bf16_qweight(&rw_name, h, cfg.n_expert)?,
+                ref other => bail!("unsupported router dtype {other:?} for {rw_name}"),
+            }
+        };
+        let exp_probs_b = if ckpt.meta(&p("mlp.router_bias")).is_some() {
+            Some(load_f32_gpu(ctx, &ckpt, &p("mlp.router_bias"), &[cfg.n_expert])?)
+        } else {
+            None
+        };
+
+        let attn_res_query = if i > 0 {
+            let shape: &[usize] = if is_swa { &[h] } else { &[3, h] };
+            Some(load_f32_gpu(ctx, &ckpt, &p("attn_input.query"), shape)?)
+        } else {
+            None
+        };
+
+        layers.push(LayerW {
+            is_swa,
+            attn_norm: if is_swa {
+                Some(load_f32_gpu(ctx, &ckpt, &p("attn_norm.weight"), &[h])?)
+            } else {
+                None
+            },
+            attn_q_inp_norm: if !is_swa {
+                Some(load_f32_gpu(ctx, &ckpt, &p("q_input_norm.weight"), &[h])?)
+            } else {
+                None
+            },
+            attn_k_inp_norm: if !is_swa {
+                Some(load_f32_gpu(ctx, &ckpt, &p("k_input_norm.weight"), &[h])?)
+            } else {
+                None
+            },
+            attn_v_inp_norm: if !is_swa {
+                Some(load_f32_gpu(ctx, &ckpt, &p("v_input_norm.weight"), &[h])?)
+            } else {
+                None
+            },
+            wq,
+            wk,
+            wv,
+            wo,
+            attn_gate,
+            attn_q_clip: load_f32_gpu(ctx, &ckpt, &p("attn.q_scale"), &[nh, hd])?,
+            attn_sink_proj,
+            attn_rel,
+            attn_rel_bias,
+            attn_rel_clip: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("attn.r_scale"),
+                &[nh, cfg.rel_len],
+            )?,
+            attn_k_conv,
+            attn_v_conv,
+            attn_k_conv_proj,
+            attn_v_conv_proj,
+            attn_post_conv: load_f32_gpu(ctx, &ckpt, &p("attn_conv"), &[h, n_conv])?,
+            ffn_post_conv: load_f32_gpu(ctx, &ckpt, &p("mlp_conv"), &[h, n_conv])?,
+            attn_res_query,
+            ffn_res_query: load_f32_gpu(ctx, &ckpt, &p("mlp_input.query"), &[h])?,
+            ffn_norm: load_f32_gpu(ctx, &ckpt, &p("mlp_norm.weight"), &[h])?,
+            router,
+            exp_probs_b,
+            gate_up_exps,
+            gate_up_scale,
+            down_exps,
+            down_scale,
+            slot_of: None,
+            n_slots: cfg.n_expert,
+            loop_core,
+        });
+    }
+
+    let schedule = cfg.schedule();
+    Ok(Inkling2Model {
+        checkpoint_id: None,
+        cfg,
+        mapped: st.into_mapped(),
+        tok_embd,
+        tok_norm,
+        output,
+        draft_output: None,
+        output_norm,
+        output_res_query,
+        layers,
+        schedule,
+        prefill_rows: if ctx.matrix_units() || ctx.matrix8_f16() {
+            PREFILL_ROWS_MU
+        } else {
+            PREFILL_ROWS
+        },
+        memory_limit: None,
+        fitted_context: None,
+        acquire_reserve: None,
+        dspark: None,
+        dflash2: None,
+        drafts: 0,
+        vision: None,
+        expert_cache: None,
+        #[cfg(target_os = "linux")]
+        ane: None,
+    })
+}
+
+/// Loads `thinkingmachines/Inkling-2-Mini` directly from its HF directory.
+fn load_model_tm(
+    ctx: &MetalContext,
+    cfg: Config,
+    ckpt: Checkpoint,
+) -> Result<Inkling2Model> {
     // Collect all BF16 dense matrices to zero-copy mmap.
     let mut map_names = vec![
         "model.llm.embed.weight".to_string(),
@@ -1231,3 +2375,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/inkling2_omlx.rs"]
+mod omlx_tests;

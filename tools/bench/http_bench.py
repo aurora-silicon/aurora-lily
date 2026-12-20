@@ -101,7 +101,7 @@ class Corpus:
         else:
             files = (sorted(glob.glob(os.path.join(REPO, "docs", "*.md"))) + [os.path.join(REPO, "README.md")]
                      + sorted(glob.glob(os.path.join(REPO, "src", "**", "*.rs"), recursive=True))
-                     + sorted(glob.glob(os.path.join(REPO, "src", "kernels", "metal", "*.metal"))))
+                     + sorted(glob.glob(os.path.join(REPO, "src", "kernels", "vulkan", "*.comp"))))
         parts, size = [], 0
         for f in files:
             if max_bytes and size >= max_bytes:

@@ -15,17 +15,10 @@
 //!   in-place and `dma-buf` + `sync_file` zero-copy Borealis handoff, and
 //!   compare against Borealis GPU GEMM on the same shape.
 
-#[cfg(not(target_os = "linux"))]
-fn main() -> anyhow::Result<()> {
-    anyhow::bail!("lily-ane-probe is Linux-only (requires accel/ane and Vulkan)");
-}
-
-#[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     linux::run()
 }
 
-#[cfg(target_os = "linux")]
 mod linux {
     use std::path::PathBuf;
     use std::time::Instant;

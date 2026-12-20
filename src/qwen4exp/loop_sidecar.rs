@@ -317,6 +317,15 @@ impl QsaLayerSnap {
                     Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::F16)?),
                 )
             }
+            KvFormat::Nvfp4 => {
+                let groups = hd / crate::kernels::attention::KV_NVFP4_GROUP;
+                (
+                    Tensor::zeros(ctx, &[kvh, m_cap, hd / 2], DType::I8)?,
+                    Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::I8)?),
+                    Tensor::zeros(ctx, &[kvh, m_cap, hd / 2], DType::I8)?,
+                    Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::I8)?),
+                )
+            }
         };
         Ok(Self {
             k_vals,
@@ -583,6 +592,13 @@ fn qsa_layer_snap_bytes(
                 .saturating_mul(DType::F16.size() as u64);
             vals.saturating_add(scales).saturating_mul(2)
         }
+        KvFormat::Nvfp4 => {
+            let groups =
+                (cfg.head_dim / crate::kernels::attention::KV_NVFP4_GROUP) as u64;
+            let vals = kvh.saturating_mul(m).saturating_mul(hd / 2);
+            let scales = kvh.saturating_mul(m).saturating_mul(groups);
+            vals.saturating_add(scales).saturating_mul(2)
+        }
     };
     let idx_keys =
         m.saturating_mul(INDEXER_D as u64).saturating_mul(DType::BF16.size() as u64);
@@ -734,7 +750,8 @@ pub(super) fn loop_pipe_budget_bytes(
         .saturating_mul(3)
         .saturating_mul(bf16_b)
         .saturating_add(m.saturating_mul(2).saturating_mul(f32_b));
-    let qsa = core_attn.saturating_mul(qsa_layer_snap_bytes(cfg, kv_format, prefill_chunk));
+    let qsa =
+        core_attn.saturating_mul(qsa_layer_snap_bytes(cfg, kv_format, prefill_chunk));
     work.saturating_add(qsa)
 }
 

@@ -317,12 +317,12 @@ pub fn ctrl_down_prefill_bf16_m8(
     let need_rh = rows
         .checked_mul(h)
         .ok_or_else(|| anyhow::anyhow!("ctrl_down_prefill_bf16_m8 rows*h overflow"))?;
-    let need_rr = rows
-        .checked_mul(rank)
-        .ok_or_else(|| anyhow::anyhow!("ctrl_down_prefill_bf16_m8 rows*rank overflow"))?;
-    let need_w = rank
-        .checked_mul(w_down.row_bytes)
-        .ok_or_else(|| anyhow::anyhow!("ctrl_down_prefill_bf16_m8 weight bytes overflow"))?;
+    let need_rr = rows.checked_mul(rank).ok_or_else(|| {
+        anyhow::anyhow!("ctrl_down_prefill_bf16_m8 rows*rank overflow")
+    })?;
+    let need_w = rank.checked_mul(w_down.row_bytes).ok_or_else(|| {
+        anyhow::anyhow!("ctrl_down_prefill_bf16_m8 weight bytes overflow")
+    })?;
     ensure!(cur.numel() >= need_rh && msg.numel() >= need_rh);
     ensure!(mid.numel() >= need_rr);
     ensure!(w_down.t.byte_len() >= need_w);
@@ -335,8 +335,13 @@ pub fn ctrl_down_prefill_bf16_m8(
     );
     crate::kernels::ensure_disjoint(mid, cur, "ctrl_down_prefill_bf16_m8 cur")?;
     crate::kernels::ensure_disjoint(mid, msg, "ctrl_down_prefill_bf16_m8 msg")?;
-    crate::kernels::ensure_disjoint(mid, &w_down.t, "ctrl_down_prefill_bf16_m8 w_down")?;
-    let p = ctx.pipeline("inkling2_ctrl_down_prefill_bf16_m8", SOURCE, MslVersion::V3_1)?;
+    crate::kernels::ensure_disjoint(
+        mid,
+        &w_down.t,
+        "ctrl_down_prefill_bf16_m8 w_down",
+    )?;
+    let p =
+        ctx.pipeline("inkling2_ctrl_down_prefill_bf16_m8", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[cur.binding(), msg.binding(), w_down.t.binding(), mid.binding()],
@@ -963,12 +968,12 @@ pub fn ctrl_blend_prefill_bf16_m8(
     let need_rh = rows
         .checked_mul(h)
         .ok_or_else(|| anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 rows*h overflow"))?;
-    let need_rr = rows
-        .checked_mul(rank)
-        .ok_or_else(|| anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 rows*rank overflow"))?;
-    let need_w = h
-        .checked_mul(w_gain.row_bytes)
-        .ok_or_else(|| anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 weight bytes overflow"))?;
+    let need_rr = rows.checked_mul(rank).ok_or_else(|| {
+        anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 rows*rank overflow")
+    })?;
+    let need_w = h.checked_mul(w_gain.row_bytes).ok_or_else(|| {
+        anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 weight bytes overflow")
+    })?;
     ensure!(cur.numel() >= need_rh && msg.numel() >= need_rh && out.numel() >= need_rh);
     ensure!(mid.numel() >= need_rr);
     ensure!(w_gain.t.byte_len() >= need_w && w_forget.t.byte_len() >= need_w);
@@ -980,9 +985,18 @@ pub fn ctrl_blend_prefill_bf16_m8(
         "ctrl_blend_prefill_bf16_m8 dimensions exceed u32"
     );
     crate::kernels::ensure_disjoint(out, mid, "ctrl_blend_prefill_bf16_m8 mid")?;
-    crate::kernels::ensure_disjoint(out, &w_gain.t, "ctrl_blend_prefill_bf16_m8 w_gain")?;
-    crate::kernels::ensure_disjoint(out, &w_forget.t, "ctrl_blend_prefill_bf16_m8 w_forget")?;
-    let p = ctx.pipeline("inkling2_ctrl_blend_prefill_bf16_m8", SOURCE, MslVersion::V3_1)?;
+    crate::kernels::ensure_disjoint(
+        out,
+        &w_gain.t,
+        "ctrl_blend_prefill_bf16_m8 w_gain",
+    )?;
+    crate::kernels::ensure_disjoint(
+        out,
+        &w_forget.t,
+        "ctrl_blend_prefill_bf16_m8 w_forget",
+    )?;
+    let p =
+        ctx.pipeline("inkling2_ctrl_blend_prefill_bf16_m8", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -2421,7 +2435,11 @@ pub fn moe_grouped_mu_slotted(
         );
     }
     let total_pairs = rows * k_exp;
-    let r128 = force_r128.unwrap_or(total_pairs >= 48 * n_expert);
+    let r128 = crate::kernels::moe_dispatch::select_r128_tile(
+        total_pairs,
+        n_expert,
+        force_r128,
+    );
     let tile_rows = if r128 { 128 } else { 64 };
     let max_tiles = GroupTiles { pairs, tiles, tile_count }.dispatch(
         ctx,
@@ -2436,11 +2454,7 @@ pub fn moe_grouped_mu_slotted(
     crate::kernels::glm53::to_bf16(ctx, pass, x, xb, rows * h)?;
     pass.memory_barrier()?;
 
-    let x_shift = if k_exp.is_power_of_two() {
-        k_exp.trailing_zeros() as usize
-    } else {
-        0x8000_0000 | k_exp
-    };
+    let x_shift = crate::kernels::moe_dispatch::pair_row_shift(k_exp)?;
     let p_gu =
         ctx.pipeline(moe_gemm_gu_name(gate_up.ty, r128)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -2705,18 +2719,30 @@ pub fn moe_grouped_sgemm_slotted(
         && !(slot_of.is_some() && gate_up_scale.is_some())
         && x.dtype() == DType::F32
         && situ_out.binding().1.is_multiple_of(4)
-        && gate_up_scale.is_none_or(|s| s.dtype() == DType::F32 && s.numel() >= n_expert)
-        && crate::kernels::ensure_disjoint(situ_out, x, "moe_grouped_sgemm_gu_situ").is_ok()
-        && crate::kernels::ensure_disjoint(situ_out, &gate_up.t, "moe_grouped_sgemm_gu_situ")
+        && gate_up_scale
+            .is_none_or(|s| s.dtype() == DType::F32 && s.numel() >= n_expert)
+        && crate::kernels::ensure_disjoint(situ_out, x, "moe_grouped_sgemm_gu_situ")
             .is_ok()
-        && crate::kernels::ensure_disjoint(situ_out, pairs, "moe_grouped_sgemm_gu_situ").is_ok()
-        && crate::kernels::ensure_disjoint(situ_out, tiles, "moe_grouped_sgemm_gu_situ").is_ok()
-        && crate::kernels::ensure_disjoint(situ_out, tile_count, "moe_grouped_sgemm_gu_situ")
+        && crate::kernels::ensure_disjoint(
+            situ_out,
+            &gate_up.t,
+            "moe_grouped_sgemm_gu_situ",
+        )
+        .is_ok()
+        && crate::kernels::ensure_disjoint(situ_out, pairs, "moe_grouped_sgemm_gu_situ")
             .is_ok()
+        && crate::kernels::ensure_disjoint(situ_out, tiles, "moe_grouped_sgemm_gu_situ")
+            .is_ok()
+        && crate::kernels::ensure_disjoint(
+            situ_out,
+            tile_count,
+            "moe_grouped_sgemm_gu_situ",
+        )
+        .is_ok()
         && gate_up_scale.is_none_or(|s| {
-            crate::kernels::ensure_disjoint(situ_out, s, "moe_grouped_sgemm_gu_situ").is_ok()
-        })
-    {
+            crate::kernels::ensure_disjoint(situ_out, s, "moe_grouped_sgemm_gu_situ")
+                .is_ok()
+        }) {
         sgemm_moe_gu_situ_m8_name(gate_up.ty)
     } else {
         None
@@ -3078,9 +3104,11 @@ pub(crate) const GLIMMER_Q_PACK_U32_PER_ROW: usize = 2 * 512 * 4;
 
 fn glimmer_gqa16_max_r() -> usize {
     static MAX_R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX_R.get_or_init(|| match std::env::var("LILY_GLIMMER_GQA16_MAX_R").ok().as_deref() {
-        Some("2") => 2,
-        _ => 4,
+    *MAX_R.get_or_init(|| {
+        match std::env::var("LILY_GLIMMER_GQA16_MAX_R").ok().as_deref() {
+            Some("2") => 2,
+            _ => 4,
+        }
     })
 }
 
@@ -3208,10 +3236,7 @@ pub(crate) fn glimmer_attention_tree(
                 &u32_bytes(chunks),
                 &u32_bytes(chunk_keys),
             ],
-            Grid::Threadgroups {
-                groups: (chunks, 8, rows),
-                threadgroup: (128, 1, 1),
-            },
+            Grid::Threadgroups { groups: (chunks, 8, rows), threadgroup: (128, 1, 1) },
         )?;
         if chunks == 1 {
             return Ok(());
@@ -3271,8 +3296,7 @@ pub(crate) fn glimmer_attention(
                 Grid::Threadgroups { groups: (rows, 2, 1), threadgroup: (128, 1, 1) },
             )?;
             pass.level_barrier(&[partial])?;
-            let p_attn =
-                ctx.pipeline("glimmer_attn_mu_r4", "", MslVersion::V3_1)?;
+            let p_attn = ctx.pipeline("glimmer_attn_mu_r4", "", MslVersion::V3_1)?;
             return pass.dispatch_at(
                 &p_attn,
                 &[
@@ -5071,14 +5095,12 @@ pub fn moe_sum(
     k: usize,
     h: usize,
 ) -> Result<()> {
-    let (name, groups_x, tg_x) = if h.is_multiple_of(4)
-        && rows >= 8
-        && ctx.max_workgroup_invocations() >= 256
-    {
-        ("inkling2_moe_sum_vec4", (h / 4).div_ceil(256), 256)
-    } else {
-        ("inkling2_moe_sum", h.div_ceil(64), 64)
-    };
+    let (name, groups_x, tg_x) =
+        if h.is_multiple_of(4) && rows >= 8 && ctx.max_workgroup_invocations() >= 256 {
+            ("inkling2_moe_sum_vec4", (h / 4).div_ceil(256), 256)
+        } else {
+            ("inkling2_moe_sum", h.div_ceil(64), 64)
+        };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -5090,10 +5112,7 @@ pub fn moe_sum(
             out.binding(),
         ],
         &[&u32_bytes(h), &u32_bytes(k), &u32_bytes(usize::from(down_scale.is_some()))],
-        Grid::Threadgroups {
-            groups: (groups_x, rows, 1),
-            threadgroup: (tg_x, 1, 1),
-        },
+        Grid::Threadgroups { groups: (groups_x, rows, 1), threadgroup: (tg_x, 1, 1) },
     )
 }
 
@@ -5213,6 +5232,9 @@ pub fn embed(
     out: &Tensor,
     rows: usize,
 ) -> Result<()> {
+    if let Some(ref qw) = w.mlx {
+        return crate::kernels::mlx_f32::embed(ctx, pass, qw, ids, out, rows, 1.0, 1);
+    }
     ensure!(w.cols.is_multiple_of(32), "embed cols {} not a multiple of 32", w.cols);
     let p = ctx.pipeline(embed_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -5331,7 +5353,19 @@ pub fn moe_gate_up_situ(
     linear_beta: f32,
 ) -> Result<()> {
     moe_gate_up_situ_ex(
-        ctx, pass, x, w, exp_ids, exp_scale, false, y, rows_k, ff, k_exp, beta, linear_beta,
+        ctx,
+        pass,
+        x,
+        w,
+        exp_ids,
+        exp_scale,
+        false,
+        y,
+        rows_k,
+        ff,
+        k_exp,
+        beta,
+        linear_beta,
     )
 }
 
@@ -5380,10 +5414,7 @@ pub fn moe_gate_up_situ_ex(
             &f32_bytes(beta),
             &f32_bytes(linear_beta),
         ],
-        Grid::Threadgroups {
-            groups: (gx, rows_k, 1),
-            threadgroup: (tg, 1, 1),
-        },
+        Grid::Threadgroups { groups: (gx, rows_k, 1), threadgroup: (tg, 1, 1) },
     )
 }
 

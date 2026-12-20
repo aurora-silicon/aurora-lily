@@ -34,14 +34,6 @@ impl SessionSampler {
     }
 }
 
-/// Host copy of the active speculative draft tree staged in `Scratch.tree`.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-pub(super) struct DraftTree {
-    pub(super) tokens: Vec<u32>,
-    pub(super) parents: Vec<u32>,
-}
-
 /// GPU scratch for 16-node SpecInfer tree speculation (~256 KB).
 #[cfg(target_os = "linux")]
 pub(super) struct TreeScratch {
@@ -52,7 +44,7 @@ pub(super) struct TreeScratch {
     pub(super) meta: Tensor,
     pub(super) path_nodes: Tensor,
     pub(super) q_pack: Tensor,
-    pub(super) host: Option<DraftTree>,
+    pub(super) host: Option<crate::spec::tree::VerifyTree>,
 }
 
 #[cfg(target_os = "linux")]
@@ -199,7 +191,12 @@ impl Scratch {
         rows: &[u32],
     ) -> Result<()> {
         let n = rows.len();
-        ensure!(embs.len() == n * H, "soft embeddings len {} != {} * {H}", embs.len(), n);
+        ensure!(
+            embs.len() == n * H,
+            "soft embeddings len {} != {} * {H}",
+            embs.len(),
+            n
+        );
         if n == 0 {
             return Ok(());
         }
@@ -668,23 +665,14 @@ impl Glimmer {
                 )?;
             }
         }
-        mode.sets_chunked(
-            ctx,
-            p,
-            &[(&self.output, &sc.verify_logits)],
-            &sc.h,
-            m,
-        )?;
+        mode.sets_chunked(ctx, p, &[(&self.output, &sc.verify_logits)], &sc.h, m)?;
         p.memory_barrier()?;
         let pipeline = ctx.pipeline("glimmer_logits", "", MslVersion::V3_1)?;
         p.dispatch_at(
             &pipeline,
             &[sc.verify_logits.binding()],
             &[],
-            Grid::Threads {
-                grid: (m * VOCAB, 1, 1),
-                threadgroup: (256, 1, 1),
-            },
+            Grid::Threads { grid: (m * VOCAB, 1, 1), threadgroup: (256, 1, 1) },
         )?;
         p.memory_barrier()
     }
@@ -704,7 +692,8 @@ impl Glimmer {
     ) -> Result<()> {
         let keep_len = path_nodes.len();
         ensure!((1..=VERIFY).contains(&keep_len), "invalid tree keep_len={keep_len}");
-        let needs_compact = path_nodes.iter().enumerate().any(|(j, &n)| n as usize != j);
+        let needs_compact =
+            path_nodes.iter().enumerate().any(|(j, &n)| n as usize != j);
         if needs_compact {
             sc.tree
                 .path_nodes
@@ -716,11 +705,7 @@ impl Glimmer {
                 p.dispatch_at(
                     &kv_pipe,
                     &[k.binding(), v.binding(), sc.tree.path_nodes.binding()],
-                    &[
-                        &u32_bytes(pos0),
-                        &u32_bytes(k.shape()[0]),
-                        &u32_bytes(keep_len),
-                    ],
+                    &[&u32_bytes(pos0), &u32_bytes(k.shape()[0]), &u32_bytes(keep_len)],
                     Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (128, 1, 1) },
                 )?;
             }

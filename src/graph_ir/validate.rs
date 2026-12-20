@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use crate::gguf::{GgmlType, Gguf};
 use crate::graph_ir::inspect::{collapse_layer_name, format_layer_ranges};
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, SCHEMA_VERSION, expand_layer_template, strip_weight_suffix,
@@ -19,6 +20,8 @@ pub enum WeightStorage {
     Affine { bits: usize, group_size: usize },
     /// OCP MXFP8 (`F8_E4M3`/`U8`/`U32` codes + `U8` E8M0 scales, `group_size = 32`).
     Mxfp8,
+    /// Raw GGUF block-quantized or float tensor identified by its GGUF type id.
+    Gguf { type_id: u32 },
 }
 
 impl WeightStorage {
@@ -28,20 +31,34 @@ impl WeightStorage {
             Self::Bf16 => None,
             Self::Mxfp8 => Some(8),
             Self::Affine { bits, .. } => Some(bits),
+            Self::Gguf { type_id } => GgmlType::from_id(type_id).map(|ty| {
+                let bv = ty.block_values();
+                if bv == 0 { 0 } else { (ty.block_bytes() * 8) / bv }
+            }),
+        }
+    }
+
+    /// Returns the underlying [`GgmlType`] when backed by a GGUF tensor.
+    pub fn ggml_type(self) -> Option<GgmlType> {
+        match self {
+            Self::Gguf { type_id } => GgmlType::from_id(type_id),
+            _ => None,
         }
     }
 }
 
-/// Output of a successful [`validate_spec`] pass.
+/// Output of a successful [`validate_spec`] or [`validate_spec_gguf`] pass.
 #[derive(Clone, Debug)]
 pub struct ValidatedGraph {
     pub spec: ModelGraphSpec,
-    /// Total distinct safetensors entries consumed by the spec.
+    /// Total distinct checkpoint entries consumed by the spec.
     pub consumed_tensors: usize,
-    /// Total distinct safetensors entries ignored via `skip_prefixes`.
+    /// Total distinct checkpoint entries ignored via `skip_prefixes`.
     pub skipped_tensors: usize,
-    /// Number of attention KV cache layers inferred from `GqaAttention` ops.
+    /// Number of unique attention KV cache layers inferred from `GqaAttention` ops.
     pub num_kv_layers: usize,
+    /// Number of recurrent Gated DeltaNet layers inferred from `GdnBlock` ops.
+    pub num_gdn_layers: usize,
     /// Resolved storage layout for every expanded weight base in the checkpoint.
     pub weight_storage: BTreeMap<String, WeightStorage>,
 }
@@ -269,6 +286,7 @@ pub fn validate_spec(
 
     // Expand every layer and validate every referenced tensor.
     let mut num_kv_layers = 0usize;
+    let mut num_gdn_layers = 0usize;
     for (layer, tpl_name) in spec.layer_schedule.iter().enumerate() {
         let Some(ops) = spec.layer_templates.get(tpl_name) else {
             errors.push(ValidationError::UnknownTemplate {
@@ -358,8 +376,80 @@ pub fn validate_spec(
                 GraphOp::Rope { .. }
                 | GraphOp::SiluMul { .. }
                 | GraphOp::GeluMul { .. }
+                | GraphOp::SigmoidMul { .. }
+                | GraphOp::SquaredRelu { .. }
                 | GraphOp::Add { .. }
                 | GraphOp::Scale { .. } => {}
+                GraphOp::GdnBlock {
+                    qkv_weight,
+                    gate_weight,
+                    alpha_weight,
+                    beta_weight,
+                    out_weight,
+                    conv_weight,
+                    ssm_a,
+                    dt_bias,
+                    norm_weight,
+                    k_heads,
+                    v_heads,
+                    head_dim,
+                    conv_kernel,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    if *k_heads == 0
+                        || *v_heads == 0
+                        || *head_dim == 0
+                        || *conv_kernel < 2
+                        || !v_heads.is_multiple_of(*k_heads)
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: format!(
+                                "invalid GDN geometry k_heads={k_heads}, v_heads={v_heads}, head_dim={head_dim}, conv_kernel={conv_kernel}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let qkv_dim = (2 * k_heads + v_heads) * head_dim;
+                    let v_dim = v_heads * head_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("qkv", qkv_weight, qkv_dim, h),
+                        ("gate", gate_weight, v_dim, h),
+                        ("alpha", alpha_weight, *v_heads, h),
+                        ("beta", beta_weight, *v_heads, h),
+                        ("out", out_weight, h, v_dim),
+                    ] {
+                        let full = expand_layer_template(tpl, layer);
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &full,
+                            out_f,
+                            in_f,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("conv", conv_weight, qkv_dim * conv_kernel),
+                        ("ssm_a", ssm_a, *v_heads),
+                        ("dt_bias", dt_bias, *v_heads),
+                        ("norm", norm_weight, *head_dim),
+                    ] {
+                        let full = expand_layer_template(tpl, layer);
+                        check_1d_or_flat_float(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &full,
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
                 GraphOp::QkNorm { q_weight, k_weight, head_dim, .. } => {
                     let qw = expand_layer_template(q_weight, layer);
                     let kw = expand_layer_template(k_weight, layer);
@@ -381,9 +471,24 @@ pub fn validate_spec(
                     );
                 }
                 GraphOp::GqaAttention {
-                    num_q_heads, num_kv_heads, head_dim, ..
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_source_layer,
+                    ..
                 } => {
-                    num_kv_layers += 1;
+                    if let Some(src) = kv_source_layer {
+                        if *src >= layer {
+                            errors.push(ValidationError::InvalidOp {
+                                context: ctx.clone(),
+                                message: format!(
+                                    "kv_source_layer {src} must precede layer {layer}"
+                                ),
+                            });
+                        }
+                    } else {
+                        num_kv_layers += 1;
+                    }
                     if *num_kv_heads == 0
                         || *head_dim == 0
                         || !num_q_heads.is_multiple_of(*num_kv_heads)
@@ -559,6 +664,7 @@ pub fn validate_spec(
             consumed_tensors: consumed.len(),
             skipped_tensors,
             num_kv_layers,
+            num_gdn_layers,
             weight_storage,
         })
     } else {
@@ -566,11 +672,542 @@ pub fn validate_spec(
     }
 }
 
+/// Strictly validates `spec` against a GGUF checkpoint: schema version, dims,
+/// schedule, SSA liveness, ggml-order tensor shapes, float/quant types, and
+/// 100% tensor coverage.
+pub fn validate_spec_gguf(
+    spec: &ModelGraphSpec,
+    gguf: &Gguf,
+) -> Result<ValidatedGraph, ValidationReport> {
+    let mut errors = Vec::new();
+    let mut consumed = BTreeSet::new();
+    let mut weight_storage = BTreeMap::new();
+
+    if spec.schema_version != SCHEMA_VERSION {
+        errors.push(ValidationError::SchemaVersion {
+            found: spec.schema_version,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    validate_dims(spec, &mut errors);
+    if spec.dims.num_layers == 0 || spec.layer_schedule.is_empty() {
+        errors.push(ValidationError::EmptySchedule);
+    }
+    if spec.layer_schedule.len() != spec.dims.num_layers {
+        errors.push(ValidationError::ScheduleLength {
+            found: spec.layer_schedule.len(),
+            expected: spec.dims.num_layers,
+        });
+    }
+
+    let h = spec.dims.hidden_size;
+    let vocab = spec.dims.vocab_size;
+    check_gguf_matrix(
+        gguf,
+        "embeddings.embed_tokens",
+        &spec.embeddings.embed_tokens,
+        vocab,
+        h,
+        &mut consumed,
+        &mut weight_storage,
+        &mut errors,
+    );
+    check_gguf_float(
+        gguf,
+        "embeddings.final_norm",
+        &spec.embeddings.final_norm,
+        h,
+        &mut consumed,
+        &mut errors,
+    );
+    if let Some(ref lm_head) = spec.embeddings.lm_head {
+        check_gguf_matrix(
+            gguf,
+            "embeddings.lm_head",
+            lm_head,
+            vocab,
+            h,
+            &mut consumed,
+            &mut weight_storage,
+            &mut errors,
+        );
+    } else if !spec.dims.tie_word_embeddings {
+        errors.push(ValidationError::InvalidDims {
+            message:
+                "embeddings.lm_head is null while dims.tie_word_embeddings is false"
+                    .into(),
+        });
+    }
+
+    for (tpl_name, ops) in &spec.layer_templates {
+        check_template_ssa(tpl_name, ops, h, &mut errors);
+    }
+
+    let mut num_kv_layers = 0usize;
+    let mut num_gdn_layers = 0usize;
+    for (layer, tpl_name) in spec.layer_schedule.iter().enumerate() {
+        let Some(ops) = spec.layer_templates.get(tpl_name) else {
+            errors.push(ValidationError::UnknownTemplate {
+                layer,
+                template: tpl_name.clone(),
+            });
+            continue;
+        };
+        for (op_idx, op) in ops.iter().enumerate() {
+            let ctx = format!("layer {layer} ({tpl_name}) op[{op_idx}]");
+            match op {
+                GraphOp::RmsNorm { weight, .. } => {
+                    let full = expand_layer_template(weight, layer);
+                    let expected = infer_op_input_width(ops, op_idx, h).unwrap_or(h);
+                    check_gguf_float(
+                        gguf,
+                        &ctx,
+                        &full,
+                        expected,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                }
+                GraphOp::Linear { weight, bias, out_features, in_features, .. } => {
+                    let full = expand_layer_template(weight, layer);
+                    check_gguf_matrix(
+                        gguf,
+                        &ctx,
+                        &full,
+                        *out_features,
+                        *in_features,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    if let Some(b) = bias {
+                        let full_b = expand_layer_template(b, layer);
+                        check_gguf_float(
+                            gguf,
+                            &ctx,
+                            &full_b,
+                            *out_features,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::FusedLinear { outputs, weights, in_features, .. } => {
+                    for ((_, out_f), w) in outputs.iter().zip(weights.iter()) {
+                        let full = expand_layer_template(w, layer);
+                        check_gguf_matrix(
+                            gguf,
+                            &ctx,
+                            &full,
+                            *out_f,
+                            *in_features,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::Rope { .. }
+                | GraphOp::SiluMul { .. }
+                | GraphOp::GeluMul { .. }
+                | GraphOp::SigmoidMul { .. }
+                | GraphOp::SquaredRelu { .. }
+                | GraphOp::Add { .. }
+                | GraphOp::Scale { .. } => {}
+                GraphOp::QkNorm { q_weight, k_weight, head_dim, .. } => {
+                    check_gguf_float(
+                        gguf,
+                        &ctx,
+                        &expand_layer_template(q_weight, layer),
+                        *head_dim,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    check_gguf_float(
+                        gguf,
+                        &ctx,
+                        &expand_layer_template(k_weight, layer),
+                        *head_dim,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                }
+                GraphOp::GqaAttention {
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    kv_source_layer,
+                    ..
+                } => {
+                    if let Some(src) = kv_source_layer {
+                        if *src >= layer {
+                            errors.push(ValidationError::InvalidOp {
+                                context: ctx.clone(),
+                                message: format!(
+                                    "kv_source_layer {src} must precede layer {layer}"
+                                ),
+                            });
+                        }
+                    } else {
+                        num_kv_layers += 1;
+                    }
+                    if *num_kv_heads == 0
+                        || *head_dim == 0
+                        || !num_q_heads.is_multiple_of(*num_kv_heads)
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid GQA head geometry q={num_q_heads}, kv={num_kv_heads}, head_dim={head_dim}"
+                            ),
+                        });
+                    }
+                }
+                GraphOp::GdnBlock {
+                    qkv_weight,
+                    gate_weight,
+                    alpha_weight,
+                    beta_weight,
+                    out_weight,
+                    conv_weight,
+                    ssm_a,
+                    dt_bias,
+                    norm_weight,
+                    k_heads,
+                    v_heads,
+                    head_dim,
+                    conv_kernel,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    if *k_heads == 0
+                        || *v_heads == 0
+                        || *head_dim == 0
+                        || *conv_kernel < 2
+                        || !v_heads.is_multiple_of(*k_heads)
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid GDN geometry k_heads={k_heads}, v_heads={v_heads}, head_dim={head_dim}, conv_kernel={conv_kernel}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let qkv_dim = (2 * k_heads + v_heads) * head_dim;
+                    let v_dim = v_heads * head_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("qkv", qkv_weight, qkv_dim, h),
+                        ("gate", gate_weight, v_dim, h),
+                        ("alpha", alpha_weight, *v_heads, h),
+                        ("beta", beta_weight, *v_heads, h),
+                        ("out", out_weight, h, v_dim),
+                    ] {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("conv", conv_weight, qkv_dim * conv_kernel),
+                        ("ssm_a", ssm_a, *v_heads),
+                        ("dt_bias", dt_bias, *v_heads),
+                        ("norm", norm_weight, *head_dim),
+                    ] {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::MoeBlock {
+                    router_weight,
+                    gate_weight,
+                    up_weight,
+                    down_weight,
+                    num_experts,
+                    top_k,
+                    intermediate_size,
+                    shared_gate_weight,
+                    shared_up_weight,
+                    shared_down_weight,
+                    shared_expert_gate,
+                    ..
+                } => {
+                    if *num_experts == 0 || *top_k == 0 || *top_k > *num_experts {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: format!(
+                                "invalid MoE config num_experts={num_experts}, top_k={top_k}"
+                            ),
+                        });
+                    }
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.router"),
+                        &expand_layer_template(router_weight, layer),
+                        *num_experts,
+                        h,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.expert_gate"),
+                        &expand_layer_template(gate_weight, layer),
+                        num_experts * intermediate_size,
+                        h,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.expert_up"),
+                        &expand_layer_template(up_weight, layer),
+                        num_experts * intermediate_size,
+                        h,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.expert_down"),
+                        &expand_layer_template(down_weight, layer),
+                        num_experts * h,
+                        *intermediate_size,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    if let (Some(sg), Some(su), Some(sd)) =
+                        (shared_gate_weight, shared_up_weight, shared_down_weight)
+                    {
+                        let sg_name = resolve_gguf_tensor_name(
+                            gguf,
+                            &expand_layer_template(sg, layer),
+                        );
+                        let s_inter = gguf
+                            .tensor(&sg_name)
+                            .map_or(*intermediate_size, |t| t.rows());
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.shared_gate"),
+                            &expand_layer_template(sg, layer),
+                            s_inter,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.shared_up"),
+                            &expand_layer_template(su, layer),
+                            s_inter,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.shared_down"),
+                            &expand_layer_template(sd, layer),
+                            h,
+                            s_inter,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(seg) = shared_expert_gate {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.shared_expert_gate"),
+                            &expand_layer_template(seg, layer),
+                            1,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut skipped_tensors = 0usize;
+    let mut unconsumed_names = Vec::new();
+    for info in &gguf.tensors {
+        if consumed.contains(&info.name) {
+            continue;
+        }
+        if spec.skip_prefixes.iter().any(|p| info.name.starts_with(p)) {
+            skipped_tensors += 1;
+            continue;
+        }
+        unconsumed_names.push(info.name.clone());
+    }
+    if !unconsumed_names.is_empty() {
+        unconsumed_names.sort_unstable();
+        let total = unconsumed_names.len();
+        let patterns = group_unconsumed_patterns(&unconsumed_names);
+        errors.push(ValidationError::UnconsumedTensors { total, patterns });
+    }
+
+    if errors.is_empty() {
+        Ok(ValidatedGraph {
+            spec: spec.clone(),
+            consumed_tensors: consumed.len(),
+            skipped_tensors,
+            num_kv_layers,
+            num_gdn_layers,
+            weight_storage,
+        })
+    } else {
+        Err(ValidationReport { errors })
+    }
+}
+
+fn resolve_gguf_tensor_name(gguf: &Gguf, name: &str) -> String {
+    if gguf.tensor(name).is_some() {
+        name.to_string()
+    } else {
+        let with_w = format!("{name}.weight");
+        if gguf.tensor(&with_w).is_some() { with_w } else { name.to_string() }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_gguf_matrix(
+    gguf: &Gguf,
+    ctx: &str,
+    name: &str,
+    out_features: usize,
+    in_features: usize,
+    consumed: &mut BTreeSet<String>,
+    weight_storage: &mut BTreeMap<String, WeightStorage>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let resolved = resolve_gguf_tensor_name(gguf, name);
+    let Some(info) = gguf.tensor(&resolved) else {
+        errors.push(ValidationError::MissingTensor {
+            context: ctx.into(),
+            name: resolved,
+        });
+        return;
+    };
+    consumed.insert(resolved.clone());
+    if info.row_len() != in_features || info.rows() != out_features {
+        errors.push(ValidationError::ShapeMismatch {
+            context: ctx.into(),
+            name: resolved,
+            found: info.dims.iter().map(|&d| d as usize).collect(),
+            expected: format!("ggml [{in_features}, {out_features}]"),
+        });
+        return;
+    }
+    let base = strip_weight_suffix(&resolved);
+    weight_storage
+        .insert(base.to_string(), WeightStorage::Gguf { type_id: info.ty as u32 });
+}
+
+fn check_gguf_float(
+    gguf: &Gguf,
+    ctx: &str,
+    name: &str,
+    expected_len: usize,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let resolved = resolve_gguf_tensor_name(gguf, name);
+    let Some(info) = gguf.tensor(&resolved) else {
+        errors.push(ValidationError::MissingTensor {
+            context: ctx.into(),
+            name: resolved,
+        });
+        return;
+    };
+    consumed.insert(resolved.clone());
+    if !matches!(info.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16) {
+        errors.push(ValidationError::DTypeMismatch {
+            context: ctx.into(),
+            name: resolved.clone(),
+            found: info.ty.name().into(),
+            expected: "F32 | F16 | BF16".into(),
+        });
+        return;
+    }
+    let total: usize = info.dims.iter().map(|&d| d as usize).product();
+    if total != expected_len {
+        errors.push(ValidationError::ShapeMismatch {
+            context: ctx.into(),
+            name: resolved,
+            found: info.dims.iter().map(|&d| d as usize).collect(),
+            expected: format!("{expected_len} elements"),
+        });
+    }
+}
+
+fn check_1d_or_flat_float(
+    ckpt: &Checkpoint,
+    ctx: &str,
+    name: &str,
+    expected_len: usize,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(meta) = ckpt.meta(name) else {
+        errors.push(ValidationError::MissingTensor {
+            context: ctx.into(),
+            name: name.into(),
+        });
+        return;
+    };
+    consumed.insert(name.into());
+    if !matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F32) {
+        errors.push(ValidationError::DTypeMismatch {
+            context: ctx.into(),
+            name: name.into(),
+            found: format!("{:?}", meta.dtype),
+            expected: "BF16 | F32".into(),
+        });
+        return;
+    }
+    let total: usize = meta.shape.iter().product();
+    if total != expected_len {
+        errors.push(ValidationError::ShapeMismatch {
+            context: ctx.into(),
+            name: name.into(),
+            found: meta.shape.clone(),
+            expected: format!("{expected_len} elements"),
+        });
+    }
+}
+
 fn validate_dims(spec: &ModelGraphSpec, errors: &mut Vec<ValidationError>) {
     let d = &spec.dims;
-    if d.vocab_size == 0 || d.hidden_size == 0 || d.head_dim == 0 {
+    if d.vocab_size == 0
+        || d.hidden_size == 0
+        || d.head_dim == 0
+        || d.max_position_embeddings == 0
+    {
         errors.push(ValidationError::InvalidDims {
-            message: "vocab_size, hidden_size, and head_dim must be > 0".into(),
+            message: "vocab_size, hidden_size, head_dim, and max_position_embeddings must be > 0".into(),
         });
     }
     if d.num_attention_heads == 0
@@ -690,13 +1327,20 @@ fn check_template_ssa(
                 num_q_heads,
                 num_kv_heads,
                 head_dim,
+                gate,
+                kv_source_layer,
                 ..
             } => {
                 let qw = num_q_heads * head_dim;
                 let kvw = num_kv_heads * head_dim;
                 require_act(&env, tpl_name, idx, op_name, q, Some(qw), errors);
-                require_act(&env, tpl_name, idx, op_name, k, Some(kvw), errors);
-                require_act(&env, tpl_name, idx, op_name, v, Some(kvw), errors);
+                if kv_source_layer.is_none() {
+                    require_act(&env, tpl_name, idx, op_name, k, Some(kvw), errors);
+                    require_act(&env, tpl_name, idx, op_name, v, Some(kvw), errors);
+                }
+                if let Some(g) = gate {
+                    require_act(&env, tpl_name, idx, op_name, g, Some(qw), errors);
+                }
                 env.insert(output.clone(), qw);
             }
             GraphOp::SiluMul { gate, up, output }
@@ -706,6 +1350,32 @@ fn check_template_ssa(
                 if let Some(w) = gw.or(uw) {
                     env.insert(output.clone(), w);
                 }
+            }
+            GraphOp::SigmoidMul { input, gate, output } => {
+                let iw = require_act(&env, tpl_name, idx, op_name, input, None, errors);
+                let gw = require_act(&env, tpl_name, idx, op_name, gate, iw, errors);
+                if let Some(w) = iw.or(gw) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::SquaredRelu { input, output, .. } => {
+                if let Some(w) =
+                    require_act(&env, tpl_name, idx, op_name, input, None, errors)
+                {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::GdnBlock { input, output, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    input,
+                    Some(hidden_size),
+                    errors,
+                );
+                env.insert(output.clone(), hidden_size);
             }
             GraphOp::Add { a, b, output } => {
                 let aw = require_act(&env, tpl_name, idx, op_name, a, None, errors);
@@ -820,6 +1490,15 @@ fn infer_op_input_width(
                 if let Some(&w) = env.get(gate) {
                     env.insert(output.clone(), w);
                 }
+            }
+            GraphOp::SigmoidMul { input, output, .. }
+            | GraphOp::SquaredRelu { input, output, .. } => {
+                if let Some(&w) = env.get(input) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::GdnBlock { output, .. } => {
+                env.insert(output.clone(), hidden_size);
             }
             GraphOp::Add { a, output, .. } => {
                 if let Some(&w) = env.get(a) {
@@ -1196,6 +1875,9 @@ fn op_tag(op: &GraphOp) -> &'static str {
         GraphOp::GqaAttention { .. } => "gqa_attention",
         GraphOp::SiluMul { .. } => "silu_mul",
         GraphOp::GeluMul { .. } => "gelu_mul",
+        GraphOp::SigmoidMul { .. } => "sigmoid_mul",
+        GraphOp::SquaredRelu { .. } => "squared_relu",
+        GraphOp::GdnBlock { .. } => "gdn_block",
         GraphOp::Add { .. } => "add",
         GraphOp::Scale { .. } => "scale",
         GraphOp::MoeBlock { .. } => "moe_block",

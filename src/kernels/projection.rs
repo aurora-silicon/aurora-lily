@@ -5,6 +5,11 @@
 use anyhow::{Result, ensure};
 
 use super::glm53::{self, GemvLayout, GemvMode, QWeight};
+#[cfg(target_os = "linux")]
+use super::linear::env_bool_not_false;
+use super::linear::{
+    GpuCaps, ProjectionPlan, compatible_weight_key, plan_projection_rows,
+};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
@@ -35,9 +40,7 @@ impl ProjectionRows {
         {
             return false;
         }
-        if std::env::var("LILY_PROJECTION_I8")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-        {
+        if !env_bool_not_false("LILY_PROJECTION_I8") {
             return false;
         }
         let w0 = sets[0].0;
@@ -122,7 +125,13 @@ impl ProjectionRows {
         bf16: Option<&Tensor>,
         mode: GemvMode,
     ) -> Result<()> {
-        if self.len <= self.gemv_limit {
+        let plan = plan_projection_rows(
+            self.len,
+            self.gemv_limit,
+            GpuCaps::from_ctx(ctx),
+            false,
+        );
+        if plan == ProjectionPlan::Gemv {
             return compatible_groups(sets, |group| {
                 for chunk in group.chunks(4) {
                     mode.sets_chunked(ctx, pass, chunk, x, self.len)?;
@@ -136,10 +145,7 @@ impl ProjectionRows {
         // `rows < 1024`, and BF16 `cmat_q8_0` for `rows >= 1024`; up to 4
         // compatible weights per dispatch) run 2-4x faster than `gemm_bx` or
         // `gemm`.
-        if cfg!(target_os = "linux")
-            && ctx.matrix_units()
-            && self.len <= glm53::GEMV_MAX_ROWS_VERIFY
-        {
+        if plan == ProjectionPlan::CmatShortPrompt {
             let mut cmat_sets: Vec<(glm53::CmatQuantPath, (&QWeight, &Tensor))> =
                 Vec::new();
             let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
@@ -199,7 +205,7 @@ pub(crate) fn compatible_groups(
     mut dispatch: impl FnMut(&[(&QWeight, &Tensor)]) -> Result<()>,
 ) -> Result<()> {
     ensure!(!sets.is_empty(), "projection of 0 sets");
-    let key = |w: &QWeight| (w.ty, w.layout, w.cols, w.row_bytes);
+    let key = |w: &QWeight| compatible_weight_key(w.ty, w.layout, w.cols, w.row_bytes);
     for block in sets.chunks(8) {
         let first = key(block[0].0);
         if block[1..].iter().all(|(w, _)| key(w) == first) {

@@ -151,7 +151,6 @@ impl Tokenizer {
     /// `tokenizer_config.json`'s `chat_template` second — newer HF exports
     /// use the standalone file, older ones inline it.
     pub fn from_model_dir(dir: &Path) -> Result<Self> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if crate::gguf::is_gguf(dir) {
             return Self::from_gguf(dir);
         }
@@ -205,7 +204,7 @@ impl Tokenizer {
         };
 
         let mut template = Self::load_template(dir, &config, &inner)?;
-        // Native `thinkingmachines/Inkling-2-Mini` HF checkpoint directory.
+        // Native `thinkingmachines/Inkling-2-Mini` and oMLX Inkling-2 directories.
         if let Ok(cfg) = crate::inkling2::config::Config::from_hf_dir(dir) {
             template = crate::inkling2::tokenizer::patch_chat_template(&template)?;
             let mut t = Self::new(inner, &config, template)?;
@@ -214,7 +213,41 @@ impl Tokenizer {
             t.tool_grammar = crate::serve::tools::ToolGrammar::Inkling2;
             return Ok(t);
         }
-        Self::new(inner, &config, template)
+        let mut t = Self::new(inner, &config, template)?;
+        let dir_model_type = std::fs::read(dir.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("model_type").and_then(|m| m.as_str()).map(str::to_string)
+            });
+        match dir_model_type.as_deref() {
+            Some(crate::gemma4::config::ARCH | "gemma4_text") => {
+                if let Some(id) = t.inner.token_to_id("<|tool_response>") {
+                    t.add_stop_tokens(&[id]);
+                }
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Gemma;
+                t.bos_token = Some("<bos>".to_string());
+            }
+            Some(crate::glm53::config::ARCH | "glm5_next") => {
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Glm;
+            }
+            Some(crate::deepseek4::config::ARCH | "deepseek_v4") => {
+                if let Some(id) = t.inner.token_to_id("<｜User｜>") {
+                    t.add_stop_tokens(&[id]);
+                }
+                if t.bos_token.is_none()
+                    && t.inner.token_to_id("<｜begin▁of▁sentence｜>").is_some()
+                {
+                    t.bos_token = Some("<｜begin▁of▁sentence｜>".to_string());
+                }
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Dsml;
+            }
+            _ => {}
+        }
+        Ok(t)
     }
 
     /// GLM's, DeepSeek V4's or Gemma 4's tokenizer and template from a GGUF
@@ -225,7 +258,6 @@ impl Tokenizer {
     /// turns, the empty one included, which no rewrite of the content can
     /// bring back; the server takes the follow-up's checkpoint before the
     /// channel instead ([`ChatPrompt::reply_suffix`]).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn from_gguf(path: &Path) -> Result<Self> {
         let g = crate::gguf::Gguf::open(path)?;
         if g.architecture()? == crate::qwen4exp::gguf::ARCH {
@@ -330,7 +362,6 @@ impl Tokenizer {
     /// Qwen3.6's tokenizer and template from its GGUF (`crate::qwen36::
     /// tokenizer`): Qwen's template, so lily's Qwen chat handling applies
     /// as for Qwen3.8.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_gguf_qwen36(g: &crate::gguf::Gguf) -> Result<Self> {
         let json = crate::qwen36::tokenizer::tokenizer_json(g)?;
         let inner = tokenizers::Tokenizer::from_bytes(json.as_bytes())

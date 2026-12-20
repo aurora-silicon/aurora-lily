@@ -200,32 +200,14 @@ impl Checkpoint {
     }
 }
 
-/// Asks the kernel not to keep this file's pages in the unified buffer cache
-/// (`F_NOCACHE`). Best effort; reads still work if it fails.
-#[cfg(target_os = "macos")]
-fn set_nocache(file: &File) {
-    use std::os::unix::io::AsRawFd as _;
-    unsafe extern "C" {
-        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
-    }
-    const F_NOCACHE: std::ffi::c_int = 48;
-    // SAFETY: plain fcntl on a valid descriptor; the return value is ignored.
-    unsafe {
-        fcntl(file.as_raw_fd(), F_NOCACHE, 1 as std::ffi::c_int);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
 fn set_nocache(_file: &File) {}
 
-/// Linux has no `F_NOCACHE`: the read went through the page cache, so the
-/// pages of the range it read are dropped from it right after
+/// Drop the pages of the read range from the page cache right after reading
 /// (`POSIX_FADV_DONTNEED`). The cache then holds at most one tensor of the
-/// weights at a time instead of all of them, which leaves the paged n-gram
-/// table's pages alone as `F_NOCACHE` does on macOS. Pages that a mapping
-/// uses (the n-gram table's, where a tensor's first or last page is shared
-/// with it) are not dropped. Best effort.
-#[cfg(target_os = "linux")]
+/// weights at a time instead of all of them, leaving the paged n-gram
+/// table's pages alone. Pages that a mapping uses (the n-gram table's,
+/// where a tensor's first or last page is shared with it) are not dropped.
+/// Best effort.
 fn drop_cached(file: &File, start: u64, len: usize) {
     use std::os::unix::io::AsRawFd as _;
     // SAFETY: advice on a valid descriptor; the return value is ignored.
@@ -238,10 +220,6 @@ fn drop_cached(file: &File, start: u64, len: usize) {
         );
     }
 }
-
-/// macOS's reads bypassed the cache already ([`set_nocache`]).
-#[cfg(not(target_os = "linux"))]
-fn drop_cached(_file: &File, _start: u64, _len: usize) {}
 
 /// Maximum JSON header size accepted before allocating (matches upstream
 /// HuggingFace `safetensors` 100 MiB cap).

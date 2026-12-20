@@ -785,6 +785,27 @@ fn glimmer_vision_published_mmproj() -> Result<()> {
     let path = std::path::PathBuf::from(std::env::var("LILY_GLIMMER_MMPROJ")?);
     let ctx = MetalContext::new()?;
     let tower = GlimmerVision::load(&ctx, &path, H)?;
+    if tower.has_ane() {
+        assert!(
+            tower.ane_non_vulkan_bytes() > 0,
+            "loaded ANE vision tower must report non-zero non-Vulkan resident bytes"
+        );
+    } else {
+        assert_eq!(tower.ane_non_vulkan_bytes(), 0);
+    }
+    let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
+    let hybrid_req = std::env::var("LILY_ANE_VISION")
+        .ok()
+        .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("hybrid"));
+    if hybrid_req && no_dmabuf {
+        assert!(
+            !tower.has_ane(),
+            "hybrid ANE vision must skip loading when dma-buf/SYNC_FD is disabled"
+        );
+        assert_eq!(tower.ane_non_vulkan_bytes(), 0);
+    }
     let (w, h) = (224usize, 224usize);
     let mut rgb = vec![0u8; w * h * 3];
     for y in 0..h {
@@ -805,8 +826,15 @@ fn glimmer_vision_published_mmproj() -> Result<()> {
     let norm: f32 = embs.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!(norm > 1.0, "expected non-trivial vision embeddings, got norm {norm}");
     eprintln!(
-        "Glimmer vision encoded {}x{} -> {} patches -> {} soft tokens in {:.1} ms (L2 norm={:.2})",
-        w, h, vis.n_patches, vis.soft_tokens, ms, norm
+        "Glimmer vision encoded {}x{} -> {} patches -> {} soft tokens in {:.1} ms (L2 norm={:.2}, ane={}, ane_non_vk={:.1} MiB)",
+        w,
+        h,
+        vis.n_patches,
+        vis.soft_tokens,
+        ms,
+        norm,
+        tower.has_ane(),
+        tower.ane_non_vulkan_bytes() as f64 / (1u64 << 20) as f64
     );
     Ok(())
 }
@@ -853,7 +881,14 @@ fn glimmer_vision_ane_896_bench() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn glimmer_vision_ane_env_parsing() {
-    use super::vision_ane::{AneVisionMode, parse_vision_ane_env};
+    use super::vision_ane::{
+        AneVisionMode, is_supported_ane_device, parse_vision_ane_env,
+        resolve_vision_ane_mode,
+    };
+    use crate::ane::{
+        AneDeviceInfo, DRM_ANE_ABI_V1, DRM_ANE_ABI_V3, DRM_ANE_CHIP_H15,
+        DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17,
+    };
     use crate::ane_ffn::AneQuant;
     assert_eq!(parse_vision_ane_env(None, false), None);
     assert_eq!(parse_vision_ane_env(None, true), Some(AneVisionMode::Full(AneQuant::Fp16)));
@@ -866,6 +901,90 @@ fn glimmer_vision_ane_env_parsing() {
         parse_vision_ane_env(Some("hybrid:fp16"), false),
         Some(AneVisionMode::Hybrid(AneQuant::Fp16))
     );
+
+    // Auto-enable only engages on non-matrix-unit GPUs with dma-buf + SYNC_FD.
+    assert_eq!(
+        resolve_vision_ane_mode(None, false, true),
+        Some((AneVisionMode::Full(AneQuant::Fp16), true))
+    );
+    assert_eq!(resolve_vision_ane_mode(None, true, true), None);
+    assert_eq!(resolve_vision_ane_mode(None, false, false), None);
+    assert_eq!(resolve_vision_ane_mode(Some("off"), false, true), None);
+
+    // Explicit full mode can still run in MmapInPlace when dmabuf_sync is false.
+    assert_eq!(
+        resolve_vision_ane_mode(Some("int8"), true, false),
+        Some((AneVisionMode::Full(AneQuant::Int8), false))
+    );
+
+    // Hybrid mode requires dma-buf + SYNC_FD; skip loading when unavailable so
+    // unused MmapInPlace programs are not compiled or pinned.
+    assert_eq!(
+        resolve_vision_ane_mode(Some("hybrid"), true, true),
+        Some((AneVisionMode::Hybrid(AneQuant::Int8), false))
+    );
+    assert_eq!(
+        resolve_vision_ane_mode(Some("hybrid:fp16"), true, true),
+        Some((AneVisionMode::Hybrid(AneQuant::Fp16), false))
+    );
+    assert_eq!(
+        resolve_vision_ane_mode(Some("hybrid:int4"), true, true),
+        Some((AneVisionMode::Hybrid(AneQuant::Int4), false))
+    );
+    for raw in ["hybrid", "hybrid:int8", "hybrid:fp16", "hybrid:int4"] {
+        assert_eq!(resolve_vision_ane_mode(Some(raw), true, false), None);
+        assert_eq!(resolve_vision_ane_mode(Some(raw), false, false), None);
+    }
+
+    // Device filter requires ABI v3, in-place surface support, non-wedged state,
+    // and a supported HWX target chip family (H16/H17, not H15).
+    let make_dev = |abi: u32, minor: i32, chip: u32, wedged: Option<bool>| AneDeviceInfo {
+        path: std::path::PathBuf::from("/dev/accel/accel0"),
+        driver_name: "apple-ane".to_owned(),
+        driver_desc: String::new(),
+        drm_major: 1,
+        drm_minor: minor,
+        abi_version: abi,
+        chip_family: chip,
+        cap_flags: 0,
+        wedged,
+    };
+    assert!(is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 2, DRM_ANE_CHIP_H16, Some(false))));
+    assert!(is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 1, DRM_ANE_CHIP_H17, None)));
+    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 2, DRM_ANE_CHIP_H15, Some(false))));
+    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 0, DRM_ANE_CHIP_H16, Some(false))));
+    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 2, DRM_ANE_CHIP_H16, Some(true))));
+    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V1, 2, DRM_ANE_CHIP_H16, Some(false))));
+}
+
+#[test]
+fn glimmer_context_fit_accounts_for_extra_resident_bytes() -> Result<()> {
+    let peak = (cache::PER_TOKEN + 4 * KV) as u64;
+    let vulkan_bytes = 24usize << 30;
+    let scratch = 512u64 << 20;
+    let base_session = 128u64 << 20;
+    let extra = 200 * peak as usize;
+    let limit = vulkan_bytes as u64 + scratch + base_session + (1024 + VERIFY) as u64 * peak;
+
+    let (ctx_gpu, res_gpu) =
+        engine::fit_context_for_limit(limit, vulkan_bytes, 0, scratch, base_session)?;
+    let (ctx_ane, res_ane) =
+        engine::fit_context_for_limit(limit, vulkan_bytes, extra, scratch, base_session)?;
+    assert_eq!(ctx_gpu, 1024);
+    assert_eq!(ctx_ane, 824);
+    assert_eq!(res_gpu - res_ane, 200 * peak);
+
+    // When non-Vulkan ANE memory pushes context below 512 tokens, fitting fails
+    // so auto-enabled ANE can be dropped and retried on GPU.
+    let tight_extra = 600 * peak as usize;
+    assert!(
+        engine::fit_context_for_limit(limit, vulkan_bytes, tight_extra, scratch, base_session)
+            .is_err()
+    );
+    let (ctx_after_drop, _) =
+        engine::fit_context_for_limit(limit, vulkan_bytes, 0, scratch, base_session)?;
+    assert_eq!(ctx_after_drop, 1024);
+    Ok(())
 }
 
 #[test]
@@ -1419,8 +1538,8 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
             for l in 0..GLOBAL_LAYERS {
                 let p = ctx.begin()?;
                 inkling2::glimmer_attention(
-                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, &q_pack, ROWS, pos, 0,
-                    true,
+                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, &q_pack, ROWS,
+                    pos, 0, true,
                 )?;
                 p.commit_wait()?;
             }

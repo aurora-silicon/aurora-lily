@@ -248,8 +248,24 @@ pub fn auto_wire_with_options(
                     opts.out_path.unwrap_or_else(|| model_dir.join("lily-graph.json"));
                 let serialized = serde_json::to_string_pretty(&optimized_spec)
                     .context("serializing optimized ModelGraphSpec")?;
-                std::fs::write(&output_path, serialized)
-                    .with_context(|| format!("writing {}", output_path.display()))?;
+                let file_name = output_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("lily-graph.json");
+                let tmp_path = output_path
+                    .with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+                std::fs::write(&tmp_path, serialized)
+                    .with_context(|| format!("writing {}", tmp_path.display()))?;
+                if let Err(err) = std::fs::rename(&tmp_path, &output_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "renaming {} to {}",
+                            tmp_path.display(),
+                            output_path.display()
+                        )
+                    });
+                }
                 return Ok(WireOutcome {
                     spec,
                     optimized_spec,

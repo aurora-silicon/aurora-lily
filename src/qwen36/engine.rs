@@ -69,6 +69,7 @@ pub(super) use crate::engine::checkpoint::{checkpoint_identity, file_generation}
 
 /// Hash the full key so the directory name stays bounded even when the
 /// prefill policy describes the placement of hundreds of layers.
+#[cfg(test)]
 fn disk_format(
     cfg: &super::Config,
     kv: KvFormat,
@@ -76,8 +77,30 @@ fn disk_format(
     mtp: Option<&str>,
     prefill_rows: usize,
 ) -> String {
+    disk_format_for(
+        cfg,
+        kv,
+        crate::kernels::state_codec::CachedStates::Exact,
+        checkpoint,
+        mtp,
+        prefill_rows,
+    )
+}
+
+fn disk_format_for(
+    cfg: &super::Config,
+    kv: KvFormat,
+    cached_states: crate::kernels::state_codec::CachedStates,
+    checkpoint: &str,
+    mtp: Option<&str>,
+    prefill_rows: usize,
+) -> String {
+    let states_part = match cached_states {
+        crate::kernels::state_codec::CachedStates::Exact => "",
+        crate::kernels::state_codec::CachedStates::Int8 => ";states=int8",
+    };
     let identity = format!(
-        "{checkpoint};os={};mtp={};rows={prefill_rows};kv={}x{};hidden={};gdn={}x{}x{};layers={:?}",
+        "{checkpoint};os={};mtp={};rows={prefill_rows};kv={}x{};hidden={};gdn={}x{}x{};layers={:?}{states_part}",
         std::env::consts::OS,
         mtp.unwrap_or("none"),
         cfg.n_head_kv,
@@ -89,7 +112,11 @@ fn disk_format(
         cfg.recurrent,
     );
     let hash = crate::sha256::hex(&crate::sha256::sha256(identity.as_bytes()));
-    format!("qwen36-v1-{}-{}-{hash}", cfg.arch, kv.name())
+    let suffix = match cached_states {
+        crate::kernels::state_codec::CachedStates::Exact => "",
+        crate::kernels::state_codec::CachedStates::Int8 => "-int8",
+    };
+    format!("qwen36-v1-{}-{}{suffix}-{hash}", cfg.arch, kv.name())
 }
 
 /// The three little-endian words ahead of the recurrent tensors. Plain
@@ -146,7 +173,11 @@ impl Checkpoint {
 /// DFlash / DFlash2 KV rings).
 pub struct Qwen36Snapshot {
     checkpoint: Checkpoint,
+    /// Uncompressed layout (`Exact`): conv/s pairs in layer order plus MTP pending_h.
+    /// Packed layout (`Int8`): `None` here; `gdn_codes` holds all GDN `s` tensors
+    /// and `aux_tensors` holds the conv windows plus optional MTP pending_h.
     tensors: Vec<Tensor>,
+    gdn_codes: Option<(Tensor, usize, usize, usize)>,
     dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
@@ -157,11 +188,18 @@ impl SnapshotApi for Qwen36Snapshot {
 
     fn layout(&self) -> Result<Vec<Segment>> {
         ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
-        Ok(self.checkpoint.layout(&self.tensors))
+        if let Some((codes, _, _, _)) = &self.gdn_codes {
+            let mut out = self.checkpoint.layout(std::iter::once(codes));
+            out.extend(self.tensors.iter().map(Segment::tensor));
+            Ok(out)
+        } else {
+            Ok(self.checkpoint.layout(&self.tensors))
+        }
     }
 
     fn bytes(&self) -> usize {
         self.tensors.iter().map(Tensor::byte_len).sum::<usize>()
+            + self.gdn_codes.as_ref().map_or(0, |(c, _, _, _)| c.byte_len())
             + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 }
@@ -172,29 +210,59 @@ impl Qwen36Snapshot {
     fn read(
         ctx: &MetalContext,
         cfg: &super::Config,
+        cached_states: crate::kernels::state_codec::CachedStates,
         max: usize,
         mtp: bool,
         r: &mut dyn Read,
     ) -> Result<Self> {
         let checkpoint = Checkpoint::read(r, max, mtp)?;
         let mut tensors = Vec::new();
-        let mut read = |len| -> Result<()> {
-            let t = Tensor::uninit(ctx, &[len], DType::F32)?;
-            t.fill_from(r)?;
-            tensors.push(t);
-            Ok(())
-        };
-        for &gdn in &cfg.recurrent {
-            if gdn {
-                read(3 * cfg.gdn_qkv())?;
-                read(cfg.gdn_v_heads * cfg.gdn_dim * cfg.gdn_dim)?;
+        let gdn_codes = match cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => {
+                let mut read = |len| -> Result<()> {
+                    let t = Tensor::uninit(ctx, &[len], DType::F32)?;
+                    t.fill_from(r)?;
+                    tensors.push(t);
+                    Ok(())
+                };
+                for &gdn in &cfg.recurrent {
+                    if gdn {
+                        read(3 * cfg.gdn_qkv())?;
+                        read(cfg.gdn_v_heads * cfg.gdn_dim * cfg.gdn_dim)?;
+                    }
+                }
+                if mtp {
+                    read(cfg.hidden)?;
+                }
+                None
             }
-        }
-        if mtp {
-            read(cfg.hidden)?;
-        }
+            crate::kernels::state_codec::CachedStates::Int8 => {
+                let gdn_layers = cfg.recurrent.iter().filter(|g| **g).count();
+                let rows = cfg.gdn_v_heads * cfg.gdn_dim;
+                let cols = cfg.gdn_dim;
+                let total = gdn_layers
+                    * crate::kernels::state_codec::state_codec_layer_bytes(rows, cols);
+                let codes = Tensor::uninit(ctx, &[total], DType::I8)?;
+                if total > 0 {
+                    codes.fill_from(r)?;
+                }
+                for &gdn in &cfg.recurrent {
+                    if gdn {
+                        let t = Tensor::uninit(ctx, &[3 * cfg.gdn_qkv()], DType::F32)?;
+                        t.fill_from(r)?;
+                        tensors.push(t);
+                    }
+                }
+                if mtp {
+                    let t = Tensor::uninit(ctx, &[cfg.hidden], DType::F32)?;
+                    t.fill_from(r)?;
+                    tensors.push(t);
+                }
+                Some((codes, gdn_layers, rows, cols))
+            }
+        };
         crate::engine::expect_layout_end(r, "snapshot")?;
-        Ok(Self { checkpoint, tensors, dflash2: None })
+        Ok(Self { checkpoint, tensors, gdn_codes, dflash2: None })
     }
 }
 
@@ -359,17 +427,106 @@ impl DecodeStateApi for Qwen36State {
     fn live_layout(&self) -> Result<Vec<Segment>> {
         ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
         ensure!(self.spec.is_none(), "a speculative step is still pending");
-        Ok(Checkpoint::of(self).layout(recurrent(self)))
+        match self.cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => {
+                Ok(Checkpoint::of(self).layout(recurrent(self)))
+            }
+            crate::kernels::state_codec::CachedStates::Int8 => {
+                let mut codes = Vec::new();
+                let mut aux = Vec::new();
+                for l in &self.layers {
+                    if let LayerState::Gdn { conv, s, .. } = l {
+                        let dim = crate::kernels::gdn::GDN_HEAD_DIM;
+                        let total = s.numel();
+                        ensure!(
+                            total.is_multiple_of(dim),
+                            "GDN state numel {total} not divisible by {dim}"
+                        );
+                        codes.extend_from_slice(
+                            &crate::kernels::state_codec::quantize_f32_bytes_to_codec_bytes(
+                                s.raw_bytes(),
+                                total / dim,
+                                dim,
+                            )?,
+                        );
+                        aux.push(conv);
+                    }
+                }
+                if let Some(m) = &self.mtp {
+                    aux.push(&m.pending_h);
+                }
+                let mut out = Checkpoint::of(self).layout(aux);
+                // Insert encoded GDN states immediately after the 24-byte header.
+                out.insert(1, Segment::Bytes(codes));
+                Ok(out)
+            }
+        }
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Qwen36Snapshot> {
         ensure!(self.spec.is_none(), "snapshot while a speculative step is pending");
-        let tensors = recurrent(self)
-            .into_iter()
-            .map(|t| clone_tensor(ctx, t))
-            .collect::<Result<_>>()?;
+        let (tensors, gdn_codes) = match self.cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => {
+                let tensors = recurrent(self)
+                    .into_iter()
+                    .map(|t| clone_tensor(ctx, t))
+                    .collect::<Result<_>>()?;
+                (tensors, None)
+            }
+            crate::kernels::state_codec::CachedStates::Int8 => {
+                let state_refs: Vec<&Tensor> = self
+                    .layers
+                    .iter()
+                    .filter_map(|l| match l {
+                        LayerState::Gdn { s, .. } => Some(s),
+                        LayerState::Attn { .. } => None,
+                    })
+                    .collect();
+                let gdn_codes = if let Some(first) = state_refs.first() {
+                    let dim = crate::kernels::gdn::GDN_HEAD_DIM;
+                    let total = first.numel();
+                    ensure!(
+                        total.is_multiple_of(dim),
+                        "GDN state numel {total} not divisible by {dim}"
+                    );
+                    let (rows, cols) = (total / dim, dim);
+                    let layers = state_refs.len();
+                    let bytes = layers
+                        * crate::kernels::state_codec::state_codec_layer_bytes(
+                            rows, cols,
+                        );
+                    let codes = Tensor::uninit(ctx, &[bytes], DType::I8)?;
+                    crate::kernels::state_codec::quantize_f32_ptrs(
+                        ctx,
+                        &state_refs,
+                        &codes,
+                        rows,
+                        cols,
+                    )?;
+                    Some((codes, layers, rows, cols))
+                } else {
+                    None
+                };
+                let aux = self
+                    .layers
+                    .iter()
+                    .filter_map(|l| match l {
+                        LayerState::Gdn { conv, .. } => Some(conv),
+                        LayerState::Attn { .. } => None,
+                    })
+                    .chain(self.mtp.as_ref().map(|m| &m.pending_h))
+                    .map(|t| clone_tensor(ctx, t))
+                    .collect::<Result<_>>()?;
+                (aux, gdn_codes)
+            }
+        };
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
-        Ok(Qwen36Snapshot { checkpoint: Checkpoint::of(self), tensors, dflash2 })
+        Ok(Qwen36Snapshot {
+            checkpoint: Checkpoint::of(self),
+            tensors,
+            gdn_codes,
+            dflash2,
+        })
     }
 
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Qwen36Snapshot) -> Result<()> {
@@ -380,16 +537,59 @@ impl DecodeStateApi for Qwen36State {
                 && self.dflash2.is_some() == snapshot.dflash2.is_some(),
             "Qwen3.6 snapshot drafter mismatch"
         );
-        let live = recurrent(self);
-        ensure!(
-            live.len() == snapshot.tensors.len()
-                && live.iter().zip(&snapshot.tensors).all(|(dst, src)| {
-                    dst.shape() == src.shape() && dst.dtype() == src.dtype()
-                }),
-            "Qwen3.6 snapshot layout mismatch"
-        );
-        for (dst, src) in live.into_iter().zip(&snapshot.tensors) {
-            host_copy(src, dst, src.byte_len());
+        if let Some((codes, layers, rows, cols)) = &snapshot.gdn_codes {
+            let state_refs: Vec<&Tensor> = self
+                .layers
+                .iter()
+                .filter_map(|l| match l {
+                    LayerState::Gdn { s, .. } => Some(s),
+                    LayerState::Attn { .. } => None,
+                })
+                .collect();
+            ensure!(
+                state_refs.len() == *layers,
+                "Qwen3.6 snapshot INT8 GDN layer count mismatch"
+            );
+            if *layers > 0 {
+                crate::kernels::state_codec::dequantize_f32_ptrs(
+                    ctx,
+                    codes,
+                    &state_refs,
+                    *rows,
+                    *cols,
+                )?;
+            }
+            let aux: Vec<&Tensor> = self
+                .layers
+                .iter()
+                .filter_map(|l| match l {
+                    LayerState::Gdn { conv, .. } => Some(conv),
+                    LayerState::Attn { .. } => None,
+                })
+                .chain(self.mtp.as_ref().map(|m| &m.pending_h))
+                .collect();
+            ensure!(
+                aux.len() == snapshot.tensors.len()
+                    && aux.iter().zip(&snapshot.tensors).all(|(dst, src)| {
+                        dst.shape() == src.shape() && dst.dtype() == src.dtype()
+                    }),
+                "Qwen3.6 snapshot aux layout mismatch"
+            );
+            for (dst, src) in aux.into_iter().zip(&snapshot.tensors) {
+                host_copy(src, dst, src.byte_len());
+            }
+        } else {
+            let live = recurrent(self);
+            ensure!(
+                live.len() == snapshot.tensors.len()
+                    && live.iter().zip(&snapshot.tensors).all(|(dst, src)| {
+                        dst.shape() == src.shape() && dst.dtype() == src.dtype()
+                    }),
+                "Qwen3.6 snapshot layout mismatch"
+            );
+            for (dst, src) in live.into_iter().zip(&snapshot.tensors) {
+                host_copy(src, dst, src.byte_len());
+            }
         }
         if let (Some(dst), Some(snap)) = (&mut self.dflash2, &snapshot.dflash2) {
             dst.restore(ctx, snap)?;
@@ -587,25 +787,7 @@ fn chain_min_prob() -> f32 {
     })
 }
 
-/// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
-/// distributions in `Scratch::sampling`: true under stochastic sampling
-/// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
-/// staged via [`crate::engine::Speculation::set_copy_draft_dists`].
-pub(crate) fn use_spec_sampling(
-    stochastic: bool,
-    drafts: &[u32],
-    last_mtp_drafts: &[u32],
-    copy_drafts: &[u32],
-) -> bool {
-    if !stochastic || drafts.is_empty() {
-        return false;
-    }
-    let is_mtp = drafts.len() <= last_mtp_drafts.len()
-        && drafts == &last_mtp_drafts[..drafts.len()];
-    let is_copy =
-        drafts.len() <= copy_drafts.len() && drafts == &copy_drafts[..drafts.len()];
-    is_mtp || is_copy
-}
+pub(crate) use crate::spec::accept::use_spec_sampling;
 
 impl Qwen36Model {
     /// Collects the `limit` chained proposals written by [`Self::encode_mtp_chain`]
@@ -654,7 +836,8 @@ impl Qwen36Model {
         // Dense targets amortize weight reads more cheaply than MoE targets.
         let cost =
             if self.cfg.is_moe() { VerifyCost::DEFAULT } else { VerifyCost::DENSE };
-        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
+        let gate =
+            cost.gate(crate::spec::control::draft_gate_env(), self.dflash2.as_deref());
         Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
             limit,
             gate,
@@ -705,9 +888,10 @@ impl crate::engine::MemoryPolicy for Qwen36Model {
 impl crate::engine::Persistence for Qwen36Model {
     fn persistence_format(&self) -> Option<String> {
         self.dflash2.is_none().then(|| {
-            disk_format(
+            disk_format_for(
                 &self.cfg,
                 self.kv_format,
+                self.cached_states,
                 &self.checkpoint_id,
                 self.mtp.as_ref().map(|m| m.checkpoint_id.as_str()),
                 self.prefill_rows,
@@ -724,6 +908,7 @@ impl crate::engine::Persistence for Qwen36Model {
         Qwen36Snapshot::read(
             ctx,
             &self.cfg,
+            self.cached_states,
             super::model::capacity_cap(self.context_cap),
             self.mtp.is_some(),
             r,
@@ -980,7 +1165,7 @@ impl crate::engine::Speculation for Qwen36Model {
     }
 
     fn self_gating_drafts(&self, state: &Qwen36State, _drafts: usize) -> bool {
-        state.use_dflash2() && crate::dflash2::draft_gate_env()
+        state.use_dflash2() && crate::spec::control::draft_gate_env()
     }
 
     fn observe_spec_step(
@@ -996,9 +1181,9 @@ impl crate::engine::Speculation for Qwen36Model {
             return;
         };
         let verified_kind = if state.last_verified_dflash2 {
-            crate::dflash2::DrafterKind::DFlash2
+            crate::spec::control::DrafterKind::DFlash2
         } else {
-            crate::dflash2::DrafterKind::Mtp
+            crate::spec::control::DrafterKind::Mtp
         };
         h.observe(
             state.pos,
@@ -1017,13 +1202,11 @@ impl crate::engine::Speculation for Qwen36Model {
         drafts: &[u32],
     ) -> Result<()> {
         ensure!(self.has_drafter(), "set_copy_draft_dists without a drafter");
-        ensure!(
-            drafts.len() <= self.verify_max_drafts(),
-            "{} ContextCopy drafts exceed verify limit {}",
-            drafts.len(),
-            self.verify_max_drafts()
-        );
-        super::model::check_tokens(drafts, self.cfg.vocab)?;
+        crate::spec::accept::validate_copy_drafts(
+            drafts,
+            self.verify_max_drafts(),
+            self.cfg.vocab,
+        )?;
         scratch.sampling.draft_dists.write_point_mass(drafts)?;
         scratch.copy_drafts.clear();
         scratch.copy_drafts.extend_from_slice(drafts);
@@ -1270,21 +1453,22 @@ impl crate::engine::Speculation for Qwen36Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        let kept = crate::spec_control::kept_rows(accepted, rows)?;
-        state.pos = pos0 + kept;
+        let rb = crate::spec::accept::RollbackState::from_step(
+            pos0, rows, step0, &draws, accepted,
+        )?;
+        let kept = rb.kept;
+        state.pos = rb.new_pos;
         state.last_verified_dflash2 = verified_dflash2;
         state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
-        let need_replay = kept < rows && accepted > 0;
-        if kept < rows {
+        let need_replay = rb.need_replay;
+        if rb.rollback {
             // Back to the state after row 0; any accepted prefix past row 0
             // is replayed in the same pass as drafting below.
             state.take_gdn_snapshots();
         }
-        if params.uses_penalties() {
-            scratch.sampler().uncount_rejected(&draws, kept);
-        }
+        rb.uncount_if_penalized(&params, &draws, scratch.sampler());
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
         let has_df2 = self.dflash2.is_some()
@@ -1482,6 +1666,9 @@ impl LanguageModel for Qwen36Model {
     /// is `agnes-3.0-flash`), or `qwen3.5` without one. Leaked once: a
     /// process serves one model.
     fn served_id(path: &Path) -> &'static str {
+        if path.is_dir() {
+            return super::mlx::served_id(path);
+        }
         let Ok(g) = crate::gguf::Gguf::open(path) else { return Self::MODEL_ID };
         if g.architecture().ok() != Some(super::config::ARCH_DENSE) {
             return Self::MODEL_ID;
@@ -1510,6 +1697,8 @@ impl LanguageModel for Qwen36Model {
         let arch = model.cfg.arch;
         model.draft_min_prob = DRAFT_MIN_PROB;
         model.memory_limit = options.memory_limit;
+        model.cached_states = crate::kernels::state_codec::CachedStates::from_env()?
+            .unwrap_or(options.cached_states);
         if model.memory_limit.is_some() {
             model.prefill_rows = limited_prefill_rows(model.prefill_rows);
         }
@@ -1531,8 +1720,8 @@ impl LanguageModel for Qwen36Model {
             let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx, df_dir, &model.cfg, pack,
             )?;
-            let load_hybrid_mtp =
-                model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
+            let load_hybrid_mtp = model.memory_limit.is_none()
+                && crate::spec::control::dflash2_hybrid_env();
             if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
                 model.load_mtp(ctx, &p)?;
                 df.hybrid_path = Some(p.clone());
@@ -1554,15 +1743,22 @@ impl LanguageModel for Qwen36Model {
             );
             model.dflash2 = Some(Box::new(df));
         } else if options.mtp_drafts > 0 {
-            match model.find_mtp(path)? {
-                Some(p) => {
-                    model.load_mtp(ctx, &p)?;
-                    eprintln!("{arch}: MTP head from {}", p.display());
-                }
-                None => eprintln!(
-                    "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+            if model.gguf.is_none() {
+                eprintln!(
+                    "{arch}: skipping GGUF MTP lookup for MLX directory {}: decoding without drafts",
                     path.display()
-                ),
+                );
+            } else {
+                match model.find_mtp(path)? {
+                    Some(p) => {
+                        model.load_mtp(ctx, &p)?;
+                        eprintln!("{arch}: MTP head from {}", p.display());
+                    }
+                    None => eprintln!(
+                        "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                        path.display()
+                    ),
+                }
             }
         }
         let (draft_depth, verify_max_drafts) = if let Some(df) = &model.dflash2 {

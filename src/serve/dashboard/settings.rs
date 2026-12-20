@@ -128,7 +128,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     d("model", ENGINE, Kind::Text),
     d("bind", ENGINE, Kind::Text),
     d("max_seq", ENGINE, Kind::Int),
-    d("kv_cache", ENGINE, Kind::Enum(&["q8", "bf16"])),
+    d("kv_cache", ENGINE, Kind::Enum(&["q8", "bf16", "nvfp4"])),
     d("max_batch", ENGINE, Kind::Int),
     d("mtp_drafts", ENGINE, Kind::Int).help("0 turns speculative decoding off."),
     d("queue", ENGINE, Kind::Int),
