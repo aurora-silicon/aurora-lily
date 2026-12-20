@@ -92,6 +92,18 @@ turn and end of text stop generation. Raw completions keep the wire format.
   verification. The first block, steps near the context limit and steps
   spanning the 256 or 1024 position attention split use host selection.
   Leave it unset for the original schedule.
+* On Linux GPUs with matrix units and at least 256 threads per workgroup,
+  greedy solo DFlash2 speculation builds a Markov draft tree (up to 16 nodes
+  total) and verifies all nodes in one tree-masked target pass. Set
+  `LILY_GLIMMER_TREE=0` to force linear drafting. `LILY_GLIMMER_TREE_BUDGET`
+  overrides the node budget (`2..=16`; default scales with context: 16 below
+  64k, 12 below 192k, 8 below 384k, 6 above). `LILY_GLIMMER_TREE_DEPTH`
+  overrides the maximum tree depth (`1..=15`; default 12, bounded by the
+  assistant's block capacity, remaining context, and `budget - 1`).
+  `LILY_GLIMMER_TREE_MIN_PROB` overrides the cumulative branch probability
+  floor in `(0, 1)` (default `0.005` below 64k, `0.02` at or above 64k).
+  Setting `LILY_GLIMMER_GQA16=0` or `LILY_G16_KERNELS=0` falls both linear
+  and tree global attention back to the split-K kernel.
 
 ## Check the port
 

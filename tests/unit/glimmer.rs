@@ -1158,9 +1158,6 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     let ctx = MetalContext::new()?;
-    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
-        return Ok(());
-    }
     let mut rng = StdRng::seed_from_u64(0x73ee_1616);
 
     // 16-node branching tree in topological order (parent[i] < i).
@@ -1174,15 +1171,21 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
         masks[i] = masks[p] | (1u32 << i);
     }
 
-    let t_depths = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&depths), &[16], DType::U32)?;
-    let t_masks = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&masks), &[16], DType::U32)?;
+    let t_depths =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&depths), &[16], DType::U32)?;
+    let t_masks =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&masks), &[16], DType::U32)?;
 
-    // Test both global (window=0) and local SWA (window=4096, across boundary pos=4105).
-    for &(pos, window) in &[(0usize, 0usize), (137, 0), (4105, WINDOW)] {
+    // Test both global (window=0) and local SWA (window=2048, across boundary pos=2040, 2057, 4105).
+    for &(pos, window) in
+        &[(0usize, 0usize), (137, 0), (2040, WINDOW), (2057, WINDOW), (4105, WINDOW)]
+    {
         let m = 16usize;
         let slots = if window == 0 { pos + m } else { WINDOW + m };
-        let q_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
-        let g_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let q_data: Vec<f32> =
+            (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> =
+            (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
         let k_f16: Vec<f16> = (0..slots * KV)
             .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
             .collect();
@@ -1192,26 +1195,39 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
 
         let q = Tensor::from_f32(&ctx, &q_data, &[m * Q])?;
         let gate = Tensor::from_f32(&ctx, &g_data, &[m * Q])?;
-        let k = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&k_f16), &[slots, KV], DType::F16)?;
-        let v = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&v_f16), &[slots, KV], DType::F16)?;
+        let k = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&k_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let v = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&v_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
         let out = Tensor::zeros(&ctx, &[m * Q], DType::F32)?;
         let partial = Tensor::zeros(
             &ctx,
             &[m * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
             DType::F32,
         )?;
-        let q_pack =
-            Tensor::zeros(&ctx, &[m * inkling2::GLIMMER_TREE_Q_PACK_U32_PER_ROW], DType::U32)?;
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[m * inkling2::GLIMMER_TREE_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )?;
 
         let p = ctx.begin()?;
         inkling2::glimmer_attention_tree(
-            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &q_pack, &t_depths, &t_masks, m, pos,
-            window,
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &q_pack, &t_depths, &t_masks,
+            m, pos, window,
         )?;
         p.commit_wait()?;
         let got = out.to_f32()?;
 
-        // Check every tree node against exact F64 CPU reference over its exact ancestor path.
+        // Check tree nodes against exact F64 CPU reference over their exact ancestor path.
         let scale = 1.0f64 / 128.0f64.sqrt();
         for r in [0usize, 1, 2, 5, 11, 15] {
             let logical_pos = pos + depths[r] as usize;
@@ -1269,6 +1285,720 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
             }
         }
     }
+
+    // Bit-identity on linear chains against linear verify (`glimmer_attention`)
+    // across both global (GQA-16 / split fallback) and local SWA (window=2048).
+    let lin_depths: [u32; 16] = std::array::from_fn(|i| i as u32);
+    let lin_masks: [u32; 16] = std::array::from_fn(|i| (1u32 << (i + 1)) - 1);
+    let t_lin_depths = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&lin_depths),
+        &[16],
+        DType::U32,
+    )?;
+    let t_lin_masks = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&lin_masks),
+        &[16],
+        DType::U32,
+    )?;
+
+    let cases: &[(usize, usize, usize)] = &[
+        (0, 1, 0),
+        (31, 3, 0),
+        (63, 5, 0),
+        (137, 12, 0),
+        (521, 16, 0),
+        (0, 4, WINDOW),
+        (137, 16, WINDOW),
+        (2040, 16, WINDOW),
+        (2057, 4, WINDOW),
+        (4105, 16, WINDOW),
+    ];
+    for &(pos, m, window) in cases {
+        let slots = if window == 0 { pos + m } else { WINDOW + m };
+        let q_data: Vec<f32> =
+            (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> =
+            (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let k_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+        let v_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+
+        let q = Tensor::from_f32(&ctx, &q_data, &[m * Q])?;
+        let gate = Tensor::from_f32(&ctx, &g_data, &[m * Q])?;
+        let k = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&k_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let v = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&v_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let out_tree = Tensor::zeros(&ctx, &[m * Q], DType::F32)?;
+        let out_lin = Tensor::zeros(&ctx, &[m * Q], DType::F32)?;
+        let partial = Tensor::zeros(
+            &ctx,
+            &[m * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
+            DType::F32,
+        )?;
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[m * inkling2::GLIMMER_TREE_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )?;
+
+        let p = ctx.begin()?;
+        inkling2::glimmer_attention_tree(
+            &ctx,
+            &p,
+            &q,
+            &k,
+            &v,
+            &gate,
+            &out_tree,
+            &partial,
+            &q_pack,
+            &t_lin_depths,
+            &t_lin_masks,
+            m,
+            pos,
+            window,
+        )?;
+        p.commit_wait()?;
+
+        let p = ctx.begin()?;
+        inkling2::glimmer_attention(
+            &ctx, &p, &q, &k, &v, &gate, &out_lin, &partial, &q_pack, m, pos, window,
+            false,
+        )?;
+        p.commit_wait()?;
+
+        let got_tree = out_tree.to_f32()?;
+        let got_lin = out_lin.to_f32()?;
+        for (idx, (&a, &b)) in got_tree.iter().zip(&got_lin).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "tree vs linear bit mismatch pos={pos} m={m} window={window} idx={idx}: \
+                 tree={a} ({:#010x}) linear={b} ({:#010x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn cpu_dflash2_tree_selector(
+    cand_ids: &[u32],
+    cand_vals: &[f32],
+    h_proj: Option<&[half::bf16]>,
+    pred_cb: Option<&[half::bf16]>,
+    succ_cb: Option<&[half::bf16]>,
+    anchor: u32,
+    num_pred: usize,
+    tree_budget: usize,
+    vocab_size: usize,
+    rank: usize,
+    top_k: usize,
+    output_mult: f32,
+    softcap: f32,
+    softcap_after: bool,
+    min_logp: f32,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, usize) {
+    let budget = tree_budget.min(16);
+    let top_k = top_k.min(16);
+    let mut child_logp = [[f32::NEG_INFINITY; 16]; 16];
+    let mut child_used = [[true; 16]; 16];
+    let mut tok = vec![anchor];
+    let mut parent = vec![0u32];
+    let mut depth = vec![0u32];
+    let mut mask = vec![1u32];
+    let mut logp = vec![0.0f32];
+
+    for step in 0..budget {
+        let node = tok.len() - 1;
+        let d = depth[node] as usize;
+        if d < num_pred {
+            let prev = tok[node] as usize;
+            let prev_ok = prev < vocab_size;
+            let mut pred_vec = vec![0.0f32; rank];
+            if rank > 0 && prev_ok {
+                let hp = h_proj.expect("h_proj");
+                let pc = pred_cb.expect("pred_cb");
+                for i in 0..rank {
+                    pred_vec[i] =
+                        pc[prev * rank + i].to_f32() * hp[d * rank + i].to_f32();
+                }
+            }
+            let mut scores = [f32::NEG_INFINITY; 16];
+            for c in 0..top_k {
+                let cid = cand_ids[d * top_k + c] as usize;
+                if cid < vocab_size {
+                    let mut tr = 0.0f32;
+                    if rank > 0 {
+                        let sc = succ_cb.expect("succ_cb");
+                        for (i, &pv) in pred_vec.iter().enumerate() {
+                            tr += pv * sc[cid * rank + i].to_f32();
+                        }
+                    }
+                    let mut u = cand_vals[d * top_k + c] * output_mult;
+                    if softcap > 0.0 && !softcap_after {
+                        u = (u / softcap).tanh() * softcap;
+                    }
+                    let mut s = u + tr;
+                    if softcap > 0.0 && softcap_after {
+                        s = (s / softcap).tanh() * softcap;
+                    }
+                    scores[c] = s;
+                }
+            }
+            let mx = scores[..top_k]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let sum_e: f32 = scores[..top_k]
+                .iter()
+                .filter(|s| s.is_finite())
+                .map(|&s| (s - mx).exp())
+                .sum();
+            let log_z = mx + sum_e.max(1e-30).ln();
+            for c in 0..top_k {
+                if scores[c].is_finite() {
+                    child_logp[node][c] = logp[node] + (scores[c] - log_z);
+                    child_used[node][c] = false;
+                }
+            }
+        }
+        if step + 1 >= budget {
+            break;
+        }
+        let mut best: Option<(usize, usize, f32)> = None;
+        for u in 0..=step {
+            if (depth[u] as usize) >= num_pred {
+                continue;
+            }
+            for c in 0..top_k {
+                if !child_used[u][c] {
+                    let lp = child_logp[u][c];
+                    if best.is_none_or(|(_, _, blp)| lp > blp) {
+                        best = Some((u, c, lp));
+                    }
+                }
+            }
+        }
+        let Some((best_u, best_c, best_lp)) = best else {
+            break;
+        };
+        if step >= 1 && best_lp < min_logp {
+            break;
+        }
+        child_used[best_u][best_c] = true;
+        let nxt = step + 1;
+        let pd = depth[best_u] as usize;
+        tok.push(cand_ids[pd * top_k + best_c]);
+        parent.push(best_u as u32);
+        depth.push((pd + 1) as u32);
+        mask.push(mask[best_u] | (1u32 << nxt));
+        logp.push(best_lp);
+    }
+    let max_d = depth.iter().copied().max().unwrap_or(0) as usize;
+    (tok, parent, depth, mask, max_d)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dflash2_tree_selector_matches_cpu() -> Result<()> {
+    use half::bf16;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let ctx = MetalContext::new()?;
+    let mut rng = StdRng::seed_from_u64(0xdf27_3ee1);
+
+    // Build well-separated candidate logits and rank-256 BF16 codebooks so
+    // branching is genuinely exercised without near-tie F32 sensitivity.
+    let vocab = 64usize;
+    let rank_full = 256usize;
+    let top_k = 16usize;
+    let max_pred = 12usize;
+
+    let mut cand_ids_full = vec![0u32; max_pred * top_k];
+    let mut cand_vals_full = vec![0.0f32; max_pred * top_k];
+    for d in 0..max_pred {
+        for c in 0..top_k {
+            cand_ids_full[d * top_k + c] = ((d * 13 + c * 3 + 5) % vocab) as u32;
+            // Two competitive top branches at shallow depths to trigger multi-way splits.
+            let base = match c {
+                0 => 4.2 - 0.15 * (d as f32),
+                1 => 3.7 - 0.20 * (d as f32),
+                2 => 2.8 - 0.25 * (d as f32),
+                _ => 1.5 - 0.35 * (c as f32),
+            };
+            cand_vals_full[d * top_k + c] = base + rng.gen_range(-0.15..0.15);
+        }
+    }
+    let h_proj_cpu: Vec<bf16> = (0..max_pred * rank_full)
+        .map(|_| bf16::from_f32(rng.gen_range(-0.25..0.25)))
+        .collect();
+    let pred_cb_cpu: Vec<bf16> = (0..vocab * rank_full)
+        .map(|_| bf16::from_f32(rng.gen_range(-0.25..0.25)))
+        .collect();
+    let succ_cb_cpu: Vec<bf16> = (0..vocab * rank_full)
+        .map(|_| bf16::from_f32(rng.gen_range(-0.25..0.25)))
+        .collect();
+
+    let t_h_proj = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&h_proj_cpu),
+        &[max_pred, rank_full],
+        DType::BF16,
+    )?;
+    let t_pred_cb = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&pred_cb_cpu),
+        &[vocab, rank_full],
+        DType::BF16,
+    )?;
+    let t_succ_cb = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&succ_cb_cpu),
+        &[vocab, rank_full],
+        DType::BF16,
+    )?;
+
+    // (label, num_pred, budget, rank, output_mult, softcap, softcap_after, min_logp, inject_oob)
+    let cases = [
+        ("rank256_before_cap", 12usize, 16usize, rank_full, 0.85f32, 20.0f32, false, 0.005f32.ln(), false),
+        ("rank256_after_cap", 12, 12, rank_full, 1.1, 15.0, true, 0.005f32.ln(), false),
+        ("pruned_partial", 12, 16, rank_full, 1.0, 20.0, false, 0.25f32.ln(), false),
+        ("pruned_keeps_first_child", 12, 16, rank_full, 1.0, 20.0, false, 0.0, false),
+        ("rank0_wide_and_oob", 4, 8, 0, 1.0, 0.0, false, 0.001f32.ln(), true),
+    ];
+
+    for (label, num_pred, budget, rank, mult, softcap, softcap_after, min_logp, oob) in
+        cases
+    {
+        let mut cids = cand_ids_full[..num_pred * top_k].to_vec();
+        let cvals = cand_vals_full[..num_pred * top_k].to_vec();
+        if oob {
+            // Mark two slots out-of-vocab; kernel must skip them cleanly.
+            cids[0] = (vocab + 7) as u32;
+            cids[top_k + 1] = (vocab + 3) as u32;
+        }
+        let anchor = 11u32;
+        let t_cids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&cids),
+            &[num_pred, top_k],
+            DType::U32,
+        )?;
+        let t_cvals = Tensor::from_f32(&ctx, &cvals, &[num_pred, top_k])?;
+        let t_anchor = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&[anchor]),
+            &[1],
+            DType::U32,
+        )?;
+        let t_tok = Tensor::zeros(&ctx, &[16], DType::U32)?;
+        let t_par = Tensor::zeros(&ctx, &[16], DType::U32)?;
+        let t_dep = Tensor::zeros(&ctx, &[16], DType::U32)?;
+        let t_msk = Tensor::zeros(&ctx, &[16], DType::U32)?;
+        let t_meta = Tensor::zeros(&ctx, &[2], DType::U32)?;
+
+        let cb_gpu = if rank > 0 {
+            Some((&t_h_proj, &t_pred_cb, &t_succ_cb))
+        } else {
+            None
+        };
+        let p = ctx.begin()?;
+        crate::kernels::dflash2::tree_selector_bf16(
+            &ctx,
+            &p,
+            &t_cids,
+            &t_cvals,
+            cb_gpu,
+            &t_anchor,
+            &t_tok,
+            &t_par,
+            &t_dep,
+            &t_msk,
+            &t_meta,
+            num_pred,
+            budget,
+            vocab,
+            rank,
+            top_k,
+            mult,
+            softcap,
+            softcap_after,
+            min_logp,
+        )?;
+        p.commit_wait()?;
+
+        let (exp_tok, exp_par, exp_dep, exp_msk, exp_max_d) = cpu_dflash2_tree_selector(
+            &cids,
+            &cvals,
+            (rank > 0).then_some(&h_proj_cpu[..num_pred * rank]),
+            (rank > 0).then_some(&pred_cb_cpu[..]),
+            (rank > 0).then_some(&succ_cb_cpu[..]),
+            anchor,
+            num_pred,
+            budget,
+            vocab,
+            rank,
+            top_k,
+            mult,
+            softcap,
+            softcap_after,
+            min_logp,
+        );
+        let meta = t_meta.to_u32()?;
+        let got_len = meta[0] as usize;
+        let got_max_d = meta[1] as usize;
+        assert_eq!(got_len, exp_tok.len(), "{label}: tree_len mismatch");
+        assert_eq!(got_max_d, exp_max_d, "{label}: max_depth mismatch");
+        assert_eq!(
+            &t_tok.to_u32()?[..got_len],
+            &exp_tok[..],
+            "{label}: tokens mismatch"
+        );
+        assert_eq!(
+            &t_par.to_u32()?[..got_len],
+            &exp_par[..],
+            "{label}: parents mismatch"
+        );
+        assert_eq!(
+            &t_dep.to_u32()?[..got_len],
+            &exp_dep[..],
+            "{label}: depths mismatch"
+        );
+        assert_eq!(
+            &t_msk.to_u32()?[..got_len],
+            &exp_msk[..],
+            "{label}: masks mismatch"
+        );
+        if label == "rank256_before_cap" {
+            assert!(
+                got_max_d + 1 < got_len,
+                "expected genuine branching in {label}, got linear len={got_len} max_d={got_max_d}"
+            );
+        }
+        if label == "pruned_keeps_first_child" {
+            assert_eq!(got_len, 2, "step 0 must always retain at least one child");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_qkv_tree_matches_cpu() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let m = 16usize;
+    let (pos0, slots) = (250usize, 257usize); // pos0 + 0..16 wraps around 257
+    let parents: [u32; 16] = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 7, 7, 8, 10, 11];
+    let mut depths = [0u32; 16];
+    for i in 1..m {
+        depths[i] = depths[parents[i] as usize] + 1;
+    }
+
+    let (q, k, v, a, b) = (
+        data(m * Q, 11),
+        data(m * KV, 22),
+        data(m * KV, 33),
+        data(128, 44),
+        data(128, 55),
+    );
+    let upload = |vals: &[f32]| Tensor::from_f32(&ctx, vals, &[vals.len()]);
+    let (tk, tv, ta, tb) = (upload(&k)?, upload(&v)?, upload(&a)?, upload(&b)?);
+    let t_depths =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&depths), &[m], DType::U32)?;
+
+    for rotate in [false, true] {
+        let tq = upload(&q)?;
+        let kc = Tensor::zeros(&ctx, &[slots, KV], DType::F16)?;
+        let vc = Tensor::zeros(&ctx, &[slots, KV], DType::F16)?;
+        let p = ctx.begin()?;
+        p.dispatch_at(
+            &ctx.pipeline("glimmer_qkv_tree", "", MslVersion::V3_1)?,
+            &[
+                tq.binding(),
+                tk.binding(),
+                tv.binding(),
+                ta.binding(),
+                tb.binding(),
+                kc.binding(),
+                vc.binding(),
+                t_depths.binding(),
+            ],
+            &[&u32_bytes(pos0), &u32_bytes(slots), &u32_bytes(rotate as usize)],
+            Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.commit_wait()?;
+
+        let reference = |x: &[f32], w: &[f32], width: usize| {
+            let mut y = Vec::with_capacity(x.len());
+            for (head_idx, xs) in x.chunks_exact(128).enumerate() {
+                let row = (head_idx * 128) / width;
+                let rope_pos = pos0 + depths[row] as usize;
+                let mut out = rmsnorm(xs, w, 128, 1e-5);
+                if rotate {
+                    for (i, pair) in out.chunks_exact_mut(2).enumerate() {
+                        let theta = rope_pos as f32
+                            * 500000_f32.powf(-(i as f32) / 64.);
+                        let (s, c) = theta.sin_cos();
+                        (pair[0], pair[1]) =
+                            (c * pair[0] - s * pair[1], s * pair[0] + c * pair[1]);
+                    }
+                }
+                y.extend(out);
+            }
+            y
+        };
+        assert_close(&tq.to_f32()?, &reference(&q, &a, Q), 2e-4, 2e-4);
+        let keys = reference(&k, &b, KV);
+        let written: std::collections::HashSet<usize> =
+            (0..m).map(|r| (pos0 + r) % slots).collect();
+        for row in 0..m {
+            let start = ((pos0 + row) % slots) * KV;
+            assert_close(
+                &kc.view(start, &[KV])?.to_f32()?,
+                &keys[row * KV..][..KV],
+                1e-3,
+                1e-3,
+            );
+            for (actual, &input) in
+                vc.view(start, &[KV])?.to_f32()?.into_iter().zip(&v[row * KV..])
+            {
+                let nearest = f16::from_f32(input);
+                let bits = f16::from_f32(actual).to_bits();
+                assert!(
+                    bits == nearest.to_bits()
+                        || (nearest.to_f32().abs() > input.abs()
+                            && bits + 1 == nearest.to_bits()),
+                    "wrong FP16 cache value {actual} for {input}"
+                );
+            }
+        }
+        // Spot-check that unwritten slots stay zeroed.
+        for slot in [0usize, 100, (pos0 + m) % slots, pos0 - 1] {
+            if !written.contains(&slot) {
+                assert!(
+                    kc.view(slot * KV, &[KV])?.to_f32()?.iter().all(|&x| x == 0.0),
+                    "untouched k slot {slot} modified"
+                );
+                assert!(
+                    vc.view(slot * KV, &[KV])?.to_f32()?.iter().all(|&x| x == 0.0),
+                    "untouched v slot {slot} modified"
+                );
+            }
+        }
+    }
+
+    // Bit-identity with `glimmer_qkv` when depths are linear [0..m].
+    let lin_depths: [u32; 16] = std::array::from_fn(|i| i as u32);
+    let t_lin_depths = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&lin_depths),
+        &[m],
+        DType::U32,
+    )?;
+    for rotate in [false, true] {
+        let tq_tree = upload(&q)?;
+        let tq_lin = upload(&q)?;
+        let kc_tree = Tensor::zeros(&ctx, &[slots, KV], DType::F16)?;
+        let vc_tree = Tensor::zeros(&ctx, &[slots, KV], DType::F16)?;
+        let kc_lin = Tensor::zeros(&ctx, &[slots, KV], DType::F16)?;
+        let vc_lin = Tensor::zeros(&ctx, &[slots, KV], DType::F16)?;
+        let p = ctx.begin()?;
+        p.dispatch_at(
+            &ctx.pipeline("glimmer_qkv_tree", "", MslVersion::V3_1)?,
+            &[
+                tq_tree.binding(),
+                tk.binding(),
+                tv.binding(),
+                ta.binding(),
+                tb.binding(),
+                kc_tree.binding(),
+                vc_tree.binding(),
+                t_lin_depths.binding(),
+            ],
+            &[&u32_bytes(pos0), &u32_bytes(slots), &u32_bytes(rotate as usize)],
+            Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.dispatch_at(
+            &ctx.pipeline("glimmer_qkv", "", MslVersion::V3_1)?,
+            &[
+                tq_lin.binding(),
+                tk.binding(),
+                tv.binding(),
+                ta.binding(),
+                tb.binding(),
+                kc_lin.binding(),
+                vc_lin.binding(),
+            ],
+            &[&u32_bytes(pos0), &u32_bytes(slots), &u32_bytes(rotate as usize)],
+            Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.commit_wait()?;
+        let qt: Vec<u32> =
+            tq_tree.to_f32()?.into_iter().map(f32::to_bits).collect();
+        let ql: Vec<u32> =
+            tq_lin.to_f32()?.into_iter().map(f32::to_bits).collect();
+        assert_eq!(qt, ql, "qkv_tree vs qkv q bits differ (rotate={rotate})");
+        assert_eq!(
+            kc_tree.contents(),
+            kc_lin.contents(),
+            "qkv_tree vs qkv k_cache bits differ (rotate={rotate})"
+        );
+        assert_eq!(
+            vc_tree.contents(),
+            vc_lin.contents(),
+            "qkv_tree vs qkv v_cache bits differ (rotate={rotate})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_kv_compact_tree_matches_cpu() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let pipe = ctx.pipeline("glimmer_kv_compact_tree", "", MslVersion::V3_1)?;
+
+    // Global (non-wrapping), small local ring wraparound, full WINDOW ring wraparound,
+    // overlapping shifts (src_j == dst_{j+1}), identity prefix, and keep_len == 1 no-op.
+    let cases: &[(&str, usize, usize, &[u32])] = &[
+        ("global_overlap", 64, 20, &[0, 2, 3, 4, 7, 11, 15]),
+        ("small_ring_wrap", 32, 26, &[0, 2, 3, 5, 8, 12, 15]),
+        ("window_ring_wrap", WINDOW + VERIFY, WINDOW + VERIFY - 5, &[0, 1, 4, 5, 9, 14]),
+        ("keep_one_noop", 32, 30, &[0]),
+    ];
+
+    for &(label, slots, pos0, path) in cases {
+        let mut k_cpu: Vec<u16> = (0..slots * KV)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 4) ^ 0x1234) & 0xffff) as u16)
+            .collect();
+        let mut v_cpu: Vec<u16> = (0..slots * KV)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 3) ^ 0x5678) & 0xffff) as u16)
+            .collect();
+
+        let kc = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&k_cpu),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let vc = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&v_cpu),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let t_path = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(path),
+            &[path.len()],
+            DType::U32,
+        )?;
+
+        let p = ctx.begin()?;
+        p.dispatch_at(
+            &pipe,
+            &[kc.binding(), vc.binding(), t_path.binding()],
+            &[&u32_bytes(pos0), &u32_bytes(slots), &u32_bytes(path.len())],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.commit_wait()?;
+
+        // Plain-Rust CPU reference matching in-place ascending compaction.
+        for (j, &src_node) in path.iter().enumerate().skip(1) {
+            if src_node as usize != j {
+                let src_slot = (pos0 + src_node as usize) % slots;
+                let dst_slot = (pos0 + j) % slots;
+                for d in 0..KV {
+                    k_cpu[dst_slot * KV + d] = k_cpu[src_slot * KV + d];
+                    v_cpu[dst_slot * KV + d] = v_cpu[src_slot * KV + d];
+                }
+            }
+        }
+
+        let k_got: &[u16] = bytemuck::cast_slice(kc.contents());
+        let v_got: &[u16] = bytemuck::cast_slice(vc.contents());
+        assert_eq!(k_got, &k_cpu[..], "{label}: k_cache compaction mismatch");
+        assert_eq!(v_got, &v_cpu[..], "{label}: v_cache compaction mismatch");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_aux_compact_tree_matches_cpu() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let pipe = ctx.pipeline("glimmer_aux_compact_tree", "", MslVersion::V3_1)?;
+
+    // Realistic Glimmer DFlash-2 width (5 tapped layers * H BF16s = 16,640 u32s/row),
+    // plus non-multiple-of-256 tail widths and keep_len == 1 no-op.
+    let cases: &[(&str, usize, &[u32])] = &[
+        ("dflash2_full_width_overlap", (5 * H) / 2, &[0, 2, 3, 4, 7, 11, 15]),
+        ("non_mult_256_width", 300, &[0, 1, 4, 15]),
+        ("small_tail_width", 13, &[0, 5, 6, 10]),
+        ("keep_one_noop", 300, &[0]),
+    ];
+
+    for &(label, row_u32s, path) in cases {
+        let rows = 16usize;
+        let mut aux_cpu = Vec::with_capacity(rows * row_u32s);
+        for r in 0..rows {
+            for c in 0..row_u32s {
+                aux_cpu.push(((r as u32) << 20) ^ (c as u32) ^ 0xA5A5_1357);
+            }
+        }
+        let aux = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&aux_cpu),
+            &[rows * row_u32s],
+            DType::U32,
+        )?;
+        let t_path = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(path),
+            &[path.len()],
+            DType::U32,
+        )?;
+
+        let p = ctx.begin()?;
+        p.dispatch_at(
+            &pipe,
+            &[aux.binding(), t_path.binding()],
+            &[&u32_bytes(row_u32s), &u32_bytes(path.len())],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+        )?;
+        p.commit_wait()?;
+
+        for (j, &src_node) in path.iter().enumerate().skip(1) {
+            if src_node as usize != j {
+                let src_off = (src_node as usize) * row_u32s;
+                let dst_off = j * row_u32s;
+                for c in 0..row_u32s {
+                    aux_cpu[dst_off + c] = aux_cpu[src_off + c];
+                }
+            }
+        }
+
+        let got = aux.to_u32()?;
+        assert_eq!(got, aux_cpu, "{label}: aux compaction mismatch");
+    }
     Ok(())
 }
 
@@ -1303,7 +2033,7 @@ fn glimmer_prefill_attn_mu_matches_cpu() -> Result<()> {
 
         let p = ctx.begin()?;
         inkling2::glimmer_attention(
-            &ctx, &p, &q, &k, &v, &gate, &out, &partial, rows, pos, 0, true,
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &partial, rows, pos, 0, true,
         )?;
         p.commit_wait()?;
         let got = out.to_f32()?;
@@ -1409,8 +2139,8 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
             for l in 0..GLOBAL_LAYERS {
                 let p = ctx.begin()?;
                 inkling2::glimmer_attention(
-                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, ROWS, pos, 0,
-                    true,
+                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, &partial, ROWS,
+                    pos, 0, true,
                 )?;
                 p.commit_wait()?;
             }

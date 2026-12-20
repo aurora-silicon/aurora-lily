@@ -8,7 +8,7 @@
 //   3. `glimmer_attn_gqa16_tree_pack_q` + `glimmer_attn_gqa16_tree_m4`:
 //      256-thread NB=1 Ozaki FP32-accurate NAX Split-K global attention with
 //      16-bit intra-block ancestor mask (`tree_masks[r]`).
-//   4. `glimmer_attn_split_tree`: local SWA (window=4096) Split-K attention
+//   4. `glimmer_attn_split_tree`: local SWA (window=2048) Split-K attention
 //      with `tree_depths[r]` window start and `tree_masks[r]` ancestor mask.
 //   5. `glimmer_kv_compact_tree` + `glimmer_aux_compact_tree`: in-place
 //      ascending-order compaction of accepted tree path slots `[0, n1, ..., nk-1]`
@@ -231,6 +231,14 @@ void main() {
 // Params:  8 pos0, 9 slots, 10 local.
 // Grid:    (9, m, 1), threadgroup: (128, 1, 1).
 #ifdef KERNEL_glimmer_qkv_tree
+// Parameter-only helper keeps glslang's `NoContraction` contained to `angle`
+// instead of tainting buffer-derived FMA contractions (`common.glsl`), matching
+// `glimmer_qkv` bit-for-bit on linear paths.
+vec2 qkv_tree_rope_angle(vec2 a, vec2 turns) {
+    precise vec2 angle = (a - turns * 6.28125) - turns * 0.001935307179586477;
+    return angle;
+}
+
 void main() {
     const uint row = gl_WorkGroupID.y;
     const uint head = gl_WorkGroupID.x * 4u + gl_SubgroupID;
@@ -254,7 +262,7 @@ void main() {
     if (local) {
         vec2 a = float(rope_pos) * pow(vec2(500000.0), -(2.0 * float(lane) + vec2(0, 1)) / 64.0);
         vec2 turns = round(a * 0.15915494309189535);
-        precise vec2 angle = (a - turns * 6.28125) - turns * 0.001935307179586477;
+        vec2 angle = qkv_tree_rope_angle(a, turns);
         x = x * cos(angle).xxyy + x.yxwz * sin(angle).xxyy * vec4(-1, 1, -1, 1);
     }
     if (query) F32x4(arg(0)).v[i] = x;
@@ -268,6 +276,7 @@ void main() {
 #if defined(KERNEL_glimmer_attn_gqa16_tree_pack_q) || defined(KERNEL_glimmer_attn_gqa16_tree_m4)
 #define AD 128u
 #define BQ 16u
+// Matches `glimmer_attn.comp` BK = 32u reduction order for bit-exact linear parity.
 #define BK 32u
 #define OZAKI_SCALE 2048.0
 #define OZAKI_INV (1.0 / 2048.0)
@@ -637,7 +646,7 @@ void main() {
 #endif
 
 // ===========================================================================
-// 4. Tree-masked Local SWA (window = 4096) Split-K Attention
+// 4. Tree-masked Local SWA (window = 2048) Split-K Attention
 // ===========================================================================
 // Buffers: 0 q [m, 32, 128] f32, 1 k_cache [slots, 2, 128] f16,
 //          2 v_cache [slots, 2, 128] f16, 3 partial [m, 32, chunks, 130] f32,
