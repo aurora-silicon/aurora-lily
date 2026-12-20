@@ -500,7 +500,7 @@ void main() {
 #ifdef EXPERT_R
 // One byte selects two exact E2M1 half-float values (low nibble in the low
 // 16 bits, high nibble in the high 16 bits). Build the 256-entry table in
-// workgroup shared memory once per dispatch to avoid the 1 KB Function-scope
+// workgroup shared memory once per workgroup to avoid the 1 KB Function-scope
 // array spill that a shader-scope constant initializer lowers to under glslc.
 shared uint sh_pairs[256];
 uint e2m1_half(uint n) {

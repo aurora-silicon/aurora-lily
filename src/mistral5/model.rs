@@ -34,37 +34,46 @@ const KV_WIDTHS: [usize; 3] = [256, 256, 128];
 const LAYER_BYTES: usize = (256 + 256 + 128) * 4;
 const TOKEN_BYTES: usize = 8 * LAYER_BYTES;
 
-fn parse_row_factor(var: &str) -> usize {
+fn parse_row_factor_override(var: &str) -> Option<usize> {
     match std::env::var(var).ok().as_deref() {
-        None | Some("") | Some("1") => 1,
-        Some("2") => 2,
-        Some("4") => 4,
+        None | Some("") => None,
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("4") => Some(4),
         Some(other) => {
-            eprintln!("{var}={other}: unknown value (expected 1, 2, or 4), using 1");
-            1
+            eprintln!(
+                "{var}={other}: unknown value (expected 1, 2, or 4), using default"
+            );
+            None
         }
     }
 }
 
 /// Output rows per subgroup for decode `nano_linear` (`LILY_NANO_LINEAR_R`:
-/// `1`, `2`, or `4`; default `1` until measured across target GPUs).
-fn nano_linear_r() -> usize {
-    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *R.get_or_init(|| parse_row_factor("LILY_NANO_LINEAR_R"))
+/// `1`, `2`, or `4`; default `2` on matrix-unit GPUs, `1` elsewhere).
+fn nano_linear_r(ctx: &MetalContext) -> usize {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_row_factor_override("LILY_NANO_LINEAR_R"))
+        .unwrap_or(if ctx.matrix_units() { 2 } else { 1 })
 }
 
 /// Output rows per subgroup for decode `nano_gdp_proj1` (`LILY_NANO_GDP_R`:
-/// `1`, `2`, or `4`; default `1` until measured across target GPUs).
-fn nano_gdp_r() -> usize {
-    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *R.get_or_init(|| parse_row_factor("LILY_NANO_GDP_R"))
+/// `1`, `2`, or `4`; default `2` on matrix-unit GPUs, `1` elsewhere).
+fn nano_gdp_r(ctx: &MetalContext) -> usize {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_row_factor_override("LILY_NANO_GDP_R"))
+        .unwrap_or(if ctx.matrix_units() { 2 } else { 1 })
 }
 
 /// Output rows per subgroup for decode `nano_expert` (`LILY_NANO_EXPERT_R`:
-/// `1`, `2`, or `4`; default `1` until measured across target GPUs).
+/// `1`, `2`, or `4`; default `4`).
 fn nano_expert_r() -> usize {
-    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *R.get_or_init(|| parse_row_factor("LILY_NANO_EXPERT_R"))
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    OVERRIDE
+        .get_or_init(|| parse_row_factor_override("LILY_NANO_EXPERT_R"))
+        .unwrap_or(4)
 }
 
 // Each pending token plus one draft needs two activation rows and one
@@ -1073,7 +1082,7 @@ impl Graph<'_> {
             );
         }
         if rows == 1 {
-            let r = nano_linear_r();
+            let r = nano_linear_r(self.ctx);
             let (name, param5, gx) = match r {
                 2 => ("nano_linear_r2", n, n.min(131072).div_ceil(8)),
                 4 => ("nano_linear_r4", n, n.min(131072).div_ceil(16)),
@@ -1123,7 +1132,7 @@ impl Graph<'_> {
     fn gdp_inputs(&self, s: &Scratch, a: &Projections, m: &Gdp) -> Result<()> {
         if self.rows <= 4 {
             let (name, gx) = if self.rows == 1 {
-                match nano_gdp_r() {
+                match nano_gdp_r(self.ctx) {
                     2 => ("nano_gdp_proj1_r2", 18528 / 8),
                     4 => ("nano_gdp_proj1_r4", 18528 / 16),
                     _ => ("nano_gdp_proj1", 18528 / 4),
