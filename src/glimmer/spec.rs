@@ -249,7 +249,9 @@ impl Glimmer {
         let base = if let Some(token) = first {
             let mut ids = [d.config.mask_token_id; VERIFY];
             ids[0] = token;
-            ds.block_ids.write_bytes(bytemuck::cast_slice(&ids))?;
+            ds.block_ids
+                .view(0, &[VERIFY])?
+                .write_bytes(bytemuck::cast_slice(&ids))?;
             Pos::host(s.pos)
         } else {
             let draws = sc.draws.view(0, &[rows])?;
@@ -305,5 +307,200 @@ impl Glimmer {
             &sc.dequant,
         )?;
         p.end()
+    }
+
+    /// Runtime escape hatch for batched DFlash2 drafting (`LILY_BATCH_DFLASH2=0`
+    /// falls back to per-session `draft_initial`).
+    fn batch_dflash2_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("LILY_BATCH_DFLASH2").is_none_or(|v| v != "0")
+        })
+    }
+
+    /// Run DFlash2 for `2..=DEFAULT_MAX_BATCH` concurrent sessions in one shared
+    /// GPU pass: one weight read for all 5 assistant layers (`batch * 16` rows)
+    /// and one weight read for `lm_head` (`sum(n_i) <= 15` rows).
+    pub(super) fn draft_batch_assistant(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        requests: &mut [crate::engine::DraftRequest<'_, State>],
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        if !Self::batch_dflash2_enabled() || requests.len() < 2 {
+            return Ok(None);
+        }
+        let Some(d) = self.draft.as_ref() else {
+            return Ok(None);
+        };
+        let max_batch = match sc.draft.as_ref() {
+            Some(ds) => ds.max_batch,
+            None => return Ok(None),
+        };
+        if requests.len() > max_batch {
+            return Ok(None);
+        }
+
+        // Compute clipped draft counts and verify total predictions fit in one
+        // shared lm_head + proposals buffer (`<= VERIFY - 1 = 15`).
+        let mut counts = Vec::with_capacity(requests.len());
+        let mut active: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut total_pred = 0usize;
+        for (idx, req) in requests.iter().enumerate() {
+            let n = req
+                .drafts
+                .min(self.max_drafts())
+                .min(self.context.saturating_sub(req.state.pos + 1));
+            if n > 0 {
+                ensure!((req.first as usize) < VOCAB, "invalid Glimmer anchor");
+                if req.state.draft.is_none() {
+                    return Ok(None);
+                }
+                active.push(idx);
+                total_pred += n;
+            }
+            counts.push(n);
+        }
+        if active.len() < 2 || total_pred >= VERIFY {
+            return Ok(None);
+        }
+
+        for &idx in &active {
+            crate::engine::rows::ensure_slot(
+                self,
+                ctx,
+                sc,
+                crate::engine::CountsSlot::Batch(requests[idx].slot),
+            )?;
+            sc.sessions[requests[idx].slot].staged.clear();
+        }
+        for (idx, req) in requests.iter().enumerate() {
+            if counts[idx] == 0 {
+                crate::engine::rows::ensure_slot(
+                    self,
+                    ctx,
+                    sc,
+                    crate::engine::CountsSlot::Batch(req.slot),
+                )?;
+                sc.sessions[req.slot].staged.clear();
+            }
+        }
+
+        let ds = sc.draft.as_ref().context("missing assistant scratch")?;
+        let batch = active.len();
+        let total_block_rows = batch * VERIFY;
+
+        // Pack `[anchor_bi, mask, ..., mask]` for every active session.
+        let mut ids = vec![d.config.mask_token_id; total_block_rows];
+        for (bi, &idx) in active.iter().enumerate() {
+            ids[bi * VERIFY] = requests[idx].first;
+        }
+        ds.block_ids
+            .view(0, &[total_block_rows])?
+            .write_bytes(bytemuck::cast_slice(&ids))?;
+
+        let state_pos: Vec<(&crate::dflash2::DFlash2State, usize)> = active
+            .iter()
+            .map(|&idx| {
+                let s = &requests[idx].state;
+                (s.draft.as_ref().expect("checked above"), s.pos)
+            })
+            .collect();
+
+        let p = ctx.begin_concurrent()?;
+        p.set_short();
+        gemma4::embed(
+            ctx,
+            &p,
+            &self.embed,
+            &ds.block_ids.view(0, &[total_block_rows])?,
+            &sc.x,
+            total_block_rows,
+            1.,
+        )?;
+        p.memory_barrier()?;
+        glm53::to_bf16(ctx, &p, &sc.x, &ds.x, total_block_rows * H)?;
+        p.memory_barrier()?;
+
+        let all_norm = d.encode_draft_block_body_batch(
+            ctx,
+            &p,
+            &state_pos,
+            ds,
+            0,
+            &sc.dequant,
+        )?;
+
+        // Gather each active session's prediction rows into contiguous F32 `sc.x`.
+        let mut pred_offs = Vec::with_capacity(batch);
+        let mut off = 0usize;
+        for (bi, &idx) in active.iter().enumerate() {
+            let n = counts[idx];
+            pred_offs.push(off);
+            let pred_bi = all_norm.view((bi * VERIFY + 1) * H, &[n, H])?;
+            let x_dst = sc.x.view(off * H, &[n * H])?;
+            df::cast_bf16_to_f32(ctx, &p, &pred_bi, &x_dst, n * H)?;
+            off += n;
+        }
+        p.memory_barrier()?;
+
+        // Project all `total_pred` rows through `lm_head` in ONE shared weight read.
+        let all_logits = ds.pred_logits.view(0, &[total_pred * VOCAB])?;
+        glm53::GemvMode::WideVerify.sets_chunked(
+            ctx,
+            &p,
+            &[(&self.output, &all_logits)],
+            &sc.x,
+            total_pred,
+        )?;
+
+        // Run selector tail per session directly into each session's `DraftDists`.
+        for (bi, &idx) in active.iter().enumerate() {
+            let n = counts[idx];
+            let pred_off = pred_offs[bi];
+            let req = &requests[idx];
+            let state = req.state.draft.as_ref().expect("checked above");
+            let pred_bi = all_norm.view((bi * VERIFY + 1) * H, &[n, H])?;
+            let logits_bi = ds.pred_logits.view(pred_off * VOCAB, &[n * VOCAB])?;
+            let blk_ids_bi = ds.block_ids.view(bi * VERIFY, &[VERIFY])?;
+            let out_tok = sc.proposals.view(pred_off, &[n])?;
+            let out_prob = sc.probs.view(pred_off, &[n])?;
+            d.encode_draft_block_tail(
+                ctx,
+                &p,
+                ds,
+                &pred_bi,
+                &logits_bi,
+                df::TopkLayout::Full,
+                &blk_ids_bi,
+                n,
+                &req.params,
+                state.next_rng_step(n),
+                &out_tok,
+                &out_prob,
+                &sc.sessions[req.slot].dists,
+                &sc.dequant,
+            )?;
+            if bi + 1 < batch {
+                p.memory_barrier()?;
+            }
+        }
+        p.end()?.commit()?.wait()?;
+
+        let gate = VerifyCost::DEFAULT.gate(self.draft_gate, self.draft.as_ref());
+        let mut results = vec![Vec::new(); requests.len()];
+        for (bi, &idx) in active.iter().enumerate() {
+            let n = counts[idx];
+            let pred_off = pred_offs[bi];
+            let slot = requests[idx].slot;
+            let prop_v = sc.proposals.view(pred_off, &[n])?;
+            let prob_v = sc.probs.view(pred_off, &[n])?;
+            results[idx] = Proposals::new(&prop_v, &prob_v).stage(
+                n,
+                gate,
+                &mut sc.sessions[slot].staged,
+            )?;
+        }
+        Ok(Some(results))
     }
 }
