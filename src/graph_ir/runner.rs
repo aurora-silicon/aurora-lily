@@ -3,7 +3,7 @@
 //! Loads weights directly through [`crate::weights::Loader`] (supporting both
 //! MLX 4/6/8-bit affine triples and raw BF16 matrices), allocates per-attention
 //! KV caches and reusable scratch buffers on [`MetalContext`], and dispatches
-//! Lily's native Vulkan/Metal kernels.
+//! Lily's native Vulkan (Borealis) kernels.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,15 +11,12 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::bf16;
-#[cfg(target_os = "macos")]
-use objc2_metal::MTLBuffer as _;
 
-use crate::gguf::GgmlType;
+use crate::gguf::{self, GgmlType, Gguf};
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
 use crate::kernels::attention::{self, KvCache, KvFormat};
-#[cfg(target_os = "linux")]
 use crate::kernels::mlx_ext;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::kernels::{Rope, elementwise, gemm, moe, norm, quant, qwen_gguf, skinny};
@@ -33,6 +30,22 @@ use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights}
 /// short prompts without allocating massive BF16 dequant staging buffers.
 pub(crate) const PREFILL_CHUNK: usize = 64;
 
+/// Scheduling parameters for chunked prefill and batched decode execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillBatchConfig {
+    /// Tokens processed per forward chunk (`1..=PREFILL_CHUNK`).
+    pub chunk_size: usize,
+    /// Optional hint for concurrent decode batching (reserved for callers
+    /// batching multiple requests over shared weights).
+    pub decode_batch_hint: usize,
+}
+
+impl Default for PrefillBatchConfig {
+    fn default() -> Self {
+        Self { chunk_size: PREFILL_CHUNK, decode_batch_hint: 1 }
+    }
+}
+
 /// Summary returned by [`GraphRunner::smoke_test`].
 #[derive(Clone, Debug)]
 pub struct SmokeReport {
@@ -43,15 +56,35 @@ pub struct SmokeReport {
     pub top5: Vec<(u32, f32)>,
 }
 
-/// Embedding table storage: raw BF16 (GPU gather) or MLX affine (CPU row
-/// dequant + native quantized `lm_head` when tied).
+/// Embedding table storage: raw BF16 (GPU gather), MLX affine, or raw GGUF.
 enum EmbedTable {
     Bf16(Tensor),
     Affine(QuantWeights),
+    Gguf(QWeight),
 }
 
 struct LoadedLayer {
     ops: Vec<LoadedOp>,
+}
+
+struct LoadedGdn {
+    qkv: LinearWeights,
+    gate: LinearWeights,
+    alpha: LinearWeights,
+    beta: LinearWeights,
+    out: LinearWeights,
+    /// F32 `[qkv_dim * conv_kernel]` tap-major causal depthwise conv weights.
+    conv_w: Vec<f32>,
+    /// F32 `[v_heads]` `A_log` decay parameter.
+    ssm_a: Vec<f32>,
+    /// F32 `[v_heads]` dt bias.
+    dt_bias: Vec<f32>,
+    /// F32 `[head_dim]` output gated RMSNorm weights.
+    norm_w: Vec<f32>,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+    eps: f32,
 }
 
 struct LoadedMoe {
@@ -110,6 +143,7 @@ enum LoadedOp {
     },
     GqaAttention {
         kv_index: usize,
+        shared_kv: bool,
         q: String,
         k: String,
         v: String,
@@ -120,6 +154,7 @@ enum LoadedOp {
         scale: f32,
         sliding_window: Option<usize>,
         logit_softcap: Option<f32>,
+        gate: Option<String>,
     },
     SiluMul {
         gate: String,
@@ -130,6 +165,22 @@ enum LoadedOp {
         gate: String,
         up: String,
         output: String,
+    },
+    SigmoidMul {
+        input: String,
+        gate: String,
+        output: String,
+    },
+    SquaredRelu {
+        input: String,
+        output: String,
+        tanh_clamp_scale: Option<f32>,
+    },
+    GdnBlock {
+        gdn_index: usize,
+        input: String,
+        output: String,
+        gdn: Box<LoadedGdn>,
     },
     Add {
         a: String,
@@ -269,6 +320,77 @@ impl ActPool {
     }
 }
 
+/// Per-layer recurrent state for a [`GraphOp::GdnBlock`] layer.
+pub(crate) struct GdnState {
+    /// FP32 recurrent state `[v_heads, head_dim, head_dim]`.
+    pub(crate) state: Tensor,
+    /// FP32 causal conv window `[qkv_dim, conv_kernel - 1]` (oldest first).
+    pub(crate) conv: Tensor,
+    pub(crate) qkv_dim: usize,
+    pub(crate) conv_len: usize,
+    pub(crate) v_heads: usize,
+    pub(crate) head_dim: usize,
+}
+
+impl GdnState {
+    pub(crate) fn new(
+        ctx: &MetalContext,
+        qkv_dim: usize,
+        conv_kernel: usize,
+        v_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self> {
+        let conv_len = conv_kernel.saturating_sub(1);
+        Ok(Self {
+            state: Tensor::zeros(ctx, &[v_heads, head_dim, head_dim], DType::F32)?,
+            conv: Tensor::zeros(ctx, &[qkv_dim, conv_len.max(1)], DType::F32)?,
+            qkv_dim,
+            conv_len,
+            v_heads,
+            head_dim,
+        })
+    }
+
+    pub(crate) fn reset(&self) -> Result<()> {
+        let z_s = vec![0u8; self.state.byte_len()];
+        self.state.write_bytes(&z_s)?;
+        let z_c = vec![0u8; self.conv.byte_len()];
+        self.conv.write_bytes(&z_c)?;
+        Ok(())
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.state.byte_len() + self.conv.byte_len()
+    }
+
+    pub(crate) fn snapshot_host(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((self.state.raw_bytes().to_vec(), self.conv.raw_bytes().to_vec()))
+    }
+
+    pub(crate) fn restore_host(
+        &self,
+        state_bytes: &[u8],
+        conv_bytes: &[u8],
+    ) -> Result<()> {
+        self.state.write_bytes(state_bytes)?;
+        self.conv.write_bytes(conv_bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn copy_from(&self, src: &Self) -> Result<()> {
+        ensure!(
+            self.qkv_dim == src.qkv_dim
+                && self.conv_len == src.conv_len
+                && self.v_heads == src.v_heads
+                && self.head_dim == src.head_dim,
+            "GDN state shape mismatch"
+        );
+        self.state.write_bytes(src.state.raw_bytes())?;
+        self.conv.write_bytes(src.conv.raw_bytes())?;
+        Ok(())
+    }
+}
+
 /// Loaded immutable weights and compiled schedule for a [`ModelGraphSpec`],
 /// shared by [`GraphRunner`] and [`crate::graph_ir::GraphModel`].
 pub(crate) struct LoadedGraph {
@@ -277,8 +399,10 @@ pub(crate) struct LoadedGraph {
     final_norm: Tensor,
     lm_head: Option<LinearWeights>,
     layers: Vec<LoadedLayer>,
-    /// `(num_kv_heads, head_dim)` for each `GqaAttention` op in layer order.
+    /// `(num_kv_heads, head_dim)` for each unique KV cache in layer order.
     pub(crate) kv_shapes: Vec<(usize, usize)>,
+    /// `(qkv_dim, conv_kernel, v_heads, head_dim)` for each `GdnBlock` layer.
+    pub(crate) gdn_shapes: Vec<(usize, usize, usize, usize)>,
     pub(crate) max_nq: usize,
     pub(crate) max_hd: usize,
     pub(crate) max_dequant_elems: usize,
@@ -347,6 +471,7 @@ pub struct GraphRunner {
     max_seq: usize,
     pos: usize,
     kv_caches: Vec<AttentionState>,
+    gdn_states: Vec<GdnState>,
     exec: ExecScratch,
     logits_buf: Tensor,
 }
@@ -412,6 +537,8 @@ impl LoadedGraph {
 
         let mut layers = Vec::with_capacity(spec.dims.num_layers);
         let mut kv_shapes = Vec::new();
+        let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
+        let mut gdn_shapes = Vec::new();
         let mut max_dequant_elems = h * h;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
@@ -563,13 +690,27 @@ impl LoadedGraph {
                         scale,
                         sliding_window,
                         logit_softcap,
+                        gate,
+                        kv_source_layer,
                     } => {
-                        let kv_index = kv_shapes.len();
-                        kv_shapes.push((*num_kv_heads, *head_dim));
+                        let (kv_index, shared_kv) = if let Some(src) = kv_source_layer {
+                            let idx = *layer_to_kv.get(src).with_context(|| {
+                                format!(
+                                    "layer {layer_idx}: kv_source_layer {src} has no KV cache"
+                                )
+                            })?;
+                            (idx, true)
+                        } else {
+                            let idx = kv_shapes.len();
+                            kv_shapes.push((*num_kv_heads, *head_dim));
+                            layer_to_kv.insert(layer_idx, idx);
+                            (idx, false)
+                        };
                         max_nq = max_nq.max(*num_q_heads);
                         max_hd = max_hd.max(*head_dim);
                         LoadedOp::GqaAttention {
                             kv_index,
+                            shared_kv,
                             q: q.clone(),
                             k: k.clone(),
                             v: v.clone(),
@@ -581,6 +722,7 @@ impl LoadedGraph {
                                 .unwrap_or_else(|| 1.0 / (*head_dim as f32).sqrt()),
                             sliding_window: *sliding_window,
                             logit_softcap: *logit_softcap,
+                            gate: gate.clone(),
                         }
                     }
                     GraphOp::SiluMul { gate, up, output } => LoadedOp::SiluMul {
@@ -593,6 +735,127 @@ impl LoadedGraph {
                         up: up.clone(),
                         output: output.clone(),
                     },
+                    GraphOp::SigmoidMul { input, gate, output } => {
+                        LoadedOp::SigmoidMul {
+                            input: input.clone(),
+                            gate: gate.clone(),
+                            output: output.clone(),
+                        }
+                    }
+                    GraphOp::SquaredRelu { input, output, tanh_clamp_scale } => {
+                        LoadedOp::SquaredRelu {
+                            input: input.clone(),
+                            output: output.clone(),
+                            tanh_clamp_scale: *tanh_clamp_scale,
+                        }
+                    }
+                    GraphOp::GdnBlock {
+                        input,
+                        output,
+                        qkv_weight,
+                        gate_weight,
+                        alpha_weight,
+                        beta_weight,
+                        out_weight,
+                        conv_weight,
+                        ssm_a,
+                        dt_bias,
+                        norm_weight,
+                        k_heads,
+                        v_heads,
+                        head_dim,
+                        conv_kernel,
+                        eps,
+                    } => {
+                        let qkv_dim = (2 * k_heads + v_heads) * head_dim;
+                        let v_dim = v_heads * head_dim;
+                        let gdn_index = gdn_shapes.len();
+                        gdn_shapes.push((qkv_dim, *conv_kernel, *v_heads, *head_dim));
+                        let qkv_f = expand_layer_template(qkv_weight, layer_idx);
+                        let gate_f = expand_layer_template(gate_weight, layer_idx);
+                        let alpha_f = expand_layer_template(alpha_weight, layer_idx);
+                        let beta_f = expand_layer_template(beta_weight, layer_idx);
+                        let out_f = expand_layer_template(out_weight, layer_idx);
+                        let qkv = load_linear_any(
+                            ctx,
+                            &loader,
+                            &[strip_weight_suffix(&qkv_f)],
+                            qkv_dim,
+                            h,
+                        )?;
+                        let gate = load_linear_any(
+                            ctx,
+                            &loader,
+                            &[strip_weight_suffix(&gate_f)],
+                            v_dim,
+                            h,
+                        )?;
+                        let alpha = load_linear_any(
+                            ctx,
+                            &loader,
+                            &[strip_weight_suffix(&alpha_f)],
+                            *v_heads,
+                            h,
+                        )?;
+                        let beta = load_linear_any(
+                            ctx,
+                            &loader,
+                            &[strip_weight_suffix(&beta_f)],
+                            *v_heads,
+                            h,
+                        )?;
+                        let out = load_linear_any(
+                            ctx,
+                            &loader,
+                            &[strip_weight_suffix(&out_f)],
+                            h,
+                            v_dim,
+                        )?;
+                        let conv_w = load_norm_bf16(
+                            ctx,
+                            &loader,
+                            &expand_layer_template(conv_weight, layer_idx),
+                        )?
+                        .to_f32()?;
+                        let ssm_a = load_norm_bf16(
+                            ctx,
+                            &loader,
+                            &expand_layer_template(ssm_a, layer_idx),
+                        )?
+                        .to_f32()?;
+                        let dt_bias = load_norm_bf16(
+                            ctx,
+                            &loader,
+                            &expand_layer_template(dt_bias, layer_idx),
+                        )?
+                        .to_f32()?;
+                        let norm_w = load_norm_bf16(
+                            ctx,
+                            &loader,
+                            &expand_layer_template(norm_weight, layer_idx),
+                        )?
+                        .to_f32()?;
+                        LoadedOp::GdnBlock {
+                            gdn_index,
+                            input: input.clone(),
+                            output: output.clone(),
+                            gdn: Box::new(LoadedGdn {
+                                qkv,
+                                gate,
+                                alpha,
+                                beta,
+                                out,
+                                conv_w,
+                                ssm_a,
+                                dt_bias,
+                                norm_w,
+                                k_heads: *k_heads,
+                                v_heads: *v_heads,
+                                head_dim: *head_dim,
+                                eps: *eps,
+                            }),
+                        }
+                    }
                     GraphOp::Add { a, b, output } => LoadedOp::Add {
                         a: a.clone(),
                         b: b.clone(),
@@ -749,6 +1012,485 @@ impl LoadedGraph {
             lm_head,
             layers,
             kv_shapes,
+            gdn_shapes,
+            max_nq,
+            max_hd,
+            max_dequant_elems,
+        })
+    }
+
+    /// Loads all weights described by `spec` directly from a GGUF file onto `ctx`.
+    pub(crate) fn load_gguf(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+    ) -> Result<Self> {
+        let h = spec.dims.hidden_size;
+        let vocab = spec.dims.vocab_size;
+
+        let embed_q =
+            load_gguf_qweight(ctx, gguf, &spec.embeddings.embed_tokens, vocab, h)?;
+        let embed = EmbedTable::Gguf(embed_q);
+        let final_norm = load_gguf_norm_bf16(ctx, gguf, &spec.embeddings.final_norm)?;
+        let lm_head = match &spec.embeddings.lm_head {
+            Some(name) => Some(LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(ctx, gguf, name, vocab, h)?],
+            })),
+            None => None,
+        };
+
+        let mut layers = Vec::with_capacity(spec.dims.num_layers);
+        let mut kv_shapes = Vec::new();
+        let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
+        let mut gdn_shapes = Vec::new();
+        let max_dequant_elems = h * h;
+        let mut max_nq = spec.dims.num_attention_heads;
+        let mut max_hd = spec.dims.head_dim;
+
+        for (layer_idx, tpl_name) in spec.layer_schedule.iter().enumerate() {
+            let ops_spec = spec.layer_templates.get(tpl_name).with_context(|| {
+                format!("layer {layer_idx}: unknown template {tpl_name:?}")
+            })?;
+            let mut ops = Vec::with_capacity(ops_spec.len());
+            for op in ops_spec {
+                let loaded = match op {
+                    GraphOp::RmsNorm { input, output, weight, eps, zero_centered } => {
+                        let w = load_gguf_norm_bf16(
+                            ctx,
+                            gguf,
+                            &expand_layer_template(weight, layer_idx),
+                        )?;
+                        LoadedOp::RmsNorm {
+                            input: input.clone(),
+                            output: output.clone(),
+                            weight: w,
+                            eps: *eps,
+                            w_bias: if *zero_centered { 1.0 } else { 0.0 },
+                        }
+                    }
+                    GraphOp::Linear {
+                        input,
+                        output,
+                        weight,
+                        bias,
+                        out_features,
+                        in_features,
+                    } => {
+                        let q = load_gguf_qweight(
+                            ctx,
+                            gguf,
+                            &expand_layer_template(weight, layer_idx),
+                            *out_features,
+                            *in_features,
+                        )?;
+                        let b = if let Some(b_tpl) = bias {
+                            Some(load_gguf_norm_bf16(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(b_tpl, layer_idx),
+                            )?)
+                        } else {
+                            None
+                        };
+                        LoadedOp::Linear {
+                            input: input.clone(),
+                            output: output.clone(),
+                            weight: LinearWeights::Gguf(GgufLinear { parts: vec![q] }),
+                            bias: b,
+                        }
+                    }
+                    GraphOp::FusedLinear { input, outputs, weights, in_features } => {
+                        let total_out: usize = outputs.iter().map(|(_, n)| *n).sum();
+                        let mut parts = Vec::with_capacity(weights.len());
+                        for ((_, out_f), w) in outputs.iter().zip(weights.iter()) {
+                            parts.push(load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(w, layer_idx),
+                                *out_f,
+                                *in_features,
+                            )?);
+                        }
+                        LoadedOp::FusedLinear {
+                            input: input.clone(),
+                            outputs: outputs.clone(),
+                            weight: LinearWeights::Gguf(GgufLinear { parts }),
+                            total_out,
+                        }
+                    }
+                    GraphOp::Rope {
+                        q,
+                        k,
+                        head_dim,
+                        num_q_heads,
+                        num_kv_heads,
+                        partial_rotary_factor,
+                    } => {
+                        let rot_raw = ((*head_dim as f32) * partial_rotary_factor)
+                            .round() as usize;
+                        let rot = (rot_raw & !1).clamp(2.min(*head_dim), *head_dim);
+                        LoadedOp::Rope {
+                            q: q.clone(),
+                            k: k.clone(),
+                            head_dim: *head_dim,
+                            num_q_heads: *num_q_heads,
+                            num_kv_heads: *num_kv_heads,
+                            rot,
+                        }
+                    }
+                    GraphOp::QkNorm {
+                        q,
+                        k,
+                        q_weight,
+                        k_weight,
+                        head_dim,
+                        num_q_heads,
+                        num_kv_heads,
+                        eps,
+                        zero_centered,
+                    } => {
+                        let qw = load_gguf_norm_bf16(
+                            ctx,
+                            gguf,
+                            &expand_layer_template(q_weight, layer_idx),
+                        )?;
+                        let kw = load_gguf_norm_bf16(
+                            ctx,
+                            gguf,
+                            &expand_layer_template(k_weight, layer_idx),
+                        )?;
+                        LoadedOp::QkNorm {
+                            q: q.clone(),
+                            k: k.clone(),
+                            q_weight: qw,
+                            k_weight: kw,
+                            head_dim: *head_dim,
+                            num_q_heads: *num_q_heads,
+                            num_kv_heads: *num_kv_heads,
+                            eps: *eps,
+                            w_bias: if *zero_centered { 1.0 } else { 0.0 },
+                        }
+                    }
+                    GraphOp::GqaAttention {
+                        q,
+                        k,
+                        v,
+                        output,
+                        num_q_heads,
+                        num_kv_heads,
+                        head_dim,
+                        scale,
+                        sliding_window,
+                        logit_softcap,
+                        gate,
+                        kv_source_layer,
+                    } => {
+                        let (kv_index, shared_kv) = if let Some(src) = kv_source_layer {
+                            let idx = *layer_to_kv.get(src).with_context(|| {
+                                format!(
+                                    "layer {layer_idx}: kv_source_layer {src} has no KV cache"
+                                )
+                            })?;
+                            (idx, true)
+                        } else {
+                            let idx = kv_shapes.len();
+                            kv_shapes.push((*num_kv_heads, *head_dim));
+                            layer_to_kv.insert(layer_idx, idx);
+                            (idx, false)
+                        };
+                        max_nq = max_nq.max(*num_q_heads);
+                        max_hd = max_hd.max(*head_dim);
+                        LoadedOp::GqaAttention {
+                            kv_index,
+                            shared_kv,
+                            q: q.clone(),
+                            k: k.clone(),
+                            v: v.clone(),
+                            output: output.clone(),
+                            num_q_heads: *num_q_heads,
+                            num_kv_heads: *num_kv_heads,
+                            head_dim: *head_dim,
+                            scale: scale
+                                .unwrap_or_else(|| 1.0 / (*head_dim as f32).sqrt()),
+                            sliding_window: *sliding_window,
+                            logit_softcap: *logit_softcap,
+                            gate: gate.clone(),
+                        }
+                    }
+                    GraphOp::SiluMul { gate, up, output } => LoadedOp::SiluMul {
+                        gate: gate.clone(),
+                        up: up.clone(),
+                        output: output.clone(),
+                    },
+                    GraphOp::GeluMul { gate, up, output } => LoadedOp::GeluMul {
+                        gate: gate.clone(),
+                        up: up.clone(),
+                        output: output.clone(),
+                    },
+                    GraphOp::SigmoidMul { input, gate, output } => {
+                        LoadedOp::SigmoidMul {
+                            input: input.clone(),
+                            gate: gate.clone(),
+                            output: output.clone(),
+                        }
+                    }
+                    GraphOp::SquaredRelu { input, output, tanh_clamp_scale } => {
+                        LoadedOp::SquaredRelu {
+                            input: input.clone(),
+                            output: output.clone(),
+                            tanh_clamp_scale: *tanh_clamp_scale,
+                        }
+                    }
+                    GraphOp::Add { a, b, output } => LoadedOp::Add {
+                        a: a.clone(),
+                        b: b.clone(),
+                        output: output.clone(),
+                    },
+                    GraphOp::Scale { input, output, factor } => LoadedOp::Scale {
+                        input: input.clone(),
+                        output: output.clone(),
+                        factor: *factor,
+                    },
+                    GraphOp::GdnBlock {
+                        input,
+                        output,
+                        qkv_weight,
+                        gate_weight,
+                        alpha_weight,
+                        beta_weight,
+                        out_weight,
+                        conv_weight,
+                        ssm_a,
+                        dt_bias,
+                        norm_weight,
+                        k_heads,
+                        v_heads,
+                        head_dim,
+                        conv_kernel,
+                        eps,
+                    } => {
+                        let qkv_dim = (2 * k_heads + v_heads) * head_dim;
+                        let v_dim = v_heads * head_dim;
+                        let gdn_index = gdn_shapes.len();
+                        gdn_shapes.push((qkv_dim, *conv_kernel, *v_heads, *head_dim));
+                        let qkv = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(qkv_weight, layer_idx),
+                                qkv_dim,
+                                h,
+                            )?],
+                        });
+                        let gate = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(gate_weight, layer_idx),
+                                v_dim,
+                                h,
+                            )?],
+                        });
+                        let alpha = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(alpha_weight, layer_idx),
+                                *v_heads,
+                                h,
+                            )?],
+                        });
+                        let beta = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(beta_weight, layer_idx),
+                                *v_heads,
+                                h,
+                            )?],
+                        });
+                        let out = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(out_weight, layer_idx),
+                                h,
+                                v_dim,
+                            )?],
+                        });
+                        let conv_w = load_gguf_f32_vec(
+                            gguf,
+                            &expand_layer_template(conv_weight, layer_idx),
+                        )?;
+                        let ssm_a = load_gguf_f32_vec(
+                            gguf,
+                            &expand_layer_template(ssm_a, layer_idx),
+                        )?;
+                        let dt_bias = load_gguf_f32_vec(
+                            gguf,
+                            &expand_layer_template(dt_bias, layer_idx),
+                        )?;
+                        let norm_w = load_gguf_f32_vec(
+                            gguf,
+                            &expand_layer_template(norm_weight, layer_idx),
+                        )?;
+                        LoadedOp::GdnBlock {
+                            gdn_index,
+                            input: input.clone(),
+                            output: output.clone(),
+                            gdn: Box::new(LoadedGdn {
+                                qkv,
+                                gate,
+                                alpha,
+                                beta,
+                                out,
+                                conv_w,
+                                ssm_a,
+                                dt_bias,
+                                norm_w,
+                                k_heads: *k_heads,
+                                v_heads: *v_heads,
+                                head_dim: *head_dim,
+                                eps: *eps,
+                            }),
+                        }
+                    }
+                    GraphOp::MoeBlock {
+                        input,
+                        output,
+                        router_weight,
+                        gate_weight,
+                        up_weight,
+                        down_weight,
+                        num_experts,
+                        top_k,
+                        intermediate_size,
+                        norm_topk_prob,
+                        shared_gate_weight,
+                        shared_up_weight,
+                        shared_down_weight,
+                        shared_expert_gate,
+                    } => {
+                        let router = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(router_weight, layer_idx),
+                                *num_experts,
+                                h,
+                            )?],
+                        });
+                        let expert_gate = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(gate_weight, layer_idx),
+                                num_experts * intermediate_size,
+                                h,
+                            )?],
+                        });
+                        let expert_up = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(up_weight, layer_idx),
+                                num_experts * intermediate_size,
+                                h,
+                            )?],
+                        });
+                        let expert_down = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                ctx,
+                                gguf,
+                                &expand_layer_template(down_weight, layer_idx),
+                                num_experts * h,
+                                *intermediate_size,
+                            )?],
+                        });
+                        let (shared_gate, shared_up, shared_down) = match (
+                            shared_gate_weight,
+                            shared_up_weight,
+                            shared_down_weight,
+                        ) {
+                            (Some(sg), Some(su), Some(sd)) => {
+                                let sg_f = expand_layer_template(sg, layer_idx);
+                                let sg_r = resolve_gguf_name(gguf, &sg_f);
+                                let s_inter = gguf
+                                    .tensor(&sg_r)
+                                    .map_or(*intermediate_size, |t| t.rows());
+                                (
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            ctx, gguf, &sg_f, s_inter, h,
+                                        )?],
+                                    })),
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            ctx,
+                                            gguf,
+                                            &expand_layer_template(su, layer_idx),
+                                            s_inter,
+                                            h,
+                                        )?],
+                                    })),
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            ctx,
+                                            gguf,
+                                            &expand_layer_template(sd, layer_idx),
+                                            h,
+                                            s_inter,
+                                        )?],
+                                    })),
+                                )
+                            }
+                            _ => (None, None, None),
+                        };
+                        let shared_expert_gate = match shared_expert_gate {
+                            Some(seg) => Some(LinearWeights::Gguf(GgufLinear {
+                                parts: vec![load_gguf_qweight(
+                                    ctx,
+                                    gguf,
+                                    &expand_layer_template(seg, layer_idx),
+                                    1,
+                                    h,
+                                )?],
+                            })),
+                            None => None,
+                        };
+                        LoadedOp::MoeBlock {
+                            input: input.clone(),
+                            output: output.clone(),
+                            moe: Box::new(LoadedMoe {
+                                router,
+                                expert_gate,
+                                expert_up,
+                                expert_down,
+                                num_experts: *num_experts,
+                                top_k: *top_k,
+                                intermediate_size: *intermediate_size,
+                                norm_topk_prob: *norm_topk_prob,
+                                shared_gate,
+                                shared_up,
+                                shared_down,
+                                shared_expert_gate,
+                            }),
+                        }
+                    }
+                };
+                ops.push(loaded);
+            }
+            layers.push(LoadedLayer { ops });
+        }
+
+        Ok(Self {
+            spec: spec.clone(),
+            embed,
+            final_norm,
+            lm_head,
+            layers,
+            kv_shapes,
+            gdn_shapes,
             max_nq,
             max_hd,
             max_dequant_elems,
@@ -763,6 +1505,7 @@ impl LoadedGraph {
         &self,
         ctx: &MetalContext,
         kv_caches: &mut [AttentionState],
+        gdn_states: &mut [GdnState],
         pos: &mut usize,
         exec: &mut ExecScratch,
         logits_buf: &Tensor,
@@ -805,6 +1548,24 @@ impl LoadedGraph {
                         tok as usize,
                         &mut rows[r * h..(r + 1) * h],
                     )?;
+                }
+                x_init.write_bytes(bytemuck::cast_slice(&rows))?;
+            }
+            EmbedTable::Gguf(q) => {
+                let mut rows = vec![bf16::from_f32(0.0); m * h];
+                let mut row_f32 = vec![0.0f32; h];
+                for (r, &tok) in tokens.iter().enumerate() {
+                    ensure!(
+                        (tok as usize) < q.rows,
+                        "token id {tok} out of vocab {}",
+                        q.rows
+                    );
+                    let start = (tok as usize) * q.row_bytes;
+                    let raw = &q.t.raw_bytes()[start..start + q.row_bytes];
+                    gguf::dequantize(q.ty, raw, &mut row_f32)?;
+                    for c in 0..h {
+                        rows[r * h + c] = bf16::from_f32(row_f32[c]);
+                    }
                 }
                 x_init.write_bytes(bytemuck::cast_slice(&rows))?;
             }
@@ -975,6 +1736,7 @@ impl LoadedGraph {
                     }
                     LoadedOp::GqaAttention {
                         kv_index,
+                        shared_kv,
                         q,
                         k,
                         v,
@@ -985,19 +1747,12 @@ impl LoadedGraph {
                         scale,
                         sliding_window,
                         logit_softcap,
+                        gate,
                     } => {
                         let q_t = exec
                             .acts
                             .get(q, m)?
                             .view(0, &[m, *num_q_heads, *head_dim])?;
-                        let k_t = exec
-                            .acts
-                            .get(k, m)?
-                            .view(0, &[m, *num_kv_heads, *head_dim])?;
-                        let v_t = exec
-                            .acts
-                            .get(v, m)?
-                            .view(0, &[m, *num_kv_heads, *head_dim])?;
                         let out_t = exec
                             .acts
                             .alloc_out(
@@ -1010,11 +1765,22 @@ impl LoadedGraph {
                             .view(0, &[m, *num_q_heads, *head_dim])?;
                         let kv = &kv_caches[*kv_index];
 
-                        // Scatter new K/V tokens into the cache on GPU.
+                        // Scatter new K/V tokens into the cache on GPU unless this
+                        // layer reuses an earlier layer's already-written cache.
                         let pass = ctx.begin()?;
-                        attention::scatter_kv(ctx, &pass, &kv.k, &k_t, base_pos)?;
-                        attention::scatter_kv(ctx, &pass, &kv.v, &v_t, base_pos)?;
-                        pass.level_barrier(&[&kv.k.values, &kv.v.values])?;
+                        if !*shared_kv {
+                            let k_t = exec
+                                .acts
+                                .get(k, m)?
+                                .view(0, &[m, *num_kv_heads, *head_dim])?;
+                            let v_t = exec
+                                .acts
+                                .get(v, m)?
+                                .view(0, &[m, *num_kv_heads, *head_dim])?;
+                            attention::scatter_kv(ctx, &pass, &kv.k, &k_t, base_pos)?;
+                            attention::scatter_kv(ctx, &pass, &kv.v, &v_t, base_pos)?;
+                            pass.level_barrier(&[&kv.k.values, &kv.v.values])?;
+                        }
 
                         let gpu_ok =
                             sliding_window.is_none() && logit_softcap.is_none();
@@ -1092,6 +1858,22 @@ impl LoadedGraph {
                                 *logit_softcap,
                             )?;
                         }
+                        if let Some(gate_name) = gate {
+                            let g_t = exec.acts.get(gate_name, m)?;
+                            let gated = exec.acts.alloc_out(
+                                ctx,
+                                output,
+                                num_q_heads * head_dim,
+                                m,
+                                &[output, gate_name],
+                            )?;
+                            let o_flat = out_t.view(0, &[m, num_q_heads * head_dim])?;
+                            let gp = ctx.begin()?;
+                            elementwise::sigmoid_mul_bf16(
+                                ctx, &gp, &o_flat, &g_t, &gated,
+                            )?;
+                            gp.commit_wait()?;
+                        }
                     }
                     LoadedOp::SiluMul { gate, up, output } => {
                         let g = exec.acts.get(gate, m)?;
@@ -1110,6 +1892,42 @@ impl LoadedGraph {
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[gate, up])?;
                         gelu_mul_host(&g, &u, &out)?;
+                    }
+                    LoadedOp::SigmoidMul { input, gate, output } => {
+                        let inp = exec.acts.get(input, m)?;
+                        let g = exec.acts.get(gate, m)?;
+                        let width = inp.shape()[1];
+                        let out = exec.acts.alloc_out(
+                            ctx,
+                            output,
+                            width,
+                            m,
+                            &[input, gate],
+                        )?;
+                        let pass = ctx.begin()?;
+                        elementwise::sigmoid_mul_bf16(ctx, &pass, &inp, &g, &out)?;
+                        pass.commit_wait()?;
+                    }
+                    LoadedOp::SquaredRelu { input, output, tanh_clamp_scale } => {
+                        let inp = exec.acts.get(input, m)?;
+                        let width = inp.shape()[1];
+                        let out =
+                            exec.acts.alloc_out(ctx, output, width, m, &[input])?;
+                        squared_relu_host(&inp, &out, *tanh_clamp_scale)?;
+                    }
+                    LoadedOp::GdnBlock { gdn_index, input, output, gdn } => {
+                        let inp = exec.acts.get(input, m)?;
+                        let out = exec.acts.alloc_out(ctx, output, h, m, &[input])?;
+                        run_gdn_block(
+                            ctx,
+                            gdn,
+                            &gdn_states[*gdn_index],
+                            &inp,
+                            &out,
+                            m,
+                            h,
+                            &exec.dequant_scratch,
+                        )?;
                     }
                     LoadedOp::Add { a, b, output } => {
                         let ta = exec.acts.get(a, m)?;
@@ -1206,15 +2024,33 @@ impl LoadedGraph {
                     )?;
                     pass.commit_wait()?;
                 }
+                EmbedTable::Gguf(q) => {
+                    let lw = LinearWeights::Gguf(GgufLinear { parts: vec![q.clone()] });
+                    dispatch_linear(
+                        ctx,
+                        &pass,
+                        &lw,
+                        &exec.final_norm_out,
+                        logits_buf,
+                        1,
+                        &exec.dequant_scratch,
+                    )?;
+                    pass.commit_wait()?;
+                }
             },
         }
 
-        if let Some(cap) = self.spec.embeddings.logit_softcap
-            && cap > 0.0
-        {
+        let scale = self.spec.embeddings.logit_scale;
+        let cap = self.spec.embeddings.logit_softcap.filter(|&c| c > 0.0);
+        if scale.is_some() || cap.is_some() {
             let mut logits = logits_buf.to_f32()?;
             for v in &mut logits {
-                *v = cap * (*v / cap).tanh();
+                if let Some(s) = scale {
+                    *v *= s;
+                }
+                if let Some(c) = cap {
+                    *v = c * (*v / c).tanh();
+                }
             }
             logits_buf.write_bytes(bytemuck::cast_slice(&logits))?;
         }
@@ -1233,6 +2069,19 @@ impl GraphRunner {
         Self::load_from_checkpoint(ctx, ckpt, spec, spec.dims.max_position_embeddings)
     }
 
+    /// Loads `spec` from an already-opened [`Gguf`] file with an explicit
+    /// KV-cache `max_seq` cap.
+    pub fn load_gguf(
+        ctx: Arc<MetalContext>,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+    ) -> Result<Self> {
+        let max_seq = max_seq.max(1);
+        let graph = LoadedGraph::load_gguf(&ctx, gguf, spec)?;
+        Self::from_loaded(ctx, graph, max_seq)
+    }
+
     /// Loads `spec` from an already-opened [`Checkpoint`] with an explicit
     /// KV-cache `max_seq` cap (useful for tests and tight-memory runs).
     pub fn load_from_checkpoint(
@@ -1243,15 +2092,38 @@ impl GraphRunner {
     ) -> Result<Self> {
         let max_seq = max_seq.max(1);
         let graph = LoadedGraph::load(&ctx, ckpt, spec)?;
+        Self::from_loaded(ctx, graph, max_seq)
+    }
+
+    fn from_loaded(
+        ctx: Arc<MetalContext>,
+        graph: LoadedGraph,
+        max_seq: usize,
+    ) -> Result<Self> {
         let kv_caches = graph
             .kv_shapes
             .iter()
             .map(|&(kvh, hd)| AttentionState::new(&ctx, max_seq, kvh, hd))
             .collect::<Result<Vec<_>>>()?;
+        let gdn_states = graph
+            .gdn_shapes
+            .iter()
+            .map(|&(qkv_dim, ck, vh, hd)| GdnState::new(&ctx, qkv_dim, ck, vh, hd))
+            .collect::<Result<Vec<_>>>()?;
         let exec = ExecScratch::new(&ctx, &graph, max_seq)?;
-        let logits_buf = Tensor::zeros(&ctx, &[1, spec.dims.vocab_size], DType::F32)?;
+        let logits_buf =
+            Tensor::zeros(&ctx, &[1, graph.spec.dims.vocab_size], DType::F32)?;
 
-        Ok(Self { ctx, graph, max_seq, pos: 0, kv_caches, exec, logits_buf })
+        Ok(Self {
+            ctx,
+            graph,
+            max_seq,
+            pos: 0,
+            kv_caches,
+            gdn_states,
+            exec,
+            logits_buf,
+        })
     }
 
     /// The loaded [`ModelGraphSpec`].
@@ -1259,17 +2131,32 @@ impl GraphRunner {
         &self.graph.spec
     }
 
+    /// Number of unique attention KV caches allocated by this runner.
+    pub fn kv_layer_count(&self) -> usize {
+        self.kv_caches.len()
+    }
+
+    /// Number of recurrent Gated DeltaNet states allocated by this runner.
+    pub fn gdn_layer_count(&self) -> usize {
+        self.gdn_states.len()
+    }
+
     /// Configured KV-cache capacity.
     pub fn max_seq(&self) -> usize {
         self.max_seq
     }
 
-    /// Resets KV position to 0 for a new sequence.
+    /// Resets KV position and recurrent GDN states to zero for a new sequence.
     pub fn reset(&mut self) {
         self.pos = 0;
+        for g in &self.gdn_states {
+            let _ = g.reset();
+        }
     }
 
     /// Exact KV truncation back to `pos` (clamped to current position).
+    /// Note: models with recurrent GDN layers cannot rewind via truncation;
+    /// use [`Self::reset`] for those.
     pub fn truncate(&mut self, pos: usize) {
         self.pos = self.pos.min(pos);
     }
@@ -1279,8 +2166,19 @@ impl GraphRunner {
         self.pos
     }
 
-    /// Prefills `tokens` (advancing KV caches) and returns last-token logits.
+    /// Prefills `tokens` (advancing KV caches and GDN states) and returns
+    /// last-token logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_with_config(tokens, PrefillBatchConfig::default())
+    }
+
+    /// Prefills `tokens` with explicit chunking/batching hints and returns
+    /// last-token logits.
+    pub fn prefill_with_config(
+        &mut self,
+        tokens: &[u32],
+        cfg: PrefillBatchConfig,
+    ) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
             self.pos + tokens.len() <= self.max_seq,
@@ -1289,12 +2187,14 @@ impl GraphRunner {
             tokens.len(),
             self.max_seq
         );
+        let chunk_sz = cfg.chunk_size.clamp(1, PREFILL_CHUNK);
         let target_pos = self.pos + tokens.len();
-        for chunk in tokens.chunks(PREFILL_CHUNK) {
+        for chunk in tokens.chunks(chunk_sz) {
             let is_last = self.pos + chunk.len() == target_pos;
             self.graph.forward_chunk(
                 &self.ctx,
                 &mut self.kv_caches,
+                &mut self.gdn_states,
                 &mut self.pos,
                 &mut self.exec,
                 &self.logits_buf,
@@ -1316,6 +2216,7 @@ impl GraphRunner {
         self.graph.forward_chunk(
             &self.ctx,
             &mut self.kv_caches,
+            &mut self.gdn_states,
             &mut self.pos,
             &mut self.exec,
             &self.logits_buf,
@@ -1340,6 +2241,55 @@ impl GraphRunner {
             top5,
         })
     }
+}
+
+fn resolve_gguf_name(gguf: &Gguf, name: &str) -> String {
+    if gguf.tensor(name).is_some() {
+        name.to_string()
+    } else {
+        let with_w = format!("{name}.weight");
+        if gguf.tensor(&with_w).is_some() { with_w } else { name.to_string() }
+    }
+}
+
+fn load_gguf_qweight(
+    ctx: &MetalContext,
+    gguf: &Gguf,
+    name: &str,
+    out_rows: usize,
+    in_cols: usize,
+) -> Result<QWeight> {
+    let resolved = resolve_gguf_name(gguf, name);
+    let info = gguf
+        .require(&resolved)
+        .with_context(|| format!("missing GGUF tensor {resolved}"))?;
+    ensure!(
+        info.row_len() == in_cols && info.rows() == out_rows,
+        "GGUF tensor {resolved}: [{}, {}] != expected [{in_cols}, {out_rows}]",
+        info.row_len(),
+        info.rows()
+    );
+    let raw = gguf.read_bytes(info.offset, info.bytes as usize)?;
+    let t = Tensor::from_bytes(ctx, &raw, &[raw.len()], DType::I8)?;
+    QWeight::new(t, info.ty, in_cols, out_rows)
+}
+
+fn load_gguf_f32_vec(gguf: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let resolved = resolve_gguf_name(gguf, name);
+    let info = gguf
+        .require(&resolved)
+        .with_context(|| format!("missing GGUF tensor {resolved}"))?;
+    let total: usize = info.dims.iter().map(|&d| d as usize).product();
+    let raw = gguf.read_bytes(info.offset, info.bytes as usize)?;
+    let mut out = vec![0.0f32; total];
+    gguf::dequantize(info.ty, &raw, &mut out)?;
+    Ok(out)
+}
+
+fn load_gguf_norm_bf16(ctx: &MetalContext, gguf: &Gguf, name: &str) -> Result<Tensor> {
+    let vals = load_gguf_f32_vec(gguf, name)?;
+    let n = vals.len();
+    Tensor::from_f32_as_bf16(ctx, &vals, &[n])
 }
 
 fn load_norm_bf16(
@@ -1480,12 +2430,59 @@ fn dispatch_linear(
             }
         }
         LinearWeights::Gguf(gw) => {
-            let q = gw.parts.first().context("empty GgufLinear parts")?;
-            if m <= qwen_gguf::GEMV_MAX_ROWS_CMAT {
-                qwen_gguf::gemv(ctx, pass, q, x, y, m)
+            if gw.parts.len() == 1 {
+                let q = &gw.parts[0];
+                let gpu_gemv_ok = matches!(
+                    q.ty,
+                    GgmlType::Bf16
+                        | GgmlType::F16
+                        | GgmlType::Q4_0
+                        | GgmlType::Q8_0
+                        | GgmlType::Q2K
+                        | GgmlType::Q4K
+                        | GgmlType::Q5K
+                        | GgmlType::Q6K
+                );
+                if gpu_gemv_ok && m <= qwen_gguf::GEMV_MAX_ROWS_CMAT {
+                    return qwen_gguf::gemv(ctx, pass, q, x, y, m);
+                }
+                if q.ty == GgmlType::Bf16 {
+                    let x2 = x.view(0, &[m, q.cols])?;
+                    return gemm::gemm_bf16_nt_raw(ctx, pass, &x2, q, y);
+                }
+            }
+            // Exact host fallback for multi-part fused GGUF linears or types
+            // outside the native GEMV/BF16-GEMM fast path.
+            let x_f = x.to_f32()?;
+            let k = gw.in_features();
+            let total_out = gw.out_features();
+            let mut y_f = vec![0.0f32; m * total_out];
+            let mut row_off = 0usize;
+            for q in &gw.parts {
+                let mut w_row = vec![0.0f32; q.cols];
+                for r in 0..q.rows {
+                    let start = r * q.row_bytes;
+                    gguf::dequantize(
+                        q.ty,
+                        &q.t.raw_bytes()[start..start + q.row_bytes],
+                        &mut w_row,
+                    )?;
+                    for t in 0..m {
+                        let xr = &x_f[t * k..(t + 1) * k];
+                        let mut acc = 0.0f32;
+                        for c in 0..k {
+                            acc += xr[c] * w_row[c];
+                        }
+                        y_f[t * total_out + row_off + r] = acc;
+                    }
+                }
+                row_off += q.rows;
+            }
+            if y.dtype() == DType::F32 {
+                y.write_bytes(bytemuck::cast_slice(&y_f))
             } else {
-                let x2 = x.view(0, &[m, q.cols])?;
-                gemm::gemm_bf16_nt_raw(ctx, pass, &x2, q, y)
+                let y_bf: Vec<bf16> = y_f.into_iter().map(bf16::from_f32).collect();
+                y.write_bytes(bytemuck::cast_slice(&y_bf))
             }
         }
     }
@@ -1831,15 +2828,35 @@ fn matvec_linear_rows(
             }
         }
         LinearWeights::Gguf(gw) => {
-            let q = gw.parts.first().context("empty GgufLinear")?;
-            let raw: &[bf16] = bytemuck::cast_slice(q.t.raw_bytes());
-            for (r, slot) in out.iter_mut().take(rows).enumerate() {
-                let base = (row_start + r) * k;
-                let mut acc = 0.0f32;
-                for i in 0..k {
-                    acc += raw[base + i].to_f32() * x[i];
+            let mut remaining = rows;
+            let mut cur_start = row_start;
+            let mut out_off = 0usize;
+            for q in &gw.parts {
+                if cur_start >= q.rows {
+                    cur_start -= q.rows;
+                    continue;
                 }
-                *slot = acc;
+                let take = remaining.min(q.rows - cur_start);
+                let mut row_f = vec![0.0f32; k];
+                for r in 0..take {
+                    let start = (cur_start + r) * q.row_bytes;
+                    gguf::dequantize(
+                        q.ty,
+                        &q.t.raw_bytes()[start..start + q.row_bytes],
+                        &mut row_f,
+                    )?;
+                    let mut acc = 0.0f32;
+                    for i in 0..k {
+                        acc += row_f[i] * x[i];
+                    }
+                    out[out_off + r] = acc;
+                }
+                out_off += take;
+                remaining -= take;
+                cur_start = 0;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -1949,6 +2966,150 @@ fn gelu_mul_host(g: &Tensor, u: &Tensor, out: &Tensor) -> Result<()> {
         })
         .collect();
     out.write_bytes(bytemuck::cast_slice(&res))
+}
+
+fn squared_relu_host(
+    inp: &Tensor,
+    out: &Tensor,
+    tanh_clamp_scale: Option<f32>,
+) -> Result<()> {
+    let res: Vec<bf16> = inp
+        .to_f32()?
+        .into_iter()
+        .map(|x| {
+            let r = x.max(0.0);
+            let mut v = r * r;
+            if let Some(s) = tanh_clamp_scale
+                && s > 0.0
+            {
+                v = s * (v / s).tanh();
+            }
+            bf16::from_f32(v)
+        })
+        .collect();
+    out.write_bytes(bytemuck::cast_slice(&res))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gdn_block(
+    ctx: &MetalContext,
+    gdn: &LoadedGdn,
+    st: &GdnState,
+    inp: &Tensor,
+    out: &Tensor,
+    m: usize,
+    h: usize,
+    dequant_scratch: &Tensor,
+) -> Result<()> {
+    let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
+    let v_dim = gdn.v_heads * gdn.head_dim;
+    let k_dim = gdn.k_heads * gdn.head_dim;
+    let qkv_t = Tensor::zeros(ctx, &[m, qkv_dim], DType::BF16)?;
+    let gate_t = Tensor::zeros(ctx, &[m, v_dim], DType::BF16)?;
+    let alpha_t = Tensor::zeros(ctx, &[m, gdn.v_heads], DType::BF16)?;
+    let beta_t = Tensor::zeros(ctx, &[m, gdn.v_heads], DType::BF16)?;
+
+    let pass = ctx.begin()?;
+    dispatch_linear(ctx, &pass, &gdn.qkv, inp, &qkv_t, m, dequant_scratch)?;
+    dispatch_linear(ctx, &pass, &gdn.gate, inp, &gate_t, m, dequant_scratch)?;
+    dispatch_linear(ctx, &pass, &gdn.alpha, inp, &alpha_t, m, dequant_scratch)?;
+    dispatch_linear(ctx, &pass, &gdn.beta, inp, &beta_t, m, dequant_scratch)?;
+    pass.commit_wait()?;
+
+    let qkv_f = qkv_t.to_f32()?;
+    let gate_f = gate_t.to_f32()?;
+    let alpha_f = alpha_t.to_f32()?;
+    let beta_f = beta_t.to_f32()?;
+    let mut state = st.state.to_f32()?;
+    let mut conv_win = st.conv.to_f32()?;
+    let conv_len = st.conv_len;
+    let hd = gdn.head_dim;
+    let vpk = gdn.v_heads / gdn.k_heads;
+    let scale = (hd as f32).sqrt().recip();
+    let mut y_bf = vec![bf16::from_f32(0.0); m * v_dim];
+
+    for t in 0..m {
+        // Depthwise causal conv1d + SiLU on qkv[t].
+        let mut conv_out = vec![0.0f32; qkv_dim];
+        for c in 0..qkv_dim {
+            let x_c = qkv_f[t * qkv_dim + c];
+            let mut acc = 0.0f32;
+            for k in 0..conv_len {
+                acc += conv_win[c * conv_len.max(1) + k] * gdn.conv_w[k * qkv_dim + c];
+            }
+            acc += x_c * gdn.conv_w[conv_len * qkv_dim + c];
+            if conv_len > 0 {
+                let row = &mut conv_win[c * conv_len..(c + 1) * conv_len];
+                row.copy_within(1..conv_len, 0);
+                row[conv_len - 1] = x_c;
+            }
+            conv_out[c] = acc / (1.0 + (-acc).exp());
+        }
+
+        let q = &conv_out[..k_dim];
+        let k_vec = &conv_out[k_dim..2 * k_dim];
+        let v_vec = &conv_out[2 * k_dim..];
+
+        for vh in 0..gdn.v_heads {
+            let kh = vh / vpk;
+            let mut qn = q[kh * hd..(kh + 1) * hd].to_vec();
+            let mut kn = k_vec[kh * hd..(kh + 1) * hd].to_vec();
+            let q_norm = qn.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            let k_norm = kn.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            for x in &mut qn {
+                *x = (*x / q_norm) * scale;
+            }
+            for x in &mut kn {
+                *x /= k_norm;
+            }
+
+            let ax = alpha_f[t * gdn.v_heads + vh] + gdn.dt_bias[vh];
+            let sp = if ax > 20.0 { ax } else { (1.0 + ax.exp()).ln() };
+            let decay = (-gdn.ssm_a[vh].exp() * sp).exp();
+            let beta = 1.0 / (1.0 + (-beta_f[t * gdn.v_heads + vh]).exp());
+
+            let mat = &mut state[vh * hd * hd..(vh + 1) * hd * hd];
+            for x in mat.iter_mut() {
+                *x *= decay;
+            }
+            let mut head_out = vec![0.0f32; hd];
+            for vi in 0..hd {
+                let mut kv = 0.0f32;
+                for ki in 0..hd {
+                    kv += kn[ki] * mat[ki * hd + vi];
+                }
+                let delta = (v_vec[vh * hd + vi] - kv) * beta;
+                let mut o = 0.0f32;
+                for ki in 0..hd {
+                    mat[ki * hd + vi] += kn[ki] * delta;
+                    o += qn[ki] * mat[ki * hd + vi];
+                }
+                head_out[vi] = o;
+            }
+
+            // Gated RMSNorm with SiLU(gate).
+            let rms = (head_out.iter().map(|x| x * x).sum::<f32>() / (hd as f32)
+                + gdn.eps)
+                .sqrt();
+            let g_base = t * v_dim + vh * hd;
+            for vi in 0..hd {
+                let gv = gate_f[g_base + vi];
+                let z = gv / (1.0 + (-gv).exp());
+                let norm = (head_out[vi] / rms) * gdn.norm_w[vi];
+                y_bf[g_base + vi] = bf16::from_f32(norm * z);
+            }
+        }
+    }
+
+    st.state.write_bytes(bytemuck::cast_slice(&state))?;
+    st.conv.write_bytes(bytemuck::cast_slice(&conv_win))?;
+
+    let y_t =
+        Tensor::from_bytes(ctx, bytemuck::cast_slice(&y_bf), &[m, v_dim], DType::BF16)?;
+    let _ = h;
+    let pass = ctx.begin()?;
+    dispatch_linear(ctx, &pass, &gdn.out, &y_t, out, m, dequant_scratch)?;
+    pass.commit_wait()
 }
 
 fn scale_host(inp: &Tensor, out: &Tensor, factor: f32) -> Result<()> {

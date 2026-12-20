@@ -1,8 +1,4 @@
-const TEST_SOURCE: &str = concat!(
-    include_str!("../../../src/kernels/metal/elementwise.metal"),
-    "\n",
-    include_str!("../../metal/elementwise_test.metal")
-);
+const TEST_SOURCE: &str = "";
 
 fn mul_bf16(
     ctx: &MetalContext,

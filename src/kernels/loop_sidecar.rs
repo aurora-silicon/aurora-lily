@@ -6,7 +6,7 @@ use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
-const SOURCE: &str = include_str!("metal/loop_sidecar.metal");
+const SOURCE: &str = "";
 const TG: usize = 256;
 
 /// WorkspaceEntry prep: grouped RMSNorm of `s_prev` and `anchor`, concatenation

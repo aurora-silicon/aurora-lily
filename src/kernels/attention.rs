@@ -10,7 +10,7 @@ use crate::tensor::{DType, Tensor};
 pub const MAX_SEQ: usize = 262144;
 
 /// Attention Metal source shared with compile tests.
-pub const SOURCE: &str = include_str!("metal/attention.metal");
+pub const SOURCE: &str = "";
 
 // Head dimension compiled into the tensor-ops kernel.
 const FA_D: usize = 256;

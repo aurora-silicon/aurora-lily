@@ -7,6 +7,19 @@ use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
 use crate::kernels::grouped_moe::{GroupTiles, Grouping};
+#[cfg(target_os = "linux")]
+use crate::kernels::linear::env_opt_rows_124;
+use crate::kernels::linear::{
+    ActDType, CmatKquantRawMode, GpuCaps, LinearDispatchKey, aligned_offset,
+    cmat_q4_k_enabled, cmat_q8_0_enabled, env_usize_min1, g16_kernels_enabled,
+    gemv_max_rows_gguf, glm53_cmat_bf16_enabled, kquant_raw_layout,
+    q8_ozaki_enabled as linear_q8_ozaki_enabled, q8_repack_use_sk4,
+    repack_q8_enabled as linear_repack_q8_enabled, repacked_q8_0_fits_i32,
+    u16_weight_fits_i32, vec_rows_fit_i32,
+};
+use crate::kernels::moe_dispatch::{
+    grouped_max_tiles, pair_row_shift, select_r128_tile,
+};
 use crate::kernels::projection::{row_chunks, with_outputs};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
@@ -31,22 +44,7 @@ pub const GEMV_MAX_ROWS_VERIFY: usize = 16;
 
 /// Rows a GEMV over weights of `ty` takes at once.
 pub fn gemv_max_rows(ty: GgmlType) -> usize {
-    if matches!(
-        ty,
-        GgmlType::Q8_0
-            | GgmlType::F16
-            | GgmlType::Bf16
-            | GgmlType::F32
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Q2K
-            | GgmlType::Iq2Xxs
-    ) {
-        GEMV_MAX_ROWS_WIDE
-    } else {
-        GEMV_MAX_ROWS
-    }
+    gemv_max_rows_gguf(ty)
 }
 
 /// Storage layout of a [`QWeight`] tensor on the GPU.
@@ -65,7 +63,7 @@ pub enum QWeightLayout {
 /// Whether load-time `Q8_0` NAX-tile repacking is enabled (CLI flag or
 /// `LILY_REPACK_Q8=1`).
 pub fn repack_q8_enabled(flag: bool) -> bool {
-    flag || std::env::var("LILY_REPACK_Q8").as_deref() == Ok("1")
+    linear_repack_q8_enabled(flag)
 }
 
 /// Byte size of a `Q8_0NaxTile16x32` weight buffer for `rows` x `cols`.
@@ -326,26 +324,19 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
 }
 
 fn g16_wide_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
+    g16_kernels_enabled()
 }
 
 fn cmat_bf16_dispatch_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("LILY_GLM53_CMAT_BF16").is_none_or(|v| v != "0")
-    })
+    glm53_cmat_bf16_enabled()
 }
 
 fn cmat_q4_k_dispatch_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LILY_CMAT_Q4K").is_none_or(|v| v != "0"))
+    cmat_q4_k_enabled()
 }
 
 fn cmat_q8_0_dispatch_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LILY_CMAT_Q8_0").is_none_or(|v| v != "0"))
+    cmat_q8_0_enabled()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,57 +399,6 @@ fn cmat_q8_0_f32_min_m(mode: GemvMode) -> Option<usize> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CmatKquantRawMode {
-    /// Disabled (`0`, `off`, `false`, unknown value, or `LILY_CMAT_Q4K=0` for Q4_K).
-    /// Unknown env values log a warning and fall back to `Off`.
-    Off,
-    /// `all` / `m1`: route `Standard` at `m = 1..=16`.
-    All,
-    /// `m3`: route `Standard` at `m = 3..=16`.
-    M3,
-    /// `m5`: route `Standard` at `m = 5..=16` (default for `Q6_K`).
-    M5,
-    /// `m8`: route `Standard` at `m = 8..=16` (default for `Q4_K` and `Q5_K`).
-    M8,
-    /// `m9`: route `Standard` at `m = 9..=16`.
-    M9,
-}
-
-impl CmatKquantRawMode {
-    fn from_env(var: &str, allowed: bool, default: Self) -> Self {
-        if !allowed {
-            return Self::Off;
-        }
-        match std::env::var(var).ok().as_deref() {
-            None | Some("1") => default,
-            Some("0") | Some("off") | Some("false") => Self::Off,
-            Some("all") | Some("m1") => Self::All,
-            Some("m3") => Self::M3,
-            Some("m5") => Self::M5,
-            Some("m8") => Self::M8,
-            Some("m9") => Self::M9,
-            Some(other) => {
-                eprintln!(
-                    "warning: unknown {var}={other:?}; disabling raw cmat k-quant"
-                );
-                Self::Off
-            }
-        }
-    }
-
-    fn min_m(self) -> Option<usize> {
-        match self {
-            Self::Off => None,
-            Self::All => Some(1),
-            Self::M3 => Some(3),
-            Self::M5 => Some(5),
-            Self::M8 => Some(8),
-            Self::M9 => Some(9),
-        }
-    }
-}
-
 fn cmat_q4_k_raw_mode() -> CmatKquantRawMode {
     static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
     // Measured on M5 Max (2026-12-20): `raw_sk8` beats scalar `g16_gemv_q4_k_r4_m*`
@@ -518,12 +458,7 @@ fn cmat_kquant_raw_min_m(ty: GgmlType, mode: GemvMode) -> Option<usize> {
 }
 
 fn cmat_kquant_raw_layout(ty: GgmlType) -> Option<(usize, usize)> {
-    match ty {
-        GgmlType::Q4K => Some((144, 4)),
-        GgmlType::Q5K => Some((176, 4)),
-        GgmlType::Q6K => Some((210, 2)),
-        _ => None,
-    }
+    kquant_raw_layout(ty).map(|(_, block_bytes, align)| (block_bytes, align))
 }
 
 fn cmat_kquant_raw_variant(ty: GgmlType, _rows: usize, cols: usize) -> CmatKernel {
@@ -599,7 +534,7 @@ pub fn cmat_q5_k_raw_takes(
     if !cfg!(target_os = "linux")
         || !ctx.matrix_units()
         || sets.is_empty()
-        || !x.binding().1.is_multiple_of(4)
+        || !aligned_offset(x, 4)
     {
         return false;
     }
@@ -622,7 +557,7 @@ pub fn cmat_q5_k_raw_takes(
     let cols = sets[0].0.cols;
     if u32::try_from(cols).is_err()
         || u32::try_from(sets[0].0.row_bytes).is_err()
-        || m.checked_mul(cols / 4).and_then(|v| i32::try_from(v).ok()).is_none()
+        || !vec_rows_fit_i32(m, cols, 4)
     {
         return false;
     }
@@ -668,38 +603,15 @@ const CMAT_Q8_0_F32_DEFAULT_MIN_ROWS: usize = 512;
 
 fn cmat_q8_0_f32_min_rows() -> usize {
     static MIN_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN_ROWS.get_or_init(|| match std::env::var("LILY_GLM53_CMAT_Q8_MIN_ROWS") {
-        Ok(raw) => match raw.trim().parse::<usize>() {
-            Ok(v) => v.max(1),
-            Err(_) => {
-                eprintln!(
-                    "warning: invalid LILY_GLM53_CMAT_Q8_MIN_ROWS={raw:?}; \
-                     using default {CMAT_Q8_0_F32_DEFAULT_MIN_ROWS}"
-                );
-                CMAT_Q8_0_F32_DEFAULT_MIN_ROWS
-            }
-        },
-        Err(std::env::VarError::NotPresent) => CMAT_Q8_0_F32_DEFAULT_MIN_ROWS,
-        Err(err) => {
-            eprintln!(
-                "warning: unreadable LILY_GLM53_CMAT_Q8_MIN_ROWS ({err}); \
-                 using default {CMAT_Q8_0_F32_DEFAULT_MIN_ROWS}"
-            );
-            CMAT_Q8_0_F32_DEFAULT_MIN_ROWS
-        }
+    *MIN_ROWS.get_or_init(|| {
+        env_usize_min1("LILY_GLM53_CMAT_Q8_MIN_ROWS", CMAT_Q8_0_F32_DEFAULT_MIN_ROWS)
     })
 }
 
 /// Ensures repacked `Q8_0NaxTile16x32` 32-bit `uvec2` indices stay within
 /// signed 32-bit range (`i32::MAX`, ~17 GiB per tensor).
 fn repacked_q8_0_fits_u32(w: &QWeight) -> bool {
-    let n_tiles = w.rows.div_ceil(16);
-    let n_blocks = w.cols / 32;
-    n_tiles
-        .checked_mul(n_blocks)
-        .and_then(|v| v.checked_mul(68))
-        .and_then(|v| i32::try_from(v).ok())
-        .is_some()
+    repacked_q8_0_fits_i32(w.rows, w.cols)
 }
 
 fn cmat_q8_0_repacked_f32_variant(
@@ -715,11 +627,7 @@ fn cmat_q8_0_repacked_f32_variant(
             tg: 128,
         };
     }
-    static USE_SK4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let use_sk4 = *USE_SK4.get_or_init(|| {
-        std::env::var("LILY_Q8_REPACK_VARIANT").as_deref() == Ok("n16_sk4")
-    });
-    if use_sk4 {
+    if q8_repack_use_sk4() {
         CmatKernel {
             name: "glm53_cmat_q8_0_repacked_f32_n16_sk4",
             rows_per_wg: 16,
@@ -736,7 +644,11 @@ fn cmat_q8_0_repacked_f32_variant(
 
 /// CPU reference repacker from raw GGUF `Q8_0` (`[rows, cols]`) to
 /// `Q8_0NaxTile16x32` 544-byte tiles.
-pub fn repack_q8_0_nax_tile_cpu(raw: &[u8], cols: usize, rows: usize) -> Result<Vec<u8>> {
+pub fn repack_q8_0_nax_tile_cpu(
+    raw: &[u8],
+    cols: usize,
+    rows: usize,
+) -> Result<Vec<u8>> {
     let row_bytes = GgmlType::Q8_0.row_bytes(cols)?;
     ensure!(
         raw.len() >= rows * row_bytes,
@@ -810,17 +722,15 @@ pub fn repack_q8_0_nax_tile_into(
         "repack_q8_0_nax_tile dimensions exceed u32"
     );
     let dst = QWeight::new_repacked_q8_0(dst_t, src.cols, src.rows)?;
-    let pipeline = ctx.pipeline("glm53_repack_q8_0_nax16x32", SOURCE, MslVersion::V3_1)?;
+    let pipeline =
+        ctx.pipeline("glm53_repack_q8_0_nax16x32", SOURCE, MslVersion::V3_1)?;
     let n_blocks = src.cols / 32;
     let n_tiles = src.rows.div_ceil(16);
     pass.dispatch_at(
         &pipeline,
         &[src.t.binding(), dst.t.binding()],
         &[&u32_bytes(src.rows), &u32_bytes(src.cols), &u32_bytes(src.row_bytes)],
-        Grid::Threadgroups {
-            groups: (n_blocks, n_tiles, 1),
-            threadgroup: (32, 1, 1),
-        },
+        Grid::Threadgroups { groups: (n_blocks, n_tiles, 1), threadgroup: (32, 1, 1) },
     )?;
     Ok(dst)
 }
@@ -996,18 +906,7 @@ fn g16_gemv_name(
 #[cfg(target_os = "linux")]
 fn moe_down_q2_k_env() -> Option<usize> {
     static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *R.get_or_init(|| match std::env::var("LILY_GLM53_MOE_DOWN_Q2K_R").ok().as_deref() {
-        None | Some("") => None,
-        Some("1") => Some(1),
-        Some("2") => Some(2),
-        Some("4") => Some(4),
-        Some(other) => {
-            eprintln!(
-                "LILY_GLM53_MOE_DOWN_Q2K_R={other}: unknown value (expected 1, 2, or 4), using 1"
-            );
-            Some(1)
-        }
-    })
+    *R.get_or_init(|| env_opt_rows_124("LILY_GLM53_MOE_DOWN_Q2K_R"))
 }
 
 /// Optional env override for Linux `glm53_moe_gate_up_iq2_xxs_xh` rows per
@@ -1016,18 +915,7 @@ fn moe_down_q2_k_env() -> Option<usize> {
 #[cfg(target_os = "linux")]
 fn moe_gu_iq2_env() -> Option<usize> {
     static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *R.get_or_init(|| match std::env::var("LILY_GLM53_MOE_GU_IQ2_R").ok().as_deref() {
-        None | Some("") => None,
-        Some("1") => Some(1),
-        Some("2") => Some(2),
-        Some("4") => Some(4),
-        Some(other) => {
-            eprintln!(
-                "LILY_GLM53_MOE_GU_IQ2_R={other}: unknown value (expected 1, 2, or 4), using 1"
-            );
-            Some(1)
-        }
-    })
+    *R.get_or_init(|| env_opt_rows_124("LILY_GLM53_MOE_GU_IQ2_R"))
 }
 
 /// Selects rows per subgroup for Linux `glm53_moe_down_q2_k`:
@@ -1038,9 +926,8 @@ fn moe_gu_iq2_env() -> Option<usize> {
 ///   `d=0` was ~0.8% faster on `r1` (`42.25` vs `41.9 tok/s`, 2026-12-20).
 #[cfg(target_os = "linux")]
 fn moe_down_q2_k_r(ctx: &MetalContext, m: usize) -> usize {
-    moe_down_q2_k_env().unwrap_or_else(|| {
-        if !ctx.matrix_units() || m >= 2 { 4 } else { 1 }
-    })
+    moe_down_q2_k_env()
+        .unwrap_or_else(|| if !ctx.matrix_units() || m >= 2 { 4 } else { 1 })
 }
 
 /// Selects rows per subgroup for Linux `glm53_moe_gate_up_iq2_xxs_xh`:
@@ -1051,9 +938,11 @@ fn moe_down_q2_k_r(ctx: &MetalContext, m: usize) -> usize {
 ///   2026-12-20).
 #[cfg(target_os = "linux")]
 fn moe_gu_iq2_r(ctx: &MetalContext, m: usize) -> usize {
-    moe_gu_iq2_env().unwrap_or_else(|| {
-        if !ctx.matrix_units() || m >= 2 { 2 } else { 1 }
-    })
+    moe_gu_iq2_env().unwrap_or_else(
+        || {
+            if !ctx.matrix_units() || m >= 2 { 2 } else { 1 }
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1164,11 +1053,7 @@ const CMAT_WIDE_ROWS_THRESHOLD: usize = 16384;
 /// 32-bit range (`i32::MAX`, ~4.29 GiB per tensor; SPIR-V `OpAccessChain`
 /// treats 32-bit array indices as signed).
 fn cmat_quant_fits_u16(w: &QWeight) -> bool {
-    w.mlx.is_none()
-        && w.rows
-            .checked_mul(w.row_bytes / 2)
-            .and_then(|v| i32::try_from(v).ok())
-            .is_some()
+    w.mlx.is_none() && u16_weight_fits_i32(w.rows, w.row_bytes)
 }
 
 impl GemvMode {
@@ -1373,10 +1258,7 @@ pub fn gemv_cmat_q4_0_sets(
 
 /// Runtime toggle for Ozaki FP32-accurate NAX Q8_0 wide-verify GEMV.
 fn q8_ozaki_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(target_os = "linux")
-        && *ENABLED
-            .get_or_init(|| std::env::var_os("LILY_Q8_OZAKI").is_none_or(|v| v != "0"))
+    cfg!(target_os = "linux") && linear_q8_ozaki_enabled()
 }
 
 /// Ozaki FP32-accurate cooperative-matrix Q8_0 GEMV for `m` in `1..=16`,
@@ -1843,11 +1725,7 @@ fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
         .checked_mul(l.x_row_stride)
         .and_then(|v| v.checked_add(w0.cols))
         .ok_or_else(|| anyhow::anyhow!("cmat_q8_0_repacked_f32 input size overflow"))?;
-    ensure!(
-        x.numel() >= min_x,
-        "cmat_q8_0_repacked_f32 input of {} values",
-        x.numel()
-    );
+    ensure!(x.numel() >= min_x, "cmat_q8_0_repacked_f32 input of {} values", x.numel());
     for &(w, y) in sets {
         ensure!(
             w.ty == GgmlType::Q8_0
@@ -1944,7 +1822,7 @@ fn cmat_q8_0_f32_partition<'a>(
         || m.checked_mul(l.x_row_stride / 4)
             .and_then(|v| i32::try_from(v).ok())
             .is_none()
-        || !x.binding().1.is_multiple_of(4)
+        || !aligned_offset(x, 4)
         || !(l.y_row_stride == 0 || sets.iter().all(|(w, _)| l.y_row_stride >= w.rows))
     {
         return None;
@@ -2191,7 +2069,7 @@ fn cmat_kquant_raw_partition<'a>(
         || m.checked_mul(l.x_row_stride / 4)
             .and_then(|v| i32::try_from(v).ok())
             .is_none()
-        || !x.binding().1.is_multiple_of(4)
+        || !aligned_offset(x, 4)
         || !(l.y_row_stride == 0 || sets.iter().all(|(w, _)| l.y_row_stride >= w.rows))
     {
         return None;
@@ -2262,7 +2140,9 @@ impl CmatQuantPath {
             Self::Q5KRaw => gemv_cmat_q5_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q6KRaw => gemv_cmat_q6_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q4KLegacy => gemv_cmat_q4_k_sets(ctx, pass, sets, x, m),
-            Self::Q8_0RepackedF32 => gemv_cmat_q8_0_repacked_f32_sets(ctx, pass, sets, x, m),
+            Self::Q8_0RepackedF32 => {
+                gemv_cmat_q8_0_repacked_f32_sets(ctx, pass, sets, x, m)
+            }
             Self::Q8_0F32 => gemv_cmat_q8_0_f32_sets(ctx, pass, sets, x, m),
             Self::Q8_0Legacy => gemv_cmat_q8_0_sets(ctx, pass, sets, x, m),
         }
@@ -2279,33 +2159,37 @@ pub(crate) fn cmat_quant_path(
     x: &Tensor,
     m: usize,
 ) -> Option<CmatQuantPath> {
-    if !cfg!(target_os = "linux")
-        || !ctx.matrix_units()
-        || !(1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
-        || x.dtype() != DType::F32
-        || !x.binding().1.is_multiple_of(4)
+    if x.dtype() != DType::F32 {
+        return None;
+    }
+    let caps = GpuCaps::from_ctx(ctx);
+    let key = LinearDispatchKey::new(w.ty, w.layout, ActDType::F32, m, caps);
+    if !key.gpu_caps.is_linux
+        || !key.gpu_caps.matrix_units
+        || !(1..=GEMV_MAX_ROWS_VERIFY).contains(&key.m)
+        || !aligned_offset(x, 4)
         || u32::try_from(w.cols).is_err()
         || u32::try_from(w.row_bytes).is_err()
         || u32::try_from(w.rows).is_err()
-        || m.checked_mul(w.cols / 4).and_then(|v| i32::try_from(v).ok()).is_none()
+        || !vec_rows_fit_i32(key.m, w.cols, 4)
     {
         return None;
     }
-    if w.layout == QWeightLayout::Q8_0NaxTile16x32 {
+    if key.is_repacked_q8_0() {
         let variant =
             cmat_q8_0_repacked_f32_variant(w.rows, w.cols, m, GemvMode::WideVerify);
-        return (w.ty == GgmlType::Q8_0
+        return (key.weight_dtype == GgmlType::Q8_0
             && w.cols >= 32
             && w.cols.is_multiple_of(32)
             && w.t.binding().1.is_multiple_of(16)
             && repacked_q8_0_fits_u32(w)
-            && ctx.max_workgroup_invocations() >= variant.tg)
+            && key.gpu_caps.max_wg >= variant.tg)
             .then_some(CmatQuantPath::Q8_0RepackedF32);
     }
-    if w.layout != QWeightLayout::RowMajor {
+    if !key.is_row_major() {
         return None;
     }
-    match w.ty {
+    match key.weight_dtype {
         GgmlType::Q4K => {
             // Keep short-prompt Q4_K on `cmat_q4_k_n16_sk4` (`Q4KLegacy`), which
             // avoids `sum(x)` shuffles and runs 7.3% faster than `raw_sk8` on
@@ -2419,7 +2303,7 @@ fn cmat_quant_partition<'a>(
         || m.checked_mul(l.x_row_stride / 4)
             .and_then(|v| i32::try_from(v).ok())
             .is_none()
-        || !x.binding().1.is_multiple_of(4)
+        || !aligned_offset(x, 4)
         || !(l.y_row_stride == 0 || sets.iter().all(|(w, _)| l.y_row_stride >= w.rows))
     {
         return None;
@@ -2784,7 +2668,8 @@ fn gemv_dispatch(
         ensure!(m >= 1, "GEMV of {m} rows");
         check_f32(&[x])?;
         for &(w, y) in sets {
-            let qw = w.mlx.as_ref().ok_or_else(|| anyhow::anyhow!("missing MLX weight"))?;
+            let qw =
+                w.mlx.as_ref().ok_or_else(|| anyhow::anyhow!("missing MLX weight"))?;
             crate::kernels::mlx_f32::gemv(
                 ctx,
                 pass,
@@ -3588,10 +3473,7 @@ fn gemm_any(
     threads: usize,
 ) -> Result<()> {
     check_f32(&[y])?;
-    ensure!(
-        w.mlx.is_none(),
-        "raw GEMM {name} does not accept native MLX QWeight"
-    );
+    ensure!(w.mlx.is_none(), "raw GEMM {name} does not accept native MLX QWeight");
     ensure!(
         w.layout == QWeightLayout::RowMajor,
         "raw GEMM {name} does not accept repacked layout {:?}",
@@ -3681,7 +3563,7 @@ impl MoeGroupScratch {
         ff: usize,
         hidden: usize,
     ) -> Result<Self> {
-        let max_tiles = pairs.div_ceil(64) + experts;
+        let max_tiles = grouped_max_tiles(pairs, experts, 64);
         Ok(Self {
             pairs: Tensor::zeros(ctx, &[pairs], DType::U32)?,
             tiles: Tensor::zeros(ctx, &[3 * max_tiles], DType::U32)?,
@@ -3706,7 +3588,7 @@ impl MoeGroupScratch {
         hidden: usize,
     ) -> Result<Self> {
         let pairs = rows * used;
-        let max_tiles = pairs.div_ceil(64) + experts;
+        let max_tiles = grouped_max_tiles(pairs, experts, 64);
         Ok(Self {
             pairs: Tensor::zeros(ctx, &[pairs], DType::U32)?,
             tiles: Tensor::zeros(ctx, &[3 * max_tiles], DType::U32)?,
@@ -3744,7 +3626,11 @@ pub fn moe_grouped(
     limit: f32,
 ) -> Result<()> {
     // Tiles of up to 128 rows once an expert averages 48 pairs or more.
-    let tiles = if m * used >= 48 * experts { MoeTiles::R128 } else { MoeTiles::R64 };
+    let tiles = if select_r128_tile(m * used, experts, None) {
+        MoeTiles::R128
+    } else {
+        MoeTiles::R64
+    };
     moe_grouped_with(
         ctx, pass, gate, up, down, ff, hidden, x, sel, weights, out, sc, m, used,
         experts, limit, true, false, tiles, 0,
@@ -3820,7 +3706,11 @@ pub fn moe_grouped_dot(
     experts: usize,
     limit: f32,
 ) -> Result<()> {
-    let tiles = if m * used >= 48 * experts { MoeTiles::R128 } else { MoeTiles::R64 };
+    let tiles = if select_r128_tile(m * used, experts, None) {
+        MoeTiles::R128
+    } else {
+        MoeTiles::R64
+    };
     moe_grouped_with(
         ctx,
         pass,
@@ -3868,7 +3758,11 @@ pub fn moe_grouped_fused(
     experts: usize,
     limit: f32,
 ) -> Result<()> {
-    let tiles = if m * used >= 48 * experts { MoeTiles::R128 } else { MoeTiles::R64 };
+    let tiles = if select_r128_tile(m * used, experts, None) {
+        MoeTiles::R128
+    } else {
+        MoeTiles::R64
+    };
     moe_grouped_with(
         ctx, pass, gate, up, down, ff, hidden, x, sel, weights, out, sc, m, used,
         experts, limit, true, true, tiles, 0,
@@ -3969,14 +3863,7 @@ fn moe_grouped_with(
                 },
             )
         };
-    ensure!((1..1 << 31).contains(&used), "experts used {used}");
-    // The pair's row: a shift for a power of two, else a division (the
-    // kernels' x_shift with bit 31 set).
-    let shift = if used.is_power_of_two() {
-        used.trailing_zeros() as usize
-    } else {
-        0x8000_0000 | used
-    };
+    let shift = pair_row_shift(used)?;
     let fused_q = fuse_q && matches!(gate.ty, GgmlType::Q4K | GgmlType::Q8_0);
     if (gate.ty == GgmlType::Iq2Xxs && fuse_gate_up) || fused_q {
         // Gate, up and the SwiGLU in one GEMM: a tile is 32 columns of
@@ -4087,7 +3974,10 @@ pub fn moe_gate_up(
             limit,
         );
     }
-    ensure!(up.mlx.is_none(), "glm53::moe_gate_up: gate and up must both be MLX weights");
+    ensure!(
+        up.mlx.is_none(),
+        "glm53::moe_gate_up: gate and up must both be MLX weights"
+    );
     check_f32(&[x, weights, mid])?;
     ensure!(
         gate.ty == up.ty && gate.cols == up.cols && gate.rows == up.rows,
@@ -4600,7 +4490,9 @@ pub fn embed(
     m: usize,
 ) -> Result<()> {
     if let Some(ref qw) = table.mlx {
-        return crate::kernels::mlx_f32::embed(ctx, pass, qw, tokens, streams, m, 1.0, 4);
+        return crate::kernels::mlx_f32::embed(
+            ctx, pass, qw, tokens, streams, m, 1.0, 4,
+        );
     }
     ensure!(table.ty == GgmlType::Q8_0, "embedding table of {:?}", table.ty);
     check_f32(&[streams])?;

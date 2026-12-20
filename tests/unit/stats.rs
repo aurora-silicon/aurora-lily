@@ -33,21 +33,6 @@ fn counters_are_per_thread_and_subtract_to_what_a_phase_added() {
     assert_eq!(before.since(counters()).gather.rows, 0);
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn mach_layouts_match_the_sdk_headers() {
-    use std::mem::{offset_of, size_of};
-    assert_eq!(size_of::<sys::VmStatistics64>(), 152);
-    assert_eq!(offset_of!(sys::VmStatistics64, pageins), 32);
-    assert_eq!(offset_of!(sys::VmStatistics64, decompressions), 96);
-    assert_eq!(offset_of!(sys::VmStatistics64, swapouts), 120);
-    assert_eq!(sys::VmStatistics64::COUNT, 38);
-    assert_eq!(size_of::<sys::TaskVmInfo>(), 152);
-    assert_eq!(offset_of!(sys::TaskVmInfo, compressed), 120);
-    assert_eq!(offset_of!(sys::TaskVmInfo, phys_footprint), 144);
-    assert_eq!(sys::TaskVmInfo::COUNT, 38);
-}
-
 #[test]
 fn system_memory_can_be_sampled() {
     let a = vm_counters().expect("host_statistics64");
@@ -90,28 +75,11 @@ fn machine_figures_can_be_sampled() {
     }
 }
 
-/// macOS only: Linux keeps no per-process energy account
-/// (`own_cpu_energy_is_unknown_on_linux`).
-#[cfg(target_os = "macos")]
-#[test]
-fn own_cpu_energy_is_cumulative() {
-    let a = own_energy_nj().expect("proc_pid_rusage");
-    // Some work for the counter to count.
-    let mut x = 0u64;
-    for i in 0..2_000_000u64 {
-        x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i));
-    }
-    let b = own_energy_nj().expect("proc_pid_rusage");
-    assert!(b >= a, "energy went back: {a} -> {b} ({x})");
-}
-
-#[cfg(target_os = "linux")]
 #[test]
 fn own_cpu_energy_is_unknown_on_linux() {
     assert_eq!(own_energy_nj(), None);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn proc_values_reads_named_counters_and_kilobytes() {
     let text = "MemTotal:       132024464 kB\nMemAvailable:   125234928 kB\n\

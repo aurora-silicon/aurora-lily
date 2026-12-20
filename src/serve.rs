@@ -1846,10 +1846,9 @@ fn warm_up<M: LanguageModel>(
 /// [`crate::graph_ir::GraphModel`] fallback.
 ///
 /// For safetensors directories, only backends that actually implement directory
-/// loading return `true`; GGUF-only backends (such as `gemma4`, `glm53`,
-/// `qwen35moe`, `deepseek4`, or `muse-glimmer`) return `false` so directory
-/// checkpoints with those `model_type` values can still be wired and served via
-/// `lily-graph.json`.
+/// loading return `true`; GGUF-only backends (such as `muse-glimmer` or
+/// `gemma-embedding2`) return `false` so directory checkpoints with those
+/// `model_type` values can still be wired and served via `lily-graph.json`.
 fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
     if model_type == crate::graph_ir::ARCH {
         return false;
@@ -1861,6 +1860,25 @@ fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
         #[cfg(target_os = "linux")]
         if model_type == crate::mistral5::ARCH {
             return crate::mistral5::candidate(model_dir);
+        }
+        if matches!(
+            model_type,
+            crate::qwen36::config::ARCH
+                | crate::qwen36::config::ARCH_DENSE
+                | "qwen3_5"
+                | "qwen3_5_text"
+                | "qwen3_5_moe"
+        ) {
+            return crate::qwen36::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::gemma4::config::ARCH | "gemma4_text") {
+            return crate::gemma4::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::glm53::config::ARCH | "glm5_next") {
+            return crate::glm53::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::deepseek4::config::ARCH | "deepseek_v4") {
+            return crate::deepseek4::mlx::is_mlx_dir(model_dir);
         }
         return matches!(
             model_type,
@@ -3805,7 +3823,7 @@ fn run_with<M: LanguageModel + 'static>(
             .context("spawning the engine thread")?
     };
     {
-        // SIGTERM (launchd's stop) or SIGINT: close the door, give the
+        // SIGTERM or SIGINT: close the door, give the
         // running request its grace, then cancel it. The engine thread and
         // the listener notice the flag; a loopback connection wakes the
         // listener out of `accept`.

@@ -203,44 +203,15 @@ impl ExpertStore {
         &self.shards[shard].0
     }
 
-    /// Turns the unified buffer cache off (`F_NOCACHE`, `on`) or back on for
-    /// every shard the store opened: reads of pages that are not resident go
-    /// to the drive and leave no pages behind (pages already resident may
-    /// still be served from memory, which `lily-ssd-probe` checks with
-    /// `mincore`). Set by `lily-ssd-probe` and by the diagnostic
-    /// `LILY_EXPERT_NOCACHE=1`; the server reads through the cache.
-    #[cfg(target_os = "macos")]
-    pub fn set_nocache(&self, on: bool) -> Result<()> {
-        use std::os::fd::AsRawFd as _;
-        for (path, file) in &self.shards {
-            // SAFETY: fcntl on a descriptor the store owns.
-            let rc = unsafe {
-                libc::fcntl(
-                    file.as_raw_fd(),
-                    libc::F_NOCACHE,
-                    std::ffi::c_int::from(on),
-                )
-            };
-            ensure!(
-                rc != -1,
-                "F_NOCACHE on {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(())
-    }
-
-    /// Linux has no `F_NOCACHE`; the same effect, emulated: `on` turns the
-    /// kernel's read-ahead off for every shard the store opened
-    /// (`POSIX_FADV_RANDOM`, so a read brings in only its own pages, as an
-    /// uncached read does) and makes every read drop the pages of its range
-    /// from the page cache right after it (`POSIX_FADV_DONTNEED`), so reads
-    /// leave no pages behind and the next read of the same expert goes to
-    /// the drive. Pages resident before are still served from memory, as on
-    /// macOS; pages another process maps are not dropped. `off` restores
-    /// normal read-ahead and stops the dropping.
-    #[cfg(target_os = "linux")]
+    /// Turns page-cache bypassing on (`on`) or off for every shard the store
+    /// opened: `on` turns the kernel's read-ahead off (`POSIX_FADV_RANDOM`, so
+    /// a read brings in only its own pages) and makes every read drop the pages
+    /// of its range from the page cache right after it (`POSIX_FADV_DONTNEED`),
+    /// so reads leave no pages behind and the next read of the same expert goes
+    /// to the drive. Pages resident before are still served from memory; pages
+    /// another process maps are not dropped. `off` restores normal read-ahead
+    /// and stops the dropping. Set by `lily-ssd-probe` and by the diagnostic
+    /// `LILY_EXPERT_NOCACHE=1`.
     pub fn set_nocache(&self, on: bool) -> Result<()> {
         use std::os::fd::AsRawFd as _;
         let advice = if on { libc::POSIX_FADV_RANDOM } else { libc::POSIX_FADV_NORMAL };
@@ -1263,30 +1234,7 @@ impl GgufExpertStore {
             .sum()
     }
 
-    /// Turns page-cache bypassing (`F_NOCACHE` / `POSIX_FADV_RANDOM` +
-    /// `POSIX_FADV_DONTNEED`) on or off for the GGUF file descriptor.
-    #[cfg(target_os = "macos")]
-    pub fn set_nocache(&self, on: bool) -> Result<()> {
-        use std::os::fd::AsRawFd as _;
-        // SAFETY: fcntl on a descriptor the store owns.
-        let rc = unsafe {
-            libc::fcntl(
-                self.file.as_raw_fd(),
-                libc::F_NOCACHE,
-                std::ffi::c_int::from(on),
-            )
-        };
-        ensure!(
-            rc != -1,
-            "F_NOCACHE on {}: {}",
-            self.path.display(),
-            std::io::Error::last_os_error()
-        );
-        Ok(())
-    }
-
     /// Whether page-cache bypassing (`nocache`) is currently enabled.
-    #[cfg(target_os = "linux")]
     pub fn is_nocache(&self) -> bool {
         self.nocache.load(std::sync::atomic::Ordering::Relaxed)
     }

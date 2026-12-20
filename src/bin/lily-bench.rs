@@ -427,13 +427,9 @@ fn kernel_profile_report(passes: &[PassProfile]) -> serde_json::Value {
 }
 
 /// A point of the loop's host work in the backend's trace (`LILY_VK_TRACE`).
-#[cfg(target_os = "linux")]
 fn mark(name: &'static str) {
     lily::metal::trace::mark(name);
 }
-
-#[cfg(not(target_os = "linux"))]
-fn mark(_name: &'static str) {}
 
 /// Encodes, prepares and commits one step (no lookahead): the warm-up cadence.
 fn submit_step<'a, M: LanguageModel>(

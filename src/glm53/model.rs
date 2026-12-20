@@ -39,58 +39,58 @@ pub const MAX_ROWS: usize = MAX_VERIFY_ROWS;
 /// Rows a prefill step takes (projections on the matrix units).
 pub const PREFILL_ROWS: usize = 2048;
 
-struct HcW {
-    fn_w: QWeight,
-    scale: Tensor,
-    base: Tensor,
+pub(super) struct HcW {
+    pub(super) fn_w: QWeight,
+    pub(super) scale: Tensor,
+    pub(super) base: Tensor,
 }
 
-struct KdaW {
-    q: QWeight,
-    k: QWeight,
-    v: QWeight,
-    f_a: QWeight,
-    f_b: QWeight,
-    beta: QWeight,
-    g_a: QWeight,
-    g_b: QWeight,
-    out: QWeight,
-    q_conv: Tensor,
-    k_conv: Tensor,
-    v_conv: Tensor,
-    a_log: Tensor,
-    dt_bias: Tensor,
-    o_norm: Tensor,
+pub(super) struct KdaW {
+    pub(super) q: QWeight,
+    pub(super) k: QWeight,
+    pub(super) v: QWeight,
+    pub(super) f_a: QWeight,
+    pub(super) f_b: QWeight,
+    pub(super) beta: QWeight,
+    pub(super) g_a: QWeight,
+    pub(super) g_b: QWeight,
+    pub(super) out: QWeight,
+    pub(super) q_conv: Tensor,
+    pub(super) k_conv: Tensor,
+    pub(super) v_conv: Tensor,
+    pub(super) a_log: Tensor,
+    pub(super) dt_bias: Tensor,
+    pub(super) o_norm: Tensor,
 }
 
-struct IndexerW {
-    q_b: QWeight,
-    k: QWeight,
-    proj: QWeight,
-    gate: QWeight,
-    norm_w: Tensor,
-    norm_b: Tensor,
-    ape: Tensor,
+pub(super) struct IndexerW {
+    pub(super) q_b: QWeight,
+    pub(super) k: QWeight,
+    pub(super) proj: QWeight,
+    pub(super) gate: QWeight,
+    pub(super) norm_w: Tensor,
+    pub(super) norm_b: Tensor,
+    pub(super) ape: Tensor,
 }
 
-struct DsaW {
-    q_a: QWeight,
-    q_a_norm: Tensor,
-    q_b: QWeight,
-    kv_a: QWeight,
-    kv_a_norm: Tensor,
-    k_b: QWeight,
-    v_b: QWeight,
-    out: QWeight,
-    indexer: Option<IndexerW>,
+pub(super) struct DsaW {
+    pub(super) q_a: QWeight,
+    pub(super) q_a_norm: Tensor,
+    pub(super) q_b: QWeight,
+    pub(super) kv_a: QWeight,
+    pub(super) kv_a_norm: Tensor,
+    pub(super) k_b: QWeight,
+    pub(super) v_b: QWeight,
+    pub(super) out: QWeight,
+    pub(super) indexer: Option<IndexerW>,
 }
 
-enum AttnW {
+pub(super) enum AttnW {
     Kda(KdaW),
     Dsa(DsaW),
 }
 
-enum FfnW {
+pub(super) enum FfnW {
     Dense {
         gate: QWeight,
         up: QWeight,
@@ -108,20 +108,20 @@ enum FfnW {
     },
 }
 
-struct LayerW {
-    attn_norm: Tensor,
-    ffn_norm: Tensor,
-    hc: Option<[HcW; 2]>,
-    attn: AttnW,
-    ffn: FfnW,
+pub(super) struct LayerW {
+    pub(super) attn_norm: Tensor,
+    pub(super) ffn_norm: Tensor,
+    pub(super) hc: Option<[HcW; 2]>,
+    pub(super) attn: AttnW,
+    pub(super) ffn: FfnW,
 }
 
 /// The MTP block's own weights besides its layer's (`blk.45.nextn.*`).
-struct NextnW {
-    eh_proj: QWeight,
-    enorm: Tensor,
-    hnorm: Tensor,
-    shared_head_norm: Tensor,
+pub(super) struct NextnW {
+    pub(super) eh_proj: QWeight,
+    pub(super) enorm: Tensor,
+    pub(super) hnorm: Tensor,
+    pub(super) shared_head_norm: Tensor,
 }
 
 /// The model's weights on the GPU.
@@ -130,7 +130,8 @@ pub struct Glm53Model {
     pub(super) checkpoint_id: String,
     pub(super) fit: Option<crate::engine::memory::SessionFit>,
     pub gguf: Gguf,
-    mapped: Mapped,
+    mapped: Option<Mapped>,
+    extra_buffers: Vec<Buffer>,
     layers: Vec<LayerW>,
     nextn: NextnW,
     embed: QWeight,
@@ -172,6 +173,9 @@ impl Glm53Model {
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         lock()?;
+        if path.is_dir() {
+            return super::mlx::load_model(ctx, path);
+        }
         let generation = crate::engine::checkpoint::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
@@ -282,7 +286,42 @@ impl Glm53Model {
             fit: None,
             cfg,
             gguf,
-            mapped,
+            mapped: Some(mapped),
+            extra_buffers: Vec::new(),
+            layers,
+            nextn,
+            embed,
+            output,
+            draft_head: None,
+            output_norm,
+            dflash2: None,
+            mtp: false,
+            draft_depth: 0,
+            draft_min_prob: 0.0,
+            draft_gate: cfg!(target_os = "linux")
+                && crate::spec::control::draft_gate_env(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_mlx_parts(
+        cfg: Config,
+        checkpoint_id: String,
+        gguf: Gguf,
+        extra_buffers: Vec<Buffer>,
+        layers: Vec<LayerW>,
+        nextn: NextnW,
+        embed: QWeight,
+        output: QWeight,
+        output_norm: Tensor,
+    ) -> Self {
+        Self {
+            checkpoint_id,
+            fit: None,
+            cfg,
+            gguf,
+            mapped: None,
+            extra_buffers,
             layers,
             nextn,
             embed,
@@ -294,7 +333,7 @@ impl Glm53Model {
             draft_depth: 0,
             draft_min_prob: 0.0,
             draft_gate: cfg!(target_os = "linux") && crate::dflash2::draft_gate_env(),
-        })
+        }
     }
 
     /// Builds the MTP draft's Q4_0 output head from the Q8_0 head (each
@@ -336,10 +375,11 @@ impl Glm53Model {
 
     /// The buffers holding the mapped file (and any loaded DFlash2 weights).
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        let mut bufs = weight_inventory(
-            &self.mapped.buffers,
-            self.draft_head.as_ref().map(|w| &w.t),
-        );
+        let base = match &self.mapped {
+            Some(m) => m.buffers.as_slice(),
+            None => self.extra_buffers.as_slice(),
+        };
+        let mut bufs = weight_inventory(base, self.draft_head.as_ref().map(|w| &w.t));
         if let Some(df) = &self.dflash2 {
             bufs.extend(df.buffers.iter().cloned());
         }
@@ -356,9 +396,9 @@ impl Glm53Model {
         st.max_capacity = max_capacity;
         if let Some(df) = &self.dflash2 {
             st.dflash2 = Some(crate::dflash2::DFlash2State::new(ctx, &df.config)?);
-            st.hybrid = self
-                .mtp
-                .then(|| crate::dflash2::HybridDrafter::new(df.config.sliding_window));
+            st.hybrid = self.mtp.then(|| {
+                crate::spec::control::HybridDrafter::new(df.config.sliding_window)
+            });
             st.last_draft_dflash2 = true;
             st.last_verified_dflash2 = true;
         }
@@ -493,7 +533,7 @@ pub struct Glm53State {
     /// Optional per-session DFlash2 sliding KV ring state.
     pub(crate) dflash2: Option<crate::dflash2::DFlash2State>,
     /// Reactive DFlash2 <-> built-in MTP drafter switcher when both are loaded.
-    pub(crate) hybrid: Option<crate::dflash2::HybridDrafter>,
+    pub(crate) hybrid: Option<crate::spec::control::HybridDrafter>,
     /// Whether the most recently queued proposals came from DFlash2.
     pub(crate) last_draft_dflash2: bool,
     /// Whether the most recently verified proposals came from DFlash2.
@@ -507,7 +547,7 @@ impl Glm53State {
         }
         self.hybrid
             .as_ref()
-            .is_none_or(|h| h.active() == crate::dflash2::DrafterKind::DFlash2)
+            .is_none_or(|h| h.active() == crate::spec::control::DrafterKind::DFlash2)
     }
 
     pub fn new(ctx: &MetalContext, cfg: &Config, capacity: usize) -> Result<Self> {
@@ -2235,6 +2275,12 @@ impl Glm53Model {
         m: usize,
     ) -> Result<()> {
         if m <= MAX_ROWS {
+            if sets.iter().any(|(w, _)| w.mlx.is_some()) {
+                for &(w, y) in sets {
+                    gemv_chunked(ctx, pass, w, x, y, m)?;
+                }
+                return Ok(());
+            }
             return gemv_sets_chunked(ctx, pass, sets, x, m);
         }
         for &(w, y) in sets {
@@ -2804,14 +2850,59 @@ impl Glm53Model {
                 k::swiglu(ctx, pass, &sc.fg, &sc.fu, &sc.fmid, m * cfg.ff_expert, lim)?;
                 pass.memory_barrier()?;
                 if m > MAX_ROWS {
-                    // A prompt run: shared expert first, then the routed
-                    // experts grouped by expert: an expert of at most four
-                    // rows (one tile) by register dot products, the others
-                    // on the matrix units (`moe_grouped_dot`).
                     let xb =
                         self.bf16_input(ctx, pass, sc, &sc.fmid, cfg.ff_expert, m)?;
                     self.proj(ctx, pass, &[(sh_down, &sc.ffn_out)], &sc.fmid, xb, m)?;
                     pass.memory_barrier()?;
+                    if gate.mlx.is_some() || up.mlx.is_some() || down.mlx.is_some() {
+                        // Native MLX routed experts execute through F32
+                        // `mlx_f32` kernels rather than GGUF `moe_grouped_dot`.
+                        // Chunk by `MAX_ROWS` so `sc.moe_mid` stays in bounds.
+                        for (off, chunk) in
+                            crate::kernels::projection::row_chunks(m, MAX_ROWS)
+                        {
+                            let xn_v =
+                                sc.xn.view(off * cfg.hidden, &[chunk * cfg.hidden])?;
+                            let rsel_v = sc.rsel.view(off * used, &[chunk * used])?;
+                            let rw_v = sc.rw.view(off * used, &[chunk * used])?;
+                            let out_v = sc
+                                .ffn_out
+                                .view(off * cfg.hidden, &[chunk * cfg.hidden])?;
+                            k::moe_gate_up(
+                                ctx,
+                                pass,
+                                gate,
+                                up,
+                                cfg.ff_expert,
+                                &xn_v,
+                                &rsel_v,
+                                &rw_v,
+                                &sc.moe_mid,
+                                chunk,
+                                used,
+                                lim,
+                            )?;
+                            pass.memory_barrier()?;
+                            k::moe_down(
+                                ctx,
+                                pass,
+                                down,
+                                cfg.hidden,
+                                &sc.moe_mid,
+                                &rsel_v,
+                                Some(&out_v),
+                                &out_v,
+                                chunk,
+                                used,
+                            )?;
+                            pass.memory_barrier()?;
+                        }
+                        return Ok(());
+                    }
+                    // A prompt run: shared expert first, then the routed
+                    // experts grouped by expert: an expert of at most four
+                    // rows (one tile) by register dot products, the others
+                    // on the matrix units (`moe_grouped_dot`).
                     k::moe_grouped_dot(
                         ctx,
                         pass,

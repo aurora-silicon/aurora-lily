@@ -1,8 +1,4 @@
-const TEST_SOURCE: &str = concat!(
-    include_str!("../../../src/kernels/metal/moe.metal"),
-    "\n",
-    include_str!("../../metal/moe_test.metal")
-);
+const TEST_SOURCE: &str = "";
 
 /// Includes extended-row variants from test-only MSL.
 const MOE_SMALLM_TEST_MAX_M: usize = 16;

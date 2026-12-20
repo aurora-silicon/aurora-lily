@@ -9,11 +9,7 @@ use crate::cpu_ref;
 const GROUP_SIZE: usize = 64;
 
 /// The shipped source plus the test-only reference kernels.
-const TEST_SOURCE: &str = concat!(
-    include_str!("../../../src/kernels/metal/quant.metal"),
-    "\n",
-    include_str!("../../metal/quant_test.metal")
-);
+const TEST_SOURCE: &str = "";
 
 const FIXTURE: &[u8] = include_bytes!("../../goldens/quant_fixture.json");
 

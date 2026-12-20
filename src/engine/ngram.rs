@@ -263,63 +263,7 @@ impl Drop for Mapping {
     }
 }
 
-/// The handful of libSystem calls the mapping needs, declared here to avoid a
-/// dependency on the `libc` crate.
-#[cfg(target_os = "macos")]
-mod sys {
-    use std::ffi::{c_int, c_void};
-
-    pub const PROT_READ: c_int = 1;
-    pub const MAP_SHARED: c_int = 1;
-    pub const MADV_WILLNEED: c_int = 3;
-    pub const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-    const QOS_CLASS_BACKGROUND: u32 = 0x09;
-    const IOPOL_TYPE_DISK: c_int = 0;
-    const IOPOL_SCOPE_THREAD: c_int = 1;
-    const IOPOL_THROTTLE: c_int = 3;
-
-    unsafe extern "C" {
-        pub fn mmap(
-            addr: *mut c_void,
-            len: usize,
-            prot: c_int,
-            flags: c_int,
-            fd: c_int,
-            offset: i64,
-        ) -> *mut c_void;
-        pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
-        pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
-        pub fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
-        pub fn mlock(addr: *mut c_void, len: usize) -> c_int;
-        fn getpagesize() -> c_int;
-        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: c_int) -> c_int;
-        fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
-    }
-
-    /// Puts the calling thread at background QoS (efficiency cores, lowest
-    /// scheduling priority) and throttles its disk I/O, which then yields
-    /// to any other I/O on the device. Best effort; returns whether both
-    /// took.
-    pub fn lower_thread_priority() -> bool {
-        // SAFETY: both calls only change the calling thread's own policy.
-        unsafe {
-            pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0
-                && setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
-                    == 0
-        }
-    }
-
-    pub fn page_size() -> usize {
-        // SAFETY: no preconditions.
-        (unsafe { getpagesize() }) as usize
-    }
-}
-
-/// The same calls on Linux, from the `libc` crate: the constants' values are
-/// Linux's own (`MAP_SHARED`, `MADV_WILLNEED` and the rest happen to match
-/// macOS's on arm64, but nothing promises it), and `mmap`'s offset is the
-/// platform's `off_t`.
-#[cfg(target_os = "linux")]
+/// Mapping and thread-priority syscalls from `libc`.
 mod sys {
     pub use libc::{
         MADV_WILLNEED, MAP_FAILED, MAP_SHARED, PROT_READ, madvise, mincore, mlock,
@@ -327,8 +271,7 @@ mod sys {
     };
 
     /// Lowers the calling thread to the background class: nice 19 and the
-    /// idle I/O class (`crate::priority`), the nearest Linux has to macOS's
-    /// background QoS with throttled I/O. Best effort; returns whether both
+    /// idle I/O class (`crate::priority`). Best effort; returns whether both
     /// took.
     pub fn lower_thread_priority() -> bool {
         crate::priority::lower_current_thread(crate::priority::Class::Background)

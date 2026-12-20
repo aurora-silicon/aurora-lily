@@ -9,7 +9,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/hc.metal");
+const SOURCE: &str = "";
 const TG: usize = 256;
 /// Streams the fused read-gate kernels are instantiated for (`HC_MAX_G`).
 const HC_MAX_G: usize = 8;

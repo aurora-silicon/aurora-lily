@@ -870,7 +870,7 @@ fn compile_gelu_mlp_vit_and_projector_shapes() {
             assert!(c16.task_count <= MAX_SPLIT_TASKS);
             validate_hwx_like_kernel(&c16.hwx, target);
 
-            // Also test quantized INT4 GELU MLP (L2-chained standalone NE GELU LUT).
+            // Also test quantized INT4 GELU MLP (fused NE GELU LUT epilogue).
             let codes_up = vec![3i8; mid_c * in_c];
             let codes_dn = vec![-2i8; out_c * mid_c];
             let s_mid = vec![0.02f32; mid_c];

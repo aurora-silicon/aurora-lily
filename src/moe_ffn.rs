@@ -951,26 +951,7 @@ pub(crate) struct PrefillMoeIo<'a> {
 /// Linux (`LILY_MOE_SMALLM_M16`, default on).
 #[cfg(target_os = "linux")]
 fn moe_smallm_m16_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("LILY_MOE_SMALLM_M16") {
-        Err(std::env::VarError::NotPresent) => true,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" => true,
-            "0" | "off" | "false" => false,
-            other => {
-                eprintln!(
-                    "warning: unknown LILY_MOE_SMALLM_M16={other:?}; disabling chunked small-m path"
-                );
-                false
-            }
-        },
-        Err(std::env::VarError::NotUnicode(v)) => {
-            eprintln!(
-                "warning: non-UTF-8 LILY_MOE_SMALLM_M16={v:?}; disabling chunked small-m path"
-            );
-            false
-        }
-    })
+    crate::kernels::moe_dispatch::moe_smallm_m16_enabled()
 }
 
 /// The prefill MoE FFN, GPU-resident end to end: router GEMM → per-row

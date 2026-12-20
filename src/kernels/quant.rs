@@ -11,7 +11,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{QuantMode, QuantWeights};
 
-const SOURCE: &str = include_str!("metal/quant.metal");
+const SOURCE: &str = "";
 
 /// Rows each thread of the Q4 gather GEMV accumulates.
 #[cfg(not(target_os = "linux"))]
@@ -1004,14 +1004,10 @@ pub fn gemm_q8_grouped_nt(
 /// measured -0.6% vs BF16 NAX, so Q8 remains opt-in via `LILY_INT8_MOE=1`.
 #[cfg(target_os = "linux")]
 pub fn int8_moe_enabled(ctx: &MetalContext, bits: usize) -> bool {
-    if !ctx.matrix16_int8() {
-        return false;
-    }
-    match std::env::var_os("LILY_INT8_MOE").as_deref() {
-        Some(v) if v == "0" => false,
-        Some(v) if v == "1" => true,
-        _ => bits == 4,
-    }
+    crate::kernels::moe_dispatch::int8_moe_mlx_enabled(
+        crate::kernels::linear::GpuCaps::from_ctx(ctx),
+        bits,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]

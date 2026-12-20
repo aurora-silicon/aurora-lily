@@ -787,25 +787,7 @@ fn chain_min_prob() -> f32 {
     })
 }
 
-/// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
-/// distributions in `Scratch::sampling`: true under stochastic sampling
-/// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
-/// staged via [`crate::engine::Speculation::set_copy_draft_dists`].
-pub(crate) fn use_spec_sampling(
-    stochastic: bool,
-    drafts: &[u32],
-    last_mtp_drafts: &[u32],
-    copy_drafts: &[u32],
-) -> bool {
-    if !stochastic || drafts.is_empty() {
-        return false;
-    }
-    let is_mtp = drafts.len() <= last_mtp_drafts.len()
-        && drafts == &last_mtp_drafts[..drafts.len()];
-    let is_copy =
-        drafts.len() <= copy_drafts.len() && drafts == &copy_drafts[..drafts.len()];
-    is_mtp || is_copy
-}
+pub(crate) use crate::spec::accept::use_spec_sampling;
 
 impl Qwen36Model {
     /// Collects the `limit` chained proposals written by [`Self::encode_mtp_chain`]
@@ -854,7 +836,8 @@ impl Qwen36Model {
         // Dense targets amortize weight reads more cheaply than MoE targets.
         let cost =
             if self.cfg.is_moe() { VerifyCost::DEFAULT } else { VerifyCost::DENSE };
-        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
+        let gate =
+            cost.gate(crate::spec::control::draft_gate_env(), self.dflash2.as_deref());
         Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
             limit,
             gate,
@@ -1182,7 +1165,7 @@ impl crate::engine::Speculation for Qwen36Model {
     }
 
     fn self_gating_drafts(&self, state: &Qwen36State, _drafts: usize) -> bool {
-        state.use_dflash2() && crate::dflash2::draft_gate_env()
+        state.use_dflash2() && crate::spec::control::draft_gate_env()
     }
 
     fn observe_spec_step(
@@ -1198,9 +1181,9 @@ impl crate::engine::Speculation for Qwen36Model {
             return;
         };
         let verified_kind = if state.last_verified_dflash2 {
-            crate::dflash2::DrafterKind::DFlash2
+            crate::spec::control::DrafterKind::DFlash2
         } else {
-            crate::dflash2::DrafterKind::Mtp
+            crate::spec::control::DrafterKind::Mtp
         };
         h.observe(
             state.pos,
@@ -1219,13 +1202,11 @@ impl crate::engine::Speculation for Qwen36Model {
         drafts: &[u32],
     ) -> Result<()> {
         ensure!(self.has_drafter(), "set_copy_draft_dists without a drafter");
-        ensure!(
-            drafts.len() <= self.verify_max_drafts(),
-            "{} ContextCopy drafts exceed verify limit {}",
-            drafts.len(),
-            self.verify_max_drafts()
-        );
-        super::model::check_tokens(drafts, self.cfg.vocab)?;
+        crate::spec::accept::validate_copy_drafts(
+            drafts,
+            self.verify_max_drafts(),
+            self.cfg.vocab,
+        )?;
         scratch.sampling.draft_dists.write_point_mass(drafts)?;
         scratch.copy_drafts.clear();
         scratch.copy_drafts.extend_from_slice(drafts);
@@ -1472,21 +1453,22 @@ impl crate::engine::Speculation for Qwen36Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        let kept = crate::spec_control::kept_rows(accepted, rows)?;
-        state.pos = pos0 + kept;
+        let rb = crate::spec::accept::RollbackState::from_step(
+            pos0, rows, step0, &draws, accepted,
+        )?;
+        let kept = rb.kept;
+        state.pos = rb.new_pos;
         state.last_verified_dflash2 = verified_dflash2;
         state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
-        let need_replay = kept < rows && accepted > 0;
-        if kept < rows {
+        let need_replay = rb.need_replay;
+        if rb.rollback {
             // Back to the state after row 0; any accepted prefix past row 0
             // is replayed in the same pass as drafting below.
             state.take_gdn_snapshots();
         }
-        if params.uses_penalties() {
-            scratch.sampler().uncount_rejected(&draws, kept);
-        }
+        rb.uncount_if_penalized(&params, &draws, scratch.sampler());
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
         let has_df2 = self.dflash2.is_some()
@@ -1684,6 +1666,9 @@ impl LanguageModel for Qwen36Model {
     /// is `agnes-3.0-flash`), or `qwen3.5` without one. Leaked once: a
     /// process serves one model.
     fn served_id(path: &Path) -> &'static str {
+        if path.is_dir() {
+            return super::mlx::served_id(path);
+        }
         let Ok(g) = crate::gguf::Gguf::open(path) else { return Self::MODEL_ID };
         if g.architecture().ok() != Some(super::config::ARCH_DENSE) {
             return Self::MODEL_ID;
@@ -1735,8 +1720,8 @@ impl LanguageModel for Qwen36Model {
             let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx, df_dir, &model.cfg, pack,
             )?;
-            let load_hybrid_mtp =
-                model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
+            let load_hybrid_mtp = model.memory_limit.is_none()
+                && crate::spec::control::dflash2_hybrid_env();
             if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
                 model.load_mtp(ctx, &p)?;
                 df.hybrid_path = Some(p.clone());
@@ -1758,15 +1743,22 @@ impl LanguageModel for Qwen36Model {
             );
             model.dflash2 = Some(Box::new(df));
         } else if options.mtp_drafts > 0 {
-            match model.find_mtp(path)? {
-                Some(p) => {
-                    model.load_mtp(ctx, &p)?;
-                    eprintln!("{arch}: MTP head from {}", p.display());
-                }
-                None => eprintln!(
-                    "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+            if model.gguf.is_none() {
+                eprintln!(
+                    "{arch}: skipping GGUF MTP lookup for MLX directory {}: decoding without drafts",
                     path.display()
-                ),
+                );
+            } else {
+                match model.find_mtp(path)? {
+                    Some(p) => {
+                        model.load_mtp(ctx, &p)?;
+                        eprintln!("{arch}: MTP head from {}", p.display());
+                    }
+                    None => eprintln!(
+                        "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                        path.display()
+                    ),
+                }
             }
         }
         let (draft_depth, verify_max_drafts) = if let Some(df) = &model.dflash2 {

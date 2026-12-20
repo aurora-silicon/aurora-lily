@@ -16,11 +16,12 @@ use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy, ModelState,
     Persistence, Prefill, Scheduling, ScratchApi, SnapshotApi, Speculation, prefill,
 };
+use crate::gguf::Gguf;
 use crate::graph_ir::runner::{
-    AttentionState, ExecScratch, LoadedGraph, PREFILL_CHUNK,
+    AttentionState, ExecScratch, GdnState, LoadedGraph, PREFILL_CHUNK,
 };
 use crate::graph_ir::spec::ModelGraphSpec;
-use crate::graph_ir::validate::validate_spec;
+use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
 use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::{SamplerScratch, sample_f32};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
@@ -34,12 +35,16 @@ pub const ARCH: &str = "graph_ir";
 pub struct GraphModel {
     graph: LoadedGraph,
     max_seq: usize,
+    prefill_chunk: usize,
 }
 
-/// Zero-byte snapshot recording the exact position of a position-indexed KV cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Snapshot recording the exact position of a KV cache and (for hybrid GDN
+/// models) cloned FP32 recurrent state and conv windows. Zero bytes for
+/// pure-attention graphs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphSnapshot {
     pos: usize,
+    gdn: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl SnapshotApi for GraphSnapshot {
@@ -48,13 +53,15 @@ impl SnapshotApi for GraphSnapshot {
     }
 
     fn bytes(&self) -> usize {
-        0
+        self.gdn.iter().map(|(s, c)| s.len() + c.len()).sum()
     }
 }
 
-/// Per-session KV caches and sequence position for [`GraphModel`].
+/// Per-session KV caches, optional recurrent GDN states, and sequence position
+/// for [`GraphModel`].
 pub struct GraphState {
     kv_caches: Vec<AttentionState>,
+    gdn_states: Vec<GdnState>,
     pos: usize,
     capacity: usize,
     max_seq: usize,
@@ -62,6 +69,8 @@ pub struct GraphState {
 
 impl GraphState {
     /// Exact KV truncation back to `pos` (clamped to the current position).
+    /// Note: models with recurrent GDN layers cannot rewind via truncation;
+    /// restore from a [`GraphSnapshot`] or call [`DecodeStateApi::reset`].
     pub fn truncate(&mut self, pos: usize) {
         self.pos = self.pos.min(pos);
     }
@@ -80,6 +89,9 @@ impl DecodeStateApi for GraphState {
 
     fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        for g in &self.gdn_states {
+            g.reset()?;
+        }
         Ok(())
     }
 
@@ -110,11 +122,17 @@ impl DecodeStateApi for GraphState {
     }
 
     fn bytes(&self) -> usize {
-        self.kv_caches.iter().map(AttentionState::bytes).sum()
+        self.kv_caches.iter().map(AttentionState::bytes).sum::<usize>()
+            + self.gdn_states.iter().map(GdnState::bytes).sum::<usize>()
     }
 
     fn snapshot(&self, _ctx: &MetalContext) -> Result<Self::Snapshot> {
-        Ok(GraphSnapshot { pos: self.pos })
+        let gdn = self
+            .gdn_states
+            .iter()
+            .map(GdnState::snapshot_host)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GraphSnapshot { pos: self.pos, gdn })
     }
 
     fn snapshot_at(
@@ -123,11 +141,15 @@ impl DecodeStateApi for GraphState {
         pos: usize,
         fed_from: usize,
     ) -> Result<Option<Self::Snapshot>> {
-        Ok((pos >= fed_from && pos <= self.pos).then_some(GraphSnapshot { pos }))
+        if !self.gdn_states.is_empty() {
+            return Ok(None);
+        }
+        Ok((pos >= fed_from && pos <= self.pos)
+            .then_some(GraphSnapshot { pos, gdn: Vec::new() }))
     }
 
     fn can_snapshot_at(&self) -> bool {
-        true
+        self.gdn_states.is_empty()
     }
 
     fn restore(
@@ -141,6 +163,15 @@ impl DecodeStateApi for GraphState {
             snapshot.pos,
             self.capacity
         );
+        ensure!(
+            snapshot.gdn.len() == self.gdn_states.len(),
+            "snapshot GDN layer count {} != state {}",
+            snapshot.gdn.len(),
+            self.gdn_states.len()
+        );
+        for (dst, (sb, cb)) in self.gdn_states.iter().zip(&snapshot.gdn) {
+            dst.restore_host(sb, cb)?;
+        }
         self.pos = snapshot.pos;
         Ok(())
     }
@@ -152,9 +183,17 @@ impl DecodeStateApi for GraphState {
         tokens: usize,
     ) -> Result<()> {
         ensure!(tokens <= from.pos, "prefix of {tokens} from a state at {}", from.pos);
+        ensure!(
+            self.gdn_states.is_empty() || tokens == from.pos,
+            "cannot copy partial prefix ({tokens} < {}) of recurrent GDN state",
+            from.pos
+        );
         self.ensure_capacity(ctx, tokens)?;
         for (dst, src) in self.kv_caches.iter().zip(&from.kv_caches) {
             dst.copy_prefix_from(src, tokens)?;
+        }
+        for (dst, src) in self.gdn_states.iter().zip(&from.gdn_states) {
+            dst.copy_from(src)?;
         }
         Ok(())
     }
@@ -189,7 +228,7 @@ impl ModelState for GraphModel {
 
 impl MemoryPolicy for GraphModel {
     fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(PREFILL_CHUNK)
+        Some(self.prefill_chunk)
     }
 
     fn bytes_per_token(&self) -> usize {
@@ -223,6 +262,21 @@ impl GraphModel {
         &self.graph.spec
     }
 
+    /// Configured chunk size for prefill scheduling (`1..=PREFILL_CHUNK`).
+    pub fn prefill_chunk_size(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// Sets the chunk size used by [`Prefill`] (`1..=PREFILL_CHUNK`).
+    pub fn set_prefill_chunk_size(&mut self, chunk: usize) -> Result<()> {
+        ensure!(
+            (1..=PREFILL_CHUNK).contains(&chunk),
+            "graph_ir prefill chunk {chunk} out of 1..={PREFILL_CHUNK}"
+        );
+        self.prefill_chunk = chunk;
+        Ok(())
+    }
+
     fn prefill_inner(
         &self,
         ctx: &MetalContext,
@@ -240,12 +294,13 @@ impl GraphModel {
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
         let exec = scratch.exec.get_mut();
         exec.ensure_splits(ctx, &self.graph, state.capacity)?;
-        prefill::chunks(tokens, PREFILL_CHUNK, stop, |part, last| {
+        prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
             let need_logits = last && draw.is_some();
             let logits_view = scratch.logits.view(0, &[1, vocab])?;
             self.graph.forward_chunk(
                 ctx,
                 &mut state.kv_caches,
+                &mut state.gdn_states,
                 &mut state.pos,
                 exec,
                 &logits_view,
@@ -323,6 +378,7 @@ impl Scheduling for GraphModel {
         self.graph.forward_chunk(
             ctx,
             &mut state.kv_caches,
+            &mut state.gdn_states,
             &mut state.pos,
             &mut exec,
             &logits_view,
@@ -360,6 +416,24 @@ impl GraphModel {
             .with_context(|| format!("reading {}", graph_path.display()))?;
         let spec: ModelGraphSpec = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", graph_path.display()))?;
+        if let Some(gguf_path) = find_single_gguf(dir) {
+            let gguf = Gguf::open(&gguf_path)?;
+            let validated = validate_spec_gguf(&spec, &gguf).map_err(|report| {
+                anyhow::anyhow!(
+                    "invalid {} for {}: {}",
+                    graph_path.display(),
+                    gguf_path.display(),
+                    report.to_repair_prompt()
+                )
+            })?;
+            let max_seq = validated
+                .spec
+                .dims
+                .max_position_embeddings
+                .clamp(1, Self::KERNEL_CONTEXT);
+            let graph = LoadedGraph::load_gguf(ctx, &gguf, &validated.spec)?;
+            return Ok(Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK });
+        }
         let ckpt = Checkpoint::open(dir)?;
         let validated = validate_spec(&spec, &ckpt).map_err(|report| {
             anyhow::anyhow!(
@@ -371,8 +445,18 @@ impl GraphModel {
         let max_seq =
             validated.spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
         let graph = LoadedGraph::load(ctx, ckpt, &validated.spec)?;
-        Ok(Self { graph, max_seq })
+        Ok(Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK })
     }
+}
+
+fn find_single_gguf(dir: &Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut ggufs: Vec<std::path::PathBuf> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "gguf"))
+        .collect();
+    if ggufs.len() == 1 { ggufs.pop() } else { None }
 }
 
 impl LanguageModel for GraphModel {
@@ -402,7 +486,19 @@ impl LanguageModel for GraphModel {
             .iter()
             .map(|&(kvh, hd)| AttentionState::new(ctx, cap, kvh, hd))
             .collect::<Result<Vec<_>>>()?;
-        Ok(GraphState { kv_caches, pos: 0, capacity: cap, max_seq: self.max_seq })
+        let gdn_states = self
+            .graph
+            .gdn_shapes
+            .iter()
+            .map(|&(qkv_dim, ck, vh, hd)| GdnState::new(ctx, qkv_dim, ck, vh, hd))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(GraphState {
+            kv_caches,
+            gdn_states,
+            pos: 0,
+            capacity: cap,
+            max_seq: self.max_seq,
+        })
     }
 
     fn new_scratch_with_capacity(
