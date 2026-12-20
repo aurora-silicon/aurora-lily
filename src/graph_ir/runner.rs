@@ -19,12 +19,14 @@ use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
 use crate::kernels::attention::{self, KvCache, KvFormat};
+#[cfg(target_os = "linux")]
+use crate::kernels::mlx_ext;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::kernels::{Rope, elementwise, gemm, moe, norm, quant, qwen_gguf, skinny};
 use crate::metal::{ComputePass, MetalContext};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
-use crate::weights::{GgufLinear, LinearWeights, Loader, QuantWeights};
+use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights};
 
 /// Maximum sequence chunk fed to a single GPU prefill pass. Larger prompts
 /// are processed in chunks of at most this size so `skinny` kernels cover
@@ -261,6 +263,8 @@ impl GraphRunner {
             Box::new(|_| 4),
         )
         .with_inferred_bits();
+        #[cfg(target_os = "linux")]
+        let loader = loader.with_native_ext_bits();
 
         let h = spec.dims.hidden_size;
         let vocab = spec.dims.vocab_size;
@@ -1293,10 +1297,48 @@ fn dispatch_linear(
                 quant::gemv_quant(ctx, pass, qw, x, y)
             } else if m <= skinny::DENSE_SMALLM_THRESHOLD {
                 let x2 = x.view(0, &[m, qw.in_features()])?;
+                #[cfg(target_os = "linux")]
+                match qw.mode() {
+                    QuantMode::Mxfp8 => {
+                        return mlx_ext::mlx_gemv_mxfp8(
+                            ctx,
+                            pass,
+                            &qw.codes,
+                            &qw.scales,
+                            qw.in_features(),
+                            qw.out_features(),
+                            &x2,
+                            y,
+                        );
+                    }
+                    QuantMode::Affine if matches!(qw.bits, 2 | 3 | 5 | 6) => {
+                        return mlx_ext::mlx_gemv_ext(
+                            ctx,
+                            pass,
+                            &qw.codes,
+                            &qw.scales,
+                            &qw.biases,
+                            qw.bits,
+                            qw.group_size,
+                            qw.in_features(),
+                            qw.out_features(),
+                            &x2,
+                            y,
+                        );
+                    }
+                    _ => {}
+                }
                 match qw.bits {
-                    4 => skinny::gemm_skinny_q4_nt(ctx, pass, &x2, qw, y),
-                    8 => skinny::gemm_skinny_q8_nt(ctx, pass, &x2, qw, y),
-                    other => bail!("unsupported affine bit width {other}"),
+                    4 if qw.mode() == QuantMode::Affine => {
+                        skinny::gemm_skinny_q4_nt(ctx, pass, &x2, qw, y)
+                    }
+                    8 if qw.mode() == QuantMode::Affine => {
+                        skinny::gemm_skinny_q8_nt(ctx, pass, &x2, qw, y)
+                    }
+                    other => bail!(
+                        "unsupported quantized linear {:?} {other}-bit",
+                        qw.mode()
+                    ),
                 }
             } else {
                 let x2 = x.view(0, &[m, qw.in_features()])?;
@@ -1360,6 +1402,110 @@ fn run_moe_block(
         )?;
     }
 
+    #[cfg(target_os = "linux")]
+    let ext_moe_ok = match (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down) {
+        (
+            LinearWeights::Affine(g),
+            LinearWeights::Affine(u),
+            LinearWeights::Affine(d),
+        ) => {
+            g.mode() == QuantMode::Affine
+                && u.mode() == QuantMode::Affine
+                && d.mode() == QuantMode::Affine
+                && matches!(g.bits, 2 | 3 | 5 | 6)
+                && u.bits == g.bits
+                && u.group_size == g.group_size
+                && matches!(d.bits, 2 | 3 | 5 | 6)
+                && matches!(g.group_size, 32 | 64 | 128)
+                && matches!(d.group_size, 32 | 64 | 128)
+        }
+        _ => false,
+    };
+    #[cfg(target_os = "linux")]
+    if ext_moe_ok {
+        let (
+            LinearWeights::Affine(g),
+            LinearWeights::Affine(u),
+            LinearWeights::Affine(d),
+        ) = (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down)
+        else {
+            unreachable!()
+        };
+        let expert_act = Tensor::zeros(ctx, &[m * k, inter], DType::BF16)?;
+        pass.level_barrier(&[&topk_idx, &topk_scores])?;
+        mlx_ext::moe_mlx_gate_up_ext(
+            ctx,
+            &pass,
+            &g.codes,
+            &g.scales,
+            &g.biases,
+            &u.codes,
+            &u.scales,
+            &u.biases,
+            g.bits,
+            g.group_size,
+            h,
+            inter,
+            inp,
+            &topk_idx,
+            &expert_act,
+        )?;
+        pass.level_barrier(&[&expert_act])?;
+        let shared_buf = Tensor::zeros(ctx, &[m, h], DType::BF16)?;
+        let shared_gate_f32 = if m_cfg.shared_expert_gate.is_some() {
+            Tensor::zeros(ctx, &[m], DType::F32)?
+        } else {
+            Tensor::from_f32(ctx, &vec![20.0f32; m], &[m])?
+        };
+        let shared_pair = if let (Some(sg), Some(su), Some(sd)) =
+            (&m_cfg.shared_gate, &m_cfg.shared_up, &m_cfg.shared_down)
+        {
+            let si = sg.out_features();
+            let g_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
+            let u_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
+            let a_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
+            dispatch_linear(ctx, &pass, sg, inp, &g_s, m, dequant_scratch)?;
+            dispatch_linear(ctx, &pass, su, inp, &u_s, m, dequant_scratch)?;
+            pass.level_barrier(&[&g_s, &u_s])?;
+            elementwise::silu_mul_bf16(ctx, &pass, &g_s, &u_s, &a_s)?;
+            pass.level_barrier(&[&a_s])?;
+            dispatch_linear(ctx, &pass, sd, &a_s, &shared_buf, m, dequant_scratch)?;
+            if let Some(seg) = &m_cfg.shared_expert_gate {
+                dispatch_linear(
+                    ctx,
+                    &pass,
+                    seg,
+                    inp,
+                    &shared_gate_f32,
+                    m,
+                    dequant_scratch,
+                )?;
+            }
+            pass.level_barrier(&[&shared_buf, &shared_gate_f32])?;
+            Some((&shared_buf, &shared_gate_f32))
+        } else {
+            None
+        };
+        mlx_ext::moe_mlx_down_combine_ext(
+            ctx,
+            &pass,
+            &d.codes,
+            &d.scales,
+            &d.biases,
+            d.bits,
+            d.group_size,
+            inter,
+            h,
+            &expert_act,
+            &topk_idx,
+            &topk_scores,
+            shared_pair,
+            out,
+        )?;
+        pass.commit_wait()?;
+        return Ok(());
+    }
+
     let affine_ok = match (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down) {
         (
             LinearWeights::Affine(g),
@@ -1367,9 +1513,19 @@ fn run_moe_block(
             LinearWeights::Affine(d),
         ) => {
             let bits_ok = if cfg!(target_os = "linux") {
-                g.bits == u.bits && g.bits == d.bits && matches!(g.bits, 4 | 8)
+                g.mode() == QuantMode::Affine
+                    && u.mode() == QuantMode::Affine
+                    && d.mode() == QuantMode::Affine
+                    && g.bits == u.bits
+                    && g.bits == d.bits
+                    && matches!(g.bits, 4 | 8)
             } else {
-                g.bits == 4 && u.bits == 4 && d.bits == 4
+                g.mode() == QuantMode::Affine
+                    && u.mode() == QuantMode::Affine
+                    && d.mode() == QuantMode::Affine
+                    && g.bits == 4
+                    && u.bits == 4
+                    && d.bits == 4
             };
             bits_ok
                 && g.group_size.is_multiple_of(32)
@@ -1563,6 +1719,33 @@ fn dequant_affine_row_into(
 ) -> Result<()> {
     let k = qw.in_features();
     ensure!(dst.len() == k, "row buffer len {} != K {k}", dst.len());
+    if qw.mode() == QuantMode::Mxfp8 {
+        let groups = k / 32;
+        let code_bytes = qw.codes.raw_bytes();
+        let scale_bytes = qw.scales.raw_bytes();
+        let c_row = &code_bytes[row * k..(row + 1) * k];
+        let s_row = &scale_bytes[row * groups..(row + 1) * groups];
+        for (i, d) in dst.iter_mut().enumerate() {
+            let b = c_row[i];
+            let s = match s_row[i / 32] {
+                0 => f32::from_bits(0x0040_0000),
+                255 => f32::NAN,
+                e => f32::from_bits(u32::from(e) << 23),
+            };
+            let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = (b >> 3) & 0x0f;
+            let man = f32::from(b & 0x07);
+            let q = if exp == 15 && (b & 0x07) == 7 {
+                f32::NAN
+            } else if exp == 0 {
+                sign * man * f32::from_bits((127 - 9) << 23)
+            } else {
+                sign * (1.0 + man / 8.0) * f32::from_bits((127 + u32::from(exp) - 7) << 23)
+            };
+            *d = bf16::from_f32(q * s);
+        }
+        return Ok(());
+    }
     let gs = qw.group_size;
     let groups = k / gs;
     let words = qw.codes.shape()[1];
@@ -1572,11 +1755,17 @@ fn dequant_affine_row_into(
     let c_row = &codes[row * words..(row + 1) * words];
     let s_row = &scales[row * groups..(row + 1) * groups];
     let b_row = &biases[row * groups..(row + 1) * groups];
-    let per_word = 32 / qw.bits;
-    let mask = (1u32 << qw.bits) - 1;
+    let bits = qw.bits;
+    let mask = (1u32 << bits) - 1;
     for (i, d) in dst.iter_mut().enumerate() {
         let g = i / gs;
-        let q = (c_row[i / per_word] >> ((i % per_word) * qw.bits)) & mask;
+        let bit_pos = i * bits;
+        let w_idx = bit_pos >> 5;
+        let bit_off = bit_pos & 31;
+        let mut q = (c_row[w_idx] >> bit_off) & mask;
+        if bit_off + bits > 32 {
+            q |= (c_row[w_idx + 1] << (32 - bit_off)) & mask;
+        }
         let w = s_row[g].to_f32() * (q as f32) + b_row[g].to_f32();
         *d = bf16::from_f32(w);
     }

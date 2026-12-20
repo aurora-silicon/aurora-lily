@@ -11,7 +11,7 @@
 //     w = scale * float(q) + bias
 //   MXFP8 (`gs == 32`):
 //     codes:  U32  [N, K / 4]  or U8 [N, K] (4 E4M3FN bytes per u32, low first)
-//     scales: U8   [N, K / 32] (E8M0 shared exponent; 0 -> 0.0, 255 -> NaN,
+//     scales: U8   [N, K / 32] (E8M0 shared exponent; 0 -> 2^-127, 255 -> NaN,
 //                               1..=254 -> 2^(e - 127))
 //     w = fp8_e4m3fn(code) * e8m0_scale(scale)
 //
@@ -163,9 +163,9 @@ vec4 mlx_fp8_e4m3fn_x4(uint word) {
     return mix(val, uintBitsToFloat(sign_bit | uvec4(0x7FC00000u)), equal(mag, uvec4(0x7Fu)));
 }
 
-// E8M0 shared exponent: 0 -> 0.0, 255 -> NaN, 1..=254 -> 2^(e - 127).
+// E8M0 shared exponent: 0 -> 2^-127, 255 -> NaN, 1..=254 -> 2^(e - 127).
 float mlx_e8m0_scale(uint e) {
-    if (e == 0u) return 0.0;
+    if (e == 0u) return uintBitsToFloat(0x00400000u);
     if (e == 255u) return uintBitsToFloat(0x7FC00000u);
     return uintBitsToFloat(e << 23u);
 }

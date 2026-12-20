@@ -326,7 +326,8 @@ void main() {
 // Bindings: 0 down.codes, 1 down.scales, 2 down.biases,
 //           3 act (BF16 [M * top_k, K]), 4 indices (U32 [M, top_k]),
 //           5 scores (F32 [M, top_k]), 6 shared_out (BF16 [M, N]),
-//           7 shared_gate (F32 [M]), 8 out (BF16 [M, N]).
+//           7 shared_gate (F32 [M] if has_shared == 1, BF16 [M] if has_shared == 2),
+//           8 out (BF16 [M, N]).
 // Params:   9 K (I), 10 GS, 11 N (H), 12 M, 13 top_k, 14 has_shared.
 // Grid:     (min(ceil(N/(nsg*rpr)), 65535), min(M, 65535), 1) x (32*nsg, 1, 1).
 #ifdef MOE_MLX_DOWN_COMBINE
@@ -409,7 +410,10 @@ void main() {
             if (sub_lane == 0u) {
                 uint64_t off = (out_row + uint64_t(row)) * 2ul;
                 if (has_shared != 0u) {
-                    float gsig = mlx_sigmoid(shared_gate.v[tok]);
+                    float sg_val = (has_shared == 2u)
+                        ? float(BF16RO(arg(7)).v[tok])
+                        : shared_gate.v[tok];
+                    float gsig = mlx_sigmoid(sg_val);
                     float v = mlx_add_mul(float(bfloat16_t(combined)), gsig,
                                           float(BF16RO(arg(6) + off).v[0]));
                     BF16(arg(8) + off).v[0] = bfloat16_t(v);

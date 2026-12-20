@@ -183,6 +183,12 @@ fn probe_storage(
     let s_name = format!("{base}.scales");
     let b_name = format!("{base}.biases");
     let wm = ckpt.meta(&w_name)?;
+    if let Some(sm) = ckpt.meta(&s_name)
+        && ckpt.meta(&b_name).is_none()
+        && sm.dtype == SafetensorsDType::U8
+    {
+        return Some(WeightStorage::Mxfp8);
+    }
     if let (Some(sm), Some(_bm)) = (ckpt.meta(&s_name), ckpt.meta(&b_name)) {
         if wm.dtype != SafetensorsDType::U32 {
             return None;
@@ -196,12 +202,10 @@ fn probe_storage(
         {
             return None;
         }
-        let bits = if in_features.is_multiple_of(w_cols)
-            && matches!(32 * w_cols / in_features, 4 | 8)
+        let bits = if (32 * w_cols).is_multiple_of(in_features)
+            && matches!((32 * w_cols) / in_features, 2 | 3 | 4 | 5 | 6 | 8)
         {
-            32 * w_cols / in_features
-        } else if 32 * w_cols == 6 * in_features && in_features.is_multiple_of(16) {
-            6
+            (32 * w_cols) / in_features
         } else {
             return None;
         };

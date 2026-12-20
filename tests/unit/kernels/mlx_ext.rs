@@ -148,7 +148,7 @@ fn fp8_e4m3fn_to_f32_ref(b: u8) -> f32 {
 
 fn e8m0_to_f32_ref(e: u8) -> f32 {
     match e {
-        0 => 0.0,
+        0 => f32::from_bits(0x0040_0000),
         255 => f32::NAN,
         _ => f32::from_bits(u32::from(e) << 23),
     }
@@ -259,7 +259,7 @@ impl Mxfp8Host {
         let mut dequant = Vec::with_capacity(rows * k);
         for _ in 0..rows {
             for g in 0..groups {
-                // Include e8m0 == 0 occasionally to verify exact 0.0 mapping.
+                // Include e8m0 == 0 occasionally to verify OCP 2^-127 mapping.
                 let e = if g % 17 == 0 && rng.gen_bool(0.2) {
                     0u8
                 } else {
@@ -358,7 +358,7 @@ fn cpu_pack_unpack_roundtrip_all_formats() {
     assert!(fp8_e4m3fn_to_f32_ref(0x7f).is_nan());
     assert!(fp8_e4m3fn_to_f32_ref(0xff).is_nan());
     assert_eq!(f32_to_fp8_e4m3fn_ref(448.0), 0x7e);
-    assert_eq!(e8m0_to_f32_ref(0), 0.0);
+    assert_eq!(e8m0_to_f32_ref(0), f32::from_bits(0x0040_0000));
     assert_eq!(e8m0_to_f32_ref(127), 1.0);
     assert_eq!(e8m0_to_f32_ref(128), 2.0);
     assert!(e8m0_to_f32_ref(255).is_nan());
