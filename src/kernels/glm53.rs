@@ -723,6 +723,89 @@ fn g16_gemv_name(
     .then(|| (names[m - 1], rows_per_tg, threads_per_tg))
 }
 
+/// Optional env override for Linux `glm53_moe_down_q2_k` rows per subgroup
+/// (`LILY_GLM53_MOE_DOWN_Q2K_R`: `1`, `2`, or `4`; unknown warns and forces `1`).
+#[cfg(target_os = "linux")]
+fn moe_down_q2_k_env() -> Option<usize> {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("LILY_GLM53_MOE_DOWN_Q2K_R").ok().as_deref() {
+        None | Some("") => None,
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("4") => Some(4),
+        Some(other) => {
+            eprintln!(
+                "LILY_GLM53_MOE_DOWN_Q2K_R={other}: unknown value (expected 1, 2, or 4), using 1"
+            );
+            Some(1)
+        }
+    })
+}
+
+/// Optional env override for Linux `glm53_moe_gate_up_iq2_xxs_xh` rows per
+/// subgroup (`LILY_GLM53_MOE_GU_IQ2_R`: `1`, `2`, or `4`; unknown warns and
+/// forces `1`).
+#[cfg(target_os = "linux")]
+fn moe_gu_iq2_env() -> Option<usize> {
+    static R: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("LILY_GLM53_MOE_GU_IQ2_R").ok().as_deref() {
+        None | Some("") => None,
+        Some("1") => Some(1),
+        Some("2") => Some(2),
+        Some("4") => Some(4),
+        Some(other) => {
+            eprintln!(
+                "LILY_GLM53_MOE_GU_IQ2_R={other}: unknown value (expected 1, 2, or 4), using 1"
+            );
+            Some(1)
+        }
+    })
+}
+
+/// Selects rows per subgroup for Linux `glm53_moe_down_q2_k`:
+/// - Non-matrix GPUs (M4/M1): `r4` for all `m >= 1` (`1.23x-1.32x` on M4,
+///   `3.32x-3.57x` on M1, bit-exact, 2026-12-20).
+/// - Matrix-unit GPUs (M5 Max): `r4` for `m >= 2` (`1.14x-1.19x` up to
+///   `546 GB/s` at `m = 6, 8`), keeping `r1` at `m == 1` where `GLM-5.3-Flash-Q2`
+///   `d=0` was ~0.8% faster on `r1` (`42.25` vs `41.9 tok/s`, 2026-12-20).
+#[cfg(target_os = "linux")]
+fn moe_down_q2_k_r(ctx: &MetalContext, m: usize) -> usize {
+    moe_down_q2_k_env().unwrap_or_else(|| {
+        if !ctx.matrix_units() || m >= 2 { 4 } else { 1 }
+    })
+}
+
+/// Selects rows per subgroup for Linux `glm53_moe_gate_up_iq2_xxs_xh`:
+/// - Non-matrix GPUs (M4/M1): `r2` for all `m >= 1` (`1.57x-1.85x` on M4,
+///   `1.17x` on M1, bit-exact, 2026-12-20).
+/// - Matrix-unit GPUs (M5 Max): `r2` for `m >= 2` (`1.12x-1.13x` up to
+///   `521 GB/s` at `m = 6, 8`), keeping `r1` at `m == 1` (`0.96x` at `m = 1`,
+///   2026-12-20).
+#[cfg(target_os = "linux")]
+fn moe_gu_iq2_r(ctx: &MetalContext, m: usize) -> usize {
+    moe_gu_iq2_env().unwrap_or_else(|| {
+        if !ctx.matrix_units() || m >= 2 { 2 } else { 1 }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn moe_down_q2_k_kernel(r: usize) -> (&'static str, usize) {
+    match r {
+        2 => ("glm53_moe_down_q2_k_r2", 2),
+        4 => ("glm53_moe_down_q2_k_r4", 4),
+        _ => ("glm53_moe_down_q2_k", 1),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn moe_gu_iq2_xh_kernel(r: usize) -> (&'static str, usize) {
+    match r {
+        2 => ("glm53_moe_gate_up_iq2_xxs_xh_r2", 2),
+        4 => ("glm53_moe_gate_up_iq2_xxs_xh_r4", 4),
+        _ => ("glm53_moe_gate_up_iq2_xxs_xh", 1),
+    }
+}
+
 fn moe_name(gate_up: bool, ty: GgmlType) -> Result<&'static str> {
     Ok(match (gate_up, ty) {
         (true, GgmlType::Iq2Xxs) => "glm53_moe_gate_up_iq2_xxs",
@@ -3391,8 +3474,33 @@ pub fn moe_gate_up_xh(
         xh.numel() >= m * gate.cols && mid.numel() >= m * used * ff,
         "expert buffers"
     );
-    let pipeline =
-        ctx.pipeline("glm53_moe_gate_up_iq2_xxs_xh", SOURCE, MslVersion::V3_1)?;
+    #[cfg(target_os = "linux")]
+    let (name, r) = moe_gu_iq2_xh_kernel(moe_gu_iq2_r(ctx, m));
+    #[cfg(not(target_os = "linux"))]
+    let (name, r) = ("glm53_moe_gate_up_iq2_xxs_xh", 1usize);
+    moe_gate_up_xh_dispatch(
+        ctx, pass, name, r, gate, up, ff, xh, sel, weights, mid, m, used, limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_gate_up_xh_dispatch(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    name: &'static str,
+    r: usize,
+    gate: &QWeight,
+    up: &QWeight,
+    ff: usize,
+    xh: &Tensor,
+    sel: &Tensor,
+    weights: &Tensor,
+    mid: &Tensor,
+    m: usize,
+    used: usize,
+    limit: f32,
+) -> Result<()> {
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -3411,9 +3519,32 @@ pub fn moe_gate_up_xh(
             &f32_bytes(limit),
         ],
         Grid::Threadgroups {
-            groups: (ff.div_ceil(8), m * used, 1),
+            groups: (ff.div_ceil(8 * r), m * used, 1),
             threadgroup: (256, 1, 1),
         },
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn moe_gate_up_xh_with_r(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    ff: usize,
+    xh: &Tensor,
+    sel: &Tensor,
+    weights: &Tensor,
+    mid: &Tensor,
+    m: usize,
+    used: usize,
+    limit: f32,
+    r: usize,
+) -> Result<()> {
+    let (name, r) = moe_gu_iq2_xh_kernel(r);
+    moe_gate_up_xh_dispatch(
+        ctx, pass, name, r, gate, up, ff, xh, sel, weights, mid, m, used, limit,
     )
 }
 
@@ -3436,7 +3567,32 @@ pub fn moe_down(
     check_f32(&[mid, out])?;
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
     ensure!(out.numel() >= m * hidden, "out of {}", out.numel());
-    let name = moe_name(false, down.ty)?;
+    #[cfg(target_os = "linux")]
+    let (name, r) = if down.ty == GgmlType::Q2K {
+        moe_down_q2_k_kernel(moe_down_q2_k_r(ctx, m))
+    } else {
+        (moe_name(false, down.ty)?, 1usize)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (name, r) = (moe_name(false, down.ty)?, 1usize);
+    moe_down_dispatch(ctx, pass, name, r, down, hidden, mid, sel, add, out, m, used)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_down_dispatch(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    name: &'static str,
+    r: usize,
+    down: &QWeight,
+    hidden: usize,
+    mid: &Tensor,
+    sel: &Tensor,
+    add: Option<&Tensor>,
+    out: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -3455,10 +3611,29 @@ pub fn moe_down(
             &u32_bytes(usize::from(add.is_some())),
         ],
         Grid::Threadgroups {
-            groups: (hidden.div_ceil(8), m, 1),
+            groups: (hidden.div_ceil(8 * r), m, 1),
             threadgroup: (256, 1, 1),
         },
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn moe_down_q2_k_with_r(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QWeight,
+    hidden: usize,
+    mid: &Tensor,
+    sel: &Tensor,
+    add: Option<&Tensor>,
+    out: &Tensor,
+    m: usize,
+    used: usize,
+    r: usize,
+) -> Result<()> {
+    let (name, r) = moe_down_q2_k_kernel(r);
+    moe_down_dispatch(ctx, pass, name, r, down, hidden, mid, sel, add, out, m, used)
 }
 
 /// The router: top `k` of `sigmoid(logits) + bias` per row, weights the

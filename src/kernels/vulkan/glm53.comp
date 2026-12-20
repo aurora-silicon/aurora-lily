@@ -1543,15 +1543,11 @@ void main() {
 // code bytes 16 c.. of the half (c = u % 2) at their four shifts j, which
 // are the 16-value groups 8 h + 2 j + c; the mins multiply the groups'
 // activation sums. Codes are extracted and converted in the ALU: a byte
-// table of f16 codes was slower (88 us against 72 a layer, 2026-11-14), as
-// were two or four rows a subgroup sharing the activation loads (74, 79).
-// The Q2_K form (the model's experts) dots straight from the blocks. A lane
-// takes a unit of 64 values of the row: block u / 4, half h = (u / 2) % 2,
-// code bytes 16 c.. of the half (c = u % 2) at their four shifts j, which
-// are the 16-value groups 8 h + 2 j + c; the mins multiply the groups'
-// activation sums. Codes are extracted and converted in the ALU: a byte
-// table of f16 codes was slower (88 us against 72 a layer, 2026-11-14), as
-// were two or four rows a subgroup sharing the activation loads (74, 79).
+// table of f16 codes was slower (88 us against 72 a layer, 2026-11-14).
+// Multi-row variants (`glm53_moe_down_q2_k_r{2,4}` in `glm53_moe_fast.comp`)
+// share the 16 F32x4 activation loads and `xs` sums across R output rows:
+// measured bit-exact on 2026-12-20, `r4` wins 1.14x-1.19x on M5 Max at m>=2
+// (up to 546 GB/s), 1.23x-1.32x on M4, and 3.32x-3.57x on M1.
 #ifdef KERNEL_glm53_moe_down_q2_k
 void main() {
     const uint F = arg_u32(5);

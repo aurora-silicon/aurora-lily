@@ -135,6 +135,12 @@ or restore a snapshot taken before the step.
   tile whose queries leave f16's range (or are NaN) is computed in f32.
   `LILY_GLM53_DSA_F32` (set to anything) keeps prompt runs on the f32
   kernels. Decode and verify rows compute attention in f32.
+- On Linux Vulkan, `LILY_GLM53_MOE_DOWN_Q2K_R` (`1`, `2`, `4`) and
+  `LILY_GLM53_MOE_GU_IQ2_R` (`1`, `2`, `4`) override the output rows per
+  subgroup for the bit-exact Q2_K down and IQ2_XXS gate/up routed-expert
+  kernels (`vulkan/glm53_moe_fast.comp`). Unset defaults to `4` / `2` on
+  non-matrix GPUs for all `m`, and `4` / `2` for `m >= 2` (`1` at `m == 1`) on
+  matrix-unit GPUs.
 - The hyper-connection control projection scales its sums by the RMS after
   the dot products (ds4 normalizes first): the products differ in rounding
   only.
