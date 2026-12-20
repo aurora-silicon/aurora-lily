@@ -171,6 +171,165 @@ impl Config {
         Ok(c)
     }
 
+    /// Parses DeepSeek V4 Flash's shape from a HuggingFace / oMLX `config.json`
+    /// (`model_type: "deepseek_v4"`) and validates it against the kernel
+    /// dimensions.
+    pub fn from_config_json(val: &serde_json::Value) -> Result<Self> {
+        let c = Self::from_config_json_unchecked(val)?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Parses `config.json` without enforcing the full-model dimensions (used
+    /// by small synthetic loader tests).
+    pub(crate) fn from_config_json_unchecked(val: &serde_json::Value) -> Result<Self> {
+        let tc = val.get("text_config").unwrap_or(val);
+        let model_type = tc
+            .get("model_type")
+            .or_else(|| val.get("model_type"))
+            .and_then(|v| v.as_str())
+            .context("config.json missing model_type")?;
+        ensure!(
+            model_type == "deepseek_v4",
+            "config.json model_type is {model_type:?}, expected \"deepseek_v4\""
+        );
+        let u = |k: &str| -> Result<usize> {
+            let v = tc
+                .get(k)
+                .or_else(|| val.get(k))
+                .and_then(|v| v.as_u64())
+                .with_context(|| format!("config.json missing integer {k}"))?;
+            usize::try_from(v).with_context(|| format!("{k} {v}"))
+        };
+        let u_opt = |keys: &[&str], default: usize| -> Result<usize> {
+            for k in keys {
+                if let Some(v) = tc.get(*k).or_else(|| val.get(*k)) {
+                    let n = v.as_u64().with_context(|| {
+                        format!("config.json {k} is not an integer")
+                    })?;
+                    return usize::try_from(n).with_context(|| format!("{k} {n}"));
+                }
+            }
+            Ok(default)
+        };
+        let f_opt = |keys: &[&str], default: f32| -> Result<f32> {
+            for k in keys {
+                if let Some(v) = tc.get(*k).or_else(|| val.get(*k)) {
+                    if let Some(x) = v.as_f64() {
+                        return Ok(x as f32);
+                    }
+                    if let Some(x) =
+                        v.as_array().and_then(|a| a.first()).and_then(|x| x.as_f64())
+                    {
+                        return Ok(x as f32);
+                    }
+                    bail!("config.json {k} is not a number");
+                }
+            }
+            Ok(default)
+        };
+        let n_layer = u("num_hidden_layers")?;
+        ensure!(n_layer >= 1, "num_hidden_layers is 0");
+        let n_kv = u_opt(&["num_key_value_heads"], 1)?;
+        ensure!(n_kv == 1, "num_key_value_heads must be 1, got {n_kv}");
+        let n_shared = u_opt(&["n_shared_experts"], 1)?;
+        ensure!(n_shared == 1, "n_shared_experts must be 1, got {n_shared}");
+        let compress_ratios =
+            match tc.get("compress_ratios").or_else(|| val.get("compress_ratios")) {
+                Some(serde_json::Value::Array(arr)) => {
+                    ensure!(
+                        arr.len() >= n_layer,
+                        "compress_ratios has {} entries for {n_layer} layers",
+                        arr.len()
+                    );
+                    arr[..n_layer]
+                        .iter()
+                        .map(|v| {
+                            let r = v
+                                .as_u64()
+                                .context("compress ratio is not an integer")?;
+                            usize::try_from(r).context("compress ratio")
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+                Some(_) => bail!("config.json compress_ratios must be an array"),
+                None => (0..n_layer)
+                    .map(|il| match il {
+                        0 | 1 => 0,
+                        _ if il % 2 == 0 => 4,
+                        _ => 128,
+                    })
+                    .collect(),
+            };
+        let rope_scaling = tc.get("rope_scaling").or_else(|| val.get("rope_scaling"));
+        let rs_f = |k: &str, default: f32| -> Result<f32> {
+            match rope_scaling.and_then(|o| o.get(k)) {
+                Some(v) => {
+                    Ok(v.as_f64().with_context(|| format!("rope_scaling.{k}"))? as f32)
+                }
+                None => Ok(default),
+            }
+        };
+        let rs_u = |k: &str, default: usize| -> Result<usize> {
+            match rope_scaling.and_then(|o| o.get(k)) {
+                Some(v) => {
+                    Ok(v.as_u64().with_context(|| format!("rope_scaling.{k}"))?
+                        as usize)
+                }
+                None => Ok(default),
+            }
+        };
+        let bos = u32::try_from(u_opt(&["bos_token_id"], 0)?)
+            .context("bos_token_id out of u32 range")?;
+        let eos = match tc.get("eos_token_id").or_else(|| val.get("eos_token_id")) {
+            Some(serde_json::Value::Number(n)) => {
+                u32::try_from(n.as_u64().context("eos_token_id must be unsigned")?)
+                    .context("eos_token_id out of u32 range")?
+            }
+            Some(serde_json::Value::Array(arr)) if !arr.is_empty() => u32::try_from(
+                arr[0].as_u64().context("eos_token_id[0] must be unsigned")?,
+            )
+            .context("eos_token_id[0] out of u32 range")?,
+            Some(other) => bail!("invalid eos_token_id {other:?}"),
+            None => 1,
+        };
+        Ok(Self {
+            n_layer,
+            hidden: u("hidden_size")?,
+            vocab: u("vocab_size")?,
+            n_head: u("num_attention_heads")?,
+            head_dim: u("head_dim")?,
+            n_rot: u("qk_rope_head_dim")?,
+            q_lora: u("q_lora_rank")?,
+            o_lora: u("o_lora_rank")?,
+            o_groups: u("o_groups")?,
+            n_expert: u("n_routed_experts")?,
+            n_expert_used: u("num_experts_per_tok")?,
+            ff_expert: u("moe_intermediate_size")?,
+            n_hash_layer: u_opt(&["num_hash_layers"], 3)?,
+            expert_weight_scale: f_opt(&["routed_scaling_factor"], 1.5)?,
+            swiglu_limit: f_opt(&["swiglu_limit", "swiglu_clamp_exp"], 10.0)?,
+            window: u_opt(&["sliding_window"], 128)?,
+            indexer_heads: u_opt(&["index_n_heads"], 64)?,
+            indexer_dim: u_opt(&["index_head_dim"], 128)?,
+            indexer_top_k: u_opt(&["index_topk"], 512)?,
+            n_hc: u_opt(&["hc_mult"], 4)?,
+            sinkhorn_iters: u_opt(&["hc_sinkhorn_iters"], 20)?,
+            hc_eps: f_opt(&["hc_eps"], 1e-6)?,
+            rms_eps: f_opt(&["rms_norm_eps"], 1e-6)?,
+            rope_base: f_opt(&["rope_theta"], 10000.0)?,
+            rope_scale: rs_f("factor", 16.0)?,
+            rope_orig_ctx: rs_u("original_max_position_embeddings", 65536)?,
+            yarn_beta_fast: rs_f("beta_fast", 32.0)?,
+            yarn_beta_slow: rs_f("beta_slow", 1.0)?,
+            compress_rope_base: f_opt(&["compress_rope_theta"], 160000.0)?,
+            compress_ratios,
+            context_length: u_opt(&["max_position_embeddings"], 1 << 20)?,
+            bos,
+            eos,
+        })
+    }
+
     /// DeepSeek V4 Flash's shape as the published GGUF declares it (tests
     /// build small variants from it).
     pub fn deepseek4_flash() -> Self {
