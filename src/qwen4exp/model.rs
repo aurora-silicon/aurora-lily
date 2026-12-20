@@ -2342,17 +2342,24 @@ impl Qwen4ExpModel {
         // The affine trunk needs the same Q8 read-gate reduction at every
         // verification width, including the final mixer. Prompt prefill
         // and draft-head catch-up keep their existing kernel selection.
+        let affine_expert_ok = |a: &crate::weights::QuantWeights| {
+            #[cfg(target_os = "linux")]
+            let bits_ok = matches!(a.bits, 4 | 8);
+            #[cfg(not(target_os = "linux"))]
+            let bits_ok = a.bits == 4;
+            bits_ok && a.group_size == 64
+        };
         let affine = self.config.gguf_down_cols.is_none()
             && self.config.hc_count == 4
-            && self.config.hidden_size == 2560
-            && self.weights.layers.len() == 48
+            && ((self.config.hidden_size == 2560 && self.weights.layers.len() == 48)
+                || (self.config.hidden_size == 2048 && self.weights.layers.len() == 40))
             && self.draft_gate
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && self.weights.layers.iter().all(|layer| {
                 let f = &layer.ffn;
-                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
-                    w.affine().is_ok_and(|a| a.bits == 4 && a.group_size == 64)
-                })
+                [&f.expert_gate, &f.expert_up, &f.expert_down]
+                    .iter()
+                    .all(|w| w.affine().is_ok_and(affine_expert_ok))
             })
             && self
                 .weights

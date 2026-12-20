@@ -190,27 +190,30 @@ pub(crate) fn linear_gemv(
     }
 }
 
-/// [`quant::gemv_quant_sets`] over layers of either storage (all of one).
+/// [`quant::gemv_quant_sets`] over layers of either storage; mixed sets
+/// (e.g. an unquantized BF16 router alongside affine shared-expert weights in
+/// oMLX checkpoints) dispatch each storage group independently on the same pass.
 pub(crate) fn linear_gemv_sets(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     x: &Tensor,
     sets: &[(&LinearWeights, &Tensor)],
 ) -> Result<()> {
-    if sets.iter().all(|(w, _)| matches!(w, LinearWeights::Affine(_))) {
-        let affine: Vec<(&QuantWeights, &Tensor)> =
-            sets.iter().map(|(w, y)| (w.affine().expect("affine"), *y)).collect();
-        return quant::gemv_quant_sets(ctx, pass, x, &affine);
+    let mut affine: Vec<(&QuantWeights, &Tensor)> = Vec::new();
+    let mut gguf: Vec<(&GgufLinear, &Tensor)> = Vec::new();
+    for &(w, y) in sets {
+        match w {
+            LinearWeights::Affine(q) => affine.push((q, y)),
+            LinearWeights::Gguf(g) => gguf.push((g, y)),
+        }
     }
-    let gguf: Vec<(&GgufLinear, &Tensor)> = sets
-        .iter()
-        .map(|(w, y)| {
-            w.gguf()
-                .map(|g| (g, *y))
-                .ok_or_else(|| anyhow::anyhow!("GEMV sets mix affine and GGUF weights"))
-        })
-        .collect::<Result<_>>()?;
-    gguf_gemv_sets(ctx, pass, x, &gguf, 1)
+    if !affine.is_empty() {
+        quant::gemv_quant_sets(ctx, pass, x, &affine)?;
+    }
+    if !gguf.is_empty() {
+        gguf_gemv_sets(ctx, pass, x, &gguf, 1)?;
+    }
+    Ok(())
 }
 
 /// Up to [`qwen_gguf::GEMV_MAX_ROWS`] rows (or [`qwen_gguf::GEMV_MAX_ROWS_WIDE`]
@@ -1076,10 +1079,24 @@ pub(crate) fn prefill_moe(
             tile
         }
         quant::MoeRoute::SmallmGemv => {
+            let (gate_w, up_w, down_w) = (
+                moe_w.expert_gate.affine()?,
+                moe_w.expert_up.affine()?,
+                moe_w.expert_down.affine()?,
+            );
+            #[cfg(target_os = "linux")]
             ensure!(
-                moe_w.expert_gate.affine()?.bits == 4
-                    && moe_w.expert_up.affine()?.bits == 4
-                    && moe_w.expert_down.affine()?.bits == 4,
+                matches!(gate_w.bits, 4 | 8)
+                    && up_w.bits == gate_w.bits
+                    && down_w.bits == gate_w.bits,
+                "small-m route requires matching q4 or q8 experts (got {}/{}/{})",
+                gate_w.bits,
+                up_w.bits,
+                down_w.bits
+            );
+            #[cfg(not(target_os = "linux"))]
+            ensure!(
+                gate_w.bits == 4 && up_w.bits == 4 && down_w.bits == 4,
                 "small-m route requires q4 experts"
             );
             // The fused kernels consume the router output directly in
@@ -1089,8 +1106,8 @@ pub(crate) fn prefill_moe(
             moe::moe_smallm_gate_up(
                 ctx,
                 pass,
-                moe_w.expert_gate.affine()?,
-                moe_w.expert_up.affine()?,
+                gate_w,
+                up_w,
                 inter,
                 io.x,
                 slots,
@@ -1098,7 +1115,6 @@ pub(crate) fn prefill_moe(
                 top_k,
             )?;
             pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
-            let down_w = moe_w.expert_down.affine()?;
             #[cfg(target_os = "linux")]
             if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
                 && let Some(hc) = io.hc_inject
@@ -1251,39 +1267,19 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
     } else {
-        quant::gemm_q4_grouped_nt(
-            ctx,
-            pass,
-            &ms.gx,
-            moe_w.expert_gate.affine()?,
-            &ms.eg,
-            &ms.blocks_gu,
-            nb_gu,
-            tile,
-        )?;
-        quant::gemm_q4_grouped_nt(
-            ctx,
-            pass,
-            &ms.gx,
-            moe_w.expert_up.affine()?,
-            &ms.eu,
-            &ms.blocks_gu,
-            nb_gu,
-            tile,
-        )?;
+        let grouped = |a: &Tensor, w: &QuantWeights, c: &Tensor, blocks: &Tensor, nb: usize| {
+            if w.bits == 8 {
+                quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
+            } else {
+                quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
+            }
+        };
+        grouped(&ms.gx, moe_w.expert_gate.affine()?, &ms.eg, &ms.blocks_gu, nb_gu)?;
+        grouped(&ms.gx, moe_w.expert_up.affine()?, &ms.eu, &ms.blocks_gu, nb_gu)?;
         pass.level_barrier(&[&ms.eg, &ms.eu])?;
         silu_mul_bf16(ctx, pass, &ms.eg, &ms.eu, &ms.ea)?;
         pass.level_barrier(&[&ms.ea])?;
-        quant::gemm_q4_grouped_nt(
-            ctx,
-            pass,
-            &ms.ea,
-            moe_w.expert_down.affine()?,
-            &ms.ed,
-            &ms.blocks_dn,
-            nb_dn,
-            tile,
-        )?;
+        grouped(&ms.ea, moe_w.expert_down.affine()?, &ms.ed, &ms.blocks_dn, nb_dn)?;
     }
     #[cfg(not(target_os = "linux"))]
     {
