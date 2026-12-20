@@ -804,6 +804,16 @@ pub struct VerifyBlock<'a, S> {
     pub drafts: &'a [u32],
 }
 
+/// One session's neural draft request inside a packed verification step.
+pub struct DraftRequest<'a, S> {
+    pub state: &'a mut S,
+    pub slot: usize,
+    pub first: u32,
+    pub drafts: usize,
+    pub params: SamplingParams,
+    pub step0: usize,
+}
+
 /// Where a request's penalty counts live: the engine's own sampler (the
 /// single-session paths: prefill draws, the decode loop, speculation) or
 /// the sampler of a batch slot while the request decodes in a batch.
@@ -1398,6 +1408,18 @@ pub trait Scheduling: ModelState {
     ) -> Result<()> {
         let _ = (ctx, scratch, from, to);
         anyhow::bail!("this model cannot batch decode steps across sessions")
+    }
+
+    /// Propose initial neural drafts for several sessions in one shared GPU pass,
+    /// writing each session's draft distributions directly into its batch slot.
+    /// Returning `Ok(None)` falls back to per-session [`Speculation::draft_initial`].
+    fn draft_initial_batch(
+        &self,
+        _ctx: &MetalContext,
+        _scratch: &mut Self::Scratch,
+        _requests: &mut [DraftRequest<'_, Self::State>],
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        Ok(None)
     }
 }
 

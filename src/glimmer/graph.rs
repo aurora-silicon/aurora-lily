@@ -100,8 +100,13 @@ impl Scratch {
             .draft
             .as_ref()
             .map(|d| {
-                DFlash2Scratch::new_with_prefill_cap(
-                    ctx, &d.config, PREFILL, VERIFY, None,
+                DFlash2Scratch::new_with_batch(
+                    ctx,
+                    &d.config,
+                    PREFILL,
+                    VERIFY,
+                    crate::engine::scheduling::DEFAULT_MAX_BATCH,
+                    None,
                 )
             })
             .transpose()?;

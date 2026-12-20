@@ -321,6 +321,15 @@ impl Scheduling for Glimmer {
         rows::ensure_slot(self, ctx, sc, to)?;
         scheduling::swap_session_sampler(&mut sc.sampling, &mut sc.sessions, from, to)
     }
+
+    fn draft_initial_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        requests: &mut [crate::engine::DraftRequest<'_, State>],
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        self.draft_batch_assistant(ctx, sc, requests)
+    }
 }
 
 impl Glimmer {
