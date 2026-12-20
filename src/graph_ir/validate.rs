@@ -1,0 +1,1132 @@
+//! Strict static verifier for [`ModelGraphSpec`] with machine-readable
+//! repair diagnostics for the self-wiring loop ([`crate::graph_ir::wire`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use crate::graph_ir::inspect::{collapse_layer_name, format_layer_ranges};
+use crate::graph_ir::spec::{
+    GraphOp, ModelGraphSpec, SCHEMA_VERSION, expand_layer_template, strip_weight_suffix,
+};
+use crate::safetensors::{Checkpoint, SafetensorsDType};
+
+/// Inferred physical storage layout of a linear or embedding weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeightStorage {
+    /// Raw unquantized BF16 tensor (`[out, in]`).
+    Bf16,
+    /// MLX affine packed U32 codes + BF16 scales/biases.
+    Affine { bits: usize, group_size: usize },
+}
+
+impl WeightStorage {
+    /// Effective bit width after lossless unpacking (6-bit -> 8-bit in `Loader`).
+    pub fn effective_bits(self) -> Option<usize> {
+        match self {
+            Self::Bf16 => None,
+            Self::Affine { bits: 6, .. } => Some(8),
+            Self::Affine { bits, .. } => Some(bits),
+        }
+    }
+}
+
+/// Output of a successful [`validate_spec`] pass.
+#[derive(Clone, Debug)]
+pub struct ValidatedGraph {
+    pub spec: ModelGraphSpec,
+    /// Total distinct safetensors entries consumed by the spec.
+    pub consumed_tensors: usize,
+    /// Total distinct safetensors entries ignored via `skip_prefixes`.
+    pub skipped_tensors: usize,
+    /// Number of attention KV cache layers inferred from `GqaAttention` ops.
+    pub num_kv_layers: usize,
+    /// Resolved storage layout for every expanded weight base in the checkpoint.
+    pub weight_storage: BTreeMap<String, WeightStorage>,
+}
+
+/// One actionable validation error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValidationError {
+    SchemaVersion {
+        found: u32,
+        expected: u32,
+    },
+    ScheduleLength {
+        found: usize,
+        expected: usize,
+    },
+    EmptySchedule,
+    UnknownTemplate {
+        layer: usize,
+        template: String,
+    },
+    InvalidDims {
+        message: String,
+    },
+    MissingTensor {
+        context: String,
+        name: String,
+    },
+    ShapeMismatch {
+        context: String,
+        name: String,
+        found: Vec<usize>,
+        expected: String,
+    },
+    DTypeMismatch {
+        context: String,
+        name: String,
+        found: String,
+        expected: String,
+    },
+    UndefinedActivation {
+        template: String,
+        op_index: usize,
+        op: String,
+        name: String,
+    },
+    ActivationWidthMismatch {
+        template: String,
+        op_index: usize,
+        op: String,
+        name: String,
+        found: usize,
+        expected: usize,
+    },
+    UnconsumedTensors {
+        total: usize,
+        patterns: Vec<String>,
+    },
+    InvalidOp {
+        context: String,
+        message: String,
+    },
+}
+
+impl ValidationError {
+    /// One-line human/LLM-readable diagnostic.
+    pub fn message(&self) -> String {
+        match self {
+            Self::SchemaVersion { found, expected } => {
+                format!("schema_version is {found}, expected {expected}")
+            }
+            Self::ScheduleLength { found, expected } => {
+                format!(
+                    "layer_schedule length is {found}, expected dims.num_layers ({expected})"
+                )
+            }
+            Self::EmptySchedule => {
+                "dims.num_layers and layer_schedule must be non-empty".into()
+            }
+            Self::UnknownTemplate { layer, template } => {
+                format!("layer {layer} references unknown template {template:?}")
+            }
+            Self::InvalidDims { message } => format!("invalid dims: {message}"),
+            Self::MissingTensor { context, name } => {
+                format!("{context}: missing tensor {name:?}")
+            }
+            Self::ShapeMismatch { context, name, found, expected } => {
+                format!(
+                    "{context}: tensor {name:?} has shape {found:?}, expected {expected}"
+                )
+            }
+            Self::DTypeMismatch { context, name, found, expected } => {
+                format!(
+                    "{context}: tensor {name:?} has dtype {found}, expected {expected}"
+                )
+            }
+            Self::UndefinedActivation { template, op_index, op, name } => {
+                format!(
+                    "template {template:?} op[{op_index}] ({op}): input activation {name:?} is not defined yet"
+                )
+            }
+            Self::ActivationWidthMismatch {
+                template,
+                op_index,
+                op,
+                name,
+                found,
+                expected,
+            } => {
+                format!(
+                    "template {template:?} op[{op_index}] ({op}): activation {name:?} has width {found}, expected {expected}"
+                )
+            }
+            Self::UnconsumedTensors { total, patterns } => {
+                format!(
+                    "{total} checkpoint tensor(s) not consumed or matched by skip_prefixes: {}",
+                    patterns.join(", ")
+                )
+            }
+            Self::InvalidOp { context, message } => format!("{context}: {message}"),
+        }
+    }
+}
+
+/// Collection of errors returned when [`validate_spec`] fails.
+#[derive(Clone, Debug, Default)]
+pub struct ValidationReport {
+    pub errors: Vec<ValidationError>,
+}
+
+impl ValidationReport {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// Formats all errors as a concise, actionable repair prompt for a local LLM.
+    pub fn to_repair_prompt(&self) -> String {
+        let mut out = String::from(
+            "The ModelGraphSpec failed strict static validation. Fix EVERY error below and reply with a single valid JSON ModelGraphSpec:\n",
+        );
+        for (i, err) in self.errors.iter().enumerate() {
+            let _ = writeln!(out, "{}. {}", i + 1, err.message());
+        }
+        out
+    }
+}
+
+/// Strictly validates `spec` against `ckpt`:
+/// - `schema_version == 1` and non-empty schedule matching `dims.num_layers`
+/// - every weight template exists with compatible shape & dtype across all layers
+/// - 100% tensor coverage (every non-skipped tensor is consumed)
+/// - symbolic activation SSA liveness and matching column dimensions
+pub fn validate_spec(
+    spec: &ModelGraphSpec,
+    ckpt: &Checkpoint,
+) -> Result<ValidatedGraph, ValidationReport> {
+    let mut errors = Vec::new();
+    let mut consumed = BTreeSet::new();
+    let mut weight_storage = BTreeMap::new();
+
+    if spec.schema_version != SCHEMA_VERSION {
+        errors.push(ValidationError::SchemaVersion {
+            found: spec.schema_version,
+            expected: SCHEMA_VERSION,
+        });
+    }
+
+    validate_dims(spec, &mut errors);
+
+    if spec.dims.num_layers == 0 || spec.layer_schedule.is_empty() {
+        errors.push(ValidationError::EmptySchedule);
+    }
+    if spec.layer_schedule.len() != spec.dims.num_layers {
+        errors.push(ValidationError::ScheduleLength {
+            found: spec.layer_schedule.len(),
+            expected: spec.dims.num_layers,
+        });
+    }
+
+    // Validate embeddings, final norm, and output head.
+    let h = spec.dims.hidden_size;
+    let vocab = spec.dims.vocab_size;
+    check_linear_or_bf16(
+        ckpt,
+        "embeddings.embed_tokens",
+        &spec.embeddings.embed_tokens,
+        vocab,
+        h,
+        false,
+        &mut consumed,
+        &mut weight_storage,
+        &mut errors,
+    );
+    check_norm_weight(
+        ckpt,
+        "embeddings.final_norm",
+        &spec.embeddings.final_norm,
+        h,
+        &mut consumed,
+        &mut errors,
+    );
+    if let Some(ref lm_head) = spec.embeddings.lm_head {
+        check_linear_or_bf16(
+            ckpt,
+            "embeddings.lm_head",
+            lm_head,
+            vocab,
+            h,
+            false,
+            &mut consumed,
+            &mut weight_storage,
+            &mut errors,
+        );
+    } else if !spec.dims.tie_word_embeddings {
+        errors.push(ValidationError::InvalidDims {
+            message:
+                "embeddings.lm_head is null while dims.tie_word_embeddings is false"
+                    .into(),
+        });
+    }
+
+    // Static SSA check per template (once per unique template).
+    for (tpl_name, ops) in &spec.layer_templates {
+        check_template_ssa(tpl_name, ops, h, &mut errors);
+    }
+
+    // Expand every layer and validate every referenced tensor.
+    let mut num_kv_layers = 0usize;
+    for (layer, tpl_name) in spec.layer_schedule.iter().enumerate() {
+        let Some(ops) = spec.layer_templates.get(tpl_name) else {
+            errors.push(ValidationError::UnknownTemplate {
+                layer,
+                template: tpl_name.clone(),
+            });
+            continue;
+        };
+        for (op_idx, op) in ops.iter().enumerate() {
+            let ctx = format!("layer {layer} ({tpl_name}) op[{op_idx}]");
+            match op {
+                GraphOp::RmsNorm { weight, .. } => {
+                    let full = expand_layer_template(weight, layer);
+                    // Derive expected norm width from SSA? Here validate 1D float matching last dim.
+                    let expected = infer_op_input_width(ops, op_idx, h).unwrap_or(h);
+                    check_norm_weight(
+                        ckpt,
+                        &ctx,
+                        &full,
+                        expected,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                }
+                GraphOp::Linear { weight, bias, out_features, in_features, .. } => {
+                    let full = expand_layer_template(weight, layer);
+                    check_linear_or_bf16(
+                        ckpt,
+                        &ctx,
+                        &full,
+                        *out_features,
+                        *in_features,
+                        false,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    if let Some(b) = bias {
+                        let full_b = expand_layer_template(b, layer);
+                        check_1d_float(
+                            ckpt,
+                            &ctx,
+                            &full_b,
+                            *out_features,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::FusedLinear { outputs, weights, in_features, .. } => {
+                    if outputs.len() != weights.len() || outputs.is_empty() {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: "fused_linear must have equal non-empty outputs and weights".into(),
+                        });
+                        continue;
+                    }
+                    let mut first_storage: Option<WeightStorage> = None;
+                    for ((_, out_f), w) in outputs.iter().zip(weights.iter()) {
+                        let full = expand_layer_template(w, layer);
+                        if let Some(st) = check_linear_or_bf16(
+                            ckpt,
+                            &ctx,
+                            &full,
+                            *out_f,
+                            *in_features,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        ) {
+                            match first_storage {
+                                None => first_storage = Some(st),
+                                Some(prev) if prev != st => {
+                                    errors.push(ValidationError::InvalidOp {
+                                        context: ctx.clone(),
+                                        message: format!(
+                                            "fused_linear mixes storage {prev:?} and {st:?} for {full:?}"
+                                        ),
+                                    });
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+                GraphOp::Rope { .. }
+                | GraphOp::SiluMul { .. }
+                | GraphOp::GeluMul { .. }
+                | GraphOp::Add { .. }
+                | GraphOp::Scale { .. } => {}
+                GraphOp::QkNorm { q_weight, k_weight, head_dim, .. } => {
+                    let qw = expand_layer_template(q_weight, layer);
+                    let kw = expand_layer_template(k_weight, layer);
+                    check_norm_weight(
+                        ckpt,
+                        &ctx,
+                        &qw,
+                        *head_dim,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    check_norm_weight(
+                        ckpt,
+                        &ctx,
+                        &kw,
+                        *head_dim,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                }
+                GraphOp::GqaAttention {
+                    num_q_heads, num_kv_heads, head_dim, ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_kv_heads == 0
+                        || *head_dim == 0
+                        || !num_q_heads.is_multiple_of(*num_kv_heads)
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid GQA head geometry q={num_q_heads}, kv={num_kv_heads}, head_dim={head_dim}"
+                            ),
+                        });
+                    }
+                }
+                GraphOp::MoeBlock {
+                    router_weight,
+                    gate_weight,
+                    up_weight,
+                    down_weight,
+                    num_experts,
+                    top_k,
+                    intermediate_size,
+                    shared_gate_weight,
+                    shared_up_weight,
+                    shared_down_weight,
+                    shared_expert_gate,
+                    ..
+                } => {
+                    if *num_experts == 0 || *top_k == 0 || *top_k > *num_experts {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: format!("invalid MoE config num_experts={num_experts}, top_k={top_k}"),
+                        });
+                    }
+                    let rw = expand_layer_template(router_weight, layer);
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.router"),
+                        &rw,
+                        *num_experts,
+                        h,
+                        false,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    let gw = expand_layer_template(gate_weight, layer);
+                    let uw = expand_layer_template(up_weight, layer);
+                    let dw = expand_layer_template(down_weight, layer);
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.expert_gate"),
+                        &gw,
+                        num_experts * intermediate_size,
+                        h,
+                        true,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.expert_up"),
+                        &uw,
+                        num_experts * intermediate_size,
+                        h,
+                        true,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.expert_down"),
+                        &dw,
+                        num_experts * h,
+                        *intermediate_size,
+                        true,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    if let (Some(sg), Some(su), Some(sd)) =
+                        (shared_gate_weight, shared_up_weight, shared_down_weight)
+                    {
+                        let sg_full = expand_layer_template(sg, layer);
+                        let su_full = expand_layer_template(su, layer);
+                        let sd_full = expand_layer_template(sd, layer);
+                        let shared_inter = infer_shared_inter(ckpt, &sg_full, h)
+                            .unwrap_or(*intermediate_size);
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.shared_gate"),
+                            &sg_full,
+                            shared_inter,
+                            h,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.shared_up"),
+                            &su_full,
+                            shared_inter,
+                            h,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.shared_down"),
+                            &sd_full,
+                            h,
+                            shared_inter,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    } else if shared_gate_weight.is_some()
+                        || shared_up_weight.is_some()
+                        || shared_down_weight.is_some()
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "shared_gate_weight, shared_up_weight, and shared_down_weight must all be set together".into(),
+                        });
+                    }
+                    if let Some(seg) = shared_expert_gate {
+                        let seg_full = expand_layer_template(seg, layer);
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.shared_expert_gate"),
+                            &seg_full,
+                            1,
+                            h,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Check 100% tensor coverage.
+    let mut skipped_tensors = 0usize;
+    let mut unconsumed_names = Vec::new();
+    for name in ckpt.names() {
+        if consumed.contains(name) {
+            continue;
+        }
+        if spec.skip_prefixes.iter().any(|p| name.starts_with(p)) {
+            skipped_tensors += 1;
+            continue;
+        }
+        unconsumed_names.push(name.to_string());
+    }
+    if !unconsumed_names.is_empty() {
+        unconsumed_names.sort_unstable();
+        let total = unconsumed_names.len();
+        let patterns = group_unconsumed_patterns(&unconsumed_names);
+        errors.push(ValidationError::UnconsumedTensors { total, patterns });
+    }
+
+    if errors.is_empty() {
+        Ok(ValidatedGraph {
+            spec: spec.clone(),
+            consumed_tensors: consumed.len(),
+            skipped_tensors,
+            num_kv_layers,
+            weight_storage,
+        })
+    } else {
+        Err(ValidationReport { errors })
+    }
+}
+
+fn validate_dims(spec: &ModelGraphSpec, errors: &mut Vec<ValidationError>) {
+    let d = &spec.dims;
+    if d.vocab_size == 0 || d.hidden_size == 0 || d.head_dim == 0 {
+        errors.push(ValidationError::InvalidDims {
+            message: "vocab_size, hidden_size, and head_dim must be > 0".into(),
+        });
+    }
+    if d.num_attention_heads == 0
+        || d.num_key_value_heads == 0
+        || !d.num_attention_heads.is_multiple_of(d.num_key_value_heads)
+    {
+        errors.push(ValidationError::InvalidDims {
+            message: format!(
+                "num_attention_heads ({}) must be a positive multiple of num_key_value_heads ({})",
+                d.num_attention_heads, d.num_key_value_heads
+            ),
+        });
+    }
+    if !(0.0 < spec.rope.partial_rotary_factor
+        && spec.rope.partial_rotary_factor <= 1.0)
+    {
+        errors.push(ValidationError::InvalidDims {
+            message: format!(
+                "rope.partial_rotary_factor ({}) must be in (0.0, 1.0]",
+                spec.rope.partial_rotary_factor
+            ),
+        });
+    }
+}
+
+/// Checks SSA liveness and column dimensions for one layer template.
+fn check_template_ssa(
+    tpl_name: &str,
+    ops: &[GraphOp],
+    hidden_size: usize,
+    errors: &mut Vec<ValidationError>,
+) {
+    let mut env: BTreeMap<String, usize> = BTreeMap::new();
+    env.insert("x".into(), hidden_size);
+
+    for (idx, op) in ops.iter().enumerate() {
+        let op_name = op_tag(op);
+        match op {
+            GraphOp::RmsNorm { input, output, .. } => {
+                if let Some(w) =
+                    require_act(&env, tpl_name, idx, op_name, input, None, errors)
+                {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::Linear { input, output, out_features, in_features, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    input,
+                    Some(*in_features),
+                    errors,
+                );
+                env.insert(output.clone(), *out_features);
+            }
+            GraphOp::FusedLinear { input, outputs, in_features, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    input,
+                    Some(*in_features),
+                    errors,
+                );
+                for (out_name, out_f) in outputs {
+                    env.insert(out_name.clone(), *out_f);
+                }
+            }
+            GraphOp::QkNorm { q, k, head_dim, num_q_heads, num_kv_heads, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    q,
+                    Some(num_q_heads * head_dim),
+                    errors,
+                );
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    k,
+                    Some(num_kv_heads * head_dim),
+                    errors,
+                );
+            }
+            GraphOp::Rope { q, k, head_dim, num_q_heads, num_kv_heads, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    q,
+                    Some(num_q_heads * head_dim),
+                    errors,
+                );
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    k,
+                    Some(num_kv_heads * head_dim),
+                    errors,
+                );
+            }
+            GraphOp::GqaAttention {
+                q,
+                k,
+                v,
+                output,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                ..
+            } => {
+                let qw = num_q_heads * head_dim;
+                let kvw = num_kv_heads * head_dim;
+                require_act(&env, tpl_name, idx, op_name, q, Some(qw), errors);
+                require_act(&env, tpl_name, idx, op_name, k, Some(kvw), errors);
+                require_act(&env, tpl_name, idx, op_name, v, Some(kvw), errors);
+                env.insert(output.clone(), qw);
+            }
+            GraphOp::SiluMul { gate, up, output }
+            | GraphOp::GeluMul { gate, up, output } => {
+                let gw = require_act(&env, tpl_name, idx, op_name, gate, None, errors);
+                let uw = require_act(&env, tpl_name, idx, op_name, up, gw, errors);
+                if let Some(w) = gw.or(uw) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::Add { a, b, output } => {
+                let aw = require_act(&env, tpl_name, idx, op_name, a, None, errors);
+                let bw = require_act(&env, tpl_name, idx, op_name, b, aw, errors);
+                if let Some(w) = aw.or(bw) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::Scale { input, output, .. } => {
+                if let Some(w) =
+                    require_act(&env, tpl_name, idx, op_name, input, None, errors)
+                {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::MoeBlock { input, output, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    input,
+                    Some(hidden_size),
+                    errors,
+                );
+                env.insert(output.clone(), hidden_size);
+            }
+        }
+    }
+
+    if let Some(&x_width) = env.get("x")
+        && x_width != hidden_size
+    {
+        errors.push(ValidationError::ActivationWidthMismatch {
+            template: tpl_name.into(),
+            op_index: ops.len(),
+            op: "layer_output".into(),
+            name: "x".into(),
+            found: x_width,
+            expected: hidden_size,
+        });
+    }
+}
+
+fn require_act(
+    env: &BTreeMap<String, usize>,
+    template: &str,
+    op_index: usize,
+    op: &str,
+    name: &str,
+    expected: Option<usize>,
+    errors: &mut Vec<ValidationError>,
+) -> Option<usize> {
+    let Some(&found) = env.get(name) else {
+        errors.push(ValidationError::UndefinedActivation {
+            template: template.into(),
+            op_index,
+            op: op.into(),
+            name: name.into(),
+        });
+        return None;
+    };
+    if let Some(exp) = expected
+        && found != exp
+    {
+        errors.push(ValidationError::ActivationWidthMismatch {
+            template: template.into(),
+            op_index,
+            op: op.into(),
+            name: name.into(),
+            found,
+            expected: exp,
+        });
+    }
+    Some(found)
+}
+
+fn infer_op_input_width(
+    ops: &[GraphOp],
+    target_idx: usize,
+    hidden_size: usize,
+) -> Option<usize> {
+    let mut env = BTreeMap::new();
+    env.insert("x".to_string(), hidden_size);
+    for (idx, op) in ops.iter().enumerate() {
+        if idx == target_idx {
+            return match op {
+                GraphOp::RmsNorm { input, .. } => env.get(input).copied(),
+                _ => None,
+            };
+        }
+        match op {
+            GraphOp::RmsNorm { input, output, .. }
+            | GraphOp::Scale { input, output, .. } => {
+                if let Some(&w) = env.get(input) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::Linear { output, out_features, .. } => {
+                env.insert(output.clone(), *out_features);
+            }
+            GraphOp::FusedLinear { outputs, .. } => {
+                for (name, w) in outputs {
+                    env.insert(name.clone(), *w);
+                }
+            }
+            GraphOp::GqaAttention { output, num_q_heads, head_dim, .. } => {
+                env.insert(output.clone(), num_q_heads * head_dim);
+            }
+            GraphOp::SiluMul { gate, output, .. }
+            | GraphOp::GeluMul { gate, output, .. } => {
+                if let Some(&w) = env.get(gate) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::Add { a, output, .. } => {
+                if let Some(&w) = env.get(a) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::MoeBlock { output, .. } => {
+                env.insert(output.clone(), hidden_size);
+            }
+            GraphOp::Rope { .. } | GraphOp::QkNorm { .. } => {}
+        }
+    }
+    None
+}
+
+fn infer_shared_inter(
+    ckpt: &Checkpoint,
+    base_or_weight: &str,
+    h: usize,
+) -> Option<usize> {
+    let base = strip_weight_suffix(base_or_weight);
+    let w_name = format!("{base}.weight");
+    let meta = ckpt.meta(&w_name)?;
+    if meta.shape.len() == 2 && h > 0 { Some(meta.shape[0]) } else { None }
+}
+
+fn check_norm_weight(
+    ckpt: &Checkpoint,
+    ctx: &str,
+    name: &str,
+    expected_len: usize,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let resolved = if ckpt.meta(name).is_some() {
+        name.to_string()
+    } else {
+        let with_suffix = format!("{name}.weight");
+        if ckpt.meta(&with_suffix).is_some() {
+            with_suffix
+        } else {
+            errors.push(ValidationError::MissingTensor {
+                context: ctx.into(),
+                name: name.into(),
+            });
+            return;
+        }
+    };
+    check_1d_float(ckpt, ctx, &resolved, expected_len, consumed, errors);
+}
+
+fn check_1d_float(
+    ckpt: &Checkpoint,
+    ctx: &str,
+    name: &str,
+    expected_len: usize,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(meta) = ckpt.meta(name) else {
+        errors.push(ValidationError::MissingTensor {
+            context: ctx.into(),
+            name: name.into(),
+        });
+        return;
+    };
+    consumed.insert(name.to_string());
+    if !matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F32) {
+        errors.push(ValidationError::DTypeMismatch {
+            context: ctx.into(),
+            name: name.into(),
+            found: format!("{:?}", meta.dtype),
+            expected: "BF16 or F32".into(),
+        });
+    }
+    if meta.shape != [expected_len] {
+        errors.push(ValidationError::ShapeMismatch {
+            context: ctx.into(),
+            name: name.into(),
+            found: meta.shape.clone(),
+            expected: format!("[{expected_len}]"),
+        });
+    }
+}
+
+/// Validates a linear or embedding weight in either MLX affine form
+/// (`{base}.weight`, `{base}.scales`, `{base}.biases`) or raw BF16 (`{base}.weight`).
+/// When `allow_3d` is true, leading dims are flattened (`[E, out_e, in]` -> `[E * out_e, in]`).
+#[allow(clippy::too_many_arguments)]
+fn check_linear_or_bf16(
+    ckpt: &Checkpoint,
+    ctx: &str,
+    base_or_weight: &str,
+    out_features: usize,
+    in_features: usize,
+    allow_3d: bool,
+    consumed: &mut BTreeSet<String>,
+    weight_storage: &mut BTreeMap<String, WeightStorage>,
+    errors: &mut Vec<ValidationError>,
+) -> Option<WeightStorage> {
+    let base = strip_weight_suffix(base_or_weight);
+    let w_name = format!("{base}.weight");
+    let s_name = format!("{base}.scales");
+    let b_name = format!("{base}.biases");
+
+    let Some(wm) = ckpt.meta(&w_name) else {
+        errors
+            .push(ValidationError::MissingTensor { context: ctx.into(), name: w_name });
+        return None;
+    };
+
+    let (sm_opt, bm_opt) = (ckpt.meta(&s_name), ckpt.meta(&b_name));
+    if sm_opt.is_some() || bm_opt.is_some() {
+        consumed.insert(w_name.clone());
+        let Some(sm) = sm_opt else {
+            errors.push(ValidationError::MissingTensor {
+                context: ctx.into(),
+                name: s_name,
+            });
+            return None;
+        };
+        let Some(bm) = bm_opt else {
+            errors.push(ValidationError::MissingTensor {
+                context: ctx.into(),
+                name: b_name,
+            });
+            return None;
+        };
+        consumed.insert(s_name.clone());
+        consumed.insert(b_name.clone());
+
+        if wm.dtype != SafetensorsDType::U32 {
+            errors.push(ValidationError::DTypeMismatch {
+                context: ctx.into(),
+                name: w_name.clone(),
+                found: format!("{:?}", wm.dtype),
+                expected: "U32".into(),
+            });
+            return None;
+        }
+        if sm.dtype != SafetensorsDType::BF16 {
+            errors.push(ValidationError::DTypeMismatch {
+                context: ctx.into(),
+                name: s_name.clone(),
+                found: format!("{:?}", sm.dtype),
+                expected: "BF16".into(),
+            });
+            return None;
+        }
+        if bm.dtype != SafetensorsDType::BF16 {
+            errors.push(ValidationError::DTypeMismatch {
+                context: ctx.into(),
+                name: b_name.clone(),
+                found: format!("{:?}", bm.dtype),
+                expected: "BF16".into(),
+            });
+            return None;
+        }
+        let valid_rank =
+            if allow_3d { wm.shape.len() >= 2 } else { wm.shape.len() == 2 };
+        if !valid_rank {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name,
+                found: wm.shape.clone(),
+                expected: format!("[{out_features}, in_packed]"),
+            });
+            return None;
+        }
+        let w_rows: usize = wm.shape[..wm.shape.len() - 1].iter().product();
+        let w_cols = *wm.shape.last().unwrap_or(&0);
+        if w_rows != out_features {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name.clone(),
+                found: wm.shape.clone(),
+                expected: format!("leading product {out_features} (got {w_rows})"),
+            });
+        }
+        let bits = if in_features > 0
+            && w_cols > 0
+            && in_features.is_multiple_of(w_cols)
+            && matches!(32 * w_cols / in_features, 4 | 8)
+        {
+            32 * w_cols / in_features
+        } else if in_features > 0
+            && 32 * w_cols == 6 * in_features
+            && in_features.is_multiple_of(16)
+        {
+            6
+        } else {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name,
+                found: wm.shape.clone(),
+                expected: format!(
+                    "[{out_features}, {}] (4b) or [{out_features}, {}] (8b)",
+                    in_features / 8,
+                    in_features / 4
+                ),
+            });
+            return None;
+        };
+        if sm.shape != bm.shape || sm.shape.len() != wm.shape.len() {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: s_name,
+                found: sm.shape.clone(),
+                expected: format!("matching rank with {b_name} {:?}", bm.shape),
+            });
+            return None;
+        }
+        let s_rows: usize = sm.shape[..sm.shape.len() - 1].iter().product();
+        let s_cols = *sm.shape.last().unwrap_or(&0);
+        if s_rows != w_rows || s_cols == 0 || !in_features.is_multiple_of(s_cols) {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: s_name,
+                found: sm.shape.clone(),
+                expected: format!("[{out_features}, {in_features}/group_size]"),
+            });
+            return None;
+        }
+        let group_size = in_features / s_cols;
+        if !group_size.is_power_of_two() || group_size < 8 {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: s_name,
+                found: sm.shape.clone(),
+                expected: format!("power-of-two group_size >= 8 (got {group_size})"),
+            });
+            return None;
+        }
+        let storage = WeightStorage::Affine { bits, group_size };
+        weight_storage.insert(base.to_string(), storage);
+        Some(storage)
+    } else {
+        consumed.insert(w_name.clone());
+        if wm.dtype != SafetensorsDType::BF16 {
+            errors.push(ValidationError::DTypeMismatch {
+                context: ctx.into(),
+                name: w_name.clone(),
+                found: format!("{:?}", wm.dtype),
+                expected: "BF16 (or U32 with .scales/.biases)".into(),
+            });
+            return None;
+        }
+        let valid_rank =
+            if allow_3d { wm.shape.len() >= 2 } else { wm.shape.len() == 2 };
+        if !valid_rank {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name,
+                found: wm.shape.clone(),
+                expected: format!("[{out_features}, {in_features}]"),
+            });
+            return None;
+        }
+        let rows: usize = wm.shape[..wm.shape.len() - 1].iter().product();
+        let cols = *wm.shape.last().unwrap_or(&0);
+        if rows != out_features || cols != in_features {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name,
+                found: wm.shape.clone(),
+                expected: format!("[{out_features}, {in_features}]"),
+            });
+            return None;
+        }
+        let storage = WeightStorage::Bf16;
+        weight_storage.insert(base.to_string(), storage);
+        Some(storage)
+    }
+}
+
+fn group_unconsumed_patterns(names: &[String]) -> Vec<String> {
+    let mut layer_groups: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut plain = Vec::new();
+    for name in names {
+        if let Some((pattern, idx)) = collapse_layer_name(name) {
+            layer_groups.entry(pattern).or_default().insert(idx);
+        } else {
+            plain.push(name.clone());
+        }
+    }
+    let mut out = plain;
+    for (pattern, set) in layer_groups {
+        out.push(format!("{pattern} [layers={}]", format_layer_ranges(&set)));
+    }
+    if out.len() > 24 {
+        let extra = out.len() - 24;
+        out.truncate(24);
+        out.push(format!("... (+{extra} more patterns)"));
+    }
+    out
+}
+
+fn op_tag(op: &GraphOp) -> &'static str {
+    match op {
+        GraphOp::RmsNorm { .. } => "rms_norm",
+        GraphOp::Linear { .. } => "linear",
+        GraphOp::FusedLinear { .. } => "fused_linear",
+        GraphOp::Rope { .. } => "rope",
+        GraphOp::QkNorm { .. } => "qk_norm",
+        GraphOp::GqaAttention { .. } => "gqa_attention",
+        GraphOp::SiluMul { .. } => "silu_mul",
+        GraphOp::GeluMul { .. } => "gelu_mul",
+        GraphOp::Add { .. } => "add",
+        GraphOp::Scale { .. } => "scale",
+        GraphOp::MoeBlock { .. } => "moe_block",
+    }
+}

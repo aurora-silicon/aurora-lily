@@ -124,6 +124,7 @@ pub mod embeddinggemma2;
 pub mod gemma4;
 pub mod gguf;
 pub mod gguf_tables;
+pub mod graph_ir;
 #[cfg(target_os = "linux")]
 pub mod glimmer;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
