@@ -761,6 +761,76 @@ pub fn selector_bf16(
     )
 }
 
+/// Builds a <=16-node Markov draft tree from DFlash2's top-16 candidates and
+/// rank-256 bilinear transition codebooks (`glimmer_tree.comp`: `dflash2_tree_selector_bf16`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn tree_selector_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    cand_ids: &Tensor,
+    cand_vals: &Tensor,
+    codebooks: Option<(&Tensor, &Tensor, &Tensor)>,
+    anchor_buf: &Tensor,
+    tree_tokens: &Tensor,
+    tree_parents: &Tensor,
+    tree_depths: &Tensor,
+    tree_masks: &Tensor,
+    tree_meta: &Tensor,
+    num_pred: usize,
+    tree_budget: usize,
+    vocab_size: usize,
+    rank: usize,
+    top_k: usize,
+    output_mult: f32,
+    softcap: f32,
+    softcap_after: bool,
+    min_logp: f32,
+) -> Result<()> {
+    ensure!((1..=15).contains(&num_pred), "tree_selector num_pred={num_pred}");
+    ensure!((2..=16).contains(&tree_budget), "tree_selector budget={tree_budget}");
+    ensure!((1..=16).contains(&top_k), "tree_selector top_k={top_k}");
+    ensure!(rank <= 512, "tree_selector rank={rank} > 512");
+    let vocab_size_u32 = u32::try_from(vocab_size)
+        .map_err(|_| anyhow::anyhow!("vocab_size > u32::MAX"))?;
+    let (h_proj, pred_cb, succ_cb) = match codebooks {
+        Some((h, p, s)) => (h, p, s),
+        None => {
+            ensure!(rank == 0, "tree_selector rank={rank} without codebooks");
+            (cand_ids, cand_ids, cand_ids)
+        }
+    };
+    let p = ctx.pipeline("dflash2_tree_selector_bf16", "", MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[
+            cand_ids.binding(),
+            cand_vals.binding(),
+            h_proj.binding(),
+            pred_cb.binding(),
+            succ_cb.binding(),
+            anchor_buf.binding(),
+            tree_tokens.binding(),
+            tree_parents.binding(),
+            tree_depths.binding(),
+            tree_masks.binding(),
+            tree_meta.binding(),
+        ],
+        &[
+            Param::U32(num_pred as u32),
+            Param::U32(tree_budget as u32),
+            Param::U32(rank as u32),
+            Param::U32(top_k as u32),
+            Param::F32(output_mult),
+            Param::F32(softcap),
+            Param::U32(vocab_size_u32),
+            Param::U32(u32::from(softcap_after)),
+            Param::F32(min_logp),
+        ],
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/kernels/dflash2.rs"]
 mod tests;

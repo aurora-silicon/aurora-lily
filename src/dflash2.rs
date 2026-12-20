@@ -2401,6 +2401,85 @@ impl DFlash2Weights {
         pass.level_barrier(&[out_tokens, out_probs])
     }
 
+    /// Runs `hidden_projection`, row-wise top-16 over already-projected
+    /// `pred_logits`, and the optimal <=16-node Markov tree selector.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_tree_tail(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &DFlash2Scratch,
+        pred_hs: &Tensor,
+        pred_logits: &Tensor,
+        topk_layout: kd::TopkLayout,
+        anchor_buf: &Tensor,
+        num_pred: usize,
+        tree_budget: usize,
+        min_logp: f32,
+        tree_tokens: &Tensor,
+        tree_parents: &Tensor,
+        tree_depths: &Tensor,
+        tree_masks: &Tensor,
+        tree_meta: &Tensor,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let h_proj_opt = if let Some(sel) = &self.selector {
+            let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
+            project_mat(ctx, pass, pred_hs, &sel.hidden_projection, &h_proj, dequant)?;
+            pass.level_barrier(&[pred_logits, &h_proj])?;
+            Some(h_proj)
+        } else {
+            pass.level_barrier(&[pred_logits])?;
+            None
+        };
+
+        kd::topk16_f32(
+            ctx,
+            pass,
+            pred_logits,
+            &sc.topk_part_vals,
+            &sc.topk_part_ids,
+            &sc.cand_vals,
+            &sc.cand_ids,
+            num_pred,
+            cfg.valid_vocab_size,
+            cfg.selector_top_k,
+            topk_layout,
+        )?;
+
+        let codebooks = match (&self.selector, &h_proj_opt) {
+            (Some(sel), Some(hp)) => {
+                Some((hp, &sel.predecessor_codebook, &sel.successor_codebook))
+            }
+            _ => None,
+        };
+        kd::tree_selector_bf16(
+            ctx,
+            pass,
+            &sc.cand_ids,
+            &sc.cand_vals,
+            codebooks,
+            anchor_buf,
+            tree_tokens,
+            tree_parents,
+            tree_depths,
+            tree_masks,
+            tree_meta,
+            num_pred,
+            tree_budget,
+            cfg.valid_vocab_size,
+            cfg.selector_rank,
+            cfg.selector_top_k,
+            cfg.output_multiplier,
+            cfg.final_logit_softcapping,
+            cfg.softcap_mode == SoftcapMode::AfterCorrection,
+            min_logp,
+        )?;
+        pass.level_barrier(&[tree_tokens, tree_parents, tree_depths, tree_masks, tree_meta])
+    }
+
     /// Runs the 5-layer DFlash2 block for `num_pred` proposals (`1..=max_drafts()`),
     /// projects `pred_hs` through `target_lm_head` (narrow when allowed) and
     /// `candidate_selector.hidden_projection`, selects top-K candidates, and
