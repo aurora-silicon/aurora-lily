@@ -1300,10 +1300,15 @@ fn glimmer_prefill_attn_mu_matches_cpu() -> Result<()> {
         let v = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&v_f16), &[slots, KV], DType::F16)?;
         let out = Tensor::zeros(&ctx, &[rows * Q], DType::F32)?;
         let partial = Tensor::zeros(&ctx, &[rows * 2 * 256 * 4], DType::F32)?;
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )?;
 
         let p = ctx.begin()?;
         inkling2::glimmer_attention(
-            &ctx, &p, &q, &k, &v, &gate, &out, &partial, rows, pos, 0, true,
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &q_pack, rows, pos, 0, true,
         )?;
         p.commit_wait()?;
         let got = out.to_f32()?;
@@ -1401,6 +1406,11 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
     let gate = Tensor::from_f32(&ctx, &g_data, &[ROWS * Q])?;
     let out = Tensor::zeros(&ctx, &[ROWS * Q], DType::F32)?;
     let partial = Tensor::zeros(&ctx, &[ROWS * 2 * 256 * 4], DType::F32)?;
+    let q_pack = Tensor::zeros(
+        &ctx,
+        &[ROWS * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+        DType::U32,
+    )?;
 
     let mode = std::env::var("LILY_GLIMMER_PREFILL_R").unwrap_or_else(|_| "4".to_string());
     eprintln!("=== Glimmer 13-layer global PREFILL attention benchmark (R={mode}, rows={ROWS}) ===");
@@ -1409,8 +1419,8 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
             for l in 0..GLOBAL_LAYERS {
                 let p = ctx.begin()?;
                 inkling2::glimmer_attention(
-                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, ROWS, pos, 0,
-                    true,
+                    &ctx, &p, &q, &ks[l], &vs[l], &gate, &out, &partial, &q_pack, ROWS,
+                    pos, 0, true,
                 )?;
                 p.commit_wait()?;
             }
