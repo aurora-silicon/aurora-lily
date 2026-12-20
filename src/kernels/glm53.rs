@@ -257,6 +257,83 @@ fn cmat_q8_0_dispatch_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("LILY_CMAT_Q8_0").is_none_or(|v| v != "0"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmatQ8F32Mode {
+    /// `LILY_GLM53_CMAT_Q8_F32=0`: keep legacy `r2` / `r4` / BF16 `cmat_q8_0`
+    /// and Ozaki-only `WideVerify`.
+    Off,
+    /// Default (`1`, `all`, or unset): route `Standard` and `R2` Q8_0
+    /// (`rows >= CMAT_Q8_0_DISPATCH_MIN_ROWS`) through `glm53_cmat_q8_0_f32_*`
+    /// across `m = 1..=16`; leave `WideVerify` on `LILY_Q8_OZAKI` / `r1`.
+    All,
+    /// `LILY_GLM53_CMAT_Q8_F32=wide`: also route `WideVerify` Q8_0
+    /// (`cols >= 1024`, any `rows >= 1`) through `glm53_cmat_q8_0_f32_*`
+    /// for interleaved A/B testing against PR #213's `glm53_cmat_q8_0_ozaki_n16_sk8_f16`.
+    Wide,
+}
+
+fn cmat_q8_0_f32_mode() -> CmatQ8F32Mode {
+    static MODE: std::sync::OnceLock<CmatQ8F32Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("LILY_GLM53_CMAT_Q8_F32").ok().as_deref() {
+            Some("0") => CmatQ8F32Mode::Off,
+            Some("wide") => CmatQ8F32Mode::Wide,
+            _ => CmatQ8F32Mode::All,
+        }
+    })
+}
+
+fn cmat_q8_0_f32_enabled() -> bool {
+    cfg!(target_os = "linux") && cmat_q8_0_f32_mode() != CmatQ8F32Mode::Off
+}
+
+fn cmat_q8_0_f32_wide_enabled() -> bool {
+    cfg!(target_os = "linux") && cmat_q8_0_f32_mode() == CmatQ8F32Mode::Wide
+}
+
+fn cmat_q8_0_f32_variant(rows: usize) -> CmatKernel {
+    // Select strictly by each weight's own row count (never by `m` or by
+    // aggregate multi-set width) so standalone and grouped dispatches always
+    // run the exact same kernel and pairwise Split-K reduction order.
+    if rows >= 1024 {
+        CmatKernel { name: "glm53_cmat_q8_0_f32_n16_sk4", rows_per_wg: 16, tg: 128 }
+    } else {
+        CmatKernel { name: "glm53_cmat_q8_0_f32_n16_sk8", rows_per_wg: 16, tg: 256 }
+    }
+}
+
+fn cmat_q8_0_f32_weight_ok(w: &QWeight, k: usize, min_rows: usize) -> bool {
+    w.ty == GgmlType::Q8_0
+        && w.rows >= min_rows
+        && w.cols == k
+        && k >= 32
+        && k.is_multiple_of(32)
+        && (k / 32).checked_mul(34) == Some(w.row_bytes)
+        && w.t.binding().1.is_multiple_of(2)
+        && cmat_quant_fits_u16(w)
+        && u32::try_from(w.rows).is_ok()
+}
+
+fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) -> bool {
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() || !cmat_q8_0_f32_enabled() {
+        return false;
+    }
+    let (min_rows, min_cols) = match mode {
+        GemvMode::WideVerify => {
+            if !cmat_q8_0_f32_wide_enabled() {
+                return false;
+            }
+            (1usize, 1024usize)
+        }
+        GemvMode::R2 | GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
+    };
+    w.cols >= min_cols
+        && cmat_q8_0_f32_weight_ok(w, w.cols, min_rows)
+        && u32::try_from(w.cols).is_ok()
+        && u32::try_from(w.row_bytes).is_ok()
+        && ctx.max_workgroup_invocations() >= cmat_q8_0_f32_variant(w.rows).tg
+}
+
 /// On Apple G13..G16 (`ctx.g16()`) or Linux matrix-unit GPUs for wide Q4_K and Q8_0,
 /// the `gemv_g16.comp` kernel of a type, row count, width and activation layout,
 /// plus `(rows_per_tg, threads_per_tg)`; `None` keeps `glm53_gemv`.
@@ -304,7 +381,8 @@ fn g16_gemv_name(
                 "g16_gemv_q8_0_r1_m15",
                 "g16_gemv_q8_0_r1_m16",
             ];
-            let (rows_per_tg, threads_per_tg) = if m <= 4 { (8, 128) } else { (16, 256) };
+            let (rows_per_tg, threads_per_tg) =
+                if m <= 4 { (8, 128) } else { (16, 256) };
             return Some((Q8_0[m - 1], rows_per_tg, threads_per_tg));
         }
         if ty == GgmlType::Q4K
@@ -486,11 +564,15 @@ fn cmat_quant_fits_u16(w: &QWeight) -> bool {
 
 impl GemvMode {
     /// Maximum activation rows a single dispatch handles for `w` under `self`.
-    /// `R2` stays on the exact-F32 2-row Q8_0 kernel across all chunks,
-    /// `WideVerify` keeps Q8_0 (`cols >= 1024`) on exact-F32 `r1` across
-    /// `m = 1..=16`, and `Standard` promotes wide BF16 (`m = 1..=16`) and
-    /// wide-batch Q4_K/Q8_0 (`m = 9..=16`) onto NAX cooperative matrices.
+    /// When `LILY_GLM53_CMAT_Q8_F32` is enabled on Linux matrix-unit GPUs,
+    /// `Standard` and `R2` promote eligible Q8_0 (`rows >= 1024`,
+    /// `cols % 32 == 0`) to `glm53_cmat_q8_0_f32_*` across `m = 1..=16`
+    /// (`WideVerify` joins under `LILY_GLM53_CMAT_Q8_F32=wide`, otherwise stays
+    /// on `LILY_Q8_OZAKI` / exact-F32 `r1`).
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
+        if cmat_q8_0_f32_max_rows_ok(ctx, w, self) {
+            return GEMV_MAX_ROWS_VERIFY;
+        }
         if self == Self::R2 {
             return gemv_max_rows(w.ty);
         }
@@ -939,6 +1021,188 @@ pub fn gemv_cmat_q8_0_sets(
     let l =
         GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
     gemv_cmat_quant_sets(ctx, pass, GgmlType::Q8_0, sets, x, m, l)
+}
+
+/// F32-accurate cooperative-matrix `Q8_0` GEMV/small-batch GEMM (`sk4` for
+/// `rows >= 1024`, `sk8` for `rows < 1024`) for `m` in `1..=16`, `K >= 32`,
+/// `K % 32 == 0`, and `1..=4` `Q8_0` weight sets sharing F32 `x`.
+/// Uses 22-bit Ozaki FP16 activation splitting, exact signed `int8` weights in
+/// `float16_t`, exact per-block IEEE F32 scaling, split half-block loads, and
+/// a fixed pairwise Split-K reduction tree. Validates all sets up front and
+/// partitions by per-weight variant so standalone and grouped sets produce
+/// bit-identical results across `m = 1..=16`.
+pub fn gemv_cmat_q8_0_f32_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_q8_0_f32_sets_with_layout(ctx, pass, sets, x, m, l)
+}
+
+fn gemv_cmat_q8_0_f32_sets_with_layout(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    ensure!(ctx.matrix_units(), "cmat_q8_0_f32 requires matrix units");
+    ensure!((1..=4).contains(&sets.len()), "cmat_q8_0_f32 of {} sets", sets.len());
+    ensure!((1..=GEMV_MAX_ROWS_VERIFY).contains(&m), "cmat_q8_0_f32 of {m} rows");
+    check_f32(&[x])?;
+    let w0 = sets[0].0;
+    ensure!(
+        u32::try_from(w0.cols).is_ok()
+            && u32::try_from(w0.row_bytes).is_ok()
+            && u32::try_from(l.x_row_stride).is_ok()
+            && u32::try_from(l.y_row_stride).is_ok(),
+        "cmat_q8_0_f32 layout exceeds u32 kernel parameter range"
+    );
+    ensure!(
+        w0.ty == GgmlType::Q8_0
+            && w0.cols >= 32
+            && w0.cols.is_multiple_of(32)
+            && (w0.cols / 32).checked_mul(34) == Some(w0.row_bytes),
+        "cmat_q8_0_f32 incompatible weight layout: ty={:?}, cols={}, row_bytes={}",
+        w0.ty,
+        w0.cols,
+        w0.row_bytes
+    );
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    ensure!(
+        l.x_group >= max_rows
+            && l.x_row_stride >= w0.cols
+            && l.x_row_stride.is_multiple_of(4)
+            && m.checked_mul(l.x_row_stride / 4)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some(),
+        "cmat_q8_0_f32 unsupported activation layout"
+    );
+    ensure!(x.binding().1.is_multiple_of(4), "cmat_q8_0_f32 x must be 4-byte aligned");
+    let min_x = (m - 1)
+        .checked_mul(l.x_row_stride)
+        .and_then(|v| v.checked_add(w0.cols))
+        .ok_or_else(|| anyhow::anyhow!("cmat_q8_0_f32 input size overflow"))?;
+    ensure!(x.numel() >= min_x, "cmat_q8_0_f32 input of {} values", x.numel());
+    for &(w, y) in sets {
+        ensure!(
+            cmat_q8_0_f32_weight_ok(w, w0.cols, 1) && w.row_bytes == w0.row_bytes,
+            "cmat_q8_0_f32 incompatible or mismatched set weight"
+        );
+        ensure!(
+            ctx.max_workgroup_invocations() >= cmat_q8_0_f32_variant(w.rows).tg,
+            "cmat_q8_0_f32 requires max_workgroup_invocations >= {}",
+            cmat_q8_0_f32_variant(w.rows).tg
+        );
+        check_f32(&[y])?;
+        let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
+        ensure!(
+            l.y_row_stride == 0 || l.y_row_stride >= w.rows,
+            "cmat_q8_0_f32 y_row_stride {} < rows {}",
+            l.y_row_stride,
+            w.rows
+        );
+        let min_y = (m - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(w.rows))
+            .ok_or_else(|| anyhow::anyhow!("cmat_q8_0_f32 output size overflow"))?;
+        ensure!(y.numel() >= min_y, "cmat_q8_0_f32 output of {}", y.numel());
+    }
+    let first = cmat_q8_0_f32_variant(w0.rows);
+    if sets.iter().all(|(w, _)| cmat_q8_0_f32_variant(w.rows).name == first.name) {
+        return gemv_cmat_quant_group(ctx, pass, first, sets, x, m, l);
+    }
+    // Partition by per-weight variant so mixed-row-count calls match standalone
+    // dispatches bit-for-bit.
+    let mut dispatched = [false; 4];
+    for i in 0..sets.len() {
+        if dispatched[i] {
+            continue;
+        }
+        let var = cmat_q8_0_f32_variant(sets[i].0.rows);
+        let mut batch: Vec<GemvSet<'_>> = Vec::with_capacity(sets.len());
+        for j in i..sets.len() {
+            if !dispatched[j] && cmat_q8_0_f32_variant(sets[j].0.rows).name == var.name
+            {
+                dispatched[j] = true;
+                batch.push(sets[j]);
+            }
+        }
+        gemv_cmat_quant_group(ctx, pass, var, &batch, x, m, l)?;
+    }
+    Ok(())
+}
+
+struct CmatQ8F32Split<'a> {
+    eligible: Vec<GemvSet<'a>>,
+    rest: Vec<GemvSet<'a>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmat_q8_0_f32_partition<'a>(
+    ctx: &MetalContext,
+    w0: &QWeight,
+    sets: &[GemvSet<'a>],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+    max_rows: usize,
+    mode: GemvMode,
+) -> Option<CmatQ8F32Split<'a>> {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || !cmat_q8_0_f32_enabled()
+        || !(1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        || w0.ty != GgmlType::Q8_0
+    {
+        return None;
+    }
+    let (min_rows, min_cols) = match mode {
+        GemvMode::WideVerify => {
+            if !cmat_q8_0_f32_wide_enabled() {
+                return None;
+            }
+            (1usize, 1024usize)
+        }
+        GemvMode::R2 | GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
+    };
+    if w0.cols < min_cols
+        || !w0.cols.is_multiple_of(32)
+        || (w0.cols / 32).checked_mul(34) != Some(w0.row_bytes)
+        || l.x_group < max_rows
+        || l.x_row_stride < w0.cols
+        || !l.x_row_stride.is_multiple_of(4)
+        || m.checked_mul(l.x_row_stride / 4)
+            .and_then(|v| i32::try_from(v).ok())
+            .is_none()
+        || !x.binding().1.is_multiple_of(4)
+        || !(l.y_row_stride == 0 || sets.iter().all(|(w, _)| l.y_row_stride >= w.rows))
+    {
+        return None;
+    }
+    let mut eligible = Vec::with_capacity(sets.len());
+    let mut rest = Vec::new();
+    for &(w, y) in sets {
+        if cmat_q8_0_f32_weight_ok(w, w0.cols, min_rows)
+            && w.row_bytes == w0.row_bytes
+            && ctx.max_workgroup_invocations() >= cmat_q8_0_f32_variant(w.rows).tg
+        {
+            eligible.push((w, y));
+        } else {
+            rest.push((w, y));
+        }
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    Some(CmatQ8F32Split { eligible, rest })
 }
 
 type GemvSet<'a> = (&'a QWeight, &'a Tensor);
@@ -1428,6 +1692,15 @@ fn gemv_dispatch(
             "GEMV input of {} values",
             x.numel()
         );
+    }
+    if let Some(CmatQ8F32Split { eligible, rest }) =
+        cmat_q8_0_f32_partition(ctx, w0, sets, x, m, l, max_rows, mode)
+    {
+        gemv_cmat_q8_0_f32_sets_with_layout(ctx, pass, &eligible, x, m, l)?;
+        if !rest.is_empty() {
+            dispatch_remaining_sets(ctx, pass, &rest, x, m, l, mode)?;
+        }
+        return Ok(());
     }
     if mode == GemvMode::WideVerify
         && ctx.matrix_units()
