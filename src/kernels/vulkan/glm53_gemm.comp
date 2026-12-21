@@ -25,7 +25,7 @@
 #if defined(KERNEL_glm53_gemm_mxfp4) || defined(KERNEL_glm53_gemm_nvfp4) || \
     defined(KERNEL_glm53_gemm_q2_0) || defined(KERNEL_glm53_gemm_iq2_xs) || \
     defined(KERNEL_glm53_gemm_iq3_xxs) || defined(KERNEL_glm53_gemm_iq1_s) || \
-    defined(KERNEL_glm53_gemm_iq4_xs)
+    defined(KERNEL_glm53_gemm_iq1_m) || defined(KERNEL_glm53_gemm_iq4_xs)
 #define GLM53_INKLING_TYPES
 #endif
 #if defined(KERNEL_glm53_cmat_q4_0_n16_sk8_f16)
@@ -167,7 +167,7 @@ uint glm53_bf16_bits(float f) {
     defined(KERNEL_glm53_gemm_mxfp4) || defined(KERNEL_glm53_gemm_nvfp4) || \
     defined(KERNEL_glm53_gemm_q2_0) || defined(KERNEL_glm53_gemm_iq2_xs) || \
     defined(KERNEL_glm53_gemm_iq3_xxs) || defined(KERNEL_glm53_gemm_iq1_s) || \
-    defined(KERNEL_glm53_gemm_iq4_xs)
+    defined(KERNEL_glm53_gemm_iq1_m) || defined(KERNEL_glm53_gemm_iq4_xs)
 #define GEMM_GENERIC
 #endif
 
@@ -273,6 +273,8 @@ uint gm_bf16_bits(float f) {
 #define GEMM_TYPE GLM53_IQ3_XXS
 #elif defined(KERNEL_glm53_gemm_iq1_s)
 #define GEMM_TYPE GLM53_IQ1_S
+#elif defined(KERNEL_glm53_gemm_iq1_m)
+#define GEMM_TYPE GLM53_IQ1_M
 #elif defined(KERNEL_glm53_gemm_iq4_xs)
 #define GEMM_TYPE GLM53_IQ4_XS
 #elif defined(KERNEL_glm53_gemm_q4_k)

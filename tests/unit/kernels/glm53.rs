@@ -48,8 +48,13 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                 let v = half::f16::from_f32(rng.gen_range(-0.1..0.1));
                 blk.copy_from_slice(&v.to_bits().to_le_bytes());
             }
-            GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => {
-                unreachable!()
+            GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 => unreachable!(),
+            GgmlType::Iq1M => {
+                let d_bits = f16::from_f32(rng.gen_range(0.001..0.01)).to_bits();
+                for s in 0..4 {
+                    let nib = ((d_bits >> (4 * s)) & 0xf) as u8;
+                    blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
+                }
             }
             GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
             GgmlType::Nvfp4 => {
@@ -116,6 +121,7 @@ fn gemv_and_gemm_match_cpu_for_inkling2_types() {
         GgmlType::Iq2Xs,
         GgmlType::Iq3Xxs,
         GgmlType::Iq1S,
+        GgmlType::Iq1M,
         GgmlType::Iq4Xs,
         GgmlType::Bf16,
     ] {

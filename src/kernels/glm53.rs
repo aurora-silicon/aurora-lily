@@ -298,7 +298,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
             ]
         };
     }
-    const NAMES: [[&str; GEMV_MAX_ROWS]; 19] = [
+    const NAMES: [[&str; GEMV_MAX_ROWS]; 20] = [
         rows!("q8_0"),
         rows!("q4_k"),
         rows!("q2_k"),
@@ -318,6 +318,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         rows!("iq3_xxs"),
         rows!("iq1_s"),
         rows!("iq4_xs"),
+        rows!("iq1_m"),
     ];
     if m > GEMV_MAX_ROWS {
         const WIDE: [[&str; 4]; 9] = [
@@ -355,7 +356,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::Bf16 => 4,
         GgmlType::F32 => 5,
         GgmlType::F16 => 6,
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => {
+        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
             anyhow::bail!("no GEMV over {ty:?}")
         }
         GgmlType::Q4_0 => 7,
@@ -370,6 +371,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::Iq3Xxs => 16,
         GgmlType::Iq1S => 17,
         GgmlType::Iq4Xs => 18,
+        GgmlType::Iq1M => 19,
     };
     Ok(NAMES[t][m - 1])
 }
@@ -3379,6 +3381,7 @@ fn gemm_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq2Xs => "glm53_gemm_iq2_xs",
         GgmlType::Iq3Xxs => "glm53_gemm_iq3_xxs",
         GgmlType::Iq1S => "glm53_gemm_iq1_s",
+        GgmlType::Iq1M => "glm53_gemm_iq1_m",
         GgmlType::Iq4Xs => "glm53_gemm_iq4_xs",
         other => anyhow::bail!("no GLM GEMM over {other:?}"),
     })
@@ -3533,6 +3536,7 @@ fn sgemm_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Iq2Xs => "sgemm_iq2_xs",
         GgmlType::Iq3Xxs => "sgemm_iq3_xxs",
         GgmlType::Iq1S => "sgemm_iq1_s",
+        GgmlType::Iq1M => "sgemm_iq1_m",
         GgmlType::Iq4Xs => "sgemm_iq4_xs",
         GgmlType::Bf16 => "sgemm_bf16",
         GgmlType::F16 => "sgemm_f16",

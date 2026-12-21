@@ -25,6 +25,7 @@ pub const DENSE_TYPES: &[GgmlType] = &[
     GgmlType::Iq2Xs,
     GgmlType::Iq3Xxs,
     GgmlType::Iq1S,
+    GgmlType::Iq1M,
     GgmlType::Iq4Nl,
     GgmlType::Iq2S,
     GgmlType::Iq4Xs,

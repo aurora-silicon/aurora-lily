@@ -2845,6 +2845,7 @@ fn moe_sgemm_register_experts_match_cpu_and_tile64_bit_exact() {
         GgmlType::Iq2S,
         GgmlType::Iq2Xs,
         GgmlType::Iq1S,
+        GgmlType::Iq1M,
         GgmlType::Iq4Nl,
         GgmlType::Q2_0,
         GgmlType::Nvfp4,
@@ -2867,6 +2868,14 @@ fn moe_sgemm_register_experts_match_cpu_and_tile64_bit_exact() {
                 }
                 GgmlType::Mxfp4 => {
                     blk[0] = rng.gen_range(120u8..=125u8);
+                }
+                GgmlType::Iq1M => {
+                    let d =
+                        half::f16::from_f32(rng.gen_range(0.002f32..0.01)).to_bits();
+                    for s in 0..4 {
+                        let nib = ((d >> (4 * s)) & 0xf) as u8;
+                        blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
+                    }
                 }
                 _ => {
                     let d =
@@ -3282,8 +3291,15 @@ fn moe_iq2_iq1_q2_0_fused_and_m4_match_cpu() {
                 *b = rng.r#gen();
             }
             let d = half::f16::from_f32(rng.gen_range(0.002f32..0.01)).to_bits();
-            blk[0] = (d & 0xff) as u8;
-            blk[1] = (d >> 8) as u8;
+            if ty == GgmlType::Iq1M {
+                for s in 0..4 {
+                    let nib = ((d >> (4 * s)) & 0xf) as u8;
+                    blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
+                }
+            } else {
+                blk[0] = (d & 0xff) as u8;
+                blk[1] = (d >> 8) as u8;
+            }
         }
         let mut f32_w = vec![0.0f32; rows * cols];
         dequantize(ty, &raw, &mut f32_w).unwrap();
@@ -3318,7 +3334,13 @@ fn moe_iq2_iq1_q2_0_fused_and_m4_match_cpu() {
     let n_tiles = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
     let max_tiles = rows_k;
 
-    for ty in [GgmlType::Iq2Xxs, GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq1S] {
+    for ty in [
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+    ] {
         let (_raw, gu_f32, q_gu) = make_qweight(&mut rng, ty, h, n_exp * 2 * ff);
         for (scale, atol, rtol) in
             [(1.0f32, 1e-3f32, 1e-3f32), (200.0, 2e-2, 1e-3), (5e-5, 1e-9, 1e-3)]
@@ -3515,6 +3537,13 @@ fn random_moe_m8_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8
             | GgmlType::Iq2Xs
             | GgmlType::Iq1S
             | GgmlType::Q2_0 => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
+            GgmlType::Iq1M => {
+                let d_bits = half::f16::from_f32(rng.gen_range(0.001..0.01)).to_bits();
+                for s in 0..4 {
+                    let nib = ((d_bits >> (4 * s)) & 0xf) as u8;
+                    blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
+                }
+            }
             GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
             GgmlType::Nvfp4 => {
                 for byte in &mut blk[..4] {
@@ -3542,7 +3571,7 @@ fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
     let (beta, lb) = (2.0f32, 0.0f32);
     // Exercises partial N % 128 != 0 (down output H = 320 / 576), both 32-row
     // tiles and 64-row fallback chunking (66 routed pairs to expert 0), and all
-    // 13 supported sgemm_moe_*_m8 quant types.
+    // 14 supported sgemm_moe_*_m8 quant types.
     for (gu_ty, dn_ty, h, ff) in [
         (GgmlType::Nvfp4, GgmlType::Nvfp4, 320usize, 128usize),
         (GgmlType::Mxfp4, GgmlType::Q8_0, 320, 128),
@@ -3551,6 +3580,8 @@ fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
         (GgmlType::Iq4Nl, GgmlType::Bf16, 320, 128),
         (GgmlType::Iq2Xxs, GgmlType::Iq2S, 512, 256),
         (GgmlType::Iq2Xs, GgmlType::Iq1S, 512, 256),
+        (GgmlType::Iq1M, GgmlType::Q2_0, 512, 192),
+        (GgmlType::Iq1M, GgmlType::Iq1M, 512, 256),
         (GgmlType::Q2_0, GgmlType::Q2_0, 320, 128),
     ] {
         let gu_raw = random_moe_m8_blocks(&mut rng, gu_ty, ne * 2 * ff * h);
@@ -4744,4 +4775,445 @@ fn session_down_matches_decode_and_cpu() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Verifies `inkling2_embed_iq1_m`, `inkling2_moe_iq1_m`, `inkling2_moe_down_sum_iq1_m`,
+/// `inkling2_moe_down_m4_iq1_m`, and tiny subnormal super-scales `d = 2^-24` (`0x0001`).
+#[test]
+fn iq1_m_embed_moe_down_and_subnormal_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x1910_2601);
+    let make_iq1_m = |rng: &mut StdRng,
+                      cols: usize,
+                      rows: usize,
+                      fixed_d_bits: Option<u16>|
+     -> (Vec<f32>, QWeight) {
+        let bpr = cols / GgmlType::Iq1M.block_values();
+        let bb = GgmlType::Iq1M.block_bytes();
+        let mut raw = vec![0u8; rows * bpr * bb];
+        for blk in raw.chunks_exact_mut(bb) {
+            for b in blk.iter_mut() {
+                *b = rng.r#gen();
+            }
+            let d_bits = fixed_d_bits.unwrap_or_else(|| {
+                half::f16::from_f32(rng.gen_range(0.002f32..0.01)).to_bits()
+            });
+            for s in 0..4 {
+                let nib = ((d_bits >> (4 * s)) & 0xf) as u8;
+                blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
+            }
+        }
+        let mut f32_w = vec![0.0f32; rows * cols];
+        dequantize(GgmlType::Iq1M, &raw, &mut f32_w).unwrap();
+        let qw = QWeight::from_bytes(&ctx, &raw, GgmlType::Iq1M, cols, rows).unwrap();
+        (f32_w, qw)
+    };
+
+    // 1. Embedding gather (`inkling2_embed_iq1_m`) on normal and subnormal `d = 2^-24`.
+    for (fixed_d, atol, rtol) in
+        [(None, 1e-6f32, 1e-6f32), (Some(0x0001u16), 1e-11, 1e-6)]
+    {
+        let (vocab, h) = (8usize, 256usize);
+        let (w_f32, qw) = make_iq1_m(&mut rng, h, vocab, fixed_d);
+        let ids = [0u32, 3, 7, 2];
+        let tids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&ids),
+            &[ids.len()],
+            DType::U32,
+        )
+        .unwrap();
+        let out = Tensor::zeros(&ctx, &[ids.len(), h], DType::F32).unwrap();
+        run(&ctx, |p| embed(&ctx, p, &tids, &qw, &out, ids.len()).unwrap());
+        let want: Vec<f32> = ids
+            .iter()
+            .flat_map(|&id| {
+                w_f32[id as usize * h..(id as usize + 1) * h].iter().copied()
+            })
+            .collect();
+        if fixed_d.is_some() {
+            let max_abs = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert!(max_abs > 1e-7, "subnormal embed expected non-zero values");
+        }
+        assert_close(&out.to_f32().unwrap(), &want, atol, rtol);
+    }
+
+    // 2. Routed projection (`inkling2_moe_iq1_m`) for both `k_exp_for_x > 0` and `0`.
+    for (fixed_d, atol, rtol) in
+        [(None, 1e-4f32, 1e-4f32), (Some(0x0001u16), 1e-10, 1e-4)]
+    {
+        let (rows, n_exp, k_exp, k_in, n_out) =
+            (3usize, 6usize, 4usize, 256usize, 37usize);
+        let rows_k = rows * k_exp;
+        let (w_f32, qw) = make_iq1_m(&mut rng, k_in, n_exp * n_out, fixed_d);
+        let ids: Vec<u32> = (0..rows_k).map(|i| (i % n_exp) as u32).collect();
+        let tids =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[rows_k], DType::U32)
+                .unwrap();
+
+        for x_is_rk in [false, true] {
+            let x_rows = if x_is_rk { rows_k } else { rows };
+            let x = f32s(&mut rng, x_rows * k_in, -1.0, 1.0);
+            let tx = Tensor::from_f32(&ctx, &x, &[x_rows, k_in]).unwrap();
+            let ty = Tensor::zeros(&ctx, &[rows_k, n_out], DType::F32).unwrap();
+            let k_for_x = if x_is_rk { 0 } else { k_exp };
+            run(&ctx, |p| {
+                moe_proj(&ctx, p, &tx, &qw, &tids, &ty, rows_k, n_out, k_for_x)
+                    .unwrap();
+            });
+            let mut want = vec![0.0f32; rows_k * n_out];
+            for rk in 0..rows_k {
+                let x_idx = if x_is_rk { rk } else { rk / k_exp };
+                let xr = &x[x_idx * k_in..(x_idx + 1) * k_in];
+                let e = ids[rk] as usize;
+                for o in 0..n_out {
+                    want[rk * n_out + o] = w_f32[((e * n_out + o) * k_in)..][..k_in]
+                        .iter()
+                        .zip(xr)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                }
+            }
+            if fixed_d.is_some() {
+                let max_abs = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                assert!(max_abs > 1e-7, "subnormal moe_proj expected non-zero values");
+            }
+            assert_close(&ty.to_f32().unwrap(), &want, atol, rtol);
+        }
+    }
+
+    // 3. Down projection (`inkling2_moe_down_sum_iq1_m` for K_exp = 8 and 4, and
+    //    `inkling2_moe_down_m4_iq1_m` for cnt = 1..6 and partial H = 69) plus
+    //    subnormal `d = 2^-24` coverage across gate_up_situ, gu_m4, down_sum, down_m4.
+    let (dn_h, dn_k, dn_exp) = (69usize, 256usize, 10usize);
+    let dn_sc = f32s(&mut rng, dn_exp, 0.5, 1.5);
+    let tdn_sc = Tensor::from_f32(&ctx, &dn_sc, &[dn_exp]).unwrap();
+    for (fixed_d, atol, rtol) in
+        [(None, 1e-3f32, 1e-3f32), (Some(0x0001u16), 1e-10, 1e-3)]
+    {
+        let (dn_f32, q_dn) = make_iq1_m(&mut rng, dn_k, dn_exp * dn_h, fixed_d);
+        for dk in [8usize, 4usize] {
+            let dr = 6usize;
+            let drk = dr * dk;
+            let mut dids = Vec::with_capacity(drk);
+            let mut dw = Vec::with_capacity(drk);
+            for r in 0..dr {
+                for k in 0..dk {
+                    let e = if k == 0 {
+                        0
+                    } else if k == 1 && r < 4 {
+                        1
+                    } else {
+                        ((r + k) % dn_exp) as u32
+                    };
+                    dids.push(e);
+                    dw.push(rng.gen_range(0.1f32..1.0));
+                }
+            }
+            let tdids = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&dids),
+                &[drk],
+                DType::U32,
+            )
+            .unwrap();
+            let tdw = Tensor::from_f32(&ctx, &dw, &[drk]).unwrap();
+            let d_sorted = Tensor::zeros(&ctx, &[drk], DType::U32).unwrap();
+            let d_tiles = Tensor::zeros(&ctx, &[drk * 4], DType::U32).unwrap();
+            let d_ntiles = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+            let x = f32s(&mut rng, drk * dn_k, -1.0, 1.0);
+            let tx = Tensor::from_f32(&ctx, &x, &[drk, dn_k]).unwrap();
+            let f_out = Tensor::zeros(&ctx, &[dr, dn_h], DType::F32).unwrap();
+            let m4_down = Tensor::zeros(&ctx, &[drk, dn_h], DType::F32).unwrap();
+            let m4_out = Tensor::zeros(&ctx, &[dr, dn_h], DType::F32).unwrap();
+            run(&ctx, |p| {
+                moe_down_sum(
+                    &ctx,
+                    p,
+                    &tx,
+                    &q_dn,
+                    &tdids,
+                    &tdw,
+                    Some(&tdn_sc),
+                    &f_out,
+                    dr,
+                    dk,
+                    dn_h,
+                )
+                .unwrap();
+                moe_bucket(
+                    &ctx, p, &tdids, &d_sorted, &d_tiles, &d_ntiles, drk, dn_exp,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+                moe_down_m4(
+                    &ctx, p, &tx, &q_dn, &d_sorted, &d_tiles, &d_ntiles, &m4_down, drk,
+                    dn_h,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+                moe_sum(
+                    &ctx,
+                    p,
+                    &m4_down,
+                    &tdids,
+                    &tdw,
+                    Some(&tdn_sc),
+                    &m4_out,
+                    dr,
+                    dk,
+                    dn_h,
+                )
+                .unwrap();
+            });
+            let mut want = vec![0.0f32; dr * dn_h];
+            for r in 0..dr {
+                for k in 0..dk {
+                    let rk = r * dk + k;
+                    let e = dids[rk] as usize;
+                    let w_eff = dw[rk] * dn_sc[e];
+                    let xr = &x[rk * dn_k..(rk + 1) * dn_k];
+                    for o in 0..dn_h {
+                        let v: f32 = dn_f32[((e * dn_h + o) * dn_k)..][..dn_k]
+                            .iter()
+                            .zip(xr)
+                            .map(|(&a, &b)| a * b)
+                            .sum();
+                        want[r * dn_h + o] += w_eff * v;
+                    }
+                }
+            }
+            if fixed_d.is_some() {
+                let max_abs = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                assert!(max_abs > 1e-7, "subnormal down expected non-zero values");
+            }
+            assert_close(&f_out.to_f32().unwrap(), &want, atol, rtol);
+            assert_close(&m4_out.to_f32().unwrap(), &want, atol, rtol);
+        }
+    }
+
+    // 4. Tiny subnormal `d = 2^-24` through `moe_gate_up_situ` and `moe_gu_m4`
+    //    hitting cnt = 1, 2, 3, 4, and 5.
+    let (rows, n_exp, k_exp, h, ff) = (6usize, 8usize, 4usize, 256usize, 37usize);
+    let rows_k = rows * k_exp;
+    let mut ids = Vec::with_capacity(rows_k);
+    for r in 0..rows {
+        let e = match r {
+            0 => [0u32, 1, 2, 3],
+            1 => [0, 1, 2, 4],
+            2 => [0, 1, 2, 5],
+            3 => [0, 1, 3, 6],
+            4 => [0, 4, 5, 6],
+            _ => [7, 4, 5, 6],
+        };
+        ids.extend_from_slice(&e);
+    }
+    let (gu_f32, q_gu) = make_iq1_m(&mut rng, h, n_exp * 2 * ff, Some(0x0001u16));
+    let x = f32s(&mut rng, rows * h, -1000.0, 1000.0);
+    let tx = Tensor::from_f32(&ctx, &x, &[rows, h]).unwrap();
+    let tids =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[rows_k], DType::U32)
+            .unwrap();
+    let sorted_rk = Tensor::zeros(&ctx, &[rows_k], DType::U32).unwrap();
+    let tiles = Tensor::zeros(&ctx, &[rows_k * 4], DType::U32).unwrap();
+    let n_tiles = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+    let f_situ = Tensor::zeros(&ctx, &[rows_k, ff], DType::F32).unwrap();
+    let g_situ = Tensor::zeros(&ctx, &[rows_k, ff], DType::F32).unwrap();
+    run(&ctx, |p| {
+        moe_gate_up_situ(
+            &ctx, p, &tx, &q_gu, &tids, None, &f_situ, rows_k, ff, k_exp, 4.0, 25.0,
+        )
+        .unwrap();
+        moe_bucket(&ctx, p, &tids, &sorted_rk, &tiles, &n_tiles, rows_k, n_exp)
+            .unwrap();
+        p.memory_barrier().unwrap();
+        moe_gu_m4(
+            &ctx, p, &tx, &q_gu, &sorted_rk, &tiles, &n_tiles, None, &g_situ, rows_k,
+            ff, k_exp, 4.0, 25.0,
+        )
+        .unwrap();
+    });
+    let mut want = vec![0.0f32; rows_k * ff];
+    for rk in 0..rows_k {
+        let xr = &x[(rk / k_exp) * h..(rk / k_exp + 1) * h];
+        let e = ids[rk] as usize;
+        for j in 0..ff {
+            let g: f32 = gu_f32[((e * 2 * ff + j) * h)..][..h]
+                .iter()
+                .zip(xr)
+                .map(|(&a, &b)| a * b)
+                .sum();
+            let u: f32 = gu_f32[((e * 2 * ff + ff + j) * h)..][..h]
+                .iter()
+                .zip(xr)
+                .map(|(&a, &b)| a * b)
+                .sum();
+            want[rk * ff + j] = cref::situ(g, u, 4.0, 25.0);
+        }
+    }
+    let max_abs = want.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    assert!(max_abs > 1e-6, "subnormal gate_up_situ expected non-zero values");
+    assert_close(&f_situ.to_f32().unwrap(), &want, 1e-8, 1e-3);
+    assert_close(&g_situ.to_f32().unwrap(), &want, 1e-8, 1e-3);
+
+    // 5. Matrix-unit grouped MoE (`inkling2_gemm_moe_{gu_situ,down}_iq1_m[_r128]`)
+    //    when the device supports 16x16 cooperative matrices.
+    if ctx.matrix_units() {
+        let (rows, ne, k_exp, h, ff) = (16usize, 4usize, 2usize, 256usize, 256usize);
+        let pairs = rows * k_exp;
+        let (gu_f32, w_gu) = make_iq1_m(&mut rng, h, ne * 2 * ff, None);
+        let (dn_f32, w_dn) = make_iq1_m(&mut rng, ff, ne * h, None);
+        let x = f32s(&mut rng, rows * h, -0.5, 0.5);
+        let exp_ids: Vec<u32> = (0..pairs).map(|i| (i % ne) as u32).collect();
+        let exp_w = f32s(&mut rng, pairs, 0.2, 0.8);
+        let tx = Tensor::from_f32(&ctx, &x, &[rows, h]).unwrap();
+        let txb = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+        let tids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&exp_ids),
+            &[pairs],
+            DType::U32,
+        )
+        .unwrap();
+        let tw = Tensor::from_f32(&ctx, &exp_w, &[pairs]).unwrap();
+        let t_pairs = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
+        let max_tiles = pairs.div_ceil(64) + ne + 1;
+        let t_tiles = Tensor::zeros(&ctx, &[3 * max_tiles], DType::U32).unwrap();
+        let t_ntiles = Tensor::zeros(&ctx, &[12], DType::U32).unwrap();
+        let t_mid = Tensor::zeros(&ctx, &[pairs, ff], DType::BF16).unwrap();
+        let t_down = Tensor::zeros(&ctx, &[pairs, h], DType::F32).unwrap();
+        let t_out = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+
+        let bf = |v: f32| half::bf16::from_f32(v).to_f32();
+        let xbf: Vec<f32> = x.iter().map(|&v| bf(v)).collect();
+        let gubf: Vec<f32> = gu_f32.iter().map(|&v| bf(v)).collect();
+        let dnbf: Vec<f32> = dn_f32.iter().map(|&v| bf(v)).collect();
+        let mut want = vec![0.0f32; rows * h];
+        for r in 0..rows {
+            let xr = &xbf[r * h..(r + 1) * h];
+            for s in 0..k_exp {
+                let rk = r * k_exp + s;
+                let e = exp_ids[rk] as usize;
+                let mut mid = vec![0.0f32; ff];
+                for j in 0..ff {
+                    let g: f32 = gubf[((e * 2 * ff + j) * h)..][..h]
+                        .iter()
+                        .zip(xr)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    let u: f32 = gubf[((e * 2 * ff + ff + j) * h)..][..h]
+                        .iter()
+                        .zip(xr)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    mid[j] = bf(cref::situ(g, u, 4.0, 25.0));
+                }
+                for o in 0..h {
+                    let v: f32 = dnbf[((e * h + o) * ff)..][..ff]
+                        .iter()
+                        .zip(&mid)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    want[r * h + o] += exp_w[rk] * v;
+                }
+            }
+        }
+        for r128 in [false, true] {
+            run(&ctx, |p| {
+                moe_grouped_mu(
+                    &ctx,
+                    p,
+                    &tx,
+                    &txb,
+                    &w_gu,
+                    None,
+                    &w_dn,
+                    None,
+                    &tids,
+                    &tw,
+                    &t_pairs,
+                    &t_tiles,
+                    &t_ntiles,
+                    &t_mid,
+                    &t_down,
+                    &t_out,
+                    rows,
+                    h,
+                    ff,
+                    ne,
+                    k_exp,
+                    4.0,
+                    25.0,
+                    Some(r128),
+                )
+                .unwrap();
+            });
+            assert_close(&t_out.to_f32().unwrap(), &want, 1e-2, 1e-2);
+        }
+    }
+
+    // 6. FP32 overflow replay in `sgemm_moe_iq1_m_m8` when activations exceed
+    //    FP16 max (`> 65504.0`).
+    if !ctx.matrix_units() && ctx.matrix8_f16() {
+        let (rows, n, k) = (8usize, 64usize, 256usize);
+        let (w_f32, qw) = make_iq1_m(&mut rng, k, n, None);
+        let mut x = f32s(&mut rng, rows * k, -1.0, 1.0);
+        for r in 0..rows {
+            x[r * k] = 100_000.0;
+            x[r * k + 1] = -100_000.0;
+        }
+        let tx = Tensor::from_f32(&ctx, &x, &[rows, k]).unwrap();
+        let pairs: Vec<u32> = (0..rows as u32).collect();
+        let tiles = [0u32, 0u32, rows as u32];
+        let ntiles = [1u32];
+        let t_pairs =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&pairs), &[rows], DType::U32)
+                .unwrap();
+        let t_tiles =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&tiles), &[3], DType::U32)
+                .unwrap();
+        let t_ntiles =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ntiles), &[1], DType::U32)
+                .unwrap();
+        let ty = Tensor::zeros(&ctx, &[rows, n], DType::F32).unwrap();
+        let pipe = ctx
+            .pipeline(sgemm_moe_m8_name(GgmlType::Iq1M).unwrap(), "", MslVersion::V3_1)
+            .unwrap();
+        run(&ctx, |p| {
+            p.dispatch_at(
+                &pipe,
+                &[
+                    tx.binding(),
+                    qw.t.binding(),
+                    ty.binding(),
+                    t_pairs.binding(),
+                    t_tiles.binding(),
+                    t_ntiles.binding(),
+                ],
+                &[
+                    &u32_bytes(n),
+                    &u32_bytes(k),
+                    &u32_bytes(qw.row_bytes),
+                    &u32_bytes(0),
+                ],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(128), 1, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        let mut want = vec![0.0f32; rows * n];
+        for r in 0..rows {
+            let xr = &x[r * k..(r + 1) * k];
+            for o in 0..n {
+                want[r * n + o] = w_f32[o * k..(o + 1) * k]
+                    .iter()
+                    .zip(xr)
+                    .map(|(&a, &b)| a * b)
+                    .sum();
+            }
+        }
+        assert_close(&ty.to_f32().unwrap(), &want, 1e-1, 1e-4);
+    }
 }
