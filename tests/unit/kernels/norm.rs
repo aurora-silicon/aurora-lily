@@ -81,6 +81,54 @@ fn add_rmsnorm_matches_unfused_pair() {
 }
 
 #[test]
+fn add_rmsnorm_bf16_any_h_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(19);
+    let eps = 1e-6;
+    for h in [128, 256, 300, 2048, 2560, 4096] {
+        for m in [1, 5] {
+            for w_bias in [0.0f32, 1.0] {
+                let x: Vec<f32> =
+                    (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+                let b: Vec<f32> =
+                    (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+                let w: Vec<f32> = (0..h).map(|_| rng.gen_range(-0.5f32..0.5)).collect();
+
+                let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, h]).expect("x");
+                let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).expect("b");
+                let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
+                let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+
+                let pass = ctx.begin().expect("pass");
+                add_rmsnorm_bf16(&ctx, &pass, &tx, &tb, &tw, &out, eps, w_bias)
+                    .expect("add_rmsnorm_bf16");
+                pass.commit_wait().expect("commit");
+
+                let rx = cpu_ref::round_bf16(&x);
+                let rb = cpu_ref::round_bf16(&b);
+                let rw = cpu_ref::round_bf16(&w);
+                let expected_x = cpu_ref::round_bf16(
+                    &rx.iter().zip(&rb).map(|(a, b)| a + b).collect::<Vec<_>>(),
+                );
+                assert_eq!(
+                    tx.to_f32().expect("tx"),
+                    expected_x,
+                    "residual update mismatch for h={h} m={m} w_bias={w_bias}"
+                );
+                let gain: Vec<f32> = rw.iter().map(|&v| w_bias + v).collect();
+                let expected_out = cpu_ref::rmsnorm(&expected_x, &gain, h, eps);
+                cpu_ref::assert_close(
+                    &out.to_f32().expect("out"),
+                    &expected_out,
+                    2e-2,
+                    2e-2,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn layernorm_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(5);
