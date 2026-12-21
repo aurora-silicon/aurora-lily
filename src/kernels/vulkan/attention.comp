@@ -1229,6 +1229,11 @@ void main() {
             stats.v[(hq * splits + split) * 2] = NEG_INFINITY;
             stats.v[(hq * splits + split) * 2 + 1] = 0.0;
         }
+        // Zero partials on empty splits so sdpa_decode_combine* stays free of
+        // an extra stats.y load and branch on the single-token decode hot path
+        // (`exp(-inf - m) * 0.0 = 0.0` without NaN from stale scratch).
+        F32 partials = F32(arg(5) + 4 * ((uint64_t(hq) * splits + split) * D));
+        for (uint d = tid; d < D; d += TG) partials.v[d] = 0.0;
         return;
     }
 #endif
@@ -1355,6 +1360,8 @@ void main() {
             stats.v[(hq * splits + split) * 2u] = NEG_INFINITY;
             stats.v[(hq * splits + split) * 2u + 1u] = 0.0;
         }
+        F32 partials = F32(arg(5) + 4u * ((uint64_t(hq) * splits + split) * D));
+        for (uint d = tid; d < D; d += TG) partials.v[d] = 0.0;
         return;
     }
 #endif
@@ -1739,11 +1746,9 @@ void main() {
         for (uint s = 0; s < splits; ++s) m = max(m, stats.v[(hq * splits + s) * 2]);
         float l = 0.0;
         for (uint s = 0; s < splits; ++s) {
-            // Empty splits (a shorter row's trailing split) write
-            // `(-inf, 0)` and leave `partials` unwritten: skip them so a
-            // stale NaN/Inf in reused scratch cannot poison the head
-            // through `0.0 * partials`, and so `exp(-inf - m)` is never
-            // evaluated when every split is empty.
+            // Empty splits write `(-inf, 0)` (and zero `partials`): skip them
+            // here (where stats.y is already loaded) so `exp(-inf - m)` is
+            // never evaluated if every split is empty.
             if (stats.v[(hq * splits + s) * 2 + 1] > 0.0) {
                 float w = stats.v[(hq * splits + s) * 2 + 1] * exp(stats.v[(hq * splits + s) * 2] - m);
                 l += w;
@@ -1760,9 +1765,7 @@ void main() {
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
         for (uint s = 0; s < splits; ++s) {
-            if (stats.v[(hq * splits + s) * 2 + 1] > 0.0) {
-                acc += exp(stats.v[(hq * splits + s) * 2] - m) * partials.v[s * D + d];
-            }
+            acc += exp(stats.v[(hq * splits + s) * 2] - m) * partials.v[s * D + d];
         }
 #if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
         // Round through bf16 before gating so output matches the unfused

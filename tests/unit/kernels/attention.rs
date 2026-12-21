@@ -76,7 +76,9 @@ fn verify_chunk_plan_splits_only_at_single_kernel_boundary() {
     assert_eq!(verify_chunk_plan(316, 6), vec![(0, 6, 322)]);
     assert_eq!(verify_chunk_plan(510, 6), vec![(0, 6, 516)]);
     assert_eq!(verify_chunk_plan(8191, 1), vec![(0, 1, 8192)]);
-    for pos in [0usize, 63, 64, 127, 128, 191, 192, 255, 256, 257, 319, 320, 1000, 2048, 8191] {
+    for pos in
+        [0usize, 63, 64, 127, 128, 191, 192, 255, 256, 257, 319, 320, 1000, 2048, 8191]
+    {
         for m in 1..=16usize {
             if pos + m >= GQA_FOLD_MIN_CONTEXT {
                 continue;
@@ -1151,7 +1153,8 @@ fn nvfp4_cache_of(
     (kvh, max_seq, d): (usize, usize, usize),
     len: usize,
 ) -> KvCache {
-    let cache = KvCache::zeros(ctx, KvFormat::Nvfp4, kvh, max_seq, d).expect("nvfp4 cache");
+    let cache =
+        KvCache::zeros(ctx, KvFormat::Nvfp4, kvh, max_seq, d).expect("nvfp4 cache");
     let mut rows = vec![0.0f32; len * kvh * d];
     for h in 0..kvh {
         for t in 0..len {
@@ -2971,19 +2974,29 @@ fn sdpa_verify_q8_nan_poisoned_scratch_matches_clean() {
     let gate = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
     let numel = sdpa_rows_split_q8_scratch_numel(m, nq, d, cap);
     let clean = Tensor::zeros(&ctx, &[numel], DType::F32).unwrap();
-    let poisoned =
-        Tensor::from_f32(&ctx, &vec![f32::NAN; numel], &[numel]).unwrap();
+    let poisoned = Tensor::from_f32(&ctx, &vec![f32::NAN; numel], &[numel]).unwrap();
     let out_clean = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
     let out_poisoned = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
     let scale = (d as f32).sqrt().recip();
     for pos in [63, 256, 316, 319, 320, 510, 512] {
         let pass = ctx.begin().unwrap();
-        sdpa_verify_q8_gated(&ctx, &pass, &q, &k, &v, &gate, &out_clean, pos, scale, &clean)
-            .unwrap();
+        sdpa_verify_q8_gated(
+            &ctx, &pass, &q, &k, &v, &gate, &out_clean, pos, scale, &clean,
+        )
+        .unwrap();
         pass.commit_wait().unwrap();
         let pass = ctx.begin().unwrap();
         sdpa_verify_q8_gated(
-            &ctx, &pass, &q, &k, &v, &gate, &out_poisoned, pos, scale, &poisoned,
+            &ctx,
+            &pass,
+            &q,
+            &k,
+            &v,
+            &gate,
+            &out_poisoned,
+            pos,
+            scale,
+            &poisoned,
         )
         .unwrap();
         pass.commit_wait().unwrap();
@@ -3018,19 +3031,29 @@ fn sdpa_verify_nvfp4_nan_poisoned_scratch_matches_clean() {
     let gate = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
     let numel = sdpa_rows_split_q8_scratch_numel(m, nq, d, cap);
     let clean = Tensor::zeros(&ctx, &[numel], DType::F32).unwrap();
-    let poisoned =
-        Tensor::from_f32(&ctx, &vec![f32::NAN; numel], &[numel]).unwrap();
+    let poisoned = Tensor::from_f32(&ctx, &vec![f32::NAN; numel], &[numel]).unwrap();
     let out_clean = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
     let out_poisoned = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
     let scale = (d as f32).sqrt().recip();
     for pos in [63, 256, 316, 319, 320, 510, 512] {
         let pass = ctx.begin().unwrap();
-        sdpa_verify_q8_gated(&ctx, &pass, &q, &k, &v, &gate, &out_clean, pos, scale, &clean)
-            .unwrap();
+        sdpa_verify_q8_gated(
+            &ctx, &pass, &q, &k, &v, &gate, &out_clean, pos, scale, &clean,
+        )
+        .unwrap();
         pass.commit_wait().unwrap();
         let pass = ctx.begin().unwrap();
         sdpa_verify_q8_gated(
-            &ctx, &pass, &q, &k, &v, &gate, &out_poisoned, pos, scale, &poisoned,
+            &ctx,
+            &pass,
+            &q,
+            &k,
+            &v,
+            &gate,
+            &out_poisoned,
+            pos,
+            scale,
+            &poisoned,
         )
         .unwrap();
         pass.commit_wait().unwrap();
