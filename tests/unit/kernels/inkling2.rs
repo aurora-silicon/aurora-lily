@@ -966,6 +966,87 @@ fn iq2_s_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
     check_expert_prefix_types(GgmlType::Iq2S, GgmlType::Q2_0, 2304, 1152);
 }
 
+/// Inkling 2 Mini expert shapes with IQ2_XXS gate/up and Q2_0 down.
+#[test]
+fn iq2_xxs_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq2Xxs, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// Inkling 2 Mini expert shapes with IQ1_S gate/up and Q2_0 down.
+#[test]
+fn iq1_s_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq1S, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// Inkling 2 Mini expert shapes with IQ1_M gate/up and Q2_0 down.
+#[test]
+fn iq1_m_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq1M, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// A verify row must round as decode does. A token's gate/up in an expert
+/// tile of 1, 4, 5 or 8 tokens (`moe_gu_m4`) has the same bits as that token
+/// alone through the decode kernel (`moe_gate_up_situ`) for the IQ2 and IQ1
+/// formats, whose tile kernels run decode's one-token order.
+#[test]
+fn iq_gate_up_tiles_match_decode_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x2140);
+    let (h, ff) = (2304usize, 1152usize);
+    let uints = |data: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(data), &[data.len()], DType::U32)
+            .unwrap()
+    };
+    let mut report = String::new();
+    for ty in [
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+    ] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, 2 * ff * h);
+        let gu = QWeight::from_bytes(&ctx, &raw, ty, h, 2 * ff).unwrap();
+        let x = f32s(&mut rng, 8 * h, -0.125, 0.125);
+        let tx = Tensor::from_f32(&ctx, &x, &[8, h]).unwrap();
+        let ids = uints(&[0; 8]);
+        let decode = Tensor::zeros(&ctx, &[8, ff], DType::F32).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up_situ(
+                &ctx, p, &tx, &gu, &ids, None, &decode, 8, ff, 1, 4.0, 25.0,
+            )
+            .unwrap()
+        });
+        let decode = decode.to_f32().unwrap();
+        let sorted = uints(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let num = uints(&[1]);
+        for count in [1usize, 4, 5, 8] {
+            let tile = uints(&[0, 0, count as u32, 0]);
+            let out = Tensor::zeros(&ctx, &[count, ff], DType::F32).unwrap();
+            run(&ctx, |p| {
+                moe_gu_m4(
+                    &ctx, p, &tx, &gu, &sorted, &tile, &num, None, &out, 1, ff, 1, 4.0,
+                    25.0,
+                )
+                .unwrap()
+            });
+            let got = out.to_f32().unwrap();
+            let differ = got
+                .iter()
+                .zip(&decode)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if differ > 0 {
+                report += &format!(
+                    "{ty:?} tile of {count}: {differ} of {} differ\n",
+                    got.len()
+                );
+            }
+        }
+    }
+    assert!(report.is_empty(), "moe_gu_m4 rows differ from decode:\n{report}");
+}
+
 fn check_expert_prefix(ty: GgmlType, h: usize, ff: usize) {
     check_expert_prefix_types(ty, ty, h, ff);
 }
@@ -5378,7 +5459,8 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
             .unwrap();
     let out1 = Tensor::zeros(&ctx, &[1, h], DType::F32).unwrap();
 
-    for ty in [GgmlType::Iq2Xs, GgmlType::Iq2S] {
+    let gu_types = [GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq2Xxs, GgmlType::Iq1S];
+    for ty in gu_types {
         let gu = tiled(&mut rng, ty, h, n_exp * 2 * ff);
         let call_bytes = (k_exp * 2 * ff * gu.row_bytes) as f64;
         let t = best_of(
@@ -5418,8 +5500,10 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
         call_bytes / t / 1e9
     );
 
-    // Grouped verification: random experts a token, bucketed once up front.
-    for rows in [4usize, 8] {
+    // Grouped verification: random experts a token out of `pool`, bucketed
+    // once up front. A pool of all 64 experts gives mostly one-token tiles;
+    // a pool of 10 gives tiles of about 3 (4 rows) and 6 (8 rows) tokens.
+    for (rows, pool) in [(4usize, n_exp), (8, n_exp), (4, 10), (8, 10)] {
         let rows_k = rows * k_exp;
         let sets: Vec<(Tensor, Tensor, Tensor, usize)> = (0..4)
             .map(|_| {
@@ -5427,7 +5511,7 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
                 for _ in 0..rows {
                     let mut pick: Vec<u32> = Vec::new();
                     while pick.len() < k_exp {
-                        let e = rng.gen_range(0..n_exp as u32);
+                        let e = rng.gen_range(0..pool as u32);
                         if !pick.contains(&e) {
                             pick.push(e);
                         }
@@ -5460,7 +5544,7 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
         )
         .unwrap();
         let downm = Tensor::zeros(&ctx, &[rows_k, h], DType::F32).unwrap();
-        for ty in [GgmlType::Iq2Xs, GgmlType::Iq2S] {
+        for ty in gu_types {
             let gu = tiled(&mut rng, ty, h, n_exp * 2 * ff);
             let bytes = (uniq * 2 * ff * gu.row_bytes) as f64 / sets.len() as f64;
             let t = best_of(
@@ -5476,7 +5560,7 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
                 sets.len(),
             );
             eprintln!(
-                "gu {ty:?} m4 rows={rows}: {:7.1} us {:6.1} GB/s",
+                "gu {ty:?} m4 rows={rows} pool={pool}: {:7.1} us {:6.1} GB/s",
                 t * 1e6,
                 bytes / t / 1e9
             );
@@ -5494,9 +5578,49 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
             sets.len(),
         );
         eprintln!(
-            "down Q2_0 m4 rows={rows}: {:7.1} us {:6.1} GB/s",
+            "down Q2_0 m4 rows={rows} pool={pool}: {:7.1} us {:6.1} GB/s",
             t * 1e6,
             bytes / t / 1e9
         );
+    }
+}
+#[test]
+fn dflash2_tree_selector_rejects_non_bf16_codebooks() {
+    let ctx = ctx();
+    let (vocab, rank) = (16usize, 256usize);
+    let u32s = |n: usize| Tensor::zeros(&ctx, &[n], DType::U32).unwrap();
+    let ids = u32s(16);
+    let vals = Tensor::zeros(&ctx, &[16], DType::F32).unwrap();
+    let h_proj = Tensor::zeros(&ctx, &[rank], DType::F32).unwrap();
+    let bf16 = Tensor::zeros(&ctx, &[vocab * rank], DType::BF16).unwrap();
+    // As many bytes as the BF16 codebook, so a missing check reads in bounds.
+    let bytes = Tensor::zeros(&ctx, &[2 * vocab * rank], DType::I8).unwrap();
+    for (pred, succ) in [(&bytes, &bf16), (&bf16, &bytes)] {
+        let pass = ctx.begin().unwrap();
+        let got = crate::kernels::dflash2::tree_selector_bf16(
+            &ctx,
+            &pass,
+            &ids,
+            &vals,
+            Some((&h_proj, pred, succ)),
+            &ids,
+            &ids,
+            &ids,
+            &ids,
+            &ids,
+            &ids,
+            1,
+            4,
+            vocab,
+            rank,
+            16,
+            1.0,
+            0.0,
+            false,
+            -20.0,
+        );
+        pass.commit_wait().unwrap();
+        let err = got.expect_err("non-BF16 codebook accepted");
+        assert!(err.to_string().contains("requires BF16 codebooks"), "{err}");
     }
 }

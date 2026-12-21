@@ -1,8 +1,9 @@
 #version 460
 // Decode GEMVs for 32-wide subgroups. The G13..G16 variants below
-// handle up to four rows. The wide Q4_K and Q8_0 variants at the end
-// handle up to eight rows on Linux GPUs with matrix units. Each family
-// uses one summation order across decode and verification.
+// handle up to four rows, Q8_0, Q6_K and IQ4_XS up to eight. The wide Q4_K
+// and Q8_0 variants at the end handle up to eight rows on Linux GPUs with
+// matrix units. Each family uses one summation order across decode and
+// verification.
 //
 // On G13..G16 all five types use eight lanes per output row and a
 // 3-step subgroupShuffleXor before any
@@ -557,6 +558,162 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// Q8_0 GEMV of m = 5..8 rows (a verify round) in one weight read, where four
+// rows a call used to read the weights twice: 8 lanes a row as above and
+// GEMV8W_R weight rows a thread (4 * GEMV8W_R rows a subgroup, 128 threads/WG),
+// activation rows in chunks of GEMV8W_C. Each row's FMAs run in the order of
+// g16_gemv_q8_0_m1..4 (pre-scaled int8 weights, one FMA chain a lane, the same
+// subgroup reduction), so every row is bit-identical across m = 1..8 and
+// across rows a thread. Two rows a thread (g16_gemv_q8_0_m5..8) for narrow
+// weights, four (g16_gemv_q8_0_r4_m5..8) once they have 2048 rows: on M4
+// (G16G, K = 2304, 2026-12-21) four rows a thread at N = 2048 took 81, 84,
+// 98, 107 us at m = 5..8 (two four-row reads: 120, 120, 127, 131 us); at
+// N = 1024 they leave too few workgroups (73 us at m = 7 against 59 us for
+// two rows a thread).
+// Requires K >= 1024, K % 32 == 0.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_g16_gemv_q8_0_m5)
+#define GEMV8W_M 5u
+#define GEMV8W_R 2u
+#define GEMV8W_C 4u
+#elif defined(KERNEL_g16_gemv_q8_0_m6)
+#define GEMV8W_M 6u
+#define GEMV8W_R 2u
+#define GEMV8W_C 4u
+#elif defined(KERNEL_g16_gemv_q8_0_m7)
+#define GEMV8W_M 7u
+#define GEMV8W_R 2u
+#define GEMV8W_C 4u
+#elif defined(KERNEL_g16_gemv_q8_0_m8)
+#define GEMV8W_M 8u
+#define GEMV8W_R 2u
+#define GEMV8W_C 4u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m5)
+#define GEMV8W_M 5u
+#define GEMV8W_R 4u
+#define GEMV8W_C 8u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m6)
+#define GEMV8W_M 6u
+#define GEMV8W_R 4u
+#define GEMV8W_C 8u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m7)
+#define GEMV8W_M 7u
+#define GEMV8W_R 4u
+#define GEMV8W_C 8u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m8)
+#define GEMV8W_M 8u
+#define GEMV8W_R 4u
+#define GEMV8W_C 8u
+#endif
+#ifdef GEMV8W_M
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G16Q8WPairs { u16vec4 v[]; };
+
+// Four int8 codes (the bytes of `pw`) times the block scale d, in
+// activation order (bytes 0, 1, 2, 3).
+vec4 g16_q8_dw(uint pw, float d) {
+    pw ^= 0x80808080u;
+    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    return vec4(d) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint rows_per_tg = 16u * GEMV8W_R;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint n0 = (tg * 4u + gl_SubgroupID) * (4u * GEMV8W_R);
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint n_base = n0 + grp * GEMV8W_R;
+    uint64_t w_rows[GEMV8W_R];
+    [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+        w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
+    }
+    const uint64_t x_base = X + 4u * uint64_t(min(n_base, N - 1u) / x_group) * uint64_t(K);
+    const uint x_stride_v4 = x_row_stride >> 2u;
+    const uint tasks = K >> 5u;
+    float acc[GEMV8W_R][GEMV8W_M];
+    [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+        [[unroll]] for (uint i = 0u; i < GEMV8W_M; i++) acc[r][i] = 0.0;
+    }
+    for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
+        const uint t = t0 + l;
+        if (t < tasks) {
+            float d[GEMV8W_R];
+            [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+                d[r] = glm53_h2f(uint(U16(w_rows[r] + uint64_t(t) * 34u).v[0]));
+            }
+            const uint64_t xt = x_base + uint64_t(t) * 128u;
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                u16vec4 p[GEMV8W_R];
+                [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+                    p[r] = G16Q8WPairs(w_rows[r] + uint64_t(t) * 34u + 2u).v[g];
+                }
+                // Values 8g..8g+3 of the block (h = 0), then 8g+4..8g+7.
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    [[unroll]] for (uint i0 = 0u; i0 < GEMV8W_M; i0 += GEMV8W_C) {
+                        vec4 xv[GEMV8W_C];
+                        [[unroll]] for (uint k = 0u; k < GEMV8W_C; k++) {
+                            if (i0 + k < GEMV8W_M) xv[k] = F32x4(xt).v[(i0 + k) * x_stride_v4 + 2u * g + h];
+                        }
+                        // After the activation loads, as in g16_gemv_q8_0_m1..4
+                        // (the same weights for every chunk).
+                        vec4 dw[GEMV8W_R];
+                        [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+                            dw[r] = g16_q8_dw(h == 0u ? pack32(p[r].xy) : pack32(p[r].zw), d[r]);
+                        }
+                        [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+                            [[unroll]] for (uint k = 0u; k < GEMV8W_C; k++) {
+                                if (i0 + k < GEMV8W_M) {
+                                    const uint i = i0 + k;
+                                    acc[r][i] = g16_pfma(dw[r].x, xv[k].x, acc[r][i]);
+                                    acc[r][i] = g16_pfma(dw[r].y, xv[k].y, acc[r][i]);
+                                    acc[r][i] = g16_pfma(dw[r].z, xv[k].z, acc[r][i]);
+                                    acc[r][i] = g16_pfma(dw[r].w, xv[k].w, acc[r][i]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const uint64_t Y = arg(5u + set);
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    float o[GEMV8W_R][GEMV8W_M];
+    [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+        [[unroll]] for (uint i = 0u; i < GEMV8W_M; i++) o[r][i] = g16_reduce8(acc[r][i]);
+    }
+    if (l == 0u) {
+        [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
+            if (n_base + r < N) {
+                [[unroll]] for (uint i = 0u; i < GEMV8W_M; i++)
+                    F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + r))).v[0] = o[r][i];
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Q6_K GEMV: 8 lanes/row (4 rows/subgroup, 256 threads/WG) across all m=1..4.
 // Uses 8-byte u16vec4 loads and exact normal FP16 biased 6-bit decoding
 // ((0x6400 | q) - 1056.0 = exact q - 32) into F32 FMAs.
@@ -703,6 +860,161 @@ void main() {
         if (n_base + 1u < N) {
             [[unroll]] for (uint i = 0u; i < GEMV6_M; i++)
                 F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + 1u))).v[0] = o1[i];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Q6_K GEMV of m = 5..8 rows in one weight read: 8 lanes a row and two
+// weight rows a thread as above (32 rows a workgroup), activation rows in
+// chunks of four. Each row sums in the order of g16_gemv_q6_k_m1..4, so
+// every row is bit-identical across m = 1..8. GEMV6W_DECODE_FIRST decodes a
+// step's weights before its activation loads, which took m = 5 from 112 to
+// 80 us on M4 (G16G, 2304 x 2048, 2026-12-21) and cost m = 6..8 4-10 us;
+// two four-row reads took 133, 130, 142, 168 us at m = 5..8, this kernel
+// 80, 99, 113, 121 us.
+// Requires K % 256 == 0.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_g16_gemv_q6_k_m5)
+#define GEMV6W_M 5u
+#define GEMV6W_DECODE_FIRST
+#elif defined(KERNEL_g16_gemv_q6_k_m6)
+#define GEMV6W_M 6u
+#elif defined(KERNEL_g16_gemv_q6_k_m7)
+#define GEMV6W_M 7u
+#elif defined(KERNEL_g16_gemv_q6_k_m8)
+#define GEMV6W_M 8u
+#endif
+#ifdef GEMV6W_M
+#define GEMV6W_R 2u
+#define GEMV6W_C 4u
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G16Q6WPairs { u16vec4 v[]; };
+
+// Four 6-bit codes (low nibbles from `lo`, high bit pairs from `hi`) minus
+// 32, times the sub-block scale sc, in activation order.
+vec4 g16_q6_dw(uint lo, uint hi, uint lshift, uint hshift, float sc) {
+    const uint q = ((lo >> lshift) & 0x0f0f0f0fu) | (((hi >> hshift) & 0x03030303u) << 4u);
+    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (q & 0x003f003fu))) - f16vec2(1056.0);
+    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((q >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+    return vec4(sc) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint rows_per_tg = 16u * GEMV6W_R;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint n0 = (tg * 4u + gl_SubgroupID) * (4u * GEMV6W_R);
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint n_half = l >> 2u, q_sub = l & 3u;
+    const uint n_base = n0 + grp * GEMV6W_R;
+    uint64_t w_rows[GEMV6W_R];
+    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+        w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
+    }
+    const uint64_t x_base = X + 4u * (uint64_t(min(n_base, N - 1u) / x_group) * uint64_t(K) + uint64_t(l) * 32u);
+    const uint x_stride_v4 = x_row_stride >> 2u;
+    const uint lshift = 4u * (q_sub >> 1u), hshift = 2u * q_sub;
+    const uint nb = K >> 8u;
+    float acc[GEMV6W_R][GEMV6W_M];
+    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+        [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++) acc[r][i] = 0.0;
+    }
+    for (uint b_idx = 0u; b_idx < nb; b_idx++) {
+        float s0[GEMV6W_R], s1[GEMV6W_R];
+        uint64_t ql[GEMV6W_R], qh[GEMV6W_R];
+        [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+            const uint64_t b = w_rows[r] + uint64_t(b_idx) * 210u;
+            const float d = glm53_h2f(uint(U16(b).v[104]));
+            const uint sw = uint(U16(b + 192u).v[4u * n_half + q_sub]);
+            s0[r] = g16_pmul(d, float(int(sw << 24) >> 24));
+            s1[r] = g16_pmul(d, float(int(sw << 16) >> 24));
+            ql[r] = b + 64u * n_half + 32u * (q_sub & 1u);
+            qh[r] = b + 128u + 32u * n_half;
+        }
+        const uint64_t xt = x_base + uint64_t(b_idx) * 1024u;
+        float blk[GEMV6W_R][GEMV6W_M];
+        [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+            [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++) blk[r][i] = 0.0;
+        }
+        [[unroll]] for (uint g = 0u; g < 4u; g++) {
+            u16vec4 lo[GEMV6W_R], hi[GEMV6W_R];
+            [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+                lo[r] = G16Q6WPairs(ql[r]).v[g];
+                hi[r] = G16Q6WPairs(qh[r]).v[g];
+            }
+            // Values 8g..8g+3 of the lane's 32 (h = 0), then 8g+4..8g+7.
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+#ifdef GEMV6W_DECODE_FIRST
+                vec4 dw[GEMV6W_R];
+                [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+                    dw[r] = g16_q6_dw(h == 0u ? pack32(lo[r].xy) : pack32(lo[r].zw),
+                                      h == 0u ? pack32(hi[r].xy) : pack32(hi[r].zw),
+                                      lshift, hshift, g < 2u ? s0[r] : s1[r]);
+                }
+#endif
+                [[unroll]] for (uint i0 = 0u; i0 < GEMV6W_M; i0 += GEMV6W_C) {
+                    vec4 xv[GEMV6W_C];
+                    [[unroll]] for (uint k = 0u; k < GEMV6W_C; k++) {
+                        if (i0 + k < GEMV6W_M) xv[k] = F32x4(xt).v[(i0 + k) * x_stride_v4 + 2u * g + h];
+                    }
+#ifndef GEMV6W_DECODE_FIRST
+                    vec4 dw[GEMV6W_R];
+                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+                        dw[r] = g16_q6_dw(h == 0u ? pack32(lo[r].xy) : pack32(lo[r].zw),
+                                          h == 0u ? pack32(hi[r].xy) : pack32(hi[r].zw),
+                                          lshift, hshift, g < 2u ? s0[r] : s1[r]);
+                    }
+#endif
+                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+                        [[unroll]] for (uint k = 0u; k < GEMV6W_C; k++) {
+                            if (i0 + k < GEMV6W_M) {
+                                const uint i = i0 + k;
+                                blk[r][i] = g16_pfma(dw[r].x, xv[k].x, blk[r][i]);
+                                blk[r][i] = g16_pfma(dw[r].y, xv[k].y, blk[r][i]);
+                                blk[r][i] = g16_pfma(dw[r].z, xv[k].z, blk[r][i]);
+                                blk[r][i] = g16_pfma(dw[r].w, xv[k].w, blk[r][i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+            [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++) acc[r][i] = g16_padd(acc[r][i], blk[r][i]);
+        }
+    }
+    const uint64_t Y = arg(5u + set);
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    float o[GEMV6W_R][GEMV6W_M];
+    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+        [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++) o[r][i] = g16_reduce8(acc[r][i]);
+    }
+    if (l == 0u) {
+        [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
+            if (n_base + r < N) {
+                [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++)
+                    F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + r))).v[0] = o[r][i];
+            }
         }
     }
 }

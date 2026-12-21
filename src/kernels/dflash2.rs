@@ -794,7 +794,15 @@ pub fn tree_selector_bf16(
     let vocab_size_u32 = u32::try_from(vocab_size)
         .map_err(|_| anyhow::anyhow!("vocab_size > u32::MAX"))?;
     let (h_proj, pred_cb, succ_cb) = match codebooks {
-        Some((h, p, s)) => (h, p, s),
+        Some((h, p, s)) => {
+            // The kernel reads both codebooks as BF16: a Q8_0 one would be
+            // read past its end.
+            ensure!(
+                p.dtype() == DType::BF16 && s.dtype() == DType::BF16,
+                "dflash2_tree_selector_bf16 requires BF16 codebooks"
+            );
+            (h, p, s)
+        }
         None => {
             ensure!(rank == 0, "tree_selector rank={rank} without codebooks");
             (cand_ids, cand_ids, cand_ids)
