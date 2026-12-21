@@ -15,11 +15,12 @@
 //! - Concurrent mixer + shortcut-MoE scheduling (`begin_concurrent` /
 //!   `set_short` / `resume_serial`) for resident short steps (`<= 4` rows).
 //! - Block-0 FP32 guard: wide BF16 matrix splitting (`nano_split` /
-//!   `nano_matrix` / `nano_mx_fast`) begins at block 1 because block 0's
-//!   recurrent state feeds every downstream router.
-//! - Row-factor overrides (`LILY_NANO_LINEAR_R`, `LILY_NANO_GDP_R`,
+//!   `nano_matrix` / `nano_matrix_r16` / `nano_mx_fast`) begins at block 1
+//!   because block 0's recurrent state feeds every downstream router.
+//! - Row-factor and kernel overrides (`LILY_NANO_LINEAR_R`, `LILY_NANO_GDP_R`,
 //!   `LILY_NANO_EXPERT_R`, `LILY_NANO_MX_FAST`, `LILY_NANO_MATRIX`,
-//!   `LILY_PREFILL_CHUNK`, `LILY_EXPERT_SLOTS`).
+//!   `LILY_NANO_MATRIX_R16`, `LILY_NANO_MQA_SPLIT`, `LILY_PREFILL_CHUNK`,
+//!   `LILY_EXPERT_SLOTS`).
 //! - Resident, per-layer LRU cached (`Cached`), and shared-staging (`Shared`)
 //!   MXFP4 expert bank placements matching low-RAM M4 and 128 GB M5 Max.
 //! - Continuous batching via [`crate::engine::rows::BatchScratch`] and
@@ -94,6 +95,17 @@ const EXPERT_BYTES: u64 = 2 * 4096 * (384 + 24);
 const EXPERT_WIDTH: usize = 10 * 4096;
 
 const GDP_WORDS: usize = 24 * 64 * 128 + 3 * (3072 + 9216 + 4608);
+// Split-K MQA for short runs: up to MQA_SPLIT_MAX_RUN_LEN rows per run
+// (scratch sized for MQA_PARTIAL_ROWS = ROWS so full verify batches fit),
+// eight position splits, and 258 partial floats (peak, denominator, 256
+// values) per (row, head, split). Only used when the longest key count in
+// the run reaches MQA_SPLIT_MIN_LEN.
+const MQA_SPLITS: usize = 8;
+const MQA_SPLIT_MIN_LEN: usize = 256;
+const MQA_SPLIT_MAX_RUN_LEN: usize = 4;
+const MQA_PARTIAL_ROWS: usize = ROWS;
+const MQA_PARTIAL_ROW_WORDS: usize = 16 * MQA_SPLITS * 258;
+const MQA_PARTIAL_WORDS: usize = MQA_PARTIAL_ROWS * MQA_PARTIAL_ROW_WORDS;
 const RECURRENT: usize = 32 * GDP_WORDS;
 const KV_WIDTHS: [usize; 3] = [256, 256, 128];
 const KV_LAYERS: usize = 8;
@@ -143,6 +155,24 @@ fn nano_expert_r() -> usize {
         .unwrap_or(4)
 }
 
+/// 16-row tile for prefill `nano_matrix` (`LILY_NANO_MATRIX_R16`:
+/// `0` always uses the 32-row `nano_matrix`, `1` always uses the
+/// spill-free `nano_matrix_r16`; default: r16 when `rows <= 128`,
+/// where its extra workgroups win, else the 32-row tile).
+fn nano_matrix_r16(rows: usize) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        match std::env::var("LILY_NANO_MATRIX_R16").ok().as_deref() {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        }
+    }) {
+        Some(v) => v,
+        None => rows <= 128,
+    }
+}
+
 /// Toggle multi-subgroup shared-LUT `nano_mx_fast` (`LILY_NANO_MX_FAST`:
 /// `0` or `1`; default `1`).
 fn nano_mx_fast() -> bool {
@@ -153,6 +183,22 @@ fn nano_mx_fast() -> bool {
         Some(other) => {
             eprintln!(
                 "LILY_NANO_MX_FAST={other}: unknown value (expected 0 or 1), using default 1"
+            );
+            true
+        }
+    })
+}
+
+/// Toggle split-K sparse attention (`LILY_NANO_MQA_SPLIT`: `0` or `1`;
+/// default `1`). The single-workgroup `nano_mqa` stays the fallback.
+fn nano_mqa_split_enabled() -> bool {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| match std::env::var("LILY_NANO_MQA_SPLIT").ok().as_deref() {
+        None | Some("") | Some("1") => true,
+        Some("0") => false,
+        Some(other) => {
+            eprintln!(
+                "LILY_NANO_MQA_SPLIT={other}: unknown value (expected 0 or 1), using default 1"
             );
             true
         }
@@ -1721,6 +1767,7 @@ pub(crate) struct Mistral5GraphScratch {
     expert: Tensor,
     groups: Tensor,
     split: Option<Tensor>,
+    mqa_partial: Tensor,
     routed: Tensor,
 }
 
@@ -2018,11 +2065,12 @@ impl Graph<'_> {
             && let Some(split) = &self.split
         {
             self.split_input(x, split, k * rows)?;
+            let r16 = nano_matrix_r16(rows);
             return self.dispatch(
-                "nano_matrix",
+                if r16 { "nano_matrix_r16" } else { "nano_matrix" },
                 &[w, split, y],
                 &[k, activate as usize, rows],
-                (rows.div_ceil(32), n / 64, 1),
+                (rows.div_ceil(if r16 { 16 } else { 32 }), n / 64, 1),
                 32,
             );
         }
@@ -2328,24 +2376,70 @@ impl Graph<'_> {
                 self.pass.memory_barrier()?;
             }
         }
+        // Short runs get only 16 attention workgroups per row from the
+        // single-head-per-workgroup kernel. Gate split-K per run rather
+        // than on self.rows so a session's attention numerics do not
+        // depend on how many batch neighbors share its pass (including
+        // 6- and 8-row verify_batch passes). Partials are indexed by
+        // run offset inside a ROWS-sized buffer, so every split run can
+        // land alongside any unsplit run before one barrier, then every
+        // combine writes its own slice of mixed.
+        let use_split = nano_mqa_split_enabled();
+        let run_split = |len: usize, pos: usize| {
+            use_split && len <= MQA_SPLIT_MAX_RUN_LEN && pos + len >= MQA_SPLIT_MIN_LEN
+        };
+        let mut split_dispatched = false;
         for run in layout.runs() {
             let (kv, pos) = cache.get(run.state);
-            self.dispatch(
-                "nano_mqa",
-                &[
-                    &*run.packed(&s.q, 4096)?,
-                    &kv[0],
-                    &kv[1],
-                    &*run.packed(&s.selected, 2048)?,
-                    &*run.packed(&s.mixed, 4096)?,
-                ],
-                &[pos + 1],
-                (16, 1, run.len),
-                256,
-            )?;
+            let q = run.packed(&s.q, 4096)?;
+            let selected = run.packed(&s.selected, 2048)?;
+            let mixed = run.packed(&s.mixed, 4096)?;
+            if run_split(run.len, pos) {
+                ensure!(
+                    self.rows <= MQA_PARTIAL_ROWS
+                        && run.offset + run.len <= MQA_PARTIAL_ROWS
+                        && s.mqa_partial.numel() >= self.rows * MQA_PARTIAL_ROW_WORDS,
+                    "Nano split-K MQA scratch too small for {} rows",
+                    self.rows,
+                );
+                self.dispatch(
+                    "nano_mqa_split",
+                    &[&*q, &kv[0], &kv[1], &*selected, &s.mqa_partial],
+                    &[pos + 1, run.offset, MQA_SPLITS],
+                    (16, MQA_SPLITS, run.len),
+                    256,
+                )?;
+                split_dispatched = true;
+            } else {
+                self.dispatch(
+                    "nano_mqa",
+                    &[&*q, &kv[0], &kv[1], &*selected, &*mixed],
+                    &[pos + 1],
+                    (16, 1, run.len),
+                    256,
+                )?;
+            }
+        }
+        if split_dispatched {
+            self.pass.memory_barrier()?;
+            for run in layout.runs() {
+                let (_, pos) = cache.get(run.state);
+                if run_split(run.len, pos) {
+                    let mixed = run.packed(&s.mixed, 4096)?;
+                    self.dispatch(
+                        "nano_mqa_combine",
+                        &[&s.mqa_partial, &*mixed],
+                        &[MQA_SPLITS, run.offset],
+                        (16, 1, run.len),
+                        256,
+                    )?;
+                }
+            }
         }
         if !indexed && let Some(r) = route {
-            self.pass.memory_barrier()?;
+            if !split_dispatched {
+                self.pass.memory_barrier()?;
+            }
             self.expert_second(s, r)?;
         }
         Ok(())
@@ -3232,6 +3326,7 @@ impl Mistral5GraphExec {
             expert: f(7680)?,
             groups: u(rows * 10 * 20 + 4)?,
             split,
+            mqa_partial: f32s(ctx, MQA_PARTIAL_WORDS)?,
             routed: f(DIM)?,
         })
     }

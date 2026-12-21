@@ -3130,7 +3130,8 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
 
     let mut state = model.new_state(&ctx, cap).expect("new_state");
     assert_eq!(state.bytes() as u64, cap as u64 * kv_bytes_per_tok + gdn_per_copy);
-    let live_gdn_copies = if model.max_copy_drafts() > 0 { 2 } else { 1 };
+    let live_gdn_copies =
+        if crate::engine::Speculation::max_copy_drafts(&model) > 0 { 2 } else { 1 };
     assert_eq!(
         model.session_bytes(cap, 0),
         Some(cap as u64 * kv_bytes_per_tok + live_gdn_copies * gdn_per_copy)

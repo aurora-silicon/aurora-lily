@@ -5,8 +5,8 @@
 //! (Borealis) kernels and memory layout as `Glimmer` (`glimmer_qkv`,
 //! `glimmer_residual`, `glimmer_logits`, `inkling2::glimmer_attention` with
 //! Split-K / GQA-16 Ozaki / prefill-R4, SWA ring + linear global F16 KV cache,
-//! optional `Q8_0` NAX 16x32 tile repacking, and `ProjectionRows` / `glm53`
-//! projections) without depending on `crate::glimmer::Glimmer` or
+//! optional `Q8_0` / `Q4_K` NAX 16x32 tile repacking, and `ProjectionRows` /
+//! `glm53` projections) without depending on `crate::glimmer::Glimmer` or
 //! `crate::glimmer::engine::*`.
 //!
 //! Compact synthetic geometries (such as [`crate::graph_ir::glimmer_spec_from_dims`])
@@ -37,6 +37,7 @@ use crate::engine::{
     CountsSlot, DraftRequest, LoadOptions, PrefixVisitor, Segment, VerifyBlock,
     expect_layout_end,
 };
+use crate::experts::expert_cache::plan;
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glimmer::{ARCH, H, STOPS, VOCAB};
 use crate::graph_ir::spec::{
@@ -48,7 +49,7 @@ use crate::kernels::elementwise::scale_softcap_f32;
 use crate::kernels::gemma4;
 use crate::kernels::glm53::{self, GemvMode, QWeight};
 use crate::kernels::inkling2;
-use crate::kernels::projection::ProjectionRows;
+use crate::kernels::projection::{ProjectionRows, projection_i8_available};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
     sample_f32, samples,
@@ -573,7 +574,8 @@ impl GlimmerGraphScratch {
         } else {
             1
         };
-        let xb_cols = if exec.canonical { exec.ff } else { exec.ff.max(exec.h) };
+        let xb_cols =
+            if exec.canonical { exec.ff } else { exec.ff.max(exec.h).max(exec.q_dim) };
         Ok(Self {
             tokens: u(PREFILL_CHUNK)?,
             next: u(2)?,
@@ -776,6 +778,96 @@ fn fit_context_for_limit(
     );
     let reserve = base_session + (context + VERIFY).min(max_seq) as u64 * peak;
     Ok((context, reserve))
+}
+
+/// Selects projection weights to repack at load time and computes the net
+/// steady-state byte increase (`repacked_bytes - raw_bytes`) over the raw GGUF.
+///
+/// `Q4_K` repacking is gated per projection group: a group is repacked only if
+/// every member is an eligible `Q4_K` tensor (same `cols`, `cols >= 256`,
+/// `cols % 256 == 0`, fits signed 32-bit `uvec2` indices). Mixed-quant groups
+/// (e.g. `Q4_K_M` where `attn_v` is `Q6_K`) are left raw so prefill never
+/// falls through `can_use_i8_q4_k_repacked` into `glm53::gemm` with a
+/// partially-repacked group.
+fn select_repack_tensors(
+    lookup: impl Fn(&str) -> Option<(GgmlType, usize, usize, u64)>,
+    layer_specs: &[LayerSpec],
+    lm_head_name: &str,
+    embed_name: &str,
+    repack_q8: bool,
+    repack_q4k: bool,
+) -> (HashSet<String>, u64) {
+    let mut repack_names = HashSet::new();
+    let mut extra_bytes: u64 = 0;
+    let mut consider_group = |names: &[&str]| {
+        if repack_q4k {
+            let mut group_cols: Option<usize> = None;
+            let mut entries = Vec::with_capacity(names.len());
+            let mut all_q4k = !names.is_empty();
+            for &name in names {
+                if name == embed_name {
+                    all_q4k = false;
+                    break;
+                }
+                let Some((ty, rows, cols, raw_bytes)) = lookup(name) else {
+                    all_q4k = false;
+                    break;
+                };
+                if ty != GgmlType::Q4K
+                    || cols < 256
+                    || !cols.is_multiple_of(256)
+                    || group_cols.is_some_and(|c| c != cols)
+                    || !crate::kernels::linear::repacked_q4_k_fits_i32(rows, cols)
+                {
+                    all_q4k = false;
+                    break;
+                }
+                let Ok(rep_bytes) = glm53::repack_q4_k_nax_tile_bytes(cols, rows)
+                else {
+                    all_q4k = false;
+                    break;
+                };
+                group_cols = Some(cols);
+                entries.push((name, rep_bytes as u64, raw_bytes));
+            }
+            if all_q4k {
+                for (name, rep_bytes, raw_bytes) in entries {
+                    if repack_names.insert(name.to_owned()) {
+                        extra_bytes = extra_bytes
+                            .saturating_add(rep_bytes.saturating_sub(raw_bytes));
+                    }
+                }
+                return;
+            }
+        }
+        if repack_q8 {
+            for &name in names {
+                if name == embed_name {
+                    continue;
+                }
+                let Some((ty, rows, cols, raw_bytes)) = lookup(name) else {
+                    continue;
+                };
+                if ty == GgmlType::Q8_0
+                    && cols >= 32
+                    && cols.is_multiple_of(32)
+                    && let Ok(rep_bytes) = glm53::repack_q8_0_nax_tile_bytes(cols, rows)
+                    && repack_names.insert(name.to_owned())
+                {
+                    extra_bytes = extra_bytes
+                        .saturating_add((rep_bytes as u64).saturating_sub(raw_bytes));
+                }
+            }
+        }
+    };
+    for ls in layer_specs {
+        consider_group(&[&ls.q, &ls.k, &ls.v, &ls.gate]);
+        consider_group(&[&ls.o]);
+        consider_group(&[&ls.ff_gate, &ls.up]);
+        consider_group(&[&ls.down]);
+    }
+    consider_group(&[lm_head_name]);
+    (repack_names, extra_bytes)
 }
 
 fn supported_canonical_weight(ty: GgmlType) -> bool {
@@ -1010,7 +1102,8 @@ fn parse_layer_spec(
 
 impl GlimmerGraphExec {
     /// Loads a validated Muse Glimmer [`ModelGraphSpec`] from an open GGUF,
-    /// enabling `Q8_0` NAX 16x32 tile repacking when `LILY_REPACK_Q8=1`.
+    /// enabling `Q8_0` / `Q4_K` NAX 16x32 tile repacking when `LILY_REPACK_Q8=1`
+    /// or `LILY_REPACK_Q4K=1`.
     #[allow(dead_code)]
     pub(crate) fn load_gguf(
         ctx: &MetalContext,
@@ -1036,8 +1129,8 @@ impl GlimmerGraphExec {
     }
 
     /// Loads a validated Muse Glimmer [`ModelGraphSpec`] from an open GGUF
-    /// using full [`LoadOptions`] (including `repack_q8` and optional DFlash2
-    /// assistant loading when `options.mtp_drafts > 0`).
+    /// using full [`LoadOptions`] (including `repack_q8`, `repack_q4k`, and
+    /// optional DFlash2 assistant loading when `options.mtp_drafts > 0`).
     pub(crate) fn load_gguf_with_options(
         ctx: &MetalContext,
         gguf: &Gguf,
@@ -1045,7 +1138,6 @@ impl GlimmerGraphExec {
         max_seq: usize,
         options: &LoadOptions,
     ) -> Result<Self> {
-        let repack_q8 = options.repack_q8;
         let validated = validate_spec_gguf(spec, gguf).map_err(|report| {
             anyhow::anyhow!(
                 "invalid Muse Glimmer graph spec: {}",
@@ -1142,30 +1234,42 @@ impl GlimmerGraphExec {
             }
         }
 
-        let do_repack = cfg!(target_os = "linux")
-            && ctx.matrix_units()
-            && glm53::repack_q8_enabled(repack_q8);
-        let mut repack_names: HashSet<String> = HashSet::new();
-        if do_repack {
-            let mut consider = |name: &str| {
-                if name == embed_name {
-                    return;
+        let (repack_names, repack_extra_bytes) =
+            if cfg!(target_os = "linux") && ctx.matrix_units() {
+                let repack_q8 = glm53::repack_q8_enabled(options.repack_q8);
+                let repack_q4k = glm53::repack_q4k_enabled(options.repack_q4k)
+                    && projection_i8_available(ctx);
+                if repack_q8 || repack_q4k {
+                    select_repack_tensors(
+                        |name| {
+                            gguf.require(name)
+                                .ok()
+                                .map(|t| (t.ty, t.rows(), t.row_len(), t.bytes))
+                        },
+                        &layer_specs,
+                        &lm_head_name,
+                        &embed_name,
+                        repack_q8,
+                        repack_q4k,
+                    )
+                } else {
+                    (HashSet::new(), 0)
                 }
-                if let Ok(t) = gguf.require(name)
-                    && t.ty == GgmlType::Q8_0
-                    && t.row_len() >= 32
-                    && t.row_len().is_multiple_of(32)
-                {
-                    repack_names.insert(name.to_owned());
-                }
+            } else {
+                (HashSet::new(), 0)
             };
-            for ls in &layer_specs {
-                for name in LayerWeights::repackable_names(ls) {
-                    consider(name);
-                }
-            }
-            consider(&lm_head_name);
-        }
+
+        let limit = plan::memory_limit_with_extra(
+            ctx,
+            &gguf.path,
+            options.memory_limit,
+            None,
+            repack_extra_bytes,
+        );
+        ensure!(
+            limit.is_none_or(|n| n >= gguf.file_len.saturating_add(repack_extra_bytes)),
+            "Glimmer weights alone exceed memory limit"
+        );
 
         let mapped = if repack_names.is_empty() {
             Mapped::map(ctx, gguf)?
@@ -1179,7 +1283,8 @@ impl GlimmerGraphExec {
             let t0 = std::time::Instant::now();
             let mut total_bytes: u64 = 0;
             // Repack in 4-layer chunks (~2 GiB temporary mapping peak) into
-            // 512-byte-aligned contiguous slabs.
+            // 512-byte-aligned contiguous slabs (steady-state memory matches
+            // raw Q8_0 for Q8_0 tiles, and adds ~11% per repacked Q4_K tensor).
             let mut batches: Vec<Vec<String>> = Vec::new();
             for chunk in layer_specs.chunks(4) {
                 let mut names = Vec::new();
@@ -1207,7 +1312,17 @@ impl GlimmerGraphExec {
                 let mut slab_bytes = 0usize;
                 for name in &batch {
                     let src = tmp.q(name)?;
-                    let bytes = glm53::repack_q8_0_nax_tile_bytes(src.cols, src.rows)?;
+                    let bytes = match src.ty {
+                        GgmlType::Q8_0 => {
+                            glm53::repack_q8_0_nax_tile_bytes(src.cols, src.rows)?
+                        }
+                        GgmlType::Q4K => {
+                            glm53::repack_q4_k_nax_tile_bytes(src.cols, src.rows)?
+                        }
+                        other => {
+                            bail!("repack selected non-quantized type {other:?}")
+                        }
+                    };
                     let off = slab_bytes.next_multiple_of(512);
                     slab_bytes = off + bytes;
                     plan.push((name.clone(), src, off, bytes));
@@ -1219,7 +1334,17 @@ impl GlimmerGraphExec {
                 let mut out_batch = Vec::with_capacity(plan.len());
                 for (name, src, off, bytes) in plan {
                     let view = slab_t.view(off, &[bytes])?;
-                    let dst = glm53::repack_q8_0_nax_tile_into(ctx, &pass, &src, view)?;
+                    let dst = match src.ty {
+                        GgmlType::Q8_0 => {
+                            glm53::repack_q8_0_nax_tile_into(ctx, &pass, &src, view)?
+                        }
+                        GgmlType::Q4K => {
+                            glm53::repack_q4_k_nax_tile_into(ctx, &pass, &src, view)?
+                        }
+                        other => {
+                            bail!("repack selected non-quantized type {other:?}")
+                        }
+                    };
                     total_bytes += bytes as u64;
                     out_batch.push((name, dst));
                 }
@@ -1231,7 +1356,7 @@ impl GlimmerGraphExec {
                 }
             }
             eprintln!(
-                "glimmer_exec: repacked {} Q8_0 tensors ({:.2} GiB) into NAX 16x32 tiles in {:.2}s",
+                "glimmer_exec: repacked {} tensors ({:.2} GiB) into NAX 16x32 tiles in {:.2}s",
                 repacked.len(),
                 total_bytes as f64 / (1u64 << 30) as f64,
                 t0.elapsed().as_secs_f64()
@@ -1377,20 +1502,7 @@ impl GlimmerGraphExec {
             limit: None,
             reserve: None,
         };
-        if let Some(requested) = options.memory_limit {
-            let limit = {
-                #[cfg(target_os = "linux")]
-                {
-                    crate::engine::memory::cap_limit_to_working_set(
-                        requested,
-                        ctx.recommended_working_set() as u64,
-                    )
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    requested
-                }
-            };
+        if let Some(limit) = limit {
             let before = ctx.current_allocated();
             ensure!(
                 (before as u64) < limit,
@@ -1402,10 +1514,9 @@ impl GlimmerGraphExec {
             );
             let base_session =
                 model.session_cost(0, checkpoints.saturating_mul(model.window));
-            let scratch =
-                crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
-                    GlimmerGraphScratch::new(ctx, &model)
-                })?;
+            let scratch = plan::scratch_bytes(ctx, before, || {
+                GlimmerGraphScratch::new(ctx, &model)
+            })?;
             let (context, reserve) = fit_context_for_limit(
                 limit,
                 before,
