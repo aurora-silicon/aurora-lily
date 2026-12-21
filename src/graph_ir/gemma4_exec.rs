@@ -49,11 +49,11 @@ use objc2_metal::MTLBuffer;
 
 use crate::embeddinggemma2::mmproj::{AudioConfig, VisionConfig, find_mmproj_beside};
 use crate::embeddinggemma2::multimodal::MmProj;
-use crate::engine::cache::{Ring, host_copy};
-use crate::engine::media::{MediaPayload, MediaSpan, PreparedMedia};
+use crate::engine::cache::host_copy;
+use crate::engine::media::{MediaSpan, PreparedMedia};
 use crate::engine::{
     CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, VerifyBlock, VisionMode,
-    VisionTower, checkpoint, expect_layout_end, rows, scheduling,
+    VisionTower, checkpoint, rows, scheduling,
 };
 use crate::experts::expert_cache::plan::{self, PrefillPolicy};
 #[cfg(target_os = "linux")]
@@ -63,9 +63,14 @@ use crate::gemma4::draft;
 use crate::gemma4::mlx::parse_hf_dir;
 use crate::gemma4::tokenizer;
 use crate::gguf::{GgmlType, Gguf, Mapped};
+use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
+use crate::graph_ir::state::{
+    LayerStatePlan, UnifiedSnapshot, UnifiedState,
+};
+use crate::graph_ir::vision::MultimodalTower;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::projection::{ProjectionRows, gemv_chunks, row_chunks};
@@ -195,27 +200,6 @@ fn copy_gpu_to_host_at(
         std::ptr::copy_nonoverlapping(
             src.contents_ptr().add(src_off),
             dst.as_mut_ptr().add(dst_off),
-            bytes,
-        );
-    }
-}
-
-/// Copies `bytes` from a host slice into a live mapped GPU tensor.
-fn copy_host_to_gpu_at(
-    src: &[u8],
-    src_off: usize,
-    dst: &Tensor,
-    dst_off: usize,
-    bytes: usize,
-) {
-    assert!(src_off <= src.len() && bytes <= src.len() - src_off);
-    assert!(dst_off <= dst.byte_len() && bytes <= dst.byte_len() - dst_off);
-    // SAFETY: `src` is an independent owned host slice and `dst` is an idle
-    // host-visible GPU allocation.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            src.as_ptr().add(src_off),
-            dst.contents_ptr().add(dst_off),
             bytes,
         );
     }
@@ -473,6 +457,9 @@ fn fit_tokens_with_ring(
 
 /// GPU bytes of one session's caches for `capacity` tokens and `checkpoints`
 /// snapshots of the sliding-window rings plus `h_last`.
+///
+/// Accounts for `RowMajorKv` / `RowMajorRingKv` allocating both K and V at
+/// `cfg.kv_width(il)` F16 elements per token.
 fn session_bytes_with_ring(
     cfg: &Config,
     capacity: usize,
@@ -482,7 +469,7 @@ fn session_bytes_with_ring(
     let per_row = |swa: bool| -> usize {
         (0..cfg.n_kv_layers())
             .filter(|&il| cfg.swa[il] == swa)
-            .map(|il| 2 * (cfg.k_cache_width(il) + cfg.kv_width(il)))
+            .map(|il| 4 * cfg.kv_width(il))
             .sum()
     };
     (per_row(false) * capacity
@@ -500,7 +487,7 @@ fn session_peak_with_ring(
 ) -> u64 {
     let widest = (0..cfg.n_kv_layers())
         .filter(|&il| !cfg.swa[il])
-        .map(|il| cfg.k_cache_width(il) + cfg.kv_width(il))
+        .map(|il| 2 * cfg.kv_width(il))
         .max()
         .unwrap_or(0);
     session_bytes_with_ring(cfg, capacity, checkpoints, swa_ring_slots)
@@ -847,6 +834,7 @@ impl Gemma4GraphDraft {
         pass: &ComputePass<'_>,
         target: &Gemma4GraphExec,
         st: &Gemma4GraphState,
+        core: &UnifiedScratch,
         tsc: &Gemma4GraphScratch,
         h: &Tensor,
         n: usize,
@@ -854,10 +842,10 @@ impl Gemma4GraphDraft {
         step0: usize,
     ) -> Result<()> {
         ensure!((1..=self.max_drafts).contains(&n), "{n} drafts");
-        ensure!(st.pos > 0, "drafting before any token was fed");
+        ensure!(st.core.pos() > 0, "drafting before any token was fed");
         let th = target.cfg.hidden;
         let sc = &self.sc;
-        let p = st.pos;
+        let p = st.core.pos();
         let e_part = sc.xh.view(0, &[th])?;
         let h_part = sc.xh.view(th, &[th])?;
         g4::copy(ctx, pass, h, &h_part, th)?;
@@ -891,7 +879,7 @@ impl Gemma4GraphDraft {
                     ctx,
                     pass,
                     &sc.logits,
-                    tsc.sampler(),
+                    &core.sampler,
                     &head_params,
                     draft_step(step0 + d),
                     &out,
@@ -903,7 +891,7 @@ impl Gemma4GraphDraft {
                     ctx,
                     pass,
                     &sc.logits,
-                    tsc.sampler(),
+                    &core.sampler,
                     &head_params,
                     draft_step(step0 + d),
                     &out,
@@ -943,16 +931,18 @@ impl Gemma4GraphDraft {
             .k_norm
             .as_ref()
             .with_context(|| format!("kv source layer {kv_il} missing k_norm"))?;
-        let c = &st.layers[kv_il];
+        let (k_cache, v_cache) = st.core.row_major_kv(kv_il)?;
         let tc = &target.cfg;
+        let swa = tc.swa[kv_il];
+        let slots = if swa { target.swa_ring_slots } else { st.core.capacity() };
         let qshape = AttnShape {
             head_dim: l.head_dim,
             heads: self.heads,
             kv_heads: 0,
-            ring: c.slots,
+            ring: slots,
             window: 0,
-            k_cache: &c.k,
-            v_cache: &c.v,
+            k_cache,
+            v_cache,
             k_rot: tc.k_rot[kv_il],
             k_norm,
         };
@@ -973,10 +963,10 @@ impl Gemma4GraphDraft {
             head_dim: l.head_dim,
             heads: self.heads,
             kv_heads: tc.n_head_kv[kv_il],
-            ring: c.slots,
-            window: if c.swa { tc.window - 1 } else { 0 },
-            k_cache: &c.k,
-            v_cache: &c.v,
+            ring: slots,
+            window: if swa { tc.window - 1 } else { 0 },
+            k_cache,
+            v_cache,
             k_rot: tc.k_rot[kv_il],
             k_norm,
         };
@@ -1058,8 +1048,8 @@ pub(crate) struct Gemma4GraphExec {
     verify_max_rows: usize,
     draft: Option<Gemma4GraphDraft>,
     /// Optional multimodal projector (`gemma4v` vision and/or `gemma4a` audio
-    /// tower) loaded from a companion `mmproj` GGUF.
-    mmproj: Option<MmProj>,
+    /// tower) wrapped in the unified [`MultimodalTower`] substrate.
+    vision: MultimodalTower,
     drafts: usize,
     draft_min_prob: f32,
     memory_limit: Option<u64>,
@@ -1417,10 +1407,9 @@ impl Gemma4GraphExec {
         // Load companion `mmproj` (vision + audio) before sizing ANE or
         // fitting `--memory-limit-gb` so its Vulkan-mapped buffers are counted
         // in `ctx.current_allocated()`.
-        let (mmproj, mmproj_path) =
+        let (vision, mmproj_path) =
             Self::load_mmproj_if_enabled(ctx, &gguf.path, cfg.hidden, options)?;
-        let has_nc_vision = cfg.vision_non_causal()
-            && mmproj.as_ref().is_some_and(|m| m.vision.is_some());
+        let has_nc_vision = cfg.vision_non_causal() && vision.has_non_causal_vision();
         let swa_ring_slots = ring_slots_for(&cfg, has_nc_vision);
         let embed_scale =
             spec.embeddings.embed_scale.unwrap_or((cfg.hidden as f32).sqrt());
@@ -1491,7 +1480,7 @@ impl Gemma4GraphExec {
             prefill_rows: PREFILL_CHUNK,
             verify_max_rows,
             draft: loaded_draft,
-            mmproj,
+            vision,
             drafts: max_drafts,
             draft_min_prob,
             memory_limit: effective_limit,
@@ -1846,7 +1835,7 @@ impl Gemma4GraphExec {
             prefill_rows: PREFILL_CHUNK,
             verify_max_rows,
             draft: loaded_draft,
-            mmproj: None,
+            vision: MultimodalTower::None,
             drafts: max_drafts,
             draft_min_prob,
             memory_limit: effective_limit,
@@ -1892,21 +1881,21 @@ impl Gemma4GraphExec {
         path: &Path,
         hidden: usize,
         options: &LoadOptions,
-    ) -> Result<(Option<MmProj>, Option<std::path::PathBuf>)> {
+    ) -> Result<(MultimodalTower, Option<std::path::PathBuf>)> {
         if options.vision == VisionMode::Off {
-            return Ok((None, None));
+            return Ok((MultimodalTower::None, None));
         }
         let mp = match options.mmproj.as_deref() {
             Some(p) => Some(p.to_path_buf()),
             None => find_mmproj_beside(path, hidden)?,
         };
         let Some(mp_path) = mp else {
-            return Ok((None, None));
+            return Ok((MultimodalTower::None, None));
         };
         let mm = MmProj::load(ctx, &mp_path, hidden)
             .with_context(|| format!("loading mmproj {}", mp_path.display()))?;
         mm.prewarm(ctx)?;
-        Ok((Some(mm), Some(mp_path)))
+        Ok((MultimodalTower::Gemma4 { mmproj: Box::new(mm) }, Some(mp_path)))
     }
 
     fn load_optional_draft(
@@ -2018,7 +2007,7 @@ impl Gemma4GraphExec {
             .select([PREFILL_CHUNK, PREFILL_CHUNK / 2, shortest], |rows| {
                 model.prefill_rows = rows;
                 let scratch =
-                    plan::scratch_bytes(ctx, before, || model.new_scratch(ctx, 1))?;
+                    plan::scratch_bytes(ctx, before, || model.new_batch_scratch(ctx, 1))?;
                 let allocated = resident + scratch;
                 match model.fit_context(limit, allocated, checkpoints) {
                     Ok(context) => Ok(Some((allocated, context))),
@@ -2078,41 +2067,36 @@ impl Gemma4GraphExec {
     /// Whether a vision tower is loaded on a model that runs non-causal SWA
     /// attention across image spans (26B-A4B / 31B).
     pub(crate) fn has_non_causal_vision(&self) -> bool {
-        self.cfg.vision_non_causal()
-            && self.mmproj.as_ref().is_some_and(|m| m.vision.is_some())
+        self.cfg.vision_non_causal() && self.vision.has_non_causal_vision()
     }
 
     /// Loaded vision tower hyperparameters, if any.
     #[allow(dead_code)]
     pub(crate) fn vision_config(&self) -> Option<&VisionConfig> {
-        self.mmproj.as_ref().and_then(|m| m.cfg.vision.as_ref())
+        match &self.vision {
+            MultimodalTower::Gemma4 { mmproj } => mmproj.cfg.vision.as_ref(),
+            _ => None,
+        }
     }
 
     /// Loaded audio tower hyperparameters, if any.
     #[allow(dead_code)]
     pub(crate) fn audio_config(&self) -> Option<&AudioConfig> {
-        self.mmproj.as_ref().and_then(|m| m.cfg.audio.as_ref())
+        match &self.vision {
+            MultimodalTower::Gemma4 { mmproj } => mmproj.cfg.audio.as_ref(),
+            _ => None,
+        }
     }
 
     /// Loaded vision tower summary for `Prefill::vision_tower`.
     pub(crate) fn vision_tower(&self) -> Option<VisionTower> {
-        let mm = self.mmproj.as_ref()?;
-        let vcfg = mm.cfg.vision.as_ref()?;
-        let bytes = mm.weight_buffers().iter().map(|b| b.length()).sum();
-        Some(VisionTower::Loaded { bytes, blocks: vcfg.n_layer })
+        self.vision.vision_tower()
     }
 
     /// Loaded audio tower summary for `Prefill::audio_tower`.
     #[allow(dead_code)]
     pub(crate) fn audio_tower(&self) -> Option<VisionTower> {
-        let mm = self.mmproj.as_ref()?;
-        let acfg = mm.cfg.audio.as_ref()?;
-        let bytes = if mm.cfg.vision.is_some() {
-            0
-        } else {
-            mm.weight_buffers().iter().map(|b| b.length()).sum()
-        };
-        Some(VisionTower::Loaded { bytes, blocks: acfg.n_layer })
+        self.vision.audio_tower()
     }
 
     /// Maximum rows a single forward pass needs in scratch.
@@ -2174,6 +2158,43 @@ impl Gemma4GraphExec {
         self.verify_max_rows
     }
 
+    /// Emits the flat [`LayerStatePlan`] blueprint consumed by
+    /// [`UnifiedState`]: one KV slot per transformer layer (`RowMajorKv` for
+    /// global layers, `RowMajorRingKv` for sliding-window layers, `SharedKv`
+    /// for shared-KV layers) plus one trailing `AuxTensor` slot for the F32
+    /// `[hidden]` post-norm `h_last` vector.
+    ///
+    /// Both K and V are planned with `kv_dim = cfg.kv_width(il)` F16 elements
+    /// per row, matching `state.rs`'s row-major KV layout; Gemma 4 kernels
+    /// still index `k_cache` tightly by `cfg.k_cache_width(il)`.
+    pub(crate) fn state_plans(&self) -> Vec<LayerStatePlan> {
+        let mut plans = Vec::with_capacity(self.cfg.n_layer + 1);
+        for il in 0..self.cfg.n_layer {
+            let plan = if !self.cfg.has_kv(il) {
+                LayerStatePlan::SharedKv { source_layer: self.kv_source[il] }
+            } else if self.cfg.swa[il] {
+                LayerStatePlan::RowMajorRingKv {
+                    kv_dim: self.cfg.kv_width(il),
+                    dtype: DType::F16,
+                    window: self.cfg.window,
+                    ring_slots: self.swa_ring_slots,
+                }
+            } else {
+                LayerStatePlan::RowMajorKv {
+                    kv_dim: self.cfg.kv_width(il),
+                    dtype: DType::F16,
+                }
+            };
+            plans.push(plan);
+        }
+        plans.push(LayerStatePlan::AuxTensor {
+            elems: self.cfg.hidden,
+            dtype: DType::F32,
+            snapshot: true,
+        });
+        plans
+    }
+
     /// Allocates a new session state sized for `capacity` tokens.
     pub(crate) fn new_state(
         &self,
@@ -2181,12 +2202,11 @@ impl Gemma4GraphExec {
         capacity: usize,
     ) -> Result<Gemma4GraphState> {
         let max_capacity = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
-        Gemma4GraphState::new_with_ring(
+        Gemma4GraphState::new_from_plans(
             ctx,
-            &self.cfg,
+            &self.state_plans(),
             capacity.max(1).min(max_capacity),
             max_capacity,
-            self.swa_ring_slots,
         )
     }
 
@@ -2258,26 +2278,26 @@ impl Gemma4GraphExec {
             Some(m) => m.buffers(),
             None => self.mlx_buffers.clone(),
         };
-        if let Some(mm) = &self.mmproj {
-            out.extend(mm.weight_buffers());
-        }
+        out.extend(self.vision.weight_buffers());
         out
     }
 
-    /// Global-layer F16 K+V bytes per token (sliding-window rings are fixed size).
+    /// Global-layer F16 K+V bytes per token (sliding-window rings are fixed size),
+    /// matching [`LayerStatePlan::bytes_per_token`] for [`Self::state_plans`].
     pub(crate) fn bytes_per_token(&self) -> usize {
         (0..self.cfg.n_kv_layers())
             .filter(|&il| !self.cfg.swa[il])
-            .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
+            .map(|il| 4 * self.cfg.kv_width(il))
             .sum()
     }
 
-    /// Sliding-window ring bytes for one session (cache-budget floor).
+    /// Sliding-window ring bytes for one session (cache-budget floor),
+    /// matching the `RowMajorRingKv` allocations from [`Self::state_plans`].
     pub(crate) fn cache_budget_floor(&self) -> usize {
         let slots = self.swa_ring_slots;
         (0..self.cfg.n_kv_layers())
             .filter(|&il| self.cfg.swa[il])
-            .map(|il| 2 * slots * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
+            .map(|il| 4 * slots * self.cfg.kv_width(il))
             .sum()
     }
 
@@ -2327,16 +2347,21 @@ impl Gemma4GraphExec {
     }
 
     /// Total activation rows that can verify independent requests in one pass.
-    pub(crate) fn max_verify_batch_rows(&self, sc: &Gemma4GraphScratch) -> usize {
+    pub(crate) fn max_verify_batch_rows(&self, sc: &Gemma4GraphBatchScratch) -> usize {
         if self.max_batch_rows() == 0 {
             return 0;
         }
-        sc.draws.numel()
+        sc.core.batch_draws.numel()
     }
 
     /// Maximum packed verify rows fitting attention partials at key end `end`.
-    pub(crate) fn verify_rows_at(&self, sc: &Gemma4GraphScratch, end: usize) -> usize {
-        self.max_verify_batch_rows(sc).min(sc.packed_rows_at(&self.cfg, end))
+    pub(crate) fn verify_rows_at(
+        &self,
+        sc: &Gemma4GraphBatchScratch,
+        end: usize,
+    ) -> usize {
+        self.max_verify_batch_rows(sc)
+            .min(sc.scratch.packed_rows_at(&self.cfg, &sc.core, end))
     }
 
     /// Maximum draft tokens allowed inside one packed verify block.
@@ -2359,10 +2384,10 @@ impl Gemma4GraphExec {
         let slots = self.max_batch_rows().min(scheduling::DEFAULT_MAX_BATCH);
         let end = blocks
             .iter()
-            .map(|b| b.row.state.pos.saturating_add(1 + b.drafts.len()))
+            .map(|b| b.row.state.core.pos().saturating_add(1 + b.drafts.len()))
             .max()
             .unwrap_or(0);
-        let width = self.verify_rows_at(&batch_scratch.scratch, end);
+        let width = self.verify_rows_at(batch_scratch, end);
         let n: usize = blocks.iter().map(|b| 1 + b.drafts.len()).sum();
         ensure!(
             (2..=slots).contains(&blocks.len()) && n <= width,
@@ -2381,8 +2406,8 @@ impl Gemma4GraphExec {
             );
             let st = &*row.state;
             ensure!(
-                st.pos > 0
-                    && st.capacity.saturating_sub(st.pos) > b.drafts.len()
+                st.core.pos() > 0
+                    && st.core.capacity().saturating_sub(st.core.pos()) > b.drafts.len()
                     && b.drafts.len() <= self.max_verify_block_drafts(),
                 "verification block {i} exceeds available rows"
             );
@@ -2393,12 +2418,13 @@ impl Gemma4GraphExec {
         }
         check_tokens(&ids, self.cfg.vocab)?;
         if batch_scratch.sampler_at(last_slot).is_none() {
-            batch_scratch.resize_session_slots(ctx, self, last_slot + 1)?;
+            batch_scratch.resize_session_slots(ctx, last_slot + 1)?;
         }
         let solo = batch_scratch.scratch.set_verify_rows(width);
         let res = (|| -> Result<Vec<u32>> {
+            let core = &batch_scratch.core;
             let sc = &batch_scratch.scratch;
-            sc.stage_tokens(&ids)?;
+            sc.stage_tokens(core, &ids)?;
             let mut offset = 0usize;
             let mut run_buf =
                 [ExecRun { state: &*blocks[0].row.state, offset: 0, len: 0 };
@@ -2413,8 +2439,12 @@ impl Gemma4GraphExec {
                 total_len: n,
                 sessions: true,
             };
-            let pass =
-                self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &sc.tokens)?;
+            let pass = self.encode_exec_layout(
+                ctx,
+                batch_scratch,
+                &exec_layout,
+                &core.batch_tokens,
+            )?;
             #[cfg(target_os = "linux")]
             let greedy_done = {
                 let mut first: Option<&SamplerScratch> = None;
@@ -2434,7 +2464,13 @@ impl Gemma4GraphExec {
                     }
                 }
                 if ok && let Some(s) = first {
-                    s.try_argmax_rows(ctx, &pass, &sc.logits, &sc.draws, n)?
+                    s.try_argmax_rows(
+                        ctx,
+                        &pass,
+                        &core.batch_logits,
+                        &core.batch_draws,
+                        n,
+                    )?
                 } else {
                     false
                 }
@@ -2456,11 +2492,11 @@ impl Gemma4GraphExec {
                             sample_f32(
                                 ctx,
                                 &pass,
-                                &sc.logits.view(idx * vocab, &[vocab])?,
+                                &core.batch_logits.view(idx * vocab, &[vocab])?,
                                 sampler,
                                 row.draw.params,
                                 row.draw.step + local,
-                                &sc.draws.view(idx, &[1])?,
+                                &core.batch_draws.view(idx, &[1])?,
                             )?;
                         }
                         off += 1 + b.drafts.len();
@@ -2471,7 +2507,7 @@ impl Gemma4GraphExec {
                 }
             }
             pass.commit_wait()?;
-            sc.draws.view(0, &[n])?.to_u32()
+            core.batch_draws.view(0, &[n])?.to_u32()
         })();
         batch_scratch.scratch.set_verify_rows(solo);
         res
@@ -2484,7 +2520,7 @@ impl Gemma4GraphExec {
         if self.ane.is_some() {
             return None;
         }
-        (self.mmproj.is_none() && self.draft.is_none()).then(|| {
+        (!self.vision.disables_persistence() && self.draft.is_none()).then(|| {
             checkpoint::tag(
                 "gemma4",
                 &self.checkpoint_id,
@@ -2493,28 +2529,22 @@ impl Gemma4GraphExec {
         })
     }
 
-    /// Reads a serialized [`Gemma4GraphSnapshot`] from `r`, validating position
-    /// bounds and trailing EOF against this model's geometry.
+    /// Reads a serialized [`Gemma4GraphSnapshot`] from `r` using
+    /// [`UnifiedState::read_snapshot`], validating position bounds and trailing
+    /// EOF against this model's geometry.
     pub(crate) fn read_snapshot(
         &self,
+        ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<Gemma4GraphSnapshot> {
-        let pos = checkpoint::read_position(r, self.cfg.context_length)?;
-        let window = self.cfg.window;
-        let mut tensors = Vec::new();
-        for il in (0..self.cfg.n_kv_layers()).filter(|&il| self.cfg.swa[il]) {
-            for width in [self.cfg.k_cache_width(il), self.cfg.kv_width(il)] {
-                let total_bytes = window * width * 2;
-                let live_bytes = pos.min(window) * width * 2;
-                let mut buf = vec![0u8; total_bytes];
-                r.read_exact(&mut buf[..live_bytes])?;
-                tensors.push(buf);
-            }
-        }
-        let mut h_last = vec![0u8; self.cfg.hidden * 4];
-        r.read_exact(&mut h_last)?;
-        expect_layout_end(r, "Gemma4 graph snapshot")?;
-        Ok(Gemma4GraphSnapshot { window, pos, tensors, h_last })
+        Ok(Gemma4GraphSnapshot {
+            core: UnifiedState::read_snapshot(
+                ctx,
+                &self.state_plans(),
+                self.cfg.context_length,
+                r,
+            )?,
+        })
     }
 
     /// Maximum neural drafts per speculative step (`0` when no draft is loaded).
@@ -2564,6 +2594,7 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Gemma4GraphState,
+        core: &UnifiedScratch,
         scratch: &Gemma4GraphScratch,
         token: u32,
         n: usize,
@@ -2573,20 +2604,22 @@ impl Gemma4GraphExec {
         state.last_drafts.clear();
         let Some(draft) = &self.draft else { return Ok(Vec::new()) };
         check_tokens(&[token], self.cfg.vocab)?;
-        let n = drafts_fit(state.pos, state.max_capacity, n.min(self.drafts));
+        let n = drafts_fit(state.core.pos(), state.core.max_seq(), n.min(self.drafts));
         if n == 0 {
             return Ok(Vec::new());
         }
         draft.stage_token(token)?;
         let pass = self.begin(ctx)?;
         pass.set_short();
+        let h_last = state.core.aux_tensor(self.cfg.n_layer)?;
         draft.encode_with_params(
             ctx,
             &pass,
             self,
             state,
+            core,
             scratch,
-            &state.h_last,
+            h_last,
             n,
             params,
             step0,
@@ -2604,14 +2637,23 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Gemma4GraphState,
-        scratch: &mut Gemma4GraphScratch,
+        batch_scratch: &mut Gemma4GraphBatchScratch,
         first: u32,
         drafts: usize,
         params: &SamplingParams,
         step0: usize,
     ) -> Result<Vec<u32>> {
-        scratch.copy_drafts.clear();
-        self.propose(ctx, state, scratch, first, drafts, params, step0)
+        batch_scratch.scratch.copy_drafts.clear();
+        self.propose(
+            ctx,
+            state,
+            &batch_scratch.core,
+            &batch_scratch.scratch,
+            first,
+            drafts,
+            params,
+            step0,
+        )
     }
 
     /// Verifies `pending` followed by `drafts` in a single exact-GEMV target pass.
@@ -2620,38 +2662,40 @@ impl Gemma4GraphExec {
         &self,
         ctx: &'a MetalContext,
         state: &mut Gemma4GraphState,
-        scratch: &mut Gemma4GraphScratch,
+        batch_scratch: &mut Gemma4GraphBatchScratch,
         pending: u32,
         drafts: &[u32],
         params: &SamplingParams,
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
+        let copy_drafts = std::mem::take(&mut batch_scratch.scratch.copy_drafts);
         let rows = 1 + drafts.len();
-        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        let max_rows = self.verify_max_rows.min(batch_scratch.scratch.verify_rows());
         ensure!(rows <= max_rows, "verify of {rows} rows exceeds {max_rows}");
         ensure!(state.spec.is_none(), "a verify pass is already pending");
-        state.ensure_capacity(ctx, state.pos + rows)?;
+        let pos0 = state.core.pos();
+        state.ensure_capacity(ctx, pos0 + rows)?;
         check_tokens(&[pending], self.cfg.vocab)?;
         check_tokens(drafts, self.cfg.vocab)?;
         let mut tok_buf = [0u32; WIDE_VERIFY_ROWS];
         tok_buf[0] = pending;
         tok_buf[1..rows].copy_from_slice(drafts);
-        scratch.stage_tokens(&tok_buf[..rows])?;
+        let core = &batch_scratch.core;
+        let sc = &batch_scratch.scratch;
+        sc.stage_tokens(core, &tok_buf[..rows])?;
         let copy_matches = !drafts.is_empty() && drafts == copy_drafts.as_slice();
         let neural_matches = !drafts.is_empty()
             && drafts.len() <= state.last_drafts.len()
             && drafts == &state.last_drafts[..drafts.len()];
         let use_spec =
             samples(params) && self.draft.is_some() && (copy_matches || neural_matches);
-        let sc: &Gemma4GraphScratch = scratch;
-        self.run_rows(ctx, state, sc, rows, Logits::All, None, |pass| {
+        self.run_rows(ctx, state, core, sc, rows, Logits::All, None, |pass| {
             VerifySampling {
-                logits: &sc.logits,
-                tokens: &sc.tokens,
-                draws: &sc.draws,
-                sampler: sc.sampler(),
+                logits: &core.batch_logits,
+                tokens: &core.batch_tokens,
+                draws: &core.batch_draws,
+                sampler: &core.sampler,
                 params,
                 step0,
                 rows,
@@ -2663,10 +2707,9 @@ impl Gemma4GraphExec {
             })
         })?;
         let (draws, done) =
-            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
-        state.spec =
-            Some((state.pos, rows, draws.clone(), next_drafts, *params, step0));
-        state.pos += rows;
+            crate::generate::completed_verification(ctx, &core.batch_draws, rows)?;
+        state.spec = Some((pos0, rows, draws.clone(), next_drafts, *params, step0));
+        state.core.advance(rows);
         Ok((draws, done))
     }
 
@@ -2676,7 +2719,7 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Gemma4GraphState,
-        scratch: &mut Gemma4GraphScratch,
+        batch_scratch: &mut Gemma4GraphBatchScratch,
         accepted: usize,
         propose: bool,
         draft: PendingPass<'_>,
@@ -2687,10 +2730,12 @@ impl Gemma4GraphExec {
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         let kept = crate::spec_control::kept_rows(accepted, rows)?;
-        state.keep_verified(scratch, pos0, 0, rows, kept)?;
-        state.pos = pos0 + kept;
+        // Roll back before `keep_verified` so `set_verified_end(pos0 + rows)`
+        // is not overwritten by `rollback`'s `verified_end = pos0 + kept`.
+        state.core.rollback(pos0 + kept)?;
+        state.keep_verified(&mut batch_scratch.scratch, pos0, 0, rows, kept)?;
         if params.uses_penalties() {
-            scratch.sampler().uncount_rejected(&draws, kept);
+            batch_scratch.core.sampler.uncount_rejected(&draws, kept);
         }
         if !propose {
             return Ok(Vec::new());
@@ -2698,7 +2743,8 @@ impl Gemma4GraphExec {
         self.propose(
             ctx,
             state,
-            scratch,
+            &batch_scratch.core,
+            &batch_scratch.scratch,
             draws[accepted],
             next_drafts,
             &params,
@@ -2724,40 +2770,44 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Gemma4GraphState,
-        scratch: &mut Gemma4GraphScratch,
+        batch_scratch: &mut Gemma4GraphBatchScratch,
         tokens: &[u32],
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
         ensure!(!tokens.is_empty(), "empty Gemma 4 graph prefill");
         check_tokens(tokens, self.cfg.vocab)?;
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        state.ensure_capacity(ctx, state.core.pos() + tokens.len())?;
         let n_chunks = tokens.len().div_ceil(self.prefill_rows);
+        let core = &batch_scratch.core;
+        let sc = &batch_scratch.scratch;
         for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
-            scratch.stage_tokens(chunk)?;
+            sc.stage_tokens(core, chunk)?;
             let want =
                 if logits && i + 1 == n_chunks { Logits::Last } else { Logits::None };
-            self.run_rows(ctx, state, scratch, chunk.len(), want, None, |_| Ok(()))?;
-            state.pos += chunk.len();
+            self.run_rows(ctx, state, core, sc, chunk.len(), want, None, |_| Ok(()))?;
+            state.core.advance(chunk.len());
         }
-        if logits { Ok(Some(scratch.logits_last.to_f32()?)) } else { Ok(None) }
+        if logits { Ok(Some(core.logits.to_f32()?)) } else { Ok(None) }
     }
 
-    /// Runs a single synchronous decode step for `token`, advances `state.pos`,
+    /// Runs a single synchronous decode step for `token`, advances `state`,
     /// and returns the resulting vocab-sized F32 logits vector.
     #[allow(dead_code)]
     pub(crate) fn decode_step(
         &self,
         ctx: &MetalContext,
         state: &mut Gemma4GraphState,
-        scratch: &mut Gemma4GraphScratch,
+        batch_scratch: &mut Gemma4GraphBatchScratch,
         token: u32,
     ) -> Result<Vec<f32>> {
         check_tokens(&[token], self.cfg.vocab)?;
-        state.ensure_capacity(ctx, state.pos + 1)?;
-        scratch.stage_tokens(&[token])?;
-        self.run_rows(ctx, state, scratch, 1, Logits::Last, None, |_| Ok(()))?;
-        state.pos += 1;
-        scratch.logits_last.to_f32()
+        state.ensure_capacity(ctx, state.core.pos() + 1)?;
+        let core = &batch_scratch.core;
+        let sc = &batch_scratch.scratch;
+        sc.stage_tokens(core, &[token])?;
+        self.run_rows(ctx, state, core, sc, 1, Logits::Last, None, |_| Ok(()))?;
+        state.core.advance(1);
+        core.logits.to_f32()
     }
 
     /// Encodes a single-token decode step reading the input token ID from GPU
@@ -2769,11 +2819,14 @@ impl Gemma4GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Gemma4GraphState,
-        scratch: &Gemma4GraphScratch,
+        batch_scratch: &Gemma4GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<ComputePass<'c>> {
-        ensure!(state.pos < state.capacity, "decode step past state capacity");
+        ensure!(
+            state.core.pos() < state.core.capacity(),
+            "decode step past state capacity"
+        );
         ensure!(
             token_buf.dtype() == DType::U32 && token_buf.numel() >= 1,
             "decode token_buf must hold at least 1 U32"
@@ -2790,7 +2843,8 @@ impl Gemma4GraphExec {
             ctx,
             &pass,
             &layout,
-            scratch,
+            &batch_scratch.core,
+            &batch_scratch.scratch,
             token_buf,
             None,
             None,
@@ -2809,11 +2863,12 @@ impl Gemma4GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Gemma4GraphState,
-        scratch: &Gemma4GraphScratch,
+        batch_scratch: &Gemma4GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<PendingPass<'c>> {
-        self.encode_decode_pass(ctx, state, scratch, token_buf, out_logits)?.commit()
+        self.encode_decode_pass(ctx, state, batch_scratch, token_buf, out_logits)?
+            .commit()
     }
 
     /// Encodes a continuous batch matching [`rows::DeviceGraph::encode_batch`]
@@ -2913,10 +2968,11 @@ impl Gemma4GraphExec {
         exec_layout: &ExecLayout<'_>,
         ids: &Tensor,
     ) -> Result<ComputePass<'c>> {
+        let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
         for run in exec_layout.as_slice() {
             ensure!(
-                run.state.pos + run.len <= run.state.capacity,
+                run.state.core.pos() + run.len <= run.state.core.capacity(),
                 "batched Gemma step exceeds session cache capacity"
             );
         }
@@ -2929,6 +2985,7 @@ impl Gemma4GraphExec {
             ctx,
             &pass,
             exec_layout,
+            core,
             sc,
             ids,
             None,
@@ -2965,10 +3022,11 @@ impl Gemma4GraphExec {
         );
         check_tokens(tokens, self.cfg.vocab)?;
         for st in states.iter_mut() {
-            st.ensure_capacity(ctx, st.pos + 1)?;
+            st.ensure_capacity(ctx, st.core.pos() + 1)?;
         }
+        let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
-        sc.stage_tokens(tokens)?;
+        sc.stage_tokens(core, tokens)?;
         let mut stack = [ExecRun { state: &*states[0], offset: 0, len: 1 };
             scheduling::DEFAULT_MAX_BATCH];
         for (i, st) in states.iter().enumerate().skip(1) {
@@ -2988,8 +3046,9 @@ impl Gemma4GraphExec {
             ctx,
             &pass,
             &exec_layout,
+            core,
             sc,
-            &sc.tokens,
+            &core.batch_tokens,
             None,
             None,
             Logits::All,
@@ -3066,7 +3125,7 @@ impl Gemma4GraphExec {
         policy.project(ctx, pass, sets, x, xb, k::GemvMode::Standard)
     }
 
-    /// Runs `m` rows staged in `sc.tokens` without advancing `st.pos`.
+    /// Runs `m` rows staged in `core.batch_tokens` without advancing `st`.
     /// Small steps (`m <= sc.verify_rows`) execute in one pass; prompt runs
     /// pipeline one layer per pass with 2 passes in flight.
     #[allow(clippy::too_many_arguments)]
@@ -3074,13 +3133,16 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         st: &Gemma4GraphState,
+        core: &UnifiedScratch,
         sc: &Gemma4GraphScratch,
         m: usize,
         logits: Logits,
         out_logits: Option<&Tensor>,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.run_rows_ext(ctx, st, sc, m, logits, out_logits, None, None, 0, tail)
+        self.run_rows_ext(
+            ctx, st, core, sc, m, logits, out_logits, None, None, 0, tail,
+        )
     }
 
     /// Extended [`Self::run_rows`] with optional PLE token overrides,
@@ -3090,6 +3152,7 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         st: &Gemma4GraphState,
+        core: &UnifiedScratch,
         sc: &Gemma4GraphScratch,
         m: usize,
         logits: Logits,
@@ -3099,7 +3162,10 @@ impl Gemma4GraphExec {
         non_causal_k_max: usize,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
-        ensure!(st.pos + m <= st.capacity, "Gemma step exceeds cache capacity");
+        ensure!(
+            st.core.pos() + m <= st.core.capacity(),
+            "Gemma step exceeds cache capacity"
+        );
         let n = self.cfg.n_layer;
         let layout = ExecLayout::sequence(st, m);
         if m <= sc.verify_rows {
@@ -3111,8 +3177,9 @@ impl Gemma4GraphExec {
                 ctx,
                 &pass,
                 &layout,
+                core,
                 sc,
-                &sc.tokens,
+                &core.batch_tokens,
                 ple_tokens,
                 soft,
                 logits,
@@ -3132,6 +3199,7 @@ impl Gemma4GraphExec {
                 ctx,
                 ane,
                 st,
+                core,
                 sc,
                 m,
                 logits,
@@ -3150,8 +3218,9 @@ impl Gemma4GraphExec {
                 ctx,
                 &pass,
                 &layout,
+                core,
                 sc,
-                &sc.tokens,
+                &core.batch_tokens,
                 ple_tokens,
                 soft,
                 logits,
@@ -3185,6 +3254,7 @@ impl Gemma4GraphExec {
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         layout: &ExecLayout<'_>,
+        core: &UnifiedScratch,
         sc: &Gemma4GraphScratch,
         tokens: &Tensor,
         ple_tokens: Option<&Tensor>,
@@ -3265,9 +3335,10 @@ impl Gemma4GraphExec {
         if layers.end == cfg.n_layer {
             for run in layout.as_slice() {
                 let last = sc.h_row(run.offset + run.len - 1, cfg.hidden)?;
-                g4::copy(ctx, pass, &last, &run.state.h_last, cfg.hidden)?;
+                let h_last = run.state.core.aux_tensor(cfg.n_layer)?;
+                g4::copy(ctx, pass, &last, h_last, cfg.hidden)?;
             }
-            self.encode_head(ctx, pass, sc, m, logits, out_logits)?;
+            self.encode_head(ctx, pass, core, sc, m, logits, out_logits)?;
         }
         Ok(())
     }
@@ -3336,26 +3407,29 @@ impl Gemma4GraphExec {
         pass.memory_barrier()?;
 
         let sessions = layout.sessions;
+        let swa = cfg.swa[kv_il];
         let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
         for (run, within) in layout.chunks(turn) {
-            let c = &run.state.layers[kv_il];
+            let (k_cache, v_cache) = run.state.core.row_major_kv(kv_il)?;
+            let slots =
+                if swa { self.swa_ring_slots } else { run.state.core.capacity() };
             let a = AttnShape {
                 head_dim: d,
                 heads: cfg.n_head,
                 kv_heads: cfg.n_head_kv[il],
-                ring: c.slots,
-                window: if c.swa { cfg.window } else { 0 },
-                k_cache: &c.k,
-                v_cache: &c.v,
+                ring: slots,
+                window: if swa { cfg.window } else { 0 },
+                k_cache,
+                v_cache,
                 k_rot: cfg.k_rot[il],
                 k_norm,
             };
-            let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
-            let pos = run.state.pos + within;
+            let layer_k_max = if swa { non_causal_k_max } else { 0 };
+            let pos = run.state.core.pos() + within;
             let off = run.offset;
             let n = run.len;
             let qo = sc.qo.view(off * qw, &[n * qw])?;
-            let freqs = (!c.swa).then_some(self.rope_freqs.as_ref()).flatten();
+            let freqs = (!swa).then_some(self.rope_freqs.as_ref()).flatten();
             if cfg.has_kv(il) {
                 if layer_k_max == 0 || within == 0 {
                     let count = if layer_k_max == 0 { n } else { m };
@@ -3434,32 +3508,56 @@ impl Gemma4GraphExec {
         }
         if sessions {
             pass.memory_barrier()?;
-            g4::attention_sessions(
-                ctx,
-                pass,
-                layout.as_slice().iter().map(|r| {
-                    let c = &r.state.layers[kv_il];
-                    (
-                        AttnShape {
-                            head_dim: d,
-                            heads: cfg.n_head,
-                            kv_heads: cfg.n_head_kv[il],
-                            ring: c.slots,
-                            window: if c.swa { cfg.window } else { 0 },
-                            k_cache: &c.k,
-                            v_cache: &c.v,
-                            k_rot: cfg.k_rot[il],
-                            k_norm,
-                        },
-                        r.state.pos,
-                        r.len,
-                    )
-                }),
-                &sc.qo,
-                &sc.partial,
-                &sc.heads,
-                q8,
-            )?;
+            let session_runs = layout.as_slice();
+            if !session_runs.is_empty() {
+                let (k0, v0) = session_runs[0].state.core.row_major_kv(kv_il)?;
+                let mut stack_kv = [(k0, v0); scheduling::DEFAULT_MAX_BATCH];
+                let mut heap_kv: Vec<(&Tensor, &Tensor)> = Vec::new();
+                let kv_slice: &[(&Tensor, &Tensor)] =
+                    if session_runs.len() <= stack_kv.len() {
+                        for (i, r) in session_runs.iter().enumerate().skip(1) {
+                            stack_kv[i] = r.state.core.row_major_kv(kv_il)?;
+                        }
+                        &stack_kv[..session_runs.len()]
+                    } else {
+                        heap_kv.reserve(session_runs.len());
+                        heap_kv.push((k0, v0));
+                        for r in &session_runs[1..] {
+                            heap_kv.push(r.state.core.row_major_kv(kv_il)?);
+                        }
+                        heap_kv.as_slice()
+                    };
+                g4::attention_sessions(
+                    ctx,
+                    pass,
+                    session_runs.iter().zip(kv_slice).map(|(r, &(k_cache, v_cache))| {
+                        let slots = if swa {
+                            self.swa_ring_slots
+                        } else {
+                            r.state.core.capacity()
+                        };
+                        (
+                            AttnShape {
+                                head_dim: d,
+                                heads: cfg.n_head,
+                                kv_heads: cfg.n_head_kv[il],
+                                ring: slots,
+                                window: if swa { cfg.window } else { 0 },
+                                k_cache,
+                                v_cache,
+                                k_rot: cfg.k_rot[il],
+                                k_norm,
+                            },
+                            r.state.core.pos(),
+                            r.len,
+                        )
+                    }),
+                    &sc.qo,
+                    &sc.partial,
+                    &sc.heads,
+                    q8,
+                )?;
+            }
             pass.memory_barrier()?;
         }
 
@@ -3752,6 +3850,7 @@ impl Gemma4GraphExec {
         ctx: &'a MetalContext,
         ane: &Gemma4AnePrefill,
         st: &Gemma4GraphState,
+        core: &UnifiedScratch,
         sc: &Gemma4GraphScratch,
         m: usize,
         logits: Logits,
@@ -3763,13 +3862,13 @@ impl Gemma4GraphExec {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let n = cfg.n_layer;
-        let pos0 = st.pos;
+        let pos0 = st.core.pos();
         ensure!((1..=sc.rows).contains(&m), "step of {m} rows exceeds {}", sc.rows);
         ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
         ensure!(
-            pos0 + m <= st.capacity,
+            pos0 + m <= st.core.capacity(),
             "state capacity {} for position {}",
-            st.capacity,
+            st.core.capacity(),
             pos0 + m
         );
 
@@ -3779,7 +3878,7 @@ impl Gemma4GraphExec {
             crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
         let mut pass = begin_pass(ctx)?;
 
-        g4::embed(ctx, &pass, &self.embed, &sc.tokens, &sc.x, m, self.embed_scale)?;
+        g4::embed(ctx, &pass, &self.embed, &core.batch_tokens, &sc.x, m, self.embed_scale)?;
         if let Some((soft_f32, dst_rows, n_soft)) = soft
             && n_soft > 0
         {
@@ -3790,7 +3889,7 @@ impl Gemma4GraphExec {
         }
         pass.memory_barrier()?;
         if let (Some(ple_w), Some(ple_sc)) = (&self.ple, &sc.ple) {
-            let pt = ple_tokens.unwrap_or(&sc.tokens);
+            let pt = ple_tokens.unwrap_or(&core.batch_tokens);
             let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
             g4::embed(ctx, &pass, &ple_w.tok_embd, pt, &ple_sc.tok, m, tok_scale)?;
             self.proj(ctx, &pass, sc, &[(&ple_w.model_proj, &ple_sc.proj)], &sc.x, m)?;
@@ -3839,14 +3938,15 @@ impl Gemma4GraphExec {
                 ring.push(pass.commit()?)?;
                 pass = begin_pass(ctx)?;
             } else {
+                let h_last = st.core.aux_tensor(cfg.n_layer)?;
                 g4::copy(
                     ctx,
                     &pass,
                     &sc.h_row(m - 1, cfg.hidden)?,
-                    &st.h_last,
+                    h_last,
                     cfg.hidden,
                 )?;
-                self.encode_head(ctx, &pass, sc, m, logits, out_logits)?;
+                self.encode_head(ctx, &pass, core, sc, m, logits, out_logits)?;
                 tail(&pass)?;
                 ring.push(pass.commit()?)?;
                 return ring.wait_all();
@@ -3873,28 +3973,30 @@ impl Gemma4GraphExec {
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let kv_il = self.kv_source[il];
-        let c = &st.layers[kv_il];
+        let (k_cache, v_cache) = st.core.row_major_kv(kv_il)?;
+        let swa = cfg.swa[kv_il];
+        let slots = if swa { self.swa_ring_slots } else { st.core.capacity() };
         let k_norm = self.layers[kv_il]
             .k_norm
             .as_ref()
             .with_context(|| format!("kv source layer {kv_il} missing k_norm"))?;
         let (h, eps) = (cfg.hidden, cfg.rms_eps);
-        let pos0 = st.pos;
+        let pos0 = st.core.pos();
         let kw = cfg.kv_width(il);
         let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
         let a = AttnShape {
             head_dim: d,
             heads: cfg.n_head,
             kv_heads: cfg.n_head_kv[il],
-            ring: c.slots,
-            window: if c.swa { cfg.window } else { 0 },
-            k_cache: &c.k,
-            v_cache: &c.v,
+            ring: slots,
+            window: if swa { cfg.window } else { 0 },
+            k_cache,
+            v_cache,
             k_rot: cfg.k_rot[il],
             k_norm,
         };
-        let freqs = (!c.swa).then_some(self.rope_freqs.as_ref()).flatten();
-        let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
+        let freqs = (!swa).then_some(self.rope_freqs.as_ref()).flatten();
+        let layer_k_max = if swa { non_causal_k_max } else { 0 };
         let turn = ATTN_ROWS;
 
         // 1. Attention Q/K/V projections (ANE + concurrent GPU V or K overlap).
@@ -4490,6 +4592,7 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
+        core: &UnifiedScratch,
         sc: &Gemma4GraphScratch,
         m: usize,
         logits: Logits,
@@ -4499,7 +4602,7 @@ impl Gemma4GraphExec {
         if logits == Logits::None {
             return Ok(());
         }
-        let target = out_logits.unwrap_or(&sc.logits);
+        let target = out_logits.unwrap_or(&core.batch_logits);
         let (first, rows) = if logits == Logits::All { (0, m) } else { (m - 1, 1) };
         let head = self.lm_head.as_ref().unwrap_or(&self.embed);
         let chunk = k::gemv_max_rows(head.ty);
@@ -4516,140 +4619,25 @@ impl Gemma4GraphExec {
         Ok(())
     }
 
-    /// Encodes one or more preprocessed Gemma 4 vision inputs through the
-    /// loaded `gemma4v` vision tower, returning flat F32 soft tokens
-    /// `[total_soft * hidden]`.
-    fn encode_vision(
-        &self,
-        ctx: &MetalContext,
-        sc: &mut Gemma4GraphScratch,
-        inputs: &[&crate::embeddinggemma2::media::VisionInput],
-    ) -> Result<Vec<f32>> {
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mm = self
-            .mmproj
-            .as_ref()
-            .context("vision input provided, but no mmproj is loaded")?;
-        let tower =
-            mm.vision.as_ref().context("loaded mmproj has no vision encoder")?;
-        let v_sc = match &mut sc.vision {
-            Some(s) => s,
-            None => sc.vision.insert(tower.new_scratch(
-                ctx,
-                crate::embeddinggemma2::vision::MAX_VISION_PATCHES.min(4096),
-            )?),
-        };
-        tower.encode_batch(ctx, v_sc, inputs)
-    }
-
-    /// Encodes one or more preprocessed Gemma 4 log-mel audio chunks through
-    /// the loaded `gemma4a` Conformer tower, returning flat F32 soft tokens
-    /// `[total_soft * hidden]`.
-    fn encode_audio(
-        &self,
-        ctx: &MetalContext,
-        sc: &mut Gemma4GraphScratch,
-        chunks: &[crate::embeddinggemma2::media::AudioMelChunk],
-    ) -> Result<Vec<f32>> {
-        if chunks.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mm = self
-            .mmproj
-            .as_ref()
-            .context("audio input provided, but no mmproj is loaded")?;
-        let tower = mm.audio.as_ref().context("loaded mmproj has no audio encoder")?;
-        let a_sc = match &mut sc.audio {
-            Some(s) => s,
-            None => sc.audio.insert(tower.new_scratch(
-                ctx,
-                crate::embeddinggemma2::audio::DEFAULT_AUDIO_MAX_FRAMES,
-            )?),
-        };
-        let mut out = Vec::new();
-        for chunk in chunks {
-            let emb = tower.encode_chunk(ctx, a_sc, chunk)?;
-            out.extend_from_slice(&emb);
-        }
-        Ok(out)
-    }
-
-    /// Encodes multimodal items (images and/or audio clips) into `(span, f32_embeds)`
-    /// pairs sorted by prompt position, ready for [`Self::prefill_until_media`].
+    /// Encodes uncached multimodal items (images and/or audio clips) whose
+    /// prompt spans extend past `reused` into `(span, f32_embeds)` pairs
+    /// sorted by prompt position, ready for [`Self::prefill_until_media`].
     pub(crate) fn encode_media(
         &self,
         ctx: &MetalContext,
         scratch: &mut Gemma4GraphBatchScratch,
         media: &[PreparedMedia],
+        reused: usize,
     ) -> Result<Vec<(MediaSpan, Vec<f32>)>> {
-        let h = self.cfg.hidden;
-        let mut out: Vec<(MediaSpan, Vec<f32>)> = Vec::new();
-        let mut img_indices: Vec<usize> = Vec::new();
-        let mut img_refs: Vec<&crate::embeddinggemma2::media::VisionInput> = Vec::new();
-        for (idx, item) in media.iter().enumerate() {
-            if let MediaPayload::Image(v) = &item.payload {
-                img_indices.push(idx);
-                img_refs.push(v);
-            }
-        }
-        if !img_refs.is_empty() {
-            let all_embs = self.encode_vision(ctx, &mut scratch.scratch, &img_refs)?;
-            let mut off = 0usize;
-            for idx in img_indices {
-                let span = *media[idx]
-                    .spans
-                    .first()
-                    .with_context(|| format!("image media item {idx} has no span"))?;
-                let len = span
-                    .len
-                    .checked_mul(h)
-                    .context("vision embedding length overflow")?;
-                let end =
-                    off.checked_add(len).context("vision embedding offset overflow")?;
-                ensure!(
-                    end <= all_embs.len(),
-                    "vision encoder output truncated ({off} + {len} > {})",
-                    all_embs.len()
-                );
-                out.push((span, all_embs[off..end].to_vec()));
-                off = end;
-            }
-        }
-        for item in media {
-            if let MediaPayload::Audio(chunks) = &item.payload {
-                ensure!(
-                    chunks.len() == item.spans.len(),
-                    "audio chunk count ({}) != span count ({})",
-                    chunks.len(),
-                    item.spans.len()
-                );
-                for (chunk, &span) in chunks.iter().zip(&item.spans) {
-                    let emb = self.encode_audio(
-                        ctx,
-                        &mut scratch.scratch,
-                        std::slice::from_ref(chunk),
-                    )?;
-                    ensure!(
-                        emb.len() == span.len * h,
-                        "audio encoder output len {} != {} * {h}",
-                        emb.len(),
-                        span.len
-                    );
-                    out.push((span, emb));
-                }
-            }
-        }
-        out.sort_by_key(|(sp, _)| sp.start);
-        Ok(out)
+        self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused)
     }
 
-    /// Feeds `tokens` starting at `st.pos`, scattering overlapping multimodal
-    /// soft-token embeddings (`media`, in full-prompt coordinates) into layer 0's
-    /// residual, zeroing PLE token IDs on soft-token rows, and running each
-    /// non-causal image span (`span.non_causal && cfg.vision_non_causal()`) as
-    /// its own chunk with non-causal SWA attention.
+    /// Feeds `tokens` starting at `st.core.pos()`, scattering overlapping
+    /// multimodal soft-token embeddings (`media`, in full-prompt coordinates)
+    /// into layer 0's residual, zeroing PLE token IDs on soft-token rows, and
+    /// running each non-causal image span (`span.non_causal &&
+    /// cfg.vision_non_causal()`) as its own chunk with non-causal SWA
+    /// attention.
     ///
     /// Stops before the next chunk if `stop()` returns true; returns the number
     /// of tokens fed.
@@ -4658,6 +4646,7 @@ impl Gemma4GraphExec {
         &self,
         ctx: &MetalContext,
         st: &mut Gemma4GraphState,
+        core: &UnifiedScratch,
         sc: &mut Gemma4GraphScratch,
         tokens: &[u32],
         media: &[(MediaSpan, &[f32])],
@@ -4666,7 +4655,7 @@ impl Gemma4GraphExec {
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(!tokens.is_empty(), "empty prefill");
-        let pos0 = st.pos;
+        let pos0 = st.core.pos();
         let end = pos0 + tokens.len();
         let h = self.cfg.hidden;
 
@@ -4753,7 +4742,7 @@ impl Gemma4GraphExec {
                 }
             }
 
-            sc.stage_tokens(chunk)?;
+            sc.stage_tokens(core, chunk)?;
             let n_soft = chunk_soft_rows.len();
             if n_soft > 0 {
                 sc.stage_soft(ctx, &chunk_soft_f32, &chunk_soft_rows)?;
@@ -4765,7 +4754,7 @@ impl Gemma4GraphExec {
                 for &r in &chunk_soft_rows {
                     ple_toks[r as usize] = 0;
                 }
-                sc.stage_ple_tokens(&ple_toks)?;
+                sc.stage_ple_tokens(&ple_toks, core.vocab)?;
             }
 
             let logits = if last && (want_last_logits || draw.is_some()) {
@@ -4792,6 +4781,7 @@ impl Gemma4GraphExec {
             self.run_rows_ext(
                 ctx,
                 st,
+                core,
                 sc_ref,
                 m,
                 logits,
@@ -4801,12 +4791,12 @@ impl Gemma4GraphExec {
                 non_causal_k_max,
                 |pass| {
                     if let (true, Some(d)) = (last, draw) {
-                        let out = sc_ref.next_token.view(0, &[1])?;
+                        let out = core.next_token.view(0, &[1])?;
                         sample_f32(
                             ctx,
                             pass,
-                            &sc_ref.logits_last,
-                            sc_ref.sampler(),
+                            &core.logits,
+                            &core.sampler,
                             d.params,
                             d.step,
                             &out,
@@ -4815,7 +4805,7 @@ impl Gemma4GraphExec {
                     Ok(())
                 },
             )?;
-            st.pos += m;
+            st.core.advance(m);
             fed += m;
         }
         Ok(fed)
@@ -4834,10 +4824,11 @@ impl Gemma4GraphExec {
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(!tokens.is_empty(), "empty prefill");
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        state.ensure_capacity(ctx, state.core.pos() + tokens.len())?;
         self.prefill_with_media(
             ctx,
             state,
+            &scratch.core,
             &mut scratch.scratch,
             tokens,
             media,
@@ -4848,59 +4839,36 @@ impl Gemma4GraphExec {
     }
 }
 
-/// One layer's F16 K and V caches (`[slots][kv_heads][head_dim]`; K stores
-/// `k_rot` rotating pairs per head).
-pub(crate) struct LayerCache {
-    k: Tensor,
-    v: Tensor,
-    slots: usize,
-    swa: bool,
-}
-
-/// Host-resident snapshot of each sliding-window ring's last `window` rows (in
-/// chronological position order, fixed window-sized buffers) plus `h_last`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Snapshot of Gemma 4 sliding-window rings and `h_last`, backed by
+/// [`UnifiedSnapshot`].
+#[derive(Clone)]
 pub(crate) struct Gemma4GraphSnapshot {
-    window: usize,
-    pos: usize,
-    tensors: Vec<Vec<u8>>,
-    h_last: Vec<u8>,
+    pub(crate) core: UnifiedSnapshot,
 }
 
 impl Gemma4GraphSnapshot {
     /// Sequence position recorded by this snapshot.
     pub(crate) fn pos(&self) -> usize {
-        self.pos
+        self.core.pos()
     }
 
-    /// Fixed snapshot payload size in bytes (independent of `pos`).
+    /// Snapshot payload size in bytes across all snapshotted slots.
     pub(crate) fn bytes(&self) -> usize {
-        self.tensors.iter().map(Vec::len).sum::<usize>() + self.h_last.len()
+        self.core.bytes()
     }
 
     /// Disk serialization segment layout matching [`Gemma4GraphState::live_layout`].
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
-        let mut out = checkpoint::layout(self.pos, []);
-        for buf in &self.tensors {
-            let per_slot = buf.len() / self.window;
-            let bytes = self.pos.min(self.window) * per_slot;
-            out.push(Segment::host(&buf[..bytes]));
-        }
-        out.push(Segment::host(&self.h_last));
-        Ok(out)
+        self.core.layout()
     }
 }
 
-/// Per-session KV caches and position state for [`Gemma4GraphExec`].
+/// Per-session KV caches, `h_last`, and position state for [`Gemma4GraphExec`],
+/// backed by [`UnifiedState`].
 pub(crate) struct Gemma4GraphState {
-    pub(crate) pos: usize,
-    pub(crate) capacity: usize,
-    max_capacity: usize,
-    verified_end: usize,
-    layers: Vec<LayerCache>,
-    /// F32 `[hidden]`: post-norm hidden state of the last fed position.
-    h_last: Tensor,
-    window: usize,
+    pub(crate) core: UnifiedState,
+    /// Index of the trailing `AuxTensor` slot holding F32 `[hidden]` `h_last`.
+    h_last_idx: usize,
     /// Pending single-session verification pass, until `finish_speculation`.
     pub(crate) spec: Option<(usize, usize, Vec<u32>, usize, SamplingParams, usize)>,
     /// Last proposals whose kept distributions live in `Gemma4GraphDraft`.
@@ -4908,44 +4876,29 @@ pub(crate) struct Gemma4GraphState {
 }
 
 impl Gemma4GraphState {
-    fn new_with_ring(
+    fn new_from_plans(
         ctx: &MetalContext,
-        cfg: &Config,
+        plans: &[LayerStatePlan],
         capacity: usize,
         max_capacity: usize,
-        swa_ring_slots: usize,
     ) -> Result<Self> {
         ensure!(
             capacity <= max_capacity && max_capacity <= MAX_SEQ,
             "a session of {capacity} tokens exceeds max_capacity {max_capacity}"
         );
-        let layers = (0..cfg.n_kv_layers())
-            .map(|il| -> Result<LayerCache> {
-                let swa = cfg.swa[il];
-                let slots = if swa { swa_ring_slots } else { capacity };
-                Ok(LayerCache {
-                    k: Tensor::zeros(
-                        ctx,
-                        &[slots * cfg.k_cache_width(il)],
-                        DType::F16,
-                    )?,
-                    v: Tensor::zeros(ctx, &[slots * cfg.kv_width(il)], DType::F16)?,
-                    slots,
-                    swa,
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            pos: 0,
-            capacity,
-            max_capacity,
-            verified_end: 0,
-            layers,
-            h_last: Tensor::zeros(ctx, &[cfg.hidden], DType::F32)?,
-            window: cfg.window,
-            spec: None,
-            last_drafts: Vec::new(),
-        })
+        let h_last_idx = plans
+            .len()
+            .checked_sub(1)
+            .context("Gemma 4 state plans must include trailing h_last AuxTensor")?;
+        let core = UnifiedState::new(ctx, plans, capacity, max_capacity, false)?;
+        Ok(Self { core, h_last_idx, spec: None, last_drafts: Vec::new() })
+    }
+
+    /// Returns the F32 `[hidden]` post-norm hidden state tensor for the last
+    /// fed position.
+    #[allow(dead_code)]
+    pub(crate) fn h_last(&self) -> Result<&Tensor> {
+        self.core.aux_tensor(self.h_last_idx)
     }
 
     /// Preserves the furthest speculative ring write for `snapshot_at` while
@@ -4959,52 +4912,35 @@ impl Gemma4GraphState {
         kept: usize,
     ) -> Result<()> {
         if kept < rows {
-            let h = scratch.h_row(offset + kept - 1, self.h_last.numel())?;
-            host_copy(&h, &self.h_last, self.h_last.byte_len());
+            let h_last = self.core.aux_tensor(self.h_last_idx)?;
+            let h = scratch.h_row(offset + kept - 1, h_last.numel())?;
+            host_copy(&h, h_last, h_last.byte_len());
         }
-        self.verified_end = self.verified_end.max(pos0 + rows);
+        self.core.set_verified_end(pos0 + rows);
         self.last_drafts.clear();
         scratch.copy_drafts.clear();
         Ok(())
     }
 
-    fn rings(&self) -> impl Iterator<Item = (&Tensor, usize, usize)> {
-        self.layers
-            .iter()
-            .filter(|l| l.swa)
-            .flat_map(|l| [&l.k, &l.v].map(|t| (t, l.slots, t.byte_len() / l.slots)))
-    }
-
-    fn ring_snapshot(&self, pos: usize) -> Gemma4GraphSnapshot {
-        let mut tensors = Vec::new();
-        for (ring, slots, per_slot) in self.rings() {
-            let mut buf = vec![0u8; self.window * per_slot];
-            let plan = Ring { window: self.window, slots };
-            for (live, packed, bytes) in plan.transfers(pos, per_slot) {
-                copy_gpu_to_host_at(ring, live, &mut buf, packed, bytes);
-            }
-            tensors.push(buf);
-        }
-        let h_last_len = self.h_last.byte_len();
-        let mut h_last = vec![0u8; h_last_len];
-        copy_gpu_to_host_at(&self.h_last, 0, &mut h_last, 0, h_last_len);
-        Gemma4GraphSnapshot { window: self.window, pos, tensors, h_last }
-    }
-
     /// Current sequence position.
     pub(crate) fn position(&self) -> usize {
-        self.pos
+        self.core.pos()
+    }
+
+    /// Current per-token cache capacity.
+    #[allow(dead_code)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.core.capacity()
     }
 
     /// Advances the position cursor after a committed GPU pass.
     pub(crate) fn advance(&mut self, n: usize) {
-        self.pos += n;
+        self.core.advance(n);
     }
 
-    /// Resets the state to position 0.
+    /// Resets the state to position 0 and clears pending speculation state.
     pub(crate) fn reset(&mut self) -> Result<()> {
-        self.pos = 0;
-        self.verified_end = 0;
+        self.core.reset()?;
         self.spec = None;
         self.last_drafts.clear();
         Ok(())
@@ -5014,132 +4950,61 @@ impl Gemma4GraphState {
     /// most recent `window` positions, so callers rewinding past evicted rows
     /// should use [`Self::snapshot`] / [`Self::restore`] instead.
     pub(crate) fn truncate(&mut self, pos: usize) {
-        self.pos = self.pos.min(pos);
-        self.verified_end = self.verified_end.min(self.pos);
+        self.core.truncate(pos);
     }
 
-    /// Rewinds the state to `pos` (failing if `pos > self.pos`).
+    /// Rewinds the state to `pos` (failing if `pos > self.position()`).
     pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
-        ensure!(pos <= self.pos, "cannot rollback from {} to {pos}", self.pos);
-        self.pos = pos;
-        self.verified_end = pos;
-        Ok(())
+        self.core.rollback(pos)
     }
 
-    /// Grows global KV caches (doubling up to `max_capacity`) so at least
-    /// `tokens` positions fit.
+    /// Grows global KV caches (doubling up to `max_seq`) so at least `tokens`
+    /// positions fit.
     pub(crate) fn ensure_capacity(
         &mut self,
         ctx: &MetalContext,
         tokens: usize,
     ) -> Result<()> {
-        if tokens <= self.capacity {
-            return Ok(());
-        }
-        ensure!(
-            tokens <= self.max_capacity,
-            "a session of {tokens} tokens exceeds the {} rows this model serves",
-            self.max_capacity
-        );
-        let capacity =
-            tokens.max(self.capacity.saturating_mul(2)).min(self.max_capacity);
-        for l in &mut self.layers {
-            if l.swa {
-                continue;
-            }
-            let per_tok_k = l.k.numel() / l.slots;
-            let nk = Tensor::zeros(ctx, &[capacity * per_tok_k], DType::F16)?;
-            host_copy(&l.k, &nk, self.pos * per_tok_k * 2);
-            let per_tok_v = l.v.numel() / l.slots;
-            let nv = Tensor::zeros(ctx, &[capacity * per_tok_v], DType::F16)?;
-            host_copy(&l.v, &nv, self.pos * per_tok_v * 2);
-            *l = LayerCache { k: nk, v: nv, slots: capacity, swa: false };
-        }
-        self.capacity = capacity;
-        Ok(())
+        self.core.ensure_capacity(ctx, tokens)
     }
 
     /// Total live GPU bytes owned by this state.
     pub(crate) fn bytes(&self) -> usize {
-        self.layers.iter().map(|l| l.k.byte_len() + l.v.byte_len()).sum::<usize>()
-            + self.h_last.byte_len()
+        self.core.bytes()
     }
 
-    /// Captures a snapshot of all sliding-window rings and `h_last` at `self.pos`.
-    pub(crate) fn snapshot(&self, _ctx: &MetalContext) -> Result<Gemma4GraphSnapshot> {
-        Ok(self.ring_snapshot(self.pos))
+    /// Captures a snapshot of all sliding-window rings and `h_last` at the
+    /// current position.
+    pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<Gemma4GraphSnapshot> {
+        Ok(Gemma4GraphSnapshot { core: self.core.snapshot(ctx)? })
     }
 
     /// Captures a snapshot at an earlier `pos` if all sliding-window rings
     /// still retain its full window.
     pub(crate) fn snapshot_at(
         &self,
-        _ctx: &MetalContext,
+        ctx: &MetalContext,
         pos: usize,
         fed_from: usize,
     ) -> Result<Option<Gemma4GraphSnapshot>> {
-        let held = self.rings().all(|(_, slots, _)| {
-            Ring { window: self.window, slots }.holds(
-                self.pos,
-                fed_from,
-                pos,
-                self.verified_end.saturating_sub(self.pos),
-            )
-        });
-        Ok(held.then(|| self.ring_snapshot(pos)))
+        Ok(self
+            .core
+            .snapshot_at(ctx, pos, fed_from)?
+            .map(|core| Gemma4GraphSnapshot { core }))
     }
 
     /// Whether [`Self::snapshot_at`] can reconstruct historical windows.
     pub(crate) fn can_snapshot_at(&self) -> bool {
-        true
+        self.core.can_snapshot_at()
     }
 
     /// Restores the sliding-window rings, `h_last`, and position from `snapshot`.
     pub(crate) fn restore(
         &mut self,
-        _ctx: &MetalContext,
+        ctx: &MetalContext,
         snapshot: &Gemma4GraphSnapshot,
     ) -> Result<()> {
-        ensure!(
-            snapshot.pos <= self.capacity,
-            "snapshot pos {} past state capacity {}",
-            snapshot.pos,
-            self.capacity
-        );
-        ensure!(
-            snapshot.h_last.len() == self.h_last.byte_len(),
-            "snapshot h_last len {} != expected {}",
-            snapshot.h_last.len(),
-            self.h_last.byte_len()
-        );
-        let rings: Vec<_> = self.rings().collect();
-        ensure!(
-            rings.len() == snapshot.tensors.len(),
-            "snapshot ring count {} != expected {}",
-            snapshot.tensors.len(),
-            rings.len()
-        );
-        for ((ring, slots, per_slot), src) in rings.into_iter().zip(&snapshot.tensors) {
-            ensure!(
-                src.len() == self.window * per_slot,
-                "snapshot ring len {} != expected {}",
-                src.len(),
-                self.window * per_slot
-            );
-            let plan = Ring { window: self.window, slots };
-            for (live, packed, bytes) in plan.transfers(snapshot.pos, per_slot) {
-                copy_host_to_gpu_at(src, packed, ring, live, bytes);
-            }
-        }
-        copy_host_to_gpu_at(
-            &snapshot.h_last,
-            0,
-            &self.h_last,
-            0,
-            self.h_last.byte_len(),
-        );
-        self.pos = snapshot.pos;
-        self.verified_end = snapshot.pos;
+        self.core.restore(ctx, &snapshot.core)?;
         self.spec = None;
         self.last_drafts.clear();
         Ok(())
@@ -5147,17 +5012,7 @@ impl Gemma4GraphState {
 
     /// Disk serialization layout of the live sliding-window rings and `h_last`.
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
-        let mut out = checkpoint::layout(self.pos, []);
-        for (t, slots, _) in self.rings() {
-            checkpoint::push_ring(
-                &mut out,
-                t,
-                self.pos,
-                Ring { window: self.window, slots },
-            );
-        }
-        out.push(Segment::tensor(&self.h_last));
-        Ok(out)
+        self.core.live_layout()
     }
 
     /// Visits global-layer KV prefix rows for disk session tier persistence.
@@ -5167,13 +5022,7 @@ impl Gemma4GraphState {
         written: usize,
         visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
-        ensure!(tokens <= written, "prefix tokens {tokens} exceeds written {written}");
-        for l in self.layers.iter().filter(|l| !l.swa) {
-            for t in [&l.k, &l.v] {
-                visitor.rows(t, 0, tokens, written - tokens, t.numel() / l.slots)?;
-            }
-        }
-        Ok(())
+        self.core.visit_prefix(tokens, written, visitor)
     }
 
     /// Copies the first `tokens` global KV rows from `from` into `self`.
@@ -5183,16 +5032,7 @@ impl Gemma4GraphState {
         from: &Self,
         tokens: usize,
     ) -> Result<()> {
-        ensure!(tokens <= from.pos, "prefix of {tokens} from a state at {}", from.pos);
-        self.ensure_capacity(ctx, tokens)?;
-        for (dst, src) in self.layers.iter().zip(&from.layers) {
-            if src.swa {
-                continue;
-            }
-            host_copy(&src.k, &dst.k, tokens * (src.k.numel() / src.slots) * 2);
-            host_copy(&src.v, &dst.v, tokens * (src.v.numel() / src.slots) * 2);
-        }
-        Ok(())
+        self.core.copy_prefix_from(ctx, &from.core, tokens)
     }
 }
 
@@ -5217,12 +5057,12 @@ struct PleScratch {
     p: Tensor,
 }
 
-/// Reusable per-step intermediates for up to `rows` prefill rows and
-/// `verify_rows` exact-GEMV rows.
+/// Gemma 4-specific per-step intermediates for up to `rows` prefill rows and
+/// `verify_rows` exact-GEMV rows. Common token, logit, draw, sampler, and
+/// multimodal encoder scratch lives on [`UnifiedScratch`].
 pub(crate) struct Gemma4GraphScratch {
     rows: usize,
     verify_rows: usize,
-    pub(crate) tokens: Tensor,
     x: Tensor,
     h: Tensor,
     xb: Tensor,
@@ -5250,21 +5090,12 @@ pub(crate) struct Gemma4GraphScratch {
     ple: Option<PleScratch>,
     partial: Tensor,
     chunks: usize,
-    pub(crate) logits: Tensor,
-    pub(crate) logits_last: Tensor,
-    pub(crate) sampler: SamplerScratch,
-    pub(crate) session_samplers: Vec<SamplerScratch>,
-    pub(crate) next_token: Tensor,
-    pub(crate) draws: Tensor,
     /// External `ContextCopy` drafts staged by `set_copy_draft_dists`.
     pub(crate) copy_drafts: Vec<u32>,
-    /// Lazy multimodal encoder workspaces and soft-token staging buffers
-    /// (allocated only when multimodal inputs are processed).
-    vision: Option<crate::embeddinggemma2::vision::VisionScratch>,
-    audio: Option<crate::embeddinggemma2::audio::AudioScratch>,
+    /// Lazy soft-token staging buffers (allocated only when multimodal inputs
+    /// are processed).
     soft_buf: Option<Tensor>,
     soft_rows: Option<Tensor>,
-    vocab: usize,
     hidden: usize,
 }
 
@@ -5329,7 +5160,6 @@ impl Gemma4GraphScratch {
             cfg.head_dim.max(cfg.head_dim_swa),
             chunks,
         );
-        let logits = f(verify_rows * cfg.vocab)?;
         let (qw, kvw) = (cfg.max_q_width(), cfg.max_kv_width());
         let moe_pool = if cfg.is_moe() {
             g4::MoeGroupScratch::pool_len(m, cfg.n_expert_used, cfg.ff_expert, h)
@@ -5385,8 +5215,6 @@ impl Gemma4GraphScratch {
         Ok(Self {
             rows: m,
             verify_rows,
-            logits_last: logits.view(0, &[cfg.vocab])?,
-            tokens: Tensor::zeros(ctx, &[m], DType::U32)?,
             x: f(m * h)?,
             h: hb.clone(),
             xb: Tensor::zeros(
@@ -5422,26 +5250,22 @@ impl Gemma4GraphScratch {
             ple,
             partial: f(partial)?,
             chunks,
-            logits,
-            sampler: SamplerScratch::new(ctx, cfg.vocab)?,
-            session_samplers: Vec::new(),
-            next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
-            draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
             copy_drafts: Vec::new(),
-            vision: None,
-            audio: None,
             soft_buf: None,
             soft_rows: None,
-            vocab: cfg.vocab,
             hidden: cfg.hidden,
         })
     }
 
-    /// Grows exact-GEMV and readback buffers to [`k::GEMV_MAX_ROWS_WIDE`] for
-    /// multi-session packed batches.
-    pub(crate) fn reserve_packed_rows(&mut self, ctx: &MetalContext) -> Result<()> {
+    /// Grows exact-GEMV and shared readback buffers to
+    /// [`k::GEMV_MAX_ROWS_WIDE`] for multi-session packed batches.
+    pub(crate) fn reserve_packed_rows(
+        &mut self,
+        ctx: &MetalContext,
+        core: &mut UnifiedScratch,
+    ) -> Result<()> {
         let width = k::GEMV_MAX_ROWS_WIDE;
-        let old = self.draws.numel();
+        let old = core.batch_draws.numel();
         if old >= width || self.rows < width {
             return Ok(());
         }
@@ -5460,9 +5284,10 @@ impl Gemma4GraphScratch {
         if self.chunks == 1 {
             grow(&mut self.partial)?;
         }
-        grow(&mut self.logits)?;
-        self.logits_last = self.logits.view(0, &[self.vocab])?;
-        grow(&mut self.draws)
+        core.batch_logits = Tensor::zeros(ctx, &[width, core.vocab], DType::F32)?;
+        core.logits = core.batch_logits.view(0, &[core.vocab])?;
+        core.batch_draws = Tensor::zeros(ctx, &[width], DType::U32)?;
+        Ok(())
     }
 
     /// Exact-GEMV width currently active for single-sequence steps.
@@ -5478,7 +5303,12 @@ impl Gemma4GraphScratch {
 
     /// Maximum packed verify rows that fit preallocated attention partials at
     /// key end `end`.
-    pub(crate) fn packed_rows_at(&self, cfg: &Config, end: usize) -> usize {
+    pub(crate) fn packed_rows_at(
+        &self,
+        cfg: &Config,
+        core: &UnifiedScratch,
+        end: usize,
+    ) -> usize {
         let chunks = end.max(1).div_ceil(g4::ATTN_CHUNK);
         if chunks > self.chunks {
             return 0;
@@ -5489,23 +5319,31 @@ impl Gemma4GraphScratch {
             cfg.head_dim.max(cfg.head_dim_swa),
             chunks,
         );
-        self.draws.numel().min(self.partial.numel() / stride)
+        core.batch_draws.numel().min(self.partial.numel() / stride)
     }
 
-    /// Stages token IDs into `self.tokens`.
-    pub(crate) fn stage_tokens(&self, tokens: &[u32]) -> Result<()> {
+    /// Stages token IDs into `core.batch_tokens`.
+    pub(crate) fn stage_tokens(
+        &self,
+        core: &UnifiedScratch,
+        tokens: &[u32],
+    ) -> Result<()> {
         ensure!(
             tokens.len() <= self.rows,
             "run of {} tokens exceeds scratch rows {}",
             tokens.len(),
             self.rows
         );
-        check_tokens(tokens, self.vocab)?;
-        write_u32s(&self.tokens, tokens)
+        check_tokens(tokens, core.vocab)?;
+        write_u32s(&core.batch_tokens, tokens)
     }
 
     /// Stages per-row PLE token overrides (`0` on multimodal soft-token rows).
-    pub(crate) fn stage_ple_tokens(&self, tokens: &[u32]) -> Result<Option<&Tensor>> {
+    pub(crate) fn stage_ple_tokens(
+        &self,
+        tokens: &[u32],
+        vocab: usize,
+    ) -> Result<Option<&Tensor>> {
         let Some(ple) = &self.ple else {
             return Ok(None);
         };
@@ -5515,7 +5353,7 @@ impl Gemma4GraphScratch {
             tokens.len(),
             self.rows
         );
-        check_tokens(tokens, self.vocab)?;
+        check_tokens(tokens, vocab)?;
         write_u32s(&ple.tokens, tokens)?;
         Ok(Some(&ple.tokens))
     }
@@ -5558,47 +5396,65 @@ impl Gemma4GraphScratch {
     pub(crate) fn h_row(&self, row: usize, hidden: usize) -> Result<Tensor> {
         self.h.view(row * hidden, &[hidden])
     }
-
-    /// The active sampler scratch.
-    #[allow(dead_code)]
-    pub(crate) fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
-    }
-
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.sampler.reset_counts();
-    }
 }
 
-/// Scratch wrapper implementing [`rows::BatchScratch`] for continuous batching
-/// through [`rows::DeviceGraph`].
+/// Scratch wrapper composing the shared [`UnifiedScratch`] core with Gemma 4's
+/// op-specific [`Gemma4GraphScratch`] for continuous batching through
+/// [`rows::DeviceGraph`].
 pub(crate) struct Gemma4GraphBatchScratch {
+    pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Gemma4GraphScratch,
 }
 
 impl Gemma4GraphBatchScratch {
-    /// Allocates batching scratch sized for `exec` and `capacity` tokens.
+    /// Allocates shared scratch and Gemma 4 op scratch sized for `exec` and
+    /// states up to `capacity` tokens.
+    ///
+    /// Allocates a 2-slot `next_token` buffer for pipelined GPU decode and a
+    /// `max_run_rows()`-length `batch_tokens` buffer shared by prefill chunks
+    /// and batched decode/verify passes.
     pub(crate) fn new(
         ctx: &MetalContext,
         exec: &Gemma4GraphExec,
         capacity: usize,
     ) -> Result<Self> {
-        Ok(Self { scratch: exec.new_scratch(ctx, capacity)? })
+        let vocab = exec.cfg.vocab;
+        let verify_rows = exec.verify_max_rows;
+        let rows = exec.max_run_rows();
+        let max_batch = exec.max_batch_rows();
+        let next_token = Tensor::zeros(ctx, &[2], DType::U32)?;
+        let batch_tokens = Tensor::zeros(ctx, &[rows], DType::U32)?;
+        let batch_logits = Tensor::zeros(ctx, &[verify_rows, vocab], DType::F32)?;
+        let batch_draws = Tensor::zeros(ctx, &[verify_rows], DType::U32)?;
+        let logits = batch_logits.view(0, &[vocab])?;
+        let sampler = SamplerScratch::new(ctx, vocab)?;
+        let core = UnifiedScratch::from_parts(
+            vocab,
+            max_batch,
+            next_token,
+            logits,
+            batch_tokens,
+            batch_logits,
+            batch_draws,
+            sampler,
+        );
+        let scratch = exec.new_scratch(ctx, capacity)?;
+        Ok(Self { core, scratch })
+    }
+
+    /// Resets per-request sampler state (repetition histogram) when idle.
+    pub(crate) fn begin_request(&self) {
+        self.core.begin_request();
     }
 
     /// Shared I/O buffers used by [`rows::DeviceGraph`].
     pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::Buffers {
-            tokens: &self.scratch.tokens,
-            logits: &self.scratch.logits,
-            draws: &self.scratch.draws,
-        }
+        rows::BatchScratch::buffers(&self.core)
     }
 
     /// Returns the persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        self.scratch.session_samplers.get(slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 
     /// Ensures `slots` persistent session samplers exist (and reserves packed
@@ -5606,47 +5462,39 @@ impl Gemma4GraphBatchScratch {
     pub(crate) fn resize_session_slots(
         &mut self,
         ctx: &MetalContext,
-        exec: &Gemma4GraphExec,
         slots: usize,
     ) -> Result<()> {
-        if slots > 1 && exec.max_batch_rows() > 1 {
-            self.scratch.reserve_packed_rows(ctx)?;
+        if slots > 1 && self.core.max_batch > 1 {
+            self.scratch.reserve_packed_rows(ctx, &mut self.core)?;
         }
-        scheduling::resize_slots(&mut self.scratch.session_samplers, slots, || {
-            SamplerScratch::new(ctx, exec.cfg.vocab)
-        })
+        self.core.resize_session_slots(ctx, slots)
     }
 
-    /// Moves sampler penalty counts between the engine slot and a batch slot.
+    /// Moves sampler penalty counts between the engine slot and a batch slot,
+    /// reserving packed GEMV buffers first when growing past one batch slot.
     pub(crate) fn move_sampler_counts(
         &mut self,
         ctx: &MetalContext,
-        exec: &Gemma4GraphExec,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
         if let CountsSlot::Batch(i) = to
-            && self.scratch.session_samplers.get(i).is_none()
-            && i < exec.max_batch_rows()
+            && i >= self.core.session_samplers.len()
+            && i < self.core.max_batch
         {
-            self.resize_session_slots(ctx, exec, i + 1)?;
+            self.resize_session_slots(ctx, i + 1)?;
         }
-        scheduling::swap_session_sampler(
-            &mut self.scratch.sampler,
-            &mut self.scratch.session_samplers,
-            from,
-            to,
-        )
+        self.core.move_sampler_counts(ctx, from, to)
     }
 }
 
 impl rows::BatchScratch for Gemma4GraphBatchScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
-        Gemma4GraphBatchScratch::buffers(self)
+        self.core.buffers()
     }
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        Gemma4GraphBatchScratch::sampler_at(self, slot)
+        self.core.sampler_at(slot)
     }
 }
 

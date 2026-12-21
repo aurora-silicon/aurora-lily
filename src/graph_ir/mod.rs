@@ -27,6 +27,7 @@ mod inkling2_exec;
 mod mistral5_exec;
 mod qwen4exp_exec;
 pub mod runner;
+pub(crate) mod scratch;
 pub(crate) mod state;
 pub(crate) mod vision;
 

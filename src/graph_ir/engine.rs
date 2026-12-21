@@ -59,6 +59,7 @@ use crate::graph_ir::runner::{
     GraphSpecState, LoadedGraph, LogitsMode, MAX_BATCH_ROWS, SessionRun, flush_pass,
     open_pass,
 };
+use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
 use crate::kernels::attention::KvFormat;
@@ -338,7 +339,7 @@ impl DecodeStateApi for GraphState {
     fn capacity(&self) -> usize {
         match &self.inner {
             GraphStateInner::Generic { capacity, .. } => *capacity,
-            GraphStateInner::Gemma4(s) => s.capacity,
+            GraphStateInner::Gemma4(s) => s.capacity(),
             GraphStateInner::Glimmer(s) => s.capacity(),
             GraphStateInner::Glm53(s) => s.capacity,
             GraphStateInner::Ds4(s) => s.capacity,
@@ -744,13 +745,7 @@ impl DecodeStateApi for GraphState {
 
 enum GraphScratchInner {
     Generic {
-        next_token: Tensor,
-        logits: Tensor,
-        batch_tokens: Tensor,
-        batch_draws: Tensor,
-        batch_logits: Tensor,
-        sampler: SamplerScratch,
-        session_samplers: Vec<SamplerScratch>,
+        core: UnifiedScratch,
         exec: RefCell<ExecScratch>,
         spec: RefCell<GraphSpecScratch>,
     },
@@ -769,49 +764,49 @@ pub struct GraphScratch {
     inner: GraphScratchInner,
 }
 
+impl GraphScratch {
+    fn core(&self) -> &UnifiedScratch {
+        match &self.inner {
+            GraphScratchInner::Generic { core, .. } => core,
+            GraphScratchInner::Gemma4(b) => &b.core,
+            GraphScratchInner::Glimmer(b) => &b.core,
+            GraphScratchInner::Glm53(b) => &b.core,
+            GraphScratchInner::Ds4(b) => &b.core,
+            GraphScratchInner::Qwen4Exp(b) => &b.core,
+            GraphScratchInner::Inkling2(b) => &b.core,
+            #[cfg(target_os = "linux")]
+            GraphScratchInner::Mistral5(b) => &b.core,
+        }
+    }
+
+    fn core_mut(&mut self) -> &mut UnifiedScratch {
+        match &mut self.inner {
+            GraphScratchInner::Generic { core, .. } => core,
+            GraphScratchInner::Gemma4(b) => &mut b.core,
+            GraphScratchInner::Glimmer(b) => &mut b.core,
+            GraphScratchInner::Glm53(b) => &mut b.core,
+            GraphScratchInner::Ds4(b) => &mut b.core,
+            GraphScratchInner::Qwen4Exp(b) => &mut b.core,
+            GraphScratchInner::Inkling2(b) => &mut b.core,
+            #[cfg(target_os = "linux")]
+            GraphScratchInner::Mistral5(b) => &mut b.core,
+        }
+    }
+}
+
 impl ScratchApi for GraphScratch {
     fn next_token(&self) -> &Tensor {
-        match &self.inner {
-            GraphScratchInner::Generic { next_token, .. } => next_token,
-            GraphScratchInner::Gemma4(b) => &b.scratch.next_token,
-            GraphScratchInner::Glimmer(b) => b.scratch().next_token(),
-            GraphScratchInner::Glm53(b) => &b.scratch.next_token,
-            GraphScratchInner::Ds4(b) => &b.scratch.next_token,
-            GraphScratchInner::Qwen4Exp(b) => b.scratch.next_token(),
-            GraphScratchInner::Inkling2(b) => b.scratch.next_token(),
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => &b.scratch.next_token,
-        }
+        &self.core().next_token
     }
 
     fn logits(&self) -> &Tensor {
-        match &self.inner {
-            GraphScratchInner::Generic { logits, .. } => logits,
-            GraphScratchInner::Gemma4(b) => &b.scratch.logits_last,
-            GraphScratchInner::Glimmer(b) => b.scratch().logits(),
-            GraphScratchInner::Glm53(b) => &b.scratch.logits_last,
-            GraphScratchInner::Ds4(b) => &b.scratch.logits_last,
-            GraphScratchInner::Qwen4Exp(b) => b.scratch.logits(),
-            GraphScratchInner::Inkling2(b) => b.scratch.logits(),
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => &b.scratch.logits,
-        }
+        &self.core().logits
     }
 
     fn begin_request(&self) {
-        match &self.inner {
-            GraphScratchInner::Generic { sampler, spec, .. } => {
-                sampler.reset_counts();
-                spec.borrow_mut().clear_copy_drafts();
-            }
-            GraphScratchInner::Gemma4(b) => b.scratch.begin_request(),
-            GraphScratchInner::Glimmer(b) => b.begin_request(),
-            GraphScratchInner::Glm53(b) => b.scratch.begin_request(),
-            GraphScratchInner::Ds4(b) => b.scratch.begin_request(),
-            GraphScratchInner::Qwen4Exp(b) => b.scratch.begin_request(),
-            GraphScratchInner::Inkling2(b) => b.scratch.begin_request(),
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => b.scratch.begin_request(),
+        self.core().begin_request();
+        if let GraphScratchInner::Generic { spec, .. } = &self.inner {
+            spec.borrow_mut().clear_copy_drafts();
         }
     }
 }
@@ -1102,7 +1097,7 @@ impl Persistence for GraphModel {
                 GraphSnapshotInner::Generic { pos, gdn, dflash2: None }
             }
             GraphBackend::Gemma4(exec) => {
-                GraphSnapshotInner::Gemma4(exec.read_snapshot(r)?)
+                GraphSnapshotInner::Gemma4(exec.read_snapshot(ctx, r)?)
             }
             GraphBackend::Glimmer(exec) => {
                 GraphSnapshotInner::Glimmer(exec.read_snapshot(ctx, r)?)
@@ -1370,15 +1365,7 @@ impl Speculation for GraphModel {
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
-            ) => exec.draft_initial(
-                ctx,
-                st,
-                &mut b.scratch,
-                first,
-                drafts,
-                params,
-                step0,
-            ),
+            ) => exec.draft_initial(ctx, st, b, first, drafts, params, step0),
             (
                 GraphBackend::Glimmer(exec),
                 GraphStateInner::Glimmer(st),
@@ -1388,41 +1375,17 @@ impl Speculation for GraphModel {
                 GraphBackend::Glm53(exec),
                 GraphStateInner::Glm53(st),
                 GraphScratchInner::Glm53(b),
-            ) => exec.draft_initial(
-                ctx,
-                st,
-                &mut b.scratch,
-                first,
-                drafts,
-                params,
-                step0,
-            ),
+            ) => exec.draft_initial(ctx, st, b, first, drafts, params, step0),
             (
                 GraphBackend::Ds4(exec),
                 GraphStateInner::Ds4(st),
                 GraphScratchInner::Ds4(b),
-            ) => exec.draft_initial(
-                ctx,
-                st,
-                &mut b.scratch,
-                first,
-                drafts,
-                params,
-                step0,
-            ),
+            ) => exec.draft_initial(ctx, st, b, first, drafts, params, step0),
             (
                 GraphBackend::Qwen4Exp(exec),
                 GraphStateInner::Qwen4Exp(st),
                 GraphScratchInner::Qwen4Exp(b),
-            ) => exec.draft_initial(
-                ctx,
-                st,
-                &mut b.scratch,
-                first,
-                drafts,
-                params,
-                step0,
-            ),
+            ) => exec.draft_initial(ctx, st, b, first, drafts, params, step0),
             (
                 GraphBackend::Inkling2(exec),
                 GraphStateInner::Inkling2(st),
@@ -1441,15 +1404,7 @@ impl Speculation for GraphModel {
                 GraphBackend::Mistral5(exec),
                 GraphStateInner::Mistral5(st),
                 GraphScratchInner::Mistral5(b),
-            ) => exec.draft_initial(
-                ctx,
-                st,
-                &mut b.scratch,
-                first,
-                drafts,
-                params,
-                step0,
-            ),
+            ) => exec.draft_initial(ctx, st, b, first, drafts, params, step0),
             _ => bail!("graph_ir backend/state/scratch mismatch during draft_initial"),
         }
     }
@@ -1509,13 +1464,7 @@ impl Speculation for GraphModel {
                     capacity,
                     ..
                 },
-                GraphScratchInner::Generic {
-                    batch_logits,
-                    sampler,
-                    exec,
-                    spec: spec_sc,
-                    ..
-                },
+                GraphScratchInner::Generic { core, exec, spec: spec_sc },
             ) => {
                 let exec = exec.get_mut();
                 exec.ensure_splits(ctx, graph, *capacity)?;
@@ -1526,8 +1475,8 @@ impl Speculation for GraphModel {
                     pos,
                     self.max_seq,
                     exec,
-                    batch_logits,
-                    sampler,
+                    &core.batch_logits,
+                    &core.sampler,
                     spec,
                     spec_sc.get_mut(),
                     pending,
@@ -1541,16 +1490,7 @@ impl Speculation for GraphModel {
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
-            ) => exec.verify(
-                ctx,
-                st,
-                &mut b.scratch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            ),
+            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
             (
                 GraphBackend::Glimmer(exec),
                 GraphStateInner::Glimmer(st),
@@ -1562,73 +1502,28 @@ impl Speculation for GraphModel {
                 GraphBackend::Glm53(exec),
                 GraphStateInner::Glm53(st),
                 GraphScratchInner::Glm53(b),
-            ) => exec.verify(
-                ctx,
-                st,
-                &mut b.scratch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            ),
+            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
             (
                 GraphBackend::Ds4(exec),
                 GraphStateInner::Ds4(st),
                 GraphScratchInner::Ds4(b),
-            ) => exec.verify(
-                ctx,
-                st,
-                &mut b.scratch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            ),
+            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
             (
                 GraphBackend::Qwen4Exp(exec),
                 GraphStateInner::Qwen4Exp(st),
                 GraphScratchInner::Qwen4Exp(b),
-            ) => exec.verify(
-                ctx,
-                st,
-                &mut b.scratch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            ),
+            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
             (
                 GraphBackend::Inkling2(exec),
                 GraphStateInner::Inkling2(st),
                 GraphScratchInner::Inkling2(b),
-            ) => exec.verify(
-                ctx,
-                st,
-                &mut b.scratch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            ),
+            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
             #[cfg(target_os = "linux")]
             (
                 GraphBackend::Mistral5(exec),
                 GraphStateInner::Mistral5(st),
                 GraphScratchInner::Mistral5(b),
-            ) => exec.verify(
-                ctx,
-                st,
-                &mut b.scratch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            ),
+            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
             _ => bail!("graph_ir backend/state/scratch mismatch during verify"),
         }
     }
@@ -1679,13 +1574,13 @@ impl Speculation for GraphModel {
             (
                 GraphBackend::Generic(graph),
                 GraphStateInner::Generic { gdn_states, spec, pos, .. },
-                GraphScratchInner::Generic { sampler, spec: spec_sc, .. },
+                GraphScratchInner::Generic { core, spec: spec_sc, .. },
             ) => graph.finish_speculation(
                 ctx,
                 gdn_states,
                 pos,
                 self.max_seq,
-                sampler,
+                &core.sampler,
                 spec,
                 spec_sc.get_mut(),
                 accepted,
@@ -1696,14 +1591,7 @@ impl Speculation for GraphModel {
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
-            ) => exec.finish_speculation(
-                ctx,
-                st,
-                &mut b.scratch,
-                accepted,
-                propose,
-                draft,
-            ),
+            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
             (
                 GraphBackend::Glimmer(exec),
                 GraphStateInner::Glimmer(st),
@@ -1713,63 +1601,28 @@ impl Speculation for GraphModel {
                 GraphBackend::Glm53(exec),
                 GraphStateInner::Glm53(st),
                 GraphScratchInner::Glm53(b),
-            ) => exec.finish_speculation(
-                ctx,
-                st,
-                &mut b.scratch,
-                accepted,
-                propose,
-                draft,
-            ),
+            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
             (
                 GraphBackend::Ds4(exec),
                 GraphStateInner::Ds4(st),
                 GraphScratchInner::Ds4(b),
-            ) => exec.finish_speculation(
-                ctx,
-                st,
-                &mut b.scratch,
-                accepted,
-                propose,
-                draft,
-            ),
+            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
             (
                 GraphBackend::Qwen4Exp(exec),
                 GraphStateInner::Qwen4Exp(st),
                 GraphScratchInner::Qwen4Exp(b),
-            ) => exec.finish_speculation(
-                ctx,
-                st,
-                &mut b.scratch,
-                accepted,
-                propose,
-                draft,
-            ),
+            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
             (
                 GraphBackend::Inkling2(exec),
                 GraphStateInner::Inkling2(st),
                 GraphScratchInner::Inkling2(b),
-            ) => exec.finish_speculation(
-                ctx,
-                st,
-                &mut b.scratch,
-                accepted,
-                propose,
-                draft,
-            ),
+            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
             #[cfg(target_os = "linux")]
             (
                 GraphBackend::Mistral5(exec),
                 GraphStateInner::Mistral5(st),
                 GraphScratchInner::Mistral5(b),
-            ) => exec.finish_speculation(
-                ctx,
-                st,
-                &mut b.scratch,
-                accepted,
-                propose,
-                draft,
-            ),
+            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
             _ => bail!(
                 "graph_ir backend/state/scratch mismatch during finish_speculation"
             ),
@@ -1851,21 +1704,14 @@ impl GraphModel {
                     capacity,
                     ..
                 },
-                GraphScratchInner::Generic {
-                    next_token,
-                    logits,
-                    sampler,
-                    exec,
-                    spec: spec_sc,
-                    ..
-                },
+                GraphScratchInner::Generic { core, exec, spec: spec_sc },
             ) => {
                 let exec = exec.get_mut();
                 let spec_sc = spec_sc.get_mut();
                 exec.ensure_splits(ctx, graph, *capacity)?;
                 prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                     let need_logits = last && draw.is_some();
-                    let logits_view = logits.view(0, &[1, vocab])?;
+                    let logits_view = core.logits.view(0, &[1, vocab])?;
                     let mut pass = None;
                     let mut pending = std::collections::VecDeque::new();
                     if graph.has_dflash2() {
@@ -1933,11 +1779,11 @@ impl GraphModel {
                         sample_f32(
                             ctx,
                             p,
-                            logits,
-                            sampler,
+                            &core.logits,
+                            &core.sampler,
                             d.params,
                             d.step,
-                            &next_token.view(0, &[1])?,
+                            &core.next_token.view(0, &[1])?,
                         )?;
                     }
                     flush_pass(&mut pass)?;
@@ -1953,17 +1799,17 @@ impl GraphModel {
                 GraphScratchInner::Gemma4(b),
             ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                 let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, &mut b.scratch, part, need_logits)?;
+                exec.prefill(ctx, st, b, part, need_logits)?;
                 if last && let Some(d) = draw {
                     let p = ctx.begin_concurrent()?;
                     sample_f32(
                         ctx,
                         &p,
-                        &b.scratch.logits_last,
-                        &b.scratch.sampler,
+                        &b.core.logits,
+                        &b.core.sampler,
                         d.params,
                         d.step,
-                        &b.scratch.next_token.view(0, &[1])?,
+                        &b.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -1981,11 +1827,11 @@ impl GraphModel {
                     sample_f32(
                         ctx,
                         &p,
-                        batch.scratch().logits(),
-                        batch.sampler(),
+                        &batch.core.logits,
+                        &batch.core.sampler,
                         d.params,
                         d.step,
-                        &batch.scratch().next_token().view(0, &[1])?,
+                        &batch.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -1997,17 +1843,17 @@ impl GraphModel {
                 GraphScratchInner::Glm53(b),
             ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                 let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, &mut b.scratch, part, need_logits)?;
+                exec.prefill(ctx, st, b, part, need_logits)?;
                 if last && let Some(d) = draw {
                     let p = ctx.begin_concurrent()?;
                     sample_f32(
                         ctx,
                         &p,
-                        &b.scratch.logits_last,
-                        &b.scratch.sampler,
+                        &b.core.logits,
+                        &b.core.sampler,
                         d.params,
                         d.step,
-                        &b.scratch.next_token.view(0, &[1])?,
+                        &b.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -2019,17 +1865,17 @@ impl GraphModel {
                 GraphScratchInner::Ds4(b),
             ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                 let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, &mut b.scratch, part, need_logits)?;
+                exec.prefill(ctx, st, b, part, need_logits)?;
                 if last && let Some(d) = draw {
                     let p = ctx.begin_concurrent()?;
                     sample_f32(
                         ctx,
                         &p,
-                        &b.scratch.logits_last,
-                        &b.scratch.sampler,
+                        &b.core.logits,
+                        &b.core.sampler,
                         d.params,
                         d.step,
-                        &b.scratch.next_token.view(0, &[1])?,
+                        &b.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -2041,17 +1887,17 @@ impl GraphModel {
                 GraphScratchInner::Qwen4Exp(b),
             ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                 let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, &mut b.scratch, part, need_logits)?;
+                exec.prefill(ctx, st, b, part, need_logits)?;
                 if last && let Some(d) = draw {
                     let p = ctx.begin_concurrent()?;
                     sample_f32(
                         ctx,
                         &p,
-                        &b.scratch.logits,
-                        &b.scratch.sampler,
+                        &b.core.logits,
+                        &b.core.sampler,
                         d.params,
                         d.step,
-                        &b.scratch.next_token.view(0, &[1])?,
+                        &b.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -2063,17 +1909,17 @@ impl GraphModel {
                 GraphScratchInner::Inkling2(b),
             ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                 let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, &mut b.scratch, part, need_logits)?;
+                exec.prefill(ctx, st, b, part, need_logits)?;
                 if last && let Some(d) = draw {
                     let p = ctx.begin_concurrent()?;
                     sample_f32(
                         ctx,
                         &p,
-                        &b.scratch.logits,
-                        &b.scratch.sampler,
+                        &b.core.logits,
+                        &b.core.sampler,
                         d.params,
                         d.step,
-                        &b.scratch.next_token.view(0, &[1])?,
+                        &b.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -2086,17 +1932,17 @@ impl GraphModel {
                 GraphScratchInner::Mistral5(b),
             ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                 let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, &mut b.scratch, part, need_logits)?;
+                exec.prefill(ctx, st, b, part, need_logits)?;
                 if last && let Some(d) = draw {
                     let p = ctx.begin_concurrent()?;
                     sample_f32(
                         ctx,
                         &p,
-                        &b.scratch.logits,
-                        &b.scratch.sampler,
+                        &b.core.logits,
+                        &b.core.sampler,
                         d.params,
                         d.step,
-                        &b.scratch.next_token.view(0, &[1])?,
+                        &b.core.next_token.view(0, &[1])?,
                     )?;
                     p.commit_wait()?;
                 }
@@ -2230,20 +2076,12 @@ impl Prefill for GraphModel {
         media: &[crate::engine::media::PreparedMedia],
         reused: usize,
     ) -> Result<Vec<(crate::engine::media::MediaSpan, Vec<f32>)>> {
-        let uncached: Vec<crate::engine::media::PreparedMedia> = media
-            .iter()
-            .filter(|item| item.spans.iter().any(|sp| sp.end() > reused))
-            .cloned()
-            .collect();
-        if uncached.is_empty() {
-            return Ok(Vec::new());
-        }
         match (&self.backend, &mut scratch.inner) {
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(sc)) => {
-                exec.encode_media(ctx, sc, &uncached)
+                exec.encode_media(ctx, sc, media, reused)
             }
             (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(sc)) => {
-                exec.encode_media(ctx, sc, &uncached)
+                exec.encode_media(ctx, sc, media, reused)
             }
             _ => bail!("this model has no multimodal towers loaded"),
         }
@@ -2276,42 +2114,11 @@ impl Prefill for GraphModel {
 
 impl rows::BatchScratch for GraphScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
-        match &self.inner {
-            GraphScratchInner::Generic {
-                batch_tokens,
-                batch_logits,
-                batch_draws,
-                ..
-            } => rows::Buffers {
-                tokens: batch_tokens,
-                logits: batch_logits,
-                draws: batch_draws,
-            },
-            GraphScratchInner::Gemma4(b) => b.buffers(),
-            GraphScratchInner::Glimmer(b) => b.buffers(),
-            GraphScratchInner::Glm53(b) => b.buffers(),
-            GraphScratchInner::Ds4(b) => b.buffers(),
-            GraphScratchInner::Qwen4Exp(b) => b.buffers(),
-            GraphScratchInner::Inkling2(b) => b.buffers(),
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => b.buffers(),
-        }
+        rows::BatchScratch::buffers(self.core())
     }
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        match &self.inner {
-            GraphScratchInner::Generic { session_samplers, .. } => {
-                session_samplers.get(slot)
-            }
-            GraphScratchInner::Gemma4(b) => b.sampler_at(slot),
-            GraphScratchInner::Glimmer(b) => b.sampler_at(slot),
-            GraphScratchInner::Glm53(b) => b.sampler_at(slot),
-            GraphScratchInner::Ds4(b) => b.sampler_at(slot),
-            GraphScratchInner::Qwen4Exp(b) => b.sampler_at(slot),
-            GraphScratchInner::Inkling2(b) => b.sampler_at(slot),
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => b.sampler_at(slot),
-        }
+        rows::BatchScratch::sampler_at(self.core(), slot)
     }
 }
 
@@ -2326,7 +2133,7 @@ impl rows::DeviceGraph for GraphModel {
         match (&self.backend, &sc.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphScratchInner::Generic { batch_logits, exec, spec, .. },
+                GraphScratchInner::Generic { core, exec, spec },
             ) => {
                 let mut runs = Vec::new();
                 let mut max_cap = 1usize;
@@ -2362,7 +2169,7 @@ impl rows::DeviceGraph for GraphModel {
                     &exec.borrow(),
                     Some(ids),
                     None,
-                    batch_logits,
+                    &core.batch_logits,
                     LogitsMode::All,
                     None,
                     df_aux,
@@ -2533,7 +2340,7 @@ impl Scheduling for GraphModel {
                 }
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
-                exec.max_verify_batch_rows(&b.scratch)
+                exec.max_verify_batch_rows(b)
             }
             (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(b)) => {
                 exec.max_verify_batch_rows(b)
@@ -2562,7 +2369,7 @@ impl Scheduling for GraphModel {
                 }
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
-                exec.verify_rows_at(&b.scratch, end)
+                exec.verify_rows_at(b, end)
             }
             (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(b)) => {
                 exec.verify_rows_at(b, end)
@@ -2599,15 +2406,7 @@ impl Scheduling for GraphModel {
         match (&self.backend, &mut sc.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphScratchInner::Generic {
-                    batch_tokens,
-                    batch_draws,
-                    batch_logits,
-                    session_samplers,
-                    exec,
-                    spec,
-                    ..
-                },
+                GraphScratchInner::Generic { core, exec, spec },
             ) => {
                 let slots = self
                     .max_batch_rows()
@@ -2659,11 +2458,7 @@ impl Scheduling for GraphModel {
                     ids.iter().all(|&id| (id as usize) < vocab),
                     "invalid verification token"
                 );
-                crate::engine::scheduling::resize_slots(
-                    session_samplers,
-                    last_slot + 1,
-                    || SamplerScratch::new(ctx, vocab),
-                )?;
+                core.resize_session_slots(ctx, last_slot + 1)?;
                 for b in blocks.iter_mut() {
                     if let GraphStateInner::Generic {
                         gdn_states, spec: st_spec, ..
@@ -2678,7 +2473,7 @@ impl Scheduling for GraphModel {
                     }
                 }
                 exec.get_mut().ensure_splits(ctx, graph, max_cap)?;
-                let tokens_view = batch_tokens.view(0, &[n])?;
+                let tokens_view = core.batch_tokens.view(0, &[n])?;
                 tokens_view.write_bytes(bytemuck::cast_slice(&ids))?;
                 let runs: Vec<SessionRun<'_>> = blocks
                     .iter()
@@ -2701,7 +2496,7 @@ impl Scheduling for GraphModel {
                     exec.get_mut(),
                     spec.get_mut(),
                     &tokens_view,
-                    batch_logits,
+                    &core.batch_logits,
                 )?;
                 drop(runs);
                 if graph.has_dflash2() {
@@ -2749,7 +2544,7 @@ impl Scheduling for GraphModel {
                             ok = false;
                             break;
                         }
-                        let Some(s) = session_samplers.get(b.row.slot) else {
+                        let Some(s) = core.session_samplers.get(b.row.slot) else {
                             ok = false;
                             break;
                         };
@@ -2759,7 +2554,13 @@ impl Scheduling for GraphModel {
                         }
                     }
                     if ok && let Some(s) = first {
-                        s.try_argmax_rows(ctx, &pass, batch_logits, batch_draws, n)?
+                        s.try_argmax_rows(
+                            ctx,
+                            &pass,
+                            &core.batch_logits,
+                            &core.batch_draws,
+                            n,
+                        )?
                     } else {
                         false
                     }
@@ -2772,7 +2573,8 @@ impl Scheduling for GraphModel {
                         for b in blocks.iter() {
                             let row = &b.row;
                             if local <= b.drafts.len() {
-                                let sampler = session_samplers
+                                let sampler = core
+                                    .session_samplers
                                     .get(row.slot)
                                     .ok_or_else(|| {
                                         anyhow::anyhow!(
@@ -2785,11 +2587,11 @@ impl Scheduling for GraphModel {
                                 sample_f32(
                                     ctx,
                                     &pass,
-                                    &batch_logits.view(idx * vocab, &[vocab])?,
+                                    &core.batch_logits.view(idx * vocab, &[vocab])?,
                                     sampler,
                                     row.draw.params,
                                     row.draw.step + local,
-                                    &batch_draws.view(idx, &[1])?,
+                                    &core.batch_draws.view(idx, &[1])?,
                                 )?;
                             }
                             offset += 1 + b.drafts.len();
@@ -2800,7 +2602,7 @@ impl Scheduling for GraphModel {
                     }
                 }
                 pass.commit_wait()?;
-                batch_draws.view(0, &[n])?.to_u32()
+                core.batch_draws.view(0, &[n])?.to_u32()
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
                 let mut inner: Vec<VerifyBlock<'_, Gemma4GraphState>> = blocks
@@ -2966,7 +2768,7 @@ impl Scheduling for GraphModel {
                 };
                 exec.finish_verify_block(
                     ctx,
-                    &mut b.scratch,
+                    b,
                     st,
                     block.row.slot,
                     block.row.draw.params,
@@ -3048,7 +2850,7 @@ impl Scheduling for GraphModel {
                     if b.sampler_at(last_slot).is_none()
                         && last_slot < self.max_batch_rows()
                     {
-                        b.resize_session_slots(ctx, exec, last_slot + 1)?;
+                        b.core.resize_session_slots(ctx, last_slot + 1)?;
                     }
                     b.buffers()
                         .tokens
@@ -3227,39 +3029,10 @@ impl Scheduling for GraphModel {
         scratch: &mut GraphScratch,
         slots: usize,
     ) -> Result<()> {
-        let vocab = self.vocab_size();
-        match (&self.backend, &mut scratch.inner) {
-            (
-                GraphBackend::Generic(_),
-                GraphScratchInner::Generic { session_samplers, .. },
-            ) => {
-                crate::engine::scheduling::resize_slots(session_samplers, slots, || {
-                    SamplerScratch::new(ctx, vocab)
-                })
-            }
-            (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
-                b.resize_session_slots(ctx, exec, slots)
-            }
-            (GraphBackend::Glimmer(_), GraphScratchInner::Glimmer(batch)) => {
-                batch.resize_session_slots(ctx, vocab, slots)
-            }
-            (GraphBackend::Glm53(exec), GraphScratchInner::Glm53(b)) => {
-                b.resize_session_slots(ctx, exec, slots)
-            }
-            (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
-                b.resize_session_slots(ctx, exec, slots)
-            }
-            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
-                b.resize_session_slots(ctx, exec, slots)
-            }
-            (GraphBackend::Inkling2(exec), GraphScratchInner::Inkling2(b)) => {
-                b.resize_session_slots(ctx, exec, slots)
-            }
-            #[cfg(target_os = "linux")]
-            (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
-                b.resize_session_slots(ctx, exec, slots)
-            }
-            _ => bail!("graph_ir backend/scratch mismatch during resize_session_slots"),
+        match &mut scratch.inner {
+            GraphScratchInner::Gemma4(b) => b.resize_session_slots(ctx, slots),
+            GraphScratchInner::Glimmer(b) => b.resize_session_slots(ctx, slots),
+            _ => scratch.core_mut().resize_session_slots(ctx, slots),
         }
     }
 
@@ -3271,39 +3044,10 @@ impl Scheduling for GraphModel {
         to: CountsSlot,
     ) -> Result<()> {
         rows::ensure_slot(self, ctx, scratch, to)?;
-        match (&self.backend, &mut scratch.inner) {
-            (
-                GraphBackend::Generic(_),
-                GraphScratchInner::Generic { sampler, session_samplers, .. },
-            ) => crate::engine::scheduling::swap_session_sampler(
-                sampler,
-                session_samplers,
-                from,
-                to,
-            ),
-            (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
-                b.move_sampler_counts(ctx, exec, from, to)
-            }
-            (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(batch)) => {
-                batch.move_sampler_counts(ctx, exec, from, to)
-            }
-            (GraphBackend::Glm53(exec), GraphScratchInner::Glm53(b)) => {
-                b.move_sampler_counts(ctx, exec, from, to)
-            }
-            (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
-                b.move_sampler_counts(ctx, exec, from, to)
-            }
-            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
-                b.move_sampler_counts(ctx, exec, from, to)
-            }
-            (GraphBackend::Inkling2(exec), GraphScratchInner::Inkling2(b)) => {
-                b.move_sampler_counts(ctx, exec, from, to)
-            }
-            #[cfg(target_os = "linux")]
-            (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
-                b.move_sampler_counts(ctx, exec, from, to)
-            }
-            _ => bail!("graph_ir backend/scratch mismatch during move_sampler_counts"),
+        match &mut scratch.inner {
+            GraphScratchInner::Gemma4(b) => b.move_sampler_counts(ctx, from, to),
+            GraphScratchInner::Glimmer(b) => b.move_sampler_counts(ctx, from, to),
+            _ => scratch.core_mut().move_sampler_counts(ctx, from, to),
         }
     }
 
@@ -3323,9 +3067,7 @@ impl Scheduling for GraphModel {
         match (&self.backend, &scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphScratchInner::Generic {
-                    next_token, logits, sampler, exec, ..
-                },
+                GraphScratchInner::Generic { core, exec, .. },
             ) => {
                 let next = state.pos() + 1;
                 state.ensure_capacity(ctx, next)?;
@@ -3341,7 +3083,7 @@ impl Scheduling for GraphModel {
                 };
                 exec.borrow_mut().ensure_splits(ctx, graph, *capacity)?;
                 let exec_ref = exec.borrow();
-                let logits_view = logits.view(0, &[1, vocab])?;
+                let logits_view = core.logits.view(0, &[1, vocab])?;
                 let mut pass = None;
                 graph.forward_chunk_pass(
                     ctx,
@@ -3362,11 +3104,11 @@ impl Scheduling for GraphModel {
                 sample_f32(
                     ctx,
                     &p,
-                    logits,
-                    sampler,
+                    &core.logits,
+                    &core.sampler,
                     draw.params,
                     draw.step,
-                    &next_token.view(slot_out, &[1])?,
+                    &core.next_token.view(slot_out, &[1])?,
                 )?;
                 Ok(Some(p.commit()?))
             }
@@ -3413,24 +3155,19 @@ impl Scheduling for GraphModel {
                 let GraphStateInner::Mistral5(st) = &mut state.inner else {
                     bail!("graph_ir backend/state/scratch mismatch during decode step");
                 };
-                let input = b.scratch.inputs.view(0, &[1])?;
+                let input = b.core.batch_tokens.view(0, &[1])?;
                 input.write_bytes(bytemuck::cast_slice(&[token]))?;
                 st.ensure_capacity(ctx, st.pos + 1)?;
-                let p = exec.encode_decode_pass(
-                    ctx,
-                    st,
-                    &b.scratch,
-                    &input,
-                    &b.scratch.logits,
-                )?;
+                let p =
+                    exec.encode_decode_pass(ctx, st, b, &input, &b.core.logits)?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
-                    &b.scratch.next_token.view(slot_out, &[1])?,
+                    &b.core.next_token.view(slot_out, &[1])?,
                 )?;
                 let pending = p.commit()?;
                 st.advance(1);
@@ -4094,14 +3831,18 @@ impl LanguageModel for GraphModel {
                     Tensor::zeros(ctx, &[vocab], DType::F32)?
                 };
                 let logits = batch_logits.view(0, &[vocab])?;
-                GraphScratchInner::Generic {
-                    next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
+                let core = UnifiedScratch::from_parts(
+                    vocab,
+                    MAX_BATCH_ROWS,
+                    Tensor::zeros(ctx, &[2], DType::U32)?,
                     logits,
-                    batch_tokens: Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
-                    batch_draws: Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
+                    Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
                     batch_logits,
-                    sampler: SamplerScratch::new(ctx, vocab)?,
-                    session_samplers: Vec::new(),
+                    Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
+                    SamplerScratch::new(ctx, vocab)?,
+                );
+                GraphScratchInner::Generic {
+                    core,
                     exec: RefCell::new(ExecScratch::new(ctx, graph, cap)?),
                     spec: RefCell::new(GraphSpecScratch::new(ctx, graph)?),
                 }
@@ -4177,20 +3918,13 @@ impl LanguageModel for GraphModel {
                     capacity,
                     ..
                 },
-                GraphScratchInner::Generic {
-                    next_token,
-                    logits,
-                    sampler,
-                    exec,
-                    spec,
-                    ..
-                },
+                GraphScratchInner::Generic { core, exec, spec },
             ) => {
                 exec.borrow_mut().ensure_splits(ctx, graph, *capacity)?;
                 let vocab = self.vocab_size();
-                let tok_in = next_token.view(slot_in, &[1])?;
-                let tok_out = next_token.view(slot_out, &[1])?;
-                let logits_view = logits.view(0, &[1, vocab])?;
+                let tok_in = core.next_token.view(slot_in, &[1])?;
+                let tok_out = core.next_token.view(slot_out, &[1])?;
+                let logits_view = core.logits.view(0, &[1, vocab])?;
                 let run = SessionRun { kv_caches, gdn_states, pos: *pos, len: 1 };
                 let spec_sc = spec.borrow();
                 let df_aux = spec_sc.dflash2_aux_verify().map(|t| (t, 0usize, 1));
@@ -4215,7 +3949,15 @@ impl LanguageModel for GraphModel {
                         ctx, &p, st_spec, &spec_sc, *pos, 1,
                     )?;
                 }
-                sample_f32(ctx, &p, logits, sampler, draw.params, draw.step, &tok_out)?;
+                sample_f32(
+                    ctx,
+                    &p,
+                    &core.logits,
+                    &core.sampler,
+                    draw.params,
+                    draw.step,
+                    &tok_out,
+                )?;
                 p.end()
             }
             (
@@ -4223,20 +3965,15 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
             ) => {
-                let tok_in = b.scratch.next_token.view(slot_in, &[1])?;
-                let tok_out = b.scratch.next_token.view(slot_out, &[1])?;
-                let p = exec.encode_decode_pass(
-                    ctx,
-                    st,
-                    &b.scratch,
-                    &tok_in,
-                    &b.scratch.logits_last,
-                )?;
+                let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = b.core.next_token.view(slot_out, &[1])?;
+                let p =
+                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits_last,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,
@@ -4248,20 +3985,20 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Glimmer(st),
                 GraphScratchInner::Glimmer(batch),
             ) => {
-                let tok_in = batch.scratch().next_token().view(slot_in, &[1])?;
-                let tok_out = batch.scratch().next_token().view(slot_out, &[1])?;
+                let tok_in = batch.core.next_token.view(slot_in, &[1])?;
+                let tok_out = batch.core.next_token.view(slot_out, &[1])?;
                 let p = exec.encode_decode_step_pass(
                     ctx,
                     st,
                     batch.scratch(),
                     &tok_in,
-                    batch.scratch().logits(),
+                    &batch.core.logits,
                 )?;
                 sample_f32(
                     ctx,
                     &p,
-                    batch.scratch().logits(),
-                    batch.sampler(),
+                    &batch.core.logits,
+                    &batch.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,
@@ -4273,20 +4010,20 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Glm53(st),
                 GraphScratchInner::Glm53(b),
             ) => {
-                let tok_in = b.scratch.next_token.view(slot_in, &[1])?;
-                let tok_out = b.scratch.next_token.view(slot_out, &[1])?;
+                let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = b.core.next_token.view(slot_out, &[1])?;
                 let p = exec.encode_decode_pass(
                     ctx,
                     st,
                     &b.scratch,
                     &tok_in,
-                    &b.scratch.logits_last,
+                    &b.core.logits,
                 )?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits_last,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,
@@ -4298,20 +4035,15 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Ds4(st),
                 GraphScratchInner::Ds4(b),
             ) => {
-                let tok_in = b.scratch.next_token.view(slot_in, &[1])?;
-                let tok_out = b.scratch.next_token.view(slot_out, &[1])?;
-                let p = exec.encode_decode_pass(
-                    ctx,
-                    st,
-                    &b.scratch,
-                    &tok_in,
-                    &b.scratch.logits_last,
-                )?;
+                let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = b.core.next_token.view(slot_out, &[1])?;
+                let p =
+                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits_last,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,
@@ -4323,20 +4055,20 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Qwen4Exp(st),
                 GraphScratchInner::Qwen4Exp(b),
             ) => {
-                let tok_in = b.scratch.next_token.view(slot_in, &[1])?;
-                let tok_out = b.scratch.next_token.view(slot_out, &[1])?;
+                let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = b.core.next_token.view(slot_out, &[1])?;
                 let p = exec.encode_decode_pass(
                     ctx,
                     st,
                     &b.scratch,
                     &tok_in,
-                    &b.scratch.logits,
+                    &b.core.logits,
                 )?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,
@@ -4348,20 +4080,15 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Inkling2(st),
                 GraphScratchInner::Inkling2(b),
             ) => {
-                let tok_in = b.scratch.next_token.view(slot_in, &[1])?;
-                let tok_out = b.scratch.next_token.view(slot_out, &[1])?;
-                let p = exec.encode_decode_pass(
-                    ctx,
-                    st,
-                    &b.scratch,
-                    &tok_in,
-                    &b.scratch.logits,
-                )?;
+                let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = b.core.next_token.view(slot_out, &[1])?;
+                let p =
+                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,
@@ -4374,20 +4101,15 @@ impl LanguageModel for GraphModel {
                 GraphStateInner::Mistral5(st),
                 GraphScratchInner::Mistral5(b),
             ) => {
-                let tok_in = b.scratch.next_token.view(slot_in, &[1])?;
-                let tok_out = b.scratch.next_token.view(slot_out, &[1])?;
-                let p = exec.encode_decode_pass(
-                    ctx,
-                    st,
-                    &b.scratch,
-                    &tok_in,
-                    &b.scratch.logits,
-                )?;
+                let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = b.core.next_token.view(slot_out, &[1])?;
+                let p =
+                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
                 sample_f32(
                     ctx,
                     &p,
-                    &b.scratch.logits,
-                    &b.scratch.sampler,
+                    &b.core.logits,
+                    &b.core.sampler,
                     draw.params,
                     draw.step,
                     &tok_out,

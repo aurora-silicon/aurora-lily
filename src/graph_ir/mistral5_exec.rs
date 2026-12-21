@@ -55,11 +55,12 @@ use crate::ane_ffn::{
 };
 use crate::ane_hwx::{AneTarget, Fp16Projection, surface_alloc_bytes};
 use crate::engine::{
-    CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, cache, checkpoint,
-    expect_layout_end, memory, prefill,
+    CountsSlot, Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, cache,
+    checkpoint, expect_layout_end, memory, prefill,
     rows::{self, Layout},
     scheduling,
 };
+use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
@@ -800,7 +801,7 @@ mod spec {
             &self,
             ctx: &MetalContext,
             state: &mut Mistral5GraphState,
-            s: &Mistral5GraphScratch,
+            s: &Mistral5GraphBatchScratch,
             first: u32,
             drafts: usize,
             params: &SamplingParams,
@@ -812,7 +813,7 @@ mod spec {
             let pass = ctx.begin_concurrent()?;
             pass.set_short();
             let g = Graph { split: None, ctx, pass, rows: 1 };
-            self.chain(g, state, s, first, drafts, params, step)
+            self.chain(g, state, &s.scratch, &s.core, first, drafts, params, step)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -821,6 +822,7 @@ mod spec {
             mut g: Graph<'_>,
             state: &mut Mistral5GraphState,
             s: &Mistral5GraphScratch,
+            core: &UnifiedScratch,
             first: u32,
             drafts: usize,
             params: &SamplingParams,
@@ -836,7 +838,7 @@ mod spec {
                 "invalid Nano MTP input"
             );
             state.ensure_capacity(g.ctx, state.pos + n)?;
-            let input = s.inputs.view(0, &[1])?;
+            let input = core.batch_tokens.view(0, &[1])?;
             input.write_bytes(bytemuck::bytes_of(&first))?;
             let previous = state.previous()?;
             let draft_params = draft_params(params);
@@ -889,9 +891,9 @@ mod spec {
                 g.mtp_block(mtp, s, &spec.residual, state, state.pos - 1 + j)?;
                 g.pass.memory_barrier()?;
                 if let Some(head) = &self.draft_head {
-                    head.project(&g, &s.x, &s.logits)?;
+                    head.project(&g, &s.x, &core.logits)?;
                 } else {
-                    g.linear(&self.w.output, &s.x, &s.logits, false)?;
+                    g.linear(&self.w.output, &s.x, &core.logits, false)?;
                 }
                 g.pass.memory_barrier()?;
                 let out = spec.proposals.view(j, &[1])?;
@@ -901,8 +903,8 @@ mod spec {
                     sample_draft_prob_f32(
                         g.ctx,
                         &g.pass,
-                        &s.logits,
-                        &s.sampler,
+                        &core.logits,
+                        &core.sampler,
                         &draft_params,
                         index,
                         &out,
@@ -914,8 +916,8 @@ mod spec {
                     sample_draft_f32(
                         g.ctx,
                         &g.pass,
-                        &s.logits,
-                        &s.sampler,
+                        &core.logits,
+                        &core.sampler,
                         &draft_params,
                         index,
                         &out,
@@ -947,15 +949,17 @@ mod spec {
             &self,
             ctx: &'a MetalContext,
             state: &mut Mistral5GraphState,
-            s: &Mistral5GraphScratch,
+            s: &Mistral5GraphBatchScratch,
             pending: u32,
             drafts: &[u32],
             params: &SamplingParams,
             step: usize,
             next: usize,
         ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+            let sc = &s.scratch;
+            let core = &s.core;
             let mtp = self.w.mtp.as_ref().context("Nano MTP is not loaded")?;
-            let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
+            let spec = sc.spec.as_ref().context("missing Nano MTP scratch")?;
             ensure!(state.verified.is_none(), "unfinished Nano verify pass");
             ensure!(
                 drafts.len() <= self.copy_limit
@@ -969,26 +973,26 @@ mod spec {
             state.ensure_capacity(ctx, state.pos + rows)?;
             let mut ids = [pending; MAX_COPY + 1];
             ids[1..rows].copy_from_slice(drafts);
-            let token = s.inputs.view(0, &[rows])?;
+            let token = core.batch_tokens.view(0, &[rows])?;
             token.write_bytes(bytemuck::cast_slice(&ids[..rows]))?;
             let (mut g, concurrent_tail) = self.target_ex(
                 ctx,
                 state,
-                s,
+                sc,
                 &token,
                 (rows > 1).then_some(&spec.replay),
                 None,
                 false,
             )?;
-            g.read(s, &self.w.readout, &spec.hidden)?;
+            g.read(sc, &self.w.readout, &spec.hidden)?;
             g.pass.memory_barrier()?;
             g.linear(&self.w.output, &spec.hidden, &spec.logits, false)?;
             if concurrent_tail {
-                // `catch_up` does not touch `spec.logits`/`spec.draws`/`s.sampler`,
+                // `catch_up` does not touch `spec.logits`/`spec.draws`/`core.sampler`,
                 // so `nano_mtp_input` overlaps with `output` and its barrier
                 // orders `output` before `VerifySampling`; `append_kv` overlaps
                 // with `VerifySampling`.
-                g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
+                g.catch_up(mtp, &self.w.embedding, state, sc, &token, &spec.hidden)?;
                 if state.pos == 0 && rows == 1 {
                     g.pass.memory_barrier()?;
                 }
@@ -996,7 +1000,7 @@ mod spec {
                     logits: &spec.logits,
                     tokens: &token,
                     draws: &spec.draws,
-                    sampler: &s.sampler,
+                    sampler: &core.sampler,
                     params,
                     step0: step,
                     rows,
@@ -1013,7 +1017,7 @@ mod spec {
                     logits: &spec.logits,
                     tokens: &token,
                     draws: &spec.draws,
-                    sampler: &s.sampler,
+                    sampler: &core.sampler,
                     params,
                     step0: step,
                     rows,
@@ -1021,7 +1025,7 @@ mod spec {
                     barriers: VerifyBarriers::None,
                 }
                 .encode(ctx, &g.pass, |r| spec.dists.slot(r))?;
-                g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
+                g.catch_up(mtp, &self.w.embedding, state, sc, &token, &spec.hidden)?;
             }
             g.pass.commit_wait()?;
             let (draws, done) =
@@ -1042,13 +1046,15 @@ mod spec {
             &self,
             ctx: &MetalContext,
             state: &mut Mistral5GraphState,
-            s: &Mistral5GraphScratch,
+            s: &Mistral5GraphBatchScratch,
             accepted: usize,
             propose: bool,
         ) -> Result<Vec<u32>> {
             let v = state.verified.take().context("no pending Nano verification")?;
             ensure!(accepted <= v.confirmed, "accepted an unverified Nano token");
-            let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
+            let sc = &s.scratch;
+            let core = &s.core;
+            let spec = sc.spec.as_ref().context("missing Nano MTP scratch")?;
             let rb = RollbackState::from_step(
                 state.pos,
                 v.draws.len(),
@@ -1068,7 +1074,7 @@ mod spec {
             pass.set_short();
             let g = Graph { split: None, ctx, pass, rows: 1 };
             if rollback {
-                rb.uncount_if_penalized(&v.params, &v.draws, &s.sampler);
+                rb.uncount_if_penalized(&v.params, &v.draws, &core.sampler);
                 g.copy(
                     &spec.replay.view(accepted * RECURRENT, &[RECURRENT])?,
                     &state.recurrent.view(0, &[RECURRENT])?,
@@ -1079,7 +1085,16 @@ mod spec {
                 }
             }
             if draft_next {
-                self.chain(g, state, s, rb.bonus_token, v.next, &v.params, rb.next_step)
+                self.chain(
+                    g,
+                    state,
+                    sc,
+                    core,
+                    rb.bonus_token,
+                    v.next,
+                    &v.params,
+                    rb.next_step,
+                )
             } else {
                 g.pass.commit_wait()?;
                 Ok(Vec::new())
@@ -1731,18 +1746,11 @@ impl Mistral5GraphState {
     }
 }
 
-/// Reusable per-step intermediates and batching I/O buffers for
-/// [`Mistral5GraphExec`].
+/// Reusable per-step intermediates for [`Mistral5GraphExec`].
 pub(crate) struct Mistral5GraphScratch {
     spec: Option<MtpScratch>,
     batch_replay: Option<Tensor>,
-    pub(crate) next_token: Tensor,
-    pub(crate) inputs: Tensor,
-    pub(crate) logits: Tensor,
-    pub(crate) batch_logits: Tensor,
-    pub(crate) draws: Tensor,
-    pub(crate) session_samplers: Vec<SamplerScratch>,
-    pub(crate) sampler: SamplerScratch,
+    input_cap: usize,
     wide: Tensor,
     x: Tensor,
     update: Tensor,
@@ -1772,17 +1780,6 @@ pub(crate) struct Mistral5GraphScratch {
 }
 
 impl Mistral5GraphScratch {
-    /// Active sampler scratch.
-    #[allow(dead_code)]
-    pub(crate) fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
-    }
-
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.sampler.reset_counts();
-    }
-
     /// Optional replay checkpoint region borrowed from unused prefill scratch.
     #[allow(dead_code)]
     pub(crate) fn batch_replay(&self) -> Option<&Tensor> {
@@ -1790,9 +1787,10 @@ impl Mistral5GraphScratch {
     }
 }
 
-/// Scratch wrapper implementing [`rows::BatchScratch`] for continuous batching
-/// through [`rows::DeviceGraph`].
+/// Scratch wrapper composing [`UnifiedScratch`] for continuous batching and
+/// single-step token/logit/sampler state through [`rows::DeviceGraph`].
 pub(crate) struct Mistral5GraphBatchScratch {
+    pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Mistral5GraphScratch,
 }
 
@@ -1801,67 +1799,147 @@ impl Mistral5GraphBatchScratch {
     pub(crate) fn new(
         ctx: &MetalContext,
         exec: &Mistral5GraphExec,
-        capacity: usize,
+        _capacity: usize,
     ) -> Result<Self> {
-        Ok(Self { scratch: exec.new_scratch(ctx, capacity)? })
+        let rows = ROWS.max(exec.copy_limit + 1).max(exec.prefill_rows);
+        let f = |n| f32s(ctx, rows * n);
+        let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
+        let split = exec.matrix.then(|| f(ane::SPLIT_WORDS)).transpose()?;
+        let score_words = rows.min(ane::SCORE_ROWS) * CONTEXT;
+        let scores = match &split {
+            Some(buf) if buf.numel() >= score_words => buf.view(0, &[score_words])?,
+            _ => f32s(ctx, score_words)?,
+        };
+        let mid = f(EXPERT_WIDTH)?;
+        let slots = exec.max_batch_rows();
+        let mut outputs = slots.max(1);
+        let mut batch_replay = None;
+        if slots > 1 {
+            for (buf, width) in [(&mid, EXPERT_WIDTH), (&scores, CONTEXT)] {
+                let n = replay_slots(buf.numel(), width);
+                if n >= 2 && 2 * n >= outputs {
+                    outputs = 2 * n;
+                    batch_replay = Some(buf.view(outputs * width, &[n * RECURRENT])?);
+                }
+            }
+        }
+        let batch_tokens = u(rows)?;
+        let batch_logits = f32s(ctx, outputs * VOCAB)?;
+        let logits = batch_logits.view(0, &[VOCAB])?;
+        let batch_draws = u(outputs)?;
+        let next_token = u(2)?;
+        let sampler = SamplerScratch::new(ctx, VOCAB)?;
+        let core = UnifiedScratch::from_parts(
+            VOCAB,
+            slots,
+            next_token,
+            logits,
+            batch_tokens,
+            batch_logits,
+            batch_draws,
+            sampler,
+        );
+        let scratch = Mistral5GraphScratch {
+            spec: exec
+                .w
+                .mtp
+                .as_ref()
+                .map(|_| MtpScratch::new(ctx, exec.copy_limit, exec.prefill_rows))
+                .transpose()?,
+            batch_replay,
+            input_cap: rows,
+            wide: f(9216)?,
+            x: f(DIM)?,
+            update: f(DIM)?,
+            shortcut: f(DIM)?,
+            q: f(4096)?,
+            k: f(9216)?,
+            v: f(4608)?,
+            gate: f(1536)?,
+            beta: f(72)?,
+            decay: f(24)?,
+            mixed: f(4096)?,
+            iq: f(512)?,
+            ik: f(128)?,
+            iw: f(4)?,
+            scores,
+            selected: u(rows * 2048)?,
+            router: f(512)?,
+            ids: u(rows * 10)?,
+            weights: f(10)?,
+            latent: f(768)?,
+            mid,
+            expert: f(7680)?,
+            groups: u(rows * 10 * 20 + 4)?,
+            split,
+            mqa_partial: f32s(ctx, MQA_PARTIAL_WORDS)?,
+            routed: f(DIM)?,
+        };
+        Ok(Self { core, scratch })
+    }
+
+    /// Active sampler scratch.
+    #[allow(dead_code)]
+    pub(crate) fn sampler(&self) -> &SamplerScratch {
+        &self.core.sampler
+    }
+
+    /// Resets penalty counts on the active sampler.
+    pub(crate) fn begin_request(&self) {
+        self.core.begin_request();
     }
 
     /// Shared I/O buffers used by [`rows::DeviceGraph`].
     pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::Buffers {
-            tokens: &self.scratch.inputs,
-            logits: &self.scratch.batch_logits,
-            draws: &self.scratch.draws,
-        }
+        rows::BatchScratch::buffers(&self.core)
     }
 
     /// Persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        self.scratch.session_samplers.get(slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 
     /// Ensures `slots` persistent session samplers exist.
     pub(crate) fn resize_session_slots(
         &mut self,
         ctx: &MetalContext,
-        _exec: &Mistral5GraphExec,
         slots: usize,
     ) -> Result<()> {
-        scheduling::resize_slots(&mut self.scratch.session_samplers, slots, || {
-            SamplerScratch::new(ctx, VOCAB)
-        })
+        self.core.resize_session_slots(ctx, slots)
     }
 
     /// Moves sampler penalty counts between the engine slot and a batch slot.
     pub(crate) fn move_sampler_counts(
         &mut self,
         ctx: &MetalContext,
-        exec: &Mistral5GraphExec,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
-        if let CountsSlot::Batch(i) = to
-            && self.scratch.session_samplers.get(i).is_none()
-            && i < exec.max_batch_rows()
-        {
-            self.resize_session_slots(ctx, exec, i + 1)?;
-        }
-        scheduling::swap_session_sampler(
-            &mut self.scratch.sampler,
-            &mut self.scratch.session_samplers,
-            from,
-            to,
-        )
+        self.core.move_sampler_counts(ctx, from, to)
+    }
+}
+
+impl ScratchApi for Mistral5GraphBatchScratch {
+    fn next_token(&self) -> &Tensor {
+        ScratchApi::next_token(&self.core)
+    }
+
+    fn logits(&self) -> &Tensor {
+        ScratchApi::logits(&self.core)
+    }
+
+    fn begin_request(&self) {
+        self.core.begin_request();
     }
 }
 
 impl rows::BatchScratch for Mistral5GraphBatchScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
-        Mistral5GraphBatchScratch::buffers(self)
+        rows::BatchScratch::buffers(&self.core)
     }
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        Mistral5GraphBatchScratch::sampler_at(self, slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
 
@@ -3005,9 +3083,9 @@ impl Mistral5GraphExec {
         if batch_scratch.sampler_at(last_slot).is_none()
             && last_slot < self.max_batch_rows()
         {
-            batch_scratch.resize_session_slots(ctx, self, last_slot + 1)?;
+            batch_scratch.resize_session_slots(ctx, last_slot + 1)?;
         }
-        let tokens = batch_scratch.scratch.inputs.view(0, &[total])?;
+        let tokens = batch_scratch.core.batch_tokens.view(0, &[total])?;
         tokens.write_bytes(bytemuck::cast_slice(&ids))?;
         let layout = ExecLayout {
             runs: exec_runs,
@@ -3016,7 +3094,7 @@ impl Mistral5GraphExec {
             blocks: true,
         };
         let pass = self.encode_exec_layout(ctx, batch_scratch, &layout, &tokens)?;
-        let sc = &batch_scratch.scratch;
+        let core = &batch_scratch.core;
         let mut greedy = None;
         let mut all_greedy = true;
         for &(_, slot, _, _, draw) in &runs {
@@ -3038,13 +3116,13 @@ impl Mistral5GraphExec {
             && sampler.try_argmax_rows(
                 ctx,
                 &pass,
-                &sc.batch_logits,
-                &sc.draws,
+                &core.batch_logits,
+                &core.batch_draws,
                 total,
             )?
         {
             pass.commit_wait()?;
-            return sc.draws.view(0, &[total])?.to_u32();
+            return core.batch_draws.view(0, &[total])?.to_u32();
         }
         for local in 0..=depth {
             let mut row_off = 0;
@@ -3058,11 +3136,11 @@ impl Mistral5GraphExec {
                     sample_f32(
                         ctx,
                         &pass,
-                        &sc.batch_logits.view(i * vocab, &[vocab])?,
+                        &core.batch_logits.view(i * vocab, &[vocab])?,
                         sampler,
                         draw.params,
                         draw.step + local,
-                        &sc.draws.view(i, &[1])?,
+                        &core.batch_draws.view(i, &[1])?,
                     )?;
                 }
                 row_off += 1 + drafts.len();
@@ -3072,7 +3150,7 @@ impl Mistral5GraphExec {
             }
         }
         pass.commit_wait()?;
-        sc.draws.view(0, &[total])?.to_u32()
+        core.batch_draws.view(0, &[total])?.to_u32()
     }
 
     /// Restores a packed verification block's GDP recurrent checkpoint when its
@@ -3168,7 +3246,7 @@ impl Mistral5GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Mistral5GraphState,
-        scratch: &mut Mistral5GraphScratch,
+        scratch: &mut Mistral5GraphBatchScratch,
         first: u32,
         drafts: usize,
         params: &SamplingParams,
@@ -3184,7 +3262,7 @@ impl Mistral5GraphExec {
         &self,
         ctx: &'a MetalContext,
         state: &mut Mistral5GraphState,
-        scratch: &mut Mistral5GraphScratch,
+        scratch: &mut Mistral5GraphBatchScratch,
         pending: u32,
         drafts: &[u32],
         params: &SamplingParams,
@@ -3209,7 +3287,7 @@ impl Mistral5GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Mistral5GraphState,
-        scratch: &mut Mistral5GraphScratch,
+        scratch: &mut Mistral5GraphBatchScratch,
         accepted: usize,
         propose: bool,
         draft: PendingPass<'_>,
@@ -3257,80 +3335,6 @@ impl Mistral5GraphExec {
         Ok(state)
     }
 
-    /// Allocates reusable scratch buffers sized for this executor's prefill
-    /// width, speculative copy window, and continuous batching slots.
-    pub(crate) fn new_scratch(
-        &self,
-        ctx: &MetalContext,
-        _capacity: usize,
-    ) -> Result<Mistral5GraphScratch> {
-        let rows = ROWS.max(self.copy_limit + 1).max(self.prefill_rows);
-        let f = |n| f32s(ctx, rows * n);
-        let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
-        let split = self.matrix.then(|| f(ane::SPLIT_WORDS)).transpose()?;
-        let score_words = rows.min(ane::SCORE_ROWS) * CONTEXT;
-        let scores = match &split {
-            Some(buf) if buf.numel() >= score_words => buf.view(0, &[score_words])?,
-            _ => f32s(ctx, score_words)?,
-        };
-        let mid = f(EXPERT_WIDTH)?;
-        let slots = self.max_batch_rows();
-        let mut outputs = slots.max(1);
-        let mut batch_replay = None;
-        if slots > 1 {
-            for (buf, width) in [(&mid, EXPERT_WIDTH), (&scores, CONTEXT)] {
-                let n = replay_slots(buf.numel(), width);
-                if n >= 2 && 2 * n >= outputs {
-                    outputs = 2 * n;
-                    batch_replay = Some(buf.view(outputs * width, &[n * RECURRENT])?);
-                }
-            }
-        }
-        let batch_logits = f32s(ctx, outputs * VOCAB)?;
-        Ok(Mistral5GraphScratch {
-            spec: self
-                .w
-                .mtp
-                .as_ref()
-                .map(|_| MtpScratch::new(ctx, self.copy_limit, self.prefill_rows))
-                .transpose()?,
-            batch_replay,
-            next_token: u(2)?,
-            inputs: u(rows)?,
-            logits: batch_logits.view(0, &[VOCAB])?,
-            batch_logits,
-            draws: u(outputs)?,
-            session_samplers: Vec::new(),
-            sampler: SamplerScratch::new(ctx, VOCAB)?,
-            wide: f(9216)?,
-            x: f(DIM)?,
-            update: f(DIM)?,
-            shortcut: f(DIM)?,
-            q: f(4096)?,
-            k: f(9216)?,
-            v: f(4608)?,
-            gate: f(1536)?,
-            beta: f(72)?,
-            decay: f(24)?,
-            mixed: f(4096)?,
-            iq: f(512)?,
-            ik: f(128)?,
-            iw: f(4)?,
-            scores,
-            selected: u(rows * 2048)?,
-            router: f(512)?,
-            ids: u(rows * 10)?,
-            weights: f(10)?,
-            latent: f(768)?,
-            mid,
-            expert: f(7680)?,
-            groups: u(rows * 10 * 20 + 4)?,
-            split,
-            mqa_partial: f32s(ctx, MQA_PARTIAL_WORDS)?,
-            routed: f(DIM)?,
-        })
-    }
-
     /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
     pub(crate) fn new_batch_scratch(
         &self,
@@ -3340,12 +3344,14 @@ impl Mistral5GraphExec {
         Mistral5GraphBatchScratch::new(ctx, self, capacity)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_prefill_chunk<'a>(
         &self,
         ctx: &'a MetalContext,
         state: &Mistral5GraphState,
         scratch: &Mistral5GraphScratch,
         input: &Tensor,
+        out_logits: &Tensor,
         need_logits: bool,
         ring: Option<&mut PendingRing<'a>>,
     ) -> Result<EncodedPass<'a>> {
@@ -3357,7 +3363,7 @@ impl Mistral5GraphExec {
             let last_x = scratch.x.view((g.rows - 1) * DIM, &[DIM])?;
             let rows = g.rows;
             g.rows = 1;
-            g.linear(&self.w.output, &last_x, &scratch.logits, false)?;
+            g.linear(&self.w.output, &last_x, out_logits, false)?;
             g.rows = rows;
         }
         if let Some(m) = &self.w.mtp {
@@ -3372,7 +3378,7 @@ impl Mistral5GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Mistral5GraphState,
-        scratch: &mut Mistral5GraphScratch,
+        scratch: &mut Mistral5GraphBatchScratch,
         tokens: &[u32],
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
@@ -3382,8 +3388,10 @@ impl Mistral5GraphExec {
             "token outside Nano vocabulary"
         );
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        let sc = &scratch.scratch;
+        let core = &scratch.core;
         prefill::chunks(tokens, self.prefill_rows, &|| false, |chunk, last| {
-            let input = scratch.inputs.view(0, &[chunk.len()])?;
+            let input = core.batch_tokens.view(0, &[chunk.len()])?;
             input.write_bytes(bytemuck::cast_slice(chunk))?;
             let need_logits = logits && last;
             if let Some(ane) = self.ane.as_ref().filter(|a| chunk.len() >= a.min_rows) {
@@ -3392,8 +3400,9 @@ impl Mistral5GraphExec {
                     let pass = self.encode_prefill_chunk(
                         ctx,
                         state,
-                        scratch,
+                        sc,
                         &input,
+                        &core.logits,
                         need_logits,
                         Some(&mut ring),
                     )?;
@@ -3408,8 +3417,9 @@ impl Mistral5GraphExec {
                 self.encode_prefill_chunk(
                     ctx,
                     state,
-                    scratch,
+                    sc,
                     &input,
+                    &core.logits,
                     need_logits,
                     None,
                 )?
@@ -3419,7 +3429,7 @@ impl Mistral5GraphExec {
             state.advance(chunk.len());
             Ok(())
         })?;
-        if logits { Ok(Some(scratch.logits.to_f32()?)) } else { Ok(None) }
+        if logits { Ok(Some(core.logits.to_f32()?)) } else { Ok(None) }
     }
 
     /// Runs a single synchronous decode step for `token`, advances `state.pos`,
@@ -3429,18 +3439,18 @@ impl Mistral5GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Mistral5GraphState,
-        scratch: &mut Mistral5GraphScratch,
+        scratch: &mut Mistral5GraphBatchScratch,
         token: u32,
     ) -> Result<Vec<f32>> {
         ensure!((token as usize) < VOCAB, "token outside Nano vocabulary");
         state.ensure_capacity(ctx, state.pos + 1)?;
-        let input = scratch.inputs.view(0, &[1])?;
+        let input = scratch.core.batch_tokens.view(0, &[1])?;
         input.write_bytes(bytemuck::cast_slice(&[token]))?;
-        self.encode_decode_pass(ctx, state, scratch, &input, &scratch.logits)?
+        self.encode_decode_pass(ctx, state, scratch, &input, &scratch.core.logits)?
             .commit()?
             .wait()?;
         state.advance(1);
-        scratch.logits.to_f32()
+        scratch.core.logits.to_f32()
     }
 
     /// Encodes a single-token decode step reading the input token ID from
@@ -3450,7 +3460,7 @@ impl Mistral5GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Mistral5GraphState,
-        scratch: &Mistral5GraphScratch,
+        scratch: &Mistral5GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<ComputePass<'c>> {
@@ -3463,14 +3473,15 @@ impl Mistral5GraphExec {
             out_logits.dtype() == DType::F32 && out_logits.numel() >= VOCAB,
             "decode out_logits must hold at least {VOCAB} F32 values"
         );
+        let sc = &scratch.scratch;
         let tok = token_buf.view(0, &[1])?;
         let dst = out_logits.view(0, &[VOCAB])?;
-        let mut g = self.target(ctx, state, scratch, &tok, None, None)?;
-        g.read(scratch, &self.w.readout, &scratch.x)?;
-        let last_x = scratch.x.view(0, &[DIM])?;
+        let mut g = self.target(ctx, state, sc, &tok, None, None)?;
+        g.read(sc, &self.w.readout, &sc.x)?;
+        let last_x = sc.x.view(0, &[DIM])?;
         g.linear(&self.w.output, &last_x, &dst, false)?;
         if let Some(m) = &self.w.mtp {
-            g.catch_up(m, &self.w.embedding, state, scratch, &tok, &scratch.x)?;
+            g.catch_up(m, &self.w.embedding, state, sc, &tok, &sc.x)?;
         }
         Ok(g.pass)
     }
@@ -3482,7 +3493,7 @@ impl Mistral5GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Mistral5GraphState,
-        scratch: &Mistral5GraphScratch,
+        scratch: &Mistral5GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<PendingPass<'c>> {
@@ -3544,7 +3555,7 @@ impl Mistral5GraphExec {
         let replay = if layout.blocks { sc.batch_replay.as_ref() } else { None };
         let g = self.target_rows(ctx, layout, sc, &ids, replay, None)?;
         g.read(sc, &self.w.readout, &sc.x)?;
-        g.linear(&self.w.output, &sc.x, &sc.batch_logits, false)?;
+        g.linear(&self.w.output, &sc.x, &batch_scratch.core.batch_logits, false)?;
         Ok(g.pass)
     }
 
@@ -3572,7 +3583,7 @@ impl Mistral5GraphExec {
         resume_serial: bool,
     ) -> Result<(Graph<'a>, bool)> {
         ensure!(
-            (1..=s.inputs.numel()).contains(&token.numel())
+            (1..=s.input_cap).contains(&token.numel())
                 && state.pos + token.numel() <= state.capacity,
             "Nano cache exhausted"
         );

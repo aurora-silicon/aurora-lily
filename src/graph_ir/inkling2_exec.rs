@@ -53,21 +53,22 @@ use rayon::prelude::*;
 
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
-    CountsSlot, LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower,
-    checkpoint, expect_layout_end, rows, scheduling,
+    LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower, checkpoint,
+    expect_layout_end, rows, scheduling,
 };
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::experts::expert_store::GgufExpertStore;
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
+use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
+use crate::graph_ir::vision::MultimodalTower;
 #[cfg(target_os = "linux")]
 use crate::inkling2::ane_prefill::{Inkling2AneLayerWeights, Inkling2AnePrefill};
 use crate::inkling2::config::{
     ARCH_LOOP, ARCH_PLAIN, Config, LoopLayout, QuantMap, QuantSpec,
 };
 use crate::inkling2::dspark::{DsparkState, Inkling2Dspark};
-use crate::inkling2::model::{is_routed_expert_tensor, session_peak_for_cfg};
 use crate::inkling2::native::{
     NVFP4_OUTER_SCALE_DENOM, compute_nvfp4_outer_scales,
     repack_mlx_affine_to_q8_0_experts, repack_mxfp8_to_q8_0_experts,
@@ -2100,6 +2101,44 @@ fn validate_spec_dims(spec: &ModelGraphSpec, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Returns whether `name` identifies a routed MoE expert weight tensor that
+/// can be excluded from the GPU mapping when SSD expert streaming is active.
+fn is_routed_expert_tensor(name: &str) -> bool {
+    name.ends_with(".ffn_gate_up_exps.weight")
+        || name.ends_with(".ffn_down_exps.weight")
+}
+
+/// Estimates peak recurrent, snapshot, and KV bytes for one session from
+/// config metadata before weights are mapped (used to decide SSD streaming).
+fn session_peak_for_cfg(cfg: &Config, capacity: usize, checkpoints: usize) -> u64 {
+    let per_tok: u64 = (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            if cfg.swa[p] { 0u64 } else { (2 * 2 * cfg.kv_width(p)) as u64 }
+        })
+        .sum();
+    let resize: u64 = (0..cfg.n_visits)
+        .filter_map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            (!cfg.swa[p]).then(|| (2 * 2 * cfg.kv_width(p)) as u64)
+        })
+        .max()
+        .unwrap_or(0);
+    let hist_len = cfg.sconv_l_cache - 1;
+    let swa_slots = cfg.window + ATTN_ROWS;
+    let rec: u64 = (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            let kw = cfg.kv_width(p);
+            let h = cfg.hidden;
+            let sconv = 4 * hist_len * (2 * kw + 2 * h);
+            let ring = if cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
+            (sconv + ring) as u64
+        })
+        .sum();
+    rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
+}
+
 /// Discovers an `inkling2v` mmproj GGUF inside `model_path` (when it is a
 /// checkpoint directory) or beside `model_path`.
 fn find_vision_path(model_path: &Path, text_hidden: usize) -> Result<Option<PathBuf>> {
@@ -2241,7 +2280,7 @@ pub(crate) struct Inkling2GraphExec {
     dspark: Option<Inkling2Dspark>,
     dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
     drafts: usize,
-    vision: Option<Inkling2Vision>,
+    vision: MultimodalTower,
     /// Optional SSD-backed routed-expert cache (2-tensor fused GGUF mode).
     expert_cache: Option<ExpertCache>,
     #[cfg(target_os = "linux")]
@@ -2722,7 +2761,7 @@ impl Inkling2GraphExec {
             dspark: None,
             dflash2: None,
             drafts: 0,
-            vision: None,
+            vision: MultimodalTower::None,
             expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
@@ -3045,7 +3084,7 @@ impl Inkling2GraphExec {
             dspark: None,
             dflash2: None,
             drafts: 0,
-            vision: None,
+            vision: MultimodalTower::None,
             expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
@@ -3322,7 +3361,7 @@ impl Inkling2GraphExec {
             dspark: None,
             dflash2: None,
             drafts: 0,
-            vision: None,
+            vision: MultimodalTower::None,
             expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
@@ -3471,7 +3510,7 @@ impl Inkling2GraphExec {
                     v.cfg.n_layer,
                     v.bytes as f64 / 1e9
                 );
-                self.vision = Some(v);
+                self.vision = MultimodalTower::Inkling2 { vision: Box::new(v) };
             }
         }
 
@@ -3545,7 +3584,7 @@ impl Inkling2GraphExec {
                 self,
                 |m, rows| {
                     plan::scratch_bytes(ctx, ctx.current_allocated(), || {
-                        Inkling2GraphScratch::new_with_rows(ctx, m, rows)
+                        Inkling2GraphBatchScratch::new_with_rows(ctx, m, rows)
                     })
                 },
                 |m, tokens| m.session_peak(capacity_cap(tokens), checkpoints) as u64,
@@ -3574,7 +3613,7 @@ impl Inkling2GraphExec {
                     limit,
                     |rows| {
                         let scratch = plan::scratch_bytes(ctx, before, || {
-                            Inkling2GraphScratch::new_with_rows(ctx, m, rows)
+                            Inkling2GraphBatchScratch::new_with_rows(ctx, m, rows)
                         })?;
                         Ok(resident + scratch)
                     },
@@ -3647,14 +3686,16 @@ impl Inkling2GraphExec {
     /// Loaded `inkling2v` vision tower, if present.
     #[allow(dead_code)]
     pub(crate) fn vision(&self) -> Option<&Inkling2Vision> {
-        self.vision.as_ref()
+        match &self.vision {
+            MultimodalTower::Inkling2 { vision } => Some(vision.as_ref()),
+            _ => None,
+        }
     }
 
     /// Vision tower status for startup logging and [`crate::engine::LanguageModel::vision_tower`].
     #[allow(dead_code)]
     pub(crate) fn vision_tower(&self) -> Option<VisionTower> {
-        let v = self.vision.as_ref()?;
-        Some(VisionTower::Loaded { bytes: v.bytes, blocks: v.cfg.n_layer })
+        self.vision.vision_tower()
     }
 
     /// Model configuration parsed from the GGUF.
@@ -3694,7 +3735,7 @@ impl Inkling2GraphExec {
     /// Kernel-side ANE memory held outside Vulkan's `current_allocated()` across
     /// text prefill and vision ANE programs.
     pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
-        let vision = self.vision.as_ref().map_or(0, |v| v.ane_non_vulkan_bytes());
+        let vision = self.vision.ane_non_vulkan_bytes();
         #[cfg(target_os = "linux")]
         let text = self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes());
         #[cfg(not(target_os = "linux"))]
@@ -3844,6 +3885,7 @@ impl Inkling2GraphExec {
     }
 
     /// Allocates reusable scratch buffers sized for up to `prefill_rows`.
+    #[allow(dead_code)]
     pub(crate) fn new_scratch(
         &self,
         ctx: &MetalContext,
@@ -3959,15 +4001,16 @@ impl Inkling2GraphExec {
             return None;
         }
         let id = self.checkpoint_id.as_ref()?;
-        (self.vision.is_none() && self.dspark.is_none() && self.dflash2.is_none()).then(
-            || {
-                checkpoint::tag(
-                    "inkling2",
-                    id,
-                    (self.prefill_rows, self.expert_cache.is_some(), ATTN_ROWS),
-                )
-            },
-        )
+        (!self.vision.disables_persistence()
+            && self.dspark.is_none()
+            && self.dflash2.is_none())
+        .then(|| {
+            checkpoint::tag(
+                "inkling2",
+                id,
+                (self.prefill_rows, self.expert_cache.is_some(), ATTN_ROWS),
+            )
+        })
     }
 
     /// Reads a serialized [`Inkling2GraphSnapshot`] from `r`, validating
@@ -3995,6 +4038,7 @@ impl Inkling2GraphExec {
         &self,
         ctx: &MetalContext,
         state: &Inkling2GraphState,
+        core: &UnifiedScratch,
         sc: &Inkling2GraphScratch,
         rows: usize,
         compute_logits: bool,
@@ -4032,6 +4076,7 @@ impl Inkling2GraphExec {
                 ctx,
                 &mut fp,
                 &layout,
+                core,
                 sc,
                 &sc.ids,
                 logits_mode,
@@ -4055,6 +4100,7 @@ impl Inkling2GraphExec {
             ctx,
             &mut fp,
             &layout,
+            core,
             sc,
             &sc.ids,
             logits_mode,
@@ -4075,10 +4121,12 @@ impl Inkling2GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Inkling2GraphState,
-        scratch: &mut Inkling2GraphScratch,
+        batch_scratch: &mut Inkling2GraphBatchScratch,
         tokens: &[u32],
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        let core = &batch_scratch.core;
+        let scratch = &mut batch_scratch.scratch;
         ensure!(!tokens.is_empty(), "empty Inkling 2 graph prefill");
         check_tokens(tokens, self.cfg.vocab_unpadded)?;
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
@@ -4094,6 +4142,7 @@ impl Inkling2GraphExec {
             self.forward_rows_prefill_with_aux(
                 ctx,
                 state,
+                core,
                 scratch,
                 chunk.len(),
                 want_logits,
@@ -4132,7 +4181,7 @@ impl Inkling2GraphExec {
             }
             state.pos += chunk.len();
         }
-        if logits { Ok(Some(scratch.logits.to_f32()?)) } else { Ok(None) }
+        if logits { Ok(Some(core.logits.to_f32()?)) } else { Ok(None) }
     }
 
     /// Runs a single synchronous decode step for `token`, advances `state.pos`,
@@ -4142,9 +4191,11 @@ impl Inkling2GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Inkling2GraphState,
-        scratch: &mut Inkling2GraphScratch,
+        batch_scratch: &mut Inkling2GraphBatchScratch,
         token: u32,
     ) -> Result<Vec<f32>> {
+        let core = &batch_scratch.core;
+        let scratch = &mut batch_scratch.scratch;
         check_tokens(&[token], self.cfg.vocab_unpadded)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
         if let Some(cache) = &self.expert_cache {
@@ -4161,6 +4212,7 @@ impl Inkling2GraphExec {
             ctx,
             &mut fp,
             &layout,
+            core,
             scratch,
             &scratch.ids,
             Logits::Last,
@@ -4188,7 +4240,7 @@ impl Inkling2GraphExec {
         }
         cp.commit_wait()?;
         state.pos += 1;
-        scratch.logits.to_f32()
+        core.logits.to_f32()
     }
 
     /// Encodes a single-token decode step reading the input token ID from GPU
@@ -4199,10 +4251,12 @@ impl Inkling2GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Inkling2GraphState,
-        scratch: &Inkling2GraphScratch,
+        batch_scratch: &Inkling2GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<ComputePass<'c>> {
+        let core = &batch_scratch.core;
+        let scratch = &batch_scratch.scratch;
         ensure!(state.pos < state.capacity, "decode step past state capacity");
         ensure!(
             token_buf.dtype() == DType::U32 && token_buf.numel() >= 1,
@@ -4227,6 +4281,7 @@ impl Inkling2GraphExec {
             ctx,
             &mut fp,
             &layout,
+            core,
             scratch,
             token_buf,
             Logits::Last,
@@ -4262,11 +4317,11 @@ impl Inkling2GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Inkling2GraphState,
-        scratch: &Inkling2GraphScratch,
+        batch_scratch: &Inkling2GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<PendingPass<'c>> {
-        self.encode_decode_pass(ctx, state, scratch, token_buf, out_logits)?.commit()
+        self.encode_decode_pass(ctx, state, batch_scratch, token_buf, out_logits)?.commit()
     }
 
     /// Encodes a continuous batch matching [`rows::DeviceGraph::encode_batch`]
@@ -4328,6 +4383,7 @@ impl Inkling2GraphExec {
             ctx,
             &mut fp,
             exec_layout,
+            &batch_scratch.core,
             sc,
             ids,
             Logits::All,
@@ -4606,13 +4662,15 @@ impl Inkling2GraphExec {
         &self,
         ctx: &'a MetalContext,
         state: &mut Inkling2GraphState,
-        scratch: &mut Inkling2GraphScratch,
+        batch_scratch: &mut Inkling2GraphBatchScratch,
         pending: u32,
         drafts: &[u32],
         params: &SamplingParams,
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let core = &batch_scratch.core;
+        let scratch = &mut batch_scratch.scratch;
         let rows = 1 + drafts.len();
         state.ensure_capacity(ctx, state.pos + rows)?;
         let mut tok_stack = [0u32; 32];
@@ -4787,6 +4845,7 @@ impl Inkling2GraphExec {
                     ctx,
                     &cp,
                     state,
+                    core,
                     scratch,
                     vs,
                     rows,
@@ -4826,6 +4885,7 @@ impl Inkling2GraphExec {
                     ctx,
                     &cp,
                     state,
+                    core,
                     scratch,
                     vs,
                     rows,
@@ -4905,11 +4965,13 @@ impl Inkling2GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Inkling2GraphState,
-        scratch: &mut Inkling2GraphScratch,
+        batch_scratch: &mut Inkling2GraphBatchScratch,
         accepted: usize,
         propose: bool,
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
+        let core = &batch_scratch.core;
+        let scratch = &mut batch_scratch.scratch;
         draft.wait()?;
         let pending = scratch
             .verify
@@ -4955,7 +5017,7 @@ impl Inkling2GraphExec {
         }
         state.pos = pending.pos_before + kept;
         if pending.params.uses_penalties() {
-            scratch.sampler.uncount_rejected(&pending.draws, kept);
+            core.sampler.uncount_rejected(&pending.draws, kept);
         }
         let do_propose = propose && pending.next_drafts > 0;
         if let Some(ds_state) = &mut state.dspark {
@@ -5313,6 +5375,7 @@ impl Inkling2GraphExec {
         ctx: &MetalContext,
         cp: &ComputePass<'_>,
         state: &Inkling2GraphState,
+        core: &UnifiedScratch,
         scratch: &Inkling2GraphScratch,
         vs: &VerifyScratch,
         rows: usize,
@@ -5335,6 +5398,7 @@ impl Inkling2GraphExec {
             ctx,
             &mut fp,
             &layout,
+            core,
             scratch,
             &scratch.ids,
             Logits::All,
@@ -5368,7 +5432,7 @@ impl Inkling2GraphExec {
                         ctx,
                         cp,
                         &row_logits,
-                        &scratch.sampler,
+                        &core.sampler,
                         params,
                         step0 + r,
                         &dist,
@@ -5382,7 +5446,7 @@ impl Inkling2GraphExec {
                         ctx,
                         cp,
                         &row_logits,
-                        &scratch.sampler,
+                        &core.sampler,
                         params,
                         Param::Gpu(sb, so),
                         &out,
@@ -5392,7 +5456,7 @@ impl Inkling2GraphExec {
                         ctx,
                         cp,
                         &row_logits,
-                        &scratch.sampler,
+                        &core.sampler,
                         params,
                         step0 + r,
                         &out,
@@ -5485,6 +5549,7 @@ impl Inkling2GraphExec {
         ctx: &'a MetalContext,
         fp: &mut ForwardPass<'a, 'b>,
         layout: &ExecLayout<'_>,
+        core: &UnifiedScratch,
         sc: &Inkling2GraphScratch,
         ids: &Tensor,
         logits_mode: Logits,
@@ -7701,7 +7766,7 @@ impl Inkling2GraphExec {
             }
             if compute_logits {
                 let (count, raw, logits) = match logits_mode {
-                    Logits::All if sessions => (rows, &sc.logits_raw, &sc.batch_logits),
+                    Logits::All if sessions => (rows, &sc.logits_raw, &core.batch_logits),
                     Logits::All if verify_mode => {
                         let vs = sc.verify.as_ref().ok_or_else(|| {
                             anyhow::anyhow!("verify logits requested without scratch")
@@ -7722,12 +7787,12 @@ impl Inkling2GraphExec {
                             (
                                 rows,
                                 &sc.logits_raw,
-                                out_logits.unwrap_or(&sc.batch_logits),
+                                out_logits.unwrap_or(&core.batch_logits),
                             )
                         }
                     }
                     Logits::Last => {
-                        (1, &sc.logits_raw, out_logits.unwrap_or(&sc.logits))
+                        (1, &sc.logits_raw, out_logits.unwrap_or(&core.logits))
                     }
                     Logits::None => unreachable!(),
                 };
@@ -8251,18 +8316,11 @@ impl Inkling2GraphState {
     }
 }
 
-/// Reusable per-engine working activations and sampler buffers for
-/// [`Inkling2GraphExec`].
+/// Reusable per-engine working activations for [`Inkling2GraphExec`].
 pub(crate) struct Inkling2GraphScratch {
     max_rows: usize,
     pub(crate) ids: Tensor,
-    pub(crate) next_token: Tensor,
-    pub(crate) logits: Tensor,
     logits_raw: Tensor,
-    pub(crate) batch_logits: Tensor,
-    pub(crate) batch_draws: Tensor,
-    pub(crate) sampler: SamplerScratch,
-    pub(crate) session_samplers: Vec<SamplerScratch>,
     dspark_cap: Option<Tensor>,
     verify: Option<VerifyScratch>,
     cur: Tensor,
@@ -8509,18 +8567,10 @@ impl Inkling2GraphScratch {
         };
 
         let out_rows = exec.max_batch_rows().clamp(1, r);
-        let batch_logits =
-            Tensor::zeros(ctx, &[out_rows, cfg.vocab_unpadded], DType::F32)?;
         Ok(Self {
             max_rows: r,
             ids: Tensor::zeros(ctx, &[r], DType::U32)?,
-            next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
-            logits: batch_logits.view(0, &[cfg.vocab_unpadded])?,
             logits_raw: Tensor::zeros(ctx, &[out_rows, cfg.vocab_padded], DType::F32)?,
-            batch_logits,
-            batch_draws: Tensor::zeros(ctx, &[out_rows], DType::U32)?,
-            sampler: SamplerScratch::new(ctx, cfg.vocab_unpadded)?,
-            session_samplers: Vec::new(),
             dspark_cap,
             verify,
             cur,
@@ -8653,105 +8703,67 @@ impl Inkling2GraphScratch {
         check_tokens(tokens, self.vocab)?;
         write_u32s(&self.ids, tokens)
     }
-
-    /// Sampled next-token output buffer.
-    #[allow(dead_code)]
-    pub(crate) fn next_token(&self) -> &Tensor {
-        &self.next_token
-    }
-
-    /// Row-0 logits buffer (`[vocab_unpadded]` F32).
-    #[allow(dead_code)]
-    pub(crate) fn logits(&self) -> &Tensor {
-        &self.logits
-    }
-
-    /// The active sampler scratch.
-    #[allow(dead_code)]
-    pub(crate) fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
-    }
-
-    /// Resets penalty counts on the active sampler.
-    #[allow(dead_code)]
-    pub(crate) fn begin_request(&self) {
-        self.sampler.reset_counts();
-    }
 }
 
-/// Scratch wrapper implementing [`rows::BatchScratch`] for continuous batching
-/// through [`rows::DeviceGraph`].
+/// Scratch wrapper combining the shared [`UnifiedScratch`] substrate with
+/// Inkling 2's op-specific activations and implementing [`rows::BatchScratch`]
+/// for continuous batching through [`rows::DeviceGraph`].
 pub(crate) struct Inkling2GraphBatchScratch {
+    pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Inkling2GraphScratch,
 }
 
 impl Inkling2GraphBatchScratch {
-    /// Allocates batching scratch sized for `exec` and `capacity` tokens.
+    /// Allocates batching scratch sized for `exec`'s `prefill_rows`.
     pub(crate) fn new(
         ctx: &MetalContext,
         exec: &Inkling2GraphExec,
-        capacity: usize,
+        _capacity: usize,
     ) -> Result<Self> {
-        Ok(Self { scratch: exec.new_scratch(ctx, capacity)? })
+        Self::new_with_rows(ctx, exec, exec.prefill_rows)
     }
 
-    /// Shared I/O buffers used by [`rows::DeviceGraph`].
-    pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::Buffers {
-            tokens: &self.scratch.ids,
-            logits: &self.scratch.batch_logits,
-            draws: &self.scratch.batch_draws,
-        }
-    }
-
-    /// Returns the persistent sampler for batch slot `slot`, if allocated.
-    pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        self.scratch.session_samplers.get(slot)
-    }
-
-    /// Ensures `slots` persistent session samplers exist.
-    #[allow(dead_code)]
-    pub(crate) fn resize_session_slots(
-        &mut self,
+    /// Allocates unified core scratch and Inkling 2 op scratch with an explicit
+    /// row cap `max_rows`.
+    ///
+    /// Uses [`UnifiedScratch::from_parts`] so `core.next_token` keeps length 2
+    /// for double-buffered pipelined decode, `core.batch_tokens` aliases
+    /// `scratch.ids` with zero extra allocation, and `core.max_batch` preserves
+    /// `exec.max_batch_rows()` (including `0` when batching is disabled).
+    pub(crate) fn new_with_rows(
         ctx: &MetalContext,
         exec: &Inkling2GraphExec,
-        slots: usize,
-    ) -> Result<()> {
-        scheduling::resize_slots(&mut self.scratch.session_samplers, slots, || {
-            SamplerScratch::new(ctx, exec.cfg.vocab_unpadded)
-        })
-    }
-
-    /// Moves sampler penalty counts between the engine slot and a batch slot.
-    #[allow(dead_code)]
-    pub(crate) fn move_sampler_counts(
-        &mut self,
-        ctx: &MetalContext,
-        exec: &Inkling2GraphExec,
-        from: CountsSlot,
-        to: CountsSlot,
-    ) -> Result<()> {
-        if let CountsSlot::Batch(i) = to
-            && self.scratch.session_samplers.get(i).is_none()
-            && i < exec.max_batch_rows()
-        {
-            self.resize_session_slots(ctx, exec, i + 1)?;
-        }
-        scheduling::swap_session_sampler(
-            &mut self.scratch.sampler,
-            &mut self.scratch.session_samplers,
-            from,
-            to,
-        )
+        max_rows: usize,
+    ) -> Result<Self> {
+        let scratch = Inkling2GraphScratch::new_with_rows(ctx, exec, max_rows)?;
+        let vocab = exec.cfg.vocab_unpadded;
+        let max_batch = exec.max_batch_rows();
+        let out_rows = max_batch.clamp(1, scratch.max_rows);
+        let next_token = Tensor::zeros(ctx, &[2], DType::U32)?;
+        let batch_logits = Tensor::zeros(ctx, &[out_rows, vocab], DType::F32)?;
+        let logits = batch_logits.view(0, &[vocab])?;
+        let batch_draws = Tensor::zeros(ctx, &[out_rows], DType::U32)?;
+        let sampler = SamplerScratch::new(ctx, vocab)?;
+        let core = UnifiedScratch::from_parts(
+            vocab,
+            max_batch,
+            next_token,
+            logits,
+            scratch.ids.clone(),
+            batch_logits,
+            batch_draws,
+            sampler,
+        );
+        Ok(Self { core, scratch })
     }
 }
 
 impl rows::BatchScratch for Inkling2GraphBatchScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
-        Inkling2GraphBatchScratch::buffers(self)
+        rows::BatchScratch::buffers(&self.core)
     }
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        Inkling2GraphBatchScratch::sampler_at(self, slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
