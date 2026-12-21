@@ -76,6 +76,22 @@ fn nano_expert_r() -> usize {
         .unwrap_or(4)
 }
 
+/// 16-row tile for prefill `nano_matrix` (`LILY_NANO_MATRIX_R16`:
+/// `0` always uses the 32-row `nano_matrix`, `1` always uses the
+/// spill-free `nano_matrix_r16`; default: r16 when `rows <= 128`,
+/// where its extra workgroups win, else the 32-row tile).
+fn nano_matrix_r16(rows: usize) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("LILY_NANO_MATRIX_R16").ok().as_deref() {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => rows <= 128,
+    }
+}
+
 /// Toggle multi-subgroup shared-LUT `nano_mx_fast` (`LILY_NANO_MX_FAST`:
 /// `0` or `1`; default `1`).
 fn nano_mx_fast() -> bool {
@@ -1107,11 +1123,12 @@ impl Graph<'_> {
             && let Some(split) = &self.split
         {
             self.split_input(x, split, k * rows)?;
+            let r16 = nano_matrix_r16(rows);
             return self.dispatch(
-                "nano_matrix",
+                if r16 { "nano_matrix_r16" } else { "nano_matrix" },
                 &[w, split, y],
                 &[k, activate as usize, rows],
-                (rows.div_ceil(32), n / 64, 1),
+                (rows.div_ceil(if r16 { 16 } else { 32 }), n / 64, 1),
                 32,
             );
         }
