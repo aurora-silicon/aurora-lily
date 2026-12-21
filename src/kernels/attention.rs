@@ -2364,6 +2364,186 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
     )
 }
 
+/// [`sdpa_decode_split64_bf16_gated`] over `m` independent decode rows, running
+/// all qualifying BF16 split stage-1 dispatches behind a single level barrier
+/// before all stage-2 fused combine+gate dispatches (bit-identical to per-row
+/// calls with `m`x fewer barriers).
+///
+/// Each row reads/writes its own disjoint per-slot slice of `split_partials`,
+/// `split_stats`, and `out_scratch` at offset `r * *_per_slot`. Falls back to
+/// per-row [`sdpa_decode_split64_bf16_gated`] off Linux, when
+/// `max_workgroup_invocations() < 256`, or when any row does not qualify for
+/// the BF16 split64 gated path.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_decode_split64_bf16_gated_rows<'c, F>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    caches: F,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    out_scratch: &Tensor,
+    out_scratch_stride: usize,
+    scale: f32,
+    split_partials: &Tensor,
+    split_partials_per_slot: usize,
+    split_stats: &Tensor,
+    split_stats_per_slot: usize,
+) -> Result<()>
+where
+    F: Fn(usize) -> Result<(Kv<'c>, Kv<'c>, usize)>,
+{
+    ensure!(q.shape().len() == 3, "expected q shape [m, nq, d], got {:?}", q.shape());
+    let (m, nq, d) = (q.shape()[0], q.shape()[1], q.shape()[2]);
+    ensure!(m >= 1 && nq > 0 && d > 0, "empty attention batch/heads/dim");
+    ensure!(
+        q.numel() == m * nq * d
+            && gate.numel() == m * nq * d
+            && gated_out.numel() == m * nq * d
+            && out_scratch_stride >= nq * d
+            && out_scratch.numel() >= m * out_scratch_stride,
+        "q/gate/out shape mismatch"
+    );
+    ensure!(
+        gate.dtype() == DType::BF16
+            && gated_out.dtype() == DType::BF16
+            && out_scratch.dtype() == DType::BF16,
+        "gate/out must be BF16"
+    );
+    ensure!(
+        split_partials.numel() >= m * split_partials_per_slot
+            && split_stats.numel() >= m * split_stats_per_slot,
+        "split scratch too small for {m} rows"
+    );
+
+    let mut rows = Vec::with_capacity(m);
+    #[cfg(target_os = "linux")]
+    let mut all_bf16_fast = ctx.max_workgroup_invocations() >= 256
+        && d <= 256
+        && split_partials.dtype() == DType::F32
+        && split_stats.dtype() == DType::F32;
+    #[cfg(target_os = "linux")]
+    let bfloat = all_bf16_fast && bfloat_kernels(ctx);
+    for r in 0..m {
+        let (k_kv, v_kv, len) = caches(r)?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        let format = Kv::pair_format(&k_kv, &v_kv)?;
+        let (kvh, max_seq, kd) = k_kv.shape();
+        ensure!(kd == d, "row {r} head dim {kd} does not match q dim {d}");
+        ensure!(
+            kvh > 0 && nq.is_multiple_of(kvh),
+            "NQ {nq} not a multiple of KVH {kvh}"
+        );
+        ensure!(len > 0, "decode over an empty cache");
+        ensure!(
+            len <= max_seq && max_seq <= MAX_SEQ,
+            "len {len} exceeds kernel MAX_SEQ"
+        );
+        #[cfg(target_os = "linux")]
+        if all_bf16_fast {
+            let splits = len.div_ceil(SDPA_SPLIT64);
+            let short = len <= SDPA_SPLIT64 && bfloat;
+            all_bf16_fast = format == KvFormat::Bf16
+                && !short
+                && split_partials_per_slot >= nq * splits * d
+                && split_stats_per_slot >= nq * splits * 2;
+        }
+        rows.push((k_kv, v_kv, len));
+    }
+
+    #[cfg(target_os = "linux")]
+    if all_bf16_fast {
+        let stage1 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_split64_bf16", "sdpa_decode_split64_bf16_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        for (r, &(k_kv, v_kv, len)) in rows.iter().enumerate() {
+            let (kvh, max_seq, _) = k_kv.shape();
+            let splits = len.div_ceil(SDPA_SPLIT64);
+            let group = nq / kvh;
+            let q_r = q.view(r * nq * d, &[nq, d])?;
+            let sp_r = split_partials
+                .view(r * split_partials_per_slot, &[split_partials_per_slot])?;
+            let ss_r =
+                split_stats.view(r * split_stats_per_slot, &[split_stats_per_slot])?;
+            pass.dispatch_at(
+                &stage1,
+                &[
+                    q_r.binding(),
+                    k_kv.values.binding(),
+                    v_kv.values.binding(),
+                    sp_r.binding(),
+                    ss_r.binding(),
+                ],
+                &[
+                    &u32_bytes(d),
+                    &u32_bytes(max_seq),
+                    &u32_bytes(len),
+                    &u32_bytes(splits),
+                    &u32_bytes(group),
+                    &scale.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (nq, splits, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )?;
+        }
+        pass.level_barrier(&[split_partials, split_stats])?;
+        let stage2 = ctx.pipeline(
+            bits(
+                ctx,
+                "sdpa_decode_combine_bf16_gate",
+                "sdpa_decode_combine_bf16_gate_bits",
+            ),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        for (r, &(_, _, len)) in rows.iter().enumerate() {
+            let splits = len.div_ceil(SDPA_SPLIT64);
+            let sp_r = split_partials
+                .view(r * split_partials_per_slot, &[split_partials_per_slot])?;
+            let ss_r =
+                split_stats.view(r * split_stats_per_slot, &[split_stats_per_slot])?;
+            let g_r = gate.view(r * nq * d, &[nq, d])?;
+            let o_r = gated_out.view(r * nq * d, &[nq, d])?;
+            pass.dispatch_at(
+                &stage2,
+                &[sp_r.binding(), ss_r.binding(), g_r.binding(), o_r.binding()],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            )?;
+        }
+        return Ok(());
+    }
+
+    for (r, &(k_kv, v_kv, len)) in rows.iter().enumerate() {
+        let q_r = q.view(r * nq * d, &[nq, d])?;
+        let g_r = gate.view(r * nq * d, &[nq, d])?;
+        let o_r = gated_out.view(r * nq * d, &[nq, d])?;
+        let out_sc_r = out_scratch.view(r * out_scratch_stride, &[nq, d])?;
+        let sp_r = split_partials
+            .view(r * split_partials_per_slot, &[split_partials_per_slot])?;
+        let ss_r =
+            split_stats.view(r * split_stats_per_slot, &[split_stats_per_slot])?;
+        sdpa_decode_split64_bf16_gated(
+            ctx,
+            pass,
+            &q_r,
+            k_kv,
+            v_kv,
+            &g_r,
+            &o_r,
+            &out_sc_r,
+            len,
+            scale,
+            (&sp_r, &ss_r),
+        )?;
+    }
+    Ok(())
+}
+
 /// [`sdpa_decode_split64`] with Qwen3.6's output gate `bf16(attn) * sigmoid(gate)`
 /// folded into the split-combine dispatch (`sdpa_decode_combine_gate[_bits]`),
 /// writing F32 directly to `y` and eliminating the separate `qwen36_attn_gate`

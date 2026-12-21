@@ -2324,6 +2324,133 @@ fn sdpa_decode_split64_gated_batch_matches_per_row_bitwise() {
     }
 }
 
+/// `sdpa_decode_split64_bf16_gated_rows` must match row-by-row
+/// `sdpa_decode_split64_bf16_gated` bit-for-bit on both the 2-wave batched fast
+/// path (all rows `> 64`) and the per-row fallback path (mixed lengths
+/// including `<= 64`).
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_decode_split64_bf16_gated_rows_matches_per_row_bitwise() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d, max_seq) = (8usize, 2usize, 256usize, 256usize);
+    let max_splits = max_seq.div_ceil(SDPA_SPLIT64);
+    let partials_per_slot = nq * max_splits * d;
+    let stats_per_slot = nq * max_splits * 2;
+    let out_scratch_stride = nq * d;
+    let scale = 1.0 / (d as f32).sqrt();
+
+    let cases: [(&str, [usize; 4]); 2] =
+        [("all_gt_64", [80, 129, 96, 193]), ("mixed_le_64", [32, 96, 64, 140])];
+
+    for (case_name, lens) in cases {
+        for m in 1..=4usize {
+            let mut rng = StdRng::seed_from_u64(
+                1400 + (m * 37 + lens[0] * 13 + case_name.len()) as u64,
+            );
+            let q: Vec<f32> =
+                (0..m * nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let gate: Vec<f32> =
+                (0..m * nq * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[m, nq, d]).expect("q");
+            let tgate =
+                Tensor::from_f32_as_bf16(&ctx, &gate, &[m, nq, d]).expect("gate");
+            let k_caches: Vec<KvCache> = (0..m)
+                .map(|_| {
+                    let k: Vec<f32> = (0..kvh * max_seq * d)
+                        .map(|_| rng.gen_range(-1.0f32..1.0))
+                        .collect();
+                    KvCache {
+                        values: Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d])
+                            .expect("k"),
+                        scales: None,
+                    }
+                })
+                .collect();
+            let v_caches: Vec<KvCache> = (0..m)
+                .map(|_| {
+                    let v: Vec<f32> = (0..kvh * max_seq * d)
+                        .map(|_| rng.gen_range(-1.0f32..1.0))
+                        .collect();
+                    KvCache {
+                        values: Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d])
+                            .expect("v"),
+                        scales: None,
+                    }
+                })
+                .collect();
+            let split_partials =
+                Tensor::zeros(&ctx, &[m * partials_per_slot], DType::F32)
+                    .expect("partials");
+            let split_stats =
+                Tensor::zeros(&ctx, &[m * stats_per_slot], DType::F32).expect("stats");
+            let out_scratch =
+                Tensor::zeros(&ctx, &[m * out_scratch_stride], DType::BF16)
+                    .expect("out_scratch");
+            let out_serial =
+                Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_serial");
+            let out_rows =
+                Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_rows");
+
+            let pass = ctx.begin().expect("pass");
+            for r in 0..m {
+                let qr = tq.view(r * nq * d, &[nq, d]).expect("qr");
+                let gr = tgate.view(r * nq * d, &[nq, d]).expect("gr");
+                let or = out_serial.view(r * nq * d, &[nq, d]).expect("or");
+                let scr_r =
+                    out_scratch.view(r * out_scratch_stride, &[nq, d]).expect("scr_r");
+                let sp_r = split_partials
+                    .view(r * partials_per_slot, &[partials_per_slot])
+                    .expect("sp_r");
+                let ss_r = split_stats
+                    .view(r * stats_per_slot, &[stats_per_slot])
+                    .expect("ss_r");
+                sdpa_decode_split64_bf16_gated(
+                    &ctx,
+                    &pass,
+                    &qr,
+                    &k_caches[r],
+                    &v_caches[r],
+                    &gr,
+                    &or,
+                    &scr_r,
+                    lens[r],
+                    scale,
+                    (&sp_r, &ss_r),
+                )
+                .expect("serial");
+                if r + 1 < m {
+                    pass.memory_barrier().expect("barrier");
+                }
+            }
+            pass.memory_barrier().expect("barrier");
+            sdpa_decode_split64_bf16_gated_rows(
+                &ctx,
+                &pass,
+                &tq,
+                |r| Ok(((&k_caches[r]).into(), (&v_caches[r]).into(), lens[r])),
+                &tgate,
+                &out_rows,
+                &out_scratch,
+                out_scratch_stride,
+                scale,
+                &split_partials,
+                partials_per_slot,
+                &split_stats,
+                stats_per_slot,
+            )
+            .expect("rows");
+            pass.commit_wait().expect("commit");
+
+            assert_eq!(
+                out_serial.contents(),
+                out_rows.contents(),
+                "case={case_name} m={m} lens={:?} differed bit-for-bit",
+                &lens[..m]
+            );
+        }
+    }
+}
+
 /// Interleaved A/B timing of `sdpa_prefill_rows` (baseline) vs
 /// `sdpa_prefill_tiled` (new) across realistic Qwen3.5/3.6 prompt lengths.
 #[cfg(target_os = "linux")]

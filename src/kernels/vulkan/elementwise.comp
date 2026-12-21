@@ -96,6 +96,34 @@ void main() {
 }
 #endif
 
+// Vectorized SwiGLU (8 BF16/thread via 128-bit U32x4): out = silu(gate) * up.
+#ifdef KERNEL_silu_mul_bf16_vec8
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    uvec4 gp = U32x4(arg(0)).v[gid];
+    uvec4 up = U32x4(arg(1)).v[gid];
+    vec4 g0 = uintBitsToFloat(uvec4(gp.x << 16u, gp.x & 0xffff0000u, gp.y << 16u, gp.y & 0xffff0000u));
+    vec4 g1 = uintBitsToFloat(uvec4(gp.z << 16u, gp.z & 0xffff0000u, gp.w << 16u, gp.w & 0xffff0000u));
+    vec4 u0 = uintBitsToFloat(uvec4(up.x << 16u, up.x & 0xffff0000u, up.y << 16u, up.y & 0xffff0000u));
+    vec4 u1 = uintBitsToFloat(uvec4(up.z << 16u, up.z & 0xffff0000u, up.w << 16u, up.w & 0xffff0000u));
+    vec4 y0 = (g0 / (vec4(1.0) + exp(-g0))) * u0;
+    vec4 y1 = (g1 / (vec4(1.0) + exp(-g1))) * u1;
+    uvec4 i0 = floatBitsToUint(y0);
+    uvec4 r0 = i0 + uvec4(0x7FFFu) + ((i0 >> 16u) & 1u);
+    uvec4 b0 = mix(r0, i0, greaterThan(i0 & uvec4(0x7FFFFFFFu), uvec4(0x7F800000u))) >> 16u;
+    uvec4 i1 = floatBitsToUint(y1);
+    uvec4 r1 = i1 + uvec4(0x7FFFu) + ((i1 >> 16u) & 1u);
+    uvec4 b1 = mix(r1, i1, greaterThan(i1 & uvec4(0x7FFFFFFFu), uvec4(0x7F800000u))) >> 16u;
+    U32x4(arg(2)).v[gid] = uvec4(
+        b0.x | (b0.y << 16u),
+        b0.z | (b0.w << 16u),
+        b1.x | (b1.y << 16u),
+        b1.z | (b1.w << 16u)
+    );
+}
+#endif
+
 // out[r, c] = silu(gu[r, c]) * gu[r, N + c] over a [m, 2N] gate|up stack.
 #ifdef KERNEL_silu_mul_gu_rows_bf16
 void main() {

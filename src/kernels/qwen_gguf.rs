@@ -530,7 +530,7 @@ fn g16_gemv_name(
             ]
         };
     }
-    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 11] = [
+    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 12] = [
         rows8!("q4_k"),
         rows8!("q5_k"),
         rows8!("q6_k"),
@@ -551,11 +551,19 @@ fn g16_gemv_name(
             None,
         ],
         rows8!("q8_0_r2"),
+        [
+            Some("qg_g16_gemv_q4_k_r2_m1"),
+            Some("qg_g16_gemv_q4_k_r2_m2"),
+            Some("qg_g16_gemv_q4_k_r2_m3"),
+            Some("qg_g16_gemv_q4_k_r2_m4"),
+            None,
+            None,
+            None,
+            None,
+        ],
     ];
     let (t, rows_per_tg, tg_threads) = match ty {
-        GgmlType::Q4K if k.is_multiple_of(256) && matrix_units && m == 1 => {
-            return Some(("qg_g16_gemv_q4_k_r2_m1", 8, 32));
-        }
+        GgmlType::Q4K if k.is_multiple_of(256) && matrix_units && m <= 4 => (11, 8, 32),
         GgmlType::Q4K if k.is_multiple_of(256) && !matrix_units && m <= 4 => {
             (9, 64, 128)
         }

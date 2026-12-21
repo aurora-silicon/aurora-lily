@@ -484,6 +484,7 @@ impl GraphModel {
             let need_logits = last && draw.is_some();
             let logits_view = scratch.logits.view(0, &[1, vocab])?;
             let mut pass = None;
+            let mut pending = std::collections::VecDeque::new();
             self.graph.forward_chunk_pass(
                 ctx,
                 &state.kv_caches,
@@ -494,6 +495,7 @@ impl GraphModel {
                 part,
                 need_logits,
                 &mut pass,
+                Some(&mut pending),
             )?;
             if last && let Some(d) = draw {
                 let p = open_pass(ctx, &mut pass)?;
@@ -508,6 +510,9 @@ impl GraphModel {
                 )?;
             }
             flush_pass(&mut pass)?;
+            for p in pending {
+                p.wait()?;
+            }
             Ok(())
         })
     }
@@ -576,6 +581,7 @@ impl rows::DeviceGraph for GraphModel {
         self.graph.forward_layout_pass(
             ctx,
             &mut pass,
+            None,
             &runs,
             &sc.exec.borrow(),
             Some(ids),
@@ -668,6 +674,7 @@ impl Scheduling for GraphModel {
             &[token],
             true,
             &mut pass,
+            None,
         )?;
         let p = match pass {
             Some(p) => p,
@@ -932,6 +939,7 @@ impl LanguageModel for GraphModel {
         self.graph.forward_layout_pass(
             ctx,
             &mut pass,
+            None,
             &[run],
             &scratch.exec.borrow(),
             Some(&tok_in),

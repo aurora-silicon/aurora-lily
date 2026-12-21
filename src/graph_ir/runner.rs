@@ -2353,6 +2353,35 @@ impl LoadedGraph {
         if max_rows == 0 || max_rows > MAX_BATCH_ROWS {
             return false;
         }
+        let Ok(dummy_x) = Tensor::zeros(ctx, &[1], DType::BF16) else {
+            return false;
+        };
+        let (scratch_bytes, f32_scratch_elems) = exec_scratch_caps(ctx, self);
+        (1..=max_rows).all(|m| {
+            self.is_fully_gpu_for_m(
+                ctx,
+                &dummy_x,
+                m,
+                false,
+                scratch_bytes,
+                f32_scratch_elems,
+            )
+        })
+    }
+
+    /// Returns `true` iff embeddings, all layer ops, and final norm/`lm_head`
+    /// execute entirely on the GPU for packed row count `m` when token IDs are
+    /// supplied on-device. When `single_run` is `true`, grouped GDN layers do
+    /// not require `v_heads` to be even.
+    fn is_fully_gpu_for_m(
+        &self,
+        ctx: &MetalContext,
+        dummy_x: &Tensor,
+        m: usize,
+        single_run: bool,
+        scratch_bytes: usize,
+        f32_scratch_elems: usize,
+    ) -> bool {
         let embed_ok = match &self.embed {
             EmbedTable::Bf16(_) => true,
             EmbedTable::Affine(qw) => gpu_embed_affine_ok(qw),
@@ -2361,25 +2390,73 @@ impl LoadedGraph {
         if !embed_ok {
             return false;
         }
-        let Ok(dummy_x) = Tensor::zeros(ctx, &[1], DType::BF16) else {
-            return false;
-        };
-        let (scratch_bytes, f32_scratch_elems) = exec_scratch_caps(ctx, self);
+        self.layers_fully_gpu_for_m(
+            ctx,
+            dummy_x,
+            m,
+            single_run,
+            scratch_bytes,
+            f32_scratch_elems,
+        ) && self.logits_fully_gpu_for_m(
+            ctx,
+            dummy_x,
+            m,
+            scratch_bytes,
+            f32_scratch_elems,
+        )
+    }
+
+    /// Returns `true` iff every layer op and final norm/`lm_head` (at `m = 1`
+    /// for [`LogitsMode::Last`]) executes entirely on the GPU without calling
+    /// `flush_pass` during a single-run prefill of `m` rows.
+    ///
+    /// Host token embedding (e.g. `EmbedTable::Affine`) runs before the layer
+    /// loop and therefore does not prevent pipelining passes across layers.
+    fn layers_fully_gpu_for_prefill(
+        &self,
+        ctx: &MetalContext,
+        dummy_x: &Tensor,
+        m: usize,
+        scratch_bytes: usize,
+        f32_scratch_elems: usize,
+    ) -> bool {
+        self.layers_fully_gpu_for_m(
+            ctx,
+            dummy_x,
+            m,
+            true,
+            scratch_bytes,
+            f32_scratch_elems,
+        ) && self.logits_fully_gpu_for_m(
+            ctx,
+            dummy_x,
+            1,
+            scratch_bytes,
+            f32_scratch_elems,
+        )
+    }
+
+    fn layers_fully_gpu_for_m(
+        &self,
+        ctx: &MetalContext,
+        dummy_x: &Tensor,
+        m: usize,
+        single_run: bool,
+        scratch_bytes: usize,
+        f32_scratch_elems: usize,
+    ) -> bool {
         let linear_ok = |w: &LinearWeights, out_dtype: DType| {
-            (1..=max_rows).all(|m| {
-                linear_uses_gpu_for(
-                    ctx,
-                    w,
-                    &dummy_x,
-                    m,
-                    out_dtype,
-                    scratch_bytes,
-                    f32_scratch_elems,
-                )
-            })
+            linear_uses_gpu_for(
+                ctx,
+                w,
+                dummy_x,
+                m,
+                out_dtype,
+                scratch_bytes,
+                f32_scratch_elems,
+            )
         };
         let h = self.spec.dims.hidden_size;
-        let vocab = self.spec.dims.vocab_size;
 
         for layer in &self.layers {
             for op in &layer.ops {
@@ -2391,18 +2468,16 @@ impl LoadedGraph {
                             LinearWeights::Gguf(gw)
                                 if gw.parts.len() == outputs.len()
                                     && gw.parts.iter().all(|part| {
-                                        (1..=max_rows).all(|m| {
-                                            qweight_route(
-                                                ctx,
-                                                part,
-                                                &dummy_x,
-                                                m,
-                                                DType::BF16,
-                                                scratch_bytes,
-                                                f32_scratch_elems,
-                                            )
-                                            .is_some()
-                                        })
+                                        qweight_route(
+                                            ctx,
+                                            part,
+                                            dummy_x,
+                                            m,
+                                            DType::BF16,
+                                            scratch_bytes,
+                                            f32_scratch_elems,
+                                        )
+                                        .is_some()
                                     })
                         );
                         gguf_parts_ok
@@ -2426,7 +2501,9 @@ impl LoadedGraph {
                                 && linear_ok(&gdn.out, DType::BF16)
                         } else {
                             self.gdn_scratch_cfg.as_ref().is_some_and(|c| c.has_grouped)
-                                && (max_rows == 1 || gdn.v_heads.is_multiple_of(2))
+                                && (single_run
+                                    || m == 1
+                                    || gdn.v_heads.is_multiple_of(2))
                                 && linear_ok(&gdn.qkv, DType::BF16)
                                 && linear_ok(&gdn.gate, DType::BF16)
                                 && linear_ok(&gdn.alpha, DType::BF16)
@@ -2453,8 +2530,7 @@ impl LoadedGraph {
                             .shared_expert_gate
                             .as_ref()
                             .is_none_or(|seg| linear_ok(seg, DType::F32));
-                        let experts_ok = (1..=max_rows)
-                            .all(|m| moe_experts_use_gpu(ctx, moe, moe_cfg, m, h));
+                        let experts_ok = moe_experts_use_gpu(ctx, moe, moe_cfg, m, h);
                         linear_ok(&moe.router, DType::F32) && shared_ok && experts_ok
                     }
                     LoadedOp::RmsNorm { .. }
@@ -2474,41 +2550,57 @@ impl LoadedGraph {
                 }
             }
         }
+        true
+    }
 
+    fn logits_fully_gpu_for_m(
+        &self,
+        ctx: &MetalContext,
+        dummy_x: &Tensor,
+        m: usize,
+        scratch_bytes: usize,
+        f32_scratch_elems: usize,
+    ) -> bool {
+        let h = self.spec.dims.hidden_size;
+        let vocab = self.spec.dims.vocab_size;
         match &self.lm_head {
-            Some(w) => linear_ok(w, DType::F32),
+            Some(w) => linear_uses_gpu_for(
+                ctx,
+                w,
+                dummy_x,
+                m,
+                DType::F32,
+                scratch_bytes,
+                f32_scratch_elems,
+            ),
             None => match &self.embed {
-                EmbedTable::Affine(_) => max_rows <= skinny::DENSE_SMALLM_THRESHOLD,
+                EmbedTable::Affine(_) => m <= skinny::DENSE_SMALLM_THRESHOLD,
                 EmbedTable::Bf16(table) => {
                     let Ok(q) = QWeight::new(table.clone(), GgmlType::Bf16, h, vocab)
                     else {
                         return false;
                     };
-                    (1..=max_rows).all(|m| {
-                        qweight_route(
-                            ctx,
-                            &q,
-                            &dummy_x,
-                            m,
-                            DType::F32,
-                            scratch_bytes,
-                            f32_scratch_elems,
-                        )
-                        .is_some()
-                    })
-                }
-                EmbedTable::Gguf(q) => (1..=max_rows).all(|m| {
                     qweight_route(
                         ctx,
-                        q,
-                        &dummy_x,
+                        &q,
+                        dummy_x,
                         m,
                         DType::F32,
                         scratch_bytes,
                         f32_scratch_elems,
                     )
                     .is_some()
-                }),
+                }
+                EmbedTable::Gguf(q) => qweight_route(
+                    ctx,
+                    q,
+                    dummy_x,
+                    m,
+                    DType::F32,
+                    scratch_bytes,
+                    f32_scratch_elems,
+                )
+                .is_some(),
             },
         }
     }
@@ -2650,6 +2742,7 @@ impl LoadedGraph {
         need_logits: bool,
     ) -> Result<()> {
         let mut pass = None;
+        let mut pending = std::collections::VecDeque::new();
         self.forward_chunk_pass(
             ctx,
             kv_caches,
@@ -2660,12 +2753,19 @@ impl LoadedGraph {
             tokens,
             need_logits,
             &mut pass,
+            Some(&mut pending),
         )?;
-        flush_pass(&mut pass)
+        flush_pass(&mut pass)?;
+        for p in pending {
+            p.wait()?;
+        }
+        Ok(())
     }
 
     /// Encodes a single chunk (`1..=PREFILL_CHUNK` tokens) into one reusable
-    /// concurrent [`ComputePass`], delegating to [`Self::forward_layout_pass`].
+    /// concurrent [`ComputePass`] (or pipelined 4-layer passes when `pending`
+    /// is supplied for a fully GPU-resident prefill chunk), delegating to
+    /// [`Self::forward_layout_pass`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_chunk_pass<'a>(
         &self,
@@ -2678,12 +2778,14 @@ impl LoadedGraph {
         tokens: &[u32],
         need_logits: bool,
         pass: &mut Option<ComputePass<'a>>,
+        pending: Option<&mut std::collections::VecDeque<crate::metal::PendingPass<'a>>>,
     ) -> Result<()> {
         let runs = [SessionRun { kv_caches, gdn_states, pos: *pos, len: tokens.len() }];
         let mode = if need_logits { LogitsMode::Last } else { LogitsMode::None };
         self.forward_layout_pass(
             ctx,
             pass,
+            pending,
             &runs,
             exec,
             None,
@@ -2697,6 +2799,10 @@ impl LoadedGraph {
 
     /// Encodes one packed batch of session runs (`1..=PREFILL_CHUNK` total rows)
     /// into one reusable concurrent [`ComputePass`], borrowing `exec` immutably.
+    /// When `pending` is `Some` for a single-run GPU-resident prefill chunk
+    /// (`m > MAX_BATCH_ROWS`), commits a pass every 4 layers (up to 2 in flight)
+    /// so CPU encode overlaps GPU execution, leaving the final layers, norm,
+    /// and `lm_head` in `pass`.
     ///
     /// Dense ops, fused Residual+RMSNorm ops, and GDN/attention projections run
     /// once across all packed rows while RoPE, KV scatter/SDPA, and recurrent
@@ -2706,6 +2812,9 @@ impl LoadedGraph {
         &self,
         ctx: &'a MetalContext,
         pass: &mut Option<ComputePass<'a>>,
+        mut pending: Option<
+            &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
+        >,
         runs: &[SessionRun<'_>],
         exec: &ExecScratch,
         tokens_gpu: Option<&Tensor>,
@@ -2804,19 +2913,19 @@ impl LoadedGraph {
                     p.memory_barrier()?;
                 }
                 EmbedTable::Affine(qw) => {
-                    flush_pass(pass)?;
+                    flush_pass_and_pending(pass, &mut pending)?;
                     let host_ids = ids_gpu.to_u32()?;
                     embed_affine_host(qw, &host_ids[..m], h, &x_init)?;
                 }
                 EmbedTable::Gguf(q) => {
-                    flush_pass(pass)?;
+                    flush_pass_and_pending(pass, &mut pending)?;
                     let host_ids = ids_gpu.to_u32()?;
                     embed_gguf_host(q, &host_ids[..m], h, &x_init)?;
                 }
             },
             (None, Some(tokens)) => {
                 // Ensure no prior GPU work touches scratch buffers before host writes.
-                flush_pass(pass)?;
+                flush_pass_and_pending(pass, &mut pending)?;
                 match &self.embed {
                     EmbedTable::Bf16(table) => {
                         let ids = exec.ids_buf.view(0, &[m])?;
@@ -2845,6 +2954,26 @@ impl LoadedGraph {
 
         let scratch_bytes = exec.dequant_scratch.byte_len();
         let f32_scratch_elems = exec.f32_gemm_scratch.numel();
+        let pipeline_every: usize = if pending.is_some()
+            && m > MAX_BATCH_ROWS
+            && tokens_gpu.is_none()
+            && runs.len() == 1
+            && self.layers_fully_gpu_for_prefill(
+                ctx,
+                &exec.final_norm_out,
+                m,
+                scratch_bytes,
+                f32_scratch_elems,
+            ) {
+            4
+        } else {
+            if let Some(q) = pending.as_deref_mut() {
+                while let Some(p) = q.pop_front() {
+                    p.wait()?;
+                }
+            }
+            0
+        };
         let mut skip_first_norm = false;
         let mut final_norm_done = false;
         let final_norm_w_bias =
@@ -3002,7 +3131,7 @@ impl LoadedGraph {
                             )?;
                             p.memory_barrier()?;
                         } else {
-                            flush_pass(pass)?;
+                            flush_pass_and_pending(pass, &mut pending)?;
                             dispatch_linear_host(weight, &inp, &out, m)?;
                         }
                         if let Some(b) = bias {
@@ -3228,11 +3357,11 @@ impl LoadedGraph {
                                     )?;
                                     p.memory_barrier()?;
                                 } else {
-                                    flush_pass(pass)?;
+                                    flush_pass_and_pending(pass, &mut pending)?;
                                     split_cols_host(&fused_out, &dst_refs, m)?;
                                 }
                             } else {
-                                flush_pass(pass)?;
+                                flush_pass_and_pending(pass, &mut pending)?;
                                 dispatch_linear_host(weight, &inp, &fused_out, m)?;
                                 split_cols_host(&fused_out, &dst_refs, m)?;
                             }
@@ -3431,46 +3560,33 @@ impl LoadedGraph {
                         if all_single_decode_unmasked {
                             let p = open_pass(ctx, pass)?;
                             if let Some((_, ref g_t)) = gate_t {
-                                for (run_idx, run) in runs.iter().enumerate() {
-                                    let kv = &run.kv_caches[*kv_index];
-                                    let q_r = q_t.view(
-                                        run_idx * q_stride,
-                                        &[*num_q_heads, *head_dim],
-                                    )?;
-                                    let g_r = g_t.view(
-                                        run_idx * q_stride,
-                                        &[*num_q_heads, *head_dim],
-                                    )?;
-                                    let o_r = out_t.view(
-                                        run_idx * q_stride,
-                                        &[*num_q_heads, *head_dim],
-                                    )?;
-                                    let sp = exec.split_partials.view(
-                                        run_idx * exec.split_partials_per_slot,
-                                        &[exec.split_partials_per_slot],
-                                    )?;
-                                    let ss = exec.split_stats.view(
-                                        run_idx * exec.split_stats_per_slot,
-                                        &[exec.split_stats_per_slot],
-                                    )?;
-                                    let out_sc = exec.attn_gated_scratch.view(
-                                        run_idx * exec.attn_gated_scratch_per_slot,
-                                        &[*num_q_heads, *head_dim],
-                                    )?;
-                                    attention::sdpa_decode_split64_bf16_gated(
-                                        ctx,
-                                        p,
-                                        &q_r,
-                                        &kv.k,
-                                        &kv.v,
-                                        &g_r,
-                                        &o_r,
-                                        &out_sc,
-                                        run.pos + 1,
-                                        *scale,
-                                        (&sp, &ss),
-                                    )?;
-                                }
+                                let q_m = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
+                                let g_m = g_t.view(0, &[m, *num_q_heads, *head_dim])?;
+                                let o_m =
+                                    out_t.view(0, &[m, *num_q_heads, *head_dim])?;
+                                attention::sdpa_decode_split64_bf16_gated_rows(
+                                    ctx,
+                                    p,
+                                    &q_m,
+                                    |r| {
+                                        let run = &runs[r];
+                                        let kv = &run.kv_caches[*kv_index];
+                                        Ok((
+                                            (&kv.k).into(),
+                                            (&kv.v).into(),
+                                            run.pos + 1,
+                                        ))
+                                    },
+                                    &g_m,
+                                    &o_m,
+                                    &exec.attn_gated_scratch,
+                                    exec.attn_gated_scratch_per_slot,
+                                    *scale,
+                                    &exec.split_partials,
+                                    exec.split_partials_per_slot,
+                                    &exec.split_stats,
+                                    exec.split_stats_per_slot,
+                                )?;
                                 gate_fused = true;
                             } else {
                                 for (run_idx, run) in runs.iter().enumerate() {
@@ -3834,6 +3950,21 @@ impl LoadedGraph {
                 }
                 op_idx += 1;
             }
+            if pipeline_every > 0
+                && (layer_idx + 1).is_multiple_of(pipeline_every)
+                && layer_idx + 1 < self.layers.len()
+                && let (Some(q), Some(p)) = (pending.as_deref_mut(), pass.take())
+            {
+                while q.len() >= 2 {
+                    q.pop_front().context("in-flight prefill pass")?.wait()?;
+                }
+                q.push_back(p.commit()?);
+                // Immediately open the next pass so `pass` is never `None` while
+                // `pending` is non-empty: if any downstream helper hits a host
+                // fallback and calls `flush_pass(pass)`, committing and waiting on
+                // this pass orders after every earlier pass in `pending`.
+                let _ = open_pass(ctx, pass)?;
+            }
         }
 
         // 3. Final norm + lm_head -> F32 logits.
@@ -4190,6 +4321,20 @@ pub(crate) fn flush_pass(pass: &mut Option<ComputePass<'_>>) -> Result<()> {
         p.commit_wait()?;
     }
     Ok(())
+}
+
+fn flush_pass_and_pending(
+    pass: &mut Option<ComputePass<'_>>,
+    pending: &mut Option<
+        &mut std::collections::VecDeque<crate::metal::PendingPass<'_>>,
+    >,
+) -> Result<()> {
+    if let Some(q) = pending.as_deref_mut() {
+        while let Some(p) = q.pop_front() {
+            p.wait()?;
+        }
+    }
+    flush_pass(pass)
 }
 
 impl GraphRunner {
@@ -6186,9 +6331,14 @@ fn run_gdn_block_layout<'a>(
                     }
                     off += run.len;
                 }
+                // Make `y_bf` visible to `gdn.out` and finish reading `st.conv`
+                // before `gdn_conv_window` updates it. `gdn_conv_window` only
+                // reads `qkv_f` and writes `st.conv`, so it overlaps in parallel
+                // with `gdn.out` (which reads `y_bf` and ends with its own
+                // memory barrier, matching `qwen36/model.rs`).
+                p.memory_barrier()?;
                 // Wave 2: advance conv windows in parallel for all `len <= 4` runs.
                 if any_short {
-                    p.memory_barrier()?;
                     let mut off = 0usize;
                     for run in runs {
                         if run.len <= 4 {
@@ -6204,7 +6354,6 @@ fn run_gdn_block_layout<'a>(
                         off += run.len;
                     }
                 }
-                p.memory_barrier()?;
             }
             return dispatch_linear_pass(
                 ctx,
