@@ -33,17 +33,17 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::deepseek4::config::Config;
-use crate::deepseek4::model::dspark::CONFIDENCE as DSPARK_CONFIDENCE;
 use crate::deepseek4::schema::{DsparkMeta, validate_dspark};
 use crate::deepseek4::tokenizer;
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::calibration::wide_verify_ok;
 use crate::engine::{
-    CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, checkpoint,
-    expect_layout_end, rows, scheduling,
+    CountsSlot, Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
+    expect_layout_end, rows,
 };
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glm53::mlx::{MlxReader, dir_checkpoint_id, quant_spec, read_raw_bytes};
+use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
@@ -63,6 +63,9 @@ use crate::tensor::{DType, Tensor};
 
 /// GGUF architecture name for DeepSeek V4 Flash.
 const DS4_ARCH: &str = crate::deepseek4::config::ARCH;
+
+/// Default DSpark confidence threshold (mirrors `deepseek4::dspark::CONFIDENCE`).
+const DSPARK_CONFIDENCE: f32 = 0.6;
 
 /// HuggingFace / oMLX `model_type` name for DeepSeek V4 Flash.
 const DS4_MLX_ARCH: &str = "deepseek_v4";
@@ -1853,15 +1856,22 @@ impl Ds4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Ds4GraphState,
-        scratch: &mut Ds4GraphScratch,
+        scratch: &mut Ds4GraphBatchScratch,
         first: u32,
         drafts: usize,
         _params: &SamplingParams,
         _step0: usize,
     ) -> Result<Vec<u32>> {
-        scratch.copy_drafts.clear();
+        scratch.scratch.copy_drafts.clear();
         state.ensure_capacity(ctx, state.pos + self.max_drafts() + 1)?;
-        self.scheduled_block(ctx, state, scratch, first, drafts)
+        self.scheduled_block(
+            ctx,
+            state,
+            &scratch.scratch,
+            &scratch.core,
+            first,
+            drafts,
+        )
     }
 
     /// Verifies `pending` and `drafts` in a single synchronous GPU pass
@@ -1872,16 +1882,16 @@ impl Ds4GraphExec {
         &self,
         ctx: &'a MetalContext,
         state: &mut Ds4GraphState,
-        scratch: &mut Ds4GraphScratch,
+        scratch: &mut Ds4GraphBatchScratch,
         pending: u32,
         drafts: &[u32],
         params: &SamplingParams,
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
+        let copy_drafts = std::mem::take(&mut scratch.scratch.copy_drafts);
         let rows = 1 + drafts.len();
-        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        let max_rows = self.verify_max_rows.min(scratch.scratch.verify_rows());
         ensure!(rows <= max_rows, "a verify pass of {rows} rows exceeds {max_rows}");
         ensure!(state.spec.is_none(), "a verify pass is already pending");
         state.ensure_capacity(ctx, state.pos + rows + self.max_drafts() + 1)?;
@@ -1890,12 +1900,13 @@ impl Ds4GraphExec {
         tok_buf[1..rows].copy_from_slice(drafts);
         let tokens = &tok_buf[..rows];
         check_tokens(tokens, self.cfg.vocab)?;
-        write_words(&scratch.spec_tokens, tokens)?;
+        write_words(&scratch.scratch.spec_tokens, tokens)?;
         let use_spec = samples(params)
-            && scratch.draft_dists.is_some()
+            && scratch.scratch.draft_dists.is_some()
             && !drafts.is_empty()
             && drafts == copy_drafts.as_slice();
-        let sc: &Ds4GraphScratch = scratch;
+        let sc: &Ds4GraphScratch = &scratch.scratch;
+        let core: &UnifiedScratch = &scratch.core;
         let pass = ctx.begin_concurrent()?;
         if rows <= EXACT_ROWS {
             pass.set_short();
@@ -1913,14 +1924,14 @@ impl Ds4GraphExec {
             sc,
             &sc.spec_tokens,
             enc,
-            None,
+            Some(&core.batch_logits),
             0..self.cfg.n_layer,
         )?;
         VerifySampling {
-            logits: &sc.logits,
+            logits: &core.batch_logits,
             tokens: &sc.spec_tokens,
-            draws: &sc.draws,
-            sampler: &sc.sampler,
+            draws: &core.batch_draws,
+            sampler: &core.sampler,
             params,
             step0,
             rows,
@@ -1932,7 +1943,7 @@ impl Ds4GraphExec {
         })?;
         pass.commit_wait()?;
         let (draws, done) =
-            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
+            crate::generate::completed_verification(ctx, &core.batch_draws, rows)?;
         state.spec = Some((state.pos, rows, draws.clone()));
         state.spec_k = next_drafts;
         state.pos += rows;
@@ -1947,25 +1958,25 @@ impl Ds4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Ds4GraphState,
-        scratch: &mut Ds4GraphScratch,
+        scratch: &mut Ds4GraphBatchScratch,
         accepted: usize,
         propose: bool,
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        scratch.copy_drafts.clear();
+        scratch.scratch.copy_drafts.clear();
         let (pos0, rows, draws) = state
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         let kept = crate::spec_control::kept_rows(accepted, rows)?;
         if rows > 1 {
-            self.commit_rows(ctx, state, scratch, pos0, 0, kept)?;
+            self.commit_rows(ctx, state, &scratch.scratch, pos0, 0, kept)?;
         } else if let Some(ds) = state.ds.as_mut() {
             ds.note(pos0, 1);
         }
         state.pos = pos0 + kept;
-        scratch.sampler.uncount_rejected(&draws, kept);
+        scratch.core.sampler.uncount_rejected(&draws, kept);
         if rows > 1 {
             state.sched.verified(accepted);
         }
@@ -1973,7 +1984,14 @@ impl Ds4GraphExec {
             return Ok(Vec::new());
         }
         let k = state.spec_k;
-        self.scheduled_block(ctx, state, scratch, draws[accepted], k)
+        self.scheduled_block(
+            ctx,
+            state,
+            &scratch.scratch,
+            &scratch.core,
+            draws[accepted],
+            k,
+        )
     }
 
     /// Runs a packed multi-request verification batch matching
@@ -2025,28 +2043,33 @@ impl Ds4GraphExec {
         }
         check_tokens(&ids, self.cfg.vocab)?;
         if batch_scratch.sampler_at(last_slot).is_none() {
-            batch_scratch.resize_session_slots(ctx, self, last_slot + 1)?;
+            batch_scratch.resize_session_slots(ctx, last_slot + 1)?;
         }
-        let sc = &batch_scratch.scratch;
-        let ids_view = sc.tokens.view(0, &[n])?;
+        let ids_view = batch_scratch.core.batch_tokens.view(0, &[n])?;
         ids_view.write_bytes(bytemuck::cast_slice(&ids))?;
         let exec_layout = ExecLayout { runs, total_len: n, defer: true };
         let pass =
             self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &ids_view)?;
+        let core = &batch_scratch.core;
         #[cfg(target_os = "linux")]
         if let Some(sampler) = greedy_scratch(
             blocks.iter().map(|&(_, slot, _, _, draw)| (slot, draw.params)),
-            |slot| sc.session_samplers.get(slot),
-        ) && sampler.try_argmax_rows(ctx, &pass, &sc.logits, &sc.draws, n)?
-        {
+            |slot| core.session_samplers.get(slot),
+        ) && sampler.try_argmax_rows(
+            ctx,
+            &pass,
+            &core.batch_logits,
+            &core.batch_draws,
+            n,
+        )? {
             pass.commit_wait()?;
-            return sc.draws.view(0, &[n])?.to_u32();
+            return core.batch_draws.view(0, &[n])?.to_u32();
         }
         for local in 0..=depth {
             let mut row_off = 0usize;
             for &(_, slot, _, drafts, draw) in blocks {
                 if local <= drafts.len() {
-                    let sampler = sc.session_samplers.get(slot).ok_or_else(|| {
+                    let sampler = core.session_samplers.get(slot).ok_or_else(|| {
                         anyhow::anyhow!("missing batch sampler {slot}")
                     })?;
                     let vocab = sampler.vocab();
@@ -2054,11 +2077,11 @@ impl Ds4GraphExec {
                     sample_f32(
                         ctx,
                         &pass,
-                        &sc.logits.view(idx * vocab, &[vocab])?,
+                        &core.batch_logits.view(idx * vocab, &[vocab])?,
                         sampler,
                         draw.params,
                         draw.step + local,
-                        &sc.draws.view(idx, &[1])?,
+                        &core.batch_draws.view(idx, &[1])?,
                     )?;
                 }
                 row_off += 1 + drafts.len();
@@ -2068,7 +2091,7 @@ impl Ds4GraphExec {
             }
         }
         pass.commit_wait()?;
-        sc.draws.view(0, &[n])?.to_u32()
+        core.batch_draws.view(0, &[n])?.to_u32()
     }
 
     /// Finalizes one block from [`Self::verify_batch_runs`]: uncounts rejected
@@ -2078,7 +2101,7 @@ impl Ds4GraphExec {
     pub(crate) fn finish_verify_block(
         &self,
         ctx: &MetalContext,
-        sc: &mut Ds4GraphScratch,
+        batch_scratch: &mut Ds4GraphBatchScratch,
         state: &mut Ds4GraphState,
         slot: usize,
         params: &SamplingParams,
@@ -2092,7 +2115,9 @@ impl Ds4GraphExec {
             "invalid packed verification prefix"
         );
         if params.uses_penalties() && kept < draws.len() {
-            sc.session_samplers
+            batch_scratch
+                .core
+                .session_samplers
                 .get(slot)
                 .ok_or_else(|| anyhow::anyhow!("missing batch sampler {slot}"))?
                 .uncount_rejected(draws, kept);
@@ -2101,7 +2126,7 @@ impl Ds4GraphExec {
         for _ in 0..kept {
             state.advance(1);
         }
-        self.commit_rows(ctx, state, sc, pos0, offset, kept)
+        self.commit_rows(ctx, state, &batch_scratch.scratch, pos0, offset, kept)
     }
 
     /// Allocates a new session state sized for `capacity` tokens.
@@ -2117,16 +2142,6 @@ impl Ds4GraphExec {
             st.ds = Some(ds.new_state(ctx)?);
         }
         Ok(st)
-    }
-
-    /// Allocates reusable scratch buffers for up to [`PREFILL_CHUNK`] prompt
-    /// rows and [`EXACT_ROWS`] exact-GEMV / verify rows.
-    pub(crate) fn new_scratch(
-        &self,
-        ctx: &MetalContext,
-        _capacity: usize,
-    ) -> Result<Ds4GraphScratch> {
-        Ds4GraphScratch::new(ctx, self)
     }
 
     /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
@@ -2269,7 +2284,7 @@ impl Ds4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Ds4GraphState,
-        scratch: &mut Ds4GraphScratch,
+        scratch: &mut Ds4GraphBatchScratch,
         tokens: &[u32],
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
@@ -2281,11 +2296,20 @@ impl Ds4GraphExec {
             scratch.stage_tokens(chunk)?;
             let want =
                 if logits && i + 1 == n_chunks { Logits::Last } else { Logits::None };
-            self.run_rows(ctx, state, scratch, chunk.len(), want, None, |_| Ok(()))?;
+            self.run_rows(
+                ctx,
+                state,
+                &scratch.scratch,
+                &scratch.core,
+                chunk.len(),
+                want,
+                None,
+                |_| Ok(()),
+            )?;
             self.note_seeded(state, chunk.len());
             state.pos += chunk.len();
         }
-        if logits { Ok(Some(scratch.logits_last.to_f32()?)) } else { Ok(None) }
+        if logits { Ok(Some(scratch.core.logits.to_f32()?)) } else { Ok(None) }
     }
 
     /// Runs a single synchronous decode step for `token`, advances `state.pos`,
@@ -2295,16 +2319,25 @@ impl Ds4GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Ds4GraphState,
-        scratch: &mut Ds4GraphScratch,
+        scratch: &mut Ds4GraphBatchScratch,
         token: u32,
     ) -> Result<Vec<f32>> {
         check_tokens(&[token], self.cfg.vocab)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
         scratch.stage_tokens(&[token])?;
-        self.run_rows(ctx, state, scratch, 1, Logits::Last, None, |_| Ok(()))?;
+        self.run_rows(
+            ctx,
+            state,
+            &scratch.scratch,
+            &scratch.core,
+            1,
+            Logits::Last,
+            None,
+            |_| Ok(()),
+        )?;
         self.note_seeded(state, 1);
         state.pos += 1;
-        scratch.logits_last.to_f32()
+        scratch.core.logits.to_f32()
     }
 
     /// Encodes a single-token decode step reading the input token ID from GPU
@@ -2315,7 +2348,7 @@ impl Ds4GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Ds4GraphState,
-        scratch: &Ds4GraphScratch,
+        scratch: &Ds4GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<ComputePass<'c>> {
@@ -2338,7 +2371,7 @@ impl Ds4GraphExec {
             ctx,
             &pass,
             &layout,
-            scratch,
+            &scratch.scratch,
             token_buf,
             enc,
             Some(out_logits),
@@ -2354,7 +2387,7 @@ impl Ds4GraphExec {
         &self,
         ctx: &'c MetalContext,
         state: &Ds4GraphState,
-        scratch: &Ds4GraphScratch,
+        scratch: &Ds4GraphBatchScratch,
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<PendingPass<'c>> {
@@ -2470,13 +2503,13 @@ impl Ds4GraphExec {
             sc,
             ids,
             enc,
-            None,
+            Some(&batch_scratch.core.batch_logits),
             0..self.cfg.n_layer,
         )?;
         Ok(pass)
     }
 
-    /// Runs `m` rows staged in `sc.tokens` without advancing `st.pos`.
+    /// Runs `m` rows staged in `core.batch_tokens` without advancing `st.pos`.
     /// Small decode/verify runs (`m <= sc.verify_rows`) use a 4-cut pass
     /// schedule; prompt runs (`m > sc.verify_rows`) pipeline 1 layer per pass
     /// with at most 2 passes in flight.
@@ -2486,6 +2519,7 @@ impl Ds4GraphExec {
         ctx: &MetalContext,
         st: &Ds4GraphState,
         sc: &Ds4GraphScratch,
+        core: &UnifiedScratch,
         m: usize,
         logits: Logits,
         out_logits: Option<&Tensor>,
@@ -2495,6 +2529,7 @@ impl Ds4GraphExec {
         let n = self.cfg.n_layer;
         let layout = ExecLayout::sequence(st, m);
         let enc = Enc { logits, defer: false, capture: self.dspark.is_some() };
+        let out_logits = out_logits.or(Some(&core.batch_logits));
         if m <= sc.verify_rows {
             let ranges = four_cut_ranges(n);
             let mut pending: Vec<PendingPass<'_>> =
@@ -2507,7 +2542,14 @@ impl Ds4GraphExec {
                     pass.set_short();
                 }
                 self.encode_rows(
-                    ctx, &pass, &layout, sc, &sc.tokens, enc, out_logits, range,
+                    ctx,
+                    &pass,
+                    &layout,
+                    sc,
+                    &core.batch_tokens,
+                    enc,
+                    out_logits,
+                    range,
                 )?;
                 if idx == last_idx {
                     if let Some(f) = tail.take() {
@@ -2532,7 +2574,7 @@ impl Ds4GraphExec {
                 &pass,
                 &layout,
                 sc,
-                &sc.tokens,
+                &core.batch_tokens,
                 enc,
                 out_logits,
                 il..il + 1,
@@ -2633,13 +2675,14 @@ impl Ds4GraphExec {
         ctx: &MetalContext,
         state: &mut Ds4GraphState,
         scratch: &Ds4GraphScratch,
+        core: &UnifiedScratch,
         t: u32,
         limit: usize,
     ) -> Result<Vec<u32>> {
         if limit == 0 || !state.sched.draft_now() {
             return Ok(Vec::new());
         }
-        let block = self.propose(ctx, state, scratch, t, limit)?;
+        let block = self.propose(ctx, state, scratch, core, t, limit)?;
         state.sched.drafted(block.len());
         Ok(block)
     }
@@ -2697,7 +2740,7 @@ impl Ds4GraphExec {
             Logits::All => (0, m),
         };
         ensure!(rows <= exact, "logits of {rows} rows exceeds {exact}");
-        let target = out_logits.unwrap_or(&sc.logits);
+        let target = out_logits.context("missing output logits buffer")?;
         let h = sc.h.view(first * cfg.hc_dim(), &[rows * cfg.hc_dim()])?;
 
         self.capture(ctx, pass, sc, slot, row0, cap_rows)?;
@@ -2893,6 +2936,7 @@ impl Ds4GraphExec {
         ctx: &MetalContext,
         st: &Ds4GraphState,
         sc: &Ds4GraphScratch,
+        core: &UnifiedScratch,
         t: u32,
         limit: usize,
     ) -> Result<Vec<u32>> {
@@ -2972,7 +3016,7 @@ impl Ds4GraphExec {
         self.proj(
             ctx,
             &pass,
-            &[(&self.output, &sc.logits)],
+            &[(&self.output, &core.batch_logits)],
             &sc.hidden_norm,
             n,
             exact,
@@ -2991,11 +3035,11 @@ impl Ds4GraphExec {
             k::gemv(ctx, &pass, &ds.conf, &dsc.fvec, &conf, 1)?;
             k::gemv(ctx, &pass, &ds.w2, &state, &dsc.mscore, 1)?;
             pass.memory_barrier()?;
-            let logits = sc.logits.view(i * cfg.vocab, &[cfg.vocab])?;
+            let logits = core.batch_logits.view(i * cfg.vocab, &[cfg.vocab])?;
             k::add(ctx, &pass, &logits, &dsc.mscore, &dsc.scores, cfg.vocab)?;
             pass.memory_barrier()?;
             let out = dsc.toks.view(i + 1, &[1])?;
-            sample_f32(ctx, &pass, &dsc.scores, &sc.sampler, &greedy, 0, &out)?;
+            sample_f32(ctx, &pass, &dsc.scores, &core.sampler, &greedy, 0, &out)?;
             if i + 1 < n {
                 pass.memory_barrier()?;
             }
@@ -3834,7 +3878,7 @@ impl Ds4GraphExec {
             Logits::All => (0, m),
         };
         ensure!(rows <= exact, "logits of {rows} rows exceeds {exact}");
-        let target = out_logits.unwrap_or(&sc.logits);
+        let target = out_logits.context("missing output logits buffer")?;
         let h = sc.h.view(first * cfg.hc_dim(), &[rows * cfg.hc_dim()])?;
         k::rmsnorm(ctx, pass, &h, None, &sc.flat, rows, cfg.hc_dim(), cfg.rms_eps)?;
         pass.memory_barrier()?;
@@ -4273,7 +4317,6 @@ struct Bufs<'a> {
 /// `verify_rows` exact-path verify/batch rows.
 pub(crate) struct Ds4GraphScratch {
     verify_rows: usize,
-    pub(crate) tokens: Tensor,
     h: Tensor,
     flat: Tensor,
     hc_partial: Tensor,
@@ -4306,12 +4349,6 @@ pub(crate) struct Ds4GraphScratch {
     opre: Tensor,
     hidden: Tensor,
     hidden_norm: Tensor,
-    pub(crate) logits: Tensor,
-    pub(crate) logits_last: Tensor,
-    pub(crate) sampler: SamplerScratch,
-    pub(crate) session_samplers: Vec<SamplerScratch>,
-    pub(crate) next_token: Tensor,
-    pub(crate) draws: Tensor,
     pub(crate) spec_tokens: Tensor,
     draft_dists: Option<DraftDists>,
     copy_drafts: Vec<u32>,
@@ -4323,24 +4360,25 @@ pub(crate) struct Ds4GraphScratch {
     lowb: Tensor,
     fmidb: Tensor,
     xh: Tensor,
-    vocab: usize,
 }
 
 impl Ds4GraphScratch {
-    /// Allocates reusable scratch sized for `exec`.
-    pub(crate) fn new(ctx: &MetalContext, exec: &Ds4GraphExec) -> Result<Self> {
+    /// Allocates reusable scratch and the shared [`UnifiedScratch`] core sized
+    /// for `exec`.
+    fn new(ctx: &MetalContext, exec: &Ds4GraphExec) -> Result<(Self, UnifiedScratch)> {
         let separate = separate_gate_up(exec.layers.iter().map(|l| l.gate.ty));
-        let mut sc = Self::new_with_verify(
+        let (mut sc, core) = Self::new_with_verify(
             ctx,
             &exec.cfg,
             separate,
             exec.verify_max_rows,
+            exec.max_batch_rows(),
             exec.dspark.is_some(),
         )?;
         if let Some(ds) = &exec.dspark {
             sc.ds = Some(ds.new_scratch(ctx, &exec.cfg)?);
         }
-        Ok(sc)
+        Ok((sc, core))
     }
 
     fn new_with_verify(
@@ -4348,8 +4386,9 @@ impl Ds4GraphScratch {
         cfg: &Config,
         separate: bool,
         verify_rows: usize,
+        max_batch: usize,
         with_draft_dists: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, UnifiedScratch)> {
         ensure!(
             (EXACT_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
             "verify scratch of {verify_rows} rows out of {EXACT_ROWS}..={WIDE_VERIFY_ROWS}"
@@ -4359,10 +4398,24 @@ impl Ds4GraphScratch {
         let u = |n: usize| Tensor::zeros(ctx, &[n], DType::U32);
         let b = |n: usize| Tensor::zeros(ctx, &[n], DType::BF16);
         let hd = cfg.head_dim;
-        let logits = f(verify_rows * cfg.vocab)?;
-        Ok(Self {
+        let batch_tokens = u(m)?;
+        let batch_logits = f(verify_rows * cfg.vocab)?;
+        let logits = batch_logits.view(0, &[cfg.vocab])?;
+        let batch_draws = u(verify_rows)?;
+        let next_token = u(2)?;
+        let sampler = SamplerScratch::new(ctx, cfg.vocab)?;
+        let core = UnifiedScratch::from_parts(
+            cfg.vocab,
+            max_batch,
+            next_token,
+            logits,
+            batch_tokens,
+            batch_logits,
+            batch_draws,
+            sampler,
+        );
+        let scratch = Self {
             verify_rows,
-            tokens: u(m)?,
             h: f(m * cfg.hc_dim())?,
             flat: f(verify_rows * cfg.hc_dim())?,
             hc_partial: f(m * k::hc_mix_groups(cfg.hidden) * 25)?,
@@ -4400,12 +4453,6 @@ impl Ds4GraphScratch {
             opre: f(m * cfg.n_hc)?,
             hidden: f(m * cfg.hidden)?,
             hidden_norm: f(m * cfg.hidden)?,
-            logits_last: logits.view(0, &[cfg.vocab])?,
-            logits,
-            sampler: SamplerScratch::new(ctx, cfg.vocab)?,
-            session_samplers: Vec::new(),
-            next_token: u(2)?,
-            draws: u(verify_rows)?,
             spec_tokens: u(verify_rows)?,
             draft_dists: with_draft_dists
                 .then(|| DraftDists::new(ctx, verify_rows - 1))
@@ -4421,8 +4468,8 @@ impl Ds4GraphScratch {
             lowb: b(m * cfg.o_groups * cfg.o_lora)?,
             fmidb: b(m * cfg.ff_expert)?,
             xh: Tensor::zeros(ctx, &[verify_rows * cfg.hidden], DType::F16)?,
-            vocab: cfg.vocab,
-        })
+        };
+        Ok((scratch, core))
     }
 
     fn shared_bufs(&self) -> Bufs<'_> {
@@ -4440,28 +4487,12 @@ impl Ds4GraphScratch {
     pub(crate) fn verify_rows(&self) -> usize {
         self.verify_rows
     }
-
-    /// Stages token IDs into `self.tokens`.
-    pub(crate) fn stage_tokens(&self, tokens: &[u32]) -> Result<()> {
-        check_tokens(tokens, self.vocab)?;
-        write_words(&self.tokens, tokens)
-    }
-
-    /// The active sampler scratch.
-    #[allow(dead_code)]
-    pub(crate) fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
-    }
-
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.sampler.reset_counts();
-    }
 }
 
-/// Scratch wrapper implementing [`rows::BatchScratch`] for continuous batching
-/// through [`rows::DeviceGraph`].
+/// Scratch wrapper composing [`UnifiedScratch`] for continuous batching and
+/// single-step token/logit/sampler state through [`rows::DeviceGraph`].
 pub(crate) struct Ds4GraphBatchScratch {
+    pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Ds4GraphScratch,
 }
 
@@ -4470,66 +4501,79 @@ impl Ds4GraphBatchScratch {
     pub(crate) fn new(
         ctx: &MetalContext,
         exec: &Ds4GraphExec,
-        capacity: usize,
+        _capacity: usize,
     ) -> Result<Self> {
-        Ok(Self { scratch: exec.new_scratch(ctx, capacity)? })
+        let (scratch, core) = Ds4GraphScratch::new(ctx, exec)?;
+        Ok(Self { core, scratch })
+    }
+
+    /// Stages token IDs into `self.core.batch_tokens`.
+    pub(crate) fn stage_tokens(&self, tokens: &[u32]) -> Result<()> {
+        check_tokens(tokens, self.core.vocab)?;
+        write_words(&self.core.batch_tokens, tokens)
+    }
+
+    /// The active sampler scratch.
+    #[allow(dead_code)]
+    pub(crate) fn sampler(&self) -> &SamplerScratch {
+        &self.core.sampler
+    }
+
+    /// Resets penalty counts on the active sampler.
+    pub(crate) fn begin_request(&self) {
+        self.core.begin_request();
     }
 
     /// Shared I/O buffers used by [`rows::DeviceGraph`].
     pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::Buffers {
-            tokens: &self.scratch.tokens,
-            logits: &self.scratch.logits,
-            draws: &self.scratch.draws,
-        }
+        rows::BatchScratch::buffers(&self.core)
     }
 
     /// Returns the persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        self.scratch.session_samplers.get(slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 
     /// Ensures `slots` persistent session samplers exist.
     pub(crate) fn resize_session_slots(
         &mut self,
         ctx: &MetalContext,
-        exec: &Ds4GraphExec,
         slots: usize,
     ) -> Result<()> {
-        scheduling::resize_slots(&mut self.scratch.session_samplers, slots, || {
-            SamplerScratch::new(ctx, exec.cfg.vocab)
-        })
+        self.core.resize_session_slots(ctx, slots)
     }
 
     /// Moves sampler penalty counts between the engine slot and a batch slot.
     pub(crate) fn move_sampler_counts(
         &mut self,
         ctx: &MetalContext,
-        exec: &Ds4GraphExec,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
-        if let CountsSlot::Batch(i) = to
-            && self.scratch.session_samplers.get(i).is_none()
-            && i < exec.max_batch_rows()
-        {
-            self.resize_session_slots(ctx, exec, i + 1)?;
-        }
-        scheduling::swap_session_sampler(
-            &mut self.scratch.sampler,
-            &mut self.scratch.session_samplers,
-            from,
-            to,
-        )
+        self.core.move_sampler_counts(ctx, from, to)
+    }
+}
+
+impl ScratchApi for Ds4GraphBatchScratch {
+    fn next_token(&self) -> &Tensor {
+        ScratchApi::next_token(&self.core)
+    }
+
+    fn logits(&self) -> &Tensor {
+        ScratchApi::logits(&self.core)
+    }
+
+    fn begin_request(&self) {
+        self.core.begin_request();
     }
 }
 
 impl rows::BatchScratch for Ds4GraphBatchScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
-        Ds4GraphBatchScratch::buffers(self)
+        rows::BatchScratch::buffers(&self.core)
     }
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        Ds4GraphBatchScratch::sampler_at(self, slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }

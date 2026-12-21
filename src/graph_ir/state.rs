@@ -43,6 +43,19 @@ pub(crate) enum LayerStatePlan {
         window: usize,
         ring_slots: usize,
     },
+    /// Append-only row-major KV cache (`[capacity, kv_dim]` of `dtype`),
+    /// matching Gemma 4 global, Glimmer global, and Inkling 2 global Vulkan
+    /// shader layouts directly with zero extra copies.
+    RowMajorKv { kv_dim: usize, dtype: DType },
+    /// Fixed-size row-major sliding-window KV ring (`[ring_slots, kv_dim]` of
+    /// `dtype`), matching Gemma 4 SWA, Glimmer SWA, and Inkling 2 SWA Vulkan
+    /// shader layouts directly with zero extra copies.
+    RowMajorRingKv {
+        kv_dim: usize,
+        dtype: DType,
+        window: usize,
+        ring_slots: usize,
+    },
     /// Alias referencing another layer's KV slot by index. Covers Gemma4
     /// shared KV layers.
     SharedKv { source_layer: usize },
@@ -75,6 +88,14 @@ pub(crate) enum LayerStatePlan {
     /// Contiguous F32 short-convolution histories (`[count, kernel - 1,
     /// channels]`). Covers Inkling 2 4-tap short-convs.
     ShortConv { channels: usize, kernel: usize, count: usize },
+    /// One contiguous packed GPU slab (`[bytes / 4]` F32 when divisible by 4,
+    /// or `[bytes]` I8 otherwise). Covers Inkling 2's contiguous `histories`
+    /// slab and Mistral 5's contiguous `recurrent` slab.
+    PackedSlab { bytes: usize, persistent: bool },
+    /// One fixed per-session auxiliary GPU tensor (`[elems]` of `dtype`), such
+    /// as Gemma 4 `h_last`, GLM 5.3 `pool_scores`, or DeepSeek 4 `scores` /
+    /// `rope_plain` / `rope_yarn`.
+    AuxTensor { elems: usize, dtype: DType, snapshot: bool },
 }
 
 impl LayerStatePlan {
@@ -86,6 +107,7 @@ impl LayerStatePlan {
             Self::LinearKv { kv_heads, head_dim, format } => {
                 2 * kv_heads * format.row_bytes(head_dim)
             }
+            Self::RowMajorKv { kv_dim, dtype } => 2 * kv_dim * dtype.size(),
             Self::Qsa { kv_heads, head_dim, kv_format, idx_dim, .. } => {
                 2 * kv_heads * kv_format.row_bytes(head_dim)
                     + idx_dim * DType::BF16.size()
@@ -96,10 +118,13 @@ impl LayerStatePlan {
             }
             Self::None
             | Self::RingKv { .. }
+            | Self::RowMajorRingKv { .. }
             | Self::SharedKv { .. }
             | Self::Gdn { .. }
             | Self::Gdp { .. }
-            | Self::ShortConv { .. } => 0,
+            | Self::ShortConv { .. }
+            | Self::PackedSlab { .. }
+            | Self::AuxTensor { .. } => 0,
         }
     }
 
@@ -112,12 +137,16 @@ impl LayerStatePlan {
             Self::ShortConv { channels, kernel, count } => {
                 count > 0 && kernel > 1 && channels > 0
             }
+            Self::PackedSlab { bytes, persistent } => persistent && bytes > 0,
             Self::None
             | Self::LinearKv { .. }
             | Self::RingKv { .. }
+            | Self::RowMajorKv { .. }
+            | Self::RowMajorRingKv { .. }
             | Self::SharedKv { .. }
             | Self::Qsa { .. }
-            | Self::Dsa { .. } => false,
+            | Self::Dsa { .. }
+            | Self::AuxTensor { .. } => false,
         }
     }
 }
@@ -178,6 +207,24 @@ pub(crate) enum LayerStateSlot {
         kv_heads: usize,
         head_dim: usize,
         format: KvFormat,
+        window: usize,
+        ring_slots: usize,
+    },
+    /// Append-only row-major KV cache (`[capacity, kv_dim]` of `dtype`).
+    RowMajorKv {
+        k: Tensor,
+        v: Tensor,
+        kv_dim: usize,
+        dtype: DType,
+        capacity: usize,
+    },
+    /// Fixed-size row-major sliding-window KV ring (`[ring_slots, kv_dim]` of
+    /// `dtype`).
+    RowMajorRingKv {
+        k: Tensor,
+        v: Tensor,
+        kv_dim: usize,
+        dtype: DType,
         window: usize,
         ring_slots: usize,
     },
@@ -246,6 +293,19 @@ pub(crate) enum LayerStateSlot {
         hist_len: usize,
         count: usize,
     },
+    /// Contiguous packed GPU slab (`[bytes / 4]` F32 or `[bytes]` I8).
+    PackedSlab {
+        slab: Option<Tensor>,
+        bytes: usize,
+        persistent: bool,
+    },
+    /// Fixed per-session auxiliary GPU tensor (`[elems]` of `dtype`).
+    AuxTensor {
+        tensor: Option<Tensor>,
+        elems: usize,
+        dtype: DType,
+        snapshot: bool,
+    },
 }
 
 impl LayerStateSlot {
@@ -280,6 +340,23 @@ impl LayerStateSlot {
                 window,
                 ring_slots,
             },
+            LayerStatePlan::RowMajorKv { kv_dim, dtype } => Self::RowMajorKv {
+                k: Tensor::zeros(ctx, &[capacity, kv_dim], dtype)?,
+                v: Tensor::zeros(ctx, &[capacity, kv_dim], dtype)?,
+                kv_dim,
+                dtype,
+                capacity,
+            },
+            LayerStatePlan::RowMajorRingKv { kv_dim, dtype, window, ring_slots } => {
+                Self::RowMajorRingKv {
+                    k: Tensor::zeros(ctx, &[ring_slots, kv_dim], dtype)?,
+                    v: Tensor::zeros(ctx, &[ring_slots, kv_dim], dtype)?,
+                    kv_dim,
+                    dtype,
+                    window,
+                    ring_slots,
+                }
+            }
             LayerStatePlan::SharedKv { source_layer } => Self::SharedKv { source_layer },
             LayerStatePlan::Gdn {
                 qkv_dim,
@@ -402,6 +479,21 @@ impl LayerStateSlot {
                 };
                 Self::ShortConv { histories, channels, kernel, hist_len, count }
             }
+            LayerStatePlan::PackedSlab { bytes, persistent } => {
+                let slab = if bytes > 0 {
+                    let (elems, dtype) = packed_slab_layout(bytes);
+                    Some(Tensor::zeros(ctx, &[elems], dtype)?)
+                } else {
+                    None
+                };
+                Self::PackedSlab { slab, bytes, persistent }
+            }
+            LayerStatePlan::AuxTensor { elems, dtype, snapshot } => {
+                let tensor = (elems > 0)
+                    .then(|| Tensor::zeros(ctx, &[elems], dtype))
+                    .transpose()?;
+                Self::AuxTensor { tensor, elems, dtype, snapshot }
+            }
         })
     }
 
@@ -411,6 +503,9 @@ impl LayerStateSlot {
             Self::None | Self::SharedKv { .. } => 0,
             Self::LinearKv { k, v, .. } | Self::RingKv { k, v, .. } => {
                 k.bytes() + v.bytes()
+            }
+            Self::RowMajorKv { k, v, .. } | Self::RowMajorRingKv { k, v, .. } => {
+                k.byte_len() + v.byte_len()
             }
             Self::Gdn { state, conv, conv_bf16, alt, .. } => {
                 state.byte_len()
@@ -437,6 +532,10 @@ impl LayerStateSlot {
             Self::ShortConv { histories, .. } => {
                 histories.as_ref().map_or(0, Tensor::byte_len)
             }
+            Self::PackedSlab { slab, .. } => slab.as_ref().map_or(0, Tensor::byte_len),
+            Self::AuxTensor { tensor, .. } => {
+                tensor.as_ref().map_or(0, Tensor::byte_len)
+            }
         }
     }
 
@@ -446,12 +545,16 @@ impl LayerStateSlot {
             Self::None
             | Self::SharedKv { .. }
             | Self::LinearKv { .. }
+            | Self::RowMajorKv { .. }
             | Self::Qsa { .. }
             | Self::Dsa { .. } => 0,
             Self::RingKv { .. }
+            | Self::RowMajorRingKv { .. }
             | Self::Gdn { .. }
             | Self::Gdp { .. }
-            | Self::ShortConv { .. } => self.bytes(),
+            | Self::ShortConv { .. }
+            | Self::PackedSlab { .. }
+            | Self::AuxTensor { .. } => self.bytes(),
             Self::Mla { tail_k, tail_g, .. } => {
                 tail_k.as_ref().map_or(0, Tensor::byte_len)
                     + tail_g.as_ref().map_or(0, Tensor::byte_len)
@@ -466,16 +569,21 @@ impl LayerStateSlot {
             Self::Gdn { .. } | Self::Gdp { .. } => true,
             Self::Mla { tail_k, .. } => tail_k.is_some(),
             Self::ShortConv { histories, .. } => histories.is_some(),
+            Self::PackedSlab { slab, persistent, .. } => *persistent && slab.is_some(),
             Self::None
             | Self::LinearKv { .. }
             | Self::RingKv { .. }
+            | Self::RowMajorKv { .. }
+            | Self::RowMajorRingKv { .. }
             | Self::SharedKv { .. }
             | Self::Qsa { .. }
-            | Self::Dsa { .. } => false,
+            | Self::Dsa { .. }
+            | Self::AuxTensor { .. } => false,
         }
     }
 
-    /// Zeroes any recurrent or tail state owned by this slot (GPU idle).
+    /// Zeroes any recurrent, slab, auxiliary, or tail state owned by this slot
+    /// (GPU idle).
     fn reset_recurrent(&self) {
         match self {
             Self::Gdn { state, conv, conv_bf16, .. } => {
@@ -506,9 +614,21 @@ impl LayerStateSlot {
                     t.zero_fill();
                 }
             }
+            Self::PackedSlab { slab, .. } => {
+                if let Some(t) = slab {
+                    t.zero_fill();
+                }
+            }
+            Self::AuxTensor { tensor, .. } => {
+                if let Some(t) = tensor {
+                    t.zero_fill();
+                }
+            }
             Self::None
             | Self::LinearKv { .. }
             | Self::RingKv { .. }
+            | Self::RowMajorKv { .. }
+            | Self::RowMajorRingKv { .. }
             | Self::SharedKv { .. }
             | Self::Qsa { .. }
             | Self::Dsa { .. } => {}
@@ -536,11 +656,13 @@ impl LayerStateSlot {
 /// QSA, DSA, shared KV, and stateless slots are truncatable by position alone.
 #[derive(Clone)]
 pub(crate) enum SlotSnapshot {
-    /// No snapshot bytes needed (stateless, shared, or append-only slot).
+    /// No snapshot bytes needed (stateless, shared, non-persistent, or
+    /// append-only slot).
     None,
     /// Chronological packed bytes for each tensor in a [`LayerStateSlot::RingKv`]
-    /// (`k.values`, optional `k.scales`, `v.values`, optional `v.scales`), in
-    /// head-major chronological order for `pos.min(window)` rows.
+    /// (`k.values`, optional `k.scales`, `v.values`, optional `v.scales`) or
+    /// [`LayerStateSlot::RowMajorRingKv`] (`k`, `v`), in head-major
+    /// chronological order for `pos.min(window)` rows.
     Ring { buffers: Vec<Vec<u8>> },
     /// GPU snapshot of a [`LayerStateSlot::Gdn`] slot.
     Gdn { state: Tensor, conv: Tensor, conv_bf16: Option<Tensor> },
@@ -550,6 +672,10 @@ pub(crate) enum SlotSnapshot {
     Gdp { state: Option<Tensor>, conv: Option<Tensor> },
     /// GPU snapshot of a [`LayerStateSlot::ShortConv`] slot.
     ShortConv { histories: Tensor },
+    /// GPU snapshot of a persistent [`LayerStateSlot::PackedSlab`] slot.
+    PackedSlab { data: Tensor },
+    /// GPU snapshot of a snapshotted [`LayerStateSlot::AuxTensor`] slot.
+    AuxTensor { data: Tensor },
 }
 
 impl SlotSnapshot {
@@ -569,6 +695,7 @@ impl SlotSnapshot {
                     + conv.as_ref().map_or(0, Tensor::byte_len)
             }
             Self::ShortConv { histories } => histories.byte_len(),
+            Self::PackedSlab { data } | Self::AuxTensor { data } => data.byte_len(),
         }
     }
 
@@ -603,6 +730,9 @@ impl SlotSnapshot {
             }
             Self::ShortConv { histories } => {
                 out.push(Segment::tensor(histories));
+            }
+            Self::PackedSlab { data } | Self::AuxTensor { data } => {
+                out.push(Segment::tensor(data));
             }
         }
     }
@@ -884,19 +1014,76 @@ impl UnifiedState {
         Ok(())
     }
 
-    /// Swaps GDN slot `idx` with its rollback alternate in O(1). Returns
-    /// `true` if rollback buffers were allocated.
+    /// Returns O(1) `(k, v)` tensor references for a [`LayerStateSlot::RowMajorKv`]
+    /// or [`LayerStateSlot::RowMajorRingKv`] slot (resolving
+    /// [`LayerStateSlot::SharedKv`] aliases).
     #[allow(dead_code)]
-    pub(crate) fn take_gdn_rollback_snapshot(&mut self, idx: usize) -> Result<bool> {
+    pub(crate) fn row_major_kv(&self, idx: usize) -> Result<(&Tensor, &Tensor)> {
         let slot = self
             .slots
-            .get_mut(idx)
+            .get(idx)
             .with_context(|| format!("layer slot index {idx} out of bounds"))?;
-        let LayerStateSlot::Gdn { state, conv, conv_bf16, alt, .. } = slot else {
-            bail!("layer slot {idx} is not a Gdn slot");
+        let resolved = match slot {
+            LayerStateSlot::SharedKv { source_layer } => self
+                .slots
+                .get(*source_layer)
+                .with_context(|| {
+                    format!(
+                        "SharedKv slot {idx} references out-of-bounds layer {source_layer}"
+                    )
+                })?,
+            other => other,
+        };
+        match resolved {
+            LayerStateSlot::RowMajorKv { k, v, .. }
+            | LayerStateSlot::RowMajorRingKv { k, v, .. } => Ok((k, v)),
+            _ => bail!("layer slot {idx} is not a row-major KV slot"),
+        }
+    }
+
+    /// Returns O(1) access to the backing GPU slab tensor for a
+    /// [`LayerStateSlot::PackedSlab`] slot.
+    #[allow(dead_code)]
+    pub(crate) fn packed_slab(&self, idx: usize) -> Result<&Tensor> {
+        let slot = self
+            .slots
+            .get(idx)
+            .with_context(|| format!("layer slot index {idx} out of bounds"))?;
+        let LayerStateSlot::PackedSlab { slab, .. } = slot else {
+            bail!("layer slot {idx} is not a PackedSlab slot");
+        };
+        slab.as_ref()
+            .with_context(|| format!("layer slot {idx} PackedSlab has zero bytes"))
+    }
+
+    /// Returns O(1) access to the backing GPU tensor for a
+    /// [`LayerStateSlot::AuxTensor`] slot.
+    #[allow(dead_code)]
+    pub(crate) fn aux_tensor(&self, idx: usize) -> Result<&Tensor> {
+        let slot = self
+            .slots
+            .get(idx)
+            .with_context(|| format!("layer slot index {idx} out of bounds"))?;
+        let LayerStateSlot::AuxTensor { tensor, .. } = slot else {
+            bail!("layer slot {idx} is not an AuxTensor slot");
+        };
+        tensor
+            .as_ref()
+            .with_context(|| format!("layer slot {idx} AuxTensor has zero elements"))
+    }
+
+    /// Swaps GDN slot `idx` with its rollback alternate in O(1). Returns
+    /// `false` if `idx` is out of bounds, is not a GDN slot, or has no
+    /// rollback alternate allocated.
+    #[allow(dead_code)]
+    pub(crate) fn swap_gdn_alt(&mut self, idx: usize) -> bool {
+        let Some(LayerStateSlot::Gdn { state, conv, conv_bf16, alt, .. }) =
+            self.slots.get_mut(idx)
+        else {
+            return false;
         };
         let Some(alt_buf) = alt.as_mut() else {
-            return Ok(false);
+            return false;
         };
         std::mem::swap(state, &mut alt_buf.state);
         std::mem::swap(conv, &mut alt_buf.conv);
@@ -904,7 +1091,22 @@ impl UnifiedState {
         {
             std::mem::swap(live_cb, alt_cb);
         }
-        Ok(true)
+        true
+    }
+
+    /// Swaps GDN slot `idx` with its rollback alternate in O(1). Returns
+    /// `true` if rollback buffers were allocated.
+    #[allow(dead_code)]
+    pub(crate) fn take_gdn_rollback_snapshot(&mut self, idx: usize) -> Result<bool> {
+        let slot = self
+            .slots
+            .get(idx)
+            .with_context(|| format!("layer slot index {idx} out of bounds"))?;
+        ensure!(
+            matches!(slot, LayerStateSlot::Gdn { .. }),
+            "layer slot {idx} is not a Gdn slot"
+        );
+        Ok(self.swap_gdn_alt(idx))
     }
 
     /// Grows all capacity-bearing slots (doubling up to `max_seq`) so at least
@@ -935,6 +1137,15 @@ impl UnifiedState {
                         GrownSlot::LinearKv {
                             k: KvCache::zeros(ctx, *format, *kv_heads, new_cap, *head_dim)?,
                             v: KvCache::zeros(ctx, *format, *kv_heads, new_cap, *head_dim)?,
+                        },
+                    ));
+                }
+                LayerStateSlot::RowMajorKv { kv_dim, dtype, .. } => {
+                    pending.push((
+                        idx,
+                        GrownSlot::RowMajorKv {
+                            k: Tensor::zeros(ctx, &[new_cap, *kv_dim], *dtype)?,
+                            v: Tensor::zeros(ctx, &[new_cap, *kv_dim], *dtype)?,
                         },
                     ));
                 }
@@ -1010,10 +1221,13 @@ impl UnifiedState {
                 }
                 LayerStateSlot::None
                 | LayerStateSlot::RingKv { .. }
+                | LayerStateSlot::RowMajorRingKv { .. }
                 | LayerStateSlot::SharedKv { .. }
                 | LayerStateSlot::Gdn { .. }
                 | LayerStateSlot::Gdp { .. }
-                | LayerStateSlot::ShortConv { .. } => {}
+                | LayerStateSlot::ShortConv { .. }
+                | LayerStateSlot::PackedSlab { .. }
+                | LayerStateSlot::AuxTensor { .. } => {}
             }
         }
 
@@ -1027,6 +1241,13 @@ impl UnifiedState {
                     ) => {
                         push_kv_prefix_copies(ok, nk, pos, &mut copies)?;
                         push_kv_prefix_copies(ov, nv, pos, &mut copies)?;
+                    }
+                    (
+                        LayerStateSlot::RowMajorKv { k: ok, v: ov, .. },
+                        GrownSlot::RowMajorKv { k: nk, v: nv },
+                    ) => {
+                        push_row_prefix_copy(ok, nk, pos, &mut copies)?;
+                        push_row_prefix_copy(ov, nv, pos, &mut copies)?;
                     }
                     (
                         LayerStateSlot::Qsa {
@@ -1076,6 +1297,14 @@ impl UnifiedState {
                 (
                     LayerStateSlot::LinearKv { k, v, capacity, .. },
                     GrownSlot::LinearKv { k: nk, v: nv },
+                ) => {
+                    *k = nk;
+                    *v = nv;
+                    *capacity = new_cap;
+                }
+                (
+                    LayerStateSlot::RowMajorKv { k, v, capacity, .. },
+                    GrownSlot::RowMajorKv { k: nk, v: nv },
                 ) => {
                     *k = nk;
                     *v = nv;
@@ -1152,7 +1381,8 @@ impl UnifiedState {
         }
         let ahead = self.verified_end.saturating_sub(self.pos);
         let all_held = self.slots.iter().all(|slot| match slot {
-            LayerStateSlot::RingKv { window, ring_slots, .. } => {
+            LayerStateSlot::RingKv { window, ring_slots, .. }
+            | LayerStateSlot::RowMajorRingKv { window, ring_slots, .. } => {
                 Ring { window: *window, slots: *ring_slots }
                     .holds(self.pos, fed_from, pos, ahead)
             }
@@ -1177,6 +1407,11 @@ impl UnifiedState {
             match slot {
                 LayerStateSlot::RingKv { k, v, window, ring_slots, .. } => {
                     let buffers = pack_ring_kv(k, v, *window, *ring_slots, pos);
+                    snap_slots.push(SlotSnapshot::Ring { buffers });
+                }
+                LayerStateSlot::RowMajorRingKv { k, v, window, ring_slots, .. } => {
+                    let buffers =
+                        pack_row_major_ring_kv(k, v, *window, *ring_slots, pos);
                     snap_slots.push(SlotSnapshot::Ring { buffers });
                 }
                 LayerStateSlot::Gdn { state, conv, conv_bf16, .. } => {
@@ -1249,14 +1484,41 @@ impl UnifiedState {
                     gpu_pairs.push((h, idx));
                     snap_slots.push(SlotSnapshot::ShortConv { histories: dst });
                 }
+                LayerStateSlot::PackedSlab {
+                    slab: Some(s),
+                    persistent: true,
+                    ..
+                } => {
+                    let dst = Tensor::uninit(ctx, s.shape(), s.dtype())?;
+                    let idx = gpu_dsts.len();
+                    gpu_dsts.push(dst.clone());
+                    gpu_pairs.push((s, idx));
+                    snap_slots.push(SlotSnapshot::PackedSlab { data: dst });
+                }
+                LayerStateSlot::AuxTensor {
+                    tensor: Some(t),
+                    snapshot: true,
+                    ..
+                } => {
+                    let dst = Tensor::uninit(ctx, t.shape(), t.dtype())?;
+                    let idx = gpu_dsts.len();
+                    gpu_dsts.push(dst.clone());
+                    gpu_pairs.push((t, idx));
+                    snap_slots.push(SlotSnapshot::AuxTensor { data: dst });
+                }
                 LayerStateSlot::None
                 | LayerStateSlot::LinearKv { .. }
+                | LayerStateSlot::RowMajorKv { .. }
                 | LayerStateSlot::SharedKv { .. }
                 | LayerStateSlot::Qsa { .. }
                 | LayerStateSlot::Mla { tail_k: None, .. }
                 | LayerStateSlot::Mla { tail_g: None, .. }
                 | LayerStateSlot::Dsa { .. }
-                | LayerStateSlot::ShortConv { histories: None, .. } => {
+                | LayerStateSlot::ShortConv { histories: None, .. }
+                | LayerStateSlot::PackedSlab { persistent: false, .. }
+                | LayerStateSlot::PackedSlab { slab: None, .. }
+                | LayerStateSlot::AuxTensor { snapshot: false, .. }
+                | LayerStateSlot::AuxTensor { tensor: None, .. } => {
                     snap_slots.push(SlotSnapshot::None);
                 }
             }
@@ -1310,6 +1572,19 @@ impl UnifiedState {
                     SlotSnapshot::Ring { buffers },
                 ) => {
                     validate_ring_kv_buffers(k, v, *window, snapshot.pos, buffers)?;
+                    ring_restores.push((idx, buffers.as_slice()));
+                }
+                (
+                    LayerStateSlot::RowMajorRingKv { k, v, window, .. },
+                    SlotSnapshot::Ring { buffers },
+                ) => {
+                    validate_row_major_ring_kv_buffers(
+                        k,
+                        v,
+                        *window,
+                        snapshot.pos,
+                        buffers,
+                    )?;
                     ring_restores.push((idx, buffers.as_slice()));
                 }
                 (
@@ -1413,14 +1688,51 @@ impl UnifiedState {
                     copies.push(full_blit(sh, dh));
                 }
                 (
+                    LayerStateSlot::PackedSlab {
+                        slab: Some(ds),
+                        persistent: true,
+                        ..
+                    },
+                    SlotSnapshot::PackedSlab { data: ss },
+                ) => {
+                    ensure!(
+                        ss.byte_len() == ds.byte_len(),
+                        "slot {idx} PackedSlab len {} != expected {}",
+                        ss.byte_len(),
+                        ds.byte_len()
+                    );
+                    copies.push(full_blit(ss, ds));
+                }
+                (
+                    LayerStateSlot::AuxTensor {
+                        tensor: Some(dt),
+                        snapshot: true,
+                        ..
+                    },
+                    SlotSnapshot::AuxTensor { data: st },
+                ) => {
+                    ensure!(
+                        st.byte_len() == dt.byte_len(),
+                        "slot {idx} AuxTensor len {} != expected {}",
+                        st.byte_len(),
+                        dt.byte_len()
+                    );
+                    copies.push(full_blit(st, dt));
+                }
+                (
                     LayerStateSlot::None
                     | LayerStateSlot::LinearKv { .. }
+                    | LayerStateSlot::RowMajorKv { .. }
                     | LayerStateSlot::SharedKv { .. }
                     | LayerStateSlot::Qsa { .. }
                     | LayerStateSlot::Mla { tail_k: None, .. }
                     | LayerStateSlot::Mla { tail_g: None, .. }
                     | LayerStateSlot::Dsa { .. }
-                    | LayerStateSlot::ShortConv { histories: None, .. },
+                    | LayerStateSlot::ShortConv { histories: None, .. }
+                    | LayerStateSlot::PackedSlab { persistent: false, .. }
+                    | LayerStateSlot::PackedSlab { slab: None, .. }
+                    | LayerStateSlot::AuxTensor { snapshot: false, .. }
+                    | LayerStateSlot::AuxTensor { tensor: None, .. },
                     SlotSnapshot::None,
                 ) => {}
                 _ => bail!("snapshot slot {idx} kind does not match live state"),
@@ -1431,12 +1743,22 @@ impl UnifiedState {
             ctx.blit_copy(&copies)?;
         }
         for (idx, buffers) in ring_restores {
-            let LayerStateSlot::RingKv { k, v, window, ring_slots, .. } =
-                &self.slots[idx]
-            else {
-                unreachable!("validated RingKv slot");
-            };
-            unpack_ring_kv(k, v, *window, *ring_slots, snapshot.pos, buffers);
+            match &self.slots[idx] {
+                LayerStateSlot::RingKv { k, v, window, ring_slots, .. } => {
+                    unpack_ring_kv(k, v, *window, *ring_slots, snapshot.pos, buffers);
+                }
+                LayerStateSlot::RowMajorRingKv { k, v, window, ring_slots, .. } => {
+                    unpack_row_major_ring_kv(
+                        k,
+                        v,
+                        *window,
+                        *ring_slots,
+                        snapshot.pos,
+                        buffers,
+                    );
+                }
+                _ => unreachable!("validated ring slot"),
+            }
         }
         self.pos = snapshot.pos;
         self.verified_end = snapshot.pos;
@@ -1466,6 +1788,16 @@ impl UnifiedState {
                 LayerStateSlot::LinearKv { k, v, .. } => {
                     visit_kv_cache(k, tokens, skip, visitor, idx)?;
                     visit_kv_cache(v, tokens, skip, visitor, idx)?;
+                }
+                LayerStateSlot::RowMajorKv { k, v, kv_dim, .. } => {
+                    ensure!(
+                        tokens <= k.shape()[0] && tokens <= v.shape()[0],
+                        "slot {idx} RowMajorKv prefix {tokens} past capacity (k={}, v={})",
+                        k.shape()[0],
+                        v.shape()[0]
+                    );
+                    visitor.rows(k, 0, tokens, skip, *kv_dim)?;
+                    visitor.rows(v, 0, tokens, skip, *kv_dim)?;
                 }
                 LayerStateSlot::Qsa {
                     k,
@@ -1532,10 +1864,13 @@ impl UnifiedState {
                 }
                 LayerStateSlot::None
                 | LayerStateSlot::RingKv { .. }
+                | LayerStateSlot::RowMajorRingKv { .. }
                 | LayerStateSlot::SharedKv { .. }
                 | LayerStateSlot::Gdn { .. }
                 | LayerStateSlot::Gdp { .. }
-                | LayerStateSlot::ShortConv { .. } => {}
+                | LayerStateSlot::ShortConv { .. }
+                | LayerStateSlot::PackedSlab { .. }
+                | LayerStateSlot::AuxTensor { .. } => {}
             }
         }
         Ok(())
@@ -1565,6 +1900,28 @@ impl UnifiedState {
                         }
                     }
                 }
+                LayerStateSlot::RowMajorRingKv { k, v, window, ring_slots, .. } => {
+                    let ring = Ring { window: *window, slots: *ring_slots };
+                    for store in [k, v] {
+                        let [slots, width] = *store.shape() else {
+                            bail!(
+                                "invalid RowMajorRingKv tensor shape {:?}",
+                                store.shape()
+                            );
+                        };
+                        ensure!(
+                            slots == *ring_slots,
+                            "RowMajorRingKv tensor slots {slots} != expected {ring_slots}"
+                        );
+                        let row_bytes = width * store.dtype().size();
+                        let raw = store.contents();
+                        for (start, count) in ring.runs(self.pos) {
+                            let lo = start * row_bytes;
+                            let hi = lo + count * row_bytes;
+                            out.push(Segment::host(&raw[lo..hi]));
+                        }
+                    }
+                }
                 LayerStateSlot::Gdn { state, conv, conv_bf16, .. } => {
                     out.push(Segment::tensor(state));
                     out.push(Segment::tensor(conv));
@@ -1591,14 +1948,33 @@ impl UnifiedState {
                 LayerStateSlot::ShortConv { histories: Some(h), .. } => {
                     out.push(Segment::tensor(h));
                 }
+                LayerStateSlot::PackedSlab {
+                    slab: Some(s),
+                    persistent: true,
+                    ..
+                } => {
+                    out.push(Segment::tensor(s));
+                }
+                LayerStateSlot::AuxTensor {
+                    tensor: Some(t),
+                    snapshot: true,
+                    ..
+                } => {
+                    out.push(Segment::tensor(t));
+                }
                 LayerStateSlot::None
                 | LayerStateSlot::LinearKv { .. }
+                | LayerStateSlot::RowMajorKv { .. }
                 | LayerStateSlot::SharedKv { .. }
                 | LayerStateSlot::Qsa { .. }
                 | LayerStateSlot::Mla { tail_k: None, .. }
                 | LayerStateSlot::Mla { tail_g: None, .. }
                 | LayerStateSlot::Dsa { .. }
-                | LayerStateSlot::ShortConv { histories: None, .. } => {}
+                | LayerStateSlot::ShortConv { histories: None, .. }
+                | LayerStateSlot::PackedSlab { persistent: false, .. }
+                | LayerStateSlot::PackedSlab { slab: None, .. }
+                | LayerStateSlot::AuxTensor { snapshot: false, .. }
+                | LayerStateSlot::AuxTensor { tensor: None, .. } => {}
             }
         }
         Ok(out)
@@ -1641,6 +2017,63 @@ impl UnifiedState {
                 ) => {
                     push_kv_prefix_copies(sk, dk, tokens, &mut copies)?;
                     push_kv_prefix_copies(sv, dv, tokens, &mut copies)?;
+                }
+                (
+                    LayerStateSlot::RowMajorKv { k: dk, v: dv, .. },
+                    LayerStateSlot::RowMajorKv { k: sk, v: sv, .. },
+                ) => {
+                    push_row_prefix_copy(sk, dk, tokens, &mut copies)?;
+                    push_row_prefix_copy(sv, dv, tokens, &mut copies)?;
+                }
+                (
+                    LayerStateSlot::RowMajorRingKv {
+                        k: dk,
+                        v: dv,
+                        window: d_w,
+                        ring_slots: d_rs,
+                        ..
+                    },
+                    LayerStateSlot::RowMajorRingKv {
+                        k: sk,
+                        v: sv,
+                        window: s_w,
+                        ring_slots: s_rs,
+                        ..
+                    },
+                ) => {
+                    ensure!(
+                        d_w == s_w
+                            && d_rs == s_rs
+                            && sk.shape() == dk.shape()
+                            && sk.dtype() == dk.dtype()
+                            && sv.shape() == dv.shape()
+                            && sv.dtype() == dv.dtype(),
+                        "slot {idx} RowMajorRingKv geometry mismatch"
+                    );
+                    let ring = Ring { window: *s_w, slots: *s_rs };
+                    if tokens > 0
+                        && (copy_recurrent || ring.holds(from.pos, 0, tokens, 0))
+                    {
+                        let row_bytes = sk.shape()[1] * sk.dtype().size();
+                        for (start, count) in ring.runs(tokens) {
+                            let offset = start * row_bytes;
+                            let len = count * row_bytes;
+                            copies.push(BlitCopy {
+                                src: sk,
+                                src_offset: offset,
+                                dst: dk,
+                                dst_offset: offset,
+                                len,
+                            });
+                            copies.push(BlitCopy {
+                                src: sv,
+                                src_offset: offset,
+                                dst: dv,
+                                dst_offset: offset,
+                                len,
+                            });
+                        }
+                    }
                 }
                 (
                     LayerStateSlot::Qsa {
@@ -1742,6 +2175,46 @@ impl UnifiedState {
                         copy_optional_full(idx, sh.as_ref(), dh.as_ref(), &mut copies)?;
                     }
                 }
+                (
+                    LayerStateSlot::PackedSlab {
+                        slab: ds,
+                        persistent: d_persist,
+                        ..
+                    },
+                    LayerStateSlot::PackedSlab {
+                        slab: ss,
+                        persistent: s_persist,
+                        ..
+                    },
+                ) => {
+                    ensure!(
+                        d_persist == s_persist,
+                        "slot {idx} PackedSlab persistence mismatch"
+                    );
+                    if copy_recurrent && *d_persist {
+                        copy_optional_full(idx, ss.as_ref(), ds.as_ref(), &mut copies)?;
+                    }
+                }
+                (
+                    LayerStateSlot::AuxTensor {
+                        tensor: dt,
+                        snapshot: d_snap,
+                        ..
+                    },
+                    LayerStateSlot::AuxTensor {
+                        tensor: st,
+                        snapshot: s_snap,
+                        ..
+                    },
+                ) => {
+                    ensure!(
+                        d_snap == s_snap,
+                        "slot {idx} AuxTensor snapshot flag mismatch"
+                    );
+                    if copy_recurrent && *d_snap {
+                        copy_optional_full(idx, st.as_ref(), dt.as_ref(), &mut copies)?;
+                    }
+                }
                 (LayerStateSlot::None, LayerStateSlot::None)
                 | (LayerStateSlot::RingKv { .. }, LayerStateSlot::RingKv { .. })
                 | (LayerStateSlot::SharedKv { .. }, LayerStateSlot::SharedKv { .. }) => {}
@@ -1765,9 +2238,28 @@ impl UnifiedState {
             let snap = match *plan {
                 LayerStatePlan::None
                 | LayerStatePlan::LinearKv { .. }
+                | LayerStatePlan::RowMajorKv { .. }
                 | LayerStatePlan::SharedKv { .. }
                 | LayerStatePlan::Qsa { .. }
                 | LayerStatePlan::Dsa { .. } => SlotSnapshot::None,
+                LayerStatePlan::RowMajorRingKv { kv_dim, dtype, window, .. } => {
+                    let rows = pos.min(window);
+                    let len = rows
+                        .checked_mul(kv_dim)
+                        .and_then(|n| n.checked_mul(dtype.size()))
+                        .with_context(|| {
+                            format!("slot {idx} RowMajorRingKv snapshot size overflow")
+                        })?;
+                    let mut buffers = Vec::with_capacity(2);
+                    for _ in 0..2 {
+                        let mut buf = vec![0u8; len];
+                        if len > 0 {
+                            r.read_exact(&mut buf)?;
+                        }
+                        buffers.push(buf);
+                    }
+                    SlotSnapshot::Ring { buffers }
+                }
                 LayerStatePlan::RingKv { kv_heads, head_dim, format, window, .. } => {
                     let rows = pos.min(window);
                     let row_sizes = kv_format_row_bytes(format, head_dim)?;
@@ -1848,6 +2340,23 @@ impl UnifiedState {
                         let histories =
                             checkpoint::read_tensor(ctx, r, elems, DType::F32)?;
                         SlotSnapshot::ShortConv { histories }
+                    } else {
+                        SlotSnapshot::None
+                    }
+                }
+                LayerStatePlan::PackedSlab { bytes, persistent } => {
+                    if persistent && bytes > 0 {
+                        let (elems, dtype) = packed_slab_layout(bytes);
+                        let data = checkpoint::read_tensor(ctx, r, elems, dtype)?;
+                        SlotSnapshot::PackedSlab { data }
+                    } else {
+                        SlotSnapshot::None
+                    }
+                }
+                LayerStatePlan::AuxTensor { elems, dtype, snapshot } => {
+                    if snapshot && elems > 0 {
+                        let data = checkpoint::read_tensor(ctx, r, elems, dtype)?;
+                        SlotSnapshot::AuxTensor { data }
                     } else {
                         SlotSnapshot::None
                     }
@@ -1946,9 +2455,18 @@ impl DecodeStateApi for UnifiedState {
 /// [`UnifiedState::ensure_capacity`].
 enum GrownSlot {
     LinearKv { k: KvCache, v: KvCache },
+    RowMajorKv { k: Tensor, v: Tensor },
     Qsa { k: KvCache, v: KvCache, idx_keys: Tensor, blk_keys: Tensor },
     Mla { latent: Tensor, pooled: Tensor },
     Dsa { k: Tensor, v: Tensor, idx: Tensor },
+}
+
+fn packed_slab_layout(bytes: usize) -> (usize, DType) {
+    if bytes.is_multiple_of(4) {
+        (bytes / 4, DType::F32)
+    } else {
+        (bytes, DType::I8)
+    }
 }
 
 fn gdn_has_conv_bf16(head_dim: usize, conv_kernel: usize) -> bool {
@@ -1999,6 +2517,22 @@ fn validate_plans(plans: &[LayerStatePlan]) -> Result<()> {
                     "slot {idx} LinearKv requires non-zero kv_heads and head_dim"
                 );
                 let _ = kv_format_row_bytes(format, head_dim)?;
+            }
+            LayerStatePlan::RowMajorKv { kv_dim, .. } => {
+                ensure!(
+                    kv_dim > 0,
+                    "slot {idx} RowMajorKv requires non-zero kv_dim"
+                );
+            }
+            LayerStatePlan::RowMajorRingKv { kv_dim, window, ring_slots, .. } => {
+                ensure!(
+                    kv_dim > 0,
+                    "slot {idx} RowMajorRingKv requires non-zero kv_dim"
+                );
+                ensure!(
+                    window > 0 && ring_slots >= window,
+                    "slot {idx} RowMajorRingKv requires ring_slots ({ring_slots}) >= window ({window}) > 0"
+                );
             }
             LayerStatePlan::RingKv {
                 kv_heads,
@@ -2072,6 +2606,7 @@ fn validate_plans(plans: &[LayerStatePlan]) -> Result<()> {
                     );
                 }
             }
+            LayerStatePlan::PackedSlab { .. } | LayerStatePlan::AuxTensor { .. } => {}
         }
     }
     Ok(())
@@ -2301,6 +2836,95 @@ fn unpack_ring_kv(
                         bytes,
                     );
                 }
+            }
+        }
+    }
+}
+
+fn pack_row_major_ring_kv(
+    k: &Tensor,
+    v: &Tensor,
+    window: usize,
+    ring_slots: usize,
+    pos: usize,
+) -> Vec<Vec<u8>> {
+    let ring = Ring { window, slots: ring_slots };
+    let rows = pos.min(window);
+    let mut buffers = Vec::with_capacity(2);
+    for store in [k, v] {
+        let row_bytes = store.shape()[1] * store.dtype().size();
+        let mut buf = vec![0u8; rows * row_bytes];
+        if rows > 0 {
+            let raw = store.contents();
+            for (live_off, packed_off, bytes) in ring.transfers(pos, row_bytes) {
+                buf[packed_off..packed_off + bytes]
+                    .copy_from_slice(&raw[live_off..live_off + bytes]);
+            }
+        }
+        buffers.push(buf);
+    }
+    buffers
+}
+
+fn validate_row_major_ring_kv_buffers(
+    k: &Tensor,
+    v: &Tensor,
+    window: usize,
+    pos: usize,
+    buffers: &[Vec<u8>],
+) -> Result<()> {
+    ensure!(
+        buffers.len() == 2,
+        "RowMajorRingKv snapshot buffer count {} != expected 2",
+        buffers.len()
+    );
+    let rows = pos.min(window);
+    for (store, buf) in [k, v].into_iter().zip(buffers) {
+        let s = store.shape();
+        ensure!(
+            s.len() == 2,
+            "invalid RowMajorRingKv tensor shape {:?}",
+            store.shape()
+        );
+        let expected = rows
+            .checked_mul(s[1])
+            .and_then(|n| n.checked_mul(store.dtype().size()))
+            .context("RowMajorRingKv snapshot size overflow")?;
+        ensure!(
+            buf.len() == expected,
+            "RowMajorRingKv snapshot buffer len {} != expected {expected}",
+            buf.len()
+        );
+    }
+    Ok(())
+}
+
+fn unpack_row_major_ring_kv(
+    k: &Tensor,
+    v: &Tensor,
+    window: usize,
+    ring_slots: usize,
+    pos: usize,
+    buffers: &[Vec<u8>],
+) {
+    let rows = pos.min(window);
+    if rows == 0 {
+        return;
+    }
+    let ring = Ring { window, slots: ring_slots };
+    for (store, buf) in [k, v].into_iter().zip(buffers) {
+        let row_bytes = store.shape()[1] * store.dtype().size();
+        for (live_off, packed_off, bytes) in ring.transfers(pos, row_bytes) {
+            let src_slice = &buf[packed_off..packed_off + bytes];
+            // SAFETY: `store` is idle host-visible shared storage and
+            // `live_off + bytes <= store.byte_len()` holds by `ring.transfers`
+            // and `ring_slots >= window`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src_slice.as_ptr(),
+                    store.contents_ptr().add(live_off),
+                    bytes,
+                );
             }
         }
     }

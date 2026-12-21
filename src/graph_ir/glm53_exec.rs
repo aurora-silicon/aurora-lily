@@ -53,14 +53,15 @@ use crate::engine::cache::{blit_tensors, host_copy};
 use crate::engine::memory::SessionFit;
 use crate::engine::proposals::Proposals;
 use crate::engine::{
-    CountsSlot, LoadOptions, PrefixVisitor, Segment, checkpoint, expect_layout_end,
-    rows, scheduling,
+    CountsSlot, LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
+    expect_layout_end, rows,
 };
 use crate::generate::completed_verification;
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glm53::config::{ARCH as GLM53_ARCH, Config, LayerKind};
 use crate::glm53::mlx::{MlxReader, dir_checkpoint_id};
 use crate::glm53::{schema, tokenizer};
+use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{ModelGraphSpec, strip_weight_suffix};
 use crate::kernels::elementwise::{ARGMAX_GROUPS, copy_words};
 use crate::kernels::glm53::{
@@ -367,7 +368,7 @@ fn compute_session_fit(
     ensure!((before as u64) < limit, "model weights exceed the memory limit");
     let scratch =
         crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
-            exec.new_scratch(ctx, exec.prefill_rows)
+            exec.new_batch_scratch(ctx, exec.prefill_rows)
         })?;
     let room = limit.saturating_sub(before as u64).saturating_sub(scratch);
     let draft = exec.dflash2.as_ref().map_or(Ok(0), |df| df.config.ring_bytes())?;
@@ -1339,20 +1340,6 @@ impl Glm53GraphExec {
         Ok(st)
     }
 
-    /// Allocates reusable scratch buffers sized for `exec` (independent of
-    /// `capacity`, since `pool_scores` lives on each session state).
-    pub(crate) fn new_scratch(
-        &self,
-        ctx: &MetalContext,
-        _capacity: usize,
-    ) -> Result<Glm53GraphScratch> {
-        Glm53GraphScratch::new_with_dflash2(
-            ctx,
-            &self.cfg,
-            self.dflash2.as_deref().map(|df| &df.config),
-        )
-    }
-
     /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
     pub(crate) fn new_batch_scratch(
         &self,
@@ -1505,7 +1492,7 @@ impl Glm53GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Glm53GraphState,
-        scratch: &mut Glm53GraphScratch,
+        scratch: &mut Glm53GraphBatchScratch,
         tokens: &[u32],
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
@@ -1524,16 +1511,19 @@ impl Glm53GraphExec {
             let df_aux = (df_tail > 0)
                 .then(|| {
                     scratch
+                        .scratch
                         .dflash2
                         .as_ref()
                         .map(|dsc| (&dsc.aux_prefill, chunk.len() - df_tail, df_tail))
                 })
                 .flatten();
             let pos_before = state.pos;
+            let sc = &scratch.scratch;
             self.run_rows(
                 ctx,
                 state,
-                scratch,
+                sc,
+                &scratch.core,
                 chunk.len(),
                 want,
                 None,
@@ -1541,7 +1531,7 @@ impl Glm53GraphExec {
                 |pass| {
                     if df_tail > 0
                         && let (Some(df), Some(dst), Some(dsc)) =
-                            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+                            (&self.dflash2, &state.dflash2, &sc.dflash2)
                     {
                         df.materialize_ctx(
                             ctx,
@@ -1553,7 +1543,7 @@ impl Glm53GraphExec {
                             Arg::Const(df_tail),
                             pos_before + chunk.len() - df_tail,
                             0,
-                            &scratch.dflash2_dequant,
+                            &sc.dflash2_dequant,
                         )?;
                     }
                     Ok(())
@@ -1561,7 +1551,7 @@ impl Glm53GraphExec {
             )?;
             state.pos += chunk.len();
         }
-        if logits { Ok(Some(scratch.logits_last.to_f32()?)) } else { Ok(None) }
+        if logits { Ok(Some(scratch.core.logits.to_f32()?)) } else { Ok(None) }
     }
 
     /// Runs a single synchronous decode step for `token`, advances `state.pos`,
@@ -1571,35 +1561,46 @@ impl Glm53GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Glm53GraphState,
-        scratch: &mut Glm53GraphScratch,
+        scratch: &mut Glm53GraphBatchScratch,
         token: u32,
     ) -> Result<Vec<f32>> {
         check_tokens(&[token], self.cfg.vocab)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
         scratch.stage_tokens(&[token])?;
-        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        let sc = &scratch.scratch;
+        let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
         let pos_before = state.pos;
-        self.run_rows(ctx, state, scratch, 1, Logits::Last, None, df_aux, |pass| {
-            if let (Some(df), Some(dst), Some(dsc)) =
-                (&self.dflash2, &state.dflash2, &scratch.dflash2)
-            {
-                df.materialize_ctx(
-                    ctx,
-                    pass,
-                    dst,
-                    dsc,
-                    &dsc.aux_verify,
-                    1,
-                    Arg::Const(1),
-                    pos_before,
-                    0,
-                    &scratch.dflash2_dequant,
-                )?;
-            }
-            Ok(())
-        })?;
+        self.run_rows(
+            ctx,
+            state,
+            sc,
+            &scratch.core,
+            1,
+            Logits::Last,
+            None,
+            df_aux,
+            |pass| {
+                if let (Some(df), Some(dst), Some(dsc)) =
+                    (&self.dflash2, &state.dflash2, &sc.dflash2)
+                {
+                    df.materialize_ctx(
+                        ctx,
+                        pass,
+                        dst,
+                        dsc,
+                        &dsc.aux_verify,
+                        1,
+                        Arg::Const(1),
+                        pos_before,
+                        0,
+                        &sc.dflash2_dequant,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
         state.pos += 1;
-        scratch.logits_last.to_f32()
+        scratch.core.logits.to_f32()
     }
 
     /// Encodes a single-token decode step reading the input token ID from GPU
@@ -1744,7 +1745,7 @@ impl Glm53GraphExec {
             sc,
             ids,
             Logits::All,
-            None,
+            Some(&batch_scratch.core.batch_logits),
             0..self.cfg.n_trunk,
             None,
             None,
@@ -1776,7 +1777,8 @@ impl Glm53GraphExec {
             st.ensure_capacity(ctx, st.pos + 1)?;
         }
         let sc = &batch_scratch.scratch;
-        sc.stage_tokens(tokens)?;
+        let core = &batch_scratch.core;
+        batch_scratch.stage_tokens(tokens)?;
         let runs: Vec<ExecRun<'_>> = states
             .iter()
             .enumerate()
@@ -1792,9 +1794,9 @@ impl Glm53GraphExec {
             &pass,
             &exec_layout,
             sc,
-            &sc.tokens,
+            &core.batch_tokens,
             Logits::All,
-            None,
+            Some(&core.batch_logits),
             0..self.cfg.n_trunk,
             None,
             None,
@@ -1941,7 +1943,7 @@ impl Glm53GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Glm53GraphState,
-        scratch: &mut Glm53GraphScratch,
+        scratch: &mut Glm53GraphBatchScratch,
         first: u32,
         drafts: usize,
         params: &SamplingParams,
@@ -1951,18 +1953,19 @@ impl Glm53GraphExec {
         let limit = drafts.min(self.max_drafts());
         if limit == 0 {
             state.last_mtp_drafts.clear();
-            scratch.copy_drafts.clear();
+            scratch.scratch.copy_drafts.clear();
             return Ok(Vec::new());
         }
-        scratch.copy_drafts.clear();
+        scratch.scratch.copy_drafts.clear();
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
         if use_df2 {
+            let sc = &scratch.scratch;
             let df = self
                 .dflash2
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
-            let dsc = scratch
+            let dsc = sc
                 .dflash2
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
@@ -1981,11 +1984,11 @@ impl Glm53GraphExec {
             #[cfg(target_os = "linux")]
             pass.set_short();
             self.encode_dflash2_draft(
-                ctx, &pass, dst, dsc, scratch, state.pos, limit, params, rng_step,
+                ctx, &pass, dst, dsc, sc, state.pos, limit, params, rng_step,
             )?;
             pass.commit_wait()?;
             state.mtp_next = None;
-            return self.collect_dflash2_proposals(state, scratch, limit);
+            return self.collect_dflash2_proposals(state, sc, limit);
         }
         let p = state.pos - 1;
         state.ensure_capacity(ctx, p + limit)?;
@@ -1993,9 +1996,11 @@ impl Glm53GraphExec {
             state.mtp_min = Some(p);
         }
         scratch.stage_mtp_token(first)?;
-        self.prepare_mtp_sel(state, scratch, p, limit)?;
-        let hidden = scratch.hidden.view(0, &[self.cfg.hidden])?;
-        let token = scratch.mtp_io.view(0, &[1])?;
+        let sc = &scratch.scratch;
+        let core = &scratch.core;
+        self.prepare_mtp_sel(state, sc, p, limit)?;
+        let hidden = sc.hidden.view(0, &[self.cfg.hidden])?;
+        let token = sc.mtp_io.view(0, &[1])?;
         let mtp_step0 = match &state.hybrid {
             Some(h) => h.next_mtp_rng_step(limit),
             None => step0,
@@ -2004,11 +2009,11 @@ impl Glm53GraphExec {
         #[cfg(target_os = "linux")]
         pass.set_short();
         self.encode_mtp_chain(
-            ctx, &pass, state, scratch, &token, &hidden, p, limit, params, mtp_step0,
+            ctx, &pass, state, sc, core, &token, &hidden, p, limit, params, mtp_step0,
         )?;
         pass.commit_wait()?;
         state.mtp_next = Some(p + 1);
-        self.collect_proposals(state, scratch, limit, params)
+        self.collect_proposals(state, sc, limit, params)
     }
 
     /// Runs a verify pass over `[pending, drafts...]` with KDA row-0 snapshotting
@@ -2019,7 +2024,7 @@ impl Glm53GraphExec {
         &self,
         ctx: &'a MetalContext,
         state: &mut Glm53GraphState,
-        scratch: &mut Glm53GraphScratch,
+        scratch: &mut Glm53GraphBatchScratch,
         pending: u32,
         drafts: &[u32],
         params: &SamplingParams,
@@ -2036,17 +2041,18 @@ impl Glm53GraphExec {
         state.ensure_capacity(ctx, state.pos + rows)?;
         scratch.stage_spec_tokens(pending, drafts)?;
         if rows > 2 {
-            state.save_dsa_tails(scratch);
+            state.save_dsa_tails(&scratch.scratch);
         }
         let snap = (rows > 1).then_some(0);
         let use_spec = use_spec_sampling(
             !params.is_greedy(),
             drafts,
             &state.last_mtp_drafts,
-            &scratch.copy_drafts,
+            &scratch.scratch.copy_drafts,
         );
-        scratch.copy_drafts.clear();
-        let sc: &Glm53GraphScratch = scratch;
+        scratch.scratch.copy_drafts.clear();
+        let sc: &Glm53GraphScratch = &scratch.scratch;
+        let core: &UnifiedScratch = &scratch.core;
         let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
         let layout = ExecLayout::sequence(state, rows);
         self.run_step_4cut(
@@ -2055,15 +2061,15 @@ impl Glm53GraphExec {
             sc,
             &sc.spec_tokens,
             Logits::All,
-            None,
+            Some(&core.batch_logits),
             snap,
             df_aux,
             |pass| {
                 VerifySampling {
-                    logits: &sc.logits,
+                    logits: &core.batch_logits,
                     tokens: &sc.spec_tokens,
-                    draws: &sc.draws,
-                    sampler: sc.sampler(),
+                    draws: &core.batch_draws,
+                    sampler: &core.sampler,
                     params,
                     step0,
                     rows,
@@ -2073,7 +2079,7 @@ impl Glm53GraphExec {
                 .encode(ctx, pass, |r| sc.draft_dists.slot(r))
             },
         )?;
-        let (draws, done) = completed_verification(ctx, &scratch.draws, rows)?;
+        let (draws, done) = completed_verification(ctx, &core.batch_draws, rows)?;
         state.spec = Some(VerifiedRows {
             pos: state.pos,
             rows,
@@ -2095,7 +2101,7 @@ impl Glm53GraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Glm53GraphState,
-        scratch: &mut Glm53GraphScratch,
+        scratch: &mut Glm53GraphBatchScratch,
         accepted: usize,
         propose: bool,
         draft: PendingPass<'_>,
@@ -2118,30 +2124,32 @@ impl Glm53GraphExec {
         state.pos = rb.new_pos;
         state.last_verified_dflash2 = verified_dflash2;
         state.last_mtp_drafts.clear();
-        scratch.copy_drafts.clear();
+        scratch.scratch.copy_drafts.clear();
         if rb.rollback {
-            state.take_kda_snapshots(scratch);
+            state.take_kda_snapshots(&mut scratch.scratch);
             if rows > 2 {
-                state.restore_dsa_tails(scratch, pos0, state.pos);
+                state.restore_dsa_tails(&scratch.scratch, pos0, state.pos);
             }
         }
-        rb.uncount_if_penalized(&params, &draws, scratch.sampler());
+        rb.uncount_if_penalized(&params, &draws, &scratch.core.sampler);
         let limit = if propose { next_drafts.min(self.max_drafts()) } else { 0 };
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
         let has_df2 = self.dflash2.is_some()
             && state.dflash2.is_some()
-            && scratch.dflash2.is_some();
+            && scratch.scratch.dflash2.is_some();
+        let sc = &scratch.scratch;
+        let core = &scratch.core;
         if limit > 0 {
             if !use_df2 {
                 state.ensure_capacity(ctx, pos0 + accepted + limit)?;
                 if state.mtp_next != Some(pos0) {
                     state.mtp_min = Some(pos0);
                 }
-                self.prepare_mtp_sel(state, scratch, pos0 + accepted, limit)?;
+                self.prepare_mtp_sel(state, sc, pos0 + accepted, limit)?;
             } else {
                 let df = self.dflash2.as_ref().expect("checked");
-                let dsc = scratch.dflash2.as_ref().expect("checked");
+                let dsc = sc.dflash2.as_ref().expect("checked");
                 let attn_len = df.config.attn_block_len(limit);
                 let mut block_ids = vec![df.config.mask_token_id; attn_len];
                 block_ids[0] = draws[accepted];
@@ -2156,13 +2164,13 @@ impl Glm53GraphExec {
             #[cfg(target_os = "linux")]
             pass.set_short();
             if rb.need_replay {
-                self.encode_replay_kda(ctx, &pass, state, scratch, accepted)?;
+                self.encode_replay_kda(ctx, &pass, state, sc, accepted)?;
                 if has_df2 || limit > 0 {
                     pass.memory_barrier()?;
                 }
             }
             if let (Some(df), Some(dst), Some(dsc)) =
-                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+                (&self.dflash2, &state.dflash2, &sc.dflash2)
             {
                 df.materialize_ctx(
                     ctx,
@@ -2174,20 +2182,20 @@ impl Glm53GraphExec {
                     Arg::Const(kept),
                     pos0,
                     0,
-                    &scratch.dflash2_dequant,
+                    &sc.dflash2_dequant,
                 )?;
             }
             if limit > 0 {
                 if use_df2 {
                     let dst = state.dflash2.as_ref().expect("checked");
-                    let dsc = scratch.dflash2.as_ref().expect("checked");
+                    let dsc = sc.dflash2.as_ref().expect("checked");
                     let rng_step = dst.next_rng_step(limit);
                     self.encode_dflash2_draft(
                         ctx,
                         &pass,
                         dst,
                         dsc,
-                        scratch,
+                        sc,
                         pos0 + kept,
                         limit,
                         &params,
@@ -2195,20 +2203,20 @@ impl Glm53GraphExec {
                     )?;
                 } else {
                     for r in 0..accepted {
-                        let token = scratch.draws.view(r, &[1])?;
-                        let h = scratch.hidden.view(r * hidden, &[hidden])?;
+                        let token = core.batch_draws.view(r, &[1])?;
+                        let h = sc.hidden.view(r * hidden, &[hidden])?;
                         self.encode_mtp_catchup(
                             ctx,
                             &pass,
                             state,
-                            scratch,
+                            sc,
                             &token,
                             &h,
                             pos0 + r,
                         )?;
                     }
-                    let token0 = scratch.draws.view(accepted, &[1])?;
-                    let h0 = scratch.hidden.view(accepted * hidden, &[hidden])?;
+                    let token0 = core.batch_draws.view(accepted, &[1])?;
+                    let h0 = sc.hidden.view(accepted * hidden, &[hidden])?;
                     let mtp_step0 = match &state.hybrid {
                         Some(h) => h.next_mtp_rng_step(limit),
                         None => step0 + kept,
@@ -2217,7 +2225,8 @@ impl Glm53GraphExec {
                         ctx,
                         &pass,
                         state,
-                        scratch,
+                        sc,
+                        core,
                         &token0,
                         &h0,
                         pos0 + accepted,
@@ -2232,10 +2241,10 @@ impl Glm53GraphExec {
         let proposals = if limit > 0 {
             if use_df2 {
                 state.mtp_next = None;
-                self.collect_dflash2_proposals(state, scratch, limit)?
+                self.collect_dflash2_proposals(state, &scratch.scratch, limit)?
             } else {
                 state.mtp_next = Some(pos0 + kept);
-                self.collect_proposals(state, scratch, limit, &params)?
+                self.collect_proposals(state, &scratch.scratch, limit, &params)?
             }
         } else {
             state.mtp_next = None;
@@ -2243,8 +2252,8 @@ impl Glm53GraphExec {
         };
         let hidden = self.cfg.hidden;
         if accepted > 0 {
-            let row = scratch.hidden.view(accepted * hidden, &[hidden])?;
-            let first = scratch.hidden.view(0, &[hidden])?;
+            let row = scratch.scratch.hidden.view(accepted * hidden, &[hidden])?;
+            let first = scratch.scratch.hidden.view(0, &[hidden])?;
             first.write_bytes(row.contents())?;
         }
         Ok(proposals)
@@ -2407,6 +2416,7 @@ impl Glm53GraphExec {
         pass: &ComputePass<'_>,
         st: &Glm53GraphState,
         sc: &Glm53GraphScratch,
+        core: &UnifiedScratch,
         token0: &Tensor,
         hidden0: &Tensor,
         p: usize,
@@ -2471,7 +2481,7 @@ impl Glm53GraphExec {
                 cfg.rms_eps,
             )?;
             pass.memory_barrier()?;
-            k::gemv(ctx, pass, head, &sc.hidden_norm, &sc.logits, 1)?;
+            k::gemv(ctx, pass, head, &sc.hidden_norm, &core.batch_logits, 1)?;
             pass.memory_barrier()?;
             let out = sc.mtp_io.view(1 + j, &[1])?;
             let prob = sc.mtp_prob.view(j, &[1])?;
@@ -2479,8 +2489,8 @@ impl Glm53GraphExec {
             sample_draft_prob_f32(
                 ctx,
                 pass,
-                &sc.logits_last,
-                &sc.sampler,
+                &core.logits,
+                &core.sampler,
                 &head_params,
                 draft_step(step0 + j),
                 &out,
@@ -2548,7 +2558,7 @@ impl Glm53GraphExec {
         Ok(())
     }
 
-    /// Runs `m` rows staged in `sc.tokens` without advancing `st.pos`.
+    /// Runs `m` rows staged in `core.batch_tokens` without advancing `st.pos`.
     /// Small steps (`m <= MAX_ROWS`) use the 4-cut pass schedule
     /// (`[0, 2, n/3, 2n/3]`) with `pass.set_short()`; prompt runs pipeline 1
     /// layer per pass with max 2 passes in flight.
@@ -2558,6 +2568,7 @@ impl Glm53GraphExec {
         ctx: &MetalContext,
         st: &Glm53GraphState,
         sc: &Glm53GraphScratch,
+        core: &UnifiedScratch,
         m: usize,
         logits: Logits,
         out_logits: Option<&Tensor>,
@@ -2568,12 +2579,13 @@ impl Glm53GraphExec {
         ensure!((1..=self.prefill_rows).contains(&m), "forward of {m} rows");
         let n = self.cfg.n_trunk;
         let layout = ExecLayout::sequence(st, m);
+        let out_logits = out_logits.or(Some(&core.batch_logits));
         if m <= self.verify_max_rows {
             return self.run_step_4cut(
                 ctx,
                 &layout,
                 sc,
-                &sc.tokens,
+                &core.batch_tokens,
                 logits,
                 out_logits,
                 None,
@@ -2590,7 +2602,7 @@ impl Glm53GraphExec {
                 &pass,
                 &layout,
                 sc,
-                &sc.tokens,
+                &core.batch_tokens,
                 logits,
                 out_logits,
                 il..il + 1,
@@ -3493,7 +3505,7 @@ impl Glm53GraphExec {
             cfg.rms_eps,
         )?;
         pass.memory_barrier()?;
-        let target = out_logits.unwrap_or(&sc.logits);
+        let target = out_logits.context("missing output logits buffer")?;
         gemv_chunked(ctx, pass, &self.output, &sc.hidden_norm, target, rows)?;
         pass.memory_barrier()
     }
@@ -4177,7 +4189,6 @@ impl DsaScratch {
 /// Reusable per-step intermediates for up to [`PREFILL_CHUNK`] prefill rows
 /// and [`MAX_ROWS`] exact-GEMV / verify rows.
 pub(crate) struct Glm53GraphScratch {
-    pub(crate) tokens: Tensor,
     pub(crate) h: Tensor,
     hc_partial: Tensor,
     split: Tensor,
@@ -4221,12 +4232,6 @@ pub(crate) struct Glm53GraphScratch {
     // Head
     pub(crate) hidden: Tensor,
     hidden_norm: Tensor,
-    pub(crate) logits: Tensor,
-    pub(crate) logits_last: Tensor,
-    pub(crate) sampler: SamplerScratch,
-    pub(crate) session_samplers: Vec<SamplerScratch>,
-    pub(crate) next_token: Tensor,
-    pub(crate) draws: Tensor,
     spec_tokens: Tensor,
     mtp_io: Tensor,
     mtp_emb: Tensor,
@@ -4241,24 +4246,18 @@ pub(crate) struct Glm53GraphScratch {
     draft_argmax_sums: Tensor,
     dflash2: Option<DFlash2Scratch>,
     dflash2_dequant: Tensor,
-    vocab: usize,
 }
 
 impl Glm53GraphScratch {
-    /// Allocates reusable scratch sized for GLM 5.3 Flash [`Config`] without
-    /// DFlash2 buffers.
-    #[allow(dead_code)]
-    pub(crate) fn new(ctx: &MetalContext, cfg: &Config) -> Result<Self> {
-        Self::new_with_dflash2(ctx, cfg, None)
-    }
-
-    /// Allocates reusable scratch sized for GLM 5.3 Flash [`Config`] and an
-    /// optional [`DFlash2Config`].
-    pub(crate) fn new_with_dflash2(
+    /// Allocates reusable scratch and the shared [`UnifiedScratch`] core sized
+    /// for GLM 5.3 Flash [`Config`], `max_batch`, and an optional
+    /// [`DFlash2Config`].
+    fn new_with_dflash2(
         ctx: &MetalContext,
         cfg: &Config,
+        max_batch: usize,
         df_cfg: Option<&DFlash2Config>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, UnifiedScratch)> {
         let dflash2 =
             df_cfg.map(|c| DFlash2Scratch::new(ctx, c, MAX_ROWS, None)).transpose()?;
         let dequant_numel = df_cfg.map_or(1, |c| {
@@ -4343,7 +4342,22 @@ impl Glm53GraphScratch {
         let s = cfg.indexer_selected_limit().next_multiple_of(8);
         let dsa = DsaScratch::new(ctx, cfg, m)?;
         let dsa_rows = (0..MAX_ROWS).map(|i| dsa.row(cfg, i)).collect::<Result<_>>()?;
-        let logits = f(MAX_ROWS * cfg.vocab)?;
+        let batch_tokens = u(m)?;
+        let batch_logits = f(MAX_ROWS * cfg.vocab)?;
+        let logits = batch_logits.view(0, &[cfg.vocab])?;
+        let batch_draws = u(MAX_ROWS)?;
+        let next_token = u(2)?;
+        let sampler = SamplerScratch::new(ctx, cfg.vocab)?;
+        let core = UnifiedScratch::from_parts(
+            cfg.vocab,
+            max_batch,
+            next_token,
+            logits,
+            batch_tokens,
+            batch_logits,
+            batch_draws,
+            sampler,
+        );
         let max_bf_width = [
             cfg.hidden,
             p,
@@ -4355,9 +4369,7 @@ impl Glm53GraphScratch {
         .into_iter()
         .max()
         .unwrap_or(0);
-        Ok(Self {
-            logits_last: logits.view(0, &[cfg.vocab])?,
-            tokens: u(m)?,
+        let scratch = Self {
             h: f(m * cfg.hc_dim())?,
             hc_partial: f(m * k::hc_mix_groups(cfg.hidden) * 25)?,
             split: f(m * cfg.hc_mix())?,
@@ -4407,11 +4419,6 @@ impl Glm53GraphScratch {
             )?,
             hidden: f(m * cfg.hidden)?,
             hidden_norm: f(m * cfg.hidden)?,
-            logits,
-            session_samplers: Vec::new(),
-            sampler: SamplerScratch::new(ctx, cfg.vocab)?,
-            next_token: u(2)?,
-            draws: u(MAX_ROWS)?,
             spec_tokens: u(MAX_ROWS)?,
             mtp_io: u(1 + MAX_DRAFTS)?,
             mtp_emb: f(cfg.hc_dim())?,
@@ -4426,46 +4433,15 @@ impl Glm53GraphScratch {
             draft_argmax_sums: f(ARGMAX_GROUPS)?,
             dflash2,
             dflash2_dequant,
-            vocab: cfg.vocab,
-        })
-    }
-
-    /// Stages a prefill or decode run's token IDs (at most [`PREFILL_CHUNK`]).
-    pub(crate) fn stage_tokens(&self, tokens: &[u32]) -> Result<()> {
-        check_tokens(tokens, self.vocab)?;
-        write_words(&self.tokens, tokens)
-    }
-
-    /// Stages a verify pass's rows: `pending`, then `drafts`.
-    pub(crate) fn stage_spec_tokens(&self, pending: u32, drafts: &[u32]) -> Result<()> {
-        let rows: Vec<u32> =
-            std::iter::once(pending).chain(drafts.iter().copied()).collect();
-        ensure!(rows.len() <= MAX_ROWS, "verify of {} rows", rows.len());
-        check_tokens(&rows, self.vocab)?;
-        write_words(&self.spec_tokens, &rows)
-    }
-
-    /// Stages the MTP chain's anchor token (clearing draft slots).
-    pub(crate) fn stage_mtp_token(&self, token: u32) -> Result<()> {
-        check_tokens(&[token], self.vocab)?;
-        write_words(&self.mtp_io, &[token])
-    }
-
-    /// Active sampler scratch.
-    #[allow(dead_code)]
-    pub(crate) fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
-    }
-
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.sampler.reset_counts();
+        };
+        Ok((scratch, core))
     }
 }
 
-/// Scratch wrapper implementing [`rows::BatchScratch`] for continuous batching
-/// through [`rows::DeviceGraph`].
+/// Scratch wrapper composing [`UnifiedScratch`] for continuous batching and
+/// single-step token/logit/sampler state through [`rows::DeviceGraph`].
 pub(crate) struct Glm53GraphBatchScratch {
+    pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Glm53GraphScratch,
 }
 
@@ -4474,66 +4450,99 @@ impl Glm53GraphBatchScratch {
     pub(crate) fn new(
         ctx: &MetalContext,
         exec: &Glm53GraphExec,
-        capacity: usize,
+        _capacity: usize,
     ) -> Result<Self> {
-        Ok(Self { scratch: exec.new_scratch(ctx, capacity)? })
+        let (scratch, core) = Glm53GraphScratch::new_with_dflash2(
+            ctx,
+            &exec.cfg,
+            exec.max_batch_rows(),
+            exec.dflash2.as_deref().map(|df| &df.config),
+        )?;
+        Ok(Self { core, scratch })
+    }
+
+    /// Stages a prefill or decode run's token IDs (at most [`PREFILL_CHUNK`]).
+    pub(crate) fn stage_tokens(&self, tokens: &[u32]) -> Result<()> {
+        check_tokens(tokens, self.core.vocab)?;
+        write_words(&self.core.batch_tokens, tokens)
+    }
+
+    /// Stages a verify pass's rows: `pending`, then `drafts`.
+    pub(crate) fn stage_spec_tokens(&self, pending: u32, drafts: &[u32]) -> Result<()> {
+        let rows: Vec<u32> =
+            std::iter::once(pending).chain(drafts.iter().copied()).collect();
+        ensure!(rows.len() <= MAX_ROWS, "verify of {} rows", rows.len());
+        check_tokens(&rows, self.core.vocab)?;
+        write_words(&self.scratch.spec_tokens, &rows)
+    }
+
+    /// Stages the MTP chain's anchor token (clearing draft slots).
+    pub(crate) fn stage_mtp_token(&self, token: u32) -> Result<()> {
+        check_tokens(&[token], self.core.vocab)?;
+        write_words(&self.scratch.mtp_io, &[token])
+    }
+
+    /// Active sampler scratch.
+    #[allow(dead_code)]
+    pub(crate) fn sampler(&self) -> &SamplerScratch {
+        &self.core.sampler
+    }
+
+    /// Resets penalty counts on the active sampler.
+    pub(crate) fn begin_request(&self) {
+        self.core.begin_request();
     }
 
     /// Shared I/O buffers used by [`rows::DeviceGraph`].
     pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::Buffers {
-            tokens: &self.scratch.tokens,
-            logits: &self.scratch.logits,
-            draws: &self.scratch.draws,
-        }
+        rows::BatchScratch::buffers(&self.core)
     }
 
     /// Returns the persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        self.scratch.session_samplers.get(slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 
     /// Ensures `slots` persistent session samplers exist.
     pub(crate) fn resize_session_slots(
         &mut self,
         ctx: &MetalContext,
-        exec: &Glm53GraphExec,
         slots: usize,
     ) -> Result<()> {
-        scheduling::resize_slots(&mut self.scratch.session_samplers, slots, || {
-            SamplerScratch::new(ctx, exec.cfg.vocab)
-        })
+        self.core.resize_session_slots(ctx, slots)
     }
 
     /// Moves sampler penalty counts between the engine slot and a batch slot.
     pub(crate) fn move_sampler_counts(
         &mut self,
         ctx: &MetalContext,
-        exec: &Glm53GraphExec,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
-        if let CountsSlot::Batch(i) = to
-            && self.scratch.session_samplers.get(i).is_none()
-            && i < exec.max_batch_rows()
-        {
-            self.resize_session_slots(ctx, exec, i + 1)?;
-        }
-        scheduling::swap_session_sampler(
-            &mut self.scratch.sampler,
-            &mut self.scratch.session_samplers,
-            from,
-            to,
-        )
+        self.core.move_sampler_counts(ctx, from, to)
+    }
+}
+
+impl ScratchApi for Glm53GraphBatchScratch {
+    fn next_token(&self) -> &Tensor {
+        ScratchApi::next_token(&self.core)
+    }
+
+    fn logits(&self) -> &Tensor {
+        ScratchApi::logits(&self.core)
+    }
+
+    fn begin_request(&self) {
+        self.core.begin_request();
     }
 }
 
 impl rows::BatchScratch for Glm53GraphBatchScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
-        Glm53GraphBatchScratch::buffers(self)
+        rows::BatchScratch::buffers(&self.core)
     }
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        Glm53GraphBatchScratch::sampler_at(self, slot)
+        rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
