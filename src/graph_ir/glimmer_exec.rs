@@ -35,11 +35,11 @@ use crate::engine::rows::{Layout, Run};
 use crate::engine::scheduling::DEFAULT_MAX_BATCH;
 use crate::engine::{
     CountsSlot, DraftRequest, LoadOptions, PrefixVisitor, Segment, VerifyBlock,
-    expect_layout_end,
+    VisionMode, VisionTower, expect_layout_end,
 };
 use crate::experts::expert_cache::plan;
 use crate::gguf::{GgmlType, Gguf, Mapped};
-use crate::glimmer::{ARCH, H, STOPS, VOCAB};
+use crate::glimmer::{ARCH, H, STOPS, VOCAB, vision};
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
@@ -538,6 +538,8 @@ pub(crate) struct GlimmerGraphScratch {
     probs: Tensor,
     #[cfg(target_os = "linux")]
     tree: TreeScratch,
+    soft_buf: Option<Tensor>,
+    soft_rows: Option<Tensor>,
 }
 
 impl GlimmerGraphScratch {
@@ -601,6 +603,8 @@ impl GlimmerGraphScratch {
             probs: f(VERIFY)?,
             #[cfg(target_os = "linux")]
             tree: TreeScratch::new(ctx)?,
+            soft_buf: None,
+            soft_rows: None,
         })
     }
 
@@ -618,6 +622,50 @@ impl GlimmerGraphScratch {
             "invalid Glimmer token id for vocab size {vocab_size}"
         );
         self.tokens.view(0, &[ids.len()])?.write_bytes(bytemuck::cast_slice(ids))
+    }
+
+    fn stage_soft(
+        &mut self,
+        ctx: &MetalContext,
+        embs: &[f32],
+        rows: &[u32],
+        h: usize,
+    ) -> Result<()> {
+        let n = rows.len();
+        ensure!(
+            n <= PREFILL_CHUNK,
+            "soft token count {n} exceeds prefill chunk {PREFILL_CHUNK}"
+        );
+        ensure!(
+            embs.len() == n * h,
+            "soft embeddings len {} != {} * {h}",
+            embs.len(),
+            n
+        );
+        if n == 0 {
+            return Ok(());
+        }
+        let need_f32 = PREFILL_CHUNK * h;
+        if self.soft_buf.as_ref().is_none_or(|t| t.numel() < need_f32) {
+            self.soft_buf = Some(Tensor::uninit(ctx, &[need_f32], DType::F32)?);
+        }
+        if self.soft_rows.as_ref().is_none_or(|t| t.numel() < PREFILL_CHUNK) {
+            self.soft_rows = Some(Tensor::uninit(ctx, &[PREFILL_CHUNK], DType::U32)?);
+        }
+        if let Some(buf) = self.soft_buf.as_ref() {
+            buf.view(0, &[n * h])?.write_bytes(bytemuck::cast_slice(embs))?;
+        }
+        if let Some(buf) = self.soft_rows.as_ref() {
+            buf.view(0, &[n])?.write_bytes(bytemuck::cast_slice(rows))?;
+        }
+        Ok(())
+    }
+
+    fn soft_tensors(&self, n: usize) -> Option<(&Tensor, &Tensor, usize)> {
+        if n == 0 {
+            return None;
+        }
+        Some((self.soft_buf.as_ref()?, self.soft_rows.as_ref()?, n))
     }
 }
 
@@ -708,6 +756,7 @@ pub(crate) struct GlimmerGraphExec {
     output: QWeight,
     norm: Tensor,
     buffers: Vec<Buffer>,
+    vision: Option<vision::GlimmerVision>,
     draft: Option<DFlash2Weights>,
     draft_gate: bool,
     queue_draft: bool,
@@ -1138,6 +1187,10 @@ impl GlimmerGraphExec {
         max_seq: usize,
         options: &LoadOptions,
     ) -> Result<Self> {
+        ensure!(
+            options.mmproj.is_none() || options.vision != VisionMode::Off,
+            "--mmproj cannot be combined with --vision off"
+        );
         let validated = validate_spec_gguf(spec, gguf).map_err(|report| {
             anyhow::anyhow!(
                 "invalid Muse Glimmer graph spec: {}",
@@ -1259,15 +1312,32 @@ impl GlimmerGraphExec {
                 (HashSet::new(), 0)
             };
 
+        let mmproj_path = if options.vision != VisionMode::Off {
+            match options.mmproj.as_ref() {
+                Some(p) => Some(p.clone()),
+                None => vision::find_mmproj_beside(&gguf.path, d.hidden_size)?,
+            }
+        } else {
+            None
+        };
         let limit = plan::memory_limit_with_extra(
             ctx,
             &gguf.path,
             options.memory_limit,
-            None,
+            mmproj_path.as_deref(),
             repack_extra_bytes,
         );
+        let mmproj_len = mmproj_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
         ensure!(
-            limit.is_none_or(|n| n >= gguf.file_len.saturating_add(repack_extra_bytes)),
+            limit.is_none_or(|n| {
+                n >= gguf
+                    .file_len
+                    .saturating_add(mmproj_len)
+                    .saturating_add(repack_extra_bytes)
+            }),
             "Glimmer weights alone exceed memory limit"
         );
 
@@ -1444,6 +1514,14 @@ impl GlimmerGraphExec {
             d.eos_token_ids.clone()
         };
 
+        let vision = mmproj_path
+            .as_deref()
+            .map(|p| {
+                vision::GlimmerVision::load(ctx, p, d.hidden_size)
+                    .with_context(|| format!("loading Glimmer mmproj {}", p.display()))
+            })
+            .transpose()?;
+
         let draft = if options.mtp_drafts > 0 {
             let explicit = options.dflash2.clone();
             let path = explicit.or_else(|| {
@@ -1472,6 +1550,7 @@ impl GlimmerGraphExec {
             output,
             norm,
             buffers,
+            vision,
             draft,
             draft_gate: crate::dflash2::draft_gate_env(),
             queue_draft: std::env::var("LILY_GLIMMER_QUEUE_DRAFT").as_deref()
@@ -1503,30 +1582,50 @@ impl GlimmerGraphExec {
             reserve: None,
         };
         if let Some(limit) = limit {
-            let before = ctx.current_allocated();
-            ensure!(
-                (before as u64) < limit,
-                "Glimmer weights alone exceed memory limit"
-            );
             let checkpoints = options.session_checkpoints.unwrap_or(
                 crate::serve::CHECKPOINTS_PER_SESSION
                     + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
             );
             let base_session =
                 model.session_cost(0, checkpoints.saturating_mul(model.window));
-            let scratch = plan::scratch_bytes(ctx, before, || {
-                GlimmerGraphScratch::new(ctx, &model)
-            })?;
-            let (context, reserve) = fit_context_for_limit(
-                limit,
-                before,
-                model.extra_resident_bytes(),
-                scratch,
-                base_session,
-                model.bytes_per_token(),
-                model.kv_dim,
-                model.max_seq,
-            )?;
+            let fit_for_model = |m: &Self| -> Result<(usize, u64)> {
+                let before = ctx.current_allocated();
+                ensure!(
+                    (before as u64) < limit,
+                    "Glimmer weights alone exceed memory limit"
+                );
+                let scratch = plan::scratch_bytes(ctx, before, || {
+                    GlimmerGraphScratch::new(ctx, m)
+                })?;
+                fit_context_for_limit(
+                    limit,
+                    before,
+                    m.ane_non_vulkan_bytes(),
+                    scratch,
+                    base_session,
+                    m.bytes_per_token(),
+                    m.kv_dim,
+                    m.max_seq,
+                )
+            };
+            let (context, reserve) = match fit_for_model(&model) {
+                Ok(fit) => fit,
+                Err(e)
+                    if model
+                        .vision
+                        .as_ref()
+                        .is_some_and(vision::GlimmerVision::has_auto_ane) =>
+                {
+                    eprintln!(
+                        "glimmer_ane_vision: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    if let Some(v) = model.vision.as_mut() {
+                        v.drop_ane();
+                    }
+                    fit_for_model(&model)?
+                }
+                Err(e) => return Err(e),
+            };
             model.max_seq = context;
             model.limit = Some(limit);
             model.reserve = Some(reserve);
@@ -1558,10 +1657,18 @@ impl GlimmerGraphExec {
         self.canonical
     }
 
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
+        self.vision.as_ref().map_or(0, vision::GlimmerVision::ane_non_vulkan_bytes)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
         let mut out: Vec<&GpuBuffer> =
             self.buffers.iter().map(std::rc::Rc::as_ref).collect();
+        if let Some(v) = &self.vision {
+            out.extend(v.weight_buffers().iter().map(std::rc::Rc::as_ref));
+        }
         if let Some(d) = &self.draft {
             out.extend(d.buffers.iter().map(std::rc::Rc::as_ref));
         }
@@ -1570,6 +1677,9 @@ impl GlimmerGraphExec {
 
     pub(crate) fn owned_weight_buffers(&self) -> Vec<Buffer> {
         let mut out = self.buffers.clone();
+        if let Some(v) = &self.vision {
+            out.extend_from_slice(v.weight_buffers());
+        }
         if let Some(d) = &self.draft {
             out.extend_from_slice(&d.buffers);
         }
@@ -1578,7 +1688,7 @@ impl GlimmerGraphExec {
 
     #[allow(dead_code)]
     pub(crate) fn extra_resident_bytes(&self) -> usize {
-        0
+        self.ane_non_vulkan_bytes()
     }
 
     #[allow(dead_code)]
@@ -1770,6 +1880,116 @@ impl GlimmerGraphExec {
         GlimmerGraphBatchScratch::new(ctx, self)
     }
 
+    /// Reports the loaded Glimmer vision tower metadata, if a companion
+    /// `mmproj` GGUF was mapped at load time.
+    pub(crate) fn vision_tower(&self) -> Option<VisionTower> {
+        let v = self.vision.as_ref()?;
+        let bytes = v.weight_buffers().iter().map(|b| b.length()).sum();
+        Some(VisionTower::Loaded { bytes, blocks: v.cfg.n_layer })
+    }
+
+    /// Encodes prepared multimodal items through the loaded Glimmer vision
+    /// tower, returning `(span, f32_embeds)` pairs sorted by `span.start`.
+    pub(crate) fn encode_media(
+        &self,
+        ctx: &MetalContext,
+        _scratch: &mut GlimmerGraphBatchScratch,
+        media: &[crate::engine::media::PreparedMedia],
+    ) -> Result<Vec<(crate::engine::media::MediaSpan, Vec<f32>)>> {
+        use crate::engine::media::MediaPayload;
+        let vision = self.vision.as_ref().context(
+            "Glimmer vision tower is not loaded (provide a companion mmproj GGUF)",
+        )?;
+        let mut out = Vec::new();
+        for item in media {
+            match &item.payload {
+                MediaPayload::Image(v) => {
+                    ensure!(
+                        item.spans.len() == 1,
+                        "expected 1 span for Glimmer image, got {}",
+                        item.spans.len()
+                    );
+                    let span = item.spans[0];
+                    let embs = vision.encode(ctx, v)?;
+                    ensure!(
+                        embs.len() == span.len * self.h,
+                        "Glimmer vision output len {} != {} * {}",
+                        embs.len(),
+                        span.len,
+                        self.h
+                    );
+                    out.push((span, embs));
+                }
+                MediaPayload::Audio(_) => {
+                    bail!("audio input is not supported by Glimmer");
+                }
+            }
+        }
+        out.sort_by_key(|(sp, _)| sp.start);
+        Ok(out)
+    }
+
+    /// Runs chunked multimodal prefill with soft-token embedding spans
+    /// (`media`, in full-prompt coordinates), stopping cleanly between chunks
+    /// when `stop()` returns true.
+    pub(crate) fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GlimmerGraphState,
+        scratch: &mut GlimmerGraphBatchScratch,
+        tokens: &[u32],
+        media: &[(crate::engine::media::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(!tokens.is_empty(), "empty Glimmer prefill");
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        let mut soft_f32: Vec<f32> = Vec::new();
+        let mut soft_rows: Vec<u32> = Vec::new();
+        prefill::chunks(tokens, PREFILL_CHUNK, stop, |part, _last| {
+            let cur = state.pos;
+            let chunk_end = cur + part.len();
+            soft_f32.clear();
+            soft_rows.clear();
+            for &(sp, embs) in media {
+                if sp.len == 0 || sp.end() <= cur || sp.start >= chunk_end {
+                    continue;
+                }
+                ensure!(
+                    embs.len() == sp.len * self.h,
+                    "media span {:?} embedding len {} != {} * {}",
+                    sp,
+                    embs.len(),
+                    sp.len,
+                    self.h
+                );
+                let ov_lo = sp.start.max(cur);
+                let ov_hi = sp.end().min(chunk_end);
+                for pos in ov_lo..ov_hi {
+                    soft_rows.push((pos - cur) as u32);
+                    let src = (pos - sp.start) * self.h;
+                    soft_f32.extend_from_slice(&embs[src..src + self.h]);
+                }
+            }
+            scratch.scratch.stage_tokens(part, self.vocab_size)?;
+            let n_soft = soft_rows.len();
+            if n_soft > 0 {
+                scratch.scratch.stage_soft(ctx, &soft_f32, &soft_rows, self.h)?;
+            }
+            let soft = scratch.scratch.soft_tensors(n_soft);
+            let layout = Layout::Sequence { state, len: part.len() };
+            self.forward_and_wait_with_soft(
+                ctx,
+                &layout,
+                &scratch.scratch,
+                &scratch.scratch.tokens,
+                0,
+                soft,
+            )?;
+            state.pos += part.len();
+            Ok(())
+        })
+    }
+
     /// Runs prefill over `tokens` in chunks of [`PREFILL_CHUNK`], returning the
     /// final token's logits when `logits` is true.
     pub(crate) fn prefill(
@@ -1841,10 +2061,7 @@ impl GlimmerGraphExec {
             self.canonical,
             "pipelined GPU decode requires canonical Muse Glimmer geometry"
         );
-        ensure!(
-            state.pos + 1 <= state.capacity(),
-            "Glimmer step exceeds cache capacity"
-        );
+        ensure!(state.pos < state.capacity(), "Glimmer step exceeds cache capacity");
         ensure!(
             out_logits.dtype() == DType::F32 && out_logits.numel() >= self.vocab_size,
             "out_logits must be F32 with at least {} elements",
@@ -1948,15 +2165,29 @@ impl GlimmerGraphExec {
         ids: &Tensor,
         logits: usize,
     ) -> Result<()> {
+        self.forward_and_wait_with_soft(ctx, layout, sc, ids, logits, None)
+    }
+
+    fn forward_and_wait_with_soft(
+        &self,
+        ctx: &MetalContext,
+        layout: &Layout<'_, GlimmerGraphState>,
+        sc: &GlimmerGraphScratch,
+        ids: &Tensor,
+        logits: usize,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+    ) -> Result<()> {
         if self.canonical {
             let p = ctx.begin_concurrent()?;
             if layout.len() <= VERIFY {
                 p.set_short();
             }
-            self.encode_canonical_rows(ctx, &p, layout, sc, ids, logits, None)?;
+            self.encode_canonical_rows_with_soft(
+                ctx, &p, layout, sc, ids, logits, None, soft,
+            )?;
             p.commit_wait()
         } else {
-            self.forward_compact(ctx, layout, sc, ids, logits)
+            self.forward_compact(ctx, layout, sc, ids, logits, soft)
         }
     }
 
@@ -2037,8 +2268,25 @@ impl GlimmerGraphExec {
         logits: usize,
         out_logits: Option<&Tensor>,
     ) -> Result<()> {
+        self.encode_canonical_rows_with_soft(
+            ctx, p, layout, sc, ids, logits, out_logits, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_canonical_rows_with_soft(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        layout: &Layout<'_, GlimmerGraphState>,
+        sc: &GlimmerGraphScratch,
+        ids: &Tensor,
+        logits: usize,
+        out_logits: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+    ) -> Result<()> {
         match layout {
-            Layout::Sequence { state, len } => self.encode_canonical_runs(
+            Layout::Sequence { state, len } => self.encode_canonical_runs_with_soft(
                 ctx,
                 p,
                 &[Run { state, offset: 0, len: *len }],
@@ -2048,6 +2296,7 @@ impl GlimmerGraphExec {
                 ids,
                 logits,
                 out_logits,
+                soft,
             ),
             Layout::Sessions(rows) if !rows.is_empty() && rows.len() <= VERIFY => {
                 let runs = std::array::from_fn::<_, VERIFY, _>(|i| Run {
@@ -2055,7 +2304,7 @@ impl GlimmerGraphExec {
                     offset: i,
                     len: 1,
                 });
-                self.encode_canonical_runs(
+                self.encode_canonical_runs_with_soft(
                     ctx,
                     p,
                     &runs[..rows.len()],
@@ -2065,6 +2314,7 @@ impl GlimmerGraphExec {
                     ids,
                     logits,
                     out_logits,
+                    soft,
                 )
             }
             Layout::Blocks(blocks) if !blocks.is_empty() && blocks.len() <= VERIFY => {
@@ -2080,7 +2330,7 @@ impl GlimmerGraphExec {
                     slot.len = len;
                     offset += len;
                 }
-                self.encode_canonical_runs(
+                self.encode_canonical_runs_with_soft(
                     ctx,
                     p,
                     &runs[..blocks.len()],
@@ -2090,11 +2340,12 @@ impl GlimmerGraphExec {
                     ids,
                     logits,
                     out_logits,
+                    soft,
                 )
             }
             _ => {
                 let runs: Vec<Run<'_, GlimmerGraphState>> = layout.runs().collect();
-                self.encode_canonical_runs(
+                self.encode_canonical_runs_with_soft(
                     ctx,
                     p,
                     &runs,
@@ -2104,6 +2355,7 @@ impl GlimmerGraphExec {
                     ids,
                     logits,
                     out_logits,
+                    soft,
                 )
             }
         }
@@ -2122,6 +2374,25 @@ impl GlimmerGraphExec {
         logits: usize,
         out_logits: Option<&Tensor>,
     ) -> Result<()> {
+        self.encode_canonical_runs_with_soft(
+            ctx, p, runs, m, is_blocks, sc, ids, logits, out_logits, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_canonical_runs_with_soft(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        runs: &[Run<'_, GlimmerGraphState>],
+        m: usize,
+        is_blocks: bool,
+        sc: &GlimmerGraphScratch,
+        ids: &Tensor,
+        logits: usize,
+        out_logits: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+    ) -> Result<()> {
         ensure!(
             (1..=PREFILL_CHUNK).contains(&m) && logits <= m.min(VERIFY),
             "invalid Glimmer run len={m} logits={logits}"
@@ -2139,6 +2410,10 @@ impl GlimmerGraphExec {
         let mode = self.gemv_mode();
         gemma4::embed(ctx, p, &self.embed, ids, &sc.y, m, 1.0)?;
         p.memory_barrier()?;
+        if let Some((soft_buf, dst_rows, n_soft)) = soft {
+            gemma4::scatter_soft(ctx, p, soft_buf, dst_rows, &sc.y, self.h, n_soft)?;
+            p.memory_barrier()?;
+        }
         inkling2::rms_norm(ctx, p, &sc.y, None, &sc.x, m, self.h, EMBED_NORM_EPS)?;
         p.memory_barrier()?;
         inkling2::rms_norm(
@@ -2366,6 +2641,7 @@ impl GlimmerGraphExec {
         sc: &GlimmerGraphScratch,
         ids: &Tensor,
         logits: usize,
+        soft: Option<(&Tensor, &Tensor, usize)>,
     ) -> Result<()> {
         let m = layout.len();
         ensure!(
@@ -2400,6 +2676,29 @@ impl GlimmerGraphExec {
             let p = ctx.begin_concurrent()?;
             gemma4::embed(ctx, &p, &self.embed, ids, &sc.y, m, 1.0)?;
             p.commit_wait()?;
+        }
+
+        if let Some((soft_buf, dst_rows, n_soft)) = soft {
+            if self.h.is_multiple_of(4) {
+                let p = ctx.begin_concurrent()?;
+                gemma4::scatter_soft(
+                    ctx, &p, soft_buf, dst_rows, &sc.y, self.h, n_soft,
+                )?;
+                p.commit_wait()?;
+            } else {
+                let rows = dst_rows.view(0, &[n_soft])?.to_u32()?;
+                let src = soft_buf.view(0, &[n_soft * self.h])?.to_f32()?;
+                for (i, &dst_row) in rows.iter().enumerate() {
+                    let row = dst_row as usize;
+                    ensure!(
+                        row < m,
+                        "soft token row {row} out of bounds for chunk len {m}"
+                    );
+                    sc.y.view(row * self.h, &[self.h])?.write_bytes(
+                        bytemuck::cast_slice(&src[i * self.h..(i + 1) * self.h]),
+                    )?;
+                }
+            }
         }
 
         let p = ctx.begin_concurrent()?;

@@ -529,17 +529,19 @@ fn tiny_level_floor_probe() {
         ("lv_copy1_params", 2560, 256, 4),
         ("lv_copy1_params", 10240, 256, 4),
     ];
-    let dispatch = |pass: &ComputePass<'_>, &(name, threads, tg, params): &(&'static str, usize, usize, usize)| {
-        let kernel = ctx.pipeline(name, "", MslVersion::V3_1).expect("kernel");
-        let params: Vec<&[u8]> = four[..params].iter().map(|p| &p[..]).collect();
-        pass.dispatch_at(
-            &kernel,
-            &[src.binding(), dst.binding()],
-            &params,
-            Grid::Threads { grid: (threads, 1, 1), threadgroup: (tg, 1, 1) },
-        )
-        .expect("dispatch");
-    };
+    let dispatch =
+        |pass: &ComputePass<'_>,
+         &(name, threads, tg, params): &(&'static str, usize, usize, usize)| {
+            let kernel = ctx.pipeline(name, "", MslVersion::V3_1).expect("kernel");
+            let params: Vec<&[u8]> = four[..params].iter().map(|p| &p[..]).collect();
+            pass.dispatch_at(
+                &kernel,
+                &[src.binding(), dst.binding()],
+                &params,
+                Grid::Threads { grid: (threads, 1, 1), threadgroup: (tg, 1, 1) },
+            )
+            .expect("dispatch");
+        };
     let span = |pass: ComputePass<'_>| {
         let done = pass.commit().expect("commit").wait_retain().expect("wait");
         let t = done.timing().expect("timing");
@@ -579,7 +581,8 @@ fn tiny_level_floor_probe() {
     let per = u32_bytes(8);
     let (size, stream_levels) = (4usize << 20, 64usize);
     let stream = |pass: &ComputePass<'_>, i: usize| {
-        let view = big.view(i * (bytes / stream_levels) / 4, &[size / 4]).expect("view");
+        let view =
+            big.view(i * (bytes / stream_levels) / 4, &[size / 4]).expect("view");
         pass.dispatch_at(
             &read,
             &[view.binding(), out.binding()],
@@ -661,7 +664,10 @@ fn level_shape_probe() {
                         &alu,
                         &[big.binding(), out.binding()],
                         &[&u32_bytes(n)],
-                        Grid::Threads { grid: (threads, 1, 1), threadgroup: (256, 1, 1) },
+                        Grid::Threads {
+                            grid: (threads, 1, 1),
+                            threadgroup: (256, 1, 1),
+                        },
                     )
                     .expect("dispatch");
                     pass.level_barrier(&[&out]).expect("barrier");
@@ -720,7 +726,12 @@ fn level_shape_probe() {
                 pass.dispatch_at(
                     &kernel,
                     &[view.binding(), out.binding()],
-                    &[&u32_bytes(rounds), &u32_bytes(alu), &u32_bytes(pre), &u32_bytes(fat)],
+                    &[
+                        &u32_bytes(rounds),
+                        &u32_bytes(alu),
+                        &u32_bytes(pre),
+                        &u32_bytes(fat),
+                    ],
                     Grid::Threads { grid: (threads, 1, 1), threadgroup: (256, 1, 1) },
                 )
                 .expect("dispatch");
@@ -776,11 +787,15 @@ fn small_kernels_chain_timing() {
     let cases: Vec<(&str, Run<'_>)> = vec![
         (
             "hc_inject_bf16 m=1",
-            Box::new(|p| hc_inject_bf16(&ctx, p, &hyper1, &branch1, &inj1, h, g).unwrap()),
+            Box::new(|p| {
+                hc_inject_bf16(&ctx, p, &hyper1, &branch1, &inj1, h, g).unwrap()
+            }),
         ),
         (
             "hc_inject_bf16 m=3",
-            Box::new(|p| hc_inject_bf16(&ctx, p, &hyper3, &branch3, &inj3, h, g).unwrap()),
+            Box::new(|p| {
+                hc_inject_bf16(&ctx, p, &hyper3, &branch3, &inj3, h, g).unwrap()
+            }),
         ),
         (
             "conv1d_step_bf16",
@@ -792,7 +807,9 @@ fn small_kernels_chain_timing() {
         ),
         (
             "copy_row_u32 3.1 MB state",
-            Box::new(|p| copy_row(&ctx, p, &mid, crate::kernels::Arg::Const(1), &st).unwrap()),
+            Box::new(|p| {
+                copy_row(&ctx, p, &mid, crate::kernels::Arg::Const(1), &st).unwrap()
+            }),
         ),
         (
             "copy_u32 hyper row",
@@ -804,16 +821,21 @@ fn small_kernels_chain_timing() {
         ),
         (
             "split_cols_bf16 m=3",
-            Box::new(|p| split_cols_bf16(&ctx, p, &split_src, &[&s0, &s1, &s2]).unwrap()),
+            Box::new(|p| {
+                split_cols_bf16(&ctx, p, &split_src, &[&s0, &s1, &s2]).unwrap()
+            }),
         ),
         (
             "rmsnorm_bf16 m=3",
-            Box::new(|p| rmsnorm_bf16(&ctx, p, &norm_x, &norm_w, &norm_out, 1e-6, 1.0).unwrap()),
+            Box::new(|p| {
+                rmsnorm_bf16(&ctx, p, &norm_x, &norm_w, &norm_out, 1e-6, 1.0).unwrap()
+            }),
         ),
         (
             "rmsnorm_grouped_bf16 m=3",
             Box::new(|p| {
-                rmsnorm_grouped_bf16(&ctx, p, &hyper3, &gn_w, &gn_out, h, g, 1e-6, 1.0).unwrap()
+                rmsnorm_grouped_bf16(&ctx, p, &hyper3, &gn_w, &gn_out, h, g, 1e-6, 1.0)
+                    .unwrap()
             }),
         ),
     ];
@@ -921,7 +943,8 @@ fn load_round_and_barrier_probe() {
             let pass = ctx.begin_concurrent().expect("pass");
             for i in 0..levels {
                 // A different part of the large region per level.
-                let at = if words > (1 << 20) { (i * 1_000_003) % (1 << 26) } else { 0 };
+                let at =
+                    if words > (1 << 20) { (i * 1_000_003) % (1 << 26) } else { 0 };
                 let view = big.view(at, &[words]).expect("view");
                 pass.dispatch_at(
                     &kernel,
@@ -940,8 +963,8 @@ fn load_round_and_barrier_probe() {
             let done = pass.commit().expect("commit").wait_retain().expect("wait");
             let t = done.timing().expect("timing");
             if round > 0 {
-                best[which] =
-                    best[which].min((t.gpu_end_secs - t.gpu_start_secs) / levels as f64);
+                best[which] = best[which]
+                    .min((t.gpu_end_secs - t.gpu_start_secs) / levels as f64);
             }
         }
     }
@@ -992,7 +1015,11 @@ fn subgroup_sum_order_probe() {
     pass.commit_wait().expect("commit");
     let got = out.to_f32().expect("read");
     fn tree(v: &[f32]) -> f32 {
-        if v.len() == 1 { v[0] } else { tree(&v[..v.len() / 2]) + tree(&v[v.len() / 2..]) }
+        if v.len() == 1 {
+            v[0]
+        } else {
+            tree(&v[..v.len() / 2]) + tree(&v[v.len() / 2..])
+        }
     }
     // Lanes i and i + n/2 first (a butterfly), then recursively.
     fn butterfly(v: &[f32]) -> f32 {
@@ -1015,7 +1042,8 @@ fn subgroup_sum_order_probe() {
             .count();
         let quad = (0..rows * 8)
             .filter(|&q| {
-                f(&x[q * 4..q * 4 + 4]).to_bits() == got[q / 8 * 16 + 1 + q % 8].to_bits()
+                f(&x[q * 4..q * 4 + 4]).to_bits()
+                    == got[q / 8 * 16 + 1 + q % 8].to_bits()
             })
             .count();
         eprintln!(
@@ -1025,9 +1053,13 @@ fn subgroup_sum_order_probe() {
     }
     // The subgroup sum from the quad sums, as an adjacent-pairs tree.
     let from_quads = (0..rows)
-        .filter(|&r| tree(&got[r * 16 + 1..r * 16 + 9]).to_bits() == got[r * 16].to_bits())
+        .filter(|&r| {
+            tree(&got[r * 16 + 1..r * 16 + 9]).to_bits() == got[r * 16].to_bits()
+        })
         .count();
-    eprintln!("tree of the eight quad sums equals the subgroup sum in {from_quads} of {rows} rows");
+    eprintln!(
+        "tree of the eight quad sums equals the subgroup sum in {from_quads} of {rows} rows"
+    );
 }
 
 /// What an instruction costs a thread (`lv_op_*`, eight dependent operations
@@ -1096,8 +1128,9 @@ fn instruction_cost_probe() {
                     let done =
                         pass.commit().expect("commit").wait_retain().expect("wait");
                     let timing = done.timing().expect("timing");
-                    t[k] = t[k]
-                        .min((timing.gpu_end_secs - timing.gpu_start_secs) / levels as f64);
+                    t[k] = t[k].min(
+                        (timing.gpu_end_secs - timing.gpu_start_secs) / levels as f64,
+                    );
                 }
             }
             per_round.push((t[1] - t[0]) / 128.0 * 1e9);
@@ -1277,7 +1310,9 @@ fn register_footprint_probe() {
     let src = Tensor::zeros(&ctx, &[1024], DType::F32).expect("src");
     let out = Tensor::zeros(&ctx, &[1024], DType::U32).expect("out");
     let levels = 64usize;
-    for (tgs, tg) in [(40usize, 256usize), (160, 256), (40, 640), (80, 640), (640, 32), (2560, 32)] {
+    for (tgs, tg) in
+        [(40usize, 256usize), (160, 256), (40, 640), (80, 640), (640, 32), (2560, 32)]
+    {
         for name in ["lv_fat0", "lv_fat32", "lv_fat64", "lv_fat96"] {
             let kernel = ctx.pipeline(name, "", MslVersion::V3_1).expect("kernel");
             let mut t = [f64::INFINITY; 2];
@@ -1289,7 +1324,10 @@ fn register_footprint_probe() {
                             &kernel,
                             &[src.binding(), out.binding()],
                             &[&u32_bytes(rounds)],
-                            Grid::Threadgroups { groups: (tgs, 1, 1), threadgroup: (tg, 1, 1) },
+                            Grid::Threadgroups {
+                                groups: (tgs, 1, 1),
+                                threadgroup: (tg, 1, 1),
+                            },
                         )
                         .expect("dispatch");
                         pass.level_barrier(&[&out]).expect("barrier");
@@ -1297,8 +1335,9 @@ fn register_footprint_probe() {
                     let done =
                         pass.commit().expect("commit").wait_retain().expect("wait");
                     let timing = done.timing().expect("timing");
-                    t[k] = t[k]
-                        .min((timing.gpu_end_secs - timing.gpu_start_secs) / levels as f64);
+                    t[k] = t[k].min(
+                        (timing.gpu_end_secs - timing.gpu_start_secs) / levels as f64,
+                    );
                 }
             }
             eprintln!(
@@ -1348,7 +1387,8 @@ fn threadgroup_mode_probe() {
                             pass.commit().expect("commit").wait_retain().expect("wait");
                         let timing = done.timing().expect("timing");
                         t[k] = t[k].min(
-                            (timing.gpu_end_secs - timing.gpu_start_secs) / levels as f64,
+                            (timing.gpu_end_secs - timing.gpu_start_secs)
+                                / levels as f64,
                         );
                     }
                 }
@@ -1380,12 +1420,14 @@ fn argmax_prob_matches_softmax_max() {
         let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let sum: f64 = x.iter().map(|&v| f64::from(v - max).exp()).sum();
         let tx = Tensor::from_f32(&ctx, &x, &[n]).expect("x");
-        let partials = Tensor::zeros(&ctx, &[ARGMAX_GROUPS * 2], DType::U32).expect("p");
+        let partials =
+            Tensor::zeros(&ctx, &[ARGMAX_GROUPS * 2], DType::U32).expect("p");
         let sums = Tensor::zeros(&ctx, &[ARGMAX_GROUPS], DType::F32).expect("sums");
         let out = Tensor::zeros(&ctx, &[1], DType::U32).expect("out");
         let prob = Tensor::zeros(&ctx, &[1], DType::F32).expect("prob");
         let pass = ctx.begin().expect("pass");
-        argmax_prob_f32(&ctx, &pass, &tx, &partials, &sums, &out, &prob).expect("argmax");
+        argmax_prob_f32(&ctx, &pass, &tx, &partials, &sums, &out, &prob)
+            .expect("argmax");
         pass.commit_wait().expect("commit");
         assert_eq!(out.to_u32().expect("out")[0] as usize, n / 5, "n {n}");
         let p = prob.to_f32().expect("prob")[0];

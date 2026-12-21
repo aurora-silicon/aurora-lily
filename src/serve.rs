@@ -1899,7 +1899,47 @@ fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
 }
 
 fn use_graph_ir_env() -> bool {
-    std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1")
+    if std::env::var("LILY_LEGACY_BACKEND").as_deref() == Ok("1") {
+        return false;
+    }
+    std::env::var("LILY_USE_GRAPH_IR").as_deref() != Ok("0")
+}
+
+/// Whether `model_dir` is a known generation directory checkpoint that
+/// [`crate::graph_ir::GraphModel`] loads directly without a `lily-graph.json`.
+fn has_builtin_graph_dir(model_dir: &Path, model_type: &str) -> bool {
+    if !model_dir.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if crate::mistral5::candidate(model_dir) || model_type == crate::mistral5::ARCH {
+        return true;
+    }
+    if matches!(
+        model_type,
+        "glm5_next"
+            | "deepseek_v4"
+            | "qwen4_exp"
+            | "qwen4_moe"
+            | crate::inkling2::config::ARCH_LOOP
+            | crate::inkling2::config::ARCH_PLAIN
+    ) {
+        return true;
+    }
+    if matches!(
+        model_type,
+        crate::qwen36::config::ARCH
+            | crate::qwen36::config::ARCH_DENSE
+            | "qwen3_5"
+            | "qwen3_5_text"
+            | "qwen3_5_moe"
+    ) {
+        return crate::qwen36::mlx::is_mlx_dir(model_dir);
+    }
+    if matches!(model_type, crate::gemma4::config::ARCH | "gemma4_text") {
+        return crate::gemma4::mlx::is_mlx_dir(model_dir);
+    }
+    false
 }
 
 /// Pure helper backing [`needs_auto_wire`] so tests can exercise both
@@ -1910,13 +1950,18 @@ pub(crate) fn needs_auto_wire_with(model_dir: &Path, force_graph: bool) -> bool 
     {
         return false;
     }
-    if force_graph {
-        return true;
+    if let Ok(arch) = checkpoint_model_type_with(model_dir, false) {
+        if EmbeddingBackend::identify(&arch).is_some() {
+            return false;
+        }
+        if force_graph {
+            return !has_builtin_graph_dir(model_dir, &arch);
+        }
+        if has_native_backend(model_dir, &arch) {
+            return false;
+        }
     }
-    !matches!(
-        checkpoint_model_type_with(model_dir, false),
-        Ok(arch) if has_native_backend(model_dir, &arch)
-    )
+    true
 }
 
 /// Whether `model_dir` is a directory without `lily-graph.json` that is not
@@ -1954,6 +1999,7 @@ pub(crate) fn checkpoint_model_type_with(
     let config = read_config(model_dir)?;
     let model_type = config
         .get("model_type")
+        .or_else(|| config.get("text_config").and_then(|t| t.get("model_type")))
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .with_context(|| {
@@ -1976,16 +2022,8 @@ pub(crate) fn checkpoint_model_type_with(
             ) {
                 return Ok(crate::graph_ir::ARCH.to_string());
             }
-        } else if matches!(
-            model_type.as_str(),
-            "glm5_next" | "deepseek_v4" | "qwen4_exp" | "qwen4_moe"
-        ) {
+        } else if has_builtin_graph_dir(model_dir, model_type.as_str()) {
             return Ok(crate::graph_ir::ARCH.to_string());
-        } else {
-            #[cfg(target_os = "linux")]
-            if crate::mistral5::candidate(model_dir) || model_type == "mistral5_nano" {
-                return Ok(crate::graph_ir::ARCH.to_string());
-            }
         }
     }
     Ok(model_type)
@@ -2157,15 +2195,6 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             options.mmproj.is_none(),
             "--mmproj cannot be combined with --vision off"
         );
-    }
-    if checkpoint_model_type(model_dir).ok().as_deref() == Some(crate::graph_ir::ARCH) {
-        return Ok(ImagePolicy {
-            limits,
-            available: Err("graph_ir does not support image inputs".to_owned()),
-            audio_available: Err("graph_ir does not support audio inputs".to_owned()),
-            mode: api::MediaMode::Qwen4,
-            memo: Default::default(),
-        });
     }
 
     if crate::gguf::is_gguf(model_dir) {

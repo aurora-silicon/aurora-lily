@@ -6207,7 +6207,7 @@ fn cmat_q8_0_ozaki_accuracy_and_row_invariance() {
     if !cfg!(target_os = "linux") || !ctx.matrix_units() {
         return;
     }
-    let mut rng = StdRng::seed_from_u64(0x02a1_980);
+    let mut rng = StdRng::seed_from_u64(0x002a_1980);
     let cols = 2048;
     let row_counts = [17usize, 32, 63, 64];
     let sets: Vec<_> = row_counts

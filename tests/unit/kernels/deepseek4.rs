@@ -495,20 +495,49 @@ fn attend_fused_case(m: usize, prompt: bool) {
     let want = zeros(&ctx, n, DType::BF16);
     let got = zeros(&ctx, n, out_dt);
     run(&ctx, |p| {
-        head_norm_rope(&ctx, p, &qa, &tt, pos0, m, heads, 512, 64, 1e-6, HeadOp::NormRope)
-            .unwrap();
+        head_norm_rope(
+            &ctx,
+            p,
+            &qa,
+            &tt,
+            pos0,
+            m,
+            heads,
+            512,
+            64,
+            1e-6,
+            HeadOp::NormRope,
+        )
+        .unwrap();
         p.memory_barrier().unwrap();
         let raw = RawWindow::MODEL;
-        attend_with(&ctx, p, &qa, &run_rows, &ring, rows, &sinks, &out, m, heads, pos0, raw, prompt)
-            .unwrap();
+        attend_with(
+            &ctx, p, &qa, &run_rows, &ring, rows, &sinks, &out, m, heads, pos0, raw,
+            prompt,
+        )
+        .unwrap();
         p.memory_barrier().unwrap();
-        head_norm_rope(&ctx, p, &out, &tt, pos0, m, heads, 512, 64, 0.0, HeadOp::InverseRope)
-            .unwrap();
+        head_norm_rope(
+            &ctx,
+            p,
+            &out,
+            &tt,
+            pos0,
+            m,
+            heads,
+            512,
+            64,
+            0.0,
+            HeadOp::InverseRope,
+        )
+        .unwrap();
         p.memory_barrier().unwrap();
         crate::kernels::glm53::to_bf16(&ctx, p, &out, &want, n).unwrap();
         let fuse = PromptFuse { table: &tt, t0: pos0, eps: 1e-6 };
-        attend_fused(&ctx, p, &qb, &run_rows, &ring, rows, &sinks, &got, m, heads, pos0, fuse)
-            .unwrap();
+        attend_fused(
+            &ctx, p, &qb, &run_rows, &ring, rows, &sinks, &got, m, heads, pos0, fuse,
+        )
+        .unwrap();
     });
     if prompt {
         // A bfloat step, or an f16 step of a query moving a score (the
@@ -554,7 +583,10 @@ fn attention_mu_sharp_scores() {
     rows[pos0 - 20] = dirs[2].iter().map(|&v| round_f16(0.8 * v)).collect();
     let ring: Vec<f32> = (0..128)
         .flat_map(|slot| {
-            (0..pos0).rev().find(|p| p % 128 == slot).map_or(vec![0.0; 512], |p| rows[p].clone())
+            (0..pos0)
+                .rev()
+                .find(|p| p % 128 == slot)
+                .map_or(vec![0.0; 512], |p| rows[p].clone())
         })
         .collect();
     let mut q = vec![0f32; m * heads * 512];
@@ -567,14 +599,17 @@ fn attention_mu_sharp_scores() {
     }
     let sinks = f32s(&mut rng, heads, -1.0, 2.0);
     let (tq, ts) = (tensor(&ctx, &q), tensor(&ctx, &sinks));
-    let (tring, trun) = (f16_tensor(&ctx, &ring), f16_tensor(&ctx, &rows[pos0..].concat()));
+    let (tring, trun) =
+        (f16_tensor(&ctx, &ring), f16_tensor(&ctx, &rows[pos0..].concat()));
     let tcomp = f16_tensor(&ctx, &comp.concat());
     let out = zeros(&ctx, m * heads * 512, DType::F32);
     let rows_arg = CompRows::All { cache: &tcomp, ratio };
     run(&ctx, |p| {
         let raw = RawWindow::MODEL;
-        attend_with(&ctx, p, &tq, &trun, &tring, rows_arg, &ts, &out, m, heads, pos0, raw, true)
-            .unwrap()
+        attend_with(
+            &ctx, p, &tq, &trun, &tring, rows_arg, &ts, &out, m, heads, pos0, raw, true,
+        )
+        .unwrap()
     });
     let got = out.to_f32().unwrap();
     let scale = 1.0 / (512f64).sqrt();
@@ -583,14 +618,21 @@ fn attention_mu_sharp_scores() {
         let p = pos0 + i;
         // The kernel's key order: the raw window by position, then the
         // compressed rows.
-        let mut keys: Vec<&[f32]> = (p + 1 - 128..=p).map(|x| rows[x].as_slice()).collect();
+        let mut keys: Vec<&[f32]> =
+            (p + 1 - 128..=p).map(|x| rows[x].as_slice()).collect();
         keys.extend(comp.iter().take((p + 1) / ratio).map(|c| c.as_slice()));
         for h in 0..heads {
             let qh = &q[(i * heads + h) * 512..(i * heads + h + 1) * 512];
             let q16: Vec<f32> = qh.iter().map(|&v| round_f16(v)).collect();
             let sc: Vec<f32> = keys
                 .iter()
-                .map(|k| (q16.iter().zip(*k).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>() * scale) as f32)
+                .map(|k| {
+                    (q16.iter()
+                        .zip(*k)
+                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                        .sum::<f64>()
+                        * scale) as f32
+                })
                 .collect();
             let (mut mx, mut l) = (-1e30f32, 0f32);
             let mut o = vec![0f64; 512];
@@ -615,7 +657,8 @@ fn attention_mu_sharp_scores() {
             let sink = sinks[h];
             let big = mx.max(sink);
             let g = (mx - big).exp() / (l * (mx - big).exp() + (sink - big).exp());
-            let want_half: Vec<f32> = o.iter().map(|&v| (v * f64::from(g)) as f32).collect();
+            let want_half: Vec<f32> =
+                o.iter().map(|&v| (v * f64::from(g)) as f32).collect();
             let want_f32 = r::sink_attention(qh, &keys, &sinks[h..=h], 512);
             let row = &got[(i * heads + h) * 512..(i * heads + h + 1) * 512];
             for d in 0..512 {
@@ -627,11 +670,14 @@ fn attention_mu_sharp_scores() {
     // The scores are sharp: the spiked heads' outputs are their spike keys.
     for (h, key) in [(0usize, &comp[5]), (2, &rows[pos0 - 20])] {
         let row = &got[h * 512..(h + 1) * 512];
-        let off = row.iter().zip(key.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let off =
+            row.iter().zip(key.iter()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         assert!(off < 0.05, "head {h} is not dominated by its spike ({off})");
     }
     // Measured 2026-11-15: 6.3e-6 and 4.6e-5.
-    eprintln!("sharp attention: max |error| against the half-P oracle {err_half:e}, against f32 {err_f32:e}");
+    eprintln!(
+        "sharp attention: max |error| against the half-P oracle {err_half:e}, against f32 {err_f32:e}"
+    );
     assert!(err_half <= 2e-5, "against the half-P oracle: {err_half}");
     assert!(err_f32 <= 2e-4, "against the f32 reference: {err_f32}");
 }
@@ -1007,18 +1053,66 @@ fn noncausal_block_attention_matches_cpu() {
             zeros(&ctx, m * heads * 512, DType::F32),
         );
         run(&ctx, |p| {
-            head_norm_rope(&ctx, p, &qa, &tt, pos0, m, heads, 512, 64, 1e-6, HeadOp::NormRope)
-                .unwrap();
+            head_norm_rope(
+                &ctx,
+                p,
+                &qa,
+                &tt,
+                pos0,
+                m,
+                heads,
+                512,
+                64,
+                1e-6,
+                HeadOp::NormRope,
+            )
+            .unwrap();
             p.memory_barrier().unwrap();
-            attend(&ctx, p, &qa, &trun, &tring, CompRows::None, &tsinks, &sep, m, heads, pos0, raw)
-                .unwrap();
+            attend(
+                &ctx,
+                p,
+                &qa,
+                &trun,
+                &tring,
+                CompRows::None,
+                &tsinks,
+                &sep,
+                m,
+                heads,
+                pos0,
+                raw,
+            )
+            .unwrap();
             p.memory_barrier().unwrap();
-            head_norm_rope(&ctx, p, &sep, &tt, pos0, m, heads, 512, 64, 0.0, HeadOp::InverseRope)
-                .unwrap();
+            head_norm_rope(
+                &ctx,
+                p,
+                &sep,
+                &tt,
+                pos0,
+                m,
+                heads,
+                512,
+                64,
+                0.0,
+                HeadOp::InverseRope,
+            )
+            .unwrap();
             let fuse = PromptFuse { table: &tt, t0: pos0, eps: 1e-6 };
             attend_fused_raw(
-                &ctx, p, &qb, &trun, &tring, CompRows::None, &tsinks, &fused, m, heads, pos0,
-                raw, fuse,
+                &ctx,
+                p,
+                &qb,
+                &trun,
+                &tring,
+                CompRows::None,
+                &tsinks,
+                &fused,
+                m,
+                heads,
+                pos0,
+                raw,
+                fuse,
             )
             .unwrap();
         });

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::bf16;
+use half::{bf16, f16};
 
 use crate::gguf::{self, GgmlType, Gguf};
 use crate::graph_ir::spec::{
@@ -794,6 +794,9 @@ struct GdnTiledScratch {
     c_f32: Tensor,
     o_f32: Tensor,
     y_bf16: Tensor,
+    /// BF16 staging buffer so affine weights can run tiled GPU GDN prefill
+    /// (`m > DENSE_SMALLM_THRESHOLD`) via `gemm_quant_bf16_nt` + `cast_bf16_to_f32`.
+    proj_bf16: Tensor,
     /// Optional staging for `qwen36::gdn` chunked WY matrix-unit prefill.
     gchunk: Option<[Tensor; 5]>,
     gchunk_max_m: usize,
@@ -866,6 +869,14 @@ impl GdnScratch {
                 y_bf16: Tensor::zeros(
                     ctx,
                     &[PREFILL_CHUNK, cfg.max_v_dim],
+                    DType::BF16,
+                )?,
+                proj_bf16: Tensor::zeros(
+                    ctx,
+                    &[
+                        PREFILL_CHUNK,
+                        cfg.max_qkv_dim.max(cfg.max_v_dim).max(cfg.max_v_heads).max(1),
+                    ],
                     DType::BF16,
                 )?,
                 gchunk,
@@ -1618,12 +1629,44 @@ impl LoadedGraph {
         ckpt: Checkpoint,
         spec: &ModelGraphSpec,
     ) -> Result<Self> {
+        Self::load_inner(ctx, ckpt, spec, &GraphLoadOptions::default(), false)
+    }
+
+    /// Optimizes and loads a Qwen3.5/3.6 (or general safetensors/MLX)
+    /// checkpoint directory described by `spec` with strict tensor coverage
+    /// and optional DFlash2 speculative drafter configuration.
+    ///
+    /// Note: `AneDenseFfn::maybe_load` currently accepts GGUF checkpoints only,
+    /// so `options.enable_ane` is a no-op for safetensors/MLX directories.
+    pub(crate) fn load_mlx_with_options(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: ModelGraphSpec,
+        options: &GraphLoadOptions,
+    ) -> Result<Self> {
+        let ckpt = Checkpoint::open(dir)?;
+        let opt = crate::graph_ir::optimize::optimize_spec(&spec, &ckpt);
+        Self::load_inner(ctx, ckpt, &opt, options, true)
+    }
+
+    fn load_inner(
+        ctx: &MetalContext,
+        ckpt: Checkpoint,
+        spec: &ModelGraphSpec,
+        options: &GraphLoadOptions,
+        strict_coverage: bool,
+    ) -> Result<Self> {
         Self::ensure_generic_runner_supported(spec)?;
+        let skip_refs: Vec<&str> = if strict_coverage {
+            spec.skip_prefixes.iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
         let loader = Loader::new(
             ctx,
             ckpt,
             crate::config::QuantizationConfig { group_size: 64, bits: 4 },
-            &[],
+            &skip_refs,
             Box::new(|_| 4),
         )
         .with_inferred_bits();
@@ -1632,6 +1675,7 @@ impl LoadedGraph {
 
         let h = spec.dims.hidden_size;
         let vocab = spec.dims.vocab_size;
+        let mut max_dequant_elems = h * h;
 
         // Load embeddings (BF16 or MLX affine).
         let embed_base = strip_weight_suffix(&spec.embeddings.embed_tokens);
@@ -1678,7 +1722,11 @@ impl LoadedGraph {
 
         let lm_head = if let Some(ref head_name) = spec.embeddings.lm_head {
             let base = strip_weight_suffix(head_name);
-            Some(load_linear_any(ctx, &loader, &[base], vocab, h)?)
+            let w = load_linear_any(ctx, &loader, &[base], vocab, h)?;
+            if !is_plain_bf16_linear(&w) {
+                max_dequant_elems = max_dequant_elems.max(vocab.saturating_mul(h));
+            }
+            Some(w)
         } else {
             None
         };
@@ -1687,7 +1735,6 @@ impl LoadedGraph {
         let mut kv_shapes = Vec::new();
         let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
         let mut gdn_shapes = Vec::new();
-        let mut max_dequant_elems = h * h;
         let mut max_linear_k = h;
         let mut max_fused_out = 1usize;
         let mut max_out_features = 0usize;
@@ -1959,55 +2006,58 @@ impl LoadedGraph {
                         let gdn_index = gdn_shapes.len();
                         gdn_shapes.push((qkv_dim, *conv_kernel, *v_heads, *head_dim));
                         has_gdn = true;
-                        gdn_scratch_cfg.record(
-                            qkv_dim,
-                            v_dim,
-                            *k_heads,
-                            *v_heads,
-                            *head_dim,
-                            *conv_kernel,
-                            *tiled_key_heads,
-                        );
                         let qkv_f = expand_layer_template(qkv_weight, layer_idx);
                         let gate_f = expand_layer_template(gate_weight, layer_idx);
                         let alpha_f = expand_layer_template(alpha_weight, layer_idx);
                         let beta_f = expand_layer_template(beta_weight, layer_idx);
                         let out_f = expand_layer_template(out_weight, layer_idx);
-                        let qkv = load_linear_any(
+                        let mut qkv = load_linear_any(
                             ctx,
                             &loader,
                             &[strip_weight_suffix(&qkv_f)],
                             qkv_dim,
                             h,
                         )?;
-                        let gate = load_linear_any(
+                        let mut gate = load_linear_any(
                             ctx,
                             &loader,
                             &[strip_weight_suffix(&gate_f)],
                             v_dim,
                             h,
                         )?;
-                        let alpha = load_linear_any(
+                        let mut alpha = load_linear_any(
                             ctx,
                             &loader,
                             &[strip_weight_suffix(&alpha_f)],
                             *v_heads,
                             h,
                         )?;
-                        let beta = load_linear_any(
+                        let mut beta = load_linear_any(
                             ctx,
                             &loader,
                             &[strip_weight_suffix(&beta_f)],
                             *v_heads,
                             h,
                         )?;
-                        let out = load_linear_any(
+                        let mut out = load_linear_any(
                             ctx,
                             &loader,
                             &[strip_weight_suffix(&out_f)],
                             h,
                             v_dim,
                         )?;
+                        for (lw, rows, cols) in [
+                            (&qkv, qkv_dim, h),
+                            (&gate, v_dim, h),
+                            (&alpha, *v_heads, h),
+                            (&beta, *v_heads, h),
+                            (&out, h, v_dim),
+                        ] {
+                            if !is_plain_bf16_linear(lw) {
+                                max_dequant_elems =
+                                    max_dequant_elems.max(rows.saturating_mul(cols));
+                            }
+                        }
                         max_linear_k = max_linear_k.max(v_dim);
                         max_out_features = max_out_features
                             .max(qkv_dim)
@@ -2019,7 +2069,7 @@ impl LoadedGraph {
                             loader.checkpoint().meta(&conv_name).or_else(|| {
                                 loader.checkpoint().meta(&format!("{conv_name}.weight"))
                             });
-                        let conv_is_channel_major = conv_meta.is_some_and(|meta| {
+                        let mut conv_is_channel_major = conv_meta.is_some_and(|meta| {
                             let non_one: Vec<usize> = meta
                                 .shape
                                 .iter()
@@ -2028,26 +2078,93 @@ impl LoadedGraph {
                                 .collect();
                             non_one == [qkv_dim, *conv_kernel]
                         });
-                        let conv_w =
-                            load_norm_bf16(ctx, &loader, &conv_name)?.to_f32()?;
-                        let ssm_a = load_norm_bf16(
-                            ctx,
+                        let mut conv_w = load_f32_vec(&loader, &conv_name)?;
+                        let mut ssm_a = load_f32_vec(
                             &loader,
                             &expand_layer_template(ssm_a, layer_idx),
-                        )?
-                        .to_f32()?;
-                        let dt_bias = load_norm_bf16(
-                            ctx,
+                        )?;
+                        let mut dt_bias = load_f32_vec(
                             &loader,
                             &expand_layer_template(dt_bias, layer_idx),
-                        )?
-                        .to_f32()?;
-                        let norm_w = load_norm_bf16(
-                            ctx,
+                        )?;
+                        let norm_w = load_f32_vec(
                             &loader,
                             &expand_layer_template(norm_weight, layer_idx),
-                        )?
-                        .to_f32()?;
+                        )?;
+                        // Losslessly reorder HF/MLX grouped value heads into
+                        // tiled order on load so `qwen36::gdn` handles decode,
+                        // WY chunked prefill, odd `v_heads` batching, and
+                        // DFlash2 rollback snapshots natively.
+                        let mut loaded_tiled_key_heads = *tiled_key_heads;
+                        if !loaded_tiled_key_heads
+                            && can_permute_gdn_to_tiled(
+                                &qkv,
+                                &gate,
+                                &alpha,
+                                &beta,
+                                &out,
+                                *k_heads,
+                                *v_heads,
+                                *head_dim,
+                                *conv_kernel,
+                            )
+                        {
+                            let kd = k_heads * head_dim;
+                            qkv = permute_linear_rows(
+                                ctx,
+                                qkv,
+                                2 * kd,
+                                *k_heads,
+                                *v_heads,
+                                *head_dim,
+                            )?;
+                            gate = permute_linear_rows(
+                                ctx, gate, 0, *k_heads, *v_heads, *head_dim,
+                            )?;
+                            alpha = permute_linear_rows(
+                                ctx, alpha, 0, *k_heads, *v_heads, 1,
+                            )?;
+                            beta = permute_linear_rows(
+                                ctx, beta, 0, *k_heads, *v_heads, 1,
+                            )?;
+                            out = permute_linear_cols(
+                                ctx, out, *k_heads, *v_heads, *head_dim,
+                            )?;
+                            conv_w = permute_conv_to_tiled(
+                                conv_w,
+                                &mut conv_is_channel_major,
+                                *k_heads,
+                                *v_heads,
+                                *head_dim,
+                                *conv_kernel,
+                            )?;
+                            if *v_heads != *k_heads {
+                                ssm_a = (0..*v_heads)
+                                    .map(|t| {
+                                        ssm_a[crate::qwen36::mlx::v_head_src(
+                                            t, *k_heads, *v_heads,
+                                        )]
+                                    })
+                                    .collect();
+                                dt_bias = (0..*v_heads)
+                                    .map(|t| {
+                                        dt_bias[crate::qwen36::mlx::v_head_src(
+                                            t, *k_heads, *v_heads,
+                                        )]
+                                    })
+                                    .collect();
+                            }
+                            loaded_tiled_key_heads = true;
+                        }
+                        gdn_scratch_cfg.record(
+                            qkv_dim,
+                            v_dim,
+                            *k_heads,
+                            *v_heads,
+                            *head_dim,
+                            *conv_kernel,
+                            loaded_tiled_key_heads,
+                        );
                         let gdn = build_loaded_gdn(
                             ctx,
                             qkv,
@@ -2066,7 +2183,7 @@ impl LoadedGraph {
                             *conv_kernel,
                             *eps,
                             *ssm_a_is_neg_exp,
-                            *tiled_key_heads,
+                            loaded_tiled_key_heads,
                         )?;
                         LoadedOp::GdnBlock {
                             gdn_index,
@@ -2121,8 +2238,21 @@ impl LoadedGraph {
                             layer_idx,
                         ))
                         .to_string();
-                        let router =
-                            load_linear_any(ctx, &loader, &[&r_base], *num_experts, h)?;
+                        let router = if strict_coverage {
+                            load_linear_f32_or_affine(
+                                ctx,
+                                &loader,
+                                &r_base,
+                                *num_experts,
+                                h,
+                            )?
+                        } else {
+                            load_linear_any(ctx, &loader, &[&r_base], *num_experts, h)?
+                        };
+                        if !is_plain_bf16_linear(&router) {
+                            max_dequant_elems =
+                                max_dequant_elems.max(num_experts.saturating_mul(h));
+                        }
                         max_out_features = max_out_features.max(*num_experts);
                         let expert_gate = load_linear_any(
                             ctx,
@@ -2166,31 +2296,25 @@ impl LoadedGraph {
                                         m.shape[..m.shape.len() - 1].iter().product()
                                     })
                                     .unwrap_or(*intermediate_size);
+                                let sg_w =
+                                    load_linear_any(ctx, &loader, &[sg_b], s_inter, h)?;
+                                let su_w =
+                                    load_linear_any(ctx, &loader, &[su_b], s_inter, h)?;
+                                let sd_w =
+                                    load_linear_any(ctx, &loader, &[sd_b], h, s_inter)?;
+                                for (lw, rows, cols) in [
+                                    (&sg_w, s_inter, h),
+                                    (&su_w, s_inter, h),
+                                    (&sd_w, h, s_inter),
+                                ] {
+                                    if !is_plain_bf16_linear(lw) {
+                                        max_dequant_elems = max_dequant_elems
+                                            .max(rows.saturating_mul(cols));
+                                    }
+                                }
                                 max_linear_k = max_linear_k.max(s_inter);
                                 max_out_features = max_out_features.max(s_inter).max(h);
-                                (
-                                    Some(load_linear_any(
-                                        ctx,
-                                        &loader,
-                                        &[sg_b],
-                                        s_inter,
-                                        h,
-                                    )?),
-                                    Some(load_linear_any(
-                                        ctx,
-                                        &loader,
-                                        &[su_b],
-                                        s_inter,
-                                        h,
-                                    )?),
-                                    Some(load_linear_any(
-                                        ctx,
-                                        &loader,
-                                        &[sd_b],
-                                        h,
-                                        s_inter,
-                                    )?),
-                                )
+                                (Some(sg_w), Some(su_w), Some(sd_w))
                             }
                             _ => (None, None, None),
                         };
@@ -2199,7 +2323,17 @@ impl LoadedGraph {
                                 let seg_f = expand_layer_template(seg, layer_idx);
                                 let seg_b = strip_weight_suffix(&seg_f);
                                 max_out_features = max_out_features.max(1);
-                                Some(load_linear_any(ctx, &loader, &[seg_b], 1, h)?)
+                                let w = if strict_coverage {
+                                    load_linear_f32_or_affine(
+                                        ctx, &loader, seg_b, 1, h,
+                                    )?
+                                } else {
+                                    load_linear_any(ctx, &loader, &[seg_b], 1, h)?
+                                };
+                                if !is_plain_bf16_linear(&w) {
+                                    max_dequant_elems = max_dequant_elems.max(h);
+                                }
+                                Some(w)
                             }
                             None => None,
                         };
@@ -2232,6 +2366,9 @@ impl LoadedGraph {
             layers.push(LoadedLayer { ops });
         }
 
+        if strict_coverage {
+            loader.finish()?;
+        }
         let shards: BTreeSet<&Path> = loader
             .checkpoint()
             .names()
@@ -2275,9 +2412,79 @@ impl LoadedGraph {
             #[cfg(target_os = "linux")]
             ane_attn_norms: Vec::new(),
         };
-        let max_spec_rows = graph.max_spec_verify_rows(ctx);
-        graph.verify_max_drafts = max_spec_rows.saturating_sub(1);
+        graph.attach_dflash2(ctx, h, vocab, options)?;
         Ok(graph)
+    }
+
+    fn attach_dflash2(
+        &mut self,
+        ctx: &MetalContext,
+        h: usize,
+        vocab: usize,
+        options: &GraphLoadOptions,
+    ) -> Result<()> {
+        let max_spec_rows = self.max_spec_verify_rows(ctx);
+        self.verify_max_drafts = max_spec_rows.saturating_sub(1);
+        let dflash2_dir = if options.draft_depth > 0 && self.verify_max_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            if options.draft_depth > 0
+                && (options.dflash2.is_some()
+                    || crate::dflash2::dflash2_dir_from_env().is_some())
+            {
+                eprintln!(
+                    "graph_ir: disabling DFlash2 (GDN rollback requires tiled GPU GDN layers)"
+                );
+            }
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        let dflash2 = if let Some(df_dir) = &dflash2_dir {
+            let target_info = crate::dflash2::DFlash2TargetInfo {
+                hidden_size: h,
+                vocab_size: vocab,
+                valid_vocab_size: vocab,
+                num_hidden_layers: self.spec.dims.num_layers,
+                allow_final_norm_tap: false,
+            };
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                options.constrained_memory && !ctx.matrix_units(),
+            );
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                df_dir,
+                target_info,
+                pack,
+            )?;
+            let kind = if df.config.is_v2 { "dflash2" } else { "dflash" };
+            eprintln!(
+                "graph_ir {kind}: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            Some(Box::new(df))
+        } else {
+            None
+        };
+        let draft_depth = match &dflash2 {
+            Some(df) => {
+                let cap = df.config.max_drafts().min(self.verify_max_drafts);
+                if cap == 0 { 0 } else { options.draft_depth.clamp(1, cap) }
+            }
+            None => 0,
+        };
+        self.dflash2 = dflash2;
+        self.draft_depth = draft_depth;
+        Ok(())
     }
 
     /// Loads all weights described by `spec` directly from a GGUF file onto `ctx`,
@@ -2302,6 +2509,7 @@ impl LoadedGraph {
             gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?;
         let h = spec.dims.hidden_size;
         let vocab = spec.dims.vocab_size;
+        let mut max_dequant_elems = h * h;
 
         let embed_q =
             load_gguf_qweight(gguf, &mapped, &spec.embeddings.embed_tokens, vocab, h)?;
@@ -2318,7 +2526,6 @@ impl LoadedGraph {
         let mut kv_shapes = Vec::new();
         let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
         let mut gdn_shapes = Vec::new();
-        let mut max_dequant_elems = h * h;
         let mut max_linear_k = h;
         let mut max_fused_out = 1usize;
         let mut max_out_features = 0usize;
@@ -3050,67 +3257,7 @@ impl LoadedGraph {
             #[cfg(target_os = "linux")]
             ane_attn_norms,
         };
-        let max_spec_rows = graph.max_spec_verify_rows(ctx);
-        graph.verify_max_drafts = max_spec_rows.saturating_sub(1);
-        let dflash2_dir = if options.draft_depth > 0 && graph.verify_max_drafts > 0 {
-            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
-        } else {
-            if options.draft_depth > 0
-                && (options.dflash2.is_some()
-                    || crate::dflash2::dflash2_dir_from_env().is_some())
-            {
-                eprintln!(
-                    "graph_ir: disabling DFlash2 (GDN rollback requires tiled GPU GDN layers)"
-                );
-            }
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        if dflash2_dir.is_some() {
-            bail!(
-                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
-            );
-        }
-        let dflash2 = if let Some(df_dir) = &dflash2_dir {
-            let target_info = crate::dflash2::DFlash2TargetInfo {
-                hidden_size: h,
-                vocab_size: vocab,
-                valid_vocab_size: vocab,
-                num_hidden_layers: spec.dims.num_layers,
-                allow_final_norm_tap: false,
-            };
-            let pack = crate::dflash2::resolve_dflash2_pack(
-                options.constrained_memory && !ctx.matrix_units(),
-            );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx,
-                df_dir,
-                target_info,
-                pack,
-            )?;
-            let kind = if df.config.is_v2 { "dflash2" } else { "dflash" };
-            eprintln!(
-                "graph_ir {kind}: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB) from {}",
-                df.config.num_hidden_layers,
-                df.config.block_size,
-                df.config.sliding_window,
-                pack.label(),
-                df.bytes as f64 / (1024.0 * 1024.0),
-                df_dir.display(),
-            );
-            Some(Box::new(df))
-        } else {
-            None
-        };
-        let draft_depth = match &dflash2 {
-            Some(df) => {
-                let cap = df.config.max_drafts().min(graph.verify_max_drafts);
-                if cap == 0 { 0 } else { options.draft_depth.clamp(1, cap) }
-            }
-            None => 0,
-        };
-        graph.dflash2 = dflash2;
-        graph.draft_depth = draft_depth;
+        graph.attach_dflash2(ctx, h, vocab, options)?;
         Ok(graph)
     }
 
@@ -6748,6 +6895,85 @@ fn load_norm_bf16(
     loader.tensor_bf16(&resolved)
 }
 
+fn is_plain_bf16_linear(w: &LinearWeights) -> bool {
+    matches!(w, LinearWeights::Gguf(gw) if gw.parts.len() == 1 && gw.parts[0].ty == GgmlType::Bf16)
+}
+
+/// Reads a BF16, F16, or F32 safetensors tensor directly into host `Vec<f32>`
+/// without losing precision to a BF16 round-trip.
+fn load_f32_vec(loader: &Loader<'_>, name: &str) -> Result<Vec<f32>> {
+    let resolved = if loader.checkpoint().meta(name).is_some() {
+        name.to_string()
+    } else {
+        format!("{name}.weight")
+    };
+    loader.mark_consumed(&resolved);
+    let ckpt = loader.checkpoint();
+    let meta = ckpt
+        .meta(&resolved)
+        .with_context(|| format!("tensor {resolved} not in checkpoint"))?;
+    let bytes = ckpt.read(&resolved)?;
+    match meta.dtype {
+        SafetensorsDType::F32 => Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()),
+        SafetensorsDType::BF16 => Ok(bytes
+            .chunks_exact(2)
+            .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect()),
+        SafetensorsDType::F16 => Ok(bytes
+            .chunks_exact(2)
+            .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect()),
+        ref other => {
+            bail!("{resolved} has dtype {other:?}, expected BF16, F16, or F32")
+        }
+    }
+}
+
+/// Loads an MLX quantized linear weight, or widens an unquantized BF16/F16/F32
+/// matrix to `GgmlType::F32` (matching `src/qwen36/mlx.rs` for MoE routers and
+/// `shared_expert_gate`).
+fn load_linear_f32_or_affine(
+    ctx: &MetalContext,
+    loader: &Loader<'_>,
+    base: &str,
+    out_rows: usize,
+    in_cols: usize,
+) -> Result<LinearWeights> {
+    if loader.checkpoint().meta(&format!("{base}.scales")).is_some() {
+        let lw = loader.linear(&[base], in_cols)?;
+        ensure!(
+            lw.out_features() == out_rows && lw.in_features() == in_cols,
+            "{base}: loaded [{}, {}] != expected [{out_rows}, {in_cols}]",
+            lw.out_features(),
+            lw.in_features()
+        );
+        return Ok(lw);
+    }
+    let w_name = format!("{base}.weight");
+    let meta = loader
+        .checkpoint()
+        .meta(&w_name)
+        .with_context(|| format!("missing tensor {w_name}"))?;
+    ensure!(
+        meta.shape.len() >= 2,
+        "{w_name} shape {:?} must have rank >= 2",
+        meta.shape
+    );
+    let rows: usize = meta.shape[..meta.shape.len() - 1].iter().product();
+    let cols = *meta.shape.last().context("rank >= 2")?;
+    ensure!(
+        rows == out_rows && cols == in_cols,
+        "{w_name}: [{rows}, {cols}] != expected [{out_rows}, {in_cols}]"
+    );
+    let vals = load_f32_vec(loader, &w_name)?;
+    let t = Tensor::from_f32(ctx, &vals, &[out_rows, in_cols])?;
+    let q = QWeight::new(t, GgmlType::F32, in_cols, out_rows)?;
+    Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
+}
+
 fn load_linear_any(
     ctx: &MetalContext,
     loader: &Loader<'_>,
@@ -6769,6 +6995,48 @@ fn load_linear_any(
         return Ok(lw);
     }
     if bases.len() == 1 {
+        let w_name = format!("{}.weight", bases[0]);
+        let meta = loader
+            .checkpoint()
+            .meta(&w_name)
+            .with_context(|| format!("missing tensor {w_name}"))?;
+        if meta.dtype == SafetensorsDType::F32 {
+            ensure!(
+                meta.shape.len() >= 2,
+                "{w_name} shape {:?} must have rank >= 2",
+                meta.shape
+            );
+            let rows: usize = meta.shape[..meta.shape.len() - 1].iter().product();
+            let cols = *meta.shape.last().context("rank >= 2")?;
+            ensure!(
+                rows == out_rows && cols == in_cols,
+                "{w_name}: [{rows}, {cols}] != expected [{out_rows}, {in_cols}]"
+            );
+            loader.mark_consumed(&w_name);
+            let raw = loader.checkpoint().read(&w_name)?;
+            ensure!(
+                raw.len() == out_rows * in_cols * 4,
+                "{w_name}: byte len {} != expected {}",
+                raw.len(),
+                out_rows * in_cols * 4
+            );
+            let t = Tensor::from_bytes(ctx, &raw, &[out_rows, in_cols], DType::F32)?;
+            let q = QWeight::new(t, GgmlType::F32, in_cols, out_rows)?;
+            return Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }));
+        }
+        if meta.shape.len() > 2
+            && matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+        {
+            let rows: usize = meta.shape[..meta.shape.len() - 1].iter().product();
+            let cols = *meta.shape.last().context("rank >= 2")?;
+            ensure!(
+                rows == out_rows && cols == in_cols,
+                "{w_name}: [{rows}, {cols}] != expected [{out_rows}, {in_cols}]"
+            );
+            let t = loader.tensor_bf16(&w_name)?.view(0, &[out_rows, in_cols])?;
+            let q = QWeight::new(t, GgmlType::Bf16, in_cols, out_rows)?;
+            return Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }));
+        }
         return loader.linear_bf16(bases[0], out_rows, in_cols);
     }
     // Concatenate multiple raw BF16/F16 matrices along the row dimension (converting F16 -> BF16).
@@ -6863,6 +7131,366 @@ fn path_checkpoint_id(path: &Path, spec_name: &str) -> String {
     let (size, mtime_ns) = shard_meta(path);
     let label = format!("{spec_name}:{}", path.display());
     compute_checkpoint_id(&label, size, mtime_ns)
+}
+
+fn permute_tensor_rows(
+    ctx: &MetalContext,
+    src: &Tensor,
+    start_row: usize,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    if v_heads == k_heads {
+        return Ok(src.clone());
+    }
+    let shape = src.shape();
+    let total_rows = shape[0];
+    ensure!(total_rows > 0, "cannot permute 0 rows");
+    let row_bytes = src.byte_len() / total_rows;
+    let out = crate::qwen36::mlx::permute_head_rows_bytes(
+        src.contents(),
+        total_rows,
+        row_bytes,
+        start_row,
+        k_heads,
+        v_heads,
+        head_dim,
+    )?;
+    Tensor::from_bytes(ctx, &out, shape, src.dtype())
+}
+
+fn permute_tensor_cols(
+    ctx: &MetalContext,
+    src: &Tensor,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+    logical_cols: usize,
+) -> Result<Tensor> {
+    if v_heads == k_heads {
+        return Ok(src.clone());
+    }
+    ensure!(
+        src.shape().len() == 2,
+        "column permute expects 2D tensor, got {:?}",
+        src.shape()
+    );
+    ensure!(
+        logical_cols == v_heads * head_dim,
+        "column permute logical_cols {logical_cols} != {v_heads} * {head_dim}"
+    );
+    let rows = src.shape()[0];
+    let stored_cols = src.shape()[1];
+    ensure!(
+        stored_cols.is_multiple_of(v_heads),
+        "stored column count {stored_cols} not divisible by v_heads={v_heads}"
+    );
+    let head_bytes = (stored_cols / v_heads) * src.dtype().size();
+    let out = crate::qwen36::mlx::permute_head_cols_bytes(
+        src.contents(),
+        rows,
+        k_heads,
+        v_heads,
+        head_bytes,
+    )?;
+    Tensor::from_bytes(ctx, &out, src.shape(), src.dtype())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_permute_gdn_to_tiled(
+    qkv: &LinearWeights,
+    gate: &LinearWeights,
+    alpha: &LinearWeights,
+    beta: &LinearWeights,
+    out: &LinearWeights,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+    conv_kernel: usize,
+) -> bool {
+    if head_dim != qwen36::GDN_DIM
+        || conv_kernel != 4
+        || k_heads == 0
+        || !v_heads.is_multiple_of(k_heads)
+    {
+        return false;
+    }
+    if v_heads == k_heads {
+        return true;
+    }
+    if !head_dim.is_multiple_of(32) {
+        return false;
+    }
+    let row_ok = |w: &LinearWeights| match w {
+        LinearWeights::Affine(_) => true,
+        LinearWeights::Gguf(gw) => {
+            gw.parts.len() == 1
+                && matches!(
+                    gw.parts[0].ty,
+                    GgmlType::Bf16 | GgmlType::F16 | GgmlType::F32
+                )
+        }
+    };
+    let out_ok = match out {
+        LinearWeights::Affine(qw) => {
+            head_dim.is_multiple_of(qw.group_size)
+                && qw.codes.shape().len() == 2
+                && qw.codes.shape()[1].is_multiple_of(v_heads)
+                && qw.scales.shape().len() == 2
+                && qw.scales.shape()[1].is_multiple_of(v_heads)
+                && (qw.biases.numel() == 0
+                    || (qw.biases.shape().len() == 2
+                        && qw.biases.shape()[1].is_multiple_of(v_heads)))
+        }
+        LinearWeights::Gguf(gw) => {
+            gw.parts.len() == 1
+                && matches!(
+                    gw.parts[0].ty,
+                    GgmlType::Bf16 | GgmlType::F16 | GgmlType::F32
+                )
+                && gw.parts[0].row_bytes.is_multiple_of(v_heads)
+        }
+    };
+    row_ok(qkv) && row_ok(gate) && row_ok(alpha) && row_ok(beta) && out_ok
+}
+
+fn permute_linear_rows(
+    ctx: &MetalContext,
+    w: LinearWeights,
+    start_row: usize,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+) -> Result<LinearWeights> {
+    if v_heads == k_heads {
+        return Ok(w);
+    }
+    match w {
+        LinearWeights::Affine(qw) => {
+            let codes = permute_tensor_rows(
+                ctx, &qw.codes, start_row, k_heads, v_heads, head_dim,
+            )?;
+            let scales = permute_tensor_rows(
+                ctx, &qw.scales, start_row, k_heads, v_heads, head_dim,
+            )?;
+            let biases = if qw.biases.numel() > 0 {
+                permute_tensor_rows(
+                    ctx, &qw.biases, start_row, k_heads, v_heads, head_dim,
+                )?
+            } else {
+                qw.biases
+            };
+            Ok(LinearWeights::Affine(QuantWeights {
+                codes,
+                scales,
+                biases,
+                group_size: qw.group_size,
+                bits: qw.bits,
+            }))
+        }
+        LinearWeights::Gguf(mut gw) => {
+            ensure!(gw.parts.len() == 1, "expected single-part GDN linear weight");
+            let q = gw.parts.remove(0);
+            let permuted = crate::qwen36::mlx::permute_head_rows_bytes(
+                q.t.contents(),
+                q.rows,
+                q.row_bytes,
+                start_row,
+                k_heads,
+                v_heads,
+                head_dim,
+            )?;
+            let new_t = Tensor::from_bytes(ctx, &permuted, q.t.shape(), q.t.dtype())?;
+            let new_q = QWeight::new(new_t, q.ty, q.cols, q.rows)?;
+            Ok(LinearWeights::Gguf(GgufLinear { parts: vec![new_q] }))
+        }
+    }
+}
+
+fn permute_linear_cols(
+    ctx: &MetalContext,
+    w: LinearWeights,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+) -> Result<LinearWeights> {
+    if v_heads == k_heads {
+        return Ok(w);
+    }
+    let logical_cols = v_heads * head_dim;
+    match w {
+        LinearWeights::Affine(qw) => {
+            let codes = permute_tensor_cols(
+                ctx,
+                &qw.codes,
+                k_heads,
+                v_heads,
+                head_dim,
+                logical_cols,
+            )?;
+            let scales = permute_tensor_cols(
+                ctx,
+                &qw.scales,
+                k_heads,
+                v_heads,
+                head_dim,
+                logical_cols,
+            )?;
+            let biases = if qw.biases.numel() > 0 {
+                permute_tensor_cols(
+                    ctx,
+                    &qw.biases,
+                    k_heads,
+                    v_heads,
+                    head_dim,
+                    logical_cols,
+                )?
+            } else {
+                qw.biases
+            };
+            Ok(LinearWeights::Affine(QuantWeights {
+                codes,
+                scales,
+                biases,
+                group_size: qw.group_size,
+                bits: qw.bits,
+            }))
+        }
+        LinearWeights::Gguf(mut gw) => {
+            ensure!(gw.parts.len() == 1, "expected single-part GDN out weight");
+            let q = gw.parts.remove(0);
+            ensure!(
+                q.row_bytes.is_multiple_of(v_heads),
+                "GDN out row_bytes {} not divisible by v_heads={v_heads}",
+                q.row_bytes
+            );
+            let head_bytes = q.row_bytes / v_heads;
+            let permuted = crate::qwen36::mlx::permute_head_cols_bytes(
+                q.t.contents(),
+                q.rows,
+                k_heads,
+                v_heads,
+                head_bytes,
+            )?;
+            let new_t = Tensor::from_bytes(ctx, &permuted, q.t.shape(), q.t.dtype())?;
+            let new_q = QWeight::new(new_t, q.ty, q.cols, q.rows)?;
+            Ok(LinearWeights::Gguf(GgufLinear { parts: vec![new_q] }))
+        }
+    }
+}
+
+fn permute_conv_to_tiled(
+    conv_raw: Vec<f32>,
+    conv_is_channel_major: &mut bool,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+    conv_kernel: usize,
+) -> Result<Vec<f32>> {
+    if v_heads == k_heads {
+        return Ok(conv_raw);
+    }
+    let ch = (2 * k_heads + v_heads) * head_dim;
+    ensure!(
+        conv_raw.len() == ch * conv_kernel,
+        "GDN conv weight len {} != ch({ch}) * conv_kernel({conv_kernel})",
+        conv_raw.len()
+    );
+    let ck = if *conv_is_channel_major {
+        conv_raw
+    } else {
+        let mut transposed = vec![0.0f32; ch * conv_kernel];
+        for k in 0..conv_kernel {
+            for c in 0..ch {
+                transposed[c * conv_kernel + k] = conv_raw[k * ch + c];
+            }
+        }
+        *conv_is_channel_major = true;
+        transposed
+    };
+    let raw_bytes: Vec<u8> = ck.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let permuted = crate::qwen36::mlx::permute_head_rows_bytes(
+        &raw_bytes,
+        ch,
+        conv_kernel * 4,
+        2 * k_heads * head_dim,
+        k_heads,
+        v_heads,
+        head_dim,
+    )?;
+    Ok(permuted
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gdn_f32_proj_gpu_ok(
+    ctx: &MetalContext,
+    w: &LinearWeights,
+    x: &Tensor,
+    m: usize,
+    scratch_bytes: usize,
+    f32_scratch_elems: usize,
+    proj_bf16_elems: usize,
+) -> bool {
+    if linear_uses_gpu_for(ctx, w, x, m, DType::F32, scratch_bytes, f32_scratch_elems) {
+        return true;
+    }
+    matches!(w, LinearWeights::Affine(_))
+        && m > skinny::DENSE_SMALLM_THRESHOLD
+        && linear_uses_gpu_for(
+            ctx,
+            w,
+            x,
+            m,
+            DType::BF16,
+            scratch_bytes,
+            f32_scratch_elems,
+        )
+        && proj_bf16_elems >= m.saturating_mul(w.out_features())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_gdn_f32_proj(
+    ctx: &MetalContext,
+    p: &ComputePass<'_>,
+    w: &LinearWeights,
+    inp: &Tensor,
+    dst_f32: &Tensor,
+    m: usize,
+    dequant_scratch: &Tensor,
+    f32_gemm_scratch: &Tensor,
+    proj_bf16: &Tensor,
+) -> Result<bool> {
+    if linear_uses_gpu_for(
+        ctx,
+        w,
+        inp,
+        m,
+        DType::F32,
+        dequant_scratch.byte_len(),
+        f32_gemm_scratch.numel(),
+    ) {
+        dispatch_linear(ctx, p, w, inp, dst_f32, m, dequant_scratch, f32_gemm_scratch)?;
+        return Ok(linear_uses_dequant_scratch(
+            ctx,
+            w,
+            inp,
+            m,
+            DType::F32,
+            dequant_scratch.byte_len(),
+            f32_gemm_scratch.numel(),
+        ));
+    }
+    let out_f = w.out_features();
+    let bf_view = proj_bf16.view(0, &[m, out_f])?;
+    dispatch_linear(ctx, p, w, inp, &bf_view, m, dequant_scratch, f32_gemm_scratch)?;
+    p.level_barrier(&[&bf_view])?;
+    crate::kernels::dflash2::cast_bf16_to_f32(ctx, p, &bf_view, dst_f32, m * out_f)?;
+    p.level_barrier(&[dst_f32, &bf_view])?;
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8607,40 +9235,40 @@ fn run_gdn_block_layout<'a>(
         if gdn.tiled_key_heads
             && let Some(gs) = &gdn_sc.tiled
             && (use_ane_in
-                || (linear_uses_gpu_for(
+                || (gdn_f32_proj_gpu_ok(
                     ctx,
                     &gdn.qkv,
                     inp,
                     m,
-                    DType::F32,
                     scratch_bytes,
                     f32_scratch_elems,
-                ) && linear_uses_gpu_for(
+                    gs.proj_bf16.numel(),
+                ) && gdn_f32_proj_gpu_ok(
                     ctx,
                     &gdn.gate,
                     inp,
                     m,
-                    DType::F32,
                     scratch_bytes,
                     f32_scratch_elems,
+                    gs.proj_bf16.numel(),
                 )))
-            && linear_uses_gpu_for(
+            && gdn_f32_proj_gpu_ok(
                 ctx,
                 &gdn.alpha,
                 inp,
                 m,
-                DType::F32,
                 scratch_bytes,
                 f32_scratch_elems,
+                gs.proj_bf16.numel(),
             )
-            && linear_uses_gpu_for(
+            && gdn_f32_proj_gpu_ok(
                 ctx,
                 &gdn.beta,
                 inp,
                 m,
-                DType::F32,
                 scratch_bytes,
                 f32_scratch_elems,
+                gs.proj_bf16.numel(),
             )
         {
             let rep_buf = if snap_row.is_some() && m <= MAX_BATCH_ROWS {
@@ -8802,7 +9430,7 @@ fn run_gdn_block_layout<'a>(
                             m,
                         )?;
                     } else {
-                        dispatch_linear(
+                        if dispatch_gdn_f32_proj(
                             ctx,
                             p,
                             &gdn.qkv,
@@ -8811,19 +9439,11 @@ fn run_gdn_block_layout<'a>(
                             m,
                             dequant_scratch,
                             f32_gemm_scratch,
-                        )?;
-                        if linear_uses_dequant_scratch(
-                            ctx,
-                            &gdn.qkv,
-                            inp,
-                            m,
-                            DType::F32,
-                            scratch_bytes,
-                            f32_scratch_elems,
-                        ) {
+                            &gs.proj_bf16,
+                        )? {
                             p.level_barrier(&[&qkv_f])?;
                         }
-                        dispatch_linear(
+                        if dispatch_gdn_f32_proj(
                             ctx,
                             p,
                             &gdn.gate,
@@ -8832,19 +9452,11 @@ fn run_gdn_block_layout<'a>(
                             m,
                             dequant_scratch,
                             f32_gemm_scratch,
-                        )?;
-                        if linear_uses_dequant_scratch(
-                            ctx,
-                            &gdn.gate,
-                            inp,
-                            m,
-                            DType::F32,
-                            scratch_bytes,
-                            f32_scratch_elems,
-                        ) {
+                            &gs.proj_bf16,
+                        )? {
                             p.level_barrier(&[&gate_f])?;
                         }
-                        dispatch_linear(
+                        if dispatch_gdn_f32_proj(
                             ctx,
                             p,
                             &gdn.alpha,
@@ -8853,19 +9465,11 @@ fn run_gdn_block_layout<'a>(
                             m,
                             dequant_scratch,
                             f32_gemm_scratch,
-                        )?;
-                        if linear_uses_dequant_scratch(
-                            ctx,
-                            &gdn.alpha,
-                            inp,
-                            m,
-                            DType::F32,
-                            scratch_bytes,
-                            f32_scratch_elems,
-                        ) {
+                            &gs.proj_bf16,
+                        )? {
                             p.level_barrier(&[&alpha_f])?;
                         }
-                        dispatch_linear(
+                        dispatch_gdn_f32_proj(
                             ctx,
                             p,
                             &gdn.beta,
@@ -8874,6 +9478,7 @@ fn run_gdn_block_layout<'a>(
                             m,
                             dequant_scratch,
                             f32_gemm_scratch,
+                            &gs.proj_bf16,
                         )?;
                     }
                     p.memory_barrier()?;

@@ -51,6 +51,7 @@ use crate::engine::cache::blit_tensors;
 use crate::engine::draft_vocab::{
     DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
 };
+use crate::engine::media::{ImageEmbeds, VisionInput};
 use crate::engine::memory::{
     auto_gguf_memory_limit, available_memory, cap_limit_to_working_set, physical_memory,
 };
@@ -59,8 +60,8 @@ use crate::engine::ngram::{
 };
 use crate::engine::proposals::queue_draft;
 use crate::engine::{
-    BatchRow, CountsSlot, LoadOptions, PrefixVisitor, Segment, checkpoint,
-    expect_layout_end, rows, scheduling,
+    BatchRow, CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, VisionMode,
+    VisionTower, checkpoint, expect_layout_end, rows, scheduling,
 };
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
 use crate::graph_ir::spec::{
@@ -83,19 +84,21 @@ use crate::kernels::dflash2::{
     fill_block_ids_u32, pack_aux_bf16, pack_aux_hc_mean_bf16,
 };
 use crate::kernels::elementwise::{
-    ARGMAX_GROUPS, add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
+    ARGMAX_GROUPS, Gelu, add_bf16, copy_words, gather_row_bf16, gelu_bf16,
+    sigmoid_mul_bf16,
 };
 use crate::kernels::gdn::{
     GDN_HEAD_DIM, GDN_STATE_DTYPE, GdnChunkStaging, GdnGate, GdnRegscanStaging,
     conv_window_rollback, conv_window_rollback_if_lt, conv1d_prefill, conv1d_step,
     gated_rmsnorm, gdn_chunk_staging_shapes, gdn_prefill_mid, gdn_step_gated_fused,
 };
+use crate::kernels::gemm::gemm_bf16_nt_bias;
 use crate::kernels::hc::{
     HC_FUSED_MAX_ROWS, fused_read_supported, hc_broadcast_bf16, hc_inject_bf16,
     hc_mix_bf16, hc_read_down_q8, hc_read_down_q8_rows, hc_read_up_mix_q8,
     hc_read_up_mix_q8_rows, rmsnorm_grouped_bf16, silu_scaled_bf16,
 };
-use crate::kernels::norm::rmsnorm_bf16;
+use crate::kernels::norm::{layernorm_bf16, rmsnorm_bf16};
 use crate::kernels::ple;
 use crate::kernels::qsa::{self, INDEXER_D, SparseAttnRoute, SparseSplitScratch};
 use crate::kernels::qwen_gguf::{
@@ -105,12 +108,15 @@ use crate::kernels::qwen_gguf::{
 };
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
-    draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
+    draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32, sample_f32,
 };
 use crate::kernels::skinny;
 use crate::kernels::spec::{
     SLOT_ACCEPTED, SLOT_KEEP, copy_row, ctrl_word, ctrl_words, slot_block, slot_count,
     slot_pos, spec_accept,
+};
+use crate::kernels::vision::{
+    ATTN_D, attention_full_bf16, patch_pos_embed_bf16, qkv_rope_2d_bf16,
 };
 use crate::kernels::{Arg, Pos, Rope};
 #[cfg(target_os = "linux")]
@@ -130,12 +136,13 @@ use crate::qwen4exp::ane_prefill::{
 };
 use crate::qwen4exp::config::{
     CheckpointLayout, GateAct, LayerType, OMLX_VISION_PREFIX, PleConfig, Q8Group,
-    Qwen4ExpConfig, StoragePolicy, VISION_PREFIX, checkpoint_identity,
+    Qwen4ExpConfig, StoragePolicy, VISION_PREFIX, VisionConfig, checkpoint_identity,
 };
 use crate::qwen4exp::gguf::{
-    ARCH as QWEN4EXP_GGUF_ARCH, config_from_gguf, gguf_identity, resolve_ngram_source,
-    validate_schema,
+    ARCH as QWEN4EXP_GGUF_ARCH, config_from_gguf, gguf_identity, resolve_mmproj,
+    resolve_ngram_source, validate_schema, vision_config_from_mmproj,
 };
+use crate::qwen4exp::vision_weights::{self, VisionWeights};
 use crate::safetensors::Checkpoint;
 use crate::spec::accept::RollbackState;
 use crate::spec::control::{
@@ -253,11 +260,246 @@ pub(crate) enum Logits {
     All,
 }
 
+/// Rotary base for the vision tower's 2-D rotary embeddings (matches
+/// `src/qwen4exp/vision.rs`).
+const VISION_ROPE_THETA: f32 = 10000.0;
+
+/// LayerNorm epsilon used throughout the vision tower (`nn.LayerNorm`).
+const VISION_LAYERNORM_EPS: f32 = 1e-6;
+
 /// Which mode a batched pass runs after its decoder layers.
 #[derive(Clone, Copy)]
 enum BatchMode<'p> {
-    Prefill { logits: Logits, dflash2_tail: usize },
-    Verify { params: &'p SamplingParams, step0: usize },
+    Prefill {
+        logits: Logits,
+        draw: Option<Draw<'p>>,
+        vision: Option<&'p PrefillVision<'p>>,
+        dflash2_tail: usize,
+    },
+    Verify {
+        params: &'p SamplingParams,
+        step0: usize,
+    },
+}
+
+/// A prefill chunk's share of a [`VisionInput`]: the position rows its
+/// kernels read (U32 `[rows, 3]`, row `i` for sequence index `base + i`) and
+/// the images whose rows may fall into the chunk.
+struct PrefillVision<'p> {
+    positions: Tensor,
+    base: usize,
+    images: &'p [ImageEmbeds<'p>],
+}
+
+impl PrefillVision<'_> {
+    fn rope(&self) -> Rope<'_> {
+        Rope::Rows { positions: &self.positions, base: self.base }
+    }
+}
+
+/// Vision rows replacing the embedding rows of one batch: the batch row the
+/// run starts at and a `[rows, hidden]` bf16 view of the merged rows.
+struct RowOverride {
+    row: usize,
+    rows: Tensor,
+}
+
+/// Returns every image span overlapping token range `first..first + rows`,
+/// clipped to that range. Empty for a batch without placeholders.
+fn row_overrides(
+    images: &[ImageEmbeds<'_>],
+    first: usize,
+    rows: usize,
+    h: usize,
+) -> Result<Vec<RowOverride>> {
+    let mut out = Vec::new();
+    for image in images {
+        let a = image.span.start.max(first);
+        let b = image.span.end().min(first + rows);
+        if a >= b {
+            continue;
+        }
+        ensure!(
+            image.rows.shape() == [image.span.len, h]
+                && image.rows.dtype() == DType::BF16,
+            "image rows are {:?} {:?}, the span at {} needs bf16 [{}, {h}]",
+            image.rows.shape(),
+            image.rows.dtype(),
+            image.span.start,
+            image.span.len
+        );
+        out.push(RowOverride {
+            row: a - first,
+            rows: image.rows.view((a - image.span.start) * h, &[b - a, h])?,
+        });
+    }
+    Ok(out)
+}
+
+/// Copies each override's merged vision rows into the gathered token
+/// embeddings `x` (`[rows, h]` bf16).
+fn override_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    overrides: &[RowOverride],
+    h: usize,
+) -> Result<()> {
+    for o in overrides {
+        copy_words(ctx, pass, &o.rows, &x.view(o.row * h, o.rows.shape())?)?;
+    }
+    Ok(())
+}
+
+/// Lazily allocated vision-tower intermediates for up to `capacity` patches.
+/// Mirrors `src/qwen4exp/vision.rs::VisionScratch` so text-only workloads
+/// allocate zero extra VRAM.
+struct GraphVisionScratch {
+    capacity: usize,
+    pixels: Tensor,
+    x: Tensor,
+    h: Tensor,
+    qkv: Tensor,
+    attn: Tensor,
+    tmp: Tensor,
+    mlp: Tensor,
+    merged: Tensor,
+}
+
+impl GraphVisionScratch {
+    fn new(ctx: &MetalContext, v: &VisionConfig, capacity: usize) -> Result<Self> {
+        let (h, i) = (v.hidden_size, v.intermediate_size);
+        ensure!(h <= i, "the merger intermediate does not fit the MLP scratch");
+        let z = |shape: &[usize]| Tensor::zeros(ctx, shape, DType::BF16);
+        Ok(Self {
+            capacity,
+            pixels: z(&[capacity, v.patch_dim()])?,
+            x: z(&[capacity, h])?,
+            h: z(&[capacity, h])?,
+            qkv: z(&[capacity, 3 * h])?,
+            attn: z(&[capacity, h])?,
+            tmp: z(&[capacity, h])?,
+            mlp: z(&[capacity, i])?,
+            merged: z(&[capacity / 4, v.out_hidden_size])?,
+        })
+    }
+
+    fn ensure(
+        ctx: &MetalContext,
+        slot: &mut Option<Self>,
+        v: &VisionConfig,
+        n: usize,
+    ) -> Result<()> {
+        let have = slot.as_ref().map_or(0, |s| s.capacity);
+        if have < n {
+            *slot = None;
+            *slot = Some(Self::new(ctx, v, n.div_ceil(4) * 4)?);
+        }
+        Ok(())
+    }
+}
+
+/// Runs the Qwen4 vision tower over preprocessed float32 patch rows and
+/// returns an owned bf16 `[grid_h * grid_w / 4, out_hidden_size]` tensor.
+/// Kernel sequence matches `src/qwen4exp/vision.rs::forward_with` exactly.
+fn run_vision_forward(
+    ctx: &MetalContext,
+    config: &VisionConfig,
+    weights: &VisionWeights,
+    scratch: &mut Option<GraphVisionScratch>,
+    pixels: &[f32],
+    gh: usize,
+    gw: usize,
+) -> Result<Tensor> {
+    let v = config;
+    let (hid, patch_dim, heads) = (v.hidden_size, v.patch_dim(), v.num_heads);
+    let merge = v.spatial_merge_size * v.spatial_merge_size;
+    let n = gh * gw;
+    ensure!(
+        gh >= 2 && gw >= 2 && gh.is_multiple_of(2) && gw.is_multiple_of(2),
+        "grid ({gh}, {gw}) is not made of 2 x 2 merge blocks"
+    );
+    ensure!(
+        pixels.len() == n * patch_dim,
+        "pixel_values has {} elements, grid ({gh}, {gw}) x {patch_dim} needs {}",
+        pixels.len(),
+        n * patch_dim
+    );
+    let scale = (v.head_dim() as f32).powf(-0.5);
+    let merge_dim = v.merge_dim();
+    let out_hidden = v.out_hidden_size;
+    GraphVisionScratch::ensure(ctx, scratch, config, n)?;
+    let s = scratch.as_ref().context("vision scratch missing after allocation")?;
+    let w = weights;
+
+    let px = s.pixels.view(0, &[n, patch_dim])?;
+    let x = s.x.view(0, &[n, hid])?;
+    let h = s.h.view(0, &[n, hid])?;
+    let qkv = s.qkv.view(0, &[n, 3 * hid])?;
+    let attn = s.attn.view(0, &[n, hid])?;
+    let tmp = s.tmp.view(0, &[n, hid])?;
+    let mlp = s.mlp.view(0, &[n, v.intermediate_size])?;
+    let h4 = s.h.view(0, &[n / merge, merge_dim])?;
+    let mlp4 = s.mlp.view(0, &[n / merge, merge_dim])?;
+    let merged = s.merged.view(0, &[n / merge, out_hidden])?;
+
+    let cast: Vec<bf16> = pixels.iter().map(|&p| bf16::from_f32(p)).collect();
+    px.write_bytes(bytemuck::cast_slice(&cast))?;
+
+    let pass = ctx.begin()?;
+    pass.set_label("vision");
+    gemm_bf16_nt_bias(ctx, &pass, &px, &w.patch_proj_w, &w.patch_proj_b, &x)?;
+    patch_pos_embed_bf16(ctx, &pass, &x, &w.pos_embed, gh, gw)?;
+    for b in &w.blocks {
+        layernorm_bf16(
+            ctx,
+            &pass,
+            &x,
+            &b.norm1_w,
+            &b.norm1_b,
+            &h,
+            VISION_LAYERNORM_EPS,
+        )?;
+        gemm_bf16_nt_bias(ctx, &pass, &h, &b.qkv_w, &b.qkv_b, &qkv)?;
+        qkv_rope_2d_bf16(ctx, &pass, &qkv, heads, gh, gw, VISION_ROPE_THETA)?;
+        attention_full_bf16(ctx, &pass, &qkv, &attn, heads, scale)?;
+        gemm_bf16_nt_bias(ctx, &pass, &attn, &b.proj_w, &b.proj_b, &tmp)?;
+        add_bf16(ctx, &pass, &x, &tmp, &x)?;
+        layernorm_bf16(
+            ctx,
+            &pass,
+            &x,
+            &b.norm2_w,
+            &b.norm2_b,
+            &h,
+            VISION_LAYERNORM_EPS,
+        )?;
+        gemm_bf16_nt_bias(ctx, &pass, &h, &b.fc1_w, &b.fc1_b, &mlp)?;
+        gelu_bf16(ctx, &pass, &mlp, Gelu::Tanh)?;
+        gemm_bf16_nt_bias(ctx, &pass, &mlp, &b.fc2_w, &b.fc2_b, &tmp)?;
+        add_bf16(ctx, &pass, &x, &tmp, &x)?;
+    }
+    layernorm_bf16(
+        ctx,
+        &pass,
+        &x,
+        &w.merger_norm_w,
+        &w.merger_norm_b,
+        &h,
+        VISION_LAYERNORM_EPS,
+    )?;
+    gemm_bf16_nt_bias(ctx, &pass, &h4, &w.merger_fc1_w, &w.merger_fc1_b, &mlp4)?;
+    gelu_bf16(ctx, &pass, &mlp4, Gelu::Erf)?;
+    gemm_bf16_nt_bias(ctx, &pass, &mlp4, &w.merger_fc2_w, &w.merger_fc2_b, &merged)?;
+    pass.commit()?.wait_retain()?;
+
+    let shape = [n / merge, out_hidden];
+    ensure!(
+        merged.shape() == shape,
+        "the tower produced {:?} rows for a ({gh}, {gw}) grid, expected {shape:?}",
+        merged.shape()
+    );
+    Tensor::from_bytes(ctx, merged.raw_bytes(), &shape, DType::BF16)
 }
 
 /// Where a batched attention pass runs: host position, or a GPU-supplied
@@ -1560,6 +1802,7 @@ const DIR_OMLX_LM_HEAD: &str = "language_model.lm_head";
 const DIR_MTP_PREFIX: &str = "mtp.";
 const DIR_MTP_LM_HEAD: &str = "mtp.lm_head";
 const DIR_SKIP_PREFIXES_LILY: &[&str] = &[VISION_PREFIX, DIR_MTP_PREFIX];
+const DIR_SKIP_PREFIXES_LILY_WITH_VISION: &[&str] = &[DIR_MTP_PREFIX];
 const DIR_SKIP_PREFIXES_OMLX: &[&str] = &[OMLX_VISION_PREFIX, DIR_MTP_PREFIX];
 
 /// Expected affine bit width for Lily `qwen4_exp-affine-v1` projections
@@ -2283,6 +2526,11 @@ impl Qwen4ExpGraphState {
 
     pub(crate) fn advance(&mut self, n: usize) {
         self.pos += n;
+    }
+
+    pub(crate) fn set_rope_delta(&mut self, delta: i64) -> Result<()> {
+        self.rope_delta = delta;
+        Ok(())
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {
@@ -3466,6 +3714,7 @@ pub(crate) struct Qwen4ExpGraphScratch {
     prefill_pipe: Option<PrefillPipelineScratch>,
     spec: Option<SpecScratch>,
     dflash2: Option<DFlash2Scratch>,
+    vision_positions: Option<Tensor>,
     pub(crate) logits: Tensor,
     pub(crate) next_token: Tensor,
     pub(crate) sampler: SamplerScratch,
@@ -3583,6 +3832,7 @@ impl Qwen4ExpGraphScratch {
                     )
                 })
                 .transpose()?,
+            vision_positions: None,
             logits: Tensor::zeros(ctx, &[cfg.vocab_size], DType::F32)?,
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             sampler: SamplerScratch::new(ctx, cfg.vocab_size)?,
@@ -3661,6 +3911,21 @@ impl Qwen4ExpGraphScratch {
         }
         Ok(())
     }
+
+    fn ensure_vision_positions(
+        &mut self,
+        ctx: &MetalContext,
+        needed: usize,
+        max_rows: usize,
+    ) -> Result<()> {
+        let have = self.vision_positions.as_ref().map_or(0, |t| t.shape()[0]);
+        if have < needed {
+            let target = needed.max(256).next_power_of_two().min(max_rows.max(needed));
+            self.vision_positions = None;
+            self.vision_positions = Some(Tensor::zeros(ctx, &[target, 3], DType::U32)?);
+        }
+        Ok(())
+    }
 }
 
 struct RowAttnScratch {
@@ -3671,11 +3936,14 @@ struct RowAttnScratch {
 
 /// Continuous-batching scratch implementing [`rows::BatchScratch`] for
 /// [`Qwen4ExpGraphExec`]. Pre-allocates the small-batch `PrefillScratch` so
-/// [`Qwen4ExpGraphExec::encode_batch_layout`] never allocates.
+/// [`Qwen4ExpGraphExec::encode_batch_layout`] never allocates. Vision scratch
+/// is allocated lazily on the first image so text-only workloads pay zero
+/// extra VRAM.
 pub(crate) struct Qwen4ExpGraphBatchScratch {
     pub(crate) scratch: Qwen4ExpGraphScratch,
     pub(crate) sync: StepSync,
     prefill: PrefillScratch,
+    vision: Option<GraphVisionScratch>,
     row_attn: Vec<RowAttnScratch>,
     session_samplers: Vec<SamplerScratch>,
     logits: Tensor,
@@ -3720,6 +3988,7 @@ impl Qwen4ExpGraphBatchScratch {
             scratch: exec.new_scratch(ctx, capacity)?,
             sync: StepSync::new(ctx)?,
             prefill,
+            vision: None,
             row_attn,
             session_samplers,
             logits: Tensor::zeros(ctx, &[slots, cfg.vocab_size], DType::F32)?,
@@ -3817,6 +4086,7 @@ pub(crate) struct Qwen4ExpGraphExec {
     layers: Vec<LayerW>,
     mtp: Option<Box<MtpW>>,
     dflash2: Option<Box<DFlash2Weights>>,
+    vision: Option<Box<VisionWeights>>,
     #[cfg(target_os = "linux")]
     ane_prefill: Option<Qwen4AnePrefill>,
     #[cfg(target_os = "linux")]
@@ -3903,7 +4173,7 @@ impl Qwen4ExpGraphExec {
             "Qwen4ExpGraphExec expected arch_family qwen4exp/qwen4_exp/qwen4_moe, got {:?}",
             spec.arch_family
         );
-        let cfg = config_from_gguf(gguf)?;
+        let mut cfg = config_from_gguf(gguf)?;
         ensure!(
             spec.dims.num_layers == cfg.num_hidden_layers
                 && spec.layer_schedule.len() == cfg.num_hidden_layers,
@@ -3938,6 +4208,25 @@ impl Qwen4ExpGraphExec {
             "indexer head dim {} unsupported (kernel expects {INDEXER_D})",
             cfg.indexer.head_dim
         );
+
+        let mmproj_path = if options.vision == VisionMode::Off {
+            ensure!(
+                options.mmproj.is_none(),
+                "--mmproj cannot be combined with --vision off"
+            );
+            None
+        } else {
+            resolve_mmproj(&gguf.path, cfg.hidden_size, options.mmproj.as_deref())?
+        };
+        let mmproj_gguf = if let Some(ref mp) = mmproj_path {
+            let mm = Gguf::open(mp)
+                .with_context(|| format!("opening mmproj {}", mp.display()))?;
+            cfg.vision = Some(vision_config_from_mmproj(&mm, gguf, cfg.hidden_size)?);
+            cfg.validate_vision()?;
+            Some(mm)
+        } else {
+            None
+        };
 
         let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
         let with_mtp = options.mtp_drafts > 0;
@@ -3991,10 +4280,15 @@ impl Qwen4ExpGraphExec {
                 }
             })
             .or_else(|| {
-                let file_bytes = std::fs::metadata(&gguf.path)
+                let mut file_bytes = std::fs::metadata(&gguf.path)
                     .ok()?
                     .len()
                     .saturating_add(repack_q8_bytes);
+                if let Some(mp) = mmproj_path.as_deref()
+                    && let Ok(meta) = std::fs::metadata(mp)
+                {
+                    file_bytes = file_bytes.saturating_add(meta.len());
+                }
                 let ram = machine_memory.or_else(physical_memory);
                 let avail = machine_memory.is_none().then(available_memory).flatten();
                 let aurora_cap = machine_memory
@@ -4033,7 +4327,7 @@ impl Qwen4ExpGraphExec {
             (Some(p), Some(src)) => Some(open_ngram_table(src, p)?),
             _ => None,
         };
-        let id = gguf_identity(gguf, ngram_path.as_deref(), None)?;
+        let id = gguf_identity(gguf, ngram_path.as_deref(), mmproj_gguf.as_ref())?;
         ensure!(
             checkpoint::file_generation(&gguf.path)? == generation,
             "checkpoint {} changed during load",
@@ -4107,6 +4401,17 @@ impl Qwen4ExpGraphExec {
         }
         let mtp =
             if load_mtp { Some(Box::new(loader.mtp(trunk_layers)?)) } else { None };
+        let vision = match (&cfg.vision, mmproj_gguf.as_ref()) {
+            (Some(v), Some(mm)) => {
+                ensure!(
+                    v.head_dim() == ATTN_D,
+                    "vision head dim {} is not the compiled attention head dim {ATTN_D}",
+                    v.head_dim()
+                );
+                Some(Box::new(vision_weights::load_gguf(ctx, mm, v)?))
+            }
+            _ => None,
+        };
 
         let mut weight_buffers = mapped.buffers();
         for buf in recording.finish() {
@@ -4265,6 +4570,7 @@ impl Qwen4ExpGraphExec {
             layers,
             mtp,
             dflash2,
+            vision,
             #[cfg(target_os = "linux")]
             ane_prefill,
             #[cfg(target_os = "linux")]
@@ -4436,6 +4742,13 @@ impl Qwen4ExpGraphExec {
         let dflash2_pack =
             resolve_dflash2_pack(effective_limit.is_some() && !ctx.matrix_units());
 
+        if options.vision == VisionMode::Off {
+            ensure!(
+                options.mmproj.is_none(),
+                "--mmproj cannot be combined with --vision off"
+            );
+        }
+        let load_vision = options.vision == VisionMode::Auto && cfg.vision.is_some();
         let recording = ctx.record_buffers()?;
         let ckpt = Checkpoint::open(dir)?;
         let layout = cfg.checkpoint_layout;
@@ -4454,7 +4767,12 @@ impl Qwen4ExpGraphExec {
                          lily.vision block; re-run the converter's --vision-only or fix the config"
                     );
                 }
-                (DIR_PREFIX, "lm_head", DIR_SKIP_PREFIXES_LILY)
+                let skip = if load_vision {
+                    DIR_SKIP_PREFIXES_LILY_WITH_VISION
+                } else {
+                    DIR_SKIP_PREFIXES_LILY
+                };
+                (DIR_PREFIX, "lm_head", skip)
             }
             CheckpointLayout::Omlx => {
                 ensure!(
@@ -4532,6 +4850,17 @@ impl Qwen4ExpGraphExec {
 
         let mtp =
             if load_mtp { Some(Box::new(dir_load_mtp(&loader, &cfg)?)) } else { None };
+        let vision = match (&cfg.vision, load_vision) {
+            (Some(v), true) => {
+                ensure!(
+                    v.head_dim() == ATTN_D,
+                    "vision head dim {} is not the compiled attention head dim {ATTN_D}",
+                    v.head_dim()
+                );
+                Some(Box::new(vision_weights::load(&loader, v)?))
+            }
+            _ => None,
+        };
         loader.finish()?;
         let mut weight_buffers = recording.finish();
 
@@ -4622,6 +4951,7 @@ impl Qwen4ExpGraphExec {
             layers,
             mtp,
             dflash2,
+            vision,
             #[cfg(target_os = "linux")]
             ane_prefill: None,
             #[cfg(target_os = "linux")]
@@ -7613,6 +7943,7 @@ impl Qwen4ExpGraphExec {
         ids: &Tensor,
         s: &Qwen4ExpGraphScratch,
         ps: &'p PrefillScratch,
+        overrides: &[RowOverride],
     ) -> Result<&'p Tensor> {
         let cfg = &self.cfg;
         let (h, g, eps) = (cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps);
@@ -7638,6 +7969,10 @@ impl Qwen4ExpGraphExec {
             NORM_WEIGHT_BIAS,
         )?;
         embed_rows(ctx, pass, &self.embed_tokens, ids, &ps.x)?;
+        if !overrides.is_empty() {
+            pass.level_barrier(&[&ps.x])?;
+            override_rows(ctx, pass, &ps.x, overrides, h)?;
+        }
         pass.level_barrier(&[&ps.hc.hn, &ps.x])?;
         let hn_streams = ps.hc.hn.view(0, &[rows * g, h])?;
         let hyper_streams = hyper.view(0, &[rows * g, h])?;
@@ -7681,10 +8016,11 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         ps: &PrefillScratch,
         rope: Rope<'_>,
+        overrides: &[RowOverride],
     ) -> Result<()> {
         let cfg = &self.cfg;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
-        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps)?;
+        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps, overrides)?;
         let theta = self.mtp_theta();
 
         let MixerW::Attn(w) = &mtp.layer.mixer else {
@@ -7868,8 +8204,9 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         ps: &PrefillScratch,
         rope: Rope<'_>,
+        overrides: &[RowOverride],
     ) -> Result<()> {
-        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps)?;
+        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps, overrides)?;
         let MixerW::Attn(w) = &mtp.layer.mixer else {
             bail!("draft head block is not attention")
         };
@@ -7898,6 +8235,7 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         ps: &PrefillScratch,
         rope: Rope<'_>,
+        images: &[ImageEmbeds<'_>],
     ) -> Result<()> {
         let wide = self.cfg.hc_width();
         let m = ps.m;
@@ -7925,16 +8263,18 @@ impl Qwen4ExpGraphExec {
                     &hidden_in.view(0, &[m - 1, wide])?,
                 )?;
             }
-            let ids = if pos > 0 {
-                ps.ids.view(0, &[m])?
+            let (ids, first_token) = if pos > 0 {
+                (ps.ids.view(0, &[m])?, pos)
             } else {
-                ps.ids.view(1, &[m - 1])?
+                (ps.ids.view(1, &[m - 1])?, 1)
             };
+            let overrides =
+                row_overrides(images, first_token, rows, self.cfg.hidden_size)?;
             pass.level_barrier(&[hidden_in])?;
             let ps_rows = ps.rows(rows)?;
             let hidden = hidden_in.view(0, &[rows, wide])?;
             self.mtp_block_caches(
-                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope,
+                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope, &overrides,
             )?;
         }
         copy_words(ctx, pass, &ps.hyper.view((m - 1) * wide, &[wide])?, &mst.hidden)?;
@@ -7971,9 +8311,23 @@ impl Qwen4ExpGraphExec {
             pass.set_short();
         }
         let spec = if verify { s.spec.as_ref() } else { None };
-        let rope = Rope::Delta(state.rope_delta);
+        let vision = match mode {
+            BatchMode::Prefill { vision, .. } => vision,
+            BatchMode::Verify { .. } => None,
+        };
+        let rope = match vision {
+            Some(v) => v.rope(),
+            None => Rope::Delta(state.rope_delta),
+        };
 
         embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        if let Some(v) = vision {
+            let overrides = row_overrides(v.images, pos, m, h)?;
+            if !overrides.is_empty() {
+                pass.level_barrier(&[&ps.x])?;
+                override_rows(ctx, &pass, &ps.x, &overrides, h)?;
+            }
+        }
         pass.level_barrier(&[&ps.x])?;
         hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
         pass.level_barrier(&[&ps.hyper])?;
@@ -8272,7 +8626,7 @@ impl Qwen4ExpGraphExec {
         }
 
         match mode {
-            BatchMode::Prefill { logits, dflash2_tail } => {
+            BatchMode::Prefill { logits, draw, vision, dflash2_tail } => {
                 if pending_inject {
                     hc_inject_bf16(
                         ctx,
@@ -8285,15 +8639,29 @@ impl Qwen4ExpGraphExec {
                     )?;
                     pass.level_barrier(&[&ps.hyper])?;
                 }
-                if logits == Logits::Last {
+                if logits == Logits::Last || draw.is_some() {
                     gather_row_bf16(ctx, &pass, &ps.hyper, &s.hyper, m - 1)?;
                     pass.level_barrier(&[&s.hyper])?;
                     self.hc_read_decode_after(ctx, &pass, &self.final_mixer, s, false)?;
                     linear_gemv(ctx, &pass, &self.lm_head, &s.hc.mixed, &s.logits)?;
                     pass.level_barrier(&[&s.logits])?;
+                    if let Some(draw) = draw {
+                        let out = s.next_token.view(0, &[1])?;
+                        sample_f32(
+                            ctx,
+                            &pass,
+                            &s.logits,
+                            &s.sampler,
+                            draw.params,
+                            draw.step,
+                            &out,
+                        )?;
+                        pass.level_barrier(&[&s.next_token])?;
+                    }
                 }
                 if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
-                    self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope)?;
+                    let images = vision.map_or(&[][..], |v| v.images);
+                    self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
                 }
                 if dflash2_tail > 0
                     && let (Some(df), Some(dst), Some(dsc)) =
@@ -8406,6 +8774,8 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         ps: &PrefillScratch,
         logits: Logits,
+        draw: Option<Draw<'_>>,
+        vision: Option<&PrefillVision<'_>>,
         dflash2_tail: usize,
         ane: &Qwen4AnePrefill,
     ) -> Result<()> {
@@ -8415,7 +8785,10 @@ impl Qwen4ExpGraphExec {
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let pos = state.pos;
         let conv_slot = state.conv_slot;
-        let rope = Rope::Delta(state.rope_delta);
+        let rope = match vision {
+            Some(v) => v.rope(),
+            None => Rope::Delta(state.rope_delta),
+        };
 
         let mut ring =
             crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
@@ -8423,6 +8796,13 @@ impl Qwen4ExpGraphExec {
         pass.set_label("qwen4exp graph prefill ane");
 
         embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        if let Some(v) = vision {
+            let overrides = row_overrides(v.images, pos, m, h)?;
+            if !overrides.is_empty() {
+                pass.level_barrier(&[&ps.x])?;
+                override_rows(ctx, &pass, &ps.x, &overrides, h)?;
+            }
+        }
         pass.level_barrier(&[&ps.x])?;
         hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
         pass.level_barrier(&[&ps.hyper])?;
@@ -8879,15 +9259,29 @@ impl Qwen4ExpGraphExec {
             hc_inject_bf16(ctx, &pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
             pass.level_barrier(&[&ps.hyper])?;
         }
-        if logits == Logits::Last {
+        if logits == Logits::Last || draw.is_some() {
             gather_row_bf16(ctx, &pass, &ps.hyper, &s.hyper, m - 1)?;
             pass.level_barrier(&[&s.hyper])?;
             self.hc_read_decode_after(ctx, &pass, &self.final_mixer, s, false)?;
             linear_gemv(ctx, &pass, &self.lm_head, &s.hc.mixed, &s.logits)?;
             pass.level_barrier(&[&s.logits])?;
+            if let Some(draw) = draw {
+                let out = s.next_token.view(0, &[1])?;
+                sample_f32(
+                    ctx,
+                    &pass,
+                    &s.logits,
+                    &s.sampler,
+                    draw.params,
+                    draw.step,
+                    &out,
+                )?;
+                pass.level_barrier(&[&s.next_token])?;
+            }
         }
         if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
-            self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope)?;
+            let images = vision.map_or(&[][..], |v| v.images);
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
         }
         if dflash2_tail > 0
             && let (Some(df), Some(dst), Some(dsc)) =
@@ -9937,13 +10331,102 @@ impl Qwen4ExpGraphExec {
             pass.level_barrier(&[&s.logits])?;
         }
         if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
-            self.mtp_catch_up(ctx, &pass, mtp, mst, pos_a, s, ps_a, rope)?;
-            self.mtp_catch_up(ctx, &pass, mtp, mst, pos_b, s, ps_b, rope)?;
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos_a, s, ps_a, rope, &[])?;
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos_b, s, ps_b, rope, &[])?;
         }
         ring.drain()?;
         s.sync.signal_done(&pass)?;
         pass.commit_wait()?;
         Ok(())
+    }
+
+    /// Reports whether the checkpoint carries a vision tower and whether it is
+    /// resident on the GPU.
+    pub(crate) fn vision_tower(&self) -> Option<VisionTower> {
+        Some(match (&self.cfg.vision, &self.vision) {
+            (None, _) => VisionTower::Absent,
+            (Some(_), None) => VisionTower::Off,
+            (Some(v), Some(w)) => {
+                VisionTower::Loaded { bytes: w.bytes(), blocks: v.depth }
+            }
+        })
+    }
+
+    /// Runs the vision tower over raw preprocessed patch rows (`[grid_h * grid_w,
+    /// patch_dim]` f32) and returns an owned bf16 `[grid_h * grid_w / 4,
+    /// hidden_size]` tensor without copying the pixel buffer.
+    pub(crate) fn encode_image_raw(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Qwen4ExpGraphBatchScratch,
+        pixels: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        let (Some(config), Some(weights)) = (&self.cfg.vision, &self.vision) else {
+            bail!("the vision tower is not loaded");
+        };
+        run_vision_forward(
+            ctx,
+            config,
+            weights,
+            &mut scratch.vision,
+            pixels,
+            grid_h,
+            grid_w,
+        )
+    }
+
+    /// Feeds prompt `tokens` for a request that may carry images: every row
+    /// takes its 3-axis rotary position from `vision.positions`, placeholder
+    /// embeddings are replaced by merged vision rows in both the trunk and the
+    /// draft head catch-up, and `state.rope_delta` is updated to the prompt's
+    /// delta. With `draw`, the final token is sampled into `next_token[0]`.
+    pub(crate) fn prefill_with_vision(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        scratch: &mut Qwen4ExpGraphBatchScratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+        vision: Option<&VisionInput<'_>>,
+    ) -> Result<()> {
+        self.prefill_chunks(
+            ctx,
+            state,
+            &mut scratch.scratch,
+            tokens,
+            Logits::None,
+            draw,
+            vision,
+            None,
+        )
+        .map(drop)
+    }
+
+    /// Interruptible variant of [`Self::prefill_with_vision`] without a draw:
+    /// checks `stop` before every chunk (including the first) and returns the
+    /// number of tokens fed.
+    pub(crate) fn prefill_until_vision(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        scratch: &mut Qwen4ExpGraphBatchScratch,
+        tokens: &[u32],
+        vision: Option<&VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        self.prefill_chunks(
+            ctx,
+            state,
+            &mut scratch.scratch,
+            tokens,
+            Logits::None,
+            None,
+            vision,
+            Some(stop),
+        )
+        .map(|(fed, _)| fed)
     }
 
     /// Feeds prompt `tokens` in chunks of up to `prefill_chunk`. When `logits`
@@ -9970,15 +10453,68 @@ impl Qwen4ExpGraphExec {
         tokens: &[u32],
         want: Logits,
     ) -> Result<Option<Vec<f32>>> {
+        self.prefill_chunks(ctx, state, scratch, tokens, want, None, None, None)
+            .map(|(_, out)| out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunks(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        scratch: &mut Qwen4ExpGraphScratch,
+        tokens: &[u32],
+        want: Logits,
+        draw: Option<Draw<'_>>,
+        vision: Option<&VisionInput<'_>>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<(usize, Option<Vec<f32>>)> {
         ensure!(!tokens.is_empty(), "empty Qwen4Exp graph prefill");
         ensure!(state.spec.is_none(), "prefill during a pending speculative step");
         check_tokens(tokens, self.cfg.vocab_size)?;
         state.draft_vocab.note(state.pos, tokens);
+        let h = self.cfg.hidden_size;
+        if let Some(v) = vision {
+            let n = v.positions.len();
+            ensure!(
+                state.pos + tokens.len() <= n,
+                "the prompt's positions cover {n} tokens, the prefill feeds {}..{}",
+                state.pos,
+                state.pos + tokens.len()
+            );
+            for image in v.images {
+                ensure!(
+                    image.span.end() <= n,
+                    "image span {}..{} exceeds the prompt of {n} tokens",
+                    image.span.start,
+                    image.span.end()
+                );
+                ensure!(
+                    image.rows.shape() == [image.span.len, h]
+                        && image.rows.dtype() == DType::BF16,
+                    "image rows are {:?} {:?}, the span at {} needs bf16 [{}, {h}]",
+                    image.rows.shape(),
+                    image.rows.dtype(),
+                    image.span.start,
+                    image.span.len
+                );
+            }
+            state.rope_delta = v.positions.rope_delta;
+        }
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
         scratch.ensure_prefill(ctx, self, tokens.len())?;
+        let ratio = self.cfg.indexer.compress_ratio;
+        if vision.is_some() {
+            let max_chunk = tokens.len().min(self.prefill_chunk);
+            scratch.ensure_vision_positions(
+                ctx,
+                max_chunk + ratio,
+                self.prefill_chunk + ratio,
+            )?;
+        }
 
         let s = &*scratch;
-        let cap = s.prefill.as_ref().expect("allocated above");
+        let cap = s.prefill.as_ref().context("prefill scratch missing after growth")?;
         let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
         let vocab = self.cfg.vocab_size;
         let all_buf = (want == Logits::All)
@@ -9989,9 +10525,13 @@ impl Qwen4ExpGraphExec {
             .transpose()?;
         let mut all_logits =
             (want == Logits::All).then(|| Vec::with_capacity(tokens.len() * vocab));
+        let mut fed = 0usize;
 
         #[cfg(target_os = "linux")]
         if want != Logits::All
+            && draw.is_none()
+            && vision.is_none()
+            && stop.is_none()
             && self.dflash2.is_none()
             && let Some(ane) = self.ane_prefill.as_ref().filter(|a| {
                 a.pipeline_enabled
@@ -10034,6 +10574,7 @@ impl Qwen4ExpGraphExec {
                             ane,
                         )?;
                         state.pos += step_len;
+                        fed += step_len;
                         offset += step_len;
                         if let Some(pst) = &mut state.ple {
                             pst.hist = NgramHasher::advance(
@@ -10055,11 +10596,13 @@ impl Qwen4ExpGraphExec {
                         let chunk_want = if is_last { want } else { Logits::None };
                         if m >= ane.min_rows {
                             self.run_prefill_ane(
-                                ctx, state, s, &ps, chunk_want, 0, ane,
+                                ctx, state, s, &ps, chunk_want, None, None, 0, ane,
                             )?;
                         } else {
                             let mode = BatchMode::Prefill {
                                 logits: chunk_want,
+                                draw: None,
+                                vision: None,
                                 dflash2_tail: 0,
                             };
                             self.encode_batch(ctx, state, s, &ps, mode)?
@@ -10067,6 +10610,7 @@ impl Qwen4ExpGraphExec {
                                 .wait_polled()?;
                         }
                         state.pos += m;
+                        fed += m;
                         offset += m;
                         if let Some(pst) = &mut state.ple {
                             pst.hist = NgramHasher::advance(pst.hist, chunk);
@@ -10075,11 +10619,14 @@ impl Qwen4ExpGraphExec {
                     }
                 }
             }
-            return match want {
-                Logits::None => Ok(None),
-                Logits::Last => Ok(Some(s.logits.to_f32()?)),
-                Logits::All => unreachable!(),
-            };
+            return Ok((
+                fed,
+                match want {
+                    Logits::None => None,
+                    Logits::Last => Some(s.logits.to_f32()?),
+                    Logits::All => unreachable!(),
+                },
+            ));
         }
 
         #[cfg(target_os = "linux")]
@@ -10099,6 +10646,9 @@ impl Qwen4ExpGraphExec {
         let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_chunk).collect();
 
         for (ci, &chunk) in chunks.iter().enumerate() {
+            if stop.is_some_and(|f| f()) {
+                return Ok((fed, all_logits));
+            }
             remaining -= chunk.len();
             let is_last = remaining == 0;
             let mut ps = cap.chunk(chunk)?;
@@ -10112,14 +10662,35 @@ impl Qwen4ExpGraphExec {
             {
                 self.stage_ngram(w, p, chunk, pst.hist)?;
             }
+            let chunk_vision = match vision {
+                Some(v) => {
+                    let pos = state.pos;
+                    let lo = pos.saturating_sub(1) / ratio * ratio;
+                    let hi = pos + chunk.len();
+                    let pos_buf = s
+                        .vision_positions
+                        .as_ref()
+                        .context("vision positions scratch missing after growth")?;
+                    let positions = pos_buf.view(0, &[hi - lo, 3])?;
+                    positions
+                        .write_bytes(bytemuck::cast_slice(&v.positions.flat(lo..hi)))?;
+                    Some(PrefillVision { positions, base: lo, images: v.images })
+                }
+                None => None,
+            };
             let dflash2_tail = self.dflash2.as_ref().map_or(0, |df| {
-                df.config.sliding_window.saturating_sub(remaining).min(chunk.len())
+                if stop.is_some() {
+                    chunk.len().min(df.config.sliding_window)
+                } else {
+                    df.config.sliding_window.saturating_sub(remaining).min(chunk.len())
+                }
             });
             let chunk_want = match want {
                 Logits::All => Logits::All,
                 Logits::Last if is_last => Logits::Last,
                 _ => Logits::None,
             };
+            let chunk_draw = if is_last { draw } else { None };
             #[cfg(target_os = "linux")]
             let ran_ane = if let Some(ane) =
                 self.ane_prefill.as_ref().filter(|a| chunk.len() >= a.min_rows)
@@ -10130,6 +10701,8 @@ impl Qwen4ExpGraphExec {
                     s,
                     &ps,
                     chunk_want,
+                    chunk_draw,
+                    chunk_vision.as_ref(),
                     dflash2_tail,
                     ane,
                 )?;
@@ -10140,7 +10713,12 @@ impl Qwen4ExpGraphExec {
             #[cfg(not(target_os = "linux"))]
             let ran_ane = false;
             if !ran_ane {
-                let mode = BatchMode::Prefill { logits: chunk_want, dflash2_tail };
+                let mode = BatchMode::Prefill {
+                    logits: chunk_want,
+                    draw: chunk_draw,
+                    vision: chunk_vision.as_ref(),
+                    dflash2_tail,
+                };
                 let pending = self.encode_batch(ctx, state, s, &ps, mode)?.commit()?;
                 staged_ahead = false;
                 if ahead
@@ -10159,17 +10737,21 @@ impl Qwen4ExpGraphExec {
                 self.project_all_logits(ctx, s, &ps, buf, out)?;
             }
             state.pos += chunk.len();
+            fed += chunk.len();
             if let Some(pst) = &mut state.ple {
                 pst.hist = NgramHasher::advance(pst.hist, chunk);
             }
             state.conv_slot = 1 - state.conv_slot;
         }
 
-        match want {
-            Logits::None => Ok(None),
-            Logits::Last => Ok(Some(s.logits.to_f32()?)),
-            Logits::All => Ok(all_logits),
-        }
+        Ok((
+            fed,
+            match want {
+                Logits::None => None,
+                Logits::Last => Some(s.logits.to_f32()?),
+                Logits::All => all_logits,
+            },
+        ))
     }
 
     // --- speculation (MTP blk.{n_layer}, DFlash2, HybridDrafter, ContextCopy) ---
@@ -11213,6 +11795,7 @@ impl Qwen4ExpGraphExec {
             s,
             &ps,
             rope,
+            &[],
         )?;
         if chain > 0 {
             let hyper = ps
@@ -11269,7 +11852,17 @@ impl Qwen4ExpGraphExec {
                     let (pos0_w, blk0_w, cnt0_w) = &chain_words[0];
                     let at0 = AttnPos::gpu(pos0_w, pos0 + 1, pos0 + m, blk0_w, cnt0_w);
                     self.mtp_block(
-                        ctx, &pass, mtp, mst, &last, &out0, at0, s, &ps1, rope,
+                        ctx,
+                        &pass,
+                        mtp,
+                        mst,
+                        &last,
+                        &out0,
+                        at0,
+                        s,
+                        &ps1,
+                        rope,
+                        &[],
                     )?;
                     last = hyper.view(0, &[1, wide])?;
 
@@ -11332,7 +11925,17 @@ impl Qwen4ExpGraphExec {
                             p_cnt,
                         );
                         self.mtp_block(
-                            ctx, &pass, mtp, mst, &last, &prev_out, at, s, &ps1, rope,
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &prev_out,
+                            at,
+                            s,
+                            &ps1,
+                            rope,
+                            &[],
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                         self.hc_read_rows_with_inject(
@@ -11408,7 +12011,17 @@ impl Qwen4ExpGraphExec {
                         let at =
                             AttnPos::gpu(pos, pos0 + 1 + i, pos0 + m + i, block, count);
                         self.mtp_block(
-                            ctx, &pass, mtp, mst, &last, &out, at, s, &ps1, rope,
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &out,
+                            at,
+                            s,
+                            &ps1,
+                            rope,
+                            &[],
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                     }
@@ -11478,6 +12091,7 @@ impl Qwen4ExpGraphExec {
                 s,
                 &ps,
                 rope,
+                &[],
             )?;
             if drafts > 0 {
                 let hyper = ps.mtp_hyper.as_ref().expect("draft head scratch");
@@ -11524,6 +12138,7 @@ impl Qwen4ExpGraphExec {
                             s,
                             &ps1,
                             rope,
+                            &[],
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                     }
@@ -11625,6 +12240,7 @@ impl Qwen4ExpGraphExec {
                 s,
                 &capacity.rows(1)?,
                 Rope::Delta(state.rope_delta),
+                &[],
             )?;
         }
         s.sync.signal_done(&pass)?;
@@ -11766,7 +12382,17 @@ impl Qwen4ExpGraphExec {
             copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
             let ps = capacity.rows(m)?;
             self.mtp_block_caches(
-                ctx, &pass, mtp, mst, &hidden, &draws, pos0, s, &ps, rope,
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &hidden,
+                &draws,
+                pos0,
+                s,
+                &ps,
+                rope,
+                &[],
             )?;
         }
         s.sync.signal_done(&pass)?;

@@ -38,8 +38,8 @@ pub use presets::{
     deepseek4_spec_from_config, example_qwen36_hybrid_spec, example_squared_relu_spec,
     gemma4_spec_from_config, gemma4_spec_from_gguf, glimmer_spec,
     glimmer_spec_from_dims, glm53_spec_from_config, inkling2_spec_from_config,
-    mistral5_nano_spec, qwen4exp_spec_from_config, qwen36_spec_from_config,
-    qwen36_spec_from_gguf,
+    mistral5_nano_spec, qwen4exp_spec_from_config, qwen36_mlx_spec_from_config,
+    qwen36_mlx_spec_from_dir, qwen36_spec_from_config, qwen36_spec_from_gguf,
 };
 pub use spec::{
     EmbeddingsSpec, GraphOp, ModelDims, ModelGraphSpec, RopeSpec, SCHEMA_VERSION,

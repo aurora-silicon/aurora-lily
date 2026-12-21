@@ -498,7 +498,7 @@ pub fn attention(
                     l.v("indexer.k_norm.bias"),
                     l.v("indexer.pool_ape.weight"),
                 );
-                if pos + 1 <= cfg.indexer_selected_limit() {
+                if pos < cfg.indexer_selected_limit() {
                     (0..=pos).collect()
                 } else {
                     let iq = l.m("indexer.attn_q_b.weight").mv(&qr);

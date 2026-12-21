@@ -1,5 +1,6 @@
 //! Standalone Graph IR execution engine for validated Gemma 4
-//! [`ModelGraphSpec`]s (both dense E2B/E4B + PLE and MoE 26B-A4B GGUF).
+//! [`ModelGraphSpec`]s (dense E2B/E4B + PLE and MoE 26B-A4B, both GGUF and
+//! native oMLX/MLX safetensors, plus optional `mmproj` vision/audio towers).
 //!
 //! This module drives Lily's native Gemma 4 and GLM 5.3 Vulkan kernels directly
 //! from the validated [`ModelGraphSpec`] (tensor names, layer schedule,
@@ -16,6 +17,13 @@
 //!   `layer_output_scale.weight`, `rope_freqs.weight`, `k_eq_v` (absent
 //!   `attn_v`), shared KV layers (`kv_source_layer`), fused 3D
 //!   `ffn_gate_up_exps` / `ffn_down_exps`, and PLE tables.
+//! - Native oMLX / MLX safetensors loading via [`Gemma4GraphExec::load_mlx_with_options`]
+//!   with affine (`2/3/4/5/6/8`-bit, `group_size ∈ {32, 64, 128}`), MXFP8,
+//!   BF16, F16, and F32 weights, expert-by-expert streaming of `switch_glu`
+//!   tensors, and chunked MLX MoE dispatch.
+//! - Multimodal `mmproj` (`gemma4v` vision + `gemma4a` audio) loading, lazy
+//!   encoder scratch, soft-token scatter, PLE token zeroing, and non-causal
+//!   sliding-window attention across image spans on 26B-A4B / 31B.
 //! - [`PREFILL_CHUNK`] = 1024 with [`ATTN_ROWS`] = 256 inner attention turns
 //!   and 1-layer prefill pass pipelining (2 passes in flight).
 //! - M5 Max and M4 dispatch paths: `q8x` Q5_K GEMVs on `!ctx.g16()`,
@@ -27,22 +35,32 @@
 //! - Pipelined single-token GPU decode and continuous row batching via
 //!   [`crate::engine::rows`].
 
-use std::collections::VecDeque;
-use std::io::Read;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use half::{bf16, f16};
+#[cfg(target_os = "macos")]
+use objc2_metal::MTLBuffer;
 
+use crate::embeddinggemma2::mmproj::{AudioConfig, VisionConfig, find_mmproj_beside};
+use crate::embeddinggemma2::multimodal::MmProj;
 use crate::engine::cache::{Ring, host_copy};
+use crate::engine::media::{MediaPayload, MediaSpan, PreparedMedia};
 use crate::engine::{
-    CountsSlot, LoadOptions, PrefixVisitor, Segment, VerifyBlock, checkpoint,
-    expect_layout_end, rows, scheduling,
+    CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, VerifyBlock, VisionMode,
+    VisionTower, checkpoint, expect_layout_end, rows, scheduling,
 };
+use crate::experts::expert_cache::plan::{self, PrefillPolicy};
 #[cfg(target_os = "linux")]
 use crate::gemma4::ane_prefill::{Gemma4AneLayerWeights, Gemma4AnePrefill};
-use crate::gemma4::config::{ARCH as GEMMA4_ARCH, Config};
+use crate::gemma4::config::{ARCH as GEMMA4_ARCH, Config, k_rot_of};
 use crate::gemma4::draft;
+use crate::gemma4::mlx::parse_hf_dir;
 use crate::gemma4::tokenizer;
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::graph_ir::spec::{
@@ -57,16 +75,23 @@ use crate::kernels::sample::{
     sample_f32, samples,
 };
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, PendingPass};
+use crate::safetensors::{Checkpoint, SafetensorsDType, TensorMeta};
 use crate::tensor::{DType, Tensor};
+use crate::weights::QuantWeights;
 
 /// Prompt prefill chunk size. Each routed expert's weights are decoded once
 /// per chunk, so 1024-row chunks substantially outperform 256-row chunks on
 /// both UD-IQ2_M and UD-Q5_K_M.
 pub(crate) const PREFILL_CHUNK: usize = 1024;
 
+/// Maximum rows a single forward pass may take when a non-causal vision span
+/// runs as one chunk (`crate::embeddinggemma2::media::MAX_SOFT_TOKENS = 1120`).
+pub(crate) const MAX_RUN_ROWS: usize = crate::embeddinggemma2::media::MAX_SOFT_TOKENS;
+
 /// Inner K/V store and attention turn size within a prefill chunk so each
 /// sliding-window ring only needs `window + ATTN_ROWS` slots (unless trailing
-/// shared-KV layers require `window + PREFILL_CHUNK`).
+/// shared-KV layers require `window + PREFILL_CHUNK` or non-causal vision
+/// requires `window + MAX_RUN_ROWS`).
 pub(crate) const ATTN_ROWS: usize = 256;
 
 /// Default exact-GEMV row cap for decode, verify, and narrow-RAM devices.
@@ -82,9 +107,36 @@ pub(crate) const MAX_SEQ: usize = crate::kernels::attention::MAX_SEQ;
 /// least this; greedy chains stop at the first draft below it.
 const DRAFT_MIN_PROB: f32 = 0.3;
 
-/// Reserved GPU bytes for argument arenas of in-flight passes when sizing ANE.
-#[cfg(target_os = "linux")]
+/// Reserved GPU bytes for argument arenas of in-flight passes when fitting
+/// memory limits and sizing ANE.
 const PASS_ARENAS: usize = 4 << 20;
+
+/// On a 16 GB tier 512-row runs prefill a 4K prompt 22% faster than 256-row
+/// ones for ~3.6K tokens of its 25K context (UD-IQ2_M, 2026-11-15). Preserve
+/// 16K tokens, or the shortest run's context when that is less.
+const PROMPT_RUN_POLICY: PrefillPolicy = PrefillPolicy::KeepContext(16384);
+
+/// Tensor name prefixes skipped cleanly when loading text-only MLX weights.
+const SKIP_PREFIXES: &[&str] = &[
+    "vision_tower.",
+    "model.vision_tower.",
+    "embed_vision.",
+    "model.embed_vision.",
+    "audio_tower.",
+    "model.audio_tower.",
+    "embed_audio.",
+    "model.embed_audio.",
+    "multi_modal_projector.",
+    "model.multi_modal_projector.",
+    "language_model.mtp.",
+    "model.language_model.mtp.",
+    "mtp.",
+];
+
+/// Rows a state of `context` tokens may grow to with default narrow lookahead.
+fn capacity_cap(context: usize) -> usize {
+    (context + MAX_ROWS).min(MAX_SEQ)
+}
 
 /// Drafts a verify pass from position `pos` may carry within `max_capacity`.
 fn drafts_fit(pos: usize, max_capacity: usize, n: usize) -> usize {
@@ -102,7 +154,6 @@ fn draft_caps(wide_ok: bool) -> (usize, usize) {
 }
 
 /// GPU bytes per token of context added by decode attention partials.
-#[cfg(target_os = "linux")]
 fn partial_bytes_per_token(cfg: &Config) -> u64 {
     let d = cfg.head_dim.max(cfg.head_dim_swa);
     (4 * g4::attn_partial_len(MAX_ROWS, cfg.n_head, d, 1) / g4::ATTN_CHUNK) as u64 + 1
@@ -393,6 +444,31 @@ fn ring_slots(cfg: &Config) -> usize {
     } else {
         cfg.window + ATTN_ROWS
     }
+}
+
+/// Ring slots accounting for non-causal vision spans (up to [`MAX_RUN_ROWS`]
+/// tokens) on models with `cfg.vision_non_causal()`.
+fn ring_slots_for(cfg: &Config, has_non_causal_vision: bool) -> usize {
+    if has_non_causal_vision && cfg.vision_non_causal() {
+        cfg.window + MAX_RUN_ROWS
+    } else {
+        ring_slots(cfg)
+    }
+}
+
+/// Longest context (multiple of 256 tokens, at most the model's and `MAX_SEQ`)
+/// whose session peak and attention partials fit inside `room` bytes.
+fn fit_tokens_with_ring(
+    cfg: &Config,
+    room: u64,
+    checkpoints: usize,
+    swa_ring_slots: usize,
+) -> usize {
+    let peak = |c: usize| session_peak_with_ring(cfg, c, checkpoints, swa_ring_slots);
+    let per_token = (peak(256) - peak(0)) / 256 + partial_bytes_per_token(cfg);
+    let rows = room.saturating_sub(peak(0)) / per_token.max(1);
+    let context = (rows as usize).saturating_sub(MAX_ROWS) / 256 * 256;
+    context.min(cfg.context_length).min(MAX_SEQ)
 }
 
 /// GPU bytes of one session's caches for `capacity` tokens and `checkpoints`
@@ -961,12 +1037,14 @@ pub(crate) struct Gemma4GraphExec {
     cfg: Config,
     kv_source: Vec<usize>,
     checkpoint_id: String,
-    mapped: Mapped,
+    mapped: Option<Mapped>,
+    mlx_buffers: Vec<Buffer>,
     stop_ids: Vec<u32>,
     layers: Vec<LayerW>,
     /// Token embedding, also used as the LM head when `lm_head` is `None`.
     embed: QWeight,
-    /// Optional untied LM head when `spec.embeddings.lm_head` is present.
+    /// Optional untied LM head when `spec.embeddings.lm_head` is present or
+    /// an MLX checkpoint sets `tie_word_embeddings: false`.
     lm_head: Option<QWeight>,
     /// Per-layer embedding global weights (dense E2B / E4B).
     ple: Option<PleGlobalW>,
@@ -979,9 +1057,13 @@ pub(crate) struct Gemma4GraphExec {
     prefill_rows: usize,
     verify_max_rows: usize,
     draft: Option<Gemma4GraphDraft>,
+    /// Optional multimodal projector (`gemma4v` vision and/or `gemma4a` audio
+    /// tower) loaded from a companion `mmproj` GGUF.
+    mmproj: Option<MmProj>,
     drafts: usize,
     draft_min_prob: f32,
     memory_limit: Option<u64>,
+    acquire_reserve: Option<u64>,
     context_cap: usize,
     /// Q5_K attention and dense projections over int8 `q8x` activations on
     /// non-G16 GPUs (M5 Max).
@@ -1012,8 +1094,8 @@ impl Gemma4GraphExec {
     }
 
     /// Opens and zero-copy maps a Gemma 4 GGUF with full [`LoadOptions`]
-    /// (optional `gemma4-assistant` draft model, memory limit, and Linux
-    /// H16/H17 ANE prefill accelerator).
+    /// (optional `mmproj` vision/audio tower, `gemma4-assistant` draft model,
+    /// memory limit, and Linux H16/H17 ANE prefill accelerator).
     pub(crate) fn load_gguf_with_options(
         ctx: &MetalContext,
         gguf: &Gguf,
@@ -1021,6 +1103,10 @@ impl Gemma4GraphExec {
         max_seq: usize,
         options: &LoadOptions,
     ) -> Result<Self> {
+        ensure!(
+            options.mmproj.is_none() || options.vision != VisionMode::Off,
+            "--mmproj cannot be combined with --vision off"
+        );
         ensure!(
             spec.arch_family == GEMMA4_ARCH,
             "Gemma4GraphExec expected arch_family {GEMMA4_ARCH:?}, got {:?}",
@@ -1324,7 +1410,18 @@ impl Gemma4GraphExec {
                 m.gate_up_exps.mlx.is_none() && m.gate_up_exps.ty == GgmlType::Q5K
             });
 
-        let swa_ring_slots = ring_slots(&cfg);
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        // Load companion `mmproj` (vision + audio) before sizing ANE or
+        // fitting `--memory-limit-gb` so its Vulkan-mapped buffers are counted
+        // in `ctx.current_allocated()`.
+        let (mmproj, mmproj_path) =
+            Self::load_mmproj_if_enabled(ctx, &gguf.path, cfg.hidden, options)?;
+        let has_nc_vision = cfg.vision_non_causal()
+            && mmproj.as_ref().is_some_and(|m| m.vision.is_some());
+        let swa_ring_slots = ring_slots_for(&cfg, has_nc_vision);
         let embed_scale =
             spec.embeddings.embed_scale.unwrap_or((cfg.hidden as f32).sqrt());
         let softcap = spec.embeddings.logit_softcap.unwrap_or(cfg.softcap);
@@ -1341,107 +1438,46 @@ impl Gemma4GraphExec {
             }
         });
 
-        let draft_path = if let Some(dp) = options.dflash2.as_deref() {
-            Some(dp.to_path_buf())
-        } else if options.mtp_drafts > 0 {
-            draft::find_beside(&gguf.path, cfg.hidden)?
+        let effective_limit = if options.memory_limit.is_some() {
+            plan::memory_limit(
+                ctx,
+                &gguf.path,
+                options.memory_limit,
+                mmproj_path.as_deref(),
+            )
         } else {
             None
         };
-        let mut loaded_draft = None;
-        let mut max_drafts = 0usize;
-        let mut verify_max_rows = MAX_ROWS;
-        let mut draft_min_prob = 0.0f32;
-        if let Some(dp) = draft_path {
-            let wide_ok = crate::engine::calibration::wide_verify_ok(
-                options.memory_limit,
-                ctx.recommended_working_set() as u64,
-            );
-            let (draft_cap, verify_rows) = draft_caps(wide_ok);
-            let cap_drafts = if options.mtp_drafts > 0 {
-                options.mtp_drafts.min(draft_cap)
-            } else {
-                draft_cap
-            };
-            let verify_max_drafts = verify_rows - 1;
-            let d = Gemma4GraphDraft::load_with_capacity(
+
+        let (loaded_draft, max_drafts, verify_max_rows, draft_min_prob) =
+            Self::load_optional_draft(
                 ctx,
-                &dp,
+                &gguf.path,
                 &cfg,
                 &kv_source,
-                cap_drafts,
-                verify_max_drafts,
+                options,
+                effective_limit,
             )?;
-            eprintln!(
-                "draft model: {} ({:.2} GB)",
-                dp.display(),
-                d.bytes() as f64 / 1e9
-            );
-            loaded_draft = Some(d);
-            max_drafts = cap_drafts;
-            verify_max_rows = verify_rows;
-            draft_min_prob = DRAFT_MIN_PROB;
-        } else if options.mtp_drafts > 0 {
-            eprintln!(
-                "draft model: none beside {} (a gemma4-assistant GGUF); no speculative decoding",
-                gguf.path.display()
-            );
-        }
 
         #[cfg(target_os = "linux")]
-        let ane = {
-            let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-            );
-            let max_ane_bytes = options.memory_limit.map(|limit| {
-                let used = ctx.current_allocated() as u64;
-                let min_session = session_peak_with_ring(
-                    &cfg,
-                    (4096 + verify_max_rows).min(MAX_SEQ),
-                    checkpoints,
-                    swa_ring_slots,
-                )
-                .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&cfg)));
-                let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
-                let spare = limit.saturating_sub(
-                    used.saturating_add(min_scratch).saturating_add(min_session),
-                );
-                (spare / 2).min(2560 << 20)
-            });
-            let layer_refs: Vec<Gemma4AneLayerWeights<'_>> = layers
-                .iter()
-                .map(|l| Gemma4AneLayerWeights {
-                    q: &l.q,
-                    k: l.k.as_ref(),
-                    v: l.v.as_ref(),
-                    o: &l.o,
-                    gate: &l.gate,
-                    up: &l.up,
-                    down: &l.down,
-                })
-                .collect();
-            match Gemma4AnePrefill::maybe_load_from(
-                ctx,
-                &cfg,
-                &layer_refs,
-                max_ane_bytes,
-            ) {
-                Ok(a) => a,
-                Err(e) => {
-                    eprintln!(
-                        "gemma4 ane: initialization failed ({e:#}); falling back to GPU prefill"
-                    );
-                    None
-                }
-            }
-        };
+        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
+        #[cfg(target_os = "linux")]
+        let ane = Self::maybe_load_ane(
+            ctx,
+            &cfg,
+            &layers,
+            effective_limit,
+            checkpoints,
+            swa_ring_slots,
+            verify_max_rows,
+        );
 
-        Ok(Self {
+        let mut model = Self {
             cfg,
             kv_source,
             checkpoint_id,
-            mapped,
+            mapped: Some(mapped),
+            mlx_buffers: Vec::new(),
             stop_ids,
             layers,
             embed,
@@ -1455,16 +1491,649 @@ impl Gemma4GraphExec {
             prefill_rows: PREFILL_CHUNK,
             verify_max_rows,
             draft: loaded_draft,
+            mmproj,
             drafts: max_drafts,
             draft_min_prob,
-            memory_limit: options.memory_limit,
+            memory_limit: effective_limit,
+            acquire_reserve: None,
             context_cap,
             q8x,
             q8x_experts,
             xh_experts: !ctx.g16(),
             #[cfg(target_os = "linux")]
             ane,
-        })
+        };
+        if let Some(limit) = model.memory_limit {
+            match Self::fit_memory_limit(&mut model, ctx, limit, checkpoints, "gemma4")
+            {
+                Ok(_) => {}
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && model.ane.is_some() => {
+                    eprintln!(
+                        "gemma4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    model.ane = None;
+                    Self::fit_memory_limit(
+                        &mut model,
+                        ctx,
+                        limit,
+                        checkpoints,
+                        "gemma4",
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(model)
+    }
+
+    /// Loads a native oMLX / MLX safetensors Gemma 4 checkpoint directory with
+    /// full [`LoadOptions`] (affine 2/3/4/5/6/8-bit, MXFP8, BF16/F16/F32, PLE,
+    /// MoE `switch_glu`, dense, shared KV, optional `gemma4-assistant` draft,
+    /// ANE for unquantized dense layers, and `--memory-limit-gb` fitting).
+    ///
+    /// Matches `src/gemma4/mlx.rs` and `src/gemma4/engine.rs`, rejecting
+    /// `--mmproj` on native MLX directories.
+    pub(crate) fn load_mlx_with_options(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        ensure!(
+            options.mmproj.is_none() || options.vision != VisionMode::Off,
+            "--mmproj cannot be combined with --vision off"
+        );
+        ensure!(
+            options.mmproj.is_none(),
+            "--mmproj is not supported for native MLX Gemma 4 directories"
+        );
+        ensure!(
+            spec.arch_family == GEMMA4_ARCH,
+            "Gemma4GraphExec expected arch_family {GEMMA4_ARCH:?}, got {:?}",
+            spec.arch_family
+        );
+        let hf = parse_hf_dir(dir)?;
+        let mut cfg = hf.cfg;
+        ensure!(
+            spec.dims.num_layers == cfg.n_layer
+                && spec.layer_schedule.len() == cfg.n_layer,
+            "spec layer count ({} / schedule {}) does not match HF num_hidden_layers {}",
+            spec.dims.num_layers,
+            spec.layer_schedule.len(),
+            cfg.n_layer
+        );
+        ensure!(
+            spec.dims.hidden_size == cfg.hidden && spec.dims.vocab_size == cfg.vocab,
+            "spec dims (hidden={}, vocab={}) do not match HF (hidden={}, vocab={})",
+            spec.dims.hidden_size,
+            spec.dims.vocab_size,
+            cfg.hidden,
+            cfg.vocab
+        );
+        ensure!(
+            spec.dims.num_attention_heads == cfg.n_head,
+            "spec num_attention_heads {} does not match HF {}",
+            spec.dims.num_attention_heads,
+            cfg.n_head
+        );
+
+        let ckpt = Checkpoint::open(dir)?;
+        ensure!(
+            !ckpt.names().any(|n| n.contains(".experts.gate_up_proj")),
+            "Gemma 4 MLX directory {} uses raw-HF experts.gate_up_proj layout, expected switch_glu",
+            dir.display()
+        );
+        let (pfx, head_pfx) = detect_prefixes(&ckpt)?;
+        let checkpoint_id = dir_checkpoint_id(ctx, dir)?;
+        let loader = MlxLoader::new(ctx, ckpt);
+
+        let h = cfg.hidden;
+        let embed = loader.qweight(&format!("{pfx}embed_tokens"), cfg.vocab, h)?;
+        let lm_head = if hf.tie_word_embeddings {
+            None
+        } else {
+            let base = format!("{head_pfx}lm_head");
+            let alt = format!("{pfx}lm_head");
+            let chosen = if loader.has_weight(&base) { base } else { alt };
+            Some(loader.qweight(&chosen, cfg.vocab, h)?)
+        };
+        let output_norm = loader.f32(&format!("{pfx}norm.weight"), h)?;
+        let rope_freqs = Tensor::from_f32(ctx, &hf.rope_freqs, &[hf.rope_freqs.len()])?;
+        loader.track_buffer(&rope_freqs);
+        let ones_scale = Tensor::from_f32(ctx, &[1.0], &[1])?;
+        loader.track_buffer(&ones_scale);
+
+        let ple = if cfg.has_ple() {
+            Some(PleGlobalW {
+                tok_embd: loader.qweight(
+                    &format!("{pfx}embed_tokens_per_layer"),
+                    cfg.vocab,
+                    cfg.n_layer * cfg.ple_dim,
+                )?,
+                model_proj: loader.qweight(
+                    &format!("{pfx}per_layer_model_projection"),
+                    cfg.n_layer * cfg.ple_dim,
+                    h,
+                )?,
+                proj_norm: loader.f32(
+                    &format!("{pfx}per_layer_projection_norm.weight"),
+                    cfg.ple_dim,
+                )?,
+            })
+        } else {
+            None
+        };
+
+        let mut kv_source = Vec::with_capacity(cfg.n_layer);
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let names = extract_layer_names(spec, il)?;
+            let src_il = names.kv_source_override.unwrap_or(cfg.kv_source[il]);
+            ensure!(
+                src_il == cfg.kv_source[il],
+                "layer {il}: spec kv_source_layer {src_il} != HF kv_source {}",
+                cfg.kv_source[il]
+            );
+            kv_source.push(src_il);
+
+            let lp = format!("{pfx}layers.{il}");
+            let d = cfg.head_dim_of(il);
+            let qw = cfg.q_width(il);
+            let kw = cfg.kv_width(il);
+            let attn = format!("{lp}.self_attn");
+
+            let q = loader.qweight(&format!("{attn}.q_proj"), qw, h)?;
+            let q_norm = loader.f32(&format!("{attn}.q_norm.weight"), d)?;
+            let (k, v, k_norm) = if cfg.has_kv(il) {
+                let k_w = loader.qweight(&format!("{attn}.k_proj"), kw, h)?;
+                let v_base = format!("{attn}.v_proj");
+                let v_w = if loader.has_weight(&v_base) {
+                    Some(loader.qweight(&v_base, kw, h)?)
+                } else if !cfg.swa[il] && hf.attention_k_eq_v {
+                    None
+                } else {
+                    bail!(
+                        "layer {il}: missing {v_base}.weight (attention_k_eq_v={}, swa={})",
+                        hf.attention_k_eq_v,
+                        cfg.swa[il]
+                    );
+                };
+                let kn = loader.f32(&format!("{attn}.k_norm.weight"), d)?;
+                let k_ff =
+                    (!cfg.swa[il] && v_w.is_none()).then_some(hf.rope_freqs.as_slice());
+                cfg.k_rot[il] = k_rot_of(d, k_ff);
+                (Some(k_w), v_w, Some(kn))
+            } else {
+                cfg.k_rot[il] = cfg.k_rot[cfg.kv_source[il]];
+                (None, None, None)
+            };
+            let o = loader.qweight(&format!("{attn}.o_proj"), h, qw)?;
+
+            let ff = cfg.ff_of(il);
+            let mlp = format!("{lp}.mlp");
+            let gate = loader.qweight(&format!("{mlp}.gate_proj"), ff, h)?;
+            let up = loader.qweight(&format!("{mlp}.up_proj"), ff, h)?;
+            let down = loader.qweight(&format!("{mlp}.down_proj"), h, ff)?;
+
+            let moe = if cfg.is_moe() {
+                let router =
+                    loader.qweight(&format!("{lp}.router.proj"), cfg.n_expert, h)?;
+                let r_scale = loader.read_f32_vec(&format!("{lp}.router.scale"), h)?;
+                let inv_sqrt_h = 1.0 / (h as f32).sqrt();
+                let rw_vec: Vec<f32> =
+                    r_scale.iter().map(|&v| v * inv_sqrt_h).collect();
+                let router_w = Tensor::from_f32(ctx, &rw_vec, &[h])?;
+                loader.track_buffer(&router_w);
+                let down_scale = loader
+                    .f32(&format!("{lp}.router.per_expert_scale"), cfg.n_expert)?;
+                let (gate_up_exps, down_exps) = loader.switch_glu_experts(
+                    &format!("{lp}.experts.switch_glu"),
+                    cfg.n_expert,
+                    cfg.ff_expert,
+                    h,
+                )?;
+                Some(MoeLayerW {
+                    post_ffw_norm_1: loader
+                        .f32(&format!("{lp}.post_feedforward_layernorm_1.weight"), h)?,
+                    router,
+                    router_w,
+                    pre_ffw_norm_2: loader
+                        .f32(&format!("{lp}.pre_feedforward_layernorm_2.weight"), h)?,
+                    gate_up_exps,
+                    down_exps,
+                    slot_of: None,
+                    n_slots: cfg.n_expert,
+                    down_scale,
+                    post_ffw_norm_2: loader
+                        .f32(&format!("{lp}.post_feedforward_layernorm_2.weight"), h)?,
+                })
+            } else {
+                None
+            };
+
+            let ple_layer = if cfg.has_ple() {
+                Some(PleLayerW {
+                    inp_gate: loader.qweight(
+                        &format!("{lp}.per_layer_input_gate"),
+                        cfg.ple_dim,
+                        h,
+                    )?,
+                    proj: loader.qweight(
+                        &format!("{lp}.per_layer_projection"),
+                        h,
+                        cfg.ple_dim,
+                    )?,
+                    post_norm: loader
+                        .f32(&format!("{lp}.post_per_layer_input_norm.weight"), h)?,
+                })
+            } else {
+                None
+            };
+
+            let out_scale_name = format!("{lp}.layer_scalar");
+            let out_scale = if loader.ckpt.meta(&out_scale_name).is_some() {
+                loader.f32_scalar(&out_scale_name)?
+            } else {
+                ones_scale.clone()
+            };
+
+            let rope_base =
+                names.rope_base_override.unwrap_or_else(|| cfg.rope_base_of(il));
+            layers.push(LayerW {
+                attn_norm: loader.f32(&format!("{lp}.input_layernorm.weight"), h)?,
+                q,
+                k,
+                v,
+                o,
+                q_norm,
+                k_norm,
+                post_attn_norm: loader
+                    .f32(&format!("{lp}.post_attention_layernorm.weight"), h)?,
+                ffn_norm: loader
+                    .f32(&format!("{lp}.pre_feedforward_layernorm.weight"), h)?,
+                gate,
+                up,
+                down,
+                moe,
+                post_ffw_norm: loader
+                    .f32(&format!("{lp}.post_feedforward_layernorm.weight"), h)?,
+                ple: ple_layer,
+                out_scale,
+                rope_base,
+            });
+        }
+
+        loader.finish()?;
+        let stop_ids = tokenizer::stop_ids_from_dir(dir, &hf.eos_ids);
+        let swa_ring_slots = ring_slots(&cfg);
+        let embed_scale =
+            spec.embeddings.embed_scale.unwrap_or((cfg.hidden as f32).sqrt());
+        let softcap = spec.embeddings.logit_softcap.unwrap_or(cfg.softcap);
+        let context_cap = max_seq.max(1).min(cfg.context_length).min(MAX_SEQ);
+        let mlx_buffers = loader.into_buffers();
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        let effective_limit = options.memory_limit.map(|limit| {
+            #[cfg(target_os = "linux")]
+            let limit = crate::engine::memory::cap_limit_to_working_set(
+                limit,
+                ctx.recommended_working_set() as u64,
+            );
+            limit
+        });
+
+        let (loaded_draft, max_drafts, verify_max_rows, draft_min_prob) =
+            Self::load_optional_draft(
+                ctx,
+                dir,
+                &cfg,
+                &kv_source,
+                options,
+                effective_limit,
+            )?;
+
+        #[cfg(target_os = "linux")]
+        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
+        #[cfg(target_os = "linux")]
+        let ane = {
+            // `dequant_qweight_f32` only supports unquantized/GGUF weights;
+            // enable ANE on MLX directories only when all dense projections
+            // are unquantized BF16/F32.
+            let dense_unquant = layers.iter().all(|l| {
+                l.q.mlx.is_none()
+                    && l.k.as_ref().is_none_or(|k| k.mlx.is_none())
+                    && l.v.as_ref().is_none_or(|v| v.mlx.is_none())
+                    && l.o.mlx.is_none()
+                    && l.gate.mlx.is_none()
+                    && l.up.mlx.is_none()
+                    && l.down.mlx.is_none()
+            });
+            if dense_unquant {
+                Self::maybe_load_ane(
+                    ctx,
+                    &cfg,
+                    &layers,
+                    effective_limit,
+                    checkpoints,
+                    swa_ring_slots,
+                    verify_max_rows,
+                )
+            } else {
+                None
+            }
+        };
+
+        let mut model = Self {
+            cfg,
+            kv_source,
+            checkpoint_id,
+            mapped: None,
+            mlx_buffers,
+            stop_ids,
+            layers,
+            embed,
+            lm_head,
+            ple,
+            output_norm,
+            rope_freqs: Some(rope_freqs),
+            embed_scale,
+            softcap,
+            swa_ring_slots,
+            prefill_rows: PREFILL_CHUNK,
+            verify_max_rows,
+            draft: loaded_draft,
+            mmproj: None,
+            drafts: max_drafts,
+            draft_min_prob,
+            memory_limit: effective_limit,
+            acquire_reserve: None,
+            context_cap,
+            q8x: false,
+            q8x_experts: false,
+            xh_experts: !ctx.g16(),
+            #[cfg(target_os = "linux")]
+            ane,
+        };
+        if let Some(limit) = model.memory_limit {
+            match Self::fit_memory_limit(
+                &mut model,
+                ctx,
+                limit,
+                checkpoints,
+                "gemma4 mlx",
+            ) {
+                Ok(_) => {}
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && model.ane.is_some() => {
+                    eprintln!(
+                        "gemma4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    model.ane = None;
+                    Self::fit_memory_limit(
+                        &mut model,
+                        ctx,
+                        limit,
+                        checkpoints,
+                        "gemma4 mlx",
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(model)
+    }
+
+    fn load_mmproj_if_enabled(
+        ctx: &MetalContext,
+        path: &Path,
+        hidden: usize,
+        options: &LoadOptions,
+    ) -> Result<(Option<MmProj>, Option<std::path::PathBuf>)> {
+        if options.vision == VisionMode::Off {
+            return Ok((None, None));
+        }
+        let mp = match options.mmproj.as_deref() {
+            Some(p) => Some(p.to_path_buf()),
+            None => find_mmproj_beside(path, hidden)?,
+        };
+        let Some(mp_path) = mp else {
+            return Ok((None, None));
+        };
+        let mm = MmProj::load(ctx, &mp_path, hidden)
+            .with_context(|| format!("loading mmproj {}", mp_path.display()))?;
+        mm.prewarm(ctx)?;
+        Ok((Some(mm), Some(mp_path)))
+    }
+
+    fn load_optional_draft(
+        ctx: &MetalContext,
+        path: &Path,
+        cfg: &Config,
+        kv_source: &[usize],
+        options: &LoadOptions,
+        effective_limit: Option<u64>,
+    ) -> Result<(Option<Gemma4GraphDraft>, usize, usize, f32)> {
+        let draft_path = if let Some(dp) = options.dflash2.as_deref() {
+            Some(dp.to_path_buf())
+        } else if options.mtp_drafts > 0 {
+            draft::find_beside(path, cfg.hidden)?
+        } else {
+            None
+        };
+        let Some(dp) = draft_path else {
+            if options.mtp_drafts > 0 {
+                eprintln!(
+                    "draft model: none beside {} (a gemma4-assistant GGUF); no speculative decoding",
+                    path.display()
+                );
+            }
+            return Ok((None, 0, MAX_ROWS, 0.0));
+        };
+        let wide_ok = crate::engine::calibration::wide_verify_ok(
+            effective_limit,
+            ctx.recommended_working_set() as u64,
+        );
+        let (draft_cap, verify_rows) = draft_caps(wide_ok);
+        let cap_drafts = if options.mtp_drafts > 0 {
+            options.mtp_drafts.min(draft_cap)
+        } else {
+            draft_cap
+        };
+        let verify_max_drafts = verify_rows - 1;
+        let d = Gemma4GraphDraft::load_with_capacity(
+            ctx,
+            &dp,
+            cfg,
+            kv_source,
+            cap_drafts,
+            verify_max_drafts,
+        )?;
+        eprintln!("draft model: {} ({:.2} GB)", dp.display(), d.bytes() as f64 / 1e9);
+        Ok((Some(d), cap_drafts, verify_rows, DRAFT_MIN_PROB))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn maybe_load_ane(
+        ctx: &MetalContext,
+        cfg: &Config,
+        layers: &[LayerW],
+        memory_limit: Option<u64>,
+        checkpoints: usize,
+        swa_ring_slots: usize,
+        verify_max_rows: usize,
+    ) -> Option<Gemma4AnePrefill> {
+        let max_ane_bytes = memory_limit.map(|limit| {
+            let used = ctx.current_allocated() as u64;
+            let min_session = session_peak_with_ring(
+                cfg,
+                (4096 + verify_max_rows).min(MAX_SEQ),
+                checkpoints,
+                swa_ring_slots,
+            )
+            .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(cfg)));
+            let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
+            let spare = limit.saturating_sub(
+                used.saturating_add(min_scratch).saturating_add(min_session),
+            );
+            (spare / 2).min(2560 << 20)
+        });
+        let layer_refs: Vec<Gemma4AneLayerWeights<'_>> = layers
+            .iter()
+            .map(|l| Gemma4AneLayerWeights {
+                q: &l.q,
+                k: l.k.as_ref(),
+                v: l.v.as_ref(),
+                o: &l.o,
+                gate: &l.gate,
+                up: &l.up,
+                down: &l.down,
+            })
+            .collect();
+        match Gemma4AnePrefill::maybe_load_from(ctx, cfg, &layer_refs, max_ane_bytes) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!(
+                    "gemma4 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                );
+                None
+            }
+        }
+    }
+
+    fn fit_memory_limit(
+        model: &mut Self,
+        ctx: &MetalContext,
+        limit: u64,
+        checkpoints: usize,
+        label: &str,
+    ) -> Result<(usize, u64, usize)> {
+        let before = ctx.current_allocated();
+        let resident = (before + PASS_ARENAS + model.ane_non_vulkan_bytes()) as u64;
+        let shortest = PREFILL_CHUNK / 4;
+        let fit = PROMPT_RUN_POLICY
+            .select([PREFILL_CHUNK, PREFILL_CHUNK / 2, shortest], |rows| {
+                model.prefill_rows = rows;
+                let scratch =
+                    plan::scratch_bytes(ctx, before, || model.new_scratch(ctx, 1))?;
+                let allocated = resident + scratch;
+                match model.fit_context(limit, allocated, checkpoints) {
+                    Ok(context) => Ok(Some((allocated, context))),
+                    Err(e) if rows == shortest => Err(e),
+                    Err(_) => Ok(None),
+                }
+            })?
+            .context("no Gemma prompt width fits")?;
+        // Restore the selected width's session reserve after probing narrower runs.
+        model.prefill_rows = fit.rows;
+        let context = model.fit_context(limit, fit.allocated, checkpoints)?;
+        let ane = model.ane_non_vulkan_bytes();
+        let ane_note = if ane > 0 {
+            format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "{label}: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
+             scratch{ane_note}: contexts of up to {context} tokens (one session of at most {:.2} GB with \
+             {checkpoints} snapshots), prompt runs of {} rows; --max-seq is capped there",
+            limit as f64 / (1u64 << 30) as f64,
+            limit as f64 / 1e9,
+            limit.saturating_sub(fit.allocated) as f64 / 1e9,
+            fit.allocated as f64 / 1e9,
+            model.session_peak(capacity_cap(context), checkpoints) as f64 / 1e9,
+            fit.rows,
+        );
+        Ok((fit.rows, fit.allocated, context))
+    }
+
+    /// Fits `context_cap` and `acquire_reserve` so one session's peak plus
+    /// `allocated` (weights, scratch, arenas, and non-Vulkan ANE) fits `limit`.
+    pub(crate) fn fit_context(
+        &mut self,
+        limit: u64,
+        allocated: u64,
+        checkpoints: usize,
+    ) -> Result<usize> {
+        let room = limit.saturating_sub(allocated);
+        let context =
+            fit_tokens_with_ring(&self.cfg, room, checkpoints, self.swa_ring_slots);
+        ensure!(
+            context >= 4096,
+            "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: a context \
+             of {context} tokens (lily wants at least 4096)",
+            limit as f64 / (1u64 << 30) as f64,
+            room as f64 / 1e9,
+            allocated as f64 / 1e9
+        );
+        self.context_cap = context;
+        self.acquire_reserve =
+            Some(self.session_peak(capacity_cap(context), checkpoints) as u64);
+        Ok(context)
+    }
+
+    /// Whether a vision tower is loaded on a model that runs non-causal SWA
+    /// attention across image spans (26B-A4B / 31B).
+    pub(crate) fn has_non_causal_vision(&self) -> bool {
+        self.cfg.vision_non_causal()
+            && self.mmproj.as_ref().is_some_and(|m| m.vision.is_some())
+    }
+
+    /// Loaded vision tower hyperparameters, if any.
+    #[allow(dead_code)]
+    pub(crate) fn vision_config(&self) -> Option<&VisionConfig> {
+        self.mmproj.as_ref().and_then(|m| m.cfg.vision.as_ref())
+    }
+
+    /// Loaded audio tower hyperparameters, if any.
+    #[allow(dead_code)]
+    pub(crate) fn audio_config(&self) -> Option<&AudioConfig> {
+        self.mmproj.as_ref().and_then(|m| m.cfg.audio.as_ref())
+    }
+
+    /// Loaded vision tower summary for `Prefill::vision_tower`.
+    pub(crate) fn vision_tower(&self) -> Option<VisionTower> {
+        let mm = self.mmproj.as_ref()?;
+        let vcfg = mm.cfg.vision.as_ref()?;
+        let bytes = mm.weight_buffers().iter().map(|b| b.length()).sum();
+        Some(VisionTower::Loaded { bytes, blocks: vcfg.n_layer })
+    }
+
+    /// Loaded audio tower summary for `Prefill::audio_tower`.
+    #[allow(dead_code)]
+    pub(crate) fn audio_tower(&self) -> Option<VisionTower> {
+        let mm = self.mmproj.as_ref()?;
+        let acfg = mm.cfg.audio.as_ref()?;
+        let bytes = if mm.cfg.vision.is_some() {
+            0
+        } else {
+            mm.weight_buffers().iter().map(|b| b.length()).sum()
+        };
+        Some(VisionTower::Loaded { bytes, blocks: acfg.n_layer })
+    }
+
+    /// Maximum rows a single forward pass needs in scratch.
+    pub(crate) fn max_run_rows(&self) -> usize {
+        if self.has_non_causal_vision() {
+            self.prefill_rows.max(MAX_RUN_ROWS)
+        } else {
+            self.prefill_rows.max(self.verify_max_rows)
+        }
+    }
+
+    /// Active `--memory-limit-gb` cap in bytes, if configured.
+    #[allow(dead_code)]
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    /// Peak reserve kept free for one session under a fitted memory limit.
+    #[allow(dead_code)]
+    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
     }
 
     /// Model configuration parsed from the GGUF.
@@ -1527,7 +2196,7 @@ impl Gemma4GraphExec {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Gemma4GraphScratch> {
-        let rows = self.prefill_rows.max(self.verify_max_rows);
+        let rows = self.max_run_rows();
         #[cfg(target_os = "linux")]
         let separate_m2 = self.ane.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -1555,6 +2224,14 @@ impl Gemma4GraphExec {
         }
     }
 
+    /// Resident bytes held outside Vulkan's `current_allocated()` (`mmproj` is
+    /// Vulkan-mapped via `Mapped::map`, so it is already counted in
+    /// `ctx.current_allocated()` and [`Self::weight_buffer_handles`]).
+    #[allow(dead_code)]
+    pub(crate) fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
     /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
     pub(crate) fn new_batch_scratch(
         &self,
@@ -1564,16 +2241,27 @@ impl Gemma4GraphExec {
         Gemma4GraphBatchScratch::new(ctx, self, capacity)
     }
 
-    /// Borrowed references to every mapped GPU weight buffer.
+    /// Borrowed references to the mapped text-weight or MLX GPU buffers.
+    /// Prefer [`Self::weight_buffer_handles`] when `mmproj` buffers are also needed.
     #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
-        self.mapped.buffers.iter().map(Rc::as_ref).collect()
+        match &self.mapped {
+            Some(m) => m.buffers.iter().map(Rc::as_ref).collect(),
+            None => self.mlx_buffers.iter().map(Rc::as_ref).collect(),
+        }
     }
 
-    /// Owned `Rc` handles to every mapped GPU weight buffer (for
-    /// `MemoryPolicy::weight_buffers`).
+    /// Owned `Rc` handles to every mapped/MLX GPU weight buffer and any loaded
+    /// `mmproj` buffers (for `MemoryPolicy::weight_buffers`).
     pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        self.mapped.buffers()
+        let mut out = match &self.mapped {
+            Some(m) => m.buffers(),
+            None => self.mlx_buffers.clone(),
+        };
+        if let Some(mm) = &self.mmproj {
+            out.extend(mm.weight_buffers());
+        }
+        out
     }
 
     /// Global-layer F16 K+V bytes per token (sliding-window rings are fixed size).
@@ -1790,13 +2478,13 @@ impl Gemma4GraphExec {
     }
 
     /// Persistence format tag binding disk snapshots to this checkpoint and
-    /// ring geometry, or `None` when ANE prefill or a draft model is active.
+    /// ring geometry, or `None` when ANE prefill, `mmproj`, or a draft model is active.
     pub(crate) fn persistence_format(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
         if self.ane.is_some() {
             return None;
         }
-        self.draft.is_none().then(|| {
+        (self.mmproj.is_none() && self.draft.is_none()).then(|| {
             checkpoint::tag(
                 "gemma4",
                 &self.checkpoint_id,
@@ -2104,9 +2792,12 @@ impl Gemma4GraphExec {
             &layout,
             scratch,
             token_buf,
+            None,
+            None,
             Logits::Last,
             Some(out_logits),
             0..self.cfg.n_layer,
+            0,
         )?;
         Ok(pass)
     }
@@ -2240,9 +2931,12 @@ impl Gemma4GraphExec {
             exec_layout,
             sc,
             ids,
+            None,
+            None,
             Logits::All,
             None,
             0..self.cfg.n_layer,
+            0,
         )?;
         Ok(pass)
     }
@@ -2296,9 +2990,12 @@ impl Gemma4GraphExec {
             &exec_layout,
             sc,
             &sc.tokens,
+            None,
+            None,
             Logits::All,
             None,
             0..self.cfg.n_layer,
+            0,
         )?;
         pass.commit()
     }
@@ -2383,6 +3080,25 @@ impl Gemma4GraphExec {
         out_logits: Option<&Tensor>,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.run_rows_ext(ctx, st, sc, m, logits, out_logits, None, None, 0, tail)
+    }
+
+    /// Extended [`Self::run_rows`] with optional PLE token overrides,
+    /// multimodal soft-token scatter, and non-causal SWA `non_causal_k_max`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_ext(
+        &self,
+        ctx: &MetalContext,
+        st: &Gemma4GraphState,
+        sc: &Gemma4GraphScratch,
+        m: usize,
+        logits: Logits,
+        out_logits: Option<&Tensor>,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+        non_causal_k_max: usize,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
         ensure!(st.pos + m <= st.capacity, "Gemma step exceeds cache capacity");
         let n = self.cfg.n_layer;
         let layout = ExecLayout::sequence(st, m);
@@ -2397,9 +3113,12 @@ impl Gemma4GraphExec {
                 &layout,
                 sc,
                 &sc.tokens,
+                ple_tokens,
+                soft,
                 logits,
                 out_logits,
                 0..n,
+                non_causal_k_max,
             )?;
             tail(&pass)?;
             return pass.commit()?.wait();
@@ -2409,8 +3128,19 @@ impl Gemma4GraphExec {
             && m >= ane.min_rows
             && logits != Logits::All
         {
-            return self
-                .run_rows_ext_ane(ctx, ane, st, sc, m, logits, out_logits, tail);
+            return self.run_rows_ext_ane(
+                ctx,
+                ane,
+                st,
+                sc,
+                m,
+                logits,
+                out_logits,
+                ple_tokens,
+                soft,
+                non_causal_k_max,
+                tail,
+            );
         }
         let mut pending: VecDeque<PendingPass<'_>> = VecDeque::new();
         let mut tail = Some(tail);
@@ -2422,9 +3152,12 @@ impl Gemma4GraphExec {
                 &layout,
                 sc,
                 &sc.tokens,
+                ple_tokens,
+                soft,
                 logits,
                 out_logits,
                 il..il + 1,
+                non_causal_k_max,
             )?;
             while pending.len() >= 2 {
                 if let Some(p) = pending.pop_front() {
@@ -2454,9 +3187,12 @@ impl Gemma4GraphExec {
         layout: &ExecLayout<'_>,
         sc: &Gemma4GraphScratch,
         tokens: &Tensor,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
         logits: Logits,
         out_logits: Option<&Tensor>,
         layers: std::ops::Range<usize>,
+        non_causal_k_max: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let m = layout.total_len;
@@ -2470,18 +3206,19 @@ impl Gemma4GraphExec {
 
         if layers.start == 0 {
             g4::embed(ctx, pass, &self.embed, tokens, &sc.x, m, self.embed_scale)?;
+            if let Some((soft_f32, dst_rows, n_soft)) = soft
+                && n_soft > 0
+            {
+                pass.memory_barrier()?;
+                g4::scatter_soft(
+                    ctx, pass, soft_f32, dst_rows, &sc.x, cfg.hidden, n_soft,
+                )?;
+            }
             pass.memory_barrier()?;
             if let (Some(ple_w), Some(ple_sc)) = (&self.ple, &sc.ple) {
+                let pt = ple_tokens.unwrap_or(tokens);
                 let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
-                g4::embed(
-                    ctx,
-                    pass,
-                    &ple_w.tok_embd,
-                    tokens,
-                    &ple_sc.tok,
-                    m,
-                    tok_scale,
-                )?;
+                g4::embed(ctx, pass, &ple_w.tok_embd, pt, &ple_sc.tok, m, tok_scale)?;
                 self.proj(
                     ctx,
                     pass,
@@ -2522,7 +3259,7 @@ impl Gemma4GraphExec {
         }
 
         for il in layers.clone() {
-            self.encode_layer(ctx, pass, layout, sc, il)?;
+            self.encode_layer(ctx, pass, layout, sc, il, non_causal_k_max)?;
         }
 
         if layers.end == cfg.n_layer {
@@ -2542,6 +3279,7 @@ impl Gemma4GraphExec {
         layout: &ExecLayout<'_>,
         sc: &Gemma4GraphScratch,
         il: usize,
+        non_causal_k_max: usize,
     ) -> Result<()> {
         let m = layout.total_len;
         let cfg = &self.cfg;
@@ -2612,39 +3350,43 @@ impl Gemma4GraphExec {
                 k_rot: cfg.k_rot[il],
                 k_norm,
             };
+            let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
             let pos = run.state.pos + within;
             let off = run.offset;
             let n = run.len;
             let qo = sc.qo.view(off * qw, &[n * qw])?;
             let freqs = (!c.swa).then_some(self.rope_freqs.as_ref()).flatten();
             if cfg.has_kv(il) {
-                let q = sc.q.view(off * qw, &[n * qw])?;
-                let k_raw = sc.kv.view(off * kw, &[n * kw])?;
-                let v_raw = if l.v.is_some() {
-                    sc.vraw.view(off * kw, &[n * kw])?
-                } else {
-                    k_raw.clone()
-                };
-                g4::qkv(
-                    ctx,
-                    pass,
-                    &a,
-                    &q,
-                    &k_raw,
-                    &v_raw,
-                    kw,
-                    0,
-                    &l.q_norm,
-                    k_norm,
-                    freqs,
-                    &qo,
-                    pos,
-                    n,
-                    l.rope_base,
-                    eps,
-                )?;
-                if !sessions {
-                    pass.memory_barrier()?;
+                if layer_k_max == 0 || within == 0 {
+                    let count = if layer_k_max == 0 { n } else { m };
+                    let q = sc.q.view(off * qw, &[count * qw])?;
+                    let k_raw = sc.kv.view(off * kw, &[count * kw])?;
+                    let v_raw = if l.v.is_some() {
+                        sc.vraw.view(off * kw, &[count * kw])?
+                    } else {
+                        k_raw.clone()
+                    };
+                    g4::qkv(
+                        ctx,
+                        pass,
+                        &a,
+                        &q,
+                        &k_raw,
+                        &v_raw,
+                        kw,
+                        0,
+                        &l.q_norm,
+                        k_norm,
+                        freqs,
+                        if layer_k_max == 0 { &qo } else { &sc.qo },
+                        pos,
+                        count,
+                        l.rope_base,
+                        eps,
+                    )?;
+                    if !sessions {
+                        pass.memory_barrier()?;
+                    }
                 }
             } else if within == 0 {
                 let count = if sessions { n } else { m };
@@ -2666,7 +3408,8 @@ impl Gemma4GraphExec {
                 }
             }
             ensure!(
-                n > sc.verify_rows || g4::attn_chunks_kmax(&a, pos, n, 0) <= sc.chunks,
+                n > sc.verify_rows
+                    || g4::attn_chunks_kmax(&a, pos, n, layer_k_max) <= sc.chunks,
                 "attention past the scratch's {} chunks",
                 sc.chunks
             );
@@ -2685,7 +3428,7 @@ impl Gemma4GraphExec {
                 n,
                 sc.verify_rows,
                 q8,
-                0,
+                layer_k_max,
             )?;
             pass.memory_barrier()?;
         }
@@ -2773,7 +3516,9 @@ impl Gemma4GraphExec {
             pass.memory_barrier()?;
             self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
 
-            if m > sc.verify_rows {
+            let is_mlx_moe =
+                mw.gate_up_exps.mlx.is_some() || mw.down_exps.mlx.is_some();
+            if m > sc.verify_rows && !is_mlx_moe {
                 let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
                 g4::moe_grouped_slotted(
                     ctx,
@@ -2791,6 +3536,51 @@ impl Gemma4GraphExec {
                     cfg.n_expert_used,
                     cfg.n_expert,
                 )?;
+            } else if is_mlx_moe {
+                // Native MLX F32 MoE path: chunk into `sc.verify_rows` so
+                // `ms.emid` stays bounded across prefill, verify, and decode.
+                ensure!(
+                    mw.slot_of.is_none(),
+                    "MLX MoE does not support GGUF expert cache slots"
+                );
+                for (r0, nr) in row_chunks(m, sc.verify_rows) {
+                    let n2 = sc.n2.view(r0 * h, &[nr * h])?;
+                    let sel = ms
+                        .sel
+                        .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                    let rw = ms
+                        .rw
+                        .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                    let m2 = sc.m2.view(r0 * h, &[nr * h])?;
+                    g4::moe_gate_up_q8x(
+                        ctx,
+                        pass,
+                        &mw.gate_up_exps,
+                        cfg.ff_expert,
+                        &n2,
+                        &sel,
+                        &ms.emid,
+                        nr,
+                        cfg.n_expert_used,
+                        None,
+                    )?;
+                    pass.memory_barrier()?;
+                    g4::moe_down(
+                        ctx,
+                        pass,
+                        &mw.down_exps,
+                        h,
+                        &ms.emid,
+                        &sel,
+                        &rw,
+                        &m2,
+                        nr,
+                        cfg.n_expert_used,
+                    )?;
+                    if r0 + nr < m {
+                        pass.memory_barrier()?;
+                    }
+                }
             } else {
                 let sel_eff = if let Some(slot_of) = &mw.slot_of {
                     crate::kernels::moe::moe_remap_slots(
@@ -2966,6 +3756,9 @@ impl Gemma4GraphExec {
         m: usize,
         logits: Logits,
         out_logits: Option<&Tensor>,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+        non_causal_k_max: usize,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let cfg = &self.cfg;
@@ -2987,18 +3780,19 @@ impl Gemma4GraphExec {
         let mut pass = begin_pass(ctx)?;
 
         g4::embed(ctx, &pass, &self.embed, &sc.tokens, &sc.x, m, self.embed_scale)?;
+        if let Some((soft_f32, dst_rows, n_soft)) = soft
+            && n_soft > 0
+        {
+            pass.memory_barrier()?;
+            g4::scatter_soft(
+                ctx, &pass, soft_f32, dst_rows, &sc.x, cfg.hidden, n_soft,
+            )?;
+        }
         pass.memory_barrier()?;
         if let (Some(ple_w), Some(ple_sc)) = (&self.ple, &sc.ple) {
+            let pt = ple_tokens.unwrap_or(&sc.tokens);
             let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
-            g4::embed(
-                ctx,
-                &pass,
-                &ple_w.tok_embd,
-                &sc.tokens,
-                &ple_sc.tok,
-                m,
-                tok_scale,
-            )?;
+            g4::embed(ctx, &pass, &ple_w.tok_embd, pt, &ple_sc.tok, m, tok_scale)?;
             self.proj(ctx, &pass, sc, &[(&ple_w.model_proj, &ple_sc.proj)], &sc.x, m)?;
             pass.memory_barrier()?;
             g4::ple_combine(
@@ -3039,6 +3833,7 @@ impl Gemma4GraphExec {
                 sc,
                 il,
                 m,
+                non_causal_k_max,
             )?;
             if il + 1 < n {
                 ring.push(pass.commit()?)?;
@@ -3073,6 +3868,7 @@ impl Gemma4GraphExec {
         sc: &Gemma4GraphScratch,
         il: usize,
         m: usize,
+        non_causal_k_max: usize,
     ) -> Result<ComputePass<'a>> {
         let cfg = &self.cfg;
         let l = &self.layers[il];
@@ -3098,6 +3894,7 @@ impl Gemma4GraphExec {
             k_norm,
         };
         let freqs = (!c.swa).then_some(self.rope_freqs.as_ref()).flatten();
+        let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
         let turn = ATTN_ROWS;
 
         // 1. Attention Q/K/V projections (ANE + concurrent GPU V or K overlap).
@@ -3188,53 +3985,109 @@ impl Gemma4GraphExec {
                 pass.memory_barrier()?;
             }
 
-            for off in (0..m).step_by(turn) {
-                let n = turn.min(m - off);
-                let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
-                let (q, qo, heads) =
-                    (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
-                let k_raw = rows(&sc.kv, kw)?;
-                let v_raw =
-                    if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
+            if layer_k_max > 0 {
+                let q_all = sc.q.view(0, &[m * qw])?;
+                let qo_all = sc.qo.view(0, &[m * qw])?;
+                let k_all = sc.kv.view(0, &[m * kw])?;
+                let v_all = if l.v.is_some() {
+                    sc.vraw.view(0, &[m * kw])?
+                } else {
+                    k_all.clone()
+                };
                 g4::qkv(
                     ctx,
                     &pass,
                     &a,
-                    &q,
-                    &k_raw,
-                    &v_raw,
+                    &q_all,
+                    &k_all,
+                    &v_all,
                     kw,
                     0,
                     &l.q_norm,
                     k_norm,
                     freqs,
-                    &qo,
-                    pos0 + off,
-                    n,
+                    &qo_all,
+                    pos0,
+                    m,
                     l.rope_base,
                     eps,
                 )?;
                 pass.memory_barrier()?;
-                ensure!(
-                    n > sc.verify_rows
-                        || g4::attn_chunks_kmax(&a, pos0 + off, n, 0) <= sc.chunks,
-                    "attention past the scratch's {} chunks",
-                    sc.chunks
-                );
-                g4::attention_q8x_kmax(
-                    ctx,
-                    &pass,
-                    &a,
-                    &qo,
-                    &sc.partial,
-                    &heads,
-                    pos0 + off,
-                    n,
-                    sc.verify_rows,
-                    None,
-                    0,
-                )?;
-                pass.memory_barrier()?;
+                for off in (0..m).step_by(turn) {
+                    let n = turn.min(m - off);
+                    let qo = sc.qo.view(off * qw, &[n * qw])?;
+                    let heads = sc.heads.view(off * qw, &[n * qw])?;
+                    ensure!(
+                        n > sc.verify_rows
+                            || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
+                                <= sc.chunks,
+                        "attention past the scratch's {} chunks",
+                        sc.chunks
+                    );
+                    g4::attention_q8x_kmax(
+                        ctx,
+                        &pass,
+                        &a,
+                        &qo,
+                        &sc.partial,
+                        &heads,
+                        pos0 + off,
+                        n,
+                        sc.verify_rows,
+                        None,
+                        layer_k_max,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            } else {
+                for off in (0..m).step_by(turn) {
+                    let n = turn.min(m - off);
+                    let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
+                    let (q, qo, heads) =
+                        (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
+                    let k_raw = rows(&sc.kv, kw)?;
+                    let v_raw =
+                        if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
+                    g4::qkv(
+                        ctx,
+                        &pass,
+                        &a,
+                        &q,
+                        &k_raw,
+                        &v_raw,
+                        kw,
+                        0,
+                        &l.q_norm,
+                        k_norm,
+                        freqs,
+                        &qo,
+                        pos0 + off,
+                        n,
+                        l.rope_base,
+                        eps,
+                    )?;
+                    pass.memory_barrier()?;
+                    ensure!(
+                        n > sc.verify_rows
+                            || g4::attn_chunks_kmax(&a, pos0 + off, n, 0) <= sc.chunks,
+                        "attention past the scratch's {} chunks",
+                        sc.chunks
+                    );
+                    g4::attention_q8x_kmax(
+                        ctx,
+                        &pass,
+                        &a,
+                        &qo,
+                        &sc.partial,
+                        &heads,
+                        pos0 + off,
+                        n,
+                        sc.verify_rows,
+                        None,
+                        0,
+                    )?;
+                    pass.memory_barrier()?;
+                }
             }
         } else {
             if ane.has_qk(il) {
@@ -3278,7 +4131,8 @@ impl Gemma4GraphExec {
                 let heads = sc.heads.view(off * qw, &[n * qw])?;
                 ensure!(
                     n > sc.verify_rows
-                        || g4::attn_chunks_kmax(&a, pos0 + off, n, 0) <= sc.chunks,
+                        || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
+                            <= sc.chunks,
                     "attention past the scratch's {} chunks",
                     sc.chunks
                 );
@@ -3293,7 +4147,7 @@ impl Gemma4GraphExec {
                     n,
                     sc.verify_rows,
                     None,
-                    0,
+                    layer_k_max,
                 )?;
                 pass.memory_barrier()?;
             }
@@ -3324,6 +4178,8 @@ impl Gemma4GraphExec {
         // 3. FFN sublayer: MoE (overlapped ANE dense GeGLU + GPU routed MoE) or dense.
         let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
         if let (Some(mw), Some(ms)) = (&l.moe, &sc.moe) {
+            let is_mlx_moe =
+                mw.gate_up_exps.mlx.is_some() || mw.down_exps.mlx.is_some();
             g4::post_attn_q8x(
                 ctx,
                 &pass,
@@ -3360,23 +4216,68 @@ impl Gemma4GraphExec {
                     cfg.n_expert_used,
                 )?;
                 pass.memory_barrier()?;
-                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
-                g4::moe_grouped_slotted(
-                    ctx,
-                    &pass,
-                    &mw.gate_up_exps,
-                    &mw.down_exps,
-                    cfg.ff_expert,
-                    &sc.n2,
-                    &ms.sel,
-                    &ms.rw,
-                    &sc.m2,
-                    &ms.moe_group,
-                    slot_arg,
-                    m,
-                    cfg.n_expert_used,
-                    cfg.n_expert,
-                )?;
+                if is_mlx_moe {
+                    ensure!(
+                        mw.slot_of.is_none(),
+                        "MLX MoE does not support GGUF expert cache slots"
+                    );
+                    for (r0, nr) in row_chunks(m, sc.verify_rows) {
+                        let n2 = sc.n2.view(r0 * h, &[nr * h])?;
+                        let sel = ms
+                            .sel
+                            .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                        let rw = ms
+                            .rw
+                            .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                        let m2 = sc.m2.view(r0 * h, &[nr * h])?;
+                        g4::moe_gate_up_q8x(
+                            ctx,
+                            &pass,
+                            &mw.gate_up_exps,
+                            cfg.ff_expert,
+                            &n2,
+                            &sel,
+                            &ms.emid,
+                            nr,
+                            cfg.n_expert_used,
+                            None,
+                        )?;
+                        pass.memory_barrier()?;
+                        g4::moe_down(
+                            ctx,
+                            &pass,
+                            &mw.down_exps,
+                            h,
+                            &ms.emid,
+                            &sel,
+                            &rw,
+                            &m2,
+                            nr,
+                            cfg.n_expert_used,
+                        )?;
+                        if r0 + nr < m {
+                            pass.memory_barrier()?;
+                        }
+                    }
+                } else {
+                    let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                    g4::moe_grouped_slotted(
+                        ctx,
+                        &pass,
+                        &mw.gate_up_exps,
+                        &mw.down_exps,
+                        cfg.ff_expert,
+                        &sc.n2,
+                        &ms.sel,
+                        &ms.rw,
+                        &sc.m2,
+                        &ms.moe_group,
+                        slot_arg,
+                        m,
+                        cfg.n_expert_used,
+                        cfg.n_expert,
+                    )?;
+                }
                 let (first_cm, total_m) =
                     ane.unpack_dense_ffn(ctx, &pass, il, &sc.m1, ffn_state)?;
                 if first_cm < total_m {
@@ -3414,23 +4315,68 @@ impl Gemma4GraphExec {
                 g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 pass.memory_barrier()?;
                 self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
-                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
-                g4::moe_grouped_slotted(
-                    ctx,
-                    &pass,
-                    &mw.gate_up_exps,
-                    &mw.down_exps,
-                    cfg.ff_expert,
-                    &sc.n2,
-                    &ms.sel,
-                    &ms.rw,
-                    &sc.m2,
-                    &ms.moe_group,
-                    slot_arg,
-                    m,
-                    cfg.n_expert_used,
-                    cfg.n_expert,
-                )?;
+                if is_mlx_moe {
+                    ensure!(
+                        mw.slot_of.is_none(),
+                        "MLX MoE does not support GGUF expert cache slots"
+                    );
+                    for (r0, nr) in row_chunks(m, sc.verify_rows) {
+                        let n2 = sc.n2.view(r0 * h, &[nr * h])?;
+                        let sel = ms
+                            .sel
+                            .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                        let rw = ms
+                            .rw
+                            .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                        let m2 = sc.m2.view(r0 * h, &[nr * h])?;
+                        g4::moe_gate_up_q8x(
+                            ctx,
+                            &pass,
+                            &mw.gate_up_exps,
+                            cfg.ff_expert,
+                            &n2,
+                            &sel,
+                            &ms.emid,
+                            nr,
+                            cfg.n_expert_used,
+                            None,
+                        )?;
+                        pass.memory_barrier()?;
+                        g4::moe_down(
+                            ctx,
+                            &pass,
+                            &mw.down_exps,
+                            h,
+                            &ms.emid,
+                            &sel,
+                            &rw,
+                            &m2,
+                            nr,
+                            cfg.n_expert_used,
+                        )?;
+                        if r0 + nr < m {
+                            pass.memory_barrier()?;
+                        }
+                    }
+                } else {
+                    let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                    g4::moe_grouped_slotted(
+                        ctx,
+                        &pass,
+                        &mw.gate_up_exps,
+                        &mw.down_exps,
+                        cfg.ff_expert,
+                        &sc.n2,
+                        &ms.sel,
+                        &ms.rw,
+                        &sc.m2,
+                        &ms.moe_group,
+                        slot_arg,
+                        m,
+                        cfg.n_expert_used,
+                        cfg.n_expert,
+                    )?;
+                }
                 pass.memory_barrier()?;
             }
 
@@ -3568,6 +4514,337 @@ impl Gemma4GraphExec {
             pass.memory_barrier()?;
         }
         Ok(())
+    }
+
+    /// Encodes one or more preprocessed Gemma 4 vision inputs through the
+    /// loaded `gemma4v` vision tower, returning flat F32 soft tokens
+    /// `[total_soft * hidden]`.
+    fn encode_vision(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Gemma4GraphScratch,
+        inputs: &[&crate::embeddinggemma2::media::VisionInput],
+    ) -> Result<Vec<f32>> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mm = self
+            .mmproj
+            .as_ref()
+            .context("vision input provided, but no mmproj is loaded")?;
+        let tower =
+            mm.vision.as_ref().context("loaded mmproj has no vision encoder")?;
+        let v_sc = match &mut sc.vision {
+            Some(s) => s,
+            None => sc.vision.insert(tower.new_scratch(
+                ctx,
+                crate::embeddinggemma2::vision::MAX_VISION_PATCHES.min(4096),
+            )?),
+        };
+        tower.encode_batch(ctx, v_sc, inputs)
+    }
+
+    /// Encodes one or more preprocessed Gemma 4 log-mel audio chunks through
+    /// the loaded `gemma4a` Conformer tower, returning flat F32 soft tokens
+    /// `[total_soft * hidden]`.
+    fn encode_audio(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Gemma4GraphScratch,
+        chunks: &[crate::embeddinggemma2::media::AudioMelChunk],
+    ) -> Result<Vec<f32>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mm = self
+            .mmproj
+            .as_ref()
+            .context("audio input provided, but no mmproj is loaded")?;
+        let tower = mm.audio.as_ref().context("loaded mmproj has no audio encoder")?;
+        let a_sc = match &mut sc.audio {
+            Some(s) => s,
+            None => sc.audio.insert(tower.new_scratch(
+                ctx,
+                crate::embeddinggemma2::audio::DEFAULT_AUDIO_MAX_FRAMES,
+            )?),
+        };
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let emb = tower.encode_chunk(ctx, a_sc, chunk)?;
+            out.extend_from_slice(&emb);
+        }
+        Ok(out)
+    }
+
+    /// Encodes multimodal items (images and/or audio clips) into `(span, f32_embeds)`
+    /// pairs sorted by prompt position, ready for [`Self::prefill_until_media`].
+    pub(crate) fn encode_media(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Gemma4GraphBatchScratch,
+        media: &[PreparedMedia],
+    ) -> Result<Vec<(MediaSpan, Vec<f32>)>> {
+        let h = self.cfg.hidden;
+        let mut out: Vec<(MediaSpan, Vec<f32>)> = Vec::new();
+        let mut img_indices: Vec<usize> = Vec::new();
+        let mut img_refs: Vec<&crate::embeddinggemma2::media::VisionInput> = Vec::new();
+        for (idx, item) in media.iter().enumerate() {
+            if let MediaPayload::Image(v) = &item.payload {
+                img_indices.push(idx);
+                img_refs.push(v);
+            }
+        }
+        if !img_refs.is_empty() {
+            let all_embs = self.encode_vision(ctx, &mut scratch.scratch, &img_refs)?;
+            let mut off = 0usize;
+            for idx in img_indices {
+                let span = *media[idx]
+                    .spans
+                    .first()
+                    .with_context(|| format!("image media item {idx} has no span"))?;
+                let len = span
+                    .len
+                    .checked_mul(h)
+                    .context("vision embedding length overflow")?;
+                let end =
+                    off.checked_add(len).context("vision embedding offset overflow")?;
+                ensure!(
+                    end <= all_embs.len(),
+                    "vision encoder output truncated ({off} + {len} > {})",
+                    all_embs.len()
+                );
+                out.push((span, all_embs[off..end].to_vec()));
+                off = end;
+            }
+        }
+        for item in media {
+            if let MediaPayload::Audio(chunks) = &item.payload {
+                ensure!(
+                    chunks.len() == item.spans.len(),
+                    "audio chunk count ({}) != span count ({})",
+                    chunks.len(),
+                    item.spans.len()
+                );
+                for (chunk, &span) in chunks.iter().zip(&item.spans) {
+                    let emb = self.encode_audio(
+                        ctx,
+                        &mut scratch.scratch,
+                        std::slice::from_ref(chunk),
+                    )?;
+                    ensure!(
+                        emb.len() == span.len * h,
+                        "audio encoder output len {} != {} * {h}",
+                        emb.len(),
+                        span.len
+                    );
+                    out.push((span, emb));
+                }
+            }
+        }
+        out.sort_by_key(|(sp, _)| sp.start);
+        Ok(out)
+    }
+
+    /// Feeds `tokens` starting at `st.pos`, scattering overlapping multimodal
+    /// soft-token embeddings (`media`, in full-prompt coordinates) into layer 0's
+    /// residual, zeroing PLE token IDs on soft-token rows, and running each
+    /// non-causal image span (`span.non_causal && cfg.vision_non_causal()`) as
+    /// its own chunk with non-causal SWA attention.
+    ///
+    /// Stops before the next chunk if `stop()` returns true; returns the number
+    /// of tokens fed.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_with_media(
+        &self,
+        ctx: &MetalContext,
+        st: &mut Gemma4GraphState,
+        sc: &mut Gemma4GraphScratch,
+        tokens: &[u32],
+        media: &[(MediaSpan, &[f32])],
+        want_last_logits: bool,
+        draw: Option<Draw<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(!tokens.is_empty(), "empty prefill");
+        let pos0 = st.pos;
+        let end = pos0 + tokens.len();
+        let h = self.cfg.hidden;
+
+        let mut active: Vec<(MediaSpan, &[f32])> = media
+            .iter()
+            .copied()
+            .filter(|(sp, _)| sp.len > 0 && sp.end() > pos0 && sp.start < end)
+            .collect();
+        active.sort_by_key(|(sp, _)| sp.start);
+        for pair in active.windows(2) {
+            ensure!(
+                pair[0].0.end() <= pair[1].0.start,
+                "overlapping media spans {:?} and {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        for &(sp, embs) in &active {
+            ensure!(
+                embs.len() == sp.len * h,
+                "media span {:?} embeddings len {} != {} * {h}",
+                sp,
+                embs.len(),
+                sp.len
+            );
+        }
+
+        let use_non_causal = self.cfg.vision_non_causal();
+        let mut fed = 0usize;
+        let mut chunk_soft_f32: Vec<f32> = Vec::new();
+        let mut chunk_soft_rows: Vec<u32> = Vec::new();
+        let mut ple_toks: Vec<u32> = Vec::new();
+
+        while fed < tokens.len() {
+            if stop() {
+                return Ok(fed);
+            }
+            let cur = pos0 + fed;
+            let next_nc = if use_non_causal {
+                active
+                    .iter()
+                    .map(|(sp, _)| *sp)
+                    .find(|sp| sp.non_causal && sp.end() > cur)
+            } else {
+                None
+            };
+            let (m, non_causal_k_max) = match next_nc {
+                Some(nc) if cur < nc.start => {
+                    (self.prefill_rows.min(nc.start - cur), 0usize)
+                }
+                Some(nc) => {
+                    ensure!(
+                        cur == nc.start && nc.end() <= end,
+                        "non-causal media span {:?} cannot be split across prefill range {pos0}..{end} (at {cur})",
+                        nc
+                    );
+                    ensure!(
+                        nc.len <= sc.rows,
+                        "non-causal media span of {} tokens exceeds scratch rows {}",
+                        nc.len,
+                        sc.rows
+                    );
+                    (nc.len, nc.end())
+                }
+                None => (self.prefill_rows.min(end - cur), 0usize),
+            };
+
+            let chunk = &tokens[fed..fed + m];
+            let chunk_end = cur + m;
+            let last = fed + m == tokens.len();
+
+            chunk_soft_f32.clear();
+            chunk_soft_rows.clear();
+            for &(sp, embs) in &active {
+                if sp.end() <= cur || sp.start >= chunk_end {
+                    continue;
+                }
+                let ov_lo = sp.start.max(cur);
+                let ov_hi = sp.end().min(chunk_end);
+                for p in ov_lo..ov_hi {
+                    chunk_soft_rows.push((p - cur) as u32);
+                    let src = (p - sp.start) * h;
+                    chunk_soft_f32.extend_from_slice(&embs[src..src + h]);
+                }
+            }
+
+            sc.stage_tokens(chunk)?;
+            let n_soft = chunk_soft_rows.len();
+            if n_soft > 0 {
+                sc.stage_soft(ctx, &chunk_soft_f32, &chunk_soft_rows)?;
+            }
+            let use_ple_override = self.cfg.has_ple() && n_soft > 0;
+            if use_ple_override {
+                ple_toks.clear();
+                ple_toks.extend_from_slice(chunk);
+                for &r in &chunk_soft_rows {
+                    ple_toks[r as usize] = 0;
+                }
+                sc.stage_ple_tokens(&ple_toks)?;
+            }
+
+            let logits = if last && (want_last_logits || draw.is_some()) {
+                Logits::Last
+            } else {
+                Logits::None
+            };
+            let sc_ref: &Gemma4GraphScratch = sc;
+            let ple_override = if use_ple_override {
+                sc_ref.ple.as_ref().map(|p| &p.tokens)
+            } else {
+                None
+            };
+            let soft_arg = if n_soft > 0 {
+                Some((
+                    sc_ref.soft_buf.as_ref().context("soft_buf not staged")?,
+                    sc_ref.soft_rows.as_ref().context("soft_rows not staged")?,
+                    n_soft,
+                ))
+            } else {
+                None
+            };
+
+            self.run_rows_ext(
+                ctx,
+                st,
+                sc_ref,
+                m,
+                logits,
+                None,
+                ple_override,
+                soft_arg,
+                non_causal_k_max,
+                |pass| {
+                    if let (true, Some(d)) = (last, draw) {
+                        let out = sc_ref.next_token.view(0, &[1])?;
+                        sample_f32(
+                            ctx,
+                            pass,
+                            &sc_ref.logits_last,
+                            sc_ref.sampler(),
+                            d.params,
+                            d.step,
+                            &out,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            st.pos += m;
+            fed += m;
+        }
+        Ok(fed)
+    }
+
+    /// Prefills a multimodal prompt carrying soft-token embedding spans
+    /// (`media`, in full-prompt coordinates), stopping before the next chunk if
+    /// `stop()` returns true. Returns the number of tokens fed.
+    pub(crate) fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4GraphState,
+        scratch: &mut Gemma4GraphBatchScratch,
+        tokens: &[u32],
+        media: &[(MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(!tokens.is_empty(), "empty prefill");
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        self.prefill_with_media(
+            ctx,
+            state,
+            &mut scratch.scratch,
+            tokens,
+            media,
+            false,
+            None,
+            stop,
+        )
     }
 }
 
@@ -3931,6 +5208,8 @@ struct MoeScratch {
 }
 
 struct PleScratch {
+    /// U32[m]: per-row token IDs for `per_layer_token_embd` (0 on soft-token rows).
+    tokens: Tensor,
     tok: Tensor,
     proj: Tensor,
     ple: Tensor,
@@ -3979,7 +5258,14 @@ pub(crate) struct Gemma4GraphScratch {
     pub(crate) draws: Tensor,
     /// External `ContextCopy` drafts staged by `set_copy_draft_dists`.
     pub(crate) copy_drafts: Vec<u32>,
+    /// Lazy multimodal encoder workspaces and soft-token staging buffers
+    /// (allocated only when multimodal inputs are processed).
+    vision: Option<crate::embeddinggemma2::vision::VisionScratch>,
+    audio: Option<crate::embeddinggemma2::audio::AudioScratch>,
+    soft_buf: Option<Tensor>,
+    soft_rows: Option<Tensor>,
     vocab: usize,
+    hidden: usize,
 }
 
 impl Gemma4GraphScratch {
@@ -3990,7 +5276,7 @@ impl Gemma4GraphScratch {
         exec: &Gemma4GraphExec,
         capacity: usize,
     ) -> Result<Self> {
-        let rows = exec.prefill_rows.max(exec.verify_max_rows);
+        let rows = exec.max_run_rows();
         #[cfg(target_os = "linux")]
         let separate_m2 = exec.ane.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -4085,6 +5371,7 @@ impl Gemma4GraphScratch {
         let ple = if cfg.has_ple() {
             let total = m * cfg.n_layer * cfg.ple_dim;
             Some(PleScratch {
+                tokens: Tensor::zeros(ctx, &[m], DType::U32)?,
                 tok: f(total)?,
                 proj: f(total)?,
                 ple: f(total)?,
@@ -4141,7 +5428,12 @@ impl Gemma4GraphScratch {
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
             copy_drafts: Vec::new(),
+            vision: None,
+            audio: None,
+            soft_buf: None,
+            soft_rows: None,
             vocab: cfg.vocab,
+            hidden: cfg.hidden,
         })
     }
 
@@ -4210,6 +5502,56 @@ impl Gemma4GraphScratch {
         );
         check_tokens(tokens, self.vocab)?;
         write_u32s(&self.tokens, tokens)
+    }
+
+    /// Stages per-row PLE token overrides (`0` on multimodal soft-token rows).
+    pub(crate) fn stage_ple_tokens(&self, tokens: &[u32]) -> Result<Option<&Tensor>> {
+        let Some(ple) = &self.ple else {
+            return Ok(None);
+        };
+        ensure!(
+            tokens.len() <= self.rows,
+            "PLE tokens of {} rows exceed scratch rows {}",
+            tokens.len(),
+            self.rows
+        );
+        check_tokens(tokens, self.vocab)?;
+        write_u32s(&ple.tokens, tokens)?;
+        Ok(Some(&ple.tokens))
+    }
+
+    /// Stages chunk-local multimodal soft-token embeddings (`[n_soft * hidden]`
+    /// F32) and destination row indices (`[n_soft]` U32), growing lazy buffers
+    /// as needed.
+    pub(crate) fn stage_soft(
+        &mut self,
+        ctx: &MetalContext,
+        soft_f32: &[f32],
+        rows: &[u32],
+    ) -> Result<()> {
+        let n_soft = rows.len();
+        ensure!(
+            soft_f32.len() == n_soft * self.hidden,
+            "soft_f32 len {} != {} * {}",
+            soft_f32.len(),
+            n_soft,
+            self.hidden
+        );
+        if n_soft == 0 {
+            return Ok(());
+        }
+        let need_f32 = soft_f32.len();
+        if self.soft_buf.as_ref().is_none_or(|t| t.numel() < need_f32) {
+            self.soft_buf = Some(Tensor::uninit(ctx, &[need_f32], DType::F32)?);
+        }
+        if self.soft_rows.as_ref().is_none_or(|t| t.numel() < n_soft) {
+            self.soft_rows = Some(Tensor::uninit(ctx, &[n_soft], DType::U32)?);
+        }
+        let sb = self.soft_buf.as_ref().context("soft_buf missing")?;
+        let sr = self.soft_rows.as_ref().context("soft_rows missing")?;
+        sb.view(0, &[need_f32])?.write_bytes(bytemuck::cast_slice(soft_f32))?;
+        sr.view(0, &[n_soft])?.write_bytes(bytemuck::cast_slice(rows))?;
+        Ok(())
     }
 
     /// View of row `row` in `h` (`[hidden]` F32).
@@ -4305,5 +5647,769 @@ impl rows::BatchScratch for Gemma4GraphBatchScratch {
 
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
         Gemma4GraphBatchScratch::sampler_at(self, slot)
+    }
+}
+
+/// Detects the text-model prefix (`"language_model.model."`,
+/// `"model.language_model."`, or `"model."`) and matching `lm_head` prefix.
+fn detect_prefixes(ckpt: &Checkpoint) -> Result<(&'static str, &'static str)> {
+    if ckpt.meta("language_model.model.embed_tokens.weight").is_some() {
+        Ok(("language_model.model.", "language_model."))
+    } else if ckpt.meta("model.language_model.embed_tokens.weight").is_some() {
+        Ok(("model.language_model.", "model.language_model."))
+    } else if ckpt.meta("model.embed_tokens.weight").is_some() {
+        Ok(("model.", ""))
+    } else {
+        bail!(
+            "Gemma 4 MLX checkpoint has neither language_model.model.embed_tokens.weight, \
+             model.language_model.embed_tokens.weight, nor model.embed_tokens.weight"
+        )
+    }
+}
+
+/// Computes a stable identity tag from `config.json` and shard generations
+/// (dev, inode, ctime, size) so in-place re-conversions invalidate disk cache.
+fn dir_checkpoint_id(ctx: &MetalContext, dir: &Path) -> Result<String> {
+    let mut key = Vec::new();
+    key.extend_from_slice(b"gemma4-mlx-v1:");
+    let cfg_bytes = std::fs::read(dir.join("config.json"))
+        .with_context(|| format!("reading {}/config.json", dir.display()))?;
+    key.extend_from_slice(&crate::sha256::sha256(&cfg_bytes));
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("listing {}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.ends_with(".safetensors") || s == "model.safetensors.index.json"
+        })
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        key.extend_from_slice(entry.file_name().to_string_lossy().as_bytes());
+        key.extend_from_slice(&meta.len().to_le_bytes());
+        key.extend_from_slice(checkpoint::file_generation(&path)?.as_bytes());
+    }
+    let hash = crate::sha256::hex(&crate::sha256::sha256(&key));
+    let id = format!("gemma4-mlx-{hash}");
+    #[cfg(target_os = "linux")]
+    let id = format!("{id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+    #[cfg(not(target_os = "linux"))]
+    let _ = ctx;
+    Ok(id)
+}
+
+/// Infers MLX affine `(bits, group_size)` from packed `U32` width and
+/// `[rows, groups]` scale/bias shapes, enforcing `mlx_f32`'s supported domain.
+fn infer_affine_spec(
+    name: &str,
+    packed_words: usize,
+    scale_shape: &[usize],
+    bias_shape: &[usize],
+    rows: usize,
+    cols: usize,
+) -> Result<(usize, usize)> {
+    ensure!(
+        cols > 0 && cols.is_multiple_of(32),
+        "{name}: affine in_features {cols} must be a positive multiple of 32"
+    );
+    let num = packed_words
+        .checked_mul(32)
+        .with_context(|| format!("{name}: packed_words {packed_words} overflow"))?;
+    ensure!(
+        num.is_multiple_of(cols),
+        "{name}: packed width {packed_words} U32 words does not match in_features={cols}"
+    );
+    let bits = num / cols;
+    ensure!(
+        matches!(bits, 2 | 3 | 4 | 5 | 6 | 8),
+        "{name}: inferred affine bits={bits} not supported (expected 2, 3, 4, 5, 6, or 8)"
+    );
+    ensure!(
+        scale_shape == bias_shape && scale_shape.len() == 2 && scale_shape[0] == rows,
+        "{name}: scales {scale_shape:?} / biases {bias_shape:?} must both be [{rows}, groups]"
+    );
+    let groups = scale_shape[1];
+    ensure!(
+        groups > 0 && cols.is_multiple_of(groups),
+        "{name}: in_features {cols} not divisible by groups={groups}"
+    );
+    let gs = cols / groups;
+    ensure!(
+        matches!(gs, 32 | 64 | 128),
+        "{name}: inferred affine group_size={gs} not supported (expected 32, 64, or 128)"
+    );
+    Ok((bits, gs))
+}
+
+struct MlxLoader<'a> {
+    ctx: &'a MetalContext,
+    ckpt: Checkpoint,
+    consumed: RefCell<HashSet<String>>,
+    buffers: RefCell<Vec<Buffer>>,
+}
+
+impl<'a> MlxLoader<'a> {
+    fn new(ctx: &'a MetalContext, ckpt: Checkpoint) -> Self {
+        Self {
+            ctx,
+            ckpt,
+            consumed: RefCell::new(HashSet::new()),
+            buffers: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn has_weight(&self, base: &str) -> bool {
+        self.ckpt.meta(&format!("{base}.weight")).is_some()
+    }
+
+    fn track_buffer(&self, t: &Tensor) {
+        self.buffers.borrow_mut().push(t.shared_buffer());
+    }
+
+    fn into_buffers(self) -> Vec<Buffer> {
+        self.buffers.into_inner()
+    }
+
+    fn require(&self, name: &str) -> Result<&TensorMeta> {
+        self.ckpt
+            .meta(name)
+            .with_context(|| format!("missing tensor {name} in Gemma 4 MLX checkpoint"))
+    }
+
+    fn mark(&self, name: &str) {
+        self.consumed.borrow_mut().insert(name.to_string());
+    }
+
+    fn read_to_buffer(
+        &self,
+        name: &str,
+        shape: &[usize],
+        dtype: DType,
+    ) -> Result<Tensor> {
+        self.mark(name);
+        let meta = self.require(name)?;
+        let buf = self.ctx.new_buffer(meta.byte_len())?;
+        self.ckpt.read_with(name, |m| {
+            // SAFETY: freshly allocated shared buffer of exactly `m.byte_len()` bytes.
+            Ok(unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.contents().as_ptr().cast::<u8>(),
+                    m.byte_len(),
+                )
+            })
+        })?;
+        self.buffers.borrow_mut().push(buf.clone());
+        Tensor::from_buffer(buf, shape, dtype)
+    }
+
+    fn read_bf16_to_buffer(&self, name: &str, shape: &[usize]) -> Result<Tensor> {
+        self.mark(name);
+        let meta = self.require(name)?;
+        match meta.dtype {
+            SafetensorsDType::BF16 => self.read_to_buffer(name, shape, DType::BF16),
+            SafetensorsDType::F16 => {
+                let buf = self.ctx.new_buffer(meta.byte_len())?;
+                self.ckpt.read_with(name, |m| {
+                    // SAFETY: freshly allocated shared buffer of exactly `m.byte_len()` bytes.
+                    Ok(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            buf.contents().as_ptr().cast::<u8>(),
+                            m.byte_len(),
+                        )
+                    })
+                })?;
+                // SAFETY: freshly allocated buffer not yet shared with the GPU.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        buf.contents().as_ptr().cast::<u8>(),
+                        meta.byte_len(),
+                    )
+                };
+                crate::weights::f16_bytes_to_bf16_in_place(dst);
+                self.buffers.borrow_mut().push(buf.clone());
+                Tensor::from_buffer(buf, shape, DType::BF16)
+            }
+            ref other => bail!("{name} has dtype {other:?}, expected BF16 or F16"),
+        }
+    }
+
+    fn read_f32_vec(&self, name: &str, expected_numel: usize) -> Result<Vec<f32>> {
+        self.mark(name);
+        let meta = self.require(name)?;
+        let numel: usize = meta.shape.iter().product();
+        ensure!(
+            numel == expected_numel,
+            "{name} has shape {:?} ({numel} elems), expected {expected_numel}",
+            meta.shape
+        );
+        let raw = self.ckpt.read(name)?;
+        match meta.dtype {
+            SafetensorsDType::F32 => Ok(raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()),
+            SafetensorsDType::BF16 => Ok(raw
+                .chunks_exact(2)
+                .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()),
+            SafetensorsDType::F16 => Ok(raw
+                .chunks_exact(2)
+                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .collect()),
+            ref other => {
+                bail!("{name} has dtype {other:?}, expected F32, BF16, or F16")
+            }
+        }
+    }
+
+    fn f32(&self, name: &str, expected_len: usize) -> Result<Tensor> {
+        let meta = self.require(name)?;
+        ensure!(
+            meta.shape == [expected_len],
+            "{name} has shape {:?}, expected [{expected_len}]",
+            meta.shape
+        );
+        let vals = self.read_f32_vec(name, expected_len)?;
+        let t = Tensor::from_f32(self.ctx, &vals, &[expected_len])?;
+        self.track_buffer(&t);
+        Ok(t)
+    }
+
+    fn f32_scalar(&self, name: &str) -> Result<Tensor> {
+        let meta = self.require(name)?;
+        ensure!(
+            meta.shape.is_empty() || meta.shape == [1],
+            "{name} has shape {:?}, expected scalar [] or [1]",
+            meta.shape
+        );
+        let vals = self.read_f32_vec(name, 1)?;
+        let t = Tensor::from_f32(self.ctx, &vals, &[1])?;
+        self.track_buffer(&t);
+        Ok(t)
+    }
+
+    /// Loads one 2D linear matrix (`[rows, cols]`): MLX affine, OCP MXFP8, or
+    /// unquantized BF16/F16/F32.
+    fn qweight(&self, base: &str, rows: usize, cols: usize) -> Result<QWeight> {
+        let w_name = format!("{base}.weight");
+        let s_name = format!("{base}.scales");
+        let b_name = format!("{base}.biases");
+        if let Some(sm) = self.ckpt.meta(&s_name) {
+            if self.ckpt.meta(&b_name).is_none() && sm.dtype == SafetensorsDType::U8 {
+                let qw = self.load_mxfp8_2d(&w_name, &s_name, rows, cols)?;
+                return QWeight::from_mlx(qw);
+            }
+            let qw = self.load_affine_2d(&w_name, &s_name, &b_name, rows, cols)?;
+            return QWeight::from_mlx(qw);
+        }
+        let wm = self.require(&w_name)?;
+        ensure!(
+            wm.shape == [rows, cols],
+            "{w_name} has shape {:?}, expected [{rows}, {cols}]",
+            wm.shape
+        );
+        let (t, ty) = match wm.dtype {
+            SafetensorsDType::BF16 => (
+                self.read_to_buffer(&w_name, &[rows, cols], DType::BF16)?,
+                GgmlType::Bf16,
+            ),
+            SafetensorsDType::F16 => {
+                (self.read_bf16_to_buffer(&w_name, &[rows, cols])?, GgmlType::Bf16)
+            }
+            SafetensorsDType::F32 => (
+                self.read_to_buffer(&w_name, &[rows, cols], DType::F32)?,
+                GgmlType::F32,
+            ),
+            ref other => bail!("{w_name} has unsupported unquantized dtype {other:?}"),
+        };
+        QWeight::new(t, ty, cols, rows)
+    }
+
+    fn load_affine_2d(
+        &self,
+        w_name: &str,
+        s_name: &str,
+        b_name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<QuantWeights> {
+        let wm = self.require(w_name)?;
+        let sm = self.require(s_name)?;
+        let bm = self.require(b_name)?;
+        ensure!(
+            wm.dtype == SafetensorsDType::U32,
+            "{w_name} must be U32, got {:?}",
+            wm.dtype
+        );
+        ensure!(
+            matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                && matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{s_name}/{b_name} must be BF16 or F16, got {:?}/{:?}",
+            sm.dtype,
+            bm.dtype
+        );
+        ensure!(
+            wm.shape.len() == 2 && wm.shape[0] == rows,
+            "{w_name} shape {:?}, expected [{rows}, packed]",
+            wm.shape
+        );
+        let (bits, gs) = infer_affine_spec(
+            w_name,
+            wm.shape[1],
+            sm.shape.as_slice(),
+            bm.shape.as_slice(),
+            rows,
+            cols,
+        )?;
+        let codes = self.read_to_buffer(w_name, &[rows, wm.shape[1]], DType::U32)?;
+        let scales = self.read_bf16_to_buffer(s_name, &[rows, cols / gs])?;
+        let biases = self.read_bf16_to_buffer(b_name, &[rows, cols / gs])?;
+        Ok(QuantWeights { codes, scales, biases, group_size: gs, bits })
+    }
+
+    fn load_mxfp8_2d(
+        &self,
+        w_name: &str,
+        s_name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<QuantWeights> {
+        let wm = self.require(w_name)?;
+        let sm = self.require(s_name)?;
+        ensure!(
+            cols.is_multiple_of(32),
+            "{w_name}: MXFP8 cols {cols} not divisible by 32"
+        );
+        let w_words = cols / 4;
+        let s_cols = cols / 32;
+        ensure!(
+            wm.shape.len() == 2 && wm.shape[0] == rows,
+            "{w_name} shape {:?}, expected [{rows}, {w_words}|{cols}]",
+            wm.shape
+        );
+        match wm.dtype {
+            SafetensorsDType::U32 => ensure!(
+                wm.shape[1] == w_words,
+                "{w_name} U32 cols {} != expected {w_words}",
+                wm.shape[1]
+            ),
+            SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => ensure!(
+                wm.shape[1] == cols,
+                "{w_name} byte cols {} != expected {cols}",
+                wm.shape[1]
+            ),
+            ref other => {
+                bail!("{w_name}: MXFP8 codes must be U32/U8/F8E4M3, got {other:?}")
+            }
+        }
+        ensure!(
+            sm.dtype == SafetensorsDType::U8 && sm.shape == [rows, s_cols],
+            "{s_name}: MXFP8 scales must be U8 [{rows}, {s_cols}], got {:?} {:?}",
+            sm.dtype,
+            sm.shape
+        );
+        let codes = self.read_to_buffer(w_name, &[rows, w_words], DType::U32)?;
+        let scales = self.read_to_buffer(s_name, &[rows, s_cols], DType::I8)?;
+        let biases = Tensor::zeros(self.ctx, &[rows, 0], DType::BF16)?;
+        self.track_buffer(&biases);
+        Ok(QuantWeights { codes, scales, biases, group_size: 32, bits: 8 })
+    }
+
+    /// Streams two 3D `[E, ff, cols]` expert tensors (`gate_proj`, `up_proj`)
+    /// directly into a single interleaved `[E * 2 * ff, cols]` GPU buffer
+    /// (for each expert `e`: its `ff` gate rows followed by its `ff` up rows).
+    #[allow(clippy::too_many_arguments)]
+    fn interleave_3d_to_buffer(
+        &self,
+        g_name: &str,
+        u_name: &str,
+        n_expert: usize,
+        ff: usize,
+        cols: usize,
+        elem_size: usize,
+        dtype: DType,
+    ) -> Result<Tensor> {
+        self.mark(g_name);
+        self.mark(u_name);
+        let gm = self.require(g_name)?;
+        let um = self.require(u_name)?;
+        let expert_bytes = ff
+            .checked_mul(cols)
+            .and_then(|v| v.checked_mul(elem_size))
+            .context("expert byte size overflow")?;
+        let total_bytes = n_expert
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(expert_bytes))
+            .context("interleaved gate_up byte size overflow")?;
+        ensure!(
+            gm.byte_len() == n_expert * expert_bytes
+                && um.byte_len() == n_expert * expert_bytes,
+            "{g_name}/{u_name} byte size mismatch ({}/{}, expected {})",
+            gm.byte_len(),
+            um.byte_len(),
+            n_expert * expert_bytes
+        );
+
+        let buf = self.ctx.new_buffer(total_bytes)?;
+        let mut g_file = File::open(gm.shard())
+            .with_context(|| format!("opening {}", gm.shard().display()))?;
+        let mut u_file = File::open(um.shard())
+            .with_context(|| format!("opening {}", um.shard().display()))?;
+        g_file.seek(SeekFrom::Start(gm.start()))?;
+        u_file.seek(SeekFrom::Start(um.start()))?;
+
+        let g_is_f16 = dtype == DType::BF16 && gm.dtype == SafetensorsDType::F16;
+        let u_is_f16 = dtype == DType::BF16 && um.dtype == SafetensorsDType::F16;
+        let base = buf.contents().as_ptr().cast::<u8>();
+        for e in 0..n_expert {
+            let g_off = (2 * e) * expert_bytes;
+            let u_off = (2 * e + 1) * expert_bytes;
+            // SAFETY: freshly allocated buffer of `total_bytes`; each expert's
+            // gate and up slices are strictly disjoint.
+            let g_dst = unsafe {
+                core::slice::from_raw_parts_mut(base.add(g_off), expert_bytes)
+            };
+            g_file
+                .read_exact(g_dst)
+                .with_context(|| format!("reading {g_name} expert {e}"))?;
+            if g_is_f16 {
+                crate::weights::f16_bytes_to_bf16_in_place(g_dst);
+            }
+            let u_dst = unsafe {
+                core::slice::from_raw_parts_mut(base.add(u_off), expert_bytes)
+            };
+            u_file
+                .read_exact(u_dst)
+                .with_context(|| format!("reading {u_name} expert {e}"))?;
+            if u_is_f16 {
+                crate::weights::f16_bytes_to_bf16_in_place(u_dst);
+            }
+        }
+        self.buffers.borrow_mut().push(buf.clone());
+        Tensor::from_buffer(buf, &[n_expert * 2 * ff, cols], dtype)
+    }
+
+    /// Loads `experts.switch_glu.{gate_proj, up_proj, down_proj}` as fused
+    /// `gate_up: [E * 2 * ff, H]` and `down: [E * H, ff]` [`QWeight`]s.
+    fn switch_glu_experts(
+        &self,
+        base: &str,
+        n_expert: usize,
+        ff: usize,
+        hidden: usize,
+    ) -> Result<(QWeight, QWeight)> {
+        let g_base = format!("{base}.gate_proj");
+        let u_base = format!("{base}.up_proj");
+        let d_base = format!("{base}.down_proj");
+
+        let gate_up = {
+            let gw = format!("{g_base}.weight");
+            let uw = format!("{u_base}.weight");
+            let gs = format!("{g_base}.scales");
+            let us = format!("{u_base}.scales");
+            let gb = format!("{g_base}.biases");
+            let ub = format!("{u_base}.biases");
+            if let Some(gsm) = self.ckpt.meta(&gs) {
+                let usm = self.require(&us)?;
+                let gwm = self.require(&gw)?;
+                let uwm = self.require(&uw)?;
+                ensure!(
+                    gwm.shape.len() == 3
+                        && gwm.shape[0] == n_expert
+                        && gwm.shape[1] == ff
+                        && uwm.shape == gwm.shape
+                        && gwm.dtype == uwm.dtype
+                        && gsm.dtype == usm.dtype
+                        && gsm.shape == usm.shape,
+                    "{g_base}/{u_base} 3D shapes/dtypes do not match"
+                );
+                if self.ckpt.meta(&gb).is_none() && gsm.dtype == SafetensorsDType::U8 {
+                    ensure!(
+                        self.ckpt.meta(&ub).is_none(),
+                        "{g_base} is MXFP8 but {ub} exists"
+                    );
+                    ensure!(
+                        hidden.is_multiple_of(32),
+                        "MXFP8 hidden {hidden} not multiple of 32"
+                    );
+                    let w_words = hidden / 4;
+                    let s_cols = hidden / 32;
+                    match gwm.dtype {
+                        SafetensorsDType::U32 => ensure!(gwm.shape[2] == w_words),
+                        SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => {
+                            ensure!(gwm.shape[2] == hidden)
+                        }
+                        ref other => bail!(
+                            "{gw}: MXFP8 codes must be U32/U8/F8E4M3, got {other:?}"
+                        ),
+                    }
+                    ensure!(
+                        gsm.shape == [n_expert, ff, s_cols],
+                        "{gs} shape {:?}, expected [{n_expert}, {ff}, {s_cols}]",
+                        gsm.shape
+                    );
+                    let codes = self.interleave_3d_to_buffer(
+                        &gw,
+                        &uw,
+                        n_expert,
+                        ff,
+                        w_words,
+                        4,
+                        DType::U32,
+                    )?;
+                    let scales = self.interleave_3d_to_buffer(
+                        &gs,
+                        &us,
+                        n_expert,
+                        ff,
+                        s_cols,
+                        1,
+                        DType::I8,
+                    )?;
+                    let biases =
+                        Tensor::zeros(self.ctx, &[n_expert * 2 * ff, 0], DType::BF16)?;
+                    self.track_buffer(&biases);
+                    QWeight::from_mlx(QuantWeights {
+                        codes,
+                        scales,
+                        biases,
+                        group_size: 32,
+                        bits: 8,
+                    })?
+                } else {
+                    let gbm = self.require(&gb)?;
+                    let ubm = self.require(&ub)?;
+                    ensure!(
+                        gwm.dtype == SafetensorsDType::U32
+                            && matches!(
+                                gsm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && matches!(
+                                gbm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && matches!(
+                                ubm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && gbm.shape == gsm.shape
+                            && ubm.shape == usm.shape,
+                        "{g_base}/{u_base}: affine scales/biases must be matching BF16/F16"
+                    );
+                    let (bits, group_size) = infer_affine_spec(
+                        &gw,
+                        gwm.shape[2],
+                        &[n_expert * ff, gsm.shape[2]],
+                        &[n_expert * ff, gbm.shape[2]],
+                        n_expert * ff,
+                        hidden,
+                    )?;
+                    let s_cols = hidden / group_size;
+                    let codes = self.interleave_3d_to_buffer(
+                        &gw,
+                        &uw,
+                        n_expert,
+                        ff,
+                        gwm.shape[2],
+                        4,
+                        DType::U32,
+                    )?;
+                    let scales = self.interleave_3d_to_buffer(
+                        &gs,
+                        &us,
+                        n_expert,
+                        ff,
+                        s_cols,
+                        2,
+                        DType::BF16,
+                    )?;
+                    let biases = self.interleave_3d_to_buffer(
+                        &gb,
+                        &ub,
+                        n_expert,
+                        ff,
+                        s_cols,
+                        2,
+                        DType::BF16,
+                    )?;
+                    QWeight::from_mlx(QuantWeights {
+                        codes,
+                        scales,
+                        biases,
+                        group_size,
+                        bits,
+                    })?
+                }
+            } else {
+                let gwm = self.require(&gw)?;
+                let uwm = self.require(&uw)?;
+                ensure!(
+                    gwm.shape == [n_expert, ff, hidden]
+                        && uwm.shape == [n_expert, ff, hidden]
+                        && gwm.dtype == uwm.dtype,
+                    "{gw}/{uw} shapes {:?}/{:?}, expected [{n_expert}, {ff}, {hidden}]",
+                    gwm.shape,
+                    uwm.shape
+                );
+                let (dt, ty, elem) = match gwm.dtype {
+                    SafetensorsDType::BF16 | SafetensorsDType::F16 => {
+                        (DType::BF16, GgmlType::Bf16, 2)
+                    }
+                    SafetensorsDType::F32 => (DType::F32, GgmlType::F32, 4),
+                    ref other => bail!("{gw} unsupported dtype {other:?}"),
+                };
+                let t = self.interleave_3d_to_buffer(
+                    &gw, &uw, n_expert, ff, hidden, elem, dt,
+                )?;
+                QWeight::new(t, ty, hidden, n_expert * 2 * ff)?
+            }
+        };
+
+        let down = {
+            let dw = format!("{d_base}.weight");
+            let ds = format!("{d_base}.scales");
+            let db = format!("{d_base}.biases");
+            let dwm = self.require(&dw)?;
+            ensure!(
+                dwm.shape.len() == 3
+                    && dwm.shape[0] == n_expert
+                    && dwm.shape[1] == hidden,
+                "{dw} shape {:?}, expected [{n_expert}, {hidden}, packed]",
+                dwm.shape
+            );
+            let flat_rows = n_expert * hidden;
+            if let Some(dsm) = self.ckpt.meta(&ds) {
+                ensure!(
+                    dsm.shape.len() == 3
+                        && dsm.shape[0] == n_expert
+                        && dsm.shape[1] == hidden,
+                    "{ds} shape {:?}, expected [{n_expert}, {hidden}, groups]",
+                    dsm.shape
+                );
+                if self.ckpt.meta(&db).is_none() && dsm.dtype == SafetensorsDType::U8 {
+                    ensure!(ff.is_multiple_of(32), "MXFP8 ff {ff} not multiple of 32");
+                    let w_words = ff / 4;
+                    let s_cols = ff / 32;
+                    match dwm.dtype {
+                        SafetensorsDType::U32 => ensure!(dwm.shape[2] == w_words),
+                        SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => {
+                            ensure!(dwm.shape[2] == ff)
+                        }
+                        ref other => bail!(
+                            "{dw}: MXFP8 codes must be U32/U8/F8E4M3, got {other:?}"
+                        ),
+                    }
+                    ensure!(
+                        dsm.shape[2] == s_cols,
+                        "{ds} cols {} != {s_cols}",
+                        dsm.shape[2]
+                    );
+                    let codes =
+                        self.read_to_buffer(&dw, &[flat_rows, w_words], DType::U32)?;
+                    let scales =
+                        self.read_to_buffer(&ds, &[flat_rows, s_cols], DType::I8)?;
+                    let biases = Tensor::zeros(self.ctx, &[flat_rows, 0], DType::BF16)?;
+                    self.track_buffer(&biases);
+                    QWeight::from_mlx(QuantWeights {
+                        codes,
+                        scales,
+                        biases,
+                        group_size: 32,
+                        bits: 8,
+                    })?
+                } else {
+                    let dbm = self.require(&db)?;
+                    ensure!(
+                        dwm.dtype == SafetensorsDType::U32
+                            && matches!(
+                                dsm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && matches!(
+                                dbm.dtype,
+                                SafetensorsDType::BF16 | SafetensorsDType::F16
+                            )
+                            && dbm.shape == dsm.shape,
+                        "{d_base}: affine scales/biases must be matching BF16/F16"
+                    );
+                    let (bits, group_size) = infer_affine_spec(
+                        &dw,
+                        dwm.shape[2],
+                        &[flat_rows, dsm.shape[2]],
+                        &[flat_rows, dbm.shape[2]],
+                        flat_rows,
+                        ff,
+                    )?;
+                    let s_cols = ff / group_size;
+                    let codes = self.read_to_buffer(
+                        &dw,
+                        &[flat_rows, dwm.shape[2]],
+                        DType::U32,
+                    )?;
+                    let scales = self.read_bf16_to_buffer(&ds, &[flat_rows, s_cols])?;
+                    let biases = self.read_bf16_to_buffer(&db, &[flat_rows, s_cols])?;
+                    QWeight::from_mlx(QuantWeights {
+                        codes,
+                        scales,
+                        biases,
+                        group_size,
+                        bits,
+                    })?
+                }
+            } else {
+                ensure!(
+                    dwm.shape[2] == ff,
+                    "{dw} shape {:?}, expected [{n_expert}, {hidden}, {ff}]",
+                    dwm.shape
+                );
+                let (t, ty) = match dwm.dtype {
+                    SafetensorsDType::BF16 => (
+                        self.read_to_buffer(&dw, &[flat_rows, ff], DType::BF16)?,
+                        GgmlType::Bf16,
+                    ),
+                    SafetensorsDType::F16 => (
+                        self.read_bf16_to_buffer(&dw, &[flat_rows, ff])?,
+                        GgmlType::Bf16,
+                    ),
+                    SafetensorsDType::F32 => (
+                        self.read_to_buffer(&dw, &[flat_rows, ff], DType::F32)?,
+                        GgmlType::F32,
+                    ),
+                    ref other => bail!("{dw} unsupported dtype {other:?}"),
+                };
+                QWeight::new(t, ty, ff, flat_rows)?
+            }
+        };
+
+        ensure!(
+            gate_up.mlx.is_some() == down.mlx.is_some(),
+            "{base}: gate_up and down must both be MLX-quantized or both unquantized"
+        );
+        Ok((gate_up, down))
+    }
+
+    fn finish(&self) -> Result<()> {
+        let consumed = self.consumed.borrow();
+        let mut unexpected: Vec<&str> = self
+            .ckpt
+            .names()
+            .filter(|n| {
+                !consumed.contains(*n)
+                    && !SKIP_PREFIXES.iter().any(|p| n.starts_with(p))
+            })
+            .collect();
+        if !unexpected.is_empty() {
+            unexpected.sort_unstable();
+            let sample: Vec<&str> = unexpected.iter().take(12).copied().collect();
+            bail!(
+                "Gemma 4 MLX checkpoint has {} unconsumed tensor(s), starting with {sample:?}",
+                unexpected.len()
+            );
+        }
+        Ok(())
     }
 }
