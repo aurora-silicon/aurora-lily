@@ -59,7 +59,7 @@
 shared uvec4 q_tile[AD / 16u * 32u];
 // The scores, row-major, four keys to a vector.
 shared vec4 s_tile[BQ * BK / 4u];
-// The probabilities: vector (16 b + row) 4 + 2 half + odd holds keys
+// The probabilities: vector 64 b + 32 half + 2 row + odd holds keys
 // 8 half + odd + 2 j, j in 0..4, of key block b (a lane's four elements of
 // a row of the P operand, matmul.glsl).
 shared f16vec4 p_tile[BQ * BK / 4u];

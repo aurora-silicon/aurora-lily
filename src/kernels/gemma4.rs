@@ -111,7 +111,10 @@ impl AttnShape<'_> {
             self.v_cache.numel(),
             self.ring
         );
-        ensure!(self.k_norm.dtype() == DType::F32 && self.k_norm.numel() >= d, "k_norm");
+        ensure!(
+            self.k_norm.dtype() == DType::F32 && self.k_norm.numel() >= d,
+            "k_norm"
+        );
         Ok(())
     }
 }
@@ -238,7 +241,10 @@ pub fn qkv_queries_batch(
     let d = a.head_dim;
     ensure!(d == 256 || d == 512, "head width {d}");
     check_f32(&[q, q_norm, q_out])?;
-    ensure!(q.numel() >= m * a.heads * d && q_out.numel() >= m * a.heads * d, "queries");
+    ensure!(
+        q.numel() >= m * a.heads * d && q_out.numel() >= m * a.heads * d,
+        "queries"
+    );
     let name = if d == 256 { "gemma4_qkv_256" } else { "gemma4_qkv_512" };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -298,7 +304,12 @@ pub fn attn_chunks(a: &AttnShape<'_>, pos0: usize, m: usize) -> usize {
 }
 
 /// [`attn_chunks`] with optional non-causal upper bound `k_max` (`0`: causal).
-pub fn attn_chunks_kmax(a: &AttnShape<'_>, pos0: usize, m: usize, k_max: usize) -> usize {
+pub fn attn_chunks_kmax(
+    a: &AttnShape<'_>,
+    pos0: usize,
+    m: usize,
+    k_max: usize,
+) -> usize {
     let hi = if k_max > 0 { k_max.max(pos0 + m) } else { pos0 + m };
     let keys = if a.window > 0 {
         // Non-causal row at pos0 can attend up to min(hi, pos0 + window),
@@ -1150,7 +1161,8 @@ impl MoeGroupScratch {
         ff: usize,
         hidden: usize,
     ) -> Result<Self> {
-        let pool = Tensor::zeros(ctx, &[Self::pool_len(rows, used, ff, hidden)], DType::F32)?;
+        let pool =
+            Tensor::zeros(ctx, &[Self::pool_len(rows, used, ff, hidden)], DType::F32)?;
         Self::in_pool(ctx, rows, used, experts, ff, hidden, &pool)
     }
 
@@ -1176,7 +1188,8 @@ impl MoeGroupScratch {
         let tile_rows = if !ctx.matrix_units() && ctx.matrix8_f16() { 32 } else { 64 };
         let max_tiles = pairs.div_ceil(tile_rows) + experts;
         ensure!(
-            pool.dtype() == DType::F32 && pool.numel() >= Self::pool_len(rows, used, ff, hidden),
+            pool.dtype() == DType::F32
+                && pool.numel() >= Self::pool_len(rows, used, ff, hidden),
             "grouped MoE pool of {}",
             pool.numel()
         );
@@ -1252,8 +1265,9 @@ pub fn moe_grouped_slotted(
     let pairs = m * used;
     let mu = ctx.matrix_units();
     let can_m8 = !mu && ctx.matrix8_f16();
-    let gu_m8 =
-        can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(gate_up.ty)).flatten();
+    let gu_m8 = can_m8
+        .then(|| crate::kernels::inkling2::sgemm_moe_m8_name(gate_up.ty))
+        .flatten();
     let dn_m8 =
         can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(down.ty)).flatten();
     let tiles_32 = pairs.div_ceil(32) + experts;
@@ -1709,7 +1723,10 @@ pub fn post_attn_dense(
 ) -> Result<()> {
     check_f32(&[a, w_post, x, r, w_ffn, n1])?;
     ensure!(
-        a.numel() >= m * n && x.numel() >= m * n && r.numel() >= m * n && n1.numel() >= m * n,
+        a.numel() >= m * n
+            && x.numel() >= m * n
+            && r.numel() >= m * n
+            && n1.numel() >= m * n,
         "post_attn_dense of {m} x {n}"
     );
     let threads = row_threads(n)?;

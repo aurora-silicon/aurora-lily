@@ -440,7 +440,12 @@ fn attention_mu_direct_matches_cpu() {
                     }
                 };
                 let scores: Vec<f32> = (lo..=hi)
-                    .map(|s| qv.iter().enumerate().map(|(dim, &qv_d)| qv_d * key(s, dim)).sum())
+                    .map(|s| {
+                        qv.iter()
+                            .enumerate()
+                            .map(|(dim, &qv_d)| qv_d * key(s, dim))
+                            .sum()
+                    })
                     .collect();
                 let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let p: Vec<f32> = scores
