@@ -40,7 +40,7 @@
 #include "common.glsl"
 #include "matmul.glsl"
 
-#if defined(KERNEL_gemm_bf16_nt_nax) || defined(KERNEL_gemm_bf16_nt_bias_nax)
+#if defined(KERNEL_gemm_bf16_nt_nax) || defined(KERNEL_gemm_bf16_nt_bias_nax) || defined(KERNEL_gemm_bf16_nt_nax_r16)
 shared bfloat16_t mat_stage[MAT_STAGE_ELEMENTS(2)];
 // The lane's vectors of its two rows of one A block for a group, and the
 // four multiplies' operands from them.
@@ -59,6 +59,13 @@ shared bfloat16_t mat_stage[MAT_STAGE_ELEMENTS(2)];
     acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                            \
     acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
 #define GEMM_B_BLOCK(bb) GEMM_B_STEP(bb, 0) GEMM_B_STEP(bb, 1) GEMM_B_STEP(bb, 2) GEMM_B_STEP(bb, 3)
+// One 16-deep sub-step t of row block `row` (A prefix ap) over column block bb,
+// and all four sub-steps of one column block. The 16-row kernel uses these
+// with a single row block, so only four accumulators stay live.
+#define GEMM_B_T(bb, t, ap, row)                                                             \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                  \
+    acc##row##bb = coopMatMulAdd(ap##t, mb, acc##row##bb);
+#define GEMM_B_HALF(bb, ap, row) GEMM_B_T(bb, 0, ap, row) GEMM_B_T(bb, 1, ap, row) GEMM_B_T(bb, 2, ap, row) GEMM_B_T(bb, 3, ap, row)
 // A group. Loads are issued ahead of their use, each column block's while
 // the block before it multiplies: a thread waits where it first uses a
 // loaded value, and only for what is still in flight then (matmul.glsl).
@@ -124,6 +131,7 @@ shared bfloat16_t mat_stage[MAT_STAGE_ELEMENTS(2)];
 #define GEMM_BIAS(v, col)
 #endif
 
+#if !defined(KERNEL_gemm_bf16_nt_nax_r16)
 void main() {
     uint64_t a = arg(0), b = arg(1), c = arg(2);
 #ifdef KERNEL_gemm_bf16_nt_bias_nax
@@ -187,6 +195,7 @@ void main() {
     GEMM_STORE(acc00, 0, 0) GEMM_STORE(acc01, 0, 1) GEMM_STORE(acc02, 0, 2) GEMM_STORE(acc03, 0, 3)
     GEMM_STORE(acc10, 1, 0) GEMM_STORE(acc11, 1, 1) GEMM_STORE(acc12, 1, 2) GEMM_STORE(acc13, 1, 3)
 }
+#endif
 #endif
 
 // Small-M (`M <= 16`, e.g. speculative verify `m = 4..8`) 1-subgroup 16x32
@@ -540,5 +549,69 @@ void main() {
             BF16(c_tile).v[r * N + col] = bfloat16_t(sum);
         }
     }
+}
+#endif
+
+// 16-row subgroup variant of the K64 group: a threadgroup of four subgroups
+// computes a 64x64 tile, each subgroup one 16-row x 64-column strip with four
+// accumulators instead of the shipped kernel's 32-row strips with eight.
+// Only four MatA and four MatC stay live across a group, so the compiler
+// needs no scratch (207 GPRs, 512 resident threads, against the shipped
+// kernel's 239 GPRs and 49:55 spills) and the accumulation order is the same
+// MAT_K64 grouping, so outputs are bit-identical to `gemm_bf16_nt_nax`.
+// Requires K % 64 == 0, N % 64 == 0, and 4-byte aligned A, B and C bases
+// (the dispatch guards them; the B loads are the unclamped INSIDE form and
+// the store is the word-aligned form).
+#ifdef KERNEL_gemm_bf16_nt_nax_r16
+#define R16_GROUP(at) {                                                                      \
+    GEMM_A_LOAD(va, a00 + g, a01 + g)                                                        \
+    GEMM_A_BLOCK(ma, va)                                                                     \
+    MatB mb;                                                                                 \
+    GEMM_B_LOAD(0, at)                                                                       \
+    GEMM_B_LOAD(1, at) GEMM_B_HALF(0, ma, 0)                                                 \
+    GEMM_B_LOAD(2, at) GEMM_B_HALF(1, ma, 0)                                                 \
+    GEMM_B_LOAD(3, at) GEMM_B_HALF(2, ma, 0)                                                 \
+    GEMM_B_HALF(3, ma, 0)                                                                    \
+}
+void main() {
+    uint64_t a = arg(0), b = arg(1), c = arg(2);
+    uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
+    uint tile_x = threadgroup_position_in_grid.x;
+    uint tile_y = threadgroup_position_in_grid.y;
+    // The same 8-wide N-strip L2 swizzle as the shipped kernel.
+    uint num_x = gl_NumWorkGroups.x;
+    uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        uint linear = tile_y * num_x + tile_x;
+        uint strip_size = SW * num_y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+    uint row0 = tile_y * 64 + 16 * gl_SubgroupID;
+    uint col0 = tile_x * 64;
+    uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    uint odd16 = 16 * mat_a_odd();
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    uint K8 = K / 8;
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    uint a_row = row0 + lane_row, a_vec = 4 * mat_a_half();
+    uint a00 = min(a_row, M - 1) * K8 + a_vec, a01 = min(a_row + 1, M - 1) * K8 + a_vec;
+    uint b_col = col0 + lane_col, b_vec = lane_row / 2;
+    uint b_at = b_col * K8 + b_vec;
+    for (uint g = 0; g < K8; g += 8) R16_GROUP(GEMM_B_INSIDE)
+    uint64_t c_tile = c + uint64_t(row0) * (2 * N);
+#define R16_STORE(acc, bb) \
+    for (uint h = 0; h < 2; ++h) { \
+        uint row = lane_row + h, col = col0 + 16 * bb + lane_col; \
+        if (row0 + row >= M || col >= N) continue; \
+        vec4 v = vec4(acc[4 * h], acc[4 * h + 1], acc[4 * h + 2], acc[4 * h + 3]); \
+        MAT_STORE_HALF(c_tile, row * N + col, v); \
+    }
+    R16_STORE(acc00, 0) R16_STORE(acc01, 1) R16_STORE(acc02, 2) R16_STORE(acc03, 3)
+#undef R16_STORE
 }
 #endif

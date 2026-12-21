@@ -36,11 +36,22 @@ fn nax_version(ctx: &MetalContext) -> Result<MslVersion> {
 /// opt-in (`LILY_GEMM_SHB=1`). On M5 Max (2026-12-05), zero-barrier
 /// `gemm_bf16_nt_nax` with 8-wide N-strip L2 tile swizzling beats the
 /// shared-B kernels across Qwen4-35B-A3B `UD-Q8_K_XL` prefill shapes
-/// (`338.4 -> 287.65 ms/chunk`, `-15.0%` in `--kernel-profile`).
+/// (`338.4 -> 287.65 ms/chunk`, `-15.0%` in `--kernel-profile`), and
+/// `gemm_bf16_nt_nax_r16` stays bit-identical to `gemm_bf16_nt_nax`.
 #[cfg(target_os = "linux")]
 fn use_shb_gemm() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SHB").is_some_and(|v| v == "1"))
+}
+
+/// The 16-row subgroup prefill kernel (`gemm_bf16_nt_nax_r16`), on by
+/// default for tile-exact shapes; `LILY_GEMM_R16=0` keeps the shipped
+/// 32-row kernel for A/B. It accumulates in the same MAT_K64 grouping, so
+/// its outputs are bit-identical to `gemm_bf16_nt_nax`.
+#[cfg(target_os = "linux")]
+fn use_r16_gemm() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_R16").is_none_or(|v| v != "0"))
 }
 
 #[cfg(target_os = "linux")]
@@ -85,14 +96,19 @@ fn select_prefill_nax_kernel(
             return Some(("gemm_bf16_nt_nax_shb4", 128, 64, 128));
         }
     }
+    if use_r16_gemm() && m >= 32 && n.is_multiple_of(64) && c_off.is_multiple_of(4) {
+        return Some(("gemm_bf16_nt_nax_r16", 64, 64, 128));
+    }
     None
 }
 
 /// Dispatch helper for BF16 `C = A B^T` over raw buffer bindings. When
 /// `allow_regroup` is true (explicit prefill opt-in), matrix-unit GPUs route
-/// large shapes to shared-B 256x64 / 128x64 tiles and narrow shapes (N <= 256)
-/// to intra-threadgroup split-K tiles; when false, generic callers keep the
-/// position-invariant kernel.
+/// narrow shapes (`N <= 256`) to intra-threadgroup split-K tiles, opt-in
+/// `LILY_GEMM_SHB=1` large shapes to shared-B 256x64 / 128x64 tiles, and
+/// remaining tile-exact shapes (`M >= 32`, `N % 64 == 0`, `K % 64 == 0`) to
+/// the spill-free 16-row subgroup kernel (`gemm_bf16_nt_nax_r16`); when false,
+/// generic callers keep the position-invariant kernel.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_bf16_nt(
     ctx: &MetalContext,
@@ -195,10 +211,12 @@ pub fn gemm_bf16_nt(
     dispatch_bf16_nt(ctx, pass, a.binding(), b.binding(), c.binding(), m, n, k, false)
 }
 
-/// Prefill-optimized [`gemm_bf16_nt`] that opts into shared-B (`shb`/`shb4`)
-/// and split-K (`sk16`/`sk32`/`sk64`) matrix-unit tiles on Linux. Each kernel
-/// accumulates in FP32 and rounds once to BF16, but may regroup K differently
-/// from [`gemm_bf16_nt`].
+/// Prefill-optimized [`gemm_bf16_nt`] that routes tile-exact shapes to the
+/// spill-free 16-row subgroup kernel (`r16`, bit-identical to
+/// [`gemm_bf16_nt`]), narrow shapes to split-K (`sk16`/`sk32`/`sk64`), and
+/// opt-in `LILY_GEMM_SHB=1` large shapes to shared-B (`shb`/`shb4`) on Linux.
+/// Each kernel accumulates in FP32 and rounds once to BF16; split-K and
+/// shared-B may regroup K differently from [`gemm_bf16_nt`].
 pub fn gemm_bf16_nt_prefill(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
