@@ -267,6 +267,9 @@ pub struct ServeOptions {
     /// Repack `Q8_0` projection weights into 16x32 NAX tiles at load time
     /// (`--repack-q8`; `LILY_REPACK_Q8=1`).
     pub repack_q8: bool,
+    /// Repack `Q4_K` projection weights into 16x32 NAX tiles at load time
+    /// (`--repack-q4k`; `LILY_REPACK_Q4K=1`).
+    pub repack_q4k: bool,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1067,6 +1070,7 @@ impl<M: LanguageModel> Engine<M> {
                 cached_states: options.cached_states.unwrap_or_default(),
                 session_checkpoints: Some(session_checkpoints),
                 repack_q8: options.repack_q8,
+                repack_q4k: options.repack_q4k,
             },
         )?;
         check_memory_options(

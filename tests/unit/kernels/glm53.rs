@@ -8519,6 +8519,165 @@ fn repack_q8_0_nax_tile_matches_cpu() {
 }
 
 #[test]
+fn repack_q4_k_nax_tile_matches_cpu() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x5250_0401);
+    for (rows, cols) in
+        [(17usize, 256usize), (53, 512), (129, 768), (256, 1024), (1037, 1024)]
+    {
+        let raw = random_blocks(&mut rng, GgmlType::Q4K, rows * cols);
+        let want = repack_q4_k_nax_tile_cpu(&raw, cols, rows).unwrap();
+        let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, cols, rows).unwrap();
+        let mut dst_opt = None;
+        run(&ctx, |p| {
+            dst_opt = Some(repack_q4_k_nax_tile(&ctx, p, &src).unwrap());
+        });
+        let dst = dst_opt.unwrap();
+        assert_eq!(dst.layout, QWeightLayout::Q4KNaxTile16x32);
+        let got = dst.t.raw_bytes();
+        assert_eq!(got.len(), want.len());
+        // Nibble area is byte-exact; the f16 scale area may differ by 1 ulp
+        // on exact rounding ties between glslang's packHalf2x16 and
+        // `half::f16::from_f32` (numerically irrelevant, covered by the
+        // GEMM/GEMV tests below).
+        for tile in got.chunks_exact(320).zip(want.chunks_exact(320)) {
+            assert_eq!(
+                &tile.0[..256],
+                &tile.1[..256],
+                "nibble area diverged for {rows}x{cols}"
+            );
+            for (g, w) in
+                tile.0[256..].chunks_exact(2).zip(tile.1[256..].chunks_exact(2))
+            {
+                let (gb, wb) = (
+                    u16::from_le_bytes([g[0], g[1]]),
+                    u16::from_le_bytes([w[0], w[1]]),
+                );
+                assert!(
+                    gb.abs_diff(wb) <= 1,
+                    "scale f16 diverged by >1 ulp for {rows}x{cols}: {gb:#06x} vs {wb:#06x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gemv_q4_k_repacked_matches_cpu() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x5250_0402);
+    for (cols, row_list) in [
+        (256usize, vec![17usize, 65, 144]),
+        (512, vec![17, 65, 144, 256]),
+        (1024, vec![17, 65, 256]),
+    ] {
+        let mut rep_ws = Vec::new();
+        let mut cpus = Vec::new();
+        for &rows in &row_list {
+            let raw = random_blocks(&mut rng, GgmlType::Q4K, rows * cols);
+            cpus.push(mat(GgmlType::Q4K, &raw, rows, cols));
+            let w_raw =
+                QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, cols, rows).unwrap();
+            let mut w_rep = None;
+            run(&ctx, |p| {
+                w_rep = Some(repack_q4_k_nax_tile(&ctx, p, &w_raw).unwrap());
+            });
+            rep_ws.push(w_rep.unwrap());
+        }
+        for &m in &[1usize, 2, 6, 16] {
+            let x_cpu = f32s(&mut rng, m * cols, -1.5, 1.5);
+            let tx = tensor(&ctx, &x_cpu);
+            let ys: Vec<Tensor> =
+                rep_ws.iter().map(|w| zeros(&ctx, m * w.rows)).collect();
+            let sets: Vec<(&QWeight, &Tensor)> = rep_ws.iter().zip(&ys).collect();
+            run(&ctx, |p| {
+                GemvMode::Standard.sets_chunked(&ctx, p, &sets, &tx, m).unwrap();
+            });
+            for (idx, w) in rep_ws.iter().enumerate() {
+                let got = ys[idx].to_f32().unwrap();
+                let want_cpu = &cpus[idx];
+
+                // f16 (d_eff, m_eff) rounding gives ~5e-4 relative error
+                // per term, amplified by cancellation in long dots; check
+                // RMS against the f32 CPU reference (unit-K test pins the
+                // exact single-term values).
+                let mut err_sq = 0.0f64;
+                let mut want_sq = 0.0f64;
+                for r in 0..m {
+                    let want = want_cpu.mv(&x_cpu[r * cols..(r + 1) * cols]);
+                    for (c, &wv) in want.iter().enumerate() {
+                        err_sq += f64::from(got[r * w.rows + c] - wv).powi(2);
+                        want_sq += f64::from(wv).powi(2);
+                    }
+                }
+                let rms = (err_sq / (m * w.rows) as f64).sqrt();
+                let want_rms = (want_sq / (m * w.rows) as f64).sqrt();
+                assert!(want_rms > 0.0, "degenerate Q4_K repacked GEMV fixture");
+                assert!(
+                    rms <= 1e-2 * want_rms,
+                    "Q4_K repacked GEMV K={cols} N={} m={m}: rms {rms} of {want_rms}",
+                    w.rows
+                );
+            }
+        }
+        // NaN in x propagates through the pure-F32 repacked GEMV.
+        let mut x_nan = f32s(&mut rng, cols, -1.0, 1.0);
+        x_nan[0] = f32::NAN;
+        let tx = tensor(&ctx, &x_nan);
+        let y = zeros(&ctx, rep_ws[0].rows);
+        run(&ctx, |p| {
+            GemvMode::Standard
+                .sets_chunked(&ctx, p, &[(&rep_ws[0], &y)], &tx, 1)
+                .unwrap();
+        });
+        assert!(
+            y.to_f32().unwrap().iter().all(|v| v.is_nan()),
+            "Q4_K repacked GEMV did not propagate NaN"
+        );
+    }
+}
+
+#[test]
+fn gemv_q4_k_repacked_unit_k_matches_cpu() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() {
+        return;
+    }
+    // One row, K=256: x = unit vector at position p, output must equal
+    // the dequantized weight at p.
+    let mut rng = StdRng::seed_from_u64(0x5250_0409);
+    let raw = random_blocks(&mut rng, GgmlType::Q4K, 256);
+    let cpu = mat(GgmlType::Q4K, &raw, 1, 256);
+    let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, 256, 1).unwrap();
+    let mut w_rep = None;
+    run(&ctx, |p| {
+        w_rep = Some(repack_q4_k_nax_tile(&ctx, p, &w_raw).unwrap());
+    });
+    let w_rep = w_rep.unwrap();
+    for p in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 255] {
+        let mut x = vec![0.0f32; 256];
+        x[p] = 1.0;
+        let tx = tensor(&ctx, &x);
+        let y = zeros(&ctx, 1);
+        run(&ctx, |p| {
+            GemvMode::Standard.sets_chunked(&ctx, p, &[(&w_rep, &y)], &tx, 1).unwrap();
+        });
+        let got = y.to_f32().unwrap()[0];
+        assert!(
+            (got - cpu.w[p]).abs() <= 1e-3 * (1.0 + cpu.w[p].abs()),
+            "unit K p={p}: got {got} want {}",
+            cpu.w[p]
+        );
+    }
+}
+
+#[test]
 fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
     let ctx = ctx();
     if !cfg!(target_os = "linux")

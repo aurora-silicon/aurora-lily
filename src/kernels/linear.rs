@@ -266,6 +266,11 @@ pub(crate) fn repack_q8_enabled(flag: bool) -> bool {
     flag || env_flag_strict_on("LILY_REPACK_Q8")
 }
 
+/// Shared `LILY_REPACK_Q4K=1` override check combined with a CLI flag.
+pub(crate) fn repack_q4k_enabled(flag: bool) -> bool {
+    flag || env_flag_strict_on("LILY_REPACK_Q4K")
+}
+
 /// Shared `LILY_CMAT_Q4K` override (default on unless set to `"0"`).
 pub(crate) fn cmat_q4_k_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -416,6 +421,18 @@ pub(crate) fn repacked_q8_0_fits_i32(rows: usize, cols: usize) -> bool {
     n_tiles
         .checked_mul(n_blocks)
         .and_then(|v| v.checked_mul(68))
+        .is_some_and(fits_signed_i32)
+}
+
+/// Checks whether a repacked `Q4KNaxTile16x32` weight fits signed 32-bit
+/// `uvec2` indices (`i32::MAX`): 40 `uvec2` slots per 320-byte tile.
+#[inline]
+pub(crate) fn repacked_q4_k_fits_i32(rows: usize, cols: usize) -> bool {
+    let n_tiles = rows.div_ceil(16);
+    let n_blocks = cols / 32;
+    n_tiles
+        .checked_mul(n_blocks)
+        .and_then(|v| v.checked_mul(40))
         .is_some_and(fits_signed_i32)
 }
 

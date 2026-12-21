@@ -568,6 +568,7 @@ fn warm_up_on_load_and_reload() {
         loop_sidecar: None,
         session_checkpoints: None,
         repack_q8: false,
+        repack_q4k: false,
     };
     for round in ["load", "reload"] {
         let ctx = MetalContext::new().expect("metal");

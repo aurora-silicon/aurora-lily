@@ -564,6 +564,11 @@ pub struct LoadOptions {
     /// coalesced `U32x4` vector loads during Ozaki NAX decode/verify and
     /// zero-SMEM prefill GEMM with zero extra steady-state memory.
     pub repack_q8: bool,
+    /// Repack `Q4_K` projection weights into 16x32 NAX tile layout at load
+    /// time (`--repack-q4k`; `LILY_REPACK_Q4K=1`). Enables the INT8 NAX
+    /// prefill GEMM and pure-FP32 M=1 repacked GEMV with zero extra
+    /// steady-state memory.
+    pub repack_q4k: bool,
 }
 
 /// Which draw a decode pass ends with.

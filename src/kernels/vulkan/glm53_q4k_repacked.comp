@@ -1,0 +1,495 @@
+#version 460
+// NAX 16x32 tile-repacked Q4_K kernels (`src/kernels/glm53.rs`):
+//   - glm53_repack_q4_k_nax16x32:
+//       Load-time GPU repacker from raw GGUF Q4_K `[N, K]` (144 B/256 weights)
+//       to `[ceil(N/16), K/32]` 320-byte NAX tiles. Each tile holds one
+//       32-element Q4_K sub-block across 16 output rows:
+//         - bytes 0..256:   32 x uvec2 (one 8-byte coalesced load per subgroup
+//           lane holding all 16 4-bit nibbles for both 16-K halves in exact
+//           cooperative-matrix `MatB` lane order).
+//         - bytes 256..320: 16 x f16x2 (d_eff, m_eff) per output row, with the
+//           6-bit scale/min header pre-decoded at load time.
+//   - glm53_quant_f32_to_i8_g32_a_qs_m32:
+//       Splash-rule F32 -> MatA_i8 quantizer (sx = amax/127, qsum per 32-K
+//       group, NaN propagation, amax <= 2^-100 zeroing) writing the same
+//       MatA_i8 / scale layout as `eg2_quant_f32_to_i8_g32_a_m32` plus a
+//       parallel qsum buffer.
+//   - eg2_i8_q4_k_repacked_sets_m64n64:
+//       Zero-SMEM, zero-barrier 64 N x 64 M multi-set (1..=4) INT8 F32 GEMM
+//       over repacked tiles: 1 nibble + 2 scale loads per tile, no header or
+//       6-bit scale unpacking in the K loop. Epilogue per 32-K step:
+//       `sx * (d_eff * iacc - m_eff * qsum)`.
+//   - glm53_gemv_q4_k_repacked_m1_sk4:
+//       Pure-FP32 vectorized M=1 decode GEMV (1..=4 sets) streaming 320-byte
+//       tiles with coalesced 8-byte nibble + 16-byte scale loads, subgroup
+//       xsum reduction for the Q4_K min term, 3x butterfly reduction and
+//       4-SG Split-K over 256 B shared memory.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "int8_act.glsl"
+#include "matmul.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Rq4F32x4RO { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Rq4F32x2RO { vec2 v[]; };
+
+#define MatA_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,    gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#define MAT_I8_OF_VEC2(m, v)                                                                  \
+    {                                                                                         \
+        uvec2 bv = v;                                                                         \
+        i8vec4 b0 = i8vec4(unpack8(bv.x));                                                    \
+        i8vec4 b1 = i8vec4(unpack8(bv.y));                                                    \
+        m[0] = b0.x; m[1] = b0.y; m[2] = b0.z; m[3] = b0.w;                                   \
+        m[4] = b1.x; m[5] = b1.y; m[6] = b1.z; m[7] = b1.w;                                   \
+    }
+
+// ===========================================================================
+// 1. Load-time GPU repacker: raw Q4_K -> 320-byte NAX 16x32 tiles
+// ===========================================================================
+// Buffers: 0 src (raw Q4_K), 1 dst (repacked Q4KNaxTile16x32).
+// Params:  2 N, 3 K (multiple of 256), 4 row_bytes ((K / 256) * 144).
+// Grid:    (K / 32, ceil(N / 16), 1), threadgroup (32, 1, 1).
+#if defined(KERNEL_glm53_repack_q4_k_nax16x32)
+
+vec2 rq4k_scales(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
+                 uint s6, uint s7, uint s8, uint s9, uint s10, uint s11) {
+    // 6-bit (scale, min) of sub-block j from the 12 scale bytes, matching
+    // `gguf::q4_k_scale_min`.
+    uint q[12] = uint[12](s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11);
+    uint sc, mn;
+    if (j < 4u) {
+        sc = q[j] & 63u;
+        mn = q[j + 4u] & 63u;
+    } else {
+        sc = (q[j + 4u] & 15u) | ((q[j - 4u] >> 6u) << 4u);
+        mn = (q[j + 4u] >> 4u) | ((q[j] >> 6u) << 4u);
+    }
+    return vec2(float(sc), float(mn));
+}
+
+void main() {
+    const uint64_t src_addr = arg(0);
+    const uint64_t dst_addr = arg(1);
+    const uint N = arg_u32(2);
+    const uint K = arg_u32(3);
+    const uint row_bytes = arg_u32(4);
+
+    const uint blk = gl_WorkGroupID.x;
+    const uint nt = gl_WorkGroupID.y;
+    const uint n_blocks = K >> 5u;
+    const uint lane = gl_LocalInvocationIndex;
+
+    const uint lane_row = (lane & 6u) | ((lane >> 1u) & 8u);
+    const uint lane_col = ((lane & 1u) << 2u) | (lane & 8u);
+    const uint j = blk & 7u;
+    const uint sb = blk >> 3u;
+    const uint shift = (j & 1u) * 4u;
+    const uint qoff = 16u + ((j >> 1u) * 32u);
+
+    uint word[2] = uint[2](0u, 0u);
+    float de[4];
+    float me[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint r = nt * 16u + lane_col + c;
+        de[c] = 0.0;
+        me[c] = 0.0;
+        if (r < N) {
+            const uint64_t b = src_addr + uint64_t(r) * uint64_t(row_bytes)
+                             + uint64_t(sb) * 144ul;
+            const vec2 dm = vec2(
+                unpackHalf2x16(uint(U16(b).v[0])).x,
+                unpackHalf2x16(uint(U16(b).v[1])).x);
+            const uint s0 = uint(U8(b + 4ul).v[0]);
+            const uint s1 = uint(U8(b + 5ul).v[0]);
+            const uint s2 = uint(U8(b + 6ul).v[0]);
+            const uint s3 = uint(U8(b + 7ul).v[0]);
+            const uint s4 = uint(U8(b + 8ul).v[0]);
+            const uint s5 = uint(U8(b + 9ul).v[0]);
+            const uint s6 = uint(U8(b + 10ul).v[0]);
+            const uint s7 = uint(U8(b + 11ul).v[0]);
+            const uint s8 = uint(U8(b + 12ul).v[0]);
+            const uint s9 = uint(U8(b + 13ul).v[0]);
+            const uint s10 = uint(U8(b + 14ul).v[0]);
+            const uint s11 = uint(U8(b + 15ul).v[0]);
+            const vec2 sm = rq4k_scales(j, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11);
+            de[c] = dm.x * sm.x;
+            me[c] = dm.y * sm.y;
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                const uint l0 = lane_row + h * 16u;
+                const uint n_lo = (uint(U8(b + uint64_t(qoff + l0)).v[0]) >> shift) & 15u;
+                const uint n_hi = (uint(U8(b + uint64_t(qoff + l0 + 1u)).v[0]) >> shift) & 15u;
+                word[h] |= n_lo << ((c >> 1u) * 8u + (c & 1u) * 4u);
+                word[h] |= n_hi << (16u + (c >> 1u) * 8u + (c & 1u) * 4u);
+            }
+        }
+    }
+
+    const uint64_t tile_byte = (uint64_t(nt) * uint64_t(n_blocks) + uint64_t(blk)) * 320ul;
+    U32x2(dst_addr + tile_byte).v[lane] = uvec2(word[0], word[1]);
+    if (lane_row == 0u) {
+        U32x2(dst_addr + tile_byte + 256ul).v[lane_col >> 1u] = uvec2(
+            packHalf2x16(vec2(de[0], me[0])), packHalf2x16(vec2(de[1], me[1])));
+        U32x2(dst_addr + tile_byte + 256ul).v[(lane_col >> 1u) + 1u] = uvec2(
+            packHalf2x16(vec2(de[2], me[2])), packHalf2x16(vec2(de[3], me[3])));
+    }
+}
+#endif
+
+// ===========================================================================
+// 2. Splash-rule F32 -> MatA_i8 quantizer with qsum (32 rows/WG)
+// ===========================================================================
+// Quantizes F32 X[M, K] per-32 along K directly into cooperative-matrix
+// MatA_i8 lane order interleaved as [M16, K32, 32] uvec4 (aq_a, 512 B/tile),
+// plus linear [M16, K32, 16] F32 scale (am_a, sx = amax/127) and qsum (qs_a)
+// buffers. NaN/Inf groups write qNaN scale/qsum; amax <= 2^-100 codes as
+// zeros with scale 0.0 (Splash `int8_activations.h` rules).
+// Buffers: 0 X (F32 [M, K]), 1 aq_a (U32x2), 2 am_a (F32), 3 qs_a (F32).
+// Params:  4 M, 5 K (multiple of 32).
+// Grid: (K / 32, ceil(M / 32), 1), threadgroup (128, 1, 1).
+#if defined(KERNEL_glm53_quant_f32_to_i8_g32_a_qs_m32)
+void main() {
+    const uint M = arg_u32_ro(4), K = arg_u32_ro(5);
+    const uint M16 = (M + 15u) >> 4u;
+    const uint sg = gl_SubgroupID;
+    const uint m_blk = gl_WorkGroupID.y * 2u + (sg >> 1u);
+    if (m_blk >= M16) return;
+
+    const uint g32 = gl_WorkGroupID.x;
+    const uint K32 = K >> 5u;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint quad_in_blk = ((sg & 1u) << 1u) | (lane >> 4u);
+    const uint row_in_quad = (lane >> 2u) & 3u;
+    const uint sub4 = lane & 3u;
+    const uint row_local = (quad_in_blk << 2u) | row_in_quad;
+    const uint m_row = m_blk * 16u + row_local;
+    const uint tile_idx = m_blk * K32 + g32;
+
+    vec4 vf0 = vec4(0.0), vf1 = vec4(0.0);
+    bool lane_fault = false;
+    if (m_row < M) {
+        const uint64_t row_ptr = arg(0) + 4u * (uint64_t(m_row) * uint64_t(K) + uint64_t(g32) * 32u);
+        const vec4 v0 = Rq4F32x4RO(row_ptr).v[sub4 * 2u];
+        const vec4 v1 = Rq4F32x4RO(row_ptr).v[sub4 * 2u + 1u];
+        lane_fault = i8a_f32x4_not_finite(v0) || i8a_f32x4_not_finite(v1);
+        vf0 = lane_fault ? vec4(0.0) : v0;
+        vf1 = lane_fault ? vec4(0.0) : v1;
+    }
+
+    const vec4 av = max(abs(vf0), abs(vf1));
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+
+    uint fbit = lane_fault ? 1u : 0u;
+    fbit |= subgroupShuffleXor(fbit, 1u);
+    fbit |= subgroupShuffleXor(fbit, 2u);
+    const bool fault = fbit != 0u;
+
+    float sx = 0.0;
+    float inv = 0.0;
+    i8a_block(amax, sx, inv);
+    const ivec4 q0 = i8a_code4(vf0, inv);
+    const ivec4 q1 = i8a_code4(vf1, inv);
+
+    int qsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+
+    if (sub4 == 0u) {
+        U32(arg(2)).v[tile_idx * 16u + row_local] =
+            fault ? I8A_QNAN_BITS : floatBitsToUint(sx);
+        U32(arg(3)).v[tile_idx * 16u + row_local] =
+            fault ? I8A_QNAN_BITS : floatBitsToUint(float(qsum));
+    }
+
+    // Split 8 contiguous K elements into even-k [0,2,4,6] and odd-k [1,3,5,7],
+    // then pair adjacent rows (2r, 2r+1) via one subgroupShuffleXor(4)
+    // (matching `eg2_quant_f32_to_i8_g32_a_m32` MatA lane order).
+    const uint even_w = pack32(i8vec4(q0.x, q0.z, q1.x, q1.z));
+    const uint odd_w  = pack32(i8vec4(q0.y, q0.w, q1.y, q1.w));
+    const bool odd_r = (row_in_quad & 1u) != 0u;
+    const uint recv = subgroupShuffleXor(odd_r ? even_w : odd_w, 4u);
+    const uint w_r0 = odd_r ? recv : even_w;
+    const uint w_r1 = odd_r ? odd_w : recv;
+
+    const uint lr = row_local & ~1u;
+    const uint kh = sub4 >> 1u;
+    const uint lane_out = ((lr & 8u) << 1u) | ((row_in_quad & 1u) << 3u) | (lr & 6u) | (sub4 & 1u);
+    U32x2(arg(1)).v[tile_idx * 64u + lane_out * 2u + kh] = uvec2(w_r0, w_r1);
+}
+#endif
+
+// ===========================================================================
+// 3. Repacked Q4_K Zero-SMEM Multi-Set (1..=4) INT8 F32 GEMM (64 N x 64 M)
+// ===========================================================================
+// Buffers: 0 aq_a, 1 am_a (sx), 2 qs_a, 3..6 W0..W3, 7..10 Y0..Y3.
+// Params:  11 K, 12 M, 13..16 N0..N3.
+#if defined(KERNEL_eg2_i8_q4_k_repacked_sets_m64n64)
+
+#define RQ4K_RESOLVE_SET4_ARG(base_arg, raw_wg, wg, set_idx, N) \
+    uint wg = (raw_wg);                                           \
+    uint set_idx = 0u;                                            \
+    uint N = arg_u32_ro(base_arg);                                \
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {                   \
+        const uint g = (N + 63u) >> 6u;                           \
+        if (set_idx == s && wg >= g) {                            \
+            wg -= g;                                              \
+            set_idx = s + 1u;                                     \
+            N = arg_u32_ro((base_arg) + 1u + s);                  \
+        }                                                         \
+    }
+
+void rq4k_store_f32_row4(uint64_t Y_addr, uint M, uint N,
+                         uint m_row, uint n_col, vec4 a) {
+    if (m_row >= M || n_col >= N) return;
+    const uint64_t at = uint64_t(m_row) * uint64_t(N) + uint64_t(n_col);
+    if (n_col + 3u < N && ((Y_addr + 4ul * at) & 3ul) == 0ul) {
+        F32x4(Y_addr + 4ul * at).v[0] = a;
+    } else {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (n_col + j < N) {
+                F32(Y_addr + 4ul * (at + uint64_t(j))).v[0] = a[j];
+            }
+        }
+    }
+}
+
+// One 32-bit word holds the lane's 8 MatB elements (K = lr, lr+1 x
+// N = lc..lc+3) as 4-bit nibbles, low nibble first.
+#define RQ4K_FILL_MATB(mb, w)                                                              \
+    {                                                                                      \
+        (mb)[0] = int8_t(bitfieldExtract(uint(w),  0, 4));                               \
+        (mb)[1] = int8_t(bitfieldExtract(uint(w),  4, 4));                               \
+        (mb)[2] = int8_t(bitfieldExtract(uint(w),  8, 4));                               \
+        (mb)[3] = int8_t(bitfieldExtract(uint(w), 12, 4));                               \
+        (mb)[4] = int8_t(bitfieldExtract(uint(w), 16, 4));                               \
+        (mb)[5] = int8_t(bitfieldExtract(uint(w), 20, 4));                               \
+        (mb)[6] = int8_t(bitfieldExtract(uint(w), 24, 4));                               \
+        (mb)[7] = int8_t(bitfieldExtract(uint(w), 28, 4));                               \
+    }
+
+#define RQ4K_MMA(ma0, ma1, mb0, mb1, sx, qs, dv, mv, acc0, acc1)                            \
+    {                                                                                       \
+        MatC_i32 ia = MatC_i32(0);                                                          \
+        ia = coopMatMulAdd((ma0), (mb0), ia);                                               \
+        ia = coopMatMulAdd((ma1), (mb1), ia);                                               \
+        (acc0) = fma(vec4((sx).x), (dv) * vec4(ia[0], ia[1], ia[2], ia[3]) - (mv) * (qs).x, (acc0)); \
+        (acc1) = fma(vec4((sx).y), (dv) * vec4(ia[4], ia[5], ia[6], ia[7]) - (mv) * (qs).y, (acc1)); \
+    }
+
+void main() {
+    const uint tile_x = gl_WorkGroupID.x;
+    const uint tile_y = gl_WorkGroupID.y;
+    RQ4K_RESOLVE_SET4_ARG(13u, tile_x, wg, set, N)
+    const uint K = arg_u32_ro(11), M = arg_u32_ro(12);
+    const uint sg = gl_SubgroupID;
+    const uint sg_m = sg >> 1u;
+    const uint sg_n = sg & 1u;
+    const uint m_wg = tile_y * 64u;
+    const uint mt_wg = tile_y * 4u;
+    const uint m0 = m_wg + sg_m * 32u;
+    const uint n0 = wg * 64u + sg_n * 32u;
+    if (m0 >= M || n0 >= N) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint lr2 = lr >> 1u;
+    const uint d_lane = lc >> 2u;
+
+    const uint K32 = K >> 5u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint N16 = (N + 15u) >> 4u;
+    const uint mt0 = min(mt_wg + sg_m * 2u,      M16 - 1u);
+    const uint mt1 = min(mt_wg + sg_m * 2u + 1u, M16 - 1u);
+    const uint nt0 = min(wg * 4u + sg_n * 2u,      N16 - 1u);
+    const uint nt1 = min(wg * 4u + sg_n * 2u + 1u, N16 - 1u);
+
+    RO_U32x4 aq_a = RO_U32x4(arg(0));
+    Rq4F32x2RO am_a = Rq4F32x2RO(arg(1));
+    Rq4F32x2RO qs_a = Rq4F32x2RO(arg(2));
+    const uint64_t W_base = arg(3u + set);
+    U32x2RO w2 = U32x2RO(W_base);
+
+    vec4 acc0[2][2];
+    vec4 acc1[2][2];
+    [[unroll]] for (uint r = 0u; r < 2u; r++) {
+        [[unroll]] for (uint c = 0u; c < 2u; c++) {
+            acc0[r][c] = vec4(0.0);
+            acc1[r][c] = vec4(0.0);
+        }
+    }
+
+    uint a0 = mt0 * K32 * 32u + lane;
+    uint a1 = mt1 * K32 * 32u + lane;
+    uint s0 = mt0 * K32 * 8u + lr2;
+    uint s1 = mt1 * K32 * 8u + lr2;
+    uint w0 = nt0 * K32 * 40u + lane;
+    uint w1 = nt1 * K32 * 40u + lane;
+    uint d0 = nt0 * K32 * 40u + 32u + d_lane * 2u;
+    uint d1 = nt1 * K32 * 40u + 32u + d_lane * 2u;
+
+    for (uint g32 = 0u; g32 < K32; ++g32) {
+        const uvec4 qa0 = aq_a.v[a0];
+        const vec2  sx0 = am_a.v[s0];
+        const vec2  qs0 = qs_a.v[s0];
+        const uvec4 qa1 = aq_a.v[a1];
+        const vec2  sx1 = am_a.v[s1];
+        const vec2  qs1 = qs_a.v[s1];
+        const uvec2 qw0 = w2.v[w0];
+        const uvec2 sc0 = w2.v[d0];
+        const uvec2 sc0b = w2.v[d0 + 1u];
+        const uvec2 qw1 = w2.v[w1];
+        const uvec2 sc1 = w2.v[d1];
+        const uvec2 sc1b = w2.v[d1 + 1u];
+
+        a0 += 32u; a1 += 32u; s0 += 8u; s1 += 8u;
+        w0 += 40u; w1 += 40u; d0 += 40u; d1 += 40u;
+
+        MatA_i8 ma00, ma01, ma10, ma11;
+        MAT_I8_OF_VEC2(ma00, qa0.xy)
+        MAT_I8_OF_VEC2(ma01, qa0.zw)
+        MAT_I8_OF_VEC2(ma10, qa1.xy)
+        MAT_I8_OF_VEC2(ma11, qa1.zw)
+
+        MatB_i8 mb00, mb01, mb10, mb11;
+        RQ4K_FILL_MATB(mb00, qw0.x)
+        RQ4K_FILL_MATB(mb01, qw0.y)
+        RQ4K_FILL_MATB(mb10, qw1.x)
+        RQ4K_FILL_MATB(mb11, qw1.y)
+
+        const vec4 dv0 = vec4(unpackHalf2x16(sc0.x).x, unpackHalf2x16(sc0.y).x,
+                              unpackHalf2x16(sc0b.x).x, unpackHalf2x16(sc0b.y).x);
+        const vec4 mv0 = vec4(unpackHalf2x16(sc0.x).y, unpackHalf2x16(sc0.y).y,
+                              unpackHalf2x16(sc0b.x).y, unpackHalf2x16(sc0b.y).y);
+        RQ4K_MMA(ma00, ma01, mb00, mb01, sx0, qs0, dv0, mv0, acc0[0][0], acc1[0][0])
+        RQ4K_MMA(ma10, ma11, mb00, mb01, sx1, qs1, dv0, mv0, acc0[1][0], acc1[1][0])
+
+        const vec4 dv1 = vec4(unpackHalf2x16(sc1.x).x, unpackHalf2x16(sc1.y).x,
+                              unpackHalf2x16(sc1b.x).x, unpackHalf2x16(sc1b.y).x);
+        const vec4 mv1 = vec4(unpackHalf2x16(sc1.x).y, unpackHalf2x16(sc1.y).y,
+                              unpackHalf2x16(sc1b.x).y, unpackHalf2x16(sc1b.y).y);
+        RQ4K_MMA(ma00, ma01, mb10, mb11, sx0, qs0, dv1, mv1, acc0[0][1], acc1[0][1])
+        RQ4K_MMA(ma10, ma11, mb10, mb11, sx1, qs1, dv1, mv1, acc0[1][1], acc1[1][1])
+    }
+
+    const uint64_t Y_addr = arg(7u + set);
+    [[unroll]] for (uint r = 0u; r < 2u; r++) {
+        const uint mr = m0 + 16u * r + lr;
+        [[unroll]] for (uint c = 0u; c < 2u; c++) {
+            const uint nc = n0 + 16u * c + lc;
+            rq4k_store_f32_row4(Y_addr, M, N, mr,      nc, acc0[r][c]);
+            rq4k_store_f32_row4(Y_addr, M, N, mr + 1u, nc, acc1[r][c]);
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// 4. M=1 pure-FP32 vectorized GEMV over repacked Q4_K (1..=4 sets)
+// ===========================================================================
+// Matches the `gemv_cmat_quant_group` ABI (Buffers 0 X, 1..4 W0..W3,
+// 5..8 Y0..Y3; Params 9 K, 10 M==1, 11 unused, 12..15 N0..N3, 16 x_stride
+// == K, 17 y_stride == 0). Streams 384-byte tiles with 8-byte nibble +
+// 16-byte scale loads, a subgroup xsum reduction for the min term, and
+// 3x butterfly reduction with 4-SG Split-K over 256 B shared memory.
+#if defined(KERNEL_glm53_gemv_q4_k_repacked_m1_sk4)
+
+shared vec4 rq4k_m1_red[4][4];
+
+vec4 rq4k_m1_nib4(uint w, uint byte_lo) {
+    // Nibbles for rows lc..lc+3 at one K value from bytes `byte_lo` and
+    // `byte_lo + 1` of a packed word (low nibble first).
+    const uint b0 = (w >> (byte_lo * 8u)) & 0xffu;
+    const uint b1 = (w >> ((byte_lo + 1u) * 8u)) & 0xffu;
+    return vec4(float(b0 & 15u), float(b0 >> 4u), float(b1 & 15u), float(b1 >> 4u));
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + 15u) >> 4u;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+
+    const uint sg = gl_SubgroupID;
+    const uint nt = wg;
+    const uint col0 = nt * 16u;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lane_row = (lane & 6u) | ((lane >> 1u) & 8u);
+    const uint lane_col = ((lane & 1u) << 2u) | (lane & 8u);
+    const uint d_lane = lane_col >> 2u;
+
+    vec4 acc = vec4(0.0);
+    if (col0 < N) {
+        const uint K = arg_u32(9);
+        const uint n_blocks = K >> 5u;
+        const uint64_t W_addr = arg(1u + set);
+        Rq4F32x2RO x2 = Rq4F32x2RO(arg(0));
+        U32x2RO w2 = U32x2RO(W_addr);
+
+        uint w_idx = nt * n_blocks * 40u + sg * 40u + lane;
+        uint d_idx = nt * n_blocks * 40u + sg * 40u + 32u + d_lane * 2u;
+        uint x_idx = sg * 16u + (lane_row >> 1u);
+
+        for (uint blk = sg; blk < n_blocks; blk += 4u) {
+            const uvec2 qw = w2.v[w_idx];
+            const uvec2 sc = w2.v[d_idx];
+            const uvec2 scb = w2.v[d_idx + 1u];
+            const vec2 x_lo = x2.v[x_idx];
+            const vec2 x_hi = x2.v[x_idx + 8u];
+            w_idx += 160u;
+            d_idx += 160u;
+            x_idx += 64u;
+
+            vec4 p = rq4k_m1_nib4(qw.x, 0u) * x_lo.x;
+            p = fma(rq4k_m1_nib4(qw.x, 2u), vec4(x_lo.y), p);
+            p = fma(rq4k_m1_nib4(qw.y, 0u), vec4(x_hi.x), p);
+            p = fma(rq4k_m1_nib4(qw.y, 2u), vec4(x_hi.y), p);
+
+            // Lane-local partial xsum: the butterfly reduction below sums
+            // it over the 8 lane_rows, so reducing it here would count the
+            // min term 8 times.
+            const float xsum = x_lo.x + x_lo.y + x_hi.x + x_hi.y;
+
+            const vec4 dv = vec4(unpackHalf2x16(sc.x).x, unpackHalf2x16(sc.y).x,
+                                 unpackHalf2x16(scb.x).x, unpackHalf2x16(scb.y).x);
+            const vec4 mv = vec4(unpackHalf2x16(sc.x).y, unpackHalf2x16(sc.y).y,
+                                 unpackHalf2x16(scb.x).y, unpackHalf2x16(scb.y).y);
+            acc = fma(dv, p, acc - mv * xsum);
+        }
+
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 16u);
+    }
+
+    if (lane_row == 0u) {
+        rq4k_m1_red[sg][d_lane] = acc;
+    }
+    barrier();
+    if (sg == 0u && col0 < N && lane < 4u) {
+        const vec4 sum = (rq4k_m1_red[0][lane] + rq4k_m1_red[1][lane])
+                       + (rq4k_m1_red[2][lane] + rq4k_m1_red[3][lane]);
+        const uint64_t Y_addr = arg(5u + set);
+        const uint col = col0 + lane * 4u;
+        if (col + 3u < N && (Y_addr & 15ul) == 0ul) {
+            F32x4(Y_addr).v[col >> 2u] = sum;
+        } else {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                if (col + j < N) {
+                    F32(Y_addr).v[col + j] = sum[j];
+                }
+            }
+        }
+    }
+}
+#endif
