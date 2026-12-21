@@ -1,7 +1,5 @@
-# erikwb owns and maintains this repo (Ryan, 2026-11-29); reviews route to him, not the
-# whole core team. Any one approval from a listed owner satisfies code-owner review
-# (https://github.com/aurora-silicon/agent-guidelines/blob/main/policy/access-tiers.md).
-* @erikwb
+# One approval from any owner listed on the last matching line satisfies code-owner review.
+* @aurora-silicon/lily @aurora-silicon/core
 
-# Workflows and repository configuration need an Owner's review.
-/.github/ @RyanTheTide @DjDeveloperr
+# Workflows, signing keys and release configuration (and this file) need Core or an Owner.
+/.github/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
