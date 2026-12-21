@@ -855,3 +855,103 @@ fn glimmer_resolves_qualified_atem_names_and_tool_recipient() {
     assert!(calls.is_empty());
     assert_eq!(body, block);
 }
+
+#[test]
+fn inkling2_json_tool_call_streams_as_tool_event() {
+    let tools = ToolSchema::from_request(&[
+        serde_json::json!({
+            "function": {
+                "name": "bash",
+                "parameters": {"properties": {"command": {"type": "string"}}}
+            }
+        }),
+        serde_json::json!({
+            "function": {
+                "name": "read",
+                "parameters": {"properties": {"path": {"type": "string"}}}
+            }
+        }),
+    ])
+    .unwrap();
+    let mk = |chunks: &'static [&'static str], thinking_open: bool| {
+        let config = ParserConfig {
+            thinking_open,
+            tools: Some(tools.clone()),
+            stop_strings: vec![],
+            raw: false,
+            tool_call_ends_thinking: false,
+        };
+        let mut p = OutputParser::new(detok(chunks), config)
+            .with_tool_grammar(ToolGrammar::Inkling2);
+        let ids: Vec<u32> = (0..chunks.len() as u32).collect();
+        text_of(&run(&mut p, &ids))
+    };
+
+    // Split opener inside tags, preceded by reasoning, followed by a second call.
+    const SPLIT_MULTI: &[&str] = &[
+        "<|message_model|><|content_thinking|>",
+        "Need network state.",
+        "<|end_message|>",
+        "<|message_model|>ba",
+        "sh<|content_invo",
+        "ke_tool_json|>",
+        r#"{"name":"bash","args":{"command":"ip -br link"}}"#,
+        "<|end_message|>",
+        "<|message_model|>read<|content_invoke_tool_json|>",
+        r#"{"name":"read","args":{"path":"/etc/resolv.conf"}}"#,
+        "<|end_message|>",
+    ];
+    let (r, c, calls) = mk(SPLIT_MULTI, true);
+    assert_eq!(r, "Need network state.");
+    assert!(c.is_empty(), "content={c:?}");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "bash");
+    assert_eq!(calls[0].arguments, r#"{"command":"ip -br link"}"#);
+    assert_eq!(calls[1].name, "read");
+    assert_eq!(calls[1].arguments, r#"{"path":"/etc/resolv.conf"}"#);
+
+    // Malformed JSON and recipient mismatch preserve the exact original opener.
+    const BAD_JSON: &[&str] = &[
+        "<|message_model|>bash<|content_invoke_tool_json|>",
+        r#"{"name":"bash","args":[1,2]}"#,
+        "<|end_message|>",
+    ];
+    let (_, c, calls) = mk(BAD_JSON, false);
+    assert!(calls.is_empty());
+    assert_eq!(
+        c,
+        concat!(
+            "<|message_model|>bash<|content_invoke_tool_json|>",
+            r#"{"name":"bash","args":[1,2]}"#,
+            "<|end_message|>"
+        )
+    );
+
+    const MISMATCH: &[&str] = &[
+        "<|message_model|>read<|content_invoke_tool_json|>",
+        r#"{"name":"bash","args":{"command":"id"}}"#,
+        "<|end_message|>",
+    ];
+    let (_, c, calls) = mk(MISMATCH, false);
+    assert!(calls.is_empty());
+    assert_eq!(
+        c,
+        concat!(
+            "<|message_model|>read<|content_invoke_tool_json|>",
+            r#"{"name":"bash","args":{"command":"id"}}"#,
+            "<|end_message|>"
+        )
+    );
+
+    // Unterminated JSON call preserves its exact opening tag verbatim.
+    const UNTERM: &[&str] = &[
+        "<|message_model|>bash<|content_invoke_tool_json|>",
+        r#"{"name":"bash","args":{"comm"#,
+    ];
+    let (_, c, calls) = mk(UNTERM, false);
+    assert!(calls.is_empty());
+    assert_eq!(
+        c,
+        r#"<|message_model|>bash<|content_invoke_tool_json|>{"name":"bash","args":{"comm"#
+    );
+}
