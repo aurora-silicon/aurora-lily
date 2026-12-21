@@ -674,6 +674,22 @@ impl ModelState for GraphModel {
 }
 
 impl MemoryPolicy for GraphModel {
+    fn expert_cache_stats(&self) -> Option<crate::experts::ExpertCacheStats> {
+        match &self.backend {
+            GraphBackend::Gemma4(exec) => exec.expert_cache_stats(),
+            GraphBackend::Inkling2(exec) => exec.expert_cache_stats(),
+            _ => None,
+        }
+    }
+
+    fn expert_cache_slots(&self) -> Option<usize> {
+        match &self.backend {
+            GraphBackend::Gemma4(exec) => exec.expert_cache_slots(),
+            GraphBackend::Inkling2(exec) => exec.expert_cache_slots(),
+            _ => None,
+        }
+    }
+
     fn prefill_chunk_tokens(&self) -> Option<usize> {
         Some(self.prefill_chunk)
     }
