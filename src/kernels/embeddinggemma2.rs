@@ -1827,9 +1827,16 @@ pub fn proj_sets_i8(
         return Ok(());
     }
 
-    // Fallback: group by uniform type if m <= gemv_max_rows(ty), else gemm_bx / gemm.
+    // Fallback: group by uniform type if m <= max_rows, else gemm_bx / gemm.
+    // Outside G13..G16, keep IQ4_XS on the 4-row GEMV / GEMM split so
+    // matrix-unit GPUs do not change routes without measurements.
+    let gemv_max = if w0.ty == GgmlType::Iq4Xs && !ctx.g16() {
+        glm53::GEMV_MAX_ROWS
+    } else {
+        glm53::gemv_max_rows(w0.ty)
+    };
     let gemv_takes = sets.iter().all(|(w, _)| gemv_takes_width(w.cols));
-    if m <= glm53::gemv_max_rows(w0.ty) && gemv_takes {
+    if m <= gemv_max && gemv_takes {
         let mut i = 0;
         while i < sets.len() {
             let ty = sets[i].0.ty;
@@ -1893,8 +1900,12 @@ pub fn needs_f32(w: &glm53::QWeight, m: usize, mu: bool) -> bool {
     {
         return false;
     }
-    (m <= glm53::gemv_max_rows(w.ty) && gemv_takes_width(w.cols))
-        || !glm53::gemm_bx_takes(w)
+    let gemv_max = if w.ty == GgmlType::Iq4Xs {
+        glm53::GEMV_MAX_ROWS
+    } else {
+        glm53::gemv_max_rows(w.ty)
+    };
+    (m <= gemv_max && gemv_takes_width(w.cols)) || !glm53::gemm_bx_takes(w)
 }
 
 /// Fused FFN `gelu_tanh(gate @ x) * (up @ x) -> out_bf16` (and optional `out_f32`).

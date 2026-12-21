@@ -35,7 +35,7 @@ pub const GEMV_MAX_ROWS: usize = 4;
 
 /// Rows a wide GEMV takes at once (single weight read for verify passes and
 /// draft blocks up to 8 rows: Q8_0, F16, BF16, F32, Q4_K, Q5_K, Q6_K, Q2_K,
-/// IQ2_XXS); other types take [`GEMV_MAX_ROWS`].
+/// IQ2_XXS, and IQ4_XS on G13..G16); other types take [`GEMV_MAX_ROWS`].
 pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 
 /// Rows a Linux matrix-unit wide-verify or cooperative-matrix GEMV takes in
@@ -275,8 +275,10 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
     Ok(NAMES[m - 1])
 }
 
-/// The GEMV kernel of a type and row count (`m` in 1..=gemv_max_rows(ty): the
-/// count is a compile-time constant of each kernel).
+/// The generic `glm53_gemv_*` kernel of a type and row count (`m` in
+/// `1..=generic_gemv_max_rows(ty)`: the count is a compile-time constant of
+/// each kernel). IQ4_XS takes `m = 5..=8` only through `g16_gemv_iq4_xs_m*`
+/// on G13..G16 and chunks to `<= 4` rows elsewhere.
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
     macro_rules! rows {
         ($t:literal) => {
@@ -343,7 +345,9 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
             GgmlType::Q6K => 6,
             GgmlType::Q2K => 7,
             GgmlType::Iq2Xxs => 8,
-            _ => unreachable!(),
+            // IQ4_XS takes eight rows only through `g16_gemv_iq4_xs_m*`;
+            // elsewhere `gemv_dispatch` chunks it to four rows.
+            _ => anyhow::bail!("no {m}-row glm53_gemv over {ty:?}"),
         };
         return Ok(WIDE[t][m - GEMV_MAX_ROWS - 1]);
     }
@@ -1032,6 +1036,12 @@ fn g16_gemv_name(
     if !ctx.g16() {
         return None;
     }
+    if ty == GgmlType::Iq4Xs {
+        return g16_gemv_iq4_xs(cols, m, max_rows, layout);
+    }
+    if m > GEMV_MAX_ROWS {
+        return g16_gemv_wide(ty, cols, m, max_rows, layout);
+    }
     let (names, rows_per_tg, threads_per_tg) = match ty {
         GgmlType::Q4K if cols.is_multiple_of(256) => (
             [
@@ -1093,6 +1103,107 @@ fn g16_gemv_name(
         && (x_group >= max_rows || x_group.is_multiple_of(4))
         && x_row_stride.is_multiple_of(4))
     .then(|| (names[m - 1], rows_per_tg, threads_per_tg))
+}
+
+/// The G13..G16 Q8_0 and Q6_K GEMVs of `m = 5..=8` rows (128 threads), with
+/// their rows a threadgroup: one weight read for a verify round, where two
+/// four-row calls read the weights twice. Each row sums as in the `m1..4`
+/// kernels. Q8_0 weights of 2048 rows or more take four rows a thread
+/// (`g16_gemv_q8_0_r4_m*`, 64 a threadgroup); narrower ones keep two
+/// (`g16_gemv_q8_0_m*`) so that enough threadgroups run.
+fn g16_gemv_wide(
+    ty: GgmlType,
+    cols: usize,
+    m: usize,
+    max_rows: usize,
+    layout: GemvLayout,
+) -> Option<(&'static str, usize, usize)> {
+    const Q8_0: [&str; 4] = [
+        "g16_gemv_q8_0_m5",
+        "g16_gemv_q8_0_m6",
+        "g16_gemv_q8_0_m7",
+        "g16_gemv_q8_0_m8",
+    ];
+    const Q8_0_R4: [&str; 4] = [
+        "g16_gemv_q8_0_r4_m5",
+        "g16_gemv_q8_0_r4_m6",
+        "g16_gemv_q8_0_r4_m7",
+        "g16_gemv_q8_0_r4_m8",
+    ];
+    const Q6_K: [&str; 4] = [
+        "g16_gemv_q6_k_m5",
+        "g16_gemv_q6_k_m6",
+        "g16_gemv_q6_k_m7",
+        "g16_gemv_q6_k_m8",
+    ];
+    let (names, rows_per_tg) = match ty {
+        GgmlType::Q8_0 if cols >= 1024 && cols.is_multiple_of(32) => {
+            if max_rows >= 2048 { (Q8_0_R4, 64) } else { (Q8_0, 32) }
+        }
+        GgmlType::Q6K if cols.is_multiple_of(256) => (Q6_K, 32),
+        _ => return None,
+    };
+    let GemvLayout { x_group, x_row_stride, .. } = layout;
+    // Activation rows step in vec4s; the last row's index must stay a
+    // signed 32-bit SPIR-V index.
+    let x_index_fits = GEMV_MAX_ROWS_WIDE
+        .checked_mul(x_row_stride / 4)
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| i32::try_from(v).ok())
+        .is_some();
+    ((GEMV_MAX_ROWS + 1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && (x_group >= max_rows || x_group.is_multiple_of(4))
+        && x_row_stride.is_multiple_of(4)
+        && x_index_fits)
+        .then(|| (names[m - GEMV_MAX_ROWS - 1], rows_per_tg, 128))
+}
+
+/// The G13..G16 IQ4_XS GEMV (`g16_gemv_iq4_xs_m1..8`, 128 threads) of `m`
+/// rows, with its rows a threadgroup: one weight read for every row count
+/// up to [`GEMV_MAX_ROWS_WIDE`] (an LM head read once a verify round). Rows
+/// a thread (16 times the rows a threadgroup) follow the kernel's
+/// `IQ4XS_R`; each row sums in one order at any of them.
+fn g16_gemv_iq4_xs(
+    cols: usize,
+    m: usize,
+    max_rows: usize,
+    layout: GemvLayout,
+) -> Option<(&'static str, usize, usize)> {
+    const IQ4_XS: [(&str, usize); GEMV_MAX_ROWS_WIDE] = [
+        ("g16_gemv_iq4_xs_m1", 64),
+        ("g16_gemv_iq4_xs_m2", 64),
+        ("g16_gemv_iq4_xs_m3", 32),
+        ("g16_gemv_iq4_xs_m4", 32),
+        ("g16_gemv_iq4_xs_m5", 32),
+        ("g16_gemv_iq4_xs_m6", 64),
+        ("g16_gemv_iq4_xs_m7", 64),
+        ("g16_gemv_iq4_xs_m8", 64),
+    ];
+    let GemvLayout { x_group, x_row_stride, .. } = layout;
+    // Activation rows step in vec4s; the last row's index must stay a
+    // signed 32-bit SPIR-V index.
+    let x_index_fits = GEMV_MAX_ROWS_WIDE
+        .checked_mul(x_row_stride / 4)
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| i32::try_from(v).ok())
+        .is_some();
+    ((1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && cols.is_multiple_of(256)
+        && (x_group >= max_rows || x_group.is_multiple_of(4))
+        && x_row_stride.is_multiple_of(4)
+        && x_index_fits)
+        .then(|| (IQ4_XS[m - 1].0, IQ4_XS[m - 1].1, 128))
+}
+
+/// Rows the generic `glm53_gemv_*` kernels of `ty` take at once. IQ4_XS
+/// takes eight rows only through `g16_gemv_iq4_xs_m*`; without it,
+/// `gemv_dispatch` runs four-row chunks, each row summed as at one row.
+fn generic_gemv_max_rows(ty: GgmlType) -> usize {
+    if gemv_name(ty, GEMV_MAX_ROWS_WIDE).is_ok() {
+        GEMV_MAX_ROWS_WIDE
+    } else {
+        GEMV_MAX_ROWS
+    }
 }
 
 /// Optional env override for Linux `glm53_moe_down_q2_k` rows per subgroup
@@ -1195,7 +1306,8 @@ pub struct GemvLayout {
     pub y_row_stride: usize,
 }
 
-/// `y[i][n] = w[n] . x[i]` for `i < m` (`m <= 4`), `x` rows of `w.cols`.
+/// `y[i][n] = w[n] . x[i]` for `i < m` (`m <= gemv_max_rows(w.ty)`), `x` rows
+/// of `w.cols`.
 pub fn gemv(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -3172,6 +3284,10 @@ fn gemv_dispatch(
         && (w0.ty != GgmlType::Q4K
             || sets.iter().all(|(w, _)| {
                 w.t.binding().1.is_multiple_of(4) && w.row_bytes == (w.cols / 256) * 144
+            }))
+        && (w0.ty != GgmlType::Iq4Xs
+            || sets.iter().all(|(w, _)| {
+                w.t.binding().1.is_multiple_of(4) && w.row_bytes == (w.cols / 256) * 136
             }));
     let g16_for = |rows: usize| {
         if g16_ok {
@@ -3180,9 +3296,9 @@ fn gemv_dispatch(
             None
         }
     };
-    // Wide G16 dispatches (m in 5..=8 for types with G16 m1..m4 kernels:
-    // Q4_K, Q5_K, Q6_K, Q8_0) chunk into <= 4 rows so they use the exact
-    // same G16 summation order as m=1.
+    // Wide G16 dispatches (m in 5..=8 where only the G16 m1..m4 kernels
+    // apply: Q4_K, Q5_K, Q4_0, and layouts g16_gemv_wide refuses) chunk into
+    // <= 4 rows so they use the exact same G16 summation order as m=1.
     if m > GEMV_MAX_ROWS && g16_for(m).is_none() && g16_for(1).is_some() {
         for (off, chunk) in row_chunks(m, GEMV_MAX_ROWS) {
             let x_groups = max_rows.div_ceil(l.x_group);
@@ -3198,10 +3314,11 @@ fn gemv_dispatch(
     }
     // Non-standard layouts (e.g. unaligned stride/binding) can pass
     // max_rows_for() = 16 yet miss both cmat_bf16 and g16_gemv_name; chunk
-    // them through the standard m <= gemv_max_rows(ty) path so they still
-    // run with the same reduction order as m = 1.
-    if m > gemv_max_rows(w0.ty) && g16_for(m).is_none() {
-        for (off, chunk) in row_chunks(m, gemv_max_rows(w0.ty)) {
+    // them through the generic glm53_gemv row limit so they still run with
+    // the same reduction order as m = 1 (IQ4_XS off G13..G16: four rows).
+    let generic_rows = generic_gemv_max_rows(w0.ty);
+    if m > generic_rows && g16_for(m).is_none() {
+        for (off, chunk) in row_chunks(m, generic_rows) {
             let x_groups = max_rows.div_ceil(l.x_group);
             let xv = x.view(
                 off * l.x_row_stride,

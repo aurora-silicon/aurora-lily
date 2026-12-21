@@ -150,8 +150,8 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   attention (decode/verify + DSpark), matrix-unit FlashAttention
   (`inkling2_attn_mu`, `AD=128`, `BQ=16`, `BK=128`) with implicit zero sink and
   fused sigmoid gate, subgroup top-8 sigmoid router with bias & `route_scale`,
-  SITU activation, constant-cache LUT NVFP4 & specialized `cnt=1..4` fused
-  decode/verify MoE kernels, and matrix-unit grouped MoE kernels
+  SITU activation, constant-cache LUT NVFP4 & specialized fused decode/verify
+  MoE kernels (1..8 token tiles for IQ/Q2_0 paths), and matrix-unit grouped MoE kernels
   (`inkling2_gemm_moe_gu_situ_*`, `inkling2_gemm_moe_down_*`) covering all 20
   GGML types (including `NVFP4`, `Q2_0`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ1_M`,
   `IQ4_XS`, `MXFP4`, `IQ4_NL`, `Q8_0`, `BF16`).

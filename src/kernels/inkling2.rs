@@ -5591,10 +5591,12 @@ pub fn moe_gate_up_situ_ex(
     linear_beta: f32,
 ) -> Result<()> {
     let p = ctx.pipeline(moe_gu_situ_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let (gx, tg) = if w.ty == GgmlType::Nvfp4 {
-        (ff.div_ceil(32), 64)
-    } else {
-        (ff.div_ceil(64), 256)
+    let (gx, tg) = match w.ty {
+        GgmlType::Nvfp4 => (ff.div_ceil(32), 64),
+        GgmlType::Iq2Xs | GgmlType::Iq2S => {
+            (ff.div_ceil(32 * GATE_UP_IQ2_CHANNELS), 256)
+        }
+        _ => (ff.div_ceil(64), 256),
     };
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
         (false, _) => 0,
@@ -5708,6 +5710,23 @@ pub fn moe_down_sum_sconv4_ex(
     )
 }
 
+/// Output rows a subgroup of `inkling2_moe_down_sum_q2_0` takes (its
+/// `DSQ2_R`): each activation load feeds both. More rows a subgroup cut
+/// activation reads but ran slower on the M4 (fewer subgroups in flight).
+const DOWN_Q2_0_ROWS: usize = 2;
+/// Subgroups a workgroup of `inkling2_moe_down_sum_q2_0` (its `DSQ2_SG`).
+const DOWN_Q2_0_SUBGROUPS: usize = 1;
+/// Gate/up channels a lane group of the IQ2_XS and IQ2_S decode gate/up
+/// kernels takes (their `GU_IQ2_CH`): each activation load feeds the gate and
+/// up rows of all of them. A workgroup covers `32 * GATE_UP_IQ2_CHANNELS`.
+const GATE_UP_IQ2_CHANNELS: usize = 1;
+/// Adjacent rows a row group of `inkling2_moe_down_m4_q2_0` takes (its
+/// `DM4Q2_RM`). Its workgroup keeps 64 rows, the count the router writes into
+/// the indirect dispatch, so it runs `8 / DOWN_M4_Q2_0_ROWS` subgroups. On
+/// the M4 one row took 405 us a four-token call and four rows spilled
+/// (659 us), where two took 276 us and the shared-table kernel 446 us.
+const DOWN_M4_Q2_0_ROWS: usize = 2;
+
 /// Interleave sessions over the same output channels for weight locality.
 /// Every row in the fused epilogue must advance a distinct history once.
 #[allow(clippy::too_many_arguments)]
@@ -5728,12 +5747,15 @@ pub(crate) fn moe_down_rows(
 ) -> Result<()> {
     let (name, gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
         ("inkling2_moe_down_sum8_nvfp4", h.div_ceil(8), 64)
+    } else if w.ty == GgmlType::Q2_0 {
+        (
+            "inkling2_moe_down_sum_q2_0",
+            h.div_ceil(DOWN_Q2_0_ROWS * DOWN_Q2_0_SUBGROUPS),
+            32 * DOWN_Q2_0_SUBGROUPS,
+        )
     } else {
-        let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
-            128
-        } else {
-            256
-        };
+        let tg =
+            if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4) { 128 } else { 256 };
         (moe_down_sum_name(w.ty)?, h.div_ceil(8), tg)
     };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
@@ -6561,6 +6583,7 @@ pub fn moe_down_m4_ex(
     let tg = match w.ty {
         GgmlType::Nvfp4 => 64,
         GgmlType::Q8_0 => 128,
+        GgmlType::Q2_0 => 32 * (8 / DOWN_M4_Q2_0_ROWS),
         _ => 256,
     };
     if let Some(off) = indirect_off {

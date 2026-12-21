@@ -9130,3 +9130,452 @@ fn gemv_glimmer_q8_repacked_ab() {
         );
     }
 }
+
+/// An Inkling 2 Mini sized IQ4_XS LM head (`2304 x 201088`, 246 MB) at
+/// `m = 1..=8` rows: ms a call, effective GB/s over one weight read, and the
+/// kernel the dispatch picks (`LILY_IQ4XS_ROWS` overrides the row list).
+#[test]
+#[ignore = "timing only"]
+fn gemv_iq4_xs_lm_head_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x1a4_0005);
+    let (k, n) = (2304usize, 201_088usize);
+    let ty = GgmlType::Iq4Xs;
+    // Random rows tiled across the head: bandwidth does not depend on values.
+    let tile_rows = 1024usize;
+    let tile = random_blocks(&mut rng, ty, tile_rows * k);
+    let mut raw = Vec::with_capacity(n * ty.row_bytes(k).unwrap());
+    while raw.len() < n * ty.row_bytes(k).unwrap() {
+        let left = n * ty.row_bytes(k).unwrap() - raw.len();
+        raw.extend_from_slice(&tile[..left.min(tile.len())]);
+    }
+    let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+    let bytes = w.t.byte_len() as f64;
+    let rows_list: Vec<usize> = std::env::var("LILY_IQ4XS_ROWS")
+        .unwrap_or_else(|_| "1,2,3,4,5,6,7,8".into())
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let x = tensor(&ctx, &f32s(&mut rng, 8 * k, -1.0, 1.0));
+    let y = zeros(&ctx, 8 * n);
+    for &m in &rows_list {
+        let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
+        let kernel = g16_gemv_name(&ctx, ty, k, m, n, layout, GemvMode::Standard)
+            .map_or("glm53_gemv (generic)", |(name, _, _)| name);
+        // Warm passes first: the GPU clock ramps up over the first few.
+        let mut best = f64::MAX;
+        for rep in 0..30 {
+            let pass = ctx.begin().unwrap();
+            for _ in 0..8 {
+                gemv(&ctx, &pass, &w, &x, &y, m).unwrap();
+            }
+            let t = std::time::Instant::now();
+            pass.commit_wait().unwrap();
+            if rep >= 3 {
+                best = best.min(t.elapsed().as_secs_f64() / 8.0);
+            }
+        }
+        eprintln!(
+            "iq4_xs lm_head m={m}: {:6.3} ms {:6.1} GB/s ({kernel})",
+            best * 1e3,
+            bytes / best / 1e9
+        );
+    }
+}
+
+/// The CPU `f32` dot (dequantized weights, `f64` sums) of `w` rows against
+/// `m` activation rows of `stride` values apart, row-major `[m, n]`.
+fn dense_cpu(
+    wf: &[f32],
+    k: usize,
+    n: usize,
+    x: &[f32],
+    m: usize,
+    stride: usize,
+) -> Vec<f32> {
+    let mut y = Vec::with_capacity(m * n);
+    for i in 0..m {
+        let xr = &x[i * stride..i * stride + k];
+        for row in 0..n {
+            let dot: f64 = wf[row * k..(row + 1) * k]
+                .iter()
+                .zip(xr)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            y.push(dot as f32);
+        }
+    }
+    y
+}
+
+/// IQ4_XS takes eight rows in one weight read (`g16_gemv_iq4_xs_m1..8` on
+/// G13..G16): every row count matches the CPU `f32` reference at LM-head
+/// widths (2304, 2048) and small ones, and each row of `m = 2..=8` (a
+/// speculative verify round) has the same bits as `m = 1` (plain decode) on
+/// the same activations, so drafts are accepted exactly where decode agrees.
+#[test]
+fn g16_iq4_xs_gemv_matches_cpu_and_one_row_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x1a4_0008);
+    let ty = GgmlType::Iq4Xs;
+    assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS_WIDE);
+    // The generic kernels stop at four rows: m = 5 is an error, not a panic.
+    assert!(gemv_name(ty, GEMV_MAX_ROWS).is_ok());
+    assert!(gemv_name(ty, GEMV_MAX_ROWS + 1).is_err());
+    for (k, n) in [(2304usize, 133usize), (2048, 70), (256, 37)] {
+        let raw = random_blocks(&mut rng, ty, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let mut wf = vec![0.0f32; n * k];
+        dequantize(ty, &raw, &mut wf).unwrap();
+        let x = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * k, -1.0, 1.0);
+        let tx = tensor(&ctx, &x);
+        let want = dense_cpu(&wf, k, n, &x, GEMV_MAX_ROWS_WIDE, k);
+        let tol = 2e-6 * (k as f32) * 8.0;
+        let mut one_row = Vec::with_capacity(GEMV_MAX_ROWS_WIDE * n);
+        for i in 0..GEMV_MAX_ROWS_WIDE {
+            let xi = tx.view(i * k, &[k]).unwrap();
+            let yi = zeros(&ctx, n);
+            run(&ctx, |p| gemv(&ctx, p, &w, &xi, &yi, 1).unwrap());
+            one_row.extend(yi.to_f32().unwrap());
+        }
+        assert_close(&one_row, &want, tol, 1e-4);
+        for m in 1..=GEMV_MAX_ROWS_WIDE {
+            let y = zeros(&ctx, m * n);
+            run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, m).unwrap());
+            let got = y.to_f32().unwrap();
+            assert_close(&got, &want[..m * n], tol, 1e-4);
+            for (e, (a, b)) in got.iter().zip(&one_row).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "IQ4_XS k={k} n={n} m={m} row {} out {}: {a} != one-row {b}",
+                    e / n,
+                    e % n
+                );
+            }
+            let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
+            let g16 = g16_gemv_name(&ctx, ty, k, m, n, layout, GemvMode::Standard);
+            assert_eq!(
+                g16.map(|(name, _, threads)| (name.to_string(), threads)),
+                ctx.g16().then(|| (format!("g16_gemv_iq4_xs_m{m}"), 128)),
+                "IQ4_XS routing at m={m}"
+            );
+        }
+    }
+}
+
+/// IQ4_XS GEMVs off the G16 kernel's layout (activation rows `k + 1` apart)
+/// run in four-row generic chunks inside one call at `m = 5..=8`; three sets
+/// of unequal heights and per-head activation groups take the G16 kernel.
+#[test]
+fn iq4_xs_gemv_sets_groups_and_chunked_fallback_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x1a4_0009);
+    let (ty, k) = (GgmlType::Iq4Xs, 512usize);
+    let mut weight = |rows: usize| {
+        let raw = random_blocks(&mut rng, ty, rows * k);
+        let mut wf = vec![0.0f32; rows * k];
+        dequantize(ty, &raw, &mut wf).unwrap();
+        (QWeight::from_bytes(&ctx, &raw, ty, k, rows).unwrap(), wf)
+    };
+    let sets = [weight(37), weight(70), weight(44)];
+    let (head, head_f) = weight(40);
+    let tol = 2e-6 * (k as f32) * 8.0;
+    for m in 1..=GEMV_MAX_ROWS_WIDE {
+        // Three sets over one activation row a token.
+        let x = f32s(&mut rng, m * k, -1.0, 1.0);
+        let tx = tensor(&ctx, &x);
+        let ys: Vec<Tensor> =
+            sets.iter().map(|(w, _)| zeros(&ctx, m * w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> =
+            sets.iter().map(|(w, _)| w).zip(&ys).collect();
+        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, m).unwrap());
+        for ((w, wf), y) in sets.iter().zip(&ys) {
+            let want = dense_cpu(wf, k, w.rows, &x, m, k);
+            assert_close(&y.to_f32().unwrap(), &want, tol, 1e-4);
+        }
+
+        // Per-head inputs: rows 4 j .. 4 j + 4 read input vector j.
+        let l = GemvLayout { x_group: 4, x_row_stride: 10 * k, y_row_stride: 40 };
+        assert_eq!(
+            g16_gemv_name(&ctx, ty, k, m, head.rows, l, GemvMode::Standard).is_some(),
+            ctx.g16(),
+            "IQ4_XS x_group=4 routing at m={m}"
+        );
+        let l_bad_group =
+            GemvLayout { x_group: 2, x_row_stride: 20 * k, y_row_stride: 40 };
+        assert!(
+            g16_gemv_name(&ctx, ty, k, m, head.rows, l_bad_group, GemvMode::Standard)
+                .is_none(),
+            "IQ4_XS x_group=2 must stay off G16"
+        );
+        let x = f32s(&mut rng, m * 10 * k, -1.0, 1.0);
+        let tx = tensor(&ctx, &x);
+        let y = zeros(&ctx, m * 40);
+        run(&ctx, |p| gemv_with(&ctx, p, &head, &tx, &y, m, l).unwrap());
+        let got = y.to_f32().unwrap();
+        for i in 0..m {
+            for row in 0..head.rows {
+                let xr = &x[i * 10 * k + (row / 4) * k..][..k];
+                let want: f64 = head_f[row * k..(row + 1) * k]
+                    .iter()
+                    .zip(xr)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                assert_close(&[got[i * 40 + row]], &[want as f32], tol, 1e-4);
+            }
+        }
+
+        // Activation rows k + 1 apart: not the G16 kernel's layout.
+        let stride = k + 1;
+        let l =
+            GemvLayout { x_group: head.rows, x_row_stride: stride, y_row_stride: 0 };
+        assert!(
+            g16_gemv_name(&ctx, ty, k, m, head.rows, l, GemvMode::Standard).is_none()
+        );
+        let x = f32s(&mut rng, (m - 1) * stride + k, -1.0, 1.0);
+        let tx = tensor(&ctx, &x);
+        let y = zeros(&ctx, m * head.rows);
+        run(&ctx, |p| gemv_with(&ctx, p, &head, &tx, &y, m, l).unwrap());
+        let want = dense_cpu(&head_f, k, head.rows, &x, m, stride);
+        assert_close(&y.to_f32().unwrap(), &want, tol, 1e-4);
+    }
+}
+
+/// Q8_0 and Q6_K take eight rows in one weight read on G13..G16
+/// (`g16_gemv_q8_0_m1..8`, `g16_gemv_q6_k_m1..8`): at Inkling 2 attention
+/// shapes (`K = 2304`, `N = 2048 / 2304 / 1024`), at the `r4` threshold
+/// (`2047` vs `2048`), and with a non-multiple-of-64 `r4` tail (`2051`),
+/// every row count matches the CPU `f32` reference, and each row of `m = 2..=8`
+/// (a speculative verify round) has the same bits as `m = 1` (plain decode).
+#[test]
+fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x0816_0008);
+    for (ty, tag) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q6K, "q6_k")] {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS_WIDE, "{ty:?}");
+        for (k, n) in [
+            (2304usize, 2047usize),
+            (2304, 2048),
+            (2304, 2051),
+            (2304, 2304),
+            (2304, 1024),
+            (2304, 133),
+        ] {
+            let raw = random_blocks(&mut rng, ty, n * k);
+            let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+            let mut wf = vec![0.0f32; n * k];
+            dequantize(ty, &raw, &mut wf).unwrap();
+            let x = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * k, -1.0, 1.0);
+            let tx = tensor(&ctx, &x);
+            let want = dense_cpu(&wf, k, n, &x, GEMV_MAX_ROWS_WIDE, k);
+            let tol = 2e-6 * (k as f32) * 8.0;
+            let mut one_row = Vec::with_capacity(GEMV_MAX_ROWS_WIDE * n);
+            for i in 0..GEMV_MAX_ROWS_WIDE {
+                let xi = tx.view(i * k, &[k]).unwrap();
+                let yi = zeros(&ctx, n);
+                run(&ctx, |p| gemv(&ctx, p, &w, &xi, &yi, 1).unwrap());
+                one_row.extend(yi.to_f32().unwrap());
+            }
+            assert_close(&one_row, &want, tol, 1e-4);
+            for m in [1usize, 4, 5, 6, 7, 8] {
+                let y = zeros(&ctx, m * n);
+                run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, m).unwrap());
+                let got = y.to_f32().unwrap();
+                assert_close(&got, &want[..m * n], tol, 1e-4);
+                // Matrix-unit GPUs take wide Q8_0 rows through `cmat`.
+                if ctx.matrix_units() {
+                    continue;
+                }
+                for (e, (a, b)) in got.iter().zip(&one_row).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{ty:?} k={k} n={n} m={m} row {} out {}: {a} != one-row {b}",
+                        e / n,
+                        e % n
+                    );
+                }
+                let layout =
+                    GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
+                let g16 = g16_gemv_name(&ctx, ty, k, m, n, layout, GemvMode::Standard);
+                if ctx.g16() {
+                    // Q8_0 weights of 2048 rows take four rows a thread at m = 5..8.
+                    let (r4, rows_per_tg) =
+                        if ty == GgmlType::Q8_0 && m > 4 && n >= 2048 {
+                            ("r4_", 64)
+                        } else {
+                            ("", 32)
+                        };
+                    assert_eq!(
+                        g16.map(|(name, rows, threads)| (
+                            name.to_string(),
+                            rows,
+                            threads
+                        )),
+                        Some((format!("g16_gemv_{tag}_{r4}m{m}"), rows_per_tg, 128)),
+                        "{ty:?} routing at n={n} m={m}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Q8_0 and Q6_K at `m = 5..=8` off the G16 kernel's layout (activation rows
+/// `k + 4` and `k + 1` apart, output rows padded), across three sets of
+/// unequal heights: each runs in one call and matches the CPU.
+#[test]
+fn g16_q8_0_q6_k_gemv_eight_rows_strided_sets_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x0816_0009);
+    for ty in [GgmlType::Q8_0, GgmlType::Q6K] {
+        let k = 1024usize;
+        let mut weight = |rows: usize| {
+            let raw = random_blocks(&mut rng, ty, rows * k);
+            let mut wf = vec![0.0f32; rows * k];
+            dequantize(ty, &raw, &mut wf).unwrap();
+            (QWeight::from_bytes(&ctx, &raw, ty, k, rows).unwrap(), wf)
+        };
+        let sets = [weight(37), weight(70), weight(44)];
+        let tol = 2e-6 * (k as f32) * 8.0;
+        for m in 5..=GEMV_MAX_ROWS_WIDE {
+            let x = f32s(&mut rng, m * k, -1.0, 1.0);
+            let tx = tensor(&ctx, &x);
+            let ys: Vec<Tensor> =
+                sets.iter().map(|(w, _)| zeros(&ctx, m * w.rows)).collect();
+            let pairs: Vec<(&QWeight, &Tensor)> =
+                sets.iter().map(|(w, _)| w).zip(&ys).collect();
+            run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, m).unwrap());
+            for ((w, wf), y) in sets.iter().zip(&ys) {
+                let want = dense_cpu(wf, k, w.rows, &x, m, k);
+                assert_close(&y.to_f32().unwrap(), &want, tol, 1e-4);
+            }
+            for stride in [k + 4, k + 1] {
+                let (w, wf) = &sets[0];
+                let y_stride = w.rows + 3;
+                let l = GemvLayout {
+                    x_group: w.rows,
+                    x_row_stride: stride,
+                    y_row_stride: y_stride,
+                };
+                assert_eq!(
+                    g16_gemv_name(&ctx, ty, k, m, w.rows, l, GemvMode::Standard)
+                        .is_some(),
+                    ctx.g16() && stride.is_multiple_of(4),
+                    "{ty:?} stride={stride} m={m}"
+                );
+                let x = f32s(&mut rng, (m - 1) * stride + k, -1.0, 1.0);
+                let tx = tensor(&ctx, &x);
+                let y = zeros(&ctx, (m - 1) * y_stride + w.rows);
+                run(&ctx, |p| gemv_with(&ctx, p, w, &tx, &y, m, l).unwrap());
+                let got = y.to_f32().unwrap();
+                let want = dense_cpu(wf, k, w.rows, &x, m, stride);
+                for i in 0..m {
+                    assert_close(
+                        &got[i * y_stride..i * y_stride + w.rows],
+                        &want[i * w.rows..(i + 1) * w.rows],
+                        tol,
+                        1e-4,
+                    );
+                }
+            }
+        }
+    }
+    // Pure predicate edges: Q8_0 minimum width (1024), per-head x_group % 4,
+    // and signed i32 vec4 stride overflow (`x_index_fits`).
+    let l_ok = GemvLayout { x_group: 4, x_row_stride: 1024, y_row_stride: 64 };
+    let l_bad_group = GemvLayout { x_group: 2, x_row_stride: 1024, y_row_stride: 64 };
+    let l_overflow = GemvLayout {
+        x_group: 64,
+        x_row_stride: (i32::MAX as usize / 2) & !3,
+        y_row_stride: 64,
+    };
+    assert!(
+        g16_gemv_name(&ctx, GgmlType::Q8_0, 512, 5, 64, l_ok, GemvMode::Standard)
+            .is_none(),
+        "Q8_0 wide G16 requires cols >= 1024"
+    );
+    for (ty, k, m) in [
+        (GgmlType::Q8_0, 1024usize, 5usize),
+        (GgmlType::Q6K, 1024, 5),
+        (GgmlType::Iq4Xs, 1024, 5),
+    ] {
+        assert_eq!(
+            g16_gemv_name(&ctx, ty, k, m, 64, l_ok, GemvMode::Standard).is_some(),
+            ctx.g16(),
+            "{ty:?} x_group=4 must match ctx.g16()"
+        );
+        assert!(
+            g16_gemv_name(&ctx, ty, k, m, 64, l_bad_group, GemvMode::Standard)
+                .is_none(),
+            "{ty:?} x_group=2 must stay off G16"
+        );
+        assert!(
+            g16_gemv_name(&ctx, ty, k, m, 64, l_overflow, GemvMode::Standard).is_none(),
+            "{ty:?} overflowing x_row_stride must stay off G16"
+        );
+    }
+}
+
+/// Q8_0 and Q6_K GEMVs at Inkling 2 attention shapes (`K = 2304`) for
+/// `m = 1..=8` (`LILY_GLM53_ROWS` overrides): us a call over four weight
+/// copies (so the cache does not hold them), best of `LILY_GLM53_REPEAT`
+/// (default 16) calls a pass over 30 passes, and the kernel picked.
+#[test]
+#[ignore = "timing only"]
+fn g16_q8_0_q6_k_rows_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x0816_0010);
+    let repeat: usize = std::env::var("LILY_GLM53_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let rows_list: Vec<usize> = std::env::var("LILY_GLM53_ROWS")
+        .unwrap_or_else(|_| "1,2,3,4,5,6,7,8".into())
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let shapes = [
+        ("Q8_0 2304x2048", GgmlType::Q8_0, 2304usize, 2048usize),
+        ("Q8_0 2304x2304", GgmlType::Q8_0, 2304, 2304),
+        ("Q8_0 2304x1024", GgmlType::Q8_0, 2304, 1024),
+        ("Q6_K 2304x2048", GgmlType::Q6K, 2304, 2048),
+        ("Q6_K 2304x1024", GgmlType::Q6K, 2304, 1024),
+    ];
+    for (label, ty, cols, rows) in shapes {
+        let ws: Vec<QWeight> = (0..4)
+            .map(|_| {
+                let raw = random_blocks(&mut rng, ty, rows * cols);
+                QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+            })
+            .collect();
+        for &m in &rows_list {
+            let x = tensor(&ctx, &f32s(&mut rng, m * cols, -1.0, 1.0));
+            let y = zeros(&ctx, m * rows);
+            let layout =
+                GemvLayout { x_group: rows, x_row_stride: cols, y_row_stride: rows };
+            let kernel =
+                g16_gemv_name(&ctx, ty, cols, m, rows, layout, GemvMode::Standard)
+                    .map_or("glm53_gemv or 4-row chunks", |(name, _, _)| name);
+            let mut best = f64::MAX;
+            for rep in 0..30 {
+                let pass = ctx.begin().unwrap();
+                for r in 0..repeat {
+                    gemv(&ctx, &pass, &ws[r % 4], &x, &y, m).unwrap();
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                if rep >= 3 {
+                    best = best.min(t.elapsed().as_secs_f64() / repeat as f64);
+                }
+            }
+            let bytes = (ws[0].row_bytes * rows) as f64;
+            eprintln!(
+                "{label:16} m={m}: {:7.1} us {:6.1} GB/s ({kernel})",
+                best * 1e6,
+                bytes / best / 1e9
+            );
+        }
+    }
+}
