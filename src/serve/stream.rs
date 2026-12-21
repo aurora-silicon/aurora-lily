@@ -505,9 +505,9 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         Ok(calls)
                             if self.glimmer_tool.as_ref().is_none_or(|to| {
                                 glimmer_recipient_matches(to, &calls, tools)
-                            }) && expected_recipient.as_deref().is_none_or(|r| {
-                                calls.iter().all(|c| c.name == r)
-                            }) =>
+                            }) && expected_recipient
+                                .as_deref()
+                                .is_none_or(|r| calls.iter().all(|c| c.name == r)) =>
                         {
                             for call in calls {
                                 self.tool_calls_emitted += 1;

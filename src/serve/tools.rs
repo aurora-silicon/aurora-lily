@@ -193,9 +193,8 @@ pub fn parse_inkling2_tool_call(
     if trimmed.starts_with('{') {
         let value: Value =
             serde_json::from_str(trimmed).context("invalid Inkling 2 tool JSON")?;
-        let obj = value
-            .as_object()
-            .context("Inkling 2 tool call must be a JSON object")?;
+        let obj =
+            value.as_object().context("Inkling 2 tool call must be a JSON object")?;
         let name = obj
             .get("name")
             .and_then(Value::as_str)
@@ -213,10 +212,7 @@ pub fn parse_inkling2_tool_call(
                 .context("Inkling 2 tool arguments string is not valid JSON")?,
             other => other,
         };
-        ensure!(
-            args_val.is_object(),
-            "Inkling 2 tool arguments must be a JSON object"
-        );
+        ensure!(args_val.is_object(), "Inkling 2 tool arguments must be a JSON object");
         return Ok(ParsedToolCall {
             name: name.to_string(),
             arguments: serde_json::to_string(&args_val)?,
