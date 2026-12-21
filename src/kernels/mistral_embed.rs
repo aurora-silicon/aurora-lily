@@ -874,7 +874,7 @@ pub fn linear_q8(
             },
         )
     } else if ctx.matrix_units() {
-        return linear_q8_r32c(ctx, pass, a, q, s, bias, c, m, n, k);
+        linear_q8_r32c(ctx, pass, a, q, s, bias, c, m, n, k)
     } else if m <= 32 {
         let pipeline =
             ctx.pipeline("mistral_embed_sgemm_q8_small", SOURCE, MslVersion::V3_1)?;
@@ -986,8 +986,9 @@ pub fn linear_q8_r32c(
 /// subgroup, 106:146 Borealis spills. Production dispatch uses
 /// [`linear_q8_r32c`]; this helper exists only so the `#[ignore]` ABBA bench
 /// can A/B against the shipped kernel. Matrix-units only; `m > 8`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn linear_q8_baseline(
+pub(crate) fn linear_q8_baseline(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     a: &Tensor,

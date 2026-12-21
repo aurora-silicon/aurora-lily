@@ -621,6 +621,52 @@ mod gpu_tests {
         );
     }
 
+    #[test]
+    fn linear_q8_r32c_matches_baseline_bitwise() {
+        let Some(ctx) = try_ctx() else { return };
+        if !ctx.matrix_units() {
+            return;
+        }
+        // Aligned and ragged M/N/K, including N < 32, K = 32 (tail-only),
+        // and K % 64 == 32 tails (96, 160).
+        for (m, n_dim, k_dim) in [
+            (9usize, 31usize, 32usize),
+            (17, 65, 96),
+            (33, 127, 160),
+            (64, 64, 64),
+            (65, 128, 192),
+            (127, 192, 256),
+        ] {
+            let b_f = det_vec(n_dim * k_dim, 0.5, 1500 + m as u64);
+            let bias_f = det_vec(n_dim, 0.25, 1600 + m as u64);
+            let bias_t = to_bf16_tensor(&ctx, &bias_f, &[n_dim]);
+            let (q_t, s_t, _) = q8_tensors(&ctx, &b_f, n_dim, k_dim);
+            let a_f = det_vec(m * k_dim, 0.5, 1700 + m as u64);
+            let a = to_bf16_tensor(&ctx, &a_f, &[m, k_dim]);
+            for with_bias in [false, true] {
+                let c_r32c = Tensor::zeros(&ctx, &[m, n_dim], DType::BF16).unwrap();
+                let c_base = Tensor::zeros(&ctx, &[m, n_dim], DType::BF16).unwrap();
+                let bias_opt = with_bias.then_some(&bias_t);
+                let pass = ctx.begin().unwrap();
+                k::linear_q8(
+                    &ctx, &pass, &a, &q_t, &s_t, bias_opt, &c_r32c, m, n_dim, k_dim,
+                )
+                .unwrap();
+                k::linear_q8_baseline(
+                    &ctx, &pass, &a, &q_t, &s_t, bias_opt, &c_base, m, n_dim, k_dim,
+                )
+                .unwrap();
+                pass.commit_wait().unwrap();
+                let r32c_bits: &[u16] = bytemuck::cast_slice(c_r32c.contents());
+                let base_bits: &[u16] = bytemuck::cast_slice(c_base.contents());
+                assert_eq!(
+                    r32c_bits, base_bits,
+                    "linear_q8 (r32c) must match linear_q8_baseline bit-for-bit (m={m} n={n_dim} k={k_dim} bias={with_bias})"
+                );
+            }
+        }
+    }
+
     /// Single-process interleaved ABBA microbenchmark of the 32-row Q8 GEMM
     /// baseline (`linear_q8_baseline`: 64x64 tile, 106:146 Borealis spills)
     /// vs the shipped 64x32-tile spill-free variant (`linear_q8_r32c`).
@@ -629,7 +675,7 @@ mod gpu_tests {
     /// limit). Reports min and median per variant over 24 rounds in
     /// alternating order.
     #[test]
-    #[ignore]
+    #[ignore = "timing only"]
     fn gpu_linear_q8_abba_bench() {
         let Some(ctx) = try_ctx() else { return };
         if !ctx.matrix_units() {
