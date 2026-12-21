@@ -808,6 +808,7 @@ pub fn ane_unpack_qkv_rope(
 /// Dispatches:
 /// - `M <= 8`: Split Q8_32 GEMV (`mistral_embed_gemv_q8_m1..m8`, ~1.8-1.9x faster on M5/M4/M1)
 /// - `M > 8 && matrix_units`: M5 NAX cooperative-matrix Q8_32 GEMM
+///   (64x32-tile `r32c` form: spill-free on Borealis)
 /// - `M <= 32 && !matrix_units`: `mistral_embed_sgemm_q8_small` (32x64 tile)
 /// - `M > 32 && !matrix_units`: `mistral_embed_sgemm_q8` (64x128 tile)
 #[allow(clippy::too_many_arguments)]
@@ -873,34 +874,7 @@ pub fn linear_q8(
             },
         )
     } else if ctx.matrix_units() {
-        if let Some(bi) = bias {
-            let pipeline = ctx.pipeline(
-                "mistral_embed_gemm_q8_nt_bias_nax",
-                SOURCE,
-                MslVersion::V4_0,
-            )?;
-            pass.dispatch_with(
-                &pipeline,
-                &[a.binding(), q.binding(), s.binding(), c.binding(), bi.binding()],
-                &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
-                Grid::Threadgroups {
-                    groups: (n.div_ceil(64), m.div_ceil(64), 1),
-                    threadgroup: (64, 1, 1),
-                },
-            )
-        } else {
-            let pipeline =
-                ctx.pipeline("mistral_embed_gemm_q8_nt_nax", SOURCE, MslVersion::V4_0)?;
-            pass.dispatch_with(
-                &pipeline,
-                &[a.binding(), q.binding(), s.binding(), c.binding()],
-                &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
-                Grid::Threadgroups {
-                    groups: (n.div_ceil(64), m.div_ceil(64), 1),
-                    threadgroup: (64, 1, 1),
-                },
-            )
-        }
+        return linear_q8_r32c(ctx, pass, a, q, s, bias, c, m, n, k);
     } else if m <= 32 {
         let pipeline =
             ctx.pipeline("mistral_embed_sgemm_q8_small", SOURCE, MslVersion::V3_1)?;
@@ -933,6 +907,129 @@ pub fn linear_q8(
             Grid::Threadgroups {
                 groups: (n.div_ceil(128), m.div_ceil(64), 1),
                 threadgroup: (256, 1, 1),
+            },
+        )
+    }
+}
+
+/// 64x32-tile (64-thread) Q8_32 NAX GEMM variant
+/// (`mistral_embed_gemm_q8_nt[_bias]_nax_r32c`): each subgroup owns a 32x32
+/// tile (4 accumulators) instead of a 32x64 tile, keeping the B-decode
+/// efficiency of the 64-wide tile while removing its Borealis spills.
+/// Matrix-units only; `m > 8`.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q8_r32c(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    q: &Tensor,
+    s: &Tensor,
+    bias: Option<&Tensor>,
+    c: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(
+        m > GEMV_MAX_M && n > 0 && k > 0 && k.is_multiple_of(32),
+        "linear_q8_r32c requires m > {GEMV_MAX_M}, n > 0, K a multiple of 32 (m={m}, n={n}, k={k})"
+    );
+    ensure!(ctx.matrix_units(), "linear_q8_r32c requires matrix units");
+    ensure!(
+        a.dtype() == DType::BF16
+            && q.dtype() == DType::I8
+            && s.dtype() == DType::F16
+            && c.dtype() == DType::BF16
+    );
+    ensure!(
+        a.numel() >= m * k
+            && q.numel() >= n * k
+            && s.numel() >= n * (k / 32)
+            && c.numel() >= m * n
+    );
+    if let Some(bi) = bias {
+        ensure!(bi.dtype() == DType::BF16 && bi.numel() >= n);
+        let pipeline = ctx.pipeline(
+            "mistral_embed_gemm_q8_nt_bias_nax_r32c",
+            SOURCE,
+            MslVersion::V4_0,
+        )?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding(), bi.binding()],
+            &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(32), m.div_ceil(64), 1),
+                threadgroup: (64, 1, 1),
+            },
+        )
+    } else {
+        let pipeline = ctx.pipeline(
+            "mistral_embed_gemm_q8_nt_nax_r32c",
+            SOURCE,
+            MslVersion::V4_0,
+        )?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding()],
+            &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(32), m.div_ceil(64), 1),
+                threadgroup: (64, 1, 1),
+            },
+        )
+    }
+}
+
+/// Benchmark-only baseline for the 32-row Q8_32 NAX GEMM
+/// (`mistral_embed_gemm_q8_nt[_bias]_nax`): 64x64 tile, 8 accumulators per
+/// subgroup, 106:146 Borealis spills. Production dispatch uses
+/// [`linear_q8_r32c`]; this helper exists only so the `#[ignore]` ABBA bench
+/// can A/B against the shipped kernel. Matrix-units only; `m > 8`.
+#[allow(clippy::too_many_arguments)]
+pub fn linear_q8_baseline(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    q: &Tensor,
+    s: &Tensor,
+    bias: Option<&Tensor>,
+    c: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(
+        m > GEMV_MAX_M && n > 0 && k > 0 && k.is_multiple_of(32),
+        "linear_q8_baseline requires m > {GEMV_MAX_M}, n > 0, K a multiple of 32 (m={m}, n={n}, k={k})"
+    );
+    ensure!(ctx.matrix_units(), "linear_q8_baseline requires matrix units");
+    if let Some(bi) = bias {
+        ensure!(bi.dtype() == DType::BF16 && bi.numel() >= n);
+        let pipeline = ctx.pipeline(
+            "mistral_embed_gemm_q8_nt_bias_nax",
+            SOURCE,
+            MslVersion::V4_0,
+        )?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding(), bi.binding()],
+            &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(64), m.div_ceil(64), 1),
+                threadgroup: (64, 1, 1),
+            },
+        )
+    } else {
+        let pipeline =
+            ctx.pipeline("mistral_embed_gemm_q8_nt_nax", SOURCE, MslVersion::V4_0)?;
+        pass.dispatch_with(
+            &pipeline,
+            &[a.binding(), q.binding(), s.binding(), c.binding()],
+            &[Param::U32(k as u32), Param::U32(n as u32), Param::U32(m as u32)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(64), m.div_ceil(64), 1),
+                threadgroup: (64, 1, 1),
             },
         )
     }
