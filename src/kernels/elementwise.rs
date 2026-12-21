@@ -122,6 +122,31 @@ pub fn silu_mul_bf16(
     up: &Tensor,
     out: &Tensor,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let n = gate.numel();
+        if n > 0
+            && up.numel() == n
+            && out.numel() == n
+            && gate.dtype() == DType::BF16
+            && up.dtype() == DType::BF16
+            && out.dtype() == DType::BF16
+            && n.is_multiple_of(4)
+            && gate.binding().1.is_multiple_of(8)
+            && up.binding().1.is_multiple_of(8)
+            && out.binding().1.is_multiple_of(8)
+        {
+            let n4 = n / 4;
+            let pipeline =
+                ctx.pipeline("silu_mul_bf16_vec4", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[gate.binding(), up.binding(), out.binding()],
+                &[],
+                Grid::Threads { grid: (n4, 1, 1), threadgroup: (256.min(n4), 1, 1) },
+            );
+        }
+    }
     binary_op(ctx, pass, "silu_mul_bf16", DType::BF16, gate, up, out)
 }
 

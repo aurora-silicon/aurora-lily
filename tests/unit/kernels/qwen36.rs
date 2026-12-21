@@ -2304,3 +2304,183 @@ fn bench_gdn_replay_batched() {
         );
     }
 }
+
+#[test]
+fn gdn_step_and_out_bf16_match_f32() {
+    use half::bf16;
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x36_BF_16);
+    let (hk, h, eps) = (2, 4, 1e-6f32);
+    let ch = (2 * hk + h) * GDN_DIM;
+    let inner = h * GDN_DIM;
+    let t = |v: &[f32]| tensor(&ctx, v);
+    let w = t(&f32s(&mut rng, 4 * ch, -0.5, 0.5));
+    let ssm_a = t(&f32s(&mut rng, h, -2.0, -0.1));
+    let dt = t(&f32s(&mut rng, h, -1.0, 1.0));
+    let norm = t(&f32s(&mut rng, GDN_DIM, 0.5, 1.5));
+    let p = GdnParams { conv_w: &w, ssm_a: &ssm_a, dt_bias: &dt, norm: &norm };
+    let conv0 = f32s(&mut rng, 3 * ch, -1.0, 1.0);
+    let s0 = f32s(&mut rng, h * GDN_DIM * GDN_DIM, -0.1, 0.1);
+    let assert_bf16_eq_f32 = |y_bf16: &Tensor, y_f32: &Tensor, what: &str| {
+        let got: &[u16] = bytemuck::cast_slice(y_bf16.contents());
+        let want: Vec<u16> = y_f32
+            .to_f32()
+            .unwrap()
+            .into_iter()
+            .map(|v| bf16::from_f32(v).to_bits())
+            .collect();
+        assert_eq!(got.len(), want.len(), "{what}: len mismatch");
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "{what} at {i}: got 0x{g:04x}, want 0x{w:04x}");
+        }
+    };
+    let assert_f32_bits_eq = |a: &Tensor, b: &Tensor, what: &str| {
+        let (a, b) = (a.to_f32().unwrap(), b.to_f32().unwrap());
+        assert_eq!(a.len(), b.len(), "{what}: len mismatch");
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what} at {i}: {x} vs {y}");
+        }
+    };
+
+    for m in [1usize, 4, 8] {
+        let qkv = t(&f32s(&mut rng, m * ch, -1.0, 1.0));
+        let a = t(&f32s(&mut rng, m * h, -2.0, 2.0));
+        let b = t(&f32s(&mut rng, m * h, -2.0, 2.0));
+        let z = t(&f32s(&mut rng, m * inner, -2.0, 2.0));
+        let (cf, sf, cb, sb) = (t(&conv0), t(&s0), t(&conv0), t(&s0));
+        let yf = zeros(&ctx, m * inner, DType::F32);
+        let yb = zeros(&ctx, m * inner, DType::BF16);
+        let c_tmp = zeros(&ctx, m * ch, DType::F32);
+        let o_tmp = zeros(&ctx, m * inner, DType::F32);
+        run(&ctx, |pass| {
+            let st_f = GdnState { conv: &cf, s: &sf };
+            let st_b = GdnState { conv: &cb, s: &sb };
+            if m <= 4 {
+                gdn_step(
+                    &ctx, pass, &p, &st_f, None, &qkv, &a, &b, &z, &yf, m, hk, eps,
+                )
+                .unwrap();
+                pass.memory_barrier().unwrap();
+                gdn_conv_window(&ctx, pass, &p, &st_f, None, &qkv, m).unwrap();
+                pass.memory_barrier().unwrap();
+                gdn_step(
+                    &ctx, pass, &p, &st_b, None, &qkv, &a, &b, &z, &yb, m, hk, eps,
+                )
+                .unwrap();
+                pass.memory_barrier().unwrap();
+                gdn_conv_window(&ctx, pass, &p, &st_b, None, &qkv, m).unwrap();
+            } else {
+                gdn(
+                    &ctx, pass, &p, &st_f, None, None, &qkv, &a, &b, &z, &c_tmp,
+                    &o_tmp, &yf, m, hk, eps,
+                )
+                .unwrap();
+                pass.memory_barrier().unwrap();
+                gdn(
+                    &ctx, pass, &p, &st_b, None, None, &qkv, &a, &b, &z, &c_tmp,
+                    &o_tmp, &yb, m, hk, eps,
+                )
+                .unwrap();
+            }
+        });
+        assert_bf16_eq_f32(&yb, &yf, &format!("m={m} y"));
+        assert_f32_bits_eq(&cb, &cf, &format!("m={m} conv"));
+        assert_f32_bits_eq(&sb, &sf, &format!("m={m} state"));
+    }
+}
+
+#[test]
+fn attn_prep_bf16_matches_unfused() {
+    use crate::kernels::Rope;
+    use crate::kernels::attention::{rope_neox, split_q_gate};
+    use crate::kernels::norm::rmsnorm_bf16;
+    use half::bf16;
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x36_AE_16);
+    let (nq, nkv, d, base, eps, pos0) = (16, 4, HEAD_DIM, 1e6f32, 1e-6f32, 7);
+    let bf_tensor = |v: &[f32], shape: &[usize]| -> Tensor {
+        let bits: Vec<bf16> = v.iter().map(|&x| bf16::from_f32(x)).collect();
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&bits), shape, DType::BF16)
+            .expect("bf16 tensor")
+    };
+    let qn = bf_tensor(&f32s(&mut rng, d, 0.5, 1.5), &[d]);
+    let kn = bf_tensor(&f32s(&mut rng, d, 0.5, 1.5), &[d]);
+
+    for rot in [64usize, 128, 256] {
+        for m in [1usize, 5] {
+            let qg_v = f32s(&mut rng, m * nq * 2 * d, -2.0, 2.0);
+            let k_v = f32s(&mut rng, m * nkv * d, -2.0, 2.0);
+            let qg = bf_tensor(&qg_v, &[m * nq, 2 * d]);
+            let k_in = bf_tensor(&k_v, &[m * nkv, d]);
+
+            for w_bias in [0.0f32, 1.0f32] {
+                let q_ref = Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                let q_tmp = Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                let g_ref = Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                let k_ref = Tensor::zeros(&ctx, &[m * nkv, d], DType::BF16).unwrap();
+
+                let q_fused = Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                let k_fused = Tensor::zeros(&ctx, &[m * nkv, d], DType::BF16).unwrap();
+                let g_fused = Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                let k_inplace = bf_tensor(&k_v, &[m * nkv, d]);
+
+                run(&ctx, |pass| {
+                    // Unfused chain: split_q_gate -> rmsnorm_bf16 -> rope_neox.
+                    split_q_gate(&ctx, pass, &qg, &q_tmp, &g_ref).unwrap();
+                    pass.memory_barrier().unwrap();
+                    rmsnorm_bf16(&ctx, pass, &q_tmp, &qn, &q_ref, eps, w_bias).unwrap();
+                    rmsnorm_bf16(&ctx, pass, &k_in, &kn, &k_ref, eps, w_bias).unwrap();
+                    pass.memory_barrier().unwrap();
+                    rope_neox(&ctx, pass, &q_ref, nq, rot, pos0, base, Rope::Delta(0))
+                        .unwrap();
+                    rope_neox(&ctx, pass, &k_ref, nkv, rot, pos0, base, Rope::Delta(0))
+                        .unwrap();
+                    pass.memory_barrier().unwrap();
+
+                    // Fused zero-barrier kernel.
+                    attn_prep_bf16(
+                        &ctx, pass, &qg, &k_in, &qn, &kn, &q_fused, &k_fused, &g_fused,
+                        m, nq, nkv, pos0, rot, base, eps, w_bias,
+                    )
+                    .unwrap();
+
+                    // In-place k_in == k_out path.
+                    let q_dummy =
+                        Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                    let g_dummy =
+                        Tensor::zeros(&ctx, &[m * nq, d], DType::BF16).unwrap();
+                    attn_prep_bf16(
+                        &ctx, pass, &qg, &k_inplace, &qn, &kn, &q_dummy, &k_inplace,
+                        &g_dummy, m, nq, nkv, pos0, rot, base, eps, w_bias,
+                    )
+                    .unwrap();
+                });
+
+                // Gate is copied verbatim as raw uint16_t.
+                assert_eq!(
+                    g_fused.contents(),
+                    g_ref.contents(),
+                    "rot={rot} m={m} w_bias={w_bias}: gate_out must match bit-for-bit"
+                );
+                // Fused kernel skips intermediate BF16 rounding between norm and RoPE.
+                assert_close(
+                    &q_fused.to_f32().unwrap(),
+                    &q_ref.to_f32().unwrap(),
+                    2e-2,
+                    2e-2,
+                );
+                assert_close(
+                    &k_fused.to_f32().unwrap(),
+                    &k_ref.to_f32().unwrap(),
+                    2e-2,
+                    2e-2,
+                );
+                assert_eq!(
+                    k_inplace.contents(),
+                    k_fused.contents(),
+                    "rot={rot} m={m} w_bias={w_bias}: in-place k must match bit-for-bit"
+                );
+            }
+        }
+    }
+}

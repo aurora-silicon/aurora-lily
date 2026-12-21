@@ -705,7 +705,6 @@ struct GdnTiledScratch {
     beta_f32: Tensor,
     c_f32: Tensor,
     o_f32: Tensor,
-    y_f32: Tensor,
     y_bf16: Tensor,
     /// Optional staging for `qwen36::gdn` chunked WY matrix-unit prefill.
     gchunk: Option<[Tensor; 5]>,
@@ -772,11 +771,6 @@ impl GdnScratch {
                     DType::F32,
                 )?,
                 o_f32: Tensor::zeros(
-                    ctx,
-                    &[PREFILL_CHUNK * cfg.max_v_dim],
-                    DType::F32,
-                )?,
-                y_f32: Tensor::zeros(
                     ctx,
                     &[PREFILL_CHUNK * cfg.max_v_dim],
                     DType::F32,
@@ -937,6 +931,7 @@ pub(crate) struct LoadedGraph {
     pub(crate) gdn_shapes: Vec<(usize, usize, usize, usize)>,
     pub(crate) max_nq: usize,
     pub(crate) max_hd: usize,
+    pub(crate) max_decode_splits: usize,
     pub(crate) max_dequant_elems: usize,
     pub(crate) max_linear_k: usize,
     pub(crate) max_fused_out: usize,
@@ -954,8 +949,12 @@ pub(crate) struct LoadedGraph {
 /// [`LoadedGraph::forward_layout_pass`]).
 pub(crate) struct ExecScratch {
     splits: usize,
+    split_partials_per_slot: usize,
+    split_stats_per_slot: usize,
     split_partials: Tensor,
     split_stats: Tensor,
+    attn_gated_scratch_per_slot: usize,
+    attn_gated_scratch: Tensor,
     dequant_scratch: Tensor,
     f32_gemm_scratch: Tensor,
     fused_scratch: Tensor,
@@ -975,7 +974,15 @@ impl ExecScratch {
     ) -> Result<Self> {
         let max_seq = max_seq.max(1);
         let max_m = max_seq.clamp(1, PREFILL_CHUNK);
-        let splits = attention::sdpa_split_scratch_splits(max_seq).max(1);
+        let splits = graph
+            .max_decode_splits
+            .min(max_seq.div_ceil(attention::SDPA_SPLIT64))
+            .max(attention::sdpa_split_scratch_splits(max_seq))
+            .max(1);
+        let split_partials_per_slot = graph.max_nq * splits * graph.max_hd;
+        let split_stats_per_slot = graph.max_nq * splits * 2;
+        let attn_gated_scratch_per_slot =
+            (graph.max_nq * graph.max_hd).max(2).next_multiple_of(2);
         let h = graph.spec.dims.hidden_size;
         let gdn = match &graph.gdn_scratch_cfg {
             Some(cfg) => Some(GdnScratch::new(ctx, cfg, max_m)?),
@@ -992,12 +999,24 @@ impl ExecScratch {
         let final_norm_out = final_norm_out_batch.view(0, &[1, h])?;
         Ok(Self {
             splits,
+            split_partials_per_slot,
+            split_stats_per_slot,
             split_partials: Tensor::zeros(
                 ctx,
-                &[graph.max_nq * splits * graph.max_hd],
+                &[MAX_BATCH_ROWS * split_partials_per_slot],
                 DType::F32,
             )?,
-            split_stats: Tensor::zeros(ctx, &[graph.max_nq * splits * 2], DType::F32)?,
+            split_stats: Tensor::zeros(
+                ctx,
+                &[MAX_BATCH_ROWS * split_stats_per_slot],
+                DType::F32,
+            )?,
+            attn_gated_scratch_per_slot,
+            attn_gated_scratch: Tensor::zeros(
+                ctx,
+                &[MAX_BATCH_ROWS * attn_gated_scratch_per_slot],
+                DType::BF16,
+            )?,
             dequant_scratch: Tensor::zeros(ctx, &[dequant_elems], DType::BF16)?,
             f32_gemm_scratch: Tensor::zeros(ctx, &[f32_gemm_elems], DType::F32)?,
             fused_scratch: Tensor::zeros(
@@ -1020,14 +1039,26 @@ impl ExecScratch {
         graph: &LoadedGraph,
         max_seq: usize,
     ) -> Result<()> {
-        let needed = attention::sdpa_split_scratch_splits(max_seq.max(1)).max(1);
+        let max_seq = max_seq.max(1);
+        let needed = graph
+            .max_decode_splits
+            .min(max_seq.div_ceil(attention::SDPA_SPLIT64))
+            .max(attention::sdpa_split_scratch_splits(max_seq))
+            .max(1);
         if needed <= self.splits {
             return Ok(());
         }
-        self.split_partials =
-            Tensor::zeros(ctx, &[graph.max_nq * needed * graph.max_hd], DType::F32)?;
+        let split_partials_per_slot = graph.max_nq * needed * graph.max_hd;
+        let split_stats_per_slot = graph.max_nq * needed * 2;
+        self.split_partials = Tensor::zeros(
+            ctx,
+            &[MAX_BATCH_ROWS * split_partials_per_slot],
+            DType::F32,
+        )?;
         self.split_stats =
-            Tensor::zeros(ctx, &[graph.max_nq * needed * 2], DType::F32)?;
+            Tensor::zeros(ctx, &[MAX_BATCH_ROWS * split_stats_per_slot], DType::F32)?;
+        self.split_partials_per_slot = split_partials_per_slot;
+        self.split_stats_per_slot = split_stats_per_slot;
         self.splits = needed;
         Ok(())
     }
@@ -1126,6 +1157,12 @@ impl LoadedGraph {
         let mut max_out_features = 0usize;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
+        let mut max_decode_splits = attention::sdpa_decode_scratch_splits(
+            ctx,
+            max_nq.max(1),
+            spec.dims.num_key_value_heads.max(1),
+            max_hd.max(1),
+        );
         let mut gdn_scratch_cfg = GdnScratchCfg::default();
         let mut moe_scratch_cfg = MoeScratchCfg::default();
         let mut has_gdn = false;
@@ -1310,6 +1347,14 @@ impl LoadedGraph {
                         };
                         max_nq = max_nq.max(*num_q_heads);
                         max_hd = max_hd.max(*head_dim);
+                        max_decode_splits = max_decode_splits.max(
+                            attention::sdpa_decode_scratch_splits(
+                                ctx,
+                                *num_q_heads,
+                                *num_kv_heads,
+                                *head_dim,
+                            ),
+                        );
                         LoadedOp::GqaAttention {
                             kv_index,
                             shared_kv,
@@ -1673,6 +1718,7 @@ impl LoadedGraph {
             gdn_shapes,
             max_nq,
             max_hd,
+            max_decode_splits,
             max_dequant_elems,
             max_linear_k,
             max_fused_out,
@@ -1683,22 +1729,26 @@ impl LoadedGraph {
         })
     }
 
-    /// Loads all weights described by `spec` directly from a GGUF file onto `ctx`.
+    /// Loads all weights described by `spec` directly from a GGUF file onto `ctx`,
+    /// zero-copy mapping quantized weight tensors via [`gguf::Mapped`].
     pub(crate) fn load_gguf(
         ctx: &MetalContext,
         gguf: &Gguf,
         spec: &ModelGraphSpec,
     ) -> Result<Self> {
+        let draft_prefix = format!("blk.{}.", spec.dims.num_layers);
+        let mapped =
+            gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?;
         let h = spec.dims.hidden_size;
         let vocab = spec.dims.vocab_size;
 
         let embed_q =
-            load_gguf_qweight(ctx, gguf, &spec.embeddings.embed_tokens, vocab, h)?;
+            load_gguf_qweight(gguf, &mapped, &spec.embeddings.embed_tokens, vocab, h)?;
         let embed = EmbedTable::Gguf(embed_q);
         let final_norm = load_gguf_norm_bf16(ctx, gguf, &spec.embeddings.final_norm)?;
         let lm_head = match &spec.embeddings.lm_head {
             Some(name) => Some(LinearWeights::Gguf(GgufLinear {
-                parts: vec![load_gguf_qweight(ctx, gguf, name, vocab, h)?],
+                parts: vec![load_gguf_qweight(gguf, &mapped, name, vocab, h)?],
             })),
             None => None,
         };
@@ -1713,6 +1763,12 @@ impl LoadedGraph {
         let mut max_out_features = 0usize;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
+        let mut max_decode_splits = attention::sdpa_decode_scratch_splits(
+            ctx,
+            max_nq.max(1),
+            spec.dims.num_key_value_heads.max(1),
+            max_hd.max(1),
+        );
         let mut gdn_scratch_cfg = GdnScratchCfg::default();
         let mut moe_scratch_cfg = MoeScratchCfg::default();
         let mut has_gdn = false;
@@ -1748,8 +1804,8 @@ impl LoadedGraph {
                         in_features,
                     } => {
                         let q = load_gguf_qweight(
-                            ctx,
                             gguf,
+                            &mapped,
                             &expand_layer_template(weight, layer_idx),
                             *out_features,
                             *in_features,
@@ -1788,8 +1844,8 @@ impl LoadedGraph {
                             max_dequant_elems =
                                 max_dequant_elems.max(out_f * in_features);
                             parts.push(load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(w, layer_idx),
                                 *out_f,
                                 *in_features,
@@ -1899,6 +1955,14 @@ impl LoadedGraph {
                         };
                         max_nq = max_nq.max(*num_q_heads);
                         max_hd = max_hd.max(*head_dim);
+                        max_decode_splits = max_decode_splits.max(
+                            attention::sdpa_decode_scratch_splits(
+                                ctx,
+                                *num_q_heads,
+                                *num_kv_heads,
+                                *head_dim,
+                            ),
+                        );
                         LoadedOp::GqaAttention {
                             kv_index,
                             shared_kv,
@@ -1986,8 +2050,8 @@ impl LoadedGraph {
                         );
                         let qkv = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(qkv_weight, layer_idx),
                                 qkv_dim,
                                 h,
@@ -1995,8 +2059,8 @@ impl LoadedGraph {
                         });
                         let gate = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(gate_weight, layer_idx),
                                 v_dim,
                                 h,
@@ -2004,8 +2068,8 @@ impl LoadedGraph {
                         });
                         let alpha = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(alpha_weight, layer_idx),
                                 *v_heads,
                                 h,
@@ -2013,8 +2077,8 @@ impl LoadedGraph {
                         });
                         let beta = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(beta_weight, layer_idx),
                                 *v_heads,
                                 h,
@@ -2022,8 +2086,8 @@ impl LoadedGraph {
                         });
                         let out = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(out_weight, layer_idx),
                                 h,
                                 v_dim,
@@ -2108,8 +2172,8 @@ impl LoadedGraph {
                     } => {
                         let router = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(router_weight, layer_idx),
                                 *num_experts,
                                 h,
@@ -2118,8 +2182,8 @@ impl LoadedGraph {
                         max_out_features = max_out_features.max(*num_experts);
                         let expert_gate = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(gate_weight, layer_idx),
                                 num_experts * intermediate_size,
                                 h,
@@ -2127,8 +2191,8 @@ impl LoadedGraph {
                         });
                         let expert_up = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(up_weight, layer_idx),
                                 num_experts * intermediate_size,
                                 h,
@@ -2136,8 +2200,8 @@ impl LoadedGraph {
                         });
                         let expert_down = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
-                                ctx,
                                 gguf,
+                                &mapped,
                                 &expand_layer_template(down_weight, layer_idx),
                                 num_experts * h,
                                 *intermediate_size,
@@ -2163,13 +2227,13 @@ impl LoadedGraph {
                                 (
                                     Some(LinearWeights::Gguf(GgufLinear {
                                         parts: vec![load_gguf_qweight(
-                                            ctx, gguf, &sg_f, s_inter, h,
+                                            gguf, &mapped, &sg_f, s_inter, h,
                                         )?],
                                     })),
                                     Some(LinearWeights::Gguf(GgufLinear {
                                         parts: vec![load_gguf_qweight(
-                                            ctx,
                                             gguf,
+                                            &mapped,
                                             &expand_layer_template(su, layer_idx),
                                             s_inter,
                                             h,
@@ -2177,8 +2241,8 @@ impl LoadedGraph {
                                     })),
                                     Some(LinearWeights::Gguf(GgufLinear {
                                         parts: vec![load_gguf_qweight(
-                                            ctx,
                                             gguf,
+                                            &mapped,
                                             &expand_layer_template(sd, layer_idx),
                                             h,
                                             s_inter,
@@ -2193,8 +2257,8 @@ impl LoadedGraph {
                                 max_out_features = max_out_features.max(1);
                                 Some(LinearWeights::Gguf(GgufLinear {
                                     parts: vec![load_gguf_qweight(
-                                        ctx,
                                         gguf,
+                                        &mapped,
                                         &expand_layer_template(seg, layer_idx),
                                         1,
                                         h,
@@ -2246,6 +2310,7 @@ impl LoadedGraph {
             gdn_shapes,
             max_nq,
             max_hd,
+            max_decode_splits,
             max_dequant_elems,
             max_linear_k,
             max_fused_out,
@@ -2795,6 +2860,113 @@ impl LoadedGraph {
                     op_idx += 1;
                     continue;
                 }
+                if op_idx + 2 < layer.ops.len()
+                    && let (
+                        LoadedOp::SplitQGate {
+                            input: qg_name,
+                            q: sq_q,
+                            gate: sq_gate,
+                            num_q_heads: sq_nq,
+                            head_dim: sq_hd,
+                        },
+                        LoadedOp::QkNorm {
+                            q: qn_q,
+                            k: qn_k,
+                            q_weight,
+                            k_weight,
+                            head_dim: qn_hd,
+                            num_q_heads: qn_nq,
+                            num_kv_heads: qn_nkv,
+                            eps,
+                            w_bias,
+                        },
+                        LoadedOp::Rope {
+                            q: rp_q,
+                            k: rp_k,
+                            head_dim: rp_hd,
+                            num_q_heads: rp_nq,
+                            num_kv_heads: rp_nkv,
+                            rot,
+                        },
+                    ) = (
+                        &layer.ops[op_idx],
+                        &layer.ops[op_idx + 1],
+                        &layer.ops[op_idx + 2],
+                    )
+                    && sq_q == qn_q
+                    && qn_q == rp_q
+                    && qn_k == rp_k
+                    && sq_q != qn_k
+                    && sq_gate != qn_k
+                    && sq_q != sq_gate
+                    && qg_name != qn_k
+                    && qg_name != sq_q
+                    && qg_name != sq_gate
+                    && sq_nq == qn_nq
+                    && qn_nq == rp_nq
+                    && qn_nkv == rp_nkv
+                    && *sq_hd == qwen36::HEAD_DIM
+                    && *qn_hd == qwen36::HEAD_DIM
+                    && *rp_hd == qwen36::HEAD_DIM
+                    && !self.spec.rope.traditional
+                    && *rot > 0
+                    && *rot <= qwen36::HEAD_DIM
+                    && rot.is_multiple_of(64)
+                    && q_weight.dtype() == DType::BF16
+                    && k_weight.dtype() == DType::BF16
+                {
+                    let q_stride = sq_nq * sq_hd;
+                    let kv_stride = qn_nkv * qn_hd;
+                    let qg_t = pool.get(qg_name, m)?;
+                    let k_in_t = pool.get(qn_k, m)?;
+                    let q_out_t =
+                        pool.alloc_out(sq_q, q_stride, m, &[qg_name, qn_k])?;
+                    let gate_out_t =
+                        pool.alloc_out(sq_gate, q_stride, m, &[qg_name, qn_k, sq_q])?;
+                    let k_out_t = pool.alloc_out(
+                        qn_k,
+                        kv_stride,
+                        m,
+                        &[qg_name, qn_k, sq_q, sq_gate],
+                    )?;
+                    let p = open_pass(ctx, pass)?;
+                    let mut off = 0usize;
+                    for run in runs {
+                        let qg_r = qg_t
+                            .view(off * 2 * q_stride, &[run.len, *sq_nq, 2 * *sq_hd])?;
+                        let k_in_r = k_in_t
+                            .view(off * kv_stride, &[run.len, *qn_nkv, *qn_hd])?;
+                        let q_out_r =
+                            q_out_t.view(off * q_stride, &[run.len, *sq_nq, *sq_hd])?;
+                        let k_out_r = k_out_t
+                            .view(off * kv_stride, &[run.len, *qn_nkv, *qn_hd])?;
+                        let gate_out_r = gate_out_t
+                            .view(off * q_stride, &[run.len, *sq_nq, *sq_hd])?;
+                        qwen36::attn_prep_bf16(
+                            ctx,
+                            p,
+                            &qg_r,
+                            &k_in_r,
+                            q_weight,
+                            k_weight,
+                            &q_out_r,
+                            &k_out_r,
+                            &gate_out_r,
+                            run.len,
+                            *sq_nq,
+                            *qn_nkv,
+                            run.pos,
+                            *rot,
+                            self.spec.rope.theta,
+                            *eps,
+                            *w_bias,
+                        )?;
+                        off += run.len;
+                    }
+                    p.memory_barrier()?;
+                    op_idx += 3;
+                    continue;
+                }
                 match &layer.ops[op_idx] {
                     LoadedOp::RmsNorm { input, output, weight, eps, w_bias } => {
                         let inp = pool.get(input, m)?;
@@ -3248,7 +3420,92 @@ impl LoadedGraph {
                         }
 
                         // Step B: SDPA for each session run.
-                        {
+                        let need_masked_any = runs.iter().any(|r| {
+                            logit_softcap.is_some()
+                                || sliding_window.is_some_and(|w| r.pos + r.len > w)
+                        });
+                        let all_single_decode_unmasked = !need_masked_any
+                            && runs.iter().all(|r| r.len == 1)
+                            && runs.len() <= MAX_BATCH_ROWS;
+                        let mut gate_fused = false;
+                        if all_single_decode_unmasked {
+                            let p = open_pass(ctx, pass)?;
+                            if let Some((_, ref g_t)) = gate_t {
+                                for (run_idx, run) in runs.iter().enumerate() {
+                                    let kv = &run.kv_caches[*kv_index];
+                                    let q_r = q_t.view(
+                                        run_idx * q_stride,
+                                        &[*num_q_heads, *head_dim],
+                                    )?;
+                                    let g_r = g_t.view(
+                                        run_idx * q_stride,
+                                        &[*num_q_heads, *head_dim],
+                                    )?;
+                                    let o_r = out_t.view(
+                                        run_idx * q_stride,
+                                        &[*num_q_heads, *head_dim],
+                                    )?;
+                                    let sp = exec.split_partials.view(
+                                        run_idx * exec.split_partials_per_slot,
+                                        &[exec.split_partials_per_slot],
+                                    )?;
+                                    let ss = exec.split_stats.view(
+                                        run_idx * exec.split_stats_per_slot,
+                                        &[exec.split_stats_per_slot],
+                                    )?;
+                                    let out_sc = exec.attn_gated_scratch.view(
+                                        run_idx * exec.attn_gated_scratch_per_slot,
+                                        &[*num_q_heads, *head_dim],
+                                    )?;
+                                    attention::sdpa_decode_split64_bf16_gated(
+                                        ctx,
+                                        p,
+                                        &q_r,
+                                        &kv.k,
+                                        &kv.v,
+                                        &g_r,
+                                        &o_r,
+                                        &out_sc,
+                                        run.pos + 1,
+                                        *scale,
+                                        (&sp, &ss),
+                                    )?;
+                                }
+                                gate_fused = true;
+                            } else {
+                                for (run_idx, run) in runs.iter().enumerate() {
+                                    let kv = &run.kv_caches[*kv_index];
+                                    let q_r = q_t.view(
+                                        run_idx * q_stride,
+                                        &[*num_q_heads, *head_dim],
+                                    )?;
+                                    let o_r = out_t.view(
+                                        run_idx * q_stride,
+                                        &[*num_q_heads, *head_dim],
+                                    )?;
+                                    let sp = exec.split_partials.view(
+                                        run_idx * exec.split_partials_per_slot,
+                                        &[exec.split_partials_per_slot],
+                                    )?;
+                                    let ss = exec.split_stats.view(
+                                        run_idx * exec.split_stats_per_slot,
+                                        &[exec.split_stats_per_slot],
+                                    )?;
+                                    attention::sdpa_decode_split64(
+                                        ctx,
+                                        p,
+                                        &q_r,
+                                        &kv.k,
+                                        &kv.v,
+                                        &o_r,
+                                        run.pos + 1,
+                                        *scale,
+                                        (&sp, &ss),
+                                    )?;
+                                }
+                            }
+                            p.memory_barrier()?;
+                        } else {
                             let p = open_pass(ctx, pass)?;
                             let mut off = 0usize;
                             let mut split_dirty = false;
@@ -3360,7 +3617,7 @@ impl LoadedGraph {
                         }
 
                         // Step C: optional sigmoid gate over all packed rows at once.
-                        if let Some((gate_name, g_t)) = gate_t {
+                        if !gate_fused && let Some((gate_name, g_t)) = gate_t {
                             let gated = pool.alloc_out(
                                 output,
                                 q_stride,
@@ -4130,25 +4387,21 @@ fn resolve_gguf_name(gguf: &Gguf, name: &str) -> String {
 }
 
 fn load_gguf_qweight(
-    ctx: &MetalContext,
     gguf: &Gguf,
+    mapped: &gguf::Mapped,
     name: &str,
     out_rows: usize,
     in_cols: usize,
 ) -> Result<QWeight> {
     let resolved = resolve_gguf_name(gguf, name);
-    let info = gguf
-        .require(&resolved)
-        .with_context(|| format!("missing GGUF tensor {resolved}"))?;
+    let (_, _, info) = mapped.get(&resolved)?;
     ensure!(
         info.row_len() == in_cols && info.rows() == out_rows,
         "GGUF tensor {resolved}: [{}, {}] != expected [{in_cols}, {out_rows}]",
         info.row_len(),
         info.rows()
     );
-    let raw = gguf.read_bytes(info.offset, info.bytes as usize)?;
-    let t = Tensor::from_bytes(ctx, &raw, &[raw.len()], DType::I8)?;
-    QWeight::new(t, info.ty, in_cols, out_rows)
+    mapped.q(&resolved)
 }
 
 fn load_gguf_f32_vec(gguf: &Gguf, name: &str) -> Result<Vec<f32>> {
@@ -5723,7 +5976,6 @@ fn run_gdn_block_layout<'a>(
             let gate_f = gs.gate_f32.view(0, &[m * v_dim])?;
             let alpha_f = gs.alpha_f32.view(0, &[m * gdn.v_heads])?;
             let beta_f = gs.beta_f32.view(0, &[m * gdn.v_heads])?;
-            let y_f = gs.y_f32.view(0, &[m * v_dim])?;
             let y_bf = gs.y_bf16.view(0, &[m, v_dim])?;
             {
                 let p = open_pass(ctx, pass)?;
@@ -5867,7 +6119,7 @@ fn run_gdn_block_layout<'a>(
                     let beta_r =
                         beta_f.view(off * gdn.v_heads, &[run.len * gdn.v_heads])?;
                     let gate_r = gate_f.view(off * v_dim, &[run.len * v_dim])?;
-                    let y_r = y_f.view(off * v_dim, &[run.len * v_dim])?;
+                    let y_r = y_bf.view(off * v_dim, &[run.len * v_dim])?;
                     if run.len <= 4 {
                         any_short = true;
                         qwen36::gdn_step(
@@ -5952,8 +6204,6 @@ fn run_gdn_block_layout<'a>(
                         off += run.len;
                     }
                 }
-                p.memory_barrier()?;
-                elementwise::cast_f32_to_bf16(ctx, p, &y_f, &y_bf)?;
                 p.memory_barrier()?;
             }
             return dispatch_linear_pass(

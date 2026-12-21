@@ -337,17 +337,6 @@ fn qwen36_spec_inner(
             out_features: if gated_q_attn { 2 * nq * hd } else { nq * hd },
             in_features: h,
         },
-    ];
-    if gated_q_attn {
-        attn_ops.push(GraphOp::SplitQGate {
-            input: "qg".into(),
-            q: "q".into(),
-            gate: "q_gate".into(),
-            num_q_heads: nq,
-            head_dim: hd,
-        });
-    }
-    attn_ops.extend([
         GraphOp::Linear {
             input: "h".into(),
             output: "k".into(),
@@ -364,6 +353,17 @@ fn qwen36_spec_inner(
             out_features: nkv * hd,
             in_features: h,
         },
+    ];
+    if gated_q_attn {
+        attn_ops.push(GraphOp::SplitQGate {
+            input: "qg".into(),
+            q: "q".into(),
+            gate: "q_gate".into(),
+            num_q_heads: nq,
+            head_dim: hd,
+        });
+    }
+    attn_ops.extend([
         GraphOp::QkNorm {
             q: "q".into(),
             k: "k".into(),
