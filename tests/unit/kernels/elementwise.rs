@@ -1564,10 +1564,21 @@ fn cast_f32_to_bf16_matches_cpu() {
 fn silu_mul_bf16_vec4_and_scalar_match_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(107);
-    // 256 exercises silu_mul_bf16_vec4; 13 exercises the scalar fallback.
+    // 256 exercises silu_mul_bf16_vec8 (offset 0), silu_mul_bf16_vec4 (offset 8
+    // bytes), and scalar (offset 4 bytes); 13 exercises the unaligned-count
+    // scalar fallback.
     for n in [256usize, 13usize] {
-        let gate: Vec<f32> = (0..n).map(|_| rng.gen_range(-4.0f32..4.0)).collect();
+        let mut gate: Vec<f32> = (0..n).map(|_| rng.gen_range(-4.0f32..4.0)).collect();
         let up: Vec<f32> = (0..n).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+        if n == 256 {
+            gate[0] = -100.0;
+            gate[1] = -0.0;
+            gate[2] = 0.0;
+            gate[3] = 100.0;
+            gate[4] = f32::INFINITY;
+            gate[5] = f32::NEG_INFINITY;
+            gate[6] = f32::NAN;
+        }
         let (rg, ru) = (cpu_ref::round_bf16(&gate), cpu_ref::round_bf16(&up));
         let expected: Vec<f32> =
             rg.iter().zip(&ru).map(|(&g, &u)| cpu_ref::silu(g) * u).collect();
@@ -1580,30 +1591,48 @@ fn silu_mul_bf16_vec4_and_scalar_match_cpu() {
         silu_mul_bf16(&ctx, &pass, &tg, &tu, &out).expect("silu_mul_bf16");
         pass.commit_wait().expect("commit");
 
-        cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+        let got = out.to_f32().expect("read");
+        let (got_fin, exp_fin): (Vec<f32>, Vec<f32>) = got
+            .iter()
+            .zip(&expected)
+            .filter(|(_, e)| e.is_finite())
+            .map(|(&g, &e)| (g, e))
+            .unzip();
+        cpu_ref::assert_close(&got_fin, &exp_fin, 2e-2, 2e-2);
 
         if n == 256 {
-            // Shifting all three views by 2 BF16 elements (4 bytes: 4-aligned
-            // for Tensor::view, but not 8-aligned) forces the scalar path and
-            // confirms bit-exact agreement with vec4.
-            let mut pad_g = vec![0.0f32, 0.0];
-            pad_g.extend_from_slice(&gate);
-            let mut pad_u = vec![0.0f32, 0.0];
-            pad_u.extend_from_slice(&up);
-            let tg_pad =
-                Tensor::from_f32_as_bf16(&ctx, &pad_g, &[n + 2]).expect("gate pad");
-            let tu_pad =
-                Tensor::from_f32_as_bf16(&ctx, &pad_u, &[n + 2]).expect("up pad");
-            let out_pad = Tensor::zeros(&ctx, &[n + 2], DType::BF16).expect("out pad");
-            let tg_s = tg_pad.view(2, &[n]).expect("gate unaligned");
-            let tu_s = tu_pad.view(2, &[n]).expect("up unaligned");
-            let out_s = out_pad.view(2, &[n]).expect("out unaligned");
-            let pass = ctx.begin().expect("pass");
-            silu_mul_bf16(&ctx, &pass, &tg_s, &tu_s, &out_s).expect("scalar silu_mul");
-            pass.commit_wait().expect("commit");
-            let got_vec4: &[u16] = bytemuck::cast_slice(out.raw_bytes());
+            let run_shifted = |elem_offset: usize, label: &str| {
+                let mut pad_g = vec![0.0f32; elem_offset];
+                pad_g.extend_from_slice(&gate);
+                let mut pad_u = vec![0.0f32; elem_offset];
+                pad_u.extend_from_slice(&up);
+                let tg_pad = Tensor::from_f32_as_bf16(&ctx, &pad_g, &[n + elem_offset])
+                    .expect("gate pad");
+                let tu_pad = Tensor::from_f32_as_bf16(&ctx, &pad_u, &[n + elem_offset])
+                    .expect("up pad");
+                let out_pad = Tensor::zeros(&ctx, &[n + elem_offset], DType::BF16)
+                    .expect("out pad");
+                let tg_v = tg_pad.view(elem_offset, &[n]).expect("gate shifted");
+                let tu_v = tu_pad.view(elem_offset, &[n]).expect("up shifted");
+                let out_v = out_pad.view(elem_offset, &[n]).expect("out shifted");
+                let pass = ctx.begin().expect("pass");
+                silu_mul_bf16(&ctx, &pass, &tg_v, &tu_v, &out_v).expect(label);
+                pass.commit_wait().expect("commit");
+                out_v
+            };
+            // Offset 4 BF16 elements (8 bytes: 8-aligned, not 16-aligned) forces
+            // silu_mul_bf16_vec4; offset 2 BF16 elements (4 bytes: 4-aligned, not
+            // 8-aligned) forces the scalar path.
+            let out_v4 = run_shifted(4, "vec4 silu_mul");
+            let out_s = run_shifted(2, "scalar silu_mul");
+            let got_vec8: &[u16] = bytemuck::cast_slice(out.raw_bytes());
+            let got_vec4: &[u16] = bytemuck::cast_slice(out_v4.raw_bytes());
             let got_scalar: &[u16] = bytemuck::cast_slice(out_s.raw_bytes());
-            assert_eq!(got_vec4, got_scalar, "silu_mul_bf16_vec4 must match scalar bits");
+            assert_eq!(got_vec8, got_vec4, "silu_mul_bf16_vec8 must match vec4 bits");
+            assert_eq!(
+                got_vec8, got_scalar,
+                "silu_mul_bf16_vec8 must match scalar bits"
+            );
         }
     }
 }

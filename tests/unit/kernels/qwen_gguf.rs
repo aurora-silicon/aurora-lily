@@ -9568,7 +9568,7 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
                            tx: &Tensor,
                            sets: &[(&QWeight, &Tensor)],
                            k: usize,
-                           m: usize| {
+                           _m: usize| {
         let mut groups = 0usize;
         let mut bf_mask = 0usize;
         for (s, &(w, y)) in sets.iter().enumerate() {
@@ -9634,19 +9634,31 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
         let mut row0_ref_r4: Option<Vec<u32>> = None;
         let mut row0_routed_q4k: Option<Vec<u32>> = None;
 
-        for m in [1usize, 2, 4, 5, 8] {
+        for m in 1..=8usize {
             let x = &x_all[..m * cols];
             let tx = tx_all.view(0, &[m * cols]).unwrap();
             let e0 = expect_rows(&c0, cols, ns[0], x, m);
             let e1 = expect_rows(&c1, cols, ns[1], x, m);
             let e2 = expect_rows(&c2, cols, ns[2], x, m);
 
-            let mut variants: Vec<(&str, usize, usize)> = if m <= 4 {
+            let variants: Vec<(&str, usize, usize)> = if m <= 4 {
                 vec![
+                    (
+                        match m {
+                            1 => "qg_g16_gemv_q4_k_r2_m1",
+                            2 => "qg_g16_gemv_q4_k_r2_m2",
+                            3 => "qg_g16_gemv_q4_k_r2_m3",
+                            4 => "qg_g16_gemv_q4_k_r2_m4",
+                            _ => unreachable!(),
+                        },
+                        8,
+                        32,
+                    ),
                     (
                         match m {
                             1 => "qg_g16_gemv_q4_k_r4_m1",
                             2 => "qg_g16_gemv_q4_k_r4_m2",
+                            3 => "qg_g16_gemv_q4_k_r4_m3",
                             4 => "qg_g16_gemv_q4_k_r4_m4",
                             _ => unreachable!(),
                         },
@@ -9657,6 +9669,7 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
                         match m {
                             1 => "qg_g16_gemv_q4_k_r4_sg4_m1",
                             2 => "qg_g16_gemv_q4_k_r4_sg4_m2",
+                            3 => "qg_g16_gemv_q4_k_r4_sg4_m3",
                             4 => "qg_g16_gemv_q4_k_r4_sg4_m4",
                             _ => unreachable!(),
                         },
@@ -9668,6 +9681,8 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
                 vec![(
                     match m {
                         5 => "qg_g16_gemv_q4_k_r4_m5",
+                        6 => "qg_g16_gemv_q4_k_r4_m6",
+                        7 => "qg_g16_gemv_q4_k_r4_m7",
                         8 => "qg_g16_gemv_q4_k_r4_m8",
                         _ => unreachable!(),
                     },
@@ -9675,9 +9690,6 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
                     32,
                 )]
             };
-            if m == 1 {
-                variants.push(("qg_g16_gemv_q4_k_r2_m1", 8, 32));
-            }
 
             // Verify single-set and 3-set mixed BF16/F32 outputs on both r4 variants.
             for (name, rpt, tg) in variants {
@@ -9761,7 +9773,7 @@ fn g16_gemv_q8_0_r2_matches_cpu() {
                           tx: &Tensor,
                           sets: &[(&QWeight, &Tensor)],
                           k: usize,
-                          m: usize| {
+                          _m: usize| {
         let rows_per_tg = 32usize;
         let tg_threads = 128usize;
         let mut groups = 0usize;
