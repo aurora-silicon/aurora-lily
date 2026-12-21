@@ -663,7 +663,7 @@ void main() {
 #define QGREPD_SGS 4
 #elif defined(KERNEL_qg_gemv_q8_0_repacked_bf16_m4)
 #define QGREPD_MAXM 4
-#define QGREPD_SGS 8
+#define QGREPD_SGS 4
 #elif defined(KERNEL_qg_gemv_q8_0_repacked_bf16)
 #define QGREPD_MAXM 8
 #define QGREPD_SGS 4

@@ -269,8 +269,10 @@ struct Cli {
 
     /// Repack `Q8_0` projection weights into 16x32 NAX tile layout at load
     /// time (Linux matrix-unit GPUs; also enabled via `LILY_REPACK_Q8=1`).
-    /// Trades ~1-2s extra load time for coalesced `U32x4` weight loads with
-    /// zero extra steady-state memory.
+    /// Trades ~1-2s extra load time for coalesced `U32x4` weight loads;
+    /// Glimmer replaces buffers in-place (zero extra steady-state memory),
+    /// whereas Qwen4 GGUF keeps the mmapped file alongside repacked copies
+    /// of eligible dense projections.
     #[arg(long, default_value_t = false)]
     repack_q8: bool,
 

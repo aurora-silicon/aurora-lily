@@ -6695,6 +6695,53 @@ fn gemv_q8_0_repacked_bf16_matches_cpu() {
     }
 }
 
+/// Repacked BF16 decode GEMV (`qg_gemv_q8_0_repacked_bf16*`) is bit-for-bit
+/// row-invariant across `m = 1..=8` (all three variants `_m1`, `_m4`, and wide
+/// use the same 4-subgroup split-K accumulation and reduction order).
+#[cfg(target_os = "linux")]
+#[test]
+fn q8_0_repacked_bf16_gemv_is_row_invariant_m1_to_m8() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9602);
+    for (k, n) in [(512usize, 37usize), (2048, 128)] {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+        let w = repack_q8_0(&ctx, &raw, k, n);
+        let (_, x) = bf16_input(&ctx, &mut rng, 8 * k);
+        for out_ty in [DType::BF16, DType::F32] {
+            let one: Vec<Vec<f32>> = (0..8)
+                .map(|i| {
+                    let xi = x.view(i * k, &[1, k]).unwrap();
+                    let y = Tensor::zeros(&ctx, &[n], out_ty).unwrap();
+                    run(&ctx, |p| {
+                        gemv_sets(&ctx, p, &xi, &[(&w, &y)], 1, k, None).unwrap();
+                    });
+                    y.to_f32().unwrap()
+                })
+                .collect();
+            for m in 2..=8usize {
+                let xm = x.view(0, &[m, k]).unwrap();
+                let y = Tensor::zeros(&ctx, &[m * n], out_ty).unwrap();
+                run(&ctx, |p| {
+                    gemv_sets(&ctx, p, &xm, &[(&w, &y)], m, k, None).unwrap();
+                });
+                let got = y.to_f32().unwrap();
+                for i in 0..m {
+                    let bad = (0..n)
+                        .filter(|&c| got[i * n + c].to_bits() != one[i][c].to_bits())
+                        .count();
+                    assert_eq!(
+                        bad, 0,
+                        "repacked gemv k={k} n={n} {out_ty:?} m={m} row={i}: {bad} of {n} differ"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Interleaved ABBA microbench (prefill raw vs repacked, decode m=1/m=4 raw
 /// vs repacked). Timing only; each timed pass batches several small
 /// dispatches (well under the 500 ms watchdog limit) so the measurement is

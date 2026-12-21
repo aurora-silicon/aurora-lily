@@ -1998,6 +1998,55 @@ fn gguf_resident_bytes(
     bytes
 }
 
+/// Estimates extra GPU bytes allocated by load-time `Q8_0NaxTile16x32`
+/// repacking of verified-safe dense projections (attention Q/K/V/O, indexer
+/// Q/K, shared experts, PLE). Because the raw GGUF file stays mmapped, these
+/// repacked copies add on top of [`gguf_resident_bytes`].
+fn gguf_repacked_q8_bytes(g: &Gguf, first_unused: usize) -> u64 {
+    const REPACK_SUFFIXES: &[&str] = &[
+        ".attn_q.weight",
+        ".attn_k.weight",
+        ".attn_v.weight",
+        ".attn_output.weight",
+        ".indexer.q_proj.weight",
+        ".indexer.k_proj.weight",
+        ".ffn_gate_shexp.weight",
+        ".ffn_up_shexp.weight",
+        ".ffn_down_shexp.weight",
+        ".ple_key.weight",
+        ".ple_value.weight",
+    ];
+    let mut bytes = 0u64;
+    for t in &g.tensors {
+        if t.ty != GgmlType::Q8_0 {
+            continue;
+        }
+        let blk = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok());
+        if !blk.is_some_and(|il| il < first_unused) {
+            continue;
+        }
+        if !REPACK_SUFFIXES.iter().any(|s| t.name.ends_with(s)) {
+            continue;
+        }
+        let cols = t.row_len();
+        let rows = t.rows();
+        if cols < 32
+            || !cols.is_multiple_of(32)
+            || !crate::kernels::linear::repacked_q8_0_fits_i32(rows, cols)
+        {
+            continue;
+        }
+        if let Ok(n) = crate::kernels::glm53::repack_q8_0_nax_tile_bytes(cols, rows) {
+            bytes = bytes.saturating_add(n as u64);
+        }
+    }
+    bytes
+}
+
 /// Conservative scratch + pipeline reserve under a memory limit (with 512-row
 /// prefill chunks on tight machines): ~0.75 GiB for 2048-h models (no 32 MiB
 /// dequant scratch on non-matrix-unit GPUs), ~2 GiB for 5120-h.
@@ -2265,8 +2314,14 @@ pub fn load(
     );
     let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units())
         .saturating_add(loop_sidecar_reserve);
+    let repack = cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && crate::kernels::linear::repack_q8_enabled(repack_q8);
+    let repack_q8_bytes =
+        if repack { gguf_repacked_q8_bytes(&g, first_unused) } else { 0 };
     let base_resident_bytes =
         gguf_resident_bytes(&g, config, first_unused, paged, loads_draft_embed)
+            .saturating_add(repack_q8_bytes)
             .saturating_add(vision_bytes)
             .saturating_add(dflash2_fixed_bytes);
 
@@ -2630,9 +2685,7 @@ pub fn load(
         m: &mapped,
         cfg: config,
         expert_cache: expert_cache.as_ref(),
-        repack: cfg!(target_os = "linux")
-            && ctx.matrix_units()
-            && crate::kernels::linear::repack_q8_enabled(repack_q8),
+        repack,
     };
     let cached_trunk = expert_cache.is_some();
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
