@@ -6,12 +6,14 @@
 // keys at a time, the online softmax in threadgroup memory, P rounded to
 // f16, acc = acc * alpha + P V.
 //
-// A threadgroup of four subgroups takes 16 tile rows of one KV head: tile
-// row P is query row P / G, head kv G + P % G (G = H / kvh query heads a KV
-// head), so the heads that share a KV head share one read of its keys.
-// Subgroup s computes the scores of key blocks 2 s and 2 s + 1 of a tile
-// over the whole head and P V for head dims D / 4 s .. D / 4 (s + 1) over
-// all eight blocks.
+// A threadgroup of eight subgroups takes 16 tile rows of one KV head:
+// tile row P is query row P / G, head kv G + P % G (G = H / kvh query
+// heads a KV head), so the heads that share a KV head share one read of
+// its keys. Subgroup s computes the scores of key block s of a tile over
+// the whole head and P V for head dims D / 8 s .. D / 8 (s + 1) over all
+// eight blocks. Eight subgroups, not four, halves each subgroup's P V
+// accumulators (four 16x16 blocks at D = 512, two at D = 256) and its
+// key loads, which at four subgroups spilled the D = 512 kernel.
 //
 // Q K^T walks the head dim 64 at a time in MAT_K64's order (matmul.glsl):
 // a lane loads one 16-byte vector of a key row for four multiplies; the
@@ -30,7 +32,7 @@
 // The K cache keeps a head's first k_rot RoPE pairs' keys ([ring][kvh]
 // [2 k_rot], gemma4.comp qkv); a 64-value step past them takes its keys
 // from the V cache with the query times k_norm.
-// Grid (ceil(m G / 16), kvh), 128 threads.
+// Grid (ceil(m G / 16), kvh), 256 threads.
 // Buffers: 0 q f32 [m][H][D] (normed and rotated), 1 K cache, 2 V cache
 // (f16 [ring][kvh][D]), 3 heads f32 [m][H][D], 4 k_norm [D].
 // Params: 5 H, 6 kvh, 7 pos0, 8 ring, 9 window (0: none), 10 m, 11 k_rot.
@@ -47,7 +49,7 @@
 #define BQ 16u
 #define BK 128u
 // Head-dim blocks of 16 a subgroup's P V covers.
-#define NB (AD / 64u)
+#define NB (AD / 128u)
 #define NEG_INF (-1.0 / 0.0)
 #define H_LO(w) uint16BitsToHalf(uint16_t(w))
 #define H_HI(w) uint16BitsToHalf(uint16_t((w) >> 16))
@@ -83,7 +85,7 @@ void main() {
     // is row mat_lane_row() + (e >> 2), head dim
     // 64 g + 32 half + 8 (e & 3) + 2 t + odd. A row past the run reads the
     // last (its outputs are not stored).
-    for (uint idx = tid; idx < AD * 2u; idx += 128u) {
+    for (uint idx = tid; idx < AD * 2u; idx += 256u) {
         const uint s = idx >> 5u, l = idx & 31u;
         const uint g = s >> 2u, t = s & 3u;
         const uint r0 = (l & 6u) | ((l >> 1u) & 8u);
@@ -117,7 +119,6 @@ void main() {
     barrier();
 
     const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
-    const uint p_at = lane_row * 4u + 2u * mat_a_half() + mat_a_odd();
     U32x4 kc = U32x4(arg(1) + 2u * uint64_t(kv) * 2u * k_rot);
     U32x4 vk = U32x4(arg(2) + 2u * uint64_t(kv) * AD);
     U32x2 vc = U32x2(arg(2) + 2u * uint64_t(kv) * AD);
@@ -126,9 +127,9 @@ void main() {
     MatCf acc[NB];
     [[unroll]] for (uint i = 0u; i < NB; i++) acc[i] = MatCf(0.0);
 
-    // The softmax's row and keys: thread tid takes row tid / 8, key block
-    // tid % 8 of the tile.
-    const uint srow = tid >> 3u, sblk = tid & 7u;
+    // The softmax's row and keys: thread tid takes row tid / 16, 8-key
+    // block tid % 16 of the tile.
+    const uint srow = tid >> 4u, sblk = tid & 15u;
     int s_hi, s_lo;
     {
         const uint P = P0 + srow;
@@ -142,18 +143,23 @@ void main() {
 
     for (uint k0 = k_lo; k0 < k_end; k0 += BK) {
         const uint slot0 = k0 % ring;
-        // S = Q K^T for key blocks 2 sg, 2 sg + 1.
-        const uint kb = k0 + 32u * sg;
+        // S = Q K^T for key block sg.
+        const uint kb = k0 + 16u * sg;
         if (kb < k_end) {
-            uint slots[8];
-            [[unroll]] for (uint j = 0u; j < 8u; j++) {
-                const uint off = 32u * sg + 16u * (j >> 2u) + lane_col + (j & 3u);
+            uint slots[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uint off = 16u * sg + lane_col + j;
                 uint slot = slot0 + min(off, k_end - 1u - k0);
                 slot -= slot >= ring ? ring : 0u;
                 slots[j] = slot;
             }
-            MatCf s0 = MatCf(0.0), s1 = MatCf(0.0);
-            [[unroll]] for (uint g = 0u; g < AD / 64u; g++) {
+            MatCf s0 = MatCf(0.0);
+            // Kept rolled: unrolling all AD / 64 steps let the compiler
+            // hold every step's key and query loads live at once, which
+            // spilled the D = 512 kernel (60:60, 239 GPRs) at tg = 128
+            // and still left 3:3 at tg = 256. Rolled, both widths are
+            // spill-free at 151 and 207 GPRs, at the same speed.
+            [[dont_unroll]] for (uint g = 0u; g < AD / 64u; g++) {
                 // Step g's keys: the K cache's (value r of a row) or V's.
                 const uint e = 64u * g;
                 const bool turned = (e & (AD / 2u - 1u)) < k_rot;
@@ -161,8 +167,8 @@ void main() {
                 U32x4 src = turned ? kc : vk;
                 const uint row8 = turned ? kstride / 8u : rstride / 8u;
                 const uint at = (turned ? r : e) / 8u + (lane_row >> 1u);
-                uvec4 kw[8];
-                [[unroll]] for (uint j = 0u; j < 8u; j++) kw[j] = src.v[slots[j] * row8 + at];
+                uvec4 kw[4];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) kw[j] = src.v[slots[j] * row8 + at];
                 uvec4 qw[4];
                 [[unroll]] for (uint t = 0u; t < 4u; t++) qw[t] = q_tile[32u * (4u * g + t) + lane];
                 [[unroll]] for (uint t = 0u; t < 4u; t++) {
@@ -173,40 +179,36 @@ void main() {
                     b[0] = H_LO(kw[0][t]); b[1] = H_LO(kw[1][t]); b[2] = H_LO(kw[2][t]); b[3] = H_LO(kw[3][t]);
                     b[4] = H_HI(kw[0][t]); b[5] = H_HI(kw[1][t]); b[6] = H_HI(kw[2][t]); b[7] = H_HI(kw[3][t]);
                     s0 = coopMatMulAdd(a, b, s0);
-                    b[0] = H_LO(kw[4][t]); b[1] = H_LO(kw[5][t]); b[2] = H_LO(kw[6][t]); b[3] = H_LO(kw[7][t]);
-                    b[4] = H_HI(kw[4][t]); b[5] = H_HI(kw[5][t]); b[6] = H_HI(kw[6][t]); b[7] = H_HI(kw[7][t]);
-                    s1 = coopMatMulAdd(a, b, s1);
                 }
             }
-            coopMatStore(s0, s_tile, 8u * sg, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(s1, s_tile, 8u * sg + 4u, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(s0, s_tile, 4u * sg, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
         }
         barrier();
 
-        // The online softmax: eight threads a row, sixteen keys each.
+        // The online softmax: sixteen threads a row, eight keys each. A
+        // row's threads are consecutive, so shuffle offsets under 16 stay
+        // within the row.
         {
             const float prev = row_max[srow];
-            const int kfirst = int(k0 + 16u * sblk);
-            vec4 sv[4];
-            [[unroll]] for (uint j = 0u; j < 4u; j++) sv[j] = s_tile[srow * (BK / 4u) + 4u * sblk + j];
+            const int kfirst = int(k0 + 8u * sblk);
+            vec4 sv[2];
+            [[unroll]] for (uint j = 0u; j < 2u; j++) sv[j] = s_tile[srow * (BK / 4u) + 2u * sblk + j];
             float mx = prev;
-            [[unroll]] for (uint j = 0u; j < 16u; j++) {
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
                 const int kp = kfirst + int(j);
                 if (kp >= s_lo && kp <= s_hi) mx = max(mx, sv[j / 4u][j % 4u]);
             }
-            [[unroll]] for (uint off = 1u; off < 8u; off <<= 1u) mx = max(mx, subgroupShuffleXor(mx, off));
-            float p[16];
+            [[unroll]] for (uint off = 1u; off < 16u; off <<= 1u) mx = max(mx, subgroupShuffleXor(mx, off));
+            float p[8];
             float psum = 0.0;
-            [[unroll]] for (uint j = 0u; j < 16u; j++) {
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
                 const int kp = kfirst + int(j);
                 p[j] = (kp >= s_lo && kp <= s_hi) ? exp(sv[j / 4u][j % 4u] - mx) : 0.0;
                 psum += p[j];
             }
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                const uint c = 8u * (j / 2u) + (j % 2u);
-                p_tile[(16u * sblk + srow) * 4u + j] = f16vec4(vec4(p[c], p[c + 2u], p[c + 4u], p[c + 6u]));
-            }
-            [[unroll]] for (uint off = 1u; off < 8u; off <<= 1u) psum += subgroupShuffleXor(psum, off);
+            p_tile[(16u * sblk + srow) * 2u] = f16vec4(vec4(p[0u], p[2u], p[4u], p[6u]));
+            p_tile[(16u * sblk + srow) * 2u + 1u] = f16vec4(vec4(p[1u], p[3u], p[5u], p[7u]));
+            [[unroll]] for (uint off = 1u; off < 16u; off <<= 1u) psum += subgroupShuffleXor(psum, off);
             if (sblk == 0u) {
                 // A row with no key yet keeps max -inf and sums nothing.
                 const float alpha = prev == NEG_INF ? 0.0 : exp(prev - mx);
@@ -225,7 +227,7 @@ void main() {
                 [[unroll]] for (uint e = 4u; e < 8u; e++) acc[i][e] *= alpha1;
             }
         }
-        const uint dcol = (AD / 4u) * sg + lane_col;
+        const uint dcol = (AD / 8u) * sg + lane_col;
         for (uint b = 0u; b < BK / 16u; b++) {
             const uint key0 = 16u * b;
             if (k0 + key0 >= k_end) break;
@@ -240,7 +242,11 @@ void main() {
                 vw[i][0] = vc.v[va[0] + 4u * i];
                 vw[i][1] = vc.v[va[1] + 4u * i];
             }
-            const f16vec4 pe0 = p_tile[p_at + 64u * b], pe1 = p_tile[p_at + 64u * b + 4u];
+            // p_tile holds two entries per (8-key block, row): entry odd
+            // of 8-key block 2 b + mat_a_half() is this row's P operand,
+            // and the next entry is the other row's.
+            const uint pat = 64u * b + 32u * mat_a_half() + 2u * lane_row + mat_a_odd();
+            const f16vec4 pe0 = p_tile[pat], pe1 = p_tile[pat + 2u];
             MatAh pa;
             pa[0] = pe0[0]; pa[1] = pe0[1]; pa[2] = pe0[2]; pa[3] = pe0[3];
             pa[4] = pe1[0]; pa[5] = pe1[1]; pa[6] = pe1[2]; pa[7] = pe1[3];
@@ -262,7 +268,7 @@ void main() {
         const uint row = P / G, head = kv * G + P % G;
         F32x4 O = F32x4(arg(3) + 4u * ((uint64_t(row) * H + head) * AD));
         [[unroll]] for (uint i = 0u; i < NB; i++) {
-            const uint d = (AD / 4u) * sg + 16u * i + lane_col;
+            const uint d = (AD / 8u) * sg + 16u * i + lane_col;
             O.v[d / 4u] = vec4(acc[i][4u * h], acc[i][4u * h + 1u], acc[i][4u * h + 2u], acc[i][4u * h + 3u]) * inv;
         }
     }
