@@ -170,6 +170,8 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
             lm_head: Some("output".into()),
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec!["mtp_layers.".into(), "mtp_".into()],
         layer_templates,
@@ -237,11 +239,15 @@ fn qwen36_spec_inner(
                 router_weight: "blk.{layer}.ffn_gate_inp".into(),
                 gate_weight: "blk.{layer}.ffn_gate_exps".into(),
                 up_weight: "blk.{layer}.ffn_up_exps".into(),
+                gate_up_weight: None,
                 down_weight: "blk.{layer}.ffn_down_exps".into(),
                 num_experts: cfg.n_expert,
                 top_k: cfg.n_expert_used,
                 intermediate_size: cfg.ff_expert,
                 norm_topk_prob: true,
+                gelu: false,
+                router_scale_weight: None,
+                expert_scale_weight: None,
                 shared_gate_weight: (cfg.ff_shared > 0)
                     .then(|| "blk.{layer}.ffn_gate_shexp".into()),
                 shared_up_weight: (cfg.ff_shared > 0)
@@ -367,6 +373,7 @@ fn qwen36_spec_inner(
         GraphOp::QkNorm {
             q: "q".into(),
             k: "k".into(),
+            v: None,
             q_weight: "blk.{layer}.attn_q_norm.weight".into(),
             k_weight: "blk.{layer}.attn_k_norm.weight".into(),
             head_dim: hd,
@@ -382,6 +389,8 @@ fn qwen36_spec_inner(
             num_q_heads: nq,
             num_kv_heads: nkv,
             partial_rotary_factor: partial,
+            theta: None,
+            freqs_weight: None,
         },
         GraphOp::GqaAttention {
             q: "q".into(),
@@ -451,6 +460,8 @@ fn qwen36_spec_inner(
             lm_head: Some("output".into()),
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec![],
         layer_templates,
@@ -460,12 +471,35 @@ fn qwen36_spec_inner(
 
 /// Builds a [`ModelGraphSpec`] from a Gemma 4 GGUF [`crate::gemma4::config::Config`]
 /// using exact llama.cpp GGUF tensor names, sliding-window / global attention
-/// templates, zero-centered RMSNorms, GELU-mul FFNs, shared KV cache indices,
-/// and final logit softcapping.
+/// templates, raw RMSNorms, unit attention scale, per-layer RoPE bases,
+/// weightless V-norm, GeGLU MLPs (plus parallel routed MoE when `cfg.is_moe()`),
+/// shared KV cache indices, embedding scale `sqrt(hidden_size)`, and final
+/// logit softcapping.
 pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGraphSpec {
+    gemma4_spec_inner(cfg, None)
+}
+
+/// Builds a [`ModelGraphSpec`] from a Gemma 4 GGUF and its parsed
+/// [`crate::gemma4::config::Config`], detecting global `rope_freqs.weight`,
+/// `k_eq_v` layers without `attn_v.weight`, optional per-layer
+/// `layer_output_scale.weight`, and tokenizer stop token ids.
+pub fn gemma4_spec_from_gguf(
+    g: &crate::gguf::Gguf,
+    cfg: &crate::gemma4::config::Config,
+) -> ModelGraphSpec {
+    gemma4_spec_inner(cfg, Some(g))
+}
+
+fn gemma4_spec_inner(
+    cfg: &crate::gemma4::config::Config,
+    g: Option<&crate::gguf::Gguf>,
+) -> ModelGraphSpec {
     let h = cfg.hidden;
     let eps = cfg.rms_eps;
     let nq = cfg.n_head;
+    let is_moe = cfg.is_moe();
+    let has_global_rope_freqs =
+        g.is_some_and(|gg| gg.tensor("rope_freqs.weight").is_some());
     let mut layer_templates = BTreeMap::new();
     let mut layer_schedule = Vec::with_capacity(cfg.n_layer);
 
@@ -475,12 +509,32 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
         let hd = if is_swa { cfg.head_dim_swa } else { cfg.head_dim };
         let ff = cfg.ff[il];
         let kv_src = cfg.kv_source.get(il).copied().filter(|&s| s != il);
-        let tpl_name = match (is_swa, kv_src) {
+        let k_eq_v = kv_src.is_none()
+            && g.is_some_and(|gg| {
+                gg.tensor(&format!("blk.{il}.attn_v.weight")).is_none()
+            });
+        let has_rope_freqs = !is_swa && has_global_rope_freqs;
+        let has_out_scale = g.is_some_and(|gg| {
+            gg.tensor(&format!("blk.{il}.layer_output_scale.weight")).is_some()
+        });
+        let mut tpl_name = match (is_swa, kv_src) {
             (true, None) => format!("swa_kv{nkv}_hd{hd}_ff{ff}"),
             (false, None) => format!("global_kv{nkv}_hd{hd}_ff{ff}"),
             (true, Some(s)) => format!("swa_share{s}_kv{nkv}_hd{hd}_ff{ff}"),
             (false, Some(s)) => format!("global_share{s}_kv{nkv}_hd{hd}_ff{ff}"),
         };
+        if k_eq_v {
+            tpl_name.push_str("_keqv");
+        }
+        if has_rope_freqs {
+            tpl_name.push_str("_rf");
+        }
+        if has_out_scale {
+            tpl_name.push_str("_os");
+        }
+        if is_moe {
+            tpl_name.push_str("_moe");
+        }
         layer_schedule.push(tpl_name.clone());
         if layer_templates.contains_key(&tpl_name) {
             continue;
@@ -491,7 +545,7 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
                 output: "h".into(),
                 weight: "blk.{layer}.attn_norm.weight".into(),
                 eps,
-                zero_centered: true,
+                zero_centered: false,
             },
             GraphOp::Linear {
                 input: "h".into(),
@@ -511,24 +565,28 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
                 out_features: nkv * hd,
                 in_features: h,
             });
-            ops.push(GraphOp::Linear {
-                input: "h".into(),
-                output: "v".into(),
-                weight: "blk.{layer}.attn_v".into(),
-                bias: None,
-                out_features: nkv * hd,
-                in_features: h,
-            });
+            if !k_eq_v {
+                ops.push(GraphOp::Linear {
+                    input: "h".into(),
+                    output: "v".into(),
+                    weight: "blk.{layer}.attn_v".into(),
+                    bias: None,
+                    out_features: nkv * hd,
+                    in_features: h,
+                });
+            }
+            let v_act = if k_eq_v { "k" } else { "v" };
             ops.push(GraphOp::QkNorm {
                 q: "q".into(),
                 k: "k".into(),
+                v: Some(v_act.into()),
                 q_weight: "blk.{layer}.attn_q_norm.weight".into(),
                 k_weight: "blk.{layer}.attn_k_norm.weight".into(),
                 head_dim: hd,
                 num_q_heads: nq,
                 num_kv_heads: nkv,
                 eps,
-                zero_centered: true,
+                zero_centered: false,
             });
             ops.push(GraphOp::Rope {
                 q: "q".into(),
@@ -537,17 +595,48 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
                 num_q_heads: nq,
                 num_kv_heads: nkv,
                 partial_rotary_factor: 1.0,
+                theta: Some(cfg.rope_base_of(il)),
+                freqs_weight: has_rope_freqs.then(|| "rope_freqs.weight".into()),
+            });
+        } else {
+            ops.push(GraphOp::QkNorm {
+                q: "q".into(),
+                k: String::new(),
+                v: None,
+                q_weight: "blk.{layer}.attn_q_norm.weight".into(),
+                k_weight: String::new(),
+                head_dim: hd,
+                num_q_heads: nq,
+                num_kv_heads: nkv,
+                eps,
+                zero_centered: false,
+            });
+            ops.push(GraphOp::Rope {
+                q: "q".into(),
+                k: String::new(),
+                head_dim: hd,
+                num_q_heads: nq,
+                num_kv_heads: nkv,
+                partial_rotary_factor: 1.0,
+                theta: Some(cfg.rope_base_of(il)),
+                freqs_weight: has_rope_freqs.then(|| "rope_freqs.weight".into()),
             });
         }
         ops.push(GraphOp::GqaAttention {
             q: "q".into(),
             k: if kv_src.is_some() { String::new() } else { "k".into() },
-            v: if kv_src.is_some() { String::new() } else { "v".into() },
+            v: if kv_src.is_some() {
+                String::new()
+            } else if k_eq_v {
+                "k".into()
+            } else {
+                "v".into()
+            },
             output: "attn".into(),
             num_q_heads: nq,
             num_kv_heads: nkv,
             head_dim: hd,
-            scale: None,
+            scale: Some(1.0),
             sliding_window: is_swa.then_some(cfg.window),
             logit_softcap: None,
             gate: None,
@@ -566,7 +655,7 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
             output: "o".into(),
             weight: "blk.{layer}.post_attention_norm.weight".into(),
             eps,
-            zero_centered: true,
+            zero_centered: false,
         });
         ops.push(GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() });
         ops.push(GraphOp::RmsNorm {
@@ -574,7 +663,7 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
             output: "h".into(),
             weight: "blk.{layer}.ffn_norm.weight".into(),
             eps,
-            zero_centered: true,
+            zero_centered: false,
         });
         ops.push(GraphOp::Linear {
             input: "h".into(),
@@ -597,31 +686,99 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
             up: "up".into(),
             output: "act".into(),
         });
-        ops.push(GraphOp::Linear {
-            input: "act".into(),
-            output: "ffn_out".into(),
-            weight: "blk.{layer}.ffn_down".into(),
-            bias: None,
-            out_features: h,
-            in_features: ff,
-        });
+        if is_moe {
+            ops.push(GraphOp::Linear {
+                input: "act".into(),
+                output: "m1".into(),
+                weight: "blk.{layer}.ffn_down".into(),
+                bias: None,
+                out_features: h,
+                in_features: ff,
+            });
+            ops.push(GraphOp::RmsNorm {
+                input: "m1".into(),
+                output: "m1".into(),
+                weight: "blk.{layer}.post_ffw_norm_1.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ops.push(GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "n2".into(),
+                weight: "blk.{layer}.pre_ffw_norm_2.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ops.push(GraphOp::MoeBlock {
+                input: "n2".into(),
+                output: "m2".into(),
+                router_weight: "blk.{layer}.ffn_gate_inp".into(),
+                gate_weight: String::new(),
+                up_weight: String::new(),
+                gate_up_weight: Some("blk.{layer}.ffn_gate_up_exps".into()),
+                down_weight: "blk.{layer}.ffn_down_exps".into(),
+                num_experts: cfg.n_expert,
+                top_k: cfg.n_expert_used,
+                intermediate_size: cfg.ff_expert,
+                norm_topk_prob: true,
+                gelu: true,
+                router_scale_weight: Some("blk.{layer}.ffn_gate_inp.scale".into()),
+                expert_scale_weight: Some("blk.{layer}.ffn_down_exps.scale".into()),
+                shared_gate_weight: None,
+                shared_up_weight: None,
+                shared_down_weight: None,
+                shared_expert_gate: None,
+            });
+            ops.push(GraphOp::RmsNorm {
+                input: "m2".into(),
+                output: "m2".into(),
+                weight: "blk.{layer}.post_ffw_norm_2.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ops.push(GraphOp::Add {
+                a: "m1".into(),
+                b: "m2".into(),
+                output: "ffn_out".into(),
+            });
+        } else {
+            ops.push(GraphOp::Linear {
+                input: "act".into(),
+                output: "ffn_out".into(),
+                weight: "blk.{layer}.ffn_down".into(),
+                bias: None,
+                out_features: h,
+                in_features: ff,
+            });
+        }
         ops.push(GraphOp::RmsNorm {
             input: "ffn_out".into(),
             output: "ffn_out".into(),
             weight: "blk.{layer}.post_ffw_norm.weight".into(),
             eps,
-            zero_centered: true,
+            zero_centered: false,
         });
         ops.push(GraphOp::Add {
             a: "x".into(),
             b: "ffn_out".into(),
             output: "x".into(),
         });
+        if has_out_scale {
+            ops.push(GraphOp::Scale {
+                input: "x".into(),
+                output: "x".into(),
+                factor: 1.0,
+                weight: Some("blk.{layer}.layer_output_scale.weight".into()),
+            });
+        }
         layer_templates.insert(tpl_name, ops);
     }
 
     let first_ff = cfg.ff.first().copied().unwrap_or(0);
     let first_nkv = cfg.n_head_kv.first().copied().unwrap_or(1);
+    let eos_token_ids = g
+        .and_then(|gg| crate::gemma4::tokenizer::stop_ids(gg).ok())
+        .unwrap_or_else(|| vec![cfg.eos]);
 
     ModelGraphSpec {
         schema_version: SCHEMA_VERSION,
@@ -637,7 +794,7 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
             intermediate_size: first_ff,
             rms_norm_eps: eps,
             max_position_embeddings: cfg.context_length,
-            eos_token_ids: vec![cfg.eos],
+            eos_token_ids,
             tie_word_embeddings: true,
         },
         rope: RopeSpec {
@@ -648,10 +805,12 @@ pub fn gemma4_spec_from_config(cfg: &crate::gemma4::config::Config) -> ModelGrap
         embeddings: EmbeddingsSpec {
             embed_tokens: "token_embd".into(),
             final_norm: "output_norm.weight".into(),
-            final_norm_zero_centered: true,
+            final_norm_zero_centered: false,
             lm_head: None,
             logit_scale: None,
             logit_softcap: (cfg.softcap > 0.0).then_some(cfg.softcap),
+            embed_scale: Some((h as f32).sqrt()),
+            embed_norm_eps: None,
         },
         skip_prefixes: vec![],
         layer_templates,
@@ -691,6 +850,7 @@ pub fn glimmer_spec_from_dims(
     max_position_embeddings: usize,
 ) -> ModelGraphSpec {
     let eps = 1e-5;
+    let post_eps = 1e-8;
     let build_layer = |is_local: bool| {
         let mut ops = vec![
             GraphOp::RmsNorm {
@@ -735,6 +895,7 @@ pub fn glimmer_spec_from_dims(
             GraphOp::QkNorm {
                 q: "q".into(),
                 k: "k".into(),
+                v: None,
                 q_weight: "blk.{layer}.attn_q_norm.weight".into(),
                 k_weight: "blk.{layer}.attn_k_norm.weight".into(),
                 head_dim,
@@ -752,6 +913,8 @@ pub fn glimmer_spec_from_dims(
                 num_q_heads,
                 num_kv_heads,
                 partial_rotary_factor: 1.0,
+                theta: None,
+                freqs_weight: None,
             });
         }
         ops.push(GraphOp::GqaAttention {
@@ -780,7 +943,7 @@ pub fn glimmer_spec_from_dims(
             input: "o".into(),
             output: "o".into(),
             weight: "blk.{layer}.post_attention_norm.weight".into(),
-            eps,
+            eps: post_eps,
             zero_centered: false,
         });
         ops.push(GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() });
@@ -824,7 +987,7 @@ pub fn glimmer_spec_from_dims(
             input: "ffn_out".into(),
             output: "ffn_out".into(),
             weight: "blk.{layer}.post_ffw_norm.weight".into(),
-            eps,
+            eps: post_eps,
             zero_centered: false,
         });
         ops.push(GraphOp::Add {
@@ -862,7 +1025,7 @@ pub fn glimmer_spec_from_dims(
         rope: RopeSpec {
             theta: 500_000.0,
             partial_rotary_factor: 1.0,
-            traditional: false,
+            traditional: true,
         },
         embeddings: EmbeddingsSpec {
             embed_tokens: "token_embd".into(),
@@ -871,6 +1034,474 @@ pub fn glimmer_spec_from_dims(
             lm_head: Some("output".into()),
             logit_scale: Some(0.19611613),
             logit_softcap: Some(20.0),
+            embed_scale: None,
+            embed_norm_eps: Some(eps),
+        },
+        skip_prefixes: vec![],
+        layer_templates,
+        layer_schedule,
+    }
+}
+
+/// Builds a [`ModelGraphSpec`] metadata descriptor from a GLM 5.3 Flash
+/// [`crate::glm53::config::Config`] (GGUF `glm5-next` or oMLX `glm5_next`).
+///
+/// The trunk executes on `Glm53GraphExec`; `num_layers` covers the trunk
+/// blocks (`cfg.n_trunk`) and `skip_prefixes` excludes the trailing MTP block
+/// when present.
+pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphSpec {
+    let mut eos_token_ids = Vec::with_capacity(3);
+    for id in [cfg.eos, cfg.eot, cfg.eom] {
+        if !eos_token_ids.contains(&id) {
+            eos_token_ids.push(id);
+        }
+    }
+    let mut layer_templates = BTreeMap::new();
+    layer_templates.insert("kda".into(), Vec::new());
+    layer_templates.insert("dsa".into(), Vec::new());
+    let layer_schedule: Vec<String> = cfg.kinds[..cfg.n_trunk]
+        .iter()
+        .map(|k| match k {
+            crate::glm53::config::LayerKind::Kda => "kda".into(),
+            crate::glm53::config::LayerKind::Dsa => "dsa".into(),
+        })
+        .collect();
+    let mut skip_prefixes = Vec::new();
+    for mtp in cfg.n_trunk..cfg.n_layer {
+        skip_prefixes.push(format!("blk.{mtp}."));
+    }
+    ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: "glm53-graph".into(),
+        arch_family: crate::glm53::config::ARCH.into(),
+        dims: ModelDims {
+            vocab_size: cfg.vocab,
+            hidden_size: cfg.hidden,
+            num_layers: cfg.n_trunk,
+            num_attention_heads: cfg.n_head,
+            num_key_value_heads: 1,
+            head_dim: cfg.key_dim,
+            intermediate_size: if cfg.n_expert > 0 {
+                cfg.ff_expert
+            } else {
+                cfg.ff_dense
+            },
+            rms_norm_eps: cfg.rms_eps,
+            max_position_embeddings: cfg.context_length,
+            eos_token_ids,
+            tie_word_embeddings: false,
+        },
+        rope: RopeSpec {
+            theta: 1_000_000.0,
+            partial_rotary_factor: 1.0,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("output".into()),
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+        },
+        skip_prefixes,
+        layer_templates,
+        layer_schedule,
+    }
+}
+
+/// Builds a [`ModelGraphSpec`] metadata descriptor from a DeepSeek V4 Flash
+/// [`crate::deepseek4::config::Config`] (GGUF `deepseek4` or oMLX
+/// `deepseek_v4`).
+///
+/// The template entries match the tensor names consumed by
+/// `Ds4GraphExec::extract_layer_names`.
+pub fn deepseek4_spec_from_config(
+    cfg: &crate::deepseek4::config::Config,
+) -> ModelGraphSpec {
+    let h = cfg.hidden;
+    let eps = cfg.rms_eps;
+    let make_ops = || {
+        vec![
+            GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "attn_norm".into(),
+                weight: "blk.{layer}.attn_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            },
+            GraphOp::Linear {
+                input: "attn_norm".into(),
+                output: "q_a".into(),
+                weight: "blk.{layer}.attn_q_a.weight".into(),
+                bias: None,
+                out_features: cfg.q_lora,
+                in_features: h,
+            },
+            GraphOp::Linear {
+                input: "q_a".into(),
+                output: "q_b".into(),
+                weight: "blk.{layer}.attn_q_b.weight".into(),
+                bias: None,
+                out_features: cfg.n_head * cfg.head_dim,
+                in_features: cfg.q_lora,
+            },
+            GraphOp::Linear {
+                input: "attn_norm".into(),
+                output: "kv".into(),
+                weight: "blk.{layer}.attn_kv.weight".into(),
+                bias: None,
+                out_features: cfg.head_dim,
+                in_features: h,
+            },
+            GraphOp::Linear {
+                input: "attn".into(),
+                output: "out_a".into(),
+                weight: "blk.{layer}.attn_output_a.weight".into(),
+                bias: None,
+                out_features: cfg.o_groups * cfg.o_lora,
+                in_features: cfg.n_head * cfg.head_dim,
+            },
+            GraphOp::Linear {
+                input: "out_a".into(),
+                output: "out_b".into(),
+                weight: "blk.{layer}.attn_output_b.weight".into(),
+                bias: None,
+                out_features: h,
+                in_features: cfg.o_groups * cfg.o_lora,
+            },
+            GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "ffn_norm".into(),
+                weight: "blk.{layer}.ffn_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            },
+            GraphOp::MoeBlock {
+                input: "ffn_norm".into(),
+                output: "ffn_out".into(),
+                router_weight: "blk.{layer}.ffn_gate_inp.weight".into(),
+                gate_weight: "blk.{layer}.ffn_gate_exps.weight".into(),
+                up_weight: "blk.{layer}.ffn_up_exps.weight".into(),
+                gate_up_weight: None,
+                down_weight: "blk.{layer}.ffn_down_exps.weight".into(),
+                num_experts: cfg.n_expert,
+                top_k: cfg.n_expert_used,
+                intermediate_size: cfg.ff_expert,
+                norm_topk_prob: true,
+                gelu: false,
+                router_scale_weight: None,
+                expert_scale_weight: None,
+                shared_gate_weight: Some("blk.{layer}.ffn_gate_shexp.weight".into()),
+                shared_up_weight: Some("blk.{layer}.ffn_up_shexp.weight".into()),
+                shared_down_weight: Some("blk.{layer}.ffn_down_shexp.weight".into()),
+                shared_expert_gate: None,
+            },
+        ]
+    };
+    let mut layer_templates = BTreeMap::new();
+    let mut layer_schedule = Vec::with_capacity(cfg.n_layer);
+    for il in 0..cfg.n_layer {
+        let ratio = cfg.compress_ratios.get(il).copied().unwrap_or(0);
+        let tpl = match ratio {
+            0 => "window",
+            r => {
+                let name = format!("compress{r}");
+                if !layer_templates.contains_key(&name) {
+                    layer_templates.insert(name.clone(), make_ops());
+                }
+                layer_schedule.push(name);
+                continue;
+            }
+        };
+        if !layer_templates.contains_key(tpl) {
+            layer_templates.insert(tpl.into(), make_ops());
+        }
+        layer_schedule.push(tpl.into());
+    }
+    let partial =
+        if cfg.head_dim > 0 { cfg.n_rot as f32 / cfg.head_dim as f32 } else { 1.0 };
+    ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: "deepseek4-graph".into(),
+        arch_family: crate::deepseek4::config::ARCH.into(),
+        dims: ModelDims {
+            vocab_size: cfg.vocab,
+            hidden_size: h,
+            num_layers: cfg.n_layer,
+            num_attention_heads: cfg.n_head,
+            num_key_value_heads: 1,
+            head_dim: cfg.head_dim,
+            intermediate_size: cfg.ff_expert,
+            rms_norm_eps: eps,
+            max_position_embeddings: cfg.context_length,
+            eos_token_ids: vec![cfg.eos],
+            tie_word_embeddings: false,
+        },
+        rope: RopeSpec {
+            theta: cfg.rope_base,
+            partial_rotary_factor: partial,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("output".into()),
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+        },
+        skip_prefixes: vec![],
+        layer_templates,
+        layer_schedule,
+    }
+}
+
+/// Builds a [`ModelGraphSpec`] metadata descriptor from a Qwen3.8-Flash-Next /
+/// Qwen4-35B-A3B [`crate::qwen4exp::config::Qwen4ExpConfig`] (GGUF `qwen4exp`).
+///
+/// The template entries match the tensor names consumed by
+/// `Qwen4ExpGraphExec::extract_layer_names`.
+pub fn qwen4exp_spec_from_config(
+    cfg: &crate::qwen4exp::config::Qwen4ExpConfig,
+) -> ModelGraphSpec {
+    let h = cfg.hidden_size;
+    let eps = cfg.rms_norm_eps;
+    let nq = cfg.num_attention_heads;
+    let nkv = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let moe_op = || GraphOp::MoeBlock {
+        input: "h".into(),
+        output: "ffn_out".into(),
+        router_weight: "blk.{layer}.ffn_gate_inp.weight".into(),
+        gate_weight: "blk.{layer}.ffn_gate_exps.weight".into(),
+        up_weight: "blk.{layer}.ffn_up_exps.weight".into(),
+        gate_up_weight: None,
+        down_weight: "blk.{layer}.ffn_down_exps.weight".into(),
+        num_experts: cfg.num_experts,
+        top_k: cfg.num_experts_per_tok,
+        intermediate_size: cfg.moe_intermediate_size,
+        norm_topk_prob: cfg.norm_topk_prob,
+        gelu: false,
+        router_scale_weight: None,
+        expert_scale_weight: None,
+        shared_gate_weight: (cfg.shared_expert_intermediate_size > 0)
+            .then(|| "blk.{layer}.ffn_gate_shexp.weight".into()),
+        shared_up_weight: (cfg.shared_expert_intermediate_size > 0)
+            .then(|| "blk.{layer}.ffn_up_shexp.weight".into()),
+        shared_down_weight: (cfg.shared_expert_intermediate_size > 0)
+            .then(|| "blk.{layer}.ffn_down_shexp.weight".into()),
+        shared_expert_gate: None,
+    };
+    let gdn_ops = vec![
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "blk.{layer}.hc_attn_norm.weight".into(),
+            eps,
+            zero_centered: true,
+        },
+        GraphOp::GqaAttention {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            output: "attn".into(),
+            num_q_heads: cfg.linear_num_value_heads,
+            num_kv_heads: cfg.linear_num_key_heads,
+            head_dim: cfg.linear_value_head_dim,
+            scale: None,
+            sliding_window: None,
+            logit_softcap: None,
+            gate: None,
+            kv_source_layer: None,
+        },
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "blk.{layer}.hc_ffn_norm.weight".into(),
+            eps,
+            zero_centered: true,
+        },
+        moe_op(),
+    ];
+    let attn_ops = vec![
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "blk.{layer}.hc_attn_norm.weight".into(),
+            eps,
+            zero_centered: true,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "q".into(),
+            weight: "blk.{layer}.attn_q.weight".into(),
+            bias: None,
+            out_features: nq * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "k".into(),
+            weight: "blk.{layer}.attn_k.weight".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "v".into(),
+            weight: "blk.{layer}.attn_v.weight".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::QkNorm {
+            q: "q".into(),
+            k: "k".into(),
+            v: None,
+            q_weight: "blk.{layer}.attn_q_norm.weight".into(),
+            k_weight: "blk.{layer}.attn_k_norm.weight".into(),
+            head_dim: hd,
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            eps,
+            zero_centered: true,
+        },
+        GraphOp::GqaAttention {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            output: "attn".into(),
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            scale: None,
+            sliding_window: None,
+            logit_softcap: None,
+            gate: None,
+            kv_source_layer: None,
+        },
+        GraphOp::Linear {
+            input: "attn".into(),
+            output: "o".into(),
+            weight: "blk.{layer}.attn_output.weight".into(),
+            bias: None,
+            out_features: h,
+            in_features: nq * hd,
+        },
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "blk.{layer}.hc_ffn_norm.weight".into(),
+            eps,
+            zero_centered: true,
+        },
+        moe_op(),
+    ];
+    let mut layer_templates = BTreeMap::new();
+    layer_templates.insert("gdn".into(), gdn_ops);
+    layer_templates.insert("full_attn".into(), attn_ops);
+    let layer_schedule = cfg
+        .layer_types
+        .iter()
+        .map(|lt| match lt {
+            crate::qwen4exp::config::LayerType::LinearAttention => "gdn".into(),
+            crate::qwen4exp::config::LayerType::FullAttention => "full_attn".into(),
+        })
+        .collect();
+    ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: "qwen4exp-graph".into(),
+        arch_family: crate::qwen4exp::gguf::ARCH.into(),
+        dims: ModelDims {
+            vocab_size: cfg.vocab_size,
+            hidden_size: h,
+            num_layers: cfg.num_hidden_layers,
+            num_attention_heads: nq,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            intermediate_size: cfg.moe_intermediate_size,
+            rms_norm_eps: eps,
+            max_position_embeddings: cfg.max_position_embeddings,
+            eos_token_ids: cfg.eos_token_id.as_vec(),
+            tie_word_embeddings: false,
+        },
+        rope: RopeSpec {
+            theta: cfg.rope_parameters.rope_theta,
+            partial_rotary_factor: cfg.rope_parameters.partial_rotary_factor,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd.weight".into(),
+            final_norm: "output_hc_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("output.weight".into()),
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+        },
+        skip_prefixes: vec![],
+        layer_templates,
+        layer_schedule,
+    }
+}
+
+/// Builds a [`ModelGraphSpec`] metadata descriptor from an Inkling 2 /
+/// Inkling 2 Loop [`crate::inkling2::config::Config`] (GGUF `inkling2_loop`
+/// or `inkling2`).
+pub fn inkling2_spec_from_config(
+    cfg: &crate::inkling2::config::Config,
+) -> ModelGraphSpec {
+    let mut eos_token_ids = vec![cfg.eos];
+    if cfg.pad != cfg.eos {
+        eos_token_ids.push(cfg.pad);
+    }
+    let mut layer_templates = BTreeMap::new();
+    layer_templates.insert("swa".into(), Vec::new());
+    layer_templates.insert("global".into(), Vec::new());
+    let layer_schedule = cfg
+        .swa
+        .iter()
+        .map(|&is_swa| if is_swa { "swa".into() } else { "global".into() })
+        .collect();
+    ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: format!("{}-graph", cfg.arch),
+        arch_family: cfg.arch.clone(),
+        dims: ModelDims {
+            vocab_size: cfg.vocab_unpadded,
+            hidden_size: cfg.hidden,
+            num_layers: cfg.n_phys,
+            num_attention_heads: cfg.n_head.first().copied().unwrap_or(1),
+            num_key_value_heads: cfg.n_head_kv.first().copied().unwrap_or(1),
+            head_dim: cfg.head_dim,
+            intermediate_size: cfg.ff_expert,
+            rms_norm_eps: cfg.rms_eps,
+            max_position_embeddings: cfg.context_length,
+            eos_token_ids,
+            tie_word_embeddings: false,
+        },
+        rope: RopeSpec {
+            theta: 10_000.0,
+            partial_rotary_factor: 0.0,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("output".into()),
+            logit_scale: None,
+            logit_softcap: (cfg.final_logit_softcapping > 0.0)
+                .then_some(cfg.final_logit_softcapping),
+            embed_scale: None,
+            embed_norm_eps: Some(cfg.rms_eps),
         },
         skip_prefixes: vec![],
         layer_templates,
@@ -977,6 +1608,8 @@ pub fn example_squared_relu_spec() -> ModelGraphSpec {
             lm_head: None,
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec![],
         layer_templates,

@@ -1,0 +1,3715 @@
+//! Standalone Graph IR execution engine for validated Inkling 2 Mini
+//! [`ModelGraphSpec`]s (`inkling2_loop` / `inkling2` GGUF).
+//!
+//! This module drives Lily's native Inkling 2 and GLM 5.3 Vulkan kernels
+//! directly from [`crate::inkling2::config::Config`] metadata and a validated
+//! [`ModelGraphSpec`], with zero dependency on `crate::inkling2::Inkling2Model`
+//! or `crate::inkling2::engine`.
+//!
+//! All M5 Max and M4 fast paths from the dedicated Inkling 2 backend are
+//! preserved verbatim:
+//! - Zero-copy `gguf::Mapped::map` loading across `Mainline`, `Unsloth`, and
+//!   `None` loop layouts, validated via `crate::inkling2::schema::validate`.
+//! - 24 physical layers / 48 logical visits loop schedule with rank-64
+//!   cross-pass controllers (`ctrl_full3_norm` / `ctrl_full_norm` on MU GPUs,
+//!   `ctrl_down_prefill_bf16_m8` / `ctrl_blend_prefill_bf16_m8` on M8 GPUs,
+//!   `ctrl_down3_f32` / `ctrl_blend3_f32` / `ctrl_down_f32` / `ctrl_blend_f32`
+//!   otherwise).
+//! - Block attention-residual mixing (`attn_res_mix_fused` /
+//!   `attn_res_mix_q3_norm`) with precomputed GPU pointer tables.
+//! - 4 causal short-convolutions per visit (`wo_sconv4_bf16_rows` on Linux,
+//!   `short_conv_prefill` + `short_conv_hist_update` overlap on prefill,
+//!   `short_conv_fused` on decode/batch).
+//! - Relative-position bias + zero sink + L2 clip + log-scale tau attention
+//!   (`kv_prep_prefill` / `kv_prep_dyn` + `attention_mu*` / `attention_m8*` /
+//!   `attention_split_inner` / `attention_fused` + `combine_sessions`).
+//! - Fused `[gate; up]` MoE with SITU activation, optional per-expert scales,
+//!   and sigmoid/bias top-k routing (`router_bucket_ex` +
+//!   `moe_grouped_mu_slotted` / `moe_grouped_sgemm_slotted` / `moe_down_rows` /
+//!   `moe_down_m4_ex` / `moe_sum_sconv`).
+//! - `inkling2::softcap` projecting `vocab_padded -> vocab_unpadded`.
+//! - `PREFILL_CHUNK = 1024` on MU / M8 GPUs (`256` fallback) and continuous
+//!   batching via [`crate::engine::rows`].
+
+use std::borrow::Cow;
+use std::io::Read;
+use std::rc::Rc;
+
+use anyhow::{Context as _, Result, bail, ensure};
+
+use crate::engine::cache::{Ring, host_copy};
+use crate::engine::{
+    CountsSlot, PrefixVisitor, Segment, checkpoint, expect_layout_end, rows, scheduling,
+};
+use crate::gguf::{GgmlType, Gguf, Mapped};
+use crate::graph_ir::spec::ModelGraphSpec;
+use crate::inkling2::config::{ARCH_LOOP, ARCH_PLAIN, Config, LoopLayout};
+use crate::inkling2::{schema, tokenizer};
+use crate::kernels::glm53::{self as k, QWeight};
+use crate::kernels::inkling2 as ik;
+use crate::kernels::projection::{ProjectionRows, compatible_groups, gemv_chunks};
+use crate::kernels::sample::SamplerScratch;
+use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, Param, PendingPass};
+use crate::tensor::{DType, Tensor};
+
+/// Rows per chunk during prompt prefill on GPUs with 16x16 matrix units or
+/// 8x8x8 FP16 cooperative matrices (amortizes expert weight loads).
+pub(crate) const PREFILL_CHUNK: usize = 1024;
+
+/// Rows per chunk during prompt prefill on GPUs without cooperative-matrix
+/// grouped MoE support.
+pub(crate) const PREFILL_CHUNK_FALLBACK: usize = 256;
+
+/// Split prompts here to bound write-ahead space and the relative-bias table
+/// even when prefill runs a larger chunk.
+pub(crate) const ATTN_ROWS: usize = 256;
+
+/// Longest context supported by Inkling 2 attention kernels.
+pub(crate) const MAX_SEQ: usize = crate::kernels::attention::MAX_SEQ;
+
+/// Extra rows reserved past context for lookahead.
+pub(crate) const LOOKAHEAD: usize = 8;
+
+/// Maximum rows taking the split-K decode/batch attention path.
+const ATTN_SPLIT_MAX_ROWS: usize = 8;
+
+fn capacity_cap(context: usize) -> usize {
+    (context + LOOKAHEAD).min(MAX_SEQ)
+}
+
+fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
+    if let Some(&t) = tokens.iter().find(|&&t| t as usize >= vocab) {
+        bail!("token id {t} is outside vocabulary of {vocab}");
+    }
+    Ok(())
+}
+
+fn write_u32s(t: &Tensor, words: &[u32]) -> Result<()> {
+    ensure!(
+        t.dtype() == DType::U32 && t.numel() >= words.len(),
+        "word buffer of {} {:?} cannot hold {} u32s",
+        t.numel(),
+        t.dtype(),
+        words.len()
+    );
+    t.view(0, &[words.len()])?.write_bytes(bytemuck::cast_slice(words))
+}
+
+fn view_f32(mapped: &Mapped, name: &str) -> Result<Tensor> {
+    let (buf, at, info) = mapped.get(name)?;
+    ensure!(info.ty == GgmlType::F32, "tensor {name} expected F32, got {:?}", info.ty);
+    ensure!(at.is_multiple_of(4), "tensor {name} offset {at} not 4-byte aligned");
+    let shape: Vec<usize> = info.dims.iter().rev().map(|&d| d as usize).collect();
+    let whole = Tensor::from_buffer(buf.clone(), &[buf.length() / 4], DType::F32)?;
+    whole.view(*at / 4, &shape)
+}
+
+fn copy_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let info = g.tensor(name).with_context(|| format!("missing tensor {name}"))?;
+    let mut file = std::fs::File::open(&g.path)?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(info.offset))?;
+    let mut raw = vec![0u8; info.bytes as usize];
+    file.read_exact(&mut raw)?;
+    let mut out = vec![0.0f32; info.row_len() * info.rows()];
+    crate::gguf::dequantize(info.ty, &raw, &mut out)?;
+    Ok(out)
+}
+
+fn recurrent_bytes_for_rows(cfg: &Config, swa_slots: usize) -> usize {
+    let hist_len = cfg.sconv_l_cache - 1;
+    (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            let kw = cfg.kv_width(p);
+            let h = cfg.hidden;
+            let sconv = 4 * hist_len * (2 * kw + 2 * h);
+            let ring = if cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
+            sconv + ring
+        })
+        .sum()
+}
+
+fn recurrent_bytes_for_cfg(cfg: &Config) -> usize {
+    recurrent_bytes_for_rows(cfg, cfg.window + ATTN_ROWS)
+}
+
+fn snapshot_bytes_for_cfg(cfg: &Config, pos: usize) -> usize {
+    recurrent_bytes_for_rows(cfg, pos.min(cfg.window))
+}
+
+fn linear(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    rows: usize,
+) -> Result<()> {
+    if w.mlx.is_some() {
+        return k::gemv(ctx, pass, w, x, y, rows);
+    }
+    if ctx.matrix_units()
+        && w.ty == GgmlType::Bf16
+        && w.cols.is_multiple_of(64)
+        && rows <= 16
+    {
+        return k::gemv_cmat_bf16_sets(ctx, pass, &[(w, y)], x, rows);
+    }
+    if rows <= k::GemvMode::Standard.max_rows_for(ctx, w) {
+        k::GemvMode::Standard.sets_chunked(ctx, pass, &[(w, y)], x, rows)
+    } else if rows > 12 && w.cols.is_multiple_of(64) {
+        if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
+            k::gemm_bf16_m8(ctx, pass, w, x, y, rows)
+        } else {
+            k::gemm(ctx, pass, w, x, y, rows)
+        }
+    } else {
+        gemv_chunks(&[(w, y)], x, rows, k::gemv_max_rows(w.ty), |group, xv, _, m| {
+            k::gemv(ctx, pass, w, xv, group[0].1, m)
+        })
+    }
+}
+
+fn linear_bx(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    xb: Option<&Tensor>,
+    y: &Tensor,
+    rows: usize,
+) -> Result<()> {
+    // 256-row `gemm_bx` needs enough N-tiles to saturate the GPU; narrow
+    // projections (ctrl.down N=64, router N=128, sinks N=24) get 4x more
+    // workgroups and skip the BF16 copy on 64-row `gemm`.
+    if rows > 16
+        && w.rows >= 256
+        && ctx.matrix_units()
+        && k::gemm_bx_takes(w)
+        && let Some(xb) = xb
+    {
+        k::to_bf16(ctx, pass, x, xb, rows * w.cols)?;
+        pass.memory_barrier()?;
+        return k::gemm_bx(ctx, pass, w, xb, y, rows);
+    }
+    linear(ctx, pass, w, x, y, rows)
+}
+
+fn linear_multi_bx(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    xb: Option<&Tensor>,
+    sets: &[(&QWeight, &Tensor)],
+    rows: usize,
+) -> Result<()> {
+    let policy = ProjectionRows { len: rows, gemv_limit: 16 };
+    if rows > policy.gemv_limit
+        && let Some(xb) = xb
+        && let Some((first_w, _)) =
+            sets.iter().find(|(w, _)| w.rows >= 256 && k::gemm_bx_takes(w))
+        && let Some(xb) = policy.prepare(ctx, pass, x, first_w.cols, xb)?
+    {
+        for &(w, y) in sets {
+            if k::gemm_bx_takes(w) && w.cols == first_w.cols {
+                k::gemm_bx(ctx, pass, w, xb, y, rows)?;
+            } else {
+                linear(ctx, pass, w, x, y, rows)?;
+            }
+        }
+        return Ok(());
+    }
+    linear_multi(ctx, pass, x, sets, rows)
+}
+
+fn linear_multi(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    rows: usize,
+) -> Result<()> {
+    compatible_groups(sets, |group| {
+        let w = group[0].0;
+        if w.mlx.is_some() {
+            for &(gw, gy) in group {
+                k::gemv(ctx, pass, gw, x, gy, rows)?;
+            }
+            return Ok(());
+        }
+        let cmat = ctx.matrix_units() && w.cols.is_multiple_of(64) && rows <= 16;
+        let x3 = !ctx.matrix_units() && w.cols.is_multiple_of(8) && rows <= 8;
+        if w.ty == GgmlType::Bf16 && (cmat || x3) {
+            let mut triples = [(w, group[0].1, 0); 8];
+            for (binding, &(w, y)) in triples.iter_mut().zip(group) {
+                *binding = (w, y, 0);
+            }
+            let batch = &triples[..group.len()];
+            if cmat {
+                k::gemv_cmat_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)
+            } else {
+                k::gemv_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)
+            }
+        } else if rows <= k::gemv_max_rows(w.ty) {
+            for batch in group.chunks(4) {
+                if let &[(w, y)] = batch {
+                    k::gemv(ctx, pass, w, x, y, rows)?;
+                } else {
+                    k::gemv_sets(ctx, pass, batch, x, rows)?;
+                }
+            }
+            Ok(())
+        } else if rows <= k::GEMV_MAX_ROWS_VERIFY {
+            let mut eligible: Vec<(&QWeight, &Tensor)> = Vec::new();
+            let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
+            for &(gw, gy) in group {
+                if rows <= k::GemvMode::Standard.max_rows_for(ctx, gw) {
+                    eligible.push((gw, gy));
+                } else {
+                    rest.push((gw, gy));
+                }
+            }
+            for batch in eligible.chunks(4) {
+                k::GemvMode::Standard.sets_chunked(ctx, pass, batch, x, rows)?;
+            }
+            for &(gw, gy) in &rest {
+                linear(ctx, pass, gw, x, gy, rows)?;
+            }
+            Ok(())
+        } else {
+            for &(w, y) in group {
+                linear(ctx, pass, w, x, y, rows)?;
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Rank-64 cross-pass controller weights for one of `(q, k, v, ffn)`.
+struct LoopCtrlW {
+    down: QWeight,
+    gain: QWeight,
+    forget: QWeight,
+}
+
+/// Loop core weights for physical layers in `loop_start..loop_end`.
+struct LoopCoreW {
+    msg_query: Tensor,
+    ctrl: [LoopCtrlW; 4],
+}
+
+struct LayerW {
+    is_swa: bool,
+    attn_norm: Option<Tensor>,
+    attn_q_inp_norm: Option<Tensor>,
+    attn_k_inp_norm: Option<Tensor>,
+    attn_v_inp_norm: Option<Tensor>,
+    wq: QWeight,
+    wk: QWeight,
+    wv: QWeight,
+    wo: QWeight,
+    attn_gate: QWeight,
+    attn_q_clip: Tensor,
+    attn_sink_proj: QWeight,
+    attn_rel: QWeight,
+    attn_rel_bias: QWeight,
+    attn_rel_clip: Tensor,
+    attn_k_conv: Tensor,
+    attn_v_conv: Tensor,
+    attn_k_conv_proj: Option<QWeight>,
+    attn_v_conv_proj: Option<QWeight>,
+    attn_post_conv: Tensor,
+    ffn_post_conv: Tensor,
+    attn_res_query: Option<Tensor>,
+    ffn_res_query: Tensor,
+    ffn_norm: Tensor,
+    router: QWeight,
+    exp_probs_b: Option<Tensor>,
+    gate_up_exps: QWeight,
+    gate_up_scale: Option<Tensor>,
+    down_exps: QWeight,
+    down_scale: Option<Tensor>,
+    loop_core: Option<LoopCoreW>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopAction {
+    None,
+    SavePrelude,
+    RestorePrelude,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VisitPlan {
+    loop_action: LoopAction,
+    msg_ptrs: Option<(usize, usize)>,
+    attn_ptrs: Option<(usize, usize)>,
+    block_save_idx: Option<usize>,
+    ffn_ptrs: (usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct ExecRun<'a> {
+    state: &'a Inkling2GraphState,
+    offset: usize,
+    len: usize,
+}
+
+impl ExecRun<'_> {
+    fn packed<'t>(&self, t: &'t Tensor, width: usize) -> Result<Cow<'t, Tensor>> {
+        if self.offset == 0 {
+            Ok(Cow::Borrowed(t))
+        } else {
+            Ok(Cow::Owned(t.view(self.offset * width, &[self.len * width])?))
+        }
+    }
+}
+
+struct ExecLayout<'a> {
+    runs: Vec<ExecRun<'a>>,
+    total_len: usize,
+    sessions: bool,
+}
+
+impl<'a> ExecLayout<'a> {
+    fn sequence(state: &'a Inkling2GraphState, len: usize) -> Self {
+        Self {
+            runs: vec![ExecRun { state, offset: 0, len }],
+            total_len: len,
+            sessions: false,
+        }
+    }
+
+    fn from_rows_layout(layout: &rows::Layout<'a, Inkling2GraphState>) -> Self {
+        let sessions = matches!(layout, rows::Layout::Sessions(_));
+        let runs: Vec<ExecRun<'a>> = layout
+            .runs()
+            .map(|r| ExecRun { state: r.state, offset: r.offset, len: r.len })
+            .collect();
+        let total_len = layout.len();
+        Self { runs, total_len, sessions }
+    }
+
+    fn state_at(&self, row: usize) -> &'a Inkling2GraphState {
+        let mut rem = row;
+        for r in &self.runs {
+            if rem < r.len {
+                return r.state;
+            }
+            rem -= r.len;
+        }
+        unreachable!("packed row {row} outside ExecLayout of len {}", self.total_len)
+    }
+
+    fn chunks(&self, limit: usize) -> Vec<(ExecRun<'a>, usize)> {
+        let mut out = Vec::new();
+        for &run in &self.runs {
+            let mut within = 0;
+            while within < run.len {
+                let n = (run.len - within).min(limit);
+                out.push((
+                    ExecRun { state: run.state, offset: run.offset + within, len: n },
+                    within,
+                ));
+                within += n;
+            }
+        }
+        out
+    }
+}
+
+/// Standalone Inkling 2 Mini execution engine driven by a validated
+/// [`ModelGraphSpec`].
+pub(crate) struct Inkling2GraphExec {
+    cfg: Config,
+    checkpoint_id: String,
+    mapped: Mapped,
+    stop_ids: Vec<u32>,
+    tok_embd: QWeight,
+    tok_norm: Tensor,
+    output: QWeight,
+    output_norm: Tensor,
+    output_res_query: Tensor,
+    layers: Vec<LayerW>,
+    schedule: Vec<(usize, usize, usize)>,
+    prefill_rows: usize,
+    context_cap: usize,
+}
+
+impl Inkling2GraphExec {
+    /// Opens and zero-copy maps an Inkling 2 / Inkling 2 Loop GGUF across
+    /// `Mainline`, `Unsloth`, and `None` loop layouts.
+    pub(crate) fn load_gguf(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+    ) -> Result<Self> {
+        ensure!(
+            spec.arch_family == ARCH_LOOP || spec.arch_family == ARCH_PLAIN,
+            "Inkling2GraphExec expected arch_family {ARCH_LOOP:?} or {ARCH_PLAIN:?}, got {:?}",
+            spec.arch_family
+        );
+        let cfg = Config::from_gguf(gguf)?;
+        schema::validate(gguf, &cfg)?;
+        ensure!(
+            spec.dims.hidden_size == cfg.hidden,
+            "spec hidden_size {} does not match GGUF {}",
+            spec.dims.hidden_size,
+            cfg.hidden
+        );
+        ensure!(
+            spec.dims.vocab_size == cfg.vocab_padded
+                || spec.dims.vocab_size == cfg.vocab_unpadded,
+            "spec vocab_size {} does not match GGUF ({}/{})",
+            spec.dims.vocab_size,
+            cfg.vocab_unpadded,
+            cfg.vocab_padded
+        );
+        ensure!(
+            spec.dims.num_layers == cfg.n_phys || spec.dims.num_layers == cfg.n_visits,
+            "spec num_layers {} does not match GGUF (n_phys={}, n_visits={})",
+            spec.dims.num_layers,
+            cfg.n_phys,
+            cfg.n_visits
+        );
+
+        let generation = checkpoint::file_generation(&gguf.path)?;
+        let mapped = Mapped::map(ctx, gguf)?;
+
+        let tok_embd = mapped.q("token_embd.weight")?;
+        let tok_norm = view_f32(&mapped, "token_embd_norm.weight")?;
+        let output = mapped.q("output.weight")?;
+        let output_norm = view_f32(&mapped, "output_norm.weight")?;
+        let output_res_query = view_f32(&mapped, "output_res_query.weight")?;
+
+        let unsloth_loop_q = if cfg.loop_layout == LoopLayout::Unsloth {
+            Some((
+                copy_f32(gguf, "loop_res_query.weight")?,
+                copy_f32(gguf, "loop_kv_res_query.weight")?,
+            ))
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(cfg.n_phys);
+        for i in 0..cfg.n_phys {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let is_swa = cfg.swa[i];
+            let loop_core = if cfg.loop_count > 1
+                && i >= cfg.loop_start
+                && i < cfg.loop_end
+            {
+                let (msg_query, names) = match cfg.loop_layout {
+                    LoopLayout::Mainline => (
+                        view_f32(&mapped, &n("loop_msg_query.weight"))?,
+                        [
+                            (
+                                "loop_q_ctrl_down.weight",
+                                "loop_q_ctrl_gain.weight",
+                                "loop_q_ctrl_forget.weight",
+                            ),
+                            (
+                                "loop_k_ctrl_down.weight",
+                                "loop_k_ctrl_gain.weight",
+                                "loop_k_ctrl_forget.weight",
+                            ),
+                            (
+                                "loop_v_ctrl_down.weight",
+                                "loop_v_ctrl_gain.weight",
+                                "loop_v_ctrl_forget.weight",
+                            ),
+                            (
+                                "loop_ffn_ctrl_down.weight",
+                                "loop_ffn_ctrl_gain.weight",
+                                "loop_ffn_ctrl_forget.weight",
+                            ),
+                        ],
+                    ),
+                    LoopLayout::Unsloth => {
+                        let (res_q, kv_q) = unsloth_loop_q
+                            .as_ref()
+                            .context("missing Unsloth loop query tensors")?;
+                        let h = cfg.hidden;
+                        let c = i - cfg.loop_start;
+                        let mut packed = Vec::with_capacity(4 * h);
+                        packed.extend_from_slice(&res_q[(2 * c) * h..(2 * c + 1) * h]);
+                        packed.extend_from_slice(&kv_q[(2 * c) * h..(2 * c + 1) * h]);
+                        packed
+                            .extend_from_slice(&kv_q[(2 * c + 1) * h..(2 * c + 2) * h]);
+                        packed.extend_from_slice(
+                            &res_q[(2 * c + 1) * h..(2 * c + 2) * h],
+                        );
+                        (
+                            Tensor::from_f32(ctx, &packed, &[4, h])?,
+                            [
+                                (
+                                    "loop_attn_down.weight",
+                                    "loop_attn_gain.weight",
+                                    "loop_attn_forget.weight",
+                                ),
+                                (
+                                    "loop_k_down.weight",
+                                    "loop_k_gain.weight",
+                                    "loop_k_forget.weight",
+                                ),
+                                (
+                                    "loop_v_down.weight",
+                                    "loop_v_gain.weight",
+                                    "loop_v_forget.weight",
+                                ),
+                                (
+                                    "loop_mlp_down.weight",
+                                    "loop_mlp_gain.weight",
+                                    "loop_mlp_forget.weight",
+                                ),
+                            ],
+                        )
+                    }
+                    LoopLayout::None => unreachable!(),
+                };
+                let [c0, c1, c2, c3] = [0, 1, 2, 3].map(|m| {
+                    let (d, gn, fg) = names[m];
+                    Ok::<_, anyhow::Error>(LoopCtrlW {
+                        down: mapped.q(&n(d))?,
+                        gain: mapped.q(&n(gn))?,
+                        forget: mapped.q(&n(fg))?,
+                    })
+                });
+                Some(LoopCoreW { msg_query, ctrl: [c0?, c1?, c2?, c3?] })
+            } else {
+                None
+            };
+
+            layers.push(LayerW {
+                is_swa,
+                attn_norm: is_swa
+                    .then(|| view_f32(&mapped, &n("attn_norm.weight")))
+                    .transpose()?,
+                attn_q_inp_norm: (!is_swa)
+                    .then(|| view_f32(&mapped, &n("attn_q_inp_norm.weight")))
+                    .transpose()?,
+                attn_k_inp_norm: (!is_swa)
+                    .then(|| view_f32(&mapped, &n("attn_k_inp_norm.weight")))
+                    .transpose()?,
+                attn_v_inp_norm: (!is_swa)
+                    .then(|| view_f32(&mapped, &n("attn_v_inp_norm.weight")))
+                    .transpose()?,
+                wq: mapped.q(&n("attn_q.weight"))?,
+                wk: mapped.q(&n("attn_k.weight"))?,
+                wv: mapped.q(&n("attn_v.weight"))?,
+                wo: mapped.q(&n("attn_output.weight"))?,
+                attn_gate: mapped.q(&n("attn_gate.weight"))?,
+                attn_q_clip: view_f32(&mapped, &n("attn_q_clip.weight"))?,
+                attn_sink_proj: mapped.q(&n("attn_sink_proj.weight"))?,
+                attn_rel: mapped.q(&n("attn_rel.weight"))?,
+                attn_rel_bias: mapped.q(&n("attn_rel_bias.weight"))?,
+                attn_rel_clip: view_f32(&mapped, &n("attn_rel_clip.weight"))?,
+                attn_k_conv: view_f32(&mapped, &n("attn_k_conv.weight"))?,
+                attn_v_conv: view_f32(&mapped, &n("attn_v_conv.weight"))?,
+                attn_k_conv_proj: (!is_swa)
+                    .then(|| mapped.q(&n("attn_k_conv_proj.weight")))
+                    .transpose()?,
+                attn_v_conv_proj: (!is_swa)
+                    .then(|| mapped.q(&n("attn_v_conv_proj.weight")))
+                    .transpose()?,
+                attn_post_conv: view_f32(&mapped, &n("attn_post_conv.weight"))?,
+                ffn_post_conv: view_f32(&mapped, &n("ffn_post_conv.weight"))?,
+                attn_res_query: (i > 0)
+                    .then(|| view_f32(&mapped, &n("attn_res_query.weight")))
+                    .transpose()?,
+                ffn_res_query: view_f32(&mapped, &n("ffn_res_query.weight"))?,
+                ffn_norm: view_f32(&mapped, &n("ffn_norm.weight"))?,
+                router: mapped.q(&n("ffn_gate_inp.weight"))?,
+                exp_probs_b: gguf
+                    .tensor(&n("exp_probs_b.bias"))
+                    .is_some()
+                    .then(|| view_f32(&mapped, &n("exp_probs_b.bias")))
+                    .transpose()?,
+                gate_up_exps: mapped.q(&n("ffn_gate_up_exps.weight"))?,
+                gate_up_scale: gguf
+                    .tensor(&n("ffn_gate_up_exps.scale"))
+                    .is_some()
+                    .then(|| view_f32(&mapped, &n("ffn_gate_up_exps.scale")))
+                    .transpose()?,
+                down_exps: mapped.q(&n("ffn_down_exps.weight"))?,
+                down_scale: gguf
+                    .tensor(&n("ffn_down_exps.scale"))
+                    .is_some()
+                    .then(|| view_f32(&mapped, &n("ffn_down_exps.scale")))
+                    .transpose()?,
+                loop_core,
+            });
+        }
+
+        let schedule = cfg.schedule();
+        let checkpoint_id = checkpoint::checkpoint_identity(gguf, &generation)?;
+        #[cfg(target_os = "linux")]
+        let checkpoint_id =
+            format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+        let prefill_rows = if ctx.matrix_units() || ctx.matrix8_f16() {
+            PREFILL_CHUNK
+        } else {
+            PREFILL_CHUNK_FALLBACK
+        };
+        let context_cap = max_seq.max(1).min(cfg.context_length).min(MAX_SEQ);
+        let stop_ids = tokenizer::stop_ids(gguf).unwrap_or_else(|_| {
+            if spec.dims.eos_token_ids.is_empty() {
+                vec![cfg.eos, cfg.pad]
+            } else {
+                spec.dims.eos_token_ids.clone()
+            }
+        });
+
+        Ok(Self {
+            cfg,
+            checkpoint_id,
+            mapped,
+            stop_ids,
+            tok_embd,
+            tok_norm,
+            output,
+            output_norm,
+            output_res_query,
+            layers,
+            schedule,
+            prefill_rows,
+            context_cap,
+        })
+    }
+
+    /// Model configuration parsed from the GGUF.
+    #[allow(dead_code)]
+    pub(crate) fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Unpadded vocabulary size emitted by `inkling2::softcap`.
+    pub(crate) fn vocab_size(&self) -> usize {
+        self.cfg.vocab_unpadded
+    }
+
+    /// Maximum sequence length served by this executor.
+    #[allow(dead_code)]
+    pub(crate) fn max_seq(&self) -> usize {
+        self.context_cap
+    }
+
+    /// Maximum sequence length served by this executor (alias matching
+    /// `Gemma4GraphExec::context_cap`).
+    #[allow(dead_code)]
+    pub(crate) fn context_cap(&self) -> usize {
+        self.context_cap
+    }
+
+    /// Stop / EOS token IDs.
+    pub(crate) fn eos_token_ids(&self) -> Vec<u32> {
+        self.stop_ids.clone()
+    }
+
+    /// Prompt prefill chunk size.
+    pub(crate) fn prefill_rows(&self) -> usize {
+        self.prefill_rows
+    }
+
+    fn local_slots(&self, rows: usize) -> usize {
+        if rows <= ATTN_ROWS && self.max_batch_rows() > 0 {
+            ATTN_ROWS
+        } else {
+            self.cfg.window + ATTN_ROWS
+        }
+    }
+
+    fn live_recurrent_bytes(&self, rows: usize) -> usize {
+        recurrent_bytes_for_rows(&self.cfg, self.local_slots(rows))
+    }
+
+    fn recurrent_bytes(&self) -> usize {
+        recurrent_bytes_for_cfg(&self.cfg)
+    }
+
+    fn snapshot_bytes(&self, pos: usize) -> usize {
+        snapshot_bytes_for_cfg(&self.cfg, pos)
+    }
+
+    fn widest_global_kv_bytes_per_token(&self) -> usize {
+        (0..self.cfg.n_visits)
+            .filter_map(|slot| {
+                let p = self.cfg.phys_of_slot(slot);
+                (!self.cfg.swa[p]).then(|| 2 * 2 * self.cfg.kv_width(p))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Allocates a new session state sized for `capacity` tokens.
+    pub(crate) fn new_state(
+        &self,
+        ctx: &MetalContext,
+        capacity: usize,
+    ) -> Result<Inkling2GraphState> {
+        let max_cap = capacity_cap(self.context_cap).max(64);
+        let cap = capacity.clamp(64, max_cap);
+        Inkling2GraphState::base(ctx, &self.cfg, cap, max_cap, self.local_slots(cap))
+    }
+
+    /// Allocates reusable scratch buffers sized for up to `prefill_rows`.
+    pub(crate) fn new_scratch(
+        &self,
+        ctx: &MetalContext,
+        _capacity: usize,
+    ) -> Result<Inkling2GraphScratch> {
+        Inkling2GraphScratch::new(ctx, self)
+    }
+
+    /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
+    pub(crate) fn new_batch_scratch(
+        &self,
+        ctx: &MetalContext,
+        capacity: usize,
+    ) -> Result<Inkling2GraphBatchScratch> {
+        Inkling2GraphBatchScratch::new(ctx, self, capacity)
+    }
+
+    /// Borrowed references to every mapped GPU weight buffer.
+    #[allow(dead_code)]
+    pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
+        self.mapped.buffers.iter().map(Rc::as_ref).collect()
+    }
+
+    /// Owned `Rc` handles to every mapped GPU weight buffer (for
+    /// `MemoryPolicy::weight_buffers`).
+    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        self.mapped.buffers()
+    }
+
+    /// Global-layer F16 K+V bytes per token across all global visit slots.
+    pub(crate) fn bytes_per_token(&self) -> usize {
+        (0..self.cfg.n_visits)
+            .map(|slot| {
+                let p = self.cfg.phys_of_slot(slot);
+                if self.cfg.swa[p] { 0 } else { 2 * 2 * self.cfg.kv_width(p) }
+            })
+            .sum()
+    }
+
+    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
+    /// snapshots.
+    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
+        let rows = capacity_cap(capacity).max(64);
+        let live = rows as u64 * self.bytes_per_token() as u64
+            + self.live_recurrent_bytes(rows) as u64;
+        (live + self.snapshot_bytes(capacity) as u64 * checkpoints as u64) as usize
+    }
+
+    /// Peak GPU bytes while a session grows to `capacity` tokens with
+    /// `checkpoints` snapshots.
+    pub(crate) fn session_peak(&self, capacity: usize, checkpoints: usize) -> usize {
+        let per_tok = self.bytes_per_token() as u64;
+        let rec = self.recurrent_bytes() as u64;
+        let resize = self.widest_global_kv_bytes_per_token() as u64;
+        (rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)) as usize
+    }
+
+    /// Peak memory reserve required when rotating sessions up to `max_seq`.
+    #[allow(dead_code)]
+    pub(crate) fn rotation_reserve(&self, max_seq: usize) -> usize {
+        self.rotation_reserve_with_checkpoints(
+            max_seq,
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        )
+    }
+
+    /// Peak memory reserve for session rotation with an explicit checkpoint
+    /// count.
+    pub(crate) fn rotation_reserve_with_checkpoints(
+        &self,
+        max_seq: usize,
+        checkpoints: usize,
+    ) -> usize {
+        let capacity = capacity_cap(max_seq).saturating_mul(2).clamp(64, MAX_SEQ);
+        self.session_peak(capacity, checkpoints)
+    }
+
+    /// Maximum rows allowed in a continuous-batching pass.
+    pub(crate) fn max_batch_rows(&self) -> usize {
+        self.prefill_rows.min(scheduling::DEFAULT_MAX_BATCH)
+    }
+
+    /// Persistence format tag binding disk snapshots to this checkpoint and
+    /// execution policy.
+    pub(crate) fn persistence_format(&self) -> String {
+        checkpoint::tag(
+            "inkling2",
+            &self.checkpoint_id,
+            (self.prefill_rows, false, ATTN_ROWS),
+        )
+    }
+
+    /// Reads a serialized [`Inkling2GraphSnapshot`] from `r`, validating
+    /// position bounds and trailing EOF against this model's geometry.
+    pub(crate) fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn Read,
+    ) -> Result<Inkling2GraphSnapshot> {
+        let pos = checkpoint::read_position(r, self.cfg.context_length)?;
+        let bytes = snapshot_bytes_for_cfg(&self.cfg, pos);
+        let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
+        expect_layout_end(r, "Inkling snapshot")?;
+        Ok(Inkling2GraphSnapshot { pos, recurrent })
+    }
+
+    /// Feeds prompt `tokens` in chunks of `prefill_rows`. Returns the last
+    /// row's unpadded softcapped logits when `logits` is true.
+    pub(crate) fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2GraphState,
+        scratch: &mut Inkling2GraphScratch,
+        tokens: &[u32],
+        logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        ensure!(!tokens.is_empty(), "empty Inkling 2 graph prefill");
+        check_tokens(tokens, self.cfg.vocab_unpadded)?;
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        let n_chunks = tokens.len().div_ceil(scratch.max_rows);
+        for (i, chunk) in tokens.chunks(scratch.max_rows).enumerate() {
+            scratch.stage_tokens(chunk)?;
+            let want_logits = logits && i + 1 == n_chunks;
+            let layout = ExecLayout::sequence(state, chunk.len());
+            let cp = ctx.begin_concurrent()?;
+            self.encode_forward_rows(
+                ctx,
+                &cp,
+                &layout,
+                scratch,
+                &scratch.ids,
+                want_logits,
+                None,
+            )?;
+            cp.commit_wait()?;
+            state.pos += chunk.len();
+        }
+        if logits { Ok(Some(scratch.logits.to_f32()?)) } else { Ok(None) }
+    }
+
+    /// Runs a single synchronous decode step for `token`, advances `state.pos`,
+    /// and returns the resulting unpadded vocab-sized F32 logits vector.
+    #[allow(dead_code)]
+    pub(crate) fn decode_step(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2GraphState,
+        scratch: &mut Inkling2GraphScratch,
+        token: u32,
+    ) -> Result<Vec<f32>> {
+        check_tokens(&[token], self.cfg.vocab_unpadded)?;
+        state.ensure_capacity(ctx, state.pos + 1)?;
+        scratch.stage_tokens(&[token])?;
+        let layout = ExecLayout::sequence(state, 1);
+        let cp = ctx.begin_concurrent()?;
+        self.encode_forward_rows(ctx, &cp, &layout, scratch, &scratch.ids, true, None)?;
+        cp.commit_wait()?;
+        state.pos += 1;
+        scratch.logits.to_f32()
+    }
+
+    /// Encodes a single-token decode step reading the input token ID from GPU
+    /// buffer `token_buf` and writing unpadded vocab-sized F32 logits into
+    /// `out_logits`, returning the open [`ComputePass`] so callers can append
+    /// GPU sampling before committing.
+    pub(crate) fn encode_decode_pass<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        state: &Inkling2GraphState,
+        scratch: &Inkling2GraphScratch,
+        token_buf: &Tensor,
+        out_logits: &Tensor,
+    ) -> Result<ComputePass<'c>> {
+        ensure!(state.pos < state.capacity, "decode step past state capacity");
+        ensure!(
+            token_buf.dtype() == DType::U32 && token_buf.numel() >= 1,
+            "decode token_buf must hold at least 1 U32"
+        );
+        ensure!(
+            out_logits.dtype() == DType::F32
+                && out_logits.numel() >= self.cfg.vocab_unpadded,
+            "decode out_logits must hold at least {} F32 values",
+            self.cfg.vocab_unpadded
+        );
+        let pass = ctx.begin_concurrent()?;
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let layout = ExecLayout::sequence(state, 1);
+        self.encode_forward_rows(
+            ctx,
+            &pass,
+            &layout,
+            scratch,
+            token_buf,
+            true,
+            Some(out_logits),
+        )?;
+        Ok(pass)
+    }
+
+    /// Encodes and commits a pipelined single-token GPU decode step reading
+    /// from `token_buf` and writing logits into `out_logits`.
+    #[allow(dead_code)]
+    pub(crate) fn encode_decode_step<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        state: &Inkling2GraphState,
+        scratch: &Inkling2GraphScratch,
+        token_buf: &Tensor,
+        out_logits: &Tensor,
+    ) -> Result<PendingPass<'c>> {
+        self.encode_decode_pass(ctx, state, scratch, token_buf, out_logits)?.commit()
+    }
+
+    /// Encodes a continuous batch matching [`rows::DeviceGraph::encode_batch`]
+    /// and returns the open [`ComputePass`] so [`rows`] can append sampling.
+    #[allow(dead_code)]
+    pub(crate) fn encode_batch_layout<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        batch_scratch: &Inkling2GraphBatchScratch,
+        layout: rows::Layout<'_, Inkling2GraphState>,
+        ids: &Tensor,
+    ) -> Result<ComputePass<'c>> {
+        let exec_layout = ExecLayout::from_rows_layout(&layout);
+        self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids)
+    }
+
+    /// Encodes a continuous batch from extracted `(state, offset, len)` runs.
+    #[allow(dead_code)]
+    pub(crate) fn encode_batch_runs<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        batch_scratch: &Inkling2GraphBatchScratch,
+        runs: Vec<(&Inkling2GraphState, usize, usize)>,
+        total_len: usize,
+        sessions: bool,
+        ids: &Tensor,
+    ) -> Result<ComputePass<'c>> {
+        let exec_layout = ExecLayout {
+            runs: runs
+                .into_iter()
+                .map(|(state, offset, len)| ExecRun { state, offset, len })
+                .collect(),
+            total_len,
+            sessions,
+        };
+        self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids)
+    }
+
+    fn encode_exec_layout<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        batch_scratch: &Inkling2GraphBatchScratch,
+        exec_layout: &ExecLayout<'_>,
+        ids: &Tensor,
+    ) -> Result<ComputePass<'c>> {
+        let sc = &batch_scratch.scratch;
+        for run in &exec_layout.runs {
+            ensure!(
+                run.state.pos + run.len <= run.state.capacity,
+                "batched Inkling step exceeds session cache capacity"
+            );
+        }
+        let pass = ctx.begin_concurrent()?;
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        pass.set_label("decode rows");
+        self.encode_forward_rows(ctx, &pass, exec_layout, sc, ids, true, None)?;
+        pass.memory_barrier()?;
+        Ok(pass)
+    }
+
+    /// Encodes and commits a continuous batch of 1-token decode rows across
+    /// `states` with host `tokens`, returning the in-flight [`PendingPass`].
+    #[allow(dead_code)]
+    pub(crate) fn encode_batch<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        batch_scratch: &Inkling2GraphBatchScratch,
+        states: &mut [&mut Inkling2GraphState],
+        tokens: &[u32],
+    ) -> Result<PendingPass<'c>> {
+        let n = states.len();
+        ensure!(n == tokens.len(), "batch states ({n}) != tokens ({})", tokens.len());
+        ensure!(
+            (1..=self.max_batch_rows()).contains(&n),
+            "batch of {n} rows exceeds max_batch_rows {}",
+            self.max_batch_rows()
+        );
+        check_tokens(tokens, self.cfg.vocab_unpadded)?;
+        for st in states.iter_mut() {
+            st.ensure_capacity(ctx, st.pos + 1)?;
+        }
+        let sc = &batch_scratch.scratch;
+        sc.stage_tokens(tokens)?;
+        let runs: Vec<ExecRun<'_>> = states
+            .iter()
+            .enumerate()
+            .map(|(i, st)| ExecRun { state: &**st, offset: i, len: 1 })
+            .collect();
+        let exec_layout = ExecLayout { runs, total_len: n, sessions: true };
+        let pass =
+            self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &sc.ids)?;
+        pass.commit()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_forward_rows(
+        &self,
+        ctx: &MetalContext,
+        cp: &ComputePass<'_>,
+        layout: &ExecLayout<'_>,
+        sc: &Inkling2GraphScratch,
+        ids: &Tensor,
+        compute_logits: bool,
+        out_logits: Option<&Tensor>,
+    ) -> Result<()> {
+        let rows = layout.total_len;
+        let sessions = layout.sessions;
+        const { assert!(scheduling::DEFAULT_MAX_BATCH <= 4) };
+        ensure!(
+            rows >= 1 && rows <= sc.max_rows,
+            "forward_rows {rows} > {}",
+            sc.max_rows
+        );
+        if !sessions {
+            let st = layout.state_at(0);
+            ensure!(
+                st.pos + rows <= st.capacity,
+                "forward_rows pos {} + {rows} > capacity {}",
+                st.pos,
+                st.capacity
+            );
+        }
+        let h = self.cfg.hidden;
+        let row_elems = rows * h;
+
+        // 1. Embedding + token_embd_norm.
+        ik::embed(ctx, cp, ids, &self.tok_embd, &sc.cur, rows)?;
+        cp.memory_barrier()?;
+        ik::rms_norm(
+            ctx,
+            cp,
+            &sc.cur,
+            Some(&self.tok_norm),
+            &sc.cur,
+            rows,
+            h,
+            self.cfg.rms_eps,
+        )?;
+        cp.memory_barrier()?;
+
+        for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
+            let plan = &sc.visit_plans[visit_idx];
+
+            match plan.loop_action {
+                LoopAction::None => {}
+                LoopAction::SavePrelude => {
+                    ik::copy_f32(ctx, cp, &sc.cur, &sc.prelude_cur, row_elems)?;
+                    cp.memory_barrier()?;
+                }
+                LoopAction::RestorePrelude => {
+                    ik::copy_f32(ctx, cp, &sc.cur, &sc.bank_out, row_elems)?;
+                    cp.memory_barrier()?;
+                    ik::copy_f32(ctx, cp, &sc.prelude_cur, &sc.cur, row_elems)?;
+                    cp.memory_barrier()?;
+                }
+            }
+
+            let layer = &self.layers[ip];
+            let nh = self.cfg.n_head[ip];
+            let nkv = self.cfg.n_head_kv[ip];
+            let ext = self.cfg.rel_extent_of(ip);
+            let has_msg = pass_idx > 0 && layer.loop_core.is_some();
+
+            if let Some((off, n_states)) = plan.msg_ptrs {
+                let lc = layer
+                    .loop_core
+                    .as_ref()
+                    .context("msg_ptrs present without loop_core")?;
+                let ptrs = sc.ptrs_table.view(off, &[32])?;
+                ik::attn_res_mix(
+                    ctx,
+                    cp,
+                    &ptrs,
+                    &lc.msg_query,
+                    &sc.msg_out,
+                    rows,
+                    h,
+                    n_states,
+                    4,
+                    1e-6,
+                )?;
+            }
+
+            let bf16_attn_all =
+                layer.wq.ty == GgmlType::Bf16
+                    && layer.wk.ty == GgmlType::Bf16
+                    && layer.wv.ty == GgmlType::Bf16
+                    && layer.attn_rel.ty == GgmlType::Bf16
+                    && layer.attn_sink_proj.ty == GgmlType::Bf16
+                    && layer.attn_gate.ty == GgmlType::Bf16
+                    && layer.wk.cols == layer.wq.cols
+                    && layer.wv.cols == layer.wq.cols
+                    && layer.attn_rel.cols == layer.wq.cols
+                    && layer.attn_sink_proj.cols == layer.wq.cols
+                    && layer.attn_gate.cols == layer.wq.cols
+                    && layer.attn_k_conv_proj.as_ref().is_none_or(|w| {
+                        w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
+                    })
+                    && layer.attn_v_conv_proj.as_ref().is_none_or(|w| {
+                        w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
+                    });
+            let can_cmat_x3 = ctx.matrix_units()
+                && rows <= 16
+                && bf16_attn_all
+                && layer.wq.cols.is_multiple_of(64);
+            let can_bf16_x3 = !ctx.matrix_units()
+                && rows <= 8
+                && bf16_attn_all
+                && layer.wq.cols.is_multiple_of(8);
+            let can_mix_q1_bf16 = h.is_multiple_of(4)
+                && h <= 4096
+                && (h / 4).div_ceil(32) * 32 <= ctx.max_workgroup_invocations()
+                && (h / 4).div_ceil(32) <= 20
+                && plan.attn_ptrs.is_none_or(|(_, ns)| ns <= 8);
+            let use_qkv_bf16 = can_cmat_x3
+                && sc.attn_in_bf16.is_some()
+                && rows <= ATTN_SPLIT_MAX_ROWS
+                && h.is_multiple_of(4)
+                && (!layer.is_swa || has_msg || can_mix_q1_bf16);
+            let qkv_out_0 = if use_qkv_bf16 {
+                &sc.attn_in_bf16.as_ref().unwrap()[0]
+            } else {
+                &sc.attn_in[0]
+            };
+            let qkv_out_1 = if use_qkv_bf16 {
+                &sc.attn_in_bf16.as_ref().unwrap()[1]
+            } else {
+                &sc.attn_in[1]
+            };
+            let qkv_out_2 = if use_qkv_bf16 {
+                &sc.attn_in_bf16.as_ref().unwrap()[2]
+            } else {
+                &sc.attn_in[2]
+            };
+            let mix_direct_global =
+                !layer.is_swa && !has_msg && layer.attn_res_query.is_some();
+            let mix_direct_msg = has_msg && layer.attn_res_query.is_some();
+            let mut swa_norm_fused = false;
+            if let (Some(q_res), Some((off, n_states))) =
+                (&layer.attn_res_query, plan.attn_ptrs)
+            {
+                let n_q = if layer.is_swa { 1 } else { 3 };
+                let ptrs = sc.ptrs_table.view(off, &[32])?;
+                if layer.is_swa && !has_msg {
+                    ik::attn_res_mix_fused(
+                        ctx,
+                        cp,
+                        &ptrs,
+                        q_res,
+                        qkv_out_0,
+                        Some(&sc.inp_sa),
+                        layer.attn_norm.as_ref(),
+                        rows,
+                        h,
+                        n_states,
+                        1,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    swa_norm_fused = true;
+                } else if mix_direct_global
+                    && can_mix_q1_bf16
+                    && let (Some(qn), Some(kn), Some(vn)) = (
+                        layer.attn_q_inp_norm.as_ref(),
+                        layer.attn_k_inp_norm.as_ref(),
+                        layer.attn_v_inp_norm.as_ref(),
+                    )
+                {
+                    ik::attn_res_mix_q3_norm(
+                        ctx,
+                        cp,
+                        &ptrs,
+                        q_res,
+                        Some(&sc.inp_sa),
+                        [qn, kn, vn],
+                        [qkv_out_0, qkv_out_1, qkv_out_2],
+                        rows,
+                        h,
+                        n_states,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    swa_norm_fused = true;
+                } else {
+                    ik::attn_res_mix_fused(
+                        ctx,
+                        cp,
+                        &ptrs,
+                        q_res,
+                        &sc.mix_out,
+                        Some(&sc.inp_sa),
+                        None,
+                        rows,
+                        h,
+                        n_states,
+                        n_q,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    if !mix_direct_global && !mix_direct_msg {
+                        cp.memory_barrier()?;
+                        for j in 0..3 {
+                            let src_j = if layer.is_swa { 0 } else { j };
+                            let src_v =
+                                sc.mix_out.view(src_j * row_elems, &[rows, h])?;
+                            ik::copy_f32(ctx, cp, &src_v, &sc.attn_in[j], row_elems)?;
+                        }
+                    }
+                }
+            } else if layer.is_swa && !has_msg {
+                let norm =
+                    layer.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
+                ik::copy_f32(ctx, cp, &sc.cur, &sc.inp_sa, row_elems)?;
+                ik::rms_norm(
+                    ctx,
+                    cp,
+                    &sc.cur,
+                    Some(norm),
+                    qkv_out_0,
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                swa_norm_fused = true;
+            } else {
+                ik::copy_f32(ctx, cp, &sc.cur, &sc.inp_sa, row_elems)?;
+                let n_copies = if layer.is_swa && !has_msg { 1 } else { 3 };
+                for j in 0..n_copies {
+                    ik::copy_f32(ctx, cp, &sc.cur, &sc.attn_in[j], row_elems)?;
+                }
+            }
+            cp.memory_barrier()?;
+
+            let mut attn_norm_fused = swa_norm_fused;
+            if has_msg {
+                let lc = layer
+                    .loop_core
+                    .as_ref()
+                    .context("has_msg set without loop_core")?;
+                let ctrl_ty = lc.ctrl[0].down.ty;
+                let all_fused = matches!(ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
+                    && (0..3).all(|j| {
+                        lc.ctrl[j].down.ty == ctrl_ty
+                            && lc.ctrl[j].gain.ty == ctrl_ty
+                            && lc.ctrl[j].forget.ty == ctrl_ty
+                    });
+                let rank = self.cfg.loop_gate_rank;
+                if rows <= 8
+                    && all_fused
+                    && ctx.matrix_units()
+                    && ik::ctrl_full3_norm_supported(ctx, h, rank).is_some()
+                {
+                    let c0 = if mix_direct_msg {
+                        sc.mix_out.view(0, &[rows, h])?
+                    } else {
+                        sc.attn_in[0].view(0, &[rows, h])?
+                    };
+                    let c1 = if mix_direct_msg {
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { row_elems },
+                            &[rows, h],
+                        )?
+                    } else {
+                        sc.attn_in[1].view(0, &[rows, h])?
+                    };
+                    let c2 = if mix_direct_msg {
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { 2 * row_elems },
+                            &[rows, h],
+                        )?
+                    } else {
+                        sc.attn_in[2].view(0, &[rows, h])?
+                    };
+                    let norms: [&Tensor; 3] = if layer.is_swa {
+                        let norm = layer
+                            .attn_norm
+                            .as_ref()
+                            .context("SWA layer missing attn_norm")?;
+                        [norm, norm, norm]
+                    } else {
+                        [
+                            layer
+                                .attn_q_inp_norm
+                                .as_ref()
+                                .context("global layer missing attn_q_inp_norm")?,
+                            layer
+                                .attn_k_inp_norm
+                                .as_ref()
+                                .context("global layer missing attn_k_inp_norm")?,
+                            layer
+                                .attn_v_inp_norm
+                                .as_ref()
+                                .context("global layer missing attn_v_inp_norm")?,
+                        ]
+                    };
+                    ik::ctrl_full3_norm(
+                        ctx,
+                        cp,
+                        [&c0, &c1, &c2],
+                        &sc.msg_out,
+                        [&lc.ctrl[0].down, &lc.ctrl[1].down, &lc.ctrl[2].down],
+                        [&lc.ctrl[0].gain, &lc.ctrl[1].gain, &lc.ctrl[2].gain],
+                        [&lc.ctrl[0].forget, &lc.ctrl[1].forget, &lc.ctrl[2].forget],
+                        Some(norms),
+                        [qkv_out_0, qkv_out_1, qkv_out_2],
+                        rows,
+                        h,
+                        rank,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    cp.memory_barrier()?;
+                    attn_norm_fused = true;
+                } else if rows <= 8
+                    && all_fused
+                    && rank <= 128
+                    && rank.is_multiple_of(4)
+                    && h.is_multiple_of(4)
+                {
+                    let c0 = if mix_direct_msg {
+                        sc.mix_out.view(0, &[rows, h])?
+                    } else {
+                        sc.attn_in[0].view(0, &[rows, h])?
+                    };
+                    let c1 = if mix_direct_msg {
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { row_elems },
+                            &[rows, h],
+                        )?
+                    } else {
+                        sc.attn_in[1].view(0, &[rows, h])?
+                    };
+                    let c2 = if mix_direct_msg {
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { 2 * row_elems },
+                            &[rows, h],
+                        )?
+                    } else {
+                        sc.attn_in[2].view(0, &[rows, h])?
+                    };
+                    ik::ctrl_down3_f32(
+                        ctx,
+                        cp,
+                        [&c0, &c1, &c2],
+                        &sc.msg_out,
+                        [&lc.ctrl[0].down, &lc.ctrl[1].down, &lc.ctrl[2].down],
+                        &sc.ctrl_mid,
+                        rows,
+                        h,
+                        rank,
+                        1e-6,
+                    )?;
+                    cp.memory_barrier()?;
+                    ik::ctrl_blend3_f32(
+                        ctx,
+                        cp,
+                        [&c0, &c1, &c2],
+                        &sc.msg_out,
+                        &sc.ctrl_mid,
+                        [&lc.ctrl[0].gain, &lc.ctrl[1].gain, &lc.ctrl[2].gain],
+                        [&lc.ctrl[0].forget, &lc.ctrl[1].forget, &lc.ctrl[2].forget],
+                        [&sc.attn_in[0], &sc.attn_in[1], &sc.attn_in[2]],
+                        rows,
+                        h,
+                        rank,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    for j in 0..3 {
+                        let cur_j = if mix_direct_msg {
+                            let src_j = if layer.is_swa { 0 } else { j };
+                            sc.mix_out.view(src_j * row_elems, &[rows, h])?
+                        } else {
+                            sc.attn_in[j].view(0, &[rows, h])?
+                        };
+                        let msg_j = sc.msg_out.view(j * row_elems, &[rows, h])?;
+                        let mut fused_down = false;
+                        #[cfg(target_os = "linux")]
+                        if ik::ctrl_down_prefill_bf16_m8_supported(
+                            ctx,
+                            &lc.ctrl[j].down,
+                            &cur_j,
+                            &msg_j,
+                            &sc.ctrl_mid,
+                            rows,
+                            h,
+                            rank,
+                        ) {
+                            ik::ctrl_down_prefill_bf16_m8(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &lc.ctrl[j].down,
+                                &sc.ctrl_mid,
+                                rows,
+                                h,
+                                rank,
+                                1e-6,
+                            )?;
+                            cp.memory_barrier()?;
+                            fused_down = true;
+                        }
+                        if !fused_down {
+                            ik::ctrl_concat_norm(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &sc.ctrl_cat,
+                                rows,
+                                h,
+                                1e-6,
+                            )?;
+                            cp.memory_barrier()?;
+                            linear_bx(
+                                ctx,
+                                cp,
+                                &lc.ctrl[j].down,
+                                &sc.ctrl_cat,
+                                sc.xb.as_ref(),
+                                &sc.ctrl_mid,
+                                rows,
+                            )?;
+                            cp.memory_barrier()?;
+                        }
+                        let mut fused_blend = false;
+                        #[cfg(target_os = "linux")]
+                        if ik::ctrl_blend_prefill_bf16_m8_supported(
+                            ctx,
+                            &lc.ctrl[j].gain,
+                            &lc.ctrl[j].forget,
+                            &cur_j,
+                            &msg_j,
+                            &sc.ctrl_mid,
+                            &sc.attn_in[j],
+                            rows,
+                            h,
+                            rank,
+                        ) {
+                            ik::ctrl_blend_prefill_bf16_m8(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &sc.ctrl_mid,
+                                &lc.ctrl[j].gain,
+                                &lc.ctrl[j].forget,
+                                &sc.attn_in[j],
+                                rows,
+                                h,
+                                rank,
+                            )?;
+                            cp.memory_barrier()?;
+                            fused_blend = true;
+                        }
+                        if !fused_blend {
+                            linear_multi_bx(
+                                ctx,
+                                cp,
+                                &sc.ctrl_mid,
+                                sc.xb.as_ref(),
+                                &[
+                                    (&lc.ctrl[j].gain, &sc.ctrl_gain),
+                                    (&lc.ctrl[j].forget, &sc.ctrl_forget),
+                                ],
+                                rows,
+                            )?;
+                            cp.memory_barrier()?;
+                            ik::ctrl_blend(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &sc.ctrl_gain,
+                                &sc.ctrl_forget,
+                                &sc.attn_in[j],
+                                row_elems,
+                            )?;
+                            cp.memory_barrier()?;
+                        }
+                    }
+                }
+            }
+
+            if attn_norm_fused {
+                // Already normalized and barrier-synchronized above.
+            } else if layer.is_swa && has_msg {
+                let norm =
+                    layer.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
+                ik::rms_norm3(
+                    ctx,
+                    cp,
+                    [&sc.attn_in[0], &sc.attn_in[1], &sc.attn_in[2]],
+                    [norm, norm, norm],
+                    [qkv_out_0, qkv_out_1, qkv_out_2],
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+            } else if layer.is_swa {
+                let norm =
+                    layer.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
+                ik::rms_norm(
+                    ctx,
+                    cp,
+                    &sc.attn_in[0],
+                    Some(norm),
+                    qkv_out_0,
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+            } else if mix_direct_global {
+                let m0 = sc.mix_out.view(0, &[rows, h])?;
+                let m1 = sc.mix_out.view(row_elems, &[rows, h])?;
+                let m2 = sc.mix_out.view(2 * row_elems, &[rows, h])?;
+                let qn = layer
+                    .attn_q_inp_norm
+                    .as_ref()
+                    .context("global layer missing attn_q_inp_norm")?;
+                let kn = layer
+                    .attn_k_inp_norm
+                    .as_ref()
+                    .context("global layer missing attn_k_inp_norm")?;
+                let vn = layer
+                    .attn_v_inp_norm
+                    .as_ref()
+                    .context("global layer missing attn_v_inp_norm")?;
+                ik::rms_norm3(
+                    ctx,
+                    cp,
+                    [&m0, &m1, &m2],
+                    [qn, kn, vn],
+                    [qkv_out_0, qkv_out_1, qkv_out_2],
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+            } else {
+                let qn = layer
+                    .attn_q_inp_norm
+                    .as_ref()
+                    .context("global layer missing attn_q_inp_norm")?;
+                let kn = layer
+                    .attn_k_inp_norm
+                    .as_ref()
+                    .context("global layer missing attn_k_inp_norm")?;
+                let vn = layer
+                    .attn_v_inp_norm
+                    .as_ref()
+                    .context("global layer missing attn_v_inp_norm")?;
+                ik::rms_norm3(
+                    ctx,
+                    cp,
+                    [&sc.attn_in[0], &sc.attn_in[1], &sc.attn_in[2]],
+                    [qn, kn, vn],
+                    [qkv_out_0, qkv_out_1, qkv_out_2],
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+            }
+
+            let inp_q = qkv_out_0;
+            let inp_k = if layer.is_swa && !has_msg { qkv_out_0 } else { qkv_out_1 };
+            let inp_v = if layer.is_swa && !has_msg { qkv_out_0 } else { qkv_out_2 };
+
+            let xb = sc.xb.as_ref();
+            if can_cmat_x3 || can_bf16_x3 {
+                let mut proj_sets: [(&QWeight, &Tensor, u8); 8] = [
+                    (&layer.wq, &sc.q, 0),
+                    (&layer.wk, &sc.k_raw, 1),
+                    (&layer.wv, &sc.v_raw, 2),
+                    (&layer.attn_rel, &sc.r_proj, 0),
+                    (&layer.attn_sink_proj, &sc.sinks, 0),
+                    (&layer.attn_gate, &sc.attn_gate, 0),
+                    (&layer.wq, &sc.q, 0),
+                    (&layer.wq, &sc.q, 0),
+                ];
+                let count = if let (Some(kp), Some(vp)) =
+                    (&layer.attn_k_conv_proj, &layer.attn_v_conv_proj)
+                {
+                    proj_sets[6] = (kp, &sc.k_dyn, 1);
+                    proj_sets[7] = (vp, &sc.v_dyn, 2);
+                    8
+                } else {
+                    6
+                };
+                if can_cmat_x3 {
+                    k::gemv_cmat_bf16_sets_x3(
+                        ctx,
+                        cp,
+                        [inp_q, inp_k, inp_v],
+                        &proj_sets[..count],
+                        rows,
+                    )?;
+                } else {
+                    k::gemv_bf16_sets_x3(
+                        ctx,
+                        cp,
+                        [inp_q, inp_k, inp_v],
+                        &proj_sets[..count],
+                        rows,
+                    )?;
+                }
+            } else if layer.is_swa && !has_msg {
+                linear_multi_bx(
+                    ctx,
+                    cp,
+                    inp_q,
+                    xb,
+                    &[
+                        (&layer.wq, &sc.q),
+                        (&layer.wk, &sc.k_raw),
+                        (&layer.wv, &sc.v_raw),
+                        (&layer.attn_rel, &sc.r_proj),
+                        (&layer.attn_sink_proj, &sc.sinks),
+                        (&layer.attn_gate, &sc.attn_gate),
+                    ],
+                    rows,
+                )?;
+            } else {
+                linear_multi_bx(
+                    ctx,
+                    cp,
+                    inp_q,
+                    xb,
+                    &[
+                        (&layer.wq, &sc.q),
+                        (&layer.attn_rel, &sc.r_proj),
+                        (&layer.attn_sink_proj, &sc.sinks),
+                        (&layer.attn_gate, &sc.attn_gate),
+                    ],
+                    rows,
+                )?;
+                if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                    cp.memory_barrier()?;
+                }
+                if let (Some(kp), Some(vp)) =
+                    (&layer.attn_k_conv_proj, &layer.attn_v_conv_proj)
+                {
+                    linear_multi_bx(
+                        ctx,
+                        cp,
+                        inp_k,
+                        xb,
+                        &[(&layer.wk, &sc.k_raw), (kp, &sc.k_dyn)],
+                        rows,
+                    )?;
+                    if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                        cp.memory_barrier()?;
+                    }
+                    linear_multi_bx(
+                        ctx,
+                        cp,
+                        inp_v,
+                        xb,
+                        &[(&layer.wv, &sc.v_raw), (vp, &sc.v_dyn)],
+                        rows,
+                    )?;
+                } else {
+                    linear_bx(ctx, cp, &layer.wk, inp_k, xb, &sc.k_raw, rows)?;
+                    if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                        cp.memory_barrier()?;
+                    }
+                    linear_bx(ctx, cp, &layer.wv, inp_v, xb, &sc.v_raw, rows)?;
+                }
+            }
+            cp.memory_barrier()?;
+
+            let (lf, la) = if layer.is_swa {
+                (0, 0.0)
+            } else {
+                (self.cfg.log_scale_floor, self.cfg.log_scale_alpha)
+            };
+            let parallel_sconv = rows > 8;
+            let hist_len = self.cfg.sconv_l_cache - 1;
+            let q_w = nh * self.cfg.head_dim;
+            let kv_w = nkv * self.cfg.head_dim;
+            let dyn_w = nkv * self.cfg.sconv_l_cache;
+            let rel_w = nh * self.cfg.rel_len;
+
+            let use_wo_bf16 = ctx.matrix_units()
+                && rows <= ATTN_SPLIT_MAX_ROWS
+                && self.cfg.head_dim == 128
+                && layer.wo.ty == GgmlType::Bf16
+                && layer.wo.cols.is_multiple_of(64)
+                && sc.xb.is_some();
+            let attn_out = if use_wo_bf16 {
+                sc.xb.as_ref().expect("BF16 attention scratch")
+            } else {
+                &sc.attn_out
+            };
+
+            let slots = layout.state_at(0).slots[slot].slots;
+            let mu = ctx.matrix_units()
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 128);
+            let m8 = ik::attention_m8_split_supported(ctx)
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 64);
+            let m8_prefill = !ctx.matrix_units()
+                && ctx.matrix8_f16()
+                && ctx.max_workgroup_invocations() >= 128
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 64);
+            let can_fuse =
+                self.cfg.rel_len == 16 && layer.attn_rel_bias.ty == GgmlType::F32;
+            let fused = |sub: usize| {
+                can_fuse
+                    && if sub <= ATTN_SPLIT_MAX_ROWS { mu || m8 } else { m8_prefill }
+            };
+            let extent = |pos: usize, sub: usize| {
+                if layer.is_swa { ext } else { ext.min((pos + sub).max(1)) }
+            };
+
+            let grouped = sessions && rows > 1 && self.cfg.rel_len <= 16;
+            debug_assert!(!grouped || rows <= ATTN_SPLIT_MAX_ROWS);
+            let table_for = |run: &ExecRun<'_>| {
+                if grouped && !fused(1) {
+                    run.packed(&sc.rel_table, nh * ext)
+                } else {
+                    Ok(Cow::Borrowed(&sc.rel_table))
+                }
+            };
+            let prepare = |run: &ExecRun<'_>, within: usize| -> Result<()> {
+                let slot_cache = &run.state.slots[slot];
+                let sub_off = run.offset;
+                let sub = run.len;
+                let sub_pos0 = run.state.pos + within;
+                let sub_parallel = sub > 8;
+
+                let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
+                let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
+                let k_dyn_sub = if layer.is_swa {
+                    None
+                } else {
+                    Some(sc.k_dyn.view(sub_off * dyn_w, &[sub, dyn_w])?)
+                };
+                let v_dyn_sub = if layer.is_swa {
+                    None
+                } else {
+                    Some(sc.v_dyn.view(sub_off * dyn_w, &[sub, dyn_w])?)
+                };
+                if sub_parallel {
+                    ik::kv_prep_prefill(
+                        ctx,
+                        cp,
+                        &k_sub,
+                        &v_sub,
+                        &layer.attn_k_conv,
+                        &layer.attn_v_conv,
+                        k_dyn_sub.as_ref(),
+                        v_dyn_sub.as_ref(),
+                        &slot_cache.k_hist,
+                        &slot_cache.v_hist,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        sub,
+                        nkv,
+                        self.cfg.sconv_l_cache,
+                        layer.is_swa,
+                        sub_pos0,
+                        slot_cache.slots,
+                        self.cfg.qk_clip,
+                        self.cfg.rms_eps,
+                    )?;
+                } else {
+                    ik::kv_prep_dyn(
+                        ctx,
+                        cp,
+                        &k_sub,
+                        &v_sub,
+                        &layer.attn_k_conv,
+                        &layer.attn_v_conv,
+                        k_dyn_sub.as_ref(),
+                        v_dyn_sub.as_ref(),
+                        &slot_cache.k_hist,
+                        &slot_cache.v_hist,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        None,
+                        None,
+                        sub,
+                        nkv,
+                        self.cfg.sconv_l_cache,
+                        layer.is_swa,
+                        Param::U32(sub_pos0 as u32),
+                        slot_cache.slots,
+                        self.cfg.qk_clip,
+                        self.cfg.rms_eps,
+                    )?;
+                }
+                if fused(sub) {
+                    return Ok(());
+                }
+                let table = table_for(run)?;
+                let active_ext = extent(sub_pos0, sub);
+                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
+                if self.cfg.rel_len <= 16 {
+                    ik::rel_bias_clipped_ext(
+                        ctx,
+                        cp,
+                        &r_sub,
+                        &layer.attn_rel_bias,
+                        &table,
+                        Some(&layer.attn_rel_clip),
+                        sub * nh,
+                        nh,
+                        active_ext,
+                        self.cfg.rel_clip,
+                        sub_pos0,
+                        lf,
+                        la,
+                    )?;
+                } else {
+                    ik::l2_clip(
+                        ctx,
+                        cp,
+                        &r_sub,
+                        Some(&layer.attn_rel_clip),
+                        &r_sub,
+                        sub,
+                        nh,
+                        self.cfg.rel_len,
+                        self.cfg.rel_clip,
+                        sub_pos0,
+                        lf,
+                        la,
+                    )?;
+                    cp.memory_barrier()?;
+                    ik::rel_bias_clipped_ext(
+                        ctx,
+                        cp,
+                        &r_sub,
+                        &layer.attn_rel_bias,
+                        &table,
+                        None,
+                        sub * nh,
+                        nh,
+                        active_ext,
+                        0.0,
+                        0,
+                        0,
+                        0.0,
+                    )?;
+                }
+                Ok(())
+            };
+            if grouped {
+                for run in &layout.runs {
+                    prepare(run, 0)?;
+                }
+                cp.memory_barrier()?;
+            }
+
+            let mut counts = [0; ATTN_SPLIT_MAX_ROWS];
+            let mut used = 0;
+            for (run, within) in layout.chunks(ATTN_ROWS) {
+                if !grouped {
+                    prepare(&run, within)?;
+                    cp.memory_barrier()?;
+                }
+                let slot_cache = &run.state.slots[slot];
+                let sub_off = run.offset;
+                let sub = run.len;
+                let sub_pos0 = run.state.pos + within;
+                let sub_parallel = sub > 8;
+
+                let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
+                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
+                let sinks_sub = sc.sinks.view(sub_off * nh, &[sub, nh])?;
+                let ao_sub = attn_out.view(sub_off * q_w, &[sub, q_w])?;
+                let gate_sub = sc.attn_gate.view(sub_off * q_w, &[sub, q_w])?;
+                let table = table_for(&run)?;
+                let active_ext = extent(sub_pos0, sub);
+                if sub_parallel {
+                    let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
+                    let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
+                    ik::short_conv_hist_update(
+                        ctx,
+                        cp,
+                        &k_sub,
+                        &slot_cache.k_hist,
+                        sub,
+                        kv_w,
+                        hist_len,
+                    )?;
+                    ik::short_conv_hist_update(
+                        ctx,
+                        cp,
+                        &v_sub,
+                        &slot_cache.v_hist,
+                        sub,
+                        kv_w,
+                        hist_len,
+                    )?;
+                }
+
+                if sub <= ATTN_SPLIT_MAX_ROWS && self.cfg.head_dim == 128 {
+                    let slice;
+                    let (partial, deferred) = if grouped {
+                        slice = sc.attn_partial.view(
+                            used,
+                            &[nh * ik::ATTN_SPLIT_MAX_CHUNKS * ik::PARTIAL_WIDTH],
+                        )?;
+                        (&slice, Some(&mut counts[sub_off]))
+                    } else {
+                        (&sc.attn_partial, None)
+                    };
+                    if mu || m8 {
+                        let dispatch = if mu {
+                            ik::attention_mu_split_inner
+                        } else {
+                            ik::attention_m8_split_inner
+                        };
+                        let rel = fused(sub).then_some((
+                            &r_sub,
+                            &layer.attn_rel_bias,
+                            Some(&layer.attn_rel_clip),
+                            self.cfg.rel_clip,
+                        ));
+                        dispatch(
+                            deferred,
+                            ctx,
+                            cp,
+                            &q_sub,
+                            &slot_cache.k,
+                            &slot_cache.v,
+                            if rel.is_some() { &r_sub } else { &table },
+                            &sinks_sub,
+                            partial,
+                            &ao_sub,
+                            Some(&gate_sub),
+                            Some(&layer.attn_q_clip),
+                            rel,
+                            sub,
+                            nh,
+                            nkv,
+                            Param::U32(sub_pos0 as u32),
+                            sub_pos0,
+                            slot_cache.slots,
+                            layer.is_swa,
+                            self.cfg.window,
+                            active_ext,
+                            self.cfg.qk_clip,
+                            lf,
+                            la,
+                        )?;
+                    } else {
+                        ik::attention_split_inner::<true>(
+                            deferred,
+                            ctx,
+                            cp,
+                            &q_sub,
+                            &slot_cache.k,
+                            &slot_cache.v,
+                            &table,
+                            &sinks_sub,
+                            partial,
+                            &ao_sub,
+                            Some(&gate_sub),
+                            Some(&layer.attn_q_clip),
+                            None,
+                            sub,
+                            nh,
+                            nkv,
+                            sub_pos0,
+                            slot_cache.slots,
+                            layer.is_swa,
+                            self.cfg.window,
+                            active_ext,
+                            self.cfg.qk_clip,
+                            lf,
+                            la,
+                        )?;
+                    }
+                } else if mu {
+                    ik::attention_mu(
+                        ctx,
+                        cp,
+                        &q_sub,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        &table,
+                        &sinks_sub,
+                        &ao_sub,
+                        Some(&gate_sub),
+                        Some(&layer.attn_q_clip),
+                        sub,
+                        nh,
+                        nkv,
+                        sub_pos0,
+                        slot_cache.slots,
+                        layer.is_swa,
+                        self.cfg.window,
+                        active_ext,
+                        self.cfg.qk_clip,
+                        lf,
+                        la,
+                    )?;
+                } else if m8_prefill && can_fuse {
+                    ik::attention_m8_rel(
+                        ctx,
+                        cp,
+                        &q_sub,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        &r_sub,
+                        &layer.attn_rel_bias,
+                        Some(&layer.attn_rel_clip),
+                        &sinks_sub,
+                        &ao_sub,
+                        Some(&gate_sub),
+                        Some(&layer.attn_q_clip),
+                        sub,
+                        nh,
+                        nkv,
+                        sub_pos0,
+                        slot_cache.slots,
+                        layer.is_swa,
+                        self.cfg.window,
+                        active_ext,
+                        self.cfg.qk_clip,
+                        self.cfg.rel_clip,
+                        lf,
+                        la,
+                    )?;
+                } else if m8_prefill {
+                    ik::attention_m8(
+                        ctx,
+                        cp,
+                        &q_sub,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        &table,
+                        &sinks_sub,
+                        &ao_sub,
+                        Some(&gate_sub),
+                        Some(&layer.attn_q_clip),
+                        sub,
+                        nh,
+                        nkv,
+                        sub_pos0,
+                        slot_cache.slots,
+                        layer.is_swa,
+                        self.cfg.window,
+                        active_ext,
+                        self.cfg.qk_clip,
+                        lf,
+                        la,
+                    )?;
+                } else {
+                    ik::attention_fused(
+                        ctx,
+                        cp,
+                        &q_sub,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        &table,
+                        &sinks_sub,
+                        &ao_sub,
+                        Some(&gate_sub),
+                        Some(&layer.attn_q_clip),
+                        sub,
+                        nh,
+                        nkv,
+                        sub_pos0,
+                        slot_cache.slots,
+                        layer.is_swa,
+                        self.cfg.window,
+                        active_ext,
+                        self.cfg.qk_clip,
+                        lf,
+                        la,
+                    )?;
+                }
+                if grouped {
+                    used += counts[sub_off] * nh * ik::PARTIAL_WIDTH;
+                } else {
+                    cp.memory_barrier()?;
+                }
+            }
+            if grouped {
+                ik::combine_sessions(
+                    ctx,
+                    cp,
+                    &sc.attn_partial,
+                    attn_out,
+                    &sc.attn_gate,
+                    nh,
+                    &counts[..rows],
+                )?;
+                cp.memory_barrier()?;
+            }
+
+            let slot_cache = &layout.state_at(0).slots[slot];
+            let owners = if sessions { rows } else { 1 };
+            let histories = |select: fn(&SlotCache) -> &Tensor| {
+                let mut hs = [select(slot_cache); 4];
+                for (r, hist) in hs[..owners].iter_mut().enumerate().skip(1) {
+                    *hist = select(&layout.state_at(r).slots[slot]);
+                }
+                hs
+            };
+            let attn_res =
+                if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
+            #[cfg(target_os = "linux")]
+            let wo_sconv_fused = !use_wo_bf16
+                && !parallel_sconv
+                && ik::wo_sconv4_bf16_supported(
+                    &layer.wo,
+                    &sc.attn_out,
+                    &layer.attn_post_conv,
+                    &slot_cache.attn_hist,
+                    &sc.cur,
+                    None,
+                    attn_res,
+                    rows,
+                    h,
+                    self.cfg.sconv_l_cache,
+                );
+            #[cfg(not(target_os = "linux"))]
+            let wo_sconv_fused = false;
+
+            if wo_sconv_fused {
+                #[cfg(target_os = "linux")]
+                {
+                    ik::wo_sconv4_bf16_rows(
+                        ctx,
+                        cp,
+                        &sc.attn_out,
+                        &layer.wo,
+                        &layer.attn_post_conv,
+                        &histories(|c| &c.attn_hist)[..owners],
+                        &sc.cur,
+                        None,
+                        attn_res,
+                        rows,
+                        h,
+                    )?;
+                }
+            } else {
+                if use_wo_bf16 {
+                    let wo_x = sc.xb.as_ref().unwrap().view(0, &[rows, q_w])?;
+                    k::gemv_cmat_bf16_sets_x3(
+                        ctx,
+                        cp,
+                        [&wo_x, &wo_x, &wo_x],
+                        &[(&layer.wo, &sc.wo_out, 0)],
+                        rows,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    linear_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
+                    cp.memory_barrier()?;
+                }
+                if parallel_sconv {
+                    ik::short_conv_prefill(
+                        ctx,
+                        cp,
+                        &sc.wo_out,
+                        &layer.attn_post_conv,
+                        None,
+                        &slot_cache.attn_hist,
+                        &sc.cur,
+                        attn_res,
+                        rows,
+                        h,
+                        self.cfg.sconv_l_cache,
+                        0,
+                    )?;
+                } else {
+                    for run in &layout.runs {
+                        let residual =
+                            attn_res.map(|t| run.packed(t, h)).transpose()?;
+                        ik::short_conv_fused(
+                            ctx,
+                            cp,
+                            &*run.packed(&sc.wo_out, h)?,
+                            &layer.attn_post_conv,
+                            None,
+                            &run.state.slots[slot].attn_hist,
+                            &*run.packed(&sc.cur, h)?,
+                            None,
+                            residual.as_deref(),
+                            run.len,
+                            h,
+                            self.cfg.sconv_l_cache,
+                            0,
+                        )?;
+                    }
+                }
+            }
+            if let Some(b_idx) = plan.block_save_idx {
+                ik::copy_f32(ctx, cp, &sc.inp_sa, &sc.block_bufs[b_idx], row_elems)?;
+            }
+            cp.memory_barrier()?;
+            if parallel_sconv {
+                ik::short_conv_hist_update(
+                    ctx,
+                    cp,
+                    &sc.wo_out,
+                    &slot_cache.attn_hist,
+                    rows,
+                    h,
+                    hist_len,
+                )?;
+            }
+
+            let (ffn_off, ffn_n_states) = plan.ffn_ptrs;
+            let ffn_ptrs = sc.ptrs_table.view(ffn_off, &[32])?;
+            let ffn_mix_ctrl_fused = if has_msg && rows <= 8 && ctx.matrix_units() {
+                layer.loop_core.as_ref().is_some_and(|lc| {
+                    let ty = lc.ctrl[3].down.ty;
+                    matches!(ty, GgmlType::F32 | GgmlType::Bf16)
+                        && lc.ctrl[3].gain.ty == ty
+                        && lc.ctrl[3].forget.ty == ty
+                        && ik::ctrl_full_norm_supported(
+                            ctx,
+                            h,
+                            self.cfg.loop_gate_rank,
+                            ffn_n_states,
+                        )
+                        .is_some()
+                })
+            } else {
+                false
+            };
+
+            let mut ffn_norm_fused = !has_msg;
+            if ffn_mix_ctrl_fused {
+                let lc = layer
+                    .loop_core
+                    .as_ref()
+                    .context("has_msg set without loop_core")?;
+                let msg_ffn = sc.msg_out.view(3 * row_elems, &[rows, h])?;
+                ik::ctrl_full_norm(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &msg_ffn,
+                    &lc.ctrl[3].down,
+                    &lc.ctrl[3].gain,
+                    &lc.ctrl[3].forget,
+                    Some(&layer.ffn_norm),
+                    &sc.ffn_normed,
+                    Some((
+                        &ffn_ptrs,
+                        &layer.ffn_res_query,
+                        Some(&sc.ffn_inp),
+                        ffn_n_states,
+                    )),
+                    rows,
+                    h,
+                    self.cfg.loop_gate_rank,
+                    1e-6,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+                ffn_norm_fused = true;
+            } else {
+                ik::attn_res_mix_fused(
+                    ctx,
+                    cp,
+                    &ffn_ptrs,
+                    &layer.ffn_res_query,
+                    &sc.ffn_normed,
+                    Some(&sc.ffn_inp),
+                    if ffn_norm_fused { Some(&layer.ffn_norm) } else { None },
+                    rows,
+                    h,
+                    ffn_n_states,
+                    1,
+                    1e-6,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+            }
+
+            if has_msg && !ffn_mix_ctrl_fused {
+                let lc = layer
+                    .loop_core
+                    .as_ref()
+                    .context("has_msg set without loop_core")?;
+                let msg_ffn = sc.msg_out.view(3 * row_elems, &[rows, h])?;
+                let rank = self.cfg.loop_gate_rank;
+                let ffn_ctrl_ty = lc.ctrl[3].down.ty;
+                if rows <= 8
+                    && ctx.matrix_units()
+                    && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
+                    && lc.ctrl[3].gain.ty == ffn_ctrl_ty
+                    && lc.ctrl[3].forget.ty == ffn_ctrl_ty
+                    && ik::ctrl_full_norm_supported(ctx, h, rank, 0).is_some()
+                {
+                    ik::ctrl_full_norm(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &msg_ffn,
+                        &lc.ctrl[3].down,
+                        &lc.ctrl[3].gain,
+                        &lc.ctrl[3].forget,
+                        Some(&layer.ffn_norm),
+                        &sc.ffn_normed,
+                        None,
+                        rows,
+                        h,
+                        rank,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    cp.memory_barrier()?;
+                    ffn_norm_fused = true;
+                } else if rows <= 8
+                    && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
+                    && lc.ctrl[3].gain.ty == ffn_ctrl_ty
+                    && lc.ctrl[3].forget.ty == ffn_ctrl_ty
+                    && rank <= 128
+                    && rank.is_multiple_of(4)
+                    && h.is_multiple_of(4)
+                {
+                    let mid_0 = sc.ctrl_mid.view(0, &[rows, rank])?;
+                    ik::ctrl_down_f32(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &msg_ffn,
+                        &lc.ctrl[3].down,
+                        &mid_0,
+                        rows,
+                        h,
+                        rank,
+                        1e-6,
+                    )?;
+                    cp.memory_barrier()?;
+                    ik::ctrl_blend_f32(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &msg_ffn,
+                        &mid_0,
+                        &lc.ctrl[3].gain,
+                        &lc.ctrl[3].forget,
+                        &sc.ffn_normed,
+                        rows,
+                        h,
+                        rank,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    let mut fused_down = false;
+                    #[cfg(target_os = "linux")]
+                    if ik::ctrl_down_prefill_bf16_m8_supported(
+                        ctx,
+                        &lc.ctrl[3].down,
+                        &sc.ffn_normed,
+                        &msg_ffn,
+                        &sc.ctrl_mid,
+                        rows,
+                        h,
+                        rank,
+                    ) {
+                        ik::ctrl_down_prefill_bf16_m8(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &lc.ctrl[3].down,
+                            &sc.ctrl_mid,
+                            rows,
+                            h,
+                            rank,
+                            1e-6,
+                        )?;
+                        cp.memory_barrier()?;
+                        fused_down = true;
+                    }
+                    if !fused_down {
+                        ik::ctrl_concat_norm(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &sc.ctrl_cat,
+                            rows,
+                            h,
+                            1e-6,
+                        )?;
+                        cp.memory_barrier()?;
+                        linear_bx(
+                            ctx,
+                            cp,
+                            &lc.ctrl[3].down,
+                            &sc.ctrl_cat,
+                            sc.xb.as_ref(),
+                            &sc.ctrl_mid,
+                            rows,
+                        )?;
+                        cp.memory_barrier()?;
+                    }
+                    let mut fused_blend = false;
+                    #[cfg(target_os = "linux")]
+                    if ik::ctrl_blend_prefill_bf16_m8_supported(
+                        ctx,
+                        &lc.ctrl[3].gain,
+                        &lc.ctrl[3].forget,
+                        &sc.ffn_normed,
+                        &msg_ffn,
+                        &sc.ctrl_mid,
+                        &sc.ffn_normed,
+                        rows,
+                        h,
+                        rank,
+                    ) {
+                        ik::ctrl_blend_prefill_bf16_m8(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &sc.ctrl_mid,
+                            &lc.ctrl[3].gain,
+                            &lc.ctrl[3].forget,
+                            &sc.ffn_normed,
+                            rows,
+                            h,
+                            rank,
+                        )?;
+                        cp.memory_barrier()?;
+                        fused_blend = true;
+                    }
+                    if !fused_blend {
+                        linear_multi_bx(
+                            ctx,
+                            cp,
+                            &sc.ctrl_mid,
+                            sc.xb.as_ref(),
+                            &[
+                                (&lc.ctrl[3].gain, &sc.ctrl_gain),
+                                (&lc.ctrl[3].forget, &sc.ctrl_forget),
+                            ],
+                            rows,
+                        )?;
+                        cp.memory_barrier()?;
+                        ik::ctrl_blend(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &sc.ctrl_gain,
+                            &sc.ctrl_forget,
+                            &sc.ffn_normed,
+                            row_elems,
+                        )?;
+                        cp.memory_barrier()?;
+                    }
+                }
+            }
+
+            if !ffn_norm_fused {
+                ik::rms_norm(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    Some(&layer.ffn_norm),
+                    &sc.ffn_normed,
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+            }
+
+            let rows_k = rows * self.cfg.n_expert_used;
+            let has_mlx_moe =
+                layer.gate_up_exps.mlx.is_some() || layer.down_exps.mlx.is_some();
+            let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
+                && !has_mlx_moe
+                && ctx.matrix_units()
+                && h.is_multiple_of(64)
+                && self.cfg.ff_expert.is_multiple_of(64)
+                && sc.xb.is_some()
+                && sc.moe_mid_bf16.is_some()
+                && sc.moe_group_tiles.is_some();
+            let use_moe_sgemm = !use_moe_mu
+                && !has_mlx_moe
+                && rows > ATTN_SPLIT_MAX_ROWS
+                && h.is_multiple_of(64)
+                && self.cfg.ff_expert.is_multiple_of(64)
+                && 2 * self.cfg.ff_expert <= h
+                && self.cfg.n_expert_used.is_power_of_two()
+                && sc.moe_group_tiles.is_some()
+                && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
+                && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
+            let share_gate = sessions
+                && !has_mlx_moe
+                && cfg!(target_os = "linux")
+                && matches!(layer.gate_up_exps.ty, GgmlType::Nvfp4 | GgmlType::Q8_0);
+            let gate_grid =
+                ik::GateGrid::new(layer.gate_up_exps.ty, self.cfg.ff_expert, sessions);
+            let fused_router_bucket = (!sessions || share_gate)
+                && !has_mlx_moe
+                && (2..=8).contains(&rows)
+                && !use_moe_mu
+                && self.cfg.n_expert <= 256
+                && self.cfg.n_expert_used <= 16;
+
+            linear_bx(
+                ctx,
+                cp,
+                &layer.router,
+                &sc.ffn_normed,
+                sc.xb.as_ref(),
+                &sc.router_logits,
+                rows,
+            )?;
+            cp.memory_barrier()?;
+            if fused_router_bucket {
+                let gx_down =
+                    if matches!(layer.down_exps.ty, GgmlType::Nvfp4 | GgmlType::Q8_0) {
+                        h.div_ceil(32)
+                    } else {
+                        h.div_ceil(64)
+                    };
+                ik::router_bucket_ex(
+                    ctx,
+                    cp,
+                    &sc.router_logits,
+                    layer.exp_probs_b.as_ref(),
+                    &sc.exp_ids,
+                    &sc.exp_w,
+                    &sc.sorted_rk,
+                    &sc.moe_tiles,
+                    &sc.moe_n_tiles,
+                    rows,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                    self.cfg.route_scale,
+                    Some((gate_grid.groups, gx_down)),
+                )?;
+                cp.memory_barrier_indirect()?;
+            } else {
+                ik::router(
+                    ctx,
+                    cp,
+                    &sc.router_logits,
+                    layer.exp_probs_b.as_ref(),
+                    &sc.exp_ids,
+                    &sc.exp_w,
+                    rows,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                    self.cfg.route_scale,
+                )?;
+                cp.memory_barrier()?;
+            }
+
+            let fuse_decode_sconv4 =
+                (rows == 1 || sessions) && self.cfg.sconv_l_cache == 4;
+            let use_scalar_moe = sessions || rows == 1;
+            let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
+            let grouped_gate = || {
+                gate_grid.encode(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &layer.gate_up_exps,
+                    &sc.sorted_rk,
+                    &sc.moe_tiles,
+                    &sc.moe_n_tiles,
+                    fused_router_bucket.then_some(16),
+                    layer.gate_up_scale.as_ref(),
+                    &sc.situ_out,
+                    max_tiles,
+                    self.cfg.n_expert_used,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                )
+            };
+            if use_scalar_moe {
+                if fused_router_bucket {
+                    grouped_gate()?;
+                } else {
+                    ik::moe_gate_up_situ_ex(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &layer.gate_up_exps,
+                        &sc.exp_ids,
+                        layer.gate_up_scale.as_ref(),
+                        false,
+                        &sc.situ_out,
+                        rows_k,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                }
+                cp.memory_barrier()?;
+                if fuse_decode_sconv4 {
+                    ik::moe_down_rows(
+                        ctx,
+                        cp,
+                        &sc.situ_out,
+                        &layer.down_exps,
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        layer.down_scale.as_ref(),
+                        false,
+                        &sc.cur,
+                        Some((
+                            &layer.ffn_post_conv,
+                            &histories(|c| &c.ffn_hist)[..owners],
+                            &sc.ffn_inp,
+                        )),
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    ik::moe_down_sum_sconv4_ex(
+                        ctx,
+                        cp,
+                        &sc.situ_out,
+                        &layer.down_exps,
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        layer.down_scale.as_ref(),
+                        false,
+                        &sc.moe_out,
+                        None,
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
+                }
+            } else if use_moe_mu
+                && let (Some(xb), Some(mid_bf16), Some(gtiles)) = (
+                    sc.xb.as_ref(),
+                    sc.moe_mid_bf16.as_ref(),
+                    sc.moe_group_tiles.as_ref(),
+                )
+            {
+                ik::moe_grouped_mu_slotted(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    xb,
+                    &layer.gate_up_exps,
+                    layer.gate_up_scale.as_ref(),
+                    &layer.down_exps,
+                    layer.down_scale.as_ref(),
+                    &sc.exp_ids,
+                    &sc.exp_w,
+                    &sc.sorted_rk,
+                    gtiles,
+                    &sc.moe_n_tiles,
+                    mid_bf16,
+                    &sc.down_out,
+                    &sc.moe_out,
+                    None,
+                    rows,
+                    h,
+                    self.cfg.ff_expert,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                    None,
+                )?;
+            } else if use_moe_sgemm && let Some(gtiles) = sc.moe_group_tiles.as_ref() {
+                ik::moe_grouped_sgemm_slotted(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &layer.gate_up_exps,
+                    layer.gate_up_scale.as_ref(),
+                    &layer.down_exps,
+                    layer.down_scale.as_ref(),
+                    &sc.exp_ids,
+                    &sc.exp_w,
+                    &sc.sorted_rk,
+                    gtiles,
+                    &sc.moe_n_tiles,
+                    &sc.situ_out,
+                    &sc.down_out,
+                    &sc.moe_out,
+                    None,
+                    rows,
+                    h,
+                    self.cfg.ff_expert,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                )?;
+            } else {
+                if !fused_router_bucket {
+                    ik::moe_bucket(
+                        ctx,
+                        cp,
+                        &sc.exp_ids,
+                        &sc.sorted_rk,
+                        &sc.moe_tiles,
+                        &sc.moe_n_tiles,
+                        rows_k,
+                        self.cfg.n_expert,
+                    )?;
+                    cp.memory_barrier()?;
+                }
+                grouped_gate()?;
+                cp.memory_barrier()?;
+                ik::moe_down_m4_ex(
+                    ctx,
+                    cp,
+                    &sc.situ_out,
+                    &layer.down_exps,
+                    &sc.sorted_rk,
+                    &sc.moe_tiles,
+                    &sc.moe_n_tiles,
+                    fused_router_bucket.then_some(32),
+                    &sc.down_out,
+                    max_tiles,
+                    h,
+                )?;
+                cp.memory_barrier()?;
+                if !parallel_sconv {
+                    ik::moe_sum_sconv(
+                        ctx,
+                        cp,
+                        &sc.down_out,
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        layer.down_scale.as_ref(),
+                        &layer.ffn_post_conv,
+                        &slot_cache.ffn_hist,
+                        &sc.cur,
+                        None,
+                        Some(&sc.ffn_inp),
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                        self.cfg.sconv_l_cache,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    ik::moe_sum(
+                        ctx,
+                        cp,
+                        &sc.down_out,
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        layer.down_scale.as_ref(),
+                        &sc.moe_out,
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
+                    cp.memory_barrier()?;
+                }
+            }
+
+            let skip_ffn_sconv = fuse_decode_sconv4
+                || (!use_scalar_moe
+                    && rows >= 2
+                    && !use_moe_mu
+                    && !use_moe_sgemm
+                    && !parallel_sconv);
+            if !skip_ffn_sconv {
+                if use_scalar_moe || use_moe_mu || use_moe_sgemm {
+                    cp.memory_barrier()?;
+                }
+                if parallel_sconv {
+                    ik::short_conv_prefill(
+                        ctx,
+                        cp,
+                        &sc.moe_out,
+                        &layer.ffn_post_conv,
+                        None,
+                        &slot_cache.ffn_hist,
+                        &sc.cur,
+                        Some(&sc.ffn_inp),
+                        rows,
+                        h,
+                        self.cfg.sconv_l_cache,
+                        0,
+                    )?;
+                    cp.memory_barrier()?;
+                    ik::short_conv_hist_update(
+                        ctx,
+                        cp,
+                        &sc.moe_out,
+                        &slot_cache.ffn_hist,
+                        rows,
+                        h,
+                        hist_len,
+                    )?;
+                } else {
+                    for run in &layout.runs {
+                        let residual = run.packed(&sc.ffn_inp, h)?;
+                        ik::short_conv_fused(
+                            ctx,
+                            cp,
+                            &*run.packed(&sc.moe_out, h)?,
+                            &layer.ffn_post_conv,
+                            None,
+                            &run.state.slots[slot].ffn_hist,
+                            &*run.packed(&sc.cur, h)?,
+                            None,
+                            Some(&residual),
+                            run.len,
+                            h,
+                            self.cfg.sconv_l_cache,
+                            0,
+                        )?;
+                    }
+                    cp.memory_barrier()?;
+                }
+            }
+        }
+
+        if compute_logits {
+            let (off, n_states) = sc.output_ptrs;
+            let ptrs = sc.ptrs_table.view(off, &[32])?;
+            ik::attn_res_mix_fused(
+                ctx,
+                cp,
+                &ptrs,
+                &self.output_res_query,
+                &sc.ffn_normed,
+                None,
+                Some(&self.output_norm),
+                rows,
+                h,
+                n_states,
+                1,
+                1e-6,
+                self.cfg.rms_eps,
+            )?;
+            cp.memory_barrier()?;
+            let (count, raw, logits) = if sessions {
+                (rows, &sc.logits_raw, &sc.batch_logits)
+            } else {
+                (1, &sc.logits_raw, out_logits.unwrap_or(&sc.logits))
+            };
+            let input = sc.ffn_normed.view((rows - count) * h, &[count, h])?;
+            if ctx.matrix_units()
+                && self.output.ty == GgmlType::Bf16
+                && self.output.cols.is_multiple_of(64)
+                && count <= 16
+                && let Some(xb) = &sc.xb
+            {
+                let xb_rows = xb.view(0, &[count, h])?;
+                k::to_bf16(ctx, cp, &input, &xb_rows, count * h)?;
+                cp.memory_barrier()?;
+                k::gemv_cmat_bf16_sets(
+                    ctx,
+                    cp,
+                    &[(&self.output, raw)],
+                    &xb_rows,
+                    count,
+                )?;
+            } else {
+                linear(ctx, cp, &self.output, &input, raw, count)?;
+            }
+            cp.memory_barrier()?;
+            ik::softcap(
+                ctx,
+                cp,
+                raw,
+                logits,
+                count,
+                self.cfg.vocab_padded,
+                self.cfg.vocab_unpadded,
+                self.cfg.final_logit_softcapping,
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Per-slot KV cache and causal short-convolution states.
+struct SlotCache {
+    swa: bool,
+    slots: usize,
+    k: Tensor,
+    v: Tensor,
+    k_hist: Tensor,
+    v_hist: Tensor,
+    attn_hist: Tensor,
+    ffn_hist: Tensor,
+}
+
+/// Snapshot of the live sliding windows and short-convolution histories in disk
+/// order, stored on GPU for single-pass copy transfers.
+#[derive(Clone)]
+pub(crate) struct Inkling2GraphSnapshot {
+    pos: usize,
+    recurrent: Tensor,
+}
+
+impl Inkling2GraphSnapshot {
+    /// Sequence position recorded by this snapshot.
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Snapshot payload size in bytes.
+    pub(crate) fn bytes(&self) -> usize {
+        self.recurrent.byte_len()
+    }
+
+    /// Disk serialization segment layout matching
+    /// [`Inkling2GraphState::live_layout`].
+    pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
+        Ok(checkpoint::layout(self.pos, [&self.recurrent]))
+    }
+}
+
+enum Transfer {
+    Save,
+    Restore,
+}
+
+/// Per-session KV caches, short-convolution histories, and sequence position
+/// for [`Inkling2GraphExec`].
+pub(crate) struct Inkling2GraphState {
+    pub(crate) pos: usize,
+    pub(crate) capacity: usize,
+    max_capacity: usize,
+    slots: Vec<SlotCache>,
+    window: usize,
+    histories: Tensor,
+}
+
+impl Inkling2GraphState {
+    fn base(
+        ctx: &MetalContext,
+        cfg: &Config,
+        cap: usize,
+        max_cap: usize,
+        swa_slots: usize,
+    ) -> Result<Self> {
+        let hist_len = cfg.sconv_l_cache - 1;
+        let size = recurrent_bytes_for_rows(cfg, 0) / DType::F32.size();
+        let histories = Tensor::zeros(ctx, &[size], DType::F32)?;
+        let mut cursor = 0;
+        let mut history = |width: usize| -> Result<Tensor> {
+            let view = histories.view(cursor, &[hist_len, width])?;
+            cursor += hist_len * width;
+            Ok(view)
+        };
+        let mut short = None;
+        if swa_slots == ATTN_ROWS {
+            let width: usize = (0..cfg.n_visits)
+                .map(|slot| cfg.phys_of_slot(slot))
+                .filter(|&p| cfg.swa[p])
+                .map(|p| cfg.kv_width(p))
+                .sum();
+            if width > 0 {
+                short = Some(Tensor::zeros(ctx, &[2 * swa_slots * width], DType::F16)?);
+            }
+        }
+        let mut offset = 0;
+        let mut slots = Vec::with_capacity(cfg.n_visits);
+        for slot in 0..cfg.n_visits {
+            let p = cfg.phys_of_slot(slot);
+            let swa = cfg.swa[p];
+            let n_slots = if swa { swa_slots } else { cap };
+            let kw = cfg.kv_width(p);
+            let h = cfg.hidden;
+            let mut kv = || {
+                let shape = [n_slots, kw];
+                if let Some(slab) = short.as_ref().filter(|_| swa) {
+                    let view = slab.view(offset, &shape)?;
+                    offset += n_slots * kw;
+                    Ok(view)
+                } else {
+                    Tensor::zeros(ctx, &shape, DType::F16)
+                }
+            };
+            slots.push(SlotCache {
+                swa,
+                slots: n_slots,
+                k: kv()?,
+                v: kv()?,
+                k_hist: history(kw)?,
+                v_hist: history(kw)?,
+                attn_hist: history(h)?,
+                ffn_hist: history(h)?,
+            });
+        }
+        debug_assert_eq!(cursor, size);
+        Ok(Self {
+            pos: 0,
+            capacity: cap,
+            max_capacity: max_cap,
+            window: cfg.window,
+            histories,
+            slots,
+        })
+    }
+
+    fn recurrent_ranges(
+        &self,
+        pos: usize,
+    ) -> impl Iterator<Item = (&Tensor, usize, usize)> {
+        let rings = self.slots.iter().filter(|s| s.swa).flat_map(move |s| {
+            let ring = Ring { slots: s.slots, window: self.window };
+            [&s.k, &s.v].into_iter().flat_map(move |t| {
+                let stride = t.byte_len() / ring.slots;
+                ring.transfers(pos, stride).map(move |(at, _, n)| (t, at, n))
+            })
+        });
+        rings.chain([(&self.histories, 0, self.histories.byte_len())])
+    }
+
+    fn transfer_recurrent(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        packed: &Tensor,
+        direction: Transfer,
+    ) -> Result<()> {
+        let pass = ctx.begin_concurrent()?;
+        let (buffer, base) = packed.binding();
+        let mut offset = 0;
+        for (live, start, n) in self.recurrent_ranges(pos) {
+            ensure!(
+                start + n <= live.byte_len() && offset + n <= packed.byte_len(),
+                "Inkling checkpoint range out of bounds"
+            );
+            let (ring, at) = live.binding();
+            match direction {
+                Transfer::Save => {
+                    pass.copy_buffer(ring, at + start, buffer, base + offset, n)?
+                }
+                Transfer::Restore => {
+                    pass.copy_buffer(buffer, base + offset, ring, at + start, n)?
+                }
+            }
+            offset += n;
+        }
+        ensure!(offset == packed.byte_len(), "Inkling checkpoint size mismatch");
+        pass.commit_wait()
+    }
+
+    /// Current sequence position.
+    pub(crate) fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Advances the position cursor after a committed GPU pass.
+    pub(crate) fn advance(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    /// Resets the state to position 0 and clears all short-convolution histories.
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        self.pos = 0;
+        self.histories.zero_fill();
+        Ok(())
+    }
+
+    /// Clamps the state back to `pos`. Short-conv histories are not rewound;
+    /// restore from a snapshot when rewinding recurrent state.
+    pub(crate) fn truncate(&mut self, pos: usize) {
+        self.pos = self.pos.min(pos);
+    }
+
+    /// Rewinds the position cursor to `pos` (failing if `pos > self.pos`).
+    pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
+        ensure!(pos <= self.pos, "cannot rollback from {} to {pos}", self.pos);
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// Grows global KV caches (and short local rings on their first growth) so
+    /// at least `tokens` positions fit.
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        tokens: usize,
+    ) -> Result<()> {
+        if tokens <= self.capacity {
+            return Ok(());
+        }
+        ensure!(
+            tokens <= self.max_capacity,
+            "context {tokens} exceeds {}",
+            self.max_capacity
+        );
+        let mut new_cap = self.capacity.max(64);
+        while new_cap < tokens {
+            new_cap = (new_cap * 2).min(self.max_capacity);
+        }
+        let short = self.capacity <= ATTN_ROWS
+            && self.slots.iter().any(|s| s.swa && s.slots == ATTN_ROWS);
+        if short && tokens <= ATTN_ROWS {
+            new_cap = new_cap.min(ATTN_ROWS);
+        }
+        let group = if short { self.slots.len() } else { 1 };
+        let mut pending = Vec::new();
+        for chunk in self.slots.chunks_mut(group) {
+            for s in chunk {
+                let slots = if s.swa {
+                    if new_cap <= ATTN_ROWS {
+                        continue;
+                    }
+                    self.window + ATTN_ROWS
+                } else {
+                    new_cap
+                };
+                if slots <= s.slots {
+                    continue;
+                }
+                ensure!(self.pos <= s.slots, "cannot grow a wrapped cache");
+                let shape = [slots, s.k.shape()[1]];
+                let k = Tensor::uninit(ctx, &shape, DType::F16)?;
+                let v = Tensor::uninit(ctx, &shape, DType::F16)?;
+                pending.push((s, k, v));
+            }
+            if self.pos > 0 && !pending.is_empty() {
+                let pass = ctx.begin_concurrent()?;
+                for (s, k, v) in &pending {
+                    let bytes = self.pos * s.k.shape()[1] * 2;
+                    for (src, dst) in [(&s.k, k), (&s.v, v)] {
+                        let (from, read) = src.binding();
+                        let (to, write) = dst.binding();
+                        pass.copy_buffer(from, read, to, write, bytes)?;
+                    }
+                }
+                pass.commit_wait()?;
+            }
+            for (s, k, v) in pending.drain(..) {
+                s.slots = k.shape()[0];
+                s.k = k;
+                s.v = v;
+            }
+        }
+        self.capacity = new_cap;
+        Ok(())
+    }
+
+    /// Total live GPU bytes owned by this state.
+    pub(crate) fn bytes(&self) -> usize {
+        self.histories.byte_len()
+            + self.slots.iter().map(|s| s.k.byte_len() + s.v.byte_len()).sum::<usize>()
+    }
+
+    /// Captures a snapshot of all sliding-window rings and short-conv histories
+    /// at `self.pos`.
+    pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<Inkling2GraphSnapshot> {
+        let size = self.recurrent_ranges(self.pos).map(|(_, _, n)| n).sum();
+        let recurrent = Tensor::uninit(ctx, &[size], DType::I8)?;
+        self.transfer_recurrent(ctx, self.pos, &recurrent, Transfer::Save)?;
+        Ok(Inkling2GraphSnapshot { pos: self.pos, recurrent })
+    }
+
+    /// Short-conv histories cannot be reconstructed at arbitrary past positions.
+    pub(crate) fn snapshot_at(
+        &self,
+        _ctx: &MetalContext,
+        _pos: usize,
+        _fed_from: usize,
+    ) -> Result<Option<Inkling2GraphSnapshot>> {
+        Ok(None)
+    }
+
+    /// Whether [`Self::snapshot_at`] can reconstruct historical windows.
+    pub(crate) fn can_snapshot_at(&self) -> bool {
+        false
+    }
+
+    /// Restores sliding-window rings, short-conv histories, and position from
+    /// `snapshot`.
+    pub(crate) fn restore(
+        &mut self,
+        ctx: &MetalContext,
+        snapshot: &Inkling2GraphSnapshot,
+    ) -> Result<()> {
+        self.ensure_capacity(ctx, snapshot.pos)?;
+        self.transfer_recurrent(
+            ctx,
+            snapshot.pos,
+            &snapshot.recurrent,
+            Transfer::Restore,
+        )?;
+        self.pos = snapshot.pos;
+        Ok(())
+    }
+
+    /// Disk serialization layout of the live sliding-window rings and
+    /// short-conv histories.
+    pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
+        let mut out = checkpoint::layout(self.pos, []);
+        out.extend(
+            self.recurrent_ranges(self.pos)
+                .map(|(t, start, n)| Segment::host(&t.contents()[start..start + n])),
+        );
+        Ok(out)
+    }
+
+    /// Visits global-layer KV prefix rows for disk session tier persistence.
+    pub(crate) fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        for s in self.slots.iter().filter(|s| !s.swa) {
+            for t in [&s.k, &s.v] {
+                visitor.rows(t, 0, tokens, written - tokens, t.shape()[1])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the first `tokens` global KV rows from `from` into `self` and
+    /// sets `self.pos = tokens`.
+    pub(crate) fn copy_prefix_from(
+        &mut self,
+        ctx: &MetalContext,
+        from: &Self,
+        tokens: usize,
+    ) -> Result<()> {
+        ensure!(tokens <= from.pos, "copy_prefix {tokens} > {}", from.pos);
+        self.ensure_capacity(ctx, tokens)?;
+        for (dst, src) in self.slots.iter_mut().zip(&from.slots) {
+            if dst.swa {
+                continue;
+            }
+            let kw = dst.k.shape()[1];
+            let bytes = tokens * kw * 2;
+            if bytes > 0 {
+                host_copy(&src.k, &dst.k, bytes);
+                host_copy(&src.v, &dst.v, bytes);
+            }
+        }
+        self.pos = tokens;
+        Ok(())
+    }
+}
+
+/// Reusable per-engine working activations and sampler buffers for
+/// [`Inkling2GraphExec`].
+pub(crate) struct Inkling2GraphScratch {
+    max_rows: usize,
+    pub(crate) ids: Tensor,
+    pub(crate) next_token: Tensor,
+    pub(crate) logits: Tensor,
+    logits_raw: Tensor,
+    pub(crate) batch_logits: Tensor,
+    pub(crate) batch_draws: Tensor,
+    pub(crate) sampler: SamplerScratch,
+    pub(crate) session_samplers: Vec<SamplerScratch>,
+    cur: Tensor,
+    inp_sa: Tensor,
+    ffn_inp: Tensor,
+    prelude_cur: Tensor,
+    bank_out: Tensor,
+    block_bufs: Vec<Tensor>,
+    ptrs_table: Tensor,
+    visit_plans: Vec<VisitPlan>,
+    output_ptrs: (usize, usize),
+    mix_out: Tensor,
+    msg_out: Tensor,
+    attn_in: [Tensor; 3],
+    attn_in_bf16: Option<[Tensor; 3]>,
+    ctrl_cat: Tensor,
+    ctrl_mid: Tensor,
+    ctrl_gain: Tensor,
+    ctrl_forget: Tensor,
+    q: Tensor,
+    k_raw: Tensor,
+    v_raw: Tensor,
+    k_dyn: Tensor,
+    v_dyn: Tensor,
+    r_proj: Tensor,
+    rel_table: Tensor,
+    sinks: Tensor,
+    attn_partial: Tensor,
+    attn_out: Tensor,
+    attn_gate: Tensor,
+    wo_out: Tensor,
+    ffn_normed: Tensor,
+    router_logits: Tensor,
+    exp_ids: Tensor,
+    exp_w: Tensor,
+    sorted_rk: Tensor,
+    moe_tiles: Tensor,
+    moe_n_tiles: Tensor,
+    situ_out: Tensor,
+    down_out: Tensor,
+    moe_out: Tensor,
+    xb: Option<Tensor>,
+    moe_mid_bf16: Option<Tensor>,
+    moe_group_tiles: Option<Tensor>,
+    vocab: usize,
+}
+
+impl Inkling2GraphScratch {
+    /// Allocates scratch sized for `exec`'s `prefill_rows`.
+    pub(crate) fn new(ctx: &MetalContext, exec: &Inkling2GraphExec) -> Result<Self> {
+        Self::new_with_rows(ctx, exec, exec.prefill_rows)
+    }
+
+    /// Allocates scratch with an explicit row cap `max_rows`.
+    pub(crate) fn new_with_rows(
+        ctx: &MetalContext,
+        exec: &Inkling2GraphExec,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let cfg = &exec.cfg;
+        let r = max_rows.max(1);
+        let h = cfg.hidden;
+        let max_qw = (0..cfg.n_phys).map(|p| cfg.q_width(p)).max().unwrap_or(h);
+        let max_kw = (0..cfg.n_phys).map(|p| cfg.kv_width(p)).max().unwrap_or(h);
+        let max_nh = cfg.n_head.iter().copied().max().unwrap_or(1);
+        let max_nkv = cfg.n_head_kv.iter().copied().max().unwrap_or(1);
+        let max_ext = cfg.window.max(cfg.rel_extent);
+        let rank = cfg.loop_gate_rank.max(1);
+        let k_exp = cfg.n_expert_used;
+        let ff = cfg.ff_expert;
+
+        let mut block_bufs = Vec::with_capacity(16);
+        for _ in 0..16 {
+            block_bufs.push(Tensor::zeros(ctx, &[r, h], DType::F32)?);
+        }
+
+        let cur = Tensor::zeros(ctx, &[r, h], DType::F32)?;
+        let bank_out = Tensor::zeros(ctx, &[r, h], DType::F32)?;
+
+        let mut ptrs_u64: Vec<u64> = Vec::new();
+        let mut push_ptrs = |refs: &[&Tensor]| -> (usize, usize) {
+            let entry_off = ptrs_u64.len() * 2;
+            let mut raw = [0u64; 16];
+            for (i, t) in refs.iter().enumerate() {
+                raw[i] = t.buffer().address() + t.binding().1 as u64;
+            }
+            ptrs_u64.extend_from_slice(&raw);
+            (entry_off, refs.len())
+        };
+
+        let mut visit_plans = Vec::with_capacity(exec.schedule.len());
+        let mut blocks: Vec<usize> = Vec::with_capacity(16);
+        let mut prelude_blocks: Vec<usize> = Vec::new();
+        let mut bank_indices: Vec<usize> = Vec::new();
+        let mut next_buf = 0usize;
+
+        for &(_slot, ip, pass_idx) in &exec.schedule {
+            let loop_action = if cfg.loop_count > 1 && ip == cfg.loop_start {
+                if pass_idx == 0 {
+                    prelude_blocks = blocks.clone();
+                    LoopAction::SavePrelude
+                } else {
+                    bank_indices = blocks[prelude_blocks.len() + 1..].to_vec();
+                    blocks = prelude_blocks.clone();
+                    LoopAction::RestorePrelude
+                }
+            } else {
+                LoopAction::None
+            };
+
+            let layer = &exec.layers[ip];
+            let has_msg = pass_idx > 0 && layer.loop_core.is_some();
+
+            let msg_ptrs = if has_msg {
+                let mut refs: Vec<&Tensor> =
+                    bank_indices.iter().map(|&bi| &block_bufs[bi]).collect();
+                refs.push(&bank_out);
+                Some(push_ptrs(&refs))
+            } else {
+                None
+            };
+
+            let attn_ptrs = if layer.attn_res_query.is_some() {
+                let mut refs: Vec<&Tensor> =
+                    blocks.iter().map(|&bi| &block_bufs[bi]).collect();
+                refs.push(&cur);
+                Some(push_ptrs(&refs))
+            } else {
+                None
+            };
+
+            let block_save_idx = if ip.is_multiple_of(cfg.attn_res_block_size) {
+                let b_idx = next_buf % block_bufs.len();
+                next_buf += 1;
+                blocks.push(b_idx);
+                Some(b_idx)
+            } else {
+                None
+            };
+
+            let ffn_ptrs = {
+                let mut refs: Vec<&Tensor> =
+                    blocks.iter().map(|&bi| &block_bufs[bi]).collect();
+                refs.push(&cur);
+                push_ptrs(&refs)
+            };
+
+            visit_plans.push(VisitPlan {
+                loop_action,
+                msg_ptrs,
+                attn_ptrs,
+                block_save_idx,
+                ffn_ptrs,
+            });
+        }
+
+        let output_ptrs = {
+            let mut refs: Vec<&Tensor> =
+                blocks.iter().map(|&bi| &block_bufs[bi]).collect();
+            refs.push(&cur);
+            push_ptrs(&refs)
+        };
+
+        let ptrs_table = Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&ptrs_u64),
+            &[ptrs_u64.len() * 2],
+            DType::U32,
+        )?;
+
+        let rel_rows = r.min(ATTN_ROWS);
+        let scalar_moe_rows =
+            if ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64) {
+                r.min(ATTN_SPLIT_MAX_ROWS)
+            } else {
+                r
+            };
+        let max_group_tiles = (r * k_exp).div_ceil(32) + cfg.n_expert + 1;
+        let moe_group_tiles =
+            Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
+        let (xb, moe_mid_bf16) = if ctx.matrix_units() {
+            (
+                Some(Tensor::zeros(ctx, &[r, (2 * h).max(max_qw)], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[r * k_exp, ff], DType::BF16)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let out_rows = exec.max_batch_rows().clamp(1, r);
+        let batch_logits =
+            Tensor::zeros(ctx, &[out_rows, cfg.vocab_unpadded], DType::F32)?;
+        Ok(Self {
+            max_rows: r,
+            ids: Tensor::zeros(ctx, &[r], DType::U32)?,
+            next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
+            logits: batch_logits.view(0, &[cfg.vocab_unpadded])?,
+            logits_raw: Tensor::zeros(ctx, &[out_rows, cfg.vocab_padded], DType::F32)?,
+            batch_logits,
+            batch_draws: Tensor::zeros(ctx, &[out_rows], DType::U32)?,
+            sampler: SamplerScratch::new(ctx, cfg.vocab_unpadded)?,
+            session_samplers: Vec::new(),
+            cur,
+            inp_sa: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            ffn_inp: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            prelude_cur: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            bank_out,
+            block_bufs,
+            ptrs_table,
+            visit_plans,
+            output_ptrs,
+            mix_out: Tensor::zeros(ctx, &[4, r, h], DType::F32)?,
+            msg_out: Tensor::zeros(ctx, &[4, r, h], DType::F32)?,
+            attn_in: [
+                Tensor::zeros(ctx, &[r, h], DType::F32)?,
+                Tensor::zeros(ctx, &[r, h], DType::F32)?,
+                Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            ],
+            attn_in_bf16: if ctx.matrix_units() {
+                Some([
+                    Tensor::zeros(ctx, &[r.min(ATTN_SPLIT_MAX_ROWS), h], DType::BF16)?,
+                    Tensor::zeros(ctx, &[r.min(ATTN_SPLIT_MAX_ROWS), h], DType::BF16)?,
+                    Tensor::zeros(ctx, &[r.min(ATTN_SPLIT_MAX_ROWS), h], DType::BF16)?,
+                ])
+            } else {
+                None
+            },
+            ctrl_cat: Tensor::zeros(ctx, &[r, 2 * h], DType::F32)?,
+            ctrl_mid: Tensor::zeros(ctx, &[3, r, rank], DType::F32)?,
+            ctrl_gain: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            ctrl_forget: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            q: Tensor::zeros(ctx, &[r, max_qw], DType::F32)?,
+            k_raw: Tensor::zeros(ctx, &[r, max_kw], DType::F32)?,
+            v_raw: Tensor::zeros(ctx, &[r, max_kw], DType::F32)?,
+            k_dyn: Tensor::zeros(ctx, &[r, max_nkv * cfg.sconv_l_cache], DType::F32)?,
+            v_dyn: Tensor::zeros(ctx, &[r, max_nkv * cfg.sconv_l_cache], DType::F32)?,
+            r_proj: Tensor::zeros(ctx, &[r, max_nh * cfg.rel_len], DType::F32)?,
+            rel_table: Tensor::zeros(ctx, &[rel_rows, max_nh * max_ext], DType::F32)?,
+            sinks: Tensor::zeros(ctx, &[r, max_nh], DType::F32)?,
+            attn_partial: Tensor::zeros(
+                ctx,
+                &[
+                    ATTN_SPLIT_MAX_ROWS,
+                    max_nh,
+                    ik::ATTN_SPLIT_MAX_CHUNKS,
+                    ik::PARTIAL_WIDTH,
+                ],
+                DType::F32,
+            )?,
+            attn_out: Tensor::zeros(ctx, &[r, max_qw], DType::F32)?,
+            attn_gate: Tensor::zeros(ctx, &[r, max_qw], DType::F32)?,
+            wo_out: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            ffn_normed: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            router_logits: Tensor::zeros(ctx, &[r, cfg.n_expert], DType::F32)?,
+            exp_ids: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
+            exp_w: Tensor::zeros(ctx, &[r * k_exp], DType::F32)?,
+            sorted_rk: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
+            moe_tiles: Tensor::zeros(ctx, &[r * k_exp * 4], DType::U32)?,
+            moe_n_tiles: Tensor::zeros(ctx, &[12], DType::U32)?,
+            situ_out: Tensor::zeros(ctx, &[scalar_moe_rows * k_exp, ff], DType::F32)?,
+            down_out: Tensor::zeros(ctx, &[r * k_exp, h], DType::F32)?,
+            moe_out: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            xb,
+            moe_mid_bf16,
+            moe_group_tiles,
+            vocab: cfg.vocab_unpadded,
+        })
+    }
+
+    /// Stages token IDs into `self.ids`.
+    pub(crate) fn stage_tokens(&self, tokens: &[u32]) -> Result<()> {
+        ensure!(
+            tokens.len() <= self.max_rows,
+            "staged {} > {}",
+            tokens.len(),
+            self.max_rows
+        );
+        check_tokens(tokens, self.vocab)?;
+        write_u32s(&self.ids, tokens)
+    }
+
+    /// Sampled next-token output buffer.
+    #[allow(dead_code)]
+    pub(crate) fn next_token(&self) -> &Tensor {
+        &self.next_token
+    }
+
+    /// Row-0 logits buffer (`[vocab_unpadded]` F32).
+    #[allow(dead_code)]
+    pub(crate) fn logits(&self) -> &Tensor {
+        &self.logits
+    }
+
+    /// The active sampler scratch.
+    #[allow(dead_code)]
+    pub(crate) fn sampler(&self) -> &SamplerScratch {
+        &self.sampler
+    }
+
+    /// Resets penalty counts on the active sampler.
+    #[allow(dead_code)]
+    pub(crate) fn begin_request(&self) {
+        self.sampler.reset_counts();
+    }
+}
+
+/// Scratch wrapper implementing [`rows::BatchScratch`] for continuous batching
+/// through [`rows::DeviceGraph`].
+pub(crate) struct Inkling2GraphBatchScratch {
+    pub(crate) scratch: Inkling2GraphScratch,
+}
+
+impl Inkling2GraphBatchScratch {
+    /// Allocates batching scratch sized for `exec` and `capacity` tokens.
+    pub(crate) fn new(
+        ctx: &MetalContext,
+        exec: &Inkling2GraphExec,
+        capacity: usize,
+    ) -> Result<Self> {
+        Ok(Self { scratch: exec.new_scratch(ctx, capacity)? })
+    }
+
+    /// Shared I/O buffers used by [`rows::DeviceGraph`].
+    pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers {
+            tokens: &self.scratch.ids,
+            logits: &self.scratch.batch_logits,
+            draws: &self.scratch.batch_draws,
+        }
+    }
+
+    /// Returns the persistent sampler for batch slot `slot`, if allocated.
+    pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
+        self.scratch.session_samplers.get(slot)
+    }
+
+    /// Ensures `slots` persistent session samplers exist.
+    #[allow(dead_code)]
+    pub(crate) fn resize_session_slots(
+        &mut self,
+        ctx: &MetalContext,
+        exec: &Inkling2GraphExec,
+        slots: usize,
+    ) -> Result<()> {
+        scheduling::resize_slots(&mut self.scratch.session_samplers, slots, || {
+            SamplerScratch::new(ctx, exec.cfg.vocab_unpadded)
+        })
+    }
+
+    /// Moves sampler penalty counts between the engine slot and a batch slot.
+    #[allow(dead_code)]
+    pub(crate) fn move_sampler_counts(
+        &mut self,
+        ctx: &MetalContext,
+        exec: &Inkling2GraphExec,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        if let CountsSlot::Batch(i) = to
+            && self.scratch.session_samplers.get(i).is_none()
+            && i < exec.max_batch_rows()
+        {
+            self.resize_session_slots(ctx, exec, i + 1)?;
+        }
+        scheduling::swap_session_sampler(
+            &mut self.scratch.sampler,
+            &mut self.scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+}
+
+impl rows::BatchScratch for Inkling2GraphBatchScratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        Inkling2GraphBatchScratch::buffers(self)
+    }
+
+    fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
+        Inkling2GraphBatchScratch::sampler_at(self, slot)
+    }
+}

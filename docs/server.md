@@ -682,10 +682,12 @@ Once `<model-dir>/lily-graph.json` exists, `lily`, `lily-bench`, and
 native directory backend (or whenever `LILY_USE_GRAPH_IR=1` is set). Stop ids
 and context length are read from `config.json` with fallback to
 `lily-graph.json`'s `dims` (and context capped by `dims.max_position_embeddings`
-when `graph_ir` is selected). `GraphModel` serves serially with BF16
-position-indexed KV caches (exact snapshot/truncation) and disables disk-tier
-session persistence and speculative drafting. The checkpoint conformance test
-uses `LILY_GRAPH_IR_DIR` when pointing at a wired directory.
+when `graph_ir` is selected). `GraphModel` supports continuous batching and
+disk-tier session persistence (with speculative drafting disabled), and
+`LILY_USE_GRAPH_IR=1` loads all 8 generation backends directly through
+`GraphModel` (`qwen36`, `gemma4`, `glimmer`, `glm53`, `deepseek4`, `qwen4exp`,
+`inkling2`, and Linux `mistral5`). The checkpoint conformance test uses
+`LILY_GRAPH_IR_DIR` when pointing at a wired directory.
 
 To wire and immediately serve or benchmark an unknown safetensors checkpoint in
 one command, pass `--auto-wire <URL>` (with optional `--auto-wire-model <NAME>`

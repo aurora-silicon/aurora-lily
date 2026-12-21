@@ -1135,6 +1135,236 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
 }
 
 #[test]
+fn force_graph_routes_direct_backends_and_preserves_pre_branch_spec_json() {
+    // 1. glm5_next and deepseek_v4 directories stay native with force_graph = false
+    //    and route to graph_ir with force_graph = true.
+    for mt in ["glm5_next", "deepseek_v4"] {
+        let dir = TempDir::new(&format!("detect-direct-{mt}"));
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
+        )
+        .expect("write config");
+        assert_eq!(
+            crate::serve::checkpoint_model_type_with(dir.path(), false)
+                .expect("native"),
+            mt
+        );
+        assert_eq!(
+            crate::serve::checkpoint_model_type_with(dir.path(), true)
+                .expect("force graph"),
+            crate::graph_ir::ARCH
+        );
+    }
+
+    // 2. Mistral 5 directory (params.json + tekken.json) stays native with
+    //    force_graph = false and routes to graph_ir with force_graph = true on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        let dir = TempDir::new("detect-direct-mistral5");
+        let params = json!({
+            "dim": 3072,
+            "n_layers": 72,
+            "head_dim": 256,
+            "n_heads": 16,
+            "n_kv_heads": 1,
+            "hidden_dim": 12288,
+            "vocab_size": crate::mistral5::VOCAB,
+            "max_position_embeddings": crate::mistral5::CONTEXT,
+            "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "norm_eps": 1e-5,
+            "nope": "nope",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "moe": {
+                "num_experts": 512,
+                "num_experts_per_tok": 10,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 4096,
+                "expert_latent_dim": 768,
+                "num_shared_experts": 1,
+                "shortcut_moe_pos1": true,
+                "expert_latent_rms_norm": true,
+                "router_bias_space": "score",
+                "renorm_strategy": "NORMALIZED_SIGMOID"
+            },
+            "gdp": {
+                "n_qk_heads": 24,
+                "n_v_heads": 24,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "num_householder": 3,
+                "output_gate": "mamba2",
+                "decay": { "activation": "softplus", "lower_bound": null }
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "retention": { "max_forget": 0.1 }
+                }
+            },
+            "dsa": {
+                "topk": 2048,
+                "n_heads": 4,
+                "head_dim": 128,
+                "norm_eps": 1e-6,
+                "rope_head_dim": 0
+            },
+            "converted": { "PackMxfp4RoutedExperts": true }
+        });
+        fs::write(
+            dir.path().join("params.json"),
+            serde_json::to_vec(&params).expect("params"),
+        )
+        .expect("write params");
+        fs::write(dir.path().join("tekken.json"), b"{}").expect("write tekken");
+        assert_eq!(
+            crate::serve::checkpoint_model_type_with(dir.path(), false)
+                .expect("native mistral5"),
+            crate::mistral5::ARCH
+        );
+        assert_eq!(
+            crate::serve::checkpoint_model_type_with(dir.path(), true)
+                .expect("force graph mistral5"),
+            crate::graph_ir::ARCH
+        );
+    }
+
+    // 3. A pre-branch lily-graph.json without the new optional fields deserializes
+    //    cleanly and re-serializes without emitting them (preserving spec_hash).
+    let pre_branch = json!({
+        "schema_version": 1,
+        "name": "legacy-moe",
+        "arch_family": "qwen_moe",
+        "dims": {
+            "vocab_size": 1024,
+            "hidden_size": 256,
+            "num_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "intermediate_size": 128,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 2048,
+            "eos_token_ids": [151645],
+            "tie_word_embeddings": true
+        },
+        "rope": {
+            "theta": 1_000_000.0,
+            "partial_rotary_factor": 1.0,
+            "traditional": false
+        },
+        "embeddings": {
+            "embed_tokens": "model.embed_tokens",
+            "final_norm": "model.norm.weight",
+            "final_norm_zero_centered": false,
+            "lm_head": null,
+            "logit_scale": null,
+            "logit_softcap": null
+        },
+        "skip_prefixes": [],
+        "layer_templates": {
+            "moe": [
+                {
+                    "op": "qk_norm",
+                    "q": "q",
+                    "k": "k",
+                    "q_weight": "q_norm.weight",
+                    "k_weight": "k_norm.weight",
+                    "head_dim": 64,
+                    "num_q_heads": 4,
+                    "num_kv_heads": 2,
+                    "eps": 1e-6,
+                    "zero_centered": false
+                },
+                {
+                    "op": "rope",
+                    "q": "q",
+                    "k": "k",
+                    "head_dim": 64,
+                    "num_q_heads": 4,
+                    "num_kv_heads": 2,
+                    "partial_rotary_factor": 1.0
+                },
+                {
+                    "op": "scale",
+                    "input": "x",
+                    "output": "x",
+                    "factor": 1.0
+                },
+                {
+                    "op": "moe_block",
+                    "input": "x",
+                    "output": "x",
+                    "router_weight": "gate",
+                    "gate_weight": "gate_proj",
+                    "up_weight": "up_proj",
+                    "down_weight": "down_proj",
+                    "num_experts": 8,
+                    "top_k": 2,
+                    "intermediate_size": 128,
+                    "norm_topk_prob": true,
+                    "shared_gate_weight": null,
+                    "shared_up_weight": null,
+                    "shared_down_weight": null,
+                    "shared_expert_gate": null
+                }
+            ]
+        },
+        "layer_schedule": ["moe"]
+    });
+    let spec: ModelGraphSpec =
+        serde_json::from_value(pre_branch.clone()).expect("deserialize legacy spec");
+    let reserialized = serde_json::to_value(&spec).expect("reserialize legacy spec");
+    let emb = reserialized["embeddings"].as_object().expect("embeddings");
+    assert!(!emb.contains_key("embed_scale"));
+    assert!(!emb.contains_key("embed_norm_eps"));
+    assert_eq!(
+        emb.keys().collect::<std::collections::BTreeSet<_>>(),
+        pre_branch["embeddings"]
+            .as_object()
+            .expect("legacy embeddings")
+            .keys()
+            .collect::<std::collections::BTreeSet<_>>(),
+    );
+    let ops = reserialized["layer_templates"]["moe"].as_array().expect("ops");
+    let legacy_ops =
+        pre_branch["layer_templates"]["moe"].as_array().expect("legacy ops");
+    assert_eq!(ops.len(), legacy_ops.len());
+    for (op, legacy_op) in ops.iter().zip(legacy_ops.iter()) {
+        assert_eq!(
+            op.as_object()
+                .expect("op")
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            legacy_op
+                .as_object()
+                .expect("legacy op")
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+    }
+    let qk = ops[0].as_object().expect("qk_norm");
+    assert!(!qk.contains_key("v"));
+    let rope = ops[1].as_object().expect("rope");
+    assert!(!rope.contains_key("theta"));
+    assert!(!rope.contains_key("freqs_weight"));
+    let scale = ops[2].as_object().expect("scale");
+    assert!(!scale.contains_key("weight"));
+    let moe = ops[3].as_object().expect("moe_block");
+    assert!(!moe.contains_key("gate_up_weight"));
+    assert!(!moe.contains_key("gelu"));
+    assert!(!moe.contains_key("router_scale_weight"));
+    assert!(!moe.contains_key("expert_scale_weight"));
+    assert_eq!(spec.embeddings.embed_scale, None);
+    assert_eq!(spec.embeddings.embed_norm_eps, None);
+    let roundtrip: ModelGraphSpec =
+        serde_json::from_value(reserialized).expect("roundtrip legacy spec");
+    assert_eq!(roundtrip, spec);
+}
+
+#[test]
 fn graph_model_serves_synthetic_mlx_checkpoint() {
     use crate::engine::{
         Capabilities, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
@@ -1765,18 +1995,18 @@ fn validate_gguf_glimmer_and_gemma4_specs() {
                 bf16_bytes((h * kv) as usize, 130 + il),
             ));
             g4_tensors.push((
-                format!("blk.{il}.attn_q_norm.weight"),
-                vec![hd],
-                f32_id,
-                f32_bytes(hd as usize, 0.0),
-            ));
-            g4_tensors.push((
                 format!("blk.{il}.attn_k_norm.weight"),
                 vec![hd],
                 f32_id,
                 f32_bytes(hd as usize, 0.0),
             ));
         }
+        g4_tensors.push((
+            format!("blk.{il}.attn_q_norm.weight"),
+            vec![hd],
+            f32_id,
+            f32_bytes(hd as usize, 0.0),
+        ));
         g4_tensors.push((
             format!("blk.{il}.attn_output.weight"),
             vec![q, h],
@@ -2252,6 +2482,7 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
         GraphOp::QkNorm {
             q: "q".into(),
             k: "k".into(),
+            v: None,
             q_weight: "model.layers.{layer}.self_attn.q_norm.weight".into(),
             k_weight: "model.layers.{layer}.self_attn.k_norm.weight".into(),
             head_dim: hd,
@@ -2267,6 +2498,8 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
             num_q_heads: nq,
             num_kv_heads: nkv,
             partial_rotary_factor: 1.0,
+            theta: None,
+            freqs_weight: None,
         },
         GraphOp::GqaAttention {
             q: "q".into(),
@@ -2356,6 +2589,8 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
             lm_head: Some("lm_head".into()),
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec![],
         layer_templates,
@@ -3688,6 +3923,8 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
             lm_head: Some("output".into()),
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec![],
         layer_templates,

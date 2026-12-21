@@ -17,7 +17,15 @@ pub mod spec;
 pub mod validate;
 pub mod wire;
 
+mod deepseek4_exec;
 pub mod engine;
+mod gemma4_exec;
+mod glimmer_exec;
+mod glm53_exec;
+mod inkling2_exec;
+#[cfg(target_os = "linux")]
+mod mistral5_exec;
+mod qwen4exp_exec;
 pub mod runner;
 
 pub use inspect::{
@@ -27,8 +35,10 @@ pub use optimize::{
     OptimizationReport, optimize_spec, optimize_spec_gguf, optimize_spec_with_report,
 };
 pub use presets::{
-    example_qwen36_hybrid_spec, example_squared_relu_spec, gemma4_spec_from_config,
-    glimmer_spec, glimmer_spec_from_dims, mistral5_nano_spec, qwen36_spec_from_config,
+    deepseek4_spec_from_config, example_qwen36_hybrid_spec, example_squared_relu_spec,
+    gemma4_spec_from_config, gemma4_spec_from_gguf, glimmer_spec,
+    glimmer_spec_from_dims, glm53_spec_from_config, inkling2_spec_from_config,
+    mistral5_nano_spec, qwen4exp_spec_from_config, qwen36_spec_from_config,
     qwen36_spec_from_gguf,
 };
 pub use spec::{
