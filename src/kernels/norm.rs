@@ -27,19 +27,37 @@ pub fn add_rmsnorm_bf16(
 ) -> Result<()> {
     let h =
         *x.shape().last().ok_or_else(|| anyhow::anyhow!("rmsnorm on 0-d tensor"))?;
+    ensure!(h > 0, "rmsnorm requires H > 0");
     let m = x.numel() / h;
+    ensure!(m > 0, "rmsnorm requires non-empty input");
+    let _ =
+        u32::try_from(h).map_err(|_| anyhow::anyhow!("rmsnorm H {h} exceeds u32"))?;
     ensure!(b.numel() == x.numel(), "addend numel mismatch");
-    ensure!(h == RESIDUAL_H, "residual RMSNorm requires H={RESIDUAL_H}, got {h}");
     ensure!(w.numel() == h, "weight numel {} != H {h}", w.numel());
     ensure!(out.numel() == x.numel(), "output numel mismatch");
     for t in [x, b, w, out] {
         ensure!(t.dtype() == DType::BF16, "rmsnorm expects BF16, got {:?}", t.dtype());
     }
-    let pipeline = ctx.pipeline("add_rmsnorm_bf16", SOURCE, MslVersion::V3_1)?;
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint(x, out, "add_rmsnorm_bf16 x/out")?;
+        crate::kernels::ensure_disjoint(b, out, "add_rmsnorm_bf16 b/out")?;
+        crate::kernels::ensure_disjoint(w, out, "add_rmsnorm_bf16 w/out")?;
+    }
+    if h == RESIDUAL_H {
+        let pipeline = ctx.pipeline("add_rmsnorm_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[x.binding(), b.binding(), w.binding(), out.binding()],
+            &[&eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
+        );
+    }
+    let pipeline = ctx.pipeline("add_rmsnorm_bf16_any", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[x.binding(), b.binding(), w.binding(), out.binding()],
-        &[&eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+        &[&u32_bytes(h), &eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
         Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
     )
 }

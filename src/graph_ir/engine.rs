@@ -5,9 +5,11 @@
 //! and optional FP32 GDN recurrent states ([`GraphState`]). Pure-attention
 //! snapshots carry zero GPU payload bytes; hybrid GDN snapshots clone each
 //! layer's FP32 state and conv window, and both support the disk session tier
-//! via [`Persistence`]. Single-token decode encodes the full forward pass and
-//! sampling into one reusable concurrent [`ComputePass`] (only flushing on ops
-//! that require CPU fallbacks) via [`Scheduling::run_adaptive_decode_step`].
+//! via [`Persistence`]. Fully GPU-resident graphs pipeline single-token
+//! decode via [`LanguageModel::encode_decode_step`] and continuous batching
+//! across up to [`MAX_BATCH_ROWS`] concurrent sessions via
+//! [`rows::DeviceGraph`]; graphs requiring host fallbacks stay on
+//! [`Scheduling::run_adaptive_decode_step`].
 
 use std::cell::RefCell;
 use std::io::Read;
@@ -16,21 +18,22 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy, ModelState,
-    Persistence, Prefill, PrefixVisitor, Scheduling, ScratchApi, Segment, SnapshotApi,
-    Speculation, checkpoint, expect_layout_end, prefill,
+    BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
+    MemoryPolicy, ModelState, Persistence, Prefill, PrefixVisitor, RowsInFlight,
+    RowsStepTiming, Scheduling, ScratchApi, Segment, SnapshotApi, Speculation,
+    checkpoint, expect_layout_end, prefill, rows,
 };
 use crate::gguf::Gguf;
 use crate::graph_ir::presets;
 use crate::graph_ir::runner::{
-    AttentionState, ExecScratch, GdnState, LoadedGraph, PREFILL_CHUNK, flush_pass,
-    open_pass,
+    AttentionState, ExecScratch, GdnState, LoadedGraph, LogitsMode, MAX_BATCH_ROWS,
+    PREFILL_CHUNK, SessionRun, flush_pass, open_pass,
 };
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
 use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::{SamplerScratch, sample_f32};
-use crate::metal::{Buffer, EncodedPass, MetalContext, PendingPass};
+use crate::metal::{Buffer, ComputePass, EncodedPass, MetalContext, PendingPass};
 use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
 
@@ -42,6 +45,8 @@ pub struct GraphModel {
     graph: LoadedGraph,
     max_seq: usize,
     prefill_chunk: usize,
+    gpu_decode: bool,
+    gpu_batch: bool,
 }
 
 /// Snapshot recording the exact position of a KV cache and (for hybrid GDN
@@ -291,7 +296,11 @@ impl DecodeStateApi for GraphState {
 pub struct GraphScratch {
     next_token: Tensor,
     logits: Tensor,
+    batch_tokens: Tensor,
+    batch_draws: Tensor,
+    batch_logits: Tensor,
     sampler: SamplerScratch,
+    session_samplers: Vec<SamplerScratch>,
     exec: RefCell<ExecScratch>,
 }
 
@@ -477,8 +486,8 @@ impl GraphModel {
             let mut pass = None;
             self.graph.forward_chunk_pass(
                 ctx,
-                &mut state.kv_caches,
-                &mut state.gdn_states,
+                &state.kv_caches,
+                &state.gdn_states,
                 &mut state.pos,
                 exec,
                 &logits_view,
@@ -530,12 +539,105 @@ impl Prefill for GraphModel {
     }
 }
 
+impl rows::BatchScratch for GraphScratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers {
+            tokens: &self.batch_tokens,
+            logits: &self.batch_logits,
+            draws: &self.batch_draws,
+        }
+    }
+
+    fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
+        self.session_samplers.get(slot)
+    }
+}
+
+impl rows::DeviceGraph for GraphModel {
+    fn encode_batch<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        sc: &GraphScratch,
+        layout: rows::Layout<'_, GraphState>,
+        ids: &Tensor,
+    ) -> Result<ComputePass<'c>> {
+        let runs: Vec<SessionRun<'_>> = layout
+            .runs()
+            .map(|r| SessionRun {
+                kv_caches: &r.state.kv_caches,
+                gdn_states: &r.state.gdn_states,
+                pos: r.state.pos,
+                len: r.len,
+            })
+            .collect();
+        let max_cap = layout.runs().map(|r| r.state.capacity).max().unwrap_or(1);
+        sc.exec.borrow_mut().ensure_splits(ctx, &self.graph, max_cap)?;
+        let mut pass = Some(ctx.begin_concurrent()?);
+        self.graph.forward_layout_pass(
+            ctx,
+            &mut pass,
+            &runs,
+            &sc.exec.borrow(),
+            Some(ids),
+            None,
+            &sc.batch_logits,
+            LogitsMode::All,
+        )?;
+        pass.context("GPU batch pass unexpectedly flushed")
+    }
+}
+
 impl Scheduling for GraphModel {
-    // Declarative graphs batch all GPU ops + sampling into one concurrent pass
-    // per step, flushing only when an op needs a host fallback, so callers wait
-    // on the returned PendingPass before starting the next step.
+    // Fully GPU-resident graphs pipeline decode through `encode_decode_step`;
+    // graphs needing host fallbacks stay on `run_adaptive_decode_step`.
     fn uses_adaptive_decode(&self) -> bool {
-        true
+        !self.gpu_decode
+    }
+
+    fn max_batch_rows(&self) -> usize {
+        if self.gpu_batch { MAX_BATCH_ROWS } else { 0 }
+    }
+
+    rows::device_batch!();
+
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        if !self.gpu_batch {
+            return None;
+        }
+        // `GraphState::ensure_capacity` doubles up to `self.max_seq`, and during
+        // growth both old and new KV allocations coexist briefly. Reserve for
+        // the doubled peak capacity, matching `Qwen36Model::rotation_reserve`.
+        let peak_cap = max_seq.saturating_add(2).saturating_mul(2).min(self.max_seq);
+        self.session_bytes(peak_cap, checkpoints).and_then(|b| usize::try_from(b).ok())
+    }
+
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut GraphScratch,
+        slots: usize,
+    ) -> Result<()> {
+        crate::engine::scheduling::resize_slots(
+            &mut scratch.session_samplers,
+            slots,
+            || SamplerScratch::new(ctx, self.vocab_size()),
+        )
+    }
+
+    fn move_sampler_counts(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut GraphScratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        rows::ensure_slot(self, ctx, scratch, to)?;
+        crate::engine::scheduling::swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
     }
 
     fn run_adaptive_decode_step<'a>(
@@ -552,16 +654,16 @@ impl Scheduling for GraphModel {
         ensure!((token as usize) < vocab, "token id {token} out of vocab {vocab}");
         ensure!(slot_out < 2, "invalid draw slot {slot_out}");
         state.ensure_capacity(ctx, state.pos + 1)?;
-        let mut exec = scratch.exec.borrow_mut();
-        exec.ensure_splits(ctx, &self.graph, state.capacity)?;
+        scratch.exec.borrow_mut().ensure_splits(ctx, &self.graph, state.capacity)?;
+        let exec = scratch.exec.borrow();
         let logits_view = scratch.logits.view(0, &[1, vocab])?;
         let mut pass = None;
         self.graph.forward_chunk_pass(
             ctx,
-            &mut state.kv_caches,
-            &mut state.gdn_states,
+            &state.kv_caches,
+            &state.gdn_states,
             &mut state.pos,
-            &mut exec,
+            &exec,
             &logits_view,
             &[token],
             true,
@@ -627,6 +729,12 @@ impl GraphModel {
         Ok(Some(spec))
     }
 
+    fn from_graph(ctx: &MetalContext, graph: LoadedGraph, max_seq: usize) -> Self {
+        let gpu_decode = graph.is_fully_gpu_for_rows(ctx, 1);
+        let gpu_batch = gpu_decode && graph.is_fully_gpu_for_rows(ctx, MAX_BATCH_ROWS);
+        Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK, gpu_decode, gpu_batch }
+    }
+
     fn from_gguf_with_spec(
         ctx: &MetalContext,
         gguf_path: &Path,
@@ -635,7 +743,7 @@ impl GraphModel {
         let graph = LoadedGraph::load_gguf_with_spec(ctx, gguf_path, spec)?;
         let max_seq =
             graph.spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
-        Ok(Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK })
+        Ok(Self::from_graph(ctx, graph, max_seq))
     }
 
     fn load_gguf_preset_unlocked(ctx: &MetalContext, gguf_path: &Path) -> Result<Self> {
@@ -686,7 +794,7 @@ impl GraphModel {
                 .max_position_embeddings
                 .clamp(1, Self::KERNEL_CONTEXT);
             let graph = LoadedGraph::load_gguf(ctx, &gguf, &validated.spec)?;
-            return Ok(Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK });
+            return Ok(Self::from_graph(ctx, graph, max_seq));
         }
         let ckpt = Checkpoint::open(dir)?;
         let validated = validate_spec(&spec, &ckpt).map_err(|report| {
@@ -699,7 +807,7 @@ impl GraphModel {
         let max_seq =
             validated.spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
         let graph = LoadedGraph::load(ctx, ckpt, &validated.spec)?;
-        Ok(Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK })
+        Ok(Self::from_graph(ctx, graph, max_seq))
     }
 }
 
@@ -761,10 +869,20 @@ impl LanguageModel for GraphModel {
         capacity_tokens: usize,
     ) -> Result<GraphScratch> {
         let vocab = self.vocab_size();
+        let batch_logits = if self.gpu_batch {
+            Tensor::zeros(ctx, &[MAX_BATCH_ROWS, vocab], DType::F32)?
+        } else {
+            Tensor::zeros(ctx, &[vocab], DType::F32)?
+        };
+        let logits = batch_logits.view(0, &[vocab])?;
         Ok(GraphScratch {
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
-            logits: Tensor::zeros(ctx, &[vocab], DType::F32)?,
+            logits,
+            batch_tokens: Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
+            batch_draws: Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
+            batch_logits,
             sampler: SamplerScratch::new(ctx, vocab)?,
+            session_samplers: Vec::new(),
             exec: RefCell::new(ExecScratch::new(
                 ctx,
                 &self.graph,
@@ -786,15 +904,51 @@ impl LanguageModel for GraphModel {
 
     fn encode_decode_step<'a>(
         &self,
-        _ctx: &'a MetalContext,
-        _state: &GraphState,
-        _scratch: &GraphScratch,
-        _slot_in: usize,
-        _slot_out: usize,
-        _draw: Draw<'_>,
+        ctx: &'a MetalContext,
+        state: &GraphState,
+        scratch: &GraphScratch,
+        slot_in: usize,
+        slot_out: usize,
+        draw: Draw<'_>,
     ) -> Result<EncodedPass<'a>> {
-        anyhow::bail!(
+        ensure!(
+            self.gpu_decode,
             "graph_ir uses adaptive single-step decode (run_adaptive_decode_step)"
-        )
+        );
+        ensure!(state.pos < state.capacity, "decode step past state capacity");
+        ensure!(slot_in < 2 && slot_out < 2, "invalid draw slot");
+        scratch.exec.borrow_mut().ensure_splits(ctx, &self.graph, state.capacity)?;
+        let vocab = self.vocab_size();
+        let tok_in = scratch.next_token.view(slot_in, &[1])?;
+        let tok_out = scratch.next_token.view(slot_out, &[1])?;
+        let logits_view = scratch.logits.view(0, &[1, vocab])?;
+        let run = SessionRun {
+            kv_caches: &state.kv_caches,
+            gdn_states: &state.gdn_states,
+            pos: state.pos,
+            len: 1,
+        };
+        let mut pass = Some(ctx.begin_concurrent()?);
+        self.graph.forward_layout_pass(
+            ctx,
+            &mut pass,
+            &[run],
+            &scratch.exec.borrow(),
+            Some(&tok_in),
+            None,
+            &logits_view,
+            LogitsMode::Last,
+        )?;
+        let p = pass.context("GPU decode pass unexpectedly flushed")?;
+        sample_f32(
+            ctx,
+            &p,
+            &scratch.logits,
+            &scratch.sampler,
+            draw.params,
+            draw.step,
+            &tok_out,
+        )?;
+        p.end()
     }
 }

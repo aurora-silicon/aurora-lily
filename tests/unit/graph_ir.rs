@@ -1138,7 +1138,7 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
 fn graph_model_serves_synthetic_mlx_checkpoint() {
     use crate::engine::{
         Capabilities, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
-        Prefill, ScratchApi, SnapshotApi,
+        Prefill, Scheduling, ScratchApi, SnapshotApi,
     };
     use crate::kernels::sample::SamplingParams;
 
@@ -1187,7 +1187,9 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
     assert_eq!(caps.model, crate::graph_ir::ARCH);
     assert!(caps.disk);
     assert_eq!(caps.draft_tokens, 0);
-    assert_eq!(caps.gpu_rows, 0);
+    assert_eq!(caps.gpu_rows, crate::graph_ir::runner::MAX_BATCH_ROWS);
+    assert!(!model.uses_adaptive_decode());
+    assert!(model.supports_rows_parking());
 
     let mut state = model.new_state(&ctx, 16).expect("new_state");
     assert_eq!(
@@ -1273,6 +1275,14 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
 
     state.truncate(prompt.len());
     assert_eq!(state.pos(), prompt.len());
+    // `encode_decode_step` reads `next_token[slot_in]` on the GPU, and the
+    // second decode step overwrote slot 0. Re-stage `first_tok` for replay.
+    scratch
+        .next_token()
+        .view(0, &[1])
+        .expect("slot0")
+        .write_bytes(bytemuck::bytes_of(&first_tok))
+        .expect("restage first_tok");
     crate::engine::submit_decode(
         &model,
         &ctx,
@@ -1296,6 +1306,13 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
     fork.copy_prefix_from(&ctx, &state, prompt.len()).expect("copy_prefix_from");
     fork.restore(&ctx, &snap).expect("fork restore");
     assert_eq!(fork.pos(), prompt.len());
+    fork.ensure_capacity(&ctx, prompt.len() + 1).expect("fork ensure_capacity");
+    scratch
+        .next_token()
+        .view(0, &[1])
+        .expect("slot0")
+        .write_bytes(bytemuck::cast_slice(&[first_tok]))
+        .expect("stage first_tok for fork");
     crate::engine::submit_decode(
         &model,
         &ctx,
@@ -3838,4 +3855,482 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
             );
         }
     }
+}
+
+fn verify_batch_matches_solo(
+    ctx: &crate::metal::MetalContext,
+    model: &GraphModel,
+    prompts: &[&[u32]],
+    label: &str,
+) {
+    use crate::engine::{
+        BatchRow, DecodeStateApi, Draw, LanguageModel, Prefill, Scheduling, ScratchApi,
+    };
+    use crate::kernels::sample::SamplingParams;
+
+    let greedy = SamplingParams::greedy();
+    let cap = 32usize;
+    let mut solo_sc = model.new_scratch_with_capacity(ctx, cap).expect("solo scratch");
+    let mut batch_sc =
+        model.new_scratch_with_capacity(ctx, cap).expect("batch scratch");
+
+    let mut sessions = Vec::with_capacity(prompts.len());
+    let mut first_tokens = Vec::with_capacity(prompts.len());
+    let mut expected = Vec::with_capacity(prompts.len());
+
+    for (i, &prompt) in prompts.iter().enumerate() {
+        let mut st = model.new_state(ctx, cap).expect("session state");
+        let mut ref_st = model.new_state(ctx, cap).expect("ref state");
+        solo_sc.begin_request();
+        model
+            .prefill(
+                ctx,
+                &mut st,
+                &mut solo_sc,
+                prompt,
+                Some(Draw { params: &greedy, step: 0 }),
+            )
+            .expect("prefill session");
+        let first_tok = solo_sc
+            .next_token()
+            .view(0, &[1])
+            .expect("tok0 view")
+            .to_u32()
+            .expect("tok0 u32")[0];
+        let snap = st.snapshot(ctx).expect("snapshot");
+        ref_st.copy_prefix_from(ctx, &st, prompt.len()).expect("copy prefix");
+        ref_st.restore(ctx, &snap).expect("restore ref");
+
+        // Independent single-session decode reference for 4 steps.
+        let mut ref_draws = Vec::with_capacity(4);
+        let mut slot = 0usize;
+        let mut cur_tok = first_tok;
+        for step in 1..=4usize {
+            crate::engine::submit_decode(
+                model,
+                ctx,
+                &mut ref_st,
+                &solo_sc,
+                slot,
+                cur_tok,
+                Draw { params: &greedy, step },
+            )
+            .unwrap_or_else(|e| panic!("{label} solo s{i} step {step}: {e}"))
+            .wait()
+            .expect("wait solo");
+            slot = 1 - slot;
+            cur_tok = solo_sc
+                .next_token()
+                .view(slot, &[1])
+                .expect("draw view")
+                .to_u32()
+                .expect("draw u32")[0];
+            ref_draws.push(cur_tok);
+        }
+        assert_eq!(ref_st.pos(), prompt.len() + 4);
+
+        sessions.push(st);
+        first_tokens.push(first_tok);
+        expected.push(ref_draws);
+    }
+
+    // Steps 1..=2 via `decode_rows`.
+    let mut cur_tokens = first_tokens;
+    for step in 1..=2usize {
+        let mut rows: Vec<_> = sessions
+            .iter_mut()
+            .enumerate()
+            .map(|(i, state)| BatchRow {
+                state,
+                token: cur_tokens[i],
+                draw: Draw { params: &greedy, step },
+                slot: i,
+            })
+            .collect();
+        let draws = model
+            .decode_rows(ctx, &mut batch_sc, &mut rows)
+            .unwrap_or_else(|e| panic!("{label} decode_rows step {step}: {e}"));
+        assert_eq!(draws.len(), prompts.len());
+        for (i, &tok) in draws.iter().enumerate() {
+            assert_eq!(
+                tok,
+                expected[i][step - 1],
+                "{label} decode_rows session {i} step {step}"
+            );
+            assert_eq!(sessions[i].pos(), prompts[i].len() + step);
+        }
+        cur_tokens = draws;
+    }
+
+    // Steps 3..=4 via pipelined `commit_rows` + `park_rows` + `finish_rows` +
+    // `release_rows` + `finish_rows`.
+    let mut rows: Vec<_> = sessions
+        .iter_mut()
+        .enumerate()
+        .map(|(i, state)| BatchRow {
+            state,
+            token: cur_tokens[i],
+            draw: Draw { params: &greedy, step: 3 },
+            slot: i,
+        })
+        .collect();
+    let step3 = model
+        .commit_rows(ctx, &mut batch_sc, &mut rows, false)
+        .unwrap_or_else(|e| panic!("{label} commit_rows step 3: {e}"));
+    for row in &mut rows {
+        row.token = u32::MAX;
+        row.draw.step = 4;
+    }
+    let mut step4 = model
+        .park_rows(ctx, &batch_sc, &mut rows, &step3, false)
+        .unwrap_or_else(|e| panic!("{label} park_rows step 4: {e}"));
+    assert!(step4.is_parked());
+    let (draws3, _) = model
+        .finish_rows(&batch_sc, step3)
+        .unwrap_or_else(|e| panic!("{label} finish_rows step 3: {e}"));
+    assert_eq!(draws3.len(), prompts.len());
+    for (i, row) in rows.iter_mut().enumerate() {
+        assert_eq!(draws3[i], expected[i][2], "{label} commit_rows session {i} step 3");
+        row.token = draws3[i];
+    }
+    model
+        .release_rows(&batch_sc, &mut step4, &mut rows)
+        .unwrap_or_else(|e| panic!("{label} release_rows step 4: {e}"));
+    assert!(!step4.is_parked());
+    let (draws4, _) = model
+        .finish_rows(&batch_sc, step4)
+        .unwrap_or_else(|e| panic!("{label} finish_rows step 4: {e}"));
+    assert_eq!(draws4.len(), prompts.len());
+    for (i, &tok) in draws4.iter().enumerate() {
+        assert_eq!(tok, expected[i][3], "{label} parked step 4 session {i}");
+        assert_eq!(sessions[i].pos(), prompts[i].len() + 4);
+    }
+}
+
+#[test]
+fn graph_model_continuous_batching_pure_attention() {
+    use crate::engine::{Capabilities, LoadOptions, Scheduling};
+
+    let dir = TempDir::new("batch-pure-attn");
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.hidden_size = 256;
+    spec.dims.intermediate_size = 512;
+    spec.dims.num_attention_heads = 4;
+    spec.dims.num_key_value_heads = 2;
+    spec.dims.head_dim = 64;
+    spec.dims.max_position_embeddings = 64;
+
+    let mut rng = StdRng::seed_from_u64(1234);
+    let h = spec.dims.hidden_size;
+    let vocab = spec.dims.vocab_size;
+    let inter = spec.dims.intermediate_size;
+    let nq = spec.dims.num_attention_heads;
+    let nkv = spec.dims.num_key_value_heads;
+    let hd = spec.dims.head_dim;
+    let mut rand_bf16 = |n: usize, mag: f32| -> Vec<f32> {
+        (0..n).map(|_| bf16::from_f32(rng.gen_range(-mag..mag)).to_f32()).collect()
+    };
+
+    let mut entries = Vec::new();
+    push_bf16(
+        &mut entries,
+        "model.embed_tokens.weight",
+        vec![vocab, h],
+        &rand_bf16(vocab * h, 0.2),
+    );
+    let norm_ones: Vec<f32> = vec![1.0; h];
+    push_bf16(&mut entries, "model.norm.weight", vec![h], &norm_ones);
+    push_bf16(
+        &mut entries,
+        "lm_head.weight",
+        vec![vocab, h],
+        &rand_bf16(vocab * h, 0.05),
+    );
+    for l in 0..spec.dims.num_layers {
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.input_layernorm.weight", l),
+            vec![h],
+            &norm_ones,
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.q_proj.weight", l),
+            vec![nq * hd, h],
+            &rand_bf16(nq * hd * h, 0.05),
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.k_proj.weight", l),
+            vec![nkv * hd, h],
+            &rand_bf16(nkv * hd * h, 0.05),
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.v_proj.weight", l),
+            vec![nkv * hd, h],
+            &rand_bf16(nkv * hd * h, 0.05),
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.o_proj.weight", l),
+            vec![h, nq * hd],
+            &rand_bf16(h * nq * hd, 0.05),
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template(
+                "model.layers.{layer}.post_attention_layernorm.weight",
+                l,
+            ),
+            vec![h],
+            &norm_ones,
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.gate_proj.weight", l),
+            vec![inter, h],
+            &rand_bf16(inter * h, 0.05),
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.up_proj.weight", l),
+            vec![inter, h],
+            &rand_bf16(inter * h, 0.05),
+        );
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.down_proj.weight", l),
+            vec![h, inter],
+            &rand_bf16(h * inter, 0.05),
+        );
+    }
+    write_safetensors_dir(
+        dir.path(),
+        Some(json!({ "model_type": "custom_batch_bf16_test" })),
+        &entries,
+    );
+    fs::write(
+        dir.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec"),
+    )
+    .expect("write lily-graph.json");
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let model =
+        GraphModel::load_locked(&ctx, dir.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load BF16 pure-attention GraphModel");
+    let caps = Capabilities::of(&model, 32, 0);
+    assert_eq!(caps.gpu_rows, crate::graph_ir::runner::MAX_BATCH_ROWS);
+    assert!(model.supports_rows_parking());
+    assert!(!model.uses_adaptive_decode());
+
+    let p0 = [3u32, 17];
+    let p1 = [9u32, 42, 7, 11];
+    let p2 = [1u32, 23, 5, 19, 31, 63];
+    verify_batch_matches_solo(&ctx, &model, &[&p0, &p1, &p2], "pure_attn");
+}
+
+#[test]
+fn graph_model_continuous_batching_gdn_hybrid() {
+    use crate::engine::{LoadOptions, Scheduling};
+
+    let cfg = crate::qwen36::config::Config {
+        arch: crate::qwen36::config::ARCH_DENSE,
+        n_layer: 2,
+        hidden: 64,
+        vocab: 128,
+        rms_eps: 1e-5,
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 16,
+        rope_dim: 16,
+        rope_theta: 10_000.0,
+        n_expert: 0,
+        n_expert_used: 0,
+        ff_expert: 0,
+        ff_shared: 0,
+        ff_dense: 128,
+        gdn_k_heads: 2,
+        gdn_v_heads: 4,
+        gdn_dim: 128,
+        gdn_conv: 4,
+        recurrent: vec![true, false],
+        context_length: 64,
+        eos: 2,
+        pad: 0,
+    };
+    let h = cfg.hidden as u64;
+    let vocab = cfg.vocab as u64;
+    let ff = cfg.ff_dense as u64;
+    let nq = cfg.n_head as u64;
+    let nkv = cfg.n_head_kv as u64;
+    let hd = cfg.head_dim as u64;
+    let kh = cfg.gdn_k_heads as u64;
+    let vh = cfg.gdn_v_heads as u64;
+    let gd = cfg.gdn_dim as u64;
+    let gc = cfg.gdn_conv as u64;
+    let qkv_dim = (2 * kh + vh) * gd;
+    let v_dim = vh * gd;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+
+    let tensors = vec![
+        (
+            "token_embd.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 201),
+        ),
+        ("output_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "output.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 202),
+        ),
+        // Layer 0: tiled GDN (`k_heads = 2, v_heads = 4, head_dim = 128, conv_kernel = 4`)
+        ("blk.0.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.0.attn_qkv.weight",
+            vec![h, qkv_dim],
+            bf16_id,
+            bf16_bytes((h * qkv_dim) as usize, 203),
+        ),
+        (
+            "blk.0.attn_gate.weight",
+            vec![h, v_dim],
+            bf16_id,
+            bf16_bytes((h * v_dim) as usize, 204),
+        ),
+        (
+            "blk.0.ssm_alpha.weight",
+            vec![h, vh],
+            bf16_id,
+            bf16_bytes((h * vh) as usize, 205),
+        ),
+        (
+            "blk.0.ssm_beta.weight",
+            vec![h, vh],
+            bf16_id,
+            bf16_bytes((h * vh) as usize, 206),
+        ),
+        (
+            "blk.0.ssm_out.weight",
+            vec![v_dim, h],
+            bf16_id,
+            bf16_bytes((v_dim * h) as usize, 207),
+        ),
+        (
+            "blk.0.ssm_conv1d.weight",
+            vec![gc, qkv_dim],
+            f32_id,
+            f32_bytes((gc * qkv_dim) as usize, 0.05),
+        ),
+        ("blk.0.ssm_a", vec![vh], f32_id, f32_bytes(vh as usize, -0.5)),
+        ("blk.0.ssm_dt.bias", vec![vh], f32_id, f32_bytes(vh as usize, 0.1)),
+        ("blk.0.ssm_norm.weight", vec![gd], f32_id, f32_bytes(gd as usize, 1.0)),
+        (
+            "blk.0.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.0.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 208),
+        ),
+        (
+            "blk.0.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 209),
+        ),
+        (
+            "blk.0.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 210),
+        ),
+        // Layer 1: gated GQA (`nq = 4, nkv = 2, hd = 16`)
+        ("blk.1.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.1.attn_q.weight",
+            vec![h, 2 * nq * hd],
+            bf16_id,
+            bf16_bytes((h * 2 * nq * hd) as usize, 211),
+        ),
+        (
+            "blk.1.attn_k.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 212),
+        ),
+        (
+            "blk.1.attn_v.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 213),
+        ),
+        ("blk.1.attn_q_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        ("blk.1.attn_k_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        (
+            "blk.1.attn_output.weight",
+            vec![nq * hd, h],
+            bf16_id,
+            bf16_bytes((nq * hd * h) as usize, 214),
+        ),
+        (
+            "blk.1.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.1.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 215),
+        ),
+        (
+            "blk.1.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 216),
+        ),
+        (
+            "blk.1.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 217),
+        ),
+    ];
+
+    let tmp = TempDir::new("batch-gdn-hybrid");
+    let gguf_path = write_synthetic_gguf(tmp.path(), "model.gguf", &tensors);
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open gguf");
+    let spec = qwen36_spec_from_gguf(&gguf, &cfg);
+    validate_spec_gguf(&spec, &gguf).unwrap_or_else(|r| {
+        panic!("GDN hybrid batch validation failed:\n{}", r.to_repair_prompt())
+    });
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec json"),
+    )
+    .expect("write lily-graph.json");
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let model =
+        GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load GDN hybrid GraphModel");
+    assert_eq!(model.max_batch_rows(), crate::graph_ir::runner::MAX_BATCH_ROWS);
+    assert!(model.supports_rows_parking());
+    assert!(!model.uses_adaptive_decode());
+
+    let p0 = [3u32, 17, 42];
+    let p1 = [7u32, 11, 23, 5, 19];
+    verify_batch_matches_solo(&ctx, &model, &[&p0, &p1], "gdn_hybrid");
 }

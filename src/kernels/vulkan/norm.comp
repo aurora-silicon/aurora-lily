@@ -47,6 +47,40 @@ void main() {
 }
 #endif
 
+#ifdef KERNEL_add_rmsnorm_bf16_any
+shared float inv_rms;
+void main() {
+    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint H = arg_u32(4);
+    float eps = arg_f32(5), w_bias = arg_f32(6);
+    uint64_t row_off = 2u * uint64_t(row) * uint64_t(H);
+    U16 x = U16(arg(0) + row_off), b = U16(arg(1) + row_off);
+    U16 w = U16(arg(2)), dst = U16(arg(3) + row_off);
+
+    float acc = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        uint16_t y = bf16_bits(bf16_value(x.v[i]) + bf16_value(b.v[i]));
+        x.v[i] = y;
+        float v = bf16_value(y);
+        acc += v * v;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0) partial[sg] = acc;
+    barrier();
+    if (tid == 0) {
+        float total = 0.0;
+        for (uint i = 0; i < TG / 32; ++i) total += partial[i];
+        inv_rms = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    for (uint i = tid; i < H; i += TG) {
+        float gain = w_bias + bf16_value(w.v[i]);
+        dst.v[i] = bf16_bits(bf16_value(x.v[i]) * inv_rms * gain);
+    }
+}
+#endif
+
 // Zero-barrier subgroup RMSNorm for H == 128 or H == 256: one 32-lane
 // subgroup per row (4 rows per 128-thread workgroup), caching `x` in
 // registers so each row is read once.
