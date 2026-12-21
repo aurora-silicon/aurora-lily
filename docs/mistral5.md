@@ -116,7 +116,9 @@ Matrix reduction order and input rounding can change logits and expert
 selection. Disk caches separate matrix and float sessions. Use
 `LILY_ANE_PREFILL=0` for GPU-only matrix prefill. With no other overrides,
 `LILY_NANO_MATRIX=0` restores the original eight-row float path and turns
-off automatic ANE prefill.
+off automatic ANE prefill. Set `LILY_NANO_MATRIX_R16=0|1` to force the
+32-row (`0`) or spill-free 16-row (`1`) BF16 matrix kernel (default:
+16-row for 128 rows or fewer, 32-row above).
 
 ## ANE prefill
 

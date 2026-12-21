@@ -82,10 +82,12 @@ fn nano_expert_r() -> usize {
 /// where its extra workgroups win, else the 32-row tile).
 fn nano_matrix_r16(rows: usize) -> bool {
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("LILY_NANO_MATRIX_R16").ok().as_deref() {
-        Some("0") => Some(false),
-        Some("1") => Some(true),
-        _ => None,
+    match *MODE.get_or_init(|| {
+        match std::env::var("LILY_NANO_MATRIX_R16").ok().as_deref() {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        }
     }) {
         Some(v) => v,
         None => rows <= 128,
