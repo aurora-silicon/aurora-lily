@@ -733,8 +733,15 @@ impl crate::engine::Speculation for Inkling2Model {
         state.last_dflash2_drafts.clear();
     }
 
+    /// Under memory pressure `AdaptiveDepth` sets the depth from live step
+    /// times instead ([`super::policy::dflash2_self_gates`]).
     fn self_gating_drafts(&self, state: &Inkling2State, _drafts: usize) -> bool {
-        state.use_dflash2() && crate::dflash2::draft_gate_env()
+        super::policy::dflash2_self_gates(
+            state.use_dflash2(),
+            crate::dflash2::draft_gate_env(),
+            self.expert_cache.is_some() || self.memory_limit.is_some(),
+            super::policy::self_gate_env(),
+        )
     }
 
     fn observe_spec_step(
@@ -873,12 +880,7 @@ impl crate::engine::Speculation for Inkling2Model {
 
         // Update cached GPU short-conv rollback pointer table if session buffers changed.
         let n_entries = state.slots.len() * 4;
-        let max_hist_floats = self.cfg.hidden.max(
-            (0..self.cfg.n_phys)
-                .map(|p| self.cfg.kv_width(p))
-                .max()
-                .unwrap_or(self.cfg.hidden),
-        ) * (self.cfg.sconv_l_cache - 1);
+        let max_hist_floats = self.sconv_max_hist_floats();
         {
             let vs_mut = scratch
                 .verify
@@ -895,25 +897,7 @@ impl crate::engine::Speculation for Inkling2Model {
                     + vs_mut.trace[0][0].binding().1 as u64,
             );
             if vs_mut.rb_key != cur_key {
-                let mut entries: Vec<u64> = Vec::with_capacity(n_entries * 3);
-                for (slot, sc_slot) in state.slots.iter().enumerate() {
-                    let tr = &vs_mut.trace[slot];
-                    let kw_c = sc_slot.k_hist.shape()[1] as u64;
-                    let h_c = sc_slot.attn_hist.shape()[1] as u64;
-                    let pairs = [
-                        (&tr[0], &sc_slot.k_hist, kw_c),
-                        (&tr[1], &sc_slot.v_hist, kw_c),
-                        (&tr[2], &sc_slot.attn_hist, h_c),
-                        (&tr[3], &sc_slot.ffn_hist, h_c),
-                    ];
-                    for (t_src, h_dst, c_dim) in pairs {
-                        entries
-                            .push(t_src.buffer().address() + t_src.binding().1 as u64);
-                        entries
-                            .push(h_dst.buffer().address() + h_dst.binding().1 as u64);
-                        entries.push(c_dim);
-                    }
-                }
+                let entries = super::model::rollback_table(&state.slots, &vs_mut.trace);
                 vs_mut.rb_table.write_bytes(bytemuck::cast_slice(&entries))?;
                 vs_mut.rb_key = cur_key;
             }
@@ -1190,33 +1174,13 @@ impl crate::engine::Speculation for Inkling2Model {
         }
 
         // Fallback (EOS/stop cut `accepted < gpu_accepted`, or `!propose`, or non-fast path):
-        // O(1) rollback of short-conv histories from intact `vs.trace`.
-        if (kept < pending.rows || pending.spec_fast_accepted.is_some())
-            && let Some(vs) = &scratch.verify
-        {
-            let row_idx = kept - 1;
-            let hist_len = self.cfg.sconv_l_cache - 1;
-            for (slot, sc_slot) in state.slots.iter_mut().enumerate() {
-                let tr = &vs.trace[slot];
-                let kw = sc_slot.k_hist.shape()[1];
-                let h = sc_slot.attn_hist.shape()[1];
-                let k_bytes = kw * hist_len * 4;
-                let h_bytes = h * hist_len * 4;
-                let k_src = tr[0].view(row_idx * kw, &[hist_len, kw])?;
-                let v_src = tr[1].view(row_idx * kw, &[hist_len, kw])?;
-                let a_src = tr[2].view(row_idx * h, &[hist_len, h])?;
-                let f_src = tr[3].view(row_idx * h, &[hist_len, h])?;
-                host_copy(&k_src, &sc_slot.k_hist, k_bytes);
-                host_copy(&v_src, &sc_slot.v_hist, k_bytes);
-                host_copy(&a_src, &sc_slot.attn_hist, h_bytes);
-                host_copy(&f_src, &sc_slot.ffn_hist, h_bytes);
-            }
-        }
-        state.pos = pending.pos_before + kept;
-        if pending.params.uses_penalties() {
-            scratch.sampler.uncount_rejected(&pending.draws, kept);
-        }
-
+        // O(1) rollback of short-conv histories from intact `vs.trace`. When a
+        // drafter pass follows, the GPU does it at the start of that pass
+        // instead of the CPU copying 3.8 MB (48 slots x 4 histories).
+        let rollback = match pending.spec_fast_accepted {
+            Some(gpu_acc) => accepted != gpu_acc,
+            None => kept < pending.rows,
+        };
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
         let has_df2 = self.dflash2.is_some()
@@ -1225,6 +1189,22 @@ impl crate::engine::Speculation for Inkling2Model {
         let has_ds = self.dspark.is_some()
             && state.dspark.is_some()
             && scratch.dspark_cap.is_some();
+        let gpu_rollback = rollback && (has_df2 || has_ds) && scratch.verify.is_some();
+        if rollback
+            && !gpu_rollback
+            && let Some(vs) = &scratch.verify
+        {
+            super::model::host_rollback(
+                &state.slots,
+                &vs.trace,
+                kept,
+                self.cfg.sconv_l_cache - 1,
+            )?;
+        }
+        state.pos = pending.pos_before + kept;
+        if pending.params.uses_penalties() {
+            scratch.sampler.uncount_rejected(&pending.draws, kept);
+        }
         let do_propose = propose && pending.next_drafts > 0;
         if let Some(ds_state) = &mut state.dspark {
             ds_state.ensure_capacity(ctx, pending.pos_before + kept)?;
@@ -1266,6 +1246,9 @@ impl crate::engine::Speculation for Inkling2Model {
             let cp = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
             cp.set_short();
+            if gpu_rollback && let Some(vs) = &scratch.verify {
+                self.encode_sconv_rollback(ctx, &cp, state, vs, pending.rows, kept)?;
+            }
             if let (Some(df), Some(dst), Some(dsc)) =
                 (&self.dflash2, &state.dflash2, &scratch.dflash2)
             {
@@ -1571,66 +1554,43 @@ impl LanguageModel for Inkling2Model {
         let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
         #[cfg(target_os = "linux")]
         {
-            let skip_auto_ane = ane_auto
-                && stream_store.as_ref().is_some_and(|store| {
-                    let Some(limit) = model.memory_limit else {
-                        return false;
+            use super::policy::{AneBudget, LoadMemory};
+            let budget = model.memory_limit.map_or(AneBudget::Load(None), |limit| {
+                LoadMemory {
+                    limit,
+                    used: (ctx.current_allocated() + model.ane_non_vulkan_bytes())
+                        as u64,
+                    recurrent: model.recurrent_bytes() as u64,
+                    checkpoints: checkpoints as u64,
+                    bytes_per_token: model.bytes_per_token() as u64,
+                    streaming: stream_store
+                        .as_ref()
+                        .map(|s| (s.total_expert_bytes(), s.min_slab_bytes())),
+                }
+                .ane_budget(ane_auto)
+            });
+            match budget {
+                AneBudget::Skip => eprintln!(
+                    "inkling2 ane: skipped: under SSD expert streaming it would leave \
+                     fewer than 75% of the routed experts resident; set \
+                     LILY_ANE_PREFILL to force"
+                ),
+                AneBudget::Load(max_ane_bytes) => {
+                    model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
+                        ctx,
+                        &model.cfg,
+                        &model.layers,
+                        max_ane_bytes,
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            eprintln!(
+                                "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                            );
+                            None
+                        }
                     };
-                    let used =
-                        (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-                    let min_session = model.recurrent_bytes() as u64
-                        * (1 + checkpoints as u64)
-                        + 4096 * model.bytes_per_token() as u64;
-                    let min_scratch = 512u64 << 20;
-                    let avail = limit.saturating_sub(
-                        used.saturating_add(min_session).saturating_add(min_scratch),
-                    );
-                    // Under tight SSD expert streaming (< 75% of physical
-                    // experts fit resident), preserve the full headroom for
-                    // resident GPU experts rather than stealing slab slots for
-                    // automatic ANE prefill.
-                    avail.saturating_mul(4)
-                        < store.total_expert_bytes().saturating_mul(3)
-                });
-            if skip_auto_ane {
-                eprintln!(
-                    "inkling2 ane: skipped under tight SSD expert streaming (<75% resident); set LILY_ANE_PREFILL to force"
-                );
-            } else {
-                let max_ane_bytes = model.memory_limit.map(|limit| {
-                    let used =
-                        (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-                    let min_session = model.recurrent_bytes() as u64
-                        * (1 + checkpoints as u64)
-                        + 512 * model.bytes_per_token() as u64;
-                    let min_scratch = 512u64 << 20;
-                    let min_slab =
-                        stream_store.as_ref().map_or(0u64, |s| s.min_slab_bytes());
-                    let spare = limit.saturating_sub(
-                        used.saturating_add(min_session)
-                            .saturating_add(min_scratch)
-                            .saturating_add(min_slab),
-                    );
-                    if stream_store.is_some() {
-                        (spare / 3).min(1536 << 20)
-                    } else {
-                        (spare / 2).min(2048 << 20)
-                    }
-                });
-                model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
-                    ctx,
-                    &model.cfg,
-                    &model.layers,
-                    max_ane_bytes,
-                ) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!(
-                            "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
-                        );
-                        None
-                    }
-                };
+                }
             }
         }
 
@@ -1819,17 +1779,59 @@ impl LanguageModel for Inkling2Model {
 }
 
 impl Inkling2Model {
+    /// Floats in the widest short-conv history (`sconv_rollback`'s grid).
+    fn sconv_max_hist_floats(&self) -> usize {
+        let widest = (0..self.cfg.n_phys)
+            .map(|p| self.cfg.kv_width(p))
+            .max()
+            .unwrap_or(self.cfg.hidden);
+        self.cfg.hidden.max(widest) * (self.cfg.sconv_l_cache - 1)
+    }
+
+    /// Encodes the rollback of every short-conv history of `state` to the
+    /// trace window from verify row `kept - 1` (of `rows`) on, the GPU's
+    /// copy of [`super::model::host_rollback`]. `rb_table`
+    /// was written for this state by the verify this finishes. Ends with a
+    /// barrier, so nothing later in `cp` can see a history half restored.
+    fn encode_sconv_rollback(
+        &self,
+        ctx: &MetalContext,
+        cp: &crate::metal::ComputePass<'_>,
+        state: &Inkling2State,
+        vs: &super::model::VerifyScratch,
+        rows: usize,
+        kept: usize,
+    ) -> Result<()> {
+        ensure!((1..=rows).contains(&kept), "kept {kept} of {rows} verify rows");
+        vs.rb_kept.write_bytes(bytemuck::cast_slice(&[0, u32::try_from(kept)?]))?;
+        crate::kernels::inkling2::sconv_rollback(
+            ctx,
+            cp,
+            &vs.rb_kept,
+            &vs.rb_table,
+            rows,
+            self.cfg.sconv_l_cache - 1,
+            state.slots.len() * 4,
+            self.sconv_max_hist_floats(),
+        )?;
+        cp.memory_barrier()
+    }
+
     fn collect_dflash2_proposals(
         &self,
         state: &mut Inkling2State,
         vs: &super::model::VerifyScratch,
         limit: usize,
     ) -> Result<Vec<u32>> {
-        use crate::dflash2::{Proposals, VerifyCost};
+        use crate::dflash2::Proposals;
 
-        // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost.
-        let cost = VerifyCost::INKLING;
-        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
+        // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost
+        // (`VerifyCost::INKLING`) unless tuned or set by `LILY_VERIFY_COST`.
+        let gate = super::policy::proposal_gate(
+            crate::dflash2::draft_gate_env(),
+            super::policy::verify_cost_env(),
+            self.dflash2.as_deref().and_then(|d| d.verify_cost),
+        );
         Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
             limit,
             gate,

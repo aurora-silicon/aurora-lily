@@ -212,13 +212,33 @@ fn ctrl_full_norm_matches_unfused_and_cpu() {
             .unwrap();
             p.memory_barrier().unwrap();
             ik::ctrl_down_f32(
-                &ctx, p, &u_out, &t_msg, &qw_down, &u_mid, rows, h, rank, 1e-6,
+                &ctx,
+                p,
+                &u_out,
+                &t_msg,
+                &qw_down,
+                &u_mid,
+                rows,
+                h,
+                rank,
+                1e-6,
+                ik::CtrlOrder::Native,
             )
             .unwrap();
             p.memory_barrier().unwrap();
             ik::ctrl_blend_f32(
-                &ctx, p, &u_out, &t_msg, &u_mid, &qw_gain, &qw_forget, &u_out, rows, h,
+                &ctx,
+                p,
+                &u_out,
+                &t_msg,
+                &u_mid,
+                &qw_gain,
+                &qw_forget,
+                &u_out,
+                rows,
+                h,
                 rank,
+                ik::CtrlOrder::Native,
             )
             .unwrap();
             p.memory_barrier().unwrap();
@@ -262,7 +282,17 @@ fn ctrl_full_norm_matches_unfused_and_cpu() {
         let f2 = Tensor::from_f32(&ctx, &cur_in, &[rows, h]).unwrap();
         run(&ctx, |p| {
             ik::ctrl_down_f32(
-                &ctx, p, &u2, &t_msg, &qw_down_f, &u_mid, rows, h, rank, 1e-6,
+                &ctx,
+                p,
+                &u2,
+                &t_msg,
+                &qw_down_f,
+                &u_mid,
+                rows,
+                h,
+                rank,
+                1e-6,
+                ik::CtrlOrder::Native,
             )
             .unwrap();
             p.memory_barrier().unwrap();
@@ -278,6 +308,7 @@ fn ctrl_full_norm_matches_unfused_and_cpu() {
                 rows,
                 h,
                 rank,
+                ik::CtrlOrder::Native,
             )
             .unwrap();
             p.memory_barrier().unwrap();
@@ -353,6 +384,7 @@ fn ctrl_full3_norm_matches_unfused() {
             h,
             rank,
             1e-6,
+            ik::CtrlOrder::Native,
         )
         .unwrap();
         p.memory_barrier().unwrap();
@@ -368,6 +400,7 @@ fn ctrl_full3_norm_matches_unfused() {
             rows,
             h,
             rank,
+            ik::CtrlOrder::Native,
         )
         .unwrap();
         p.memory_barrier().unwrap();

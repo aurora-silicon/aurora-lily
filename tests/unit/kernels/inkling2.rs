@@ -2113,10 +2113,14 @@ fn ctrl_bf16_matches_cpu() {
     let tout = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
 
     let pass = ctx.begin_concurrent().unwrap();
-    ctrl_down_f32(&ctx, &pass, &tcur, &tmsg, &qd, &tmid, rows, h, rank, 1e-6).unwrap();
-    pass.memory_barrier().unwrap();
-    ctrl_blend_f32(&ctx, &pass, &tcur, &tmsg, &tmid, &qg, &qf, &tout, rows, h, rank)
+    let order = CtrlOrder::Native;
+    ctrl_down_f32(&ctx, &pass, &tcur, &tmsg, &qd, &tmid, rows, h, rank, 1e-6, order)
         .unwrap();
+    pass.memory_barrier().unwrap();
+    ctrl_blend_f32(
+        &ctx, &pass, &tcur, &tmsg, &tmid, &qg, &qf, &tout, rows, h, rank, order,
+    )
+    .unwrap();
     pass.commit_wait().unwrap();
 
     let mut expected = Vec::with_capacity(rows * h);

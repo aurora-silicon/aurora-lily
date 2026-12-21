@@ -50,7 +50,8 @@ void main() {
 //     mid[r, o] = W_down[o, 0..H] . rms(cur[r]) + W_down[o, H..2*H] . rms(msg[r])
 // Grid: (ceil(rank / 2), 1, 1), 64 threads (2 subgroups).
 // Buffers: 0 cur, 1 msg, 2 W_down ([rank, 2*H]), 3 mid ([rows, rank]).
-// Params: 4 H, 5 rank, 6 eps, 7 rows.
+// Params: 4 H, 5 rank, 6 eps, 7 rows, 8 f32_order (BF16 only: 1 takes the F32
+// kernel's four-wide steps so weights repacked from F32 sum in its order).
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_inkling2_ctrl_down_f32) || defined(KERNEL_inkling2_ctrl_down_bf16)
 // Zero-barrier single-pass per-row ctrl_down: reads cur[r] and msg[r] ONCE,
@@ -85,7 +86,7 @@ void main() {
 #ifdef KERNEL_inkling2_ctrl_down_bf16
     const uint64_t w0 = arg(2) + uint64_t(o) * uint64_t(2u * H) * 2u;
     const uint64_t w1 = w0 + uint64_t(H) * 2u;
-    if ((H & 7u) == 0u) {
+    if ((H & 7u) == 0u && arg_u32(8) == 0u) {
         const uint H8 = H >> 3u;
         for (uint i = lane; i < H8; i += 32u) {
             const uvec4 u0 = U32x4(w0).v[i];
@@ -139,7 +140,8 @@ void main() {
 //     out[r, i] = (1 - tanh(W_forget[i] . mid[r])) * cur[r, i] + tanh(W_gain[i] . mid[r]) * msg[r, i]
 // Grid: (ceil(H / 32), rows, 1), 128 threads (4 subgroups x 8 rows/sg = 32 rows/WG, 4 lanes/row).
 // Buffers: 0 cur, 1 msg, 2 mid, 3 W_gain ([H, rank]), 4 W_forget ([H, rank]), 5 out, 6 norm_w (unused).
-// Params: 7 H, 8 rank (<= 128), 9 rows, 10 norm_eps.
+// Params: 7 H, 8 rank (<= 128), 9 rows, 10 norm_eps, 11 f32_order (BF16 only:
+// 1 takes the F32 kernel's four-wide steps, see ctrl_down).
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_inkling2_ctrl_blend_f32) || defined(KERNEL_inkling2_ctrl_blend_bf16)
 shared float cb_mid[128];
@@ -181,7 +183,7 @@ void main() {
     const uint64_t wf = arg(4) + uint64_t(i) * uint64_t(rank) * elem_b;
     float g = 0.0, f = 0.0;
 #ifdef KERNEL_inkling2_ctrl_blend_bf16
-    if ((rank & 7u) == 0u) {
+    if ((rank & 7u) == 0u && arg_u32(11) == 0u) {
         const uint r8 = rank >> 3u;
         for (uint k = lane; k < r8; k += 4u) {
             const uint k8 = 8u * k;
@@ -435,7 +437,8 @@ void main() {
 // Batched 3-way ctrl_down_f32/bf16 (per-row high-grid dispatch, j = gl_WorkGroupID.z in 0..3).
 // Grid: (ceil(rank / 4), rows, 3), 128 threads (4 subgroups).
 // Buffers: 0 cur0, 1 cur1, 2 cur2, 3 msg_out, 4 w0, 5 w1, 6 w2, 7 mid_out.
-// Params: 8 H, 9 rank, 10 eps, 11 rows.
+// Params: 8 H, 9 rank, 10 eps, 11 rows, 12 f32_order (BF16 only: 1 takes the
+// F32 kernel's four-wide steps, see ctrl_down).
 #if defined(KERNEL_inkling2_ctrl_down3_f32) || defined(KERNEL_inkling2_ctrl_down3_bf16)
 // Zero-barrier single-pass per-row 3-way ctrl_down: reads cur[r] and msg[r] ONCE,
 // ZERO shared memory, ZERO barriers, (ceil(rank/2), rows, 3) x 64 threads (96*rows WGs across 40 cores)!
@@ -473,7 +476,7 @@ void main() {
 #ifdef KERNEL_inkling2_ctrl_down3_bf16
     const uint64_t w0 = w_base + uint64_t(o) * uint64_t(2u * H) * 2u;
     const uint64_t w1 = w0 + uint64_t(H) * 2u;
-    if ((H & 7u) == 0u) {
+    if ((H & 7u) == 0u && arg_u32(12) == 0u) {
         const uint H8 = H >> 3u;
         for (uint i = lane; i < H8; i += 32u) {
             const uvec4 u0 = U32x4(w0).v[i];
@@ -527,7 +530,8 @@ void main() {
 // Buffers: 0 cur0, 1 cur1, 2 cur2, 3 msg_out, 4 mid_out,
 //          5 wg0, 6 wg1, 7 wg2, 8 wf0, 9 wf1, 10 wf2, 11 out0, 12 out1, 13 out2,
 //          14 nw0, 15 nw1, 16 nw2.
-// Params: 17 H, 18 rank, 19 rows, 20 has_norm, 21 norm_eps.
+// Params: 17 H, 18 rank, 19 rows, 20 has_norm, 21 norm_eps, 22 f32_order (BF16
+// only: 1 takes the F32 kernel's four-wide steps, see ctrl_down).
 #if defined(KERNEL_inkling2_ctrl_blend3_f32) || defined(KERNEL_inkling2_ctrl_blend3_bf16)
 shared float cb3_mid[128];
 
@@ -575,7 +579,7 @@ void main() {
     const uint64_t wf = wf_base + uint64_t(i) * uint64_t(rank) * elem_b;
     float g = 0.0, f = 0.0;
 #ifdef KERNEL_inkling2_ctrl_blend3_bf16
-    if ((rank & 7u) == 0u) {
+    if ((rank & 7u) == 0u && arg_u32(22) == 0u) {
         const uint r8 = rank >> 3u;
         for (uint k = lane; k < r8; k += 4u) {
             const uint k8 = 8u * k;

@@ -70,6 +70,13 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   draft LM head on full-resident native loads (`--mtp-drafts 7`), and
   outperforms DSpark across 1K, 4K, and 8K context with 128/128 bit-exact greedy
   parity (hybrid DSpark fallback stays opt-in via `LILY_DFLASH2_HYBRID=1`).
+  DFlash2's confidence gate prices proposals with a fixed verify cost measured
+  with every expert resident, so under SSD expert streaming or a memory limit
+  `AdaptiveDepth` sets the depth from measured step times instead, and the gate
+  trims proposals below it. `LILY_DFLASH2_SELF_GATE=1` or `=0` forces either
+  choice on every load. `LILY_VERIFY_COST=first,marginal` (both finite and
+  positive, e.g. `1.07,0.07`) replaces the gate's cost curve, including a
+  tuned one.
 - **Vision tower** (`mmproj`): `src/inkling2/vision.rs` implements the
   `inkling2v` ViT + projector (`mmproj-F16.gguf` / `mmproj-BF16.gguf` /
   `mmproj-Inkling-2-Mini-Q8_0.gguf`); HTTP image-request routing for 20x20
@@ -115,8 +122,16 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   `engine` (`LanguageModel`, auto memory limit, 2-tensor GGUF SSD expert
   streaming with per-expert `.scale` remapping, and `--memory-limit-gb` fit;
   on tight-RAM Linux laptops, streamed reads default to `POSIX_FADV_DONTNEED`
-  and auto-ANE skips below 75% expert residency unless `LILY_ANE_PREFILL` is
-  set).
+  and auto-ANE takes only the memory above 75% expert residency, skipping
+  when there is none, unless `LILY_ANE_PREFILL` is set).
+- Unsloth GGUFs store the loop controllers in F32 although every value is
+  exactly BF16. On GPUs without matrix units the loader repacks each looped
+  layer whose 12 controller tensors pass that check to BF16 and leaves their
+  F32 ranges unmapped (-54 MiB pinned for UD-Q2_K_XL, half the controller
+  bytes read per token). The BF16 controller kernels then sum in the F32
+  kernels' order, and runs over 8 rows widen the weights back to F32 first, so
+  the logits stay bit-identical (`src/inkling2/repack.rs`).
+  `LILY_INKLING2_REPACK_BF16=0` keeps the F32 tensors for an A/B on one binary.
 - `src/kernels/inkling2.rs`, `src/kernels/vulkan/inkling2.comp`,
   `src/kernels/vulkan/inkling2_attn.comp`, and `src/kernels/vulkan/inkling2_gemm.comp`:
   RMSNorm, per-head L2 clip with log-scale `tau`, vectorized block

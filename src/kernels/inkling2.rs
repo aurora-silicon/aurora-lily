@@ -359,6 +359,30 @@ pub fn ctrl_down_prefill_bf16_m8(
     )
 }
 
+/// Summation order of the BF16 loop-controller kernels ([`ctrl_down_f32`],
+/// [`ctrl_down3_f32`], [`ctrl_blend_f32`], [`ctrl_blend3_f32`]).
+///
+/// The BF16 kernels normally give each lane eight weights per step, while
+/// the F32 kernels give it four. Float addition is not associative, so the
+/// same values summed in the two orders differ in the last bits. Weights that
+/// were repacked losslessly from F32 at load time use [`CtrlOrder::F32`] to
+/// reproduce the F32 kernel's results bit for bit. The flag has no effect on
+/// F32 weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CtrlOrder {
+    /// The BF16 kernel's own eight-wide steps (BF16 checkpoints).
+    #[default]
+    Native,
+    /// The F32 kernel's four-wide steps (BF16 weights repacked from F32).
+    F32,
+}
+
+impl CtrlOrder {
+    fn flag(self) -> usize {
+        usize::from(self == Self::F32)
+    }
+}
+
 /// Fused F32/BF16 loop controller concat-norm + down-projection (`[rows, rank]`).
 /// Loads each `W_down` weight vector ONCE across all `rows <= 8` tokens.
 #[allow(clippy::too_many_arguments)]
@@ -373,6 +397,7 @@ pub fn ctrl_down_f32(
     h: usize,
     rank: usize,
     eps: f32,
+    order: CtrlOrder,
 ) -> Result<()> {
     ensure!(rows <= 8, "ctrl_down_f32 rows={rows} > 8");
     let name = match w_down.ty {
@@ -384,7 +409,13 @@ pub fn ctrl_down_f32(
     pass.dispatch_at(
         &p,
         &[cur.binding(), msg.binding(), w_down.t.binding(), mid.binding()],
-        &[&u32_bytes(h), &u32_bytes(rank), &f32_bytes(eps), &u32_bytes(rows)],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &f32_bytes(eps),
+            &u32_bytes(rows),
+            &u32_bytes(order.flag()),
+        ],
         Grid::Threadgroups { groups: (rank, rows, 1), threadgroup: (32, 1, 1) },
     )
 }
@@ -404,9 +435,11 @@ pub fn ctrl_blend_f32(
     rows: usize,
     h: usize,
     rank: usize,
+    order: CtrlOrder,
 ) -> Result<()> {
     ctrl_blend_norm_f32(
         ctx, pass, cur, msg, mid, w_gain, w_forget, out, None, rows, h, rank, 1e-6,
+        order,
     )
 }
 
@@ -426,6 +459,7 @@ pub fn ctrl_blend_norm_f32(
     h: usize,
     rank: usize,
     norm_eps: f32,
+    order: CtrlOrder,
 ) -> Result<()> {
     ensure!(rows <= 8 && rank <= 128, "ctrl_blend_f32 rows={rows} rank={rank}");
     ensure!(
@@ -457,7 +491,13 @@ pub fn ctrl_blend_norm_f32(
             out.binding(),
             norm_w.unwrap_or(out).binding(),
         ],
-        &[&u32_bytes(h), &u32_bytes(rank), &u32_bytes(rows), &f32_bytes(norm_eps)],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &u32_bytes(rows),
+            &f32_bytes(norm_eps),
+            &u32_bytes(order.flag()),
+        ],
         Grid::Threadgroups {
             groups: (h.div_ceil(32), rows, 1),
             threadgroup: (128, 1, 1),
@@ -479,6 +519,7 @@ pub fn ctrl_down3_f32(
     h: usize,
     rank: usize,
     eps: f32,
+    order: CtrlOrder,
 ) -> Result<()> {
     ensure!(rows <= 8, "ctrl_down3_f32 rows={rows} > 8");
     let ty = w_down[0].ty;
@@ -504,7 +545,13 @@ pub fn ctrl_down3_f32(
             w_down[2].t.binding(),
             mid_out.binding(),
         ],
-        &[&u32_bytes(h), &u32_bytes(rank), &f32_bytes(eps), &u32_bytes(rows)],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &f32_bytes(eps),
+            &u32_bytes(rows),
+            &u32_bytes(order.flag()),
+        ],
         Grid::Threadgroups {
             groups: (rank.div_ceil(2), rows, 3),
             threadgroup: (64, 1, 1),
@@ -527,10 +574,11 @@ pub fn ctrl_blend3_f32(
     rows: usize,
     h: usize,
     rank: usize,
+    order: CtrlOrder,
 ) -> Result<()> {
     ctrl_blend3_norm_f32(
         ctx, pass, cur, msg_out, mid_out, w_gain, w_forget, out, None, rows, h, rank,
-        1e-6,
+        1e-6, order,
     )
 }
 
@@ -550,6 +598,7 @@ pub fn ctrl_blend3_norm_f32(
     h: usize,
     rank: usize,
     norm_eps: f32,
+    order: CtrlOrder,
 ) -> Result<()> {
     ensure!(rows <= 8 && rank <= 128, "ctrl_blend3_f32 rows={rows} rank={rank}");
     let ty = w_gain[0].ty;
@@ -601,6 +650,7 @@ pub fn ctrl_blend3_norm_f32(
             &u32_bytes(rows),
             &u32_bytes(usize::from(norm_w.is_some())),
             &f32_bytes(norm_eps),
+            &u32_bytes(order.flag()),
         ],
         Grid::Threadgroups {
             groups: (h.div_ceil(32), rows, 3),
