@@ -38,7 +38,7 @@ use crate::deepseek4::tokenizer;
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::calibration::wide_verify_ok;
 use crate::engine::{
-    CountsSlot, Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
+    Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
     expect_layout_end, rows,
 };
 use crate::gguf::{GgmlType, Gguf, Mapped};
@@ -4519,16 +4519,6 @@ impl Ds4GraphBatchScratch {
         &self.core.sampler
     }
 
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.core.begin_request();
-    }
-
-    /// Shared I/O buffers used by [`rows::DeviceGraph`].
-    pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::BatchScratch::buffers(&self.core)
-    }
-
     /// Returns the persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
         rows::BatchScratch::sampler_at(&self.core, slot)
@@ -4541,16 +4531,6 @@ impl Ds4GraphBatchScratch {
         slots: usize,
     ) -> Result<()> {
         self.core.resize_session_slots(ctx, slots)
-    }
-
-    /// Moves sampler penalty counts between the engine slot and a batch slot.
-    pub(crate) fn move_sampler_counts(
-        &mut self,
-        ctx: &MetalContext,
-        from: CountsSlot,
-        to: CountsSlot,
-    ) -> Result<()> {
-        self.core.move_sampler_counts(ctx, from, to)
     }
 }
 

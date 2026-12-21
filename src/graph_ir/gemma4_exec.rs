@@ -5442,16 +5442,6 @@ impl Gemma4GraphBatchScratch {
         Ok(Self { core, scratch })
     }
 
-    /// Resets per-request sampler state (repetition histogram) when idle.
-    pub(crate) fn begin_request(&self) {
-        self.core.begin_request();
-    }
-
-    /// Shared I/O buffers used by [`rows::DeviceGraph`].
-    pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::BatchScratch::buffers(&self.core)
-    }
-
     /// Returns the persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
         rows::BatchScratch::sampler_at(&self.core, slot)

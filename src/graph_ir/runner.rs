@@ -16,6 +16,7 @@ use crate::gguf::{self, GgmlType, Gguf};
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
+use crate::graph_ir::state::{GdnAlt, LayerStatePlan, LayerStateSlot, UnifiedState};
 use crate::kernels::attention::{self, KvCache, KvFormat};
 use crate::kernels::qwen_gguf::QWeight;
 use crate::kernels::{
@@ -68,8 +69,7 @@ impl Default for GraphLoadOptions {
 
 /// One contiguous session slice packed inside a [`LoadedGraph::forward_layout_pass`] batch.
 pub(crate) struct SessionRun<'s> {
-    pub kv_caches: &'s [AttentionState],
-    pub gdn_states: &'s [GdnState],
+    pub state: &'s UnifiedState,
     pub pos: usize,
     pub len: usize,
 }
@@ -275,72 +275,46 @@ enum LoadedOp {
     },
 }
 
-pub(crate) struct AttentionState {
-    pub(crate) k: KvCache,
-    pub(crate) v: KvCache,
-    pub(crate) max_seq: usize,
-    pub(crate) num_kv_heads: usize,
-    pub(crate) head_dim: usize,
+fn kv_slot(state: &UnifiedState, kv_index: usize) -> Result<(&KvCache, &KvCache)> {
+    let slot = state
+        .slots()
+        .get(kv_index)
+        .with_context(|| format!("KV slot index {kv_index} out of bounds"))?;
+    match slot {
+        LayerStateSlot::LinearKv { k, v, .. } => Ok((k, v)),
+        _ => bail!("layer slot {kv_index} is not a LinearKv slot"),
+    }
 }
 
-impl AttentionState {
-    pub(crate) fn new(
-        ctx: &MetalContext,
-        capacity: usize,
-        num_kv_heads: usize,
-        head_dim: usize,
-    ) -> Result<Self> {
-        let capacity = capacity.max(1);
-        let k = KvCache::zeros(ctx, KvFormat::Bf16, num_kv_heads, capacity, head_dim)?;
-        let v = KvCache::zeros(ctx, KvFormat::Bf16, num_kv_heads, capacity, head_dim)?;
-        Ok(Self { k, v, max_seq: capacity, num_kv_heads, head_dim })
-    }
+struct GdnSlotRef<'a> {
+    state: &'a Tensor,
+    conv: &'a Tensor,
+    conv_bf16: Option<&'a Tensor>,
+    alt: Option<&'a GdnAlt>,
+    conv_len: usize,
+}
 
-    pub(crate) fn bytes(&self) -> usize {
-        self.k.bytes() + self.v.bytes()
-    }
-
-    pub(crate) fn k_cache(&self) -> &KvCache {
-        &self.k
-    }
-
-    pub(crate) fn v_cache(&self) -> &KvCache {
-        &self.v
-    }
-
-    /// Copies the first `tokens` rows of every KV head from `src` into `self`.
-    /// Both caches must have identical `(num_kv_heads, head_dim)` and the GPU
-    /// must be idle on both buffers.
-    pub(crate) fn copy_prefix_from(&self, src: &Self, tokens: usize) -> Result<()> {
-        if tokens == 0 {
-            return Ok(());
+fn gdn_slot(
+    state: &UnifiedState,
+    kv_count: usize,
+    gdn_index: usize,
+) -> Result<GdnSlotRef<'_>> {
+    let idx = kv_count + gdn_index;
+    let slot = state
+        .slots()
+        .get(idx)
+        .with_context(|| format!("GDN slot index {idx} out of bounds"))?;
+    match slot {
+        LayerStateSlot::Gdn { state, conv, conv_bf16, alt, conv_len, .. } => {
+            Ok(GdnSlotRef {
+                state,
+                conv,
+                conv_bf16: conv_bf16.as_ref(),
+                alt: alt.as_deref(),
+                conv_len: *conv_len,
+            })
         }
-        ensure!(
-            self.num_kv_heads == src.num_kv_heads && self.head_dim == src.head_dim,
-            "KV shape mismatch: [{}, {}] vs [{}, {}]",
-            self.num_kv_heads,
-            self.head_dim,
-            src.num_kv_heads,
-            src.head_dim
-        );
-        ensure!(
-            tokens <= src.max_seq && tokens <= self.max_seq,
-            "KV prefix copy of {tokens} exceeds capacity (src={}, dst={})",
-            src.max_seq,
-            self.max_seq
-        );
-        let hd = self.head_dim;
-        for h in 0..self.num_kv_heads {
-            let src_off = h * src.max_seq * hd;
-            let dst_off = h * self.max_seq * hd;
-            let k_src = src.k.values.view(src_off, &[tokens, hd])?;
-            let k_dst = self.k.values.view(dst_off, &[tokens, hd])?;
-            k_dst.write_bytes(k_src.contents())?;
-            let v_src = src.v.values.view(src_off, &[tokens, hd])?;
-            let v_dst = self.v.values.view(dst_off, &[tokens, hd])?;
-            v_dst.write_bytes(v_src.contents())?;
-        }
-        Ok(())
+        _ => bail!("layer slot {idx} is not a Gdn slot"),
     }
 }
 
@@ -510,199 +484,6 @@ fn collect_act_slots(
         }
     }
     slots.into_iter().collect()
-}
-
-/// Saved GDN state buffers used for O(1) swap rollback after a rejected
-/// speculative verify pass. Allocated lazily only when speculation runs so
-/// non-speculative sessions keep their original memory footprint.
-struct GdnRollbackAlt {
-    state: Tensor,
-    conv: Tensor,
-    conv_bf16: Option<Tensor>,
-}
-
-/// Per-layer recurrent state for a [`GraphOp::GdnBlock`] layer.
-pub(crate) struct GdnState {
-    /// FP32 recurrent state `[v_heads, head_dim, head_dim]`.
-    pub(crate) state: Tensor,
-    /// FP32 causal conv window: `[3, qkv_dim]` for `kernels::qwen36` tiled
-    /// layers, or `[qkv_dim, conv_kernel - 1]` for host fallback.
-    pub(crate) conv: Tensor,
-    /// BF16 causal conv window `[qkv_dim, 3]` channel-major for `kernels::gdn`
-    /// when `head_dim == 128 && conv_kernel == 4`.
-    pub(crate) conv_bf16: Option<Tensor>,
-    alt: Option<Box<GdnRollbackAlt>>,
-    pub(crate) qkv_dim: usize,
-    pub(crate) conv_len: usize,
-    pub(crate) v_heads: usize,
-    pub(crate) head_dim: usize,
-}
-
-impl GdnState {
-    pub(crate) fn new(
-        ctx: &MetalContext,
-        qkv_dim: usize,
-        conv_kernel: usize,
-        v_heads: usize,
-        head_dim: usize,
-    ) -> Result<Self> {
-        let conv_len = conv_kernel.saturating_sub(1);
-        let conv_bf16 = if head_dim == gdn::GDN_HEAD_DIM && conv_kernel == 4 {
-            Some(Tensor::zeros(ctx, &[qkv_dim, 3], DType::BF16)?)
-        } else {
-            None
-        };
-        Ok(Self {
-            state: Tensor::zeros(ctx, &[v_heads, head_dim, head_dim], DType::F32)?,
-            conv: Tensor::zeros(ctx, &[qkv_dim, conv_len.max(1)], DType::F32)?,
-            conv_bf16,
-            alt: None,
-            qkv_dim,
-            conv_len,
-            v_heads,
-            head_dim,
-        })
-    }
-
-    /// Ensures rollback snapshot buffers are allocated for speculative verify.
-    pub(crate) fn ensure_rollback_alt(&mut self, ctx: &MetalContext) -> Result<()> {
-        if self.alt.is_some() {
-            return Ok(());
-        }
-        let conv_bf16 = if self.conv_bf16.is_some() {
-            Some(Tensor::zeros(ctx, &[self.qkv_dim, 3], DType::BF16)?)
-        } else {
-            None
-        };
-        self.alt = Some(Box::new(GdnRollbackAlt {
-            state: Tensor::zeros(
-                ctx,
-                &[self.v_heads, self.head_dim, self.head_dim],
-                DType::F32,
-            )?,
-            conv: Tensor::zeros(
-                ctx,
-                &[self.qkv_dim, self.conv_len.max(1)],
-                DType::F32,
-            )?,
-            conv_bf16,
-        }));
-        Ok(())
-    }
-
-    pub(crate) fn has_rollback_alt(&self) -> bool {
-        self.alt.is_some()
-    }
-
-    /// Swaps the live state with the saved post-row-0 snapshot in O(1).
-    /// Returns `true` if a rollback snapshot buffer was present.
-    pub(crate) fn take_rollback_snapshot(&mut self) -> bool {
-        let Some(alt) = self.alt.as_mut() else {
-            return false;
-        };
-        std::mem::swap(&mut self.state, &mut alt.state);
-        std::mem::swap(&mut self.conv, &mut alt.conv);
-        if let (Some(live_cb), Some(alt_cb)) =
-            (self.conv_bf16.as_mut(), alt.conv_bf16.as_mut())
-        {
-            std::mem::swap(live_cb, alt_cb);
-        }
-        true
-    }
-
-    pub(crate) fn state_tensor(&self) -> &Tensor {
-        &self.state
-    }
-
-    pub(crate) fn conv_tensor(&self) -> &Tensor {
-        &self.conv
-    }
-
-    pub(crate) fn conv_bf16_tensor(&self) -> Option<&Tensor> {
-        self.conv_bf16.as_ref()
-    }
-
-    pub(crate) fn reset(&self) -> Result<()> {
-        let z_s = vec![0u8; self.state.byte_len()];
-        self.state.write_bytes(&z_s)?;
-        let z_c = vec![0u8; self.conv.byte_len()];
-        self.conv.write_bytes(&z_c)?;
-        if let Some(cb) = &self.conv_bf16 {
-            let z_cb = vec![0u8; cb.byte_len()];
-            cb.write_bytes(&z_cb)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        let alt_bytes = self.alt.as_ref().map_or(0, |a| {
-            a.state.byte_len()
-                + a.conv.byte_len()
-                + a.conv_bf16.as_ref().map_or(0, Tensor::byte_len)
-        });
-        self.state.byte_len()
-            + self.conv.byte_len()
-            + self.conv_bf16.as_ref().map_or(0, Tensor::byte_len)
-            + alt_bytes
-    }
-
-    pub(crate) fn snapshot_host(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut conv = self.conv.raw_bytes().to_vec();
-        if let Some(cb) = &self.conv_bf16 {
-            conv.extend_from_slice(cb.raw_bytes());
-        }
-        Ok((self.state.raw_bytes().to_vec(), conv))
-    }
-
-    pub(crate) fn restore_host(
-        &self,
-        state_bytes: &[u8],
-        conv_bytes: &[u8],
-    ) -> Result<()> {
-        ensure!(
-            state_bytes.len() == self.state.byte_len(),
-            "GDN state len {} != expected {}",
-            state_bytes.len(),
-            self.state.byte_len()
-        );
-        let f32_len = self.conv.byte_len();
-        if let Some(cb) = &self.conv_bf16 {
-            let expected = f32_len + cb.byte_len();
-            ensure!(
-                conv_bytes.len() == expected,
-                "GDN conv len {} != expected {expected}",
-                conv_bytes.len()
-            );
-            self.state.write_bytes(state_bytes)?;
-            self.conv.write_bytes(&conv_bytes[..f32_len])?;
-            cb.write_bytes(&conv_bytes[f32_len..])?;
-        } else {
-            ensure!(
-                conv_bytes.len() == f32_len,
-                "GDN conv len {} != expected {f32_len}",
-                conv_bytes.len()
-            );
-            self.state.write_bytes(state_bytes)?;
-            self.conv.write_bytes(conv_bytes)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn copy_from(&self, src: &Self) -> Result<()> {
-        ensure!(
-            self.qkv_dim == src.qkv_dim
-                && self.conv_len == src.conv_len
-                && self.v_heads == src.v_heads
-                && self.head_dim == src.head_dim,
-            "GDN state shape mismatch"
-        );
-        self.state.write_bytes(src.state.raw_bytes())?;
-        self.conv.write_bytes(src.conv.raw_bytes())?;
-        if let (Some(dst_cb), Some(src_cb)) = (&self.conv_bf16, &src.conv_bf16) {
-            dst_cb.write_bytes(src_cb.raw_bytes())?;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1561,9 +1342,7 @@ pub struct GraphRunner {
     ctx: Arc<MetalContext>,
     graph: LoadedGraph,
     max_seq: usize,
-    pos: usize,
-    kv_caches: Vec<AttentionState>,
-    gdn_states: Vec<GdnState>,
+    state: UnifiedState,
     exec: ExecScratch,
     logits_buf: Tensor,
 }
@@ -3757,6 +3536,33 @@ impl LoadedGraph {
         self.dflash2.is_some()
     }
 
+    /// Builds the flat [`LayerStatePlan`] blueprint consumed by
+    /// [`UnifiedState`]. Slots `0..self.kv_shapes.len()` hold append-only BF16
+    /// linear KV caches and slots `self.kv_shapes.len()..` hold GDN recurrent
+    /// state buffers.
+    pub(crate) fn state_plans(&self) -> Vec<LayerStatePlan> {
+        let mut plans =
+            Vec::with_capacity(self.kv_shapes.len() + self.gdn_shapes.len());
+        for &(kvh, hd) in &self.kv_shapes {
+            plans.push(LayerStatePlan::LinearKv {
+                kv_heads: kvh,
+                head_dim: hd,
+                format: KvFormat::Bf16,
+            });
+        }
+        let with_alt = self.has_dflash2();
+        for &(qkv_dim, ck, vh, hd) in &self.gdn_shapes {
+            plans.push(LayerStatePlan::Gdn {
+                qkv_dim,
+                conv_kernel: ck,
+                v_heads: vh,
+                head_dim: hd,
+                with_alt,
+            });
+        }
+        plans
+    }
+
     pub(crate) fn dflash2_weights(&self) -> Option<&crate::dflash2::DFlash2Weights> {
         self.dflash2.as_deref()
     }
@@ -4118,9 +3924,7 @@ impl LoadedGraph {
     pub(crate) fn verify<'a>(
         &self,
         ctx: &'a MetalContext,
-        kv_caches: &[AttentionState],
-        gdn_states: &mut [GdnState],
-        pos: &mut usize,
+        state: &mut UnifiedState,
         max_capacity: usize,
         exec: &ExecScratch,
         logits_buf: &Tensor,
@@ -4140,12 +3944,13 @@ impl LoadedGraph {
             self.verify_max_drafts
         );
         ensure!(spec_state.pending.is_none(), "a verify pass is already pending");
+        let pos = state.pos();
         ensure!(
-            *pos < max_capacity,
+            pos < max_capacity,
             "a session of {} tokens exceeds capacity {max_capacity}",
-            *pos + 1
+            pos + 1
         );
-        let fit_drafts = drafts.len().min(max_capacity - *pos - 1);
+        let fit_drafts = drafts.len().min(max_capacity - pos - 1);
         let drafts = &drafts[..fit_drafts];
         let rows = 1 + drafts.len();
         ensure!(
@@ -4158,20 +3963,21 @@ impl LoadedGraph {
         for &tok in drafts {
             ensure!((tok as usize) < vocab, "token id {tok} out of vocab {vocab}");
         }
-        let had_gdn_snapshot = if rows > 1 && !gdn_states.is_empty() {
+        let had_gdn_snapshot = if rows > 1 && !self.gdn_shapes.is_empty() {
             ensure!(
                 self.all_gdn_tiled_for_replay(),
                 "speculative verify rollback requires tiled GDN layers"
             );
-            for st in gdn_states.iter_mut() {
-                st.ensure_rollback_alt(ctx)?;
+            let kv_count = self.kv_shapes.len();
+            for g in 0..self.gdn_shapes.len() {
+                state.ensure_gdn_rollback_alt(ctx, kv_count + g)?;
             }
             true
         } else {
             false
         };
-        let after = (*pos + rows + 1).min(max_capacity);
-        spec_state.ensure_capacity(ctx, self, after, *pos)?;
+        let after = (pos + rows + 1).min(max_capacity);
+        spec_state.ensure_capacity(ctx, self, after, pos)?;
         let toks: Vec<u32> =
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
         spec_sc
@@ -4190,7 +3996,7 @@ impl LoadedGraph {
         let df_aux =
             spec_sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
         let mut pass: Option<ComputePass<'a>> = None;
-        let run = SessionRun { kv_caches, gdn_states, pos: *pos, len: rows };
+        let run = SessionRun { state: &*state, pos, len: rows };
         self.forward_layout_pass_with_spec(
             ctx,
             &mut pass,
@@ -4224,7 +4030,7 @@ impl LoadedGraph {
         let (draws, done) =
             crate::generate::completed_verification(ctx, &spec_sc.draws, rows)?;
         spec_state.pending = Some(VerifiedGraphRows {
-            pos: *pos,
+            pos,
             rows,
             draws: draws.clone(),
             next_drafts,
@@ -4232,7 +4038,7 @@ impl LoadedGraph {
             step0,
             had_gdn_snapshot,
         });
-        *pos += rows;
+        state.advance(rows);
         Ok((draws, done))
     }
 
@@ -4243,8 +4049,7 @@ impl LoadedGraph {
     pub(crate) fn finish_speculation(
         &self,
         ctx: &MetalContext,
-        gdn_states: &mut [GdnState],
-        pos: &mut usize,
+        state: &mut UnifiedState,
         max_capacity: usize,
         sampler: &crate::kernels::sample::SamplerScratch,
         spec_state: &mut GraphSpecState,
@@ -4267,13 +4072,14 @@ impl LoadedGraph {
             pos0, rows, step0, &draws, accepted,
         )?;
         let kept = rb.kept;
-        *pos = rb.new_pos;
+        state.rollback(rb.new_pos)?;
         spec_state.last_drafts.clear();
         spec_sc.copy_drafts.clear();
         let need_replay = rb.need_replay && had_gdn_snapshot;
         if rb.rollback && had_gdn_snapshot {
-            for st in gdn_states.iter_mut() {
-                st.take_rollback_snapshot();
+            let kv_count = self.kv_shapes.len();
+            for g in 0..self.gdn_shapes.len() {
+                state.take_gdn_rollback_snapshot(kv_count + g)?;
             }
         }
         rb.uncount_if_penalized(&params, &draws, sampler);
@@ -4281,15 +4087,15 @@ impl LoadedGraph {
         let has_df2 = self.dflash2.is_some()
             && spec_state.dflash2.is_some()
             && spec_sc.dflash2.is_some();
-        let room = max_capacity.saturating_sub(*pos + 2);
+        let room = max_capacity.saturating_sub(state.pos() + 2);
         let limit = if propose && has_df2 && next_drafts > 0 {
             next_drafts.min(self.max_drafts()).min(room)
         } else {
             0
         };
         if limit > 0 {
-            let grow_to = (*pos + 1 + limit).min(max_capacity);
-            spec_state.ensure_capacity(ctx, self, grow_to, *pos)?;
+            let grow_to = (state.pos() + 1 + limit).min(max_capacity);
+            spec_state.ensure_capacity(ctx, self, grow_to, state.pos())?;
         }
         let need_df2_draft = has_df2 && limit > 0;
         let host_embedded = if need_df2_draft {
@@ -4313,7 +4119,7 @@ impl LoadedGraph {
             #[cfg(target_os = "linux")]
             pass.set_short();
             if need_replay {
-                self.encode_replay_gdn(ctx, &pass, gdn_states, spec_sc, 0, accepted)?;
+                self.encode_replay_gdn(ctx, &pass, state, spec_sc, 0, accepted)?;
                 if has_df2 || need_df2_draft {
                     pass.memory_barrier()?;
                 }
@@ -4362,13 +4168,13 @@ impl LoadedGraph {
     }
 
     /// Replays `rows` accepted tiled-GDN draft rows starting at `offset + 1`
-    /// from `spec_sc.gdn_replay` onto `gdn_states` (which must already hold
-    /// the post-row-0 snapshot via [`GdnState::take_rollback_snapshot`]).
+    /// from `spec_sc.gdn_replay` onto `state` (which must already hold the
+    /// post-row-0 snapshot via [`UnifiedState::take_gdn_rollback_snapshot`]).
     pub(crate) fn encode_replay_gdn(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        gdn_states: &[GdnState],
+        state: &UnifiedState,
         spec_sc: &GraphSpecScratch,
         offset: usize,
         rows: usize,
@@ -4382,6 +4188,7 @@ impl LoadedGraph {
             .context("missing GDN replay scratch for encode_replay_gdn")?;
         let row_offset = offset + 1;
         let need_rows = row_offset + rows;
+        let kv_count = self.kv_shapes.len();
         let mut gdn_list: Vec<(usize, &LoadedGdn)> = Vec::new();
         for layer in &self.layers {
             for op in &layer.ops {
@@ -4414,7 +4221,7 @@ impl LoadedGraph {
                     gdn_list.len() * qwen36::GDN_REPLAY_PTRS_PER_LAYER,
                 );
                 for &(gdn_index, gdn) in &gdn_list {
-                    let st = &gdn_states[gdn_index];
+                    let st = gdn_slot(state, kv_count, gdn_index)?;
                     let buf = replay.layers[gdn_index]
                         .as_ref()
                         .context("missing GDN layer replay buffer")?;
@@ -4437,12 +4244,12 @@ impl LoadedGraph {
                     addrs.extend_from_slice(&[
                         addr(&buf.qkv_f32),
                         addr(&gdn.conv_w_f32_ck),
-                        addr(&st.conv),
+                        addr(st.conv),
                         addr(&buf.alpha_f32),
                         addr(&buf.beta_f32),
                         addr(&gdn.ssm_a_neg_exp_f32),
                         addr(&gdn.dt_bias_f32),
-                        addr(&st.state),
+                        addr(st.state),
                     ]);
                 }
                 let ptr_words = gdn_list.len() * qwen36::GDN_REPLAY_PTRS_PER_LAYER * 2;
@@ -4495,7 +4302,7 @@ impl LoadedGraph {
         let max_chunk = rows.min(4);
         let y_dummy = Tensor::zeros(ctx, &[max_chunk * max_v_dim], DType::BF16)?;
         for &(gdn_index, gdn) in &gdn_list {
-            let st = &gdn_states[gdn_index];
+            let st = gdn_slot(state, kv_count, gdn_index)?;
             let buf = replay.layers[gdn_index]
                 .as_ref()
                 .context("missing GDN layer replay buffer")?;
@@ -4507,7 +4314,7 @@ impl LoadedGraph {
                 dt_bias: &gdn.dt_bias_f32,
                 norm: &gdn.norm_w_f32,
             };
-            let state = qwen36::GdnState { conv: &st.conv, s: &st.state };
+            let gdn_st = qwen36::GdnState { conv: st.conv, s: st.state };
             for start in (0..rows).step_by(4) {
                 let chunk = (rows - start).min(4);
                 let r0 = row_offset + start;
@@ -4522,7 +4329,7 @@ impl LoadedGraph {
                     ctx,
                     pass,
                     &params,
-                    &state,
+                    &gdn_st,
                     None,
                     &qkv_r,
                     &ga_r,
@@ -4535,7 +4342,7 @@ impl LoadedGraph {
                 )?;
                 pass.memory_barrier()?;
                 qwen36::gdn_conv_window(
-                    ctx, pass, &params, &state, None, &qkv_r, chunk,
+                    ctx, pass, &params, &gdn_st, None, &qkv_r, chunk,
                 )?;
                 pass.memory_barrier()?;
             }
@@ -4567,12 +4374,16 @@ impl LoadedGraph {
                 self.all_gdn_tiled_for_replay(),
                 "verify_batch_runs rollback requires tiled GDN layers"
             );
+            let kv_count = self.kv_shapes.len();
             for run in runs {
                 if run.len > 1 {
-                    ensure!(
-                        run.gdn_states.iter().all(GdnState::has_rollback_alt),
-                        "call GdnState::ensure_rollback_alt before verify_batch_runs"
-                    );
+                    for g in 0..self.gdn_shapes.len() {
+                        let st = gdn_slot(run.state, kv_count, g)?;
+                        ensure!(
+                            st.alt.is_some(),
+                            "call UnifiedState::ensure_gdn_rollback_alt before verify_batch_runs"
+                        );
+                    }
                 }
             }
         }
@@ -4607,23 +4418,24 @@ impl LoadedGraph {
     pub(crate) fn finish_verify_block(
         &self,
         ctx: &MetalContext,
-        gdn_states: &mut [GdnState],
+        state: &mut UnifiedState,
         spec_sc: &GraphSpecScratch,
         offset: usize,
         total_rows: usize,
         kept: usize,
     ) -> Result<()> {
-        if gdn_states.is_empty() || kept >= total_rows {
+        if self.gdn_shapes.is_empty() || kept >= total_rows {
             return Ok(());
         }
-        for st in gdn_states.iter_mut() {
-            st.take_rollback_snapshot();
+        let kv_count = self.kv_shapes.len();
+        for g in 0..self.gdn_shapes.len() {
+            state.take_gdn_rollback_snapshot(kv_count + g)?;
         }
         if kept > 1 {
             let pass = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
             pass.set_short();
-            self.encode_replay_gdn(ctx, &pass, gdn_states, spec_sc, offset, kept - 1)?;
+            self.encode_replay_gdn(ctx, &pass, state, spec_sc, offset, kept - 1)?;
             pass.commit_wait()?;
         }
         Ok(())
@@ -4635,9 +4447,7 @@ impl LoadedGraph {
     pub(crate) fn forward_chunk(
         &self,
         ctx: &MetalContext,
-        kv_caches: &[AttentionState],
-        gdn_states: &[GdnState],
-        pos: &mut usize,
+        state: &mut UnifiedState,
         exec: &ExecScratch,
         logits_buf: &Tensor,
         tokens: &[u32],
@@ -4647,9 +4457,7 @@ impl LoadedGraph {
         let mut pending = std::collections::VecDeque::new();
         self.forward_chunk_pass(
             ctx,
-            kv_caches,
-            gdn_states,
-            pos,
+            state,
             exec,
             logits_buf,
             tokens,
@@ -4672,9 +4480,7 @@ impl LoadedGraph {
     pub(crate) fn forward_chunk_pass<'a>(
         &self,
         ctx: &'a MetalContext,
-        kv_caches: &[AttentionState],
-        gdn_states: &[GdnState],
-        pos: &mut usize,
+        state: &mut UnifiedState,
         exec: &ExecScratch,
         logits_buf: &Tensor,
         tokens: &[u32],
@@ -4682,7 +4488,7 @@ impl LoadedGraph {
         pass: &mut Option<ComputePass<'a>>,
         pending: Option<&mut std::collections::VecDeque<crate::metal::PendingPass<'a>>>,
     ) -> Result<()> {
-        let runs = [SessionRun { kv_caches, gdn_states, pos: *pos, len: tokens.len() }];
+        let runs = [SessionRun { state: &*state, pos: state.pos(), len: tokens.len() }];
         let mode = if need_logits { LogitsMode::Last } else { LogitsMode::None };
         self.forward_layout_pass(
             ctx,
@@ -4695,7 +4501,7 @@ impl LoadedGraph {
             logits_buf,
             mode,
         )?;
-        *pos += tokens.len();
+        state.advance(tokens.len());
         Ok(())
     }
 
@@ -4761,19 +4567,13 @@ impl LoadedGraph {
     ) -> Result<()> {
         ensure!(!runs.is_empty(), "forward_layout_pass requires at least one run");
         let mut m = 0usize;
+        let expected_slots = self.kv_shapes.len() + self.gdn_shapes.len();
         for run in runs {
             ensure!(run.len >= 1, "session run len must be >= 1");
             ensure!(
-                run.kv_caches.len() == self.kv_shapes.len(),
-                "KV cache count {} != graph {}",
-                run.kv_caches.len(),
-                self.kv_shapes.len()
-            );
-            ensure!(
-                run.gdn_states.len() == self.gdn_shapes.len(),
-                "GDN state count {} != graph {}",
-                run.gdn_states.len(),
-                self.gdn_shapes.len()
+                run.state.slots().len() == expected_slots,
+                "state slot count {} != graph {expected_slots}",
+                run.state.slots().len()
             );
             m = m.checked_add(run.len).context("packed batch row count overflow")?;
         }
@@ -5169,7 +4969,7 @@ impl LoadedGraph {
                             |_| Ok(()),
                         )?;
                         let run = &runs[0];
-                        let kv = &run.kv_caches[m_attn.kv_index];
+                        let (kv_k, kv_v) = kv_slot(run.state, m_attn.kv_index)?;
                         qwen36::attn_prep(
                             ctx,
                             &mid_pass,
@@ -5192,8 +4992,8 @@ impl LoadedGraph {
                         mid_pass.memory_barrier()?;
                         let kb_v = kb_t.view(0, &[m, nkv, hd])?;
                         let vb_v = vb_t.view(0, &[m, nkv, hd])?;
-                        attention::scatter_kv(ctx, &mid_pass, &kv.k, &kb_v, run.pos)?;
-                        attention::scatter_kv(ctx, &mid_pass, &kv.v, &vb_v, run.pos)?;
+                        attention::scatter_kv(ctx, &mid_pass, kv_k, &kb_v, run.pos)?;
+                        attention::scatter_kv(ctx, &mid_pass, kv_v, &vb_v, run.pos)?;
                         mid_pass.memory_barrier()?;
                         let qb_v = qb_t.view(0, &[m, nq, hd])?;
                         let attn_v = attn_bf.view(0, &[m, nq, hd])?;
@@ -5201,8 +5001,8 @@ impl LoadedGraph {
                             ctx,
                             &mid_pass,
                             &qb_v,
-                            &kv.k.values,
-                            &kv.v.values,
+                            &kv_k.values,
+                            &kv_v.values,
                             &attn_v,
                             run.pos,
                             m_attn.scale,
@@ -5850,7 +5650,7 @@ impl LoadedGraph {
                             let mut touched: Vec<&Tensor> =
                                 Vec::with_capacity(runs.len() * 2);
                             for run in runs {
-                                let kv = &run.kv_caches[*kv_index];
+                                let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
                                 let k_v = k_t.view(
                                     off * kv_stride,
                                     &[run.len, *num_kv_heads, *head_dim],
@@ -5859,10 +5659,10 @@ impl LoadedGraph {
                                     off * kv_stride,
                                     &[run.len, *num_kv_heads, *head_dim],
                                 )?;
-                                attention::scatter_kv(ctx, p, &kv.k, &k_v, run.pos)?;
-                                attention::scatter_kv(ctx, p, &kv.v, &v_v, run.pos)?;
-                                touched.push(&kv.k.values);
-                                touched.push(&kv.v.values);
+                                attention::scatter_kv(ctx, p, kv_k, &k_v, run.pos)?;
+                                attention::scatter_kv(ctx, p, kv_v, &v_v, run.pos)?;
+                                touched.push(&kv_k.values);
+                                touched.push(&kv_v.values);
                                 off += run.len;
                             }
                             p.level_barrier(&touched)?;
@@ -5890,12 +5690,9 @@ impl LoadedGraph {
                                     &q_m,
                                     |r| {
                                         let run = &runs[r];
-                                        let kv = &run.kv_caches[*kv_index];
-                                        Ok((
-                                            (&kv.k).into(),
-                                            (&kv.v).into(),
-                                            run.pos + 1,
-                                        ))
+                                        let (kv_k, kv_v) =
+                                            kv_slot(run.state, *kv_index)?;
+                                        Ok((kv_k.into(), kv_v.into(), run.pos + 1))
                                     },
                                     &g_m,
                                     &o_m,
@@ -5910,7 +5707,7 @@ impl LoadedGraph {
                                 gate_fused = true;
                             } else {
                                 for (run_idx, run) in runs.iter().enumerate() {
-                                    let kv = &run.kv_caches[*kv_index];
+                                    let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
                                     let q_r = q_t.view(
                                         run_idx * q_stride,
                                         &[*num_q_heads, *head_dim],
@@ -5931,8 +5728,8 @@ impl LoadedGraph {
                                         ctx,
                                         p,
                                         &q_r,
-                                        &kv.k,
-                                        &kv.v,
+                                        kv_k,
+                                        kv_v,
                                         &o_r,
                                         run.pos + 1,
                                         *scale,
@@ -5946,7 +5743,7 @@ impl LoadedGraph {
                             let mut off = 0usize;
                             let mut split_dirty = false;
                             for run in runs {
-                                let kv = &run.kv_caches[*kv_index];
+                                let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
                                 let q_v = q_t.view(
                                     off * q_stride,
                                     &[run.len, *num_q_heads, *head_dim],
@@ -5963,8 +5760,8 @@ impl LoadedGraph {
                                         ctx,
                                         p,
                                         &q_v,
-                                        &kv.k,
-                                        &kv.v,
+                                        kv_k,
+                                        kv_v,
                                         &out_v,
                                         run.pos,
                                         *scale,
@@ -5984,8 +5781,8 @@ impl LoadedGraph {
                                         ctx,
                                         p,
                                         &q_v,
-                                        &kv.k,
-                                        &kv.v,
+                                        kv_k,
+                                        kv_v,
                                         &out_v,
                                         len_t,
                                         *scale,
@@ -6001,8 +5798,8 @@ impl LoadedGraph {
                                         ctx,
                                         p,
                                         &q_v,
-                                        &kv.k.values,
-                                        &kv.v.values,
+                                        &kv_k.values,
+                                        &kv_v.values,
                                         &out_v,
                                         run.pos,
                                         *scale,
@@ -6032,8 +5829,8 @@ impl LoadedGraph {
                                             ctx,
                                             p,
                                             &q_row,
-                                            &kv.k,
-                                            &kv.v,
+                                            kv_k,
+                                            kv_v,
                                             &o_row,
                                             len_t,
                                             *scale,
@@ -6135,6 +5932,7 @@ impl LoadedGraph {
                             pass,
                             gdn,
                             runs,
+                            self.kv_shapes.len(),
                             *gdn_index,
                             &inp,
                             &out,
@@ -6752,30 +6550,13 @@ impl GraphRunner {
         graph: LoadedGraph,
         max_seq: usize,
     ) -> Result<Self> {
-        let kv_caches = graph
-            .kv_shapes
-            .iter()
-            .map(|&(kvh, hd)| AttentionState::new(&ctx, max_seq, kvh, hd))
-            .collect::<Result<Vec<_>>>()?;
-        let gdn_states = graph
-            .gdn_shapes
-            .iter()
-            .map(|&(qkv_dim, ck, vh, hd)| GdnState::new(&ctx, qkv_dim, ck, vh, hd))
-            .collect::<Result<Vec<_>>>()?;
+        let plans = graph.state_plans();
+        let state = UnifiedState::new(&ctx, &plans, max_seq, max_seq, false)?;
         let exec = ExecScratch::new(&ctx, &graph, max_seq)?;
         let logits_buf =
             Tensor::zeros(&ctx, &[1, graph.spec.dims.vocab_size], DType::F32)?;
 
-        Ok(Self {
-            ctx,
-            graph,
-            max_seq,
-            pos: 0,
-            kv_caches,
-            gdn_states,
-            exec,
-            logits_buf,
-        })
+        Ok(Self { ctx, graph, max_seq, state, exec, logits_buf })
     }
 
     /// The loaded [`ModelGraphSpec`].
@@ -6785,12 +6566,12 @@ impl GraphRunner {
 
     /// Number of unique attention KV caches allocated by this runner.
     pub fn kv_layer_count(&self) -> usize {
-        self.kv_caches.len()
+        self.graph.kv_shapes.len()
     }
 
     /// Number of recurrent Gated DeltaNet states allocated by this runner.
     pub fn gdn_layer_count(&self) -> usize {
-        self.gdn_states.len()
+        self.graph.gdn_shapes.len()
     }
 
     /// Configured KV-cache capacity.
@@ -6800,22 +6581,19 @@ impl GraphRunner {
 
     /// Resets KV position and recurrent GDN states to zero for a new sequence.
     pub fn reset(&mut self) {
-        self.pos = 0;
-        for g in &self.gdn_states {
-            let _ = g.reset();
-        }
+        let _ = self.state.reset();
     }
 
     /// Exact KV truncation back to `pos` (clamped to current position).
     /// Note: models with recurrent GDN layers cannot rewind via truncation;
     /// use [`Self::reset`] for those.
     pub fn truncate(&mut self, pos: usize) {
-        self.pos = self.pos.min(pos);
+        self.state.truncate(pos);
     }
 
     /// Current sequence position (number of cached tokens).
     pub fn position(&self) -> usize {
-        self.pos
+        self.state.pos()
     }
 
     /// Prefills `tokens` (advancing KV caches and GDN states) and returns
@@ -6833,21 +6611,19 @@ impl GraphRunner {
     ) -> Result<Vec<f32>> {
         ensure!(!tokens.is_empty(), "prefill requires at least one token");
         ensure!(
-            self.pos + tokens.len() <= self.max_seq,
+            self.state.pos() + tokens.len() <= self.max_seq,
             "prefill ({} + {}) exceeds max_seq {}",
-            self.pos,
+            self.state.pos(),
             tokens.len(),
             self.max_seq
         );
         let chunk_sz = cfg.chunk_size.clamp(1, PREFILL_CHUNK);
-        let target_pos = self.pos + tokens.len();
+        let target_pos = self.state.pos() + tokens.len();
         for chunk in tokens.chunks(chunk_sz) {
-            let is_last = self.pos + chunk.len() == target_pos;
+            let is_last = self.state.pos() + chunk.len() == target_pos;
             self.graph.forward_chunk(
                 &self.ctx,
-                &self.kv_caches,
-                &self.gdn_states,
-                &mut self.pos,
+                &mut self.state,
                 &self.exec,
                 &self.logits_buf,
                 chunk,
@@ -6860,16 +6636,14 @@ impl GraphRunner {
     /// Runs a single decode step for `token` and returns next-token logits.
     pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>> {
         ensure!(
-            self.pos < self.max_seq,
+            self.state.pos() < self.max_seq,
             "decode position {} exceeds max_seq {}",
-            self.pos,
+            self.state.pos(),
             self.max_seq
         );
         self.graph.forward_chunk(
             &self.ctx,
-            &self.kv_caches,
-            &self.gdn_states,
-            &mut self.pos,
+            &mut self.state,
             &self.exec,
             &self.logits_buf,
             &[token],
@@ -9240,6 +9014,7 @@ fn run_gdn_block_layout<'a>(
     pass: &mut Option<ComputePass<'a>>,
     gdn: &LoadedGdn,
     runs: &[SessionRun<'_>],
+    kv_count: usize,
     gdn_index: usize,
     inp: &Tensor,
     out: &Tensor,
@@ -9552,12 +9327,12 @@ fn run_gdn_block_layout<'a>(
                 let mut off = 0usize;
                 let mut any_short = false;
                 for run in runs {
-                    let st = &run.gdn_states[gdn_index];
-                    let state = qwen36::GdnState { conv: &st.conv, s: &st.state };
+                    let st = gdn_slot(run.state, kv_count, gdn_index)?;
+                    let state = qwen36::GdnState { conv: st.conv, s: st.state };
                     let snap = snap_row
                         .filter(|&row| run.len > 1 && row < run.len)
                         .and_then(|row| {
-                            st.alt.as_ref().map(|alt| qwen36::GdnSnapshot {
+                            st.alt.map(|alt| qwen36::GdnSnapshot {
                                 row,
                                 conv: &alt.conv,
                                 s: &alt.state,
@@ -9648,13 +9423,13 @@ fn run_gdn_block_layout<'a>(
                     let mut off = 0usize;
                     for run in runs {
                         if run.len <= 4 {
-                            let st = &run.gdn_states[gdn_index];
+                            let st = gdn_slot(run.state, kv_count, gdn_index)?;
                             let state =
-                                qwen36::GdnState { conv: &st.conv, s: &st.state };
+                                qwen36::GdnState { conv: st.conv, s: st.state };
                             let snap = snap_row
                                 .filter(|&row| run.len > 1 && row < run.len)
                                 .and_then(|row| {
-                                    st.alt.as_ref().map(|alt| qwen36::GdnSnapshot {
+                                    st.alt.map(|alt| qwen36::GdnSnapshot {
                                         row,
                                         conv: &alt.conv,
                                         s: &alt.state,
@@ -9717,7 +9492,10 @@ fn run_gdn_block_layout<'a>(
 
         if !gdn.tiled_key_heads
             && let Some(gs) = &gdn_sc.grouped
-            && runs.iter().all(|r| r.gdn_states[gdn_index].conv_bf16.is_some())
+            && runs.iter().all(|r| {
+                gdn_slot(r.state, kv_count, gdn_index)
+                    .is_ok_and(|s| s.conv_bf16.is_some())
+            })
             && (runs.len() == 1 || gdn.v_heads.is_multiple_of(2))
             && linear_uses_gpu_for(
                 ctx,
@@ -9917,12 +9695,11 @@ fn run_gdn_block_layout<'a>(
                 p.memory_barrier()?;
                 let all_single = runs.iter().all(|r| r.len == 1);
                 if all_single {
-                    let mut fallback_runs: Vec<(usize, &GdnState)> = Vec::new();
+                    let mut fallback_runs: Vec<(usize, GdnSlotRef<'_>)> = Vec::new();
                     for (off, run) in runs.iter().enumerate() {
-                        let st = &run.gdn_states[gdn_index];
+                        let st = gdn_slot(run.state, kv_count, gdn_index)?;
                         let conv_win = st
                             .conv_bf16
-                            .as_ref()
                             .context("grouped GDN conv_bf16 missing")?;
                         let qkv1 = qkv_bf.view(off * qkv_dim, &[qkv_dim])?;
                         let conv_out1 = conv_out_bf.view(off * qkv_dim, &[qkv_dim])?;
@@ -9942,7 +9719,7 @@ fn run_gdn_block_layout<'a>(
                             &beta1,
                             &gdn.a_log_f32,
                             &gdn.dt_bias_bf16,
-                            &st.state,
+                            st.state,
                             &gate1,
                             &gdn.norm_w_f32,
                             &y1,
@@ -9984,7 +9761,7 @@ fn run_gdn_block_layout<'a>(
                                 &beta1,
                                 &gdn.a_log_f32,
                                 &gdn.dt_bias_bf16,
-                                &st.state,
+                                st.state,
                                 &gate1,
                                 &gdn.norm_w_f32,
                                 &y1,
@@ -10000,10 +9777,9 @@ fn run_gdn_block_layout<'a>(
                     let win_out = gs.conv_win_out_bf16.view(0, &[qkv_dim, 3])?;
                     let mut off = 0usize;
                     for run in runs {
-                        let st = &run.gdn_states[gdn_index];
+                        let st = gdn_slot(run.state, kv_count, gdn_index)?;
                         let conv_win = st
                             .conv_bf16
-                            .as_ref()
                             .context("grouped GDN conv_bf16 missing")?;
                         if run.len == 1 {
                             let qkv1 = qkv_bf.view(off * qkv_dim, &[qkv_dim])?;
@@ -10026,7 +9802,7 @@ fn run_gdn_block_layout<'a>(
                                 &beta1,
                                 &gdn.a_log_f32,
                                 &gdn.dt_bias_bf16,
-                                &st.state,
+                                st.state,
                                 &gate1,
                                 &gdn.norm_w_f32,
                                 &y1,
@@ -10055,7 +9831,7 @@ fn run_gdn_block_layout<'a>(
                                     &beta1,
                                     &gdn.a_log_f32,
                                     &gdn.dt_bias_bf16,
-                                    &st.state,
+                                    st.state,
                                     &gate1,
                                     &gdn.norm_w_f32,
                                     &y1,
@@ -10113,7 +9889,7 @@ fn run_gdn_block_layout<'a>(
                                 &gdn.a_log_f32,
                                 &gdn.dt_bias_bf16,
                                 &staging,
-                                &st.state,
+                                st.state,
                                 &y_r,
                                 scale,
                                 gdn.k_heads,
@@ -10153,10 +9929,11 @@ fn run_gdn_block_layout<'a>(
     for run in runs {
         let inp_r = inp.view(off * h, &[run.len, h])?;
         let out_r = out.view(off * h, &[run.len, h])?;
+        let st = gdn_slot(run.state, kv_count, gdn_index)?;
         run_gdn_block_host(
             ctx,
             gdn,
-            &run.gdn_states[gdn_index],
+            &st,
             &inp_r,
             &out_r,
             run.len,
@@ -10172,7 +9949,7 @@ fn run_gdn_block_layout<'a>(
 fn run_gdn_block_host(
     ctx: &MetalContext,
     gdn: &LoadedGdn,
-    st: &GdnState,
+    st: &GdnSlotRef<'_>,
     inp: &Tensor,
     out: &Tensor,
     m: usize,
