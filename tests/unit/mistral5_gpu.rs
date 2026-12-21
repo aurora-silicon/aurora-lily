@@ -1838,3 +1838,149 @@ fn nano_mx_prefill_timing() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn nano_matrix_r16_matches_matrix_bitwise() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() {
+        return Ok(());
+    }
+    for (rows, k, n) in [
+        (32usize, 768usize, 128usize),
+        (33, 768, 128),
+        (127, 768, 128),
+        (128, 768, 128),
+        (256, 3072, 3072),
+        (128, 3072, 12288),
+        (64, 12288, 3072),
+    ] {
+        let weight: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 7 + i / 11) % 51) as f32 / 256. - 0.1)
+            .collect();
+        let weight = crate::cpu_ref::round_bf16(&weight);
+        let w = Tensor::from_f32_as_bf16(&ctx, &weight, &[n, k])?;
+        let input: Vec<_> = (0..rows * k)
+            .map(|i| ((i * 31 + i / 13) % 73) as f32 / 73. - 0.5)
+            .collect();
+        let x = Tensor::from_f32(&ctx, &input, &[rows, k])?;
+        for activate in [false, true] {
+            let y1 = f32s(&ctx, rows * n)?;
+            let y2 = f32s(&ctx, rows * n)?;
+            let split = f32s(&ctx, rows * k * 2)?;
+            let g = Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+            g.split_input(&x, &split, rows * k)?;
+            g.dispatch(
+                "nano_matrix",
+                &[&w, &split, &y1],
+                &[k, activate as usize, rows],
+                (rows.div_ceil(32), n / 64, 1),
+                32,
+            )?;
+            g.dispatch(
+                "nano_matrix_r16",
+                &[&w, &split, &y2],
+                &[k, activate as usize, rows],
+                (rows.div_ceil(16), n / 64, 1),
+                32,
+            )?;
+            g.pass.commit_wait()?;
+            let a = y1.to_f32()?;
+            let b = y2.to_f32()?;
+            for (i, (&u, &v)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(
+                    u.to_bits(),
+                    v.to_bits(),
+                    "nano_matrix_r16 mismatch rows={rows} k={k} n={n} act={activate} idx={i}"
+                );
+            }
+            // Spot-check against the CPU reference for the first kernel.
+            let expected = crate::cpu_ref::gemm_nt(&input, &weight, rows, k, n);
+            for (&got, &want) in a.iter().zip(&expected) {
+                let v = if activate { (16. * (want.max(0.) / 16.).tanh()).powi(2) } else { want };
+                assert!((got - v).abs() < 0.0001, "rows={rows} k={k} n={n}: {got} vs {v}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "timing only"]
+fn nano_matrix_r16_timing() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() {
+        return Ok(());
+    }
+    let stats = |mut xs: Vec<f64>| -> (f64, f64) {
+        xs.sort_by(|a, b| a.total_cmp(b));
+        (xs[0], xs[xs.len() / 2])
+    };
+    for (rows, k, n) in [
+        (1024usize, 3072usize, 3072usize),
+        (1024, 3072, 12288),
+        (1024, 12288, 3072),
+        (128, 3072, 3072),
+        (64, 3072, 3072),
+        (256, 3072, 3072),
+        (512, 3072, 3072),
+    ] {
+        // Varied byte pattern so the second dispatch cannot hit a
+        // broadcast-cache shortcut; both variants read the same tensors.
+        let pat: Vec<u8> = (0..4099usize).map(|i| (i * 29 + i / 137) as u8).collect();
+        let mut w_raw = vec![0u8; n * k * 2];
+        for chunk in w_raw.chunks_mut(pat.len()) {
+            chunk.copy_from_slice(&pat[..chunk.len()]);
+        }
+        let w = Tensor::from_bytes(&ctx, &w_raw, &[n, k], DType::BF16)?;
+        let x = Tensor::from_f32(&ctx, &vec![0.01f32; rows * k], &[rows * k])?;
+        let split = f32s(&ctx, rows * k * 2)?;
+        let y = f32s(&ctx, rows * n)?;
+        {
+            let g = Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+            g.split_input(&x, &split, rows * k)?;
+            g.pass.commit_wait()?;
+        }
+        let build = |name: &'static str| -> Result<ComputePass<'_>> {
+            let g = Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+            let (gx, gy) = if name == "nano_matrix_r16" {
+                (rows.div_ceil(16), n / 64)
+            } else {
+                (rows.div_ceil(32), n / 64)
+            };
+            g.dispatch(
+                name,
+                &[&w, &split, &y],
+                &[k, 0, rows],
+                (gx, gy, 1),
+                32,
+            )?;
+            Ok(g.pass)
+        };
+        for name in ["nano_matrix", "nano_matrix_r16"] {
+            build(name)?.commit_wait()?;
+        }
+        // Interleaved, 32 samples per variant, in one process.
+        let names = ["nano_matrix", "nano_matrix_r16"];
+        let mut samples = [Vec::new(), Vec::new()];
+        let order = [0usize, 1, 1, 0];
+        for _ in 0..8 {
+            for &ri in &order {
+                let pass = build(names[ri])?;
+                let t0 = std::time::Instant::now();
+                pass.commit_wait()?;
+                samples[ri].push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let flops = 2.0 * rows as f64 * n as f64 * k as f64;
+        let mut line = format!("matrix rows={rows} n={n} k={k}");
+        for (i, name) in names.iter().enumerate() {
+            let (mn, md) = stats(samples[i].clone());
+            line.push_str(&format!(
+                " | {name} min {mn:8.1} us med {md:8.1} us ({:6.2} TFLOP/s)",
+                flops / (mn * 1e-6) / 1e12
+            ));
+        }
+        eprintln!("{line}");
+    }
+    Ok(())
+}

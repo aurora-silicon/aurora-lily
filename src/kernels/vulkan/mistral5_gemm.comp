@@ -72,6 +72,52 @@ void main() {
 }
 #endif
 
+// 16-row tile: one workgroup handles a single 16-row block (grid X is
+// rows/16), accumulating c0 only from A halves h+l. Four MatC accumulators
+// and eight MatA operands fit without the spills of the 32-row
+// nano_matrix, and B is loaded once (unlike a two-pass K loop). The
+// per-accumulator order is unchanged, so results are bit-identical.
+#define STORE_R16(c, j) \
+    for (uint t = 0; t < 2; t++) { \
+        uint outrow = row + t; \
+        if (outrow < rows) { \
+            vec4 v = vec4(c[4*t], c[4*t+1], c[4*t+2], c[4*t+3]); \
+            if (activate) { v = 16.0 * tanh(max(v, 0.0) / 16.0); v *= v; } \
+            F32x4(arg(2)).v[(outrow*n + col + 16*j)/4] = v; \
+        } \
+    }
+#ifdef KERNEL_nano_matrix_r16
+#define PRODUCT_R16(j,t) \
+    MAT_K64_B(bm, t, v0, v1, v2, v3) \
+    c0##j = coopMatMulAdd(h##t, bm, c0##j); \
+    c0##j = coopMatMulAdd(l##t, bm, c0##j);
+#define COLUMN_R16(j) { \
+    uint base = offset + 16 * j * stride; \
+    uvec4 v0 = b.v[base], v1 = b.v[base+stride], v2 = b.v[base+2*stride], v3 = b.v[base+3*stride]; \
+    MatB bm; \
+    PRODUCT_R16(j,0) PRODUCT_R16(j,1) PRODUCT_R16(j,2) PRODUCT_R16(j,3) \
+}
+void main() {
+    uint stride = arg_u32_ro(3) / 8, rows = arg_u32_ro(5);
+    bool activate = arg_u32_ro(4) != 0;
+    uint n = gl_NumWorkGroups.y * 64;
+    uint row = gl_WorkGroupID.x * 16 + mat_lane_row();
+    uint col = gl_WorkGroupID.y * 64 + mat_lane_col();
+    uint odd = 16 * mat_a_odd(), low = rows * stride;
+    U32x4 a = U32x4(arg(1)), b = U32x4(arg(0));
+    uint x0 = min(row,rows-1)*stride + 4*mat_a_half();
+    uint x1 = min(row+1,rows-1)*stride + 4*mat_a_half();
+    MatC c00 = MatC(0.), c01 = MatC(0.), c02 = MatC(0.), c03 = MatC(0.);
+    for (uint g = 0; g < stride; g += 8) {
+        uint offset = col * stride + mat_lane_row() / 2 + g;
+        READ_A(h, x0+g, x1+g)
+        READ_A(l, x0+g+low, x1+g+low)
+        COLUMN_R16(0) COLUMN_R16(1) COLUMN_R16(2) COLUMN_R16(3)
+    }
+    STORE_R16(c00,0) STORE_R16(c01,1) STORE_R16(c02,2) STORE_R16(c03,3)
+}
+#endif
+
 #ifdef KERNEL_nano_mx
 // Expand two E2M1 codes per word in parallel. Each half has a sign,
 // two exponent bits and a significand bit. Magnitude 1 represents 0.5,
