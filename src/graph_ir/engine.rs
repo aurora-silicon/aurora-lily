@@ -1518,7 +1518,8 @@ impl GraphModel {
                 let exec = exec.get_mut();
                 let spec_sc = spec_sc.get_mut();
                 exec.ensure_splits(ctx, graph, st.capacity())?;
-                prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
+                let chunk_cap = self.prefill_chunk.min(exec.max_m());
+                prefill::chunks(tokens, chunk_cap, stop, |part, last| {
                     let need_logits = last && draw.is_some();
                     let logits_view = core.logits.view(0, &[1, vocab])?;
                     let mut pass = None;
@@ -2090,6 +2091,68 @@ impl rows::DeviceGraph for GraphModel {
 }
 
 impl Scheduling for GraphModel {
+    fn supports_parking(&self) -> bool {
+        matches!(self.backend, GraphBackend::Qwen4Exp(_))
+    }
+
+    fn encode_parked_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &GraphState,
+        scratch: &GraphScratch,
+        slot_in: usize,
+        slot_out: usize,
+        draw: Draw<'_>,
+    ) -> Result<EncodedPass<'a>> {
+        match (&self.backend, &state.inner, &scratch.inner) {
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(b),
+            ) => {
+                let value = b.scratch.sync.arm()?;
+                let encode = || -> Result<EncodedPass<'a>> {
+                    let tok_in = b.core.next_token.view(slot_in, &[1])?;
+                    let tok_out = b.core.next_token.view(slot_out, &[1])?;
+                    let p = exec.encode_decode_pass_parked(
+                        ctx,
+                        st,
+                        &b.scratch,
+                        &tok_in,
+                        &b.core.logits,
+                        Some(value),
+                    )?;
+                    sample_f32(
+                        ctx,
+                        &p,
+                        &b.core.logits,
+                        &b.core.sampler,
+                        draw.params,
+                        draw.step,
+                        &tok_out,
+                    )?;
+                    b.scratch.sync.signal_done(&p)?;
+                    p.end()
+                };
+                match encode() {
+                    Ok(pass) => Ok(pass),
+                    Err(e) => {
+                        b.scratch.sync.release()?;
+                        Err(e)
+                    }
+                }
+            }
+            _ => bail!("this model does not support parked decode steps"),
+        }
+    }
+
+    fn release_parked(&self, scratch: &GraphScratch) -> Result<()> {
+        match &scratch.inner {
+            GraphScratchInner::Qwen4Exp(b) => b.scratch.sync.release(),
+            _ => Ok(()),
+        }
+    }
+
     // Fully GPU-resident graphs pipeline decode through `encode_decode_step`;
     // graphs needing host fallbacks stay on `run_adaptive_decode_step`.
     fn uses_adaptive_decode(&self) -> bool {
@@ -3831,6 +3894,7 @@ impl LanguageModel for GraphModel {
                     draw.step,
                     &tok_out,
                 )?;
+                b.scratch.sync.signal_done(&p)?;
                 p.end()
             }
             (

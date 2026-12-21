@@ -28,19 +28,53 @@ use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights};
 
-/// Maximum sequence chunk fed to a single GPU prefill pass. Larger prompts
-/// are processed in chunks of at most this size so `skinny` kernels cover
-/// short prompts and matrix-unit chunked GDN prefill (`>= 128` rows) runs
-/// without allocating massive BF16 dequant staging buffers.
-pub(crate) const PREFILL_CHUNK: usize = 256;
+/// Default prompt prefill chunk cap on unconstrained matrix-unit GPUs,
+/// matching [`crate::qwen36::Qwen36Model::PREFILL_ROWS`] so 1024–2048 token
+/// prompts read all model weights once instead of splitting across multiple
+/// passes.
+pub(crate) const PREFILL_CHUNK: usize = 2048;
+
+/// Conservative prompt prefill chunk cap on non-matrix-unit GPUs (e.g. M4) or
+/// under `--memory-limit-gb` so scratch stays within tight memory budgets.
+pub(crate) const PREFILL_CHUNK_LIMITED: usize = 512;
+
+/// Hard upper bound honored when `LILY_PREFILL_CHUNK` overrides the default.
+const PREFILL_CHUNK_MAX: usize = 4096;
+
+/// Chooses the per-graph prefill chunk size from device capabilities, memory
+/// policy, optional `LILY_PREFILL_CHUNK` override, model `max_pos`, and any
+/// active Linux ANE chunk cap.
+fn choose_prefill_chunk(
+    ctx: &MetalContext,
+    max_pos: usize,
+    constrained_memory: bool,
+    ane_chunk_m: Option<usize>,
+) -> usize {
+    let default_cap = if ctx.matrix_units() && !constrained_memory {
+        PREFILL_CHUNK
+    } else {
+        PREFILL_CHUNK_LIMITED
+    };
+    let requested = std::env::var("LILY_PREFILL_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&c| c > 0)
+        .map_or(default_cap, |c| c.clamp(MAX_BATCH_ROWS, PREFILL_CHUNK_MAX));
+    let mut cap = max_pos.max(1).min(requested);
+    if let Some(cm) = ane_chunk_m {
+        cap = cap.min(cm.max(1));
+    }
+    cap.max(1)
+}
 
 /// Maximum concurrent session rows supported by
 /// [`LoadedGraph::forward_layout_pass`] with [`LogitsMode::All`]. Bounded by
 /// both [`qwen_gguf::GEMV_MAX_ROWS_WIDE`] (8, enabling 1+7 DFlash2 verification
-/// and multi-agent packed verification batches) and [`PREFILL_CHUNK`] so
-/// multi-row batch decode and `lm_head` stay on the fast GPU GEMV path.
+/// and multi-agent packed verification batches) and [`PREFILL_CHUNK_LIMITED`]
+/// so multi-row batch decode and `lm_head` stay on the fast GPU GEMV path.
 pub(crate) const MAX_BATCH_ROWS: usize = qwen_gguf::GEMV_MAX_ROWS_WIDE;
 const _: () = assert!(MAX_BATCH_ROWS <= qwen_gguf::GEMV_MAX_ROWS_CMAT);
+const _: () = assert!(MAX_BATCH_ROWS <= PREFILL_CHUNK_LIMITED);
 const _: () = assert!(MAX_BATCH_ROWS <= PREFILL_CHUNK);
 
 /// Optional loader flags for [`LoadedGraph::load_gguf_with_options`].
@@ -85,7 +119,7 @@ pub(crate) enum LogitsMode {
 /// Scheduling parameters for chunked prefill and batched decode execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefillBatchConfig {
-    /// Tokens processed per forward chunk (`1..=PREFILL_CHUNK`).
+    /// Tokens processed per forward chunk (`1..=prefill_chunk`).
     pub chunk_size: usize,
     /// Optional hint for concurrent decode batching (reserved for callers
     /// batching multiple requests over shared weights).
@@ -528,7 +562,7 @@ struct MoeScratchCfg {
     max_topk: usize,
     max_inter: usize,
     max_shared_inter: usize,
-    /// `(max_pairs, max_experts, down_cols, hidden)` keyed by unique `(down_cols, hidden)`.
+    /// `(max_topk, max_experts, down_cols, hidden)` keyed by unique `(down_cols, hidden)`.
     gguf_groups: Vec<(usize, usize, usize, usize)>,
 }
 
@@ -551,16 +585,20 @@ impl MoeScratchCfg {
             if qwen_gguf::moe_grouped_supports(gq.ty, dq.ty)
                 || qwen_gguf::moe_grouped_sgemm_supports(gq.ty, dq.ty)
             {
-                let pairs = PREFILL_CHUNK * moe.top_k;
                 if let Some(entry) = self
                     .gguf_groups
                     .iter_mut()
                     .find(|e| e.2 == dq.cols && e.3 == hidden)
                 {
-                    entry.0 = entry.0.max(pairs);
+                    entry.0 = entry.0.max(moe.top_k);
                     entry.1 = entry.1.max(moe.num_experts);
                 } else {
-                    self.gguf_groups.push((pairs, moe.num_experts, dq.cols, hidden));
+                    self.gguf_groups.push((
+                        moe.top_k,
+                        moe.num_experts,
+                        dq.cols,
+                        hidden,
+                    ));
                 }
             }
         }
@@ -619,43 +657,43 @@ impl GdnScratch {
             Some(GdnTiledScratch {
                 qkv_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK * cfg.max_qkv_dim],
+                    &[max_m * cfg.max_qkv_dim],
                     DType::F32,
                 )?,
                 gate_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK * cfg.max_v_dim],
+                    &[max_m * cfg.max_v_dim],
                     DType::F32,
                 )?,
                 alpha_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK * cfg.max_v_heads],
+                    &[max_m * cfg.max_v_heads],
                     DType::F32,
                 )?,
                 beta_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK * cfg.max_v_heads],
+                    &[max_m * cfg.max_v_heads],
                     DType::F32,
                 )?,
                 c_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK * cfg.max_qkv_dim],
+                    &[max_m * cfg.max_qkv_dim],
                     DType::F32,
                 )?,
                 o_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK * cfg.max_v_dim],
+                    &[max_m * cfg.max_v_dim],
                     DType::F32,
                 )?,
                 y_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_dim],
+                    &[max_m, cfg.max_v_dim],
                     DType::BF16,
                 )?,
                 proj_bf16: Tensor::zeros(
                     ctx,
                     &[
-                        PREFILL_CHUNK,
+                        max_m,
                         cfg.max_qkv_dim.max(cfg.max_v_dim).max(cfg.max_v_heads).max(1),
                     ],
                     DType::BF16,
@@ -670,12 +708,12 @@ impl GdnScratch {
             Some(GdnGroupedScratch {
                 qkv_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_qkv_dim],
+                    &[max_m, cfg.max_qkv_dim],
                     DType::BF16,
                 )?,
                 conv_out_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_qkv_dim],
+                    &[max_m, cfg.max_qkv_dim],
                     DType::BF16,
                 )?,
                 conv_win_out_bf16: Tensor::zeros(
@@ -685,37 +723,37 @@ impl GdnScratch {
                 )?,
                 gate_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_dim],
+                    &[max_m, cfg.max_v_dim],
                     DType::BF16,
                 )?,
                 alpha_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    &[max_m, cfg.max_v_heads],
                     DType::BF16,
                 )?,
                 beta_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    &[max_m, cfg.max_v_heads],
                     DType::BF16,
                 )?,
                 y_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_dim],
+                    &[max_m, cfg.max_v_dim],
                     DType::BF16,
                 )?,
                 qk_norm_bf16: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, 2 * cfg.max_k_heads * gdn::GDN_HEAD_DIM],
+                    &[max_m, 2 * cfg.max_k_heads * gdn::GDN_HEAD_DIM],
                     DType::BF16,
                 )?,
                 decay_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    &[max_m, cfg.max_v_heads],
                     DType::F32,
                 )?,
                 beta_f32: Tensor::zeros(
                     ctx,
-                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    &[max_m, cfg.max_v_heads],
                     DType::F32,
                 )?,
             })
@@ -742,40 +780,42 @@ struct MoeScratch {
 }
 
 impl MoeScratch {
-    fn new(ctx: &MetalContext, cfg: &MoeScratchCfg, h: usize) -> Result<Self> {
+    fn new(
+        ctx: &MetalContext,
+        cfg: &MoeScratchCfg,
+        h: usize,
+        max_m: usize,
+    ) -> Result<Self> {
         let e = cfg.max_experts.max(1);
         let k = cfg.max_topk.max(1);
         let inter = cfg.max_inter.max(1);
         let (shared_g, shared_u, shared_a) = if cfg.max_shared_inter > 0 {
             let si = cfg.max_shared_inter;
             (
-                Some(Tensor::zeros(ctx, &[PREFILL_CHUNK, si], DType::BF16)?),
-                Some(Tensor::zeros(ctx, &[PREFILL_CHUNK, si], DType::BF16)?),
-                Some(Tensor::zeros(ctx, &[PREFILL_CHUNK, si], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[max_m, si], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[max_m, si], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[max_m, si], DType::BF16)?),
             )
         } else {
             (None, None, None)
         };
         let mut gguf_groups = Vec::with_capacity(cfg.gguf_groups.len());
-        for &(pairs, experts, down_cols, hidden) in &cfg.gguf_groups {
+        for &(top_k, experts, down_cols, hidden) in &cfg.gguf_groups {
+            let pairs = max_m.saturating_mul(top_k);
             let sc = qwen_gguf::MoeGroupScratch::new(
                 ctx, pairs, experts, down_cols, hidden,
             )?;
             gguf_groups.push(((down_cols, hidden), sc));
         }
         Ok(Self {
-            router_logits: Tensor::zeros(ctx, &[PREFILL_CHUNK, e], DType::F32)?,
-            topk_idx: Tensor::zeros(ctx, &[PREFILL_CHUNK, k], DType::U32)?,
-            topk_scores: Tensor::zeros(ctx, &[PREFILL_CHUNK, k], DType::F32)?,
-            expert_act: Tensor::zeros(ctx, &[PREFILL_CHUNK * k, inter], DType::BF16)?,
-            shared_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK, h], DType::BF16)?,
-            shared_zero_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK, h], DType::BF16)?,
-            shared_gate_f32: Tensor::zeros(ctx, &[PREFILL_CHUNK], DType::F32)?,
-            shared_gate_open: Tensor::from_f32(
-                ctx,
-                &vec![20.0f32; PREFILL_CHUNK],
-                &[PREFILL_CHUNK],
-            )?,
+            router_logits: Tensor::zeros(ctx, &[max_m, e], DType::F32)?,
+            topk_idx: Tensor::zeros(ctx, &[max_m, k], DType::U32)?,
+            topk_scores: Tensor::zeros(ctx, &[max_m, k], DType::F32)?,
+            expert_act: Tensor::zeros(ctx, &[max_m * k, inter], DType::BF16)?,
+            shared_buf: Tensor::zeros(ctx, &[max_m, h], DType::BF16)?,
+            shared_zero_buf: Tensor::zeros(ctx, &[max_m, h], DType::BF16)?,
+            shared_gate_f32: Tensor::zeros(ctx, &[max_m], DType::F32)?,
+            shared_gate_open: Tensor::from_f32(ctx, &vec![20.0f32; max_m], &[max_m])?,
             shared_g,
             shared_u,
             shared_a,
@@ -1113,6 +1153,8 @@ pub(crate) struct LoadedGraph {
     /// Maximum projection output width across layer ops (excluding `vocab_size`),
     /// sizing [`ExecScratch::f32_gemm_scratch`] for `GgufRoute::Glm53BxToBf16`.
     pub(crate) max_out_features: usize,
+    /// Per-graph prompt prefill chunk cap chosen at load time.
+    prefill_chunk: usize,
     /// Precomputed `(slot_name, width)` activation slots allocated once in
     /// [`ExecScratch::new`].
     act_slots: Vec<(String, usize)>,
@@ -1134,6 +1176,7 @@ pub(crate) struct LoadedGraph {
 /// Reusable per-engine execution workspace (borrowable immutably during
 /// [`LoadedGraph::forward_layout_pass`]).
 pub(crate) struct ExecScratch {
+    max_m: usize,
     splits: usize,
     split_partials_per_slot: usize,
     split_stats_per_slot: usize,
@@ -1161,7 +1204,7 @@ impl ExecScratch {
         max_seq: usize,
     ) -> Result<Self> {
         let max_seq = max_seq.max(1);
-        let max_m = max_seq.clamp(1, PREFILL_CHUNK);
+        let max_m = max_seq.clamp(1, graph.prefill_chunk_rows());
         let splits = graph
             .max_decode_splits
             .min(max_seq.div_ceil(attention::SDPA_SPLIT64))
@@ -1177,7 +1220,7 @@ impl ExecScratch {
             None => None,
         };
         let moe = match &graph.moe_scratch_cfg {
-            Some(cfg) => Some(MoeScratch::new(ctx, cfg, h)?),
+            Some(cfg) => Some(MoeScratch::new(ctx, cfg, h, max_m)?),
             None => None,
         };
         #[cfg(target_os = "linux")]
@@ -1263,12 +1306,13 @@ impl ExecScratch {
             }
             None => None,
         };
-        let (dequant_bytes, f32_gemm_elems) = exec_scratch_caps(ctx, graph);
+        let (dequant_bytes, f32_gemm_elems) = exec_scratch_caps(ctx, graph, max_m);
         let dequant_elems = dequant_bytes.div_ceil(2);
         let final_norm_out_batch =
             Tensor::zeros(ctx, &[MAX_BATCH_ROWS, h], DType::BF16)?;
         let final_norm_out = final_norm_out_batch.view(0, &[1, h])?;
         Ok(Self {
+            max_m,
             splits,
             split_partials_per_slot,
             split_stats_per_slot,
@@ -1292,18 +1336,22 @@ impl ExecScratch {
             f32_gemm_scratch: Tensor::zeros(ctx, &[f32_gemm_elems], DType::F32)?,
             fused_scratch: Tensor::zeros(
                 ctx,
-                &[PREFILL_CHUNK, graph.max_fused_out.max(1)],
+                &[max_m, graph.max_fused_out.max(1)],
                 DType::BF16,
             )?,
-            ids_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK], DType::U32)?,
+            ids_buf: Tensor::zeros(ctx, &[max_m], DType::U32)?,
             final_norm_out,
             final_norm_out_batch,
             gdn,
             moe,
             #[cfg(target_os = "linux")]
             ane,
-            acts: ActPool::new(ctx, PREFILL_CHUNK, &graph.act_slots)?,
+            acts: ActPool::new(ctx, max_m, &graph.act_slots)?,
         })
+    }
+
+    pub(crate) fn max_m(&self) -> usize {
+        self.max_m
     }
 
     pub(crate) fn ensure_splits(
@@ -2202,6 +2250,12 @@ impl LoadedGraph {
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
         drop(loader);
+        let prefill_chunk = choose_prefill_chunk(
+            ctx,
+            spec.dims.max_position_embeddings,
+            options.constrained_memory,
+            None,
+        );
         let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
@@ -2219,6 +2273,7 @@ impl LoadedGraph {
             max_linear_k,
             max_fused_out,
             max_out_features,
+            prefill_chunk,
             act_slots,
             gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
             moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
@@ -3064,6 +3119,16 @@ impl LoadedGraph {
         } else {
             (None, Vec::new(), Vec::new())
         };
+        #[cfg(target_os = "linux")]
+        let ane_chunk_m = ane_ffn.as_ref().map(|a| a.chunk_m);
+        #[cfg(not(target_os = "linux"))]
+        let ane_chunk_m: Option<usize> = None;
+        let prefill_chunk = choose_prefill_chunk(
+            ctx,
+            spec.dims.max_position_embeddings,
+            options.constrained_memory,
+            ane_chunk_m,
+        );
         let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
@@ -3081,6 +3146,7 @@ impl LoadedGraph {
             max_linear_k,
             max_fused_out,
             max_out_features,
+            prefill_chunk,
             act_slots,
             gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
             moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
@@ -3134,7 +3200,8 @@ impl LoadedGraph {
         let Ok(dummy_x) = Tensor::zeros(ctx, &[1], DType::BF16) else {
             return false;
         };
-        let (scratch_bytes, f32_scratch_elems) = exec_scratch_caps(ctx, self);
+        let (scratch_bytes, f32_scratch_elems) =
+            exec_scratch_caps(ctx, self, self.prefill_chunk_rows());
         (1..=max_rows).all(|m| {
             self.is_fully_gpu_for_m(
                 ctx,
@@ -3517,19 +3584,12 @@ impl LoadedGraph {
         }
     }
 
-    /// Preferred prefill chunk size (ANE `chunk_m` when enabled on Linux, else
-    /// [`PREFILL_CHUNK`]).
+    /// Preferred prefill chunk size chosen at load time (up to
+    /// [`PREFILL_CHUNK`] on unconstrained matrix-unit GPUs,
+    /// [`PREFILL_CHUNK_LIMITED`] on non-MU or constrained GPUs, capped by
+    /// `max_position_embeddings` and Linux ANE `chunk_m`).
     pub(crate) fn prefill_chunk_rows(&self) -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            self.ane_ffn
-                .as_ref()
-                .map_or(PREFILL_CHUNK, |a| a.chunk_m.min(PREFILL_CHUNK))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            PREFILL_CHUNK
-        }
+        self.prefill_chunk
     }
 
     pub(crate) fn has_dflash2(&self) -> bool {
@@ -4441,7 +4501,7 @@ impl LoadedGraph {
         Ok(())
     }
 
-    /// Runs a single chunk (`1..=PREFILL_CHUNK` tokens) against caller-owned KV
+    /// Runs a single chunk (`1..=exec.max_m()` tokens) against caller-owned KV
     /// caches and execution scratch, committing and waiting before returning.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_chunk(
@@ -4472,7 +4532,7 @@ impl LoadedGraph {
         Ok(())
     }
 
-    /// Encodes a single chunk (`1..=PREFILL_CHUNK` tokens) into one reusable
+    /// Encodes a single chunk (`1..=exec.max_m()` tokens) into one reusable
     /// concurrent [`ComputePass`] (or pipelined 4-layer passes when `pending`
     /// is supplied for a fully GPU-resident prefill chunk), delegating to
     /// [`Self::forward_layout_pass`].
@@ -4505,7 +4565,7 @@ impl LoadedGraph {
         Ok(())
     }
 
-    /// Encodes one packed batch of session runs (`1..=PREFILL_CHUNK` total rows)
+    /// Encodes one packed batch of session runs (`1..=exec.max_m()` total rows)
     /// into one reusable concurrent [`ComputePass`], borrowing `exec` immutably.
     /// When `pending` is `Some` for a single-run GPU-resident prefill chunk
     /// (`m > MAX_BATCH_ROWS`), commits a pass every 4 layers (up to 2 in flight)
@@ -4578,8 +4638,9 @@ impl LoadedGraph {
             m = m.checked_add(run.len).context("packed batch row count overflow")?;
         }
         ensure!(
-            m > 0 && m <= PREFILL_CHUNK,
-            "packed row count {m} out of 1..={PREFILL_CHUNK}"
+            m > 0 && m <= exec.max_m,
+            "packed row count {m} out of 1..={}",
+            exec.max_m
         );
         ensure!(
             tokens_gpu.is_some() ^ tokens_host.is_some(),
@@ -6282,21 +6343,25 @@ impl LoadedGraph {
     }
 }
 
-fn exec_scratch_caps(ctx: &MetalContext, graph: &LoadedGraph) -> (usize, usize) {
+fn exec_scratch_caps(
+    ctx: &MetalContext,
+    graph: &LoadedGraph,
+    max_m: usize,
+) -> (usize, usize) {
     let mut dequant_bytes = graph.max_dequant_elems.max(1).saturating_mul(2);
     #[cfg(target_os = "linux")]
     if ctx.matrix16_int8() && graph.max_linear_k > 0 {
         let k_q4 = (graph.max_linear_k + 255) & !255;
         let k_q8 = (graph.max_linear_k + 31) & !31;
-        if let Some(need) = qwen_gguf::gemm_q4_k_i8_scratch_bytes(PREFILL_CHUNK, k_q4) {
+        if let Some(need) = qwen_gguf::gemm_q4_k_i8_scratch_bytes(max_m, k_q4) {
             dequant_bytes = dequant_bytes.max(need);
         }
-        if let Some(need) = qwen_gguf::gemm_q8_0_i8_scratch_bytes(PREFILL_CHUNK, k_q8) {
+        if let Some(need) = qwen_gguf::gemm_q8_0_i8_scratch_bytes(max_m, k_q8) {
             dequant_bytes = dequant_bytes.max(need);
         }
     }
     let f32_gemm_elems = if ctx.matrix_units() && graph.max_out_features > 0 {
-        PREFILL_CHUNK.saturating_mul(graph.max_out_features).max(1)
+        max_m.saturating_mul(graph.max_out_features).max(1)
     } else {
         1
     };
@@ -6377,7 +6442,7 @@ fn moe_experts_use_gpu(
         let group_ok = moe_cfg
             .gguf_groups
             .iter()
-            .any(|&(pairs, _ex, dc, hi)| dc == dq.cols && hi == h && pairs >= m * k);
+            .any(|&(top_k, _ex, dc, hi)| dc == dq.cols && hi == h && top_k >= k);
         let grouped_cmat = m > 1
             && shapes_match
             && e <= 512
@@ -6617,7 +6682,7 @@ impl GraphRunner {
             tokens.len(),
             self.max_seq
         );
-        let chunk_sz = cfg.chunk_size.clamp(1, PREFILL_CHUNK);
+        let chunk_sz = cfg.chunk_size.clamp(1, self.exec.max_m);
         let target_pos = self.state.pos() + tokens.len();
         for chunk in tokens.chunks(chunk_sz) {
             let is_last = self.state.pos() + chunk.len() == target_pos;

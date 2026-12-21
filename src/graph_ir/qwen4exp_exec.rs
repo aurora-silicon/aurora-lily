@@ -3478,7 +3478,7 @@ impl PrefillScratch {
 
 /// Reusable per-step decode and prefill intermediates for [`Qwen4ExpGraphExec`].
 pub(crate) struct Qwen4ExpGraphScratch {
-    sync: StepSync,
+    pub(crate) sync: StepSync,
     x: Tensor,
     hyper: Tensor,
     hc: HcScratch,
@@ -6534,6 +6534,20 @@ impl Qwen4ExpGraphExec {
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<ComputePass<'c>> {
+        self.encode_decode_pass_parked(ctx, state, scratch, token_buf, out_logits, None)
+    }
+
+    /// [`Self::encode_decode_pass`] with optional parked-step [`StepSync`] wait
+    /// encoded immediately before the first host-staged PLE n-gram gather.
+    pub(crate) fn encode_decode_pass_parked<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        state: &Qwen4ExpGraphState,
+        scratch: &Qwen4ExpGraphScratch,
+        token_buf: &Tensor,
+        out_logits: &Tensor,
+        mut park: Option<u64>,
+    ) -> Result<ComputePass<'c>> {
         ensure!(state.pos < state.capacity, "sequence full ({})", state.capacity);
         ensure!(
             token_buf.dtype() == DType::U32 && token_buf.numel() >= 1,
@@ -6564,6 +6578,9 @@ impl Qwen4ExpGraphExec {
             if let (Some(ple_w), Some(ple_s), Some(pst)) =
                 (&layer.ple, &scratch.ple, &state.ple)
             {
+                if let Some(value) = park.take() {
+                    scratch.sync.encode_wait(&pass, value)?;
+                }
                 if pending_inject {
                     hc_inject_bf16(
                         ctx,
