@@ -8,6 +8,7 @@ use anyhow::{Context as _, Result, ensure};
 
 use super::config::{Config, LoopLayout};
 use super::dspark::{DsparkState, Inkling2Dspark};
+use super::repack::{self, CtrlRepack};
 use super::vision::Inkling2Vision;
 use crate::engine::rows::{Layout, Run};
 use crate::gguf::Mapped;
@@ -52,6 +53,7 @@ pub fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
 }
 
 /// Rank-64 cross-pass controller weights for one of `(q, k, v, ffn)`.
+#[derive(Clone)]
 pub(super) struct LoopCtrlW {
     pub(super) down: QWeight,   // [2*H, rank]
     pub(super) gain: QWeight,   // [rank, H]
@@ -63,6 +65,52 @@ pub(super) struct LoopCoreW {
     /// Normalized `[4, H]` F32 queries in `(q, k, v, ffn)` order.
     pub(super) msg_query: Tensor,
     pub(super) ctrl: [LoopCtrlW; 4],
+    /// The controllers are BF16 repacked losslessly from F32 ([`repack`]):
+    /// the BF16 kernels sum in the F32 kernels' order, and runs those kernels
+    /// do not take widen the weights back to F32 first.
+    pub(super) bf16_from_f32: bool,
+}
+
+impl LoopCoreW {
+    /// The summation order the BF16 controller kernels take for this layer.
+    fn order(&self) -> ik::CtrlOrder {
+        if self.bf16_from_f32 { ik::CtrlOrder::F32 } else { ik::CtrlOrder::Native }
+    }
+
+    /// Controller `j`'s weights for the unfused route (runs of more than 8
+    /// rows). Repacked weights are widened back to F32 into `widen`, which is
+    /// exact, so these runs take the F32 checkpoint's GEMMs and rounding
+    /// rather than BF16 GEMMs that round the activations too. Ends with a
+    /// barrier; the caller's barriers order the next widening after the reads.
+    pub(super) fn unfused(
+        &self,
+        ctx: &MetalContext,
+        cp: &ComputePass<'_>,
+        j: usize,
+        widen: Option<&Tensor>,
+    ) -> Result<LoopCtrlW> {
+        let c = &self.ctrl[j];
+        if !self.bf16_from_f32 {
+            return Ok(c.clone());
+        }
+        let widen =
+            widen.context("repacked loop controllers without widening scratch")?;
+        let mut at = 0;
+        let mut to_f32 = |w: &QWeight| -> Result<QWeight> {
+            let n = w.rows * w.cols;
+            let dst = widen.view(at, &[w.rows, w.cols])?;
+            crate::kernels::dflash2::cast_bf16_to_f32(ctx, cp, &w.t, &dst, n)?;
+            at += n;
+            QWeight::new(dst, GgmlType::F32, w.cols, w.rows)
+        };
+        let out = LoopCtrlW {
+            down: to_f32(&c.down)?,
+            gain: to_f32(&c.gain)?,
+            forget: to_f32(&c.forget)?,
+        };
+        cp.memory_barrier()?;
+        Ok(out)
+    }
 }
 
 pub(super) struct LayerW {
@@ -345,16 +393,18 @@ pub struct VerifyAhead {
 /// GPU scratch for batched speculative verification (`rows = 1 + drafts`).
 pub struct VerifyScratch {
     pub max_rows: usize,
-    pub logits_raw: Tensor,      // F32 [max_rows, vocab_padded]
-    pub logits: Tensor,          // F32 [max_rows, vocab_unpadded]
-    pub draws_gpu: Tensor,       // U32 [max_rows]
-    pub argmax_val: Tensor,      // F32 [max_rows, 64]
-    pub argmax_idx: Tensor,      // U32 [max_rows, 64]
+    pub logits_raw: Tensor, // F32 [max_rows, vocab_padded]
+    pub logits: Tensor,     // F32 [max_rows, vocab_unpadded]
+    pub draws_gpu: Tensor,  // U32 [max_rows]
+    pub argmax_val: Tensor, // F32 [max_rows, 64]
+    pub argmax_idx: Tensor, // U32 [max_rows, 64]
     pub spec_meta: Tensor, // U32 [6]: [accepted, kept, anchor, new_pos, kept-1, swa_start]
     pub pos_gpu: Tensor, // U32 [1]: runtime `pos_before` for pre-encoded verify passes
     pub step_gpu: Tensor, // U32 [max_rows]: runtime `step0 + r` RNG indices for sampled VerifyAhead
     pub rb_table: Tensor, // U32 [n_visits * 4 * 6] (3 u64s per sconv history tensor)
     pub rb_key: (u64, u64), // cached (state.id, trace[0][0] addr)
+    /// U32 `[2]`: `[_, kept]`, `spec_meta`'s layout for a CPU-chosen kept count.
+    pub rb_kept: Tensor,
     pub trace: Vec<[Tensor; 4]>, // per slot: [k, v, attn, ffn] each [max_rows, C, hist_len]
     pub draft_dists: crate::kernels::sample::DraftDists,
     pub dflash2_tokens: Tensor, // U32 [max_rows]
@@ -402,6 +452,7 @@ pub struct Scratch {
     ctrl_mid: Tensor,                  // [max_rows, rank]
     ctrl_gain: Tensor,                 // [max_rows, H]
     ctrl_forget: Tensor,               // [max_rows, H]
+    ctrl_widen: Option<Tensor>,        // [4 * H * rank] F32, repacked controllers only
     q: Tensor,                         // [max_rows, q_w]
     k_raw: Tensor,                     // [max_rows, kv_w]
     v_raw: Tensor,                     // [max_rows, kv_w]
@@ -438,6 +489,54 @@ pub struct Scratch {
     pub dflash2_dequant: Tensor,
     pub dflash2_embed_f32: Tensor,
     pub dflash2_pred_f32: Tensor,
+}
+
+/// The `sconv_rollback` table for `slots` and their verify `trace`: per
+/// short-conv history, the GPU addresses of its trace and of the history, and
+/// its width.
+pub(super) fn rollback_table(slots: &[SlotCache], trace: &[[Tensor; 4]]) -> Vec<u64> {
+    let addr = |t: &Tensor| t.buffer().address() + t.binding().1 as u64;
+    let mut entries = Vec::with_capacity(slots.len() * 4 * 3);
+    for (sc_slot, tr) in slots.iter().zip(trace) {
+        let kw = sc_slot.k_hist.shape()[1] as u64;
+        let h = sc_slot.attn_hist.shape()[1] as u64;
+        for (t_src, h_dst, width) in [
+            (&tr[0], &sc_slot.k_hist, kw),
+            (&tr[1], &sc_slot.v_hist, kw),
+            (&tr[2], &sc_slot.attn_hist, h),
+            (&tr[3], &sc_slot.ffn_hist, h),
+        ] {
+            entries.extend([addr(t_src), addr(h_dst), width]);
+        }
+    }
+    entries
+}
+
+/// Restore every short-conv history of `slots` to the `hist_len` rows of
+/// their verify `trace` from row `kept - 1` on, on the CPU. The GPU does the
+/// same with `sconv_rollback` over [`rollback_table`]. GPU, trace and
+/// histories must be idle.
+pub(super) fn host_rollback(
+    slots: &[SlotCache],
+    trace: &[[Tensor; 4]],
+    kept: usize,
+    hist_len: usize,
+) -> Result<()> {
+    ensure!(kept >= 1, "a verify keeps at least its first row");
+    let row = kept - 1;
+    for (sc_slot, tr) in slots.iter().zip(trace) {
+        for (src, dst) in [
+            (&tr[0], &sc_slot.k_hist),
+            (&tr[1], &sc_slot.v_hist),
+            (&tr[2], &sc_slot.attn_hist),
+            (&tr[3], &sc_slot.ffn_hist),
+        ] {
+            let width = dst.shape()[1];
+            let window = src.view(row * width, &[hist_len, width])?;
+            crate::engine::cache::host_copy(&window, dst, width * hist_len * 4);
+        }
+    }
+    Ok(())
 }
 
 impl Scratch {
@@ -755,15 +854,38 @@ impl Inkling2Model {
         if path.is_dir() {
             return super::native::load_model(ctx, path);
         }
+        Self::load_gguf(ctx, path, skip_routed_experts, repack::env_enabled())
+    }
+
+    /// [`Self::load_locked`] of a GGUF, with the [`repack`] of lossless F32
+    /// loop controllers to BF16 chosen by the caller (on GPUs without matrix
+    /// units only). The caller holds the instance lock.
+    pub(super) fn load_gguf(
+        ctx: &MetalContext,
+        path: &Path,
+        skip_routed_experts: bool,
+        repack_bf16: bool,
+    ) -> Result<Self> {
         let generation = crate::engine::checkpoint::file_generation(path)?;
         let g = Gguf::open(path)?;
         let cfg = Config::from_gguf(&g)?;
         super::schema::validate(&g, &cfg)?;
-        let mapped = if skip_routed_experts {
-            Mapped::map_only(ctx, &g, |t| !is_routed_expert_tensor(&t.name))?
+        // Repacked controllers stay out of the mapping: their F32 ranges are
+        // whole 9 MiB runs per layer, past the mapping's 1 MiB gap merge.
+        let mut repacked = if repack_bf16 && !ctx.matrix_units() {
+            CtrlRepack::build(ctx, &g, &cfg)?
         } else {
-            Mapped::map(ctx, &g)?
+            CtrlRepack::default()
         };
+        let mut mapped = Mapped::map_only(ctx, &g, |t| {
+            !(skip_routed_experts && is_routed_expert_tensor(&t.name))
+                && !repacked.contains(&t.name)
+        })?;
+        // Pinned and counted with the weights they replace.
+        mapped.buffers.extend(repacked.take_buffers());
+        if let Some(line) = repacked.summary() {
+            eprintln!("{line}");
+        }
 
         let tok_embd = view_qweight(&mapped, &g, "token_embd.weight")?;
         let tok_norm = view_f32(&mapped, &g, "token_embd_norm.weight")?;
@@ -789,32 +911,12 @@ impl Inkling2Model {
                 && i >= cfg.loop_start
                 && i < cfg.loop_end
             {
-                let (msg_query, names) = match cfg.loop_layout {
-                    LoopLayout::Mainline => (
-                        view_f32(&mapped, &g, &n("loop_msg_query.weight"))?,
-                        [
-                            (
-                                "loop_q_ctrl_down.weight",
-                                "loop_q_ctrl_gain.weight",
-                                "loop_q_ctrl_forget.weight",
-                            ),
-                            (
-                                "loop_k_ctrl_down.weight",
-                                "loop_k_ctrl_gain.weight",
-                                "loop_k_ctrl_forget.weight",
-                            ),
-                            (
-                                "loop_v_ctrl_down.weight",
-                                "loop_v_ctrl_gain.weight",
-                                "loop_v_ctrl_forget.weight",
-                            ),
-                            (
-                                "loop_ffn_ctrl_down.weight",
-                                "loop_ffn_ctrl_gain.weight",
-                                "loop_ffn_ctrl_forget.weight",
-                            ),
-                        ],
-                    ),
+                let names = repack::ctrl_names(cfg.loop_layout)
+                    .context("looped layer without a loop layout")?;
+                let msg_query = match cfg.loop_layout {
+                    LoopLayout::Mainline => {
+                        view_f32(&mapped, &g, &n("loop_msg_query.weight"))?
+                    }
                     LoopLayout::Unsloth => {
                         let (res_q, kv_q) = unsloth_loop_q
                             .as_ref()
@@ -830,44 +932,29 @@ impl Inkling2Model {
                         packed.extend_from_slice(
                             &res_q[(2 * c + 1) * h..(2 * c + 2) * h],
                         );
-                        (
-                            Tensor::from_f32(ctx, &packed, &[4, h])?,
-                            [
-                                (
-                                    "loop_attn_down.weight",
-                                    "loop_attn_gain.weight",
-                                    "loop_attn_forget.weight",
-                                ),
-                                (
-                                    "loop_k_down.weight",
-                                    "loop_k_gain.weight",
-                                    "loop_k_forget.weight",
-                                ),
-                                (
-                                    "loop_v_down.weight",
-                                    "loop_v_gain.weight",
-                                    "loop_v_forget.weight",
-                                ),
-                                (
-                                    "loop_mlp_down.weight",
-                                    "loop_mlp_gain.weight",
-                                    "loop_mlp_forget.weight",
-                                ),
-                            ],
-                        )
+                        Tensor::from_f32(ctx, &packed, &[4, h])?
                     }
-                    LoopLayout::None => unreachable!(),
+                    LoopLayout::None => {
+                        anyhow::bail!("looped layer without a loop layout")
+                    }
                 };
-                let ctrl = [0, 1, 2, 3].map(|m| {
-                    let (d, gn, fg) = names[m];
+                let mut weight = |s: &str| match repacked.take(&n(s)) {
+                    Some(w) => Ok(w),
+                    None => view_qweight(&mapped, &g, &n(s)),
+                };
+                let ctrl = names.map(|(d, gn, fg)| {
                     Ok::<_, anyhow::Error>(LoopCtrlW {
-                        down: view_qweight(&mapped, &g, &n(d))?,
-                        gain: view_qweight(&mapped, &g, &n(gn))?,
-                        forget: view_qweight(&mapped, &g, &n(fg))?,
+                        down: weight(d)?,
+                        gain: weight(gn)?,
+                        forget: weight(fg)?,
                     })
                 });
                 let [c0, c1, c2, c3] = ctrl;
-                Some(LoopCoreW { msg_query, ctrl: [c0?, c1?, c2?, c3?] })
+                Some(LoopCoreW {
+                    msg_query,
+                    ctrl: [c0?, c1?, c2?, c3?],
+                    bf16_from_f32: repacked.layer(i),
+                })
             } else {
                 None
             };
@@ -1314,6 +1401,7 @@ impl Inkling2Model {
                 step_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
                 rb_table: Tensor::zeros(ctx, &[self.cfg.n_visits * 4 * 6], DType::U32)?,
                 rb_key: (0, 0),
+                rb_kept: Tensor::zeros(ctx, &[2], DType::U32)?,
                 trace,
                 draft_dists: crate::kernels::sample::DraftDists::new(
                     ctx,
@@ -1396,6 +1484,15 @@ impl Inkling2Model {
             ctrl_mid: Tensor::zeros(ctx, &[3, r, rank], DType::F32)?,
             ctrl_gain: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             ctrl_forget: Tensor::zeros(ctx, &[r, h], DType::F32)?,
+            ctrl_widen: if self
+                .layers
+                .iter()
+                .any(|l| l.loop_core.as_ref().is_some_and(|lc| lc.bf16_from_f32))
+            {
+                Some(Tensor::zeros(ctx, &[4 * h * rank], DType::F32)?)
+            } else {
+                None
+            },
             q: Tensor::zeros(ctx, &[r, max_qw], DType::F32)?,
             k_raw: Tensor::zeros(ctx, &[r, max_kw], DType::F32)?,
             v_raw: Tensor::zeros(ctx, &[r, max_kw], DType::F32)?,
@@ -2062,6 +2159,7 @@ impl Inkling2Model {
                         h,
                         rank,
                         1e-6,
+                        lc.order(),
                     )?;
                     cp.memory_barrier()?;
                     ik::ctrl_blend3_f32(
@@ -2076,10 +2174,12 @@ impl Inkling2Model {
                         rows,
                         h,
                         rank,
+                        lc.order(),
                     )?;
                     cp.memory_barrier()?;
                 } else {
                     for j in 0..3 {
+                        let cw = lc.unfused(ctx, cp, j, sc.ctrl_widen.as_ref())?;
                         let cur_j = if mix_direct_msg {
                             let src_j = if layer.is_swa { 0 } else { j };
                             sc.mix_out.view(src_j * row_elems, &[rows, h])?
@@ -2091,7 +2191,7 @@ impl Inkling2Model {
                         #[cfg(target_os = "linux")]
                         if ik::ctrl_down_prefill_bf16_m8_supported(
                             ctx,
-                            &lc.ctrl[j].down,
+                            &cw.down,
                             &cur_j,
                             &msg_j,
                             &sc.ctrl_mid,
@@ -2104,7 +2204,7 @@ impl Inkling2Model {
                                 cp,
                                 &cur_j,
                                 &msg_j,
-                                &lc.ctrl[j].down,
+                                &cw.down,
                                 &sc.ctrl_mid,
                                 rows,
                                 h,
@@ -2129,7 +2229,7 @@ impl Inkling2Model {
                             linear_bx(
                                 ctx,
                                 cp,
-                                &lc.ctrl[j].down,
+                                &cw.down,
                                 &sc.ctrl_cat,
                                 sc.xb.as_ref(),
                                 &sc.ctrl_mid,
@@ -2141,8 +2241,8 @@ impl Inkling2Model {
                         #[cfg(target_os = "linux")]
                         if ik::ctrl_blend_prefill_bf16_m8_supported(
                             ctx,
-                            &lc.ctrl[j].gain,
-                            &lc.ctrl[j].forget,
+                            &cw.gain,
+                            &cw.forget,
                             &cur_j,
                             &msg_j,
                             &sc.ctrl_mid,
@@ -2157,8 +2257,8 @@ impl Inkling2Model {
                                 &cur_j,
                                 &msg_j,
                                 &sc.ctrl_mid,
-                                &lc.ctrl[j].gain,
-                                &lc.ctrl[j].forget,
+                                &cw.gain,
+                                &cw.forget,
                                 &sc.attn_in[j],
                                 rows,
                                 h,
@@ -2174,8 +2274,8 @@ impl Inkling2Model {
                                 &sc.ctrl_mid,
                                 sc.xb.as_ref(),
                                 &[
-                                    (&lc.ctrl[j].gain, &sc.ctrl_gain),
-                                    (&lc.ctrl[j].forget, &sc.ctrl_forget),
+                                    (&cw.gain, &sc.ctrl_gain),
+                                    (&cw.forget, &sc.ctrl_forget),
                                 ],
                                 rows,
                             )?;
@@ -3311,6 +3411,7 @@ impl Inkling2Model {
                         h,
                         rank,
                         1e-6,
+                        lc.order(),
                     )?;
                     cp.memory_barrier()?;
                     ik::ctrl_blend_f32(
@@ -3325,14 +3426,16 @@ impl Inkling2Model {
                         rows,
                         h,
                         rank,
+                        lc.order(),
                     )?;
                     cp.memory_barrier()?;
                 } else {
+                    let cw = lc.unfused(ctx, cp, 3, sc.ctrl_widen.as_ref())?;
                     let mut fused_down = false;
                     #[cfg(target_os = "linux")]
                     if ik::ctrl_down_prefill_bf16_m8_supported(
                         ctx,
-                        &lc.ctrl[3].down,
+                        &cw.down,
                         &sc.ffn_normed,
                         &msg_ffn,
                         &sc.ctrl_mid,
@@ -3345,7 +3448,7 @@ impl Inkling2Model {
                             cp,
                             &sc.ffn_normed,
                             &msg_ffn,
-                            &lc.ctrl[3].down,
+                            &cw.down,
                             &sc.ctrl_mid,
                             rows,
                             h,
@@ -3370,7 +3473,7 @@ impl Inkling2Model {
                         linear_bx(
                             ctx,
                             cp,
-                            &lc.ctrl[3].down,
+                            &cw.down,
                             &sc.ctrl_cat,
                             sc.xb.as_ref(),
                             &sc.ctrl_mid,
@@ -3382,8 +3485,8 @@ impl Inkling2Model {
                     #[cfg(target_os = "linux")]
                     if ik::ctrl_blend_prefill_bf16_m8_supported(
                         ctx,
-                        &lc.ctrl[3].gain,
-                        &lc.ctrl[3].forget,
+                        &cw.gain,
+                        &cw.forget,
                         &sc.ffn_normed,
                         &msg_ffn,
                         &sc.ctrl_mid,
@@ -3398,8 +3501,8 @@ impl Inkling2Model {
                             &sc.ffn_normed,
                             &msg_ffn,
                             &sc.ctrl_mid,
-                            &lc.ctrl[3].gain,
-                            &lc.ctrl[3].forget,
+                            &cw.gain,
+                            &cw.forget,
                             &sc.ffn_normed,
                             rows,
                             h,
@@ -3414,10 +3517,7 @@ impl Inkling2Model {
                             cp,
                             &sc.ctrl_mid,
                             sc.xb.as_ref(),
-                            &[
-                                (&lc.ctrl[3].gain, &sc.ctrl_gain),
-                                (&lc.ctrl[3].forget, &sc.ctrl_forget),
-                            ],
+                            &[(&cw.gain, &sc.ctrl_gain), (&cw.forget, &sc.ctrl_forget)],
                             rows,
                         )?;
                         cp.memory_barrier()?;
@@ -4369,6 +4469,7 @@ impl Inkling2Model {
                             h,
                             rank,
                             1e-6,
+                            lc.order(),
                         )?;
                         cp.memory_barrier()?;
                         ik::ctrl_blend_f32(
@@ -4383,6 +4484,7 @@ impl Inkling2Model {
                             1,
                             h,
                             rank,
+                            lc.order(),
                         )?;
                     }
                 }
@@ -4554,3 +4656,7 @@ pub(crate) fn session_peak_for_cfg(
 #[cfg(test)]
 #[path = "../../tests/unit/inkling2/profile_opts.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/inkling2/rollback.rs"]
+mod rollback_tests;

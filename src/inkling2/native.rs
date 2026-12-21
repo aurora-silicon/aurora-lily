@@ -1660,7 +1660,11 @@ fn load_model_omlx(
                 })
             });
             let [c0, c1, c2, c3] = ctrl;
-            Some(LoopCoreW { msg_query, ctrl: [c0?, c1?, c2?, c3?] })
+            Some(LoopCoreW {
+                msg_query,
+                ctrl: [c0?, c1?, c2?, c3?],
+                bf16_from_f32: false,
+            })
         } else {
             None
         };
@@ -1968,7 +1972,11 @@ fn load_model_tm(
                 })
             });
             let [c0, c1, c2, c3] = ctrl;
-            Some(LoopCoreW { msg_query, ctrl: [c0?, c1?, c2?, c3?] })
+            Some(LoopCoreW {
+                msg_query,
+                ctrl: [c0?, c1?, c2?, c3?],
+                bf16_from_f32: false,
+            })
         } else {
             None
         };

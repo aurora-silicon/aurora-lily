@@ -3371,6 +3371,7 @@ impl Inkling2GraphExec {
                         h,
                         rank,
                         1e-6,
+                        ik::CtrlOrder::Native,
                     )?;
                     cp.memory_barrier()?;
                     ik::ctrl_blend3_f32(
@@ -3385,6 +3386,7 @@ impl Inkling2GraphExec {
                         rows,
                         h,
                         rank,
+                        ik::CtrlOrder::Native,
                     )?;
                     cp.memory_barrier()?;
                 } else {
@@ -4585,6 +4587,7 @@ impl Inkling2GraphExec {
                         h,
                         rank,
                         1e-6,
+                        ik::CtrlOrder::Native,
                     )?;
                     cp.memory_barrier()?;
                     ik::ctrl_blend_f32(
@@ -4599,6 +4602,7 @@ impl Inkling2GraphExec {
                         rows,
                         h,
                         rank,
+                        ik::CtrlOrder::Native,
                     )?;
                     cp.memory_barrier()?;
                 } else {
