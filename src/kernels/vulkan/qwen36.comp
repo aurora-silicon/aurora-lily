@@ -171,10 +171,14 @@ void main() {
 // lane + {0, 32, 64, 96} and sums the four 32-lane stripes in the exact
 // `(s0 + s1) + (s2 + s3)` tree of `qwen36_gdn_step` so decode/verify remains
 // bit-identical. Grid (ceil(rows / 4), 1, 1), 128 threads.
-// Buffers: 0 o [rows][128], 1 z [rows][128], 2 w [128], 3 y [rows][128].
+// Buffers: 0 o [rows][128], 1 z [rows][128], 2 w [128],
+// 3 y [rows][128] (f32, or bf16 for `_bf16`).
 // Params: 4 rows (= m * H), 5 eps.
 // ---------------------------------------------------------------------------
-#ifdef KERNEL_qwen36_gdn_out
+#if defined(KERNEL_qwen36_gdn_out) || defined(KERNEL_qwen36_gdn_out_bf16)
+#ifdef KERNEL_qwen36_gdn_out_bf16
+#define Q36_Y_BF16 1
+#endif
 void main() {
     const uint D = 128u;
     const uint rows = arg_u32(4);
@@ -186,7 +190,11 @@ void main() {
     F32 ob = F32(arg(0) + row_off);
     F32 zb = F32(arg(1) + row_off);
     F32 wb = F32(arg(2));
+#ifdef Q36_Y_BF16
+    U16 yb = U16(arg(3) + 2u * uint64_t(row) * D);
+#else
     F32 yb = F32(arg(3) + row_off);
+#endif
     const float o0 = ob.v[lane];
     const float o1 = ob.v[lane + 32u];
     const float o2 = ob.v[lane + 64u];
@@ -199,17 +207,34 @@ void main() {
     const float scale = inversesqrt(total / float(D) + eps);
     precise float y0 = o0 * scale * wb.v[lane];
     y0 = y0 * qwen36_silu(zb.v[lane]);
+#ifdef Q36_Y_BF16
+    yb.v[lane] = bf16_bits(y0);
+#else
     yb.v[lane] = y0;
+#endif
     precise float y1 = o1 * scale * wb.v[lane + 32u];
     y1 = y1 * qwen36_silu(zb.v[lane + 32u]);
+#ifdef Q36_Y_BF16
+    yb.v[lane + 32u] = bf16_bits(y1);
+#else
     yb.v[lane + 32u] = y1;
+#endif
     precise float y2 = o2 * scale * wb.v[lane + 64u];
     y2 = y2 * qwen36_silu(zb.v[lane + 64u]);
+#ifdef Q36_Y_BF16
+    yb.v[lane + 64u] = bf16_bits(y2);
+#else
     yb.v[lane + 64u] = y2;
+#endif
     precise float y3 = o3 * scale * wb.v[lane + 96u];
     y3 = y3 * qwen36_silu(zb.v[lane + 96u]);
+#ifdef Q36_Y_BF16
+    yb.v[lane + 96u] = bf16_bits(y3);
+#else
     yb.v[lane + 96u] = y3;
+#endif
 }
+#undef Q36_Y_BF16
 #endif
 
 // ---------------------------------------------------------------------------
@@ -319,6 +344,111 @@ void main() {
         : (arg(6) + 2u * (uint64_t(t) * NKV + kh) * D);
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         BF16_STORE(dst, 32u * j + lane, n[j]);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Zero-barrier fused BF16 attention prep for GraphRunner: splits [q | gate],
+// copies raw bf16 gate to `gate_out`, applies subgroup RMSNorm (gain
+// `w_bias + norm_w`) and NeoX RoPE in registers to Q and K, and stores BF16
+// `q_out` / `k_out`. For D == 256 and rot in {64, 128, 192, 256}; zero
+// shared memory and zero barriers, 1 subgroup (32 lanes) per head, 4 heads
+// per 128-thread workgroup. Grid (ceil(m * (NQ + NKV) / 4), 1, 1), 128
+// threads. Buffers: 0 qg bf16 [m][NQ][2 * 256], 1 k_in bf16 [m][NKV][256],
+// 2 q_norm bf16 [256], 3 k_norm bf16 [256], 4 q_out bf16 [m][NQ][256],
+// 5 k_out bf16 [m][NKV][256], 6 gate_out bf16 [m][NQ][256].
+// Params: 7 NQ, 8 NKV, 9 pos0, 10 rot, 11 base, 12 eps, 13 m, 14 w_bias.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_qwen36_attn_prep_bf16
+void main() {
+    const uint D = 256u;
+    const uint NQ = arg_u32(7);
+    const uint NKV = arg_u32(8);
+    const uint pos0 = arg_u32(9);
+    const uint rot = arg_u32(10);
+    const float base = arg_f32(11);
+    const float eps = arg_f32(12);
+    const uint m = arg_u32(13);
+    const float w_bias = arg_f32(14);
+    const uint heads_per_row = NQ + NKV;
+    const uint idx = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (idx >= m * heads_per_row) return;
+    const uint t = idx / heads_per_row;
+    const uint head = idx - t * heads_per_row;
+    const uint lane = gl_SubgroupInvocationID;
+    const bool is_q = head < NQ;
+    const uint kh = head - NQ;
+    float x[8];
+    if (is_q) {
+        const uint64_t q_head = uint64_t(t) * NQ + head;
+        U16 qs = U16(arg(0) + 2u * q_head * (2u * D));
+        U16 gs = U16(arg(0) + 2u * (q_head * (2u * D) + D));
+        U16 go = U16(arg(6) + 2u * q_head * D);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            const uint d = 32u * j + lane;
+            x[j] = bf16_value(qs.v[d]);
+            go.v[d] = gs.v[d];
+        }
+    } else {
+        const uint64_t kv_off = (uint64_t(t) * NKV + kh) * D;
+        U16 ks = U16(arg(1) + 2u * kv_off);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            x[j] = bf16_value(ks.v[32u * j + lane]);
+        }
+    }
+    float total = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        total += subgroupAdd(x[j] * x[j]);
+    }
+    const float scale = inversesqrt(total / float(D) + eps);
+    U16 nw = U16(is_q ? arg(2) : arg(3));
+    float n[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        const uint d = 32u * j + lane;
+        precise float nj = x[j] * scale;
+        nj = nj * (w_bias + bf16_value(nw.v[d]));
+        n[j] = nj;
+    }
+    // half_rot = rot / 2 is a multiple of 32, so each lane holds both halves
+    // of every NeoX rotary pair in registers.
+    const uint hr_sg = rot >> 6u;
+    const float pos = float(pos0 + t);
+#define ROTATE_PAIR(LO_I, HI_I, PAIR_OFF)                                    \
+    {                                                                        \
+        const float inv_freq =                                               \
+            pow(base, -2.0 * float((PAIR_OFF) + lane) / float(rot));         \
+        const float ang = pos * inv_freq;                                    \
+        const float c = cos(ang);                                            \
+        const float s = sin(ang);                                            \
+        const float lo = n[LO_I];                                            \
+        const float hi = n[HI_I];                                            \
+        precise float rlo = lo * c - hi * s;                                 \
+        precise float rhi = hi * c + lo * s;                                 \
+        n[LO_I] = rlo;                                                       \
+        n[HI_I] = rhi;                                                       \
+    }
+    if (hr_sg == 1u) {
+        ROTATE_PAIR(0u, 1u, 0u)
+    } else if (hr_sg == 2u) {
+        ROTATE_PAIR(0u, 2u, 0u)
+        ROTATE_PAIR(1u, 3u, 32u)
+    } else if (hr_sg == 3u) {
+        ROTATE_PAIR(0u, 3u, 0u)
+        ROTATE_PAIR(1u, 4u, 32u)
+        ROTATE_PAIR(2u, 5u, 64u)
+    } else if (hr_sg == 4u) {
+        ROTATE_PAIR(0u, 4u, 0u)
+        ROTATE_PAIR(1u, 5u, 32u)
+        ROTATE_PAIR(2u, 6u, 64u)
+        ROTATE_PAIR(3u, 7u, 96u)
+    }
+#undef ROTATE_PAIR
+    U16 dst = U16(is_q
+        ? (arg(4) + 2u * (uint64_t(t) * NQ + head) * D)
+        : (arg(5) + 2u * (uint64_t(t) * NKV + kh) * D));
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        dst.v[32u * j + lane] = bf16_bits(n[j]);
     }
 }
 #endif
@@ -873,9 +1003,13 @@ void main() {
 // Buffers: 0 qkv [m][C], 1 conv w [C][4], 2 conv window [3][C] (read only),
 // 3 unused, 4 alpha [m][H], 5 b [m][H], 6 ssm_a [H], 7 dt_bias [H], 8 state
 // [H][128][128], 9 state snapshot, 10 z [m][H][128], 11 norm w [128], 12 y
-// [m][H][128]. Params: 13 HK, 14 H, 15 m (<= 4), 16 snap_row, 17 eps.
+// [m][H][128] (f32, or bf16 for `_bf16`).
+// Params: 13 HK, 14 H, 15 m (<= 4), 16 snap_row, 17 eps.
 // ---------------------------------------------------------------------------
-#ifdef KERNEL_qwen36_gdn_step
+#if defined(KERNEL_qwen36_gdn_step) || defined(KERNEL_qwen36_gdn_step_bf16)
+#ifdef KERNEL_qwen36_gdn_step_bf16
+#define Q36_Y_BF16 1
+#endif
 #define COLS 4u
 shared float gs_c[4][384];
 shared float gs_o[4][128];
@@ -973,10 +1107,15 @@ void main() {
             const float scale = inversesqrt(total / float(D) + eps);
             precise float y = o * scale * F32(arg(11)).v[tid];
             y = y * qwen36_silu(F32(arg(10)).v[i]);
+#ifdef Q36_Y_BF16
+            U16(arg(12)).v[i] = bf16_bits(y);
+#else
             F32(arg(12)).v[i] = y;
+#endif
         }
     }
 }
+#undef Q36_Y_BF16
 #endif
 // ---------------------------------------------------------------------------
 // Multi-layer batched GDN rollback replay (1 <= rows <= 16): replays all GDN

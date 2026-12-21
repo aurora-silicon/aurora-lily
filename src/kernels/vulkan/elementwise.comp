@@ -73,6 +73,29 @@ void main() {
 }
 #endif
 
+// Vectorized SwiGLU (4 BF16/thread via 64-bit U32x2): out = silu(gate) * up.
+#ifdef KERNEL_silu_mul_bf16_vec4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    uvec2 gp = U32x2(arg(0)).v[gid];
+    uvec2 up = U32x2(arg(1)).v[gid];
+    float g0 = uintBitsToFloat(gp.x << 16u);
+    float g1 = uintBitsToFloat(gp.x & 0xffff0000u);
+    float g2 = uintBitsToFloat(gp.y << 16u);
+    float g3 = uintBitsToFloat(gp.y & 0xffff0000u);
+    float u0 = uintBitsToFloat(up.x << 16u);
+    float u1 = uintBitsToFloat(up.x & 0xffff0000u);
+    float u2 = uintBitsToFloat(up.y << 16u);
+    float u3 = uintBitsToFloat(up.y & 0xffff0000u);
+    uint o0 = uint(bf16_bits((g0 / (1.0 + exp(-g0))) * u0));
+    uint o1 = uint(bf16_bits((g1 / (1.0 + exp(-g1))) * u1));
+    uint o2 = uint(bf16_bits((g2 / (1.0 + exp(-g2))) * u2));
+    uint o3 = uint(bf16_bits((g3 / (1.0 + exp(-g3))) * u3));
+    U32x2(arg(2)).v[gid] = uvec2(o0 | (o1 << 16u), o2 | (o3 << 16u));
+}
+#endif
+
 // out[r, c] = silu(gu[r, c]) * gu[r, N + c] over a [m, 2N] gate|up stack.
 #ifdef KERNEL_silu_mul_gu_rows_bf16
 void main() {

@@ -185,9 +185,14 @@ pub fn gdn(
     let h = p.ssm_a.numel();
     ensure!(k_heads > 0 && h.is_multiple_of(k_heads), "{h} value heads over {k_heads}");
     let ch = (2 * k_heads + h) * GDN_DIM;
-    for t in [qkv, alpha, beta, z, c, o, y, p.conv_w, p.ssm_a, p.dt_bias, p.norm] {
+    for t in [qkv, alpha, beta, z, c, o, p.conv_w, p.ssm_a, p.dt_bias, p.norm] {
         check(&[(t, DType::F32)])?;
     }
+    ensure!(
+        matches!(y.dtype(), DType::F32 | DType::BF16),
+        "Qwen3.6 kernel takes F32 or BF16 y, got {:?}",
+        y.dtype()
+    );
     check(&[(st.conv, DType::F32), (st.s, DType::F32)])?;
     ensure!(qkv.numel() >= m * ch && c.numel() >= m * ch, "GDN qkv of {m} rows");
     ensure!(alpha.numel() >= m * h && beta.numel() >= m * h, "GDN gates of {m} rows");
@@ -369,7 +374,9 @@ pub fn gdn(
         pass.memory_barrier()?;
     }
     let out_rows = m * h;
-    let out = ctx.pipeline("qwen36_gdn_out", SOURCE, MslVersion::V3_1)?;
+    let out_name =
+        if y.dtype() == DType::BF16 { "qwen36_gdn_out_bf16" } else { "qwen36_gdn_out" };
+    let out = ctx.pipeline(out_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &out,
         &[o.binding(), z.binding(), p.norm.binding(), y.binding()],
@@ -485,6 +492,123 @@ pub fn attn_prep(
             &f32_bytes(eps),
         ],
         Grid::Threadgroups { groups: (m, nq + nkv, 1), threadgroup: (d, 1, 1) },
+    )
+}
+
+/// Zero-barrier fused BF16 attention prep: splits `qg` (`[m, nq, 2 * 256]`
+/// per-head `[q | gate]`) into raw BF16 `gate_out` and subgroup-RMSNormed
+/// (gain `w_bias + norm`), NeoX-rotated BF16 `q_out`, and similarly norms and
+/// rotates `k_in` into `k_out` (`[m, nkv, 256]`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prep_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qg: &Tensor,
+    k_in: &Tensor,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    q_out: &Tensor,
+    k_out: &Tensor,
+    gate_out: &Tensor,
+    m: usize,
+    nq: usize,
+    nkv: usize,
+    pos0: usize,
+    rot: usize,
+    base: f32,
+    eps: f32,
+    w_bias: f32,
+) -> Result<()> {
+    let d = HEAD_DIM;
+    for t in [qg, k_in, q_norm, k_norm, q_out, k_out, gate_out] {
+        check(&[(t, DType::BF16)])?;
+    }
+    ensure!(m > 0 && nq > 0 && nkv > 0, "attn_prep_bf16 empty shape");
+    ensure!(rot > 0 && rot <= d && rot.is_multiple_of(64), "rotary dims {rot}");
+    ensure!(
+        qg.numel() >= m * nq * 2 * d
+            && q_out.numel() >= m * nq * d
+            && gate_out.numel() >= m * nq * d,
+        "q/gate of {m} rows"
+    );
+    ensure!(
+        k_in.numel() >= m * nkv * d && k_out.numel() >= m * nkv * d,
+        "k of {m} rows"
+    );
+    ensure!(q_norm.numel() >= d && k_norm.numel() >= d, "q/k norm weights");
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint(qg, q_out, "attn_prep_bf16 qg/q_out")?;
+        crate::kernels::ensure_disjoint(qg, gate_out, "attn_prep_bf16 qg/gate_out")?;
+        crate::kernels::ensure_disjoint(
+            q_out,
+            gate_out,
+            "attn_prep_bf16 q_out/gate_out",
+        )?;
+        crate::kernels::ensure_disjoint(qg, k_out, "attn_prep_bf16 qg/k_out")?;
+        crate::kernels::ensure_disjoint(k_in, q_out, "attn_prep_bf16 k_in/q_out")?;
+        crate::kernels::ensure_disjoint(
+            k_in,
+            gate_out,
+            "attn_prep_bf16 k_in/gate_out",
+        )?;
+        crate::kernels::ensure_disjoint(q_out, k_out, "attn_prep_bf16 q_out/k_out")?;
+        crate::kernels::ensure_disjoint(
+            k_out,
+            gate_out,
+            "attn_prep_bf16 k_out/gate_out",
+        )?;
+        crate::kernels::ensure_disjoint(q_norm, q_out, "attn_prep_bf16 q_norm/q_out")?;
+        crate::kernels::ensure_disjoint(q_norm, k_out, "attn_prep_bf16 q_norm/k_out")?;
+        crate::kernels::ensure_disjoint(
+            q_norm,
+            gate_out,
+            "attn_prep_bf16 q_norm/gate_out",
+        )?;
+        crate::kernels::ensure_disjoint(k_norm, q_out, "attn_prep_bf16 k_norm/q_out")?;
+        crate::kernels::ensure_disjoint(k_norm, k_out, "attn_prep_bf16 k_norm/k_out")?;
+        crate::kernels::ensure_disjoint(
+            k_norm,
+            gate_out,
+            "attn_prep_bf16 k_norm/gate_out",
+        )?;
+        // Exact in-place k_in == k_out is safe because each subgroup loads its
+        // head's 256 elements into registers before writing back.
+        let (kb, ko) = k_in.binding();
+        let (ob, oo) = k_out.binding();
+        let same_k = kb.address() + ko as u64 == ob.address() + oo as u64
+            && k_in.byte_len() == k_out.byte_len();
+        if !same_k {
+            crate::kernels::ensure_disjoint(k_in, k_out, "attn_prep_bf16 k_in/k_out")?;
+        }
+    }
+    let pipeline = ctx.pipeline("qwen36_attn_prep_bf16", SOURCE, MslVersion::V3_1)?;
+    let total_heads = m * (nq + nkv);
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            qg.binding(),
+            k_in.binding(),
+            q_norm.binding(),
+            k_norm.binding(),
+            q_out.binding(),
+            k_out.binding(),
+            gate_out.binding(),
+        ],
+        &[
+            &u32_bytes(nq),
+            &u32_bytes(nkv),
+            &u32_bytes(pos0),
+            &u32_bytes(rot),
+            &f32_bytes(base),
+            &f32_bytes(eps),
+            &u32_bytes(m),
+            &f32_bytes(w_bias),
+        ],
+        Grid::Threadgroups {
+            groups: (total_heads.div_ceil(4), 1, 1),
+            threadgroup: (128, 1, 1),
+        },
     )
 }
 
@@ -945,9 +1069,14 @@ fn dispatch_gdn_step(
     ensure!((1..=max_m).contains(&m), "a GDN step of {m} rows (max {max_m})");
     ensure!(k_heads > 0 && h.is_multiple_of(k_heads), "{h} value heads over {k_heads}");
     let ch = (2 * k_heads + h) * GDN_DIM;
-    for t in [qkv, alpha, beta, z, y, p.conv_w, p.ssm_a, p.dt_bias, p.norm] {
+    for t in [qkv, alpha, beta, z, p.conv_w, p.ssm_a, p.dt_bias, p.norm] {
         check(&[(t, DType::F32)])?;
     }
+    ensure!(
+        matches!(y.dtype(), DType::F32 | DType::BF16),
+        "Qwen3.6 kernel takes F32 or BF16 y, got {:?}",
+        y.dtype()
+    );
     check(&[(st.conv, DType::F32), (st.s, DType::F32)])?;
     ensure!(qkv.numel() >= m * ch, "GDN qkv of {m} rows");
     ensure!(alpha.numel() >= m * h && beta.numel() >= m * h, "GDN gates of {m} rows");
@@ -1017,22 +1146,13 @@ pub fn gdn_step(
     k_heads: usize,
     eps: f32,
 ) -> Result<()> {
+    let kernel = if y.dtype() == DType::BF16 {
+        "qwen36_gdn_step_bf16"
+    } else {
+        "qwen36_gdn_step"
+    };
     dispatch_gdn_step(
-        ctx,
-        pass,
-        "qwen36_gdn_step",
-        4,
-        p,
-        st,
-        snap,
-        qkv,
-        alpha,
-        beta,
-        z,
-        y,
-        m,
-        k_heads,
-        eps,
+        ctx, pass, kernel, 4, p, st, snap, qkv, alpha, beta, z, y, m, k_heads, eps,
     )
 }
 

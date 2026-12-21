@@ -8052,9 +8052,16 @@ fn qg_cmat_bf16_timing() {
                 .unwrap();
             });
             if m <= GEMV_MAX_ROWS_WIDE {
-                let (g16_name, g16_rpt, g16_tg) =
-                    g16_gemv_name(GgmlType::Bf16, k, m, n, true, ctx.shader_int8())
-                        .unwrap();
+                let (g16_name, g16_rpt, g16_tg) = g16_gemv_name(
+                    GgmlType::Bf16,
+                    k,
+                    m,
+                    n,
+                    true,
+                    ctx.shader_int8(),
+                    ctx.matrix_units(),
+                )
+                .unwrap();
                 let g16_pipe =
                     ctx.pipeline(g16_name, SOURCE, MslVersion::V3_1).unwrap();
                 let g16_groups = n.div_ceil(g16_rpt);
@@ -8619,9 +8626,16 @@ fn qg_cmat_q8_0_timing() {
                 .unwrap();
             });
             if m <= GEMV_MAX_ROWS_WIDE {
-                let (g16_name, g16_rpt, g16_tg) =
-                    g16_gemv_name(GgmlType::Q8_0, k, m, n, true, ctx.shader_int8())
-                        .unwrap();
+                let (g16_name, g16_rpt, g16_tg) = g16_gemv_name(
+                    GgmlType::Q8_0,
+                    k,
+                    m,
+                    n,
+                    true,
+                    ctx.shader_int8(),
+                    ctx.matrix_units(),
+                )
+                .unwrap();
                 let g16_pipe =
                     ctx.pipeline(g16_name, SOURCE, MslVersion::V3_1).unwrap();
                 let g16_groups = n.div_ceil(g16_rpt);
@@ -9530,5 +9544,341 @@ fn moe_grouped_i8_q8_0_and_q4_k_match_cpu() {
             rms <= 2.5e-2 * out_rms.max(1e-6),
             "moe_grouped_i8 ({gu_ty:?}/{dn_ty:?}): rms {rms} of {out_rms}"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn g16_gemv_q4_k_r4_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4049);
+    let expect_rows = |c: &[f32], cols: usize, n_rows: usize, x: &[f32], m: usize| {
+        let mut e = Vec::with_capacity(m * n_rows);
+        for i in 0..m {
+            let xi = &x[i * cols..(i + 1) * cols];
+            for n in 0..n_rows {
+                e.push(dot(&c[n * cols..(n + 1) * cols], xi));
+            }
+        }
+        e
+    };
+    let dispatch_q4k_r4 = |name: &'static str,
+                           rows_per_tg: usize,
+                           tg_threads: usize,
+                           tx: &Tensor,
+                           sets: &[(&QWeight, &Tensor)],
+                           k: usize,
+                           m: usize| {
+        let mut groups = 0usize;
+        let mut bf_mask = 0usize;
+        for (s, &(w, y)) in sets.iter().enumerate() {
+            if y.dtype() == DType::BF16 {
+                bf_mask |= 1 << s;
+            }
+            groups += w.rows.div_ceil(rows_per_tg);
+        }
+        let mut bindings = vec![tx.binding()];
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(w, _)| w.t.binding()));
+        }
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(_, y)| y.binding()));
+        }
+        let row_bytes =
+            |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.row_bytes));
+        let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+        let p_k = u32_bytes(k);
+        let p_rb0 = row_bytes(0);
+        let p_rb1 = row_bytes(1);
+        let p_rb2 = row_bytes(2);
+        let p_rb3 = row_bytes(3);
+        let p_r0 = rows(0);
+        let p_r1 = rows(1);
+        let p_r2 = rows(2);
+        let p_r3 = rows(3);
+        let p_xs = u32_bytes(k);
+        let p_ys = u32_bytes(0);
+        let p_bf = u32_bytes(bf_mask);
+        let p_sp = u32_bytes(1);
+        let params: [&[u8]; 13] = [
+            &p_k, &p_rb0, &p_rb1, &p_rb2, &p_rb3, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs,
+            &p_ys, &p_bf, &p_sp,
+        ];
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+        run(&ctx, |p| {
+            p.dispatch_at(
+                &pipeline,
+                &bindings,
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups, 1, 1),
+                    threadgroup: (tg_threads, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+    };
+
+    for cols in [256usize, 512, 2560] {
+        let ns = [33usize, 257, 512];
+        let raw0 = random_blocks(&mut rng, GgmlType::Q4K, ns[0] * cols);
+        let raw1 = random_blocks(&mut rng, GgmlType::Q4K, ns[1] * cols);
+        let raw2 = random_blocks(&mut rng, GgmlType::Q4K, ns[2] * cols);
+        let w0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q4K, cols, ns[0]).unwrap();
+        let w1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q4K, cols, ns[1]).unwrap();
+        let w2 = QWeight::from_bytes(&ctx, &raw2, GgmlType::Q4K, cols, ns[2]).unwrap();
+        let c0 = decode(GgmlType::Q4K, &raw0);
+        let c1 = decode(GgmlType::Q4K, &raw1);
+        let c2 = decode(GgmlType::Q4K, &raw2);
+        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let mut row0_ref_r4: Option<Vec<u32>> = None;
+        let mut row0_routed_q4k: Option<Vec<u32>> = None;
+
+        for m in [1usize, 2, 4, 5, 8] {
+            let x = &x_all[..m * cols];
+            let tx = tx_all.view(0, &[m * cols]).unwrap();
+            let e0 = expect_rows(&c0, cols, ns[0], x, m);
+            let e1 = expect_rows(&c1, cols, ns[1], x, m);
+            let e2 = expect_rows(&c2, cols, ns[2], x, m);
+
+            let mut variants: Vec<(&str, usize, usize)> = if m <= 4 {
+                vec![
+                    (
+                        match m {
+                            1 => "qg_g16_gemv_q4_k_r4_m1",
+                            2 => "qg_g16_gemv_q4_k_r4_m2",
+                            4 => "qg_g16_gemv_q4_k_r4_m4",
+                            _ => unreachable!(),
+                        },
+                        16,
+                        32,
+                    ),
+                    (
+                        match m {
+                            1 => "qg_g16_gemv_q4_k_r4_sg4_m1",
+                            2 => "qg_g16_gemv_q4_k_r4_sg4_m2",
+                            4 => "qg_g16_gemv_q4_k_r4_sg4_m4",
+                            _ => unreachable!(),
+                        },
+                        64,
+                        128,
+                    ),
+                ]
+            } else {
+                vec![(
+                    match m {
+                        5 => "qg_g16_gemv_q4_k_r4_m5",
+                        8 => "qg_g16_gemv_q4_k_r4_m8",
+                        _ => unreachable!(),
+                    },
+                    16,
+                    32,
+                )]
+            };
+            if m == 1 {
+                variants.push(("qg_g16_gemv_q4_k_r2_m1", 8, 32));
+            }
+
+            // Verify single-set and 3-set mixed BF16/F32 outputs on both r4 variants.
+            for (name, rpt, tg) in variants {
+                let y_single = Tensor::zeros(&ctx, &[m * ns[0]], DType::F32).unwrap();
+                dispatch_q4k_r4(name, rpt, tg, &tx, &[(&w0, &y_single)], cols, m);
+                let got_single = y_single.to_f32().unwrap();
+                assert_close(&got_single, &e0, 1e-4, 1e-4);
+
+                let bits: Vec<u32> =
+                    got_single[..ns[0]].iter().map(|v| v.to_bits()).collect();
+                match &row0_ref_r4 {
+                    Some(prev) => assert_eq!(&bits, prev, "{name} K={cols} m={m} row0"),
+                    None => row0_ref_r4 = Some(bits),
+                }
+
+                let y0 = Tensor::zeros(&ctx, &[m * ns[0]], DType::BF16).unwrap();
+                let y1 = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+                let y2 = Tensor::zeros(&ctx, &[m * ns[2]], DType::BF16).unwrap();
+                dispatch_q4k_r4(
+                    name,
+                    rpt,
+                    tg,
+                    &tx,
+                    &[(&w0, &y0), (&w1, &y1), (&w2, &y2)],
+                    cols,
+                    m,
+                );
+                assert_close(&y0.to_f32().unwrap(), &e0, 1e-3, 8e-3);
+                assert_close(&y1.to_f32().unwrap(), &e1, 1e-4, 1e-4);
+                assert_close(&y2.to_f32().unwrap(), &e2, 1e-3, 8e-3);
+            }
+
+            // Also verify gemv_sets routes Q4_K cleanly with mixed BF16/F32 outputs.
+            let y0 = Tensor::zeros(&ctx, &[m * ns[0]], DType::BF16).unwrap();
+            let y1 = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            let y2 = Tensor::zeros(&ctx, &[m * ns[2]], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                gemv_sets(
+                    &ctx,
+                    p,
+                    &tx,
+                    &[(&w0, &y0), (&w1, &y1), (&w2, &y2)],
+                    m,
+                    cols,
+                    None,
+                )
+                .unwrap();
+            });
+            assert_close(&y0.to_f32().unwrap(), &e0, 1e-3, 8e-3);
+            let y1_f32 = y1.to_f32().unwrap();
+            assert_close(&y1_f32, &e1, 1e-4, 1e-4);
+            let routed_bits: Vec<u32> =
+                y1_f32[..ns[1]].iter().map(|v| v.to_bits()).collect();
+            match &row0_routed_q4k {
+                Some(prev) => {
+                    assert_eq!(&routed_bits, prev, "gemv_sets Q4_K K={cols} m={m} row0")
+                }
+                None => row0_routed_q4k = Some(routed_bits),
+            }
+            assert_close(&y2.to_f32().unwrap(), &e2, 1e-3, 8e-3);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn g16_gemv_q8_0_r2_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4051);
+    let expect_rows = |c: &[f32], cols: usize, n_rows: usize, x: &[f32], m: usize| {
+        let mut e = Vec::with_capacity(m * n_rows);
+        for i in 0..m {
+            let xi = &x[i * cols..(i + 1) * cols];
+            for n in 0..n_rows {
+                e.push(dot(&c[n * cols..(n + 1) * cols], xi));
+            }
+        }
+        e
+    };
+    let dispatch_q8_r2 = |name: &'static str,
+                          tx: &Tensor,
+                          sets: &[(&QWeight, &Tensor)],
+                          k: usize,
+                          m: usize| {
+        let rows_per_tg = 32usize;
+        let tg_threads = 128usize;
+        let mut groups = 0usize;
+        let mut bf_mask = 0usize;
+        for (s, &(w, y)) in sets.iter().enumerate() {
+            if y.dtype() == DType::BF16 {
+                bf_mask |= 1 << s;
+            }
+            groups += w.rows.div_ceil(rows_per_tg);
+        }
+        let mut bindings = vec![tx.binding()];
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(w, _)| w.t.binding()));
+        }
+        for s in 0..4 {
+            bindings.push(sets.get(s).map_or(tx.binding(), |(_, y)| y.binding()));
+        }
+        let row_bytes =
+            |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.row_bytes));
+        let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+        let p_k = u32_bytes(k);
+        let p_rb0 = row_bytes(0);
+        let p_rb1 = row_bytes(1);
+        let p_rb2 = row_bytes(2);
+        let p_rb3 = row_bytes(3);
+        let p_r0 = rows(0);
+        let p_r1 = rows(1);
+        let p_r2 = rows(2);
+        let p_r3 = rows(3);
+        let p_xs = u32_bytes(k);
+        let p_ys = u32_bytes(0);
+        let p_bf = u32_bytes(bf_mask);
+        let p_sp = u32_bytes(1);
+        let params: [&[u8]; 13] = [
+            &p_k, &p_rb0, &p_rb1, &p_rb2, &p_rb3, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs,
+            &p_ys, &p_bf, &p_sp,
+        ];
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+        run(&ctx, |p| {
+            p.dispatch_at(
+                &pipeline,
+                &bindings,
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups, 1, 1),
+                    threadgroup: (tg_threads, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+    };
+
+    for cols in [1024usize, 2560] {
+        let ns = [33usize, 129, 257];
+        let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, ns[0] * cols);
+        let raw1 = random_blocks(&mut rng, GgmlType::Q8_0, ns[1] * cols);
+        let raw2 = random_blocks(&mut rng, GgmlType::Q8_0, ns[2] * cols);
+        let w0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q8_0, cols, ns[0]).unwrap();
+        let w1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q8_0, cols, ns[1]).unwrap();
+        let w2 = QWeight::from_bytes(&ctx, &raw2, GgmlType::Q8_0, cols, ns[2]).unwrap();
+        let c0 = decode(GgmlType::Q8_0, &raw0);
+        let c1 = decode(GgmlType::Q8_0, &raw1);
+        let c2 = decode(GgmlType::Q8_0, &raw2);
+        let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 8 * cols);
+        let mut row0_ref: Option<Vec<u32>> = None;
+        let mut row0_routed_ref: Option<Vec<u32>> = None;
+
+        for m in [1usize, 2, 3, 4, 5, 8] {
+            let name = match m {
+                1 => "qg_g16_gemv_q8_0_r2_m1",
+                2 => "qg_g16_gemv_q8_0_r2_m2",
+                3 => "qg_g16_gemv_q8_0_r2_m3",
+                4 => "qg_g16_gemv_q8_0_r2_m4",
+                5 => "qg_g16_gemv_q8_0_r2_m5",
+                8 => "qg_g16_gemv_q8_0_r2_m8",
+                _ => unreachable!(),
+            };
+            let x = &x_all[..m * cols];
+            let tx = tx_all.view(0, &[m * cols]).unwrap();
+            let e0 = expect_rows(&c0, cols, ns[0], x, m);
+            let e1 = expect_rows(&c1, cols, ns[1], x, m);
+            let e2 = expect_rows(&c2, cols, ns[2], x, m);
+
+            let y_single = Tensor::zeros(&ctx, &[m * ns[0]], DType::F32).unwrap();
+            dispatch_q8_r2(name, &tx, &[(&w0, &y_single)], cols, m);
+            let got_single = y_single.to_f32().unwrap();
+            assert_close(&got_single, &e0, 1e-4, 1e-4);
+
+            let bits: Vec<u32> =
+                got_single[..ns[0]].iter().map(|v| v.to_bits()).collect();
+            match &row0_ref {
+                Some(prev) => assert_eq!(&bits, prev, "{name} K={cols} m={m} row0"),
+                None => row0_ref = Some(bits),
+            }
+
+            let y_routed = Tensor::zeros(&ctx, &[m * ns[0]], DType::F32).unwrap();
+            run(&ctx, |p| {
+                gemv_sets(&ctx, p, &tx, &[(&w0, &y_routed)], m, cols, None).unwrap();
+            });
+            let routed_bits: Vec<u32> = y_routed.to_f32().unwrap()[..ns[0]]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            match &row0_routed_ref {
+                Some(prev) => {
+                    assert_eq!(&routed_bits, prev, "gemv_sets Q8_0 K={cols} m={m} row0")
+                }
+                None => row0_routed_ref = Some(routed_bits),
+            }
+
+            let y0 = Tensor::zeros(&ctx, &[m * ns[0]], DType::BF16).unwrap();
+            let y1 = Tensor::zeros(&ctx, &[m * ns[1]], DType::F32).unwrap();
+            let y2 = Tensor::zeros(&ctx, &[m * ns[2]], DType::BF16).unwrap();
+            dispatch_q8_r2(name, &tx, &[(&w0, &y0), (&w1, &y1), (&w2, &y2)], cols, m);
+            assert_close(&y0.to_f32().unwrap(), &e0, 1e-3, 8e-3);
+            assert_close(&y1.to_f32().unwrap(), &e1, 1e-4, 1e-4);
+            assert_close(&y2.to_f32().unwrap(), &e2, 1e-3, 8e-3);
+        }
     }
 }

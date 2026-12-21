@@ -514,6 +514,7 @@ fn g16_gemv_name(
     total_rows: usize,
     w_aligned4: bool,
     shader_int8: bool,
+    matrix_units: bool,
 ) -> Option<(&'static str, usize, usize)> {
     macro_rules! rows8 {
         ($t:literal) => {
@@ -529,7 +530,7 @@ fn g16_gemv_name(
             ]
         };
     }
-    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 8] = [
+    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 11] = [
         rows8!("q4_k"),
         rows8!("q5_k"),
         rows8!("q6_k"),
@@ -538,11 +539,32 @@ fn g16_gemv_name(
         rows8!("bf16_narrow"),
         rows8!("q8_0_i8"),
         rows8!("f32"),
+        rows8!("q4_k_r4"),
+        [
+            Some("qg_g16_gemv_q4_k_r4_sg4_m1"),
+            Some("qg_g16_gemv_q4_k_r4_sg4_m2"),
+            Some("qg_g16_gemv_q4_k_r4_sg4_m3"),
+            Some("qg_g16_gemv_q4_k_r4_sg4_m4"),
+            None,
+            None,
+            None,
+            None,
+        ],
+        rows8!("q8_0_r2"),
     ];
     let (t, rows_per_tg, tg_threads) = match ty {
-        GgmlType::Q4K if k.is_multiple_of(256) => (0, 32, 256),
+        GgmlType::Q4K if k.is_multiple_of(256) && matrix_units && m == 1 => {
+            return Some(("qg_g16_gemv_q4_k_r2_m1", 8, 32));
+        }
+        GgmlType::Q4K if k.is_multiple_of(256) && !matrix_units && m <= 4 => {
+            (9, 64, 128)
+        }
+        GgmlType::Q4K if k.is_multiple_of(256) => (8, 16, 32),
         GgmlType::Q5K if k.is_multiple_of(256) => (1, 32, 256),
         GgmlType::Q6K if k.is_multiple_of(256) => (2, 32, 256),
+        GgmlType::Q8_0 if k >= 1024 && k.is_multiple_of(32) && !matrix_units => {
+            (10, 32, 128)
+        }
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 => {
             let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
             (6, rows, tg)
@@ -655,7 +677,16 @@ fn gemv_supports_g16_wide(
     }
     let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
     split == 1
-        && g16_gemv_name(ty, k, m, total_rows, false, ctx.shader_int8()).is_some()
+        && g16_gemv_name(
+            ty,
+            k,
+            m,
+            total_rows,
+            false,
+            ctx.shader_int8(),
+            ctx.matrix_units(),
+        )
+        .is_some()
 }
 
 /// Exact wide-dispatch check for a concrete GGUF weight part and input tensor
@@ -800,7 +831,15 @@ pub fn gemv_sets_groups_x(
         } else if mixed_q8_f32 {
             g16_gemv_mixed_q8_f32_name(k, m, ctx.shader_int8())
         } else {
-            g16_gemv_name(sel_ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+            g16_gemv_name(
+                sel_ty,
+                k,
+                m,
+                total_rows,
+                w_aligned4,
+                ctx.shader_int8(),
+                ctx.matrix_units(),
+            )
         }
     } else {
         None
@@ -1031,6 +1070,7 @@ fn gemv_sets_inner(
                                 other_rows,
                                 other_w_aligned4,
                                 ctx.shader_int8(),
+                                ctx.matrix_units(),
                             )
                             .is_some()
                     });
@@ -1115,7 +1155,15 @@ fn gemv_sets_inner(
         } else if mixed_q8_f32 {
             g16_gemv_mixed_q8_f32_name(k, m, ctx.shader_int8())
         } else {
-            g16_gemv_name(sel_ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+            g16_gemv_name(
+                sel_ty,
+                k,
+                m,
+                total_rows,
+                w_aligned4,
+                ctx.shader_int8(),
+                ctx.matrix_units(),
+            )
         }
     } else {
         None

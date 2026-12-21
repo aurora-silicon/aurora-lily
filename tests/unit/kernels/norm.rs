@@ -85,7 +85,10 @@ fn add_rmsnorm_bf16_any_h_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(19);
     let eps = 1e-6;
-    for h in [128, 256, 300, 2048, 2560, 4096] {
+    // Cover add_rmsnorm_bf16 (2048), add_rmsnorm_bf16_h2560 (2560),
+    // add_rmsnorm_bf16_vec2 (other even h <= 4096), and add_rmsnorm_bf16_any
+    // (odd h and h > 4096).
+    for h in [128, 256, 300, 301, 2048, 2560, 3072, 4096, 5120] {
         for m in [1, 5] {
             for w_bias in [0.0f32, 1.0] {
                 let x: Vec<f32> =
