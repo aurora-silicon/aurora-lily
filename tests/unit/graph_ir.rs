@@ -2515,6 +2515,10 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
             logit_softcap: None,
             gate: Some("q_gate".into()),
             kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -2569,6 +2573,7 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
         schema_version: SCHEMA_VERSION,
         name: "synthetic_gated_attn".into(),
         arch_family: "synthetic_gated_attn".into(),
+        stream_topology: crate::graph_ir::StreamTopology::SingleStream,
         dims: ModelDims {
             vocab_size: vocab,
             hidden_size: h,
@@ -3862,6 +3867,7 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
             eps,
             ssm_a_is_neg_exp: true,
             tiled_key_heads: true,
+            gate_sigmoid: false,
         },
         GraphOp::Add { a: "x".into(), b: "gdn_out".into(), output: "x".into() },
         GraphOp::RmsNorm {
@@ -3904,6 +3910,7 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
         schema_version: SCHEMA_VERSION,
         name: "synthetic_tiled_gdn".into(),
         arch_family: "synthetic_tiled_gdn".into(),
+        stream_topology: crate::graph_ir::StreamTopology::SingleStream,
         dims: ModelDims {
             vocab_size: vocab,
             hidden_size: h,

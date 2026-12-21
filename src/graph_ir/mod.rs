@@ -27,6 +27,8 @@ mod inkling2_exec;
 mod mistral5_exec;
 mod qwen4exp_exec;
 pub mod runner;
+pub(crate) mod state;
+pub(crate) mod vision;
 
 pub use inspect::{
     CheckpointSummary, QuantEntrySummary, TensorPatternSummary, summarize_checkpoint,
@@ -42,8 +44,8 @@ pub use presets::{
     qwen36_mlx_spec_from_dir, qwen36_spec_from_config, qwen36_spec_from_gguf,
 };
 pub use spec::{
-    EmbeddingsSpec, GraphOp, ModelDims, ModelGraphSpec, RopeSpec, SCHEMA_VERSION,
-    example_llama_spec, example_qwen_moe_spec,
+    EmbeddingsSpec, GraphOp, HcOpKind, ModelDims, ModelGraphSpec, RopeSpec,
+    SCHEMA_VERSION, StreamTopology, example_llama_spec, example_qwen_moe_spec,
 };
 pub use validate::{
     ValidatedGraph, ValidationError, ValidationReport, WeightStorage, validate_spec,

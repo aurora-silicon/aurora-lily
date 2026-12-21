@@ -1616,6 +1616,30 @@ impl LoadedGraph {
                          specialized GraphIR executor and is not supported by the \
                          generic runner"
                     ),
+                    GraphOp::HyperConnect { .. }
+                    | GraphOp::MlaAttention { .. }
+                    | GraphOp::KdaBlock { .. }
+                    | GraphOp::QsaAttention { .. }
+                    | GraphOp::GdpBlock { .. }
+                    | GraphOp::DsaAttention { .. }
+                    | GraphOp::ShortConv { .. }
+                    | GraphOp::AttnResMix { .. }
+                    | GraphOp::PerLayerEmbedding { .. } => bail!(
+                        "template {tpl_name:?}: op requires a specialized GraphIR \
+                         executor and is not yet supported by the generic runner"
+                    ),
+                    GraphOp::GdnBlock { gate_sigmoid: true, .. }
+                    | GraphOp::GqaAttention { rel_pos: true, .. }
+                    | GraphOp::GqaAttention { zero_sink: true, .. }
+                    | GraphOp::GqaAttention { l2_clip: Some(_), .. }
+                    | GraphOp::GqaAttention { log_tau: true, .. }
+                    | GraphOp::MoeBlock { situ: true, .. }
+                    | GraphOp::MoeBlock { concurrent_shortcut: true, .. }
+                    | GraphOp::MoeBlock { routed_scaling_factor: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: specialized op flag requires a \
+                         specialized GraphIR executor and is not yet supported by the \
+                         generic runner"
+                    ),
                     _ => {}
                 }
             }
@@ -1916,6 +1940,7 @@ impl LoadedGraph {
                         logit_softcap,
                         gate,
                         kv_source_layer,
+                        ..
                     } => {
                         let (kv_index, shared_kv) = if let Some(src) = kv_source_layer {
                             let idx = *layer_to_kv.get(src).with_context(|| {
@@ -2000,6 +2025,7 @@ impl LoadedGraph {
                         eps,
                         ssm_a_is_neg_exp,
                         tiled_key_heads,
+                        ..
                     } => {
                         let qkv_dim = (2 * k_heads + v_heads) * head_dim;
                         let v_dim = v_heads * head_dim;
@@ -2360,6 +2386,21 @@ impl LoadedGraph {
                             moe: Box::new(loaded_moe),
                         }
                     }
+                    GraphOp::HyperConnect { .. }
+                    | GraphOp::MlaAttention { .. }
+                    | GraphOp::KdaBlock { .. }
+                    | GraphOp::QsaAttention { .. }
+                    | GraphOp::GdpBlock { .. }
+                    | GraphOp::DsaAttention { .. }
+                    | GraphOp::ShortConv { .. }
+                    | GraphOp::AttnResMix { .. }
+                    | GraphOp::PerLayerEmbedding { .. } => {
+                        bail!(
+                            "layer {layer_idx} ({tpl_name}): op requires a specialized \
+                             GraphIR executor and is not supported by the generic \
+                             safetensors loader"
+                        );
+                    }
                 };
                 ops.push(loaded);
             }
@@ -2709,6 +2750,7 @@ impl LoadedGraph {
                         logit_softcap,
                         gate,
                         kv_source_layer,
+                        ..
                     } => {
                         let (kv_index, shared_kv) = if let Some(src) = kv_source_layer {
                             let idx = *layer_to_kv.get(src).with_context(|| {
@@ -2803,6 +2845,7 @@ impl LoadedGraph {
                         eps,
                         ssm_a_is_neg_exp,
                         tiled_key_heads,
+                        ..
                     } => {
                         let qkv_dim = (2 * k_heads + v_heads) * head_dim;
                         let v_dim = v_heads * head_dim;
@@ -3059,6 +3102,21 @@ impl LoadedGraph {
                             output: output.clone(),
                             moe: Box::new(loaded_moe),
                         }
+                    }
+                    GraphOp::HyperConnect { .. }
+                    | GraphOp::MlaAttention { .. }
+                    | GraphOp::KdaBlock { .. }
+                    | GraphOp::QsaAttention { .. }
+                    | GraphOp::GdpBlock { .. }
+                    | GraphOp::DsaAttention { .. }
+                    | GraphOp::ShortConv { .. }
+                    | GraphOp::AttnResMix { .. }
+                    | GraphOp::PerLayerEmbedding { .. } => {
+                        bail!(
+                            "layer {layer_idx} ({tpl_name}): op requires a specialized \
+                             GraphIR executor and is not supported by the generic GGUF \
+                             loader"
+                        );
                     }
                 };
                 ops.push(loaded);
