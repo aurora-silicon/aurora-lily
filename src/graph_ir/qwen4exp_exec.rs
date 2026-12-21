@@ -9,11 +9,14 @@
 //! All trunk fast paths from the dedicated Qwen4 backend are preserved:
 //! - Both `qwen4_exp` (Qwen3.8-Flash-Next) and `qwen4_moe` (Qwen4-35B-A3B),
 //!   honoring `cfg.gdn_gate` (`GdnGate::Silu` or `GdnGate::Sigmoid`).
-//! - Zero-copy [`Mapped::map_only`] GGUF loading (skipping the paged n-gram
-//!   table, unused MTP blocks, and rearranged tensors), with exact reversal of
-//!   llama.cpp's tiled GDN value-head layout, folded `1 + w` norms, `ssm_a` →
-//!   `A_log`, channel-major → tap-major conv weights, and parallel K-quant
-//!   `ssm_out` → `Q8_0` repacking.
+//! - Both GGUF (`load_gguf_for_options`, zero-copy [`Mapped::map_only`],
+//!   reversing llama.cpp's tiled GDN value-head layout, folded `1 + w` norms,
+//!   `ssm_a` → `A_log`, channel-major → tap-major conv weights, and parallel
+//!   K-quant `ssm_out` → `Q8_0` repacking) and safetensors directory checkpoints
+//!   (`load_dir_for_options`, both Lily `qwen4_exp-affine-v1` and oMLX
+//!   `qwen4_exp`/`qwen4_moe` affine `2/3/4/5/6/8`-bit with lossless Q6→Q8
+//!   unless `LILY_NATIVE_Q6=1`, optional BF16 router, `switch_mlp` stacked
+//!   experts, paged or resident n-gram table, MTP head, and DFlash2).
 //! - M5 Max and M4 fast paths: 4-stream hyper-connections with fused
 //!   `hc_read_fast_q8_0` / `hc_read_gguf` / affine `hc_read_*_q8`, prefill
 //!   `hc_inject_rmsnorm_inj_q8_0` + `hc_down_silu_prefill_m8` /
@@ -51,7 +54,9 @@ use crate::engine::draft_vocab::{
 use crate::engine::memory::{
     auto_gguf_memory_limit, available_memory, cap_limit_to_working_set, physical_memory,
 };
-use crate::engine::ngram::{self, NgramHasher, NgramTable, PagedTable, StagedRows};
+use crate::engine::ngram::{
+    self, NgramHasher, NgramStorage, NgramTable, PagedTable, StagedRows,
+};
 use crate::engine::proposals::queue_draft;
 use crate::engine::{
     BatchRow, CountsSlot, LoadOptions, PrefixVisitor, Segment, checkpoint,
@@ -123,7 +128,10 @@ use crate::qwen4exp::ane_prefill::{
     AneProjState, PrefillStepPlan, Qwen4AnePrefill, pipeline_may_activate,
     plan_ane_pipeline_step,
 };
-use crate::qwen4exp::config::{GateAct, LayerType, PleConfig, Qwen4ExpConfig};
+use crate::qwen4exp::config::{
+    CheckpointLayout, GateAct, LayerType, OMLX_VISION_PREFIX, PleConfig, Q8Group,
+    Qwen4ExpConfig, StoragePolicy, VISION_PREFIX, checkpoint_identity,
+};
 use crate::qwen4exp::gguf::{
     ARCH as QWEN4EXP_GGUF_ARCH, config_from_gguf, gguf_identity, resolve_ngram_source,
     validate_schema,
@@ -134,7 +142,10 @@ use crate::spec::control::{
     NARROW_COPY, adaptive_depth_env, dflash2_hybrid_env, gate_mtp_proposals,
 };
 use crate::tensor::{DType, Tensor};
-use crate::weights::{GgufLinear, LinearWeights, MlpWeights, MoeWeights, QuantWeights};
+use crate::weights::{
+    GgufLinear, LinearWeights, Loader, MlpWeights, MoeWeights, QuantMode, QuantWeights,
+    expect_shape, infer_affine_bits,
+};
 
 /// Every RMSNorm in Qwen4 is zero-centered: gain = 1 + weight. (The GDN
 /// GatedNorm is the exception and uses a plain gain.)
@@ -325,10 +336,6 @@ fn head_rows(w: &LinearWeights, start: usize, rows: usize) -> Result<LinearWeigh
             LinearWeights::Gguf(GgufLinear { parts: vec![v] })
         }
     })
-}
-
-fn spec_profiling() -> bool {
-    std::env::var_os("LILY_PROFILE").is_some()
 }
 
 /// GPU end time of the last speculative draft pass (`LILY_PROFILE` only).
@@ -1461,6 +1468,492 @@ impl GgufLoader<'_> {
             lm_head: None,
         })
     }
+}
+
+// --- safetensors directory loading (Lily affine-v1 & oMLX affine) ----------
+
+const DIR_PREFIX: &str = "model.language_model.";
+const DIR_OMLX_PREFIX: &str = "language_model.model.";
+const DIR_OMLX_LM_HEAD: &str = "language_model.lm_head";
+const DIR_MTP_PREFIX: &str = "mtp.";
+const DIR_MTP_LM_HEAD: &str = "mtp.lm_head";
+const DIR_SKIP_PREFIXES_LILY: &[&str] = &[VISION_PREFIX, DIR_MTP_PREFIX];
+const DIR_SKIP_PREFIXES_OMLX: &[&str] = &[OMLX_VISION_PREFIX, DIR_MTP_PREFIX];
+
+/// Expected affine bit width for Lily `qwen4_exp-affine-v1` projections
+/// (mirrors `src/qwen4exp/weights.rs` with zero dependency on that module).
+fn dir_expected_bits(storage: StoragePolicy, bases: &[&str]) -> usize {
+    let fixed_q8 = bases.len() == 1 && {
+        let b = bases[0];
+        b.ends_with(".mlp.gate")
+            || b.ends_with(".mlp.shared_expert_gate")
+            || b.ends_with(".input_mix_weight_down")
+            || b.ends_with(".input_mix_weight_up")
+            || b.ends_with(".block_inject_weight")
+            || b.ends_with(".ple.key_proj")
+            || b.ends_with(".ple.value_proj")
+            || b.ends_with(".indexer.index_qk_proj")
+            || b == "mtp.fc_embedding"
+            || b == "mtp.fc_hidden"
+    };
+    if fixed_q8 {
+        return 8;
+    }
+    let first = bases.first().and_then(|b| dir_q8_group(b));
+    match first {
+        Some(g) if bases.iter().all(|b| dir_q8_group(b) == Some(g)) => {
+            if bases.iter().all(|b| b.starts_with(DIR_MTP_PREFIX)) {
+                storage.draft_bits(g)
+            } else {
+                storage.bits(g)
+            }
+        }
+        _ => 4,
+    }
+}
+
+fn dir_q8_group(base: &str) -> Option<Q8Group> {
+    const SUFFIXES: &[(&str, Q8Group)] = &[
+        (".self_attn.q_proj", Q8Group::Attn),
+        (".self_attn.k_proj", Q8Group::Attn),
+        (".self_attn.v_proj", Q8Group::Attn),
+        (".self_attn.o_proj", Q8Group::Attn),
+        (".linear_attn.in_proj_qkv", Q8Group::Gdn),
+        (".linear_attn.in_proj_z", Q8Group::Gdn),
+        (".linear_attn.in_proj_a", Q8Group::Gdn),
+        (".linear_attn.in_proj_b", Q8Group::Gdn),
+        (".linear_attn.out_proj", Q8Group::Gdn),
+        (".mlp.shared_expert.gate_proj", Q8Group::Shared),
+        (".mlp.shared_expert.up_proj", Q8Group::Shared),
+        (".mlp.shared_expert.down_proj", Q8Group::Shared),
+    ];
+    if base == "lm_head" || base == DIR_MTP_LM_HEAD {
+        return Some(Q8Group::Head);
+    }
+    if base.strip_prefix(DIR_PREFIX) == Some("embed_tokens") {
+        return Some(Q8Group::Embed);
+    }
+    SUFFIXES.iter().find(|(s, _)| base.ends_with(s)).map(|&(_, g)| g)
+}
+
+fn dir_load_hc(
+    loader: &Loader<'_>,
+    p: &str,
+    config: &Qwen4ExpConfig,
+    with_inject: bool,
+) -> Result<HcW> {
+    let wide = config.hc_width();
+    let norm = loader.tensor(&format!("{p}hc_norm.weight"))?;
+    expect_shape(&norm, &[wide], "hc_norm")?;
+    let down = loader.linear(&[&format!("{p}input_mix_weight_down")], wide)?;
+    down.expect_features(config.hc_lowrank, wide, "input_mix_weight_down")?;
+    let up = loader.linear(&[&format!("{p}input_mix_weight_up")], config.hc_lowrank)?;
+    up.expect_features(wide, config.hc_lowrank, "input_mix_weight_up")?;
+    let inject = if with_inject {
+        let w = loader.linear(&[&format!("{p}block_inject_weight")], wide)?;
+        w.expect_features(config.hc_count, wide, "block_inject_weight")?;
+        Some(w)
+    } else {
+        None
+    };
+    for (label, w) in [
+        ("input_mix_weight_down", Some(&down)),
+        ("input_mix_weight_up", Some(&up)),
+        ("block_inject_weight", inject.as_ref()),
+    ] {
+        if let Some(Ok(a)) = w.map(LinearWeights::affine) {
+            ensure!(
+                a.mode() == QuantMode::Affine,
+                "{label}: hyper-connection weights require affine quantization, got {:?}",
+                a.mode()
+            );
+        }
+    }
+    Ok(HcW { norm, down, up, inject })
+}
+
+fn dir_load_mlp(
+    loader: &Loader<'_>,
+    prefix: &str,
+    h: usize,
+    i: usize,
+) -> Result<MlpWeights> {
+    let gate_up_proj = loader
+        .linear(&[&format!("{prefix}gate_proj"), &format!("{prefix}up_proj")], h)?;
+    gate_up_proj.expect_features(2 * i, h, "shared gate_up_proj")?;
+    let gate_proj = gate_up_proj.view_rows(0, i)?;
+    let up_proj = gate_up_proj.view_rows(i, i)?;
+    let down_proj = loader.linear(&[&format!("{prefix}down_proj")], i)?;
+    down_proj.expect_features(h, i, "shared down_proj")?;
+    Ok(MlpWeights { gate_up_proj, gate_proj, up_proj, down_proj })
+}
+
+fn dir_load_ffn(
+    loader: &Loader<'_>,
+    p: &str,
+    config: &Qwen4ExpConfig,
+) -> Result<Box<MoeWeights>> {
+    let h = config.hidden_size;
+    let (e, i) = (config.num_experts, config.moe_intermediate_size);
+    let gate_base = format!("{p}mlp.gate");
+    let gate = if config.checkpoint_layout == CheckpointLayout::Omlx
+        && loader.checkpoint().meta(&format!("{gate_base}.scales")).is_none()
+    {
+        loader.linear_bf16(&gate_base, e, h)?
+    } else {
+        let gate = loader.linear(&[&gate_base], h)?;
+        gate.expect_features(e, h, "router gate")?;
+        gate
+    };
+    let experts_dir = if config.checkpoint_layout == CheckpointLayout::Omlx {
+        "switch_mlp"
+    } else {
+        "experts"
+    };
+    let expert_gate =
+        loader.linear(&[&format!("{p}mlp.{experts_dir}.gate_proj")], h)?;
+    expert_gate.expect_features(e * i, h, "expert gate_proj")?;
+    let expert_up = loader.linear(&[&format!("{p}mlp.{experts_dir}.up_proj")], h)?;
+    expert_up.expect_features(e * i, h, "expert up_proj")?;
+    let expert_down =
+        loader.linear(&[&format!("{p}mlp.{experts_dir}.down_proj")], i)?;
+    expert_down.expect_features(e * h, i, "expert down_proj")?;
+    for (label, w) in [
+        ("expert gate_proj", &expert_gate),
+        ("expert up_proj", &expert_up),
+        ("expert down_proj", &expert_down),
+    ] {
+        if let Ok(a) = w.affine() {
+            ensure!(
+                a.mode() == QuantMode::Affine,
+                "{label}: MoE experts require affine quantization, got {:?}",
+                a.mode()
+            );
+            #[cfg(not(target_os = "linux"))]
+            ensure!(
+                a.bits == 4,
+                "{label}: {}-bit affine experts are supported on Linux Vulkan only",
+                a.bits
+            );
+        }
+    }
+    let shared = dir_load_mlp(
+        loader,
+        &format!("{p}mlp.shared_expert."),
+        h,
+        config.shared_expert_intermediate_size,
+    )?;
+    let shared_gate = loader.linear(&[&format!("{p}mlp.shared_expert_gate")], h)?;
+    shared_gate.expect_features(1, h, "shared_expert_gate")?;
+    Ok(Box::new(MoeWeights {
+        gate,
+        expert_gate,
+        expert_up,
+        expert_down,
+        slot_of: None,
+        cache: None,
+        shared,
+        shared_gate,
+    }))
+}
+
+fn dir_load_gdn(loader: &Loader<'_>, p: &str, config: &Qwen4ExpConfig) -> Result<GdnW> {
+    let h = config.hidden_size;
+    let la = format!("{p}linear_attn.");
+    let heads = config.linear_num_value_heads;
+    let dim_v = heads * config.linear_value_head_dim;
+    let conv_c = config.gdn_conv_channels();
+    let in_proj = loader.linear(
+        &[
+            &format!("{la}in_proj_qkv"),
+            &format!("{la}in_proj_z"),
+            &format!("{la}in_proj_a"),
+            &format!("{la}in_proj_b"),
+        ],
+        h,
+    )?;
+    in_proj.expect_features(conv_c + dim_v + 2 * heads, h, "in_proj")?;
+    let in_proj_qkv = in_proj.view_rows(0, conv_c)?;
+    let in_proj_z = in_proj.view_rows(conv_c, dim_v)?;
+    let in_proj_a = in_proj.view_rows(conv_c + dim_v, heads)?;
+    let in_proj_b = in_proj.view_rows(conv_c + dim_v + heads, heads)?;
+    let conv_w = loader.conv_weight(&format!("{la}conv1d.weight"))?;
+    let a_log = loader.tensor_f32(&format!("{la}A_log"))?;
+    let dt_bias = loader.tensor(&format!("{la}dt_bias"))?;
+    let norm_w = loader.tensor_f32(&format!("{la}norm.weight"))?;
+    let out_proj = loader.linear(&[&format!("{la}out_proj")], dim_v)?;
+    expect_shape(&conv_w, &[config.linear_conv_kernel_dim, conv_c], "conv_w")?;
+    expect_shape(&a_log, &[heads], "A_log")?;
+    expect_shape(&dt_bias, &[heads], "dt_bias")?;
+    expect_shape(&norm_w, &[config.linear_value_head_dim], "gdn norm")?;
+    out_proj.expect_features(h, dim_v, "out_proj")?;
+    Ok(GdnW {
+        in_proj,
+        in_proj_qkv,
+        in_proj_z,
+        in_proj_a,
+        in_proj_b,
+        conv_w,
+        a_log,
+        dt_bias,
+        norm_w,
+        out_proj,
+    })
+}
+
+fn dir_load_attn(
+    loader: &Loader<'_>,
+    p: &str,
+    config: &Qwen4ExpConfig,
+) -> Result<AttnW> {
+    let h = config.hidden_size;
+    let sa = format!("{p}self_attn.");
+    let (hd, nq, nkv) =
+        (config.head_dim, config.num_attention_heads, config.num_key_value_heads);
+    let q_rows = 2 * nq * hd;
+    let qkv_proj = loader.linear(
+        &[&format!("{sa}q_proj"), &format!("{sa}k_proj"), &format!("{sa}v_proj")],
+        h,
+    )?;
+    qkv_proj.expect_features(q_rows + 2 * nkv * hd, h, "qkv_proj")?;
+    let q_proj = qkv_proj.view_rows(0, q_rows)?;
+    let k_proj = qkv_proj.view_rows(q_rows, nkv * hd)?;
+    let v_proj = qkv_proj.view_rows(q_rows + nkv * hd, nkv * hd)?;
+    let q_norm = loader.tensor(&format!("{sa}q_norm.weight"))?;
+    let k_norm = loader.tensor(&format!("{sa}k_norm.weight"))?;
+    let o_proj = loader.linear(&[&format!("{sa}o_proj")], nq * hd)?;
+    expect_shape(&q_norm, &[hd], "q_norm")?;
+    expect_shape(&k_norm, &[hd], "k_norm")?;
+    o_proj.expect_features(h, nq * hd, "o_proj")?;
+
+    let ix = format!("{sa}indexer.");
+    let idx = &config.indexer;
+    let qk_proj = loader.linear(&[&format!("{ix}index_qk_proj")], h)?;
+    qk_proj.expect_features((idx.n_heads + 1) * idx.head_dim, h, "index_qk_proj")?;
+    let iq_norm = loader.tensor(&format!("{ix}q_layernorm.weight"))?;
+    let ik_norm = loader.tensor(&format!("{ix}k_layernorm.weight"))?;
+    expect_shape(&iq_norm, &[idx.head_dim], "indexer q_layernorm")?;
+    expect_shape(&ik_norm, &[idx.head_dim], "indexer k_layernorm")?;
+    Ok(AttnW {
+        qkv_proj,
+        q_proj,
+        k_proj,
+        v_proj,
+        q_norm,
+        k_norm,
+        o_proj,
+        indexer: IndexerW { qk_proj, q_norm: iq_norm, k_norm: ik_norm },
+    })
+}
+
+fn dir_load_ple(
+    loader: &Loader<'_>,
+    p: &str,
+    layout: CheckpointLayout,
+    h: usize,
+    wide: usize,
+    ple: &mut PleConfig,
+    storage: NgramStorage,
+) -> Result<PleW> {
+    let pp = format!("{p}ple.");
+    let shard_names =
+        ngram::detect_shard_bases(loader.checkpoint(), &pp, ple.table_shards);
+    if layout == CheckpointLayout::Omlx {
+        let multipliers = loader.read_i64_as_u64(
+            &format!("{pp}ple_embedding.layer_multipliers"),
+            ple.ngram_size,
+        )?;
+        let offsets = loader.read_i64_as_u64(
+            &format!("{pp}ple_embedding.ngram_heads_offsets"),
+            ple.ngram_heads(),
+        )?;
+        let vocab_sizes = loader.read_i64_as_u64(
+            &format!("{pp}ple_embedding.ngram_heads_vocab_sizes"),
+            ple.ngram_heads(),
+        )?;
+        loader.check_weight_scale_one(&format!(
+            "{pp}ple_embedding.ngram_embedding.weight_scale"
+        ))?;
+        let head_dim = ple.head_dim();
+        let mut total_rows = 0usize;
+        let mut table_bits = None;
+        let mut table_gs = None;
+        for base in &shard_names {
+            let wm = loader
+                .checkpoint()
+                .meta(&format!("{base}.weight"))
+                .with_context(|| format!("{base}.weight missing"))?;
+            let sm = loader
+                .checkpoint()
+                .meta(&format!("{base}.scales"))
+                .with_context(|| format!("{base}.scales missing"))?;
+            ensure!(
+                wm.shape.len() == 2
+                    && sm.shape.len() == 2
+                    && wm.shape[0] == sm.shape[0],
+                "{base}: unexpected n-gram shard shapes {:?} / {:?}",
+                wm.shape,
+                sm.shape
+            );
+            total_rows += wm.shape[0];
+            let cols = wm.shape[1];
+            let scols = sm.shape[1];
+            let b = infer_affine_bits(cols, head_dim).with_context(|| {
+                format!(
+                    "{base}: cannot infer n-gram bit width from cols={cols}, head_dim={head_dim}"
+                )
+            })?;
+            ensure!(
+                scols > 0 && head_dim.is_multiple_of(scols),
+                "{base}: cannot infer n-gram group size from scales cols={scols}, head_dim={head_dim}"
+            );
+            let gs = head_dim / scols;
+            ensure!(
+                gs.is_power_of_two() && gs >= 8,
+                "{base}: n-gram group size {gs} must be a power of 2 >= 8"
+            );
+            ensure!(
+                table_bits.is_none_or(|x| x == b) && table_gs.is_none_or(|x| x == gs),
+                "{base}: n-gram shard quant ({b}b, gs={gs}) differs from earlier shard"
+            );
+            table_bits = Some(b);
+            table_gs = Some(gs);
+        }
+        for (head_idx, (&off, &sz)) in
+            offsets.iter().zip(vocab_sizes.iter()).enumerate()
+        {
+            ensure!(
+                off.checked_add(sz).is_some_and(|end| end <= total_rows as u64),
+                "PLE head {head_idx} range [{off}..+{sz}] exceeds n-gram table rows {total_rows}"
+            );
+        }
+        ple.layer_multipliers = multipliers;
+        ple.head_offsets = offsets;
+        ple.head_vocab_sizes = vocab_sizes;
+        ple.padded_vocab_size = total_rows;
+        ple.quantization = crate::config::QuantizationConfig {
+            group_size: table_gs.context("n-gram table has no shards")?,
+            bits: table_bits.context("n-gram table has no shards")?,
+        };
+    }
+    let table = match storage {
+        NgramStorage::Resident => {
+            let shard_refs: Vec<&str> =
+                shard_names.iter().map(String::as_str).collect();
+            let table = loader.linear_grouped_native(
+                &shard_refs,
+                ple.head_dim(),
+                ple.quantization.group_size,
+            )?;
+            table.expect_features(
+                ple.padded_vocab_size,
+                ple.head_dim(),
+                "ngram table",
+            )?;
+            let LinearWeights::Affine(table) = table else {
+                bail!("the resident n-gram table is affine");
+            };
+            ensure!(
+                table.bits == ple.quantization.bits,
+                "ngram table bit width mismatch"
+            );
+            NgramTable::Resident(Box::new(table))
+        }
+        NgramStorage::Paged => {
+            ensure!(
+                matches!(ple.quantization.bits, 2 | 3 | 4 | 5 | 6 | 8),
+                "paged n-gram table supports 2/3/4/5/6/8-bit tables only, got {}",
+                ple.quantization.bits
+            );
+            for base in &shard_names {
+                loader.mark_consumed(&format!("{base}.weight"));
+                loader.mark_consumed(&format!("{base}.scales"));
+                loader.mark_consumed(&format!("{base}.biases"));
+            }
+            let table = PagedTable::open(
+                loader.checkpoint(),
+                &shard_names,
+                ple.quantization.group_size,
+            )?;
+            ensure!(
+                table.affine_bits() == Some(ple.quantization.bits),
+                "paged n-gram table bit width {:?} != expected {}",
+                table.affine_bits(),
+                ple.quantization.bits
+            );
+            ensure!(
+                table.rows() == ple.padded_vocab_size
+                    && table.width() == ple.head_dim(),
+                "ngram table is [{}, {}], expected [{}, {}]",
+                table.rows(),
+                table.width(),
+                ple.padded_vocab_size,
+                ple.head_dim()
+            );
+            NgramTable::Paged(Arc::new(table))
+        }
+    };
+    let key_proj = loader.linear(&[&format!("{pp}key_proj")], ple.embed_dim)?;
+    key_proj.expect_features(wide, ple.embed_dim, "ple key_proj")?;
+    let value_proj = loader.linear(&[&format!("{pp}value_proj")], ple.embed_dim)?;
+    value_proj.expect_features(h, ple.embed_dim, "ple value_proj")?;
+    let norm_key = loader.tensor(&format!("{pp}norm_key.weight"))?;
+    let norm_query = loader.tensor(&format!("{pp}norm_query.weight"))?;
+    let norm_conv = loader.tensor(&format!("{pp}norm_conv.weight"))?;
+    for (name, t) in [
+        ("norm_key", &norm_key),
+        ("norm_query", &norm_query),
+        ("norm_conv", &norm_conv),
+    ] {
+        expect_shape(t, &[wide], name)?;
+    }
+    let conv_w = loader.conv_weight(&format!("{pp}conv1d.weight"))?;
+    expect_shape(&conv_w, &[ple.conv_kernel_size, wide], "ple conv_w")?;
+    Ok(PleW { table, key_proj, value_proj, norm_key, norm_query, norm_conv, conv_w })
+}
+
+fn dir_load_mtp(loader: &Loader<'_>, config: &Qwen4ExpConfig) -> Result<MtpW> {
+    let h = config.hidden_size;
+    let wide = config.hc_width();
+    let norm_embedding =
+        loader.tensor(&format!("{DIR_MTP_PREFIX}pre_fc_norm_embedding.weight"))?;
+    expect_shape(&norm_embedding, &[h], "mtp pre_fc_norm_embedding")?;
+    let norm_hidden =
+        loader.tensor(&format!("{DIR_MTP_PREFIX}pre_fc_norm_hidden.weight"))?;
+    expect_shape(&norm_hidden, &[wide], "mtp pre_fc_norm_hidden")?;
+    let fc_embedding = loader.linear(&[&format!("{DIR_MTP_PREFIX}fc_embedding")], h)?;
+    fc_embedding.expect_features(h, h, "mtp fc_embedding")?;
+    let fc_hidden = loader.linear(&[&format!("{DIR_MTP_PREFIX}fc_hidden")], h)?;
+    fc_hidden.expect_features(h, h, "mtp fc_hidden")?;
+    let p = format!("{DIR_MTP_PREFIX}layers.0.");
+    let attn_hc =
+        dir_load_hc(loader, &format!("{p}attn_hyper_connection."), config, true)?;
+    let mixer_w = MixerW::Attn(Box::new(dir_load_attn(loader, &p, config)?));
+    let mlp_hc =
+        dir_load_hc(loader, &format!("{p}mlp_hyper_connection."), config, true)?;
+    let ffn = dir_load_ffn(loader, &p, config)?;
+    let mixer = dir_load_hc(
+        loader,
+        &format!("{DIR_MTP_PREFIX}hyper_connection_mixer."),
+        config,
+        false,
+    )?;
+    let lm_head = if config.storage.draft_head_copy() {
+        let w = loader.linear(&[DIR_MTP_LM_HEAD], h)?;
+        w.expect_features(config.vocab_size, h, "mtp lm_head")?;
+        Some(w)
+    } else {
+        None
+    };
+    Ok(MtpW {
+        norm_embedding,
+        norm_hidden,
+        fc_embedding,
+        fc_hidden,
+        layer: LayerW { ple: None, attn_hc, mixer: mixer_w, mlp_hc, ffn },
+        mixer,
+        lm_head,
+    })
 }
 
 // --- session state & snapshots ---------------------------------------------
@@ -3234,7 +3727,7 @@ pub(crate) struct Qwen4ExpGraphExec {
     cfg: Qwen4ExpConfig,
     checkpoint_id: String,
     #[allow(dead_code)]
-    mapped: Mapped,
+    mapped: Option<Mapped>,
     weight_buffers: Vec<Buffer>,
     embed_tokens: LinearWeights,
     lm_head: LinearWeights,
@@ -3266,6 +3759,13 @@ pub(crate) struct Qwen4ExpGraphExec {
     g16_row_invariant: bool,
     mtp_wide_row_invariant: bool,
     wide_row_invariant: bool,
+    hc_unfused: bool,
+    hc_prefill_unfused: bool,
+    hc_fuse_inj: bool,
+    fused_qk_rows: bool,
+    qsa_stage_bf16: bool,
+    draft_gate_force: bool,
+    profile: bool,
 }
 
 impl Qwen4ExpGraphExec {
@@ -3664,7 +4164,7 @@ impl Qwen4ExpGraphExec {
         let mut exec = Self {
             cfg,
             checkpoint_id,
-            mapped,
+            mapped: Some(mapped),
             weight_buffers,
             embed_tokens,
             lm_head,
@@ -3696,6 +4196,17 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
+            hc_unfused: std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some(),
+            hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
+                .is_some(),
+            hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
+            fused_qk_rows: std::env::var_os("LILY_FUSED_QK_ROWS")
+                .is_none_or(|v| v != "0"),
+            qsa_stage_bf16: std::env::var_os("LILY_QSA_STAGE_BF16")
+                .is_none_or(|v| v != "0"),
+            draft_gate_force: std::env::var("LILY_DRAFT_GATE")
+                .is_ok_and(|v| v == "force"),
+            profile: std::env::var_os("LILY_PROFILE").is_some(),
         };
         #[cfg(target_os = "linux")]
         exec.configure_draft_depth(ctx);
@@ -3717,6 +4228,358 @@ impl Qwen4ExpGraphExec {
         Ok(exec)
     }
 
+    /// Loads a Lily `qwen4_exp-affine-v1` or oMLX `qwen4_exp`/`qwen4_moe`
+    /// affine safetensors checkpoint directory honoring [`LoadOptions`]
+    /// (`kv_format`, `ngram_storage`, `mtp_drafts`, `dflash2`, `memory_limit`,
+    /// `session_checkpoints`), reusing [`Qwen4ExpConfig::from_model_dir`] and
+    /// [`Loader`] with zero dependency on `Qwen4ExpModel` or
+    /// `crate::qwen4exp::weights`.
+    ///
+    /// Note: Linux ANE prefill (`Qwen4AnePrefill::maybe_load`) currently
+    /// accepts `&Gguf` only, so directory checkpoints keep `ane_prefill: None`
+    /// until a safetensors ANE loader is added.
+    pub(crate) fn load_dir_for_options(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(
+                spec.arch_family.as_str(),
+                QWEN4EXP_GGUF_ARCH | "qwen4_exp" | "qwen4_moe"
+            ),
+            "Qwen4ExpGraphExec expected arch_family qwen4exp/qwen4_exp/qwen4_moe, got {:?}",
+            spec.arch_family
+        );
+        ensure!(
+            options.expert_slots.is_none(),
+            "expert cache is not yet supported in Qwen4ExpGraphExec::load_dir_for_options"
+        );
+        let mut cfg = Qwen4ExpConfig::from_model_dir(dir)?;
+        ensure!(
+            spec.dims.num_layers == cfg.num_hidden_layers
+                && spec.layer_schedule.len() == cfg.num_hidden_layers,
+            "spec layer count ({} / schedule {}) does not match checkpoint num_hidden_layers {}",
+            spec.dims.num_layers,
+            spec.layer_schedule.len(),
+            cfg.num_hidden_layers
+        );
+        ensure!(
+            spec.dims.hidden_size == cfg.hidden_size
+                && spec.dims.vocab_size == cfg.vocab_size,
+            "spec dims (hidden={}, vocab={}) do not match checkpoint (hidden={}, vocab={})",
+            spec.dims.hidden_size,
+            spec.dims.vocab_size,
+            cfg.hidden_size,
+            cfg.vocab_size
+        );
+        ensure!(
+            spec.dims.num_attention_heads == cfg.num_attention_heads,
+            "spec num_attention_heads {} does not match checkpoint {}",
+            spec.dims.num_attention_heads,
+            cfg.num_attention_heads
+        );
+        ensure!(
+            cfg.linear_key_head_dim == GDN_HEAD_DIM
+                && cfg.linear_value_head_dim == GDN_HEAD_DIM,
+            "GDN head dim {} unsupported (kernel expects {GDN_HEAD_DIM})",
+            cfg.linear_key_head_dim
+        );
+        ensure!(
+            cfg.indexer.head_dim == INDEXER_D,
+            "indexer head dim {} unsupported (kernel expects {INDEXER_D})",
+            cfg.indexer.head_dim
+        );
+
+        let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let with_mtp = options.mtp_drafts > 0;
+        let dflash2_dir = if with_mtp {
+            options.dflash2.clone().or_else(dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+
+        let working_set = ctx.recommended_working_set() as u64;
+        let effective_limit = options.memory_limit.map(|requested| {
+            #[cfg(target_os = "linux")]
+            {
+                let capped = cap_limit_to_working_set(requested, working_set);
+                if capped < requested {
+                    eprintln!(
+                        "qwen3.8: lowering --memory-limit-gb {:.1} ({:.1} GB) to {:.1} \
+                         ({:.1} GB) to stay within the GPU's {:.1} GB working set",
+                        requested as f64 / (1u64 << 30) as f64,
+                        requested as f64 / 1e9,
+                        capped as f64 / (1u64 << 30) as f64,
+                        capped as f64 / 1e9,
+                        working_set as f64 / 1e9,
+                    );
+                }
+                capped
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                requested
+            }
+        });
+
+        let hybrid_mtp = with_mtp
+            && dflash2_dir.is_some()
+            && cfg.mtp.is_some()
+            && dflash2_hybrid_env()
+            && effective_limit.is_none();
+        let load_mtp =
+            with_mtp && cfg.mtp.is_some() && (dflash2_dir.is_none() || hybrid_mtp);
+        let checkpoint_id = checkpoint_identity(dir)?;
+
+        let dflash2_pack =
+            resolve_dflash2_pack(effective_limit.is_some() && !ctx.matrix_units());
+
+        let recording = ctx.record_buffers()?;
+        let ckpt = Checkpoint::open(dir)?;
+        let layout = cfg.checkpoint_layout;
+        let (prefix, lm_head_name, skip) = match layout {
+            CheckpointLayout::Lily => {
+                ensure!(
+                    ckpt.meta(&format!("{DIR_PREFIX}embed_tokens.weight")).is_some(),
+                    "unsupported checkpoint layout; expected lily's qwen4_exp-affine-v1"
+                );
+                if cfg.vision.is_none() {
+                    let stray =
+                        ckpt.names().filter(|n| n.starts_with(VISION_PREFIX)).count();
+                    ensure!(
+                        stray == 0,
+                        "checkpoint holds {stray} {VISION_PREFIX}* tensors but config.json declares no \
+                         lily.vision block; re-run the converter's --vision-only or fix the config"
+                    );
+                }
+                (DIR_PREFIX, "lm_head", DIR_SKIP_PREFIXES_LILY)
+            }
+            CheckpointLayout::Omlx => {
+                ensure!(
+                    ckpt.meta(&format!("{DIR_OMLX_PREFIX}embed_tokens.weight"))
+                        .is_some(),
+                    "unsupported checkpoint layout; expected oMLX qwen4_moe ({DIR_OMLX_PREFIX}embed_tokens.weight missing)"
+                );
+                (DIR_OMLX_PREFIX, DIR_OMLX_LM_HEAD, DIR_SKIP_PREFIXES_OMLX)
+            }
+        };
+        let policy = cfg.storage;
+        let mut loader = Loader::new(
+            ctx,
+            ckpt,
+            cfg.quantization,
+            skip,
+            Box::new(move |bases| dir_expected_bits(policy, bases)),
+        );
+        if layout == CheckpointLayout::Omlx {
+            loader = loader.with_inferred_bits();
+            #[cfg(target_os = "linux")]
+            if std::env::var("LILY_NATIVE_Q6").ok().as_deref() == Some("1") {
+                loader = loader.with_native_ext_bits();
+            }
+        }
+        let h = cfg.hidden_size;
+        let wide = cfg.hc_width();
+
+        let embed_tokens = loader.linear(&[&format!("{prefix}embed_tokens")], h)?;
+        embed_tokens.expect_features(cfg.vocab_size, h, "embed_tokens")?;
+        let lm_head = loader.linear(&[lm_head_name], h)?;
+        lm_head.expect_features(cfg.vocab_size, h, "lm_head")?;
+        let final_mixer = dir_load_hc(
+            &loader,
+            &format!("{prefix}hyper_connection_mixer."),
+            &cfg,
+            false,
+        )?;
+
+        let layer_types = cfg.layer_types.clone();
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for (idx, layer_type) in layer_types.iter().enumerate() {
+            let p = format!("{prefix}layers.{idx}.");
+            let ple = match &mut cfg.ple {
+                Some(ple) if ple.layer == idx => Some(Box::new(dir_load_ple(
+                    &loader,
+                    &p,
+                    layout,
+                    h,
+                    wide,
+                    ple,
+                    options.ngram_storage,
+                )?)),
+                _ => None,
+            };
+            let attn_hc = dir_load_hc(
+                &loader,
+                &format!("{p}attn_hyper_connection."),
+                &cfg,
+                true,
+            )?;
+            let mixer = match layer_type {
+                LayerType::LinearAttention => {
+                    MixerW::Gdn(Box::new(dir_load_gdn(&loader, &p, &cfg)?))
+                }
+                LayerType::FullAttention => {
+                    MixerW::Attn(Box::new(dir_load_attn(&loader, &p, &cfg)?))
+                }
+            };
+            let mlp_hc =
+                dir_load_hc(&loader, &format!("{p}mlp_hyper_connection."), &cfg, true)?;
+            let ffn = dir_load_ffn(&loader, &p, &cfg)?;
+            layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
+        }
+
+        let mtp =
+            if load_mtp { Some(Box::new(dir_load_mtp(&loader, &cfg)?)) } else { None };
+        loader.finish()?;
+        let mut weight_buffers = recording.finish();
+
+        let dflash2 = if let Some(df_dir) = dflash2_dir {
+            let df = DFlash2Weights::load_with_pack(ctx, &df_dir, &cfg, dflash2_pack)?;
+            let hybrid_note =
+                if mtp.is_some() { ", hybrid MTP fallback enabled" } else { "" };
+            eprintln!(
+                "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                dflash2_pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            weight_buffers.extend(df.buffers.iter().cloned());
+            Some(Box::new(df))
+        } else {
+            None
+        };
+
+        let prefill_chunk = configured_prefill_chunk();
+        let context_cap = max_seq
+            .max(1)
+            .min(cfg.max_position_embeddings)
+            .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+
+        let hasher = match &cfg.ple {
+            Some(p) => Some(NgramHasher::new(
+                &p.layer_multipliers,
+                &p.head_vocab_sizes,
+                &p.head_offsets,
+                p.heads_per_ngram,
+                p.eos_token_id,
+            )?),
+            None => None,
+        };
+        let gdn_gate = match cfg.gdn_gate {
+            GateAct::Silu => GdnGate::Silu,
+            GateAct::Sigmoid => GdnGate::Sigmoid,
+        };
+        let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
+        let gdn_scale = 1.0 / (cfg.linear_key_head_dim as f32).sqrt();
+        let g16_row_invariant = use_g16_moe(ctx);
+        let wide_ok = g16_verify_enabled()
+            && Self::trunk_wide_row_invariant(
+                ctx,
+                &cfg,
+                &layers,
+                &final_mixer,
+                &lm_head,
+            );
+        let mtp_wide_row_invariant = g16_row_invariant && wide_ok;
+        let has_drafter = mtp.is_some() || dflash2.is_some();
+        let wide_verify_ok =
+            crate::engine::calibration::wide_verify_ok(effective_limit, working_set);
+        let spec_max_drafts = if let Some(df) = &dflash2 {
+            if with_mtp {
+                options.mtp_drafts.clamp(1, df.config.max_drafts())
+            } else {
+                0
+            }
+        } else if mtp.is_some() && with_mtp {
+            options.mtp_drafts.clamp(3, MAX_DRAFTS)
+        } else {
+            0
+        };
+        let verify_max_drafts = if !has_drafter {
+            0
+        } else if wide_verify_ok {
+            MAX_DRAFTS
+        } else {
+            spec_max_drafts
+        };
+        let mut exec = Self {
+            cfg,
+            checkpoint_id,
+            mapped: None,
+            weight_buffers,
+            embed_tokens,
+            lm_head,
+            final_mixer,
+            layers,
+            mtp,
+            dflash2,
+            #[cfg(target_os = "linux")]
+            ane_prefill: None,
+            #[cfg(target_os = "linux")]
+            ane_driver_key: None,
+            ane_cache_tag: String::new(),
+            hasher,
+            attn_scale,
+            gdn_scale,
+            gdn_gate,
+            kv_format,
+            prefill_chunk,
+            prefill_upfront: false,
+            context_cap,
+            memory_limit: effective_limit,
+            acquire_reserve: None,
+            draft_narrow: narrow_head_env(),
+            draft_gate: draft_gate_env(),
+            #[cfg(target_os = "linux")]
+            default_drafts: if has_drafter { 2 } else { 0 },
+            spec_max_drafts,
+            verify_max_drafts,
+            g16_row_invariant,
+            mtp_wide_row_invariant,
+            wide_row_invariant: wide_ok,
+            hc_unfused: std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some(),
+            hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
+                .is_some(),
+            hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
+            fused_qk_rows: std::env::var_os("LILY_FUSED_QK_ROWS")
+                .is_none_or(|v| v != "0"),
+            qsa_stage_bf16: std::env::var_os("LILY_QSA_STAGE_BF16")
+                .is_none_or(|v| v != "0"),
+            draft_gate_force: std::env::var("LILY_DRAFT_GATE")
+                .is_ok_and(|v| v == "force"),
+            profile: std::env::var_os("LILY_PROFILE").is_some(),
+        };
+        #[cfg(target_os = "linux")]
+        exec.configure_draft_depth(ctx);
+        if let Some(limit) = exec.memory_limit {
+            let context = exec.fit_context(ctx, limit, checkpoints)?;
+            eprintln!(
+                "qwen3.8: --memory-limit-gb {:.1} ({:.1} GB): contexts of up to {context} tokens \
+                 (prefill chunks of {} rows)",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+                exec.prefill_chunk,
+            );
+        }
+        Ok(exec)
+    }
+
     #[cfg(target_os = "linux")]
     fn configure_draft_depth(&mut self, ctx: &MetalContext) {
         let resident = ctx.matrix_units()
@@ -3727,6 +4590,39 @@ impl Qwen4ExpGraphExec {
         if !resident {
             return;
         }
+        let affine_expert_ok =
+            |a: &QuantWeights| matches!(a.bits, 4 | 8) && a.group_size == 64;
+        let affine = self.cfg.gguf_down_cols.is_none()
+            && self.cfg.hc_count == 4
+            && ((self.cfg.hidden_size == 2560 && self.layers.len() == 48)
+                || (self.cfg.hidden_size == 2048 && self.layers.len() == 40))
+            && self.draft_gate
+            && !self.hc_unfused
+            && self.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down]
+                    .iter()
+                    .all(|w| w.affine().is_ok_and(affine_expert_ok))
+            })
+            && self
+                .layers
+                .iter()
+                .flat_map(|l| [&l.attn_hc, &l.mlp_hc])
+                .chain([&self.final_mixer])
+                .all(|hc| {
+                    hc.affine().is_some_and(|(d, u, i)| {
+                        fused_read_supported(
+                            d,
+                            u,
+                            i,
+                            self.cfg.hidden_size,
+                            self.cfg.hc_count,
+                        ) && crate::kernels::hc::wide_up_weight_supported(
+                            u,
+                            self.cfg.hidden_size,
+                        )
+                    })
+                });
         let resident_q8 = self.cfg.hidden_size == 2048
             && self.layers.len() == 40
             && self.layers.iter().all(|layer| {
@@ -3737,13 +4633,13 @@ impl Qwen4ExpGraphExec {
                     })
                 })
             });
-        if !resident_q8 {
+        if !resident_q8 && !affine {
             return;
         }
-        if self.dflash2.is_none() {
+        if resident_q8 && self.dflash2.is_none() {
             self.default_drafts = 3;
         }
-        if !self.wide_row_invariant || !adaptive_depth_env() {
+        if !(affine || self.wide_row_invariant) || !adaptive_depth_env() {
             return;
         }
         let wide = GEMV_MAX_ROWS_WIDE - 1;
@@ -4526,7 +5422,7 @@ impl Qwen4ExpGraphExec {
         {
             let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
             if let Some((down, up, inject)) = hc.gguf_parts()
-                && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && !self.hc_unfused
             {
                 return crate::kernels::qwen_gguf::hc_read_fast_supports(
                     ctx, down, up, inject, h, g,
@@ -4591,7 +5487,7 @@ impl Qwen4ExpGraphExec {
             )?;
             pass.level_barrier(&[&s.hyper])?;
         }
-        self.hc_read_one(ctx, pass, hc, &s.hyper, &s.hc)
+        self.hc_read_one(ctx, pass, hc, &s.hyper, &s.hc, &s.dequant)
     }
 
     fn hc_read_one(
@@ -4601,11 +5497,14 @@ impl Qwen4ExpGraphExec {
         hc: &HcW,
         hyper: &Tensor,
         out: &HcScratch,
+        dequant: &Tensor,
     ) -> Result<()> {
         let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
-        let Some((down, up, inject)) = hc.affine() else {
+        let Some((down, up, inject)) =
+            hc.affine().filter(|&(d, u, i)| fused_read_supported(d, u, i, h, g))
+        else {
             if let Some((down, up, inject)) = hc.gguf_parts()
-                && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && !self.hc_unfused
                 && {
                     let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
                     let up_align = match up.ty {
@@ -4639,7 +5538,7 @@ impl Qwen4ExpGraphExec {
                 return pass.level_barrier(&[&out.mixed]);
             }
             return self.hc_read_rows_with_inject(
-                ctx, pass, hc, hyper, out, 1, hyper, None, false,
+                ctx, pass, hc, hyper, out, 1, dequant, None, false,
             );
         };
         hc_read_down_q8(
@@ -4690,7 +5589,7 @@ impl Qwen4ExpGraphExec {
         let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
         #[cfg(target_os = "linux")]
         if let Some((down, up, inject)) = hc.gguf_parts()
-            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && !self.hc_unfused
             && crate::kernels::qwen_gguf::hc_read_fast_supports(
                 ctx, down, up, inject, h, g,
             )
@@ -4725,7 +5624,7 @@ impl Qwen4ExpGraphExec {
             return pass.level_barrier(&[&out.mixed]);
         }
         if let Some((down, up, inject)) = hc.gguf_parts()
-            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && !self.hc_unfused
             && {
                 let max_m = if down.ty == GgmlType::Q8_0
                     && matches!(
@@ -4811,7 +5710,7 @@ impl Qwen4ExpGraphExec {
             pass.level_barrier(&[&out.down, &out.inj, &out.inv_rms, &out.act])?;
             #[cfg(target_os = "linux")]
             if (wide && m > HC_FUSED_MAX_ROWS)
-                || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                || !self.hc_unfused
                     && crate::kernels::hc::hc_read_up_mix_fast_supported(
                         up, &out.act, h, g, m,
                     )
@@ -4850,7 +5749,7 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         let fused_inj_q8 = if m > GEMV_MAX_ROWS
             && ctx.max_workgroup_invocations() >= 256
-            && std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0")
+            && self.hc_fuse_inj
             && h <= 2048
             && h.is_multiple_of(32)
             && (1..=4).contains(&g)
@@ -4908,7 +5807,7 @@ impl Qwen4ExpGraphExec {
                 && m > GEMV_MAX_ROWS
                 && !ctx.matrix_units()
                 && ctx.matrix8_bf16()
-                && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+                && !self.hc_prefill_unfused
                 && matches!(down.ty, GgmlType::Q8_0 | GgmlType::Bf16)
                 && down.cols.is_multiple_of(32)
                 && out.hn.binding().1.is_multiple_of(4)
@@ -4979,7 +5878,7 @@ impl Qwen4ExpGraphExec {
         if m > GEMV_MAX_ROWS
             && !ctx.matrix_units()
             && ctx.matrix8_bf16()
-            && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+            && !self.hc_prefill_unfused
             && let Some((_, up, _)) = hc.gguf_parts()
             && matches!(up.ty, GgmlType::Q8_0 | GgmlType::Bf16)
             && g <= 4
@@ -4997,7 +5896,7 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         if m > GEMV_MAX_ROWS
             && ctx.matrix_units()
-            && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+            && !self.hc_prefill_unfused
             && let Some((_, up, _)) = hc.gguf_parts()
             && g <= 4
             && h.is_multiple_of(64)
@@ -5029,6 +5928,7 @@ impl Qwen4ExpGraphExec {
 
     #[allow(clippy::too_many_arguments)]
     fn project_branch_out(
+        &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         x: &Tensor,
@@ -5060,7 +5960,7 @@ impl Qwen4ExpGraphExec {
                 )?;
                 return Ok(true);
             }
-            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            if !self.hc_unfused
                 && let Ok(aw) = w.affine()
                 && skinny::gemm_skinny_quant_hc_inject_supported(aw, x, m, hc.g)
             {
@@ -5234,7 +6134,7 @@ impl Qwen4ExpGraphExec {
             )?;
             pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
         }
-        Self::project_branch_out(
+        self.project_branch_out(
             ctx,
             pass,
             &s.gdn_gated,
@@ -5418,7 +6318,7 @@ impl Qwen4ExpGraphExec {
             )?;
         }
         pass.level_barrier(&[&s.attn_gated])?;
-        Self::project_branch_out(
+        self.project_branch_out(
             ctx,
             pass,
             &s.attn_gated,
@@ -5962,7 +6862,7 @@ impl Qwen4ExpGraphExec {
             conv_slot,
             capture,
         )?;
-        Self::project_branch_out(
+        self.project_branch_out(
             ctx,
             pass,
             &ps.gdn_gated,
@@ -6025,7 +6925,7 @@ impl Qwen4ExpGraphExec {
         self.attn_batched_core(
             ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
         )?;
-        Self::project_branch_out(
+        self.project_branch_out(
             ctx,
             pass,
             &ps.attn_gated,
@@ -6066,7 +6966,7 @@ impl Qwen4ExpGraphExec {
             && m <= 65535
             && ctx.max_workgroup_invocations() >= 256
             && matches!(rope, Rope::Delta(_))
-            && std::env::var_os("LILY_FUSED_QK_ROWS").is_none_or(|v| v != "0");
+            && self.fused_qk_rows;
         #[cfg(not(target_os = "linux"))]
         let fused_qk = false;
         if fused_qk {
@@ -6444,7 +7344,7 @@ impl Qwen4ExpGraphExec {
                     .kv_staging
                     .as_ref()
                     .is_some_and(|[ks, _]| pos.max + m <= ks.shape()[1])
-                && std::env::var_os("LILY_QSA_STAGE_BF16").is_none_or(|v| v != "0");
+                && self.qsa_stage_bf16;
             let staged_kv =
                 if stage_sparse_bf16 { Some(dense_kv(pos.max + m)?) } else { None };
             if dense_rows > 0 && !dense_gated {
@@ -9182,7 +10082,7 @@ impl Qwen4ExpGraphExec {
     // --- speculation (MTP blk.{n_layer}, DFlash2, HybridDrafter, ContextCopy) ---
 
     fn draft_gated_for(&self, drafts: usize, use_dflash2: bool) -> bool {
-        if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
+        if self.draft_gate_force {
             return cfg!(target_os = "linux");
         }
         let wide = if use_dflash2 {
@@ -9368,23 +10268,28 @@ impl Qwen4ExpGraphExec {
         }
         let step0 = step0 + fed;
         let gated = self.draft_gated_for(chain, drafted_dflash2);
-        let mut order = Vec::with_capacity(chain);
+        let mut order = [0usize; MAX_DRAFTS];
+        let mut n_order = 0usize;
         if gated {
             let preferred = prev_m.clamp(2, max_m);
-            order.push(preferred);
+            order[n_order] = preferred;
+            n_order += 1;
             if max_m != preferred {
-                order.push(max_m);
+                order[n_order] = max_m;
+                n_order += 1;
             }
             for m in (2..max_m).rev() {
                 if m != preferred {
-                    order.push(m);
+                    order[n_order] = m;
+                    n_order += 1;
                 }
             }
         } else {
-            order.push(max_m);
+            order[n_order] = max_m;
+            n_order += 1;
         }
-        let mut encoded_list = Vec::with_capacity(order.len());
-        for (idx, m) in order.into_iter().enumerate() {
+        let mut encoded_list = Vec::with_capacity(n_order);
+        for (idx, &m) in order[..n_order].iter().enumerate() {
             if idx > 0 && draft.is_done() {
                 break;
             }
@@ -9684,7 +10589,7 @@ impl Qwen4ExpGraphExec {
         pending: &SpecPending,
     ) -> Result<Vec<u32>> {
         let done = committed.wait_retain_polled()?;
-        if spec_profiling() {
+        if self.profile {
             let t = done.timing()?;
             if let Ok(mut g) = DRAFT_GPU_END.lock() {
                 *g = Some(t.gpu_end_secs);
@@ -10371,7 +11276,7 @@ impl Qwen4ExpGraphExec {
                             "draft chain step {i} used {} dispatches (max {GATE_SLOTS})",
                             recorded.len()
                         );
-                        let mut padded = vec![[0u32, 1u32, 1u32]; GATE_SLOTS];
+                        let mut padded = [[0u32, 1u32, 1u32]; GATE_SLOTS];
                         padded[..recorded.len()].copy_from_slice(&recorded);
                         spec_slice.write_bytes(bytemuck::cast_slice(&padded))?;
                         prev_out = out;
@@ -10485,8 +11390,8 @@ impl Qwen4ExpGraphExec {
                 let hyper = ps.mtp_hyper.as_ref().expect("draft head scratch");
                 let ps1 = capacity.rows(1)?;
                 let mut last = hyper.view(chain_row * wide, &[1, wide])?;
+                let gated = self.draft_gated_for(drafts, false);
                 for i in 0..drafts {
-                    let gated = self.draft_gated_for(drafts, false);
                     self.hc_read_rows_with_inject(
                         ctx, &pass, &mtp.mixer, &last, &ps1.hc, 1, &s.dequant, None,
                         false,
@@ -10631,7 +11536,7 @@ impl Qwen4ExpGraphExec {
         }
         s.sync.signal_done(&pass)?;
         let done = pass.end()?.commit()?.wait_retain_polled()?;
-        if spec_profiling() {
+        if self.profile {
             let t = done.timing()?;
             eprintln!(
                 "profile dflash2 initial drafts={drafts}: gpu {:.2} ms",
@@ -10854,7 +11759,7 @@ impl Qwen4ExpGraphExec {
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
         let done = encoded.commit()?.wait_retain_polled()?;
-        if spec_profiling() {
+        if self.profile {
             let t = done.timing()?;
             eprintln!(
                 "profile draft initial drafts={drafts}: gpu {:.2} ms",
@@ -10950,7 +11855,7 @@ impl Qwen4ExpGraphExec {
             m,
             || {},
         )?;
-        let verify_gpu_end = if spec_profiling() {
+        let verify_gpu_end = if self.profile {
             let t = done.timing()?;
             let gap = DRAFT_GPU_END
                 .lock()
@@ -11743,7 +12648,7 @@ impl Qwen4ExpGraphExec {
             }
         }
         pass.level_barrier(&[&ps.gdn_gated])?;
-        Self::project_branch_out(
+        self.project_branch_out(
             ctx,
             pass,
             &ps.gdn_gated,
@@ -12024,7 +12929,7 @@ impl Qwen4ExpGraphExec {
         pass.level_barrier(&[&ps.attn_o])?;
         sigmoid_mul_bf16(ctx, pass, &ps.gate, &ps.attn_o, &ps.attn_gated)?;
         pass.level_barrier(&[&ps.attn_gated])?;
-        Self::project_branch_out(
+        self.project_branch_out(
             ctx,
             pass,
             &ps.attn_gated,

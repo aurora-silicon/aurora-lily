@@ -1972,7 +1972,10 @@ pub(crate) fn checkpoint_model_type_with(
             ) {
                 return Ok(crate::graph_ir::ARCH.to_string());
             }
-        } else if matches!(model_type.as_str(), "glm5_next" | "deepseek_v4") {
+        } else if matches!(
+            model_type.as_str(),
+            "glm5_next" | "deepseek_v4" | "qwen4_exp" | "qwen4_moe"
+        ) {
             return Ok(crate::graph_ir::ARCH.to_string());
         } else {
             #[cfg(target_os = "linux")]
