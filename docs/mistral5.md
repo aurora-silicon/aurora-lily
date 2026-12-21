@@ -306,10 +306,14 @@ per thread at a time. Dense and indexed reads both accumulate values
 in their original order. These kernels also serve short prompt chunks
 and verification, including long copies.
 
-For at most four rows with at least 256 keys, sparse attention splits
-the position range across eight workgroups per head instead of one.
-Each split keeps its own softmax peak and denominator, and a combine
-pass rescales the partials into the global frame. The sums keep the
+For each run of at most four rows (`run.len <= 4`) with at least 256
+keys, sparse attention splits the position range across eight
+workgroups per head instead of one. Gating per run rather than on the
+total pass width keeps a session's attention numerics invariant across
+multi-session and verify batches; the `mqa_partial` scratch buffer is
+sized for all eight pass rows (`ROWS = 8` on Linux, ~1 MiB). Each
+split keeps its own softmax peak and denominator, and a combine pass
+rescales the partials into the global frame. The sums keep the
 original order inside each split, so the result matches the
 single-workgroup kernel to f32 softmax tolerance rather than
 bit-for-bit. Set `LILY_NANO_MQA_SPLIT=0` to restore the original

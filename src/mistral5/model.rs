@@ -28,13 +28,17 @@ use spec::{DraftHead, MAX_DRAFTS, MtpScratch, Verified};
 use std::{io::Read as IoRead, path::Path};
 
 const GDP_WORDS: usize = 24 * 64 * 128 + 3 * (3072 + 9216 + 4608);
-// Split-K MQA for short passes: at most four rows, eight position
-// splits, and 258 partial floats (peak, denominator, 256 values) per
-// (row, head, split). Only used when the longest key count in the run
-// reaches MQA_SPLIT_MIN_LEN.
+// Split-K MQA for short runs: up to MQA_SPLIT_MAX_RUN_LEN rows per run
+// (scratch sized for MQA_PARTIAL_ROWS = ROWS so full verify batches fit),
+// eight position splits, and 258 partial floats (peak, denominator, 256
+// values) per (row, head, split). Only used when the longest key count in
+// the run reaches MQA_SPLIT_MIN_LEN.
 const MQA_SPLITS: usize = 8;
 const MQA_SPLIT_MIN_LEN: usize = 256;
-const MQA_PARTIAL_WORDS: usize = 4 * 16 * MQA_SPLITS * 258;
+const MQA_SPLIT_MAX_RUN_LEN: usize = 4;
+const MQA_PARTIAL_ROWS: usize = ROWS;
+const MQA_PARTIAL_ROW_WORDS: usize = 16 * MQA_SPLITS * 258;
+const MQA_PARTIAL_WORDS: usize = MQA_PARTIAL_ROWS * MQA_PARTIAL_ROW_WORDS;
 const RECURRENT: usize = 32 * GDP_WORDS;
 const EXPERT_WIDTH: usize = 10 * 4096;
 const KV_WIDTHS: [usize; 3] = [256, 256, 128];
@@ -1431,20 +1435,32 @@ impl Graph<'_> {
                 self.pass.memory_barrier()?;
             }
         }
-        // Short passes get only 16 attention workgroups from the
-        // single-head-per-workgroup kernel. Split the position range
-        // when the run is long enough for the combine to pay for
-        // itself; prefill already has one workgroup per row. Partials
-        // are indexed by run offset, so every run's splits can land
-        // before one barrier, then every combine can follow it.
-        let split = nano_mqa_split() && self.rows <= 4;
+        // Short runs get only 16 attention workgroups per row from the
+        // single-head-per-workgroup kernel. Gate split-K per run rather
+        // than on self.rows so a session's attention numerics do not
+        // depend on how many batch neighbors share its pass (including
+        // 6- and 8-row verify_batch passes). Partials are indexed by
+        // run offset inside a ROWS-sized buffer, so every split run can
+        // land alongside any unsplit run before one barrier, then every
+        // combine writes its own slice of mixed.
+        let use_split = nano_mqa_split();
+        let run_split = |len: usize, pos: usize| {
+            use_split && len <= MQA_SPLIT_MAX_RUN_LEN && pos + len >= MQA_SPLIT_MIN_LEN
+        };
         let mut split_dispatched = false;
         for run in layout.runs() {
             let (kv, pos) = cache.get(run.state);
             let q = run.packed(&s.q, 4096)?;
             let selected = run.packed(&s.selected, 2048)?;
             let mixed = run.packed(&s.mixed, 4096)?;
-            if split && pos + run.len >= MQA_SPLIT_MIN_LEN {
+            if run_split(run.len, pos) {
+                ensure!(
+                    self.rows <= MQA_PARTIAL_ROWS
+                        && run.offset + run.len <= MQA_PARTIAL_ROWS
+                        && s.mqa_partial.numel() >= self.rows * MQA_PARTIAL_ROW_WORDS,
+                    "Nano split-K MQA scratch too small for {} rows",
+                    self.rows,
+                );
                 self.dispatch(
                     "nano_mqa_split",
                     &[&*q, &kv[0], &kv[1], &*selected, &s.mqa_partial],
@@ -1467,7 +1483,7 @@ impl Graph<'_> {
             self.pass.memory_barrier()?;
             for run in layout.runs() {
                 let (_, pos) = cache.get(run.state);
-                if split && pos + run.len >= MQA_SPLIT_MIN_LEN {
+                if run_split(run.len, pos) {
                     let mixed = run.packed(&s.mixed, 4096)?;
                     self.dispatch(
                         "nano_mqa_combine",
@@ -1480,7 +1496,9 @@ impl Graph<'_> {
             }
         }
         if !indexed && let Some(r) = route {
-            self.pass.memory_barrier()?;
+            if !split_dispatched {
+                self.pass.memory_barrier()?;
+            }
             self.expert_second(s, r)?;
         }
         Ok(())
