@@ -55,7 +55,9 @@ use crate::engine::{
     CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, VerifyBlock, VisionMode,
     VisionTower, checkpoint, rows, scheduling,
 };
-use crate::experts::expert_cache::plan::{self, PrefillPolicy};
+use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
+use crate::experts::expert_store::GgufExpertStore;
 #[cfg(target_os = "linux")]
 use crate::gemma4::ane_prefill::{Gemma4AneLayerWeights, Gemma4AnePrefill};
 use crate::gemma4::config::{ARCH as GEMMA4_ARCH, Config, k_rot_of};
@@ -72,7 +74,7 @@ use crate::graph_ir::state::{
 };
 use crate::graph_ir::vision::MultimodalTower;
 use crate::kernels::gemma4::{self as g4, AttnShape};
-use crate::kernels::glm53::{self as k, QWeight};
+use crate::kernels::glm53::{self as k, QWeight, QWeightLayout};
 use crate::kernels::projection::{ProjectionRows, gemv_chunks, row_chunks};
 use crate::kernels::sample::{
     DraftDist, DraftDists, SamplerScratch, SamplingParams, VerifyBarriers,
@@ -137,6 +139,13 @@ const SKIP_PREFIXES: &[&str] = &[
     "model.language_model.mtp.",
     "mtp.",
 ];
+
+/// Returns true for routed expert weight tensors that can be streamed from SSD
+/// through an [`ExpertCache`].
+fn is_routed_expert_tensor(name: &str) -> bool {
+    name.ends_with(".ffn_gate_up_exps.weight")
+        || name.ends_with(".ffn_down_exps.weight")
+}
 
 /// Rows a state of `context` tokens may grow to with default narrow lookahead.
 fn capacity_cap(context: usize) -> usize {
@@ -1055,6 +1064,8 @@ pub(crate) struct Gemma4GraphExec {
     memory_limit: Option<u64>,
     acquire_reserve: Option<u64>,
     context_cap: usize,
+    /// Optional SSD streaming cache for fused GGUF MoE routed experts.
+    expert_cache: Option<ExpertCache>,
     /// Q5_K attention and dense projections over int8 `q8x` activations on
     /// non-G16 GPUs (M5 Max).
     q8x: bool,
@@ -1132,8 +1143,98 @@ impl Gemma4GraphExec {
             );
         }
 
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        let explicit_slots = plan::explicit_slots(options);
+        let mut effective_limit = plan::memory_limit(
+            ctx,
+            &gguf.path,
+            options.memory_limit,
+            options.mmproj.as_deref(),
+        );
+
+        // Decide before mapping whether a MoE checkpoint needs SSD expert
+        // streaming (`--expert-slots` / `LILY_EXPERT_SLOTS`, or an explicit or
+        // auto-derived memory limit too tight to hold all routed experts
+        // resident alongside non-expert weights, scratch, and a minimum
+        // 4096-token session). Dense checkpoints cannot stream experts, so an
+        // auto-derived limit is dropped for them (explicit `--memory-limit-gb`
+        // still applies).
+        let stream_store = if explicit_slots.is_some() || effective_limit.is_some() {
+            if cfg.is_moe() {
+                let store = GgufExpertStore::open_fused_gate_up(
+                    gguf,
+                    cfg.n_layer,
+                    cfg.n_expert,
+                    cfg.ff_expert,
+                    cfg.hidden,
+                )?;
+                let non_expert_bytes: u64 = gguf
+                    .tensors
+                    .iter()
+                    .filter(|t| !is_routed_expert_tensor(&t.name))
+                    .map(|t| t.bytes)
+                    .sum();
+                let swa_est = ring_slots(&cfg);
+                let min_session = session_peak_with_ring(
+                    &cfg,
+                    capacity_cap(4096),
+                    checkpoints,
+                    swa_est,
+                )
+                .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&cfg)));
+                let min_scratch = (256u64 << 20).saturating_add(PASS_ARENAS as u64);
+                let need_streaming = explicit_slots.is_some()
+                    || effective_limit.is_some_and(|limit| {
+                        non_expert_bytes
+                            .saturating_add(store.total_expert_bytes())
+                            .saturating_add(min_scratch)
+                            .saturating_add(min_session)
+                            > limit
+                    });
+                if need_streaming { Some(store) } else { None }
+            } else {
+                if options.memory_limit.is_none() {
+                    effective_limit = None;
+                }
+                None
+            }
+        } else {
+            None
+        };
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "gemma4: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+            );
+        }
+
+        let skip_routed_experts = stream_store.is_some() && cfg.is_moe();
         let generation = checkpoint::file_generation(&gguf.path)?;
-        let mapped = Mapped::map(ctx, gguf)?;
+        let mapped = if skip_routed_experts {
+            Mapped::map_only(ctx, gguf, |t| !is_routed_expert_tensor(&t.name))?
+        } else {
+            Mapped::map(ctx, gguf)?
+        };
+        // Placeholder tiny 1-byte tensor used only when `skip_routed_experts` is
+        // true; replaced with the ExpertCache slab views before any pass runs.
+        let placeholder_q = |ty: GgmlType, cols: usize| -> Result<QWeight> {
+            let t = Tensor::zeros(ctx, &[1], DType::I8)?;
+            Ok(QWeight {
+                t,
+                ty,
+                cols,
+                rows: 0,
+                row_bytes: 0,
+                layout: QWeightLayout::RowMajor,
+                mlx: None,
+            })
+        };
         let h = cfg.hidden;
         let ones_scale = Tensor::from_f32(ctx, &[1.0], &[1])?;
 
@@ -1301,6 +1402,25 @@ impl Gemma4GraphExec {
                 let router_w_vals: Vec<f32> =
                     scale_vals.iter().map(|&v| v * inv_sqrt_h).collect();
 
+                let (gate_up_exps, down_exps) = if skip_routed_experts {
+                    ensure!(
+                        is_routed_expert_tensor(&gate_up_name)
+                            && is_routed_expert_tensor(&down_exps_name),
+                        "layer {il}: streaming routed experts requires canonical names, got {gate_up_name:?} and {down_exps_name:?}"
+                    );
+                    let gu_info = gguf.require(&gate_up_name)?;
+                    let dn_info = gguf.require(&down_exps_name)?;
+                    (
+                        placeholder_q(gu_info.ty, gu_info.row_len())?,
+                        placeholder_q(dn_info.ty, dn_info.row_len())?,
+                    )
+                } else {
+                    (
+                        load_q_checked(&mapped, &gate_up_name, h, 2 * cfg.ff_expert * e)?,
+                        load_q_checked(&mapped, &down_exps_name, cfg.ff_expert, h * e)?,
+                    )
+                };
+
                 Some(MoeLayerW {
                     post_ffw_norm_1: load_f32_checked(
                         &mapped,
@@ -1310,18 +1430,8 @@ impl Gemma4GraphExec {
                     router: load_q_checked(&mapped, &router_name, h, e)?,
                     router_w: Tensor::from_f32(ctx, &router_w_vals, &[h])?,
                     pre_ffw_norm_2: load_f32_checked(&mapped, &pre_ffw_norm_2_name, h)?,
-                    gate_up_exps: load_q_checked(
-                        &mapped,
-                        &gate_up_name,
-                        h,
-                        2 * cfg.ff_expert * e,
-                    )?,
-                    down_exps: load_q_checked(
-                        &mapped,
-                        &down_exps_name,
-                        cfg.ff_expert,
-                        h * e,
-                    )?,
+                    gate_up_exps,
+                    down_exps,
                     slot_of: None,
                     n_slots: e,
                     down_scale: load_f32_checked(&mapped, &down_scale_name, e)?,
@@ -1400,14 +1510,10 @@ impl Gemma4GraphExec {
                 m.gate_up_exps.mlx.is_none() && m.gate_up_exps.ty == GgmlType::Q5K
             });
 
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-        );
-        // Load companion `mmproj` (vision + audio) before sizing ANE or
-        // fitting `--memory-limit-gb` so its Vulkan-mapped buffers are counted
-        // in `ctx.current_allocated()`.
-        let (vision, mmproj_path) =
+        // Load companion `mmproj` (vision + audio) before sizing ANE, the SSD
+        // expert slab, or fitting `--memory-limit-gb` so its Vulkan-mapped
+        // buffers are counted in `ctx.current_allocated()`.
+        let (vision, _mmproj_path) =
             Self::load_mmproj_if_enabled(ctx, &gguf.path, cfg.hidden, options)?;
         let has_nc_vision = cfg.vision_non_causal() && vision.has_non_causal_vision();
         let swa_ring_slots = ring_slots_for(&cfg, has_nc_vision);
@@ -1427,17 +1533,6 @@ impl Gemma4GraphExec {
             }
         });
 
-        let effective_limit = if options.memory_limit.is_some() {
-            plan::memory_limit(
-                ctx,
-                &gguf.path,
-                options.memory_limit,
-                mmproj_path.as_deref(),
-            )
-        } else {
-            None
-        };
-
         let (loaded_draft, max_drafts, verify_max_rows, draft_min_prob) =
             Self::load_optional_draft(
                 ctx,
@@ -1446,20 +1541,63 @@ impl Gemma4GraphExec {
                 &kv_source,
                 options,
                 effective_limit,
+                stream_store.is_some(),
             )?;
 
+        // Load optional H16/H17 ANE prefill accelerator before sizing the SSD
+        // expert slab so total ANE resident RAM (Vulkan surfaces + non-Vulkan
+        // kernel HWX/snapshot memory) is accounted cleanly against
+        // `--memory-limit-gb`.
         #[cfg(target_os = "linux")]
         let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
         #[cfg(target_os = "linux")]
-        let ane = Self::maybe_load_ane(
-            ctx,
-            &cfg,
-            &layers,
-            effective_limit,
-            checkpoints,
-            swa_ring_slots,
-            verify_max_rows,
-        );
+        let ane = {
+            let skip_auto_ane = ane_auto
+                && stream_store.as_ref().is_some_and(|store| {
+                    let Some(limit) = effective_limit else {
+                        return false;
+                    };
+                    let used = ctx.current_allocated() as u64;
+                    let min_session = session_peak_with_ring(
+                        &cfg,
+                        capacity_cap(4096),
+                        checkpoints,
+                        swa_ring_slots,
+                    )
+                    .saturating_add(
+                        4096u64.saturating_mul(partial_bytes_per_token(&cfg)),
+                    );
+                    let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
+                    let avail = limit.saturating_sub(
+                        used.saturating_add(min_scratch).saturating_add(min_session),
+                    );
+                    // Under tight SSD expert streaming (< 75% of routed experts
+                    // fit resident), stealing RAM from the GPU expert slab for
+                    // ANE increases SSD misses on both prefill and decode while
+                    // Borealis already hides the dense GeGLU MLP behind SSD
+                    // expert reads. Keep the full headroom for resident experts
+                    // unless the user explicitly sets `LILY_ANE_PREFILL`.
+                    avail.saturating_mul(4)
+                        < store.total_expert_bytes().saturating_mul(3)
+                });
+            if skip_auto_ane {
+                eprintln!(
+                    "gemma4 ane: skipped under tight SSD expert streaming (<75% resident); set LILY_ANE_PREFILL to force"
+                );
+                None
+            } else {
+                Self::maybe_load_ane(
+                    ctx,
+                    &cfg,
+                    &layers,
+                    effective_limit,
+                    checkpoints,
+                    swa_ring_slots,
+                    verify_max_rows,
+                    stream_store.as_ref().map(|s| s.min_slab_bytes()),
+                )
+            }
+        };
 
         let mut model = Self {
             cfg,
@@ -1486,12 +1624,57 @@ impl Gemma4GraphExec {
             memory_limit: effective_limit,
             acquire_reserve: None,
             context_cap,
+            expert_cache: None,
             q8x,
             q8x_experts,
             xh_experts: !ctx.g16(),
             #[cfg(target_os = "linux")]
             ane,
         };
+        if let Some(store) = stream_store {
+            let resident =
+                (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+            // On M4 Air (2026-12-09), 1024 rows cut SSD sweeps per 1.6K
+            // prompt by 33-50% for ~180 MiB of extra scratch. Prefer that
+            // width while the minimum slab still fits.
+            let slab = SlabPlan {
+                explicit_slots,
+                limit: model.memory_limit,
+                resident: resident.saturating_add(PASS_ARENAS as u64),
+                full_rows: PREFILL_CHUNK,
+                max_seq: options.session_context.map(|s| s.max_seq),
+            };
+            let slots = slab.slots(
+                &store,
+                &mut model,
+                |m, rows| {
+                    m.prefill_rows = rows;
+                    let scratch =
+                        plan::scratch_bytes(ctx, ctx.current_allocated(), || {
+                            m.new_batch_scratch(ctx, 1)
+                        });
+                    m.prefill_rows = PREFILL_CHUNK;
+                    scratch
+                },
+                |m, tokens| {
+                    (m.session_peak(capacity_cap(tokens), checkpoints) as u64)
+                        .saturating_add(
+                            (tokens as u64)
+                                .saturating_mul(partial_bytes_per_token(&m.cfg)),
+                        )
+                },
+            )?;
+            let cache = ExpertCacheBuilder::from_options(&gguf.path, options)
+                .build_fused(
+                    ctx,
+                    store,
+                    model.memory_limit,
+                    model.cfg.n_expert_used,
+                    &slots,
+                    "gemma4",
+                )?;
+            model.attach_expert_cache(cache)?;
+        }
         if let Some(limit) = model.memory_limit {
             match Self::fit_memory_limit(&mut model, ctx, limit, checkpoints, "gemma4")
             {
@@ -1783,6 +1966,7 @@ impl Gemma4GraphExec {
                 &kv_source,
                 options,
                 effective_limit,
+                false,
             )?;
 
         #[cfg(target_os = "linux")]
@@ -1810,6 +1994,7 @@ impl Gemma4GraphExec {
                     checkpoints,
                     swa_ring_slots,
                     verify_max_rows,
+                    None,
                 )
             } else {
                 None
@@ -1841,6 +2026,7 @@ impl Gemma4GraphExec {
             memory_limit: effective_limit,
             acquire_reserve: None,
             context_cap,
+            expert_cache: None,
             q8x: false,
             q8x_experts: false,
             xh_experts: !ctx.g16(),
@@ -1905,6 +2091,7 @@ impl Gemma4GraphExec {
         kv_source: &[usize],
         options: &LoadOptions,
         effective_limit: Option<u64>,
+        streaming: bool,
     ) -> Result<(Option<Gemma4GraphDraft>, usize, usize, f32)> {
         let draft_path = if let Some(dp) = options.dflash2.as_deref() {
             Some(dp.to_path_buf())
@@ -1922,10 +2109,11 @@ impl Gemma4GraphExec {
             }
             return Ok((None, 0, MAX_ROWS, 0.0));
         };
-        let wide_ok = crate::engine::calibration::wide_verify_ok(
-            effective_limit,
-            ctx.recommended_working_set() as u64,
-        );
+        let wide_ok = !streaming
+            && crate::engine::calibration::wide_verify_ok(
+                effective_limit,
+                ctx.recommended_working_set() as u64,
+            );
         let (draft_cap, verify_rows) = draft_caps(wide_ok);
         let cap_drafts = if options.mtp_drafts > 0 {
             options.mtp_drafts.min(draft_cap)
@@ -1946,6 +2134,7 @@ impl Gemma4GraphExec {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn maybe_load_ane(
         ctx: &MetalContext,
         cfg: &Config,
@@ -1954,6 +2143,7 @@ impl Gemma4GraphExec {
         checkpoints: usize,
         swa_ring_slots: usize,
         verify_max_rows: usize,
+        stream_min_slab: Option<u64>,
     ) -> Option<Gemma4AnePrefill> {
         let max_ane_bytes = memory_limit.map(|limit| {
             let used = ctx.current_allocated() as u64;
@@ -1965,10 +2155,19 @@ impl Gemma4GraphExec {
             )
             .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(cfg)));
             let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
+            let min_slab = stream_min_slab.unwrap_or(0);
             let spare = limit.saturating_sub(
-                used.saturating_add(min_scratch).saturating_add(min_session),
+                used.saturating_add(min_scratch)
+                    .saturating_add(min_session)
+                    .saturating_add(min_slab),
             );
-            (spare / 2).min(2560 << 20)
+            if stream_min_slab.is_some() {
+                // Streaming experts with explicit ANE or high residency:
+                // cap ANE at 1/3 of spare headroom (up to 1.5 GiB).
+                (spare / 3).min(1536 << 20)
+            } else {
+                (spare / 2).min(2560 << 20)
+            }
         });
         let layer_refs: Vec<Gemma4AneLayerWeights<'_>> = layers
             .iter()
@@ -2062,6 +2261,34 @@ impl Gemma4GraphExec {
         self.acquire_reserve =
             Some(self.session_peak(capacity_cap(context), checkpoints) as u64);
         Ok(context)
+    }
+
+    /// Attaches a running GGUF [`ExpertCache`] and binds every MoE layer's
+    /// `gate_up_exps` / `down_exps` views and `slot_of` tables to its bucket
+    /// slabs.
+    pub(crate) fn attach_expert_cache(&mut self, cache: ExpertCache) -> Result<()> {
+        for (il, l) in self.layers.iter_mut().enumerate() {
+            let Some(mw) = l.moe.as_mut() else {
+                continue;
+            };
+            let (gu, dn, slot_of, n_slots) = cache.gguf_fused_layer_weights(il)?;
+            mw.gate_up_exps = gu;
+            mw.down_exps = dn;
+            mw.slot_of = Some(slot_of);
+            mw.n_slots = n_slots;
+        }
+        self.expert_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Live SSD expert cache statistics when streaming routed experts.
+    pub(crate) fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_ref().map(|cache| cache.link().stats())
+    }
+
+    /// Total GPU slab slots held by the SSD expert cache when active.
+    pub(crate) fn expert_cache_slots(&self) -> Option<usize> {
+        self.expert_cache.as_ref().map(ExpertCache::n_slots)
     }
 
     /// Whether a vision tower is loaded on a model that runs non-causal SWA
@@ -2339,7 +2566,8 @@ impl Gemma4GraphExec {
 
     /// Maximum rows allowed in a continuous-batching pass.
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.memory_limit.is_some() {
+        // The expert cache and fitted loads reserve one live session.
+        if self.memory_limit.is_some() || self.expert_cache.is_some() {
             0
         } else {
             self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
@@ -2524,7 +2752,7 @@ impl Gemma4GraphExec {
             checkpoint::tag(
                 "gemma4",
                 &self.checkpoint_id,
-                (self.prefill_rows, self.swa_ring_slots, false),
+                (self.prefill_rows, self.swa_ring_slots, self.expert_cache.is_some()),
             )
         })
     }
@@ -2836,6 +3064,9 @@ impl Gemma4GraphExec {
             "decode out_logits must hold at least {} F32 values",
             self.cfg.vocab
         );
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position(Some(state.core.pos()));
+        }
         let pass = self.begin(ctx)?;
         pass.set_short();
         let layout = ExecLayout::sequence(state, 1);
@@ -3167,6 +3398,9 @@ impl Gemma4GraphExec {
             "Gemma step exceeds cache capacity"
         );
         let n = self.cfg.n_layer;
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position((m <= sc.verify_rows).then_some(st.core.pos()));
+        }
         let layout = ExecLayout::sequence(st, m);
         if m <= sc.verify_rows {
             let pass = self.begin(ctx)?;
@@ -3214,6 +3448,9 @@ impl Gemma4GraphExec {
         let mut tail = Some(tail);
         for il in 0..n {
             let pass = self.begin(ctx)?;
+            if self.expert_cache.is_some() {
+                pass.gate_host_waits();
+            }
             self.encode_rows(
                 ctx,
                 &pass,
@@ -3582,37 +3819,81 @@ impl Gemma4GraphExec {
                 xh.then_some(&ms.n2h),
             )?;
             pass.memory_barrier()?;
-            self.proj_q8(
-                ctx,
-                pass,
-                sc,
-                &[(&l.gate, &sc.g), (&l.up, &sc.u)],
-                &sc.n1,
-                m,
-                pre,
-            )?;
-            // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
-            // `gemm_bx_takes` converts the input to bfloat16; finish reading
-            // `sc.xb` in gate/up before the router projection overwrites it.
-            if m > MAX_ROWS || (self.q8x && mw.router.ty == GgmlType::Q5K) {
+            // When streaming experts from SSD, run the tiny router projection
+            // first and signal `routed` immediately so the host SSD read threads
+            // fetch missed experts in parallel while the GPU executes the dense
+            // GeGLU MLP (`gate`, `up`, `geglu`, `down`).
+            let cached_seq = if let Some(cache) = &self.expert_cache
+                && mw.slot_of.is_some()
+            {
+                self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
                 pass.memory_barrier()?;
+                g4::router(
+                    ctx,
+                    pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                let link = cache.link();
+                let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                pass.on_abandon(link.canceller(seq));
+                pass.signal_event(&link.routed, seq)?;
+                self.proj_q8(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                    pre,
+                )?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                Some((link, seq))
+            } else {
+                self.proj_q8(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                    pre,
+                )?;
+                // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
+                // `gemm_bx_takes` converts the input to bfloat16; finish reading
+                // `sc.xb` in gate/up before the router projection overwrites it.
+                if m > MAX_ROWS || (self.q8x && mw.router.ty == GgmlType::Q5K) {
+                    pass.memory_barrier()?;
+                }
+                self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
+                g4::router(
+                    ctx,
+                    pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                None
+            };
+            if let Some((link, seq)) = cached_seq {
+                pass.wait_event(&link.ready, seq)?;
             }
-            self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
-            pass.memory_barrier()?;
-            g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
-            g4::router(
-                ctx,
-                pass,
-                &ms.rlogits,
-                &mw.down_scale,
-                &ms.sel,
-                &ms.rw,
-                m,
-                cfg.n_expert,
-                cfg.n_expert_used,
-            )?;
-            pass.memory_barrier()?;
-            self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
 
             let is_mlx_moe =
                 mw.gate_up_exps.mlx.is_some() || mw.down_exps.mlx.is_some();
@@ -3872,8 +4153,14 @@ impl Gemma4GraphExec {
             pos0 + m
         );
 
-        let begin_pass =
-            |c: &'a MetalContext| -> Result<ComputePass<'a>> { self.begin(c) };
+        let gated = self.expert_cache.is_some();
+        let begin_pass = |c: &'a MetalContext| -> Result<ComputePass<'a>> {
+            let p = self.begin(c)?;
+            if gated {
+                p.gate_host_waits();
+            }
+            Ok(p)
+        };
         let mut ring =
             crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
         let mut pass = begin_pass(ctx)?;
@@ -4318,6 +4605,15 @@ impl Gemma4GraphExec {
                     cfg.n_expert_used,
                 )?;
                 pass.memory_barrier()?;
+                if let Some(cache) = &self.expert_cache
+                    && mw.slot_of.is_some()
+                {
+                    let link = cache.link();
+                    let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                    pass.on_abandon(link.canceller(seq));
+                    pass.signal_event(&link.routed, seq)?;
+                    pass.wait_event(&link.ready, seq)?;
+                }
                 if is_mlx_moe {
                     ensure!(
                         mw.slot_of.is_none(),
@@ -4382,6 +4678,9 @@ impl Gemma4GraphExec {
                 }
                 let (first_cm, total_m) =
                     ane.unpack_dense_ffn(ctx, &pass, il, &sc.m1, ffn_state)?;
+                // Commit the pass carrying `signal_event(routed)` /
+                // `wait_event(ready)` before `run_dense_ffn_tail` starts
+                // new sub-chunk passes (`on_abandon` disarms on commit).
                 if first_cm < total_m {
                     ring.push(pass.commit()?)?;
                     pass = begin_pass(ctx)?;
@@ -4391,6 +4690,7 @@ impl Gemma4GraphExec {
                     )?;
                 }
             } else {
+                // Fallback for layers whose dense_ffn stayed on GPU.
                 self.proj(ctx, &pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
                 pass.memory_barrier()?;
                 g4::router(
@@ -4404,7 +4704,18 @@ impl Gemma4GraphExec {
                     cfg.n_expert,
                     cfg.n_expert_used,
                 )?;
-                pass.memory_barrier()?;
+                let cached_seq = if let Some(cache) = &self.expert_cache
+                    && mw.slot_of.is_some()
+                {
+                    let link = cache.link();
+                    let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                    pass.on_abandon(link.canceller(seq));
+                    pass.signal_event(&link.routed, seq)?;
+                    Some((link, seq))
+                } else {
+                    pass.memory_barrier()?;
+                    None
+                };
                 self.proj(
                     ctx,
                     &pass,
@@ -4417,6 +4728,9 @@ impl Gemma4GraphExec {
                 g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 pass.memory_barrier()?;
                 self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                if let Some((link, seq)) = cached_seq {
+                    pass.wait_event(&link.ready, seq)?;
+                }
                 if is_mlx_moe {
                     ensure!(
                         mw.slot_of.is_none(),
