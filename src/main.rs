@@ -275,7 +275,8 @@ struct Cli {
     repack_q8: bool,
 
     /// Repack `Q4_K` projection weights into 16x32 NAX tile layout at load
-    /// time (Linux matrix-unit GPUs; also enabled via `LILY_REPACK_Q4K=1`).
+    /// time (Linux INT8 matrix-unit GPUs; also enabled via `LILY_REPACK_Q4K=1`).
+    /// Uses ~11% extra weight memory; `m > 1` GEMV currently loops the M=1 kernel.
     #[arg(long, default_value_t = false)]
     repack_q4k: bool,
 

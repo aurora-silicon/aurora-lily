@@ -8572,6 +8572,35 @@ fn gemv_q4_k_repacked_matches_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(0x5250_0402);
+    let dequant_repacked_f16 =
+        |raw: &[u8], rep: &[u8], rows: usize, cols: usize| -> r::Mat {
+            let row_bytes = GgmlType::Q4K.row_bytes(cols).unwrap();
+            let n_blocks = cols / 32;
+            let mut w = vec![0f32; rows * cols];
+            for row in 0..rows {
+                let nt = row / 16;
+                let row_in_tile = row % 16;
+                for blk in 0..n_blocks {
+                    let tile_base = (nt * n_blocks + blk) * 320;
+                    let s_off = tile_base + 256 + row_in_tile * 4;
+                    let d_eff =
+                        f16::from_le_bytes([rep[s_off], rep[s_off + 1]]).to_f32();
+                    let m_eff =
+                        f16::from_le_bytes([rep[s_off + 2], rep[s_off + 3]]).to_f32();
+                    let j = blk & 7;
+                    let sb = blk >> 3;
+                    let shift = (j & 1) * 4;
+                    let qoff = 16 + ((j >> 1) * 32);
+                    let b = row * row_bytes + sb * 144;
+                    let dst = row * cols + blk * 32;
+                    for l in 0..32 {
+                        let q = (raw[b + qoff + l] >> shift) & 15;
+                        w[dst + l] = d_eff * f32::from(q) - m_eff;
+                    }
+                }
+            }
+            r::Mat { rows, cols, w }
+        };
     for (cols, row_list) in [
         (256usize, vec![17usize, 65, 144]),
         (512, vec![17, 65, 144, 256]),
@@ -8579,6 +8608,7 @@ fn gemv_q4_k_repacked_matches_cpu() {
     ] {
         let mut rep_ws = Vec::new();
         let mut cpus = Vec::new();
+        let mut rep_cpus = Vec::new();
         for &rows in &row_list {
             let raw = random_blocks(&mut rng, GgmlType::Q4K, rows * cols);
             cpus.push(mat(GgmlType::Q4K, &raw, rows, cols));
@@ -8588,7 +8618,9 @@ fn gemv_q4_k_repacked_matches_cpu() {
             run(&ctx, |p| {
                 w_rep = Some(repack_q4_k_nax_tile(&ctx, p, &w_raw).unwrap());
             });
-            rep_ws.push(w_rep.unwrap());
+            let w_rep = w_rep.unwrap();
+            rep_cpus.push(dequant_repacked_f16(&raw, &w_rep.t.raw_bytes(), rows, cols));
+            rep_ws.push(w_rep);
         }
         for &m in &[1usize, 2, 6, 16] {
             let x_cpu = f32s(&mut rng, m * cols, -1.5, 1.5);
@@ -8602,18 +8634,27 @@ fn gemv_q4_k_repacked_matches_cpu() {
             for (idx, w) in rep_ws.iter().enumerate() {
                 let got = ys[idx].to_f32().unwrap();
                 let want_cpu = &cpus[idx];
+                let rep_cpu = &rep_cpus[idx];
 
-                // f16 (d_eff, m_eff) rounding gives ~5e-4 relative error
-                // per term, amplified by cancellation in long dots; check
-                // RMS against the f32 CPU reference (unit-K test pins the
-                // exact single-term values).
+                // Check both against the raw f32-scale Q4_K CPU reference (f16
+                // (d_eff, m_eff) rounding gives ~5e-4 relative error per term,
+                // amplified by cancellation in long dots) and tightly against
+                // the CPU reference using the exact repacked f16 scales (which
+                // differs only in FP32 summation order).
                 let mut err_sq = 0.0f64;
                 let mut want_sq = 0.0f64;
+                let mut rep_err_sq = 0.0f64;
+                let mut rep_want_sq = 0.0f64;
                 for r in 0..m {
-                    let want = want_cpu.mv(&x_cpu[r * cols..(r + 1) * cols]);
-                    for (c, &wv) in want.iter().enumerate() {
-                        err_sq += f64::from(got[r * w.rows + c] - wv).powi(2);
-                        want_sq += f64::from(wv).powi(2);
+                    let xr = &x_cpu[r * cols..(r + 1) * cols];
+                    let want = want_cpu.mv(xr);
+                    let rep_want = rep_cpu.mv(xr);
+                    for c in 0..w.rows {
+                        let g = got[r * w.rows + c];
+                        err_sq += f64::from(g - want[c]).powi(2);
+                        want_sq += f64::from(want[c]).powi(2);
+                        rep_err_sq += f64::from(g - rep_want[c]).powi(2);
+                        rep_want_sq += f64::from(rep_want[c]).powi(2);
                     }
                 }
                 let rms = (err_sq / (m * w.rows) as f64).sqrt();
@@ -8622,6 +8663,13 @@ fn gemv_q4_k_repacked_matches_cpu() {
                 assert!(
                     rms <= 1e-2 * want_rms,
                     "Q4_K repacked GEMV K={cols} N={} m={m}: rms {rms} of {want_rms}",
+                    w.rows
+                );
+                let rep_rms = (rep_err_sq / (m * w.rows) as f64).sqrt();
+                let rep_want_rms = (rep_want_sq / (m * w.rows) as f64).sqrt();
+                assert!(
+                    rep_rms <= 1e-4 * rep_want_rms,
+                    "Q4_K repacked GEMV (f16-scale ref) K={cols} N={} m={m}: rms {rep_rms} of {rep_want_rms}",
                     w.rows
                 );
             }

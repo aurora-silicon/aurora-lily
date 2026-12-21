@@ -44,6 +44,97 @@ pub(super) fn fit_context_for_limit(
     Ok((context, reserve))
 }
 
+/// Per-layer projection groups matching `graph.rs`'s `project()` calls.
+const LAYER_PROJECTION_GROUPS: [&[&str]; 4] = [
+    &["attn_q", "attn_k", "attn_v", "attn_gate"],
+    &["attn_output"],
+    &["ffn_gate", "ffn_up"],
+    &["ffn_down"],
+];
+
+/// Selects projection weights to repack at load time and computes the net
+/// steady-state byte increase (`repacked_bytes - raw_bytes`) over the raw GGUF.
+///
+/// `Q4_K` repacking is gated per projection group: a group is repacked only if
+/// every member is an eligible `Q4_K` tensor (same `cols`, `cols >= 256`,
+/// `cols % 256 == 0`, fits signed 32-bit `uvec2` indices). Mixed-quant groups
+/// (e.g. `Q4_K_M` where `attn_v` is `Q6_K`) are left raw so prefill never
+/// falls through `can_use_i8_q4_k_repacked` into `glm53::gemm` with a
+/// partially-repacked group.
+pub(super) fn select_repack_tensors(
+    lookup: impl Fn(&str) -> Option<(GgmlType, usize, usize, u64)>,
+    layers: usize,
+    repack_q8: bool,
+    repack_q4k: bool,
+) -> (std::collections::HashSet<String>, u64) {
+    let mut repack_names = std::collections::HashSet::new();
+    let mut extra_bytes: u64 = 0;
+    let mut consider_group = |names: &[String]| {
+        if repack_q4k {
+            let mut group_cols: Option<usize> = None;
+            let mut entries = Vec::with_capacity(names.len());
+            let mut all_q4k = !names.is_empty();
+            for name in names {
+                let Some((ty, rows, cols, raw_bytes)) = lookup(name) else {
+                    all_q4k = false;
+                    break;
+                };
+                if ty != GgmlType::Q4K
+                    || cols < 256
+                    || !cols.is_multiple_of(256)
+                    || group_cols.is_some_and(|c| c != cols)
+                    || !crate::kernels::linear::repacked_q4_k_fits_i32(rows, cols)
+                {
+                    all_q4k = false;
+                    break;
+                }
+                let Ok(rep_bytes) =
+                    crate::kernels::glm53::repack_q4_k_nax_tile_bytes(cols, rows)
+                else {
+                    all_q4k = false;
+                    break;
+                };
+                group_cols = Some(cols);
+                entries.push((name, rep_bytes as u64, raw_bytes));
+            }
+            if all_q4k {
+                for (name, rep_bytes, raw_bytes) in entries {
+                    repack_names.insert(name.clone());
+                    extra_bytes =
+                        extra_bytes.saturating_add(rep_bytes.saturating_sub(raw_bytes));
+                }
+                return;
+            }
+        }
+        if repack_q8 {
+            for name in names {
+                let Some((ty, rows, cols, raw_bytes)) = lookup(name) else {
+                    continue;
+                };
+                if ty == GgmlType::Q8_0
+                    && cols >= 32
+                    && cols.is_multiple_of(32)
+                    && let Ok(rep_bytes) =
+                        crate::kernels::glm53::repack_q8_0_nax_tile_bytes(cols, rows)
+                {
+                    repack_names.insert(name.clone());
+                    extra_bytes = extra_bytes
+                        .saturating_add((rep_bytes as u64).saturating_sub(raw_bytes));
+                }
+            }
+        }
+    };
+    for i in 0..layers {
+        for group in LAYER_PROJECTION_GROUPS {
+            let names: Vec<String> =
+                group.iter().map(|w| format!("blk.{i}.{w}.weight")).collect();
+            consider_group(&names);
+        }
+    }
+    consider_group(&["output.weight".to_owned()]);
+    (repack_names, extra_bytes)
+}
+
 impl Glimmer {
     /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
     pub fn ane_non_vulkan_bytes(&self) -> usize {
@@ -74,57 +165,46 @@ impl LanguageModel for Glimmer {
         );
         let g = Gguf::open(path)?;
         validate(&g)?;
+        let (repack_names, repack_extra_bytes) = if cfg!(target_os = "linux")
+            && ctx.matrix_units()
+        {
+            let repack_q8 = crate::kernels::glm53::repack_q8_enabled(opts.repack_q8);
+            let repack_q4k = crate::kernels::glm53::repack_q4k_enabled(opts.repack_q4k)
+                && crate::kernels::projection::projection_i8_available(ctx);
+            if repack_q8 || repack_q4k {
+                select_repack_tensors(
+                    |name| {
+                        g.require(name)
+                            .ok()
+                            .map(|t| (t.ty, t.rows(), t.row_len(), t.bytes))
+                    },
+                    LAYERS,
+                    repack_q8,
+                    repack_q4k,
+                )
+            } else {
+                (std::collections::HashSet::new(), 0)
+            }
+        } else {
+            (std::collections::HashSet::new(), 0)
+        };
         let (mmproj_path, limit) = plan_memory(path, opts, |mmproj| {
-            plan::memory_limit(ctx, path, opts.memory_limit, mmproj)
+            plan::memory_limit_with_extra(
+                ctx,
+                path,
+                opts.memory_limit,
+                mmproj,
+                repack_extra_bytes,
+            )
         })?;
         let mmproj_len = mmproj_path
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
             .unwrap_or(0);
         ensure!(
-            limit.is_none_or(|n| n >= g.file_len + mmproj_len),
+            limit.is_none_or(|n| n >= g.file_len + mmproj_len + repack_extra_bytes),
             "Glimmer weights alone exceed memory limit"
         );
-        let do_repack = cfg!(target_os = "linux")
-            && ctx.matrix_units()
-            && (crate::kernels::glm53::repack_q8_enabled(opts.repack_q8)
-                || crate::kernels::glm53::repack_q4k_enabled(opts.repack_q4k));
-        let mut repack_names: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        if do_repack {
-            let repack_q8 = crate::kernels::glm53::repack_q8_enabled(opts.repack_q8);
-            let repack_q4k = crate::kernels::glm53::repack_q4k_enabled(opts.repack_q4k);
-            let mut consider = |name: String| {
-                if let Ok(t) = g.require(&name) {
-                    let ok = (repack_q8
-                        && t.ty == GgmlType::Q8_0
-                        && t.row_len() >= 32
-                        && t.row_len().is_multiple_of(32))
-                        || (repack_q4k
-                            && t.ty == GgmlType::Q4K
-                            && t.row_len() >= 256
-                            && t.row_len().is_multiple_of(256));
-                    if ok {
-                        repack_names.insert(name);
-                    }
-                }
-            };
-            for i in 0..LAYERS {
-                for w in [
-                    "attn_q",
-                    "attn_k",
-                    "attn_v",
-                    "attn_gate",
-                    "attn_output",
-                    "ffn_up",
-                    "ffn_gate",
-                    "ffn_down",
-                ] {
-                    consider(format!("blk.{i}.{w}.weight"));
-                }
-            }
-            consider("output.weight".to_owned());
-        }
         let mapped = if repack_names.is_empty() {
             Mapped::map(ctx, &g)?
         } else {
@@ -135,8 +215,9 @@ impl LanguageModel for Glimmer {
         if !repack_names.is_empty() {
             let t0 = std::time::Instant::now();
             let mut total_bytes: u64 = 0;
-            // Repack in 4-layer chunks (~2 GiB temporary mapping peak) so steady-
-            // state memory matches raw Q8_0 with minimal load-time overhead.
+            // Repack in 4-layer chunks (~2 GiB temporary mapping peak) with
+            // minimal load-time overhead (steady-state memory matches raw Q8_0
+            // for Q8_0 tiles, and adds ~11% per repacked Q4_K tensor).
             let mut batches: Vec<Vec<String>> = Vec::new();
             for chunk in (0..LAYERS).collect::<Vec<_>>().chunks(4) {
                 let mut names = Vec::new();
