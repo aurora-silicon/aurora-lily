@@ -1768,12 +1768,18 @@ fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
         if dispatched[i] {
             continue;
         }
-        let var = cmat_q8_0_repacked_f32_variant(sets[i].0.rows, sets[i].0.cols, m, mode);
+        let var =
+            cmat_q8_0_repacked_f32_variant(sets[i].0.rows, sets[i].0.cols, m, mode);
         let mut batch: Vec<GemvSet<'_>> = Vec::with_capacity(sets.len());
         for j in i..sets.len() {
             if !dispatched[j]
-                && cmat_q8_0_repacked_f32_variant(sets[j].0.rows, sets[j].0.cols, m, mode)
-                    .name
+                && cmat_q8_0_repacked_f32_variant(
+                    sets[j].0.rows,
+                    sets[j].0.cols,
+                    m,
+                    mode,
+                )
+                .name
                     == var.name
             {
                 dispatched[j] = true;
@@ -2730,7 +2736,9 @@ fn gemv_dispatch(
         );
     }
     if w0.layout == QWeightLayout::Q8_0NaxTile16x32 {
-        return gemv_cmat_q8_0_repacked_f32_sets_with_layout(ctx, pass, sets, x, m, l, mode);
+        return gemv_cmat_q8_0_repacked_f32_sets_with_layout(
+            ctx, pass, sets, x, m, l, mode,
+        );
     }
     if let Some(CmatQ8F32Split { eligible, rest }) =
         cmat_q8_0_f32_partition(ctx, w0, sets, x, m, l, max_rows, mode)
@@ -3387,6 +3395,7 @@ pub fn gemm_bx_with(
 /// eight-subgroup form). Used by the ABBA timing test to compare the
 /// 256-row and 128-row tiles on the same shapes.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_bx_with_sg4(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -3404,6 +3413,7 @@ pub(crate) fn gemm_bx_with_sg4(
 /// The eight-subgroup 128-row `_bx16` dispatch (Q8_0 / Q4_K only),
 /// for the ABBA timing test against the 256-row `_bx` tile.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_bx_with_bx16(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
