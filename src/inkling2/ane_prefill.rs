@@ -34,6 +34,7 @@ use crate::ane_ffn::projection::{
 use crate::ane_ffn::{
     AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, compile_weights_with_bias,
 };
+use crate::kernels::glm53::QWeight;
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
@@ -56,6 +57,15 @@ const INKLING2_ANE_WIDE_RESIDENT_THRESHOLD: u64 = 2048 << 20;
 
 /// Physical layers compiled in parallel per batch.
 const COMPILE_BATCH_LAYERS: usize = 4;
+
+/// Borrowed dense attention projections for one physical layer so standalone
+/// executors (e.g. `graph_ir::inkling2_exec`) can load ANE prefill programs
+/// without depending on `Inkling2Model`'s private `LayerW`.
+pub(crate) struct Inkling2AneLayerWeights<'a> {
+    pub(crate) wq: &'a QWeight,
+    pub(crate) attn_gate: &'a QWeight,
+    pub(crate) wo: &'a QWeight,
+}
 
 struct RawLayerWeights {
     ip: usize,
@@ -108,6 +118,26 @@ impl Inkling2AnePrefill {
         ctx: &MetalContext,
         cfg: &Config,
         model_layers: &[LayerW],
+        max_ane_bytes: Option<u64>,
+    ) -> Result<Option<Self>> {
+        let borrowed: Vec<Inkling2AneLayerWeights<'_>> = model_layers
+            .iter()
+            .map(|lw| Inkling2AneLayerWeights {
+                wq: &lw.wq,
+                attn_gate: &lw.attn_gate,
+                wo: &lw.wo,
+            })
+            .collect();
+        Self::maybe_load_weights(ctx, cfg, &borrowed, max_ane_bytes)
+    }
+
+    /// Variant of [`Self::maybe_load`] taking borrowed per-layer projections
+    /// so external executors can reuse `Inkling2AnePrefill` without depending
+    /// on `Inkling2Model`.
+    pub(crate) fn maybe_load_weights(
+        ctx: &MetalContext,
+        cfg: &Config,
+        model_layers: &[Inkling2AneLayerWeights<'_>],
         max_ane_bytes: Option<u64>,
     ) -> Result<Option<Self>> {
         let n_phys = cfg.n_phys.min(model_layers.len());
@@ -186,8 +216,8 @@ impl Inkling2AnePrefill {
                         && lw.attn_gate.rows == q_w
                     {
                         match (
-                            dequant_qweight_f32(&lw.wq),
-                            dequant_qweight_f32(&lw.attn_gate),
+                            dequant_qweight_f32(lw.wq),
+                            dequant_qweight_f32(lw.attn_gate),
                         ) {
                             (Ok(wq), Ok(wg)) => {
                                 let mut w_qg = Vec::with_capacity(wq.len() + wg.len());
@@ -206,7 +236,7 @@ impl Inkling2AnePrefill {
                         None
                     };
                     let wo = if lw.wo.cols == q_w && lw.wo.rows == h {
-                        match dequant_qweight_f32(&lw.wo) {
+                        match dequant_qweight_f32(lw.wo) {
                             Ok(w_wo) => Some((w_wo, q_w)),
                             Err(e) => {
                                 eprintln!(

@@ -1367,11 +1367,11 @@ impl Inkling2Dspark {
         Ok(())
     }
 
-    pub(super) fn best_toks_tensor(&self) -> &Tensor {
+    pub(crate) fn best_toks_tensor(&self) -> &Tensor {
         &self.scratch.best_toks
     }
 
-    pub(super) fn rnn_state_tensor(&self) -> &Tensor {
+    pub(crate) fn rnn_state_tensor(&self) -> &Tensor {
         &self.scratch.rnn_state
     }
 

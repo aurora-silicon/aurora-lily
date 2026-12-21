@@ -34,21 +34,34 @@
 use std::borrow::Cow;
 use std::io::Read;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use half::{bf16, f16};
+use rayon::prelude::*;
 
-use crate::engine::cache::{Ring, host_copy};
+use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
-    CountsSlot, PrefixVisitor, Segment, checkpoint, expect_layout_end, rows, scheduling,
+    CountsSlot, LoadOptions, PrefixVisitor, Segment, checkpoint, expect_layout_end,
+    rows, scheduling,
 };
+use crate::experts::expert_cache::plan::{self, PrefillPolicy};
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::graph_ir::spec::ModelGraphSpec;
+#[cfg(target_os = "linux")]
+use crate::inkling2::ane_prefill::{Inkling2AneLayerWeights, Inkling2AnePrefill};
 use crate::inkling2::config::{ARCH_LOOP, ARCH_PLAIN, Config, LoopLayout};
+use crate::inkling2::dspark::{DsparkState, Inkling2Dspark};
 use crate::inkling2::{schema, tokenizer};
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::inkling2 as ik;
 use crate::kernels::projection::{ProjectionRows, compatible_groups, gemv_chunks};
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, sample_f32, sample_f32_dyn,
+    sample_spec_f32,
+};
+#[cfg(target_os = "linux")]
+use crate::metal::DetachedPass;
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, Param, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -419,6 +432,282 @@ impl<'a> ExecLayout<'a> {
     }
 }
 
+/// Quantizes a BF16 `[rows, cols]` row-major weight matrix into a compact
+/// `GgmlType::Q4_0` GPU `QWeight` (18 bytes per 32 values) for speculative
+/// drafting. Verification always runs against exact `output`.
+fn quantize_bf16_to_q4_0(ctx: &MetalContext, w: &QWeight) -> Result<(QWeight, Buffer)> {
+    ensure!(
+        w.ty == GgmlType::Bf16,
+        "quantize_bf16_to_q4_0 expects Bf16, got {:?}",
+        w.ty
+    );
+    ensure!(w.cols.is_multiple_of(32), "Q4_0 cols {} not multiple of 32", w.cols);
+    let src_len = w.rows * w.row_bytes;
+    // SAFETY: `w.t` is host-visible unified/mapped memory and the GPU is idle during load.
+    let src = unsafe { std::slice::from_raw_parts(w.t.contents_ptr(), src_len) };
+    let src_row_bytes = w.row_bytes;
+    let blocks_per_row = w.cols / 32;
+    let out_row_bytes = blocks_per_row * 18;
+    let mut out = vec![0u8; w.rows * out_row_bytes];
+    out.par_chunks_exact_mut(out_row_bytes).enumerate().for_each(|(r, dst_row)| {
+        let s_row = &src[r * src_row_bytes..(r + 1) * src_row_bytes];
+        for b in 0..blocks_per_row {
+            let mut vals = [0.0f32; 32];
+            let mut max_abs = 0.0f32;
+            let mut max_signed = 0.0f32;
+            let base = b * 64;
+            for j in 0..32 {
+                let bits =
+                    u16::from_le_bytes([s_row[base + 2 * j], s_row[base + 2 * j + 1]]);
+                let v = bf16::from_bits(bits).to_f32();
+                vals[j] = v;
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                    max_signed = v;
+                }
+            }
+            // Match ggml quantize_row_q4_0_ref: d = max_signed / -8.0.
+            let d = max_signed / -8.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            let dst = &mut dst_row[b * 18..(b + 1) * 18];
+            let d_bytes = f16::from_f32(d).to_le_bytes();
+            dst[0] = d_bytes[0];
+            dst[1] = d_bytes[1];
+            for j in 0..16 {
+                let lo = ((vals[j] * id + 8.5) as i32).clamp(0, 15) as u8;
+                let hi = ((vals[j + 16] * id + 8.5) as i32).clamp(0, 15) as u8;
+                dst[2 + j] = lo | (hi << 4);
+            }
+        }
+    });
+    let buf = ctx.new_buffer_with_bytes(&out)?;
+    let t = Tensor::from_buffer(buf.clone(), &[out.len()], DType::I8)?;
+    Ok((QWeight::new(t, GgmlType::Q4_0, w.cols, w.rows)?, buf))
+}
+
+/// Quantizes a BF16 `[rows, cols]` row-major weight matrix into
+/// `GgmlType::Q8_0` (34 bytes per 32 values) for single-pass wide (`m=1..=8`)
+/// DFlash2 / DSpark draft LM head projection. Verification always uses exact
+/// `output`.
+fn quantize_bf16_to_q8_0(ctx: &MetalContext, w: &QWeight) -> Result<(QWeight, Buffer)> {
+    ensure!(
+        w.ty == GgmlType::Bf16,
+        "quantize_bf16_to_q8_0 expects Bf16, got {:?}",
+        w.ty
+    );
+    ensure!(
+        w.row_bytes == w.cols * 2,
+        "quantize_bf16_to_q8_0 expects contiguous BF16 rows"
+    );
+    // SAFETY: `w.t` is host-visible unified/mapped memory and the GPU is idle during load.
+    let src =
+        unsafe { std::slice::from_raw_parts(w.t.contents_ptr(), w.rows * w.row_bytes) };
+    let out = crate::dflash2::quantize_bf16_to_q8_0(src, w.rows, w.cols);
+    let buf = ctx.new_buffer_with_bytes(&out)?;
+    let t = Tensor::from_buffer(buf.clone(), &[out.len()], DType::I8)?;
+    Ok((QWeight::new(t, GgmlType::Q8_0, w.cols, w.rows)?, buf))
+}
+
+fn is_out_of_device_memory(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.contains("ERROR_OUT_OF_DEVICE_MEMORY")
+            || msg.contains("ERROR_OUT_OF_HOST_MEMORY")
+            || msg.contains("failed to allocate")
+    })
+}
+
+fn select_prefill_rows_for_limit<FProbe, FFit>(
+    start_rows: usize,
+    limit: u64,
+    mut probe_allocated: FProbe,
+    mut fit_context: FFit,
+) -> Result<(usize, u64, usize)>
+where
+    FProbe: FnMut(usize) -> Result<u64>,
+    FFit: FnMut(u64) -> Result<usize>,
+{
+    let mut last_oom = None;
+    let widths = [1024, 512, 256, 128, 64, 32].into_iter().filter(|&r| r <= start_rows);
+    let chosen = PrefillPolicy::FirstFit(8192).select(widths, |rows| {
+        let allocated = match probe_allocated(rows) {
+            Ok(bytes) => bytes,
+            Err(err) if is_out_of_device_memory(&err) => {
+                last_oom = Some(err);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(fit_context(allocated).ok().map(|context| (allocated, context)))
+    })?;
+    if let Some(fit) = chosen {
+        return Ok((fit.rows, fit.allocated, fit.context));
+    }
+    if let Some(err) = last_oom {
+        return Err(err.context(format!(
+            "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
+            limit as f64 / (1u64 << 30) as f64
+        )));
+    }
+    anyhow::bail!(
+        "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
+        limit as f64 / (1u64 << 30) as f64
+    )
+}
+
+/// Which rows' logits a forward pass computes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Logits {
+    None,
+    Last,
+    All,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ForwardPass<'a, 'b> {
+    Borrowed(&'b ComputePass<'a>),
+    #[cfg(target_os = "linux")]
+    Owned {
+        pass: Option<ComputePass<'a>>,
+        ring: &'b mut crate::ane_ffn::PendingRing<'a>,
+    },
+}
+
+impl<'a> ForwardPass<'a, '_> {
+    fn as_pass(&self) -> &ComputePass<'a> {
+        match self {
+            Self::Borrowed(p) => p,
+            #[cfg(target_os = "linux")]
+            Self::Owned { pass, .. } => {
+                pass.as_ref().expect("ForwardPass::Owned missing active pass")
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned { .. })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_ane(
+        &mut self,
+        f: impl FnOnce(
+            ComputePass<'a>,
+            &mut crate::ane_ffn::PendingRing<'a>,
+        ) -> Result<ComputePass<'a>>,
+    ) -> Result<()> {
+        match self {
+            Self::Owned { pass, ring } => {
+                let p = pass.take().expect("ForwardPass::Owned missing active pass");
+                let next = f(p, ring)?;
+                *pass = Some(next);
+                Ok(())
+            }
+            Self::Borrowed(_) => unreachable!("run_ane called on borrowed pass"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn into_owned(self) -> ComputePass<'a> {
+        match self {
+            Self::Owned { pass, .. } => {
+                pass.expect("ForwardPass::Owned missing active pass")
+            }
+            Self::Borrowed(_) => unreachable!("into_owned called on borrowed pass"),
+        }
+    }
+}
+
+/// Pending state between [`Inkling2GraphExec::verify`] and
+/// [`Inkling2GraphExec::finish_speculation`].
+struct VerifyPending {
+    pos_before: usize,
+    rows: usize,
+    draws: Vec<u32>,
+    next_drafts: usize,
+    spec_fast_accepted: Option<usize>,
+    verified_dflash2: bool,
+    params: SamplingParams,
+}
+
+/// Bit-exact sampling configuration key guarding [`VerifyAhead`] reuse across
+/// greedy and sampled (penalty-free) verification steps.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifySampleKey {
+    greedy: bool,
+    temperature_bits: u32,
+    top_k: usize,
+    top_p_bits: u32,
+    min_p_bits: u32,
+    seed: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl VerifySampleKey {
+    fn from_params(params: &SamplingParams) -> Self {
+        if params.is_greedy() {
+            Self {
+                greedy: true,
+                temperature_bits: 0,
+                top_k: 1,
+                top_p_bits: 0,
+                min_p_bits: 0,
+                seed: 0,
+            }
+        } else {
+            Self {
+                greedy: false,
+                temperature_bits: params.temperature.to_bits(),
+                top_k: params.top_k,
+                top_p_bits: params.top_p.to_bits(),
+                min_p_bits: params.min_p.to_bits(),
+                seed: params.seed,
+            }
+        }
+    }
+}
+
+/// Pre-encoded verify + DSpark pass awaiting the next step's `pos_gpu`,
+/// `step_gpu`, and `ids`.
+#[cfg(target_os = "linux")]
+struct VerifyAhead {
+    pass: DetachedPass,
+    rows: usize,
+    next_drafts: usize,
+    sample_key: VerifySampleKey,
+    rb_key: (u64, u64),
+    kv_key: (u64, u64),
+    global_grid: (usize, usize),
+    swa_grid: (usize, usize),
+    dspark_grids: ((usize, usize), (usize, usize)),
+    begun: u64,
+}
+
+/// GPU scratch for batched speculative verification (`rows = 1 + drafts`).
+struct VerifyScratch {
+    max_rows: usize,
+    logits_raw: Tensor,
+    logits: Tensor,
+    draws_gpu: Tensor,
+    argmax_val: Tensor,
+    argmax_idx: Tensor,
+    spec_meta: Tensor,
+    pos_gpu: Tensor,
+    step_gpu: Tensor,
+    rb_table: Tensor,
+    rb_key: (u64, u64),
+    trace: Vec<[Tensor; 4]>,
+    draft_dists: DraftDists,
+    dflash2_tokens: Tensor,
+    dflash2_probs: Tensor,
+    pending: Option<VerifyPending>,
+    #[cfg(target_os = "linux")]
+    ahead: Option<VerifyAhead>,
+}
+
 /// Standalone Inkling 2 Mini execution engine driven by a validated
 /// [`ModelGraphSpec`].
 pub(crate) struct Inkling2GraphExec {
@@ -429,22 +718,48 @@ pub(crate) struct Inkling2GraphExec {
     tok_embd: QWeight,
     tok_norm: Tensor,
     output: QWeight,
+    /// Optional quantized copy of `output` used only by speculative drafting
+    /// (verification always runs against exact `output`).
+    draft_output: Option<(QWeight, Buffer)>,
     output_norm: Tensor,
     output_res_query: Tensor,
     layers: Vec<LayerW>,
     schedule: Vec<(usize, usize, usize)>,
     prefill_rows: usize,
     context_cap: usize,
+    memory_limit: Option<u64>,
+    fitted_context: Option<usize>,
+    acquire_reserve: Option<u64>,
+    dspark: Option<Inkling2Dspark>,
+    dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
+    drafts: usize,
+    #[cfg(target_os = "linux")]
+    ane: Option<Inkling2AnePrefill>,
 }
 
 impl Inkling2GraphExec {
-    /// Opens and zero-copy maps an Inkling 2 / Inkling 2 Loop GGUF across
-    /// `Mainline`, `Unsloth`, and `None` loop layouts.
+    /// Opens and zero-copy maps an Inkling 2 / Inkling 2 Loop GGUF with
+    /// default [`LoadOptions`].
+    #[allow(dead_code)]
     pub(crate) fn load_gguf(
         ctx: &MetalContext,
         gguf: &Gguf,
         spec: &ModelGraphSpec,
         max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_gguf_with_options(ctx, gguf, spec, max_seq, &LoadOptions::default())
+    }
+
+    /// Opens and zero-copy maps an Inkling 2 / Inkling 2 Loop GGUF across
+    /// `Mainline`, `Unsloth`, and `None` loop layouts, honoring
+    /// [`LoadOptions`] (memory limit, DFlash2/DSpark speculation, and Linux
+    /// ANE prefill).
+    pub(crate) fn load_gguf_with_options(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
             spec.arch_family == ARCH_LOOP || spec.arch_family == ARCH_PLAIN,
@@ -662,7 +977,23 @@ impl Inkling2GraphExec {
             }
         });
 
-        Ok(Self {
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        let effective_limit =
+            plan::memory_limit(ctx, &gguf.path, options.memory_limit, None);
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "inkling2: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+            );
+        }
+
+        let mut exec = Self {
             cfg,
             checkpoint_id,
             mapped,
@@ -670,13 +1001,220 @@ impl Inkling2GraphExec {
             tok_embd,
             tok_norm,
             output,
+            draft_output: None,
             output_norm,
             output_res_query,
             layers,
             schedule,
             prefill_rows,
             context_cap,
-        })
+            memory_limit: effective_limit,
+            fitted_context: None,
+            acquire_reserve: None,
+            dspark: None,
+            dflash2: None,
+            drafts: 0,
+            #[cfg(target_os = "linux")]
+            ane: None,
+        };
+
+        // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
+        // / `LILY_DFLASH2`), plus optional hybrid DSpark fallback.
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = &dflash2_dir {
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                exec.memory_limit.is_some() && !ctx.matrix_units(),
+            );
+            let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx, df_dir, &exec.cfg, pack,
+            )?;
+            let load_hybrid_dspark = exec.memory_limit.is_none()
+                && std::env::var("LILY_DFLASH2_HYBRID").is_ok_and(|v| v == "1");
+            if load_hybrid_dspark
+                && let Some(dp) =
+                    crate::inkling2::dspark::find_beside(&gguf.path, &exec.cfg)?
+            {
+                let d = Inkling2Dspark::load(ctx, &dp, &exec.cfg)?;
+                eprintln!(
+                    "inkling2 dspark: {} ({:.2} GB, hybrid fallback)",
+                    dp.display(),
+                    d.bytes as f64 / 1e9
+                );
+                df.hybrid_path = Some(dp);
+                exec.dspark = Some(d);
+            }
+            let hybrid_note = if exec.dspark.is_some() {
+                ", hybrid DSpark fallback enabled"
+            } else {
+                ""
+            };
+            eprintln!(
+                "inkling2 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            exec.drafts = options.mtp_drafts.clamp(
+                1,
+                df.config.max_drafts().min(crate::inkling2::dspark::MAX_DRAFTS),
+            );
+            exec.dflash2 = Some(Box::new(df));
+            if exec.output.ty == GgmlType::Bf16 && exec.output.mlx.is_none() {
+                exec.draft_output = Some(if exec.memory_limit.is_none() {
+                    quantize_bf16_to_q8_0(ctx, &exec.output)?
+                } else {
+                    quantize_bf16_to_q4_0(ctx, &exec.output)?
+                });
+            }
+        } else if options.mtp_drafts > 0
+            && let Some(dp) =
+                crate::inkling2::dspark::find_beside(&gguf.path, &exec.cfg)?
+        {
+            let d = Inkling2Dspark::load(ctx, &dp, &exec.cfg)?;
+            eprintln!(
+                "inkling2 dspark: {} ({:.2} GB)",
+                dp.display(),
+                d.bytes as f64 / 1e9
+            );
+            exec.drafts = options.mtp_drafts.min(crate::inkling2::dspark::MAX_DRAFTS);
+            exec.dspark = Some(d);
+            if exec.output.ty == GgmlType::Bf16 && exec.output.mlx.is_none() {
+                exec.draft_output = Some(if exec.memory_limit.is_none() {
+                    quantize_bf16_to_q8_0(ctx, &exec.output)?
+                } else {
+                    quantize_bf16_to_q4_0(ctx, &exec.output)?
+                });
+            }
+        }
+
+        if let Some(d) = exec.dspark.as_mut() {
+            let head = exec.draft_output.as_ref().map_or(&exec.output, |(q, _)| q);
+            match d.measure_batched_unembed(ctx, head)? {
+                Some(0) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
+                     several rows of the {} draft head rounds differently on this GPU, or \
+                     the measurement could not run",
+                    head.ty.name()
+                ),
+                Some(n) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots in GEMVs of up to {n} rows \
+                     of the {} draft head",
+                    head.ty.name()
+                ),
+                None => {}
+            }
+        }
+
+        // Load optional ANE prefill projections for the 24 physical layers
+        // (reused across all 48 visits), respecting `LILY_ANE_PREFILL` and
+        // `memory_limit`.
+        #[cfg(target_os = "linux")]
+        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
+        #[cfg(target_os = "linux")]
+        {
+            let max_ane_bytes = exec.memory_limit.map(|limit| {
+                let used =
+                    (ctx.current_allocated() + exec.ane_non_vulkan_bytes()) as u64;
+                let min_session = exec.recurrent_bytes() as u64
+                    * (1 + checkpoints as u64)
+                    + 512 * exec.bytes_per_token() as u64;
+                let min_scratch = 512u64 << 20;
+                let spare = limit.saturating_sub(
+                    used.saturating_add(min_session).saturating_add(min_scratch),
+                );
+                (spare / 2).min(2048 << 20)
+            });
+            let ane_layers: Vec<Inkling2AneLayerWeights<'_>> = exec
+                .layers
+                .iter()
+                .map(|lw| Inkling2AneLayerWeights {
+                    wq: &lw.wq,
+                    attn_gate: &lw.attn_gate,
+                    wo: &lw.wo,
+                })
+                .collect();
+            exec.ane = match Inkling2AnePrefill::maybe_load_weights(
+                ctx,
+                &exec.cfg,
+                &ane_layers,
+                max_ane_bytes,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!(
+                        "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    None
+                }
+            };
+        }
+
+        // Fit prompt chunk size and max context under `memory_limit`,
+        // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
+        if let Some(limit) = exec.memory_limit {
+            let start_rows = exec.prefill_rows;
+            let fit_for_exec = |m: &Inkling2GraphExec| -> Result<(usize, u64, usize)> {
+                let before = ctx.current_allocated();
+                let resident = (before + m.ane_non_vulkan_bytes()) as u64;
+                select_prefill_rows_for_limit(
+                    start_rows,
+                    limit,
+                    |rows| {
+                        let scratch = plan::scratch_bytes(ctx, before, || {
+                            Inkling2GraphScratch::new_with_rows(ctx, m, rows)
+                        })?;
+                        Ok(resident + scratch)
+                    },
+                    |allocated| m.fit_context(limit, allocated, checkpoints),
+                )
+            };
+            let (rows, allocated, ctx_len) = match fit_for_exec(&exec) {
+                Ok(fit) => fit,
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && exec.ane.is_some() => {
+                    eprintln!(
+                        "inkling2 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    exec.ane = None;
+                    fit_for_exec(&exec)?
+                }
+                Err(e) => return Err(e),
+            };
+            exec.prefill_rows = rows;
+            exec.fitted_context = Some(ctx_len);
+            exec.context_cap = max_seq.max(1).min(ctx_len).min(MAX_SEQ);
+            exec.acquire_reserve =
+                Some(exec.session_peak(capacity_cap(ctx_len), checkpoints) as u64);
+            let ane = exec.ane_non_vulkan_bytes();
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch{ane_note}: \
+                 up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+                limit.saturating_sub(allocated) as f64 / 1e9,
+                allocated as f64 / 1e9,
+            );
+        }
+
+        Ok(exec)
     }
 
     /// Model configuration parsed from the GGUF.
@@ -713,6 +1251,86 @@ impl Inkling2GraphExec {
         self.prefill_rows
     }
 
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    /// Extra resident bytes outside Vulkan allocations (for
+    /// `MemoryPolicy::extra_resident_bytes`).
+    #[allow(dead_code)]
+    pub(crate) fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    /// Effective memory limit, if configured or auto-selected.
+    #[allow(dead_code)]
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    /// Session reserve required under a fitted memory limit.
+    #[allow(dead_code)]
+    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    /// Output projection for speculative drafting (quantized copy when
+    /// available; verification always uses exact `self.output`).
+    fn draft_output_head(&self) -> &QWeight {
+        self.draft_output.as_ref().map_or(&self.output, |(q, _)| q)
+    }
+
+    fn draft_recurrent_bytes(&self) -> usize {
+        let dspark = self.dspark.as_ref().map_or(0, |ds| ds.cfg.hidden * 4);
+        let dflash2 = self
+            .dflash2
+            .as_ref()
+            .and_then(|df| df.config.ring_bytes().ok())
+            .unwrap_or(0) as usize;
+        dspark + dflash2
+    }
+
+    /// Fits the longest context whose session (global KV + recurrent +
+    /// snapshots) stays under `limit` bytes after `base_allocated`.
+    pub(crate) fn fit_context(
+        &self,
+        limit: u64,
+        base_allocated: u64,
+        checkpoints: usize,
+    ) -> Result<usize> {
+        let per_tok =
+            (self.bytes_per_token() + self.widest_global_kv_bytes_per_token()) as u64;
+        let rec = self.recurrent_bytes() as u64;
+        let fixed = base_allocated + rec * (1 + checkpoints as u64);
+        ensure!(
+            limit > fixed,
+            "Inkling 2 Mini needs at least {:.2} GB (limit {:.2} GB)",
+            fixed as f64 / 1e9,
+            limit as f64 / 1e9
+        );
+        let room = limit - fixed;
+        let max_toks = if per_tok > 0 {
+            let max_cap = (room / per_tok) as usize;
+            max_cap.saturating_sub(LOOKAHEAD).min(MAX_SEQ).min(self.cfg.context_length)
+        } else {
+            MAX_SEQ.min(self.cfg.context_length)
+        };
+        ensure!(
+            max_toks >= 512,
+            "Inkling 2 Mini fits only {max_toks} tokens under {:.2} GB limit (need >= 512)",
+            limit as f64 / 1e9
+        );
+        Ok(max_toks)
+    }
+
     fn local_slots(&self, rows: usize) -> usize {
         if rows <= ATTN_ROWS && self.max_batch_rows() > 0 {
             ATTN_ROWS
@@ -723,24 +1341,30 @@ impl Inkling2GraphExec {
 
     fn live_recurrent_bytes(&self, rows: usize) -> usize {
         recurrent_bytes_for_rows(&self.cfg, self.local_slots(rows))
+            + self.draft_recurrent_bytes()
     }
 
     fn recurrent_bytes(&self) -> usize {
-        recurrent_bytes_for_cfg(&self.cfg)
+        recurrent_bytes_for_cfg(&self.cfg) + self.draft_recurrent_bytes()
     }
 
     fn snapshot_bytes(&self, pos: usize) -> usize {
-        snapshot_bytes_for_cfg(&self.cfg, pos)
+        snapshot_bytes_for_cfg(&self.cfg, pos) + self.draft_recurrent_bytes()
     }
 
     fn widest_global_kv_bytes_per_token(&self) -> usize {
-        (0..self.cfg.n_visits)
+        let target = (0..self.cfg.n_visits)
             .filter_map(|slot| {
                 let p = self.cfg.phys_of_slot(slot);
                 (!self.cfg.swa[p]).then(|| 2 * 2 * self.cfg.kv_width(p))
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let dspark = self
+            .dspark
+            .as_ref()
+            .map_or(0, |ds| 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim);
+        target.max(dspark)
     }
 
     /// Allocates a new session state sized for `capacity` tokens.
@@ -749,9 +1373,35 @@ impl Inkling2GraphExec {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Inkling2GraphState> {
-        let max_cap = capacity_cap(self.context_cap).max(64);
+        let max_cap = self.fitted_context.map(capacity_cap).unwrap_or(MAX_SEQ).max(64);
         let cap = capacity.clamp(64, max_cap);
-        Inkling2GraphState::base(ctx, &self.cfg, cap, max_cap, self.local_slots(cap))
+        let mut state = Inkling2GraphState::base(
+            ctx,
+            &self.cfg,
+            cap,
+            max_cap,
+            self.local_slots(cap),
+        )?;
+        let dflash2 = self
+            .dflash2
+            .as_ref()
+            .map(|df| crate::dflash2::DFlash2State::new(ctx, &df.config))
+            .transpose()?;
+        let hybrid = match (&self.dflash2, &self.dspark) {
+            (Some(df), Some(_)) if crate::dflash2::dflash2_hybrid_env() => {
+                Some(crate::dflash2::HybridDrafter::new(df.config.sliding_window))
+            }
+            _ => None,
+        };
+        let has_df2 = dflash2.is_some();
+        if let Some(d) = &self.dspark {
+            state.dspark = Some(DsparkState::new(ctx, &d.cfg, cap, max_cap)?);
+        }
+        state.dflash2 = dflash2;
+        state.hybrid = hybrid;
+        state.last_draft_dflash2 = has_df2;
+        state.last_verified_dflash2 = has_df2;
+        Ok(state)
     }
 
     /// Allocates reusable scratch buffers sized for up to `prefill_rows`.
@@ -784,14 +1434,19 @@ impl Inkling2GraphExec {
         self.mapped.buffers()
     }
 
-    /// Global-layer F16 K+V bytes per token across all global visit slots.
+    /// Global-layer F16 K+V bytes per token across all global visit slots
+    /// plus DSpark KV when loaded.
     pub(crate) fn bytes_per_token(&self) -> usize {
-        (0..self.cfg.n_visits)
+        let target: usize = (0..self.cfg.n_visits)
             .map(|slot| {
                 let p = self.cfg.phys_of_slot(slot);
                 if self.cfg.swa[p] { 0 } else { 2 * 2 * self.cfg.kv_width(p) }
             })
-            .sum()
+            .sum();
+        let dspark = self.dspark.as_ref().map_or(0, |ds| {
+            ds.cfg.n_layer * 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim
+        });
+        target + dspark
     }
 
     /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
@@ -835,17 +1490,32 @@ impl Inkling2GraphExec {
 
     /// Maximum rows allowed in a continuous-batching pass.
     pub(crate) fn max_batch_rows(&self) -> usize {
-        self.prefill_rows.min(scheduling::DEFAULT_MAX_BATCH)
+        if self.memory_limit.is_some()
+            || self.fitted_context.is_some()
+            || self.dspark.is_some()
+            || self.dflash2.is_some()
+        {
+            0
+        } else {
+            self.prefill_rows.min(scheduling::DEFAULT_MAX_BATCH)
+        }
     }
 
     /// Persistence format tag binding disk snapshots to this checkpoint and
-    /// execution policy.
-    pub(crate) fn persistence_format(&self) -> String {
-        checkpoint::tag(
-            "inkling2",
-            &self.checkpoint_id,
-            (self.prefill_rows, false, ATTN_ROWS),
-        )
+    /// execution policy. Returns `None` when ANE prefill or speculative
+    /// drafters are active (matching `src/inkling2/engine.rs`).
+    pub(crate) fn persistence_format(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.ane.is_some() {
+            return None;
+        }
+        (self.dspark.is_none() && self.dflash2.is_none()).then(|| {
+            checkpoint::tag(
+                "inkling2",
+                &self.checkpoint_id,
+                (self.prefill_rows, false, ATTN_ROWS),
+            )
+        })
     }
 
     /// Reads a serialized [`Inkling2GraphSnapshot`] from `r`, validating
@@ -859,11 +1529,75 @@ impl Inkling2GraphExec {
         let bytes = snapshot_bytes_for_cfg(&self.cfg, pos);
         let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
         expect_layout_end(r, "Inkling snapshot")?;
-        Ok(Inkling2GraphSnapshot { pos, recurrent })
+        Ok(Inkling2GraphSnapshot {
+            pos,
+            recurrent,
+            dspark_f_rnn: None,
+            dspark_pos: 0,
+            dflash2: None,
+        })
     }
 
-    /// Feeds prompt `tokens` in chunks of `prefill_rows`. Returns the last
-    /// row's unpadded softcapped logits when `logits` is true.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_rows_prefill_with_aux(
+        &self,
+        ctx: &MetalContext,
+        state: &Inkling2GraphState,
+        sc: &Inkling2GraphScratch,
+        rows: usize,
+        compute_logits: bool,
+        capture_dspark: bool,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<()> {
+        let cp = ctx.begin_concurrent()?;
+        let layout = ExecLayout::sequence(state, rows);
+        let logits_mode = if compute_logits { Logits::Last } else { Logits::None };
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &self.ane
+            && rows >= ane.min_rows
+        {
+            let mut ring = crate::ane_ffn::PendingRing::new(
+                crate::ane_ffn::SEM_RING_SLOTS.saturating_sub(3).max(1),
+            );
+            let mut fp = ForwardPass::Owned { pass: Some(cp), ring: &mut ring };
+            self.encode_forward_rows_pass(
+                ctx,
+                &mut fp,
+                &layout,
+                sc,
+                &sc.ids,
+                logits_mode,
+                None,
+                capture_dspark,
+                false,
+                None,
+                dflash2_aux,
+            )?;
+            let pass = fp.into_owned();
+            ring.drain()?;
+            return pass.commit_wait();
+        }
+        let mut fp = ForwardPass::Borrowed(&cp);
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut fp,
+            &layout,
+            sc,
+            &sc.ids,
+            logits_mode,
+            None,
+            capture_dspark,
+            false,
+            None,
+            dflash2_aux,
+        )?;
+        cp.commit_wait()
+    }
+
+    /// Feeds prompt `tokens` in chunks of `prefill_rows`, dispatching dense
+    /// attention projections onto ANE when active and capturing DSpark/DFlash2
+    /// context when drafters are loaded. Returns the last row's unpadded
+    /// softcapped logits when `logits` is true.
     pub(crate) fn prefill(
         &self,
         ctx: &MetalContext,
@@ -879,18 +1613,50 @@ impl Inkling2GraphExec {
         for (i, chunk) in tokens.chunks(scratch.max_rows).enumerate() {
             scratch.stage_tokens(chunk)?;
             let want_logits = logits && i + 1 == n_chunks;
-            let layout = ExecLayout::sequence(state, chunk.len());
-            let cp = ctx.begin_concurrent()?;
-            self.encode_forward_rows(
+            let has_ds = self.dspark.is_some();
+            let df_aux = scratch
+                .dflash2
+                .as_ref()
+                .map(|dsc| (&dsc.aux_prefill, 0usize, chunk.len()));
+            self.forward_rows_prefill_with_aux(
                 ctx,
-                &cp,
-                &layout,
+                state,
                 scratch,
-                &scratch.ids,
+                chunk.len(),
                 want_logits,
-                None,
+                has_ds,
+                df_aux,
             )?;
-            cp.commit_wait()?;
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                let cp = ctx.begin_concurrent()?;
+                df.materialize_ctx(
+                    ctx,
+                    &cp,
+                    dst,
+                    dsc,
+                    &dsc.aux_prefill,
+                    chunk.len(),
+                    crate::kernels::Arg::Const(chunk.len()),
+                    state.pos,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+                cp.commit_wait()?;
+            }
+            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
+                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
+            {
+                ds.inject_gpu(
+                    ctx,
+                    ds_state,
+                    cap_buf,
+                    scratch.max_rows,
+                    chunk.len(),
+                    state.pos,
+                )?;
+            }
             state.pos += chunk.len();
         }
         if logits { Ok(Some(scratch.logits.to_f32()?)) } else { Ok(None) }
@@ -911,7 +1677,39 @@ impl Inkling2GraphExec {
         scratch.stage_tokens(&[token])?;
         let layout = ExecLayout::sequence(state, 1);
         let cp = ctx.begin_concurrent()?;
-        self.encode_forward_rows(ctx, &cp, &layout, scratch, &scratch.ids, true, None)?;
+        #[cfg(target_os = "linux")]
+        cp.set_short();
+        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        let mut fp = ForwardPass::Borrowed(&cp);
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut fp,
+            &layout,
+            scratch,
+            &scratch.ids,
+            Logits::Last,
+            None,
+            false,
+            false,
+            None,
+            df_aux,
+        )?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &cp,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                crate::kernels::Arg::Const(1),
+                state.pos,
+                0,
+                &scratch.dflash2_dequant,
+            )?;
+        }
         cp.commit_wait()?;
         state.pos += 1;
         scratch.logits.to_f32()
@@ -944,15 +1742,37 @@ impl Inkling2GraphExec {
         #[cfg(target_os = "linux")]
         pass.set_short();
         let layout = ExecLayout::sequence(state, 1);
-        self.encode_forward_rows(
+        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        let mut fp = ForwardPass::Borrowed(&pass);
+        self.encode_forward_rows_pass(
             ctx,
-            &pass,
+            &mut fp,
             &layout,
             scratch,
             token_buf,
-            true,
+            Logits::Last,
             Some(out_logits),
+            false,
+            false,
+            None,
+            df_aux,
         )?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                crate::kernels::Arg::Const(1),
+                state.pos,
+                0,
+                &scratch.dflash2_dequant,
+            )?;
+        }
         Ok(pass)
     }
 
@@ -1024,7 +1844,20 @@ impl Inkling2GraphExec {
         #[cfg(target_os = "linux")]
         pass.set_short();
         pass.set_label("decode rows");
-        self.encode_forward_rows(ctx, &pass, exec_layout, sc, ids, true, None)?;
+        let mut fp = ForwardPass::Borrowed(&pass);
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut fp,
+            exec_layout,
+            sc,
+            ids,
+            Logits::All,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )?;
         pass.memory_barrier()?;
         Ok(pass)
     }
@@ -1063,16 +1896,1044 @@ impl Inkling2GraphExec {
         pass.commit()
     }
 
+    // --- Speculation (matching Inkling2Model's `crate::engine::Speculation`) ---
+
+    /// Calibration target for confidence-gated DFlash2 heads.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) fn calibration_head(
+        &mut self,
+    ) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
+    /// Maximum draft tokens per speculative step (`0` when no drafter is loaded).
+    #[allow(dead_code)]
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
+    }
+
+    /// Whether a zero-draft verify keeps DSpark's context whole across plain steps.
+    #[allow(dead_code)]
+    pub(crate) fn verifies_plain_steps(&self) -> bool {
+        self.dspark.is_some() && self.dflash2.is_none()
+    }
+
+    /// Resets per-generation draft RNG and hybrid drafter tracking state.
+    #[allow(dead_code)]
+    pub(crate) fn reset_draft_rng(&self, state: &mut Inkling2GraphState) {
+        if let Some(d) = &state.dflash2 {
+            d.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.use_dflash2();
+        state.last_verified_dflash2 = state.last_draft_dflash2;
+        state.last_dflash2_drafts.clear();
+    }
+
+    /// Whether DFlash2 confidence gating replaces `AdaptiveDepth`.
+    #[allow(dead_code)]
+    pub(crate) fn self_gating_drafts(
+        &self,
+        state: &Inkling2GraphState,
+        _drafts: usize,
+    ) -> bool {
+        state.use_dflash2() && crate::dflash2::draft_gate_env()
+    }
+
+    /// Records a completed speculative step for hybrid DFlash2/DSpark switching.
+    #[allow(dead_code)]
+    pub(crate) fn observe_spec_step(
+        &self,
+        state: &mut Inkling2GraphState,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let Some(h) = &mut state.hybrid else {
+            return;
+        };
+        let verified_kind = if state.last_verified_dflash2 {
+            crate::dflash2::DrafterKind::DFlash2
+        } else {
+            crate::dflash2::DrafterKind::Mtp
+        };
+        h.observe(
+            state.pos,
+            verified_kind,
+            max_drafts,
+            proposed,
+            accepted,
+            step_ms,
+            from_copy,
+        );
+    }
+
+    /// Proposes the initial `drafts` tokens following `first`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_forward_rows(
+    #[allow(dead_code)]
+    pub(crate) fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2GraphState,
+        scratch: &mut Inkling2GraphScratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        _step0: usize,
+    ) -> Result<Vec<u32>> {
+        if drafts == 0 {
+            state.last_dflash2_drafts.clear();
+            return Ok(Vec::new());
+        }
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        if use_df2 {
+            let (Some(df), Some(dst), Some(dsc), Some(vs)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2, &scratch.verify)
+            else {
+                return Ok(Vec::new());
+            };
+            check_tokens(&[first], self.cfg.vocab_unpadded)?;
+            let limit = drafts.min(df.config.max_drafts()).min(vs.max_rows - 1);
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = first;
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            let rng_step = dst.next_rng_step(limit);
+            let cp = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            cp.set_short();
+            self.encode_dflash2_draft(
+                ctx, &cp, dst, dsc, scratch, vs, state.pos, limit, params, rng_step,
+            )?;
+            cp.commit_wait()?;
+            return self.collect_dflash2_proposals(state, vs, limit);
+        }
+        let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark) else {
+            return Ok(Vec::new());
+        };
+        check_tokens(&[first], self.cfg.vocab_unpadded)?;
+        scratch.stage_tokens(&[first])?;
+        ds.prepare_propose(first)?;
+        let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
+        let cp = ctx.begin_concurrent()?;
+        #[cfg(target_os = "linux")]
+        cp.set_short();
+        ik::embed(ctx, &cp, &scratch.ids, &self.tok_embd, &anchor_embd, 1)?;
+        cp.memory_barrier()?;
+        ik::rms_norm(
+            ctx,
+            &cp,
+            &anchor_embd,
+            Some(&self.tok_norm),
+            &anchor_embd,
+            1,
+            self.cfg.hidden,
+            self.cfg.rms_eps,
+        )?;
+        cp.memory_barrier()?;
+        ds.encode_propose(
+            ctx,
+            &cp,
+            ds_state,
+            &anchor_embd,
+            self.draft_output_head(),
+            self.cfg.vocab_unpadded,
+            state.pos,
+            drafts,
+        )?;
+        cp.commit_wait()?;
+        ds.read_drafts(drafts)
+    }
+
+    /// Whether all attention layers take a `Param::Gpu`-capable split-K
+    /// cooperative-matrix path at `(rows, pos)`.
+    fn can_use_dyn_pos_verify(
+        &self,
+        ctx: &MetalContext,
+        state: &Inkling2GraphState,
+        rows: usize,
+        pos: usize,
+    ) -> bool {
+        let min_swa_slots = if ctx.matrix_units() {
+            128
+        } else if ik::attention_m8_split_supported(ctx) {
+            64
+        } else {
+            return false;
+        };
+        if !(rows >= 2
+            && rows <= ATTN_SPLIT_MAX_ROWS
+            && self.cfg.head_dim == 128
+            && self.cfg.rel_len == 16)
+        {
+            return false;
+        }
+        if ik::attn_mu_split_global_key(pos, true)
+            != ik::attn_mu_split_global_key(pos + rows - 1, true)
+            || ik::attn_mu_split_grid_ex(pos, rows, false, self.cfg.window, true).1 == 0
+        {
+            return false;
+        }
+        for &(slot, ip, _) in &self.schedule {
+            let layer = &self.layers[ip];
+            if layer.attn_rel_bias.ty != GgmlType::F32 {
+                return false;
+            }
+            if layer.is_swa
+                && (state.slots[slot].slots < min_swa_slots
+                    || ik::attn_mu_split_grid_ex(
+                        pos,
+                        rows,
+                        true,
+                        self.cfg.window,
+                        true,
+                    )
+                    .1 == 0)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verifies `pending` plus `drafts`, overlapping CPU encoding of the next
+    /// step's verify + DSpark pass (`VerifyAhead`) on Linux when eligible.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub(crate) fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut Inkling2GraphState,
+        scratch: &mut Inkling2GraphScratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let rows = 1 + drafts.len();
+        state.ensure_capacity(ctx, state.pos + rows)?;
+        let tokens: Vec<u32> =
+            std::iter::once(pending).chain(drafts.iter().copied()).collect();
+        check_tokens(&tokens, self.cfg.vocab_unpadded)?;
+
+        let pos_before = state.pos;
+        if let Some(ds_state) = &mut state.dspark {
+            ds_state.ensure_capacity(ctx, pos_before + rows)?;
+        }
+
+        let n_entries = state.slots.len() * 4;
+        let max_hist_floats = self.cfg.hidden.max(
+            (0..self.cfg.n_phys)
+                .map(|p| self.cfg.kv_width(p))
+                .max()
+                .unwrap_or(self.cfg.hidden),
+        ) * (self.cfg.sconv_l_cache - 1);
+        {
+            let vs_mut = scratch
+                .verify
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+            ensure!(
+                rows <= vs_mut.max_rows,
+                "verify rows {rows} > {}",
+                vs_mut.max_rows
+            );
+            let cur_key = (
+                state.id,
+                vs_mut.trace[0][0].buffer().address()
+                    + vs_mut.trace[0][0].binding().1 as u64,
+            );
+            if vs_mut.rb_key != cur_key {
+                let mut entries: Vec<u64> = Vec::with_capacity(n_entries * 3);
+                for (slot, sc_slot) in state.slots.iter().enumerate() {
+                    let tr = &vs_mut.trace[slot];
+                    let kw_c = sc_slot.k_hist.shape()[1] as u64;
+                    let h_c = sc_slot.attn_hist.shape()[1] as u64;
+                    let pairs = [
+                        (&tr[0], &sc_slot.k_hist, kw_c),
+                        (&tr[1], &sc_slot.v_hist, kw_c),
+                        (&tr[2], &sc_slot.attn_hist, h_c),
+                        (&tr[3], &sc_slot.ffn_hist, h_c),
+                    ];
+                    for (t_src, h_dst, c_dim) in pairs {
+                        entries
+                            .push(t_src.buffer().address() + t_src.binding().1 as u64);
+                        entries
+                            .push(h_dst.buffer().address() + h_dst.binding().1 as u64);
+                        entries.push(c_dim);
+                    }
+                }
+                vs_mut.rb_table.write_bytes(bytemuck::cast_slice(&entries))?;
+                vs_mut.rb_key = cur_key;
+            }
+        }
+
+        let vs = scratch
+            .verify
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+
+        let can_fast_spec = self.dflash2.is_none()
+            && next_drafts > 0
+            && self.dspark.as_ref().is_some_and(|ds| ds.cfg.head_dim == 128)
+            && state.dspark.is_some()
+            && scratch.dspark_cap.is_some();
+        let no_penalties = !params.uses_penalties();
+        let use_df2_spec = !params.is_greedy()
+            && !params.uses_penalties()
+            && state.last_draft_dflash2
+            && !drafts.is_empty()
+            && drafts.len() <= state.last_dflash2_drafts.len()
+            && drafts == &state.last_dflash2_drafts[..drafts.len()];
+        let can_dyn = can_fast_spec
+            && no_penalties
+            && self.can_use_dyn_pos_verify(ctx, state, rows, pos_before);
+
+        let greedy = params.is_greedy() && no_penalties;
+        scratch.stage_tokens(&tokens)?;
+        if can_dyn {
+            vs.pos_gpu.write_bytes(bytemuck::cast_slice(&[pos_before as u32]))?;
+            if !greedy {
+                let steps: Vec<u32> = (0..rows).map(|r| (step0 + r) as u32).collect();
+                vs.step_gpu
+                    .view(0, &[rows])?
+                    .write_bytes(bytemuck::cast_slice(&steps))?;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        let use_bk64 = self.cfg.rel_len == 16
+            && self.layers.iter().any(|l| l.attn_rel_bias.ty == GgmlType::F32);
+        #[cfg(target_os = "linux")]
+        let cur_sample_key = VerifySampleKey::from_params(params);
+        #[cfg(target_os = "linux")]
+        let (cur_rb_key, cur_kv_key, cur_global_grid, cur_swa_grid, cur_dspark_grids) = {
+            let ds_kv_addr = state
+                .dspark
+                .as_ref()
+                .and_then(|d| d.k_ctx.first())
+                .map_or(0u64, |t| t.buffer().address());
+            let kv_key = (
+                state.slots[0].k.buffer().address() ^ (state.capacity as u64),
+                ds_kv_addr,
+            );
+            let global_grid = ik::attn_mu_split_grid_ex(
+                pos_before,
+                rows,
+                false,
+                self.cfg.window,
+                use_bk64,
+            );
+            let swa_grid = ik::attn_mu_split_grid_ex(
+                pos_before,
+                rows,
+                true,
+                self.cfg.window,
+                use_bk64,
+            );
+            let dspark_grids = self
+                .dspark
+                .as_ref()
+                .map_or(((0, 0), (0, 0)), |ds| ds.split_grids(pos_before + rows));
+            (vs.rb_key, kv_key, global_grid, swa_grid, dspark_grids)
+        };
+
+        #[cfg(target_os = "linux")]
+        let ahead_pass = if can_dyn {
+            let ahead = scratch.verify.as_mut().and_then(|v| v.ahead.take());
+            match ahead {
+                Some(a)
+                    if a.rows == rows
+                        && a.next_drafts == next_drafts
+                        && a.sample_key == cur_sample_key
+                        && a.rb_key == cur_rb_key
+                        && a.kv_key == cur_kv_key
+                        && a.global_grid == cur_global_grid
+                        && a.swa_grid == cur_swa_grid
+                        && a.dspark_grids == cur_dspark_grids
+                        && a.begun == ctx.passes_begun() =>
+                {
+                    Some(a.pass.attach(ctx)?)
+                }
+                _ => None,
+            }
+        } else {
+            if let Some(v) = scratch.verify.as_mut() {
+                v.ahead = None;
+            }
+            None
+        };
+
+        let pending_pass = {
+            #[cfg(target_os = "linux")]
+            let attached = ahead_pass;
+            #[cfg(not(target_os = "linux"))]
+            let attached: Option<crate::metal::EncodedPass<'_>> = None;
+
+            if let Some(ep) = attached {
+                ep.commit()?
+            } else {
+                let vs = scratch
+                    .verify
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+                let cp = ctx.begin_concurrent()?;
+                #[cfg(target_os = "linux")]
+                cp.set_short();
+                self.encode_verify_body(
+                    ctx,
+                    &cp,
+                    state,
+                    scratch,
+                    vs,
+                    rows,
+                    pos_before,
+                    params,
+                    step0,
+                    next_drafts,
+                    can_fast_spec,
+                    can_dyn,
+                    use_df2_spec,
+                    n_entries,
+                    max_hist_floats,
+                )?;
+                cp.commit()?
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        if can_dyn
+            && !ctx.profiling()
+            && let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark)
+        {
+            let next_pos_est = pos_before + rows;
+            let ds_cap = ds_state.k_ctx.first().map_or(0, |t| t.shape()[0]);
+            if next_pos_est + rows <= state.capacity
+                && next_pos_est + rows <= ds_cap
+                && self.can_use_dyn_pos_verify(ctx, state, rows, next_pos_est)
+            {
+                let vs = scratch
+                    .verify
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+                let cp = ctx.begin_concurrent()?;
+                cp.set_short();
+                self.encode_verify_body(
+                    ctx,
+                    &cp,
+                    state,
+                    scratch,
+                    vs,
+                    rows,
+                    next_pos_est,
+                    params,
+                    step0,
+                    next_drafts,
+                    true,
+                    true,
+                    false,
+                    n_entries,
+                    max_hist_floats,
+                )?;
+                let detached = cp.end()?.detach();
+                let next_global_grid = ik::attn_mu_split_grid_ex(
+                    next_pos_est,
+                    rows,
+                    false,
+                    self.cfg.window,
+                    use_bk64,
+                );
+                let next_swa_grid = ik::attn_mu_split_grid_ex(
+                    next_pos_est,
+                    rows,
+                    true,
+                    self.cfg.window,
+                    use_bk64,
+                );
+                let next_dspark_grids = ds.split_grids(next_pos_est + rows);
+                if let Some(vs_mut) = scratch.verify.as_mut() {
+                    vs_mut.ahead = Some(VerifyAhead {
+                        pass: detached,
+                        rows,
+                        next_drafts,
+                        sample_key: cur_sample_key,
+                        rb_key: cur_rb_key,
+                        kv_key: cur_kv_key,
+                        global_grid: next_global_grid,
+                        swa_grid: next_swa_grid,
+                        dspark_grids: next_dspark_grids,
+                        begun: ctx.passes_begun(),
+                    });
+                }
+            }
+        }
+
+        pending_pass.wait()?;
+
+        let vs = scratch
+            .verify
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &vs.draws_gpu, rows)?;
+        let spec_fast_accepted =
+            if can_fast_spec { Some(vs.spec_meta.to_u32()?[0] as usize) } else { None };
+
+        if let Some(vs_mut) = scratch.verify.as_mut() {
+            vs_mut.pending = Some(VerifyPending {
+                pos_before,
+                rows,
+                draws: draws.clone(),
+                next_drafts,
+                spec_fast_accepted,
+                verified_dflash2: state.last_draft_dflash2,
+                params: *params,
+            });
+        }
+        state.pos = pos_before + rows;
+        Ok((draws, done))
+    }
+
+    /// Completes a speculative verify step, rolling back short-conv histories
+    /// on mismatch/stop and optionally proposing the next draft block.
+    #[allow(dead_code)]
+    pub(crate) fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2GraphState,
+        scratch: &mut Inkling2GraphScratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        let pending = scratch
+            .verify
+            .as_mut()
+            .and_then(|v| v.pending.take())
+            .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
+        let kept = crate::spec_control::kept_rows(accepted, pending.rows)?;
+        state.last_verified_dflash2 = pending.verified_dflash2;
+        state.last_dflash2_drafts.clear();
+
+        if pending.spec_fast_accepted == Some(accepted)
+            && propose
+            && pending.next_drafts > 0
+            && let (Some(ds), Some(ds_state)) = (&self.dspark, &mut state.dspark)
+        {
+            state.pos = pending.pos_before + kept;
+            ds_state.pos = state.pos;
+            return ds.read_drafts(pending.next_drafts);
+        }
+
+        if (kept < pending.rows || pending.spec_fast_accepted.is_some())
+            && let Some(vs) = &scratch.verify
+        {
+            let row_idx = kept - 1;
+            let hist_len = self.cfg.sconv_l_cache - 1;
+            for (slot, sc_slot) in state.slots.iter_mut().enumerate() {
+                let tr = &vs.trace[slot];
+                let kw = sc_slot.k_hist.shape()[1];
+                let h = sc_slot.attn_hist.shape()[1];
+                let k_bytes = kw * hist_len * 4;
+                let h_bytes = h * hist_len * 4;
+                let k_src = tr[0].view(row_idx * kw, &[hist_len, kw])?;
+                let v_src = tr[1].view(row_idx * kw, &[hist_len, kw])?;
+                let a_src = tr[2].view(row_idx * h, &[hist_len, h])?;
+                let f_src = tr[3].view(row_idx * h, &[hist_len, h])?;
+                host_copy(&k_src, &sc_slot.k_hist, k_bytes);
+                host_copy(&v_src, &sc_slot.v_hist, k_bytes);
+                host_copy(&a_src, &sc_slot.attn_hist, h_bytes);
+                host_copy(&f_src, &sc_slot.ffn_hist, h_bytes);
+            }
+        }
+        state.pos = pending.pos_before + kept;
+        if pending.params.uses_penalties() {
+            scratch.sampler.uncount_rejected(&pending.draws, kept);
+        }
+
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        let has_df2 = self.dflash2.is_some()
+            && state.dflash2.is_some()
+            && scratch.dflash2.is_some();
+        let has_ds = self.dspark.is_some()
+            && state.dspark.is_some()
+            && scratch.dspark_cap.is_some();
+        let do_propose = propose && pending.next_drafts > 0;
+        if let Some(ds_state) = &mut state.dspark {
+            ds_state.ensure_capacity(ctx, pending.pos_before + kept)?;
+        }
+        let mut df2_limit = 0usize;
+        if do_propose {
+            let anchor = pending.draws[accepted];
+            check_tokens(&[anchor], self.cfg.vocab_unpadded)?;
+            if use_df2 && has_df2 {
+                let df = self.dflash2.as_ref().expect("checked");
+                let dsc = scratch.dflash2.as_ref().expect("checked");
+                let vs = scratch
+                    .verify
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+                df2_limit = pending
+                    .next_drafts
+                    .min(df.config.max_drafts())
+                    .min(vs.max_rows - 1);
+                let attn_len = df.config.attn_block_len(df2_limit);
+                let mut block_ids = vec![df.config.mask_token_id; attn_len];
+                block_ids[0] = anchor;
+                dsc.block_ids
+                    .view(0, &[attn_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            } else if has_ds {
+                let ds = self.dspark.as_ref().expect("checked");
+                scratch.stage_tokens(&[anchor])?;
+                ds.prepare_propose(anchor)?;
+            }
+        }
+
+        let ds_drafts = if self.dflash2.is_some() {
+            pending.next_drafts.min(4)
+        } else {
+            pending.next_drafts
+        };
+        if has_df2 || has_ds {
+            let cp = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            cp.set_short();
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                df.materialize_ctx(
+                    ctx,
+                    &cp,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    kept,
+                    crate::kernels::Arg::Const(kept),
+                    pending.pos_before,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+            }
+            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
+                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
+            {
+                ds.encode_inject(
+                    ctx,
+                    &cp,
+                    ds_state,
+                    cap_buf,
+                    scratch.max_rows,
+                    kept,
+                    pending.pos_before,
+                )?;
+            }
+            if do_propose {
+                if use_df2 && df2_limit > 0 {
+                    let dst = state.dflash2.as_ref().expect("checked");
+                    let dsc = scratch.dflash2.as_ref().expect("checked");
+                    let vs = scratch.verify.as_ref().expect("checked");
+                    let rng_step = dst.next_rng_step(df2_limit);
+                    self.encode_dflash2_draft(
+                        ctx,
+                        &cp,
+                        dst,
+                        dsc,
+                        scratch,
+                        vs,
+                        state.pos,
+                        df2_limit,
+                        &pending.params,
+                        rng_step,
+                    )?;
+                } else if let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark)
+                {
+                    cp.memory_barrier()?;
+                    let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
+                    ik::embed(ctx, &cp, &scratch.ids, &self.tok_embd, &anchor_embd, 1)?;
+                    cp.memory_barrier()?;
+                    ik::rms_norm(
+                        ctx,
+                        &cp,
+                        &anchor_embd,
+                        Some(&self.tok_norm),
+                        &anchor_embd,
+                        1,
+                        self.cfg.hidden,
+                        self.cfg.rms_eps,
+                    )?;
+                    cp.memory_barrier()?;
+                    ds.encode_propose(
+                        ctx,
+                        &cp,
+                        ds_state,
+                        &anchor_embd,
+                        self.draft_output_head(),
+                        self.cfg.vocab_unpadded,
+                        state.pos,
+                        ds_drafts,
+                    )?;
+                }
+            }
+            cp.commit_wait()?;
+            if do_propose {
+                if use_df2 && df2_limit > 0 {
+                    let vs = scratch.verify.as_ref().expect("checked");
+                    return self.collect_dflash2_proposals(state, vs, df2_limit);
+                } else if let Some(ds) = &self.dspark {
+                    return ds.read_drafts(ds_drafts);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn collect_dflash2_proposals(
+        &self,
+        state: &mut Inkling2GraphState,
+        vs: &VerifyScratch,
+        limit: usize,
+    ) -> Result<Vec<u32>> {
+        use crate::dflash2::{Proposals, VerifyCost};
+
+        let cost = VerifyCost::INKLING;
+        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
+        Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
+            limit,
+            gate,
+            &mut state.last_dflash2_drafts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dflash2_draft(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &crate::dflash2::DFlash2State,
+        dsc: &crate::dflash2::DFlash2Scratch,
+        sc: &Inkling2GraphScratch,
+        vs: &VerifyScratch,
+        base_pos: usize,
+        limit: usize,
+        params: &SamplingParams,
+        rng_step: usize,
+    ) -> Result<()> {
+        let df = self
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("encode_dflash2_draft without dflash2"))?;
+        let h = self.cfg.hidden;
+        let valid_vocab = self.cfg.vocab_unpadded;
+        let attn_len = df.config.attn_block_len(limit);
+        let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
+        let emb_f32 = sc.dflash2_embed_f32.view(0, &[attn_len * h])?;
+        ik::embed(ctx, pass, &blk_ids, &self.tok_embd, &emb_f32, attn_len)?;
+        pass.memory_barrier()?;
+        ik::rms_norm(
+            ctx,
+            pass,
+            &emb_f32,
+            Some(&self.tok_norm),
+            &emb_f32,
+            attn_len,
+            h,
+            self.cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+        crate::kernels::dflash2::extract_stream0_f32_bf16(
+            ctx, pass, &emb_f32, &x_bf16, attn_len, 1, h,
+        )?;
+        pass.level_barrier(&[&x_bf16])?;
+
+        let pred_hs = df.encode_draft_block_body(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            crate::kernels::Pos::host(base_pos),
+            0,
+            limit,
+            &sc.dflash2_dequant,
+        )?;
+        let head = self.draft_output_head();
+        let head_valid = QWeight {
+            t: head.t.view(0, &[valid_vocab * head.row_bytes])?,
+            ty: head.ty,
+            cols: head.cols,
+            rows: valid_vocab,
+            row_bytes: head.row_bytes,
+            layout: head.layout,
+            mlx: None,
+        };
+        let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
+        if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {
+            let max_wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+            let max_base = crate::kernels::qwen_gguf::GEMV_MAX_ROWS;
+            let probe_m = limit.min(max_wide);
+            let step = if probe_m > max_base
+                && crate::kernels::qwen_gguf::gemv_supports_wide(
+                    ctx,
+                    GgmlType::Q8_0,
+                    h,
+                    valid_vocab,
+                    probe_m,
+                ) {
+                max_wide
+            } else {
+                max_base
+            };
+            for off in (0..limit).step_by(step) {
+                let chunk = (limit - off).min(step);
+                let xv = pred_hs.view(off * h, &[chunk, h])?;
+                let yv = pred_logits.view(off * valid_vocab, &[chunk * valid_vocab])?;
+                crate::kernels::qwen_gguf::gemv_sets(
+                    ctx,
+                    pass,
+                    &xv,
+                    &[(&head_valid, &yv)],
+                    chunk,
+                    h,
+                    None,
+                )?;
+            }
+        } else {
+            let pred_f32 = sc.dflash2_pred_f32.view(0, &[limit * h])?;
+            crate::kernels::dflash2::cast_bf16_to_f32(
+                ctx,
+                pass,
+                &pred_hs,
+                &pred_f32,
+                limit * h,
+            )?;
+            pass.memory_barrier()?;
+            let max_chunk = k::gemv_max_rows(head_valid.ty).max(1);
+            for off in (0..limit).step_by(max_chunk) {
+                let chunk = (limit - off).min(max_chunk);
+                let xv = pred_f32.view(off * h, &[chunk * h])?;
+                let yv = pred_logits.view(off * valid_vocab, &[chunk * valid_vocab])?;
+                k::gemv(ctx, pass, &head_valid, &xv, &yv, chunk)?;
+            }
+        }
+
+        let out_tokens = vs.dflash2_tokens.view(0, &[limit])?;
+        let out_probs = vs.dflash2_probs.view(0, &[limit])?;
+        df.encode_draft_block_tail(
+            ctx,
+            pass,
+            dsc,
+            &pred_hs,
+            &pred_logits,
+            crate::kernels::dflash2::TopkLayout::Full,
+            &dsc.block_ids,
+            limit,
+            params,
+            rng_step,
+            &out_tokens,
+            &out_probs,
+            &vs.draft_dists,
+            &sc.dflash2_dequant,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_verify_body(
         &self,
         ctx: &MetalContext,
         cp: &ComputePass<'_>,
+        state: &Inkling2GraphState,
+        scratch: &Inkling2GraphScratch,
+        vs: &VerifyScratch,
+        rows: usize,
+        pos_est: usize,
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+        can_fast_spec: bool,
+        use_dyn_pos: bool,
+        use_spec: bool,
+        n_entries: usize,
+        max_hist_floats: usize,
+    ) -> Result<()> {
+        let pos_gpu = use_dyn_pos.then_some((&vs.pos_gpu, pos_est));
+        let df_aux =
+            scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
+        let layout = ExecLayout::sequence(state, rows);
+        let mut fp = ForwardPass::Borrowed(cp);
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut fp,
+            &layout,
+            scratch,
+            &scratch.ids,
+            Logits::All,
+            None,
+            self.dspark.is_some(),
+            true,
+            pos_gpu,
+            df_aux,
+        )?;
+        cp.memory_barrier()?;
+        let vocab = self.cfg.vocab_unpadded;
+        if params.is_greedy() && !params.uses_penalties() {
+            ik::argmax_rows(
+                ctx,
+                cp,
+                &vs.logits,
+                &vs.argmax_val,
+                &vs.argmax_idx,
+                &vs.draws_gpu,
+                rows,
+                vocab,
+            )?;
+        } else {
+            for r in 0..rows {
+                let row_logits = vs.logits.view(r * vocab, &[vocab])?;
+                let out = vs.draws_gpu.view(r, &[1])?;
+                if use_spec && r + 1 < rows {
+                    let dist = vs.draft_dists.slot(r)?;
+                    let draft_tok = scratch.ids.view(1 + r, &[1])?;
+                    sample_spec_f32(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        step0 + r,
+                        &dist,
+                        &draft_tok,
+                        &out,
+                    )?;
+                } else if use_dyn_pos {
+                    let step_slot = vs.step_gpu.view(r, &[1])?;
+                    let (sb, so) = step_slot.binding();
+                    sample_f32_dyn(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        Param::Gpu(sb, so),
+                        &out,
+                    )?;
+                } else {
+                    sample_f32(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        step0 + r,
+                        &out,
+                    )?;
+                }
+                if r + 1 < rows {
+                    cp.memory_barrier()?;
+                }
+            }
+        }
+
+        if can_fast_spec
+            && let (Some(ds), Some(ds_state), Some(cap_buf)) =
+                (&self.dspark, &state.dspark, &scratch.dspark_cap)
+        {
+            let pos_param = if use_dyn_pos {
+                let (b, o) = vs.pos_gpu.binding();
+                Param::Gpu(b, o)
+            } else {
+                Param::U32(pos_est as u32)
+            };
+            cp.memory_barrier()?;
+            ik::spec_accept_dyn(
+                ctx,
+                cp,
+                &scratch.ids,
+                &vs.draws_gpu,
+                &vs.spec_meta,
+                ds.best_toks_tensor(),
+                ds.rnn_state_tensor(),
+                rows,
+                pos_param,
+                ds.cfg.markov_rank,
+                ds.cfg.window,
+            )?;
+            cp.memory_barrier()?;
+            let anchor_tok = vs.spec_meta.view(2, &[1])?;
+            let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
+            ik::sconv_rollback(
+                ctx,
+                cp,
+                &vs.spec_meta,
+                &vs.rb_table,
+                rows,
+                self.cfg.sconv_l_cache - 1,
+                n_entries,
+                max_hist_floats,
+            )?;
+            ik::embed(ctx, cp, &anchor_tok, &self.tok_embd, &anchor_embd, 1)?;
+            ds.encode_inject_dynamic(
+                ctx,
+                cp,
+                ds_state,
+                cap_buf,
+                scratch.max_rows,
+                rows,
+                pos_param,
+                &vs.spec_meta,
+            )?;
+            cp.memory_barrier()?;
+            ik::rms_norm(
+                ctx,
+                cp,
+                &anchor_embd,
+                Some(&self.tok_norm),
+                &anchor_embd,
+                1,
+                self.cfg.hidden,
+                self.cfg.rms_eps,
+            )?;
+            cp.memory_barrier()?;
+            ds.encode_propose_dynamic(
+                ctx,
+                cp,
+                ds_state,
+                &anchor_embd,
+                self.draft_output_head(),
+                vocab,
+                pos_est + rows,
+                &vs.spec_meta,
+                next_drafts,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_forward_rows_pass<'a, 'b>(
+        &self,
+        ctx: &'a MetalContext,
+        fp: &mut ForwardPass<'a, 'b>,
         layout: &ExecLayout<'_>,
         sc: &Inkling2GraphScratch,
         ids: &Tensor,
-        compute_logits: bool,
+        logits_mode: Logits,
         out_logits: Option<&Tensor>,
+        capture_dspark: bool,
+        verify_mode: bool,
+        pos_gpu: Option<(&Tensor, usize)>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
         let rows = layout.total_len;
         let sessions = layout.sessions;
@@ -1084,32 +2945,43 @@ impl Inkling2GraphExec {
         );
         if !sessions {
             let st = layout.state_at(0);
+            let pos0 = pos_gpu.map_or(st.pos, |(_, p)| p);
             ensure!(
-                st.pos + rows <= st.capacity,
-                "forward_rows pos {} + {rows} > capacity {}",
-                st.pos,
+                pos0 + rows <= st.capacity,
+                "forward_rows pos {pos0} + {rows} > capacity {}",
                 st.capacity
             );
         }
+        let pos_param = pos_gpu.map(|(t, _)| {
+            let (b, o) = t.binding();
+            Param::Gpu(b, o)
+        });
         let h = self.cfg.hidden;
         let row_elems = rows * h;
 
         // 1. Embedding + token_embd_norm.
-        ik::embed(ctx, cp, ids, &self.tok_embd, &sc.cur, rows)?;
-        cp.memory_barrier()?;
-        ik::rms_norm(
-            ctx,
-            cp,
-            &sc.cur,
-            Some(&self.tok_norm),
-            &sc.cur,
-            rows,
-            h,
-            self.cfg.rms_eps,
-        )?;
-        cp.memory_barrier()?;
+        {
+            let cp = fp.as_pass();
+            ik::embed(ctx, cp, ids, &self.tok_embd, &sc.cur, rows)?;
+            cp.memory_barrier()?;
+            ik::rms_norm(
+                ctx,
+                cp,
+                &sc.cur,
+                Some(&self.tok_norm),
+                &sc.cur,
+                rows,
+                h,
+                self.cfg.rms_eps,
+            )?;
+            cp.memory_barrier()?;
+        }
+
+        let target_layers: &[usize] =
+            self.dspark.as_ref().map_or(&[], |d| d.cfg.target_layers.as_slice());
 
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
+            let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
 
             match plan.loop_action {
@@ -1124,6 +2996,33 @@ impl Inkling2GraphExec {
                     ik::copy_f32(ctx, cp, &sc.prelude_cur, &sc.cur, row_elems)?;
                     cp.memory_barrier()?;
                 }
+            }
+
+            if capture_dspark
+                && let Some(cap_buf) = &sc.dspark_cap
+                && let Some(ti) = target_layers.iter().position(|&l| l == visit_idx)
+            {
+                let dst = cap_buf.view(ti * sc.max_rows * h, &[rows, h])?;
+                ik::copy_f32(ctx, cp, &sc.cur, &dst, row_elems)?;
+            }
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) =
+                    df.config.target_layer_ids.iter().position(|&l| l == visit_idx)
+            {
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    cp,
+                    &sc.cur,
+                    dst_aux,
+                    h,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                cp.level_barrier(&[dst_aux])?;
             }
 
             let layer = &self.layers[ip];
@@ -1642,7 +3541,175 @@ impl Inkling2GraphExec {
             let inp_v = if layer.is_swa && !has_msg { qkv_out_0 } else { qkv_out_2 };
 
             let xb = sc.xb.as_ref();
-            if can_cmat_x3 || can_bf16_x3 {
+            #[cfg(target_os = "linux")]
+            let ane_q_gate_done = if !use_qkv_bf16
+                && fp.is_owned()
+                && let Some(ane) = &self.ane
+                && rows >= ane.min_rows
+                && ane.has_q_gate(ip)
+            {
+                fp.run_ane(|pass, ring| {
+                    ane.run_q_gate(
+                        ctx,
+                        pass,
+                        ring,
+                        |c| c.begin_concurrent(),
+                        ip,
+                        inp_q,
+                        &sc.q,
+                        &sc.attn_gate,
+                        rows,
+                        |p, sub_idx, n_subs| {
+                            if n_subs == 1 {
+                                if layer.is_swa && !has_msg {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.wk, &sc.k_raw),
+                                            (&layer.wv, &sc.v_raw),
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )
+                                } else {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )?;
+                                    if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                                        p.memory_barrier()?;
+                                    }
+                                    if let (Some(kp), Some(vp)) = (
+                                        &layer.attn_k_conv_proj,
+                                        &layer.attn_v_conv_proj,
+                                    ) {
+                                        linear_multi_bx(
+                                            ctx,
+                                            p,
+                                            inp_k,
+                                            xb,
+                                            &[(&layer.wk, &sc.k_raw), (kp, &sc.k_dyn)],
+                                            rows,
+                                        )?;
+                                        if rows > 16
+                                            && ctx.matrix_units()
+                                            && xb.is_some()
+                                        {
+                                            p.memory_barrier()?;
+                                        }
+                                        linear_multi_bx(
+                                            ctx,
+                                            p,
+                                            inp_v,
+                                            xb,
+                                            &[(&layer.wv, &sc.v_raw), (vp, &sc.v_dyn)],
+                                            rows,
+                                        )
+                                    } else {
+                                        linear_bx(
+                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw,
+                                            rows,
+                                        )?;
+                                        if rows > 16
+                                            && ctx.matrix_units()
+                                            && xb.is_some()
+                                        {
+                                            p.memory_barrier()?;
+                                        }
+                                        linear_bx(
+                                            ctx, p, &layer.wv, inp_v, xb, &sc.v_raw,
+                                            rows,
+                                        )
+                                    }
+                                }
+                            } else if sub_idx == 0 {
+                                if layer.is_swa && !has_msg {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.wk, &sc.k_raw),
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )
+                                } else {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )?;
+                                    if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                                        p.memory_barrier()?;
+                                    }
+                                    if let Some(kp) = &layer.attn_k_conv_proj {
+                                        linear_multi_bx(
+                                            ctx,
+                                            p,
+                                            inp_k,
+                                            xb,
+                                            &[(&layer.wk, &sc.k_raw), (kp, &sc.k_dyn)],
+                                            rows,
+                                        )
+                                    } else {
+                                        linear_bx(
+                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw,
+                                            rows,
+                                        )
+                                    }
+                                }
+                            } else if sub_idx == 1 {
+                                if let Some(vp) = &layer.attn_v_conv_proj {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_v,
+                                        xb,
+                                        &[(&layer.wv, &sc.v_raw), (vp, &sc.v_dyn)],
+                                        rows,
+                                    )
+                                } else {
+                                    linear_bx(
+                                        ctx, p, &layer.wv, inp_v, xb, &sc.v_raw, rows,
+                                    )
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                })?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_q_gate_done = false;
+
+            let cp = fp.as_pass();
+            if ane_q_gate_done {
+                // ANE q_gate + concurrent GPU wk/wv/rel/sinks/dyn already ended with a memory barrier.
+            } else if can_cmat_x3 || can_bf16_x3 {
                 let mut proj_sets: [(&QWeight, &Tensor, u8); 8] = [
                     (&layer.wq, &sc.q, 0),
                     (&layer.wk, &sc.k_raw, 1),
@@ -1742,14 +3809,21 @@ impl Inkling2GraphExec {
                     linear_bx(ctx, cp, &layer.wv, inp_v, xb, &sc.v_raw, rows)?;
                 }
             }
-            cp.memory_barrier()?;
+            if !ane_q_gate_done {
+                cp.memory_barrier()?;
+            }
 
+            let tr = if verify_mode {
+                sc.verify.as_ref().map(|v| &v.trace[slot])
+            } else {
+                None
+            };
             let (lf, la) = if layer.is_swa {
                 (0, 0.0)
             } else {
                 (self.cfg.log_scale_floor, self.cfg.log_scale_alpha)
             };
-            let parallel_sconv = rows > 8;
+            let parallel_sconv = rows > 8 && tr.is_none();
             let hist_len = self.cfg.sconv_l_cache - 1;
             let q_w = nh * self.cfg.head_dim;
             let kv_w = nkv * self.cfg.head_dim;
@@ -1787,7 +3861,13 @@ impl Inkling2GraphExec {
                     && if sub <= ATTN_SPLIT_MAX_ROWS { mu || m8 } else { m8_prefill }
             };
             let extent = |pos: usize, sub: usize| {
-                if layer.is_swa { ext } else { ext.min((pos + sub).max(1)) }
+                if layer.is_swa
+                    || (fused(sub) && sub <= ATTN_SPLIT_MAX_ROWS && pos_param.is_some())
+                {
+                    ext
+                } else {
+                    ext.min((pos + sub).max(1))
+                }
             };
 
             let grouped = sessions && rows > 1 && self.cfg.rel_len <= 16;
@@ -1803,8 +3883,8 @@ impl Inkling2GraphExec {
                 let slot_cache = &run.state.slots[slot];
                 let sub_off = run.offset;
                 let sub = run.len;
-                let sub_pos0 = run.state.pos + within;
-                let sub_parallel = sub > 8;
+                let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
+                let sub_parallel = sub > 8 && tr.is_none();
 
                 let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                 let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
@@ -1842,6 +3922,11 @@ impl Inkling2GraphExec {
                         self.cfg.rms_eps,
                     )?;
                 } else {
+                    let kv_pos = if within == 0 {
+                        pos_param.unwrap_or(Param::U32(sub_pos0 as u32))
+                    } else {
+                        Param::U32(sub_pos0 as u32)
+                    };
                     ik::kv_prep_dyn(
                         ctx,
                         cp,
@@ -1855,13 +3940,13 @@ impl Inkling2GraphExec {
                         &slot_cache.v_hist,
                         &slot_cache.k,
                         &slot_cache.v,
-                        None,
-                        None,
+                        tr.map(|t| &t[0]),
+                        tr.map(|t| &t[1]),
                         sub,
                         nkv,
                         self.cfg.sconv_l_cache,
                         layer.is_swa,
-                        Param::U32(sub_pos0 as u32),
+                        kv_pos,
                         slot_cache.slots,
                         self.cfg.qk_clip,
                         self.cfg.rms_eps,
@@ -1940,8 +4025,8 @@ impl Inkling2GraphExec {
                 let slot_cache = &run.state.slots[slot];
                 let sub_off = run.offset;
                 let sub = run.len;
-                let sub_pos0 = run.state.pos + within;
-                let sub_parallel = sub > 8;
+                let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
+                let sub_parallel = sub > 8 && tr.is_none();
 
                 let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
                 let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
@@ -1996,6 +4081,10 @@ impl Inkling2GraphExec {
                             Some(&layer.attn_rel_clip),
                             self.cfg.rel_clip,
                         ));
+                        let mut pos = Param::U32(sub_pos0 as u32);
+                        if within == 0 && rel.is_some() {
+                            pos = pos_param.unwrap_or(pos);
+                        }
                         dispatch(
                             deferred,
                             ctx,
@@ -2013,7 +4102,7 @@ impl Inkling2GraphExec {
                             sub,
                             nh,
                             nkv,
-                            Param::U32(sub_pos0 as u32),
+                            pos,
                             sub_pos0,
                             slot_cache.slots,
                             layer.is_swa,
@@ -2170,6 +4259,39 @@ impl Inkling2GraphExec {
                 cp.memory_barrier()?;
             }
 
+            #[cfg(target_os = "linux")]
+            let ane_wo_done = if !use_wo_bf16
+                && fp.is_owned()
+                && let Some(ane) = &self.ane
+                && rows >= ane.min_rows
+                && ane.has_wo(ip)
+            {
+                fp.run_ane(|pass, ring| {
+                    ane.run_wo(
+                        ctx,
+                        pass,
+                        ring,
+                        |c| c.begin_concurrent(),
+                        ip,
+                        &sc.attn_out,
+                        &sc.wo_out,
+                        rows,
+                        |p, start, count| {
+                            let x_slice =
+                                sc.attn_out.view(start * q_w, &[count, q_w])?;
+                            let y_slice = sc.wo_out.view(start * h, &[count, h])?;
+                            linear_bx(ctx, p, &layer.wo, &x_slice, xb, &y_slice, count)
+                        },
+                    )
+                })?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_wo_done = false;
+
+            let cp = fp.as_pass();
             let slot_cache = &layout.state_at(0).slots[slot];
             let owners = if sessions { rows } else { 1 };
             let histories = |select: fn(&SlotCache) -> &Tensor| {
@@ -2182,7 +4304,8 @@ impl Inkling2GraphExec {
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             #[cfg(target_os = "linux")]
-            let wo_sconv_fused = !use_wo_bf16
+            let wo_sconv_fused = !ane_wo_done
+                && !use_wo_bf16
                 && !parallel_sconv
                 && ik::wo_sconv4_bf16_supported(
                     &layer.wo,
@@ -2190,7 +4313,7 @@ impl Inkling2GraphExec {
                     &layer.attn_post_conv,
                     &slot_cache.attn_hist,
                     &sc.cur,
-                    None,
+                    tr.map(|t| &t[2]),
                     attn_res,
                     rows,
                     h,
@@ -2210,14 +4333,16 @@ impl Inkling2GraphExec {
                         &layer.attn_post_conv,
                         &histories(|c| &c.attn_hist)[..owners],
                         &sc.cur,
-                        None,
+                        tr.map(|t| &t[2]),
                         attn_res,
                         rows,
                         h,
                     )?;
                 }
             } else {
-                if use_wo_bf16 {
+                if ane_wo_done {
+                    // ANE wo + concurrent GPU tail slice already ended with a memory barrier.
+                } else if use_wo_bf16 {
                     let wo_x = sc.xb.as_ref().unwrap().view(0, &[rows, q_w])?;
                     k::gemv_cmat_bf16_sets_x3(
                         ctx,
@@ -2258,7 +4383,7 @@ impl Inkling2GraphExec {
                             None,
                             &run.state.slots[slot].attn_hist,
                             &*run.packed(&sc.cur, h)?,
-                            None,
+                            tr.map(|t| &t[2]),
                             residual.as_deref(),
                             run.len,
                             h,
@@ -2632,7 +4757,7 @@ impl Inkling2GraphExec {
             }
 
             let fuse_decode_sconv4 =
-                (rows == 1 || sessions) && self.cfg.sconv_l_cache == 4;
+                (rows == 1 || sessions) && self.cfg.sconv_l_cache == 4 && tr.is_none();
             let use_scalar_moe = sessions || rows == 1;
             let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
             let grouped_gate = || {
@@ -2813,7 +4938,7 @@ impl Inkling2GraphExec {
                         &layer.ffn_post_conv,
                         &slot_cache.ffn_hist,
                         &sc.cur,
-                        None,
+                        tr.map(|t| &t[3]),
                         Some(&sc.ffn_inp),
                         rows,
                         self.cfg.n_expert_used,
@@ -2884,7 +5009,7 @@ impl Inkling2GraphExec {
                             None,
                             &run.state.slots[slot].ffn_hist,
                             &*run.packed(&sc.cur, h)?,
-                            None,
+                            tr.map(|t| &t[3]),
                             Some(&residual),
                             run.len,
                             h,
@@ -2897,7 +5022,18 @@ impl Inkling2GraphExec {
             }
         }
 
-        if compute_logits {
+        let cp = fp.as_pass();
+        let compute_logits = logits_mode != Logits::None;
+        let df_final_tap = match (&self.dflash2, dflash2_aux) {
+            (Some(df), Some(_)) => {
+                df.config.target_layer_ids.iter().position(|&l| l == self.cfg.n_visits)
+            }
+            _ => None,
+        };
+        let need_final_norm = compute_logits
+            || (capture_dspark && target_layers.contains(&self.cfg.n_visits))
+            || df_final_tap.is_some();
+        if need_final_norm {
             let (off, n_states) = sc.output_ptrs;
             let ptrs = sc.ptrs_table.view(off, &[32])?;
             ik::attn_res_mix_fused(
@@ -2915,43 +5051,102 @@ impl Inkling2GraphExec {
                 1e-6,
                 self.cfg.rms_eps,
             )?;
-            cp.memory_barrier()?;
-            let (count, raw, logits) = if sessions {
-                (rows, &sc.logits_raw, &sc.batch_logits)
-            } else {
-                (1, &sc.logits_raw, out_logits.unwrap_or(&sc.logits))
-            };
-            let input = sc.ffn_normed.view((rows - count) * h, &[count, h])?;
-            if ctx.matrix_units()
-                && self.output.ty == GgmlType::Bf16
-                && self.output.cols.is_multiple_of(64)
-                && count <= 16
-                && let Some(xb) = &sc.xb
-            {
-                let xb_rows = xb.view(0, &[count, h])?;
-                k::to_bf16(ctx, cp, &input, &xb_rows, count * h)?;
+            let cap_final = (capture_dspark
+                && target_layers.contains(&self.cfg.n_visits)
+                && sc.dspark_cap.is_some())
+                || df_final_tap.is_some();
+            if cap_final || compute_logits {
                 cp.memory_barrier()?;
-                k::gemv_cmat_bf16_sets(
+            }
+            if capture_dspark
+                && let Some(cap_buf) = &sc.dspark_cap
+                && let Some(ti) =
+                    target_layers.iter().position(|&l| l == self.cfg.n_visits)
+            {
+                let dst = cap_buf.view(ti * sc.max_rows * h, &[rows, h])?;
+                ik::copy_f32(ctx, cp, &sc.ffn_normed, &dst, row_elems)?;
+            }
+            if let (Some(tap), Some(df), Some((dst_aux, skip, count))) =
+                (df_final_tap, &self.dflash2, dflash2_aux)
+            {
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
                     ctx,
                     cp,
-                    &[(&self.output, raw)],
-                    &xb_rows,
+                    &sc.ffn_normed,
+                    dst_aux,
+                    h,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
                     count,
                 )?;
-            } else {
-                linear(ctx, cp, &self.output, &input, raw, count)?;
+                cp.level_barrier(&[dst_aux])?;
             }
-            cp.memory_barrier()?;
-            ik::softcap(
-                ctx,
-                cp,
-                raw,
-                logits,
-                count,
-                self.cfg.vocab_padded,
-                self.cfg.vocab_unpadded,
-                self.cfg.final_logit_softcapping,
-            )?;
+            if compute_logits {
+                let (count, raw, logits) = match logits_mode {
+                    Logits::All if sessions => (rows, &sc.logits_raw, &sc.batch_logits),
+                    Logits::All if verify_mode => {
+                        let vs = sc.verify.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("verify logits requested without scratch")
+                        })?;
+                        (rows, &vs.logits_raw, &vs.logits)
+                    }
+                    Logits::All => {
+                        if let Some(vs) =
+                            sc.verify.as_ref().filter(|v| rows <= v.max_rows)
+                        {
+                            (rows, &vs.logits_raw, out_logits.unwrap_or(&vs.logits))
+                        } else {
+                            ensure!(
+                                rows <= sc.logits_raw.shape()[0],
+                                "Logits::All rows {rows} exceeds logits_raw capacity {}",
+                                sc.logits_raw.shape()[0]
+                            );
+                            (
+                                rows,
+                                &sc.logits_raw,
+                                out_logits.unwrap_or(&sc.batch_logits),
+                            )
+                        }
+                    }
+                    Logits::Last => {
+                        (1, &sc.logits_raw, out_logits.unwrap_or(&sc.logits))
+                    }
+                    Logits::None => unreachable!(),
+                };
+                let input = sc.ffn_normed.view((rows - count) * h, &[count, h])?;
+                if ctx.matrix_units()
+                    && self.output.ty == GgmlType::Bf16
+                    && self.output.cols.is_multiple_of(64)
+                    && count <= 16
+                    && let Some(xb) = &sc.xb
+                {
+                    let xb_rows = xb.view(0, &[count, h])?;
+                    k::to_bf16(ctx, cp, &input, &xb_rows, count * h)?;
+                    cp.memory_barrier()?;
+                    k::gemv_cmat_bf16_sets(
+                        ctx,
+                        cp,
+                        &[(&self.output, raw)],
+                        &xb_rows,
+                        count,
+                    )?;
+                } else {
+                    linear(ctx, cp, &self.output, &input, raw, count)?;
+                }
+                cp.memory_barrier()?;
+                ik::softcap(
+                    ctx,
+                    cp,
+                    raw,
+                    logits,
+                    count,
+                    self.cfg.vocab_padded,
+                    self.cfg.vocab_unpadded,
+                    self.cfg.final_logit_softcapping,
+                )?;
+            }
         }
 
         Ok(())
@@ -2971,11 +5166,15 @@ struct SlotCache {
 }
 
 /// Snapshot of the live sliding windows and short-convolution histories in disk
-/// order, stored on GPU for single-pass copy transfers.
+/// order, stored on GPU for single-pass copy transfers. The two drafters, when
+/// present, keep their own in-memory state.
 #[derive(Clone)]
 pub(crate) struct Inkling2GraphSnapshot {
     pos: usize,
     recurrent: Tensor,
+    dspark_f_rnn: Option<Tensor>,
+    dspark_pos: usize,
+    dflash2: Option<Rc<crate::dflash2::DFlash2Snapshot>>,
 }
 
 impl Inkling2GraphSnapshot {
@@ -2986,12 +5185,18 @@ impl Inkling2GraphSnapshot {
 
     /// Snapshot payload size in bytes.
     pub(crate) fn bytes(&self) -> usize {
-        self.recurrent.byte_len()
+        let ds = self.dspark_f_rnn.as_ref().map_or(0, Tensor::byte_len);
+        let df2 = self.dflash2.as_ref().map_or(0, |d| d.bytes());
+        self.recurrent.byte_len() + ds + df2
     }
 
     /// Disk serialization segment layout matching
     /// [`Inkling2GraphState::live_layout`].
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dspark_f_rnn.is_none() && self.dflash2.is_none(),
+            "Inkling assistant state cannot be persisted"
+        );
         Ok(checkpoint::layout(self.pos, [&self.recurrent]))
     }
 }
@@ -3001,15 +5206,22 @@ enum Transfer {
     Restore,
 }
 
-/// Per-session KV caches, short-convolution histories, and sequence position
-/// for [`Inkling2GraphExec`].
+/// Per-session KV caches, short-convolution histories, drafter state, and
+/// sequence position for [`Inkling2GraphExec`].
 pub(crate) struct Inkling2GraphState {
+    id: u64,
     pub(crate) pos: usize,
     pub(crate) capacity: usize,
     max_capacity: usize,
     slots: Vec<SlotCache>,
     window: usize,
     histories: Tensor,
+    dspark: Option<DsparkState>,
+    dflash2: Option<crate::dflash2::DFlash2State>,
+    hybrid: Option<crate::dflash2::HybridDrafter>,
+    last_draft_dflash2: bool,
+    last_verified_dflash2: bool,
+    last_dflash2_drafts: Vec<u32>,
 }
 
 impl Inkling2GraphState {
@@ -3070,14 +5282,32 @@ impl Inkling2GraphState {
             });
         }
         debug_assert_eq!(cursor, size);
+        static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             pos: 0,
             capacity: cap,
             max_capacity: max_cap,
             window: cfg.window,
             histories,
             slots,
+            dspark: None,
+            dflash2: None,
+            hybrid: None,
+            last_draft_dflash2: false,
+            last_verified_dflash2: false,
+            last_dflash2_drafts: Vec::new(),
         })
+    }
+
+    fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        match &self.hybrid {
+            Some(h) => h.active() == crate::dflash2::DrafterKind::DFlash2,
+            None => true,
+        }
     }
 
     fn recurrent_ranges(
@@ -3132,12 +5362,28 @@ impl Inkling2GraphState {
     /// Advances the position cursor after a committed GPU pass.
     pub(crate) fn advance(&mut self, n: usize) {
         self.pos += n;
+        if let Some(h) = &self.hybrid {
+            h.invalidate_mtp();
+        }
     }
 
-    /// Resets the state to position 0 and clears all short-convolution histories.
+    /// Resets the state to position 0 and clears all short-convolution
+    /// histories and drafter states.
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pos = 0;
         self.histories.zero_fill();
+        if let Some(ds) = &mut self.dspark {
+            ds.reset();
+        }
+        if let Some(d) = &self.dflash2 {
+            d.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.last_dflash2_drafts.clear();
         Ok(())
     }
 
@@ -3218,22 +5464,44 @@ impl Inkling2GraphState {
             }
         }
         self.capacity = new_cap;
+        if let Some(ds) = &mut self.dspark {
+            ds.ensure_capacity(ctx, new_cap)?;
+        }
         Ok(())
     }
 
     /// Total live GPU bytes owned by this state.
     pub(crate) fn bytes(&self) -> usize {
-        self.histories.byte_len()
-            + self.slots.iter().map(|s| s.k.byte_len() + s.v.byte_len()).sum::<usize>()
+        let slots_bytes = self.histories.byte_len()
+            + self.slots.iter().map(|s| s.k.byte_len() + s.v.byte_len()).sum::<usize>();
+        let ds_bytes: usize = self.dspark.as_ref().map_or(0, |ds| {
+            ds.k_ctx.iter().map(Tensor::byte_len).sum::<usize>()
+                + ds.v_ctx.iter().map(Tensor::byte_len).sum::<usize>()
+                + ds.f_rnn_last.byte_len()
+        });
+        let df2_bytes = self.dflash2.as_ref().map_or(0, |d| d.bytes());
+        slots_bytes + ds_bytes + df2_bytes
     }
 
-    /// Captures a snapshot of all sliding-window rings and short-conv histories
-    /// at `self.pos`.
+    /// Captures a snapshot of all sliding-window rings, short-conv histories,
+    /// and drafter states at `self.pos`.
     pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<Inkling2GraphSnapshot> {
         let size = self.recurrent_ranges(self.pos).map(|(_, _, n)| n).sum();
         let recurrent = Tensor::uninit(ctx, &[size], DType::I8)?;
         self.transfer_recurrent(ctx, self.pos, &recurrent, Transfer::Save)?;
-        Ok(Inkling2GraphSnapshot { pos: self.pos, recurrent })
+        let (dspark_f_rnn, dspark_pos) = match &self.dspark {
+            Some(ds) => (Some(clone_tensor(ctx, &ds.f_rnn_last)?), ds.pos),
+            None => (None, 0),
+        };
+        let dflash2 =
+            self.dflash2.as_ref().map(|d| d.snapshot(ctx).map(Rc::new)).transpose()?;
+        Ok(Inkling2GraphSnapshot {
+            pos: self.pos,
+            recurrent,
+            dspark_f_rnn,
+            dspark_pos,
+            dflash2,
+        })
     }
 
     /// Short-conv histories cannot be reconstructed at arbitrary past positions.
@@ -3251,8 +5519,8 @@ impl Inkling2GraphState {
         false
     }
 
-    /// Restores sliding-window rings, short-conv histories, and position from
-    /// `snapshot`.
+    /// Restores sliding-window rings, short-conv histories, drafter states,
+    /// and position from `snapshot`.
     pub(crate) fn restore(
         &mut self,
         ctx: &MetalContext,
@@ -3265,13 +5533,30 @@ impl Inkling2GraphState {
             &snapshot.recurrent,
             Transfer::Restore,
         )?;
+        if let (Some(ds), Some(f_src)) = (&mut self.dspark, &snapshot.dspark_f_rnn) {
+            host_copy(f_src, &ds.f_rnn_last, f_src.byte_len());
+            ds.pos = snapshot.dspark_pos;
+        }
+        if let (Some(dst), Some(df_snap)) = (&mut self.dflash2, &snapshot.dflash2) {
+            dst.restore(ctx, df_snap)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+        }
         self.pos = snapshot.pos;
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.last_dflash2_drafts.clear();
         Ok(())
     }
 
     /// Disk serialization layout of the live sliding-window rings and
     /// short-conv histories.
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dspark.is_none() && self.dflash2.is_none(),
+            "Inkling assistant state cannot be persisted"
+        );
         let mut out = checkpoint::layout(self.pos, []);
         out.extend(
             self.recurrent_ranges(self.pos)
@@ -3295,8 +5580,8 @@ impl Inkling2GraphState {
         Ok(())
     }
 
-    /// Copies the first `tokens` global KV rows from `from` into `self` and
-    /// sets `self.pos = tokens`.
+    /// Copies the first `tokens` global KV rows (and drafter context) from
+    /// `from` into `self` and sets `self.pos = tokens`.
     pub(crate) fn copy_prefix_from(
         &mut self,
         ctx: &MetalContext,
@@ -3316,7 +5601,36 @@ impl Inkling2GraphState {
                 host_copy(&src.v, &dst.v, bytes);
             }
         }
+        if let (Some(dst_ds), Some(src_ds)) = (&mut self.dspark, &from.dspark) {
+            let ds_tokens = tokens.min(src_ds.pos);
+            dst_ds.ensure_capacity(ctx, ds_tokens)?;
+            let bytes = ds_tokens * dst_ds.kv_w * 2;
+            if bytes > 0 {
+                for l in 0..dst_ds.k_ctx.len() {
+                    host_copy(&src_ds.k_ctx[l], &dst_ds.k_ctx[l], bytes);
+                    host_copy(&src_ds.v_ctx[l], &dst_ds.v_ctx[l], bytes);
+                }
+            }
+            host_copy(
+                &src_ds.f_rnn_last,
+                &dst_ds.f_rnn_last,
+                src_ds.f_rnn_last.byte_len(),
+            );
+            dst_ds.pos = ds_tokens;
+        }
+        if let (Some(dst_df), Some(src_df)) = (&mut self.dflash2, &from.dflash2) {
+            dst_df.copy_from(ctx, src_df)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+            if let Some(src_h) = &from.hybrid {
+                h.set_mtp_valid(src_h.mtp_valid());
+            }
+        }
         self.pos = tokens;
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.last_dflash2_drafts.clear();
         Ok(())
     }
 }
@@ -3333,6 +5647,8 @@ pub(crate) struct Inkling2GraphScratch {
     pub(crate) batch_draws: Tensor,
     pub(crate) sampler: SamplerScratch,
     pub(crate) session_samplers: Vec<SamplerScratch>,
+    dspark_cap: Option<Tensor>,
+    verify: Option<VerifyScratch>,
     cur: Tensor,
     inp_sa: Tensor,
     ffn_inp: Tensor,
@@ -3375,6 +5691,10 @@ pub(crate) struct Inkling2GraphScratch {
     xb: Option<Tensor>,
     moe_mid_bf16: Option<Tensor>,
     moe_group_tiles: Option<Tensor>,
+    dflash2: Option<crate::dflash2::DFlash2Scratch>,
+    dflash2_dequant: Tensor,
+    dflash2_embed_f32: Tensor,
+    dflash2_pred_f32: Tensor,
     vocab: usize,
 }
 
@@ -3520,6 +5840,53 @@ impl Inkling2GraphScratch {
             (None, None)
         };
 
+        let dspark_cap = if let Some(ds) = &exec.dspark {
+            Some(Tensor::zeros(ctx, &[ds.cfg.target_layers.len(), r, h], DType::F32)?)
+        } else {
+            None
+        };
+
+        let verify = if (exec.dspark.is_some() || exec.dflash2.is_some())
+            && exec.drafts > 0
+        {
+            let mv = (1 + exec.drafts).min(r);
+            let hist_len = cfg.sconv_l_cache - 1;
+            let mut trace = Vec::with_capacity(cfg.n_visits);
+            for slot in 0..cfg.n_visits {
+                let p = cfg.phys_of_slot(slot);
+                let kw = cfg.kv_width(p);
+                let tr_rows = mv + hist_len - 1;
+                trace.push([
+                    Tensor::zeros(ctx, &[tr_rows, kw], DType::F32)?,
+                    Tensor::zeros(ctx, &[tr_rows, kw], DType::F32)?,
+                    Tensor::zeros(ctx, &[tr_rows, h], DType::F32)?,
+                    Tensor::zeros(ctx, &[tr_rows, h], DType::F32)?,
+                ]);
+            }
+            Some(VerifyScratch {
+                max_rows: mv,
+                logits_raw: Tensor::zeros(ctx, &[mv, cfg.vocab_padded], DType::F32)?,
+                logits: Tensor::zeros(ctx, &[mv, cfg.vocab_unpadded], DType::F32)?,
+                draws_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
+                argmax_val: Tensor::zeros(ctx, &[mv, 64], DType::F32)?,
+                argmax_idx: Tensor::zeros(ctx, &[mv, 64], DType::U32)?,
+                spec_meta: Tensor::zeros(ctx, &[6], DType::U32)?,
+                pos_gpu: Tensor::zeros(ctx, &[1], DType::U32)?,
+                step_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
+                rb_table: Tensor::zeros(ctx, &[cfg.n_visits * 4 * 6], DType::U32)?,
+                rb_key: (0, 0),
+                trace,
+                draft_dists: DraftDists::new(ctx, mv.saturating_sub(1).max(1))?,
+                dflash2_tokens: Tensor::zeros(ctx, &[mv], DType::U32)?,
+                dflash2_probs: Tensor::zeros(ctx, &[mv], DType::F32)?,
+                pending: None,
+                #[cfg(target_os = "linux")]
+                ahead: None,
+            })
+        } else {
+            None
+        };
+
         let out_rows = exec.max_batch_rows().clamp(1, r);
         let batch_logits =
             Tensor::zeros(ctx, &[out_rows, cfg.vocab_unpadded], DType::F32)?;
@@ -3533,6 +5900,8 @@ impl Inkling2GraphScratch {
             batch_draws: Tensor::zeros(ctx, &[out_rows], DType::U32)?,
             sampler: SamplerScratch::new(ctx, cfg.vocab_unpadded)?,
             session_samplers: Vec::new(),
+            dspark_cap,
+            verify,
             cur,
             inp_sa: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             ffn_inp: Tensor::zeros(ctx, &[r, h], DType::F32)?,
@@ -3596,6 +5965,34 @@ impl Inkling2GraphScratch {
             xb,
             moe_mid_bf16,
             moe_group_tiles,
+            dflash2: exec
+                .dflash2
+                .as_ref()
+                .map(|df| {
+                    let mv = (1 + exec.drafts).clamp(1, r);
+                    crate::dflash2::DFlash2Scratch::new_with_prefill_cap(
+                        ctx, &df.config, r, mv, None,
+                    )
+                })
+                .transpose()?,
+            dflash2_dequant: Tensor::zeros(
+                ctx,
+                &[exec
+                    .dflash2
+                    .as_ref()
+                    .map_or(2, |df| df.config.dequant_scratch_elems(r))],
+                DType::BF16,
+            )?,
+            dflash2_embed_f32: Tensor::zeros(
+                ctx,
+                &[exec.dflash2.as_ref().map_or(1, |df| df.config.block_size * h)],
+                DType::F32,
+            )?,
+            dflash2_pred_f32: Tensor::zeros(
+                ctx,
+                &[exec.dflash2.as_ref().map_or(1, |df| df.config.block_size * h)],
+                DType::F32,
+            )?,
             vocab: cfg.vocab_unpadded,
         })
     }

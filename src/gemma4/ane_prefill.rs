@@ -78,6 +78,18 @@ pub struct DenseFfnState {
     handle: AneKickHandle,
 }
 
+/// Borrowed per-layer dense projection weights needed to compile Gemma 4 ANE
+/// prefill programs (decoupled from `super::model::LayerW`).
+pub(crate) struct Gemma4AneLayerWeights<'a> {
+    pub q: &'a crate::kernels::glm53::QWeight,
+    pub k: Option<&'a crate::kernels::glm53::QWeight>,
+    pub v: Option<&'a crate::kernels::glm53::QWeight>,
+    pub o: &'a crate::kernels::glm53::QWeight,
+    pub gate: &'a crate::kernels::glm53::QWeight,
+    pub up: &'a crate::kernels::glm53::QWeight,
+    pub down: &'a crate::kernels::glm53::QWeight,
+}
+
 /// Per-layer ANE programs for Gemma 4 prefill.
 pub struct Gemma4AnePrefill {
     pub chunk_m: usize,
@@ -112,6 +124,30 @@ impl Gemma4AnePrefill {
         ctx: &MetalContext,
         cfg: &Config,
         model_layers: &[LayerW],
+        max_ane_bytes: Option<u64>,
+    ) -> Result<Option<Self>> {
+        let refs: Vec<Gemma4AneLayerWeights<'_>> = model_layers
+            .iter()
+            .map(|lw| Gemma4AneLayerWeights {
+                q: &lw.q,
+                k: lw.k.as_ref(),
+                v: lw.v.as_ref(),
+                o: &lw.o,
+                gate: &lw.gate,
+                up: &lw.up,
+                down: &lw.down,
+            })
+            .collect();
+        Self::maybe_load_from(ctx, cfg, &refs, max_ane_bytes)
+    }
+
+    /// Like [`Self::maybe_load`], taking borrowed [`Gemma4AneLayerWeights`] so
+    /// Graph IR executors can reuse ANE prefill without depending on
+    /// `Gemma4Model`.
+    pub(crate) fn maybe_load_from(
+        ctx: &MetalContext,
+        cfg: &Config,
+        model_layers: &[Gemma4AneLayerWeights<'_>],
         max_ane_bytes: Option<u64>,
     ) -> Result<Option<Self>> {
         let n_layer = cfg.n_layer.min(model_layers.len());
@@ -184,9 +220,9 @@ impl Gemma4AnePrefill {
                     continue;
                 }
                 let (Ok(wg), Ok(wu), Ok(wd)) = (
-                    dequant_qweight_f32(&lw.gate),
-                    dequant_qweight_f32(&lw.up),
-                    dequant_qweight_f32(&lw.down),
+                    dequant_qweight_f32(lw.gate),
+                    dequant_qweight_f32(lw.up),
+                    dequant_qweight_f32(lw.down),
                 ) else {
                     continue;
                 };
@@ -222,16 +258,15 @@ impl Gemma4AnePrefill {
                 }
                 let qw = lw.q.rows;
                 let fuse_k = lw.v.is_some() && lw.k.is_some();
-                let qk_out =
-                    if fuse_k { qw + lw.k.as_ref().map_or(0, |k| k.rows) } else { qw };
+                let qk_out = if fuse_k { qw + lw.k.map_or(0, |k| k.rows) } else { qw };
                 let qk = ProgramShape::linear(chunk_m, h, qk_out);
                 let mut qk_lin = None;
                 if lw.q.cols == h {
                     if !loader.budget.fits(qk.peak(quant, true)) {
                         loader.stopped = true;
-                    } else if let Ok(mut w_qk) = dequant_qweight_f32(&lw.q) {
+                    } else if let Ok(mut w_qk) = dequant_qweight_f32(lw.q) {
                         let ok_k = if fuse_k {
-                            if let Some(kw) = &lw.k
+                            if let Some(kw) = lw.k
                                 && kw.cols == h
                                 && let Ok(wk) = dequant_qweight_f32(kw)
                             {
@@ -258,7 +293,7 @@ impl Gemma4AnePrefill {
                     let o = ProgramShape::linear(o_chunk_m, qw, h);
                     if !loader.budget.fits(o.peak(quant, true)) {
                         loader.stopped = true;
-                    } else if let Ok(w_o) = dequant_qweight_f32(&lw.o)
+                    } else if let Ok(w_o) = dequant_qweight_f32(lw.o)
                         && let Ok(hwx) = compile_weights_with_bias(
                             chip, quant, o_chunk_m, qw, h, &w_o, None,
                         )

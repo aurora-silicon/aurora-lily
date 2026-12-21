@@ -35,11 +35,36 @@ pub(crate) const PREFILL_CHUNK: usize = 256;
 
 /// Maximum concurrent session rows supported by
 /// [`LoadedGraph::forward_layout_pass`] with [`LogitsMode::All`]. Bounded by
-/// both [`qwen_gguf::GEMV_MAX_ROWS_CMAT`] and [`PREFILL_CHUNK`] so multi-row
-/// batch decode and `lm_head` stay on the fast GPU GEMV path.
-pub(crate) const MAX_BATCH_ROWS: usize = crate::engine::scheduling::DEFAULT_MAX_BATCH;
+/// both [`qwen_gguf::GEMV_MAX_ROWS_WIDE`] (8, enabling 1+7 DFlash2 verification
+/// and multi-agent packed verification batches) and [`PREFILL_CHUNK`] so
+/// multi-row batch decode and `lm_head` stay on the fast GPU GEMV path.
+pub(crate) const MAX_BATCH_ROWS: usize = qwen_gguf::GEMV_MAX_ROWS_WIDE;
 const _: () = assert!(MAX_BATCH_ROWS <= qwen_gguf::GEMV_MAX_ROWS_CMAT);
 const _: () = assert!(MAX_BATCH_ROWS <= PREFILL_CHUNK);
+
+/// Optional loader flags for [`LoadedGraph::load_gguf_with_options`].
+#[derive(Clone, Debug)]
+pub(crate) struct GraphLoadOptions {
+    /// Path to a DFlash / DFlash2 draft checkpoint directory, if requested.
+    pub(crate) dflash2: Option<std::path::PathBuf>,
+    /// Maximum speculative draft depth requested (`0` disables DFlash2 loading).
+    pub(crate) draft_depth: usize,
+    /// Whether the model runs under a tight memory limit (selects compact DFlash2 pack).
+    pub(crate) constrained_memory: bool,
+    /// Enable ANE prefill offload for dense `qwen35` GGUFs on non-matrix-unit Linux GPUs.
+    pub(crate) enable_ane: bool,
+}
+
+impl Default for GraphLoadOptions {
+    fn default() -> Self {
+        Self {
+            dflash2: None,
+            draft_depth: 0,
+            constrained_memory: false,
+            enable_ane: true,
+        }
+    }
+}
 
 /// One contiguous session slice packed inside a [`LoadedGraph::forward_layout_pass`] batch.
 pub(crate) struct SessionRun<'s> {
@@ -487,6 +512,15 @@ fn collect_act_slots(
     slots.into_iter().collect()
 }
 
+/// Saved GDN state buffers used for O(1) swap rollback after a rejected
+/// speculative verify pass. Allocated lazily only when speculation runs so
+/// non-speculative sessions keep their original memory footprint.
+struct GdnRollbackAlt {
+    state: Tensor,
+    conv: Tensor,
+    conv_bf16: Option<Tensor>,
+}
+
 /// Per-layer recurrent state for a [`GraphOp::GdnBlock`] layer.
 pub(crate) struct GdnState {
     /// FP32 recurrent state `[v_heads, head_dim, head_dim]`.
@@ -497,6 +531,7 @@ pub(crate) struct GdnState {
     /// BF16 causal conv window `[qkv_dim, 3]` channel-major for `kernels::gdn`
     /// when `head_dim == 128 && conv_kernel == 4`.
     pub(crate) conv_bf16: Option<Tensor>,
+    alt: Option<Box<GdnRollbackAlt>>,
     pub(crate) qkv_dim: usize,
     pub(crate) conv_len: usize,
     pub(crate) v_heads: usize,
@@ -521,11 +556,58 @@ impl GdnState {
             state: Tensor::zeros(ctx, &[v_heads, head_dim, head_dim], DType::F32)?,
             conv: Tensor::zeros(ctx, &[qkv_dim, conv_len.max(1)], DType::F32)?,
             conv_bf16,
+            alt: None,
             qkv_dim,
             conv_len,
             v_heads,
             head_dim,
         })
+    }
+
+    /// Ensures rollback snapshot buffers are allocated for speculative verify.
+    pub(crate) fn ensure_rollback_alt(&mut self, ctx: &MetalContext) -> Result<()> {
+        if self.alt.is_some() {
+            return Ok(());
+        }
+        let conv_bf16 = if self.conv_bf16.is_some() {
+            Some(Tensor::zeros(ctx, &[self.qkv_dim, 3], DType::BF16)?)
+        } else {
+            None
+        };
+        self.alt = Some(Box::new(GdnRollbackAlt {
+            state: Tensor::zeros(
+                ctx,
+                &[self.v_heads, self.head_dim, self.head_dim],
+                DType::F32,
+            )?,
+            conv: Tensor::zeros(
+                ctx,
+                &[self.qkv_dim, self.conv_len.max(1)],
+                DType::F32,
+            )?,
+            conv_bf16,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn has_rollback_alt(&self) -> bool {
+        self.alt.is_some()
+    }
+
+    /// Swaps the live state with the saved post-row-0 snapshot in O(1).
+    /// Returns `true` if a rollback snapshot buffer was present.
+    pub(crate) fn take_rollback_snapshot(&mut self) -> bool {
+        let Some(alt) = self.alt.as_mut() else {
+            return false;
+        };
+        std::mem::swap(&mut self.state, &mut alt.state);
+        std::mem::swap(&mut self.conv, &mut alt.conv);
+        if let (Some(live_cb), Some(alt_cb)) =
+            (self.conv_bf16.as_mut(), alt.conv_bf16.as_mut())
+        {
+            std::mem::swap(live_cb, alt_cb);
+        }
+        true
     }
 
     pub(crate) fn state_tensor(&self) -> &Tensor {
@@ -553,9 +635,15 @@ impl GdnState {
     }
 
     pub(crate) fn bytes(&self) -> usize {
+        let alt_bytes = self.alt.as_ref().map_or(0, |a| {
+            a.state.byte_len()
+                + a.conv.byte_len()
+                + a.conv_bf16.as_ref().map_or(0, Tensor::byte_len)
+        });
         self.state.byte_len()
             + self.conv.byte_len()
             + self.conv_bf16.as_ref().map_or(0, Tensor::byte_len)
+            + alt_bytes
     }
 
     pub(crate) fn snapshot_host(&self) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -915,6 +1003,301 @@ impl MoeScratch {
     }
 }
 
+/// Complementary GPU slice weights when a dense ANE FFN layer splits its
+/// intermediate channels (`ane.i_gpu > 0`).
+#[cfg(target_os = "linux")]
+struct AneGpuFfnSlice {
+    gate: QWeight,
+    up: QWeight,
+    down: QWeight,
+    i_gpu: usize,
+}
+
+/// F32 staging buffers used by Linux ANE dense FFN and mixer prefill
+/// (allocated only when [`LoadedGraph::ane_ffn`] is `Some`).
+#[cfg(target_os = "linux")]
+struct AneExecScratch {
+    xn_f32: Tensor,
+    sout_f32: Tensor,
+    /// F32 GDN output staging (`[chunk_m, max_v_dim]`) so ANE `ssm_out`
+    /// reads `qwen36::gdn`'s F32 output directly without a BF16 round-trip.
+    gdn_y_f32: Option<Tensor>,
+    /// F32 attention projection staging for ANE mixer offload.
+    attn_qg_f32: Option<Tensor>,
+    attn_k_f32: Option<Tensor>,
+    attn_v_f32: Option<Tensor>,
+    attn_y_f32: Option<Tensor>,
+    split_g: Option<Tensor>,
+    split_u: Option<Tensor>,
+    split_act: Option<Tensor>,
+    split_out_bf16: Option<Tensor>,
+}
+
+/// Borrowed Linux ANE mixer execution context passed into [`run_gdn_block_layout`].
+#[cfg(target_os = "linux")]
+struct AneGdnCtx<'s, 'r> {
+    ane: &'s crate::ane_ffn::AneDenseFfn,
+    layer_idx: usize,
+    ring: &'s mut crate::ane_ffn::PendingRing<'r>,
+    scratch: &'s AneExecScratch,
+}
+
+/// Per-layer tiled GDN inputs captured during speculative verify so accepted
+/// draft rows `1..=accepted` can be replayed after rollback without re-running
+/// the trunk projections.
+struct GdnLayerReplayBuf {
+    qkv_f32: Tensor,
+    gate_f32: Tensor,
+    alpha_f32: Tensor,
+    beta_f32: Tensor,
+}
+
+/// Reusable GDN replay workspace sized for `MAX_BATCH_ROWS`.
+pub(crate) struct GdnReplayScratch {
+    layers: Vec<Option<GdnLayerReplayBuf>>,
+    #[cfg(target_os = "linux")]
+    replay_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    replay_ptrs_cache: std::sync::Mutex<Vec<u64>>,
+}
+
+impl GdnReplayScratch {
+    fn new(ctx: &MetalContext, graph: &LoadedGraph) -> Result<Self> {
+        let mut layers = Vec::with_capacity(graph.gdn_shapes.len());
+        let mut gdn_idx = 0usize;
+        let mut tiled_count = 0usize;
+        for layer in &graph.layers {
+            for op in &layer.ops {
+                if let LoadedOp::GdnBlock { gdn, .. } = op {
+                    if gdn.tiled_key_heads
+                        && gdn.head_dim == qwen36::GDN_DIM
+                        && gdn.conv_kernel == 4
+                    {
+                        let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
+                        let v_dim = gdn.v_heads * gdn.head_dim;
+                        layers.push(Some(GdnLayerReplayBuf {
+                            qkv_f32: Tensor::zeros(
+                                ctx,
+                                &[MAX_BATCH_ROWS * qkv_dim],
+                                DType::F32,
+                            )?,
+                            gate_f32: Tensor::zeros(
+                                ctx,
+                                &[MAX_BATCH_ROWS * v_dim],
+                                DType::F32,
+                            )?,
+                            alpha_f32: Tensor::zeros(
+                                ctx,
+                                &[MAX_BATCH_ROWS * gdn.v_heads],
+                                DType::F32,
+                            )?,
+                            beta_f32: Tensor::zeros(
+                                ctx,
+                                &[MAX_BATCH_ROWS * gdn.v_heads],
+                                DType::F32,
+                            )?,
+                        }));
+                        tiled_count += 1;
+                    } else {
+                        layers.push(None);
+                    }
+                    gdn_idx += 1;
+                }
+            }
+        }
+        debug_assert_eq!(gdn_idx, graph.gdn_shapes.len());
+        #[cfg(target_os = "linux")]
+        let replay_ptrs = Tensor::zeros(
+            ctx,
+            &[(tiled_count.max(1)) * qwen36::GDN_REPLAY_PTRS_PER_LAYER * 2],
+            DType::U32,
+        )?;
+        Ok(Self {
+            layers,
+            #[cfg(target_os = "linux")]
+            replay_ptrs,
+            #[cfg(target_os = "linux")]
+            replay_ptrs_cache: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// Pending speculative verify state recorded between [`LoadedGraph::verify`]
+/// and [`LoadedGraph::finish_speculation`].
+pub(crate) struct VerifiedGraphRows {
+    pub(crate) pos: usize,
+    pub(crate) rows: usize,
+    pub(crate) draws: Vec<u32>,
+    pub(crate) next_drafts: usize,
+    pub(crate) params: crate::kernels::sample::SamplingParams,
+    pub(crate) step0: usize,
+    pub(crate) had_gdn_snapshot: bool,
+}
+
+/// Per-session speculative decoding state (DFlash2 KV rings + staged drafts).
+pub(crate) struct GraphSpecState {
+    dflash2: Option<crate::dflash2::DFlash2State>,
+    last_drafts: Vec<u32>,
+    pending: Option<VerifiedGraphRows>,
+}
+
+impl GraphSpecState {
+    pub(crate) fn new(ctx: &MetalContext, graph: &LoadedGraph) -> Result<Self> {
+        let dflash2 = graph
+            .dflash2
+            .as_ref()
+            .map(|df| crate::dflash2::DFlash2State::new(ctx, &df.config))
+            .transpose()?;
+        Ok(Self { dflash2, last_drafts: Vec::new(), pending: None })
+    }
+
+    pub(crate) fn dflash2_state(&self) -> Option<&crate::dflash2::DFlash2State> {
+        self.dflash2.as_ref()
+    }
+
+    pub(crate) fn dflash2_state_mut(
+        &mut self,
+    ) -> Option<&mut crate::dflash2::DFlash2State> {
+        self.dflash2.as_mut()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        if let Some(d) = &self.dflash2 {
+            d.reset();
+        }
+        self.last_drafts.clear();
+        self.pending = None;
+    }
+
+    pub(crate) fn reset_rng(&self) {
+        if let Some(d) = &self.dflash2 {
+            d.reset_rng();
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.dflash2.as_ref().map_or(0, |d| d.bytes())
+    }
+
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        graph: &LoadedGraph,
+        tokens: usize,
+        pos: usize,
+    ) -> Result<()> {
+        if let (Some(df), Some(dst)) = (&graph.dflash2, &mut self.dflash2) {
+            dst.ensure_full_capacity(ctx, &df.config, tokens, pos)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        ctx: &MetalContext,
+    ) -> Result<Option<crate::dflash2::DFlash2Snapshot>> {
+        self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        ctx: &MetalContext,
+        snap: Option<&crate::dflash2::DFlash2Snapshot>,
+    ) -> Result<()> {
+        ensure!(
+            self.dflash2.is_some() == snap.is_some(),
+            "GraphSpecState DFlash2 snapshot mismatch"
+        );
+        if let (Some(dst), Some(s)) = (&mut self.dflash2, snap) {
+            dst.restore(ctx, s)?;
+        }
+        self.last_drafts.clear();
+        self.pending = None;
+        Ok(())
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn clear_last_drafts(&mut self) {
+        self.last_drafts.clear();
+    }
+}
+
+/// Reusable speculative decoding scratch workspace (sized for `MAX_BATCH_ROWS`).
+pub(crate) struct GraphSpecScratch {
+    pub(crate) verify_rows: usize,
+    pub(crate) tokens: Tensor,
+    pub(crate) spec_tokens: Tensor,
+    pub(crate) draws: Tensor,
+    pub(crate) draft_tokens: Tensor,
+    pub(crate) draft_probs: Tensor,
+    pub(crate) draft_dists: crate::kernels::sample::DraftDists,
+    pub(crate) copy_drafts: Vec<u32>,
+    dflash2: Option<crate::dflash2::DFlash2Scratch>,
+    dflash2_dequant: Tensor,
+    gdn_replay: Option<GdnReplayScratch>,
+}
+
+impl GraphSpecScratch {
+    pub(crate) fn new(ctx: &MetalContext, graph: &LoadedGraph) -> Result<Self> {
+        let verify_rows = MAX_BATCH_ROWS;
+        let prefill_cap = graph.prefill_chunk_rows();
+        let dflash2 = graph
+            .dflash2
+            .as_ref()
+            .map(|df| {
+                crate::dflash2::DFlash2Scratch::new_with_prefill_cap(
+                    ctx,
+                    &df.config,
+                    prefill_cap,
+                    verify_rows,
+                    None,
+                )
+            })
+            .transpose()?;
+        let dflash2_dequant = Tensor::zeros(
+            ctx,
+            &[graph
+                .dflash2
+                .as_ref()
+                .map_or(2, |df| df.config.dequant_scratch_elems(prefill_cap))],
+            DType::BF16,
+        )?;
+        let gdn_replay = if !graph.gdn_shapes.is_empty() {
+            Some(GdnReplayScratch::new(ctx, graph)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            verify_rows,
+            tokens: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
+            spec_tokens: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
+            draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
+            draft_tokens: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
+            draft_probs: Tensor::zeros(ctx, &[verify_rows], DType::F32)?,
+            draft_dists: crate::kernels::sample::DraftDists::new(ctx, verify_rows)?,
+            copy_drafts: Vec::new(),
+            dflash2,
+            dflash2_dequant,
+            gdn_replay,
+        })
+    }
+
+    pub(crate) fn clear_copy_drafts(&mut self) {
+        self.copy_drafts.clear();
+    }
+
+    pub(crate) fn dflash2_aux_prefill(&self) -> Option<&Tensor> {
+        self.dflash2.as_ref().map(|d| &d.aux_prefill)
+    }
+
+    pub(crate) fn dflash2_aux_verify(&self) -> Option<&Tensor> {
+        self.dflash2.as_ref().map(|d| &d.aux_verify)
+    }
+}
+
 /// Loaded immutable weights and compiled schedule for a [`ModelGraphSpec`],
 /// shared by [`GraphRunner`] and [`crate::graph_ir::GraphModel`].
 pub(crate) struct LoadedGraph {
@@ -943,6 +1326,17 @@ pub(crate) struct LoadedGraph {
     act_slots: Vec<(String, usize)>,
     gdn_scratch_cfg: Option<GdnScratchCfg>,
     moe_scratch_cfg: Option<MoeScratchCfg>,
+    dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
+    draft_depth: usize,
+    verify_max_drafts: usize,
+    #[cfg(target_os = "linux")]
+    ane_ffn: Option<crate::ane_ffn::AneDenseFfn>,
+    #[cfg(target_os = "linux")]
+    ane_gpu_ffn: Vec<Option<AneGpuFfnSlice>>,
+    /// F32 `(q_norm, k_norm)` weights for full-attention layers offloaded to
+    /// ANE `run_mixer_in`, matching `qwen36::attn_prep`'s F32 norm inputs.
+    #[cfg(target_os = "linux")]
+    ane_attn_norms: Vec<Option<(Tensor, Tensor)>>,
 }
 
 /// Reusable per-engine execution workspace (borrowable immutably during
@@ -963,6 +1357,8 @@ pub(crate) struct ExecScratch {
     final_norm_out_batch: Tensor,
     gdn: Option<GdnScratch>,
     moe: Option<MoeScratch>,
+    #[cfg(target_os = "linux")]
+    ane: Option<AneExecScratch>,
     acts: ActPool,
 }
 
@@ -990,6 +1386,89 @@ impl ExecScratch {
         };
         let moe = match &graph.moe_scratch_cfg {
             Some(cfg) => Some(MoeScratch::new(ctx, cfg, h)?),
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let ane = match &graph.ane_ffn {
+            Some(a) => {
+                let cm = a.chunk_m;
+                let mut max_gdn_v_dim = 0usize;
+                let mut max_attn_qg_w = 0usize;
+                let mut max_attn_kv_w = 0usize;
+                let mut max_attn_y_w = 0usize;
+                for (il, layer) in graph.layers.iter().enumerate() {
+                    if !a.has_mixer_layer(il) {
+                        continue;
+                    }
+                    for op_idx in 0..layer.ops.len() {
+                        if let LoadedOp::GdnBlock { gdn, .. } = &layer.ops[op_idx] {
+                            if a.has_mixer_out(il)
+                                && gdn.tiled_key_heads
+                                && gdn.head_dim == qwen36::GDN_DIM
+                                && gdn.conv_kernel == 4
+                            {
+                                max_gdn_v_dim =
+                                    max_gdn_v_dim.max(gdn.v_heads * gdn.head_dim);
+                            }
+                        } else if let Some(m_attn) =
+                            match_dense_attn_at(&layer.ops, op_idx, h)
+                        {
+                            let q_w = m_attn.num_q_heads * m_attn.head_dim;
+                            let kv_w = m_attn.num_kv_heads * m_attn.head_dim;
+                            max_attn_y_w = max_attn_y_w.max(q_w);
+                            if a.has_mixer_in(il)
+                                && graph
+                                    .ane_attn_norms
+                                    .get(il)
+                                    .and_then(|o| o.as_ref())
+                                    .is_some()
+                            {
+                                max_attn_qg_w = max_attn_qg_w.max(2 * q_w);
+                                max_attn_kv_w = max_attn_kv_w.max(kv_w);
+                            }
+                        }
+                    }
+                }
+                let gdn_y_f32 = (max_gdn_v_dim > 0)
+                    .then(|| Tensor::zeros(ctx, &[cm, max_gdn_v_dim], DType::F32))
+                    .transpose()?;
+                let (attn_qg_f32, attn_k_f32, attn_v_f32) =
+                    if max_attn_qg_w > 0 && max_attn_kv_w > 0 {
+                        (
+                            Some(Tensor::zeros(ctx, &[cm, max_attn_qg_w], DType::F32)?),
+                            Some(Tensor::zeros(ctx, &[cm, max_attn_kv_w], DType::F32)?),
+                            Some(Tensor::zeros(ctx, &[cm, max_attn_kv_w], DType::F32)?),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                let attn_y_f32 = (max_attn_y_w > 0)
+                    .then(|| Tensor::zeros(ctx, &[cm, max_attn_y_w], DType::F32))
+                    .transpose()?;
+                let (split_g, split_u, split_act, split_out_bf16) = if a.i_gpu > 0 {
+                    (
+                        Some(Tensor::zeros(ctx, &[cm, a.i_gpu], DType::BF16)?),
+                        Some(Tensor::zeros(ctx, &[cm, a.i_gpu], DType::BF16)?),
+                        Some(Tensor::zeros(ctx, &[cm, a.i_gpu], DType::BF16)?),
+                        Some(Tensor::zeros(ctx, &[cm, h], DType::BF16)?),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+                Some(AneExecScratch {
+                    xn_f32: Tensor::zeros(ctx, &[cm, h], DType::F32)?,
+                    sout_f32: Tensor::zeros(ctx, &[cm, h], DType::F32)?,
+                    gdn_y_f32,
+                    attn_qg_f32,
+                    attn_k_f32,
+                    attn_v_f32,
+                    attn_y_f32,
+                    split_g,
+                    split_u,
+                    split_act,
+                    split_out_bf16,
+                })
+            }
             None => None,
         };
         let (dequant_bytes, f32_gemm_elems) = exec_scratch_caps(ctx, graph);
@@ -1029,6 +1508,8 @@ impl ExecScratch {
             final_norm_out_batch,
             gdn,
             moe,
+            #[cfg(target_os = "linux")]
+            ane,
             acts: ActPool::new(ctx, PREFILL_CHUNK, &graph.act_slots)?,
         })
     }
@@ -1764,7 +2245,7 @@ impl LoadedGraph {
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
         drop(loader);
-        Ok(Self {
+        let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
             spec_hash,
@@ -1784,7 +2265,19 @@ impl LoadedGraph {
             act_slots,
             gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
             moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
-        })
+            dflash2: None,
+            draft_depth: 0,
+            verify_max_drafts: 0,
+            #[cfg(target_os = "linux")]
+            ane_ffn: None,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn: Vec::new(),
+            #[cfg(target_os = "linux")]
+            ane_attn_norms: Vec::new(),
+        };
+        let max_spec_rows = graph.max_spec_verify_rows(ctx);
+        graph.verify_max_drafts = max_spec_rows.saturating_sub(1);
+        Ok(graph)
     }
 
     /// Loads all weights described by `spec` directly from a GGUF file onto `ctx`,
@@ -1793,6 +2286,15 @@ impl LoadedGraph {
         ctx: &MetalContext,
         gguf: &Gguf,
         spec: &ModelGraphSpec,
+    ) -> Result<Self> {
+        Self::load_gguf_inner(ctx, gguf, spec, &GraphLoadOptions::default())
+    }
+
+    fn load_gguf_inner(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        options: &GraphLoadOptions,
     ) -> Result<Self> {
         Self::ensure_generic_runner_supported(spec)?;
         let draft_prefix = format!("blk.{}.", spec.dims.num_layers);
@@ -2357,10 +2859,168 @@ impl LoadedGraph {
             layers.push(LoadedLayer { ops });
         }
 
-        let checkpoint_id = path_checkpoint_id(&gguf.path, &spec.name);
+        let mut checkpoint_id = path_checkpoint_id(&gguf.path, &spec.name);
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
-        Ok(Self {
+        #[cfg(target_os = "linux")]
+        let (ane_ffn, ane_gpu_ffn, ane_attn_norms) = if options.enable_ane
+            && spec.arch_family == "qwen35"
+            && !has_moe
+            && !ctx.matrix_units()
+            && let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf)
+            && !qcfg.is_moe()
+        {
+            match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, gguf, &qcfg) {
+                Ok(Some(ane)) => {
+                    let mut slices: Vec<Option<AneGpuFfnSlice>> =
+                        (0..layers.len()).map(|_| None).collect();
+                    let mut slice_ok = true;
+                    if ane.i_gpu > 0 {
+                        let i_ane = ane.i_ane;
+                        let i_gpu = ane.i_gpu;
+                        for (il, layer) in layers.iter().enumerate() {
+                            if !ane.has_layer(il) {
+                                continue;
+                            }
+                            let Some((gate, up, down)) =
+                                find_dense_ffn_qweights(&layer.ops)
+                            else {
+                                eprintln!(
+                                    "ane_ffn: layer {il} does not match dense SwiGLU FFN; falling back to GPU prefill"
+                                );
+                                slice_ok = false;
+                                break;
+                            };
+                            let build = (|| -> Result<AneGpuFfnSlice> {
+                                let g_off = i_ane * gate.row_bytes;
+                                let g_bytes = i_gpu * gate.row_bytes;
+                                let u_off = i_ane * up.row_bytes;
+                                let u_bytes = i_gpu * up.row_bytes;
+                                let gate_s = QWeight::new(
+                                    gate.t.view(g_off, &[g_bytes])?,
+                                    gate.ty,
+                                    gate.cols,
+                                    i_gpu,
+                                )?;
+                                let up_s = QWeight::new(
+                                    up.t.view(u_off, &[u_bytes])?,
+                                    up.ty,
+                                    up.cols,
+                                    i_gpu,
+                                )?;
+                                let down_raw =
+                                    crate::ane_ffn::calibration::slice_quant_cols(
+                                        down.t.contents(),
+                                        down.ty,
+                                        down.rows,
+                                        down.cols,
+                                        i_ane,
+                                        i_gpu,
+                                    )?;
+                                let down_s = QWeight::from_bytes(
+                                    ctx, &down_raw, down.ty, i_gpu, down.rows,
+                                )?;
+                                Ok(AneGpuFfnSlice {
+                                    gate: gate_s,
+                                    up: up_s,
+                                    down: down_s,
+                                    i_gpu,
+                                })
+                            })();
+                            match build {
+                                Ok(gs) => slices[il] = Some(gs),
+                                Err(e) => {
+                                    eprintln!(
+                                        "ane_ffn: failed to build GPU slice for layer {il} ({e:#}); falling back to GPU prefill"
+                                    );
+                                    slice_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if slice_ok {
+                        let mut attn_norms: Vec<Option<(Tensor, Tensor)>> =
+                            (0..layers.len()).map(|_| None).collect();
+                        for (il, tpl_name) in spec.layer_schedule.iter().enumerate() {
+                            if !ane.has_mixer_in(il) {
+                                continue;
+                            }
+                            let Some(tpl_ops) = spec.layer_templates.get(tpl_name)
+                            else {
+                                continue;
+                            };
+                            let Some((q_w_name, k_w_name)) =
+                                tpl_ops.iter().find_map(|op| match op {
+                                    GraphOp::QkNorm {
+                                        q_weight,
+                                        k_weight,
+                                        zero_centered: false,
+                                        ..
+                                    } => Some((q_weight.as_str(), k_weight.as_str())),
+                                    _ => None,
+                                })
+                            else {
+                                continue;
+                            };
+                            let load_pair = (|| -> Result<(Tensor, Tensor)> {
+                                let qv = load_gguf_f32_vec(
+                                    gguf,
+                                    &expand_layer_template(q_w_name, il),
+                                )?;
+                                let kv = load_gguf_f32_vec(
+                                    gguf,
+                                    &expand_layer_template(k_w_name, il),
+                                )?;
+                                let qt = Tensor::from_f32(ctx, &qv, &[qv.len()])?;
+                                let kt = Tensor::from_f32(ctx, &kv, &[kv.len()])?;
+                                Ok((qt, kt))
+                            })();
+                            match load_pair {
+                                Ok(pair) => {
+                                    if let Some(slot) = attn_norms.get_mut(il) {
+                                        *slot = Some(pair);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "ane_ffn: failed to load F32 QK norms for layer {il} ({e:#}); attention in_proj staying on GPU"
+                                    );
+                                }
+                            }
+                        }
+                        checkpoint_id.push_str(&format!(
+                            "-ane-{}-{}-{}-",
+                            ane.quant.name(),
+                            ane.chunk_m,
+                            ane.min_rows
+                        ));
+                        if ane.i_gpu > 0 {
+                            checkpoint_id.push_str(&format!("split-{}-", ane.i_ane));
+                        }
+                        for il in 0..qcfg.n_layer {
+                            let mask = u8::from(ane.has_layer(il))
+                                | (u8::from(ane.has_mixer_in(il)) << 1)
+                                | (u8::from(ane.has_mixer_out(il)) << 2);
+                            checkpoint_id.push(char::from(b'0' + mask));
+                        }
+                        (Some(ane), slices, attn_norms)
+                    } else {
+                        (None, Vec::new(), Vec::new())
+                    }
+                }
+                Ok(None) => (None, Vec::new(), Vec::new()),
+                Err(e) => {
+                    eprintln!(
+                        "ane_ffn: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    (None, Vec::new(), Vec::new())
+                }
+            }
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+        let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
             spec_hash,
@@ -2380,15 +3040,87 @@ impl LoadedGraph {
             act_slots,
             gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
             moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
-        })
+            dflash2: None,
+            draft_depth: 0,
+            verify_max_drafts: 0,
+            #[cfg(target_os = "linux")]
+            ane_ffn,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn,
+            #[cfg(target_os = "linux")]
+            ane_attn_norms,
+        };
+        let max_spec_rows = graph.max_spec_verify_rows(ctx);
+        graph.verify_max_drafts = max_spec_rows.saturating_sub(1);
+        let dflash2_dir = if options.draft_depth > 0 && graph.verify_max_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            if options.draft_depth > 0
+                && (options.dflash2.is_some()
+                    || crate::dflash2::dflash2_dir_from_env().is_some())
+            {
+                eprintln!(
+                    "graph_ir: disabling DFlash2 (GDN rollback requires tiled GPU GDN layers)"
+                );
+            }
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        let dflash2 = if let Some(df_dir) = &dflash2_dir {
+            let target_info = crate::dflash2::DFlash2TargetInfo {
+                hidden_size: h,
+                vocab_size: vocab,
+                valid_vocab_size: vocab,
+                num_hidden_layers: spec.dims.num_layers,
+                allow_final_norm_tap: false,
+            };
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                options.constrained_memory && !ctx.matrix_units(),
+            );
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                df_dir,
+                target_info,
+                pack,
+            )?;
+            let kind = if df.config.is_v2 { "dflash2" } else { "dflash" };
+            eprintln!(
+                "graph_ir {kind}: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            Some(Box::new(df))
+        } else {
+            None
+        };
+        let draft_depth = match &dflash2 {
+            Some(df) => {
+                let cap = df.config.max_drafts().min(graph.verify_max_drafts);
+                if cap == 0 { 0 } else { options.draft_depth.clamp(1, cap) }
+            }
+            None => 0,
+        };
+        graph.dflash2 = dflash2;
+        graph.draft_depth = draft_depth;
+        Ok(graph)
     }
 
-    /// Validates, optimizes, and loads a bare `.gguf` file using `spec` without
-    /// requiring a sidecar `lily-graph.json`.
-    pub fn load_gguf_with_spec(
+    /// Validates, optimizes, and loads a bare `.gguf` file with optional ANE
+    /// prefill and DFlash2 speculative drafter configuration.
+    pub(crate) fn load_gguf_with_options(
         ctx: &MetalContext,
         gguf_path: &Path,
         spec: ModelGraphSpec,
+        options: &GraphLoadOptions,
     ) -> Result<Self> {
         let gguf = Gguf::open(gguf_path)?;
         let validated = crate::graph_ir::validate::validate_spec_gguf(&spec, &gguf)
@@ -2401,7 +3133,7 @@ impl LoadedGraph {
             })?;
         let (opt, _report) =
             crate::graph_ir::optimize::optimize_spec_gguf(&validated.spec, &gguf);
-        Self::load_gguf(ctx, &gguf, &opt)
+        Self::load_gguf_inner(ctx, &gguf, &opt, options)
     }
 
     /// Returns `true` iff every op in `self` executes entirely on the GPU
@@ -2789,6 +3521,909 @@ impl LoadedGraph {
         out
     }
 
+    /// Returns resident bytes owned by the Linux ANE runtime outside Vulkan.
+    pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane_ffn.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    /// Preferred prefill chunk size (ANE `chunk_m` when enabled on Linux, else
+    /// [`PREFILL_CHUNK`]).
+    pub(crate) fn prefill_chunk_rows(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane_ffn
+                .as_ref()
+                .map_or(PREFILL_CHUNK, |a| a.chunk_m.min(PREFILL_CHUNK))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            PREFILL_CHUNK
+        }
+    }
+
+    pub(crate) fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    pub(crate) fn dflash2_weights(&self) -> Option<&crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dflash2_weights_mut(
+        &mut self,
+    ) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.dflash2.is_some() { self.draft_depth } else { 0 }
+    }
+
+    pub(crate) fn max_copy_drafts(&self) -> usize {
+        self.verify_max_drafts
+    }
+
+    pub(crate) fn supports_sampled_copy(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn self_gating_drafts(&self, _drafts: usize) -> bool {
+        self.dflash2.is_some() && crate::spec::control::draft_gate_env()
+    }
+
+    pub(crate) fn set_copy_draft_dists(
+        &self,
+        spec_sc: &mut GraphSpecScratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        crate::spec::accept::validate_copy_drafts(
+            drafts,
+            self.verify_max_drafts,
+            self.spec.dims.vocab_size,
+        )?;
+        spec_sc.draft_dists.write_point_mass(drafts)?;
+        spec_sc.copy_drafts.clear();
+        spec_sc.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
+    /// Materializes `len` prefilled prompt rows from `spec_sc.dflash2.aux_prefill`
+    /// into the session's DFlash2 KV rings starting at `pos0`.
+    pub(crate) fn materialize_dflash2_prefill(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        spec_state: &GraphSpecState,
+        spec_sc: &GraphSpecScratch,
+        pos0: usize,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &spec_state.dflash2, &spec_sc.dflash2)
+        else {
+            return Ok(());
+        };
+        df.materialize_ctx(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            &dsc.aux_prefill,
+            len,
+            crate::kernels::Arg::Const(len),
+            pos0,
+            0,
+            &spec_sc.dflash2_dequant,
+        )
+    }
+
+    /// Materializes `len` decoded rows from `spec_sc.dflash2.aux_verify` into
+    /// the session's DFlash2 KV rings starting at `pos0`.
+    pub(crate) fn materialize_dflash2_verify(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        spec_state: &GraphSpecState,
+        spec_sc: &GraphSpecScratch,
+        pos0: usize,
+        len: usize,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &spec_state.dflash2, &spec_sc.dflash2)
+        else {
+            return Ok(());
+        };
+        df.materialize_ctx(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            &dsc.aux_verify,
+            len,
+            crate::kernels::Arg::Const(len),
+            pos0,
+            0,
+            &spec_sc.dflash2_dequant,
+        )
+    }
+
+    /// Materializes `rows` packed auxiliary tap rows (from `aux_prefill` when
+    /// `use_prefill` is true, else `aux_verify`) into per-row DFlash2 KV rings.
+    pub(crate) fn materialize_dflash2_rows<'s>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        spec_sc: &GraphSpecScratch,
+        use_prefill: bool,
+        rows: usize,
+        at: impl Fn(usize) -> Result<(&'s crate::dflash2::DFlash2State, usize, i64)>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (Some(df), Some(dsc)) = (&self.dflash2, &spec_sc.dflash2) else {
+            return Ok(());
+        };
+        let aux = if use_prefill { &dsc.aux_prefill } else { &dsc.aux_verify };
+        df.materialize_ctx_rows(ctx, pass, dsc, aux, rows, at, &spec_sc.dflash2_dequant)
+    }
+
+    /// Returns `true` iff speculative verification rollback is supported up to
+    /// `max_rows`: either the graph has no GDN layers, or every GDN layer uses
+    /// the tiled replay-capable layout and executes fully on the GPU for all
+    /// packed row counts `1..=max_rows`.
+    pub(crate) fn supports_spec_rollback(
+        &self,
+        ctx: &MetalContext,
+        max_rows: usize,
+    ) -> bool {
+        self.gdn_shapes.is_empty()
+            || (self.all_gdn_tiled_for_replay()
+                && self.is_fully_gpu_for_rows(ctx, max_rows))
+    }
+
+    fn max_spec_verify_rows(&self, ctx: &MetalContext) -> usize {
+        (2..=MAX_BATCH_ROWS)
+            .rev()
+            .find(|&r| self.supports_spec_rollback(ctx, r))
+            .unwrap_or(0)
+    }
+
+    fn all_gdn_tiled_for_replay(&self) -> bool {
+        for layer in &self.layers {
+            for op in &layer.ops {
+                if let LoadedOp::GdnBlock { gdn, .. } = op
+                    && (!gdn.tiled_key_heads
+                        || gdn.head_dim != qwen36::GDN_DIM
+                        || gdn.conv_kernel != 4)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn tied_lm_head(&self) -> Result<Option<LinearWeights>> {
+        if self.lm_head.is_some() {
+            return Ok(None);
+        }
+        let h = self.spec.dims.hidden_size;
+        let vocab = self.spec.dims.vocab_size;
+        match &self.embed {
+            EmbedTable::Affine(qw) => Ok(Some(LinearWeights::Affine(qw.clone()))),
+            EmbedTable::Bf16(table) => {
+                let q = QWeight::new(table.clone(), GgmlType::Bf16, h, vocab)?;
+                Ok(Some(LinearWeights::Gguf(GgufLinear { parts: vec![q] })))
+            }
+            EmbedTable::Gguf(q) => {
+                Ok(Some(LinearWeights::Gguf(GgufLinear { parts: vec![q.clone()] })))
+            }
+        }
+    }
+
+    fn dflash2_gate(&self) -> Option<crate::dflash2::VerifyCost> {
+        let cost = if self.moe_scratch_cfg.is_some() {
+            crate::dflash2::VerifyCost::DEFAULT
+        } else {
+            crate::dflash2::VerifyCost::DENSE
+        };
+        cost.gate(crate::spec::control::draft_gate_env(), self.dflash2.as_deref())
+    }
+
+    fn embed_tokens_host_if_needed(
+        &self,
+        tokens: &[u32],
+        dst: &Tensor,
+    ) -> Result<bool> {
+        let h = self.spec.dims.hidden_size;
+        match &self.embed {
+            EmbedTable::Bf16(_) => Ok(false),
+            EmbedTable::Affine(qw) if gpu_embed_affine_ok(qw) => Ok(false),
+            EmbedTable::Gguf(q) if gpu_embed_gguf_ok(q) => Ok(false),
+            EmbedTable::Affine(qw) => {
+                embed_affine_host(qw, tokens, h, dst)?;
+                Ok(true)
+            }
+            EmbedTable::Gguf(q) => {
+                embed_gguf_host(q, tokens, h, dst)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn encode_dflash2_embed_if_gpu(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        blk_ids: &Tensor,
+        x_bf16: &Tensor,
+        attn_len: usize,
+    ) -> Result<()> {
+        match &self.embed {
+            EmbedTable::Bf16(table) => {
+                elementwise::gather_rows_bf16(ctx, pass, table, blk_ids, x_bf16)?;
+                pass.memory_barrier()?;
+            }
+            EmbedTable::Affine(qw) if gpu_embed_affine_ok(qw) => {
+                quant::gather_rows_quant(ctx, pass, qw, blk_ids, x_bf16)?;
+                pass.memory_barrier()?;
+            }
+            EmbedTable::Gguf(q) if gpu_embed_gguf_ok(q) => {
+                qwen_gguf::embed_bf16(ctx, pass, q, blk_ids, x_bf16, attn_len)?;
+                pass.memory_barrier()?;
+            }
+            EmbedTable::Affine(_) | EmbedTable::Gguf(_) => {}
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dflash2_draft(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &crate::dflash2::DFlash2State,
+        dsc: &crate::dflash2::DFlash2Scratch,
+        spec_sc: &GraphSpecScratch,
+        base_pos: usize,
+        limit: usize,
+        params: &crate::kernels::sample::SamplingParams,
+        rng_step: usize,
+        host_embedded: bool,
+    ) -> Result<()> {
+        let df = self
+            .dflash2
+            .as_ref()
+            .context("encode_dflash2_draft without DFlash2 weights")?;
+        let h = self.spec.dims.hidden_size;
+        let attn_len = df.config.attn_block_len(limit);
+        let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
+        let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+        if !host_embedded {
+            self.encode_dflash2_embed_if_gpu(ctx, pass, &blk_ids, &x_bf16, attn_len)?;
+        }
+        let owned_head = self.tied_lm_head()?;
+        let head = self
+            .lm_head
+            .as_ref()
+            .or(owned_head.as_ref())
+            .context("missing lm_head for DFlash2 drafting")?;
+        let out_tokens = spec_sc.draft_tokens.view(0, &[limit])?;
+        let out_probs = spec_sc.draft_probs.view(0, &[limit])?;
+        df.encode_draft_block(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            head,
+            true,
+            &blk_ids,
+            crate::kernels::Pos::host(base_pos),
+            0,
+            limit,
+            params,
+            rng_step,
+            &out_tokens,
+            &out_probs,
+            &spec_sc.draft_dists,
+            &spec_sc.dflash2_dequant,
+        )
+    }
+
+    /// Runs an initial DFlash2 draft block from anchor token `first` at `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &mut GraphSpecScratch,
+        pos: usize,
+        max_capacity: usize,
+        first: u32,
+        drafts: usize,
+        params: &crate::kernels::sample::SamplingParams,
+    ) -> Result<Vec<u32>> {
+        let vocab = self.spec.dims.vocab_size;
+        ensure!((first as usize) < vocab, "token id {first} out of vocab {vocab}");
+        spec_sc.copy_drafts.clear();
+        let Some(df) = self.dflash2.as_ref() else {
+            spec_state.last_drafts.clear();
+            return Ok(Vec::new());
+        };
+        let room = max_capacity.saturating_sub(pos + 2);
+        let limit = drafts.min(self.max_drafts()).min(room);
+        if limit == 0 {
+            spec_state.last_drafts.clear();
+            return Ok(Vec::new());
+        }
+        let need_cap = (pos + 1 + limit).max(pos + 3).min(max_capacity);
+        spec_state.ensure_capacity(ctx, self, need_cap, pos)?;
+        let dst = spec_state.dflash2.as_ref().context("missing DFlash2 state")?;
+        let dsc = spec_sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
+        let attn_len = df.config.attn_block_len(limit);
+        let mut block_ids = vec![df.config.mask_token_id; attn_len];
+        block_ids[0] = first;
+        dsc.block_ids
+            .view(0, &[attn_len])?
+            .write_bytes(bytemuck::cast_slice(&block_ids))?;
+        let h = self.spec.dims.hidden_size;
+        let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+        let host_embedded = self.embed_tokens_host_if_needed(&block_ids, &x_bf16)?;
+        let rng_step = dst.next_rng_step(limit);
+        let pass = ctx.begin_concurrent()?;
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        self.encode_dflash2_draft(
+            ctx,
+            &pass,
+            dst,
+            dsc,
+            spec_sc,
+            pos,
+            limit,
+            params,
+            rng_step,
+            host_embedded,
+        )?;
+        pass.commit_wait()?;
+        crate::dflash2::Proposals::new(&spec_sc.draft_tokens, &spec_sc.draft_probs)
+            .stage(limit, self.dflash2_gate(), &mut spec_state.last_drafts)
+    }
+
+    /// Runs speculative verification over `[pending, drafts...]` using
+    /// [`LogitsMode::All`] and [`crate::kernels::sample::VerifySampling`].
+    /// Captures post-row-0 GDN rollback snapshots when `rows > 1` and the model
+    /// has tiled GDN layers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        kv_caches: &[AttentionState],
+        gdn_states: &mut [GdnState],
+        pos: &mut usize,
+        max_capacity: usize,
+        exec: &ExecScratch,
+        logits_buf: &Tensor,
+        sampler: &crate::kernels::sample::SamplerScratch,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &mut GraphSpecScratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &crate::kernels::sample::SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, crate::metal::PendingPass<'a>)> {
+        ensure!(
+            drafts.len() <= self.verify_max_drafts,
+            "too many drafts: {} (max {})",
+            drafts.len(),
+            self.verify_max_drafts
+        );
+        ensure!(spec_state.pending.is_none(), "a verify pass is already pending");
+        ensure!(
+            *pos < max_capacity,
+            "a session of {} tokens exceeds capacity {max_capacity}",
+            *pos + 1
+        );
+        let fit_drafts = drafts.len().min(max_capacity - *pos - 1);
+        let drafts = &drafts[..fit_drafts];
+        let rows = 1 + drafts.len();
+        ensure!(
+            rows <= spec_sc.verify_rows && rows <= MAX_BATCH_ROWS,
+            "verify of {rows} rows exceeds scratch capacity {}",
+            spec_sc.verify_rows
+        );
+        let vocab = self.spec.dims.vocab_size;
+        ensure!((pending as usize) < vocab, "token id {pending} out of vocab {vocab}");
+        for &tok in drafts {
+            ensure!((tok as usize) < vocab, "token id {tok} out of vocab {vocab}");
+        }
+        let had_gdn_snapshot = if rows > 1 && !gdn_states.is_empty() {
+            ensure!(
+                self.all_gdn_tiled_for_replay(),
+                "speculative verify rollback requires tiled GDN layers"
+            );
+            for st in gdn_states.iter_mut() {
+                st.ensure_rollback_alt(ctx)?;
+            }
+            true
+        } else {
+            false
+        };
+        let after = (*pos + rows + 1).min(max_capacity);
+        spec_state.ensure_capacity(ctx, self, after, *pos)?;
+        let toks: Vec<u32> =
+            std::iter::once(pending).chain(drafts.iter().copied()).collect();
+        spec_sc
+            .spec_tokens
+            .view(0, &[rows])?
+            .write_bytes(bytemuck::cast_slice(&toks))?;
+        spec_sc.tokens.view(0, &[rows])?.write_bytes(bytemuck::cast_slice(&toks))?;
+        let use_spec = crate::spec::accept::use_spec_sampling(
+            crate::kernels::sample::samples(params),
+            drafts,
+            &spec_state.last_drafts,
+            &spec_sc.copy_drafts,
+        );
+        spec_sc.copy_drafts.clear();
+        let snap_row = had_gdn_snapshot.then_some(0);
+        let df_aux =
+            spec_sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
+        let mut pass: Option<ComputePass<'a>> = None;
+        let run = SessionRun { kv_caches, gdn_states, pos: *pos, len: rows };
+        self.forward_layout_pass_with_spec(
+            ctx,
+            &mut pass,
+            None,
+            &[run],
+            exec,
+            None,
+            Some(&toks),
+            logits_buf,
+            LogitsMode::All,
+            snap_row,
+            df_aux,
+            spec_sc.gdn_replay.as_ref(),
+        )?;
+        let p = open_pass(ctx, &mut pass)?;
+        #[cfg(target_os = "linux")]
+        p.set_short();
+        crate::kernels::sample::VerifySampling {
+            logits: logits_buf,
+            tokens: &spec_sc.spec_tokens,
+            draws: &spec_sc.draws,
+            sampler,
+            params,
+            step0,
+            rows,
+            use_spec,
+            barriers: crate::kernels::sample::VerifyBarriers::AfterEachRow,
+        }
+        .encode(ctx, p, |r| spec_sc.draft_dists.slot(r))?;
+        flush_pass(&mut pass)?;
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &spec_sc.draws, rows)?;
+        spec_state.pending = Some(VerifiedGraphRows {
+            pos: *pos,
+            rows,
+            draws: draws.clone(),
+            next_drafts,
+            params: *params,
+            step0,
+            had_gdn_snapshot,
+        });
+        *pos += rows;
+        Ok((draws, done))
+    }
+
+    /// Commits `accepted` verified drafts, rolls back GDN state if needed,
+    /// materializes accepted rows into DFlash2 KV rings, and optionally drafts
+    /// the next block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        gdn_states: &mut [GdnState],
+        pos: &mut usize,
+        max_capacity: usize,
+        sampler: &crate::kernels::sample::SamplerScratch,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &mut GraphSpecScratch,
+        accepted: usize,
+        propose: bool,
+        draft: crate::metal::PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        let VerifiedGraphRows {
+            pos: pos0,
+            rows,
+            draws,
+            next_drafts,
+            params,
+            step0,
+            had_gdn_snapshot,
+        } = spec_state.pending.take().context("no graph_ir verify pass pending")?;
+        let rb = crate::spec::accept::RollbackState::from_step(
+            pos0, rows, step0, &draws, accepted,
+        )?;
+        let kept = rb.kept;
+        *pos = rb.new_pos;
+        spec_state.last_drafts.clear();
+        spec_sc.copy_drafts.clear();
+        let need_replay = rb.need_replay && had_gdn_snapshot;
+        if rb.rollback && had_gdn_snapshot {
+            for st in gdn_states.iter_mut() {
+                st.take_rollback_snapshot();
+            }
+        }
+        rb.uncount_if_penalized(&params, &draws, sampler);
+
+        let has_df2 = self.dflash2.is_some()
+            && spec_state.dflash2.is_some()
+            && spec_sc.dflash2.is_some();
+        let room = max_capacity.saturating_sub(*pos + 2);
+        let limit = if propose && has_df2 && next_drafts > 0 {
+            next_drafts.min(self.max_drafts()).min(room)
+        } else {
+            0
+        };
+        if limit > 0 {
+            let grow_to = (*pos + 1 + limit).min(max_capacity);
+            spec_state.ensure_capacity(ctx, self, grow_to, *pos)?;
+        }
+        let need_df2_draft = has_df2 && limit > 0;
+        let host_embedded = if need_df2_draft {
+            let df = self.dflash2.as_ref().expect("checked");
+            let dsc = spec_sc.dflash2.as_ref().expect("checked");
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = draws[accepted];
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            let h = self.spec.dims.hidden_size;
+            let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+            self.embed_tokens_host_if_needed(&block_ids, &x_bf16)?
+        } else {
+            false
+        };
+
+        if need_replay || has_df2 || need_df2_draft {
+            let pass = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            pass.set_short();
+            if need_replay {
+                self.encode_replay_gdn(ctx, &pass, gdn_states, spec_sc, 0, accepted)?;
+                if has_df2 || need_df2_draft {
+                    pass.memory_barrier()?;
+                }
+            }
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &spec_state.dflash2, &spec_sc.dflash2)
+            {
+                df.materialize_ctx(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    kept,
+                    crate::kernels::Arg::Const(kept),
+                    pos0,
+                    0,
+                    &spec_sc.dflash2_dequant,
+                )?;
+            }
+            if need_df2_draft {
+                let dst = spec_state.dflash2.as_ref().expect("checked");
+                let dsc = spec_sc.dflash2.as_ref().expect("checked");
+                let rng_step = dst.next_rng_step(limit);
+                self.encode_dflash2_draft(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    spec_sc,
+                    pos0 + kept,
+                    limit,
+                    &params,
+                    rng_step,
+                    host_embedded,
+                )?;
+            }
+            pass.commit_wait()?;
+        }
+
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        crate::dflash2::Proposals::new(&spec_sc.draft_tokens, &spec_sc.draft_probs)
+            .stage(limit, self.dflash2_gate(), &mut spec_state.last_drafts)
+    }
+
+    /// Replays `rows` accepted tiled-GDN draft rows starting at `offset + 1`
+    /// from `spec_sc.gdn_replay` onto `gdn_states` (which must already hold
+    /// the post-row-0 snapshot via [`GdnState::take_rollback_snapshot`]).
+    pub(crate) fn encode_replay_gdn(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        gdn_states: &[GdnState],
+        spec_sc: &GraphSpecScratch,
+        offset: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let replay = spec_sc
+            .gdn_replay
+            .as_ref()
+            .context("missing GDN replay scratch for encode_replay_gdn")?;
+        let row_offset = offset + 1;
+        let need_rows = row_offset + rows;
+        let mut gdn_list: Vec<(usize, &LoadedGdn)> = Vec::new();
+        for layer in &self.layers {
+            for op in &layer.ops {
+                if let LoadedOp::GdnBlock { gdn_index, gdn, .. } = op {
+                    ensure!(
+                        gdn.tiled_key_heads
+                            && gdn.head_dim == qwen36::GDN_DIM
+                            && gdn.conv_kernel == 4,
+                        "encode_replay_gdn requires tiled GDN layers"
+                    );
+                    gdn_list.push((*gdn_index, gdn));
+                }
+            }
+        }
+        if gdn_list.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let first = gdn_list[0].1;
+            let same_shape = gdn_list.iter().all(|(_, g)| {
+                g.k_heads == first.k_heads
+                    && g.v_heads == first.v_heads
+                    && g.eps == first.eps
+            });
+            if same_shape && rows <= qwen36::gdn_replay_batched_max_rows(ctx) {
+                let qkv_w = (2 * first.k_heads + first.v_heads) * qwen36::GDN_DIM;
+                let s_len = first.v_heads * qwen36::GDN_DIM * qwen36::GDN_DIM;
+                let mut addrs = Vec::with_capacity(
+                    gdn_list.len() * qwen36::GDN_REPLAY_PTRS_PER_LAYER,
+                );
+                for &(gdn_index, gdn) in &gdn_list {
+                    let st = &gdn_states[gdn_index];
+                    let buf = replay.layers[gdn_index]
+                        .as_ref()
+                        .context("missing GDN layer replay buffer")?;
+                    ensure!(
+                        buf.qkv_f32.numel() >= need_rows * qkv_w
+                            && buf.alpha_f32.numel() >= need_rows * first.v_heads
+                            && buf.beta_f32.numel() >= need_rows * first.v_heads,
+                        "GDN replay inputs too small for offset {offset} + {rows} rows"
+                    );
+                    ensure!(
+                        st.conv.numel() == 3 * qkv_w
+                            && st.state.numel() == s_len
+                            && gdn.conv_w_f32_ck.numel() == 4 * qkv_w,
+                        "GDN replay state/weight shape mismatch"
+                    );
+                    let addr = |t: &Tensor| {
+                        let (b, o) = t.binding();
+                        b.address() + o as u64
+                    };
+                    addrs.extend_from_slice(&[
+                        addr(&buf.qkv_f32),
+                        addr(&gdn.conv_w_f32_ck),
+                        addr(&st.conv),
+                        addr(&buf.alpha_f32),
+                        addr(&buf.beta_f32),
+                        addr(&gdn.ssm_a_neg_exp_f32),
+                        addr(&gdn.dt_bias_f32),
+                        addr(&st.state),
+                    ]);
+                }
+                let ptr_words = gdn_list.len() * qwen36::GDN_REPLAY_PTRS_PER_LAYER * 2;
+                if replay.replay_ptrs.numel() >= ptr_words {
+                    let ptrs_view = replay.replay_ptrs.view(0, &[ptr_words])?;
+                    {
+                        let mut cache = replay
+                            .replay_ptrs_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *cache != addrs {
+                            ptrs_view.write_bytes(bytemuck::cast_slice(&addrs))?;
+                            cache.clear();
+                            cache.extend_from_slice(&addrs);
+                        }
+                    }
+                    qwen36::gdn_replay_batched(
+                        ctx,
+                        pass,
+                        &ptrs_view,
+                        gdn_list.len(),
+                        first.k_heads,
+                        first.v_heads,
+                        rows,
+                        row_offset,
+                        first.eps,
+                    )?;
+                    pass.memory_barrier()?;
+                    qwen36::gdn_conv_window_batched(
+                        ctx,
+                        pass,
+                        &ptrs_view,
+                        gdn_list.len(),
+                        first.k_heads,
+                        first.v_heads,
+                        rows,
+                        row_offset,
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+        // Fallback: replay layer-by-layer in chunks of <= 4 rows using
+        // `qwen36::gdn_step` + `gdn_conv_window`.
+        let max_v_dim = gdn_list
+            .iter()
+            .map(|(_, g)| g.v_heads * qwen36::GDN_DIM)
+            .max()
+            .unwrap_or(1);
+        let max_chunk = rows.min(4);
+        let y_dummy = Tensor::zeros(ctx, &[max_chunk * max_v_dim], DType::BF16)?;
+        for &(gdn_index, gdn) in &gdn_list {
+            let st = &gdn_states[gdn_index];
+            let buf = replay.layers[gdn_index]
+                .as_ref()
+                .context("missing GDN layer replay buffer")?;
+            let qkv_w = (2 * gdn.k_heads + gdn.v_heads) * qwen36::GDN_DIM;
+            let v_dim = gdn.v_heads * qwen36::GDN_DIM;
+            let params = qwen36::GdnParams {
+                conv_w: &gdn.conv_w_f32_ck,
+                ssm_a: &gdn.ssm_a_neg_exp_f32,
+                dt_bias: &gdn.dt_bias_f32,
+                norm: &gdn.norm_w_f32,
+            };
+            let state = qwen36::GdnState { conv: &st.conv, s: &st.state };
+            for start in (0..rows).step_by(4) {
+                let chunk = (rows - start).min(4);
+                let r0 = row_offset + start;
+                let qkv_r = buf.qkv_f32.view(r0 * qkv_w, &[chunk * qkv_w])?;
+                let ga_r =
+                    buf.alpha_f32.view(r0 * gdn.v_heads, &[chunk * gdn.v_heads])?;
+                let gb_r =
+                    buf.beta_f32.view(r0 * gdn.v_heads, &[chunk * gdn.v_heads])?;
+                let z_r = buf.gate_f32.view(r0 * v_dim, &[chunk * v_dim])?;
+                let y_r = y_dummy.view(0, &[chunk * v_dim])?;
+                qwen36::gdn_step(
+                    ctx,
+                    pass,
+                    &params,
+                    &state,
+                    None,
+                    &qkv_r,
+                    &ga_r,
+                    &gb_r,
+                    &z_r,
+                    &y_r,
+                    chunk,
+                    gdn.k_heads,
+                    gdn.eps,
+                )?;
+                pass.memory_barrier()?;
+                qwen36::gdn_conv_window(
+                    ctx, pass, &params, &state, None, &qkv_r, chunk,
+                )?;
+                pass.memory_barrier()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes a packed multi-session verification pass (`Layout::Blocks`) with
+    /// [`LogitsMode::All`], saving post-row-0 GDN snapshots when any run has
+    /// `len > 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_batch_runs<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        runs: &[SessionRun<'_>],
+        exec: &ExecScratch,
+        spec_sc: &GraphSpecScratch,
+        tokens_gpu: &Tensor,
+        logits_buf: &Tensor,
+    ) -> Result<ComputePass<'a>> {
+        let total: usize = runs.iter().map(|r| r.len).sum();
+        ensure!(
+            (1..=MAX_BATCH_ROWS).contains(&total),
+            "verify_batch_runs total rows {total} out of 1..={MAX_BATCH_ROWS}"
+        );
+        let any_multi = runs.iter().any(|r| r.len > 1);
+        if any_multi && !self.gdn_shapes.is_empty() {
+            ensure!(
+                self.all_gdn_tiled_for_replay(),
+                "verify_batch_runs rollback requires tiled GDN layers"
+            );
+            for run in runs {
+                if run.len > 1 {
+                    ensure!(
+                        run.gdn_states.iter().all(GdnState::has_rollback_alt),
+                        "call GdnState::ensure_rollback_alt before verify_batch_runs"
+                    );
+                }
+            }
+        }
+        let snap_row = (any_multi && !self.gdn_shapes.is_empty()).then_some(0);
+        let df_aux =
+            spec_sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, total));
+        let mut pass = Some(ctx.begin_concurrent()?);
+        #[cfg(target_os = "linux")]
+        if let Some(p) = pass.as_ref() {
+            p.set_short();
+        }
+        self.forward_layout_pass_with_spec(
+            ctx,
+            &mut pass,
+            None,
+            runs,
+            exec,
+            Some(tokens_gpu),
+            None,
+            logits_buf,
+            LogitsMode::All,
+            snap_row,
+            df_aux,
+            spec_sc.gdn_replay.as_ref(),
+        )?;
+        pass.context("GPU verify_batch pass unexpectedly flushed")
+    }
+
+    /// Rolls back a single session block after [`Self::verify_batch_runs`]:
+    /// restores post-row-0 GDN snapshot when `kept < total_rows` and replays
+    /// the remaining `kept - 1` accepted rows when `kept > 1`.
+    pub(crate) fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        gdn_states: &mut [GdnState],
+        spec_sc: &GraphSpecScratch,
+        offset: usize,
+        total_rows: usize,
+        kept: usize,
+    ) -> Result<()> {
+        if gdn_states.is_empty() || kept >= total_rows {
+            return Ok(());
+        }
+        for st in gdn_states.iter_mut() {
+            st.take_rollback_snapshot();
+        }
+        if kept > 1 {
+            let pass = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            pass.set_short();
+            self.encode_replay_gdn(ctx, &pass, gdn_states, spec_sc, offset, kept - 1)?;
+            pass.commit_wait()?;
+        }
+        Ok(())
+    }
+
     /// Runs a single chunk (`1..=PREFILL_CHUNK` tokens) against caller-owned KV
     /// caches and execution scratch, committing and waiting before returning.
     #[allow(clippy::too_many_arguments)]
@@ -2874,6 +4509,38 @@ impl LoadedGraph {
         &self,
         ctx: &'a MetalContext,
         pass: &mut Option<ComputePass<'a>>,
+        pending: Option<&mut std::collections::VecDeque<crate::metal::PendingPass<'a>>>,
+        runs: &[SessionRun<'_>],
+        exec: &ExecScratch,
+        tokens_gpu: Option<&Tensor>,
+        tokens_host: Option<&[u32]>,
+        logits_buf: &Tensor,
+        logits_mode: LogitsMode,
+    ) -> Result<()> {
+        self.forward_layout_pass_with_spec(
+            ctx,
+            pass,
+            pending,
+            runs,
+            exec,
+            tokens_gpu,
+            tokens_host,
+            logits_buf,
+            logits_mode,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Generalized [`Self::forward_layout_pass`] with optional GDN rollback
+    /// snapshot row, DFlash2 auxiliary tap capture, and tiled-GDN replay
+    /// capture buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_layout_pass_with_spec<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
         mut pending: Option<
             &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
         >,
@@ -2883,6 +4550,9 @@ impl LoadedGraph {
         tokens_host: Option<&[u32]>,
         logits_buf: &Tensor,
         logits_mode: LogitsMode,
+        snap_row: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+        gdn_replay: Option<&GdnReplayScratch>,
     ) -> Result<()> {
         ensure!(!runs.is_empty(), "forward_layout_pass requires at least one run");
         let mut m = 0usize;
@@ -3024,10 +4694,35 @@ impl LoadedGraph {
 
         let scratch_bytes = exec.dequant_scratch.byte_len();
         let f32_scratch_elems = exec.f32_gemm_scratch.numel();
+        let is_short = m <= MAX_BATCH_ROWS;
+        #[cfg(target_os = "linux")]
+        if is_short && let Some(p) = pass.as_ref() {
+            p.set_short();
+        }
+        #[cfg(target_os = "linux")]
+        let ane_active = self.ane_ffn.as_ref().filter(|a| {
+            runs.len() == 1
+                && logits_mode != LogitsMode::All
+                && snap_row.is_none()
+                && m >= a.min_rows
+                && m <= a.chunk_m
+                && exec.ane.is_some()
+        });
+        #[cfg(target_os = "linux")]
+        let mut ane_ring = AneRingGuard(ane_active.map(|_| {
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING)
+        }));
         let pipeline_every: usize = if pending.is_some()
             && m > MAX_BATCH_ROWS
             && tokens_gpu.is_none()
             && runs.len() == 1
+            && {
+                #[cfg(target_os = "linux")]
+                let no_ane = ane_active.is_none();
+                #[cfg(not(target_os = "linux"))]
+                let no_ane = true;
+                no_ane
+            }
             && self.layers_fully_gpu_for_prefill(
                 ctx,
                 &exec.final_norm_out,
@@ -3058,6 +4753,297 @@ impl LoadedGraph {
                     skip_first_norm = false;
                     op_idx += 1;
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(ane) = ane_active
+                    && ane.has_layer(layer_idx)
+                    && let Some(ane_sc) = exec.ane.as_ref()
+                    && let Some((inp_name, out_name, consumed)) =
+                        match_dense_ffn_at(&layer.ops, op_idx)
+                {
+                    let inp_bf = pool.get(inp_name, m)?;
+                    let out_bf = pool.alloc_out(out_name, h, m, &[inp_name])?;
+                    let xn_f32 = ane_sc.xn_f32.view(0, &[m, h])?;
+                    let sout_f32 = ane_sc.sout_f32.view(0, &[m, h])?;
+                    {
+                        let p = open_pass(ctx, pass)?;
+                        crate::kernels::dflash2::cast_bf16_to_f32(
+                            ctx,
+                            p,
+                            &inp_bf,
+                            &xn_f32,
+                            m * h,
+                        )?;
+                        p.memory_barrier()?;
+                    }
+                    let owned_pass = pass.take().context("ANE FFN missing pass")?;
+                    let ring = ane_ring.0.as_mut().context("ANE FFN missing ring")?;
+                    let next_pass = if ane.i_gpu > 0
+                        && let Some(gs) =
+                            self.ane_gpu_ffn.get(layer_idx).and_then(|o| o.as_ref())
+                        && let (Some(sg_b), Some(su_b), Some(sa_b), Some(so_b)) = (
+                            &ane_sc.split_g,
+                            &ane_sc.split_u,
+                            &ane_sc.split_act,
+                            &ane_sc.split_out_bf16,
+                        ) {
+                        let i_gpu = gs.i_gpu;
+                        let sg = sg_b.view(0, &[m, i_gpu])?;
+                        let su = su_b.view(0, &[m, i_gpu])?;
+                        let sa = sa_b.view(0, &[m, i_gpu])?;
+                        let so = so_b.view(0, &[m, h])?;
+                        ane.run_ffn_layer_split(
+                            ctx,
+                            owned_pass,
+                            ring,
+                            |c| c.begin_concurrent(),
+                            layer_idx,
+                            &xn_f32,
+                            &sout_f32,
+                            m,
+                            |p| {
+                                let g_route = dispatch_qweight(
+                                    ctx,
+                                    p,
+                                    &gs.gate,
+                                    &inp_bf,
+                                    &sg,
+                                    m,
+                                    &exec.dequant_scratch,
+                                    &exec.f32_gemm_scratch,
+                                )?;
+                                if route_uses_dequant_scratch(g_route)
+                                    || route_uses_f32_scratch(g_route)
+                                {
+                                    p.level_barrier(&[&sg, &exec.f32_gemm_scratch])?;
+                                }
+                                dispatch_qweight(
+                                    ctx,
+                                    p,
+                                    &gs.up,
+                                    &inp_bf,
+                                    &su,
+                                    m,
+                                    &exec.dequant_scratch,
+                                    &exec.f32_gemm_scratch,
+                                )?;
+                                p.memory_barrier()?;
+                                elementwise::silu_mul_bf16(ctx, p, &sg, &su, &sa)?;
+                                p.memory_barrier()?;
+                                dispatch_qweight(
+                                    ctx,
+                                    p,
+                                    &gs.down,
+                                    &sa,
+                                    &so,
+                                    m,
+                                    &exec.dequant_scratch,
+                                    &exec.f32_gemm_scratch,
+                                )?;
+                                p.memory_barrier()?;
+                                crate::kernels::dflash2::cast_bf16_to_f32(
+                                    ctx,
+                                    p,
+                                    &so,
+                                    &sout_f32,
+                                    m * h,
+                                )?;
+                                p.memory_barrier()
+                            },
+                        )?
+                    } else {
+                        ane.run_ffn_layer(
+                            ctx,
+                            owned_pass,
+                            ring,
+                            |c| c.begin_concurrent(),
+                            layer_idx,
+                            &xn_f32,
+                            &sout_f32,
+                            m,
+                        )?
+                    };
+                    elementwise::cast_f32_to_bf16(ctx, &next_pass, &sout_f32, &out_bf)?;
+                    next_pass.memory_barrier()?;
+                    *pass = Some(next_pass);
+                    op_idx += consumed;
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(ane) = ane_active
+                    && ane.has_mixer_in(layer_idx)
+                    && m > MAX_BATCH_ROWS
+                    && !self.spec.rope.traditional
+                    && let Some(ane_sc) = exec.ane.as_ref()
+                    && let (
+                        Some((q_norm_f32, k_norm_f32)),
+                        Some(qg_buf),
+                        Some(k_buf),
+                        Some(v_buf),
+                        Some(y_buf),
+                    ) = (
+                        self.ane_attn_norms.get(layer_idx).and_then(|o| o.as_ref()),
+                        ane_sc.attn_qg_f32.as_ref(),
+                        ane_sc.attn_k_f32.as_ref(),
+                        ane_sc.attn_v_f32.as_ref(),
+                        ane_sc.attn_y_f32.as_ref(),
+                    )
+                    && let Some(m_attn) = match_dense_attn_at(&layer.ops, op_idx, h)
+                {
+                    let (nq, nkv, hd) =
+                        (m_attn.num_q_heads, m_attn.num_kv_heads, m_attn.head_dim);
+                    let q_w = nq * hd;
+                    let qg_w = 2 * q_w;
+                    let kv_w = nkv * hd;
+                    if qg_buf.numel() >= m * qg_w
+                        && k_buf.numel() >= m * kv_w
+                        && v_buf.numel() >= m * kv_w
+                        && y_buf.numel() >= m * q_w
+                    {
+                        let inp_bf = pool.get(m_attn.inp_name, m)?;
+                        let qb_t =
+                            pool.alloc_out(m_attn.q_name, q_w, m, &[m_attn.inp_name])?;
+                        let kb_t = pool.alloc_out(
+                            m_attn.k_name,
+                            kv_w,
+                            m,
+                            &[m_attn.inp_name, m_attn.q_name],
+                        )?;
+                        let vb_t = pool.alloc_out(
+                            m_attn.v_name,
+                            kv_w,
+                            m,
+                            &[m_attn.inp_name, m_attn.q_name, m_attn.k_name],
+                        )?;
+                        let attn_bf = pool.alloc_out(
+                            m_attn.attn_out_name,
+                            q_w,
+                            m,
+                            &[m_attn.q_name, m_attn.k_name, m_attn.v_name],
+                        )?;
+                        let o_bf = pool.alloc_out(
+                            m_attn.o_out_name,
+                            h,
+                            m,
+                            &[m_attn.attn_out_name],
+                        )?;
+                        let xn_f32 = ane_sc.xn_f32.view(0, &[m, h])?;
+                        let qg_f32 = qg_buf.view(0, &[m, qg_w])?;
+                        let k_f32 = k_buf.view(0, &[m, kv_w])?;
+                        let v_f32 = v_buf.view(0, &[m, kv_w])?;
+                        let y_f32 = y_buf.view(0, &[m, q_w])?;
+                        let sout_f32 = ane_sc.sout_f32.view(0, &[m, h])?;
+                        {
+                            let p = open_pass(ctx, pass)?;
+                            crate::kernels::dflash2::cast_bf16_to_f32(
+                                ctx,
+                                p,
+                                &inp_bf,
+                                &xn_f32,
+                                m * h,
+                            )?;
+                            p.memory_barrier()?;
+                        }
+                        let owned_pass =
+                            pass.take().context("ANE attn in missing pass")?;
+                        let ring =
+                            ane_ring.0.as_mut().context("ANE attn in missing ring")?;
+                        let mid_pass = ane.run_mixer_in(
+                            ctx,
+                            owned_pass,
+                            ring,
+                            |c| c.begin_concurrent(),
+                            layer_idx,
+                            &xn_f32,
+                            m,
+                            &[
+                                (&qg_f32, 0, qg_w),
+                                (&k_f32, qg_w, kv_w),
+                                (&v_f32, qg_w + kv_w, kv_w),
+                            ],
+                            |_| Ok(()),
+                        )?;
+                        let run = &runs[0];
+                        let kv = &run.kv_caches[m_attn.kv_index];
+                        qwen36::attn_prep(
+                            ctx,
+                            &mid_pass,
+                            &qg_f32,
+                            &k_f32,
+                            &v_f32,
+                            q_norm_f32,
+                            k_norm_f32,
+                            &qb_t,
+                            &kb_t,
+                            &vb_t,
+                            m,
+                            nq,
+                            nkv,
+                            run.pos,
+                            m_attn.rot,
+                            self.spec.rope.theta,
+                            m_attn.eps,
+                        )?;
+                        mid_pass.memory_barrier()?;
+                        let kb_v = kb_t.view(0, &[m, nkv, hd])?;
+                        let vb_v = vb_t.view(0, &[m, nkv, hd])?;
+                        attention::scatter_kv(ctx, &mid_pass, &kv.k, &kb_v, run.pos)?;
+                        attention::scatter_kv(ctx, &mid_pass, &kv.v, &vb_v, run.pos)?;
+                        mid_pass.memory_barrier()?;
+                        let qb_v = qb_t.view(0, &[m, nq, hd])?;
+                        let attn_v = attn_bf.view(0, &[m, nq, hd])?;
+                        attention::sdpa_prefill(
+                            ctx,
+                            &mid_pass,
+                            &qb_v,
+                            &kv.k.values,
+                            &kv.v.values,
+                            &attn_v,
+                            run.pos,
+                            m_attn.scale,
+                        )?;
+                        mid_pass.memory_barrier()?;
+                        qwen36::attn_gate(
+                            ctx, &mid_pass, &attn_bf, &qg_f32, &y_f32, m, nq,
+                        )?;
+                        mid_pass.memory_barrier()?;
+                        if ane.has_mixer_out(layer_idx) {
+                            let out_pass = ane.run_mixer_out(
+                                ctx,
+                                mid_pass,
+                                ring,
+                                |c| c.begin_concurrent(),
+                                layer_idx,
+                                &y_f32,
+                                &sout_f32,
+                                m,
+                            )?;
+                            elementwise::cast_f32_to_bf16(
+                                ctx, &out_pass, &sout_f32, &o_bf,
+                            )?;
+                            out_pass.memory_barrier()?;
+                            *pass = Some(out_pass);
+                        } else {
+                            elementwise::cast_f32_to_bf16(
+                                ctx, &mid_pass, &y_f32, &attn_bf,
+                            )?;
+                            mid_pass.memory_barrier()?;
+                            *pass = Some(mid_pass);
+                            dispatch_linear_pass(
+                                ctx,
+                                pass,
+                                m_attn.o_weight,
+                                &attn_bf,
+                                &o_bf,
+                                m,
+                                &exec.dequant_scratch,
+                                &exec.f32_gemm_scratch,
+                            )?;
+                            open_pass(ctx, pass)?.memory_barrier()?;
+                        }
+                        op_idx += m_attn.ops_consumed;
+                        continue;
+                    }
                 }
                 if op_idx + 2 < layer.ops.len()
                     && let (
@@ -3176,6 +5162,65 @@ impl LoadedGraph {
                         p.memory_barrier()?;
                     }
                     LoadedOp::Linear { input, output, weight, bias } => {
+                        #[cfg(target_os = "linux")]
+                        if bias.is_none()
+                            && op_idx > 0
+                            && let Some(ane) = ane_active
+                            && ane.has_mixer_out(layer_idx)
+                            && !ane.has_mixer_in(layer_idx)
+                            && let Some(ane_sc) = exec.ane.as_ref()
+                            && let Some(attn_y_buf) = ane_sc.attn_y_f32.as_ref()
+                            && let LoadedOp::GqaAttention {
+                                output: ga_out,
+                                num_q_heads,
+                                head_dim,
+                                ..
+                            } = &layer.ops[op_idx - 1]
+                            && input == ga_out
+                            && weight.out_features() == h
+                            && weight.in_features() == num_q_heads * head_dim
+                            && attn_y_buf.numel() >= m * weight.in_features()
+                        {
+                            let inp_bf = pool.get(input, m)?;
+                            let out_bf = pool.alloc_out(output, h, m, &[input])?;
+                            let y_w = weight.in_features();
+                            let y_f32 = attn_y_buf.view(0, &[m, y_w])?;
+                            let sout_f32 = ane_sc.sout_f32.view(0, &[m, h])?;
+                            {
+                                let p = open_pass(ctx, pass)?;
+                                crate::kernels::dflash2::cast_bf16_to_f32(
+                                    ctx,
+                                    p,
+                                    &inp_bf,
+                                    &y_f32,
+                                    m * y_w,
+                                )?;
+                                p.memory_barrier()?;
+                            }
+                            let owned_pass =
+                                pass.take().context("ANE attn out missing pass")?;
+                            let ring = ane_ring
+                                .0
+                                .as_mut()
+                                .context("ANE attn out missing ring")?;
+                            let next_pass = ane.run_mixer_out(
+                                ctx,
+                                owned_pass,
+                                ring,
+                                |c| c.begin_concurrent(),
+                                layer_idx,
+                                &y_f32,
+                                &sout_f32,
+                                m,
+                            )?;
+                            elementwise::cast_f32_to_bf16(
+                                ctx, &next_pass, &sout_f32, &out_bf,
+                            )?;
+                            next_pass.memory_barrier()?;
+                            *pass = Some(next_pass);
+                            op_idx += 1;
+                            continue;
+                        }
                         let inp = pool.get(input, m)?;
                         let out_f = weight.out_features();
                         let out = pool.alloc_out(output, out_f, m, &[input])?;
@@ -3862,6 +5907,24 @@ impl LoadedGraph {
                     LoadedOp::GdnBlock { gdn_index, input, output, gdn } => {
                         let inp = pool.get(input, m)?;
                         let out = pool.alloc_out(output, h, m, &[input])?;
+                        #[cfg(target_os = "linux")]
+                        let ane_gdn = match (
+                            ane_active,
+                            exec.ane.as_ref(),
+                            ane_ring.0.as_mut(),
+                        ) {
+                            (Some(ane), Some(ane_sc), Some(ring))
+                                if ane.has_mixer_layer(layer_idx) =>
+                            {
+                                Some(AneGdnCtx {
+                                    ane,
+                                    layer_idx,
+                                    ring,
+                                    scratch: ane_sc,
+                                })
+                            }
+                            _ => None,
+                        };
                         run_gdn_block_layout(
                             ctx,
                             pass,
@@ -3875,6 +5938,10 @@ impl LoadedGraph {
                             &exec.dequant_scratch,
                             &exec.f32_gemm_scratch,
                             exec.gdn.as_ref(),
+                            snap_row,
+                            gdn_replay,
+                            #[cfg(target_os = "linux")]
+                            ane_gdn,
                         )?;
                     }
                     LoadedOp::Add { a, b, output } => {
@@ -4020,6 +6087,27 @@ impl LoadedGraph {
                 }
                 op_idx += 1;
             }
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) =
+                    df.config.target_layer_ids.iter().position(|&t| t == layer_idx)
+            {
+                let x_t = pool.get("x", m)?;
+                let p = open_pass(ctx, pass)?;
+                crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                    ctx,
+                    p,
+                    &x_t,
+                    dst_aux,
+                    h,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                p.level_barrier(&[dst_aux])?;
+            }
             if pipeline_every > 0
                 && (layer_idx + 1).is_multiple_of(pipeline_every)
                 && layer_idx + 1 < self.layers.len()
@@ -4038,7 +6126,7 @@ impl LoadedGraph {
         }
 
         // 3. Final norm + lm_head -> F32 logits.
-        match logits_mode {
+        let logits_res = match logits_mode {
             LogitsMode::None => Ok(()),
             LogitsMode::Last => {
                 if !final_norm_done {
@@ -4088,7 +6176,17 @@ impl LoadedGraph {
                 let flat_logits = logits_buf.view(0, &[m * vocab])?;
                 self.apply_logit_post_pass(ctx, pass, &flat_logits)
             }
+        };
+        #[cfg(target_os = "linux")]
+        if is_short && let Some(p) = pass.as_ref() {
+            p.set_short();
         }
+        #[cfg(target_os = "linux")]
+        if let Err(e) = ane_ring.finish(pass) {
+            return logits_res.and(Err(e));
+        }
+        let _ = is_short;
+        logits_res
     }
 
     fn project_logits_pass<'a>(
@@ -6122,6 +8220,334 @@ fn split_cols_host(src: &Tensor, dsts: &[&Tensor], m: usize) -> Result<()> {
     Ok(())
 }
 
+/// Guard that drains any pending Linux ANE passes on exit or early error.
+#[cfg(target_os = "linux")]
+struct AneRingGuard<'a>(Option<crate::ane_ffn::PendingRing<'a>>);
+
+#[cfg(target_os = "linux")]
+impl<'a> AneRingGuard<'a> {
+    fn finish(&mut self, pass: &mut Option<ComputePass<'a>>) -> Result<()> {
+        if let Some(mut ring) = self.0.take() {
+            if let Some(p) = pass.take() {
+                ring.push(p.commit()?)?;
+            }
+            ring.wait_all()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AneRingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ring) = self.0.take() {
+            let _ = ring.wait_all();
+        }
+    }
+}
+
+/// Matches a dense SwiGLU FFN sequence (`gate` + `up` -> `SiluMul` -> `down`)
+/// starting at `op_idx` in either fused (3-op) or unfused (4-op) form.
+/// Returns `(input_name, output_name, ops_consumed)`.
+#[cfg(target_os = "linux")]
+fn match_dense_ffn_at<'a>(
+    ops: &'a [LoadedOp],
+    op_idx: usize,
+) -> Option<(&'a str, &'a str, usize)> {
+    if op_idx + 2 < ops.len()
+        && let (
+            LoadedOp::FusedLinear {
+                input,
+                outputs,
+                weight: LinearWeights::Gguf(gw),
+                ..
+            },
+            LoadedOp::SiluMul { gate, up, output: act_out },
+            LoadedOp::Linear {
+                input: down_in,
+                output: ffn_out,
+                weight: LinearWeights::Gguf(dw),
+                bias: None,
+            },
+        ) = (&ops[op_idx], &ops[op_idx + 1], &ops[op_idx + 2])
+        && outputs.len() == 2
+        && gw.parts.len() == 2
+        && dw.parts.len() == 1
+        && down_in == act_out
+        && ((gate == &outputs[0].0 && up == &outputs[1].0)
+            || (gate == &outputs[1].0 && up == &outputs[0].0))
+    {
+        return Some((input.as_str(), ffn_out.as_str(), 3));
+    }
+    if op_idx + 3 < ops.len()
+        && let (
+            LoadedOp::Linear {
+                input: g_in,
+                output: g_out,
+                weight: LinearWeights::Gguf(gw),
+                bias: None,
+            },
+            LoadedOp::Linear {
+                input: u_in,
+                output: u_out,
+                weight: LinearWeights::Gguf(uw),
+                bias: None,
+            },
+            LoadedOp::SiluMul { gate, up, output: act_out },
+            LoadedOp::Linear {
+                input: down_in,
+                output: ffn_out,
+                weight: LinearWeights::Gguf(dw),
+                bias: None,
+            },
+        ) = (&ops[op_idx], &ops[op_idx + 1], &ops[op_idx + 2], &ops[op_idx + 3])
+        && g_in == u_in
+        && gw.parts.len() == 1
+        && uw.parts.len() == 1
+        && dw.parts.len() == 1
+        && down_in == act_out
+        && ((gate == g_out && up == u_out) || (gate == u_out && up == g_out))
+    {
+        return Some((g_in.as_str(), ffn_out.as_str(), 4));
+    }
+    None
+}
+
+/// Extracts `(gate, up, down)` GGUF `QWeight` references from a dense SwiGLU
+/// layer for ANE/GPU channel-split slicing.
+#[cfg(target_os = "linux")]
+fn find_dense_ffn_qweights(ops: &[LoadedOp]) -> Option<(&QWeight, &QWeight, &QWeight)> {
+    for op_idx in 0..ops.len() {
+        let Some((_, _, consumed)) = match_dense_ffn_at(ops, op_idx) else {
+            continue;
+        };
+        if consumed == 3
+            && let (
+                LoadedOp::FusedLinear {
+                    outputs, weight: LinearWeights::Gguf(gw), ..
+                },
+                LoadedOp::SiluMul { gate, .. },
+                LoadedOp::Linear { weight: LinearWeights::Gguf(dw), .. },
+            ) = (&ops[op_idx], &ops[op_idx + 1], &ops[op_idx + 2])
+        {
+            let (g_part, u_part) = if gate == &outputs[0].0 {
+                (&gw.parts[0], &gw.parts[1])
+            } else {
+                (&gw.parts[1], &gw.parts[0])
+            };
+            return Some((g_part, u_part, &dw.parts[0]));
+        }
+        if consumed == 4
+            && let (
+                LoadedOp::Linear {
+                    output: o0, weight: LinearWeights::Gguf(w0), ..
+                },
+                LoadedOp::Linear { weight: LinearWeights::Gguf(w1), .. },
+                LoadedOp::SiluMul { gate, .. },
+                LoadedOp::Linear { weight: LinearWeights::Gguf(dw), .. },
+            ) = (&ops[op_idx], &ops[op_idx + 1], &ops[op_idx + 2], &ops[op_idx + 3])
+        {
+            let (g_part, u_part) = if gate == o0 {
+                (&w0.parts[0], &w1.parts[0])
+            } else {
+                (&w1.parts[0], &w0.parts[0])
+            };
+            return Some((g_part, u_part, &dw.parts[0]));
+        }
+    }
+    None
+}
+
+/// Matched full-attention dense mixer sequence (`q`/`k`/`v` projections in
+/// fused or unfused form, followed by `SplitQGate -> QkNorm -> Rope ->
+/// GqaAttention -> Linear(o)`).
+#[cfg(target_os = "linux")]
+struct DenseAttnMatch<'a> {
+    inp_name: &'a str,
+    q_name: &'a str,
+    k_name: &'a str,
+    v_name: &'a str,
+    attn_out_name: &'a str,
+    o_out_name: &'a str,
+    o_weight: &'a LinearWeights,
+    kv_index: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rot: usize,
+    eps: f32,
+    scale: f32,
+    ops_consumed: usize,
+}
+
+/// Matches a Qwen3.5/3.6 gated full-attention block starting at `op_idx`
+/// regardless of how `optimize_spec_gguf` partitioned `attn_q`/`attn_k`/
+/// `attn_v` across `Linear` and `FusedLinear` ops.
+#[cfg(target_os = "linux")]
+fn match_dense_attn_at<'a>(
+    ops: &'a [LoadedOp],
+    op_idx: usize,
+    hidden: usize,
+) -> Option<DenseAttnMatch<'a>> {
+    let mut proj_end = op_idx;
+    let mut inp_name: Option<&'a str> = None;
+    let mut proj_outs: Vec<(&'a str, usize)> = Vec::with_capacity(3);
+    while proj_end < ops.len() && proj_outs.len() < 3 {
+        match &ops[proj_end] {
+            LoadedOp::Linear { input, output, weight, bias: None } => {
+                if let Some(prev) = inp_name {
+                    if prev != input.as_str() {
+                        return None;
+                    }
+                } else {
+                    inp_name = Some(input.as_str());
+                }
+                if output == input || proj_outs.iter().any(|&(o, _)| o == output) {
+                    return None;
+                }
+                proj_outs.push((output.as_str(), weight.out_features()));
+            }
+            LoadedOp::FusedLinear { input, outputs, .. } => {
+                if let Some(prev) = inp_name {
+                    if prev != input.as_str() {
+                        return None;
+                    }
+                } else {
+                    inp_name = Some(input.as_str());
+                }
+                if proj_outs.len() + outputs.len() > 3 {
+                    return None;
+                }
+                for (output, out_f) in outputs {
+                    if output == input || proj_outs.iter().any(|&(o, _)| o == output) {
+                        return None;
+                    }
+                    proj_outs.push((output.as_str(), *out_f));
+                }
+            }
+            _ => break,
+        }
+        proj_end += 1;
+    }
+    let inp_name = inp_name?;
+    if proj_outs.len() != 3 || proj_end + 4 >= ops.len() {
+        return None;
+    }
+    let (
+        LoadedOp::SplitQGate {
+            input: sq_in,
+            q: sq_q,
+            gate: sq_gate,
+            num_q_heads: sq_nq,
+            head_dim: sq_hd,
+        },
+        LoadedOp::QkNorm {
+            q: qn_q,
+            k: qn_k,
+            num_q_heads: qn_nq,
+            num_kv_heads: qn_nkv,
+            head_dim: qn_hd,
+            eps,
+            w_bias,
+            ..
+        },
+        LoadedOp::Rope {
+            q: rp_q,
+            k: rp_k,
+            head_dim: rp_hd,
+            num_q_heads: rp_nq,
+            num_kv_heads: rp_nkv,
+            rot,
+        },
+        LoadedOp::GqaAttention {
+            kv_index,
+            shared_kv: false,
+            q: ga_q,
+            k: ga_k,
+            v: ga_v,
+            output: ga_out,
+            num_q_heads: ga_nq,
+            num_kv_heads: ga_nkv,
+            head_dim: ga_hd,
+            scale,
+            sliding_window: None,
+            logit_softcap: None,
+            gate: Some(ga_gate),
+        },
+        LoadedOp::Linear { input: o_in, output: o_out, weight: o_weight, bias: None },
+    ) = (
+        &ops[proj_end],
+        &ops[proj_end + 1],
+        &ops[proj_end + 2],
+        &ops[proj_end + 3],
+        &ops[proj_end + 4],
+    )
+    else {
+        return None;
+    };
+    if *sq_nq == 0
+        || *qn_nkv == 0
+        || *sq_nq != *qn_nq
+        || *qn_nq != *rp_nq
+        || *rp_nq != *ga_nq
+        || *qn_nkv != *rp_nkv
+        || *rp_nkv != *ga_nkv
+        || *sq_hd != qwen36::HEAD_DIM
+        || *qn_hd != qwen36::HEAD_DIM
+        || *rp_hd != qwen36::HEAD_DIM
+        || *ga_hd != qwen36::HEAD_DIM
+        || sq_q != qn_q
+        || qn_q != rp_q
+        || rp_q != ga_q
+        || qn_k != rp_k
+        || rp_k != ga_k
+        || sq_gate != ga_gate
+        || sq_q == sq_gate
+        || sq_q == qn_k
+        || sq_gate == qn_k
+        || ga_out != o_in
+        || *w_bias != 0.0
+        || *rot == 0
+        || *rot > qwen36::HEAD_DIM
+        || !rot.is_multiple_of(2)
+        || o_weight.in_features() != sq_nq * sq_hd
+        || o_weight.out_features() != hidden
+        || sq_in == qn_k
+        || sq_in == ga_v
+        || qn_k == ga_v
+    {
+        return None;
+    }
+    let qg_w = 2 * sq_nq * sq_hd;
+    let kv_w = qn_nkv * qn_hd;
+    let has_out = |name: &str, width: usize| {
+        proj_outs.iter().any(|&(o, w)| o == name && w == width)
+    };
+    if !has_out(sq_in.as_str(), qg_w)
+        || !has_out(qn_k.as_str(), kv_w)
+        || !has_out(ga_v.as_str(), kv_w)
+    {
+        return None;
+    }
+    Some(DenseAttnMatch {
+        inp_name,
+        q_name: sq_q.as_str(),
+        k_name: qn_k.as_str(),
+        v_name: ga_v.as_str(),
+        attn_out_name: ga_out.as_str(),
+        o_out_name: o_out.as_str(),
+        o_weight,
+        kv_index: *kv_index,
+        num_q_heads: *sq_nq,
+        num_kv_heads: *qn_nkv,
+        head_dim: *sq_hd,
+        rot: *rot,
+        eps: *eps,
+        scale: *scale,
+        ops_consumed: (proj_end + 5) - op_idx,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_gdn_block_layout<'a>(
     ctx: &'a MetalContext,
@@ -6136,6 +8562,9 @@ fn run_gdn_block_layout<'a>(
     dequant_scratch: &Tensor,
     f32_gemm_scratch: &Tensor,
     scratch: Option<&GdnScratch>,
+    snap_row: Option<usize>,
+    gdn_replay: Option<&GdnReplayScratch>,
+    #[cfg(target_os = "linux")] mut ane_ctx: Option<AneGdnCtx<'_, 'a>>,
 ) -> Result<()> {
     let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
     let v_dim = gdn.v_heads * gdn.head_dim;
@@ -6148,26 +8577,53 @@ fn run_gdn_block_layout<'a>(
         && gdn.v_heads.is_multiple_of(gdn.k_heads)
         && let Some(gdn_sc) = scratch
     {
+        #[cfg(target_os = "linux")]
+        let (use_ane_in, use_ane_out) = match ane_ctx.as_ref() {
+            Some(ac) => {
+                let common =
+                    m <= ac.ane.chunk_m && runs.len() == 1 && snap_row.is_none();
+                let u_in = common
+                    && ac.ane.has_mixer_in(ac.layer_idx)
+                    && ac.scratch.xn_f32.numel() >= m * h
+                    && gdn_sc.tiled.as_ref().is_some_and(|gs| {
+                        gs.qkv_f32.numel() >= m * qkv_dim
+                            && gs.gate_f32.numel() >= m * v_dim
+                    });
+                let u_out = common
+                    && ac.ane.has_mixer_out(ac.layer_idx)
+                    && ac.scratch.sout_f32.numel() >= m * h
+                    && ac
+                        .scratch
+                        .gdn_y_f32
+                        .as_ref()
+                        .is_some_and(|t| t.numel() >= m * v_dim);
+                (u_in, u_out)
+            }
+            None => (false, false),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (use_ane_in, use_ane_out) = (false, false);
+
         if gdn.tiled_key_heads
             && let Some(gs) = &gdn_sc.tiled
-            && linear_uses_gpu_for(
-                ctx,
-                &gdn.qkv,
-                inp,
-                m,
-                DType::F32,
-                scratch_bytes,
-                f32_scratch_elems,
-            )
-            && linear_uses_gpu_for(
-                ctx,
-                &gdn.gate,
-                inp,
-                m,
-                DType::F32,
-                scratch_bytes,
-                f32_scratch_elems,
-            )
+            && (use_ane_in
+                || (linear_uses_gpu_for(
+                    ctx,
+                    &gdn.qkv,
+                    inp,
+                    m,
+                    DType::F32,
+                    scratch_bytes,
+                    f32_scratch_elems,
+                ) && linear_uses_gpu_for(
+                    ctx,
+                    &gdn.gate,
+                    inp,
+                    m,
+                    DType::F32,
+                    scratch_bytes,
+                    f32_scratch_elems,
+                )))
             && linear_uses_gpu_for(
                 ctx,
                 &gdn.alpha,
@@ -6187,134 +8643,241 @@ fn run_gdn_block_layout<'a>(
                 f32_scratch_elems,
             )
         {
-            let qkv_f = gs.qkv_f32.view(0, &[m * qkv_dim])?;
-            let gate_f = gs.gate_f32.view(0, &[m * v_dim])?;
-            let alpha_f = gs.alpha_f32.view(0, &[m * gdn.v_heads])?;
-            let beta_f = gs.beta_f32.view(0, &[m * gdn.v_heads])?;
+            let rep_buf = if snap_row.is_some() && m <= MAX_BATCH_ROWS {
+                gdn_replay
+                    .and_then(|r| r.layers.get(gdn_index))
+                    .and_then(|o| o.as_ref())
+            } else {
+                None
+            };
+            let qkv_f =
+                rep_buf.map_or(&gs.qkv_f32, |b| &b.qkv_f32).view(0, &[m * qkv_dim])?;
+            let gate_f =
+                rep_buf.map_or(&gs.gate_f32, |b| &b.gate_f32).view(0, &[m * v_dim])?;
+            let alpha_f = rep_buf
+                .map_or(&gs.alpha_f32, |b| &b.alpha_f32)
+                .view(0, &[m * gdn.v_heads])?;
+            let beta_f = rep_buf
+                .map_or(&gs.beta_f32, |b| &b.beta_f32)
+                .view(0, &[m * gdn.v_heads])?;
             let y_bf = gs.y_bf16.view(0, &[m, v_dim])?;
+            #[cfg(target_os = "linux")]
+            let y_f32 = if use_ane_out {
+                Some(
+                    ane_ctx
+                        .as_ref()
+                        .context("ANE GDN out missing ctx")?
+                        .scratch
+                        .gdn_y_f32
+                        .as_ref()
+                        .context("ANE GDN out missing y_f32")?
+                        .view(0, &[m, v_dim])?,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let y_f32: Option<Tensor> = None;
+            let y_target = y_f32.as_ref().unwrap_or(&y_bf);
+
+            #[cfg(target_os = "linux")]
+            if use_ane_in && let Some(ac) = ane_ctx.as_mut() {
+                let xn_f32 = ac.scratch.xn_f32.view(0, &[m, h])?;
+                {
+                    let p = open_pass(ctx, pass)?;
+                    crate::kernels::dflash2::cast_bf16_to_f32(
+                        ctx,
+                        p,
+                        inp,
+                        &xn_f32,
+                        m * h,
+                    )?;
+                    p.memory_barrier()?;
+                }
+                let owned_pass = pass.take().context("ANE GDN in missing pass")?;
+                let next_pass = ac.ane.run_mixer_in(
+                    ctx,
+                    owned_pass,
+                    ac.ring,
+                    |c| c.begin_concurrent(),
+                    ac.layer_idx,
+                    &xn_f32,
+                    m,
+                    &[(&qkv_f, 0, qkv_dim), (&gate_f, qkv_dim, v_dim)],
+                    |p| {
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &gdn.alpha,
+                            inp,
+                            &alpha_f,
+                            m,
+                            dequant_scratch,
+                            f32_gemm_scratch,
+                        )?;
+                        if linear_uses_dequant_scratch(
+                            ctx,
+                            &gdn.alpha,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ) || linear_uses_f32_scratch(
+                            ctx,
+                            &gdn.alpha,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ) {
+                            p.level_barrier(&[&alpha_f])?;
+                        }
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &gdn.beta,
+                            inp,
+                            &beta_f,
+                            m,
+                            dequant_scratch,
+                            f32_gemm_scratch,
+                        )
+                    },
+                )?;
+                *pass = Some(next_pass);
+            }
             {
                 let p = open_pass(ctx, pass)?;
-                if let (Some(qq), Some(qg), Some(qa), Some(qb)) = (
-                    gguf_part_if_gemv(
-                        ctx,
-                        &gdn.qkv,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ),
-                    gguf_part_if_gemv(
-                        ctx,
-                        &gdn.gate,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ),
-                    gguf_part_if_gemv(
-                        ctx,
-                        &gdn.alpha,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ),
-                    gguf_part_if_gemv(
-                        ctx,
-                        &gdn.beta,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ),
-                ) {
-                    dispatch_gguf_gemv_grouped(
-                        ctx,
-                        p,
-                        inp,
-                        &[(qq, &qkv_f), (qg, &gate_f), (qa, &alpha_f), (qb, &beta_f)],
-                        m,
-                    )?;
-                } else {
-                    dispatch_linear(
-                        ctx,
-                        p,
-                        &gdn.qkv,
-                        inp,
-                        &qkv_f,
-                        m,
-                        dequant_scratch,
-                        f32_gemm_scratch,
-                    )?;
-                    if linear_uses_dequant_scratch(
-                        ctx,
-                        &gdn.qkv,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
+                if !use_ane_in {
+                    if let (Some(qq), Some(qg), Some(qa), Some(qb)) = (
+                        gguf_part_if_gemv(
+                            ctx,
+                            &gdn.qkv,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ),
+                        gguf_part_if_gemv(
+                            ctx,
+                            &gdn.gate,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ),
+                        gguf_part_if_gemv(
+                            ctx,
+                            &gdn.alpha,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ),
+                        gguf_part_if_gemv(
+                            ctx,
+                            &gdn.beta,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ),
                     ) {
-                        p.level_barrier(&[&qkv_f])?;
+                        dispatch_gguf_gemv_grouped(
+                            ctx,
+                            p,
+                            inp,
+                            &[
+                                (qq, &qkv_f),
+                                (qg, &gate_f),
+                                (qa, &alpha_f),
+                                (qb, &beta_f),
+                            ],
+                            m,
+                        )?;
+                    } else {
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &gdn.qkv,
+                            inp,
+                            &qkv_f,
+                            m,
+                            dequant_scratch,
+                            f32_gemm_scratch,
+                        )?;
+                        if linear_uses_dequant_scratch(
+                            ctx,
+                            &gdn.qkv,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ) {
+                            p.level_barrier(&[&qkv_f])?;
+                        }
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &gdn.gate,
+                            inp,
+                            &gate_f,
+                            m,
+                            dequant_scratch,
+                            f32_gemm_scratch,
+                        )?;
+                        if linear_uses_dequant_scratch(
+                            ctx,
+                            &gdn.gate,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ) {
+                            p.level_barrier(&[&gate_f])?;
+                        }
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &gdn.alpha,
+                            inp,
+                            &alpha_f,
+                            m,
+                            dequant_scratch,
+                            f32_gemm_scratch,
+                        )?;
+                        if linear_uses_dequant_scratch(
+                            ctx,
+                            &gdn.alpha,
+                            inp,
+                            m,
+                            DType::F32,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        ) {
+                            p.level_barrier(&[&alpha_f])?;
+                        }
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &gdn.beta,
+                            inp,
+                            &beta_f,
+                            m,
+                            dequant_scratch,
+                            f32_gemm_scratch,
+                        )?;
                     }
-                    dispatch_linear(
-                        ctx,
-                        p,
-                        &gdn.gate,
-                        inp,
-                        &gate_f,
-                        m,
-                        dequant_scratch,
-                        f32_gemm_scratch,
-                    )?;
-                    if linear_uses_dequant_scratch(
-                        ctx,
-                        &gdn.gate,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ) {
-                        p.level_barrier(&[&gate_f])?;
-                    }
-                    dispatch_linear(
-                        ctx,
-                        p,
-                        &gdn.alpha,
-                        inp,
-                        &alpha_f,
-                        m,
-                        dequant_scratch,
-                        f32_gemm_scratch,
-                    )?;
-                    if linear_uses_dequant_scratch(
-                        ctx,
-                        &gdn.alpha,
-                        inp,
-                        m,
-                        DType::F32,
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ) {
-                        p.level_barrier(&[&alpha_f])?;
-                    }
-                    dispatch_linear(
-                        ctx,
-                        p,
-                        &gdn.beta,
-                        inp,
-                        &beta_f,
-                        m,
-                        dequant_scratch,
-                        f32_gemm_scratch,
-                    )?;
+                    p.memory_barrier()?;
                 }
-                p.memory_barrier()?;
                 let params = qwen36::GdnParams {
                     conv_w: &gdn.conv_w_f32_ck,
                     ssm_a: &gdn.ssm_a_neg_exp_f32,
@@ -6328,13 +8891,22 @@ fn run_gdn_block_layout<'a>(
                 for run in runs {
                     let st = &run.gdn_states[gdn_index];
                     let state = qwen36::GdnState { conv: &st.conv, s: &st.state };
+                    let snap = snap_row
+                        .filter(|&row| run.len > 1 && row < run.len)
+                        .and_then(|row| {
+                            st.alt.as_ref().map(|alt| qwen36::GdnSnapshot {
+                                row,
+                                conv: &alt.conv,
+                                s: &alt.state,
+                            })
+                        });
                     let qkv_r = qkv_f.view(off * qkv_dim, &[run.len * qkv_dim])?;
                     let alpha_r =
                         alpha_f.view(off * gdn.v_heads, &[run.len * gdn.v_heads])?;
                     let beta_r =
                         beta_f.view(off * gdn.v_heads, &[run.len * gdn.v_heads])?;
                     let gate_r = gate_f.view(off * v_dim, &[run.len * v_dim])?;
-                    let y_r = y_bf.view(off * v_dim, &[run.len * v_dim])?;
+                    let y_r = y_target.view(off * v_dim, &[run.len * v_dim])?;
                     if run.len <= 4 {
                         any_short = true;
                         qwen36::gdn_step(
@@ -6342,7 +8914,7 @@ fn run_gdn_block_layout<'a>(
                             p,
                             &params,
                             &state,
-                            None,
+                            snap.as_ref(),
                             &qkv_r,
                             &alpha_r,
                             &beta_r,
@@ -6356,6 +8928,7 @@ fn run_gdn_block_layout<'a>(
                         let c_r = gs.c_f32.view(off * qkv_dim, &[run.len * qkv_dim])?;
                         let o_r = gs.o_f32.view(off * v_dim, &[run.len * v_dim])?;
                         let gchunk_views = if runs.len() == 1
+                            && snap.is_none()
                             && run.len >= qwen36::GDN_CHUNK_MIN_ROWS
                             && run.len <= gs.gchunk_max_m
                             && gdn.v_heads / gdn.k_heads <= 3
@@ -6385,7 +8958,7 @@ fn run_gdn_block_layout<'a>(
                             p,
                             &params,
                             &state,
-                            None,
+                            snap.as_ref(),
                             chunk_ref.as_ref(),
                             &qkv_r,
                             &alpha_r,
@@ -6401,7 +8974,7 @@ fn run_gdn_block_layout<'a>(
                     }
                     off += run.len;
                 }
-                // Make `y_bf` visible to `gdn.out` and finish reading `st.conv`
+                // Make `y` visible to `gdn.out` and finish reading `st.conv`
                 // before `gdn_conv_window` updates it. `gdn_conv_window` only
                 // reads `qkv_f` and writes `st.conv`, so it overlaps in parallel
                 // with `gdn.out` (which reads `y_bf` and ends with its own
@@ -6415,15 +8988,52 @@ fn run_gdn_block_layout<'a>(
                             let st = &run.gdn_states[gdn_index];
                             let state =
                                 qwen36::GdnState { conv: &st.conv, s: &st.state };
+                            let snap = snap_row
+                                .filter(|&row| run.len > 1 && row < run.len)
+                                .and_then(|row| {
+                                    st.alt.as_ref().map(|alt| qwen36::GdnSnapshot {
+                                        row,
+                                        conv: &alt.conv,
+                                        s: &alt.state,
+                                    })
+                                });
                             let qkv_r =
                                 qkv_f.view(off * qkv_dim, &[run.len * qkv_dim])?;
                             qwen36::gdn_conv_window(
-                                ctx, p, &params, &state, None, &qkv_r, run.len,
+                                ctx,
+                                p,
+                                &params,
+                                &state,
+                                snap.as_ref(),
+                                &qkv_r,
+                                run.len,
                             )?;
                         }
                         off += run.len;
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if use_ane_out
+                && let Some(ac) = ane_ctx.as_mut()
+                && let Some(y_in) = y_f32.as_ref()
+            {
+                let sout_f32 = ac.scratch.sout_f32.view(0, &[m, h])?;
+                let owned_pass = pass.take().context("ANE GDN out missing pass")?;
+                let next_pass = ac.ane.run_mixer_out(
+                    ctx,
+                    owned_pass,
+                    ac.ring,
+                    |c| c.begin_concurrent(),
+                    ac.layer_idx,
+                    y_in,
+                    &sout_f32,
+                    m,
+                )?;
+                elementwise::cast_f32_to_bf16(ctx, &next_pass, &sout_f32, out)?;
+                next_pass.memory_barrier()?;
+                *pass = Some(next_pass);
+                return Ok(());
             }
             return dispatch_linear_pass(
                 ctx,
@@ -6436,6 +9046,11 @@ fn run_gdn_block_layout<'a>(
                 f32_gemm_scratch,
             );
         }
+
+        ensure!(
+            snap_row.is_none(),
+            "GDN rollback snapshot requires tiled GPU GDN path"
+        );
 
         if !gdn.tiled_key_heads
             && let Some(gs) = &gdn_sc.grouped
