@@ -1143,6 +1143,44 @@ struct Load<'a> {
     m: &'a Mapped,
     cfg: &'a Qwen4ExpConfig,
     expert_cache: Option<&'a ExpertCache>,
+    /// Repack verified-safe dense Q8_0 weights into `Q8_0NaxTile16x32`
+    /// (`LILY_REPACK_Q8=1` / `--repack-q8`, Linux matrix-unit GPUs only).
+    repack: bool,
+}
+
+impl Load<'_> {
+    /// Repacks `w` into `Q8_0NaxTile16x32` when repacking is enabled and `w`
+    /// is an eligible whole Q8_0 tensor; otherwise returns `w` unchanged.
+    /// Only call for weights that only ever go through standard dense
+    /// linear dispatch (`gemm_q8_0_i8_sets` / `gemv_sets`); never for HC,
+    /// GDN, expert, embedding, or `lm_head` weights.
+    fn repack_if_eligible(&self, w: QWeight) -> Result<QWeight> {
+        use crate::kernels::glm53::QWeightLayout;
+        if !self.repack
+            || w.ty != GgmlType::Q8_0
+            || w.layout != QWeightLayout::RowMajor
+            || w.cols < 32
+            || !w.cols.is_multiple_of(32)
+            || (w.cols / 32).checked_mul(34) != Some(w.row_bytes)
+            || !crate::kernels::linear::repacked_q8_0_fits_i32(w.rows, w.cols)
+        {
+            return Ok(w);
+        }
+        let p = self.ctx.begin_concurrent()?;
+        let dst = crate::kernels::glm53::repack_q8_0_nax_tile(self.ctx, &p, &w)?;
+        p.commit_wait()?;
+        Ok(dst)
+    }
+
+    /// [`Mapped::lin`] with each part repacked when eligible.
+    fn lin_repack(&self, names: &[&str]) -> Result<LinearWeights> {
+        Ok(LinearWeights::Gguf(GgufLinear {
+            parts: names
+                .iter()
+                .map(|n| self.repack_if_eligible(self.m.q(n)?))
+                .collect::<Result<_>>()?,
+        }))
+    }
 }
 
 impl Load<'_> {
@@ -1340,7 +1378,7 @@ impl Load<'_> {
 
     fn attn(&self, b: &str) -> Result<AttnWeights> {
         let n = |s: &str| format!("{b}{s}.weight");
-        let qkv_proj = self.m.lin(&[&n("attn_q"), &n("attn_k"), &n("attn_v")])?;
+        let qkv_proj = self.lin_repack(&[&n("attn_q"), &n("attn_k"), &n("attn_v")])?;
         let c = self.cfg;
         let q_rows = 2 * c.num_attention_heads * c.head_dim;
         let kv = c.num_key_value_heads * c.head_dim;
@@ -1353,16 +1391,16 @@ impl Load<'_> {
             raw.extend_from_slice(&self.g.read_bytes(tq.offset, tq.bytes as usize)?);
             raw.extend_from_slice(&self.g.read_bytes(tk.offset, tk.bytes as usize)?);
             LinearWeights::Gguf(GgufLinear {
-                parts: vec![QWeight::from_bytes(
+                parts: vec![self.repack_if_eligible(QWeight::from_bytes(
                     self.ctx,
                     &raw,
                     tq.ty,
                     tq.row_len(),
                     tq.rows() + tk.rows(),
-                )?],
+                )?)?],
             })
         } else {
-            self.m.lin(&[&iq_name, &ik_name])?
+            self.lin_repack(&[&iq_name, &ik_name])?
         };
         Ok(AttnWeights {
             q_proj: qkv_proj.view_rows(0, q_rows)?,
@@ -1371,7 +1409,7 @@ impl Load<'_> {
             qkv_proj,
             q_norm: norm(self.ctx, self.g, &n("attn_q_norm"))?,
             k_norm: norm(self.ctx, self.g, &n("attn_k_norm"))?,
-            o_proj: self.m.lin(&[&n("attn_output")])?,
+            o_proj: self.lin_repack(&[&n("attn_output")])?,
             indexer: IndexerWeights {
                 qk_proj,
                 q_norm: norm(self.ctx, self.g, &n("indexer.q_norm"))?,
@@ -1382,7 +1420,8 @@ impl Load<'_> {
 
     fn ffn(&self, b: &str, cached_layer: Option<usize>) -> Result<Box<MoeWeights>> {
         let n = |s: &str| format!("{b}{s}.weight");
-        let gate_up_proj = self.m.lin(&[&n("ffn_gate_shexp"), &n("ffn_up_shexp")])?;
+        let gate_up_proj =
+            self.lin_repack(&[&n("ffn_gate_shexp"), &n("ffn_up_shexp")])?;
         let i = self.cfg.shared_expert_intermediate_size;
         let (expert_gate, expert_up, expert_down, slot_of, cache) =
             match (self.expert_cache, cached_layer) {
@@ -1415,7 +1454,7 @@ impl Load<'_> {
                 gate_proj: gate_up_proj.view_rows(0, i)?,
                 up_proj: gate_up_proj.view_rows(i, i)?,
                 gate_up_proj,
-                down_proj: self.m.lin(&[&n("ffn_down_shexp")])?,
+                down_proj: self.lin_repack(&[&n("ffn_down_shexp")])?,
             },
             shared_gate: small_weight(self.ctx, self.g, &n("ffn_gate_inp_shexp"))?,
         });
@@ -1460,8 +1499,8 @@ impl Load<'_> {
         let ple = self.cfg.ple.as_ref().context("PLE layer without PLE config")?;
         Ok(PleWeights {
             table,
-            key_proj: self.m.lin(&[&n("ple_key")])?,
-            value_proj: self.m.lin(&[&n("ple_value")])?,
+            key_proj: self.lin_repack(&[&n("ple_key")])?,
+            value_proj: self.lin_repack(&[&n("ple_value")])?,
             norm_key: norm(self.ctx, self.g, &n("ple_norm_key"))?,
             norm_query: norm(self.ctx, self.g, &n("ple_norm_query"))?,
             norm_conv: norm(self.ctx, self.g, &n("ple_norm_conv"))?,
@@ -2125,6 +2164,7 @@ pub fn load(
     session_context: Option<SessionContext>,
     dflash2_budget: Option<(u64, u64)>,
     loop_core: Option<(usize, usize)>,
+    repack_q8: bool,
 ) -> Result<ModelWeights> {
     crate::instance::acquire()?;
     let recording = ctx.record_buffers()?;
@@ -2172,7 +2212,9 @@ pub fn load(
                 s.max_seq,
                 s.checkpoints,
             )?
-            .saturating_add(dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64)),
+            .saturating_add(
+                dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64),
+            ),
         ),
         None => None,
     };
@@ -2186,7 +2228,9 @@ pub fn load(
                 s.max_seq,
                 s.checkpoints,
             )?
-            .saturating_add(dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64)),
+            .saturating_add(
+                dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64),
+            ),
         ),
         None => None,
     };
@@ -2231,11 +2275,8 @@ pub fn load(
     // memory target and the runtime GPU headroom probe.
     #[cfg(target_os = "linux")]
     let pipe_scratch_budget = |m: usize| -> u64 {
-        let base_pipe = super::model::prefill_pipeline_scratch_budget_bytes(
-            config,
-            m,
-            paged,
-        );
+        let base_pipe =
+            super::model::prefill_pipeline_scratch_budget_bytes(config, m, paged);
         let loop_pipe = super::loop_sidecar::loop_pipe_budget_bytes(
             config,
             loop_core,
@@ -2250,12 +2291,11 @@ pub fn load(
     let mut ane_prefill = {
         let max_ane_bytes = if let Some(limit) = memory_limit {
             let store = GgufExpertStore::open(&g, config)?;
-            let plan_pipe_reserve =
-                if super::ane_prefill::pipeline_may_activate(ctx) {
-                    pipe_scratch_budget(512)
-                } else {
-                    0
-                };
+            let plan_pipe_reserve = if super::ane_prefill::pipeline_may_activate(ctx) {
+                pipe_scratch_budget(512)
+            } else {
+                0
+            };
             let base_fixed = base_resident_bytes
                 .saturating_add(scratch_reserve)
                 .saturating_add(plan_pipe_reserve);
@@ -2267,12 +2307,12 @@ pub fn load(
             // context window.
             let ane_fixed = if let Some(req_peak) = requested_session_peak {
                 let chunk_m = super::model::configured_prefill_chunk();
-                let chunk_pipe_extra =
-                    if super::ane_prefill::pipeline_may_activate(ctx) {
-                        pipe_scratch_budget(chunk_m).saturating_sub(plan_pipe_reserve)
-                    } else {
-                        0
-                    };
+                let chunk_pipe_extra = if super::ane_prefill::pipeline_may_activate(ctx)
+                {
+                    pipe_scratch_budget(chunk_m).saturating_sub(plan_pipe_reserve)
+                } else {
+                    0
+                };
                 let chunk_loop_extra = super::loop_sidecar::loop_sidecar_budget_bytes(
                     config,
                     loop_core,
@@ -2383,8 +2423,7 @@ pub fn load(
         false
     };
     #[cfg(target_os = "linux")]
-    let draft_head_bytes = if allow_draft_head
-        && let Ok(t) = g.require("output.weight")
+    let draft_head_bytes = if allow_draft_head && let Ok(t) = g.require("output.weight")
     {
         (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4) as u64
     } else {
@@ -2591,6 +2630,9 @@ pub fn load(
         m: &mapped,
         cfg: config,
         expert_cache: expert_cache.as_ref(),
+        repack: cfg!(target_os = "linux")
+            && ctx.matrix_units()
+            && crate::kernels::linear::repack_q8_enabled(repack_q8),
     };
     let cached_trunk = expert_cache.is_some();
     let mut layers = Vec::with_capacity(config.num_hidden_layers);

@@ -321,6 +321,7 @@ impl Qwen4ExpModel {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -344,6 +345,7 @@ impl Qwen4ExpModel {
         mmproj: Option<&Path>,
         dflash2: Option<&Path>,
         loop_sidecar: Option<&super::loop_sidecar::LoopSidecarOptions>,
+        repack_q8: bool,
     ) -> Result<Self> {
         let gguf_file = super::gguf::is_qwen_gguf(dir.as_ref());
         // A GGUF's n-gram table and optional vision tower (`mmproj`) are
@@ -496,6 +498,7 @@ impl Qwen4ExpModel {
                 session_context,
                 dflash2_budget,
                 loop_core,
+                repack_q8,
             )?
         } else {
             weights::load(
@@ -1733,6 +1736,7 @@ impl LanguageModel for Qwen4ExpModel {
             options.mmproj.as_deref(),
             options.dflash2.as_deref(),
             options.loop_sidecar.as_ref(),
+            options.repack_q8,
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);

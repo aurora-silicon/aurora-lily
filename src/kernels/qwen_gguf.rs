@@ -248,7 +248,8 @@ fn cmat_q8_0_variant(rows: usize) -> (&'static str, usize, usize) {
 }
 
 fn cmat_q8_0_weight_ok(w: &QWeight, k: usize) -> bool {
-    w.ty == GgmlType::Q8_0
+    w.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+        && w.ty == GgmlType::Q8_0
         && w.cols == k
         && k.is_multiple_of(32)
         && (k / 32).checked_mul(34) == Some(w.row_bytes)
@@ -706,6 +707,14 @@ pub(crate) fn gemv_supports_part(
     a: &Tensor,
     m: usize,
 ) -> bool {
+    if p.layout == crate::kernels::glm53::QWeightLayout::Q8_0NaxTile16x32 {
+        // Repacked Q8_0 decode goes through `qg_gemv_q8_0_repacked_bf16`
+        // (`m <= 8`); wider batches fall back to the prefill GEMM.
+        return m <= GEMV_MAX_ROWS_WIDE
+            && p.ty == GgmlType::Q8_0
+            && p.cols.is_multiple_of(32)
+            && a.binding().1.is_multiple_of(4);
+    }
     if m <= GEMV_MAX_ROWS {
         return true;
     }
@@ -890,6 +899,110 @@ pub fn gemv_sets_indirect(
     gemv_sets_inner(ctx, pass, x, sets, m, x_row_stride, y_row_stride, Some(indirect))
 }
 
+/// Whether the repacked BF16 decode GEMV (`qg_gemv_q8_0_repacked_bf16`)
+/// can serve every set in `sets` (`m = 1..=8`, BF16/F32 outputs).
+#[cfg(target_os = "linux")]
+fn repacked_q8_0_gemv_eligible(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    x_row_stride: usize,
+    y_row_stride: Option<usize>,
+) -> bool {
+    use crate::kernels::glm53::QWeightLayout;
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !(1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        || x.binding().1 % 4 != 0
+        || x_row_stride % 4 != 0
+        || x_row_stride < sets[0].0.cols
+        || u32::try_from(x_row_stride).is_err()
+        || u32::try_from(m).is_err()
+    {
+        return false;
+    }
+    let k = sets[0].0.cols;
+    if k == 0 || !k.is_multiple_of(32) || u32::try_from(k).is_err() {
+        return false;
+    }
+    for &(w, y) in sets {
+        if w.layout != QWeightLayout::Q8_0NaxTile16x32
+            || w.ty != GgmlType::Q8_0
+            || w.cols != k
+            || !crate::kernels::glm53::repacked_q8_0_fits_u32(w)
+            || !matches!(y.dtype(), DType::BF16 | DType::F32)
+        {
+            return false;
+        }
+        let stride = y_row_stride.unwrap_or(w.rows);
+        if u32::try_from(stride).is_err() || y.numel() < (m - 1) * stride + w.rows {
+            return false;
+        }
+    }
+    true
+}
+
+/// Dispatches the repacked BF16 decode GEMV for `sets`; `Ok(false)` when
+/// ineligible (callers must not fall through to a raw-Q8_0 kernel).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_repacked_q8_0_gemv_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    x_row_stride: usize,
+    y_row_stride: Option<usize>,
+) -> Result<bool> {
+    if !repacked_q8_0_gemv_eligible(ctx, sets, x, m, x_row_stride, y_row_stride) {
+        return Ok(false);
+    }
+    let k = sets[0].0.cols;
+    let mut groups = 0usize;
+    let mut bf_mask = 0usize;
+    for (s, &(w, y)) in sets.iter().enumerate() {
+        if y.dtype() == DType::BF16 {
+            bf_mask |= 1 << s;
+        }
+        groups += w.rows.div_ceil(16);
+    }
+    let mut bindings = vec![x.binding()];
+    for s in 0..4 {
+        bindings.push(sets.get(s).map_or(x.binding(), |(w, _)| w.t.binding()));
+    }
+    for s in 0..4 {
+        bindings.push(sets.get(s).map_or(x.binding(), |(_, y)| y.binding()));
+    }
+    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+    let p_k = u32_bytes(k);
+    let p_m = u32_bytes(m);
+    let p_unused = u32_bytes(0);
+    let p_r0 = rows(0);
+    let p_r1 = rows(1);
+    let p_r2 = rows(2);
+    let p_r3 = rows(3);
+    let p_xs = u32_bytes(x_row_stride);
+    let p_ys = u32_bytes(y_row_stride.unwrap_or(0));
+    let p_bf = u32_bytes(bf_mask);
+    let params: [&[u8]; 10] =
+        [&p_k, &p_m, &p_unused, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs, &p_ys, &p_bf];
+    let (kernel_name, tg_threads) = match m {
+        1 => ("qg_gemv_q8_0_repacked_bf16_m1", 128usize),
+        2..=4 => ("qg_gemv_q8_0_repacked_bf16_m4", 256usize),
+        _ => ("qg_gemv_q8_0_repacked_bf16", 128usize),
+    };
+    let pipeline = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg_threads, 1, 1) },
+    )?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gemv_sets_inner(
     ctx: &MetalContext,
@@ -915,6 +1028,55 @@ fn gemv_sets_inner(
     let y_row_stride = y_row_stride.filter(|&s| s != 0);
     if let Some(ys) = y_row_stride {
         ensure!(u32::try_from(ys).is_ok(), "GEMV y_row_stride {ys} exceeds u32");
+    }
+    #[cfg(target_os = "linux")]
+    if sets.iter().any(|(w, _)| {
+        w.layout == crate::kernels::glm53::QWeightLayout::Q8_0NaxTile16x32
+    }) {
+        ensure!(
+            indirect.is_none(),
+            "indirect GEMV over repacked Q8_0 weights is unsupported"
+        );
+        let repacked: Vec<(&QWeight, &Tensor)> = sets
+            .iter()
+            .copied()
+            .filter(|(w, _)| {
+                w.layout == crate::kernels::glm53::QWeightLayout::Q8_0NaxTile16x32
+            })
+            .collect();
+        if dispatch_repacked_q8_0_gemv_sets(
+            ctx,
+            pass,
+            x,
+            &repacked,
+            m,
+            x_row_stride,
+            y_row_stride,
+        )? {
+            if repacked.len() == sets.len() {
+                return Ok(());
+            }
+            let rest: Vec<(&QWeight, &Tensor)> = sets
+                .iter()
+                .copied()
+                .filter(|(w, _)| {
+                    w.layout != crate::kernels::glm53::QWeightLayout::Q8_0NaxTile16x32
+                })
+                .collect();
+            return gemv_sets_inner(
+                ctx,
+                pass,
+                x,
+                &rest,
+                m,
+                x_row_stride,
+                y_row_stride,
+                None,
+            );
+        }
+        anyhow::bail!(
+            "repacked Q8_0 GEMV unsupported for m={m} k={k} x_row_stride={x_row_stride}"
+        );
     }
     if indirect.is_none()
         && cmat_bf16_all_eligible(ctx, sets, x, m, x_row_stride)
@@ -1281,6 +1443,10 @@ pub fn dequant_bf16(
     out: &Tensor,
 ) -> Result<()> {
     ensure!(out.dtype() == DType::BF16, "dequant output is {:?}", out.dtype());
+    ensure!(
+        w.layout == crate::kernels::glm53::QWeightLayout::RowMajor,
+        "dequant_bf16 does not accept repacked weights"
+    );
     ensure!(out.numel() >= w.rows * w.cols, "dequant output of {}", out.numel());
     ensure!(w.cols.is_multiple_of(32), "dequant of rows of {}", w.cols);
     let name = match w.ty {
@@ -5508,10 +5674,13 @@ fn i8_g32_b_bindings(
 }
 
 /// Fused direct zero-shared-memory Q8_0 dense prefill GEMM over one or more
-/// sibling projections sharing the same BF16 input `a [m, k]`: quantizes `a`
-/// once into `MatB_i8` tiled layout in `scratch` (`quant_bf16_to_i8_g32_b`)
-/// and dispatches every part of every projection in parallel directly into its
-/// destination columns (`qg_gemm_q8_0_nt_nax_i8_direct`).
+/// sibling projections sharing the same BF16 input `a [m, k]`. Row-major
+/// weights quantize `a` once into `MatB_i8` tiled layout in `scratch`
+/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_direct`;
+/// `Q8_0NaxTile16x32` repacked weights quantize `a` once into `MatA_i8`
+/// layout (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
+/// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch
+/// size, so mixed sets re-quantize into the same scratch between phases).
 #[cfg(target_os = "linux")]
 pub fn gemm_q8_0_i8_sets(
     ctx: &MetalContext,
@@ -5523,57 +5692,141 @@ pub fn gemm_q8_0_i8_sets(
     ensure!(a.dtype() == DType::BF16 && a.shape().len() == 2, "Q8_0 i8 GEMM input");
     let m = a.shape()[0];
     let k = a.shape()[1];
-    let (aq_b, am_b) = i8_g32_b_bindings(scratch, m, k)?;
-    let q_pipe = ctx.pipeline("quant_bf16_to_i8_g32_b", SOURCE, MslVersion::V4_0)?;
-    pass.dispatch_at(
-        &q_pipe,
-        &[a.binding(), aq_b, am_b],
-        &[&u32_bytes(m), &u32_bytes(k)],
-        Grid::Threadgroups {
-            groups: (k / 32, m.div_ceil(16), 1),
-            threadgroup: (128, 1, 1),
-        },
-    )?;
-    pass.level_barrier(&[scratch])?;
-    let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
-        ("qg_gemm_q8_0_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
-    } else {
-        ("qg_gemm_q8_0_nt_nax_i8_direct", 64usize, 128usize, 64usize)
-    };
-    let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
-    let mut outs: Vec<&Tensor> = Vec::with_capacity(sets.len());
+    use crate::kernels::glm53::QWeightLayout;
     for &(parts, c) in sets {
         let ldc: usize = parts.iter().map(|p| p.rows).sum();
-        let mut off = 0usize;
+        ensure!(
+            c.dtype() == DType::BF16 && c.numel() >= m * ldc,
+            "Q8_0 i8 GEMM output"
+        );
         for p in parts {
             ensure!(
                 p.ty == GgmlType::Q8_0 && p.cols == k,
                 "Q8_0 i8 GEMM weight mismatch"
             );
-            ensure!(
-                c.dtype() == DType::BF16 && c.numel() >= m * ldc,
-                "Q8_0 i8 GEMM output"
-            );
-            let n = p.rows;
-            pass.dispatch_at(
-                &gemm_pipe,
-                &[aq_b, am_b, p.t.binding(), c.binding()],
-                &[
-                    &u32_bytes(m),
-                    &u32_bytes(n),
-                    &u32_bytes(k),
-                    &u32_bytes(p.row_bytes),
-                    &u32_bytes(ldc),
-                    &u32_bytes(off),
-                ],
-                Grid::Threadgroups {
-                    groups: (n.div_ceil(n_per_tg), m.div_ceil(m_per_tg), 1),
-                    threadgroup: (tg_threads, 1, 1),
-                },
-            )?;
-            off += p.rows;
+            if p.layout == QWeightLayout::Q8_0NaxTile16x32 {
+                ensure!(
+                    crate::kernels::glm53::repacked_q8_0_fits_u32(p),
+                    "Q8_0 i8 repacked GEMM weight exceeds i32 index range"
+                );
+            } else {
+                ensure!(
+                    p.layout == QWeightLayout::RowMajor,
+                    "Q8_0 i8 GEMM unsupported weight layout"
+                );
+            }
         }
-        outs.push(c);
+    }
+    let has_raw = sets
+        .iter()
+        .any(|&(parts, _)| parts.iter().any(|p| p.layout == QWeightLayout::RowMajor));
+    let has_repacked = sets.iter().any(|&(parts, _)| {
+        parts.iter().any(|p| p.layout == QWeightLayout::Q8_0NaxTile16x32)
+    });
+    let mut outs: Vec<&Tensor> = Vec::with_capacity(sets.len());
+    if has_raw {
+        let (aq_b, am_b) = i8_g32_b_bindings(scratch, m, k)?;
+        let q_pipe =
+            ctx.pipeline("quant_bf16_to_i8_g32_b", SOURCE, MslVersion::V4_0)?;
+        pass.dispatch_at(
+            &q_pipe,
+            &[a.binding(), aq_b, am_b],
+            &[&u32_bytes(m), &u32_bytes(k)],
+            Grid::Threadgroups {
+                groups: (k / 32, m.div_ceil(16), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.level_barrier(&[scratch])?;
+        let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
+            ("qg_gemm_q8_0_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
+        } else {
+            ("qg_gemm_q8_0_nt_nax_i8_direct", 64usize, 128usize, 64usize)
+        };
+        let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
+        for &(parts, c) in sets {
+            let ldc: usize = parts.iter().map(|p| p.rows).sum();
+            let mut off = 0usize;
+            for p in parts {
+                if p.layout != QWeightLayout::RowMajor {
+                    off += p.rows;
+                    continue;
+                }
+                pass.dispatch_at(
+                    &gemm_pipe,
+                    &[aq_b, am_b, p.t.binding(), c.binding()],
+                    &[
+                        &u32_bytes(m),
+                        &u32_bytes(p.rows),
+                        &u32_bytes(k),
+                        &u32_bytes(p.row_bytes),
+                        &u32_bytes(ldc),
+                        &u32_bytes(off),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (p.rows.div_ceil(n_per_tg), m.div_ceil(m_per_tg), 1),
+                        threadgroup: (tg_threads, 1, 1),
+                    },
+                )?;
+                off += p.rows;
+            }
+            outs.push(c);
+        }
+        if !has_repacked {
+            return pass.level_barrier(&outs);
+        }
+    }
+    if has_repacked {
+        let (aq_a, am_a) = i8_g32_b_bindings(scratch, m, k)?;
+        let q_pipe =
+            ctx.pipeline("qg_quant_bf16_to_i8_g32_a_m32", SOURCE, MslVersion::V4_0)?;
+        pass.dispatch_at(
+            &q_pipe,
+            &[a.binding(), aq_a, am_a],
+            &[&u32_bytes(m), &u32_bytes(k)],
+            Grid::Threadgroups {
+                groups: (k / 32, m.div_ceil(32), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.level_barrier(&[scratch])?;
+        let kernel_name = if m <= 16 {
+            "qg_gemm_q8_0_repacked_nt_nax_i8_m16"
+        } else {
+            "qg_gemm_q8_0_repacked_nt_nax_i8"
+        };
+        let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
+        for &(parts, c) in sets {
+            let ldc: usize = parts.iter().map(|p| p.rows).sum();
+            let mut off = 0usize;
+            for p in parts {
+                if p.layout != QWeightLayout::Q8_0NaxTile16x32 {
+                    off += p.rows;
+                    continue;
+                }
+                let groups = if m <= 16 {
+                    (p.rows.div_ceil(64), 1, 1)
+                } else {
+                    (p.rows.div_ceil(64), m.div_ceil(64), 1)
+                };
+                pass.dispatch_at(
+                    &gemm_pipe,
+                    &[aq_a, am_a, p.t.binding(), c.binding()],
+                    &[
+                        &u32_bytes(m),
+                        &u32_bytes(p.rows),
+                        &u32_bytes(k),
+                        &u32_bytes(ldc),
+                        &u32_bytes(off),
+                    ],
+                    Grid::Threadgroups { groups, threadgroup: (128, 1, 1) },
+                )?;
+                off += p.rows;
+            }
+            if !has_raw {
+                outs.push(c);
+            }
+        }
     }
     pass.level_barrier(&outs)
 }
@@ -5682,6 +5935,7 @@ pub(crate) fn gemv_q8_0_from_swiglu_supported(
     ctx.shader_int8()
         && g16_kernels_enabled()
         && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && w.layout == crate::kernels::glm53::QWeightLayout::RowMajor
         && w.ty == GgmlType::Q8_0
         && w.cols <= 1024
         && w.cols.is_multiple_of(32)
@@ -5760,6 +6014,7 @@ pub(crate) fn gemv_q8_0_hc_inject_supported(
         && g16_kernels_enabled()
         && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
         && (1..=16).contains(&g)
+        && w.layout == crate::kernels::glm53::QWeightLayout::RowMajor
         && w.ty == GgmlType::Q8_0
         && w.cols.is_multiple_of(32)
         && x.dtype() == DType::BF16
