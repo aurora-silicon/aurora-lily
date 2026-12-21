@@ -351,8 +351,9 @@ void gum4_iqp_decode(uint64_t row, uint t, out vec2 sc, out vec4 del, out uvec4 
 #endif
 }
 
-// A token's task sum joins its accumulator in a separate add, as in the
-// decode kernel (where `precise` reaches that add from the store): a fused
+// A token's task sum joins its accumulator in a separate add, matching the
+// decode kernel's non-FMA add (where `precise` reaches that add on IQ1_S/IQ1_M
+// under LILY_PRECISE_LEGACY and Borealis keeps it separate on IQ2_XXS): a fused
 // multiply-add of the task's scale product would round differently.
 // Parameter-only, so the `precise` stays contained (common.glsl).
 float gum4_padd(float a, float b) {
@@ -1513,12 +1514,11 @@ void main() {
     for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
         const uint t = t0 + lane_t;
         const uint tr = min(t, tasks - 1u);
-        const float valid = t < tasks ? 1.0 : 0.0;
         float d[DM4Q2_RM];
         f16vec2 wp[DM4Q2_RM][16];
         [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
             const uint64_t b = w_row[i] + uint64_t(tr >> 1u) * 18u;
-            d[i] = valid * glm53_h2f(uint(U16(b).v[0]));
+            d[i] = t < tasks ? glm53_h2f(uint(U16(b).v[0])) : 0.0;
             const u16vec4 qv = I2U16x4(b + 2u + 8u * (tr & 1u)).v[0];
             const uint q0 = pack32(qv.xy), q1 = pack32(qv.zw);
             [[unroll]] for (uint j = 0u; j < 8u; j++) {

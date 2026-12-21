@@ -5,8 +5,8 @@
 // matrix units. Each family uses one summation order across decode and
 // verification.
 //
-// On G13..G16 all five types use eight lanes per output row and a
-// 3-step subgroupShuffleXor before any
+// On G13..G16 all six types (Q4_K, Q4_0, Q5_K, Q6_K, Q8_0, IQ4_XS) use eight
+// lanes per output row and a 3-step subgroupShuffleXor before any
 // lane-dependent store branch, using 128 threads/WG (4 subgroups) with multi-row
 // per-thread X sharing so m=2..4 verify passes do not bottleneck on L1 LSU load
 // bandwidth:

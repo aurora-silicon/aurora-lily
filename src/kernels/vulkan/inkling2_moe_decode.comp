@@ -1598,10 +1598,9 @@ void main() {
             [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
             const uint64_t blk = w_exp + uint64_t(tr >> 1u) * 18u;
             const uint qoff = 2u + 8u * (tr & 1u);
-            const float valid = t < tasks ? 1.0 : 0.0;
             [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) {
                 const uint64_t b = blk + row_off[i];
-                const float d = valid * glm53_h2f(uint(U16(b).v[0]));
+                const float d = t < tasks ? glm53_h2f(uint(U16(b).v[0])) : 0.0;
                 const u16vec4 qv = I2U16x4(b + qoff).v[0];
                 ka[i] = fma(d, ds_q2_0_dot(pack32(qv.xy), pack32(qv.zw), xv), ka[i]);
             }

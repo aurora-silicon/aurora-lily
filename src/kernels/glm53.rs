@@ -275,8 +275,10 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
     Ok(NAMES[m - 1])
 }
 
-/// The GEMV kernel of a type and row count (`m` in 1..=gemv_max_rows(ty): the
-/// count is a compile-time constant of each kernel).
+/// The generic `glm53_gemv_*` kernel of a type and row count (`m` in
+/// `1..=generic_gemv_max_rows(ty)`: the count is a compile-time constant of
+/// each kernel). IQ4_XS takes `m = 5..=8` only through `g16_gemv_iq4_xs_m*`
+/// on G13..G16 and chunks to `<= 4` rows elsewhere.
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
     macro_rules! rows {
         ($t:literal) => {
@@ -1304,7 +1306,8 @@ pub struct GemvLayout {
     pub y_row_stride: usize,
 }
 
-/// `y[i][n] = w[n] . x[i]` for `i < m` (`m <= 4`), `x` rows of `w.cols`.
+/// `y[i][n] = w[n] . x[i]` for `i < m` (`m <= gemv_max_rows(w.ty)`), `x` rows
+/// of `w.cols`.
 pub fn gemv(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,

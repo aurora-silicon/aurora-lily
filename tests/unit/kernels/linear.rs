@@ -146,6 +146,7 @@ fn projection_rows_plan_preserves_hot_path_boundaries() {
 fn gguf_row_limits_and_bounds_helpers() {
     assert_eq!(gemv_max_rows_gguf(GgmlType::Q8_0), GEMV_MAX_ROWS_WIDE);
     assert_eq!(gemv_max_rows_gguf(GgmlType::Q4K), GEMV_MAX_ROWS_WIDE);
+    assert_eq!(gemv_max_rows_gguf(GgmlType::Iq4Xs), GEMV_MAX_ROWS_WIDE);
     assert_eq!(gemv_max_rows_gguf(GgmlType::Iq2Xs), GEMV_MAX_ROWS);
 
     assert_eq!(kquant_raw_layout(GgmlType::Q4K), Some((256, 144, 4)));
