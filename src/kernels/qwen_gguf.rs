@@ -995,17 +995,20 @@ fn dispatch_repacked_q8_0_gemv_sets(
     let p_bf = u32_bytes(bf_mask);
     let params: [&[u8]; 10] =
         [&p_k, &p_m, &p_unused, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs, &p_ys, &p_bf];
-    let (kernel_name, tg_threads) = match m {
-        1 => ("qg_gemv_q8_0_repacked_bf16_m1", 128usize),
-        2..=4 => ("qg_gemv_q8_0_repacked_bf16_m4", 256usize),
-        _ => ("qg_gemv_q8_0_repacked_bf16", 128usize),
+    // All three variants share 4 subgroups (128 threads) so every row sums the
+    // exact same K-blocks and reduces across the exact same 4 subgroups in the
+    // exact same order across m = 1..=8 (bit-for-bit row invariance).
+    let kernel_name = match m {
+        1 => "qg_gemv_q8_0_repacked_bf16_m1",
+        2..=4 => "qg_gemv_q8_0_repacked_bf16_m4",
+        _ => "qg_gemv_q8_0_repacked_bf16",
     };
     let pipeline = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &pipeline,
         &bindings,
         &params,
-        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg_threads, 1, 1) },
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (128, 1, 1) },
     )?;
     Ok(true)
 }
@@ -5808,6 +5811,9 @@ pub fn gemm_q8_0_i8_sets(
         if !has_repacked {
             return pass.level_barrier(&outs);
         }
+        // Wait for raw GEMM reads of `scratch` to finish before the A-layout
+        // quantizer overwrites the same `scratch` offsets.
+        pass.level_barrier(&outs)?;
     }
     if has_repacked {
         let (aq_a, am_a) = i8_g32_b_bindings(scratch, m, k)?;
