@@ -1941,14 +1941,30 @@ pub(crate) fn checkpoint_model_type_with(
         match read_config(model_dir).ok().and_then(|c| {
             c.get("model_type").and_then(Value::as_str).map(str::to_string)
         }) {
-            Some(native) if has_native_backend(model_dir, &native) => return Ok(native),
+            Some(native) if has_native_backend(model_dir, &native) => {
+                return Ok(native);
+            }
             _ => return Ok(crate::graph_ir::ARCH.to_string()),
         }
     }
     let config = read_config(model_dir)?;
-    config.get("model_type").and_then(|v| v.as_str()).map(str::to_string).with_context(
-        || format!("{} has no model_type", model_dir.join("config.json").display()),
-    )
+    let model_type = config
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .with_context(|| {
+            format!("{} has no model_type", model_dir.join("config.json").display())
+        })?;
+    if force_graph
+        && crate::gguf::is_gguf(model_dir)
+        && matches!(
+            model_type.as_str(),
+            "qwen35" | "qwen35moe" | "gemma4" | "muse-glimmer"
+        )
+    {
+        return Ok(crate::graph_ir::ARCH.to_string());
+    }
+    Ok(model_type)
 }
 
 /// The `model_type` a checkpoint's `config.json` declares, or `"graph_ir"` when

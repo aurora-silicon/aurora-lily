@@ -2,7 +2,7 @@
 
 use anyhow::{Result, ensure};
 
-use crate::kernels::u32_bytes;
+use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
@@ -432,6 +432,173 @@ pub fn gelu_bf16(
         &pipeline,
         &[x.binding()],
         &[&u32_bytes(usize::from(form == Gelu::Erf))],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
+/// Elementwise GeGLU: `out[i] = bf16(gelu_tanh(f32(gate[i])) * f32(up[i]))`.
+///
+/// Matches the tanh branch of `KERNEL_gelu_bf16` while clamping the inner
+/// argument to `[-20, 20]` so extreme negative values do not overflow `exp` to
+/// `NaN`.
+pub fn gelu_mul_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &Tensor,
+    up: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let n = gate.numel();
+    ensure!(n > 0, "gelu_mul_bf16 expects non-empty tensors");
+    ensure!(up.numel() == n && out.numel() == n, "size mismatch in gelu_mul_bf16");
+    for t in [gate, up, out] {
+        ensure!(
+            t.dtype() == DType::BF16,
+            "gelu_mul_bf16 expects BF16, got {:?}",
+            t.dtype()
+        );
+    }
+    binary_op(ctx, pass, "gelu_mul_bf16", DType::BF16, gate, up, out)
+}
+
+/// Elementwise BF16 multiply by scalar: `out[i] = bf16(f32(inp[i]) * factor)`.
+/// Safe both in-place (`inp == out`) and out-of-place.
+pub fn scale_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    inp: &Tensor,
+    out: &Tensor,
+    factor: f32,
+) -> Result<()> {
+    let n = inp.numel();
+    ensure!(n > 0 && out.numel() == n, "scale_bf16 expects equal non-empty tensors");
+    ensure!(
+        inp.dtype() == DType::BF16 && out.dtype() == DType::BF16,
+        "scale_bf16 expects BF16"
+    );
+    let pipeline = ctx.pipeline("scale_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[inp.binding(), out.binding()],
+        &[&f32_bytes(factor)],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
+/// Elementwise squared ReLU with optional soft clamp:
+/// `r = max(f32(inp[i]), 0.0); v = r * r;` and if `tanh_clamp_scale` is
+/// `Some(c)` with `c > 0.0`, `v = c * tanh(min(v / c, 20.0))`.
+pub fn squared_relu_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    inp: &Tensor,
+    out: &Tensor,
+    tanh_clamp_scale: Option<f32>,
+) -> Result<()> {
+    let n = inp.numel();
+    ensure!(
+        n > 0 && out.numel() == n,
+        "squared_relu_bf16 expects equal non-empty tensors"
+    );
+    ensure!(
+        inp.dtype() == DType::BF16 && out.dtype() == DType::BF16,
+        "squared_relu_bf16 expects BF16"
+    );
+    let clamp = tanh_clamp_scale.unwrap_or(0.0);
+    let pipeline = ctx.pipeline("squared_relu_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[inp.binding(), out.binding()],
+        &[&f32_bytes(clamp)],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
+/// In-place row-wise bias add over the first `rows * cols` elements of `x`:
+/// `x[r * cols + c] = bf16(f32(x[r * cols + c]) + f32(bias[c]))`.
+pub fn add_bias_rows_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    bias: &Tensor,
+    rows: usize,
+    cols: usize,
+) -> Result<()> {
+    ensure!(
+        x.dtype() == DType::BF16 && bias.dtype() == DType::BF16,
+        "add_bias_rows_bf16 expects BF16"
+    );
+    ensure!(rows > 0 && cols > 0, "add_bias_rows_bf16 expects rows > 0 && cols > 0");
+    let n = rows
+        .checked_mul(cols)
+        .ok_or_else(|| anyhow::anyhow!("add_bias_rows_bf16 size overflow"))?;
+    ensure!(
+        x.numel() >= n && bias.numel() >= cols,
+        "add_bias_rows_bf16 buffer too small for [{rows}, {cols}]"
+    );
+    ensure!(
+        u32::try_from(cols).is_ok() && u32::try_from(n).is_ok(),
+        "add_bias_rows_bf16 dimensions exceed u32"
+    );
+    let pipeline = ctx.pipeline("add_bias_rows_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding(), bias.binding()],
+        &[&u32_bytes(cols)],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
+/// In-place F32 scaling and optional tanh softcap:
+/// `v = logits[i] * scale; if cap > 0.0 { v = cap * tanh(clamp(v / cap, -20.0, 20.0)); }`.
+pub fn scale_softcap_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    scale: f32,
+    cap: f32,
+) -> Result<()> {
+    let n = logits.numel();
+    ensure!(
+        n > 0 && logits.dtype() == DType::F32,
+        "scale_softcap_f32 expects a non-empty F32 tensor"
+    );
+    let pipeline = ctx.pipeline("scale_softcap_f32", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[logits.binding()],
+        &[&f32_bytes(scale), &f32_bytes(cap)],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
+/// Elementwise F32 -> BF16 cast with round-to-nearest-even.
+pub fn cast_f32_to_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &Tensor,
+) -> Result<()> {
+    let n = src.numel();
+    ensure!(
+        src.dtype() == DType::F32,
+        "cast_f32_to_bf16 expects F32 src, got {:?}",
+        src.dtype()
+    );
+    ensure!(
+        dst.dtype() == DType::BF16,
+        "cast_f32_to_bf16 expects BF16 dst, got {:?}",
+        dst.dtype()
+    );
+    ensure!(
+        n > 0 && n == dst.numel(),
+        "cast_f32_to_bf16 expects equal non-empty tensors"
+    );
+    let pipeline = ctx.pipeline("cast_f32_to_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[src.binding(), dst.binding()],
+        &[],
         Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
     )
 }

@@ -2,21 +2,26 @@
 //! benchmark, and probe [`LanguageModel`] contracts.
 //!
 //! Each session owns an independent set of position-indexed BF16 KV caches
-//! ([`GraphState`]), so snapshots are zero-byte position markers and rollback
-//! or truncation is exact. Single-token decode encodes the full forward pass
-//! and sampling into one reusable concurrent [`ComputePass`] (only flushing on
-//! ops that require CPU fallbacks) via [`Scheduling::run_adaptive_decode_step`].
+//! and optional FP32 GDN recurrent states ([`GraphState`]). Pure-attention
+//! snapshots carry zero GPU payload bytes; hybrid GDN snapshots clone each
+//! layer's FP32 state and conv window, and both support the disk session tier
+//! via [`Persistence`]. Single-token decode encodes the full forward pass and
+//! sampling into one reusable concurrent [`ComputePass`] (only flushing on ops
+//! that require CPU fallbacks) via [`Scheduling::run_adaptive_decode_step`].
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy, ModelState,
-    Persistence, Prefill, Scheduling, ScratchApi, SnapshotApi, Speculation, prefill,
+    Persistence, Prefill, PrefixVisitor, Scheduling, ScratchApi, Segment, SnapshotApi,
+    Speculation, checkpoint, expect_layout_end, prefill,
 };
 use crate::gguf::Gguf;
+use crate::graph_ir::presets;
 use crate::graph_ir::runner::{
     AttentionState, ExecScratch, GdnState, LoadedGraph, PREFILL_CHUNK, flush_pass,
     open_pass,
@@ -25,7 +30,7 @@ use crate::graph_ir::spec::ModelGraphSpec;
 use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
 use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::{SamplerScratch, sample_f32};
-use crate::metal::{EncodedPass, MetalContext, PendingPass};
+use crate::metal::{Buffer, EncodedPass, MetalContext, PendingPass};
 use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
 
@@ -40,8 +45,10 @@ pub struct GraphModel {
 }
 
 /// Snapshot recording the exact position of a KV cache and (for hybrid GDN
-/// models) cloned FP32 recurrent state and conv windows. Zero bytes for
-/// pure-attention graphs.
+/// models) cloned FP32 recurrent state and conv windows. Zero GPU payload bytes
+/// for pure-attention graphs; on disk, an 8-byte little-endian position header
+/// precedes the per-layer GDN state and conv byte ranges (matching
+/// [`GraphState::live_layout`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphSnapshot {
     pos: usize,
@@ -55,6 +62,16 @@ impl SnapshotApi for GraphSnapshot {
 
     fn bytes(&self) -> usize {
         self.gdn.iter().map(|(s, c)| s.len() + c.len()).sum()
+    }
+
+    fn layout(&self) -> Result<Vec<Segment>> {
+        let mut out = Vec::with_capacity(1 + self.gdn.len() * 2);
+        out.push(Segment::Bytes((self.pos as u64).to_le_bytes().to_vec()));
+        for (state, conv) in &self.gdn {
+            out.push(Segment::host(state));
+            out.push(Segment::host(conv));
+        }
+        Ok(out)
     }
 }
 
@@ -171,10 +188,80 @@ impl DecodeStateApi for GraphState {
             self.gdn_states.len()
         );
         for (dst, (sb, cb)) in self.gdn_states.iter().zip(&snapshot.gdn) {
+            ensure!(
+                sb.len() == dst.state_tensor().byte_len(),
+                "snapshot GDN state len {} != expected {}",
+                sb.len(),
+                dst.state_tensor().byte_len()
+            );
+            let expected_conv = dst.conv_tensor().byte_len()
+                + dst.conv_bf16_tensor().map_or(0, Tensor::byte_len);
+            ensure!(
+                cb.len() == expected_conv,
+                "snapshot GDN conv len {} != expected {}",
+                cb.len(),
+                expected_conv
+            );
             dst.restore_host(sb, cb)?;
         }
         self.pos = snapshot.pos;
         Ok(())
+    }
+
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        ensure!(
+            written <= self.max_seq,
+            "graph_ir prefix len {written} exceeds max_seq {}",
+            self.max_seq
+        );
+        ensure!(
+            tokens <= written,
+            "graph_ir prefix tokens {tokens} exceeds written {written}"
+        );
+        for kv in &self.kv_caches {
+            for cache in [kv.k_cache(), kv.v_cache()] {
+                for store in cache.tensors() {
+                    let [heads, capacity, width] = *store.shape() else {
+                        anyhow::bail!(
+                            "invalid graph_ir KV cache shape {:?}",
+                            store.shape()
+                        );
+                    };
+                    ensure!(
+                        tokens <= capacity,
+                        "graph_ir prefix {tokens} past cache capacity {capacity}"
+                    );
+                    for head in 0..heads {
+                        visitor.rows(
+                            store,
+                            head * capacity,
+                            tokens,
+                            written - tokens,
+                            width,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        let mut out = Vec::with_capacity(1 + self.gdn_states.len() * 3);
+        out.push(Segment::Bytes((self.pos as u64).to_le_bytes().to_vec()));
+        for g in &self.gdn_states {
+            out.push(Segment::tensor(g.state_tensor()));
+            out.push(Segment::tensor(g.conv_tensor()));
+            if let Some(cb) = g.conv_bf16_tensor() {
+                out.push(Segment::tensor(cb));
+            }
+        }
+        Ok(out)
     }
 
     fn copy_prefix_from(
@@ -248,16 +335,105 @@ impl MemoryPolicy for GraphModel {
         Some(self.bytes_per_token().saturating_mul(256).max(1 << 20))
     }
 
-    fn session_bytes(&self, capacity: usize, _checkpoints: usize) -> Option<u64> {
-        Some((capacity.max(1) * self.bytes_per_token()) as u64)
+    fn weight_buffers(&self) -> Vec<Buffer> {
+        self.graph.weight_buffers()
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        let kv = (capacity.max(1) as u64).checked_mul(self.bytes_per_token() as u64)?;
+        let gdn = self.gdn_bytes_per_copy();
+        let gdn_total = gdn.checked_mul(1u64.saturating_add(checkpoints as u64))?;
+        kv.checked_add(gdn_total)
     }
 }
 
-impl Persistence for GraphModel {}
+impl Persistence for GraphModel {
+    fn persistence_format(&self) -> Option<String> {
+        Some(checkpoint::tag(
+            "graph_ir",
+            self.graph.checkpoint_id(),
+            (
+                self.graph.spec_hash(),
+                self.graph.spec.arch_family.as_str(),
+                self.graph.spec.dims.num_layers,
+                &self.graph.kv_shapes,
+                &self.graph.gdn_shapes,
+            ),
+        ))
+    }
 
+    fn read_snapshot(
+        &self,
+        _ctx: &MetalContext,
+        r: &mut dyn Read,
+    ) -> Result<GraphSnapshot> {
+        let pos = checkpoint::read_position(r, self.max_seq)?;
+        let mut gdn = Vec::with_capacity(self.graph.gdn_shapes.len());
+        for &(qkv_dim, conv_kernel, v_heads, head_dim) in &self.graph.gdn_shapes {
+            let conv_len = conv_kernel.saturating_sub(1).max(1);
+            let state_len = v_heads
+                .checked_mul(head_dim)
+                .and_then(|n| n.checked_mul(head_dim))
+                .and_then(|n| n.checked_mul(DType::F32.size()))
+                .context("GDN state byte length overflow")?;
+            let conv_f32_len = qkv_dim
+                .checked_mul(conv_len)
+                .and_then(|n| n.checked_mul(DType::F32.size()))
+                .context("GDN conv byte length overflow")?;
+            let conv_bf16_len =
+                if head_dim == crate::kernels::gdn::GDN_HEAD_DIM && conv_kernel == 4 {
+                    qkv_dim
+                        .checked_mul(3)
+                        .and_then(|n| n.checked_mul(DType::BF16.size()))
+                        .context("GDN conv_bf16 byte length overflow")?
+                } else {
+                    0
+                };
+            let conv_bytes_len = conv_f32_len
+                .checked_add(conv_bf16_len)
+                .context("GDN total conv byte length overflow")?;
+            let mut state_bytes = vec![0u8; state_len];
+            r.read_exact(&mut state_bytes)?;
+            let mut conv_bytes = vec![0u8; conv_bytes_len];
+            r.read_exact(&mut conv_bytes)?;
+            gdn.push((state_bytes, conv_bytes));
+        }
+        expect_layout_end(r, "snapshot")?;
+        Ok(GraphSnapshot { pos, gdn })
+    }
+}
+
+// Multi-row ContextCopy verification waits on a per-row logits helper in
+// `runner.rs`; `forward_chunk_pass` currently computes only the last row's logits.
 impl Speculation for GraphModel {}
 
 impl GraphModel {
+    fn gdn_bytes_per_copy(&self) -> u64 {
+        self.graph
+            .gdn_shapes
+            .iter()
+            .map(|&(qkv_dim, conv_kernel, v_heads, head_dim)| {
+                let conv_len = conv_kernel.saturating_sub(1).max(1) as u64;
+                let state = (v_heads as u64)
+                    .saturating_mul(head_dim as u64)
+                    .saturating_mul(head_dim as u64)
+                    .saturating_mul(DType::F32.size() as u64);
+                let conv = (qkv_dim as u64)
+                    .saturating_mul(conv_len)
+                    .saturating_mul(DType::F32.size() as u64);
+                let conv_bf16 = if head_dim == crate::kernels::gdn::GDN_HEAD_DIM
+                    && conv_kernel == 4
+                {
+                    (qkv_dim as u64)
+                        .saturating_mul(3)
+                        .saturating_mul(DType::BF16.size() as u64)
+                } else {
+                    0
+                };
+                state.saturating_add(conv).saturating_add(conv_bf16)
+            })
+            .sum()
+    }
     /// Loaded declarative graph specification.
     pub fn spec(&self) -> &ModelGraphSpec {
         &self.graph.spec
@@ -409,7 +585,73 @@ impl Scheduling for GraphModel {
 }
 
 impl GraphModel {
-    /// Loads a `lily-graph.json` checkpoint using a caller-supplied instance
+    /// Loads a GGUF checkpoint directly with an explicit [`ModelGraphSpec`],
+    /// taking the machine-wide instance lock before mapping weights.
+    pub fn load_with_spec(
+        ctx: &MetalContext,
+        gguf_path: &Path,
+        spec: ModelGraphSpec,
+    ) -> Result<Self> {
+        crate::instance::acquire()?;
+        Self::from_gguf_with_spec(ctx, gguf_path, spec)
+    }
+
+    /// Loads a GGUF checkpoint using the built-in preset for its
+    /// `general.architecture` (`qwen35`, `qwen35moe`, `gemma4`, or
+    /// `muse-glimmer`), taking the machine-wide instance lock.
+    pub fn load_gguf_preset(ctx: &MetalContext, gguf_path: &Path) -> Result<Self> {
+        crate::instance::acquire()?;
+        Self::load_gguf_preset_unlocked(ctx, gguf_path)
+    }
+
+    /// Builds the built-in [`ModelGraphSpec`] preset for a supported GGUF
+    /// architecture, or `Ok(None)` when the architecture has no preset.
+    pub fn gguf_preset_spec(g: &Gguf) -> Result<Option<ModelGraphSpec>> {
+        let Some(arch) =
+            g.metadata.get("general.architecture").and_then(|v| v.as_str())
+        else {
+            return Ok(None);
+        };
+        let spec = match arch {
+            crate::qwen36::config::ARCH | crate::qwen36::config::ARCH_DENSE => {
+                let cfg = crate::qwen36::config::Config::from_gguf(g)?;
+                presets::qwen36_spec_from_gguf(g, &cfg)
+            }
+            crate::gemma4::config::ARCH => {
+                let cfg = crate::gemma4::config::Config::from_gguf(g)?;
+                presets::gemma4_spec_from_config(&cfg)
+            }
+            crate::glimmer::ARCH => presets::glimmer_spec(),
+            _ => return Ok(None),
+        };
+        Ok(Some(spec))
+    }
+
+    fn from_gguf_with_spec(
+        ctx: &MetalContext,
+        gguf_path: &Path,
+        spec: ModelGraphSpec,
+    ) -> Result<Self> {
+        let graph = LoadedGraph::load_gguf_with_spec(ctx, gguf_path, spec)?;
+        let max_seq =
+            graph.spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
+        Ok(Self { graph, max_seq, prefill_chunk: PREFILL_CHUNK })
+    }
+
+    fn load_gguf_preset_unlocked(ctx: &MetalContext, gguf_path: &Path) -> Result<Self> {
+        let g = Gguf::open(gguf_path)?;
+        let arch = g.metadata.get("general.architecture").and_then(|v| v.as_str());
+        let spec = Self::gguf_preset_spec(&g)?.with_context(|| {
+            format!(
+                "no built-in graph_ir preset for GGUF {} (architecture {arch:?})",
+                gguf_path.display()
+            )
+        })?;
+        Self::from_gguf_with_spec(ctx, gguf_path, spec)
+    }
+
+    /// Loads a direct GGUF checkpoint (via its built-in preset) or a
+    /// `lily-graph.json` checkpoint directory using a caller-supplied instance
     /// lock hook. Production callers use [`LanguageModel::load`] (which takes
     /// the machine-wide [`crate::instance::acquire`] lock); unit tests pass a
     /// no-op hook so they can run alongside a live server.
@@ -420,6 +662,9 @@ impl GraphModel {
         acquire: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         acquire()?;
+        if crate::gguf::is_gguf(dir) {
+            return Self::load_gguf_preset_unlocked(ctx, dir);
+        }
         let graph_path = dir.join("lily-graph.json");
         let bytes = std::fs::read(&graph_path)
             .with_context(|| format!("reading {}", graph_path.display()))?;

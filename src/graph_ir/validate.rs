@@ -380,6 +380,16 @@ pub fn validate_spec(
                 | GraphOp::SquaredRelu { .. }
                 | GraphOp::Add { .. }
                 | GraphOp::Scale { .. } => {}
+                GraphOp::SplitQGate { num_q_heads, head_dim, .. } => {
+                    if *num_q_heads == 0 || *head_dim == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid split_q_gate geometry num_q_heads={num_q_heads}, head_dim={head_dim}"
+                            ),
+                        });
+                    }
+                }
                 GraphOp::GdnBlock {
                     qkv_weight,
                     gate_weight,
@@ -474,6 +484,7 @@ pub fn validate_spec(
                     num_q_heads,
                     num_kv_heads,
                     head_dim,
+                    sliding_window,
                     kv_source_layer,
                     ..
                 } => {
@@ -488,6 +499,12 @@ pub fn validate_spec(
                         }
                     } else {
                         num_kv_layers += 1;
+                    }
+                    if *sliding_window == Some(0) {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "sliding_window must be > 0".into(),
+                        });
                     }
                     if *num_kv_heads == 0
                         || *head_dim == 0
@@ -814,6 +831,16 @@ pub fn validate_spec_gguf(
                 | GraphOp::SquaredRelu { .. }
                 | GraphOp::Add { .. }
                 | GraphOp::Scale { .. } => {}
+                GraphOp::SplitQGate { num_q_heads, head_dim, .. } => {
+                    if *num_q_heads == 0 || *head_dim == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid split_q_gate geometry num_q_heads={num_q_heads}, head_dim={head_dim}"
+                            ),
+                        });
+                    }
+                }
                 GraphOp::QkNorm { q_weight, k_weight, head_dim, .. } => {
                     check_gguf_float(
                         gguf,
@@ -836,6 +863,7 @@ pub fn validate_spec_gguf(
                     num_q_heads,
                     num_kv_heads,
                     head_dim,
+                    sliding_window,
                     kv_source_layer,
                     ..
                 } => {
@@ -850,6 +878,12 @@ pub fn validate_spec_gguf(
                         }
                     } else {
                         num_kv_layers += 1;
+                    }
+                    if *sliding_window == Some(0) {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "sliding_window must be > 0".into(),
+                        });
                     }
                     if *num_kv_heads == 0
                         || *head_dim == 0
@@ -1322,6 +1356,12 @@ fn check_template_ssa(
                     errors,
                 );
             }
+            GraphOp::SplitQGate { input, q, gate, num_q_heads, head_dim } => {
+                let qw = num_q_heads * head_dim;
+                require_act(&env, tpl_name, idx, op_name, input, Some(2 * qw), errors);
+                env.insert(q.clone(), qw);
+                env.insert(gate.clone(), qw);
+            }
             GraphOp::GqaAttention {
                 q,
                 k,
@@ -1484,6 +1524,11 @@ fn infer_op_input_width(
                 for (name, w) in outputs {
                     env.insert(name.clone(), *w);
                 }
+            }
+            GraphOp::SplitQGate { q, gate, num_q_heads, head_dim, .. } => {
+                let w = num_q_heads * head_dim;
+                env.insert(q.clone(), w);
+                env.insert(gate.clone(), w);
             }
             GraphOp::GqaAttention { output, num_q_heads, head_dim, .. } => {
                 env.insert(output.clone(), num_q_heads * head_dim);
@@ -1878,6 +1923,7 @@ fn op_tag(op: &GraphOp) -> &'static str {
         GraphOp::FusedLinear { .. } => "fused_linear",
         GraphOp::Rope { .. } => "rope",
         GraphOp::QkNorm { .. } => "qk_norm",
+        GraphOp::SplitQGate { .. } => "split_q_gate",
         GraphOp::GqaAttention { .. } => "gqa_attention",
         GraphOp::SiluMul { .. } => "silu_mul",
         GraphOp::GeluMul { .. } => "gelu_mul",

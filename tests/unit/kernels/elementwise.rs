@@ -1393,3 +1393,169 @@ fn argmax_prob_matches_softmax_max() {
         assert!((p - want).abs() <= 1e-4 * want.max(1e-3), "n {n}: {p} vs {want}");
     }
 }
+
+#[test]
+fn gelu_mul_bf16_matches_cpu_and_avoids_nan() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(101);
+    let n = 1029;
+    let mut gate: Vec<f32> = (0..n).map(|_| rng.gen_range(-6.0f32..6.0)).collect();
+    let up: Vec<f32> = (0..n).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+    gate[0] = -1000.0;
+    gate[1] = -50.0;
+    gate[2] = 50.0;
+    gate[3] = 1000.0;
+    let (rg, ru) = (cpu_ref::round_bf16(&gate), cpu_ref::round_bf16(&up));
+
+    let tg = Tensor::from_f32_as_bf16(&ctx, &gate, &[n]).expect("gate");
+    let tu = Tensor::from_f32_as_bf16(&ctx, &up, &[n]).expect("up");
+    let out = Tensor::zeros(&ctx, &[n], DType::BF16).expect("out");
+    let pass = ctx.begin().expect("pass");
+    gelu_mul_bf16(&ctx, &pass, &tg, &tu, &out).expect("gelu_mul_bf16");
+    pass.commit_wait().expect("commit");
+
+    let got = out.to_f32().expect("read");
+    assert!(
+        got.iter().all(|v| v.is_finite()),
+        "gelu_mul_bf16 produced non-finite output"
+    );
+    let expected: Vec<f32> = rg
+        .iter()
+        .zip(&ru)
+        .map(|(&v, &u_val)| {
+            let u = 0.797_884_6_f64 * (v as f64 + 0.044715 * (v as f64).powi(3));
+            let g = v as f64 / (1.0 + (-2.0 * u.clamp(-20.0, 20.0)).exp());
+            (g * u_val as f64) as f32
+        })
+        .collect();
+    cpu_ref::assert_close(&got, &expected, 2e-2, 2e-2);
+}
+
+#[test]
+fn scale_bf16_matches_cpu_out_and_in_place() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(102);
+    let n = 777;
+    let x: Vec<f32> = (0..n).map(|_| rng.gen_range(-4.0f32..4.0)).collect();
+    let rx = cpu_ref::round_bf16(&x);
+    let factor = -1.75f32;
+    let expected: Vec<f32> =
+        rx.iter().map(|&v| half::bf16::from_f32(v * factor).to_f32()).collect();
+
+    let inp = Tensor::from_f32_as_bf16(&ctx, &x, &[n]).expect("inp");
+    let out = Tensor::zeros(&ctx, &[n], DType::BF16).expect("out");
+    let pass = ctx.begin().expect("pass");
+    scale_bf16(&ctx, &pass, &inp, &out, factor).expect("scale out-of-place");
+    scale_bf16(&ctx, &pass, &inp, &inp, factor).expect("scale in-place");
+    pass.commit_wait().expect("commit");
+
+    assert_eq!(out.to_f32().expect("read out"), expected);
+    assert_eq!(inp.to_f32().expect("read in-place"), expected);
+}
+
+#[test]
+fn squared_relu_bf16_matches_cpu_with_and_without_clamp() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(103);
+    let n = 643;
+    let mut x: Vec<f32> = (0..n).map(|_| rng.gen_range(-8.0f32..8.0)).collect();
+    x[0] = -100.0;
+    x[1] = 0.0;
+    x[2] = 100.0;
+    let rx = cpu_ref::round_bf16(&x);
+
+    for clamp in [None, Some(0.0), Some(15.0)] {
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[n]).expect("x");
+        let out = Tensor::zeros(&ctx, &[n], DType::BF16).expect("out");
+        let pass = ctx.begin().expect("pass");
+        squared_relu_bf16(&ctx, &pass, &tx, &out, clamp).expect("squared_relu");
+        pass.commit_wait().expect("commit");
+
+        let c = clamp.unwrap_or(0.0);
+        let expected: Vec<f32> = rx
+            .iter()
+            .map(|&v| {
+                let r = v.max(0.0);
+                let mut y = r * r;
+                if c > 0.0 {
+                    y = c * (y / c).min(20.0).tanh();
+                }
+                y
+            })
+            .collect();
+        cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+}
+
+#[test]
+fn add_bias_rows_bf16_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(104);
+    let (rows, cols) = (7usize, 263usize);
+    let x: Vec<f32> = (0..rows * cols).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+    let bias: Vec<f32> = (0..cols).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let (rx, rb) = (cpu_ref::round_bf16(&x), cpu_ref::round_bf16(&bias));
+
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[rows, cols]).expect("x");
+    let tb = Tensor::from_f32_as_bf16(&ctx, &bias, &[cols]).expect("bias");
+    let pass = ctx.begin().expect("pass");
+    add_bias_rows_bf16(&ctx, &pass, &tx, &tb, rows, cols).expect("add_bias_rows");
+    pass.commit_wait().expect("commit");
+
+    let expected: Vec<f32> = (0..rows * cols)
+        .map(|i| half::bf16::from_f32(rx[i] + rb[i % cols]).to_f32())
+        .collect();
+    assert_eq!(tx.to_f32().expect("read"), expected);
+}
+
+#[test]
+fn scale_softcap_f32_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(105);
+    let n = 517;
+    let mut x: Vec<f32> = (0..n).map(|_| rng.gen_range(-40.0f32..40.0)).collect();
+    x[0] = -1000.0;
+    x[1] = 0.0;
+    x[2] = 1000.0;
+
+    for (scale, cap) in [(0.5f32, 0.0f32), (1.5f32, 30.0f32)] {
+        let tx = Tensor::from_f32(&ctx, &x, &[n]).expect("x");
+        let pass = ctx.begin().expect("pass");
+        scale_softcap_f32(&ctx, &pass, &tx, scale, cap).expect("scale_softcap_f32");
+        pass.commit_wait().expect("commit");
+
+        let expected: Vec<f32> = x
+            .iter()
+            .map(|&v| {
+                let s = v * scale;
+                if cap > 0.0 { cap * (s / cap).clamp(-20.0, 20.0).tanh() } else { s }
+            })
+            .collect();
+        cpu_ref::assert_close(&tx.to_f32().expect("read"), &expected, 1e-5, 1e-5);
+    }
+}
+
+#[test]
+fn cast_f32_to_bf16_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(106);
+    let n = 513;
+    let mut src: Vec<f32> = (0..n).map(|_| rng.gen_range(-10.0f32..10.0)).collect();
+    src[0] = 0.0;
+    src[1] = -0.0;
+    src[2] = f32::from_bits(0x3F80_8000); // exact tie -> rounds to even (1.0)
+    src[3] = f32::from_bits(0x3F81_8000); // exact tie -> rounds to even (1.0 + 2^-6)
+    src[4] = f32::INFINITY;
+    src[5] = f32::NEG_INFINITY;
+
+    let t_src = Tensor::from_f32(&ctx, &src, &[n]).expect("src");
+    let t_dst = Tensor::zeros(&ctx, &[n], DType::BF16).expect("dst");
+    let pass = ctx.begin().expect("pass");
+    cast_f32_to_bf16(&ctx, &pass, &t_src, &t_dst).expect("cast_f32_to_bf16");
+    pass.commit_wait().expect("commit");
+
+    let expected: Vec<u16> =
+        src.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+    let got: &[u16] = bytemuck::cast_slice(t_dst.raw_bytes());
+    assert_eq!(got, &expected[..]);
+}

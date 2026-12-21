@@ -400,3 +400,85 @@ void main() {
     x.v[gid] = bf16_bits(g);
 }
 #endif
+
+// GeGLU: out[i] = bf16(gelu_tanh(f32(gate[i])) * f32(up[i])).
+// Buffers: 0 gate, 1 up, 2 out (all BF16).
+#ifdef KERNEL_gelu_mul_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    float v = bf16_value(U16(arg(0)).v[gid]);
+    float u = 0.79788456080286536 * (v + 0.044715 * v * v * v);
+    float g = v / (1.0 + exp(-2.0 * clamp(u, -20.0, 20.0)));
+    U16(arg(2)).v[gid] = bf16_bits(g * bf16_value(U16(arg(1)).v[gid]));
+}
+#endif
+
+// out[i] = bf16(f32(inp[i]) * factor); safe in-place and out-of-place.
+// Buffers: 0 inp, 1 out (BF16). Params: 2 factor (f32).
+#ifdef KERNEL_scale_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    float factor = arg_f32(2);
+    U16(arg(1)).v[gid] = bf16_bits(bf16_value(U16(arg(0)).v[gid]) * factor);
+}
+#endif
+
+// out[i] = bf16(relu(inp[i])^2), optionally soft-clamped with
+// clamp * tanh(min(v / clamp, 20.0)) when clamp > 0.
+// Buffers: 0 inp, 1 out (BF16). Params: 2 clamp (f32).
+#ifdef KERNEL_squared_relu_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    float clamp_scale = arg_f32(2);
+    float r = max(bf16_value(U16(arg(0)).v[gid]), 0.0);
+    float v = r * r;
+    if (clamp_scale > 0.0) {
+        v = clamp_scale * tanh(min(v / clamp_scale, 20.0));
+    }
+    U16(arg(1)).v[gid] = bf16_bits(v);
+}
+#endif
+
+// In-place row-wise bias add: x[r * cols + c] = bf16(f32(x[...]) + f32(bias[c])).
+// Buffers: 0 x (BF16 [rows, cols]), 1 bias (BF16 [cols]). Params: 2 cols (u32).
+#ifdef KERNEL_add_bias_rows_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    uint cols = arg_u32(2);
+    uint c = gid % cols;
+    U16 x = U16(arg(0));
+    x.v[gid] = bf16_bits(bf16_value(x.v[gid]) + bf16_value(U16(arg(1)).v[c]));
+}
+#endif
+
+// In-place F32 scaling and optional tanh softcap:
+// v = logits[i] * scale; if (cap > 0) v = cap * tanh(clamp(v / cap, -20.0, 20.0)).
+// Buffers: 0 logits (F32). Params: 1 scale (f32), 2 cap (f32).
+#ifdef KERNEL_scale_softcap_f32
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    float scale = arg_f32(1);
+    float cap = arg_f32(2);
+    F32 logits = F32(arg(0));
+    float v = logits.v[gid] * scale;
+    if (cap > 0.0) {
+        v = cap * tanh(clamp(v / cap, -20.0, 20.0));
+    }
+    logits.v[gid] = v;
+}
+#endif
+
+// Elementwise F32 -> BF16 cast with round-to-nearest-even.
+// Buffers: 0 src (F32), 1 dst (BF16).
+#ifdef KERNEL_cast_f32_to_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    U16(arg(1)).v[gid] = bf16_bits(F32(arg(0)).v[gid]);
+}
+#endif

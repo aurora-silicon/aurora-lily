@@ -144,6 +144,16 @@ pub enum GraphOp {
         #[serde(default)]
         zero_centered: bool,
     },
+    /// Splits per-head interleaved `[Q | gate]` (`[m, 2 * num_q_heads * head_dim]`)
+    /// into separate `q` and `gate` activations (`[m, num_q_heads * head_dim]` each),
+    /// as used by Qwen3.5/3.6 gated attention.
+    SplitQGate {
+        input: String,
+        q: String,
+        gate: String,
+        num_q_heads: usize,
+        head_dim: usize,
+    },
     GqaAttention {
         q: String,
         k: String,
@@ -211,6 +221,14 @@ pub enum GraphOp {
         head_dim: usize,
         conv_kernel: usize,
         eps: f32,
+        /// True when `ssm_a` already stores `-exp(A_log)` (llama.cpp GGUF), false
+        /// when it stores `A_log` (HuggingFace / MLX).
+        #[serde(default)]
+        ssm_a_is_neg_exp: bool,
+        /// True when GDN value head `h` reads key head `h % k_heads` (llama.cpp GGUF
+        /// tiled order), false when it reads `h / (v_heads / k_heads)` (HF / MLX).
+        #[serde(default)]
+        tiled_key_heads: bool,
     },
     Add {
         a: String,

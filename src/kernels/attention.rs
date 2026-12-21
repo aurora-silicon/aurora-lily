@@ -480,6 +480,50 @@ pub fn rope_neox<'t>(
     }
 }
 
+/// In-place partial traditional (adjacent-pair) RoPE over `[m, heads, D]`.
+/// Token `r` rotates at position `base_pos + r`, pairing `(2 * j, 2 * j + 1)`
+/// for `j in 0..rot / 2`.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_traditional(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    heads: usize,
+    rot: usize,
+    base_pos: usize,
+    theta: f32,
+) -> Result<()> {
+    ensure!(x.dtype() == DType::BF16, "rope_traditional expects BF16");
+    ensure!(heads > 0, "rope_traditional expects heads > 0");
+    let d = *x.shape().last().ok_or_else(|| anyhow::anyhow!("rope on 0-d tensor"))?;
+    ensure!(
+        d > 0 && x.numel().is_multiple_of(heads * d),
+        "x not a multiple of heads*D"
+    );
+    let m = x.numel() / (heads * d);
+    ensure!(m > 0, "rope_traditional expects non-empty x");
+    ensure!(rot.is_multiple_of(2) && rot <= d, "rotary dim {rot} invalid for D {d}");
+    if rot == 0 {
+        return Ok(());
+    }
+    let pairs = heads * rot / 2;
+    let grid =
+        Grid::Threads { grid: (pairs, m, 1), threadgroup: (256.min(pairs), 1, 1) };
+    let pipeline = ctx.pipeline("rope_traditional_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &pipeline,
+        &[x.binding()],
+        &[
+            Param::U32(d as u32),
+            Param::U32(rot as u32),
+            Param::U32(base_pos as u32),
+            Param::F32(theta),
+            Param::U32((heads * d) as u32),
+        ],
+        grid,
+    )
+}
+
 /// Splits Qwen3.5's per-head-interleaved q_proj output (`[H, 2D]`, each head
 /// `[q | gate]`) into `q` and `gate` (`[H, D]` each).
 pub fn split_q_gate(
@@ -2801,6 +2845,79 @@ fn sdpa_decode_q8_split_inner(
         &[partials.binding(), stats.binding(), out.binding()],
         &[&u32_bytes(d), &u32_bytes(splits)],
         Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Causal GQA SDPA over BF16 K/V caches (`[kvh, max_seq, D]`) with arbitrary
+/// `m >= 1`, `D <= 256`, optional `sliding_window`, and optional
+/// `logit_softcap` (`cap * tanh(clamp(s / cap, -20.0, 20.0))` when `cap > 0`).
+/// Uses streaming online softmax with no context-length shared-memory cap.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_masked_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: &KvCache,
+    v_cache: &KvCache,
+    out: &Tensor,
+    base_pos: usize,
+    scale: f32,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+) -> Result<()> {
+    let kv_fmt = Kv::pair_format(&k_cache.kv(), &v_cache.kv())?;
+    ensure!(
+        kv_fmt == KvFormat::Bf16,
+        "sdpa_masked_bf16 expects KvFormat::Bf16, got {kv_fmt:?}"
+    );
+    let (kvh, max_seq, d) = k_cache.kv().shape();
+    ensure!(d > 0 && d <= 256, "sdpa_masked_bf16 expects 0 < D <= 256, got {d}");
+    ensure!(
+        q.dtype() == DType::BF16 && out.dtype() == DType::BF16,
+        "sdpa_masked_bf16 expects BF16 q and out"
+    );
+    ensure!(
+        q.shape().len() == 3 && out.shape() == q.shape(),
+        "sdpa_masked_bf16 expects matching [m, nq, D] q and out"
+    );
+    let (m, nq, qd) = (q.shape()[0], q.shape()[1], q.shape()[2]);
+    ensure!(
+        m > 0 && nq > 0 && qd == d,
+        "sdpa_masked_bf16 q shape {:?} incompatible with cache D={d}",
+        q.shape()
+    );
+    ensure!(kvh > 0 && nq.is_multiple_of(kvh), "nq {nq} not a multiple of kvh {kvh}");
+    let end = base_pos
+        .checked_add(m)
+        .ok_or_else(|| anyhow::anyhow!("sdpa_masked_bf16 position overflow"))?;
+    ensure!(end <= max_seq, "positions {base_pos}+{m} exceed max_seq {max_seq}");
+    ensure!(
+        nq <= 65535 && m <= 65535,
+        "sdpa_masked_bf16 grid ({nq}, {m}) exceeds limit"
+    );
+    let window = sliding_window.unwrap_or(0);
+    let window_u32 = if window >= max_seq { 0 } else { window };
+    let cap = logit_softcap.unwrap_or(0.0);
+    let pipeline = ctx.pipeline("sdpa_masked_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            q.binding(),
+            k_cache.values.binding(),
+            v_cache.values.binding(),
+            out.binding(),
+        ],
+        &[
+            &u32_bytes(d),
+            &u32_bytes(max_seq),
+            &u32_bytes(base_pos),
+            &u32_bytes(nq),
+            &u32_bytes(nq / kvh),
+            &scale.to_ne_bytes(),
+            &u32_bytes(window_u32),
+            &cap.to_ne_bytes(),
+        ],
+        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (256, 1, 1) },
     )
 }
 

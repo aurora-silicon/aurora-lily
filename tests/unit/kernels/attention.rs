@@ -2969,3 +2969,142 @@ fn nvfp4_block_packing_nibble_order_and_nonfinite_marker() {
         assert!(deq_bad.iter().all(|&b| b == 0x7FC0));
     }
 }
+
+#[test]
+fn rope_traditional_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(111);
+    let theta = 1e5f32;
+    for (m, heads, d, rot, base_pos) in
+        [(1usize, 4usize, 64usize, 64usize, 0usize), (5, 3, 48, 16, 7)]
+    {
+        let x: Vec<f32> =
+            (0..m * heads * d).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, heads, d]).expect("x");
+        let pass = ctx.begin().expect("pass");
+        rope_traditional(&ctx, &pass, &tx, heads, rot, base_pos, theta)
+            .expect("rope_traditional");
+        pass.commit_wait().expect("commit");
+
+        let mut expected = cpu_ref::round_bf16(&x);
+        let half = rot / 2;
+        for r in 0..m {
+            let pos = (base_pos + r) as f32;
+            for h in 0..heads {
+                let row = (r * heads + h) * d;
+                for j in 0..half {
+                    let inv_freq = theta.powf(-2.0 * j as f32 / rot as f32);
+                    let (sin, cos) = (pos * inv_freq).sin_cos();
+                    let lo = expected[row + 2 * j];
+                    let hi = expected[row + 2 * j + 1];
+                    expected[row + 2 * j] = lo * cos - hi * sin;
+                    expected[row + 2 * j + 1] = hi * cos + lo * sin;
+                }
+            }
+        }
+        cpu_ref::assert_close(&tx.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_sdpa_masked_bf16(
+    m: usize,
+    nq: usize,
+    kvh: usize,
+    d: usize,
+    max_seq: usize,
+    base_pos: usize,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+    seed: u64,
+) {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(seed);
+    let scale = 1.0 / (d as f32).sqrt();
+    let filled = base_pos + m;
+    let q: Vec<f32> = (0..m * nq * d).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+    let mut k = vec![0.0f32; kvh * max_seq * d];
+    let mut v = vec![0.0f32; kvh * max_seq * d];
+    for h in 0..kvh {
+        for pos in 0..filled {
+            for i in 0..d {
+                k[(h * max_seq + pos) * d + i] = rng.gen_range(-1.5f32..1.5);
+                v[(h * max_seq + pos) * d + i] = rng.gen_range(-1.5f32..1.5);
+            }
+        }
+    }
+
+    let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[m, nq, d]).expect("q");
+    let tk = Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
+    let tv = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
+    let k_cache = KvCache { values: tk, scales: None };
+    let v_cache = KvCache { values: tv, scales: None };
+    let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out");
+
+    let pass = ctx.begin().expect("pass");
+    sdpa_masked_bf16(
+        &ctx,
+        &pass,
+        &tq,
+        &k_cache,
+        &v_cache,
+        &out,
+        base_pos,
+        scale,
+        sliding_window,
+        logit_softcap,
+    )
+    .expect("sdpa_masked_bf16");
+    pass.commit_wait().expect("commit");
+
+    let (rq, rk, rv) =
+        (cpu_ref::round_bf16(&q), cpu_ref::round_bf16(&k), cpu_ref::round_bf16(&v));
+    let group = nq / kvh;
+    let mut expected = vec![0.0f32; m * nq * d];
+    for row in 0..m {
+        let q_pos = base_pos + row;
+        let end = q_pos + 1;
+        let start =
+            sliding_window.filter(|&w| w > 0).map_or(0, |w| end.saturating_sub(w));
+        for hq in 0..nq {
+            let hk = hq / group;
+            let qv = &rq[(row * nq + hq) * d..(row * nq + hq + 1) * d];
+            let mut scores = Vec::with_capacity(end - start);
+            for pos in start..end {
+                let kv_off = (hk * max_seq + pos) * d;
+                let dot: f32 = (0..d).map(|i| qv[i] * rk[kv_off + i]).sum();
+                let mut s = dot * scale;
+                if let Some(cap) = logit_softcap
+                    && cap > 0.0
+                {
+                    s = cap * (s / cap).clamp(-20.0, 20.0).tanh();
+                }
+                scores.push(s);
+            }
+            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores.iter().map(|&s| (s - mx).exp()).collect();
+            let sum: f32 = weights.iter().sum();
+            for i in 0..d {
+                let acc: f32 = weights
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &w)| w * rv[(hk * max_seq + start + j) * d + i])
+                    .sum();
+                expected[(row * nq + hq) * d + i] = acc / sum;
+            }
+        }
+    }
+    cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+}
+
+#[test]
+fn sdpa_masked_bf16_matches_cpu() {
+    // m=1 decode, GQA nq > kvh, base_pos > 0, no window or softcap.
+    check_sdpa_masked_bf16(1, 8, 2, 64, 32, 9, None, None, 121);
+    // m=5 causal prefill, GQA nq > kvh, non-multiple-of-32 D, sliding window + softcap.
+    check_sdpa_masked_bf16(5, 6, 2, 48, 32, 5, Some(4), Some(20.0), 122);
+    // m=5 with D=128, base_pos=0, sliding_window=Some(4) (early rows truncated to 0).
+    check_sdpa_masked_bf16(5, 4, 2, 128, 16, 0, Some(4), None, 123);
+    // m=1 with D=256 and logit_softcap=Some(20.0).
+    check_sdpa_masked_bf16(1, 4, 1, 256, 24, 12, None, Some(20.0), 124);
+}
