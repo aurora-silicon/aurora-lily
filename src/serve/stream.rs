@@ -74,6 +74,12 @@ pub struct OutputParser<D: FnMut(&[u32]) -> Result<String>> {
     /// Glimmer's generation prompt ends just before the first recipient.
     glimmer_header: bool,
     glimmer_tool: Option<String>,
+    /// Exact opening tag matched when entering `Phase::ToolBlock`, preserved
+    /// verbatim if an unterminated or malformed block falls back to raw text.
+    tool_open: String,
+    /// Optional recipient name carried by an Inkling 2 JSON tool opener
+    /// (`<|message_model|><name><|content_invoke_tool_json|>`).
+    inkling2_tool_recipient: Option<String>,
 }
 
 impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
@@ -101,6 +107,8 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
             think_open_settled: false,
             glimmer_header: false,
             glimmer_tool: None,
+            tool_open: String::new(),
+            inkling2_tool_recipient: None,
         }
     }
 
@@ -359,8 +367,16 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         && !self.raw
                         && (!glimmer || self.glimmer_tool.is_some());
                     let (tool_start, _) = self.tool_grammar.markers();
-                    let tool_idx =
-                        if tools_on { self.buf.find(tool_start) } else { None };
+                    let tool_match = if tools_on {
+                        if self.tool_grammar == ToolGrammar::Inkling2 {
+                            find_inkling2_tool_start(&self.buf)
+                        } else {
+                            self.buf.find(tool_start).map(|i| (i, i + tool_start.len()))
+                        }
+                    } else {
+                        None
+                    };
+                    let tool_idx = tool_match.map(|(s, _)| s);
                     let stop_idx = self
                         .stop_strings
                         .iter()
@@ -399,9 +415,13 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         self.buf.clear();
                         return events;
                     }
-                    if let Some(idx) = tool_idx {
+                    if let Some((idx, body_start)) = tool_match {
+                        let open = self.buf[idx..body_start].to_string();
+                        self.inkling2_tool_recipient =
+                            inkling2_json_recipient(&open).map(str::to_string);
+                        self.tool_open = open;
                         let before = self.buf[..idx].trim_end().to_string();
-                        let rest = self.buf[idx + tool_start.len()..].to_string();
+                        let rest = self.buf[body_start..].to_string();
                         self.emit_text(&mut events, &before, Phase::Content);
                         self.phase = Phase::ToolBlock;
                         self.buf = rest;
@@ -424,6 +444,9 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         if self.tool_grammar == ToolGrammar::Inkling2 && !self.raw {
                             hold = hold
                                 .max(partial_suffix_len(&self.buf, "<|end_message|>"));
+                            if tools_on {
+                                hold = hold.max(inkling2_tool_hold(&self.buf));
+                            }
                         }
                         if glimmer {
                             hold = hold.max(partial_suffix_len(&self.buf, "<|eom|>"));
@@ -454,10 +477,14 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                     let Some((idx, after)) = end else {
                         if final_flush {
                             // Unterminated block: give the client the raw text.
-                            let raw = format!(
-                                "{tool_start}{}",
-                                std::mem::take(&mut self.buf)
-                            );
+                            let open = if self.tool_open.is_empty() {
+                                tool_start.to_string()
+                            } else {
+                                std::mem::take(&mut self.tool_open)
+                            };
+                            self.inkling2_tool_recipient = None;
+                            let raw =
+                                format!("{open}{}", std::mem::take(&mut self.buf));
                             self.phase = Phase::Content;
                             self.emit_text(&mut events, &raw, Phase::Content);
                         }
@@ -465,6 +492,12 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                     };
                     let block = self.buf[..idx].to_string();
                     let rest = self.buf[after..].to_string();
+                    let open = if self.tool_open.is_empty() {
+                        tool_start.to_string()
+                    } else {
+                        std::mem::take(&mut self.tool_open)
+                    };
+                    let expected_recipient = self.inkling2_tool_recipient.take();
                     self.buf = rest;
                     self.phase = Phase::Content;
                     let tools = self.tools.as_deref().unwrap_or(&[]);
@@ -472,6 +505,8 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         Ok(calls)
                             if self.glimmer_tool.as_ref().is_none_or(|to| {
                                 glimmer_recipient_matches(to, &calls, tools)
+                            }) && expected_recipient.as_deref().is_none_or(|r| {
+                                calls.iter().all(|c| c.name == r)
                             }) =>
                         {
                             for call in calls {
@@ -481,7 +516,7 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         }
                         _ => {
                             let suffix = if mistral { "" } else { tool_end };
-                            let raw = format!("{tool_start}{block}{suffix}");
+                            let raw = format!("{open}{block}{suffix}");
                             self.emit_text(&mut events, &raw, Phase::Content);
                         }
                     }
@@ -518,6 +553,67 @@ fn glimmer_recipient_matches(
     }
     let resolved = resolve_atem_tool(to, tools).map(|t| t.name.as_str());
     calls.iter().all(|call| call.name == to || resolved == Some(call.name.as_str()))
+}
+
+const INKLING2_MSG_OPEN: &str = "<|message_model|>";
+const INKLING2_XML_TAG: &str = "<|content_xml|>";
+const INKLING2_JSON_TAG: &str = "<|content_invoke_tool_json|>";
+const INKLING2_MAX_RECIPIENT_LEN: usize = 128;
+
+/// Extracts the recipient name from a matched Inkling 2 JSON tool opener
+/// (`<|message_model|><name><|content_invoke_tool_json|>`).
+fn inkling2_json_recipient(open: &str) -> Option<&str> {
+    let inner = open.strip_prefix(INKLING2_MSG_OPEN)?;
+    inner.strip_suffix(INKLING2_JSON_TAG)
+}
+
+/// Finds the start and body offset of an Inkling 2 tool call in `buf`:
+/// either `<|message_model|><|content_xml|>` or
+/// `<|message_model|><recipient><|content_invoke_tool_json|>`.
+fn find_inkling2_tool_start(buf: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0;
+    while let Some(rel) = buf[search_from..].find(INKLING2_MSG_OPEN) {
+        let idx = search_from + rel;
+        let after_start = idx + INKLING2_MSG_OPEN.len();
+        let after = &buf[after_start..];
+        if after.starts_with(INKLING2_XML_TAG) {
+            return Some((idx, after_start + INKLING2_XML_TAG.len()));
+        }
+        if let Some(tag_pos) = after.find(INKLING2_JSON_TAG) {
+            let recipient = &after[..tag_pos];
+            if !recipient.is_empty()
+                && recipient.len() <= INKLING2_MAX_RECIPIENT_LEN
+                && !recipient.contains(['<', '>'])
+                && !recipient.chars().any(char::is_whitespace)
+            {
+                return Some((idx, after_start + tag_pos + INKLING2_JSON_TAG.len()));
+            }
+        }
+        search_from = after_start;
+    }
+    None
+}
+
+/// Bytes to hold at the tail of `buf` while an Inkling 2 tool opener
+/// (`<|message_model|><name><|content_invoke_tool_json|>`) may still be arriving.
+fn inkling2_tool_hold(buf: &str) -> usize {
+    let max_after = INKLING2_MAX_RECIPIENT_LEN + INKLING2_JSON_TAG.len();
+    let mut hold = partial_suffix_len(buf, INKLING2_MSG_OPEN);
+    if let Some(last) = buf.rfind(INKLING2_MSG_OPEN) {
+        let after = &buf[last + INKLING2_MSG_OPEN.len()..];
+        let is_other_tag = after.contains("<|content_text|>")
+            || after.contains("<|content_thinking|>")
+            || after.contains("<|end_message|>")
+            || after.contains(INKLING2_XML_TAG)
+            || after.contains(INKLING2_JSON_TAG);
+        if !is_other_tag
+            && after.len() < max_after
+            && !after.chars().any(char::is_whitespace)
+        {
+            hold = hold.max(buf.len() - last);
+        }
+    }
+    hold
 }
 
 /// Length of the longest suffix of `buf` that is a proper prefix of `marker`.

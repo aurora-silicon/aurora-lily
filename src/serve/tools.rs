@@ -161,7 +161,8 @@ pub fn parse_tool_call_as(
     tools: &[ToolSchema],
 ) -> Result<ParsedToolCall> {
     match grammar {
-        ToolGrammar::Qwen | ToolGrammar::Inkling2 => parse_tool_call(block, tools),
+        ToolGrammar::Qwen => parse_tool_call(block, tools),
+        ToolGrammar::Inkling2 => parse_inkling2_tool_call(block, tools),
         ToolGrammar::Glimmer => parse_atem(block, tools),
         ToolGrammar::Glm => parse_glm_tool_call(block, tools),
         ToolGrammar::Mistral5 => {
@@ -180,6 +181,48 @@ pub fn parse_tool_call_as(
             Ok(calls.remove(0))
         }
     }
+}
+
+/// Parses Inkling 2 tool calls: native JSON (`{"name":"...","args":{...}}`
+/// from `<|message_model|><name><|content_invoke_tool_json|>`) or fallback XML.
+pub fn parse_inkling2_tool_call(
+    block: &str,
+    tools: &[ToolSchema],
+) -> Result<ParsedToolCall> {
+    let trimmed = block.trim();
+    if trimmed.starts_with('{') {
+        let value: Value =
+            serde_json::from_str(trimmed).context("invalid Inkling 2 tool JSON")?;
+        let obj = value
+            .as_object()
+            .context("Inkling 2 tool call must be a JSON object")?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Inkling 2 tool call missing non-empty name")?;
+        let raw_args = obj
+            .get("args")
+            .or_else(|| obj.get("arguments"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let args_val = match raw_args {
+            Value::Null => Value::Object(Map::new()),
+            Value::String(s) => serde_json::from_str::<Value>(&s)
+                .context("Inkling 2 tool arguments string is not valid JSON")?,
+            other => other,
+        };
+        ensure!(
+            args_val.is_object(),
+            "Inkling 2 tool arguments must be a JSON object"
+        );
+        return Ok(ParsedToolCall {
+            name: name.to_string(),
+            arguments: serde_json::to_string(&args_val)?,
+        });
+    }
+    parse_tool_call(block, tools)
 }
 
 /// Parses the text between `<tool_call>` and `</tool_call>`.
