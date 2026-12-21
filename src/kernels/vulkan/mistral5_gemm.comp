@@ -77,6 +77,7 @@ void main() {
 // and eight MatA operands fit without the spills of the 32-row
 // nano_matrix, and B is loaded once (unlike a two-pass K loop). The
 // per-accumulator order is unchanged, so results are bit-identical.
+#ifdef KERNEL_nano_matrix_r16
 #define STORE_R16(c, j) \
     for (uint t = 0; t < 2; t++) { \
         uint outrow = row + t; \
@@ -86,7 +87,6 @@ void main() {
             F32x4(arg(2)).v[(outrow*n + col + 16*j)/4] = v; \
         } \
     }
-#ifdef KERNEL_nano_matrix_r16
 #define PRODUCT_R16(j,t) \
     MAT_K64_B(bm, t, v0, v1, v2, v3) \
     c0##j = coopMatMulAdd(h##t, bm, c0##j); \

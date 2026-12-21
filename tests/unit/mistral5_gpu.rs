@@ -1854,9 +1854,8 @@ fn nano_matrix_r16_matches_matrix_bitwise() -> Result<()> {
         (128, 3072, 12288),
         (64, 12288, 3072),
     ] {
-        let weight: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 7 + i / 11) % 51) as f32 / 256. - 0.1)
-            .collect();
+        let weight: Vec<f32> =
+            (0..n * k).map(|i| ((i * 7 + i / 11) % 51) as f32 / 256. - 0.1).collect();
         let weight = crate::cpu_ref::round_bf16(&weight);
         let w = Tensor::from_f32_as_bf16(&ctx, &weight, &[n, k])?;
         let input: Vec<_> = (0..rows * k)
@@ -1867,7 +1866,12 @@ fn nano_matrix_r16_matches_matrix_bitwise() -> Result<()> {
             let y1 = f32s(&ctx, rows * n)?;
             let y2 = f32s(&ctx, rows * n)?;
             let split = f32s(&ctx, rows * k * 2)?;
-            let g = Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+            let g = Graph {
+                split: Some(split.clone()),
+                rows,
+                ctx: &ctx,
+                pass: ctx.begin()?,
+            };
             g.split_input(&x, &split, rows * k)?;
             g.dispatch(
                 "nano_matrix",
@@ -1896,8 +1900,15 @@ fn nano_matrix_r16_matches_matrix_bitwise() -> Result<()> {
             // Spot-check against the CPU reference for the first kernel.
             let expected = crate::cpu_ref::gemm_nt(&input, &weight, rows, k, n);
             for (&got, &want) in a.iter().zip(&expected) {
-                let v = if activate { (16. * (want.max(0.) / 16.).tanh()).powi(2) } else { want };
-                assert!((got - v).abs() < 0.0001, "rows={rows} k={k} n={n}: {got} vs {v}");
+                let v = if activate {
+                    (16. * (want.max(0.) / 16.).tanh()).powi(2)
+                } else {
+                    want
+                };
+                assert!(
+                    (got - v).abs() < 0.0001,
+                    "rows={rows} k={k} n={n}: {got} vs {v}"
+                );
             }
         }
     }
@@ -1936,24 +1947,28 @@ fn nano_matrix_r16_timing() -> Result<()> {
         let split = f32s(&ctx, rows * k * 2)?;
         let y = f32s(&ctx, rows * n)?;
         {
-            let g = Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+            let g = Graph {
+                split: Some(split.clone()),
+                rows,
+                ctx: &ctx,
+                pass: ctx.begin()?,
+            };
             g.split_input(&x, &split, rows * k)?;
             g.pass.commit_wait()?;
         }
         let build = |name: &'static str| -> Result<ComputePass<'_>> {
-            let g = Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+            let g = Graph {
+                split: Some(split.clone()),
+                rows,
+                ctx: &ctx,
+                pass: ctx.begin()?,
+            };
             let (gx, gy) = if name == "nano_matrix_r16" {
                 (rows.div_ceil(16), n / 64)
             } else {
                 (rows.div_ceil(32), n / 64)
             };
-            g.dispatch(
-                name,
-                &[&w, &split, &y],
-                &[k, 0, rows],
-                (gx, gy, 1),
-                32,
-            )?;
+            g.dispatch(name, &[&w, &split, &y], &[k, 0, rows], (gx, gy, 1), 32)?;
             Ok(g.pass)
         };
         for name in ["nano_matrix", "nano_matrix_r16"] {
