@@ -142,6 +142,10 @@ struct Cli {
     /// (also enabled via `LILY_REPACK_Q8=1`).
     #[arg(long, default_value_t = false)]
     repack_q8: bool,
+    /// Repack `Q4_K` projection weights into 16x32 NAX tiles at load time
+    /// (also enabled via `LILY_REPACK_Q4K=1`).
+    #[arg(long, default_value_t = false)]
+    repack_q4k: bool,
     /// OpenAI-compatible chat completions endpoint used to auto-synthesize
     /// `<model>/lily-graph.json` when `--model` is an unknown safetensors
     /// directory without one. Reads `LILY_WIRE_API_KEY` from the environment
@@ -580,6 +584,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             expert_usage_out: cli.expert_usage_out.clone(),
             kv_format: cli.kv_cache,
             repack_q8: cli.repack_q8,
+            repack_q4k: cli.repack_q4k,
             cached_states: cli.cached_states,
             ..LoadOptions::default()
         },

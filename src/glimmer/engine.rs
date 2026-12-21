@@ -87,17 +87,26 @@ impl LanguageModel for Glimmer {
         );
         let do_repack = cfg!(target_os = "linux")
             && ctx.matrix_units()
-            && crate::kernels::glm53::repack_q8_enabled(opts.repack_q8);
+            && (crate::kernels::glm53::repack_q8_enabled(opts.repack_q8)
+                || crate::kernels::glm53::repack_q4k_enabled(opts.repack_q4k));
         let mut repack_names: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         if do_repack {
+            let repack_q8 = crate::kernels::glm53::repack_q8_enabled(opts.repack_q8);
+            let repack_q4k = crate::kernels::glm53::repack_q4k_enabled(opts.repack_q4k);
             let mut consider = |name: String| {
-                if let Ok(t) = g.require(&name)
-                    && t.ty == GgmlType::Q8_0
-                    && t.row_len() >= 32
-                    && t.row_len().is_multiple_of(32)
-                {
-                    repack_names.insert(name);
+                if let Ok(t) = g.require(&name) {
+                    let ok = (repack_q8
+                        && t.ty == GgmlType::Q8_0
+                        && t.row_len() >= 32
+                        && t.row_len().is_multiple_of(32))
+                        || (repack_q4k
+                            && t.ty == GgmlType::Q4K
+                            && t.row_len() >= 256
+                            && t.row_len().is_multiple_of(256));
+                    if ok {
+                        repack_names.insert(name);
+                    }
                 }
             };
             for i in 0..LAYERS {
@@ -166,22 +175,50 @@ impl LanguageModel for Glimmer {
                 let mut slab_bytes = 0usize;
                 for name in &batch {
                     let src = tmp.q(name)?;
-                    let bytes =
-                        crate::kernels::glm53::repack_q8_0_nax_tile_bytes(src.cols, src.rows)?;
+                    let bytes = match src.ty {
+                        GgmlType::Q8_0 => {
+                            crate::kernels::glm53::repack_q8_0_nax_tile_bytes(
+                                src.cols, src.rows,
+                            )?
+                        }
+                        GgmlType::Q4K => {
+                            crate::kernels::glm53::repack_q4_k_nax_tile_bytes(
+                                src.cols, src.rows,
+                            )?
+                        }
+                        other => anyhow::bail!(
+                            "repack selected non-quantized type {other:?}"
+                        ),
+                    };
                     let off = slab_bytes.next_multiple_of(512);
                     slab_bytes = off + bytes;
                     plan.push((name.clone(), src, off, bytes));
                 }
                 let slab_buf = ctx.new_buffer_uninit(slab_bytes)?;
-                let slab_t =
-                    Tensor::from_buffer(slab_buf, &[slab_bytes], crate::tensor::DType::I8)?;
+                let slab_t = Tensor::from_buffer(
+                    slab_buf,
+                    &[slab_bytes],
+                    crate::tensor::DType::I8,
+                )?;
                 let p = ctx.begin_concurrent()?;
                 let mut out_batch = Vec::with_capacity(plan.len());
                 for (name, src, off, bytes) in plan {
                     let view = slab_t.view(off, &[bytes])?;
-                    let dst = crate::kernels::glm53::repack_q8_0_nax_tile_into(
-                        ctx, &p, &src, view,
-                    )?;
+                    let dst = match src.ty {
+                        GgmlType::Q8_0 => {
+                            crate::kernels::glm53::repack_q8_0_nax_tile_into(
+                                ctx, &p, &src, view,
+                            )?
+                        }
+                        GgmlType::Q4K => {
+                            crate::kernels::glm53::repack_q4_k_nax_tile_into(
+                                ctx, &p, &src, view,
+                            )?
+                        }
+                        other => anyhow::bail!(
+                            "repack selected non-quantized type {other:?}"
+                        ),
+                    };
                     total_bytes += bytes as u64;
                     out_batch.push((name, dst));
                 }
@@ -192,7 +229,7 @@ impl LanguageModel for Glimmer {
                 }
             }
             eprintln!(
-                "glimmer: repacked {} Q8_0 tensors ({:.2} GiB) into NAX 16x32 tiles in {:.2}s",
+                "glimmer: repacked {} tensors ({:.2} GiB) into NAX 16x32 tiles in {:.2}s",
                 repacked.len(),
                 total_bytes as f64 / (1u64 << 30) as f64,
                 t0.elapsed().as_secs_f64()

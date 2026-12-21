@@ -2639,6 +2639,394 @@ fn projection_i8_q8_0_repacked_matches_row_major() -> Result<()> {
 }
 
 #[test]
+fn projection_i8_q4_k_repacked_matches_cpu_nan_and_underflow() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::kernels::embeddinggemma2::i8_q4k_repacked_scratch_bytes;
+        use crate::kernels::glm53::{
+            GemvMode, QWeight, repack_q4_k_nax_tile, repack_q4_k_nax_tile_bytes,
+        };
+        use crate::kernels::projection::ProjectionRows;
+        let ctx = MetalContext::new()?;
+        if !ctx.matrix16_int8() {
+            return Ok(());
+        }
+        // Deterministic pseudo-random raw Q4_K blocks with sane f16 scales.
+        let mut rng_state: u64 = 0x5250_0403;
+        let mut next_u8 = move || {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng_state >> 56) as u8
+        };
+        let make_raw = |rows: usize,
+                        k: usize,
+                        next_u8: &mut dyn FnMut() -> u8|
+         -> Vec<u8> {
+            let mut raw = vec![0u8; rows * (k / 256) * 144];
+            for blk in raw.chunks_exact_mut(144) {
+                for b in blk.iter_mut() {
+                    *b = next_u8();
+                }
+                blk[0..2].copy_from_slice(&half::f16::from_f32(0.004).to_le_bytes());
+                blk[2..4].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
+            }
+            raw
+        };
+        for (m, k, ns) in [
+            (17usize, 512usize, vec![64usize, 96]),
+            (37, 256, vec![17, 64, 144]),
+            (65, 512, vec![64, 130]),
+            (129, 768, vec![96, 144]),
+            (65, 1024, vec![64]),
+        ] {
+            let mut x_cpu = data(m * k, 7 + m);
+            // Round to BF16 first so the Splash CPU reference matches the
+            // F32 quantizer's codes bit for bit.
+            for v in &mut x_cpu {
+                *v = half::bf16::from_f32(*v).to_f32();
+            }
+            let mut rep_ws = Vec::new();
+            let mut w_cpu = Vec::new();
+            for &n in &ns {
+                let raw = make_raw(n, k, &mut next_u8);
+                let mut w = vec![0f32; n * k];
+                crate::gguf::dequantize(GgmlType::Q4K, &raw, &mut w)?;
+                w_cpu.push(w);
+                let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n)?;
+                let p = ctx.begin()?;
+                let rep = repack_q4_k_nax_tile(&ctx, &p, &src)?;
+                p.commit_wait()?;
+                rep_ws.push(rep);
+            }
+            let need = i8_q4k_repacked_scratch_bytes(m, k).unwrap();
+            let scratch = Tensor::uninit(&ctx, &[need], DType::I8)?;
+            let ys: Vec<Tensor> = ns
+                .iter()
+                .map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32))
+                .collect::<Result<_>>()?;
+            let sets: Vec<(&QWeight, &Tensor)> = rep_ws.iter().zip(&ys).collect();
+            let policy = ProjectionRows { len: m, gemv_limit: 16 };
+            assert!(
+                policy.can_use_i8_q4_k_repacked(
+                    &ctx,
+                    &sets,
+                    &Tensor::from_f32(&ctx, &x_cpu, &[m * k])?,
+                    &scratch
+                ),
+                "can_use_i8_q4_k_repacked rejected m={m} k={k}"
+            );
+            let tx = Tensor::from_f32(&ctx, &x_cpu, &[m * k])?;
+            let p = ctx.begin()?;
+            policy.project_with_scratch(
+                &ctx,
+                &p,
+                &scratch,
+                &tx,
+                &sets,
+                GemvMode::Standard,
+            )?;
+            p.commit_wait()?;
+            let x_ref = crate::cpu_ref::quant_dequant_i8_g32_splash(&x_cpu, k);
+            for (idx, &n) in ns.iter().enumerate() {
+                let got = ys[idx].to_f32()?;
+                let mut sum_sq = 0.0f64;
+                let mut want_sq = 0.0f64;
+                for r in 0..m {
+                    for c in 0..n {
+                        let want: f32 = x_ref[r * k..(r + 1) * k]
+                            .iter()
+                            .zip(&w_cpu[idx][c * k..(c + 1) * k])
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        sum_sq += f64::from(got[r * n + c] - want).powi(2);
+                        want_sq += f64::from(want).powi(2);
+                    }
+                }
+                let rms = (sum_sq / (m * n) as f64).sqrt();
+                let want_rms = (want_sq / (m * n) as f64).sqrt();
+                assert!(
+                    rms <= 1.5e-2 * want_rms.max(1e-6),
+                    "q4k repacked prefill m={m} k={k} set={idx}: rms {rms} of {want_rms}"
+                );
+            }
+        }
+        // NaN propagation and 2^-100 zeroing (single shape, dedicated rows).
+        {
+            let (m, k, n) = (17usize, 512usize, 64usize);
+            let mut x_cpu = data(m * k, 3);
+            for v in &mut x_cpu {
+                *v = half::bf16::from_f32(*v).to_f32();
+            }
+            x_cpu[0] = f32::NAN;
+            for v in &mut x_cpu[(m - 1) * k..m * k] {
+                *v = crate::cpu_ref::INT8_ACT_MIN_AMAX;
+            }
+            let raw = make_raw(n, k, &mut next_u8);
+            let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n)?;
+            let rep = {
+                let p = ctx.begin()?;
+                let r = repack_q4_k_nax_tile(&ctx, &p, &src)?;
+                p.commit_wait()?;
+                r
+            };
+            let need = i8_q4k_repacked_scratch_bytes(m, k).unwrap();
+            let scratch = Tensor::uninit(&ctx, &[need], DType::I8)?;
+            let y = Tensor::zeros(&ctx, &[m * n], DType::F32)?;
+            let policy = ProjectionRows { len: m, gemv_limit: 16 };
+            let tx = Tensor::from_f32(&ctx, &x_cpu, &[m * k])?;
+            let p = ctx.begin()?;
+            policy.project_with_scratch(
+                &ctx,
+                &p,
+                &scratch,
+                &tx,
+                &[(&rep, &y)],
+                GemvMode::Standard,
+            )?;
+            p.commit_wait()?;
+            let got = y.to_f32()?;
+            assert!(
+                got[..n].iter().all(|v| v.is_nan()),
+                "q4k repacked prefill: NaN row 0 did not propagate"
+            );
+            assert!(
+                got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
+                "q4k repacked prefill: 2^-100 row did not zero"
+            );
+        }
+        // 1D flat oversized capacity buffer: dead tail rows hold 999.0 and
+        // must not affect the first `m` rows.
+        {
+            let (m, k, n) = (37usize, 512usize, 96usize);
+            let cap = m + 3;
+            let mut x_cpu = data(cap * k, 11);
+            for v in &mut x_cpu[..m * k] {
+                *v = half::bf16::from_f32(*v).to_f32();
+            }
+            for v in &mut x_cpu[m * k..] {
+                *v = 999.0;
+            }
+            let raw = make_raw(n, k, &mut next_u8);
+            let mut w = vec![0f32; n * k];
+            crate::gguf::dequantize(GgmlType::Q4K, &raw, &mut w)?;
+            let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n)?;
+            let rep = {
+                let p = ctx.begin()?;
+                let r = repack_q4_k_nax_tile(&ctx, &p, &src)?;
+                p.commit_wait()?;
+                r
+            };
+            let need = i8_q4k_repacked_scratch_bytes(m, k).unwrap();
+            let scratch = Tensor::uninit(&ctx, &[need], DType::I8)?;
+            let y = Tensor::zeros(&ctx, &[m * n], DType::F32)?;
+            let policy = ProjectionRows { len: m, gemv_limit: 16 };
+            let tx = Tensor::from_f32(&ctx, &x_cpu, &[cap * k])?;
+            let p = ctx.begin()?;
+            policy.project_with_scratch(
+                &ctx,
+                &p,
+                &scratch,
+                &tx,
+                &[(&rep, &y)],
+                GemvMode::Standard,
+            )?;
+            p.commit_wait()?;
+            let x_ref = crate::cpu_ref::quant_dequant_i8_g32_splash(&x_cpu[..m * k], k);
+            let got = y.to_f32()?;
+            let mut sum_sq = 0.0f64;
+            let mut want_sq = 0.0f64;
+            for r in 0..m {
+                for c in 0..n {
+                    let want: f32 = x_ref[r * k..(r + 1) * k]
+                        .iter()
+                        .zip(&w[c * k..(c + 1) * k])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    sum_sq += f64::from(got[r * n + c] - want).powi(2);
+                    want_sq += f64::from(want).powi(2);
+                }
+            }
+            let rms = (sum_sq / (m * n) as f64).sqrt();
+            let want_rms = (want_sq / (m * n) as f64).sqrt();
+            assert!(
+                rms <= 1.5e-2 * want_rms.max(1e-6),
+                "oversized-buffer q4k repacked prefill rms {rms} of {want_rms}"
+            );
+            assert_eq!(repack_q4_k_nax_tile_bytes(k, n)?, rep.t.byte_len());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "benchmark only: repacked Q4_K INT8 prefill vs BF16 gemm_bx and repacked M=1 GEMV vs raw Q4_K GEMV (interleaved, min/median)"]
+fn projection_i8_q4_k_repacked_bench() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::kernels::embeddinggemma2::{
+            dispatch_i8_q4_k_repacked_sets_f32, i8_q4k_repacked_scratch_bytes,
+        };
+        use crate::kernels::glm53::{
+            GemvMode, QWeight, gemm_bx, repack_q4_k_nax_tile, to_bf16,
+        };
+        use crate::kernels::projection::ProjectionRows;
+        let ctx = MetalContext::new()?;
+        if !ctx.matrix16_int8() {
+            return Ok(());
+        }
+        let stat = |mut v: Vec<f64>| -> (f64, f64) {
+            v.sort_by(|a, b| a.total_cmp(b));
+            (*v.first().unwrap(), v[v.len() / 2])
+        };
+        let make_raw = |rows: usize, k: usize| -> Vec<u8> {
+            let mut raw = vec![0x3cu8; rows * (k / 256) * 144];
+            for blk in raw.chunks_exact_mut(144) {
+                blk[0..2].copy_from_slice(&half::f16::from_f32(0.004).to_le_bytes());
+                blk[2..4].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
+            }
+            raw
+        };
+        // Prefill: repacked INT8 vs BF16 gemm_bx over the same F32 input.
+        eprintln!("=== Q4_K repacked INT8 prefill vs gemm_bx (interleaved) ===");
+        for (m, k, ns) in [
+            (512usize, 5120usize, vec![5120usize, 15360]),
+            (2048, 5120, vec![5120, 15360]),
+            (512, 6656, vec![4096, 256, 256, 4096]),
+        ] {
+            let x_cpu = data(m * k, 13);
+            let tx = Tensor::from_f32(&ctx, &x_cpu, &[m * k])?;
+            let mut raw_ws = Vec::new();
+            let mut rep_ws = Vec::new();
+            for &n in &ns {
+                let raw = make_raw(n, k);
+                let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n)?;
+                let rep = {
+                    let p = ctx.begin()?;
+                    let r = repack_q4_k_nax_tile(&ctx, &p, &src)?;
+                    p.commit_wait()?;
+                    r
+                };
+                raw_ws.push(src);
+                rep_ws.push(rep);
+            }
+            let ys: Vec<Tensor> = ns
+                .iter()
+                .map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32))
+                .collect::<Result<_>>()?;
+            let rep_sets: Vec<(&QWeight, &Tensor)> = rep_ws.iter().zip(&ys).collect();
+            let need = i8_q4k_repacked_scratch_bytes(m, k).unwrap();
+            let scratch = Tensor::uninit(&ctx, &[need], DType::I8)?;
+            let xb = Tensor::zeros(&ctx, &[m * k], DType::BF16)?;
+            let run_rep = |ctx: &MetalContext| -> Result<f64> {
+                let t0 = std::time::Instant::now();
+                let p = ctx.begin()?;
+                dispatch_i8_q4_k_repacked_sets_f32(
+                    ctx, &p, &tx, &scratch, &rep_sets, m,
+                )?;
+                p.commit_wait()?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            };
+            let run_bx = |ctx: &MetalContext| -> Result<f64> {
+                let t0 = std::time::Instant::now();
+                let p = ctx.begin()?;
+                to_bf16(ctx, &p, &tx, &xb, m * k)?;
+                p.memory_barrier()?;
+                for (w, y) in raw_ws.iter().zip(&ys) {
+                    gemm_bx(ctx, &p, w, &xb, y, m)?;
+                }
+                p.commit_wait()?;
+                Ok(t0.elapsed().as_secs_f64() * 1e3)
+            };
+            for _ in 0..4 {
+                run_rep(&ctx)?;
+                run_bx(&ctx)?;
+            }
+            let mut t_rep = Vec::new();
+            let mut t_bx = Vec::new();
+            for _ in 0..25 {
+                t_rep.push(run_rep(&ctx)?);
+                t_bx.push(run_bx(&ctx)?);
+            }
+            let (rep_min, rep_med) = stat(t_rep);
+            let (bx_min, bx_med) = stat(t_bx);
+            let flops =
+                2.0 * (m as f64) * (ns.iter().sum::<usize>() as f64) * (k as f64);
+            eprintln!(
+                "M={m} K={k} N={ns:?} | repacked min={rep_min:.3}ms med={rep_med:.3}ms ({:.1} TF/s min) | gemm_bx min={bx_min:.3}ms med={bx_med:.3}ms ({:.1} TF/s min) | {:.2}x min",
+                flops / (rep_min * 1e9),
+                flops / (bx_min * 1e9),
+                bx_min / rep_min
+            );
+            let _ = ProjectionRows { len: m, gemv_limit: 16 };
+        }
+        // Decode M=1: repacked GEMV vs raw Q4_K GEMV (same sets, interleaved).
+        eprintln!("=== Q4_K repacked M=1 GEMV vs raw Q4_K GEMV (interleaved) ===");
+        for (k, ns) in
+            [(5120usize, vec![5120usize, 15360]), (6656, vec![4096, 256, 256, 4096])]
+        {
+            let tx = Tensor::from_f32(&ctx, &data(k, 5), &[k])?;
+            let mut raw_ws = Vec::new();
+            let mut rep_ws = Vec::new();
+            for &n in &ns {
+                let raw = make_raw(n, k);
+                let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n)?;
+                let rep = {
+                    let p = ctx.begin()?;
+                    let r = repack_q4_k_nax_tile(&ctx, &p, &src)?;
+                    p.commit_wait()?;
+                    r
+                };
+                raw_ws.push(src);
+                rep_ws.push(rep);
+            }
+            let ys_raw: Vec<Tensor> = ns
+                .iter()
+                .map(|&n| Tensor::zeros(&ctx, &[n], DType::F32))
+                .collect::<Result<_>>()?;
+            let ys_rep: Vec<Tensor> = ns
+                .iter()
+                .map(|&n| Tensor::zeros(&ctx, &[n], DType::F32))
+                .collect::<Result<_>>()?;
+            let raw_sets: Vec<(&QWeight, &Tensor)> =
+                raw_ws.iter().zip(&ys_raw).collect();
+            let rep_sets: Vec<(&QWeight, &Tensor)> =
+                rep_ws.iter().zip(&ys_rep).collect();
+            let run =
+                |sets: &Vec<(&QWeight, &Tensor)>, ctx: &MetalContext| -> Result<f64> {
+                    let t0 = std::time::Instant::now();
+                    let p = ctx.begin()?;
+                    GemvMode::Standard.sets_chunked(ctx, &p, sets, &tx, 1)?;
+                    p.commit_wait()?;
+                    Ok(t0.elapsed().as_secs_f64() * 1e3)
+                };
+            for _ in 0..4 {
+                run(&rep_sets, &ctx)?;
+                run(&raw_sets, &ctx)?;
+            }
+            let mut t_rep = Vec::new();
+            let mut t_raw = Vec::new();
+            for _ in 0..25 {
+                t_rep.push(run(&rep_sets, &ctx)?);
+                t_raw.push(run(&raw_sets, &ctx)?);
+            }
+            let (rep_min, rep_med) = stat(t_rep);
+            let (raw_min, raw_med) = stat(t_raw);
+            let rep_bytes: usize =
+                ns.iter().map(|&n| n.div_ceil(16) * (k / 32) * 320).sum();
+            let raw_bytes: usize = ns.iter().map(|&n| n * (k / 256) * 144).sum();
+            eprintln!(
+                "K={k} N={ns:?} | repacked min={rep_min:.3}ms med={rep_med:.3}ms ({:.1} GB/s min) | raw min={raw_min:.3}ms med={raw_med:.3}ms ({:.1} GB/s min) | {:.2}x min",
+                rep_bytes as f64 / (rep_min * 1e6),
+                raw_bytes as f64 / (raw_min * 1e6),
+                raw_min / rep_min
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "benchmark only: raw vs repacked INT8 Q8_0 prefill GEMM on Glimmer 30B shapes"]
 fn projection_i8_q8_0_repacked_bench() -> Result<()> {
     #[cfg(target_os = "linux")]

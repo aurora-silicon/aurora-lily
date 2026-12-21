@@ -72,9 +72,54 @@ impl ProjectionRows {
             .is_some_and(|need| scratch.byte_len() >= need)
     }
 
+    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` repacked `Q4_K`
+    /// prefill GEMM path can serve `sets` using `scratch` in place of BF16
+    /// `prepare` (F32 `x` quantized directly into MatA_i8 + `(sx, qsum)`).
+    #[cfg(target_os = "linux")]
+    pub fn can_use_i8_q4_k_repacked(
+        self,
+        ctx: &MetalContext,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+    ) -> bool {
+        if self.len <= self.gemv_limit
+            || !ctx.matrix16_int8()
+            || sets.is_empty()
+            || x.dtype() != crate::tensor::DType::F32
+        {
+            return false;
+        }
+        if !env_bool_not_false("LILY_PROJECTION_I8") {
+            return false;
+        }
+        let w0 = sets[0].0;
+        let k = w0.cols;
+        if w0.ty != crate::gguf::GgmlType::Q4K
+            || k < 256
+            || !k.is_multiple_of(256)
+            || w0.layout != glm53::QWeightLayout::Q4KNaxTile16x32
+        {
+            return false;
+        }
+        if !sets.iter().all(|&(w, y)| {
+            w.ty == crate::gguf::GgmlType::Q4K
+                && w.layout == glm53::QWeightLayout::Q4KNaxTile16x32
+                && w.cols == k
+                && glm53::repacked_q4_k_fits_u32(w)
+                && y.dtype() == crate::tensor::DType::F32
+        }) {
+            return false;
+        }
+        super::embeddinggemma2::i8_q4k_repacked_scratch_bytes(self.len, k)
+            .is_some_and(|need| scratch.byte_len() >= need)
+    }
+
     /// Runs `prepare` + `project`, taking the M5 `SINT8 x SINT8 -> SINT32`
     /// direct Q8_0 GEMM path (quantizing F32 `x` directly into `scratch`,
-    /// skipping BF16 conversion) whenever `can_use_i8_q8_0` holds.
+    /// skipping BF16 conversion) whenever `can_use_i8_q8_0` holds, and the
+    /// repacked `Q4_K` INT8 GEMM path whenever `can_use_i8_q4_k_repacked`
+    /// holds.
     pub fn project_with_scratch(
         self,
         ctx: &MetalContext,
@@ -87,6 +132,12 @@ impl ProjectionRows {
         #[cfg(target_os = "linux")]
         if self.can_use_i8_q8_0(ctx, sets, x, scratch) {
             return super::embeddinggemma2::dispatch_i8_q8_0_sets_f32(
+                ctx, pass, x, scratch, sets, self.len,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if self.can_use_i8_q4_k_repacked(ctx, sets, x, scratch) {
+            return super::embeddinggemma2::dispatch_i8_q4_k_repacked_sets_f32(
                 ctx, pass, x, scratch, sets, self.len,
             );
         }

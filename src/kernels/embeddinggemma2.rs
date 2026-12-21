@@ -1282,7 +1282,11 @@ pub(crate) fn dispatch_i8_q8_0_sets_f32(
                 );
                 check_f32(&[y], "i8 repacked q8_0 out")?;
                 ensure!(y.numel() >= m * w.rows);
-                crate::kernels::ensure_disjoint(scratch, y, "i8 repacked q8_0 scratch/y")?;
+                crate::kernels::ensure_disjoint(
+                    scratch,
+                    y,
+                    "i8 repacked q8_0 scratch/y",
+                )?;
                 crate::kernels::ensure_disjoint(&w.t, y, "i8 repacked q8_0 w/y")?;
                 w_binds[s] = w.t.binding();
                 y_binds[s] = y.binding();
@@ -1364,6 +1368,140 @@ pub(crate) fn dispatch_i8_q8_0_sets_f32(
             &[
                 aq, am, w_binds[0], w_binds[1], w_binds[2], y_binds[0], y_binds[1],
                 y_binds[2],
+            ],
+            &params,
+            Grid::Threadgroups {
+                groups: (groups_x, m.div_ceil(64), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Minimum scratch bytes for the repacked `Q4_K` INT8 prefill path:
+/// `aq_a` codes plus aligned `am_a` (sx) and `qs_a` (qsum) F32 buffers.
+#[cfg(target_os = "linux")]
+pub(crate) fn i8_q4k_repacked_scratch_bytes(m: usize, k: usize) -> Option<usize> {
+    if !k.is_multiple_of(32) || m == 0 || k == 0 {
+        return None;
+    }
+    let m_pad = m.div_ceil(16).checked_mul(16)?;
+    let aq_bytes = m_pad.checked_mul(k)?;
+    let am_off = (aq_bytes.checked_add(255)?) & !255;
+    let meta_bytes = m_pad.checked_mul(k / 32)?.checked_mul(4)?;
+    let qs_off = (am_off.checked_add(meta_bytes)?.checked_add(255)?) & !255;
+    qs_off.checked_add(meta_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn i8_q4k_repacked_bindings(
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+) -> Result<(BufferBinding<'_>, BufferBinding<'_>, BufferBinding<'_>)> {
+    let need = i8_q4k_repacked_scratch_bytes(m, k)
+        .ok_or_else(|| anyhow::anyhow!("invalid i8 q4k repacked shape {m}x{k}"))?;
+    ensure!(
+        scratch.byte_len() >= need,
+        "i8 q4k repacked scratch {} < {need}",
+        scratch.byte_len()
+    );
+    let m_pad = m.div_ceil(16) * 16;
+    let am_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * (k / 32) * 4;
+    let qs_off = (am_off + meta_bytes + 255) & !255;
+    let (buf, base) = scratch.binding();
+    Ok(((buf, base), (buf, base + am_off), (buf, base + qs_off)))
+}
+
+/// Quantizes F32 `x [m, k]` once into MatA_i8 + `(sx, qsum)` scratch and
+/// dispatches `Q4KNaxTile16x32` repacked weights through
+/// `eg2_i8_q4_k_repacked_sets_m64n64` in chunks of up to 4 sets. Requires
+/// `ctx.matrix16_int8()` and scratch of at least
+/// `i8_q4k_repacked_scratch_bytes(m, k)` bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn dispatch_i8_q4_k_repacked_sets_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    scratch: &Tensor,
+    sets: &[(&glm53::QWeight, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "i8 q4k repacked sets empty");
+    let w0 = sets[0].0;
+    let k = w0.cols;
+    ensure!(
+        ctx.matrix16_int8(),
+        "i8 q4k repacked GEMM requires 16x16x16 INT8 cooperative matrices"
+    );
+    ensure!(
+        x_f32.dtype() == DType::F32 && x_f32.numel() >= m * k,
+        "i8 q4k repacked F32 input"
+    );
+    ensure!(
+        k >= 256 && k.is_multiple_of(256),
+        "i8 q4k repacked GEMM requires K % 256 == 0 (got {k})"
+    );
+    let (aq, am, qs) = i8_q4k_repacked_bindings(scratch, m, k)?;
+    crate::kernels::ensure_disjoint(x_f32, scratch, "eg2 quant_f32_i8_q4k x/scratch")?;
+    let q_pipe = ctx.pipeline(
+        "glm53_quant_f32_to_i8_g32_a_qs_m32",
+        SOURCE_GEMM,
+        MslVersion::V4_0,
+    )?;
+    pass.dispatch_at(
+        &q_pipe,
+        &[x_f32.binding(), aq, am, qs],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 32, m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let gemm_pipe = ctx.pipeline(
+        "eg2_i8_q4_k_repacked_sets_m64n64",
+        SOURCE_GEMM,
+        MslVersion::V4_0,
+    )?;
+    for chunk in sets.chunks(4) {
+        let y0b = chunk[0].1.binding();
+        let mut w_binds = [w0.t.binding(); 4];
+        let mut y_binds = [y0b; 4];
+        let mut groups_x = 0usize;
+        let mut ns = [0usize; 4];
+        for (s, &(w, y)) in chunk.iter().enumerate() {
+            ensure!(
+                w.ty == GgmlType::Q4K
+                    && w.layout == glm53::QWeightLayout::Q4KNaxTile16x32
+                    && w.cols == k
+                    && glm53::repacked_q4_k_fits_u32(w),
+                "i8 repacked q4k weight mismatch"
+            );
+            check_f32(&[y], "i8 repacked q4k out")?;
+            ensure!(y.numel() >= m * w.rows);
+            crate::kernels::ensure_disjoint(scratch, y, "i8 repacked q4k scratch/y")?;
+            crate::kernels::ensure_disjoint(&w.t, y, "i8 repacked q4k w/y")?;
+            w_binds[s] = w.t.binding();
+            y_binds[s] = y.binding();
+            ns[s] = w.rows;
+            groups_x += w.rows.div_ceil(64);
+        }
+        let params = [
+            &u32_bytes(k)[..],
+            &u32_bytes(m),
+            &u32_bytes(ns[0]),
+            &u32_bytes(ns[1]),
+            &u32_bytes(ns[2]),
+            &u32_bytes(ns[3]),
+        ];
+        pass.dispatch_at(
+            &gemm_pipe,
+            &[
+                aq, am, qs, w_binds[0], w_binds[1], w_binds[2], w_binds[3], y_binds[0],
+                y_binds[1], y_binds[2], y_binds[3],
             ],
             &params,
             Grid::Threadgroups {
