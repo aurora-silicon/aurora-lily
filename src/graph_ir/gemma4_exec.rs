@@ -29,15 +29,20 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::path::Path;
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::engine::cache::{Ring, host_copy};
 use crate::engine::{
-    CountsSlot, PrefixVisitor, Segment, checkpoint, expect_layout_end, rows, scheduling,
+    CountsSlot, LoadOptions, PrefixVisitor, Segment, VerifyBlock, checkpoint,
+    expect_layout_end, rows, scheduling,
 };
+#[cfg(target_os = "linux")]
+use crate::gemma4::ane_prefill::{Gemma4AneLayerWeights, Gemma4AnePrefill};
 use crate::gemma4::config::{ARCH as GEMMA4_ARCH, Config};
+use crate::gemma4::draft;
 use crate::gemma4::tokenizer;
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::graph_ir::spec::{
@@ -46,7 +51,11 @@ use crate::graph_ir::spec::{
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::projection::{ProjectionRows, gemv_chunks, row_chunks};
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDist, DraftDists, SamplerScratch, SamplingParams, VerifyBarriers,
+    VerifySampling, draft_params, draft_step, sample_draft_prob_f32, sample_f32,
+    samples,
+};
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -68,6 +77,36 @@ pub(crate) const WIDE_VERIFY_ROWS: usize = 16;
 
 /// Maximum sequence length served by Gemma 4 kernels.
 pub(crate) const MAX_SEQ: usize = crate::kernels::attention::MAX_SEQ;
+
+/// A draft is proposed only when the draft model's probability of it is at
+/// least this; greedy chains stop at the first draft below it.
+const DRAFT_MIN_PROB: f32 = 0.3;
+
+/// Reserved GPU bytes for argument arenas of in-flight passes when sizing ANE.
+#[cfg(target_os = "linux")]
+const PASS_ARENAS: usize = 4 << 20;
+
+/// Drafts a verify pass from position `pos` may carry within `max_capacity`.
+fn drafts_fit(pos: usize, max_capacity: usize, n: usize) -> usize {
+    n.min(max_capacity.saturating_sub(pos + 1))
+}
+
+/// Returns `(max_external_drafts, verify_max_rows)` for Gemma 4 given whether
+/// the device qualifies for wide verify windows (`>= 48 GiB`, no memory limit).
+fn draft_caps(wide_ok: bool) -> (usize, usize) {
+    if wide_ok {
+        (draft::MTP_MAX_DRAFTS, WIDE_VERIFY_ROWS)
+    } else {
+        (draft::MAX_DRAFTS, MAX_ROWS)
+    }
+}
+
+/// GPU bytes per token of context added by decode attention partials.
+#[cfg(target_os = "linux")]
+fn partial_bytes_per_token(cfg: &Config) -> u64 {
+    let d = cfg.head_dim.max(cfg.head_dim_swa);
+    (4 * g4::attn_partial_len(MAX_ROWS, cfg.n_head, d, 1) / g4::ATTN_CHUNK) as u64 + 1
+}
 
 /// Fails if any token id is outside the model vocabulary.
 fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
@@ -464,10 +503,17 @@ struct ExecRun<'a> {
     len: usize,
 }
 
+/// Zero-allocation run container for single-sequence and small batched steps.
+#[derive(Clone, Copy)]
+enum ExecRuns<'a> {
+    Single(ExecRun<'a>),
+    Slice(&'a [ExecRun<'a>]),
+}
+
 /// Packed run layout decoupled from `crate::engine::rows::Layout` so both
 /// `rows::DeviceGraph` and direct `encode_batch` callers share one encoder.
 struct ExecLayout<'a> {
-    runs: Vec<ExecRun<'a>>,
+    runs: ExecRuns<'a>,
     total_len: usize,
     sessions: bool,
 }
@@ -475,37 +521,400 @@ struct ExecLayout<'a> {
 impl<'a> ExecLayout<'a> {
     fn sequence(state: &'a Gemma4GraphState, len: usize) -> Self {
         Self {
-            runs: vec![ExecRun { state, offset: 0, len }],
+            runs: ExecRuns::Single(ExecRun { state, offset: 0, len }),
             total_len: len,
             sessions: false,
         }
     }
 
-    fn from_rows_layout(layout: &rows::Layout<'a, Gemma4GraphState>) -> Self {
-        let sessions =
-            matches!(layout, rows::Layout::Sessions(_) | rows::Layout::Blocks(_));
-        let runs: Vec<ExecRun<'a>> = layout
-            .runs()
-            .map(|r| ExecRun { state: r.state, offset: r.offset, len: r.len })
-            .collect();
-        let total_len = layout.len();
-        Self { runs, total_len, sessions }
+    fn as_slice(&self) -> &[ExecRun<'a>] {
+        match &self.runs {
+            ExecRuns::Single(r) => std::slice::from_ref(r),
+            ExecRuns::Slice(s) => s,
+        }
     }
 
-    fn chunks(&self, limit: usize) -> Vec<(ExecRun<'a>, usize)> {
-        let mut out = Vec::new();
-        for &run in &self.runs {
-            let mut within = 0;
-            while within < run.len {
-                let n = (run.len - within).min(limit);
-                out.push((
-                    ExecRun { state: run.state, offset: run.offset + within, len: n },
+    fn chunks(&self, limit: usize) -> impl Iterator<Item = (ExecRun<'a>, usize)> + '_ {
+        self.as_slice().iter().copied().flat_map(move |run| {
+            (0..run.len).step_by(limit).map(move |within| {
+                (
+                    ExecRun {
+                        state: run.state,
+                        offset: run.offset + within,
+                        len: (run.len - within).min(limit),
+                    },
                     within,
-                ));
-                within += n;
-            }
+                )
+            })
+        })
+    }
+}
+
+struct DraftLayerW {
+    attn_norm: Tensor,
+    q: QWeight,
+    q_norm: Tensor,
+    o: QWeight,
+    post_attn_norm: Tensor,
+    ffn_norm: Tensor,
+    gate: QWeight,
+    up: QWeight,
+    down: QWeight,
+    post_ffw_norm: Tensor,
+    out_scale: Tensor,
+    swa: bool,
+    head_dim: usize,
+}
+
+struct DraftScratch {
+    xh: Tensor,
+    x: Tensor,
+    hn: Tensor,
+    q: Tensor,
+    qo: Tensor,
+    heads: Tensor,
+    attn: Tensor,
+    r: Tensor,
+    n: Tensor,
+    g: Tensor,
+    u: Tensor,
+    mid: Tensor,
+    f: Tensor,
+    h_next: Tensor,
+    logits: Tensor,
+    io: Tensor,
+    probs: Tensor,
+    draft_dists: DraftDists,
+    argmax_sums: Tensor,
+}
+
+/// Standalone `gemma4-assistant` draft executor reusing
+/// [`draft::DraftConfig`] and [`crate::gemma4::schema::draft`] without
+/// depending on `Gemma4Model`.
+struct Gemma4GraphDraft {
+    _gguf: Gguf,
+    mapped: Mapped,
+    hidden: usize,
+    ff: usize,
+    heads: usize,
+    eps: f32,
+    rope_base: f32,
+    rope_base_swa: f32,
+    layers: Vec<DraftLayerW>,
+    pre_proj: QWeight,
+    post_proj: QWeight,
+    embed: QWeight,
+    output_norm: Tensor,
+    rope_freqs: Tensor,
+    max_drafts: usize,
+    sc: DraftScratch,
+}
+
+impl Gemma4GraphDraft {
+    fn load_with_capacity(
+        ctx: &MetalContext,
+        path: &Path,
+        target: &Config,
+        max_drafts: usize,
+        verify_max_drafts: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=draft::MTP_MAX_DRAFTS).contains(&max_drafts),
+            "draft scratch for {max_drafts} chained drafts (max {})",
+            draft::MTP_MAX_DRAFTS
+        );
+        ensure!(
+            verify_max_drafts >= max_drafts
+                && verify_max_drafts <= draft::WIDE_MAX_DRAFTS,
+            "draft distributions for {verify_max_drafts} proposals (range {max_drafts}..={})",
+            draft::WIDE_MAX_DRAFTS
+        );
+        let gguf = Gguf::open(path)?;
+        let draft::DraftConfig {
+            n_layer,
+            hidden,
+            ff,
+            heads,
+            swa,
+            head_dim: dh,
+            head_dim_swa: dh_swa,
+            eps,
+            rope_base,
+            rope_base_swa,
+        } = draft::DraftConfig::from_metadata(&gguf.metadata, target)?;
+        crate::gemma4::schema::validate_gguf(
+            &crate::gemma4::schema::draft(target, hidden, ff, heads, &swa),
+            &gguf,
+        )?;
+        let mapped = Mapped::map(ctx, &gguf)?;
+        let mut layers = Vec::with_capacity(n_layer);
+        for (il, &swa) in swa.iter().enumerate() {
+            let n = |s: &str| format!("blk.{il}.{s}");
+            let d = if swa { dh_swa } else { dh };
+            layers.push(DraftLayerW {
+                attn_norm: mapped.f32(&n("attn_norm.weight"))?,
+                q: mapped.q(&n("attn_q.weight"))?,
+                q_norm: mapped.f32(&n("attn_q_norm.weight"))?,
+                o: mapped.q(&n("attn_output.weight"))?,
+                post_attn_norm: mapped.f32(&n("post_attention_norm.weight"))?,
+                ffn_norm: mapped.f32(&n("ffn_norm.weight"))?,
+                gate: mapped.q(&n("ffn_gate.weight"))?,
+                up: mapped.q(&n("ffn_up.weight"))?,
+                down: mapped.q(&n("ffn_down.weight"))?,
+                post_ffw_norm: mapped.f32(&n("post_ffw_norm.weight"))?,
+                out_scale: mapped.f32(&n("layer_output_scale.weight"))?,
+                swa,
+                head_dim: d,
+            });
         }
-        out
+        let pre_proj = mapped.q("nextn.pre_projection.weight")?;
+        let post_proj = mapped.q("nextn.post_projection.weight")?;
+        let embed = mapped.q("token_embd.weight")?;
+        let output_norm = mapped.f32("output_norm.weight")?;
+        let rope_freqs = mapped.f32("rope_freqs.weight")?;
+        let z = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
+        let qw = heads * dh.max(dh_swa);
+        let sc = DraftScratch {
+            xh: z(2 * target.hidden)?,
+            x: z(hidden)?,
+            hn: z(hidden)?,
+            q: z(qw)?,
+            qo: z(qw)?,
+            heads: z(qw)?,
+            attn: z(hidden)?,
+            r: z(hidden)?,
+            n: z(hidden)?,
+            g: z(ff)?,
+            u: z(ff)?,
+            mid: z(ff)?,
+            f: z(hidden)?,
+            h_next: z(target.hidden)?,
+            logits: z(target.vocab)?,
+            io: Tensor::zeros(ctx, &[max_drafts + 1], DType::U32)?,
+            probs: z(max_drafts)?,
+            draft_dists: DraftDists::new(ctx, verify_max_drafts)?,
+            argmax_sums: z(crate::kernels::elementwise::ARGMAX_GROUPS)?,
+        };
+        Ok(Self {
+            _gguf: gguf,
+            mapped,
+            hidden,
+            ff,
+            heads,
+            eps,
+            rope_base,
+            rope_base_swa,
+            layers,
+            pre_proj,
+            post_proj,
+            embed,
+            output_norm,
+            rope_freqs,
+            max_drafts,
+            sc,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.mapped.buffers.iter().map(|b| b.length()).sum()
+    }
+
+    fn draft_dist(&self, slot: usize) -> Result<DraftDist> {
+        self.sc.draft_dists.slot(slot)
+    }
+
+    fn write_point_mass_dists(&self, drafts: &[u32]) -> Result<()> {
+        self.sc.draft_dists.write_point_mass(drafts)
+    }
+
+    fn stage_token(&self, token: u32) -> Result<()> {
+        write_u32s(&self.sc.io, &[token])
+    }
+
+    fn read(&self, n: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+        ensure!(n <= self.max_drafts, "{n} drafts exceed {}", self.max_drafts);
+        Ok((
+            self.sc.io.to_u32()?[1..=n].to_vec(),
+            self.sc.probs.to_f32()?[..n].to_vec(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_with_params(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        target: &Gemma4GraphExec,
+        st: &Gemma4GraphState,
+        tsc: &Gemma4GraphScratch,
+        h: &Tensor,
+        n: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
+        ensure!((1..=self.max_drafts).contains(&n), "{n} drafts");
+        ensure!(st.pos > 0, "drafting before any token was fed");
+        let th = target.cfg.hidden;
+        let sc = &self.sc;
+        let p = st.pos;
+        let e_part = sc.xh.view(0, &[th])?;
+        let h_part = sc.xh.view(th, &[th])?;
+        g4::copy(ctx, pass, h, &h_part, th)?;
+        let head_params = draft_params(params);
+        for d in 0..n {
+            let token = sc.io.view(d, &[1])?;
+            g4::embed(
+                ctx,
+                pass,
+                &target.embed,
+                &token,
+                &e_part,
+                1,
+                target.embed_scale,
+            )?;
+            pass.memory_barrier()?;
+            k::gemv(ctx, pass, &self.pre_proj, &sc.xh, &sc.x, 1)?;
+            pass.memory_barrier()?;
+            for (il, l) in self.layers.iter().enumerate() {
+                self.encode_layer(ctx, pass, target, st, tsc, l, il, p)?;
+            }
+            k::gemv(ctx, pass, &self.embed, &sc.hn, &sc.logits, 1)?;
+            k::gemv(ctx, pass, &self.post_proj, &sc.hn, &sc.h_next, 1)?;
+            pass.memory_barrier()?;
+            let out = sc.io.view(d + 1, &[1])?;
+            let prob = sc.probs.view(d, &[1])?;
+            let dist = sc.draft_dists.slot(d)?;
+            sample_draft_prob_f32(
+                ctx,
+                pass,
+                &sc.logits,
+                tsc.sampler(),
+                &head_params,
+                draft_step(step0 + d),
+                &out,
+                &dist,
+                &prob,
+                &sc.argmax_sums,
+            )?;
+            g4::copy(ctx, pass, &sc.h_next, &h_part, th)?;
+            pass.memory_barrier()?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        target: &Gemma4GraphExec,
+        st: &Gemma4GraphState,
+        tsc: &Gemma4GraphScratch,
+        l: &DraftLayerW,
+        il: usize,
+        p: usize,
+    ) -> Result<()> {
+        let sc = &self.sc;
+        let (hd, eps) = (self.hidden, self.eps);
+        g4::rmsnorm(ctx, pass, &sc.x, &l.attn_norm, &sc.hn, 1, hd, eps)?;
+        pass.memory_barrier()?;
+        k::gemv(ctx, pass, &l.q, &sc.hn, &sc.q, 1)?;
+        pass.memory_barrier()?;
+        let tl = target
+            .cfg
+            .last_kv_layer(l.swa)
+            .context("the target has no layer of the kind the draft model reads")?;
+        let kv_il = target.kv_source[tl];
+        let k_norm = target.layers[kv_il]
+            .k_norm
+            .as_ref()
+            .with_context(|| format!("kv source layer {kv_il} missing k_norm"))?;
+        let c = &st.layers[kv_il];
+        let tc = &target.cfg;
+        let qshape = AttnShape {
+            head_dim: l.head_dim,
+            heads: self.heads,
+            kv_heads: 0,
+            ring: c.slots,
+            window: 0,
+            k_cache: &c.k,
+            v_cache: &c.v,
+            k_rot: tc.k_rot[kv_il],
+            k_norm,
+        };
+        g4::qkv_queries(
+            ctx,
+            pass,
+            &qshape,
+            &sc.q,
+            &l.q_norm,
+            (!l.swa).then_some(&self.rope_freqs),
+            &sc.qo,
+            p,
+            if l.swa { self.rope_base_swa } else { self.rope_base },
+            eps,
+        )?;
+        pass.memory_barrier()?;
+        let a = AttnShape {
+            head_dim: l.head_dim,
+            heads: self.heads,
+            kv_heads: tc.n_head_kv[kv_il],
+            ring: c.slots,
+            window: if c.swa { tc.window - 1 } else { 0 },
+            k_cache: &c.k,
+            v_cache: &c.v,
+            k_rot: tc.k_rot[kv_il],
+            k_norm,
+        };
+        g4::attention(
+            ctx,
+            pass,
+            &a,
+            &sc.qo,
+            &tsc.partial,
+            &sc.heads,
+            p - 1,
+            1,
+            tsc.verify_rows,
+        )?;
+        pass.memory_barrier()?;
+        k::gemv(ctx, pass, &l.o, &sc.heads, &sc.attn, 1)?;
+        pass.memory_barrier()?;
+        g4::post_attn(
+            ctx,
+            pass,
+            &sc.attn,
+            &l.post_attn_norm,
+            &sc.x,
+            &sc.r,
+            [&l.ffn_norm, &l.ffn_norm, &l.ffn_norm],
+            [&sc.n, &sc.n, &sc.n],
+            1,
+            hd,
+            eps,
+        )?;
+        pass.memory_barrier()?;
+        k::gemv_sets(ctx, pass, &[(&l.gate, &sc.g), (&l.up, &sc.u)], &sc.n, 1)?;
+        pass.memory_barrier()?;
+        g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, self.ff)?;
+        pass.memory_barrier()?;
+        k::gemv(ctx, pass, &l.down, &sc.mid, &sc.f, 1)?;
+        pass.memory_barrier()?;
+        let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
+        g4::ffn_out1(
+            ctx,
+            pass,
+            &sc.f,
+            &l.post_ffw_norm,
+            &sc.r,
+            &l.out_scale,
+            &sc.x,
+            Some((next, &sc.hn)),
+            1,
+            hd,
+            eps,
+        )?;
+        pass.memory_barrier()
     }
 }
 
@@ -531,6 +940,10 @@ pub(crate) struct Gemma4GraphExec {
     swa_ring_slots: usize,
     prefill_rows: usize,
     verify_max_rows: usize,
+    draft: Option<Gemma4GraphDraft>,
+    drafts: usize,
+    draft_min_prob: f32,
+    memory_limit: Option<u64>,
     context_cap: usize,
     /// Q5_K attention and dense projections over int8 `q8x` activations on
     /// non-G16 GPUs (M5 Max).
@@ -540,16 +953,35 @@ pub(crate) struct Gemma4GraphExec {
     /// IQ2_XXS expert gate/up and IQ4_NL down over f16 `xh` activations on
     /// non-G16 GPUs.
     xh_experts: bool,
+    /// Optional H16/H17 ANE prefill accelerator for dense GeGLU and attention
+    /// projections on Linux non-matrix-unit Apple Silicon GPUs.
+    #[cfg(target_os = "linux")]
+    ane: Option<Gemma4AnePrefill>,
 }
 
 impl Gemma4GraphExec {
     /// Opens and zero-copy maps a Gemma 4 GGUF using the validated
-    /// [`ModelGraphSpec`]'s tensor names, layer schedule, and dimensions.
+    /// [`ModelGraphSpec`]'s tensor names, layer schedule, and dimensions with
+    /// default [`LoadOptions`].
+    #[allow(dead_code)]
     pub(crate) fn load_gguf(
         ctx: &MetalContext,
         gguf: &Gguf,
         spec: &ModelGraphSpec,
         max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_gguf_with_options(ctx, gguf, spec, max_seq, &LoadOptions::default())
+    }
+
+    /// Opens and zero-copy maps a Gemma 4 GGUF with full [`LoadOptions`]
+    /// (optional `gemma4-assistant` draft model, memory limit, and Linux
+    /// H16/H17 ANE prefill accelerator).
+    pub(crate) fn load_gguf_with_options(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
             spec.arch_family == GEMMA4_ARCH,
@@ -871,6 +1303,101 @@ impl Gemma4GraphExec {
             }
         });
 
+        let draft_path = if let Some(dp) = options.dflash2.as_deref() {
+            Some(dp.to_path_buf())
+        } else if options.mtp_drafts > 0 {
+            draft::find_beside(&gguf.path, cfg.hidden)?
+        } else {
+            None
+        };
+        let mut loaded_draft = None;
+        let mut max_drafts = 0usize;
+        let mut verify_max_rows = MAX_ROWS;
+        let mut draft_min_prob = 0.0f32;
+        if let Some(dp) = draft_path {
+            let wide_ok = crate::engine::calibration::wide_verify_ok(
+                options.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            let (draft_cap, verify_rows) = draft_caps(wide_ok);
+            let cap_drafts = if options.mtp_drafts > 0 {
+                options.mtp_drafts.min(draft_cap)
+            } else {
+                draft_cap
+            };
+            let verify_max_drafts = verify_rows - 1;
+            let d = Gemma4GraphDraft::load_with_capacity(
+                ctx,
+                &dp,
+                &cfg,
+                cap_drafts,
+                verify_max_drafts,
+            )?;
+            eprintln!(
+                "draft model: {} ({:.2} GB)",
+                dp.display(),
+                d.bytes() as f64 / 1e9
+            );
+            loaded_draft = Some(d);
+            max_drafts = cap_drafts;
+            verify_max_rows = verify_rows;
+            draft_min_prob = DRAFT_MIN_PROB;
+        } else if options.mtp_drafts > 0 {
+            eprintln!(
+                "draft model: none beside {} (a gemma4-assistant GGUF); no speculative decoding",
+                gguf.path.display()
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        let ane = {
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
+            let max_ane_bytes = options.memory_limit.map(|limit| {
+                let used = ctx.current_allocated() as u64;
+                let min_session = session_peak_with_ring(
+                    &cfg,
+                    (4096 + verify_max_rows).min(MAX_SEQ),
+                    checkpoints,
+                    swa_ring_slots,
+                )
+                .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&cfg)));
+                let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
+                let spare = limit.saturating_sub(
+                    used.saturating_add(min_scratch).saturating_add(min_session),
+                );
+                (spare / 2).min(2560 << 20)
+            });
+            let layer_refs: Vec<Gemma4AneLayerWeights<'_>> = layers
+                .iter()
+                .map(|l| Gemma4AneLayerWeights {
+                    q: &l.q,
+                    k: l.k.as_ref(),
+                    v: l.v.as_ref(),
+                    o: &l.o,
+                    gate: &l.gate,
+                    up: &l.up,
+                    down: &l.down,
+                })
+                .collect();
+            match Gemma4AnePrefill::maybe_load_from(
+                ctx,
+                &cfg,
+                &layer_refs,
+                max_ane_bytes,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!(
+                        "gemma4 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    None
+                }
+            }
+        };
+
         Ok(Self {
             cfg,
             kv_source,
@@ -887,11 +1414,17 @@ impl Gemma4GraphExec {
             softcap,
             swa_ring_slots,
             prefill_rows: PREFILL_CHUNK,
-            verify_max_rows: MAX_ROWS,
+            verify_max_rows,
+            draft: loaded_draft,
+            drafts: max_drafts,
+            draft_min_prob,
+            memory_limit: options.memory_limit,
             context_cap,
             q8x,
             q8x_experts,
             xh_experts: !ctx.g16(),
+            #[cfg(target_os = "linux")]
+            ane,
         })
     }
 
@@ -956,13 +1489,31 @@ impl Gemma4GraphExec {
         capacity: usize,
     ) -> Result<Gemma4GraphScratch> {
         let rows = self.prefill_rows.max(self.verify_max_rows);
-        Gemma4GraphScratch::new_with_verify(
+        #[cfg(target_os = "linux")]
+        let separate_m2 = self.ane.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let separate_m2 = false;
+        Gemma4GraphScratch::new_with_verify_and_m2(
             ctx,
             &self.cfg,
             capacity.max(1),
             rows,
             self.verify_max_rows,
+            separate_m2,
         )
+    }
+
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    #[allow(dead_code)]
+    pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane.as_ref().map_or(0, Gemma4AnePrefill::non_vulkan_resident_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
     }
 
     /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
@@ -1041,17 +1592,178 @@ impl Gemma4GraphExec {
 
     /// Maximum rows allowed in a continuous-batching pass.
     pub(crate) fn max_batch_rows(&self) -> usize {
-        self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
+        if self.memory_limit.is_some() {
+            0
+        } else {
+            self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
+        }
+    }
+
+    /// Total activation rows that can verify independent requests in one pass.
+    pub(crate) fn max_verify_batch_rows(&self, sc: &Gemma4GraphScratch) -> usize {
+        if self.max_batch_rows() == 0 {
+            return 0;
+        }
+        sc.draws.numel()
+    }
+
+    /// Maximum packed verify rows fitting attention partials at key end `end`.
+    pub(crate) fn verify_rows_at(&self, sc: &Gemma4GraphScratch, end: usize) -> usize {
+        self.max_verify_batch_rows(sc).min(sc.packed_rows_at(&self.cfg, end))
+    }
+
+    /// Maximum draft tokens allowed inside one packed verify block.
+    pub(crate) fn max_verify_block_drafts(&self) -> usize {
+        self.verify_max_rows.saturating_sub(1)
+    }
+
+    /// Verifies multiple independent requests in one packed pass.
+    #[allow(dead_code)]
+    pub(crate) fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        batch_scratch: &mut Gemma4GraphBatchScratch,
+        blocks: &mut [VerifyBlock<'_, Gemma4GraphState>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|b| b.row.state.spec.is_none()),
+            "a verify pass is already pending"
+        );
+        let slots = self.max_batch_rows().min(scheduling::DEFAULT_MAX_BATCH);
+        let end = blocks
+            .iter()
+            .map(|b| b.row.state.pos.saturating_add(1 + b.drafts.len()))
+            .max()
+            .unwrap_or(0);
+        let width = self.verify_rows_at(&batch_scratch.scratch, end);
+        let n: usize = blocks.iter().map(|b| 1 + b.drafts.len()).sum();
+        ensure!(
+            (2..=slots).contains(&blocks.len()) && n <= width,
+            "cannot verify {} requests in {n} rows (width {width})",
+            blocks.len()
+        );
+        let mut last_slot = 0usize;
+        let mut depth = 0usize;
+        let mut ids = Vec::with_capacity(n);
+        for (i, b) in blocks.iter().enumerate() {
+            let row = &b.row;
+            ensure!(
+                row.slot < slots && blocks[..i].iter().all(|a| a.row.slot != row.slot),
+                "invalid or duplicate verification slot {}",
+                row.slot
+            );
+            let st = &*row.state;
+            ensure!(
+                st.pos > 0
+                    && st.capacity.saturating_sub(st.pos) > b.drafts.len()
+                    && b.drafts.len() <= self.max_verify_block_drafts(),
+                "verification block {i} exceeds available rows"
+            );
+            last_slot = last_slot.max(row.slot);
+            depth = depth.max(b.drafts.len());
+            ids.push(row.token);
+            ids.extend_from_slice(b.drafts);
+        }
+        check_tokens(&ids, self.cfg.vocab)?;
+        if batch_scratch.sampler_at(last_slot).is_none() {
+            batch_scratch.resize_session_slots(ctx, self, last_slot + 1)?;
+        }
+        let solo = batch_scratch.scratch.set_verify_rows(width);
+        let res = (|| -> Result<Vec<u32>> {
+            let sc = &batch_scratch.scratch;
+            sc.stage_tokens(&ids)?;
+            let mut offset = 0usize;
+            let mut run_buf =
+                [ExecRun { state: &*blocks[0].row.state, offset: 0, len: 0 };
+                    scheduling::DEFAULT_MAX_BATCH];
+            for (i, b) in blocks.iter().enumerate() {
+                let len = 1 + b.drafts.len();
+                run_buf[i] = ExecRun { state: &*b.row.state, offset, len };
+                offset += len;
+            }
+            let exec_layout = ExecLayout {
+                runs: ExecRuns::Slice(&run_buf[..blocks.len()]),
+                total_len: n,
+                sessions: true,
+            };
+            let pass =
+                self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &sc.tokens)?;
+            #[cfg(target_os = "linux")]
+            let greedy_done = {
+                let mut first: Option<&SamplerScratch> = None;
+                let mut ok = true;
+                for b in blocks.iter() {
+                    if samples(b.row.draw.params) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(s) = batch_scratch.sampler_at(b.row.slot) else {
+                        ok = false;
+                        break;
+                    };
+                    if first.get_or_insert(s).vocab() != s.vocab() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Some(s) = first {
+                    s.try_argmax_rows(ctx, &pass, &sc.logits, &sc.draws, n)?
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let greedy_done = false;
+            if !greedy_done {
+                for local in 0..=depth {
+                    let mut off = 0usize;
+                    for b in blocks.iter() {
+                        let row = &b.row;
+                        if local <= b.drafts.len() {
+                            let sampler =
+                                batch_scratch.sampler_at(row.slot).with_context(
+                                    || format!("missing batch sampler {}", row.slot),
+                                )?;
+                            let vocab = sampler.vocab();
+                            let idx = off + local;
+                            sample_f32(
+                                ctx,
+                                &pass,
+                                &sc.logits.view(idx * vocab, &[vocab])?,
+                                sampler,
+                                row.draw.params,
+                                row.draw.step + local,
+                                &sc.draws.view(idx, &[1])?,
+                            )?;
+                        }
+                        off += 1 + b.drafts.len();
+                    }
+                    if local < depth {
+                        pass.memory_barrier()?;
+                    }
+                }
+            }
+            pass.commit_wait()?;
+            sc.draws.view(0, &[n])?.to_u32()
+        })();
+        batch_scratch.scratch.set_verify_rows(solo);
+        res
     }
 
     /// Persistence format tag binding disk snapshots to this checkpoint and
-    /// ring geometry.
-    pub(crate) fn persistence_format(&self) -> String {
-        checkpoint::tag(
-            "gemma4",
-            &self.checkpoint_id,
-            (self.prefill_rows, self.swa_ring_slots, false),
-        )
+    /// ring geometry, or `None` when ANE prefill or a draft model is active.
+    pub(crate) fn persistence_format(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.ane.is_some() {
+            return None;
+        }
+        self.draft.is_none().then(|| {
+            checkpoint::tag(
+                "gemma4",
+                &self.checkpoint_id,
+                (self.prefill_rows, self.swa_ring_slots, false),
+            )
+        })
     }
 
     /// Reads a serialized [`Gemma4GraphSnapshot`] from `r`, validating position
@@ -1076,6 +1788,200 @@ impl Gemma4GraphExec {
         r.read_exact(&mut h_last)?;
         expect_layout_end(r, "Gemma4 graph snapshot")?;
         Ok(Gemma4GraphSnapshot { window, pos, tensors, h_last })
+    }
+
+    /// Maximum neural drafts per speculative step (`0` when no draft is loaded).
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.draft.is_some() { self.drafts } else { 0 }
+    }
+
+    /// Maximum verbatim `ContextCopy` drafts accepted in one `verify` pass.
+    pub(crate) fn max_copy_drafts(&self) -> usize {
+        if self.draft.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
+    }
+
+    /// Whether a greedy neural chain can be trimmed mid-step (matches `Gemma4Model`).
+    pub(crate) fn can_trim_drafts(&self, _drafts: usize) -> bool {
+        false
+    }
+
+    /// Whether [`Self::set_copy_draft_dists`] supports exact sampled `ContextCopy`.
+    pub(crate) fn supports_sampled_copy(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Writes point-mass (`q(d) = 1.0`) distributions for external `ContextCopy`
+    /// drafts prior to [`Self::verify`].
+    pub(crate) fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Gemma4GraphScratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let draft = self.draft.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without a draft model")
+        })?;
+        let limit = self.verify_max_rows.min(scratch.verify_rows()).saturating_sub(1);
+        ensure!(
+            drafts.len() <= limit,
+            "{} copy drafts exceed verify window {limit}",
+            drafts.len()
+        );
+        draft.write_point_mass_dists(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4GraphState,
+        scratch: &Gemma4GraphScratch,
+        token: u32,
+        n: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        state.last_drafts.clear();
+        let Some(draft) = &self.draft else { return Ok(Vec::new()) };
+        check_tokens(&[token], self.cfg.vocab)?;
+        let n = drafts_fit(state.pos, state.max_capacity, n.min(self.drafts));
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        draft.stage_token(token)?;
+        let pass = self.begin(ctx)?;
+        pass.set_short();
+        draft.encode_with_params(
+            ctx,
+            &pass,
+            self,
+            state,
+            scratch,
+            &state.h_last,
+            n,
+            params,
+            step0,
+        )?;
+        pass.commit_wait()?;
+        let (tokens, probs) = draft.read(n)?;
+        let keep = if samples(params) {
+            n
+        } else {
+            probs.iter().take_while(|&&p| p >= self.draft_min_prob).count()
+        };
+        let out = tokens[..keep].to_vec();
+        state.last_drafts.extend_from_slice(&out);
+        Ok(out)
+    }
+
+    /// Generates the initial speculative proposals following `first`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4GraphState,
+        scratch: &mut Gemma4GraphScratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        scratch.copy_drafts.clear();
+        self.propose(ctx, state, scratch, first, drafts, params, step0)
+    }
+
+    /// Verifies `pending` followed by `drafts` in a single exact-GEMV target pass.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut Gemma4GraphState,
+        scratch: &mut Gemma4GraphScratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
+        let rows = 1 + drafts.len();
+        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        ensure!(rows <= max_rows, "verify of {rows} rows exceeds {max_rows}");
+        ensure!(state.spec.is_none(), "a verify pass is already pending");
+        state.ensure_capacity(ctx, state.pos + rows)?;
+        check_tokens(&[pending], self.cfg.vocab)?;
+        check_tokens(drafts, self.cfg.vocab)?;
+        let mut tok_buf = [0u32; WIDE_VERIFY_ROWS];
+        tok_buf[0] = pending;
+        tok_buf[1..rows].copy_from_slice(drafts);
+        scratch.stage_tokens(&tok_buf[..rows])?;
+        let copy_matches = !drafts.is_empty() && drafts == copy_drafts.as_slice();
+        let neural_matches = !drafts.is_empty()
+            && drafts.len() <= state.last_drafts.len()
+            && drafts == &state.last_drafts[..drafts.len()];
+        let use_spec =
+            samples(params) && self.draft.is_some() && (copy_matches || neural_matches);
+        let sc: &Gemma4GraphScratch = scratch;
+        self.run_rows(ctx, state, sc, rows, Logits::All, None, |pass| {
+            VerifySampling {
+                logits: &sc.logits,
+                tokens: &sc.tokens,
+                draws: &sc.draws,
+                sampler: sc.sampler(),
+                params,
+                step0,
+                rows,
+                use_spec,
+                barriers: VerifyBarriers::AfterEachRow,
+            }
+            .encode(ctx, pass, |r| {
+                self.draft.as_ref().expect("draft checked above").draft_dist(r)
+            })
+        })?;
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
+        state.spec =
+            Some((state.pos, rows, draws.clone(), next_drafts, *params, step0));
+        state.pos += rows;
+        Ok((draws, done))
+    }
+
+    /// Commits the accepted prefix of a pending verification and optionally
+    /// proposes the next draft chain.
+    pub(crate) fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4GraphState,
+        scratch: &mut Gemma4GraphScratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        let (pos0, rows, draws, next_drafts, params, step0) = state
+            .spec
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
+        state.keep_verified(scratch, pos0, 0, rows, kept)?;
+        state.pos = pos0 + kept;
+        if params.uses_penalties() {
+            scratch.sampler().uncount_rejected(&draws, kept);
+        }
+        if !propose {
+            return Ok(Vec::new());
+        }
+        self.propose(
+            ctx,
+            state,
+            scratch,
+            draws[accepted],
+            next_drafts,
+            &params,
+            step0 + kept,
+        )
     }
 
     /// Begins a concurrent compute pass (or serial pass when
@@ -1156,6 +2062,7 @@ impl Gemma4GraphExec {
             self.cfg.vocab
         );
         let pass = self.begin(ctx)?;
+        pass.set_short();
         let layout = ExecLayout::sequence(state, 1);
         self.encode_rows(
             ctx,
@@ -1194,8 +2101,44 @@ impl Gemma4GraphExec {
         layout: rows::Layout<'_, Gemma4GraphState>,
         ids: &Tensor,
     ) -> Result<ComputePass<'c>> {
-        let exec_layout = ExecLayout::from_rows_layout(&layout);
-        self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids)
+        let sessions =
+            matches!(layout, rows::Layout::Sessions(_) | rows::Layout::Blocks(_));
+        let total_len = layout.len();
+        let mut iter = layout.runs();
+        if let Some(first) = iter.next() {
+            let mut stack =
+                [ExecRun { state: first.state, offset: first.offset, len: first.len };
+                    scheduling::DEFAULT_MAX_BATCH];
+            let mut count = 1usize;
+            let mut overflow: Option<Vec<ExecRun<'_>>> = None;
+            for r in iter {
+                let er = ExecRun { state: r.state, offset: r.offset, len: r.len };
+                if let Some(v) = &mut overflow {
+                    v.push(er);
+                } else if count < stack.len() {
+                    stack[count] = er;
+                    count += 1;
+                } else {
+                    let mut v = Vec::with_capacity(count + 1);
+                    v.extend_from_slice(&stack[..count]);
+                    v.push(er);
+                    overflow = Some(v);
+                }
+            }
+            let exec_layout = ExecLayout {
+                runs: match &overflow {
+                    Some(v) => ExecRuns::Slice(v.as_slice()),
+                    None => ExecRuns::Slice(&stack[..count]),
+                },
+                total_len,
+                sessions,
+            };
+            self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids)
+        } else {
+            let exec_layout =
+                ExecLayout { runs: ExecRuns::Slice(&[]), total_len, sessions };
+            self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids)
+        }
     }
 
     /// Encodes a continuous batch from extracted `(state, offset, len)` runs,
@@ -1210,14 +2153,31 @@ impl Gemma4GraphExec {
         sessions: bool,
         ids: &Tensor,
     ) -> Result<ComputePass<'c>> {
-        let exec_layout = ExecLayout {
-            runs: runs
-                .into_iter()
-                .map(|(state, offset, len)| ExecRun { state, offset, len })
-                .collect(),
-            total_len,
-            sessions,
-        };
+        if runs.is_empty() {
+            let exec_layout =
+                ExecLayout { runs: ExecRuns::Slice(&[]), total_len, sessions };
+            return self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids);
+        }
+        if runs.len() <= scheduling::DEFAULT_MAX_BATCH {
+            let (s0, o0, l0) = runs[0];
+            let mut stack = [ExecRun { state: s0, offset: o0, len: l0 };
+                scheduling::DEFAULT_MAX_BATCH];
+            for (i, &(state, offset, len)) in runs.iter().enumerate().skip(1) {
+                stack[i] = ExecRun { state, offset, len };
+            }
+            let exec_layout = ExecLayout {
+                runs: ExecRuns::Slice(&stack[..runs.len()]),
+                total_len,
+                sessions,
+            };
+            return self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids);
+        }
+        let heap: Vec<ExecRun<'_>> = runs
+            .into_iter()
+            .map(|(state, offset, len)| ExecRun { state, offset, len })
+            .collect();
+        let exec_layout =
+            ExecLayout { runs: ExecRuns::Slice(&heap), total_len, sessions };
         self.encode_exec_layout(ctx, batch_scratch, &exec_layout, ids)
     }
 
@@ -1229,7 +2189,7 @@ impl Gemma4GraphExec {
         ids: &Tensor,
     ) -> Result<ComputePass<'c>> {
         let sc = &batch_scratch.scratch;
-        for run in &exec_layout.runs {
+        for run in exec_layout.as_slice() {
             ensure!(
                 run.state.pos + run.len <= run.state.capacity,
                 "batched Gemma step exceeds session cache capacity"
@@ -1237,6 +2197,9 @@ impl Gemma4GraphExec {
         }
         let pass = self.begin(ctx)?;
         pass.set_label("gemma4 graph batch");
+        if exec_layout.total_len <= MAX_ROWS {
+            pass.set_short();
+        }
         self.encode_rows(
             ctx,
             &pass,
@@ -1278,14 +2241,21 @@ impl Gemma4GraphExec {
         }
         let sc = &batch_scratch.scratch;
         sc.stage_tokens(tokens)?;
-        let runs: Vec<ExecRun<'_>> = states
-            .iter()
-            .enumerate()
-            .map(|(i, st)| ExecRun { state: &**st, offset: i, len: 1 })
-            .collect();
-        let exec_layout = ExecLayout { runs, total_len: n, sessions: true };
+        let mut stack = [ExecRun { state: &*states[0], offset: 0, len: 1 };
+            scheduling::DEFAULT_MAX_BATCH];
+        for (i, st) in states.iter().enumerate().skip(1) {
+            stack[i] = ExecRun { state: &**st, offset: i, len: 1 };
+        }
+        let exec_layout = ExecLayout {
+            runs: ExecRuns::Slice(&stack[..n]),
+            total_len: n,
+            sessions: true,
+        };
         let pass = self.begin(ctx)?;
         pass.set_label("gemma4 graph batch");
+        if n <= MAX_ROWS {
+            pass.set_short();
+        }
         self.encode_rows(
             ctx,
             &pass,
@@ -1384,6 +2354,9 @@ impl Gemma4GraphExec {
         let layout = ExecLayout::sequence(st, m);
         if m <= sc.verify_rows {
             let pass = self.begin(ctx)?;
+            if m <= MAX_ROWS {
+                pass.set_short();
+            }
             self.encode_rows(
                 ctx,
                 &pass,
@@ -1396,6 +2369,14 @@ impl Gemma4GraphExec {
             )?;
             tail(&pass)?;
             return pass.commit()?.wait();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &self.ane
+            && m >= ane.min_rows
+            && logits != Logits::All
+        {
+            return self
+                .run_rows_ext_ane(ctx, ane, st, sc, m, logits, out_logits, tail);
         }
         let mut pending: VecDeque<PendingPass<'_>> = VecDeque::new();
         let mut tail = Some(tail);
@@ -1511,7 +2492,7 @@ impl Gemma4GraphExec {
         }
 
         if layers.end == cfg.n_layer {
-            for run in &layout.runs {
+            for run in layout.as_slice() {
                 let last = sc.h_row(run.offset + run.len - 1, cfg.hidden)?;
                 g4::copy(ctx, pass, &last, &run.state.h_last, cfg.hidden)?;
             }
@@ -1679,7 +2660,7 @@ impl Gemma4GraphExec {
             g4::attention_sessions(
                 ctx,
                 pass,
-                layout.runs.iter().map(|r| {
+                layout.as_slice().iter().map(|r| {
                     let c = &r.state.layers[kv_il];
                     (
                         AttnShape {
@@ -1937,6 +2918,594 @@ impl Gemma4GraphExec {
         }
     }
 
+    /// Runs a prompt prefill chunk (`m > sc.verify_rows && m >= ane.min_rows`)
+    /// with Linux H16/H17 ANE offloading of dense GeGLU MLPs and attention
+    /// Q/K/O projections.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_ext_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        ane: &Gemma4AnePrefill,
+        st: &Gemma4GraphState,
+        sc: &Gemma4GraphScratch,
+        m: usize,
+        logits: Logits,
+        out_logits: Option<&Tensor>,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let n = cfg.n_layer;
+        let pos0 = st.pos;
+        ensure!((1..=sc.rows).contains(&m), "step of {m} rows exceeds {}", sc.rows);
+        ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
+        ensure!(
+            pos0 + m <= st.capacity,
+            "state capacity {} for position {}",
+            st.capacity,
+            pos0 + m
+        );
+
+        let begin_pass =
+            |c: &'a MetalContext| -> Result<ComputePass<'a>> { self.begin(c) };
+        let mut ring =
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
+        let mut pass = begin_pass(ctx)?;
+
+        g4::embed(ctx, &pass, &self.embed, &sc.tokens, &sc.x, m, self.embed_scale)?;
+        pass.memory_barrier()?;
+        if let (Some(ple_w), Some(ple_sc)) = (&self.ple, &sc.ple) {
+            let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
+            g4::embed(
+                ctx,
+                &pass,
+                &ple_w.tok_embd,
+                &sc.tokens,
+                &ple_sc.tok,
+                m,
+                tok_scale,
+            )?;
+            self.proj(ctx, &pass, sc, &[(&ple_w.model_proj, &ple_sc.proj)], &sc.x, m)?;
+            pass.memory_barrier()?;
+            g4::ple_combine(
+                ctx,
+                &pass,
+                &ple_sc.proj,
+                &ple_sc.tok,
+                &ple_w.proj_norm,
+                &ple_sc.ple,
+                cfg.n_layer,
+                cfg.ple_dim,
+                m,
+                cfg.rms_eps * cfg.hidden as f32,
+            )?;
+            pass.memory_barrier()?;
+        }
+        g4::rmsnorm_q8x(
+            ctx,
+            &pass,
+            &sc.x,
+            &self.layers[0].attn_norm,
+            &sc.h,
+            m,
+            cfg.hidden,
+            cfg.rms_eps,
+            None,
+        )?;
+        pass.memory_barrier()?;
+
+        for il in 0..n {
+            pass = self.encode_layer_ane(
+                ctx,
+                ane,
+                pass,
+                &mut ring,
+                &begin_pass,
+                st,
+                sc,
+                il,
+                m,
+            )?;
+            if il + 1 < n {
+                ring.push(pass.commit()?)?;
+                pass = begin_pass(ctx)?;
+            } else {
+                g4::copy(
+                    ctx,
+                    &pass,
+                    &sc.h_row(m - 1, cfg.hidden)?,
+                    &st.h_last,
+                    cfg.hidden,
+                )?;
+                self.encode_head(ctx, &pass, sc, m, logits, out_logits)?;
+                tail(&pass)?;
+                ring.push(pass.commit()?)?;
+                return ring.wait_all();
+            }
+        }
+        ring.wait_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        ane: &Gemma4AnePrefill,
+        mut pass: ComputePass<'a>,
+        ring: &mut crate::ane_ffn::PendingRing<'a>,
+        begin_pass: &impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        st: &Gemma4GraphState,
+        sc: &Gemma4GraphScratch,
+        il: usize,
+        m: usize,
+    ) -> Result<ComputePass<'a>> {
+        let cfg = &self.cfg;
+        let l = &self.layers[il];
+        let kv_il = self.kv_source[il];
+        let c = &st.layers[kv_il];
+        let k_norm = self.layers[kv_il]
+            .k_norm
+            .as_ref()
+            .with_context(|| format!("kv source layer {kv_il} missing k_norm"))?;
+        let (h, eps) = (cfg.hidden, cfg.rms_eps);
+        let pos0 = st.pos;
+        let kw = cfg.kv_width(il);
+        let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
+        let a = AttnShape {
+            head_dim: d,
+            heads: cfg.n_head,
+            kv_heads: cfg.n_head_kv[il],
+            ring: c.slots,
+            window: if c.swa { cfg.window } else { 0 },
+            k_cache: &c.k,
+            v_cache: &c.v,
+            k_rot: cfg.k_rot[il],
+            k_norm,
+        };
+        let freqs = (!c.swa).then_some(self.rope_freqs.as_ref()).flatten();
+        let turn = ATTN_ROWS;
+
+        // 1. Attention Q/K/V projections (ANE + concurrent GPU V or K overlap).
+        if cfg.has_kv(il) {
+            let k_w =
+                l.k.as_ref()
+                    .with_context(|| format!("KV layer {il} missing attn_k"))?;
+            if ane.has_qk(il) {
+                let fused_k = ane.qk_is_fused_k(il) && l.v.is_some();
+                if fused_k {
+                    let v_w = l.v.as_ref().expect("fused_k implies v");
+                    pass = ane.run_qk(
+                        ctx,
+                        pass,
+                        ring,
+                        begin_pass,
+                        il,
+                        &sc.h,
+                        &sc.q,
+                        Some(&sc.kv),
+                        qw,
+                        kw,
+                        m,
+                        |p, sub, _| {
+                            if sub == 0 {
+                                self.proj(ctx, p, sc, &[(v_w, &sc.vraw)], &sc.h, m)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    pass = ane.run_qk(
+                        ctx,
+                        pass,
+                        ring,
+                        begin_pass,
+                        il,
+                        &sc.h,
+                        &sc.q,
+                        None,
+                        qw,
+                        kw,
+                        m,
+                        |p, sub, _| {
+                            if sub == 0 {
+                                match &l.v {
+                                    Some(v_w) => self.proj(
+                                        ctx,
+                                        p,
+                                        sc,
+                                        &[(k_w, &sc.kv), (v_w, &sc.vraw)],
+                                        &sc.h,
+                                        m,
+                                    )?,
+                                    None => self.proj(
+                                        ctx,
+                                        p,
+                                        sc,
+                                        &[(k_w, &sc.kv)],
+                                        &sc.h,
+                                        m,
+                                    )?,
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            } else {
+                match &l.v {
+                    Some(v) => self.proj(
+                        ctx,
+                        &pass,
+                        sc,
+                        &[(&l.q, &sc.q), (k_w, &sc.kv), (v, &sc.vraw)],
+                        &sc.h,
+                        m,
+                    )?,
+                    None => self.proj(
+                        ctx,
+                        &pass,
+                        sc,
+                        &[(&l.q, &sc.q), (k_w, &sc.kv)],
+                        &sc.h,
+                        m,
+                    )?,
+                }
+                pass.memory_barrier()?;
+            }
+
+            for off in (0..m).step_by(turn) {
+                let n = turn.min(m - off);
+                let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
+                let (q, qo, heads) =
+                    (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
+                let k_raw = rows(&sc.kv, kw)?;
+                let v_raw =
+                    if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
+                g4::qkv(
+                    ctx,
+                    &pass,
+                    &a,
+                    &q,
+                    &k_raw,
+                    &v_raw,
+                    kw,
+                    0,
+                    &l.q_norm,
+                    k_norm,
+                    freqs,
+                    &qo,
+                    pos0 + off,
+                    n,
+                    l.rope_base,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+                ensure!(
+                    n > sc.verify_rows
+                        || g4::attn_chunks_kmax(&a, pos0 + off, n, 0) <= sc.chunks,
+                    "attention past the scratch's {} chunks",
+                    sc.chunks
+                );
+                g4::attention_q8x_kmax(
+                    ctx,
+                    &pass,
+                    &a,
+                    &qo,
+                    &sc.partial,
+                    &heads,
+                    pos0 + off,
+                    n,
+                    sc.verify_rows,
+                    None,
+                    0,
+                )?;
+                pass.memory_barrier()?;
+            }
+        } else {
+            if ane.has_qk(il) {
+                pass = ane.run_qk(
+                    ctx,
+                    pass,
+                    ring,
+                    begin_pass,
+                    il,
+                    &sc.h,
+                    &sc.q,
+                    None,
+                    qw,
+                    kw,
+                    m,
+                    |_, _, _| Ok(()),
+                )?;
+            } else {
+                self.proj(ctx, &pass, sc, &[(&l.q, &sc.q)], &sc.h, m)?;
+                pass.memory_barrier()?;
+            }
+            let q_all = sc.q.view(0, &[m * qw])?;
+            let qo_all = sc.qo.view(0, &[m * qw])?;
+            g4::qkv_queries_batch(
+                ctx,
+                &pass,
+                &a,
+                &q_all,
+                &l.q_norm,
+                freqs,
+                &qo_all,
+                pos0,
+                m,
+                l.rope_base,
+                eps,
+            )?;
+            pass.memory_barrier()?;
+            for off in (0..m).step_by(turn) {
+                let n = turn.min(m - off);
+                let qo = sc.qo.view(off * qw, &[n * qw])?;
+                let heads = sc.heads.view(off * qw, &[n * qw])?;
+                ensure!(
+                    n > sc.verify_rows
+                        || g4::attn_chunks_kmax(&a, pos0 + off, n, 0) <= sc.chunks,
+                    "attention past the scratch's {} chunks",
+                    sc.chunks
+                );
+                g4::attention_q8x_kmax(
+                    ctx,
+                    &pass,
+                    &a,
+                    &qo,
+                    &sc.partial,
+                    &heads,
+                    pos0 + off,
+                    n,
+                    sc.verify_rows,
+                    None,
+                    0,
+                )?;
+                pass.memory_barrier()?;
+            }
+        }
+
+        // 2. Attention output projection (ANE / GPU row split).
+        if ane.has_o(il) {
+            pass = ane.run_o(
+                ctx,
+                pass,
+                ring,
+                begin_pass,
+                il,
+                &sc.heads,
+                &sc.attn,
+                m,
+                |p, start, srows| {
+                    let x_sub = sc.heads.view(start * qw, &[srows * qw])?;
+                    let y_sub = sc.attn.view(start * h, &[srows * h])?;
+                    self.proj(ctx, p, sc, &[(&l.o, &y_sub)], &x_sub, srows)
+                },
+            )?;
+        } else {
+            self.proj(ctx, &pass, sc, &[(&l.o, &sc.attn)], &sc.heads, m)?;
+            pass.memory_barrier()?;
+        }
+
+        // 3. FFN sublayer: MoE (overlapped ANE dense GeGLU + GPU routed MoE) or dense.
+        let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
+        if let (Some(mw), Some(ms)) = (&l.moe, &sc.moe) {
+            g4::post_attn_q8x(
+                ctx,
+                &pass,
+                &sc.attn,
+                &l.post_attn_norm,
+                &sc.x,
+                &sc.r,
+                [&l.ffn_norm, &mw.pre_ffw_norm_2, &mw.router_w],
+                [&sc.n1, &sc.n2, &sc.t],
+                m,
+                h,
+                eps,
+                [None, None],
+                None,
+            )?;
+            pass.memory_barrier()?;
+
+            if ane.has_dense_ffn(il) {
+                let (p_moe, ffn_state) =
+                    ane.kick_dense_ffn(ctx, pass, ring, begin_pass, il, &sc.n1, m)?;
+                pass = p_moe;
+
+                self.proj(ctx, &pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+                pass.memory_barrier()?;
+                g4::router(
+                    ctx,
+                    &pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                pass.memory_barrier()?;
+                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                g4::moe_grouped_slotted(
+                    ctx,
+                    &pass,
+                    &mw.gate_up_exps,
+                    &mw.down_exps,
+                    cfg.ff_expert,
+                    &sc.n2,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    &ms.moe_group,
+                    slot_arg,
+                    m,
+                    cfg.n_expert_used,
+                    cfg.n_expert,
+                )?;
+                let (first_cm, total_m) =
+                    ane.unpack_dense_ffn(ctx, &pass, il, &sc.m1, ffn_state)?;
+                if first_cm < total_m {
+                    ring.push(pass.commit()?)?;
+                    pass = begin_pass(ctx)?;
+                    pass = ane.run_dense_ffn_tail(
+                        ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, first_cm,
+                        total_m,
+                    )?;
+                }
+            } else {
+                self.proj(ctx, &pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+                pass.memory_barrier()?;
+                g4::router(
+                    ctx,
+                    &pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                pass.memory_barrier()?;
+                self.proj(
+                    ctx,
+                    &pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                )?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                g4::moe_grouped_slotted(
+                    ctx,
+                    &pass,
+                    &mw.gate_up_exps,
+                    &mw.down_exps,
+                    cfg.ff_expert,
+                    &sc.n2,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    &ms.moe_group,
+                    slot_arg,
+                    m,
+                    cfg.n_expert_used,
+                    cfg.n_expert,
+                )?;
+                pass.memory_barrier()?;
+            }
+
+            g4::ffn_out_q8x(
+                ctx,
+                &pass,
+                &sc.m1,
+                &sc.m2,
+                [&mw.post_ffw_norm_1, &mw.post_ffw_norm_2, &l.post_ffw_norm],
+                &sc.r,
+                &l.out_scale,
+                &sc.x,
+                Some((next, &sc.h)),
+                m,
+                h,
+                eps,
+                None,
+            )?;
+            pass.memory_barrier()?;
+            Ok(pass)
+        } else {
+            g4::post_attn_dense(
+                ctx,
+                &pass,
+                &sc.attn,
+                &l.post_attn_norm,
+                &sc.x,
+                &sc.r,
+                &l.ffn_norm,
+                &sc.n1,
+                m,
+                h,
+                eps,
+            )?;
+            pass.memory_barrier()?;
+            if ane.has_dense_ffn(il) {
+                pass = ane.run_dense_ffn(
+                    ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, m,
+                )?;
+            } else {
+                self.proj(
+                    ctx,
+                    &pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                )?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                pass.memory_barrier()?;
+            }
+            if let (Some(ple_l), Some(ple_sc)) = (&l.ple, &sc.ple) {
+                g4::ffn_residual(
+                    ctx,
+                    &pass,
+                    &sc.m1,
+                    &l.post_ffw_norm,
+                    &sc.r,
+                    &sc.n2,
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&ple_l.inp_gate, &ple_sc.g)], &sc.n2, m)?;
+                pass.memory_barrier()?;
+                let ple_il =
+                    ple_sc.ple.view(il * m * cfg.ple_dim, &[m * cfg.ple_dim])?;
+                g4::ple_gate_mul(ctx, &pass, &ple_sc.g, &ple_il, m * cfg.ple_dim)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&ple_l.proj, &ple_sc.p)], &ple_sc.g, m)?;
+                pass.memory_barrier()?;
+                g4::ffn_out1(
+                    ctx,
+                    &pass,
+                    &ple_sc.p,
+                    &ple_l.post_norm,
+                    &sc.n2,
+                    &l.out_scale,
+                    &sc.x,
+                    Some((next, &sc.h)),
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+            } else {
+                g4::ffn_out1(
+                    ctx,
+                    &pass,
+                    &sc.m1,
+                    &l.post_ffw_norm,
+                    &sc.r,
+                    &l.out_scale,
+                    &sc.x,
+                    Some((next, &sc.h)),
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+            }
+            Ok(pass)
+        }
+    }
+
     fn encode_head(
         &self,
         ctx: &MetalContext,
@@ -2021,6 +3590,10 @@ pub(crate) struct Gemma4GraphState {
     /// F32 `[hidden]`: post-norm hidden state of the last fed position.
     h_last: Tensor,
     window: usize,
+    /// Pending single-session verification pass, until `finish_speculation`.
+    pub(crate) spec: Option<(usize, usize, Vec<u32>, usize, SamplingParams, usize)>,
+    /// Last proposals whose kept distributions live in `Gemma4GraphDraft`.
+    pub(crate) last_drafts: Vec<u32>,
 }
 
 impl Gemma4GraphState {
@@ -2059,7 +3632,29 @@ impl Gemma4GraphState {
             layers,
             h_last: Tensor::zeros(ctx, &[cfg.hidden], DType::F32)?,
             window: cfg.window,
+            spec: None,
+            last_drafts: Vec::new(),
         })
+    }
+
+    /// Preserves the furthest speculative ring write for `snapshot_at` while
+    /// rewinding `h_last` to the last kept row and clearing pending proposals.
+    pub(crate) fn keep_verified(
+        &mut self,
+        scratch: &mut Gemma4GraphScratch,
+        pos0: usize,
+        offset: usize,
+        rows: usize,
+        kept: usize,
+    ) -> Result<()> {
+        if kept < rows {
+            let h = scratch.h_row(offset + kept - 1, self.h_last.numel())?;
+            host_copy(&h, &self.h_last, self.h_last.byte_len());
+        }
+        self.verified_end = self.verified_end.max(pos0 + rows);
+        self.last_drafts.clear();
+        scratch.copy_drafts.clear();
+        Ok(())
     }
 
     fn rings(&self) -> impl Iterator<Item = (&Tensor, usize, usize)> {
@@ -2099,6 +3694,8 @@ impl Gemma4GraphState {
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pos = 0;
         self.verified_end = 0;
+        self.spec = None;
+        self.last_drafts.clear();
         Ok(())
     }
 
@@ -2232,6 +3829,8 @@ impl Gemma4GraphState {
         );
         self.pos = snapshot.pos;
         self.verified_end = snapshot.pos;
+        self.spec = None;
+        self.last_drafts.clear();
         Ok(())
     }
 
@@ -2344,6 +3943,8 @@ pub(crate) struct Gemma4GraphScratch {
     pub(crate) session_samplers: Vec<SamplerScratch>,
     pub(crate) next_token: Tensor,
     pub(crate) draws: Tensor,
+    /// External `ContextCopy` drafts staged by `set_copy_draft_dists`.
+    pub(crate) copy_drafts: Vec<u32>,
     vocab: usize,
 }
 
@@ -2356,22 +3957,42 @@ impl Gemma4GraphScratch {
         capacity: usize,
     ) -> Result<Self> {
         let rows = exec.prefill_rows.max(exec.verify_max_rows);
-        Self::new_with_verify(
+        #[cfg(target_os = "linux")]
+        let separate_m2 = exec.ane.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let separate_m2 = false;
+        Self::new_with_verify_and_m2(
             ctx,
             &exec.cfg,
             capacity.max(1),
             rows,
             exec.verify_max_rows,
+            separate_m2,
         )
     }
 
     /// Allocates scratch with explicit prompt `rows` and exact-GEMV `verify_rows`.
+    #[allow(dead_code)]
     pub(crate) fn new_with_verify(
         ctx: &MetalContext,
         cfg: &Config,
         capacity: usize,
         rows: usize,
         verify_rows: usize,
+    ) -> Result<Self> {
+        Self::new_with_verify_and_m2(ctx, cfg, capacity, rows, verify_rows, false)
+    }
+
+    /// Allocates scratch with explicit prompt `rows`, exact-GEMV `verify_rows`,
+    /// and optionally disjoint `m2` (required when Linux ANE dense FFN tails
+    /// read `n1` after `moe_grouped_slotted` writes `m2`).
+    pub(crate) fn new_with_verify_and_m2(
+        ctx: &MetalContext,
+        cfg: &Config,
+        capacity: usize,
+        rows: usize,
+        verify_rows: usize,
+        separate_m2: bool,
     ) -> Result<Self> {
         ensure!(
             (MAX_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
@@ -2473,7 +4094,7 @@ impl Gemma4GraphScratch {
             mid: g.clone(),
             g,
             m1: t.clone(),
-            m2: n1.clone(),
+            m2: if separate_m2 { f(m * h)? } else { n1.clone() },
             n1,
             t,
             moe,
@@ -2485,6 +4106,7 @@ impl Gemma4GraphScratch {
             session_samplers: Vec::new(),
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
+            copy_drafts: Vec::new(),
             vocab: cfg.vocab,
         })
     }
@@ -2515,6 +4137,33 @@ impl Gemma4GraphScratch {
         grow(&mut self.logits)?;
         self.logits_last = self.logits.view(0, &[self.vocab])?;
         grow(&mut self.draws)
+    }
+
+    /// Exact-GEMV width currently active for single-sequence steps.
+    pub(crate) fn verify_rows(&self) -> usize {
+        self.verify_rows
+    }
+
+    /// Temporarily overrides the exact-GEMV row cutoff (used around packed
+    /// `verify_batch` passes); returns the previous cutoff to restore.
+    pub(crate) fn set_verify_rows(&mut self, rows: usize) -> usize {
+        std::mem::replace(&mut self.verify_rows, rows)
+    }
+
+    /// Maximum packed verify rows that fit preallocated attention partials at
+    /// key end `end`.
+    pub(crate) fn packed_rows_at(&self, cfg: &Config, end: usize) -> usize {
+        let chunks = end.max(1).div_ceil(g4::ATTN_CHUNK);
+        if chunks > self.chunks {
+            return 0;
+        }
+        let stride = g4::attn_partial_len(
+            1,
+            cfg.n_head,
+            cfg.head_dim.max(cfg.head_dim_swa),
+            chunks,
+        );
+        self.draws.numel().min(self.partial.numel() / stride)
     }
 
     /// Stages token IDs into `self.tokens`.

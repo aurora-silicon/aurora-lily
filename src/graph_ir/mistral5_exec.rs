@@ -25,6 +25,12 @@
 //! - Continuous batching via [`crate::engine::rows::BatchScratch`] and
 //!   [`crate::engine::rows::Layout`], including replay-checkpoint verify paths
 //!   (`nano_conv_verify`, `nano_gdp_verify`) when unused scratch permits.
+//! - ANE GDP prefill offload via [`crate::ane_ffn::group::ProjectionGroup`]
+//!   (`ane_window`, `set_ane_min_rows`, `finish_ane_calibration`, semaphore
+//!   quarantine on mid-encode errors, and persistence format tagging).
+//! - Speculative decoding (MTP layer `mtp_layers.0`, Q4 `DraftHead`,
+//!   `begin_indirect_gate` confidence-gated draft chains, and `verify_rows` /
+//!   `finish_rows` rollback) matching `crate::mistral5::Nano`.
 
 #![cfg(target_os = "linux")]
 
@@ -35,23 +41,40 @@ use std::fs::File;
 use std::io::{Read as IoRead, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
+use half::f16;
+use rayon::prelude::*;
 
-use crate::ane_ffn::parse_bool_env;
+use crate::ane::{DRM_ANE_ABI_V3, DRM_ANE_CHIP_H17, probe_devices};
+use crate::ane_ffn::{
+    AneQuant, DEFAULT_PENDING_RING, PendingRing, estimate_linear_resident_bytes,
+    group::ProjectionGroup, parse_bool_env, resolve_prefill_config_with_default,
+};
+use crate::ane_hwx::{AneTarget, Fp16Projection, surface_alloc_bytes};
 use crate::engine::{
-    CountsSlot, PrefixVisitor, Segment, cache, checkpoint, expect_layout_end, prefill,
+    CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, cache, checkpoint,
+    expect_layout_end, memory, prefill,
     rows::{self, Layout},
     scheduling,
 };
 use crate::graph_ir::spec::ModelGraphSpec;
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
+    draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32, sample_f32,
+};
+use crate::kernels::spec::spec_draft_gate_many;
 use crate::metal::{
-    Buffer, ComputePass, GpuBuffer, Grid, MetalContext, MslVersion, Param, PendingPass,
+    Buffer, ComputePass, EncodedPass, GpuBuffer, Grid, MetalContext, MslVersion, Param,
+    PendingPass,
 };
 use crate::mistral5::{ARCH, CONTEXT, VOCAB, candidate, config};
 use crate::safetensors::{Checkpoint, SafetensorsDType as Kind, TensorMeta};
 use crate::sha256;
+use crate::spec::accept::RollbackState;
+use crate::spec::control::{MAX_COPY, NARROW_COPY, draft_gate_env, verified_prefix};
+use crate::spec_control;
 use crate::tensor::{DType, Tensor};
 
 /// Hybrid layer pattern for Mistral 5 Nano Preview (72 entries: 44 blocks + 28 `E`).
@@ -65,9 +88,6 @@ const HEAD_DIM: usize = 256;
 const EOS_TOKEN_ID: u32 = 2;
 
 const ROWS: usize = 8;
-const MAX_PREFILL_ROWS: usize = 1024;
-const SCORE_ROWS: usize = 32;
-const SPLIT_WORDS: usize = 10 * 4096;
 
 const MOE_LAYERS: usize = 28;
 const EXPERT_BYTES: u64 = 2 * 4096 * (384 + 24);
@@ -143,40 +163,6 @@ fn env_usize(key: &str) -> Option<usize> {
     std::env::var(key).ok()?.parse().ok()
 }
 
-fn matrix_enabled(units: bool, setting: Option<&str>) -> bool {
-    units && setting.is_none_or(|v| parse_bool_env(v) == Some(true))
-}
-
-fn extra_scratch(rows: usize) -> u64 {
-    if rows * SPLIT_WORDS >= SCORE_ROWS * CONTEXT {
-        return rows as u64 * (576 << 10);
-    }
-    (rows.saturating_sub(ROWS) as u64 * (640 << 10))
-        + (rows.min(SCORE_ROWS).saturating_sub(ROWS) * CONTEXT * 4) as u64
-}
-
-fn width_fits(rows: usize, spare: u64) -> bool {
-    rows.is_power_of_two()
-        && (ROWS..=MAX_PREFILL_ROWS).contains(&rows)
-        && extra_scratch(rows) <= spare
-}
-
-fn gpu_width(wide: bool, spare: u64, requested: Option<usize>) -> usize {
-    if let Some(rows) = requested
-        && width_fits(rows, spare)
-    {
-        return rows;
-    }
-    if wide {
-        [1024, 512, 256, 128, 64, 32]
-            .into_iter()
-            .find(|&rows| extra_scratch(rows) <= spare)
-            .unwrap_or(ROWS)
-    } else {
-        ROWS
-    }
-}
-
 /// Each pending token plus one draft needs two activation rows and one
 /// checkpoint. Borrow only the unused tail of a prefill buffer.
 fn replay_slots(words: usize, width: usize) -> usize {
@@ -189,8 +175,833 @@ pub(crate) fn replay_offset(packed: usize) -> usize {
     packed / 2 * RECURRENT
 }
 
+// MTP key j consumes token j+1. A prefix of length n contains n-1
+// such pairs. Never persist a speculative entry just past that prefix.
 fn kv_len(j: usize, tokens: usize) -> usize {
-    tokens * KV_WIDTHS[j % 3]
+    tokens.saturating_sub(usize::from(j >= KV_TENSORS)) * KV_WIDTHS[j % 3]
+}
+
+fn check_mtp_config(dir: &Path) -> Result<()> {
+    let p: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("params.json"))?)?;
+    let expected = serde_json::json!({"mtp":{
+        "n_layers":1,"depth":3,"target_activation_layers":"-1","norm_strategy":"megatron",
+        "is_moe":true,"nope":"nope","shortcut_moe":true,
+        "dsa":{"topk":2048,"n_heads":4,"head_dim":128,"norm_eps":1e-6,"rope_head_dim":0}
+    }});
+    fn check(p: &serde_json::Value, want: &serde_json::Value, key: &str) -> Result<()> {
+        if let Some(fields) = want.as_object() {
+            for (k, v) in fields {
+                check(
+                    p.get(k).with_context(|| {
+                        format!("Mistral 5 Nano requires {key}.{k}")
+                    })?,
+                    v,
+                    &format!("{key}.{k}"),
+                )?;
+            }
+        } else {
+            ensure!(
+                p == want,
+                "unsupported Mistral 5 Nano {key}: expected {want}, got {p}"
+            );
+        }
+        Ok(())
+    }
+    check(&p, &expected, "params")
+}
+
+/// ANE GDP prefill offload mirroring `crate::mistral5::model::ane`.
+///
+/// `crate::mistral5::model` and `crate::mistral5::weights` are private to
+/// `crate::mistral5`, so this standalone executor reuses
+/// [`ProjectionGroup`] directly while keeping the exact same budget, layout,
+/// cache-tag, and quarantine policy.
+mod ane {
+    use super::*;
+
+    pub(super) const MAX_ROWS: usize = 1024;
+    pub(super) const SCORE_ROWS: usize = 32;
+    pub(super) const SPLIT_WORDS: usize = 10 * 4096;
+    const INPUT: usize = DIM;
+    pub(super) const GDP_WIDTHS: [usize; 4] = [3072, 9216, 4608, 1536];
+    const OUTPUT: usize = GDP_WIDTHS[0] + GDP_WIDTHS[1] + GDP_WIDTHS[2] + GDP_WIDTHS[3];
+
+    pub(super) struct Prefill {
+        pub(super) layers: Vec<Option<RefCell<ProjectionGroup>>>,
+        pub(super) min_rows: usize,
+        pub(super) driver_key: String,
+        pub(super) non_vulkan: usize,
+        pub(super) cache_tag: String,
+    }
+
+    impl Prefill {
+        pub(super) fn quarantine(&self) {
+            for layer in self.layers.iter().flatten() {
+                layer.borrow().quarantine();
+            }
+        }
+    }
+
+    pub(super) fn extra_scratch(rows: usize) -> u64 {
+        if rows * SPLIT_WORDS >= SCORE_ROWS * CONTEXT {
+            return rows as u64 * (576 << 10);
+        }
+        (rows.saturating_sub(ROWS) as u64 * (640 << 10))
+            + (rows.min(SCORE_ROWS).saturating_sub(ROWS) * CONTEXT * 4) as u64
+    }
+
+    pub(super) fn matrix_enabled(units: bool, setting: Option<&str>) -> bool {
+        units && setting.is_none_or(|v| parse_bool_env(v) == Some(true))
+    }
+
+    fn width_fits(rows: usize, spare: u64) -> bool {
+        rows.is_power_of_two()
+            && (ROWS..=MAX_ROWS).contains(&rows)
+            && extra_scratch(rows) <= spare
+    }
+
+    pub(super) fn gpu_width(wide: bool, spare: u64, requested: Option<usize>) -> usize {
+        if let Some(rows) = requested
+            && width_fits(rows, spare)
+        {
+            return rows;
+        }
+        if wide {
+            [1024, 512, 256, 128, 64, 32]
+                .into_iter()
+                .find(|&rows| extra_scratch(rows) <= spare)
+                .unwrap_or(ROWS)
+        } else {
+            ROWS
+        }
+    }
+
+    pub(super) fn defaults(wide: bool, rows: usize) -> (usize, usize) {
+        if wide && rows == MAX_ROWS { (512, 12) } else { (32, 8) }
+    }
+
+    pub(super) fn plan(
+        ctx: &MetalContext,
+        w: &Weights,
+        placement: Placement,
+        spare: u64,
+        host_spare: u64,
+        reserved: u64,
+        wide: bool,
+    ) -> (usize, Option<Prefill>) {
+        if placement != Placement::Resident {
+            return (placement.rows(), None);
+        }
+        let gpu = gpu_width(wide, spare, env_usize("LILY_PREFILL_CHUNK"));
+        let env = std::env::var("LILY_ANE_PREFILL").ok();
+        let Some(cfg) = resolve_prefill_config_with_default(
+            env.as_deref(),
+            None,
+            wide && gpu >= 32,
+            AneQuant::Fp16,
+        ) else {
+            return (gpu, None);
+        };
+        let rows =
+            env_usize("LILY_ANE_PREFILL_M").unwrap_or(if wide { gpu } else { 128 });
+        let (default_min, max_layers) = defaults(wide, rows);
+        let min_rows = env_usize("LILY_ANE_PREFILL_MIN_ROWS").unwrap_or(default_min);
+        let cap =
+            env_usize("LILY_ANE_PREFILL_LAYERS").unwrap_or(max_layers).min(max_layers);
+        if !width_fits(rows, spare) || !(2..=rows).contains(&min_rows) {
+            eprintln!(
+                "Nano ANE: unavailable prefill width {rows} or minimum {min_rows}, using GPU"
+            );
+            return (gpu, None);
+        }
+        if cfg.quant != AneQuant::Fp16 {
+            eprintln!("Nano ANE: only FP16 prefill is supported, using GPU");
+            return (gpu, None);
+        }
+        let ram = memory::available_memory()
+            .map_or(spare, |n| n.saturating_sub(reserved + (12 << 30)));
+        let scratch = extra_scratch(rows);
+        match load(
+            ctx,
+            w,
+            rows,
+            min_rows,
+            cap,
+            spare - scratch,
+            host_spare.min(ram).saturating_sub(scratch),
+        ) {
+            Ok(ane) => (rows, Some(ane)),
+            Err(e) => {
+                eprintln!("Nano ANE: {e:#}, using GPU");
+                (gpu, None)
+            }
+        }
+    }
+
+    fn load(
+        ctx: &MetalContext,
+        w: &Weights,
+        rows: usize,
+        min_rows: usize,
+        cap: usize,
+        mut gpu: u64,
+        mut spare: u64,
+    ) -> Result<Prefill> {
+        let start = Instant::now();
+        let caps = ctx.external_interop_caps();
+        ensure!(
+            caps.dma_buf
+                && caps.queue_family_foreign
+                && caps.sync_file_import
+                && caps.sync_file_export
+                && std::env::var("LILY_ANE_NO_DMABUF").as_deref() != Ok("1"),
+            "requires dma-buf and sync file interop"
+        );
+        let dev = probe_devices()?
+            .into_iter()
+            .find(|d| {
+                d.abi_version == DRM_ANE_ABI_V3
+                    && d.supports_h16_dmabuf_sync()
+                    && d.wedged != Some(true)
+                    && AneTarget::from_chip_family(d.chip_family).is_ok()
+            })
+            .context("no healthy ANE with sync file support")?;
+        let mut multi = dev.chip_family == DRM_ANE_CHIP_H17
+            && dev.drm_minor >= 3
+            && std::env::var("LILY_NANO_ANE_MULTI_OUTPUT").as_deref() == Ok("1");
+        let quant = AneQuant::Fp16;
+        let estimate = estimate_linear_resident_bytes(quant, INPUT, OUTPUT, rows);
+        let mut layers: Vec<_> = (0..w.blocks.len()).map(|_| None).collect();
+        let mut n = 0;
+        let surfaces = (surface_alloc_bytes(INPUT, rows)
+            + surface_alloc_bytes(OUTPUT, rows)) as u64;
+        let mut non_vulkan = 0;
+        for (slot, b) in layers.iter_mut().zip(&w.blocks).rev() {
+            if b.ffn.as_ref().is_none_or(|f| f.routed.is_none()) {
+                continue;
+            }
+            let Some(AttentionW { proj, mixer: MixerW::Gdp(gdp), .. }) = &b.attention
+            else {
+                continue;
+            };
+            if n >= cap || gpu < surfaces || spare < estimate + (768 << 20) {
+                break;
+            }
+            let mut weights = Vec::with_capacity(INPUT * OUTPUT);
+            for (t, width) in
+                [&proj.q, &proj.k, &proj.v, &gdp.gate].into_iter().zip(GDP_WIDTHS)
+            {
+                ensure!(t.numel() == width * INPUT, "invalid GDP projection shape");
+                weights.par_extend(
+                    t.to_f32()?.into_par_iter().map(|w| f16::from_f32(w).to_bits()),
+                );
+            }
+            let compile = |widths: &[usize]| {
+                let mut offset = 0;
+                let projections: Vec<_> = widths
+                    .iter()
+                    .map(|&channels| {
+                        let start = offset;
+                        offset += channels * INPUT;
+                        Fp16Projection {
+                            input: 0,
+                            channels,
+                            weights: &weights[start..offset],
+                            bias: None,
+                        }
+                    })
+                    .collect();
+                ProjectionGroup::compile(ctx, &dev, rows, &[INPUT], &projections)
+            };
+            let program = if multi {
+                match compile(&GDP_WIDTHS) {
+                    Ok(program) => program,
+                    Err(e) if n == 0 => {
+                        eprintln!(
+                            "Nano ANE: multi-output unavailable ({e:#}), using packed output"
+                        );
+                        multi = false;
+                        compile(&[OUTPUT])?
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Nano ANE: stopping at {n} multi-output layers ({e:#})"
+                        );
+                        break;
+                    }
+                }
+            } else {
+                compile(&[OUTPUT])?
+            };
+            let (imported, other) = program.resident_bytes();
+            let bytes = imported + other;
+            if bytes > spare || imported > gpu {
+                break;
+            }
+            gpu -= imported;
+            spare -= bytes;
+            non_vulkan += other as usize;
+            *slot = Some(RefCell::new(program));
+            n += 1;
+        }
+        ensure!(n > 0, "no GDP programs fit");
+        let precision = quant.name();
+        let layout = if multi { "multi-output" } else { "packed" };
+        let tag = if multi { "-multi" } else { "" };
+        eprintln!(
+            "Nano ANE: {n} GDP programs, {precision}, {layout}, {min_rows}..={rows} rows, dma-buf + sync_fd, {:.2} GB outside Vulkan, loaded in {:.2}s",
+            non_vulkan as f64 / 1e9,
+            start.elapsed().as_secs_f64()
+        );
+        Ok(Prefill {
+            layers,
+            min_rows,
+            non_vulkan,
+            driver_key: format!(
+                "{}-{}-{}.{}-{}-{:x}",
+                dev.driver_name,
+                dev.chip_family,
+                dev.drm_major,
+                dev.drm_minor,
+                dev.abi_version,
+                dev.cap_flags,
+            ),
+            cache_tag: format!("-ane{tag}-late-{precision}-{n}-{rows}-{min_rows}"),
+        })
+    }
+}
+
+/// MTP draft head, indirect-gate confidence chain, and rollback scratch
+/// mirroring `crate::mistral5::model::spec`.
+mod spec {
+    use super::*;
+
+    /// The checkpoint trains three chained predictions. ContextCopy can
+    /// supply more rows without running the neural head beyond its depth.
+    pub(super) const MAX_DRAFTS: usize = 3;
+
+    /// An extra row holds a GDP checkpoint, logits and, beyond eight rows,
+    /// an indexer score vector and graph intermediates. Reserve a round 40 MiB.
+    pub(super) fn extra_scratch(limit: usize) -> u64 {
+        limit.saturating_sub(MAX_DRAFTS) as u64 * (40 << 20)
+    }
+
+    pub(super) fn copy_window(spare: u64) -> usize {
+        if spare >= extra_scratch(MAX_COPY) {
+            MAX_COPY
+        } else if spare >= extra_scratch(NARROW_COPY) {
+            NARROW_COPY
+        } else {
+            MAX_DRAFTS
+        }
+    }
+
+    /// Use Lily's native MTP tail thresholds. Raw softmax maxima are
+    /// independent of the sampled token at that position, so trimming leaves
+    /// its proposal law intact. Always verify the first proposal, even when
+    /// confidence is low.
+    pub(super) fn gated_len(tail: &[f32]) -> usize {
+        1 + tail.iter().zip([0.4, 0.3]).take_while(|(p, floor)| **p >= *floor).count()
+    }
+
+    /// A second, smaller copy of the vocabulary projection for proposals.
+    /// The target always checks them with the original BF16 matrix.
+    pub(super) struct DraftHead {
+        codes: Tensor,
+        scales: Tensor,
+        rows: usize,
+    }
+
+    impl DraftHead {
+        pub(super) const BYTES: u64 = (VOCAB * DIM / 32 * 20) as u64;
+
+        pub(super) fn pack(ctx: &MetalContext, weights: &Tensor) -> Result<Self> {
+            let rows = weights.shape()[0];
+            ensure!(
+                weights.shape() == [rows, DIM]
+                    && rows.is_multiple_of(4)
+                    && (rows <= 131072 || rows == VOCAB),
+                "invalid Nano draft matrix"
+            );
+            let blocks = rows * DIM / 32;
+            let head = Self {
+                codes: Tensor::zeros(ctx, &[blocks * 4], DType::U32)?,
+                scales: f32s(ctx, blocks)?,
+                rows,
+            };
+            let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
+            g.run(
+                "nano_pack_draft",
+                &[weights, &head.codes, &head.scales],
+                &[],
+                head.grid(),
+                128,
+            )?;
+            g.pass.commit_wait()?;
+            Ok(head)
+        }
+
+        fn grid(&self) -> (usize, usize) {
+            (self.rows.min(131072) / 4, self.rows.div_ceil(131072))
+        }
+
+        pub(super) fn project(
+            &self,
+            g: &Graph<'_>,
+            x: &Tensor,
+            y: &Tensor,
+        ) -> Result<()> {
+            g.run(
+                "nano_draft",
+                &[&self.codes, &self.scales, x, y],
+                &[],
+                self.grid(),
+                128,
+            )
+        }
+    }
+
+    const GATE_SLOTS: usize = 64;
+    const GATE_WORDS: usize = GATE_SLOTS * 3;
+    const CONTINUE: [f32; 2] = [0.5, 0.8];
+
+    fn executed(confidence: &[f32]) -> usize {
+        1 + confidence
+            .iter()
+            .zip(CONTINUE)
+            .take_while(|(p, limit)| **p >= *limit)
+            .count()
+    }
+
+    pub(super) struct MtpScratch {
+        pub(super) grids: Tensor,
+        pub(super) indirect: Tensor,
+        pub(super) hidden: Tensor,
+        pub(super) residual: Tensor,
+        pub(super) replay: Tensor,
+        pub(super) logits: Tensor,
+        pub(super) draws: Tensor,
+        pub(super) proposals: Tensor,
+        pub(super) dists: DraftDists,
+        pub(super) confidence: Tensor,
+        pub(super) sums: Tensor,
+    }
+
+    impl MtpScratch {
+        pub(super) fn new(
+            ctx: &MetalContext,
+            limit: usize,
+            prefill: usize,
+        ) -> Result<Self> {
+            let rows = limit + 1;
+            Ok(Self {
+                hidden: f32s(ctx, rows * DIM)?,
+                residual: f32s(ctx, rows.max(prefill) * DIM)?,
+                replay: f32s(ctx, limit * RECURRENT)?,
+                logits: f32s(ctx, rows * VOCAB)?,
+                draws: Tensor::zeros(ctx, &[rows], DType::U32)?,
+                proposals: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::U32)?,
+                dists: DraftDists::new(ctx, limit)?,
+                grids: Tensor::zeros(
+                    ctx,
+                    &[(MAX_DRAFTS - 1) * GATE_WORDS],
+                    DType::U32,
+                )?,
+                indirect: Tensor::zeros(
+                    ctx,
+                    &[(MAX_DRAFTS - 1) * GATE_WORDS],
+                    DType::U32,
+                )?,
+                confidence: f32s(ctx, MAX_DRAFTS + 1)?,
+                sums: f32s(ctx, crate::kernels::elementwise::ARGMAX_GROUPS)?,
+            })
+        }
+    }
+
+    pub(super) struct Verified {
+        pub(super) draws: Vec<u32>,
+        pub(super) step: usize,
+        pub(super) params: SamplingParams,
+        pub(super) next: usize,
+        pub(super) confirmed: usize,
+    }
+
+    impl Mistral5GraphState {
+        pub(super) fn previous(&self) -> Result<Tensor> {
+            self.recurrent.view(RECURRENT, &[DIM])
+        }
+    }
+
+    impl Graph<'_> {
+        pub(super) fn copy(&self, from: &Tensor, to: &Tensor) -> Result<()> {
+            ensure!(from.byte_len() == to.byte_len(), "Nano copy size mismatch");
+            let (a, i) = from.binding();
+            let (b, j) = to.binding();
+            self.pass.copy_buffer(a, i, b, j, from.byte_len())
+        }
+
+        pub(super) fn rms(&self, x: &Tensor, w: &Tensor, y: &Tensor) -> Result<()> {
+            self.run("nano_norm", &[x, w, w, y], &[DIM, 0], (1, 1), 256)
+        }
+
+        /// Append only exact pairs from this target chunk. For a chunk at
+        /// position zero the first token has no predecessor. The final target
+        /// row stays in the session for a later token, including after restore.
+        pub(super) fn catch_up(
+            &mut self,
+            m: &MtpW,
+            embedding: &Tensor,
+            state: &Mistral5GraphState,
+            s: &Mistral5GraphScratch,
+            tokens: &Tensor,
+            hidden: &Tensor,
+        ) -> Result<()> {
+            let skip = usize::from(state.pos == 0);
+            let prev = state.previous()?;
+            let last = hidden.view((self.rows - 1) * DIM, &[DIM])?;
+            self.rows -= skip;
+            if self.rows != 0 {
+                let inputs = tokens.view(skip, &[self.rows])?;
+                self.run(
+                    "nano_mtp_input",
+                    &[embedding, &inputs, &prev, hidden, &m.norm_e, &m.norm_h, &s.wide],
+                    &[skip],
+                    (2, 1),
+                    256,
+                )?;
+                let residual =
+                    &s.spec.as_ref().context("missing Nano MTP scratch")?.residual;
+                self.linear(&m.linear, &s.wide, residual, false)?;
+                self.copy(&last, &prev)?;
+                self.rms(residual, &m.attention_norm, &s.x)?;
+                self.append_kv(
+                    s,
+                    &m.indexer,
+                    &ExecLayout::sequence(state, self.rows),
+                    Kv::Draft(state.pos.saturating_sub(1)),
+                    &m.proj,
+                )?;
+            } else {
+                self.copy(&last, &prev)?;
+            }
+            self.rows += skip;
+            Ok(())
+        }
+
+        fn mtp_block(
+            &mut self,
+            m: &MtpW,
+            s: &Mistral5GraphScratch,
+            residual: &Tensor,
+            state: &Mistral5GraphState,
+            pos: usize,
+        ) -> Result<()> {
+            self.linear(&m.linear, &s.wide, residual, false)?;
+            self.rms(residual, &m.attention_norm, &s.x)?;
+            self.linear(&m.proj.q, &s.x, &s.q, false)?;
+            self.sparse(
+                s,
+                &m.indexer,
+                &ExecLayout::sequence(state, self.rows),
+                Kv::Draft(pos),
+                &m.proj,
+                None,
+            )?;
+            self.linear(&m.proj.out, &s.mixed, &s.update, false)?;
+            self.rms(residual, &m.shortcut_norm, &s.shortcut)?;
+            self.run(
+                "nano_mtp_add",
+                &[residual, &s.update, &s.routed],
+                &[0],
+                (12, 1),
+                256,
+            )?;
+            self.route(s, &m.routed, false)?;
+            self.rms(residual, &m.ffn_norm, &s.x)?;
+            self.linear(&m.w1, &s.x, &s.mid, true)?;
+            self.linear(&m.w2, &s.mid, &s.update, false)?;
+            self.run(
+                "nano_mtp_add",
+                &[residual, &s.update, &s.routed],
+                &[1],
+                (12, 1),
+                256,
+            )?;
+            self.rms(residual, &m.norm, &s.x)
+        }
+    }
+
+    impl Mistral5GraphExec {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn propose(
+            &self,
+            ctx: &MetalContext,
+            state: &mut Mistral5GraphState,
+            s: &Mistral5GraphScratch,
+            first: u32,
+            drafts: usize,
+            params: &SamplingParams,
+            step: usize,
+        ) -> Result<Vec<u32>> {
+            if drafts == 0 || state.pos + 1 >= state.max_capacity {
+                return Ok(Vec::new());
+            }
+            let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
+            self.chain(g, state, s, first, drafts, params, step)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn chain(
+            &self,
+            mut g: Graph<'_>,
+            state: &mut Mistral5GraphState,
+            s: &Mistral5GraphScratch,
+            first: u32,
+            drafts: usize,
+            params: &SamplingParams,
+            step: usize,
+        ) -> Result<Vec<u32>> {
+            let mtp = self.w.mtp.as_ref().context("Nano MTP is not loaded")?;
+            let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
+            let n = drafts
+                .min(MAX_DRAFTS)
+                .min(state.max_capacity.saturating_sub(state.pos + 1));
+            ensure!(
+                state.pos > 0 && (first as usize) < VOCAB,
+                "invalid Nano MTP input"
+            );
+            state.ensure_capacity(g.ctx, state.pos + n)?;
+            let input = s.inputs.view(0, &[1])?;
+            input.write_bytes(bytemuck::bytes_of(&first))?;
+            let previous = state.previous()?;
+            let draft_params = draft_params(params);
+            let adaptive = self.self_gating_drafts(state, n);
+            for j in 0..n {
+                let gated = adaptive && j > 0;
+                if gated {
+                    let offset = (j - 1) * GATE_WORDS;
+                    let specs = spec.grids.view(offset, &[GATE_WORDS])?;
+                    let indirect = spec.indirect.view(offset, &[GATE_WORDS])?;
+                    spec_draft_gate_many(
+                        g.ctx,
+                        &g.pass,
+                        &spec.confidence,
+                        &specs,
+                        &indirect,
+                        j + 1,
+                        GATE_SLOTS,
+                        CONTINUE[0],
+                        CONTINUE[1],
+                    )?;
+                    g.pass.memory_barrier_indirect()?;
+                    g.pass.begin_indirect_gate(indirect.binding(), GATE_SLOTS)?;
+                }
+                let token = if j == 0 {
+                    input.clone()
+                } else {
+                    spec.proposals.view(j - 1, &[1])?
+                };
+                let hidden = if j == 0 { &previous } else { &s.x };
+                g.run(
+                    "nano_mtp_input",
+                    &[
+                        &self.w.embedding,
+                        &token,
+                        hidden,
+                        hidden,
+                        &mtp.norm_e,
+                        &mtp.norm_h,
+                        &s.wide,
+                    ],
+                    &[0],
+                    (2, 1),
+                    256,
+                )?;
+                g.mtp_block(mtp, s, &spec.residual, state, state.pos - 1 + j)?;
+                if let Some(head) = &self.draft_head {
+                    head.project(&g, &s.x, &s.logits)?;
+                } else {
+                    g.linear(&self.w.output, &s.x, &s.logits, false)?;
+                }
+                let out = spec.proposals.view(j, &[1])?;
+                let dist = spec.dists.slot(j)?;
+                let index = draft_step(step + j);
+                if self.draft_gate && (j > 0 || adaptive) {
+                    sample_draft_prob_f32(
+                        g.ctx,
+                        &g.pass,
+                        &s.logits,
+                        &s.sampler,
+                        &draft_params,
+                        index,
+                        &out,
+                        &dist,
+                        &spec.confidence.view(j + 1, &[1])?,
+                        &spec.sums,
+                    )?;
+                } else {
+                    sample_draft_f32(
+                        g.ctx,
+                        &g.pass,
+                        &s.logits,
+                        &s.sampler,
+                        &draft_params,
+                        index,
+                        &out,
+                        &dist,
+                    )?;
+                }
+                if gated {
+                    let grids = g.pass.end_indirect_gate();
+                    spec.grids
+                        .view((j - 1) * GATE_WORDS, &[grids.len() * 3])?
+                        .write_bytes(bytemuck::cast_slice(&grids))?;
+                }
+            }
+            g.pass.commit_wait()?;
+            let keep = if adaptive {
+                let probs = spec.confidence.view(1, &[n])?.to_f32()?;
+                let ran = executed(&probs[..n - 1]);
+                gated_len(&probs[1..ran])
+            } else if self.draft_gate && n > 1 {
+                gated_len(&spec.confidence.view(2, &[n - 1])?.to_f32()?)
+            } else {
+                n
+            };
+            spec.proposals.view(0, &[keep])?.to_u32()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn verify_rows<'a>(
+            &self,
+            ctx: &'a MetalContext,
+            state: &mut Mistral5GraphState,
+            s: &Mistral5GraphScratch,
+            pending: u32,
+            drafts: &[u32],
+            params: &SamplingParams,
+            step: usize,
+            next: usize,
+        ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+            let mtp = self.w.mtp.as_ref().context("Nano MTP is not loaded")?;
+            let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
+            ensure!(state.verified.is_none(), "unfinished Nano verify pass");
+            ensure!(
+                drafts.len() <= self.copy_limit
+                    && (pending as usize) < VOCAB
+                    && drafts.iter().all(|&t| (t as usize) < VOCAB),
+                "invalid Nano drafts"
+            );
+            let drafts = &drafts
+                [..drafts.len().min(state.max_capacity.saturating_sub(state.pos + 1))];
+            let rows = drafts.len() + 1;
+            state.ensure_capacity(ctx, state.pos + rows)?;
+            let mut ids = [pending; MAX_COPY + 1];
+            ids[1..rows].copy_from_slice(drafts);
+            let token = s.inputs.view(0, &[rows])?;
+            token.write_bytes(bytemuck::cast_slice(&ids[..rows]))?;
+            let mut g = self.target(
+                ctx,
+                state,
+                s,
+                &token,
+                (rows > 1).then_some(&spec.replay),
+                None,
+            )?;
+            g.read(s, &self.w.readout, &spec.hidden)?;
+            g.linear(&self.w.output, &spec.hidden, &spec.logits, false)?;
+            VerifySampling {
+                logits: &spec.logits,
+                tokens: &token,
+                draws: &spec.draws,
+                sampler: &s.sampler,
+                params,
+                step0: step,
+                rows,
+                use_spec: !params.is_greedy(),
+                barriers: VerifyBarriers::None,
+            }
+            .encode(ctx, &g.pass, |r| spec.dists.slot(r))?;
+            g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
+            g.pass.commit_wait()?;
+            let (draws, done) =
+                crate::generate::completed_verification(ctx, &spec.draws, rows)?;
+            let confirmed = verified_prefix(drafts, &draws)?.confirmed;
+            state.verified = Some(Verified {
+                draws: draws.clone(),
+                step,
+                params: *params,
+                next,
+                confirmed,
+            });
+            state.advance(rows);
+            Ok((draws, done))
+        }
+
+        pub(super) fn finish_rows(
+            &self,
+            ctx: &MetalContext,
+            state: &mut Mistral5GraphState,
+            s: &Mistral5GraphScratch,
+            accepted: usize,
+            propose: bool,
+        ) -> Result<Vec<u32>> {
+            let v = state.verified.take().context("no pending Nano verification")?;
+            ensure!(accepted <= v.confirmed, "accepted an unverified Nano token");
+            let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
+            let rb = RollbackState::from_step(
+                state.pos,
+                v.draws.len(),
+                v.step,
+                &v.draws,
+                accepted,
+            )?;
+            let kept = rb.kept;
+            let rollback = rb.rollback;
+            state.pos -= v.draws.len() - kept;
+            let draft_next =
+                propose && v.next > 0 && state.pos + 1 < state.max_capacity;
+            if !rollback && !draft_next {
+                return Ok(Vec::new());
+            }
+            let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
+            if rollback {
+                rb.uncount_if_penalized(&v.params, &v.draws, &s.sampler);
+                g.copy(
+                    &spec.replay.view(accepted * RECURRENT, &[RECURRENT])?,
+                    &state.recurrent.view(0, &[RECURRENT])?,
+                )?;
+                g.copy(&spec.hidden.view(accepted * DIM, &[DIM])?, &state.previous()?)?;
+            }
+            if draft_next {
+                self.chain(g, state, s, rb.bonus_token, v.next, &v.params, rb.next_step)
+            } else {
+                g.pass.commit_wait()?;
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+use ane::Prefill as AnePrefill;
+use spec::{DraftHead, MAX_DRAFTS, MtpScratch, Verified};
+
+/// The draft head pairs a hidden state with the following token and
+/// advances independently of the target while proposing.
+#[derive(Clone, Copy)]
+enum Kv {
+    Trunk(usize),
+    Draft(usize),
+}
+
+impl Kv {
+    fn get(self, state: &Mistral5GraphState) -> (&[Tensor], usize) {
+        match self {
+            Self::Trunk(slot) => (&state.kv[slot * 3..], state.pos),
+            Self::Draft(pos) => (&state.kv[KV_TENSORS..], pos),
+        }
+    }
 }
 
 fn f32s(ctx: &MetalContext, n: usize) -> Result<Tensor> {
@@ -410,7 +1221,23 @@ struct BlockW {
     ffn: Option<FfnW>,
 }
 
+struct MtpW {
+    norm_e: Tensor,
+    norm_h: Tensor,
+    linear: Tensor,
+    attention_norm: Tensor,
+    proj: ProjectionsW,
+    indexer: IndexerW,
+    shortcut_norm: Tensor,
+    routed: RoutedW,
+    ffn_norm: Tensor,
+    w1: Tensor,
+    w2: Tensor,
+    norm: Tensor,
+}
+
 struct Weights {
+    mtp: Option<MtpW>,
     embedding: Tensor,
     blocks: Vec<BlockW>,
     readout: ReadW,
@@ -510,6 +1337,30 @@ impl Loader<'_> {
         Ok(AttentionW { conn: self.conn(&p)?, proj, mixer })
     }
 
+    fn mtp(&self) -> Result<MtpW> {
+        let p = "mtp_layers.0";
+        let norm = |name: &str| self.bf(&format!("{name}.weight"), &[DIM]);
+        let (proj, MixerW::Sparse(indexer)) =
+            self.projections("mtp_layers.0.attention", false)?
+        else {
+            anyhow::bail!("expected a sparse MTP mixer");
+        };
+        Ok(MtpW {
+            norm_e: norm("mtp_norm_e")?,
+            norm_h: norm("mtp_norm_h")?,
+            linear: self.bf("mtp_linear.weight", &[DIM, 2 * DIM])?,
+            attention_norm: norm("mtp_layers.0.attention_norm")?,
+            proj,
+            indexer,
+            shortcut_norm: norm("mtp_layers.0.shortcut_moe_pre_norm")?,
+            routed: self.routed(p, 512, None)?,
+            ffn_norm: norm("mtp_layers.0.ffn_norm")?,
+            w1: self.bf("mtp_layers.0.shared_experts.w1.weight", &[4096, DIM])?,
+            w2: self.bf("mtp_layers.0.shared_experts.w2.weight", &[DIM, 4096])?,
+            norm: norm("mtp_norm")?,
+        })
+    }
+
     fn routed(
         &self,
         p: &str,
@@ -566,7 +1417,12 @@ impl Loader<'_> {
 }
 
 impl Weights {
-    fn load(ctx: &MetalContext, dir: &Path, placement: Placement) -> Result<Self> {
+    fn load(
+        ctx: &MetalContext,
+        dir: &Path,
+        placement: Placement,
+        mtp: bool,
+    ) -> Result<Self> {
         let l = Loader {
             ctx,
             ck: Checkpoint::open_index(dir, "consolidated.safetensors.index.json")?,
@@ -591,6 +1447,7 @@ impl Weights {
             });
         }
         Ok(Self {
+            mtp: mtp.then(|| l.mtp()).transpose()?,
             blocks,
             embedding: l.bf("tok_embeddings.weight", &[VOCAB, DIM])?,
             output: l.bf("output.weight", &[VOCAB, DIM])?,
@@ -635,6 +1492,7 @@ pub(crate) struct Mistral5GraphState {
     max_capacity: usize,
     recurrent: Tensor,
     kv: Vec<Tensor>,
+    verified: Option<Verified>,
 }
 
 impl Mistral5GraphState {
@@ -651,6 +1509,7 @@ impl Mistral5GraphState {
     /// Resets the recurrent state and position cursor to 0.
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.recurrent.zero_fill();
+        self.verified = None;
         self.pos = 0;
         Ok(())
     }
@@ -676,9 +1535,10 @@ impl Mistral5GraphState {
             self.max_capacity
         );
         let cap = tokens.max(self.capacity.saturating_mul(2)).min(self.max_capacity);
+        let count = if self.recurrent.numel() > RECURRENT { 27 } else { KV_TENSORS };
         if self.kv.is_empty() {
-            let mut kv = Vec::with_capacity(KV_TENSORS);
-            for j in 0..KV_TENSORS {
+            let mut kv = Vec::with_capacity(count);
+            for j in 0..count {
                 kv.push(f32s(ctx, KV_WIDTHS[j % 3] * cap)?);
             }
             self.kv = kv;
@@ -723,6 +1583,7 @@ impl Mistral5GraphState {
             self.recurrent.byte_len()
         );
         self.recurrent.write_bytes(s.recurrent.contents())?;
+        self.verified = None;
         self.pos = s.pos;
         Ok(())
     }
@@ -769,6 +1630,7 @@ impl Mistral5GraphState {
 /// Reusable per-step intermediates and batching I/O buffers for
 /// [`Mistral5GraphExec`].
 pub(crate) struct Mistral5GraphScratch {
+    spec: Option<MtpScratch>,
     batch_replay: Option<Tensor>,
     pub(crate) next_token: Tensor,
     pub(crate) inputs: Tensor,
@@ -1069,7 +1931,7 @@ impl Graph<'_> {
     ) -> Result<()> {
         let (n, k) = (w.shape()[0], w.shape()[1]);
         ensure!(
-            (1..=MAX_PREFILL_ROWS).contains(&rows)
+            (1..=ane::MAX_ROWS).contains(&rows)
                 && x.numel() >= k * rows
                 && y.numel() >= n * rows
                 && n.is_multiple_of(4)
@@ -1179,6 +2041,11 @@ impl Graph<'_> {
         self.linear(&m.decay, &s.x, &s.decay, false)
     }
 
+    fn gdp_controls(&self, s: &Mistral5GraphScratch, m: &GdpW) -> Result<()> {
+        self.linear(&m.beta, &s.x, &s.beta, false)?;
+        self.linear(&m.decay, &s.x, &s.decay, false)
+    }
+
     fn gdp(
         &self,
         s: &Mistral5GraphScratch,
@@ -1273,12 +2140,11 @@ impl Graph<'_> {
         s: &Mistral5GraphScratch,
         idx: &IndexerW,
         layout: &ExecLayout<'_>,
-        slot: usize,
+        cache: Kv,
         a: &ProjectionsW,
     ) -> Result<()> {
         for run in layout.runs() {
-            let kv = &run.state.kv[slot * 3..];
-            let pos = run.state.pos;
+            let (kv, pos) = cache.get(run.state);
             let x = run.packed(&s.x, DIM)?;
             for (w, dst) in [(&a.k, &kv[0]), (&a.v, &kv[1])] {
                 self.linear_rows(
@@ -1293,8 +2159,7 @@ impl Graph<'_> {
         self.linear(&idx.k, &s.x, &s.ik, false)?;
         self.pass.memory_barrier()?;
         for run in layout.runs() {
-            let kv = &run.state.kv[slot * 3..];
-            let pos = run.state.pos;
+            let (kv, pos) = cache.get(run.state);
             self.dispatch(
                 "nano_norm",
                 &[
@@ -1316,15 +2181,15 @@ impl Graph<'_> {
         s: &Mistral5GraphScratch,
         idx: &IndexerW,
         layout: &ExecLayout<'_>,
-        slot: usize,
+        cache: Kv,
         a: &ProjectionsW,
         route: Option<&RoutedW>,
     ) -> Result<()> {
-        self.append_kv(s, idx, layout, slot, a)?;
+        self.append_kv(s, idx, layout, cache, a)?;
         if let Some(r) = route {
             self.pick_experts(s, r)?;
         }
-        let indexed = layout.runs().any(|run| run.state.pos + run.len > 2048);
+        let indexed = layout.runs().any(|run| cache.get(run.state).1 + run.len > 2048);
         if indexed {
             self.run(
                 "nano_norm",
@@ -1345,15 +2210,14 @@ impl Graph<'_> {
             if let Some(r) = route {
                 self.expert_second(s, r)?;
             }
-            for first in (0..self.rows).step_by(SCORE_ROWS) {
+            for first in (0..self.rows).step_by(ane::SCORE_ROWS) {
                 let active = || {
                     layout.runs().filter_map(|run| {
                         if first >= run.len {
                             return None;
                         }
-                        let kv = &run.state.kv[slot * 3..];
-                        let pos = run.state.pos;
-                        let rows = (run.len - first).min(SCORE_ROWS);
+                        let (kv, pos) = cache.get(run.state);
+                        let rows = (run.len - first).min(ane::SCORE_ROWS);
                         let end = pos + first + rows;
                         (end > 2048).then_some((run, kv, pos + first + 1, rows, end))
                     })
@@ -1391,8 +2255,7 @@ impl Graph<'_> {
             }
         }
         for run in layout.runs() {
-            let kv = &run.state.kv[slot * 3..];
-            let pos = run.state.pos;
+            let (kv, pos) = cache.get(run.state);
             self.dispatch(
                 "nano_mqa",
                 &[
@@ -1536,22 +2399,41 @@ impl Graph<'_> {
 /// [`ModelGraphSpec`].
 pub(crate) struct Mistral5GraphExec {
     w: Weights,
+    ane: Option<AnePrefill>,
     prefill_rows: usize,
     matrix: bool,
+    draft_head: Option<DraftHead>,
+    draft_gate: bool,
+    adaptive_gate: bool,
+    copy_limit: usize,
     placement: Placement,
     buffers: Vec<Buffer>,
+    limit: Option<u64>,
     context: usize,
     format: String,
 }
 
 impl Mistral5GraphExec {
     /// Opens and loads a Mistral 5 Nano checkpoint directory using the
-    /// validated [`ModelGraphSpec`].
+    /// validated [`ModelGraphSpec`] and default [`LoadOptions`].
+    #[allow(dead_code)]
     pub(crate) fn load_dir(
         ctx: &MetalContext,
         dir: &Path,
         spec: &ModelGraphSpec,
         max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_dir_with_options(ctx, dir, spec, max_seq, &LoadOptions::default())
+    }
+
+    /// Opens and loads a Mistral 5 Nano checkpoint directory using the
+    /// validated [`ModelGraphSpec`] and caller-supplied [`LoadOptions`].
+    pub(crate) fn load_dir_with_options(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
             spec.arch_family == ARCH,
@@ -1575,34 +2457,59 @@ impl Mistral5GraphExec {
             "{} is not a Mistral 5 Nano checkpoint directory (expected params.json without config.json)",
             dir.display()
         );
+        ensure!(
+            options.mmproj.is_none()
+                && options.dflash2.is_none()
+                && options.loop_sidecar.is_none(),
+            "Mistral 5 Nano does not support sidecars"
+        );
         config(dir)?;
 
-        let budget = ctx.heap_budget().unwrap_or(ctx.recommended_working_set() as u64);
-        let fixed = (RECURRENT * 4) as u64;
+        let budget = options
+            .memory_limit
+            .unwrap_or(u64::MAX)
+            .min(ctx.heap_budget().unwrap_or(ctx.recommended_working_set() as u64));
+        let checkpoints = options.session_checkpoints.unwrap_or(0);
+        let fixed = (RECURRENT * 4 * (1 + checkpoints)) as u64;
+        let requested = options
+            .session_context
+            .as_ref()
+            .map_or(0, |s| s.max_seq.min(max_seq).min(CONTEXT));
         ensure!(
             budget >= 11_000_000_000,
             "Mistral 5 Nano needs at least 11 GB even with streamed experts"
         );
-        // Reserve only a modest session slice when choosing expert placement so
-        // passing the 1M architectural max_seq does not starve M4 LRU caches.
-        let reserve_tokens = max_seq.min(4096);
-        let session_fit = fixed + (reserve_tokens * TOKEN_BYTES) as u64;
-        let fit = if budget >= 60_000_000_000u64.max(58_000_000_000 + session_fit) {
+        let session = fixed + (requested * TOKEN_BYTES) as u64;
+        let fit = if budget >= 60_000_000_000u64.max(58_000_000_000 + session) {
             MOE_LAYERS * 512
         } else {
             let target = budget
                 .min(ctx.recommended_working_set().saturating_sub(6 << 30) as u64);
-            ((target.saturating_sub(10_500_000_000 + session_fit) / EXPERT_BYTES)
-                as usize)
+            ((target.saturating_sub(10_500_000_000 + session) / EXPERT_BYTES) as usize)
                 .clamp(ROWS * 10, MOE_LAYERS * 512 - 1)
         };
-        let slots = std::env::var("LILY_EXPERT_SLOTS")
-            .ok()
-            .map(|s| s.parse::<usize>())
-            .transpose()?
-            .unwrap_or(fit);
+        let slots =
+            env_usize("LILY_EXPERT_SLOTS").or(options.expert_slots).unwrap_or(fit);
         let placement = Placement::plan(slots.min(fit))?;
         eprintln!("Mistral 5 Nano (graph IR): BF16 and MXFP4, experts {placement:?}");
+
+        // The extra resident bank, projections, three rollback rows and
+        // logits occupy under 2.1 GB. Never evict the target for a drafter.
+        let mtp_fixed = (DIM * 4 * (1 + checkpoints)) as u64;
+        let mtp_state = mtp_fixed + (requested * LAYER_BYTES) as u64;
+        let mtp_budget = 60_300_000_000 + session + mtp_state;
+        let mtp = options.mtp_drafts > 0
+            && placement == Placement::Resident
+            && budget >= mtp_budget;
+        if mtp {
+            check_mtp_config(dir)?;
+        }
+        if options.mtp_drafts > 0 {
+            eprintln!(
+                "Mistral 5 Nano (graph IR) MTP: {}",
+                if mtp { "resident" } else { "off (memory budget)" }
+            );
+        }
 
         let mut hash = sha256::Sha256::new();
         for name in
@@ -1612,24 +2519,71 @@ impl Mistral5GraphExec {
         }
         let mut format =
             format!("mistral5-nano-f32-v1-{}", sha256::hex(&hash.finish()));
+        if mtp {
+            format.push_str("-mtp-v1");
+        }
 
         let recording = ctx.record_buffers()?;
-        let w = Weights::load(ctx, dir, placement)?;
+        let w = Weights::load(ctx, dir, placement, mtp)?;
+        let draft_head = if mtp
+            && budget >= mtp_budget + DraftHead::BYTES
+            && std::env::var_os("LILY_NANO_BF16_DRAFT").is_none()
+        {
+            eprintln!("Mistral 5 Nano (graph IR) MTP: Q4 draft projection");
+            Some(DraftHead::pack(ctx, &w.output)?)
+        } else {
+            None
+        };
+        let draft_gate = mtp && draft_gate_env();
+        let copy_limit = if !mtp {
+            0
+        } else if spec_control::context_copy_env() {
+            let packed = if draft_head.is_some() { DraftHead::BYTES } else { 0 };
+            spec::copy_window(budget.saturating_sub(mtp_budget + packed))
+        } else {
+            MAX_DRAFTS
+        };
+        if mtp {
+            eprintln!(
+                "Mistral 5 Nano (graph IR) MTP: confidence gate {draft_gate}, verification up to {} rows",
+                copy_limit + 1
+            );
+        }
         let buffers = recording.finish();
 
-        let reserve = fixed + (64 << 20);
+        // Do not trade away the requested session, MTP or the copy window
+        // for optional prefill buffers. The score array alone is 4 MiB/row.
+        let reserve = fixed
+            + spec::extra_scratch(copy_limit)
+            + if mtp { (192 << 20) + mtp_fixed } else { 64 << 20 };
         let free = budget.saturating_sub(ctx.current_allocated() as u64 + reserve);
-        let session_reserve = (reserve_tokens.max(4) * TOKEN_BYTES) as u64;
-        let spare = free.saturating_sub(session_reserve);
-        let wide = matrix_enabled(
+        let session_bytes =
+            (requested.max(4) * (TOKEN_BYTES + usize::from(mtp) * LAYER_BYTES)) as u64;
+        let spare = free.saturating_sub(session_bytes);
+        // Imported surfaces consume GPU heap. Kernel-side program weights
+        // count against physical RAM and any explicit process limit only.
+        let host_spare = options
+            .memory_limit
+            .unwrap_or(u64::MAX)
+            .saturating_sub(ctx.current_allocated() as u64 + reserve + session_bytes);
+        let wide = ane::matrix_enabled(
             ctx.matrix_units(),
             std::env::var("LILY_NANO_MATRIX").ok().as_deref(),
         );
-        let prefill_rows = if placement == Placement::Resident {
-            gpu_width(wide, spare, env_usize("LILY_PREFILL_CHUNK"))
-        } else {
-            placement.rows()
-        };
+        let (prefill_rows, ane) = ane::plan(
+            ctx,
+            &w,
+            placement,
+            spare,
+            host_spare,
+            reserve + session_bytes,
+            wide,
+        );
+        let scratch_bytes = ane::extra_scratch(prefill_rows);
+        let extra = ane.as_ref().map_or(0, |a| a.non_vulkan);
+        if let Some(a) = &ane {
+            format.push_str(&a.cache_tag);
+        }
         let matrix = prefill_rows >= 32 && wide;
         if matrix {
             format.push_str(&format!("-split-after-first-v1-{prefill_rows}"));
@@ -1637,14 +2591,32 @@ impl Mistral5GraphExec {
         eprintln!(
             "Mistral 5 Nano (graph IR): prefill {prefill_rows} rows, split BF16 {matrix}"
         );
-        let scratch_bytes = extra_scratch(prefill_rows);
         let available = budget
+            .min(options.memory_limit.unwrap_or(u64::MAX).saturating_sub(extra as u64))
             .saturating_sub(ctx.current_allocated() as u64 + reserve + scratch_bytes);
-        let context =
-            max_seq.max(1).min(CONTEXT).min((available / TOKEN_BYTES as u64) as usize);
+        let per_token = (TOKEN_BYTES + usize::from(mtp) * LAYER_BYTES) as u64;
+        let context = max_seq.max(1).min(CONTEXT).min((available / per_token) as usize);
         ensure!(context >= 4, "no room for a Nano session");
 
-        Ok(Self { w, prefill_rows, matrix, placement, buffers, context, format })
+        Ok(Self {
+            w,
+            ane,
+            prefill_rows,
+            matrix,
+            draft_head,
+            draft_gate,
+            adaptive_gate: spec_control::adaptive_depth_env(),
+            copy_limit,
+            placement,
+            buffers,
+            limit: options.memory_limit,
+            context,
+            format,
+        })
+    }
+
+    fn state_words(&self) -> usize {
+        RECURRENT + usize::from(self.w.mtp.is_some()) * DIM
     }
 
     /// Vocabulary size (`262144`).
@@ -1665,6 +2637,51 @@ impl Mistral5GraphExec {
     /// Prompt prefill chunk size.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prefill_rows
+    }
+
+    /// Kernel-side ANE bytes not accounted inside Vulkan allocations.
+    #[allow(dead_code)]
+    pub(crate) fn extra_resident_bytes(&self) -> usize {
+        self.ane.as_ref().map_or(0, |a| a.non_vulkan)
+    }
+
+    /// Explicit process memory limit supplied via [`LoadOptions`], if any.
+    #[allow(dead_code)]
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.limit
+    }
+
+    /// Active ANE prefill window `(min_rows, prefill_rows, driver_key)`.
+    #[allow(dead_code)]
+    pub(crate) fn ane_window(&self) -> Option<(usize, usize, &str)> {
+        self.ane
+            .as_ref()
+            .map(|a| (a.min_rows, self.prefill_rows, a.driver_key.as_str()))
+    }
+
+    /// Temporarily overrides the ANE prefill cutoff during calibration probing.
+    #[allow(dead_code)]
+    pub(crate) fn set_ane_min_rows(&mut self, rows: usize) {
+        if let Some(a) = &mut self.ane {
+            a.min_rows = rows;
+        }
+    }
+
+    /// Freezes the calibrated ANE cutoff, folding `-min-{rows}` into
+    /// [`Self::persistence_format`] and dropping ANE programs when `rows`
+    /// exceeds [`Self::prefill_rows`].
+    #[allow(dead_code)]
+    pub(crate) fn finish_ane_calibration(&mut self, rows: usize) {
+        if let Some(a) = &mut self.ane
+            && a.min_rows != rows
+        {
+            self.format.push_str(&format!("-min-{rows}"));
+            if rows > self.prefill_rows {
+                self.ane = None;
+            } else {
+                a.min_rows = rows;
+            }
+        }
     }
 
     /// Name of the KV cache precision (`"f32"`).
@@ -1694,21 +2711,22 @@ impl Mistral5GraphExec {
         self.buffers.clone()
     }
 
-    /// Sparse F32 K/V/indexer-K bytes per token across the 8 sparse layers.
+    /// Sparse F32 K/V/indexer-K bytes per token across the 8 sparse layers
+    /// (plus the MTP draft layer when loaded).
     pub(crate) fn bytes_per_token(&self) -> usize {
-        TOKEN_BYTES
+        TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
     }
 
     /// Cache budget floor for one session (two recurrent copies plus 4K KV).
     pub(crate) fn cache_budget_floor(&self) -> usize {
-        2 * RECURRENT * 4 + 4096 * TOKEN_BYTES
+        2 * self.state_words() * 4 + 4096 * self.bytes_per_token()
     }
 
     /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
     /// recurrent snapshots.
     pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        capacity.saturating_mul(TOKEN_BYTES).saturating_add(
-            1usize.saturating_add(checkpoints).saturating_mul(RECURRENT * 4),
+        capacity.saturating_mul(self.bytes_per_token()).saturating_add(
+            1usize.saturating_add(checkpoints).saturating_mul(self.state_words() * 4),
         )
     }
 
@@ -1731,23 +2749,309 @@ impl Mistral5GraphExec {
         let cap_limit = self.context;
         let capacity =
             max_seq.saturating_add(ROWS).saturating_mul(2).max(64).min(cap_limit);
-        // `ensure_capacity` replaces KV tensors one at a time; peak extra is
-        // the widest single tensor (`256 * F32 * capacity`).
         let widest_kv = 256 * 4 * capacity;
         self.session_bytes(capacity, checkpoints).saturating_add(widest_kv)
     }
 
     /// Maximum rows allowed in a continuous-batching pass.
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.placement == Placement::Resident {
+        // Streaming can wait for the router mid-pass. MTP needs shifted KV
+        // pairs and a previous hidden vector that only serial passes update.
+        if self.placement == Placement::Resident
+            && self.limit.is_none()
+            && self.w.mtp.is_none()
+        {
             scheduling::DEFAULT_MAX_BATCH
         } else {
             0
         }
     }
 
-    /// Persistence format tag binding disk snapshots to this checkpoint and
-    /// matrix-prefill configuration.
+    /// Total packed activation rows that can verify independent requests in one pass.
+    #[allow(dead_code)]
+    pub(crate) fn max_verify_batch_rows(&self, sc: &Mistral5GraphScratch) -> usize {
+        sc.batch_replay.as_ref().map_or(0, |t| 2 * (t.numel() / RECURRENT))
+    }
+
+    /// Packed verification rows available at furthest key end `end`.
+    #[allow(dead_code)]
+    pub(crate) fn verify_rows_at(
+        &self,
+        sc: &Mistral5GraphScratch,
+        _end: usize,
+    ) -> usize {
+        self.max_verify_batch_rows(sc)
+    }
+
+    /// Maximum draft tokens per request inside a packed verification batch.
+    #[allow(dead_code)]
+    pub(crate) fn max_verify_block_drafts(&self) -> usize {
+        1
+    }
+
+    /// Verifies multiple independent requests' `(state, slot, pending, drafts, draw)`
+    /// blocks in one packed pass using replay checkpoints.
+    #[allow(dead_code)]
+    pub(crate) fn verify_batch_runs(
+        &self,
+        ctx: &MetalContext,
+        batch_scratch: &mut Mistral5GraphBatchScratch,
+        runs: Vec<(&Mistral5GraphState, usize, u32, &[u32], Draw<'_>)>,
+    ) -> Result<Vec<u32>> {
+        let slots = self.max_batch_rows().min(scheduling::DEFAULT_MAX_BATCH);
+        let total: usize = runs.iter().map(|r| 1 + r.3.len()).sum();
+        ensure!(
+            (2..=slots).contains(&runs.len())
+                && total <= self.max_verify_batch_rows(&batch_scratch.scratch),
+            "cannot verify {} requests in {total} rows",
+            runs.len()
+        );
+        let mut last_slot = 0;
+        let mut depth = 0;
+        let mut ids = Vec::with_capacity(total);
+        let mut exec_runs = Vec::with_capacity(runs.len());
+        let mut offset = 0;
+        for (i, &(state, slot, token, drafts, _)) in runs.iter().enumerate() {
+            ensure!(
+                slot < slots && runs[..i].iter().all(|r| r.1 != slot),
+                "invalid or duplicate verification slot {slot}"
+            );
+            ensure!(
+                state.pos > 0
+                    && state.capacity.saturating_sub(state.pos) > drafts.len()
+                    && drafts.len() <= self.max_verify_block_drafts(),
+                "verification block {i} exceeds available rows"
+            );
+            last_slot = last_slot.max(slot);
+            depth = depth.max(drafts.len());
+            ids.push(token);
+            ids.extend_from_slice(drafts);
+            let len = 1 + drafts.len();
+            exec_runs.push(ExecRun { state, offset, len });
+            offset += len;
+        }
+        ensure!(
+            ids.iter().all(|&id| (id as usize) < VOCAB),
+            "invalid verification token"
+        );
+        if batch_scratch.sampler_at(last_slot).is_none()
+            && last_slot < self.max_batch_rows()
+        {
+            batch_scratch.resize_session_slots(ctx, self, last_slot + 1)?;
+        }
+        let tokens = batch_scratch.scratch.inputs.view(0, &[total])?;
+        tokens.write_bytes(bytemuck::cast_slice(&ids))?;
+        let layout = ExecLayout {
+            runs: exec_runs,
+            total_len: total,
+            sessions: false,
+            blocks: true,
+        };
+        let pass = self.encode_exec_layout(ctx, batch_scratch, &layout, &tokens)?;
+        let sc = &batch_scratch.scratch;
+        let mut greedy = None;
+        let mut all_greedy = true;
+        for &(_, slot, _, _, draw) in &runs {
+            if crate::kernels::sample::samples(draw.params) {
+                all_greedy = false;
+                break;
+            }
+            let Some(sampler) = batch_scratch.sampler_at(slot) else {
+                all_greedy = false;
+                break;
+            };
+            if greedy.get_or_insert(sampler).vocab() != sampler.vocab() {
+                all_greedy = false;
+                break;
+            }
+        }
+        if all_greedy
+            && let Some(sampler) = greedy
+            && sampler.try_argmax_rows(
+                ctx,
+                &pass,
+                &sc.batch_logits,
+                &sc.draws,
+                total,
+            )?
+        {
+            pass.commit_wait()?;
+            return sc.draws.view(0, &[total])?.to_u32();
+        }
+        for local in 0..=depth {
+            let mut row_off = 0;
+            for &(_, slot, _, drafts, draw) in &runs {
+                if local <= drafts.len() {
+                    let sampler = batch_scratch.sampler_at(slot).ok_or_else(|| {
+                        anyhow::anyhow!("missing batch sampler {slot}")
+                    })?;
+                    let vocab = sampler.vocab();
+                    let i = row_off + local;
+                    sample_f32(
+                        ctx,
+                        &pass,
+                        &sc.batch_logits.view(i * vocab, &[vocab])?,
+                        sampler,
+                        draw.params,
+                        draw.step + local,
+                        &sc.draws.view(i, &[1])?,
+                    )?;
+                }
+                row_off += 1 + drafts.len();
+            }
+            if local < depth {
+                pass.memory_barrier()?;
+            }
+        }
+        pass.commit_wait()?;
+        sc.draws.view(0, &[total])?.to_u32()
+    }
+
+    /// Restores a packed verification block's GDP recurrent checkpoint when its
+    /// draft token was rejected. Callers invoke [`rows::finish_block`] first to
+    /// validate, uncount rejected penalties, and advance `state.pos`.
+    #[allow(dead_code)]
+    pub(crate) fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        batch_scratch: &Mistral5GraphBatchScratch,
+        state: &mut Mistral5GraphState,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        if kept < draws.len() {
+            let Some(replay) = &batch_scratch.scratch.batch_replay else {
+                anyhow::bail!("missing Nano batch replay scratch");
+            };
+            let saved = replay.view(replay_offset(offset), &[RECURRENT])?;
+            let dst = state.recurrent.view(0, &[RECURRENT])?;
+            cache::blit_tensors(ctx, std::iter::once((&saved, &dst)))?;
+        }
+        Ok(())
+    }
+
+    /// Default MTP draft depth (`max_drafts` under adaptive gating, else `min(2)`).
+    #[allow(dead_code)]
+    pub(crate) fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        if spec_control::adaptive_depth_env() {
+            self.max_drafts()
+        } else {
+            self.max_drafts().min(2)
+        }
+    }
+
+    /// Maximum neural MTP draft depth.
+    #[allow(dead_code)]
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.w.mtp.is_some() { MAX_DRAFTS } else { 0 }
+    }
+
+    /// Maximum ContextCopy draft count sized to available scratch budget.
+    #[allow(dead_code)]
+    pub(crate) fn max_copy_drafts(&self) -> usize {
+        self.copy_limit
+    }
+
+    /// Whether sampled ContextCopy verification is supported.
+    #[allow(dead_code)]
+    pub(crate) fn supports_sampled_copy(&self) -> bool {
+        self.w.mtp.is_some()
+    }
+
+    /// Populates point-mass (`q(d) = 1.0`) draft distributions for ContextCopy.
+    #[allow(dead_code)]
+    pub(crate) fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Mistral5GraphScratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let Some(spec) = &scratch.spec else {
+            anyhow::bail!("Nano MTP is not loaded");
+        };
+        spec.dists.write_point_mass(drafts)
+    }
+
+    /// Whether the GPU indirect gate adapts draft depth per step.
+    #[allow(dead_code)]
+    pub(crate) fn self_gating_drafts(
+        &self,
+        _state: &Mistral5GraphState,
+        drafts: usize,
+    ) -> bool {
+        self.adaptive_gate && self.draft_gate && drafts > 1
+    }
+
+    /// Whether draft depth ramps serially from the initial draft chain.
+    #[allow(dead_code)]
+    pub(crate) fn serial_draft_ramp(&self) -> bool {
+        true
+    }
+
+    /// Whether zero-draft verify steps preserve MTP catch-up context.
+    #[allow(dead_code)]
+    pub(crate) fn verifies_plain_steps(&self) -> bool {
+        true
+    }
+
+    /// Generates the initial speculative draft chain following `first`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Mistral5GraphState,
+        scratch: &mut Mistral5GraphScratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        self.propose(ctx, state, scratch, first, drafts, params, step0)
+    }
+
+    /// Verifies `pending` and `drafts` against the target model with replay
+    /// checkpoints and MTP catch-up.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut Mistral5GraphState,
+        scratch: &mut Mistral5GraphScratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        self.verify_rows(
+            ctx,
+            state,
+            scratch,
+            pending,
+            drafts,
+            params,
+            step0,
+            next_drafts,
+        )
+    }
+
+    /// Rolls back rejected speculative rows and optionally chains the next draft.
+    #[allow(dead_code)]
+    pub(crate) fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Mistral5GraphState,
+        scratch: &mut Mistral5GraphScratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        self.finish_rows(ctx, state, scratch, accepted, propose)
+    }
+
+    /// Persistence format tag binding disk snapshots to this checkpoint, MTP,
+    /// ANE offload configuration, and matrix-prefill configuration.
     pub(crate) fn persistence_format(&self) -> String {
         self.format.clone()
     }
@@ -1760,7 +3064,8 @@ impl Mistral5GraphExec {
         r: &mut dyn IoRead,
     ) -> Result<Mistral5GraphSnapshot> {
         let pos = checkpoint::read_position(r, CONTEXT)?;
-        let recurrent = checkpoint::read_tensor(ctx, r, RECURRENT, DType::F32)?;
+        let recurrent =
+            checkpoint::read_tensor(ctx, r, self.state_words(), DType::F32)?;
         expect_layout_end(r, "Mistral5 graph snapshot")?;
         Ok(Mistral5GraphSnapshot { pos, recurrent })
     }
@@ -1776,25 +3081,26 @@ impl Mistral5GraphExec {
             pos: 0,
             capacity: 0,
             max_capacity,
-            recurrent: Tensor::zeros(ctx, &[RECURRENT], DType::F32)?,
+            recurrent: Tensor::zeros(ctx, &[self.state_words()], DType::F32)?,
             kv: Vec::new(),
+            verified: None,
         };
         state.ensure_capacity(ctx, capacity.max(1).min(max_capacity))?;
         Ok(state)
     }
 
     /// Allocates reusable scratch buffers sized for this executor's prefill
-    /// width and continuous batching slots.
+    /// width, speculative copy window, and continuous batching slots.
     pub(crate) fn new_scratch(
         &self,
         ctx: &MetalContext,
         _capacity: usize,
     ) -> Result<Mistral5GraphScratch> {
-        let rows = ROWS.max(self.prefill_rows);
+        let rows = ROWS.max(self.copy_limit + 1).max(self.prefill_rows);
         let f = |n| f32s(ctx, rows * n);
         let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
-        let split = self.matrix.then(|| f(SPLIT_WORDS)).transpose()?;
-        let score_words = rows.min(SCORE_ROWS) * CONTEXT;
+        let split = self.matrix.then(|| f(ane::SPLIT_WORDS)).transpose()?;
+        let score_words = rows.min(ane::SCORE_ROWS) * CONTEXT;
         let scores = match &split {
             Some(buf) if buf.numel() >= score_words => buf.view(0, &[score_words])?,
             _ => f32s(ctx, score_words)?,
@@ -1814,6 +3120,12 @@ impl Mistral5GraphExec {
         }
         let batch_logits = f32s(ctx, outputs * VOCAB)?;
         Ok(Mistral5GraphScratch {
+            spec: self
+                .w
+                .mtp
+                .as_ref()
+                .map(|_| MtpScratch::new(ctx, self.copy_limit, self.prefill_rows))
+                .transpose()?,
             batch_replay,
             next_token: u(2)?,
             inputs: u(rows)?,
@@ -1859,6 +3171,32 @@ impl Mistral5GraphExec {
         Mistral5GraphBatchScratch::new(ctx, self, capacity)
     }
 
+    fn encode_prefill_chunk<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Mistral5GraphState,
+        scratch: &Mistral5GraphScratch,
+        input: &Tensor,
+        need_logits: bool,
+        ring: Option<&mut PendingRing<'a>>,
+    ) -> Result<EncodedPass<'a>> {
+        let mut g = self.target(ctx, state, scratch, input, None, ring)?;
+        if need_logits || self.w.mtp.is_some() {
+            g.read(scratch, &self.w.readout, &scratch.x)?;
+        }
+        if need_logits {
+            let last_x = scratch.x.view((g.rows - 1) * DIM, &[DIM])?;
+            let rows = g.rows;
+            g.rows = 1;
+            g.linear(&self.w.output, &last_x, &scratch.logits, false)?;
+            g.rows = rows;
+        }
+        if let Some(m) = &self.w.mtp {
+            g.catch_up(m, &self.w.embedding, state, scratch, input, &scratch.x)?;
+        }
+        g.pass.end()
+    }
+
     /// Feeds prompt `tokens` in chunks of [`Self::prefill_rows`], advancing
     /// `state.pos`. Returns the last row's logits when `logits` is true.
     pub(crate) fn prefill(
@@ -1878,14 +3216,37 @@ impl Mistral5GraphExec {
         prefill::chunks(tokens, self.prefill_rows, &|| false, |chunk, last| {
             let input = scratch.inputs.view(0, &[chunk.len()])?;
             input.write_bytes(bytemuck::cast_slice(chunk))?;
-            let mut g = self.target(ctx, state, scratch, &input, None)?;
-            if logits && last {
-                g.read(scratch, &self.w.readout, &scratch.x)?;
-                let last_x = scratch.x.view((g.rows - 1) * DIM, &[DIM])?;
-                g.rows = 1;
-                g.linear(&self.w.output, &last_x, &scratch.logits, false)?;
+            let need_logits = logits && last;
+            if let Some(ane) = self.ane.as_ref().filter(|a| chunk.len() >= a.min_rows) {
+                let run = || -> Result<()> {
+                    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                    let pass = self.encode_prefill_chunk(
+                        ctx,
+                        state,
+                        scratch,
+                        &input,
+                        need_logits,
+                        Some(&mut ring),
+                    )?;
+                    ring.push(pass.commit()?)?;
+                    ring.wait_all()
+                };
+                // With more programs than ring slots, a fence error can
+                // surface mid-encode, after importing a later semaphore
+                // whose GPU wait will never be submitted. Retire the batch.
+                run().inspect_err(|_| ane.quarantine())?;
+            } else {
+                self.encode_prefill_chunk(
+                    ctx,
+                    state,
+                    scratch,
+                    &input,
+                    need_logits,
+                    None,
+                )?
+                .commit()?
+                .wait()?;
             }
-            g.pass.end()?.commit()?.wait()?;
             state.advance(chunk.len());
             Ok(())
         })?;
@@ -1935,10 +3296,13 @@ impl Mistral5GraphExec {
         );
         let tok = token_buf.view(0, &[1])?;
         let dst = out_logits.view(0, &[VOCAB])?;
-        let g = self.target(ctx, state, scratch, &tok, None)?;
+        let mut g = self.target(ctx, state, scratch, &tok, None, None)?;
         g.read(scratch, &self.w.readout, &scratch.x)?;
         let last_x = scratch.x.view(0, &[DIM])?;
         g.linear(&self.w.output, &last_x, &dst, false)?;
+        if let Some(m) = &self.w.mtp {
+            g.catch_up(m, &self.w.embedding, state, scratch, &tok, &scratch.x)?;
+        }
         Ok(g.pass)
     }
 
@@ -2009,7 +3373,7 @@ impl Mistral5GraphExec {
             );
         }
         let replay = if layout.blocks { sc.batch_replay.as_ref() } else { None };
-        let g = self.target_rows(ctx, layout, sc, &ids, replay)?;
+        let g = self.target_rows(ctx, layout, sc, &ids, replay, None)?;
         g.read(sc, &self.w.readout, &sc.x)?;
         g.linear(&self.w.output, &sc.x, &sc.batch_logits, false)?;
         Ok(g.pass)
@@ -2022,6 +3386,7 @@ impl Mistral5GraphExec {
         s: &Mistral5GraphScratch,
         token: &Tensor,
         replay: Option<&Tensor>,
+        ring: Option<&mut PendingRing<'a>>,
     ) -> Result<Graph<'a>> {
         ensure!(
             (1..=s.inputs.numel()).contains(&token.numel())
@@ -2034,6 +3399,7 @@ impl Mistral5GraphExec {
             s,
             token,
             replay,
+            ring,
         )
     }
 
@@ -2044,8 +3410,11 @@ impl Mistral5GraphExec {
         s: &Mistral5GraphScratch,
         token: &Tensor,
         replay: Option<&Tensor>,
+        mut ring: Option<&mut PendingRing<'a>>,
     ) -> Result<Graph<'a>> {
-        let overlap = token.numel() <= 4 && self.placement == Placement::Resident;
+        let overlap = token.numel() <= 4
+            && self.placement == Placement::Resident
+            && ring.is_none();
         let pass = if overlap { ctx.begin_concurrent()? } else { ctx.begin()? };
         if layout.sessions {
             pass.set_label("decode rows");
@@ -2079,13 +3448,41 @@ impl Mistral5GraphExec {
                 }
                 match &a.mixer {
                     MixerW::Gdp(m) => {
-                        g.gdp_inputs(s, &a.proj, m)?;
+                        if let Some(ring) = ring.as_deref_mut()
+                            && let Some(proj) = self
+                                .ane
+                                .as_ref()
+                                .and_then(|p| p.layers[block].as_ref())
+                                .filter(|p| p.borrow().is_healthy())
+                        {
+                            // Shortcut routing reads the pre-mixer residual.
+                            // Run it during the four fused GDP projections.
+                            let mut proj = proj.borrow_mut();
+                            let (pass, handle) =
+                                proj.kick_f32(ctx, g.pass, ring, &[&s.x], g.rows)?;
+                            g.pass = pass;
+                            if let Some((_, r)) = routed.take() {
+                                g.route(s, r, false)?;
+                            }
+                            let [q, k, v, gate] = ane::GDP_WIDTHS;
+                            proj.finish_f32(
+                                ctx,
+                                &g.pass,
+                                &[(&s.q, q), (&s.k, k), (&s.v, v), (&s.gate, gate)],
+                                handle,
+                            )?;
+                            // ANE produces only Q/K/V/gate, even when the user
+                            // lowers its minimum chunk size to four or fewer.
+                            g.gdp_controls(s, m)?;
+                        } else {
+                            g.gdp_inputs(s, &a.proj, m)?;
+                        }
                         g.gdp(s, m, layout, recurrent, replay, parallel)?;
                         recurrent += 1;
                     }
                     MixerW::Sparse(m) => {
                         g.linear(&a.proj.q, &s.x, &s.q, false)?;
-                        g.sparse(s, m, layout, sparse, &a.proj, parallel)?;
+                        g.sparse(s, m, layout, Kv::Trunk(sparse), &a.proj, parallel)?;
                         sparse += 1;
                     }
                 }

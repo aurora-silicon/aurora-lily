@@ -33,23 +33,30 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rayon::prelude::*;
 
 use crate::deepseek4::config::Config;
+use crate::deepseek4::model::dspark::CONFIDENCE as DSPARK_CONFIDENCE;
+use crate::deepseek4::schema::{DsparkMeta, validate_dspark};
 use crate::deepseek4::tokenizer;
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
+use crate::engine::calibration::wide_verify_ok;
 use crate::engine::{
-    CountsSlot, PrefixVisitor, Segment, checkpoint, expect_layout_end, rows, scheduling,
+    CountsSlot, Draw, LoadOptions, PrefixVisitor, Segment, checkpoint,
+    expect_layout_end, rows, scheduling,
 };
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glm53::mlx::{MlxReader, dir_checkpoint_id, quant_spec, read_raw_bytes};
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
-use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu};
+use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu, RawWindow};
 use crate::kernels::glm53::{
     self as k, GemmLayout, GemvLayout, GemvMode, MoeGroupScratch, MoeTiles, QWeight,
 };
 use crate::kernels::inkling2;
 use crate::kernels::projection::{gemv_with_chunked, row_chunks};
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
+    sample_f32, samples,
+};
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, PendingPass};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
@@ -256,13 +263,276 @@ fn ring_layout<'a>(
     out
 }
 
+/// Exact-path / verify row ceiling for a loaded model: [`WIDE_VERIFY_ROWS`]
+/// (16) on full-resident `>= 48 GiB` devices, [`EXACT_ROWS`] (8) otherwise.
+fn verify_rows_for(wide_ok: bool) -> usize {
+    if wide_ok { WIDE_VERIFY_ROWS } else { EXACT_ROWS }
+}
+
+/// The DSpark support file for the model at `model`: `LILY_DS4_DSPARK`, or
+/// the one `*DSpark*.gguf` file beside it.
+fn dspark_path(model: &Path) -> Result<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("LILY_DS4_DSPARK") {
+        return Ok(p.into());
+    }
+    let dir = model.parent().unwrap_or(Path::new("."));
+    let found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "gguf")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("DSpark"))
+        })
+        .collect();
+    ensure!(
+        found.len() == 1,
+        "speculation needs DeepSeek V4 Flash's DSpark support file beside the model \
+         (found {}); set LILY_DS4_DSPARK",
+        found.len()
+    );
+    Ok(found[0].clone())
+}
+
+/// Loads one DSpark stage layer (`mtp.{s}`) from a validated support GGUF.
+fn load_dspark_stage(mapped: &Mapped, prefix: &str) -> Result<LayerW> {
+    let n = |s: &str| format!("{prefix}.{s}");
+    let q = |s: &str| mapped.q(&n(s));
+    let f = |s: &str| mapped.f32(&n(s));
+    let side = |p: &str| -> Result<HcW> {
+        Ok(HcW {
+            fn_w: q(&format!("hc_{p}_fn.weight"))?,
+            scale: f(&format!("hc_{p}_scale.weight"))?,
+            base: f(&format!("hc_{p}_base.weight"))?,
+        })
+    };
+    Ok(LayerW {
+        attn_norm: f("attn_norm.weight")?,
+        ffn_norm: f("ffn_norm.weight")?,
+        hc: [side("attn")?, side("ffn")?],
+        q_a: q("attn_q_a.weight")?,
+        q_a_norm: f("attn_q_a_norm.weight")?,
+        q_b: q("attn_q_b.weight")?,
+        kv: q("attn_kv.weight")?,
+        kv_norm: f("attn_kv_a_norm.weight")?,
+        sinks: f("attn_sinks.weight")?,
+        out_a: q("attn_output_a.weight")?,
+        out_b: q("attn_output_b.weight")?,
+        comp: None,
+        indexer: None,
+        router: q("ffn_gate_inp.weight")?,
+        bias: Some(f("exp_probs_b.bias")?),
+        hash: None,
+        gate: q("ffn_gate_exps.weight")?,
+        up: q("ffn_up_exps.weight")?,
+        down: q("ffn_down_exps.weight")?,
+        sh_gate: q("ffn_gate_shexp.weight")?,
+        sh_up: q("ffn_up_shexp.weight")?,
+        sh_down: q("ffn_down_shexp.weight")?,
+    })
+}
+
+/// DSpark drafting schedule matching `deepseek4::engine::Schedule`.
+const NO_DRAFT_SKIP: usize = 3;
+const DRAFT_WINDOW: usize = 4;
+const MIN_KEPT: f32 = 1.5;
+const SLOW_SKIP: usize = 8;
+
+#[derive(Default, Clone)]
+struct DsparkSchedule {
+    skip: usize,
+    kept: Vec<usize>,
+}
+
+impl DsparkSchedule {
+    fn draft_now(&mut self) -> bool {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn drafted(&mut self, drafts: usize) {
+        if drafts == 0 {
+            self.skip = NO_DRAFT_SKIP;
+        }
+    }
+
+    fn verified(&mut self, kept: usize) {
+        self.kept.push(kept);
+        if self.kept.len() >= DRAFT_WINDOW {
+            let mean = self.kept.iter().sum::<usize>() as f32 / self.kept.len() as f32;
+            if mean < MIN_KEPT {
+                self.skip = SLOW_SKIP;
+            }
+            self.kept.clear();
+        }
+    }
+}
+
+/// Standalone DSpark block drafter weights (mirrors `deepseek4::model::dspark::Dspark`,
+/// whose fields are private to `crate::deepseek4::model`).
+struct GraphDspark {
+    mapped: Mapped,
+    stages: Vec<LayerW>,
+    main_proj: QWeight,
+    main_norm: Tensor,
+    norm: Tensor,
+    hc_head: HcW,
+    w1: QWeight,
+    w2: QWeight,
+    conf: QWeight,
+    block: usize,
+    noise: u32,
+    targets: Vec<usize>,
+    threshold: f32,
+}
+
+/// Per-session DSpark support rings and seeded position range.
+struct GraphDsState {
+    rings: Vec<Tensor>,
+    lo: usize,
+    end: Option<usize>,
+}
+
+impl GraphDsState {
+    fn bytes(&self) -> usize {
+        self.rings.iter().map(Tensor::byte_len).sum()
+    }
+
+    fn invalidate(&mut self) {
+        self.lo = 0;
+        self.end = None;
+    }
+
+    fn note(&mut self, p0: usize, rows: usize) {
+        match self.end {
+            Some(end) if p0 >= self.lo && p0 <= end => self.end = Some(p0 + rows),
+            _ => {
+                self.lo = p0;
+                self.end = Some(p0 + rows);
+            }
+        }
+    }
+}
+
+/// Per-step scratch buffers for DSpark feature capture, seeding, and drafting.
+struct GraphDsScratch {
+    feat: Tensor,
+    mainx: Tensor,
+    kv: Tensor,
+    kv16: Vec<Tensor>,
+    emb_tok: Tensor,
+    toks: Tensor,
+    fvec: Tensor,
+    conf: Tensor,
+    mscore: Tensor,
+    scores: Tensor,
+}
+
+impl GraphDspark {
+    fn state_bytes(&self) -> usize {
+        self.stages.len() * d::WINDOW * d::KV_DIM * 2
+    }
+
+    fn load(ctx: &MetalContext, path: &Path, cfg: &Config) -> Result<Self> {
+        let gguf = Gguf::open(path)?;
+        let meta = DsparkMeta::read(&gguf, cfg, EXACT_ROWS - 1)
+            .with_context(|| format!("DSpark support file {}", path.display()))?;
+        validate_dspark(&gguf, cfg, &meta)
+            .with_context(|| format!("DSpark support file {}", path.display()))?;
+        let mapped = Mapped::map(ctx, &gguf)?;
+        let stages = (0..meta.stages)
+            .map(|s| load_dspark_stage(&mapped, &format!("mtp.{s}")))
+            .collect::<Result<Vec<_>>>()?;
+        let last = format!("mtp.{}", meta.stages - 1);
+        let f = |n: &str| mapped.f32(n);
+        let q = |n: &str| mapped.q(n);
+        Ok(Self {
+            main_proj: q("mtp.0.main_proj.weight")?,
+            main_norm: f("mtp.0.main_norm.weight")?,
+            norm: f(&format!("{last}.norm.weight"))?,
+            hc_head: HcW {
+                fn_w: q(&format!("{last}.hc_head_fn.weight"))?,
+                scale: f(&format!("{last}.hc_head_scale.weight"))?,
+                base: f(&format!("{last}.hc_head_base.weight"))?,
+            },
+            w1: q(&format!("{last}.markov_head.markov_w1.weight"))?,
+            w2: q(&format!("{last}.markov_head.markov_w2.weight"))?,
+            conf: q(&format!("{last}.confidence_head.proj.weight"))?,
+            mapped,
+            stages,
+            block: meta.block,
+            noise: meta.noise as u32,
+            targets: meta.targets,
+            threshold: DSPARK_CONFIDENCE,
+        })
+    }
+
+    fn new_state(&self, ctx: &MetalContext) -> Result<GraphDsState> {
+        let rings = (0..self.stages.len())
+            .map(|_| Tensor::zeros(ctx, &[d::WINDOW * d::KV_DIM], DType::F16))
+            .collect::<Result<_>>()?;
+        Ok(GraphDsState { rings, lo: 0, end: None })
+    }
+
+    fn new_scratch(&self, ctx: &MetalContext, cfg: &Config) -> Result<GraphDsScratch> {
+        let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
+        let u = |n: usize| Tensor::zeros(ctx, &[n], DType::U32);
+        let rows = d::WINDOW;
+        Ok(GraphDsScratch {
+            feat: f(rows * self.targets.len() * cfg.hidden)?,
+            mainx: f(rows * cfg.hidden)?,
+            kv: f(rows * cfg.head_dim)?,
+            kv16: (0..self.stages.len())
+                .map(|_| Tensor::zeros(ctx, &[rows * cfg.head_dim], DType::F16))
+                .collect::<Result<_>>()?,
+            emb_tok: u(EXACT_ROWS)?,
+            toks: u(EXACT_ROWS)?,
+            fvec: f(self.conf.cols)?,
+            conf: f(EXACT_ROWS)?,
+            mscore: f(cfg.vocab)?,
+            scores: f(cfg.vocab)?,
+        })
+    }
+
+    fn weight_buffers(&self) -> Vec<Buffer> {
+        self.mapped.buffers()
+    }
+}
+
+/// Returns the first session sampler when every request is greedy (no sampling
+/// and no penalties) and shares a vocabulary size.
+fn greedy_scratch<'a>(
+    requests: impl Iterator<Item = (usize, &'a SamplingParams)>,
+    sampler_at: impl Fn(usize) -> Option<&'a SamplerScratch>,
+) -> Option<&'a SamplerScratch> {
+    let mut first: Option<&SamplerScratch> = None;
+    for (slot, params) in requests {
+        if samples(params) {
+            return None;
+        }
+        let sampler = sampler_at(slot)?;
+        if first.get_or_insert(sampler).vocab() != sampler.vocab() {
+            return None;
+        }
+    }
+    first
+}
+
 /// Computes the GPU bytes of one session at `capacity` tokens with
-/// `checkpoints` snapshots (excluding optional DSpark support bytes).
-fn session_size(cfg: &Config, capacity: usize, checkpoints: usize) -> Option<u64> {
+/// `checkpoints` snapshots and optional DSpark support rings.
+fn session_size(
+    cfg: &Config,
+    capacity: usize,
+    checkpoints: usize,
+    support: usize,
+) -> Option<u64> {
     let c = capacity.max(4) as u128;
     let rings: usize =
         ring_shapes(cfg).map(|(rows, width, dtype)| rows * width * dtype.size()).sum();
-    let mut bytes = (checkpoints as u128 + 1) * rings as u128;
+    let mut bytes = (checkpoints as u128 + 1) * rings as u128 + support as u128;
     bytes += 4 * (PREFILL_CHUNK as u128 * (c / 4 + 1) + 2 * c * cfg.n_rot as u128);
     for il in 0..cfg.n_layer {
         for dim in compressors(cfg, il) {
@@ -279,8 +549,9 @@ fn session_peak_bytes(
     cfg: &Config,
     capacity: usize,
     checkpoints: usize,
+    support: usize,
 ) -> Option<u64> {
-    let live = session_size(cfg, capacity, checkpoints)?;
+    let live = session_size(cfg, capacity, checkpoints, support)?;
     let scores = (capacity as u64 / 4 + 1).checked_mul(4 * PREFILL_CHUNK as u64)?;
     live.checked_add(scores)
 }
@@ -739,6 +1010,16 @@ enum Logits {
     All,
 }
 
+/// What a forward pass encodes besides the transformer layers.
+#[derive(Clone, Copy)]
+struct Enc {
+    logits: Logits,
+    /// Deferred verify pass: writes no ring until `commit_rows`.
+    defer: bool,
+    /// Capture DSpark target features and seed its support rows (when loaded).
+    capture: bool,
+}
+
 /// One contiguous run of rows belonging to a single session inside a packed
 /// activation tensor.
 #[derive(Clone, Copy)]
@@ -794,6 +1075,7 @@ pub(crate) struct Ds4GraphExec {
     output: QWeight,
     output_norm: Tensor,
     out_hc: HcW,
+    dspark: Option<GraphDspark>,
     prefill_rows: usize,
     verify_max_rows: usize,
     max_seq: usize,
@@ -802,11 +1084,25 @@ pub(crate) struct Ds4GraphExec {
 impl Ds4GraphExec {
     /// Opens and zero-copy maps a DeepSeek V4 Flash GGUF using the validated
     /// [`ModelGraphSpec`]'s tensor names and dimensions.
+    #[allow(dead_code)]
     pub(crate) fn load_gguf(
         ctx: &MetalContext,
         gguf: &Gguf,
         spec: &ModelGraphSpec,
         max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_gguf_with_options(ctx, gguf, spec, max_seq, &LoadOptions::default())
+    }
+
+    /// [`Self::load_gguf`] with [`LoadOptions`] (loads DSpark and widens the
+    /// verify scratch ceiling on `>= 48 GiB` full-resident devices when
+    /// `options.mtp_drafts > 0`).
+    pub(crate) fn load_gguf_with_options(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
             spec.arch_family == DS4_ARCH || spec.arch_family == DS4_MLX_ARCH,
@@ -1050,7 +1346,7 @@ impl Ds4GraphExec {
         });
         let max_seq = max_seq.max(4).min(cfg.context_length);
 
-        Ok(Self {
+        let mut exec = Self {
             cfg,
             checkpoint_id,
             mapped: Some(mapped),
@@ -1061,20 +1357,48 @@ impl Ds4GraphExec {
             output,
             output_norm,
             out_hc,
+            dspark: None,
             prefill_rows: PREFILL_CHUNK,
             verify_max_rows: EXACT_ROWS,
             max_seq,
-        })
+        };
+        if options.mtp_drafts > 0
+            && (!gguf.path.is_dir() || std::env::var_os("LILY_DS4_DSPARK").is_some())
+        {
+            let support = dspark_path(&gguf.path)?;
+            exec.load_dspark(ctx, &support)?;
+            let wide_ok = wide_verify_ok(
+                options.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            exec.verify_max_rows = verify_rows_for(wide_ok);
+            eprintln!("DSpark drafter: {}", support.display());
+        }
+        Ok(exec)
     }
 
     /// Loads an oMLX / MLX safetensors DeepSeek V4 Flash checkpoint directory
     /// using `MlxReader`, repacking OCP MXFP4 routed experts into GGML
     /// `block_mxfp4` at load time.
+    #[allow(dead_code)]
     pub(crate) fn load_mlx(
         ctx: &MetalContext,
         dir: &Path,
         spec: &ModelGraphSpec,
         max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_mlx_with_options(ctx, dir, spec, max_seq, &LoadOptions::default())
+    }
+
+    /// [`Self::load_mlx`] with [`LoadOptions`] (loads DSpark when
+    /// `options.mtp_drafts > 0` and `LILY_DS4_DSPARK` is set, widening the
+    /// verify scratch ceiling on `>= 48 GiB` full-resident devices).
+    pub(crate) fn load_mlx_with_options(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
             spec.arch_family == DS4_ARCH || spec.arch_family == DS4_MLX_ARCH,
@@ -1339,7 +1663,7 @@ impl Ds4GraphExec {
         let stop_ids = tokenizer::stop_ids_from_dir(dir, &cfg);
         let max_seq = max_seq.max(4).min(cfg.context_length);
 
-        Ok(Self {
+        let mut exec = Self {
             cfg,
             checkpoint_id,
             mapped: None,
@@ -1350,10 +1674,40 @@ impl Ds4GraphExec {
             output,
             output_norm,
             out_hc,
+            dspark: None,
             prefill_rows: PREFILL_CHUNK,
             verify_max_rows: EXACT_ROWS,
             max_seq,
-        })
+        };
+        if options.mtp_drafts > 0 && std::env::var_os("LILY_DS4_DSPARK").is_some() {
+            let support = dspark_path(dir)?;
+            exec.load_dspark(ctx, &support)?;
+            let wide_ok = wide_verify_ok(
+                options.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            exec.verify_max_rows = verify_rows_for(wide_ok);
+            eprintln!("DSpark drafter: {}", support.display());
+        }
+        Ok(exec)
+    }
+
+    /// Loads the DSpark support GGUF onto this executor so new states keep its
+    /// support rings and speculation proposes blocks.
+    #[allow(dead_code)]
+    pub(crate) fn load_dspark(
+        &mut self,
+        ctx: &MetalContext,
+        path: &Path,
+    ) -> Result<()> {
+        self.dspark = Some(GraphDspark::load(ctx, path, &self.cfg)?);
+        Ok(())
+    }
+
+    /// Whether the DSpark drafter is loaded.
+    #[allow(dead_code)]
+    pub(crate) fn has_dspark(&self) -> bool {
+        self.dspark.is_some()
     }
 
     fn check_spec_dims(spec: &ModelGraphSpec, cfg: &Config) -> Result<()> {
@@ -1414,9 +1768,337 @@ impl Ds4GraphExec {
         self.verify_max_rows
     }
 
-    /// Maximum rows allowed in a continuous-batching pass.
+    /// Maximum rows allowed in a continuous-batching pass (up to
+    /// [`EXACT_ROWS`]; disabled while DSpark owns shared scratch).
     pub(crate) fn max_batch_rows(&self) -> usize {
-        self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
+        if self.dspark.is_some() { 0 } else { self.verify_max_rows.min(EXACT_ROWS) }
+    }
+
+    /// Maximum total rows allowed in a packed multi-request verification pass
+    /// (kept within [`EXACT_ROWS`], matching `Ds4Model::max_verify_batch_rows`).
+    #[allow(dead_code)]
+    pub(crate) fn max_verify_batch_rows(&self, sc: &Ds4GraphScratch) -> usize {
+        if self.max_batch_rows() == 0 { 0 } else { sc.verify_rows().min(EXACT_ROWS) }
+    }
+
+    /// Maximum packed verification rows usable when the furthest key ends at
+    /// `_end` (matching `Scheduling::verify_rows_at`).
+    #[allow(dead_code)]
+    pub(crate) fn verify_rows_at(&self, sc: &Ds4GraphScratch, _end: usize) -> usize {
+        self.max_verify_batch_rows(sc)
+    }
+
+    /// Maximum drafts per block in a packed verification pass (matching
+    /// `Scheduling::max_verify_block_drafts`).
+    #[allow(dead_code)]
+    pub(crate) fn max_verify_block_drafts(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Draft tokens a DSpark block proposes, `0` without DSpark loaded.
+    #[allow(dead_code)]
+    pub(crate) fn max_drafts(&self) -> usize {
+        self.dspark.as_ref().map_or(0, |ds| ds.block)
+    }
+
+    /// Maximum draft tokens a single [`Self::verify`] call accepts for
+    /// `ContextCopy` bursts (15 on full-resident `>= 48 GiB`, 7 on narrow-RAM
+    /// configs, 0 when DSpark is not loaded).
+    #[allow(dead_code)]
+    pub(crate) fn max_copy_drafts(&self) -> usize {
+        if self.dspark.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
+    }
+
+    /// Whether a greedy neural draft chain can be trimmed (false for DSpark,
+    /// matching `Ds4Model`).
+    #[allow(dead_code)]
+    pub(crate) fn can_trim_drafts(&self, _drafts: usize) -> bool {
+        false
+    }
+
+    /// Whether [`Self::set_copy_draft_dists`] supports sampled `ContextCopy`.
+    #[allow(dead_code)]
+    pub(crate) fn supports_sampled_copy(&self) -> bool {
+        self.dspark.is_some()
+    }
+
+    /// Writes point-mass (`q(d) = 1.0`) draft distributions for `drafts` into
+    /// `scratch.draft_dists` before a stochastic `ContextCopy` [`Self::verify`].
+    #[allow(dead_code)]
+    pub(crate) fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Ds4GraphScratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let dists = scratch.draft_dists.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without draft distributions")
+        })?;
+        let limit = self.verify_max_rows.min(scratch.verify_rows()).saturating_sub(1);
+        ensure!(
+            drafts.len() <= limit,
+            "{} copy drafts exceed verify window {limit}",
+            drafts.len()
+        );
+        dists.write_point_mass(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
+    /// Proposes the initial DSpark block after prefill (matching
+    /// `Ds4Model::draft_initial`).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Ds4GraphState,
+        scratch: &mut Ds4GraphScratch,
+        first: u32,
+        drafts: usize,
+        _params: &SamplingParams,
+        _step0: usize,
+    ) -> Result<Vec<u32>> {
+        scratch.copy_drafts.clear();
+        state.ensure_capacity(ctx, state.pos + self.max_drafts() + 1)?;
+        self.scheduled_block(ctx, state, scratch, first, drafts)
+    }
+
+    /// Verifies `pending` and `drafts` in a single synchronous GPU pass
+    /// (matching `Ds4Model::verify`). Caller must complete with
+    /// [`Self::finish_speculation`] before reusing `state` or `scratch`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut Ds4GraphState,
+        scratch: &mut Ds4GraphScratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
+        let rows = 1 + drafts.len();
+        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        ensure!(rows <= max_rows, "a verify pass of {rows} rows exceeds {max_rows}");
+        ensure!(state.spec.is_none(), "a verify pass is already pending");
+        state.ensure_capacity(ctx, state.pos + rows + self.max_drafts() + 1)?;
+        let tokens: Vec<u32> =
+            std::iter::once(pending).chain(drafts.iter().copied()).collect();
+        check_tokens(&tokens, self.cfg.vocab)?;
+        write_words(&scratch.spec_tokens, &tokens)?;
+        let use_spec = samples(params)
+            && scratch.draft_dists.is_some()
+            && !drafts.is_empty()
+            && drafts == copy_drafts.as_slice();
+        let sc: &Ds4GraphScratch = scratch;
+        let pass = ctx.begin_concurrent()?;
+        if rows <= EXACT_ROWS {
+            pass.set_short();
+        }
+        let enc = Enc {
+            logits: Logits::All,
+            defer: rows > 1,
+            capture: self.dspark.is_some(),
+        };
+        let layout = ExecLayout::sequence(state, rows);
+        self.encode_rows(
+            ctx,
+            &pass,
+            &layout,
+            sc,
+            &sc.spec_tokens,
+            enc,
+            None,
+            0..self.cfg.n_layer,
+        )?;
+        VerifySampling {
+            logits: &sc.logits,
+            tokens: &sc.spec_tokens,
+            draws: &sc.draws,
+            sampler: &sc.sampler,
+            params,
+            step0,
+            rows,
+            use_spec,
+            barriers: VerifyBarriers::AfterEachRow,
+        }
+        .encode(ctx, &pass, |r| {
+            sc.draft_dists.as_ref().expect("draft_dists checked above").slot(r)
+        })?;
+        pass.commit_wait()?;
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
+        state.spec = Some((state.pos, rows, draws.clone()));
+        state.spec_k = next_drafts;
+        state.pos += rows;
+        Ok((draws, done))
+    }
+
+    /// Commits the accepted prefix of a pending [`Self::verify`] pass, uncounts
+    /// rejected penalty draws, updates the DSpark schedule, and proposes the
+    /// next block when `propose` is true (matching `Ds4Model::finish_speculation`).
+    #[allow(dead_code)]
+    pub(crate) fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Ds4GraphState,
+        scratch: &mut Ds4GraphScratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        scratch.copy_drafts.clear();
+        let (pos0, rows, draws) = state
+            .spec
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
+        if rows > 1 {
+            self.commit_rows(ctx, state, scratch, pos0, 0, kept)?;
+        } else if let Some(ds) = state.ds.as_mut() {
+            ds.note(pos0, 1);
+        }
+        state.pos = pos0 + kept;
+        scratch.sampler.uncount_rejected(&draws, kept);
+        if rows > 1 {
+            state.sched.verified(accepted);
+        }
+        if !propose {
+            return Ok(Vec::new());
+        }
+        let k = state.spec_k;
+        self.scheduled_block(ctx, state, scratch, draws[accepted], k)
+    }
+
+    /// Runs a packed multi-request verification batch matching
+    /// `Ds4Model::verify_batch`. Each tuple is `(state, slot, pending, drafts,
+    /// draw)`. Returns draws in packed row order; caller must call
+    /// [`Self::finish_verify_block`] for every block before reusing scratch.
+    #[allow(dead_code)]
+    pub(crate) fn verify_batch_runs(
+        &self,
+        ctx: &MetalContext,
+        batch_scratch: &mut Ds4GraphBatchScratch,
+        blocks: &[(&Ds4GraphState, usize, u32, &[u32], Draw<'_>)],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|(st, ..)| st.spec.is_none()),
+            "a verify pass is already pending"
+        );
+        let slots = self.max_batch_rows().min(EXACT_ROWS);
+        let n: usize = blocks.iter().map(|(_, _, _, d, _)| 1 + d.len()).sum();
+        let max_rows = self.max_verify_batch_rows(&batch_scratch.scratch);
+        ensure!(
+            (2..=slots).contains(&blocks.len()) && n <= max_rows,
+            "cannot verify {} requests in {n} rows",
+            blocks.len()
+        );
+        let mut last_slot = 0usize;
+        let mut depth = 0usize;
+        let mut ids = Vec::with_capacity(n);
+        let mut runs = Vec::with_capacity(blocks.len());
+        let mut offset = 0usize;
+        for (i, &(st, slot, token, drafts, _)) in blocks.iter().enumerate() {
+            ensure!(
+                slot < slots && blocks[..i].iter().all(|(_, prev, ..)| *prev != slot),
+                "invalid or duplicate verification slot {slot}"
+            );
+            ensure!(
+                st.pos > 0
+                    && st.capacity.saturating_sub(st.pos) > drafts.len()
+                    && drafts.len() <= self.max_verify_block_drafts(),
+                "verification block {i} exceeds available rows"
+            );
+            last_slot = last_slot.max(slot);
+            depth = depth.max(drafts.len());
+            ids.push(token);
+            ids.extend_from_slice(drafts);
+            let len = 1 + drafts.len();
+            runs.push(ExecRun { state: st, offset, len });
+            offset += len;
+        }
+        check_tokens(&ids, self.cfg.vocab)?;
+        if batch_scratch.sampler_at(last_slot).is_none() {
+            batch_scratch.resize_session_slots(ctx, self, last_slot + 1)?;
+        }
+        let sc = &batch_scratch.scratch;
+        let ids_view = sc.tokens.view(0, &[n])?;
+        ids_view.write_bytes(bytemuck::cast_slice(&ids))?;
+        let exec_layout = ExecLayout { runs, total_len: n, defer: true };
+        let pass =
+            self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &ids_view)?;
+        #[cfg(target_os = "linux")]
+        if let Some(sampler) = greedy_scratch(
+            blocks.iter().map(|&(_, slot, _, _, draw)| (slot, draw.params)),
+            |slot| sc.session_samplers.get(slot),
+        ) && sampler.try_argmax_rows(ctx, &pass, &sc.logits, &sc.draws, n)?
+        {
+            pass.commit_wait()?;
+            return sc.draws.view(0, &[n])?.to_u32();
+        }
+        for local in 0..=depth {
+            let mut row_off = 0usize;
+            for &(_, slot, _, drafts, draw) in blocks {
+                if local <= drafts.len() {
+                    let sampler = sc.session_samplers.get(slot).ok_or_else(|| {
+                        anyhow::anyhow!("missing batch sampler {slot}")
+                    })?;
+                    let vocab = sampler.vocab();
+                    let idx = row_off + local;
+                    sample_f32(
+                        ctx,
+                        &pass,
+                        &sc.logits.view(idx * vocab, &[vocab])?,
+                        sampler,
+                        draw.params,
+                        draw.step + local,
+                        &sc.draws.view(idx, &[1])?,
+                    )?;
+                }
+                row_off += 1 + drafts.len();
+            }
+            if local < depth {
+                pass.memory_barrier()?;
+            }
+        }
+        pass.commit_wait()?;
+        sc.draws.view(0, &[n])?.to_u32()
+    }
+
+    /// Finalizes one block from [`Self::verify_batch_runs`]: uncounts rejected
+    /// suffix penalty draws, advances `state` by `kept`, and commits its
+    /// deferred raw and compressor rings.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Ds4GraphScratch,
+        state: &mut Ds4GraphState,
+        slot: usize,
+        params: &SamplingParams,
+        drafts_len: usize,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        ensure!(
+            draws.len() == 1 + drafts_len && (1..=draws.len()).contains(&kept),
+            "invalid packed verification prefix"
+        );
+        if params.uses_penalties() && kept < draws.len() {
+            sc.session_samplers
+                .get(slot)
+                .ok_or_else(|| anyhow::anyhow!("missing batch sampler {slot}"))?
+                .uncount_rejected(draws, kept);
+        }
+        let pos0 = state.pos;
+        for _ in 0..kept {
+            state.advance(1);
+        }
+        self.commit_rows(ctx, state, sc, pos0, offset, kept)
     }
 
     /// Allocates a new session state sized for `capacity` tokens.
@@ -1427,7 +2109,11 @@ impl Ds4GraphExec {
     ) -> Result<Ds4GraphState> {
         let max_capacity = self.max_seq;
         let cap = capacity.max(4).min(max_capacity);
-        Ds4GraphState::new(ctx, &self.cfg, cap, max_capacity)
+        let mut st = Ds4GraphState::new(ctx, &self.cfg, cap, max_capacity)?;
+        if let Some(ds) = &self.dspark {
+            st.ds = Some(ds.new_state(ctx)?);
+        }
+        Ok(st)
     }
 
     /// Allocates reusable scratch buffers for up to [`PREFILL_CHUNK`] prompt
@@ -1452,19 +2138,27 @@ impl Ds4GraphExec {
     /// Borrowed references to every mapped or uploaded GPU weight buffer.
     #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
-        match &self.mapped {
+        let mut out: Vec<&GpuBuffer> = match &self.mapped {
             Some(m) => m.buffers.iter().map(Rc::as_ref).collect(),
             None => self.extra_buffers.iter().map(Rc::as_ref).collect(),
+        };
+        if let Some(ds) = &self.dspark {
+            out.extend(ds.mapped.buffers.iter().map(Rc::as_ref));
         }
+        out
     }
 
     /// Owned `Rc` handles to every mapped or uploaded GPU weight buffer (for
     /// `MemoryPolicy::weight_buffers`).
     pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        match &self.mapped {
+        let mut out = match &self.mapped {
             Some(m) => m.buffers(),
             None => self.extra_buffers.clone(),
+        };
+        if let Some(ds) = &self.dspark {
+            out.extend(ds.weight_buffers());
         }
+        out
     }
 
     /// Compressed F16 KV and indexer cache bytes added per token.
@@ -1485,16 +2179,19 @@ impl Ds4GraphExec {
     }
 
     /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
-    /// snapshots.
+    /// snapshots (including DSpark support rings when loaded).
     pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        session_size(&self.cfg, capacity, checkpoints).unwrap_or(0) as usize
+        let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
+        session_size(&self.cfg, capacity, checkpoints, support).unwrap_or(0) as usize
     }
 
     /// Peak GPU bytes while a session grows to `capacity` tokens with
-    /// `checkpoints` snapshots.
+    /// `checkpoints` snapshots (including DSpark support rings when loaded).
     #[allow(dead_code)]
     pub(crate) fn session_peak(&self, capacity: usize, checkpoints: usize) -> usize {
-        session_peak_bytes(&self.cfg, capacity, checkpoints).unwrap_or(0) as usize
+        let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
+        session_peak_bytes(&self.cfg, capacity, checkpoints, support).unwrap_or(0)
+            as usize
     }
 
     /// Peak memory reserve required when rotating sessions up to `max_seq`.
@@ -1507,18 +2204,23 @@ impl Ds4GraphExec {
         )
     }
 
-    /// Peak memory reserve for session rotation with an explicit checkpoint count.
+    /// Peak memory reserve for session rotation with an explicit checkpoint
+    /// count (`0` when batching/rotation is disabled, e.g. with DSpark loaded).
     pub(crate) fn rotation_reserve_with_checkpoints(
         &self,
         max_seq: usize,
         checkpoints: usize,
     ) -> usize {
+        if self.max_batch_rows() == 0 {
+            return 0;
+        }
         let Some(capacity) =
             max_seq.max(64).checked_next_multiple_of(4).and_then(|c| c.checked_mul(2))
         else {
             return 0;
         };
-        session_peak_bytes(&self.cfg, capacity, checkpoints)
+        let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
+        session_peak_bytes(&self.cfg, capacity, checkpoints, support)
             .and_then(|b| usize::try_from(b).ok())
             .unwrap_or(0)
     }
@@ -1577,6 +2279,7 @@ impl Ds4GraphExec {
             let want =
                 if logits && i + 1 == n_chunks { Logits::Last } else { Logits::None };
             self.run_rows(ctx, state, scratch, chunk.len(), want, None, |_| Ok(()))?;
+            self.note_seeded(state, chunk.len());
             state.pos += chunk.len();
         }
         if logits { Ok(Some(scratch.logits_last.to_f32()?)) } else { Ok(None) }
@@ -1596,6 +2299,7 @@ impl Ds4GraphExec {
         state.ensure_capacity(ctx, state.pos + 1)?;
         scratch.stage_tokens(&[token])?;
         self.run_rows(ctx, state, scratch, 1, Logits::Last, None, |_| Ok(()))?;
+        self.note_seeded(state, 1);
         state.pos += 1;
         scratch.logits_last.to_f32()
     }
@@ -1623,14 +2327,17 @@ impl Ds4GraphExec {
             self.cfg.vocab
         );
         let pass = ctx.begin_concurrent()?;
+        pass.set_short();
         let layout = ExecLayout::sequence(state, 1);
+        let enc =
+            Enc { logits: Logits::Last, defer: false, capture: self.dspark.is_some() };
         self.encode_rows(
             ctx,
             &pass,
             &layout,
             scratch,
             token_buf,
-            Logits::Last,
+            enc,
             Some(out_logits),
             0..self.cfg.n_layer,
         )?;
@@ -1690,7 +2397,8 @@ impl Ds4GraphExec {
     }
 
     /// Commits a deferred verify run's accepted prefix from `scratch.verify`
-    /// into `state`'s raw and compressor rings at `pos0`.
+    /// (and DSpark stage support rows when loaded) into `state`'s rings at
+    /// `pos0`.
     #[allow(dead_code)]
     pub(crate) fn commit_rows(
         &self,
@@ -1704,6 +2412,9 @@ impl Ds4GraphExec {
         let cfg = &self.cfg;
         let run = rows::Run { state: &*state, offset, len: rows };
         let pass = ctx.begin_concurrent()?;
+        if rows <= EXACT_ROWS {
+            pass.set_short();
+        }
         for (il, l) in self.layers.iter().enumerate() {
             let ls = &state.layers[il];
             let b = scratch.verify[il].bufs();
@@ -1715,7 +2426,18 @@ impl Ds4GraphExec {
                 d::comp_ring(ctx, &pass, &cg, &ckv, &gate, pos0, rows)?;
             }
         }
-        pass.commit_wait()
+        if let (Some(ds), Some(dsc), Some(dst)) = (&self.dspark, &scratch.ds, &state.ds)
+        {
+            for s in 0..ds.stages.len() {
+                let kv = run.packed(&dsc.kv16[s], cfg.head_dim)?;
+                d::ring_store(ctx, &pass, &kv, &dst.rings[s], pos0, rows)?;
+            }
+        }
+        pass.commit_wait()?;
+        if let Some(dst) = state.ds.as_mut() {
+            dst.note(pos0, rows);
+        }
+        Ok(())
     }
 
     fn encode_exec_layout<'c>(
@@ -1733,14 +2455,18 @@ impl Ds4GraphExec {
             );
         }
         let pass = ctx.begin_concurrent()?;
+        if exec_layout.total_len <= EXACT_ROWS {
+            pass.set_short();
+        }
         pass.set_label("deepseek4 graph batch");
+        let enc = Enc { logits: Logits::All, defer: exec_layout.defer, capture: false };
         self.encode_rows(
             ctx,
             &pass,
             exec_layout,
             sc,
             ids,
-            Logits::All,
+            enc,
             None,
             0..self.cfg.n_layer,
         )?;
@@ -1765,6 +2491,7 @@ impl Ds4GraphExec {
         ensure!(st.pos + m <= st.capacity, "DeepSeek step exceeds cache capacity");
         let n = self.cfg.n_layer;
         let layout = ExecLayout::sequence(st, m);
+        let enc = Enc { logits, defer: false, capture: self.dspark.is_some() };
         if m <= sc.verify_rows {
             let ranges = four_cut_ranges(n);
             let mut pending: Vec<PendingPass<'_>> =
@@ -1773,8 +2500,11 @@ impl Ds4GraphExec {
             let mut tail = Some(tail);
             for (idx, range) in ranges.into_iter().enumerate() {
                 let pass = ctx.begin_concurrent()?;
+                if m <= EXACT_ROWS {
+                    pass.set_short();
+                }
                 self.encode_rows(
-                    ctx, &pass, &layout, sc, &sc.tokens, logits, out_logits, range,
+                    ctx, &pass, &layout, sc, &sc.tokens, enc, out_logits, range,
                 )?;
                 if idx == last_idx {
                     if let Some(f) = tail.take() {
@@ -1800,7 +2530,7 @@ impl Ds4GraphExec {
                 &layout,
                 sc,
                 &sc.tokens,
-                logits,
+                enc,
                 out_logits,
                 il..il + 1,
             )?;
@@ -1832,7 +2562,7 @@ impl Ds4GraphExec {
         layout: &ExecLayout<'_>,
         sc: &Ds4GraphScratch,
         tokens: &Tensor,
-        logits: Logits,
+        enc: Enc,
         out_logits: Option<&Tensor>,
         layers: std::ops::Range<usize>,
     ) -> Result<()> {
@@ -1841,10 +2571,13 @@ impl Ds4GraphExec {
         ensure!((1..=PREFILL_CHUNK).contains(&m), "run of {m} rows");
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?} past {}", cfg.n_layer);
         ensure!(
-            !layout.defer || m <= sc.verify_rows,
+            !enc.defer || m <= sc.verify_rows,
             "deferred verify pass of {m} rows exceeds {}",
             sc.verify_rows
         );
+        let capture = enc.capture && self.dspark.is_some();
+        let cap_rows = m.min(d::WINDOW);
+        let cap = |slot: usize| capture.then_some((slot, m - cap_rows, cap_rows));
         if layers.start == 0 {
             d::embed(ctx, pass, &self.embed, tokens, &sc.h, m)?;
             pass.memory_barrier()?;
@@ -1853,8 +2586,11 @@ impl Ds4GraphExec {
             let l = &self.layers[il];
             // Each HC pre fuses the HC post of the preceding sublayer.
             let prev = (il > 0).then_some(&sc.ffn_out);
-            self.hc_pre(ctx, pass, sc, &l.hc[0], &l.attn_norm, m, prev)?;
-            self.attention(ctx, pass, layout, sc, l, il, layout.defer)?;
+            let slot = self.dspark.as_ref().and_then(|ds| {
+                ds.targets.iter().position(|&t| t + 1 == il).and_then(cap)
+            });
+            self.hc_pre_capture(ctx, pass, sc, &l.hc[0], &l.attn_norm, m, prev, slot)?;
+            self.attention(ctx, pass, layout, sc, l, il, enc.defer)?;
             self.hc_pre(ctx, pass, sc, &l.hc[1], &l.ffn_norm, m, Some(&sc.attn_out))?;
             self.ffn(ctx, pass, sc, l, tokens, m)?;
         }
@@ -1863,7 +2599,290 @@ impl Ds4GraphExec {
         }
         k::hc_post(ctx, pass, &sc.h, &sc.ffn_out, &sc.split, &sc.h, m, cfg.hidden)?;
         pass.memory_barrier()?;
-        self.head(ctx, pass, sc, m, logits, out_logits)
+        if let Some(ds) = self.dspark.as_ref().filter(|_| capture) {
+            let (slot, row0, rows) = cap(ds.targets.len() - 1).expect("capturing");
+            self.capture(ctx, pass, sc, slot, row0, rows)?;
+            pass.memory_barrier()?;
+            let st = layout.runs[0].state;
+            self.encode_seeds(ctx, pass, st, sc, st.pos + row0, rows, enc.defer)?;
+        }
+        self.head(ctx, pass, sc, m, enc.logits, out_logits)
+    }
+
+    fn scheduled_block(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Ds4GraphState,
+        scratch: &Ds4GraphScratch,
+        t: u32,
+        limit: usize,
+    ) -> Result<Vec<u32>> {
+        if limit == 0 || !state.sched.draft_now() {
+            return Ok(Vec::new());
+        }
+        let block = self.propose(ctx, state, scratch, t, limit)?;
+        state.sched.drafted(block.len());
+        Ok(block)
+    }
+
+    fn capture(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Ds4GraphScratch,
+        slot: usize,
+        row0: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let (Some(ds), Some(dsc)) = (&self.dspark, &sc.ds) else { return Ok(()) };
+        d::hc_capture(
+            ctx,
+            pass,
+            &sc.h,
+            &dsc.feat,
+            row0,
+            rows,
+            slot,
+            ds.targets.len(),
+            self.cfg.hidden,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_seeds(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Ds4GraphState,
+        sc: &Ds4GraphScratch,
+        p0: usize,
+        rows: usize,
+        defer: bool,
+    ) -> Result<()> {
+        let (Some(ds), Some(dsc), Some(dst)) = (&self.dspark, &sc.ds, &st.ds) else {
+            return Ok(());
+        };
+        let cfg = &self.cfg;
+        let exact = sc.verify_rows;
+        self.proj(ctx, pass, &[(&ds.main_proj, &dsc.mainx)], &dsc.feat, rows, exact)?;
+        pass.memory_barrier()?;
+        k::rmsnorm(
+            ctx,
+            pass,
+            &dsc.mainx,
+            Some(&ds.main_norm),
+            &dsc.mainx,
+            rows,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        for (s, l) in ds.stages.iter().enumerate() {
+            self.proj(ctx, pass, &[(&l.kv, &dsc.kv)], &dsc.mainx, rows, exact)?;
+            pass.memory_barrier()?;
+            k::rmsnorm(
+                ctx,
+                pass,
+                &dsc.kv,
+                Some(&l.kv_norm),
+                &dsc.kv,
+                rows,
+                cfg.head_dim,
+                cfg.rms_eps,
+            )?;
+            pass.memory_barrier()?;
+            d::kv_store(ctx, pass, &dsc.kv, &dsc.kv16[s], &st.rope_plain, p0, rows)?;
+            if !defer {
+                pass.memory_barrier()?;
+                d::ring_store(ctx, pass, &dsc.kv16[s], &dst.rings[s], p0, rows)?;
+            }
+        }
+        pass.memory_barrier()
+    }
+
+    fn note_seeded(&self, st: &mut Ds4GraphState, m: usize) {
+        let rows = m.min(d::WINDOW);
+        let p0 = st.pos + m - rows;
+        if let Some(ds) = st.ds.as_mut() {
+            ds.note(p0, rows);
+        }
+    }
+
+    /// Proposes up to `limit` DSpark draft tokens following `t` from the
+    /// seeded support rows (matching `Ds4Model::propose`). Waits for the GPU.
+    #[allow(dead_code)]
+    pub(crate) fn propose(
+        &self,
+        ctx: &MetalContext,
+        st: &Ds4GraphState,
+        sc: &Ds4GraphScratch,
+        t: u32,
+        limit: usize,
+    ) -> Result<Vec<u32>> {
+        let (Some(ds), Some(dsc), Some(dst)) = (&self.dspark, &sc.ds, &st.ds) else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 || st.pos == 0 || dst.end != Some(st.pos) {
+            return Ok(Vec::new());
+        }
+        let cfg = &self.cfg;
+        let n = ds.block;
+        let pos0 = st.pos;
+        ensure!(pos0 + n <= st.capacity, "drafting past the state's capacity");
+        let mut emb = vec![ds.noise; n];
+        emb[0] = t;
+        write_words(&dsc.emb_tok, &emb)?;
+        write_words(&dsc.toks, &[t])?;
+        let pass = ctx.begin_concurrent()?;
+        pass.set_short();
+        d::embed(ctx, &pass, &self.embed, &dsc.emb_tok, &sc.h, n)?;
+        pass.memory_barrier()?;
+        for (s, l) in ds.stages.iter().enumerate() {
+            let prev = (s > 0).then_some(&sc.ffn_out);
+            self.hc_pre(ctx, &pass, sc, &l.hc[0], &l.attn_norm, n, prev)?;
+            self.draft_attention(
+                ctx,
+                &pass,
+                sc,
+                l,
+                &dst.rings[s],
+                &st.rope_plain,
+                pos0,
+                n,
+                dst.lo,
+            )?;
+            self.hc_pre(ctx, &pass, sc, &l.hc[1], &l.ffn_norm, n, Some(&sc.attn_out))?;
+            self.ffn(ctx, &pass, sc, l, &dsc.emb_tok, n)?;
+        }
+        k::hc_post(ctx, &pass, &sc.h, &sc.ffn_out, &sc.split, &sc.h, n, cfg.hidden)?;
+        pass.memory_barrier()?;
+        let exact = sc.verify_rows;
+        k::rmsnorm(ctx, &pass, &sc.h, None, &sc.flat, n, cfg.hc_dim(), cfg.rms_eps)?;
+        pass.memory_barrier()?;
+        self.proj(ctx, &pass, &[(&ds.hc_head.fn_w, &sc.opre)], &sc.flat, n, exact)?;
+        pass.memory_barrier()?;
+        d::out_collapse(
+            ctx,
+            &pass,
+            &sc.opre,
+            &ds.hc_head.scale,
+            &ds.hc_head.base,
+            &sc.h,
+            &sc.hidden,
+            n,
+            cfg.hidden,
+            cfg.hc_eps,
+        )?;
+        pass.memory_barrier()?;
+        k::rmsnorm(
+            ctx,
+            &pass,
+            &sc.hidden,
+            Some(&ds.norm),
+            &sc.hidden_norm,
+            n,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        self.proj(
+            ctx,
+            &pass,
+            &[(&self.output, &sc.logits)],
+            &sc.hidden_norm,
+            n,
+            exact,
+        )?;
+        pass.memory_barrier()?;
+        let rank = ds.w1.cols;
+        let state = dsc.fvec.view(cfg.hidden, &[rank])?;
+        let greedy = SamplingParams::greedy();
+        for i in 0..n {
+            let hid = sc.hidden.view(i * cfg.hidden, &[cfg.hidden])?;
+            d::markov_prep(
+                ctx, &pass, &ds.w1, &dsc.toks, i, &hid, &dsc.fvec, cfg.hidden,
+            )?;
+            pass.memory_barrier()?;
+            let conf = dsc.conf.view(i, &[1])?;
+            k::gemv(ctx, &pass, &ds.conf, &dsc.fvec, &conf, 1)?;
+            k::gemv(ctx, &pass, &ds.w2, &state, &dsc.mscore, 1)?;
+            pass.memory_barrier()?;
+            let logits = sc.logits.view(i * cfg.vocab, &[cfg.vocab])?;
+            k::add(ctx, &pass, &logits, &dsc.mscore, &dsc.scores, cfg.vocab)?;
+            pass.memory_barrier()?;
+            let out = dsc.toks.view(i + 1, &[1])?;
+            sample_f32(ctx, &pass, &dsc.scores, &sc.sampler, &greedy, 0, &out)?;
+            pass.memory_barrier()?;
+        }
+        pass.commit_wait()?;
+        let toks = dsc.toks.to_u32()?;
+        let conf = dsc.conf.to_f32()?;
+        Ok((0..n.min(limit))
+            .take_while(|&i| 1.0 / (1.0 + (-conf[i]).exp()) >= ds.threshold)
+            .map(|i| toks[i + 1])
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_attention(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Ds4GraphScratch,
+        l: &LayerW,
+        ring: &Tensor,
+        table: &Tensor,
+        pos0: usize,
+        n: usize,
+        lo: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let exact = sc.verify_rows;
+        self.proj(ctx, pass, &[(&l.q_a, &sc.qr), (&l.kv, &sc.kv)], &sc.xn, n, exact)?;
+        pass.memory_barrier()?;
+        k::rmsnorm(
+            ctx,
+            pass,
+            &sc.qr,
+            Some(&l.q_a_norm),
+            &sc.qr,
+            n,
+            cfg.q_lora,
+            cfg.rms_eps,
+        )?;
+        k::rmsnorm(
+            ctx,
+            pass,
+            &sc.kv,
+            Some(&l.kv_norm),
+            &sc.kv,
+            n,
+            cfg.head_dim,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        self.proj(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, n, exact)?;
+        d::kv_store(ctx, pass, &sc.kv, &sc.kv_run, table, pos0, n)?;
+        pass.memory_barrier()?;
+        let raw = RawWindow { at: Some(pos0 + n - 1), window: d::WINDOW + n, lo };
+        let fuse = d::PromptFuse { table, t0: pos0, eps: cfg.rms_eps };
+        d::attend_fused_raw(
+            ctx,
+            pass,
+            &sc.q,
+            &sc.kv_run,
+            ring,
+            CompRows::None,
+            &l.sinks,
+            &sc.heads,
+            n,
+            cfg.n_head,
+            pos0,
+            raw,
+            fuse,
+        )?;
+        pass.memory_barrier()?;
+        self.grouped_out(ctx, pass, sc, l, n, false)
     }
 
     /// `y_s = w_s x` for `m` rows: exact `GemvMode::R2` chunks up to
@@ -1930,6 +2949,23 @@ impl Ds4GraphExec {
         m: usize,
         post: Option<&Tensor>,
     ) -> Result<()> {
+        self.hc_pre_capture(ctx, pass, sc, hc, norm, m, post, None)
+    }
+
+    /// [`Self::hc_pre`], capturing DSpark's target features (`(slot, row0,
+    /// rows)`) once the previous sublayer's post has been applied.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_pre_capture(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Ds4GraphScratch,
+        hc: &HcW,
+        norm: &Tensor,
+        m: usize,
+        post: Option<&Tensor>,
+        capture: Option<(usize, usize, usize)>,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let post = post.map(|block| (block, &sc.split));
         k::hc_post_mix(
@@ -1943,6 +2979,9 @@ impl Ds4GraphExec {
             cfg.hidden,
         )?;
         pass.memory_barrier()?;
+        if let Some((slot, row0, rows)) = capture {
+            self.capture(ctx, pass, sc, slot, row0, rows)?;
+        }
         k::hc_pre2(
             ctx,
             pass,
@@ -2711,6 +3750,10 @@ pub(crate) struct Ds4GraphState {
     score_cap: usize,
     rope_plain: Tensor,
     rope_yarn: Tensor,
+    ds: Option<GraphDsState>,
+    spec: Option<(usize, usize, Vec<u32>)>,
+    spec_k: usize,
+    sched: DsparkSchedule,
 }
 
 impl Ds4GraphState {
@@ -2751,6 +3794,10 @@ impl Ds4GraphState {
             score_cap,
             rope_plain,
             rope_yarn,
+            ds: None,
+            spec: None,
+            spec_k: 0,
+            sched: DsparkSchedule::default(),
         })
     }
 
@@ -2792,25 +3839,46 @@ impl Ds4GraphState {
         self.pos
     }
 
-    /// Advances the position cursor after a committed GPU pass.
+    /// Advances the position cursor after a committed GPU pass (recording
+    /// seeded DSpark support rows when active).
     pub(crate) fn advance(&mut self, n: usize) {
+        if let Some(ds) = self.ds.as_mut() {
+            ds.note(self.pos, n);
+        }
         self.pos += n;
     }
 
     /// Resets the state to position 0.
     pub(crate) fn reset(&mut self) -> Result<()> {
         self.pos = 0;
+        self.spec = None;
+        self.sched = DsparkSchedule::default();
+        if let Some(ds) = self.ds.as_mut() {
+            ds.invalidate();
+        }
         Ok(())
     }
 
     /// Clamps the position cursor back to `pos`.
     pub(crate) fn truncate(&mut self, pos: usize) {
+        if pos < self.pos {
+            self.spec = None;
+            if let Some(ds) = self.ds.as_mut() {
+                ds.invalidate();
+            }
+        }
         self.pos = self.pos.min(pos);
     }
 
     /// Rewinds the position cursor to `pos` (failing if `pos > self.pos`).
     pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
         ensure!(pos <= self.pos, "cannot rollback from {} to {pos}", self.pos);
+        if pos < self.pos {
+            self.spec = None;
+            if let Some(ds) = self.ds.as_mut() {
+                ds.invalidate();
+            }
+        }
         self.pos = pos;
         Ok(())
     }
@@ -2868,6 +3936,7 @@ impl Ds4GraphState {
             + self.scores.byte_len()
             + self.rope_plain.byte_len()
             + self.rope_yarn.byte_len()
+            + self.ds.as_ref().map_or(0, GraphDsState::bytes)
     }
 
     /// Clones all raw and compressor rings at `self.pos`.
@@ -2909,6 +3978,10 @@ impl Ds4GraphState {
             host_copy(src, dst, src.byte_len());
         }
         self.pos = snapshot.pos;
+        self.spec = None;
+        if let Some(ds) = self.ds.as_mut() {
+            ds.invalidate();
+        }
         Ok(())
     }
 
@@ -3053,6 +4126,10 @@ pub(crate) struct Ds4GraphScratch {
     pub(crate) session_samplers: Vec<SamplerScratch>,
     pub(crate) next_token: Tensor,
     pub(crate) draws: Tensor,
+    pub(crate) spec_tokens: Tensor,
+    draft_dists: Option<DraftDists>,
+    copy_drafts: Vec<u32>,
+    ds: Option<GraphDsScratch>,
     verify: Vec<VerifyBufs>,
     xb: Tensor,
     qrb: Tensor,
@@ -3067,7 +4144,17 @@ impl Ds4GraphScratch {
     /// Allocates reusable scratch sized for `exec`.
     pub(crate) fn new(ctx: &MetalContext, exec: &Ds4GraphExec) -> Result<Self> {
         let separate = separate_gate_up(exec.layers.iter().map(|l| l.gate.ty));
-        Self::new_with_verify(ctx, &exec.cfg, separate, exec.verify_max_rows)
+        let mut sc = Self::new_with_verify(
+            ctx,
+            &exec.cfg,
+            separate,
+            exec.verify_max_rows,
+            exec.dspark.is_some(),
+        )?;
+        if let Some(ds) = &exec.dspark {
+            sc.ds = Some(ds.new_scratch(ctx, &exec.cfg)?);
+        }
+        Ok(sc)
     }
 
     fn new_with_verify(
@@ -3075,6 +4162,7 @@ impl Ds4GraphScratch {
         cfg: &Config,
         separate: bool,
         verify_rows: usize,
+        with_draft_dists: bool,
     ) -> Result<Self> {
         ensure!(
             (EXACT_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
@@ -3132,6 +4220,12 @@ impl Ds4GraphScratch {
             session_samplers: Vec::new(),
             next_token: u(2)?,
             draws: u(verify_rows)?,
+            spec_tokens: u(verify_rows)?,
+            draft_dists: with_draft_dists
+                .then(|| DraftDists::new(ctx, verify_rows - 1))
+                .transpose()?,
+            copy_drafts: Vec::new(),
+            ds: None,
             verify: (0..cfg.n_layer)
                 .map(|_| VerifyBufs::new(ctx, cfg, verify_rows))
                 .collect::<Result<_>>()?,

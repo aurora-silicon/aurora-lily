@@ -114,7 +114,7 @@ pub fn pipeline_may_activate_for(
 /// GPU<->ANE prefill pipelining given the current environment and Borealis
 /// external interop capabilities. Used by GGUF memory planning to reserve
 /// pipeline scratch before sizing `max_ane_bytes`.
-pub(super) fn pipeline_may_activate(ctx: &MetalContext) -> bool {
+pub(crate) fn pipeline_may_activate(ctx: &MetalContext) -> bool {
     let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
     let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
     let env_pipeline = std::env::var("LILY_ANE_PIPELINE").ok();

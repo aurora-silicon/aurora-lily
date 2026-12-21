@@ -39,15 +39,34 @@ use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
 use rayon::prelude::*;
 
+use crate::dflash2::{
+    DFlash2Config, DFlash2Scratch, DFlash2Snapshot, DFlash2State, DFlash2Weights,
+    DrafterKind, HybridDrafter, dflash2_dir_from_env, resolve_dflash2_pack,
+};
+use crate::engine::batch::StepSync;
 use crate::engine::cache::blit_tensors;
+use crate::engine::draft_vocab::{
+    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
+};
+use crate::engine::memory::{
+    auto_gguf_memory_limit, available_memory, cap_limit_to_working_set, physical_memory,
+};
 use crate::engine::ngram::{self, NgramHasher, NgramTable, PagedTable, StagedRows};
+use crate::engine::proposals::queue_draft;
 use crate::engine::{
-    BatchRow, CountsSlot, PrefixVisitor, Segment, checkpoint, expect_layout_end, rows,
-    scheduling,
+    BatchRow, CountsSlot, LoadOptions, PrefixVisitor, Segment, checkpoint,
+    expect_layout_end, rows, scheduling,
 };
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
+};
+#[cfg(target_os = "linux")]
+use crate::kernels::attention::{
+    GQA_FOLD_MIN_CONTEXT, SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows,
+    q_norm_rope_split_rows, sdpa_rows_split, sdpa_rows_split_nvfp4, sdpa_rows_split_q8,
+    sdpa_rows_split_q8_scratch_numel, sdpa_rows_split_scratch_numel,
+    sdpa_verify_q8_gated,
 };
 use crate::kernels::attention::{
     Kv, KvCache, KvFormat, k_norm_rope_scatter_decode, kv_dequant_nvfp4, kv_dequant_q8,
@@ -55,17 +74,16 @@ use crate::kernels::attention::{
     sdpa_decode_split64_bf16_gated, sdpa_prefill, sdpa_split64_scratch_splits,
     split_q_gate,
 };
-#[cfg(target_os = "linux")]
-use crate::kernels::attention::{
-    SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows, q_norm_rope_split_rows,
-    sdpa_rows_split, sdpa_rows_split_nvfp4, sdpa_rows_split_q8,
-    sdpa_rows_split_q8_scratch_numel, sdpa_rows_split_scratch_numel,
+use crate::kernels::dflash2::{
+    fill_block_ids_u32, pack_aux_bf16, pack_aux_hc_mean_bf16,
 };
-use crate::kernels::elementwise::{gather_row_bf16, sigmoid_mul_bf16};
+use crate::kernels::elementwise::{
+    ARGMAX_GROUPS, add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
+};
 use crate::kernels::gdn::{
     GDN_HEAD_DIM, GDN_STATE_DTYPE, GdnChunkStaging, GdnGate, GdnRegscanStaging,
-    conv1d_prefill, conv1d_step, gated_rmsnorm, gdn_chunk_staging_shapes,
-    gdn_prefill_mid, gdn_step_gated_fused,
+    conv_window_rollback, conv_window_rollback_if_lt, conv1d_prefill, conv1d_step,
+    gated_rmsnorm, gdn_chunk_staging_shapes, gdn_prefill_mid, gdn_step_gated_fused,
 };
 use crate::kernels::hc::{
     HC_FUSED_MAX_ROWS, fused_read_supported, hc_broadcast_bf16, hc_inject_bf16,
@@ -77,18 +95,33 @@ use crate::kernels::ple;
 use crate::kernels::qsa::{self, INDEXER_D, SparseAttnRoute, SparseSplitScratch};
 use crate::kernels::qwen_gguf::{
     GEMV_MAX_ROWS, GEMV_MAX_ROWS_WIDE, HcInjectTarget, QWeight, dequant_bf16,
-    hc_read_gguf, use_g16_kernels,
+    g16_verify_enabled, gemv_supports_wide, hc_read_gguf, moe_verify_grouped_supports,
+    use_g16_kernels, use_g16_moe,
 };
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
+    draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
+};
 use crate::kernels::skinny;
-use crate::kernels::{Pos, Rope};
+use crate::kernels::spec::{
+    SLOT_ACCEPTED, SLOT_KEEP, copy_row, ctrl_word, ctrl_words, slot_block, slot_count,
+    slot_pos, spec_accept,
+};
+use crate::kernels::{Arg, Pos, Rope};
+#[cfg(target_os = "linux")]
+use crate::metal::DetachedPass;
 use crate::metal::{
-    BlitCopy, Buffer, ComputePass, GpuBuffer, MetalContext, PendingPass,
+    BlitCopy, Buffer, ComputePass, EncodedPass, GpuBuffer, MetalContext, PendingPass,
 };
 use crate::moe_ffn::{
     DecodeMoeIo, MoeDims, MoeScratch, PrefillMoeIo, PrefillMoeScratch, decode_moe,
-    embed_rows, gguf_project_sets, linear_gemv, linear_gemv_sets, prefill_moe,
-    prefix_rows, project_mat, project_stack_or_slices,
+    embed_rows, gguf_gemv_sets, gguf_project_sets, linear_gemv, linear_gemv_sets,
+    prefill_moe, prefix_rows, project_mat, project_stack_or_slices,
+};
+#[cfg(target_os = "linux")]
+use crate::qwen4exp::ane_prefill::{
+    AneProjState, PrefillStepPlan, Qwen4AnePrefill, pipeline_may_activate,
+    plan_ane_pipeline_step,
 };
 use crate::qwen4exp::config::{GateAct, LayerType, PleConfig, Qwen4ExpConfig};
 use crate::qwen4exp::gguf::{
@@ -96,6 +129,10 @@ use crate::qwen4exp::gguf::{
     validate_schema,
 };
 use crate::safetensors::Checkpoint;
+use crate::spec::accept::RollbackState;
+use crate::spec::control::{
+    NARROW_COPY, adaptive_depth_env, dflash2_hybrid_env, gate_mtp_proposals,
+};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{GgufLinear, LinearWeights, MlpWeights, MoeWeights, QuantWeights};
 
@@ -114,6 +151,21 @@ pub(crate) const PREFILL_CHUNK: usize = 4096;
 
 /// Queries per sparse-attention sub-batch during prefill.
 pub(crate) const QSA_QUERY_BATCH: usize = 256;
+
+/// Most draft tokens a speculative step may verify at once (up to 16 rows
+/// including the pending token, matching wide verbatim `ContextCopy` bursts).
+pub(crate) const MAX_DRAFTS: usize = 15;
+
+/// Cache rows a session reserves past its context for speculative lookahead.
+pub(crate) const LOOKAHEAD: usize = 2 * MAX_DRAFTS + 2;
+
+/// Maximum rows computed per sub-batch when returning `Logits::All`.
+const LOGITS_ALL_CHUNK: usize = 64;
+
+/// Per-position minimum confidence for the MTP draft gate (mirrors
+/// `src/qwen4exp/spec.rs`).
+const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] =
+    [0.0, 0.4, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3];
 
 /// Row count up to which batched passes use the concurrent encoder.
 const CONCURRENT_ROWS_MAX: usize = 16;
@@ -182,8 +234,178 @@ fn attn_layer_bytes(
         + block_key_rows(capacity, cfg.indexer.compress_ratio) * INDEXER_D * 2
 }
 
+/// Which rows' logits a forward step computes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Logits {
+    None,
+    Last,
+    All,
+}
+
+/// Which mode a batched pass runs after its decoder layers.
+#[derive(Clone, Copy)]
+enum BatchMode<'p> {
+    Prefill { logits: Logits, dflash2_tail: usize },
+    Verify { params: &'p SamplingParams, step0: usize },
+}
+
+/// Where a batched attention pass runs: host position, or a GPU-supplied
+/// position word plus the `(block, count)` words written by `spec_accept`.
+#[derive(Clone, Copy)]
+struct AttnPos<'t> {
+    pos: Pos<'t>,
+    block: Option<(&'t Tensor, &'t Tensor)>,
+}
+
+impl<'t> AttnPos<'t> {
+    fn host(pos: usize) -> Self {
+        Self { pos: Pos::host(pos), block: None }
+    }
+
+    fn gpu(
+        pos: &'t Tensor,
+        min: usize,
+        max: usize,
+        block: &'t Tensor,
+        count: &'t Tensor,
+    ) -> Self {
+        Self { pos: Pos::gpu(pos, min, max), block: Some((block, count)) }
+    }
+}
+
+/// Per-layer verify rollback capture (mid-state copies or Linux replay mode).
+struct Capture {
+    mid: Option<Tensor>,
+    #[cfg(target_os = "linux")]
+    state_before: Option<(Tensor, Tensor)>,
+    conv_in: Tensor,
+    ple_conv_in: Option<Tensor>,
+}
+
+#[cfg(target_os = "linux")]
+struct VerifyAhead {
+    pass: DetachedPass,
+    pos: usize,
+    conv_slot: usize,
+    m: usize,
+    params: SamplingParams,
+    step0: usize,
+    begun: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct SpecAhead {
+    drawn: Option<(SamplingParams, usize)>,
+    verify: Vec<VerifyAhead>,
+}
+
+fn has_narrow_head(cfg: &Qwen4ExpConfig) -> bool {
+    cfg.vocab_size == QWEN38_VOCAB
+}
+
+fn draft_gate_env() -> bool {
+    cfg!(target_os = "linux") && crate::spec::control::draft_gate_env()
+}
+
+fn gate_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
+    gate_mtp_proposals(tokens, probs, &DRAFT_MIN_PROB)
+}
+
+fn head_rows(w: &LinearWeights, start: usize, rows: usize) -> Result<LinearWeights> {
+    Ok(match w {
+        LinearWeights::Affine(q) => LinearWeights::Affine(q.view_rows(start, rows)?),
+        LinearWeights::Gguf(g) => {
+            ensure!(g.parts.len() == 1, "an LM head of {} parts", g.parts.len());
+            let p = &g.parts[0];
+            ensure!(start + rows <= p.rows, "rows past the LM head");
+            let mut v = p.clone();
+            v.t = p.t.view(start * p.row_bytes, &[rows * p.row_bytes])?;
+            v.rows = rows;
+            LinearWeights::Gguf(GgufLinear { parts: vec![v] })
+        }
+    })
+}
+
+fn spec_profiling() -> bool {
+    std::env::var_os("LILY_PROFILE").is_some()
+}
+
+/// GPU end time of the last speculative draft pass (`LILY_PROFILE` only).
+static DRAFT_GPU_END: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+
+#[allow(clippy::too_many_arguments)]
+fn draft_draw(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    s: &Qwen4ExpGraphScratch,
+    sp: &SpecScratch,
+    params: &SamplingParams,
+    step: usize,
+    i: usize,
+    gated: bool,
+) -> Result<()> {
+    let out = sp.draft_tokens.view(i, &[1])?;
+    if !gated {
+        let dist = sp.dists.slot(i)?;
+        return sample_draft_f32(
+            ctx, pass, logits, &s.sampler, params, step, &out, &dist,
+        );
+    }
+    sample_draft_prob_f32(
+        ctx,
+        pass,
+        logits,
+        &s.sampler,
+        params,
+        step,
+        &out,
+        &sp.dists.slot(i)?,
+        &sp.draft_probs.view(i, &[1])?,
+        &sp.prob_sums,
+    )
+}
+
+fn kv_format_from_env() -> Result<Option<KvFormat>> {
+    std::env::var("LILY_KV_CACHE").ok().map(|v| v.parse()).transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_ane_driver_key() -> Option<String> {
+    let devs = crate::ane::probe_devices().ok()?;
+    let dev = devs.into_iter().find(|d| {
+        d.abi_version == crate::ane::DRM_ANE_ABI_V3
+            && d.supports_h16_in_place()
+            && d.wedged != Some(true)
+            && crate::ane_hwx::AneTarget::from_chip_family(d.chip_family).is_ok()
+    })?;
+    Some(format!(
+        "{}-{}-{}.{}-{}-{:x}",
+        dev.driver_name,
+        dev.chip_family,
+        dev.drm_major,
+        dev.drm_minor,
+        dev.abi_version,
+        dev.cap_flags,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn prefill_pipeline_scratch_budget_bytes(
+    cfg: &Qwen4ExpConfig,
+    prefill_chunk: usize,
+) -> u64 {
+    crate::qwen4exp::model::prefill_pipeline_scratch_budget_bytes(
+        cfg,
+        prefill_chunk,
+        false,
+    )
+}
+
 fn compute_session_bytes(
     cfg: &Qwen4ExpConfig,
+    mtp: bool,
     kv_format: KvFormat,
     capacity: usize,
     checkpoints: usize,
@@ -191,7 +413,7 @@ fn compute_session_bytes(
     let capacity = round_capacity(capacity)?;
     let count =
         |kind: LayerType| cfg.layer_types.iter().filter(|t| **t == kind).count();
-    let attn_layers = count(LayerType::FullAttention);
+    let attn_layers = count(LayerType::FullAttention) + usize::from(mtp);
     let caches = attn_layers * attn_layer_bytes(cfg, kv_format, capacity);
     let state = cfg.linear_num_value_heads
         * GDN_HEAD_DIM
@@ -203,20 +425,47 @@ fn compute_session_bytes(
         .ple
         .as_ref()
         .map_or(0, |p| cfg.hc_width() * p.conv_state_len() * DType::BF16.size());
+    let hidden = if mtp { cfg.hc_width() * DType::BF16.size() } else { 0 };
     let gdn_layers = count(LayerType::LinearAttention);
-    let live = caches + gdn_layers * (state + 2 * conv) + 2 * ple;
-    let snapshot = gdn_layers * (state + conv) + ple;
+    let live = caches + gdn_layers * (state + 2 * conv) + 2 * ple + hidden;
+    let snapshot = gdn_layers * (state + conv) + ple + hidden;
     Ok((live + checkpoints * snapshot) as u64)
 }
 
 fn compute_session_peak(
     cfg: &Qwen4ExpConfig,
+    mtp: bool,
     kv_format: KvFormat,
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
-    Ok(compute_session_bytes(cfg, kv_format, capacity, checkpoints)?
+    Ok(compute_session_bytes(cfg, mtp, kv_format, capacity, checkpoints)?
         + attn_layer_bytes(cfg, kv_format, round_capacity(capacity)?) as u64)
+}
+
+fn compute_longest_context(
+    cfg: &Qwen4ExpConfig,
+    mtp: bool,
+    kv_format: KvFormat,
+    cap: usize,
+    room: u64,
+    checkpoints: usize,
+) -> Result<usize> {
+    let peak = |context: usize| {
+        compute_session_peak(
+            cfg,
+            mtp,
+            kv_format,
+            (context + LOOKAHEAD).min(MAX_SEQ),
+            checkpoints,
+        )
+    };
+    let mut context = cap;
+    while context > 4096 && peak(context)? > room {
+        let capacity = round_capacity(context + LOOKAHEAD)?;
+        context = capacity.saturating_sub(CAPACITY_STEP + LOOKAHEAD).max(4096);
+    }
+    Ok(context)
 }
 
 fn moe_dims(cfg: &Qwen4ExpConfig) -> MoeDims {
@@ -471,6 +720,22 @@ struct LayerW {
     mixer: MixerW,
     mlp_hc: HcW,
     ffn: Box<MoeWeights>,
+}
+
+struct MtpW {
+    norm_embedding: Tensor,
+    norm_hidden: Tensor,
+    fc_embedding: LinearWeights,
+    fc_hidden: LinearWeights,
+    layer: LayerW,
+    mixer: HcW,
+    lm_head: Option<LinearWeights>,
+}
+
+impl MtpW {
+    fn head<'a>(&'a self, trunk: &'a LinearWeights) -> &'a LinearWeights {
+        self.lm_head.as_ref().unwrap_or(trunk)
+    }
 }
 
 // --- GGUF loading helpers (reversing llama.cpp qwen4exp layout) ------------
@@ -1131,6 +1396,71 @@ impl GgufLoader<'_> {
             )?,
         })
     }
+
+    fn mtp(&self, il: usize) -> Result<MtpW> {
+        let b = format!("blk.{il}.");
+        let h = self.cfg.hidden_size;
+        let eh = self.m.q(&format!("{b}nextn.eh_proj.weight"))?;
+        ensure!(
+            eh.cols == 2 * h && eh.rows == h,
+            "eh_proj is [{}, {}]",
+            eh.rows,
+            eh.cols
+        );
+        let half = eh.ty.row_bytes(h)?;
+        let column_view = |at: usize| -> Result<LinearWeights> {
+            Ok(LinearWeights::Gguf(GgufLinear {
+                parts: vec![QWeight {
+                    t: eh.t.view(at, &[eh.t.numel() - at])?,
+                    ty: eh.ty,
+                    cols: h,
+                    rows: h,
+                    row_bytes: eh.row_bytes,
+                    layout: eh.layout,
+                    mlx: None,
+                }],
+            }))
+        };
+        let d = |suffix: &str| format!("{b}{suffix}");
+        let names = LayerNames {
+            attn_norm: d("hc_attn_norm.weight"),
+            q: d("attn_q.weight"),
+            k: d("attn_k.weight"),
+            v: d("attn_v.weight"),
+            o: d("attn_output.weight"),
+            q_norm: d("attn_q_norm.weight"),
+            k_norm: d("attn_k_norm.weight"),
+            ffn_norm: d("hc_ffn_norm.weight"),
+            router: d("ffn_gate_inp.weight"),
+            gate_exps: d("ffn_gate_exps.weight"),
+            up_exps: d("ffn_up_exps.weight"),
+            down_exps: d("ffn_down_exps.weight"),
+        };
+        let layer = LayerW {
+            ple: None,
+            attn_hc: self.hc(&b, "hc_attn", true)?,
+            mixer: MixerW::Attn(Box::new(self.attn(&b, &names)?)),
+            mlp_hc: self.hc(&b, "hc_ffn", true)?,
+            ffn: self.ffn(&b, &names)?,
+        };
+        Ok(MtpW {
+            norm_embedding: unfold_norm(
+                self.ctx,
+                self.g,
+                &format!("{b}nextn.enorm.weight"),
+            )?,
+            norm_hidden: unfold_norm(
+                self.ctx,
+                self.g,
+                &format!("{b}nextn.hnorm.weight"),
+            )?,
+            fc_embedding: column_view(0)?,
+            fc_hidden: column_view(half)?,
+            layer,
+            mixer: self.hc(&b, "nextn.hc_head", false)?,
+            lm_head: None,
+        })
+    }
 }
 
 // --- session state & snapshots ---------------------------------------------
@@ -1252,10 +1582,28 @@ fn clone_tensors(ctx: &MetalContext, sources: &[&Tensor]) -> Result<Vec<Tensor>>
     Ok(copies)
 }
 
+struct MtpState {
+    layer: LayerState,
+    hidden: Tensor,
+}
+
+struct SpecPending {
+    pos_before: usize,
+    hist_before: Option<[u32; 2]>,
+    tokens: Vec<u32>,
+    sampled: Vec<u32>,
+    uses_penalties: bool,
+    chain: usize,
+    verified_dflash2: bool,
+    drafted_dflash2: bool,
+    verify_gpu_end: Option<f64>,
+}
+
 fn recurrent_layout<'t>(
     pos: usize,
     gdn: impl Iterator<Item = (&'t Tensor, &'t Tensor)>,
     ple: Option<([u32; 2], &'t Tensor)>,
+    mtp_hidden: Option<&'t Tensor>,
 ) -> Vec<Segment> {
     let mut out = vec![Segment::Bytes((pos as u64).to_le_bytes().to_vec())];
     for (state, window) in gdn {
@@ -1268,17 +1616,25 @@ fn recurrent_layout<'t>(
         out.push(Segment::Bytes(bytes));
         out.push(Segment::tensor(window));
     }
+    if let Some(hidden) = mtp_hidden {
+        out.push(Segment::tensor(hidden));
+    }
     out
 }
 
 /// Recurrent snapshot of a [`Qwen4ExpGraphState`]: GDN states, GDN conv
-/// windows, and optional PLE hash history + conv window.
+/// windows, optional PLE hash history + conv window, optional MTP hidden, and
+/// optional DFlash2 sliding KV rings.
 #[derive(Clone)]
 pub(crate) struct Qwen4ExpGraphSnapshot {
     pos: usize,
     gdn_states: Vec<Tensor>,
     gdn_windows: Vec<Tensor>,
     ple: Option<([u32; 2], Tensor)>,
+    mtp_hidden: Option<Tensor>,
+    dflash2: Option<DFlash2Snapshot>,
+    hybrid_mtp_valid: bool,
+    draft_vocab: DraftVocab,
 }
 
 impl Qwen4ExpGraphSnapshot {
@@ -1290,21 +1646,27 @@ impl Qwen4ExpGraphSnapshot {
         self.gdn_states.iter().map(Tensor::byte_len).sum::<usize>()
             + self.gdn_windows.iter().map(Tensor::byte_len).sum::<usize>()
             + self.ple.as_ref().map_or(0, |(_, w)| w.byte_len())
+            + self.mtp_hidden.as_ref().map_or(0, Tensor::byte_len)
+            + self.dflash2.as_ref().map_or(0, DFlash2Snapshot::bytes)
     }
 
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dflash2.is_none(),
+            "sessions with DFlash2 do not persist to the disk tier"
+        );
         Ok(recurrent_layout(
             self.pos,
             self.gdn_states.iter().zip(&self.gdn_windows),
             self.ple.as_ref().map(|(h, w)| (*h, w)),
+            self.mtp_hidden.as_ref(),
         ))
     }
 }
 
-/// Per-session KV caches, indexer keys, GDN recurrent states, and PLE state
-/// for [`Qwen4ExpGraphExec`].
+/// Per-session KV caches, indexer keys, GDN recurrent states, PLE state, MTP
+/// draft state, and DFlash2 sliding KV rings for [`Qwen4ExpGraphExec`].
 pub(crate) struct Qwen4ExpGraphState {
-    #[allow(dead_code)]
     id: u64,
     pub(crate) pos: usize,
     pub(crate) capacity: usize,
@@ -1313,6 +1675,15 @@ pub(crate) struct Qwen4ExpGraphState {
     layers: Vec<LayerState>,
     conv_slot: usize,
     ple: Option<PleState>,
+    mtp: Option<MtpState>,
+    dflash2: Option<DFlash2State>,
+    hybrid: Option<HybridDrafter>,
+    last_draft_dflash2: bool,
+    last_verified_dflash2: bool,
+    spec: Option<SpecPending>,
+    #[cfg(target_os = "linux")]
+    ahead: SpecAhead,
+    draft_vocab: DraftVocab,
     kv_format: KvFormat,
     kv_heads: usize,
     head_dim: usize,
@@ -1320,6 +1691,13 @@ pub(crate) struct Qwen4ExpGraphState {
 }
 
 impl Qwen4ExpGraphState {
+    fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        self.hybrid.as_ref().is_none_or(|h| h.active() == DrafterKind::DFlash2)
+    }
+
     pub(crate) fn position(&self) -> usize {
         self.pos
     }
@@ -1343,6 +1721,24 @@ impl Qwen4ExpGraphState {
         if let Some(ple) = &mut self.ple {
             ple.reset();
         }
+        if let Some(mtp) = &self.mtp {
+            mtp.hidden.zero_fill();
+        }
+        if let Some(df) = &self.dflash2 {
+            df.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.spec = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.ahead.drawn = None;
+            self.ahead.verify.clear();
+        }
+        self.draft_vocab = Default::default();
         self.pos = 0;
         self.rope_delta = 0;
         self.conv_slot = 0;
@@ -1374,7 +1770,8 @@ impl Qwen4ExpGraphState {
 
     fn cache_bytes(&self, capacity: usize) -> usize {
         let attn_layers =
-            self.layers.iter().filter(|l| matches!(l, LayerState::Attn { .. })).count();
+            self.layers.iter().filter(|l| matches!(l, LayerState::Attn { .. })).count()
+                + usize::from(self.mtp.is_some());
         let per_token =
             2 * self.kv_heads * self.kv_format.row_bytes(self.head_dim) + INDEXER_D * 2;
         let blocks = block_key_rows(capacity, self.ratio) * INDEXER_D * 2;
@@ -1395,7 +1792,9 @@ impl Qwen4ExpGraphState {
             })
             .sum();
         let ple = self.ple.as_ref().map_or(0, |p| 2 * p.conv_windows[0].byte_len());
-        recurrent + ple + self.cache_bytes(self.capacity)
+        let mtp = self.mtp.as_ref().map_or(0, |m| m.hidden.byte_len());
+        let dflash2 = self.dflash2.as_ref().map_or(0, DFlash2State::bytes);
+        recurrent + ple + mtp + dflash2 + self.cache_bytes(self.capacity)
     }
 
     fn grow_attn(
@@ -1452,11 +1851,16 @@ impl Qwen4ExpGraphState {
             self.grow_attn(ctx, lstate, capacity)?;
         }
         self.layers = layers;
+        if let Some(mut mtp) = self.mtp.take() {
+            self.grow_attn(ctx, &mut mtp.layer, capacity)?;
+            self.mtp = Some(mtp);
+        }
         self.capacity = capacity;
         Ok(())
     }
 
     pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<Qwen4ExpGraphSnapshot> {
+        ensure!(self.spec.is_none(), "snapshot while a speculative step is pending");
         let slot = self.conv_slot;
         let gdn_state_refs: Vec<&Tensor> = self
             .layers
@@ -1473,6 +1877,7 @@ impl Qwen4ExpGraphState {
             }
         }
         aux_sources.extend(self.ple.as_ref().map(|p| &p.conv_windows[slot]));
+        aux_sources.extend(self.mtp.as_ref().map(|m| &m.hidden));
 
         let gdn_states = clone_tensors(ctx, &gdn_state_refs)?;
         let mut copies = clone_tensors(ctx, &aux_sources)?.into_iter();
@@ -1483,7 +1888,19 @@ impl Qwen4ExpGraphState {
             .filter_map(|l| matches!(l, LayerState::Gdn { .. }).then(&mut next))
             .collect();
         let ple = self.ple.as_ref().map(|p| (p.hist, next()));
-        Ok(Qwen4ExpGraphSnapshot { pos: self.pos, gdn_states, gdn_windows, ple })
+        let mtp_hidden = self.mtp.as_ref().map(|_| next());
+        let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
+        let hybrid_mtp_valid = self.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
+        Ok(Qwen4ExpGraphSnapshot {
+            pos: self.pos,
+            gdn_states,
+            gdn_windows,
+            ple,
+            mtp_hidden,
+            dflash2,
+            hybrid_mtp_valid,
+            draft_vocab: self.draft_vocab.at(self.pos),
+        })
     }
 
     pub(crate) fn restore(
@@ -1545,13 +1962,49 @@ impl Qwen4ExpGraphState {
             (None, None) => {}
             _ => bail!("snapshot PLE state mismatch"),
         }
+        match (&self.mtp, &snapshot.mtp_hidden) {
+            (Some(m), Some(h)) => {
+                copies.push(BlitCopy {
+                    src: h,
+                    src_offset: 0,
+                    dst: &m.hidden,
+                    dst_offset: 0,
+                    len: h.byte_len(),
+                });
+            }
+            (None, None) => {}
+            _ => bail!("snapshot draft-head state mismatch"),
+        }
         ctx.blit_copy(&copies)?;
+        match (&mut self.dflash2, &snapshot.dflash2) {
+            (Some(dst), Some(snap)) => dst.restore(ctx, snap)?,
+            (None, None) => {}
+            _ => bail!("snapshot DFlash2 state mismatch"),
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+            h.set_mtp_valid(snapshot.hybrid_mtp_valid);
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         self.pos = snapshot.pos;
         self.conv_slot = 0;
+        self.spec = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.ahead.drawn = None;
+            self.ahead.verify.clear();
+        }
+        self.draft_vocab = snapshot.draft_vocab;
         Ok(())
     }
 
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.spec.is_none(), "a speculative step is still pending");
+        ensure!(
+            self.dflash2.is_none(),
+            "sessions with DFlash2 do not persist to the disk tier"
+        );
         let slot = self.conv_slot;
         Ok(recurrent_layout(
             self.pos,
@@ -1562,6 +2015,7 @@ impl Qwen4ExpGraphState {
                 LayerState::Attn { .. } => None,
             }),
             self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
+            self.mtp.as_ref().map(|m| &m.hidden),
         ))
     }
 
@@ -1573,7 +2027,7 @@ impl Qwen4ExpGraphState {
     ) -> Result<()> {
         ensure!(tokens <= written, "prefix tokens {tokens} exceeds written {written}");
         ensure!(written <= MAX_SEQ, "invalid Qwen4 prefix length {written}");
-        for lstate in &self.layers {
+        for lstate in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
             let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = lstate
             else {
                 continue;
@@ -1630,6 +2084,10 @@ impl Qwen4ExpGraphState {
         tokens: usize,
     ) -> Result<()> {
         ensure!(tokens <= from.pos, "prefix of {tokens} from a state at {}", from.pos);
+        ensure!(
+            self.dflash2.is_some() == from.dflash2.is_some(),
+            "DFlash2 state mismatch between sessions"
+        );
         self.ensure_capacity(ctx, tokens)?;
         let mut copies = Vec::new();
         for (dst, src) in self.layers.iter().zip(&from.layers) {
@@ -1648,6 +2106,27 @@ impl Qwen4ExpGraphState {
                 row_copy(i0, idx_keys, tokens, &mut copies)?;
                 row_copy(b0, blk_keys, tokens.div_ceil(self.ratio), &mut copies)?;
             }
+        }
+        match (&self.mtp, &from.mtp) {
+            (Some(dst), Some(src)) => {
+                if let (
+                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                    LayerState::Attn {
+                        k_cache: k0,
+                        v_cache: v0,
+                        idx_keys: i0,
+                        blk_keys: b0,
+                    },
+                ) = (&dst.layer, &src.layer)
+                {
+                    kv_copies(k0, k_cache, tokens, &mut copies)?;
+                    kv_copies(v0, v_cache, tokens, &mut copies)?;
+                    row_copy(i0, idx_keys, tokens, &mut copies)?;
+                    row_copy(b0, blk_keys, tokens.div_ceil(self.ratio), &mut copies)?;
+                }
+            }
+            (None, None) => {}
+            _ => bail!("draft-head state mismatch between sessions"),
         }
         ctx.blit_copy(&copies)
     }
@@ -1698,6 +2177,7 @@ impl QsaScratch {
 struct PleScratch {
     ids: Tensor,
     stage: Option<Rc<StagedRows>>,
+    stage_alt: Option<Rc<StagedRows>>,
     emb: Tensor,
     key: Tensor,
     key_n: Tensor,
@@ -1713,14 +2193,15 @@ impl PleScratch {
         cfg: &Qwen4ExpConfig,
         rows: usize,
         table: &NgramTable,
+        double_staging: bool,
     ) -> Result<Self> {
         let ple = cfg.ple.as_ref().expect("PLE scratch without PLE config");
         let (h, wide) = (cfg.hidden_size, cfg.hc_width());
         let bf = DType::BF16;
         let heads = ple.ngram_heads();
-        let (ids, stage) = match table {
+        let (ids, stage, stage_alt) = match table {
             NgramTable::Resident(_) => {
-                (Tensor::zeros(ctx, &[rows, heads], DType::U32)?, None)
+                (Tensor::zeros(ctx, &[rows, heads], DType::U32)?, None, None)
             }
             NgramTable::Paged(paged) => {
                 let seq: Vec<u32> = (0..(rows * heads) as u32).collect();
@@ -1730,12 +2211,17 @@ impl PleScratch {
                     &[rows, heads],
                     DType::U32,
                 )?;
-                (ids, Some(Rc::new(StagedRows::new(ctx, paged, rows * heads)?)))
+                let make = || -> Result<Rc<StagedRows>> {
+                    Ok(Rc::new(StagedRows::new(ctx, paged, rows * heads)?))
+                };
+                let alt = if double_staging { Some(make()?) } else { None };
+                (ids, Some(make()?), alt)
             }
         };
         Ok(Self {
             ids,
             stage,
+            stage_alt,
             emb: Tensor::zeros(ctx, &[rows, ple.embed_dim], bf)?,
             key: Tensor::zeros(ctx, &[rows, wide], bf)?,
             key_n: Tensor::zeros(ctx, &[rows, wide], bf)?,
@@ -1747,9 +2233,25 @@ impl PleScratch {
     }
 
     fn rows(&self, m: usize) -> Result<Self> {
+        self.rows_on(m, 0)
+    }
+
+    fn rows_on(&self, m: usize, buffer: usize) -> Result<Self> {
+        let stage = match buffer {
+            0 => self.stage.clone(),
+            1 => {
+                ensure!(
+                    self.stage_alt.is_some() || self.stage.is_none(),
+                    "no second n-gram staging buffer"
+                );
+                self.stage_alt.clone()
+            }
+            _ => bail!("n-gram staging buffer {buffer} of 2"),
+        };
         Ok(Self {
             ids: prefix_rows(&self.ids, m)?,
-            stage: self.stage.clone(),
+            stage,
+            stage_alt: None,
             emb: prefix_rows(&self.emb, m)?,
             key: prefix_rows(&self.key, m)?,
             key_n: prefix_rows(&self.key_n, m)?,
@@ -1860,7 +2362,260 @@ impl GdnStageScratch {
     }
 }
 
+struct SpecScratch {
+    verify_gates: Option<(Tensor, Tensor)>,
+    mid: Vec<Tensor>,
+    #[cfg(target_os = "linux")]
+    state_before: Vec<Tensor>,
+    #[cfg(target_os = "linux")]
+    gdn_gates: Vec<Tensor>,
+    conv_in: Vec<Tensor>,
+    ple_conv_in: Option<Tensor>,
+    logits: Tensor,
+    draft_logits: Option<Tensor>,
+    draft_probs: Tensor,
+    prob_sums: Tensor,
+    verify_tokens: Tensor,
+    draft_tokens: Tensor,
+    dists: DraftDists,
+    mtp_ids: Tensor,
+    ctrl: Tensor,
+    draft_indirect: Tensor,
+    #[cfg(target_os = "linux")]
+    draft_gate_specs: Tensor,
+    #[cfg(target_os = "linux")]
+    draft_gate_ind: Tensor,
+    #[cfg(target_os = "linux")]
+    rollback_copy_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    rollback_replay_ptrs: [Tensor; 2],
+    #[cfg(target_os = "linux")]
+    rollback_conv_ptrs: [Tensor; 2],
+    #[cfg(target_os = "linux")]
+    rollback_ptrs_tag: AtomicU64,
+    chain_in: Tensor,
+}
+
+impl SpecScratch {
+    fn new(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        max_drafts: usize,
+    ) -> Result<Self> {
+        let max_drafts = max_drafts.clamp(1, MAX_DRAFTS);
+        let heads = cfg.linear_num_value_heads;
+        let c = cfg.gdn_conv_channels();
+        let gdn_layers = cfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, LayerType::LinearAttention))
+            .count();
+        let rows = max_drafts + 1;
+        #[cfg(target_os = "linux")]
+        let use_replay = gdn_layers > 0
+            && crate::kernels::gdn::gdn_replay_enabled(ctx)
+            && cfg.linear_conv_kernel_dim == 4
+            && heads > 0
+            && cfg.linear_num_key_heads > 0
+            && heads.is_multiple_of(cfg.linear_num_key_heads);
+        #[cfg(not(target_os = "linux"))]
+        let use_replay = false;
+        Ok(Self {
+            verify_gates: if cfg!(target_os = "linux") && cfg.gguf_down_cols.is_some() {
+                Some((
+                    Tensor::zeros(ctx, &[rows, cfg.num_experts], DType::F32)?,
+                    Tensor::zeros(ctx, &[rows], DType::F32)?,
+                ))
+            } else {
+                None
+            },
+            mid: if use_replay {
+                Vec::new()
+            } else {
+                (0..gdn_layers)
+                    .map(|_| {
+                        Tensor::zeros(
+                            ctx,
+                            &[max_drafts, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                            GDN_STATE_DTYPE,
+                        )
+                    })
+                    .collect::<Result<_>>()?
+            },
+            #[cfg(target_os = "linux")]
+            state_before: if use_replay {
+                (0..gdn_layers)
+                    .map(|_| {
+                        Tensor::zeros(
+                            ctx,
+                            &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                            GDN_STATE_DTYPE,
+                        )
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
+            #[cfg(target_os = "linux")]
+            gdn_gates: if use_replay {
+                (0..gdn_layers)
+                    .map(|_| Tensor::zeros(ctx, &[rows, 2, heads], DType::F32))
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
+            conv_in: (0..gdn_layers)
+                .map(|_| Tensor::zeros(ctx, &[rows, c], DType::BF16))
+                .collect::<Result<_>>()?,
+            ple_conv_in: cfg
+                .ple
+                .as_ref()
+                .map(|_| Tensor::zeros(ctx, &[rows, cfg.hc_width()], DType::BF16))
+                .transpose()?,
+            logits: Tensor::zeros(ctx, &[rows, cfg.vocab_size], DType::F32)?,
+            draft_logits: has_narrow_head(cfg)
+                .then(|| {
+                    Tensor::from_f32(
+                        ctx,
+                        &vec![f32::NEG_INFINITY; cfg.vocab_size],
+                        &[cfg.vocab_size],
+                    )
+                })
+                .transpose()?,
+            draft_probs: Tensor::zeros(ctx, &[max_drafts], DType::F32)?,
+            prob_sums: Tensor::zeros(ctx, &[ARGMAX_GROUPS], DType::F32)?,
+            verify_tokens: Tensor::zeros(ctx, &[rows], DType::U32)?,
+            draft_tokens: Tensor::zeros(ctx, &[max_drafts], DType::U32)?,
+            dists: DraftDists::new(ctx, max_drafts)?,
+            mtp_ids: Tensor::zeros(ctx, &[rows], DType::U32)?,
+            ctrl: Tensor::zeros(ctx, &[ctrl_words(max_drafts)], DType::U32)?,
+            draft_indirect: Tensor::zeros(ctx, &[max_drafts * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            draft_gate_specs: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            draft_gate_ind: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            rollback_copy_ptrs: Tensor::zeros(
+                ctx,
+                &[(gdn_layers * 4).max(4)],
+                DType::U32,
+            )?,
+            #[cfg(target_os = "linux")]
+            rollback_replay_ptrs: [
+                Tensor::zeros(ctx, &[(gdn_layers * 12).max(12)], DType::U32)?,
+                Tensor::zeros(ctx, &[(gdn_layers * 12).max(12)], DType::U32)?,
+            ],
+            #[cfg(target_os = "linux")]
+            rollback_conv_ptrs: [
+                Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
+                Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
+            ],
+            #[cfg(target_os = "linux")]
+            rollback_ptrs_tag: AtomicU64::new(0),
+            chain_in: Tensor::zeros(ctx, &[1, cfg.hc_width()], DType::BF16)?,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PrefillPipelineScratch {
+    m: usize,
+    ids: Tensor,
+    hyper: Tensor,
+    hc_mixed: Tensor,
+    hc_inj: Tensor,
+    branch_out: Tensor,
+    mixer_gated: Tensor,
+    mid_conv_window: Tensor,
+    ple_ids: Option<Tensor>,
+    mid_ple_conv_window: Option<Tensor>,
+}
+
+#[cfg(target_os = "linux")]
+impl PrefillPipelineScratch {
+    fn new(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        capacity: usize,
+        ple_table: Option<&NgramTable>,
+    ) -> Result<Self> {
+        ensure!(capacity > 0, "prefill pipeline scratch capacity must be nonzero");
+        let m = capacity;
+        let h = cfg.hidden_size;
+        let g = cfg.hc_count;
+        let dim_v = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+        let gated_w = dim_v.max(attn_hq);
+        let conv_c = cfg.gdn_conv_channels();
+        let kd = cfg.linear_conv_kernel_dim;
+        let bf = DType::BF16;
+        let ple_ids = match (&cfg.ple, ple_table) {
+            (Some(ple), Some(NgramTable::Resident(_))) => {
+                Some(Tensor::zeros(ctx, &[m, ple.ngram_heads()], DType::U32)?)
+            }
+            _ => None,
+        };
+        let mid_ple_conv_window = cfg
+            .ple
+            .as_ref()
+            .map(|ple| Tensor::zeros(ctx, &[cfg.hc_width(), ple.conv_state_len()], bf))
+            .transpose()?;
+        Ok(Self {
+            m,
+            ids: Tensor::zeros(ctx, &[m], DType::U32)?,
+            hyper: Tensor::zeros(ctx, &[m, cfg.hc_width()], bf)?,
+            hc_mixed: Tensor::zeros(ctx, &[m, h], bf)?,
+            hc_inj: Tensor::zeros(ctx, &[m, g], bf)?,
+            branch_out: Tensor::zeros(ctx, &[m, h], bf)?,
+            mixer_gated: Tensor::zeros(ctx, &[m, gated_w], bf)?,
+            mid_conv_window: Tensor::zeros(ctx, &[conv_c, kd - 1], bf)?,
+            ple_ids,
+            mid_ple_conv_window,
+        })
+    }
+
+    fn microbatch_b_view(
+        &self,
+        cfg: &Qwen4ExpConfig,
+        capacity: &PrefillScratch,
+        tokens_b: &[u32],
+    ) -> Result<PrefillScratch> {
+        let m = tokens_b.len();
+        ensure!(
+            m <= self.m,
+            "microbatch B rows {m} exceed pipeline scratch {}",
+            self.m
+        );
+        let dim_v = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+        let mut ps_b = capacity.rows(m)?;
+        ps_b.ids = prefix_rows(&self.ids, m)?;
+        ps_b.ids.write_bytes(bytemuck::cast_slice(tokens_b))?;
+        ps_b.hyper = prefix_rows(&self.hyper, m)?;
+        ps_b.hc.mixed = prefix_rows(&self.hc_mixed, m)?;
+        ps_b.hc.inj = prefix_rows(&self.hc_inj, m)?;
+        ps_b.branch_out = prefix_rows(&self.branch_out, m)?;
+        ps_b.gdn_gated = self.mixer_gated.view(0, &[m, dim_v])?;
+        ps_b.attn_gated = self.mixer_gated.view(0, &[m, attn_hq])?;
+        if let Some(cap_ple) = &capacity.ple {
+            ps_b.ple = Some(if cap_ple.stage_alt.is_some() {
+                cap_ple.rows_on(m, 1)?
+            } else {
+                let mut ple_b = cap_ple.rows_on(m, 0)?;
+                let ids_b = self
+                    .ple_ids
+                    .as_ref()
+                    .context("resident PLE pipeline ids missing")?;
+                ple_b.ids = prefix_rows(ids_b, m)?;
+                ple_b
+            });
+        }
+        Ok(ps_b)
+    }
+}
+
 struct PrefillScratch {
+    verify: bool,
     m: usize,
     ids: Tensor,
     x: Tensor,
@@ -1891,19 +2646,24 @@ struct PrefillScratch {
     moe: PrefillMoeScratch,
     qsa: QsaScratch,
     ple: Option<PleScratch>,
+    mtp_hyper: Option<Tensor>,
+    mtp_hidden_in: Option<Tensor>,
     kv_staging: Option<[Tensor; 2]>,
     #[cfg(target_os = "linux")]
     attn_rows_split: Tensor,
 }
 
 impl PrefillScratch {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &MetalContext,
         cfg: &Qwen4ExpConfig,
         capacity: usize,
         max_seq: usize,
         table: Option<&NgramTable>,
+        with_mtp: bool,
         kv_format: KvFormat,
+        double_staging: bool,
     ) -> Result<Self> {
         ensure!(capacity > 0, "prefill scratch capacity must be nonzero");
         let m = capacity;
@@ -1918,6 +2678,7 @@ impl PrefillScratch {
         let nh = cfg.indexer.n_heads;
         let bf = DType::BF16;
         Ok(Self {
+            verify: false,
             m,
             ids: Tensor::zeros(ctx, &[m], DType::U32)?,
             x: Tensor::zeros(ctx, &[m, h], bf)?,
@@ -1953,7 +2714,15 @@ impl PrefillScratch {
             },
             moe: PrefillMoeScratch::new(ctx, &moe_dims(cfg), m)?,
             qsa: QsaScratch::new(ctx, cfg, max_seq, QSA_QUERY_BATCH.min(m))?,
-            ple: table.map(|t| PleScratch::new(ctx, cfg, m, t)).transpose()?,
+            ple: table
+                .map(|t| PleScratch::new(ctx, cfg, m, t, double_staging))
+                .transpose()?,
+            mtp_hyper: with_mtp
+                .then(|| Tensor::zeros(ctx, &[m, cfg.hc_width()], bf))
+                .transpose()?,
+            mtp_hidden_in: with_mtp
+                .then(|| Tensor::zeros(ctx, &[m, cfg.hc_width()], bf))
+                .transpose()?,
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
                 KvFormat::Q8 | KvFormat::Nvfp4 => {
@@ -1996,9 +2765,21 @@ impl PrefillScratch {
         })
     }
 
+    fn for_verify(mut self, s: &Qwen4ExpGraphScratch) -> Result<Self> {
+        self.verify = true;
+        if let Some((router, gate)) =
+            s.spec.as_ref().and_then(|sp| sp.verify_gates.as_ref())
+        {
+            self.moe.router_logits = prefix_rows(router, self.m)?;
+            self.moe.shared_gate = prefix_rows(gate, self.m)?;
+        }
+        Ok(self)
+    }
+
     fn rows(&self, m: usize) -> Result<Self> {
         ensure!(m <= self.m, "chunk of {m} tokens exceeds scratch capacity {}", self.m);
         Ok(Self {
+            verify: false,
             m,
             ids: prefix_rows(&self.ids, m)?,
             x: prefix_rows(&self.x, m)?,
@@ -2036,6 +2817,16 @@ impl PrefillScratch {
                 route: self.qsa.route,
             },
             ple: self.ple.as_ref().map(|p| p.rows(m)).transpose()?,
+            mtp_hyper: self
+                .mtp_hyper
+                .as_ref()
+                .map(|t| prefix_rows(t, m))
+                .transpose()?,
+            mtp_hidden_in: self
+                .mtp_hidden_in
+                .as_ref()
+                .map(|t| prefix_rows(t, m))
+                .transpose()?,
             kv_staging: self
                 .kv_staging
                 .as_ref()
@@ -2062,6 +2853,7 @@ impl PrefillScratch {
 
 /// Reusable per-step decode and prefill intermediates for [`Qwen4ExpGraphExec`].
 pub(crate) struct Qwen4ExpGraphScratch {
+    sync: StepSync,
     x: Tensor,
     hyper: Tensor,
     hc: HcScratch,
@@ -2095,6 +2887,10 @@ pub(crate) struct Qwen4ExpGraphScratch {
     dequant: Tensor,
     moe: MoeScratch,
     prefill: Option<PrefillScratch>,
+    #[cfg(target_os = "linux")]
+    prefill_pipe: Option<PrefillPipelineScratch>,
+    spec: Option<SpecScratch>,
+    dflash2: Option<DFlash2Scratch>,
     pub(crate) logits: Tensor,
     pub(crate) next_token: Tensor,
     pub(crate) sampler: SamplerScratch,
@@ -2124,6 +2920,11 @@ impl Qwen4ExpGraphScratch {
         let attn_qkv = Tensor::zeros(ctx, &[(nq * 2 + 2 * nkv) * hd], bf)?;
         let mlp_gu = Tensor::zeros(ctx, &[2 * inter], bf)?;
         let ple_embed = cfg.ple.as_ref().map_or(0, |p| p.embed_dim);
+        let dflash2_fc = exec.dflash2.as_ref().map_or(0, |df| {
+            df.config.hidden_size
+                * df.config.target_layer_ids.len()
+                * df.config.hidden_size
+        });
         let dequant_numel = if exec.lm_head.gguf().is_some() && use_g16_kernels(ctx) {
             1
         } else {
@@ -2145,12 +2946,14 @@ impl Qwen4ExpGraphScratch {
                 (nh + 1) * INDEXER_D * h,
                 wide * ple_embed,
                 h * ple_embed,
+                dflash2_fc,
             ]
             .into_iter()
             .max()
             .unwrap_or(0)
         };
-        Ok(Self {
+        let mut scratch = Self {
+            sync: StepSync::new(ctx)?,
             x: Tensor::zeros(ctx, &[h], bf)?,
             hyper: Tensor::zeros(ctx, &[wide], bf)?,
             hc: HcScratch::new(ctx, cfg, 1)?,
@@ -2176,7 +2979,7 @@ impl Qwen4ExpGraphScratch {
             qsa: QsaScratch::new(ctx, cfg, capacity, 1)?,
             ple: exec
                 .ple_table()
-                .map(|t| PleScratch::new(ctx, cfg, 1, t))
+                .map(|t| PleScratch::new(ctx, cfg, 1, t, false))
                 .transpose()?,
             gdn_in,
             attn_qkv,
@@ -2186,10 +2989,33 @@ impl Qwen4ExpGraphScratch {
             dequant: Tensor::zeros(ctx, &[dequant_numel], bf)?,
             moe: MoeScratch::new(ctx, &moe_dims(cfg))?,
             prefill: None,
+            #[cfg(target_os = "linux")]
+            prefill_pipe: None,
+            spec: (exec.mtp.is_some() || exec.dflash2.is_some())
+                .then(|| SpecScratch::new(ctx, cfg, exec.verify_max_drafts))
+                .transpose()?,
+            dflash2: exec
+                .dflash2
+                .as_ref()
+                .map(|df| {
+                    let narrow = (df.config.vocab_size == QWEN38_VOCAB)
+                        .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
+                    DFlash2Scratch::new(
+                        ctx,
+                        &df.config,
+                        exec.verify_max_drafts + 1,
+                        narrow,
+                    )
+                })
+                .transpose()?,
             logits: Tensor::zeros(ctx, &[cfg.vocab_size], DType::F32)?,
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             sampler: SamplerScratch::new(ctx, cfg.vocab_size)?,
-        })
+        };
+        if exec.prefill_upfront {
+            scratch.ensure_prefill(ctx, exec, exec.prefill_chunk)?;
+        }
+        Ok(scratch)
     }
 
     pub(crate) fn next_token(&self) -> &Tensor {
@@ -2221,8 +3047,42 @@ impl Qwen4ExpGraphScratch {
                 target,
                 MAX_SEQ,
                 exec.ple_table(),
+                exec.mtp.is_some(),
                 exec.kv_format,
+                true,
             )?);
+            #[cfg(target_os = "linux")]
+            if exec.ane_prefill.as_ref().is_some_and(|a| {
+                a.pipeline_enabled
+                    && a.dmabuf_sync
+                    && exec.prefill_chunk >= a.pipeline_min_mb
+            }) {
+                self.prefill_pipe = None;
+                self.prefill_pipe = Some(PrefillPipelineScratch::new(
+                    ctx,
+                    &exec.cfg,
+                    target,
+                    exec.ple_table(),
+                )?);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if exec.ane_prefill.as_ref().is_some_and(|a| {
+            a.pipeline_enabled
+                && a.dmabuf_sync
+                && exec.prefill_chunk >= a.pipeline_min_mb
+        }) {
+            let cap_m = self.prefill.as_ref().map_or(0, |p| p.m);
+            let have_pipe = self.prefill_pipe.as_ref().map_or(0, |p| p.m);
+            if have_pipe < cap_m {
+                self.prefill_pipe = None;
+                self.prefill_pipe = Some(PrefillPipelineScratch::new(
+                    ctx,
+                    &exec.cfg,
+                    cap_m,
+                    exec.ple_table(),
+                )?);
+            }
         }
         Ok(())
     }
@@ -2239,6 +3099,7 @@ struct RowAttnScratch {
 /// [`Qwen4ExpGraphExec::encode_batch_layout`] never allocates.
 pub(crate) struct Qwen4ExpGraphBatchScratch {
     pub(crate) scratch: Qwen4ExpGraphScratch,
+    pub(crate) sync: StepSync,
     prefill: PrefillScratch,
     row_attn: Vec<RowAttnScratch>,
     session_samplers: Vec<SamplerScratch>,
@@ -2272,7 +3133,9 @@ impl Qwen4ExpGraphBatchScratch {
             slots,
             MAX_SEQ,
             exec.ple_table(),
+            exec.mtp.is_some(),
             exec.kv_format,
+            false,
         )?;
         let mut session_samplers = Vec::new();
         scheduling::resize_slots(&mut session_samplers, slots, || {
@@ -2280,6 +3143,7 @@ impl Qwen4ExpGraphBatchScratch {
         })?;
         Ok(Self {
             scratch: exec.new_scratch(ctx, capacity)?,
+            sync: StepSync::new(ctx)?,
             prefill,
             row_attn,
             session_samplers,
@@ -2376,34 +3240,52 @@ pub(crate) struct Qwen4ExpGraphExec {
     lm_head: LinearWeights,
     final_mixer: HcW,
     layers: Vec<LayerW>,
+    mtp: Option<Box<MtpW>>,
+    dflash2: Option<Box<DFlash2Weights>>,
+    #[cfg(target_os = "linux")]
+    ane_prefill: Option<Qwen4AnePrefill>,
+    #[cfg(target_os = "linux")]
+    ane_driver_key: Option<String>,
+    ane_cache_tag: String,
     hasher: Option<NgramHasher>,
     attn_scale: f32,
     gdn_scale: f32,
     gdn_gate: GdnGate,
     kv_format: KvFormat,
     prefill_chunk: usize,
+    prefill_upfront: bool,
     context_cap: usize,
+    memory_limit: Option<u64>,
+    acquire_reserve: Option<u64>,
+    draft_narrow: bool,
+    draft_gate: bool,
+    #[cfg(target_os = "linux")]
+    default_drafts: usize,
+    spec_max_drafts: usize,
+    verify_max_drafts: usize,
+    g16_row_invariant: bool,
+    mtp_wide_row_invariant: bool,
+    wide_row_invariant: bool,
 }
 
 impl Qwen4ExpGraphExec {
     /// Opens and zero-copy maps a Qwen4 GGUF (`qwen4exp` / `qwen4_exp` /
     /// `qwen4_moe`) using the validated [`ModelGraphSpec`].
+    #[allow(dead_code)]
     pub(crate) fn load_gguf(
         ctx: &MetalContext,
         gguf: &Gguf,
         spec: &ModelGraphSpec,
         max_seq: usize,
     ) -> Result<Self> {
-        let kv_format = std::env::var("LILY_KV_CACHE")
-            .ok()
-            .map(|v| v.parse::<KvFormat>())
-            .transpose()?
-            .unwrap_or_default();
-        Self::load_gguf_with_options(ctx, gguf, spec, max_seq, kv_format, None)
+        let kv_format = kv_format_from_env()?.unwrap_or_default();
+        let options = LoadOptions { kv_format, ..LoadOptions::default() };
+        Self::load_gguf_for_options(ctx, gguf, spec, max_seq, &options)
     }
 
     /// [`Self::load_gguf`] with explicit K/V cache format and optional n-gram
     /// table checkpoint path.
+    #[allow(dead_code)]
     pub(crate) fn load_gguf_with_options(
         ctx: &MetalContext,
         gguf: &Gguf,
@@ -2411,6 +3293,25 @@ impl Qwen4ExpGraphExec {
         max_seq: usize,
         kv_format: KvFormat,
         ngram_checkpoint: Option<&Path>,
+    ) -> Result<Self> {
+        let options = LoadOptions {
+            kv_format,
+            ngram_checkpoint: ngram_checkpoint.map(Path::to_path_buf),
+            ..LoadOptions::default()
+        };
+        Self::load_gguf_for_options(ctx, gguf, spec, max_seq, &options)
+    }
+
+    /// Opens and zero-copy maps a Qwen4 GGUF honoring [`LoadOptions`]
+    /// (`kv_format`, `ngram_checkpoint`, `mtp_drafts`, `dflash2`,
+    /// `memory_limit`, `session_checkpoints`), plus Linux ANE prefill when
+    /// enabled and available.
+    pub(crate) fn load_gguf_for_options(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(
             matches!(
@@ -2455,11 +3356,84 @@ impl Qwen4ExpGraphExec {
             "indexer head dim {} unsupported (kernel expects {INDEXER_D})",
             cfg.indexer.head_dim
         );
-        validate_schema(gguf, &cfg, false)?;
+
+        let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let with_mtp = options.mtp_drafts > 0;
+        let dflash2_dir = if with_mtp {
+            options.dflash2.clone().or_else(dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+
+        let working_set = ctx.recommended_working_set() as u64;
+        let machine_memory = std::env::var("LILY_MEMORY_GB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|gb| (gb * (1u64 << 30) as f64) as u64);
+        let effective_limit = options
+            .memory_limit
+            .map(|requested| {
+                #[cfg(target_os = "linux")]
+                {
+                    let capped = cap_limit_to_working_set(requested, working_set);
+                    if capped < requested {
+                        eprintln!(
+                            "qwen3.8: lowering --memory-limit-gb {:.1} ({:.1} GB) to {:.1} \
+                             ({:.1} GB) to stay within the GPU's {:.1} GB working set",
+                            requested as f64 / (1u64 << 30) as f64,
+                            requested as f64 / 1e9,
+                            capped as f64 / (1u64 << 30) as f64,
+                            capped as f64 / 1e9,
+                            working_set as f64 / 1e9,
+                        );
+                    }
+                    capped
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    requested
+                }
+            })
+            .or_else(|| {
+                let file_bytes = std::fs::metadata(&gguf.path).ok()?.len();
+                let ram = machine_memory.or_else(physical_memory);
+                let avail = machine_memory.is_none().then(available_memory).flatten();
+                let aurora_cap = machine_memory
+                    .is_none()
+                    .then(|| crate::engine::memory::aurora_gpu_budget(ctx))
+                    .flatten();
+                auto_gguf_memory_limit(
+                    file_bytes,
+                    ram,
+                    avail,
+                    working_set,
+                    aurora_cap,
+                    machine_memory.is_some(),
+                )
+            });
+
+        let hybrid_mtp = with_mtp
+            && dflash2_dir.is_some()
+            && cfg.mtp.is_some()
+            && dflash2_hybrid_env()
+            && effective_limit.is_none();
+        let load_mtp =
+            with_mtp && cfg.mtp.is_some() && (dflash2_dir.is_none() || hybrid_mtp);
+        validate_schema(gguf, &cfg, load_mtp)?;
 
         let generation = checkpoint::file_generation(&gguf.path)?;
         let ngram_path = match &cfg.ple {
-            Some(_) => Some(resolve_ngram_source(&gguf.path, gguf, ngram_checkpoint)?),
+            Some(_) => Some(resolve_ngram_source(
+                &gguf.path,
+                gguf,
+                options.ngram_checkpoint.as_deref(),
+            )?),
             None => None,
         };
         let table = match (&cfg.ple, ngram_path.as_deref()) {
@@ -2474,12 +3448,23 @@ impl Qwen4ExpGraphExec {
         );
         let checkpoint_id = format!("gguf-{id}-{generation}");
 
+        let dflash2_pack =
+            resolve_dflash2_pack(effective_limit.is_some() && !ctx.matrix_units());
+        let dflash2_budget = match &dflash2_dir {
+            Some(df_dir) => {
+                let df_cfg = DFlash2Config::from_dir(df_dir, &cfg)?;
+                Some((df_cfg.approx_fixed_bytes(dflash2_pack)?, df_cfg.ring_bytes()?))
+            }
+            None => None,
+        };
+
         let trunk_layers = cfg.num_hidden_layers;
+        let first_unused = if load_mtp { trunk_layers + 1 } else { trunk_layers };
         let recording = ctx.record_buffers()?;
         let mapped = Mapped::map_only(ctx, gguf, |t| {
             t.name != NGRAM_TABLE
                 && !COPIED_SUFFIXES.iter().any(|c| t.name.ends_with(c))
-                && !block_index(&t.name).is_some_and(|il| il >= trunk_layers)
+                && !block_index(&t.name).is_some_and(|il| il >= first_unused)
         })?;
 
         let loader = GgufLoader { ctx, g: gguf, m: &mapped, cfg: &cfg };
@@ -2527,6 +3512,8 @@ impl Qwen4ExpGraphExec {
             let ffn = loader.ffn(&b, &names)?;
             layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
         }
+        let mtp =
+            if load_mtp { Some(Box::new(loader.mtp(trunk_layers)?)) } else { None };
 
         let mut weight_buffers = mapped.buffers();
         for buf in recording.finish() {
@@ -2534,6 +3521,98 @@ impl Qwen4ExpGraphExec {
                 weight_buffers.push(buf);
             }
         }
+
+        let dflash2 = if let Some(df_dir) = dflash2_dir {
+            let df = DFlash2Weights::load_with_pack(ctx, &df_dir, &cfg, dflash2_pack)?;
+            let hybrid_note =
+                if mtp.is_some() { ", hybrid MTP fallback enabled" } else { "" };
+            eprintln!(
+                "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                dflash2_pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            weight_buffers.extend(df.buffers.iter().cloned());
+            Some(Box::new(df))
+        } else {
+            None
+        };
+
+        let prefill_chunk = configured_prefill_chunk();
+        let context_cap = max_seq
+            .max(1)
+            .min(cfg.max_position_embeddings)
+            .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+
+        #[cfg(target_os = "linux")]
+        let (ane_prefill, ane_driver_key) = {
+            let max_ane_bytes = if let Some(limit) = effective_limit {
+                let resident = ctx.current_allocated() as u64;
+                let df_fixed = dflash2_budget.map_or(0, |(f, _)| f);
+                let pipe_reserve = if pipeline_may_activate(ctx) {
+                    prefill_pipeline_scratch_budget_bytes(&cfg, prefill_chunk)
+                } else {
+                    0
+                };
+                let req_peak = options
+                    .session_context
+                    .map(|sc| {
+                        let cap = (sc.max_seq + LOOKAHEAD).min(MAX_SEQ);
+                        compute_session_peak(
+                            &cfg,
+                            mtp.is_some(),
+                            kv_format,
+                            cap,
+                            sc.checkpoints,
+                        )
+                        .unwrap_or(0)
+                    })
+                    .unwrap_or_else(|| {
+                        compute_session_peak(
+                            &cfg,
+                            mtp.is_some(),
+                            kv_format,
+                            context_cap
+                                .min(8192)
+                                .saturating_add(LOOKAHEAD)
+                                .min(MAX_SEQ),
+                            checkpoints,
+                        )
+                        .unwrap_or(0)
+                    });
+                let fixed = resident
+                    .saturating_add(df_fixed)
+                    .saturating_add(pipe_reserve)
+                    .saturating_add(req_peak);
+                Some(limit.saturating_sub(fixed).min(4096 << 20))
+            } else {
+                None
+            };
+            let driver_key = probe_ane_driver_key();
+            let loaded = match Qwen4AnePrefill::maybe_load(
+                ctx,
+                gguf,
+                &cfg,
+                max_ane_bytes,
+                None,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!(
+                        "qwen4 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    None
+                }
+            };
+            (loaded, driver_key)
+        };
 
         let hasher = match &cfg.ple {
             Some(p) => Some(NgramHasher::new(
@@ -2551,8 +3630,38 @@ impl Qwen4ExpGraphExec {
         };
         let attn_scale = 1.0 / (cfg.head_dim as f32).sqrt();
         let gdn_scale = 1.0 / (cfg.linear_key_head_dim as f32).sqrt();
-        let context_cap = max_seq.max(1).min(cfg.max_position_embeddings).min(MAX_SEQ);
-        Ok(Self {
+        let g16_row_invariant = use_g16_moe(ctx);
+        let wide_ok = g16_verify_enabled()
+            && Self::trunk_wide_row_invariant(
+                ctx,
+                &cfg,
+                &layers,
+                &final_mixer,
+                &lm_head,
+            );
+        let mtp_wide_row_invariant = g16_row_invariant && wide_ok;
+        let has_drafter = mtp.is_some() || dflash2.is_some();
+        let wide_verify_ok =
+            crate::engine::calibration::wide_verify_ok(effective_limit, working_set);
+        let spec_max_drafts = if let Some(df) = &dflash2 {
+            if with_mtp {
+                options.mtp_drafts.clamp(1, df.config.max_drafts())
+            } else {
+                0
+            }
+        } else if mtp.is_some() && with_mtp {
+            options.mtp_drafts.clamp(3, MAX_DRAFTS)
+        } else {
+            0
+        };
+        let verify_max_drafts = if !has_drafter {
+            0
+        } else if wide_verify_ok {
+            MAX_DRAFTS
+        } else {
+            spec_max_drafts
+        };
+        let mut exec = Self {
             cfg,
             checkpoint_id,
             mapped,
@@ -2561,14 +3670,342 @@ impl Qwen4ExpGraphExec {
             lm_head,
             final_mixer,
             layers,
+            mtp,
+            dflash2,
+            #[cfg(target_os = "linux")]
+            ane_prefill,
+            #[cfg(target_os = "linux")]
+            ane_driver_key,
+            ane_cache_tag: String::new(),
             hasher,
             attn_scale,
             gdn_scale,
             gdn_gate,
             kv_format,
-            prefill_chunk: configured_prefill_chunk(),
+            prefill_chunk,
+            prefill_upfront: false,
             context_cap,
-        })
+            memory_limit: effective_limit,
+            acquire_reserve: None,
+            draft_narrow: narrow_head_env(),
+            draft_gate: draft_gate_env(),
+            #[cfg(target_os = "linux")]
+            default_drafts: if has_drafter { 2 } else { 0 },
+            spec_max_drafts,
+            verify_max_drafts,
+            g16_row_invariant,
+            mtp_wide_row_invariant,
+            wide_row_invariant: wide_ok,
+        };
+        #[cfg(target_os = "linux")]
+        exec.configure_draft_depth(ctx);
+        if let (Some(limit), Some(_)) = (exec.memory_limit, exec.cfg.gguf_down_cols) {
+            let context = exec.fit_context(ctx, limit, checkpoints)?;
+            let source = if options.memory_limit.is_some() {
+                "--memory-limit-gb"
+            } else {
+                "auto memory limit"
+            };
+            eprintln!(
+                "qwen3.8: {source} {:.1} ({:.1} GB): contexts of up to {context} tokens \
+                 (prefill chunks of {} rows)",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+                exec.prefill_chunk,
+            );
+        }
+        Ok(exec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn configure_draft_depth(&mut self, ctx: &MetalContext) {
+        let resident = ctx.matrix_units()
+            && self.mtp.is_some()
+            && self.memory_limit.is_none()
+            && self.kv_format() == KvFormat::Q8
+            && self.verify_max_drafts == MAX_DRAFTS;
+        if !resident {
+            return;
+        }
+        let resident_q8 = self.cfg.hidden_size == 2048
+            && self.layers.len() == 40
+            && self.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
+                    w.gguf().is_some_and(|g| {
+                        g.parts.len() == 1 && g.parts[0].ty == GgmlType::Q8_0
+                    })
+                })
+            });
+        if !resident_q8 {
+            return;
+        }
+        if self.dflash2.is_none() {
+            self.default_drafts = 3;
+        }
+        if !self.wide_row_invariant || !adaptive_depth_env() {
+            return;
+        }
+        let wide = GEMV_MAX_ROWS_WIDE - 1;
+        self.default_drafts = match &self.dflash2 {
+            Some(df) if self.draft_gate => wide.min(df.config.max_drafts()),
+            Some(_) => return,
+            None => wide,
+        };
+        self.mtp_wide_row_invariant = true;
+        self.spec_max_drafts = self.spec_max_drafts.max(self.default_drafts);
+    }
+
+    fn trunk_wide_row_invariant(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        layers: &[LayerW],
+        final_mixer: &HcW,
+        lm_head: &LinearWeights,
+    ) -> bool {
+        if !ctx.shader_int8()
+            || cfg.hc_count > 4
+            || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
+        {
+            return false;
+        }
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let hc_ok = |hc: &HcW| -> bool {
+            let Some((down, up, _)) = hc.gguf_parts() else {
+                return false;
+            };
+            let up_align = match up.ty {
+                GgmlType::Bf16 => 8,
+                GgmlType::Q8_0 => 32,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
+                _ => return false,
+            };
+            down.ty == GgmlType::Q8_0
+                && h.is_multiple_of(32)
+                && down.rows.is_multiple_of(up_align)
+        };
+        let lin_ok = |w: &LinearWeights| -> bool {
+            let Some(g) = w.gguf() else {
+                return false;
+            };
+            g.parts.iter().all(|p| {
+                gemv_supports_wide(ctx, p.ty, p.cols, p.rows, GEMV_MAX_ROWS_WIDE)
+            })
+        };
+        fn expert_one(w: &LinearWeights) -> Option<&QWeight> {
+            match w.gguf() {
+                Some(g) if g.parts.len() == 1 => Some(&g.parts[0]),
+                _ => None,
+            }
+        }
+        if !hc_ok(final_mixer) || !lin_ok(lm_head) {
+            return false;
+        }
+        for layer in layers {
+            if !hc_ok(&layer.attn_hc) || !hc_ok(&layer.mlp_hc) {
+                return false;
+            }
+            if let Some(ple) = &layer.ple
+                && (!lin_ok(&ple.key_proj) || !lin_ok(&ple.value_proj))
+            {
+                return false;
+            }
+            let mixer_ok = match &layer.mixer {
+                MixerW::Gdn(g) => {
+                    lin_ok(&g.in_proj_qkv)
+                        && lin_ok(&g.in_proj_z)
+                        && lin_ok(&g.in_proj_a)
+                        && lin_ok(&g.in_proj_b)
+                        && lin_ok(&g.out_proj)
+                }
+                MixerW::Attn(a) => {
+                    lin_ok(&a.q_proj)
+                        && lin_ok(&a.k_proj)
+                        && lin_ok(&a.v_proj)
+                        && lin_ok(&a.o_proj)
+                        && lin_ok(&a.indexer.qk_proj)
+                }
+            };
+            if !mixer_ok {
+                return false;
+            }
+            let ffn = &layer.ffn;
+            if !lin_ok(&ffn.gate)
+                || !lin_ok(&ffn.shared_gate)
+                || !lin_ok(&ffn.shared.gate_proj)
+                || !lin_ok(&ffn.shared.up_proj)
+                || !lin_ok(&ffn.shared.down_proj)
+            {
+                return false;
+            }
+            let (Some(eg), Some(eu), Some(ed)) = (
+                expert_one(&ffn.expert_gate),
+                expert_one(&ffn.expert_up),
+                expert_one(&ffn.expert_down),
+            ) else {
+                return false;
+            };
+            if eg.ty != eu.ty {
+                return false;
+            }
+            let moe_ok = (moe_verify_grouped_supports(eg.ty, ed.ty)
+                && eg.cols.is_multiple_of(256)
+                && inter.is_multiple_of(256)
+                && ed.cols == inter)
+                || (eg.ty == GgmlType::Q8_0 && ed.ty == GgmlType::Q8_0 && inter == 512);
+            if !moe_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fit_context(
+        &mut self,
+        ctx: &MetalContext,
+        limit: u64,
+        checkpoints: usize,
+    ) -> Result<usize> {
+        let mtp = self.mtp.is_some();
+        let df_ring_total = match &self.dflash2 {
+            Some(df) => df
+                .config
+                .ring_bytes()?
+                .checked_mul(1 + checkpoints as u64)
+                .context("DFlash2 session ring bytes overflow")?,
+            None => 0,
+        };
+        let peak = |exec: &Self, context: usize| -> Result<u64> {
+            let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
+            Ok(compute_session_peak(
+                &exec.cfg,
+                mtp,
+                exec.kv_format,
+                capacity,
+                checkpoints,
+            )?
+            .saturating_add(df_ring_total))
+        };
+        self.prefill_upfront = true;
+        let measure = |exec: &Self, capacity: usize| -> Result<u64> {
+            let before = ctx.current_allocated();
+            let s = exec.new_scratch(ctx, capacity)?;
+            let scratch = ctx.current_allocated().saturating_sub(before);
+            drop(s);
+            let ane = exec.ane_non_vulkan_bytes();
+            Ok((before + scratch + ane) as u64)
+        };
+        let longest = |exec: &Self, allocated: u64| -> Result<usize> {
+            compute_longest_context(
+                &exec.cfg,
+                mtp,
+                exec.kv_format,
+                exec.context_cap,
+                limit.saturating_sub(allocated).saturating_sub(df_ring_total),
+                checkpoints,
+            )
+        };
+        let (mut allocated, mut context);
+        loop {
+            match measure(self, self.context_cap.min(32768)) {
+                Ok(a) => {
+                    allocated = a;
+                    context = longest(self, allocated)?;
+                    if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 512 {
+                        break;
+                    }
+                }
+                Err(_) if self.prefill_chunk > 512 => {}
+                Err(e) => return Err(e),
+            }
+            let smaller = self.prefill_chunk / 2;
+            self.set_prefill_chunk(smaller)?;
+        }
+        if context > 32768 {
+            allocated = measure(self, context)?;
+            context = longest(self, allocated)?;
+        }
+        ensure!(
+            context > 4096 || allocated + peak(self, context)? <= limit,
+            "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: not even a 4096-token session fits",
+            limit as f64 / (1u64 << 30) as f64,
+            limit.saturating_sub(allocated) as f64 / 1e9,
+            allocated as f64 / 1e9
+        );
+        self.context_cap = context;
+        self.acquire_reserve = Some(peak(self, context)?);
+        Ok(context)
+    }
+
+    pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane_prefill
+                .as_ref()
+                .map_or(0, Qwen4AnePrefill::non_vulkan_resident_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn ane_window(&self) -> Option<(usize, usize, &str)> {
+        #[cfg(target_os = "linux")]
+        {
+            let ane = self.ane_prefill.as_ref()?;
+            let driver = self.ane_driver_key.as_deref().unwrap_or("accel/ane");
+            Some((ane.min_rows, self.prefill_chunk, driver))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn set_ane_min_rows(&mut self, rows: usize) {
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &mut self.ane_prefill {
+            ane.min_rows = rows;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = rows;
+    }
+
+    pub(crate) fn finish_ane_calibration(&mut self, rows: usize) {
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &mut self.ane_prefill
+            && ane.min_rows != rows
+        {
+            self.ane_cache_tag.push_str(&format!("-min-{rows}"));
+            if rows > self.prefill_chunk {
+                self.ane_prefill = None;
+            } else {
+                ane.min_rows = rows;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = rows;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub(crate) fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
     }
 
     pub(crate) fn config(&self) -> &Qwen4ExpConfig {
@@ -2661,7 +4098,8 @@ impl Qwen4ExpGraphExec {
             .layer_types
             .iter()
             .filter(|t| matches!(t, LayerType::FullAttention))
-            .count();
+            .count()
+            + usize::from(self.mtp.is_some());
         attn_layers
             * (2 * cfg.num_key_value_heads * self.kv_format.row_bytes(cfg.head_dim)
                 + INDEXER_D * 2
@@ -2669,13 +4107,37 @@ impl Qwen4ExpGraphExec {
     }
 
     pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        compute_session_bytes(&self.cfg, self.kv_format, capacity, checkpoints)
-            .unwrap_or(usize::MAX as u64) as usize
+        let base = compute_session_bytes(
+            &self.cfg,
+            self.mtp.is_some(),
+            self.kv_format,
+            capacity,
+            checkpoints,
+        )
+        .unwrap_or(u64::MAX);
+        let df_ring = self
+            .dflash2
+            .as_ref()
+            .and_then(|df| df.config.ring_bytes().ok())
+            .unwrap_or(0);
+        base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64)) as usize
     }
 
     pub(crate) fn session_peak(&self, capacity: usize, checkpoints: usize) -> usize {
-        compute_session_peak(&self.cfg, self.kv_format, capacity, checkpoints)
-            .unwrap_or(usize::MAX as u64) as usize
+        let base = compute_session_peak(
+            &self.cfg,
+            self.mtp.is_some(),
+            self.kv_format,
+            capacity,
+            checkpoints,
+        )
+        .unwrap_or(u64::MAX);
+        let df_ring = self
+            .dflash2
+            .as_ref()
+            .and_then(|df| df.config.ring_bytes().ok())
+            .unwrap_or(0);
+        base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64)) as usize
     }
 
     #[allow(dead_code)]
@@ -2697,7 +4159,11 @@ impl Qwen4ExpGraphExec {
     }
 
     pub(crate) fn max_batch_rows(&self) -> usize {
-        HC_FUSED_MAX_ROWS.min(scheduling::DEFAULT_MAX_BATCH)
+        if self.dflash2.is_some() || self.memory_limit.is_some() {
+            0
+        } else {
+            HC_FUSED_MAX_ROWS.min(scheduling::DEFAULT_MAX_BATCH)
+        }
     }
 
     pub(crate) fn persistence_format(&self) -> String {
@@ -2707,13 +4173,15 @@ impl Qwen4ExpGraphExec {
             other => format!(";kv_format={}", other.name()),
         };
         format!(
-            "{};layers={};kv={}x{};indexer={}/{};mtp=false{kv_format};checkpoint={}",
+            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format}{};checkpoint={}",
             crate::qwen4exp::config::FORMAT,
             cfg.num_hidden_layers,
             cfg.num_key_value_heads,
             cfg.head_dim,
             INDEXER_D,
             cfg.indexer.compress_ratio,
+            self.mtp.is_some(),
+            self.ane_cache_tag,
             self.checkpoint_id
         )
     }
@@ -2765,8 +4233,25 @@ impl Qwen4ExpGraphExec {
             }
             None => None,
         };
+        let mtp_hidden = match &self.mtp {
+            Some(_) => {
+                let hidden = Tensor::zeros(ctx, &[cfg.hc_width()], DType::BF16)?;
+                hidden.fill_from(r)?;
+                Some(hidden)
+            }
+            None => None,
+        };
         expect_layout_end(r, "Qwen4Exp graph snapshot")?;
-        Ok(Qwen4ExpGraphSnapshot { pos, gdn_states, gdn_windows, ple })
+        Ok(Qwen4ExpGraphSnapshot {
+            pos,
+            gdn_states,
+            gdn_windows,
+            ple,
+            mtp_hidden,
+            dflash2: None,
+            hybrid_mtp_valid: true,
+            draft_vocab: DraftVocab::after_disk_restore(pos),
+        })
     }
 
     pub(crate) fn new_state(
@@ -2821,6 +4306,30 @@ impl Qwen4ExpGraphExec {
                 })
             })
             .transpose()?;
+        let mtp = match &self.mtp {
+            Some(_) => Some(MtpState {
+                layer: alloc_attn_caches(
+                    ctx,
+                    self.kv_format,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    ratio,
+                    capacity,
+                )?,
+                hidden: Tensor::zeros(ctx, &[cfg.hc_width()], DType::BF16)?,
+            }),
+            None => None,
+        };
+        let dflash2 = self
+            .dflash2
+            .as_ref()
+            .map(|df| DFlash2State::new(ctx, &df.config))
+            .transpose()?;
+        let hybrid = match (&self.dflash2, &self.mtp) {
+            (Some(df), Some(_)) => Some(HybridDrafter::new(df.config.sliding_window)),
+            _ => None,
+        };
+        let starts_dflash2 = dflash2.is_some();
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Qwen4ExpGraphState {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -2831,6 +4340,15 @@ impl Qwen4ExpGraphExec {
             layers,
             conv_slot: 0,
             ple,
+            mtp,
+            dflash2,
+            hybrid,
+            last_draft_dflash2: starts_dflash2,
+            last_verified_dflash2: starts_dflash2,
+            spec: None,
+            #[cfg(target_os = "linux")]
+            ahead: Default::default(),
+            draft_vocab: Default::default(),
             kv_format: self.kv_format,
             kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
@@ -3120,8 +4638,9 @@ impl Qwen4ExpGraphExec {
                 )?;
                 return pass.level_barrier(&[&out.mixed]);
             }
-            return self
-                .hc_read_rows_with_inject(ctx, pass, hc, hyper, out, 1, hyper, None);
+            return self.hc_read_rows_with_inject(
+                ctx, pass, hc, hyper, out, 1, hyper, None, false,
+            );
         };
         hc_read_down_q8(
             ctx,
@@ -3166,6 +4685,7 @@ impl Qwen4ExpGraphExec {
         m: usize,
         dequant: &Tensor,
         prev_branch: Option<&Tensor>,
+        verify: bool,
     ) -> Result<()> {
         let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
         #[cfg(target_os = "linux")]
@@ -3258,8 +4778,14 @@ impl Qwen4ExpGraphExec {
             )?;
             return pass.level_barrier(&[&out.mixed]);
         }
+        // The wide fast-up shader reads act directly, so no additional
+        // shared-memory staging is needed for verification rows 5..=8.
+        let wide = cfg!(target_os = "linux")
+            && verify
+            && self.mtp_wide_row_invariant
+            && m <= GEMV_MAX_ROWS_WIDE;
         if let Some((down, up, inject)) = hc.affine()
-            && m <= HC_FUSED_MAX_ROWS
+            && (m <= HC_FUSED_MAX_ROWS || wide)
             && fused_read_supported(down, up, inject, h, g)
         {
             if let Some(branch) = prev_branch {
@@ -3284,10 +4810,11 @@ impl Qwen4ExpGraphExec {
             )?;
             pass.level_barrier(&[&out.down, &out.inj, &out.inv_rms, &out.act])?;
             #[cfg(target_os = "linux")]
-            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
-                && crate::kernels::hc::hc_read_up_mix_fast_supported(
-                    up, &out.act, h, g, m,
-                )
+            if (wide && m > HC_FUSED_MAX_ROWS)
+                || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                    && crate::kernels::hc::hc_read_up_mix_fast_supported(
+                        up, &out.act, h, g, m,
+                    )
             {
                 crate::kernels::hc::hc_read_up_mix_fast_q8_g4(
                     ctx,
@@ -3928,6 +5455,8 @@ impl Qwen4ExpGraphExec {
         );
         let pass = ctx.begin_concurrent()?;
         pass.set_label("qwen4exp graph decode");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
         let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
         let conv_slot = state.conv_slot;
 
@@ -4152,6 +5681,7 @@ impl Qwen4ExpGraphExec {
         hyper: &Tensor,
         dequant: &Tensor,
         m: usize,
+        conv_capture: Option<&Tensor>,
     ) -> Result<()> {
         let ple = self.cfg.ple.as_ref().expect("PLE weights without PLE config");
         let (h, g, eps) =
@@ -4200,6 +5730,9 @@ impl Qwen4ExpGraphExec {
             NORM_WEIGHT_BIAS,
         )?;
         pass.level_barrier(&[&p.gated_n])?;
+        if let Some(keep) = conv_capture {
+            copy_words(ctx, pass, &p.gated_n, keep)?;
+        }
         ple::ple_conv1d_prefill(
             ctx,
             pass,
@@ -4215,33 +5748,57 @@ impl Qwen4ExpGraphExec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn gdn_prefill_branch(
+    fn gdn_batched_core(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         w: &GdnW,
         ps: &PrefillScratch,
-        dequant: &Tensor,
+        gdn_state: &Tensor,
+        conv_windows: &[Tensor; 2],
+        conv_slot: usize,
+        capture: Option<&Capture>,
+    ) -> Result<()> {
+        self.gdn_batched_core_with_conv(
+            ctx,
+            pass,
+            w,
+            ps,
+            gdn_state,
+            &conv_windows[conv_slot],
+            &conv_windows[1 - conv_slot],
+            capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_batched_core_with_conv(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &GdnW,
+        ps: &PrefillScratch,
         gdn_state: &Tensor,
         conv_in: &Tensor,
         conv_out: &Tensor,
-        hc_inject: Option<HcInjectTarget<'_>>,
-    ) -> Result<bool> {
-        project_stack_or_slices(
-            ctx,
-            pass,
-            &ps.hc.mixed,
-            &w.in_proj,
-            &ps.stack,
-            [
-                (&w.in_proj_qkv, &ps.qkv),
-                (&w.in_proj_z, &ps.z),
-                (&w.in_proj_a, &ps.a),
-                (&w.in_proj_b, &ps.b),
-            ],
-            dequant,
-        )?;
-        pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
+        capture: Option<&Capture>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let rollback = match capture {
+            Some(c) => {
+                if let Some((sb, gates)) = c.state_before.as_ref() {
+                    crate::kernels::gdn::GdnVerifyRollback::Replay {
+                        state_before: sb,
+                        gates_out: gates,
+                    }
+                } else if let Some(mid) = c.mid.as_ref() {
+                    crate::kernels::gdn::GdnVerifyRollback::Mid(mid)
+                } else {
+                    crate::kernels::gdn::GdnVerifyRollback::None
+                }
+            }
+            None => crate::kernels::gdn::GdnVerifyRollback::None,
+        };
         #[cfg(target_os = "linux")]
         let did_fused_verify = crate::kernels::gdn::gdn_verify_conv_gated_fused(
             ctx,
@@ -4260,56 +5817,151 @@ impl Qwen4ExpGraphExec {
             &ps.gdn_gated,
             self.gdn_scale,
             self.cfg.linear_num_key_heads,
-            crate::kernels::gdn::GdnVerifyRollback::None,
-            None,
-            false,
+            rollback,
+            capture.map(|c| &c.conv_in),
+            capture.is_some(),
             self.cfg.rms_norm_eps,
             self.gdn_gate,
         )?;
         #[cfg(not(target_os = "linux"))]
         let did_fused_verify = false;
         if did_fused_verify {
-            pass.level_barrier(&[&ps.gdn_gated, gdn_state, conv_out])?;
-        } else {
-            conv1d_prefill(
-                ctx,
-                pass,
-                conv_in,
-                conv_out,
-                &ps.qkv,
-                &w.conv_w,
-                &ps.qkv_conv,
-            )?;
-            pass.level_barrier(&[&ps.qkv_conv, conv_out])?;
-            let staging = ps.gdn_stage.staging();
-            gdn_prefill_mid(
-                ctx,
-                pass,
-                &ps.qkv_conv,
-                &ps.a,
-                &ps.b,
-                &w.a_log,
-                &w.dt_bias,
-                &staging,
-                gdn_state,
-                &ps.gdn_out,
-                self.gdn_scale,
-                self.cfg.linear_num_key_heads,
-                None,
-            )?;
-            pass.level_barrier(&[&ps.gdn_out, gdn_state])?;
-            gated_rmsnorm(
-                ctx,
-                pass,
-                &ps.gdn_out,
-                &ps.z,
-                &w.norm_w,
-                &ps.gdn_gated,
-                self.cfg.rms_norm_eps,
-                self.gdn_gate,
-            )?;
-            pass.level_barrier(&[&ps.gdn_gated])?;
+            return pass.level_barrier(&[&ps.gdn_gated, gdn_state, conv_out]);
         }
+        #[cfg(target_os = "linux")]
+        ensure!(
+            capture.is_none_or(|c| c.state_before.is_none()),
+            "GDN replay rollback capture requires fused verify kernel"
+        );
+        if let Some(c) = capture {
+            copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
+        }
+        conv1d_prefill(ctx, pass, conv_in, conv_out, &ps.qkv, &w.conv_w, &ps.qkv_conv)?;
+        pass.level_barrier(&[&ps.qkv_conv, conv_out])?;
+        let staging = ps.gdn_stage.staging();
+        gdn_prefill_mid(
+            ctx,
+            pass,
+            &ps.qkv_conv,
+            &ps.a,
+            &ps.b,
+            &w.a_log,
+            &w.dt_bias,
+            &staging,
+            gdn_state,
+            &ps.gdn_out,
+            self.gdn_scale,
+            self.cfg.linear_num_key_heads,
+            capture.and_then(|c| c.mid.as_ref()),
+        )?;
+        pass.level_barrier(&[&ps.gdn_out, gdn_state])?;
+        gated_rmsnorm(
+            ctx,
+            pass,
+            &ps.gdn_out,
+            &ps.z,
+            &w.norm_w,
+            &ps.gdn_gated,
+            self.cfg.rms_norm_eps,
+            self.gdn_gate,
+        )?;
+        pass.level_barrier(&[&ps.gdn_gated])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_batched_core_with_mid_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        w: &GdnW,
+        ps: &PrefillScratch,
+        gdn_state: &Tensor,
+        conv_in: &Tensor,
+        conv_out: &Tensor,
+        on_after_mid: impl FnOnce(ComputePass<'a>) -> Result<ComputePass<'a>>,
+    ) -> Result<ComputePass<'a>> {
+        conv1d_prefill(
+            ctx,
+            &pass,
+            conv_in,
+            conv_out,
+            &ps.qkv,
+            &w.conv_w,
+            &ps.qkv_conv,
+        )?;
+        pass.level_barrier(&[&ps.qkv_conv, conv_out])?;
+        let staging = ps.gdn_stage.staging();
+        gdn_prefill_mid(
+            ctx,
+            &pass,
+            &ps.qkv_conv,
+            &ps.a,
+            &ps.b,
+            &w.a_log,
+            &w.dt_bias,
+            &staging,
+            gdn_state,
+            &ps.gdn_out,
+            self.gdn_scale,
+            self.cfg.linear_num_key_heads,
+            None,
+        )?;
+        pass.level_barrier(&[&ps.gdn_out, gdn_state])?;
+        pass = on_after_mid(pass)?;
+        gated_rmsnorm(
+            ctx,
+            &pass,
+            &ps.gdn_out,
+            &ps.z,
+            &w.norm_w,
+            &ps.gdn_gated,
+            self.cfg.rms_norm_eps,
+            self.gdn_gate,
+        )?;
+        pass.level_barrier(&[&ps.gdn_gated])?;
+        Ok(pass)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_prefill_branch(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &GdnW,
+        ps: &PrefillScratch,
+        dequant: &Tensor,
+        gdn_state: &Tensor,
+        conv_windows: &[Tensor; 2],
+        conv_slot: usize,
+        capture: Option<&Capture>,
+        hc_inject: Option<HcInjectTarget<'_>>,
+    ) -> Result<bool> {
+        project_stack_or_slices(
+            ctx,
+            pass,
+            &ps.hc.mixed,
+            &w.in_proj,
+            &ps.stack,
+            [
+                (&w.in_proj_qkv, &ps.qkv),
+                (&w.in_proj_z, &ps.z),
+                (&w.in_proj_a, &ps.a),
+                (&w.in_proj_b, &ps.b),
+            ],
+            dequant,
+        )?;
+        pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
+        self.gdn_batched_core(
+            ctx,
+            pass,
+            w,
+            ps,
+            gdn_state,
+            conv_windows,
+            conv_slot,
+            capture,
+        )?;
         Self::project_branch_out(
             ctx,
             pass,
@@ -4323,32 +5975,22 @@ impl Qwen4ExpGraphExec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attn_prefill_branch(
+    fn attn_batched_theta(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         w: &AttnW,
-        ps: &PrefillScratch,
         dequant: &Tensor,
+        ps: &PrefillScratch,
         k_cache: &KvCache,
         v_cache: &KvCache,
         idx_keys: &Tensor,
         blk_keys: &Tensor,
-        pos_val: usize,
-        rope_delta: i64,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
         hc_inject: Option<HcInjectTarget<'_>>,
     ) -> Result<bool> {
-        let cfg = &self.cfg;
-        let eps = cfg.rms_norm_eps;
-        let rot = cfg.rotary_dim();
-        let theta = cfg.rope_parameters.rope_theta;
-        let m = ps.m;
-        let idx = &cfg.indexer;
-        let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
-        let ratio = idx.compress_ratio;
-        let pos = Pos::host(pos_val);
-        let rope = Rope::Delta(rope_delta);
-
         let grouped = gguf_project_sets(
             ctx,
             pass,
@@ -4380,53 +6022,96 @@ impl Qwen4ExpGraphExec {
             )?;
         }
         pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])?;
+        self.attn_batched_core(
+            ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
+        )?;
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.attn_gated,
+            &w.o_proj,
+            &ps.branch_out,
+            Some(dequant),
+            ps.m,
+            hc_inject,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batched_core(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        ps: &PrefillScratch,
+        k_cache: &KvCache,
+        v_cache: &KvCache,
+        idx_keys: &Tensor,
+        blk_keys: &Tensor,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let eps = cfg.rms_norm_eps;
+        let rot = cfg.rotary_dim();
+        let m = ps.m;
+        let idx = &cfg.indexer;
+        let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
+        let pos = at.pos;
+        let ratio = idx.compress_ratio;
 
         #[cfg(target_os = "linux")]
         let fused_qk = hd == 256
             && m <= 65535
             && ctx.max_workgroup_invocations() >= 256
+            && matches!(rope, Rope::Delta(_))
             && std::env::var_os("LILY_FUSED_QK_ROWS").is_none_or(|v| v != "0");
         #[cfg(not(target_os = "linux"))]
         let fused_qk = false;
         if fused_qk {
             #[cfg(target_os = "linux")]
-            let did_fused_all = crate::kernels::attention::attn_qkv_qsa_prep_q8(
-                ctx,
-                pass,
-                &ps.qg,
-                &w.q_norm,
-                &ps.q,
-                &ps.gate,
-                &ps.k_new,
-                &w.k_norm,
-                k_cache,
-                &ps.v_new,
-                v_cache,
-                &ps.idx_qk,
-                &w.indexer.q_norm,
-                &ps.idx_q,
-                idx_keys,
-                nq,
-                idx.n_heads,
-                rot,
-                pos,
-                m,
-                theta,
-                eps,
-                rope_delta,
-            )?;
+            let did_fused_all = if let Rope::Delta(delta) = rope {
+                crate::kernels::attention::attn_qkv_qsa_prep_q8(
+                    ctx,
+                    pass,
+                    &ps.qg,
+                    &w.q_norm,
+                    &ps.q,
+                    &ps.gate,
+                    &ps.k_new,
+                    &w.k_norm,
+                    k_cache,
+                    &ps.v_new,
+                    v_cache,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx_keys,
+                    nq,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    m,
+                    theta,
+                    eps,
+                    delta,
+                )?
+            } else {
+                false
+            };
             #[cfg(not(target_os = "linux"))]
             let did_fused_all = false;
             if !did_fused_all {
                 #[cfg(target_os = "linux")]
-                {
+                if let Rope::Delta(delta) = rope {
                     q_norm_rope_split_rows(
                         ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
-                        eps, rope_delta,
+                        eps, delta,
                     )?;
                     k_norm_rope_scatter_rows(
                         ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
-                        rope_delta,
+                        delta,
                     )?;
                 }
                 scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
@@ -4460,23 +6145,56 @@ impl Qwen4ExpGraphExec {
                 &ps.idx_q,
                 idx_keys,
             ])?;
-            let first_block = pos_val / ratio;
-            let complete = (pos_val + m) / ratio;
-            if complete > first_block {
-                qsa::qsa_block_keys(
-                    ctx,
-                    pass,
-                    idx_keys,
-                    &w.indexer.k_norm,
-                    blk_keys,
-                    ratio,
-                    first_block,
-                    complete - first_block,
-                    rot,
-                    theta,
-                    eps,
-                    rope,
-                )?;
+            let mut wrote_blocks = false;
+            match (pos.arg, at.block) {
+                (Arg::Const(p), _) => {
+                    let first_block = p / ratio;
+                    let complete = (p + m) / ratio;
+                    if complete > first_block {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            first_block,
+                            complete - first_block,
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                        wrote_blocks = true;
+                    }
+                }
+                (Arg::Gpu(_), Some((block, count))) => {
+                    ensure!(m == 1, "a GPU-supplied position needs a single row");
+                    let first_min = pos.min / ratio;
+                    let completed_end = (pos.max + 1) / ratio;
+                    if completed_end > first_min {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            Pos::gpu(block, first_min, completed_end - 1),
+                            Pos::gpu(count, 0, 1),
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                        wrote_blocks = true;
+                    }
+                }
+                (Arg::Gpu(_), None) => {
+                    bail!("a GPU-supplied position needs its block words")
+                }
+            }
+            if wrote_blocks {
                 pass.level_barrier(&[blk_keys])?;
             }
         } else {
@@ -4516,23 +6234,51 @@ impl Qwen4ExpGraphExec {
                 theta,
                 rope,
             )?;
-            let first_block = pos_val / ratio;
-            let complete = (pos_val + m) / ratio;
-            if complete > first_block {
-                qsa::qsa_block_keys(
-                    ctx,
-                    pass,
-                    idx_keys,
-                    &w.indexer.k_norm,
-                    blk_keys,
-                    ratio,
-                    first_block,
-                    complete - first_block,
-                    rot,
-                    theta,
-                    eps,
-                    rope,
-                )?;
+            match (pos.arg, at.block) {
+                (Arg::Const(p), _) => {
+                    let first_block = p / ratio;
+                    let complete = (p + m) / ratio;
+                    if complete > first_block {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            first_block,
+                            complete - first_block,
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                    }
+                }
+                (Arg::Gpu(_), Some((block, count))) => {
+                    ensure!(m == 1, "a GPU-supplied position needs a single row");
+                    let first_min = pos.min / ratio;
+                    let completed_end = (pos.max + 1) / ratio;
+                    if completed_end > first_min {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            Pos::gpu(block, first_min, completed_end - 1),
+                            Pos::gpu(count, 0, 1),
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                    }
+                }
+                (Arg::Gpu(_), None) => {
+                    bail!("a GPU-supplied position needs its block words")
+                }
             }
             pass.level_barrier(&[&ps.q, &ps.k_new, blk_keys])?;
             rope_neox(ctx, pass, &ps.q, nq, rot, pos, theta, rope)?;
@@ -4643,7 +6389,42 @@ impl Qwen4ExpGraphExec {
             Ok(false)
         };
 
+        // With a gated dense prefix on a verify pass, at most MAX_DRAFTS sparse
+        // rows remain and must use Split so they are gated in place too.
+        const { assert!(MAX_DRAFTS < qsa::QSA_QUERY_MIN_ROWS) };
         let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
+        #[cfg(target_os = "linux")]
+        let dense_gated = if ps.verify
+            && ctx.matrix_units()
+            && dense_rows > 0
+            && k_cache.scales.is_some()
+            && hd == 256
+            && ctx.max_workgroup_invocations() >= 256
+            && pos.max + dense_rows < GQA_FOLD_MIN_CONTEXT
+            && let Arg::Const(base) = pos.arg
+        {
+            sdpa_verify_q8_gated(
+                ctx,
+                pass,
+                &prefix_rows(&ps.q, dense_rows)?,
+                k_cache,
+                v_cache,
+                &prefix_rows(&ps.gate, dense_rows)?,
+                &prefix_rows(&ps.attn_gated, dense_rows)?,
+                base,
+                self.attn_scale,
+                &ps.attn_rows_split,
+            )?;
+            if dense_rows == m {
+                return pass.level_barrier(&[&ps.attn_gated]);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dense_gated = false;
+
         if pos.max + m <= idx.dense_limit() {
             if !try_dense_split_q8(&ps.q, &ps.attn_o)? {
                 let (k_dense, v_dense) = dense_kv(pos.max + m)?;
@@ -4666,7 +6447,7 @@ impl Qwen4ExpGraphExec {
                 && std::env::var_os("LILY_QSA_STAGE_BF16").is_none_or(|v| v != "0");
             let staged_kv =
                 if stage_sparse_bf16 { Some(dense_kv(pos.max + m)?) } else { None };
-            if dense_rows > 0 {
+            if dense_rows > 0 && !dense_gated {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
                 if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
@@ -4715,7 +6496,9 @@ impl Qwen4ExpGraphExec {
                 )?;
                 pass.level_barrier(&[&ps.qsa.sel, &ps.qsa.n_sel])?;
                 match ps.qsa.route.for_rows(qb) {
-                    SparseAttnRoute::Split if dense_rows == 0 && qb == m => {
+                    SparseAttnRoute::Split
+                        if dense_gated || (dense_rows == 0 && qb == m) =>
+                    {
                         qsa::qsa_attention_bf16_gated(
                             ctx,
                             pass,
@@ -4812,226 +6595,691 @@ impl Qwen4ExpGraphExec {
                 }
             }
             if gated_in_place {
-                pass.level_barrier(&[&ps.attn_gated])?;
-                return Self::project_branch_out(
-                    ctx,
-                    pass,
-                    &ps.attn_gated,
-                    &w.o_proj,
-                    &ps.branch_out,
-                    Some(dequant),
-                    m,
-                    hc_inject,
-                );
+                return pass.level_barrier(&[&ps.attn_gated]);
             }
         }
         pass.level_barrier(&[&ps.attn_o])?;
         sigmoid_mul_bf16(ctx, pass, &ps.gate, &ps.attn_o, &ps.attn_gated)?;
-        pass.level_barrier(&[&ps.attn_gated])?;
-        Self::project_branch_out(
-            ctx,
-            pass,
-            &ps.attn_gated,
-            &w.o_proj,
-            &ps.branch_out,
-            Some(dequant),
-            m,
-            hc_inject,
-        )
+        pass.level_barrier(&[&ps.attn_gated])
     }
 
-    /// Feeds prompt `tokens` in chunks of up to `prefill_chunk`. When `logits`
-    /// is true, returns the final row's vocab-sized F32 logits.
-    pub(crate) fn prefill(
+    // --- MTP draft head ----------------------------------------------------
+
+    fn mtp_theta(&self) -> f32 {
+        let cfg = &self.cfg;
+        cfg.mtp.map_or(cfg.rope_parameters.rope_theta, |m| m.rope_theta)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_input<'p>(
         &self,
         ctx: &MetalContext,
-        state: &mut Qwen4ExpGraphState,
-        scratch: &mut Qwen4ExpGraphScratch,
-        tokens: &[u32],
-        logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
-        ensure!(!tokens.is_empty(), "empty Qwen4Exp graph prefill");
-        check_tokens(tokens, self.cfg.vocab_size)?;
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        scratch.ensure_prefill(ctx, self, tokens.len())?;
+        pass: &ComputePass<'_>,
+        mtp: &MtpW,
+        hidden: &Tensor,
+        ids: &Tensor,
+        s: &Qwen4ExpGraphScratch,
+        ps: &'p PrefillScratch,
+    ) -> Result<&'p Tensor> {
+        let cfg = &self.cfg;
+        let (h, g, eps) = (cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps);
+        let rows = ps.m;
+        ensure!(
+            hidden.shape() == [rows, g * h] && ids.numel() == rows,
+            "draft head input shape mismatch"
+        );
+        let hyper = ps
+            .mtp_hyper
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("draft head without scratch"))?;
 
-        let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
-        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
-        let num_layers = self.layers.len();
-        let n_chunks = tokens.len().div_ceil(self.prefill_chunk);
+        rmsnorm_grouped_bf16(
+            ctx,
+            pass,
+            hidden,
+            &mtp.norm_hidden,
+            &ps.hc.hn,
+            h,
+            g,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )?;
+        embed_rows(ctx, pass, &self.embed_tokens, ids, &ps.x)?;
+        pass.level_barrier(&[&ps.hc.hn, &ps.x])?;
+        let hn_streams = ps.hc.hn.view(0, &[rows * g, h])?;
+        let hyper_streams = hyper.view(0, &[rows * g, h])?;
+        project_mat(
+            ctx,
+            pass,
+            &hn_streams,
+            &mtp.fc_hidden,
+            &hyper_streams,
+            &s.dequant,
+        )?;
+        rmsnorm_bf16(
+            ctx,
+            pass,
+            &ps.x,
+            &mtp.norm_embedding,
+            &ps.x,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )?;
+        pass.level_barrier(&[hyper, &ps.x])?;
+        project_mat(ctx, pass, &ps.x, &mtp.fc_embedding, &ps.branch_out, &s.dequant)?;
+        pass.level_barrier(&[&ps.branch_out])?;
+        hc_broadcast_bf16(ctx, pass, &ps.branch_out, &ps.hc.up, h, g)?;
+        pass.level_barrier(&[&ps.hc.up])?;
+        add_bf16(ctx, pass, hyper, &ps.hc.up, hyper)?;
+        pass.level_barrier(&[hyper])?;
+        Ok(hyper)
+    }
 
-        for (ci, chunk) in tokens.chunks(self.prefill_chunk).enumerate() {
-            let is_last = ci + 1 == n_chunks;
-            let cap = scratch.prefill.as_ref().expect("allocated above");
-            let ps = cap.chunk(chunk)?;
-            if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
-                self.stage_ngram(w, p, chunk, pst.hist)?;
-            }
-            let m = ps.m;
-            let pos = state.pos;
-            let conv_slot = state.conv_slot;
-            let pass = begin_batched(ctx, m)?;
-            pass.set_label("qwen4exp graph prefill");
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_block(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        mtp: &MtpW,
+        mst: &MtpState,
+        hidden: &Tensor,
+        ids: &Tensor,
+        pos0: AttnPos<'_>,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps)?;
+        let theta = self.mtp_theta();
 
-            embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
-            pass.level_barrier(&[&ps.x])?;
-            hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
-            pass.level_barrier(&[&ps.hyper])?;
+        let MixerW::Attn(w) = &mtp.layer.mixer else {
+            bail!("draft head block is not attention")
+        };
+        let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = &mst.layer
+        else {
+            bail!("draft head state is not attention")
+        };
+        self.hc_read_rows_with_inject(
+            ctx,
+            pass,
+            &mtp.layer.attn_hc,
+            hyper,
+            &ps.hc,
+            ps.m,
+            &s.dequant,
+            None,
+            ps.verify,
+        )?;
+        let mtp_fuse = ps.m <= GEMV_MAX_ROWS_WIDE;
+        let mtp_hc = mtp_fuse.then_some(HcInjectTarget { hyper, inj: &ps.hc.inj, g });
+        let attn_injected = self.attn_batched_theta(
+            ctx, pass, w, &s.dequant, ps, k_cache, v_cache, idx_keys, blk_keys, pos0,
+            theta, rope, mtp_hc,
+        )?;
+        if attn_injected {
+            pass.level_barrier(&[hyper])?;
+            self.hc_read_rows_with_inject(
+                ctx,
+                pass,
+                &mtp.layer.mlp_hc,
+                hyper,
+                &ps.hc,
+                ps.m,
+                &s.dequant,
+                None,
+                ps.verify,
+            )?;
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            self.hc_read_rows_with_inject(
+                ctx,
+                pass,
+                &mtp.layer.mlp_hc,
+                hyper,
+                &ps.hc,
+                ps.m,
+                &s.dequant,
+                Some(&ps.branch_out),
+                ps.verify,
+            )?;
+        }
+        let moe_injected = prefill_moe(
+            ctx,
+            pass,
+            &moe_dims(cfg),
+            &mtp.layer.ffn,
+            &PrefillMoeIo {
+                x: &ps.hc.mixed,
+                out: &ps.branch_out,
+                stack: &ps.stack,
+                mlp_gate: &ps.mlp_gate,
+                mlp_up: &ps.mlp_up,
+                mlp_act: &ps.mlp_act,
+                dequant: &s.dequant,
+                hc_inject: mtp_hc,
+            },
+            &ps.moe,
+        )?;
+        if moe_injected {
+            pass.level_barrier(&[hyper])
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+            pass.level_barrier(&[hyper])
+        }
+    }
 
-            let fuse_epilogue = m <= GEMV_MAX_ROWS_WIDE;
-            let mut pending_inject = false;
-            for (li, (layer, lstate)) in
-                self.layers.iter().zip(&state.layers).enumerate()
-            {
-                if let (Some(w), Some(p), Some(pst)) = (&layer.ple, &ps.ple, &state.ple)
-                {
-                    if pending_inject {
-                        hc_inject_bf16(
-                            ctx,
-                            &pass,
-                            &ps.hyper,
-                            &ps.branch_out,
-                            &ps.hc.inj,
-                            h,
-                            g,
-                        )?;
-                        pass.level_barrier(&[&ps.hyper])?;
-                        pending_inject = false;
-                    }
-                    self.ple_batched(
+    #[allow(clippy::too_many_arguments)]
+    fn attn_cache_writes(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        layer: &LayerState,
+        pos: usize,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let eps = cfg.rms_norm_eps;
+        let rot = cfg.rotary_dim();
+        let m = ps.m;
+        let idx = &cfg.indexer;
+        let theta = self.mtp_theta();
+        let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = layer else {
+            bail!("draft head state is not attention")
+        };
+
+        let grouped = gguf_project_sets(
+            ctx,
+            pass,
+            &ps.hc.mixed,
+            &[
+                (&w.k_proj, &ps.k_new),
+                (&w.v_proj, &ps.v_new),
+                (&w.indexer.qk_proj, &ps.idx_qk),
+            ],
+        )?;
+        if !grouped {
+            project_mat(ctx, pass, &ps.hc.mixed, &w.k_proj, &ps.k_new, &s.dequant)?;
+            project_mat(ctx, pass, &ps.hc.mixed, &w.v_proj, &ps.v_new, &s.dequant)?;
+            project_mat(
+                ctx,
+                pass,
+                &ps.hc.mixed,
+                &w.indexer.qk_proj,
+                &ps.idx_qk,
+                &s.dequant,
+            )?;
+        }
+        pass.level_barrier(&[&ps.k_new, &ps.v_new, &ps.idx_qk])?;
+        rmsnorm_bf16(
+            ctx,
+            pass,
+            &ps.k_new,
+            &w.k_norm,
+            &ps.k_new,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )?;
+        qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
+        pass.level_barrier(&[&ps.k_new, idx_keys])?;
+        rope_neox(
+            ctx,
+            pass,
+            &ps.k_new,
+            cfg.num_key_value_heads,
+            rot,
+            pos,
+            theta,
+            rope,
+        )?;
+        let ratio = idx.compress_ratio;
+        let first_block = pos / ratio;
+        let complete = (pos + m) / ratio;
+        if complete > first_block {
+            qsa::qsa_block_keys(
+                ctx,
+                pass,
+                idx_keys,
+                &w.indexer.k_norm,
+                blk_keys,
+                ratio,
+                first_block,
+                complete - first_block,
+                rot,
+                theta,
+                eps,
+                rope,
+            )?;
+        }
+        pass.level_barrier(&[&ps.k_new, blk_keys])?;
+        scatter_kv(ctx, pass, k_cache, &ps.k_new, pos)?;
+        scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+        pass.level_barrier(&[&k_cache.values, &v_cache.values])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_block_caches(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        mtp: &MtpW,
+        mst: &MtpState,
+        hidden: &Tensor,
+        ids: &Tensor,
+        pos0: usize,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps)?;
+        let MixerW::Attn(w) = &mtp.layer.mixer else {
+            bail!("draft head block is not attention")
+        };
+        self.hc_read_rows_with_inject(
+            ctx,
+            pass,
+            &mtp.layer.attn_hc,
+            hyper,
+            &ps.hc,
+            ps.m,
+            &s.dequant,
+            None,
+            ps.verify,
+        )?;
+        self.attn_cache_writes(ctx, pass, w, s, ps, &mst.layer, pos0, rope)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_catch_up(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        mtp: &MtpW,
+        mst: &MtpState,
+        pos: usize,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        let wide = self.cfg.hc_width();
+        let m = ps.m;
+        let hidden_in = ps
+            .mtp_hidden_in
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("draft head without prefill scratch"))?;
+        let (rows, pos0) = if pos > 0 { (m, pos - 1) } else { (m - 1, 0) };
+        if rows > 0 {
+            if pos > 0 {
+                copy_words(ctx, pass, &mst.hidden, &hidden_in.view(0, &[wide])?)?;
+                if m > 1 {
+                    copy_words(
                         ctx,
-                        &pass,
-                        w,
-                        p,
-                        &pst.conv_windows[conv_slot],
-                        &pst.conv_windows[1 - conv_slot],
-                        &ps.hyper,
-                        &scratch.dequant,
-                        m,
+                        pass,
+                        &ps.hyper.view(0, &[m - 1, wide])?,
+                        &hidden_in.view(wide, &[m - 1, wide])?,
                     )?;
                 }
+            } else {
+                copy_words(
+                    ctx,
+                    pass,
+                    &ps.hyper.view(0, &[m - 1, wide])?,
+                    &hidden_in.view(0, &[m - 1, wide])?,
+                )?;
+            }
+            let ids = if pos > 0 {
+                ps.ids.view(0, &[m])?
+            } else {
+                ps.ids.view(1, &[m - 1])?
+            };
+            pass.level_barrier(&[hidden_in])?;
+            let ps_rows = ps.rows(rows)?;
+            let hidden = hidden_in.view(0, &[rows, wide])?;
+            self.mtp_block_caches(
+                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope,
+            )?;
+        }
+        copy_words(ctx, pass, &ps.hyper.view((m - 1) * wide, &[wide])?, &mst.hidden)?;
+        pass.level_barrier(&[&mst.hidden])
+    }
 
-                let prev = if pending_inject { Some(&ps.branch_out) } else { None };
+    /// Encodes a batched trunk pass (prefill or speculative verify) without
+    /// committing. Returns the [`EncodedPass`] with `s.sync.signal_done`
+    /// already recorded.
+    fn encode_batch<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        mode: BatchMode<'_>,
+    ) -> Result<EncodedPass<'a>> {
+        let m = ps.m;
+        let pass = begin_batched(ctx, m)?;
+        ensure!(state.pos + m <= state.capacity, "sequence full ({})", state.capacity);
+        let cfg = &self.cfg;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let pos = state.pos;
+        let conv_slot = state.conv_slot;
+        let verify = matches!(mode, BatchMode::Verify { .. });
+        pass.set_label(if verify { "verify" } else { "qwen4exp graph prefill" });
+        if verify {
+            ensure!(
+                m <= self.verify_max_drafts() + 1,
+                "verify batch of {m} rows exceeds {}",
+                self.verify_max_drafts() + 1
+            );
+            #[cfg(target_os = "linux")]
+            pass.set_short();
+        }
+        let spec = if verify { s.spec.as_ref() } else { None };
+        let rope = Rope::Delta(state.rope_delta);
+
+        embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        pass.level_barrier(&[&ps.x])?;
+        hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
+        pass.level_barrier(&[&ps.hyper])?;
+
+        let mut gdn_index = 0usize;
+        let mut gdn_idx_of = Vec::with_capacity(self.layers.len());
+        for lstate in &state.layers {
+            if matches!(lstate, LayerState::Gdn { .. }) {
+                gdn_idx_of.push(Some(gdn_index));
+                gdn_index += 1;
+            } else {
+                gdn_idx_of.push(None);
+            }
+        }
+        let dflash2_aux = match (&self.dflash2, &s.dflash2, mode) {
+            (Some(_), Some(dsc), BatchMode::Verify { .. }) => {
+                Some((&dsc.aux_verify, 0usize, m))
+            }
+            (Some(_), Some(dsc), BatchMode::Prefill { dflash2_tail, .. })
+                if dflash2_tail > 0 =>
+            {
+                Some((&dsc.aux_prefill, m - dflash2_tail, dflash2_tail))
+            }
+            _ => None,
+        };
+
+        let fuse_epilogue = m <= GEMV_MAX_ROWS_WIDE;
+        let mut pending_inject = false;
+        let num_layers = self.layers.len();
+        for (li, (layer, lstate)) in self.layers.iter().zip(&state.layers).enumerate() {
+            let capture = match (spec, lstate, gdn_idx_of[li]) {
+                (Some(sp), LayerState::Gdn { .. }, Some(gi)) => {
+                    #[cfg(target_os = "linux")]
+                    let replay_mode = !sp.state_before.is_empty();
+                    #[cfg(not(target_os = "linux"))]
+                    let replay_mode = false;
+                    let mid = (m > 1 && !replay_mode)
+                        .then(|| {
+                            sp.mid[gi].view(
+                                0,
+                                &[
+                                    m - 1,
+                                    cfg.linear_num_value_heads,
+                                    GDN_HEAD_DIM,
+                                    GDN_HEAD_DIM,
+                                ],
+                            )
+                        })
+                        .transpose()?;
+                    #[cfg(target_os = "linux")]
+                    let state_before = (m > 1 && replay_mode)
+                        .then(|| {
+                            Ok::<_, anyhow::Error>((
+                                sp.state_before[gi].clone(),
+                                sp.gdn_gates[gi]
+                                    .view(0, &[m, 2, cfg.linear_num_value_heads])?,
+                            ))
+                        })
+                        .transpose()?;
+                    Some(Capture {
+                        mid,
+                        #[cfg(target_os = "linux")]
+                        state_before,
+                        conv_in: prefix_rows(&sp.conv_in[gi], m)?,
+                        ple_conv_in: sp
+                            .ple_conv_in
+                            .as_ref()
+                            .map(|t| prefix_rows(t, m))
+                            .transpose()?,
+                    })
+                }
+                (Some(sp), LayerState::Attn { .. }, _) => {
+                    let conv_in = if !sp.conv_in.is_empty() {
+                        prefix_rows(&sp.conv_in[0], 0)?
+                    } else {
+                        sp.ctrl.view(0, &[0])?
+                    };
+                    Some(Capture {
+                        mid: None,
+                        #[cfg(target_os = "linux")]
+                        state_before: None,
+                        conv_in,
+                        ple_conv_in: sp
+                            .ple_conv_in
+                            .as_ref()
+                            .map(|t| prefix_rows(t, m))
+                            .transpose()?,
+                    })
+                }
+                _ => None,
+            };
+
+            if let (Some(w), Some(p), Some(pst)) = (&layer.ple, &ps.ple, &state.ple) {
+                if pending_inject {
+                    hc_inject_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &ps.branch_out,
+                        &ps.hc.inj,
+                        h,
+                        g,
+                    )?;
+                    pass.level_barrier(&[&ps.hyper])?;
+                    pending_inject = false;
+                }
+                self.ple_batched(
+                    ctx,
+                    &pass,
+                    w,
+                    p,
+                    &pst.conv_windows[conv_slot],
+                    &pst.conv_windows[1 - conv_slot],
+                    &ps.hyper,
+                    &s.dequant,
+                    m,
+                    capture.as_ref().and_then(|c| c.ple_conv_in.as_ref()),
+                )?;
+            }
+
+            let prev = if pending_inject { Some(&ps.branch_out) } else { None };
+            self.hc_read_rows_with_inject(
+                ctx,
+                &pass,
+                &layer.attn_hc,
+                &ps.hyper,
+                &ps.hc,
+                m,
+                &s.dequant,
+                prev,
+                ps.verify,
+            )?;
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) = df.config.tap_index_at_layer_entry(li)
+            {
+                pack_aux_bf16(
+                    ctx,
+                    &pass,
+                    &ps.hc.mixed,
+                    dst_aux,
+                    h,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+            }
+
+            let mixer_hc = fuse_epilogue.then_some(HcInjectTarget {
+                hyper: &ps.hyper,
+                inj: &ps.hc.inj,
+                g,
+            });
+            let mixer_injected = match (&layer.mixer, lstate) {
+                (MixerW::Gdn(w), LayerState::Gdn { state: gs, conv_windows }) => self
+                    .gdn_prefill_branch(
+                    ctx,
+                    &pass,
+                    w,
+                    ps,
+                    &s.dequant,
+                    gs,
+                    conv_windows,
+                    conv_slot,
+                    capture.as_ref(),
+                    mixer_hc,
+                )?,
+                (
+                    MixerW::Attn(w),
+                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                ) => self.attn_batched_theta(
+                    ctx,
+                    &pass,
+                    w,
+                    &s.dequant,
+                    ps,
+                    k_cache,
+                    v_cache,
+                    idx_keys,
+                    blk_keys,
+                    AttnPos::host(pos),
+                    cfg.rope_parameters.rope_theta,
+                    rope,
+                    mixer_hc,
+                )?,
+                _ => bail!("layer/state kind mismatch at layer {li}"),
+            };
+            if mixer_injected {
+                pass.level_barrier(&[&ps.hyper])?;
                 self.hc_read_rows_with_inject(
                     ctx,
                     &pass,
-                    &layer.attn_hc,
+                    &layer.mlp_hc,
                     &ps.hyper,
                     &ps.hc,
                     m,
-                    &scratch.dequant,
-                    prev,
+                    &s.dequant,
+                    None,
+                    ps.verify,
                 )?;
-                let mixer_hc = fuse_epilogue.then_some(HcInjectTarget {
-                    hyper: &ps.hyper,
-                    inj: &ps.hc.inj,
-                    g,
-                });
-                let mixer_injected = match (&layer.mixer, lstate) {
-                    (MixerW::Gdn(w), LayerState::Gdn { state: gs, conv_windows }) => {
-                        self.gdn_prefill_branch(
-                            ctx,
-                            &pass,
-                            w,
-                            &ps,
-                            &scratch.dequant,
-                            gs,
-                            &conv_windows[conv_slot],
-                            &conv_windows[1 - conv_slot],
-                            mixer_hc,
-                        )?
-                    }
-                    (
-                        MixerW::Attn(w),
-                        LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-                    ) => self.attn_prefill_branch(
-                        ctx,
-                        &pass,
-                        w,
-                        &ps,
-                        &scratch.dequant,
-                        k_cache,
-                        v_cache,
-                        idx_keys,
-                        blk_keys,
-                        pos,
-                        state.rope_delta,
-                        mixer_hc,
-                    )?,
-                    _ => bail!("layer/state kind mismatch at layer {li}"),
-                };
-                if mixer_injected {
-                    pass.level_barrier(&[&ps.hyper])?;
-                    self.hc_read_rows_with_inject(
-                        ctx,
-                        &pass,
-                        &layer.mlp_hc,
-                        &ps.hyper,
-                        &ps.hc,
-                        m,
-                        &scratch.dequant,
-                        None,
-                    )?;
-                } else {
-                    pass.level_barrier(&[&ps.branch_out])?;
-                    self.hc_read_rows_with_inject(
-                        ctx,
-                        &pass,
-                        &layer.mlp_hc,
-                        &ps.hyper,
-                        &ps.hc,
-                        m,
-                        &scratch.dequant,
-                        Some(&ps.branch_out),
-                    )?;
-                }
-
-                let moe_hc = fuse_epilogue.then_some(HcInjectTarget {
-                    hyper: &ps.hyper,
-                    inj: &ps.hc.inj,
-                    g,
-                });
-                let moe_injected = prefill_moe(
+            } else {
+                pass.level_barrier(&[&ps.branch_out])?;
+                self.hc_read_rows_with_inject(
                     ctx,
                     &pass,
-                    &moe_dims(&self.cfg),
-                    &layer.ffn,
-                    &PrefillMoeIo {
-                        x: &ps.hc.mixed,
-                        out: &ps.branch_out,
-                        stack: &ps.stack,
-                        mlp_gate: &ps.mlp_gate,
-                        mlp_up: &ps.mlp_up,
-                        mlp_act: &ps.mlp_act,
-                        dequant: &scratch.dequant,
-                        hc_inject: moe_hc,
-                    },
-                    &ps.moe,
+                    &layer.mlp_hc,
+                    &ps.hyper,
+                    &ps.hc,
+                    m,
+                    &s.dequant,
+                    Some(&ps.branch_out),
+                    ps.verify,
                 )?;
-                if moe_injected {
+            }
+
+            let moe_hc = fuse_epilogue.then_some(HcInjectTarget {
+                hyper: &ps.hyper,
+                inj: &ps.hc.inj,
+                g,
+            });
+            let moe_injected = prefill_moe(
+                ctx,
+                &pass,
+                &moe_dims(cfg),
+                &layer.ffn,
+                &PrefillMoeIo {
+                    x: &ps.hc.mixed,
+                    out: &ps.branch_out,
+                    stack: &ps.stack,
+                    mlp_gate: &ps.mlp_gate,
+                    mlp_up: &ps.mlp_up,
+                    mlp_act: &ps.mlp_act,
+                    dequant: &s.dequant,
+                    hc_inject: moe_hc,
+                },
+                &ps.moe,
+            )?;
+            let hc_mean_tap = dflash2_aux.and_then(|aux| {
+                self.dflash2.as_ref().and_then(|df| {
+                    df.config.tap_index_at_layer_exit(li).map(|tap| (df, aux, tap))
+                })
+            });
+            if moe_injected {
+                pass.level_barrier(&[&ps.hyper])?;
+                if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
+                    pack_aux_hc_mean_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        dst_aux,
+                        h,
+                        g,
+                        df.config.target_layer_ids.len(),
+                        tap,
+                        skip,
+                        count,
+                    )?;
+                    pass.level_barrier(&[dst_aux])?;
+                }
+                pending_inject = false;
+            } else {
+                pass.level_barrier(&[&ps.branch_out])?;
+                let defer = li + 1 < num_layers
+                    && self.layers[li + 1].ple.is_none()
+                    && hc_mean_tap.is_none();
+                if !defer {
+                    hc_inject_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &ps.branch_out,
+                        &ps.hc.inj,
+                        h,
+                        g,
+                    )?;
                     pass.level_barrier(&[&ps.hyper])?;
-                    pending_inject = false;
-                } else {
-                    pass.level_barrier(&[&ps.branch_out])?;
-                    let defer =
-                        li + 1 < num_layers && self.layers[li + 1].ple.is_none();
-                    if !defer {
-                        hc_inject_bf16(
+                    if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
+                        pack_aux_hc_mean_bf16(
                             ctx,
                             &pass,
                             &ps.hyper,
-                            &ps.branch_out,
-                            &ps.hc.inj,
+                            dst_aux,
                             h,
                             g,
+                            df.config.target_layer_ids.len(),
+                            tap,
+                            skip,
+                            count,
                         )?;
-                        pass.level_barrier(&[&ps.hyper])?;
+                        pass.level_barrier(&[dst_aux])?;
                     }
-                    pending_inject = defer;
                 }
+                pending_inject = defer;
             }
+        }
 
-            if logits && is_last {
+        match mode {
+            BatchMode::Prefill { logits, dflash2_tail } => {
                 if pending_inject {
                     hc_inject_bf16(
                         ctx,
@@ -5044,37 +7292,3800 @@ impl Qwen4ExpGraphExec {
                     )?;
                     pass.level_barrier(&[&ps.hyper])?;
                 }
-                gather_row_bf16(ctx, &pass, &ps.hyper, &scratch.hyper, m - 1)?;
-                pass.level_barrier(&[&scratch.hyper])?;
-                self.hc_read_decode_after(
+                if logits == Logits::Last {
+                    gather_row_bf16(ctx, &pass, &ps.hyper, &s.hyper, m - 1)?;
+                    pass.level_barrier(&[&s.hyper])?;
+                    self.hc_read_decode_after(ctx, &pass, &self.final_mixer, s, false)?;
+                    linear_gemv(ctx, &pass, &self.lm_head, &s.hc.mixed, &s.logits)?;
+                    pass.level_barrier(&[&s.logits])?;
+                }
+                if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+                    self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope)?;
+                }
+                if dflash2_tail > 0
+                    && let (Some(df), Some(dst), Some(dsc)) =
+                        (&self.dflash2, &state.dflash2, &s.dflash2)
+                {
+                    let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                    pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
+                    df.materialize_ctx(
+                        ctx,
+                        &pass,
+                        dst,
+                        dsc,
+                        &dsc.aux_prefill,
+                        tail,
+                        Arg::Const(tail),
+                        pos + m - tail,
+                        0,
+                        &s.dequant,
+                    )?;
+                }
+            }
+            BatchMode::Verify { params, step0 } => {
+                let sp = s.spec.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("verify pass without spec scratch")
+                })?;
+                self.hc_read_rows_with_inject(
                     ctx,
                     &pass,
                     &self.final_mixer,
-                    scratch,
-                    false,
+                    &ps.hyper,
+                    &ps.hc,
+                    m,
+                    &s.dequant,
+                    None,
+                    ps.verify,
                 )?;
-                linear_gemv(
+                let logits = prefix_rows(&sp.logits, m)?;
+                project_mat(
                     ctx,
                     &pass,
+                    &ps.hc.mixed,
                     &self.lm_head,
-                    &scratch.hc.mixed,
-                    &scratch.logits,
+                    &logits,
+                    &s.dequant,
                 )?;
-                pass.level_barrier(&[&scratch.logits])?;
+                pass.level_barrier(&[&logits])?;
+                VerifySampling {
+                    logits: &logits,
+                    tokens: &ps.ids,
+                    draws: &sp.verify_tokens,
+                    sampler: &s.sampler,
+                    params,
+                    step0,
+                    rows: m,
+                    use_spec: true,
+                    barriers: VerifyBarriers::AfterEachLevel,
+                }
+                .encode(ctx, &pass, |j| sp.dists.slot(j))?;
+            }
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    /// Projects every row of `ps.hyper` into vocab-sized F32 logits in chunks
+    /// of `LOGITS_ALL_CHUNK`, appending them into `out`.
+    fn project_all_logits(
+        &self,
+        ctx: &MetalContext,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        buf: &Tensor,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
+        let vocab = self.cfg.vocab_size;
+        let wide = self.cfg.hc_width();
+        let m = ps.m;
+        for r0 in (0..m).step_by(LOGITS_ALL_CHUNK) {
+            let rc = LOGITS_ALL_CHUNK.min(m - r0);
+            let pass = begin_batched(ctx, rc)?;
+            pass.set_label("qwen4exp graph logits_all");
+            let hyper_sl = ps.hyper.view(r0 * wide, &[rc, wide])?;
+            let hc_sl = ps.hc.rows(rc)?;
+            let out_sl = buf.view(0, &[rc, vocab])?;
+            self.hc_read_rows_with_inject(
+                ctx,
+                &pass,
+                &self.final_mixer,
+                &hyper_sl,
+                &hc_sl,
+                rc,
+                &s.dequant,
+                None,
+                false,
+            )?;
+            project_mat(ctx, &pass, &hc_sl.mixed, &self.lm_head, &out_sl, &s.dequant)?;
+            pass.level_barrier(&[&out_sl])?;
+            pass.end()?.commit()?.wait_polled()?;
+            out.extend_from_slice(&out_sl.to_f32()?);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        logits: Logits,
+        dflash2_tail: usize,
+        ane: &Qwen4AnePrefill,
+    ) -> Result<()> {
+        let m = ps.m;
+        ensure!(state.pos + m <= state.capacity, "sequence full ({})", state.capacity);
+        let cfg = &self.cfg;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let pos = state.pos;
+        let conv_slot = state.conv_slot;
+        let rope = Rope::Delta(state.rope_delta);
+
+        let mut ring =
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
+        let mut pass = begin_batched(ctx, m)?;
+        pass.set_label("qwen4exp graph prefill ane");
+
+        embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        pass.level_barrier(&[&ps.x])?;
+        hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
+        pass.level_barrier(&[&ps.hyper])?;
+
+        let mut pending_inject = false;
+        let num_layers = self.layers.len();
+        for (li, (layer, lstate)) in self.layers.iter().zip(&state.layers).enumerate() {
+            if let (Some(w), Some(p), Some(pst)) = (&layer.ple, &ps.ple, &state.ple) {
+                if pending_inject {
+                    hc_inject_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &ps.branch_out,
+                        &ps.hc.inj,
+                        h,
+                        g,
+                    )?;
+                    pass.level_barrier(&[&ps.hyper])?;
+                    pending_inject = false;
+                }
+                self.ple_batched(
+                    ctx,
+                    &pass,
+                    w,
+                    p,
+                    &pst.conv_windows[conv_slot],
+                    &pst.conv_windows[1 - conv_slot],
+                    &ps.hyper,
+                    &s.dequant,
+                    m,
+                    None,
+                )?;
             }
 
-            pass.end()?.commit()?.wait_polled()?;
-            state.pos += m;
+            let prev = if pending_inject { Some(&ps.branch_out) } else { None };
+            self.hc_read_rows_with_inject(
+                ctx,
+                &pass,
+                &layer.attn_hc,
+                &ps.hyper,
+                &ps.hc,
+                m,
+                &s.dequant,
+                prev,
+                false,
+            )?;
+            if dflash2_tail > 0
+                && let (Some(df), Some(dsc)) = (&self.dflash2, &s.dflash2)
+                && let Some(tap) = df.config.tap_index_at_layer_entry(li)
+            {
+                let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                let skip = m - tail;
+                pack_aux_bf16(
+                    ctx,
+                    &pass,
+                    &ps.hc.mixed,
+                    &dsc.aux_prefill,
+                    h,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    tail,
+                )?;
+            }
+
+            match (&layer.mixer, lstate) {
+                (MixerW::Gdn(w), LayerState::Gdn { state: gdn_st, conv_windows }) => {
+                    if ane.has_mixer_in(li) {
+                        let qkv_w = cfg.gdn_conv_channels();
+                        let z_w =
+                            cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        pass = ane.run_mixer_in(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| begin_batched(c, m),
+                            li,
+                            &ps.hc.mixed,
+                            m,
+                            &[(&ps.qkv, 0, qkv_w), (&ps.z, qkv_w, z_w)],
+                            |p| {
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &ps.hc.mixed,
+                                    &w.in_proj_a,
+                                    &ps.a,
+                                    &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &ps.hc.mixed,
+                                    &w.in_proj_b,
+                                    &ps.b,
+                                    &s.dequant,
+                                )
+                            },
+                            |p, row_start, row_count| {
+                                let x_sl =
+                                    ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qkv_sl = ps
+                                    .qkv
+                                    .view(row_start * qkv_w, &[row_count, qkv_w])?;
+                                let z_sl =
+                                    ps.z.view(row_start * z_w, &[row_count, z_w])?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.in_proj_qkv,
+                                    &qkv_sl,
+                                    &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.in_proj_z,
+                                    &z_sl,
+                                    &s.dequant,
+                                )
+                            },
+                        )?;
+                    } else {
+                        project_stack_or_slices(
+                            ctx,
+                            &pass,
+                            &ps.hc.mixed,
+                            &w.in_proj,
+                            &ps.stack,
+                            [
+                                (&w.in_proj_qkv, &ps.qkv),
+                                (&w.in_proj_z, &ps.z),
+                                (&w.in_proj_a, &ps.a),
+                                (&w.in_proj_b, &ps.b),
+                            ],
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
+                    }
+                    self.gdn_batched_core(
+                        ctx,
+                        &pass,
+                        w,
+                        ps,
+                        gdn_st,
+                        conv_windows,
+                        conv_slot,
+                        None,
+                    )?;
+                    if ane.has_mixer_out(li) {
+                        let gdn_inner =
+                            cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        pass = ane.run_mixer_out(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| begin_batched(c, m),
+                            li,
+                            &ps.gdn_gated,
+                            &ps.branch_out,
+                            m,
+                            |p, row_start, row_count| {
+                                let x_sl = ps.gdn_gated.view(
+                                    row_start * gdn_inner,
+                                    &[row_count, gdn_inner],
+                                )?;
+                                let out_sl = ps
+                                    .branch_out
+                                    .view(row_start * h, &[row_count, h])?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.out_proj,
+                                    &out_sl,
+                                    &s.dequant,
+                                )
+                            },
+                        )?;
+                    } else {
+                        project_mat(
+                            ctx,
+                            &pass,
+                            &ps.gdn_gated,
+                            &w.out_proj,
+                            &ps.branch_out,
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&ps.branch_out])?;
+                    }
+                }
+                (
+                    MixerW::Attn(w),
+                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                ) => {
+                    if ane.has_mixer_in(li) {
+                        let qg_w = 2 * cfg.num_attention_heads * cfg.head_dim;
+                        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+                        pass = ane.run_mixer_in(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| begin_batched(c, m),
+                            li,
+                            &ps.hc.mixed,
+                            m,
+                            &[
+                                (&ps.qg, 0, qg_w),
+                                (&ps.k_new, qg_w, kv_w),
+                                (&ps.v_new, qg_w + kv_w, kv_w),
+                            ],
+                            |p| {
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &ps.hc.mixed,
+                                    &w.indexer.qk_proj,
+                                    &ps.idx_qk,
+                                    &s.dequant,
+                                )
+                            },
+                            |p, row_start, row_count| {
+                                let x_sl =
+                                    ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qg_sl =
+                                    ps.qg.view(row_start * qg_w, &[row_count, qg_w])?;
+                                let k_sl = ps
+                                    .k_new
+                                    .view(row_start * kv_w, &[row_count, kv_w])?;
+                                let v_sl = ps
+                                    .v_new
+                                    .view(row_start * kv_w, &[row_count, kv_w])?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.q_proj, &qg_sl, &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.k_proj, &k_sl, &s.dequant,
+                                )?;
+                                project_mat(ctx, p, &x_sl, &w.v_proj, &v_sl, &s.dequant)
+                            },
+                        )?;
+                    } else {
+                        let grouped = gguf_project_sets(
+                            ctx,
+                            &pass,
+                            &ps.hc.mixed,
+                            &[
+                                (&w.q_proj, &ps.qg),
+                                (&w.k_proj, &ps.k_new),
+                                (&w.v_proj, &ps.v_new),
+                                (&w.indexer.qk_proj, &ps.idx_qk),
+                            ],
+                        )?;
+                        if !grouped {
+                            project_stack_or_slices(
+                                ctx,
+                                &pass,
+                                &ps.hc.mixed,
+                                &w.qkv_proj,
+                                &ps.stack,
+                                [
+                                    (&w.q_proj, &ps.qg),
+                                    (&w.k_proj, &ps.k_new),
+                                    (&w.v_proj, &ps.v_new),
+                                ],
+                                &s.dequant,
+                            )?;
+                            project_mat(
+                                ctx,
+                                &pass,
+                                &ps.hc.mixed,
+                                &w.indexer.qk_proj,
+                                &ps.idx_qk,
+                                &s.dequant,
+                            )?;
+                        }
+                        pass.level_barrier(&[
+                            &ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk,
+                        ])?;
+                    }
+                    self.attn_batched_core(
+                        ctx,
+                        &pass,
+                        w,
+                        ps,
+                        k_cache,
+                        v_cache,
+                        idx_keys,
+                        blk_keys,
+                        AttnPos::host(pos),
+                        cfg.rope_parameters.rope_theta,
+                        rope,
+                    )?;
+                    if ane.has_mixer_out(li) {
+                        let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+                        pass = ane.run_mixer_out(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| begin_batched(c, m),
+                            li,
+                            &ps.attn_gated,
+                            &ps.branch_out,
+                            m,
+                            |p, row_start, row_count| {
+                                let x_sl = ps
+                                    .attn_gated
+                                    .view(row_start * attn_hq, &[row_count, attn_hq])?;
+                                let out_sl = ps
+                                    .branch_out
+                                    .view(row_start * h, &[row_count, h])?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.o_proj, &out_sl, &s.dequant,
+                                )
+                            },
+                        )?;
+                    } else {
+                        project_mat(
+                            ctx,
+                            &pass,
+                            &ps.attn_gated,
+                            &w.o_proj,
+                            &ps.branch_out,
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&ps.branch_out])?;
+                    }
+                }
+                _ => bail!("layer/state kind mismatch at layer {li}"),
+            }
+
+            self.hc_read_rows_with_inject(
+                ctx,
+                &pass,
+                &layer.mlp_hc,
+                &ps.hyper,
+                &ps.hc,
+                m,
+                &s.dequant,
+                Some(&ps.branch_out),
+                false,
+            )?;
+            let moe_io = PrefillMoeIo {
+                x: &ps.hc.mixed,
+                out: &ps.branch_out,
+                stack: &ps.stack,
+                mlp_gate: &ps.mlp_gate,
+                mlp_up: &ps.mlp_up,
+                mlp_act: &ps.mlp_act,
+                dequant: &s.dequant,
+                hc_inject: None,
+            };
+            if ane.has_shared_ffn(li) && layer.ffn.expert_gate.gguf().is_some() {
+                let (next_pass, shared_state) = ane.kick_shared_ffn(
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| begin_batched(c, m),
+                    li,
+                    &ps.hc.mixed,
+                    m,
+                )?;
+                let shared_state_cell = std::cell::RefCell::new(shared_state);
+                let ring_cell = std::cell::RefCell::new(&mut ring);
+                pass = crate::moe_ffn::prefill_moe_ane_shared(
+                    ctx,
+                    next_pass,
+                    &moe_dims(cfg),
+                    &layer.ffn,
+                    &moe_io,
+                    &ps.moe,
+                    |p, shared_out| {
+                        ane.advance_shared_ffn(
+                            ctx,
+                            p,
+                            *ring_cell.borrow_mut(),
+                            |c| begin_batched(c, m),
+                            li,
+                            &ps.hc.mixed,
+                            shared_out,
+                            m,
+                            &mut shared_state_cell.borrow_mut(),
+                        )
+                    },
+                    |p, shared_out| {
+                        ane.finish_shared_ffn(
+                            ctx,
+                            p,
+                            *ring_cell.borrow_mut(),
+                            |c| begin_batched(c, m),
+                            li,
+                            &ps.hc.mixed,
+                            shared_out,
+                            m,
+                            &mut shared_state_cell.borrow_mut(),
+                        )
+                    },
+                )?;
+            } else {
+                prefill_moe(ctx, &pass, &moe_dims(cfg), &layer.ffn, &moe_io, &ps.moe)?;
+            }
+            pass.level_barrier(&[&ps.branch_out])?;
+
+            let hc_mean_tap = (dflash2_tail > 0)
+                .then(|| {
+                    self.dflash2
+                        .as_ref()
+                        .and_then(|df| df.config.tap_index_at_layer_exit(li))
+                })
+                .flatten();
+            let defer = li + 1 < num_layers
+                && self.layers[li + 1].ple.is_none()
+                && hc_mean_tap.is_none();
+            if defer {
+                pending_inject = true;
+            } else {
+                hc_inject_bf16(
+                    ctx,
+                    &pass,
+                    &ps.hyper,
+                    &ps.branch_out,
+                    &ps.hc.inj,
+                    h,
+                    g,
+                )?;
+                pass.level_barrier(&[&ps.hyper])?;
+                if let (Some(tap), Some(df), Some(dsc)) =
+                    (hc_mean_tap, &self.dflash2, &s.dflash2)
+                {
+                    let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                    let skip = m - tail;
+                    pack_aux_hc_mean_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &dsc.aux_prefill,
+                        h,
+                        g,
+                        df.config.target_layer_ids.len(),
+                        tap,
+                        skip,
+                        tail,
+                    )?;
+                    pass.level_barrier(&[&dsc.aux_prefill])?;
+                }
+                pending_inject = false;
+            }
+        }
+
+        if pending_inject {
+            hc_inject_bf16(ctx, &pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+            pass.level_barrier(&[&ps.hyper])?;
+        }
+        if logits == Logits::Last {
+            gather_row_bf16(ctx, &pass, &ps.hyper, &s.hyper, m - 1)?;
+            pass.level_barrier(&[&s.hyper])?;
+            self.hc_read_decode_after(ctx, &pass, &self.final_mixer, s, false)?;
+            linear_gemv(ctx, &pass, &self.lm_head, &s.hc.mixed, &s.logits)?;
+            pass.level_barrier(&[&s.logits])?;
+        }
+        if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope)?;
+        }
+        if dflash2_tail > 0
+            && let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &s.dflash2)
+        {
+            let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+            pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_prefill,
+                tail,
+                Arg::Const(tail),
+                pos + m - tail,
+                0,
+                &s.dequant,
+            )?;
+        }
+        ring.drain()?;
+        s.sync.signal_done(&pass)?;
+        pass.commit_wait()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_ane_pipelined<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        ps_a: &PrefillScratch,
+        ps_b: &PrefillScratch,
+        pipe: &PrefillPipelineScratch,
+        logits_last: bool,
+        ane: &Qwen4AnePrefill,
+    ) -> Result<()> {
+        let (m_a, m_b) = (ps_a.m, ps_b.m);
+        let m_max = m_a.max(m_b);
+        let m_total = m_a + m_b;
+        ensure!(
+            state.pos + m_total <= state.capacity,
+            "sequence full ({})",
+            state.capacity
+        );
+        let cfg = &self.cfg;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let qkv_w = cfg.gdn_conv_channels();
+        let gdn_inner = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        let qg_w = 2 * cfg.num_attention_heads * cfg.head_dim;
+        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+        let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+        let pos_a = state.pos;
+        let pos_b = state.pos + m_a;
+        let conv_slot = state.conv_slot;
+        let rope = Rope::Delta(state.rope_delta);
+        let mid_conv = &pipe.mid_conv_window;
+        let total_moe_stages: usize = if use_g16_kernels(ctx) { 3 } else { 2 };
+
+        let mut ring =
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
+        let mut pass = begin_batched(ctx, m_max)?;
+        pass.set_label("qwen4exp graph prefill ane_pipe");
+
+        embed_rows(ctx, &pass, &self.embed_tokens, &ps_a.ids, &ps_a.x)?;
+        pass.level_barrier(&[&ps_a.x])?;
+        hc_broadcast_bf16(ctx, &pass, &ps_a.x, &ps_a.hyper, h, g)?;
+        pass.level_barrier(&[&ps_a.hyper, &ps_a.x])?;
+        embed_rows(ctx, &pass, &self.embed_tokens, &ps_b.ids, &ps_b.x)?;
+        pass.level_barrier(&[&ps_b.x])?;
+        hc_broadcast_bf16(ctx, &pass, &ps_b.x, &ps_b.hyper, h, g)?;
+        pass.level_barrier(&[&ps_b.hyper])?;
+
+        let run_gpu_mixer_in = |pass: &ComputePass<'a>,
+                                layer: &LayerW,
+                                ps: &PrefillScratch|
+         -> Result<()> {
+            match &layer.mixer {
+                MixerW::Gdn(w) => {
+                    project_stack_or_slices(
+                        ctx,
+                        pass,
+                        &ps.hc.mixed,
+                        &w.in_proj,
+                        &ps.stack,
+                        [
+                            (&w.in_proj_qkv, &ps.qkv),
+                            (&w.in_proj_z, &ps.z),
+                            (&w.in_proj_a, &ps.a),
+                            (&w.in_proj_b, &ps.b),
+                        ],
+                        &s.dequant,
+                    )?;
+                    pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])
+                }
+                MixerW::Attn(w) => {
+                    let grouped = gguf_project_sets(
+                        ctx,
+                        pass,
+                        &ps.hc.mixed,
+                        &[
+                            (&w.q_proj, &ps.qg),
+                            (&w.k_proj, &ps.k_new),
+                            (&w.v_proj, &ps.v_new),
+                            (&w.indexer.qk_proj, &ps.idx_qk),
+                        ],
+                    )?;
+                    if !grouped {
+                        project_stack_or_slices(
+                            ctx,
+                            pass,
+                            &ps.hc.mixed,
+                            &w.qkv_proj,
+                            &ps.stack,
+                            [
+                                (&w.q_proj, &ps.qg),
+                                (&w.k_proj, &ps.k_new),
+                                (&w.v_proj, &ps.v_new),
+                            ],
+                            &s.dequant,
+                        )?;
+                        project_mat(
+                            ctx,
+                            pass,
+                            &ps.hc.mixed,
+                            &w.indexer.qk_proj,
+                            &ps.idx_qk,
+                            &s.dequant,
+                        )?;
+                    }
+                    pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])
+                }
+            }
+        };
+
+        let run_gpu_mixer_out = |pass: &ComputePass<'a>,
+                                 layer: &LayerW,
+                                 ps: &PrefillScratch|
+         -> Result<()> {
+            match &layer.mixer {
+                MixerW::Gdn(w) => project_mat(
+                    ctx,
+                    pass,
+                    &ps.gdn_gated,
+                    &w.out_proj,
+                    &ps.branch_out,
+                    &s.dequant,
+                )?,
+                MixerW::Attn(w) => project_mat(
+                    ctx,
+                    pass,
+                    &ps.attn_gated,
+                    &w.o_proj,
+                    &ps.branch_out,
+                    &s.dequant,
+                )?,
+            }
+            pass.level_barrier(&[&ps.branch_out])
+        };
+
+        let prep_attn_read = |pass: &ComputePass<'a>,
+                              lid: usize,
+                              ps: &PrefillScratch,
+                              mut pending_inject: bool,
+                              is_b: bool|
+         -> Result<()> {
+            let layer = &self.layers[lid];
+            if let (Some(w), Some(p), Some(pst)) = (&layer.ple, &ps.ple, &state.ple) {
+                if pending_inject {
+                    hc_inject_bf16(
+                        ctx,
+                        pass,
+                        &ps.hyper,
+                        &ps.branch_out,
+                        &ps.hc.inj,
+                        h,
+                        g,
+                    )?;
+                    pass.level_barrier(&[&ps.hyper])?;
+                    pending_inject = false;
+                }
+                let mid_ple = pipe.mid_ple_conv_window.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("mid_ple_conv_window missing for pipelined PLE")
+                })?;
+                let (ple_in, ple_out) = if is_b {
+                    (mid_ple, &pst.conv_windows[1 - conv_slot])
+                } else {
+                    (&pst.conv_windows[conv_slot], mid_ple)
+                };
+                self.ple_batched(
+                    ctx, pass, w, p, ple_in, ple_out, &ps.hyper, &s.dequant, ps.m, None,
+                )?;
+            }
+            let prev = if pending_inject { Some(&ps.branch_out) } else { None };
+            self.hc_read_rows_with_inject(
+                ctx,
+                pass,
+                &layer.attn_hc,
+                &ps.hyper,
+                &ps.hc,
+                ps.m,
+                &s.dequant,
+                prev,
+                false,
+            )
+        };
+
+        let finish_mixer_in_mb = |pass: ComputePass<'a>,
+                                  ring: &mut crate::ane_ffn::PendingRing<'a>,
+                                  lid: usize,
+                                  ps: &PrefillScratch,
+                                  st: &mut AneProjState|
+         -> Result<ComputePass<'a>> {
+            match &self.layers[lid].mixer {
+                MixerW::Gdn(w) => ane.finish_mixer_in_with_gpu(
+                    ctx,
+                    pass,
+                    ring,
+                    |c| begin_batched(c, m_max),
+                    lid,
+                    &ps.hc.mixed,
+                    ps.m,
+                    &[(&ps.qkv, 0, qkv_w), (&ps.z, qkv_w, gdn_inner)],
+                    st,
+                    |p| {
+                        project_mat(
+                            ctx,
+                            p,
+                            &ps.hc.mixed,
+                            &w.in_proj_a,
+                            &ps.a,
+                            &s.dequant,
+                        )?;
+                        project_mat(
+                            ctx,
+                            p,
+                            &ps.hc.mixed,
+                            &w.in_proj_b,
+                            &ps.b,
+                            &s.dequant,
+                        )
+                    },
+                    |p, row_start, row_count| {
+                        let x_sl = ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                        let qkv_sl =
+                            ps.qkv.view(row_start * qkv_w, &[row_count, qkv_w])?;
+                        let z_sl =
+                            ps.z.view(row_start * gdn_inner, &[row_count, gdn_inner])?;
+                        project_mat(
+                            ctx,
+                            p,
+                            &x_sl,
+                            &w.in_proj_qkv,
+                            &qkv_sl,
+                            &s.dequant,
+                        )?;
+                        project_mat(ctx, p, &x_sl, &w.in_proj_z, &z_sl, &s.dequant)
+                    },
+                ),
+                MixerW::Attn(w) => ane.finish_mixer_in_with_gpu(
+                    ctx,
+                    pass,
+                    ring,
+                    |c| begin_batched(c, m_max),
+                    lid,
+                    &ps.hc.mixed,
+                    ps.m,
+                    &[
+                        (&ps.qg, 0, qg_w),
+                        (&ps.k_new, qg_w, kv_w),
+                        (&ps.v_new, qg_w + kv_w, kv_w),
+                    ],
+                    st,
+                    |p| {
+                        project_mat(
+                            ctx,
+                            p,
+                            &ps.hc.mixed,
+                            &w.indexer.qk_proj,
+                            &ps.idx_qk,
+                            &s.dequant,
+                        )
+                    },
+                    |p, row_start, row_count| {
+                        let x_sl = ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                        let qg_sl = ps.qg.view(row_start * qg_w, &[row_count, qg_w])?;
+                        let k_sl =
+                            ps.k_new.view(row_start * kv_w, &[row_count, kv_w])?;
+                        let v_sl =
+                            ps.v_new.view(row_start * kv_w, &[row_count, kv_w])?;
+                        project_mat(ctx, p, &x_sl, &w.q_proj, &qg_sl, &s.dequant)?;
+                        project_mat(ctx, p, &x_sl, &w.k_proj, &k_sl, &s.dequant)?;
+                        project_mat(ctx, p, &x_sl, &w.v_proj, &v_sl, &s.dequant)
+                    },
+                ),
+            }
+        };
+
+        let advance_mixer_in_a = |pass: ComputePass<'a>,
+                                  ring: &mut crate::ane_ffn::PendingRing<'a>,
+                                  lid: usize,
+                                  st: &mut AneProjState|
+         -> Result<ComputePass<'a>> {
+            match &self.layers[lid].mixer {
+                MixerW::Gdn(_) => ane.advance_mixer_in(
+                    ctx,
+                    pass,
+                    ring,
+                    |c| begin_batched(c, m_max),
+                    lid,
+                    &ps_a.hc.mixed,
+                    m_a,
+                    &[(&ps_a.qkv, 0, qkv_w), (&ps_a.z, qkv_w, gdn_inner)],
+                    st,
+                ),
+                MixerW::Attn(_) => ane.advance_mixer_in(
+                    ctx,
+                    pass,
+                    ring,
+                    |c| begin_batched(c, m_max),
+                    lid,
+                    &ps_a.hc.mixed,
+                    m_a,
+                    &[
+                        (&ps_a.qg, 0, qg_w),
+                        (&ps_a.k_new, qg_w, kv_w),
+                        (&ps_a.v_new, qg_w + kv_w, kv_w),
+                    ],
+                    st,
+                ),
+            }
+        };
+
+        let finish_mixer_out_mb = |pass: ComputePass<'a>,
+                                   ring: &mut crate::ane_ffn::PendingRing<'a>,
+                                   lid: usize,
+                                   ps: &PrefillScratch,
+                                   st: &mut AneProjState|
+         -> Result<ComputePass<'a>> {
+            match &self.layers[lid].mixer {
+                MixerW::Gdn(w) => ane.finish_mixer_out_with_gpu(
+                    ctx,
+                    pass,
+                    ring,
+                    |c| begin_batched(c, m_max),
+                    lid,
+                    &ps.gdn_gated,
+                    &ps.branch_out,
+                    ps.m,
+                    st,
+                    |p, row_start, row_count| {
+                        let x_sl = ps
+                            .gdn_gated
+                            .view(row_start * gdn_inner, &[row_count, gdn_inner])?;
+                        let out_sl =
+                            ps.branch_out.view(row_start * h, &[row_count, h])?;
+                        project_mat(ctx, p, &x_sl, &w.out_proj, &out_sl, &s.dequant)
+                    },
+                ),
+                MixerW::Attn(w) => ane.finish_mixer_out_with_gpu(
+                    ctx,
+                    pass,
+                    ring,
+                    |c| begin_batched(c, m_max),
+                    lid,
+                    &ps.attn_gated,
+                    &ps.branch_out,
+                    ps.m,
+                    st,
+                    |p, row_start, row_count| {
+                        let x_sl = ps
+                            .attn_gated
+                            .view(row_start * attn_hq, &[row_count, attn_hq])?;
+                        let out_sl =
+                            ps.branch_out.view(row_start * h, &[row_count, h])?;
+                        project_mat(ctx, p, &x_sl, &w.o_proj, &out_sl, &s.dequant)
+                    },
+                ),
+            }
+        };
+
+        let mut pending_inject_a = false;
+        let mut pending_inject_b = false;
+        let mut prefetched_mixer_in_a: Option<(usize, AneProjState)> = None;
+        let num_layers = self.layers.len();
+
+        for li in 0..num_layers {
+            let layer = &self.layers[li];
+            let lstate = &state.layers[li];
+            let next_lid = (li + 1 < num_layers).then_some(li + 1);
+            let has_min = ane.has_mixer_in(li);
+            let has_mout = ane.has_mixer_out(li);
+            let has_shared =
+                ane.has_shared_ffn(li) && layer.ffn.expert_gate.gguf().is_some();
+            let prefetch_nlid = next_lid.filter(|&nlid| ane.has_mixer_in(nlid));
+
+            if !has_min && !has_mout && !has_shared {
+                ensure!(
+                    prefetched_mixer_in_a.is_none(),
+                    "unexpected prefetched mixer_in on GPU-only layer {li}"
+                );
+                prep_attn_read(&pass, li, ps_a, pending_inject_a, false)?;
+                run_gpu_mixer_in(&pass, layer, ps_a)?;
+                match (&layer.mixer, lstate) {
+                    (
+                        MixerW::Gdn(w),
+                        LayerState::Gdn { state: gdn_st, conv_windows },
+                    ) => {
+                        self.gdn_batched_core_with_conv(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_a,
+                            gdn_st,
+                            &conv_windows[conv_slot],
+                            mid_conv,
+                            None,
+                        )?;
+                    }
+                    (
+                        MixerW::Attn(w),
+                        LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                    ) => {
+                        self.attn_batched_core(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_a,
+                            k_cache,
+                            v_cache,
+                            idx_keys,
+                            blk_keys,
+                            AttnPos::host(pos_a),
+                            cfg.rope_parameters.rope_theta,
+                            rope,
+                        )?;
+                    }
+                    _ => bail!("layer/state kind mismatch at layer {li}"),
+                }
+                run_gpu_mixer_out(&pass, layer, ps_a)?;
+                self.hc_read_rows_with_inject(
+                    ctx,
+                    &pass,
+                    &layer.mlp_hc,
+                    &ps_a.hyper,
+                    &ps_a.hc,
+                    m_a,
+                    &s.dequant,
+                    Some(&ps_a.branch_out),
+                    false,
+                )?;
+                let moe_io_a = PrefillMoeIo {
+                    x: &ps_a.hc.mixed,
+                    out: &ps_a.branch_out,
+                    stack: &ps_a.stack,
+                    mlp_gate: &ps_a.mlp_gate,
+                    mlp_up: &ps_a.mlp_up,
+                    mlp_act: &ps_a.mlp_act,
+                    dequant: &s.dequant,
+                    hc_inject: None,
+                };
+                prefill_moe(
+                    ctx,
+                    &pass,
+                    &moe_dims(cfg),
+                    &layer.ffn,
+                    &moe_io_a,
+                    &ps_a.moe,
+                )?;
+                pass.level_barrier(&[&ps_a.branch_out])?;
+                pending_inject_a = true;
+
+                if let Some(nlid) = prefetch_nlid {
+                    prep_attn_read(&pass, nlid, ps_a, pending_inject_a, false)?;
+                    pending_inject_a = false;
+                    let (next_pass, st) = ane.kick_mixer_in(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        nlid,
+                        &ps_a.hc.mixed,
+                        m_a,
+                    )?;
+                    pass = next_pass;
+                    prefetched_mixer_in_a = Some((nlid, st));
+                }
+
+                prep_attn_read(&pass, li, ps_b, pending_inject_b, true)?;
+                run_gpu_mixer_in(&pass, layer, ps_b)?;
+                match (&layer.mixer, lstate) {
+                    (
+                        MixerW::Gdn(w),
+                        LayerState::Gdn { state: gdn_st, conv_windows },
+                    ) => {
+                        self.gdn_batched_core_with_conv(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_b,
+                            gdn_st,
+                            mid_conv,
+                            &conv_windows[1 - conv_slot],
+                            None,
+                        )?;
+                    }
+                    (
+                        MixerW::Attn(w),
+                        LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                    ) => {
+                        self.attn_batched_core(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_b,
+                            k_cache,
+                            v_cache,
+                            idx_keys,
+                            blk_keys,
+                            AttnPos::host(pos_b),
+                            cfg.rope_parameters.rope_theta,
+                            rope,
+                        )?;
+                    }
+                    _ => bail!("layer/state kind mismatch at layer {li}"),
+                }
+                run_gpu_mixer_out(&pass, layer, ps_b)?;
+                self.hc_read_rows_with_inject(
+                    ctx,
+                    &pass,
+                    &layer.mlp_hc,
+                    &ps_b.hyper,
+                    &ps_b.hc,
+                    m_b,
+                    &s.dequant,
+                    Some(&ps_b.branch_out),
+                    false,
+                )?;
+                let moe_io_b = PrefillMoeIo {
+                    x: &ps_b.hc.mixed,
+                    out: &ps_b.branch_out,
+                    stack: &ps_b.stack,
+                    mlp_gate: &ps_b.mlp_gate,
+                    mlp_up: &ps_b.mlp_up,
+                    mlp_act: &ps_b.mlp_act,
+                    dequant: &s.dequant,
+                    hc_inject: None,
+                };
+                prefill_moe(
+                    ctx,
+                    &pass,
+                    &moe_dims(cfg),
+                    &layer.ffn,
+                    &moe_io_b,
+                    &ps_b.moe,
+                )?;
+                pass.level_barrier(&[&ps_b.branch_out])?;
+                pending_inject_b = true;
+            } else {
+                // Stage 1: mixer_in(A) -> kick mixer_in(B) -> GDN/Attn(A)
+                let mut mixer_in_a_state = match prefetched_mixer_in_a.take() {
+                    Some((plid, st)) => {
+                        ensure!(
+                            plid == li,
+                            "prefetched mixer_in layer {plid} != current layer {li}"
+                        );
+                        Some(st)
+                    }
+                    None => {
+                        prep_attn_read(&pass, li, ps_a, pending_inject_a, false)?;
+                        if has_min {
+                            let (next_pass, st) = ane.kick_mixer_in(
+                                ctx,
+                                pass,
+                                &mut ring,
+                                |c| begin_batched(c, m_max),
+                                li,
+                                &ps_a.hc.mixed,
+                                m_a,
+                            )?;
+                            pass = next_pass;
+                            Some(st)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                prep_attn_read(&pass, li, ps_b, pending_inject_b, true)?;
+
+                if let Some(mut st_a) = mixer_in_a_state.take() {
+                    pass = finish_mixer_in_mb(pass, &mut ring, li, ps_a, &mut st_a)?;
+                } else {
+                    run_gpu_mixer_in(&pass, layer, ps_a)?;
+                }
+                let mut mixer_in_b_state = if has_min {
+                    let (next_pass, st_b) = ane.kick_mixer_in(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        li,
+                        &ps_b.hc.mixed,
+                        m_b,
+                    )?;
+                    pass = next_pass;
+                    Some(st_b)
+                } else {
+                    None
+                };
+
+                match (&layer.mixer, lstate) {
+                    (
+                        MixerW::Gdn(w),
+                        LayerState::Gdn { state: gdn_st, conv_windows },
+                    ) => {
+                        self.gdn_batched_core_with_conv(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_a,
+                            gdn_st,
+                            &conv_windows[conv_slot],
+                            mid_conv,
+                            None,
+                        )?;
+                    }
+                    (
+                        MixerW::Attn(w),
+                        LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                    ) => {
+                        self.attn_batched_core(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_a,
+                            k_cache,
+                            v_cache,
+                            idx_keys,
+                            blk_keys,
+                            AttnPos::host(pos_a),
+                            cfg.rope_parameters.rope_theta,
+                            rope,
+                        )?;
+                    }
+                    _ => bail!("layer/state kind mismatch at layer {li}"),
+                }
+
+                // Stage 2: finish mixer_in(B) -> kick mixer_out(A) -> GDN/Attn(B)
+                if let Some(mut st_b) = mixer_in_b_state.take() {
+                    pass = finish_mixer_in_mb(pass, &mut ring, li, ps_b, &mut st_b)?;
+                } else {
+                    run_gpu_mixer_in(&pass, layer, ps_b)?;
+                }
+                let mixer_gated_a = match &layer.mixer {
+                    MixerW::Gdn(_) => &ps_a.gdn_gated,
+                    MixerW::Attn(_) => &ps_a.attn_gated,
+                };
+                let mixer_gated_b = match &layer.mixer {
+                    MixerW::Gdn(_) => &ps_b.gdn_gated,
+                    MixerW::Attn(_) => &ps_b.attn_gated,
+                };
+                let mut mixer_out_a_state = if has_mout {
+                    let (next_pass, st_a) = ane.kick_mixer_out(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        li,
+                        mixer_gated_a,
+                        m_a,
+                    )?;
+                    pass = next_pass;
+                    Some(st_a)
+                } else {
+                    None
+                };
+
+                match (&layer.mixer, lstate) {
+                    (
+                        MixerW::Gdn(w),
+                        LayerState::Gdn { state: gdn_st, conv_windows },
+                    ) => {
+                        if let Some(st_a) = mixer_out_a_state.as_mut() {
+                            pass = self.gdn_batched_core_with_mid_step(
+                                ctx,
+                                pass,
+                                w,
+                                ps_b,
+                                gdn_st,
+                                mid_conv,
+                                &conv_windows[1 - conv_slot],
+                                |p| {
+                                    if st_a.remaining_kicks() > 0 {
+                                        ane.advance_mixer_out(
+                                            ctx,
+                                            p,
+                                            &mut ring,
+                                            |c| begin_batched(c, m_max),
+                                            li,
+                                            mixer_gated_a,
+                                            &ps_a.branch_out,
+                                            m_a,
+                                            st_a,
+                                        )
+                                    } else {
+                                        Ok(p)
+                                    }
+                                },
+                            )?;
+                        } else {
+                            self.gdn_batched_core_with_conv(
+                                ctx,
+                                &pass,
+                                w,
+                                ps_b,
+                                gdn_st,
+                                mid_conv,
+                                &conv_windows[1 - conv_slot],
+                                None,
+                            )?;
+                        }
+                    }
+                    (
+                        MixerW::Attn(w),
+                        LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                    ) => {
+                        self.attn_batched_core(
+                            ctx,
+                            &pass,
+                            w,
+                            ps_b,
+                            k_cache,
+                            v_cache,
+                            idx_keys,
+                            blk_keys,
+                            AttnPos::host(pos_b),
+                            cfg.rope_parameters.rope_theta,
+                            rope,
+                        )?;
+                    }
+                    _ => bail!("layer/state kind mismatch at layer {li}"),
+                }
+
+                // Stage 3: finish mixer_out(A) -> kick mixer_out(B) -> MoE(A)
+                if let Some(mut st_a) = mixer_out_a_state.take() {
+                    pass = finish_mixer_out_mb(pass, &mut ring, li, ps_a, &mut st_a)?;
+                } else {
+                    run_gpu_mixer_out(&pass, layer, ps_a)?;
+                }
+                let mut mixer_out_b_state = if has_mout {
+                    let (next_pass, st_b) = ane.kick_mixer_out(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        li,
+                        mixer_gated_b,
+                        m_b,
+                    )?;
+                    pass = next_pass;
+                    Some(st_b)
+                } else {
+                    None
+                };
+
+                self.hc_read_rows_with_inject(
+                    ctx,
+                    &pass,
+                    &layer.mlp_hc,
+                    &ps_a.hyper,
+                    &ps_a.hc,
+                    m_a,
+                    &s.dequant,
+                    Some(&ps_a.branch_out),
+                    false,
+                )?;
+                let moe_io_a = PrefillMoeIo {
+                    x: &ps_a.hc.mixed,
+                    out: &ps_a.branch_out,
+                    stack: &ps_a.stack,
+                    mlp_gate: &ps_a.mlp_gate,
+                    mlp_up: &ps_a.mlp_up,
+                    mlp_act: &ps_a.mlp_act,
+                    dequant: &s.dequant,
+                    hc_inject: None,
+                };
+                if has_shared {
+                    let (next_pass, shared_a_state) = ane.kick_shared_ffn(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        li,
+                        &ps_a.hc.mixed,
+                        m_a,
+                    )?;
+                    let shared_a_cell = std::cell::RefCell::new(shared_a_state);
+                    let mout_b_cell = std::cell::RefCell::new(mixer_out_b_state);
+                    let ring_cell = std::cell::RefCell::new(&mut ring);
+                    let stage_cell = std::cell::Cell::new(0usize);
+                    pass = crate::moe_ffn::prefill_moe_ane_shared(
+                        ctx,
+                        next_pass,
+                        &moe_dims(cfg),
+                        &layer.ffn,
+                        &moe_io_a,
+                        &ps_a.moe,
+                        |mut p, shared_out| {
+                            let st_idx = stage_cell.get();
+                            stage_cell.set(st_idx + 1);
+                            let rem_stages =
+                                total_moe_stages.saturating_sub(st_idx).max(1);
+                            let mut ring_ref = ring_cell.borrow_mut();
+                            if let Some(st_b) = mout_b_cell.borrow_mut().as_mut()
+                                && st_b.should_advance_at_stage(rem_stages)
+                            {
+                                p = ane.advance_mixer_out(
+                                    ctx,
+                                    p,
+                                    *ring_ref,
+                                    |c| begin_batched(c, m_max),
+                                    li,
+                                    mixer_gated_b,
+                                    &ps_b.branch_out,
+                                    m_b,
+                                    st_b,
+                                )?;
+                            }
+                            let mut sh_a = shared_a_cell.borrow_mut();
+                            if sh_a.should_advance_at_stage(
+                                m_a,
+                                ane.shared_chunk_m,
+                                rem_stages,
+                            ) {
+                                p = ane.advance_shared_ffn(
+                                    ctx,
+                                    p,
+                                    *ring_ref,
+                                    |c| begin_batched(c, m_max),
+                                    li,
+                                    &ps_a.hc.mixed,
+                                    shared_out,
+                                    m_a,
+                                    &mut sh_a,
+                                )?;
+                            }
+                            Ok(p)
+                        },
+                        |p, shared_out| {
+                            ane.finish_shared_ffn(
+                                ctx,
+                                p,
+                                *ring_cell.borrow_mut(),
+                                |c| begin_batched(c, m_max),
+                                li,
+                                &ps_a.hc.mixed,
+                                shared_out,
+                                m_a,
+                                &mut shared_a_cell.borrow_mut(),
+                            )
+                        },
+                    )?;
+                    mixer_out_b_state = mout_b_cell.into_inner();
+                } else {
+                    prefill_moe(
+                        ctx,
+                        &pass,
+                        &moe_dims(cfg),
+                        &layer.ffn,
+                        &moe_io_a,
+                        &ps_a.moe,
+                    )?;
+                }
+                pass.level_barrier(&[&ps_a.branch_out])?;
+                pending_inject_a = true;
+
+                if let Some(mut st_b) = mixer_out_b_state.take() {
+                    pass = finish_mixer_out_mb(pass, &mut ring, li, ps_b, &mut st_b)?;
+                } else {
+                    run_gpu_mixer_out(&pass, layer, ps_b)?;
+                }
+
+                // Stage 4: hc_read_mlp(B) -> shared_ffn(B) + prefetch next mixer_in(A) -> MoE(B)
+                self.hc_read_rows_with_inject(
+                    ctx,
+                    &pass,
+                    &layer.mlp_hc,
+                    &ps_b.hyper,
+                    &ps_b.hc,
+                    m_b,
+                    &s.dequant,
+                    Some(&ps_b.branch_out),
+                    false,
+                )?;
+                let mut shared_b_state = if has_shared {
+                    let (next_pass, sh_b) = ane.kick_shared_ffn(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        li,
+                        &ps_b.hc.mixed,
+                        m_b,
+                    )?;
+                    pass = next_pass;
+                    Some(sh_b)
+                } else {
+                    None
+                };
+                let mut next_mixer_in_a = if let Some(nlid) = prefetch_nlid {
+                    prep_attn_read(&pass, nlid, ps_a, pending_inject_a, false)?;
+                    pending_inject_a = false;
+                    let (next_pass, st) = ane.kick_mixer_in(
+                        ctx,
+                        pass,
+                        &mut ring,
+                        |c| begin_batched(c, m_max),
+                        nlid,
+                        &ps_a.hc.mixed,
+                        m_a,
+                    )?;
+                    pass = next_pass;
+                    Some((nlid, st))
+                } else {
+                    None
+                };
+                let moe_io_b = PrefillMoeIo {
+                    x: &ps_b.hc.mixed,
+                    out: &ps_b.branch_out,
+                    stack: &ps_b.stack,
+                    mlp_gate: &ps_b.mlp_gate,
+                    mlp_up: &ps_b.mlp_up,
+                    mlp_act: &ps_b.mlp_act,
+                    dequant: &s.dequant,
+                    hc_inject: None,
+                };
+                if let Some(sh_b) = shared_b_state.take() {
+                    let shared_b_cell = std::cell::RefCell::new(sh_b);
+                    let next_in_cell = std::cell::RefCell::new(next_mixer_in_a);
+                    let ring_cell = std::cell::RefCell::new(&mut ring);
+                    let stage_cell = std::cell::Cell::new(0usize);
+                    pass = crate::moe_ffn::prefill_moe_ane_shared(
+                        ctx,
+                        pass,
+                        &moe_dims(cfg),
+                        &layer.ffn,
+                        &moe_io_b,
+                        &ps_b.moe,
+                        |mut p, shared_out| {
+                            let st_idx = stage_cell.get();
+                            stage_cell.set(st_idx + 1);
+                            let rem_stages =
+                                total_moe_stages.saturating_sub(st_idx).max(1);
+                            let mut ring_ref = ring_cell.borrow_mut();
+                            let mut sh_b_ref = shared_b_cell.borrow_mut();
+                            if sh_b_ref.should_advance_at_stage(
+                                m_b,
+                                ane.shared_chunk_m,
+                                rem_stages,
+                            ) {
+                                p = ane.advance_shared_ffn(
+                                    ctx,
+                                    p,
+                                    *ring_ref,
+                                    |c| begin_batched(c, m_max),
+                                    li,
+                                    &ps_b.hc.mixed,
+                                    shared_out,
+                                    m_b,
+                                    &mut sh_b_ref,
+                                )?;
+                            }
+                            if let Some((nlid, st_next)) =
+                                next_in_cell.borrow_mut().as_mut()
+                                && st_next.should_advance_at_stage(rem_stages)
+                            {
+                                p = advance_mixer_in_a(p, *ring_ref, *nlid, st_next)?;
+                            }
+                            Ok(p)
+                        },
+                        |p, shared_out| {
+                            ane.finish_shared_ffn(
+                                ctx,
+                                p,
+                                *ring_cell.borrow_mut(),
+                                |c| begin_batched(c, m_max),
+                                li,
+                                &ps_b.hc.mixed,
+                                shared_out,
+                                m_b,
+                                &mut shared_b_cell.borrow_mut(),
+                            )
+                        },
+                    )?;
+                    next_mixer_in_a = next_in_cell.into_inner();
+                } else {
+                    prefill_moe(
+                        ctx,
+                        &pass,
+                        &moe_dims(cfg),
+                        &layer.ffn,
+                        &moe_io_b,
+                        &ps_b.moe,
+                    )?;
+                }
+                pass.level_barrier(&[&ps_b.branch_out])?;
+                pending_inject_b = true;
+                prefetched_mixer_in_a = next_mixer_in_a;
+            }
+        }
+
+        ensure!(
+            prefetched_mixer_in_a.is_none(),
+            "unexpected prefetched mixer_in at end of pipelined ANE prefill"
+        );
+        if pending_inject_a {
+            hc_inject_bf16(
+                ctx,
+                &pass,
+                &ps_a.hyper,
+                &ps_a.branch_out,
+                &ps_a.hc.inj,
+                h,
+                g,
+            )?;
+            pass.level_barrier(&[&ps_a.hyper])?;
+        }
+        if pending_inject_b {
+            hc_inject_bf16(
+                ctx,
+                &pass,
+                &ps_b.hyper,
+                &ps_b.branch_out,
+                &ps_b.hc.inj,
+                h,
+                g,
+            )?;
+            pass.level_barrier(&[&ps_b.hyper])?;
+        }
+        if logits_last {
+            gather_row_bf16(ctx, &pass, &ps_b.hyper, &s.hyper, m_b - 1)?;
+            pass.level_barrier(&[&s.hyper])?;
+            self.hc_read_decode_after(ctx, &pass, &self.final_mixer, s, false)?;
+            linear_gemv(ctx, &pass, &self.lm_head, &s.hc.mixed, &s.logits)?;
+            pass.level_barrier(&[&s.logits])?;
+        }
+        if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos_a, s, ps_a, rope)?;
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos_b, s, ps_b, rope)?;
+        }
+        ring.drain()?;
+        s.sync.signal_done(&pass)?;
+        pass.commit_wait()?;
+        Ok(())
+    }
+
+    /// Feeds prompt `tokens` in chunks of up to `prefill_chunk`. When `logits`
+    /// is true, returns the final row's vocab-sized F32 logits.
+    pub(crate) fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        scratch: &mut Qwen4ExpGraphScratch,
+        tokens: &[u32],
+        logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let want = if logits { Logits::Last } else { Logits::None };
+        self.prefill_logits(ctx, state, scratch, tokens, want)
+    }
+
+    /// Feeds prompt `tokens` in chunks, returning `None`, the final row's
+    /// logits, or all rows' logits according to `want`.
+    pub(crate) fn prefill_logits(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        scratch: &mut Qwen4ExpGraphScratch,
+        tokens: &[u32],
+        want: Logits,
+    ) -> Result<Option<Vec<f32>>> {
+        ensure!(!tokens.is_empty(), "empty Qwen4Exp graph prefill");
+        ensure!(state.spec.is_none(), "prefill during a pending speculative step");
+        check_tokens(tokens, self.cfg.vocab_size)?;
+        state.draft_vocab.note(state.pos, tokens);
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        scratch.ensure_prefill(ctx, self, tokens.len())?;
+
+        let s = &*scratch;
+        let cap = s.prefill.as_ref().expect("allocated above");
+        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
+        let vocab = self.cfg.vocab_size;
+        let all_buf = (want == Logits::All)
+            .then(|| {
+                let rows = tokens.len().min(LOGITS_ALL_CHUNK);
+                Tensor::zeros(ctx, &[rows, vocab], DType::F32)
+            })
+            .transpose()?;
+        let mut all_logits =
+            (want == Logits::All).then(|| Vec::with_capacity(tokens.len() * vocab));
+
+        #[cfg(target_os = "linux")]
+        if want != Logits::All
+            && self.dflash2.is_none()
+            && let Some(ane) = self.ane_prefill.as_ref().filter(|a| {
+                a.pipeline_enabled
+                    && a.dmabuf_sync
+                    && a.has_any_healthy_mixer()
+                    && tokens.len() >= a.pipeline_min_mb.saturating_mul(2)
+            })
+            && let Some(pipe) = s.prefill_pipe.as_ref()
+        {
+            let mut offset = 0usize;
+            while offset < tokens.len() {
+                let rem = tokens.len() - offset;
+                match plan_ane_pipeline_step(
+                    rem,
+                    self.prefill_chunk,
+                    ane.pipeline_min_mb,
+                ) {
+                    PrefillStepPlan::Pipelined { m_a, m_b } => {
+                        let step_len = m_a + m_b;
+                        let chunk_a = &tokens[offset..offset + m_a];
+                        let chunk_b = &tokens[offset + m_a..offset + step_len];
+                        let is_last = offset + step_len == tokens.len();
+                        let ps_a = cap.chunk(chunk_a)?;
+                        let ps_b = pipe.microbatch_b_view(&self.cfg, cap, chunk_b)?;
+                        if let (Some(w), Some(p_a), Some(p_b), Some(pst)) =
+                            (ple_w, &ps_a.ple, &ps_b.ple, &state.ple)
+                        {
+                            self.stage_ngram(w, p_a, chunk_a, pst.hist)?;
+                            let hist_mid = NgramHasher::advance(pst.hist, chunk_a);
+                            self.stage_ngram(w, p_b, chunk_b, hist_mid)?;
+                        }
+                        self.run_prefill_ane_pipelined(
+                            ctx,
+                            state,
+                            s,
+                            &ps_a,
+                            &ps_b,
+                            pipe,
+                            want == Logits::Last && is_last,
+                            ane,
+                        )?;
+                        state.pos += step_len;
+                        offset += step_len;
+                        if let Some(pst) = &mut state.ple {
+                            pst.hist = NgramHasher::advance(
+                                NgramHasher::advance(pst.hist, chunk_a),
+                                chunk_b,
+                            );
+                        }
+                        state.conv_slot = 1 - state.conv_slot;
+                    }
+                    PrefillStepPlan::Single(m) => {
+                        let chunk = &tokens[offset..offset + m];
+                        let is_last = offset + m == tokens.len();
+                        let ps = cap.chunk(chunk)?;
+                        if let (Some(w), Some(p), Some(pst)) =
+                            (ple_w, &ps.ple, &state.ple)
+                        {
+                            self.stage_ngram(w, p, chunk, pst.hist)?;
+                        }
+                        let chunk_want = if is_last { want } else { Logits::None };
+                        if m >= ane.min_rows {
+                            self.run_prefill_ane(
+                                ctx, state, s, &ps, chunk_want, 0, ane,
+                            )?;
+                        } else {
+                            let mode = BatchMode::Prefill {
+                                logits: chunk_want,
+                                dflash2_tail: 0,
+                            };
+                            self.encode_batch(ctx, state, s, &ps, mode)?
+                                .commit()?
+                                .wait_polled()?;
+                        }
+                        state.pos += m;
+                        offset += m;
+                        if let Some(pst) = &mut state.ple {
+                            pst.hist = NgramHasher::advance(pst.hist, chunk);
+                        }
+                        state.conv_slot = 1 - state.conv_slot;
+                    }
+                }
+            }
+            return match want {
+                Logits::None => Ok(None),
+                Logits::Last => Ok(Some(s.logits.to_f32()?)),
+                Logits::All => unreachable!(),
+            };
+        }
+
+        #[cfg(target_os = "linux")]
+        let use_ane_any = self
+            .ane_prefill
+            .as_ref()
+            .is_some_and(|a| tokens.len().min(self.prefill_chunk) >= a.min_rows);
+        #[cfg(not(target_os = "linux"))]
+        let use_ane_any = false;
+        let ahead = !use_ane_any
+            && tokens.len() > self.prefill_chunk
+            && ple_w.is_some_and(|w| w.table.is_paged())
+            && cap.ple.as_ref().is_some_and(|p| p.stage_alt.is_some());
+        let buffer = |k: usize| if ahead { k % 2 } else { 0 };
+        let mut staged_ahead = false;
+        let mut remaining = tokens.len();
+        let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_chunk).collect();
+
+        for (ci, &chunk) in chunks.iter().enumerate() {
+            remaining -= chunk.len();
+            let is_last = remaining == 0;
+            let mut ps = cap.chunk(chunk)?;
+            ps.ple = cap
+                .ple
+                .as_ref()
+                .map(|p| p.rows_on(chunk.len(), buffer(ci)))
+                .transpose()?;
+            if !staged_ahead
+                && let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple)
+            {
+                self.stage_ngram(w, p, chunk, pst.hist)?;
+            }
+            let dflash2_tail = self.dflash2.as_ref().map_or(0, |df| {
+                df.config.sliding_window.saturating_sub(remaining).min(chunk.len())
+            });
+            let chunk_want = match want {
+                Logits::All => Logits::All,
+                Logits::Last if is_last => Logits::Last,
+                _ => Logits::None,
+            };
+            #[cfg(target_os = "linux")]
+            let ran_ane = if let Some(ane) =
+                self.ane_prefill.as_ref().filter(|a| chunk.len() >= a.min_rows)
+            {
+                self.run_prefill_ane(
+                    ctx,
+                    state,
+                    s,
+                    &ps,
+                    chunk_want,
+                    dflash2_tail,
+                    ane,
+                )?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ran_ane = false;
+            if !ran_ane {
+                let mode = BatchMode::Prefill { logits: chunk_want, dflash2_tail };
+                let pending = self.encode_batch(ctx, state, s, &ps, mode)?.commit()?;
+                staged_ahead = false;
+                if ahead
+                    && let Some(&next) = chunks.get(ci + 1)
+                    && let (Some(w), Some(ple_cap), Some(pst)) =
+                        (ple_w, &cap.ple, &state.ple)
+                {
+                    let hist_next = NgramHasher::advance(pst.hist, chunk);
+                    let next_view = ple_cap.rows_on(next.len(), buffer(ci + 1))?;
+                    self.stage_ngram(w, &next_view, next, hist_next)?;
+                    staged_ahead = true;
+                }
+                pending.wait_polled()?;
+            }
+            if let (Some(buf), Some(out)) = (all_buf.as_ref(), all_logits.as_mut()) {
+                self.project_all_logits(ctx, s, &ps, buf, out)?;
+            }
+            state.pos += chunk.len();
             if let Some(pst) = &mut state.ple {
                 pst.hist = NgramHasher::advance(pst.hist, chunk);
             }
             state.conv_slot = 1 - state.conv_slot;
         }
 
-        if logits { Ok(Some(scratch.logits.to_f32()?)) } else { Ok(None) }
+        match want {
+            Logits::None => Ok(None),
+            Logits::Last => Ok(Some(s.logits.to_f32()?)),
+            Logits::All => Ok(all_logits),
+        }
+    }
+
+    // --- speculation (MTP blk.{n_layer}, DFlash2, HybridDrafter, ContextCopy) ---
+
+    fn draft_gated_for(&self, drafts: usize, use_dflash2: bool) -> bool {
+        if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
+            return cfg!(target_os = "linux");
+        }
+        let wide = if use_dflash2 {
+            self.wide_row_invariant || self.cfg.gguf_down_cols.is_none()
+        } else {
+            self.mtp_wide_row_invariant
+        };
+        if wide {
+            return self.draft_gate && drafts < GEMV_MAX_ROWS_WIDE;
+        }
+        self.draft_gate
+            && drafts < CONCURRENT_ROWS_MAX
+            && (self.cfg.gguf_down_cols.is_none() || self.g16_row_invariant)
+    }
+
+    fn has_drafter(&self) -> bool {
+        self.mtp.is_some() || self.dflash2.is_some()
+    }
+
+    fn draft_wide(&self, state: &Qwen4ExpGraphState) -> bool {
+        !self.draft_narrow || state.draft_vocab.wide(state.pos)
+    }
+
+    fn ensure_room(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphScratch,
+        m: usize,
+    ) -> Result<()> {
+        state.ensure_capacity(ctx, state.pos + m + self.verify_max_drafts())?;
+        s.ensure_prefill(ctx, self, m)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
+        if !self.draft_gated_for(2, true) {
+            return None;
+        }
+        self.dflash2.as_deref_mut()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        self.default_drafts
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_draft_policy(&mut self, narrow: bool, gate: bool) {
+        self.draft_narrow = narrow;
+        self.draft_gate = gate && cfg!(target_os = "linux");
+    }
+
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.has_drafter() { self.spec_max_drafts } else { 0 }
+    }
+
+    pub(crate) fn verify_max_drafts(&self) -> usize {
+        if self.has_drafter() { self.verify_max_drafts } else { 0 }
+    }
+
+    pub(crate) fn serial_draft_ramp(&self) -> bool {
+        self.mtp_wide_row_invariant && self.cfg.gguf_down_cols.is_none()
+    }
+
+    pub(crate) fn max_copy_drafts(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if self.mtp_wide_row_invariant && self.cfg.gguf_down_cols.is_none() {
+            return self.verify_max_drafts().min(NARROW_COPY);
+        }
+        self.verify_max_drafts()
+    }
+
+    pub(crate) fn can_trim_drafts(&self, drafts: usize) -> bool {
+        self.mtp_wide_row_invariant && drafts < GEMV_MAX_ROWS_WIDE
+    }
+
+    pub(crate) fn supports_sampled_copy(&self) -> bool {
+        self.has_drafter()
+    }
+
+    pub(crate) fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Qwen4ExpGraphScratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let sp = scratch.spec.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without spec scratch")
+        })?;
+        sp.dists.write_point_mass(drafts)
+    }
+
+    pub(crate) fn self_gating_drafts(
+        &self,
+        state: &Qwen4ExpGraphState,
+        drafts: usize,
+    ) -> bool {
+        state.use_dflash2() && self.draft_gated_for(drafts, true)
+    }
+
+    pub(crate) fn observe_spec_step(
+        &self,
+        state: &mut Qwen4ExpGraphState,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let verified = if state.last_verified_dflash2 {
+            DrafterKind::DFlash2
+        } else {
+            DrafterKind::Mtp
+        };
+        let pos = state.pos;
+        if let Some(hybrid) = &mut state.hybrid {
+            hybrid.observe(
+                pos, verified, max_drafts, proposed, accepted, step_ms, from_copy,
+            );
+        }
+    }
+
+    pub(crate) fn reset_draft_rng(&self, state: &mut Qwen4ExpGraphState) {
+        if let Some(dst) = &state.dflash2 {
+            dst.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.dflash2.is_some();
+        state.last_verified_dflash2 = state.dflash2.is_some();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_verify_ahead<'a>(
+        ctx: &'a MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        m: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Option<EncodedPass<'a>>> {
+        state.ahead.drawn = Some((*params, step0));
+        let cached = std::mem::take(&mut state.ahead.verify);
+        let begun_now = ctx.passes_begun();
+        for ahead in cached {
+            let same = ahead.pos == state.pos
+                && ahead.conv_slot == state.conv_slot
+                && ahead.m == m
+                && ahead.params == *params
+                && ahead.step0 == step0
+                && ahead.begun == begun_now;
+            if same {
+                return ahead.pass.attach(ctx).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_verify_ahead(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        chain: usize,
+        fed: usize,
+        prev_m: usize,
+        drafted_dflash2: bool,
+        draft: &PendingPass<'_>,
+    ) -> Result<()> {
+        state.ahead.verify.clear();
+        let Some((params, step0)) = state.ahead.drawn.take() else { return Ok(()) };
+        if ctx.profiling() {
+            return Ok(());
+        }
+        let max_m = 1 + chain;
+        let Some(capacity) = s.prefill.as_ref() else { return Ok(()) };
+        if capacity.m < max_m
+            || state.pos + max_m + self.verify_max_drafts() > state.capacity()
+        {
+            return Ok(());
+        }
+        let step0 = step0 + fed;
+        let gated = self.draft_gated_for(chain, drafted_dflash2);
+        let mut order = Vec::with_capacity(chain);
+        if gated {
+            let preferred = prev_m.clamp(2, max_m);
+            order.push(preferred);
+            if max_m != preferred {
+                order.push(max_m);
+            }
+            for m in (2..max_m).rev() {
+                if m != preferred {
+                    order.push(m);
+                }
+            }
+        } else {
+            order.push(max_m);
+        }
+        let mut encoded_list = Vec::with_capacity(order.len());
+        for (idx, m) in order.into_iter().enumerate() {
+            if idx > 0 && draft.is_done() {
+                break;
+            }
+            let ps = capacity.rows(m)?.for_verify(s)?;
+            let pass = self
+                .encode_batch(
+                    ctx,
+                    state,
+                    s,
+                    &ps,
+                    BatchMode::Verify { params: &params, step0 },
+                )?
+                .detach();
+            encoded_list.push((m, pass));
+        }
+        let begun = ctx.passes_begun();
+        for (m, pass) in encoded_list {
+            state.ahead.verify.push(VerifyAhead {
+                pass,
+                pos: state.pos,
+                conv_slot: state.conv_slot,
+                m,
+                params,
+                step0,
+                begun,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_head_logits(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        mtp: &MtpW,
+        x: &Tensor,
+        sp: &SpecScratch,
+        s: &Qwen4ExpGraphScratch,
+        wide: bool,
+        gate_step: Option<usize>,
+    ) -> Result<Tensor> {
+        let vocab = self.cfg.vocab_size;
+        let head = mtp.head(&self.lm_head);
+        let narrow = sp.draft_logits.as_ref().filter(|_| !wide);
+        let Some(out) = narrow else {
+            let logits = sp.logits.view(0, &[1, vocab])?;
+            #[cfg(target_os = "linux")]
+            if let Some(step) = gate_step {
+                let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                let x1 = x.view(0, &[x.numel()])?;
+                let out1 = logits.view(0, &[vocab])?;
+                match head {
+                    LinearWeights::Affine(q) => {
+                        let fast_q4 = q.bits == 4
+                            && q.group_size == 64
+                            && q.in_features().is_multiple_of(64)
+                            && x1.binding().1.is_multiple_of(16);
+                        let gx = if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_groups_x(
+                                &[(q, &out1)],
+                            )
+                        } else {
+                            crate::kernels::quant::gemv_quant_groups_x(q)?
+                        };
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_indirect(
+                                ctx,
+                                pass,
+                                &x1,
+                                &[(q, &out1)],
+                                &ind,
+                            )?;
+                        } else {
+                            crate::kernels::quant::gemv_quant_indirect(
+                                ctx, pass, q, &x1, &out1, &ind,
+                            )?;
+                        }
+                        pass.level_barrier(&[&logits])?;
+                        return logits.view(0, &[vocab]);
+                    }
+                    LinearWeights::Gguf(g) if g.parts.len() == 1 => {
+                        let p = &g.parts[0];
+                        let gx = crate::kernels::qwen_gguf::gemv_sets_groups_x(
+                            ctx,
+                            x,
+                            &[(p, &logits)],
+                            1,
+                            p.cols,
+                        )?;
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        crate::kernels::qwen_gguf::gemv_sets_indirect(
+                            ctx,
+                            pass,
+                            x,
+                            &[(p, &logits)],
+                            1,
+                            p.cols,
+                            None,
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&logits])?;
+                        return logits.view(0, &[vocab]);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = gate_step;
+            if let LinearWeights::Affine(q) = head {
+                let x1 = x.view(0, &[x.numel()])?;
+                let out1 = logits.view(0, &[vocab])?;
+                #[cfg(target_os = "linux")]
+                if q.bits == 4
+                    && q.group_size == 64
+                    && q.in_features().is_multiple_of(64)
+                    && x1.binding().1.is_multiple_of(16)
+                {
+                    crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets(
+                        ctx,
+                        pass,
+                        &x1,
+                        &[(q, &out1)],
+                    )?;
+                } else {
+                    crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
+            } else {
+                project_mat(ctx, pass, x, head, &logits, &s.dequant)?;
+            }
+            pass.level_barrier(&[&logits])?;
+            return logits.view(0, &[vocab]);
+        };
+        let low = head_rows(head, 0, DRAFT_LOW_ROWS)?;
+        let special = head_rows(head, DRAFT_SPECIAL_FROM, vocab - DRAFT_SPECIAL_FROM)?;
+        let low_out = out.view(0, &[1, DRAFT_LOW_ROWS])?;
+        let special_out =
+            out.view(DRAFT_SPECIAL_FROM, &[1, vocab - DRAFT_SPECIAL_FROM])?;
+        match (&low, &special) {
+            (LinearWeights::Affine(l), LinearWeights::Affine(h)) => {
+                let x1 = x.view(0, &[x.numel()])?;
+                let low1 = out.view(0, &[DRAFT_LOW_ROWS])?;
+                let spec1 =
+                    out.view(DRAFT_SPECIAL_FROM, &[vocab - DRAFT_SPECIAL_FROM])?;
+                let pairs = [(l, &low1), (h, &spec1)];
+                #[cfg(target_os = "linux")]
+                {
+                    let fast_q4 = l.bits == 4
+                        && l.group_size == 64
+                        && h.bits == 4
+                        && h.group_size == 64
+                        && l.in_features().is_multiple_of(64)
+                        && x1.binding().1.is_multiple_of(16);
+                    if let Some(step) = gate_step {
+                        let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                        let gx = if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_groups_x(
+                                &pairs,
+                            )
+                        } else {
+                            crate::kernels::quant::gemv_quant_sets_groups_x(
+                                &x1, &pairs,
+                            )?
+                        };
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_indirect(
+                                ctx, pass, &x1, &pairs, &ind,
+                            )?;
+                        } else {
+                            crate::kernels::quant::gemv_quant_sets_indirect(
+                                ctx, pass, &x1, &pairs, &ind,
+                            )?;
+                        }
+                    } else if fast_q4 {
+                        crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets(
+                            ctx, pass, &x1, &pairs,
+                        )?;
+                    } else {
+                        crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+            }
+            (LinearWeights::Gguf(l), LinearWeights::Gguf(h)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(step) = gate_step
+                    && l.parts.len() == 1
+                    && h.parts.len() == 1
+                {
+                    let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                    let pairs = [(&l.parts[0], &low_out), (&h.parts[0], &special_out)];
+                    let gx = crate::kernels::qwen_gguf::gemv_sets_groups_x(
+                        ctx,
+                        x,
+                        &pairs,
+                        1,
+                        l.parts[0].cols,
+                    )?;
+                    crate::kernels::spec::spec_draft_gate_indirect(
+                        ctx,
+                        pass,
+                        &sp.draft_probs,
+                        step,
+                        gx,
+                        DRAFT_MIN_PROB[1],
+                        DRAFT_MIN_PROB[2],
+                        &ind,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_indirect])?;
+                    crate::kernels::qwen_gguf::gemv_sets_indirect(
+                        ctx,
+                        pass,
+                        x,
+                        &pairs,
+                        1,
+                        l.parts[0].cols,
+                        None,
+                        &ind,
+                    )?;
+                } else {
+                    gguf_gemv_sets(
+                        ctx,
+                        pass,
+                        x,
+                        &[(l, &low_out), (h, &special_out)],
+                        1,
+                    )?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                gguf_gemv_sets(ctx, pass, x, &[(l, &low_out), (h, &special_out)], 1)?;
+            }
+            _ => {
+                project_mat(ctx, pass, x, &special, &special_out, &s.dequant)?;
+                project_mat(ctx, pass, x, &low, &low_out, &s.dequant)?;
+            }
+        }
+        pass.level_barrier(&[out])?;
+        Ok(out.clone())
+    }
+
+    fn collect_dflash2_proposals(
+        &self,
+        sp: &SpecScratch,
+        drafts: usize,
+    ) -> Result<Vec<u32>> {
+        use crate::dflash2::{Proposals, VerifyCost};
+
+        let cost = if self.cfg.num_experts >= 512 {
+            VerifyCost::LARGE_MOE
+        } else {
+            VerifyCost::DEFAULT
+        };
+        let gate =
+            cost.gate(self.draft_gated_for(drafts, true), self.dflash2.as_deref());
+        Proposals::new(&sp.draft_tokens, &sp.draft_probs).read(drafts, gate)
+    }
+
+    fn collect_drafts(
+        &self,
+        s: &Qwen4ExpGraphScratch,
+        committed: PendingPass<'_>,
+        drafts: usize,
+        pending: &SpecPending,
+    ) -> Result<Vec<u32>> {
+        let done = committed.wait_retain_polled()?;
+        if spec_profiling() {
+            let t = done.timing()?;
+            if let Ok(mut g) = DRAFT_GPU_END.lock() {
+                *g = Some(t.gpu_end_secs);
+            }
+            let gap = pending
+                .verify_gpu_end
+                .map_or(f64::NAN, |end| (t.gpu_start_secs - end) * 1e3);
+            eprintln!(
+                "profile draft m={} chain={}: gpu {:.2} ms, started {gap:.3} ms after verify ended",
+                pending.tokens.len(),
+                pending.chain,
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+        }
+        if drafts == 0 {
+            return Ok(Vec::new());
+        }
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        if pending.drafted_dflash2 {
+            return self.collect_dflash2_proposals(sp, drafts);
+        }
+        let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
+        if !self.draft_gated_for(drafts, false) {
+            return Ok(tokens);
+        }
+        let probs = sp.draft_probs.to_f32()?;
+        Ok(gate_proposals(tokens, &probs[..drafts]))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn populate_replay_rollback_ptrs(
+        &self,
+        state: &Qwen4ExpGraphState,
+        sp: &SpecScratch,
+    ) -> Result<(usize, bool)> {
+        let cfg = &self.cfg;
+        let gdn_count = sp.state_before.len();
+        if gdn_count == 0 {
+            return Ok((0, false));
+        }
+        let conv_c = cfg.gdn_conv_channels();
+        let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+        let (sb0_buf, sb0_off) = sp.state_before[0].binding();
+        let raw_tag = state.id ^ (sb0_buf.address() + sb0_off as u64).rotate_left(17);
+        let tag = if raw_tag == 0 { 1 } else { raw_tag };
+        let mut conv_ok = conv_c.is_multiple_of(4);
+        if conv_ok {
+            for (idx, lstate) in state
+                .layers
+                .iter()
+                .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                .enumerate()
+            {
+                if let LayerState::Gdn { conv_windows, .. } = lstate {
+                    let (_, xo) = sp.conv_in[idx].binding();
+                    let (_, w0o) = conv_windows[0].binding();
+                    let (_, w1o) = conv_windows[1].binding();
+                    if !xo.is_multiple_of(4)
+                        || !w0o.is_multiple_of(4)
+                        || !w1o.is_multiple_of(4)
+                        || conv_windows[0].shape() != [conv_c, conv_s]
+                    {
+                        conv_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if sp.rollback_ptrs_tag.load(Ordering::Relaxed) != tag {
+            let mut replay_addrs =
+                [Vec::with_capacity(gdn_count * 6), Vec::with_capacity(gdn_count * 6)];
+            let mut conv_addrs =
+                [Vec::with_capacity(gdn_count * 3), Vec::with_capacity(gdn_count * 3)];
+            let mut gi = 0usize;
+            for (layer, lstate) in self.layers.iter().zip(&state.layers) {
+                if let (MixerW::Gdn(w), LayerState::Gdn { state: st, conv_windows }) =
+                    (&layer.mixer, lstate)
+                {
+                    let (sbb, sbo) = sp.state_before[gi].binding();
+                    let (stb, sto) = st.binding();
+                    let (xb, xo) = sp.conv_in[gi].binding();
+                    let (cwb, cwo) = w.conv_w.binding();
+                    let (gb, go) = sp.gdn_gates[gi].binding();
+                    let (w0b, w0o) = conv_windows[0].binding();
+                    let (w1b, w1o) = conv_windows[1].binding();
+                    let sb_addr = sbb.address() + sbo as u64;
+                    let st_addr = stb.address() + sto as u64;
+                    let x_addr = xb.address() + xo as u64;
+                    let cw_addr = cwb.address() + cwo as u64;
+                    let g_addr = gb.address() + go as u64;
+                    let w0_addr = w0b.address() + w0o as u64;
+                    let w1_addr = w1b.address() + w1o as u64;
+                    replay_addrs[0].extend_from_slice(&[
+                        sb_addr, st_addr, w1_addr, x_addr, cw_addr, g_addr,
+                    ]);
+                    conv_addrs[0].extend_from_slice(&[w1_addr, x_addr, w0_addr]);
+                    replay_addrs[1].extend_from_slice(&[
+                        sb_addr, st_addr, w0_addr, x_addr, cw_addr, g_addr,
+                    ]);
+                    conv_addrs[1].extend_from_slice(&[w0_addr, x_addr, w1_addr]);
+                    gi += 1;
+                }
+            }
+            ensure!(gi == gdn_count, "GDN layer count mismatch in rollback table");
+            sp.rollback_replay_ptrs[0]
+                .write_bytes(bytemuck::cast_slice(&replay_addrs[0]))?;
+            sp.rollback_replay_ptrs[1]
+                .write_bytes(bytemuck::cast_slice(&replay_addrs[1]))?;
+            sp.rollback_conv_ptrs[0]
+                .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+            sp.rollback_conv_ptrs[1]
+                .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+            sp.rollback_ptrs_tag.store(tag, Ordering::Relaxed);
+        }
+        Ok((gdn_count, conv_ok))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_trunk_rollback_selected(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &Qwen4ExpGraphState,
+        sp: &SpecScratch,
+        m: usize,
+        accepted: &Tensor,
+        keep_rows: &Tensor,
+    ) -> Result<()> {
+        if m <= 1 {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        #[cfg(target_os = "linux")]
+        let replay_done = if !sp.state_before.is_empty() {
+            let (gdn_count, conv_ok) = self.populate_replay_rollback_ptrs(state, sp)?;
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            crate::kernels::gdn::gdn_rollback_replay_batched(
+                ctx,
+                pass,
+                &sp.rollback_replay_ptrs[state.conv_slot],
+                gdn_count,
+                m,
+                heads,
+                cfg.linear_num_key_heads,
+                Pos::gpu(keep_rows, 1, m),
+                true,
+            )?;
+            if conv_ok {
+                crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                    ctx,
+                    pass,
+                    &sp.rollback_conv_ptrs[state.conv_slot],
+                    gdn_count,
+                    conv_c,
+                    conv_s,
+                    Pos::gpu(keep_rows, 1, m),
+                    m,
+                )?;
+            } else {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { conv_windows, .. } = lstate {
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback_if_lt(
+                            ctx,
+                            pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            Pos::gpu(keep_rows, 1, m),
+                            m,
+                        )?;
+                        gdn_index += 1;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(target_os = "linux")]
+        let batched_done = if replay_done {
+            true
+        } else {
+            let gdn_count = sp.mid.len();
+            let words = state
+                .layers
+                .iter()
+                .find_map(|l| match l {
+                    LayerState::Gdn { state: st, .. } => Some(st.byte_len() / 4),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            if gdn_count > 0 && words.is_multiple_of(4) && conv_c.is_multiple_of(4) {
+                let mut tag = 0u64;
+                let mut align_ok = true;
+                for (idx, lstate) in state
+                    .layers
+                    .iter()
+                    .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                    .enumerate()
+                {
+                    if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                        let (mb, mo) = sp.mid[idx].binding();
+                        let (_, so) = st.binding();
+                        let (_, xo) = sp.conv_in[idx].binding();
+                        let (_, w0o) = conv_windows[0].binding();
+                        let (_, w1o) = conv_windows[1].binding();
+                        if idx == 0 {
+                            let raw =
+                                state.id ^ (mb.address() + mo as u64).rotate_left(17);
+                            tag = if raw == 0 { 1 } else { raw };
+                        }
+                        if !mo.is_multiple_of(16)
+                            || !so.is_multiple_of(16)
+                            || !xo.is_multiple_of(4)
+                            || !w0o.is_multiple_of(4)
+                            || !w1o.is_multiple_of(4)
+                            || conv_windows[0].shape() != [conv_c, conv_s]
+                        {
+                            align_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if align_ok {
+                    if sp.rollback_ptrs_tag.load(Ordering::Relaxed) != tag {
+                        let mut copy_addrs = Vec::with_capacity(gdn_count * 2);
+                        let mut conv_addrs = [
+                            Vec::with_capacity(gdn_count * 3),
+                            Vec::with_capacity(gdn_count * 3),
+                        ];
+                        let mut gi = 0usize;
+                        for lstate in &state.layers {
+                            if let LayerState::Gdn { state: st, conv_windows } = lstate
+                            {
+                                let (mb, mo) = sp.mid[gi].binding();
+                                let (sb, so) = st.binding();
+                                copy_addrs.push(mb.address() + mo as u64);
+                                copy_addrs.push(sb.address() + so as u64);
+                                let (xb, xo) = sp.conv_in[gi].binding();
+                                let x_addr = xb.address() + xo as u64;
+                                let (w0b, w0o) = conv_windows[0].binding();
+                                let (w1b, w1o) = conv_windows[1].binding();
+                                let w0_addr = w0b.address() + w0o as u64;
+                                let w1_addr = w1b.address() + w1o as u64;
+                                conv_addrs[0]
+                                    .extend_from_slice(&[w1_addr, x_addr, w0_addr]);
+                                conv_addrs[1]
+                                    .extend_from_slice(&[w0_addr, x_addr, w1_addr]);
+                                gi += 1;
+                            }
+                        }
+                        sp.rollback_copy_ptrs
+                            .write_bytes(bytemuck::cast_slice(&copy_addrs))?;
+                        sp.rollback_conv_ptrs[0]
+                            .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+                        sp.rollback_conv_ptrs[1]
+                            .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+                        sp.rollback_ptrs_tag.store(tag, Ordering::Relaxed);
+                    }
+                    crate::kernels::spec::copy_row_batched(
+                        ctx,
+                        pass,
+                        &sp.rollback_copy_ptrs,
+                        gdn_count,
+                        words,
+                        m - 1,
+                        Arg::Gpu(accepted),
+                    )?;
+                    crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                        ctx,
+                        pass,
+                        &sp.rollback_conv_ptrs[state.conv_slot],
+                        gdn_count,
+                        conv_c,
+                        conv_s,
+                        Pos::gpu(keep_rows, 1, m),
+                        m,
+                    )?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let batched_done = false;
+        if !batched_done {
+            let mut gdn_index = 0usize;
+            for lstate in &state.layers {
+                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                    let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
+                    copy_row(ctx, pass, &mid, Arg::Gpu(accepted), st)?;
+                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                    conv_window_rollback_if_lt(
+                        ctx,
+                        pass,
+                        &conv_windows[1 - state.conv_slot],
+                        &x,
+                        &conv_windows[state.conv_slot],
+                        Pos::gpu(keep_rows, 1, m),
+                        m,
+                    )?;
+                    gdn_index += 1;
+                }
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback_if_lt(
+                ctx,
+                pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                Pos::gpu(keep_rows, 1, m),
+                m,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_trunk_rollback_host(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &Qwen4ExpGraphState,
+        sp: &SpecScratch,
+        accepted: usize,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        #[cfg(target_os = "linux")]
+        let replay_done = if !sp.state_before.is_empty() {
+            let (gdn_count, conv_ok) = self.populate_replay_rollback_ptrs(state, sp)?;
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            crate::kernels::gdn::gdn_rollback_replay_batched(
+                ctx,
+                pass,
+                &sp.rollback_replay_ptrs[state.conv_slot],
+                gdn_count,
+                m,
+                heads,
+                cfg.linear_num_key_heads,
+                Pos::host(accepted + 1),
+                true,
+            )?;
+            if conv_ok {
+                crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                    ctx,
+                    pass,
+                    &sp.rollback_conv_ptrs[state.conv_slot],
+                    gdn_count,
+                    conv_c,
+                    conv_s,
+                    Pos::host(accepted + 1),
+                    m,
+                )?;
+            } else {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { conv_windows, .. } = lstate {
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback(
+                            ctx,
+                            pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            accepted + 1,
+                        )?;
+                        gdn_index += 1;
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let replay_done = false;
+        if !replay_done {
+            let mut gdn_index = 0usize;
+            for lstate in &state.layers {
+                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                    let mid = sp.mid[gdn_index].view(
+                        accepted * per_state,
+                        &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                    )?;
+                    copy_words(ctx, pass, &mid, st)?;
+                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                    conv_window_rollback(
+                        ctx,
+                        pass,
+                        &conv_windows[1 - state.conv_slot],
+                        &x,
+                        &conv_windows[state.conv_slot],
+                        accepted + 1,
+                    )?;
+                    gdn_index += 1;
+                }
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback(
+                ctx,
+                pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                accepted + 1,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_draft_selected<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        pos0: usize,
+        m: usize,
+        chain: usize,
+        params: &SamplingParams,
+        draw0: usize,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.cfg;
+        let wide = cfg.hc_width();
+        let ratio = cfg.indexer.compress_ratio;
+        let mtp = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no draft head"))?;
+        let mst =
+            state.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no draft head state"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let capacity = s
+            .prefill
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let verify_limit = self.verify_max_drafts();
+        let chain_limit = self.max_drafts();
+        ensure!(
+            (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
+            "draft pass for {m} rows and {chain} proposals"
+        );
+        ensure!(
+            pos0 + m + chain <= state.capacity(),
+            "no room for the draft head's chain"
+        );
+        let ctrl = &sp.ctrl;
+        let accepted = ctrl_word(ctrl, SLOT_ACCEPTED)?;
+        let keep_rows = ctrl_word(ctrl, SLOT_KEEP)?;
+        let chain_words: Vec<(Tensor, Tensor, Tensor)> = (0..chain)
+            .map(|i| {
+                Ok((
+                    ctrl_word(ctrl, slot_pos(i))?,
+                    ctrl_word(ctrl, slot_block(i))?,
+                    ctrl_word(ctrl, slot_count(i))?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("qwen4exp graph draft");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let draws = sp.verify_tokens.view(0, &[m])?;
+        spec_accept(
+            ctx,
+            &pass,
+            &draws,
+            &capacity.ids.view(0, &[m])?,
+            ctrl,
+            pos0,
+            ratio,
+            chain,
+        )?;
+        pass.level_barrier(&[ctrl])?;
+
+        if m > 1 {
+            self.encode_trunk_rollback_selected(
+                ctx, &pass, state, sp, m, &accepted, &keep_rows,
+            )?;
+        }
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &state.dflash2, &s.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                m,
+                Arg::Gpu(&keep_rows),
+                pos0,
+                0,
+                &s.dequant,
+            )?;
+            pass.level_barrier(&[&s.dequant])?;
+        }
+
+        let rope = Rope::Delta(state.rope_delta);
+        let hidden = capacity.hyper.view(0, &[m, wide])?;
+        copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
+        let ps = capacity.rows(m)?;
+        self.mtp_block(
+            ctx,
+            &pass,
+            mtp,
+            mst,
+            &hidden,
+            &draws,
+            AttnPos::host(pos0),
+            s,
+            &ps,
+            rope,
+        )?;
+        if chain > 0 {
+            let hyper = ps
+                .mtp_hyper
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("draft head without scratch"))?;
+            copy_row(
+                ctx,
+                &pass,
+                &hyper.view(0, &[m, wide])?,
+                Arg::Gpu(&accepted),
+                &sp.chain_in,
+            )?;
+            pass.level_barrier(&[&sp.chain_in])?;
+            let ps1 = capacity.rows(1)?;
+            let head_params = draft_params(params);
+            let gated = self.draft_gated_for(chain, false);
+            let mut last = sp.chain_in.view(0, &[1, wide])?;
+            #[cfg(target_os = "linux")]
+            let full_step_gate = gated && chain >= 3;
+            #[cfg(not(target_os = "linux"))]
+            let full_step_gate = false;
+            if full_step_gate {
+                #[cfg(target_os = "linux")]
+                {
+                    const GATE_SLOTS: usize = 96;
+                    self.hc_read_rows_with_inject(
+                        ctx, &pass, &mtp.mixer, &last, &ps1.hc, 1, &s.dequant, None,
+                        false,
+                    )?;
+                    let logits0 = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        None,
+                    )?;
+                    let out0 = sp.draft_tokens.view(0, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits0,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0),
+                        0,
+                        true,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    let (pos0_w, blk0_w, cnt0_w) = &chain_words[0];
+                    let at0 = AttnPos::gpu(pos0_w, pos0 + 1, pos0 + m, blk0_w, cnt0_w);
+                    self.mtp_block(
+                        ctx, &pass, mtp, mst, &last, &out0, at0, s, &ps1, rope,
+                    )?;
+                    last = hyper.view(0, &[1, wide])?;
+
+                    self.hc_read_rows_with_inject(
+                        ctx, &pass, &mtp.mixer, &last, &ps1.hc, 1, &s.dequant, None,
+                        false,
+                    )?;
+                    let logits1 = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        None,
+                    )?;
+                    let out1 = sp.draft_tokens.view(1, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits1,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + 1),
+                        1,
+                        true,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens, &sp.draft_probs])?;
+
+                    let mut prev_out = out1;
+                    for i in 2..chain {
+                        let spec_slice = sp
+                            .draft_gate_specs
+                            .view(i * GATE_SLOTS * 3, &[GATE_SLOTS * 3])?;
+                        let ind_slice = sp
+                            .draft_gate_ind
+                            .view(i * GATE_SLOTS * 3, &[GATE_SLOTS * 3])?;
+                        crate::kernels::spec::spec_draft_gate_many(
+                            ctx,
+                            &pass,
+                            &sp.draft_probs,
+                            &spec_slice,
+                            &ind_slice,
+                            i,
+                            GATE_SLOTS,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                        )?;
+                        pass.memory_barrier_indirect()?;
+                        pass.begin_indirect_gate(ind_slice.binding(), GATE_SLOTS)?;
+
+                        let (p_pos, p_blk, p_cnt) = &chain_words[i - 1];
+                        let at = AttnPos::gpu(
+                            p_pos,
+                            pos0 + i,
+                            pos0 + m + (i - 1),
+                            p_blk,
+                            p_cnt,
+                        );
+                        self.mtp_block(
+                            ctx, &pass, mtp, mst, &last, &prev_out, at, s, &ps1, rope,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                        self.hc_read_rows_with_inject(
+                            ctx, &pass, &mtp.mixer, &last, &ps1.hc, 1, &s.dequant,
+                            None, false,
+                        )?;
+                        let logits = self.draft_head_logits(
+                            ctx,
+                            &pass,
+                            mtp,
+                            &ps1.hc.mixed,
+                            sp,
+                            s,
+                            self.draft_wide(state),
+                            None,
+                        )?;
+                        let out = sp.draft_tokens.view(i, &[1])?;
+                        draft_draw(
+                            ctx,
+                            &pass,
+                            &logits,
+                            s,
+                            sp,
+                            &head_params,
+                            draft_step(draw0 + i),
+                            i,
+                            true,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_tokens, &sp.draft_probs])?;
+
+                        let recorded = pass.end_indirect_gate();
+                        ensure!(
+                            recorded.len() <= GATE_SLOTS,
+                            "draft chain step {i} used {} dispatches (max {GATE_SLOTS})",
+                            recorded.len()
+                        );
+                        let mut padded = vec![[0u32, 1u32, 1u32]; GATE_SLOTS];
+                        padded[..recorded.len()].copy_from_slice(&recorded);
+                        spec_slice.write_bytes(bytemuck::cast_slice(&padded))?;
+                        prev_out = out;
+                    }
+                }
+            } else {
+                for (i, (pos, block, count)) in chain_words.iter().enumerate() {
+                    self.hc_read_rows_with_inject(
+                        ctx, &pass, &mtp.mixer, &last, &ps1.hc, 1, &s.dequant, None,
+                        false,
+                    )?;
+                    let logits = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        (gated && i >= 2).then_some(i),
+                    )?;
+                    let out = sp.draft_tokens.view(i, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + i),
+                        i,
+                        gated,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    if i + 1 < chain {
+                        let at =
+                            AttnPos::gpu(pos, pos0 + 1 + i, pos0 + m + i, block, count);
+                        self.mtp_block(
+                            ctx, &pass, mtp, mst, &last, &out, at, s, &ps1, rope,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                    }
+                }
+            }
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_draft<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        hidden: &Tensor,
+        rows: usize,
+        chain_row: usize,
+        pos0: usize,
+        keep: Option<&Tensor>,
+        rollback: Option<(usize, usize)>,
+        drafts: usize,
+        params: &SamplingParams,
+        draw0: usize,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.cfg;
+        let wide = cfg.hc_width();
+        let mtp = self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no draft head"))?;
+        let mst =
+            state.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no draft head state"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let capacity = s
+            .prefill
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let head_params = draft_params(params);
+        ensure!(rows <= self.verify_max_drafts() + 1, "too many catch-up rows");
+        ensure!(
+            drafts == 0 || chain_row < rows,
+            "drafts need a catch-up row to follow"
+        );
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("qwen4exp graph draft");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        if let Some((accepted, m)) = rollback {
+            self.encode_trunk_rollback_host(ctx, &pass, state, sp, accepted, m)?;
+            pass.level_barrier(&[])?;
+        }
+        if let Some(keep) = keep {
+            copy_words(ctx, &pass, keep, &mst.hidden)?;
+        }
+        if rows > 0 {
+            let rope = Rope::Delta(state.rope_delta);
+            let ps = capacity.rows(rows)?;
+            let ids = sp.mtp_ids.view(0, &[rows])?;
+            self.mtp_block(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                hidden,
+                &ids,
+                AttnPos::host(pos0),
+                s,
+                &ps,
+                rope,
+            )?;
+            if drafts > 0 {
+                let hyper = ps.mtp_hyper.as_ref().expect("draft head scratch");
+                let ps1 = capacity.rows(1)?;
+                let mut last = hyper.view(chain_row * wide, &[1, wide])?;
+                for i in 0..drafts {
+                    let gated = self.draft_gated_for(drafts, false);
+                    self.hc_read_rows_with_inject(
+                        ctx, &pass, &mtp.mixer, &last, &ps1.hc, 1, &s.dequant, None,
+                        false,
+                    )?;
+                    let logits = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        (gated && i >= 2).then_some(i),
+                    )?;
+                    let out = sp.draft_tokens.view(i, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + i),
+                        i,
+                        gated,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    if i + 1 < drafts {
+                        self.mtp_block(
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &out,
+                            AttnPos::host(pos0 + chain_row + 1 + i),
+                            s,
+                            &ps1,
+                            rope,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                    }
+                }
+            }
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_initial_dflash2(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphScratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+    ) -> Result<Vec<u32>> {
+        let drafts = drafts.min(self.max_drafts());
+        let hybrid = self.mtp.is_some() && state.mtp.is_some();
+        if drafts == 0 && !hybrid {
+            return Ok(Vec::new());
+        }
+        self.ensure_room(ctx, state, s, 1 + drafts)?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        if hybrid {
+            sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+        }
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("qwen4exp graph dflash2_initial");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        if drafts > 0 {
+            let df =
+                self.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2"))?;
+            let dst = state
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+            let dsc = s
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+            let h = self.cfg.hidden_size;
+            let block_len = df.config.attn_block_len(drafts);
+            let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+            block_ids_host[0] = first;
+            dsc.block_ids
+                .view(0, &[block_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+            embed_rows(
+                ctx,
+                &pass,
+                &self.embed_tokens,
+                &dsc.block_ids.view(0, &[block_len])?,
+                &dsc.x.view(0, &[block_len, h])?,
+            )?;
+            pass.level_barrier(&[&dsc.x])?;
+            let rng_step = dst.next_rng_step(drafts);
+            df.encode_draft_block(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &self.lm_head,
+                self.draft_wide(state),
+                &dsc.block_ids,
+                Pos::host(state.pos),
+                0,
+                drafts,
+                params,
+                rng_step,
+                &sp.draft_tokens,
+                &sp.draft_probs,
+                &sp.dists,
+                &s.dequant,
+            )?;
+            if hybrid {
+                pass.level_barrier(&[&s.dequant])?;
+            }
+        }
+        if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = self.cfg.hc_width();
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &mst.hidden.view(0, &[1, wide])?,
+                &sp.mtp_ids.view(0, &[1])?,
+                state.pos - 1,
+                s,
+                &capacity.rows(1)?,
+                Rope::Delta(state.rope_delta),
+            )?;
+        }
+        s.sync.signal_done(&pass)?;
+        let done = pass.end()?.commit()?.wait_retain_polled()?;
+        if spec_profiling() {
+            let t = done.timing()?;
+            eprintln!(
+                "profile dflash2 initial drafts={drafts}: gpu {:.2} ms",
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+            if let Ok(mut g) = DRAFT_GPU_END.lock() {
+                *g = Some(t.gpu_end_secs);
+            }
+        }
+        self.collect_dflash2_proposals(sp, drafts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dflash2_selected<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        pos0: usize,
+        m: usize,
+        chain: usize,
+        params: &SamplingParams,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.cfg;
+        let h = cfg.hidden_size;
+        let ratio = cfg.indexer.compress_ratio;
+        let df = self.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2"))?;
+        let dst = state
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+        let dsc =
+            s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let capacity = s
+            .prefill
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let verify_limit = self.verify_max_drafts();
+        let chain_limit = self.max_drafts();
+        ensure!(
+            (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
+            "dflash2 pass for {m} rows and {chain} proposals"
+        );
+        ensure!(
+            pos0 + m + chain <= state.capacity(),
+            "no room for the DFlash2 draft block"
+        );
+        let ctrl = &sp.ctrl;
+        let accepted = ctrl_word(ctrl, SLOT_ACCEPTED)?;
+        let keep_rows = ctrl_word(ctrl, SLOT_KEEP)?;
+        let slot0_pos =
+            if chain > 0 { Some(ctrl_word(ctrl, slot_pos(0))?) } else { None };
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("qwen4exp graph dflash2_draft");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let draws = sp.verify_tokens.view(0, &[m])?;
+        spec_accept(
+            ctx,
+            &pass,
+            &draws,
+            &capacity.ids.view(0, &[m])?,
+            ctrl,
+            pos0,
+            ratio,
+            chain,
+        )?;
+        pass.level_barrier(&[ctrl])?;
+
+        self.encode_trunk_rollback_selected(
+            ctx, &pass, state, sp, m, &accepted, &keep_rows,
+        )?;
+        df.materialize_ctx(
+            ctx,
+            &pass,
+            dst,
+            dsc,
+            &dsc.aux_verify,
+            m,
+            Arg::Gpu(&keep_rows),
+            pos0,
+            0,
+            &s.dequant,
+        )?;
+
+        if let Some(pos_word) = slot0_pos {
+            let block_len = df.config.attn_block_len(chain);
+            fill_block_ids_u32(
+                ctx,
+                &pass,
+                Some(&draws),
+                &dsc.block_ids,
+                Arg::Gpu(&accepted),
+                df.config.mask_token_id,
+                block_len,
+            )?;
+            pass.level_barrier(&[&dsc.block_ids])?;
+            embed_rows(
+                ctx,
+                &pass,
+                &self.embed_tokens,
+                &dsc.block_ids.view(0, &[block_len])?,
+                &dsc.x.view(0, &[block_len, h])?,
+            )?;
+            pass.level_barrier(&[&dsc.x])?;
+            let base_pos = Pos::gpu(&pos_word, pos0 + 1, pos0 + m);
+            let rng_step = dst.next_rng_step(chain);
+            df.encode_draft_block(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &self.lm_head,
+                self.draft_wide(state),
+                &dsc.block_ids,
+                base_pos,
+                0,
+                chain,
+                params,
+                rng_step,
+                &sp.draft_tokens,
+                &sp.draft_probs,
+                &sp.dists,
+                &s.dequant,
+            )?;
+        }
+        if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+            let wide = cfg.hc_width();
+            let rope = Rope::Delta(state.rope_delta);
+            pass.level_barrier(&[&s.dequant])?;
+            let hidden = capacity.hyper.view(0, &[m, wide])?;
+            copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
+            let ps = capacity.rows(m)?;
+            self.mtp_block_caches(
+                ctx, &pass, mtp, mst, &hidden, &draws, pos0, s, &ps, rope,
+            )?;
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    fn encode_trunk_rollback_only<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        accepted: usize,
+        m: usize,
+    ) -> Result<EncodedPass<'a>> {
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("qwen4exp graph dflash2_rollback");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        self.encode_trunk_rollback_host(ctx, &pass, state, sp, accepted, m)?;
+        if let Some(mst) = &state.mtp {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = self.cfg.hc_width();
+            let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+            copy_words(ctx, &pass, &keep, &mst.hidden)?;
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphScratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            state.spec.is_none(),
+            "draft_initial during a pending speculative step"
+        );
+        ensure!(state.pos > 0, "draft_initial before any token was fed");
+        state.draft_vocab.note(state.pos, &[first]);
+        let use_dflash2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_dflash2;
+        if use_dflash2 {
+            return self.draft_initial_dflash2(ctx, state, s, first, drafts, params);
+        }
+        let wide = self.cfg.hc_width();
+        let drafts = drafts.min(self.max_drafts());
+        self.ensure_room(ctx, state, s, 1 + drafts)?;
+        let hidden = state
+            .mtp
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no draft head state"))?
+            .hidden
+            .view(0, &[1, wide])?;
+        let mtp_draw0 = match &state.hybrid {
+            Some(h) => h.next_mtp_rng_step(drafts),
+            None => step0,
+        };
+        let encoded = self.encode_draft(
+            ctx,
+            state,
+            s,
+            &hidden,
+            1,
+            0,
+            state.pos - 1,
+            None,
+            None,
+            drafts,
+            params,
+            mtp_draw0,
+        )?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+        let done = encoded.commit()?.wait_retain_polled()?;
+        if spec_profiling() {
+            let t = done.timing()?;
+            eprintln!(
+                "profile draft initial drafts={drafts}: gpu {:.2} ms",
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+            if let Ok(mut g) = DRAFT_GPU_END.lock() {
+                *g = Some(t.gpu_end_secs);
+            }
+        }
+        if drafts == 0 {
+            return Ok(Vec::new());
+        }
+        let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
+        if !self.draft_gated_for(drafts, false) {
+            return Ok(tokens);
+        }
+        Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphScratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        ensure!(state.spec.is_none(), "verify while a speculative step is pending");
+        let verify_limit = self.verify_max_drafts();
+        ensure!(
+            drafts.len() <= verify_limit,
+            "{} drafts exceed {verify_limit}",
+            drafts.len()
+        );
+        ensure!(s.spec.is_some() && self.has_drafter(), "verify without a draft head");
+        let mut tokens = Vec::with_capacity(drafts.len() + 1);
+        tokens.push(pending);
+        tokens.extend_from_slice(drafts);
+        let m = tokens.len();
+        let chain = next_drafts.min(self.max_drafts());
+        self.ensure_room(ctx, state, s, m)?;
+        let s = &*s;
+        let capacity = s.prefill.as_ref().expect("prefill scratch just ensured");
+        let ps = capacity.chunk(&tokens)?.for_verify(s)?;
+        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
+        if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
+            self.stage_ngram(w, p, &tokens, pst.hist)?;
+        }
+        let pos_before = state.pos;
+        let hist_before = state.ple.as_ref().map(|p| p.hist);
+        #[cfg(target_os = "linux")]
+        let ahead = Self::take_verify_ahead(ctx, state, m, params, step0)?;
+        #[cfg(not(target_os = "linux"))]
+        let ahead: Option<EncodedPass<'a>> = None;
+        let encoded = match ahead {
+            Some(encoded) => encoded,
+            None => self.encode_batch(
+                ctx,
+                state,
+                s,
+                &ps,
+                BatchMode::Verify { params, step0 },
+            )?,
+        };
+        let committed = encoded.commit()?;
+        state.pos += m;
+        if let Some(pst) = &mut state.ple {
+            pst.hist = NgramHasher::advance(pst.hist, &tokens);
+        }
+        state.conv_slot = 1 - state.conv_slot;
+
+        let verified_dflash2 = state.last_draft_dflash2;
+        let drafted_dflash2 = state.use_dflash2();
+        let draft_pass = if drafted_dflash2 {
+            self.encode_dflash2_selected(ctx, state, s, pos_before, m, chain, params)?
+        } else {
+            let mtp_draw0 = match &state.hybrid {
+                Some(h) => h.next_mtp_rng_step(chain),
+                None => step0 + m,
+            };
+            self.encode_draft_selected(
+                ctx, state, s, pos_before, m, chain, params, mtp_draw0,
+            )?
+        };
+        let (done, sampled, draft) = queue_draft(
+            committed,
+            draft_pass,
+            &s.spec.as_ref().expect("spec scratch").verify_tokens,
+            m,
+            || {},
+        )?;
+        let verify_gpu_end = if spec_profiling() {
+            let t = done.timing()?;
+            let gap = DRAFT_GPU_END
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map_or(f64::NAN, |end| (t.gpu_start_secs - end) * 1e3);
+            eprintln!(
+                "profile verify m={m}: gpu {:.2} ms, started {gap:.3} ms after draft ended",
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+            Some(t.gpu_end_secs)
+        } else {
+            None
+        };
+        state.spec = Some(SpecPending {
+            pos_before,
+            hist_before,
+            tokens,
+            sampled: sampled.clone(),
+            uses_penalties: params.uses_penalties(),
+            chain,
+            verified_dflash2,
+            drafted_dflash2,
+            verify_gpu_end,
+        });
+        Ok((sampled, draft))
+    }
+
+    pub(crate) fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphScratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        let pending = state.spec.take().ok_or_else(|| {
+            anyhow::anyhow!("finish_speculation without a verify pass")
+        })?;
+        let m = pending.tokens.len();
+        let rb = RollbackState::from_step(
+            pending.pos_before,
+            m,
+            0,
+            &pending.sampled,
+            accepted,
+        )?;
+        let gpu_accepted = pending
+            .sampled
+            .iter()
+            .zip(&pending.tokens[1..])
+            .take_while(|(draw, draft)| draw == draft)
+            .count();
+        ensure!(
+            accepted <= gpu_accepted,
+            "accepted {accepted} rows but only {gpu_accepted} drafts were confirmed"
+        );
+        let chain = pending.chain;
+        state.draft_vocab.note(pending.pos_before + 1, &pending.sampled[..=accepted]);
+        state.pos = rb.new_pos;
+        state.last_verified_dflash2 = pending.verified_dflash2;
+        state.last_draft_dflash2 = pending.drafted_dflash2;
+        if let (Some(pst), Some(before)) = (&mut state.ple, pending.hist_before) {
+            pst.hist = NgramHasher::advance(before, &pending.tokens[..=accepted]);
+        }
+        if pending.uses_penalties {
+            s.sampler.uncount_rejected(&pending.sampled, rb.kept);
+        }
+
+        if !propose {
+            self.collect_drafts(s, draft, 0, &pending)?;
+            if accepted < gpu_accepted {
+                let s = &*s;
+                if pending.drafted_dflash2 || self.mtp.is_none() {
+                    self.encode_trunk_rollback_only(ctx, state, s, accepted, m)?
+                        .commit()?
+                        .wait()?;
+                } else {
+                    let capacity = s
+                        .prefill
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+                    let wide = self.cfg.hc_width();
+                    let hidden = capacity.hyper.view(0, &[1, wide])?;
+                    let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+                    self.encode_draft(
+                        ctx,
+                        state,
+                        s,
+                        &hidden,
+                        0,
+                        0,
+                        pending.pos_before,
+                        Some(&keep),
+                        Some((accepted, m)),
+                        0,
+                        &SamplingParams::greedy(),
+                        0,
+                    )?
+                    .commit()?
+                    .wait()?;
+                }
+            }
+            return Ok(Vec::new());
+        }
+        ensure!(
+            accepted == gpu_accepted,
+            "the step continues past a row the GPU did not confirm"
+        );
+        if chain == 0 {
+            self.collect_drafts(s, draft, 0, &pending)?;
+            return Ok(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        self.encode_verify_ahead(
+            ctx,
+            state,
+            s,
+            chain,
+            accepted + 1,
+            m,
+            pending.drafted_dflash2,
+            &draft,
+        )?;
+        self.collect_drafts(s, draft, chain, &pending)
     }
 
     // --- continuous batching (rows::DeviceGraph) ---------------------------
+
+    /// Whether continuous batching supports parked successor steps (including
+    /// models with PLE, via `bs.sync` right before the first n-gram gather).
+    pub(crate) fn supports_rows_parking(&self) -> bool {
+        self.max_batch_rows() > 0
+    }
 
     /// Encodes a continuous batch over [`rows::Layout`] into an open
     /// [`ComputePass`], writing vocab-sized F32 logits for all `layout.len()`
@@ -5091,7 +11102,7 @@ impl Qwen4ExpGraphExec {
     ) -> Result<ComputePass<'c>> {
         let runs: Vec<(&Qwen4ExpGraphState, usize, usize)> =
             layout.runs().map(|r| (r.state, r.offset, r.len)).collect();
-        self.encode_batch_runs(ctx, bs, runs, layout.len(), ids)
+        self.encode_batch_runs_parked(ctx, bs, runs, layout.len(), ids, None)
     }
 
     /// Encodes a continuous batch from extracted `(state, offset, len)` runs.
@@ -5104,6 +11115,22 @@ impl Qwen4ExpGraphExec {
         runs: Vec<(&Qwen4ExpGraphState, usize, usize)>,
         total_len: usize,
         ids: &Tensor,
+    ) -> Result<ComputePass<'c>> {
+        self.encode_batch_runs_parked(ctx, bs, runs, total_len, ids, None)
+    }
+
+    /// Encodes a continuous batch from extracted `(state, offset, len)` runs.
+    /// When `park` is `Some(value)`, encodes `bs.sync.encode_wait(&pass, value)`
+    /// right before the first n-gram gather so the embedding and earlier layers
+    /// overlap host n-gram staging, mirroring `src/qwen4exp/batch.rs`.
+    pub(crate) fn encode_batch_runs_parked<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        bs: &Qwen4ExpGraphBatchScratch,
+        runs: Vec<(&Qwen4ExpGraphState, usize, usize)>,
+        total_len: usize,
+        ids: &Tensor,
+        mut park: Option<u64>,
     ) -> Result<ComputePass<'c>> {
         let layout = ExecLayout {
             runs: runs
@@ -5146,6 +11173,8 @@ impl Qwen4ExpGraphExec {
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let pass = begin_batched(ctx, m)?;
         pass.set_label("qwen4exp graph batch");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
 
         embed_rows(ctx, &pass, &self.embed_tokens, ids, &ps.x)?;
         pass.level_barrier(&[&ps.x])?;
@@ -5155,6 +11184,12 @@ impl Qwen4ExpGraphExec {
         let dequant = &bs.scratch.dequant;
         for (li, layer) in self.layers.iter().enumerate() {
             if let (Some(w), Some(p)) = (&layer.ple, &ps.ple) {
+                if let Some(value) = park.take() {
+                    // First use of host-staged data: the n-gram rows. The
+                    // embedding and any earlier layers ran while the host read
+                    // the previous step's draws and staged them.
+                    bs.sync.encode_wait(&pass, value)?;
+                }
                 let ple = cfg.ple.as_ref().expect("PLE weights without PLE config");
                 let wide = cfg.hc_width();
                 let eps = cfg.rms_norm_eps;
@@ -5240,6 +11275,7 @@ impl Qwen4ExpGraphExec {
                 m,
                 dequant,
                 None,
+                false,
             )?;
             let hc_target =
                 Some(HcInjectTarget { hyper: &ps.hyper, inj: &ps.hc.inj, g });
@@ -5276,6 +11312,7 @@ impl Qwen4ExpGraphExec {
                 m,
                 dequant,
                 None,
+                false,
             )?;
             let moe_injected = prefill_moe(
                 ctx,
@@ -5320,11 +11357,225 @@ impl Qwen4ExpGraphExec {
             m,
             dequant,
             None,
+            false,
         )?;
         let logits = bs.logits.view(0, &[m, cfg.vocab_size])?;
         project_mat(ctx, &pass, &ps.hc.mixed, &self.lm_head, &logits, dequant)?;
         pass.level_barrier(&[&logits])?;
+        if let Some(mtp) = &self.mtp
+            && layout.runs().all(|r| r.len == 1 && r.state.pos >= 1)
+        {
+            self.mtp_rows(ctx, &pass, mtp, &layout, &bs.scratch, &ps, ids)?;
+        }
         Ok(pass)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_rows_cache_writes(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        rows: &[(&KvCache, &KvCache, &Tensor, &Tensor, usize, i64)],
+        theta: f32,
+        dequant: &Tensor,
+        ps: &PrefillScratch,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let eps = cfg.rms_norm_eps;
+        let rot = cfg.rotary_dim();
+        let idx = &cfg.indexer;
+        let ratio = idx.compress_ratio;
+        let (nkv, hd) = (cfg.num_key_value_heads, cfg.head_dim);
+        let nh = idx.n_heads;
+        let qk_width = (nh + 1) * INDEXER_D;
+
+        project_mat(ctx, pass, &ps.hc.mixed, &w.k_proj, &ps.k_new, dequant)?;
+        project_mat(ctx, pass, &ps.hc.mixed, &w.v_proj, &ps.v_new, dequant)?;
+        project_mat(ctx, pass, &ps.hc.mixed, &w.indexer.qk_proj, &ps.idx_qk, dequant)?;
+        pass.level_barrier(&[&ps.k_new, &ps.v_new, &ps.idx_qk])?;
+
+        let mut scatter_written: Vec<&Tensor> = Vec::with_capacity(rows.len() * 3);
+        for (r, &(k_cache, v_cache, idx_keys, _, pos, rope_delta)) in
+            rows.iter().enumerate()
+        {
+            ensure!(
+                pos as i64 + rope_delta >= 0,
+                "rotary position {pos} + {rope_delta} is negative"
+            );
+            k_norm_rope_scatter_decode(
+                ctx,
+                pass,
+                &ps.k_new.view(r * nkv * hd, &[nkv, hd])?,
+                &w.k_norm,
+                k_cache,
+                rot,
+                pos,
+                theta,
+                eps,
+                rope_delta,
+            )?;
+            scatter_kv(
+                ctx,
+                pass,
+                v_cache,
+                &ps.v_new.view(r * nkv * hd, &[nkv, hd])?,
+                pos,
+            )?;
+            let idx_qk = ps.idx_qk.view(r * qk_width, &[qk_width])?;
+            qsa::qsa_scatter_keys(ctx, pass, &idx_qk, idx_keys, nh, pos)?;
+            scatter_written.push(&k_cache.values);
+            scatter_written.push(&v_cache.values);
+            scatter_written.push(idx_keys);
+        }
+        pass.level_barrier(&scatter_written)?;
+
+        let mut completed_blk_keys: Vec<&Tensor> = Vec::new();
+        for &(_, _, idx_keys, blk_keys, pos, rope_delta) in rows {
+            let len = pos + 1;
+            if len.is_multiple_of(ratio) {
+                qsa::qsa_block_keys(
+                    ctx,
+                    pass,
+                    idx_keys,
+                    &w.indexer.k_norm,
+                    blk_keys,
+                    ratio,
+                    len / ratio - 1,
+                    1,
+                    rot,
+                    theta,
+                    eps,
+                    Rope::Delta(rope_delta),
+                )?;
+                completed_blk_keys.push(blk_keys);
+            }
+        }
+        if !completed_blk_keys.is_empty() {
+            pass.level_barrier(&completed_blk_keys)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_rows(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        mtp: &MtpW,
+        layout: &ExecLayout<'_>,
+        s: &Qwen4ExpGraphScratch,
+        ps: &PrefillScratch,
+        ids: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let (h, g, eps) = (cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps);
+        let wide = cfg.hc_width();
+        let m = layout.len();
+        let hidden_in = ps
+            .mtp_hidden_in
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("draft head without prefill scratch"))?;
+        let hyper = ps
+            .mtp_hyper
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("draft head without scratch"))?;
+        ensure!(
+            hidden_in.shape() == [m, wide] && hyper.shape() == [m, wide],
+            "draft head scratch is not {m} rows wide"
+        );
+        let msts = layout
+            .runs()
+            .map(|r| r.state.mtp.as_ref())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| anyhow::anyhow!("draft head weights without head state"))?;
+        for (r, mst) in msts.iter().enumerate() {
+            copy_words(ctx, pass, &mst.hidden, &hidden_in.view(r * wide, &[wide])?)?;
+        }
+        pass.level_barrier(&[hidden_in])?;
+        let theta = self.mtp_theta();
+
+        rmsnorm_grouped_bf16(
+            ctx,
+            pass,
+            hidden_in,
+            &mtp.norm_hidden,
+            &ps.hc.hn,
+            h,
+            g,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )?;
+        embed_rows(ctx, pass, &self.embed_tokens, ids, &ps.x)?;
+        pass.level_barrier(&[&ps.hc.hn, &ps.x])?;
+        let hn_streams = ps.hc.hn.view(0, &[m * g, h])?;
+        let hyper_streams = hyper.view(0, &[m * g, h])?;
+        project_mat(
+            ctx,
+            pass,
+            &hn_streams,
+            &mtp.fc_hidden,
+            &hyper_streams,
+            &s.dequant,
+        )?;
+        rmsnorm_bf16(
+            ctx,
+            pass,
+            &ps.x,
+            &mtp.norm_embedding,
+            &ps.x,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )?;
+        pass.level_barrier(&[hyper, &ps.x])?;
+        project_mat(ctx, pass, &ps.x, &mtp.fc_embedding, &ps.branch_out, &s.dequant)?;
+        pass.level_barrier(&[&ps.branch_out])?;
+        hc_broadcast_bf16(ctx, pass, &ps.branch_out, &ps.hc.up, h, g)?;
+        pass.level_barrier(&[&ps.hc.up])?;
+        add_bf16(ctx, pass, hyper, &ps.hc.up, hyper)?;
+        pass.level_barrier(&[hyper])?;
+
+        let MixerW::Attn(w) = &mtp.layer.mixer else {
+            bail!("draft head block is not attention")
+        };
+        let attn: Vec<(&KvCache, &KvCache, &Tensor, &Tensor, usize, i64)> = layout
+            .runs()
+            .zip(&msts)
+            .map(|(r, mst)| {
+                let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } =
+                    &mst.layer
+                else {
+                    bail!("draft head state is not attention")
+                };
+                Ok((
+                    k_cache,
+                    v_cache,
+                    idx_keys,
+                    blk_keys,
+                    r.state.pos - 1,
+                    r.state.rope_delta,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        self.hc_read_rows_with_inject(
+            ctx,
+            pass,
+            &mtp.layer.attn_hc,
+            hyper,
+            &ps.hc,
+            m,
+            &s.dequant,
+            None,
+            false,
+        )?;
+        self.attn_rows_cache_writes(ctx, pass, w, &attn, theta, &s.dequant, ps)?;
+
+        let mut hidden_written: Vec<&Tensor> = Vec::with_capacity(msts.len());
+        for (r, mst) in msts.iter().enumerate() {
+            copy_words(ctx, pass, &ps.hyper.view(r * wide, &[wide])?, &mst.hidden)?;
+            hidden_written.push(&mst.hidden);
+        }
+        pass.level_barrier(&hidden_written)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5591,6 +11842,9 @@ impl Qwen4ExpGraphExec {
         let idx_qk = |r: usize| ps.idx_qk.view(r * qk_width, &[qk_width]);
         let attn_o = |r: usize| ps.attn_o.view(r * nq * hd, &[nq, hd]);
 
+        let mut prep_written: Vec<&Tensor> =
+            Vec::with_capacity(3 + attn_rows.len() * 3);
+        prep_written.extend_from_slice(&[&ps.q, &ps.gate, &ps.idx_q]);
         for (r, &(k_cache, v_cache, idx_keys, _, pos, rope_delta)) in
             attn_rows.iter().enumerate()
         {
@@ -5654,10 +11908,13 @@ impl Qwen4ExpGraphExec {
                 )?;
                 qsa::qsa_scatter_keys(ctx, pass, &idx_qk_r, idx_keys, nh, pos)?;
             }
+            prep_written.push(&k_cache.values);
+            prep_written.push(&v_cache.values);
+            prep_written.push(idx_keys);
         }
-        pass.level_barrier(&[&ps.q, &ps.gate, &ps.idx_q])?;
+        pass.level_barrier(&prep_written)?;
 
-        let mut completes = false;
+        let mut completed_blk_keys: Vec<&Tensor> = Vec::new();
         for &(_, _, idx_keys, blk_keys, pos, rope_delta) in &attn_rows {
             let len = pos + 1;
             if len.is_multiple_of(ratio) {
@@ -5675,16 +11932,17 @@ impl Qwen4ExpGraphExec {
                     eps,
                     Rope::Delta(rope_delta),
                 )?;
-                completes = true;
+                completed_blk_keys.push(blk_keys);
             }
         }
-        if completes {
-            pass.level_barrier(&[])?;
+        if !completed_blk_keys.is_empty() {
+            pass.level_barrier(&completed_blk_keys)?;
         }
 
         let is_sparse = |row: &(&KvCache, &KvCache, &Tensor, &Tensor, usize, i64)| {
             row.4 + 1 > idx.dense_limit()
         };
+        let mut sparse_scores: Vec<&Tensor> = Vec::new();
         for (r, &(k_cache, v_cache, _, blk_keys, pos, _)) in
             attn_rows.iter().enumerate()
         {
@@ -5701,6 +11959,7 @@ impl Qwen4ExpGraphExec {
                     pos,
                     ratio,
                 )?;
+                sparse_scores.push(&rs.qsa.scores);
             } else {
                 sdpa_decode(
                     ctx,
@@ -5715,8 +11974,10 @@ impl Qwen4ExpGraphExec {
                 )?;
             }
         }
-        if attn_rows.iter().any(is_sparse) {
-            pass.level_barrier(&[])?;
+        if !sparse_scores.is_empty() {
+            pass.level_barrier(&sparse_scores)?;
+            let mut sparse_sel: Vec<&Tensor> =
+                Vec::with_capacity(sparse_scores.len() * 2);
             for (r, row) in
                 attn_rows.iter().enumerate().filter(|(_, row)| is_sparse(row))
             {
@@ -5734,8 +11995,10 @@ impl Qwen4ExpGraphExec {
                     ratio,
                     idx.block_topk(),
                 )?;
+                sparse_sel.push(&rs.qsa.sel);
+                sparse_sel.push(&rs.qsa.n_sel);
             }
-            pass.level_barrier(&[])?;
+            pass.level_barrier(&sparse_sel)?;
             for (r, &(k_cache, v_cache, _, _, pos, _)) in
                 attn_rows.iter().enumerate().filter(|(_, row)| is_sparse(row))
             {

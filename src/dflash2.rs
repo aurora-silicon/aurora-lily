@@ -2351,6 +2351,7 @@ pub struct DFlash2State {
 }
 
 /// Snapshot of a DFlash / DFlash2 KV state for session checkpoints / rollbacks.
+#[derive(Clone)]
 pub struct DFlash2Snapshot {
     k_rings: Vec<Tensor>,
     v_rings: Vec<Tensor>,
