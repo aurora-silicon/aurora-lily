@@ -569,16 +569,22 @@ void main() {
         const uint at0 = blk * 4u;
         const uint at1 = at0 + 2u;
         MatA ma0[2], ma1[2];
+        // One row pair at a time: only its two X vectors are live while
+        // its MatA is built, instead of all eight vectors at once.
         {
             const uvec4 v00 = xa.v[xi[0] + at0], v01 = xa.v[xi[1] + at0];
-            const uvec4 v02 = xa.v[xi[2] + at0], v03 = xa.v[xi[3] + at0];
             MAT_A_OF_ROWS(ma0[0], v00, v01, odd16)
+        }
+        {
+            const uvec4 v02 = xa.v[xi[2] + at0], v03 = xa.v[xi[3] + at0];
             MAT_A_OF_ROWS(ma0[1], v02, v03, odd16)
         }
         {
             const uvec4 v10 = xa.v[xi[0] + at1], v11 = xa.v[xi[1] + at1];
-            const uvec4 v12 = xa.v[xi[2] + at1], v13 = xa.v[xi[3] + at1];
             MAT_A_OF_ROWS(ma1[0], v10, v11, odd16)
+        }
+        {
+            const uvec4 v12 = xa.v[xi[2] + at1], v13 = xa.v[xi[3] + at1];
             MAT_A_OF_ROWS(ma1[1], v12, v13, odd16)
         }
         const uint boff_u4 = blk * 34u;
@@ -748,35 +754,43 @@ void main() {
         if (working) {
             [[unroll]] for (uint kk = 0u; kk < 4u; kk++) {
                 const uint at = (k0 >> 3u) + kk * 2u;
-                const uvec4 v0 = xa.v[xi[0] + at];
-                const uvec4 v1 = xa.v[xi[1] + at];
-                const uvec4 v2 = xa.v[xi[2] + at];
-                const uvec4 v3 = xa.v[xi[3] + at];
                 const uint b_at = tile_at + kk * 128u + lane;
                 const uvec4 b0 = rq8_gm_tile[b_at + 0u];
                 const uvec4 b1 = rq8_gm_tile[b_at + 32u];
                 const uvec4 b2 = rq8_gm_tile[b_at + 64u];
                 const uvec4 b3 = rq8_gm_tile[b_at + 96u];
-                MatA ma;
-                MatB mb;
-                MAT_A_OF_ROWS(ma, v0, v1, odd16)
-                MAT_OF_WORDS(mb, b0)
-                acc[0][0] = coopMatMulAdd(ma, mb, acc[0][0]);
-                MAT_OF_WORDS(mb, b1)
-                acc[0][1] = coopMatMulAdd(ma, mb, acc[0][1]);
-                MAT_OF_WORDS(mb, b2)
-                acc[0][2] = coopMatMulAdd(ma, mb, acc[0][2]);
-                MAT_OF_WORDS(mb, b3)
-                acc[0][3] = coopMatMulAdd(ma, mb, acc[0][3]);
-                MAT_A_OF_ROWS(ma, v2, v3, odd16)
-                MAT_OF_WORDS(mb, b0)
-                acc[1][0] = coopMatMulAdd(ma, mb, acc[1][0]);
-                MAT_OF_WORDS(mb, b1)
-                acc[1][1] = coopMatMulAdd(ma, mb, acc[1][1]);
-                MAT_OF_WORDS(mb, b2)
-                acc[1][2] = coopMatMulAdd(ma, mb, acc[1][2]);
-                MAT_OF_WORDS(mb, b3)
-                acc[1][3] = coopMatMulAdd(ma, mb, acc[1][3]);
+                // One row block at a time (as in the _bx GEMM): only its
+                // two X vectors are live; the B tile entries are reused.
+                {
+                    const uvec4 v0 = xa.v[xi[0] + at];
+                    const uvec4 v1 = xa.v[xi[1] + at];
+                    MatA ma;
+                    MatB mb;
+                    MAT_A_OF_ROWS(ma, v0, v1, odd16)
+                    MAT_OF_WORDS(mb, b0)
+                    acc[0][0] = coopMatMulAdd(ma, mb, acc[0][0]);
+                    MAT_OF_WORDS(mb, b1)
+                    acc[0][1] = coopMatMulAdd(ma, mb, acc[0][1]);
+                    MAT_OF_WORDS(mb, b2)
+                    acc[0][2] = coopMatMulAdd(ma, mb, acc[0][2]);
+                    MAT_OF_WORDS(mb, b3)
+                    acc[0][3] = coopMatMulAdd(ma, mb, acc[0][3]);
+                }
+                {
+                    const uvec4 v2 = xa.v[xi[2] + at];
+                    const uvec4 v3 = xa.v[xi[3] + at];
+                    MatA ma;
+                    MatB mb;
+                    MAT_A_OF_ROWS(ma, v2, v3, odd16)
+                    MAT_OF_WORDS(mb, b0)
+                    acc[1][0] = coopMatMulAdd(ma, mb, acc[1][0]);
+                    MAT_OF_WORDS(mb, b1)
+                    acc[1][1] = coopMatMulAdd(ma, mb, acc[1][1]);
+                    MAT_OF_WORDS(mb, b2)
+                    acc[1][2] = coopMatMulAdd(ma, mb, acc[1][2]);
+                    MAT_OF_WORDS(mb, b3)
+                    acc[1][3] = coopMatMulAdd(ma, mb, acc[1][3]);
+                }
             }
         }
         if (has_next) {

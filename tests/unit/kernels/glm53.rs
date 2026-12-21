@@ -3698,6 +3698,267 @@ fn gemm_timing() {
     }
 }
 
+/// Single-process interleaved ABBA timing of the eight-subgroup
+/// 256-row `_bx` tile against the four-subgroup 128-row `_bx4` tile
+/// and the 128-row `_bx16` tile (all forced through the test
+/// helpers), Q8_0 and Q4_K, over prefill shapes. 20 rounds, rotating
+/// order; each sample is a pass of four dispatches (well under the
+/// 500 ms watchdog per submission). Prints min and median TFLOP/s.
+#[test]
+#[ignore = "timing only"]
+fn gemm_bx_abba_sg8_vs_sg4() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(99);
+    let shapes: [(usize, usize, usize); 10] = [
+        (64, 4096, 8192),
+        (64, 2048, 4096),
+        (256, 4096, 4096),
+        (256, 5120, 6144),
+        (512, 4096, 12288),
+        (512, 2048, 2048),
+        (2048, 4096, 4096),
+        (2048, 5120, 12288),
+        (2048, 2048, 2048),
+        (64, 5120, 12288),
+    ];
+    for ty in [GgmlType::Q8_0, GgmlType::Q4K] {
+        for &(m, k, n) in &shapes {
+            let raw = random_blocks(&mut rng, ty, n * k);
+            let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+            let x = tensor(&ctx, &f32s(&mut rng, m * k, -1.0, 1.0));
+            let y = zeros(&ctx, m * n);
+            let xb = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                to_bf16(&ctx, p, &x, &xb, m * k).unwrap();
+            });
+            let l = GemmLayout {
+                ldx: k,
+                ldy: n,
+                batches: 1,
+                x_batch: 0,
+                w_batch: 0,
+                y_batch: 0,
+            };
+            let time_variant = |variant: u8| -> f64 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..4 {
+                    match variant {
+                        0 => gemm_bx_with_sg4(&ctx, &pass, &w, &xb, &y, m, n, l, false).unwrap(),
+                        1 => gemm_bx_with_sg4(&ctx, &pass, &w, &xb, &y, m, n, l, true).unwrap(),
+                        _ => gemm_bx_with_bx16(&ctx, &pass, &w, &xb, &y, m, n, l).unwrap(),
+                    }
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                t.elapsed().as_secs_f64() / 4.0
+            };
+            for _ in 0..2 {
+                for v in 0..3u8 {
+                    let _ = time_variant(v);
+                }
+            }
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            for r in 0..20 {
+                let order = [r % 3, (r + 1) % 3, (r + 2) % 3];
+                for &v in &order {
+                    samples[v as usize].push(time_variant(v));
+                }
+            }
+            let stats = |v: &[f64]| -> (f64, f64) {
+                let mut s = v.to_vec();
+                s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let tf = |t: f64| 2.0 * (m * n * k) as f64 / t / 1e12;
+                (tf(*s.first().unwrap()), tf(s[s.len() / 2]))
+            };
+            let (sg8_min, sg8_med) = stats(&samples[0]);
+            let (sg4_min, sg4_med) = stats(&samples[1]);
+            let (bx16_min, bx16_med) = stats(&samples[2]);
+            println!(
+                "ABBA {ty:?} m={m} k={k} n={n}: sg8 min={sg8_min:5.1} med={sg8_med:5.1} | sg4 min={sg4_min:5.1} med={sg4_med:5.1} | bx16 min={bx16_min:5.1} med={bx16_med:5.1} TFLOP/s (med sg4/sg8={:.3} bx16/sg8={:.3})",
+                sg4_med / sg8_med,
+                bx16_med / sg8_med
+            );
+        }
+    }
+}
+
+/// The 128-row `_bx16` tile gives the 256-row `_bx` tile's results bit
+/// for bit on ragged shapes.
+#[test]
+fn gemm_bx_bx16_matches_sg8_ragged() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(102);
+    for (ty, cols, rows, m) in [
+        (GgmlType::Q8_0, 256usize, 100usize, 70usize),
+        (GgmlType::Q4K, 512, 72, 128),
+        (GgmlType::Q8_0, 192, 65, 129),
+        (GgmlType::Q4K, 256, 40, 33),
+        (GgmlType::Q8_0, 256, 136, 256),
+    ] {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let tx = tensor(&ctx, &f32s(&mut rng, m * cols, -1.0, 1.0));
+        let xb = Tensor::zeros(&ctx, &[m * cols], DType::BF16).unwrap();
+        let (y8, y16) = (zeros(&ctx, m * rows), zeros(&ctx, m * rows));
+        let l = GemmLayout {
+            ldx: cols,
+            ldy: rows,
+            batches: 1,
+            x_batch: 0,
+            w_batch: 0,
+            y_batch: 0,
+        };
+        run(&ctx, |p| {
+            to_bf16(&ctx, p, &tx, &xb, m * cols).unwrap();
+            p.memory_barrier().unwrap();
+            gemm_bx_with_sg4(&ctx, p, &w, &xb, &y8, m, rows, l, false).unwrap();
+            gemm_bx_with_bx16(&ctx, p, &w, &xb, &y16, m, rows, l).unwrap();
+        });
+        let (a, b) = (y8.to_f32().unwrap(), y16.to_f32().unwrap());
+        assert!(
+            a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+            "{ty:?} {rows} x {cols}, {m} rows"
+        );
+    }
+}
+
+/// Focused ABBA of the 128-row `_bx16` tile against the 256-row `_bx`
+/// tile at short runs (m = 32, 64, 128), Q8_0 and Q4_K, 20 interleaved
+/// rounds each. Prints min and median TFLOP/s per variant.
+#[test]
+#[ignore = "timing only"]
+fn gemm_bx_abba_small_m() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(101);
+    for ty in [GgmlType::Q8_0, GgmlType::Q4K] {
+        for &(m, k, n) in &[
+            (32usize, 4096usize, 8192usize),
+            (32, 2048, 4096),
+            (64, 4096, 8192),
+            (64, 2048, 4096),
+            (64, 5120, 12288),
+            (128, 4096, 8192),
+            (128, 2048, 4096),
+            (128, 5120, 12288),
+        ] {
+            let raw = random_blocks(&mut rng, ty, n * k);
+            let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+            let x = tensor(&ctx, &f32s(&mut rng, m * k, -1.0, 1.0));
+            let y = zeros(&ctx, m * n);
+            let xb = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                to_bf16(&ctx, p, &x, &xb, m * k).unwrap();
+            });
+            let l = GemmLayout {
+                ldx: k,
+                ldy: n,
+                batches: 1,
+                x_batch: 0,
+                w_batch: 0,
+                y_batch: 0,
+            };
+            let time_one = |bx16: bool| -> f64 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..4 {
+                    if bx16 {
+                        gemm_bx_with_bx16(&ctx, &pass, &w, &xb, &y, m, n, l).unwrap();
+                    } else {
+                        gemm_bx_with_sg4(&ctx, &pass, &w, &xb, &y, m, n, l, false).unwrap();
+                    }
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                t.elapsed().as_secs_f64() / 4.0
+            };
+            for _ in 0..2 {
+                let _ = time_one(false);
+                let _ = time_one(true);
+            }
+            let mut sg8 = Vec::new();
+            let mut bx16 = Vec::new();
+            for r in 0..20 {
+                if r % 2 == 0 {
+                    sg8.push(time_one(false));
+                    bx16.push(time_one(true));
+                } else {
+                    bx16.push(time_one(true));
+                    sg8.push(time_one(false));
+                }
+            }
+            let stats = |v: &[f64]| -> (f64, f64) {
+                let mut s = v.to_vec();
+                s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let tf = |t: f64| 2.0 * (m * n * k) as f64 / t / 1e12;
+                (tf(*s.first().unwrap()), tf(s[s.len() / 2]))
+            };
+            let (a_min, a_med) = stats(&sg8);
+            let (b_min, b_med) = stats(&bx16);
+            println!(
+                "SMALLM {ty:?} m={m} k={k} n={n}: sg8 min={a_min:5.1} med={a_med:5.1} | bx16 min={b_min:5.1} med={b_med:5.1} TFLOP/s (med bx16/sg8={:.3})",
+                b_med / a_med
+            );
+        }
+    }
+}
+
+/// The forced four-subgroup and eight-subgroup `_bx` forms agree bit for
+/// bit on ragged shapes, and a NaN in X propagates to every output of
+/// its row in both forms.
+#[test]
+fn gemm_bx_sg4_matches_sg8_ragged_nan() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(100);
+    for (ty, cols, rows, m) in [
+        (GgmlType::Q8_0, 256usize, 100usize, 70usize),
+        (GgmlType::Q4K, 512, 72, 129),
+        (GgmlType::Q8_0, 192, 65, 257),
+        (GgmlType::Q4K, 256, 40, 33),
+    ] {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let mut x = f32s(&mut rng, m * cols, -1.0, 1.0);
+        x[3 * cols + 7] = f32::NAN;
+        let tx = tensor(&ctx, &x);
+        let xb = Tensor::zeros(&ctx, &[m * cols], DType::BF16).unwrap();
+        let (y8, y4) = (zeros(&ctx, m * rows), zeros(&ctx, m * rows));
+        let l = GemmLayout {
+            ldx: cols,
+            ldy: rows,
+            batches: 1,
+            x_batch: 0,
+            w_batch: 0,
+            y_batch: 0,
+        };
+        run(&ctx, |p| {
+            to_bf16(&ctx, p, &tx, &xb, m * cols).unwrap();
+            p.memory_barrier().unwrap();
+            gemm_bx_with_sg4(&ctx, p, &w, &xb, &y8, m, rows, l, false).unwrap();
+            gemm_bx_with_sg4(&ctx, p, &w, &xb, &y4, m, rows, l, true).unwrap();
+        });
+        let (a, b) = (y8.to_f32().unwrap(), y4.to_f32().unwrap());
+        assert!(
+            a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+            "{ty:?} {rows} x {cols}, {m} rows"
+        );
+        assert!(
+            a[3 * rows..4 * rows].iter().all(|v| v.is_nan()),
+            "NaN row in {ty:?} {rows} x {cols}, {m} rows"
+        );
+    }
+}
+
 /// The fused gate/up/SwiGLU expert GEMM gives the separate GEMMs' and
 /// SwiGLU's values bit for bit, with tiles of 64 rows and of 128 (the
 /// same again): experts with 16, 32, 48, 64, 65, 100 and 129 pairs (one
