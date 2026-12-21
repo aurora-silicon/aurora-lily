@@ -197,3 +197,179 @@ void main() {
     Q8_STORE(acc10, 1u, 0u) Q8_STORE(acc11, 1u, 1u) Q8_STORE(acc12, 1u, 2u) Q8_STORE(acc13, 1u, 3u)
 }
 #endif
+
+// 64x32-tile variant (64 threads, 2 subgroups): each subgroup owns a 32x32
+// tile (4 accumulators, two A blocks, two B blocks) instead of a 32x64 tile
+// (8 accumulators, four B blocks). Halving the accumulator live set removes
+// the 32-row form's spills while keeping the B-decode-to-multiply ratio of
+// the 64-wide tile (every decoded weight still feeds two accumulators,
+// unlike the 16-row form). The K loop uses one clamped indexing form and
+// decodes each B block in two halves (a-halves, then b-halves), so only
+// half of a block's decoded weights are live at any multiply.
+#if defined(KERNEL_mistral_embed_gemm_q8_nt_nax_r32c) || defined(KERNEL_mistral_embed_gemm_q8_nt_bias_nax_r32c)
+
+#define R32C_A_LOAD(m, at0, at1)                                                                 \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1], m##02 = aw.v[(at0) + 2], m##03 = aw.v[(at0) + 3]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1], m##12 = aw.v[(at1) + 2], m##13 = aw.v[(at1) + 3];
+#define R32C_A_BLOCK(m, v)                                                                       \
+    MatA m##0, m##1, m##2, m##3;                                                                \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+#define R32C_B_LOAD(bb, q_at, s_at)                                                             \
+    uvec2 q##bb##0 = qw.v[q_at(bb, 0)], q##bb##1 = qw.v[q_at(bb, 1)],                         \
+          q##bb##2 = qw.v[q_at(bb, 2)], q##bb##3 = qw.v[q_at(bb, 3)];                         \
+    float s##bb##0 = float(sw.v[s_at(bb, 0)]), s##bb##1 = float(sw.v[s_at(bb, 1)]),           \
+          s##bb##2 = float(sw.v[s_at(bb, 2)]), s##bb##3 = float(sw.v[s_at(bb, 3)]);
+// Run one half of a B block's 4 multiplies (2 K steps x 2 A blocks) from
+// its four decoded column vectors.
+#define R32C_B_HALF_BODY(bb, f0, f1, f2, f3, t0, t1)                                               \
+    {                                                                                         \
+        MatB mb;                                                                              \
+        mb[0] = bfloat16_t(f0.x); mb[1] = bfloat16_t(f1.x); mb[2] = bfloat16_t(f2.x); mb[3] = bfloat16_t(f3.x); \
+        mb[4] = bfloat16_t(f0.y); mb[5] = bfloat16_t(f1.y); mb[6] = bfloat16_t(f2.y); mb[7] = bfloat16_t(f3.y); \
+        acc0##bb = coopMatMulAdd(ma##t0, mb, acc0##bb);                                       \
+        acc1##bb = coopMatMulAdd(mc##t0, mb, acc1##bb);                                       \
+        mb[0] = bfloat16_t(f0.z); mb[1] = bfloat16_t(f1.z); mb[2] = bfloat16_t(f2.z); mb[3] = bfloat16_t(f3.z); \
+        mb[4] = bfloat16_t(f0.w); mb[5] = bfloat16_t(f1.w); mb[6] = bfloat16_t(f2.w); mb[7] = bfloat16_t(f3.w); \
+        acc0##bb = coopMatMulAdd(ma##t1, mb, acc0##bb);                                       \
+        acc1##bb = coopMatMulAdd(mc##t1, mb, acc1##bb);                                       \
+    }
+// Decode one half (x: first 4 weights of each column, y: next 4) of a B
+// block and run its multiplies.
+#define R32C_B_HALF_X(bb, t0, t1)                                                             \
+    {                                                                                         \
+        uvec2 qb0 = q##bb##0, qb1 = q##bb##1, qb2 = q##bb##2, qb3 = q##bb##3;                 \
+        vec4 f0 = unpackSnorm4x8(qb0.x) * s##bb##0, f1 = unpackSnorm4x8(qb1.x) * s##bb##1,    \
+             f2 = unpackSnorm4x8(qb2.x) * s##bb##2, f3 = unpackSnorm4x8(qb3.x) * s##bb##3;    \
+        R32C_B_HALF_BODY(bb, f0, f1, f2, f3, t0, t1)                                              \
+    }
+#define R32C_B_HALF_Y(bb, t0, t1)                                                             \
+    {                                                                                         \
+        uvec2 qb0 = q##bb##0, qb1 = q##bb##1, qb2 = q##bb##2, qb3 = q##bb##3;                 \
+        vec4 f0 = unpackSnorm4x8(qb0.y) * s##bb##0, f1 = unpackSnorm4x8(qb1.y) * s##bb##1,    \
+             f2 = unpackSnorm4x8(qb2.y) * s##bb##2, f3 = unpackSnorm4x8(qb3.y) * s##bb##3;    \
+        R32C_B_HALF_BODY(bb, f0, f1, f2, f3, t0, t1)                                              \
+    }
+#define R32C_B_BLOCK(bb) R32C_B_HALF_X(bb, 0, 1) R32C_B_HALF_Y(bb, 2, 3)
+#define R32C_GROUP(q_at, s_at)                                                                  \
+    {                                                                                         \
+        R32C_A_LOAD(va, a00 + g, a01 + g)                                                     \
+        R32C_A_BLOCK(ma, va)                                                                  \
+        R32C_A_LOAD(vc, a10 + g, a11 + g)                                                     \
+        R32C_B_LOAD(0, q_at, s_at)                                                            \
+        R32C_A_BLOCK(mc, vc)                                                                  \
+        R32C_B_LOAD(1, q_at, s_at) R32C_B_BLOCK(0)                                            \
+        R32C_B_BLOCK(1)                                                                       \
+    }
+#define R32C_Q_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K8 + b_vec + g)
+#define R32C_S_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K32 + s_half + sg_off)
+
+#ifdef KERNEL_mistral_embed_gemm_q8_nt_bias_nax_r32c
+#define R32C_BIAS(v, col)                                                                       \
+    for (uint j = 0u; j < 4u && col + j < N; ++j) v[j] += float(bias.v[col + j]);
+#else
+#define R32C_BIAS(v, col)
+#endif
+
+#define R32C_STORE(acc, i, bb)                                                                  \
+    for (uint h = 0u; h < 2u; ++h) {                                                          \
+        uint row = 16u * i + lane_row + h, col = col0 + 16u * bb + lane_col;                  \
+        if (row0 + row >= M || col >= N) continue;                                            \
+        vec4 v = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]);     \
+        R32C_BIAS(v, col)                                                                     \
+        if (c_wide) {                                                                         \
+            MAT_STORE_HALF(c_tile, row * N + col, v);                                         \
+        } else if ((N & 3u) == 0u) {                                                          \
+            MAT_STORE_HALF_UNALIGNED(c_tile, row * N + col, v);                               \
+        } else {                                                                              \
+            for (uint j = 0u; j < 4u && col + j < N; ++j)                                     \
+                BF16(c_tile).v[row * N + col + j] = bfloat16_t(v[j]);                         \
+        }                                                                                     \
+    }
+
+void main() {
+    uint64_t a = arg(0), q_ptr = arg(1), s_ptr = arg(2), c = arg(3);
+#ifdef KERNEL_mistral_embed_gemm_q8_nt_bias_nax_r32c
+    BF16 bias = BF16(arg(4));
+    uint K = arg_u32(5), N = arg_u32(6), M = arg_u32(7);
+#else
+    uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6);
+#endif
+    uint row0 = threadgroup_position_in_grid.y * 64u + 32u * gl_SubgroupID;
+    uint col0 = threadgroup_position_in_grid.x * 32u;
+    uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    uint odd16 = 16u * mat_a_odd();
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc10 = MatC(0.0), acc11 = MatC(0.0);
+
+    uint K64 = K & ~63u;
+    uint K8 = K >> 3u;
+    uint K32 = K >> 5u;
+    uint G8 = K64 >> 3u;
+
+    U32x4 aw = U32x4(a);
+    U32x2 qw = U32x2(q_ptr);
+    F16 sw = F16(s_ptr);
+
+    uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+
+    uint b_col = col0 + lane_col;
+    uint b_vec = lane_row >> 1u;      // 0..7 (each step = 8 elements)
+    uint s_half = b_vec >> 2u;        // 0 for k in 0..31, 1 for k in 32..63
+
+    for (uint g = 0u; g < G8; g += 8u) {
+        uint sg_off = g >> 2u;        // 2 scale groups per 64-deep K group
+        R32C_GROUP(R32C_Q_CLAMPED, R32C_S_CLAMPED)
+    }
+
+    // Handle K % 64 == 32 tail (two 16-deep K steps in standard K order).
+    if (K64 < K) {
+        uint k_rem = K - K64; // 32
+        uint s_tail = K64 >> 5u;
+        for (uint kt = 0u; kt < k_rem; kt += 16u) {
+            uint k_abs = K64 + kt;
+            uint a_k8 = (k_abs >> 3u) + mat_a_half();
+            uint r0 = min(a_row, M - 1u), r1 = min(a_row + 1u, M - 1u);
+            uint r2 = min(a_row + 16u, M - 1u), r3 = min(a_row + 17u, M - 1u);
+            MatA ta0, ta1;
+            MAT_A_OF_ROWS(ta0, aw.v[r0 * K8 + a_k8], aw.v[r1 * K8 + a_k8], odd16);
+            MAT_A_OF_ROWS(ta1, aw.v[r2 * K8 + a_k8], aw.v[r3 * K8 + a_k8], odd16);
+
+            uint q_k_byte = k_abs + lane_row; // even k_abs + even lane_row -> 2-byte aligned
+            uint q_k_word = q_k_byte >> 2u;
+            uint q_shift = (q_k_byte & 2u) * 8u;
+            U32 q32 = U32(q_ptr);
+            uint K4 = K >> 2u;
+#define R32C_TAIL_B(bb)                                                                         \
+            {                                                                                 \
+                MatB mb;                                                                      \
+                for (uint j = 0u; j < 4u; ++j) {                                              \
+                    uint cn = min(b_col + 16u * bb + j, N - 1u);                              \
+                    uint w = q32.v[cn * K4 + q_k_word];                                       \
+                    vec4 fv = unpackSnorm4x8(w) * float(sw.v[cn * K32 + s_tail]);             \
+                    if (q_shift == 0u) {                                                      \
+                        mb[j] = bfloat16_t(fv.x);                                             \
+                        mb[4u + j] = bfloat16_t(fv.y);                                        \
+                    } else {                                                                  \
+                        mb[j] = bfloat16_t(fv.z);                                             \
+                        mb[4u + j] = bfloat16_t(fv.w);                                        \
+                    }                                                                         \
+                }                                                                             \
+                acc0##bb = coopMatMulAdd(ta0, mb, acc0##bb);                                  \
+                acc1##bb = coopMatMulAdd(ta1, mb, acc1##bb);                                  \
+            }
+            R32C_TAIL_B(0)
+            R32C_TAIL_B(1)
+#undef R32C_TAIL_B
+        }
+    }
+
+    uint64_t c_tile = c + 2u * uint64_t(row0) * uint64_t(N);
+    bool c_wide = (c & 3u) == 0u && (N & 3u) == 0u;
+    R32C_STORE(acc00, 0u, 0u) R32C_STORE(acc01, 0u, 1u)
+    R32C_STORE(acc10, 1u, 0u) R32C_STORE(acc11, 1u, 1u)
+}
+#endif
