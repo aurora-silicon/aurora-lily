@@ -32,15 +32,36 @@ fn nax_version(ctx: &MetalContext) -> Result<MslVersion> {
     })
 }
 
-/// Shared-B prefill GEMM variants (`gemm_bf16_nt_nax_shb` / `shb4`) are
-/// opt-in (`LILY_GEMM_SHB=1`). On M5 Max (2026-12-05), zero-barrier
-/// `gemm_bf16_nt_nax` with 8-wide N-strip L2 tile swizzling beats the
-/// shared-B kernels across Qwen4-35B-A3B `UD-Q8_K_XL` prefill shapes
-/// (`338.4 -> 287.65 ms/chunk`, `-15.0%` in `--kernel-profile`).
+/// Shared-B prefill GEMM variants (`gemm_bf16_nt_nax_shb` / `shb4`).
+/// `LILY_GEMM_SHB=1` forces them for every eligible shape, `=0` disables
+/// them; by default they are used only where the ABBA interleaved timings
+/// on M5 Max (25 rounds, `gemm_prefill_abba_timing`) put them ahead of the
+/// 16-row `gemm_bf16_nt_nax_r16` kernel: wide outputs with deep K
+/// (`N >= 6144 && K >= 2048`, or `K >= 4096`), where sharing one staged B
+/// tile across subgroups outweighs the barrier. Everywhere else `r16`
+/// wins (e.g. 45.1 vs 37.4 TFLOP/s at 2048x2048x2048, 49.9 vs 42.2 at
+/// 4096x2048x2048, min over 25 rounds).
 #[cfg(target_os = "linux")]
 fn use_shb_gemm() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SHB").is_some_and(|v| v == "1"))
+}
+
+/// Whether shared-B is disabled outright (`LILY_GEMM_SHB=0`).
+#[cfg(target_os = "linux")]
+fn shb_gemm_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SHB").is_some_and(|v| v == "0"))
+}
+
+/// The 16-row subgroup prefill kernel (`gemm_bf16_nt_nax_r16`), on by
+/// default for tile-exact shapes; `LILY_GEMM_R16=0` keeps the shipped
+/// 32-row kernel for A/B. It accumulates in the same MAT_K64 grouping, so
+/// its outputs are bit-identical to `gemm_bf16_nt_nax`.
+#[cfg(target_os = "linux")]
+fn use_r16_gemm() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_R16").is_none_or(|v| v != "0"))
 }
 
 #[cfg(target_os = "linux")]
@@ -75,15 +96,19 @@ fn select_prefill_nax_kernel(
             return Some(("gemm_bf16_nt_nax_sk64", 16, 64, 128));
         }
     }
-    if use_shb_gemm()
+    if !shb_gemm_disabled()
         && c_off.is_multiple_of(4)
         && ((m >= 128 && n >= 512) || (m > 1024 && n >= 128))
+        && (use_shb_gemm() || (n >= 6144 && k >= 2048) || k >= 4096)
     {
         if m >= 256 && n >= 1024 {
             return Some(("gemm_bf16_nt_nax_shb", 256, 64, 256));
         } else {
             return Some(("gemm_bf16_nt_nax_shb4", 128, 64, 128));
         }
+    }
+    if use_r16_gemm() && m >= 32 && n.is_multiple_of(64) && c_off.is_multiple_of(4) {
+        return Some(("gemm_bf16_nt_nax_r16", 64, 64, 128));
     }
     None
 }

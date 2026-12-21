@@ -162,7 +162,9 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(7165);
-    let shb = use_shb_gemm();
+    // Default dispatch (no LILY_GEMM_SHB / LILY_GEMM_R16 override): split-K
+    // for narrow N, shared-B only for wide/deep shapes, r16 for the rest of
+    // the tile-exact shapes, generic kernel for ragged N or K.
     for (m, k, n, expect_kernel) in [
         // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N)
         (16, 64, 1, Some("gemm_bf16_nt_nax_sk16")),
@@ -176,20 +178,27 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         (17, 1024, 64, Some("gemm_bf16_nt_nax_sk64")),
         (36, 1024, 128, Some("gemm_bf16_nt_nax_sk64")),
         (65, 2048, 256, Some("gemm_bf16_nt_nax_sk64")),
-        // Wide shapes default to zero-barrier L2-swizzled gemm_bf16_nt_nax
-        // (`shb`/`shb4` are opt-in via LILY_GEMM_SHB=1).
-        (128, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
-        (129, 192, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
-        (256, 128, 1024, shb.then_some("gemm_bf16_nt_nax_shb")),
-        (512, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        // Wide tile-exact shapes default to the 16-row kernel.
+        (128, 128, 512, Some("gemm_bf16_nt_nax_r16")),
+        (256, 128, 1024, Some("gemm_bf16_nt_nax_r16")),
+        (512, 128, 512, Some("gemm_bf16_nt_nax_r16")),
+        (33, 128, 192, Some("gemm_bf16_nt_nax_r16")),
+        (64, 64, 64, Some("gemm_bf16_nt_nax_r16")),
+        (129, 2048, 2048, Some("gemm_bf16_nt_nax_r16")),
+        // Shared-B only for wide/deep shapes.
+        (256, 2048, 6144, Some("gemm_bf16_nt_nax_shb")),
+        (4096, 2048, 6144, Some("gemm_bf16_nt_nax_shb")),
+        (512, 4096, 2048, Some("gemm_bf16_nt_nax_shb")),
+        (128, 2048, 6144, Some("gemm_bf16_nt_nax_shb4")),
+        // Ragged N or K: generic position-invariant kernel.
+        (129, 192, 520, None),
+        (520, 128, 520, None),
+        (576, 144, 576, None),
         // Small-M (`M <= 16`, speculative verify `m = 4..8`) 1-subgroup 16x32
         // NAX kernel, including ragged N = 37 (clamped edge tile).
         (5, 128, 37, None),
         (6, 128, 1024, None),
         (8, 256, 2048, None),
-        // 9x9 grid (non-multiple-of-8 partial strip) and K-tail (144 % 64 != 0).
-        (520, 128, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
-        (576, 144, 576, None),
     ] {
         let a = random_vec(&mut rng, m * k);
         let b = random_vec(&mut rng, n * k);
@@ -539,4 +548,126 @@ fn gemm_nax_timing() {
             arms[0].0
         );
     }
+}
+
+
+/// ABBA interleaved timing for the prefill BF16 GEMM arms. Env:
+/// `LILY_GEMM_SHAPES` (`M,K,N;...`), `LILY_GEMM_ARMS`
+/// (`name:threads:tile_rows:tile_cols,...`), `LILY_GEMM_ROUNDS` (default 25),
+/// `LILY_GEMM_REPS` (dispatches per timed pass, default 2). Arms alternate
+/// order every round so background GPU sharing hits all arms symmetrically;
+/// reports min and median GPU ms and TFLOP/s per arm per shape, plus how
+/// many outputs differ from the first arm's. Run with
+/// `cargo test --release --lib -- gemm_prefill_abba_timing --ignored --nocapture`.
+#[test]
+#[ignore = "timing only"]
+fn gemm_prefill_abba_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(11);
+    let shapes: Vec<(usize, usize, usize)> = std::env::var("LILY_GEMM_SHAPES")
+        .unwrap_or_else(|_| "2048,2048,2048;4096,2048,6144;512,2048,6144;512,4096,2048;4096,4096,2048;2048,2048,4096;2048,2048,6144;4096,2048,2048".into())
+        .split(';')
+        .map(|sh| {
+            let v: Vec<usize> = sh.split(',').map(|x| x.parse().expect("shape")).collect();
+            (v[0], v[1], v[2])
+        })
+        .collect();
+    let arms: Vec<(&'static str, usize, (usize, usize))> =
+        std::env::var("LILY_GEMM_ARMS")
+            .unwrap_or_else(|_| "gemm_bf16_nt_nax:64:64:64,gemm_bf16_nt_nax_r16:128:64:64,gemm_bf16_nt_nax_shb:256:256:64,gemm_bf16_nt_nax_shb4:128:128:64".into())
+            .split(',')
+            .map(|arm| {
+                let mut parts = arm.split(':');
+                let name: &'static str = parts.next().expect("name").to_string().leak();
+                let mut number = |default: usize| {
+                    parts.next().map_or(default, |v| v.parse().expect("number"))
+                };
+                (name, number(64), (number(64), number(64)))
+            })
+            .collect();
+    let rounds: usize = std::env::var("LILY_GEMM_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+    let reps: usize = std::env::var("LILY_GEMM_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+
+    for (m, k, n) in shapes {
+        let ta = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * k), &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, n * k), &[n, k]).expect("b");
+        let outs: Vec<Tensor> = arms.iter().map(|_| Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c")).collect();
+        let mut times = vec![Vec::new(); arms.len()];
+        let warm = crate::kernels::qsa::tests::chain_warmup();
+        let mut round = 0usize;
+        loop {
+            let timed = warm.elapsed() >= crate::kernels::qsa::tests::chain_warmup_ms();
+            // ABBA: alternate arm order each round.
+            let order: Vec<usize> = if round % 2 == 0 { (0..arms.len()).collect() } else { (0..arms.len()).rev().collect() };
+            for &which in &order {
+                let (name, threads, tile) = arms[which];
+                let pass = ctx.begin().expect("pass");
+                for _ in 0..reps {
+                    gemm_named(&ctx, &pass, name, &ta, &tb, None, &outs[which], threads, tile).expect("dispatch");
+                }
+                let done = pass.commit().expect("commit").wait_retain().expect("wait");
+                let t = done.timing().expect("timing");
+                if timed {
+                    times[which].push((t.gpu_end_secs - t.gpu_start_secs) / reps as f64);
+                }
+            }
+            if timed {
+                round += 1;
+                if round == rounds { break; }
+            }
+        }
+        let flop = 2.0 * (m * k * n) as f64;
+        let want = output_bits(&outs[0]);
+        for ((arm, t), out) in arms.iter().zip(&mut times).zip(&outs) {
+            t.sort_by(f64::total_cmp);
+            let (best, med) = (t[0], t[t.len() / 2]);
+            let differ = output_bits(out).iter().zip(&want).filter(|(g, w)| g != w).count();
+            eprintln!(
+                "{:28} M={m} K={k} N={n}: min {:.3} ms ({:.1} TFLOP/s), median {:.3} ms ({:.1}); {differ} outputs differ from {}'s",
+                arm.0, best * 1e3, flop / best / 1e12, med * 1e3, flop / med / 1e12, arms[0].0
+            );
+        }
+    }
+}
+
+/// The 16-row prefill kernel accumulates in the same MAT_K64 grouping as
+/// the shipped kernel, so its outputs are bit-identical (not merely close)
+/// on tile-exact shapes, including ragged M; a NaN in an A row propagates
+/// to every output of that row.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_bf16_nt_nax_r16_is_bit_identical_and_propagates_nan() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7166);
+    for (m, k, n) in [(64usize, 64usize, 64usize), (128, 256, 128), (65, 128, 192), (33, 64, 64)] {
+        let a = random_vec(&mut rng, m * k);
+        let b = random_vec(&mut rng, n * k);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+        let tr = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c r16");
+        let pass = ctx.begin().expect("pass");
+        gemm_bf16_nt(&ctx, &pass, &ta, &tb, &tc).expect("gemm");
+        gemm_named(&ctx, &pass, "gemm_bf16_nt_nax_r16", &ta, &tb, None, &tr, 128, (64, 64))
+            .expect("r16");
+        pass.commit_wait().expect("commit");
+        assert_eq!(output_bits(&tr), output_bits(&tc), "r16 M={m} K={k} N={n} diverged");
+    }
+    // NaN propagation through the prefill route (64x64x64 -> r16).
+    let (m, k, n) = (64usize, 64usize, 64usize);
+    let mut a = random_vec(&mut rng, m * k);
+    a[0] = f32::NAN;
+    let b = random_vec(&mut rng, n * k);
+    let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+    let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+    let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+    let pass = ctx.begin().expect("pass");
+    gemm_bf16_nt_prefill(&ctx, &pass, &ta, &tb, &tc).expect("gemm_bf16_nt_prefill");
+    pass.commit_wait().expect("commit");
+    let got = tc.to_f32().expect("read");
+    assert!(got[..n].iter().all(|v| v.is_nan()), "row 0 should be NaN");
+    assert!(got[n..].iter().all(|v| !v.is_nan()), "other rows should be finite");
 }
