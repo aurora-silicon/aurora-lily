@@ -6436,6 +6436,399 @@ fn gemm_q8_0_i8_sets_m16_matches_direct_bitwise() {
     }
 }
 
+/// Repacks `raw` Q8_0 blocks on the GPU into a `Q8_0NaxTile16x32` QWeight.
+#[cfg(target_os = "linux")]
+fn repack_q8_0(ctx: &MetalContext, raw: &[u8], k: usize, n: usize) -> QWeight {
+    let src = QWeight::from_bytes(ctx, raw, GgmlType::Q8_0, k, n).unwrap();
+    let mut dst = None;
+    run(ctx, |p| {
+        dst = Some(crate::kernels::glm53::repack_q8_0_nax_tile(ctx, p, &src).unwrap());
+    });
+    dst.unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn rms_rel(got: &[f32], expect: &[f32]) -> f64 {
+    let rms =
+        (got.iter().zip(expect).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+    let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+        / expect.len() as f64)
+        .sqrt();
+    rms / out_rms.max(1e-6)
+}
+
+#[cfg(target_os = "linux")]
+fn expect_gemm(x_cpu: &[f32], w_cpu: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    let mut expect = vec![0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            expect[r * n + c] =
+                dot(&x_cpu[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+        }
+    }
+    expect
+}
+
+/// Repacked `Q8_0NaxTile16x32` prefill GEMM (`gemm_q8_0_i8_sets` with
+/// repacked parts) matches the f32 CPU reference across ragged M/N/K,
+/// multi-part column splits, multi-set projections, and oversized output
+/// buffers with sentinels in the unused columns.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_0_i8_sets_repacked_matches_cpu_across_shapes() {
+    let ctx = ctx();
+    if !i8_dense_enabled(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9501);
+    for (m, k, part_ns) in [
+        (1usize, 64usize, vec![17usize]),
+        (15, 128, vec![33, 64]),
+        (16, 256, vec![64, 130]),
+        (17, 64, vec![70]),
+        (64, 256, vec![64, 130]),
+        (65, 512, vec![48, 80]),
+        (129, 256, vec![16, 32, 48]),
+        (512, 2048, vec![2048]),
+    ] {
+        let total_n: usize = part_ns.iter().sum();
+        let (x_cpu, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx.view(0, &[m, k]).unwrap();
+        let mut parts = Vec::new();
+        let mut w_cpu = Vec::with_capacity(total_n * k);
+        for &pn in &part_ns {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, pn * k);
+            w_cpu.extend_from_slice(&decode(GgmlType::Q8_0, &raw));
+            parts.push(repack_q8_0(&ctx, &raw, k, pn));
+        }
+        let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        // Oversized flat buffer: the 8 sentinel elements past the
+        // `m * total_n` output region must survive untouched.
+        let out_full = Tensor::from_f32_as_bf16(
+            &ctx,
+            &vec![123.5f32; m * total_n + 8],
+            &[m * total_n + 8],
+        )
+        .unwrap();
+        let out = out_full.view(0, &[m, total_n]).unwrap();
+        run(&ctx, |p| {
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+        });
+        let got_full = out_full.to_f32().unwrap();
+        for (idx, &v) in got_full[m * total_n..].iter().enumerate() {
+            assert_eq!(v, 123.5, "sentinel {idx} overwritten at {m}x{total_n}x{k}");
+        }
+        let got: Vec<f32> = got_full[..m * total_n].to_vec();
+        let expect = expect_gemm(&x_cpu, &w_cpu, m, total_n, k);
+        assert!(
+            rms_rel(&got, &expect) <= 1.2e-2,
+            "repacked gemm_q8_0_i8 ({m}x{total_n}x{k}): rel rms {}",
+            rms_rel(&got, &expect)
+        );
+    }
+
+    // Multi-set sharing one activation quantization (gate + up), NaN sanitization.
+    let (m, k, n0, n1) = (35usize, 128usize, 64usize, 96usize);
+    let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * k);
+    x_cpu[0] = f32::NAN;
+    x_cpu[1] = f32::INFINITY;
+    x_cpu[2] = f32::NEG_INFINITY;
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x_cpu, &[m, k]).unwrap();
+    let x_clean: Vec<f32> =
+        x_cpu.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect();
+    let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, n0 * k);
+    let raw1 = random_blocks(&mut rng, GgmlType::Q8_0, n1 * k);
+    let w0 = repack_q8_0(&ctx, &raw0, k, n0);
+    let w1 = repack_q8_0(&ctx, &raw1, k, n1);
+    let c0 = decode(GgmlType::Q8_0, &raw0);
+    let c1 = decode(GgmlType::Q8_0, &raw1);
+    let out0 = Tensor::zeros(&ctx, &[m, n0], DType::BF16).unwrap();
+    let out1 = Tensor::zeros(&ctx, &[m, n1], DType::BF16).unwrap();
+    let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+    let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let s0 = [w0];
+    let s1 = [w1];
+    run(&ctx, |p| {
+        gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&s0, &out0), (&s1, &out1)], &scratch)
+            .unwrap();
+    });
+    for (label, got_t, w_cpu, n) in [("set0", &out0, &c0, n0), ("set1", &out1, &c1, n1)]
+    {
+        let got = got_t.to_f32().unwrap();
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "{label} produced non-finite output"
+        );
+        let expect = expect_gemm(&x_clean, w_cpu, m, n, k);
+        assert!(
+            rms_rel(&got, &expect) <= 1.2e-2,
+            "repacked gemm_q8_0_i8 {label}: rel rms {}",
+            rms_rel(&got, &expect)
+        );
+    }
+
+    // Mixed raw + repacked parts in one output: both halves must be correct.
+    let (m, k, n_raw, n_rep) = (48usize, 256usize, 40usize, 56usize);
+    let (x_cpu, tx) = bf16_input(&ctx, &mut rng, m * k);
+    let tx = tx.view(0, &[m, k]).unwrap();
+    let raw_raw = random_blocks(&mut rng, GgmlType::Q8_0, n_raw * k);
+    let raw_rep = random_blocks(&mut rng, GgmlType::Q8_0, n_rep * k);
+    let w_raw = QWeight::from_bytes(&ctx, &raw_raw, GgmlType::Q8_0, k, n_raw).unwrap();
+    let w_rep = repack_q8_0(&ctx, &raw_rep, k, n_rep);
+    let w_cpu: Vec<f32> = decode(GgmlType::Q8_0, &raw_raw)
+        .into_iter()
+        .chain(decode(GgmlType::Q8_0, &raw_rep))
+        .collect();
+    let out = Tensor::zeros(&ctx, &[m, n_raw + n_rep], DType::BF16).unwrap();
+    let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+    let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let parts = [w_raw, w_rep];
+    run(&ctx, |p| {
+        gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+    });
+    let got = out.to_f32().unwrap();
+    let expect = expect_gemm(&x_cpu, &w_cpu, m, n_raw + n_rep, k);
+    assert!(
+        rms_rel(&got, &expect) <= 1.2e-2,
+        "mixed raw+repacked gemm_q8_0_i8: rel rms {}",
+        rms_rel(&got, &expect)
+    );
+}
+
+/// The repacked MatA quantizer preserves tiny representable BF16 groups and
+/// zeroes NaN groups exactly like the raw MatB quantizer.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_0_i8_sets_repacked_preserves_tiny_bf16_groups() {
+    let ctx = ctx();
+    if !i8_dense_enabled(&ctx) {
+        return;
+    }
+    let (m, n, k) = (16usize, 16usize, 64usize);
+    let blocks_per_row = k / 32;
+    let mut raw = Vec::with_capacity(n * blocks_per_row * 34);
+    for _ in 0..(n * blocks_per_row) {
+        raw.extend_from_slice(&0x3c00u16.to_le_bytes());
+        raw.extend_from_slice(&[1u8; 32]);
+    }
+    let w = repack_q8_0(&ctx, &raw, k, n);
+    let parts = [w];
+    let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+    let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let cases: &[(u16, u16, &str)] = &[
+        (0x0000, 0x0000, "zero"),
+        (0x0e00, 0x1100, "2^-99 -> 2^-93"),
+        (0x0d80, 0x1080, "2^-100 -> 2^-94"),
+        (0x8d80, 0x9080, "-2^-100 -> -2^-94"),
+        (0x0080, 0x0380, "2^-126 (min normal bf16) -> 2^-120"),
+        (0x8080, 0x8380, "-2^-126 (min normal bf16) -> -2^-120"),
+        (0x7680, 0x7980, "2^110 -> 2^116"),
+        (0x7fc0, 0x0000, "NaN -> 0"),
+    ];
+    for &(in_bits, expect_bits, label) in cases {
+        let mut x_bytes = Vec::with_capacity(m * k * 2);
+        for _ in 0..(m * k) {
+            x_bytes.extend_from_slice(&in_bits.to_le_bytes());
+        }
+        let tx = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+        tx.write_bytes(&x_bytes).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+        });
+        let got_f32 = out.to_f32().unwrap();
+        for (idx, &v) in got_f32.iter().enumerate() {
+            let got = (v.to_bits() >> 16) as u16;
+            assert_eq!(
+                got, expect_bits,
+                "repacked {label} elem {idx}: got 0x{got:04x}, expected 0x{expect_bits:04x}"
+            );
+        }
+    }
+}
+
+/// Repacked BF16 decode GEMV (`qg_gemv_q8_0_repacked_bf16`) matches the CPU
+/// reference for m = 1..=8, multi-set, BF16 and F32 outputs, and strided
+/// outputs.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_0_repacked_bf16_matches_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9601);
+    for m in [1usize, 2, 3, 4, 5, 8] {
+        for (k, n) in [(256usize, 37usize), (512, 64), (2048, 128)] {
+            let (x_cpu, tx_flat) = bf16_input(&ctx, &mut rng, m * k);
+            let tx = tx_flat.view(0, &[m, k]).unwrap();
+            let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+            let raw1 = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+            let w0 = repack_q8_0(&ctx, &raw0, k, n);
+            let w1 = repack_q8_0(&ctx, &raw1, k, n);
+            let c0 = decode(GgmlType::Q8_0, &raw0);
+            let c1 = decode(GgmlType::Q8_0, &raw1);
+            // Strided BF16 output for set 0, strided F32 output for set 1.
+            let stride = n + 5;
+            let out0 = Tensor::zeros(&ctx, &[m * stride], DType::BF16).unwrap();
+            let out1 = Tensor::zeros(&ctx, &[m * stride], DType::F32).unwrap();
+            let sets: Vec<(&QWeight, &Tensor)> = vec![(&w0, &out0), (&w1, &out1)];
+            run(&ctx, |p| {
+                gemv_sets(&ctx, p, &tx, &sets, m, k, Some(stride)).unwrap();
+            });
+            let got0 = out0.to_f32().unwrap();
+            let got1 = out1.to_f32().unwrap();
+            let exp0 = expect_gemm(&x_cpu, &c0, m, n, k);
+            let exp1 = expect_gemm(&x_cpu, &c1, m, n, k);
+            let got0_flat: Vec<f32> = (0..m)
+                .flat_map(|r| got0[r * stride..r * stride + n].iter().copied())
+                .collect();
+            let got1_flat: Vec<f32> = (0..m)
+                .flat_map(|r| got1[r * stride..r * stride + n].iter().copied())
+                .collect();
+            assert!(
+                rms_rel(&got0_flat, &exp0) <= 1.2e-2,
+                "repacked gemv m={m} k={k} n={n} BF16: rel rms {}",
+                rms_rel(&got0_flat, &exp0)
+            );
+            assert!(
+                rms_rel(&got1_flat, &exp1) <= 5e-3,
+                "repacked gemv m={m} k={k} n={n} F32: rel rms {}",
+                rms_rel(&got1_flat, &exp1)
+            );
+        }
+    }
+}
+
+/// Interleaved ABBA microbench (prefill raw vs repacked, decode m=1/m=4 raw
+/// vs repacked). Timing only; each timed pass batches several small
+/// dispatches (well under the 500 ms watchdog limit) so the measurement is
+/// kernel-bound rather than sync-overhead-bound.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn gemm_q8_0_i8_repacked_abba_microbench() {
+    let ctx = ctx();
+    if !i8_dense_enabled(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9701);
+    // Times `reps` dispatches of `f` in one pass; returns per-dispatch secs.
+    let timed_pass = |reps: usize, f: &dyn Fn(&ComputePass<'_>)| -> f64 {
+        let t0 = std::time::Instant::now();
+        let pass = ctx.begin().expect("pass");
+        for _ in 0..reps {
+            f(&pass);
+        }
+        pass.commit_wait().expect("commit");
+        t0.elapsed().as_secs_f64() / reps as f64
+    };
+    let stats = |mut v: Vec<f64>| -> (f64, f64) {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (v[0], v[v.len() / 2])
+    };
+
+    // Prefill: single set, K=2048.
+    for (m, n) in [(512usize, 2048usize), (512, 6144), (2048, 4096), (4096, 6144)] {
+        let k = 2048usize;
+        let (_, tx_flat) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx_flat.view(0, &[m, k]).unwrap();
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+        let w_rep = repack_q8_0(&ctx, &raw, k, n);
+        let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        let run_raw = |p: &ComputePass<'_>| {
+            let s = [w_raw.clone()];
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&s, &out)], &scratch).unwrap();
+        };
+        let run_rep = |p: &ComputePass<'_>| {
+            let s = [w_rep.clone()];
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&s, &out)], &scratch).unwrap();
+        };
+        for _ in 0..3 {
+            timed_pass(1, &run_raw);
+            timed_pass(1, &run_rep);
+        }
+        let mut raw_t = Vec::new();
+        let mut rep_t = Vec::new();
+        for round in 0..20 {
+            if round % 2 == 0 {
+                raw_t.push(timed_pass(5, &run_raw));
+                rep_t.push(timed_pass(5, &run_rep));
+            } else {
+                rep_t.push(timed_pass(5, &run_rep));
+                raw_t.push(timed_pass(5, &run_raw));
+            }
+        }
+        let flops = 2.0 * m as f64 * n as f64 * k as f64;
+        let (r_min, r_med) = stats(raw_t);
+        let (p_min, p_med) = stats(rep_t);
+        eprintln!(
+            "prefill M={m} N={n} K={k}: raw min {:.3} ms ({:.1} TF/s) med {:.3} ms ({:.1} TF/s); repacked min {:.3} ms ({:.1} TF/s) med {:.3} ms ({:.1} TF/s)",
+            r_min * 1e3,
+            flops / r_min / 1e12,
+            r_med * 1e3,
+            flops / r_med / 1e12,
+            p_min * 1e3,
+            flops / p_min / 1e12,
+            p_med * 1e3,
+            flops / p_med / 1e12
+        );
+    }
+
+    // Decode: single set, K=2048, m=1 and m=4.
+    for (m, n) in [(1usize, 2048usize), (1, 6144), (4, 2048), (4, 6144)] {
+        let k = 2048usize;
+        let (_, tx_flat) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx_flat.view(0, &[m, k]).unwrap();
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+        let w_rep = repack_q8_0(&ctx, &raw, k, n);
+        let out = Tensor::zeros(&ctx, &[m * n], DType::BF16).unwrap();
+        let run_raw = |p: &ComputePass<'_>| {
+            gemv_sets(&ctx, p, &tx, &[(&w_raw, &out)], m, k, None).unwrap();
+        };
+        let run_rep = |p: &ComputePass<'_>| {
+            gemv_sets(&ctx, p, &tx, &[(&w_rep, &out)], m, k, None).unwrap();
+        };
+        for _ in 0..3 {
+            timed_pass(1, &run_raw);
+            timed_pass(1, &run_rep);
+        }
+        let mut raw_t = Vec::new();
+        let mut rep_t = Vec::new();
+        for round in 0..20 {
+            if round % 2 == 0 {
+                raw_t.push(timed_pass(20, &run_raw));
+                rep_t.push(timed_pass(20, &run_rep));
+            } else {
+                rep_t.push(timed_pass(20, &run_rep));
+                raw_t.push(timed_pass(20, &run_raw));
+            }
+        }
+        let raw_bytes = n * (k / 32) * 34;
+        let rep_bytes = n.div_ceil(16) * (k / 32) * 544;
+        let (r_min, r_med) = stats(raw_t);
+        let (p_min, p_med) = stats(rep_t);
+        eprintln!(
+            "decode m={m} N={n} K={k}: raw min {:.1} us ({:.0} GB/s) med {:.1} us ({:.0} GB/s); repacked min {:.1} us ({:.0} GB/s) med {:.1} us ({:.0} GB/s)",
+            r_min * 1e6,
+            raw_bytes as f64 / r_min / 1e9,
+            r_med * 1e6,
+            raw_bytes as f64 / r_med / 1e9,
+            p_min * 1e6,
+            rep_bytes as f64 / p_min / 1e9,
+            p_med * 1e6,
+            rep_bytes as f64 / p_med / 1e9
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hc_read_fast_q8_0_matches_unfused_across_m3_to_m8() {

@@ -527,6 +527,41 @@ fn gguf_project_mat(
     if wide_ok {
         return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
     }
+    // Repacked Q8_0 weights cannot take the raw dequant/sgemm fallbacks
+    // below: use the INT8 prefill GEMM when eligible, else chunk through
+    // the repacked decode GEMV (m <= 8 per dispatch).
+    #[cfg(target_os = "linux")]
+    if g.parts
+        .iter()
+        .any(|p| p.layout == crate::kernels::glm53::QWeightLayout::Q8_0NaxTile16x32)
+    {
+        let (n, k) = (g.out_features(), g.in_features());
+        if qwen_gguf::i8_dense_enabled(ctx)
+            && c.dtype() == DType::BF16
+            && a.dtype() == DType::BF16
+            && a.shape().len() == 2
+            && k.is_multiple_of(32)
+            && !g.parts.is_empty()
+            && g.parts.iter().all(|p| p.ty == crate::gguf::GgmlType::Q8_0)
+            && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, k)
+                .is_some_and(|need| scratch.byte_len() >= need)
+        {
+            return qwen_gguf::gemm_q8_0_i8_sets(
+                ctx,
+                pass,
+                a,
+                &[(g.parts.as_slice(), c)],
+                scratch,
+            );
+        }
+        for r in (0..m).step_by(qwen_gguf::GEMV_MAX_ROWS_WIDE) {
+            let rows = (m - r).min(qwen_gguf::GEMV_MAX_ROWS_WIDE);
+            let a_r = a.view(r * k, &[rows, k])?;
+            let c_r = c.view(r * n, &[rows * n])?;
+            gguf_gemv_sets(ctx, pass, &a_r, &[(g, &c_r)], rows)?;
+        }
+        return Ok(());
+    }
     let (n, k) = (g.out_features(), g.in_features());
     #[cfg(target_os = "linux")]
     if qwen_gguf::i8_q4k_dense_enabled(ctx)
