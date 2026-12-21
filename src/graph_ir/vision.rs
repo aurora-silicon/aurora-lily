@@ -87,11 +87,6 @@ impl MultimodalScratch {
 }
 
 impl MultimodalTower {
-    /// Returns whether any multimodal tower is attached.
-    pub(crate) fn is_loaded(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
     /// Returns the loaded vision tower summary for startup logging and
     /// `Prefill::vision_tower`, or `None` when no vision encoder is loaded.
     pub(crate) fn vision_tower(&self) -> Option<VisionTower> {

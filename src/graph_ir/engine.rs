@@ -24,8 +24,7 @@ use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, DraftRequest, Draw, LanguageModel,
     LoadOptions, MemoryPolicy, ModelState, Persistence, Prefill, PrefixVisitor,
     RowsInFlight, RowsStepTiming, Scheduling, ScratchApi, Segment, SnapshotApi,
-    Speculation, TreeOutcome, VerifyBlock, checkpoint, expect_layout_end, prefill,
-    rows,
+    Speculation, TreeOutcome, VerifyBlock, checkpoint, prefill, rows,
 };
 use crate::gguf::Gguf;
 use crate::graph_ir::deepseek4_exec::{
@@ -55,12 +54,12 @@ use crate::graph_ir::qwen4exp_exec::{
     Qwen4ExpGraphState,
 };
 use crate::graph_ir::runner::{
-    AttentionState, ExecScratch, GdnState, GraphLoadOptions, GraphSpecScratch,
-    GraphSpecState, LoadedGraph, LogitsMode, MAX_BATCH_ROWS, SessionRun, flush_pass,
-    open_pass,
+    ExecScratch, GraphLoadOptions, GraphSpecScratch, GraphSpecState, LoadedGraph,
+    LogitsMode, MAX_BATCH_ROWS, SessionRun, flush_pass, open_pass,
 };
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
+use crate::graph_ir::state::{UnifiedSnapshot, UnifiedState};
 use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
 use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::{SamplerScratch, SamplingParams, sample_f32};
@@ -113,8 +112,7 @@ pub struct GraphModel {
 #[derive(Clone)]
 enum GraphSnapshotInner {
     Generic {
-        pos: usize,
-        gdn: Vec<(Vec<u8>, Vec<u8>)>,
+        core: UnifiedSnapshot,
         dflash2: Option<Rc<crate::dflash2::DFlash2Snapshot>>,
     },
     Gemma4(Gemma4GraphSnapshot),
@@ -137,7 +135,7 @@ pub struct GraphSnapshot {
 impl SnapshotApi for GraphSnapshot {
     fn pos(&self) -> usize {
         match &self.inner {
-            GraphSnapshotInner::Generic { pos, .. } => *pos,
+            GraphSnapshotInner::Generic { core, .. } => core.pos(),
             GraphSnapshotInner::Gemma4(s) => s.pos(),
             GraphSnapshotInner::Glimmer(s) => s.pos(),
             GraphSnapshotInner::Glm53(s) => s.pos(),
@@ -151,9 +149,8 @@ impl SnapshotApi for GraphSnapshot {
 
     fn bytes(&self) -> usize {
         match &self.inner {
-            GraphSnapshotInner::Generic { gdn, dflash2, .. } => {
-                gdn.iter().map(|(s, c)| s.len() + c.len()).sum::<usize>()
-                    + dflash2.as_ref().map_or(0, |d| d.bytes())
+            GraphSnapshotInner::Generic { core, dflash2 } => {
+                core.bytes() + dflash2.as_ref().map_or(0, |d| d.bytes())
             }
             GraphSnapshotInner::Gemma4(s) => s.bytes(),
             GraphSnapshotInner::Glimmer(s) => s.bytes(),
@@ -168,18 +165,12 @@ impl SnapshotApi for GraphSnapshot {
 
     fn layout(&self) -> Result<Vec<Segment>> {
         match &self.inner {
-            GraphSnapshotInner::Generic { pos, gdn, dflash2 } => {
+            GraphSnapshotInner::Generic { core, dflash2 } => {
                 ensure!(
                     dflash2.is_none(),
                     "graph_ir DFlash2 state cannot be persisted"
                 );
-                let mut out = Vec::with_capacity(1 + gdn.len() * 2);
-                out.push(Segment::Bytes((*pos as u64).to_le_bytes().to_vec()));
-                for (state, conv) in gdn {
-                    out.push(Segment::host(state));
-                    out.push(Segment::host(conv));
-                }
-                Ok(out)
+                core.layout()
             }
             GraphSnapshotInner::Gemma4(s) => s.layout(),
             GraphSnapshotInner::Glimmer(s) => s.layout(),
@@ -195,12 +186,8 @@ impl SnapshotApi for GraphSnapshot {
 
 enum GraphStateInner {
     Generic {
-        kv_caches: Vec<AttentionState>,
-        gdn_states: Vec<GdnState>,
+        core: UnifiedState,
         spec: GraphSpecState,
-        pos: usize,
-        capacity: usize,
-        max_seq: usize,
     },
     Gemma4(Gemma4GraphState),
     Glimmer(GlimmerGraphState),
@@ -226,7 +213,7 @@ impl GraphState {
     /// [`DecodeStateApi::reset`].
     pub fn truncate(&mut self, pos: usize) {
         match &mut self.inner {
-            GraphStateInner::Generic { pos: cur, .. } => *cur = (*cur).min(pos),
+            GraphStateInner::Generic { core, .. } => core.truncate(pos),
             GraphStateInner::Gemma4(s) => s.truncate(pos),
             GraphStateInner::Glimmer(s) => s.truncate(pos),
             GraphStateInner::Glm53(s) => s.pos = s.pos.min(pos),
@@ -242,11 +229,7 @@ impl GraphState {
     /// current position.
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
         match &mut self.inner {
-            GraphStateInner::Generic { pos: cur, .. } => {
-                ensure!(pos <= *cur, "cannot rollback from {} to {pos}", *cur);
-                *cur = pos;
-                Ok(())
-            }
+            GraphStateInner::Generic { core, .. } => core.rollback(pos),
             GraphStateInner::Gemma4(s) => s.rollback(pos),
             GraphStateInner::Glimmer(s) => {
                 ensure!(pos <= s.pos(), "cannot rollback from {} to {pos}", s.pos());
@@ -276,7 +259,7 @@ impl DecodeStateApi for GraphState {
 
     fn pos(&self) -> usize {
         match &self.inner {
-            GraphStateInner::Generic { pos, .. } => *pos,
+            GraphStateInner::Generic { core, .. } => core.pos(),
             GraphStateInner::Gemma4(s) => s.position(),
             GraphStateInner::Glimmer(s) => s.pos(),
             GraphStateInner::Glm53(s) => s.position(),
@@ -290,7 +273,7 @@ impl DecodeStateApi for GraphState {
 
     fn advance(&mut self, n: usize) {
         match &mut self.inner {
-            GraphStateInner::Generic { pos, .. } => *pos += n,
+            GraphStateInner::Generic { core, .. } => core.advance(n),
             GraphStateInner::Gemma4(s) => s.advance(n),
             GraphStateInner::Glimmer(s) => s.advance(n),
             GraphStateInner::Glm53(s) => s.advance(n),
@@ -317,11 +300,8 @@ impl DecodeStateApi for GraphState {
 
     fn reset(&mut self) -> Result<()> {
         match &mut self.inner {
-            GraphStateInner::Generic { pos, gdn_states, spec, .. } => {
-                *pos = 0;
-                for g in gdn_states {
-                    g.reset()?;
-                }
+            GraphStateInner::Generic { core, spec } => {
+                core.reset()?;
                 spec.reset();
                 Ok(())
             }
@@ -338,7 +318,7 @@ impl DecodeStateApi for GraphState {
 
     fn capacity(&self) -> usize {
         match &self.inner {
-            GraphStateInner::Generic { capacity, .. } => *capacity,
+            GraphStateInner::Generic { core, .. } => core.capacity(),
             GraphStateInner::Gemma4(s) => s.capacity(),
             GraphStateInner::Glimmer(s) => s.capacity(),
             GraphStateInner::Glm53(s) => s.capacity,
@@ -352,40 +332,11 @@ impl DecodeStateApi for GraphState {
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
         match &mut self.inner {
-            GraphStateInner::Generic {
-                kv_caches,
-                spec,
-                pos,
-                capacity,
-                max_seq,
-                ..
-            } => {
+            GraphStateInner::Generic { core, spec } => {
                 if let Some(dst) = spec.dflash2_state_mut() {
-                    dst.ensure_full_capacity_for_pos(ctx, tokens, *pos)?;
+                    dst.ensure_full_capacity_for_pos(ctx, tokens, core.pos())?;
                 }
-                if tokens <= *capacity {
-                    return Ok(());
-                }
-                ensure!(
-                    tokens <= *max_seq,
-                    "requested KV capacity {tokens} exceeds max_position_embeddings {}",
-                    *max_seq
-                );
-                let new_cap = tokens.max(capacity.saturating_mul(2)).min(*max_seq);
-                let mut next = Vec::with_capacity(kv_caches.len());
-                for old in kv_caches.iter() {
-                    let grown = AttentionState::new(
-                        ctx,
-                        new_cap,
-                        old.num_kv_heads,
-                        old.head_dim,
-                    )?;
-                    grown.copy_prefix_from(old, *pos)?;
-                    next.push(grown);
-                }
-                *kv_caches = next;
-                *capacity = new_cap;
-                Ok(())
+                core.ensure_capacity(ctx, tokens)
             }
             GraphStateInner::Gemma4(s) => s.ensure_capacity(ctx, tokens),
             GraphStateInner::Glimmer(s) => s.ensure_capacity(ctx, tokens),
@@ -400,11 +351,7 @@ impl DecodeStateApi for GraphState {
 
     fn bytes(&self) -> usize {
         match &self.inner {
-            GraphStateInner::Generic { kv_caches, gdn_states, spec, .. } => {
-                kv_caches.iter().map(AttentionState::bytes).sum::<usize>()
-                    + gdn_states.iter().map(GdnState::bytes).sum::<usize>()
-                    + spec.bytes()
-            }
+            GraphStateInner::Generic { core, spec } => core.bytes() + spec.bytes(),
             GraphStateInner::Gemma4(s) => s.bytes(),
             GraphStateInner::Glimmer(s) => s.bytes(),
             GraphStateInner::Glm53(s) => s.bytes(),
@@ -418,13 +365,10 @@ impl DecodeStateApi for GraphState {
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Self::Snapshot> {
         let inner = match &self.inner {
-            GraphStateInner::Generic { pos, gdn_states, spec, .. } => {
-                let gdn = gdn_states
-                    .iter()
-                    .map(GdnState::snapshot_host)
-                    .collect::<Result<Vec<_>>>()?;
+            GraphStateInner::Generic { core, spec } => {
+                let core = core.snapshot(ctx)?;
                 let dflash2 = spec.snapshot(ctx)?.map(Rc::new);
-                GraphSnapshotInner::Generic { pos: *pos, gdn, dflash2 }
+                GraphSnapshotInner::Generic { core, dflash2 }
             }
             GraphStateInner::Gemma4(s) => GraphSnapshotInner::Gemma4(s.snapshot(ctx)?),
             GraphStateInner::Glimmer(s) => {
@@ -453,16 +397,12 @@ impl DecodeStateApi for GraphState {
         fed_from: usize,
     ) -> Result<Option<Self::Snapshot>> {
         match &self.inner {
-            GraphStateInner::Generic { pos: cur, gdn_states, spec, .. } => {
-                if !gdn_states.is_empty() || spec.dflash2_state().is_some() {
+            GraphStateInner::Generic { core, spec } => {
+                if spec.dflash2_state().is_some() {
                     return Ok(None);
                 }
-                Ok((pos >= fed_from && pos <= *cur).then_some(GraphSnapshot {
-                    inner: GraphSnapshotInner::Generic {
-                        pos,
-                        gdn: Vec::new(),
-                        dflash2: None,
-                    },
+                Ok(core.snapshot_at(ctx, pos, fed_from)?.map(|core| GraphSnapshot {
+                    inner: GraphSnapshotInner::Generic { core, dflash2: None },
                 }))
             }
             GraphStateInner::Gemma4(s) => Ok(s
@@ -494,8 +434,8 @@ impl DecodeStateApi for GraphState {
 
     fn can_snapshot_at(&self) -> bool {
         match &self.inner {
-            GraphStateInner::Generic { gdn_states, spec, .. } => {
-                gdn_states.is_empty() && spec.dflash2_state().is_none()
+            GraphStateInner::Generic { core, spec } => {
+                core.can_snapshot_at() && spec.dflash2_state().is_none()
             }
             GraphStateInner::Gemma4(s) => s.can_snapshot_at(),
             GraphStateInner::Glimmer(s) => s.can_snapshot_at(),
@@ -511,38 +451,11 @@ impl DecodeStateApi for GraphState {
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Self::Snapshot) -> Result<()> {
         match (&mut self.inner, &snapshot.inner) {
             (
-                GraphStateInner::Generic { pos, capacity, gdn_states, spec, .. },
-                GraphSnapshotInner::Generic { pos: snap_pos, gdn, dflash2 },
+                GraphStateInner::Generic { core, spec },
+                GraphSnapshotInner::Generic { core: snap_core, dflash2 },
             ) => {
-                ensure!(
-                    *snap_pos <= *capacity,
-                    "snapshot pos {snap_pos} exceeds state capacity {}",
-                    *capacity
-                );
-                ensure!(
-                    gdn.len() == gdn_states.len(),
-                    "snapshot GDN layer count {} != state {}",
-                    gdn.len(),
-                    gdn_states.len()
-                );
-                for (dst, (sb, cb)) in gdn_states.iter().zip(gdn) {
-                    ensure!(
-                        sb.len() == dst.state_tensor().byte_len(),
-                        "snapshot GDN state len {} != expected {}",
-                        sb.len(),
-                        dst.state_tensor().byte_len()
-                    );
-                    let expected_conv = dst.conv_tensor().byte_len()
-                        + dst.conv_bf16_tensor().map_or(0, Tensor::byte_len);
-                    ensure!(
-                        cb.len() == expected_conv,
-                        "snapshot GDN conv len {} != expected {expected_conv}",
-                        cb.len(),
-                    );
-                    dst.restore_host(sb, cb)?;
-                }
+                core.restore(ctx, snap_core)?;
                 spec.restore(ctx, dflash2.as_deref())?;
-                *pos = *snap_pos;
                 Ok(())
             }
             (GraphStateInner::Gemma4(s), GraphSnapshotInner::Gemma4(snap)) => {
@@ -578,42 +491,8 @@ impl DecodeStateApi for GraphState {
         visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
         match &self.inner {
-            GraphStateInner::Generic { kv_caches, max_seq, .. } => {
-                ensure!(
-                    written <= *max_seq,
-                    "graph_ir prefix len {written} exceeds max_seq {}",
-                    *max_seq
-                );
-                ensure!(
-                    tokens <= written,
-                    "graph_ir prefix tokens {tokens} exceeds written {written}"
-                );
-                for kv in kv_caches {
-                    for cache in [kv.k_cache(), kv.v_cache()] {
-                        for store in cache.tensors() {
-                            let [heads, capacity, width] = *store.shape() else {
-                                bail!(
-                                    "invalid graph_ir KV cache shape {:?}",
-                                    store.shape()
-                                );
-                            };
-                            ensure!(
-                                tokens <= capacity,
-                                "graph_ir prefix {tokens} past cache capacity {capacity}"
-                            );
-                            for head in 0..heads {
-                                visitor.rows(
-                                    store,
-                                    head * capacity,
-                                    tokens,
-                                    written - tokens,
-                                    width,
-                                )?;
-                            }
-                        }
-                    }
-                }
-                Ok(())
+            GraphStateInner::Generic { core, .. } => {
+                core.visit_prefix(tokens, written, visitor)
             }
             GraphStateInner::Gemma4(s) => s.visit_prefix(tokens, written, visitor),
             GraphStateInner::Glimmer(s) => s.visit_prefix(tokens, written, visitor),
@@ -628,21 +507,12 @@ impl DecodeStateApi for GraphState {
 
     fn live_layout(&self) -> Result<Vec<Segment>> {
         match &self.inner {
-            GraphStateInner::Generic { pos, gdn_states, spec, .. } => {
+            GraphStateInner::Generic { core, spec } => {
                 ensure!(
                     spec.dflash2_state().is_none(),
                     "graph_ir DFlash2 state cannot be persisted"
                 );
-                let mut out = Vec::with_capacity(1 + gdn_states.len() * 3);
-                out.push(Segment::Bytes((*pos as u64).to_le_bytes().to_vec()));
-                for g in gdn_states {
-                    out.push(Segment::tensor(g.state_tensor()));
-                    out.push(Segment::tensor(g.conv_tensor()));
-                    if let Some(cb) = g.conv_bf16_tensor() {
-                        out.push(Segment::tensor(cb));
-                    }
-                }
-                Ok(out)
+                core.live_layout()
             }
             GraphStateInner::Gemma4(s) => s.live_layout(),
             GraphStateInner::Glimmer(s) => s.live_layout(),
@@ -661,41 +531,28 @@ impl DecodeStateApi for GraphState {
         from: &Self,
         tokens: usize,
     ) -> Result<()> {
-        match (&self.inner, &from.inner) {
+        match (&mut self.inner, &from.inner) {
             (
-                GraphStateInner::Generic { gdn_states, spec, .. },
-                GraphStateInner::Generic {
-                    kv_caches: from_kv,
-                    gdn_states: from_gdn,
-                    pos: from_pos,
-                    ..
-                },
+                GraphStateInner::Generic { core: dst, spec },
+                GraphStateInner::Generic { core: src, .. },
             ) => {
+                let from_pos = src.pos();
                 ensure!(
-                    tokens <= *from_pos,
+                    tokens <= from_pos,
                     "prefix of {tokens} from a state at {from_pos}"
                 );
                 ensure!(
-                    gdn_states.is_empty() || tokens == *from_pos,
+                    dst.can_snapshot_at() || tokens == from_pos,
                     "cannot copy partial prefix ({tokens} < {from_pos}) of recurrent GDN state",
                 );
                 ensure!(
-                    spec.dflash2_state().is_none() || tokens == *from_pos,
+                    spec.dflash2_state().is_none() || tokens == from_pos,
                     "cannot copy partial prefix ({tokens} < {from_pos}) of DFlash2 state",
                 );
-                self.ensure_capacity(ctx, tokens)?;
-                let GraphStateInner::Generic { kv_caches, gdn_states, .. } =
-                    &mut self.inner
-                else {
-                    unreachable!()
-                };
-                for (dst, src) in kv_caches.iter().zip(from_kv) {
-                    dst.copy_prefix_from(src, tokens)?;
+                if let Some(dflash2) = spec.dflash2_state_mut() {
+                    dflash2.ensure_full_capacity_for_pos(ctx, tokens, dst.pos())?;
                 }
-                for (dst, src) in gdn_states.iter().zip(from_gdn) {
-                    dst.copy_from(src)?;
-                }
-                Ok(())
+                dst.copy_prefix_from(ctx, src, tokens)
             }
             (GraphStateInner::Gemma4(_), GraphStateInner::Gemma4(src)) => {
                 let GraphStateInner::Gemma4(dst) = &mut self.inner else {
@@ -1061,40 +918,9 @@ impl Persistence for GraphModel {
     ) -> Result<GraphSnapshot> {
         let inner = match &self.backend {
             GraphBackend::Generic(graph) => {
-                let pos = checkpoint::read_position(r, self.max_seq)?;
-                let mut gdn = Vec::with_capacity(graph.gdn_shapes.len());
-                for &(qkv_dim, conv_kernel, v_heads, head_dim) in &graph.gdn_shapes {
-                    let conv_len = conv_kernel.saturating_sub(1).max(1);
-                    let state_len = v_heads
-                        .checked_mul(head_dim)
-                        .and_then(|n| n.checked_mul(head_dim))
-                        .and_then(|n| n.checked_mul(DType::F32.size()))
-                        .context("GDN state byte length overflow")?;
-                    let conv_f32_len = qkv_dim
-                        .checked_mul(conv_len)
-                        .and_then(|n| n.checked_mul(DType::F32.size()))
-                        .context("GDN conv byte length overflow")?;
-                    let conv_bf16_len = if head_dim == crate::kernels::gdn::GDN_HEAD_DIM
-                        && conv_kernel == 4
-                    {
-                        qkv_dim
-                            .checked_mul(3)
-                            .and_then(|n| n.checked_mul(DType::BF16.size()))
-                            .context("GDN conv_bf16 byte length overflow")?
-                    } else {
-                        0
-                    };
-                    let conv_bytes_len = conv_f32_len
-                        .checked_add(conv_bf16_len)
-                        .context("GDN total conv byte length overflow")?;
-                    let mut state_bytes = vec![0u8; state_len];
-                    r.read_exact(&mut state_bytes)?;
-                    let mut conv_bytes = vec![0u8; conv_bytes_len];
-                    r.read_exact(&mut conv_bytes)?;
-                    gdn.push((state_bytes, conv_bytes));
-                }
-                expect_layout_end(r, "snapshot")?;
-                GraphSnapshotInner::Generic { pos, gdn, dflash2: None }
+                let plans = graph.state_plans();
+                let core = UnifiedState::read_snapshot(ctx, &plans, self.max_seq, r)?;
+                GraphSnapshotInner::Generic { core, dflash2: None }
             }
             GraphBackend::Gemma4(exec) => {
                 GraphSnapshotInner::Gemma4(exec.read_snapshot(ctx, r)?)
@@ -1339,23 +1165,23 @@ impl Speculation for GraphModel {
     ) -> Result<Vec<u32>> {
         if let (
             GraphBackend::Generic(_),
-            GraphStateInner::Generic { pos, .. },
+            GraphStateInner::Generic { core: st, .. },
             GraphScratchInner::Generic { .. },
         ) = (&self.backend, &state.inner, &scratch.inner)
         {
-            let need = pos.saturating_add(1 + drafts).min(self.max_seq);
+            let need = st.pos().saturating_add(1 + drafts).min(self.max_seq);
             state.ensure_capacity(ctx, need)?;
         }
         match (&self.backend, &mut state.inner, &mut scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic { spec, pos, .. },
+                GraphStateInner::Generic { core: st, spec },
                 GraphScratchInner::Generic { spec: spec_sc, .. },
             ) => graph.draft_initial(
                 ctx,
                 spec,
                 spec_sc.get_mut(),
-                *pos,
+                st.pos(),
                 self.max_seq,
                 first,
                 drafts,
@@ -1445,34 +1271,25 @@ impl Speculation for GraphModel {
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         if let (
             GraphBackend::Generic(graph),
-            GraphStateInner::Generic { pos, .. },
+            GraphStateInner::Generic { core: st, .. },
             GraphScratchInner::Generic { .. },
         ) = (&self.backend, &state.inner, &scratch.inner)
             && drafts.len() <= graph.max_copy_drafts()
         {
-            let need = pos.saturating_add(1 + drafts.len() + 1).min(self.max_seq);
+            let need = st.pos().saturating_add(1 + drafts.len() + 1).min(self.max_seq);
             state.ensure_capacity(ctx, need)?;
         }
         match (&self.backend, &mut state.inner, &mut scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic {
-                    kv_caches,
-                    gdn_states,
-                    spec,
-                    pos,
-                    capacity,
-                    ..
-                },
+                GraphStateInner::Generic { core: st, spec },
                 GraphScratchInner::Generic { core, exec, spec: spec_sc },
             ) => {
                 let exec = exec.get_mut();
-                exec.ensure_splits(ctx, graph, *capacity)?;
+                exec.ensure_splits(ctx, graph, st.capacity())?;
                 graph.verify(
                     ctx,
-                    kv_caches,
-                    gdn_states,
-                    pos,
+                    st,
                     self.max_seq,
                     exec,
                     &core.batch_logits,
@@ -1573,12 +1390,11 @@ impl Speculation for GraphModel {
         match (&self.backend, &mut state.inner, &mut scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic { gdn_states, spec, pos, .. },
+                GraphStateInner::Generic { core: st, spec },
                 GraphScratchInner::Generic { core, spec: spec_sc, .. },
             ) => graph.finish_speculation(
                 ctx,
-                gdn_states,
-                pos,
+                st,
                 self.max_seq,
                 &core.sampler,
                 spec,
@@ -1696,26 +1512,19 @@ impl GraphModel {
         match (&self.backend, &mut state.inner, &mut scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic {
-                    kv_caches,
-                    gdn_states,
-                    spec: spec_state,
-                    pos,
-                    capacity,
-                    ..
-                },
+                GraphStateInner::Generic { core: st, spec: spec_state },
                 GraphScratchInner::Generic { core, exec, spec: spec_sc },
             ) => {
                 let exec = exec.get_mut();
                 let spec_sc = spec_sc.get_mut();
-                exec.ensure_splits(ctx, graph, *capacity)?;
+                exec.ensure_splits(ctx, graph, st.capacity())?;
                 prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
                     let need_logits = last && draw.is_some();
                     let logits_view = core.logits.view(0, &[1, vocab])?;
                     let mut pass = None;
                     let mut pending = std::collections::VecDeque::new();
                     if graph.has_dflash2() {
-                        let pos0 = *pos;
+                        let pos0 = st.pos();
                         spec_state.ensure_capacity(
                             ctx,
                             graph,
@@ -1725,12 +1534,7 @@ impl GraphModel {
                         let df_aux = spec_sc
                             .dflash2_aux_prefill()
                             .map(|t| (t, 0usize, part.len()));
-                        let runs = [SessionRun {
-                            kv_caches,
-                            gdn_states,
-                            pos: pos0,
-                            len: part.len(),
-                        }];
+                        let runs = [SessionRun { state: st, pos: pos0, len: part.len() }];
                         let mode = if need_logits {
                             LogitsMode::Last
                         } else {
@@ -1759,13 +1563,11 @@ impl GraphModel {
                             pos0,
                             part.len(),
                         )?;
-                        *pos += part.len();
+                        st.advance(part.len());
                     } else {
                         graph.forward_chunk_pass(
                             ctx,
-                            kv_caches,
-                            gdn_states,
-                            pos,
+                            st,
                             exec,
                             &logits_view,
                             part,
@@ -2138,23 +1940,12 @@ impl rows::DeviceGraph for GraphModel {
                 let mut runs = Vec::new();
                 let mut max_cap = 1usize;
                 for r in layout.runs() {
-                    let GraphStateInner::Generic {
-                        kv_caches,
-                        gdn_states,
-                        pos,
-                        capacity,
-                        ..
-                    } = &r.state.inner
+                    let GraphStateInner::Generic { core: st, .. } = &r.state.inner
                     else {
                         bail!("graph_ir encode_batch state backend mismatch");
                     };
-                    max_cap = max_cap.max(*capacity);
-                    runs.push(SessionRun {
-                        kv_caches,
-                        gdn_states,
-                        pos: *pos,
-                        len: r.len,
-                    });
+                    max_cap = max_cap.max(st.capacity());
+                    runs.push(SessionRun { state: st, pos: st.pos(), len: r.len });
                 }
                 exec.borrow_mut().ensure_splits(ctx, graph, max_cap)?;
                 let spec_sc = spec.borrow();
@@ -2185,8 +1976,10 @@ impl rows::DeviceGraph for GraphModel {
                         layout.len(),
                         |i| {
                             let (st, within) = layout.state_and_offset_at(i);
-                            let GraphStateInner::Generic { spec: st_spec, pos, .. } =
-                                &st.inner
+                            let GraphStateInner::Generic {
+                                core: st_core,
+                                spec: st_spec,
+                            } = &st.inner
                             else {
                                 bail!("graph_ir encode_batch state backend mismatch");
                             };
@@ -2194,7 +1987,7 @@ impl rows::DeviceGraph for GraphModel {
                                 st_spec
                                     .dflash2_state()
                                     .context("missing DFlash2 state")?,
-                                *pos + within,
+                                st_core.pos() + within,
                                 0,
                             ))
                         },
@@ -2435,22 +2228,23 @@ impl Scheduling for GraphModel {
                         "invalid or duplicate verification slot {}",
                         row.slot
                     );
-                    let GraphStateInner::Generic {
-                        spec: st_spec, pos, capacity, ..
-                    } = &row.state.inner
+                    let GraphStateInner::Generic { core: st, spec: st_spec } =
+                        &row.state.inner
                     else {
                         bail!("graph_ir verify_batch state backend mismatch");
                     };
                     ensure!(!st_spec.is_pending(), "a verify pass is already pending");
+                    let pos = st.pos();
+                    let capacity = st.capacity();
                     ensure!(
-                        *pos > 0
-                            && capacity.saturating_sub(*pos) > b.drafts.len()
+                        pos > 0
+                            && capacity.saturating_sub(pos) > b.drafts.len()
                             && b.drafts.len() <= graph.max_copy_drafts(),
                         "verification block {i} exceeds available rows"
                     );
                     last_slot = last_slot.max(row.slot);
                     depth = depth.max(b.drafts.len());
-                    max_cap = max_cap.max(*capacity);
+                    max_cap = max_cap.max(capacity);
                     ids.push(row.token);
                     ids.extend_from_slice(b.drafts);
                 }
@@ -2459,15 +2253,15 @@ impl Scheduling for GraphModel {
                     "invalid verification token"
                 );
                 core.resize_session_slots(ctx, last_slot + 1)?;
+                let kv_count = graph.kv_shapes.len();
                 for b in blocks.iter_mut() {
-                    if let GraphStateInner::Generic {
-                        gdn_states, spec: st_spec, ..
-                    } = &mut b.row.state.inner
+                    if let GraphStateInner::Generic { core: st, spec: st_spec } =
+                        &mut b.row.state.inner
                     {
                         st_spec.clear_last_drafts();
                         if !b.drafts.is_empty() {
-                            for st in gdn_states.iter_mut() {
-                                st.ensure_rollback_alt(ctx)?;
+                            for g in 0..graph.gdn_shapes.len() {
+                                st.ensure_gdn_rollback_alt(ctx, kv_count + g)?;
                             }
                         }
                     }
@@ -2478,12 +2272,9 @@ impl Scheduling for GraphModel {
                 let runs: Vec<SessionRun<'_>> = blocks
                     .iter()
                     .map(|b| match &b.row.state.inner {
-                        GraphStateInner::Generic {
-                            kv_caches, gdn_states, pos, ..
-                        } => Ok(SessionRun {
-                            kv_caches,
-                            gdn_states,
-                            pos: *pos,
+                        GraphStateInner::Generic { core: st, .. } => Ok(SessionRun {
+                            state: st,
+                            pos: st.pos(),
                             len: 1 + b.drafts.len(),
                         }),
                         _ => bail!("graph_ir verify_batch state backend mismatch"),
@@ -2512,9 +2303,8 @@ impl Scheduling for GraphModel {
                                 let len = 1 + b.drafts.len();
                                 if cur < len {
                                     let GraphStateInner::Generic {
+                                        core: st_core,
                                         spec: st_spec,
-                                        pos,
-                                        ..
                                     } = &b.row.state.inner
                                     else {
                                         bail!(
@@ -2525,7 +2315,7 @@ impl Scheduling for GraphModel {
                                         st_spec
                                             .dflash2_state()
                                             .context("missing DFlash2 state")?,
-                                        *pos + cur,
+                                        st_core.pos() + cur,
                                         0,
                                     ));
                                 }
@@ -2696,7 +2486,7 @@ impl Scheduling for GraphModel {
                 rows::finish_block(sc, block, draws, kept)?;
                 let (
                     GraphBackend::Generic(graph),
-                    GraphStateInner::Generic { gdn_states, spec: st_spec, .. },
+                    GraphStateInner::Generic { core: st, spec: st_spec },
                     GraphScratchInner::Generic { spec, .. },
                 ) = (&self.backend, &mut block.row.state.inner, &sc.inner)
                 else {
@@ -2706,7 +2496,7 @@ impl Scheduling for GraphModel {
                 spec.borrow_mut().clear_copy_drafts();
                 graph.finish_verify_block(
                     ctx,
-                    gdn_states,
+                    st,
                     &spec.borrow(),
                     offset,
                     draws.len(),
@@ -3071,25 +2861,17 @@ impl Scheduling for GraphModel {
             ) => {
                 let next = state.pos() + 1;
                 state.ensure_capacity(ctx, next)?;
-                let GraphStateInner::Generic {
-                    kv_caches,
-                    gdn_states,
-                    pos,
-                    capacity,
-                    ..
-                } = &mut state.inner
+                let GraphStateInner::Generic { core: st, .. } = &mut state.inner
                 else {
                     bail!("graph_ir backend/state/scratch mismatch during decode step");
                 };
-                exec.borrow_mut().ensure_splits(ctx, graph, *capacity)?;
+                exec.borrow_mut().ensure_splits(ctx, graph, st.capacity())?;
                 let exec_ref = exec.borrow();
                 let logits_view = core.logits.view(0, &[1, vocab])?;
                 let mut pass = None;
                 graph.forward_chunk_pass(
                     ctx,
-                    kv_caches,
-                    gdn_states,
-                    pos,
+                    st,
                     &exec_ref,
                     &logits_view,
                     &[token],
@@ -3767,27 +3549,10 @@ impl LanguageModel for GraphModel {
         let cap = capacity.max(1).min(self.max_seq);
         let inner = match &self.backend {
             GraphBackend::Generic(graph) => {
-                let kv_caches = graph
-                    .kv_shapes
-                    .iter()
-                    .map(|&(kvh, hd)| AttentionState::new(ctx, cap, kvh, hd))
-                    .collect::<Result<Vec<_>>>()?;
-                let gdn_states = graph
-                    .gdn_shapes
-                    .iter()
-                    .map(|&(qkv_dim, ck, vh, hd)| {
-                        GdnState::new(ctx, qkv_dim, ck, vh, hd)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let plans = graph.state_plans();
+                let core = UnifiedState::new(ctx, &plans, cap, self.max_seq, false)?;
                 let spec = GraphSpecState::new(ctx, graph)?;
-                GraphStateInner::Generic {
-                    kv_caches,
-                    gdn_states,
-                    spec,
-                    pos: 0,
-                    capacity: cap,
-                    max_seq: self.max_seq,
-                }
+                GraphStateInner::Generic { core, spec }
             }
             GraphBackend::Gemma4(exec) => {
                 GraphStateInner::Gemma4(exec.new_state(ctx, capacity)?)
@@ -3910,22 +3675,15 @@ impl LanguageModel for GraphModel {
         match (&self.backend, &state.inner, &scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic {
-                    kv_caches,
-                    gdn_states,
-                    spec: st_spec,
-                    pos,
-                    capacity,
-                    ..
-                },
+                GraphStateInner::Generic { core: st, spec: st_spec },
                 GraphScratchInner::Generic { core, exec, spec },
             ) => {
-                exec.borrow_mut().ensure_splits(ctx, graph, *capacity)?;
+                exec.borrow_mut().ensure_splits(ctx, graph, st.capacity())?;
                 let vocab = self.vocab_size();
                 let tok_in = core.next_token.view(slot_in, &[1])?;
                 let tok_out = core.next_token.view(slot_out, &[1])?;
                 let logits_view = core.logits.view(0, &[1, vocab])?;
-                let run = SessionRun { kv_caches, gdn_states, pos: *pos, len: 1 };
+                let run = SessionRun { state: st, pos: st.pos(), len: 1 };
                 let spec_sc = spec.borrow();
                 let df_aux = spec_sc.dflash2_aux_verify().map(|t| (t, 0usize, 1));
                 let mut pass = Some(ctx.begin_concurrent()?);
@@ -3946,7 +3704,7 @@ impl LanguageModel for GraphModel {
                 let p = pass.context("GPU decode pass unexpectedly flushed")?;
                 if graph.has_dflash2() {
                     graph.materialize_dflash2_verify(
-                        ctx, &p, st_spec, &spec_sc, *pos, 1,
+                        ctx, &p, st_spec, &spec_sc, st.pos(), 1,
                     )?;
                 }
                 sample_f32(

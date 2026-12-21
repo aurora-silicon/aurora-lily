@@ -53,7 +53,7 @@ use crate::engine::cache::{blit_tensors, host_copy};
 use crate::engine::memory::SessionFit;
 use crate::engine::proposals::Proposals;
 use crate::engine::{
-    CountsSlot, LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
+    LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
     expect_layout_end, rows,
 };
 use crate::generate::completed_verification;
@@ -4486,40 +4486,6 @@ impl Glm53GraphBatchScratch {
     #[allow(dead_code)]
     pub(crate) fn sampler(&self) -> &SamplerScratch {
         &self.core.sampler
-    }
-
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.core.begin_request();
-    }
-
-    /// Shared I/O buffers used by [`rows::DeviceGraph`].
-    pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::BatchScratch::buffers(&self.core)
-    }
-
-    /// Returns the persistent sampler for batch slot `slot`, if allocated.
-    pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        rows::BatchScratch::sampler_at(&self.core, slot)
-    }
-
-    /// Ensures `slots` persistent session samplers exist.
-    pub(crate) fn resize_session_slots(
-        &mut self,
-        ctx: &MetalContext,
-        slots: usize,
-    ) -> Result<()> {
-        self.core.resize_session_slots(ctx, slots)
-    }
-
-    /// Moves sampler penalty counts between the engine slot and a batch slot.
-    pub(crate) fn move_sampler_counts(
-        &mut self,
-        ctx: &MetalContext,
-        from: CountsSlot,
-        to: CountsSlot,
-    ) -> Result<()> {
-        self.core.move_sampler_counts(ctx, from, to)
     }
 }
 

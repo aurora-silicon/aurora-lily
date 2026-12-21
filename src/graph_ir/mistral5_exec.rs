@@ -55,7 +55,7 @@ use crate::ane_ffn::{
 };
 use crate::ane_hwx::{AneTarget, Fp16Projection, surface_alloc_bytes};
 use crate::engine::{
-    CountsSlot, Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, cache,
+    Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, cache,
     checkpoint, expect_layout_end, memory, prefill,
     rows::{self, Layout},
     scheduling,
@@ -1884,16 +1884,6 @@ impl Mistral5GraphBatchScratch {
         &self.core.sampler
     }
 
-    /// Resets penalty counts on the active sampler.
-    pub(crate) fn begin_request(&self) {
-        self.core.begin_request();
-    }
-
-    /// Shared I/O buffers used by [`rows::DeviceGraph`].
-    pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
-        rows::BatchScratch::buffers(&self.core)
-    }
-
     /// Persistent sampler for batch slot `slot`, if allocated.
     pub(crate) fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
         rows::BatchScratch::sampler_at(&self.core, slot)
@@ -1906,16 +1896,6 @@ impl Mistral5GraphBatchScratch {
         slots: usize,
     ) -> Result<()> {
         self.core.resize_session_slots(ctx, slots)
-    }
-
-    /// Moves sampler penalty counts between the engine slot and a batch slot.
-    pub(crate) fn move_sampler_counts(
-        &mut self,
-        ctx: &MetalContext,
-        from: CountsSlot,
-        to: CountsSlot,
-    ) -> Result<()> {
-        self.core.move_sampler_counts(ctx, from, to)
     }
 }
 

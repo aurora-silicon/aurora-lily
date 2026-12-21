@@ -631,14 +631,6 @@ impl GlimmerGraphBatchScratch {
         &mut self.scratch
     }
 
-    pub(crate) fn buffers(&self) -> crate::engine::rows::Buffers<'_> {
-        crate::engine::rows::BatchScratch::buffers(&self.core)
-    }
-
-    pub(crate) fn begin_request(&self) {
-        self.core.begin_request();
-    }
-
     pub(crate) fn sampler(&self) -> &SamplerScratch {
         &self.core.sampler
     }
