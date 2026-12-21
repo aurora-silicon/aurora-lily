@@ -281,6 +281,251 @@ fn attention_prefill_matches_cpu() {
     attention_case(512, 2, 0, 500, 200, true);
 }
 
+/// Matrix-unit attention at realistic Gemma 4 shapes: global D = 512
+/// (partial RoPE, k_rot = 64) and sliding-window D = 256 (window 1024,
+/// full RoPE), min and median over 15 batched samples each. Timing only;
+/// the interleaved A/B that selected the eight-subgroup layout is in the
+/// commit message.
+#[test]
+#[ignore = "timing only"]
+fn attention_mu_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(2026);
+    let heads = 16;
+    for (label, d, kvh, window, pos0, m, k_rot, repeat) in [
+        ("global512 pos4096 m512", 512, 2, 0, 4096, 512, 64, 10),
+        ("global512 pos4096 m1024", 512, 2, 0, 4096, 1024, 64, 5),
+        ("local256 win1024 pos4096 m512", 256, 8, 1024, 4096, 512, 128, 40),
+        ("local256 win1024 pos4096 m1024", 256, 8, 1024, 4096, 1024, 128, 20),
+    ] {
+        let ring = if window > 0 { window + m + 16 } else { pos0 + m + 3 };
+        let mut make_f16 = |n: usize| {
+            let vals: Vec<f32> = (0..n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let o = Tensor::zeros(&ctx, &[n], DType::F16).unwrap();
+            let b: Vec<u8> = vals
+                .iter()
+                .flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes())
+                .collect();
+            o.write_bytes(&b).unwrap();
+            o
+        };
+        let kc = make_f16(ring * kvh * 2 * k_rot);
+        let vc = make_f16(ring * kvh * d);
+        let q = tensor(&ctx, &f32s(&mut rng, m * heads * d, -0.3, 0.3));
+        let kn = tensor(&ctx, &f32s(&mut rng, d, 0.5, 1.5));
+        let out = zeros(&ctx, m * heads * d);
+        let partial = zeros(&ctx, 1);
+        let a = AttnShape {
+            head_dim: d,
+            heads,
+            kv_heads: kvh,
+            ring,
+            window,
+            k_cache: &kc,
+            v_cache: &vc,
+            k_rot,
+            k_norm: &kn,
+        };
+        let mut samples = Vec::new();
+        for _ in 0..15 {
+            let pass = ctx.begin().unwrap();
+            for _ in 0..repeat {
+                attention(&ctx, &pass, &a, &q, &partial, &out, pos0, m, 4).unwrap();
+                pass.memory_barrier().unwrap();
+            }
+            let t = std::time::Instant::now();
+            pass.commit_wait().unwrap();
+            samples.push(t.elapsed().as_secs_f64() / repeat as f64 * 1e6);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "attn mu {label:32} min {:9.1} us  median {:9.1} us",
+            samples[0],
+            samples[samples.len() / 2]
+        );
+    }
+}
+
+/// The matrix-unit kernel directly over f16 caches, against a CPU
+/// reference that models its K-cache turning (dims past the first
+/// `k_rot` pairs read V times `k_norm`) and its f16 rounding of Q and P.
+/// Ragged `m`, a ring that wraps under a window, partial RoPE
+/// (`k_rot = 64` at D = 512) and non-causal `k_max` bounds.
+#[test]
+fn attention_mu_direct_matches_cpu() {
+    for (d, kvh, window, pos0, m, k_rot, k_max) in [
+        (256, 8, 1024, 1100, 37, 128, 0),
+        (512, 2, 0, 500, 33, 64, 0),
+        (256, 8, 1024, 2000, 17, 128, 2600),
+        (512, 2, 0, 100, 19, 64, 180),
+        (256, 8, 1024, 4096, 9, 128, 0),
+    ] {
+        let ctx = ctx();
+        let mut rng = StdRng::seed_from_u64((d * 31 + pos0 + m * 7 + k_max) as u64);
+        let heads = 16;
+        let end_pos = k_max.max(pos0 + m);
+        let ring =
+            if window > 0 { window + (end_pos - pos0) + 16 } else { end_pos + 3 };
+        let kc_vals: Vec<f32> =
+            (0..ring * kvh * 2 * k_rot).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let vc_vals: Vec<f32> =
+            (0..ring * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let kn: Vec<f32> = (0..d).map(|_| rng.gen_range(0.5f32..1.5)).collect();
+        let q: Vec<f32> =
+            (0..m * heads * d).map(|_| rng.gen_range(-0.3f32..0.3)).collect();
+        let to_f16 = |v: &[f32]| {
+            let o = Tensor::zeros(&ctx, &[v.len()], DType::F16).unwrap();
+            let b: Vec<u8> = v
+                .iter()
+                .flat_map(|x| f16::from_f32(*x).to_bits().to_le_bytes())
+                .collect();
+            o.write_bytes(&b).unwrap();
+            o
+        };
+        let kc = to_f16(&kc_vals);
+        let vc = to_f16(&vc_vals);
+        let q_t = tensor(&ctx, &q);
+        let kn_t = tensor(&ctx, &kn);
+        let out = zeros(&ctx, m * heads * d);
+        let partial = zeros(&ctx, 1);
+        let a = AttnShape {
+            head_dim: d,
+            heads,
+            kv_heads: kvh,
+            ring,
+            window,
+            k_cache: &kc,
+            v_cache: &vc,
+            k_rot,
+            k_norm: &kn_t,
+        };
+        run(&ctx, |pass| {
+            attention_q8x_kmax(
+                &ctx, pass, &a, &q_t, &partial, &out, pos0, m, 4, None, k_max,
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        let group = heads / kvh;
+        let mut bad = Vec::new();
+        for i in 0..m {
+            let pos = pos0 + i;
+            let lo = if window > 0 { (pos + 1).saturating_sub(window) } else { 0 };
+            let hi = if k_max != 0 {
+                if window > 0 { (k_max - 1).min(pos + window - 1) } else { k_max - 1 }
+            } else {
+                pos
+            };
+            for h in 0..heads {
+                let kv = h / group;
+                // Q as the kernel stores it: f16, times k_norm past the
+                // turning pairs.
+                let mut qv = vec![0.0f32; d];
+                for dim in 0..d {
+                    let pair = dim % (d / 2);
+                    let f = if pair < k_rot { 1.0 } else { kn[dim] };
+                    qv[dim] = f16::from_f32(q[(i * heads + h) * d + dim] * f).to_f32();
+                }
+                let key = |s: usize, dim: usize| -> f32 {
+                    let slot = s % ring;
+                    let pair = dim % (d / 2);
+                    if pair < k_rot {
+                        let idx = slot * kvh * 2 * k_rot
+                            + kv * 2 * k_rot
+                            + pair
+                            + if dim >= d / 2 { k_rot } else { 0 };
+                        f16::from_f32(kc_vals[idx]).to_f32()
+                    } else {
+                        f16::from_f32(vc_vals[slot * kvh * d + kv * d + dim]).to_f32()
+                    }
+                };
+                let scores: Vec<f32> = (lo..=hi)
+                    .map(|s| qv.iter().enumerate().map(|(dim, &qv_d)| qv_d * key(s, dim)).sum())
+                    .collect();
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let p: Vec<f32> = scores
+                    .iter()
+                    .map(|s| f16::from_f32((s - mx).exp()).to_f32())
+                    .collect();
+                let sum: f32 = p.iter().sum();
+                for dim in 0..d {
+                    let mut acc = 0.0f32;
+                    for (j, s) in (lo..=hi).enumerate() {
+                        acc += p[j]
+                            * f16::from_f32(
+                                vc_vals[(s % ring) * kvh * d + kv * d + dim],
+                            )
+                            .to_f32();
+                    }
+                    let (g, e) = (got[(i * heads + h) * d + dim], acc / sum);
+                    if (g - e).abs() > 2e-3 + 2e-3 * e.abs() {
+                        bad.push((i, h, dim, g, e));
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "d {d} window {window} pos0 {pos0} m {m} k_max {k_max}: bad {bad:?}"
+        );
+    }
+}
+
+/// A NaN in Q poisons its head's output, and a finite re-run afterwards
+/// reproduces a clean run bit for bit (no state carries between runs).
+#[test]
+fn attention_mu_nan_then_finite_rerun_matches_clean() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(99);
+    let (d, kvh, window, pos0, m, k_rot) = (256, 8, 1024, 300, 17, 128);
+    let heads = 16;
+    let ring = window + m + 16;
+    let mut mk = |n: usize| {
+        let vals: Vec<f32> = (0..n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let o = Tensor::zeros(&ctx, &[n], DType::F16).unwrap();
+        let b: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes())
+            .collect();
+        o.write_bytes(&b).unwrap();
+        o
+    };
+    let kc = mk(ring * kvh * 2 * k_rot);
+    let vc = mk(ring * kvh * d);
+    let kn = tensor(&ctx, &f32s(&mut rng, d, 0.5, 1.5));
+    let q_clean: Vec<f32> =
+        (0..m * heads * d).map(|_| rng.gen_range(-0.3f32..0.3)).collect();
+    let a = AttnShape {
+        head_dim: d,
+        heads,
+        kv_heads: kvh,
+        ring,
+        window,
+        k_cache: &kc,
+        v_cache: &vc,
+        k_rot,
+        k_norm: &kn,
+    };
+    let run_out = |q: &[f32]| {
+        let out = zeros(&ctx, m * heads * d);
+        let partial = zeros(&ctx, 1);
+        run(&ctx, |pass| {
+            attention(&ctx, pass, &a, &tensor(&ctx, q), &partial, &out, pos0, m, 4)
+                .unwrap();
+        });
+        out
+    };
+    let clean = run_out(&q_clean);
+    let mut poisoned = q_clean.clone();
+    poisoned[3 * d + 7] = f32::NAN;
+    let got = run_out(&poisoned).to_f32().unwrap();
+    assert!(
+        (0..d).any(|c| !got[3 * d + c].is_finite()),
+        "NaN in Q did not reach head 3 row 0"
+    );
+    assert_eq!(run_out(&q_clean).raw_bytes(), clean.raw_bytes());
+}
+
 #[test]
 fn router_matches_cpu() {
     let ctx = ctx();

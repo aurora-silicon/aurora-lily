@@ -479,17 +479,19 @@ fn attention_split(
     }
     if m > small_rows {
         // On the matrix units (gemma4_attn.comp): sixteen rows of a KV
-        // head's query heads a threadgroup. Without them
-        // (gemma4_attn_prefill): a subgroup a row and two heads of one KV
-        // head, eight rows a threadgroup; the same buffers and params.
-        let mu = ctx.matrix_units();
+        // head's query heads a threadgroup of eight subgroups. Without
+        // them (gemma4_attn_prefill): a subgroup a row and two heads of
+        // one KV head, eight rows a threadgroup; the same buffers and
+        // params. The matrix-unit kernel needs 256 invocations, so a
+        // device that allows fewer takes the prefill path.
+        let mu = ctx.matrix_units() && ctx.max_workgroup_invocations() >= 256;
         let group = a.heads / a.kv_heads;
         let (names, grid) = if mu {
             (
                 ["gemma4_attn_mu_256", "gemma4_attn_mu_512"],
                 Grid::Threadgroups {
                     groups: ((m * group).div_ceil(16), a.kv_heads, 1),
-                    threadgroup: (128, 1, 1),
+                    threadgroup: (256, 1, 1),
                 },
             )
         } else {
