@@ -114,6 +114,9 @@ pub(crate) const GEMV_MAX_ROWS_WIDE: usize = 8;
 pub(crate) const GEMV_MAX_ROWS_VERIFY: usize = 16;
 
 /// Rows a GGUF GEMV over weights of `ty` takes at once on F32 activations.
+/// IQ4_XS reads its weights once for eight rows through `g16_gemv_iq4_xs_m*`
+/// on G13..G16 (an LM head read once a verify round); other GPUs run it in
+/// four-row chunks inside the same call.
 pub(crate) fn gemv_max_rows_gguf(ty: GgmlType) -> usize {
     if matches!(
         ty,
@@ -126,6 +129,7 @@ pub(crate) fn gemv_max_rows_gguf(ty: GgmlType) -> usize {
             | GgmlType::Q6K
             | GgmlType::Q2K
             | GgmlType::Iq2Xxs
+            | GgmlType::Iq4Xs
     ) {
         GEMV_MAX_ROWS_WIDE
     } else {

@@ -114,15 +114,13 @@
     defined(KERNEL_inkling2_moe_gu_m4_q6_k)
 #define GLM53_NO_IQ2_XXS_DOT
 #endif
-#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) || \
+    defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
 #define INKLING2_HAS_IQ2_4LUT
 #endif
 #if defined(KERNEL_inkling2_moe_gu_m4_iq1_s) || \
     defined(KERNEL_inkling2_moe_gu_m4_iq1_m)
 #define INKLING2_HAS_IQ1_4LUT
-#endif
-#if defined(KERNEL_inkling2_moe_down_m4_q2_0)
-#define INKLING2_HAS_Q2_4LUT
 #endif
 #if defined(KERNEL_inkling2_moe_down_m4_nvfp4) || \
     defined(KERNEL_inkling2_moe_gu_m4_nvfp4)
@@ -250,6 +248,9 @@ shared uvec4 gum4_iq2xxs_grid[256];
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
 shared uint gum4_iq2xs_p[256];
 shared uvec2 gum4_iq2_4lut[256];
+#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
+shared uint gum4_iq2s_p[512];
+shared uvec2 gum4_iq2_4lut[256];
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq1_s) || defined(KERNEL_inkling2_moe_gu_m4_iq1_m)
 shared uint gum4_iq1s_p[1024];
 shared uvec2 gum4_iq1_4lut[256];
@@ -261,7 +262,14 @@ float gum4_sum8(float v) {
     return v;
 }
 
-#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) || \
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) || defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
+#define GUM4_IQ2
+#ifndef GUM4_IQ2_CH
+#define GUM4_IQ2_CH 1u
+#endif
+#define GUM4_IQ2_ROWS (2u * GUM4_IQ2_CH)
+#endif
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || \
       defined(KERNEL_inkling2_moe_gu_m4_iq1_s) || defined(KERNEL_inkling2_moe_gu_m4_iq1_m)
 // Pure-F32 fused gate+up streaming-X dot for single-token tiles (cnt == 1, >90% of verify(4)).
 void gum4_dot_pair_iq_f32(uint64_t row_g, uint64_t row_u, uint t, uint64_t xt, out float out_g, out float out_u) {
@@ -308,34 +316,6 @@ void gum4_dot_pair_iq_f32(uint64_t row_g, uint64_t row_u, uint t, uint64_t xt, o
     }
     out_g = dbg * sg;
     out_u = dbu * su;
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
-    [[unroll]] for (uint r = 0u; r < 2u; r++) {
-        const uint64_t b = (r == 0u ? row_g : row_u) + uint64_t(t >> 3u) * 74u;
-        const uint ib = t & 7u;
-        const float d = glm53_h2f(uint(U16(b).v[0]));
-        const u16vec4 qv = I2U16x4(b + 2u + 8u * ib).v[0];
-        const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-        float s0 = 0.0, s1 = 0.0;
-        [[unroll]] for (uint l = 0u; l < 4u; l++) {
-            const vec4 xa = F32x4(xt + 32u * l).v[0];
-            const vec4 xb = F32x4(xt + 32u * l + 16u).v[0];
-            const uint q = uint(qv[l]);
-            const uint g = q & 511u;
-            const uint s7 = q >> 9u;
-            const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
-            const uint p = (gum4_iq2xs_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-            const uint sq = (signs & 0x55u) | ((signs & 0xaau) << 15u);
-            const uvec2 ulo = gum4_iq2_4lut[p & 0xffu] ^ (uvec2(sq << 15u, sq << 13u) & 0x80008000u);
-            const uvec2 uhi = gum4_iq2_4lut[p >> 8u]   ^ (uvec2(sq << 11u, sq << 9u)  & 0x80008000u);
-            const vec2 w01 = unpackHalf2x16(ulo.x), w23 = unpackHalf2x16(ulo.y);
-            const vec2 w45 = unpackHalf2x16(uhi.x), w67 = unpackHalf2x16(uhi.y);
-            const float e = fma(w01.x, xa.x, fma(w01.y, xa.y, fma(w23.x, xa.z, w23.y * xa.w)))
-                          + fma(w45.x, xb.x, fma(w45.y, xb.y, fma(w67.x, xb.z, w67.y * xb.w)));
-            if (l < 2u) s0 += e; else s1 += e;
-        }
-        const float res = d * (float(2u * (scb & 0xfu) + 1u) * s0 + float(2u * (scb >> 4u) + 1u) * s1);
-        if (r == 0u) out_g = res; else out_u = res;
-    }
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq1_s)
     const uint64_t bg = row_g + uint64_t(t >> 3u) * 50u;
     const uint64_t bu = row_u + uint64_t(t >> 3u) * 50u;
@@ -471,43 +451,6 @@ void gum4_iq_dot_m_f32(uint64_t row, uint t, uint cnt, uint64_t x0, uint64_t x1,
     d0 = db * s0; d1 = db * s1;
     if (cnt > 2u) d2 = db * s2;
     if (cnt > 3u) d3 = db * s3;
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
-    const uint64_t b = row + uint64_t(t >> 3u) * 74u;
-    const uint ib = t & 7u;
-    const float d = glm53_h2f(uint(U16(b).v[0]));
-    const u16vec4 qv = I2U16x4(b + 2u + 8u * ib).v[0];
-    const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-    const float db0 = d * float(2u * (scb & 0xfu) + 1u);
-    const float db1 = d * float(2u * (scb >> 4u) + 1u);
-    float s0a = 0.0, s1a = 0.0, s2a = 0.0, s3a = 0.0;
-    float s0b = 0.0, s1b = 0.0, s2b = 0.0, s3b = 0.0;
-    [[unroll]] for (uint l = 0u; l < 4u; l++) {
-        const uint q = uint(qv[l]);
-        const uint g = q & 511u;
-        const uint s7 = q >> 9u;
-        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
-        const uint p = (gum4_iq2xs_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-        const uint sq = (signs & 0x55u) | ((signs & 0xaau) << 15u);
-        const uvec2 ulo = gum4_iq2_4lut[p & 0xffu] ^ (uvec2(sq << 15u, sq << 13u) & 0x80008000u);
-        const uvec2 uhi = gum4_iq2_4lut[p >> 8u]   ^ (uvec2(sq << 11u, sq << 9u)  & 0x80008000u);
-        const vec4 wlo = vec4(unpackHalf2x16(ulo.x), unpackHalf2x16(ulo.y));
-        const vec4 whi = vec4(unpackHalf2x16(uhi.x), unpackHalf2x16(uhi.y));
-        const uint64_t loff = toff + 32u * l;
-        const float e0 = dot(wlo, F32x4(x0 + loff).v[0]) + dot(whi, F32x4(x0 + loff + 16u).v[0]);
-        const float e1 = dot(wlo, F32x4(x1 + loff).v[0]) + dot(whi, F32x4(x1 + loff + 16u).v[0]);
-        if (l < 2u) {
-            s0a += e0; s1a += e1;
-            if (cnt > 2u) s2a += dot(wlo, F32x4(x2 + loff).v[0]) + dot(whi, F32x4(x2 + loff + 16u).v[0]);
-            if (cnt > 3u) s3a += dot(wlo, F32x4(x3 + loff).v[0]) + dot(whi, F32x4(x3 + loff + 16u).v[0]);
-        } else {
-            s0b += e0; s1b += e1;
-            if (cnt > 2u) s2b += dot(wlo, F32x4(x2 + loff).v[0]) + dot(whi, F32x4(x2 + loff + 16u).v[0]);
-            if (cnt > 3u) s3b += dot(wlo, F32x4(x3 + loff).v[0]) + dot(whi, F32x4(x3 + loff + 16u).v[0]);
-        }
-    }
-    d0 = db0 * s0a + db1 * s0b; d1 = db0 * s1a + db1 * s1b;
-    if (cnt > 2u) d2 = db0 * s2a + db1 * s2b;
-    if (cnt > 3u) d3 = db0 * s3a + db1 * s3b;
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq1_s)
     const uint64_t b = row + uint64_t(t >> 3u) * 50u;
     const uint ib = t & 7u;
@@ -595,57 +538,8 @@ void gum4_iq_dot_m_f32(uint64_t row, uint t, uint cnt, uint64_t x0, uint64_t x1,
     if (cnt > 3u) d3 = fma(dl1, s3a, dl2 * s3b);
 #endif
 }
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
-void gum4_iq2s_dot_m(uint64_t row, uint t, uint cnt, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
-                     inout float a0, inout float a1, inout float a2, inout float a3) {
-    const uint64_t toff = uint64_t(t) * 128u;
-    const uint64_t b = row + uint64_t(t >> 3u) * 82u;
-    const uint ib = t & 7u;
-    const float d = glm53_h2f(uint(U16(b).v[0]));
-    const uint qs = uint(U16(b + 2u).v[2u * ib]) | (uint(U16(b + 2u).v[2u * ib + 1u]) << 16u);
-    const uint sg = uint(U16(b + 34u).v[2u * ib]) | (uint(U16(b + 34u).v[2u * ib + 1u]) << 16u);
-    const uint hs = uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u));
-    const uint scb = uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u));
-    const float db0 = d * (0.5 + float(scb & 0xfu)) * 0.25;
-    const float db1 = d * (0.5 + float((scb >> 4u) & 0xfu)) * 0.25;
-    float s0a = 0.0, s1a = 0.0, s2a = 0.0, s3a = 0.0;
-    float s0b = 0.0, s1b = 0.0, s2b = 0.0, s3b = 0.0;
-    [[unroll]] for (uint l = 0u; l < 4u; l++) {
-        const uint g = ((qs >> (8u * l)) & 0xffu) | (((hs & 0xffu) << (8u - 2u * l)) & 0x300u);
-        const uint signs = (sg >> (8u * l)) & 0xffu;
-        const uint lo = glm53_iq2s_grid[2u * g];
-        const uint hi = glm53_iq2s_grid[2u * g + 1u];
-        const vec4 wlo = vec4(
-            (signs & 1u) != 0u ? -float(lo & 0xffu) : float(lo & 0xffu),
-            (signs & 2u) != 0u ? -float((lo >> 8u) & 0xffu) : float((lo >> 8u) & 0xffu),
-            (signs & 4u) != 0u ? -float((lo >> 16u) & 0xffu) : float((lo >> 16u) & 0xffu),
-            (signs & 8u) != 0u ? -float(lo >> 24u) : float(lo >> 24u)
-        );
-        const vec4 whi = vec4(
-            (signs & 16u) != 0u ? -float(hi & 0xffu) : float(hi & 0xffu),
-            (signs & 32u) != 0u ? -float((hi >> 8u) & 0xffu) : float((hi >> 8u) & 0xffu),
-            (signs & 64u) != 0u ? -float((hi >> 16u) & 0xffu) : float((hi >> 16u) & 0xffu),
-            (signs & 128u) != 0u ? -float(hi >> 24u) : float(hi >> 24u)
-        );
-        const uint64_t loff = toff + 32u * l;
-        const float e0 = dot(wlo, F32x4(x0 + loff).v[0]) + dot(whi, F32x4(x0 + loff + 16u).v[0]);
-        const float e1 = dot(wlo, F32x4(x1 + loff).v[0]) + dot(whi, F32x4(x1 + loff + 16u).v[0]);
-        if (l < 2u) { s0a += e0; s1a += e1; } else { s0b += e0; s1b += e1; }
-        if (cnt > 2u) {
-            const float e2 = dot(wlo, F32x4(x2 + loff).v[0]) + dot(whi, F32x4(x2 + loff + 16u).v[0]);
-            if (l < 2u) s2a += e2; else s2b += e2;
-        }
-        if (cnt > 3u) {
-            const float e3 = dot(wlo, F32x4(x3 + loff).v[0]) + dot(whi, F32x4(x3 + loff + 16u).v[0]);
-            if (l < 2u) s3a += e3; else s3b += e3;
-        }
-    }
-    a0 += db0 * s0a + db1 * s0b; a1 += db0 * s1a + db1 * s1b;
-    if (cnt > 2u) a2 += db0 * s2a + db1 * s2b;
-    if (cnt > 3u) a3 += db0 * s3a + db1 * s3b;
-}
 #endif
-#if !defined(KERNEL_inkling2_moe_gu_m4_q8_0)
+#if !defined(KERNEL_inkling2_moe_gu_m4_q8_0) && !defined(GUM4_IQ2)
 void gum4_dot_task(uint64_t row, uint t, uint cnt, uint64_t x_rows[8], inout float acc[8]) {
     const uint64_t toff = uint64_t(t) * 128u;
 #if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs)
@@ -670,77 +564,6 @@ void gum4_dot_task(uint64_t row, uint t, uint cnt, uint64_t x_rows[8], inout flo
         }
     }
     for (uint m = 0u; m < cnt; m++) acc[m] += db * s[m];
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
-    const uint64_t b = row + uint64_t(t >> 3u) * 74u;
-    const uint ib = t & 7u;
-    const float d = glm53_h2f(uint(U16(b).v[0]));
-    const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-    const float db0 = d * (0.5 + float(scb & 0xfu)) * 0.25;
-    const float db1 = d * (0.5 + float(scb >> 4u)) * 0.25;
-    float s0[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    float s1[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    [[unroll]] for (uint l = 0u; l < 4u; l++) {
-        const uint q = uint(U16(b + 2u).v[4u * ib + l]);
-        const uint g = q & 511u;
-        const uint s7 = q >> 9u;
-        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
-        const uint lo = glm53_iq2xs_grid[2u * g];
-        const uint hi = glm53_iq2xs_grid[2u * g + 1u];
-        const vec4 wlo = vec4(
-            (signs & 1u) != 0u ? -float(lo & 0xffu) : float(lo & 0xffu),
-            (signs & 2u) != 0u ? -float((lo >> 8u) & 0xffu) : float((lo >> 8u) & 0xffu),
-            (signs & 4u) != 0u ? -float((lo >> 16u) & 0xffu) : float((lo >> 16u) & 0xffu),
-            (signs & 8u) != 0u ? -float(lo >> 24u) : float(lo >> 24u)
-        );
-        const vec4 whi = vec4(
-            (signs & 16u) != 0u ? -float(hi & 0xffu) : float(hi & 0xffu),
-            (signs & 32u) != 0u ? -float((hi >> 8u) & 0xffu) : float((hi >> 8u) & 0xffu),
-            (signs & 64u) != 0u ? -float((hi >> 16u) & 0xffu) : float((hi >> 16u) & 0xffu),
-            (signs & 128u) != 0u ? -float(hi >> 24u) : float(hi >> 24u)
-        );
-        for (uint m = 0u; m < cnt; m++) {
-            const uint64_t xp = x_rows[m] + toff + 32u * l;
-            const float e = dot(wlo, F32x4(xp).v[0]) + dot(whi, F32x4(xp + 16u).v[0]);
-            if (l < 2u) s0[m] += e; else s1[m] += e;
-        }
-    }
-    for (uint m = 0u; m < cnt; m++) acc[m] += db0 * s0[m] + db1 * s1[m];
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
-    const uint64_t b = row + uint64_t(t >> 3u) * 82u;
-    const uint ib = t & 7u;
-    const float d = glm53_h2f(uint(U16(b).v[0]));
-    const uint qs = uint(U16(b + 2u).v[2u * ib]) | (uint(U16(b + 2u).v[2u * ib + 1u]) << 16u);
-    const uint sg = uint(U16(b + 34u).v[2u * ib]) | (uint(U16(b + 34u).v[2u * ib + 1u]) << 16u);
-    const uint hs = uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u));
-    const uint scb = uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u));
-    const float db0 = d * (0.5 + float(scb & 0xfu)) * 0.25;
-    const float db1 = d * (0.5 + float((scb >> 4u) & 0xfu)) * 0.25;
-    float s0[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    float s1[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    [[unroll]] for (uint l = 0u; l < 4u; l++) {
-        const uint g = ((qs >> (8u * l)) & 0xffu) | (((hs & 0xffu) << (8u - 2u * l)) & 0x300u);
-        const uint signs = (sg >> (8u * l)) & 0xffu;
-        const uint lo = glm53_iq2s_grid[2u * g];
-        const uint hi = glm53_iq2s_grid[2u * g + 1u];
-        const vec4 wlo = vec4(
-            (signs & 1u) != 0u ? -float(lo & 0xffu) : float(lo & 0xffu),
-            (signs & 2u) != 0u ? -float((lo >> 8u) & 0xffu) : float((lo >> 8u) & 0xffu),
-            (signs & 4u) != 0u ? -float((lo >> 16u) & 0xffu) : float((lo >> 16u) & 0xffu),
-            (signs & 8u) != 0u ? -float(lo >> 24u) : float(lo >> 24u)
-        );
-        const vec4 whi = vec4(
-            (signs & 16u) != 0u ? -float(hi & 0xffu) : float(hi & 0xffu),
-            (signs & 32u) != 0u ? -float((hi >> 8u) & 0xffu) : float((hi >> 8u) & 0xffu),
-            (signs & 64u) != 0u ? -float((hi >> 16u) & 0xffu) : float((hi >> 16u) & 0xffu),
-            (signs & 128u) != 0u ? -float(hi >> 24u) : float(hi >> 24u)
-        );
-        for (uint m = 0u; m < cnt; m++) {
-            const uint64_t xp = x_rows[m] + toff + 32u * l;
-            const float e = dot(wlo, F32x4(xp).v[0]) + dot(whi, F32x4(xp + 16u).v[0]);
-            if (l < 2u) s0[m] += e; else s1[m] += e;
-        }
-    }
-    for (uint m = 0u; m < cnt; m++) acc[m] += db0 * s0[m] + db1 * s1[m];
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq1_s)
     const uint64_t b = row + uint64_t(t >> 3u) * 50u;
     const uint ib = t & 7u;
@@ -810,7 +633,7 @@ void gum4_dot_task(uint64_t row, uint t, uint cnt, uint64_t x_rows[8], inout flo
 }
 #endif
 
-#if !defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) && !defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) && \
+#if !defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) && !defined(GUM4_IQ2) && \
     !defined(KERNEL_inkling2_moe_gu_m4_iq1_s) && !defined(KERNEL_inkling2_moe_gu_m4_iq1_m)
 float gum4_dot_single(uint64_t row, uint t, in vec4 xv[8]) {
 #if defined(KERNEL_inkling2_moe_gu_m4_q8_0)
@@ -862,6 +685,10 @@ void main() {
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
     gum4_iq2xs_p[li] = i2_iq2xs_grid_p[li];
     gum4_iq2_4lut[li] = i2_iq2_4lut_entry(li);
+#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
+    gum4_iq2s_p[li] = i2_iq2s_grid_p[li];
+    gum4_iq2s_p[li + 256u] = i2_iq2s_grid_p[li + 256u];
+    gum4_iq2_4lut[li] = i2_iq2_4lut_entry(li);
 #elif defined(KERNEL_inkling2_moe_gu_m4_iq1_s) || defined(KERNEL_inkling2_moe_gu_m4_iq1_m)
     [[unroll]] for (uint k = 0u; k < 1024u; k += 256u) {
         gum4_iq1s_p[k + li] = i2_iq1s_grid_p[k + li];
@@ -882,7 +709,107 @@ void main() {
     const float lb = arg_f32(13);
     const float sc = arg_u32(11) != 0u ? F32(arg(5)).v[e] : 1.0;
 
-#if defined(KERNEL_inkling2_moe_gu_m4_nvfp4)
+#if defined(GUM4_IQ2)
+    // IQ2_XS / IQ2_S: 4 groups of 8 lanes a subgroup over tasks (72 / 8 = 9
+    // exact steps at KK = 2304) and GUM4_IQ2_CH (gate, up) pairs a group, so
+    // 32 * GUM4_IQ2_CH channels a workgroup (GateGrid). A lane decodes its
+    // rows' codes of a task once through the shared tables and reuses them for
+    // every token of the tile, and each token's activation slice for all its
+    // rows. Every token runs the one-token order (that of the decode kernel),
+    // so its result does not depend on the tile width.
+    if (ff == 0u || tasks == 0u) return;
+    const uint group = gl_SubgroupInvocationID >> 3u;
+    const uint lane_t = gl_SubgroupInvocationID & 7u;
+    const uint j_sg = (gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u) * GUM4_IQ2_CH;
+    if (j_sg >= ff) return;
+    const uint j0 = j_sg + group * GUM4_IQ2_CH;
+    uint64_t rows[GUM4_IQ2_ROWS];
+    [[unroll]] for (uint c = 0u; c < GUM4_IQ2_CH; c++) {
+        const uint jr = min(j0 + c, ff - 1u);
+        rows[2u * c] = w_exp + uint64_t(jr) * uint64_t(row_bytes);
+        rows[2u * c + 1u] = w_exp + uint64_t(ff + jr) * uint64_t(row_bytes);
+    }
+    const uint cm = min(cnt, 8u);
+    float a[8][GUM4_IQ2_ROWS];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        [[unroll]] for (uint r = 0u; r < GUM4_IQ2_ROWS; r++) a[m][r] = 0.0;
+    }
+    for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
+        const uint t = t0 + lane_t;
+        const uint tr = min(t, tasks - 1u);
+        const uint ib = tr & 7u;
+        uvec4 w[GUM4_IQ2_ROWS][4];
+        float d[GUM4_IQ2_ROWS], sa[GUM4_IQ2_ROWS], sb[GUM4_IQ2_ROWS];
+        [[unroll]] for (uint r = 0u; r < GUM4_IQ2_ROWS; r++) {
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
+            const uint64_t b = rows[r] + uint64_t(tr >> 3u) * 74u;
+            const u16vec4 qv = I2U16x4(b + 2u + 8u * ib).v[0];
+            const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+#else
+            const uint64_t b = rows[r] + uint64_t(tr >> 3u) * 82u;
+            const uint qs = pack32(I2U16x2(b + 2u + 4u * ib).v[0]);
+            const uint sg = pack32(I2U16x2(b + 34u + 4u * ib).v[0]);
+            const uint hs = uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u));
+            const uint scb = uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u));
+#endif
+            d[r] = glm53_h2f(uint(U16(b).v[0]));
+            sa[r] = float(2u * (scb & 0xfu) + 1u);
+            sb[r] = float(2u * ((scb >> 4u) & 0xfu) + 1u);
+            [[unroll]] for (uint l = 0u; l < 4u; l++) {
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xs)
+                const uint q = uint(qv[l]);
+                const uint g = q & 511u;
+                const uint s7 = q >> 9u;
+                const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
+                const uint p = (gum4_iq2xs_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
+#else
+                const uint g = ((qs >> (8u * l)) & 0xffu) | (((hs & 0xffu) << (8u - 2u * l)) & 0x300u);
+                const uint signs = (sg >> (8u * l)) & 0xffu;
+                const uint p = (gum4_iq2s_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
+#endif
+                const uint sq = (signs & 0x55u) | ((signs & 0xaau) << 15u);
+                w[r][l] = uvec4(gum4_iq2_4lut[p & 0xffu] ^ (uvec2(sq << 15u, sq << 13u) & 0x80008000u),
+                                gum4_iq2_4lut[p >> 8u] ^ (uvec2(sq << 11u, sq << 9u) & 0x80008000u));
+            }
+        }
+        [[unroll]] for (uint m = 0u; m < 8u; m++) {
+            if (m < cm) {
+                const uint64_t xt = x_base + (uint64_t(gum4_xoff[m]) + uint64_t(tr) * 32u) * 4u;
+                float s0[GUM4_IQ2_ROWS], s1[GUM4_IQ2_ROWS];
+                [[unroll]] for (uint r = 0u; r < GUM4_IQ2_ROWS; r++) { s0[r] = 0.0; s1[r] = 0.0; }
+                [[unroll]] for (uint l = 0u; l < 4u; l++) {
+                    const vec4 xa = F32x4(xt + 32u * l).v[0];
+                    const vec4 xb = F32x4(xt + 32u * l + 16u).v[0];
+                    [[unroll]] for (uint r = 0u; r < GUM4_IQ2_ROWS; r++) {
+                        const vec2 w01 = unpackHalf2x16(w[r][l].x), w23 = unpackHalf2x16(w[r][l].y);
+                        const vec2 w45 = unpackHalf2x16(w[r][l].z), w67 = unpackHalf2x16(w[r][l].w);
+                        const float v = fma(w01.x, xa.x, fma(w01.y, xa.y, fma(w23.x, xa.z, w23.y * xa.w)))
+                                      + fma(w45.x, xb.x, fma(w45.y, xb.y, fma(w67.x, xb.z, w67.y * xb.w)));
+                        if (l < 2u) s0[r] += v; else s1[r] += v;
+                    }
+                }
+                if (t < tasks) {
+                    [[unroll]] for (uint r = 0u; r < GUM4_IQ2_ROWS; r++) {
+                        a[m][r] += d[r] * (sa[r] * s0[r] + sb[r] * s1[r]);
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        if (m < cm) {
+            [[unroll]] for (uint r = 0u; r < GUM4_IQ2_ROWS; r++) a[m][r] = gum4_sum8(a[m][r]);
+            if (lane_t == 0u) {
+                [[unroll]] for (uint c = 0u; c < GUM4_IQ2_CH; c++) {
+                    if (j0 + c < ff) {
+                        gum4_store(gum4_rks[m], ff, j0 + c, a[m][2u * c], a[m][2u * c + 1u], sc, beta, lb);
+                    }
+                }
+            }
+        }
+    }
+    return;
+#elif defined(KERNEL_inkling2_moe_gu_m4_nvfp4)
     // Pure-ALU SWAR E2M1 + UE4M3 over full 64-element NVFP4 blocks: 16 pairs/sg (2 lanes/pair)
     // x 2 subgroups (64 threads/WG) = 32 pairs/WG -> 36/2 = 18 exact waves, 1x sw load, 1 shuffle!
     const uint pair_in_sg = gl_SubgroupInvocationID >> 1u;
@@ -1094,7 +1021,7 @@ void main() {
         return;
     }
 #else
-#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) || \
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || \
     defined(KERNEL_inkling2_moe_gu_m4_iq1_s) || defined(KERNEL_inkling2_moe_gu_m4_iq1_m)
     // 4 (gate, up) pairs per subgroup (8 lanes/pair = 32 rows/WG): subgroup-uniform guards keep XOR reductions converged.
     if (ff == 0u || tasks == 0u) return;
@@ -1337,48 +1264,6 @@ void main() {
             }
         }
         return;
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_s)
-    } else if (cnt <= 4u) {
-        const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
-        const uint64_t xr1 = x_base + uint64_t(gum4_xoff[1]) * 4u;
-        const uint64_t xr2 = cnt > 2u ? x_base + uint64_t(gum4_xoff[2]) * 4u : xr0;
-        const uint64_t xr3 = cnt > 3u ? x_base + uint64_t(gum4_xoff[3]) * 4u : xr0;
-        float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
-        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            const uint64_t w_row = pass == 0u ? w_gate : w_up;
-            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-            for (uint t = lane_t; t < tasks; t += 8u) {
-                gum4_iq2s_dot_m(w_row, t, cnt, xr0, xr1, xr2, xr3, a0, a1, a2, a3);
-            }
-            a0 = gum4_sum8(a0); a1 = gum4_sum8(a1);
-            if (cnt > 2u) a2 = gum4_sum8(a2);
-            if (cnt > 3u) a3 = gum4_sum8(a3);
-            if (pass == 0u) { g0 = a0; g1 = a1; g2 = a2; g3 = a3; }
-            else if (lane_t == 0u) {
-                gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
-                gum4_store(gum4_rks[1], ff, j, g1, a1, sc, beta, lb);
-                if (cnt > 2u) gum4_store(gum4_rks[2], ff, j, g2, a2, sc, beta, lb);
-                if (cnt > 3u) gum4_store(gum4_rks[3], ff, j, g3, a3, sc, beta, lb);
-            }
-        }
-        return;
-    } else {
-        uint64_t x_rows[8];
-        for (uint m = 0u; m < cnt; m++) x_rows[m] = x_base + uint64_t(gum4_xoff[m]) * 4u;
-        float ag[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        float au[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for (uint t = lane_t; t < tasks; t += 8u) {
-            gum4_dot_task(w_gate, t, cnt, x_rows, ag);
-            gum4_dot_task(w_up, t, cnt, x_rows, au);
-        }
-        for (uint m = 0u; m < cnt; m++) {
-            ag[m] = gum4_sum8(ag[m]);
-            au[m] = gum4_sum8(au[m]);
-        }
-        if (lane_t == 0u) {
-            for (uint m = 0u; m < cnt; m++) gum4_store(gum4_rks[m], ff, j, ag[m], au[m], sc, beta, lb);
-        }
-        return;
 #else
     } else {
         uint64_t x_rows[8];
@@ -1439,8 +1324,6 @@ void main() {
 #define DM4_TYPE GLM53_MXFP4
 #elif defined(KERNEL_inkling2_moe_down_m4_nvfp4)
 #define DM4_TYPE GLM53_NVFP4
-#elif defined(KERNEL_inkling2_moe_down_m4_q2_0)
-#define DM4_TYPE GLM53_Q2_0
 #elif defined(KERNEL_inkling2_moe_down_m4_iq2_xs)
 #define DM4_TYPE GLM53_IQ2_XS
 #elif defined(KERNEL_inkling2_moe_down_m4_iq3_xxs)
@@ -1469,9 +1352,6 @@ float dm4_sum8(float v) {
 
 shared uint dm4_rks[8];
 shared uint dm4_xoff[8];
-#if defined(KERNEL_inkling2_moe_down_m4_q2_0)
-shared uvec2 dm4_q2_lut[256];
-#endif
 
 void main() {
     const uint tile_id = gl_WorkGroupID.y;
@@ -1485,9 +1365,6 @@ void main() {
     const uint KK = arg_u32(7);
     const uint row_bytes = arg_u32(8);
 
-#if defined(KERNEL_inkling2_moe_down_m4_q2_0)
-    dm4_q2_lut[gl_LocalInvocationIndex] = i2_q2_4lut_entry(gl_LocalInvocationIndex);
-#endif
     if (gl_LocalInvocationIndex < cnt) {
         const uint rk = U32(arg(2)).v[start + gl_LocalInvocationIndex];
         dm4_rks[gl_LocalInvocationIndex] = rk;
@@ -1760,87 +1637,6 @@ void main() {
         return;
     }
 #else
-#if defined(KERNEL_inkling2_moe_down_m4_q2_0)
-    // 8 rows per subgroup (4 lanes/row): pure-F32 streaming-X with 2 KB shared LUT
-    // and workgroup-uniform guards keeping all XOR reductions converged.
-    if (H == 0u || tasks == 0u) return;
-    const uint row_in_sg = gl_SubgroupInvocationID >> 2u;
-    const uint lane_t = gl_SubgroupInvocationID & 3u;
-    const uint n = gl_WorkGroupID.x * 64u + gl_SubgroupID * 8u + row_in_sg;
-    const uint nr = min(n, H - 1u);
-    const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(nr)) * uint64_t(row_bytes);
-    if (cnt <= 4u) {
-        const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
-        const uint64_t xr1 = cnt > 1u ? x_base + uint64_t(dm4_xoff[1]) * 4u : xr0;
-        const uint64_t xr2 = cnt > 2u ? x_base + uint64_t(dm4_xoff[2]) * 4u : xr0;
-        const uint64_t xr3 = cnt > 3u ? x_base + uint64_t(dm4_xoff[3]) * 4u : xr0;
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
-            const uint t = t0 + lane_t;
-            const uint tr = min(t, tasks - 1u);
-            const uint64_t toff = uint64_t(tr) * 128u;
-            const uint64_t b = w_row + uint64_t(tr >> 1u) * 18u;
-            const float d = glm53_h2f(uint(U16(b).v[0]));
-            const u16vec4 qv = I2U16x4(b + 2u + 8u * (tr & 1u)).v[0];
-            float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-            [[unroll]] for (uint i = 0u; i < 4u; i++) {
-                const uint pair = uint(qv[i]);
-                const uvec2 ulo = dm4_q2_lut[pair & 0xffu], uhi = dm4_q2_lut[pair >> 8u];
-                const vec4 w0 = vec4(unpackHalf2x16(ulo.x), unpackHalf2x16(ulo.y));
-                const vec4 w1 = vec4(unpackHalf2x16(uhi.x), unpackHalf2x16(uhi.y));
-                const uint64_t loff = toff + 32u * i;
-                s0 += dot(w0, F32x4(xr0 + loff).v[0]) + dot(w1, F32x4(xr0 + loff + 16u).v[0]);
-                if (cnt > 1u) s1 += dot(w0, F32x4(xr1 + loff).v[0]) + dot(w1, F32x4(xr1 + loff + 16u).v[0]);
-                if (cnt > 2u) s2 += dot(w0, F32x4(xr2 + loff).v[0]) + dot(w1, F32x4(xr2 + loff + 16u).v[0]);
-                if (cnt > 3u) s3 += dot(w0, F32x4(xr3 + loff).v[0]) + dot(w1, F32x4(xr3 + loff + 16u).v[0]);
-            }
-            const float dd = (t < tasks) ? d : 0.0;
-            a0 = fma(dd, s0, a0);
-            if (cnt > 1u) a1 = fma(dd, s1, a1);
-            if (cnt > 2u) a2 = fma(dd, s2, a2);
-            if (cnt > 3u) a3 = fma(dd, s3, a3);
-        }
-        a0 = dm4_sum4(a0);
-        if (cnt > 1u) a1 = dm4_sum4(a1);
-        if (cnt > 2u) a2 = dm4_sum4(a2);
-        if (cnt > 3u) a3 = dm4_sum4(a3);
-        if (lane_t == 0u && n < H) {
-            F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
-            if (cnt > 1u) F32(arg(5)).v[dm4_rks[1] * H + n] = a1;
-            if (cnt > 2u) F32(arg(5)).v[dm4_rks[2] * H + n] = a2;
-            if (cnt > 3u) F32(arg(5)).v[dm4_rks[3] * H + n] = a3;
-        }
-        return;
-    }
-    float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
-        const uint t = t0 + lane_t;
-        const uint tr = min(t, tasks - 1u);
-        const uint64_t toff = uint64_t(tr) * 128u;
-        const uint64_t b = w_row + uint64_t(tr >> 1u) * 18u;
-        const float d = glm53_h2f(uint(U16(b).v[0]));
-        const u16vec4 qv = I2U16x4(b + 2u + 8u * (tr & 1u)).v[0];
-        float s[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        [[unroll]] for (uint i = 0u; i < 4u; i++) {
-            const uint pair = uint(qv[i]);
-            const uvec2 ulo = dm4_q2_lut[pair & 0xffu], uhi = dm4_q2_lut[pair >> 8u];
-            const vec4 w0 = vec4(unpackHalf2x16(ulo.x), unpackHalf2x16(ulo.y));
-            const vec4 w1 = vec4(unpackHalf2x16(uhi.x), unpackHalf2x16(uhi.y));
-            for (uint m = 0u; m < cnt; m++) {
-                const uint64_t xp = x_base + uint64_t(dm4_xoff[m]) * 4u + toff + 32u * i;
-                s[m] += dot(w0, F32x4(xp).v[0]) + dot(w1, F32x4(xp + 16u).v[0]);
-            }
-        }
-        const float dd = (t < tasks) ? d : 0.0;
-        for (uint m = 0u; m < cnt; m++) a[m] = fma(dd, s[m], a[m]);
-    }
-    for (uint m = 0u; m < cnt; m++) a[m] = dm4_sum4(a[m]);
-    if (lane_t == 0u && n < H) {
-        for (uint m = 0u; m < cnt; m++) {
-            F32(arg(5)).v[dm4_rks[m] * H + n] = a[m];
-        }
-    }
-#else
     // 8 rows per subgroup (4 lanes/row): for KK=1152 (tasks=36), 36/4 = 9.0 exact waves!
     const uint row_in_sg = gl_SubgroupInvocationID >> 2u;
     const uint lane_t = gl_SubgroupInvocationID & 3u;
@@ -1888,6 +1684,106 @@ void main() {
         }
     }
 #endif
+}
 #endif
+
+// ---------------------------------------------------------------------------
+// Q2_0 grouped down projection. 64 output rows a workgroup (the router's
+// indirect group count assumes it): 8 / DM4Q2_RM subgroups, eight row groups
+// a subgroup, four lanes a row group over tasks (36 / 4 = 9 exact steps at
+// KK = 1152) and DM4Q2_RM adjacent rows a row group. Each lane decodes its
+// rows' codes once a task in registers and reuses them for every token of
+// the tile, then reuses each token's activations for all its rows. The
+// token ids come straight from memory: no shared memory and no barrier.
+// Every token keeps its own accumulators in one fixed order, so a token's
+// result does not depend on the tile width.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_inkling2_moe_down_m4_q2_0)
+#ifndef DM4Q2_RM
+#define DM4Q2_RM 2u
+#endif
+
+// Branchless biased-FP16 Q2_0 decode: 0x6400 | c is the FP16 1024 + c, so
+// minus 1025 it is exactly the weight code c - 1. Word q holds sixteen 2-bit
+// codes, value v at bits 2v; the pair is (value j, value j + 8).
+f16vec2 dm4q2_pair(uint q, uint j) {
+    return uint16BitsToFloat16(unpack16(0x64006400u | ((q >> (2u * j)) & 0x00030003u)))
+           - f16vec2(1025.0);
+}
+
+void main() {
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= U32(arg(4)).v[0]) return;
+    const uvec4 tile = U32x4(arg(3)).v[tile_id];
+    const uint e = tile.x;
+    const uint start = tile.y;
+    const uint cnt = min(tile.z, 8u);
+    const uint H = arg_u32(6);
+    const uint KK = arg_u32(7);
+    const uint row_bytes = arg_u32(8);
+    const uint tasks = KK >> 5u;
+    if (cnt == 0u || H == 0u || tasks == 0u) return;
+    const uint lane_t = gl_SubgroupInvocationID & 3u;
+    const uint n0 = gl_WorkGroupID.x * 64u
+                  + (gl_SubgroupID * 8u + (gl_SubgroupInvocationID >> 2u)) * DM4Q2_RM;
+    // Rows past H read the last row: every lane stays in the shuffles.
+    uint64_t w_row[DM4Q2_RM];
+    [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
+        w_row[i] = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(min(n0 + i, H - 1u)))
+                 * uint64_t(row_bytes);
+    }
+    uint rks[8];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) rks[m] = U32(arg(2)).v[start + min(m, cnt - 1u)];
+    const uint64_t x_base = arg(0);
+    float a[8][DM4Q2_RM];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) a[m][i] = 0.0;
+    }
+    for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
+        const uint t = t0 + lane_t;
+        const uint tr = min(t, tasks - 1u);
+        const float valid = t < tasks ? 1.0 : 0.0;
+        float d[DM4Q2_RM];
+        f16vec2 wp[DM4Q2_RM][16];
+        [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
+            const uint64_t b = w_row[i] + uint64_t(tr >> 1u) * 18u;
+            d[i] = valid * glm53_h2f(uint(U16(b).v[0]));
+            const u16vec4 qv = I2U16x4(b + 2u + 8u * (tr & 1u)).v[0];
+            const uint q0 = pack32(qv.xy), q1 = pack32(qv.zw);
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                wp[i][j] = dm4q2_pair(q0, j);
+                wp[i][8u + j] = dm4q2_pair(q1, j);
+            }
+        }
+        [[unroll]] for (uint m = 0u; m < 8u; m++) {
+            if (m < cnt) {
+                const uint64_t xt = x_base + (uint64_t(rks[m]) * uint64_t(KK) + uint64_t(tr) * 32u) * 4u;
+                vec4 xv[8];
+                [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
+                [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
+                    // Same order as the decode kernel's ds_q2_0_dot.
+                    float s = 0.0;
+                    [[unroll]] for (uint w = 0u; w < 2u; w++) {
+                        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                            const f16vec2 p = wp[i][8u * w + j];
+                            s = fma(float(p.x), xv[4u * w + (j >> 2u)][j & 3u], s);
+                            s = fma(float(p.y), xv[4u * w + 2u + (j >> 2u)][j & 3u], s);
+                        }
+                    }
+                    a[m][i] = fma(d[i], s, a[m][i]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        if (m < cnt) {
+            [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
+                float v = a[m][i];
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 1u);
+                if (lane_t == 0u && n0 + i < H) F32(arg(5)).v[rks[m] * H + n0 + i] = v;
+            }
+        }
+    }
 }
 #endif

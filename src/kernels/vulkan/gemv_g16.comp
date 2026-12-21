@@ -1321,3 +1321,176 @@ void main() {
     }
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// IQ4_XS GEMV for G13..G16 (m = 1..=8, K % 256 == 0, x_row_stride % 4 == 0,
+// row_bytes == K / 256 * 136, 4-byte aligned weights): one weight read for
+// a whole verify round, where the generic kernel stops at four rows.
+//
+// 128 threads/WG (4 subgroups), 8 lanes per output row and IQ4XS_R weight
+// rows per thread (4 * IQ4XS_R rows/subgroup):
+// - Lane l takes 32-value sub-block l of every 136-byte block: one 8-byte
+//   header load (d, scales_h, scales_l) and one 16-byte code load a row, so
+//   the eight lanes of a row read each block whole.
+// - Each F32x4 activation load feeds IQ4XS_R weight rows, in chunks of at
+//   most four activation rows so that m = 5..8 stays in registers.
+// - Codes look up ggml's kvalues_iq4nl in a 16-float shared table: every
+//   entry has its own bank, so a subgroup's lookups never conflict.
+// - A sub-block sums its 32 code * x products in one fixed order and scales
+//   once (acc = fma(dl, s, acc)): every row is bit-identical across
+//   m = 1..=8 and across rows per thread.
+// Rows a thread and activation chunk per m come from a sweep on M4 (G16G,
+// 2304 x 201088 LM head, 2026-12-21): m = 1..8 take 2.39, 2.75, 3.61, 4.37,
+// 5.45, 5.53, 6.47, 7.71 ms, where glm53_gemv_iq4_xs took 8.63 ms at m = 1
+// and 20.5 ms at m = 8 (two four-row reads).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_g16_gemv_iq4_xs_m1)
+#define IQ4XS_M 1u
+#define IQ4XS_C 1u
+#define IQ4XS_R 4u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m2)
+#define IQ4XS_M 2u
+#define IQ4XS_C 2u
+#define IQ4XS_R 4u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m3)
+#define IQ4XS_M 3u
+#define IQ4XS_C 3u
+#define IQ4XS_R 2u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m4)
+#define IQ4XS_M 4u
+#define IQ4XS_C 4u
+#define IQ4XS_R 2u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m5)
+#define IQ4XS_M 5u
+#define IQ4XS_C 4u
+#define IQ4XS_R 2u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m6)
+#define IQ4XS_M 6u
+#define IQ4XS_C 4u
+#define IQ4XS_R 4u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m7)
+#define IQ4XS_M 7u
+#define IQ4XS_C 4u
+#define IQ4XS_R 4u
+#elif defined(KERNEL_g16_gemv_iq4_xs_m8)
+#define IQ4XS_M 8u
+#define IQ4XS_C 4u
+#define IQ4XS_R 4u
+#endif
+
+#ifdef IQ4XS_M
+shared float g16_iq4_kv[16];
+
+void main() {
+    // The table first, before any early return, so every thread meets the barrier.
+    if (gl_LocalInvocationIndex < 16u) {
+        g16_iq4_kv[gl_LocalInvocationIndex] = glm53_iq4nl_value(gl_LocalInvocationIndex);
+    }
+    barrier();
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint rows_per_tg = 16u * IQ4XS_R;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint n0 = (tg * 4u + gl_SubgroupID) * (4u * IQ4XS_R);
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 3u;
+    const uint l = lane & 7u;
+    const uint n_base = n0 + grp * IQ4XS_R;
+    uint64_t w_rows[IQ4XS_R];
+    [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+        w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
+    }
+    const uint64_t x_lane = X
+        + 4u * (uint64_t(min(n_base, N - 1u) / x_group) * uint64_t(K) + uint64_t(32u * l));
+    const uint x_stride_v4 = x_row_stride >> 2u;
+    const uint nb = K >> 8u;
+    const uint lsh = 4u * l;
+    const uint hsh = 16u + 2u * l;
+
+    float acc[IQ4XS_R][IQ4XS_M];
+    [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+        [[unroll]] for (uint i = 0u; i < IQ4XS_M; i++) acc[r][i] = 0.0;
+    }
+    for (uint b = 0u; b < nb; b++) {
+        uvec4 qs[IQ4XS_R];
+        float dl[IQ4XS_R];
+        [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+            const uint64_t blk = w_rows[r] + uint64_t(b) * 136u;
+            const uvec2 hd = U32x2(blk).v[0];
+            qs[r] = U32x4(blk + 8u + 16u * l).v[0];
+            const uint ls = ((hd.y >> lsh) & 0xfu) | (((hd.x >> hsh) & 3u) << 4u);
+            dl[r] = g16_pmul(glm53_h2f(hd.x & 0xffffu), float(int(ls) - 32));
+        }
+        const uint64_t xb = x_lane + uint64_t(b) * 1024u;
+        float s[IQ4XS_R][IQ4XS_M];
+        [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+            [[unroll]] for (uint i = 0u; i < IQ4XS_M; i++) s[r][i] = 0.0;
+        }
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            // Low nibbles of code word c: values 4c..4c+3 of the sub-block,
+            // then its high nibbles: values 16+4c..16+4c+3.
+            [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+                vec4 kv[IQ4XS_R];
+                [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+                    const uint q = qs[r][c] >> (4u * half_i);
+                    kv[r] = vec4(g16_iq4_kv[q & 0xfu], g16_iq4_kv[(q >> 8u) & 0xfu],
+                                 g16_iq4_kv[(q >> 16u) & 0xfu], g16_iq4_kv[(q >> 24u) & 0xfu]);
+                }
+                [[unroll]] for (uint i0 = 0u; i0 < IQ4XS_M; i0 += IQ4XS_C) {
+                    vec4 xv[IQ4XS_C];
+                    [[unroll]] for (uint k = 0u; k < IQ4XS_C; k++) {
+                        if (i0 + k < IQ4XS_M) {
+                            xv[k] = F32x4(xb).v[(i0 + k) * x_stride_v4 + 4u * half_i + c];
+                        }
+                    }
+                    [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+                        [[unroll]] for (uint k = 0u; k < IQ4XS_C; k++) {
+                            if (i0 + k < IQ4XS_M) {
+                                const uint i = i0 + k;
+                                s[r][i] = g16_pfma(kv[r].x, xv[k].x, s[r][i]);
+                                s[r][i] = g16_pfma(kv[r].y, xv[k].y, s[r][i]);
+                                s[r][i] = g16_pfma(kv[r].z, xv[k].z, s[r][i]);
+                                s[r][i] = g16_pfma(kv[r].w, xv[k].w, s[r][i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+            [[unroll]] for (uint i = 0u; i < IQ4XS_M; i++) acc[r][i] = g16_pfma(dl[r], s[r][i], acc[r][i]);
+        }
+    }
+    const uint64_t Y = arg(5u + set);
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    float out_v[IQ4XS_R][IQ4XS_M];
+    [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+        [[unroll]] for (uint i = 0u; i < IQ4XS_M; i++) out_v[r][i] = g16_reduce8(acc[r][i]);
+    }
+    if (l == 0u) {
+        [[unroll]] for (uint r = 0u; r < IQ4XS_R; r++) {
+            if (n_base + r < N) {
+                [[unroll]] for (uint i = 0u; i < IQ4XS_M; i++) {
+                    F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + r))).v[0] = out_v[r][i];
+                }
+            }
+        }
+    }
+}
+#endif
