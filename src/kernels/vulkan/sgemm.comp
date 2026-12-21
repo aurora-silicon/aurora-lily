@@ -24,11 +24,11 @@
 #if defined(KERNEL_sgemm_mxfp4) || defined(KERNEL_sgemm_nvfp4) || \
     defined(KERNEL_sgemm_q2_0) || defined(KERNEL_sgemm_iq2_xs) || \
     defined(KERNEL_sgemm_iq3_xxs) || defined(KERNEL_sgemm_iq1_s) || \
-    defined(KERNEL_sgemm_iq4_xs) || \
+    defined(KERNEL_sgemm_iq1_m) || defined(KERNEL_sgemm_iq4_xs) || \
     defined(KERNEL_sgemm_moe_mxfp4) || defined(KERNEL_sgemm_moe_nvfp4) || \
     defined(KERNEL_sgemm_moe_q2_0) || defined(KERNEL_sgemm_moe_iq2_xs) || \
     defined(KERNEL_sgemm_moe_iq3_xxs) || defined(KERNEL_sgemm_moe_iq1_s) || \
-    defined(KERNEL_sgemm_moe_iq4_xs)
+    defined(KERNEL_sgemm_moe_iq1_m) || defined(KERNEL_sgemm_moe_iq4_xs)
 #define GLM53_INKLING_TYPES
 #endif
 #include "common.glsl"
@@ -68,6 +68,8 @@
 #define SG_TYPE GLM53_IQ3_XXS
 #elif defined(KERNEL_sgemm_iq1_s) || defined(KERNEL_sgemm_moe_iq1_s)
 #define SG_TYPE GLM53_IQ1_S
+#elif defined(KERNEL_sgemm_iq1_m) || defined(KERNEL_sgemm_moe_iq1_m)
+#define SG_TYPE GLM53_IQ1_M
 #elif defined(KERNEL_sgemm_iq4_xs) || defined(KERNEL_sgemm_moe_iq4_xs)
 #define SG_TYPE GLM53_IQ4_XS
 #elif defined(KERNEL_sgemm_bf16) || defined(KERNEL_sgemm_moe_bf16)
@@ -84,13 +86,15 @@
     defined(KERNEL_sgemm_moe_mxfp4) || defined(KERNEL_sgemm_moe_nvfp4) || \
     defined(KERNEL_sgemm_moe_q2_0) || defined(KERNEL_sgemm_moe_iq2_xs) || \
     defined(KERNEL_sgemm_moe_iq3_xxs) || defined(KERNEL_sgemm_moe_iq1_s) || \
-    defined(KERNEL_sgemm_moe_iq4_xs) || defined(KERNEL_sgemm_moe_q4_k) || \
+    defined(KERNEL_sgemm_moe_iq1_m) || defined(KERNEL_sgemm_moe_iq4_xs) || \
+    defined(KERNEL_sgemm_moe_q4_k) || \
     defined(KERNEL_sgemm_moe_q6_k) || defined(KERNEL_sgemm_moe_q2_k) || \
     defined(KERNEL_sgemm_moe_q5_0) || defined(KERNEL_sgemm_moe_q5_1)
 #define SG_MOE
 #endif
 
 #ifdef SG_TYPE
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgU16x4 { u16vec4 v[]; };
 #if defined(KERNEL_sgemm_iq4_nl) || defined(KERNEL_sgemm_moe_iq4_nl)
 // IQ4_NL's value of code c: its 16 values as signed bytes, 4 a word (the
 // table of glm53_iq4nl_value, in fewer operations).
@@ -168,6 +172,28 @@ void sg_decode8(uint64_t row, uint k, out float w[8]) {
     const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
     const uint qs = uint(U16(b + 2u).v[2u * ib + (l >> 1u)]);
     const uint idx = ((qs >> (8u * (l & 1u))) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+    const uint lo = glm53_iq1s_grid[2u * idx];
+    const uint hi = glm53_iq1s_grid[2u * idx + 1u];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        w[i] = dl * (float(bitfieldExtract(int(lo), int(8u * i), 8)) + delta);
+        w[i + 4u] = dl * (float(bitfieldExtract(int(hi), int(8u * i), 8)) + delta);
+    }
+#elif defined(KERNEL_sgemm_iq1_m) || defined(KERNEL_sgemm_moe_iq1_m)
+    const uint t = k >> 5u, l = (k >> 3u) & 3u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 56u;
+    const uint ib = t & 7u;
+    const u16vec4 sv = SgU16x4(b + 48u).v[0];
+    const uint dbits = (uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0x00f0u)
+                     | ((uint(sv.z) >> 4u) & 0x0f00u) | (uint(sv.w) & 0xf000u);
+    const float d = glm53_h2f(dbits);
+    const uint sc = uint(sv[ib >> 1u]);
+    const uint sh = 6u * (ib & 1u) + (l < 2u ? 0u : 3u);
+    const float dl = d * float(2u * ((sc >> sh) & 7u) + 1u);
+    const uint qs = U32(b).v[ib];
+    const uint qh = uint(U16(b + 32u).v[ib]);
+    const uint nib = (qh >> (4u * l)) & 0xfu;
+    const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
+    const float delta = (nib & 8u) != 0u ? -0.125 : 0.125;
     const uint lo = glm53_iq1s_grid[2u * idx];
     const uint hi = glm53_iq1s_grid[2u * idx + 1u];
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
@@ -324,11 +350,11 @@ uint64_t sg_y_row(uint i) {
 #ifdef SG_MOE
 #if defined(KERNEL_sgemm_moe_iq2_xxs) || defined(KERNEL_sgemm_moe_iq2_s) || \
     defined(KERNEL_sgemm_moe_iq4_nl) || defined(KERNEL_sgemm_moe_iq2_xs) || \
-    defined(KERNEL_sgemm_moe_iq1_s) || defined(KERNEL_sgemm_moe_q2_0) || \
-    defined(KERNEL_sgemm_moe_nvfp4) || defined(KERNEL_sgemm_moe_mxfp4)
+    defined(KERNEL_sgemm_moe_iq1_s) || defined(KERNEL_sgemm_moe_iq1_m) || \
+    defined(KERNEL_sgemm_moe_q2_0) || defined(KERNEL_sgemm_moe_nvfp4) || \
+    defined(KERNEL_sgemm_moe_mxfp4)
 #define SG_REGISTER_EXPERT
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgU16x2 { u16vec2 v[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgU16x4 { u16vec4 v[]; };
 
 #define sg_iq2s_grid_p glm53_iq2s_grid_p
 #define sg_iq2xs_grid_p glm53_iq2xs_grid_p
@@ -386,7 +412,7 @@ void sg_expert_init_lut() {
     }
     sg_w[128u + li] = sg_iq2_4lut_entry(li);
     barrier();
-#elif defined(KERNEL_sgemm_moe_iq1_s)
+#elif defined(KERNEL_sgemm_moe_iq1_s) || defined(KERNEL_sgemm_moe_iq1_m)
     sg_w[li] = u16vec4(unpack16(sg_iq1s_grid_p[2u * li]), unpack16(sg_iq1s_grid_p[2u * li + 1u]));
     sg_w[256u + li] = u16vec4(unpack16(sg_iq1s_grid_p[512u + 2u * li]), unpack16(sg_iq1s_grid_p[512u + 2u * li + 1u]));
     sg_w[512u + li] = u16vec4(
@@ -508,6 +534,28 @@ void sg_expert_decode_h16(uint64_t row, uint t, out f16vec4 w16[8]) {
     const uint qs = pack32(SgU16x2(b + 2u + 4u * ib).v[0]);
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint idx = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+        const uint p = uint(sg_w[idx >> 2u][idx & 3u]);
+        w16[2u * l] = f16vec4(dl * (vec4(uint16BitsToFloat16(sg_w[512u + (p & 0xffu)])) + del));
+        w16[2u * l + 1u] = f16vec4(dl * (vec4(uint16BitsToFloat16(sg_w[512u + (p >> 8u)])) + del));
+    }
+#elif defined(KERNEL_sgemm_moe_iq1_m)
+    const uint64_t b = row + uint64_t(t >> 3u) * 56u;
+    const uint ib = t & 7u;
+    const u16vec4 sv = SgU16x4(b + 48u).v[0];
+    const uint dbits = (uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0x00f0u)
+                     | ((uint(sv.z) >> 4u) & 0x0f00u) | (uint(sv.w) & 0xf000u);
+    const float d = glm53_h2f(dbits);
+    const uint sc = uint(sv[ib >> 1u]);
+    const uint sh = 6u * (ib & 1u);
+    const float dl1 = d * float(2u * ((sc >> sh) & 7u) + 1u);
+    const float dl2 = d * float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
+    const uint qs = U32(b).v[ib];
+    const uint qh = uint(U16(b + 32u).v[ib]);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint nib = (qh >> (4u * l)) & 0xfu;
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
+        const vec4 del = vec4((nib & 8u) != 0u ? -0.125 : 0.125);
+        const float dl = l < 2u ? dl1 : dl2;
         const uint p = uint(sg_w[idx >> 2u][idx & 3u]);
         w16[2u * l] = f16vec4(dl * (vec4(uint16BitsToFloat16(sg_w[512u + (p & 0xffu)])) + del));
         w16[2u * l + 1u] = f16vec4(dl * (vec4(uint16BitsToFloat16(sg_w[512u + (p >> 8u)])) + del));

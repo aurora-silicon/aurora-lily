@@ -5,7 +5,7 @@
 // is 18 * 64, not a multiple of 256).
 //
 // Two kernel families, each in 64-row and 128-row (`_r128`) tile variants
-// across all 19 GGML weight types, with a register dot path (`inkling2_moe_dot.glsl`)
+// across all 20 GGML weight types, with a register dot path (`inkling2_moe_dot.glsl`)
 // for small single-tile experts (`rows <= dot_rows`):
 // 1. `inkling2_gemm_moe_gu_situ_<type>[_r128]`: packed `[E, 2 * ff, H]` gate+up
 //    with optional per-expert `gate_up_scale[e]` and fused SITU activation,
@@ -68,6 +68,9 @@
 #elif defined(KERNEL_inkling2_gemm_moe_gu_situ_iq1_s_r128)
 #define KERNEL_inkling2_gemm_moe_gu_situ_iq1_s
 #define GM_SUB 32u
+#elif defined(KERNEL_inkling2_gemm_moe_gu_situ_iq1_m_r128)
+#define KERNEL_inkling2_gemm_moe_gu_situ_iq1_m
+#define GM_SUB 32u
 #elif defined(KERNEL_inkling2_gemm_moe_gu_situ_iq4_xs_r128)
 #define KERNEL_inkling2_gemm_moe_gu_situ_iq4_xs
 #define GM_SUB 32u
@@ -125,6 +128,9 @@
 #elif defined(KERNEL_inkling2_gemm_moe_down_iq1_s_r128)
 #define KERNEL_inkling2_gemm_moe_down_iq1_s
 #define GM_SUB 32u
+#elif defined(KERNEL_inkling2_gemm_moe_down_iq1_m_r128)
+#define KERNEL_inkling2_gemm_moe_down_iq1_m
+#define GM_SUB 32u
 #elif defined(KERNEL_inkling2_gemm_moe_down_iq4_xs_r128)
 #define KERNEL_inkling2_gemm_moe_down_iq4_xs
 #define GM_SUB 32u
@@ -144,7 +150,7 @@
     defined(KERNEL_inkling2_gemm_moe_gu_situ_mxfp4) || defined(KERNEL_inkling2_gemm_moe_gu_situ_nvfp4) || \
     defined(KERNEL_inkling2_gemm_moe_gu_situ_q2_0) || defined(KERNEL_inkling2_gemm_moe_gu_situ_iq2_xs) || \
     defined(KERNEL_inkling2_gemm_moe_gu_situ_iq3_xxs) || defined(KERNEL_inkling2_gemm_moe_gu_situ_iq1_s) || \
-    defined(KERNEL_inkling2_gemm_moe_gu_situ_iq4_xs)
+    defined(KERNEL_inkling2_gemm_moe_gu_situ_iq1_m) || defined(KERNEL_inkling2_gemm_moe_gu_situ_iq4_xs)
 #define I2_GM_GATE_UP 1
 #define I2_GM_P 7u
 #define I2_GM_DOT_ARG 14u
@@ -203,6 +209,10 @@
 #define I2_GM_NEEDS_QUANT
 #elif defined(KERNEL_inkling2_gemm_moe_gu_situ_iq1_s) || defined(KERNEL_inkling2_gemm_moe_down_iq1_s)
 #define I2_TY_GENERIC GLM53_IQ1_S
+#define GLM53_INKLING_TYPES
+#define I2_GM_NEEDS_QUANT
+#elif defined(KERNEL_inkling2_gemm_moe_gu_situ_iq1_m) || defined(KERNEL_inkling2_gemm_moe_down_iq1_m)
+#define I2_TY_GENERIC GLM53_IQ1_M
 #define GLM53_INKLING_TYPES
 #define I2_GM_NEEDS_QUANT
 #elif defined(KERNEL_inkling2_gemm_moe_gu_situ_iq4_xs) || defined(KERNEL_inkling2_gemm_moe_down_iq4_xs)

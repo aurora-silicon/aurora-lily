@@ -37,7 +37,7 @@
     defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_nvfp4_m8_x16) || \
     defined(KERNEL_sgemm_moe_gu_situ_nvfp4_m8) || defined(KERNEL_sgemm_moe_mxfp4_m8) || \
     defined(KERNEL_sgemm_moe_iq2_xs_m8) || defined(KERNEL_sgemm_moe_iq1_s_m8) || \
-    defined(KERNEL_sgemm_moe_q2_0_m8)
+    defined(KERNEL_sgemm_moe_iq1_m_m8) || defined(KERNEL_sgemm_moe_q2_0_m8)
 #define GLM53_INKLING_TYPES
 #endif
 #include "common.glsl"
@@ -113,6 +113,9 @@
 #elif defined(KERNEL_sgemm_moe_iq1_s_m8)
 #define SGM8_IQ1_S 1
 #define SGM8_GLM53_TYPE GLM53_IQ1_S
+#elif defined(KERNEL_sgemm_moe_iq1_m_m8)
+#define SGM8_IQ1_M 1
+#define SGM8_GLM53_TYPE GLM53_IQ1_M
 #elif defined(KERNEL_sgemm_moe_q2_0_m8)
 #define SGM8_Q2_0 1
 #define SGM8_GLM53_TYPE GLM53_Q2_0
@@ -135,7 +138,7 @@
     defined(KERNEL_sgemm_moe_q6_k_m8) || defined(KERNEL_sgemm_moe_iq4_nl_m8) || \
     defined(KERNEL_sgemm_moe_iq2_xxs_m8) || defined(KERNEL_sgemm_moe_iq2_s_m8) || \
     defined(KERNEL_sgemm_moe_iq2_xs_m8) || defined(KERNEL_sgemm_moe_iq1_s_m8) || \
-    defined(KERNEL_sgemm_moe_q2_0_m8)
+    defined(KERNEL_sgemm_moe_iq1_m_m8) || defined(KERNEL_sgemm_moe_q2_0_m8)
 #define SGM8_MOE 1
 #endif
 
@@ -540,6 +543,38 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
     [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
         const uint l = 2u * kh + half_l;
         const uint idx = ((qs >> (8u * half_l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+        const uint p16 = (glm53_iq1s_grid_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+        const vec4 f0 = dl * (vec4(
+            float(bitfieldExtract(int(p16), 0, 2)),
+            float(bitfieldExtract(int(p16), 2, 2)),
+            float(bitfieldExtract(int(p16), 4, 2)),
+            float(bitfieldExtract(int(p16), 6, 2))) + vec4(delta));
+        const vec4 f1 = dl * (vec4(
+            float(bitfieldExtract(int(p16), 8, 2)),
+            float(bitfieldExtract(int(p16), 10, 2)),
+            float(bitfieldExtract(int(p16), 12, 2)),
+            float(bitfieldExtract(int(p16), 14, 2))) + vec4(delta));
+        sgm8_store_w4(dst + 8u * half_l + 0u, f16vec4(f0), w2_16);
+        sgm8_store_w4(dst + 8u * half_l + 4u, f16vec4(f1), w2_16);
+        max_w_bits = max(max_w_bits, max(sgm8_vec4_max_bits(f0), sgm8_vec4_max_bits(f1)));
+    }
+#elif defined(SGM8_IQ1_M)
+    const uint64_t b = row + uint64_t(k0 >> 8u) * 56u;
+    const uint ib = (k0 >> 5u) & 7u;
+    const u16vec4 sv = SgM8U16x4(b + 48u).v[0];
+    const uint dbits = (uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0x00f0u)
+                     | ((uint(sv.z) >> 4u) & 0x0f00u) | (uint(sv.w) & 0xf000u);
+    const float d = glm53_h2f(dbits);
+    const uint sc = uint(sv[ib >> 1u]);
+    const uint sh = 6u * (ib & 1u) + 3u * kh;
+    const float dl = d * float(2u * ((sc >> sh) & 7u) + 1u);
+    const uint qs = U32(b).v[ib];
+    const uint qh = uint(U16(b + 32u).v[ib]);
+    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+        const uint l = 2u * kh + half_l;
+        const uint nib = (qh >> (4u * l)) & 0xfu;
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
+        const float delta = (nib & 8u) != 0u ? -0.125 : 0.125;
         const uint p16 = (glm53_iq1s_grid_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
         const vec4 f0 = dl * (vec4(
             float(bitfieldExtract(int(p16), 0, 2)),
