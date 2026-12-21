@@ -2169,10 +2169,7 @@ fn verify_chunk_plan(pos: usize, m: usize) -> Vec<(usize, usize, usize)> {
     // Straddling the single-kernel boundary: rows up to `SDPA_SPLIT` take
     // the single kernel, the rest the split kernel.
     let first_rows = SDPA_SPLIT - pos;
-    vec![
-        (0, first_rows, SDPA_SPLIT),
-        (first_rows, m - first_rows, pos + m),
-    ]
+    vec![(0, first_rows, SDPA_SPLIT), (first_rows, m - first_rows, pos + m)]
 }
 
 /// Verify with the same Q8/NVFP4 dequantization, reduction order and gate as
