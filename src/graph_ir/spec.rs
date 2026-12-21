@@ -82,6 +82,14 @@ pub struct EmbeddingsSpec {
     /// Optional final logit softcap: `c * tanh(x / c)`.
     #[serde(default)]
     pub logit_softcap: Option<f32>,
+    /// Optional multiplier applied to token embeddings immediately after lookup
+    /// (Gemma 4: `sqrt(hidden_size)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_scale: Option<f32>,
+    /// Optional unweighted RMSNorm epsilon applied immediately after embedding
+    /// lookup (and optional `embed_scale`), used by Muse Glimmer (`1e-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_norm_eps: Option<f32>,
 }
 
 /// One typed compute operation inside a layer template.
@@ -121,7 +129,7 @@ pub enum GraphOp {
         weights: Vec<String>,
         in_features: usize,
     },
-    /// Applies rotary position embeddings in-place to `q` and `k`.
+    /// Applies rotary position embeddings in-place to `q` (and `k` when non-empty).
     Rope {
         q: String,
         k: String,
@@ -130,11 +138,23 @@ pub enum GraphOp {
         num_kv_heads: usize,
         #[serde(default = "default_partial_rotary")]
         partial_rotary_factor: f32,
+        /// Optional per-layer override of `spec.rope.theta` (e.g. Gemma 4 SWA
+        /// `10_000` vs global `1_000_000`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theta: Option<f32>,
+        /// Optional proportional RoPE frequency divisor tensor name (Gemma 4
+        /// `rope_freqs.weight`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        freqs_weight: Option<String>,
     },
-    /// Applies per-head RMSNorm in-place to `q` and `k`.
+    /// Applies per-head RMSNorm in-place to `q`, optionally `k` (when `k` and
+    /// `k_weight` are non-empty), and optionally weightless per-head RMSNorm to
+    /// `v` (Gemma 4 KV-owning layers).
     QkNorm {
         q: String,
         k: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v: Option<String>,
         q_weight: String,
         k_weight: String,
         head_dim: usize,
@@ -239,6 +259,10 @@ pub enum GraphOp {
         input: String,
         output: String,
         factor: f32,
+        /// Optional per-layer scalar tensor multiplier (e.g. Gemma 4
+        /// `blk.{layer}.layer_output_scale.weight`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<String>,
     },
     MoeBlock {
         input: String,
@@ -246,12 +270,30 @@ pub enum GraphOp {
         router_weight: String,
         gate_weight: String,
         up_weight: String,
+        /// Optional fused 3D `[num_experts, 2 * inter, h]` (ggml
+        /// `[h, 2 * inter, num_experts]`) gate+up tensor used when
+        /// `gate_weight` and `up_weight` are empty (e.g. Gemma 4
+        /// `blk.{layer}.ffn_gate_up_exps`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_up_weight: Option<String>,
         down_weight: String,
         num_experts: usize,
         top_k: usize,
         intermediate_size: usize,
         #[serde(default)]
         norm_topk_prob: bool,
+        /// When `true`, apply GeGLU inside routed experts (Gemma 4); `false`
+        /// selects SiLU (default).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gelu: bool,
+        /// Optional router input scale tensor (Gemma 4
+        /// `blk.{layer}.ffn_gate_inp.scale`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        router_scale_weight: Option<String>,
+        /// Optional per-expert down-projection scale tensor (Gemma 4
+        /// `blk.{layer}.ffn_down_exps.scale`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expert_scale_weight: Option<String>,
         #[serde(default)]
         shared_gate_weight: Option<String>,
         #[serde(default)]
@@ -327,6 +369,8 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             num_q_heads: nq,
             num_kv_heads: nkv,
             partial_rotary_factor: 1.0,
+            theta: None,
+            freqs_weight: None,
         },
         GraphOp::GqaAttention {
             q: "q".into(),
@@ -416,6 +460,8 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             lm_head: Some("lm_head".into()),
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec![],
         layer_templates,
@@ -468,6 +514,7 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
         GraphOp::QkNorm {
             q: "q".into(),
             k: "k".into(),
+            v: None,
             q_weight: "model.layers.{layer}.self_attn.q_norm.weight".into(),
             k_weight: "model.layers.{layer}.self_attn.k_norm.weight".into(),
             head_dim: hd,
@@ -483,6 +530,8 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             num_q_heads: nq,
             num_kv_heads: nkv,
             partial_rotary_factor: 1.0,
+            theta: None,
+            freqs_weight: None,
         },
         GraphOp::GqaAttention {
             q: "q".into(),
@@ -520,11 +569,15 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             router_weight: "model.layers.{layer}.mlp.gate".into(),
             gate_weight: "model.layers.{layer}.mlp.switch_mlp.gate_proj".into(),
             up_weight: "model.layers.{layer}.mlp.switch_mlp.up_proj".into(),
+            gate_up_weight: None,
             down_weight: "model.layers.{layer}.mlp.switch_mlp.down_proj".into(),
             num_experts: 8,
             top_k: 2,
             intermediate_size: inter,
             norm_topk_prob: true,
+            gelu: false,
+            router_scale_weight: None,
+            expert_scale_weight: None,
             shared_gate_weight: None,
             shared_up_weight: None,
             shared_down_weight: None,
@@ -563,6 +616,8 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             lm_head: None,
             logit_scale: None,
             logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
         },
         skip_prefixes: vec!["vision_tower.".into(), "mtp.".into()],
         layer_templates,

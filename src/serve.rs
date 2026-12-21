@@ -1955,14 +1955,31 @@ pub(crate) fn checkpoint_model_type_with(
         .with_context(|| {
             format!("{} has no model_type", model_dir.join("config.json").display())
         })?;
-    if force_graph
-        && crate::gguf::is_gguf(model_dir)
-        && matches!(
-            model_type.as_str(),
-            "qwen35" | "qwen35moe" | "gemma4" | "muse-glimmer"
-        )
-    {
-        return Ok(crate::graph_ir::ARCH.to_string());
+    if force_graph {
+        if crate::gguf::is_gguf(model_dir) {
+            if matches!(
+                model_type.as_str(),
+                "qwen35"
+                    | "qwen35moe"
+                    | "gemma4"
+                    | "muse-glimmer"
+                    | "glm5-next"
+                    | "deepseek4"
+                    | "qwen4_exp"
+                    | "qwen4exp"
+                    | "inkling2_loop"
+                    | "inkling2"
+            ) {
+                return Ok(crate::graph_ir::ARCH.to_string());
+            }
+        } else if matches!(model_type.as_str(), "glm5_next" | "deepseek_v4") {
+            return Ok(crate::graph_ir::ARCH.to_string());
+        } else {
+            #[cfg(target_os = "linux")]
+            if crate::mistral5::candidate(model_dir) || model_type == "mistral5_nano" {
+                return Ok(crate::graph_ir::ARCH.to_string());
+            }
+        }
     }
     Ok(model_type)
 }
@@ -2133,6 +2150,15 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             options.mmproj.is_none(),
             "--mmproj cannot be combined with --vision off"
         );
+    }
+    if checkpoint_model_type(model_dir).ok().as_deref() == Some(crate::graph_ir::ARCH) {
+        return Ok(ImagePolicy {
+            limits,
+            available: Err("graph_ir does not support image inputs".to_owned()),
+            audio_available: Err("graph_ir does not support audio inputs".to_owned()),
+            mode: api::MediaMode::Qwen4,
+            memo: Default::default(),
+        });
     }
 
     if crate::gguf::is_gguf(model_dir) {

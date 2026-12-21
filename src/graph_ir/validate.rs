@@ -373,13 +373,37 @@ pub fn validate_spec(
                         }
                     }
                 }
-                GraphOp::Rope { .. }
-                | GraphOp::SiluMul { .. }
+                GraphOp::Rope { freqs_weight, head_dim, .. } => {
+                    if let Some(fw) = freqs_weight {
+                        let full = expand_layer_template(fw, layer);
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.rope_freqs"),
+                            &full,
+                            head_dim / 2,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::Scale { weight, .. } => {
+                    if let Some(w) = weight {
+                        let full = expand_layer_template(w, layer);
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.scale"),
+                            &full,
+                            1,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::SiluMul { .. }
                 | GraphOp::GeluMul { .. }
                 | GraphOp::SigmoidMul { .. }
                 | GraphOp::SquaredRelu { .. }
-                | GraphOp::Add { .. }
-                | GraphOp::Scale { .. } => {}
+                | GraphOp::Add { .. } => {}
                 GraphOp::SplitQGate { num_q_heads, head_dim, .. } => {
                     if *num_q_heads == 0 || *head_dim == 0 {
                         errors.push(ValidationError::InvalidOp {
@@ -462,7 +486,6 @@ pub fn validate_spec(
                 }
                 GraphOp::QkNorm { q_weight, k_weight, head_dim, .. } => {
                     let qw = expand_layer_template(q_weight, layer);
-                    let kw = expand_layer_template(k_weight, layer);
                     check_norm_weight(
                         ckpt,
                         &ctx,
@@ -471,14 +494,17 @@ pub fn validate_spec(
                         &mut consumed,
                         &mut errors,
                     );
-                    check_norm_weight(
-                        ckpt,
-                        &ctx,
-                        &kw,
-                        *head_dim,
-                        &mut consumed,
-                        &mut errors,
-                    );
+                    if !k_weight.is_empty() {
+                        let kw = expand_layer_template(k_weight, layer);
+                        check_norm_weight(
+                            ckpt,
+                            &ctx,
+                            &kw,
+                            *head_dim,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
                 }
                 GraphOp::GqaAttention {
                     num_q_heads,
@@ -522,10 +548,13 @@ pub fn validate_spec(
                     router_weight,
                     gate_weight,
                     up_weight,
+                    gate_up_weight,
                     down_weight,
                     num_experts,
                     top_k,
                     intermediate_size,
+                    router_scale_weight,
+                    expert_scale_weight,
                     shared_gate_weight,
                     shared_up_weight,
                     shared_down_weight,
@@ -550,31 +579,53 @@ pub fn validate_spec(
                         &mut weight_storage,
                         &mut errors,
                     );
-                    let gw = expand_layer_template(gate_weight, layer);
-                    let uw = expand_layer_template(up_weight, layer);
+                    if let Some(gu) = gate_up_weight {
+                        if !gate_weight.is_empty() || !up_weight.is_empty() {
+                            errors.push(ValidationError::InvalidOp {
+                                context: ctx.clone(),
+                                message: "gate_up_weight cannot be combined with non-empty gate_weight or up_weight".into(),
+                            });
+                        } else {
+                            let guw = expand_layer_template(gu, layer);
+                            check_linear_or_bf16(
+                                ckpt,
+                                &format!("{ctx}.expert_gate_up"),
+                                &guw,
+                                2 * num_experts * intermediate_size,
+                                h,
+                                true,
+                                &mut consumed,
+                                &mut weight_storage,
+                                &mut errors,
+                            );
+                        }
+                    } else {
+                        let gw = expand_layer_template(gate_weight, layer);
+                        let uw = expand_layer_template(up_weight, layer);
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.expert_gate"),
+                            &gw,
+                            num_experts * intermediate_size,
+                            h,
+                            true,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.expert_up"),
+                            &uw,
+                            num_experts * intermediate_size,
+                            h,
+                            true,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
                     let dw = expand_layer_template(down_weight, layer);
-                    check_linear_or_bf16(
-                        ckpt,
-                        &format!("{ctx}.expert_gate"),
-                        &gw,
-                        num_experts * intermediate_size,
-                        h,
-                        true,
-                        &mut consumed,
-                        &mut weight_storage,
-                        &mut errors,
-                    );
-                    check_linear_or_bf16(
-                        ckpt,
-                        &format!("{ctx}.expert_up"),
-                        &uw,
-                        num_experts * intermediate_size,
-                        h,
-                        true,
-                        &mut consumed,
-                        &mut weight_storage,
-                        &mut errors,
-                    );
                     check_linear_or_bf16(
                         ckpt,
                         &format!("{ctx}.expert_down"),
@@ -586,6 +637,28 @@ pub fn validate_spec(
                         &mut weight_storage,
                         &mut errors,
                     );
+                    if let Some(rs) = router_scale_weight {
+                        let rs_full = expand_layer_template(rs, layer);
+                        check_norm_weight(
+                            ckpt,
+                            &format!("{ctx}.router_scale"),
+                            &rs_full,
+                            h,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(es) = expert_scale_weight {
+                        let es_full = expand_layer_template(es, layer);
+                        check_norm_weight(
+                            ckpt,
+                            &format!("{ctx}.expert_scale"),
+                            &es_full,
+                            *num_experts,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
                     if let (Some(sg), Some(su), Some(sd)) =
                         (shared_gate_weight, shared_up_weight, shared_down_weight)
                     {
@@ -824,13 +897,35 @@ pub fn validate_spec_gguf(
                         );
                     }
                 }
-                GraphOp::Rope { .. }
-                | GraphOp::SiluMul { .. }
+                GraphOp::Rope { freqs_weight, head_dim, .. } => {
+                    if let Some(fw) = freqs_weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.rope_freqs"),
+                            &expand_layer_template(fw, layer),
+                            head_dim / 2,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::Scale { weight, .. } => {
+                    if let Some(w) = weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.scale"),
+                            &expand_layer_template(w, layer),
+                            1,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::SiluMul { .. }
                 | GraphOp::GeluMul { .. }
                 | GraphOp::SigmoidMul { .. }
                 | GraphOp::SquaredRelu { .. }
-                | GraphOp::Add { .. }
-                | GraphOp::Scale { .. } => {}
+                | GraphOp::Add { .. } => {}
                 GraphOp::SplitQGate { num_q_heads, head_dim, .. } => {
                     if *num_q_heads == 0 || *head_dim == 0 {
                         errors.push(ValidationError::InvalidOp {
@@ -850,14 +945,16 @@ pub fn validate_spec_gguf(
                         &mut consumed,
                         &mut errors,
                     );
-                    check_gguf_float(
-                        gguf,
-                        &ctx,
-                        &expand_layer_template(k_weight, layer),
-                        *head_dim,
-                        &mut consumed,
-                        &mut errors,
-                    );
+                    if !k_weight.is_empty() {
+                        check_gguf_float(
+                            gguf,
+                            &ctx,
+                            &expand_layer_template(k_weight, layer),
+                            *head_dim,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
                 }
                 GraphOp::GqaAttention {
                     num_q_heads,
@@ -968,10 +1065,13 @@ pub fn validate_spec_gguf(
                     router_weight,
                     gate_weight,
                     up_weight,
+                    gate_up_weight,
                     down_weight,
                     num_experts,
                     top_k,
                     intermediate_size,
+                    router_scale_weight,
+                    expert_scale_weight,
                     shared_gate_weight,
                     shared_up_weight,
                     shared_down_weight,
@@ -996,26 +1096,46 @@ pub fn validate_spec_gguf(
                         &mut weight_storage,
                         &mut errors,
                     );
-                    check_gguf_matrix(
-                        gguf,
-                        &format!("{ctx}.expert_gate"),
-                        &expand_layer_template(gate_weight, layer),
-                        num_experts * intermediate_size,
-                        h,
-                        &mut consumed,
-                        &mut weight_storage,
-                        &mut errors,
-                    );
-                    check_gguf_matrix(
-                        gguf,
-                        &format!("{ctx}.expert_up"),
-                        &expand_layer_template(up_weight, layer),
-                        num_experts * intermediate_size,
-                        h,
-                        &mut consumed,
-                        &mut weight_storage,
-                        &mut errors,
-                    );
+                    if let Some(gu) = gate_up_weight {
+                        if !gate_weight.is_empty() || !up_weight.is_empty() {
+                            errors.push(ValidationError::InvalidOp {
+                                context: ctx.clone(),
+                                message: "gate_up_weight cannot be combined with non-empty gate_weight or up_weight".into(),
+                            });
+                        } else {
+                            check_gguf_matrix(
+                                gguf,
+                                &format!("{ctx}.expert_gate_up"),
+                                &expand_layer_template(gu, layer),
+                                2 * num_experts * intermediate_size,
+                                h,
+                                &mut consumed,
+                                &mut weight_storage,
+                                &mut errors,
+                            );
+                        }
+                    } else {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.expert_gate"),
+                            &expand_layer_template(gate_weight, layer),
+                            num_experts * intermediate_size,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.expert_up"),
+                            &expand_layer_template(up_weight, layer),
+                            num_experts * intermediate_size,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
                     check_gguf_matrix(
                         gguf,
                         &format!("{ctx}.expert_down"),
@@ -1026,6 +1146,26 @@ pub fn validate_spec_gguf(
                         &mut weight_storage,
                         &mut errors,
                     );
+                    if let Some(rs) = router_scale_weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.router_scale"),
+                            &expand_layer_template(rs, layer),
+                            h,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(es) = expert_scale_weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.expert_scale"),
+                            &expand_layer_template(es, layer),
+                            *num_experts,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
                     if let (Some(sg), Some(su), Some(sd)) =
                         (shared_gate_weight, shared_up_weight, shared_down_weight)
                     {
@@ -1316,7 +1456,9 @@ fn check_template_ssa(
                     env.insert(out_name.clone(), *out_f);
                 }
             }
-            GraphOp::QkNorm { q, k, head_dim, num_q_heads, num_kv_heads, .. } => {
+            GraphOp::QkNorm {
+                q, k, v, head_dim, num_q_heads, num_kv_heads, ..
+            } => {
                 require_act(
                     &env,
                     tpl_name,
@@ -1326,15 +1468,28 @@ fn check_template_ssa(
                     Some(num_q_heads * head_dim),
                     errors,
                 );
-                require_act(
-                    &env,
-                    tpl_name,
-                    idx,
-                    op_name,
-                    k,
-                    Some(num_kv_heads * head_dim),
-                    errors,
-                );
+                if !k.is_empty() {
+                    require_act(
+                        &env,
+                        tpl_name,
+                        idx,
+                        op_name,
+                        k,
+                        Some(num_kv_heads * head_dim),
+                        errors,
+                    );
+                }
+                if let Some(v_name) = v {
+                    require_act(
+                        &env,
+                        tpl_name,
+                        idx,
+                        op_name,
+                        v_name,
+                        Some(num_kv_heads * head_dim),
+                        errors,
+                    );
+                }
             }
             GraphOp::Rope { q, k, head_dim, num_q_heads, num_kv_heads, .. } => {
                 require_act(
@@ -1346,15 +1501,17 @@ fn check_template_ssa(
                     Some(num_q_heads * head_dim),
                     errors,
                 );
-                require_act(
-                    &env,
-                    tpl_name,
-                    idx,
-                    op_name,
-                    k,
-                    Some(num_kv_heads * head_dim),
-                    errors,
-                );
+                if !k.is_empty() {
+                    require_act(
+                        &env,
+                        tpl_name,
+                        idx,
+                        op_name,
+                        k,
+                        Some(num_kv_heads * head_dim),
+                        errors,
+                    );
+                }
             }
             GraphOp::SplitQGate { input, q, gate, num_q_heads, head_dim } => {
                 let qw = num_q_heads * head_dim;
@@ -1571,6 +1728,31 @@ fn infer_shared_inter(
     let w_name = format!("{base}.weight");
     let meta = ckpt.meta(&w_name)?;
     if meta.shape.len() == 2 && h > 0 { Some(meta.shape[0]) } else { None }
+}
+
+fn check_flat_float_opt_suffix(
+    ckpt: &Checkpoint,
+    ctx: &str,
+    name: &str,
+    expected_len: usize,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let resolved = if ckpt.meta(name).is_some() {
+        name.to_string()
+    } else {
+        let with_suffix = format!("{name}.weight");
+        if ckpt.meta(&with_suffix).is_some() {
+            with_suffix
+        } else {
+            errors.push(ValidationError::MissingTensor {
+                context: ctx.into(),
+                name: name.into(),
+            });
+            return;
+        }
+    };
+    check_1d_or_flat_float(ckpt, ctx, &resolved, expected_len, consumed, errors);
 }
 
 fn check_norm_weight(

@@ -1077,12 +1077,67 @@ pub struct GraphRunner {
 }
 
 impl LoadedGraph {
+    /// Rejects schema fields that require a specialized GraphIR executor and
+    /// are not implemented by the generic runner.
+    fn ensure_generic_runner_supported(spec: &ModelGraphSpec) -> Result<()> {
+        if spec.embeddings.embed_norm_eps.is_some() {
+            bail!(
+                "embeddings.embed_norm_eps requires a specialized GraphIR executor \
+                 and is not supported by the generic runner"
+            );
+        }
+        for (tpl_name, ops) in &spec.layer_templates {
+            for op in ops {
+                match op {
+                    GraphOp::Rope { theta: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: rope.theta requires a specialized \
+                         GraphIR executor and is not supported by the generic runner"
+                    ),
+                    GraphOp::Rope { freqs_weight: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: rope.freqs_weight requires a specialized \
+                         GraphIR executor and is not supported by the generic runner"
+                    ),
+                    GraphOp::QkNorm { v: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: qk_norm.v requires a specialized \
+                         GraphIR executor and is not supported by the generic runner"
+                    ),
+                    GraphOp::Scale { weight: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: scale.weight requires a specialized \
+                         GraphIR executor and is not supported by the generic runner"
+                    ),
+                    GraphOp::MoeBlock { gate_up_weight: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: moe_block.gate_up_weight requires a \
+                         specialized GraphIR executor and is not supported by the \
+                         generic runner"
+                    ),
+                    GraphOp::MoeBlock { gelu: true, .. } => bail!(
+                        "template {tpl_name:?}: moe_block.gelu requires a specialized \
+                         GraphIR executor and is not supported by the generic runner"
+                    ),
+                    GraphOp::MoeBlock { router_scale_weight: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: moe_block.router_scale_weight requires a \
+                         specialized GraphIR executor and is not supported by the \
+                         generic runner"
+                    ),
+                    GraphOp::MoeBlock { expert_scale_weight: Some(_), .. } => bail!(
+                        "template {tpl_name:?}: moe_block.expert_scale_weight requires a \
+                         specialized GraphIR executor and is not supported by the \
+                         generic runner"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Loads all weights described by `spec` from `ckpt` onto `ctx`.
     pub(crate) fn load(
         ctx: &MetalContext,
         ckpt: Checkpoint,
         spec: &ModelGraphSpec,
     ) -> Result<Self> {
+        Self::ensure_generic_runner_supported(spec)?;
         let loader = Loader::new(
             ctx,
             ckpt,
@@ -1263,6 +1318,7 @@ impl LoadedGraph {
                         num_q_heads,
                         num_kv_heads,
                         partial_rotary_factor,
+                        ..
                     } => {
                         let rot_raw = ((*head_dim as f32) * partial_rotary_factor)
                             .round() as usize;
@@ -1286,6 +1342,7 @@ impl LoadedGraph {
                         num_kv_heads,
                         eps,
                         zero_centered,
+                        ..
                     } => {
                         let qw = load_norm_bf16(
                             ctx,
@@ -1542,7 +1599,7 @@ impl LoadedGraph {
                         b: b.clone(),
                         output: output.clone(),
                     },
-                    GraphOp::Scale { input, output, factor } => LoadedOp::Scale {
+                    GraphOp::Scale { input, output, factor, .. } => LoadedOp::Scale {
                         input: input.clone(),
                         output: output.clone(),
                         factor: *factor,
@@ -1562,6 +1619,7 @@ impl LoadedGraph {
                         shared_up_weight,
                         shared_down_weight,
                         shared_expert_gate,
+                        ..
                     } => {
                         let r_base = strip_weight_suffix(&expand_layer_template(
                             router_weight,
@@ -1736,6 +1794,7 @@ impl LoadedGraph {
         gguf: &Gguf,
         spec: &ModelGraphSpec,
     ) -> Result<Self> {
+        Self::ensure_generic_runner_supported(spec)?;
         let draft_prefix = format!("blk.{}.", spec.dims.num_layers);
         let mapped =
             gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?;
@@ -1871,6 +1930,7 @@ impl LoadedGraph {
                         num_q_heads,
                         num_kv_heads,
                         partial_rotary_factor,
+                        ..
                     } => {
                         let rot_raw = ((*head_dim as f32) * partial_rotary_factor)
                             .round() as usize;
@@ -1894,6 +1954,7 @@ impl LoadedGraph {
                         num_kv_heads,
                         eps,
                         zero_centered,
+                        ..
                     } => {
                         let qw = load_gguf_norm_bf16(
                             ctx,
@@ -2009,7 +2070,7 @@ impl LoadedGraph {
                         b: b.clone(),
                         output: output.clone(),
                     },
-                    GraphOp::Scale { input, output, factor } => LoadedOp::Scale {
+                    GraphOp::Scale { input, output, factor, .. } => LoadedOp::Scale {
                         input: input.clone(),
                         output: output.clone(),
                         factor: *factor,
@@ -2169,6 +2230,7 @@ impl LoadedGraph {
                         shared_up_weight,
                         shared_down_weight,
                         shared_expert_gate,
+                        ..
                     } => {
                         let router = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
@@ -2950,6 +3012,14 @@ impl LoadedGraph {
                 }
             }
             _ => bail!("invalid token input combination"),
+        }
+        if let Some(s) = self.spec.embeddings.embed_scale
+            && s != 1.0
+        {
+            let scaled = pool.alloc_out("x", h, m, &["x"])?;
+            let p = open_pass(ctx, pass)?;
+            elementwise::scale_bf16(ctx, p, &x_init, &scaled, s)?;
+            p.memory_barrier()?;
         }
 
         let scratch_bytes = exec.dequant_scratch.byte_len();
