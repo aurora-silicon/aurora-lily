@@ -236,6 +236,39 @@ impl CtrlRepack {
     }
 }
 
+/// Estimated GPU bytes saved when lossless F32 loop controllers are repacked
+/// to BF16 (`CtrlRepack::build`). Used by the pre-load resident fit estimator
+/// without changing any runtime repack logic.
+pub(crate) fn estimate_saved_bytes(g: &Gguf, cfg: &Config) -> u64 {
+    let Some(names) = ctrl_names(cfg.loop_layout) else {
+        return 0;
+    };
+    let mut saved = 0u64;
+    for i in cfg.loop_start..cfg.loop_end {
+        let mut layer_saved = 0u64;
+        let mut all_f32 = true;
+        for (down, gain, forget) in names {
+            for suffix in [down, gain, forget] {
+                let name = format!("blk.{i}.{suffix}");
+                match g.tensor(&name) {
+                    Some(t) if t.ty == GgmlType::F32 => layer_saved += t.bytes / 2,
+                    _ => {
+                        all_f32 = false;
+                        break;
+                    }
+                }
+            }
+            if !all_f32 {
+                break;
+            }
+        }
+        if all_f32 {
+            saved += layer_saved;
+        }
+    }
+    saved
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/inkling2/repack.rs"]
 mod tests;

@@ -683,7 +683,7 @@ impl Qwen36Model {
         st.cached_states = self.cached_states;
         if let Some(df) = &self.dflash2 {
             let full_slots = if df.config.has_full_attention() {
-                crate::dflash2::ring_slots_for_window(
+                crate::dflash2::full_ring_slots_for_tokens(
                     capacity.max(df.config.sliding_window),
                 )?
             } else {
@@ -732,7 +732,7 @@ impl Qwen36Model {
         let pending = if mtp { 4 * c.hidden as u64 } else { 0 };
         let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
             let full_slots = if df.config.has_full_attention() {
-                crate::dflash2::ring_slots_for_window(
+                crate::dflash2::full_ring_slots_for_tokens(
                     capacity.max(df.config.sliding_window),
                 )
                 .unwrap_or(df.config.ring_slots)

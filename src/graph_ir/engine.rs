@@ -964,7 +964,7 @@ impl MemoryPolicy for GraphModel {
                     Some(df) => {
                         let cfg = &df.config;
                         let full_slots = if cfg.has_full_attention() {
-                            crate::dflash2::ring_slots_for_window(
+                            crate::dflash2::full_ring_slots_for_tokens(
                                 capacity.max(cfg.sliding_window),
                             )
                             .ok()?

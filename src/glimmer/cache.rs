@@ -60,7 +60,7 @@ impl Glimmer {
         let local = (LAYERS - GLOBAL) * 4 * KV;
         let draft =
             if self.draft.is_some() { DRAFT_LAYERS * 4 * DRAFT_WIDTH } else { 0 };
-        let slots = self.draft.as_ref().map_or(0, |d| d.config.ring_slots);
+        let slots = self.draft.as_ref().map_or(0, |d| d.config.ring_slots.max(SLOTS));
         (capacity * PER_TOKEN
             + local * SLOTS
             + draft * slots
@@ -76,7 +76,7 @@ impl Glimmer {
         let draft = self
             .draft
             .as_ref()
-            .map(|d| DFlash2State::new(ctx, &d.config))
+            .map(|d| DFlash2State::new_with_slots(ctx, &d.config, SLOTS, SLOTS))
             .transpose()?;
         Ok(State { kv, pos: 0, capacity, max, draft, pending: None })
     }
@@ -172,6 +172,12 @@ impl DecodeStateApi for State {
         // A rejected verify suffix may already have written VERIFY-1 slots.
         if !LOCAL_RING.holds(self.pos, fed_from, pos, VERIFY) {
             return Ok(None);
+        }
+        if let Some(d) = &self.draft {
+            let draft_ring = Ring { window: d.window, slots: d.ring_slots };
+            if !draft_ring.holds(self.pos, fed_from, pos, VERIFY) {
+                return Ok(None);
+            }
         }
         self.take(ctx, pos).map(Some)
     }

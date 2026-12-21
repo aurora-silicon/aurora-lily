@@ -549,7 +549,8 @@ evicted past DFlash2's 2,048-token sliding window:
   or auto low-RAM limits on non-matrix-unit GPUs, defaults to `Q4_K` to
   return ~190–280 MiB to the expert slab; overridable with
   `LILY_DFLASH2_PACK=q4|q8|bf16` or legacy `LILY_DFLASH2_Q8=0` for `753.7 MiB`
-  BF16), plus `1.72 GB` for `blk.40` when hybrid mode is active.
+  BF16), a compact `window + 32` sliding KV ring (`2080` slots instead of
+  `4096`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
   Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
   widening automatically via `DraftVocab` on non-ASCII tokens;
   `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap

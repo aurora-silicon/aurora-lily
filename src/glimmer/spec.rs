@@ -415,7 +415,10 @@ impl Glimmer {
     #[cfg(target_os = "linux")]
     fn tree_spec_active(&self, ctx: &MetalContext, params: &SamplingParams) -> bool {
         Self::tree_policy().enabled
-            && self.draft.is_some()
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(crate::dflash2::DFlash2Weights::supports_tree_selector)
             && !samples(params)
             && ctx.matrix_units()
             && ctx.max_workgroup_invocations() >= 256

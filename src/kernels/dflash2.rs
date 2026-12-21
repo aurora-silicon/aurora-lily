@@ -379,9 +379,9 @@ pub fn conv_add_rmsnorm_bf16(
 }
 
 /// Applies per-head RMSNorm (`w_bias = 0`, `head_dim = 128`) and NeoX RoPE to
-/// `k_in [max_rows, nkv, 128]`, scattering `k` and `v_in` into the power-of-two
-/// sliding KV ring `[ring_slots, nkv, 128]` at `(pos0 + r) & (ring_slots - 1)`
-/// for `r < valid_rows` (host constant or GPU-supplied `keep_rows`).
+/// `k_in [max_rows, nkv, 128]`, scattering `k` and `v_in` into the sliding KV
+/// ring `[ring_slots, nkv, 128]` at `(pos0 + r) % ring_slots` for
+/// `r < valid_rows` (host constant or GPU-supplied `keep_rows`).
 #[allow(clippy::too_many_arguments)]
 pub fn kv_scatter_ring_bf16<'t>(
     ctx: &MetalContext,
@@ -400,7 +400,7 @@ pub fn kv_scatter_ring_bf16<'t>(
     eps: f32,
     theta: f32,
 ) -> Result<()> {
-    ensure!(ring_slots.is_power_of_two() && ring_slots > 0);
+    ensure!(ring_slots > 0);
     ensure!(
         max_rows > 0 && max_rows <= ring_slots && nkv > 0,
         "kv_scatter_ring_bf16 invalid max_rows={max_rows} ring_slots={ring_slots} nkv={nkv}"
@@ -434,7 +434,7 @@ pub fn kv_scatter_ring_bf16<'t>(
             Param::U32(pos0_u32),
             Param::Bytes(&delta_bytes),
             Param::U32(nkv as u32),
-            Param::U32((ring_slots - 1) as u32),
+            Param::U32(ring_slots as u32),
             Param::F32(eps),
             Param::F32(theta),
         ],
@@ -507,7 +507,7 @@ pub fn attn_bf16<'t>(
     chunks: usize,
     is_causal: bool,
 ) -> Result<()> {
-    ensure!(ring_slots.is_power_of_two() && ring_slots >= window);
+    ensure!(ring_slots > 0 && ring_slots >= window);
     ensure!(nq > 0 && nkv > 0 && nq.is_multiple_of(nkv));
     ensure!(rows > 0 && chunks > 0);
     for t in [q, k_ring, v_ring, k_blk, v_blk, out] {
@@ -544,7 +544,7 @@ pub fn attn_bf16<'t>(
             Param::U32(rows as u32),
             Param::U32(nq as u32),
             Param::U32(nkv as u32),
-            Param::U32((ring_slots - 1) as u32),
+            Param::U32(ring_slots as u32),
             Param::U32(window as u32),
             Param::U32(chunks as u32),
             Param::F32(scale),
@@ -696,25 +696,50 @@ pub fn selector_bf16(
     ensure!(num_pred > 0 && vocab_size > 0 && rank <= 512 && (1..=32).contains(&top_k));
     ensure!(cand_ids.dtype() == DType::U32 && cand_ids.numel() >= num_pred * top_k);
     ensure!(cand_vals.dtype() == DType::F32 && cand_vals.numel() >= num_pred * top_k);
-    let (h_proj, pred_cb, succ_cb) = if rank > 0 {
+    let (h_proj, pred_cb, succ_cb, codebooks_q8) = if rank > 0 {
         let (hp, pc, sc) = codebooks.ok_or_else(|| {
             anyhow::anyhow!("selector_bf16 with rank={rank} requires codebooks")
         })?;
         ensure!(hp.dtype() == DType::BF16 && hp.numel() >= num_pred * rank);
-        ensure!(pc.dtype() == DType::BF16 && sc.dtype() == DType::BF16);
-        ensure!(
-            pc.shape().len() == 2
-                && sc.shape() == pc.shape()
-                && pc.shape()[0] >= vocab_size
-                && pc.shape()[1] == rank,
-            "selector codebooks must both be [>={vocab_size}, {rank}], got {:?} and {:?}",
-            pc.shape(),
-            sc.shape()
-        );
-        (hp, pc, sc)
+        let q8 = match (pc.dtype(), sc.dtype()) {
+            (DType::BF16, DType::BF16) => {
+                ensure!(
+                    pc.shape().len() == 2
+                        && sc.shape() == pc.shape()
+                        && pc.shape()[0] >= vocab_size
+                        && pc.shape()[1] == rank,
+                    "selector codebooks must both be BF16 [>={vocab_size}, {rank}], got {:?} and {:?}",
+                    pc.shape(),
+                    sc.shape()
+                );
+                false
+            }
+            (DType::I8, DType::I8) => {
+                ensure!(
+                    rank.is_multiple_of(32),
+                    "Q8_0 selector codebooks require rank % 32 == 0, got {rank}"
+                );
+                let row_bytes = (rank / 32) * 34;
+                ensure!(
+                    pc.shape().len() == 2
+                        && sc.shape() == pc.shape()
+                        && pc.shape()[0] >= vocab_size
+                        && pc.shape()[1] == row_bytes,
+                    "Q8_0 selector codebooks must both be I8 [>={vocab_size}, {row_bytes}], got {:?} and {:?}",
+                    pc.shape(),
+                    sc.shape()
+                );
+                true
+            }
+            (a, b) => anyhow::bail!(
+                "selector codebooks must both be BF16 or I8 (Q8_0), got {a:?} and {b:?}"
+            ),
+        };
+        (hp, pc, sc, q8)
     } else {
-        (cand_ids, cand_ids, cand_ids)
+        (cand_ids, cand_ids, cand_ids, false)
     };
+    let sel_flags = u32::from(softcap_after) | (u32::from(codebooks_q8) << 1);
     let vocab_size_u32 = u32::try_from(vocab_size)?;
     ensure!(block_ids.dtype() == DType::U32 && block_ids.numel() >= 1);
     ensure!(out_tokens.dtype() == DType::U32 && out_tokens.numel() >= num_pred);
@@ -755,7 +780,7 @@ pub fn selector_bf16(
             Param::U32(u32::try_from(sample_top_k).unwrap_or(0)),
             Param::F32(sample_top_p),
             Param::F32(sample_min_p),
-            Param::U32(u32::from(softcap_after)),
+            Param::U32(sel_flags),
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )
@@ -794,7 +819,29 @@ pub fn tree_selector_bf16(
     let vocab_size_u32 = u32::try_from(vocab_size)
         .map_err(|_| anyhow::anyhow!("vocab_size > u32::MAX"))?;
     let (h_proj, pred_cb, succ_cb) = match codebooks {
-        Some((h, p, s)) => (h, p, s),
+        Some((h, p, s)) => {
+            ensure!(
+                h.dtype() == DType::BF16 && h.numel() >= num_pred * rank,
+                "tree_selector_bf16 requires BF16 h_proj with >= {} elements, got {:?} {:?}",
+                num_pred * rank,
+                h.dtype(),
+                h.shape()
+            );
+            ensure!(
+                p.dtype() == DType::BF16
+                    && s.dtype() == DType::BF16
+                    && p.shape().len() == 2
+                    && s.shape() == p.shape()
+                    && p.shape()[0] >= vocab_size
+                    && p.shape()[1] == rank,
+                "tree_selector_bf16 requires BF16 codebooks [>={vocab_size}, {rank}], got {:?} {:?} and {:?} {:?}",
+                p.dtype(),
+                p.shape(),
+                s.dtype(),
+                s.shape()
+            );
+            (h, p, s)
+        }
         None => {
             ensure!(rank == 0, "tree_selector rank={rank} without codebooks");
             (cand_ids, cand_ids, cand_ids)

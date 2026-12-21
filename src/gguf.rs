@@ -12,6 +12,7 @@
 //! for bit (`tests/unit/gguf.rs` pins it to values ds4's and ggml's code
 //! computed).
 
+pub mod embed;
 mod mapped;
 pub(crate) use mapped::Mapped;
 

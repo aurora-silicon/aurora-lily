@@ -379,8 +379,9 @@ impl Inkling2Model {
     ) -> Result<usize> {
         let per_tok =
             (self.bytes_per_token() + self.widest_global_kv_bytes_per_token()) as u64;
-        let rec = self.recurrent_bytes() as u64;
-        let fixed = base_allocated + rec * (1 + checkpoints as u64);
+        let live_rec = self.recurrent_bytes() as u64;
+        let snap_rec = self.snapshot_bytes(self.cfg.window) as u64;
+        let fixed = base_allocated + live_rec + snap_rec * checkpoints as u64;
         ensure!(
             limit > fixed,
             "Inkling 2 Mini needs at least {:.2} GB (limit {:.2} GB)",
@@ -802,6 +803,9 @@ impl crate::engine::Speculation for Inkling2Model {
             dsc.block_ids
                 .view(0, &[attn_len])?
                 .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            if let Some(paged) = &self.tok_embd_paged {
+                paged.fill_f32(&block_ids, &scratch.dflash2_embed_f32)?;
+            }
             let rng_step = dst.next_rng_step(limit);
             let cp = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
@@ -819,18 +823,23 @@ impl crate::engine::Speculation for Inkling2Model {
         scratch.stage_tokens(&[first])?;
         ds.prepare_propose(first)?;
         let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
+        if let Some(paged) = &self.tok_embd_paged {
+            paged.fill_f32(&[first], &anchor_embd)?;
+        }
         let cp = ctx.begin_concurrent()?;
         #[cfg(target_os = "linux")]
         cp.set_short();
-        crate::kernels::inkling2::embed(
-            ctx,
-            &cp,
-            &scratch.ids,
-            &self.tok_embd,
-            &anchor_embd,
-            1,
-        )?;
-        cp.memory_barrier()?;
+        if self.tok_embd_paged.is_none() {
+            crate::kernels::inkling2::embed(
+                ctx,
+                &cp,
+                &scratch.ids,
+                &self.tok_embd,
+                &anchor_embd,
+                1,
+            )?;
+            cp.memory_barrier()?;
+        }
         crate::kernels::inkling2::rms_norm(
             ctx,
             &cp,
@@ -909,6 +918,7 @@ impl crate::engine::Speculation for Inkling2Model {
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
 
         let can_fast_spec = self.dflash2.is_none()
+            && self.tok_embd_paged.is_none()
             && next_drafts > 0
             && self.dspark.as_ref().is_some_and(|ds| ds.cfg.head_dim == 128)
             && state.dspark.is_some()
@@ -1230,10 +1240,17 @@ impl crate::engine::Speculation for Inkling2Model {
                 dsc.block_ids
                     .view(0, &[attn_len])?
                     .write_bytes(bytemuck::cast_slice(&block_ids))?;
+                if let Some(paged) = &self.tok_embd_paged {
+                    paged.fill_f32(&block_ids, &scratch.dflash2_embed_f32)?;
+                }
             } else if has_ds {
                 let ds = self.dspark.as_ref().expect("checked");
                 scratch.stage_tokens(&[anchor])?;
                 ds.prepare_propose(anchor)?;
+                if let Some(paged) = &self.tok_embd_paged {
+                    let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
+                    paged.fill_f32(&[anchor], &anchor_embd)?;
+                }
             }
         }
 
@@ -1300,15 +1317,17 @@ impl crate::engine::Speculation for Inkling2Model {
                 {
                     cp.memory_barrier()?;
                     let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
-                    crate::kernels::inkling2::embed(
-                        ctx,
-                        &cp,
-                        &scratch.ids,
-                        &self.tok_embd,
-                        &anchor_embd,
-                        1,
-                    )?;
-                    cp.memory_barrier()?;
+                    if self.tok_embd_paged.is_none() {
+                        crate::kernels::inkling2::embed(
+                            ctx,
+                            &cp,
+                            &scratch.ids,
+                            &self.tok_embd,
+                            &anchor_embd,
+                            1,
+                        )?;
+                        cp.memory_barrier()?;
+                    }
                     crate::kernels::inkling2::rms_norm(
                         ctx,
                         &cp,
@@ -1375,6 +1394,20 @@ impl LanguageModel for Inkling2Model {
             );
         }
 
+        // Resolve optional external DFlash2 drafter before sizing resident vs
+        // streaming so `want_stream` accounts for slim DFlash2 weights & rings.
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+
         // Decide before mapping the GGUF whether routed experts should stream
         // from SSD via `ExpertCache` (2-tensor fused gate+up + down layout),
         // skipping the 7.9+ GB routed-expert tensors from the GPU mmap so
@@ -1397,13 +1430,101 @@ impl LanguageModel for Inkling2Model {
                     true
                 } else if let Some(limit) = effective_limit {
                     let all_bytes: u64 = g.tensors.iter().map(|t| t.bytes).sum();
-                    let min_session = super::model::session_peak_for_cfg(
+                    let repack_savings =
+                        if super::repack::env_enabled() && !ctx.matrix_units() {
+                            super::repack::estimate_saved_bytes(&g, &cfg)
+                        } else {
+                            0
+                        };
+                    let paged_embed = super::model::paged_embed_enabled(true);
+                    let paged_embed_savings = if paged_embed {
+                        g.tensor("token_embd.weight").map_or(0, |t| t.bytes)
+                    } else {
+                        0
+                    };
+                    let df_cfg = dflash2_dir.as_deref().and_then(|dir| {
+                        crate::dflash2::DFlash2Config::from_dir(dir, &cfg).ok()
+                    });
+                    let df_q8_cb = !ctx.matrix_units();
+                    let df_pack = crate::dflash2::resolve_dflash2_pack(df_q8_cb);
+                    let dflash2_weight_bytes = df_cfg.as_ref().map_or(0, |df| {
+                        df.approx_weight_bytes_with_codebooks(df_pack, df_q8_cb)
+                    });
+                    let df_ring_bytes = df_cfg
+                        .as_ref()
+                        .and_then(|df| df.ring_bytes().ok())
+                        .unwrap_or(0);
+                    let dspark_path = if df_cfg.is_none() && options.mtp_drafts > 0 {
+                        super::dspark::find_beside(path, &cfg)?
+                    } else {
+                        None
+                    };
+                    let dspark_weight_bytes = dspark_path
+                        .as_deref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map_or(0, |m| m.len());
+                    let has_drafter = df_cfg.is_some() || dspark_path.is_some();
+                    let draft_output_bytes = if options.mtp_drafts > 0
+                        && has_drafter
+                        && g.tensor("output.weight")
+                            .is_some_and(|t| t.ty == crate::gguf::GgmlType::Bf16)
+                    {
+                        (cfg.vocab_padded as u64) * ((cfg.hidden as u64) / 32 * 18)
+                    } else {
+                        0
+                    };
+                    let all_rel_bias_f32 = (0..cfg.n_phys).all(|i| {
+                        g.tensor(&format!("blk.{i}.attn_rel_bias.weight"))
+                            .is_some_and(|t| t.ty == crate::gguf::GgmlType::F32)
+                    });
+                    let has_rel_table = super::model::needs_rel_table_for_ctx(
+                        ctx,
                         &cfg,
-                        capacity_cap(4096),
-                        checkpoints,
+                        all_rel_bias_f32,
                     );
-                    let min_overhead = (256u64 << 20).saturating_add(min_session);
-                    all_bytes.saturating_add(min_overhead) > limit
+                    let verify_drafts = if options.mtp_drafts > 0 && has_drafter {
+                        options.mtp_drafts.min(super::dspark::MAX_DRAFTS)
+                    } else {
+                        0
+                    };
+                    // Check resident feasibility at the narrowest practical
+                    // prefill width (64 rows, matching `select_prefill_rows_for_limit`
+                    // stepping down 256 -> 128 -> 64 -> 32) so models that fit
+                    // resident never stream experts unnecessarily.
+                    let min_prefill_rows =
+                        plan::prefill_rows_for_limit(64, Some(limit));
+                    let scratch_bytes = super::model::estimate_scratch_bytes(
+                        &cfg,
+                        min_prefill_rows,
+                        has_rel_table,
+                        paged_embed,
+                        ctx.matrix_units(),
+                        verify_drafts,
+                        df_cfg.as_ref(),
+                    );
+                    let min_ctx = options
+                        .session_context
+                        .map_or(2048, |s| s.max_seq.clamp(512, 2048));
+                    let session_bytes = super::model::session_peak_for_cfg(
+                        &cfg,
+                        capacity_cap(min_ctx),
+                        checkpoints,
+                    )
+                    .saturating_add(
+                        df_ring_bytes.saturating_mul(1 + checkpoints as u64),
+                    );
+                    let est = ResidentEstimate {
+                        total_gguf_bytes: all_bytes,
+                        repack_savings,
+                        paged_embed_savings,
+                        drafter_weight_bytes: dflash2_weight_bytes
+                            .saturating_add(dspark_weight_bytes),
+                        draft_output_bytes,
+                        scratch_bytes,
+                        session_bytes,
+                        safety_margin_bytes: RESIDENT_SAFETY_MARGIN,
+                    };
+                    est.should_stream(limit)
                 } else {
                     false
                 };
@@ -1413,34 +1534,29 @@ impl LanguageModel for Inkling2Model {
             }
         }
 
-        let mut model = Inkling2Model::load_locked(
+        let mut model = Inkling2Model::load_locked_with_opts(
             ctx,
             path,
             stream_store.is_some(),
+            effective_limit,
             crate::instance::acquire,
         )?;
         model.memory_limit = effective_limit;
+        model.prefill_rows =
+            plan::prefill_rows_for_limit(model.prefill_rows, effective_limit);
 
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
         // / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`), plus optional
         // bundled DSpark (`mtp.safetensors`) for hybrid fallback past 2K.
-        let dflash2_dir = if options.mtp_drafts > 0 {
-            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        if dflash2_dir.is_some() {
-            anyhow::bail!(
-                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
-            );
-        }
         if let Some(df_dir) = &dflash2_dir {
-            let pack = crate::dflash2::resolve_dflash2_pack(
-                model.memory_limit.is_some() && !ctx.matrix_units(),
-            );
-            let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx, df_dir, &model.cfg, pack,
+            let q8_codebooks = model.memory_limit.is_some() && !ctx.matrix_units();
+            let pack = crate::dflash2::resolve_dflash2_pack(q8_codebooks);
+            let mut df = crate::dflash2::DFlash2Weights::load_with_codebooks(
+                ctx,
+                df_dir,
+                &model.cfg,
+                pack,
+                q8_codebooks,
             )?;
             // Inkling 2 Mini's target attention is mostly SWA-2048, so DFlash2's
             // 2048-token window outperforms DSpark across 1K (+17%), 4K (+28%
@@ -1729,6 +1845,7 @@ impl LanguageModel for Inkling2Model {
         #[cfg(target_os = "linux")]
         cp.set_short();
         let tok_in = scratch.next_token.view(slot_in, &[1])?;
+        let ids_override = self.tok_embd_paged.is_none().then_some(&tok_in);
         let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
         let res = (|| -> Result<EncodedPass<'a>> {
             self.encode_forward_rows_dyn_with_aux(
@@ -1737,7 +1854,7 @@ impl LanguageModel for Inkling2Model {
                 state,
                 scratch,
                 1,
-                Some(&tok_in),
+                ids_override,
                 false,
                 true,
                 false,
@@ -2018,6 +2135,42 @@ impl Inkling2Model {
     }
 }
 
+/// Driver/allocator safety margin reserved when deciding whether a checkpoint
+/// fits resident without SSD expert streaming.
+const RESIDENT_SAFETY_MARGIN: u64 = 128 << 20;
+
+/// Post-diet resident memory breakdown evaluated before mapping GGUF weights
+/// so `want_stream` credits BF16 controller repack, paged `token_embd`, dropped
+/// `rel_table`, capped prefill scratch, and slim drafter weights/rings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResidentEstimate {
+    pub total_gguf_bytes: u64,
+    pub repack_savings: u64,
+    pub paged_embed_savings: u64,
+    pub drafter_weight_bytes: u64,
+    pub draft_output_bytes: u64,
+    pub scratch_bytes: u64,
+    pub session_bytes: u64,
+    pub safety_margin_bytes: u64,
+}
+
+impl ResidentEstimate {
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.total_gguf_bytes
+            .saturating_sub(self.repack_savings)
+            .saturating_sub(self.paged_embed_savings)
+            .saturating_add(self.drafter_weight_bytes)
+            .saturating_add(self.draft_output_bytes)
+            .saturating_add(self.scratch_bytes)
+            .saturating_add(self.session_bytes)
+            .saturating_add(self.safety_margin_bytes)
+    }
+
+    pub(crate) fn should_stream(&self, limit: u64) -> bool {
+        self.total_bytes() > limit
+    }
+}
+
 fn is_out_of_device_memory(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         let msg = cause.to_string();
@@ -2118,6 +2271,171 @@ mod tests {
         .expect_err("all candidates OOM should fail");
         assert_eq!(tried, vec![1024, 512, 256, 128, 64, 32]);
         assert!(format!("{err:#}").contains("ERROR_OUT_OF_DEVICE_MEMORY"));
+    }
+
+    fn inkling2_test_cfg() -> super::super::config::Config {
+        use super::super::config::{ARCH_LOOP, Config, tests::base_meta};
+        use crate::gguf::Value;
+        let mut m = base_meta(ARCH_LOOP, 24);
+        m.insert(format!("{ARCH_LOOP}.loop.start"), Value::U32(6));
+        m.insert(format!("{ARCH_LOOP}.loop.end"), Value::U32(18));
+        m.insert(format!("{ARCH_LOOP}.loop.count"), Value::U32(3));
+        m.insert(format!("{ARCH_LOOP}.loop.gate_rank"), Value::U32(64));
+        m.insert(format!("{ARCH_LOOP}.loop.varying"), Value::Bool(false));
+        Config::from_metadata(&m).expect("valid Inkling2 config")
+    }
+
+    fn inkling2_dflash2_test_cfg(
+        cfg: &super::super::config::Config,
+    ) -> crate::dflash2::DFlash2Config {
+        let json = br#"{
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "final_logit_softcapping": 30.0,
+                "mask_token_id": 200056,
+                "selector_rank": 256,
+                "selector_softcap_mode": "after_correction",
+                "selector_top_k": 16,
+                "target_layer_ids": [5, 23, 41, 48]
+            },
+            "head_dim": 128,
+            "hidden_size": 2304,
+            "intermediate_size": 6912,
+            "is_causal": false,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+            "num_attention_heads": 32,
+            "num_hidden_layers": 5,
+            "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": { "rope_theta": 10000.0 },
+            "sliding_window": 2048,
+            "vocab_size": 201024
+        }"#;
+        crate::dflash2::DFlash2Config::from_json(json, cfg)
+            .expect("valid Inkling2 DFlash2 config")
+    }
+
+    #[test]
+    fn want_stream_exact_accounting_fits_iq2_xxs_resident_under_budget() {
+        const MIB: u64 = 1 << 20;
+        let limit_8_6_gib = (8.6 * (1u64 << 30) as f64) as u64;
+        let limit_8_8_gib = (8.8 * (1u64 << 30) as f64) as u64;
+        let cfg = inkling2_test_cfg();
+        let df_cfg = inkling2_dflash2_test_cfg(&cfg);
+        let df_weights = df_cfg
+            .approx_weight_bytes_with_codebooks(crate::dflash2::DFlash2Pack::Q4K, true);
+        let df_ring = df_cfg.ring_bytes().unwrap();
+
+        // Real UD-IQ2_XXS GGUF (~7.96 GiB = 8151 MiB), 54 MiB BF16 controller repack,
+        // 234.65 MiB paged IQ4_XS token_embd, slim DFlash2 (Q4_K + Q8_0 codebooks,
+        // 2080-slot ring), and no rel_table on M4 matrix8_f16.
+        let iq2_xxs_bytes = (7.96 * (1u64 << 30) as f64) as u64;
+        let repack_savings = 54 * MIB;
+        let paged_embed_savings = 201_024u64 * 1224;
+
+        // Benchmark / single-session mode (checkpoints = 0) fits resident at 128 rows
+        // with the 128 MiB safety margin under 8.6 GiB.
+        let scratch_256 = super::super::model::estimate_scratch_bytes(
+            &cfg,
+            256,
+            false,
+            true,
+            false,
+            7,
+            Some(&df_cfg),
+        );
+        let scratch_1024_with_rel = super::super::model::estimate_scratch_bytes(
+            &cfg,
+            1024,
+            true,
+            false,
+            false,
+            7,
+            Some(&df_cfg),
+        );
+        assert!(
+            scratch_1024_with_rel.saturating_sub(scratch_256) > 400 * MIB,
+            "256-row + no rel_table should save > 400 MiB vs 1024-row + rel_table"
+        );
+        let scratch_128 = super::super::model::estimate_scratch_bytes(
+            &cfg,
+            128,
+            false,
+            true,
+            false,
+            7,
+            Some(&df_cfg),
+        );
+        let session_0 = super::super::model::session_peak_for_cfg(
+            &cfg,
+            capacity_cap(2048),
+            0,
+        ) + df_ring;
+        let est_bench = ResidentEstimate {
+            total_gguf_bytes: iq2_xxs_bytes,
+            repack_savings,
+            paged_embed_savings,
+            drafter_weight_bytes: df_weights,
+            draft_output_bytes: 0,
+            scratch_bytes: scratch_128,
+            session_bytes: session_0,
+            safety_margin_bytes: RESIDENT_SAFETY_MARGIN,
+        };
+        assert!(
+            !est_bench.should_stream(limit_8_6_gib),
+            "UD-IQ2_XXS + slim DFlash2 ({:.2} GiB) must fit resident under 8.6 GiB",
+            est_bench.total_bytes() as f64 / (1u64 << 30) as f64
+        );
+
+        // Server mode with 1 checkpoint (`--checkpoints-per-session 1`
+        // `--decode-checkpoint-tokens 0`) fits resident at 64-row prefill
+        // under 8.8 GiB with 128 MiB margin.
+        let scratch_64 = super::super::model::estimate_scratch_bytes(
+            &cfg,
+            64,
+            false,
+            true,
+            false,
+            7,
+            Some(&df_cfg),
+        );
+        let session_1 = super::super::model::session_peak_for_cfg(
+            &cfg,
+            capacity_cap(2048),
+            1,
+        ) + df_ring * 2;
+        let est_serve_1 = ResidentEstimate {
+            scratch_bytes: scratch_64,
+            session_bytes: session_1,
+            ..est_bench
+        };
+        assert!(
+            !est_serve_1.should_stream(limit_8_8_gib),
+            "UD-IQ2_XXS + slim DFlash2 + 1 ckpt ({:.2} GiB) must fit resident under 8.8 GiB",
+            est_serve_1.total_bytes() as f64 / (1u64 << 30) as f64
+        );
+
+        // Larger checkpoint (`UD-Q2_K_XL` ~9.14 GB = 8.51 GiB) + DFlash2 must still stream.
+        let q2_k_xl_bytes = (9.14 * 1e9) as u64;
+        let est_large =
+            ResidentEstimate { total_gguf_bytes: q2_k_xl_bytes, ..est_serve_1 };
+        assert!(
+            est_large.should_stream(limit_8_8_gib),
+            "UD-Q2_K_XL + DFlash2 ({:.2} GiB) should stream under 8.8 GiB",
+            est_large.total_bytes() as f64 / (1u64 << 30) as f64
+        );
+
+        // Standalone DSpark (500 MiB) is accounted for and triggers streaming under 8.8 GiB.
+        let est_dspark =
+            ResidentEstimate { drafter_weight_bytes: 500 * MIB, ..est_serve_1 };
+        assert!(
+            est_dspark.should_stream(limit_8_8_gib),
+            "UD-IQ2_XXS + 500 MiB DSpark ({:.2} GiB) should stream under 8.8 GiB",
+            est_dspark.total_bytes() as f64 / (1u64 << 30) as f64
+        );
     }
 }
 
