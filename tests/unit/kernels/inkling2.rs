@@ -5221,3 +5221,706 @@ fn iq1_m_embed_moe_down_and_subnormal_match_cpu() {
         assert_close(&ty.to_f32().unwrap(), &want, 1e-1, 1e-4);
     }
 }
+
+// ---------------------------------------------------------------------------
+// q8 K/V caches (`--kv-cache q8`): rows of `C` int8 values then `C / 32` f16
+// scales (`kv_row_bytes`).
+
+/// Reads q8 cache rows back to f32 on the CPU: the layout's specification.
+fn q8_rows_to_f32(cache: &Tensor, c: usize) -> Vec<f32> {
+    let row = kv_row_bytes(KvFormat::Q8, c);
+    assert_eq!(cache.shape()[1], row);
+    let bytes = cache.contents();
+    let mut out = Vec::with_capacity(cache.shape()[0] * c);
+    for r in bytes.chunks(row) {
+        let (vals, scales) = r.split_at(c);
+        for (i, &q) in vals.iter().enumerate() {
+            let at = 2 * (i / KV_Q8_GROUP);
+            let d = half::f16::from_le_bytes([scales[at], scales[at + 1]]).to_f32();
+            out.push(f32::from(q as i8) * d);
+        }
+    }
+    out
+}
+
+fn f16_tensor(ctx: &MetalContext, x: &[f32], shape: &[usize]) -> Tensor {
+    let h: Vec<half::f16> = x.iter().map(|&v| half::f16::from_f32(v)).collect();
+    Tensor::from_bytes(ctx, bytemuck::cast_slice(&h), shape, DType::F16).unwrap()
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+    let na: f64 = a.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+}
+
+fn kv_cache(ctx: &MetalContext, format: KvFormat, slots: usize, c: usize) -> Tensor {
+    let (dtype, row) = kv_cache_layout(format, c).unwrap();
+    Tensor::zeros(ctx, &[slots, row], dtype).unwrap()
+}
+
+/// One `kv_prep` input set (Inkling 2 Mini's 8 KV heads of 128): raw K/V,
+/// conv weights, dynamic taps and histories.
+struct KvInputs {
+    k_raw: Tensor,
+    v_raw: Tensor,
+    k_w: Tensor,
+    v_w: Tensor,
+    k_dyn: Tensor,
+    v_dyn: Tensor,
+    k_hist: Vec<f32>,
+    v_hist: Vec<f32>,
+}
+
+impl KvInputs {
+    fn new(ctx: &MetalContext, rng: &mut StdRng, rows: usize, nkv: usize) -> Self {
+        let (c, n_conv) = (nkv * 128, 4);
+        let t = |rng: &mut StdRng, n: usize, shape: &[usize], lim: f32| {
+            Tensor::from_f32(ctx, &f32s(rng, n, -lim, lim), shape).unwrap()
+        };
+        Self {
+            k_raw: t(rng, rows * c, &[rows, c], 1.0),
+            v_raw: t(rng, rows * c, &[rows, c], 1.0),
+            k_w: t(rng, c * n_conv, &[c, n_conv], 0.5),
+            v_w: t(rng, c * n_conv, &[c, n_conv], 0.5),
+            k_dyn: t(rng, rows * nkv * n_conv, &[rows, nkv, n_conv], 0.5),
+            v_dyn: t(rng, rows * nkv * n_conv, &[rows, nkv, n_conv], 0.5),
+            k_hist: f32s(rng, c * (n_conv - 1), -0.5, 0.5),
+            v_hist: f32s(rng, c * (n_conv - 1), -0.5, 0.5),
+        }
+    }
+
+    /// Writes all rows into `k`/`v` from fresh copies of the histories,
+    /// one decode step at a time (`kv_prep`) or as one prompt run
+    /// (`kv_prep_prefill`).
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        ctx: &MetalContext,
+        k: &Tensor,
+        v: &Tensor,
+        rows: usize,
+        nkv: usize,
+        is_swa: bool,
+        pos0: usize,
+        slots: usize,
+        prefill: bool,
+    ) {
+        let c = nkv * 128;
+        let kh = Tensor::from_f32(ctx, &self.k_hist, &[3, c]).unwrap();
+        let vh = Tensor::from_f32(ctx, &self.v_hist, &[3, c]).unwrap();
+        let (kd, vd) =
+            if is_swa { (None, None) } else { (Some(&self.k_dyn), Some(&self.v_dyn)) };
+        let (qk_clip, eps) = (22.627_417, 1e-6);
+        run(ctx, |pass| {
+            if prefill {
+                kv_prep_prefill(
+                    ctx,
+                    pass,
+                    &self.k_raw,
+                    &self.v_raw,
+                    &self.k_w,
+                    &self.v_w,
+                    kd,
+                    vd,
+                    &kh,
+                    &vh,
+                    k,
+                    v,
+                    rows,
+                    nkv,
+                    4,
+                    is_swa,
+                    pos0,
+                    slots,
+                    qk_clip,
+                    eps,
+                )
+                .unwrap();
+            } else {
+                kv_prep(
+                    ctx,
+                    pass,
+                    &self.k_raw,
+                    &self.v_raw,
+                    &self.k_w,
+                    &self.v_w,
+                    kd,
+                    vd,
+                    &kh,
+                    &vh,
+                    k,
+                    v,
+                    None,
+                    None,
+                    rows,
+                    nkv,
+                    4,
+                    is_swa,
+                    pos0,
+                    slots,
+                    qk_clip,
+                    eps,
+                )
+                .unwrap();
+            }
+        });
+    }
+}
+
+/// `kv_prep` and `kv_prep_prefill` write q8 rows that hold the f16 path's
+/// values to within half a quantization step, with each 32-value group's
+/// largest value at +-127, through a wrapping local ring and a dynamic-tap
+/// global cache; the prompt-run writer is bit-identical to the decode one.
+#[test]
+fn kv_prep_q8_rows_quantize_the_f16_rows() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(2101);
+    let nkv = 8;
+    let c = nkv * 128;
+    for (is_swa, rows, pos0, slots) in [(true, 50, 40, 64), (false, 37, 5, 64)] {
+        let inputs = KvInputs::new(&ctx, &mut rng, rows, nkv);
+        let (k16, v16) = (
+            kv_cache(&ctx, KvFormat::Bf16, slots, c),
+            kv_cache(&ctx, KvFormat::Bf16, slots, c),
+        );
+        let (k8, v8) = (
+            kv_cache(&ctx, KvFormat::Q8, slots, c),
+            kv_cache(&ctx, KvFormat::Q8, slots, c),
+        );
+        let (k8p, v8p) = (
+            kv_cache(&ctx, KvFormat::Q8, slots, c),
+            kv_cache(&ctx, KvFormat::Q8, slots, c),
+        );
+        inputs.write(&ctx, &k16, &v16, rows, nkv, is_swa, pos0, slots, false);
+        inputs.write(&ctx, &k8, &v8, rows, nkv, is_swa, pos0, slots, false);
+        inputs.write(&ctx, &k8p, &v8p, rows, nkv, is_swa, pos0, slots, true);
+        assert_eq!(
+            k8p.contents(),
+            k8.contents(),
+            "kv_prep_prefill q8 K (swa={is_swa})"
+        );
+        assert_eq!(
+            v8p.contents(),
+            v8.contents(),
+            "kv_prep_prefill q8 V (swa={is_swa})"
+        );
+
+        let row = kv_row_bytes(KvFormat::Q8, c);
+        for (f16, q8) in [(&k16, &k8), (&v16, &v8)] {
+            let want = f16.to_f32().unwrap();
+            let got = q8_rows_to_f32(q8, c);
+            let bytes = q8.contents();
+            let written: Vec<usize> = (pos0..pos0 + rows)
+                .map(|p| if is_swa { p % slots } else { p })
+                .collect();
+            for slot in 0..slots {
+                let vals = &bytes[slot * row..slot * row + c];
+                if !written.contains(&slot) {
+                    assert!(
+                        bytes[slot * row..(slot + 1) * row].iter().all(|&b| b == 0)
+                    );
+                    continue;
+                }
+                for g in 0..c / KV_Q8_GROUP {
+                    let at = slot * row + c + 2 * g;
+                    let d =
+                        half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32();
+                    let group =
+                        slot * c + g * KV_Q8_GROUP..slot * c + (g + 1) * KV_Q8_GROUP;
+                    let peak = vals[g * KV_Q8_GROUP..(g + 1) * KV_Q8_GROUP]
+                        .iter()
+                        .map(|&q| (q as i8).unsigned_abs())
+                        .max()
+                        .unwrap();
+                    assert_eq!(
+                        peak, 127,
+                        "group {g} of slot {slot} does not reach +-127"
+                    );
+                    for i in group {
+                        let err = (got[i] - want[i]).abs();
+                        assert!(
+                            err <= 0.5 * d * 1.001 + want[i].abs() * 1e-3,
+                            "slot {slot} value {i}: q8 {} vs f16 {} (step {d})",
+                            got[i],
+                            want[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks `kv_prep` and `kv_prep_prefill` (both `n_conv = 4` and generic
+/// `n_conv = 3`) directly against `cpu_ref::quantize_q8` across an all-zero
+/// row (`amax == 0`), tiny (`1e-6`), and large (`1e4`) non-uniform group
+/// scales.
+#[test]
+fn kv_prep_q8_matches_cpu_ref_and_handles_edge_cases() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(2103);
+    let (nkv, hd) = (2usize, 128usize);
+    let c = nkv * hd;
+    let rows = 4usize;
+    let slots = 8usize;
+    let (qk_clip, eps) = (22.627_417f32, 1e-6f32);
+
+    // Row 0: all zeros (tests amax == 0 -> d == 0, q == 0, no NaN).
+    // Row 1..3: distinct per-32-group scales across tiny (1e-6) and large (1e4).
+    let group_scales = [1e-6f32, 0.5, 10.0, 1e4, 1e-5, 2.0, 50.0, 5e3];
+    let mut k_raw_v = vec![0.0f32; rows * c];
+    let mut v_raw_v = vec![0.0f32; rows * c];
+    for r in 1..rows {
+        for g in 0..(c / KV_Q8_GROUP) {
+            let sk = group_scales[g];
+            let sv = if g % 2 == 0 { 1e-3 } else { 2.0 };
+            for i in 0..KV_Q8_GROUP {
+                let idx = r * c + g * KV_Q8_GROUP + i;
+                k_raw_v[idx] = rng.gen_range(-1.0..1.0) * sk;
+                v_raw_v[idx] = rng.gen_range(-1.0..1.0) * sv;
+            }
+        }
+    }
+
+    // Zero conv weights/histories -> sconv output is `x / sqrt(n_conv + 1)`,
+    // followed by L2 qk_clip on K (using high clip=1e6 so 1e4 groups stay
+    // unclipped) and per-head RMSNorm on V.
+    let high_clip = 1e6f32;
+    for n_conv in [4usize, 3usize] {
+        let scale = 1.0f32 / ((n_conv + 1) as f32).sqrt();
+        let k_raw = Tensor::from_f32(&ctx, &k_raw_v, &[rows, c]).unwrap();
+        let v_raw = Tensor::from_f32(&ctx, &v_raw_v, &[rows, c]).unwrap();
+        let k_w = Tensor::zeros(&ctx, &[c, n_conv], DType::F32).unwrap();
+        let v_w = Tensor::zeros(&ctx, &[c, n_conv], DType::F32).unwrap();
+
+        let k8 = kv_cache(&ctx, KvFormat::Q8, slots, c);
+        let v8 = kv_cache(&ctx, KvFormat::Q8, slots, c);
+        let k8p = kv_cache(&ctx, KvFormat::Q8, slots, c);
+        let v8p = kv_cache(&ctx, KvFormat::Q8, slots, c);
+        for (prefill, kc, vc) in [(false, &k8, &v8), (true, &k8p, &v8p)] {
+            let kh = Tensor::zeros(&ctx, &[n_conv - 1, c], DType::F32).unwrap();
+            let vh = Tensor::zeros(&ctx, &[n_conv - 1, c], DType::F32).unwrap();
+            run(&ctx, |pass| {
+                if prefill {
+                    kv_prep_prefill(
+                        &ctx, pass, &k_raw, &v_raw, &k_w, &v_w, None, None, &kh, &vh,
+                        kc, vc, rows, nkv, n_conv, true, 0, slots, high_clip, eps,
+                    )
+                    .unwrap();
+                } else {
+                    kv_prep(
+                        &ctx, pass, &k_raw, &v_raw, &k_w, &v_w, None, None, &kh, &vh,
+                        kc, vc, None, None, rows, nkv, n_conv, true, 0, slots,
+                        high_clip, eps,
+                    )
+                    .unwrap();
+                }
+            });
+        }
+        assert_eq!(
+            k8p.contents(),
+            k8.contents(),
+            "n_conv={n_conv} K prefill vs decode"
+        );
+        assert_eq!(
+            v8p.contents(),
+            v8.contents(),
+            "n_conv={n_conv} V prefill vs decode"
+        );
+
+        let row_b = kv_row_bytes(KvFormat::Q8, c);
+        let k_bytes = k8.contents();
+        let v_bytes = v8.contents();
+        assert!(k_bytes[..row_b].iter().all(|&b| b == 0), "zero K row not all zero");
+        assert!(v_bytes[..row_b].iter().all(|&b| b == 0), "zero V row not all zero");
+
+        for r in 1..rows {
+            let mut k_cpu = vec![0.0f32; c];
+            let mut v_cpu = vec![0.0f32; c];
+            for kh in 0..nkv {
+                let off = r * c + kh * hd;
+                let ks: Vec<f32> =
+                    k_raw_v[off..off + hd].iter().map(|&x| x * scale).collect();
+                let k_tot: f32 = ks.iter().map(|&x| x * x).sum();
+                let kf = (high_clip / (k_tot.sqrt() + 1e-6)).clamp(0.0, 1.0);
+                for i in 0..hd {
+                    k_cpu[kh * hd + i] = ks[i] * kf;
+                }
+                let vs: Vec<f32> =
+                    v_raw_v[off..off + hd].iter().map(|&x| x * scale).collect();
+                let v_tot: f32 = vs.iter().map(|&x| x * x).sum();
+                let vf = 1.0 / (v_tot / (hd as f32) + eps).sqrt();
+                for i in 0..hd {
+                    v_cpu[kh * hd + i] = vs[i] * vf;
+                }
+            }
+            for (tag, cpu_row, gpu_bytes) in
+                [("K", &k_cpu, k_bytes), ("V", &v_cpu, v_bytes)]
+            {
+                let (want_q, want_s) = crate::cpu_ref::quantize_q8(cpu_row, KV_Q8_GROUP);
+                let got_row = &gpu_bytes[r * row_b..(r + 1) * row_b];
+                for (g, &ws) in want_s.iter().enumerate() {
+                    let at = c + 2 * g;
+                    let gs = half::f16::from_le_bytes([got_row[at], got_row[at + 1]]);
+                    assert!(
+                        gs.to_bits().abs_diff(ws.to_bits()) <= 1,
+                        "n_conv={n_conv} {tag} r={r} g={g}: scale {gs:?} vs {ws:?}"
+                    );
+                }
+                for i in 0..c {
+                    let gq = got_row[i] as i8;
+                    let wq = want_q[i];
+                    assert!(
+                        (i16::from(gq) - i16::from(wq)).abs() <= 1,
+                        "n_conv={n_conv} {tag} r={r} i={i}: code {gq} vs {wq}"
+                    );
+                }
+            }
+        }
+    }
+    let _ = qk_clip;
+}
+
+/// Every Inkling 2 attention kernel reachable on M1-M4 reads a q8 cache as
+/// the f16 cache of its dequantized values (to f16 rounding), and stays
+/// within q8's error of the f16 cache the same inputs write: decode (m = 1)
+/// and verify (m = 4) through split-K fused and table-bias kernels, prompt
+/// runs through the m8 and scalar kernels, local and global layers, short
+/// and long (BK = 64 and BK > 64 split) global contexts.
+#[test]
+fn attention_q8_cache_matches_f16_cache_decode_verify_and_prefill() {
+    let ctx = ctx();
+    let m8 = attention_m8_split_supported(&ctx);
+    let m8_prefill = !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 256;
+    let mut rng = StdRng::seed_from_u64(2102);
+    let (nh, nkv, hd, rel_len, ext, window) = (24, 8, 128, 16, 256, 256);
+    let c = nkv * hd;
+    let (qk_clip, rel_clip_thr) = (22.627_417f32, 4.0f32);
+    let (mut worst_cos, mut worst_read, mut worst_q8) = (1.0f64, 0.0f32, 0.0f32);
+    for (is_swa, total, slots) in [
+        (true, 600, window + 64),
+        (false, 64, 64),
+        (false, 300, 300),
+        (false, 2051, 2051),
+        (false, 2100, 2100),
+    ] {
+        let (lf, la) = if is_swa { (0, 0.0) } else { (128, 0.1f32) };
+        let inputs = KvInputs::new(&ctx, &mut rng, total, nkv);
+        let (k16, v16) = (
+            kv_cache(&ctx, KvFormat::Bf16, slots, c),
+            kv_cache(&ctx, KvFormat::Bf16, slots, c),
+        );
+        let (k8, v8) = (
+            kv_cache(&ctx, KvFormat::Q8, slots, c),
+            kv_cache(&ctx, KvFormat::Q8, slots, c),
+        );
+        inputs.write(&ctx, &k16, &v16, total, nkv, is_swa, 0, slots, false);
+        inputs.write(&ctx, &k8, &v8, total, nkv, is_swa, 0, slots, false);
+        assert_eq!(kv_cache_format(&k8, &v8, nkv).unwrap(), KvFormat::Q8);
+        assert_eq!(kv_cache_format(&k16, &v16, nkv).unwrap(), KvFormat::Bf16);
+        let kdq = f16_tensor(&ctx, &q8_rows_to_f32(&k8, c), &[slots, c]);
+        let vdq = f16_tensor(&ctx, &q8_rows_to_f32(&v8, c), &[slots, c]);
+
+        let q_clip =
+            Tensor::from_f32(&ctx, &f32s(&mut rng, nh * hd, 0.5, 1.5), &[nh, hd])
+                .unwrap();
+        let rel_bias = f32s(&mut rng, ext * rel_len, -0.3, 0.3);
+        let tw_rb = QWeight::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&rel_bias),
+            GgmlType::F32,
+            rel_len,
+            ext,
+        )
+        .unwrap();
+        let trc = Tensor::from_f32(
+            &ctx,
+            &f32s(&mut rng, nh * rel_len, 0.5, 1.5),
+            &[nh, rel_len],
+        )
+        .unwrap();
+        let tpart =
+            Tensor::zeros(&ctx, &[8, nh, ATTN_SPLIT_MAX_CHUNKS, 130], DType::F32)
+                .unwrap();
+
+        // (name, rows): every kernel runs the last `rows` positions.
+        // The scalar split kernel uses table bias here because `attention_split_rel`
+        // stays f16-only (model routing takes `m8_split_rel` instead).
+        let mut cases: Vec<(&str, usize)> =
+            vec![("split_table", 1), ("split_table", 4), ("fused_table", 9)];
+        if m8 {
+            cases.extend([
+                ("m8_split_rel", 1),
+                ("m8_split_rel", 2),
+                ("m8_split_rel", 3),
+                ("m8_split_rel", 4),
+                ("m8_split_rel", 8),
+                ("m8_split_table", 4),
+            ]);
+        }
+        if m8_prefill {
+            cases.extend([("m8_rel", 40), ("m8_table", 40)]);
+        }
+        for (name, rows) in cases {
+            let pos0 = total - rows;
+            let q = Tensor::from_f32(
+                &ctx,
+                &f32s(&mut rng, rows * nh * hd, -2.0, 2.0),
+                &[rows, nh * hd],
+            )
+            .unwrap();
+            let r = Tensor::from_f32(
+                &ctx,
+                &f32s(&mut rng, rows * nh * rel_len, -1.5, 1.5),
+                &[rows, nh * rel_len],
+            )
+            .unwrap();
+            let sinks = Tensor::from_f32(
+                &ctx,
+                &f32s(&mut rng, rows * nh, -0.5, 0.5),
+                &[rows, nh],
+            )
+            .unwrap();
+            let gate = Tensor::from_f32(
+                &ctx,
+                &f32s(&mut rng, rows * nh * hd, -2.0, 2.0),
+                &[rows, nh * hd],
+            )
+            .unwrap();
+            let table = Tensor::zeros(&ctx, &[rows, nh * ext], DType::F32).unwrap();
+            run(&ctx, |pass| {
+                rel_bias_clipped_ext(
+                    &ctx,
+                    pass,
+                    &r,
+                    &tw_rb,
+                    &table,
+                    Some(&trc),
+                    rows * nh,
+                    nh,
+                    ext,
+                    rel_clip_thr,
+                    pos0,
+                    lf,
+                    la,
+                )
+                .unwrap();
+            });
+            let attend = |k: &Tensor, v: &Tensor| -> Vec<f32> {
+                let out = Tensor::zeros(&ctx, &[rows, nh * hd], DType::F32).unwrap();
+                let (g, qc) = (Some(&gate), Some(&q_clip));
+                run(&ctx, |pass| {
+                    match name {
+                        "split_table" => attention_split_fused(
+                            &ctx, pass, &q, k, v, &table, &sinks, &tpart, &out, g, qc,
+                            rows, nh, nkv, pos0, slots, is_swa, window, ext, qk_clip,
+                            lf, la,
+                        ),
+                        "fused_table" => attention_fused(
+                            &ctx, pass, &q, k, v, &table, &sinks, &out, g, qc, rows,
+                            nh, nkv, pos0, slots, is_swa, window, ext, qk_clip, lf, la,
+                        ),
+                        "m8_split_rel" => attention_m8_split_rel(
+                            &ctx,
+                            pass,
+                            &q,
+                            k,
+                            v,
+                            &r,
+                            &tw_rb,
+                            Some(&trc),
+                            &sinks,
+                            &tpart,
+                            &out,
+                            g,
+                            qc,
+                            rows,
+                            nh,
+                            nkv,
+                            pos0,
+                            slots,
+                            is_swa,
+                            window,
+                            ext,
+                            qk_clip,
+                            rel_clip_thr,
+                            lf,
+                            la,
+                        ),
+                        "m8_split_table" => attention_m8_split(
+                            &ctx, pass, &q, k, v, &table, &sinks, &tpart, &out, g, qc,
+                            rows, nh, nkv, pos0, slots, is_swa, window, ext, qk_clip,
+                            lf, la,
+                        ),
+                        "m8_rel" => attention_m8_rel(
+                            &ctx,
+                            pass,
+                            &q,
+                            k,
+                            v,
+                            &r,
+                            &tw_rb,
+                            Some(&trc),
+                            &sinks,
+                            &out,
+                            g,
+                            qc,
+                            rows,
+                            nh,
+                            nkv,
+                            pos0,
+                            slots,
+                            is_swa,
+                            window,
+                            ext,
+                            qk_clip,
+                            rel_clip_thr,
+                            lf,
+                            la,
+                        ),
+                        "m8_table" => attention_m8(
+                            &ctx, pass, &q, k, v, &table, &sinks, &out, g, qc, rows,
+                            nh, nkv, pos0, slots, is_swa, window, ext, qk_clip, lf, la,
+                        ),
+                        other => unreachable!("{other}"),
+                    }
+                    .unwrap();
+                });
+                out.to_f32().unwrap()
+            };
+            let got = attend(&k8, &v8);
+            let dequant = attend(&kdq, &vdq);
+            let f16 = attend(&k16, &v16);
+            let case = format!("{name} rows={rows} swa={is_swa} keys={total}");
+            let scale = f16.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(scale > 0.05, "{case}: degenerate output");
+            let read_err = max_abs_diff(&got, &dequant);
+            assert!(
+                read_err <= 2e-3 * scale.max(1.0),
+                "{case}: q8 read error {read_err}"
+            );
+            let cos = cosine(&got, &f16);
+            let q8_err = max_abs_diff(&got, &f16);
+            assert!(cos > 0.999, "{case}: cosine {cos} against the f16 cache");
+            assert!(
+                q8_err <= 0.05 * scale,
+                "{case}: q8 error {q8_err} (output scale {scale})"
+            );
+            worst_cos = worst_cos.min(cos);
+            worst_read = worst_read.max(read_err / scale);
+            worst_q8 = worst_q8.max(q8_err / scale);
+        }
+    }
+    eprintln!(
+        "q8 attention: worst cosine {worst_cos:.6} against f16 caches, \
+         worst max |err| {worst_q8:.3e} (q8 vs f16) and {worst_read:.3e} \
+         (q8 vs dequantized f16) of the largest output"
+    );
+}
+
+/// Grouped continuous-batching (`combine_sessions`) over `KvFormat::Q8` caches
+/// matches ungrouped per-session Q8 attention bit-for-bit across direct and
+/// split-K rows.
+#[test]
+fn attention_sessions_q8_mix_direct_and_split_rows() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(2104);
+    let positions = [63usize, 0, 127, 125];
+    let (rows, nh, nkv, cap, ext) = (positions.len(), 6, 2, 128, 64);
+    let width = nh * 128;
+    let c = nkv * 128;
+    let inputs = KvInputs::new(&ctx, &mut rng, cap, nkv);
+    let (kc, vc) =
+        (kv_cache(&ctx, KvFormat::Q8, cap, c), kv_cache(&ctx, KvFormat::Q8, cap, c));
+    inputs.write(&ctx, &kc, &vc, cap, nkv, false, 0, cap, false);
+
+    let mut random =
+        |len| Tensor::from_f32(&ctx, &f32s(&mut rng, len, -0.5, 0.5), &[len]).unwrap();
+    let q = random(rows * width);
+    let gate = random(rows * width);
+    let sinks = random(rows * nh);
+    let table = random(rows * nh * ext);
+    let stride = nh * ATTN_SPLIT_MAX_CHUNKS * PARTIAL_WIDTH;
+    let scratch = Tensor::zeros(&ctx, &[rows * stride], DType::F32).unwrap();
+
+    let execute = |grouped: bool| -> Vec<f32> {
+        let out = Tensor::zeros(&ctx, &[rows, width], DType::F32).unwrap();
+        let pass = ctx.begin_concurrent().unwrap();
+        let mut counts = [0; 4];
+        let mut used = 0;
+        for (i, pos) in positions.into_iter().enumerate() {
+            let row = |t: &Tensor, w: usize| t.view(i * w, &[w]).unwrap();
+            attention_split_inner::<true>(
+                grouped.then_some(&mut counts[i]),
+                &ctx,
+                &pass,
+                &row(&q, width),
+                &kc,
+                &vc,
+                &row(&table, nh * ext),
+                &row(&sinks, nh),
+                &scratch.view(used, &[stride]).unwrap(),
+                &row(&out, width),
+                Some(&row(&gate, width)),
+                None,
+                None,
+                1,
+                nh,
+                nkv,
+                pos,
+                cap,
+                false,
+                0,
+                ext,
+                22.627_417,
+                0,
+                0.0,
+            )
+            .unwrap();
+            if grouped {
+                used += counts[i] * nh * PARTIAL_WIDTH;
+            } else {
+                pass.memory_barrier().unwrap();
+            }
+        }
+        if grouped {
+            pass.memory_barrier().unwrap();
+            combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts)
+                .unwrap();
+        }
+        pass.commit_wait().unwrap();
+        out.to_f32().unwrap()
+    };
+    assert_eq!(execute(true), execute(false));
+}
+
+/// Format validation rejects mismatched K/V dtypes, non-group-aligned widths,
+/// `Nvfp4`, and Q8 caches passed into F16-only kernels (`kv_store`,
+/// `attention_split_rel`).
+#[test]
+fn kv_q8_format_validation_and_f16_only_guards() {
+    let ctx = ctx();
+    assert!(kv_cache_layout(KvFormat::Nvfp4, 128).is_err());
+    assert!(kv_cache_layout(KvFormat::Q8, 48).is_err());
+    let k_q8 = kv_cache(&ctx, KvFormat::Q8, 8, 128);
+    let v_q8 = kv_cache(&ctx, KvFormat::Q8, 8, 128);
+    let k_f16 = kv_cache(&ctx, KvFormat::Bf16, 8, 128);
+    assert!(kv_cache_format(&k_q8, &k_f16, 1).is_err());
+    assert!(kv_cache_format(&k_q8, &v_q8, 2).is_err());
+
+    let zeros = Tensor::zeros(&ctx, &[1, 128], DType::F32).unwrap();
+    let pass = ctx.begin().unwrap();
+    assert!(
+        kv_store(&ctx, &pass, &zeros, &zeros, &k_q8, &v_q8, 1, 128, 0, 8, false)
+            .is_err()
+    );
+    pass.commit_wait().unwrap();
+}

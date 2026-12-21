@@ -30,6 +30,33 @@
 // Params: 10 H, 11 kvh, 12 pos0, 13 slots, 14 is_swa, 15 window, 16 ext, 17 m,
 //         18 has_q_clip, 19 qk_clip, 20 log_floor, 21 log_alpha,
 //         22 chunks, 23 chunk_keys, 24 rel_ty, 25 rel_clip_thr.
+// q8 K/V variants (`*_q8`): the same kernels reading the packed q8 rows of
+// `kernels::inkling2::kv_row_bytes` ([C] int8 values then [C / 32] f16 scales,
+// C = kvh * 128) and dequantizing them into the same f16 `kv_tile`, so the
+// cooperative-matrix math and shared memory stay as they are.
+#if defined(KERNEL_inkling2_attn_m8_q8)
+#define KERNEL_inkling2_attn_m8
+#define ATTN_M8_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_m8_rel_f32_q8)
+#define KERNEL_inkling2_attn_m8_rel_f32
+#define ATTN_M8_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_m8_split_q8)
+#define KERNEL_inkling2_attn_m8_split
+#define ATTN_M8_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_m8_split_rel_f32_q8)
+#define KERNEL_inkling2_attn_m8_split_rel_f32
+#define ATTN_M8_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32_q8)
+#define KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32
+#define ATTN_M8_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_m8_bq8_split_rel_f32_q8)
+#define KERNEL_inkling2_attn_m8_bq8_split_rel_f32
+#define ATTN_M8_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32_q8)
+#define KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32
+#define ATTN_M8_KV_Q8 1
+#endif
+
 #define LILY_BF16_BITS
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
@@ -104,6 +131,33 @@ void attn_m8_store_h8(uint dst, uvec4 raw) {
     kv_tile[dst + 4u] = h2.x; kv_tile[dst + 5u] = h2.y;
     kv_tile[dst + 6u] = h3.x; kv_tile[dst + 7u] = h3.y;
 }
+
+#ifdef ATTN_M8_KV_Q8
+#ifdef ATTN_M8_BQ8
+#define ATTN_M8_LOAD16 AttnROU32x4
+#else
+#define ATTN_M8_LOAD16 U32x4
+#endif
+// 16 q8 values (one 16-byte load inside one 32-value group of scale `d`)
+// dequantized into kv_tile[dst..dst + 15].
+void attn_m8_store_q8(uint dst, uvec4 raw, float d) {
+    [[unroll]] for (uint w = 0u; w < 4u; w++) {
+        const int x = int(raw[w]);
+        kv_tile[dst + 4u * w + 0u] = float16_t(clamp(float(bitfieldExtract(x, 0, 8)) * d, -65504.0, 65504.0));
+        kv_tile[dst + 4u * w + 1u] = float16_t(clamp(float(bitfieldExtract(x, 8, 8)) * d, -65504.0, 65504.0));
+        kv_tile[dst + 4u * w + 2u] = float16_t(clamp(float(bitfieldExtract(x, 16, 8)) * d, -65504.0, 65504.0));
+        kv_tile[dst + 4u * w + 3u] = float16_t(clamp(float(bitfieldExtract(x, 24, 8)) * d, -65504.0, 65504.0));
+    }
+}
+
+// Values `d..d + 15` of head `kv` from the q8 row at `row` (`q8_c`: the
+// row's value count, where its scales start).
+void attn_m8_load_q8(uint dst, uint64_t row, uint q8_c, uint kv, uint d) {
+    const uvec4 raw = ATTN_M8_LOAD16(row + uint64_t(kv * AD + d)).v[0];
+    const float s = float(F16(row + uint64_t(q8_c + kv * 8u + ((d >> 5u) << 1u))).v[0]);
+    attn_m8_store_q8(dst, raw, s);
+}
+#endif
 
 void main() {
 #ifdef ATTN_M8_SPLIT
@@ -321,8 +375,13 @@ void main() {
     const uint k_end = k_end_tile;
 #endif
 
+#ifdef ATTN_M8_KV_Q8
+    const uint q8_c = kvh * AD;
+    const uint64_t q8_row = uint64_t(q8_c + (q8_c >> 4u));
+#else
     const uint64_t k_base = arg(1) + 2u * uint64_t(kv) * AD;
     const uint64_t v_base = arg(2) + 2u * uint64_t(kv) * AD;
+#endif
 
     // Softmax thread assignment:
     // - BQ=16: 8 threads per tile row, 8 keys each.
@@ -411,10 +470,17 @@ void main() {
         const bool k_valid = k_row >= k_lo_tile && k_row < k_end;
         uint k_slot = slot0 + kr;
         if (is_swa != 0u && k_slot >= slots_n) k_slot -= slots_n;
+#ifdef ATTN_M8_KV_Q8
+        const uint64_t k_ptr_row = arg(1) + uint64_t(k_slot) * q8_row;
+#else
         const uint64_t k_ptr_row = k_base + 2u * uint64_t(k_slot) * uint64_t(rstride);
+#endif
 
         [[dont_unroll]] for (uint d0 = 0u; d0 < AD; d0 += 32u) {
             if (k_valid) {
+#ifdef ATTN_M8_KV_Q8
+                attn_m8_load_q8(k_dst, k_ptr_row, q8_c, kv, d0 + kd);
+#else
                 const uint64_t kp = k_ptr_row + 2u * uint64_t(d0 + kd);
 #ifdef ATTN_M8_BQ8
                 attn_m8_store_h8(k_dst + 0u, AttnROU32x4(kp).v[0]);
@@ -422,6 +488,7 @@ void main() {
 #else
                 attn_m8_store_h8(k_dst + 0u, U32x4(kp).v[0]);
                 attn_m8_store_h8(k_dst + 8u, U32x4(kp + 16u).v[0]);
+#endif
 #endif
             } else {
                 [[unroll]] for (uint z = 0u; z < 16u; z++) kv_tile[k_dst + z] = float16_t(0.0);
@@ -690,6 +757,9 @@ void main() {
             if (v_row >= k_lo_tile && v_row < k_end) {
                 uint v_slot = slot0 + kb + vr;
                 if (is_swa != 0u && v_slot >= slots_n) v_slot -= slots_n;
+#ifdef ATTN_M8_KV_Q8
+                attn_m8_load_q8(v_dst, arg(2) + uint64_t(v_slot) * q8_row, q8_c, kv, vd);
+#else
                 const uint64_t vp = v_base + 2u * (uint64_t(v_slot) * uint64_t(rstride) + vd);
 #ifdef ATTN_M8_BQ8
                 attn_m8_store_h8(v_dst + 0u, AttnROU32x4(vp).v[0]);
@@ -697,6 +767,7 @@ void main() {
 #else
                 attn_m8_store_h8(v_dst + 0u, U32x4(vp).v[0]);
                 attn_m8_store_h8(v_dst + 8u, U32x4(vp + 16u).v[0]);
+#endif
 #endif
             } else {
                 [[unroll]] for (uint z = 0u; z < 16u; z++) kv_tile[v_dst + z] = float16_t(0.0);

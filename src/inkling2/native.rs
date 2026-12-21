@@ -1821,6 +1821,7 @@ fn load_model_omlx(
         expert_cache: None,
         #[cfg(target_os = "linux")]
         ane: None,
+        kv_format: crate::kernels::attention::KvFormat::Bf16,
     })
 }
 
@@ -2137,6 +2138,7 @@ fn load_model_tm(
         expert_cache: None,
         #[cfg(target_os = "linux")]
         ane: None,
+        kv_format: crate::kernels::attention::KvFormat::Bf16,
     })
 }
 

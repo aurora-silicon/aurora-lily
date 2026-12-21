@@ -5,6 +5,7 @@ use super::*;
 use crate::engine::checkpoint::tests::pattern;
 use crate::gguf::Value;
 use crate::inkling2::config::{ARCH_LOOP, Config, tests::base_meta};
+use crate::kernels::attention::KvFormat;
 
 fn histories(st: &Inkling2State) -> Vec<u8> {
     let mut out = Vec::new();
@@ -30,8 +31,8 @@ fn gpu_rollback_matches_cpu_rollback_for_every_kept_row() -> Result<()> {
     ensure!(hist_len >= 2, "a history of {hist_len} rows tests no window");
     // Rows of one verify: the anchor and seven drafts.
     let rows = 8;
-    let gpu = Inkling2State::base(&ctx, &cfg, 64, 1024, ATTN_ROWS)?;
-    let cpu = Inkling2State::base(&ctx, &cfg, 64, 1024, ATTN_ROWS)?;
+    let gpu = Inkling2State::base(&ctx, &cfg, 64, 1024, ATTN_ROWS, KvFormat::Bf16)?;
+    let cpu = Inkling2State::base(&ctx, &cfg, 64, 1024, ATTN_ROWS, KvFormat::Bf16)?;
     ensure!(gpu.slots.len() == cfg.n_visits && cfg.n_visits == 48);
     let mut trace = Vec::with_capacity(gpu.slots.len());
     for (i, s) in gpu.slots.iter().enumerate() {

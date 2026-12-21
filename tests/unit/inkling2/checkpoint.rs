@@ -3,6 +3,7 @@ use super::*;
 use crate::engine::checkpoint::tests::{pattern, round_trip};
 use crate::gguf::Value;
 use crate::inkling2::config::{ARCH_LOOP, Config, tests::base_meta};
+use crate::kernels::attention::KvFormat;
 
 /// Exercise the same lock as standalone loads without touching the real
 /// instance file or needing a checkpoint on disk.
@@ -32,6 +33,17 @@ fn instance_lock_precedes_native_and_gguf_weight_loading() -> Result<()> {
 
 #[test]
 fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
+    check_disk_snapshot(KvFormat::Bf16, 8)
+}
+
+/// q8 rings are one contiguous run of value and scale bytes per token, so
+/// snapshots, disk entries and restores move them as they move f16 rows.
+#[test]
+fn disk_snapshot_keeps_q8_rings() -> Result<()> {
+    check_disk_snapshot(KvFormat::Q8, 32)
+}
+
+fn check_disk_snapshot(kv: KvFormat, head_dim: usize) -> Result<()> {
     let ctx = MetalContext::new()?;
     let mut m = base_meta(ARCH_LOOP, 24);
     for (name, v) in [("start", 6), ("end", 18), ("count", 3), ("gate_rank", 64)] {
@@ -40,16 +52,30 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
     m.insert(format!("{ARCH_LOOP}.loop.varying"), Value::Bool(false));
     let mut cfg = Config::from_metadata(&m)?;
     cfg.window = 16;
-    cfg.head_dim = 8;
+    cfg.head_dim = head_dim;
     let mut st = Inkling2State::base(
         &ctx,
         &cfg,
         300,
         1024,
         cfg.window + crate::inkling2::model::ATTN_ROWS,
+        kv,
     )?;
-    let mut dst =
-        Inkling2State::base(&ctx, &cfg, 64, 1024, crate::inkling2::model::ATTN_ROWS)?;
+    let mut dst = Inkling2State::base(
+        &ctx,
+        &cfg,
+        64,
+        1024,
+        crate::inkling2::model::ATTN_ROWS,
+        kv,
+    )?;
+    let kw = cfg.kv_width(0);
+    for s in &st.slots {
+        assert_eq!(
+            s.k.byte_len(),
+            s.slots * crate::kernels::inkling2::kv_row_bytes(kv, kw)
+        );
+    }
     for (i, s) in st.slots.iter().enumerate() {
         for (j, t) in [&s.k, &s.v, &s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]
             .into_iter()
@@ -82,13 +108,13 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
         assert_eq!(snap.bytes(), expected.len() - 8);
         assert_eq!(
             snap.bytes(),
-            crate::inkling2::model::snapshot_bytes_for_cfg(&cfg, pos)
+            crate::inkling2::model::snapshot_bytes_for_cfg(&cfg, pos, kv)
         );
         let mut actual = Vec::new();
         snap.write_to(&mut actual)?;
         assert!(actual == expected, "snapshot mismatch at {pos}");
         if pos > 0 {
-            round_trip(&ctx, &st, &mut dst, |r| read_recurrent(&cfg, &ctx, r))?;
+            round_trip(&ctx, &st, &mut dst, |r| read_recurrent(&cfg, kv, &ctx, r))?;
         }
         // A restore must neither rely on zero padding nor touch the first
         // unwritten row. It may still contain a previous session's data.
@@ -126,29 +152,48 @@ fn check_batch(full_history: bool) -> Result<()> {
     let path = std::env::var("LILY_INKLING2_GGUF")?;
     crate::instance::acquire()?;
     let ctx = MetalContext::new()?;
-    let model = <Inkling2Model as LanguageModel>::load(
-        &ctx,
-        path.as_ref(),
-        &LoadOptions::default(),
-    )?;
-    let slots = model.cfg.window + crate::inkling2::model::ATTN_ROWS;
-    if full_history {
-        rows::tests::compare_prompts(
-            &ctx,
-            &model,
-            [0; 4],
-            [slots - 2, model.cfg.window - 1, 95, slots + 257],
-            |sc| &sc.sampler,
-        )
+    let formats: &[KvFormat] = if ctx.matrix_units() {
+        &[KvFormat::Bf16]
     } else {
-        rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
+        &[KvFormat::Bf16, KvFormat::Q8]
+    };
+    for &kv_format in formats {
+        let model = <Inkling2Model as LanguageModel>::load(
+            &ctx,
+            path.as_ref(),
+            &LoadOptions { kv_format, ..LoadOptions::default() },
+        )?;
+        let slots = model.cfg.window + crate::inkling2::model::ATTN_ROWS;
+        if full_history {
+            rows::tests::compare_prompts(
+                &ctx,
+                &model,
+                [0; 4],
+                [slots - 2, model.cfg.window - 1, 95, slots + 257],
+                |sc| &sc.sampler,
+            )?;
+        } else {
+            rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| {
+                &sc.sampler
+            })?;
+        }
     }
+    Ok(())
 }
 
 /// Short sessions must be able to grow into full rings and restore
 /// checkpoints taken on either side without moving a row to a new slot.
 #[test]
 fn short_local_rings_grow_before_wrap() -> Result<()> {
+    check_short_rings_grow(KvFormat::Bf16, 8)
+}
+
+#[test]
+fn short_q8_rings_grow_before_wrap() -> Result<()> {
+    check_short_rings_grow(KvFormat::Q8, 32)
+}
+
+fn check_short_rings_grow(kv: KvFormat, head_dim: usize) -> Result<()> {
     use crate::inkling2::model::ATTN_ROWS;
     let ctx = MetalContext::new()?;
     let mut m = base_meta(ARCH_LOOP, 24);
@@ -157,8 +202,8 @@ fn short_local_rings_grow_before_wrap() -> Result<()> {
     }
     m.insert(format!("{ARCH_LOOP}.loop.varying"), Value::Bool(false));
     let mut cfg = Config::from_metadata(&m)?;
-    cfg.head_dim = 8;
-    let mut st = Inkling2State::base(&ctx, &cfg, 173, 2048, ATTN_ROWS)?;
+    cfg.head_dim = head_dim;
+    let mut st = Inkling2State::base(&ctx, &cfg, 173, 2048, ATTN_ROWS, kv)?;
     st.pos = 173;
     st.ensure_capacity(&ctx, 200)?;
     assert_eq!(st.capacity, ATTN_ROWS);
@@ -190,7 +235,7 @@ fn short_local_rings_grow_before_wrap() -> Result<()> {
         pattern(&s.v, i + 300)?;
     }
     let wrapped = st.snapshot(&ctx)?;
-    let mut dst = Inkling2State::base(&ctx, &cfg, 64, 2048, ATTN_ROWS)?;
+    let mut dst = Inkling2State::base(&ctx, &cfg, 64, 2048, ATTN_ROWS, kv)?;
     dst.restore(&ctx, &wrapped)?;
     assert!(dst.capacity >= wrapped.pos());
     let mut want = Vec::new();
@@ -256,5 +301,148 @@ fn inkling2_grown_session_replays_exact_logits() -> Result<()> {
     assert_eq!(local(&small), local(&full));
     small.restore(&ctx, &snap)?;
     assert!(feed(&mut small, next)? == expected);
+    Ok(())
+}
+
+/// A fork copies the exact global q8 prefix rows (values and scales) and
+/// grows its caches in the source's format; mixing formats is refused.
+#[test]
+fn q8_prefix_copy_and_growth_keep_every_row_byte() -> Result<()> {
+    use crate::inkling2::model::ATTN_ROWS;
+    let ctx = MetalContext::new()?;
+    let mut m = base_meta(ARCH_LOOP, 24);
+    for (name, v) in [("start", 6), ("end", 18), ("count", 3), ("gate_rank", 64)] {
+        m.insert(format!("{ARCH_LOOP}.loop.{name}"), Value::U32(v));
+    }
+    m.insert(format!("{ARCH_LOOP}.loop.varying"), Value::Bool(false));
+    let mut cfg = Config::from_metadata(&m)?;
+    cfg.head_dim = 32;
+    let row = crate::kernels::inkling2::kv_row_bytes(KvFormat::Q8, cfg.kv_width(0));
+    let mut src = Inkling2State::base(
+        &ctx,
+        &cfg,
+        300,
+        4096,
+        cfg.window + ATTN_ROWS,
+        KvFormat::Q8,
+    )?;
+    for (i, s) in src.slots.iter().enumerate() {
+        pattern(&s.k, 2 * i)?;
+        pattern(&s.v, 2 * i + 1)?;
+    }
+    src.pos = 300;
+    let globals = |st: &Inkling2State| -> Vec<Vec<u8>> {
+        st.slots
+            .iter()
+            .filter(|s| !s.swa)
+            .flat_map(|s| [&s.k, &s.v])
+            .map(|t| t.contents()[..250 * row].to_vec())
+            .collect()
+    };
+    let mut dst = Inkling2State::base(
+        &ctx,
+        &cfg,
+        64,
+        4096,
+        cfg.window + ATTN_ROWS,
+        KvFormat::Q8,
+    )?;
+    dst.copy_prefix_from(&ctx, &src, 250)?;
+    assert_eq!(dst.pos, 250);
+    assert!(dst.capacity >= 250);
+    assert!(globals(&dst) == globals(&src));
+    // Growing past the copied prefix keeps its bytes and the q8 layout.
+    dst.ensure_capacity(&ctx, 1000)?;
+    assert!(globals(&dst) == globals(&src));
+    for s in dst.slots.iter().filter(|s| !s.swa) {
+        assert_eq!((s.k.dtype(), s.k.shape()[1]), (DType::I8, row));
+        assert!(s.slots >= 1000);
+    }
+    let mut f16 = Inkling2State::base(
+        &ctx,
+        &cfg,
+        64,
+        4096,
+        cfg.window + ATTN_ROWS,
+        KvFormat::Bf16,
+    )?;
+    assert!(f16.copy_prefix_from(&ctx, &src, 10).is_err());
+    Ok(())
+}
+
+fn inkling2_loop_test_cfg() -> Config {
+    let mut m = base_meta(ARCH_LOOP, 24);
+    for (name, v) in [("start", 6), ("end", 18), ("count", 3), ("gate_rank", 64)] {
+        m.insert(format!("{ARCH_LOOP}.loop.{name}"), Value::U32(v));
+    }
+    m.insert(format!("{ARCH_LOOP}.loop.varying"), Value::Bool(false));
+    Config::from_metadata(&m).expect("valid Inkling2 config")
+}
+
+/// q8 rows take 17/32 of f16's byte width (1.0625 vs 2 bytes/value) in
+/// global K/V, local rings, and snapshots alike, while F32 short-conv
+/// histories stay unchanged.
+#[test]
+fn q8_kv_session_accounting_is_17_32_of_f16() {
+    use crate::inkling2::model::{
+        global_kv_bytes_for_cfg, recurrent_bytes_for_cfg, snapshot_bytes_for_cfg,
+    };
+    let cfg = inkling2_loop_test_cfg();
+    let (tok16, wide16) = global_kv_bytes_for_cfg(&cfg, KvFormat::Bf16);
+    let (tok8, wide8) = global_kv_bytes_for_cfg(&cfg, KvFormat::Q8);
+    assert_eq!((tok16, wide16), (8 * 2 * 1024 * 2, 2 * 1024 * 2));
+    assert_eq!((tok8 * 32, wide8 * 32), (tok16 * 17, wide16 * 17));
+    let rings = |kv| {
+        recurrent_bytes_for_cfg(&cfg, kv) - snapshot_bytes_for_cfg(&cfg, 0, kv)
+    };
+    let snaps = |kv| {
+        snapshot_bytes_for_cfg(&cfg, cfg.window, kv)
+            - snapshot_bytes_for_cfg(&cfg, 0, kv)
+    };
+    assert_eq!(rings(KvFormat::Q8) * 32, rings(KvFormat::Bf16) * 17);
+    assert_eq!(snaps(KvFormat::Q8) * 32, snaps(KvFormat::Bf16) * 17);
+    assert_eq!(
+        snapshot_bytes_for_cfg(&cfg, 0, KvFormat::Q8),
+        snapshot_bytes_for_cfg(&cfg, 0, KvFormat::Bf16)
+    );
+}
+
+/// Under a fixed remaining budget, q8 caches leave room for more than twice
+/// the fitted context of f16 caches while staying within the budget.
+#[test]
+fn q8_kv_fits_longer_context_than_f16_under_same_budget() {
+    use crate::inkling2::model::{
+        MAX_SEQ, capacity_cap, fit_context_tokens, global_kv_bytes_for_cfg,
+        recurrent_bytes_for_cfg, session_peak_for_cfg,
+    };
+    const MIB: u64 = 1 << 20;
+    let cfg = inkling2_loop_test_cfg();
+    let budget = 800 * MIB;
+    let checkpoints = 1usize;
+    let fit = |kv: KvFormat| {
+        let (per_tok, widest) = global_kv_bytes_for_cfg(&cfg, kv);
+        let fixed = recurrent_bytes_for_cfg(&cfg, kv) as u64 * (1 + checkpoints as u64);
+        let room = budget.saturating_sub(fixed);
+        let tokens = fit_context_tokens(room, per_tok + widest, MAX_SEQ);
+        let peak = session_peak_for_cfg(&cfg, capacity_cap(tokens), checkpoints, kv);
+        (tokens, peak)
+    };
+    let (tokens_f16, _) = fit(KvFormat::Bf16);
+    let (tokens_q8, peak_q8) = fit(KvFormat::Q8);
+    assert!(
+        tokens_q8 > tokens_f16 * 2,
+        "q8 ({tokens_q8} tokens) should more than double f16 ({tokens_f16} tokens)"
+    );
+    assert!(peak_q8 <= budget, "fitted q8 peak {peak_q8} exceeds budget {budget}");
+}
+
+#[test]
+fn resolve_kv_format_rejects_nvfp4_and_respects_matrix_units() -> Result<()> {
+    use crate::inkling2::model::resolve_kv_format;
+    let ctx = MetalContext::new()?;
+    assert_eq!(resolve_kv_format(&ctx, KvFormat::Bf16)?, KvFormat::Bf16);
+    let want_q8 = if ctx.matrix_units() { KvFormat::Bf16 } else { KvFormat::Q8 };
+    assert_eq!(resolve_kv_format(&ctx, KvFormat::Q8)?, want_q8);
+    assert!(resolve_kv_format(&ctx, KvFormat::Nvfp4).is_err());
     Ok(())
 }

@@ -21,6 +21,7 @@ use crate::engine::{
 };
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
+use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::{
     SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
 };
@@ -219,15 +220,16 @@ impl DecodeStateApi for Inkling2State {
                 // A local ring grows once, before its first physical
                 // wrap. Only the written prefix is ever read.
                 ensure!(self.pos <= s.slots, "cannot grow a wrapped cache");
+                // Same element type and row as before: f16 or packed q8.
                 let shape = [slots, s.k.shape()[1]];
-                let k = Tensor::uninit(ctx, &shape, DType::F16)?;
-                let v = Tensor::uninit(ctx, &shape, DType::F16)?;
+                let k = Tensor::uninit(ctx, &shape, s.k.dtype())?;
+                let v = Tensor::uninit(ctx, &shape, s.v.dtype())?;
                 pending.push((s, k, v));
             }
             if self.pos > 0 && !pending.is_empty() {
                 let pass = ctx.begin_concurrent()?;
                 for (s, k, v) in &pending {
-                    let bytes = self.pos * s.k.shape()[1] * 2;
+                    let bytes = self.pos * (s.k.byte_len() / s.slots);
                     for (src, dst) in [(&s.k, k), (&s.v, v)] {
                         let (from, read) = src.binding();
                         let (to, write) = dst.binding();
@@ -313,8 +315,11 @@ impl DecodeStateApi for Inkling2State {
             if dst.swa {
                 continue;
             }
-            let kw = dst.k.shape()[1];
-            let bytes = tokens * kw * 2;
+            ensure!(
+                dst.k.dtype() == src.k.dtype() && dst.k.shape()[1] == src.k.shape()[1],
+                "copy_prefix between K/V caches of different formats"
+            );
+            let bytes = tokens * (dst.k.byte_len() / dst.slots);
             if bytes > 0 {
                 host_copy(&src.k, &dst.k, bytes);
                 host_copy(&src.v, &dst.v, bytes);
@@ -387,16 +392,11 @@ impl Inkling2Model {
             fixed as f64 / 1e9,
             limit as f64 / 1e9
         );
-        let room = limit - fixed;
-        let max_toks = if per_tok > 0 {
-            let max_cap = (room / per_tok) as usize;
-            max_cap
-                .saturating_sub(super::model::LOOKAHEAD)
-                .min(MAX_SEQ)
-                .min(self.cfg.context_length)
-        } else {
-            MAX_SEQ.min(self.cfg.context_length)
-        };
+        let max_toks = super::model::fit_context_tokens(
+            limit - fixed,
+            per_tok,
+            MAX_SEQ.min(self.cfg.context_length),
+        );
         ensure!(
             max_toks >= 512,
             "Inkling 2 Mini fits only {max_toks} tokens under {:.2} GB limit (need >= 512)",
@@ -503,6 +503,17 @@ impl crate::engine::MemoryPolicy for Inkling2Model {
         Inkling2Model::bytes_per_token(self)
     }
 
+    fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        match self.kv_format {
+            KvFormat::Q8 => "q8",
+            KvFormat::Bf16 | KvFormat::Nvfp4 => "f16",
+        }
+    }
+
     fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
         Inkling2Model::weight_buffers(self)
     }
@@ -535,11 +546,12 @@ impl crate::engine::MemoryPolicy for Inkling2Model {
 
 fn read_recurrent(
     cfg: &super::Config,
+    kv_format: KvFormat,
     ctx: &MetalContext,
     r: &mut dyn std::io::Read,
 ) -> Result<Inkling2Snapshot> {
     let pos = checkpoint::read_position(r, cfg.context_length)?;
-    let bytes = super::model::snapshot_bytes_for_cfg(cfg, pos);
+    let bytes = super::model::snapshot_bytes_for_cfg(cfg, pos, kv_format);
     let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
     crate::engine::expect_layout_end(r, "Inkling snapshot")?;
     Ok(Inkling2Snapshot {
@@ -558,11 +570,17 @@ impl crate::engine::Persistence for Inkling2Model {
             return None;
         }
         let id = self.checkpoint_id.as_ref()?;
+        // q8 rings and prefixes are another layout than f16 ones; the f16
+        // tag keeps its old key so existing disk entries stay readable.
+        let id = match self.kv_format {
+            KvFormat::Bf16 => id.clone(),
+            other => format!("{id};kv_format={}", other.name()),
+        };
         (self.vision.is_none() && self.dspark.is_none() && self.dflash2.is_none()).then(
             || {
                 checkpoint::tag(
                     "inkling2",
-                    id,
+                    &id,
                     (
                         self.prefill_rows,
                         self.expert_cache.is_some(),
@@ -577,7 +595,7 @@ impl crate::engine::Persistence for Inkling2Model {
         ctx: &MetalContext,
         r: &mut dyn std::io::Read,
     ) -> Result<Inkling2Snapshot> {
-        read_recurrent(&self.cfg, ctx, r)
+        read_recurrent(&self.cfg, self.kv_format, ctx, r)
     }
 }
 
@@ -1355,6 +1373,9 @@ impl LanguageModel for Inkling2Model {
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let explicit_slots = plan::explicit_slots(options);
+        let requested_kv =
+            super::model::kv_format_from_env()?.unwrap_or(options.kv_format);
+        let kv_format = super::model::resolve_kv_format(ctx, requested_kv)?;
         let checkpoints = options.session_checkpoints.unwrap_or(
             crate::serve::CHECKPOINTS_PER_SESSION
                 + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
@@ -1401,6 +1422,7 @@ impl LanguageModel for Inkling2Model {
                         &cfg,
                         capacity_cap(4096),
                         checkpoints,
+                        kv_format,
                     );
                     let min_overhead = (256u64 << 20).saturating_add(min_session);
                     all_bytes.saturating_add(min_overhead) > limit
@@ -1420,6 +1442,7 @@ impl LanguageModel for Inkling2Model {
             crate::instance::acquire,
         )?;
         model.memory_limit = effective_limit;
+        model.kv_format = kv_format;
 
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
         // / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`), plus optional
@@ -1666,13 +1689,18 @@ impl LanguageModel for Inkling2Model {
             } else {
                 String::new()
             };
+            let reserve = model.acquire_reserve.unwrap_or(0);
+            let kv_label = crate::engine::MemoryPolicy::kv_format_name(&model);
             eprintln!(
-                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch{ane_note}: \
-                 up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
+                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB \
+                 after {:.2} GB weights+scratch{ane_note}: up to {ctx_len} tokens \
+                 ({checkpoints} snapshots, {kv_label} K/V, {:.2} GB a session at \
+                 its largest), prompt runs of {rows} rows",
                 limit as f64 / (1u64 << 30) as f64,
                 limit as f64 / 1e9,
                 limit.saturating_sub(allocated) as f64 / 1e9,
                 allocated as f64 / 1e9,
+                reserve as f64 / 1e9,
             );
         }
 

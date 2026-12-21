@@ -132,6 +132,15 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   kernels' order, and runs over 8 rows widen the weights back to F32 first, so
   the logits stay bit-identical (`src/inkling2/repack.rs`).
   `LILY_INKLING2_REPACK_BF16=0` keeps the F32 tensors for an A/B on one binary.
+- On GPUs without matrix units, Inkling 2 defaults to `q8` K/V caches
+  (`--kv-cache q8` / `LILY_KV_CACHE=q8`): 32-value `i8` groups with `f16`
+  scales (`17/32` of F16 size: `1.0625` vs `2` bytes/value) across `kv_prep`,
+  `kv_prep_prefill`, `attention_m8*`, `attention_split_fused`, and
+  `attention_fused` (`attention_split_rel` stays F16-only), keeping separate
+  disk-tier checkpoints from F16 runs. Pass `--kv-cache bf16` (or
+  `LILY_KV_CACHE=bf16`) for F16 caches. Matrix-unit GPUs and Graph IR
+  (`LILY_USE_GRAPH_IR=1`) keep F16 caches (`q8` is ignored there);
+  `--kv-cache nvfp4` is refused.
 - `src/kernels/inkling2.rs`, `src/kernels/vulkan/inkling2.comp`,
   `src/kernels/vulkan/inkling2_attn.comp`, and `src/kernels/vulkan/inkling2_gemm.comp`:
   RMSNorm, per-head L2 clip with log-scale `tau`, vectorized block

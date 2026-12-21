@@ -21,6 +21,8 @@ struct Cli {
     memory_limit_gb: Option<f64>,
     #[arg(long, default_value_t = 3)]
     mtp_drafts: usize,
+    #[arg(long, default_value = "q8")]
+    kv_cache: lily::kernels::attention::KvFormat,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -115,6 +117,7 @@ fn run() -> Result<()> {
     let opts = LoadOptions {
         memory_limit: cli.memory_limit_gb.map(|g| (g * (1u64 << 30) as f64) as u64),
         mtp_drafts: cli.mtp_drafts,
+        kv_format: cli.kv_cache,
         vision: lily::engine::VisionMode::Off,
         ..LoadOptions::default()
     };
