@@ -47,7 +47,7 @@ macro_rules! generation_backends {
                 $crate::mistral5::ARCH,
             glimmer, $crate::glimmer::Glimmer, "LILY_GLIMMER_GGUF", true,
                 $crate::glimmer::ARCH,
-            graph_ir, $crate::graph_ir::GraphModel, "LILY_GRAPH_IR_DIR", false,
+            graph_ir, $crate::graph_ir::GraphModel, "LILY_GRAPH_IR_DIR", true,
                 $crate::graph_ir::ARCH,
         }
     };

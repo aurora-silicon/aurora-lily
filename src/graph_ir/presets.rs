@@ -180,6 +180,41 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
 /// Builds a [`ModelGraphSpec`] from a Qwen3.5/3.6 GGUF [`crate::qwen36::config::Config`]
 /// using exact llama.cpp GGUF tensor names (`blk.{layer}.*`).
 pub fn qwen36_spec_from_config(cfg: &crate::qwen36::config::Config) -> ModelGraphSpec {
+    qwen36_spec_inner(cfg, true, true)
+}
+
+/// Builds a [`ModelGraphSpec`] from a Qwen3.5/3.6 GGUF and its parsed
+/// [`crate::qwen36::config::Config`], detecting tied embeddings when
+/// `output.weight` is absent (e.g. dense Qwen3.5-4B).
+pub fn qwen36_spec_from_gguf(
+    g: &crate::gguf::Gguf,
+    cfg: &crate::qwen36::config::Config,
+) -> ModelGraphSpec {
+    let mut spec = qwen36_spec_from_config(cfg);
+    if g.tensor("output.weight").is_none() {
+        spec.dims.tie_word_embeddings = true;
+        spec.embeddings.lm_head = None;
+    }
+    // Skip any embedded MTP / NextN blocks (`blk.{n_layer + i}.*`) when running
+    // the base trunk through GraphModel.
+    let mut mtp_idx = cfg.n_layer;
+    loop {
+        let prefix = format!("blk.{mtp_idx}.");
+        if g.tensors.iter().any(|t| t.name.starts_with(&prefix)) {
+            spec.skip_prefixes.push(prefix);
+            mtp_idx += 1;
+        } else {
+            break;
+        }
+    }
+    spec
+}
+
+fn qwen36_spec_inner(
+    cfg: &crate::qwen36::config::Config,
+    gated_q_attn: bool,
+    gguf_gdn_layout: bool,
+) -> ModelGraphSpec {
     let h = cfg.hidden;
     let eps = cfg.rms_eps;
     let nq = cfg.n_head;
@@ -279,6 +314,8 @@ pub fn qwen36_spec_from_config(cfg: &crate::qwen36::config::Config) -> ModelGrap
             head_dim: cfg.gdn_dim,
             conv_kernel: cfg.gdn_conv,
             eps,
+            ssm_a_is_neg_exp: gguf_gdn_layout,
+            tiled_key_heads: gguf_gdn_layout,
         },
         GraphOp::Add { a: "x".into(), b: "gdn_out".into(), output: "x".into() },
     ];
@@ -294,12 +331,23 @@ pub fn qwen36_spec_from_config(cfg: &crate::qwen36::config::Config) -> ModelGrap
         },
         GraphOp::Linear {
             input: "h".into(),
-            output: "q".into(),
+            output: if gated_q_attn { "qg".into() } else { "q".into() },
             weight: "blk.{layer}.attn_q".into(),
             bias: None,
-            out_features: nq * hd,
+            out_features: if gated_q_attn { 2 * nq * hd } else { nq * hd },
             in_features: h,
         },
+    ];
+    if gated_q_attn {
+        attn_ops.push(GraphOp::SplitQGate {
+            input: "qg".into(),
+            q: "q".into(),
+            gate: "q_gate".into(),
+            num_q_heads: nq,
+            head_dim: hd,
+        });
+    }
+    attn_ops.extend([
         GraphOp::Linear {
             input: "h".into(),
             output: "k".into(),
@@ -346,7 +394,7 @@ pub fn qwen36_spec_from_config(cfg: &crate::qwen36::config::Config) -> ModelGrap
             scale: None,
             sliding_window: None,
             logit_softcap: None,
-            gate: None,
+            gate: gated_q_attn.then(|| "q_gate".into()),
             kv_source_layer: None,
         },
         GraphOp::Linear {
@@ -358,7 +406,7 @@ pub fn qwen36_spec_from_config(cfg: &crate::qwen36::config::Config) -> ModelGrap
             in_features: nq * hd,
         },
         GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() },
-    ];
+    ]);
     append_ffn(&mut attn_ops);
 
     let mut layer_templates = BTreeMap::new();
@@ -858,7 +906,7 @@ pub fn example_qwen36_hybrid_spec() -> ModelGraphSpec {
         eos: 2,
         pad: 0,
     };
-    qwen36_spec_from_config(&cfg)
+    qwen36_spec_inner(&cfg, false, false)
 }
 
 /// Compact runnable squared-ReLU tanh-clamped dense spec (Mistral 5 Nano FFN

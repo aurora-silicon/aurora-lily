@@ -196,11 +196,15 @@ struct SynthModelWeights {
 struct SynthLayerWeights {
     in_norm: Vec<f32>,
     q: Vec<f32>,
+    q_bias: Option<Vec<f32>>,
+    q_norm: Option<Vec<f32>>,
     k: Vec<f32>,
+    k_norm: Option<Vec<f32>>,
     v: Vec<f32>,
     o: Vec<f32>,
     post_norm: Vec<f32>,
     gate: Vec<f32>,
+    gate_bias: Option<Vec<f32>>,
     up: Vec<f32>,
     down: Vec<f32>,
 }
@@ -331,11 +335,15 @@ fn build_synthetic_llama_dir(
         layers.push(SynthLayerWeights {
             in_norm,
             q,
+            q_bias: None,
+            q_norm: None,
             k,
+            k_norm: None,
             v,
             o,
             post_norm,
             gate,
+            gate_bias: None,
             up,
             down,
         });
@@ -737,6 +745,37 @@ fn cpu_rope_neox(x: &mut [f32], heads: usize, hd: usize, base_pos: usize, theta:
     }
 }
 
+/// Computes elementwise `input * sigmoid(gate)` (matching `sigmoid_mul_bf16`).
+fn cpu_sigmoid_mul(input: &[f32], gate: &[f32]) -> Vec<f32> {
+    assert_eq!(input.len(), gate.len());
+    input.iter().zip(gate).map(|(&x, &g)| x / (1.0 + (-g).exp())).collect()
+}
+
+fn cpu_add_bias_rows(x: &mut [f32], bias: &[f32], width: usize) {
+    assert_eq!(bias.len(), width);
+    for row in x.chunks_exact_mut(width) {
+        for (v, &b) in row.iter_mut().zip(bias) {
+            *v += b;
+        }
+    }
+}
+
+fn cpu_split_q_gate(
+    qg: &[f32],
+    m: usize,
+    nq: usize,
+    hd: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut q = vec![0.0f32; m * nq * hd];
+    let mut gate = vec![0.0f32; m * nq * hd];
+    for h in 0..m * nq {
+        let src = &qg[h * 2 * hd..(h + 1) * 2 * hd];
+        q[h * hd..(h + 1) * hd].copy_from_slice(&src[..hd]);
+        gate[h * hd..(h + 1) * hd].copy_from_slice(&src[hd..]);
+    }
+    (q, gate)
+}
+
 struct CpuRefModel<'a> {
     spec: &'a ModelGraphSpec,
     w: &'a SynthModelWeights,
@@ -758,7 +797,7 @@ impl<'a> CpuRefModel<'a> {
         let nkv = self.spec.dims.num_key_value_heads;
         let hd = self.spec.dims.head_dim;
         let group = nq / nkv;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let default_scale = 1.0 / (hd as f32).sqrt();
         let eps = self.spec.dims.rms_norm_eps;
         let theta = self.spec.rope.theta;
         let base_pos = self.k_cache[0].len();
@@ -770,11 +809,70 @@ impl<'a> CpuRefModel<'a> {
         }
 
         for l in 0..self.spec.dims.num_layers {
+            let tpl_name = &self.spec.layer_schedule[l];
+            let ops = &self.spec.layer_templates[tpl_name];
+            let has_split_q_gate =
+                ops.iter().any(|op| matches!(op, GraphOp::SplitQGate { .. }));
+            let has_attn_gate = ops
+                .iter()
+                .any(|op| matches!(op, GraphOp::GqaAttention { gate: Some(_), .. }));
+            let (scale, sliding_window, logit_softcap) = ops
+                .iter()
+                .find_map(|op| match op {
+                    GraphOp::GqaAttention {
+                        scale,
+                        sliding_window,
+                        logit_softcap,
+                        ..
+                    } => Some((
+                        scale.unwrap_or(default_scale),
+                        *sliding_window,
+                        *logit_softcap,
+                    )),
+                    _ => None,
+                })
+                .unwrap_or((default_scale, None, None));
+            let qk_norm = ops.iter().find_map(|op| match op {
+                GraphOp::QkNorm { eps, zero_centered, .. } => {
+                    Some((*eps, *zero_centered))
+                }
+                _ => None,
+            });
+            let sigmoid_mul_op = ops.iter().find_map(|op| match op {
+                GraphOp::SigmoidMul { input, gate, .. } => {
+                    Some((input.as_str(), gate.as_str()))
+                }
+                _ => None,
+            });
+
             let lw = &self.w.layers[l];
             let norm1 = cpu_rmsnorm_rows(&x, &lw.in_norm, h, eps);
-            let mut q = cpu_matmul_nt(&norm1, &lw.q, m, nq * hd, h);
+            let (mut q, q_gate) = if has_split_q_gate {
+                let mut qg = cpu_matmul_nt(&norm1, &lw.q, m, 2 * nq * hd, h);
+                if let Some(qb) = &lw.q_bias {
+                    cpu_add_bias_rows(&mut qg, qb, 2 * nq * hd);
+                }
+                let (q, gate) = cpu_split_q_gate(&qg, m, nq, hd);
+                (q, Some(gate))
+            } else {
+                let mut q = cpu_matmul_nt(&norm1, &lw.q, m, nq * hd, h);
+                if let Some(qb) = &lw.q_bias {
+                    cpu_add_bias_rows(&mut q, qb, nq * hd);
+                }
+                (q, None)
+            };
             let mut k = cpu_matmul_nt(&norm1, &lw.k, m, nkv * hd, h);
             let v = cpu_matmul_nt(&norm1, &lw.v, m, nkv * hd, h);
+
+            if let Some((qk_eps, zero_centered)) = qk_norm {
+                let qw_src = lw.q_norm.as_deref().expect("missing q_norm weights");
+                let kw_src = lw.k_norm.as_deref().expect("missing k_norm weights");
+                let bias = if zero_centered { 1.0 } else { 0.0 };
+                let qw: Vec<f32> = qw_src.iter().map(|&v| v + bias).collect();
+                let kw: Vec<f32> = kw_src.iter().map(|&v| v + bias).collect();
+                q = cpu_rmsnorm_rows(&q, &qw, hd, qk_eps);
+                k = cpu_rmsnorm_rows(&k, &kw, hd, qk_eps);
+            }
 
             cpu_rope_neox(&mut q, nq, hd, base_pos, theta);
             cpu_rope_neox(&mut k, nkv, hd, base_pos, theta);
@@ -787,17 +885,26 @@ impl<'a> CpuRefModel<'a> {
             let mut attn = vec![0.0f32; m * nq * hd];
             for r in 0..m {
                 let end = base_pos + r + 1;
+                let start = match sliding_window {
+                    Some(w) if w > 0 => end.saturating_sub(w),
+                    _ => 0,
+                };
                 for qh in 0..nq {
                     let kvh_i = qh / group;
                     let qv = &q[(r * nq + qh) * hd..(r * nq + qh + 1) * hd];
-                    let mut scores = vec![0.0f32; end];
+                    let mut scores = vec![0.0f32; end - start];
                     let mut max_s = f32::NEG_INFINITY;
-                    for p in 0..end {
+                    for p in start..end {
                         let kv_row = &self.k_cache[l][p][kvh_i * hd..(kvh_i + 1) * hd];
-                        let s: f32 =
+                        let mut s: f32 =
                             qv.iter().zip(kv_row).map(|(a, b)| a * b).sum::<f32>()
                                 * scale;
-                        scores[p] = s;
+                        if let Some(cap) = logit_softcap
+                            && cap > 0.0
+                        {
+                            s = cap * (s / cap).clamp(-20.0, 20.0).tanh();
+                        }
+                        scores[p - start] = s;
                         if s > max_s {
                             max_s = s;
                         }
@@ -809,13 +916,18 @@ impl<'a> CpuRefModel<'a> {
                     }
                     for d in 0..hd {
                         let mut acc = 0.0f32;
-                        for p in 0..end {
-                            acc +=
-                                (scores[p] / sum) * self.v_cache[l][p][kvh_i * hd + d];
+                        for p in start..end {
+                            acc += (scores[p - start] / sum)
+                                * self.v_cache[l][p][kvh_i * hd + d];
                         }
                         attn[(r * nq + qh) * hd + d] = acc;
                     }
                 }
+            }
+
+            if has_attn_gate {
+                let g = q_gate.as_deref().expect("GqaAttention gate requires q_gate");
+                attn = cpu_sigmoid_mul(&attn, g);
             }
 
             let o = cpu_matmul_nt(&attn, &lw.o, m, h, nq * hd);
@@ -824,13 +936,23 @@ impl<'a> CpuRefModel<'a> {
             }
 
             let norm2 = cpu_rmsnorm_rows(&x, &lw.post_norm, h, eps);
-            let gate = cpu_matmul_nt(&norm2, &lw.gate, m, inter, h);
+            let mut gate = cpu_matmul_nt(&norm2, &lw.gate, m, inter, h);
+            if let Some(gb) = &lw.gate_bias {
+                cpu_add_bias_rows(&mut gate, gb, inter);
+            }
             let up = cpu_matmul_nt(&norm2, &lw.up, m, inter, h);
-            let act: Vec<f32> = gate
-                .iter()
-                .zip(&up)
-                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
-                .collect();
+            let act: Vec<f32> = if let Some((inp_name, gate_name)) = sigmoid_mul_op {
+                match (inp_name, gate_name) {
+                    ("up", "gate") => cpu_sigmoid_mul(&up, &gate),
+                    ("gate", "up") => cpu_sigmoid_mul(&gate, &up),
+                    other => panic!("unexpected SigmoidMul operands: {other:?}"),
+                }
+            } else {
+                gate.iter()
+                    .zip(&up)
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect()
+            };
             let mlp = cpu_matmul_nt(&act, &lw.down, m, h, inter);
             for i in 0..x.len() {
                 x[i] += mlp[i];
@@ -1063,7 +1185,7 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
 
     let caps = Capabilities::of(&model, 64, 0);
     assert_eq!(caps.model, crate::graph_ir::ARCH);
-    assert!(!caps.disk);
+    assert!(caps.disk);
     assert_eq!(caps.draft_tokens, 0);
     assert_eq!(caps.gpu_rows, 0);
 
@@ -2044,8 +2166,8 @@ fn qkv_f16_bias_single_pass_decode_matches_multi_token_prefill() {
     let mut runner = GraphRunner::load_from_checkpoint(ctx, ckpt, &opt, 64)
         .expect("load biased runner");
 
-    // Multi-token prefill uses host add_bias_host; token-by-token decode uses
-    // single-pass GPU elementwise::add_bf16. Both must produce matching logits.
+    // Both multi-token prefill and single-pass token-by-token decode apply
+    // bias on GPU via elementwise::add_bias_rows_bf16 and must match.
     let seq = [3u32, 17, 42, 7, 9];
     let prefill_all = runner.prefill(&seq).expect("prefill all");
 
@@ -2056,4 +2178,1664 @@ fn qkv_f16_bias_single_pass_decode_matches_multi_token_prefill() {
         last = runner.decode_step(tok).expect("decode step");
     }
     assert_logits_close("qkv_f16_bias_gpu_vs_host", &last, &prefill_all);
+}
+
+#[test]
+fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
+    let dir = TempDir::new("gated-attn-sigmoid-mul");
+    let h = 256usize;
+    let vocab = 128usize;
+    let inter = 512usize;
+    let nq = 4usize;
+    let nkv = 2usize;
+    let hd = 64usize;
+    let nl = 2usize;
+    let eps = 1e-5f32;
+    let theta = 10_000.0f32;
+
+    let ops = vec![
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "model.layers.{layer}.input_layernorm.weight".into(),
+            eps,
+            zero_centered: false,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "qg".into(),
+            weight: "model.layers.{layer}.self_attn.q_proj".into(),
+            bias: Some("model.layers.{layer}.self_attn.q_proj.bias".into()),
+            out_features: 2 * nq * hd,
+            in_features: h,
+        },
+        GraphOp::SplitQGate {
+            input: "qg".into(),
+            q: "q".into(),
+            gate: "q_gate".into(),
+            num_q_heads: nq,
+            head_dim: hd,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "k".into(),
+            weight: "model.layers.{layer}.self_attn.k_proj".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "v".into(),
+            weight: "model.layers.{layer}.self_attn.v_proj".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::QkNorm {
+            q: "q".into(),
+            k: "k".into(),
+            q_weight: "model.layers.{layer}.self_attn.q_norm.weight".into(),
+            k_weight: "model.layers.{layer}.self_attn.k_norm.weight".into(),
+            head_dim: hd,
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            eps,
+            zero_centered: false,
+        },
+        GraphOp::Rope {
+            q: "q".into(),
+            k: "k".into(),
+            head_dim: hd,
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            partial_rotary_factor: 1.0,
+        },
+        GraphOp::GqaAttention {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            output: "attn".into(),
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            scale: None,
+            sliding_window: None,
+            logit_softcap: None,
+            gate: Some("q_gate".into()),
+            kv_source_layer: None,
+        },
+        GraphOp::Linear {
+            input: "attn".into(),
+            output: "o".into(),
+            weight: "model.layers.{layer}.self_attn.o_proj".into(),
+            bias: None,
+            out_features: h,
+            in_features: nq * hd,
+        },
+        GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() },
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h2".into(),
+            weight: "model.layers.{layer}.post_attention_layernorm.weight".into(),
+            eps,
+            zero_centered: false,
+        },
+        GraphOp::Linear {
+            input: "h2".into(),
+            output: "gate".into(),
+            weight: "model.layers.{layer}.mlp.gate_proj".into(),
+            bias: Some("model.layers.{layer}.mlp.gate_proj.bias".into()),
+            out_features: inter,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h2".into(),
+            output: "up".into(),
+            weight: "model.layers.{layer}.mlp.up_proj".into(),
+            bias: None,
+            out_features: inter,
+            in_features: h,
+        },
+        GraphOp::SigmoidMul {
+            input: "up".into(),
+            gate: "gate".into(),
+            output: "act".into(),
+        },
+        GraphOp::Linear {
+            input: "act".into(),
+            output: "mlp".into(),
+            weight: "model.layers.{layer}.mlp.down_proj".into(),
+            bias: None,
+            out_features: h,
+            in_features: inter,
+        },
+        GraphOp::Add { a: "x".into(), b: "mlp".into(), output: "x".into() },
+    ];
+    let mut layer_templates = BTreeMap::new();
+    layer_templates.insert("dense".into(), ops);
+    let spec = ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: "synthetic_gated_attn".into(),
+        arch_family: "synthetic_gated_attn".into(),
+        dims: ModelDims {
+            vocab_size: vocab,
+            hidden_size: h,
+            num_layers: nl,
+            num_attention_heads: nq,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            intermediate_size: inter,
+            rms_norm_eps: eps,
+            max_position_embeddings: 64,
+            eos_token_ids: vec![2],
+            tie_word_embeddings: false,
+        },
+        rope: RopeSpec { theta, partial_rotary_factor: 1.0, traditional: false },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "model.embed_tokens.weight".into(),
+            final_norm: "model.norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("lm_head".into()),
+            logit_scale: None,
+            logit_softcap: None,
+        },
+        skip_prefixes: vec![],
+        layer_templates,
+        layer_schedule: vec!["dense".into(); nl],
+    };
+
+    let mut rng = StdRng::seed_from_u64(0x6A7E);
+    fn rand_bf16(rng: &mut StdRng, n: usize, mag: f32) -> Vec<f32> {
+        (0..n).map(|_| bf16::from_f32(rng.gen_range(-mag..mag)).to_f32()).collect()
+    }
+    let mut entries = Vec::new();
+    let embed = rand_bf16(&mut rng, vocab * h, 0.2);
+    push_bf16(&mut entries, "model.embed_tokens.weight", vec![vocab, h], &embed);
+    let final_norm: Vec<f32> =
+        (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+    push_bf16(&mut entries, "model.norm.weight", vec![h], &final_norm);
+    let lm_head = rand_bf16(&mut rng, vocab * h, 0.12);
+    push_bf16(&mut entries, "lm_head.weight", vec![vocab, h], &lm_head);
+
+    let mut layers = Vec::with_capacity(nl);
+    for l in 0..nl {
+        let in_norm: Vec<f32> =
+            (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.input_layernorm.weight", l),
+            vec![h],
+            &in_norm,
+        );
+        let q = rand_bf16(&mut rng, 2 * nq * hd * h, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.q_proj.weight", l),
+            vec![2 * nq * hd, h],
+            &q,
+        );
+        // Zero bias on the Q half and strongly asymmetric +/-3.5 bias on the gate
+        // half so swapping `input` and `gate` in sigmoid_mul_bf16 fails decisively.
+        let mut q_bias = vec![0.0f32; 2 * nq * hd];
+        for qh in 0..nq {
+            for d in 0..hd {
+                let g_val = if d % 2 == 0 { 3.5 } else { -3.5 };
+                q_bias[qh * 2 * hd + hd + d] = bf16::from_f32(g_val).to_f32();
+            }
+        }
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.q_proj.bias", l),
+            vec![2 * nq * hd],
+            &q_bias,
+        );
+        let k = rand_bf16(&mut rng, nkv * hd * h, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.k_proj.weight", l),
+            vec![nkv * hd, h],
+            &k,
+        );
+        let v = rand_bf16(&mut rng, nkv * hd * h, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.v_proj.weight", l),
+            vec![nkv * hd, h],
+            &v,
+        );
+        let q_norm: Vec<f32> =
+            (0..hd).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.q_norm.weight", l),
+            vec![hd],
+            &q_norm,
+        );
+        let k_norm: Vec<f32> =
+            (0..hd).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.k_norm.weight", l),
+            vec![hd],
+            &k_norm,
+        );
+        let o = rand_bf16(&mut rng, h * nq * hd, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.o_proj.weight", l),
+            vec![h, nq * hd],
+            &o,
+        );
+        let post_norm: Vec<f32> =
+            (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template(
+                "model.layers.{layer}.post_attention_layernorm.weight",
+                l,
+            ),
+            vec![h],
+            &post_norm,
+        );
+        let gate = rand_bf16(&mut rng, inter * h, 0.08);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.gate_proj.weight", l),
+            vec![inter, h],
+            &gate,
+        );
+        // Strongly asymmetric +/-4.0 gate bias against small zero-mean `up` so
+        // `up * sigmoid(gate)` and `gate * sigmoid(up)` diverge dramatically.
+        let gate_bias: Vec<f32> = (0..inter)
+            .map(|i| bf16::from_f32(if i % 2 == 0 { 4.0 } else { -4.0 }).to_f32())
+            .collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.gate_proj.bias", l),
+            vec![inter],
+            &gate_bias,
+        );
+        let up = rand_bf16(&mut rng, inter * h, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.up_proj.weight", l),
+            vec![inter, h],
+            &up,
+        );
+        let down = rand_bf16(&mut rng, h * inter, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.down_proj.weight", l),
+            vec![h, inter],
+            &down,
+        );
+        layers.push(SynthLayerWeights {
+            in_norm,
+            q,
+            q_bias: Some(q_bias),
+            q_norm: Some(q_norm),
+            k,
+            k_norm: Some(k_norm),
+            v,
+            o,
+            post_norm,
+            gate,
+            gate_bias: Some(gate_bias),
+            up,
+            down,
+        });
+    }
+    let weights = SynthModelWeights { embed, final_norm, lm_head, layers };
+    write_safetensors_dir(dir.path(), None, &entries);
+
+    let ckpt = Checkpoint::open(dir.path()).expect("open gated ckpt");
+    let _ = validate_spec(&spec, &ckpt).unwrap_or_else(|r| {
+        panic!("gated attn validation failed:\n{}", r.to_repair_prompt())
+    });
+    let opt = optimize_spec(&spec, &ckpt);
+    assert!(
+        opt.layer_templates["dense"]
+            .iter()
+            .any(|op| matches!(op, GraphOp::SplitQGate { .. })),
+        "SplitQGate must survive optimization"
+    );
+    assert!(
+        opt.layer_templates["dense"]
+            .iter()
+            .any(|op| matches!(op, GraphOp::SigmoidMul { .. })),
+        "SigmoidMul must survive optimization"
+    );
+
+    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let mut runner = GraphRunner::load(ctx, dir.path(), &opt).expect("load runner");
+    let mut cpu = CpuRefModel::new(&spec, &weights);
+
+    let prompt = [3u32, 17, 42, 7];
+    let gpu_prefill = runner.prefill(&prompt).expect("gpu prefill");
+    let cpu_prefill = cpu.forward(&prompt);
+    assert_logits_close("gated_attn_prefill", &gpu_prefill, &cpu_prefill);
+
+    for (step, &tok) in [11u32, 23, 5, 19].iter().enumerate() {
+        let gpu_step = runner.decode_step(tok).expect("gpu decode");
+        let cpu_step = cpu.forward(&[tok]);
+        assert_logits_close(
+            &format!("gated_attn_decode[{step}]"),
+            &gpu_step,
+            &cpu_step,
+        );
+    }
+}
+
+#[test]
+fn graph_model_persistence_roundtrip_pure_attention() {
+    use std::io::Cursor;
+
+    use crate::engine::{
+        DecodeStateApi, Draw, LanguageModel, LoadOptions, Persistence, Prefill,
+        ScratchApi, SnapshotApi, layout_len, write_layout,
+    };
+    use crate::kernels::sample::SamplingParams;
+    use crate::tensor::DType;
+
+    let dir = TempDir::new("persist-pure-attn");
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.hidden_size = 256;
+    spec.dims.intermediate_size = 512;
+    spec.dims.num_attention_heads = 4;
+    spec.dims.num_key_value_heads = 2;
+    spec.dims.head_dim = 64;
+    spec.dims.max_position_embeddings = 64;
+
+    build_synthetic_llama_dir(dir.path(), &spec, 4, 4, 4, 8, 8);
+    fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec_pretty(&json!({ "model_type": "custom_persist_test" }))
+            .expect("cfg"),
+    )
+    .expect("write config");
+    fs::write(
+        dir.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec"),
+    )
+    .expect("write lily-graph.json");
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let model =
+        GraphModel::load_locked(&ctx, dir.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load pure-attention GraphModel");
+    let fmt = model.persistence_format().expect("persistence_format");
+    assert!(!fmt.is_empty());
+    assert_eq!(Some(fmt.as_str()), model.persistence_format().as_deref());
+
+    let mut state = model.new_state(&ctx, 16).expect("new_state");
+    let mut scratch = model.new_scratch_with_capacity(&ctx, 16).expect("new_scratch");
+    let greedy = SamplingParams::greedy();
+    let prompt = [3u32, 17, 42, 7];
+    scratch.begin_request();
+    model
+        .prefill(
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
+        .expect("prefill");
+    let first_tok =
+        scratch.next_token().view(0, &[1]).expect("tok0").to_u32().expect("u32")[0];
+
+    let snap = state.snapshot(&ctx).expect("snapshot");
+    assert_eq!(snap.pos(), prompt.len());
+    assert_eq!(snap.bytes(), 0);
+    let mut snap_bytes = Vec::new();
+    snap.write_to(&mut snap_bytes).expect("snap.write_to");
+    let live = state.live_layout().expect("live_layout");
+    let mut live_bytes = Vec::new();
+    // SAFETY: `state` is idle and borrowed for the duration of `write_layout`.
+    unsafe { write_layout(&live, &mut live_bytes, None) }.expect("write_layout");
+    assert_eq!(snap_bytes, live_bytes);
+    assert_eq!(snap_bytes.len(), 8);
+
+    let restored_snap = model
+        .read_snapshot(&ctx, &mut Cursor::new(&snap_bytes))
+        .expect("read_snapshot");
+    assert_eq!(restored_snap.pos(), prompt.len());
+
+    // `prefix_layout` drives `visit_prefix`: verify every KV head of every layer.
+    let expected_segs = spec.dims.num_layers * 2 * spec.dims.num_key_value_heads;
+    let expected_seg_bytes = prompt.len() * spec.dims.head_dim * DType::BF16.size();
+    let prefix = state.prefix_layout(prompt.len()).expect("prefix_layout");
+    assert_eq!(prefix.len(), expected_segs);
+    for seg in &prefix {
+        assert_eq!(seg.len(), expected_seg_bytes);
+    }
+    assert_eq!(layout_len(&prefix), expected_segs * expected_seg_bytes);
+
+    let mut prefix_bytes = Vec::new();
+    state.write_prefix(prompt.len(), &mut prefix_bytes).expect("write_prefix");
+    assert_eq!(prefix_bytes.len(), expected_segs * expected_seg_bytes);
+
+    // Prepare both a `copy_prefix_from` state and a `read_prefix` state before
+    // advancing the original state.
+    let mut copied = model.new_state(&ctx, 16).expect("copied state");
+    copied.copy_prefix_from(&ctx, &state, prompt.len()).expect("copy_prefix_from");
+    copied.restore(&ctx, &restored_snap).expect("copied restore");
+
+    let mut disk = model.new_state(&ctx, 16).expect("disk state");
+    disk.read_prefix(&ctx, prompt.len(), prompt.len(), &mut Cursor::new(&prefix_bytes))
+        .expect("read_prefix");
+    disk.restore(&ctx, &restored_snap).expect("disk restore");
+
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut state,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("orig decode")
+    .wait()
+    .expect("wait orig");
+    let orig_logits = scratch.logits().to_f32().expect("orig logits");
+
+    for (label, target) in [("copied", &mut copied), ("disk", &mut disk)] {
+        assert_eq!(target.pos(), prompt.len());
+        crate::engine::submit_decode(
+            &model,
+            &ctx,
+            target,
+            &scratch,
+            0,
+            first_tok,
+            Draw { params: &greedy, step: 1 },
+        )
+        .expect("restored decode")
+        .wait()
+        .expect("wait restored");
+        let got_logits = scratch.logits().to_f32().expect("restored logits");
+        for (i, (&a, &b)) in orig_logits.iter().zip(&got_logits).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{label} logit {i}");
+        }
+    }
+}
+
+#[test]
+fn graph_model_persistence_roundtrip_gdn_hybrid() {
+    use std::io::Cursor;
+
+    use crate::engine::{
+        DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy, Persistence,
+        Prefill, ScratchApi, SnapshotApi, write_layout,
+    };
+    use crate::kernels::sample::SamplingParams;
+    use crate::tensor::DType;
+
+    let cfg = crate::qwen36::config::Config {
+        arch: crate::qwen36::config::ARCH_DENSE,
+        n_layer: 2,
+        hidden: 64,
+        vocab: 128,
+        rms_eps: 1e-5,
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 16,
+        rope_dim: 16,
+        rope_theta: 10_000.0,
+        n_expert: 0,
+        n_expert_used: 0,
+        ff_expert: 0,
+        ff_shared: 0,
+        ff_dense: 128,
+        gdn_k_heads: 2,
+        gdn_v_heads: 2,
+        gdn_dim: 128,
+        gdn_conv: 4,
+        recurrent: vec![true, false],
+        context_length: 64,
+        eos: 2,
+        pad: 0,
+    };
+    let h = cfg.hidden as u64;
+    let vocab = cfg.vocab as u64;
+    let ff = cfg.ff_dense as u64;
+    let nq = cfg.n_head as u64;
+    let nkv = cfg.n_head_kv as u64;
+    let hd = cfg.head_dim as u64;
+    let kh = cfg.gdn_k_heads as u64;
+    let vh = cfg.gdn_v_heads as u64;
+    let gd = cfg.gdn_dim as u64;
+    let gc = cfg.gdn_conv as u64;
+    let qkv_dim = (2 * kh + vh) * gd;
+    let v_dim = vh * gd;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+
+    let tensors = vec![
+        (
+            "token_embd.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 101),
+        ),
+        ("output_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "output.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 102),
+        ),
+        // Layer 0: GDN (`head_dim = 128, conv_kernel = 4`)
+        ("blk.0.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.0.attn_qkv.weight",
+            vec![h, qkv_dim],
+            bf16_id,
+            bf16_bytes((h * qkv_dim) as usize, 103),
+        ),
+        (
+            "blk.0.attn_gate.weight",
+            vec![h, v_dim],
+            bf16_id,
+            bf16_bytes((h * v_dim) as usize, 104),
+        ),
+        (
+            "blk.0.ssm_alpha.weight",
+            vec![h, vh],
+            bf16_id,
+            bf16_bytes((h * vh) as usize, 105),
+        ),
+        (
+            "blk.0.ssm_beta.weight",
+            vec![h, vh],
+            bf16_id,
+            bf16_bytes((h * vh) as usize, 106),
+        ),
+        (
+            "blk.0.ssm_out.weight",
+            vec![v_dim, h],
+            bf16_id,
+            bf16_bytes((v_dim * h) as usize, 107),
+        ),
+        (
+            "blk.0.ssm_conv1d.weight",
+            vec![gc, qkv_dim],
+            f32_id,
+            f32_bytes((gc * qkv_dim) as usize, 0.05),
+        ),
+        ("blk.0.ssm_a", vec![vh], f32_id, f32_bytes(vh as usize, -0.5)),
+        ("blk.0.ssm_dt.bias", vec![vh], f32_id, f32_bytes(vh as usize, 0.1)),
+        ("blk.0.ssm_norm.weight", vec![gd], f32_id, f32_bytes(gd as usize, 1.0)),
+        (
+            "blk.0.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.0.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 108),
+        ),
+        (
+            "blk.0.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 109),
+        ),
+        (
+            "blk.0.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 110),
+        ),
+        // Layer 1: Gated full attention (`attn_q` projects to `2 * nq * hd`)
+        ("blk.1.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.1.attn_q.weight",
+            vec![h, 2 * nq * hd],
+            bf16_id,
+            bf16_bytes((h * 2 * nq * hd) as usize, 111),
+        ),
+        (
+            "blk.1.attn_k.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 112),
+        ),
+        (
+            "blk.1.attn_v.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 113),
+        ),
+        ("blk.1.attn_q_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        ("blk.1.attn_k_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        (
+            "blk.1.attn_output.weight",
+            vec![nq * hd, h],
+            bf16_id,
+            bf16_bytes((nq * hd * h) as usize, 114),
+        ),
+        (
+            "blk.1.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.1.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 115),
+        ),
+        (
+            "blk.1.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 116),
+        ),
+        (
+            "blk.1.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 117),
+        ),
+    ];
+
+    let tmp = TempDir::new("persist-gdn-hybrid");
+    let gguf_path = write_synthetic_gguf(tmp.path(), "model.gguf", &tensors);
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open gguf");
+    let spec = qwen36_spec_from_gguf(&gguf, &cfg);
+    validate_spec_gguf(&spec, &gguf).unwrap_or_else(|r| {
+        panic!("GDN hybrid validation failed:\n{}", r.to_repair_prompt())
+    });
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec json"),
+    )
+    .expect("write lily-graph.json");
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let model =
+        GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load GDN hybrid GraphModel");
+    assert!(!model.weight_buffers().is_empty());
+    let fmt = model.persistence_format().expect("persistence_format");
+    assert!(!fmt.is_empty());
+    assert_eq!(Some(fmt.as_str()), model.persistence_format().as_deref());
+
+    let cap = 16usize;
+    let gdn_state_bytes = vh * gd * gd * DType::F32.size() as u64;
+    let gdn_conv_f32_bytes = qkv_dim * (gc - 1) * DType::F32.size() as u64;
+    let gdn_conv_bf16_bytes = qkv_dim * 3 * DType::BF16.size() as u64;
+    let gdn_per_copy = gdn_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
+    let kv_bytes_per_tok = 2 * nkv * hd * DType::BF16.size() as u64;
+
+    let mut state = model.new_state(&ctx, cap).expect("new_state");
+    assert_eq!(state.bytes() as u64, cap as u64 * kv_bytes_per_tok + gdn_per_copy);
+    assert_eq!(model.session_bytes(cap, 0), Some(state.bytes() as u64));
+    assert_eq!(
+        model.session_bytes(cap, 1),
+        Some(cap as u64 * kv_bytes_per_tok + 2 * gdn_per_copy)
+    );
+
+    let mut scratch = model.new_scratch_with_capacity(&ctx, cap).expect("new_scratch");
+    let greedy = SamplingParams::greedy();
+    let prompt = [3u32, 17, 42, 7];
+    scratch.begin_request();
+    model
+        .prefill(
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
+        .expect("prefill");
+    assert_eq!(state.pos(), prompt.len());
+    let first_tok =
+        scratch.next_token().view(0, &[1]).expect("tok0").to_u32().expect("u32")[0];
+
+    let snap = state.snapshot(&ctx).expect("snapshot");
+    assert_eq!(snap.pos(), prompt.len());
+    assert!(snap.bytes() > 0);
+    assert_eq!(snap.bytes() as u64, gdn_per_copy);
+
+    let mut snap_bytes = Vec::new();
+    snap.write_to(&mut snap_bytes).expect("snap.write_to");
+    let live = state.live_layout().expect("live_layout");
+    let mut live_bytes = Vec::new();
+    // SAFETY: `state` is idle and borrowed for the duration of `write_layout`.
+    unsafe { write_layout(&live, &mut live_bytes, None) }.expect("write_layout");
+    assert_eq!(snap_bytes, live_bytes);
+    assert_eq!(snap_bytes.len() as u64, 8 + gdn_per_copy);
+
+    let restored_snap = model
+        .read_snapshot(&ctx, &mut Cursor::new(&snap_bytes))
+        .expect("read_snapshot");
+    assert_eq!(restored_snap.pos(), prompt.len());
+
+    let mut prefix_bytes = Vec::new();
+    state.write_prefix(prompt.len(), &mut prefix_bytes).expect("write_prefix");
+    let mut restored = model.new_state(&ctx, cap).expect("restored state");
+    restored
+        .read_prefix(&ctx, prompt.len(), prompt.len(), &mut Cursor::new(&prefix_bytes))
+        .expect("read_prefix");
+    restored.restore(&ctx, &restored_snap).expect("restore");
+    assert_eq!(restored.pos(), prompt.len());
+
+    // Continue both states and confirm bit-identical logits.
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut state,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("orig decode")
+    .wait()
+    .expect("wait orig");
+    let orig_logits = scratch.logits().to_f32().expect("orig logits");
+
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut restored,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("restored decode")
+    .wait()
+    .expect("wait restored");
+    let got_logits = scratch.logits().to_f32().expect("restored logits");
+    for (i, (&a, &b)) in orig_logits.iter().zip(&got_logits).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "GDN hybrid restored logit {i}");
+    }
+}
+
+#[test]
+fn qwen36_spec_from_gguf_metadata_and_skip_prefixes() {
+    let cfg = crate::qwen36::config::Config {
+        arch: crate::qwen36::config::ARCH_DENSE,
+        n_layer: 2,
+        hidden: 64,
+        vocab: 128,
+        rms_eps: 1e-5,
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 16,
+        rope_dim: 16,
+        rope_theta: 10_000.0,
+        n_expert: 0,
+        n_expert_used: 0,
+        ff_expert: 0,
+        ff_shared: 0,
+        ff_dense: 128,
+        gdn_k_heads: 2,
+        gdn_v_heads: 4,
+        gdn_dim: 16,
+        gdn_conv: 4,
+        recurrent: vec![true, false],
+        context_length: 256,
+        eos: 2,
+        pad: 0,
+    };
+    let h = cfg.hidden as u64;
+    let vocab = cfg.vocab as u64;
+    let ff = cfg.ff_dense as u64;
+    let nq = cfg.n_head as u64;
+    let nkv = cfg.n_head_kv as u64;
+    let hd = cfg.head_dim as u64;
+    let qkv_dim = (2 * cfg.gdn_k_heads + cfg.gdn_v_heads) as u64 * cfg.gdn_dim as u64;
+    let v_dim = cfg.gdn_v_heads as u64 * cfg.gdn_dim as u64;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+
+    let build_gguf =
+        |dir: &Path, filename: &str, with_output: bool, with_nextn: bool| {
+            let mut tensors = vec![
+                (
+                    "token_embd.weight".to_string(),
+                    vec![h, vocab],
+                    bf16_id,
+                    bf16_bytes((h * vocab) as usize, 1),
+                ),
+                (
+                    "output_norm.weight".to_string(),
+                    vec![h],
+                    f32_id,
+                    f32_bytes(h as usize, 1.0),
+                ),
+            ];
+            if with_output {
+                tensors.push((
+                    "output.weight".to_string(),
+                    vec![h, vocab],
+                    bf16_id,
+                    bf16_bytes((h * vocab) as usize, 2),
+                ));
+            }
+            tensors.extend([
+                (
+                    "blk.0.attn_norm.weight".to_string(),
+                    vec![h],
+                    f32_id,
+                    f32_bytes(h as usize, 1.0),
+                ),
+                (
+                    "blk.0.attn_qkv.weight".to_string(),
+                    vec![h, qkv_dim],
+                    bf16_id,
+                    bf16_bytes((h * qkv_dim) as usize, 3),
+                ),
+                (
+                    "blk.0.attn_gate.weight".to_string(),
+                    vec![h, v_dim],
+                    bf16_id,
+                    bf16_bytes((h * v_dim) as usize, 4),
+                ),
+                (
+                    "blk.0.ssm_alpha.weight".to_string(),
+                    vec![h, cfg.gdn_v_heads as u64],
+                    bf16_id,
+                    bf16_bytes((h as usize) * cfg.gdn_v_heads, 5),
+                ),
+                (
+                    "blk.0.ssm_beta.weight".to_string(),
+                    vec![h, cfg.gdn_v_heads as u64],
+                    bf16_id,
+                    bf16_bytes((h as usize) * cfg.gdn_v_heads, 6),
+                ),
+                (
+                    "blk.0.ssm_out.weight".to_string(),
+                    vec![v_dim, h],
+                    bf16_id,
+                    bf16_bytes((v_dim * h) as usize, 7),
+                ),
+                (
+                    "blk.0.ssm_conv1d.weight".to_string(),
+                    vec![cfg.gdn_conv as u64, qkv_dim],
+                    f32_id,
+                    f32_bytes(cfg.gdn_conv * qkv_dim as usize, 0.05),
+                ),
+                (
+                    "blk.0.ssm_a".to_string(),
+                    vec![cfg.gdn_v_heads as u64],
+                    f32_id,
+                    f32_bytes(cfg.gdn_v_heads, -0.5),
+                ),
+                (
+                    "blk.0.ssm_dt.bias".to_string(),
+                    vec![cfg.gdn_v_heads as u64],
+                    f32_id,
+                    f32_bytes(cfg.gdn_v_heads, 0.1),
+                ),
+                (
+                    "blk.0.ssm_norm.weight".to_string(),
+                    vec![cfg.gdn_dim as u64],
+                    f32_id,
+                    f32_bytes(cfg.gdn_dim, 1.0),
+                ),
+                (
+                    "blk.0.post_attention_norm.weight".to_string(),
+                    vec![h],
+                    f32_id,
+                    f32_bytes(h as usize, 1.0),
+                ),
+                (
+                    "blk.0.ffn_gate.weight".to_string(),
+                    vec![h, ff],
+                    bf16_id,
+                    bf16_bytes((h * ff) as usize, 8),
+                ),
+                (
+                    "blk.0.ffn_up.weight".to_string(),
+                    vec![h, ff],
+                    bf16_id,
+                    bf16_bytes((h * ff) as usize, 9),
+                ),
+                (
+                    "blk.0.ffn_down.weight".to_string(),
+                    vec![ff, h],
+                    bf16_id,
+                    bf16_bytes((ff * h) as usize, 10),
+                ),
+                (
+                    "blk.1.attn_norm.weight".to_string(),
+                    vec![h],
+                    f32_id,
+                    f32_bytes(h as usize, 1.0),
+                ),
+                (
+                    "blk.1.attn_q.weight".to_string(),
+                    vec![h, 2 * nq * hd],
+                    bf16_id,
+                    bf16_bytes((h * 2 * nq * hd) as usize, 11),
+                ),
+                (
+                    "blk.1.attn_k.weight".to_string(),
+                    vec![h, nkv * hd],
+                    bf16_id,
+                    bf16_bytes((h * nkv * hd) as usize, 12),
+                ),
+                (
+                    "blk.1.attn_v.weight".to_string(),
+                    vec![h, nkv * hd],
+                    bf16_id,
+                    bf16_bytes((h * nkv * hd) as usize, 13),
+                ),
+                (
+                    "blk.1.attn_q_norm.weight".to_string(),
+                    vec![hd],
+                    f32_id,
+                    f32_bytes(hd as usize, 1.0),
+                ),
+                (
+                    "blk.1.attn_k_norm.weight".to_string(),
+                    vec![hd],
+                    f32_id,
+                    f32_bytes(hd as usize, 1.0),
+                ),
+                (
+                    "blk.1.attn_output.weight".to_string(),
+                    vec![nq * hd, h],
+                    bf16_id,
+                    bf16_bytes((nq * hd * h) as usize, 14),
+                ),
+                (
+                    "blk.1.post_attention_norm.weight".to_string(),
+                    vec![h],
+                    f32_id,
+                    f32_bytes(h as usize, 1.0),
+                ),
+                (
+                    "blk.1.ffn_gate.weight".to_string(),
+                    vec![h, ff],
+                    bf16_id,
+                    bf16_bytes((h * ff) as usize, 15),
+                ),
+                (
+                    "blk.1.ffn_up.weight".to_string(),
+                    vec![h, ff],
+                    bf16_id,
+                    bf16_bytes((h * ff) as usize, 16),
+                ),
+                (
+                    "blk.1.ffn_down.weight".to_string(),
+                    vec![ff, h],
+                    bf16_id,
+                    bf16_bytes((ff * h) as usize, 17),
+                ),
+            ]);
+            if with_nextn {
+                tensors.push((
+                    format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer),
+                    vec![h, h],
+                    bf16_id,
+                    bf16_bytes((h * h) as usize, 18),
+                ));
+            }
+            let refs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = tensors
+                .iter()
+                .map(|(n, d, t, b)| (n.as_str(), d.clone(), *t, b.clone()))
+                .collect();
+            let path = write_synthetic_gguf(dir, filename, &refs);
+            crate::gguf::Gguf::open(&path).expect("open synthetic qwen36 gguf")
+        };
+
+    let assert_common_ops = |spec: &ModelGraphSpec| {
+        let attn = &spec.layer_templates["full_attn"];
+        assert!(attn.iter().any(|op| matches!(
+            op,
+            GraphOp::Linear { weight, output, out_features, .. }
+                if weight == "blk.{layer}.attn_q"
+                    && output == "qg"
+                    && *out_features == 2 * cfg.n_head * cfg.head_dim
+        )));
+        assert!(attn.iter().any(|op| matches!(
+            op,
+            GraphOp::SplitQGate { input, q, gate, num_q_heads, head_dim }
+                if input == "qg"
+                    && q == "q"
+                    && gate == "q_gate"
+                    && *num_q_heads == cfg.n_head
+                    && *head_dim == cfg.head_dim
+        )));
+        assert!(attn.iter().any(|op| matches!(
+            op,
+            GraphOp::GqaAttention { gate, .. } if gate.as_deref() == Some("q_gate")
+        )));
+
+        let gdn = &spec.layer_templates["gdn"];
+        assert!(gdn.iter().any(|op| matches!(
+            op,
+            GraphOp::GdnBlock { ssm_a_is_neg_exp: true, tiled_key_heads: true, .. }
+        )));
+    };
+
+    let tmp = TempDir::new("qwen36-spec-from-gguf");
+
+    // 1. Untied embeddings (output.weight present) and no extra NextN/MTP block.
+    let g_untied = build_gguf(tmp.path(), "untied.gguf", true, false);
+    let spec_untied = qwen36_spec_from_gguf(&g_untied, &cfg);
+    assert_common_ops(&spec_untied);
+    assert!(!spec_untied.dims.tie_word_embeddings);
+    assert_eq!(spec_untied.embeddings.lm_head.as_deref(), Some("output"));
+    assert!(spec_untied.skip_prefixes.is_empty());
+    let val_untied = validate_spec_gguf(&spec_untied, &g_untied).unwrap_or_else(|r| {
+        panic!("untied qwen36 validation failed:\n{}", r.to_repair_prompt())
+    });
+    assert_eq!(val_untied.skipped_tensors, 0);
+
+    // 2. Tied embeddings (output.weight absent) plus embedded NextN block at blk.{n_layer}.*.
+    let g_tied = build_gguf(tmp.path(), "tied-nextn.gguf", false, true);
+    let spec_tied = qwen36_spec_from_gguf(&g_tied, &cfg);
+    assert_common_ops(&spec_tied);
+    assert!(spec_tied.dims.tie_word_embeddings);
+    assert_eq!(spec_tied.embeddings.lm_head, None);
+    let mtp_prefix = format!("blk.{}.", cfg.n_layer);
+    assert_eq!(spec_tied.skip_prefixes, vec![mtp_prefix]);
+    let val_tied = validate_spec_gguf(&spec_tied, &g_tied).unwrap_or_else(|r| {
+        panic!("tied qwen36 validation failed:\n{}", r.to_repair_prompt())
+    });
+    assert_eq!(val_tied.skipped_tensors, 1);
+}
+
+#[test]
+fn validate_rejects_zero_sliding_window() {
+    let dir = TempDir::new("validate-zero-swa");
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.max_position_embeddings = 64;
+    if let Some(ops) = spec.layer_templates.get_mut("dense") {
+        for op in ops.iter_mut() {
+            if let GraphOp::GqaAttention { sliding_window, .. } = op {
+                *sliding_window = Some(0);
+            }
+        }
+    }
+
+    build_synthetic_llama_dir(dir.path(), &spec, 4, 4, 4, 4, 4);
+    let ckpt = Checkpoint::open(dir.path()).expect("open");
+    let report = validate_spec(&spec, &ckpt)
+        .expect_err("sliding_window = Some(0) must fail validation");
+    let prompt = report.to_repair_prompt();
+    assert!(
+        !prompt.is_empty() && prompt.contains("sliding_window"),
+        "expected sliding_window diagnostic:\n{prompt}"
+    );
+}
+
+#[test]
+fn persistence_format_changes_when_spec_semantics_change() {
+    use crate::engine::{LoadOptions, Persistence};
+
+    let dir = TempDir::new("persist-fmt-semantics");
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.max_position_embeddings = 64;
+    spec.rope.theta = 10_000.0;
+
+    build_synthetic_llama_dir(dir.path(), &spec, 4, 4, 4, 8, 8);
+    fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec_pretty(
+            &json!({ "model_type": "custom_fmt_semantics_test" }),
+        )
+        .expect("cfg"),
+    )
+    .expect("write config");
+    fs::write(
+        dir.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec"),
+    )
+    .expect("write lily-graph.json");
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let model1 =
+        GraphModel::load_locked(&ctx, dir.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load model1");
+    let fmt1 = model1.persistence_format().expect("fmt1");
+    drop(model1);
+
+    // Mutate a semantic field that does not alter weights or KV/GDN cache shapes.
+    spec.rope.theta = 500_000.0;
+    fs::write(
+        dir.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("updated spec"),
+    )
+    .expect("rewrite lily-graph.json");
+
+    let model2 =
+        GraphModel::load_locked(&ctx, dir.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load model2");
+    let fmt2 = model2.persistence_format().expect("fmt2");
+    assert_ne!(
+        fmt1, fmt2,
+        "persistence_format must change when spec.rope.theta changes"
+    );
+}
+
+#[test]
+fn sliding_window_and_logit_softcap_runner_matches_cpu_reference() {
+    let dir = TempDir::new("swa-softcap-parity");
+    let h = 256usize;
+    let inter = 512usize;
+    let nq = 4usize;
+    let nkv = 2usize;
+    let hd = 64usize;
+    let vocab = 128usize;
+    let nl = 2usize;
+
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = vocab;
+    spec.dims.hidden_size = h;
+    spec.dims.intermediate_size = inter;
+    spec.dims.num_attention_heads = nq;
+    spec.dims.num_key_value_heads = nkv;
+    spec.dims.head_dim = hd;
+    spec.dims.num_layers = nl;
+    spec.dims.max_position_embeddings = 64;
+
+    let base_ops = spec.layer_templates.remove("dense").expect("dense template");
+    let mut l0_ops = base_ops.clone();
+    for op in &mut l0_ops {
+        if let GraphOp::GqaAttention { sliding_window, logit_softcap, .. } = op {
+            *sliding_window = Some(3);
+            *logit_softcap = None;
+        }
+    }
+    let mut l1_ops = base_ops;
+    for op in &mut l1_ops {
+        if let GraphOp::GqaAttention { sliding_window, logit_softcap, .. } = op {
+            *sliding_window = Some(4);
+            *logit_softcap = Some(15.0);
+        }
+    }
+    spec.layer_templates.insert("swa_l0".into(), l0_ops);
+    spec.layer_templates.insert("swa_cap_l1".into(), l1_ops);
+    spec.layer_schedule = vec!["swa_l0".into(), "swa_cap_l1".into()];
+
+    let mut rng = StdRng::seed_from_u64(0x5A1A_C490);
+    fn rand_bf16(rng: &mut StdRng, n: usize, mag: f32) -> Vec<f32> {
+        (0..n).map(|_| bf16::from_f32(rng.gen_range(-mag..mag)).to_f32()).collect()
+    }
+    let mut entries = Vec::new();
+    let embed = rand_bf16(&mut rng, vocab * h, 0.25);
+    push_bf16(&mut entries, "model.embed_tokens.weight", vec![vocab, h], &embed);
+    let final_norm: Vec<f32> =
+        (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+    push_bf16(&mut entries, "model.norm.weight", vec![h], &final_norm);
+    let lm_head = rand_bf16(&mut rng, vocab * h, 0.12);
+    push_bf16(&mut entries, "lm_head.weight", vec![vocab, h], &lm_head);
+
+    let mut layers = Vec::with_capacity(nl);
+    for l in 0..nl {
+        let in_norm: Vec<f32> =
+            (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.input_layernorm.weight", l),
+            vec![h],
+            &in_norm,
+        );
+        // Slightly larger Q/K magnitudes keep layer 1's pre-softcap scores near
+        // or above +/-15 so logit_softcap clamping materially affects the output.
+        let q = rand_bf16(&mut rng, nq * hd * h, 0.25);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.q_proj.weight", l),
+            vec![nq * hd, h],
+            &q,
+        );
+        let k = rand_bf16(&mut rng, nkv * hd * h, 0.25);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.k_proj.weight", l),
+            vec![nkv * hd, h],
+            &k,
+        );
+        let v = rand_bf16(&mut rng, nkv * hd * h, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.v_proj.weight", l),
+            vec![nkv * hd, h],
+            &v,
+        );
+        let o = rand_bf16(&mut rng, h * nq * hd, 0.12);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.o_proj.weight", l),
+            vec![h, nq * hd],
+            &o,
+        );
+        let post_norm: Vec<f32> =
+            (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8..1.2)).to_f32()).collect();
+        push_bf16(
+            &mut entries,
+            expand_layer_template(
+                "model.layers.{layer}.post_attention_layernorm.weight",
+                l,
+            ),
+            vec![h],
+            &post_norm,
+        );
+        let gate = rand_bf16(&mut rng, inter * h, 0.1);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.gate_proj.weight", l),
+            vec![inter, h],
+            &gate,
+        );
+        let up = rand_bf16(&mut rng, inter * h, 0.1);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.up_proj.weight", l),
+            vec![inter, h],
+            &up,
+        );
+        let down = rand_bf16(&mut rng, h * inter, 0.1);
+        push_bf16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.mlp.down_proj.weight", l),
+            vec![h, inter],
+            &down,
+        );
+        layers.push(SynthLayerWeights {
+            in_norm,
+            q,
+            q_bias: None,
+            q_norm: None,
+            k,
+            k_norm: None,
+            v,
+            o,
+            post_norm,
+            gate,
+            gate_bias: None,
+            up,
+            down,
+        });
+    }
+    let weights = SynthModelWeights { embed, final_norm, lm_head, layers };
+    write_safetensors_dir(dir.path(), None, &entries);
+
+    let ckpt = Checkpoint::open(dir.path()).expect("open swa ckpt");
+    let _ = validate_spec(&spec, &ckpt)
+        .unwrap_or_else(|r| panic!("swa validation failed:\n{}", r.to_repair_prompt()));
+    let opt = optimize_spec(&spec, &ckpt);
+
+    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let mut runner = GraphRunner::load(ctx, dir.path(), &opt).expect("load runner");
+
+    // 1. 2-token prefill (within window=3 and window=4), then 4 decode steps
+    //    crossing both window=3 (layer 0) and window=4 (layer 1).
+    let seq = [3u32, 17, 42, 7, 11, 23];
+    let mut cpu = CpuRefModel::new(&spec, &weights);
+    let gpu_prefill2 = runner.prefill(&seq[..2]).expect("gpu prefill 2");
+    let cpu_prefill2 = cpu.forward(&seq[..2]);
+    assert_logits_close("swa_softcap_prefill2", &gpu_prefill2, &cpu_prefill2);
+
+    for (step, &tok) in seq[2..].iter().enumerate() {
+        let gpu_step = runner.decode_step(tok).expect("gpu decode");
+        let cpu_step = cpu.forward(&[tok]);
+        assert_logits_close(
+            &format!("swa_softcap_decode[{step}]"),
+            &gpu_step,
+            &cpu_step,
+        );
+    }
+
+    // 2. Full 6-token prefill from reset exercises both masked and unmasked rows.
+    runner.reset();
+    let mut cpu_full = CpuRefModel::new(&spec, &weights);
+    let gpu_prefill6 = runner.prefill(&seq).expect("gpu prefill 6");
+    let cpu_prefill6 = cpu_full.forward(&seq);
+    assert_logits_close("swa_softcap_prefill6", &gpu_prefill6, &cpu_prefill6);
+}
+
+#[test]
+fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
+    let h = 256usize;
+    let inter = 512usize;
+    let vocab = 64usize;
+    let k_heads = 2usize;
+    let v_heads = 4usize;
+    let gd = 128usize;
+    let gc = 4usize;
+    let eps = 1e-5f32;
+    let qkv_dim = (2 * k_heads + v_heads) * gd;
+    let v_dim = v_heads * gd;
+    let k_dim = k_heads * gd;
+
+    let mut rng = StdRng::seed_from_u64(0x6D17_1136);
+    fn rand_bf16(rng: &mut StdRng, n: usize, mag: f32) -> (Vec<f32>, Vec<u8>) {
+        let vals: Vec<bf16> =
+            (0..n).map(|_| bf16::from_f32(rng.gen_range(-mag..mag))).collect();
+        let f32s = vals.iter().map(|v| v.to_f32()).collect();
+        let bytes = bytemuck::cast_slice(&vals).to_vec();
+        (f32s, bytes)
+    }
+    fn rand_f32(rng: &mut StdRng, n: usize, lo: f32, hi: f32) -> (Vec<f32>, Vec<u8>) {
+        let vals: Vec<f32> = (0..n).map(|_| rng.gen_range(lo..hi)).collect();
+        let bytes = bytemuck::cast_slice(&vals).to_vec();
+        (vals, bytes)
+    }
+
+    let (embed, embed_b) = rand_bf16(&mut rng, vocab * h, 0.2);
+    let (final_norm, final_norm_b) = rand_f32(&mut rng, h, 0.8, 1.2);
+    let (lm_head, lm_head_b) = rand_bf16(&mut rng, vocab * h, 0.12);
+
+    let (attn_norm, attn_norm_b) = rand_f32(&mut rng, h, 0.8, 1.2);
+    let (qkv_w, qkv_w_b) = rand_bf16(&mut rng, qkv_dim * h, 0.12);
+    let (gate_w, gate_w_b) = rand_bf16(&mut rng, v_dim * h, 0.12);
+    let (alpha_w, alpha_w_b) = rand_bf16(&mut rng, v_heads * h, 0.15);
+    let (beta_w, beta_w_b) = rand_bf16(&mut rng, v_heads * h, 0.15);
+    let (out_w, out_w_b) = rand_bf16(&mut rng, h * v_dim, 0.12);
+    // Channel-major [4, qkv_dim] GGUF dims (`conv_raw[ch * 4 + k]`), matching
+    // `qwen36::gdn` and `qwen36::gdn_step`.
+    let (conv_w_ck, conv_w_b) = rand_f32(&mut rng, qkv_dim * gc, -0.3, 0.3);
+    let ssm_a = vec![-0.35f32, -0.75f32, -0.20f32, -0.55f32];
+    let ssm_a_b = bytemuck::cast_slice(&ssm_a).to_vec();
+    let dt_bias = vec![0.15f32, -0.25f32, 0.30f32, -0.10f32];
+    let dt_bias_b = bytemuck::cast_slice(&dt_bias).to_vec();
+    let (ssm_norm, ssm_norm_b) = rand_f32(&mut rng, gd, 0.8, 1.2);
+
+    let (post_norm, post_norm_b) = rand_f32(&mut rng, h, 0.8, 1.2);
+    let (ffn_gate_w, ffn_gate_w_b) = rand_bf16(&mut rng, inter * h, 0.1);
+    let (ffn_up_w, ffn_up_w_b) = rand_bf16(&mut rng, inter * h, 0.1);
+    let (ffn_down_w, ffn_down_w_b) = rand_bf16(&mut rng, h * inter, 0.1);
+
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+    let tensors = vec![
+        ("token_embd.weight", vec![h as u64, vocab as u64], bf16_id, embed_b),
+        ("output_norm.weight", vec![h as u64], f32_id, final_norm_b),
+        ("output.weight", vec![h as u64, vocab as u64], bf16_id, lm_head_b),
+        ("blk.0.attn_norm.weight", vec![h as u64], f32_id, attn_norm_b),
+        ("blk.0.attn_qkv.weight", vec![h as u64, qkv_dim as u64], bf16_id, qkv_w_b),
+        ("blk.0.attn_gate.weight", vec![h as u64, v_dim as u64], bf16_id, gate_w_b),
+        ("blk.0.ssm_alpha.weight", vec![h as u64, v_heads as u64], bf16_id, alpha_w_b),
+        ("blk.0.ssm_beta.weight", vec![h as u64, v_heads as u64], bf16_id, beta_w_b),
+        ("blk.0.ssm_out.weight", vec![v_dim as u64, h as u64], bf16_id, out_w_b),
+        ("blk.0.ssm_conv1d.weight", vec![gc as u64, qkv_dim as u64], f32_id, conv_w_b),
+        ("blk.0.ssm_a", vec![v_heads as u64], f32_id, ssm_a_b),
+        ("blk.0.ssm_dt.bias", vec![v_heads as u64], f32_id, dt_bias_b),
+        ("blk.0.ssm_norm.weight", vec![gd as u64], f32_id, ssm_norm_b),
+        ("blk.0.post_attention_norm.weight", vec![h as u64], f32_id, post_norm_b),
+        ("blk.0.ffn_gate.weight", vec![h as u64, inter as u64], bf16_id, ffn_gate_w_b),
+        ("blk.0.ffn_up.weight", vec![h as u64, inter as u64], bf16_id, ffn_up_w_b),
+        ("blk.0.ffn_down.weight", vec![inter as u64, h as u64], bf16_id, ffn_down_w_b),
+    ];
+
+    let ops = vec![
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "blk.{layer}.attn_norm.weight".into(),
+            eps,
+            zero_centered: false,
+        },
+        GraphOp::GdnBlock {
+            input: "h".into(),
+            output: "gdn_out".into(),
+            qkv_weight: "blk.{layer}.attn_qkv.weight".into(),
+            gate_weight: "blk.{layer}.attn_gate.weight".into(),
+            alpha_weight: "blk.{layer}.ssm_alpha.weight".into(),
+            beta_weight: "blk.{layer}.ssm_beta.weight".into(),
+            out_weight: "blk.{layer}.ssm_out.weight".into(),
+            conv_weight: "blk.{layer}.ssm_conv1d.weight".into(),
+            ssm_a: "blk.{layer}.ssm_a".into(),
+            dt_bias: "blk.{layer}.ssm_dt.bias".into(),
+            norm_weight: "blk.{layer}.ssm_norm.weight".into(),
+            k_heads,
+            v_heads,
+            head_dim: gd,
+            conv_kernel: gc,
+            eps,
+            ssm_a_is_neg_exp: true,
+            tiled_key_heads: true,
+        },
+        GraphOp::Add { a: "x".into(), b: "gdn_out".into(), output: "x".into() },
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: "blk.{layer}.post_attention_norm.weight".into(),
+            eps,
+            zero_centered: false,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "gate".into(),
+            weight: "blk.{layer}.ffn_gate".into(),
+            bias: None,
+            out_features: inter,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "up".into(),
+            weight: "blk.{layer}.ffn_up".into(),
+            bias: None,
+            out_features: inter,
+            in_features: h,
+        },
+        GraphOp::SiluMul { gate: "gate".into(), up: "up".into(), output: "act".into() },
+        GraphOp::Linear {
+            input: "act".into(),
+            output: "ffn_out".into(),
+            weight: "blk.{layer}.ffn_down".into(),
+            bias: None,
+            out_features: h,
+            in_features: inter,
+        },
+        GraphOp::Add { a: "x".into(), b: "ffn_out".into(), output: "x".into() },
+    ];
+    let mut layer_templates = BTreeMap::new();
+    layer_templates.insert("gdn".into(), ops);
+    let spec = ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: "synthetic_tiled_gdn".into(),
+        arch_family: "synthetic_tiled_gdn".into(),
+        dims: ModelDims {
+            vocab_size: vocab,
+            hidden_size: h,
+            num_layers: 1,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            intermediate_size: inter,
+            rms_norm_eps: eps,
+            max_position_embeddings: 64,
+            eos_token_ids: vec![2],
+            tie_word_embeddings: false,
+        },
+        rope: RopeSpec {
+            theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd.weight".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("output".into()),
+            logit_scale: None,
+            logit_softcap: None,
+        },
+        skip_prefixes: vec![],
+        layer_templates,
+        layer_schedule: vec!["gdn".into()],
+    };
+
+    let tmp = TempDir::new("tiled-gdn-parity");
+    let gguf_path = write_synthetic_gguf(tmp.path(), "model.gguf", &tensors);
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open gguf");
+    validate_spec_gguf(&spec, &gguf).unwrap_or_else(|r| {
+        panic!("tiled GDN validation failed:\n{}", r.to_repair_prompt())
+    });
+
+    // f32 CPU reference matching `src/kernels/vulkan/qwen36.comp` (`qwen36_gdn_*`).
+    let silu = |v: f32| v / (1.0 + (-v).exp());
+    let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let scale = (gd as f32).sqrt().recip();
+    let cpu_forward =
+        |tokens: &[u32], state: &mut Vec<f32>, conv_win: &mut Vec<f32>| -> Vec<f32> {
+            let m = tokens.len();
+            let mut x = vec![0.0f32; m * h];
+            for (r, &tok) in tokens.iter().enumerate() {
+                let t = tok as usize;
+                x[r * h..(r + 1) * h].copy_from_slice(&embed[t * h..(t + 1) * h]);
+            }
+            let norm1 = cpu_rmsnorm_rows(&x, &attn_norm, h, eps);
+            let qkv = cpu_matmul_nt(&norm1, &qkv_w, m, qkv_dim, h);
+            let gate = cpu_matmul_nt(&norm1, &gate_w, m, v_dim, h);
+            let alpha = cpu_matmul_nt(&norm1, &alpha_w, m, v_heads, h);
+            let beta_raw = cpu_matmul_nt(&norm1, &beta_w, m, v_heads, h);
+
+            let mut y = vec![0.0f32; m * v_dim];
+            for t in 0..m {
+                let mut conv_out = vec![0.0f32; qkv_dim];
+                for ch in 0..qkv_dim {
+                    let x0 = conv_win[ch];
+                    let x1 = conv_win[qkv_dim + ch];
+                    let x2 = conv_win[2 * qkv_dim + ch];
+                    let xn = qkv[t * qkv_dim + ch];
+                    let acc = x0 * conv_w_ck[ch * gc]
+                        + x1 * conv_w_ck[ch * gc + 1]
+                        + x2 * conv_w_ck[ch * gc + 2]
+                        + xn * conv_w_ck[ch * gc + 3];
+                    conv_out[ch] = silu(acc);
+                    conv_win[ch] = x1;
+                    conv_win[qkv_dim + ch] = x2;
+                    conv_win[2 * qkv_dim + ch] = xn;
+                }
+
+                let q_all = &conv_out[..k_dim];
+                let k_all = &conv_out[k_dim..2 * k_dim];
+                let v_all = &conv_out[2 * k_dim..];
+
+                for vh in 0..v_heads {
+                    // Tiled head order in `qwen36.comp`: `const uint kh = h % HK;`.
+                    let kh = vh % k_heads;
+                    let qs = &q_all[kh * gd..(kh + 1) * gd];
+                    let ks = &k_all[kh * gd..(kh + 1) * gd];
+                    let qq: f32 = qs.iter().map(|v| v * v).sum();
+                    let kk: f32 = ks.iter().map(|v| v * v).sum();
+                    let q_inv = (qq + eps).sqrt().recip();
+                    let k_inv = (kk + eps).sqrt().recip();
+                    let qn: Vec<f32> = qs.iter().map(|&v| v * q_inv).collect();
+                    let kn: Vec<f32> = ks.iter().map(|&v| v * k_inv).collect();
+
+                    let ax = alpha[t * v_heads + vh] + dt_bias[vh];
+                    let sp = if ax > 20.0 { ax } else { (1.0 + ax.exp()).ln() };
+                    let decay = (sp * ssm_a[vh]).exp();
+                    let beta = sigmoid(beta_raw[t * v_heads + vh]);
+
+                    let mat = &mut state[vh * gd * gd..(vh + 1) * gd * gd];
+                    let mut head_out = vec![0.0f32; gd];
+                    for j in 0..gd {
+                        let col = &mut mat[j * gd..(j + 1) * gd];
+                        let mut kv = 0.0f32;
+                        for i in 0..gd {
+                            col[i] *= decay;
+                            kv += col[i] * kn[i];
+                        }
+                        let d = (v_all[vh * gd + j] - kv) * beta;
+                        let mut o = 0.0f32;
+                        for i in 0..gd {
+                            col[i] += kn[i] * d;
+                            o += col[i] * qn[i];
+                        }
+                        head_out[j] = o * scale;
+                    }
+
+                    let ss: f32 = head_out.iter().map(|v| v * v).sum();
+                    let norm_inv = (ss / gd as f32 + eps).sqrt().recip();
+                    let base = t * v_dim + vh * gd;
+                    for j in 0..gd {
+                        y[base + j] = (head_out[j] * norm_inv * ssm_norm[j])
+                            * silu(gate[base + j]);
+                    }
+                }
+            }
+
+            let gdn_out = cpu_matmul_nt(&y, &out_w, m, h, v_dim);
+            for i in 0..x.len() {
+                x[i] += gdn_out[i];
+            }
+            let norm2 = cpu_rmsnorm_rows(&x, &post_norm, h, eps);
+            let ffn_gate = cpu_matmul_nt(&norm2, &ffn_gate_w, m, inter, h);
+            let ffn_up = cpu_matmul_nt(&norm2, &ffn_up_w, m, inter, h);
+            let act: Vec<f32> =
+                ffn_gate.iter().zip(&ffn_up).map(|(&g, &u)| silu(g) * u).collect();
+            let ffn_out = cpu_matmul_nt(&act, &ffn_down_w, m, h, inter);
+            for i in 0..x.len() {
+                x[i] += ffn_out[i];
+            }
+            let last = &x[(m - 1) * h..m * h];
+            let normed = cpu_rmsnorm_rows(last, &final_norm, h, eps);
+            cpu_matmul_nt(&normed, &lm_head, 1, vocab, h)
+        };
+
+    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let mut runner =
+        GraphRunner::load_gguf(ctx, &gguf, &spec, 64).expect("load tiled GDN runner");
+
+    // 1. 6-token prefill (m = 6 > 4, exercising `qwen36::gdn`) + 2 decode steps
+    //    (m = 1 <= 4, exercising `qwen36::gdn_step` + `qwen36::gdn_conv_window`).
+    let seq = [3u32, 17, 42, 7, 11, 23, 5, 19];
+    let mut state_p = vec![0.0f32; v_heads * gd * gd];
+    let mut conv_p = vec![0.0f32; (gc - 1) * qkv_dim];
+    let gpu_prefill = runner.prefill(&seq[..6]).expect("gpu tiled gdn prefill 6");
+    let cpu_prefill = cpu_forward(&seq[..6], &mut state_p, &mut conv_p);
+    assert_logits_close("tiled_gdn_prefill6_vs_cpu", &gpu_prefill, &cpu_prefill);
+
+    let mut gpu_prefill_decodes = Vec::with_capacity(2);
+    for (step, &tok) in seq[6..].iter().enumerate() {
+        let gpu_step = runner.decode_step(tok).expect("gpu tiled gdn decode");
+        let cpu_step = cpu_forward(&[tok], &mut state_p, &mut conv_p);
+        assert_logits_close(
+            &format!("tiled_gdn_prefill_decode[{step}]_vs_cpu"),
+            &gpu_step,
+            &cpu_step,
+        );
+        gpu_prefill_decodes.push(gpu_step);
+    }
+
+    // 2. Token-by-token run (6 x m=1 + 2 x m=1) matches both CPU ref and prefill path.
+    runner.reset();
+    let mut state_s = vec![0.0f32; v_heads * gd * gd];
+    let mut conv_s = vec![0.0f32; (gc - 1) * qkv_dim];
+    let mut gpu_last = runner.prefill(&seq[..1]).expect("gpu tiled gdn prefill 1");
+    let mut cpu_last = cpu_forward(&seq[..1], &mut state_s, &mut conv_s);
+    assert_logits_close("tiled_gdn_step[0]_vs_cpu", &gpu_last, &cpu_last);
+    for (idx, &tok) in seq[1..].iter().enumerate() {
+        let step = idx + 1;
+        gpu_last = runner.decode_step(tok).expect("gpu tiled gdn step");
+        cpu_last = cpu_forward(&[tok], &mut state_s, &mut conv_s);
+        assert_logits_close(
+            &format!("tiled_gdn_step[{step}]_vs_cpu"),
+            &gpu_last,
+            &cpu_last,
+        );
+        if step == 5 {
+            assert_logits_close("tiled_gdn_step5_vs_prefill6", &gpu_last, &gpu_prefill);
+        } else if step >= 6 {
+            assert_logits_close(
+                &format!("tiled_gdn_step{step}_vs_prefill_decode"),
+                &gpu_last,
+                &gpu_prefill_decodes[step - 6],
+            );
+        }
+    }
 }

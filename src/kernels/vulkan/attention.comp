@@ -99,6 +99,27 @@ void main() {
 }
 #endif
 
+// In-place partial traditional (adjacent-pair) RoPE over [m, heads, D].
+// Buffers: 0 x (BF16). Params: 1 D, 2 rot, 3 base_pos, 4 theta, 5 row_elems.
+#ifdef KERNEL_rope_traditional_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uvec2 gid = thread_position_in_grid.xy;
+    uint D = arg_u32(1), rot = arg_u32(2), base_pos = arg_u32(3);
+    float theta = arg_f32(4);
+    uint row_elems = arg_u32(5);
+    uint half_rot = rot / 2;
+    uint h = gid.x / half_rot;
+    uint j = gid.x % half_rot;
+    float position = float(base_pos + gid.y);
+    U16 x = U16(arg(0) + 2 * (uint64_t(gid.y) * row_elems + uint64_t(h) * D));
+    uint16_t lo, hi;
+    rope_rotate(position, j, rot, theta, bf16_value(x.v[2u * j]), bf16_value(x.v[2u * j + 1u]), lo, hi);
+    x.v[2u * j] = lo;
+    x.v[2u * j + 1u] = hi;
+}
+#endif
+
 #ifdef KERNEL_split_q_gate_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
@@ -2355,6 +2376,83 @@ void main() {
             stats.v[2u * slot1] = m1;
             stats.v[2u * slot1 + 1u] = l1;
         }
+    }
+}
+#endif
+
+// Causal GQA SDPA over BF16 KV caches with optional sliding window and logit
+// softcap. Online streaming softmax removes any MAX_T shared-memory cap and
+// supports arbitrary context lengths and any head dim D <= 256 (including
+// non-multiples of 32).
+// Buffers: 0 q [m, nq, D], 1 k_cache [kvh, max_seq, D],
+//          2 v_cache [kvh, max_seq, D], 3 out [m, nq, D].
+// Params: 4 D, 5 max_seq, 6 base_pos, 7 nq, 8 group, 9 scale, 10 window, 11 cap.
+// Grid: (nq, m, 1), threadgroup: (TG, 1, 1).
+#ifdef KERNEL_sdpa_masked_bf16
+shared float sm_q[TG];
+shared float sm_part[TG / 32];
+shared float sm_s;
+void main() {
+    uint D = arg_u32(4), max_seq = arg_u32(5), base_pos = arg_u32(6);
+    uint nq = arg_u32(7), group = arg_u32(8);
+    float scale = arg_f32(9);
+    uint window = arg_u32(10);
+    float cap = arg_f32(11);
+    uint hq = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint hk = hq / group;
+    uint q_pos = base_pos + row;
+    uint start = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    uint n_sgs = gl_NumSubgroups;
+
+    U16 q_row = U16(arg(0) + 2u * (uint64_t(row * nq + hq) * D));
+    uint64_t k_base = arg(1) + 2u * (uint64_t(hk) * max_seq * D);
+    uint64_t v_base = arg(2) + 2u * (uint64_t(hk) * max_seq * D);
+    U16 o_row = U16(arg(3) + 2u * (uint64_t(row * nq + hq) * D));
+
+    if (tid < D) {
+        sm_q[tid] = bf16_value(q_row.v[tid]);
+    }
+    barrier();
+
+    float running_max = NEG_INFINITY;
+    float running_sum = 0.0;
+    float acc = 0.0;
+
+    for (uint pos = start; pos <= q_pos; ++pos) {
+        uint64_t kv_bytes = 2u * uint64_t(pos) * D;
+        float term = (tid < D) ? sm_q[tid] * bf16_value(U16(k_base + kv_bytes).v[tid]) : 0.0;
+        float s_sg = subgroupAdd(term);
+        if (lane == 0u) {
+            sm_part[sg] = s_sg;
+        }
+        barrier();
+        if (tid == 0u) {
+            float dp = 0.0;
+            for (uint i = 0u; i < n_sgs; ++i) dp += sm_part[i];
+            float s = dp * scale;
+            if (cap > 0.0) {
+                s = cap * tanh(clamp(s / cap, -20.0, 20.0));
+            }
+            sm_s = s;
+        }
+        barrier();
+        float s = sm_s;
+        float m_new = max(running_max, s);
+        float alpha = (running_sum > 0.0) ? exp(running_max - m_new) : 0.0;
+        float w = exp(s - m_new);
+        running_sum = running_sum * alpha + w;
+        running_max = m_new;
+        if (tid < D) {
+            acc = acc * alpha + w * bf16_value(U16(v_base + kv_bytes).v[tid]);
+        }
+    }
+
+    if (tid < D) {
+        o_row.v[tid] = bf16_bits(running_sum > 0.0 ? acc / running_sum : 0.0);
     }
 }
 #endif

@@ -29,6 +29,7 @@ pub use optimize::{
 pub use presets::{
     example_qwen36_hybrid_spec, example_squared_relu_spec, gemma4_spec_from_config,
     glimmer_spec, glimmer_spec_from_dims, mistral5_nano_spec, qwen36_spec_from_config,
+    qwen36_spec_from_gguf,
 };
 pub use spec::{
     EmbeddingsSpec, GraphOp, ModelDims, ModelGraphSpec, RopeSpec, SCHEMA_VERSION,

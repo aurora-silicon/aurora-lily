@@ -5,7 +5,7 @@
 //! KV caches and reusable scratch buffers on [`MetalContext`], and dispatches
 //! Lily's native Vulkan (Borealis) kernels.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,9 +17,11 @@ use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
 use crate::kernels::attention::{self, KvCache, KvFormat};
-use crate::kernels::mlx_ext;
 use crate::kernels::qwen_gguf::QWeight;
-use crate::kernels::{Rope, elementwise, gemm, moe, norm, quant, qwen_gguf, skinny};
+use crate::kernels::{
+    Rope, elementwise, gdn, gemm, glm53, mlx_ext, moe, norm, quant, qwen_gguf, qwen36,
+    skinny,
+};
 use crate::metal::{ComputePass, MetalContext};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
@@ -27,8 +29,9 @@ use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights}
 
 /// Maximum sequence chunk fed to a single GPU prefill pass. Larger prompts
 /// are processed in chunks of at most this size so `skinny` kernels cover
-/// short prompts without allocating massive BF16 dequant staging buffers.
-pub(crate) const PREFILL_CHUNK: usize = 64;
+/// short prompts and matrix-unit chunked GDN prefill (`>= 128` rows) runs
+/// without allocating massive BF16 dequant staging buffers.
+pub(crate) const PREFILL_CHUNK: usize = 256;
 
 /// Scheduling parameters for chunked prefill and batched decode execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,18 +76,35 @@ struct LoadedGdn {
     alpha: LinearWeights,
     beta: LinearWeights,
     out: LinearWeights,
-    /// F32 `[qkv_dim * conv_kernel]` tap-major causal depthwise conv weights.
-    conv_w: Vec<f32>,
-    /// F32 `[v_heads]` `A_log` decay parameter.
-    ssm_a: Vec<f32>,
-    /// F32 `[v_heads]` dt bias.
-    dt_bias: Vec<f32>,
+    /// F32 `[qkv_dim, conv_kernel]` channel-major conv weights for `kernels::qwen36`.
+    conv_w_f32_ck: Tensor,
+    /// BF16 `[conv_kernel, qkv_dim]` tap-major conv weights for `kernels::gdn`.
+    conv_w_bf16_kc: Tensor,
+    /// F32 `[v_heads]` `-exp(A_log)` for `kernels::qwen36`.
+    ssm_a_neg_exp_f32: Tensor,
+    /// F32 `[v_heads]` `A_log` for `kernels::gdn`.
+    a_log_f32: Tensor,
+    /// F32 `[v_heads]` dt bias for `kernels::qwen36`.
+    dt_bias_f32: Tensor,
+    /// BF16 `[v_heads]` dt bias for `kernels::gdn`.
+    dt_bias_bf16: Tensor,
     /// F32 `[head_dim]` output gated RMSNorm weights.
+    norm_w_f32: Tensor,
+    /// F32 `[qkv_dim * conv_kernel]` tap-major causal depthwise conv weights (host fallback).
+    conv_w: Vec<f32>,
+    /// F32 `[v_heads]` raw `ssm_a` parameter as stored in the checkpoint (host fallback).
+    ssm_a: Vec<f32>,
+    /// F32 `[v_heads]` dt bias (host fallback).
+    dt_bias: Vec<f32>,
+    /// F32 `[head_dim]` output gated RMSNorm weights (host fallback).
     norm_w: Vec<f32>,
     k_heads: usize,
     v_heads: usize,
     head_dim: usize,
+    conv_kernel: usize,
     eps: f32,
+    ssm_a_is_neg_exp: bool,
+    tiled_key_heads: bool,
 }
 
 struct LoadedMoe {
@@ -140,6 +160,13 @@ enum LoadedOp {
         num_kv_heads: usize,
         eps: f32,
         w_bias: f32,
+    },
+    SplitQGate {
+        input: String,
+        q: String,
+        gate: String,
+        num_q_heads: usize,
+        head_dim: usize,
     },
     GqaAttention {
         kv_index: usize,
@@ -222,6 +249,14 @@ impl AttentionState {
 
     pub(crate) fn bytes(&self) -> usize {
         self.k.bytes() + self.v.bytes()
+    }
+
+    pub(crate) fn k_cache(&self) -> &KvCache {
+        &self.k
+    }
+
+    pub(crate) fn v_cache(&self) -> &KvCache {
+        &self.v
     }
 
     /// Copies the first `tokens` rows of every KV head from `src` into `self`.
@@ -324,8 +359,12 @@ impl ActPool {
 pub(crate) struct GdnState {
     /// FP32 recurrent state `[v_heads, head_dim, head_dim]`.
     pub(crate) state: Tensor,
-    /// FP32 causal conv window `[qkv_dim, conv_kernel - 1]` (oldest first).
+    /// FP32 causal conv window: `[3, qkv_dim]` for `kernels::qwen36` tiled
+    /// layers, or `[qkv_dim, conv_kernel - 1]` for host fallback.
     pub(crate) conv: Tensor,
+    /// BF16 causal conv window `[qkv_dim, 3]` channel-major for `kernels::gdn`
+    /// when `head_dim == 128 && conv_kernel == 4`.
+    pub(crate) conv_bf16: Option<Tensor>,
     pub(crate) qkv_dim: usize,
     pub(crate) conv_len: usize,
     pub(crate) v_heads: usize,
@@ -341,9 +380,15 @@ impl GdnState {
         head_dim: usize,
     ) -> Result<Self> {
         let conv_len = conv_kernel.saturating_sub(1);
+        let conv_bf16 = if head_dim == gdn::GDN_HEAD_DIM && conv_kernel == 4 {
+            Some(Tensor::zeros(ctx, &[qkv_dim, 3], DType::BF16)?)
+        } else {
+            None
+        };
         Ok(Self {
             state: Tensor::zeros(ctx, &[v_heads, head_dim, head_dim], DType::F32)?,
             conv: Tensor::zeros(ctx, &[qkv_dim, conv_len.max(1)], DType::F32)?,
+            conv_bf16,
             qkv_dim,
             conv_len,
             v_heads,
@@ -351,20 +396,42 @@ impl GdnState {
         })
     }
 
+    pub(crate) fn state_tensor(&self) -> &Tensor {
+        &self.state
+    }
+
+    pub(crate) fn conv_tensor(&self) -> &Tensor {
+        &self.conv
+    }
+
+    pub(crate) fn conv_bf16_tensor(&self) -> Option<&Tensor> {
+        self.conv_bf16.as_ref()
+    }
+
     pub(crate) fn reset(&self) -> Result<()> {
         let z_s = vec![0u8; self.state.byte_len()];
         self.state.write_bytes(&z_s)?;
         let z_c = vec![0u8; self.conv.byte_len()];
         self.conv.write_bytes(&z_c)?;
+        if let Some(cb) = &self.conv_bf16 {
+            let z_cb = vec![0u8; cb.byte_len()];
+            cb.write_bytes(&z_cb)?;
+        }
         Ok(())
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.state.byte_len() + self.conv.byte_len()
+        self.state.byte_len()
+            + self.conv.byte_len()
+            + self.conv_bf16.as_ref().map_or(0, Tensor::byte_len)
     }
 
     pub(crate) fn snapshot_host(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        Ok((self.state.raw_bytes().to_vec(), self.conv.raw_bytes().to_vec()))
+        let mut conv = self.conv.raw_bytes().to_vec();
+        if let Some(cb) = &self.conv_bf16 {
+            conv.extend_from_slice(cb.raw_bytes());
+        }
+        Ok((self.state.raw_bytes().to_vec(), conv))
     }
 
     pub(crate) fn restore_host(
@@ -372,8 +439,32 @@ impl GdnState {
         state_bytes: &[u8],
         conv_bytes: &[u8],
     ) -> Result<()> {
-        self.state.write_bytes(state_bytes)?;
-        self.conv.write_bytes(conv_bytes)?;
+        ensure!(
+            state_bytes.len() == self.state.byte_len(),
+            "GDN state len {} != expected {}",
+            state_bytes.len(),
+            self.state.byte_len()
+        );
+        let f32_len = self.conv.byte_len();
+        if let Some(cb) = &self.conv_bf16 {
+            let expected = f32_len + cb.byte_len();
+            ensure!(
+                conv_bytes.len() == expected,
+                "GDN conv len {} != expected {expected}",
+                conv_bytes.len()
+            );
+            self.state.write_bytes(state_bytes)?;
+            self.conv.write_bytes(&conv_bytes[..f32_len])?;
+            cb.write_bytes(&conv_bytes[f32_len..])?;
+        } else {
+            ensure!(
+                conv_bytes.len() == f32_len,
+                "GDN conv len {} != expected {f32_len}",
+                conv_bytes.len()
+            );
+            self.state.write_bytes(state_bytes)?;
+            self.conv.write_bytes(conv_bytes)?;
+        }
         Ok(())
     }
 
@@ -387,7 +478,314 @@ impl GdnState {
         );
         self.state.write_bytes(src.state.raw_bytes())?;
         self.conv.write_bytes(src.conv.raw_bytes())?;
+        if let (Some(dst_cb), Some(src_cb)) = (&self.conv_bf16, &src.conv_bf16) {
+            dst_cb.write_bytes(src_cb.raw_bytes())?;
+        }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct GdnScratchCfg {
+    has_tiled: bool,
+    has_grouped: bool,
+    max_qkv_dim: usize,
+    max_v_dim: usize,
+    max_v_heads: usize,
+    max_k_heads: usize,
+}
+
+impl GdnScratchCfg {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        qkv_dim: usize,
+        v_dim: usize,
+        k_heads: usize,
+        v_heads: usize,
+        head_dim: usize,
+        conv_kernel: usize,
+        tiled_key_heads: bool,
+    ) {
+        if head_dim == qwen36::GDN_DIM && conv_kernel == 4 {
+            if tiled_key_heads {
+                self.has_tiled = true;
+            } else {
+                self.has_grouped = true;
+            }
+            self.max_qkv_dim = self.max_qkv_dim.max(qkv_dim);
+            self.max_v_dim = self.max_v_dim.max(v_dim);
+            self.max_v_heads = self.max_v_heads.max(v_heads);
+            self.max_k_heads = self.max_k_heads.max(k_heads);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct MoeScratchCfg {
+    max_experts: usize,
+    max_topk: usize,
+    max_inter: usize,
+    max_shared_inter: usize,
+    /// `(max_pairs, max_experts, down_cols, hidden)` keyed by unique `(down_cols, hidden)`.
+    gguf_groups: Vec<(usize, usize, usize, usize)>,
+}
+
+impl MoeScratchCfg {
+    fn record(&mut self, moe: &LoadedMoe, hidden: usize) {
+        self.max_experts = self.max_experts.max(moe.num_experts);
+        self.max_topk = self.max_topk.max(moe.top_k);
+        self.max_inter = self.max_inter.max(moe.intermediate_size);
+        if let Some(sg) = &moe.shared_gate {
+            self.max_shared_inter = self.max_shared_inter.max(sg.out_features());
+        }
+        if let (LinearWeights::Gguf(g), LinearWeights::Gguf(u), LinearWeights::Gguf(d)) =
+            (&moe.expert_gate, &moe.expert_up, &moe.expert_down)
+            && g.parts.len() == 1
+            && u.parts.len() == 1
+            && d.parts.len() == 1
+            && moe.num_experts <= 512
+        {
+            let (gq, dq) = (&g.parts[0], &d.parts[0]);
+            if qwen_gguf::moe_grouped_supports(gq.ty, dq.ty)
+                || qwen_gguf::moe_grouped_sgemm_supports(gq.ty, dq.ty)
+            {
+                let pairs = PREFILL_CHUNK * moe.top_k;
+                if let Some(entry) = self
+                    .gguf_groups
+                    .iter_mut()
+                    .find(|e| e.2 == dq.cols && e.3 == hidden)
+                {
+                    entry.0 = entry.0.max(pairs);
+                    entry.1 = entry.1.max(moe.num_experts);
+                } else {
+                    self.gguf_groups.push((pairs, moe.num_experts, dq.cols, hidden));
+                }
+            }
+        }
+    }
+}
+
+struct GdnTiledScratch {
+    qkv_f32: Tensor,
+    gate_f32: Tensor,
+    alpha_f32: Tensor,
+    beta_f32: Tensor,
+    c_f32: Tensor,
+    o_f32: Tensor,
+    y_f32: Tensor,
+    y_bf16: Tensor,
+    /// Optional staging for `qwen36::gdn` chunked WY matrix-unit prefill.
+    gchunk: Option<[Tensor; 5]>,
+    gchunk_max_m: usize,
+}
+
+struct GdnGroupedScratch {
+    qkv_bf16: Tensor,
+    conv_out_bf16: Tensor,
+    conv_win_out_bf16: Tensor,
+    gate_bf16: Tensor,
+    alpha_bf16: Tensor,
+    beta_bf16: Tensor,
+    y_bf16: Tensor,
+    qk_norm_bf16: Tensor,
+    decay_f32: Tensor,
+    beta_f32: Tensor,
+}
+
+struct GdnScratch {
+    tiled: Option<GdnTiledScratch>,
+    grouped: Option<GdnGroupedScratch>,
+}
+
+impl GdnScratch {
+    fn new(ctx: &MetalContext, cfg: &GdnScratchCfg, max_m: usize) -> Result<Self> {
+        let tiled = if cfg.has_tiled {
+            let (gchunk, gchunk_max_m) = if max_m >= qwen36::GDN_CHUNK_MIN_ROWS
+                && cfg.max_k_heads > 0
+                && cfg.max_v_heads > 0
+                && ctx.matrix_units()
+            {
+                let shapes =
+                    qwen36::gdn_chunk_shapes(max_m, cfg.max_k_heads, cfg.max_v_heads);
+                let t = |i: usize| Tensor::zeros(ctx, &[shapes[i].0], shapes[i].1);
+                (Some([t(0)?, t(1)?, t(2)?, t(3)?, t(4)?]), max_m)
+            } else {
+                (None, 0)
+            };
+            Some(GdnTiledScratch {
+                qkv_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_qkv_dim],
+                    DType::F32,
+                )?,
+                gate_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_v_dim],
+                    DType::F32,
+                )?,
+                alpha_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_v_heads],
+                    DType::F32,
+                )?,
+                beta_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_v_heads],
+                    DType::F32,
+                )?,
+                c_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_qkv_dim],
+                    DType::F32,
+                )?,
+                o_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_v_dim],
+                    DType::F32,
+                )?,
+                y_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK * cfg.max_v_dim],
+                    DType::F32,
+                )?,
+                y_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_dim],
+                    DType::BF16,
+                )?,
+                gchunk,
+                gchunk_max_m,
+            })
+        } else {
+            None
+        };
+        let grouped = if cfg.has_grouped {
+            Some(GdnGroupedScratch {
+                qkv_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_qkv_dim],
+                    DType::BF16,
+                )?,
+                conv_out_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_qkv_dim],
+                    DType::BF16,
+                )?,
+                conv_win_out_bf16: Tensor::zeros(
+                    ctx,
+                    &[cfg.max_qkv_dim, 3],
+                    DType::BF16,
+                )?,
+                gate_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_dim],
+                    DType::BF16,
+                )?,
+                alpha_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    DType::BF16,
+                )?,
+                beta_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    DType::BF16,
+                )?,
+                y_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_dim],
+                    DType::BF16,
+                )?,
+                qk_norm_bf16: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, 2 * cfg.max_k_heads * gdn::GDN_HEAD_DIM],
+                    DType::BF16,
+                )?,
+                decay_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    DType::F32,
+                )?,
+                beta_f32: Tensor::zeros(
+                    ctx,
+                    &[PREFILL_CHUNK, cfg.max_v_heads],
+                    DType::F32,
+                )?,
+            })
+        } else {
+            None
+        };
+        Ok(Self { tiled, grouped })
+    }
+}
+
+struct MoeScratch {
+    router_logits: Tensor,
+    topk_idx: Tensor,
+    topk_scores: Tensor,
+    expert_act: Tensor,
+    shared_buf: Tensor,
+    shared_zero_buf: Tensor,
+    shared_gate_f32: Tensor,
+    shared_gate_open: Tensor,
+    shared_g: Option<Tensor>,
+    shared_u: Option<Tensor>,
+    shared_a: Option<Tensor>,
+    gguf_groups: Vec<((usize, usize), qwen_gguf::MoeGroupScratch)>,
+}
+
+impl MoeScratch {
+    fn new(ctx: &MetalContext, cfg: &MoeScratchCfg, h: usize) -> Result<Self> {
+        let e = cfg.max_experts.max(1);
+        let k = cfg.max_topk.max(1);
+        let inter = cfg.max_inter.max(1);
+        let (shared_g, shared_u, shared_a) = if cfg.max_shared_inter > 0 {
+            let si = cfg.max_shared_inter;
+            (
+                Some(Tensor::zeros(ctx, &[PREFILL_CHUNK, si], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[PREFILL_CHUNK, si], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[PREFILL_CHUNK, si], DType::BF16)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let mut gguf_groups = Vec::with_capacity(cfg.gguf_groups.len());
+        for &(pairs, experts, down_cols, hidden) in &cfg.gguf_groups {
+            let sc = qwen_gguf::MoeGroupScratch::new(
+                ctx, pairs, experts, down_cols, hidden,
+            )?;
+            gguf_groups.push(((down_cols, hidden), sc));
+        }
+        Ok(Self {
+            router_logits: Tensor::zeros(ctx, &[PREFILL_CHUNK, e], DType::F32)?,
+            topk_idx: Tensor::zeros(ctx, &[PREFILL_CHUNK, k], DType::U32)?,
+            topk_scores: Tensor::zeros(ctx, &[PREFILL_CHUNK, k], DType::F32)?,
+            expert_act: Tensor::zeros(ctx, &[PREFILL_CHUNK * k, inter], DType::BF16)?,
+            shared_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK, h], DType::BF16)?,
+            shared_zero_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK, h], DType::BF16)?,
+            shared_gate_f32: Tensor::zeros(ctx, &[PREFILL_CHUNK], DType::F32)?,
+            shared_gate_open: Tensor::from_f32(
+                ctx,
+                &vec![20.0f32; PREFILL_CHUNK],
+                &[PREFILL_CHUNK],
+            )?,
+            shared_g,
+            shared_u,
+            shared_a,
+            gguf_groups,
+        })
+    }
+
+    fn gguf_group(
+        &self,
+        down_cols: usize,
+        hidden: usize,
+    ) -> Option<&qwen_gguf::MoeGroupScratch> {
+        self.gguf_groups
+            .iter()
+            .find(|((dc, hi), _)| *dc == down_cols && *hi == hidden)
+            .map(|(_, sc)| sc)
     }
 }
 
@@ -395,6 +793,8 @@ impl GdnState {
 /// shared by [`GraphRunner`] and [`crate::graph_ir::GraphModel`].
 pub(crate) struct LoadedGraph {
     pub(crate) spec: ModelGraphSpec,
+    pub(crate) checkpoint_id: String,
+    pub(crate) spec_hash: String,
     embed: EmbedTable,
     final_norm: Tensor,
     lm_head: Option<LinearWeights>,
@@ -406,7 +806,10 @@ pub(crate) struct LoadedGraph {
     pub(crate) max_nq: usize,
     pub(crate) max_hd: usize,
     pub(crate) max_dequant_elems: usize,
+    pub(crate) max_linear_k: usize,
     pub(crate) max_fused_out: usize,
+    gdn_scratch_cfg: Option<GdnScratchCfg>,
+    moe_scratch_cfg: Option<MoeScratchCfg>,
 }
 
 /// Mutable per-engine execution workspace (reusable across sessions).
@@ -419,6 +822,8 @@ pub(crate) struct ExecScratch {
     ids_buf: Tensor,
     embed_host_buf: Vec<bf16>,
     final_norm_out: Tensor,
+    gdn: Option<GdnScratch>,
+    moe: Option<MoeScratch>,
     acts: ActPool,
 }
 
@@ -429,8 +834,34 @@ impl ExecScratch {
         max_seq: usize,
     ) -> Result<Self> {
         let max_seq = max_seq.max(1);
+        let max_m = max_seq.clamp(1, PREFILL_CHUNK);
         let splits = attention::sdpa_split_scratch_splits(max_seq).max(1);
         let h = graph.spec.dims.hidden_size;
+        let gdn = match &graph.gdn_scratch_cfg {
+            Some(cfg) => Some(GdnScratch::new(ctx, cfg, max_m)?),
+            None => None,
+        };
+        let moe = match &graph.moe_scratch_cfg {
+            Some(cfg) => Some(MoeScratch::new(ctx, cfg, h)?),
+            None => None,
+        };
+        let mut dequant_bytes = graph.max_dequant_elems.max(1).saturating_mul(2);
+        #[cfg(target_os = "linux")]
+        if ctx.matrix16_int8() && graph.max_linear_k > 0 {
+            let k_q4 = (graph.max_linear_k + 255) & !255;
+            let k_q8 = (graph.max_linear_k + 31) & !31;
+            if let Some(need) =
+                qwen_gguf::gemm_q4_k_i8_scratch_bytes(PREFILL_CHUNK, k_q4)
+            {
+                dequant_bytes = dequant_bytes.max(need);
+            }
+            if let Some(need) =
+                qwen_gguf::gemm_q8_0_i8_scratch_bytes(PREFILL_CHUNK, k_q8)
+            {
+                dequant_bytes = dequant_bytes.max(need);
+            }
+        }
+        let dequant_elems = dequant_bytes.div_ceil(2);
         Ok(Self {
             splits,
             split_partials: Tensor::zeros(
@@ -439,11 +870,7 @@ impl ExecScratch {
                 DType::F32,
             )?,
             split_stats: Tensor::zeros(ctx, &[graph.max_nq * splits * 2], DType::F32)?,
-            dequant_scratch: Tensor::zeros(
-                ctx,
-                &[graph.max_dequant_elems.max(1)],
-                DType::BF16,
-            )?,
+            dequant_scratch: Tensor::zeros(ctx, &[dequant_elems], DType::BF16)?,
             fused_scratch: Tensor::zeros(
                 ctx,
                 &[PREFILL_CHUNK, graph.max_fused_out.max(1)],
@@ -452,6 +879,8 @@ impl ExecScratch {
             ids_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK], DType::U32)?,
             embed_host_buf: Vec::new(),
             final_norm_out: Tensor::zeros(ctx, &[1, h], DType::BF16)?,
+            gdn,
+            moe,
             acts: ActPool::new(PREFILL_CHUNK),
         })
     }
@@ -563,9 +992,14 @@ impl LoadedGraph {
         let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
         let mut gdn_shapes = Vec::new();
         let mut max_dequant_elems = h * h;
+        let mut max_linear_k = h;
         let mut max_fused_out = 1usize;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
+        let mut gdn_scratch_cfg = GdnScratchCfg::default();
+        let mut moe_scratch_cfg = MoeScratchCfg::default();
+        let mut has_gdn = false;
+        let mut has_moe = false;
 
         for (layer_idx, tpl_name) in spec.layer_schedule.iter().enumerate() {
             let ops_spec = spec.layer_templates.get(tpl_name).with_context(|| {
@@ -595,6 +1029,7 @@ impl LoadedGraph {
                     } => {
                         let full = expand_layer_template(weight, layer_idx);
                         let base = strip_weight_suffix(&full);
+                        max_linear_k = max_linear_k.max(*in_features);
                         let w = load_linear_any(
                             ctx,
                             &loader,
@@ -633,6 +1068,7 @@ impl LoadedGraph {
                             expanded.iter().map(String::as_str).collect();
                         let total_out: usize = outputs.iter().map(|(_, n)| *n).sum();
                         max_fused_out = max_fused_out.max(total_out);
+                        max_linear_k = max_linear_k.max(*in_features);
                         let w = load_linear_any(
                             ctx,
                             &loader,
@@ -704,6 +1140,15 @@ impl LoadedGraph {
                             w_bias: if *zero_centered { 1.0 } else { 0.0 },
                         }
                     }
+                    GraphOp::SplitQGate { input, q, gate, num_q_heads, head_dim } => {
+                        LoadedOp::SplitQGate {
+                            input: input.clone(),
+                            q: q.clone(),
+                            gate: gate.clone(),
+                            num_q_heads: *num_q_heads,
+                            head_dim: *head_dim,
+                        }
+                    }
                     GraphOp::GqaAttention {
                         q,
                         k,
@@ -791,11 +1236,23 @@ impl LoadedGraph {
                         head_dim,
                         conv_kernel,
                         eps,
+                        ssm_a_is_neg_exp,
+                        tiled_key_heads,
                     } => {
                         let qkv_dim = (2 * k_heads + v_heads) * head_dim;
                         let v_dim = v_heads * head_dim;
                         let gdn_index = gdn_shapes.len();
                         gdn_shapes.push((qkv_dim, *conv_kernel, *v_heads, *head_dim));
+                        has_gdn = true;
+                        gdn_scratch_cfg.record(
+                            qkv_dim,
+                            v_dim,
+                            *k_heads,
+                            *v_heads,
+                            *head_dim,
+                            *conv_kernel,
+                            *tiled_key_heads,
+                        );
                         let qkv_f = expand_layer_template(qkv_weight, layer_idx);
                         let gate_f = expand_layer_template(gate_weight, layer_idx);
                         let alpha_f = expand_layer_template(alpha_weight, layer_idx);
@@ -836,12 +1293,23 @@ impl LoadedGraph {
                             h,
                             v_dim,
                         )?;
-                        let conv_w = load_norm_bf16(
-                            ctx,
-                            &loader,
-                            &expand_layer_template(conv_weight, layer_idx),
-                        )?
-                        .to_f32()?;
+                        max_linear_k = max_linear_k.max(v_dim);
+                        let conv_name = expand_layer_template(conv_weight, layer_idx);
+                        let conv_meta =
+                            loader.checkpoint().meta(&conv_name).or_else(|| {
+                                loader.checkpoint().meta(&format!("{conv_name}.weight"))
+                            });
+                        let conv_is_channel_major = conv_meta.is_some_and(|meta| {
+                            let non_one: Vec<usize> = meta
+                                .shape
+                                .iter()
+                                .copied()
+                                .filter(|&d| d != 1)
+                                .collect();
+                            non_one == [qkv_dim, *conv_kernel]
+                        });
+                        let conv_w =
+                            load_norm_bf16(ctx, &loader, &conv_name)?.to_f32()?;
                         let ssm_a = load_norm_bf16(
                             ctx,
                             &loader,
@@ -860,25 +1328,31 @@ impl LoadedGraph {
                             &expand_layer_template(norm_weight, layer_idx),
                         )?
                         .to_f32()?;
+                        let gdn = build_loaded_gdn(
+                            ctx,
+                            qkv,
+                            gate,
+                            alpha,
+                            beta,
+                            out,
+                            conv_w,
+                            conv_is_channel_major,
+                            ssm_a,
+                            dt_bias,
+                            norm_w,
+                            *k_heads,
+                            *v_heads,
+                            *head_dim,
+                            *conv_kernel,
+                            *eps,
+                            *ssm_a_is_neg_exp,
+                            *tiled_key_heads,
+                        )?;
                         LoadedOp::GdnBlock {
                             gdn_index,
                             input: input.clone(),
                             output: output.clone(),
-                            gdn: Box::new(LoadedGdn {
-                                qkv,
-                                gate,
-                                alpha,
-                                beta,
-                                out,
-                                conv_w,
-                                ssm_a,
-                                dt_bias,
-                                norm_w,
-                                k_heads: *k_heads,
-                                v_heads: *v_heads,
-                                head_dim: *head_dim,
-                                eps: *eps,
-                            }),
+                            gdn: Box::new(gdn),
                         }
                     }
                     GraphOp::Add { a, b, output } => LoadedOp::Add {
@@ -949,6 +1423,7 @@ impl LoadedGraph {
                             num_experts * h,
                             *intermediate_size,
                         )?;
+                        max_linear_k = max_linear_k.max(*intermediate_size);
 
                         let (shared_gate, shared_up, shared_down) = match (
                             shared_gate_weight,
@@ -969,6 +1444,7 @@ impl LoadedGraph {
                                         m.shape[..m.shape.len() - 1].iter().product()
                                     })
                                     .unwrap_or(*intermediate_size);
+                                max_linear_k = max_linear_k.max(s_inter);
                                 (
                                     Some(load_linear_any(
                                         ctx,
@@ -1004,23 +1480,26 @@ impl LoadedGraph {
                             None => None,
                         };
 
+                        let loaded_moe = LoadedMoe {
+                            router,
+                            expert_gate,
+                            expert_up,
+                            expert_down,
+                            num_experts: *num_experts,
+                            top_k: *top_k,
+                            intermediate_size: *intermediate_size,
+                            norm_topk_prob: *norm_topk_prob,
+                            shared_gate,
+                            shared_up,
+                            shared_down,
+                            shared_expert_gate,
+                        };
+                        has_moe = true;
+                        moe_scratch_cfg.record(&loaded_moe, h);
                         LoadedOp::MoeBlock {
                             input: input.clone(),
                             output: output.clone(),
-                            moe: Box::new(LoadedMoe {
-                                router,
-                                expert_gate,
-                                expert_up,
-                                expert_down,
-                                num_experts: *num_experts,
-                                top_k: *top_k,
-                                intermediate_size: *intermediate_size,
-                                norm_topk_prob: *norm_topk_prob,
-                                shared_gate,
-                                shared_up,
-                                shared_down,
-                                shared_expert_gate,
-                            }),
+                            moe: Box::new(loaded_moe),
                         }
                     }
                 };
@@ -1029,9 +1508,22 @@ impl LoadedGraph {
             layers.push(LoadedLayer { ops });
         }
 
+        let shards: BTreeSet<&Path> = loader
+            .checkpoint()
+            .names()
+            .filter_map(|n| loader.checkpoint().meta(n).map(|m| m.shard()))
+            .collect();
+        let checkpoint_id = if shards.is_empty() {
+            compute_checkpoint_id(&spec.name, spec.dims.num_layers as u64, 0)
+        } else {
+            shards_checkpoint_id(&shards, &spec.name)
+        };
+        let spec_hash = compute_spec_hash(spec)?;
         drop(loader);
         Ok(Self {
             spec: spec.clone(),
+            checkpoint_id,
+            spec_hash,
             embed,
             final_norm,
             lm_head,
@@ -1041,7 +1533,10 @@ impl LoadedGraph {
             max_nq,
             max_hd,
             max_dequant_elems,
+            max_linear_k,
             max_fused_out,
+            gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
+            moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
         })
     }
 
@@ -1069,10 +1564,15 @@ impl LoadedGraph {
         let mut kv_shapes = Vec::new();
         let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
         let mut gdn_shapes = Vec::new();
-        let max_dequant_elems = h * h;
+        let mut max_dequant_elems = h * h;
+        let mut max_linear_k = h;
         let mut max_fused_out = 1usize;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
+        let mut gdn_scratch_cfg = GdnScratchCfg::default();
+        let mut moe_scratch_cfg = MoeScratchCfg::default();
+        let mut has_gdn = false;
+        let mut has_moe = false;
 
         for (layer_idx, tpl_name) in spec.layer_schedule.iter().enumerate() {
             let ops_spec = spec.layer_templates.get(tpl_name).with_context(|| {
@@ -1110,6 +1610,9 @@ impl LoadedGraph {
                             *out_features,
                             *in_features,
                         )?;
+                        max_linear_k = max_linear_k.max(*in_features);
+                        max_dequant_elems =
+                            max_dequant_elems.max(out_features * in_features);
                         let b = if let Some(b_tpl) = bias {
                             Some(load_gguf_norm_bf16(
                                 ctx,
@@ -1127,10 +1630,17 @@ impl LoadedGraph {
                         }
                     }
                     GraphOp::FusedLinear { input, outputs, weights, in_features } => {
+                        ensure!(
+                            outputs.len() == weights.len() && !outputs.is_empty(),
+                            "layer {layer_idx}: fused_linear must have equal non-empty outputs and weights"
+                        );
                         let total_out: usize = outputs.iter().map(|(_, n)| *n).sum();
                         max_fused_out = max_fused_out.max(total_out);
+                        max_linear_k = max_linear_k.max(*in_features);
                         let mut parts = Vec::with_capacity(weights.len());
                         for ((_, out_f), w) in outputs.iter().zip(weights.iter()) {
+                            max_dequant_elems =
+                                max_dequant_elems.max(out_f * in_features);
                             parts.push(load_gguf_qweight(
                                 ctx,
                                 gguf,
@@ -1139,6 +1649,12 @@ impl LoadedGraph {
                                 *in_features,
                             )?);
                         }
+                        ensure!(
+                            parts.len() == outputs.len(),
+                            "layer {layer_idx}: fused_linear loaded {} parts for {} outputs",
+                            parts.len(),
+                            outputs.len()
+                        );
                         LoadedOp::FusedLinear {
                             input: input.clone(),
                             outputs: outputs.clone(),
@@ -1197,6 +1713,15 @@ impl LoadedGraph {
                             num_kv_heads: *num_kv_heads,
                             eps: *eps,
                             w_bias: if *zero_centered { 1.0 } else { 0.0 },
+                        }
+                    }
+                    GraphOp::SplitQGate { input, q, gate, num_q_heads, head_dim } => {
+                        LoadedOp::SplitQGate {
+                            input: input.clone(),
+                            q: q.clone(),
+                            gate: gate.clone(),
+                            num_q_heads: *num_q_heads,
+                            head_dim: *head_dim,
                         }
                     }
                     GraphOp::GqaAttention {
@@ -1296,11 +1821,23 @@ impl LoadedGraph {
                         head_dim,
                         conv_kernel,
                         eps,
+                        ssm_a_is_neg_exp,
+                        tiled_key_heads,
                     } => {
                         let qkv_dim = (2 * k_heads + v_heads) * head_dim;
                         let v_dim = v_heads * head_dim;
                         let gdn_index = gdn_shapes.len();
                         gdn_shapes.push((qkv_dim, *conv_kernel, *v_heads, *head_dim));
+                        has_gdn = true;
+                        gdn_scratch_cfg.record(
+                            qkv_dim,
+                            v_dim,
+                            *k_heads,
+                            *v_heads,
+                            *head_dim,
+                            *conv_kernel,
+                            *tiled_key_heads,
+                        );
                         let qkv = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
                                 ctx,
@@ -1346,10 +1883,23 @@ impl LoadedGraph {
                                 v_dim,
                             )?],
                         });
-                        let conv_w = load_gguf_f32_vec(
+                        max_linear_k = max_linear_k.max(v_dim);
+                        max_dequant_elems = max_dequant_elems
+                            .max(qkv_dim * h)
+                            .max(v_dim * h)
+                            .max(h * v_dim);
+                        let conv_resolved = resolve_gguf_name(
                             gguf,
                             &expand_layer_template(conv_weight, layer_idx),
-                        )?;
+                        );
+                        let conv_info =
+                            gguf.require(&conv_resolved).with_context(|| {
+                                format!("missing GGUF tensor {conv_resolved}")
+                            })?;
+                        let conv_is_ck = conv_info.dims.len() == 2
+                            && conv_info.dims[0] == *conv_kernel as u64
+                            && conv_info.dims[1] == qkv_dim as u64;
+                        let conv_w = load_gguf_f32_vec(gguf, &conv_resolved)?;
                         let ssm_a = load_gguf_f32_vec(
                             gguf,
                             &expand_layer_template(ssm_a, layer_idx),
@@ -1362,25 +1912,31 @@ impl LoadedGraph {
                             gguf,
                             &expand_layer_template(norm_weight, layer_idx),
                         )?;
+                        let gdn = build_loaded_gdn(
+                            ctx,
+                            qkv,
+                            gate,
+                            alpha,
+                            beta,
+                            out,
+                            conv_w,
+                            conv_is_ck,
+                            ssm_a,
+                            dt_bias,
+                            norm_w,
+                            *k_heads,
+                            *v_heads,
+                            *head_dim,
+                            *conv_kernel,
+                            *eps,
+                            *ssm_a_is_neg_exp,
+                            *tiled_key_heads,
+                        )?;
                         LoadedOp::GdnBlock {
                             gdn_index,
                             input: input.clone(),
                             output: output.clone(),
-                            gdn: Box::new(LoadedGdn {
-                                qkv,
-                                gate,
-                                alpha,
-                                beta,
-                                out,
-                                conv_w,
-                                ssm_a,
-                                dt_bias,
-                                norm_w,
-                                k_heads: *k_heads,
-                                v_heads: *v_heads,
-                                head_dim: *head_dim,
-                                eps: *eps,
-                            }),
+                            gdn: Box::new(gdn),
                         }
                     }
                     GraphOp::MoeBlock {
@@ -1435,6 +1991,8 @@ impl LoadedGraph {
                                 *intermediate_size,
                             )?],
                         });
+                        max_linear_k = max_linear_k.max(*intermediate_size);
+                        max_dequant_elems = max_dequant_elems.max(num_experts * h);
                         let (shared_gate, shared_up, shared_down) = match (
                             shared_gate_weight,
                             shared_up_weight,
@@ -1446,6 +2004,9 @@ impl LoadedGraph {
                                 let s_inter = gguf
                                     .tensor(&sg_r)
                                     .map_or(*intermediate_size, |t| t.rows());
+                                max_linear_k = max_linear_k.max(s_inter);
+                                max_dequant_elems =
+                                    max_dequant_elems.max(s_inter * h).max(h * s_inter);
                                 (
                                     Some(LinearWeights::Gguf(GgufLinear {
                                         parts: vec![load_gguf_qweight(
@@ -1486,23 +2047,26 @@ impl LoadedGraph {
                             })),
                             None => None,
                         };
+                        let loaded_moe = LoadedMoe {
+                            router,
+                            expert_gate,
+                            expert_up,
+                            expert_down,
+                            num_experts: *num_experts,
+                            top_k: *top_k,
+                            intermediate_size: *intermediate_size,
+                            norm_topk_prob: *norm_topk_prob,
+                            shared_gate,
+                            shared_up,
+                            shared_down,
+                            shared_expert_gate,
+                        };
+                        has_moe = true;
+                        moe_scratch_cfg.record(&loaded_moe, h);
                         LoadedOp::MoeBlock {
                             input: input.clone(),
                             output: output.clone(),
-                            moe: Box::new(LoadedMoe {
-                                router,
-                                expert_gate,
-                                expert_up,
-                                expert_down,
-                                num_experts: *num_experts,
-                                top_k: *top_k,
-                                intermediate_size: *intermediate_size,
-                                norm_topk_prob: *norm_topk_prob,
-                                shared_gate,
-                                shared_up,
-                                shared_down,
-                                shared_expert_gate,
-                            }),
+                            moe: Box::new(loaded_moe),
                         }
                     }
                 };
@@ -1511,8 +2075,12 @@ impl LoadedGraph {
             layers.push(LoadedLayer { ops });
         }
 
+        let checkpoint_id = path_checkpoint_id(&gguf.path, &spec.name);
+        let spec_hash = compute_spec_hash(spec)?;
         Ok(Self {
             spec: spec.clone(),
+            checkpoint_id,
+            spec_hash,
             embed,
             final_norm,
             lm_head,
@@ -1522,8 +2090,154 @@ impl LoadedGraph {
             max_nq,
             max_hd,
             max_dequant_elems,
+            max_linear_k,
             max_fused_out,
+            gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
+            moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
         })
+    }
+
+    /// Validates, optimizes, and loads a bare `.gguf` file using `spec` without
+    /// requiring a sidecar `lily-graph.json`.
+    pub fn load_gguf_with_spec(
+        ctx: &MetalContext,
+        gguf_path: &Path,
+        spec: ModelGraphSpec,
+    ) -> Result<Self> {
+        let gguf = Gguf::open(gguf_path)?;
+        let validated = crate::graph_ir::validate::validate_spec_gguf(&spec, &gguf)
+            .map_err(|report| {
+                anyhow::anyhow!(
+                    "invalid spec for {}: {}",
+                    gguf_path.display(),
+                    report.to_repair_prompt()
+                )
+            })?;
+        let (opt, _report) =
+            crate::graph_ir::optimize::optimize_spec_gguf(&validated.spec, &gguf);
+        Self::load_gguf(ctx, &gguf, &opt)
+    }
+
+    /// Short hex identifier derived from checkpoint path and file metadata.
+    pub(crate) fn checkpoint_id(&self) -> &str {
+        &self.checkpoint_id
+    }
+
+    /// Short hex identifier derived from the serialized [`ModelGraphSpec`].
+    pub(crate) fn spec_hash(&self) -> &str {
+        &self.spec_hash
+    }
+
+    /// Collects every unique backing weight buffer owned by this graph (for `WeightPin`).
+    pub(crate) fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
+        fn push_tensor(
+            seen: &mut HashSet<usize>,
+            out: &mut Vec<crate::metal::Buffer>,
+            t: &Tensor,
+        ) {
+            let b = t.shared_buffer();
+            let key = b.contents().as_ptr() as usize;
+            if seen.insert(key) {
+                out.push(b);
+            }
+        }
+        fn push_linear(
+            seen: &mut HashSet<usize>,
+            out: &mut Vec<crate::metal::Buffer>,
+            w: &LinearWeights,
+        ) {
+            match w {
+                LinearWeights::Affine(qw) => {
+                    push_tensor(seen, out, &qw.codes);
+                    push_tensor(seen, out, &qw.scales);
+                    push_tensor(seen, out, &qw.biases);
+                }
+                LinearWeights::Gguf(gw) => {
+                    for p in &gw.parts {
+                        push_tensor(seen, out, &p.t);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        match &self.embed {
+            EmbedTable::Bf16(t) => push_tensor(&mut seen, &mut out, t),
+            EmbedTable::Affine(qw) => {
+                push_tensor(&mut seen, &mut out, &qw.codes);
+                push_tensor(&mut seen, &mut out, &qw.scales);
+                push_tensor(&mut seen, &mut out, &qw.biases);
+            }
+            EmbedTable::Gguf(q) => push_tensor(&mut seen, &mut out, &q.t),
+        }
+        push_tensor(&mut seen, &mut out, &self.final_norm);
+        if let Some(lm) = &self.lm_head {
+            push_linear(&mut seen, &mut out, lm);
+        }
+        for layer in &self.layers {
+            for op in &layer.ops {
+                match op {
+                    LoadedOp::RmsNorm { weight, .. } => {
+                        push_tensor(&mut seen, &mut out, weight)
+                    }
+                    LoadedOp::Linear { weight, bias, .. } => {
+                        push_linear(&mut seen, &mut out, weight);
+                        if let Some(b) = bias {
+                            push_tensor(&mut seen, &mut out, b);
+                        }
+                    }
+                    LoadedOp::FusedLinear { weight, .. } => {
+                        push_linear(&mut seen, &mut out, weight)
+                    }
+                    LoadedOp::QkNorm { q_weight, k_weight, .. } => {
+                        push_tensor(&mut seen, &mut out, q_weight);
+                        push_tensor(&mut seen, &mut out, k_weight);
+                    }
+                    LoadedOp::GdnBlock { gdn, .. } => {
+                        push_linear(&mut seen, &mut out, &gdn.qkv);
+                        push_linear(&mut seen, &mut out, &gdn.gate);
+                        push_linear(&mut seen, &mut out, &gdn.alpha);
+                        push_linear(&mut seen, &mut out, &gdn.beta);
+                        push_linear(&mut seen, &mut out, &gdn.out);
+                        push_tensor(&mut seen, &mut out, &gdn.conv_w_f32_ck);
+                        push_tensor(&mut seen, &mut out, &gdn.conv_w_bf16_kc);
+                        push_tensor(&mut seen, &mut out, &gdn.ssm_a_neg_exp_f32);
+                        push_tensor(&mut seen, &mut out, &gdn.a_log_f32);
+                        push_tensor(&mut seen, &mut out, &gdn.dt_bias_f32);
+                        push_tensor(&mut seen, &mut out, &gdn.dt_bias_bf16);
+                        push_tensor(&mut seen, &mut out, &gdn.norm_w_f32);
+                    }
+                    LoadedOp::MoeBlock { moe, .. } => {
+                        push_linear(&mut seen, &mut out, &moe.router);
+                        push_linear(&mut seen, &mut out, &moe.expert_gate);
+                        push_linear(&mut seen, &mut out, &moe.expert_up);
+                        push_linear(&mut seen, &mut out, &moe.expert_down);
+                        if let Some(w) = &moe.shared_gate {
+                            push_linear(&mut seen, &mut out, w);
+                        }
+                        if let Some(w) = &moe.shared_up {
+                            push_linear(&mut seen, &mut out, w);
+                        }
+                        if let Some(w) = &moe.shared_down {
+                            push_linear(&mut seen, &mut out, w);
+                        }
+                        if let Some(w) = &moe.shared_expert_gate {
+                            push_linear(&mut seen, &mut out, w);
+                        }
+                    }
+                    LoadedOp::Rope { .. }
+                    | LoadedOp::SplitQGate { .. }
+                    | LoadedOp::GqaAttention { .. }
+                    | LoadedOp::SiluMul { .. }
+                    | LoadedOp::GeluMul { .. }
+                    | LoadedOp::SigmoidMul { .. }
+                    | LoadedOp::SquaredRelu { .. }
+                    | LoadedOp::Add { .. }
+                    | LoadedOp::Scale { .. } => {}
+                }
+            }
+        }
+        out
     }
 
     /// Runs a single chunk (`1..=PREFILL_CHUNK` tokens) against caller-owned KV
@@ -1557,9 +2271,8 @@ impl LoadedGraph {
 
     /// Encodes a single chunk (`1..=PREFILL_CHUNK` tokens) into one reusable
     /// concurrent [`ComputePass`], only flushing to the host on ops that
-    /// require CPU fallback (e.g. traditional RoPE, softcap/sliding-window
-    /// attention, multi-token linear bias, `GdnBlock`, `MoeBlock`, or logit
-    /// scaling/softcap).
+    /// genuinely lack a GPU kernel (e.g. unsupported GGUF quant types or tiny
+    /// synthetic test dims).
     ///
     /// On return, any still-open GPU work remains encoded in `pass` with a
     /// trailing [`ComputePass::memory_barrier`] so callers (such as
@@ -1587,6 +2300,10 @@ impl LoadedGraph {
         flush_pass(pass)?;
         let base_pos = *pos;
         let h = self.spec.dims.hidden_size;
+        let vocab = self.spec.dims.vocab_size;
+        for &tok in tokens {
+            ensure!((tok as usize) < vocab, "token id {tok} out of vocab {vocab}");
+        }
         exec.acts.clear_active();
 
         // 1. Token embedding lookup -> activation "x" [m, h].
@@ -1617,25 +2334,44 @@ impl LoadedGraph {
                     .write_bytes(bytemuck::cast_slice(&exec.embed_host_buf[..m * h]))?;
             }
             EmbedTable::Gguf(q) => {
-                exec.embed_host_buf.resize(m * h, bf16::from_f32(0.0));
-                let mut row_f32 = vec![0.0f32; h];
-                for (r, &tok) in tokens.iter().enumerate() {
-                    ensure!(
-                        (tok as usize) < q.rows,
-                        "token id {tok} out of vocab {}",
-                        q.rows
-                    );
-                    let start = (tok as usize) * q.row_bytes;
-                    let raw = &q.t.raw_bytes()[start..start + q.row_bytes];
-                    gguf::dequantize(q.ty, raw, &mut row_f32)?;
-                    for (dst, &src) in
-                        exec.embed_host_buf[r * h..(r + 1) * h].iter_mut().zip(&row_f32)
-                    {
-                        *dst = bf16::from_f32(src);
+                let gpu_ok = matches!(
+                    q.ty,
+                    GgmlType::Bf16
+                        | GgmlType::Q8_0
+                        | GgmlType::Q6K
+                        | GgmlType::Q5K
+                        | GgmlType::Q4K
+                        | GgmlType::Iq4Nl
+                ) && (q.ty == GgmlType::Bf16 || q.cols.is_multiple_of(32));
+                if gpu_ok {
+                    let ids = exec.ids_buf.view(0, &[m])?;
+                    ids.write_bytes(bytemuck::cast_slice(tokens))?;
+                    let p = open_pass(ctx, pass)?;
+                    qwen_gguf::embed_bf16(ctx, p, q, &ids, &x_init, m)?;
+                    p.memory_barrier()?;
+                } else {
+                    exec.embed_host_buf.resize(m * h, bf16::from_f32(0.0));
+                    let mut row_f32 = vec![0.0f32; h];
+                    for (r, &tok) in tokens.iter().enumerate() {
+                        ensure!(
+                            (tok as usize) < q.rows,
+                            "token id {tok} out of vocab {}",
+                            q.rows
+                        );
+                        let start = (tok as usize) * q.row_bytes;
+                        let raw = &q.t.raw_bytes()[start..start + q.row_bytes];
+                        gguf::dequantize(q.ty, raw, &mut row_f32)?;
+                        for (dst, &src) in exec.embed_host_buf[r * h..(r + 1) * h]
+                            .iter_mut()
+                            .zip(&row_f32)
+                        {
+                            *dst = bf16::from_f32(src);
+                        }
                     }
+                    x_init.write_bytes(bytemuck::cast_slice(
+                        &exec.embed_host_buf[..m * h],
+                    ))?;
                 }
-                x_init
-                    .write_bytes(bytemuck::cast_slice(&exec.embed_host_buf[..m * h]))?;
             }
         }
 
@@ -1657,7 +2393,14 @@ impl LoadedGraph {
                         let out_f = weight.out_features();
                         let out =
                             exec.acts.alloc_out(ctx, output, out_f, m, &[input])?;
-                        if linear_uses_gpu(weight, m) {
+                        if linear_uses_gpu_for(
+                            ctx,
+                            weight,
+                            &inp,
+                            m,
+                            out.dtype(),
+                            exec.dequant_scratch.byte_len(),
+                        ) {
                             let p = open_pass(ctx, pass)?;
                             dispatch_linear(
                                 ctx,
@@ -1674,26 +2417,13 @@ impl LoadedGraph {
                             dispatch_linear_host(weight, &inp, &out, m)?;
                         }
                         if let Some(b) = bias {
-                            if m == 1 {
-                                let out2 = exec.acts.alloc_out(
-                                    ctx,
-                                    output,
-                                    out_f,
-                                    1,
-                                    &[output],
-                                )?;
-                                let p = open_pass(ctx, pass)?;
-                                elementwise::add_bf16(ctx, p, &out, b, &out2)?;
-                                p.memory_barrier()?;
-                            } else {
-                                flush_pass(pass)?;
-                                add_bias_host(&out, b, m, out_f)?;
-                            }
+                            let p = open_pass(ctx, pass)?;
+                            elementwise::add_bias_rows_bf16(ctx, p, &out, b, m, out_f)?;
+                            p.memory_barrier()?;
                         }
                     }
                     LoadedOp::FusedLinear { input, outputs, weight, total_out } => {
                         let inp = exec.acts.get(input, m)?;
-                        let fused_out = exec.fused_scratch.view(0, &[m, *total_out])?;
                         let mut out_tensors = Vec::with_capacity(outputs.len());
                         for (out_name, out_f) in outputs {
                             out_tensors.push(exec.acts.alloc_out(
@@ -1704,32 +2434,166 @@ impl LoadedGraph {
                                 &[input],
                             )?);
                         }
-                        let dst_refs: Vec<&Tensor> = out_tensors.iter().collect();
-                        if linear_uses_gpu(weight, m) {
+                        let scratch_bytes = exec.dequant_scratch.byte_len();
+                        if let LinearWeights::Gguf(gw) = weight
+                            && gw.parts.len() == out_tensors.len()
+                            && gw.parts.iter().zip(&out_tensors).all(|(part, dst)| {
+                                qweight_route(
+                                    ctx,
+                                    part,
+                                    &inp,
+                                    m,
+                                    dst.dtype(),
+                                    scratch_bytes,
+                                )
+                                .is_some()
+                            })
+                        {
                             let p = open_pass(ctx, pass)?;
-                            dispatch_linear(
+                            let all_gemv = m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
+                                && gw.parts.iter().zip(&out_tensors).all(
+                                    |(part, dst)| {
+                                        qweight_route(
+                                            ctx,
+                                            part,
+                                            &inp,
+                                            m,
+                                            dst.dtype(),
+                                            scratch_bytes,
+                                        ) == Some(GgufRoute::Gemv)
+                                    },
+                                );
+                            let dispatched_grouped = if all_gemv {
+                                let sets: Vec<(&QWeight, &Tensor)> =
+                                    gw.parts.iter().zip(&out_tensors).collect();
+                                dispatch_gguf_gemv_grouped(ctx, p, &inp, &sets, m)?;
+                                true
+                            } else {
+                                false
+                            };
+                            #[cfg(target_os = "linux")]
+                            let dispatched_i8 = if !dispatched_grouped
+                                && ctx.matrix_units()
+                                && m > qwen_gguf::GEMV_MAX_ROWS_CMAT
+                            {
+                                let all_q4k = gw.parts.iter().zip(&out_tensors).all(
+                                    |(part, dst)| {
+                                        qweight_route(
+                                            ctx,
+                                            part,
+                                            &inp,
+                                            m,
+                                            dst.dtype(),
+                                            scratch_bytes,
+                                        ) == Some(GgufRoute::I8Q4k)
+                                    },
+                                );
+                                let all_q8_0 = !all_q4k
+                                    && gw.parts.iter().zip(&out_tensors).all(
+                                        |(part, dst)| {
+                                            qweight_route(
+                                                ctx,
+                                                part,
+                                                &inp,
+                                                m,
+                                                dst.dtype(),
+                                                scratch_bytes,
+                                            ) == Some(GgufRoute::I8Q8_0)
+                                        },
+                                    );
+                                if all_q4k || all_q8_0 {
+                                    let sets: Vec<(&[QWeight], &Tensor)> = gw
+                                        .parts
+                                        .iter()
+                                        .zip(&out_tensors)
+                                        .map(|(part, dst)| {
+                                            (std::slice::from_ref(part), dst)
+                                        })
+                                        .collect();
+                                    if all_q4k {
+                                        qwen_gguf::gemm_q4_k_i8_sets(
+                                            ctx,
+                                            p,
+                                            &inp,
+                                            &sets,
+                                            &exec.dequant_scratch,
+                                        )?;
+                                    } else {
+                                        qwen_gguf::gemm_q8_0_i8_sets(
+                                            ctx,
+                                            p,
+                                            &inp,
+                                            &sets,
+                                            &exec.dequant_scratch,
+                                        )?;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let dispatched_i8 = false;
+                            if !dispatched_grouped && !dispatched_i8 {
+                                let last_idx = gw.parts.len().saturating_sub(1);
+                                for (i, (part, dst)) in
+                                    gw.parts.iter().zip(&out_tensors).enumerate()
+                                {
+                                    let route = dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        part,
+                                        &inp,
+                                        dst,
+                                        m,
+                                        &exec.dequant_scratch,
+                                    )?;
+                                    if i < last_idx && route_uses_dequant_scratch(route)
+                                    {
+                                        p.level_barrier(&[dst])?;
+                                    }
+                                }
+                            }
+                            p.memory_barrier()?;
+                        } else {
+                            let fused_out =
+                                exec.fused_scratch.view(0, &[m, *total_out])?;
+                            let dst_refs: Vec<&Tensor> = out_tensors.iter().collect();
+                            if linear_uses_gpu_for(
                                 ctx,
-                                p,
                                 weight,
                                 &inp,
-                                &fused_out,
                                 m,
-                                &exec.dequant_scratch,
-                            )?;
-                            p.level_barrier(&[&fused_out])?;
-                            if (2..=4).contains(&dst_refs.len()) {
-                                elementwise::split_cols_bf16(
-                                    ctx, p, &fused_out, &dst_refs,
+                                DType::BF16,
+                                scratch_bytes,
+                            ) {
+                                let p = open_pass(ctx, pass)?;
+                                dispatch_linear(
+                                    ctx,
+                                    p,
+                                    weight,
+                                    &inp,
+                                    &fused_out,
+                                    m,
+                                    &exec.dequant_scratch,
                                 )?;
-                                p.memory_barrier()?;
+                                p.level_barrier(&[&fused_out])?;
+                                if (2..=4).contains(&dst_refs.len()) {
+                                    elementwise::split_cols_bf16(
+                                        ctx, p, &fused_out, &dst_refs,
+                                    )?;
+                                    p.memory_barrier()?;
+                                } else {
+                                    flush_pass(pass)?;
+                                    split_cols_host(&fused_out, &dst_refs, m)?;
+                                }
                             } else {
                                 flush_pass(pass)?;
+                                dispatch_linear_host(weight, &inp, &fused_out, m)?;
                                 split_cols_host(&fused_out, &dst_refs, m)?;
                             }
-                        } else {
-                            flush_pass(pass)?;
-                            dispatch_linear_host(weight, &inp, &fused_out, m)?;
-                            split_cols_host(&fused_out, &dst_refs, m)?;
                         }
                     }
                     LoadedOp::Rope {
@@ -1742,10 +2606,10 @@ impl LoadedGraph {
                     } => {
                         let q_t = exec.acts.get(q, m)?;
                         let k_t = exec.acts.get(k, m)?;
+                        let q_v = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
+                        let k_v = k_t.view(0, &[m, *num_kv_heads, *head_dim])?;
+                        let p = open_pass(ctx, pass)?;
                         if !self.spec.rope.traditional {
-                            let q_v = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
-                            let k_v = k_t.view(0, &[m, *num_kv_heads, *head_dim])?;
-                            let p = open_pass(ctx, pass)?;
                             attention::rope_neox(
                                 ctx,
                                 p,
@@ -1769,28 +2633,30 @@ impl LoadedGraph {
                                 self.spec.rope.theta,
                                 Rope::Delta(0),
                             )?;
-                            p.memory_barrier()?;
                         } else {
-                            flush_pass(pass)?;
-                            rope_traditional_host(
-                                &q_t,
-                                m,
+                            attention::rope_traditional(
+                                ctx,
+                                p,
+                                &q_v,
                                 *num_q_heads,
-                                *head_dim,
                                 *rot,
                                 base_pos,
                                 self.spec.rope.theta,
                             )?;
-                            rope_traditional_host(
-                                &k_t,
-                                m,
+                            if q == k {
+                                p.memory_barrier()?;
+                            }
+                            attention::rope_traditional(
+                                ctx,
+                                p,
+                                &k_v,
                                 *num_kv_heads,
-                                *head_dim,
                                 *rot,
                                 base_pos,
                                 self.spec.rope.theta,
                             )?;
                         }
+                        p.memory_barrier()?;
                     }
                     LoadedOp::QkNorm {
                         q,
@@ -1829,6 +2695,24 @@ impl LoadedGraph {
                         norm::rmsnorm_bf16(
                             ctx, p, &k_in, k_weight, &k_out, *eps, *w_bias,
                         )?;
+                        p.memory_barrier()?;
+                    }
+                    LoadedOp::SplitQGate { input, q, gate, num_q_heads, head_dim } => {
+                        let inp_v = exec
+                            .acts
+                            .get(input, m)?
+                            .view(0, &[m * num_q_heads, 2 * head_dim])?;
+                        let width = num_q_heads * head_dim;
+                        let q_v = exec
+                            .acts
+                            .alloc_out(ctx, q, width, m, &[input])?
+                            .view(0, &[m * num_q_heads, *head_dim])?;
+                        let gate_v = exec
+                            .acts
+                            .alloc_out(ctx, gate, width, m, &[input, q])?
+                            .view(0, &[m * num_q_heads, *head_dim])?;
+                        let p = open_pass(ctx, pass)?;
+                        attention::split_q_gate(ctx, p, &inp_v, &q_v, &gate_v)?;
                         p.memory_barrier()?;
                     }
                     LoadedOp::GqaAttention {
@@ -1890,11 +2774,24 @@ impl LoadedGraph {
                             p.level_barrier(&[&kv.k.values, &kv.v.values])?;
                         }
 
-                        let gpu_ok =
-                            sliding_window.is_none() && logit_softcap.is_none();
-                        if gpu_ok {
+                        {
                             let p = open_pass(ctx, pass)?;
-                            if m == 1 {
+                            let need_masked_sdpa = logit_softcap.is_some()
+                                || sliding_window.is_some_and(|w| base_pos + m > w);
+                            if need_masked_sdpa {
+                                attention::sdpa_masked_bf16(
+                                    ctx,
+                                    p,
+                                    &q_t,
+                                    &kv.k,
+                                    &kv.v,
+                                    &out_t,
+                                    base_pos,
+                                    *scale,
+                                    *sliding_window,
+                                    *logit_softcap,
+                                )?;
+                            } else if m == 1 {
                                 attention::sdpa_decode(
                                     ctx,
                                     p,
@@ -1953,19 +2850,6 @@ impl LoadedGraph {
                                 }
                             }
                             p.memory_barrier()?;
-                        } else {
-                            flush_pass(pass)?;
-                            attention_host_masked(
-                                &q_t,
-                                kv,
-                                &out_t,
-                                base_pos,
-                                m,
-                                *num_q_heads,
-                                *scale,
-                                *sliding_window,
-                                *logit_softcap,
-                            )?;
                         }
                         if let Some((gate_name, g_t)) = gate_t {
                             let gated = exec.acts.alloc_out(
@@ -1978,7 +2862,7 @@ impl LoadedGraph {
                             let o_flat = out_t.view(0, &[m, num_q_heads * head_dim])?;
                             let p = open_pass(ctx, pass)?;
                             elementwise::sigmoid_mul_bf16(
-                                ctx, p, &o_flat, &g_t, &gated,
+                                ctx, p, &g_t, &o_flat, &gated,
                             )?;
                             p.memory_barrier()?;
                         }
@@ -1994,13 +2878,14 @@ impl LoadedGraph {
                         p.memory_barrier()?;
                     }
                     LoadedOp::GeluMul { gate, up, output } => {
-                        flush_pass(pass)?;
                         let g = exec.acts.get(gate, m)?;
                         let u = exec.acts.get(up, m)?;
                         let width = g.shape()[1];
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[gate, up])?;
-                        gelu_mul_host(&g, &u, &out)?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::gelu_mul_bf16(ctx, p, &g, &u, &out)?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::SigmoidMul { input, gate, output } => {
                         let inp = exec.acts.get(input, m)?;
@@ -2014,30 +2899,37 @@ impl LoadedGraph {
                             &[input, gate],
                         )?;
                         let p = open_pass(ctx, pass)?;
-                        elementwise::sigmoid_mul_bf16(ctx, p, &inp, &g, &out)?;
+                        elementwise::sigmoid_mul_bf16(ctx, p, &g, &inp, &out)?;
                         p.memory_barrier()?;
                     }
                     LoadedOp::SquaredRelu { input, output, tanh_clamp_scale } => {
-                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let width = inp.shape()[1];
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[input])?;
-                        squared_relu_host(&inp, &out, *tanh_clamp_scale)?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::squared_relu_bf16(
+                            ctx,
+                            p,
+                            &inp,
+                            &out,
+                            *tanh_clamp_scale,
+                        )?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::GdnBlock { gdn_index, input, output, gdn } => {
-                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let out = exec.acts.alloc_out(ctx, output, h, m, &[input])?;
                         run_gdn_block(
                             ctx,
+                            pass,
                             gdn,
                             &gdn_states[*gdn_index],
                             &inp,
                             &out,
                             m,
-                            h,
                             &exec.dequant_scratch,
+                            exec.gdn.as_ref(),
                         )?;
                     }
                     LoadedOp::Add { a, b, output } => {
@@ -2051,25 +2943,27 @@ impl LoadedGraph {
                         p.memory_barrier()?;
                     }
                     LoadedOp::Scale { input, output, factor } => {
-                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let width = inp.shape()[1];
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[input])?;
-                        scale_host(&inp, &out, *factor)?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::scale_bf16(ctx, p, &inp, &out, *factor)?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::MoeBlock { input, output, moe: m_cfg } => {
-                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let out = exec.acts.alloc_out(ctx, output, h, m, &[input])?;
                         run_moe_block(
                             ctx,
+                            pass,
                             m_cfg,
                             &inp,
                             &out,
                             m,
                             h,
                             &exec.dequant_scratch,
+                            exec.moe.as_ref().context("MoE scratch missing")?,
                         )?;
                     }
                 }
@@ -2100,7 +2994,14 @@ impl LoadedGraph {
 
         match &self.lm_head {
             Some(w) => {
-                if linear_uses_gpu(w, 1) {
+                if linear_uses_gpu_for(
+                    ctx,
+                    w,
+                    &exec.final_norm_out,
+                    1,
+                    logits_buf.dtype(),
+                    exec.dequant_scratch.byte_len(),
+                ) {
                     let p = open_pass(ctx, pass)?;
                     dispatch_linear(
                         ctx,
@@ -2136,7 +3037,14 @@ impl LoadedGraph {
                 }
                 EmbedTable::Gguf(q) => {
                     let lw = LinearWeights::Gguf(GgufLinear { parts: vec![q.clone()] });
-                    if linear_uses_gpu(&lw, 1) {
+                    if linear_uses_gpu_for(
+                        ctx,
+                        &lw,
+                        &exec.final_norm_out,
+                        1,
+                        logits_buf.dtype(),
+                        exec.dequant_scratch.byte_len(),
+                    ) {
                         let p = open_pass(ctx, pass)?;
                         dispatch_linear(
                             ctx,
@@ -2159,17 +3067,15 @@ impl LoadedGraph {
         let scale = self.spec.embeddings.logit_scale;
         let cap = self.spec.embeddings.logit_softcap.filter(|&c| c > 0.0);
         if scale.is_some() || cap.is_some() {
-            flush_pass(pass)?;
-            let mut logits = logits_buf.to_f32()?;
-            for v in &mut logits {
-                if let Some(s) = scale {
-                    *v *= s;
-                }
-                if let Some(c) = cap {
-                    *v = c * (*v / c).tanh();
-                }
-            }
-            logits_buf.write_bytes(bytemuck::cast_slice(&logits))?;
+            let p = open_pass(ctx, pass)?;
+            elementwise::scale_softcap_f32(
+                ctx,
+                p,
+                logits_buf,
+                scale.unwrap_or(1.0),
+                cap.unwrap_or(0.0),
+            )?;
+            p.memory_barrier()?;
         }
         Ok(())
     }
@@ -2507,29 +3413,445 @@ fn load_linear_any(
     Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
 }
 
-/// Returns true when [`dispatch_linear`] encodes GPU kernels into `pass`
-/// without reading `x` or writing `y` on the host.
-fn linear_uses_gpu(w: &LinearWeights, m: usize) -> bool {
-    match w {
-        LinearWeights::Affine(_) => true,
-        LinearWeights::Gguf(gw) => {
-            if gw.parts.len() != 1 {
-                return false;
+fn compute_checkpoint_id(label: &str, size_hint: u64, mtime_ns: u128) -> String {
+    let mut h = crate::sha256::Sha256::new();
+    h.update(label.as_bytes());
+    h.update(&size_hint.to_le_bytes());
+    h.update(&mtime_ns.to_le_bytes());
+    let digest = h.finish();
+    crate::sha256::hex(&digest)[..16].to_string()
+}
+
+fn compute_spec_hash(spec: &ModelGraphSpec) -> Result<String> {
+    let bytes = serde_json::to_vec(spec)
+        .context("serializing ModelGraphSpec for persistence hash")?;
+    let digest = crate::sha256::sha256(&bytes);
+    Ok(crate::sha256::hex(&digest)[..16].to_string())
+}
+
+fn shard_meta(path: &Path) -> (u64, u128) {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let t = m
+                .modified()
+                .ok()
+                .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            (m.len(), t)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn shards_checkpoint_id(shards: &BTreeSet<&Path>, spec_name: &str) -> String {
+    let mut h = crate::sha256::Sha256::new();
+    h.update(spec_name.as_bytes());
+    for shard in shards {
+        let (size, mtime_ns) = shard_meta(shard);
+        h.update(shard.display().to_string().as_bytes());
+        h.update(&size.to_le_bytes());
+        h.update(&mtime_ns.to_le_bytes());
+    }
+    let digest = h.finish();
+    crate::sha256::hex(&digest)[..16].to_string()
+}
+
+fn path_checkpoint_id(path: &Path, spec_name: &str) -> String {
+    let (size, mtime_ns) = shard_meta(path);
+    let label = format!("{spec_name}:{}", path.display());
+    compute_checkpoint_id(&label, size, mtime_ns)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_loaded_gdn(
+    ctx: &MetalContext,
+    qkv: LinearWeights,
+    gate: LinearWeights,
+    alpha: LinearWeights,
+    beta: LinearWeights,
+    out: LinearWeights,
+    conv_raw: Vec<f32>,
+    conv_is_channel_major: bool,
+    ssm_a: Vec<f32>,
+    dt_bias: Vec<f32>,
+    norm_w: Vec<f32>,
+    k_heads: usize,
+    v_heads: usize,
+    head_dim: usize,
+    conv_kernel: usize,
+    eps: f32,
+    ssm_a_is_neg_exp: bool,
+    tiled_key_heads: bool,
+) -> Result<LoadedGdn> {
+    let qkv_dim = (2 * k_heads + v_heads) * head_dim;
+    ensure!(
+        conv_raw.len() == qkv_dim * conv_kernel,
+        "GDN conv weight len {} != qkv_dim({qkv_dim}) * conv_kernel({conv_kernel})",
+        conv_raw.len()
+    );
+    ensure!(
+        ssm_a.len() == v_heads && dt_bias.len() == v_heads,
+        "GDN ssm_a/dt_bias len mismatch for v_heads={v_heads}"
+    );
+    ensure!(
+        norm_w.len() == head_dim,
+        "GDN norm_w len {} != head_dim({head_dim})",
+        norm_w.len()
+    );
+    let (conv_w_ck, conv_w_kc) = if conv_is_channel_major {
+        let mut kc = vec![0.0f32; qkv_dim * conv_kernel];
+        for c in 0..qkv_dim {
+            for k in 0..conv_kernel {
+                kc[k * qkv_dim + c] = conv_raw[c * conv_kernel + k];
             }
-            let q = &gw.parts[0];
-            let gpu_gemv_ok = matches!(
+        }
+        (conv_raw, kc)
+    } else {
+        let mut ck = vec![0.0f32; qkv_dim * conv_kernel];
+        for k in 0..conv_kernel {
+            for c in 0..qkv_dim {
+                ck[c * conv_kernel + k] = conv_raw[k * qkv_dim + c];
+            }
+        }
+        (ck, conv_raw)
+    };
+    let (ssm_a_neg_exp, a_log) = if ssm_a_is_neg_exp {
+        let al = ssm_a.iter().map(|&a| (-a).max(1e-30).ln()).collect::<Vec<_>>();
+        (ssm_a.clone(), al)
+    } else {
+        let ne = ssm_a.iter().map(|&a| -a.exp()).collect::<Vec<_>>();
+        (ne, ssm_a.clone())
+    };
+    let conv_w_f32_ck = Tensor::from_f32(ctx, &conv_w_ck, &[qkv_dim, conv_kernel])?;
+    let conv_w_bf16_kc =
+        Tensor::from_f32_as_bf16(ctx, &conv_w_kc, &[conv_kernel, qkv_dim])?;
+    let ssm_a_neg_exp_f32 = Tensor::from_f32(ctx, &ssm_a_neg_exp, &[v_heads])?;
+    let a_log_f32 = Tensor::from_f32(ctx, &a_log, &[v_heads])?;
+    let dt_bias_f32 = Tensor::from_f32(ctx, &dt_bias, &[v_heads])?;
+    let dt_bias_bf16 = Tensor::from_f32_as_bf16(ctx, &dt_bias, &[v_heads])?;
+    let norm_w_f32 = Tensor::from_f32(ctx, &norm_w, &[head_dim])?;
+    Ok(LoadedGdn {
+        qkv,
+        gate,
+        alpha,
+        beta,
+        out,
+        conv_w_f32_ck,
+        conv_w_bf16_kc,
+        ssm_a_neg_exp_f32,
+        a_log_f32,
+        dt_bias_f32,
+        dt_bias_bf16,
+        norm_w_f32,
+        conv_w: conv_w_kc,
+        ssm_a,
+        dt_bias,
+        norm_w,
+        k_heads,
+        v_heads,
+        head_dim,
+        conv_kernel,
+        eps,
+        ssm_a_is_neg_exp,
+        tiled_key_heads,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GgufRoute {
+    Gemv,
+    Glm53Bx,
+    #[cfg(target_os = "linux")]
+    I8Q4k,
+    #[cfg(target_os = "linux")]
+    I8Q8_0,
+    DequantBf16Gemm,
+    Sgemm,
+    Bf16Gemm,
+}
+
+fn route_uses_dequant_scratch(route: GgufRoute) -> bool {
+    match route {
+        GgufRoute::DequantBf16Gemm => true,
+        #[cfg(target_os = "linux")]
+        GgufRoute::I8Q4k | GgufRoute::I8Q8_0 => true,
+        _ => false,
+    }
+}
+
+fn linear_uses_dequant_scratch(
+    ctx: &MetalContext,
+    w: &LinearWeights,
+    x: &Tensor,
+    m: usize,
+    out_dtype: DType,
+    scratch_bytes: usize,
+) -> bool {
+    match w {
+        LinearWeights::Affine(_) => m > skinny::DENSE_SMALLM_THRESHOLD,
+        LinearWeights::Gguf(gw) => {
+            gw.parts.len() == 1
+                && qweight_route(ctx, &gw.parts[0], x, m, out_dtype, scratch_bytes)
+                    .is_some_and(route_uses_dequant_scratch)
+        }
+    }
+}
+
+fn gguf_part_if_gemv<'a>(
+    ctx: &MetalContext,
+    w: &'a LinearWeights,
+    x: &Tensor,
+    m: usize,
+    out_dtype: DType,
+    scratch_bytes: usize,
+) -> Option<&'a QWeight> {
+    let LinearWeights::Gguf(gw) = w else {
+        return None;
+    };
+    let [q] = gw.parts.as_slice() else {
+        return None;
+    };
+    (qweight_route(ctx, q, x, m, out_dtype, scratch_bytes) == Some(GgufRoute::Gemv))
+        .then_some(q)
+}
+
+fn dispatch_gguf_gemv_grouped(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    let mut done = vec![false; sets.len()];
+    let mut group: Vec<(&QWeight, &Tensor)> = Vec::with_capacity(4);
+    for i in 0..sets.len() {
+        if done[i] {
+            continue;
+        }
+        group.clear();
+        let (w0, y0) = sets[i];
+        let key = (w0.ty, w0.layout, w0.cols, w0.row_bytes, y0.dtype());
+        for j in i..sets.len() {
+            if done[j] {
+                continue;
+            }
+            let (wj, yj) = sets[j];
+            if (wj.ty, wj.layout, wj.cols, wj.row_bytes, yj.dtype()) == key {
+                done[j] = true;
+                group.push((wj, yj));
+                if group.len() == 4 {
+                    break;
+                }
+            }
+        }
+        if group.len() == 1 {
+            qwen_gguf::gemv(ctx, pass, group[0].0, x, group[0].1, m)?;
+        } else {
+            qwen_gguf::gemv_sets(ctx, pass, x, &group, m, w0.cols, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn qweight_route(
+    ctx: &MetalContext,
+    q: &QWeight,
+    x: &Tensor,
+    m: usize,
+    out_dtype: DType,
+    scratch_bytes: usize,
+) -> Option<GgufRoute> {
+    if m == 0
+        || x.dtype() != DType::BF16
+        || !matches!(out_dtype, DType::BF16 | DType::F32)
+    {
+        return None;
+    }
+    let gemv_ty_ok = matches!(
+        q.ty,
+        GgmlType::Bf16
+            | GgmlType::F16
+            | GgmlType::F32
+            | GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq4Nl
+    );
+    if m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
+        && gemv_ty_ok
+        && q.rows > 0
+        && q.cols > 0
+        && q.cols.is_multiple_of(32)
+        && qwen_gguf::gemv_supports_part(ctx, q, x, m)
+    {
+        return Some(GgufRoute::Gemv);
+    }
+    if q.ty == GgmlType::Bf16
+        && out_dtype == DType::BF16
+        && q.rows > 0
+        && q.cols > 0
+        && q.row_bytes == q.cols * 2
+    {
+        return Some(GgufRoute::Bf16Gemm);
+    }
+    if ctx.matrix_units() && m > qwen_gguf::GEMV_MAX_ROWS_CMAT {
+        if out_dtype == DType::F32
+            && q.rows > 0
+            && q.cols > 0
+            && q.cols.is_multiple_of(64)
+            && q.layout == glm53::QWeightLayout::RowMajor
+            && glm53::gemm_bx_takes(q)
+        {
+            return Some(GgufRoute::Glm53Bx);
+        }
+        if out_dtype == DType::BF16 && q.rows > 0 && q.cols > 0 {
+            #[cfg(target_os = "linux")]
+            {
+                if q.ty == GgmlType::Q4K
+                    && qwen_gguf::i8_q4k_dense_enabled(ctx)
+                    && q.cols.is_multiple_of(256)
+                    && q.t.binding().1.is_multiple_of(2)
+                    && qwen_gguf::gemm_q4_k_i8_scratch_bytes(m, q.cols)
+                        .is_some_and(|need| scratch_bytes >= need)
+                {
+                    return Some(GgufRoute::I8Q4k);
+                }
+                if q.ty == GgmlType::Q8_0
+                    && qwen_gguf::i8_dense_enabled(ctx)
+                    && q.cols.is_multiple_of(32)
+                    && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, q.cols)
+                        .is_some_and(|need| scratch_bytes >= need)
+                {
+                    return Some(GgufRoute::I8Q8_0);
+                }
+            }
+            if matches!(
                 q.ty,
-                GgmlType::Bf16
+                GgmlType::Q8_0
                     | GgmlType::F16
-                    | GgmlType::Q4_0
-                    | GgmlType::Q8_0
-                    | GgmlType::Q2K
+                    | GgmlType::F32
+                    | GgmlType::Bf16
                     | GgmlType::Q4K
                     | GgmlType::Q5K
                     | GgmlType::Q6K
-            );
-            (gpu_gemv_ok && m <= qwen_gguf::GEMV_MAX_ROWS_CMAT)
-                || q.ty == GgmlType::Bf16
+                    | GgmlType::Iq4Nl
+                    | GgmlType::Q5_1
+            ) && q.cols.is_multiple_of(32)
+                && q.rows
+                    .checked_mul(q.cols)
+                    .and_then(|e| e.checked_mul(2))
+                    .is_some_and(|need| scratch_bytes >= need)
+            {
+                return Some(GgufRoute::DequantBf16Gemm);
+            }
+        }
+    }
+    if qwen_gguf::sgemm_supports_type(q.ty)
+        && q.rows > 0
+        && q.cols > 0
+        && q.cols.is_multiple_of(32)
+    {
+        return Some(GgufRoute::Sgemm);
+    }
+    None
+}
+
+fn dispatch_qweight(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+    dequant_scratch: &Tensor,
+) -> Result<GgufRoute> {
+    let route = qweight_route(ctx, q, x, m, y.dtype(), dequant_scratch.byte_len());
+    match route {
+        Some(GgufRoute::Gemv) => {
+            qwen_gguf::gemv(ctx, pass, q, x, y, m)?;
+            Ok(GgufRoute::Gemv)
+        }
+        Some(GgufRoute::Glm53Bx) => {
+            glm53::gemm_bx(ctx, pass, q, x, y, m)?;
+            Ok(GgufRoute::Glm53Bx)
+        }
+        #[cfg(target_os = "linux")]
+        Some(GgufRoute::I8Q4k) => {
+            let x2 = x.view(0, &[m, q.cols])?;
+            qwen_gguf::gemm_q4_k_i8_sets(
+                ctx,
+                pass,
+                &x2,
+                &[(std::slice::from_ref(q), y)],
+                dequant_scratch,
+            )?;
+            Ok(GgufRoute::I8Q4k)
+        }
+        #[cfg(target_os = "linux")]
+        Some(GgufRoute::I8Q8_0) => {
+            let x2 = x.view(0, &[m, q.cols])?;
+            qwen_gguf::gemm_q8_0_i8_sets(
+                ctx,
+                pass,
+                &x2,
+                &[(std::slice::from_ref(q), y)],
+                dequant_scratch,
+            )?;
+            Ok(GgufRoute::I8Q8_0)
+        }
+        Some(GgufRoute::DequantBf16Gemm) => {
+            let x2 = x.view(0, &[m, q.cols])?;
+            let staged = dequant_scratch.view(0, &[q.rows, q.cols])?;
+            qwen_gguf::dequant_bf16(ctx, pass, q, &staged)?;
+            pass.level_barrier(&[&staged])?;
+            gemm::gemm_bf16_nt_prefill(ctx, pass, &x2, &staged, y)?;
+            Ok(GgufRoute::DequantBf16Gemm)
+        }
+        Some(GgufRoute::Sgemm) => {
+            qwen_gguf::sgemm_part(ctx, pass, x, q, y, m, q.cols, q.rows, 0)?;
+            Ok(GgufRoute::Sgemm)
+        }
+        Some(GgufRoute::Bf16Gemm) => {
+            let x2 = x.view(0, &[m, q.cols])?;
+            gemm::gemm_bf16_nt_raw(ctx, pass, &x2, q, y)?;
+            Ok(GgufRoute::Bf16Gemm)
+        }
+        None => bail!(
+            "no GPU route for GGUF {:?} [{}, {}] m={m} out={:?}",
+            q.ty,
+            q.rows,
+            q.cols,
+            y.dtype()
+        ),
+    }
+}
+
+/// Returns true when [`dispatch_linear`] encodes GPU kernels into `pass`
+/// without reading `x` or writing `y` on the host.
+fn linear_uses_gpu_for(
+    ctx: &MetalContext,
+    w: &LinearWeights,
+    x: &Tensor,
+    m: usize,
+    out_dtype: DType,
+    scratch_bytes: usize,
+) -> bool {
+    match w {
+        LinearWeights::Affine(_) => {
+            if x.dtype() != DType::BF16 {
+                return false;
+            }
+            if m <= skinny::DENSE_SMALLM_THRESHOLD {
+                matches!(out_dtype, DType::BF16 | DType::F32)
+            } else {
+                out_dtype == DType::BF16
+            }
+        }
+        LinearWeights::Gguf(gw) => {
+            gw.parts.len() == 1
+                && qweight_route(ctx, &gw.parts[0], x, m, out_dtype, scratch_bytes)
+                    .is_some()
         }
     }
 }
@@ -2641,31 +3963,32 @@ fn dispatch_linear(
             }
         }
         LinearWeights::Gguf(gw) => {
-            if gw.parts.len() == 1 {
-                let q = &gw.parts[0];
-                let gpu_gemv_ok = matches!(
-                    q.ty,
-                    GgmlType::Bf16
-                        | GgmlType::F16
-                        | GgmlType::Q4_0
-                        | GgmlType::Q8_0
-                        | GgmlType::Q2K
-                        | GgmlType::Q4K
-                        | GgmlType::Q5K
-                        | GgmlType::Q6K
-                );
-                if gpu_gemv_ok && m <= qwen_gguf::GEMV_MAX_ROWS_CMAT {
-                    return qwen_gguf::gemv(ctx, pass, q, x, y, m);
-                }
-                if q.ty == GgmlType::Bf16 {
-                    let x2 = x.view(0, &[m, q.cols])?;
-                    return gemm::gemm_bf16_nt_raw(ctx, pass, &x2, q, y);
-                }
+            if gw.parts.len() == 1
+                && qweight_route(
+                    ctx,
+                    &gw.parts[0],
+                    x,
+                    m,
+                    y.dtype(),
+                    dequant_scratch.byte_len(),
+                )
+                .is_some()
+            {
+                return dispatch_qweight(
+                    ctx,
+                    pass,
+                    &gw.parts[0],
+                    x,
+                    y,
+                    m,
+                    dequant_scratch,
+                )
+                .map(|_| ());
             }
             // Exact host fallback for multi-part fused GGUF linears or types
-            // outside the native GEMV/BF16-GEMM fast path (callers that hold an
-            // open pass check `linear_uses_gpu` and flush before calling
-            // `dispatch_linear_host`).
+            // outside the native GEMV/SGEMM/BF16-GEMM fast paths (callers that
+            // hold an open pass check `linear_uses_gpu_for` and flush before
+            // calling `dispatch_linear_host`).
             dispatch_linear_host(w, x, y, m)
         }
     }
@@ -2681,7 +4004,7 @@ fn dispatch_linear_pass<'a>(
     m: usize,
     dequant_scratch: &Tensor,
 ) -> Result<()> {
-    if linear_uses_gpu(w, m) {
+    if linear_uses_gpu_for(ctx, w, x, m, y.dtype(), dequant_scratch.byte_len()) {
         let p = open_pass(ctx, pass)?;
         dispatch_linear(ctx, p, w, x, y, m, dequant_scratch)?;
         p.memory_barrier()
@@ -2691,28 +4014,110 @@ fn dispatch_linear_pass<'a>(
     }
 }
 
+fn gguf_moe_gate_up_supports(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Iq2Xxs
+            | GgmlType::Q4K
+            | GgmlType::Q8_0
+            | GgmlType::Q6K
+            | GgmlType::Q5K
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq4Nl
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq1M
+            | GgmlType::Iq1S
+            | GgmlType::Bf16
+    )
+}
+
+fn gguf_moe_down_supports(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q2K
+            | GgmlType::Mxfp4
+            | GgmlType::Q8_0
+            | GgmlType::Q6K
+            | GgmlType::Q5K
+            | GgmlType::Q4K
+            | GgmlType::Iq4Xs
+            | GgmlType::Iq4Nl
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2Xxs
+            | GgmlType::Bf16
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_moe_block(
-    ctx: &MetalContext,
+fn dispatch_shared_expert<'a>(
+    ctx: &'a MetalContext,
+    pass: &mut Option<ComputePass<'a>>,
+    m_cfg: &LoadedMoe,
+    inp: &Tensor,
+    m: usize,
+    dequant_scratch: &Tensor,
+    shared_buf: &Tensor,
+    shared_gate_f32: &Tensor,
+    ms: &MoeScratch,
+) -> Result<bool> {
+    let (Some(sg), Some(su), Some(sd)) =
+        (&m_cfg.shared_gate, &m_cfg.shared_up, &m_cfg.shared_down)
+    else {
+        return Ok(false);
+    };
+    let si = sg.out_features();
+    let g_s =
+        ms.shared_g.as_ref().context("shared_g scratch missing")?.view(0, &[m, si])?;
+    let u_s =
+        ms.shared_u.as_ref().context("shared_u scratch missing")?.view(0, &[m, si])?;
+    let a_s =
+        ms.shared_a.as_ref().context("shared_a scratch missing")?.view(0, &[m, si])?;
+    dispatch_linear_pass(ctx, pass, sg, inp, &g_s, m, dequant_scratch)?;
+    dispatch_linear_pass(ctx, pass, su, inp, &u_s, m, dequant_scratch)?;
+    {
+        let p = open_pass(ctx, pass)?;
+        elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
+        p.level_barrier(&[&a_s])?;
+    }
+    dispatch_linear_pass(ctx, pass, sd, &a_s, shared_buf, m, dequant_scratch)?;
+    if let Some(seg) = &m_cfg.shared_expert_gate {
+        dispatch_linear_pass(ctx, pass, seg, inp, shared_gate_f32, m, dequant_scratch)?;
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_moe_block<'a>(
+    ctx: &'a MetalContext,
+    pass: &mut Option<ComputePass<'a>>,
     m_cfg: &LoadedMoe,
     inp: &Tensor,
     out: &Tensor,
     m: usize,
     h: usize,
     dequant_scratch: &Tensor,
+    ms: &MoeScratch,
 ) -> Result<()> {
     let e = m_cfg.num_experts;
     let k = m_cfg.top_k;
     let inter = m_cfg.intermediate_size;
 
-    let router_logits = Tensor::zeros(ctx, &[m, e], DType::F32)?;
-    let topk_idx = Tensor::zeros(ctx, &[m, k], DType::U32)?;
-    let topk_scores = Tensor::zeros(ctx, &[m, k], DType::F32)?;
+    let router_logits = ms.router_logits.view(0, &[m, e])?;
+    let topk_idx = ms.topk_idx.view(0, &[m, k])?;
+    let topk_scores = ms.topk_scores.view(0, &[m, k])?;
+    let expert_act = ms.expert_act.view(0, &[m * k, inter])?;
+    let shared_buf = ms.shared_buf.view(0, &[m, h])?;
+    let shared_zero_buf = ms.shared_zero_buf.view(0, &[m, h])?;
+    let shared_gate_f32 = ms.shared_gate_f32.view(0, &[m])?;
+    let shared_gate_open = ms.shared_gate_open.view(0, &[m])?;
 
-    let mut pass = None;
     dispatch_linear_pass(
         ctx,
-        &mut pass,
+        pass,
         &m_cfg.router,
         inp,
         &router_logits,
@@ -2720,7 +4125,7 @@ fn run_moe_block(
         dequant_scratch,
     )?;
     {
-        let p = open_pass(ctx, &mut pass)?;
+        let p = open_pass(ctx, pass)?;
         if m == 1 {
             let rl1 = router_logits.view(0, &[e])?;
             let idx1 = topk_idx.view(0, &[k])?;
@@ -2768,9 +4173,8 @@ fn run_moe_block(
         else {
             unreachable!()
         };
-        let expert_act = Tensor::zeros(ctx, &[m * k, inter], DType::BF16)?;
         {
-            let p = open_pass(ctx, &mut pass)?;
+            let p = open_pass(ctx, pass)?;
             mlx_ext::moe_mlx_gate_up_ext(
                 ctx,
                 p,
@@ -2790,70 +4194,41 @@ fn run_moe_block(
             )?;
             p.level_barrier(&[&expert_act])?;
         }
-        let shared_buf = Tensor::zeros(ctx, &[m, h], DType::BF16)?;
-        let shared_gate_f32 = if m_cfg.shared_expert_gate.is_some() {
-            Tensor::zeros(ctx, &[m], DType::F32)?
+        let has_shared = dispatch_shared_expert(
+            ctx,
+            pass,
+            m_cfg,
+            inp,
+            m,
+            dequant_scratch,
+            &shared_buf,
+            &shared_gate_f32,
+            ms,
+        )?;
+        let shared_gate = if m_cfg.shared_expert_gate.is_some() {
+            &shared_gate_f32
         } else {
-            Tensor::from_f32(ctx, &vec![20.0f32; m], &[m])?
+            &shared_gate_open
         };
-        let shared_pair = if let (Some(sg), Some(su), Some(sd)) =
-            (&m_cfg.shared_gate, &m_cfg.shared_up, &m_cfg.shared_down)
-        {
-            let si = sg.out_features();
-            let g_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
-            let u_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
-            let a_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
-            dispatch_linear_pass(ctx, &mut pass, sg, inp, &g_s, m, dequant_scratch)?;
-            dispatch_linear_pass(ctx, &mut pass, su, inp, &u_s, m, dequant_scratch)?;
-            {
-                let p = open_pass(ctx, &mut pass)?;
-                elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
-                p.level_barrier(&[&a_s])?;
-            }
-            dispatch_linear_pass(
-                ctx,
-                &mut pass,
-                sd,
-                &a_s,
-                &shared_buf,
-                m,
-                dequant_scratch,
-            )?;
-            if let Some(seg) = &m_cfg.shared_expert_gate {
-                dispatch_linear_pass(
-                    ctx,
-                    &mut pass,
-                    seg,
-                    inp,
-                    &shared_gate_f32,
-                    m,
-                    dequant_scratch,
-                )?;
-            }
-            Some((&shared_buf, &shared_gate_f32))
-        } else {
-            None
-        };
-        {
-            let p = open_pass(ctx, &mut pass)?;
-            mlx_ext::moe_mlx_down_combine_ext(
-                ctx,
-                p,
-                &d.codes,
-                &d.scales,
-                &d.biases,
-                d.bits,
-                d.group_size,
-                inter,
-                h,
-                &expert_act,
-                &topk_idx,
-                &topk_scores,
-                shared_pair,
-                out,
-            )?;
-        }
-        return flush_pass(&mut pass);
+        let shared_pair = has_shared.then_some((&shared_buf, shared_gate));
+        let p = open_pass(ctx, pass)?;
+        mlx_ext::moe_mlx_down_combine_ext(
+            ctx,
+            p,
+            &d.codes,
+            &d.scales,
+            &d.biases,
+            d.bits,
+            d.group_size,
+            inter,
+            h,
+            &expert_act,
+            &topk_idx,
+            &topk_scores,
+            shared_pair,
+            out,
+        )?;
+        return p.memory_barrier();
     }
 
     let affine_ok = match (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down) {
@@ -2895,9 +4270,8 @@ fn run_moe_block(
         else {
             unreachable!()
         };
-        let expert_act = Tensor::zeros(ctx, &[k, inter], DType::BF16)?;
         {
-            let p = open_pass(ctx, &mut pass)?;
+            let p = open_pass(ctx, pass)?;
             moe::moe_gather_gemv_gate_up(
                 ctx,
                 p,
@@ -2910,73 +4284,205 @@ fn run_moe_block(
             )?;
             p.level_barrier(&[&expert_act])?;
         }
-        let shared_buf = Tensor::zeros(ctx, &[1, h], DType::BF16)?;
-        let shared_gate_f32 = if m_cfg.shared_expert_gate.is_some() {
-            Tensor::zeros(ctx, &[1], DType::F32)?
+        let has_shared = dispatch_shared_expert(
+            ctx,
+            pass,
+            m_cfg,
+            inp,
+            1,
+            dequant_scratch,
+            &shared_buf,
+            &shared_gate_f32,
+            ms,
+        )?;
+        let shared_gate = if m_cfg.shared_expert_gate.is_some() {
+            &shared_gate_f32
         } else {
-            // Un-gated shared expert: large positive logit -> sigmoid(20) ~ 1.0.
-            Tensor::from_f32(ctx, &[20.0f32], &[1])?
+            &shared_gate_open
         };
-        let shared_pair = if let (Some(sg), Some(su), Some(sd)) =
-            (&m_cfg.shared_gate, &m_cfg.shared_up, &m_cfg.shared_down)
-        {
-            let si = sg.out_features();
-            let g_s = Tensor::zeros(ctx, &[1, si], DType::BF16)?;
-            let u_s = Tensor::zeros(ctx, &[1, si], DType::BF16)?;
-            let a_s = Tensor::zeros(ctx, &[1, si], DType::BF16)?;
-            dispatch_linear_pass(ctx, &mut pass, sg, inp, &g_s, 1, dequant_scratch)?;
-            dispatch_linear_pass(ctx, &mut pass, su, inp, &u_s, 1, dequant_scratch)?;
-            {
-                let p = open_pass(ctx, &mut pass)?;
-                elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
-                p.level_barrier(&[&a_s])?;
-            }
-            dispatch_linear_pass(
-                ctx,
-                &mut pass,
-                sd,
-                &a_s,
-                &shared_buf,
-                1,
-                dequant_scratch,
-            )?;
-            if let Some(seg) = &m_cfg.shared_expert_gate {
-                dispatch_linear_pass(
-                    ctx,
-                    &mut pass,
-                    seg,
-                    inp,
-                    &shared_gate_f32,
-                    1,
-                    dequant_scratch,
-                )?;
-            }
-            Some((&shared_buf, &shared_gate_f32))
-        } else {
-            None
-        };
+        let shared_pair = has_shared.then_some((&shared_buf, shared_gate));
         let out1 = out.view(0, &[h])?;
         let idx1 = topk_idx.view(0, &[k])?;
         let sc1 = topk_scores.view(0, &[k])?;
-        {
-            let p = open_pass(ctx, &mut pass)?;
-            moe::moe_gather_gemv_down_combine(
-                ctx,
-                p,
-                d,
-                h,
-                &expert_act,
-                &idx1,
-                &sc1,
-                shared_pair,
-                &out1,
-            )?;
-        }
-        return flush_pass(&mut pass);
+        let p = open_pass(ctx, pass)?;
+        moe::moe_gather_gemv_down_combine(
+            ctx,
+            p,
+            d,
+            h,
+            &expert_act,
+            &idx1,
+            &sc1,
+            shared_pair,
+            &out1,
+        )?;
+        return p.memory_barrier();
     }
 
-    // Exact f32 fallback for multi-row MoE or raw BF16 experts.
-    flush_pass(&mut pass)?;
+    if let (LinearWeights::Gguf(g), LinearWeights::Gguf(u), LinearWeights::Gguf(d)) =
+        (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down)
+        && g.parts.len() == 1
+        && u.parts.len() == 1
+        && d.parts.len() == 1
+    {
+        let (gq, uq, dq) = (&g.parts[0], &u.parts[0], &d.parts[0]);
+        let shapes_match = gq.ty == uq.ty
+            && gq.cols == uq.cols
+            && gq.row_bytes == uq.row_bytes
+            && gq.rows == e * inter
+            && uq.rows == e * inter
+            && dq.rows == e * h
+            && inter <= dq.cols
+            && inter > 0
+            && h > 0
+            && e > 0;
+        let grouped_cmat = m > 1
+            && shapes_match
+            && e <= 512
+            && ctx.matrix_units()
+            && qwen_gguf::moe_grouped_supports(gq.ty, dq.ty)
+            && gq.cols.is_multiple_of(64)
+            && dq.cols.is_multiple_of(64)
+            && inter.is_multiple_of(32)
+            && h.is_multiple_of(64)
+            && ms.gguf_group(dq.cols, h).is_some_and(|sc| sc.capacity() >= m * k);
+        let grouped_sgemm = m > 1
+            && shapes_match
+            && e <= 512
+            && !ctx.matrix_units()
+            && qwen_gguf::moe_grouped_sgemm_supports(gq.ty, dq.ty)
+            && gq.cols.is_multiple_of(32)
+            && dq.cols.is_multiple_of(32)
+            && ms.gguf_group(dq.cols, h).is_some_and(|sc| sc.capacity() >= m * k);
+        if grouped_cmat || grouped_sgemm {
+            let has_shared = dispatch_shared_expert(
+                ctx,
+                pass,
+                m_cfg,
+                inp,
+                m,
+                dequant_scratch,
+                &shared_buf,
+                &shared_gate_f32,
+                ms,
+            )?;
+            let shared = if has_shared {
+                let sg = if m_cfg.shared_expert_gate.is_some() {
+                    &shared_gate_f32
+                } else {
+                    &shared_gate_open
+                };
+                qwen_gguf::SharedAdd { out: &shared_buf, gate: sg }
+            } else {
+                qwen_gguf::SharedAdd { out: &shared_zero_buf, gate: &shared_gate_open }
+            };
+            let sc = ms.gguf_group(dq.cols, h).context("MoE group scratch missing")?;
+            let p = open_pass(ctx, pass)?;
+            if grouped_cmat {
+                qwen_gguf::moe_grouped(
+                    ctx,
+                    p,
+                    gq,
+                    uq,
+                    dq,
+                    inter,
+                    h,
+                    inp,
+                    &topk_idx,
+                    &topk_scores,
+                    shared,
+                    out,
+                    sc,
+                    None,
+                    m,
+                    k,
+                    e,
+                )?;
+            } else {
+                qwen_gguf::moe_grouped_sgemm(
+                    ctx,
+                    p,
+                    gq,
+                    uq,
+                    dq,
+                    inter,
+                    h,
+                    inp,
+                    &topk_idx,
+                    &topk_scores,
+                    shared,
+                    out,
+                    sc,
+                    None,
+                    m,
+                    k,
+                    e,
+                )?;
+            }
+            return p.memory_barrier();
+        }
+        let ungrouped_ok = shapes_match
+            && gguf_moe_gate_up_supports(gq.ty)
+            && gguf_moe_down_supports(dq.ty)
+            && gq.cols.is_multiple_of(32)
+            && inter.is_multiple_of(32);
+        if ungrouped_ok {
+            {
+                let p = open_pass(ctx, pass)?;
+                qwen_gguf::moe_gate_up(
+                    ctx,
+                    p,
+                    gq,
+                    uq,
+                    inter,
+                    inp,
+                    &topk_idx,
+                    &expert_act,
+                    m,
+                    k,
+                )?;
+                p.level_barrier(&[&expert_act])?;
+            }
+            let has_shared = dispatch_shared_expert(
+                ctx,
+                pass,
+                m_cfg,
+                inp,
+                m,
+                dequant_scratch,
+                &shared_buf,
+                &shared_gate_f32,
+                ms,
+            )?;
+            let shared = has_shared.then(|| {
+                let sg = if m_cfg.shared_expert_gate.is_some() {
+                    &shared_gate_f32
+                } else {
+                    &shared_gate_open
+                };
+                qwen_gguf::SharedAdd { out: &shared_buf, gate: sg }
+            });
+            let p = open_pass(ctx, pass)?;
+            qwen_gguf::moe_down(
+                ctx,
+                p,
+                dq,
+                inter,
+                h,
+                &expert_act,
+                &topk_idx,
+                &topk_scores,
+                shared,
+                out,
+                m,
+                k,
+            )?;
+            return p.memory_barrier();
+        }
+    }
+
+    // Exact f32 fallback for unsupported expert formats or tiny synthetic dims.
+    flush_pass(pass)?;
     let indices = topk_idx.to_u32()?;
     let scores = topk_scores.to_f32()?;
     let inp_f32 = inp.to_f32()?;
@@ -3156,18 +4662,6 @@ fn dequant_affine_row_into(
     Ok(())
 }
 
-fn add_bias_host(out: &Tensor, bias: &Tensor, m: usize, n: usize) -> Result<()> {
-    let mut data = out.to_f32()?;
-    let b = bias.to_f32()?;
-    for r in 0..m {
-        for c in 0..n {
-            data[r * n + c] += b[c];
-        }
-    }
-    let bf: Vec<bf16> = data.into_iter().map(bf16::from_f32).collect();
-    out.write_bytes(bytemuck::cast_slice(&bf))
-}
-
 fn split_cols_host(src: &Tensor, dsts: &[&Tensor], m: usize) -> Result<()> {
     let total: usize = src.numel() / m;
     let raw: &[bf16] = bytemuck::cast_slice(src.raw_bytes());
@@ -3185,52 +4679,486 @@ fn split_cols_host(src: &Tensor, dsts: &[&Tensor], m: usize) -> Result<()> {
     Ok(())
 }
 
-fn gelu_mul_host(g: &Tensor, u: &Tensor, out: &Tensor) -> Result<()> {
-    let gv = g.to_f32()?;
-    let uv = u.to_f32()?;
-    let c = (2.0f32 / core::f32::consts::PI).sqrt();
-    let res: Vec<bf16> = gv
-        .iter()
-        .zip(&uv)
-        .map(|(&x, &y)| {
-            let gelu = 0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh());
-            bf16::from_f32(gelu * y)
-        })
-        .collect();
-    out.write_bytes(bytemuck::cast_slice(&res))
-}
-
-fn squared_relu_host(
+#[allow(clippy::too_many_arguments)]
+fn run_gdn_block<'a>(
+    ctx: &'a MetalContext,
+    pass: &mut Option<ComputePass<'a>>,
+    gdn: &LoadedGdn,
+    st: &GdnState,
     inp: &Tensor,
     out: &Tensor,
-    tanh_clamp_scale: Option<f32>,
+    m: usize,
+    dequant_scratch: &Tensor,
+    scratch: Option<&GdnScratch>,
 ) -> Result<()> {
-    let res: Vec<bf16> = inp
-        .to_f32()?
-        .into_iter()
-        .map(|x| {
-            let r = x.max(0.0);
-            let mut v = r * r;
-            if let Some(s) = tanh_clamp_scale
-                && s > 0.0
+    let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
+    let v_dim = gdn.v_heads * gdn.head_dim;
+
+    if gdn.head_dim == qwen36::GDN_DIM
+        && gdn.conv_kernel == 4
+        && gdn.k_heads > 0
+        && gdn.v_heads.is_multiple_of(gdn.k_heads)
+        && let Some(gdn_sc) = scratch
+    {
+        let scratch_bytes = dequant_scratch.byte_len();
+        if gdn.tiled_key_heads
+            && let Some(gs) = &gdn_sc.tiled
+            && linear_uses_gpu_for(ctx, &gdn.qkv, inp, m, DType::F32, scratch_bytes)
+            && linear_uses_gpu_for(ctx, &gdn.gate, inp, m, DType::F32, scratch_bytes)
+            && linear_uses_gpu_for(ctx, &gdn.alpha, inp, m, DType::F32, scratch_bytes)
+            && linear_uses_gpu_for(ctx, &gdn.beta, inp, m, DType::F32, scratch_bytes)
+        {
+            let qkv_f = gs.qkv_f32.view(0, &[m * qkv_dim])?;
+            let gate_f = gs.gate_f32.view(0, &[m * v_dim])?;
+            let alpha_f = gs.alpha_f32.view(0, &[m * gdn.v_heads])?;
+            let beta_f = gs.beta_f32.view(0, &[m * gdn.v_heads])?;
+            let y_f = gs.y_f32.view(0, &[m * v_dim])?;
+            let y_bf = gs.y_bf16.view(0, &[m, v_dim])?;
             {
-                v = s * (v / s).tanh();
+                let p = open_pass(ctx, pass)?;
+                if let (Some(qq), Some(qg), Some(qa), Some(qb)) = (
+                    gguf_part_if_gemv(ctx, &gdn.qkv, inp, m, DType::F32, scratch_bytes),
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.gate,
+                        inp,
+                        m,
+                        DType::F32,
+                        scratch_bytes,
+                    ),
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.alpha,
+                        inp,
+                        m,
+                        DType::F32,
+                        scratch_bytes,
+                    ),
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.beta,
+                        inp,
+                        m,
+                        DType::F32,
+                        scratch_bytes,
+                    ),
+                ) {
+                    dispatch_gguf_gemv_grouped(
+                        ctx,
+                        p,
+                        inp,
+                        &[(qq, &qkv_f), (qg, &gate_f), (qa, &alpha_f), (qb, &beta_f)],
+                        m,
+                    )?;
+                } else {
+                    dispatch_linear(ctx, p, &gdn.qkv, inp, &qkv_f, m, dequant_scratch)?;
+                    if linear_uses_dequant_scratch(
+                        ctx,
+                        &gdn.qkv,
+                        inp,
+                        m,
+                        DType::F32,
+                        scratch_bytes,
+                    ) {
+                        p.level_barrier(&[&qkv_f])?;
+                    }
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.gate,
+                        inp,
+                        &gate_f,
+                        m,
+                        dequant_scratch,
+                    )?;
+                    if linear_uses_dequant_scratch(
+                        ctx,
+                        &gdn.gate,
+                        inp,
+                        m,
+                        DType::F32,
+                        scratch_bytes,
+                    ) {
+                        p.level_barrier(&[&gate_f])?;
+                    }
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.alpha,
+                        inp,
+                        &alpha_f,
+                        m,
+                        dequant_scratch,
+                    )?;
+                    if linear_uses_dequant_scratch(
+                        ctx,
+                        &gdn.alpha,
+                        inp,
+                        m,
+                        DType::F32,
+                        scratch_bytes,
+                    ) {
+                        p.level_barrier(&[&alpha_f])?;
+                    }
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.beta,
+                        inp,
+                        &beta_f,
+                        m,
+                        dequant_scratch,
+                    )?;
+                }
+                p.memory_barrier()?;
+                let params = qwen36::GdnParams {
+                    conv_w: &gdn.conv_w_f32_ck,
+                    ssm_a: &gdn.ssm_a_neg_exp_f32,
+                    dt_bias: &gdn.dt_bias_f32,
+                    norm: &gdn.norm_w_f32,
+                };
+                let state = qwen36::GdnState { conv: &st.conv, s: &st.state };
+                if m <= 4 {
+                    qwen36::gdn_step(
+                        ctx,
+                        p,
+                        &params,
+                        &state,
+                        None,
+                        &qkv_f,
+                        &alpha_f,
+                        &beta_f,
+                        &gate_f,
+                        &y_f,
+                        m,
+                        gdn.k_heads,
+                        gdn.eps,
+                    )?;
+                    p.memory_barrier()?;
+                    qwen36::gdn_conv_window(ctx, p, &params, &state, None, &qkv_f, m)?;
+                } else {
+                    let c_f = gs.c_f32.view(0, &[m * qkv_dim])?;
+                    let o_f = gs.o_f32.view(0, &[m * v_dim])?;
+                    let gchunk_views = if m >= qwen36::GDN_CHUNK_MIN_ROWS
+                        && m <= gs.gchunk_max_m
+                        && gdn.v_heads / gdn.k_heads <= 3
+                        && let Some(gc) = &gs.gchunk
+                    {
+                        let shapes =
+                            qwen36::gdn_chunk_shapes(m, gdn.k_heads, gdn.v_heads);
+                        Some([
+                            gc[0].view(0, &[shapes[0].0])?,
+                            gc[1].view(0, &[shapes[1].0])?,
+                            gc[2].view(0, &[shapes[2].0])?,
+                            gc[3].view(0, &[shapes[3].0])?,
+                            gc[4].view(0, &[shapes[4].0])?,
+                        ])
+                    } else {
+                        None
+                    };
+                    let chunk_ref = gchunk_views
+                        .as_ref()
+                        .map(|[qkv, w, u, p, g]| qwen36::GdnChunk { qkv, w, u, p, g });
+                    qwen36::gdn(
+                        ctx,
+                        p,
+                        &params,
+                        &state,
+                        None,
+                        chunk_ref.as_ref(),
+                        &qkv_f,
+                        &alpha_f,
+                        &beta_f,
+                        &gate_f,
+                        &c_f,
+                        &o_f,
+                        &y_f,
+                        m,
+                        gdn.k_heads,
+                        gdn.eps,
+                    )?;
+                }
+                p.memory_barrier()?;
+                elementwise::cast_f32_to_bf16(ctx, p, &y_f, &y_bf)?;
+                p.memory_barrier()?;
             }
-            bf16::from_f32(v)
-        })
-        .collect();
-    out.write_bytes(bytemuck::cast_slice(&res))
+            return dispatch_linear_pass(
+                ctx,
+                pass,
+                &gdn.out,
+                &y_bf,
+                out,
+                m,
+                dequant_scratch,
+            );
+        }
+
+        if !gdn.tiled_key_heads
+            && let Some(gs) = &gdn_sc.grouped
+            && let Some(conv_win) = &st.conv_bf16
+            && linear_uses_gpu_for(ctx, &gdn.qkv, inp, m, DType::BF16, scratch_bytes)
+            && linear_uses_gpu_for(ctx, &gdn.gate, inp, m, DType::BF16, scratch_bytes)
+            && linear_uses_gpu_for(ctx, &gdn.alpha, inp, m, DType::BF16, scratch_bytes)
+            && linear_uses_gpu_for(ctx, &gdn.beta, inp, m, DType::BF16, scratch_bytes)
+        {
+            let qkv_bf = gs.qkv_bf16.view(0, &[m, qkv_dim])?;
+            let conv_out_bf = gs.conv_out_bf16.view(0, &[m, qkv_dim])?;
+            let gate_bf = gs.gate_bf16.view(0, &[m, v_dim])?;
+            let alpha_bf = gs.alpha_bf16.view(0, &[m, gdn.v_heads])?;
+            let beta_bf = gs.beta_bf16.view(0, &[m, gdn.v_heads])?;
+            let y_bf = gs.y_bf16.view(0, &[m, v_dim])?;
+            let scale = (gdn::GDN_HEAD_DIM as f32).sqrt().recip();
+            {
+                let p = open_pass(ctx, pass)?;
+                if let (Some(qq), Some(qg), Some(qa), Some(qb)) = (
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.qkv,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ),
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.gate,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ),
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.alpha,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ),
+                    gguf_part_if_gemv(
+                        ctx,
+                        &gdn.beta,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ),
+                ) {
+                    dispatch_gguf_gemv_grouped(
+                        ctx,
+                        p,
+                        inp,
+                        &[
+                            (qq, &qkv_bf),
+                            (qg, &gate_bf),
+                            (qa, &alpha_bf),
+                            (qb, &beta_bf),
+                        ],
+                        m,
+                    )?;
+                } else {
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.qkv,
+                        inp,
+                        &qkv_bf,
+                        m,
+                        dequant_scratch,
+                    )?;
+                    if linear_uses_dequant_scratch(
+                        ctx,
+                        &gdn.qkv,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ) {
+                        p.level_barrier(&[&qkv_bf])?;
+                    }
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.gate,
+                        inp,
+                        &gate_bf,
+                        m,
+                        dequant_scratch,
+                    )?;
+                    if linear_uses_dequant_scratch(
+                        ctx,
+                        &gdn.gate,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ) {
+                        p.level_barrier(&[&gate_bf])?;
+                    }
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.alpha,
+                        inp,
+                        &alpha_bf,
+                        m,
+                        dequant_scratch,
+                    )?;
+                    if linear_uses_dequant_scratch(
+                        ctx,
+                        &gdn.alpha,
+                        inp,
+                        m,
+                        DType::BF16,
+                        scratch_bytes,
+                    ) {
+                        p.level_barrier(&[&alpha_bf])?;
+                    }
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        &gdn.beta,
+                        inp,
+                        &beta_bf,
+                        m,
+                        dequant_scratch,
+                    )?;
+                }
+                p.memory_barrier()?;
+                if m == 1 {
+                    let qkv1 = qkv_bf.view(0, &[qkv_dim])?;
+                    let conv_out1 = conv_out_bf.view(0, &[qkv_dim])?;
+                    let gate1 = gate_bf.view(0, &[v_dim])?;
+                    let alpha1 = alpha_bf.view(0, &[gdn.v_heads])?;
+                    let beta1 = beta_bf.view(0, &[gdn.v_heads])?;
+                    let y1 = y_bf.view(0, &[v_dim])?;
+                    #[cfg(target_os = "linux")]
+                    let fused = gdn::gdn_step_conv_gated_fused(
+                        ctx,
+                        p,
+                        &qkv1,
+                        conv_win,
+                        &gdn.conv_w_bf16_kc,
+                        &alpha1,
+                        &beta1,
+                        &gdn.a_log_f32,
+                        &gdn.dt_bias_bf16,
+                        &st.state,
+                        &gate1,
+                        &gdn.norm_w_f32,
+                        &y1,
+                        scale,
+                        gdn.k_heads,
+                        gdn.eps,
+                        gdn::GdnGate::Silu,
+                    )?;
+                    #[cfg(not(target_os = "linux"))]
+                    let fused = false;
+                    if !fused {
+                        gdn::conv1d_step(
+                            ctx,
+                            p,
+                            conv_win,
+                            &qkv1,
+                            &gdn.conv_w_bf16_kc,
+                            &conv_out1,
+                        )?;
+                        p.memory_barrier()?;
+                        gdn::gdn_step_gated_fused(
+                            ctx,
+                            p,
+                            &conv_out1,
+                            &alpha1,
+                            &beta1,
+                            &gdn.a_log_f32,
+                            &gdn.dt_bias_bf16,
+                            &st.state,
+                            &gate1,
+                            &gdn.norm_w_f32,
+                            &y1,
+                            scale,
+                            gdn.k_heads,
+                            gdn.eps,
+                            gdn::GdnGate::Silu,
+                        )?;
+                    }
+                } else {
+                    let win_out = gs.conv_win_out_bf16.view(0, &[qkv_dim, 3])?;
+                    let conv_win_v = conv_win.view(0, &[qkv_dim, 3])?;
+                    let qk_norm = gs
+                        .qk_norm_bf16
+                        .view(0, &[m, 2 * gdn.k_heads * gdn::GDN_HEAD_DIM])?;
+                    let decay = gs.decay_f32.view(0, &[m, gdn.v_heads])?;
+                    let beta_f = gs.beta_f32.view(0, &[m, gdn.v_heads])?;
+                    let staging = gdn::GdnRegscanStaging {
+                        qk_norm: &qk_norm,
+                        decay: &decay,
+                        beta: &beta_f,
+                        chunk: None,
+                    };
+                    gdn::conv1d_prefill(
+                        ctx,
+                        p,
+                        &conv_win_v,
+                        &win_out,
+                        &qkv_bf,
+                        &gdn.conv_w_bf16_kc,
+                        &conv_out_bf,
+                    )?;
+                    p.memory_barrier()?;
+                    elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
+                    gdn::gdn_prefill(
+                        ctx,
+                        p,
+                        &conv_out_bf,
+                        &alpha_bf,
+                        &beta_bf,
+                        &gdn.a_log_f32,
+                        &gdn.dt_bias_bf16,
+                        &staging,
+                        &st.state,
+                        &y_bf,
+                        scale,
+                        gdn.k_heads,
+                    )?;
+                    p.memory_barrier()?;
+                    gdn::gated_rmsnorm(
+                        ctx,
+                        p,
+                        &y_bf,
+                        &gate_bf,
+                        &gdn.norm_w_f32,
+                        &y_bf,
+                        gdn.eps,
+                        gdn::GdnGate::Silu,
+                    )?;
+                }
+                p.memory_barrier()?;
+            }
+            return dispatch_linear_pass(
+                ctx,
+                pass,
+                &gdn.out,
+                &y_bf,
+                out,
+                m,
+                dequant_scratch,
+            );
+        }
+    }
+
+    flush_pass(pass)?;
+    run_gdn_block_host(ctx, gdn, st, inp, out, m, dequant_scratch)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_gdn_block(
+fn run_gdn_block_host(
     ctx: &MetalContext,
     gdn: &LoadedGdn,
     st: &GdnState,
     inp: &Tensor,
     out: &Tensor,
     m: usize,
-    h: usize,
     dequant_scratch: &Tensor,
 ) -> Result<()> {
     let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
@@ -3241,12 +5169,20 @@ fn run_gdn_block(
     let alpha_t = Tensor::zeros(ctx, &[m, gdn.v_heads], DType::BF16)?;
     let beta_t = Tensor::zeros(ctx, &[m, gdn.v_heads], DType::BF16)?;
 
-    let pass = ctx.begin()?;
-    dispatch_linear(ctx, &pass, &gdn.qkv, inp, &qkv_t, m, dequant_scratch)?;
-    dispatch_linear(ctx, &pass, &gdn.gate, inp, &gate_t, m, dequant_scratch)?;
-    dispatch_linear(ctx, &pass, &gdn.alpha, inp, &alpha_t, m, dequant_scratch)?;
-    dispatch_linear(ctx, &pass, &gdn.beta, inp, &beta_t, m, dequant_scratch)?;
-    pass.commit_wait()?;
+    let mut pass = None;
+    dispatch_linear_pass(ctx, &mut pass, &gdn.qkv, inp, &qkv_t, m, dequant_scratch)?;
+    dispatch_linear_pass(ctx, &mut pass, &gdn.gate, inp, &gate_t, m, dequant_scratch)?;
+    dispatch_linear_pass(
+        ctx,
+        &mut pass,
+        &gdn.alpha,
+        inp,
+        &alpha_t,
+        m,
+        dequant_scratch,
+    )?;
+    dispatch_linear_pass(ctx, &mut pass, &gdn.beta, inp, &beta_t, m, dequant_scratch)?;
+    flush_pass(&mut pass)?;
 
     let qkv_f = qkv_t.to_f32()?;
     let gate_f = gate_t.to_f32()?;
@@ -3255,6 +5191,8 @@ fn run_gdn_block(
     let mut state = st.state.to_f32()?;
     let mut conv_win = st.conv.to_f32()?;
     let conv_len = st.conv_len;
+    let conv_row_major =
+        gdn.tiled_key_heads && gdn.head_dim == qwen36::GDN_DIM && gdn.conv_kernel == 4;
     let hd = gdn.head_dim;
     let vpk = gdn.v_heads / gdn.k_heads;
     let scale = (hd as f32).sqrt().recip();
@@ -3267,13 +5205,25 @@ fn run_gdn_block(
             let x_c = qkv_f[t * qkv_dim + c];
             let mut acc = 0.0f32;
             for k in 0..conv_len {
-                acc += conv_win[c * conv_len.max(1) + k] * gdn.conv_w[k * qkv_dim + c];
+                let w_prev = if conv_row_major {
+                    conv_win[k * qkv_dim + c]
+                } else {
+                    conv_win[c * conv_len.max(1) + k]
+                };
+                acc += w_prev * gdn.conv_w[k * qkv_dim + c];
             }
             acc += x_c * gdn.conv_w[conv_len * qkv_dim + c];
             if conv_len > 0 {
-                let row = &mut conv_win[c * conv_len..(c + 1) * conv_len];
-                row.copy_within(1..conv_len, 0);
-                row[conv_len - 1] = x_c;
+                if conv_row_major {
+                    for k in 0..conv_len - 1 {
+                        conv_win[k * qkv_dim + c] = conv_win[(k + 1) * qkv_dim + c];
+                    }
+                    conv_win[(conv_len - 1) * qkv_dim + c] = x_c;
+                } else {
+                    let row = &mut conv_win[c * conv_len..(c + 1) * conv_len];
+                    row.copy_within(1..conv_len, 0);
+                    row[conv_len - 1] = x_c;
+                }
             }
             conv_out[c] = acc / (1.0 + (-acc).exp());
         }
@@ -3283,7 +5233,7 @@ fn run_gdn_block(
         let v_vec = &conv_out[2 * k_dim..];
 
         for vh in 0..gdn.v_heads {
-            let kh = vh / vpk;
+            let kh = if gdn.tiled_key_heads { vh % gdn.k_heads } else { vh / vpk };
             let mut qn = q[kh * hd..(kh + 1) * hd].to_vec();
             let mut kn = k_vec[kh * hd..(kh + 1) * hd].to_vec();
             let q_norm = qn.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
@@ -3297,7 +5247,9 @@ fn run_gdn_block(
 
             let ax = alpha_f[t * gdn.v_heads + vh] + gdn.dt_bias[vh];
             let sp = if ax > 20.0 { ax } else { (1.0 + ax.exp()).ln() };
-            let decay = (-gdn.ssm_a[vh].exp() * sp).exp();
+            let neg_exp_a =
+                if gdn.ssm_a_is_neg_exp { gdn.ssm_a[vh] } else { -gdn.ssm_a[vh].exp() };
+            let decay = (neg_exp_a * sp).exp();
             let beta = 1.0 / (1.0 + (-beta_f[t * gdn.v_heads + vh]).exp());
 
             let mat = &mut state[vh * hd * hd..(vh + 1) * hd * hd];
@@ -3338,108 +5290,9 @@ fn run_gdn_block(
 
     let y_t =
         Tensor::from_bytes(ctx, bytemuck::cast_slice(&y_bf), &[m, v_dim], DType::BF16)?;
-    let _ = h;
-    let pass = ctx.begin()?;
-    dispatch_linear(ctx, &pass, &gdn.out, &y_t, out, m, dequant_scratch)?;
-    pass.commit_wait()
-}
-
-fn scale_host(inp: &Tensor, out: &Tensor, factor: f32) -> Result<()> {
-    let res: Vec<bf16> =
-        inp.to_f32()?.into_iter().map(|v| bf16::from_f32(v * factor)).collect();
-    out.write_bytes(bytemuck::cast_slice(&res))
-}
-
-fn rope_traditional_host(
-    t: &Tensor,
-    m: usize,
-    heads: usize,
-    hd: usize,
-    rot: usize,
-    base_pos: usize,
-    theta: f32,
-) -> Result<()> {
-    let mut data = t.to_f32()?;
-    let stride = heads * hd;
-    for r in 0..m {
-        let pos = (base_pos + r) as f32;
-        for h in 0..heads {
-            let base = r * stride + h * hd;
-            for i in (0..rot).step_by(2) {
-                let freq = pos / theta.powf((i as f32) / (rot as f32));
-                let (sin, cos) = freq.sin_cos();
-                let x0 = data[base + i];
-                let x1 = data[base + i + 1];
-                data[base + i] = x0 * cos - x1 * sin;
-                data[base + i + 1] = x0 * sin + x1 * cos;
-            }
-        }
-    }
-    let bf: Vec<bf16> = data.into_iter().map(bf16::from_f32).collect();
-    t.write_bytes(bytemuck::cast_slice(&bf))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn attention_host_masked(
-    q: &Tensor,
-    kv: &AttentionState,
-    out: &Tensor,
-    base_pos: usize,
-    m: usize,
-    num_q_heads: usize,
-    scale: f32,
-    sliding_window: Option<usize>,
-    logit_softcap: Option<f32>,
-) -> Result<()> {
-    let q_f = q.to_f32()?;
-    let k_raw: &[bf16] = bytemuck::cast_slice(kv.k.values.raw_bytes());
-    let v_raw: &[bf16] = bytemuck::cast_slice(kv.v.values.raw_bytes());
-    let (kvh, max_seq, hd) = (kv.num_kv_heads, kv.max_seq, kv.head_dim);
-    let group = num_q_heads / kvh;
-    let mut o_bf = vec![bf16::from_f32(0.0); m * num_q_heads * hd];
-    for t in 0..m {
-        let end = base_pos + t + 1;
-        let start = sliding_window.map_or(0, |w| end.saturating_sub(w));
-        for qh in 0..num_q_heads {
-            let kvh_i = qh / group;
-            let q_vec =
-                &q_f[(t * num_q_heads + qh) * hd..(t * num_q_heads + qh + 1) * hd];
-            let mut scores = Vec::with_capacity(end - start);
-            let mut max_s = f32::NEG_INFINITY;
-            for p in start..end {
-                let k_off = (kvh_i * max_seq + p) * hd;
-                let mut dot = 0.0f32;
-                for d in 0..hd {
-                    dot += q_vec[d] * k_raw[k_off + d].to_f32();
-                }
-                let mut s = dot * scale;
-                if let Some(cap) = logit_softcap
-                    && cap > 0.0
-                {
-                    s = cap * (s / cap).tanh();
-                }
-                if s > max_s {
-                    max_s = s;
-                }
-                scores.push(s);
-            }
-            let mut sum = 0.0f32;
-            for s in &mut scores {
-                *s = (*s - max_s).exp();
-                sum += *s;
-            }
-            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-            for d in 0..hd {
-                let mut acc = 0.0f32;
-                for (j, p) in (start..end).enumerate() {
-                    let v_off = (kvh_i * max_seq + p) * hd;
-                    acc += scores[j] * inv * v_raw[v_off + d].to_f32();
-                }
-                o_bf[(t * num_q_heads + qh) * hd + d] = bf16::from_f32(acc);
-            }
-        }
-    }
-    out.write_bytes(bytemuck::cast_slice(&o_bf))
+    let mut pass = None;
+    dispatch_linear_pass(ctx, &mut pass, &gdn.out, &y_t, out, m, dequant_scratch)?;
+    flush_pass(&mut pass)
 }
 
 fn top_k_probs(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
