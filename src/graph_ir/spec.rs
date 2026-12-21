@@ -15,6 +15,44 @@ fn default_partial_rotary() -> f32 {
     1.0
 }
 
+/// Residual stream topology shared across the layers of a model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamTopology {
+    /// Standard single residual stream (`[m, hidden_size]`).
+    #[default]
+    SingleStream,
+    /// Multi-stream hyper-connection residual state (Qwen4, GLM 5.3, DeepSeek 4).
+    HyperConnect { streams: usize },
+    /// Wide residual streams with optional FP32 accumulation for stream 0 (Mistral 5).
+    WideResidual { streams: usize, fp32_block0: bool },
+    /// Looped block attention-residual topology (Inkling 2).
+    LoopAttnRes { num_blocks: usize, visit_schedule: Vec<usize> },
+}
+
+impl StreamTopology {
+    /// Returns `true` when the topology is the default single residual stream.
+    pub fn is_single(&self) -> bool {
+        matches!(self, Self::SingleStream)
+    }
+}
+
+/// Sub-operation performed by [`GraphOp::HyperConnect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HcOpKind {
+    /// Reads and collapses multi-stream state into one `[m, hidden_size]` input.
+    Read,
+    /// Injects a sub-block output back into the multi-stream residual state.
+    Inject,
+    /// Applies learned post-block mixing across residual streams.
+    PostMix,
+    /// Prepares the multi-stream residual input for the second sub-block (e.g. FFN).
+    Pre2,
+    /// Collapses the final multi-stream residual state to `[m, hidden_size]`.
+    OutCollapse,
+}
+
 /// Complete declarative specification for a transformer model checkpoint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelGraphSpec {
@@ -24,6 +62,10 @@ pub struct ModelGraphSpec {
     pub dims: ModelDims,
     pub rope: RopeSpec,
     pub embeddings: EmbeddingsSpec,
+    /// Residual stream topology across layers. Omitted when single-stream so
+    /// existing `schema_version = 1` specs preserve their serialized hash.
+    #[serde(default, skip_serializing_if = "StreamTopology::is_single")]
+    pub stream_topology: StreamTopology,
     #[serde(default)]
     pub skip_prefixes: Vec<String>,
     /// Named per-layer op sequences. Tensor paths may include `{layer}` which
@@ -196,6 +238,18 @@ pub enum GraphOp {
         /// (Gemma 4 `shared_kv_layers`).
         #[serde(default)]
         kv_source_layer: Option<usize>,
+        /// When `true`, apply learned relative-position bias (Inkling 2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rel_pos: bool,
+        /// When `true`, include a learned zero-value attention sink (Inkling 2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        zero_sink: bool,
+        /// Optional per-head L2 norm clip threshold applied to Q/K (Inkling 2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        l2_clip: Option<f32>,
+        /// When `true`, apply log-scale temperature scaling on global layers (Inkling 2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        log_tau: bool,
     },
     SiluMul {
         gate: String,
@@ -249,6 +303,10 @@ pub enum GraphOp {
         /// tiled order), false when it reads `h / (v_heads / k_heads)` (HF / MLX).
         #[serde(default)]
         tiled_key_heads: bool,
+        /// When `true`, apply Sigmoid to the GDN output gate (Qwen4
+        /// `GateAct::Sigmoid`); `false` selects SiLU (default).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gate_sigmoid: bool,
     },
     Add {
         a: String,
@@ -302,6 +360,260 @@ pub enum GraphOp {
         shared_down_weight: Option<String>,
         #[serde(default)]
         shared_expert_gate: Option<String>,
+        /// When `true`, apply SITU activation inside routed experts (Inkling 2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        situ: bool,
+        /// When `true`, run routed MoE as a concurrent shortcut branch alongside
+        /// the dense/shared FFN (Mistral 5).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        concurrent_shortcut: bool,
+        /// Optional multiplier applied to routed expert outputs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routed_scaling_factor: Option<f32>,
+    },
+    /// Multi-stream hyper-connection or wide-residual operation (Qwen4, GLM 5.3,
+    /// DeepSeek 4, and Mistral 5).
+    HyperConnect {
+        kind: HcOpKind,
+        input: String,
+        output: String,
+        streams: usize,
+        /// Mixing or projection weights (e.g. `hc_attn_fn`, `hc_attn_down`,
+        /// or `reader.read_logit`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        weights: Vec<String>,
+        /// Optional RMSNorm weight applied as part of the read/collapse stage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        norm_weight: Option<String>,
+        /// Optional low-rank bottleneck width (Qwen4 `hc_lowrank`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        low_rank: Option<usize>,
+        /// Optional Sinkhorn-Knopp iterations (GLM 5.3 / DeepSeek 4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sinkhorn_iters: Option<usize>,
+        /// Optional hyper-connection normalization epsilon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eps: Option<f32>,
+        /// `true` for `(1 + w)` zero-centered norm weights.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        zero_centered: bool,
+        /// Optional per-stream retention/discount logit tensor (Mistral 5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_weight: Option<String>,
+    },
+    /// Multi-head Latent Attention with optional compressed KV ring and sparse
+    /// indexer (covering both GLM 5.3 Flash and DeepSeek V4 Flash).
+    MlaAttention {
+        input: String,
+        output: String,
+        q_a_weight: String,
+        q_a_norm_weight: String,
+        q_b_weight: String,
+        /// Compressed KV projection (`attn_kv_a_mqa` on GLM 5.3, `attn_kv` on DeepSeek 4).
+        kv_weight: String,
+        kv_norm_weight: String,
+        /// Optional absorbed key projection (`attn_k_b`, GLM 5.3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        k_b_weight: Option<String>,
+        /// Optional absorbed value projection (`attn_v_b`, GLM 5.3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v_b_weight: Option<String>,
+        /// Output projection (`attn_output` on GLM 5.3, `attn_output_b` on DeepSeek 4).
+        out_weight: String,
+        /// Optional grouped low-rank output projection (`attn_output_a`, DeepSeek 4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out_a_weight: Option<String>,
+        /// Optional learned attention sink weights (`attn_sinks`, DeepSeek 4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sinks_weight: Option<String>,
+        /// Optional sparse indexer weights keyed by logical role.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        indexer_weights: BTreeMap<String, String>,
+        /// Optional KV compressor weights keyed by logical role (DeepSeek 4).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        compressor_weights: BTreeMap<String, String>,
+        num_q_heads: usize,
+        key_dim: usize,
+        value_dim: usize,
+        q_lora_rank: usize,
+        kv_lora_rank: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        o_lora_rank: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        o_groups: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sliding_window: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compress_ratio: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer_heads: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer_dim: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer_top_k: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indexer_pool: Option<usize>,
+        #[serde(default)]
+        eps: f32,
+    },
+    /// Kimi Delta Attention recurrent linear-attention block (GLM 5.3 Flash).
+    KdaBlock {
+        input: String,
+        output: String,
+        q_weight: String,
+        k_weight: String,
+        v_weight: String,
+        f_a_weight: String,
+        f_b_weight: String,
+        beta_weight: String,
+        g_a_weight: String,
+        g_b_weight: String,
+        out_weight: String,
+        q_conv_weight: String,
+        k_conv_weight: String,
+        v_conv_weight: String,
+        a_log_weight: String,
+        dt_bias_weight: String,
+        norm_weight: String,
+        heads: usize,
+        head_dim: usize,
+        conv_kernel: usize,
+        gate_lower_bound: f32,
+        eps: f32,
+    },
+    /// Qwen Sparse Attention with a compressed block indexer (Qwen3.8-Flash-Next
+    /// and Qwen4-35B-A3B).
+    QsaAttention {
+        input: String,
+        output: String,
+        q_weight: String,
+        k_weight: String,
+        v_weight: String,
+        o_weight: String,
+        q_norm_weight: String,
+        k_norm_weight: String,
+        indexer_q_weight: String,
+        indexer_k_weight: String,
+        indexer_q_norm_weight: String,
+        indexer_k_norm_weight: String,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        /// When `true`, `q_weight` packs per-head `[Q | gate]`.
+        #[serde(default)]
+        gated_q: bool,
+        indexer_heads: usize,
+        indexer_head_dim: usize,
+        indexer_budget: usize,
+        indexer_compress_ratio: usize,
+        eps: f32,
+        #[serde(default)]
+        zero_centered: bool,
+        #[serde(default = "default_partial_rotary")]
+        partial_rotary_factor: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theta: Option<f32>,
+    },
+    /// Gated Delta Product recurrent linear-attention block (Mistral 5).
+    GdpBlock {
+        input: String,
+        output: String,
+        q_weight: String,
+        k_weight: String,
+        v_weight: String,
+        o_weight: String,
+        q_conv_weight: String,
+        k_conv_weight: String,
+        v_conv_weight: String,
+        gate_weight: String,
+        beta_weight: String,
+        decay_weight: String,
+        a_log_weight: String,
+        dt_bias_weight: String,
+        norm_weight: String,
+        qk_heads: usize,
+        v_heads: usize,
+        qk_head_dim: usize,
+        v_head_dim: usize,
+        conv_kernel: usize,
+        num_householder: usize,
+        eps: f32,
+    },
+    /// Dynamic Sparse NoPE Attention with a learned top-K indexer (Mistral 5).
+    DsaAttention {
+        input: String,
+        output: String,
+        q_weight: String,
+        k_weight: String,
+        v_weight: String,
+        o_weight: String,
+        indexer_q_weight: String,
+        indexer_k_weight: String,
+        indexer_weights_proj: String,
+        indexer_q_norm_weight: String,
+        indexer_q_norm_bias: String,
+        indexer_k_norm_weight: String,
+        indexer_k_norm_bias: String,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        indexer_heads: usize,
+        indexer_dim: usize,
+        top_k: usize,
+        eps: f32,
+    },
+    /// Causal short depthwise convolution (Inkling 2 `sconv_l_cache = 4`).
+    ShortConv {
+        input: String,
+        output: String,
+        weight: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proj_weight: Option<String>,
+        channels: usize,
+        kernel_size: usize,
+    },
+    /// Block attention-residual mixing query (Inkling 2).
+    AttnResMix {
+        input: String,
+        output: String,
+        query_weight: String,
+        block_size: usize,
+        #[serde(default)]
+        hidden_size: usize,
+    },
+    /// Per-layer embedding injection (Gemma 4 dense PLE or Qwen4 n-gram PLE).
+    PerLayerEmbedding {
+        input: String,
+        output: String,
+        /// Optional table tensor name or shard prefix.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table_weight: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_weight: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value_weight: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        norm_key_weight: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        norm_query_weight: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        norm_conv_weight: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv_weight: Option<String>,
+        embed_dim: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conv_kernel_size: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ngram_size: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heads_per_ngram: Option<usize>,
+        /// `true` when the n-gram table is paged/sharded.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paged: bool,
+        #[serde(default)]
+        eps: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        zero_centered: bool,
     },
 }
 
@@ -385,6 +697,10 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             logit_softcap: None,
             gate: None,
             kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -464,6 +780,7 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             embed_norm_eps: None,
         },
         skip_prefixes: vec![],
+        stream_topology: StreamTopology::SingleStream,
         layer_templates,
         layer_schedule: vec!["dense".into(); num_layers],
     }
@@ -546,6 +863,10 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             logit_softcap: None,
             gate: None,
             kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -582,6 +903,9 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             shared_up_weight: None,
             shared_down_weight: None,
             shared_expert_gate: None,
+            situ: false,
+            concurrent_shortcut: false,
+            routed_scaling_factor: None,
         },
         GraphOp::Add { a: "x".into(), b: "moe_out".into(), output: "x".into() },
     ];
@@ -620,6 +944,7 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             embed_norm_eps: None,
         },
         skip_prefixes: vec!["vision_tower.".into(), "mtp.".into()],
+        stream_topology: StreamTopology::SingleStream,
         layer_templates,
         layer_schedule: vec!["moe".into(); num_layers],
     }

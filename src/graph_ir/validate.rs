@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 use crate::gguf::{GgmlType, Gguf};
 use crate::graph_ir::inspect::{collapse_layer_name, format_layer_ranges};
 use crate::graph_ir::spec::{
-    GraphOp, ModelGraphSpec, SCHEMA_VERSION, expand_layer_template, strip_weight_suffix,
+    GraphOp, ModelGraphSpec, SCHEMA_VERSION, StreamTopology, expand_layer_template,
+    strip_weight_suffix,
 };
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 
@@ -724,6 +725,653 @@ pub fn validate_spec(
                         );
                     }
                 }
+                GraphOp::HyperConnect {
+                    streams,
+                    weights,
+                    norm_weight,
+                    retention_weight,
+                    ..
+                } => {
+                    if *streams == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "hyper_connect.streams must be > 0".into(),
+                        });
+                    }
+                    for (wi, w) in weights.iter().enumerate() {
+                        let full = expand_layer_template(w, layer);
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.hc_weight[{wi}]"),
+                            &full,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(nw) = norm_weight {
+                        let full = expand_layer_template(nw, layer);
+                        check_norm_weight(
+                            ckpt,
+                            &format!("{ctx}.hc_norm"),
+                            &full,
+                            h,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(rw) = retention_weight {
+                        let full = expand_layer_template(rw, layer);
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.hc_retention"),
+                            &full,
+                            *streams,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::MlaAttention {
+                    q_a_weight,
+                    q_a_norm_weight,
+                    q_b_weight,
+                    kv_weight,
+                    kv_norm_weight,
+                    k_b_weight,
+                    v_b_weight,
+                    out_weight,
+                    out_a_weight,
+                    sinks_weight,
+                    indexer_weights,
+                    compressor_weights,
+                    num_q_heads,
+                    key_dim,
+                    value_dim,
+                    q_lora_rank,
+                    kv_lora_rank,
+                    o_lora_rank,
+                    o_groups,
+                    ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_q_heads == 0
+                        || *key_dim == 0
+                        || *value_dim == 0
+                        || *q_lora_rank == 0
+                        || *kv_lora_rank == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: format!(
+                                "invalid MLA geometry num_q_heads={num_q_heads}, key_dim={key_dim}, value_dim={value_dim}, q_lora_rank={q_lora_rank}, kv_lora_rank={kv_lora_rank}"
+                            ),
+                        });
+                    }
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.q_a"),
+                        &expand_layer_template(q_a_weight, layer),
+                        *q_lora_rank,
+                        h,
+                        false,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_norm_weight(
+                        ckpt,
+                        &format!("{ctx}.q_a_norm"),
+                        &expand_layer_template(q_a_norm_weight, layer),
+                        *q_lora_rank,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.q_b"),
+                        &expand_layer_template(q_b_weight, layer),
+                        num_q_heads * key_dim,
+                        *q_lora_rank,
+                        false,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_linear_or_bf16(
+                        ckpt,
+                        &format!("{ctx}.kv"),
+                        &expand_layer_template(kv_weight, layer),
+                        *kv_lora_rank,
+                        h,
+                        false,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_norm_weight(
+                        ckpt,
+                        &format!("{ctx}.kv_norm"),
+                        &expand_layer_template(kv_norm_weight, layer),
+                        *kv_lora_rank,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    if let Some(kb) = k_b_weight {
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.k_b"),
+                            &expand_layer_template(kb, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(vb) = v_b_weight {
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.v_b"),
+                            &expand_layer_template(vb, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(oa) = out_a_weight {
+                        let out_a_rows = match (o_groups, o_lora_rank) {
+                            (Some(g), Some(r)) if *g > 0 && *r > 0 => g * r,
+                            _ => 0,
+                        };
+                        if out_a_rows > 0 {
+                            check_linear_or_bf16(
+                                ckpt,
+                                &format!("{ctx}.out_a"),
+                                &expand_layer_template(oa, layer),
+                                out_a_rows,
+                                num_q_heads * value_dim,
+                                false,
+                                &mut consumed,
+                                &mut weight_storage,
+                                &mut errors,
+                            );
+                            check_linear_or_bf16(
+                                ckpt,
+                                &format!("{ctx}.out"),
+                                &expand_layer_template(out_weight, layer),
+                                h,
+                                out_a_rows,
+                                false,
+                                &mut consumed,
+                                &mut weight_storage,
+                                &mut errors,
+                            );
+                        } else {
+                            check_ckpt_tensor_consumed(
+                                ckpt,
+                                &format!("{ctx}.out_a"),
+                                &expand_layer_template(oa, layer),
+                                &mut consumed,
+                                &mut errors,
+                            );
+                            check_ckpt_tensor_consumed(
+                                ckpt,
+                                &format!("{ctx}.out"),
+                                &expand_layer_template(out_weight, layer),
+                                &mut consumed,
+                                &mut errors,
+                            );
+                        }
+                    } else {
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.out"),
+                            &expand_layer_template(out_weight, layer),
+                            h,
+                            num_q_heads * value_dim,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(sinks) = sinks_weight {
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.sinks"),
+                            &expand_layer_template(sinks, layer),
+                            *num_q_heads,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    for (role, tpl) in indexer_weights {
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.indexer.{role}"),
+                            &expand_layer_template(tpl, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    for (role, tpl) in compressor_weights {
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.compressor.{role}"),
+                            &expand_layer_template(tpl, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::KdaBlock {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    f_a_weight,
+                    f_b_weight,
+                    beta_weight,
+                    g_a_weight,
+                    g_b_weight,
+                    out_weight,
+                    q_conv_weight,
+                    k_conv_weight,
+                    v_conv_weight,
+                    a_log_weight,
+                    dt_bias_weight,
+                    norm_weight,
+                    heads,
+                    head_dim,
+                    conv_kernel,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    if *heads == 0 || *head_dim == 0 || *conv_kernel < 2 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid KDA geometry heads={heads}, head_dim={head_dim}, conv_kernel={conv_kernel}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let proj = heads * head_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, proj, h),
+                        ("k", k_weight, proj, h),
+                        ("v", v_weight, proj, h),
+                        ("out", out_weight, h, proj),
+                    ] {
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl) in [
+                        ("f_a", f_a_weight),
+                        ("f_b", f_b_weight),
+                        ("beta", beta_weight),
+                        ("g_a", g_a_weight),
+                        ("g_b", g_b_weight),
+                    ] {
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("q_conv", q_conv_weight, proj * conv_kernel),
+                        ("k_conv", k_conv_weight, proj * conv_kernel),
+                        ("v_conv", v_conv_weight, proj * conv_kernel),
+                        ("a_log", a_log_weight, *heads),
+                        ("dt_bias", dt_bias_weight, *heads),
+                        ("norm", norm_weight, *head_dim),
+                    ] {
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::QsaAttention {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    o_weight,
+                    q_norm_weight,
+                    k_norm_weight,
+                    indexer_q_weight,
+                    indexer_k_weight,
+                    indexer_q_norm_weight,
+                    indexer_k_norm_weight,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    gated_q,
+                    indexer_heads,
+                    indexer_head_dim,
+                    indexer_compress_ratio,
+                    ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_q_heads == 0
+                        || *num_kv_heads == 0
+                        || *head_dim == 0
+                        || !num_q_heads.is_multiple_of(*num_kv_heads)
+                        || *indexer_heads == 0
+                        || *indexer_head_dim == 0
+                        || *indexer_compress_ratio == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid QSA geometry q={num_q_heads}, kv={num_kv_heads}, hd={head_dim}, idx_h={indexer_heads}, idx_d={indexer_head_dim}, ratio={indexer_compress_ratio}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let q_rows =
+                        (if *gated_q { 2 } else { 1 }) * num_q_heads * head_dim;
+                    let kv_rows = num_kv_heads * head_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, q_rows, h),
+                        ("k", k_weight, kv_rows, h),
+                        ("v", v_weight, kv_rows, h),
+                        ("o", o_weight, h, num_q_heads * head_dim),
+                        (
+                            "indexer_q",
+                            indexer_q_weight,
+                            indexer_heads * indexer_head_dim,
+                            h,
+                        ),
+                        ("indexer_k", indexer_k_weight, *indexer_head_dim, h),
+                    ] {
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("q_norm", q_norm_weight, *head_dim),
+                        ("k_norm", k_norm_weight, *head_dim),
+                        ("indexer_q_norm", indexer_q_norm_weight, *indexer_head_dim),
+                        ("indexer_k_norm", indexer_k_norm_weight, *indexer_head_dim),
+                    ] {
+                        check_norm_weight(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::GdpBlock {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    o_weight,
+                    q_conv_weight,
+                    k_conv_weight,
+                    v_conv_weight,
+                    gate_weight,
+                    beta_weight,
+                    decay_weight,
+                    a_log_weight,
+                    dt_bias_weight,
+                    norm_weight,
+                    qk_heads,
+                    v_heads,
+                    qk_head_dim,
+                    v_head_dim,
+                    conv_kernel,
+                    num_householder,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    if *qk_heads == 0
+                        || *v_heads == 0
+                        || *qk_head_dim == 0
+                        || *v_head_dim == 0
+                        || *conv_kernel < 2
+                        || *num_householder == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid GDP geometry qk_heads={qk_heads}, v_heads={v_heads}, qk_head_dim={qk_head_dim}, v_head_dim={v_head_dim}, conv_kernel={conv_kernel}, num_householder={num_householder}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let q_dim = qk_heads * qk_head_dim;
+                    let k_dim = num_householder * q_dim;
+                    let o_dim = v_heads * v_head_dim;
+                    let v_dim = num_householder * o_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, q_dim, h),
+                        ("k", k_weight, k_dim, h),
+                        ("v", v_weight, v_dim, h),
+                        ("o", o_weight, h, o_dim),
+                        ("gate", gate_weight, o_dim, h),
+                        ("beta", beta_weight, num_householder * v_heads, h),
+                        ("decay", decay_weight, *v_heads, h),
+                    ] {
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("q_conv", q_conv_weight, q_dim * conv_kernel),
+                        ("k_conv", k_conv_weight, k_dim * conv_kernel),
+                        ("v_conv", v_conv_weight, v_dim * conv_kernel),
+                        ("a_log", a_log_weight, *v_heads),
+                        ("dt_bias", dt_bias_weight, *v_heads),
+                        ("norm", norm_weight, o_dim),
+                    ] {
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::DsaAttention {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    o_weight,
+                    indexer_q_weight,
+                    indexer_k_weight,
+                    indexer_weights_proj,
+                    indexer_q_norm_weight,
+                    indexer_q_norm_bias,
+                    indexer_k_norm_weight,
+                    indexer_k_norm_bias,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    indexer_heads,
+                    indexer_dim,
+                    top_k,
+                    ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_q_heads == 0
+                        || *num_kv_heads == 0
+                        || *head_dim == 0
+                        || !num_q_heads.is_multiple_of(*num_kv_heads)
+                        || *indexer_heads == 0
+                        || *indexer_dim == 0
+                        || *top_k == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid DSA geometry q={num_q_heads}, kv={num_kv_heads}, hd={head_dim}, idx_h={indexer_heads}, idx_d={indexer_dim}, top_k={top_k}"
+                            ),
+                        });
+                        continue;
+                    }
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, num_q_heads * head_dim, h),
+                        ("k", k_weight, num_kv_heads * head_dim, h),
+                        ("v", v_weight, num_kv_heads * head_dim, h),
+                        ("o", o_weight, h, num_q_heads * head_dim),
+                        (
+                            "indexer_q",
+                            indexer_q_weight,
+                            indexer_heads * indexer_dim,
+                            h,
+                        ),
+                        ("indexer_k", indexer_k_weight, *indexer_dim, h),
+                        ("indexer_weights", indexer_weights_proj, *indexer_heads, h),
+                    ] {
+                        check_linear_or_bf16(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            false,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("indexer_q_norm_w", indexer_q_norm_weight, h),
+                        ("indexer_q_norm_b", indexer_q_norm_bias, h),
+                        ("indexer_k_norm_w", indexer_k_norm_weight, *indexer_dim),
+                        ("indexer_k_norm_b", indexer_k_norm_bias, *indexer_dim),
+                    ] {
+                        check_flat_float_opt_suffix(
+                            ckpt,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::ShortConv {
+                    weight,
+                    proj_weight,
+                    channels,
+                    kernel_size,
+                    ..
+                } => {
+                    if *channels == 0 || *kernel_size < 2 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid short_conv geometry channels={channels}, kernel_size={kernel_size}"
+                            ),
+                        });
+                        continue;
+                    }
+                    check_flat_float_opt_suffix(
+                        ckpt,
+                        &format!("{ctx}.weight"),
+                        &expand_layer_template(weight, layer),
+                        channels * kernel_size,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    if let Some(pw) = proj_weight {
+                        check_ckpt_tensor_consumed(
+                            ckpt,
+                            &format!("{ctx}.proj"),
+                            &expand_layer_template(pw, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::AttnResMix { query_weight, block_size, hidden_size, .. } => {
+                    if *block_size == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "attn_res_mix.block_size must be > 0".into(),
+                        });
+                    }
+                    let q_len = if *hidden_size > 0 { *hidden_size } else { h };
+                    check_flat_float_opt_suffix(
+                        ckpt,
+                        &format!("{ctx}.query"),
+                        &expand_layer_template(query_weight, layer),
+                        q_len,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                }
+                GraphOp::PerLayerEmbedding {
+                    table_weight,
+                    key_weight,
+                    value_weight,
+                    norm_key_weight,
+                    norm_query_weight,
+                    norm_conv_weight,
+                    conv_weight,
+                    embed_dim,
+                    ..
+                } => {
+                    if *embed_dim == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "per_layer_embedding.embed_dim must be > 0".into(),
+                        });
+                    }
+                    for (tag, opt) in [
+                        ("table", table_weight),
+                        ("key", key_weight),
+                        ("value", value_weight),
+                        ("norm_key", norm_key_weight),
+                        ("norm_query", norm_query_weight),
+                        ("norm_conv", norm_conv_weight),
+                        ("conv", conv_weight),
+                    ] {
+                        if let Some(tpl) = opt {
+                            check_ckpt_tensor_consumed(
+                                ckpt,
+                                &format!("{ctx}.{tag}"),
+                                &expand_layer_template(tpl, layer),
+                                &mut consumed,
+                                &mut errors,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1220,6 +1868,640 @@ pub fn validate_spec_gguf(
                         );
                     }
                 }
+                GraphOp::HyperConnect {
+                    streams,
+                    weights,
+                    norm_weight,
+                    retention_weight,
+                    ..
+                } => {
+                    if *streams == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "hyper_connect.streams must be > 0".into(),
+                        });
+                    }
+                    for (wi, w) in weights.iter().enumerate() {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.hc_weight[{wi}]"),
+                            &expand_layer_template(w, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(nw) = norm_weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.hc_norm"),
+                            &expand_layer_template(nw, layer),
+                            h,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(rw) = retention_weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.hc_retention"),
+                            &expand_layer_template(rw, layer),
+                            *streams,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::MlaAttention {
+                    q_a_weight,
+                    q_a_norm_weight,
+                    q_b_weight,
+                    kv_weight,
+                    kv_norm_weight,
+                    k_b_weight,
+                    v_b_weight,
+                    out_weight,
+                    out_a_weight,
+                    sinks_weight,
+                    indexer_weights,
+                    compressor_weights,
+                    num_q_heads,
+                    key_dim,
+                    value_dim,
+                    q_lora_rank,
+                    kv_lora_rank,
+                    o_lora_rank,
+                    o_groups,
+                    ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_q_heads == 0
+                        || *key_dim == 0
+                        || *value_dim == 0
+                        || *q_lora_rank == 0
+                        || *kv_lora_rank == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: format!(
+                                "invalid MLA geometry num_q_heads={num_q_heads}, key_dim={key_dim}, value_dim={value_dim}, q_lora_rank={q_lora_rank}, kv_lora_rank={kv_lora_rank}"
+                            ),
+                        });
+                    }
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.q_a"),
+                        &expand_layer_template(q_a_weight, layer),
+                        *q_lora_rank,
+                        h,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_gguf_float(
+                        gguf,
+                        &format!("{ctx}.q_a_norm"),
+                        &expand_layer_template(q_a_norm_weight, layer),
+                        *q_lora_rank,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.q_b"),
+                        &expand_layer_template(q_b_weight, layer),
+                        num_q_heads * key_dim,
+                        *q_lora_rank,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_gguf_matrix(
+                        gguf,
+                        &format!("{ctx}.kv"),
+                        &expand_layer_template(kv_weight, layer),
+                        *kv_lora_rank,
+                        h,
+                        &mut consumed,
+                        &mut weight_storage,
+                        &mut errors,
+                    );
+                    check_gguf_float(
+                        gguf,
+                        &format!("{ctx}.kv_norm"),
+                        &expand_layer_template(kv_norm_weight, layer),
+                        *kv_lora_rank,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    if let Some(kb) = k_b_weight {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.k_b"),
+                            &expand_layer_template(kb, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(vb) = v_b_weight {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.v_b"),
+                            &expand_layer_template(vb, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(oa) = out_a_weight {
+                        let out_a_rows = match (o_groups, o_lora_rank) {
+                            (Some(g), Some(r)) if *g > 0 && *r > 0 => g * r,
+                            _ => 0,
+                        };
+                        if out_a_rows > 0 {
+                            check_gguf_matrix(
+                                gguf,
+                                &format!("{ctx}.out_a"),
+                                &expand_layer_template(oa, layer),
+                                out_a_rows,
+                                num_q_heads * value_dim,
+                                &mut consumed,
+                                &mut weight_storage,
+                                &mut errors,
+                            );
+                            check_gguf_matrix(
+                                gguf,
+                                &format!("{ctx}.out"),
+                                &expand_layer_template(out_weight, layer),
+                                h,
+                                out_a_rows,
+                                &mut consumed,
+                                &mut weight_storage,
+                                &mut errors,
+                            );
+                        } else {
+                            check_gguf_tensor_consumed(
+                                gguf,
+                                &format!("{ctx}.out_a"),
+                                &expand_layer_template(oa, layer),
+                                &mut consumed,
+                                &mut errors,
+                            );
+                            check_gguf_tensor_consumed(
+                                gguf,
+                                &format!("{ctx}.out"),
+                                &expand_layer_template(out_weight, layer),
+                                &mut consumed,
+                                &mut errors,
+                            );
+                        }
+                    } else {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.out"),
+                            &expand_layer_template(out_weight, layer),
+                            h,
+                            num_q_heads * value_dim,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    if let Some(sinks) = sinks_weight {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.sinks"),
+                            &expand_layer_template(sinks, layer),
+                            *num_q_heads,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    for (role, tpl) in indexer_weights {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.indexer.{role}"),
+                            &expand_layer_template(tpl, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    for (role, tpl) in compressor_weights {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.compressor.{role}"),
+                            &expand_layer_template(tpl, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::KdaBlock {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    f_a_weight,
+                    f_b_weight,
+                    beta_weight,
+                    g_a_weight,
+                    g_b_weight,
+                    out_weight,
+                    q_conv_weight,
+                    k_conv_weight,
+                    v_conv_weight,
+                    a_log_weight,
+                    dt_bias_weight,
+                    norm_weight,
+                    heads,
+                    head_dim,
+                    conv_kernel,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    if *heads == 0 || *head_dim == 0 || *conv_kernel < 2 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid KDA geometry heads={heads}, head_dim={head_dim}, conv_kernel={conv_kernel}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let proj = heads * head_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, proj, h),
+                        ("k", k_weight, proj, h),
+                        ("v", v_weight, proj, h),
+                        ("out", out_weight, h, proj),
+                    ] {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl) in [
+                        ("f_a", f_a_weight),
+                        ("f_b", f_b_weight),
+                        ("beta", beta_weight),
+                        ("g_a", g_a_weight),
+                        ("g_b", g_b_weight),
+                    ] {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("q_conv", q_conv_weight, proj * conv_kernel),
+                        ("k_conv", k_conv_weight, proj * conv_kernel),
+                        ("v_conv", v_conv_weight, proj * conv_kernel),
+                        ("a_log", a_log_weight, *heads),
+                        ("dt_bias", dt_bias_weight, *heads),
+                        ("norm", norm_weight, *head_dim),
+                    ] {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::QsaAttention {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    o_weight,
+                    q_norm_weight,
+                    k_norm_weight,
+                    indexer_q_weight,
+                    indexer_k_weight,
+                    indexer_q_norm_weight,
+                    indexer_k_norm_weight,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    gated_q,
+                    indexer_heads,
+                    indexer_head_dim,
+                    indexer_compress_ratio,
+                    ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_q_heads == 0
+                        || *num_kv_heads == 0
+                        || *head_dim == 0
+                        || !num_q_heads.is_multiple_of(*num_kv_heads)
+                        || *indexer_heads == 0
+                        || *indexer_head_dim == 0
+                        || *indexer_compress_ratio == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid QSA geometry q={num_q_heads}, kv={num_kv_heads}, hd={head_dim}, idx_h={indexer_heads}, idx_d={indexer_head_dim}, ratio={indexer_compress_ratio}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let q_rows =
+                        (if *gated_q { 2 } else { 1 }) * num_q_heads * head_dim;
+                    let kv_rows = num_kv_heads * head_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, q_rows, h),
+                        ("k", k_weight, kv_rows, h),
+                        ("v", v_weight, kv_rows, h),
+                        ("o", o_weight, h, num_q_heads * head_dim),
+                        (
+                            "indexer_q",
+                            indexer_q_weight,
+                            indexer_heads * indexer_head_dim,
+                            h,
+                        ),
+                        ("indexer_k", indexer_k_weight, *indexer_head_dim, h),
+                    ] {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("q_norm", q_norm_weight, *head_dim),
+                        ("k_norm", k_norm_weight, *head_dim),
+                        ("indexer_q_norm", indexer_q_norm_weight, *indexer_head_dim),
+                        ("indexer_k_norm", indexer_k_norm_weight, *indexer_head_dim),
+                    ] {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::GdpBlock {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    o_weight,
+                    q_conv_weight,
+                    k_conv_weight,
+                    v_conv_weight,
+                    gate_weight,
+                    beta_weight,
+                    decay_weight,
+                    a_log_weight,
+                    dt_bias_weight,
+                    norm_weight,
+                    qk_heads,
+                    v_heads,
+                    qk_head_dim,
+                    v_head_dim,
+                    conv_kernel,
+                    num_householder,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    if *qk_heads == 0
+                        || *v_heads == 0
+                        || *qk_head_dim == 0
+                        || *v_head_dim == 0
+                        || *conv_kernel < 2
+                        || *num_householder == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid GDP geometry qk_heads={qk_heads}, v_heads={v_heads}, qk_head_dim={qk_head_dim}, v_head_dim={v_head_dim}, conv_kernel={conv_kernel}, num_householder={num_householder}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let q_dim = qk_heads * qk_head_dim;
+                    let k_dim = num_householder * q_dim;
+                    let o_dim = v_heads * v_head_dim;
+                    let v_dim = num_householder * o_dim;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, q_dim, h),
+                        ("k", k_weight, k_dim, h),
+                        ("v", v_weight, v_dim, h),
+                        ("o", o_weight, h, o_dim),
+                        ("gate", gate_weight, o_dim, h),
+                        ("beta", beta_weight, num_householder * v_heads, h),
+                        ("decay", decay_weight, *v_heads, h),
+                    ] {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("q_conv", q_conv_weight, q_dim * conv_kernel),
+                        ("k_conv", k_conv_weight, k_dim * conv_kernel),
+                        ("v_conv", v_conv_weight, v_dim * conv_kernel),
+                        ("a_log", a_log_weight, *v_heads),
+                        ("dt_bias", dt_bias_weight, *v_heads),
+                        ("norm", norm_weight, o_dim),
+                    ] {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::DsaAttention {
+                    q_weight,
+                    k_weight,
+                    v_weight,
+                    o_weight,
+                    indexer_q_weight,
+                    indexer_k_weight,
+                    indexer_weights_proj,
+                    indexer_q_norm_weight,
+                    indexer_q_norm_bias,
+                    indexer_k_norm_weight,
+                    indexer_k_norm_bias,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    indexer_heads,
+                    indexer_dim,
+                    top_k,
+                    ..
+                } => {
+                    num_kv_layers += 1;
+                    if *num_q_heads == 0
+                        || *num_kv_heads == 0
+                        || *head_dim == 0
+                        || !num_q_heads.is_multiple_of(*num_kv_heads)
+                        || *indexer_heads == 0
+                        || *indexer_dim == 0
+                        || *top_k == 0
+                    {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid DSA geometry q={num_q_heads}, kv={num_kv_heads}, hd={head_dim}, idx_h={indexer_heads}, idx_d={indexer_dim}, top_k={top_k}"
+                            ),
+                        });
+                        continue;
+                    }
+                    for (tag, tpl, out_f, in_f) in [
+                        ("q", q_weight, num_q_heads * head_dim, h),
+                        ("k", k_weight, num_kv_heads * head_dim, h),
+                        ("v", v_weight, num_kv_heads * head_dim, h),
+                        ("o", o_weight, h, num_q_heads * head_dim),
+                        (
+                            "indexer_q",
+                            indexer_q_weight,
+                            indexer_heads * indexer_dim,
+                            h,
+                        ),
+                        ("indexer_k", indexer_k_weight, *indexer_dim, h),
+                        ("indexer_weights", indexer_weights_proj, *indexer_heads, h),
+                    ] {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("indexer_q_norm_w", indexer_q_norm_weight, h),
+                        ("indexer_q_norm_b", indexer_q_norm_bias, h),
+                        ("indexer_k_norm_w", indexer_k_norm_weight, *indexer_dim),
+                        ("indexer_k_norm_b", indexer_k_norm_bias, *indexer_dim),
+                    ] {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::ShortConv {
+                    weight,
+                    proj_weight,
+                    channels,
+                    kernel_size,
+                    ..
+                } => {
+                    if *channels == 0 || *kernel_size < 2 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid short_conv geometry channels={channels}, kernel_size={kernel_size}"
+                            ),
+                        });
+                        continue;
+                    }
+                    check_gguf_float(
+                        gguf,
+                        &format!("{ctx}.weight"),
+                        &expand_layer_template(weight, layer),
+                        channels * kernel_size,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                    if let Some(pw) = proj_weight {
+                        check_gguf_tensor_consumed(
+                            gguf,
+                            &format!("{ctx}.proj"),
+                            &expand_layer_template(pw, layer),
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
+                GraphOp::AttnResMix { query_weight, block_size, hidden_size, .. } => {
+                    if *block_size == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "attn_res_mix.block_size must be > 0".into(),
+                        });
+                    }
+                    let q_len = if *hidden_size > 0 { *hidden_size } else { h };
+                    check_gguf_float(
+                        gguf,
+                        &format!("{ctx}.query"),
+                        &expand_layer_template(query_weight, layer),
+                        q_len,
+                        &mut consumed,
+                        &mut errors,
+                    );
+                }
+                GraphOp::PerLayerEmbedding {
+                    table_weight,
+                    key_weight,
+                    value_weight,
+                    norm_key_weight,
+                    norm_query_weight,
+                    norm_conv_weight,
+                    conv_weight,
+                    embed_dim,
+                    ..
+                } => {
+                    if *embed_dim == 0 {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx.clone(),
+                            message: "per_layer_embedding.embed_dim must be > 0".into(),
+                        });
+                    }
+                    for (tag, opt) in [
+                        ("table", table_weight),
+                        ("key", key_weight),
+                        ("value", value_weight),
+                        ("norm_key", norm_key_weight),
+                        ("norm_query", norm_query_weight),
+                        ("norm_conv", norm_conv_weight),
+                        ("conv", conv_weight),
+                    ] {
+                        if let Some(tpl) = opt {
+                            check_gguf_tensor_consumed(
+                                gguf,
+                                &format!("{ctx}.{tag}"),
+                                &expand_layer_template(tpl, layer),
+                                &mut consumed,
+                                &mut errors,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1407,6 +2689,30 @@ fn validate_dims(spec: &ModelGraphSpec, errors: &mut Vec<ValidationError>) {
                 spec.rope.partial_rotary_factor
             ),
         });
+    }
+    match &spec.stream_topology {
+        StreamTopology::SingleStream => {}
+        StreamTopology::HyperConnect { streams } => {
+            if *streams == 0 {
+                errors.push(ValidationError::InvalidDims {
+                    message: "stream_topology.hyper_connect.streams must be > 0".into(),
+                });
+            }
+        }
+        StreamTopology::WideResidual { streams, .. } => {
+            if *streams == 0 {
+                errors.push(ValidationError::InvalidDims {
+                    message: "stream_topology.wide_residual.streams must be > 0".into(),
+                });
+            }
+        }
+        StreamTopology::LoopAttnRes { num_blocks, visit_schedule } => {
+            if *num_blocks == 0 || visit_schedule.is_empty() {
+                errors.push(ValidationError::InvalidDims {
+                    message: "stream_topology.loop_attn_res requires num_blocks > 0 and non-empty visit_schedule".into(),
+                });
+            }
+        }
     }
 }
 
@@ -1603,6 +2909,43 @@ fn check_template_ssa(
                 );
                 env.insert(output.clone(), hidden_size);
             }
+            GraphOp::HyperConnect { input, output, .. } => {
+                if let Some(w) =
+                    require_act(&env, tpl_name, idx, op_name, input, None, errors)
+                {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::MlaAttention { input, output, .. }
+            | GraphOp::KdaBlock { input, output, .. }
+            | GraphOp::QsaAttention { input, output, .. }
+            | GraphOp::GdpBlock { input, output, .. }
+            | GraphOp::DsaAttention { input, output, .. }
+            | GraphOp::AttnResMix { input, output, .. }
+            | GraphOp::PerLayerEmbedding { input, output, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    input,
+                    Some(hidden_size),
+                    errors,
+                );
+                env.insert(output.clone(), hidden_size);
+            }
+            GraphOp::ShortConv { input, output, channels, .. } => {
+                require_act(
+                    &env,
+                    tpl_name,
+                    idx,
+                    op_name,
+                    input,
+                    Some(*channels),
+                    errors,
+                );
+                env.insert(output.clone(), *channels);
+            }
         }
     }
 
@@ -1710,8 +3053,23 @@ fn infer_op_input_width(
                     env.insert(output.clone(), w);
                 }
             }
-            GraphOp::MoeBlock { output, .. } => {
+            GraphOp::MoeBlock { output, .. }
+            | GraphOp::MlaAttention { output, .. }
+            | GraphOp::KdaBlock { output, .. }
+            | GraphOp::QsaAttention { output, .. }
+            | GraphOp::GdpBlock { output, .. }
+            | GraphOp::DsaAttention { output, .. }
+            | GraphOp::AttnResMix { output, .. }
+            | GraphOp::PerLayerEmbedding { output, .. } => {
                 env.insert(output.clone(), hidden_size);
+            }
+            GraphOp::HyperConnect { input, output, .. } => {
+                if let Some(&w) = env.get(input) {
+                    env.insert(output.clone(), w);
+                }
+            }
+            GraphOp::ShortConv { output, channels, .. } => {
+                env.insert(output.clone(), *channels);
             }
             GraphOp::Rope { .. } | GraphOp::QkNorm { .. } => {}
         }
@@ -2039,12 +3397,15 @@ fn check_linear_or_bf16(
         Some(storage)
     } else {
         consumed.insert(w_name.clone());
-        if !matches!(wm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16) {
+        if !matches!(
+            wm.dtype,
+            SafetensorsDType::BF16 | SafetensorsDType::F16 | SafetensorsDType::F32
+        ) {
             errors.push(ValidationError::DTypeMismatch {
                 context: ctx.into(),
                 name: w_name.clone(),
                 found: format!("{:?}", wm.dtype),
-                expected: "BF16 | F16 (or U32 with .scales/.biases)".into(),
+                expected: "BF16 | F16 | F32 (or U32 with .scales/.biases)".into(),
             });
             return None;
         }
@@ -2098,6 +3459,52 @@ fn group_unconsumed_patterns(names: &[String]) -> Vec<String> {
     out
 }
 
+fn check_ckpt_tensor_consumed(
+    ckpt: &Checkpoint,
+    ctx: &str,
+    name: &str,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    if ckpt.meta(name).is_some() {
+        consumed.insert(name.to_string());
+        return;
+    }
+    let base = strip_weight_suffix(name);
+    let mut found = false;
+    for suffix in [".weight", ".scales", ".biases"] {
+        let cand = format!("{base}{suffix}");
+        if ckpt.meta(&cand).is_some() {
+            consumed.insert(cand);
+            found = true;
+        }
+    }
+    if !found {
+        errors.push(ValidationError::MissingTensor {
+            context: ctx.into(),
+            name: name.into(),
+        });
+    }
+}
+
+fn check_gguf_tensor_consumed(
+    gguf: &Gguf,
+    ctx: &str,
+    name: &str,
+    consumed: &mut BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let resolved = resolve_gguf_tensor_name(gguf, name);
+    if gguf.tensor(&resolved).is_some() {
+        consumed.insert(resolved);
+    } else {
+        errors.push(ValidationError::MissingTensor {
+            context: ctx.into(),
+            name: resolved,
+        });
+    }
+}
+
 fn op_tag(op: &GraphOp) -> &'static str {
     match op {
         GraphOp::RmsNorm { .. } => "rms_norm",
@@ -2115,5 +3522,14 @@ fn op_tag(op: &GraphOp) -> &'static str {
         GraphOp::Add { .. } => "add",
         GraphOp::Scale { .. } => "scale",
         GraphOp::MoeBlock { .. } => "moe_block",
+        GraphOp::HyperConnect { .. } => "hyper_connect",
+        GraphOp::MlaAttention { .. } => "mla_attention",
+        GraphOp::KdaBlock { .. } => "kda_block",
+        GraphOp::QsaAttention { .. } => "qsa_attention",
+        GraphOp::GdpBlock { .. } => "gdp_block",
+        GraphOp::DsaAttention { .. } => "dsa_attention",
+        GraphOp::ShortConv { .. } => "short_conv",
+        GraphOp::AttnResMix { .. } => "attn_res_mix",
+        GraphOp::PerLayerEmbedding { .. } => "per_layer_embedding",
     }
 }

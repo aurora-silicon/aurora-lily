@@ -12,7 +12,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::graph_ir::spec::{
-    EmbeddingsSpec, GraphOp, ModelDims, ModelGraphSpec, RopeSpec, SCHEMA_VERSION,
+    EmbeddingsSpec, GraphOp, HcOpKind, ModelDims, ModelGraphSpec, RopeSpec,
+    SCHEMA_VERSION, StreamTopology,
 };
 use crate::safetensors::Checkpoint;
 
@@ -22,125 +23,241 @@ const MISTRAL5_NANO_PATTERN: &str =
 
 /// Builds a [`ModelGraphSpec`] for Mistral 5 Nano Preview's 72-layer hybrid
 /// topology (`M` = GDP, `-` = dense squared-ReLU tanh-clamped FFN, `*` = DSA
-/// sparse NoPE attention, `E` = routed MoE + shared expert).
-///
-/// Mistral 5 Nano's production engine continues to use its specialized
-/// MXFP4/GDP/DSA/wide-residual kernel path; this spec captures the exact
-/// architecture schedule and dense squared-ReLU sub-block names for validation
-/// and future graph-IR migration.
+/// sparse NoPE attention, `E` = routed MoE + shared expert folded into the
+/// preceding mixer block) with 3-stream wide residuals.
 pub fn mistral5_nano_spec() -> ModelGraphSpec {
     let h = 3072;
     let ff = 12288;
+    let shared_ff = 4096;
     let nq = 16;
     let nkv = 1;
     let hd = 256;
     let eps = 1e-5;
+    let streams = 3;
 
-    let dense_ffn = |ops: &mut Vec<GraphOp>| {
-        ops.push(GraphOp::RmsNorm {
+    let push_wr_read = |ops: &mut Vec<GraphOp>, side: &str, out_name: &str| {
+        ops.push(GraphOp::HyperConnect {
+            kind: HcOpKind::Read,
             input: "x".into(),
-            output: "h".into(),
-            weight: "layers.{layer}.ffn_norm.weight".into(),
-            eps,
+            output: out_name.into(),
+            streams,
+            weights: vec![format!("layers.{{layer}}.{side}_connection.reader.read_logit")],
+            norm_weight: Some(format!("layers.{{layer}}.{side}_norm.weight")),
+            low_rank: None,
+            sinkhorn_iters: None,
+            eps: Some(eps),
             zero_centered: false,
-        });
-        ops.push(GraphOp::Linear {
-            input: "h".into(),
-            output: "ff".into(),
-            weight: "layers.{layer}.ffn.ffn.w1".into(),
-            bias: None,
-            out_features: ff,
-            in_features: h,
-        });
-        ops.push(GraphOp::SquaredRelu {
-            input: "ff".into(),
-            output: "act".into(),
-            tanh_clamp_scale: Some(16.0),
-        });
-        ops.push(GraphOp::Linear {
-            input: "act".into(),
-            output: "ffn_out".into(),
-            weight: "layers.{layer}.ffn.ffn.w2".into(),
-            bias: None,
-            out_features: h,
-            in_features: ff,
-        });
-        ops.push(GraphOp::Add {
-            a: "x".into(),
-            b: "ffn_out".into(),
-            output: "x".into(),
+            retention_weight: None,
         });
     };
 
-    let mut dense_ops = Vec::new();
-    dense_ffn(&mut dense_ops);
-
-    let attn_dense_ops = vec![
-        GraphOp::RmsNorm {
-            input: "x".into(),
-            output: "h".into(),
-            weight: "layers.{layer}.attention_norm.weight".into(),
-            eps,
+    let push_wr_inject = |ops: &mut Vec<GraphOp>, side: &str, in_name: &str| {
+        ops.push(GraphOp::HyperConnect {
+            kind: HcOpKind::Inject,
+            input: in_name.into(),
+            output: "x".into(),
+            streams,
+            weights: vec![format!(
+                "layers.{{layer}}.{side}_connection.writer.write_logit"
+            )],
+            norm_weight: None,
+            low_rank: None,
+            sinkhorn_iters: None,
+            eps: None,
             zero_centered: false,
-        },
-        GraphOp::Linear {
+            retention_weight: Some(format!(
+                "layers.{{layer}}.{side}_connection.writer.discount.retention_logit"
+            )),
+        });
+    };
+
+    let push_gdp = |ops: &mut Vec<GraphOp>| {
+        push_wr_read(ops, "attention", "h");
+        ops.push(GraphOp::GdpBlock {
             input: "h".into(),
-            output: "q".into(),
-            weight: "layers.{layer}.attention.wq".into(),
-            bias: None,
-            out_features: nq * hd,
-            in_features: h,
-        },
-        GraphOp::Linear {
-            input: "h".into(),
-            output: "k".into(),
-            weight: "layers.{layer}.attention.wk".into(),
-            bias: None,
-            out_features: nkv * hd,
-            in_features: h,
-        },
-        GraphOp::Linear {
-            input: "h".into(),
-            output: "v".into(),
-            weight: "layers.{layer}.attention.wv".into(),
-            bias: None,
-            out_features: nkv * hd,
-            in_features: h,
-        },
-        GraphOp::GqaAttention {
-            q: "q".into(),
-            k: "k".into(),
-            v: "v".into(),
             output: "attn".into(),
+            q_weight: "layers.{layer}.attention.wq".into(),
+            k_weight: "layers.{layer}.attention.wk".into(),
+            v_weight: "layers.{layer}.attention.wv".into(),
+            o_weight: "layers.{layer}.attention.wo".into(),
+            q_conv_weight: "layers.{layer}.attention.q_conv1d.weight".into(),
+            k_conv_weight: "layers.{layer}.attention.k_conv1d.weight".into(),
+            v_conv_weight: "layers.{layer}.attention.v_conv1d.weight".into(),
+            gate_weight: "layers.{layer}.attention.wo_gate".into(),
+            beta_weight: "layers.{layer}.attention.w_beta".into(),
+            decay_weight: "layers.{layer}.attention.w_decay".into(),
+            a_log_weight: "layers.{layer}.attention.decay.A_log".into(),
+            dt_bias_weight: "layers.{layer}.attention.decay.dt_bias".into(),
+            norm_weight: "layers.{layer}.attention.o_norm.weight".into(),
+            qk_heads: 24,
+            v_heads: 24,
+            qk_head_dim: 128,
+            v_head_dim: 64,
+            conv_kernel: 4,
+            num_householder: 3,
+            eps,
+        });
+        push_wr_inject(ops, "attention", "attn");
+    };
+
+    let push_dsa = |ops: &mut Vec<GraphOp>| {
+        push_wr_read(ops, "attention", "h");
+        ops.push(GraphOp::DsaAttention {
+            input: "h".into(),
+            output: "attn".into(),
+            q_weight: "layers.{layer}.attention.wq".into(),
+            k_weight: "layers.{layer}.attention.wk".into(),
+            v_weight: "layers.{layer}.attention.wv".into(),
+            o_weight: "layers.{layer}.attention.wo".into(),
+            indexer_q_weight: "layers.{layer}.attention.indexer.wq_b".into(),
+            indexer_k_weight: "layers.{layer}.attention.indexer.wk".into(),
+            indexer_weights_proj: "layers.{layer}.attention.indexer.weights_proj".into(),
+            indexer_q_norm_weight: "layers.{layer}.attention.indexer.q_input_norm.weight".into(),
+            indexer_q_norm_bias: "layers.{layer}.attention.indexer.q_input_norm.bias".into(),
+            indexer_k_norm_weight: "layers.{layer}.attention.indexer.k_norm.weight".into(),
+            indexer_k_norm_bias: "layers.{layer}.attention.indexer.k_norm.bias".into(),
             num_q_heads: nq,
             num_kv_heads: nkv,
             head_dim: hd,
-            scale: None,
-            sliding_window: None,
-            logit_softcap: None,
-            gate: None,
-            kv_source_layer: None,
-        },
-        GraphOp::Linear {
-            input: "attn".into(),
-            output: "o".into(),
-            weight: "layers.{layer}.attention.wo".into(),
+            indexer_heads: 4,
+            indexer_dim: 128,
+            top_k: 2048,
+            eps: 1e-6,
+        });
+        push_wr_inject(ops, "attention", "attn");
+    };
+
+    let push_concurrent_moe = |ops: &mut Vec<GraphOp>| {
+        ops.push(GraphOp::HyperConnect {
+            kind: HcOpKind::Pre2,
+            input: "x".into(),
+            output: "moe_in".into(),
+            streams,
+            weights: vec!["layers.{layer}.shortcut_moe_reader.read_logit".into()],
+            norm_weight: Some("layers.{layer}.shortcut_moe_pre_norm.weight".into()),
+            low_rank: None,
+            sinkhorn_iters: None,
+            eps: Some(eps),
+            zero_centered: false,
+            retention_weight: None,
+        });
+        ops.push(GraphOp::MoeBlock {
+            input: "moe_in".into(),
+            output: "moe_out".into(),
+            router_weight: "layers.{layer}.gate".into(),
+            gate_weight: "layers.{layer}.routed_expert_down_proj".into(),
+            up_weight: "layers.{layer}.routed_expert_norm".into(),
+            gate_up_weight: None,
+            down_weight: "layers.{layer}.routed_expert_up_proj".into(),
+            num_experts: 512,
+            top_k: 10,
+            intermediate_size: 4096,
+            norm_topk_prob: true,
+            gelu: false,
+            router_scale_weight: None,
+            expert_scale_weight: None,
+            shared_gate_weight: None,
+            shared_up_weight: None,
+            shared_down_weight: None,
+            shared_expert_gate: None,
+            situ: false,
+            concurrent_shortcut: true,
+            routed_scaling_factor: Some(3.16),
+        });
+        push_wr_read(ops, "ffn", "ffn_in");
+        ops.push(GraphOp::Linear {
+            input: "ffn_in".into(),
+            output: "sh_ff".into(),
+            weight: "layers.{layer}.shared_experts.w1".into(),
+            bias: None,
+            out_features: shared_ff,
+            in_features: h,
+        });
+        ops.push(GraphOp::SquaredRelu {
+            input: "sh_ff".into(),
+            output: "sh_act".into(),
+            tanh_clamp_scale: Some(16.0),
+        });
+        ops.push(GraphOp::Linear {
+            input: "sh_act".into(),
+            output: "sh_out".into(),
+            weight: "layers.{layer}.shared_experts.w2".into(),
             bias: None,
             out_features: h,
-            in_features: nq * hd,
-        },
-        GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() },
-    ];
+            in_features: shared_ff,
+        });
+        ops.push(GraphOp::Add {
+            a: "sh_out".into(),
+            b: "moe_out".into(),
+            output: "ffn_out".into(),
+        });
+        push_wr_inject(ops, "ffn", "ffn_out");
+    };
+
+    let mut dense_ops = Vec::new();
+    push_wr_read(&mut dense_ops, "ffn", "h");
+    dense_ops.push(GraphOp::Linear {
+        input: "h".into(),
+        output: "ff".into(),
+        weight: "layers.{layer}.ffn.ffn.w1".into(),
+        bias: None,
+        out_features: ff,
+        in_features: h,
+    });
+    dense_ops.push(GraphOp::SquaredRelu {
+        input: "ff".into(),
+        output: "act".into(),
+        tanh_clamp_scale: Some(16.0),
+    });
+    dense_ops.push(GraphOp::Linear {
+        input: "act".into(),
+        output: "ffn_out".into(),
+        weight: "layers.{layer}.ffn.ffn.w2".into(),
+        bias: None,
+        out_features: h,
+        in_features: ff,
+    });
+    push_wr_inject(&mut dense_ops, "ffn", "ffn_out");
+
+    let mut gdp_ops = Vec::new();
+    push_gdp(&mut gdp_ops);
+
+    let mut gdp_moe_ops = Vec::new();
+    push_gdp(&mut gdp_moe_ops);
+    push_concurrent_moe(&mut gdp_moe_ops);
+
+    let mut dsa_ops = Vec::new();
+    push_dsa(&mut dsa_ops);
+
+    let mut dsa_moe_ops = Vec::new();
+    push_dsa(&mut dsa_moe_ops);
+    push_concurrent_moe(&mut dsa_moe_ops);
 
     let mut layer_templates = BTreeMap::new();
     layer_templates.insert("dense_ffn".into(), dense_ops);
-    layer_templates.insert("sparse_nope_attn".into(), attn_dense_ops);
+    layer_templates.insert("gdp".into(), gdp_ops);
+    layer_templates.insert("gdp_moe".into(), gdp_moe_ops);
+    layer_templates.insert("dsa".into(), dsa_ops);
+    layer_templates.insert("dsa_moe".into(), dsa_moe_ops);
+    // In Mistral 5 Nano checkpoints, each `E` position is owned by the preceding
+    // mixer block (`layers.{i - 1}.*`).
+    layer_templates.insert("moe_companion".into(), Vec::new());
 
-    let layer_schedule: Vec<String> = MISTRAL5_NANO_PATTERN
-        .chars()
-        .map(|c| match c {
-            '*' => "sparse_nope_attn".into(),
-            _ => "dense_ffn".into(),
+    let pat = MISTRAL5_NANO_PATTERN.as_bytes();
+    let layer_schedule: Vec<String> = pat
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let has_moe = pat.get(i + 1) == Some(&b'E');
+            match (c, has_moe) {
+                (b'M', true) => "gdp_moe".into(),
+                (b'M', false) => "gdp".into(),
+                (b'*', true) => "dsa_moe".into(),
+                (b'*', false) => "dsa".into(),
+                (b'-', _) => "dense_ffn".into(),
+                (b'E', _) => "moe_companion".into(),
+                _ => "dense_ffn".into(),
+            }
         })
         .collect();
     let num_layers = layer_schedule.len();
@@ -177,6 +294,7 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
             embed_scale: None,
             embed_norm_eps: None,
         },
+        stream_topology: StreamTopology::WideResidual { streams, fp32_block0: true },
         skip_prefixes: vec!["mtp_layers.".into(), "mtp_".into()],
         layer_templates,
         layer_schedule,
@@ -384,6 +502,9 @@ pub fn qwen36_mlx_spec_from_config(
                     .then(|| format!("{layer_prefix}mlp.shared_expert.down_proj")),
                 shared_expert_gate: (has_shared && has_shared_expert_gate)
                     .then(|| format!("{layer_prefix}mlp.shared_expert_gate")),
+                situ: false,
+                concurrent_shortcut: false,
+                routed_scaling_factor: None,
             });
         } else {
             ops.push(GraphOp::Linear {
@@ -451,6 +572,7 @@ pub fn qwen36_mlx_spec_from_config(
             eps,
             ssm_a_is_neg_exp: false,
             tiled_key_heads: false,
+            gate_sigmoid: false,
         },
         GraphOp::Add { a: "x".into(), b: "gdn_out".into(), output: "x".into() },
     ];
@@ -530,6 +652,10 @@ pub fn qwen36_mlx_spec_from_config(
             logit_softcap: None,
             gate: Some("q_gate".into()),
             kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -588,6 +714,7 @@ pub fn qwen36_mlx_spec_from_config(
             .iter()
             .map(|&p| p.to_string())
             .collect(),
+        stream_topology: StreamTopology::SingleStream,
         layer_templates,
         layer_schedule,
     }
@@ -689,6 +816,9 @@ fn qwen36_spec_inner(
                     .then(|| "blk.{layer}.ffn_down_shexp".into()),
                 shared_expert_gate: (cfg.ff_shared > 0)
                     .then(|| "blk.{layer}.ffn_gate_inp_shexp".into()),
+                situ: false,
+                concurrent_shortcut: false,
+                routed_scaling_factor: None,
             });
         } else {
             ops.push(GraphOp::Linear {
@@ -755,6 +885,7 @@ fn qwen36_spec_inner(
             eps,
             ssm_a_is_neg_exp: gguf_gdn_layout,
             tiled_key_heads: gguf_gdn_layout,
+            gate_sigmoid: false,
         },
         GraphOp::Add { a: "x".into(), b: "gdn_out".into(), output: "x".into() },
     ];
@@ -838,6 +969,10 @@ fn qwen36_spec_inner(
             logit_softcap: None,
             gate: gated_q_attn.then(|| "q_gate".into()),
             kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         },
         GraphOp::Linear {
             input: "attn".into(),
@@ -896,6 +1031,7 @@ fn qwen36_spec_inner(
             embed_scale: None,
             embed_norm_eps: None,
         },
+        stream_topology: StreamTopology::SingleStream,
         skip_prefixes: vec![],
         layer_templates,
         layer_schedule,
@@ -1074,6 +1210,10 @@ fn gemma4_spec_inner(
             logit_softcap: None,
             gate: None,
             kv_source_layer: kv_src,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         });
         ops.push(GraphOp::Linear {
             input: "attn".into(),
@@ -1161,6 +1301,9 @@ fn gemma4_spec_inner(
                 shared_up_weight: None,
                 shared_down_weight: None,
                 shared_expert_gate: None,
+                situ: false,
+                concurrent_shortcut: false,
+                routed_scaling_factor: None,
             });
             ops.push(GraphOp::RmsNorm {
                 input: "m2".into(),
@@ -1245,6 +1388,7 @@ fn gemma4_spec_inner(
             embed_scale: Some((h as f32).sqrt()),
             embed_norm_eps: None,
         },
+        stream_topology: StreamTopology::SingleStream,
         skip_prefixes: vec![],
         layer_templates,
         layer_schedule,
@@ -1363,6 +1507,10 @@ pub fn glimmer_spec_from_dims(
             logit_softcap: None,
             gate: Some("attn_gate".into()),
             kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
         });
         ops.push(GraphOp::Linear {
             input: "attn".into(),
@@ -1470,35 +1618,266 @@ pub fn glimmer_spec_from_dims(
             embed_scale: None,
             embed_norm_eps: Some(eps),
         },
+        stream_topology: StreamTopology::SingleStream,
         skip_prefixes: vec![],
         layer_templates,
         layer_schedule,
     }
 }
 
-/// Builds a [`ModelGraphSpec`] metadata descriptor from a GLM 5.3 Flash
+/// Builds a declarative [`ModelGraphSpec`] from a GLM 5.3 Flash
 /// [`crate::glm53::config::Config`] (GGUF `glm5-next` or oMLX `glm5_next`).
 ///
-/// The trunk executes on `Glm53GraphExec`; `num_layers` covers the trunk
-/// blocks (`cfg.n_trunk`) and `skip_prefixes` excludes the trailing MTP block
-/// when present.
+/// Each trunk layer emits full hyper-connection read/inject ops, either
+/// [`GraphOp::KdaBlock`] or [`GraphOp::MlaAttention`] (with pooled indexer),
+/// and either dense SwiGLU or routed [`GraphOp::MoeBlock`] + shared expert.
+/// `num_layers` covers the trunk blocks (`cfg.n_trunk`) and `skip_prefixes`
+/// excludes the trailing MTP block when present.
 pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphSpec {
+    let h = cfg.hidden;
+    let eps = cfg.rms_eps;
     let mut eos_token_ids = Vec::with_capacity(3);
     for id in [cfg.eos, cfg.eot, cfg.eom] {
         if !eos_token_ids.contains(&id) {
             eos_token_ids.push(id);
         }
     }
+    let build_layer = |kind: crate::glm53::config::LayerKind, is_moe: bool| {
+        let mut ops = vec![
+            GraphOp::HyperConnect {
+                kind: HcOpKind::Read,
+                input: "x".into(),
+                output: "hc_attn_in".into(),
+                streams: cfg.n_hc,
+                weights: vec![
+                    "blk.{layer}.hc_attn_fn.weight".into(),
+                    "blk.{layer}.hc_attn_scale.weight".into(),
+                    "blk.{layer}.hc_attn_base.weight".into(),
+                ],
+                norm_weight: None,
+                low_rank: None,
+                sinkhorn_iters: Some(cfg.sinkhorn_iters),
+                eps: Some(cfg.hc_eps),
+                zero_centered: false,
+                retention_weight: None,
+            },
+            GraphOp::RmsNorm {
+                input: "hc_attn_in".into(),
+                output: "attn_norm".into(),
+                weight: "blk.{layer}.attn_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            },
+        ];
+        match kind {
+            crate::glm53::config::LayerKind::Kda => ops.push(GraphOp::KdaBlock {
+                input: "attn_norm".into(),
+                output: "attn".into(),
+                q_weight: "blk.{layer}.kda_q.weight".into(),
+                k_weight: "blk.{layer}.kda_k.weight".into(),
+                v_weight: "blk.{layer}.kda_v.weight".into(),
+                f_a_weight: "blk.{layer}.kda_f_a.weight".into(),
+                f_b_weight: "blk.{layer}.kda_f_b.weight".into(),
+                beta_weight: "blk.{layer}.kda_beta.weight".into(),
+                g_a_weight: "blk.{layer}.kda_g_a.weight".into(),
+                g_b_weight: "blk.{layer}.kda_g_b.weight".into(),
+                out_weight: "blk.{layer}.kda_output.weight".into(),
+                q_conv_weight: "blk.{layer}.kda_q_conv.weight".into(),
+                k_conv_weight: "blk.{layer}.kda_k_conv.weight".into(),
+                v_conv_weight: "blk.{layer}.kda_v_conv.weight".into(),
+                a_log_weight: "blk.{layer}.kda_a_log.weight".into(),
+                dt_bias_weight: "blk.{layer}.kda_dt_bias.weight".into(),
+                norm_weight: "blk.{layer}.kda_o_norm.weight".into(),
+                heads: cfg.kda_heads,
+                head_dim: cfg.kda_dim,
+                conv_kernel: cfg.kda_conv,
+                gate_lower_bound: cfg.kda_gate_lower_bound,
+                eps,
+            }),
+            crate::glm53::config::LayerKind::Dsa => {
+                let mut indexer_weights = BTreeMap::new();
+                indexer_weights
+                    .insert("q_b".into(), "blk.{layer}.indexer.attn_q_b.weight".into());
+                indexer_weights
+                    .insert("k".into(), "blk.{layer}.indexer.attn_k.weight".into());
+                indexer_weights
+                    .insert("proj".into(), "blk.{layer}.indexer.proj.weight".into());
+                indexer_weights.insert(
+                    "pool_gate".into(),
+                    "blk.{layer}.indexer.pool_gate.weight".into(),
+                );
+                indexer_weights.insert(
+                    "k_norm_weight".into(),
+                    "blk.{layer}.indexer.k_norm.weight".into(),
+                );
+                indexer_weights.insert(
+                    "k_norm_bias".into(),
+                    "blk.{layer}.indexer.k_norm.bias".into(),
+                );
+                indexer_weights.insert(
+                    "pool_ape".into(),
+                    "blk.{layer}.indexer.pool_ape.weight".into(),
+                );
+                ops.push(GraphOp::MlaAttention {
+                    input: "attn_norm".into(),
+                    output: "attn".into(),
+                    q_a_weight: "blk.{layer}.attn_q_a.weight".into(),
+                    q_a_norm_weight: "blk.{layer}.attn_q_a_norm.weight".into(),
+                    q_b_weight: "blk.{layer}.attn_q_b.weight".into(),
+                    kv_weight: "blk.{layer}.attn_kv_a_mqa.weight".into(),
+                    kv_norm_weight: "blk.{layer}.attn_kv_a_norm.weight".into(),
+                    k_b_weight: Some("blk.{layer}.attn_k_b.weight".into()),
+                    v_b_weight: Some("blk.{layer}.attn_v_b.weight".into()),
+                    out_weight: "blk.{layer}.attn_output.weight".into(),
+                    out_a_weight: None,
+                    sinks_weight: None,
+                    indexer_weights,
+                    compressor_weights: BTreeMap::new(),
+                    num_q_heads: cfg.n_head,
+                    key_dim: cfg.key_dim,
+                    value_dim: cfg.value_dim,
+                    q_lora_rank: cfg.q_lora,
+                    kv_lora_rank: cfg.kv_lora,
+                    o_lora_rank: None,
+                    o_groups: None,
+                    sliding_window: None,
+                    compress_ratio: None,
+                    indexer_heads: Some(cfg.indexer_heads),
+                    indexer_dim: Some(cfg.indexer_dim),
+                    indexer_top_k: Some(cfg.indexer_top_k),
+                    indexer_pool: Some(cfg.indexer_pool),
+                    eps,
+                });
+            }
+        }
+        ops.push(GraphOp::HyperConnect {
+            kind: HcOpKind::Inject,
+            input: "attn".into(),
+            output: "x".into(),
+            streams: cfg.n_hc,
+            weights: vec![
+                "blk.{layer}.hc_attn_fn.weight".into(),
+                "blk.{layer}.hc_attn_scale.weight".into(),
+                "blk.{layer}.hc_attn_base.weight".into(),
+            ],
+            norm_weight: None,
+            low_rank: None,
+            sinkhorn_iters: Some(cfg.sinkhorn_iters),
+            eps: Some(cfg.hc_eps),
+            zero_centered: false,
+            retention_weight: None,
+        });
+        ops.push(GraphOp::HyperConnect {
+            kind: HcOpKind::Pre2,
+            input: "x".into(),
+            output: "hc_ffn_in".into(),
+            streams: cfg.n_hc,
+            weights: vec![
+                "blk.{layer}.hc_ffn_fn.weight".into(),
+                "blk.{layer}.hc_ffn_scale.weight".into(),
+                "blk.{layer}.hc_ffn_base.weight".into(),
+            ],
+            norm_weight: None,
+            low_rank: None,
+            sinkhorn_iters: Some(cfg.sinkhorn_iters),
+            eps: Some(cfg.hc_eps),
+            zero_centered: false,
+            retention_weight: None,
+        });
+        ops.push(GraphOp::RmsNorm {
+            input: "hc_ffn_in".into(),
+            output: "ffn_norm".into(),
+            weight: "blk.{layer}.ffn_norm.weight".into(),
+            eps,
+            zero_centered: false,
+        });
+        if is_moe {
+            ops.push(GraphOp::MoeBlock {
+                input: "ffn_norm".into(),
+                output: "ffn_out".into(),
+                router_weight: "blk.{layer}.ffn_gate_inp.weight".into(),
+                gate_weight: "blk.{layer}.ffn_gate_exps.weight".into(),
+                up_weight: "blk.{layer}.ffn_up_exps.weight".into(),
+                gate_up_weight: None,
+                down_weight: "blk.{layer}.ffn_down_exps.weight".into(),
+                num_experts: cfg.n_expert,
+                top_k: cfg.n_expert_used,
+                intermediate_size: cfg.ff_expert,
+                norm_topk_prob: true,
+                gelu: false,
+                router_scale_weight: None,
+                expert_scale_weight: None,
+                shared_gate_weight: Some("blk.{layer}.ffn_gate_shexp.weight".into()),
+                shared_up_weight: Some("blk.{layer}.ffn_up_shexp.weight".into()),
+                shared_down_weight: Some("blk.{layer}.ffn_down_shexp.weight".into()),
+                shared_expert_gate: None,
+                situ: false,
+                concurrent_shortcut: false,
+                routed_scaling_factor: Some(cfg.expert_weight_scale),
+            });
+        } else {
+            ops.push(GraphOp::Linear {
+                input: "ffn_norm".into(),
+                output: "gate".into(),
+                weight: "blk.{layer}.ffn_gate.weight".into(),
+                bias: None,
+                out_features: cfg.ff_dense,
+                in_features: h,
+            });
+            ops.push(GraphOp::Linear {
+                input: "ffn_norm".into(),
+                output: "up".into(),
+                weight: "blk.{layer}.ffn_up.weight".into(),
+                bias: None,
+                out_features: cfg.ff_dense,
+                in_features: h,
+            });
+            ops.push(GraphOp::SiluMul {
+                gate: "gate".into(),
+                up: "up".into(),
+                output: "act".into(),
+            });
+            ops.push(GraphOp::Linear {
+                input: "act".into(),
+                output: "ffn_out".into(),
+                weight: "blk.{layer}.ffn_down.weight".into(),
+                bias: None,
+                out_features: h,
+                in_features: cfg.ff_dense,
+            });
+        }
+        ops.push(GraphOp::HyperConnect {
+            kind: HcOpKind::Inject,
+            input: "ffn_out".into(),
+            output: "x".into(),
+            streams: cfg.n_hc,
+            weights: vec![
+                "blk.{layer}.hc_ffn_fn.weight".into(),
+                "blk.{layer}.hc_ffn_scale.weight".into(),
+                "blk.{layer}.hc_ffn_base.weight".into(),
+            ],
+            norm_weight: None,
+            low_rank: None,
+            sinkhorn_iters: Some(cfg.sinkhorn_iters),
+            eps: Some(cfg.hc_eps),
+            zero_centered: false,
+            retention_weight: None,
+        });
+        ops
+    };
     let mut layer_templates = BTreeMap::new();
-    layer_templates.insert("kda".into(), Vec::new());
-    layer_templates.insert("dsa".into(), Vec::new());
-    let layer_schedule: Vec<String> = cfg.kinds[..cfg.n_trunk]
-        .iter()
-        .map(|k| match k {
-            crate::glm53::config::LayerKind::Kda => "kda".into(),
-            crate::glm53::config::LayerKind::Dsa => "dsa".into(),
-        })
-        .collect();
+    let mut layer_schedule = Vec::with_capacity(cfg.n_trunk);
+    for (il, &kind) in cfg.kinds[..cfg.n_trunk].iter().enumerate() {
+        let is_moe = cfg.is_moe(il);
+        let tpl = match (kind, is_moe) {
+            (crate::glm53::config::LayerKind::Kda, true) => "kda",
+            (crate::glm53::config::LayerKind::Kda, false) => "kda_dense",
+            (crate::glm53::config::LayerKind::Dsa, true) => "dsa",
+            (crate::glm53::config::LayerKind::Dsa, false) => "dsa_dense",
+        };
+        layer_templates.entry(tpl.to_string()).or_insert_with(|| build_layer(kind, is_moe));
+        layer_schedule.push(tpl.to_string());
+    }
     let mut skip_prefixes = Vec::new();
     for mtp in cfg.n_trunk..cfg.n_layer {
         skip_prefixes.push(format!("blk.{mtp}."));
@@ -1509,7 +1888,7 @@ pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphS
         arch_family: crate::glm53::config::ARCH.into(),
         dims: ModelDims {
             vocab_size: cfg.vocab,
-            hidden_size: cfg.hidden,
+            hidden_size: h,
             num_layers: cfg.n_trunk,
             num_attention_heads: cfg.n_head,
             num_key_value_heads: 1,
@@ -1519,7 +1898,7 @@ pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphS
             } else {
                 cfg.ff_dense
             },
-            rms_norm_eps: cfg.rms_eps,
+            rms_norm_eps: eps,
             max_position_embeddings: cfg.context_length,
             eos_token_ids,
             tie_word_embeddings: false,
@@ -1539,74 +1918,140 @@ pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphS
             embed_scale: None,
             embed_norm_eps: None,
         },
+        stream_topology: StreamTopology::HyperConnect { streams: cfg.n_hc },
         skip_prefixes,
         layer_templates,
         layer_schedule,
     }
 }
 
-/// Builds a [`ModelGraphSpec`] metadata descriptor from a DeepSeek V4 Flash
+/// Builds a declarative [`ModelGraphSpec`] from a DeepSeek V4 Flash
 /// [`crate::deepseek4::config::Config`] (GGUF `deepseek4` or oMLX
 /// `deepseek_v4`).
 ///
-/// The template entries match the tensor names consumed by
-/// `Ds4GraphExec::extract_layer_names`.
+/// Each layer emits hyper-connection read/inject ops, [`GraphOp::MlaAttention`]
+/// (with compressor and indexer maps on compressed layers), and routed
+/// [`GraphOp::MoeBlock`] + shared expert. Preserves `attn_norm`, `ffn_norm`,
+/// and `MoeBlock` tensor bindings consumed by `Ds4GraphExec::extract_layer_names`.
 pub fn deepseek4_spec_from_config(
     cfg: &crate::deepseek4::config::Config,
 ) -> ModelGraphSpec {
     let h = cfg.hidden;
     let eps = cfg.rms_eps;
-    let make_ops = || {
+    let make_ops = |ratio: usize| {
+        let mut compressor_weights = BTreeMap::new();
+        let mut indexer_weights = BTreeMap::new();
+        if ratio > 0 {
+            for role in ["kv", "gate", "ape", "norm"] {
+                compressor_weights.insert(
+                    role.into(),
+                    format!("blk.{{layer}}.attn_compressor_{role}.weight"),
+                );
+            }
+        }
+        if ratio == 4 {
+            for role in ["kv", "gate", "ape", "norm"] {
+                indexer_weights.insert(
+                    format!("comp_{role}"),
+                    format!("blk.{{layer}}.indexer_compressor_{role}.weight"),
+                );
+            }
+            indexer_weights
+                .insert("q_b".into(), "blk.{layer}.indexer.attn_q_b.weight".into());
+            indexer_weights
+                .insert("proj".into(), "blk.{layer}.indexer.proj.weight".into());
+        }
         vec![
-            GraphOp::RmsNorm {
+            GraphOp::HyperConnect {
+                kind: HcOpKind::Read,
                 input: "x".into(),
+                output: "hc_attn_in".into(),
+                streams: cfg.n_hc,
+                weights: vec![
+                    "blk.{layer}.hc_attn_fn.weight".into(),
+                    "blk.{layer}.hc_attn_scale.weight".into(),
+                    "blk.{layer}.hc_attn_base.weight".into(),
+                ],
+                norm_weight: None,
+                low_rank: None,
+                sinkhorn_iters: Some(cfg.sinkhorn_iters),
+                eps: Some(cfg.hc_eps),
+                zero_centered: false,
+                retention_weight: None,
+            },
+            GraphOp::RmsNorm {
+                input: "hc_attn_in".into(),
                 output: "attn_norm".into(),
                 weight: "blk.{layer}.attn_norm.weight".into(),
                 eps,
                 zero_centered: false,
             },
-            GraphOp::Linear {
+            GraphOp::MlaAttention {
                 input: "attn_norm".into(),
-                output: "q_a".into(),
-                weight: "blk.{layer}.attn_q_a.weight".into(),
-                bias: None,
-                out_features: cfg.q_lora,
-                in_features: h,
+                output: "attn".into(),
+                q_a_weight: "blk.{layer}.attn_q_a.weight".into(),
+                q_a_norm_weight: "blk.{layer}.attn_q_a_norm.weight".into(),
+                q_b_weight: "blk.{layer}.attn_q_b.weight".into(),
+                kv_weight: "blk.{layer}.attn_kv.weight".into(),
+                kv_norm_weight: "blk.{layer}.attn_kv_a_norm.weight".into(),
+                k_b_weight: None,
+                v_b_weight: None,
+                out_weight: "blk.{layer}.attn_output_b.weight".into(),
+                out_a_weight: Some("blk.{layer}.attn_output_a.weight".into()),
+                sinks_weight: Some("blk.{layer}.attn_sinks.weight".into()),
+                indexer_weights,
+                compressor_weights,
+                num_q_heads: cfg.n_head,
+                key_dim: cfg.head_dim,
+                value_dim: cfg.head_dim,
+                q_lora_rank: cfg.q_lora,
+                kv_lora_rank: cfg.head_dim,
+                o_lora_rank: Some(cfg.o_lora),
+                o_groups: Some(cfg.o_groups),
+                sliding_window: Some(cfg.window),
+                compress_ratio: (ratio > 0).then_some(ratio),
+                indexer_heads: (ratio == 4).then_some(cfg.indexer_heads),
+                indexer_dim: (ratio == 4).then_some(cfg.indexer_dim),
+                indexer_top_k: (ratio == 4).then_some(cfg.indexer_top_k),
+                indexer_pool: None,
+                eps,
             },
-            GraphOp::Linear {
-                input: "q_a".into(),
-                output: "q_b".into(),
-                weight: "blk.{layer}.attn_q_b.weight".into(),
-                bias: None,
-                out_features: cfg.n_head * cfg.head_dim,
-                in_features: cfg.q_lora,
-            },
-            GraphOp::Linear {
-                input: "attn_norm".into(),
-                output: "kv".into(),
-                weight: "blk.{layer}.attn_kv.weight".into(),
-                bias: None,
-                out_features: cfg.head_dim,
-                in_features: h,
-            },
-            GraphOp::Linear {
+            GraphOp::HyperConnect {
+                kind: HcOpKind::Inject,
                 input: "attn".into(),
-                output: "out_a".into(),
-                weight: "blk.{layer}.attn_output_a.weight".into(),
-                bias: None,
-                out_features: cfg.o_groups * cfg.o_lora,
-                in_features: cfg.n_head * cfg.head_dim,
+                output: "x".into(),
+                streams: cfg.n_hc,
+                weights: vec![
+                    "blk.{layer}.hc_attn_fn.weight".into(),
+                    "blk.{layer}.hc_attn_scale.weight".into(),
+                    "blk.{layer}.hc_attn_base.weight".into(),
+                ],
+                norm_weight: None,
+                low_rank: None,
+                sinkhorn_iters: Some(cfg.sinkhorn_iters),
+                eps: Some(cfg.hc_eps),
+                zero_centered: false,
+                retention_weight: None,
             },
-            GraphOp::Linear {
-                input: "out_a".into(),
-                output: "out_b".into(),
-                weight: "blk.{layer}.attn_output_b.weight".into(),
-                bias: None,
-                out_features: h,
-                in_features: cfg.o_groups * cfg.o_lora,
+            GraphOp::HyperConnect {
+                kind: HcOpKind::Pre2,
+                input: "x".into(),
+                output: "hc_ffn_in".into(),
+                streams: cfg.n_hc,
+                weights: vec![
+                    "blk.{layer}.hc_ffn_fn.weight".into(),
+                    "blk.{layer}.hc_ffn_scale.weight".into(),
+                    "blk.{layer}.hc_ffn_base.weight".into(),
+                ],
+                norm_weight: None,
+                low_rank: None,
+                sinkhorn_iters: Some(cfg.sinkhorn_iters),
+                eps: Some(cfg.hc_eps),
+                zero_centered: false,
+                retention_weight: None,
             },
             GraphOp::RmsNorm {
-                input: "x".into(),
+                input: "hc_ffn_in".into(),
                 output: "ffn_norm".into(),
                 weight: "blk.{layer}.ffn_norm.weight".into(),
                 eps,
@@ -1631,6 +2076,26 @@ pub fn deepseek4_spec_from_config(
                 shared_up_weight: Some("blk.{layer}.ffn_up_shexp.weight".into()),
                 shared_down_weight: Some("blk.{layer}.ffn_down_shexp.weight".into()),
                 shared_expert_gate: None,
+                situ: false,
+                concurrent_shortcut: false,
+                routed_scaling_factor: Some(cfg.expert_weight_scale),
+            },
+            GraphOp::HyperConnect {
+                kind: HcOpKind::Inject,
+                input: "ffn_out".into(),
+                output: "x".into(),
+                streams: cfg.n_hc,
+                weights: vec![
+                    "blk.{layer}.hc_ffn_fn.weight".into(),
+                    "blk.{layer}.hc_ffn_scale.weight".into(),
+                    "blk.{layer}.hc_ffn_base.weight".into(),
+                ],
+                norm_weight: None,
+                low_rank: None,
+                sinkhorn_iters: Some(cfg.sinkhorn_iters),
+                eps: Some(cfg.hc_eps),
+                zero_centered: false,
+                retention_weight: None,
             },
         ]
     };
@@ -1639,20 +2104,11 @@ pub fn deepseek4_spec_from_config(
     for il in 0..cfg.n_layer {
         let ratio = cfg.compress_ratios.get(il).copied().unwrap_or(0);
         let tpl = match ratio {
-            0 => "window",
-            r => {
-                let name = format!("compress{r}");
-                if !layer_templates.contains_key(&name) {
-                    layer_templates.insert(name.clone(), make_ops());
-                }
-                layer_schedule.push(name);
-                continue;
-            }
+            0 => "window".to_string(),
+            r => format!("compress{r}"),
         };
-        if !layer_templates.contains_key(tpl) {
-            layer_templates.insert(tpl.into(), make_ops());
-        }
-        layer_schedule.push(tpl.into());
+        layer_templates.entry(tpl.clone()).or_insert_with(|| make_ops(ratio));
+        layer_schedule.push(tpl);
     }
     let partial =
         if cfg.head_dim > 0 { cfg.n_rot as f32 / cfg.head_dim as f32 } else { 1.0 };
@@ -1688,17 +2144,19 @@ pub fn deepseek4_spec_from_config(
             embed_scale: None,
             embed_norm_eps: None,
         },
+        stream_topology: StreamTopology::HyperConnect { streams: cfg.n_hc },
         skip_prefixes: vec![],
         layer_templates,
         layer_schedule,
     }
 }
 
-/// Builds a [`ModelGraphSpec`] metadata descriptor from a Qwen3.8-Flash-Next /
+/// Builds a declarative [`ModelGraphSpec`] from a Qwen3.8-Flash-Next /
 /// Qwen4-35B-A3B [`crate::qwen4exp::config::Qwen4ExpConfig`] (GGUF `qwen4exp`).
 ///
-/// The template entries match the tensor names consumed by
-/// `Qwen4ExpGraphExec::extract_layer_names`.
+/// Emits 4-stream [`GraphOp::HyperConnect`], [`GraphOp::GdnBlock`] (with
+/// `gate_sigmoid`), [`GraphOp::QsaAttention`] (4:1 compressed block indexer),
+/// optional [`GraphOp::PerLayerEmbedding`], and [`GraphOp::MoeBlock`].
 pub fn qwen4exp_spec_from_config(
     cfg: &crate::qwen4exp::config::Qwen4ExpConfig,
 ) -> ModelGraphSpec {
@@ -1707,6 +2165,39 @@ pub fn qwen4exp_spec_from_config(
     let nq = cfg.num_attention_heads;
     let nkv = cfg.num_key_value_heads;
     let hd = cfg.head_dim;
+    let gate_sigmoid =
+        matches!(cfg.gdn_gate, crate::qwen4exp::config::GateAct::Sigmoid);
+
+    let hc_read = |side: &str, kind: HcOpKind, out_name: &str| GraphOp::HyperConnect {
+        kind,
+        input: "x".into(),
+        output: out_name.into(),
+        streams: cfg.hc_count,
+        weights: vec![
+            format!("blk.{{layer}}.{side}_down.weight"),
+            format!("blk.{{layer}}.{side}_up.weight"),
+            format!("blk.{{layer}}.{side}_inject.weight"),
+        ],
+        norm_weight: Some(format!("blk.{{layer}}.{side}_norm.weight")),
+        low_rank: Some(cfg.hc_lowrank),
+        sinkhorn_iters: None,
+        eps: Some(eps),
+        zero_centered: true,
+        retention_weight: None,
+    };
+    let hc_inject = |side: &str, in_name: &str| GraphOp::HyperConnect {
+        kind: HcOpKind::Inject,
+        input: in_name.into(),
+        output: "x".into(),
+        streams: cfg.hc_count,
+        weights: vec![format!("blk.{{layer}}.{side}_inject.weight")],
+        norm_weight: None,
+        low_rank: Some(cfg.hc_lowrank),
+        sinkhorn_iters: None,
+        eps: None,
+        zero_centered: false,
+        retention_weight: None,
+    };
     let moe_op = || GraphOp::MoeBlock {
         input: "h".into(),
         output: "ffn_out".into(),
@@ -1728,125 +2219,115 @@ pub fn qwen4exp_spec_from_config(
             .then(|| "blk.{layer}.ffn_up_shexp.weight".into()),
         shared_down_weight: (cfg.shared_expert_intermediate_size > 0)
             .then(|| "blk.{layer}.ffn_down_shexp.weight".into()),
-        shared_expert_gate: None,
+        shared_expert_gate: (cfg.shared_expert_intermediate_size > 0)
+            .then(|| "blk.{layer}.ffn_gate_inp_shexp.weight".into()),
+        situ: false,
+        concurrent_shortcut: false,
+        routed_scaling_factor: None,
     };
-    let gdn_ops = vec![
-        GraphOp::RmsNorm {
+    let make_ple_op = |ple: &crate::qwen4exp::config::PleConfig| {
+        GraphOp::PerLayerEmbedding {
             input: "x".into(),
-            output: "h".into(),
-            weight: "blk.{layer}.hc_attn_norm.weight".into(),
+            output: "x".into(),
+            table_weight: (ple.table_shards > 0)
+                .then(|| "ngram_embedding.shard_".into()),
+            key_weight: Some("blk.{layer}.ple_key.weight".into()),
+            value_weight: Some("blk.{layer}.ple_value.weight".into()),
+            norm_key_weight: Some("blk.{layer}.ple_norm_key.weight".into()),
+            norm_query_weight: Some("blk.{layer}.ple_norm_query.weight".into()),
+            norm_conv_weight: Some("blk.{layer}.ple_norm_conv.weight".into()),
+            conv_weight: Some("blk.{layer}.ple_conv1d.weight".into()),
+            embed_dim: ple.embed_dim,
+            conv_kernel_size: Some(ple.conv_kernel_size),
+            ngram_size: Some(ple.ngram_size),
+            heads_per_ngram: Some(ple.heads_per_ngram),
+            paged: ple.table_shards > 0,
             eps,
             zero_centered: true,
-        },
-        GraphOp::GqaAttention {
-            q: "q".into(),
-            k: "k".into(),
-            v: "v".into(),
-            output: "attn".into(),
-            num_q_heads: cfg.linear_num_value_heads,
-            num_kv_heads: cfg.linear_num_key_heads,
-            head_dim: cfg.linear_value_head_dim,
-            scale: None,
-            sliding_window: None,
-            logit_softcap: None,
-            gate: None,
-            kv_source_layer: None,
-        },
-        GraphOp::RmsNorm {
-            input: "x".into(),
-            output: "h".into(),
-            weight: "blk.{layer}.hc_ffn_norm.weight".into(),
-            eps,
-            zero_centered: true,
-        },
-        moe_op(),
-    ];
-    let attn_ops = vec![
-        GraphOp::RmsNorm {
-            input: "x".into(),
-            output: "h".into(),
-            weight: "blk.{layer}.hc_attn_norm.weight".into(),
-            eps,
-            zero_centered: true,
-        },
-        GraphOp::Linear {
-            input: "h".into(),
-            output: "q".into(),
-            weight: "blk.{layer}.attn_q.weight".into(),
-            bias: None,
-            out_features: nq * hd,
-            in_features: h,
-        },
-        GraphOp::Linear {
-            input: "h".into(),
-            output: "k".into(),
-            weight: "blk.{layer}.attn_k.weight".into(),
-            bias: None,
-            out_features: nkv * hd,
-            in_features: h,
-        },
-        GraphOp::Linear {
-            input: "h".into(),
-            output: "v".into(),
-            weight: "blk.{layer}.attn_v.weight".into(),
-            bias: None,
-            out_features: nkv * hd,
-            in_features: h,
-        },
-        GraphOp::QkNorm {
-            q: "q".into(),
-            k: "k".into(),
-            v: None,
-            q_weight: "blk.{layer}.attn_q_norm.weight".into(),
-            k_weight: "blk.{layer}.attn_k_norm.weight".into(),
-            head_dim: hd,
-            num_q_heads: nq,
-            num_kv_heads: nkv,
-            eps,
-            zero_centered: true,
-        },
-        GraphOp::GqaAttention {
-            q: "q".into(),
-            k: "k".into(),
-            v: "v".into(),
-            output: "attn".into(),
-            num_q_heads: nq,
-            num_kv_heads: nkv,
-            head_dim: hd,
-            scale: None,
-            sliding_window: None,
-            logit_softcap: None,
-            gate: None,
-            kv_source_layer: None,
-        },
-        GraphOp::Linear {
-            input: "attn".into(),
-            output: "o".into(),
-            weight: "blk.{layer}.attn_output.weight".into(),
-            bias: None,
-            out_features: h,
-            in_features: nq * hd,
-        },
-        GraphOp::RmsNorm {
-            input: "x".into(),
-            output: "h".into(),
-            weight: "blk.{layer}.hc_ffn_norm.weight".into(),
-            eps,
-            zero_centered: true,
-        },
-        moe_op(),
-    ];
+        }
+    };
+    let build_layer = |lt: crate::qwen4exp::config::LayerType, with_ple: bool| {
+        let mut ops = Vec::new();
+        if with_ple && let Some(ple) = &cfg.ple {
+            ops.push(make_ple_op(ple));
+        }
+        ops.push(hc_read("hc_attn", HcOpKind::Read, "h"));
+        match lt {
+            crate::qwen4exp::config::LayerType::LinearAttention => {
+                ops.push(GraphOp::GdnBlock {
+                    input: "h".into(),
+                    output: "attn".into(),
+                    qkv_weight: "blk.{layer}.attn_qkv.weight".into(),
+                    gate_weight: "blk.{layer}.attn_gate.weight".into(),
+                    alpha_weight: "blk.{layer}.ssm_alpha.weight".into(),
+                    beta_weight: "blk.{layer}.ssm_beta.weight".into(),
+                    out_weight: "blk.{layer}.ssm_out.weight".into(),
+                    conv_weight: "blk.{layer}.ssm_conv1d.weight".into(),
+                    ssm_a: "blk.{layer}.ssm_a".into(),
+                    dt_bias: "blk.{layer}.ssm_dt.bias".into(),
+                    norm_weight: "blk.{layer}.ssm_norm.weight".into(),
+                    k_heads: cfg.linear_num_key_heads,
+                    v_heads: cfg.linear_num_value_heads,
+                    head_dim: cfg.linear_value_head_dim,
+                    conv_kernel: cfg.linear_conv_kernel_dim,
+                    eps,
+                    ssm_a_is_neg_exp: true,
+                    tiled_key_heads: true,
+                    gate_sigmoid,
+                });
+            }
+            crate::qwen4exp::config::LayerType::FullAttention => {
+                ops.push(GraphOp::QsaAttention {
+                    input: "h".into(),
+                    output: "attn".into(),
+                    q_weight: "blk.{layer}.attn_q.weight".into(),
+                    k_weight: "blk.{layer}.attn_k.weight".into(),
+                    v_weight: "blk.{layer}.attn_v.weight".into(),
+                    o_weight: "blk.{layer}.attn_output.weight".into(),
+                    q_norm_weight: "blk.{layer}.attn_q_norm.weight".into(),
+                    k_norm_weight: "blk.{layer}.attn_k_norm.weight".into(),
+                    indexer_q_weight: "blk.{layer}.indexer.q_proj.weight".into(),
+                    indexer_k_weight: "blk.{layer}.indexer.k_proj.weight".into(),
+                    indexer_q_norm_weight: "blk.{layer}.indexer.q_norm.weight".into(),
+                    indexer_k_norm_weight: "blk.{layer}.indexer.k_norm.weight".into(),
+                    num_q_heads: nq,
+                    num_kv_heads: nkv,
+                    head_dim: hd,
+                    gated_q: true,
+                    indexer_heads: cfg.indexer.n_heads,
+                    indexer_head_dim: cfg.indexer.head_dim,
+                    indexer_budget: cfg.indexer.budget,
+                    indexer_compress_ratio: cfg.indexer.compress_ratio,
+                    eps,
+                    zero_centered: true,
+                    partial_rotary_factor: cfg.rope_parameters.partial_rotary_factor,
+                    theta: Some(cfg.rope_parameters.rope_theta),
+                });
+            }
+        }
+        ops.push(hc_inject("hc_attn", "attn"));
+        ops.push(hc_read("hc_ffn", HcOpKind::Pre2, "h"));
+        ops.push(moe_op());
+        ops.push(hc_inject("hc_ffn", "ffn_out"));
+        ops
+    };
     let mut layer_templates = BTreeMap::new();
-    layer_templates.insert("gdn".into(), gdn_ops);
-    layer_templates.insert("full_attn".into(), attn_ops);
-    let layer_schedule = cfg
-        .layer_types
-        .iter()
-        .map(|lt| match lt {
-            crate::qwen4exp::config::LayerType::LinearAttention => "gdn".into(),
-            crate::qwen4exp::config::LayerType::FullAttention => "full_attn".into(),
-        })
-        .collect();
+    let mut layer_schedule = Vec::with_capacity(cfg.layer_types.len());
+    for (il, &lt) in cfg.layer_types.iter().enumerate() {
+        let with_ple = cfg.ple.as_ref().is_some_and(|p| p.layer == il);
+        let tpl = match (lt, with_ple) {
+            (crate::qwen4exp::config::LayerType::LinearAttention, false) => "gdn",
+            (crate::qwen4exp::config::LayerType::LinearAttention, true) => "gdn_ple",
+            (crate::qwen4exp::config::LayerType::FullAttention, false) => "full_attn",
+            (crate::qwen4exp::config::LayerType::FullAttention, true) => {
+                "full_attn_ple"
+            }
+        };
+        layer_templates
+            .entry(tpl.to_string())
+            .or_insert_with(|| build_layer(lt, with_ple));
+        layer_schedule.push(tpl.to_string());
+    }
     ModelGraphSpec {
         schema_version: SCHEMA_VERSION,
         name: "qwen4exp-graph".into(),
@@ -1879,43 +2360,244 @@ pub fn qwen4exp_spec_from_config(
             embed_scale: None,
             embed_norm_eps: None,
         },
+        stream_topology: StreamTopology::HyperConnect { streams: cfg.hc_count },
         skip_prefixes: vec![],
         layer_templates,
         layer_schedule,
     }
 }
 
-/// Builds a [`ModelGraphSpec`] metadata descriptor from an Inkling 2 /
+/// Builds a declarative [`ModelGraphSpec`] from an Inkling 2 /
 /// Inkling 2 Loop [`crate::inkling2::config::Config`] (GGUF `inkling2_loop`
 /// or `inkling2`).
+///
+/// Captures the looped block attention-residual visit schedule, causal
+/// [`GraphOp::ShortConv`] taps, relative-position zero-sink clipped GQA,
+/// and SITU-activated routed [`GraphOp::MoeBlock`].
 pub fn inkling2_spec_from_config(
     cfg: &crate::inkling2::config::Config,
 ) -> ModelGraphSpec {
+    let h = cfg.hidden;
+    let eps = cfg.rms_eps;
     let mut eos_token_ids = vec![cfg.eos];
     if cfg.pad != cfg.eos {
         eos_token_ids.push(cfg.pad);
     }
+    let build_layer = |is_swa: bool, nq: usize, nkv: usize, has_attn_res: bool| {
+        let hd = if is_swa { cfg.head_dim_swa } else { cfg.head_dim };
+        let mut ops = Vec::new();
+        if has_attn_res {
+            ops.push(GraphOp::AttnResMix {
+                input: "x".into(),
+                output: "x".into(),
+                query_weight: "blk.{layer}.attn_res_query.weight".into(),
+                block_size: cfg.attn_res_block_size,
+                hidden_size: h,
+            });
+        }
+        let (q_in, k_in, v_in) = if is_swa {
+            ops.push(GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "h".into(),
+                weight: "blk.{layer}.attn_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ("h", "h", "h")
+        } else {
+            ops.push(GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "q_in".into(),
+                weight: "blk.{layer}.attn_q_inp_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ops.push(GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "k_in".into(),
+                weight: "blk.{layer}.attn_k_inp_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ops.push(GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "v_in".into(),
+                weight: "blk.{layer}.attn_v_inp_norm.weight".into(),
+                eps,
+                zero_centered: false,
+            });
+            ("q_in", "k_in", "v_in")
+        };
+        ops.push(GraphOp::Linear {
+            input: q_in.into(),
+            output: "q".into(),
+            weight: "blk.{layer}.attn_q.weight".into(),
+            bias: None,
+            out_features: nq * hd,
+            in_features: h,
+        });
+        ops.push(GraphOp::Linear {
+            input: k_in.into(),
+            output: "k".into(),
+            weight: "blk.{layer}.attn_k.weight".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        });
+        ops.push(GraphOp::Linear {
+            input: v_in.into(),
+            output: "v".into(),
+            weight: "blk.{layer}.attn_v.weight".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        });
+        ops.push(GraphOp::Linear {
+            input: q_in.into(),
+            output: "attn_gate".into(),
+            weight: "blk.{layer}.attn_gate.weight".into(),
+            bias: None,
+            out_features: nq * hd,
+            in_features: h,
+        });
+        ops.push(GraphOp::ShortConv {
+            input: "k".into(),
+            output: "k".into(),
+            weight: "blk.{layer}.attn_k_conv.weight".into(),
+            proj_weight: (!is_swa)
+                .then(|| "blk.{layer}.attn_k_conv_proj.weight".into()),
+            channels: nkv * hd,
+            kernel_size: cfg.sconv_l_cache,
+        });
+        ops.push(GraphOp::ShortConv {
+            input: "v".into(),
+            output: "v".into(),
+            weight: "blk.{layer}.attn_v_conv.weight".into(),
+            proj_weight: (!is_swa)
+                .then(|| "blk.{layer}.attn_v_conv_proj.weight".into()),
+            channels: nkv * hd,
+            kernel_size: cfg.sconv_l_cache,
+        });
+        ops.push(GraphOp::GqaAttention {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            output: "attn".into(),
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            scale: None,
+            sliding_window: is_swa.then_some(cfg.window),
+            logit_softcap: None,
+            gate: Some("attn_gate".into()),
+            kv_source_layer: None,
+            rel_pos: true,
+            zero_sink: true,
+            l2_clip: Some(cfg.qk_clip),
+            log_tau: !is_swa,
+        });
+        ops.push(GraphOp::Linear {
+            input: "attn".into(),
+            output: "o".into(),
+            weight: "blk.{layer}.attn_output.weight".into(),
+            bias: None,
+            out_features: h,
+            in_features: nq * hd,
+        });
+        ops.push(GraphOp::ShortConv {
+            input: "o".into(),
+            output: "o".into(),
+            weight: "blk.{layer}.attn_post_conv.weight".into(),
+            proj_weight: None,
+            channels: h,
+            kernel_size: cfg.sconv_l_cache,
+        });
+        ops.push(GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() });
+        ops.push(GraphOp::AttnResMix {
+            input: "x".into(),
+            output: "x".into(),
+            query_weight: "blk.{layer}.ffn_res_query.weight".into(),
+            block_size: cfg.attn_res_block_size,
+            hidden_size: h,
+        });
+        ops.push(GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "ffn_in".into(),
+            weight: "blk.{layer}.ffn_norm.weight".into(),
+            eps,
+            zero_centered: false,
+        });
+        ops.push(GraphOp::MoeBlock {
+            input: "ffn_in".into(),
+            output: "ffn_out".into(),
+            router_weight: "blk.{layer}.ffn_gate_inp.weight".into(),
+            gate_weight: String::new(),
+            up_weight: String::new(),
+            gate_up_weight: Some("blk.{layer}.ffn_gate_up_exps.weight".into()),
+            down_weight: "blk.{layer}.ffn_down_exps.weight".into(),
+            num_experts: cfg.n_expert,
+            top_k: cfg.n_expert_used,
+            intermediate_size: cfg.ff_expert,
+            norm_topk_prob: true,
+            gelu: false,
+            router_scale_weight: None,
+            expert_scale_weight: None,
+            shared_gate_weight: None,
+            shared_up_weight: None,
+            shared_down_weight: None,
+            shared_expert_gate: None,
+            situ: true,
+            concurrent_shortcut: false,
+            routed_scaling_factor: Some(cfg.route_scale),
+        });
+        ops.push(GraphOp::ShortConv {
+            input: "ffn_out".into(),
+            output: "ffn_out".into(),
+            weight: "blk.{layer}.ffn_post_conv.weight".into(),
+            proj_weight: None,
+            channels: h,
+            kernel_size: cfg.sconv_l_cache,
+        });
+        ops.push(GraphOp::Add {
+            a: "x".into(),
+            b: "ffn_out".into(),
+            output: "x".into(),
+        });
+        ops
+    };
     let mut layer_templates = BTreeMap::new();
-    layer_templates.insert("swa".into(), Vec::new());
-    layer_templates.insert("global".into(), Vec::new());
-    let layer_schedule = cfg
-        .swa
-        .iter()
-        .map(|&is_swa| if is_swa { "swa".into() } else { "global".into() })
-        .collect();
+    let mut layer_schedule = Vec::with_capacity(cfg.n_phys);
+    for (i, &is_swa) in cfg.swa.iter().enumerate() {
+        let nq = cfg.n_head.get(i).copied().unwrap_or(1);
+        let nkv = cfg.n_head_kv.get(i).copied().unwrap_or(1);
+        let has_attn_res = i > 0;
+        let base = if is_swa { "swa" } else { "global" };
+        let tpl = if has_attn_res {
+            base.to_string()
+        } else {
+            format!("{base}_first")
+        };
+        layer_templates
+            .entry(tpl.clone())
+            .or_insert_with(|| build_layer(is_swa, nq, nkv, has_attn_res));
+        layer_schedule.push(tpl);
+    }
+    let visit_schedule: Vec<usize> =
+        cfg.schedule().into_iter().map(|(_, phys, _)| phys).collect();
+    let num_blocks = cfg.n_phys.div_ceil(cfg.attn_res_block_size.max(1));
     ModelGraphSpec {
         schema_version: SCHEMA_VERSION,
         name: format!("{}-graph", cfg.arch),
         arch_family: cfg.arch.clone(),
         dims: ModelDims {
             vocab_size: cfg.vocab_unpadded,
-            hidden_size: cfg.hidden,
+            hidden_size: h,
             num_layers: cfg.n_phys,
             num_attention_heads: cfg.n_head.first().copied().unwrap_or(1),
             num_key_value_heads: cfg.n_head_kv.first().copied().unwrap_or(1),
             head_dim: cfg.head_dim,
             intermediate_size: cfg.ff_expert,
-            rms_norm_eps: cfg.rms_eps,
+            rms_norm_eps: eps,
             max_position_embeddings: cfg.context_length,
             eos_token_ids,
             tie_word_embeddings: false,
@@ -1934,8 +2616,9 @@ pub fn inkling2_spec_from_config(
             logit_softcap: (cfg.final_logit_softcapping > 0.0)
                 .then_some(cfg.final_logit_softcapping),
             embed_scale: None,
-            embed_norm_eps: Some(cfg.rms_eps),
+            embed_norm_eps: Some(eps),
         },
+        stream_topology: StreamTopology::LoopAttnRes { num_blocks, visit_schedule },
         skip_prefixes: vec![],
         layer_templates,
         layer_schedule,
@@ -2045,6 +2728,7 @@ pub fn example_squared_relu_spec() -> ModelGraphSpec {
             embed_norm_eps: None,
         },
         skip_prefixes: vec![],
+        stream_topology: StreamTopology::SingleStream,
         layer_templates,
         layer_schedule: vec!["dense_sqrelu".into(); 2],
     }
