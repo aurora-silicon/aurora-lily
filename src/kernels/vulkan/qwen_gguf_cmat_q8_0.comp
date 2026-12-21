@@ -16,8 +16,9 @@
 // by each weight's own row count (never by M).
 //
 // Variants:
-//   - qg_cmat_q8_0_n16_sk8: NB=1, SK=8, SG_N=1,  16 rows/WG, 256 threads/WG
-//   - qg_cmat_q8_0_n16_sk4: NB=1, SK=4, SG_N=1,  16 rows/WG, 128 threads/WG
+//   - qg_cmat_q8_0_n16_sk16: NB=1, SK=16, SG_N=1, 16 rows/WG, 512 threads/WG
+//   - qg_cmat_q8_0_n16_sk8:  NB=1, SK=8,  SG_N=1,  16 rows/WG, 256 threads/WG
+//   - qg_cmat_q8_0_n16_sk4:  NB=1, SK=4,  SG_N=1,  16 rows/WG, 128 threads/WG
 //
 // Buffers: 0 X (BF16 [M, x_row_stride]), 1..4 W0..W3 (Q8_0 [N_s, K]),
 //          5..8 Y0..Y3 (BF16 or F32 [M, y_stride]).
@@ -34,6 +35,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Cma
 #if defined(KERNEL_qg_cmat_q8_0_n16_sk8)
 #define CMATQ_NB 1
 #define CMATQ_SK 8
+#define CMATQ_SG_N 1
+#elif defined(KERNEL_qg_cmat_q8_0_n16_sk16)
+#define CMATQ_NB 1
+#define CMATQ_SK 16
 #define CMATQ_SG_N 1
 #elif defined(KERNEL_qg_cmat_q8_0_n16_sk4)
 #define CMATQ_NB 1
@@ -196,33 +201,36 @@ void main() {
     const uint n_blocks = K >> 5u;
     const uint q_lane_u16 = 1u + (lane_row >> 1u);
 #if CMATQ_SK > 1
-    // Batch the full 32-element Q8_0 block (all 12 u16 weight loads for
-    // dh/pq0/pq1, then all activation loads for r0/r1) before the cooperative
-    // matrix multiplies so memory latency overlaps across the whole block.
+// One 32-element Q8_0 block: all weight loads, then all activation loads,
+// then the two cooperative-matrix multiplies, then the FP32 block scale.
+#define QG_CMATQ_BLOCK(blk)                                                                 \
+    {                                                                                         \
+        const uint boff = (blk) * 17u;                                                        \
+        const uint q0o = boff + q_lane_u16;                                                   \
+        const uint q1o = q0o + 8u;                                                            \
+        const uint k4 = (blk) * 8u;                                                           \
+        uint dh[4], pq0[4], pq1[4];                                                           \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                           \
+            const uint rb = wrow0[c];                                                         \
+            dh[c]  = uint(w16.v[rb + boff]);                                                  \
+            pq0[c] = uint(w16.v[rb + q0o]);                                                   \
+            pq1[c] = uint(w16.v[rb + q1o]);                                                   \
+        }                                                                                     \
+        MatA ma0, ma1;                                                                        \
+        QG_CMATQ_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, k4, r0, r1, odd16)                 \
+        MatB mb0, mb1;                                                                        \
+        QG_CMATQ_Q8_RAW_HALF(mb0, pq0)                                                        \
+        QG_CMATQ_Q8_RAW_HALF(mb1, pq1)                                                        \
+        MatC blk_acc = coopMatMulAdd(ma0, mb0, MatC(0.0));                                    \
+        blk_acc = coopMatMulAdd(ma1, mb1, blk_acc);                                           \
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {                                           \
+            const float dc = cmatq_h2f(dh[c]);                                                \
+            acc0[c]      = fma(dc, blk_acc[c],      acc0[c]);                                 \
+            acc0[4u + c] = fma(dc, blk_acc[4u + c], acc0[4u + c]);                            \
+        }                                                                                     \
+    }
     for (uint blk = sg; blk < n_blocks; blk += uint(CMATQ_SK)) {
-        const uint boff = blk * 17u;
-        const uint q0o = boff + q_lane_u16;
-        const uint q1o = q0o + 8u;
-        const uint k4 = blk * 8u;
-        uint dh[4], pq0[4], pq1[4];
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            const uint rb = wrow0[c];
-            dh[c]  = uint(w16.v[rb + boff]);
-            pq0[c] = uint(w16.v[rb + q0o]);
-            pq1[c] = uint(w16.v[rb + q1o]);
-        }
-        MatA ma0, ma1;
-        QG_CMATQ_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, k4, r0, r1, odd16)
-        MatB mb0, mb1;
-        QG_CMATQ_Q8_RAW_HALF(mb0, pq0)
-        QG_CMATQ_Q8_RAW_HALF(mb1, pq1)
-        MatC blk_acc = coopMatMulAdd(ma0, mb0, MatC(0.0));
-        blk_acc = coopMatMulAdd(ma1, mb1, blk_acc);
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            const float dc = cmatq_h2f(dh[c]);
-            acc0[c]      = fma(dc, blk_acc[c],      acc0[c]);
-            acc0[4u + c] = fma(dc, blk_acc[4u + c], acc0[4u + c]);
-        }
+        QG_CMATQ_BLOCK(blk)
     }
 #else
     for (uint blk = 0u; blk < n_blocks; blk++) {

@@ -35,7 +35,7 @@
     defined(KERNEL_qg_hc_read_down_q8_0_r1) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m2) || \
     defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4) || \
     defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || \
-    defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m2) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m4) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m6) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m8) || \
     defined(KERNEL_qg_hc_read_down_bf16) || defined(KERNEL_qg_hc_read_down_bf16_m2) || \
     defined(KERNEL_qg_hc_read_down_bf16_m3) || defined(KERNEL_qg_hc_read_down_bf16_m4) || \
     defined(KERNEL_qg_hc_read_up_mix_bf16) || defined(KERNEL_qg_hc_read_up_mix_bf16_m2) || \
@@ -62,7 +62,7 @@
     defined(KERNEL_qg_hc_read_up_mix_q6_k_m3) || defined(KERNEL_qg_hc_read_up_mix_q6_k_m4) || \
     defined(KERNEL_qg_hc_read_up_mix_q6_k_m5) || defined(KERNEL_qg_hc_read_up_mix_q6_k_m6) || \
     defined(KERNEL_qg_hc_read_up_mix_q6_k_m7) || defined(KERNEL_qg_hc_read_up_mix_q6_k_m8)
-#if defined(KERNEL_qg_hc_read_down_q8_0_m2) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m2) || \
+#if defined(KERNEL_qg_hc_read_down_q8_0_m2) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m2) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m2) || \
     defined(KERNEL_qg_hc_read_down_bf16_m2) || \
     defined(KERNEL_qg_hc_read_up_mix_bf16_m2) || defined(KERNEL_qg_hc_read_up_mix_q8_0_m2) || \
     defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m2) || \
@@ -70,7 +70,7 @@
     defined(KERNEL_qg_hc_read_up_mix_q6_k_m2)
 #define QG_HC_M 2u
 #define QG_HC_UNROLL_K
-#elif defined(KERNEL_qg_hc_read_down_q8_0_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || \
+#elif defined(KERNEL_qg_hc_read_down_q8_0_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m3) || \
       defined(KERNEL_qg_hc_read_down_bf16_m3) || \
       defined(KERNEL_qg_hc_read_up_mix_bf16_m3) || defined(KERNEL_qg_hc_read_up_mix_q8_0_m3) || \
       defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m3) || \
@@ -78,29 +78,29 @@
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m3)
 #define QG_HC_M 3u
 #define QG_HC_UNROLL_K
-#elif defined(KERNEL_qg_hc_read_down_q8_0_m4) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4) || \
+#elif defined(KERNEL_qg_hc_read_down_q8_0_m4) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m4) || \
       defined(KERNEL_qg_hc_read_down_bf16_m4) || \
       defined(KERNEL_qg_hc_read_up_mix_bf16_m4) || defined(KERNEL_qg_hc_read_up_mix_q8_0_m4) || \
       defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m4) || \
       defined(KERNEL_qg_hc_read_up_mix_q4_k_m4) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m4) || \
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m4)
 #define QG_HC_M 4u
-#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_up_mix_bf16_m5) || \
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_up_mix_bf16_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m5) || \
       defined(KERNEL_qg_hc_read_up_mix_q8_0_m5) || defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m5) || \
       defined(KERNEL_qg_hc_read_up_mix_q4_k_m5) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m5) || \
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m5)
 #define QG_HC_M 5u
-#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || defined(KERNEL_qg_hc_read_up_mix_bf16_m6) || \
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || defined(KERNEL_qg_hc_read_up_mix_bf16_m6) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m6) || \
       defined(KERNEL_qg_hc_read_up_mix_q8_0_m6) || defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m6) || \
       defined(KERNEL_qg_hc_read_up_mix_q4_k_m6) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m6) || \
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m6)
 #define QG_HC_M 6u
-#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_up_mix_bf16_m7) || \
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_up_mix_bf16_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m7) || \
       defined(KERNEL_qg_hc_read_up_mix_q8_0_m7) || defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m7) || \
       defined(KERNEL_qg_hc_read_up_mix_q4_k_m7) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m7) || \
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m7)
 #define QG_HC_M 7u
-#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || defined(KERNEL_qg_hc_read_up_mix_bf16_m8) || \
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || defined(KERNEL_qg_hc_read_up_mix_bf16_m8) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m8) || \
       defined(KERNEL_qg_hc_read_up_mix_q8_0_m8) || defined(KERNEL_qg_hc_read_up_mix_q8_0_i8_m8) || \
       defined(KERNEL_qg_hc_read_up_mix_q4_k_m8) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m8) || \
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m8)
@@ -109,6 +109,13 @@
 #define QG_HC_M 1u
 #define QG_HC_UNROLL_K
 #endif
+#endif
+
+#if defined(KERNEL_qg_hc_read_down_q8_0_r1_i8) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m2) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m4) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m6) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m8)
+#define QG_HC_DOWN_I8
 #endif
 
 #if defined(KERNEL_qg_hc_read_down_bf16) || defined(KERNEL_qg_hc_read_down_bf16_m2) || \
@@ -317,7 +324,11 @@ void main() {
 #if defined(KERNEL_qg_hc_read_down_q8_0_r1) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m2) || \
     defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4) || \
     defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || \
-    defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m8)
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m2) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m4) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m6) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_i8_m8)
 shared float qg_hc8_part[8u * QG_HC_M];
 shared float qg_hc8_rms[8u * QG_HC_M];
 void main() {
@@ -362,6 +373,10 @@ void main() {
                 const uvec4 nv = U32x4(arg(1) + x_off).v[0];
                 const vec4 n0 = vec4(w_bias) + qg16_bf16_vec4(nv.xy);
                 const vec4 n1 = vec4(w_bias) + qg16_bf16_vec4(nv.zw);
+#ifdef QG_HC_DOWN_I8
+                const vec4 wn0 = vec4(unpack8(int(pack32(p.xy)))) * n0;
+                const vec4 wn1 = vec4(unpack8(int(pack32(p.zw)))) * n1;
+#else
                 const uint pw0 = pack32(p.xy) ^ 0x80808080u;
                 const uint pw1 = pack32(p.zw) ^ 0x80808080u;
                 const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
@@ -370,6 +385,7 @@ void main() {
                 const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
                 const vec4 wn0 = vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)) * n0;
                 const vec4 wn1 = vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)) * n1;
+#endif
                 [[unroll]] for (uint i = 0u; i < QG_HC_M; i++) {
                     const uvec4 xv = U32x4(arg(0) + 2u * uint64_t(i * wide) + x_off).v[0];
                     const vec4 x0 = qg16_bf16_vec4(xv.xy);

@@ -1899,6 +1899,14 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_hc_read_down_q8_0_r1_m6",
         "qg_hc_read_down_q8_0_r1_m7",
         "qg_hc_read_down_q8_0_r1_m8",
+        "qg_hc_read_down_q8_0_r1_i8",
+        "qg_hc_read_down_q8_0_r1_i8_m2",
+        "qg_hc_read_down_q8_0_r1_i8_m3",
+        "qg_hc_read_down_q8_0_r1_i8_m4",
+        "qg_hc_read_down_q8_0_r1_i8_m5",
+        "qg_hc_read_down_q8_0_r1_i8_m6",
+        "qg_hc_read_down_q8_0_r1_i8_m7",
+        "qg_hc_read_down_q8_0_r1_i8_m8",
         "qg_hc_read_up_mix_bf16_m5",
         "qg_hc_read_up_mix_bf16_m6",
         "qg_hc_read_up_mix_bf16_m7",
@@ -8231,12 +8239,19 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
 
     // Threshold selection must depend strictly on each weight's rows (never on m).
     for m in 1..=GEMV_MAX_ROWS_CMAT {
-        assert_eq!(cmat_q8_0_variant(1023).0, "qg_cmat_q8_0_n16_sk8");
-        assert_eq!(cmat_q8_0_variant(1024).0, "qg_cmat_q8_0_n16_sk4");
-        assert_eq!(cmat_q8_0_variant(4096).0, "qg_cmat_q8_0_n16_sk4");
-        assert_eq!(cmat_q8_0_variant(6144).0, "qg_cmat_q8_0_n16_sk4");
-        assert_eq!(cmat_q8_0_variant(16383).0, "qg_cmat_q8_0_n16_sk4");
-        assert_eq!(cmat_q8_0_variant(16384).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(
+            cmat_q8_0_variant(&ctx, 1023).0,
+            if ctx.max_workgroup_invocations() >= 512 {
+                "qg_cmat_q8_0_n16_sk16"
+            } else {
+                "qg_cmat_q8_0_n16_sk8"
+            }
+        );
+        assert_eq!(cmat_q8_0_variant(&ctx, 1024).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(&ctx, 4096).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(&ctx, 6144).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(&ctx, 16383).0, "qg_cmat_q8_0_n16_sk4");
+        assert_eq!(cmat_q8_0_variant(&ctx, 16384).0, "qg_cmat_q8_0_n16_sk4");
         assert!(cmat_q8_0_eligible_type(&ctx, GgmlType::Q8_0, 64, 256, m, 64));
         assert!(cmat_q8_0_eligible_type(&ctx, GgmlType::Q8_0, 96, 256, m, 100));
     }
@@ -8270,7 +8285,11 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
             y_stride_pad: None,
             rows: &[256],
             out_dtypes: &[DType::BF16],
-            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            expected_kernel: if ctx.max_workgroup_invocations() >= 512 {
+                "qg_cmat_q8_0_n16_sk16"
+            } else {
+                "qg_cmat_q8_0_n16_sk8"
+            },
             check_cpu_rows: 256,
         },
         Case {
@@ -8280,7 +8299,11 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
             y_stride_pad: Some(7),
             rows: &[333],
             out_dtypes: &[DType::F32],
-            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            expected_kernel: if ctx.max_workgroup_invocations() >= 512 {
+                "qg_cmat_q8_0_n16_sk16"
+            } else {
+                "qg_cmat_q8_0_n16_sk8"
+            },
             check_cpu_rows: 333,
         },
         Case {
@@ -8290,7 +8313,11 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
             y_stride_pad: Some(11),
             rows: &[113, 256, 65, 19],
             out_dtypes: &[DType::BF16, DType::F32, DType::BF16, DType::F32],
-            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            expected_kernel: if ctx.max_workgroup_invocations() >= 512 {
+                "qg_cmat_q8_0_n16_sk16"
+            } else {
+                "qg_cmat_q8_0_n16_sk8"
+            },
             check_cpu_rows: 256,
         },
         Case {
@@ -8300,7 +8327,11 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
             y_stride_pad: None,
             rows: &[256],
             out_dtypes: &[DType::F32],
-            expected_kernel: "qg_cmat_q8_0_n16_sk8",
+            expected_kernel: if ctx.max_workgroup_invocations() >= 512 {
+                "qg_cmat_q8_0_n16_sk16"
+            } else {
+                "qg_cmat_q8_0_n16_sk8"
+            },
             check_cpu_rows: 256,
         },
         Case {
@@ -8484,13 +8515,13 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
     }
 
     // Verify grouped-vs-separate bit-exact invariance across mixed split-K
-    // tiers: (512, 2048) spans n16_sk8 + n16_sk4.
+    // tiers: (512, 2048) spans n16_sk16 + n16_sk4.
     let (km, mm) = (128usize, 4usize);
     let (_, xm) = bf16_input(&ctx, &mut rng, mm * km);
-    for (label, na, nb) in [("sk8_sk4", 512usize, 2048usize)] {
+    for (label, na, nb) in [("sk16_sk4", 512usize, 2048usize)] {
         assert_ne!(
-            cmat_q8_0_variant(na),
-            cmat_q8_0_variant(nb),
+            cmat_q8_0_variant(&ctx, na),
+            cmat_q8_0_variant(&ctx, nb),
             "mixed-tier case {label} must span distinct variants"
         );
         let rawa = random_blocks(&mut rng, GgmlType::Q8_0, na * km);
@@ -8585,7 +8616,7 @@ fn qg_cmat_q8_0_timing() {
                 QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap()
             })
             .collect();
-        let (cmat_name, cmat_rpt, cmat_tg) = cmat_q8_0_variant(n);
+        let (cmat_name, cmat_rpt, cmat_tg) = cmat_q8_0_variant(&ctx, n);
         let cmat_pipe = ctx.pipeline(cmat_name, SOURCE, MslVersion::V3_1).unwrap();
         let cmat_groups = n.div_ceil(cmat_rpt);
         let row_bytes = (k / 32) * 34;
@@ -9891,6 +9922,290 @@ fn g16_gemv_q8_0_r2_matches_cpu() {
             assert_close(&y0.to_f32().unwrap(), &e0, 1e-3, 8e-3);
             assert_close(&y1.to_f32().unwrap(), &e1, 1e-4, 1e-4);
             assert_close(&y2.to_f32().unwrap(), &e2, 1e-3, 8e-3);
+        }
+    }
+}
+
+/// Per-dispatch wall time (s) of `reps` encodings of `f` in one pass.
+fn timed_batch(
+    ctx: &MetalContext,
+    reps: usize,
+    f: impl Fn(&ComputePass<'_>, usize),
+) -> f64 {
+    let pass = ctx.begin().unwrap();
+    for r in 0..reps {
+        f(&pass, r);
+    }
+    let t = std::time::Instant::now();
+    pass.commit_wait().unwrap();
+    t.elapsed().as_secs_f64() / reps as f64
+}
+
+fn min_median(mut v: Vec<f64>) -> (f64, f64) {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = if v.len() % 2 == 1 {
+        v[v.len() / 2]
+    } else {
+        (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0
+    };
+    (v[0], med)
+}
+
+fn hc_down_dispatch(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    name: &'static str,
+    hyper: &Tensor,
+    norm: &Tensor,
+    down: &QWeight,
+    inj: &QWeight,
+    out_down: &Tensor,
+    out_inj: &Tensor,
+    inv_rms: &Tensor,
+    h: usize,
+    g: usize,
+    r: usize,
+    ni: usize,
+    eps: f32,
+    w_bias: f32,
+) {
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            hyper.binding(),
+            norm.binding(),
+            down.t.binding(),
+            inj.t.binding(),
+            out_down.binding(),
+            out_inj.binding(),
+            inv_rms.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(g),
+            &u32_bytes(r),
+            &u32_bytes(ni),
+            &eps.to_ne_bytes(),
+            &w_bias.to_ne_bytes(),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(inj.row_bytes),
+        ],
+        Grid::Threadgroups { groups: (r + ni, 1, 1), threadgroup: (32 * g, 1, 1) },
+    )
+    .unwrap();
+}
+
+/// ABBA (25 rounds, 256 reps/batch, 4 rotating weight copies) interleaved
+/// A/B of the Qwen4-35B decode HC down read at the real shape H=2048,
+/// G=4, R=256, NI=4: baseline `qg_hc_read_down_q8_0_r1` vs `*_i8`, at
+/// m=1 and m=4. Reports min and median per dispatch plus effective GB/s
+/// (weight bytes only).
+#[test]
+#[ignore = "timing only"]
+fn hc_qwen4_abba_timing() {
+    let ctx = ctx();
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xA77A_2048);
+    let (h, g, r, ni) = (2048usize, 4usize, 256usize, 4usize);
+    let wide = g * h;
+    let (eps, w_bias) = (1e-6f32, 1.0f32);
+    let (_, t_norm) = bf16_input(&ctx, &mut rng, wide);
+    let copies: Vec<(QWeight, QWeight)> = (0..4)
+        .map(|_| {
+            let d = QWeight::from_bytes(
+                &ctx,
+                &random_blocks(&mut rng, GgmlType::Q8_0, r * wide),
+                GgmlType::Q8_0,
+                wide,
+                r,
+            )
+            .unwrap();
+            let i = QWeight::from_bytes(
+                &ctx,
+                &random_blocks(&mut rng, GgmlType::Q8_0, ni * wide),
+                GgmlType::Q8_0,
+                wide,
+                ni,
+            )
+            .unwrap();
+            (d, i)
+        })
+        .collect();
+    let down_bytes = ((r + ni) * copies[0].0.row_bytes) as f64;
+    for m in [1usize, 4] {
+        let (_, t_hyper) = bf16_input(&ctx, &mut rng, m * wide);
+        let t_down = Tensor::zeros(&ctx, &[m * r], DType::BF16).unwrap();
+        let t_inj = Tensor::zeros(&ctx, &[m * ni], DType::BF16).unwrap();
+        let t_rms = Tensor::zeros(&ctx, &[m * g], DType::F32).unwrap();
+        let (down_a, down_b) = match m {
+            1 => ("qg_hc_read_down_q8_0_r1", "qg_hc_read_down_q8_0_r1_i8"),
+            _ => ("qg_hc_read_down_q8_0_r1_m4", "qg_hc_read_down_q8_0_r1_i8_m4"),
+        };
+        let mut down_a_t = Vec::new();
+        let mut down_b_t = Vec::new();
+        for round in 0..25 {
+            let order: [&str; 4] = if round % 2 == 0 {
+                ["a", "b", "b", "a"]
+            } else {
+                ["b", "a", "a", "b"]
+            };
+            for who in order {
+                if who == "a" {
+                    down_a_t.push(timed_batch(&ctx, 256, |p, ri| {
+                        hc_down_dispatch(
+                            &ctx,
+                            p,
+                            down_a,
+                            &t_hyper,
+                            &t_norm,
+                            &copies[ri % copies.len()].0,
+                            &copies[ri % copies.len()].1,
+                            &t_down,
+                            &t_inj,
+                            &t_rms,
+                            h,
+                            g,
+                            r,
+                            ni,
+                            eps,
+                            w_bias,
+                        )
+                    }));
+                } else {
+                    down_b_t.push(timed_batch(&ctx, 256, |p, ri| {
+                        hc_down_dispatch(
+                            &ctx,
+                            p,
+                            down_b,
+                            &t_hyper,
+                            &t_norm,
+                            &copies[ri % copies.len()].0,
+                            &copies[ri % copies.len()].1,
+                            &t_down,
+                            &t_inj,
+                            &t_rms,
+                            h,
+                            g,
+                            r,
+                            ni,
+                            eps,
+                            w_bias,
+                        )
+                    }));
+                }
+            }
+        }
+        let (da_min, da_med) = min_median(down_a_t);
+        let (db_min, db_med) = min_median(down_b_t);
+        println!(
+            "HC m={m} down base({down_a}): min {:.1} us med {:.1} us ({:.1} GB/s min) | i8({down_b}): min {:.1} us med {:.1} us ({:.1} GB/s min) speedup_min {:.3}x",
+            da_min * 1e6,
+            da_med * 1e6,
+            down_bytes / da_min / 1e9,
+            db_min * 1e6,
+            db_med * 1e6,
+            down_bytes / db_min / 1e9,
+            da_min / db_min,
+        );
+    }
+}
+
+/// Interleaved (25 rounds, 256 reps/batch, 4 rotating weight copies)
+/// A/B of `qg_cmat_q8_0_n16_sk8` vs `*_sk16` vs `*_sk4` at decode shapes
+/// (K=2048/2560, N=512..1024), m=1 and m=4.
+#[test]
+#[ignore = "timing only"]
+fn cmat_q8_0_sk8_abba_timing() {
+    let ctx = ctx();
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xC8A7_2048);
+    for (k, n) in
+        [(2048usize, 512usize), (2048, 768), (2048, 1024), (2560, 512), (2560, 1024)]
+    {
+        let row_bytes = (k / 32) * 34;
+        let bytes = (n * row_bytes) as f64;
+        let ws: Vec<QWeight> = (0..4)
+            .map(|_| {
+                QWeight::from_bytes(
+                    &ctx,
+                    &random_blocks(&mut rng, GgmlType::Q8_0, n * k),
+                    GgmlType::Q8_0,
+                    k,
+                    n,
+                )
+                .unwrap()
+            })
+            .collect();
+        let p_k = u32_bytes(k);
+        let p_rb = u32_bytes(row_bytes);
+        let p_n = u32_bytes(n);
+        let p_0 = u32_bytes(0);
+        let p_bf = u32_bytes(1);
+        for m in [1usize, 4] {
+            let (_, x) = bf16_input(&ctx, &mut rng, m * k);
+            let y = Tensor::zeros(&ctx, &[m * n], DType::BF16).unwrap();
+            let p_m = u32_bytes(m);
+            let params: [&[u8]; 10] =
+                [&p_k, &p_m, &p_rb, &p_n, &p_0, &p_0, &p_0, &p_k, &p_0, &p_bf];
+            let groups = n.div_ceil(16);
+            let dispatch = |ctx: &MetalContext,
+                            pass: &ComputePass<'_>,
+                            name: &'static str,
+                            tg: usize,
+                            ri: usize| {
+                let pipe = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+                let bindings = [
+                    x.binding(),
+                    ws[ri % ws.len()].t.binding(),
+                    x.binding(),
+                    x.binding(),
+                    x.binding(),
+                    y.binding(),
+                    x.binding(),
+                    x.binding(),
+                    x.binding(),
+                ];
+                pass.dispatch_at(
+                    &pipe,
+                    &bindings,
+                    &params,
+                    Grid::Threadgroups {
+                        groups: (groups, 1, 1),
+                        threadgroup: (tg, 1, 1),
+                    },
+                )
+                .unwrap();
+            };
+            let variants: [(&str, usize); 3] = [
+                ("qg_cmat_q8_0_n16_sk8", 256),
+                ("qg_cmat_q8_0_n16_sk16", 512),
+                ("qg_cmat_q8_0_n16_sk4", 128),
+            ];
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); variants.len()];
+            for round in 0..25 {
+                // Rotate starting variant each round (interleaved A/B).
+                for off in 0..variants.len() {
+                    let vi = (off + round) % variants.len();
+                    let (name, tg) = variants[vi];
+                    times[vi].push(timed_batch(&ctx, 256, |p, ri| {
+                        dispatch(&ctx, p, name, tg, ri)
+                    }));
+                }
+            }
+            for (vi, (name, _tg)) in variants.iter().enumerate() {
+                let (mn, med) = min_median(times[vi].clone());
+                println!(
+                    "CMAT K={k} N={n} m={m} {name}: min {:.1} us med {:.1} us ({:.1} GB/s min)",
+                    mn * 1e6,
+                    med * 1e6,
+                    bytes / mn / 1e9,
+                );
+            }
         }
     }
 }

@@ -233,15 +233,21 @@ fn cmat_q8_0_eligible_type(
         && u16_weight_fits_i32(max_n, row_bytes)
 }
 
-fn cmat_q8_0_variant(rows: usize) -> (&'static str, usize, usize) {
+fn cmat_q8_0_variant(ctx: &MetalContext, rows: usize) -> (&'static str, usize, usize) {
     // Select strictly by each weight's own row count (never by `m` or by
     // aggregate multi-set width) so decode and speculative verify always run
     // the exact same kernel and split-K reduction order whether a weight is
     // grouped with siblings or projected alone. On M5 Max, `n16_sk4` (NB=1)
     // keeps lower register pressure than `n32_sg4` (NB=2) and hits 500+ GB/s
-    // even at N = 16384..151936, matching `glm53_cmat_q8_0`.
+    // even at N = 16384..151936, matching `glm53_cmat_q8_0`. For narrow
+    // weights (rows < 1024), `n16_sk16` (512 threads/WG, 16 split-K
+    // subgroups) beats `n16_sk8` by 19-22% at N=512 and 6-9% at N=1024
+    // (K=2048, interleaved ABBA min) by hiding load latency; devices
+    // without 512-thread workgroups fall back to `n16_sk8`.
     if rows >= 1024 {
         ("qg_cmat_q8_0_n16_sk4", 16, 128)
+    } else if ctx.max_workgroup_invocations() >= 512 {
+        ("qg_cmat_q8_0_n16_sk16", 16, 512)
     } else {
         ("qg_cmat_q8_0_n16_sk8", 16, 256)
     }
@@ -267,10 +273,11 @@ fn cmat_q8_0_select(
         return None;
     }
     let k = sets[0].0.cols;
-    let first_variant = cmat_q8_0_variant(sets[0].0.rows);
+    let first_variant = cmat_q8_0_variant(ctx, sets[0].0.rows);
     let mut max_n = 0usize;
     for &(w, _) in sets {
-        if !cmat_q8_0_weight_ok(w, k) || cmat_q8_0_variant(w.rows) != first_variant {
+        if !cmat_q8_0_weight_ok(w, k) || cmat_q8_0_variant(ctx, w.rows) != first_variant
+        {
             return None;
         }
         max_n = max_n.max(w.rows);
@@ -364,10 +371,10 @@ fn dispatch_cmat_q8_0_sets_inner(
             if dispatched[i] {
                 continue;
             }
-            let var = cmat_q8_0_variant(sets[i].0.rows);
+            let var = cmat_q8_0_variant(ctx, sets[i].0.rows);
             let mut batch: Vec<(&QWeight, &Tensor)> = Vec::with_capacity(sets.len());
             for j in i..sets.len() {
-                if !dispatched[j] && cmat_q8_0_variant(sets[j].0.rows) == var {
+                if !dispatched[j] && cmat_q8_0_variant(ctx, sets[j].0.rows) == var {
                     dispatched[j] = true;
                     batch.push(sets[j]);
                 }
@@ -3703,6 +3710,16 @@ fn sgemm_part_dispatch(
     )
 }
 
+/// Whether the `*_i8` (native `unpack8`) variants of the 1-row-per-WG
+/// Q8_0 HC down/inject read are used for m <= 3 (`LILY_QG_HC_DOWN_I8=0`
+/// falls back to the biased-FP16 decode variants). Default on: the
+/// unrolled-k m<=3 variants win 4-13% min on M5 Max in interleaved ABBA;
+/// the non-unrolled m>=4 variants do not, so those keep the baseline.
+fn hc_down_r1_i8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LILY_QG_HC_DOWN_I8").ok().as_deref() != Some("0"))
+}
+
 /// The hyper-connection read of `m` (<= 4) rows over F16 or Q8_0 down/inject
 /// mixers and F16, Q8_0, Q4_K, Q5_K, or Q6_K up mixers, fused in two kernels
 /// (decode and verify passes): `down` (`[m, R]`), `inj` (`[m, NI]`) and
@@ -3860,6 +3877,16 @@ pub fn hc_read_gguf(
         "qg_hc_read_down_q8_0_r1_m7",
         "qg_hc_read_down_q8_0_r1_m8",
     ];
+    const DOWN_Q8_R1_I8: [&str; GEMV_MAX_ROWS_WIDE] = [
+        "qg_hc_read_down_q8_0_r1_i8",
+        "qg_hc_read_down_q8_0_r1_i8_m2",
+        "qg_hc_read_down_q8_0_r1_i8_m3",
+        "qg_hc_read_down_q8_0_r1_i8_m4",
+        "qg_hc_read_down_q8_0_r1_i8_m5",
+        "qg_hc_read_down_q8_0_r1_i8_m6",
+        "qg_hc_read_down_q8_0_r1_i8_m7",
+        "qg_hc_read_down_q8_0_r1_i8_m8",
+    ];
     const UP_F16: [&str; 4] = [
         "qg_hc_read_up_mix_f16",
         "qg_hc_read_up_mix_f16_m2",
@@ -3929,7 +3956,13 @@ pub fn hc_read_gguf(
     let down_name = match down.ty {
         GgmlType::F16 => DOWN_F16[m - 1],
         GgmlType::Bf16 => DOWN_BF16[m - 1],
-        GgmlType::Q8_0 if down_q8_r1 => DOWN_Q8_R1[m - 1],
+        GgmlType::Q8_0 if down_q8_r1 => {
+            if hc_down_r1_i8_enabled() && ctx.shader_int8() && m <= 3 {
+                DOWN_Q8_R1_I8[m - 1]
+            } else {
+                DOWN_Q8_R1[m - 1]
+            }
+        }
         GgmlType::Q8_0 => DOWN_Q8[m - 1],
         _ => unreachable!(),
     };
