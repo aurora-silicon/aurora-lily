@@ -1136,9 +1136,9 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
 
 #[test]
 fn force_graph_routes_direct_backends_and_preserves_pre_branch_spec_json() {
-    // 1. glm5_next and deepseek_v4 directories stay native with force_graph = false
-    //    and route to graph_ir with force_graph = true.
-    for mt in ["glm5_next", "deepseek_v4"] {
+    // 1. glm5_next, deepseek_v4, qwen4_exp, and qwen4_moe directories stay native
+    //    with force_graph = false and route to graph_ir with force_graph = true.
+    for mt in ["glm5_next", "deepseek_v4", "qwen4_exp", "qwen4_moe"] {
         let dir = TempDir::new(&format!("detect-direct-{mt}"));
         fs::write(
             dir.path().join("config.json"),
@@ -3130,10 +3130,14 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
 
     let mut state = model.new_state(&ctx, cap).expect("new_state");
     assert_eq!(state.bytes() as u64, cap as u64 * kv_bytes_per_tok + gdn_per_copy);
-    assert_eq!(model.session_bytes(cap, 0), Some(state.bytes() as u64));
+    let live_gdn_copies = if model.max_copy_drafts() > 0 { 2 } else { 1 };
+    assert_eq!(
+        model.session_bytes(cap, 0),
+        Some(cap as u64 * kv_bytes_per_tok + live_gdn_copies * gdn_per_copy)
+    );
     assert_eq!(
         model.session_bytes(cap, 1),
-        Some(cap as u64 * kv_bytes_per_tok + 2 * gdn_per_copy)
+        Some(cap as u64 * kv_bytes_per_tok + (live_gdn_copies + 1) * gdn_per_copy)
     );
 
     let mut scratch = model.new_scratch_with_capacity(&ctx, cap).expect("new_scratch");

@@ -838,6 +838,7 @@ impl MemoryPolicy for GraphModel {
         match &self.backend {
             GraphBackend::Generic(graph) => graph.ane_non_vulkan_bytes(),
             GraphBackend::Gemma4(exec) => exec.ane_non_vulkan_bytes(),
+            GraphBackend::Glimmer(exec) => exec.extra_resident_bytes(),
             GraphBackend::Qwen4Exp(exec) => exec.ane_non_vulkan_bytes(),
             GraphBackend::Inkling2(exec) => exec.extra_resident_bytes(),
             #[cfg(target_os = "linux")]
@@ -848,6 +849,7 @@ impl MemoryPolicy for GraphModel {
 
     fn memory_limit(&self) -> Option<u64> {
         match &self.backend {
+            GraphBackend::Glimmer(exec) => exec.memory_limit(),
             GraphBackend::Glm53(exec) => exec.memory_limit(),
             GraphBackend::Qwen4Exp(exec) => exec.memory_limit(),
             GraphBackend::Inkling2(exec) => exec.memory_limit(),
@@ -859,6 +861,7 @@ impl MemoryPolicy for GraphModel {
 
     fn acquire_reserve(&self) -> Option<u64> {
         match &self.backend {
+            GraphBackend::Glimmer(exec) => exec.acquire_reserve(),
             GraphBackend::Glm53(exec) => exec.acquire_reserve(),
             GraphBackend::Qwen4Exp(exec) => exec.acquire_reserve(),
             GraphBackend::Inkling2(exec) => exec.acquire_reserve(),
@@ -3596,7 +3599,8 @@ impl GraphModel {
 
     /// Loads a direct GGUF checkpoint (via its built-in preset), a supported
     /// directory checkpoint (`mistral5_nano`, oMLX `glm5_next` /
-    /// `deepseek_v4`), or a `lily-graph.json` checkpoint directory using a
+    /// `deepseek_v4`, Lily affine / oMLX `qwen4_exp` / `qwen4_moe`), or a
+    /// `lily-graph.json` checkpoint directory using a
     /// caller-supplied instance lock hook. Production callers use
     /// [`LanguageModel::load`] (which takes the machine-wide
     /// [`crate::instance::acquire`] lock); unit tests pass a no-op hook so
@@ -3659,6 +3663,21 @@ impl GraphModel {
                             ctx, dir, &spec, max_seq, options,
                         )?;
                         return Ok(Self::from_deepseek4(exec, spec));
+                    }
+                    Some("qwen4_exp" | "qwen4_moe") => {
+                        let cfg =
+                            crate::qwen4exp::config::Qwen4ExpConfig::from_model_dir(
+                                dir,
+                            )?;
+                        let spec = presets::qwen4exp_spec_from_config(&cfg);
+                        let max_seq = spec
+                            .dims
+                            .max_position_embeddings
+                            .clamp(1, Self::KERNEL_CONTEXT);
+                        let exec = Qwen4ExpGraphExec::load_dir_for_options(
+                            ctx, dir, &spec, max_seq, options,
+                        )?;
+                        return Ok(Self::from_qwen4exp(exec, spec));
                     }
                     _ => {}
                 }

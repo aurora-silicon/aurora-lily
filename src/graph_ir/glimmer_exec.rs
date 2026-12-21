@@ -741,6 +741,41 @@ pub(crate) struct GlimmerGraphExec {
     embed_host: Option<(GgmlType, usize, Vec<u8>)>,
     /// True when all projection weights can run through `glm53` GPU kernels.
     gpu_projections: bool,
+    limit: Option<u64>,
+    reserve: Option<u64>,
+}
+
+/// Fits Glimmer's context length and session reserve under `limit`,
+/// accounting for both Vulkan allocations (`vulkan_bytes`) and non-Vulkan
+/// resident allocations (`extra_resident_bytes`), matching
+/// `crate::glimmer::engine::fit_context_for_limit`.
+#[allow(clippy::too_many_arguments)]
+fn fit_context_for_limit(
+    limit: u64,
+    vulkan_bytes: usize,
+    extra_resident_bytes: usize,
+    scratch: u64,
+    base_session: u64,
+    bytes_per_token: usize,
+    kv_dim: usize,
+    max_seq: usize,
+) -> Result<(usize, u64)> {
+    let fixed = (vulkan_bytes as u64)
+        .saturating_add(extra_resident_bytes as u64)
+        .saturating_add(scratch)
+        .saturating_add(base_session);
+    // Grow one global K/V pair at a time. Reserve its old allocation
+    // until the copy finishes as well as the verifier's lookahead.
+    let peak = (bytes_per_token + 4 * kv_dim) as u64;
+    ensure!(peak > 0, "Glimmer fit_context requires at least one global KV layer");
+    let capacity = (limit.saturating_sub(fixed) / peak) as usize;
+    let context = capacity.saturating_sub(VERIFY).min(max_seq);
+    ensure!(
+        context >= 512,
+        "Glimmer weights, scratch and one session exceed the memory limit"
+    );
+    let reserve = base_session + (context + VERIFY).min(max_seq) as u64 * peak;
+    Ok((context, reserve))
 }
 
 fn supported_canonical_weight(ty: GgmlType) -> bool {
@@ -1306,7 +1341,7 @@ impl GlimmerGraphExec {
             None
         };
 
-        Ok(Self {
+        let mut model = Self {
             layers,
             embed,
             output,
@@ -1339,7 +1374,53 @@ impl GlimmerGraphExec {
             canonical_logits,
             embed_host,
             gpu_projections,
-        })
+            limit: None,
+            reserve: None,
+        };
+        if let Some(requested) = options.memory_limit {
+            let limit = {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::engine::memory::cap_limit_to_working_set(
+                        requested,
+                        ctx.recommended_working_set() as u64,
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    requested
+                }
+            };
+            let before = ctx.current_allocated();
+            ensure!(
+                (before as u64) < limit,
+                "Glimmer weights alone exceed memory limit"
+            );
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
+            let base_session =
+                model.session_cost(0, checkpoints.saturating_mul(model.window));
+            let scratch =
+                crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
+                    GlimmerGraphScratch::new(ctx, &model)
+                })?;
+            let (context, reserve) = fit_context_for_limit(
+                limit,
+                before,
+                model.extra_resident_bytes(),
+                scratch,
+                base_session,
+                model.bytes_per_token(),
+                model.kv_dim,
+                model.max_seq,
+            )?;
+            model.max_seq = context;
+            model.limit = Some(limit);
+            model.reserve = Some(reserve);
+        }
+        Ok(model)
     }
 
     pub(crate) fn vocab_size(&self) -> usize {
@@ -1384,24 +1465,45 @@ impl GlimmerGraphExec {
         out
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn extra_resident_bytes(&self) -> usize {
+        0
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.limit
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
+        self.reserve
+    }
+
     pub(crate) fn bytes_per_token(&self) -> usize {
         self.num_global * 4 * self.kv_dim
     }
 
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        let local = self.num_local * 4 * self.kv_dim;
+    fn session_cost(&self, capacity: usize, checkpoint_rows: usize) -> u64 {
+        let local = (self.num_local * 4 * self.kv_dim) as u64;
         let draft = if self.draft.is_some() {
-            CANONICAL_DRAFT_LAYERS * 4 * CANONICAL_DRAFT_WIDTH
+            (CANONICAL_DRAFT_LAYERS * 4 * CANONICAL_DRAFT_WIDTH) as u64
         } else {
             0
         };
-        let draft_slots = self.draft.as_ref().map_or(0, |d| d.config.ring_slots);
-        let checkpoint_rows = checkpoints.saturating_mul(capacity.min(self.window));
-        capacity
-            .saturating_mul(self.bytes_per_token())
-            .saturating_add(local.saturating_mul(self.ring_slots))
+        let draft_slots = self.draft.as_ref().map_or(0, |d| d.config.ring_slots as u64);
+        (capacity as u64)
+            .saturating_mul(self.bytes_per_token() as u64)
+            .saturating_add(local.saturating_mul(self.ring_slots as u64))
             .saturating_add(draft.saturating_mul(draft_slots))
-            .saturating_add(checkpoint_rows.saturating_mul(local + draft))
+            .saturating_add((checkpoint_rows as u64).saturating_mul(local + draft))
+    }
+
+    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
+        self.session_cost(
+            capacity,
+            checkpoints.saturating_mul(capacity.min(self.window)),
+        ) as usize
     }
 
     #[allow(dead_code)]
@@ -1414,16 +1516,26 @@ impl GlimmerGraphExec {
         max_seq: usize,
         checkpoints: usize,
     ) -> usize {
-        if self.draft.is_some() {
+        if self.draft.is_some() || self.limit.is_some() {
             return 0;
         }
-        let cap = max_seq.saturating_add(VERIFY).saturating_mul(2).min(self.max_seq);
-        self.session_bytes(cap, checkpoints)
+        let cap_limit = if self.canonical {
+            self.max_seq.saturating_add(VERIFY).min(CANONICAL_CONTEXT)
+        } else {
+            self.max_seq
+        };
+        let cap = max_seq.saturating_add(VERIFY).saturating_mul(2).min(cap_limit);
+        (self.session_cost(cap, checkpoints.saturating_mul(self.window)) as usize)
             .saturating_add(cap.saturating_mul(4 * self.kv_dim))
     }
 
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.canonical { VERIFY.min(DEFAULT_MAX_BATCH) } else { 0 }
+        // A fitted load has reserved just one live session.
+        if !self.canonical || self.limit.is_some() || self.reserve.is_some() {
+            0
+        } else {
+            VERIFY.min(DEFAULT_MAX_BATCH)
+        }
     }
 
     pub(crate) fn supports_speculation_turns(&self) -> bool {
@@ -1583,8 +1695,7 @@ impl GlimmerGraphExec {
         state.ensure_capacity(ctx, state.pos + 1)?;
         scratch.stage_tokens(&[token], self.vocab_size)?;
         let layout = Layout::Sequence { state, len: 1 };
-        let token_view = scratch.tokens.view(0, &[1])?;
-        self.forward_and_wait(ctx, &layout, scratch, &token_view, 1)?;
+        self.forward_and_wait(ctx, &layout, scratch, &scratch.tokens, 1)?;
         state.pos += 1;
         scratch.logits.to_f32()
     }
@@ -1666,15 +1777,23 @@ impl GlimmerGraphExec {
         layout: &Layout<'_, GlimmerGraphState>,
         ids: &Tensor,
     ) -> Result<ComputePass<'c>> {
-        let runs: Vec<Run<'_, GlimmerGraphState>> = layout.runs().collect();
-        self.encode_batch_runs(
+        ensure!(
+            self.canonical,
+            "pipelined GPU batching requires canonical Muse Glimmer geometry"
+        );
+        let p = ctx.begin_concurrent()?;
+        p.set_short();
+        p.set_label("decode rows");
+        self.encode_canonical_rows(
             ctx,
-            batch_scratch,
-            runs,
-            layout.len(),
-            matches!(layout, Layout::Blocks(_)),
+            &p,
+            layout,
+            &batch_scratch.scratch,
             ids,
-        )
+            layout.len(),
+            None,
+        )?;
+        Ok(p)
     }
 
     /// Encodes a continuous-batch pass from extracted [`Run`]s, allowing
@@ -1807,18 +1926,76 @@ impl GlimmerGraphExec {
         logits: usize,
         out_logits: Option<&Tensor>,
     ) -> Result<()> {
-        let runs: Vec<Run<'_, GlimmerGraphState>> = layout.runs().collect();
-        self.encode_canonical_runs(
-            ctx,
-            p,
-            &runs,
-            layout.len(),
-            matches!(layout, Layout::Blocks(_)),
-            sc,
-            ids,
-            logits,
-            out_logits,
-        )
+        match layout {
+            Layout::Sequence { state, len } => self.encode_canonical_runs(
+                ctx,
+                p,
+                &[Run { state, offset: 0, len: *len }],
+                *len,
+                false,
+                sc,
+                ids,
+                logits,
+                out_logits,
+            ),
+            Layout::Sessions(rows) if !rows.is_empty() && rows.len() <= VERIFY => {
+                let runs = std::array::from_fn::<_, VERIFY, _>(|i| Run {
+                    state: &*rows[i.min(rows.len() - 1)].state,
+                    offset: i,
+                    len: 1,
+                });
+                self.encode_canonical_runs(
+                    ctx,
+                    p,
+                    &runs[..rows.len()],
+                    rows.len(),
+                    false,
+                    sc,
+                    ids,
+                    logits,
+                    out_logits,
+                )
+            }
+            Layout::Blocks(blocks) if !blocks.is_empty() && blocks.len() <= VERIFY => {
+                let mut runs = std::array::from_fn::<_, VERIFY, _>(|i| Run {
+                    state: &*blocks[i.min(blocks.len() - 1)].row.state,
+                    offset: 0,
+                    len: 0,
+                });
+                let mut offset = 0usize;
+                for (slot, b) in runs.iter_mut().zip(blocks.iter()) {
+                    let len = 1 + b.drafts.len();
+                    slot.offset = offset;
+                    slot.len = len;
+                    offset += len;
+                }
+                self.encode_canonical_runs(
+                    ctx,
+                    p,
+                    &runs[..blocks.len()],
+                    offset,
+                    true,
+                    sc,
+                    ids,
+                    logits,
+                    out_logits,
+                )
+            }
+            _ => {
+                let runs: Vec<Run<'_, GlimmerGraphState>> = layout.runs().collect();
+                self.encode_canonical_runs(
+                    ctx,
+                    p,
+                    &runs,
+                    layout.len(),
+                    matches!(layout, Layout::Blocks(_)),
+                    sc,
+                    ids,
+                    logits,
+                    out_logits,
+                )
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2058,7 +2235,11 @@ impl GlimmerGraphExec {
         }
 
         if logits != 0 {
-            let x = sc.h.view((m - logits) * self.h, &[logits * self.h])?;
+            let x = if m == logits {
+                Cow::Borrowed(&sc.h)
+            } else {
+                Cow::Owned(sc.h.view((m - logits) * self.h, &[logits * self.h])?)
+            };
             let dst = out_logits.unwrap_or(&sc.verify_logits);
             mode.sets_chunked(ctx, p, &[(&self.output, dst)], &x, logits)?;
             p.memory_barrier()?;
@@ -2392,7 +2573,8 @@ impl GlimmerGraphExec {
         );
         let mut last_slot = 0;
         let mut depth = 0;
-        let mut ids = Vec::with_capacity(n);
+        let mut ids = [0u32; VERIFY];
+        let mut id_len = 0usize;
         for (i, b) in blocks.iter().enumerate() {
             let row = &b.row;
             ensure!(
@@ -2409,24 +2591,49 @@ impl GlimmerGraphExec {
             );
             last_slot = last_slot.max(row.slot);
             depth = depth.max(b.drafts.len());
-            ids.push(row.token);
-            ids.extend_from_slice(b.drafts);
+            ids[id_len] = row.token;
+            id_len += 1;
+            let end = id_len + b.drafts.len();
+            ids[id_len..end].copy_from_slice(b.drafts);
+            id_len = end;
         }
+        let ids = &ids[..n];
         ensure!(
             ids.iter().all(|&id| (id as usize) < self.vocab_size),
             "invalid verification token"
         );
         self.ensure_batch_slot(ctx, sc, last_slot)?;
-        sc.scratch.tokens.view(0, &[n])?.write_bytes(bytemuck::cast_slice(&ids))?;
+        sc.scratch.tokens.view(0, &[n])?.write_bytes(bytemuck::cast_slice(ids))?;
+        let mut runs = std::array::from_fn::<_, DEFAULT_MAX_BATCH, _>(|i| Run {
+            state: &*blocks[i.min(blocks.len() - 1)].row.state,
+            offset: 0,
+            len: 0,
+        });
         let mut offset = 0usize;
-        let mut runs = Vec::with_capacity(blocks.len());
-        for b in blocks.iter() {
+        for (slot, b) in runs.iter_mut().zip(blocks.iter()) {
             let len = 1 + b.drafts.len();
-            runs.push(Run { state: &*b.row.state, offset, len });
+            slot.offset = offset;
+            slot.len = len;
             offset += len;
         }
-        let pass =
-            self.encode_batch_runs(ctx, sc, runs, n, true, &sc.scratch.tokens)?;
+        ensure!(
+            self.canonical,
+            "pipelined GPU batching requires canonical Muse Glimmer geometry"
+        );
+        let pass = ctx.begin_concurrent()?;
+        pass.set_short();
+        pass.set_label("decode rows");
+        self.encode_canonical_runs(
+            ctx,
+            &pass,
+            &runs[..blocks.len()],
+            n,
+            true,
+            &sc.scratch,
+            &sc.scratch.tokens,
+            n,
+            None,
+        )?;
         #[cfg(target_os = "linux")]
         if let Some(sampler) = greedy_scratch(
             blocks.iter().map(|b| (b.row.slot, b.row.draw.params)),
@@ -2736,9 +2943,10 @@ impl GlimmerGraphExec {
         let drafts = &drafts[..drafts.len().min(room)];
         let rows = drafts.len() + 1;
         state.ensure_capacity(ctx, state.pos + rows)?;
-        let ids: Vec<_> =
-            std::iter::once(pending).chain(drafts.iter().copied()).collect();
-        sc.scratch.stage_tokens(&ids, self.vocab_size)?;
+        let mut ids = [0u32; VERIFY];
+        ids[0] = pending;
+        ids[1..rows].copy_from_slice(drafts);
+        sc.scratch.stage_tokens(&ids[..rows], self.vocab_size)?;
         let use_spec =
             use_spec_sampling(samples(params), drafts, &[], &sc.sampling.staged);
         sc.sampling.staged.clear();
@@ -3326,7 +3534,7 @@ impl GlimmerGraphExec {
             return Ok(None);
         };
         let max_batch = match sc.scratch.draft.as_ref() {
-            Some(ds) => ds.max_batch,
+            Some(ds) => ds.max_batch.min(DEFAULT_MAX_BATCH),
             None => return Ok(None),
         };
         if requests.len() > max_batch {
@@ -3337,8 +3545,9 @@ impl GlimmerGraphExec {
             return Ok(None);
         }
 
-        let mut counts = Vec::with_capacity(requests.len());
-        let mut active: Vec<usize> = Vec::with_capacity(requests.len());
+        let mut counts = [0usize; DEFAULT_MAX_BATCH];
+        let mut active = [0usize; DEFAULT_MAX_BATCH];
+        let mut batch = 0usize;
         let mut total_pred = 0usize;
         for (idx, req) in requests.iter().enumerate() {
             let n = req
@@ -3353,14 +3562,16 @@ impl GlimmerGraphExec {
                 if req.state.draft.is_none() {
                     return Ok(None);
                 }
-                active.push(idx);
+                active[batch] = idx;
+                batch += 1;
                 total_pred += n;
             }
-            counts.push(n);
+            counts[idx] = n;
         }
-        if active.len() < 2 || total_pred >= VERIFY {
+        if batch < 2 || total_pred >= VERIFY {
             return Ok(None);
         }
+        let active = &active[..batch];
 
         for req in requests.iter() {
             self.ensure_batch_slot(ctx, sc, req.slot)?;
@@ -3368,24 +3579,22 @@ impl GlimmerGraphExec {
         }
 
         let ds = sc.scratch.draft.as_ref().context("missing assistant scratch")?;
-        let batch = active.len();
         let total_block_rows = batch * VERIFY;
 
-        let mut ids = vec![d.config.mask_token_id; total_block_rows];
+        let mut ids = [d.config.mask_token_id; DEFAULT_MAX_BATCH * VERIFY];
         for (bi, &idx) in active.iter().enumerate() {
             ids[bi * VERIFY] = requests[idx].first;
         }
-        ds.block_ids
-            .view(0, &[total_block_rows])?
-            .write_bytes(bytemuck::cast_slice(&ids))?;
+        let block_ids_view = ds.block_ids.view(0, &[total_block_rows])?;
+        block_ids_view.write_bytes(bytemuck::cast_slice(&ids[..total_block_rows]))?;
 
-        let state_pos: Vec<(&DFlash2State, usize)> = active
-            .iter()
-            .map(|&idx| {
-                let s = &requests[idx].state;
-                (s.draft.as_ref().expect("checked above"), s.pos)
-            })
-            .collect();
+        let first_draft =
+            requests[active[0]].state.draft.as_ref().expect("checked above");
+        let mut state_pos = [(first_draft, 0usize); DEFAULT_MAX_BATCH];
+        for (bi, &idx) in active.iter().enumerate() {
+            let s = &requests[idx].state;
+            state_pos[bi] = (s.draft.as_ref().expect("checked above"), s.pos);
+        }
 
         let p = ctx.begin_concurrent()?;
         p.set_short();
@@ -3393,7 +3602,7 @@ impl GlimmerGraphExec {
             ctx,
             &p,
             &self.embed,
-            &ds.block_ids.view(0, &[total_block_rows])?,
+            &block_ids_view,
             &sc.scratch.x,
             total_block_rows,
             1.0,
@@ -3405,20 +3614,23 @@ impl GlimmerGraphExec {
         let all_norm = d.encode_draft_block_body_batch(
             ctx,
             &p,
-            &state_pos,
+            &state_pos[..batch],
             ds,
             0,
             &sc.scratch.dequant,
         )?;
 
-        let mut pred_offs = Vec::with_capacity(batch);
+        let mut pred_offs = [0usize; DEFAULT_MAX_BATCH];
+        let mut pred_views: [Option<Tensor>; DEFAULT_MAX_BATCH] =
+            std::array::from_fn(|_| None);
         let mut off = 0usize;
         for (bi, &idx) in active.iter().enumerate() {
             let n = counts[idx];
-            pred_offs.push(off);
+            pred_offs[bi] = off;
             let pred_bi = all_norm.view((bi * VERIFY + 1) * self.h, &[n, self.h])?;
             let x_dst = sc.scratch.x.view(off * self.h, &[n * self.h])?;
             df::cast_bf16_to_f32(ctx, &p, &pred_bi, &x_dst, n * self.h)?;
+            pred_views[bi] = Some(pred_bi);
             off += n;
         }
         p.memory_barrier()?;
@@ -3437,7 +3649,7 @@ impl GlimmerGraphExec {
             let pred_off = pred_offs[bi];
             let req = &requests[idx];
             let state = req.state.draft.as_ref().expect("checked above");
-            let pred_bi = all_norm.view((bi * VERIFY + 1) * self.h, &[n, self.h])?;
+            let pred_bi = pred_views[bi].as_ref().expect("populated above");
             let logits_bi = ds
                 .pred_logits
                 .view(pred_off * self.vocab_size, &[n * self.vocab_size])?;
@@ -3448,7 +3660,7 @@ impl GlimmerGraphExec {
                 ctx,
                 &p,
                 ds,
-                &pred_bi,
+                pred_bi,
                 &logits_bi,
                 df::TopkLayout::Full,
                 &blk_ids_bi,

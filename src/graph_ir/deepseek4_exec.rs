@@ -96,13 +96,14 @@ fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
 /// Writes `words` to the prefix of a U32 GPU tensor and zeroes the tail.
 fn write_words(t: &Tensor, words: &[u32]) -> Result<()> {
     ensure!(t.dtype() == DType::U32, "staging words into a {:?} tensor", t.dtype());
-    ensure!(
-        words.len() <= t.numel(),
-        "{} words do not fit a tensor of {}",
-        words.len(),
-        t.numel()
-    );
-    let mut all = vec![0u32; t.numel()];
+    let n = t.numel();
+    ensure!(words.len() <= n, "{} words do not fit a tensor of {n}", words.len());
+    let mut stack = [0u32; 64];
+    if n <= stack.len() {
+        stack[..words.len()].copy_from_slice(words);
+        return t.write_bytes(bytemuck::cast_slice(&stack[..n]));
+    }
+    let mut all = vec![0u32; n];
     all[..words.len()].copy_from_slice(words);
     t.write_bytes(bytemuck::cast_slice(&all))
 }
@@ -1884,10 +1885,12 @@ impl Ds4GraphExec {
         ensure!(rows <= max_rows, "a verify pass of {rows} rows exceeds {max_rows}");
         ensure!(state.spec.is_none(), "a verify pass is already pending");
         state.ensure_capacity(ctx, state.pos + rows + self.max_drafts() + 1)?;
-        let tokens: Vec<u32> =
-            std::iter::once(pending).chain(drafts.iter().copied()).collect();
-        check_tokens(&tokens, self.cfg.vocab)?;
-        write_words(&scratch.spec_tokens, &tokens)?;
+        let mut tok_buf = [0u32; WIDE_VERIFY_ROWS];
+        tok_buf[0] = pending;
+        tok_buf[1..rows].copy_from_slice(drafts);
+        let tokens = &tok_buf[..rows];
+        check_tokens(tokens, self.cfg.vocab)?;
+        write_words(&scratch.spec_tokens, tokens)?;
         let use_spec = samples(params)
             && scratch.draft_dists.is_some()
             && !drafts.is_empty()
@@ -2601,9 +2604,25 @@ impl Ds4GraphExec {
         pass.memory_barrier()?;
         if let Some(ds) = self.dspark.as_ref().filter(|_| capture) {
             let (slot, row0, rows) = cap(ds.targets.len() - 1).expect("capturing");
+            let st = layout.runs[0].state;
+            if enc.logits != Logits::None {
+                return self.capture_seeds_and_head(
+                    ctx,
+                    pass,
+                    st,
+                    sc,
+                    m,
+                    slot,
+                    row0,
+                    rows,
+                    st.pos + row0,
+                    enc.defer,
+                    enc.logits,
+                    out_logits,
+                );
+            }
             self.capture(ctx, pass, sc, slot, row0, rows)?;
             pass.memory_barrier()?;
-            let st = layout.runs[0].state;
             self.encode_seeds(ctx, pass, st, sc, st.pos + row0, rows, enc.defer)?;
         }
         self.head(ctx, pass, sc, m, enc.logits, out_logits)
@@ -2646,6 +2665,164 @@ impl Ds4GraphExec {
             ds.targets.len(),
             self.cfg.hidden,
         )
+    }
+
+    /// Overlaps DSpark final-layer capture and support-row seeding with the
+    /// disjoint target LM head pipeline (`sc.flat`/`sc.opre`/`sc.hidden`/
+    /// `sc.hidden_norm`/`target` vs `dsc.feat`/`dsc.mainx`/`dsc.kv`/`dsc.kv16`).
+    #[allow(clippy::too_many_arguments)]
+    fn capture_seeds_and_head(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Ds4GraphState,
+        sc: &Ds4GraphScratch,
+        m: usize,
+        slot: usize,
+        row0: usize,
+        cap_rows: usize,
+        p0: usize,
+        defer: bool,
+        logits: Logits,
+        out_logits: Option<&Tensor>,
+    ) -> Result<()> {
+        let (Some(ds), Some(dsc), Some(dst)) = (&self.dspark, &sc.ds, &st.ds) else {
+            return self.head(ctx, pass, sc, m, logits, out_logits);
+        };
+        let cfg = &self.cfg;
+        let exact = sc.verify_rows;
+        let (first, rows) = match logits {
+            Logits::None => return Ok(()),
+            Logits::Last => (m - 1, 1),
+            Logits::All => (0, m),
+        };
+        ensure!(rows <= exact, "logits of {rows} rows exceeds {exact}");
+        let target = out_logits.unwrap_or(&sc.logits);
+        let h = sc.h.view(first * cfg.hc_dim(), &[rows * cfg.hc_dim()])?;
+
+        self.capture(ctx, pass, sc, slot, row0, cap_rows)?;
+        k::rmsnorm(ctx, pass, &h, None, &sc.flat, rows, cfg.hc_dim(), cfg.rms_eps)?;
+        pass.memory_barrier()?;
+
+        self.proj(
+            ctx,
+            pass,
+            &[(&ds.main_proj, &dsc.mainx)],
+            &dsc.feat,
+            cap_rows,
+            exact,
+        )?;
+        self.proj(ctx, pass, &[(&self.out_hc.fn_w, &sc.opre)], &sc.flat, rows, exact)?;
+        pass.memory_barrier()?;
+
+        k::rmsnorm(
+            ctx,
+            pass,
+            &dsc.mainx,
+            Some(&ds.main_norm),
+            &dsc.mainx,
+            cap_rows,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        d::out_collapse(
+            ctx,
+            pass,
+            &sc.opre,
+            &self.out_hc.scale,
+            &self.out_hc.base,
+            &h,
+            &sc.hidden,
+            rows,
+            cfg.hidden,
+            cfg.hc_eps,
+        )?;
+        pass.memory_barrier()?;
+
+        if let Some(l0) = ds.stages.first() {
+            self.proj(ctx, pass, &[(&l0.kv, &dsc.kv)], &dsc.mainx, cap_rows, exact)?;
+        }
+        k::rmsnorm(
+            ctx,
+            pass,
+            &sc.hidden,
+            Some(&self.output_norm),
+            &sc.hidden_norm,
+            rows,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+
+        if let Some(l0) = ds.stages.first() {
+            k::rmsnorm(
+                ctx,
+                pass,
+                &dsc.kv,
+                Some(&l0.kv_norm),
+                &dsc.kv,
+                cap_rows,
+                cfg.head_dim,
+                cfg.rms_eps,
+            )?;
+        }
+        self.proj(ctx, pass, &[(&self.output, target)], &sc.hidden_norm, rows, exact)?;
+        pass.memory_barrier()?;
+
+        if !ds.stages.is_empty() {
+            d::kv_store(
+                ctx,
+                pass,
+                &dsc.kv,
+                &dsc.kv16[0],
+                &st.rope_plain,
+                p0,
+                cap_rows,
+            )?;
+            if !defer {
+                pass.memory_barrier()?;
+                d::ring_store(ctx, pass, &dsc.kv16[0], &dst.rings[0], p0, cap_rows)?;
+            }
+            for (s, l) in ds.stages.iter().enumerate().skip(1) {
+                // Ensure prior `kv_store` (or `ring_store`) finishes before
+                // reusing `dsc.kv`.
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, &[(&l.kv, &dsc.kv)], &dsc.mainx, cap_rows, exact)?;
+                pass.memory_barrier()?;
+                k::rmsnorm(
+                    ctx,
+                    pass,
+                    &dsc.kv,
+                    Some(&l.kv_norm),
+                    &dsc.kv,
+                    cap_rows,
+                    cfg.head_dim,
+                    cfg.rms_eps,
+                )?;
+                pass.memory_barrier()?;
+                d::kv_store(
+                    ctx,
+                    pass,
+                    &dsc.kv,
+                    &dsc.kv16[s],
+                    &st.rope_plain,
+                    p0,
+                    cap_rows,
+                )?;
+                if !defer {
+                    pass.memory_barrier()?;
+                    d::ring_store(
+                        ctx,
+                        pass,
+                        &dsc.kv16[s],
+                        &dst.rings[s],
+                        p0,
+                        cap_rows,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2729,9 +2906,16 @@ impl Ds4GraphExec {
         let n = ds.block;
         let pos0 = st.pos;
         ensure!(pos0 + n <= st.capacity, "drafting past the state's capacity");
-        let mut emb = vec![ds.noise; n];
+        let mut emb_stack = [ds.noise; EXACT_ROWS];
+        let mut emb_heap;
+        let emb: &mut [u32] = if n <= emb_stack.len() {
+            &mut emb_stack[..n]
+        } else {
+            emb_heap = vec![ds.noise; n];
+            &mut emb_heap
+        };
         emb[0] = t;
-        write_words(&dsc.emb_tok, &emb)?;
+        write_words(&dsc.emb_tok, emb)?;
         write_words(&dsc.toks, &[t])?;
         let pass = ctx.begin_concurrent()?;
         pass.set_short();
@@ -2812,7 +2996,9 @@ impl Ds4GraphExec {
             pass.memory_barrier()?;
             let out = dsc.toks.view(i + 1, &[1])?;
             sample_f32(ctx, &pass, &dsc.scores, &sc.sampler, &greedy, 0, &out)?;
-            pass.memory_barrier()?;
+            if i + 1 < n {
+                pass.memory_barrier()?;
+            }
         }
         pass.commit_wait()?;
         let toks = dsc.toks.to_u32()?;

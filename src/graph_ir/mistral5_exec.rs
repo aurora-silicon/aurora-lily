@@ -670,11 +670,14 @@ mod spec {
                     (2, 1),
                     256,
                 )?;
+                self.pass.memory_barrier()?;
                 let residual =
                     &s.spec.as_ref().context("missing Nano MTP scratch")?.residual;
                 self.linear(&m.linear, &s.wide, residual, false)?;
                 self.copy(&last, &prev)?;
+                self.pass.memory_barrier()?;
                 self.rms(residual, &m.attention_norm, &s.x)?;
+                self.pass.memory_barrier()?;
                 self.append_kv(
                     s,
                     &m.indexer,
@@ -698,18 +701,26 @@ mod spec {
             pos: usize,
         ) -> Result<()> {
             self.linear(&m.linear, &s.wide, residual, false)?;
+            self.pass.memory_barrier()?;
             self.rms(residual, &m.attention_norm, &s.x)?;
+            self.rms(residual, &m.shortcut_norm, &s.shortcut)?;
+            self.pass.memory_barrier()?;
             self.linear(&m.proj.q, &s.x, &s.q, false)?;
+            self.linear(&m.routed.gate, &s.shortcut, &s.router, false)?;
+            self.linear(&m.routed.down, &s.shortcut, &s.latent, false)?;
             self.sparse(
                 s,
                 &m.indexer,
                 &ExecLayout::sequence(state, self.rows),
                 Kv::Draft(pos),
                 &m.proj,
-                None,
+                Some(&m.routed),
             )?;
+            self.pass.memory_barrier()?;
+            self.combine(s)?;
             self.linear(&m.proj.out, &s.mixed, &s.update, false)?;
-            self.rms(residual, &m.shortcut_norm, &s.shortcut)?;
+            self.pass.memory_barrier()?;
+            self.routed_norm(s, &m.routed)?;
             self.run(
                 "nano_mtp_add",
                 &[residual, &s.update, &s.routed],
@@ -717,10 +728,14 @@ mod spec {
                 (12, 1),
                 256,
             )?;
-            self.route(s, &m.routed, false)?;
+            self.pass.memory_barrier()?;
+            self.linear(&m.routed.up, &s.latent, &s.routed, false)?;
             self.rms(residual, &m.ffn_norm, &s.x)?;
+            self.pass.memory_barrier()?;
             self.linear(&m.w1, &s.x, &s.mid, true)?;
+            self.pass.memory_barrier()?;
             self.linear(&m.w2, &s.mid, &s.update, false)?;
+            self.pass.memory_barrier()?;
             self.run(
                 "nano_mtp_add",
                 &[residual, &s.update, &s.routed],
@@ -728,6 +743,7 @@ mod spec {
                 (12, 1),
                 256,
             )?;
+            self.pass.memory_barrier()?;
             self.rms(residual, &m.norm, &s.x)
         }
     }
@@ -747,7 +763,9 @@ mod spec {
             if drafts == 0 || state.pos + 1 >= state.max_capacity {
                 return Ok(Vec::new());
             }
-            let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
+            let pass = ctx.begin_concurrent()?;
+            pass.set_short();
+            let g = Graph { split: None, ctx, pass, rows: 1 };
             self.chain(g, state, s, first, drafts, params, step)
         }
 
@@ -778,6 +796,9 @@ mod spec {
             let draft_params = draft_params(params);
             let adaptive = self.self_gating_drafts(state, n);
             for j in 0..n {
+                if j > 0 {
+                    g.pass.memory_barrier()?;
+                }
                 let gated = adaptive && j > 0;
                 if gated {
                     let offset = (j - 1) * GATE_WORDS;
@@ -818,12 +839,15 @@ mod spec {
                     (2, 1),
                     256,
                 )?;
+                g.pass.memory_barrier()?;
                 g.mtp_block(mtp, s, &spec.residual, state, state.pos - 1 + j)?;
+                g.pass.memory_barrier()?;
                 if let Some(head) = &self.draft_head {
                     head.project(&g, &s.x, &s.logits)?;
                 } else {
                     g.linear(&self.w.output, &s.x, &s.logits, false)?;
                 }
+                g.pass.memory_barrier()?;
                 let out = spec.proposals.view(j, &[1])?;
                 let dist = spec.dists.slot(j)?;
                 let index = draft_step(step + j);
@@ -901,29 +925,58 @@ mod spec {
             ids[1..rows].copy_from_slice(drafts);
             let token = s.inputs.view(0, &[rows])?;
             token.write_bytes(bytemuck::cast_slice(&ids[..rows]))?;
-            let mut g = self.target(
+            let (mut g, concurrent_tail) = self.target_ex(
                 ctx,
                 state,
                 s,
                 &token,
                 (rows > 1).then_some(&spec.replay),
                 None,
+                false,
             )?;
             g.read(s, &self.w.readout, &spec.hidden)?;
+            g.pass.memory_barrier()?;
             g.linear(&self.w.output, &spec.hidden, &spec.logits, false)?;
-            VerifySampling {
-                logits: &spec.logits,
-                tokens: &token,
-                draws: &spec.draws,
-                sampler: &s.sampler,
-                params,
-                step0: step,
-                rows,
-                use_spec: !params.is_greedy(),
-                barriers: VerifyBarriers::None,
+            if concurrent_tail {
+                // `catch_up` does not touch `spec.logits`/`spec.draws`/`s.sampler`,
+                // so `nano_mtp_input` overlaps with `output` and its barrier
+                // orders `output` before `VerifySampling`; `append_kv` overlaps
+                // with `VerifySampling`.
+                g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
+                if state.pos == 0 && rows == 1 {
+                    g.pass.memory_barrier()?;
+                }
+                VerifySampling {
+                    logits: &spec.logits,
+                    tokens: &token,
+                    draws: &spec.draws,
+                    sampler: &s.sampler,
+                    params,
+                    step0: step,
+                    rows,
+                    use_spec: !params.is_greedy(),
+                    barriers: if crate::kernels::sample::samples(params) {
+                        VerifyBarriers::AfterEachRow
+                    } else {
+                        VerifyBarriers::None
+                    },
+                }
+                .encode(ctx, &g.pass, |r| spec.dists.slot(r))?;
+            } else {
+                VerifySampling {
+                    logits: &spec.logits,
+                    tokens: &token,
+                    draws: &spec.draws,
+                    sampler: &s.sampler,
+                    params,
+                    step0: step,
+                    rows,
+                    use_spec: !params.is_greedy(),
+                    barriers: VerifyBarriers::None,
+                }
+                .encode(ctx, &g.pass, |r| spec.dists.slot(r))?;
+                g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
             }
-            .encode(ctx, &g.pass, |r| spec.dists.slot(r))?;
-            g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
             g.pass.commit_wait()?;
             let (draws, done) =
                 crate::generate::completed_verification(ctx, &spec.draws, rows)?;
@@ -965,7 +1018,9 @@ mod spec {
             if !rollback && !draft_next {
                 return Ok(Vec::new());
             }
-            let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
+            let pass = ctx.begin_concurrent()?;
+            pass.set_short();
+            let g = Graph { split: None, ctx, pass, rows: 1 };
             if rollback {
                 rb.uncount_if_penalized(&v.params, &v.draws, &s.sampler);
                 g.copy(
@@ -973,6 +1028,9 @@ mod spec {
                     &state.recurrent.view(0, &[RECURRENT])?,
                 )?;
                 g.copy(&spec.hidden.view(accepted * DIM, &[DIM])?, &state.previous()?)?;
+                if draft_next {
+                    g.pass.memory_barrier()?;
+                }
             }
             if draft_next {
                 self.chain(g, state, s, rb.bonus_token, v.next, &v.params, rb.next_step)
@@ -1843,13 +1901,29 @@ impl Graph<'_> {
         threads: usize,
     ) -> Result<()> {
         let pipeline = self.ctx.pipeline(name, "", MslVersion::V3_1)?;
-        let buffers: Vec<_> = t.iter().map(|v| v.binding()).collect();
-        let args: Vec<_> = params.iter().map(|&v| Param::U32(v as u32)).collect();
+        ensure!(t.len() <= 16 && params.len() <= 8, "Nano dispatch arity overflow");
+        let grid = Grid::Threadgroups { groups, threadgroup: (threads, 1, 1) };
+        let mut args = [Param::U32(0); 8];
+        for (dst, &v) in args.iter_mut().zip(params) {
+            *dst = Param::U32(v as u32);
+        }
+        let Some(&first) = t.first() else {
+            return self.pass.dispatch_with(
+                &pipeline,
+                &[],
+                &args[..params.len()],
+                grid,
+            );
+        };
+        let mut buffers = [first.binding(); 16];
+        for (dst, src) in buffers[1..].iter_mut().zip(&t[1..]) {
+            *dst = src.binding();
+        }
         self.pass.dispatch_with(
             &pipeline,
-            &buffers,
-            &args,
-            Grid::Threadgroups { groups, threadgroup: (threads, 1, 1) },
+            &buffers[..t.len()],
+            &args[..params.len()],
+            grid,
         )
     }
 
@@ -3388,18 +3462,33 @@ impl Mistral5GraphExec {
         replay: Option<&Tensor>,
         ring: Option<&mut PendingRing<'a>>,
     ) -> Result<Graph<'a>> {
+        Ok(self.target_ex(ctx, state, s, token, replay, ring, true)?.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn target_ex<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Mistral5GraphState,
+        s: &Mistral5GraphScratch,
+        token: &Tensor,
+        replay: Option<&Tensor>,
+        ring: Option<&mut PendingRing<'a>>,
+        resume_serial: bool,
+    ) -> Result<(Graph<'a>, bool)> {
         ensure!(
             (1..=s.inputs.numel()).contains(&token.numel())
                 && state.pos + token.numel() <= state.capacity,
             "Nano cache exhausted"
         );
-        self.target_rows(
+        self.target_rows_ex(
             ctx,
             &ExecLayout::sequence(state, token.numel()),
             s,
             token,
             replay,
             ring,
+            resume_serial,
         )
     }
 
@@ -3410,8 +3499,22 @@ impl Mistral5GraphExec {
         s: &Mistral5GraphScratch,
         token: &Tensor,
         replay: Option<&Tensor>,
-        mut ring: Option<&mut PendingRing<'a>>,
+        ring: Option<&mut PendingRing<'a>>,
     ) -> Result<Graph<'a>> {
+        Ok(self.target_rows_ex(ctx, layout, s, token, replay, ring, true)?.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn target_rows_ex<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        layout: &ExecLayout<'_>,
+        s: &Mistral5GraphScratch,
+        token: &Tensor,
+        replay: Option<&Tensor>,
+        mut ring: Option<&mut PendingRing<'a>>,
+        resume_serial: bool,
+    ) -> Result<(Graph<'a>, bool)> {
         let overlap = token.numel() <= 4
             && self.placement == Placement::Resident
             && ring.is_none();
@@ -3516,7 +3619,12 @@ impl Mistral5GraphExec {
                 g.write(s, &f.conn, f.routed.is_some())?;
             }
         }
-        g.pass.resume_serial()?;
-        Ok(g)
+        if resume_serial {
+            g.pass.resume_serial()?;
+            Ok((g, false))
+        } else {
+            g.pass.memory_barrier()?;
+            Ok((g, overlap))
+        }
     }
 }

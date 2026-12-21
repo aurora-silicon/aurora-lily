@@ -53,8 +53,8 @@ use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::projection::{ProjectionRows, gemv_chunks, row_chunks};
 use crate::kernels::sample::{
     DraftDist, DraftDists, SamplerScratch, SamplingParams, VerifyBarriers,
-    VerifySampling, draft_params, draft_step, sample_draft_prob_f32, sample_f32,
-    samples,
+    VerifySampling, draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
+    sample_f32, samples,
 };
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
@@ -564,6 +564,7 @@ struct DraftLayerW {
     out_scale: Tensor,
     swa: bool,
     head_dim: usize,
+    kv_il: usize,
 }
 
 struct DraftScratch {
@@ -615,6 +616,7 @@ impl Gemma4GraphDraft {
         ctx: &MetalContext,
         path: &Path,
         target: &Config,
+        kv_source: &[usize],
         max_drafts: usize,
         verify_max_drafts: usize,
     ) -> Result<Self> {
@@ -651,6 +653,10 @@ impl Gemma4GraphDraft {
         for (il, &swa) in swa.iter().enumerate() {
             let n = |s: &str| format!("blk.{il}.{s}");
             let d = if swa { dh_swa } else { dh };
+            let tl = target
+                .last_kv_layer(swa)
+                .context("the target has no layer of the kind the draft model reads")?;
+            let kv_il = kv_source[tl];
             layers.push(DraftLayerW {
                 attn_norm: mapped.f32(&n("attn_norm.weight"))?,
                 q: mapped.q(&n("attn_q.weight"))?,
@@ -665,6 +671,7 @@ impl Gemma4GraphDraft {
                 out_scale: mapped.f32(&n("layer_output_scale.weight"))?,
                 swa,
                 head_dim: d,
+                kv_il,
             });
         }
         let pre_proj = mapped.q("nextn.pre_projection.weight")?;
@@ -731,12 +738,30 @@ impl Gemma4GraphDraft {
         write_u32s(&self.sc.io, &[token])
     }
 
-    fn read(&self, n: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+    fn read_kept(&self, n: usize, min_prob: Option<f32>) -> Result<Vec<u32>> {
         ensure!(n <= self.max_drafts, "{n} drafts exceed {}", self.max_drafts);
-        Ok((
-            self.sc.io.to_u32()?[1..=n].to_vec(),
-            self.sc.probs.to_f32()?[..n].to_vec(),
-        ))
+        let mut tokens = [0u32; draft::MTP_MAX_DRAFTS];
+        copy_gpu_to_host_at(
+            &self.sc.io,
+            4,
+            bytemuck::cast_slice_mut(&mut tokens[..n]),
+            0,
+            n * 4,
+        );
+        let keep = if let Some(floor) = min_prob {
+            let mut probs = [0.0f32; draft::MTP_MAX_DRAFTS];
+            copy_gpu_to_host_at(
+                &self.sc.probs,
+                0,
+                bytemuck::cast_slice_mut(&mut probs[..n]),
+                0,
+                n * 4,
+            );
+            probs[..n].iter().take_while(|&&p| p >= floor).count()
+        } else {
+            n
+        };
+        Ok(tokens[..keep].to_vec())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,25 +804,42 @@ impl Gemma4GraphDraft {
                 self.encode_layer(ctx, pass, target, st, tsc, l, il, p)?;
             }
             k::gemv(ctx, pass, &self.embed, &sc.hn, &sc.logits, 1)?;
-            k::gemv(ctx, pass, &self.post_proj, &sc.hn, &sc.h_next, 1)?;
+            if d + 1 < n {
+                k::gemv(ctx, pass, &self.post_proj, &sc.hn, &sc.h_next, 1)?;
+            }
             pass.memory_barrier()?;
             let out = sc.io.view(d + 1, &[1])?;
-            let prob = sc.probs.view(d, &[1])?;
             let dist = sc.draft_dists.slot(d)?;
-            sample_draft_prob_f32(
-                ctx,
-                pass,
-                &sc.logits,
-                tsc.sampler(),
-                &head_params,
-                draft_step(step0 + d),
-                &out,
-                &dist,
-                &prob,
-                &sc.argmax_sums,
-            )?;
-            g4::copy(ctx, pass, &sc.h_next, &h_part, th)?;
-            pass.memory_barrier()?;
+            if samples(params) {
+                sample_draft_f32(
+                    ctx,
+                    pass,
+                    &sc.logits,
+                    tsc.sampler(),
+                    &head_params,
+                    draft_step(step0 + d),
+                    &out,
+                    &dist,
+                )?;
+            } else {
+                let prob = sc.probs.view(d, &[1])?;
+                sample_draft_prob_f32(
+                    ctx,
+                    pass,
+                    &sc.logits,
+                    tsc.sampler(),
+                    &head_params,
+                    draft_step(step0 + d),
+                    &out,
+                    &dist,
+                    &prob,
+                    &sc.argmax_sums,
+                )?;
+            }
+            if d + 1 < n {
+                g4::copy(ctx, pass, &sc.h_next, &h_part, th)?;
+                pass.memory_barrier()?;
+            }
         }
         Ok(())
     }
@@ -820,11 +862,7 @@ impl Gemma4GraphDraft {
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.q, &sc.hn, &sc.q, 1)?;
         pass.memory_barrier()?;
-        let tl = target
-            .cfg
-            .last_kv_layer(l.swa)
-            .context("the target has no layer of the kind the draft model reads")?;
-        let kv_il = target.kv_source[tl];
+        let kv_il = l.kv_il;
         let k_norm = target.layers[kv_il]
             .k_norm
             .as_ref()
@@ -1330,6 +1368,7 @@ impl Gemma4GraphExec {
                 ctx,
                 &dp,
                 &cfg,
+                &kv_source,
                 cap_drafts,
                 verify_max_drafts,
             )?;
@@ -1865,13 +1904,8 @@ impl Gemma4GraphExec {
             step0,
         )?;
         pass.commit_wait()?;
-        let (tokens, probs) = draft.read(n)?;
-        let keep = if samples(params) {
-            n
-        } else {
-            probs.iter().take_while(|&&p| p >= self.draft_min_prob).count()
-        };
-        let out = tokens[..keep].to_vec();
+        let min_prob = (!samples(params)).then_some(self.draft_min_prob);
+        let out = draft.read_kept(n, min_prob)?;
         state.last_drafts.extend_from_slice(&out);
         Ok(out)
     }

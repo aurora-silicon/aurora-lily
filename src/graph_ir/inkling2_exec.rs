@@ -2001,17 +2001,25 @@ impl Inkling2GraphExec {
             check_tokens(&[first], self.cfg.vocab_unpadded)?;
             let limit = drafts.min(df.config.max_drafts()).min(vs.max_rows - 1);
             let attn_len = df.config.attn_block_len(limit);
-            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            let mut block_stack = [df.config.mask_token_id; 32];
+            let mut block_heap;
+            let block_ids: &mut [u32] = if attn_len <= block_stack.len() {
+                &mut block_stack[..attn_len]
+            } else {
+                block_heap = vec![df.config.mask_token_id; attn_len];
+                &mut block_heap
+            };
             block_ids[0] = first;
             dsc.block_ids
                 .view(0, &[attn_len])?
-                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+                .write_bytes(bytemuck::cast_slice(block_ids))?;
             let rng_step = dst.next_rng_step(limit);
             let cp = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
             cp.set_short();
             self.encode_dflash2_draft(
                 ctx, &cp, dst, dsc, scratch, vs, state.pos, limit, params, rng_step,
+                false,
             )?;
             cp.commit_wait()?;
             return self.collect_dflash2_proposals(state, vs, limit);
@@ -2121,9 +2129,19 @@ impl Inkling2GraphExec {
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         let rows = 1 + drafts.len();
         state.ensure_capacity(ctx, state.pos + rows)?;
-        let tokens: Vec<u32> =
-            std::iter::once(pending).chain(drafts.iter().copied()).collect();
-        check_tokens(&tokens, self.cfg.vocab_unpadded)?;
+        let mut tok_stack = [0u32; 32];
+        let mut tok_heap;
+        let tokens: &[u32] = if rows <= tok_stack.len() {
+            tok_stack[0] = pending;
+            tok_stack[1..rows].copy_from_slice(drafts);
+            &tok_stack[..rows]
+        } else {
+            tok_heap = Vec::with_capacity(rows);
+            tok_heap.push(pending);
+            tok_heap.extend_from_slice(drafts);
+            &tok_heap
+        };
+        check_tokens(tokens, self.cfg.vocab_unpadded)?;
 
         let pos_before = state.pos;
         if let Some(ds_state) = &mut state.dspark {
@@ -2199,14 +2217,24 @@ impl Inkling2GraphExec {
             && self.can_use_dyn_pos_verify(ctx, state, rows, pos_before);
 
         let greedy = params.is_greedy() && no_penalties;
-        scratch.stage_tokens(&tokens)?;
+        scratch.stage_tokens(tokens)?;
         if can_dyn {
             vs.pos_gpu.write_bytes(bytemuck::cast_slice(&[pos_before as u32]))?;
             if !greedy {
-                let steps: Vec<u32> = (0..rows).map(|r| (step0 + r) as u32).collect();
+                let mut step_stack = [0u32; 32];
+                let mut step_heap;
+                let steps: &mut [u32] = if rows <= step_stack.len() {
+                    &mut step_stack[..rows]
+                } else {
+                    step_heap = vec![0u32; rows];
+                    &mut step_heap
+                };
+                for (r, slot) in steps.iter_mut().enumerate() {
+                    *slot = (step0 + r) as u32;
+                }
                 vs.step_gpu
                     .view(0, &[rows])?
-                    .write_bytes(bytemuck::cast_slice(&steps))?;
+                    .write_bytes(bytemuck::cast_slice(steps))?;
             }
         }
 
@@ -2489,11 +2517,18 @@ impl Inkling2GraphExec {
                     .min(df.config.max_drafts())
                     .min(vs.max_rows - 1);
                 let attn_len = df.config.attn_block_len(df2_limit);
-                let mut block_ids = vec![df.config.mask_token_id; attn_len];
+                let mut block_stack = [df.config.mask_token_id; 32];
+                let mut block_heap;
+                let block_ids: &mut [u32] = if attn_len <= block_stack.len() {
+                    &mut block_stack[..attn_len]
+                } else {
+                    block_heap = vec![df.config.mask_token_id; attn_len];
+                    &mut block_heap
+                };
                 block_ids[0] = anchor;
                 dsc.block_ids
                     .view(0, &[attn_len])?
-                    .write_bytes(bytemuck::cast_slice(&block_ids))?;
+                    .write_bytes(bytemuck::cast_slice(block_ids))?;
             } else if has_ds {
                 let ds = self.dspark.as_ref().expect("checked");
                 scratch.stage_tokens(&[anchor])?;
@@ -2510,6 +2545,20 @@ impl Inkling2GraphExec {
             let cp = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
             cp.set_short();
+            let pre_embed_df2 = do_propose && use_df2 && df2_limit > 0 && has_df2;
+            if pre_embed_df2
+                && let (Some(df), Some(dsc)) = (&self.dflash2, &scratch.dflash2)
+            {
+                // Overlap token embedding with `materialize_ctx`'s `df.fc`
+                // projection: `materialize_ctx` does not touch `block_ids` or
+                // `dflash2_embed_f32` and emits `level_barrier` right after
+                // `df.fc`, completing this embed before `rms_norm` runs.
+                let attn_len = df.config.attn_block_len(df2_limit);
+                let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
+                let emb_f32 =
+                    scratch.dflash2_embed_f32.view(0, &[attn_len * self.cfg.hidden])?;
+                ik::embed(ctx, &cp, &blk_ids, &self.tok_embd, &emb_f32, attn_len)?;
+            }
             if let (Some(df), Some(dst), Some(dsc)) =
                 (&self.dflash2, &state.dflash2, &scratch.dflash2)
             {
@@ -2556,6 +2605,7 @@ impl Inkling2GraphExec {
                         df2_limit,
                         &pending.params,
                         rng_step,
+                        pre_embed_df2,
                     )?;
                 } else if let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark)
                 {
@@ -2629,6 +2679,7 @@ impl Inkling2GraphExec {
         limit: usize,
         params: &SamplingParams,
         rng_step: usize,
+        embed_done: bool,
     ) -> Result<()> {
         let df = self
             .dflash2
@@ -2637,10 +2688,12 @@ impl Inkling2GraphExec {
         let h = self.cfg.hidden;
         let valid_vocab = self.cfg.vocab_unpadded;
         let attn_len = df.config.attn_block_len(limit);
-        let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
         let emb_f32 = sc.dflash2_embed_f32.view(0, &[attn_len * h])?;
-        ik::embed(ctx, pass, &blk_ids, &self.tok_embd, &emb_f32, attn_len)?;
-        pass.memory_barrier()?;
+        if !embed_done {
+            let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
+            ik::embed(ctx, pass, &blk_ids, &self.tok_embd, &emb_f32, attn_len)?;
+            pass.memory_barrier()?;
+        }
         ik::rms_norm(
             ctx,
             pass,
@@ -3022,7 +3075,6 @@ impl Inkling2GraphExec {
                     skip,
                     count,
                 )?;
-                cp.level_barrier(&[dst_aux])?;
             }
 
             let layer = &self.layers[ip];
@@ -5081,7 +5133,9 @@ impl Inkling2GraphExec {
                     skip,
                     count,
                 )?;
-                cp.level_barrier(&[dst_aux])?;
+                if !compute_logits {
+                    cp.level_barrier(&[dst_aux])?;
+                }
             }
             if compute_logits {
                 let (count, raw, logits) = match logits_mode {
