@@ -13,6 +13,20 @@ use super::linear::{
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
+/// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` projection prefill path
+/// is available on `ctx` and not disabled via `LILY_PROJECTION_I8=0`.
+pub(crate) fn projection_i8_available(ctx: &MetalContext) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        ctx.matrix16_int8() && env_bool_not_false("LILY_PROJECTION_I8")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        false
+    }
+}
+
 /// Shared GGUF projection policy. Keep small rows on the exact GEMV
 /// reduction even for a short prompt or several independent sessions.
 #[derive(Clone, Copy)]
@@ -34,13 +48,10 @@ impl ProjectionRows {
     ) -> bool {
         if self.len <= self.gemv_limit
             || self.len < 32
-            || !ctx.matrix16_int8()
+            || !projection_i8_available(ctx)
             || sets.is_empty()
             || x.dtype() != crate::tensor::DType::F32
         {
-            return false;
-        }
-        if !env_bool_not_false("LILY_PROJECTION_I8") {
             return false;
         }
         let w0 = sets[0].0;
@@ -84,13 +95,10 @@ impl ProjectionRows {
         scratch: &Tensor,
     ) -> bool {
         if self.len <= self.gemv_limit
-            || !ctx.matrix16_int8()
+            || !projection_i8_available(ctx)
             || sets.is_empty()
             || x.dtype() != crate::tensor::DType::F32
         {
-            return false;
-        }
-        if !env_bool_not_false("LILY_PROJECTION_I8") {
             return false;
         }
         let w0 = sets[0].0;

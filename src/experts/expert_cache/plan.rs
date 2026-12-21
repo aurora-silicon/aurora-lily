@@ -27,13 +27,25 @@ pub(crate) fn memory_limit(
     requested: Option<u64>,
     projector: Option<&Path>,
 ) -> Option<u64> {
+    memory_limit_with_extra(ctx, path, requested, projector, 0)
+}
+
+/// Like [`memory_limit`], adding `extra_bytes` of load-time weight expansion
+/// (such as repacked `Q4_K` NAX tiles) to the automatic-limit file estimate.
+pub(crate) fn memory_limit_with_extra(
+    ctx: &MetalContext,
+    path: &Path,
+    requested: Option<u64>,
+    projector: Option<&Path>,
+    extra_bytes: u64,
+) -> Option<u64> {
     let working_set = ctx.recommended_working_set() as u64;
     if let Some(limit) = requested {
         #[cfg(target_os = "linux")]
         let limit = memory::cap_limit_to_working_set(limit, working_set);
         return Some(limit);
     }
-    let mut bytes = std::fs::metadata(path).ok()?.len();
+    let mut bytes = std::fs::metadata(path).ok()?.len().saturating_add(extra_bytes);
     if let Some(mp) = projector
         && let Ok(meta) = std::fs::metadata(mp)
     {

@@ -391,7 +391,7 @@ void main() {
 // ===========================================================================
 // Matches the `gemv_cmat_quant_group` ABI (Buffers 0 X, 1..4 W0..W3,
 // 5..8 Y0..Y3; Params 9 K, 10 M==1, 11 unused, 12..15 N0..N3, 16 x_stride
-// == K, 17 y_stride == 0). Streams 384-byte tiles with 8-byte nibble +
+// == K, 17 y_stride == 0). Streams 320-byte tiles with 8-byte nibble +
 // 16-byte scale loads, a subgroup xsum reduction for the min term, and
 // 3x butterfly reduction with 4-SG Split-K over 256 B shared memory.
 #if defined(KERNEL_glm53_gemv_q4_k_repacked_m1_sk4)

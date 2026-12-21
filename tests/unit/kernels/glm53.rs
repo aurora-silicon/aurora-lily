@@ -6804,7 +6804,10 @@ fn cmat_q8_0_f32_ds4_kv_a_576x4096_matches_cpu_and_is_row_invariant() {
         let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
         if cmat_q8_0_f32_min_rows() <= rows {
             if cmat_q8_0_f32_min_m(GemvMode::Standard).is_some() {
-                assert_eq!(GemvMode::Standard.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+                assert_eq!(
+                    GemvMode::Standard.max_rows_for(&ctx, &w),
+                    GEMV_MAX_ROWS_VERIFY
+                );
             }
             if cmat_q8_0_f32_min_m(GemvMode::R2).is_some() {
                 assert_eq!(GemvMode::R2.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
@@ -7082,32 +7085,34 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
     // - Q6_K: `W * bf16(x)`
     // - Q4_K / Q5_K: `sum(a * q * bf16(x)) - sum(b * x)` = `W * bf16(x) + W_min * (x - bf16(x))`
     //   where `W_min` decodes each block with its code bytes zeroed (`-b` per element).
-    let make_min_mat = |ty: GgmlType, raw: &[u8], rows: usize, cols: usize| -> Option<r::Mat> {
-        let block_bytes = match ty {
-            GgmlType::Q4K => 144usize,
-            GgmlType::Q5K => 176usize,
-            _ => return None,
-        };
-        let mut zeroed = raw.to_vec();
-        for blk in zeroed.chunks_exact_mut(block_bytes) {
-            blk[16..].fill(0);
-        }
-        Some(mat(ty, &zeroed, rows, cols))
-    };
-    let kernel_ref_mv = |cpu: &r::Mat, cpu_min: Option<&r::Mat>, x: &[f32]| -> Vec<f32> {
-        let x_bf16: Vec<f32> =
-            x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
-        let mut out = cpu.mv(&x_bf16);
-        if let Some(cmin) = cpu_min {
-            let x_delta: Vec<f32> =
-                x.iter().zip(&x_bf16).map(|(&a, &b)| a - b).collect();
-            let corr = cmin.mv(&x_delta);
-            for (o, c) in out.iter_mut().zip(&corr) {
-                *o += *c;
+    let make_min_mat =
+        |ty: GgmlType, raw: &[u8], rows: usize, cols: usize| -> Option<r::Mat> {
+            let block_bytes = match ty {
+                GgmlType::Q4K => 144usize,
+                GgmlType::Q5K => 176usize,
+                _ => return None,
+            };
+            let mut zeroed = raw.to_vec();
+            for blk in zeroed.chunks_exact_mut(block_bytes) {
+                blk[16..].fill(0);
             }
-        }
-        out
-    };
+            Some(mat(ty, &zeroed, rows, cols))
+        };
+    let kernel_ref_mv =
+        |cpu: &r::Mat, cpu_min: Option<&r::Mat>, x: &[f32]| -> Vec<f32> {
+            let x_bf16: Vec<f32> =
+                x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+            let mut out = cpu.mv(&x_bf16);
+            if let Some(cmin) = cpu_min {
+                let x_delta: Vec<f32> =
+                    x.iter().zip(&x_bf16).map(|(&a, &b)| a - b).collect();
+                let corr = cmin.mv(&x_delta);
+                for (o, c) in out.iter_mut().zip(&corr) {
+                    *o += *c;
+                }
+            }
+            out
+        };
 
     for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
         let ks: &[usize] = if ty == GgmlType::Q5K {
@@ -7224,8 +7229,11 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     };
                     run(&ctx, |p| call_raw_layout(p, ty, &[(w, &y)], &tx, 1, l1));
                     let got = y.to_f32().unwrap();
-                    let mut want =
-                        kernel_ref_mv(cpu, cpu_min, &x_str[r * x_stride..r * x_stride + cols]);
+                    let mut want = kernel_ref_mv(
+                        cpu,
+                        cpu_min,
+                        &x_str[r * x_stride..r * x_stride + cols],
+                    );
                     want.resize(w.rows + TAIL, UNWRITTEN);
                     assert_close(&got, &want, 2e-3, 1e-3);
                     m1_str.push(y.raw_bytes()[..w.rows * 4].to_vec());
@@ -8224,6 +8232,35 @@ fn gemv_q4_k_repacked_matches_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(0x5250_0402);
+    let dequant_repacked_f16 =
+        |raw: &[u8], rep: &[u8], rows: usize, cols: usize| -> r::Mat {
+            let row_bytes = GgmlType::Q4K.row_bytes(cols).unwrap();
+            let n_blocks = cols / 32;
+            let mut w = vec![0f32; rows * cols];
+            for row in 0..rows {
+                let nt = row / 16;
+                let row_in_tile = row % 16;
+                for blk in 0..n_blocks {
+                    let tile_base = (nt * n_blocks + blk) * 320;
+                    let s_off = tile_base + 256 + row_in_tile * 4;
+                    let d_eff =
+                        f16::from_le_bytes([rep[s_off], rep[s_off + 1]]).to_f32();
+                    let m_eff =
+                        f16::from_le_bytes([rep[s_off + 2], rep[s_off + 3]]).to_f32();
+                    let j = blk & 7;
+                    let sb = blk >> 3;
+                    let shift = (j & 1) * 4;
+                    let qoff = 16 + ((j >> 1) * 32);
+                    let b = row * row_bytes + sb * 144;
+                    let dst = row * cols + blk * 32;
+                    for l in 0..32 {
+                        let q = (raw[b + qoff + l] >> shift) & 15;
+                        w[dst + l] = d_eff * f32::from(q) - m_eff;
+                    }
+                }
+            }
+            r::Mat { rows, cols, w }
+        };
     for (cols, row_list) in [
         (256usize, vec![17usize, 65, 144]),
         (512, vec![17, 65, 144, 256]),
@@ -8231,6 +8268,7 @@ fn gemv_q4_k_repacked_matches_cpu() {
     ] {
         let mut rep_ws = Vec::new();
         let mut cpus = Vec::new();
+        let mut rep_cpus = Vec::new();
         for &rows in &row_list {
             let raw = random_blocks(&mut rng, GgmlType::Q4K, rows * cols);
             cpus.push(mat(GgmlType::Q4K, &raw, rows, cols));
@@ -8240,7 +8278,9 @@ fn gemv_q4_k_repacked_matches_cpu() {
             run(&ctx, |p| {
                 w_rep = Some(repack_q4_k_nax_tile(&ctx, p, &w_raw).unwrap());
             });
-            rep_ws.push(w_rep.unwrap());
+            let w_rep = w_rep.unwrap();
+            rep_cpus.push(dequant_repacked_f16(&raw, &w_rep.t.raw_bytes(), rows, cols));
+            rep_ws.push(w_rep);
         }
         for &m in &[1usize, 2, 6, 16] {
             let x_cpu = f32s(&mut rng, m * cols, -1.5, 1.5);
@@ -8254,18 +8294,27 @@ fn gemv_q4_k_repacked_matches_cpu() {
             for (idx, w) in rep_ws.iter().enumerate() {
                 let got = ys[idx].to_f32().unwrap();
                 let want_cpu = &cpus[idx];
+                let rep_cpu = &rep_cpus[idx];
 
-                // f16 (d_eff, m_eff) rounding gives ~5e-4 relative error
-                // per term, amplified by cancellation in long dots; check
-                // RMS against the f32 CPU reference (unit-K test pins the
-                // exact single-term values).
+                // Check both against the raw f32-scale Q4_K CPU reference (f16
+                // (d_eff, m_eff) rounding gives ~5e-4 relative error per term,
+                // amplified by cancellation in long dots) and tightly against
+                // the CPU reference using the exact repacked f16 scales (which
+                // differs only in FP32 summation order).
                 let mut err_sq = 0.0f64;
                 let mut want_sq = 0.0f64;
+                let mut rep_err_sq = 0.0f64;
+                let mut rep_want_sq = 0.0f64;
                 for r in 0..m {
-                    let want = want_cpu.mv(&x_cpu[r * cols..(r + 1) * cols]);
-                    for (c, &wv) in want.iter().enumerate() {
-                        err_sq += f64::from(got[r * w.rows + c] - wv).powi(2);
-                        want_sq += f64::from(wv).powi(2);
+                    let xr = &x_cpu[r * cols..(r + 1) * cols];
+                    let want = want_cpu.mv(xr);
+                    let rep_want = rep_cpu.mv(xr);
+                    for c in 0..w.rows {
+                        let g = got[r * w.rows + c];
+                        err_sq += f64::from(g - want[c]).powi(2);
+                        want_sq += f64::from(want[c]).powi(2);
+                        rep_err_sq += f64::from(g - rep_want[c]).powi(2);
+                        rep_want_sq += f64::from(rep_want[c]).powi(2);
                     }
                 }
                 let rms = (err_sq / (m * w.rows) as f64).sqrt();
@@ -8274,6 +8323,13 @@ fn gemv_q4_k_repacked_matches_cpu() {
                 assert!(
                     rms <= 1e-2 * want_rms,
                     "Q4_K repacked GEMV K={cols} N={} m={m}: rms {rms} of {want_rms}",
+                    w.rows
+                );
+                let rep_rms = (rep_err_sq / (m * w.rows) as f64).sqrt();
+                let rep_want_rms = (rep_want_sq / (m * w.rows) as f64).sqrt();
+                assert!(
+                    rep_rms <= 1e-4 * rep_want_rms,
+                    "Q4_K repacked GEMV (f16-scale ref) K={cols} N={} m={m}: rms {rep_rms} of {rep_want_rms}",
                     w.rows
                 );
             }
@@ -8350,7 +8406,11 @@ fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
                 rows_per_wg: 16,
                 tg: 128,
             },
-            CmatKernel { name: "glm53_cmat_q8_0_f32_n16_sk4", rows_per_wg: 16, tg: 128 },
+            CmatKernel {
+                name: "glm53_cmat_q8_0_f32_n16_sk4",
+                rows_per_wg: 16,
+                tg: 128,
+            },
         ),
         (
             CmatKernel {
@@ -8358,7 +8418,11 @@ fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
                 rows_per_wg: 16,
                 tg: 256,
             },
-            CmatKernel { name: "glm53_cmat_q8_0_f32_n16_sk8", rows_per_wg: 16, tg: 256 },
+            CmatKernel {
+                name: "glm53_cmat_q8_0_f32_n16_sk8",
+                rows_per_wg: 16,
+                tg: 256,
+            },
         ),
     ];
 
@@ -8403,8 +8467,10 @@ fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
                 let raw_sets: Vec<(&QWeight, &Tensor)> =
                     raw_ws.iter().zip(&ys_raw).collect();
                 run(&ctx, |p| {
-                    gemv_cmat_quant_group(&ctx, p, rep_k, &rep_sets, &tx, m, l).unwrap();
-                    gemv_cmat_quant_group(&ctx, p, raw_k, &raw_sets, &tx, m, l).unwrap();
+                    gemv_cmat_quant_group(&ctx, p, rep_k, &rep_sets, &tx, m, l)
+                        .unwrap();
+                    gemv_cmat_quant_group(&ctx, p, raw_k, &raw_sets, &tx, m, l)
+                        .unwrap();
                 });
                 for (idx, &rows) in row_list.iter().enumerate() {
                     let got = ys_rep[idx].raw_bytes();
@@ -8447,24 +8513,19 @@ fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
         // Verify GemvMode::Standard m=1 vectorized repacked GEMV matches raw Q8_0 across all 4 sets.
         let std_raw_ys: Vec<Tensor> = raw_ws.iter().map(|w| out(w.rows)).collect();
         let std_rep_ys: Vec<Tensor> = rep_ws.iter().map(|w| out(w.rows)).collect();
-        let std_raw_sets: Vec<(&QWeight, &Tensor)> = raw_ws.iter().zip(&std_raw_ys).collect();
-        let std_rep_sets: Vec<(&QWeight, &Tensor)> = rep_ws.iter().zip(&std_rep_ys).collect();
+        let std_raw_sets: Vec<(&QWeight, &Tensor)> =
+            raw_ws.iter().zip(&std_raw_ys).collect();
+        let std_rep_sets: Vec<(&QWeight, &Tensor)> =
+            rep_ws.iter().zip(&std_rep_ys).collect();
         run(&ctx, |p| {
-            GemvMode::Standard
-                .sets_chunked(&ctx, p, &std_raw_sets, &tx1, 1)
-                .unwrap();
-            GemvMode::Standard
-                .sets_chunked(&ctx, p, &std_rep_sets, &tx1, 1)
-                .unwrap();
+            GemvMode::Standard.sets_chunked(&ctx, p, &std_raw_sets, &tx1, 1).unwrap();
+            GemvMode::Standard.sets_chunked(&ctx, p, &std_rep_sets, &tx1, 1).unwrap();
         });
         for (si, (ra, rb)) in std_raw_ys.iter().zip(&std_rep_ys).enumerate() {
             let a = ra.to_f32().unwrap();
             let b = rb.to_f32().unwrap();
-            let max_err = a
-                .iter()
-                .zip(&b)
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f32, f32::max);
+            let max_err =
+                a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
             assert!(
                 max_err < 1e-4,
                 "Standard m=1 repacked GEMV set {si} (cols={cols}) max_err={max_err}"
@@ -8578,7 +8639,8 @@ fn gemv_glimmer_q8_repacked_ab() {
 
     for (label, rows, cols, mult) in shapes {
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
-        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+        let w_raw =
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
         let mut w_rep = None;
         run(&ctx, |p| {
             w_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_raw).unwrap());
@@ -8598,8 +8660,9 @@ fn gemv_glimmer_q8_repacked_ab() {
             for (vi, &(_, kern_opt, is_rep)) in variants.iter().enumerate() {
                 let w = if is_rep { &w_rep } else { &w_raw };
                 let dispatch = |p: &ComputePass<'_>| match kern_opt {
-                    None => gemv_cmat_q8_0_ozaki_sets(&ctx, p, &[(w, &yv)], &xv, m)
-                        .unwrap(),
+                    None => {
+                        gemv_cmat_q8_0_ozaki_sets(&ctx, p, &[(w, &yv)], &xv, m).unwrap()
+                    }
                     Some(kern) => {
                         gemv_cmat_quant_group(&ctx, p, kern, &[(w, &yv)], &xv, m, l)
                             .unwrap()
@@ -8652,13 +8715,16 @@ fn gemv_glimmer_q8_repacked_ab() {
     }
 
     // Also benchmark 52-layer prefill GEMM: raw gemm_bx vs repacked gemm_bx at M=64, 128, 256, 512.
-    eprintln!("\n=== Full Glimmer 1.5 30B 52L Prefill GEMM (raw bx vs repacked bx) ===");
+    eprintln!(
+        "\n=== Full Glimmer 1.5 30B 52L Prefill GEMM (raw bx vs repacked bx) ==="
+    );
     let prefill_ms = [64usize, 128, 256, 512];
     let mut prefill_raw = [0.0f64; 4];
     let mut prefill_rep = [0.0f64; 4];
     for &(label, rows, cols, mult) in &shapes[..5] {
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
-        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+        let w_raw =
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
         let mut w_rep = None;
         run(&ctx, |p| {
             w_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_raw).unwrap());

@@ -341,7 +341,8 @@ fn glimmer_attention_has_no_sink_and_wraps() -> Result<()> {
             }
             let p = ctx.begin()?;
             inkling2::glimmer_attention(
-                &ctx, &p, &q, &k, &v, &q, &out, &partial, &q_pack, rows, pos, window, mu,
+                &ctx, &p, &q, &k, &v, &q, &out, &partial, &q_pack, rows, pos, window,
+                mu,
             )?;
             p.commit_wait()?;
             assert_close(&out.to_f32()?, &expected, 1e-4, 1e-4);
@@ -532,11 +533,8 @@ fn glimmer_vision_grid_and_geometry() -> Result<()> {
     assert_eq!(interp.len(), 2 * 2 * 8);
     // (0,0) in 2x2 maps to fy=(0.5)/0.5 - 0.5 = 0.5, fx=0.5 -> average of (0,0),(0,1),(1,0),(1,1)
     for c in 0..8 {
-        let expect = 0.25
-            * (table[c]
-                + table[8 + c]
-                + table[4 * 8 + c]
-                + table[5 * 8 + c]);
+        let expect =
+            0.25 * (table[c] + table[8 + c] + table[4 * 8 + c] + table[5 * 8 + c]);
         assert!((interp[c] - expect).abs() < 1e-6);
     }
 
@@ -559,7 +557,10 @@ fn glimmer_vision_grid_and_geometry() -> Result<()> {
                     for rx in 0..2 {
                         let s = ry * 2 + rx;
                         let raster = (oy * 2 + ry) * gw + (ox * 2 + rx);
-                        assert_eq!(shuf[o * dim * 4 + c * 4 + s], (raster * 10 + c) as f32);
+                        assert_eq!(
+                            shuf[o * dim * 4 + c * 4 + s],
+                            (raster * 10 + c) as f32
+                        );
                     }
                 }
             }
@@ -622,7 +623,8 @@ fn glimmer_vision_gpu_kernels_match_cpu() -> Result<()> {
     for r in 0..m {
         for c in 0..d {
             let v = g_in[r * d + c] + b_cpu[c];
-            gelu_cpu[r * d + c] = 0.5 * v * (1.0 + erf_ref(v * std::f32::consts::FRAC_1_SQRT_2));
+            gelu_cpu[r * d + c] =
+                0.5 * v * (1.0 + erf_ref(v * std::f32::consts::FRAC_1_SQRT_2));
         }
     }
     assert_close(&gelu_gpu, &gelu_cpu, 1e-5, 1e-5);
@@ -667,8 +669,9 @@ fn glimmer_vision_gpu_kernels_match_cpu() -> Result<()> {
     // CPU reference 2D interleaved RoPE
     let mut q_cpu = q_in.clone();
     let mut k_cpu = k_in.clone();
-    let inv_cpu: Vec<f32> =
-        (0..hd / 4).map(|i| 1.0 / 10000.0f32.powf((2 * i) as f32 / (hd / 2) as f32)).collect();
+    let inv_cpu: Vec<f32> = (0..hd / 4)
+        .map(|i| 1.0 / 10000.0f32.powf((2 * i) as f32 / (hd / 2) as f32))
+        .collect();
     for r in 0..am {
         for head in 0..nh {
             let base = (r * nh + head) * hd;
@@ -761,14 +764,8 @@ fn glimmer_vision_placeholder_expansion() -> Result<()> {
             200092, 200081, 30
         ]
     );
-    assert_eq!(
-        media[0].spans,
-        vec![MediaSpan { start: 3, len: 3, non_causal: false }]
-    );
-    assert_eq!(
-        media[1].spans,
-        vec![MediaSpan { start: 9, len: 2, non_causal: false }]
-    );
+    assert_eq!(media[0].spans, vec![MediaSpan { start: 3, len: 3, non_causal: false }]);
+    assert_eq!(media[1].spans, vec![MediaSpan { start: 9, len: 2, non_causal: false }]);
     // Rejects stray <|image_start|>
     let mut empty = vec![];
     assert!(expand_glimmer_placeholders(&[1, 200080, 2], &ids, &mut empty).is_err());
@@ -955,12 +952,24 @@ fn glimmer_vision_ane_env_parsing() {
     };
     use crate::ane_ffn::AneQuant;
     assert_eq!(parse_vision_ane_env(None, false), None);
-    assert_eq!(parse_vision_ane_env(None, true), Some(AneVisionMode::Full(AneQuant::Fp16)));
+    assert_eq!(
+        parse_vision_ane_env(None, true),
+        Some(AneVisionMode::Full(AneQuant::Fp16))
+    );
     assert_eq!(parse_vision_ane_env(Some("0"), true), None);
     assert_eq!(parse_vision_ane_env(Some("off"), true), None);
-    assert_eq!(parse_vision_ane_env(Some("int8"), false), Some(AneVisionMode::Full(AneQuant::Int8)));
-    assert_eq!(parse_vision_ane_env(Some("int4"), false), Some(AneVisionMode::Full(AneQuant::Int4)));
-    assert_eq!(parse_vision_ane_env(Some("hybrid"), false), Some(AneVisionMode::Hybrid(AneQuant::Int8)));
+    assert_eq!(
+        parse_vision_ane_env(Some("int8"), false),
+        Some(AneVisionMode::Full(AneQuant::Int8))
+    );
+    assert_eq!(
+        parse_vision_ane_env(Some("int4"), false),
+        Some(AneVisionMode::Full(AneQuant::Int4))
+    );
+    assert_eq!(
+        parse_vision_ane_env(Some("hybrid"), false),
+        Some(AneVisionMode::Hybrid(AneQuant::Int8))
+    );
     assert_eq!(
         parse_vision_ane_env(Some("hybrid:fp16"), false),
         Some(AneVisionMode::Hybrid(AneQuant::Fp16))
@@ -1002,23 +1011,54 @@ fn glimmer_vision_ane_env_parsing() {
 
     // Device filter requires ABI v3, in-place surface support, non-wedged state,
     // and a supported HWX target chip family (H16/H17, not H15).
-    let make_dev = |abi: u32, minor: i32, chip: u32, wedged: Option<bool>| AneDeviceInfo {
-        path: std::path::PathBuf::from("/dev/accel/accel0"),
-        driver_name: "apple-ane".to_owned(),
-        driver_desc: String::new(),
-        drm_major: 1,
-        drm_minor: minor,
-        abi_version: abi,
-        chip_family: chip,
-        cap_flags: 0,
-        wedged,
-    };
-    assert!(is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 2, DRM_ANE_CHIP_H16, Some(false))));
-    assert!(is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 1, DRM_ANE_CHIP_H17, None)));
-    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 2, DRM_ANE_CHIP_H15, Some(false))));
-    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 0, DRM_ANE_CHIP_H16, Some(false))));
-    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V3, 2, DRM_ANE_CHIP_H16, Some(true))));
-    assert!(!is_supported_ane_device(&make_dev(DRM_ANE_ABI_V1, 2, DRM_ANE_CHIP_H16, Some(false))));
+    let make_dev =
+        |abi: u32, minor: i32, chip: u32, wedged: Option<bool>| AneDeviceInfo {
+            path: std::path::PathBuf::from("/dev/accel/accel0"),
+            driver_name: "apple-ane".to_owned(),
+            driver_desc: String::new(),
+            drm_major: 1,
+            drm_minor: minor,
+            abi_version: abi,
+            chip_family: chip,
+            cap_flags: 0,
+            wedged,
+        };
+    assert!(is_supported_ane_device(&make_dev(
+        DRM_ANE_ABI_V3,
+        2,
+        DRM_ANE_CHIP_H16,
+        Some(false)
+    )));
+    assert!(is_supported_ane_device(&make_dev(
+        DRM_ANE_ABI_V3,
+        1,
+        DRM_ANE_CHIP_H17,
+        None
+    )));
+    assert!(!is_supported_ane_device(&make_dev(
+        DRM_ANE_ABI_V3,
+        2,
+        DRM_ANE_CHIP_H15,
+        Some(false)
+    )));
+    assert!(!is_supported_ane_device(&make_dev(
+        DRM_ANE_ABI_V3,
+        0,
+        DRM_ANE_CHIP_H16,
+        Some(false)
+    )));
+    assert!(!is_supported_ane_device(&make_dev(
+        DRM_ANE_ABI_V3,
+        2,
+        DRM_ANE_CHIP_H16,
+        Some(true)
+    )));
+    assert!(!is_supported_ane_device(&make_dev(
+        DRM_ANE_ABI_V1,
+        2,
+        DRM_ANE_CHIP_H16,
+        Some(false)
+    )));
 }
 
 #[test]
@@ -1028,12 +1068,18 @@ fn glimmer_context_fit_accounts_for_extra_resident_bytes() -> Result<()> {
     let scratch = 512u64 << 20;
     let base_session = 128u64 << 20;
     let extra = 200 * peak as usize;
-    let limit = vulkan_bytes as u64 + scratch + base_session + (1024 + VERIFY) as u64 * peak;
+    let limit =
+        vulkan_bytes as u64 + scratch + base_session + (1024 + VERIFY) as u64 * peak;
 
     let (ctx_gpu, res_gpu) =
         engine::fit_context_for_limit(limit, vulkan_bytes, 0, scratch, base_session)?;
-    let (ctx_ane, res_ane) =
-        engine::fit_context_for_limit(limit, vulkan_bytes, extra, scratch, base_session)?;
+    let (ctx_ane, res_ane) = engine::fit_context_for_limit(
+        limit,
+        vulkan_bytes,
+        extra,
+        scratch,
+        base_session,
+    )?;
     assert_eq!(ctx_gpu, 1024);
     assert_eq!(ctx_ane, 824);
     assert_eq!(res_gpu - res_ane, 200 * peak);
@@ -1042,8 +1088,14 @@ fn glimmer_context_fit_accounts_for_extra_resident_bytes() -> Result<()> {
     // so auto-enabled ANE can be dropped and retried on GPU.
     let tight_extra = 600 * peak as usize;
     assert!(
-        engine::fit_context_for_limit(limit, vulkan_bytes, tight_extra, scratch, base_session)
-            .is_err()
+        engine::fit_context_for_limit(
+            limit,
+            vulkan_bytes,
+            tight_extra,
+            scratch,
+            base_session
+        )
+        .is_err()
     );
     let (ctx_after_drop, _) =
         engine::fit_context_for_limit(limit, vulkan_bytes, 0, scratch, base_session)?;
@@ -1094,12 +1146,10 @@ fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
             (0..rows * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
         let g_data: Vec<f32> =
             (0..rows * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
-        let k_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
-        let v_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
+        let k_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
+        let v_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
 
         let q = Tensor::from_f32(&ctx, &q_data, &[rows * Q])?;
         let gate = Tensor::from_f32(&ctx, &g_data, &[rows * Q])?;
@@ -1135,11 +1185,8 @@ fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
         let got = out.to_f32()?;
 
         // Check CPU F64 reference on smaller cases and first/last row on large cases.
-        let check_rows: Vec<usize> = if slots <= 600 {
-            (0..rows).collect()
-        } else {
-            vec![0, rows - 1]
-        };
+        let check_rows: Vec<usize> =
+            if slots <= 600 { (0..rows).collect() } else { vec![0, rows - 1] };
         let scale = 1.0f64 / 128.0f64.sqrt();
         for &r in &check_rows {
             let n_keys = pos + r + 1;
@@ -1208,8 +1255,19 @@ fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
                 let g1 = gate.view(r * Q, &[Q])?;
                 let p = ctx.begin()?;
                 inkling2::glimmer_attention(
-                    &ctx, &p, &q1, &k, &v, &g1, &out1, &partial1, &q_pack1, 1, pos + r,
-                    0, false,
+                    &ctx,
+                    &p,
+                    &q1,
+                    &k,
+                    &v,
+                    &g1,
+                    &out1,
+                    &partial1,
+                    &q_pack1,
+                    1,
+                    pos + r,
+                    0,
+                    false,
                 )?;
                 p.commit_wait()?;
                 let ser = out1.to_f32()?;
@@ -1264,12 +1322,10 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
     }
 
     let max_rows = *ROWS_LIST.last().unwrap();
-    let q_data: Vec<f32> = (0..max_rows * Q)
-        .map(|i| (((i * 19) % 61) as f32 - 30.0) * 0.03)
-        .collect();
-    let g_data: Vec<f32> = (0..max_rows * Q)
-        .map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.05)
-        .collect();
+    let q_data: Vec<f32> =
+        (0..max_rows * Q).map(|i| (((i * 19) % 61) as f32 - 30.0) * 0.03).collect();
+    let g_data: Vec<f32> =
+        (0..max_rows * Q).map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.05).collect();
     let q = Tensor::from_f32(&ctx, &q_data, &[max_rows * Q])?;
     let gate = Tensor::from_f32(&ctx, &g_data, &[max_rows * Q])?;
     let out = Tensor::zeros(&ctx, &[max_rows * Q], DType::F32)?;
@@ -1292,10 +1348,8 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
             let qv = q.view(0, &[rows * Q])?;
             let gv = gate.view(0, &[rows * Q])?;
             let ov = out.view(0, &[rows * Q])?;
-            let pv = partial.view(
-                0,
-                &[rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
-            )?;
+            let pv = partial
+                .view(0, &[rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130])?;
             let qpv = q_pack.view(0, &[rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW])?;
             let run_once = || -> Result<()> {
                 let p = ctx.begin()?;
@@ -1312,12 +1366,11 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
             for _ in 0..2 {
                 run_once()?;
             }
-            let iters =
-                if pos >= 524_288 && mode == "split_baseline" && rows >= 4 {
-                    2
-                } else {
-                    5
-                };
+            let iters = if pos >= 524_288 && mode == "split_baseline" && rows >= 4 {
+                2
+            } else {
+                5
+            };
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
                 run_once()?;
@@ -1365,16 +1418,12 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
     {
         let m = 16usize;
         let slots = if window == 0 { pos + m } else { WINDOW + m };
-        let q_data: Vec<f32> =
-            (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
-        let g_data: Vec<f32> =
-            (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
-        let k_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
-        let v_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
+        let q_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let k_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
+        let v_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
 
         let q = Tensor::from_f32(&ctx, &q_data, &[m * Q])?;
         let gate = Tensor::from_f32(&ctx, &g_data, &[m * Q])?;
@@ -1473,18 +1522,10 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
     // across both global (GQA-16 / split fallback) and local SWA (window=2048).
     let lin_depths: [u32; 16] = std::array::from_fn(|i| i as u32);
     let lin_masks: [u32; 16] = std::array::from_fn(|i| (1u32 << (i + 1)) - 1);
-    let t_lin_depths = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&lin_depths),
-        &[16],
-        DType::U32,
-    )?;
-    let t_lin_masks = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&lin_masks),
-        &[16],
-        DType::U32,
-    )?;
+    let t_lin_depths =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&lin_depths), &[16], DType::U32)?;
+    let t_lin_masks =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&lin_masks), &[16], DType::U32)?;
 
     let cases: &[(usize, usize, usize)] = &[
         (0, 1, 0),
@@ -1500,16 +1541,12 @@ fn glimmer_tree_attn_matches_serial() -> Result<()> {
     ];
     for &(pos, m, window) in cases {
         let slots = if window == 0 { pos + m } else { WINDOW + m };
-        let q_data: Vec<f32> =
-            (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
-        let g_data: Vec<f32> =
-            (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
-        let k_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
-        let v_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
+        let q_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let k_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
+        let v_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
 
         let q = Tensor::from_f32(&ctx, &q_data, &[m * Q])?;
         let gate = Tensor::from_f32(&ctx, &g_data, &[m * Q])?;
@@ -1646,10 +1683,7 @@ fn cpu_dflash2_tree_selector(
                     scores[c] = s;
                 }
             }
-            let mx = scores[..top_k]
-                .iter()
-                .copied()
-                .fold(f32::NEG_INFINITY, f32::max);
+            let mx = scores[..top_k].iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum_e: f32 = scores[..top_k]
                 .iter()
                 .filter(|s| s.is_finite())
@@ -1761,7 +1795,17 @@ fn dflash2_tree_selector_matches_cpu() -> Result<()> {
 
     // (label, num_pred, budget, rank, output_mult, softcap, softcap_after, min_logp, inject_oob)
     let cases = [
-        ("rank256_before_cap", 12usize, 16usize, rank_full, 0.85f32, 20.0f32, false, 0.005f32.ln(), false),
+        (
+            "rank256_before_cap",
+            12usize,
+            16usize,
+            rank_full,
+            0.85f32,
+            20.0f32,
+            false,
+            0.005f32.ln(),
+            false,
+        ),
         ("rank256_after_cap", 12, 12, rank_full, 1.1, 15.0, true, 0.005f32.ln(), false),
         ("pruned_partial", 12, 16, rank_full, 1.0, 20.0, false, 0.25f32.ln(), false),
         ("pruned_keeps_first_child", 12, 16, rank_full, 1.0, 20.0, false, 0.0, false),
@@ -1798,11 +1842,8 @@ fn dflash2_tree_selector_matches_cpu() -> Result<()> {
         let t_msk = Tensor::zeros(&ctx, &[16], DType::U32)?;
         let t_meta = Tensor::zeros(&ctx, &[2], DType::U32)?;
 
-        let cb_gpu = if rank > 0 {
-            Some((&t_h_proj, &t_pred_cb, &t_succ_cb))
-        } else {
-            None
-        };
+        let cb_gpu =
+            if rank > 0 { Some((&t_h_proj, &t_pred_cb, &t_succ_cb)) } else { None };
         let p = ctx.begin()?;
         crate::kernels::dflash2::tree_selector_bf16(
             &ctx,
@@ -1937,8 +1978,8 @@ fn glimmer_qkv_tree_matches_cpu() -> Result<()> {
                 let mut out = rmsnorm(xs, w, 128, 1e-5);
                 if rotate {
                     for (i, pair) in out.chunks_exact_mut(2).enumerate() {
-                        let theta = rope_pos as f32
-                            * 500000_f32.powf(-(i as f32) / 64.);
+                        let theta =
+                            rope_pos as f32 * 500000_f32.powf(-(i as f32) / 64.);
                         let (s, c) = theta.sin_cos();
                         (pair[0], pair[1]) =
                             (c * pair[0] - s * pair[1], s * pair[0] + c * pair[1]);
@@ -1990,12 +2031,8 @@ fn glimmer_qkv_tree_matches_cpu() -> Result<()> {
 
     // Bit-identity with `glimmer_qkv` when depths are linear [0..m].
     let lin_depths: [u32; 16] = std::array::from_fn(|i| i as u32);
-    let t_lin_depths = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&lin_depths),
-        &[m],
-        DType::U32,
-    )?;
+    let t_lin_depths =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&lin_depths), &[m], DType::U32)?;
     for rotate in [false, true] {
         let tq_tree = upload(&q)?;
         let tq_lin = upload(&q)?;
@@ -2034,10 +2071,8 @@ fn glimmer_qkv_tree_matches_cpu() -> Result<()> {
             Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
         )?;
         p.commit_wait()?;
-        let qt: Vec<u32> =
-            tq_tree.to_f32()?.into_iter().map(f32::to_bits).collect();
-        let ql: Vec<u32> =
-            tq_lin.to_f32()?.into_iter().map(f32::to_bits).collect();
+        let qt: Vec<u32> = tq_tree.to_f32()?.into_iter().map(f32::to_bits).collect();
+        let ql: Vec<u32> = tq_lin.to_f32()?.into_iter().map(f32::to_bits).collect();
         assert_eq!(qt, ql, "qkv_tree vs qkv q bits differ (rotate={rotate})");
         assert_eq!(
             kc_tree.contents(),
@@ -2064,7 +2099,12 @@ fn glimmer_kv_compact_tree_matches_cpu() -> Result<()> {
     let cases: &[(&str, usize, usize, &[u32])] = &[
         ("global_overlap", 64, 20, &[0, 2, 3, 4, 7, 11, 15]),
         ("small_ring_wrap", 32, 26, &[0, 2, 3, 5, 8, 12, 15]),
-        ("window_ring_wrap", WINDOW + VERIFY, WINDOW + VERIFY - 5, &[0, 1, 4, 5, 9, 14]),
+        (
+            "window_ring_wrap",
+            WINDOW + VERIFY,
+            WINDOW + VERIFY - 5,
+            &[0, 1, 4, 5, 9, 14],
+        ),
         ("keep_one_noop", 32, 30, &[0]),
     ];
 
@@ -2200,17 +2240,25 @@ fn glimmer_prefill_attn_mu_matches_cpu() -> Result<()> {
             (0..rows * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
         let g_data: Vec<f32> =
             (0..rows * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
-        let k_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
-        let v_f16: Vec<f16> = (0..slots * KV)
-            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
-            .collect();
+        let k_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
+        let v_f16: Vec<f16> =
+            (0..slots * KV).map(|_| f16::from_f32(rng.gen_range(-1.5..1.5))).collect();
 
         let q = Tensor::from_f32(&ctx, &q_data, &[rows * Q])?;
         let gate = Tensor::from_f32(&ctx, &g_data, &[rows * Q])?;
-        let k = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&k_f16), &[slots, KV], DType::F16)?;
-        let v = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&v_f16), &[slots, KV], DType::F16)?;
+        let k = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&k_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let v = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&v_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
         let out = Tensor::zeros(&ctx, &[rows * Q], DType::F32)?;
         let partial = Tensor::zeros(&ctx, &[rows * 2 * 256 * 4], DType::F32)?;
         let q_pack = Tensor::zeros(
@@ -2309,12 +2357,10 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
         vs.push(v);
     }
 
-    let q_data: Vec<f32> = (0..ROWS * Q)
-        .map(|i| (((i * 19) % 61) as f32 - 30.0) * 0.03)
-        .collect();
-    let g_data: Vec<f32> = (0..ROWS * Q)
-        .map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.05)
-        .collect();
+    let q_data: Vec<f32> =
+        (0..ROWS * Q).map(|i| (((i * 19) % 61) as f32 - 30.0) * 0.03).collect();
+    let g_data: Vec<f32> =
+        (0..ROWS * Q).map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.05).collect();
     let q = Tensor::from_f32(&ctx, &q_data, &[ROWS * Q])?;
     let gate = Tensor::from_f32(&ctx, &g_data, &[ROWS * Q])?;
     let out = Tensor::zeros(&ctx, &[ROWS * Q], DType::F32)?;
@@ -2325,8 +2371,11 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
         DType::U32,
     )?;
 
-    let mode = std::env::var("LILY_GLIMMER_PREFILL_R").unwrap_or_else(|_| "4".to_string());
-    eprintln!("=== Glimmer 13-layer global PREFILL attention benchmark (R={mode}, rows={ROWS}) ===");
+    let mode =
+        std::env::var("LILY_GLIMMER_PREFILL_R").unwrap_or_else(|_| "4".to_string());
+    eprintln!(
+        "=== Glimmer 13-layer global PREFILL attention benchmark (R={mode}, rows={ROWS}) ==="
+    );
     for &pos in CONTEXTS {
         let run_once = || -> Result<()> {
             for l in 0..GLOBAL_LAYERS {
@@ -2346,7 +2395,12 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
             run_once()?;
         }
         let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
-        let flops = (GLOBAL_LAYERS as f64) * 32.0 * (ROWS as f64) * ((pos + ROWS / 2) as f64) * 128.0 * 4.0;
+        let flops = (GLOBAL_LAYERS as f64)
+            * 32.0
+            * (ROWS as f64)
+            * ((pos + ROWS / 2) as f64)
+            * 128.0
+            * 4.0;
         let tflops = flops / (ms * 1e9);
         eprintln!(
             "R={mode:<2} ctx={pos:>7} rows={ROWS} : {ms:8.2} ms (13 layers) | {tflops:5.1} TFLOP/s"
@@ -2360,8 +2414,8 @@ fn glimmer_long_context_prefill_attn_bench() -> Result<()> {
 fn glimmer_dflash2_batched_assistant_matches_serial() -> Result<()> {
     use super::cache::State;
     use crate::engine::{
-        CountsSlot, DraftRequest, Draw, LanguageModel, LoadOptions, Prefill, Scheduling,
-        ScratchApi, Speculation, VisionMode,
+        CountsSlot, DraftRequest, Draw, LanguageModel, LoadOptions, Prefill,
+        Scheduling, ScratchApi, Speculation, VisionMode,
     };
     use crate::kernels::sample::SamplingParams;
 
@@ -2500,19 +2554,31 @@ fn projection_i8_q8_0_matches_bf16_gemm() -> Result<()> {
             }
             weights.push(QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n)?);
         }
-        let ys_i8: Vec<Tensor> =
-            ns.iter().map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32)).collect::<Result<_>>()?;
-        let ys_bf16: Vec<Tensor> =
-            ns.iter().map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32)).collect::<Result<_>>()?;
+        let ys_i8: Vec<Tensor> = ns
+            .iter()
+            .map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32))
+            .collect::<Result<_>>()?;
+        let ys_bf16: Vec<Tensor> = ns
+            .iter()
+            .map(|&n| Tensor::zeros(&ctx, &[m * n], DType::F32))
+            .collect::<Result<_>>()?;
         let scratch = Tensor::uninit(&ctx, &[m * k], DType::BF16)?;
 
         let sets_i8: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&ys_i8).collect();
-        let sets_bf16: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&ys_bf16).collect();
+        let sets_bf16: Vec<(&QWeight, &Tensor)> =
+            weights.iter().zip(&ys_bf16).collect();
         let policy = ProjectionRows { len: m, gemv_limit: 16 };
         assert!(policy.can_use_i8_q8_0(&ctx, &sets_i8, &x_t, &scratch));
 
         let p = ctx.begin()?;
-        policy.project_with_scratch(&ctx, &p, &scratch, &x_t, &sets_i8, GemvMode::Standard)?;
+        policy.project_with_scratch(
+            &ctx,
+            &p,
+            &scratch,
+            &x_t,
+            &sets_i8,
+            GemvMode::Standard,
+        )?;
         p.commit_wait()?;
 
         let p = ctx.begin()?;
@@ -2602,8 +2668,10 @@ fn projection_i8_q8_0_repacked_matches_row_major() -> Result<()> {
                 .collect::<Result<_>>()?;
             let scratch = Tensor::uninit(&ctx, &[m * k], DType::BF16)?;
 
-            let sets_raw: Vec<(&QWeight, &Tensor)> = raw_weights.iter().zip(&ys_raw).collect();
-            let sets_rep: Vec<(&QWeight, &Tensor)> = rep_weights.iter().zip(&ys_rep).collect();
+            let sets_raw: Vec<(&QWeight, &Tensor)> =
+                raw_weights.iter().zip(&ys_raw).collect();
+            let sets_rep: Vec<(&QWeight, &Tensor)> =
+                rep_weights.iter().zip(&ys_rep).collect();
             let policy = ProjectionRows { len: m, gemv_limit: 16 };
             assert!(policy.can_use_i8_q8_0(&ctx, &sets_raw, &x_t, &scratch));
             assert!(policy.can_use_i8_q8_0(&ctx, &sets_rep, &x_t, &scratch));
@@ -2612,11 +2680,25 @@ fn projection_i8_q8_0_repacked_matches_row_major() -> Result<()> {
             assert!(!policy.can_use_i8_q8_0(&ctx, &mixed, &x_t, &scratch));
 
             let p = ctx.begin()?;
-            policy.project_with_scratch(&ctx, &p, &scratch, &x_t, &sets_raw, GemvMode::Standard)?;
+            policy.project_with_scratch(
+                &ctx,
+                &p,
+                &scratch,
+                &x_t,
+                &sets_raw,
+                GemvMode::Standard,
+            )?;
             p.commit_wait()?;
 
             let p = ctx.begin()?;
-            policy.project_with_scratch(&ctx, &p, &scratch, &x_t, &sets_rep, GemvMode::Standard)?;
+            policy.project_with_scratch(
+                &ctx,
+                &p,
+                &scratch,
+                &x_t,
+                &sets_rep,
+                GemvMode::Standard,
+            )?;
             p.commit_wait()?;
 
             for (idx, (a_t, b_t)) in ys_raw.iter().zip(&ys_rep).enumerate() {
@@ -2860,6 +2942,115 @@ fn projection_i8_q4_k_repacked_matches_cpu_nan_and_underflow() -> Result<()> {
 }
 
 #[test]
+fn glimmer_q4k_repack_gates_per_projection_group_and_counts_extra_bytes() -> Result<()>
+{
+    use std::collections::HashMap;
+
+    let mut tensors: HashMap<String, (GgmlType, usize, usize, u64)> = HashMap::new();
+    let insert_tensor =
+        |tensors: &mut HashMap<String, (GgmlType, usize, usize, u64)>,
+         name: &str,
+         ty: GgmlType,
+         rows: usize,
+         cols: usize| {
+            let raw_bytes = (rows * ty.row_bytes(cols).unwrap()) as u64;
+            tensors.insert(name.to_string(), (ty, rows, cols, raw_bytes));
+        };
+
+    // Layer 0: mixed Q/K/V/Gate (attn_v is Q6_K, rest Q4_K), homogeneous FFN gate/up
+    // (Q4_K), Q4_K attn_output, Q6_K ffn_down.
+    insert_tensor(&mut tensors, "blk.0.attn_q.weight", GgmlType::Q4K, Q, H);
+    insert_tensor(&mut tensors, "blk.0.attn_k.weight", GgmlType::Q4K, KV, H);
+    insert_tensor(&mut tensors, "blk.0.attn_v.weight", GgmlType::Q6K, KV, H);
+    insert_tensor(&mut tensors, "blk.0.attn_gate.weight", GgmlType::Q4K, Q, H);
+    insert_tensor(&mut tensors, "blk.0.attn_output.weight", GgmlType::Q4K, H, Q);
+    insert_tensor(&mut tensors, "blk.0.ffn_gate.weight", GgmlType::Q4K, FF, H);
+    insert_tensor(&mut tensors, "blk.0.ffn_up.weight", GgmlType::Q4K, FF, H);
+    insert_tensor(&mut tensors, "blk.0.ffn_down.weight", GgmlType::Q6K, H, FF);
+
+    // Layer 1: homogeneous Q/K/V/Gate (Q4_K), mixed FFN gate/up (ffn_up is Q6_K),
+    // Q4_K attn_output and ffn_down.
+    insert_tensor(&mut tensors, "blk.1.attn_q.weight", GgmlType::Q4K, Q, H);
+    insert_tensor(&mut tensors, "blk.1.attn_k.weight", GgmlType::Q4K, KV, H);
+    insert_tensor(&mut tensors, "blk.1.attn_v.weight", GgmlType::Q4K, KV, H);
+    insert_tensor(&mut tensors, "blk.1.attn_gate.weight", GgmlType::Q4K, Q, H);
+    insert_tensor(&mut tensors, "blk.1.attn_output.weight", GgmlType::Q4K, H, Q);
+    insert_tensor(&mut tensors, "blk.1.ffn_gate.weight", GgmlType::Q4K, FF, H);
+    insert_tensor(&mut tensors, "blk.1.ffn_up.weight", GgmlType::Q6K, FF, H);
+    insert_tensor(&mut tensors, "blk.1.ffn_down.weight", GgmlType::Q4K, H, FF);
+
+    insert_tensor(&mut tensors, "output.weight", GgmlType::Q6K, VOCAB, H);
+
+    let lookup = |name: &str| tensors.get(name).copied();
+    let (names, extra) = engine::select_repack_tensors(lookup, 2, false, true);
+
+    // Mixed groups must NOT be partially repacked.
+    for skipped in [
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.ffn_down.weight",
+        "blk.1.ffn_gate.weight",
+        "blk.1.ffn_up.weight",
+        "output.weight",
+    ] {
+        assert!(!names.contains(skipped), "{skipped} should not be repacked");
+    }
+
+    // Homogeneous Q4_K groups and singletons ARE repacked.
+    let expected = [
+        "blk.0.attn_output.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.1.attn_q.weight",
+        "blk.1.attn_k.weight",
+        "blk.1.attn_v.weight",
+        "blk.1.attn_gate.weight",
+        "blk.1.attn_output.weight",
+        "blk.1.ffn_down.weight",
+    ];
+    assert_eq!(names.len(), expected.len());
+    let mut expected_extra = 0u64;
+    for name in expected {
+        assert!(names.contains(name), "{name} should be repacked");
+        let (_, rows, cols, raw_bytes) = tensors[name];
+        let rep_bytes =
+            crate::kernels::glm53::repack_q4_k_nax_tile_bytes(cols, rows)? as u64;
+        assert!(rep_bytes > raw_bytes);
+        expected_extra += rep_bytes - raw_bytes;
+    }
+    assert_eq!(extra, expected_extra);
+
+    // Disabled repack_q4k selects nothing and adds 0 bytes.
+    let (none, zero) = engine::select_repack_tensors(lookup, 2, false, false);
+    assert!(none.is_empty());
+    assert_eq!(zero, 0);
+
+    // A Q4_K tensor that overflows signed 32-bit uvec2 indices rejects its whole group.
+    insert_tensor(&mut tensors, "blk.1.attn_v.weight", GgmlType::Q4K, 1 << 24, 1 << 14);
+    let (names_overflow, _) = engine::select_repack_tensors(
+        |name| tensors.get(name).copied(),
+        2,
+        false,
+        true,
+    );
+    for skipped in [
+        "blk.1.attn_q.weight",
+        "blk.1.attn_k.weight",
+        "blk.1.attn_v.weight",
+        "blk.1.attn_gate.weight",
+    ] {
+        assert!(
+            !names_overflow.contains(skipped),
+            "{skipped} should not be repacked when group member overflows i32"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 #[ignore = "benchmark only: repacked Q4_K INT8 prefill vs BF16 gemm_bx and repacked M=1 GEMV vs raw Q4_K GEMV (interleaved, min/median)"]
 fn projection_i8_q4_k_repacked_bench() -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -3061,7 +3252,11 @@ fn projection_i8_q8_0_repacked_bench() -> Result<()> {
             for &n in ns {
                 let q8_bytes = vec![0x3cu8; n * (k / 32) * 34];
                 let raw = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n)?;
-                let dst = Tensor::uninit(&ctx, &[repack_q8_0_nax_tile_bytes(k, n)?], DType::I8)?;
+                let dst = Tensor::uninit(
+                    &ctx,
+                    &[repack_q8_0_nax_tile_bytes(k, n)?],
+                    DType::I8,
+                )?;
                 let p = ctx.begin()?;
                 let rep = repack_q8_0_nax_tile_into(&ctx, &p, &raw, dst)?;
                 p.commit_wait()?;
@@ -3124,7 +3319,9 @@ fn glimmer_vision_attn_mu_matches_scalar() -> Result<()> {
     let h = n_head * head_dim;
     let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next_f32 = || -> f32 {
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((rng_state >> 40) as f32) / ((1u32 << 24) as f32);
         (u - 0.5) * 2.0
     };
@@ -3150,16 +3347,26 @@ fn glimmer_vision_attn_mu_matches_scalar() -> Result<()> {
     let out_mu = Tensor::uninit(&ctx, &[m * h], DType::F32)?;
     let scale = 1.0 / (head_dim as f32).sqrt();
 
-    let pipe_ref = ctx.pipeline("glimmer_v_attn", "", crate::metal::MslVersion::V3_1)?;
-    let pipe_mu = ctx.pipeline("glimmer_v_attn_mu", "", crate::metal::MslVersion::V4_0)?;
+    let pipe_ref =
+        ctx.pipeline("glimmer_v_attn", "", crate::metal::MslVersion::V3_1)?;
+    let pipe_mu =
+        ctx.pipeline("glimmer_v_attn_mu", "", crate::metal::MslVersion::V4_0)?;
 
-    for (label, b_vec) in [("global", &global_bounds), ("sparse_ragged", &sparse_bounds)] {
+    for (label, b_vec) in
+        [("global", &global_bounds), ("sparse_ragged", &sparse_bounds)]
+    {
         let b_t = Tensor::uninit(&ctx, &[b_vec.len()], DType::U32)?;
         b_t.write_bytes(bytemuck::cast_slice(b_vec))?;
         let p = ctx.begin_concurrent()?;
         p.dispatch_at(
             &pipe_ref,
-            &[q_t.binding(), k_t.binding(), v_t.binding(), b_t.binding(), out_ref.binding()],
+            &[
+                q_t.binding(),
+                k_t.binding(),
+                v_t.binding(),
+                b_t.binding(),
+                out_ref.binding(),
+            ],
             &[
                 &crate::kernels::u32_bytes(m),
                 &crate::kernels::u32_bytes(n_head),
@@ -3173,7 +3380,13 @@ fn glimmer_vision_attn_mu_matches_scalar() -> Result<()> {
         )?;
         p.dispatch_at(
             &pipe_mu,
-            &[q_t.binding(), k_t.binding(), v_t.binding(), b_t.binding(), out_mu.binding()],
+            &[
+                q_t.binding(),
+                k_t.binding(),
+                v_t.binding(),
+                b_t.binding(),
+                out_mu.binding(),
+            ],
             &[
                 &crate::kernels::u32_bytes(m),
                 &crate::kernels::u32_bytes(n_head),
@@ -3247,7 +3460,8 @@ fn glimmer_vision_mmproj_bench() -> Result<()> {
         times.iter().sum::<f64>() / times.len() as f64
     );
     if prof {
-        let mut by_kernel: std::collections::BTreeMap<String, (f64, usize)> = Default::default();
+        let mut by_kernel: std::collections::BTreeMap<String, (f64, usize)> =
+            Default::default();
         for pass in crate::metal::profile::take() {
             for k in &pass.kernels {
                 let e = by_kernel.entry(k.name.to_string()).or_default();
@@ -3260,7 +3474,10 @@ fn glimmer_vision_mmproj_bench() -> Result<()> {
         let total: f64 = rows.iter().map(|(_, (ms, _))| *ms).sum();
         eprintln!("GlimmerVision GPU kernel profile (total={total:.1} ms):");
         for (name, (ms, calls)) in rows {
-            eprintln!("  {ms:8.2} ms ({:5.1}%)  {calls:4} calls  {name}", ms / total * 100.0);
+            eprintln!(
+                "  {ms:8.2} ms ({:5.1}%)  {calls:4} calls  {name}",
+                ms / total * 100.0
+            );
         }
     }
     Ok(())

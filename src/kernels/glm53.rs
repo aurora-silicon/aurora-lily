@@ -62,8 +62,8 @@ pub enum QWeightLayout {
     /// NAX 16x32 tile-repacked `Q4_K`: `[ceil(rows / 16), cols / 32]` tiles of
     /// 320 bytes (one 32-element Q4_K sub-block across 16 output rows:
     /// `32 * uvec2` lane-ordered 4-bit nibbles for `MatB` followed by
-    /// `16 * f16x2` pre-decoded `(d_eff, m_eff)` pairs). Zero extra bytes
-    /// when `rows % 16 == 0`.
+    /// `16 * f16x2` pre-decoded `(d_eff, m_eff)` pairs). Uses ~11% extra bytes
+    /// over raw `Q4_K` (320 vs 288 bytes per 16x32 tile when `rows % 16 == 0`).
     Q4KNaxTile16x32,
 }
 

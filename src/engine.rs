@@ -566,8 +566,9 @@ pub struct LoadOptions {
     pub repack_q8: bool,
     /// Repack `Q4_K` projection weights into 16x32 NAX tile layout at load
     /// time (`--repack-q4k`; `LILY_REPACK_Q4K=1`). Enables the INT8 NAX
-    /// prefill GEMM and pure-FP32 M=1 repacked GEMV with zero extra
-    /// steady-state memory.
+    /// prefill GEMM and pure-FP32 M=1 repacked GEMV (`m > 1` GEMV currently
+    /// loops the M=1 kernel) at ~11% extra steady-state weight memory
+    /// (320-byte tiles vs 288-byte raw `Q4_K` blocks per 16x32 tile).
     pub repack_q4k: bool,
 }
 
