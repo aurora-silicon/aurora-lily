@@ -1035,11 +1035,93 @@ fn open_ngram_table(source: &Path, ple: &PleConfig) -> Result<NgramTable> {
     Ok(NgramTable::Paged(Arc::new(table)))
 }
 
+/// Estimates extra GPU bytes allocated by load-time `Q8_0NaxTile16x32`
+/// repacking of verified-safe dense projections (attention Q/K/V/O, indexer
+/// Q/K, shared experts, PLE). Because the raw GGUF file stays mmapped, these
+/// repacked copies add on top of the mapped file bytes.
+fn gguf_repacked_q8_bytes(g: &Gguf, first_unused: usize) -> u64 {
+    const REPACK_SUFFIXES: &[&str] = &[
+        ".attn_q.weight",
+        ".attn_k.weight",
+        ".attn_v.weight",
+        ".attn_output.weight",
+        ".indexer.q_proj.weight",
+        ".indexer.k_proj.weight",
+        ".ffn_gate_shexp.weight",
+        ".ffn_up_shexp.weight",
+        ".ffn_down_shexp.weight",
+        ".ple_key.weight",
+        ".ple_value.weight",
+    ];
+    let mut bytes = 0u64;
+    for t in &g.tensors {
+        if t.ty != GgmlType::Q8_0 {
+            continue;
+        }
+        if !block_index(&t.name).is_some_and(|il| il < first_unused) {
+            continue;
+        }
+        if !REPACK_SUFFIXES.iter().any(|s| t.name.ends_with(s)) {
+            continue;
+        }
+        let cols = t.row_len();
+        let rows = t.rows();
+        if cols < 32
+            || !cols.is_multiple_of(32)
+            || !crate::kernels::linear::repacked_q8_0_fits_i32(rows, cols)
+        {
+            continue;
+        }
+        if let Ok(n) = crate::kernels::glm53::repack_q8_0_nax_tile_bytes(cols, rows) {
+            bytes = bytes.saturating_add(n as u64);
+        }
+    }
+    bytes
+}
+
 struct GgufLoader<'a> {
     ctx: &'a MetalContext,
     g: &'a Gguf,
     m: &'a Mapped,
     cfg: &'a Qwen4ExpConfig,
+    /// Repack verified-safe dense Q8_0 weights into `Q8_0NaxTile16x32`
+    /// (`LILY_REPACK_Q8=1` / `--repack-q8`, Linux matrix-unit GPUs only).
+    repack: bool,
+}
+
+impl GgufLoader<'_> {
+    /// Repacks `w` into `Q8_0NaxTile16x32` when repacking is enabled and `w`
+    /// is an eligible whole Q8_0 tensor; otherwise returns `w` unchanged.
+    /// Only call for weights that only ever go through standard dense
+    /// linear dispatch (`gemm_q8_0_i8_sets` / `gemv_sets`); never for HC,
+    /// GDN, expert, embedding, or `lm_head` weights.
+    fn repack_if_eligible(&self, w: QWeight) -> Result<QWeight> {
+        use crate::kernels::glm53::QWeightLayout;
+        if !self.repack
+            || w.ty != GgmlType::Q8_0
+            || w.layout != QWeightLayout::RowMajor
+            || w.cols < 32
+            || !w.cols.is_multiple_of(32)
+            || (w.cols / 32).checked_mul(34) != Some(w.row_bytes)
+            || !crate::kernels::linear::repacked_q8_0_fits_i32(w.rows, w.cols)
+        {
+            return Ok(w);
+        }
+        let p = self.ctx.begin_concurrent()?;
+        let dst = crate::kernels::glm53::repack_q8_0_nax_tile(self.ctx, &p, &w)?;
+        p.commit_wait()?;
+        Ok(dst)
+    }
+
+    /// [`mapped_linear`] with each part repacked when eligible.
+    fn lin_repack(&self, names: &[&str]) -> Result<LinearWeights> {
+        Ok(LinearWeights::Gguf(GgufLinear {
+            parts: names
+                .iter()
+                .map(|n| self.repack_if_eligible(self.m.q(n)?))
+                .collect::<Result<_>>()?,
+        }))
+    }
 }
 
 impl GgufLoader<'_> {
@@ -1286,7 +1368,7 @@ impl GgufLoader<'_> {
             &names.k_norm,
             &format!("{b}attn_k_norm.weight"),
         );
-        let qkv_proj = mapped_linear(self.m, &[&q_name, &k_name, &v_name])?;
+        let qkv_proj = self.lin_repack(&[&q_name, &k_name, &v_name])?;
         let c = self.cfg;
         let q_rows = 2 * c.num_attention_heads * c.head_dim;
         let kv = c.num_key_value_heads * c.head_dim;
@@ -1299,16 +1381,16 @@ impl GgufLoader<'_> {
             raw.extend_from_slice(&self.g.read_bytes(tq.offset, tq.bytes as usize)?);
             raw.extend_from_slice(&self.g.read_bytes(tk.offset, tk.bytes as usize)?);
             LinearWeights::Gguf(GgufLinear {
-                parts: vec![QWeight::from_bytes(
+                parts: vec![self.repack_if_eligible(QWeight::from_bytes(
                     self.ctx,
                     &raw,
                     tq.ty,
                     tq.row_len(),
                     tq.rows() + tk.rows(),
-                )?],
+                )?)?],
             })
         } else {
-            mapped_linear(self.m, &[&iq_name, &ik_name])?
+            self.lin_repack(&[&iq_name, &ik_name])?
         };
         Ok(AttnW {
             q_proj: qkv_proj.view_rows(0, q_rows)?,
@@ -1317,7 +1399,7 @@ impl GgufLoader<'_> {
             qkv_proj,
             q_norm: unfold_norm(self.ctx, self.g, &qn_name)?,
             k_norm: unfold_norm(self.ctx, self.g, &kn_name)?,
-            o_proj: mapped_linear(self.m, &[&o_name])?,
+            o_proj: self.lin_repack(&[&o_name])?,
             indexer: IndexerW {
                 qk_proj,
                 q_norm: unfold_norm(
@@ -1337,7 +1419,7 @@ impl GgufLoader<'_> {
     fn ffn(&self, b: &str, names: &LayerNames) -> Result<Box<MoeWeights>> {
         let n = |s: &str| format!("{b}{s}.weight");
         let gate_up_proj =
-            mapped_linear(self.m, &[&n("ffn_gate_shexp"), &n("ffn_up_shexp")])?;
+            self.lin_repack(&[&n("ffn_gate_shexp"), &n("ffn_up_shexp")])?;
         let i = self.cfg.shared_expert_intermediate_size;
         let router_name =
             resolve_name_or_default(self.g, &names.router, &n("ffn_gate_inp"));
@@ -1358,7 +1440,7 @@ impl GgufLoader<'_> {
                 gate_proj: gate_up_proj.view_rows(0, i)?,
                 up_proj: gate_up_proj.view_rows(i, i)?,
                 gate_up_proj,
-                down_proj: mapped_linear(self.m, &[&n("ffn_down_shexp")])?,
+                down_proj: self.lin_repack(&[&n("ffn_down_shexp")])?,
             },
             shared_gate: small_weight(self.ctx, self.g, &n("ffn_gate_inp_shexp"))?,
         });
@@ -1388,8 +1470,8 @@ impl GgufLoader<'_> {
         let ple = self.cfg.ple.as_ref().context("PLE layer without PLE config")?;
         Ok(PleW {
             table,
-            key_proj: mapped_linear(self.m, &[&n("ple_key")])?,
-            value_proj: mapped_linear(self.m, &[&n("ple_value")])?,
+            key_proj: self.lin_repack(&[&n("ple_key")])?,
+            value_proj: self.lin_repack(&[&n("ple_value")])?,
             norm_key: unfold_norm(self.ctx, self.g, &n("ple_norm_key"))?,
             norm_query: unfold_norm(self.ctx, self.g, &n("ple_norm_query"))?,
             norm_conv: unfold_norm(self.ctx, self.g, &n("ple_norm_conv"))?,
@@ -3804,8 +3886,8 @@ impl Qwen4ExpGraphExec {
 
     /// Opens and zero-copy maps a Qwen4 GGUF honoring [`LoadOptions`]
     /// (`kv_format`, `ngram_checkpoint`, `mtp_drafts`, `dflash2`,
-    /// `memory_limit`, `session_checkpoints`), plus Linux ANE prefill when
-    /// enabled and available.
+    /// `memory_limit`, `session_checkpoints`, `repack_q8`), plus Linux ANE
+    /// prefill when enabled and available.
     pub(crate) fn load_gguf_for_options(
         ctx: &MetalContext,
         gguf: &Gguf,
@@ -3871,6 +3953,14 @@ impl Qwen4ExpGraphExec {
             );
         }
 
+        let repack = cfg!(target_os = "linux")
+            && ctx.matrix_units()
+            && crate::kernels::linear::repack_q8_enabled(options.repack_q8);
+        let plan_first_unused =
+            cfg.num_hidden_layers + usize::from(with_mtp && cfg.mtp.is_some());
+        let repack_q8_bytes =
+            if repack { gguf_repacked_q8_bytes(gguf, plan_first_unused) } else { 0 };
+
         let working_set = ctx.recommended_working_set() as u64;
         let machine_memory = std::env::var("LILY_MEMORY_GB")
             .ok()
@@ -3901,7 +3991,10 @@ impl Qwen4ExpGraphExec {
                 }
             })
             .or_else(|| {
-                let file_bytes = std::fs::metadata(&gguf.path).ok()?.len();
+                let file_bytes = std::fs::metadata(&gguf.path)
+                    .ok()?
+                    .len()
+                    .saturating_add(repack_q8_bytes);
                 let ram = machine_memory.or_else(physical_memory);
                 let avail = machine_memory.is_none().then(available_memory).flatten();
                 let aurora_cap = machine_memory
@@ -3967,7 +4060,7 @@ impl Qwen4ExpGraphExec {
                 && !block_index(&t.name).is_some_and(|il| il >= first_unused)
         })?;
 
-        let loader = GgufLoader { ctx, g: gguf, m: &mapped, cfg: &cfg };
+        let loader = GgufLoader { ctx, g: gguf, m: &mapped, cfg: &cfg, repack };
         let embed_name = resolve_name_or_default(
             gguf,
             &spec.embeddings.embed_tokens,
