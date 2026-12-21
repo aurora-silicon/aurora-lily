@@ -954,17 +954,114 @@ fn nvfp4_expert_prefix_is_bit_exact_across_tile_counts() {
     check_expert_prefix(GgmlType::Nvfp4, 2304, 1152);
 }
 
+/// Inkling 2 Mini expert shapes with IQ2_XS gate/up and Q2_0 down.
+#[test]
+fn iq2_xs_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq2Xs, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// Inkling 2 Mini expert shapes with IQ2_S gate/up and Q2_0 down.
+#[test]
+fn iq2_s_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq2S, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// Inkling 2 Mini expert shapes with IQ2_XXS gate/up and Q2_0 down.
+#[test]
+fn iq2_xxs_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq2Xxs, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// Inkling 2 Mini expert shapes with IQ1_S gate/up and Q2_0 down.
+#[test]
+fn iq1_s_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq1S, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// Inkling 2 Mini expert shapes with IQ1_M gate/up and Q2_0 down.
+#[test]
+fn iq1_m_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix_types(GgmlType::Iq1M, GgmlType::Q2_0, 2304, 1152);
+}
+
+/// A verify row must round as decode does. A token's gate/up in an expert
+/// tile of 1, 4, 5 or 8 tokens (`moe_gu_m4`) has the same bits as that token
+/// alone through the decode kernel (`moe_gate_up_situ`) for the IQ2 and IQ1
+/// formats, whose tile kernels run decode's one-token order.
+#[test]
+fn iq_gate_up_tiles_match_decode_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x2140);
+    let (h, ff) = (2304usize, 1152usize);
+    let uints = |data: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(data), &[data.len()], DType::U32)
+            .unwrap()
+    };
+    let mut report = String::new();
+    for ty in [
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+    ] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, 2 * ff * h);
+        let gu = QWeight::from_bytes(&ctx, &raw, ty, h, 2 * ff).unwrap();
+        let x = f32s(&mut rng, 8 * h, -0.125, 0.125);
+        let tx = Tensor::from_f32(&ctx, &x, &[8, h]).unwrap();
+        let ids = uints(&[0; 8]);
+        let decode = Tensor::zeros(&ctx, &[8, ff], DType::F32).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up_situ(
+                &ctx, p, &tx, &gu, &ids, None, &decode, 8, ff, 1, 4.0, 25.0,
+            )
+            .unwrap()
+        });
+        let decode = decode.to_f32().unwrap();
+        let sorted = uints(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let num = uints(&[1]);
+        for count in [1usize, 4, 5, 8] {
+            let tile = uints(&[0, 0, count as u32, 0]);
+            let out = Tensor::zeros(&ctx, &[count, ff], DType::F32).unwrap();
+            run(&ctx, |p| {
+                moe_gu_m4(
+                    &ctx, p, &tx, &gu, &sorted, &tile, &num, None, &out, 1, ff, 1, 4.0,
+                    25.0,
+                )
+                .unwrap()
+            });
+            let got = out.to_f32().unwrap();
+            let differ = got
+                .iter()
+                .zip(&decode)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if differ > 0 {
+                report += &format!(
+                    "{ty:?} tile of {count}: {differ} of {} differ\n",
+                    got.len()
+                );
+            }
+        }
+    }
+    assert!(report.is_empty(), "moe_gu_m4 rows differ from decode:\n{report}");
+}
+
 fn check_expert_prefix(ty: GgmlType, h: usize, ff: usize) {
+    check_expert_prefix_types(ty, ty, h, ff);
+}
+
+fn check_expert_prefix_types(gu_ty: GgmlType, down_ty: GgmlType, h: usize, ff: usize) {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(0x2139);
-    let mut weights = |n, k| {
+    let mut weights = |ty, n, k| {
         let raw = random_moe_m8_blocks(&mut rng, ty, n * k);
         let mut cpu = vec![0.0; n * k];
         dequantize(ty, &raw, &mut cpu).unwrap();
         (QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap(), cpu)
     };
-    let (gu, gu_cpu) = weights(2 * ff, h);
-    let (down, down_cpu) = weights(h, ff);
+    let (gu, gu_cpu) = weights(gu_ty, 2 * ff, h);
+    let (down, down_cpu) = weights(down_ty, h, ff);
     let x = f32s(&mut rng, 8 * h, -0.125, 0.125);
     let mid = f32s(&mut rng, 8 * ff, -0.125, 0.125);
     let tx = Tensor::from_f32(&ctx, &x, &[8, h]).unwrap();
@@ -3520,6 +3617,90 @@ fn moe_iq2_iq1_q2_0_fused_and_m4_match_cpu() {
     }
 }
 
+/// Decode at Inkling 2 Mini expert depths (gate/up over `H = 2304`, down
+/// over `ff = 1152`, eight experts a token): IQ2_XS and IQ2_S gate/up with
+/// SiTU and the Q2_0 down projection with its weighted sum, against CPU f32
+/// dot products of the dequantized weights. Channel counts that do not fill
+/// a workgroup (72 gate/up channels, 333 down rows) cover the tails.
+#[test]
+fn moe_iq2_gate_up_and_q2_0_down_decode_match_cpu_at_mini_depths() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x2304_1152);
+    let (h, ff, n_exp, k_exp) = (2304usize, 72usize, 8usize, 8usize);
+    let ids: Vec<u32> = vec![3, 0, 7, 5, 1, 6, 2, 4];
+    let tids =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[k_exp], DType::U32)
+            .unwrap();
+    let sc = f32s(&mut rng, n_exp, 0.5, 1.5);
+    let tsc = Tensor::from_f32(&ctx, &sc, &[n_exp]).unwrap();
+    let dot = |w: &[f32], row: usize, x: &[f32]| -> f32 {
+        w[row * x.len()..][..x.len()].iter().zip(x).map(|(a, b)| a * b).sum()
+    };
+    let x = f32s(&mut rng, h, -1.0, 1.0);
+    let tx = Tensor::from_f32(&ctx, &x, &[1, h]).unwrap();
+    for ty in [GgmlType::Iq2Xs, GgmlType::Iq2S] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, n_exp * 2 * ff * h);
+        let mut cpu = vec![0.0; n_exp * 2 * ff * h];
+        dequantize(ty, &raw, &mut cpu).unwrap();
+        let gu = QWeight::from_bytes(&ctx, &raw, ty, h, n_exp * 2 * ff).unwrap();
+        let out = Tensor::zeros(&ctx, &[k_exp, ff], DType::F32).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up_situ(
+                &ctx,
+                p,
+                &tx,
+                &gu,
+                &tids,
+                Some(&tsc),
+                &out,
+                k_exp,
+                ff,
+                k_exp,
+                4.0,
+                25.0,
+            )
+            .unwrap()
+        });
+        let mut want = vec![0.0f32; k_exp * ff];
+        for (k, &e) in ids.iter().enumerate() {
+            let e = e as usize;
+            for j in 0..ff {
+                let g = dot(&cpu, e * 2 * ff + j, &x) * sc[e];
+                let u = dot(&cpu, e * 2 * ff + ff + j, &x) * sc[e];
+                want[k * ff + j] = cref::situ(g, u, 4.0, 25.0);
+            }
+        }
+        assert_close(&out.to_f32().unwrap(), &want, 1e-3, 1e-3);
+    }
+
+    let (h, kk) = (333usize, 1152usize);
+    let raw = random_moe_m8_blocks(&mut rng, GgmlType::Q2_0, n_exp * h * kk);
+    let mut cpu = vec![0.0; n_exp * h * kk];
+    dequantize(GgmlType::Q2_0, &raw, &mut cpu).unwrap();
+    let dn = QWeight::from_bytes(&ctx, &raw, GgmlType::Q2_0, kk, n_exp * h).unwrap();
+    let mid = f32s(&mut rng, k_exp * kk, -1.0, 1.0);
+    let tmid = Tensor::from_f32(&ctx, &mid, &[k_exp, kk]).unwrap();
+    let w = f32s(&mut rng, k_exp, 0.1, 1.0);
+    let tw = Tensor::from_f32(&ctx, &w, &[k_exp]).unwrap();
+    let out = Tensor::zeros(&ctx, &[1, h], DType::F32).unwrap();
+    run(&ctx, |p| {
+        moe_down_sum(&ctx, p, &tmid, &dn, &tids, &tw, Some(&tsc), &out, 1, k_exp, h)
+            .unwrap()
+    });
+    let want: Vec<f32> = (0..h)
+        .map(|o| {
+            ids.iter()
+                .enumerate()
+                .map(|(k, &e)| {
+                    let e = e as usize;
+                    w[k] * sc[e] * dot(&cpu, e * h + o, &mid[k * kk..][..kk])
+                })
+                .sum()
+        })
+        .collect();
+    assert_close(&out.to_f32().unwrap(), &want, 1e-3, 1e-3);
+}
+
 fn random_moe_m8_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
     let nb = values / ty.block_values();
     let bb = ty.block_bytes();
@@ -5219,5 +5400,187 @@ fn iq1_m_embed_moe_down_and_subnormal_match_cpu() {
             }
         }
         assert_close(&ty.to_f32().unwrap(), &want, 1e-1, 1e-4);
+    }
+}
+
+/// Inkling 2 Mini sized experts (`H = 2304`, `ff = 1152`, eight of 64
+/// experts a token): ms a call and GB/s over the expert weights a call
+/// reads, for decode (`moe_gate_up_situ`, `moe_down_sum`) and grouped
+/// verification (`moe_gu_m4`, `moe_down_m4` at 4 and 8 tokens).
+#[test]
+#[ignore = "timing only"]
+fn moe_iq2_gate_up_and_q2_0_down_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x7171_2026);
+    let (h, ff, n_exp, k_exp) = (2304usize, 1152usize, 64usize, 8usize);
+    // Random rows tiled across every expert: bandwidth does not depend on values.
+    let tiled = |rng: &mut StdRng, ty: GgmlType, cols: usize, rows: usize| {
+        let bpr = ty.row_bytes(cols).unwrap();
+        let mut tile: Vec<u8> = (0..256 * bpr).map(|_| rng.r#gen()).collect();
+        for blk in tile.chunks_exact_mut(ty.block_bytes()) {
+            let d = half::f16::from_f32(rng.gen_range(0.002f32..0.01)).to_bits();
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+        }
+        let total = rows * bpr;
+        let mut raw = Vec::with_capacity(total);
+        while raw.len() < total {
+            let left = total - raw.len();
+            raw.extend_from_slice(&tile[..left.min(tile.len())]);
+        }
+        QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+    };
+    let best_of = |f: &dyn Fn(&ComputePass<'_>), calls: usize| {
+        // Warm passes first: the GPU clock ramps up over the first few.
+        let mut best = f64::MAX;
+        for rep in 0..30 {
+            let pass = ctx.begin().unwrap();
+            f(&pass);
+            let t = std::time::Instant::now();
+            pass.commit_wait().unwrap();
+            if rep >= 3 {
+                best = best.min(t.elapsed().as_secs_f64() / calls as f64);
+            }
+        }
+        best
+    };
+    let u32s = |v: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(v), &[v.len()], DType::U32)
+            .unwrap()
+    };
+    // Eight disjoint expert sets so that consecutive calls never share weights.
+    let decode_ids: Vec<Tensor> = (0..8u32)
+        .map(|c| u32s(&(0..8u32).map(|k| 8 * c + k).collect::<Vec<_>>()))
+        .collect();
+    let exp_w = Tensor::from_f32(&ctx, &vec![0.125f32; k_exp], &[k_exp]).unwrap();
+    let x1 = Tensor::from_f32(&ctx, &f32s(&mut rng, h, -1.0, 1.0), &[1, h]).unwrap();
+    let situ1 = Tensor::zeros(&ctx, &[k_exp, ff], DType::F32).unwrap();
+    let mid1 =
+        Tensor::from_f32(&ctx, &f32s(&mut rng, k_exp * ff, -1.0, 1.0), &[k_exp, ff])
+            .unwrap();
+    let out1 = Tensor::zeros(&ctx, &[1, h], DType::F32).unwrap();
+
+    let gu_types = [GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq2Xxs, GgmlType::Iq1S];
+    for ty in gu_types {
+        let gu = tiled(&mut rng, ty, h, n_exp * 2 * ff);
+        let call_bytes = (k_exp * 2 * ff * gu.row_bytes) as f64;
+        let t = best_of(
+            &|p| {
+                for ids in &decode_ids {
+                    moe_gate_up_situ(
+                        &ctx, p, &x1, &gu, ids, None, &situ1, k_exp, ff, k_exp, 4.0,
+                        25.0,
+                    )
+                    .unwrap();
+                }
+            },
+            decode_ids.len(),
+        );
+        eprintln!(
+            "gu {ty:?} decode m=1: {:7.1} us {:6.1} GB/s",
+            t * 1e6,
+            call_bytes / t / 1e9
+        );
+    }
+    let dn = tiled(&mut rng, GgmlType::Q2_0, ff, n_exp * h);
+    let call_bytes = (k_exp * h * dn.row_bytes) as f64;
+    let t = best_of(
+        &|p| {
+            for ids in &decode_ids {
+                moe_down_sum(
+                    &ctx, p, &mid1, &dn, ids, &exp_w, None, &out1, 1, k_exp, h,
+                )
+                .unwrap();
+            }
+        },
+        decode_ids.len(),
+    );
+    eprintln!(
+        "down Q2_0 decode m=1: {:7.1} us {:6.1} GB/s",
+        t * 1e6,
+        call_bytes / t / 1e9
+    );
+
+    // Grouped verification: random experts a token out of `pool`, bucketed
+    // once up front. A pool of all 64 experts gives mostly one-token tiles;
+    // a pool of 10 gives tiles of about 3 (4 rows) and 6 (8 rows) tokens.
+    for (rows, pool) in [(4usize, n_exp), (8, n_exp), (4, 10), (8, 10)] {
+        let rows_k = rows * k_exp;
+        let sets: Vec<(Tensor, Tensor, Tensor, usize)> = (0..4)
+            .map(|_| {
+                let mut ids = Vec::with_capacity(rows_k);
+                for _ in 0..rows {
+                    let mut pick: Vec<u32> = Vec::new();
+                    while pick.len() < k_exp {
+                        let e = rng.gen_range(0..pool as u32);
+                        if !pick.contains(&e) {
+                            pick.push(e);
+                        }
+                    }
+                    ids.extend_from_slice(&pick);
+                }
+                let mut uniq = ids.clone();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let tids = u32s(&ids);
+                let sorted = Tensor::zeros(&ctx, &[rows_k], DType::U32).unwrap();
+                let tiles = Tensor::zeros(&ctx, &[rows_k * 4], DType::U32).unwrap();
+                let n_tiles = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+                run(&ctx, |p| {
+                    moe_bucket(&ctx, p, &tids, &sorted, &tiles, &n_tiles, rows_k, n_exp)
+                        .unwrap()
+                });
+                (sorted, tiles, n_tiles, uniq.len())
+            })
+            .collect();
+        let uniq: usize = sets.iter().map(|s| s.3).sum();
+        let xm =
+            Tensor::from_f32(&ctx, &f32s(&mut rng, rows * h, -1.0, 1.0), &[rows, h])
+                .unwrap();
+        let situm = Tensor::zeros(&ctx, &[rows_k, ff], DType::F32).unwrap();
+        let midm = Tensor::from_f32(
+            &ctx,
+            &f32s(&mut rng, rows_k * ff, -1.0, 1.0),
+            &[rows_k, ff],
+        )
+        .unwrap();
+        let downm = Tensor::zeros(&ctx, &[rows_k, h], DType::F32).unwrap();
+        for ty in gu_types {
+            let gu = tiled(&mut rng, ty, h, n_exp * 2 * ff);
+            let bytes = (uniq * 2 * ff * gu.row_bytes) as f64 / sets.len() as f64;
+            let t = best_of(
+                &|p| {
+                    for (sorted, tiles, n_tiles, _) in &sets {
+                        moe_gu_m4(
+                            &ctx, p, &xm, &gu, sorted, tiles, n_tiles, None, &situm,
+                            rows_k, ff, k_exp, 4.0, 25.0,
+                        )
+                        .unwrap();
+                    }
+                },
+                sets.len(),
+            );
+            eprintln!(
+                "gu {ty:?} m4 rows={rows} pool={pool}: {:7.1} us {:6.1} GB/s",
+                t * 1e6,
+                bytes / t / 1e9
+            );
+        }
+        let bytes = (uniq * h * dn.row_bytes) as f64 / sets.len() as f64;
+        let t = best_of(
+            &|p| {
+                for (sorted, tiles, n_tiles, _) in &sets {
+                    moe_down_m4(
+                        &ctx, p, &midm, &dn, sorted, tiles, n_tiles, &downm, rows_k, h,
+                    )
+                    .unwrap();
+                }
+            },
+            sets.len(),
+        );
+        eprintln!(
+            "down Q2_0 m4 rows={rows} pool={pool}: {:7.1} us {:6.1} GB/s",
+            t * 1e6,
+            bytes / t / 1e9
+        );
     }
 }
