@@ -1159,7 +1159,8 @@ fn gemm_skinny_q8_reg_rows_do_not_depend_on_the_dispatch() {
     use crate::kernels::quant::rows_layout;
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(81);
-    for (n, k, rows) in [(515usize, 2560usize, 1usize), (2562, 640, 1), (1283, 2560, 2)] {
+    for (n, k, rows) in [(515usize, 2560usize, 1usize), (2562, 640, 1), (1283, 2560, 2)]
+    {
         let w = random_quant_bits(&ctx, &mut rng, n, k, GROUP_SIZE, 8);
         assert_eq!(rows_layout(&w).1, rows, "rows per lane at [{n}, {k}]");
         // Slices at an odd and an even row, one small enough to take one
@@ -1168,22 +1169,23 @@ fn gemm_skinny_q8_reg_rows_do_not_depend_on_the_dispatch() {
         for m in 1..=REG_MAX_M {
             let a = random_vec(&mut rng, m * k);
             let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
-            let run = |ta: &Tensor, m: usize, wq: &QuantWeights, rows: usize| -> Vec<f32> {
-                let c = Tensor::zeros(&ctx, &[m, rows], DType::BF16).expect("c");
-                let pass = ctx.begin().expect("pass");
-                dispatch_q8_reg(
-                    &ctx,
-                    &pass,
-                    ta,
-                    wq,
-                    &c,
-                    &Q8_REG_FNS,
-                    (m, wq.in_features(), rows),
-                )
-                .expect("skinny q8");
-                pass.commit_wait().expect("commit");
-                c.to_f32().expect("read")
-            };
+            let run =
+                |ta: &Tensor, m: usize, wq: &QuantWeights, rows: usize| -> Vec<f32> {
+                    let c = Tensor::zeros(&ctx, &[m, rows], DType::BF16).expect("c");
+                    let pass = ctx.begin().expect("pass");
+                    dispatch_q8_reg(
+                        &ctx,
+                        &pass,
+                        ta,
+                        wq,
+                        &c,
+                        &Q8_REG_FNS,
+                        (m, wq.in_features(), rows),
+                    )
+                    .expect("skinny q8");
+                    pass.commit_wait().expect("commit");
+                    c.to_f32().expect("read")
+                };
             let whole = run(&ta, m, &w, n);
             for i in 0..m {
                 let one = run(&ta.view(i * k, &[1, k]).expect("row"), 1, &w, n);
@@ -1239,7 +1241,8 @@ fn gemm_skinny_q8_sets_match_separate_bits() {
     let mut rng = StdRng::seed_from_u64(83);
     let k = 2560usize;
     // (N, f32 output)
-    let shapes = [(512usize, false), (1280, false), (1, false), (33, true), (515, false)];
+    let shapes =
+        [(512usize, false), (1280, false), (1, false), (33, true), (515, false)];
     let weights: Vec<QuantWeights> = shapes
         .iter()
         .map(|&(n, _)| random_quant_bits(&ctx, &mut rng, n, k, GROUP_SIZE, 8))
@@ -1258,7 +1261,8 @@ fn gemm_skinny_q8_sets_match_separate_bits() {
         };
         let (together, apart) = (outputs(), outputs());
         let pass = ctx.begin().expect("pass");
-        let pairs: Vec<(&QuantWeights, &Tensor)> = weights.iter().zip(&together).collect();
+        let pairs: Vec<(&QuantWeights, &Tensor)> =
+            weights.iter().zip(&together).collect();
         q8_sets_one_dispatch(&ctx, &pass, &ta, &pairs).expect("sets");
         for (w, c) in weights.iter().zip(&apart) {
             gemm_skinny_q8_nt(&ctx, &pass, &ta, w, c).expect("skinny q8");
@@ -1455,7 +1459,8 @@ fn timing_quant_bits(
         (0..n * groups).map(|i| 0.001 + (i % 97) as f32 * 0.0004).collect();
     let biases: Vec<f32> =
         (0..n * groups).map(|i| -2.0 + (i % 89) as f32 * 0.02).collect();
-    let bf = |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
+    let bf =
+        |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
     let upload = |v: &[f32]| {
         Tensor::from_bytes(ctx, bytemuck::cast_slice(&bf(v)), &[n, groups], DType::BF16)
             .expect("bf16")
@@ -1567,7 +1572,8 @@ fn dense_chain_timing() {
         for (ri, &m) in rows.iter().enumerate() {
             // The narrow f32 outputs of a batched pass are bf16 (the routers'
             // logits are read by the batched top-k as bf16).
-            let c_dtype = if f32_out && n >= WIDE_N_MIN { DType::F32 } else { DType::BF16 };
+            let c_dtype =
+                if f32_out && n >= WIDE_N_MIN { DType::F32 } else { DType::BF16 };
             let a =
                 Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * k), &[m, k])
                     .expect("a");
@@ -1631,12 +1637,20 @@ fn dense_shared_levels_timing() {
     let qkv = make(8, 13312, 2560, 6);
     let idx = make(8, 640, 2560, 7);
     let m_max = *rows.iter().max().expect("rows").max(&1);
-    let a = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m_max * 2560), &[m_max * 2560])
-        .expect("a");
-    let a_down =
-        Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m_max * 640), &[m_max * 640])
-            .expect("a");
-    let out = |n: usize, dtype: DType| Tensor::zeros(&ctx, &[m_max * n], dtype).expect("c");
+    let a = Tensor::from_f32_as_bf16(
+        &ctx,
+        &random_vec(&mut rng, m_max * 2560),
+        &[m_max * 2560],
+    )
+    .expect("a");
+    let a_down = Tensor::from_f32_as_bf16(
+        &ctx,
+        &random_vec(&mut rng, m_max * 640),
+        &[m_max * 640],
+    )
+    .expect("a");
+    let out =
+        |n: usize, dtype: DType| Tensor::zeros(&ctx, &[m_max * n], dtype).expect("c");
     let (c_gate_f32, c_gate) = (out(512, DType::F32), out(512, DType::BF16));
     let c_gate_up = out(1280, DType::BF16);
     let (c_sg_f32, c_sg) = (out(1, DType::F32), out(1, DType::BF16));
@@ -1683,8 +1697,8 @@ fn dense_shared_levels_timing() {
             let done = pass.commit().expect("commit").wait_retain().expect("wait");
             let t = done.timing().expect("timing");
             if start.elapsed().as_millis() >= 300 {
-                best =
-                    best.min((t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64);
+                best = best
+                    .min((t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64);
                 measured += 1;
             }
         }
@@ -1698,7 +1712,8 @@ fn dense_shared_levels_timing() {
     let router_rows = make(8, 512 + 1280 + 1, 2560, 8);
     let attn_rows = make(8, 13312 + 640, 2560, 9);
     let c_rows = out(13312 + 640, DType::BF16);
-    let router_one = time(&|pass, s| project(pass, &router_rows[s], &a, None, &c_rows, 0));
+    let router_one =
+        time(&|pass, s| project(pass, &router_rows[s], &a, None, &c_rows, 0));
     let attn_one = time(&|pass, s| project(pass, &attn_rows[s], &a, None, &c_rows, 0));
     eprintln!(
         "as one decode GEMV of the same rows: router level {router_one:.1} us | attn level {attn_one:.1} us"
@@ -1766,7 +1781,8 @@ fn dense_shared_levels_timing() {
                 "skinny m={m} as one multi-weight dispatch: router level {router_sets:.1} us"
             );
         }
-        let label = if m == 0 { "decode GEMVs".to_string() } else { format!("skinny m={m}") };
+        let label =
+            if m == 0 { "decode GEMVs".to_string() } else { format!("skinny m={m}") };
         eprintln!(
             "{label}: router + shared gate/up + shared gate {router:.1} us | partner + shared down {gather:.1} us (+{:.1}) | attn qkv + indexer {attn:.1} us",
             gather - alone
@@ -1836,7 +1852,8 @@ fn quant_rows_layout_probe() {
                     (_, _, 1) => "gemm_skinny_q8_bf16_reg_m3_r1",
                     _ => "gemm_skinny_q8_bf16_reg_m3",
                 };
-                let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect("pipeline");
+                let pipeline =
+                    ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect("pipeline");
                 let mut best = f64::MAX;
                 let start = std::time::Instant::now();
                 let mut measured = 0;
@@ -1863,11 +1880,14 @@ fn quant_rows_layout_probe() {
                         .expect("dispatch");
                         pass.level_barrier(&[]).expect("barrier");
                     }
-                    let done = pass.commit().expect("commit").wait_retain().expect("wait");
+                    let done =
+                        pass.commit().expect("commit").wait_retain().expect("wait");
                     let t = done.timing().expect("timing");
                     if start.elapsed().as_millis() >= 300 {
-                        best = best
-                            .min((t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64);
+                        best = best.min(
+                            (t.gpu_end_secs - t.gpu_start_secs)
+                                / (repeats * sets) as f64,
+                        );
                         measured += 1;
                     }
                 }
@@ -1951,10 +1971,8 @@ fn q4_reg_variants_probe() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(79);
     let filter = std::env::var("LILY_DENSE_SHAPES").ok();
-    let m_ref: usize = std::env::var("LILY_DENSE_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
+    let m_ref: usize =
+        std::env::var("LILY_DENSE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     // (kernel, rows per simdgroup, simdgroups per threadgroup, m)
     let variants: Vec<(&'static str, usize, usize, usize)> = std::env::var("LILY_Q4X")
         .unwrap_or_default()
@@ -1963,7 +1981,8 @@ fn q4_reg_variants_probe() {
         .map(|e| {
             let p: Vec<&str> = e.split(':').collect();
             let name: &'static str = Box::leak(p[0].to_string().into_boxed_str());
-            let num = |i: usize, d: usize| p.get(i).map_or(d, |v| v.parse().expect("number"));
+            let num =
+                |i: usize, d: usize| p.get(i).map_or(d, |v| v.parse().expect("number"));
             (name, num(1, 4), num(2, 2), num(3, m_ref))
         })
         .collect();
@@ -1988,10 +2007,17 @@ fn q4_reg_variants_probe() {
             dispatch_q4_reg_named(&ctx, &pass, name, &ta, &wb, &got, (rr, sg))
                 .expect("variant");
             pass.commit_wait().expect("commit");
-            let (got, want) = (got.to_f32().expect("read"), want.to_f32().expect("read"));
-            let differ =
-                got.iter().zip(&want).filter(|(g, w)| g.to_bits() != w.to_bits()).count();
-            eprintln!("{what} {name} rr={rr} sg={sg} m={m}: {differ} of {} outputs differ from the shipped route", got.len());
+            let (got, want) =
+                (got.to_f32().expect("read"), want.to_f32().expect("read"));
+            let differ = got
+                .iter()
+                .zip(&want)
+                .filter(|(g, w)| g.to_bits() != w.to_bits())
+                .count();
+            eprintln!(
+                "{what} {name} rr={rr} sg={sg} m={m}: {differ} of {} outputs differ from the shipped route",
+                got.len()
+            );
         }
         drop(wb);
         let bytes = n * k / 2 + 2 * n * (k / GROUP_SIZE) * 2;
@@ -2023,8 +2049,9 @@ fn q4_reg_variants_probe() {
                 let done = pass.commit().expect("commit").wait_retain().expect("wait");
                 let t = done.timing().expect("timing");
                 if start.elapsed().as_millis() >= 300 {
-                    best = best
-                        .min((t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64);
+                    best = best.min(
+                        (t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64,
+                    );
                     measured += 1;
                 }
             }
@@ -2037,12 +2064,20 @@ fn q4_reg_variants_probe() {
                 bytes as f64 / us / 1e3
             );
         };
-        let x = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, k), &[k]).expect("x");
+        let x =
+            Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, k), &[k]).expect("x");
         let y = Tensor::zeros(&ctx, &[n], dtype).expect("y");
-        report("decode gemv m=1", time(&|pass, w| gemv_quant(&ctx, pass, w, &x, &y).unwrap()));
+        report(
+            "decode gemv m=1",
+            time(&|pass, w| gemv_quant(&ctx, pass, w, &x, &y).unwrap()),
+        );
         let rows_of = |m: usize| {
-            let a = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut StdRng::seed_from_u64(5), m * k), &[m, k])
-                .expect("a");
+            let a = Tensor::from_f32_as_bf16(
+                &ctx,
+                &random_vec(&mut StdRng::seed_from_u64(5), m * k),
+                &[m, k],
+            )
+            .expect("a");
             let c = Tensor::zeros(&ctx, &[m, n], dtype).expect("c");
             (a, c)
         };
@@ -2060,7 +2095,8 @@ fn q4_reg_variants_probe() {
             report(
                 &format!("{name} rr={rr} sg={sg} m={m}"),
                 time(&|pass, w| {
-                    dispatch_q4_reg_named(&ctx, pass, name, &a, w, &c, (rr, sg)).unwrap()
+                    dispatch_q4_reg_named(&ctx, pass, name, &a, w, &c, (rr, sg))
+                        .unwrap()
                 }),
             );
         }
@@ -2102,13 +2138,12 @@ fn verify_levels_timing() {
     use crate::kernels::elementwise::split_cols_bf16;
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(85);
-    let m: usize = std::env::var("LILY_DENSE_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
+    let m: usize =
+        std::env::var("LILY_DENSE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let sets = 24usize;
     let k = 2560usize;
-    let a = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * k), &[m, k]).expect("a");
+    let a = Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * k), &[m, k])
+        .expect("a");
     let out = |n: usize| Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
     let time = |f: &dyn Fn(&ComputePass<'_>, usize)| -> f64 {
         let repeats = 512usize.div_ceil(sets);
@@ -2125,8 +2160,8 @@ fn verify_levels_timing() {
             let done = pass.commit().expect("commit").wait_retain().expect("wait");
             let t = done.timing().expect("timing");
             if start.elapsed().as_millis() >= 300 {
-                best =
-                    best.min((t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64);
+                best = best
+                    .min((t.gpu_end_secs - t.gpu_start_secs) / (repeats * sets) as f64);
                 measured += 1;
             }
         }
@@ -2134,7 +2169,9 @@ fn verify_levels_timing() {
     };
     let barrier = |pass: &ComputePass<'_>| pass.level_barrier(&[]).expect("barrier");
     let filter = std::env::var("LILY_DENSE_SHAPES").ok();
-    let wanted = |what: &str| filter.as_ref().is_none_or(|f| f.split(',').any(|p| what.contains(p)));
+    let wanted = |what: &str| {
+        filter.as_ref().is_none_or(|f| f.split(',').any(|p| what.contains(p)))
+    };
 
     if wanted("gdn") {
         let widths = [10240usize, 6144, 48, 48];
@@ -2190,8 +2227,9 @@ fn verify_levels_timing() {
         let n: usize = widths.iter().sum();
         let stacks: Vec<QuantWeights> =
             (0..sets).map(|s| timing_quant_bits(&ctx, n, k, 8, s as u32 + 1)).collect();
-        let idx: Vec<QuantWeights> =
-            (0..sets).map(|s| timing_quant_bits(&ctx, 640, k, 8, s as u32 + 101)).collect();
+        let idx: Vec<QuantWeights> = (0..sets)
+            .map(|s| timing_quant_bits(&ctx, 640, k, 8, s as u32 + 101))
+            .collect();
         let slices: Vec<Vec<QuantWeights>> = stacks
             .iter()
             .map(|w| {
@@ -2227,7 +2265,12 @@ fn verify_levels_timing() {
                 &ctx,
                 pass,
                 &a,
-                &[(&sl[0], &outs[0]), (&sl[1], &outs[1]), (&sl[2], &outs[2]), (&idx[s], &c_idx)],
+                &[
+                    (&sl[0], &outs[0]),
+                    (&sl[1], &outs[1]),
+                    (&sl[2], &outs[2]),
+                    (&idx[s], &c_idx),
+                ],
             )
             .unwrap();
             barrier(pass);
@@ -2238,7 +2281,12 @@ fn verify_levels_timing() {
                 &ctx,
                 pass,
                 &a,
-                &[(&idx[s], &c_idx), (&sl[2], &outs[2]), (&sl[1], &outs[1]), (&sl[0], &outs[0])],
+                &[
+                    (&idx[s], &c_idx),
+                    (&sl[2], &outs[2]),
+                    (&sl[1], &outs[1]),
+                    (&sl[0], &outs[0]),
+                ],
             )
             .unwrap();
             barrier(pass);
@@ -2270,17 +2318,20 @@ fn verify_levels_timing() {
         // stands in for: at one weight row per lane (the route) and at two.
         use crate::kernels::quant::{rows_grid, rows_layout};
         let kd = 640usize;
-        let down: Vec<QuantWeights> =
-            (0..sets).map(|s| timing_quant_bits(&ctx, 2560, kd, 8, s as u32 + 201)).collect();
+        let down: Vec<QuantWeights> = (0..sets)
+            .map(|s| timing_quant_bits(&ctx, 2560, kd, 8, s as u32 + 201))
+            .collect();
         let partner: Vec<QuantWeights> =
             (0..sets).map(|s| timing_quant(&ctx, 14336, k, s as u32 + 301)).collect();
         let a_down =
-            Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * kd), &[m, kd]).expect("a");
+            Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * kd), &[m, kd])
+                .expect("a");
         let (c_down, c_partner) = (out(2560), out(14336));
         let (lanes_log2, _) = rows_layout(&down[0]);
         let by_rows = |pass: &ComputePass<'_>, w: &QuantWeights, rows: usize| {
             let name = if rows == 1 { Q8_REG_FNS_R1[m - 1] } else { Q8_REG_FNS[m - 1] };
-            let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect("pipeline");
+            let pipeline =
+                ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect("pipeline");
             pass.dispatch_at(
                 &pipeline,
                 &[
@@ -2340,7 +2391,11 @@ fn verify_levels_timing() {
                 &ctx,
                 pass,
                 &a,
-                &[(&gate[s], &c_gate), (&gate_up[s], &c_gate_up), (&shared_gate[s], &c_sg)],
+                &[
+                    (&gate[s], &c_gate),
+                    (&gate_up[s], &c_gate_up),
+                    (&shared_gate[s], &c_sg),
+                ],
             )
             .unwrap();
             barrier(pass);
@@ -2409,9 +2464,10 @@ fn stack_slices_match_the_fused_stack_bits() {
             let stack_c = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("stack c");
             let pass = ctx.begin().expect("pass");
             // The fused GEMM and the split, spelled out.
-            let fused = project_stack_fused(&ctx, &pass, &ta, &stack, &stack_c, &widths)
-                .expect("fused")
-                .expect("the stack fuses at this shape");
+            let fused =
+                project_stack_fused(&ctx, &pass, &ta, &stack, &stack_c, &widths)
+                    .expect("fused")
+                    .expect("the stack fuses at this shape");
             split_cols_bf16(&ctx, &pass, &fused, &want.iter().collect::<Vec<_>>())
                 .expect("split");
             // The model's encoding.
@@ -2439,7 +2495,11 @@ fn stack_slices_match_the_fused_stack_bits() {
                     &ta,
                     &stack,
                     &stack_c2,
-                    [(&slices[0], &got[0]), (&slices[1], &got[1]), (&slices[2], &got[2])],
+                    [
+                        (&slices[0], &got[0]),
+                        (&slices[1], &got[1]),
+                        (&slices[2], &got[2]),
+                    ],
                     &dequant,
                 )
                 .expect("stack or slices");

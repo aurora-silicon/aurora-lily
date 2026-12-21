@@ -255,7 +255,7 @@ pub(crate) type BitsPolicy<'a> = Box<dyn Fn(&[&str]) -> usize + 'a>;
 pub(crate) struct Loader<'a> {
     ctx: &'a MetalContext,
     ckpt: Checkpoint,
-    skip_prefixes: &'static [&'static str],
+    skip_prefixes: &'a [&'a str],
     expected_bits: BitsPolicy<'a>,
     infer_bits: bool,
     native_ext_bits: bool,
@@ -267,7 +267,7 @@ impl<'a> Loader<'a> {
         ctx: &'a MetalContext,
         ckpt: Checkpoint,
         _quant: QuantizationConfig,
-        skip_prefixes: &'static [&'static str],
+        skip_prefixes: &'a [&'a str],
         expected_bits: BitsPolicy<'a>,
     ) -> Self {
         Self {

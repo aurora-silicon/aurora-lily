@@ -2309,7 +2309,7 @@ fn bench_gdn_replay_batched() {
 fn gdn_step_and_out_bf16_match_f32() {
     use half::bf16;
     let ctx = ctx();
-    let mut rng = StdRng::seed_from_u64(0x36_BF_16);
+    let mut rng = StdRng::seed_from_u64(0x0036_bf16);
     let (hk, h, eps) = (2, 4, 1e-6f32);
     let ch = (2 * hk + h) * GDN_DIM;
     let inner = h * GDN_DIM;
@@ -2396,7 +2396,7 @@ fn attn_prep_bf16_matches_unfused() {
     use crate::kernels::norm::rmsnorm_bf16;
     use half::bf16;
     let ctx = ctx();
-    let mut rng = StdRng::seed_from_u64(0x36_AE_16);
+    let mut rng = StdRng::seed_from_u64(0x0036_ae16);
     let (nq, nkv, d, base, eps, pos0) = (16, 4, HEAD_DIM, 1e6f32, 1e-6f32, 7);
     let bf_tensor = |v: &[f32], shape: &[usize]| -> Tensor {
         let bits: Vec<bf16> = v.iter().map(|&x| bf16::from_f32(x)).collect();

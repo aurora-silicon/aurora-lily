@@ -7,10 +7,14 @@
 //! or ANE fast paths.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::graph_ir::spec::{
     EmbeddingsSpec, GraphOp, ModelDims, ModelGraphSpec, RopeSpec, SCHEMA_VERSION,
 };
+use crate::safetensors::Checkpoint;
 
 /// Hybrid pattern for Mistral 5 Nano Preview (72 layers).
 const MISTRAL5_NANO_PATTERN: &str =
@@ -210,6 +214,435 @@ pub fn qwen36_spec_from_gguf(
         }
     }
     spec
+}
+
+/// Non-trunk tensor prefixes ignored when validating or loading Qwen3.5/3.6
+/// MLX / oMLX checkpoints (mirrors `src/qwen36/mlx.rs`).
+const QWEN36_MLX_SKIP_PREFIXES: &[&str] = &[
+    "language_model.mtp.",
+    "model.language_model.mtp.",
+    "mtp.",
+    "vision_tower.",
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.audio_tower.",
+    "model.visual.",
+    "visual.",
+    "multi_modal_projector.",
+    "mm_projector.",
+    "language_model.vision_tower.",
+    "model.multi_modal_projector.",
+];
+
+/// Detects the trunk prefix (`"language_model.model."`,
+/// `"model.language_model."`, or `"model."`) and optional `lm_head` base name
+/// in a Qwen3.5/3.6 MLX / oMLX safetensors checkpoint.
+fn detect_qwen36_mlx_prefixes(
+    ckpt: &Checkpoint,
+) -> Result<(&'static str, Option<&'static str>)> {
+    let has = |base: &str| {
+        ckpt.meta(&format!("{base}.weight")).is_some()
+            || ckpt.meta(&format!("{base}.scales")).is_some()
+    };
+    let model_prefix = if has("language_model.model.embed_tokens") {
+        "language_model.model."
+    } else if has("model.language_model.embed_tokens") {
+        "model.language_model."
+    } else if has("model.embed_tokens") {
+        "model."
+    } else {
+        bail!(
+            "cannot detect Qwen3.5/3.6 tensor prefix: neither \
+             language_model.model.embed_tokens, model.language_model.embed_tokens, \
+             nor model.embed_tokens found"
+        );
+    };
+    let lm_head = if has("language_model.lm_head") {
+        Some("language_model.lm_head")
+    } else if has("model.language_model.lm_head") {
+        Some("model.language_model.lm_head")
+    } else if has("lm_head") {
+        Some("lm_head")
+    } else {
+        None
+    };
+    Ok((model_prefix, lm_head))
+}
+
+/// Detects whether RMSNorm weights are zero-centered (`1 + w`), matching
+/// `mlx-lm`'s `qwen3_5/checkpoint.py` convention: raw HuggingFace checkpoints
+/// store `conv1d.weight` as `[C, 1, K]` (`shape.last() != Some(1)`) with
+/// zero-centered norms, whereas `mlx-lm`-converted checkpoints transpose it to
+/// `[C, K, 1]` with `+1.0` already baked in.
+fn detect_qwen36_mlx_zero_centered(
+    ckpt: &Checkpoint,
+    cfg: &crate::qwen36::config::Config,
+    prefix: &str,
+) -> bool {
+    for il in 0..cfg.n_layer {
+        if !cfg.recurrent[il] {
+            continue;
+        }
+        let name = format!("{prefix}layers.{il}.linear_attn.conv1d.weight");
+        if let Some(meta) = ckpt.meta(&name) {
+            return meta.shape.last().copied() != Some(1);
+        }
+    }
+    true
+}
+
+/// Collects deduplicated stop token ids from a Qwen3.5/3.6 MLX `config.json`.
+fn parse_qwen36_mlx_eos_ids(
+    root: &serde_json::Value,
+    cfg: &crate::qwen36::config::Config,
+) -> Vec<u32> {
+    let raw = root
+        .get("text_config")
+        .and_then(|t| t.get("eos_token_id"))
+        .or_else(|| root.get("eos_token_id"));
+    let mut ids = Vec::new();
+    match raw {
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(id) = n.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                ids.push(id);
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            for entry in arr {
+                if let Some(id) = entry.as_u64().and_then(|v| u32::try_from(v).ok())
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        _ => {}
+    }
+    if ids.is_empty() {
+        ids.push(cfg.eos);
+    }
+    ids
+}
+
+/// Builds a [`ModelGraphSpec`] from a validated Qwen3.5/3.6 MLX / oMLX
+/// [`crate::qwen36::config::Config`] and detected checkpoint layout details.
+///
+/// The emitted spec preserves HF/MLX tensor layout semantics
+/// (`ssm_a_is_neg_exp: false`, `tiled_key_heads: false`) so `validate_spec`
+/// reflects the checkpoint on disk. `LoadedGraph::load_mlx_with_options`
+/// losslessly permutes GDN value heads into tiled order during loading when
+/// executing on `qwen36::gdn`.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen36_mlx_spec_from_config(
+    cfg: &crate::qwen36::config::Config,
+    model_prefix: &str,
+    lm_head: Option<&str>,
+    experts_dir: &str,
+    zero_centered_norms: bool,
+    has_shared_expert_gate: bool,
+    tie_word_embeddings: bool,
+    eos_token_ids: Vec<u32>,
+) -> ModelGraphSpec {
+    let h = cfg.hidden;
+    let eps = cfg.rms_eps;
+    let nq = cfg.n_head;
+    let nkv = cfg.n_head_kv;
+    let hd = cfg.head_dim;
+    let partial = if hd > 0 { cfg.rope_dim as f32 / hd as f32 } else { 1.0 };
+    let layer_prefix = format!("{model_prefix}layers.{{layer}}.");
+
+    let append_ffn = |ops: &mut Vec<GraphOp>| {
+        ops.push(GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: format!("{layer_prefix}post_attention_layernorm.weight"),
+            eps,
+            zero_centered: zero_centered_norms,
+        });
+        if cfg.is_moe() {
+            let has_shared = cfg.ff_shared > 0;
+            ops.push(GraphOp::MoeBlock {
+                input: "h".into(),
+                output: "ffn_out".into(),
+                router_weight: format!("{layer_prefix}mlp.gate"),
+                gate_weight: format!("{layer_prefix}mlp.{experts_dir}.gate_proj"),
+                up_weight: format!("{layer_prefix}mlp.{experts_dir}.up_proj"),
+                gate_up_weight: None,
+                down_weight: format!("{layer_prefix}mlp.{experts_dir}.down_proj"),
+                num_experts: cfg.n_expert,
+                top_k: cfg.n_expert_used,
+                intermediate_size: cfg.ff_expert,
+                norm_topk_prob: true,
+                gelu: false,
+                router_scale_weight: None,
+                expert_scale_weight: None,
+                shared_gate_weight: has_shared
+                    .then(|| format!("{layer_prefix}mlp.shared_expert.gate_proj")),
+                shared_up_weight: has_shared
+                    .then(|| format!("{layer_prefix}mlp.shared_expert.up_proj")),
+                shared_down_weight: has_shared
+                    .then(|| format!("{layer_prefix}mlp.shared_expert.down_proj")),
+                shared_expert_gate: (has_shared && has_shared_expert_gate)
+                    .then(|| format!("{layer_prefix}mlp.shared_expert_gate")),
+            });
+        } else {
+            ops.push(GraphOp::Linear {
+                input: "h".into(),
+                output: "gate".into(),
+                weight: format!("{layer_prefix}mlp.gate_proj"),
+                bias: None,
+                out_features: cfg.ff_dense,
+                in_features: h,
+            });
+            ops.push(GraphOp::Linear {
+                input: "h".into(),
+                output: "up".into(),
+                weight: format!("{layer_prefix}mlp.up_proj"),
+                bias: None,
+                out_features: cfg.ff_dense,
+                in_features: h,
+            });
+            ops.push(GraphOp::SiluMul {
+                gate: "gate".into(),
+                up: "up".into(),
+                output: "act".into(),
+            });
+            ops.push(GraphOp::Linear {
+                input: "act".into(),
+                output: "ffn_out".into(),
+                weight: format!("{layer_prefix}mlp.down_proj"),
+                bias: None,
+                out_features: h,
+                in_features: cfg.ff_dense,
+            });
+        }
+        ops.push(GraphOp::Add {
+            a: "x".into(),
+            b: "ffn_out".into(),
+            output: "x".into(),
+        });
+    };
+
+    let mut gdn_ops = vec![
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: format!("{layer_prefix}input_layernorm.weight"),
+            eps,
+            zero_centered: zero_centered_norms,
+        },
+        GraphOp::GdnBlock {
+            input: "h".into(),
+            output: "gdn_out".into(),
+            qkv_weight: format!("{layer_prefix}linear_attn.in_proj_qkv"),
+            gate_weight: format!("{layer_prefix}linear_attn.in_proj_z"),
+            alpha_weight: format!("{layer_prefix}linear_attn.in_proj_a"),
+            beta_weight: format!("{layer_prefix}linear_attn.in_proj_b"),
+            out_weight: format!("{layer_prefix}linear_attn.out_proj"),
+            conv_weight: format!("{layer_prefix}linear_attn.conv1d.weight"),
+            ssm_a: format!("{layer_prefix}linear_attn.A_log"),
+            dt_bias: format!("{layer_prefix}linear_attn.dt_bias"),
+            // GDN's gated output RMSNorm is always plain, never zero-centered.
+            norm_weight: format!("{layer_prefix}linear_attn.norm.weight"),
+            k_heads: cfg.gdn_k_heads,
+            v_heads: cfg.gdn_v_heads,
+            head_dim: cfg.gdn_dim,
+            conv_kernel: cfg.gdn_conv,
+            eps,
+            ssm_a_is_neg_exp: false,
+            tiled_key_heads: false,
+        },
+        GraphOp::Add { a: "x".into(), b: "gdn_out".into(), output: "x".into() },
+    ];
+    append_ffn(&mut gdn_ops);
+
+    let mut attn_ops = vec![
+        GraphOp::RmsNorm {
+            input: "x".into(),
+            output: "h".into(),
+            weight: format!("{layer_prefix}input_layernorm.weight"),
+            eps,
+            zero_centered: zero_centered_norms,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "qg".into(),
+            weight: format!("{layer_prefix}self_attn.q_proj"),
+            bias: None,
+            out_features: 2 * nq * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "k".into(),
+            weight: format!("{layer_prefix}self_attn.k_proj"),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "v".into(),
+            weight: format!("{layer_prefix}self_attn.v_proj"),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::SplitQGate {
+            input: "qg".into(),
+            q: "q".into(),
+            gate: "q_gate".into(),
+            num_q_heads: nq,
+            head_dim: hd,
+        },
+        GraphOp::QkNorm {
+            q: "q".into(),
+            k: "k".into(),
+            v: None,
+            q_weight: format!("{layer_prefix}self_attn.q_norm.weight"),
+            k_weight: format!("{layer_prefix}self_attn.k_norm.weight"),
+            head_dim: hd,
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            eps,
+            zero_centered: zero_centered_norms,
+        },
+        GraphOp::Rope {
+            q: "q".into(),
+            k: "k".into(),
+            head_dim: hd,
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            partial_rotary_factor: partial,
+            theta: None,
+            freqs_weight: None,
+        },
+        GraphOp::GqaAttention {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            output: "attn".into(),
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            scale: None,
+            sliding_window: None,
+            logit_softcap: None,
+            gate: Some("q_gate".into()),
+            kv_source_layer: None,
+        },
+        GraphOp::Linear {
+            input: "attn".into(),
+            output: "o".into(),
+            weight: format!("{layer_prefix}self_attn.o_proj"),
+            bias: None,
+            out_features: h,
+            in_features: nq * hd,
+        },
+        GraphOp::Add { a: "x".into(), b: "o".into(), output: "x".into() },
+    ];
+    append_ffn(&mut attn_ops);
+
+    let mut layer_templates = BTreeMap::new();
+    layer_templates.insert("gdn".into(), gdn_ops);
+    layer_templates.insert("full_attn".into(), attn_ops);
+    let layer_schedule = cfg
+        .recurrent
+        .iter()
+        .map(|&r| if r { "gdn".into() } else { "full_attn".into() })
+        .collect();
+
+    ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: format!("{}-mlx-graph", cfg.arch),
+        arch_family: cfg.arch.into(),
+        dims: ModelDims {
+            vocab_size: cfg.vocab,
+            hidden_size: h,
+            num_layers: cfg.n_layer,
+            num_attention_heads: nq,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            intermediate_size: if cfg.is_moe() { cfg.ff_expert } else { cfg.ff_dense },
+            rms_norm_eps: eps,
+            max_position_embeddings: cfg.context_length,
+            eos_token_ids,
+            tie_word_embeddings: lm_head.is_none() || tie_word_embeddings,
+        },
+        rope: RopeSpec {
+            theta: cfg.rope_theta,
+            partial_rotary_factor: partial,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: format!("{model_prefix}embed_tokens"),
+            final_norm: format!("{model_prefix}norm.weight"),
+            final_norm_zero_centered: zero_centered_norms,
+            lm_head: lm_head.map(str::to_string),
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+        },
+        skip_prefixes: QWEN36_MLX_SKIP_PREFIXES
+            .iter()
+            .map(|&p| p.to_string())
+            .collect(),
+        layer_templates,
+        layer_schedule,
+    }
+}
+
+/// Builds a complete [`ModelGraphSpec`] directly from a Qwen3.5/3.6 MLX / oMLX
+/// safetensors checkpoint directory without requiring `lily-graph.json`.
+///
+/// Inspects `config.json` (including nested `text_config`) and the checkpoint
+/// index/header to detect trunk prefixing (`model.`, `language_model.model.`,
+/// or `model.language_model.`), tied vs untied `lm_head`, zero-centered norm
+/// convention, `switch_mlp` vs `experts` naming, optional
+/// `shared_expert_gate`, and stop token ids.
+pub fn qwen36_mlx_spec_from_dir(dir: &Path) -> Result<ModelGraphSpec> {
+    let cfg_path = dir.join("config.json");
+    let cfg_bytes = std::fs::read(&cfg_path)
+        .with_context(|| format!("reading {}", cfg_path.display()))?;
+    let raw_cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes)
+        .with_context(|| format!("parsing {}", cfg_path.display()))?;
+    let cfg = crate::qwen36::config::Config::from_mlx_json(&raw_cfg)?;
+    let tied_cfg = crate::qwen36::config::Config::mlx_tie_word_embeddings(&raw_cfg);
+    let ckpt = Checkpoint::open(dir)?;
+    let (model_prefix, lm_head) = detect_qwen36_mlx_prefixes(&ckpt)?;
+    ensure!(
+        lm_head.is_some() || tied_cfg,
+        "MLX checkpoint {} has no lm_head and tie_word_embeddings is false",
+        dir.display()
+    );
+    let zero_centered_norms =
+        detect_qwen36_mlx_zero_centered(&ckpt, &cfg, model_prefix);
+    let has_base = |base: &str| {
+        ckpt.meta(&format!("{base}.weight")).is_some()
+            || ckpt.meta(&format!("{base}.scales")).is_some()
+    };
+    let experts_dir = if cfg.is_moe()
+        && has_base(&format!("{model_prefix}layers.0.mlp.switch_mlp.gate_proj"))
+    {
+        "switch_mlp"
+    } else {
+        "experts"
+    };
+    let has_shared_expert_gate = cfg.is_moe()
+        && cfg.ff_shared > 0
+        && has_base(&format!("{model_prefix}layers.0.mlp.shared_expert_gate"));
+    let eos_token_ids = parse_qwen36_mlx_eos_ids(&raw_cfg, &cfg);
+    Ok(qwen36_mlx_spec_from_config(
+        &cfg,
+        model_prefix,
+        lm_head,
+        experts_dir,
+        zero_centered_norms,
+        has_shared_expert_gate,
+        tied_cfg,
+        eos_token_ids,
+    ))
 }
 
 fn qwen36_spec_inner(

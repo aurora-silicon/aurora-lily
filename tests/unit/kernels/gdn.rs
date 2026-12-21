@@ -1347,15 +1347,24 @@ fn conv_window_rollback_matches_prefix_window() {
             // When skip_n == m, n == m leaves a pre-populated window untouched,
             // while n < m rewinds it to the prefix window.
             let sentinel = vec![42.0f32; c * s];
-            let skipped = Tensor::from_f32_as_bf16(&ctx, &sentinel, &[c, s]).expect("skip");
+            let skipped =
+                Tensor::from_f32_as_bf16(&ctx, &sentinel, &[c, s]).expect("skip");
             let pass = ctx.begin().expect("pass");
             conv_window_rollback_if_lt(&ctx, &pass, &t_win0, &t_x, &skipped, n, m)
                 .expect("rollback_if_lt");
             pass.commit_wait().expect("commit");
             if n >= m {
-                assert_eq!(skipped.to_f32().expect("read"), sentinel, "S={s} n={n} skip");
+                assert_eq!(
+                    skipped.to_f32().expect("read"),
+                    sentinel,
+                    "S={s} n={n} skip"
+                );
             } else {
-                assert_eq!(skipped.to_f32().expect("read"), expected, "S={s} n={n} rewind");
+                assert_eq!(
+                    skipped.to_f32().expect("read"),
+                    expected,
+                    "S={s} n={n} rewind"
+                );
             }
         }
     }
@@ -2051,8 +2060,18 @@ fn gdn_step_conv_gated_fused_matches_unfused() {
             pass.commit_wait().unwrap();
 
             assert_eq!(win_ref.contents(), win_fus.contents(), "conv window diverged");
-            cpu_ref::assert_close(&out_fus.to_f32().unwrap(), &out_ref.to_f32().unwrap(), 2e-2, 2e-2);
-            cpu_ref::assert_close(&st_fus.to_f32().unwrap(), &st_ref.to_f32().unwrap(), 1e-4, 1e-4);
+            cpu_ref::assert_close(
+                &out_fus.to_f32().unwrap(),
+                &out_ref.to_f32().unwrap(),
+                2e-2,
+                2e-2,
+            );
+            cpu_ref::assert_close(
+                &st_fus.to_f32().unwrap(),
+                &st_ref.to_f32().unwrap(),
+                1e-4,
+                1e-4,
+            );
         }
     }
 }
@@ -2237,9 +2256,24 @@ fn gdn_verify_conv_gated_fused_matches_unfused() {
 
         assert_eq!(win_out_ref.contents(), win_out_fus.contents(), "m={m} win_out");
         assert_eq!(t_qkv.contents(), conv_in_fus.contents(), "m={m} conv_in_out");
-        cpu_ref::assert_close(&out_fus.to_f32().unwrap(), &out_ref.to_f32().unwrap(), 2e-2, 2e-2);
-        cpu_ref::assert_close(&st_fus.to_f32().unwrap(), &st_ref.to_f32().unwrap(), 1e-4, 1e-4);
-        cpu_ref::assert_close(&mid_fus.to_f32().unwrap(), &mid_ref.to_f32().unwrap(), 1e-4, 1e-4);
+        cpu_ref::assert_close(
+            &out_fus.to_f32().unwrap(),
+            &out_ref.to_f32().unwrap(),
+            2e-2,
+            2e-2,
+        );
+        cpu_ref::assert_close(
+            &st_fus.to_f32().unwrap(),
+            &st_ref.to_f32().unwrap(),
+            1e-4,
+            1e-4,
+        );
+        cpu_ref::assert_close(
+            &mid_fus.to_f32().unwrap(),
+            &mid_ref.to_f32().unwrap(),
+            1e-4,
+            1e-4,
+        );
     }
 }
 
@@ -2419,9 +2453,8 @@ fn gdn_verify_packed_matches_decode_bit_exact() {
     let t_alog = Tensor::from_f32(&ctx, &alog, &[h]).unwrap();
     let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt, &[h]).unwrap();
     let t_nw = Tensor::from_f32(&ctx, &nw, &[dim]).unwrap();
-    let p_base = ctx
-        .pipeline("gdn_verify_conv_gated_decode", SOURCE, MslVersion::V3_1)
-        .unwrap();
+    let p_base =
+        ctx.pipeline("gdn_verify_conv_gated_decode", SOURCE, MslVersion::V3_1).unwrap();
     let p_pack = ctx
         .pipeline("gdn_verify_conv_gated_decode_packed", SOURCE, MslVersion::V3_1)
         .unwrap();
@@ -2450,8 +2483,8 @@ fn gdn_verify_packed_matches_decode_bit_exact() {
         let run_one = |pipe: &crate::metal::Kernel| {
             let win_out = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
             let st = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
-            let mid =
-                Tensor::zeros(&ctx, &[mid_count.max(1), h, dim, dim], DType::F32).unwrap();
+            let mid = Tensor::zeros(&ctx, &[mid_count.max(1), h, dim, dim], DType::F32)
+                .unwrap();
             let state_before = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap();
             let gates_out = Tensor::zeros(&ctx, &[m, 2, h], DType::F32).unwrap();
             let conv_out = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
@@ -2552,11 +2585,8 @@ fn gdn_rollback_replay_matches_mid_state_bit_exact() {
         })
         .collect();
 
-    let precisions: &[bool] = if ctx.max_workgroup_invocations() >= 1024 {
-        &[true, false]
-    } else {
-        &[false]
-    };
+    let precisions: &[bool] =
+        if ctx.max_workgroup_invocations() >= 1024 { &[true, false] } else { &[false] };
 
     for &decode_precision in precisions {
         for m in [2usize, 5, 8, 16] {
@@ -2580,13 +2610,18 @@ fn gdn_rollback_replay_matches_mid_state_bit_exact() {
                 let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
                 let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
                 let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
-                let win_in = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+                let win_in =
+                    Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
                 let win_out_mid = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
                 let win_out_rep = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
-                let st_mid = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
-                let st_rep = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
-                let st_before = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap();
-                let mid = Tensor::zeros(&ctx, &[m - 1, h, dim, dim], DType::F32).unwrap();
+                let st_mid =
+                    Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+                let st_rep =
+                    Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+                let st_before =
+                    Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap();
+                let mid =
+                    Tensor::zeros(&ctx, &[m - 1, h, dim, dim], DType::F32).unwrap();
                 let conv_in = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
                 let gates_out = Tensor::zeros(&ctx, &[m, 2, h], DType::F32).unwrap();
                 let out_mid = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
@@ -2650,9 +2685,17 @@ fn gdn_rollback_replay_matches_mid_state_bit_exact() {
                 );
                 pass.commit_wait().unwrap();
 
-                assert_eq!(win_out_rep.contents(), win_out_mid.contents(), "win_out l={l} m={m}");
+                assert_eq!(
+                    win_out_rep.contents(),
+                    win_out_mid.contents(),
+                    "win_out l={l} m={m}"
+                );
                 assert_eq!(out_rep.contents(), out_mid.contents(), "out l={l} m={m}");
-                assert_eq!(st_rep.contents(), st_mid.contents(), "final state l={l} m={m}");
+                assert_eq!(
+                    st_rep.contents(),
+                    st_mid.contents(),
+                    "final state l={l} m={m}"
+                );
                 assert_eq!(conv_in.contents(), t_qkv.contents(), "conv_in l={l} m={m}");
 
                 win_ins.push(win_in);
@@ -2679,17 +2722,26 @@ fn gdn_rollback_replay_matches_mid_state_bit_exact() {
                     addr(&gates_outs[l]),
                 ]);
             }
-            let ptrs = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&addrs), &[layers * 12], DType::U32)
-                .unwrap();
+            let ptrs = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&addrs),
+                &[layers * 12],
+                DType::U32,
+            )
+            .unwrap();
 
             // Check full accept (keep == m: leaves final state untouched) and every
             // partial accept (keep = 1..m) using both GPU and host keep arguments,
             // including a second narrower rollback from the untouched `state_before`.
             let keeps: Vec<usize> = (1..=m).rev().collect();
             for (step_idx, &keep) in keeps.iter().enumerate() {
-                let keep_gpu =
-                    Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[keep as u32]), &[1], DType::U32)
-                        .unwrap();
+                let keep_gpu = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&[keep as u32]),
+                    &[1],
+                    DType::U32,
+                )
+                .unwrap();
                 let pass = ctx.begin().unwrap();
                 let pos = if step_idx % 2 == 0 {
                     Pos::gpu(&keep_gpu, 1, m)
@@ -2774,9 +2826,8 @@ fn gdn_verify_packed_timing() {
     let mids: Vec<Tensor> = (0..4)
         .map(|_| Tensor::zeros(&ctx, &[mid_count, h, dim, dim], DType::F32).unwrap())
         .collect();
-    let p_base = ctx
-        .pipeline("gdn_verify_conv_gated_decode", SOURCE, MslVersion::V3_1)
-        .unwrap();
+    let p_base =
+        ctx.pipeline("gdn_verify_conv_gated_decode", SOURCE, MslVersion::V3_1).unwrap();
     let p_pack = ctx
         .pipeline("gdn_verify_conv_gated_decode_packed", SOURCE, MslVersion::V3_1)
         .unwrap();

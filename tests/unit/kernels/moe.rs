@@ -452,7 +452,8 @@ fn smallm_routing(
             // earlier rows' and the rest new, in random slots.
             "draft" => {
                 let seen: Vec<u32> = indices.clone();
-                let shared = if seen.is_empty() { 0 } else { 3 + indices.len() / top_k % 2 };
+                let shared =
+                    if seen.is_empty() { 0 } else { 3 + indices.len() / top_k % 2 };
                 let mut row: Vec<u32> = Vec::with_capacity(top_k);
                 while row.len() < shared.min(top_k) {
                     let pick = seen[rng.gen_range(0..seen.len())];
@@ -1560,11 +1561,22 @@ fn smallm_verify_timing() {
         };
         let w3 = (&gate, &up, &down);
         let pair = time(&|pass, inp| {
-            smallm_fused_chain(&ctx, pass, w3, inter, h, inp, &ea, &out, top_k).unwrap();
+            smallm_fused_chain(&ctx, pass, w3, inter, h, inp, &ea, &out, top_k)
+                .unwrap();
         });
         let gate_up = time(&|pass, inp| {
-            moe_smallm_gate_up(&ctx, pass, &gate, &up, inter, &inp.x, &inp.indices, &ea, top_k)
-                .unwrap();
+            moe_smallm_gate_up(
+                &ctx,
+                pass,
+                &gate,
+                &up,
+                inter,
+                &inp.x,
+                &inp.indices,
+                &ea,
+                top_k,
+            )
+            .unwrap();
             pass.level_barrier(&[&ea]).unwrap();
         });
         let down_combine = time(&|pass, inp| {
@@ -2690,61 +2702,61 @@ fn moe_smallm_chunked_m9_to_m16_matches_single_row_bitwise() {
         // Cross-check every m in 9..=16 against Grouped(T32Sg4) (group_size 64 only).
         if gs == 64 {
             for m in 9..=16 {
-            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
-            let s = m * top_k;
-            let ea_chunked =
-                Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea chunked");
-            let out_chunked =
-                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out chunked");
-            let out_grouped =
-                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out grouped");
-            let gsc = GroupedBenchScratch::new(&ctx, e, m, top_k, inter, h);
+                let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+                let s = m * top_k;
+                let ea_chunked =
+                    Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea chunked");
+                let out_chunked =
+                    Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out chunked");
+                let out_grouped =
+                    Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out grouped");
+                let gsc = GroupedBenchScratch::new(&ctx, e, m, top_k, inter, h);
 
-            let pass = ctx.begin_concurrent().expect("pass");
-            encode_chunked_smallm(
-                &ctx,
-                &pass,
-                w3,
-                inter,
-                h,
-                m,
-                top_k,
-                &inp,
-                &ea_chunked,
-                &out_chunked,
-            )
-            .expect("chunked smallm");
-            encode_grouped_t32sg4(
-                &ctx,
-                &pass,
-                w3,
-                e,
-                inter,
-                h,
-                top_k,
-                &inp,
-                &gsc,
-                &out_grouped,
-            )
-            .expect("grouped");
-            pass.commit_wait().expect("commit");
-            let got = out_chunked.to_f32().expect("chunked f32");
-            let want = out_grouped.to_f32().expect("grouped f32");
-            for r in 0..m {
-                let g_row = &got[r * h..(r + 1) * h];
-                let w_row = &want[r * h..(r + 1) * h];
-                let row_scale = w_row.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-                // `Grouped(T32Sg4)` rounds `eg`/`eu` to BF16 (2^-7 = 0.78% ULP)
-                // before SwiGLU whereas `moe_smallm` keeps F32 through SwiGLU,
-                // so outputs can differ by ~1.5% of row magnitude at cancellations.
-                cpu_ref::assert_close(
-                    g_row,
-                    w_row,
-                    (5e-2f32).max(2e-2 * row_scale),
-                    5e-2,
-                );
+                let pass = ctx.begin_concurrent().expect("pass");
+                encode_chunked_smallm(
+                    &ctx,
+                    &pass,
+                    w3,
+                    inter,
+                    h,
+                    m,
+                    top_k,
+                    &inp,
+                    &ea_chunked,
+                    &out_chunked,
+                )
+                .expect("chunked smallm");
+                encode_grouped_t32sg4(
+                    &ctx,
+                    &pass,
+                    w3,
+                    e,
+                    inter,
+                    h,
+                    top_k,
+                    &inp,
+                    &gsc,
+                    &out_grouped,
+                )
+                .expect("grouped");
+                pass.commit_wait().expect("commit");
+                let got = out_chunked.to_f32().expect("chunked f32");
+                let want = out_grouped.to_f32().expect("grouped f32");
+                for r in 0..m {
+                    let g_row = &got[r * h..(r + 1) * h];
+                    let w_row = &want[r * h..(r + 1) * h];
+                    let row_scale = w_row.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                    // `Grouped(T32Sg4)` rounds `eg`/`eu` to BF16 (2^-7 = 0.78% ULP)
+                    // before SwiGLU whereas `moe_smallm` keeps F32 through SwiGLU,
+                    // so outputs can differ by ~1.5% of row magnitude at cancellations.
+                    cpu_ref::assert_close(
+                        g_row,
+                        w_row,
+                        (5e-2f32).max(2e-2 * row_scale),
+                        5e-2,
+                    );
+                }
             }
-        }
         }
     }
 }
@@ -3106,8 +3118,7 @@ fn gather_gemv_q8_matches_cpu_and_variants_bit_identical() {
             let x_vec = random_vec(&mut rng, h, -1.0, 1.0);
             let x_bf16 = cpu_ref::round_bf16(&x_vec);
             let t_x = Tensor::from_f32_as_bf16(&ctx, &x_vec, &[h]).expect("x");
-            let t_act =
-                Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
+            let t_act = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
 
             let pass = ctx.begin_concurrent().expect("pass");
             moe_gather_gemv_gate_up(

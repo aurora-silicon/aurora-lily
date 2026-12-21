@@ -301,6 +301,19 @@ impl DecodeStateApi for GraphState {
         }
     }
 
+    fn set_rope_delta(&mut self, delta: i64) -> Result<()> {
+        match &mut self.inner {
+            GraphStateInner::Qwen4Exp(s) => s.set_rope_delta(delta),
+            _ => {
+                ensure!(
+                    delta == 0,
+                    "this model has no image positions (rope delta {delta})"
+                );
+                Ok(())
+            }
+        }
+    }
+
     fn reset(&mut self) -> Result<()> {
         match &mut self.inner {
             GraphStateInner::Generic { pos, gdn_states, spec, .. } => {
@@ -837,7 +850,7 @@ impl MemoryPolicy for GraphModel {
     fn extra_resident_bytes(&self) -> usize {
         match &self.backend {
             GraphBackend::Generic(graph) => graph.ane_non_vulkan_bytes(),
-            GraphBackend::Gemma4(exec) => exec.ane_non_vulkan_bytes(),
+            GraphBackend::Gemma4(exec) => exec.extra_resident_bytes(),
             GraphBackend::Glimmer(exec) => exec.extra_resident_bytes(),
             GraphBackend::Qwen4Exp(exec) => exec.ane_non_vulkan_bytes(),
             GraphBackend::Inkling2(exec) => exec.extra_resident_bytes(),
@@ -849,6 +862,7 @@ impl MemoryPolicy for GraphModel {
 
     fn memory_limit(&self) -> Option<u64> {
         match &self.backend {
+            GraphBackend::Gemma4(exec) => exec.memory_limit(),
             GraphBackend::Glimmer(exec) => exec.memory_limit(),
             GraphBackend::Glm53(exec) => exec.memory_limit(),
             GraphBackend::Qwen4Exp(exec) => exec.memory_limit(),
@@ -861,6 +875,7 @@ impl MemoryPolicy for GraphModel {
 
     fn acquire_reserve(&self) -> Option<u64> {
         match &self.backend {
+            GraphBackend::Gemma4(exec) => exec.acquire_reserve(),
             GraphBackend::Glimmer(exec) => exec.acquire_reserve(),
             GraphBackend::Glm53(exec) => exec.acquire_reserve(),
             GraphBackend::Qwen4Exp(exec) => exec.acquire_reserve(),
@@ -2120,6 +2135,23 @@ impl Prefill for GraphModel {
         }
     }
 
+    fn vision_tower(&self) -> Option<crate::engine::VisionTower> {
+        match &self.backend {
+            GraphBackend::Gemma4(exec) => exec.vision_tower(),
+            GraphBackend::Glimmer(exec) => exec.vision_tower(),
+            GraphBackend::Qwen4Exp(exec) => exec.vision_tower(),
+            GraphBackend::Inkling2(exec) => exec.vision_tower(),
+            _ => None,
+        }
+    }
+
+    fn audio_tower(&self) -> Option<crate::engine::VisionTower> {
+        match &self.backend {
+            GraphBackend::Gemma4(exec) => exec.audio_tower(),
+            _ => None,
+        }
+    }
+
     fn prefill(
         &self,
         ctx: &MetalContext,
@@ -2131,6 +2163,28 @@ impl Prefill for GraphModel {
         self.prefill_inner(ctx, state, scratch, tokens, draw, &|| false).map(|_| ())
     }
 
+    fn prefill_with_vision(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GraphState,
+        scratch: &mut GraphScratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
+    ) -> Result<()> {
+        match (&self.backend, &mut state.inner, &mut scratch.inner) {
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(sc),
+            ) => exec.prefill_with_vision(ctx, st, sc, tokens, draw, vision),
+            _ => {
+                ensure!(vision.is_none(), "this model has no vision path");
+                self.prefill(ctx, state, scratch, tokens, draw)
+            }
+        }
+    }
+
     fn prefill_until(
         &self,
         ctx: &MetalContext,
@@ -2140,8 +2194,83 @@ impl Prefill for GraphModel {
         vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        ensure!(vision.is_none(), "graph_ir has no vision path");
-        self.prefill_inner(ctx, state, scratch, tokens, None, stop)
+        match (&self.backend, &mut state.inner, &mut scratch.inner) {
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(sc),
+            ) => exec.prefill_until_vision(ctx, st, sc, tokens, vision, stop),
+            _ => {
+                ensure!(vision.is_none(), "this model has no vision path");
+                self.prefill_inner(ctx, state, scratch, tokens, None, stop)
+            }
+        }
+    }
+
+    fn encode_image(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut GraphScratch,
+        pixels: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        match (&self.backend, &mut scratch.inner) {
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(sc)) => {
+                exec.encode_image_raw(ctx, sc, pixels, grid_h, grid_w)
+            }
+            _ => bail!("this model has no vision tower loaded"),
+        }
+    }
+
+    fn encode_media(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut GraphScratch,
+        media: &[crate::engine::media::PreparedMedia],
+        reused: usize,
+    ) -> Result<Vec<(crate::engine::media::MediaSpan, Vec<f32>)>> {
+        let uncached: Vec<crate::engine::media::PreparedMedia> = media
+            .iter()
+            .filter(|item| item.spans.iter().any(|sp| sp.end() > reused))
+            .cloned()
+            .collect();
+        if uncached.is_empty() {
+            return Ok(Vec::new());
+        }
+        match (&self.backend, &mut scratch.inner) {
+            (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(sc)) => {
+                exec.encode_media(ctx, sc, &uncached)
+            }
+            (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(sc)) => {
+                exec.encode_media(ctx, sc, &uncached)
+            }
+            _ => bail!("this model has no multimodal towers loaded"),
+        }
+    }
+
+    fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GraphState,
+        scratch: &mut GraphScratch,
+        tokens: &[u32],
+        media: &[(crate::engine::media::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        match (&self.backend, &mut state.inner, &mut scratch.inner) {
+            (
+                GraphBackend::Gemma4(exec),
+                GraphStateInner::Gemma4(st),
+                GraphScratchInner::Gemma4(sc),
+            ) => exec.prefill_until_media(ctx, st, sc, tokens, media, stop),
+            (
+                GraphBackend::Glimmer(exec),
+                GraphStateInner::Glimmer(st),
+                GraphScratchInner::Glimmer(sc),
+            ) => exec.prefill_until_media(ctx, st, sc, tokens, media, stop),
+            _ => bail!("this model has no multimodal prefill"),
+        }
     }
 }
 
@@ -3678,6 +3807,55 @@ impl GraphModel {
                             ctx, dir, &spec, max_seq, options,
                         )?;
                         return Ok(Self::from_qwen4exp(exec, spec));
+                    }
+                    Some(
+                        crate::qwen36::config::ARCH
+                        | crate::qwen36::config::ARCH_DENSE
+                        | "qwen3_5"
+                        | "qwen3_5_text"
+                        | "qwen3_5_moe",
+                    ) if crate::qwen36::mlx::is_mlx_dir(dir) => {
+                        let spec = presets::qwen36_mlx_spec_from_dir(dir)?;
+                        let max_seq = spec
+                            .dims
+                            .max_position_embeddings
+                            .clamp(1, Self::KERNEL_CONTEXT);
+                        let graph = LoadedGraph::load_mlx_with_options(
+                            ctx,
+                            dir,
+                            spec,
+                            &graph_load_options(options),
+                        )?;
+                        return Ok(Self::from_graph(ctx, graph, max_seq));
+                    }
+                    Some(crate::gemma4::config::ARCH | "gemma4_text")
+                        if crate::gemma4::mlx::is_mlx_dir(dir) =>
+                    {
+                        let cfg = crate::gemma4::config::Config::from_hf_dir(dir)?;
+                        let spec = presets::gemma4_spec_from_config(&cfg);
+                        let max_seq = spec
+                            .dims
+                            .max_position_embeddings
+                            .clamp(1, Self::KERNEL_CONTEXT);
+                        let exec = Gemma4GraphExec::load_mlx_with_options(
+                            ctx, dir, &spec, max_seq, options,
+                        )?;
+                        return Ok(Self::from_gemma4(exec, spec));
+                    }
+                    Some(
+                        crate::inkling2::config::ARCH_LOOP
+                        | crate::inkling2::config::ARCH_PLAIN,
+                    ) => {
+                        let cfg = crate::inkling2::config::Config::from_hf_dir(dir)?;
+                        let spec = presets::inkling2_spec_from_config(&cfg);
+                        let max_seq = spec
+                            .dims
+                            .max_position_embeddings
+                            .clamp(1, Self::KERNEL_CONTEXT);
+                        let exec = Inkling2GraphExec::load_dir_with_options(
+                            ctx, dir, &spec, max_seq, options,
+                        )?;
+                        return Ok(Self::from_inkling2(exec, spec));
                     }
                     _ => {}
                 }

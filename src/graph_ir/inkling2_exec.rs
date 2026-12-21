@@ -1,15 +1,23 @@
 //! Standalone Graph IR execution engine for validated Inkling 2 Mini
-//! [`ModelGraphSpec`]s (`inkling2_loop` / `inkling2` GGUF).
+//! [`ModelGraphSpec`]s (`inkling2_loop` / `inkling2` GGUF and native
+//! Thinking Machines / oMLX safetensors directories).
 //!
 //! This module drives Lily's native Inkling 2 and GLM 5.3 Vulkan kernels
 //! directly from [`crate::inkling2::config::Config`] metadata and a validated
-//! [`ModelGraphSpec`], with zero dependency on `crate::inkling2::Inkling2Model`
-//! or `crate::inkling2::engine`.
+//! [`ModelGraphSpec`], reusing native repack/validation helpers without
+//! wrapping `crate::inkling2::Inkling2Model` or `crate::inkling2::engine`.
 //!
 //! All M5 Max and M4 fast paths from the dedicated Inkling 2 backend are
 //! preserved verbatim:
 //! - Zero-copy `gguf::Mapped::map` loading across `Mainline`, `Unsloth`, and
 //!   `None` loop layouts, validated via `crate::inkling2::schema::validate`.
+//! - Native safetensors directory loading for both official
+//!   `thinkingmachines/Inkling-2-Mini` (`model.llm.*`) and oMLX / MLX
+//!   (`model.*`, mixed affine / MXFP8 / NVFP4 / BF16 / F16 / F32) checkpoints,
+//!   including lossless F32->BF16 loop controller repacking on non-MU GPUs.
+//! - Optional `inkling2v` vision tower loading (`options.vision != Off`),
+//!   2-tensor fused GGUF SSD `ExpertCache` streaming, DFlash2 / DSpark
+//!   speculative decoding, and Linux ANE prefill.
 //! - 24 physical layers / 48 logical visits loop schedule with rank-64
 //!   cross-pass controllers (`ctrl_full3_norm` / `ctrl_full_norm` on MU GPUs,
 //!   `ctrl_down_prefill_bf16_m8` / `ctrl_blend_prefill_bf16_m8` on M8 GPUs,
@@ -34,6 +42,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,18 +53,29 @@ use rayon::prelude::*;
 
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
-    CountsSlot, LoadOptions, PrefixVisitor, Segment, checkpoint, expect_layout_end,
-    rows, scheduling,
+    CountsSlot, LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower,
+    checkpoint, expect_layout_end, rows, scheduling,
 };
-use crate::experts::expert_cache::plan::{self, PrefillPolicy};
+use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
+use crate::experts::expert_store::GgufExpertStore;
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
 use crate::graph_ir::spec::ModelGraphSpec;
 #[cfg(target_os = "linux")]
 use crate::inkling2::ane_prefill::{Inkling2AneLayerWeights, Inkling2AnePrefill};
-use crate::inkling2::config::{ARCH_LOOP, ARCH_PLAIN, Config, LoopLayout};
+use crate::inkling2::config::{
+    ARCH_LOOP, ARCH_PLAIN, Config, LoopLayout, QuantMap, QuantSpec,
+};
 use crate::inkling2::dspark::{DsparkState, Inkling2Dspark};
+use crate::inkling2::model::{is_routed_expert_tensor, session_peak_for_cfg};
+use crate::inkling2::native::{
+    NVFP4_OUTER_SCALE_DENOM, compute_nvfp4_outer_scales,
+    repack_mlx_affine_to_q8_0_experts, repack_mxfp8_to_q8_0_experts,
+    repack_nvfp4_experts,
+};
+use crate::inkling2::vision::{Inkling2Vision, find_beside as find_vision_beside};
 use crate::inkling2::{schema, tokenizer};
-use crate::kernels::glm53::{self as k, QWeight};
+use crate::kernels::glm53::{self as k, QWeight, QWeightLayout};
 use crate::kernels::inkling2 as ik;
 use crate::kernels::projection::{ProjectionRows, compatible_groups, gemv_chunks};
 use crate::kernels::sample::{
@@ -65,7 +85,9 @@ use crate::kernels::sample::{
 #[cfg(target_os = "linux")]
 use crate::metal::DetachedPass;
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext, Param, PendingPass};
+use crate::safetensors::{Checkpoint, SafetensorsDType, TensorMeta};
 use crate::tensor::{DType, Tensor};
+use crate::weights::{QuantWeights, f16_bytes_to_bf16_in_place};
 
 /// Rows per chunk during prompt prefill on GPUs with 16x16 matrix units or
 /// 8x8x8 FP16 cooperative matrices (amortizes expert weight loads).
@@ -744,6 +766,12 @@ struct LayerW {
     gate_up_scale: Option<Tensor>,
     down_exps: QWeight,
     down_scale: Option<Tensor>,
+    /// Optional per-expert -> slab-slot lookup table (`U32 [n_expert]`) when
+    /// routed experts stream from SSD via `Inkling2GraphExec::expert_cache`.
+    slot_of: Option<Tensor>,
+    /// Number of expert slots present in `gate_up_exps` / `down_exps`
+    /// (`cfg.n_expert` when resident; the bucket slab size when streaming).
+    n_slots: usize,
     loop_core: Option<LoopCoreW>,
 }
 
@@ -973,22 +1001,68 @@ enum ForwardPass<'a, 'b> {
         pass: Option<ComputePass<'a>>,
         ring: &'b mut crate::ane_ffn::PendingRing<'a>,
     },
+    #[cfg(not(target_os = "linux"))]
+    Owned {
+        pass: Option<ComputePass<'a>>,
+        pending: &'b mut VecDeque<PendingPass<'a>>,
+    },
 }
 
 impl<'a> ForwardPass<'a, '_> {
     fn as_pass(&self) -> &ComputePass<'a> {
         match self {
             Self::Borrowed(p) => p,
-            #[cfg(target_os = "linux")]
             Self::Owned { pass, .. } => {
                 pass.as_ref().expect("ForwardPass::Owned missing active pass")
             }
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn is_owned(&self) -> bool {
         matches!(self, Self::Owned { .. })
+    }
+
+    /// Commits the current pass into the in-flight pipeline, invokes
+    /// `on_committed` immediately after commit (e.g. to keep queued expert
+    /// cache waits), and opens a fresh pass for the next visit.
+    fn commit_and_begin(
+        &mut self,
+        ctx: &'a MetalContext,
+        gate_host_waits: bool,
+        on_committed: impl FnOnce(),
+    ) -> Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Owned { pass, ring } => {
+                let p = pass.take().expect("ForwardPass::Owned missing active pass");
+                let pending = p.commit()?;
+                on_committed();
+                ring.push(pending)?;
+                let next = ctx.begin_concurrent()?;
+                if gate_host_waits {
+                    next.gate_host_waits();
+                }
+                *pass = Some(next);
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Owned { pass, pending } => {
+                let p = pass.take().expect("ForwardPass::Owned missing active pass");
+                while pending.len() >= 2 {
+                    pending.pop_front().expect("in flight").wait()?;
+                }
+                let p_done = p.commit()?;
+                on_committed();
+                pending.push_back(p_done);
+                let next = ctx.begin_concurrent()?;
+                if gate_host_waits {
+                    next.gate_host_waits();
+                }
+                *pass = Some(next);
+                Ok(())
+            }
+            Self::Borrowed(_) => Ok(()),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1010,7 +1084,6 @@ impl<'a> ForwardPass<'a, '_> {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn into_owned(self) -> ComputePass<'a> {
         match self {
             Self::Owned { pass, .. } => {
@@ -1111,11 +1184,1043 @@ struct VerifyScratch {
     ahead: Option<VerifyAhead>,
 }
 
+/// Coalesced zero-copy read-only mmap window size for safetensors loading.
+const ST_REGION_BYTES: u64 = 1 << 30;
+
+/// Zero-copy read-only mmap view over selected tensors in a safetensors
+/// [`Checkpoint`].
+struct StMapped {
+    tensors: HashMap<String, (Buffer, usize, usize)>,
+    buffers: Vec<Buffer>,
+}
+
+impl StMapped {
+    fn map_names(
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        names: &[String],
+    ) -> Result<Self> {
+        let mut by_shard: HashMap<PathBuf, Vec<(String, u64, usize)>> = HashMap::new();
+        for name in names {
+            let meta = ckpt
+                .meta(name)
+                .with_context(|| format!("safetensors missing tensor {name}"))?;
+            by_shard.entry(meta.shard().to_path_buf()).or_default().push((
+                name.clone(),
+                meta.start(),
+                meta.byte_len(),
+            ));
+        }
+
+        let mut tensors = HashMap::with_capacity(names.len());
+        let mut buffers = Vec::new();
+        for (shard, mut list) in by_shard {
+            list.sort_by_key(|(_, start, _)| *start);
+            let mut i = 0;
+            while i < list.len() {
+                let start = list[i].1;
+                let mut end = start + list[i].2 as u64;
+                let mut j = i + 1;
+                while j < list.len()
+                    && list[j].1 + list[j].2 as u64 - start <= ST_REGION_BYTES
+                {
+                    end = end.max(list[j].1 + list[j].2 as u64);
+                    j += 1;
+                }
+                let (buf, inner) = ctx
+                    .new_buffer_mapped(&shard, start, usize::try_from(end - start)?)
+                    .with_context(|| {
+                        format!(
+                            "mapping {} bytes at {start} from {}",
+                            end - start,
+                            shard.display()
+                        )
+                    })?;
+                for (name, t_start, t_len) in &list[i..j] {
+                    let at = inner + usize::try_from(*t_start - start)?;
+                    tensors.insert(name.clone(), (buf.clone(), at, *t_len));
+                }
+                buffers.push(buf);
+                i = j;
+            }
+        }
+        Ok(Self { tensors, buffers })
+    }
+
+    fn bf16_qweight(&self, name: &str, cols: usize, rows: usize) -> Result<QWeight> {
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        let expected = rows * GgmlType::Bf16.row_bytes(cols)?;
+        ensure!(
+            *len == expected,
+            "tensor {name} is {len} bytes, expected {expected} ({rows}x{cols} BF16)"
+        );
+        let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
+        let view = whole.view(*at, &[*len])?;
+        QWeight::new(view, GgmlType::Bf16, cols, rows)
+    }
+
+    fn f32_qweight(&self, name: &str, cols: usize, rows: usize) -> Result<QWeight> {
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        let expected = rows * GgmlType::F32.row_bytes(cols)?;
+        ensure!(
+            *len == expected,
+            "tensor {name} is {len} bytes, expected {expected} ({rows}x{cols} F32)"
+        );
+        let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
+        let view = whole.view(*at, &[*len])?;
+        QWeight::new(view, GgmlType::F32, cols, rows)
+    }
+
+    fn qweight_slice(
+        &self,
+        name: &str,
+        ty: GgmlType,
+        start_row: usize,
+        rows: usize,
+        cols: usize,
+        total_rows: usize,
+    ) -> Result<QWeight> {
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        let row_bytes = ty.row_bytes(cols)?;
+        let expected = total_rows * row_bytes;
+        ensure!(
+            *len == expected,
+            "tensor {name} is {len} bytes, expected {expected} ({total_rows}x{cols} {ty:?})"
+        );
+        ensure!(
+            start_row + rows <= total_rows,
+            "tensor {name} slice {start_row}..{} exceeds {total_rows}",
+            start_row + rows
+        );
+        let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
+        let view = whole.view(*at + start_row * row_bytes, &[rows * row_bytes])?;
+        QWeight::new(view, ty, cols, rows)
+    }
+
+    fn typed_tensor(
+        &mut self,
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        name: &str,
+        dtype: DType,
+        shape: &[usize],
+        align: usize,
+    ) -> Result<Tensor> {
+        let elem = dtype.size();
+        let expected_bytes = shape
+            .iter()
+            .product::<usize>()
+            .checked_mul(elem)
+            .with_context(|| format!("tensor {name} byte size overflow"))?;
+        let (buf, at, len) = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("unmapped safetensors tensor {name}"))?;
+        ensure!(
+            *len == expected_bytes,
+            "tensor {name} is {len} bytes, expected {expected_bytes} ({shape:?} {dtype:?})"
+        );
+        if at.is_multiple_of(align) {
+            let total_elems = buf.length() / elem;
+            let base = at / elem;
+            if at.is_multiple_of(elem) && base + expected_bytes / elem <= total_elems {
+                let whole = Tensor::from_buffer(buf.clone(), &[total_elems], dtype)?;
+                return whole.view(base, shape);
+            }
+        }
+        // Fallback when the safetensors header places the tensor at an unaligned offset.
+        let raw = ckpt.read(name)?;
+        ensure!(raw.len() == expected_bytes, "tensor {name} read len mismatch");
+        let aligned_buf = ctx.new_buffer_with_bytes(&raw)?;
+        self.buffers.push(aligned_buf.clone());
+        Tensor::from_buffer(aligned_buf, shape, dtype)
+    }
+
+    fn bf16_or_f16_tensor(
+        &mut self,
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        name: &str,
+        shape: &[usize],
+    ) -> Result<Tensor> {
+        let meta = ckpt
+            .meta(name)
+            .with_context(|| format!("safetensors missing tensor {name}"))?;
+        ensure!(
+            meta.shape == shape,
+            "tensor {name} has shape {:?}, expected {shape:?}",
+            meta.shape
+        );
+        match meta.dtype {
+            SafetensorsDType::BF16 => {
+                self.typed_tensor(ctx, ckpt, name, DType::BF16, shape, 2)
+            }
+            SafetensorsDType::F16 => {
+                let mut raw = ckpt.read(name)?;
+                f16_bytes_to_bf16_in_place(&mut raw);
+                let buf = ctx.new_buffer_with_bytes(&raw)?;
+                self.buffers.push(buf.clone());
+                Tensor::from_buffer(buf, shape, DType::BF16)
+            }
+            ref other => {
+                bail!("tensor {name} has dtype {other:?}, expected BF16 or F16")
+            }
+        }
+    }
+
+    fn mlx_quant_weights(
+        &mut self,
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        prefix: &str,
+        cols: usize,
+        rows: usize,
+        spec: &QuantSpec,
+    ) -> Result<QuantWeights> {
+        let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scales");
+        match spec.mode.as_str() {
+            "affine" => {
+                let b_name = format!("{prefix}.biases");
+                ensure!(
+                    cols.is_multiple_of(32) && cols.is_multiple_of(spec.group_size),
+                    "{prefix}: cols={cols} incompatible with MLX affine bits={} gs={}",
+                    spec.bits,
+                    spec.group_size
+                );
+                let words = (cols / 32) * spec.bits;
+                let groups = cols / spec.group_size;
+                expect_meta(ckpt, &w_name, SafetensorsDType::U32, &[rows, words])?;
+                let codes = self.typed_tensor(
+                    ctx,
+                    ckpt,
+                    &w_name,
+                    DType::U32,
+                    &[rows, words],
+                    4,
+                )?;
+                let scales =
+                    self.bf16_or_f16_tensor(ctx, ckpt, &s_name, &[rows, groups])?;
+                let biases =
+                    self.bf16_or_f16_tensor(ctx, ckpt, &b_name, &[rows, groups])?;
+                Ok(QuantWeights {
+                    codes,
+                    scales,
+                    biases,
+                    group_size: spec.group_size,
+                    bits: spec.bits,
+                })
+            }
+            "mxfp8" => {
+                ensure!(
+                    cols.is_multiple_of(32),
+                    "{prefix}: cols={cols} not multiple of 32 for MXFP8"
+                );
+                let w_meta = ckpt
+                    .meta(&w_name)
+                    .with_context(|| format!("safetensors missing tensor {w_name}"))?;
+                let codes = match w_meta.dtype {
+                    SafetensorsDType::U32 => {
+                        let words = cols / 4;
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U32,
+                            &[rows, words],
+                        )?;
+                        self.typed_tensor(
+                            ctx,
+                            ckpt,
+                            &w_name,
+                            DType::U32,
+                            &[rows, words],
+                            4,
+                        )?
+                    }
+                    SafetensorsDType::F8E4M3 | SafetensorsDType::U8 => {
+                        ensure!(
+                            w_meta.shape == [rows, cols],
+                            "tensor {w_name} has shape {:?}, expected [{rows}, {cols}]",
+                            w_meta.shape
+                        );
+                        self.typed_tensor(
+                            ctx,
+                            ckpt,
+                            &w_name,
+                            DType::I8,
+                            &[rows, cols],
+                            4,
+                        )?
+                    }
+                    ref other => {
+                        bail!("unsupported MXFP8 weight dtype {other:?} for {w_name}")
+                    }
+                };
+                let groups = cols / 32;
+                expect_meta(ckpt, &s_name, SafetensorsDType::U8, &[rows, groups])?;
+                let scales = self.typed_tensor(
+                    ctx,
+                    ckpt,
+                    &s_name,
+                    DType::I8,
+                    &[rows, groups],
+                    1,
+                )?;
+                let biases = codes.view(0, &[0])?;
+                Ok(QuantWeights { codes, scales, biases, group_size: 32, bits: 8 })
+            }
+            other => bail!(
+                "{prefix}: unsupported dense MLX quantization mode {other:?} (dense nvfp4 is not yet supported by mlx_f32)"
+            ),
+        }
+    }
+
+    fn push_buffer(&mut self, buf: Buffer) {
+        self.buffers.push(buf);
+    }
+
+    fn into_mapped(self) -> Mapped {
+        Mapped::from_buffers(self.buffers)
+    }
+}
+
+/// Reads an F32, BF16, or F16 tensor from `ckpt` into a `Vec<f32>`.
+fn read_f32_vec(ckpt: &Checkpoint, name: &str) -> Result<Vec<f32>> {
+    let meta = ckpt
+        .meta(name)
+        .with_context(|| format!("safetensors missing tensor {name}"))?;
+    let raw = ckpt.read(name)?;
+    match meta.dtype {
+        SafetensorsDType::F32 => {
+            ensure!(raw.len().is_multiple_of(4), "{name} byte len not multiple of 4");
+            let mut out = Vec::with_capacity(raw.len() / 4);
+            for &c in raw.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(c));
+            }
+            Ok(out)
+        }
+        SafetensorsDType::BF16 => {
+            ensure!(raw.len().is_multiple_of(2), "{name} byte len not multiple of 2");
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &c in raw.as_chunks::<2>().0 {
+                out.push(bf16::from_le_bytes(c).to_f32());
+            }
+            Ok(out)
+        }
+        SafetensorsDType::F16 => {
+            ensure!(raw.len().is_multiple_of(2), "{name} byte len not multiple of 2");
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &c in raw.as_chunks::<2>().0 {
+                out.push(f16::from_le_bytes(c).to_f32());
+            }
+            Ok(out)
+        }
+        ref other => bail!("tensor {name} has dtype {other:?}, expected F32/BF16/F16"),
+    }
+}
+
+fn load_f32_gpu(
+    ctx: &MetalContext,
+    ckpt: &Checkpoint,
+    name: &str,
+    shape: &[usize],
+) -> Result<Tensor> {
+    let v = read_f32_vec(ckpt, name)?;
+    let expected: usize = shape.iter().product();
+    ensure!(
+        v.len() == expected,
+        "tensor {name} has {} elements, expected {expected} ({shape:?})",
+        v.len()
+    );
+    Tensor::from_f32(ctx, &v, shape)
+}
+
+fn expect_meta<'a>(
+    ckpt: &'a Checkpoint,
+    name: &str,
+    dtype: SafetensorsDType,
+    shape: &[usize],
+) -> Result<&'a TensorMeta> {
+    let meta = ckpt
+        .meta(name)
+        .with_context(|| format!("safetensors missing tensor {name}"))?;
+    ensure!(
+        meta.dtype == dtype,
+        "tensor {name} has dtype {:?}, expected {dtype:?}",
+        meta.dtype
+    );
+    ensure!(
+        meta.shape == shape,
+        "tensor {name} has shape {:?}, expected {shape:?}",
+        meta.shape
+    );
+    Ok(meta)
+}
+
+fn load_tm_expert_pair(
+    ctx: &MetalContext,
+    ckpt: &Checkpoint,
+    prefix: &str,
+    n_expert: usize,
+    n_rows: usize,
+    cols: usize,
+    deinterleave_gu: bool,
+) -> Result<(QWeight, Option<Tensor>, Buffer)> {
+    let w_name = format!("{prefix}_weight");
+    let s_name = format!("{prefix}_weight_scale");
+    let meta = ckpt
+        .meta(&w_name)
+        .with_context(|| format!("safetensors missing expert tensor {w_name}"))?;
+
+    match meta.dtype {
+        SafetensorsDType::U8 => {
+            expect_meta(
+                ckpt,
+                &w_name,
+                SafetensorsDType::U8,
+                &[n_expert, n_rows, cols / 2],
+            )?;
+            expect_meta(
+                ckpt,
+                &s_name,
+                SafetensorsDType::F8E4M3,
+                &[n_expert, n_rows, cols / 16],
+            )?;
+            let w_u8 = ckpt.read(&w_name)?;
+            let s_fp8 = ckpt.read(&s_name)?;
+            let packed = repack_nvfp4_experts(
+                &w_u8,
+                &s_fp8,
+                n_expert,
+                n_rows,
+                cols,
+                deinterleave_gu,
+            )?;
+            let buf = ctx.new_buffer_with_bytes(&packed)?;
+            let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+            let qw = QWeight::new(t, GgmlType::Nvfp4, cols, n_expert * n_rows)?;
+
+            let amax_name = format!("{prefix}_weight_amax");
+            let denom_name = format!("{prefix}_weight_outer_scale_denominator");
+            let amax = read_f32_vec(ckpt, &amax_name)?;
+            let denom = read_f32_vec(ckpt, &denom_name)?;
+            let scales = compute_nvfp4_outer_scales(
+                &amax,
+                &denom,
+                n_expert,
+                &amax_name,
+                &denom_name,
+            )?;
+            let scale_t = Tensor::from_f32(ctx, &scales, &[n_expert])?;
+            Ok((qw, Some(scale_t), buf))
+        }
+        SafetensorsDType::F8E4M3 => {
+            expect_meta(
+                ckpt,
+                &w_name,
+                SafetensorsDType::F8E4M3,
+                &[n_expert, n_rows, cols],
+            )?;
+            expect_meta(
+                ckpt,
+                &s_name,
+                SafetensorsDType::U8,
+                &[n_expert, n_rows, cols / 32],
+            )?;
+            let w_fp8 = ckpt.read(&w_name)?;
+            let s_u8 = ckpt.read(&s_name)?;
+            let packed = repack_mxfp8_to_q8_0_experts(
+                &w_fp8,
+                &s_u8,
+                n_expert,
+                n_rows,
+                cols,
+                deinterleave_gu,
+            )?;
+            let buf = ctx.new_buffer_with_bytes(&packed)?;
+            let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+            let qw = QWeight::new(t, GgmlType::Q8_0, cols, n_expert * n_rows)?;
+            Ok((qw, None, buf))
+        }
+        ref other => bail!("unsupported expert dtype {other:?} for {w_name}"),
+    }
+}
+
+/// Resolves the quantization descriptor for a dense or expert module prefix.
+/// Returns `Ok(None)` when no `.scales` tensor exists (unquantized).
+fn resolve_quant_spec(
+    ckpt: &Checkpoint,
+    qmap: &QuantMap,
+    prefix: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Option<QuantSpec>> {
+    let s_name = format!("{prefix}.scales");
+    let Some(s_meta) = ckpt.meta(&s_name) else {
+        return Ok(None);
+    };
+    if let Some(spec) = qmap.for_module(prefix) {
+        return Ok(Some(spec.clone()));
+    }
+    let w_name = format!("{prefix}.weight");
+    let w_meta = ckpt.meta(&w_name).with_context(|| {
+        format!("missing weight tensor {w_name} alongside {s_name}")
+    })?;
+    let s_last = *s_meta.shape.last().context("empty scales shape")?;
+    let w_last = *w_meta.shape.last().context("empty weight shape")?;
+    ensure!(
+        s_last > 0 && cols.is_multiple_of(s_last),
+        "{prefix}: cols={cols} not divisible by scales width {s_last}"
+    );
+    let gs = cols / s_last;
+    match s_meta.dtype {
+        SafetensorsDType::BF16 | SafetensorsDType::F16 => {
+            ensure!(
+                w_meta.dtype == SafetensorsDType::U32,
+                "{prefix}: BF16/F16 scales expect U32 codes, got {:?}",
+                w_meta.dtype
+            );
+            let bits = (w_last * 32) / cols;
+            ensure!(
+                matches!(bits, 2 | 3 | 4 | 5 | 6 | 8)
+                    && matches!(gs, 32 | 64 | 128)
+                    && w_last * 32 == cols * bits,
+                "{prefix}: cannot infer affine quantization from shape {rows}x{cols} weight={:?} scales={:?}",
+                w_meta.shape,
+                s_meta.shape
+            );
+            Ok(Some(QuantSpec { bits, group_size: gs, mode: "affine".to_string() }))
+        }
+        SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => match gs {
+            16 => Ok(Some(QuantSpec {
+                bits: 4,
+                group_size: 16,
+                mode: "nvfp4".to_string(),
+            })),
+            32 => Ok(Some(QuantSpec {
+                bits: 8,
+                group_size: 32,
+                mode: "mxfp8".to_string(),
+            })),
+            _ => bail!("{prefix}: unsupported byte-scale group_size={gs}"),
+        },
+        ref other => bail!("{prefix}: unsupported scales dtype {other:?}"),
+    }
+}
+
+fn push_dense_names(ckpt: &Checkpoint, prefix: &str, out: &mut Vec<String>) {
+    out.push(format!("{prefix}.weight"));
+    if ckpt.meta(&format!("{prefix}.scales")).is_some() {
+        out.push(format!("{prefix}.scales"));
+    }
+    if ckpt.meta(&format!("{prefix}.biases")).is_some() {
+        out.push(format!("{prefix}.biases"));
+    }
+}
+
+fn load_omlx_dense(
+    ctx: &MetalContext,
+    ckpt: &Checkpoint,
+    qmap: &QuantMap,
+    st: &mut StMapped,
+    prefix: &str,
+    cols: usize,
+    rows: usize,
+) -> Result<QWeight> {
+    if let Some(spec) = resolve_quant_spec(ckpt, qmap, prefix, rows, cols)? {
+        let qw = st.mlx_quant_weights(ctx, ckpt, prefix, cols, rows, &spec)?;
+        return QWeight::from_mlx(qw);
+    }
+    let w_name = format!("{prefix}.weight");
+    let meta =
+        ckpt.meta(&w_name).with_context(|| format!("missing tensor {w_name}"))?;
+    match meta.dtype {
+        SafetensorsDType::BF16 => st.bf16_qweight(&w_name, cols, rows),
+        SafetensorsDType::F16 => {
+            let t = st.bf16_or_f16_tensor(ctx, ckpt, &w_name, &[rows, cols])?;
+            QWeight::new(t, GgmlType::Bf16, cols, rows)
+        }
+        SafetensorsDType::F32 => st.f32_qweight(&w_name, cols, rows),
+        ref other => bail!("unsupported dense dtype {other:?} for {w_name}"),
+    }
+}
+
+/// Zero-copy fused dense projection (`in_proj`, `q_proj`, `k_proj`, `v_proj`)
+/// supporting row slicing without copying weight bytes.
+enum DenseOrMlx {
+    Mlx(QuantWeights),
+    Plain { name: String, ty: GgmlType, total_rows: usize, cols: usize },
+    OwnedBf16 { tensor: Tensor, total_rows: usize, cols: usize },
+}
+
+impl DenseOrMlx {
+    fn open(
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        qmap: &QuantMap,
+        st: &mut StMapped,
+        prefix: &str,
+        cols: usize,
+        total_rows: usize,
+    ) -> Result<Self> {
+        if let Some(spec) = resolve_quant_spec(ckpt, qmap, prefix, total_rows, cols)? {
+            let qw =
+                st.mlx_quant_weights(ctx, ckpt, prefix, cols, total_rows, &spec)?;
+            return Ok(Self::Mlx(qw));
+        }
+        let name = format!("{prefix}.weight");
+        let meta =
+            ckpt.meta(&name).with_context(|| format!("missing tensor {name}"))?;
+        match meta.dtype {
+            SafetensorsDType::BF16 => {
+                Ok(Self::Plain { name, ty: GgmlType::Bf16, total_rows, cols })
+            }
+            SafetensorsDType::F32 => {
+                Ok(Self::Plain { name, ty: GgmlType::F32, total_rows, cols })
+            }
+            SafetensorsDType::F16 => {
+                let tensor =
+                    st.bf16_or_f16_tensor(ctx, ckpt, &name, &[total_rows, cols])?;
+                Ok(Self::OwnedBf16 { tensor, total_rows, cols })
+            }
+            ref other => bail!("unsupported fused dense dtype {other:?} for {name}"),
+        }
+    }
+
+    fn slice(&self, st: &StMapped, start_row: usize, rows: usize) -> Result<QWeight> {
+        match self {
+            Self::Mlx(qw) => QWeight::from_mlx(qw.view_rows(start_row, rows)?),
+            Self::Plain { name, ty, total_rows, cols } => {
+                st.qweight_slice(name, *ty, start_row, rows, *cols, *total_rows)
+            }
+            Self::OwnedBf16 { tensor, total_rows, cols } => {
+                ensure!(
+                    start_row + rows <= *total_rows,
+                    "fused BF16 slice {start_row}..{} exceeds {total_rows}",
+                    start_row + rows
+                );
+                let view = tensor.view(start_row * cols, &[rows, *cols])?;
+                QWeight::new(view, GgmlType::Bf16, *cols, rows)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_omlx_expert_pair(
+    ctx: &MetalContext,
+    ckpt: &Checkpoint,
+    qmap: &QuantMap,
+    prefix: &str,
+    n_expert: usize,
+    n_rows: usize,
+    cols: usize,
+    deinterleave_gu: bool,
+) -> Result<(QWeight, Option<Tensor>, Buffer)> {
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scales");
+    let b_name = format!("{prefix}.biases");
+    if let Some(spec) = resolve_quant_spec(ckpt, qmap, prefix, n_expert * n_rows, cols)?
+    {
+        match spec.mode.as_str() {
+            "nvfp4" => {
+                let w_meta = ckpt
+                    .meta(&w_name)
+                    .with_context(|| format!("missing expert tensor {w_name}"))?;
+                match w_meta.dtype {
+                    SafetensorsDType::U32 => {
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U32,
+                            &[n_expert, n_rows, cols / 8],
+                        )?;
+                    }
+                    SafetensorsDType::U8 => {
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U8,
+                            &[n_expert, n_rows, cols / 2],
+                        )?;
+                    }
+                    ref other => {
+                        bail!("unsupported NVFP4 weight dtype {other:?} for {w_name}")
+                    }
+                }
+                let s_meta = ckpt
+                    .meta(&s_name)
+                    .with_context(|| format!("missing expert scale {s_name}"))?;
+                ensure!(
+                    matches!(
+                        s_meta.dtype,
+                        SafetensorsDType::U8 | SafetensorsDType::F8E4M3
+                    ),
+                    "tensor {s_name} has dtype {:?}, expected U8/F8_E4M3",
+                    s_meta.dtype
+                );
+                ensure!(
+                    s_meta.shape == [n_expert, n_rows, cols / 16],
+                    "tensor {s_name} has shape {:?}, expected [{n_expert}, {n_rows}, {}]",
+                    s_meta.shape,
+                    cols / 16
+                );
+                // oMLX sometimes emits an empty or zero-filled dummy `.biases` tensor on NVFP4.
+                if ckpt.meta(&b_name).is_some() {
+                    let b_raw = ckpt.read(&b_name)?;
+                    ensure!(
+                        b_raw.iter().all(|&b| b == 0),
+                        "NVFP4 expert tensor {b_name} contains non-zero bias values"
+                    );
+                }
+                let w_raw = ckpt.read(&w_name)?;
+                let s_raw = ckpt.read(&s_name)?;
+                let packed = repack_nvfp4_experts(
+                    &w_raw,
+                    &s_raw,
+                    n_expert,
+                    n_rows,
+                    cols,
+                    deinterleave_gu,
+                )?;
+                let buf = ctx.new_buffer_with_bytes(&packed)?;
+                let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+                let qw = QWeight::new(t, GgmlType::Nvfp4, cols, n_expert * n_rows)?;
+
+                let gs_name = format!("{prefix}.global_scale");
+                let denom_name = format!("{prefix}_weight_outer_scale_denominator");
+                let scale_t = if ckpt.meta(&gs_name).is_some() {
+                    let mut gs = read_f32_vec(ckpt, &gs_name)?;
+                    if gs.len() == 1 {
+                        gs = vec![gs[0]; n_expert];
+                    }
+                    let denom = if ckpt.meta(&denom_name).is_some() {
+                        read_f32_vec(ckpt, &denom_name)?
+                    } else {
+                        vec![NVFP4_OUTER_SCALE_DENOM]
+                    };
+                    let scales = compute_nvfp4_outer_scales(
+                        &gs,
+                        &denom,
+                        n_expert,
+                        &gs_name,
+                        &denom_name,
+                    )?;
+                    Some(Tensor::from_f32(ctx, &scales, &[n_expert])?)
+                } else {
+                    None
+                };
+                Ok((qw, scale_t, buf))
+            }
+            "affine" => {
+                let words = (cols / 32) * spec.bits;
+                let groups = cols / spec.group_size;
+                expect_meta(
+                    ckpt,
+                    &w_name,
+                    SafetensorsDType::U32,
+                    &[n_expert, n_rows, words],
+                )?;
+                let sm = ckpt
+                    .meta(&s_name)
+                    .with_context(|| format!("missing expert scale {s_name}"))?;
+                let bm = ckpt
+                    .meta(&b_name)
+                    .with_context(|| format!("missing expert bias {b_name}"))?;
+                ensure!(
+                    matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                        && sm.shape == [n_expert, n_rows, groups],
+                    "tensor {s_name} has dtype {:?} shape {:?}, expected BF16/F16 [{n_expert}, {n_rows}, {groups}]",
+                    sm.dtype,
+                    sm.shape
+                );
+                ensure!(
+                    matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                        && bm.shape == [n_expert, n_rows, groups],
+                    "tensor {b_name} has dtype {:?} shape {:?}, expected BF16/F16 [{n_expert}, {n_rows}, {groups}]",
+                    bm.dtype,
+                    bm.shape
+                );
+                let w_raw = ckpt.read(&w_name)?;
+                let mut s_raw = ckpt.read(&s_name)?;
+                if sm.dtype == SafetensorsDType::F16 {
+                    f16_bytes_to_bf16_in_place(&mut s_raw);
+                }
+                let mut b_raw = ckpt.read(&b_name)?;
+                if bm.dtype == SafetensorsDType::F16 {
+                    f16_bytes_to_bf16_in_place(&mut b_raw);
+                }
+                let packed = repack_mlx_affine_to_q8_0_experts(
+                    &w_raw,
+                    &s_raw,
+                    &b_raw,
+                    n_expert,
+                    n_rows,
+                    cols,
+                    spec.bits,
+                    spec.group_size,
+                    deinterleave_gu,
+                )?;
+                let buf = ctx.new_buffer_with_bytes(&packed)?;
+                let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+                let qw = QWeight::new(t, GgmlType::Q8_0, cols, n_expert * n_rows)?;
+                Ok((qw, None, buf))
+            }
+            "mxfp8" => {
+                let w_meta = ckpt
+                    .meta(&w_name)
+                    .with_context(|| format!("missing expert tensor {w_name}"))?;
+                match w_meta.dtype {
+                    SafetensorsDType::U32 => {
+                        expect_meta(
+                            ckpt,
+                            &w_name,
+                            SafetensorsDType::U32,
+                            &[n_expert, n_rows, cols / 4],
+                        )?;
+                    }
+                    SafetensorsDType::F8E4M3 | SafetensorsDType::U8 => {
+                        ensure!(
+                            w_meta.shape == [n_expert, n_rows, cols],
+                            "tensor {w_name} has shape {:?}, expected [{n_expert}, {n_rows}, {cols}]",
+                            w_meta.shape
+                        );
+                    }
+                    ref other => {
+                        bail!("unsupported MXFP8 expert dtype {other:?} for {w_name}")
+                    }
+                }
+                expect_meta(
+                    ckpt,
+                    &s_name,
+                    SafetensorsDType::U8,
+                    &[n_expert, n_rows, cols / 32],
+                )?;
+                let w_raw = ckpt.read(&w_name)?;
+                let s_raw = ckpt.read(&s_name)?;
+                let packed = repack_mxfp8_to_q8_0_experts(
+                    &w_raw,
+                    &s_raw,
+                    n_expert,
+                    n_rows,
+                    cols,
+                    deinterleave_gu,
+                )?;
+                let buf = ctx.new_buffer_with_bytes(&packed)?;
+                let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
+                let qw = QWeight::new(t, GgmlType::Q8_0, cols, n_expert * n_rows)?;
+                Ok((qw, None, buf))
+            }
+            other => {
+                bail!("unsupported expert quantization mode {other:?} for {prefix}")
+            }
+        }
+    } else {
+        // Unquantized BF16/F16/F32 experts (de-interleave gate/up if needed).
+        let meta = ckpt
+            .meta(&w_name)
+            .with_context(|| format!("missing expert tensor {w_name}"))?;
+        let (ty, elem_bytes, is_f16) = match meta.dtype {
+            SafetensorsDType::BF16 => (GgmlType::Bf16, 2usize, false),
+            SafetensorsDType::F16 => (GgmlType::Bf16, 2usize, true),
+            SafetensorsDType::F32 => (GgmlType::F32, 4usize, false),
+            ref other => {
+                bail!("unsupported unquantized expert dtype {other:?} for {w_name}")
+            }
+        };
+        ensure!(
+            meta.shape == [n_expert, n_rows, cols],
+            "tensor {w_name} has shape {:?}, expected [{n_expert}, {n_rows}, {cols}]",
+            meta.shape
+        );
+        let mut raw = ckpt.read(&w_name)?;
+        if is_f16 {
+            f16_bytes_to_bf16_in_place(&mut raw);
+        }
+        let row_bytes = cols * elem_bytes;
+        let data = if deinterleave_gu {
+            let mut out = vec![0u8; raw.len()];
+            let half = n_rows / 2;
+            for e in 0..n_expert {
+                for out_r in 0..n_rows {
+                    let src_r =
+                        if out_r < half { 2 * out_r } else { 2 * (out_r - half) + 1 };
+                    let s0 = (e * n_rows + src_r) * row_bytes;
+                    let d0 = (e * n_rows + out_r) * row_bytes;
+                    out[d0..d0 + row_bytes].copy_from_slice(&raw[s0..s0 + row_bytes]);
+                }
+            }
+            out
+        } else {
+            raw
+        };
+        let buf = ctx.new_buffer_with_bytes(&data)?;
+        let t = Tensor::from_buffer(buf.clone(), &[data.len()], DType::I8)?;
+        let qw = QWeight::new(t, ty, cols, n_expert * n_rows)?;
+        Ok((qw, None, buf))
+    }
+}
+
+fn validate_spec_dims(spec: &ModelGraphSpec, cfg: &Config) -> Result<()> {
+    ensure!(
+        spec.arch_family == ARCH_LOOP || spec.arch_family == ARCH_PLAIN,
+        "Inkling2GraphExec expected arch_family {ARCH_LOOP:?} or {ARCH_PLAIN:?}, got {:?}",
+        spec.arch_family
+    );
+    ensure!(
+        spec.dims.hidden_size == cfg.hidden,
+        "spec hidden_size {} does not match checkpoint {}",
+        spec.dims.hidden_size,
+        cfg.hidden
+    );
+    ensure!(
+        spec.dims.vocab_size == cfg.vocab_padded
+            || spec.dims.vocab_size == cfg.vocab_unpadded,
+        "spec vocab_size {} does not match checkpoint ({}/{})",
+        spec.dims.vocab_size,
+        cfg.vocab_unpadded,
+        cfg.vocab_padded
+    );
+    ensure!(
+        spec.dims.num_layers == cfg.n_phys || spec.dims.num_layers == cfg.n_visits,
+        "spec num_layers {} does not match checkpoint (n_phys={}, n_visits={})",
+        spec.dims.num_layers,
+        cfg.n_phys,
+        cfg.n_visits
+    );
+    Ok(())
+}
+
+/// Discovers an `inkling2v` mmproj GGUF inside `model_path` (when it is a
+/// checkpoint directory) or beside `model_path`.
+fn find_vision_path(model_path: &Path, text_hidden: usize) -> Result<Option<PathBuf>> {
+    if model_path.is_dir()
+        && let Some(found) =
+            find_vision_beside(&model_path.join("config.json"), text_hidden)?
+    {
+        return Ok(Some(found));
+    }
+    find_vision_beside(model_path, text_hidden)
+}
+
+/// Repacks unpacked oMLX F32 loop controllers (`4 x [down, gain, forget]`)
+/// into a single lossless BF16 GPU buffer per layer when every word has zero
+/// low 16 bits and the GPU lacks matrix units. Returns `Some(buffer)` and the
+/// bytes saved when the layer was repacked.
+fn pack_omlx_loop_core(
+    ctx: &MetalContext,
+    msg_query: Tensor,
+    h: usize,
+    rank: usize,
+    down_raw: &[f32],
+    gf_raw: &[f32],
+    allow_repack: bool,
+) -> Result<(LoopCoreW, Option<Buffer>, u64)> {
+    let mut f32_mats: Vec<(Vec<f32>, usize, usize)> = Vec::with_capacity(12);
+    for m in 0..4 {
+        // `loop_down[m, half, i, r]` -> `[r, half * h + i]`.
+        let mut down = vec![0.0f32; rank * 2 * h];
+        for r in 0..rank {
+            for half in 0..2 {
+                for col in 0..h {
+                    down[r * (2 * h) + half * h + col] =
+                        down_raw[((m * 2 + half) * h + col) * rank + r];
+                }
+            }
+        }
+        // `loop_gain_forget[m, r, 0..h]` -> `gain[i, r]`, `[m, r, h..2*h]` -> `forget[i, r]`.
+        let mut gain = vec![0.0f32; h * rank];
+        let mut forget = vec![0.0f32; h * rank];
+        for row in 0..h {
+            for r in 0..rank {
+                gain[row * rank + r] = gf_raw[(m * rank + r) * (2 * h) + row];
+                forget[row * rank + r] = gf_raw[(m * rank + r) * (2 * h) + h + row];
+            }
+        }
+        f32_mats.push((down, 2 * h, rank));
+        f32_mats.push((gain, rank, h));
+        f32_mats.push((forget, rank, h));
+    }
+
+    if allow_repack && (2 * h).is_multiple_of(8) && rank.is_multiple_of(8) {
+        let mut packed = Vec::new();
+        let mut spans = Vec::with_capacity(12);
+        let mut lossless = true;
+        for (vals, cols, rows) in &f32_mats {
+            let Some(words) = f32_to_bf16_lossless(bytemuck::cast_slice(vals)) else {
+                lossless = false;
+                break;
+            };
+            spans.push((packed.len() / 2, *cols, *rows));
+            packed.extend_from_slice(&words);
+        }
+        if lossless {
+            let all =
+                Tensor::from_bytes(ctx, &packed, &[packed.len() / 2], DType::BF16)?;
+            let mut weights = Vec::with_capacity(12);
+            for (at, cols, rows) in spans {
+                let view = all.view(at, &[rows, cols])?;
+                let w = QWeight::new(view, GgmlType::Bf16, cols, rows)?;
+                ensure!(
+                    w.t.binding().1.is_multiple_of(16),
+                    "repacked oMLX loop controller is not 16-byte aligned"
+                );
+                weights.push(w);
+            }
+            let mut it = weights.into_iter();
+            let mut take_ctrl = || -> Result<LoopCtrlW> {
+                Ok(LoopCtrlW {
+                    down: it.next().context("missing repacked down")?,
+                    gain: it.next().context("missing repacked gain")?,
+                    forget: it.next().context("missing repacked forget")?,
+                })
+            };
+            let ctrl = [take_ctrl()?, take_ctrl()?, take_ctrl()?, take_ctrl()?];
+            let saved = packed.len() as u64;
+            return Ok((
+                LoopCoreW { msg_query, ctrl, bf16_from_f32: true },
+                Some(all.shared_buffer()),
+                saved,
+            ));
+        }
+    }
+
+    let mut weights = Vec::with_capacity(12);
+    for (vals, cols, rows) in &f32_mats {
+        weights.push(QWeight::from_bytes(
+            ctx,
+            bytemuck::cast_slice(vals),
+            GgmlType::F32,
+            *cols,
+            *rows,
+        )?);
+    }
+    let mut it = weights.into_iter();
+    let mut take_ctrl = || -> Result<LoopCtrlW> {
+        Ok(LoopCtrlW {
+            down: it.next().context("missing F32 down")?,
+            gain: it.next().context("missing F32 gain")?,
+            forget: it.next().context("missing F32 forget")?,
+        })
+    };
+    let ctrl = [take_ctrl()?, take_ctrl()?, take_ctrl()?, take_ctrl()?];
+    Ok((LoopCoreW { msg_query, ctrl, bf16_from_f32: false }, None, 0))
+}
+
 /// Standalone Inkling 2 Mini execution engine driven by a validated
 /// [`ModelGraphSpec`].
 pub(crate) struct Inkling2GraphExec {
     cfg: Config,
-    checkpoint_id: String,
+    checkpoint_id: Option<String>,
     mapped: Mapped,
     stop_ids: Vec<u32>,
     tok_embd: QWeight,
@@ -1136,6 +2241,9 @@ pub(crate) struct Inkling2GraphExec {
     dspark: Option<Inkling2Dspark>,
     dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
     drafts: usize,
+    vision: Option<Inkling2Vision>,
+    /// Optional SSD-backed routed-expert cache (2-tensor fused GGUF mode).
+    expert_cache: Option<ExpertCache>,
     #[cfg(target_os = "linux")]
     ane: Option<Inkling2AnePrefill>,
 }
@@ -1153,10 +2261,801 @@ impl Inkling2GraphExec {
         Self::load_gguf_with_options(ctx, gguf, spec, max_seq, &LoadOptions::default())
     }
 
+    /// Opens and loads a native Inkling 2 Mini safetensors checkpoint
+    /// directory (official Thinking Machines or oMLX/MLX layout) with default
+    /// [`LoadOptions`].
+    #[allow(dead_code)]
+    pub(crate) fn load_dir(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+    ) -> Result<Self> {
+        Self::load_dir_with_options(ctx, dir, spec, max_seq, &LoadOptions::default())
+    }
+
+    /// Opens and loads a native Inkling 2 Mini safetensors checkpoint
+    /// directory (official Thinking Machines `model.llm.*` or oMLX/MLX
+    /// `model.*` layout), honoring [`LoadOptions`] (vision tower, memory
+    /// limit, DFlash2/DSpark speculation, Linux ANE prefill, and lossless
+    /// F32->BF16 controller repacking).
+    pub(crate) fn load_dir_with_options(
+        ctx: &MetalContext,
+        dir: &Path,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        ensure!(dir.is_dir(), "{} is not a directory", dir.display());
+        let cfg = Config::from_hf_dir(dir)?;
+        validate_spec_dims(spec, &cfg)?;
+        let ckpt = Checkpoint::open(dir)?;
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        let effective_limit = options.memory_limit;
+        let stop_ids = if spec.dims.eos_token_ids.is_empty() {
+            vec![cfg.eos, cfg.pad]
+        } else {
+            spec.dims.eos_token_ids.clone()
+        };
+        let mut exec = if ckpt.meta("model.llm.embed.weight").is_some() {
+            Self::load_dir_tm(ctx, cfg, ckpt, max_seq, stop_ids, effective_limit)?
+        } else if ckpt.meta("model.embed.weight").is_some() {
+            let qmap = QuantMap::from_hf_dir(dir)?;
+            Self::load_dir_omlx(
+                ctx,
+                cfg,
+                ckpt,
+                &qmap,
+                max_seq,
+                stop_ids,
+                effective_limit,
+            )?
+        } else {
+            bail!(
+                "unrecognized Inkling-2 safetensors layout in {} (expected model.llm.embed.weight or model.embed.weight)",
+                dir.display()
+            )
+        };
+        exec.finalize_load(ctx, dir, options, max_seq, checkpoints, None, None)?;
+        Ok(exec)
+    }
+
+    fn load_dir_omlx(
+        ctx: &MetalContext,
+        cfg: Config,
+        ckpt: Checkpoint,
+        qmap: &QuantMap,
+        max_seq: usize,
+        stop_ids: Vec<u32>,
+        memory_limit: Option<u64>,
+    ) -> Result<Self> {
+        let mut map_names = Vec::new();
+        push_dense_names(&ckpt, "model.embed", &mut map_names);
+        push_dense_names(&ckpt, "lm_head", &mut map_names);
+        for i in 0..cfg.n_phys {
+            let p = |s: &str| format!("model.layers.{i}.{s}");
+            if cfg.swa[i] {
+                push_dense_names(&ckpt, &p("attn.in_proj"), &mut map_names);
+            } else {
+                push_dense_names(&ckpt, &p("attn.q_proj"), &mut map_names);
+                push_dense_names(&ckpt, &p("attn.k_proj"), &mut map_names);
+                push_dense_names(&ckpt, &p("attn.v_proj"), &mut map_names);
+            }
+            push_dense_names(&ckpt, &p("attn.o_proj"), &mut map_names);
+            if ckpt.meta(&p("mlp.router.weight")).is_some() {
+                push_dense_names(&ckpt, &p("mlp.router"), &mut map_names);
+            } else {
+                map_names.push(p("mlp.router_weight"));
+            }
+        }
+        let mut st = StMapped::map_names(ctx, &ckpt, &map_names)?;
+
+        let h = cfg.hidden;
+        let tok_embd = load_omlx_dense(
+            ctx,
+            &ckpt,
+            qmap,
+            &mut st,
+            "model.embed",
+            h,
+            cfg.vocab_padded,
+        )?;
+        let tok_norm = load_f32_gpu(ctx, &ckpt, "model.embed_norm.weight", &[h])?;
+        let output =
+            load_omlx_dense(ctx, &ckpt, qmap, &mut st, "lm_head", h, cfg.vocab_padded)?;
+        let output_norm = load_f32_gpu(ctx, &ckpt, "model.norm.weight", &[h])?;
+        let output_res_query =
+            load_f32_gpu(ctx, &ckpt, "model.final_input.query", &[h])?;
+
+        let allow_repack = repack_bf16_env_enabled() && !ctx.matrix_units();
+        let mut repacked_tensors = 0usize;
+        let mut kept_layers = 0usize;
+        let mut saved_bytes = 0u64;
+
+        let mut layers = Vec::with_capacity(cfg.n_phys);
+        for i in 0..cfg.n_phys {
+            let p = |s: &str| format!("model.layers.{i}.{s}");
+            let is_swa = cfg.swa[i];
+            let (qw, kw) = (cfg.q_width(i), cfg.kv_width(i));
+            let (nh, nkv, hd) = (cfg.n_head[i], cfg.n_head_kv[i], cfg.head_dim);
+            let n_conv = cfg.sconv_l_cache;
+            let extent = cfg.rel_extent_of(i);
+            let rel_rows = nh * cfg.rel_len;
+
+            // Transpose `attn.rel_proj` [rel_len, extent] -> [extent, rel_len] F32.
+            let rel_raw = read_f32_vec(&ckpt, &p("attn.rel_proj"))?;
+            ensure!(
+                rel_raw.len() == cfg.rel_len * extent,
+                "attn.rel_proj len {} != {}*{extent}",
+                rel_raw.len(),
+                cfg.rel_len
+            );
+            let mut rel_t = vec![0.0f32; extent * cfg.rel_len];
+            for r in 0..cfg.rel_len {
+                for e in 0..extent {
+                    rel_t[e * cfg.rel_len + r] = rel_raw[r * extent + e];
+                }
+            }
+            let attn_rel_bias = QWeight::from_bytes(
+                ctx,
+                bytemuck::cast_slice(&rel_t),
+                GgmlType::F32,
+                cfg.rel_len,
+                extent,
+            )?;
+
+            // SWA k_conv/v_conv: [kw, n_conv] (no flip).
+            // Global k_static/v_static: [n_conv, kw] -> flip(0).T -> [kw, n_conv].
+            let (attn_k_conv, attn_v_conv) = if is_swa {
+                (
+                    load_f32_gpu(ctx, &ckpt, &p("attn.k_conv"), &[kw, n_conv])?,
+                    load_f32_gpu(ctx, &ckpt, &p("attn.v_conv"), &[kw, n_conv])?,
+                )
+            } else {
+                let flip_t = |name: &str| -> Result<Tensor> {
+                    let raw = read_f32_vec(&ckpt, name)?;
+                    ensure!(
+                        raw.len() == n_conv * kw,
+                        "{name} len {} != {n_conv}*{kw}",
+                        raw.len()
+                    );
+                    let mut dst = vec![0.0f32; kw * n_conv];
+                    for c in 0..kw {
+                        for tap in 0..n_conv {
+                            dst[c * n_conv + tap] = raw[(n_conv - 1 - tap) * kw + c];
+                        }
+                    }
+                    Tensor::from_f32(ctx, &dst, &[kw, n_conv])
+                };
+                (flip_t(&p("attn.k_static"))?, flip_t(&p("attn.v_static"))?)
+            };
+
+            let (
+                wq,
+                wk,
+                wv,
+                attn_rel,
+                attn_gate,
+                attn_sink_proj,
+                attn_k_conv_proj,
+                attn_v_conv_proj,
+            ) = if is_swa {
+                let total = qw + kw + kw + rel_rows + qw + nh;
+                let fused = DenseOrMlx::open(
+                    ctx,
+                    &ckpt,
+                    qmap,
+                    &mut st,
+                    &p("attn.in_proj"),
+                    h,
+                    total,
+                )?;
+                let mut off = 0usize;
+                let wq = fused.slice(&st, off, qw)?;
+                off += qw;
+                let wk = fused.slice(&st, off, kw)?;
+                off += kw;
+                let wv = fused.slice(&st, off, kw)?;
+                off += kw;
+                let attn_rel = fused.slice(&st, off, rel_rows)?;
+                off += rel_rows;
+                let attn_gate = fused.slice(&st, off, qw)?;
+                off += qw;
+                let attn_sink_proj = fused.slice(&st, off, nh)?;
+                (wq, wk, wv, attn_rel, attn_gate, attn_sink_proj, None, None)
+            } else {
+                let q_total = qw + rel_rows + qw + nh;
+                let kv_total = kw + n_conv * nkv;
+                let q_fused = DenseOrMlx::open(
+                    ctx,
+                    &ckpt,
+                    qmap,
+                    &mut st,
+                    &p("attn.q_proj"),
+                    h,
+                    q_total,
+                )?;
+                let k_fused = DenseOrMlx::open(
+                    ctx,
+                    &ckpt,
+                    qmap,
+                    &mut st,
+                    &p("attn.k_proj"),
+                    h,
+                    kv_total,
+                )?;
+                let v_fused = DenseOrMlx::open(
+                    ctx,
+                    &ckpt,
+                    qmap,
+                    &mut st,
+                    &p("attn.v_proj"),
+                    h,
+                    kv_total,
+                )?;
+                let mut off = 0usize;
+                let wq = q_fused.slice(&st, off, qw)?;
+                off += qw;
+                let attn_rel = q_fused.slice(&st, off, rel_rows)?;
+                off += rel_rows;
+                let attn_gate = q_fused.slice(&st, off, qw)?;
+                off += qw;
+                let attn_sink_proj = q_fused.slice(&st, off, nh)?;
+                let wk = k_fused.slice(&st, 0, kw)?;
+                let kp = k_fused.slice(&st, kw, n_conv * nkv)?;
+                let wv = v_fused.slice(&st, 0, kw)?;
+                let vp = v_fused.slice(&st, kw, n_conv * nkv)?;
+                (wq, wk, wv, attn_rel, attn_gate, attn_sink_proj, Some(kp), Some(vp))
+            };
+            let wo =
+                load_omlx_dense(ctx, &ckpt, qmap, &mut st, &p("attn.o_proj"), qw, h)?;
+
+            let loop_core =
+                if cfg.loop_count > 1 && i >= cfg.loop_start && i < cfg.loop_end {
+                    let msg_query =
+                        load_f32_gpu(ctx, &ckpt, &p("loop_message.query"), &[4, h])?;
+                    let rank = cfg.loop_gate_rank;
+                    let down_raw = read_f32_vec(&ckpt, &p("loop_down"))?;
+                    ensure!(
+                        down_raw.len() == 4 * 2 * h * rank,
+                        "loop_down len {} != {}",
+                        down_raw.len(),
+                        4 * 2 * h * rank
+                    );
+                    let gf_raw = read_f32_vec(&ckpt, &p("loop_gain_forget"))?;
+                    ensure!(
+                        gf_raw.len() == 4 * rank * 2 * h,
+                        "loop_gain_forget len {} != {}",
+                        gf_raw.len(),
+                        4 * rank * 2 * h
+                    );
+                    let (lc, repack_buf, saved) = pack_omlx_loop_core(
+                        ctx,
+                        msg_query,
+                        h,
+                        rank,
+                        &down_raw,
+                        &gf_raw,
+                        allow_repack,
+                    )?;
+                    if let Some(buf) = repack_buf {
+                        st.push_buffer(buf);
+                        repacked_tensors += 12;
+                        saved_bytes += saved;
+                    } else if allow_repack {
+                        kept_layers += 1;
+                    }
+                    Some(lc)
+                } else {
+                    None
+                };
+
+            let (gate_up_exps, gate_up_scale, gate_up_buf) = load_omlx_expert_pair(
+                ctx,
+                &ckpt,
+                qmap,
+                &p("mlp.experts.w13"),
+                cfg.n_expert,
+                2 * cfg.ff_expert,
+                h,
+                true,
+            )?;
+            let (down_exps, down_scale, down_buf) = load_omlx_expert_pair(
+                ctx,
+                &ckpt,
+                qmap,
+                &p("mlp.experts.w2"),
+                cfg.n_expert,
+                h,
+                cfg.ff_expert,
+                false,
+            )?;
+            st.push_buffer(gate_up_buf);
+            st.push_buffer(down_buf);
+
+            let router = if ckpt.meta(&p("mlp.router.weight")).is_some() {
+                load_omlx_dense(
+                    ctx,
+                    &ckpt,
+                    qmap,
+                    &mut st,
+                    &p("mlp.router"),
+                    h,
+                    cfg.n_expert,
+                )?
+            } else {
+                let rw_name = p("mlp.router_weight");
+                let rw_meta = ckpt
+                    .meta(&rw_name)
+                    .with_context(|| format!("missing tensor {rw_name}"))?;
+                match rw_meta.dtype {
+                    SafetensorsDType::F32 => {
+                        st.f32_qweight(&rw_name, h, cfg.n_expert)?
+                    }
+                    SafetensorsDType::BF16 => {
+                        st.bf16_qweight(&rw_name, h, cfg.n_expert)?
+                    }
+                    SafetensorsDType::F16 => {
+                        let t = st.bf16_or_f16_tensor(
+                            ctx,
+                            &ckpt,
+                            &rw_name,
+                            &[cfg.n_expert, h],
+                        )?;
+                        QWeight::new(t, GgmlType::Bf16, h, cfg.n_expert)?
+                    }
+                    ref other => {
+                        bail!("unsupported router dtype {other:?} for {rw_name}")
+                    }
+                }
+            };
+            let exp_probs_b = if ckpt.meta(&p("mlp.router_bias")).is_some() {
+                Some(load_f32_gpu(ctx, &ckpt, &p("mlp.router_bias"), &[cfg.n_expert])?)
+            } else {
+                None
+            };
+
+            let attn_res_query = if i > 0 {
+                let shape: &[usize] = if is_swa { &[h] } else { &[3, h] };
+                Some(load_f32_gpu(ctx, &ckpt, &p("attn_input.query"), shape)?)
+            } else {
+                None
+            };
+
+            layers.push(LayerW {
+                is_swa,
+                attn_norm: is_swa
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("attn_norm.weight"), &[h]))
+                    .transpose()?,
+                attn_q_inp_norm: (!is_swa)
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("q_input_norm.weight"), &[h]))
+                    .transpose()?,
+                attn_k_inp_norm: (!is_swa)
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("k_input_norm.weight"), &[h]))
+                    .transpose()?,
+                attn_v_inp_norm: (!is_swa)
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("v_input_norm.weight"), &[h]))
+                    .transpose()?,
+                wq,
+                wk,
+                wv,
+                wo,
+                attn_gate,
+                attn_q_clip: load_f32_gpu(ctx, &ckpt, &p("attn.q_scale"), &[nh, hd])?,
+                attn_sink_proj,
+                attn_rel,
+                attn_rel_bias,
+                attn_rel_clip: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &p("attn.r_scale"),
+                    &[nh, cfg.rel_len],
+                )?,
+                attn_k_conv,
+                attn_v_conv,
+                attn_k_conv_proj,
+                attn_v_conv_proj,
+                attn_post_conv: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &p("attn_conv"),
+                    &[h, n_conv],
+                )?,
+                ffn_post_conv: load_f32_gpu(ctx, &ckpt, &p("mlp_conv"), &[h, n_conv])?,
+                attn_res_query,
+                ffn_res_query: load_f32_gpu(ctx, &ckpt, &p("mlp_input.query"), &[h])?,
+                ffn_norm: load_f32_gpu(ctx, &ckpt, &p("mlp_norm.weight"), &[h])?,
+                router,
+                exp_probs_b,
+                gate_up_exps,
+                gate_up_scale,
+                down_exps,
+                down_scale,
+                slot_of: None,
+                n_slots: cfg.n_expert,
+                loop_core,
+            });
+        }
+
+        if repacked_tensors > 0 || kept_layers > 0 {
+            let mut line = format!(
+                "inkling2: repacked {repacked_tensors} lossless F32 tensors to BF16 (-{:.1} MiB)",
+                saved_bytes as f64 / (1u64 << 20) as f64
+            );
+            if kept_layers > 0 {
+                let noun = if kept_layers == 1 { "layer stays" } else { "layers stay" };
+                line.push_str(&format!(
+                    "; {kept_layers} looped {noun} F32 (not exactly BF16)"
+                ));
+            }
+            eprintln!("{line}");
+        }
+
+        let schedule = cfg.schedule();
+        let prefill_rows = if ctx.matrix_units() || ctx.matrix8_f16() {
+            PREFILL_CHUNK
+        } else {
+            PREFILL_CHUNK_FALLBACK
+        };
+        let context_cap = max_seq.max(1).min(cfg.context_length).min(MAX_SEQ);
+        Ok(Self {
+            cfg,
+            checkpoint_id: None,
+            mapped: st.into_mapped(),
+            stop_ids,
+            tok_embd,
+            tok_norm,
+            output,
+            draft_output: None,
+            output_norm,
+            output_res_query,
+            layers,
+            schedule,
+            prefill_rows,
+            context_cap,
+            memory_limit,
+            fitted_context: None,
+            acquire_reserve: None,
+            dspark: None,
+            dflash2: None,
+            drafts: 0,
+            vision: None,
+            expert_cache: None,
+            #[cfg(target_os = "linux")]
+            ane: None,
+        })
+    }
+
+    fn load_dir_tm(
+        ctx: &MetalContext,
+        cfg: Config,
+        ckpt: Checkpoint,
+        max_seq: usize,
+        stop_ids: Vec<u32>,
+        memory_limit: Option<u64>,
+    ) -> Result<Self> {
+        let mut map_names = vec![
+            "model.llm.embed.weight".to_string(),
+            "model.llm.unembed.weight".to_string(),
+        ];
+        for i in 0..cfg.n_phys {
+            let p = |s: &str| format!("model.llm.layers.{i}.{s}");
+            map_names.extend([
+                p("attn.wq_du.weight"),
+                p("attn.wk_dv.weight"),
+                p("attn.wv_dv.weight"),
+                p("attn.wo_ud.weight"),
+                p("attn.gate_attn.weight"),
+                p("attn.attn_sink_proj.weight"),
+                p("attn.wr_du.weight"),
+                p("mlp.gate.weight"),
+            ]);
+            if !cfg.swa[i] {
+                map_names.push(p("attn.k_sconv.weight_proj"));
+                map_names.push(p("attn.v_sconv.weight_proj"));
+            }
+            if cfg.loop_count > 1 && i >= cfg.loop_start && i < cfg.loop_end {
+                for c in ["attn", "k", "v", "mlp"] {
+                    map_names.push(p(&format!("controllers.{c}.down_weight")));
+                    map_names.push(p(&format!("controllers.{c}.gain_weight")));
+                    map_names.push(p(&format!("controllers.{c}.forget_weight")));
+                }
+            }
+        }
+        let mut st = StMapped::map_names(ctx, &ckpt, &map_names)?;
+
+        let h = cfg.hidden;
+        let tok_embd =
+            st.bf16_qweight("model.llm.embed.weight", h, cfg.vocab_padded)?;
+        let tok_norm = load_f32_gpu(ctx, &ckpt, "model.llm.embed_norm.weight", &[h])?;
+        let output =
+            st.bf16_qweight("model.llm.unembed.weight", h, cfg.vocab_padded)?;
+        let output_norm = load_f32_gpu(ctx, &ckpt, "model.llm.norm.weight", &[h])?;
+        let output_res_query =
+            load_f32_gpu(ctx, &ckpt, "model.llm.attn_res.output_query", &[h])?;
+
+        let loop_queries = if cfg.loop_count > 1 {
+            ensure!(
+                cfg.loop_layout == LoopLayout::Unsloth,
+                "expected Unsloth loop layout"
+            );
+            Some((
+                read_f32_vec(&ckpt, "model.llm.middle_cycle_cross_pass_queries")?,
+                read_f32_vec(&ckpt, "model.llm.middle_cycle_cross_pass_kv_queries")?,
+            ))
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(cfg.n_phys);
+        for i in 0..cfg.n_phys {
+            let p = |s: &str| format!("model.llm.layers.{i}.{s}");
+            let is_swa = cfg.swa[i];
+            let (qw, kw) = (cfg.q_width(i), cfg.kv_width(i));
+            let (nh, nkv, hd) = (cfg.n_head[i], cfg.n_head_kv[i], cfg.head_dim);
+            let n_conv = cfg.sconv_l_cache;
+            let extent = cfg.rel_extent_of(i);
+
+            // Transpose `rel_logits_proj.proj` [rel_len, extent] -> [extent, rel_len] F32.
+            let rel_raw = read_f32_vec(&ckpt, &p("attn.rel_logits_proj.proj"))?;
+            ensure!(
+                rel_raw.len() == cfg.rel_len * extent,
+                "rel_logits_proj.proj len {} != {}*{}",
+                rel_raw.len(),
+                cfg.rel_len,
+                extent
+            );
+            let mut rel_t = vec![0.0f32; extent * cfg.rel_len];
+            for r in 0..cfg.rel_len {
+                for e in 0..extent {
+                    rel_t[e * cfg.rel_len + r] = rel_raw[r * extent + e];
+                }
+            }
+            let attn_rel_bias = QWeight::from_bytes(
+                ctx,
+                bytemuck::cast_slice(&rel_t),
+                GgmlType::F32,
+                cfg.rel_len,
+                extent,
+            )?;
+
+            // SWA k/v sconv: [kw, 1, n_conv] -> [kw, n_conv] (no flip).
+            // Global k/v sconv static_w: [n_conv, kw] -> flip(0).T -> [kw, n_conv].
+            let (attn_k_conv, attn_v_conv) = if is_swa {
+                (
+                    load_f32_gpu(ctx, &ckpt, &p("attn.k_sconv.weight"), &[kw, n_conv])?,
+                    load_f32_gpu(ctx, &ckpt, &p("attn.v_sconv.weight"), &[kw, n_conv])?,
+                )
+            } else {
+                let flip_t = |name: &str| -> Result<Tensor> {
+                    let raw = read_f32_vec(&ckpt, name)?;
+                    ensure!(
+                        raw.len() == n_conv * kw,
+                        "{name} len {} != {n_conv}*{kw}",
+                        raw.len()
+                    );
+                    let mut dst = vec![0.0f32; kw * n_conv];
+                    for c in 0..kw {
+                        for tap in 0..n_conv {
+                            dst[c * n_conv + tap] = raw[(n_conv - 1 - tap) * kw + c];
+                        }
+                    }
+                    Tensor::from_f32(ctx, &dst, &[kw, n_conv])
+                };
+                (
+                    flip_t(&p("attn.k_sconv.static_w"))?,
+                    flip_t(&p("attn.v_sconv.static_w"))?,
+                )
+            };
+
+            let loop_core =
+                if cfg.loop_count > 1 && i >= cfg.loop_start && i < cfg.loop_end {
+                    let (res_q, kv_q) = loop_queries
+                        .as_ref()
+                        .context("missing cross-pass loop queries")?;
+                    let c = i - cfg.loop_start;
+                    let mut packed = Vec::with_capacity(4 * h);
+                    packed.extend_from_slice(&res_q[(2 * c) * h..(2 * c + 1) * h]);
+                    packed.extend_from_slice(&kv_q[(2 * c) * h..(2 * c + 1) * h]);
+                    packed.extend_from_slice(&kv_q[(2 * c + 1) * h..(2 * c + 2) * h]);
+                    packed.extend_from_slice(&res_q[(2 * c + 1) * h..(2 * c + 2) * h]);
+                    let msg_query = Tensor::from_f32(ctx, &packed, &[4, h])?;
+
+                    let rank = cfg.loop_gate_rank;
+                    let ctrl_names = ["attn", "k", "v", "mlp"];
+                    let [c0, c1, c2, c3] = [0, 1, 2, 3].map(|m| {
+                        let cn = ctrl_names[m];
+                        Ok::<_, anyhow::Error>(LoopCtrlW {
+                            down: st.bf16_qweight(
+                                &p(&format!("controllers.{cn}.down_weight")),
+                                2 * h,
+                                rank,
+                            )?,
+                            gain: st.bf16_qweight(
+                                &p(&format!("controllers.{cn}.gain_weight")),
+                                rank,
+                                h,
+                            )?,
+                            forget: st.bf16_qweight(
+                                &p(&format!("controllers.{cn}.forget_weight")),
+                                rank,
+                                h,
+                            )?,
+                        })
+                    });
+                    Some(LoopCoreW {
+                        msg_query,
+                        ctrl: [c0?, c1?, c2?, c3?],
+                        bf16_from_f32: false,
+                    })
+                } else {
+                    None
+                };
+
+            let (gate_up_exps, gate_up_scale, gate_up_buf) = load_tm_expert_pair(
+                ctx,
+                &ckpt,
+                &p("mlp.experts.w13"),
+                cfg.n_expert,
+                2 * cfg.ff_expert,
+                h,
+                true,
+            )?;
+            let (down_exps, down_scale, down_buf) = load_tm_expert_pair(
+                ctx,
+                &ckpt,
+                &p("mlp.experts.w2"),
+                cfg.n_expert,
+                h,
+                cfg.ff_expert,
+                false,
+            )?;
+            st.push_buffer(gate_up_buf);
+            st.push_buffer(down_buf);
+
+            // `attn_res.attn_queries.{k}` is 1-offset: `k = i - 1` for `i >= 1`.
+            let attn_res_query = if i > 0 {
+                let qname = format!("model.llm.attn_res.attn_queries.{}", i - 1);
+                let shape: &[usize] = if is_swa { &[h] } else { &[3, h] };
+                Some(load_f32_gpu(ctx, &ckpt, &qname, shape)?)
+            } else {
+                None
+            };
+
+            layers.push(LayerW {
+                is_swa,
+                attn_norm: is_swa
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("attn_norm.weight"), &[h]))
+                    .transpose()?,
+                attn_q_inp_norm: (!is_swa)
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("q_input_norm.weight"), &[h]))
+                    .transpose()?,
+                attn_k_inp_norm: (!is_swa)
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("k_input_norm.weight"), &[h]))
+                    .transpose()?,
+                attn_v_inp_norm: (!is_swa)
+                    .then(|| load_f32_gpu(ctx, &ckpt, &p("v_input_norm.weight"), &[h]))
+                    .transpose()?,
+                wq: st.bf16_qweight(&p("attn.wq_du.weight"), h, qw)?,
+                wk: st.bf16_qweight(&p("attn.wk_dv.weight"), h, kw)?,
+                wv: st.bf16_qweight(&p("attn.wv_dv.weight"), h, kw)?,
+                wo: st.bf16_qweight(&p("attn.wo_ud.weight"), qw, h)?,
+                attn_gate: st.bf16_qweight(&p("attn.gate_attn.weight"), h, qw)?,
+                attn_q_clip: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &p("attn.q_l2_clip.scale"),
+                    &[nh, hd],
+                )?,
+                attn_sink_proj: st.bf16_qweight(
+                    &p("attn.attn_sink_proj.weight"),
+                    h,
+                    nh,
+                )?,
+                attn_rel: st.bf16_qweight(
+                    &p("attn.wr_du.weight"),
+                    h,
+                    nh * cfg.rel_len,
+                )?,
+                attn_rel_bias,
+                attn_rel_clip: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &p("attn.rel_l2_clip.scale"),
+                    &[nh, cfg.rel_len],
+                )?,
+                attn_k_conv,
+                attn_v_conv,
+                attn_k_conv_proj: (!is_swa)
+                    .then(|| {
+                        st.bf16_qweight(&p("attn.k_sconv.weight_proj"), h, n_conv * nkv)
+                    })
+                    .transpose()?,
+                attn_v_conv_proj: (!is_swa)
+                    .then(|| {
+                        st.bf16_qweight(&p("attn.v_sconv.weight_proj"), h, n_conv * nkv)
+                    })
+                    .transpose()?,
+                attn_post_conv: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &p("attn_sconv.weight"),
+                    &[h, n_conv],
+                )?,
+                ffn_post_conv: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &p("mlp_sconv.weight"),
+                    &[h, n_conv],
+                )?,
+                attn_res_query,
+                ffn_res_query: load_f32_gpu(
+                    ctx,
+                    &ckpt,
+                    &format!("model.llm.attn_res.mlp_queries.{i}"),
+                    &[h],
+                )?,
+                ffn_norm: load_f32_gpu(ctx, &ckpt, &p("mlp_norm.weight"), &[h])?,
+                router: st.bf16_qweight(&p("mlp.gate.weight"), h, cfg.n_expert)?,
+                exp_probs_b: ckpt
+                    .meta(&p("mlp.gate.bias"))
+                    .is_some()
+                    .then(|| {
+                        load_f32_gpu(ctx, &ckpt, &p("mlp.gate.bias"), &[cfg.n_expert])
+                    })
+                    .transpose()?,
+                gate_up_exps,
+                gate_up_scale,
+                down_exps,
+                down_scale,
+                slot_of: None,
+                n_slots: cfg.n_expert,
+                loop_core,
+            });
+        }
+
+        let schedule = cfg.schedule();
+        let prefill_rows = if ctx.matrix_units() || ctx.matrix8_f16() {
+            PREFILL_CHUNK
+        } else {
+            PREFILL_CHUNK_FALLBACK
+        };
+        let context_cap = max_seq.max(1).min(cfg.context_length).min(MAX_SEQ);
+        Ok(Self {
+            cfg,
+            checkpoint_id: None,
+            mapped: st.into_mapped(),
+            stop_ids,
+            tok_embd,
+            tok_norm,
+            output,
+            draft_output: None,
+            output_norm,
+            output_res_query,
+            layers,
+            schedule,
+            prefill_rows,
+            context_cap,
+            memory_limit,
+            fitted_context: None,
+            acquire_reserve: None,
+            dspark: None,
+            dflash2: None,
+            drafts: 0,
+            vision: None,
+            expert_cache: None,
+            #[cfg(target_os = "linux")]
+            ane: None,
+        })
+    }
+
     /// Opens and zero-copy maps an Inkling 2 / Inkling 2 Loop GGUF across
     /// `Mainline`, `Unsloth`, and `None` loop layouts, honoring
-    /// [`LoadOptions`] (memory limit, DFlash2/DSpark speculation, and Linux
-    /// ANE prefill).
+    /// [`LoadOptions`] (vision tower, memory limit, SSD expert streaming,
+    /// DFlash2/DSpark speculation, and Linux ANE prefill).
     pub(crate) fn load_gguf_with_options(
         ctx: &MetalContext,
         gguf: &Gguf,
@@ -1164,34 +3063,54 @@ impl Inkling2GraphExec {
         max_seq: usize,
         options: &LoadOptions,
     ) -> Result<Self> {
-        ensure!(
-            spec.arch_family == ARCH_LOOP || spec.arch_family == ARCH_PLAIN,
-            "Inkling2GraphExec expected arch_family {ARCH_LOOP:?} or {ARCH_PLAIN:?}, got {:?}",
-            spec.arch_family
-        );
         let cfg = Config::from_gguf(gguf)?;
         schema::validate(gguf, &cfg)?;
-        ensure!(
-            spec.dims.hidden_size == cfg.hidden,
-            "spec hidden_size {} does not match GGUF {}",
-            spec.dims.hidden_size,
-            cfg.hidden
+        validate_spec_dims(spec, &cfg)?;
+
+        let explicit_slots = plan::explicit_slots(options);
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
         );
-        ensure!(
-            spec.dims.vocab_size == cfg.vocab_padded
-                || spec.dims.vocab_size == cfg.vocab_unpadded,
-            "spec vocab_size {} does not match GGUF ({}/{})",
-            spec.dims.vocab_size,
-            cfg.vocab_unpadded,
-            cfg.vocab_padded
-        );
-        ensure!(
-            spec.dims.num_layers == cfg.n_phys || spec.dims.num_layers == cfg.n_visits,
-            "spec num_layers {} does not match GGUF (n_phys={}, n_visits={})",
-            spec.dims.num_layers,
-            cfg.n_phys,
-            cfg.n_visits
-        );
+        let effective_limit =
+            plan::memory_limit(ctx, &gguf.path, options.memory_limit, None);
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "inkling2: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+            );
+        }
+
+        // Decide before mapping the GGUF whether routed experts should stream
+        // from SSD via `ExpertCache` (2-tensor fused gate+up + down layout).
+        let mut stream_store: Option<GgufExpertStore> = None;
+        if (explicit_slots.is_some() || effective_limit.is_some()) && cfg.n_expert > 0 {
+            let store = GgufExpertStore::open_fused_gate_up(
+                gguf,
+                cfg.n_phys,
+                cfg.n_expert,
+                cfg.ff_expert,
+                cfg.hidden,
+            )?;
+            let want_stream = if explicit_slots.is_some() {
+                true
+            } else if let Some(limit) = effective_limit {
+                let all_bytes: u64 = gguf.tensors.iter().map(|t| t.bytes).sum();
+                let min_session =
+                    session_peak_for_cfg(&cfg, capacity_cap(4096), checkpoints);
+                let min_overhead = (256u64 << 20).saturating_add(min_session);
+                all_bytes.saturating_add(min_overhead) > limit
+            } else {
+                false
+            };
+            if want_stream {
+                stream_store = Some(store);
+            }
+        }
+        let skip_routed_experts = stream_store.is_some();
 
         let generation = checkpoint::file_generation(&gguf.path)?;
         // Repacked controllers stay out of the mapping: their F32 ranges are
@@ -1201,7 +3120,10 @@ impl Inkling2GraphExec {
         } else {
             CtrlRepack::default()
         };
-        let mut mapped = Mapped::map_only(ctx, gguf, |t| !repacked.contains(&t.name))?;
+        let mut mapped = Mapped::map_only(ctx, gguf, |t| {
+            !(skip_routed_experts && is_routed_expert_tensor(&t.name))
+                && !repacked.contains(&t.name)
+        })?;
         // Pinned and counted with the weights they replace.
         mapped.buffers.extend(repacked.take_buffers());
         if let Some(line) = repacked.summary() {
@@ -1277,6 +3199,26 @@ impl Inkling2GraphExec {
                 None
             };
 
+            let (gate_up_exps, down_exps) = if skip_routed_experts {
+                let gu_info = gguf.require(&n("ffn_gate_up_exps.weight"))?;
+                let dn_info = gguf.require(&n("ffn_down_exps.weight"))?;
+                let make_placeholder = |info: &TensorInfo| QWeight {
+                    t: tok_embd.t.clone(),
+                    ty: info.ty,
+                    rows: info.rows(),
+                    cols: info.row_len(),
+                    row_bytes: info.row_bytes(),
+                    layout: QWeightLayout::RowMajor,
+                    mlx: None,
+                };
+                (make_placeholder(gu_info), make_placeholder(dn_info))
+            } else {
+                (
+                    mapped.q(&n("ffn_gate_up_exps.weight"))?,
+                    mapped.q(&n("ffn_down_exps.weight"))?,
+                )
+            };
+
             layers.push(LayerW {
                 is_swa,
                 attn_norm: is_swa
@@ -1322,18 +3264,20 @@ impl Inkling2GraphExec {
                     .is_some()
                     .then(|| view_f32(&mapped, &n("exp_probs_b.bias")))
                     .transpose()?,
-                gate_up_exps: mapped.q(&n("ffn_gate_up_exps.weight"))?,
+                gate_up_exps,
                 gate_up_scale: gguf
                     .tensor(&n("ffn_gate_up_exps.scale"))
                     .is_some()
                     .then(|| view_f32(&mapped, &n("ffn_gate_up_exps.scale")))
                     .transpose()?,
-                down_exps: mapped.q(&n("ffn_down_exps.weight"))?,
+                down_exps,
                 down_scale: gguf
                     .tensor(&n("ffn_down_exps.scale"))
                     .is_some()
                     .then(|| view_f32(&mapped, &n("ffn_down_exps.scale")))
                     .transpose()?,
+                slot_of: None,
+                n_slots: cfg.n_expert,
                 loop_core,
             });
         }
@@ -1357,25 +3301,9 @@ impl Inkling2GraphExec {
             }
         });
 
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-        );
-        let effective_limit =
-            plan::memory_limit(ctx, &gguf.path, options.memory_limit, None);
-        if options.memory_limit.is_none()
-            && let Some(limit) = effective_limit
-        {
-            eprintln!(
-                "inkling2: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
-                limit as f64 / (1u64 << 30) as f64,
-                limit as f64 / 1e9,
-            );
-        }
-
         let mut exec = Self {
             cfg,
-            checkpoint_id,
+            checkpoint_id: Some(checkpoint_id),
             mapped,
             stop_ids,
             tok_embd,
@@ -1394,10 +3322,34 @@ impl Inkling2GraphExec {
             dspark: None,
             dflash2: None,
             drafts: 0,
+            vision: None,
+            expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
         };
+        exec.finalize_load(
+            ctx,
+            &gguf.path,
+            options,
+            max_seq,
+            checkpoints,
+            stream_store,
+            explicit_slots,
+        )?;
+        Ok(exec)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_load(
+        &mut self,
+        ctx: &MetalContext,
+        model_path: &Path,
+        options: &LoadOptions,
+        max_seq: usize,
+        checkpoints: usize,
+        stream_store: Option<GgufExpertStore>,
+        explicit_slots: Option<usize>,
+    ) -> Result<()> {
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
         // / `LILY_DFLASH2`), plus optional hybrid DSpark fallback.
         let dflash2_dir = if options.mtp_drafts > 0 {
@@ -1413,27 +3365,27 @@ impl Inkling2GraphExec {
         }
         if let Some(df_dir) = &dflash2_dir {
             let pack = crate::dflash2::resolve_dflash2_pack(
-                exec.memory_limit.is_some() && !ctx.matrix_units(),
+                self.memory_limit.is_some() && !ctx.matrix_units(),
             );
             let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx, df_dir, &exec.cfg, pack,
+                ctx, df_dir, &self.cfg, pack,
             )?;
-            let load_hybrid_dspark = exec.memory_limit.is_none()
+            let load_hybrid_dspark = self.memory_limit.is_none()
                 && std::env::var("LILY_DFLASH2_HYBRID").is_ok_and(|v| v == "1");
             if load_hybrid_dspark
                 && let Some(dp) =
-                    crate::inkling2::dspark::find_beside(&gguf.path, &exec.cfg)?
+                    crate::inkling2::dspark::find_beside(model_path, &self.cfg)?
             {
-                let d = Inkling2Dspark::load(ctx, &dp, &exec.cfg)?;
+                let d = Inkling2Dspark::load(ctx, &dp, &self.cfg)?;
                 eprintln!(
                     "inkling2 dspark: {} ({:.2} GB, hybrid fallback)",
                     dp.display(),
                     d.bytes as f64 / 1e9
                 );
                 df.hybrid_path = Some(dp);
-                exec.dspark = Some(d);
+                self.dspark = Some(d);
             }
-            let hybrid_note = if exec.dspark.is_some() {
+            let hybrid_note = if self.dspark.is_some() {
                 ", hybrid DSpark fallback enabled"
             } else {
                 ""
@@ -1447,41 +3399,41 @@ impl Inkling2GraphExec {
                 df.bytes as f64 / (1024.0 * 1024.0),
                 df_dir.display(),
             );
-            exec.drafts = options.mtp_drafts.clamp(
+            self.drafts = options.mtp_drafts.clamp(
                 1,
                 df.config.max_drafts().min(crate::inkling2::dspark::MAX_DRAFTS),
             );
-            exec.dflash2 = Some(Box::new(df));
-            if exec.output.ty == GgmlType::Bf16 && exec.output.mlx.is_none() {
-                exec.draft_output = Some(if exec.memory_limit.is_none() {
-                    quantize_bf16_to_q8_0(ctx, &exec.output)?
+            self.dflash2 = Some(Box::new(df));
+            if self.output.ty == GgmlType::Bf16 && self.output.mlx.is_none() {
+                self.draft_output = Some(if self.memory_limit.is_none() {
+                    quantize_bf16_to_q8_0(ctx, &self.output)?
                 } else {
-                    quantize_bf16_to_q4_0(ctx, &exec.output)?
+                    quantize_bf16_to_q4_0(ctx, &self.output)?
                 });
             }
         } else if options.mtp_drafts > 0
             && let Some(dp) =
-                crate::inkling2::dspark::find_beside(&gguf.path, &exec.cfg)?
+                crate::inkling2::dspark::find_beside(model_path, &self.cfg)?
         {
-            let d = Inkling2Dspark::load(ctx, &dp, &exec.cfg)?;
+            let d = Inkling2Dspark::load(ctx, &dp, &self.cfg)?;
             eprintln!(
                 "inkling2 dspark: {} ({:.2} GB)",
                 dp.display(),
                 d.bytes as f64 / 1e9
             );
-            exec.drafts = options.mtp_drafts.min(crate::inkling2::dspark::MAX_DRAFTS);
-            exec.dspark = Some(d);
-            if exec.output.ty == GgmlType::Bf16 && exec.output.mlx.is_none() {
-                exec.draft_output = Some(if exec.memory_limit.is_none() {
-                    quantize_bf16_to_q8_0(ctx, &exec.output)?
+            self.drafts = options.mtp_drafts.min(crate::inkling2::dspark::MAX_DRAFTS);
+            self.dspark = Some(d);
+            if self.output.ty == GgmlType::Bf16 && self.output.mlx.is_none() {
+                self.draft_output = Some(if self.memory_limit.is_none() {
+                    quantize_bf16_to_q8_0(ctx, &self.output)?
                 } else {
-                    quantize_bf16_to_q4_0(ctx, &exec.output)?
+                    quantize_bf16_to_q4_0(ctx, &self.output)?
                 });
             }
         }
 
-        if let Some(d) = exec.dspark.as_mut() {
-            let head = exec.draft_output.as_ref().map_or(&exec.output, |(q, _)| q);
+        if let Some(d) = self.dspark.as_mut() {
+            let head = self.draft_output.as_ref().map_or(&self.output, |(q, _)| q);
             match d.measure_batched_unembed(ctx, head)? {
                 Some(0) => eprintln!(
                     "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
@@ -1498,6 +3450,31 @@ impl Inkling2GraphExec {
             }
         }
 
+        // Optional `inkling2v` vision tower when `options.vision != VisionMode::Off`.
+        if options.vision != VisionMode::Off {
+            let vp = if let Some(mmproj) = &options.mmproj {
+                Some(mmproj.clone())
+            } else {
+                find_vision_path(model_path, self.cfg.hidden)?
+            };
+            if let Some(vp) = vp {
+                let v = Inkling2Vision::load(ctx, &vp, self.cfg.hidden)?;
+                let ane = v.ane_non_vulkan_bytes();
+                let ane_note = if ane > 0 {
+                    format!(", {:.2} GB ANE outside Vulkan", ane as f64 / 1e9)
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "inkling2 vision: {} ({} blocks, {:.2} GB{ane_note})",
+                    vp.display(),
+                    v.cfg.n_layer,
+                    v.bytes as f64 / 1e9
+                );
+                self.vision = Some(v);
+            }
+        }
+
         // Load optional ANE prefill projections for the 24 physical layers
         // (reused across all 48 visits), respecting `LILY_ANE_PREFILL` and
         // `memory_limit`.
@@ -1505,15 +3482,17 @@ impl Inkling2GraphExec {
         let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
         #[cfg(target_os = "linux")]
         {
-            let budget = exec.memory_limit.map_or(AneBudget::Load(None), |limit| {
+            let budget = self.memory_limit.map_or(AneBudget::Load(None), |limit| {
                 LoadMemory {
                     limit,
-                    used: (ctx.current_allocated() + exec.ane_non_vulkan_bytes())
+                    used: (ctx.current_allocated() + self.ane_non_vulkan_bytes())
                         as u64,
-                    recurrent: exec.recurrent_bytes() as u64,
+                    recurrent: self.recurrent_bytes() as u64,
                     checkpoints: checkpoints as u64,
-                    bytes_per_token: exec.bytes_per_token() as u64,
-                    streaming: None,
+                    bytes_per_token: self.bytes_per_token() as u64,
+                    streaming: stream_store
+                        .as_ref()
+                        .map(|s| (s.total_expert_bytes(), s.min_slab_bytes())),
                 }
                 .ane_budget(ane_auto)
             });
@@ -1524,7 +3503,7 @@ impl Inkling2GraphExec {
                      LILY_ANE_PREFILL to force"
                 ),
                 AneBudget::Load(max_ane_bytes) => {
-                    let ane_layers: Vec<Inkling2AneLayerWeights<'_>> = exec
+                    let ane_layers: Vec<Inkling2AneLayerWeights<'_>> = self
                         .layers
                         .iter()
                         .map(|lw| Inkling2AneLayerWeights {
@@ -1533,9 +3512,9 @@ impl Inkling2GraphExec {
                             wo: &lw.wo,
                         })
                         .collect();
-                    exec.ane = match Inkling2AnePrefill::maybe_load_weights(
+                    self.ane = match Inkling2AnePrefill::maybe_load_weights(
                         ctx,
-                        &exec.cfg,
+                        &self.cfg,
                         &ane_layers,
                         max_ane_bytes,
                     ) {
@@ -1551,10 +3530,42 @@ impl Inkling2GraphExec {
             }
         }
 
+        if let Some(store) = stream_store {
+            let resident =
+                (ctx.current_allocated() + self.ane_non_vulkan_bytes()) as u64;
+            let slab = SlabPlan {
+                explicit_slots,
+                limit: self.memory_limit,
+                resident,
+                full_rows: self.prefill_rows,
+                max_seq: options.session_context.map(|s| s.max_seq),
+            };
+            let slots = slab.slots(
+                &store,
+                self,
+                |m, rows| {
+                    plan::scratch_bytes(ctx, ctx.current_allocated(), || {
+                        Inkling2GraphScratch::new_with_rows(ctx, m, rows)
+                    })
+                },
+                |m, tokens| m.session_peak(capacity_cap(tokens), checkpoints) as u64,
+            )?;
+            let cache = ExpertCacheBuilder::from_options(model_path, options)
+                .build_fused(
+                    ctx,
+                    store,
+                    self.memory_limit,
+                    self.cfg.n_expert_used,
+                    &slots,
+                    "inkling2",
+                )?;
+            self.attach_expert_cache(cache)?;
+        }
+
         // Fit prompt chunk size and max context under `memory_limit`,
         // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
-        if let Some(limit) = exec.memory_limit {
-            let start_rows = exec.prefill_rows;
+        if let Some(limit) = self.memory_limit {
+            let start_rows = self.prefill_rows;
             let fit_for_exec = |m: &Inkling2GraphExec| -> Result<(usize, u64, usize)> {
                 let before = ctx.current_allocated();
                 let resident = (before + m.ane_non_vulkan_bytes()) as u64;
@@ -1570,24 +3581,24 @@ impl Inkling2GraphExec {
                     |allocated| m.fit_context(limit, allocated, checkpoints),
                 )
             };
-            let (rows, allocated, ctx_len) = match fit_for_exec(&exec) {
+            let (rows, allocated, ctx_len) = match fit_for_exec(self) {
                 Ok(fit) => fit,
                 #[cfg(target_os = "linux")]
-                Err(e) if ane_auto && exec.ane.is_some() => {
+                Err(e) if ane_auto && self.ane.is_some() => {
                     eprintln!(
                         "inkling2 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
                     );
-                    exec.ane = None;
-                    fit_for_exec(&exec)?
+                    self.ane = None;
+                    fit_for_exec(self)?
                 }
                 Err(e) => return Err(e),
             };
-            exec.prefill_rows = rows;
-            exec.fitted_context = Some(ctx_len);
-            exec.context_cap = max_seq.max(1).min(ctx_len).min(MAX_SEQ);
-            exec.acquire_reserve =
-                Some(exec.session_peak(capacity_cap(ctx_len), checkpoints) as u64);
-            let ane = exec.ane_non_vulkan_bytes();
+            self.prefill_rows = rows;
+            self.fitted_context = Some(ctx_len);
+            self.context_cap = max_seq.max(1).min(ctx_len).min(MAX_SEQ);
+            self.acquire_reserve =
+                Some(self.session_peak(capacity_cap(ctx_len), checkpoints) as u64);
+            let ane = self.ane_non_vulkan_bytes();
             let ane_note = if ane > 0 {
                 format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
             } else {
@@ -1603,7 +3614,47 @@ impl Inkling2GraphExec {
             );
         }
 
-        Ok(exec)
+        Ok(())
+    }
+
+    /// Attaches a 2-tensor GGUF [`ExpertCache`] and binds every physical
+    /// layer's `gate_up_exps` / `down_exps` views and `slot_of` lookup table
+    /// to the cache's GPU bucket slabs.
+    pub(crate) fn attach_expert_cache(&mut self, cache: ExpertCache) -> Result<()> {
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            let (gu, dn, slot_of, n_slots) = cache.gguf_fused_layer_weights(il)?;
+            layer.gate_up_exps = gu;
+            layer.down_exps = dn;
+            layer.slot_of = Some(slot_of);
+            layer.n_slots = n_slots;
+        }
+        self.expert_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Live SSD expert cache statistics when streaming routed experts.
+    #[allow(dead_code)]
+    pub(crate) fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_ref().map(|cache| cache.link().stats())
+    }
+
+    /// Total GPU slab slots held by the SSD expert cache when active.
+    #[allow(dead_code)]
+    pub(crate) fn expert_cache_slots(&self) -> Option<usize> {
+        self.expert_cache.as_ref().map(ExpertCache::n_slots)
+    }
+
+    /// Loaded `inkling2v` vision tower, if present.
+    #[allow(dead_code)]
+    pub(crate) fn vision(&self) -> Option<&Inkling2Vision> {
+        self.vision.as_ref()
+    }
+
+    /// Vision tower status for startup logging and [`crate::engine::LanguageModel::vision_tower`].
+    #[allow(dead_code)]
+    pub(crate) fn vision_tower(&self) -> Option<VisionTower> {
+        let v = self.vision.as_ref()?;
+        Some(VisionTower::Loaded { bytes: v.bytes, blocks: v.cfg.n_layer })
     }
 
     /// Model configuration parsed from the GGUF.
@@ -1640,16 +3691,15 @@ impl Inkling2GraphExec {
         self.prefill_rows
     }
 
-    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()` across
+    /// text prefill and vision ANE programs.
     pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
+        let vision = self.vision.as_ref().map_or(0, |v| v.ane_non_vulkan_bytes());
         #[cfg(target_os = "linux")]
-        {
-            self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes())
-        }
+        let text = self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes());
         #[cfg(not(target_os = "linux"))]
-        {
-            0
-        }
+        let text = 0;
+        text.saturating_add(vision)
     }
 
     /// Extra resident bytes outside Vulkan allocations (for
@@ -1817,10 +3867,18 @@ impl Inkling2GraphExec {
         self.mapped.buffers.iter().map(Rc::as_ref).collect()
     }
 
-    /// Owned `Rc` handles to every mapped GPU weight buffer (for
+    /// Owned `Rc` handles to every mapped GPU weight buffer, including any
+    /// quantized draft head and DFlash2 buffers (for
     /// `MemoryPolicy::weight_buffers`).
     pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        self.mapped.buffers()
+        let mut bufs = self.mapped.buffers();
+        if let Some((_, buf)) = &self.draft_output {
+            bufs.push(buf.clone());
+        }
+        if let Some(df) = &self.dflash2 {
+            bufs.extend(df.buffers.iter().cloned());
+        }
+        bufs
     }
 
     /// Global-layer F16 K+V bytes per token across all global visit slots
@@ -1880,6 +3938,7 @@ impl Inkling2GraphExec {
     /// Maximum rows allowed in a continuous-batching pass.
     pub(crate) fn max_batch_rows(&self) -> usize {
         if self.memory_limit.is_some()
+            || self.expert_cache.is_some()
             || self.fitted_context.is_some()
             || self.dspark.is_some()
             || self.dflash2.is_some()
@@ -1891,20 +3950,24 @@ impl Inkling2GraphExec {
     }
 
     /// Persistence format tag binding disk snapshots to this checkpoint and
-    /// execution policy. Returns `None` when ANE prefill or speculative
-    /// drafters are active (matching `src/inkling2/engine.rs`).
+    /// execution policy. Returns `None` for native safetensors directories or
+    /// when ANE prefill, vision, or speculative drafters are active (matching
+    /// `src/inkling2/engine.rs`).
     pub(crate) fn persistence_format(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
         if self.ane.is_some() {
             return None;
         }
-        (self.dspark.is_none() && self.dflash2.is_none()).then(|| {
-            checkpoint::tag(
-                "inkling2",
-                &self.checkpoint_id,
-                (self.prefill_rows, false, ATTN_ROWS),
-            )
-        })
+        let id = self.checkpoint_id.as_ref()?;
+        (self.vision.is_none() && self.dspark.is_none() && self.dflash2.is_none()).then(
+            || {
+                checkpoint::tag(
+                    "inkling2",
+                    id,
+                    (self.prefill_rows, self.expert_cache.is_some(), ATTN_ROWS),
+                )
+            },
+        )
     }
 
     /// Reads a serialized [`Inkling2GraphSnapshot`] from `r`, validating
@@ -1938,17 +4001,33 @@ impl Inkling2GraphExec {
         capture_dspark: bool,
         dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
+        if let Some(cache) = &self.expert_cache {
+            cache
+                .link()
+                .set_position((rows <= ATTN_SPLIT_MAX_ROWS).then_some(state.pos));
+        }
         let cp = ctx.begin_concurrent()?;
+        if self.expert_cache.is_some() {
+            cp.gate_host_waits();
+        }
         let layout = ExecLayout::sequence(state, rows);
         let logits_mode = if compute_logits { Logits::Last } else { Logits::None };
         #[cfg(target_os = "linux")]
-        if let Some(ane) = &self.ane
-            && rows >= ane.min_rows
-        {
+        let use_owned = self.expert_cache.is_some()
+            || self.ane.as_ref().is_some_and(|ane| rows >= ane.min_rows);
+        #[cfg(not(target_os = "linux"))]
+        let use_owned = self.expert_cache.is_some();
+        if use_owned {
+            #[cfg(target_os = "linux")]
             let mut ring = crate::ane_ffn::PendingRing::new(
                 crate::ane_ffn::SEM_RING_SLOTS.saturating_sub(3).max(1),
             );
+            #[cfg(target_os = "linux")]
             let mut fp = ForwardPass::Owned { pass: Some(cp), ring: &mut ring };
+            #[cfg(not(target_os = "linux"))]
+            let mut pending: VecDeque<PendingPass<'_>> = VecDeque::new();
+            #[cfg(not(target_os = "linux"))]
+            let mut fp = ForwardPass::Owned { pass: Some(cp), pending: &mut pending };
             self.encode_forward_rows_pass(
                 ctx,
                 &mut fp,
@@ -1963,7 +4042,12 @@ impl Inkling2GraphExec {
                 dflash2_aux,
             )?;
             let pass = fp.into_owned();
+            #[cfg(target_os = "linux")]
             ring.drain()?;
+            #[cfg(not(target_os = "linux"))]
+            for p in pending {
+                p.wait()?;
+            }
             return pass.commit_wait();
         }
         let mut fp = ForwardPass::Borrowed(&cp);
@@ -2063,6 +4147,9 @@ impl Inkling2GraphExec {
     ) -> Result<Vec<f32>> {
         check_tokens(&[token], self.cfg.vocab_unpadded)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position(Some(state.pos));
+        }
         scratch.stage_tokens(&[token])?;
         let layout = ExecLayout::sequence(state, 1);
         let cp = ctx.begin_concurrent()?;
@@ -2127,6 +4214,9 @@ impl Inkling2GraphExec {
             "decode out_logits must hold at least {} F32 values",
             self.cfg.vocab_unpadded
         );
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position(Some(state.pos));
+        }
         let pass = ctx.begin_concurrent()?;
         #[cfg(target_os = "linux")]
         pass.set_short();
@@ -2334,7 +4424,7 @@ impl Inkling2GraphExec {
         dflash2_self_gates(
             state.use_dflash2(),
             crate::dflash2::draft_gate_env(),
-            self.memory_limit.is_some(),
+            self.expert_cache.is_some() || self.memory_limit.is_some(),
             self_gate_env(),
         )
     }
@@ -2649,7 +4739,7 @@ impl Inkling2GraphExec {
         };
 
         #[cfg(target_os = "linux")]
-        let ahead_pass = if can_dyn {
+        let ahead_pass = if can_dyn && self.expert_cache.is_none() {
             let ahead = scratch.verify.as_mut().and_then(|v| v.ahead.take());
             match ahead {
                 Some(a)
@@ -2687,6 +4777,9 @@ impl Inkling2GraphExec {
                     .verify
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+                if let Some(cache) = &self.expert_cache {
+                    cache.link().set_position(Some(pos_before));
+                }
                 let cp = ctx.begin_concurrent()?;
                 #[cfg(target_os = "linux")]
                 cp.set_short();
@@ -2713,6 +4806,7 @@ impl Inkling2GraphExec {
 
         #[cfg(target_os = "linux")]
         if can_dyn
+            && self.expert_cache.is_none()
             && !ctx.profiling()
             && let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark)
         {
@@ -3445,6 +5539,7 @@ impl Inkling2GraphExec {
         let target_layers: &[usize] =
             self.dspark.as_ref().map_or(&[], |d| d.cfg.target_layers.as_slice());
 
+        let gated = self.expert_cache.is_some();
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
             let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
@@ -5221,11 +7316,22 @@ impl Inkling2GraphExec {
                     self.cfg.route_scale,
                 )?;
                 cp.memory_barrier()?;
+                if let Some(cache) = &self.expert_cache
+                    && layer.slot_of.is_some()
+                {
+                    let link = cache.link();
+                    let seq = link.enqueue(ip, &sc.exp_ids, rows_k);
+                    cp.on_abandon(link.canceller(seq));
+                    cp.signal_event(&link.routed, seq)?;
+                    cp.wait_event(&link.ready, seq)?;
+                }
             }
 
             let fuse_decode_sconv4 =
                 (rows == 1 || sessions) && self.cfg.sconv_l_cache == 4 && tr.is_none();
-            let use_scalar_moe = sessions || rows == 1;
+            let use_scalar_moe = sessions
+                || rows == 1
+                || (layer.slot_of.is_some() && !use_moe_mu && !use_moe_sgemm);
             let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
             let grouped_gate = || {
                 gate_grid.encode(
@@ -5246,6 +7352,42 @@ impl Inkling2GraphExec {
                 )
             };
             if use_scalar_moe {
+                let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
+                    if let Some(slot_of) = &layer.slot_of {
+                        let (Some(moe_slots), Some(gu_rk), Some(dn_rk)) =
+                            (&sc.moe_slots, &sc.moe_gu_scale_rk, &sc.moe_dn_scale_rk)
+                        else {
+                            bail!(
+                                "inkling2: expert cache attached without slotted MoE scratch buffers"
+                            );
+                        };
+                        ik::moe_remap_slots_scales(
+                            ctx,
+                            cp,
+                            &sc.exp_ids,
+                            slot_of,
+                            layer.gate_up_scale.as_ref(),
+                            layer.down_scale.as_ref(),
+                            moe_slots,
+                            gu_rk,
+                            dn_rk,
+                            rows_k,
+                        )?;
+                        cp.memory_barrier()?;
+                        (
+                            moe_slots,
+                            layer.gate_up_scale.as_ref().map(|_| gu_rk),
+                            layer.down_scale.as_ref().map(|_| dn_rk),
+                            true,
+                        )
+                    } else {
+                        (
+                            &sc.exp_ids,
+                            layer.gate_up_scale.as_ref(),
+                            layer.down_scale.as_ref(),
+                            false,
+                        )
+                    };
                 if fused_router_bucket {
                     grouped_gate()?;
                 } else {
@@ -5254,9 +7396,9 @@ impl Inkling2GraphExec {
                         cp,
                         &sc.ffn_normed,
                         &layer.gate_up_exps,
-                        &sc.exp_ids,
-                        layer.gate_up_scale.as_ref(),
-                        false,
+                        exp_for_weights,
+                        gu_scale_arg,
+                        per_rk_scale,
                         &sc.situ_out,
                         rows_k,
                         self.cfg.ff_expert,
@@ -5272,10 +7414,10 @@ impl Inkling2GraphExec {
                         cp,
                         &sc.situ_out,
                         &layer.down_exps,
-                        &sc.exp_ids,
+                        exp_for_weights,
                         &sc.exp_w,
-                        layer.down_scale.as_ref(),
-                        false,
+                        dn_scale_arg,
+                        per_rk_scale,
                         &sc.cur,
                         Some((
                             &layer.ffn_post_conv,
@@ -5293,10 +7435,10 @@ impl Inkling2GraphExec {
                         cp,
                         &sc.situ_out,
                         &layer.down_exps,
-                        &sc.exp_ids,
+                        exp_for_weights,
                         &sc.exp_w,
-                        layer.down_scale.as_ref(),
-                        false,
+                        dn_scale_arg,
+                        per_rk_scale,
                         &sc.moe_out,
                         None,
                         rows,
@@ -5311,6 +7453,7 @@ impl Inkling2GraphExec {
                     sc.moe_group_tiles.as_ref(),
                 )
             {
+                let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
                 ik::moe_grouped_mu_slotted(
                     ctx,
                     cp,
@@ -5328,7 +7471,7 @@ impl Inkling2GraphExec {
                     mid_bf16,
                     &sc.down_out,
                     &sc.moe_out,
-                    None,
+                    slot_arg,
                     rows,
                     h,
                     self.cfg.ff_expert,
@@ -5339,6 +7482,7 @@ impl Inkling2GraphExec {
                     None,
                 )?;
             } else if use_moe_sgemm && let Some(gtiles) = sc.moe_group_tiles.as_ref() {
+                let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
                 ik::moe_grouped_sgemm_slotted(
                     ctx,
                     cp,
@@ -5355,7 +7499,7 @@ impl Inkling2GraphExec {
                     &sc.situ_out,
                     &sc.down_out,
                     &sc.moe_out,
-                    None,
+                    slot_arg,
                     rows,
                     h,
                     self.cfg.ff_expert,
@@ -5486,6 +7630,9 @@ impl Inkling2GraphExec {
                     }
                     cp.memory_barrier()?;
                 }
+            }
+            if gated && fp.is_owned() {
+                fp.commit_and_begin(ctx, true, || {})?;
             }
         }
 
@@ -6151,6 +8298,9 @@ pub(crate) struct Inkling2GraphScratch {
     ffn_normed: Tensor,
     router_logits: Tensor,
     exp_ids: Tensor,
+    moe_slots: Option<Tensor>,
+    moe_gu_scale_rk: Option<Tensor>,
+    moe_dn_scale_rk: Option<Tensor>,
     exp_w: Tensor,
     sorted_rk: Tensor,
     moe_tiles: Tensor,
@@ -6435,6 +8585,21 @@ impl Inkling2GraphScratch {
             ffn_normed: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             router_logits: Tensor::zeros(ctx, &[r, cfg.n_expert], DType::F32)?,
             exp_ids: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
+            moe_slots: exec
+                .expert_cache
+                .is_some()
+                .then(|| Tensor::zeros(ctx, &[r * k_exp], DType::U32))
+                .transpose()?,
+            moe_gu_scale_rk: exec
+                .expert_cache
+                .is_some()
+                .then(|| Tensor::zeros(ctx, &[r * k_exp], DType::F32))
+                .transpose()?,
+            moe_dn_scale_rk: exec
+                .expert_cache
+                .is_some()
+                .then(|| Tensor::zeros(ctx, &[r * k_exp], DType::F32))
+                .transpose()?,
             exp_w: Tensor::zeros(ctx, &[r * k_exp], DType::F32)?,
             sorted_rk: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
             moe_tiles: Tensor::zeros(ctx, &[r * k_exp * 4], DType::U32)?,

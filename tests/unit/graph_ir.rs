@@ -1061,7 +1061,8 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
         crate::graph_ir::ARCH
     );
 
-    // 2. Directory-native model_type (qwen4_exp) preserves native unless overridden.
+    // 2. Directory-native model_type (qwen4_exp) has built-in GraphModel support
+    //    (so neither mode needs --auto-wire) and preserves native when force_graph = false.
     let native_dir = TempDir::new("detect-native");
     fs::write(
         native_dir.path().join("config.json"),
@@ -1069,7 +1070,7 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
     )
     .expect("write config");
     assert!(!crate::serve::needs_auto_wire_with(native_dir.path(), false));
-    assert!(crate::serve::needs_auto_wire_with(native_dir.path(), true));
+    assert!(!crate::serve::needs_auto_wire_with(native_dir.path(), true));
     fs::write(native_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
     assert_eq!(
