@@ -91,6 +91,19 @@ uint glm53_bf16_bits(float f) {
 #define GEMM_BX
 #define GM_BX_SG 4
 #endif
+// The _bx16 forms: eight subgroups of 16 rows (a 128-row tile, half
+// the accumulators of the 256-row form), for ABBA against the _bx
+// 256-row tile.
+#ifdef KERNEL_glm53_gemm_q8_0_bx16
+#define KERNEL_glm53_gemm_q8_0
+#define GEMM_BX
+#define GM_BX_SUB16 1
+#endif
+#ifdef KERNEL_glm53_gemm_q4_k_bx16
+#define KERNEL_glm53_gemm_q4_k
+#define GEMM_BX
+#define GM_BX_SUB16 1
+#endif
 
 // The _r128 expert variants: tiles of up to 128 rows, a subgroup taking 32
 // (moe_group's cap set to match). A row's sums are the same products in
@@ -100,32 +113,39 @@ uint glm53_bf16_bits(float f) {
 #ifdef KERNEL_glm53_gemm_moe_iq2_xxs_r128
 #define KERNEL_glm53_gemm_moe_iq2_xxs
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 #ifdef KERNEL_glm53_gemm_moe_q2_k_r128
 #define KERNEL_glm53_gemm_moe_q2_k
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 #ifdef KERNEL_glm53_gemm_moe_gate_up_iq2_xxs_r128
 #define KERNEL_glm53_gemm_moe_gate_up_iq2_xxs
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 #ifdef KERNEL_glm53_gemm_moe_q4_k_r128
 #define KERNEL_glm53_gemm_moe_q4_k
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 #ifdef KERNEL_glm53_gemm_moe_q8_0_r128
 #define KERNEL_glm53_gemm_moe_q8_0
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 // Qwen3.6's fused gate/up over its Q4_K or Q8_0 experts: the IQ2_XXS fused
 // kernel's tiles and SwiGLU epilogue, with the type's decode.
 #ifdef KERNEL_glm53_gemm_moe_gate_up_q4_k_r128
 #define KERNEL_glm53_gemm_moe_gate_up_q4_k
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 #ifdef KERNEL_glm53_gemm_moe_gate_up_q8_0_r128
 #define KERNEL_glm53_gemm_moe_gate_up_q8_0
 #define GM_SUB 32u
+#define GM_SUB_32 1
 #endif
 #if defined(KERNEL_glm53_gemm_moe_gate_up_q4_k) || defined(KERNEL_glm53_gemm_moe_gate_up_q8_0)
 #define GM_GATE_UP_Q 1
@@ -166,6 +186,9 @@ uint gm_pair_f(float lo, float hi) {
     return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
                           bfloat16BitsToUintEXT(bf16_native(hi))));
 }
+uint gm_bf16_bits(float f) {
+    return bfloat16BitsToUintEXT(bf16_native(f));
+}
 
 // A thread's share of a step's tile: weights k .. k + 8 of four rows
 // (decode8(row, k, w)), rounded to nearest even via native f2bf and stored in
@@ -178,6 +201,48 @@ uint gm_pair_f(float lo, float hi) {
             gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),                                  \
             gm_pair_f(w[2][2u * i + 1u], w[3][2u * i + 1u]));                                 \
     }
+// Pack a decoded row's eight bfloats into four words (low = value 2i,
+// high = value 2i + 1), so a pair of rows is staged with one row's
+// floats at a time instead of all four rows'.
+#define GM_PACK_BF16(pk, w)                                                                   \
+    [[unroll]] for (uint gm_pi = 0u; gm_pi < 4u; gm_pi++)                                     \
+        (pk)[gm_pi] = gm_bf16_bits((w)[2u * gm_pi])                                           \
+                    | (gm_bf16_bits((w)[2u * gm_pi + 1u]) << 16u);
+// GM_STORE_TILE without holding all four rows: decode rows in pairs,
+// pack the first row, decode the second, and write the pair's two
+// components of each uvec4 directly (the same values, in the same order,
+// as GM_STORE_TILE). DEC is gd_decode8 or gm_decode8.
+#define GM_STORE_TILE2(at, wr, kk, DEC)                                                       \
+    { float gm_w0[8]; DEC((wr)[0], (kk), gm_w0);                                              \
+      uint gm_pk0[4]; GM_PACK_BF16(gm_pk0, gm_w0)                                             \
+      float gm_w1[8]; DEC((wr)[1], (kk), gm_w1);                                              \
+      [[unroll]] for (uint gm_i = 0u; gm_i < 4u; gm_i++) {                                    \
+          gm_tile[(at) + 16u * gm_i][0] = pack32(u16vec2(uint16_t(gm_pk0[gm_i] & 0xffffu),    \
+              uint16_t(gm_bf16_bits(gm_w1[2u * gm_i]))));                                      \
+          gm_tile[(at) + 16u * gm_i][2] = pack32(u16vec2(uint16_t(gm_pk0[gm_i] >> 16u),       \
+              uint16_t(gm_bf16_bits(gm_w1[2u * gm_i + 1u]))));                                 \
+      }                                                                                       \
+      float gm_w2[8]; DEC((wr)[2], (kk), gm_w2);                                              \
+      uint gm_pk2[4]; GM_PACK_BF16(gm_pk2, gm_w2)                                             \
+      float gm_w3[8]; DEC((wr)[3], (kk), gm_w3);                                              \
+      [[unroll]] for (uint gm_i = 0u; gm_i < 4u; gm_i++) {                                    \
+          gm_tile[(at) + 16u * gm_i][1] = pack32(u16vec2(uint16_t(gm_pk2[gm_i] & 0xffffu),    \
+              uint16_t(gm_bf16_bits(gm_w3[2u * gm_i]))));                                      \
+          gm_tile[(at) + 16u * gm_i][3] = pack32(u16vec2(uint16_t(gm_pk2[gm_i] >> 16u),       \
+              uint16_t(gm_bf16_bits(gm_w3[2u * gm_i + 1u]))));                                 \
+      } }
+// The eight-subgroup _bx tile's store: rows 2q, 2q + 1, written as
+// components q & 1 and 2 + (q & 1) of vector q / 2 (see the _bx main).
+#define GM_STORE_TILE_BX8(at, wr, kk)                                                         \
+    { float gm_w0[8]; gd_decode8((wr)[0], (kk), gm_w0);                                       \
+      uint gm_pk0[4]; GM_PACK_BF16(gm_pk0, gm_w0)                                             \
+      float gm_w1[8]; gd_decode8((wr)[1], (kk), gm_w1);                                       \
+      [[unroll]] for (uint gm_i = 0u; gm_i < 4u; gm_i++) {                                    \
+          gm_tile[(at) + 16u * gm_i][q & 1u] = pack32(u16vec2(uint16_t(gm_pk0[gm_i] & 0xffffu),\
+              uint16_t(gm_bf16_bits(gm_w1[2u * gm_i]))));                                      \
+          gm_tile[(at) + 16u * gm_i][2u + (q & 1u)] = pack32(u16vec2(uint16_t(gm_pk0[gm_i] >> 16u),\
+              uint16_t(gm_bf16_bits(gm_w1[2u * gm_i + 1u]))));                                 \
+      } }
 #endif
 
 #if defined(KERNEL_glm53_gemm_q8_0) || defined(KERNEL_glm53_gemm_q4_k) || \
@@ -363,6 +428,28 @@ void gd_decode8(uint64_t row, uint k, out float w[8]) {
         w[i] = glm53_fp4_value((q[i >> 2u] >> (8u * (i & 3u))) & 0xfu) * d;
     }
     return;
+#elif defined(KERNEL_glm53_gemm_iq4_xs)
+    // IQ4_XS values k .. k + 8 directly (136-byte blocks, 8 sub-blocks
+    // of 32): the eight pairs of sub-block (k >> 5) & 7 give the low
+    // nibbles of w[0..16] and the high nibbles of w[16..32], so the
+    // four pairs starting at (k & 15) / 2, low nibbles for k & 31 < 16
+    // and high nibbles above (glm53_decode_iq4_xs's layout), one 8-byte
+    // load instead of the generic 32-value decode.
+    const uint t = k >> 5u, ib = t & 7u;
+    const uint64_t b = row + uint64_t(t >> 3u) * 136u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint sh = uint(U16(b + 2u).v[0]);
+    const uint sl = U32(b + 4u).v[0];
+    const uint ls = ((sl >> (4u * ib)) & 0xfu) | (((sh >> (2u * ib)) & 3u) << 4u);
+    const float dl = d * float(int(ls) - 32);
+    const u16vec4 pv = GlmU16x4(b + 8u + 16u * ib + 2u * ((k & 15u) >> 1u)).v[0];
+    const uint pairs[4] = uint[4](uint(pv.x), uint(pv.y), uint(pv.z), uint(pv.w));
+    const bool hi_nib = (k & 16u) != 0u;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        const uint byte = (pairs[j >> 1u] >> (8u * (j & 1u))) & 0xffu;
+        w[j] = dl * glm53_iq4xs_value(hi_nib ? (byte >> 4u) : (byte & 0xfu));
+    }
+    return;
 #elif defined(GEMM_GENERIC)
     float t[32];
     glm53_decode(GEMM_TYPE, row, k >> 5u, t);
@@ -435,7 +522,12 @@ void gd_decode8(uint64_t row, uint k, out float w[8]) {
 // (2026-11-14): f32 input 2.68 ms; bfloat input with 64-row tiles 2.09,
 // 4 x 32 rows 1.60, 8 x 32 rows 1.58 (43.6 TFLOP/s); 4 x 64 rows spills
 // (7.5). GEMM_BX_ROWS in glm53.rs is GM_BX_SG * GM_BX_SUB.
+#ifdef GM_BX_SUB16
+#define GM_BX_SUB 16u
+#else
 #define GM_BX_SUB 32u
+#define GM_BX_SUB32 1
+#endif
 // Subgroups a threadgroup: 4 (a thread decodes 8 values of 4 weight rows a
 // step) or 8 (of 2 rows).
 #ifndef GM_BX_SG
@@ -496,42 +588,53 @@ void main() {
     for (uint k0 = 0u; k0 < K; k0 += GM_STEP) {
         const uint tile_at = ((k0 / GM_STEP) & 1u) * (GM_STEP * 8u);
         {
-            float w[GM_WR][8];
-            [[unroll]] for (uint r = 0u; r < GM_WR; r++) gd_decode8(wr[r], k0 + 8u * k8, w[r]);
 #if GM_BX_SG == 4
-            GM_STORE_TILE(tile_at + 64u * k8 + q, w)
+            GM_STORE_TILE2(tile_at + 64u * k8 + q, wr, k0 + 8u * k8, gd_decode8)
 #else
             // Rows 2 q, 2 q + 1: words (q & 1) and 2 + (q & 1) of vector
             // q / 2 of each pair of values.
-            [[unroll]] for (uint i = 0u; i < 4u; i++) {
-                const uint at = tile_at + 64u * k8 + 16u * i + q / 2u;
-                gm_tile[at][q & 1u] = gm_pair_f(w[0][2u * i], w[1][2u * i]);
-                gm_tile[at][2u + (q & 1u)] = gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]);
-            }
+            GM_STORE_TILE_BX8(tile_at + 64u * k8 + q / 2u, wr, k0 + 8u * k8)
 #endif
         }
         barrier();
         if (working) {
             [[unroll]] for (uint kk = 0u; kk < GM_STEP; kk += 16u) {
                 const uint at = (k0 + kk) / 8u;
-                uvec4 v[GM_BX_SUB / 8u];
-                [[unroll]] for (uint h = 0u; h < GM_BX_SUB / 8u; h++) v[h] = xa.v[xi[h] + at];
                 const uint b_at = tile_at + lane_at + kk * 8u;
                 const uvec4 b0 = gm_tile[b_at], b1 = gm_tile[b_at + 4u];
                 const uvec4 b2 = gm_tile[b_at + 8u], b3 = gm_tile[b_at + 12u];
-                [[unroll]] for (uint i = 0u; i < GM_BX_SUB / 16u; i++) {
+                // One row block at a time: only its two X vectors are
+                // live, the B tile entries are reused for the second.
+                {
+                    const uvec4 v0 = xa.v[xi[0] + at], v1 = xa.v[xi[1] + at];
                     MatA ma;
                     MatB mb;
-                    MAT_A_OF_ROWS(ma, v[2u * i], v[2u * i + 1u], odd16)
+                    MAT_A_OF_ROWS(ma, v0, v1, odd16)
                     MAT_OF_WORDS(mb, b0)
-                    acc[i][0] = coopMatMulAdd(ma, mb, acc[i][0]);
+                    acc[0][0] = coopMatMulAdd(ma, mb, acc[0][0]);
                     MAT_OF_WORDS(mb, b1)
-                    acc[i][1] = coopMatMulAdd(ma, mb, acc[i][1]);
+                    acc[0][1] = coopMatMulAdd(ma, mb, acc[0][1]);
                     MAT_OF_WORDS(mb, b2)
-                    acc[i][2] = coopMatMulAdd(ma, mb, acc[i][2]);
+                    acc[0][2] = coopMatMulAdd(ma, mb, acc[0][2]);
                     MAT_OF_WORDS(mb, b3)
-                    acc[i][3] = coopMatMulAdd(ma, mb, acc[i][3]);
+                    acc[0][3] = coopMatMulAdd(ma, mb, acc[0][3]);
                 }
+#ifdef GM_BX_SUB32
+                {
+                    const uvec4 v2 = xa.v[xi[2] + at], v3 = xa.v[xi[3] + at];
+                    MatA ma;
+                    MatB mb;
+                    MAT_A_OF_ROWS(ma, v2, v3, odd16)
+                    MAT_OF_WORDS(mb, b0)
+                    acc[1][0] = coopMatMulAdd(ma, mb, acc[1][0]);
+                    MAT_OF_WORDS(mb, b1)
+                    acc[1][1] = coopMatMulAdd(ma, mb, acc[1][1]);
+                    MAT_OF_WORDS(mb, b2)
+                    acc[1][2] = coopMatMulAdd(ma, mb, acc[1][2]);
+                    MAT_OF_WORDS(mb, b3)
+                    acc[1][3] = coopMatMulAdd(ma, mb, acc[1][3]);
+                }
+#endif
             }
         }
     }
@@ -607,9 +710,7 @@ void main() {
     for (uint k0 = 0u; k0 < K; k0 += GM_STEP) {
         const uint tile_at = ((k0 / GM_STEP) & 1u) * (GM_STEP * 8u);
         {
-            float w[4][8];
-            [[unroll]] for (uint r = 0u; r < 4u; r++) gd_decode8(wr[r], k0 + 8u * k8, w[r]);
-            GM_STORE_TILE(tile_at + 64u * k8 + quad, w)
+            GM_STORE_TILE2(tile_at + 64u * k8 + quad, wr, k0 + 8u * k8, gd_decode8)
         }
         barrier();
         if (working) {
@@ -872,23 +973,41 @@ void main() {
             [[unroll]] for (uint kk = 0u; kk < GM_STEP; kk += 16u) {
                 const uint at = (k0 + kk) / 8u + a_half;
                 const uint b_at = tile_at + lane_at + kk * 8u;
-                uvec4 v[GM_SUB / 8u];
-                [[unroll]] for (uint h = 0u; h < GM_SUB / 8u; h++) v[h] = xa.v[a_at[h] + at];
                 const uvec4 b0 = gm_tile[b_at], b1 = gm_tile[b_at + 4u];
                 const uvec4 b2 = gm_tile[b_at + 8u], b3 = gm_tile[b_at + 12u];
-                [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) {
+                // One row block at a time (as in the _bx GEMM): only its
+                // two X vectors are live; the B tile entries are reused.
+                // In the 16-row form this is the only block.
+                {
+                    const uvec4 v0 = xa.v[a_at[0] + at], v1 = xa.v[a_at[1] + at];
                     MatA ma;
                     MatB mb;
-                    MAT_A_OF_ROWS(ma, v[2u * i], v[2u * i + 1u], odd16)
+                    MAT_A_OF_ROWS(ma, v0, v1, odd16)
                     MAT_OF_WORDS(mb, b0)
-                    acc[i][0] = coopMatMulAdd(ma, mb, acc[i][0]);
+                    acc[0][0] = coopMatMulAdd(ma, mb, acc[0][0]);
                     MAT_OF_WORDS(mb, b1)
-                    acc[i][1] = coopMatMulAdd(ma, mb, acc[i][1]);
+                    acc[0][1] = coopMatMulAdd(ma, mb, acc[0][1]);
                     MAT_OF_WORDS(mb, b2)
-                    acc[i][2] = coopMatMulAdd(ma, mb, acc[i][2]);
+                    acc[0][2] = coopMatMulAdd(ma, mb, acc[0][2]);
                     MAT_OF_WORDS(mb, b3)
-                    acc[i][3] = coopMatMulAdd(ma, mb, acc[i][3]);
+                    acc[0][3] = coopMatMulAdd(ma, mb, acc[0][3]);
                 }
+#ifdef GM_SUB_32
+                {
+                    const uvec4 v2 = xa.v[a_at[2] + at], v3 = xa.v[a_at[3] + at];
+                    MatA ma;
+                    MatB mb;
+                    MAT_A_OF_ROWS(ma, v2, v3, odd16)
+                    MAT_OF_WORDS(mb, b0)
+                    acc[1][0] = coopMatMulAdd(ma, mb, acc[1][0]);
+                    MAT_OF_WORDS(mb, b1)
+                    acc[1][1] = coopMatMulAdd(ma, mb, acc[1][1]);
+                    MAT_OF_WORDS(mb, b2)
+                    acc[1][2] = coopMatMulAdd(ma, mb, acc[1][2]);
+                    MAT_OF_WORDS(mb, b3)
+                    acc[1][3] = coopMatMulAdd(ma, mb, acc[1][3]);
+                }
+#endif
             }
         }
     }

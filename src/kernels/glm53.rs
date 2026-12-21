@@ -3363,13 +3363,77 @@ pub fn gemm_bx_with(
             },
         );
     }
-    // Four subgroups a threadgroup for an unbatched short run over at least
-    // 8 192 Q8_0 or Q4_K weight rows: gemm_small_timing (eight calls
-    // overlapping, as a level's do; 2026-11-15), kda_v Q8_0 8192 x 4096 at
-    // 8 / 24 / 64 rows 270 / 276 / 307 -> 186 / 195 / 206 us, kda_q Q4_K
-    // 205 / 193 / 279 -> 182 / 185 / 200; narrower weights (4096 x 8192,
-    // 2048 x 4096) were 10-20% slower. The same products in the same order.
-    let sg4 = m <= 128 && n >= 8192 && l.batches == 1;
+    // The 128-row eight-subgroup _bx16 tile for an unbatched short run
+    // (ABBA vs the 256-row _bx tile and the four-subgroup _bx4 tile,
+    // 2026-12-21: bx16 wins 15 of 16 shapes at m <= 128, +6% to +31%
+    // median, and is spill-free at 231 GPRs / 448 threads against the
+    // 256-row tile's 239 / 384 with spills; the 256-row tile wins at
+    // m >= 256). The same products in the same order.
+    if m <= 128 && l.batches == 1 {
+        let name = match w.ty {
+            GgmlType::Q8_0 => Some("glm53_gemm_q8_0_bx16"),
+            GgmlType::Q4K => Some("glm53_gemm_q4_k_bx16"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            return gemm_any(ctx, pass, w, xb, y, m, n, l, name, (128, 64), 256);
+        }
+    }
+    gemm_bx_raw(ctx, pass, w, xb, y, m, n, l, false)
+}
+
+/// The raw (non-repacked) `_bx` dispatch with the four-subgroup form
+/// forced on or off (Q8_0 / Q4_K only; the other types always take the
+/// eight-subgroup form). Used by the ABBA timing test to compare the
+/// 256-row and 128-row tiles on the same shapes.
+#[cfg(test)]
+pub(crate) fn gemm_bx_with_sg4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    xb: &Tensor,
+    y: &Tensor,
+    m: usize,
+    n: usize,
+    l: GemmLayout,
+    sg4: bool,
+) -> Result<()> {
+    gemm_bx_raw(ctx, pass, w, xb, y, m, n, l, sg4)
+}
+
+/// The eight-subgroup 128-row `_bx16` dispatch (Q8_0 / Q4_K only),
+/// for the ABBA timing test against the 256-row `_bx` tile.
+#[cfg(test)]
+pub(crate) fn gemm_bx_with_bx16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    xb: &Tensor,
+    y: &Tensor,
+    m: usize,
+    n: usize,
+    l: GemmLayout,
+) -> Result<()> {
+    let name = match w.ty {
+        GgmlType::Q8_0 => "glm53_gemm_q8_0_bx16",
+        GgmlType::Q4K => "glm53_gemm_q4_k_bx16",
+        other => anyhow::bail!("no _bx16 GLM GEMM over {other:?}"),
+    };
+    gemm_any(ctx, pass, w, xb, y, m, n, l, name, (128, 64), 256)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_bx_raw(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    xb: &Tensor,
+    y: &Tensor,
+    m: usize,
+    n: usize,
+    l: GemmLayout,
+    sg4: bool,
+) -> Result<()> {
     let (name, rows, threads) = match (w.ty, sg4) {
         (GgmlType::Q8_0, false) => {
             ("glm53_gemm_q8_0_bx", GEMM_BX_ROWS, GEMM_BX_THREADS)
