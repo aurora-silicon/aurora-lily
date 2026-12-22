@@ -35,9 +35,23 @@ float g16_pfma(float a, float b, float c) {
     precise float r = fma(a, b, c);
     return r;
 }
+vec4 g16_padd4(vec4 a, vec4 b) {
+    precise vec4 r = a + b;
+    return r;
+}
+vec4 g16_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
 float g16_sum4(vec4 v) {
     precise float r = (v.x + v.y) + (v.z + v.w);
     return r;
+}
+vec4 g16_q8_u32(uint u) {
+    const uint pw = u ^ 0x80808080u;
+    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    return vec4(float(a.x), float(c.x), float(a.y), float(c.y));
 }
 float g16_reduce8(float v) {
     v = g16_padd(v, subgroupShuffleXor(v, 4u));
@@ -47,8 +61,11 @@ float g16_reduce8(float v) {
 }
 
 // ---------------------------------------------------------------------------
-// Q5_K GEMV: 8 lanes/row (4 rows/subgroup, 256 threads/WG) across all m=1..4,
-// exact normal FP16 decode (0x6400 | q - 1024.0) into F32 FMAs.
+// Q5_K GEMV: 128 threads/WG (4 subgroups), 8 lanes/row, 2 weight rows/thread
+// (8 rows/subgroup = 32 rows/WG) across all m=1..4. Decodes exact normal FP16
+// codes (0x6400 | q - 1024.0), processes lo (c=0..3) completely before hi
+// (c=0..3) to avoid holding lo_v and hi_v live simultaneously, and factors
+// d_sc / -dm_mn out per 32-value sub-block using vec4 accumulators + g16_sum4.
 // Buffers: 0 x, 1-4 W, 5-8 y. Params: 9 K, 10 m, 11 row_bytes, 12-15 rows
 // of each set (0: unused), 16 x_group, 17 x_row_stride, 18 y_row_stride.
 // ---------------------------------------------------------------------------
@@ -103,14 +120,12 @@ void main() {
     for (uint b = 0u; b < nb; b++) {
         const uint blk = 11u * b;
         float d_sc0[2], dm_mn0[2], d_sc1[2], dm_mn1[2];
-        uvec4 lo_v[2], hi_v[2];
+        uvec4 qs[2], hb[2];
         const uint64_t w_rows[2] = uint64_t[2](w_row0, w_row1);
         [[unroll]] for (uint r = 0u; r < 2u; r++) {
             const uvec4 hd = U32x4(w_rows[r]).v[blk];
-            const uvec4 qs = U32x4(w_rows[r]).v[blk + 3u + 2u * pg + h];
-            const uvec4 hb = U32x4(w_rows[r]).v[blk + 1u + h] >> j0;
-            lo_v[r] = (qs & 0x0f0f0f0fu) | ((hb << 4u) & 0x10101010u);
-            hi_v[r] = ((qs >> 4u) & 0x0f0f0f0fu) | ((hb << 3u) & 0x10101010u);
+            qs[r] = U32x4(w_rows[r]).v[blk + 3u + 2u * pg + h];
+            hb[r] = U32x4(w_rows[r]).v[blk + 1u + h] >> j0;
             const uint a = hd.y >> ssh, bb = hd.z >> ssh, cc = hd.w >> ssh;
             const uint scales = hi_sc ? (cc & 0x0f0fu) | ((a >> 2u) & 0x3030u) : a & 0x3f3fu;
             const uint mins = hi_sc ? ((cc >> 4u) & 0x0f0fu) | ((bb >> 2u) & 0x3030u) : bb & 0x3f3fu;
@@ -122,57 +137,70 @@ void main() {
             dm_mn1[r] = g16_pmul(dm, float(mins >> 8u));
         }
         const uint64_t xb_ptr = x_base + uint64_t(b) * 1024u;
-        float blk0[GEMV_M], blk1[GEMV_M];
-        [[unroll]] for (uint i = 0u; i < GEMV_M; i++) { blk0[i] = 0.0; blk1[i] = 0.0; }
+        vec4 qacc0[GEMV_M], qacc1[GEMV_M], sx[GEMV_M];
+        // Low half (elements 0..32).
+        [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
+            qacc0[i] = vec4(0.0);
+            qacc1[i] = vec4(0.0);
+            sx[i] = vec4(0.0);
+        }
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             vec4 xa[GEMV_M];
-            [[unroll]] for (uint i = 0u; i < GEMV_M; i++) xa[i] = F32x4(xb_ptr).v[i * x_stride_v4 + c];
+            [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
+                xa[i] = F32x4(xb_ptr).v[i * x_stride_v4 + c];
+                sx[i] = g16_padd4(sx[i], xa[i]);
+            }
             {
-                const uint lw = lo_v[0][c];
+                const uint lw = (qs[0][c] & 0x0f0f0f0fu) | ((hb[0][c] << 4u) & 0x10101010u);
                 const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (lw & 0x001f001fu))) - f16vec2(1024.0);
                 const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | ((lw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                const vec4 wl = fma(vec4(d_sc0[0]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[0]));
-                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
-                    blk0[i] = g16_pfma(wl.x, xa[i].x, blk0[i]); blk0[i] = g16_pfma(wl.y, xa[i].y, blk0[i]);
-                    blk0[i] = g16_pfma(wl.z, xa[i].z, blk0[i]); blk0[i] = g16_pfma(wl.w, xa[i].w, blk0[i]);
-                }
+                const vec4 wl = vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y));
+                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) qacc0[i] = g16_pfma4(wl, xa[i], qacc0[i]);
             }
             {
-                const uint lw = lo_v[1][c];
+                const uint lw = (qs[1][c] & 0x0f0f0f0fu) | ((hb[1][c] << 4u) & 0x10101010u);
                 const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (lw & 0x001f001fu))) - f16vec2(1024.0);
                 const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | ((lw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                const vec4 wl = fma(vec4(d_sc0[1]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[1]));
-                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
-                    blk1[i] = g16_pfma(wl.x, xa[i].x, blk1[i]); blk1[i] = g16_pfma(wl.y, xa[i].y, blk1[i]);
-                    blk1[i] = g16_pfma(wl.z, xa[i].z, blk1[i]); blk1[i] = g16_pfma(wl.w, xa[i].w, blk1[i]);
-                }
-            }
-            vec4 xb[GEMV_M];
-            [[unroll]] for (uint i = 0u; i < GEMV_M; i++) xb[i] = F32x4(xb_ptr).v[i * x_stride_v4 + 8u + c];
-            {
-                const uint hw = hi_v[0][c];
-                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x64006400u | (hw & 0x001f001fu))) - f16vec2(1024.0);
-                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x64006400u | ((hw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                const vec4 wh = fma(vec4(d_sc1[0]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[0]));
-                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
-                    blk0[i] = g16_pfma(wh.x, xb[i].x, blk0[i]); blk0[i] = g16_pfma(wh.y, xb[i].y, blk0[i]);
-                    blk0[i] = g16_pfma(wh.z, xb[i].z, blk0[i]); blk0[i] = g16_pfma(wh.w, xb[i].w, blk0[i]);
-                }
-            }
-            {
-                const uint hw = hi_v[1][c];
-                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x64006400u | (hw & 0x001f001fu))) - f16vec2(1024.0);
-                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x64006400u | ((hw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                const vec4 wh = fma(vec4(d_sc1[1]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[1]));
-                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
-                    blk1[i] = g16_pfma(wh.x, xb[i].x, blk1[i]); blk1[i] = g16_pfma(wh.y, xb[i].y, blk1[i]);
-                    blk1[i] = g16_pfma(wh.z, xb[i].z, blk1[i]); blk1[i] = g16_pfma(wh.w, xb[i].w, blk1[i]);
-                }
+                const vec4 wl = vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y));
+                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) qacc1[i] = g16_pfma4(wl, xa[i], qacc1[i]);
             }
         }
         [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
-            acc0[i] = g16_padd(acc0[i], blk0[i]);
-            acc1[i] = g16_padd(acc1[i], blk1[i]);
+            const float sx_s = g16_sum4(sx[i]);
+            acc0[i] = g16_pfma(d_sc0[0], g16_sum4(qacc0[i]), g16_pfma(-dm_mn0[0], sx_s, acc0[i]));
+            acc1[i] = g16_pfma(d_sc0[1], g16_sum4(qacc1[i]), g16_pfma(-dm_mn0[1], sx_s, acc1[i]));
+        }
+        // High half (elements 32..64).
+        [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
+            qacc0[i] = vec4(0.0);
+            qacc1[i] = vec4(0.0);
+            sx[i] = vec4(0.0);
+        }
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            vec4 xb[GEMV_M];
+            [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
+                xb[i] = F32x4(xb_ptr).v[i * x_stride_v4 + 8u + c];
+                sx[i] = g16_padd4(sx[i], xb[i]);
+            }
+            {
+                const uint hw = ((qs[0][c] >> 4u) & 0x0f0f0f0fu) | ((hb[0][c] << 3u) & 0x10101010u);
+                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x64006400u | (hw & 0x001f001fu))) - f16vec2(1024.0);
+                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x64006400u | ((hw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+                const vec4 wh = vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y));
+                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) qacc0[i] = g16_pfma4(wh, xb[i], qacc0[i]);
+            }
+            {
+                const uint hw = ((qs[1][c] >> 4u) & 0x0f0f0f0fu) | ((hb[1][c] << 3u) & 0x10101010u);
+                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x64006400u | (hw & 0x001f001fu))) - f16vec2(1024.0);
+                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x64006400u | ((hw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+                const vec4 wh = vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y));
+                [[unroll]] for (uint i = 0u; i < GEMV_M; i++) qacc1[i] = g16_pfma4(wh, xb[i], qacc1[i]);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < GEMV_M; i++) {
+            const float sx_s = g16_sum4(sx[i]);
+            acc0[i] = g16_pfma(d_sc1[0], g16_sum4(qacc0[i]), g16_pfma(-dm_mn1[0], sx_s, acc0[i]));
+            acc1[i] = g16_pfma(d_sc1[1], g16_sum4(qacc1[i]), g16_pfma(-dm_mn1[1], sx_s, acc1[i]));
         }
     }
     const uint64_t Y = arg(5u + set);
@@ -196,9 +224,11 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// Q4_K GEMV: 8 lanes/row (4 rows/subgroup, 256 threads/WG) across all m=1..4,
-// exact normal FP16 decode (low: 0x6400 | lo - 1024, high: 0x5400 | (hi << 4)
-// - 64, saving the shift-by-4) into F32 FMAs.
+// Q4_K GEMV: 128 threads/WG (4 subgroups), 8 lanes/row, 4 weight rows/thread
+// (16 rows/subgroup = 64 rows/WG) across all m=1..4. Uses 4x U32x4 weight
+// loads, exact normal FP16 decode (low: 0x6400 | lo - 1024, high: 0x5400 |
+// (hi << 4) - 64), and factors d_sc / -dm_mn out per 32-value sub-block using
+// vec4 accumulators + g16_sum4 (sharing sum(x) across all 4 weight rows).
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_g16_gemv_q4_k_m1)
 #define GEMV4_M 1u
@@ -254,13 +284,73 @@ void main() {
     [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
         acc0[i] = 0.0; acc1[i] = 0.0; acc2[i] = 0.0; acc3[i] = 0.0;
     }
+#define GEMV4_CHUNK(I0, CNT) \
+        { \
+            vec4 qacc[4][CNT]; \
+            vec4 sx[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) sx[k] = vec4(0.0); \
+            [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint c = 0u; c < 4u; c++) { \
+                vec4 xa[CNT]; \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    xa[k] = F32x4(xb_ptr).v[((I0) + k) * x_stride_v4 + c]; \
+                    sx[k] = g16_padd4(sx[k], xa[k]); \
+                } \
+                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                    const uint w = qs[r][c]; \
+                    const uint w8 = w >> 8u; \
+                    const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0); \
+                    const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0); \
+                    const vec4 wl = vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)); \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = g16_pfma4(wl, xa[k], qacc[r][k]); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                const uint i = (I0) + k; \
+                const float sx_s = g16_sum4(sx[k]); \
+                acc0[i] = g16_pfma(d_sc0[0], g16_sum4(qacc[0][k]), g16_pfma(-dm_mn0[0], sx_s, acc0[i])); \
+                acc1[i] = g16_pfma(d_sc0[1], g16_sum4(qacc[1][k]), g16_pfma(-dm_mn0[1], sx_s, acc1[i])); \
+                acc2[i] = g16_pfma(d_sc0[2], g16_sum4(qacc[2][k]), g16_pfma(-dm_mn0[2], sx_s, acc2[i])); \
+                acc3[i] = g16_pfma(d_sc0[3], g16_sum4(qacc[3][k]), g16_pfma(-dm_mn0[3], sx_s, acc3[i])); \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) sx[k] = vec4(0.0); \
+            [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint c = 0u; c < 4u; c++) { \
+                vec4 xb[CNT]; \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    xb[k] = F32x4(xb_ptr).v[((I0) + k) * x_stride_v4 + 8u + c]; \
+                    sx[k] = g16_padd4(sx[k], xb[k]); \
+                } \
+                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                    const uint w = qs[r][c]; \
+                    const uint w8 = w >> 8u; \
+                    const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0); \
+                    const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0); \
+                    const vec4 wh = vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)); \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = g16_pfma4(wh, xb[k], qacc[r][k]); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                const uint i = (I0) + k; \
+                const float sx_s = g16_sum4(sx[k]); \
+                acc0[i] = g16_pfma(d_sc1[0], g16_sum4(qacc[0][k]), g16_pfma(-dm_mn1[0], sx_s, acc0[i])); \
+                acc1[i] = g16_pfma(d_sc1[1], g16_sum4(qacc[1][k]), g16_pfma(-dm_mn1[1], sx_s, acc1[i])); \
+                acc2[i] = g16_pfma(d_sc1[2], g16_sum4(qacc[2][k]), g16_pfma(-dm_mn1[2], sx_s, acc2[i])); \
+                acc3[i] = g16_pfma(d_sc1[3], g16_sum4(qacc[3][k]), g16_pfma(-dm_mn1[3], sx_s, acc3[i])); \
+            } \
+        }
     for (uint b = 0u; b < nb; b++) {
         const uint blk = 9u * b;
-        const uint qs_off = (blk + 1u + 2u * pg + h) * 4u;
+        uvec4 qs[4];
         float d_sc0[4], dm_mn0[4], d_sc1[4], dm_mn1[4];
         const uint64_t w_rows[4] = uint64_t[4](w_row0, w_row1, w_row2, w_row3);
         [[unroll]] for (uint r = 0u; r < 4u; r++) {
             const uvec4 hd = U32x4(w_rows[r]).v[blk];
+            qs[r] = U32x4(w_rows[r]).v[blk + 1u + 2u * pg + h];
             const uint a = hd.y >> ssh, bb = hd.z >> ssh, cc = hd.w >> ssh;
             const uint scales = hi_sc ? (cc & 0x0f0fu) | ((a >> 2u) & 0x3030u) : a & 0x3f3fu;
             const uint mins = hi_sc ? ((cc >> 4u) & 0x0f0fu) | ((bb >> 2u) & 0x3030u) : bb & 0x3f3fu;
@@ -271,128 +361,17 @@ void main() {
             dm_mn1[r] = g16_pmul(dm, float(mins >> 8u));
         }
         const uint64_t xb_ptr = x_base + uint64_t(b) * 1024u;
-        float blk0[GEMV4_M], blk1[GEMV4_M], blk2[GEMV4_M], blk3[GEMV4_M];
-        [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-            blk0[i] = 0.0; blk1[i] = 0.0; blk2[i] = 0.0; blk3[i] = 0.0;
-        }
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            const uint wc0 = U32(w_row0).v[qs_off + c];
-            const uint wc1 = U32(w_row1).v[qs_off + c];
-            const uint wc2 = U32(w_row2).v[qs_off + c];
-            const uint wc3 = U32(w_row3).v[qs_off + c];
-            const uint wc[4] = uint[4](wc0, wc1, wc2, wc3);
-            vec4 xa[GEMV4_M];
-            [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                xa[i] = F32x4(xb_ptr).v[i * x_stride_v4 + c];
-            }
-            {
-                const uint w = wc[0]; const uint w8 = w >> 8u;
-                const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
-                const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
-                const vec4 wl = fma(vec4(d_sc0[0]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[0]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk0[i] = g16_pfma(wl.x, xa[i].x, blk0[i]);
-                    blk0[i] = g16_pfma(wl.y, xa[i].y, blk0[i]);
-                    blk0[i] = g16_pfma(wl.z, xa[i].z, blk0[i]);
-                    blk0[i] = g16_pfma(wl.w, xa[i].w, blk0[i]);
-                }
-            }
-            {
-                const uint w = wc[1]; const uint w8 = w >> 8u;
-                const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
-                const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
-                const vec4 wl = fma(vec4(d_sc0[1]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[1]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk1[i] = g16_pfma(wl.x, xa[i].x, blk1[i]);
-                    blk1[i] = g16_pfma(wl.y, xa[i].y, blk1[i]);
-                    blk1[i] = g16_pfma(wl.z, xa[i].z, blk1[i]);
-                    blk1[i] = g16_pfma(wl.w, xa[i].w, blk1[i]);
-                }
-            }
-            {
-                const uint w = wc[2]; const uint w8 = w >> 8u;
-                const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
-                const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
-                const vec4 wl = fma(vec4(d_sc0[2]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[2]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk2[i] = g16_pfma(wl.x, xa[i].x, blk2[i]);
-                    blk2[i] = g16_pfma(wl.y, xa[i].y, blk2[i]);
-                    blk2[i] = g16_pfma(wl.z, xa[i].z, blk2[i]);
-                    blk2[i] = g16_pfma(wl.w, xa[i].w, blk2[i]);
-                }
-            }
-            {
-                const uint w = wc[3]; const uint w8 = w >> 8u;
-                const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
-                const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
-                const vec4 wl = fma(vec4(d_sc0[3]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[3]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk3[i] = g16_pfma(wl.x, xa[i].x, blk3[i]);
-                    blk3[i] = g16_pfma(wl.y, xa[i].y, blk3[i]);
-                    blk3[i] = g16_pfma(wl.z, xa[i].z, blk3[i]);
-                    blk3[i] = g16_pfma(wl.w, xa[i].w, blk3[i]);
-                }
-            }
-            vec4 xb[GEMV4_M];
-            [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                xb[i] = F32x4(xb_ptr).v[i * x_stride_v4 + 8u + c];
-            }
-            {
-                const uint w = wc[0]; const uint w8 = w >> 8u;
-                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
-                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
-                const vec4 wh = fma(vec4(d_sc1[0]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[0]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk0[i] = g16_pfma(wh.x, xb[i].x, blk0[i]);
-                    blk0[i] = g16_pfma(wh.y, xb[i].y, blk0[i]);
-                    blk0[i] = g16_pfma(wh.z, xb[i].z, blk0[i]);
-                    blk0[i] = g16_pfma(wh.w, xb[i].w, blk0[i]);
-                }
-            }
-            {
-                const uint w = wc[1]; const uint w8 = w >> 8u;
-                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
-                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
-                const vec4 wh = fma(vec4(d_sc1[1]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[1]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk1[i] = g16_pfma(wh.x, xb[i].x, blk1[i]);
-                    blk1[i] = g16_pfma(wh.y, xb[i].y, blk1[i]);
-                    blk1[i] = g16_pfma(wh.z, xb[i].z, blk1[i]);
-                    blk1[i] = g16_pfma(wh.w, xb[i].w, blk1[i]);
-                }
-            }
-            {
-                const uint w = wc[2]; const uint w8 = w >> 8u;
-                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
-                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
-                const vec4 wh = fma(vec4(d_sc1[2]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[2]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk2[i] = g16_pfma(wh.x, xb[i].x, blk2[i]);
-                    blk2[i] = g16_pfma(wh.y, xb[i].y, blk2[i]);
-                    blk2[i] = g16_pfma(wh.z, xb[i].z, blk2[i]);
-                    blk2[i] = g16_pfma(wh.w, xb[i].w, blk2[i]);
-                }
-            }
-            {
-                const uint w = wc[3]; const uint w8 = w >> 8u;
-                const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
-                const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
-                const vec4 wh = fma(vec4(d_sc1[3]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[3]));
-                [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-                    blk3[i] = g16_pfma(wh.x, xb[i].x, blk3[i]);
-                    blk3[i] = g16_pfma(wh.y, xb[i].y, blk3[i]);
-                    blk3[i] = g16_pfma(wh.z, xb[i].z, blk3[i]);
-                    blk3[i] = g16_pfma(wh.w, xb[i].w, blk3[i]);
-                }
-            }
-        }
-        [[unroll]] for (uint i = 0u; i < GEMV4_M; i++) {
-            acc0[i] = g16_padd(acc0[i], blk0[i]);
-            acc1[i] = g16_padd(acc1[i], blk1[i]);
-            acc2[i] = g16_padd(acc2[i], blk2[i]);
-            acc3[i] = g16_padd(acc3[i], blk3[i]);
-        }
+#if defined(KERNEL_g16_gemv_q4_k_m1) || defined(KERNEL_g16_gemv_q4_k_m2)
+        GEMV4_CHUNK(0u, GEMV4_M)
+#elif defined(KERNEL_g16_gemv_q4_k_m3)
+        GEMV4_CHUNK(0u, 2u)
+        GEMV4_CHUNK(2u, 1u)
+#else
+        GEMV4_CHUNK(0u, 2u)
+        GEMV4_CHUNK(2u, 2u)
+#endif
     }
+#undef GEMV4_CHUNK
     const uint64_t Y = arg(5u + set);
     const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
     float o0[GEMV4_M], o1[GEMV4_M], o2[GEMV4_M], o3[GEMV4_M];
@@ -424,10 +403,11 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// Q8_0 GEMV: 8 lanes/row (4 rows/subgroup, 256 threads/WG) across all m=1..4.
-// Uses 8-byte u16vec4 loads, exact normal FP16 biased-byte decoding
-// ((0x6400 | (byte ^ 0x80)) - 1152.0 = exact int8), and a subgroup-uniform
-// loop bound so partial tail blocks (K % 256 != 0) reconverge before reduce.
+// Q8_0 GEMV: 128 threads/WG (4 subgroups), 8 lanes/row, 2 weight rows/thread
+// (8 rows/subgroup = 32 rows/WG) across all m=1..4. Uses 8-byte u16vec4 loads,
+// exact normal FP16 biased-byte decoding, vec4 accumulators scaled once per
+// 32-element block, and a subgroup-uniform loop bound so partial tail blocks
+// (K % 256 != 0) reconverge before reduce.
 // Requires K >= 1024, K % 32 == 0.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_g16_gemv_q8_0_m1)
@@ -483,57 +463,33 @@ void main() {
             const float d0 = glm53_h2f(uint(U16(b0).v[0]));
             const float d1 = glm53_h2f(uint(U16(b1).v[0]));
             const uint64_t xt = x_base + uint64_t(t) * 128u;
+            vec4 s0[GEMV8_M], s1[GEMV8_M];
+            [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) { s0[i] = vec4(0.0); s1[i] = vec4(0.0); }
             [[unroll]] for (uint g = 0u; g < 4u; g++) {
                 const u16vec4 p0 = G16Q8Pairs(b0 + 2u).v[g];
                 const u16vec4 p1 = G16Q8Pairs(b1 + 2u).v[g];
                 {
-                    vec4 x0[GEMV8_M];
-                    [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) x0[i] = F32x4(xt).v[i * x_stride_v4 + 2u * g];
-                    {
-                        const uint pw = pack32(p0.xy) ^ 0x80808080u;
-                        const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const vec4 dw = vec4(d0) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-                        [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
-                            acc0[i] = g16_pfma(dw.x, x0[i].x, acc0[i]); acc0[i] = g16_pfma(dw.y, x0[i].y, acc0[i]);
-                            acc0[i] = g16_pfma(dw.z, x0[i].z, acc0[i]); acc0[i] = g16_pfma(dw.w, x0[i].w, acc0[i]);
-                        }
-                    }
-                    {
-                        const uint pw = pack32(p1.xy) ^ 0x80808080u;
-                        const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const vec4 dw = vec4(d1) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-                        [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
-                            acc1[i] = g16_pfma(dw.x, x0[i].x, acc1[i]); acc1[i] = g16_pfma(dw.y, x0[i].y, acc1[i]);
-                            acc1[i] = g16_pfma(dw.z, x0[i].z, acc1[i]); acc1[i] = g16_pfma(dw.w, x0[i].w, acc1[i]);
-                        }
+                    const vec4 q0 = g16_q8_u32(pack32(p0.xy));
+                    const vec4 q1 = g16_q8_u32(pack32(p1.xy));
+                    [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
+                        const vec4 x0 = F32x4(xt).v[i * x_stride_v4 + 2u * g];
+                        s0[i] = g16_pfma4(q0, x0, s0[i]);
+                        s1[i] = g16_pfma4(q1, x0, s1[i]);
                     }
                 }
                 {
-                    vec4 x1[GEMV8_M];
-                    [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) x1[i] = F32x4(xt).v[i * x_stride_v4 + 2u * g + 1u];
-                    {
-                        const uint pw = pack32(p0.zw) ^ 0x80808080u;
-                        const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const vec4 dw = vec4(d0) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-                        [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
-                            acc0[i] = g16_pfma(dw.x, x1[i].x, acc0[i]); acc0[i] = g16_pfma(dw.y, x1[i].y, acc0[i]);
-                            acc0[i] = g16_pfma(dw.z, x1[i].z, acc0[i]); acc0[i] = g16_pfma(dw.w, x1[i].w, acc0[i]);
-                        }
-                    }
-                    {
-                        const uint pw = pack32(p1.zw) ^ 0x80808080u;
-                        const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                        const vec4 dw = vec4(d1) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-                        [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
-                            acc1[i] = g16_pfma(dw.x, x1[i].x, acc1[i]); acc1[i] = g16_pfma(dw.y, x1[i].y, acc1[i]);
-                            acc1[i] = g16_pfma(dw.z, x1[i].z, acc1[i]); acc1[i] = g16_pfma(dw.w, x1[i].w, acc1[i]);
-                        }
+                    const vec4 q0 = g16_q8_u32(pack32(p0.zw));
+                    const vec4 q1 = g16_q8_u32(pack32(p1.zw));
+                    [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
+                        const vec4 x1 = F32x4(xt).v[i * x_stride_v4 + 2u * g + 1u];
+                        s0[i] = g16_pfma4(q0, x1, s0[i]);
+                        s1[i] = g16_pfma4(q1, x1, s1[i]);
                     }
                 }
+            }
+            [[unroll]] for (uint i = 0u; i < GEMV8_M; i++) {
+                acc0[i] = g16_pfma(d0, g16_sum4(s0[i]), acc0[i]);
+                acc1[i] = g16_pfma(d1, g16_sum4(s1[i]), acc1[i]);
             }
         }
     }
@@ -591,31 +547,22 @@ void main() {
 #elif defined(KERNEL_g16_gemv_q8_0_r4_m5)
 #define GEMV8W_M 5u
 #define GEMV8W_R 4u
-#define GEMV8W_C 8u
+#define GEMV8W_C 2u
 #elif defined(KERNEL_g16_gemv_q8_0_r4_m6)
 #define GEMV8W_M 6u
 #define GEMV8W_R 4u
-#define GEMV8W_C 8u
+#define GEMV8W_C 2u
 #elif defined(KERNEL_g16_gemv_q8_0_r4_m7)
 #define GEMV8W_M 7u
 #define GEMV8W_R 4u
-#define GEMV8W_C 8u
+#define GEMV8W_C 2u
 #elif defined(KERNEL_g16_gemv_q8_0_r4_m8)
 #define GEMV8W_M 8u
 #define GEMV8W_R 4u
-#define GEMV8W_C 8u
+#define GEMV8W_C 2u
 #endif
 #ifdef GEMV8W_M
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G16Q8WPairs { u16vec4 v[]; };
-
-// Four int8 codes (the bytes of `pw`) times the block scale d, in
-// activation order (bytes 0, 1, 2, 3).
-vec4 g16_q8_dw(uint pw, float d) {
-    pw ^= 0x80808080u;
-    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
-    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-    return vec4(d) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-}
 
 void main() {
     const uint64_t X = arg(0);
@@ -662,38 +609,56 @@ void main() {
                 d[r] = glm53_h2f(uint(U16(w_rows[r] + uint64_t(t) * 34u).v[0]));
             }
             const uint64_t xt = x_base + uint64_t(t) * 128u;
-            [[unroll]] for (uint g = 0u; g < 4u; g++) {
-                u16vec4 p[GEMV8W_R];
-                [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
-                    p[r] = G16Q8WPairs(w_rows[r] + uint64_t(t) * 34u + 2u).v[g];
-                }
-                // Values 8g..8g+3 of the block (h = 0), then 8g+4..8g+7.
-                [[unroll]] for (uint h = 0u; h < 2u; h++) {
-                    [[unroll]] for (uint i0 = 0u; i0 < GEMV8W_M; i0 += GEMV8W_C) {
-                        vec4 xv[GEMV8W_C];
-                        [[unroll]] for (uint k = 0u; k < GEMV8W_C; k++) {
-                            if (i0 + k < GEMV8W_M) xv[k] = F32x4(xt).v[(i0 + k) * x_stride_v4 + 2u * g + h];
-                        }
-                        // After the activation loads, as in g16_gemv_q8_0_m1..4
-                        // (the same weights for every chunk).
-                        vec4 dw[GEMV8W_R];
-                        [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
-                            dw[r] = g16_q8_dw(h == 0u ? pack32(p[r].xy) : pack32(p[r].zw), d[r]);
-                        }
-                        [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) {
-                            [[unroll]] for (uint k = 0u; k < GEMV8W_C; k++) {
-                                if (i0 + k < GEMV8W_M) {
-                                    const uint i = i0 + k;
-                                    acc[r][i] = g16_pfma(dw[r].x, xv[k].x, acc[r][i]);
-                                    acc[r][i] = g16_pfma(dw[r].y, xv[k].y, acc[r][i]);
-                                    acc[r][i] = g16_pfma(dw[r].z, xv[k].z, acc[r][i]);
-                                    acc[r][i] = g16_pfma(dw[r].w, xv[k].w, acc[r][i]);
-                                }
-                            }
-                        }
-                    }
-                }
+#define GEMV8W_CHUNK(I0, CNT) \
+            { \
+                vec4 s[GEMV8W_R][CNT]; \
+                [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) { \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) s[r][k] = vec4(0.0); \
+                } \
+                [[unroll]] for (uint g = 0u; g < 4u; g++) { \
+                    u16vec4 p[GEMV8W_R]; \
+                    [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) { \
+                        p[r] = G16Q8WPairs(w_rows[r] + uint64_t(t) * 34u + 2u).v[g]; \
+                    } \
+                    [[unroll]] for (uint h = 0u; h < 2u; h++) { \
+                        vec4 q[GEMV8W_R]; \
+                        [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) { \
+                            q[r] = g16_q8_u32(h == 0u ? pack32(p[r].xy) : pack32(p[r].zw)); \
+                        } \
+                        [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                            const vec4 xv = F32x4(xt).v[((I0) + k) * x_stride_v4 + 2u * g + h]; \
+                            [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) { \
+                                s[r][k] = g16_pfma4(q[r], xv, s[r][k]); \
+                            } \
+                        } \
+                    } \
+                } \
+                [[unroll]] for (uint r = 0u; r < GEMV8W_R; r++) { \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        acc[r][(I0) + k] = g16_pfma(d[r], g16_sum4(s[r][k]), acc[r][(I0) + k]); \
+                    } \
+                } \
             }
+#if defined(KERNEL_g16_gemv_q8_0_m5) || defined(KERNEL_g16_gemv_q8_0_m6) || \
+    defined(KERNEL_g16_gemv_q8_0_m7) || defined(KERNEL_g16_gemv_q8_0_m8)
+            GEMV8W_CHUNK(0u, 4u)
+            GEMV8W_CHUNK(4u, GEMV8W_M - 4u)
+#else
+            GEMV8W_CHUNK(0u, 2u)
+            GEMV8W_CHUNK(2u, 2u)
+#if defined(KERNEL_g16_gemv_q8_0_r4_m5)
+            GEMV8W_CHUNK(4u, 1u)
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m6)
+            GEMV8W_CHUNK(4u, 2u)
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m7)
+            GEMV8W_CHUNK(4u, 2u)
+            GEMV8W_CHUNK(6u, 1u)
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m8)
+            GEMV8W_CHUNK(4u, 2u)
+            GEMV8W_CHUNK(6u, 2u)
+#endif
+#endif
+#undef GEMV8W_CHUNK
         }
     }
     const uint64_t Y = arg(5u + set);
@@ -714,9 +679,10 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// Q6_K GEMV: 8 lanes/row (4 rows/subgroup, 256 threads/WG) across all m=1..4.
-// Uses 8-byte u16vec4 loads and exact normal FP16 biased 6-bit decoding
-// ((0x6400 | q) - 1056.0 = exact q - 32) into F32 FMAs.
+// Q6_K GEMV: 128 threads/WG (4 subgroups), 8 lanes/row, 2 weight rows/thread
+// (8 rows/subgroup = 32 rows/WG) across all m=1..4. Uses 8-byte u16vec4 loads,
+// exact normal FP16 biased 6-bit decoding ((0x6400 | q) - 1056.0 = exact q - 32),
+// and factors s0/s1 out of the inner dot loop using vec4 accumulators + g16_sum4.
 // Requires K % 256 == 0.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_g16_gemv_q6_k_m1)
@@ -782,67 +748,52 @@ void main() {
         const uint64_t ql1 = b1 + 64u * n_half + 32u * (q_sub & 1u);
         const uint64_t qh1 = b1 + 128u + 32u * n_half;
         const uint64_t xt = x_base + uint64_t(b_idx) * 1024u;
-        float blk0[GEMV6_M], blk1[GEMV6_M];
-        [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) { blk0[i] = 0.0; blk1[i] = 0.0; }
-        [[unroll]] for (uint g = 0u; g < 4u; g++) {
-            const float sc0 = (g < 2u) ? s0_0 : s1_0;
-            const float sc1 = (g < 2u) ? s0_1 : s1_1;
-            const u16vec4 lo0 = G16Q6Pairs(ql0).v[g];
-            const u16vec4 hi0 = G16Q6Pairs(qh0).v[g];
-            const u16vec4 lo1 = G16Q6Pairs(ql1).v[g];
-            const u16vec4 hi1 = G16Q6Pairs(qh1).v[g];
-            {
-                vec4 x0[GEMV6_M];
-                [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) x0[i] = F32x4(xt).v[i * x_stride_v4 + 2u * g];
+        [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
+            vec4 q0[GEMV6_M], q1[GEMV6_M];
+            [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) { q0[i] = vec4(0.0); q1[i] = vec4(0.0); }
+            [[unroll]] for (uint g_i = 0u; g_i < 2u; g_i++) {
+                const uint g = 2u * sb + g_i;
+                const u16vec4 lo0 = G16Q6Pairs(ql0).v[g];
+                const u16vec4 hi0 = G16Q6Pairs(qh0).v[g];
+                const u16vec4 lo1 = G16Q6Pairs(ql1).v[g];
+                const u16vec4 hi1 = G16Q6Pairs(qh1).v[g];
                 {
-                    const uint q = ((pack32(lo0.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi0.xy) >> hshift) & 0x03030303u) << 4u);
-                    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (q & 0x003f003fu))) - f16vec2(1056.0);
-                    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((q >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                    const vec4 dw = vec4(sc0) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+                    const uint q_0 = ((pack32(lo0.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi0.xy) >> hshift) & 0x03030303u) << 4u);
+                    const f16vec2 a0 = uint16BitsToFloat16(unpack16(0x64006400u | (q_0 & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 c0 = uint16BitsToFloat16(unpack16(0x64006400u | ((q_0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+                    const vec4 w0 = vec4(float(a0.x), float(c0.x), float(a0.y), float(c0.y));
+                    const uint q_1 = ((pack32(lo1.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi1.xy) >> hshift) & 0x03030303u) << 4u);
+                    const f16vec2 a1 = uint16BitsToFloat16(unpack16(0x64006400u | (q_1 & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 c1 = uint16BitsToFloat16(unpack16(0x64006400u | ((q_1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+                    const vec4 w1 = vec4(float(a1.x), float(c1.x), float(a1.y), float(c1.y));
                     [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
-                        blk0[i] = g16_pfma(dw.x, x0[i].x, blk0[i]); blk0[i] = g16_pfma(dw.y, x0[i].y, blk0[i]);
-                        blk0[i] = g16_pfma(dw.z, x0[i].z, blk0[i]); blk0[i] = g16_pfma(dw.w, x0[i].w, blk0[i]);
+                        const vec4 x0 = F32x4(xt).v[i * x_stride_v4 + 2u * g];
+                        q0[i] = g16_pfma4(w0, x0, q0[i]);
+                        q1[i] = g16_pfma4(w1, x0, q1[i]);
                     }
                 }
                 {
-                    const uint q = ((pack32(lo1.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi1.xy) >> hshift) & 0x03030303u) << 4u);
-                    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (q & 0x003f003fu))) - f16vec2(1056.0);
-                    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((q >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                    const vec4 dw = vec4(sc1) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+                    const uint q_0 = ((pack32(lo0.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi0.zw) >> hshift) & 0x03030303u) << 4u);
+                    const f16vec2 a0 = uint16BitsToFloat16(unpack16(0x64006400u | (q_0 & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 c0 = uint16BitsToFloat16(unpack16(0x64006400u | ((q_0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+                    const vec4 w0 = vec4(float(a0.x), float(c0.x), float(a0.y), float(c0.y));
+                    const uint q_1 = ((pack32(lo1.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi1.zw) >> hshift) & 0x03030303u) << 4u);
+                    const f16vec2 a1 = uint16BitsToFloat16(unpack16(0x64006400u | (q_1 & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 c1 = uint16BitsToFloat16(unpack16(0x64006400u | ((q_1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+                    const vec4 w1 = vec4(float(a1.x), float(c1.x), float(a1.y), float(c1.y));
                     [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
-                        blk1[i] = g16_pfma(dw.x, x0[i].x, blk1[i]); blk1[i] = g16_pfma(dw.y, x0[i].y, blk1[i]);
-                        blk1[i] = g16_pfma(dw.z, x0[i].z, blk1[i]); blk1[i] = g16_pfma(dw.w, x0[i].w, blk1[i]);
-                    }
-                }
-            }
-            {
-                vec4 x1[GEMV6_M];
-                [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) x1[i] = F32x4(xt).v[i * x_stride_v4 + 2u * g + 1u];
-                {
-                    const uint q = ((pack32(lo0.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi0.zw) >> hshift) & 0x03030303u) << 4u);
-                    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (q & 0x003f003fu))) - f16vec2(1056.0);
-                    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((q >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                    const vec4 dw = vec4(sc0) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-                    [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
-                        blk0[i] = g16_pfma(dw.x, x1[i].x, blk0[i]); blk0[i] = g16_pfma(dw.y, x1[i].y, blk0[i]);
-                        blk0[i] = g16_pfma(dw.z, x1[i].z, blk0[i]); blk0[i] = g16_pfma(dw.w, x1[i].w, blk0[i]);
-                    }
-                }
-                {
-                    const uint q = ((pack32(lo1.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi1.zw) >> hshift) & 0x03030303u) << 4u);
-                    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (q & 0x003f003fu))) - f16vec2(1056.0);
-                    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((q >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                    const vec4 dw = vec4(sc1) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-                    [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
-                        blk1[i] = g16_pfma(dw.x, x1[i].x, blk1[i]); blk1[i] = g16_pfma(dw.y, x1[i].y, blk1[i]);
-                        blk1[i] = g16_pfma(dw.z, x1[i].z, blk1[i]); blk1[i] = g16_pfma(dw.w, x1[i].w, blk1[i]);
+                        const vec4 x1 = F32x4(xt).v[i * x_stride_v4 + 2u * g + 1u];
+                        q0[i] = g16_pfma4(w0, x1, q0[i]);
+                        q1[i] = g16_pfma4(w1, x1, q1[i]);
                     }
                 }
             }
-        }
-        [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
-            acc0[i] = g16_padd(acc0[i], blk0[i]);
-            acc1[i] = g16_padd(acc1[i], blk1[i]);
+            const float sc0 = (sb == 0u) ? s0_0 : s1_0;
+            const float sc1 = (sb == 0u) ? s0_1 : s1_1;
+            [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
+                acc0[i] = g16_pfma(sc0, g16_sum4(q0[i]), acc0[i]);
+                acc1[i] = g16_pfma(sc1, g16_sum4(q1[i]), acc1[i]);
+            }
         }
     }
     const uint64_t Y = arg(5u + set);
@@ -892,12 +843,12 @@ void main() {
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G16Q6WPairs { u16vec4 v[]; };
 
 // Four 6-bit codes (low nibbles from `lo`, high bit pairs from `hi`) minus
-// 32, times the sub-block scale sc, in activation order.
-vec4 g16_q6_dw(uint lo, uint hi, uint lshift, uint hshift, float sc) {
+// 32, in activation order.
+vec4 g16_q6_q(uint lo, uint hi, uint lshift, uint hshift) {
     const uint q = ((lo >> lshift) & 0x0f0f0f0fu) | (((hi >> hshift) & 0x03030303u) << 4u);
     const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (q & 0x003f003fu))) - f16vec2(1056.0);
     const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((q >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-    return vec4(sc) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+    return vec4(float(a.x), float(c.x), float(a.y), float(c.y));
 }
 
 void main() {
@@ -952,56 +903,90 @@ void main() {
             qh[r] = b + 128u + 32u * n_half;
         }
         const uint64_t xt = x_base + uint64_t(b_idx) * 1024u;
-        float blk[GEMV6W_R][GEMV6W_M];
-        [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
-            [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++) blk[r][i] = 0.0;
-        }
-        [[unroll]] for (uint g = 0u; g < 4u; g++) {
-            u16vec4 lo[GEMV6W_R], hi[GEMV6W_R];
-            [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
-                lo[r] = G16Q6WPairs(ql[r]).v[g];
-                hi[r] = G16Q6WPairs(qh[r]).v[g];
-            }
-            // Values 8g..8g+3 of the lane's 32 (h = 0), then 8g+4..8g+7.
-            [[unroll]] for (uint h = 0u; h < 2u; h++) {
 #ifdef GEMV6W_DECODE_FIRST
-                vec4 dw[GEMV6W_R];
-                [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
-                    dw[r] = g16_q6_dw(h == 0u ? pack32(lo[r].xy) : pack32(lo[r].zw),
-                                      h == 0u ? pack32(hi[r].xy) : pack32(hi[r].zw),
-                                      lshift, hshift, g < 2u ? s0[r] : s1[r]);
-                }
-#endif
-                [[unroll]] for (uint i0 = 0u; i0 < GEMV6W_M; i0 += GEMV6W_C) {
-                    vec4 xv[GEMV6W_C];
-                    [[unroll]] for (uint k = 0u; k < GEMV6W_C; k++) {
-                        if (i0 + k < GEMV6W_M) xv[k] = F32x4(xt).v[(i0 + k) * x_stride_v4 + 2u * g + h];
-                    }
-#ifndef GEMV6W_DECODE_FIRST
-                    vec4 dw[GEMV6W_R];
-                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
-                        dw[r] = g16_q6_dw(h == 0u ? pack32(lo[r].xy) : pack32(lo[r].zw),
-                                          h == 0u ? pack32(hi[r].xy) : pack32(hi[r].zw),
-                                          lshift, hshift, g < 2u ? s0[r] : s1[r]);
-                    }
-#endif
-                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
-                        [[unroll]] for (uint k = 0u; k < GEMV6W_C; k++) {
-                            if (i0 + k < GEMV6W_M) {
-                                const uint i = i0 + k;
-                                blk[r][i] = g16_pfma(dw[r].x, xv[k].x, blk[r][i]);
-                                blk[r][i] = g16_pfma(dw[r].y, xv[k].y, blk[r][i]);
-                                blk[r][i] = g16_pfma(dw[r].z, xv[k].z, blk[r][i]);
-                                blk[r][i] = g16_pfma(dw[r].w, xv[k].w, blk[r][i]);
-                            }
-                        }
-                    }
-                }
-            }
+#define GEMV6W_CHUNK(SB, I0, CNT) \
+        { \
+            vec4 qacc[GEMV6W_R][CNT]; \
+            [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint g_i = 0u; g_i < 2u; g_i++) { \
+                const uint g = 2u * (SB) + g_i; \
+                u16vec4 lo[GEMV6W_R], hi[GEMV6W_R]; \
+                [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                    lo[r] = G16Q6WPairs(ql[r]).v[g]; \
+                    hi[r] = G16Q6WPairs(qh[r]).v[g]; \
+                } \
+                [[unroll]] for (uint h = 0u; h < 2u; h++) { \
+                    vec4 wv[GEMV6W_R]; \
+                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                        wv[r] = g16_q6_q(h == 0u ? pack32(lo[r].xy) : pack32(lo[r].zw), \
+                                         h == 0u ? pack32(hi[r].xy) : pack32(hi[r].zw), \
+                                         lshift, hshift); \
+                    } \
+                    vec4 xv[CNT]; \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        xv[k] = F32x4(xt).v[((I0) + k) * x_stride_v4 + 2u * g + h]; \
+                    } \
+                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                        [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                            qacc[r][k] = g16_pfma4(wv[r], xv[k], qacc[r][k]); \
+                        } \
+                    } \
+                } \
+            } \
+            [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                const float sc = ((SB) == 0u) ? s0[r] : s1[r]; \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    acc[r][(I0) + k] = g16_pfma(sc, g16_sum4(qacc[r][k]), acc[r][(I0) + k]); \
+                } \
+            } \
         }
-        [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) {
-            [[unroll]] for (uint i = 0u; i < GEMV6W_M; i++) acc[r][i] = g16_padd(acc[r][i], blk[r][i]);
+#else
+#define GEMV6W_CHUNK(SB, I0, CNT) \
+        { \
+            vec4 qacc[GEMV6W_R][CNT]; \
+            [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint g_i = 0u; g_i < 2u; g_i++) { \
+                const uint g = 2u * (SB) + g_i; \
+                u16vec4 lo[GEMV6W_R], hi[GEMV6W_R]; \
+                [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                    lo[r] = G16Q6WPairs(ql[r]).v[g]; \
+                    hi[r] = G16Q6WPairs(qh[r]).v[g]; \
+                } \
+                [[unroll]] for (uint h = 0u; h < 2u; h++) { \
+                    vec4 xv[CNT]; \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        xv[k] = F32x4(xt).v[((I0) + k) * x_stride_v4 + 2u * g + h]; \
+                    } \
+                    vec4 wv[GEMV6W_R]; \
+                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                        wv[r] = g16_q6_q(h == 0u ? pack32(lo[r].xy) : pack32(lo[r].zw), \
+                                         h == 0u ? pack32(hi[r].xy) : pack32(hi[r].zw), \
+                                         lshift, hshift); \
+                    } \
+                    [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                        [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                            qacc[r][k] = g16_pfma4(wv[r], xv[k], qacc[r][k]); \
+                        } \
+                    } \
+                } \
+            } \
+            [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
+                const float sc = ((SB) == 0u) ? s0[r] : s1[r]; \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    acc[r][(I0) + k] = g16_pfma(sc, g16_sum4(qacc[r][k]), acc[r][(I0) + k]); \
+                } \
+            } \
         }
+#endif
+        GEMV6W_CHUNK(0u, 0u, 4u)
+        GEMV6W_CHUNK(0u, 4u, GEMV6W_M - 4u)
+        GEMV6W_CHUNK(1u, 0u, 4u)
+        GEMV6W_CHUNK(1u, 4u, GEMV6W_M - 4u)
+#undef GEMV6W_CHUNK
     }
     const uint64_t Y = arg(5u + set);
     const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
@@ -1389,6 +1374,63 @@ void main() {
     [[unroll]] for (uint r = 0u; r < 4u; r++) {
         [[unroll]] for (uint i = 0u; i < Q4KR4_M; i++) acc[r][i] = 0.0;
     }
+#define Q4KR4_CHUNK(I0, CNT) \
+        { \
+            vec4 qacc[4][CNT]; \
+            vec4 sx[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) sx[k] = vec4(0.0); \
+            [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint c = 0u; c < 4u; c++) { \
+                vec4 xa[CNT]; \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    xa[k] = F32x4(xb_ptr).v[((I0) + k) * x_stride_v4 + c]; \
+                    sx[k] = g16_padd4(sx[k], xa[k]); \
+                } \
+                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                    const uint w = qs[r][c]; const uint w8 = w >> 8u; \
+                    const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0); \
+                    const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0); \
+                    const vec4 wl = vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)); \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        qacc[r][k] = g16_pfma4(wl, xa[k], qacc[r][k]); \
+                    } \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                const float sx_s = g16_sum4(sx[k]); \
+                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                    acc[r][(I0) + k] = g16_pfma(d_sc0[r], g16_sum4(qacc[r][k]), g16_pfma(-dm_mn0[r], sx_s, acc[r][(I0) + k])); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) sx[k] = vec4(0.0); \
+            [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) qacc[r][k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint c = 0u; c < 4u; c++) { \
+                vec4 xb[CNT]; \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    xb[k] = F32x4(xb_ptr).v[((I0) + k) * x_stride_v4 + 8u + c]; \
+                    sx[k] = g16_padd4(sx[k], xb[k]); \
+                } \
+                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                    const uint w = qs[r][c]; const uint w8 = w >> 8u; \
+                    const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0); \
+                    const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0); \
+                    const vec4 wh = vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)); \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        qacc[r][k] = g16_pfma4(wh, xb[k], qacc[r][k]); \
+                    } \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                const float sx_s = g16_sum4(sx[k]); \
+                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                    acc[r][(I0) + k] = g16_pfma(d_sc1[r], g16_sum4(qacc[r][k]), g16_pfma(-dm_mn1[r], sx_s, acc[r][(I0) + k])); \
+                } \
+            } \
+        }
     for (uint b = 0u; b < nb; b++) {
         const uint blk = 9u * b;
         uvec4 qs[4];
@@ -1406,49 +1448,35 @@ void main() {
             dm_mn1[r] = g16_pmul(dm, float(mins >> 8u));
         }
         const uint64_t xb_ptr = x_base + uint64_t(b) * 1024u;
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            [[unroll]] for (uint i0 = 0u; i0 < Q4KR4_M; i0 += Q4KR4_C) {
-                vec4 xa[Q4KR4_C];
-                [[unroll]] for (uint k = 0u; k < Q4KR4_C; k++) {
-                    if (i0 + k < Q4KR4_M) xa[k] = F32x4(xb_ptr).v[(i0 + k) * x_stride_v4 + c];
-                }
-                [[unroll]] for (uint r = 0u; r < 4u; r++) {
-                    const uint w = qs[r][c]; const uint w8 = w >> 8u;
-                    const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
-                    const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0);
-                    const vec4 wl = fma(vec4(d_sc0[r]), vec4(float(l02.x), float(l13.x), float(l02.y), float(l13.y)), vec4(-dm_mn0[r]));
-                    [[unroll]] for (uint k = 0u; k < Q4KR4_C; k++) {
-                        if (i0 + k < Q4KR4_M) {
-                            acc[r][i0 + k] = g16_pfma(wl.x, xa[k].x, acc[r][i0 + k]);
-                            acc[r][i0 + k] = g16_pfma(wl.y, xa[k].y, acc[r][i0 + k]);
-                            acc[r][i0 + k] = g16_pfma(wl.z, xa[k].z, acc[r][i0 + k]);
-                            acc[r][i0 + k] = g16_pfma(wl.w, xa[k].w, acc[r][i0 + k]);
-                        }
-                    }
-                }
-            }
-            [[unroll]] for (uint i0 = 0u; i0 < Q4KR4_M; i0 += Q4KR4_C) {
-                vec4 xb[Q4KR4_C];
-                [[unroll]] for (uint k = 0u; k < Q4KR4_C; k++) {
-                    if (i0 + k < Q4KR4_M) xb[k] = F32x4(xb_ptr).v[(i0 + k) * x_stride_v4 + 8u + c];
-                }
-                [[unroll]] for (uint r = 0u; r < 4u; r++) {
-                    const uint w = qs[r][c]; const uint w8 = w >> 8u;
-                    const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0);
-                    const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0);
-                    const vec4 wh = fma(vec4(d_sc1[r]), vec4(float(h02.x), float(h13.x), float(h02.y), float(h13.y)), vec4(-dm_mn1[r]));
-                    [[unroll]] for (uint k = 0u; k < Q4KR4_C; k++) {
-                        if (i0 + k < Q4KR4_M) {
-                            acc[r][i0 + k] = g16_pfma(wh.x, xb[k].x, acc[r][i0 + k]);
-                            acc[r][i0 + k] = g16_pfma(wh.y, xb[k].y, acc[r][i0 + k]);
-                            acc[r][i0 + k] = g16_pfma(wh.z, xb[k].z, acc[r][i0 + k]);
-                            acc[r][i0 + k] = g16_pfma(wh.w, xb[k].w, acc[r][i0 + k]);
-                        }
-                    }
-                }
-            }
-        }
+#if defined(KERNEL_g16_gemv_q4_k_r4_m1) || defined(KERNEL_g16_gemv_q4_k_r4_m2)
+        Q4KR4_CHUNK(0u, Q4KR4_M)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m3)
+        Q4KR4_CHUNK(0u, 2u)
+        Q4KR4_CHUNK(2u, 1u)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m4)
+        Q4KR4_CHUNK(0u, 2u)
+        Q4KR4_CHUNK(2u, 2u)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m5)
+        Q4KR4_CHUNK(0u, 2u)
+        Q4KR4_CHUNK(2u, 2u)
+        Q4KR4_CHUNK(4u, 1u)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m6)
+        Q4KR4_CHUNK(0u, 2u)
+        Q4KR4_CHUNK(2u, 2u)
+        Q4KR4_CHUNK(4u, 2u)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m7)
+        Q4KR4_CHUNK(0u, 2u)
+        Q4KR4_CHUNK(2u, 2u)
+        Q4KR4_CHUNK(4u, 2u)
+        Q4KR4_CHUNK(6u, 1u)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m8)
+        Q4KR4_CHUNK(0u, 2u)
+        Q4KR4_CHUNK(2u, 2u)
+        Q4KR4_CHUNK(4u, 2u)
+        Q4KR4_CHUNK(6u, 2u)
+#endif
     }
+#undef Q4KR4_CHUNK
     const uint64_t Y = arg(5u + set);
     const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
     float out_v[4][Q4KR4_M];
@@ -1524,23 +1552,6 @@ void main() {
 #endif
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R1Pairs { u16vec4 v[]; };
-
-vec4 g16_padd4(vec4 a, vec4 b) {
-    precise vec4 r = a + b;
-    return r;
-}
-
-vec4 g16_pfma4(vec4 a, vec4 b, vec4 c) {
-    precise vec4 r = fma(a, b, c);
-    return r;
-}
-
-vec4 g16_q8_u32(uint u) {
-    const uint pw = u ^ 0x80808080u;
-    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
-    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-    return vec4(float(a.x), float(c.x), float(a.y), float(c.y));
-}
 
 float g16_reduce16(float v) {
     v = g16_padd(v, subgroupShuffleXor(v, 8u));
