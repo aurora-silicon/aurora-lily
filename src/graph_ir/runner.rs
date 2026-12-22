@@ -1104,6 +1104,7 @@ pub(crate) struct GenericMtpState {
     pub(crate) v: KvCache,
     pub(crate) pending_h: Tensor,
     pub(crate) pos: usize,
+    pub(crate) max_capacity: usize,
 }
 
 impl GenericMtpState {
@@ -1113,6 +1114,7 @@ impl GenericMtpState {
         head_dim: usize,
         hidden: usize,
         capacity: usize,
+        max_capacity: usize,
     ) -> Result<Self> {
         let cap = capacity.max(4).next_multiple_of(4);
         Ok(Self {
@@ -1120,6 +1122,7 @@ impl GenericMtpState {
             v: KvCache::zeros(ctx, KvFormat::Bf16, kv_heads, cap, head_dim)?,
             pending_h: Tensor::zeros(ctx, &[hidden], DType::F32)?,
             pos: 0,
+            max_capacity: max_capacity.max(cap),
         })
     }
 
@@ -1151,7 +1154,9 @@ impl GenericMtpState {
         if capacity <= cur {
             return Ok(());
         }
-        let next = capacity.max(cur.saturating_mul(2)).next_multiple_of(4);
+        let next = capacity
+            .max(cur.saturating_mul(2).min(self.max_capacity))
+            .next_multiple_of(4);
         let s = self.k.values.shape();
         let (heads, hd) = (s[0], s[2]);
         let new_k = KvCache::zeros(ctx, KvFormat::Bf16, heads, next, hd)?;
@@ -1221,19 +1226,20 @@ impl GenericMtpState {
     }
 }
 
-/// Host snapshot of a session's [`GenericMtpState`] and [`DraftVocab`].
+/// Host snapshot of a session's [`GenericMtpState`] metadata, [`DraftVocab`],
+/// and optional hybrid MTP validity bit. MTP KV rows are append-only and never
+/// mutated at `< pos`, so the snapshot omits the KV prefix.
 #[derive(Clone)]
 pub(crate) struct GenericMtpSnapshot {
     pub(crate) pos: usize,
-    pub(crate) k_rows: Vec<u8>,
-    pub(crate) v_rows: Vec<u8>,
     pub(crate) pending_h: Vec<u8>,
     pub(crate) draft_vocab: crate::engine::draft_vocab::DraftVocab,
+    pub(crate) mtp_valid: Option<bool>,
 }
 
 impl GenericMtpSnapshot {
     pub(crate) fn bytes(&self) -> usize {
-        self.k_rows.len() + self.v_rows.len() + self.pending_h.len()
+        self.pending_h.len()
     }
 }
 
@@ -1270,6 +1276,7 @@ impl GraphSpecState {
         ctx: &MetalContext,
         graph: &LoadedGraph,
         capacity: usize,
+        max_capacity: usize,
     ) -> Result<Self> {
         let dflash2 = graph
             .dflash2
@@ -1297,6 +1304,7 @@ impl GraphSpecState {
                     m.head_dim,
                     graph.spec.dims.hidden_size,
                     capacity,
+                    max_capacity,
                 )
             })
             .transpose()?;
@@ -1449,7 +1457,7 @@ impl GraphSpecState {
             dst.restore(ctx, s)?;
         }
         if let Some(h) = &mut self.hybrid {
-            h.invalidate_mtp();
+            h.reset_for_generation();
         }
         self.last_draft_dflash2 = self.use_dflash2();
         self.last_verified_dflash2 = self.last_draft_dflash2;
@@ -1461,36 +1469,16 @@ impl GraphSpecState {
     pub(crate) fn snapshot_mtp(&self, pos: usize) -> Option<GenericMtpSnapshot> {
         let m = self.mtp.as_ref()?;
         let mtp_pos = m.pos.min(pos);
-        let s = m.k.values.shape();
-        let (heads, cap, hd) = (s[0], s[1], s[2]);
-        let row_bytes = hd * DType::BF16.size();
-        let copy_bytes = mtp_pos * row_bytes;
-        let mut k_rows = vec![0u8; heads * copy_bytes];
-        let mut v_rows = vec![0u8; heads * copy_bytes];
-        if copy_bytes > 0 {
-            let src_k = m.k.values.contents();
-            let src_v = m.v.values.contents();
-            for h in 0..heads {
-                let s_off = h * cap * row_bytes;
-                let d_off = h * copy_bytes;
-                k_rows[d_off..d_off + copy_bytes]
-                    .copy_from_slice(&src_k[s_off..s_off + copy_bytes]);
-                v_rows[d_off..d_off + copy_bytes]
-                    .copy_from_slice(&src_v[s_off..s_off + copy_bytes]);
-            }
-        }
         Some(GenericMtpSnapshot {
             pos: mtp_pos,
-            k_rows,
-            v_rows,
             pending_h: m.pending_h.contents().to_vec(),
             draft_vocab: self.draft_vocab.at(pos),
+            mtp_valid: self.hybrid.as_ref().map(|h| h.mtp_valid()),
         })
     }
 
     pub(crate) fn restore_mtp(
         &mut self,
-        ctx: &MetalContext,
         snap: Option<&GenericMtpSnapshot>,
     ) -> Result<()> {
         ensure!(
@@ -1498,35 +1486,15 @@ impl GraphSpecState {
             "GraphSpecState MTP snapshot mismatch"
         );
         if let (Some(m), Some(s)) = (&mut self.mtp, snap) {
-            if s.pos > 0 {
-                m.ensure_capacity(ctx, s.pos)?;
-            }
-            let shape = m.k.values.shape();
-            let (heads, cap, hd) = (shape[0], shape[1], shape[2]);
-            let row_bytes = hd * DType::BF16.size();
-            let copy_bytes = s.pos * row_bytes;
-            ensure!(
-                s.k_rows.len() == heads * copy_bytes
-                    && s.v_rows.len() == heads * copy_bytes,
-                "MTP snapshot KV size mismatch"
-            );
-            if copy_bytes > 0 {
-                let row_elems = s.pos * hd;
-                for h in 0..heads {
-                    let s_off = h * copy_bytes;
-                    let d_elem = h * cap * hd;
-                    m.k.values
-                        .view(d_elem, &[row_elems])?
-                        .write_bytes(&s.k_rows[s_off..s_off + copy_bytes])?;
-                    m.v.values
-                        .view(d_elem, &[row_elems])?
-                        .write_bytes(&s.v_rows[s_off..s_off + copy_bytes])?;
-                }
-            }
             m.pending_h.write_bytes(&s.pending_h)?;
             m.pos = s.pos;
             self.draft_vocab = s.draft_vocab;
+            if let (Some(h), Some(valid)) = (&mut self.hybrid, s.mtp_valid) {
+                h.set_mtp_valid(valid);
+            }
         }
+        self.last_draft_dflash2 = self.use_dflash2();
+        self.last_verified_dflash2 = self.last_draft_dflash2;
         Ok(())
     }
 
@@ -1543,6 +1511,8 @@ impl GraphSpecState {
         let m = self.mtp.as_mut().context("missing MTP state")?;
         m.pending_h.write_bytes(bytes)?;
         m.pos = pos;
+        self.draft_vocab =
+            crate::engine::draft_vocab::DraftVocab::after_disk_restore(pos);
         Ok(())
     }
 
@@ -1559,6 +1529,7 @@ impl GraphSpecState {
             dst.copy_prefix_from(src, len)?;
         }
         if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
             if let Some(src_h) = &from.hybrid {
                 h.set_mtp_valid(src_h.mtp_valid());
             } else {
@@ -1760,6 +1731,10 @@ impl GraphSpecScratch {
 
     pub(crate) fn mtp_hbuf(&self) -> &Tensor {
         &self.mtp_hbuf
+    }
+
+    pub(crate) fn mtp_tokens_buf(&self) -> &Tensor {
+        &self.mtp_tokens_buf
     }
 }
 
@@ -4359,10 +4334,6 @@ impl LoadedGraph {
                             "{arch}: MTP head from {} (hybrid fallback)",
                             p.display()
                         );
-                    } else if std::env::var_os("LILY_NO_DRAFT_HEAD")
-                        .is_none_or(|v| v == "0")
-                    {
-                        let _ = graph.build_draft_head(ctx);
                     }
                 } else {
                     match graph.find_mtp(gguf, model_path, &qcfg)? {
@@ -5071,8 +5042,12 @@ impl LoadedGraph {
         true
     }
 
-    pub(crate) fn self_gating_drafts(&self, _drafts: usize) -> bool {
-        self.has_drafter() && crate::spec::control::draft_gate_env()
+    pub(crate) fn self_gating_drafts(
+        &self,
+        spec_state: &GraphSpecState,
+        _drafts: usize,
+    ) -> bool {
+        spec_state.use_dflash2() && crate::spec::control::draft_gate_env()
     }
 
     pub(crate) fn set_copy_draft_dists(
@@ -6048,16 +6023,16 @@ impl LoadedGraph {
         let p = open_pass(ctx, pass)?;
         norm::rmsnorm_bf16(ctx, p, &k_in, &w.k_norm, &k_normed, w.rms_eps, 0.0)?;
         p.memory_barrier()?;
+        // Stage 1: RoPE on every session that will append new KV rows.
         let mut run_off = 0usize;
+        let mut any_kv = false;
+        let p = open_pass(ctx, pass)?;
         for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
             let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
             let skip = usize::from(ms.pos > run.pos);
-            let k_view =
-                k_normed.view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
-            let v_view =
-                v_out.view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
             if run.len > skip {
-                let p = open_pass(ctx, pass)?;
+                let k_view =
+                    k_normed.view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
                 attention::rope_neox(
                     ctx,
                     p,
@@ -6068,24 +6043,47 @@ impl LoadedGraph {
                     w.rope_theta,
                     Rope::Delta(0),
                 )?;
-                p.memory_barrier()?;
-                let k_sc = k_view.view(
-                    skip * kv_w,
+                any_kv = true;
+            }
+            run_off += run.len;
+        }
+        if any_kv {
+            p.memory_barrier()?;
+        }
+        // Stage 2: Scatter K/V rows for every session with new rows.
+        let mut run_off = 0usize;
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(runs.len() * 2);
+        for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
+            let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
+            let skip = usize::from(ms.pos > run.pos);
+            if run.len > skip {
+                let k_sc = k_normed.view(
+                    (run_off + skip) * kv_w,
                     &[run.len - skip, w.kv_heads, w.head_dim],
                 )?;
-                let v_sc = v_view.view(
-                    skip * kv_w,
+                let v_sc = v_out.view(
+                    (run_off + skip) * kv_w,
                     &[run.len - skip, w.kv_heads, w.head_dim],
                 )?;
                 attention::scatter_kv(ctx, p, &ms.k, &k_sc, run.pos + skip)?;
                 attention::scatter_kv(ctx, p, &ms.v, &v_sc, run.pos + skip)?;
-                p.level_barrier(&[&ms.k.values, &ms.v.values])?;
+                barriers.push(&ms.k.values);
+                barriers.push(&ms.v.values);
             }
+            run_off += run.len;
+        }
+        if !barriers.is_empty() {
+            p.level_barrier(&barriers)?;
+        }
+        // Stage 3: Update pending_h for every single-row decode session.
+        let mut run_off = 0usize;
+        let mut any_pending = false;
+        for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
+            let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
             if run.len == 1 {
                 let src_bf = spec_sc
                     .mtp_hidden_norm_bf16
                     .view(run_off * h, &[h])?;
-                let p = open_pass(ctx, pass)?;
                 crate::kernels::dflash2::cast_bf16_to_f32(
                     ctx,
                     p,
@@ -6093,9 +6091,12 @@ impl LoadedGraph {
                     &ms.pending_h,
                     h,
                 )?;
-                p.memory_barrier()?;
+                any_pending = true;
             }
             run_off += run.len;
+        }
+        if any_pending {
+            p.memory_barrier()?;
         }
         Ok(())
     }
@@ -6310,6 +6311,8 @@ impl LoadedGraph {
         }
         let need_cap = (pos + 1 + limit).max(pos + 3).min(max_capacity);
         spec_state.ensure_capacity(ctx, self, need_cap, pos)?;
+        spec_state.draft_vocab.note(pos, &[first]);
+        let wide = spec_state.draft_vocab.wide(pos + 1);
         if use_df2 {
             let df = self.dflash2.as_ref().context("missing DFlash2 weights")?;
             let dst =
@@ -6351,16 +6354,20 @@ impl LoadedGraph {
         let sampler = sampler.context(
             "companion MTP drafting requires SamplerScratch; use draft_initial_with_exec",
         )?;
-        let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
-        ensure!(ms.pos == pos, "MTP state at {}, expected {pos}", ms.pos);
+        let h = self.spec.dims.hidden_size;
+        let m = spec_state.mtp.as_mut().context("missing MTP state")?;
+        // The pair (hidden at pos - 1, first) at head row pos; a head that fell
+        // behind (rows fed without it) resumes here.
+        m.pos = pos;
         spec_sc.mtp_io.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
-        let wide = spec_state.draft_vocab.wide(pos);
+        spec_sc.mtp_hbuf.view(0, &[h])?.write_bytes(m.pending_h.contents())?;
+        let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
         let mtp_step0 = spec_state
             .hybrid
             .as_ref()
             .map_or(step0, |h| h.next_mtp_rng_step(limit));
         let token = spec_sc.mtp_io.view(0, &[1])?;
-        let hin = ms.pending_h.clone();
+        let hin = spec_sc.mtp_hbuf.view(0, &[h])?;
         let mut pass = Some(ctx.begin_concurrent()?);
         #[cfg(target_os = "linux")]
         if let Some(p) = pass.as_ref() {
@@ -6483,10 +6490,14 @@ impl LoadedGraph {
         let df_aux =
             spec_sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
         let has_mtp = self.mtp.is_some() && spec_state.mtp.is_some();
+        let mtp_cap = spec_state.mtp.as_ref().map_or(0, GenericMtpState::capacity);
+        // With the head caught up (its row at the pending token written) and
+        // room for a row per pair, fold the MTP block over every verified pair
+        // (hidden row r, draw r) right after sampling without waiting on the GPU.
         let fold = !spec_state.use_dflash2()
             && has_mtp
             && spec_state.mtp.as_ref().is_some_and(|m| m.pos == pos + 1)
-            && rows > 1;
+            && pos + 1 + rows <= mtp_cap.min(max_capacity);
         let mtp_hidden_out = has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
         let mut pass: Option<ComputePass<'a>> = None;
         let run = SessionRun { state: &*state, pos, len: rows };
@@ -6505,37 +6516,6 @@ impl LoadedGraph {
             spec_sc.gdn_replay.as_ref(),
             mtp_hidden_out,
         )?;
-        if fold && let Some(ms) = spec_state.mtp.as_ref() {
-            let h = self.spec.dims.hidden_size;
-            let count = rows - 1;
-            let norm_bf = spec_sc.mtp_hidden_norm_bf16.view(0, &[count * h])?;
-            let hin = spec_sc.mtp_hbuf.view(0, &[count * h])?;
-            let p = open_pass(ctx, &mut pass)?;
-            #[cfg(target_os = "linux")]
-            p.set_short();
-            crate::kernels::dflash2::cast_bf16_to_f32(
-                ctx,
-                p,
-                &norm_bf,
-                &hin,
-                count * h,
-            )?;
-            p.memory_barrier()?;
-            let draft_toks = spec_sc.tokens.view(1, &[count])?;
-            self.encode_mtp_hidden_into(
-                ctx,
-                &mut pass,
-                ms,
-                exec,
-                spec_sc,
-                &draft_toks,
-                &hin,
-                pos + 1,
-                count,
-                count,
-                &spec_sc.mtp_hn,
-            )?;
-        }
         let p = open_pass(ctx, &mut pass)?;
         #[cfg(target_os = "linux")]
         p.set_short();
@@ -6551,6 +6531,36 @@ impl LoadedGraph {
             barriers: crate::kernels::sample::VerifyBarriers::AfterEachRow,
         }
         .encode(ctx, p, |r| spec_sc.draft_dists.slot(r))?;
+        if fold && let Some(ms) = spec_state.mtp.as_ref() {
+            let h = self.spec.dims.hidden_size;
+            let norm_bf = spec_sc.mtp_hidden_norm_bf16.view(0, &[rows * h])?;
+            let hin = spec_sc.mtp_hbuf.view(0, &[rows * h])?;
+            let p = open_pass(ctx, &mut pass)?;
+            #[cfg(target_os = "linux")]
+            p.set_short();
+            crate::kernels::dflash2::cast_bf16_to_f32(
+                ctx,
+                p,
+                &norm_bf,
+                &hin,
+                rows * h,
+            )?;
+            p.memory_barrier()?;
+            let draw_toks = spec_sc.draws.view(0, &[rows])?;
+            self.encode_mtp_hidden_into(
+                ctx,
+                &mut pass,
+                ms,
+                exec,
+                spec_sc,
+                &draw_toks,
+                &hin,
+                pos + 1,
+                rows,
+                rows,
+                &spec_sc.mtp_hn,
+            )?;
+        }
         flush_pass(&mut pass)?;
         let (draws, done) =
             crate::generate::completed_verification(ctx, &spec_sc.draws, rows)?;
@@ -9047,7 +9057,6 @@ impl LoadedGraph {
                     let dst_v = dst.view(0, &[m, h])?;
                     let p = open_pass(ctx, pass)?;
                     elementwise::copy_words(ctx, p, &norm_out, &dst_v)?;
-                    p.level_barrier(&[&dst_v])?;
                 }
                 let out_view = logits_buf.view(0, &[m, vocab])?;
                 self.project_logits_pass(ctx, pass, &norm_out, &out_view, m, exec)?;

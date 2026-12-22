@@ -5,6 +5,7 @@
 #[cfg(target_os = "linux")]
 pub mod ane_prefill;
 pub mod config;
+pub(crate) mod embed;
 pub mod gguf;
 pub mod image;
 pub(crate) mod loop_sidecar;
