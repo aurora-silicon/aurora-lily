@@ -776,6 +776,45 @@ struct LayerW {
     loop_core: Option<LoopCoreW>,
 }
 
+impl LayerW {
+    /// Whether the layer streams its experts and has per-expert `.scale`
+    /// tensors.
+    fn slotted_with_scales(&self) -> bool {
+        self.slot_of.is_some()
+            && (self.gate_up_scale.is_some() || self.down_scale.is_some())
+    }
+}
+
+/// Whether a run of `rows` may take the matrix-unit expert route.
+/// `ik::moe_grouped_mu_slotted` refuses a streamed layer with per-expert
+/// scales, so such a layer takes the SGEMM or the scalar route.
+fn moe_rows_use_mu(rows: usize, matrix_units: bool, slotted_with_scales: bool) -> bool {
+    rows > ATTN_SPLIT_MAX_ROWS && matrix_units && !slotted_with_scales
+}
+
+/// Whether a run of `rows` may take the fused router and bucket pass. Only for
+/// resident experts: a streamed layer has to enqueue the routed ids and wait
+/// for missing experts before the gate runs, and its slab is indexed by slot,
+/// while the fused pass groups by expert id.
+fn moe_rows_fuse_router(rows: usize, streamed: bool) -> bool {
+    (2..=ATTN_SPLIT_MAX_ROWS).contains(&rows) && !streamed
+}
+
+/// Rows the F32 activation buffer `situ_out` holds in a scratch of `max_rows`.
+/// The matrix-unit route keeps its activations in `moe_mid_bf16`, so only runs
+/// that cannot take it need more than `ATTN_SPLIT_MAX_ROWS`.
+fn situ_out_rows(
+    max_rows: usize,
+    matrix_units: bool,
+    any_slotted_with_scales: bool,
+) -> usize {
+    if moe_rows_use_mu(max_rows, matrix_units, any_slotted_with_scales) {
+        ATTN_SPLIT_MAX_ROWS
+    } else {
+        max_rows
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoopAction {
     None,
@@ -7302,9 +7341,12 @@ impl Inkling2GraphExec {
             let rows_k = rows * self.cfg.n_expert_used;
             let has_mlx_moe =
                 layer.gate_up_exps.mlx.is_some() || layer.down_exps.mlx.is_some();
-            let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
-                && !has_mlx_moe
-                && ctx.matrix_units()
+            let use_moe_mu = !has_mlx_moe
+                && moe_rows_use_mu(
+                    rows,
+                    ctx.matrix_units(),
+                    layer.slotted_with_scales(),
+                )
                 && h.is_multiple_of(64)
                 && self.cfg.ff_expert.is_multiple_of(64)
                 && sc.xb.is_some()
@@ -7328,7 +7370,7 @@ impl Inkling2GraphExec {
                 ik::GateGrid::new(layer.gate_up_exps.ty, self.cfg.ff_expert, sessions);
             let fused_router_bucket = (!sessions || share_gate)
                 && !has_mlx_moe
-                && (2..=8).contains(&rows)
+                && moe_rows_fuse_router(rows, layer.slot_of.is_some())
                 && !use_moe_mu
                 && self.cfg.n_expert <= 256
                 && self.cfg.n_expert_used <= 16;
@@ -8500,12 +8542,11 @@ impl Inkling2GraphScratch {
         )?;
 
         let rel_rows = r.min(ATTN_ROWS);
-        let scalar_moe_rows =
-            if ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64) {
-                r.min(ATTN_SPLIT_MAX_ROWS)
-            } else {
-                r
-            };
+        let scalar_moe_rows = situ_out_rows(
+            r,
+            ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64),
+            exec.layers.iter().any(LayerW::slotted_with_scales),
+        );
         let max_group_tiles = (r * k_exp).div_ceil(32) + cfg.n_expert + 1;
         let moe_group_tiles =
             Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
@@ -8767,3 +8808,7 @@ impl rows::BatchScratch for Inkling2GraphBatchScratch {
         rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/inkling2_exec.rs"]
+mod tests;
