@@ -276,10 +276,12 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
 }
 
 /// Selects the `shaderInt8` Q8_0 GEMV kernel family (`LILY_GLM53_Q8_MODE`:
-/// `r4`, `r2`, or `base`). Unset defaults to `r2` for `m <= 4` (half the GPRs
-/// and 2x the subgroups in flight on M5 Max) and `r4` for `m > 4`.
+/// `r1`, `r4`, `r2`, or `base`). Unset defaults to `r1` for `m <= 4` (same
+/// `R=1` thread/WG geometry and grid as `base`, using hardware `shaderInt8`
+/// `unpack8` instead of software biased-FP16) and `r4` for `m > 4`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Q8GemvMode {
+    R1,
     R4,
     R2,
     Base,
@@ -290,18 +292,32 @@ fn glm53_q8_gemv_mode(m: usize) -> Q8GemvMode {
     let ov = *OVERRIDE.get_or_init(|| {
         match std::env::var("LILY_GLM53_Q8_MODE").ok().as_deref() {
             None | Some("") => None,
+            Some("r1") => Some(Q8GemvMode::R1),
             Some("r4") => Some(Q8GemvMode::R4),
             Some("r2") => Some(Q8GemvMode::R2),
             Some("base") => Some(Q8GemvMode::Base),
             Some(other) => {
                 eprintln!(
-                    "LILY_GLM53_Q8_MODE={other}: unknown value (expected r4, r2, or base), using default"
+                    "LILY_GLM53_Q8_MODE={other}: unknown value (expected r1, r4, r2, or base), using default"
                 );
                 None
             }
         }
     });
-    ov.unwrap_or(if m <= 4 { Q8GemvMode::Base } else { Q8GemvMode::R4 })
+    ov.unwrap_or(if m <= 4 { Q8GemvMode::R1 } else { Q8GemvMode::R4 })
+}
+
+/// Hardware `shaderInt8` one-weight-row-per-subgroup Q8_0 GEMV of `m` (1 to
+/// 4) activation rows.
+fn gemv_q8_0_r1_i8_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; GEMV_MAX_ROWS] = [
+        "glm53_gemv_q8_0_r1_i8_m1",
+        "glm53_gemv_q8_0_r1_i8_m2",
+        "glm53_gemv_q8_0_r1_i8_m3",
+        "glm53_gemv_q8_0_r1_i8_m4",
+    ];
+    ensure!((1..=GEMV_MAX_ROWS).contains(&m), "one-row int8 Q8_0 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
 }
 
 /// Hardware `shaderInt8` two-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
@@ -3615,9 +3631,14 @@ fn gemv_dispatch(
         && sets.iter().all(|(w, _)| {
             w.t.binding().1.is_multiple_of(2) && w.row_bytes == tasks * 34
         });
+    // Hardware `shaderInt8` R=1 Q8_0 GEMV (exact same 256 thr/WG, 8 rows/WG
+    // geometry and grid as `base`, using `unpack8` + `u16vec4` + readonly
+    // loads), bit-exact with `base` across `m = 1..=4`. Default for `m <= 4`.
+    let q8_r1_i8 =
+        !r2 && q8_base_ok && m <= GEMV_MAX_ROWS && q8_mode == Q8GemvMode::R1;
     // Hardware `shaderInt8` paired Q8_0 R2 kernel (256 threads/WG, 16 rows/WG,
     // `unpack8` + `u16vec4`, no `w[32]` register arrays), bit-exact across
-    // `m = 1..=8`. Default for `m <= 4` Q8_0 and for `GemvMode::R2`.
+    // `m = 1..=8`.
     let q8_r2_i8 = if r2 {
         q8_mode != Q8GemvMode::Base
             && ctx.shader_int8()
@@ -3640,6 +3661,7 @@ fn gemv_dispatch(
     // Streaming 2-rows/subgroup F16 GEMV (32 threads/WG, 2 rows/WG): cuts F32
     // X loads 2x while keeping 40-core M5 Max busy on N = 64..256.
     let f16_r2 = !r2
+        && !q8_r1_i8
         && !q8_r2_i8
         && !q8_r4_i8
         && g16.is_none()
@@ -3653,6 +3675,7 @@ fn gemv_dispatch(
     // Two-row BF16 streaming GEMV for m >= 2 (cuts X load issue traffic 2x while
     // keeping 16 rows/TG for full GPU occupancy on N >= 1024).
     let bf16_r2 = !r2
+        && !q8_r1_i8
         && !q8_r2_i8
         && !q8_r4_i8
         && !f16_r2
@@ -3664,6 +3687,7 @@ fn gemv_dispatch(
         && total_rows >= 1024;
     // Four-row Q4_0 m=1 GEMV for wide LM heads (shares X loads and -8*sum(x) across 4 rows).
     let q4_0_r4 = !r2
+        && !q8_r1_i8
         && !q8_r2_i8
         && !q8_r4_i8
         && !f16_r2
@@ -3677,6 +3701,7 @@ fn gemv_dispatch(
     // Two rows a subgroup share one input row, so grouped inputs (GLM's
     // per-head attn_k_b) take one; the G16 kernels set their own rows.
     let r = if !r2
+        && !q8_r1_i8
         && !q8_r2_i8
         && !q8_r4_i8
         && !f16_r2
@@ -3744,6 +3769,7 @@ fn gemv_dispatch(
         None if q8_r2_i8 => gemv_r2_i8_name(m)?,
         None if r2 => gemv_r2_name(m)?,
         None if q8_r4_i8 => gemv_q8_0_r4_i8_name(m)?,
+        None if q8_r1_i8 => gemv_q8_0_r1_i8_name(m)?,
         None if f16_r2 => gemv_f16_r2_name(m)?,
         None if bf16_r2 => gemv_bf16_r2_name(m)?,
         None if q4_0_r4 => "glm53_gemv_q4_0_m1_r4",

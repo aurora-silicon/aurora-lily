@@ -1270,6 +1270,137 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// Hardware shaderInt8 R=1 variant of glm53_gemv_q8_0_m1..4 (exact same
+// thread/WG geometry, grid, zero-SMEM/zero-barrier structure, and subgroupAdd
+// reduction as base, replacing only the software biased-FP16 unpack with
+// hardware `vec4(i8vec4(unpack8(int(word))))` + readonly loads + overlapped
+// W/X load issue). Bit-exact with base and row-invariant across m = 1..4.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_glm53_gemv_q8_0_r1_i8_m1)
+#define R1_I8_M 1u
+#elif defined(KERNEL_glm53_gemv_q8_0_r1_i8_m2)
+#define R1_I8_M 2u
+#elif defined(KERNEL_glm53_gemv_q8_0_r1_i8_m3)
+#define R1_I8_M 3u
+#elif defined(KERNEL_glm53_gemv_q8_0_r1_i8_m4)
+#define R1_I8_M 4u
+#endif
+#ifdef R1_I8_M
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R1I8U16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R1I8Pairs { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Q8R1I8F32x4 { vec4 v[]; };
+
+float glm53_r1i8_pfma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+vec4 glm53_r1i8_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float glm53_r1i8_sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
+vec4 glm53_r1i8_u32(uint u) {
+    return vec4(i8vec4(unpack8(int(u))));
+}
+#if !defined(KERNEL_glm53_gemv_q8_0_r1_i8_m1)
+float glm53_r1i8_dot(in uvec2 pq[4], uint64_t xt) {
+    vec4 s = vec4(0.0);
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        const vec4 v0 = Q8R1I8F32x4(xt).v[2u * h];
+        const vec4 v1 = Q8R1I8F32x4(xt).v[2u * h + 1u];
+        s = glm53_r1i8_pfma4(glm53_r1i8_u32(pq[h].x), v0, s);
+        s = glm53_r1i8_pfma4(glm53_r1i8_u32(pq[h].y), v1, s);
+    }
+    return glm53_r1i8_sum4(s);
+}
+#endif
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint m = R1_I8_M;
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint tasks = K / GLM53_TASK;
+    const uint width = min(tasks, 32u);
+    const uint per_sg = 32u / width;
+    const uint rows_per_tg = 8u * per_sg;
+
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint y_row_stride = y_stride_param != 0u ? y_stride_param : N;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n = (tg * 8u + gl_SubgroupID) * per_sg + lane / width;
+    const uint sub = lane % width;
+    const bool live = n < N;
+    const uint64_t row = W + uint64_t(min(n, N - 1u)) * row_bytes;
+    const uint g = min(n, N - 1u) / x_group;
+    const uint64_t x_base = X + 4u * uint64_t(g) * uint64_t(K);
+    const uint64_t x_stride_b = 4u * uint64_t(x_row_stride);
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+#if defined(KERNEL_glm53_gemv_q8_0_r1_i8_m1)
+    for (uint t = sub; t < tasks; t += width) {
+        const uint64_t b = row + uint64_t(t) * 34u;
+        const uint16_t dh = Q8R1I8U16(b).v[0];
+        const uint64_t xt = x_base + uint64_t(t) * 128ul;
+        vec4 s = vec4(0.0);
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const u16vec4 pairs = Q8R1I8Pairs(b + 2u).v[h];
+            const vec4 v0 = Q8R1I8F32x4(xt).v[2u * h];
+            const vec4 v1 = Q8R1I8F32x4(xt).v[2u * h + 1u];
+            s = glm53_r1i8_pfma4(glm53_r1i8_u32(pack32(pairs.xy)), v0, s);
+            s = glm53_r1i8_pfma4(glm53_r1i8_u32(pack32(pairs.zw)), v1, s);
+        }
+        acc0 = glm53_r1i8_pfma(glm53_h2f(uint(dh)), glm53_r1i8_sum4(s), acc0);
+    }
+#else
+    for (uint t = sub; t < tasks; t += width) {
+        const uint64_t b = row + uint64_t(t) * 34u;
+        const uint16_t dh = Q8R1I8U16(b).v[0];
+        uvec2 pq[4];
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const u16vec4 pairs = Q8R1I8Pairs(b + 2u).v[h];
+            pq[h] = uvec2(pack32(pairs.xy), pack32(pairs.zw));
+        }
+        const float d = glm53_h2f(uint(dh));
+        const uint64_t xt = x_base + uint64_t(t) * 128ul;
+        acc0 = glm53_r1i8_pfma(d, glm53_r1i8_dot(pq, xt), acc0);
+        if (m > 1u) acc1 = glm53_r1i8_pfma(d, glm53_r1i8_dot(pq, xt + x_stride_b), acc1);
+        if (m > 2u) acc2 = glm53_r1i8_pfma(d, glm53_r1i8_dot(pq, xt + 2u * x_stride_b), acc2);
+        if (m > 3u) acc3 = glm53_r1i8_pfma(d, glm53_r1i8_dot(pq, xt + 3u * x_stride_b), acc3);
+    }
+#endif
+    acc0 = glm53_group_sum(acc0, width);
+    if (m > 1u) acc1 = glm53_group_sum(acc1, width);
+    if (m > 2u) acc2 = glm53_group_sum(acc2, width);
+    if (m > 3u) acc3 = glm53_group_sum(acc3, width);
+    if (live && sub == 0u) {
+        F32(Y).v[n] = acc0;
+        if (m > 1u) F32(Y).v[y_row_stride + n] = acc1;
+        if (m > 2u) F32(Y).v[2u * y_row_stride + n] = acc2;
+        if (m > 3u) F32(Y).v[3u * y_row_stride + n] = acc3;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Hardware shaderInt8 variant of glm53_gemv_q8_0_r2_m1..8 (DeepSeek V4's
 // 1024-column paired Q8_0 GEMV): 256 threads/WG (8 subgroups), 2 weight
 // rows/subgroup = 16 rows/WG, Q8Pairs (u16vec4) loads, unpack8 signed int8
