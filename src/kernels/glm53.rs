@@ -275,6 +275,54 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
     Ok(NAMES[m - 1])
 }
 
+/// Hardware `shaderInt8` two-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
+fn gemv_r2_i8_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_q8_0_r2_i8_m1",
+        "glm53_gemv_q8_0_r2_i8_m2",
+        "glm53_gemv_q8_0_r2_i8_m3",
+        "glm53_gemv_q8_0_r2_i8_m4",
+        "glm53_gemv_q8_0_r2_i8_m5",
+        "glm53_gemv_q8_0_r2_i8_m6",
+        "glm53_gemv_q8_0_r2_i8_m7",
+        "glm53_gemv_q8_0_r2_i8_m8",
+    ];
+    ensure!((1..=8).contains(&m), "two-row int8 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
+/// Hardware `shaderInt8` four-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
+fn gemv_q8_0_r4_i8_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_q8_0_r4_i8_m1",
+        "glm53_gemv_q8_0_r4_i8_m2",
+        "glm53_gemv_q8_0_r4_i8_m3",
+        "glm53_gemv_q8_0_r4_i8_m4",
+        "glm53_gemv_q8_0_r4_i8_m5",
+        "glm53_gemv_q8_0_r4_i8_m6",
+        "glm53_gemv_q8_0_r4_i8_m7",
+        "glm53_gemv_q8_0_r4_i8_m8",
+    ];
+    ensure!((1..=8).contains(&m), "four-row int8 Q8_0 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
+/// Streaming two-weight-rows F16 GEMV of `m` (1 to 8) activation rows.
+fn gemv_f16_r2_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_f16_r2_m1",
+        "glm53_gemv_f16_r2_m2",
+        "glm53_gemv_f16_r2_m3",
+        "glm53_gemv_f16_r2_m4",
+        "glm53_gemv_f16_r2_m5",
+        "glm53_gemv_f16_r2_m6",
+        "glm53_gemv_f16_r2_m7",
+        "glm53_gemv_f16_r2_m8",
+    ];
+    ensure!((1..=8).contains(&m), "two-row F16 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
 /// The generic `glm53_gemv_*` kernel of a type and row count (`m` in
 /// `1..=generic_gemv_max_rows(ty)`: the count is a compile-time constant of
 /// each kernel). IQ4_XS takes `m = 5..=8` only through `g16_gemv_iq4_xs_m*`
@@ -3529,9 +3577,44 @@ fn gemv_dispatch(
         && w0.ty == GgmlType::Q8_0
         && tasks == 32
         && l.x_group.is_multiple_of(2);
+    // Hardware `shaderInt8` paired Q8_0 R2 kernel (`unpack8` + `u16vec4`, no
+    // `w[32]` register arrays), bit-exact across `m = 1..=8`.
+    let q8_r2_i8 = r2
+        && ctx.shader_int8()
+        && x.binding().1.is_multiple_of(4)
+        && sets.iter().all(|(w, _)| {
+            w.t.binding().1.is_multiple_of(2) && w.row_bytes == tasks * 34
+        });
+    // Hardware `shaderInt8` 4-rows/thread Q8_0 GEMV (64 threads/WG, 8 rows/WG,
+    // 32 lanes/row coalesced reads, 4x X reuse at m = 1..2, 2x at m = 3..4),
+    // bit-exact across `m = 1..=8` and single-set vs multi-set dispatches.
+    let q8_r4_i8 = !r2
+        && g16.is_none()
+        && ctx.shader_int8()
+        && w0.ty == GgmlType::Q8_0
+        && tasks >= 32
+        && (l.x_group >= max_rows || l.x_group.is_multiple_of(4))
+        && x.binding().1.is_multiple_of(4)
+        && sets.iter().all(|(w, _)| {
+            w.t.binding().1.is_multiple_of(2) && w.row_bytes == tasks * 34
+        });
+    // Streaming 2-rows/subgroup F16 GEMV (32 threads/WG, 2 rows/WG): cuts F32
+    // X loads 2x while keeping 40-core M5 Max busy on N = 64..256.
+    let f16_r2 = !r2
+        && !q8_r4_i8
+        && g16.is_none()
+        && w0.ty == GgmlType::F16
+        && tasks >= 32
+        && (l.x_group >= max_rows || l.x_group.is_multiple_of(2))
+        && x.binding().1.is_multiple_of(4)
+        && sets.iter().all(|(w, _)| {
+            w.t.binding().1.is_multiple_of(4) && w.row_bytes == w.cols * 2
+        });
     // Two-row BF16 streaming GEMV for m >= 2 (cuts X load issue traffic 2x while
     // keeping 16 rows/TG for full GPU occupancy on N >= 1024).
     let bf16_r2 = !r2
+        && !q8_r4_i8
+        && !f16_r2
         && g16.is_none()
         && w0.ty == GgmlType::Bf16
         && m >= 2
@@ -3540,6 +3623,8 @@ fn gemv_dispatch(
         && total_rows >= 1024;
     // Four-row Q4_0 m=1 GEMV for wide LM heads (shares X loads and -8*sum(x) across 4 rows).
     let q4_0_r4 = !r2
+        && !q8_r4_i8
+        && !f16_r2
         && !bf16_r2
         && g16.is_none()
         && w0.ty == GgmlType::Q4_0
@@ -3549,7 +3634,14 @@ fn gemv_dispatch(
         && max_rows >= GEMV_R2_MIN_ROWS;
     // Two rows a subgroup share one input row, so grouped inputs (GLM's
     // per-head attn_k_b) take one; the G16 kernels set their own rows.
-    let r = if !r2 && !bf16_r2 && !q4_0_r4 && g16.is_none() && l.x_group >= max_rows {
+    let r = if !r2
+        && !q8_r4_i8
+        && !f16_r2
+        && !bf16_r2
+        && !q4_0_r4
+        && g16.is_none()
+        && l.x_group >= max_rows
+    {
         let fallback = gemv_rows_per_subgroup(w0.ty, m, total_rows);
         #[cfg(target_os = "linux")]
         if let Some(profile) = &ctx.gemv_profile
@@ -3576,13 +3668,22 @@ fn gemv_dispatch(
         rtg
     } else if r2 || bf16_r2 {
         16
+    } else if q8_r4_i8 {
+        8
+    } else if f16_r2 {
+        2
     } else if q4_0_r4 {
         32
     } else {
         let per_sg = 32 / tasks.min(32);
         8 * per_sg * r
     };
-    let threads_per_tg = g16.map_or(256, |(_, _, tg)| tg);
+    let threads_per_tg = match g16 {
+        Some((_, _, tg)) => tg,
+        None if q8_r4_i8 => 64,
+        None if f16_r2 => 32,
+        None => 256,
+    };
     let mut groups = 0;
     for &(w, _) in sets {
         groups += w.rows.div_ceil(rows_per_tg);
@@ -3597,7 +3698,10 @@ fn gemv_dispatch(
     let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
     let name = match g16 {
         Some((name, _, _)) => name,
+        None if q8_r2_i8 => gemv_r2_i8_name(m)?,
         None if r2 => gemv_r2_name(m)?,
+        None if q8_r4_i8 => gemv_q8_0_r4_i8_name(m)?,
+        None if f16_r2 => gemv_f16_r2_name(m)?,
         None if bf16_r2 => gemv_bf16_r2_name(m)?,
         None if q4_0_r4 => "glm53_gemv_q4_0_m1_r4",
         None if r == 2 => match w0.ty {
