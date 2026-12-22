@@ -760,9 +760,9 @@ void main() {
 #else
 #define ASP_P0 9u
 #endif
-shared float asp_m[4];
-shared float asp_l[4];
-shared vec4 asp_acc[4][32];
+shared float asp_m[4][4];
+shared float asp_l[4][4];
+shared vec4 asp_acc[4][4][32];
 
 void main() {
     const uint c = gl_WorkGroupID.x;
@@ -835,11 +835,14 @@ void main() {
         sink[g] = F32(arg(4)).v[r * nh + h];
 #endif
 #ifdef KERNEL_inkling2_attn_split_rel_f32
-        if (lane < 4u) {
-            const uint64_t R = arg(9) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 16u + 4u * lane);
+        {
+            // Replicate the 4-lane rel query across every 4-lane quad so the
+            // inner bias dot only needs xor 1/2 (no subgroupBroadcast).
+            const uint l4 = lane & 3u;
+            const uint64_t R = arg(9) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 16u + 4u * l4);
             vec4 rv = F32x4(R).v[0];
             if (rel_clip_thr > 0.0) {
-                const uint64_t RC = arg(11) + 4u * (uint64_t(h) * 16u + 4u * lane);
+                const uint64_t RC = arg(11) + 4u * (uint64_t(h) * 16u + 4u * l4);
                 rv *= F32x4(RC).v[0];
                 float rsq = dot(rv, rv);
                 rsq += subgroupShuffleXor(rsq, 1u);
@@ -887,6 +890,18 @@ void main() {
                 vr[u] = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
 #endif
             }
+#ifdef KERNEL_inkling2_attn_split_rel_f32
+            // Hoist rel_table loads outside the g loop: dist = pos - (key + u)
+            // is identical across all g heads sharing this KV row.
+            vec4 rt[4];
+            const uint l4 = lane & 3u;
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                const uint dist = pos - (key + u);
+                rt[u] = (u <= rem && dist < extent)
+                    ? F32x4(arg(10) + uint64_t(dist) * 64u).v[l4]
+                    : vec4(0.0);
+            }
+#endif
             [[unroll]] for (uint g = 0u; g < 4u; g++) {
                 if (g >= g_step) break;
                 float sc[4];
@@ -898,12 +913,10 @@ void main() {
 #ifdef KERNEL_inkling2_attn_split_rel_f32
                         float rb = 0.0;
                         if (dist < extent) {
-                            const float part = lane < 4u
-                                ? dot(r_vec[g], F32x4(arg(10) + uint64_t(dist) * 64u).v[lane])
-                                : 0.0;
+                            const float part = dot(r_vec[g], rt[u]);
                             float s4 = part + subgroupShuffleXor(part, 1u);
                             s4 += subgroupShuffleXor(s4, 2u);
-                            rb = subgroupBroadcast(s4, 0u);
+                            rb = s4;
                         }
 #else
                         const float rb = dist < extent ? F32(rel_row[g]).v[dist] : 0.0;
@@ -931,55 +944,56 @@ void main() {
 
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
         if (g >= g_step) break;
-        const uint h = h0 + g;
         if (lane == 0u) {
-            asp_m[sg] = mx[g];
-            asp_l[sg] = sum[g];
+            asp_m[g][sg] = mx[g];
+            asp_l[g][sg] = sum[g];
         }
-        asp_acc[sg][lane] = acc[g];
-        barrier();
-        if (sg == 0u) {
-            const float M = max(max(asp_m[0], asp_m[1]), max(asp_m[2], asp_m[3]));
-            const float f0 = (M == -1.0 / 0.0 || asp_m[0] == -1.0 / 0.0) ? 0.0 : exp(asp_m[0] - M);
-            const float f1 = (M == -1.0 / 0.0 || asp_m[1] == -1.0 / 0.0) ? 0.0 : exp(asp_m[1] - M);
-            const float f2 = (M == -1.0 / 0.0 || asp_m[2] == -1.0 / 0.0) ? 0.0 : exp(asp_m[2] - M);
-            const float f3 = (M == -1.0 / 0.0 || asp_m[3] == -1.0 / 0.0) ? 0.0 : exp(asp_m[3] - M);
-            const vec4 a = asp_acc[0][lane] * f0 + asp_acc[1][lane] * f1
-                         + asp_acc[2][lane] * f2 + asp_acc[3][lane] * f3;
-            const float l_tot = asp_l[0] * f0 + asp_l[1] * f1 + asp_l[2] * f2 + asp_l[3] * f3;
-            if (chunks == 1u) {
+        asp_acc[g][sg][lane] = acc[g];
+    }
+    barrier();
+    // Each subgroup reduces and stores one head in parallel (8 barriers -> 1).
+    if (sg < g_step) {
+        const uint g = sg;
+        const uint h = h0 + g;
+        const float M = max(max(asp_m[g][0], asp_m[g][1]), max(asp_m[g][2], asp_m[g][3]));
+        const float f0 = (M == -1.0 / 0.0 || asp_m[g][0] == -1.0 / 0.0) ? 0.0 : exp(asp_m[g][0] - M);
+        const float f1 = (M == -1.0 / 0.0 || asp_m[g][1] == -1.0 / 0.0) ? 0.0 : exp(asp_m[g][1] - M);
+        const float f2 = (M == -1.0 / 0.0 || asp_m[g][2] == -1.0 / 0.0) ? 0.0 : exp(asp_m[g][2] - M);
+        const float f3 = (M == -1.0 / 0.0 || asp_m[g][3] == -1.0 / 0.0) ? 0.0 : exp(asp_m[g][3] - M);
+        const vec4 a = asp_acc[g][0][lane] * f0 + asp_acc[g][1][lane] * f1
+                     + asp_acc[g][2][lane] * f2 + asp_acc[g][3][lane] * f3;
+        const float l_tot = asp_l[g][0] * f0 + asp_l[g][1] * f1 + asp_l[g][2] * f2 + asp_l[g][3] * f3;
+        if (chunks == 1u) {
 #ifdef KERNEL_glimmer_attn_split
-                vec4 res = a / l_tot;
+            vec4 res = a / l_tot;
 #else
-                const float M0 = max(M, 0.0);
-                const float w = M == -1.0 / 0.0 ? 0.0 : exp(M - M0);
-                const float L = exp(-M0) + l_tot * w;
-                vec4 res = (M == -1.0 / 0.0) ? vec4(0.0) : ((a * w) / L);
+            const float M0 = max(M, 0.0);
+            const float w = M == -1.0 / 0.0 ? 0.0 : exp(M - M0);
+            const float L = exp(-M0) + l_tot * w;
+            vec4 res = (M == -1.0 / 0.0) ? vec4(0.0) : ((a * w) / L);
 #endif
-                const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
-                if (has_gate != 0u) {
-                    const vec4 gv = F32x4(arg(8) + q_off).v[lane];
-                    res = res / (vec4(1.0) + exp(-gv));
+            const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
+            if (has_gate != 0u) {
+                const vec4 gv = F32x4(arg(8) + q_off).v[lane];
+                res = res / (vec4(1.0) + exp(-gv));
+            }
+            if (out_bf16 != 0u) U32x2(arg(7) + (q_off >> 1u)).v[lane] = i2_bf16_words(res);
+            else F32x4(arg(7) + q_off).v[lane] = res;
+        } else {
+            const uint64_t P = arg(5) + 4u * (((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) + uint64_t(c)) * 130u);
+            if (M == -1.0 / 0.0) {
+                if (lane == 0u) {
+                    F32(P).v[0] = -1.0 / 0.0;
+                    F32(P).v[1] = 0.0;
                 }
-                if (out_bf16 != 0u) U32x2(arg(7) + (q_off >> 1u)).v[lane] = i2_bf16_words(res);
-                else F32x4(arg(7) + q_off).v[lane] = res;
             } else {
-                const uint64_t P = arg(5) + 4u * (((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) + uint64_t(c)) * 130u);
-                if (M == -1.0 / 0.0) {
-                    if (lane == 0u) {
-                        F32(P).v[0] = -1.0 / 0.0;
-                        F32(P).v[1] = 0.0;
-                    }
-                } else {
-                    F32x4(P + 8u).v[lane] = a;
-                    if (lane == 0u) {
-                        F32(P).v[0] = M;
-                        F32(P).v[1] = l_tot;
-                    }
+                F32x4(P + 8u).v[lane] = a;
+                if (lane == 0u) {
+                    F32(P).v[0] = M;
+                    F32(P).v[1] = l_tot;
                 }
             }
         }
-        barrier();
     }
 }
 #endif
