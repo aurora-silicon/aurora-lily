@@ -319,6 +319,74 @@ const Q8_REG_FNS_R1: [&str; REG_MAX_M] = [
     "gemm_skinny_q8_bf16_reg_m7_r1",
     "gemm_skinny_q8_bf16_reg_m8_r1",
 ];
+/// Vulkan `shaderInt8` variants (`quant_rows.glsl` with `QR_I8`).
+#[cfg(target_os = "linux")]
+const Q8_REG_FNS_I8: [&str; REG_MAX_M] = [
+    "gemm_skinny_q8_bf16_reg_m1_i8",
+    "gemm_skinny_q8_bf16_reg_m2_i8",
+    "gemm_skinny_q8_bf16_reg_m3_i8",
+    "gemm_skinny_q8_bf16_reg_m4_i8",
+    "gemm_skinny_q8_bf16_reg_m5_i8",
+    "gemm_skinny_q8_bf16_reg_m6_i8",
+    "gemm_skinny_q8_bf16_reg_m7_i8",
+    "gemm_skinny_q8_bf16_reg_m8_i8",
+];
+#[cfg(target_os = "linux")]
+const Q8_REG_FNS_R1_I8: [&str; REG_MAX_M] = [
+    "gemm_skinny_q8_bf16_reg_m1_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m2_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m3_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m4_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m5_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m6_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m7_r1_i8",
+    "gemm_skinny_q8_bf16_reg_m8_r1_i8",
+];
+#[cfg(target_os = "linux")]
+const Q8_REG_FNS_F32_I8: [&str; REG_MAX_M] = [
+    "gemm_skinny_q8_f32_reg_m1_i8",
+    "gemm_skinny_q8_f32_reg_m2_i8",
+    "gemm_skinny_q8_f32_reg_m3_i8",
+    "gemm_skinny_q8_f32_reg_m4_i8",
+    "gemm_skinny_q8_f32_reg_m5_i8",
+    "gemm_skinny_q8_f32_reg_m6_i8",
+    "gemm_skinny_q8_f32_reg_m7_i8",
+    "gemm_skinny_q8_f32_reg_m8_i8",
+];
+#[cfg(target_os = "linux")]
+const Q8_SETS_FNS_I8: [[&str; REG_MAX_M]; 2] = [
+    [
+        "gemm_skinny_q8_sets_m1_r1_i8",
+        "gemm_skinny_q8_sets_m2_r1_i8",
+        "gemm_skinny_q8_sets_m3_r1_i8",
+        "gemm_skinny_q8_sets_m4_r1_i8",
+        "gemm_skinny_q8_sets_m5_r1_i8",
+        "gemm_skinny_q8_sets_m6_r1_i8",
+        "gemm_skinny_q8_sets_m7_r1_i8",
+        "gemm_skinny_q8_sets_m8_r1_i8",
+    ],
+    [
+        "gemm_skinny_q8_sets_m1_i8",
+        "gemm_skinny_q8_sets_m2_i8",
+        "gemm_skinny_q8_sets_m3_i8",
+        "gemm_skinny_q8_sets_m4_i8",
+        "gemm_skinny_q8_sets_m5_i8",
+        "gemm_skinny_q8_sets_m6_i8",
+        "gemm_skinny_q8_sets_m7_i8",
+        "gemm_skinny_q8_sets_m8_i8",
+    ],
+];
+#[cfg(target_os = "linux")]
+fn q8_skinny_i8_ok(ctx: &MetalContext) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_QWEN4_SKINNY_I8").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    });
+    enabled && ctx.shader_int8()
+}
 /// Vulkan: the register-A body over up to four weights in one dispatch, at
 /// two weight rows per lane and at one (`gemm_skinny_q8_nt_sets`).
 #[cfg(target_os = "linux")]
@@ -493,7 +561,11 @@ fn dispatch_q8_reg(
     crate::kernels::ensure_disjoint(a, c, "skinny input/output")?;
     let (lanes_log2, rows) = crate::kernels::quant::rows_layout(w);
     let rows = if c.dtype() == DType::F32 { 2 } else { rows };
-    let name = if rows == 1 { Q8_REG_FNS_R1[m - 1] } else { names[m - 1] };
+    let name = if rows == 1 {
+        if q8_skinny_i8_ok(ctx) { Q8_REG_FNS_R1_I8[m - 1] } else { Q8_REG_FNS_R1[m - 1] }
+    } else {
+        names[m - 1]
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -594,6 +666,14 @@ pub fn gemm_skinny_q8_nt(
     // Register-A for small m (no threadgroup staging or barriers: the
     // narrow, deep mixers and routers are latency-bound in the staged walk).
     if q8_reg_routes(m, w, c) {
+        #[cfg(target_os = "linux")]
+        let names = match (q8_skinny_i8_ok(ctx), c.dtype()) {
+            (true, DType::F32) => &Q8_REG_FNS_F32_I8,
+            (true, _) => &Q8_REG_FNS_I8,
+            (false, DType::F32) => &Q8_REG_FNS_F32,
+            (false, _) => &Q8_REG_FNS,
+        };
+        #[cfg(not(target_os = "linux"))]
         let names = if c.dtype() == DType::F32 { &Q8_REG_FNS_F32 } else { &Q8_REG_FNS };
         return dispatch_q8_reg(ctx, pass, a, w, c, names, (m, k, n));
     }
@@ -698,8 +778,10 @@ pub fn gemm_skinny_q8_nt_sets_fused(
             ensure!(c.numel() == m * n, "C numel {} != {m}x{n}", c.numel());
         }
         let (rows, buffers, params, grid) = sets_dispatch_args(a, group, None)?;
+        let sets_fns =
+            if q8_skinny_i8_ok(ctx) { &Q8_SETS_FNS_I8 } else { &Q8_SETS_FNS };
         let pipeline =
-            ctx.pipeline(Q8_SETS_FNS[rows - 1][m - 1], SOURCE, MslVersion::V3_1)?;
+            ctx.pipeline(sets_fns[rows - 1][m - 1], SOURCE, MslVersion::V3_1)?;
         let params = params.map(u32::to_ne_bytes);
         let params: Vec<&[u8]> = params.iter().map(|p| &p[..]).collect();
         pass.dispatch_at(&pipeline, &buffers, &params, grid)?;
@@ -759,6 +841,18 @@ const Q8_HC_INJECT_FNS_R1: [&str; 3] = [
     "gemm_skinny_q8_hc_inject_m2_r1",
     "gemm_skinny_q8_hc_inject_m3_r1",
     "gemm_skinny_q8_hc_inject_m4_r1",
+];
+#[cfg(target_os = "linux")]
+const Q8_HC_INJECT_FNS_I8: [&str; 3] = [
+    "gemm_skinny_q8_hc_inject_m2_i8",
+    "gemm_skinny_q8_hc_inject_m3_i8",
+    "gemm_skinny_q8_hc_inject_m4_i8",
+];
+#[cfg(target_os = "linux")]
+const Q8_HC_INJECT_FNS_R1_I8: [&str; 3] = [
+    "gemm_skinny_q8_hc_inject_m2_r1_i8",
+    "gemm_skinny_q8_hc_inject_m3_r1_i8",
+    "gemm_skinny_q8_hc_inject_m4_r1_i8",
 ];
 
 /// Whether [`gemm_skinny_quant_hc_inject`] can compute `a[m, k] . w[n, k]^T`
@@ -874,8 +968,12 @@ pub fn gemm_skinny_quant_hc_inject(
 
     let (lanes_log2, rows) = crate::kernels::quant::rows_layout(w);
     let lanes_u32 = u32::try_from(lanes_log2).context("lanes_log2 exceeds u32")?;
-    let name =
-        if rows == 1 { Q8_HC_INJECT_FNS_R1[m - 2] } else { Q8_HC_INJECT_FNS[m - 2] };
+    let name = match (q8_skinny_i8_ok(ctx), rows == 1) {
+        (true, true) => Q8_HC_INJECT_FNS_R1_I8[m - 2],
+        (true, false) => Q8_HC_INJECT_FNS_I8[m - 2],
+        (false, true) => Q8_HC_INJECT_FNS_R1[m - 2],
+        (false, false) => Q8_HC_INJECT_FNS[m - 2],
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
