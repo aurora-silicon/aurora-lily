@@ -281,10 +281,40 @@ pub fn gemv_quant(
     }
     // Vulkan: the 4-bit GEMVs are the raw-code projection body at one
     // activation row (`vulkan/quant_rows.glsl`), with its params and grid.
+    // The 8-bit GEMVs with K >= 512 and K % 512 == 0 use the shaderInt8
+    // 4-row-per-thread kernel (16 lanes/row at K == 512, 32 lanes/row above)
+    // when available; K < 512 (e.g. K = 320 checked bit-identically by hc.rs)
+    // and K not divisible by 512 keep `gemv_q8_bf16*`.
     #[cfg(target_os = "linux")]
     {
         if w.bits == 4 {
             return gemv_q4_rows(ctx, pass, w, x, y, n, k, None);
+        }
+        if q8_r4_i8_ok(ctx, w) {
+            let fn_name = match (k == 512, y.dtype()) {
+                (true, DType::BF16) => "gemv_q8_r4_k512_i8_bf16",
+                (true, DType::F32) => "gemv_q8_r4_k512_i8_f32out",
+                (false, DType::BF16) => "gemv_q8_r4_i8_bf16",
+                (false, DType::F32) => "gemv_q8_r4_i8_f32out",
+                _ => anyhow::bail!("gemv output must be BF16 or F32"),
+            };
+            let tg = if k == 512 { 32 } else { 64 };
+            let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[
+                    w.codes.binding(),
+                    w.scales.binding(),
+                    w.biases.binding(),
+                    x.binding(),
+                    y.binding(),
+                ],
+                &[&u32_bytes(k), &u32_bytes(w.group_size), &u32_bytes(n)],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(8), 1, 1),
+                    threadgroup: (tg, 1, 1),
+                },
+            );
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -554,6 +584,14 @@ pub(crate) fn sets_dispatch_args<'a>(
 }
 
 #[cfg(target_os = "linux")]
+fn q8_r4_i8_ok(ctx: &MetalContext, w: &QuantWeights) -> bool {
+    ctx.shader_int8()
+        && w.bits == 8
+        && w.in_features() >= 512
+        && w.in_features().is_multiple_of(512)
+}
+
+#[cfg(target_os = "linux")]
 fn gemv_sets_dispatch(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -571,13 +609,23 @@ fn gemv_sets_dispatch(
             w.out_features()
         );
     }
-    // The 8-bit GEMV is one subgroup per row, as on Metal.
+    let use_q8_r4 = bits == 8 && indirect.is_none() && q8_r4_i8_ok(ctx, sets[0].0);
+    // The 8-bit GEMV is one subgroup per row, as on Metal; the r4_i8 variant
+    // always packs 8 output rows per workgroup.
     let layout = (bits == 8).then_some((5, 1));
-    let (rows, buffers, params, grid) = sets_dispatch_args(x, sets, layout)?;
-    let fn_name = match (bits, rows) {
-        (4, 1) => "gemv_q4_sets",
-        (4, _) => "gemv_q4_sets_2row",
-        _ => "gemv_q8_sets",
+    let (rows, buffers, params, mut grid) = sets_dispatch_args(x, sets, layout)?;
+    let fn_name = if use_q8_r4 {
+        let groups_x: usize =
+            sets.iter().map(|(w, _)| w.out_features().div_ceil(8)).sum();
+        let tg = if k == 512 { 32 } else { 64 };
+        grid = Grid::Threadgroups { groups: (groups_x, 1, 1), threadgroup: (tg, 1, 1) };
+        if k == 512 { "gemv_q8_r4_k512_i8_sets" } else { "gemv_q8_r4_i8_sets" }
+    } else {
+        match (bits, rows) {
+            (4, 1) => "gemv_q4_sets",
+            (4, _) => "gemv_q4_sets_2row",
+            _ => "gemv_q8_sets",
+        }
     };
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
     let params = params.map(u32::to_ne_bytes);

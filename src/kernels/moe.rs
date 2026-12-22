@@ -889,6 +889,7 @@ pub fn moe_gather_gemv_down_combine(
     // for the K past it.
     let name = match (cfg!(target_os = "linux"), w.bits, w.in_features()) {
         (true, 8, 513..) => "moe_gather_gemv_q8_down_combine_sg4",
+        (true, 8, _) if ctx.shader_int8() => "moe_gather_gemv_q8_down_combine_i8",
         (true, 8, _) => "moe_gather_gemv_q8_down_combine",
         (true, _, 1025..) => "moe_gather_gemv_q4_down_combine_sg4",
         _ => "moe_gather_gemv_q4_down_combine",
@@ -948,7 +949,9 @@ pub fn moe_gather_gemv_down_combine_named(
     let vulkan_rows = cfg!(target_os = "linux")
         && matches!(
             name,
-            "moe_gather_gemv_q4_down_combine" | "moe_gather_gemv_q8_down_combine"
+            "moe_gather_gemv_q4_down_combine"
+                | "moe_gather_gemv_q8_down_combine"
+                | "moe_gather_gemv_q8_down_combine_i8"
         );
     if vulkan_rows {
         let max_k = if w.bits == 8 { 512 } else { 1024 };

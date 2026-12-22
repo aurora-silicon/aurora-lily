@@ -442,10 +442,14 @@ pub fn hc_read_down_q8(
     let dims = check_read_down(
         hyper, w, down, inject, down_out, inj_out, inv_rms, h, groups, 1,
     )?;
+    #[cfg(target_os = "linux")]
+    let name = if ctx.shader_int8() { "hc_read_down_q8_i8_t2" } else { "hc_read_down_q8" };
+    #[cfg(not(target_os = "linux"))]
+    let name = "hc_read_down_q8";
     dispatch_read_down(
         ctx,
         pass,
-        "hc_read_down_q8",
+        name,
         hyper,
         w,
         down,
@@ -491,19 +495,38 @@ pub fn hc_read_down_q8_rows(
         hyper.shape()
     );
     let rows = hyper.shape()[0];
+    #[cfg(target_os = "linux")]
+    let name: &'static str = if ctx.shader_int8() {
+        match rows {
+            1 => "hc_read_down_q8_m1_i8_t2",
+            2 => "hc_read_down_q8_m2_i8_t2",
+            3 => "hc_read_down_q8_m3_i8_t2",
+            4 => "hc_read_down_q8_m4_i8_t2",
+            5 => "hc_read_down_q8_m5_i8_t2",
+            6 => "hc_read_down_q8_m6_i8_t2",
+            7 => "hc_read_down_q8_m7_i8_t2",
+            8 => "hc_read_down_q8_m8_i8_t2",
+            _ => anyhow::bail!("unsupported fused down row count {rows}"),
+        }
+    } else {
+        match rows {
+            1 => "hc_read_down_q8_m1",
+            2 => "hc_read_down_q8_m2",
+            3 => "hc_read_down_q8_m3",
+            4 => "hc_read_down_q8_m4",
+            5 => "hc_read_down_q8_m5",
+            6 => "hc_read_down_q8_m6",
+            7 => "hc_read_down_q8_m7",
+            8 => "hc_read_down_q8_m8",
+            _ => anyhow::bail!("unsupported fused down row count {rows}"),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let name: &'static str = match rows {
         1 => "hc_read_down_q8_m1",
         2 => "hc_read_down_q8_m2",
         3 => "hc_read_down_q8_m3",
         4 => "hc_read_down_q8_m4",
-        #[cfg(target_os = "linux")]
-        5 => "hc_read_down_q8_m5",
-        #[cfg(target_os = "linux")]
-        6 => "hc_read_down_q8_m6",
-        #[cfg(target_os = "linux")]
-        7 => "hc_read_down_q8_m7",
-        #[cfg(target_os = "linux")]
-        8 => "hc_read_down_q8_m8",
         _ => anyhow::bail!("unsupported fused down row count {rows}"),
     };
     let dims = check_read_down(
@@ -721,6 +744,32 @@ pub fn hc_read_up_mix_q8(
     groups: usize,
     w_bias: f32,
 ) -> Result<()> {
+    // Fast zero-SMEM, zero-barrier shaderInt8 path for Qwen4-35B-A3B decode
+    // (G = 4, R = 256, GS = 64).
+    #[cfg(target_os = "linux")]
+    if ctx.shader_int8()
+        && groups == 4
+        && down.numel() == 256
+        && up.group_size == 64
+        && hc_read_up_mix_fast_supported(up, down, h, groups, 1)
+        && up.scales.binding().1.is_multiple_of(4)
+        && up.biases.binding().1.is_multiple_of(4)
+    {
+        return dispatch_up_mix_fast_named(
+            ctx,
+            pass,
+            "hc_up_mix_fast_q8_g4_m1_silu_r4w_i8",
+            up,
+            down,
+            hyper,
+            w,
+            inv_rms,
+            mixed,
+            h,
+            1,
+            w_bias,
+        );
+    }
     // One instantiation per stream count: the per-stream registers need a
     // compile-time bound.
     let name: &'static str = match groups {
@@ -802,6 +851,31 @@ pub fn hc_read_up_mix_q8_rows(
         (1..=HC_MAX_G).contains(&groups),
         "streams {groups} outside 1..={HC_MAX_G}"
     );
+    #[cfg(target_os = "linux")]
+    if rows == 1
+        && groups == 4
+        && ctx.shader_int8()
+        && act.numel() == 256
+        && up.group_size == 64
+        && hc_read_up_mix_fast_supported(up, act, h, groups, 1)
+        && up.scales.binding().1.is_multiple_of(4)
+        && up.biases.binding().1.is_multiple_of(4)
+    {
+        return dispatch_up_mix_fast_named(
+            ctx,
+            pass,
+            "hc_up_mix_fast_q8_g4_m1_r4w_i8",
+            up,
+            act,
+            hyper,
+            w,
+            inv_rms,
+            mixed,
+            h,
+            1,
+            w_bias,
+        );
+    }
     let name = up_mix_shape_kernel(
         HC_UP_MIX_ROWS_FNS[groups - 1][rows - 1],
         groups,
@@ -827,7 +901,7 @@ pub(crate) fn wide_up_weight_supported(up: &QuantWeights, h: usize) -> bool {
 }
 
 /// Whether [`hc_read_up_mix_fast_q8_g4`] can run this batched read-gate up +
-/// mix (`G == 4`, `2 <= rows <= 8`, Q8 `up`, `R > 0`, `R % 64 == 0`,
+/// mix (`G == 4`, `1 <= rows <= 8`, Q8 `up`, `R > 0`, `R % 64 == 0`,
 /// `GS >= 16` power of two, 4-byte aligned `act`).
 #[cfg(target_os = "linux")]
 pub fn hc_read_up_mix_fast_supported(
@@ -838,7 +912,7 @@ pub fn hc_read_up_mix_fast_supported(
     rows: usize,
 ) -> bool {
     groups == 4
-        && (2..=8).contains(&rows)
+        && (1..=8).contains(&rows)
         && h > 0
         && h.checked_add(8).is_some_and(|v| u32::try_from(v).is_ok())
         && u32::try_from(up.in_features()).is_ok()
@@ -850,12 +924,57 @@ pub fn hc_read_up_mix_fast_supported(
 }
 
 /// Zero-shared-memory, zero-barrier Q8 up-projection + read-gate mix for
-/// `G == 4` and `2 <= rows <= 8` precomputed activation rows (`out.act`).
+/// `G == 4` and `1 <= rows <= 8` precomputed activation rows (`out.act`).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn hc_read_up_mix_fast_q8_g4(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
+    up: &QuantWeights,
+    act: &Tensor,
+    hyper: &Tensor,
+    w: &Tensor,
+    inv_rms: &Tensor,
+    mixed: &Tensor,
+    h: usize,
+    rows: usize,
+    w_bias: f32,
+) -> Result<()> {
+    let name = match rows {
+        1 => {
+            if up.in_features() == 256
+                && up.group_size == 64
+                && ctx.shader_int8()
+                && up.scales.binding().1.is_multiple_of(4)
+                && up.biases.binding().1.is_multiple_of(4)
+            {
+                "hc_up_mix_fast_q8_g4_m1_r4w_i8"
+            } else {
+                "hc_up_mix_fast_q8_g4_m1"
+            }
+        }
+        2 => "hc_up_mix_fast_q8_g4_m2",
+        3 => "hc_up_mix_fast_q8_g4_m3",
+        4 => "hc_up_mix_fast_q8_g4_m4",
+        5 => "hc_up_mix_fast_q8_g4_m5",
+        6 => "hc_up_mix_fast_q8_g4_m6",
+        7 => "hc_up_mix_fast_q8_g4_m7",
+        8 => "hc_up_mix_fast_q8_g4_m8",
+        _ => anyhow::bail!(
+            "hc_read_up_mix_fast_q8_g4 unsupported for rows={rows} h={h}"
+        ),
+    };
+    dispatch_up_mix_fast_named(
+        ctx, pass, name, up, act, hyper, w, inv_rms, mixed, h, rows, w_bias,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_up_mix_fast_named(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    name: &'static str,
     up: &QuantWeights,
     act: &Tensor,
     hyper: &Tensor,
@@ -911,16 +1030,6 @@ pub fn hc_read_up_mix_fast_q8_g4(
     crate::kernels::ensure_disjoint(w, mixed, "hc fast up norm/output")?;
     crate::kernels::ensure_disjoint(inv_rms, mixed, "hc fast up inv_rms/output")?;
 
-    let name = match rows {
-        2 => "hc_up_mix_fast_q8_g4_m2",
-        3 => "hc_up_mix_fast_q8_g4_m3",
-        4 => "hc_up_mix_fast_q8_g4_m4",
-        5 => "hc_up_mix_fast_q8_g4_m5",
-        6 => "hc_up_mix_fast_q8_g4_m6",
-        7 => "hc_up_mix_fast_q8_g4_m7",
-        8 => "hc_up_mix_fast_q8_g4_m8",
-        _ => unreachable!(),
-    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let sgs_per_tg = 4usize;
     let cols_per_tg = 2 * sgs_per_tg;
