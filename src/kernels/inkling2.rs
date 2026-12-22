@@ -5798,8 +5798,17 @@ pub fn embed(
     )
 }
 
-fn moe_gu_situ_name(ty: GgmlType) -> Result<&'static str> {
+fn moe_q8_i8_enabled(ctx: &MetalContext) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ctx.shader_int8()
+        && *ON.get_or_init(|| {
+            crate::kernels::linear::env_flag_default_on("LILY_I2_MOE_Q8_I8")
+        })
+}
+
+fn moe_gu_situ_name(ty: GgmlType, q8_i8: bool) -> Result<&'static str> {
     Ok(match ty {
+        GgmlType::Q8_0 if q8_i8 => "inkling2_moe_gu_situ_q8_0_i8",
         GgmlType::Q8_0 => "inkling2_moe_gu_situ_q8_0",
         GgmlType::Q4K => "inkling2_moe_gu_situ_q4_k",
         GgmlType::Q2K => "inkling2_moe_gu_situ_q2_k",
@@ -5826,8 +5835,9 @@ fn moe_gu_situ_name(ty: GgmlType) -> Result<&'static str> {
     })
 }
 
-fn moe_down_sum_name(ty: GgmlType) -> Result<&'static str> {
+fn moe_down_sum_name(ty: GgmlType, q8_i8: bool) -> Result<&'static str> {
     Ok(match ty {
+        GgmlType::Q8_0 if q8_i8 => "inkling2_moe_down_sum_q8_0_i8",
         GgmlType::Q8_0 => "inkling2_moe_down_sum_q8_0",
         GgmlType::Q4K => "inkling2_moe_down_sum_q4_k",
         GgmlType::Q2K => "inkling2_moe_down_sum_q2_k",
@@ -5940,7 +5950,8 @@ pub fn moe_gate_up_situ_ex(
     beta: f32,
     linear_beta: f32,
 ) -> Result<()> {
-    let p = ctx.pipeline(moe_gu_situ_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
+    let q8_i8 = w.ty == GgmlType::Q8_0 && moe_q8_i8_enabled(ctx);
+    let p = ctx.pipeline(moe_gu_situ_name(w.ty, q8_i8)?, SOURCE, MslVersion::V3_1)?;
     let (gx, tg) = match w.ty {
         GgmlType::Nvfp4 => (ff.div_ceil(32), 64),
         GgmlType::Iq2Xs | GgmlType::Iq2S => {
@@ -6106,7 +6117,8 @@ pub(crate) fn moe_down_rows(
     } else {
         let tg =
             if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4) { 128 } else { 256 };
-        (moe_down_sum_name(w.ty)?, h.div_ceil(8), tg)
+        let q8_i8 = w.ty == GgmlType::Q8_0 && moe_q8_i8_enabled(ctx);
+        (moe_down_sum_name(w.ty, q8_i8)?, h.div_ceil(8), tg)
     };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {

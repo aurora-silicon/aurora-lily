@@ -5,6 +5,14 @@
 #ifdef KERNEL_inkling2_moe_down_sum8_nvfp4
 #define KERNEL_inkling2_moe_down_sum_nvfp4
 #endif
+#ifdef KERNEL_inkling2_moe_gu_situ_q8_0_i8
+#define KERNEL_inkling2_moe_gu_situ_q8_0
+#define I2MD_Q8_I8
+#endif
+#ifdef KERNEL_inkling2_moe_down_sum_q8_0_i8
+#define KERNEL_inkling2_moe_down_sum_q8_0
+#define I2MD_Q8_I8
+#endif
 #if defined(KERNEL_inkling2_embed_iq2_s) || \
     defined(KERNEL_inkling2_embed_iq4_nl) || \
     defined(KERNEL_inkling2_embed_q4_0) || \
@@ -235,6 +243,17 @@
 #if defined(KERNEL_inkling2_moe_gu_situ_q8_0) || defined(KERNEL_inkling2_moe_down_sum_q8_0)
 // Read-only U16 buffer ref for Q8_0 block scales in ungated (zero Int8 cap) decode kernels.
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2mdU16RO { uint16_t v[]; };
+#ifdef I2MD_Q8_I8
+// Hardware shaderInt8 8-byte signed int8 -> f32 unpack (exact for [-128, 127],
+// bit-identical to i2_q8_unpack8). Only enabled for *_i8 variants so base
+// kernels emit zero OpCapability Int8.
+void i2md_q8_unpack8(u16vec4 p, out vec4 lo, out vec4 hi) {
+    lo = vec4(i8vec4(unpack8(int(pack32(p.xy)))));
+    hi = vec4(i8vec4(unpack8(int(pack32(p.zw)))));
+}
+#else
+#define i2md_q8_unpack8 i2_q8_unpack8
+#endif
 #endif
 
 
@@ -1411,13 +1430,13 @@ void main() {
                 const vec4 x0 = I2ROF32x4(xt + 32ul * uint64_t(h)).v[0];
                 const vec4 x1 = I2ROF32x4(xt + 32ul * uint64_t(h) + 16ul).v[0];
                 vec4 wa, wb;
-                i2_q8_unpack8(pg0, wa, wb);
+                i2md_q8_unpack8(pg0, wa, wb);
                 sg0 = fma(wa, x0, sg0); sg0 = fma(wb, x1, sg0);
-                i2_q8_unpack8(pu0, wa, wb);
+                i2md_q8_unpack8(pu0, wa, wb);
                 su0 = fma(wa, x0, su0); su0 = fma(wb, x1, su0);
-                i2_q8_unpack8(pg1, wa, wb);
+                i2md_q8_unpack8(pg1, wa, wb);
                 sg1 = fma(wa, x0, sg1); sg1 = fma(wb, x1, sg1);
-                i2_q8_unpack8(pu1, wa, wb);
+                i2md_q8_unpack8(pu1, wa, wb);
                 su1 = fma(wa, x0, su1); su1 = fma(wb, x1, su1);
             }
             const vec2 d0 = unpackHalf2x16(uint(dg0_r) | (uint(du0_r) << 16u));
@@ -1443,9 +1462,9 @@ void main() {
                 const vec4 x0 = I2ROF32x4(xt + 32ul * uint64_t(h)).v[0];
                 const vec4 x1 = I2ROF32x4(xt + 32ul * uint64_t(h) + 16ul).v[0];
                 vec4 wa, wb;
-                i2_q8_unpack8(pg0, wa, wb);
+                i2md_q8_unpack8(pg0, wa, wb);
                 sg0 = fma(wa, x0, sg0); sg0 = fma(wb, x1, sg0);
-                i2_q8_unpack8(pu0, wa, wb);
+                i2md_q8_unpack8(pu0, wa, wb);
                 su0 = fma(wa, x0, su0); su0 = fma(wb, x1, su0);
             }
             const vec2 d0 = unpackHalf2x16(uint(dg0_r) | (uint(du0_r) << 16u));
@@ -1803,17 +1822,17 @@ void i2md_q8_pair_burst(uint64_t b0, uint64_t b1, uint64_t xt, inout float k0, i
     vec4 s0 = vec4(0.0), s1 = vec4(0.0);
     vec4 wa, wb, x0, x1;
     x0 = I2ROF32x4(xt +  0ul).v[0]; x1 = I2ROF32x4(xt + 16ul).v[0];
-    i2_q8_unpack8(p00, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
-    i2_q8_unpack8(p10, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    i2md_q8_unpack8(p00, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p10, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
     x0 = I2ROF32x4(xt + 32ul).v[0]; x1 = I2ROF32x4(xt + 48ul).v[0];
-    i2_q8_unpack8(p01, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
-    i2_q8_unpack8(p11, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    i2md_q8_unpack8(p01, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p11, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
     x0 = I2ROF32x4(xt + 64ul).v[0]; x1 = I2ROF32x4(xt + 80ul).v[0];
-    i2_q8_unpack8(p02, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
-    i2_q8_unpack8(p12, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    i2md_q8_unpack8(p02, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p12, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
     x0 = I2ROF32x4(xt + 96ul).v[0]; x1 = I2ROF32x4(xt + 112ul).v[0];
-    i2_q8_unpack8(p03, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
-    i2_q8_unpack8(p13, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    i2md_q8_unpack8(p03, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p13, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
     const vec2 d = unpackHalf2x16(uint(d0_r) | (uint(d1_r) << 16u));
     k0 = fma(d.x, i2_q8_sum(s0), k0);
     k1 = fma(d.y, i2_q8_sum(s1), k1);
@@ -1824,13 +1843,13 @@ void i2md_q8_single_burst(uint64_t b0, uint64_t xt, inout float k0) {
     Q8Pairs q0 = Q8Pairs(b0 + 2ul);
     const u16vec4 p00 = q0.v[0], p01 = q0.v[1], p02 = q0.v[2], p03 = q0.v[3];
     vec4 s0 = vec4(0.0), wa, wb;
-    i2_q8_unpack8(p00, wa, wb);
+    i2md_q8_unpack8(p00, wa, wb);
     s0 = fma(wa, I2ROF32x4(xt +  0ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 16ul).v[0], s0);
-    i2_q8_unpack8(p01, wa, wb);
+    i2md_q8_unpack8(p01, wa, wb);
     s0 = fma(wa, I2ROF32x4(xt + 32ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 48ul).v[0], s0);
-    i2_q8_unpack8(p02, wa, wb);
+    i2md_q8_unpack8(p02, wa, wb);
     s0 = fma(wa, I2ROF32x4(xt + 64ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 80ul).v[0], s0);
-    i2_q8_unpack8(p03, wa, wb);
+    i2md_q8_unpack8(p03, wa, wb);
     s0 = fma(wa, I2ROF32x4(xt + 96ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 112ul).v[0], s0);
     k0 = fma(unpackHalf2x16(uint(d0_r)).x, i2_q8_sum(s0), k0);
 }
