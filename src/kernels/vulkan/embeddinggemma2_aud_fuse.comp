@@ -161,7 +161,7 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // 1b. Audio FFN-up BF16 GEMM + clamp(silu(clamp(acc, out_clamp)), inp_clamp) -> BF16
-//     Large-M (M > 64): 64x64 tile (2 subgroups = 64 threads), pipelined MAT_K64.
+//     Large-M (M > 64): 64x64 tile (4 subgroups = 128 threads), spill-free 16-row MAT_K64.
 // Grid: (ceil(N / 64), ceil(M / 64), 1), 128 threads (4 subgroups x 16 rows).
 // Buffers: 0 X (BF16 [M, K]), 1 W (BF16 [N, K]), 2 out_bf16 (BF16 [M, N]).
 // Params:  3 K, 4 N, 5 M, 6 out_min, 7 out_max, 8 inp_min, 9 inp_max.
