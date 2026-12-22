@@ -1,5 +1,5 @@
 //! DFlash2 parallel block-diffusion speculative drafter GPU kernels
-//! (`vulkan/dflash2.comp`).
+//! (`vulkan/dflash2.comp`, `vulkan/dflash2_gemm.comp`).
 //!
 //! Covers auxiliary target-feature packing, GPU-side anchor+mask block ID
 //! filling, grouped causal dynamic depthwise convolutions, sliding-ring KV
@@ -10,6 +10,8 @@
 
 use anyhow::{Result, ensure};
 
+use crate::gguf::GgmlType;
+use crate::kernels::glm53::{QWeight, QWeightLayout};
 use crate::kernels::sample::{DraftDists, SAMPLE_K_CAP};
 use crate::kernels::{Arg, Pos, Rope};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
@@ -876,6 +878,75 @@ pub fn tree_selector_bf16(
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )
+}
+
+/// `y_s[i] = w_s x[i]` for the `m` rows of a draft block, up to four Q4_K
+/// weights over one BF16 input `[m, K]`, on 8x8x8 BF16 cooperative matrices
+/// (`vulkan/dflash2_gemm.comp`). Returns `false`, with nothing encoded, where
+/// the row-exact GEMVs have to serve: another weight or output type, another
+/// layout, fewer than five rows or more than eight, or a GPU without those
+/// matrices.
+///
+/// Weights round to BF16 as in the prefill GEMMs, so results are not those of
+/// [`qwen_gguf::gemv_sets`] to the bit. Only proposals may use it.
+pub(crate) fn draft_gemm_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<bool> {
+    let Some(&(w0, _)) = sets.first() else { return Ok(false) };
+    let k = w0.cols;
+    let weight_ok = |w: &QWeight| {
+        w.ty == GgmlType::Q4K
+            && w.cols == k
+            && w.mlx.is_none()
+            && w.layout == QWeightLayout::RowMajor
+            && w.t.binding().1.is_multiple_of(16)
+            && w.row_bytes.is_multiple_of(16)
+    };
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix8_bf16()
+        || ctx.matrix_units()
+        || sets.len() > 4
+        || !(5..=8).contains(&m)
+        || !k.is_multiple_of(256)
+        || x.dtype() != DType::BF16
+        || !x.binding().1.is_multiple_of(16)
+        || !sets
+            .iter()
+            .all(|(w, y)| weight_ok(w) && matches!(y.dtype(), DType::BF16 | DType::F32))
+    {
+        return Ok(false);
+    }
+    ensure!(x.numel() >= m * k, "draft GEMM input of {}", x.numel());
+    let mut bf_mask = 0u32;
+    let mut groups = 0;
+    for (s, (w, y)) in sets.iter().enumerate() {
+        ensure!(y.numel() >= m * w.rows, "draft GEMM output of {}", y.numel());
+        bf_mask |= u32::from(y.dtype() == DType::BF16) << s;
+        groups += w.rows.div_ceil(32);
+    }
+    let mut bindings = vec![x.binding()];
+    bindings.extend((0..4).map(|s| sets.get(s).map_or(x, |(w, _)| &w.t).binding()));
+    bindings.extend((0..4).map(|s| sets.get(s).map_or(x, |(_, y)| *y).binding()));
+    let mut params = vec![Param::U32(k as u32)];
+    params.extend(
+        (0..4).map(|s| Param::U32(sets.get(s).map_or(0, |(w, _)| w.row_bytes) as u32)),
+    );
+    params.extend(
+        (0..4).map(|s| Param::U32(sets.get(s).map_or(0, |(w, _)| w.rows) as u32)),
+    );
+    params.extend([Param::U32(m as u32), Param::U32(bf_mask)]);
+    let p = ctx.pipeline("dflash2_gemm_q4_k", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (128, 1, 1) },
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
