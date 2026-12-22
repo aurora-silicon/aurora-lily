@@ -213,16 +213,235 @@ fn generic_snapshot_bytes(
     Ok(total)
 }
 
+/// Dispatches an expression uniformly across every [`GraphBackend`] variant.
+///
+/// The first form runs the same expression on all 8 variants; the second
+/// splits `Generic` from the standalone executors. Both centralize the
+/// `#[cfg(target_os = "linux")]` gate for `Mistral5`.
+macro_rules! dispatch_backend {
+    ($self:expr, |$exec:ident| $body:expr) => {
+        match $self {
+            GraphBackend::Generic($exec) => $body,
+            GraphBackend::Gemma4($exec) => $body,
+            GraphBackend::Glimmer($exec) => $body,
+            GraphBackend::Glm53($exec) => $body,
+            GraphBackend::Ds4($exec) => $body,
+            GraphBackend::Qwen4Exp($exec) => $body,
+            GraphBackend::Inkling2($exec) => $body,
+            #[cfg(target_os = "linux")]
+            GraphBackend::Mistral5($exec) => $body,
+        }
+    };
+    ($self:expr, generic: |$g:ident| $gbody:expr, other: |$exec:ident| $obody:expr) => {
+        match $self {
+            GraphBackend::Generic($g) => $gbody,
+            GraphBackend::Gemma4($exec) => $obody,
+            GraphBackend::Glimmer($exec) => $obody,
+            GraphBackend::Glm53($exec) => $obody,
+            GraphBackend::Ds4($exec) => $obody,
+            GraphBackend::Qwen4Exp($exec) => $obody,
+            GraphBackend::Inkling2($exec) => $obody,
+            #[cfg(target_os = "linux")]
+            GraphBackend::Mistral5($exec) => $obody,
+        }
+    };
+}
+
+/// Dispatches over a [`GraphBackend`] and wraps each return value into the
+/// matching boxed variant of `$out`.
+macro_rules! map_backend_to {
+    ($self:expr, $out:ident, generic: |$g:ident| $gbody:expr, other: |$exec:ident| $obody:expr) => {
+        match $self {
+            GraphBackend::Generic($g) => $out::Generic(Box::new($gbody)),
+            GraphBackend::Gemma4($exec) => $out::Gemma4(Box::new($obody)),
+            GraphBackend::Glimmer($exec) => $out::Glimmer(Box::new($obody)),
+            GraphBackend::Glm53($exec) => $out::Glm53(Box::new($obody)),
+            GraphBackend::Ds4($exec) => $out::Ds4(Box::new($obody)),
+            GraphBackend::Qwen4Exp($exec) => $out::Qwen4Exp(Box::new($obody)),
+            GraphBackend::Inkling2($exec) => $out::Inkling2(Box::new($obody)),
+            #[cfg(target_os = "linux")]
+            GraphBackend::Mistral5($exec) => $out::Mistral5(Box::new($obody)),
+        }
+    };
+}
+
+/// Dispatches a method uniformly across every [`GraphSnapshotInner`] variant.
+macro_rules! dispatch_snapshot {
+    ($self:expr, |$s:ident| $body:expr) => {
+        match $self {
+            GraphSnapshotInner::Generic($s) => $body,
+            GraphSnapshotInner::Gemma4($s) => $body,
+            GraphSnapshotInner::Glimmer($s) => $body,
+            GraphSnapshotInner::Glm53($s) => $body,
+            GraphSnapshotInner::Ds4($s) => $body,
+            GraphSnapshotInner::Qwen4Exp($s) => $body,
+            GraphSnapshotInner::Inkling2($s) => $body,
+            #[cfg(target_os = "linux")]
+            GraphSnapshotInner::Mistral5($s) => $body,
+        }
+    };
+}
+
+/// Dispatches an expression uniformly across every [`GraphStateInner`] variant.
+macro_rules! dispatch_state {
+    ($self:expr, |$s:ident| $body:expr) => {
+        match $self {
+            GraphStateInner::Generic($s) => $body,
+            GraphStateInner::Gemma4($s) => $body,
+            GraphStateInner::Glimmer($s) => $body,
+            GraphStateInner::Glm53($s) => $body,
+            GraphStateInner::Ds4($s) => $body,
+            GraphStateInner::Qwen4Exp($s) => $body,
+            GraphStateInner::Inkling2($s) => $body,
+            #[cfg(target_os = "linux")]
+            GraphStateInner::Mistral5($s) => $body,
+        }
+    };
+}
+
+/// Maps each [`GraphStateInner`] variant to the matching boxed
+/// [`GraphSnapshotInner`] variant.
+macro_rules! map_state_to_snapshot {
+    ($self:expr, |$s:ident| $body:expr) => {
+        match $self {
+            GraphStateInner::Generic($s) => GraphSnapshotInner::Generic(Box::new($body)),
+            GraphStateInner::Gemma4($s) => GraphSnapshotInner::Gemma4(Box::new($body)),
+            GraphStateInner::Glimmer($s) => GraphSnapshotInner::Glimmer(Box::new($body)),
+            GraphStateInner::Glm53($s) => GraphSnapshotInner::Glm53(Box::new($body)),
+            GraphStateInner::Ds4($s) => GraphSnapshotInner::Ds4(Box::new($body)),
+            GraphStateInner::Qwen4Exp($s) => {
+                GraphSnapshotInner::Qwen4Exp(Box::new($body))
+            }
+            GraphStateInner::Inkling2($s) => {
+                GraphSnapshotInner::Inkling2(Box::new($body))
+            }
+            #[cfg(target_os = "linux")]
+            GraphStateInner::Mistral5($s) => {
+                GraphSnapshotInner::Mistral5(Box::new($body))
+            }
+        }
+    };
+}
+
+/// Dispatches a matched `(state, snapshot)` pair across all backends.
+macro_rules! dispatch_state_snapshot {
+    ($state:expr, $snap:expr, |$s:ident, $sn:ident| $body:expr, mismatch: $err:literal) => {
+        match ($state, $snap) {
+            (GraphStateInner::Generic($s), GraphSnapshotInner::Generic($sn)) => $body,
+            (GraphStateInner::Gemma4($s), GraphSnapshotInner::Gemma4($sn)) => $body,
+            (GraphStateInner::Glimmer($s), GraphSnapshotInner::Glimmer($sn)) => $body,
+            (GraphStateInner::Glm53($s), GraphSnapshotInner::Glm53($sn)) => $body,
+            (GraphStateInner::Ds4($s), GraphSnapshotInner::Ds4($sn)) => $body,
+            (GraphStateInner::Qwen4Exp($s), GraphSnapshotInner::Qwen4Exp($sn)) => $body,
+            (GraphStateInner::Inkling2($s), GraphSnapshotInner::Inkling2($sn)) => $body,
+            #[cfg(target_os = "linux")]
+            (GraphStateInner::Mistral5($s), GraphSnapshotInner::Mistral5($sn)) => $body,
+            _ => bail!($err),
+        }
+    };
+}
+
+/// Dispatches a matched `(dst_state, src_state)` pair across all backends.
+macro_rules! dispatch_state_pair {
+    ($dst:expr, $src:expr, |$d:ident, $s:ident| $body:expr, mismatch: $err:literal) => {
+        match ($dst, $src) {
+            (GraphStateInner::Generic($d), GraphStateInner::Generic($s)) => $body,
+            (GraphStateInner::Gemma4($d), GraphStateInner::Gemma4($s)) => $body,
+            (GraphStateInner::Glimmer($d), GraphStateInner::Glimmer($s)) => $body,
+            (GraphStateInner::Glm53($d), GraphStateInner::Glm53($s)) => $body,
+            (GraphStateInner::Ds4($d), GraphStateInner::Ds4($s)) => $body,
+            (GraphStateInner::Qwen4Exp($d), GraphStateInner::Qwen4Exp($s)) => $body,
+            (GraphStateInner::Inkling2($d), GraphStateInner::Inkling2($s)) => $body,
+            #[cfg(target_os = "linux")]
+            (GraphStateInner::Mistral5($d), GraphStateInner::Mistral5($s)) => $body,
+            _ => bail!($err),
+        }
+    };
+}
+
+/// Dispatches an expression uniformly across every [`GraphScratchInner`] variant.
+macro_rules! dispatch_scratch {
+    ($self:expr, |$b:ident| $body:expr) => {
+        match $self {
+            GraphScratchInner::Generic($b) => $body,
+            GraphScratchInner::Gemma4($b) => $body,
+            GraphScratchInner::Glimmer($b) => $body,
+            GraphScratchInner::Glm53($b) => $body,
+            GraphScratchInner::Ds4($b) => $body,
+            GraphScratchInner::Qwen4Exp($b) => $body,
+            GraphScratchInner::Inkling2($b) => $body,
+            #[cfg(target_os = "linux")]
+            GraphScratchInner::Mistral5($b) => $body,
+        }
+    };
+}
+
+/// Dispatches a matched `(backend, state, scratch)` triple across all backends,
+/// returning `$err` when the three values do not belong to the same backend.
+macro_rules! dispatch_triple {
+    (
+        $backend:expr, $state:expr, $scratch:expr,
+        generic: |$g:ident, $gst:ident, $gsc:ident| $gbody:expr,
+        other: |$exec:ident, $st:ident, $b:ident| $obody:expr,
+        mismatch: $err:literal
+    ) => {
+        match ($backend, $state, $scratch) {
+            (
+                GraphBackend::Generic($g),
+                GraphStateInner::Generic($gst),
+                GraphScratchInner::Generic($gsc),
+            ) => $gbody,
+            (
+                GraphBackend::Gemma4($exec),
+                GraphStateInner::Gemma4($st),
+                GraphScratchInner::Gemma4($b),
+            ) => $obody,
+            (
+                GraphBackend::Glimmer($exec),
+                GraphStateInner::Glimmer($st),
+                GraphScratchInner::Glimmer($b),
+            ) => $obody,
+            (
+                GraphBackend::Glm53($exec),
+                GraphStateInner::Glm53($st),
+                GraphScratchInner::Glm53($b),
+            ) => $obody,
+            (
+                GraphBackend::Ds4($exec),
+                GraphStateInner::Ds4($st),
+                GraphScratchInner::Ds4($b),
+            ) => $obody,
+            (
+                GraphBackend::Qwen4Exp($exec),
+                GraphStateInner::Qwen4Exp($st),
+                GraphScratchInner::Qwen4Exp($b),
+            ) => $obody,
+            (
+                GraphBackend::Inkling2($exec),
+                GraphStateInner::Inkling2($st),
+                GraphScratchInner::Inkling2($b),
+            ) => $obody,
+            #[cfg(target_os = "linux")]
+            (
+                GraphBackend::Mistral5($exec),
+                GraphStateInner::Mistral5($st),
+                GraphScratchInner::Mistral5($b),
+            ) => $obody,
+            _ => bail!($err),
+        }
+    };
+}
+
 enum GraphBackend {
-    Generic(LoadedGraph),
-    Gemma4(Gemma4GraphExec),
-    Glimmer(GlimmerGraphExec),
-    Glm53(Glm53GraphExec),
-    Ds4(Ds4GraphExec),
-    Qwen4Exp(Qwen4ExpGraphExec),
-    Inkling2(Inkling2GraphExec),
+    Generic(Box<LoadedGraph>),
+    Gemma4(Box<Gemma4GraphExec>),
+    Glimmer(Box<GlimmerGraphExec>),
+    Glm53(Box<Glm53GraphExec>),
+    Ds4(Box<Ds4GraphExec>),
+    Qwen4Exp(Box<Qwen4ExpGraphExec>),
+    Inkling2(Box<Inkling2GraphExec>),
     #[cfg(target_os = "linux")]
-    Mistral5(Mistral5GraphExec),
+    Mistral5(Box<Mistral5GraphExec>),
 }
 
 impl GraphBackend {
@@ -253,21 +472,50 @@ pub struct GraphModel {
 }
 
 #[derive(Clone)]
+struct GenericGraphSnapshot {
+    core: UnifiedSnapshot,
+    dflash2: Option<Rc<crate::dflash2::DFlash2Snapshot>>,
+    mtp: Option<GenericMtpSnapshot>,
+    mtp_pending: Option<Vec<u8>>,
+}
+
+impl GenericGraphSnapshot {
+    fn pos(&self) -> usize {
+        self.core.pos()
+    }
+
+    fn bytes(&self) -> usize {
+        self.core.bytes()
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
+            + self.mtp.as_ref().map_or(0, GenericMtpSnapshot::bytes)
+            + self.mtp_pending.as_ref().map_or(0, Vec::len)
+    }
+
+    fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "graph_ir DFlash2 state cannot be persisted");
+        let mut out = self.core.layout()?;
+        if let Some(pending) = self
+            .mtp_pending
+            .as_deref()
+            .or_else(|| self.mtp.as_ref().map(|m| m.pending_h.as_slice()))
+        {
+            out.push(Segment::Bytes(pending.to_vec()));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone)]
 enum GraphSnapshotInner {
-    Generic {
-        core: UnifiedSnapshot,
-        dflash2: Option<Rc<crate::dflash2::DFlash2Snapshot>>,
-        mtp: Option<GenericMtpSnapshot>,
-        mtp_pending: Option<Vec<u8>>,
-    },
-    Gemma4(Gemma4GraphSnapshot),
-    Glimmer(GlimmerGraphSnapshot),
-    Glm53(Glm53GraphSnapshot),
-    Ds4(Ds4GraphSnapshot),
-    Qwen4Exp(Qwen4ExpGraphSnapshot),
-    Inkling2(Inkling2GraphSnapshot),
+    Generic(Box<GenericGraphSnapshot>),
+    Gemma4(Box<Gemma4GraphSnapshot>),
+    Glimmer(Box<GlimmerGraphSnapshot>),
+    Glm53(Box<Glm53GraphSnapshot>),
+    Ds4(Box<Ds4GraphSnapshot>),
+    Qwen4Exp(Box<Qwen4ExpGraphSnapshot>),
+    Inkling2(Box<Inkling2GraphSnapshot>),
     #[cfg(target_os = "linux")]
-    Mistral5(Mistral5GraphSnapshot),
+    Mistral5(Box<Mistral5GraphSnapshot>),
 }
 
 /// Snapshot recording the position and any recurrent/sliding-window state
@@ -280,85 +528,193 @@ pub struct GraphSnapshot {
 #[cfg(test)]
 impl GraphSnapshot {
     pub(crate) fn from_inkling2(inner: Inkling2GraphSnapshot) -> Self {
-        Self { inner: GraphSnapshotInner::Inkling2(inner) }
+        Self { inner: GraphSnapshotInner::Inkling2(Box::new(inner)) }
     }
 }
 
 impl SnapshotApi for GraphSnapshot {
     fn pos(&self) -> usize {
-        match &self.inner {
-            GraphSnapshotInner::Generic { core, .. } => core.pos(),
-            GraphSnapshotInner::Gemma4(s) => s.pos(),
-            GraphSnapshotInner::Glimmer(s) => s.pos(),
-            GraphSnapshotInner::Glm53(s) => s.pos(),
-            GraphSnapshotInner::Ds4(s) => s.pos(),
-            GraphSnapshotInner::Qwen4Exp(s) => s.pos(),
-            GraphSnapshotInner::Inkling2(s) => s.pos(),
-            #[cfg(target_os = "linux")]
-            GraphSnapshotInner::Mistral5(s) => s.pos(),
-        }
+        dispatch_snapshot!(&self.inner, |s| s.pos())
     }
 
     fn bytes(&self) -> usize {
-        match &self.inner {
-            GraphSnapshotInner::Generic { core, dflash2, mtp, mtp_pending } => {
-                core.bytes()
-                    + dflash2.as_ref().map_or(0, |d| d.bytes())
-                    + mtp.as_ref().map_or(0, GenericMtpSnapshot::bytes)
-                    + mtp_pending.as_ref().map_or(0, Vec::len)
-            }
-            GraphSnapshotInner::Gemma4(s) => s.bytes(),
-            GraphSnapshotInner::Glimmer(s) => s.bytes(),
-            GraphSnapshotInner::Glm53(s) => s.bytes(),
-            GraphSnapshotInner::Ds4(s) => s.bytes(),
-            GraphSnapshotInner::Qwen4Exp(s) => s.bytes(),
-            GraphSnapshotInner::Inkling2(s) => s.bytes(),
-            #[cfg(target_os = "linux")]
-            GraphSnapshotInner::Mistral5(s) => s.bytes(),
-        }
+        dispatch_snapshot!(&self.inner, |s| s.bytes())
     }
 
     fn layout(&self) -> Result<Vec<Segment>> {
-        match &self.inner {
-            GraphSnapshotInner::Generic { core, dflash2, mtp, mtp_pending } => {
-                ensure!(
-                    dflash2.is_none(),
-                    "graph_ir DFlash2 state cannot be persisted"
-                );
-                let mut out = core.layout()?;
-                if let Some(pending) = mtp_pending
-                    .as_deref()
-                    .or_else(|| mtp.as_ref().map(|m| m.pending_h.as_slice()))
-                {
-                    out.push(Segment::Bytes(pending.to_vec()));
-                }
-                Ok(out)
-            }
-            GraphSnapshotInner::Gemma4(s) => s.layout(),
-            GraphSnapshotInner::Glimmer(s) => s.layout(),
-            GraphSnapshotInner::Glm53(s) => s.layout(),
-            GraphSnapshotInner::Ds4(s) => s.layout(),
-            GraphSnapshotInner::Qwen4Exp(s) => s.layout(),
-            GraphSnapshotInner::Inkling2(s) => s.layout(),
-            #[cfg(target_os = "linux")]
-            GraphSnapshotInner::Mistral5(s) => s.layout(),
+        dispatch_snapshot!(&self.inner, |s| s.layout())
+    }
+}
+
+struct GenericGraphState {
+    core: UnifiedState,
+    spec: GraphSpecState,
+}
+
+impl GenericGraphState {
+    fn position(&self) -> usize {
+        self.core.pos()
+    }
+
+    fn capacity(&self) -> usize {
+        self.core.capacity()
+    }
+
+    fn bytes(&self) -> usize {
+        self.core.bytes() + self.spec.bytes()
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.core.advance(n);
+        if n > 0
+            && let Some(h) = self.spec.hybrid_mut()
+        {
+            h.invalidate_mtp();
         }
+    }
+
+    fn truncate(&mut self, pos: usize) {
+        self.core.truncate(pos);
+        self.spec.truncate(pos);
+    }
+
+    fn rollback(&mut self, pos: usize) -> Result<()> {
+        self.core.rollback(pos)?;
+        self.spec.truncate(pos);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.core.reset()?;
+        self.spec.reset();
+        Ok(())
+    }
+
+    fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
+        if let Some(dst) = self.spec.dflash2_state_mut() {
+            dst.ensure_full_capacity_for_pos(ctx, tokens, self.core.pos())?;
+        }
+        if let Some(m) = self.spec.mtp_state_mut() {
+            m.ensure_capacity(ctx, tokens)?;
+        }
+        self.core.ensure_capacity(ctx, tokens)
+    }
+
+    fn snapshot(&self, ctx: &MetalContext) -> Result<GenericGraphSnapshot> {
+        let core = self.core.snapshot(ctx)?;
+        let dflash2 = self.spec.snapshot(ctx)?.map(Rc::new);
+        let mtp = self.spec.snapshot_mtp(core.pos());
+        Ok(GenericGraphSnapshot { core, dflash2, mtp, mtp_pending: None })
+    }
+
+    fn snapshot_at(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        fed_from: usize,
+    ) -> Result<Option<GenericGraphSnapshot>> {
+        if self.spec.dflash2_state().is_some() || self.spec.mtp_state().is_some() {
+            return Ok(None);
+        }
+        Ok(self.core.snapshot_at(ctx, pos, fed_from)?.map(|core| {
+            GenericGraphSnapshot { core, dflash2: None, mtp: None, mtp_pending: None }
+        }))
+    }
+
+    fn can_snapshot_at(&self) -> bool {
+        self.core.can_snapshot_at()
+            && self.spec.dflash2_state().is_none()
+            && self.spec.mtp_state().is_none()
+    }
+
+    fn restore(
+        &mut self,
+        ctx: &MetalContext,
+        snap: &GenericGraphSnapshot,
+    ) -> Result<()> {
+        self.core.restore(ctx, &snap.core)?;
+        self.spec.restore(ctx, snap.dflash2.as_deref())?;
+        if let Some(m) = &snap.mtp {
+            self.spec.restore_mtp(Some(m))?;
+        } else if let Some(pending) = &snap.mtp_pending {
+            ensure!(self.spec.mtp_state().is_some(), "graph_ir MTP snapshot mismatch");
+            self.spec.restore_mtp_pending(snap.core.pos(), pending)?;
+        } else {
+            self.spec.restore_mtp(None)?;
+        }
+        Ok(())
+    }
+
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        self.core.visit_prefix(tokens, written, visitor)?;
+        if let Some(m) = self.spec.mtp_state() {
+            let skip = written - tokens;
+            visit_kv_cache_rows(&m.k, tokens, skip, visitor)?;
+            visit_kv_cache_rows(&m.v, tokens, skip, visitor)?;
+        }
+        Ok(())
+    }
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.spec.dflash2_state().is_none(),
+            "graph_ir DFlash2 state cannot be persisted"
+        );
+        ensure!(!self.spec.is_pending(), "a speculative step is still pending");
+        let mut out = self.core.live_layout()?;
+        if let Some((_, pending)) = self.spec.mtp_pending_snapshot() {
+            out.push(Segment::Bytes(pending));
+        }
+        Ok(out)
+    }
+
+    fn copy_prefix_from(
+        &mut self,
+        ctx: &MetalContext,
+        src: &Self,
+        tokens: usize,
+    ) -> Result<()> {
+        let from_pos = src.core.pos();
+        ensure!(tokens <= from_pos, "prefix of {tokens} from a state at {from_pos}");
+        ensure!(
+            self.core.can_snapshot_at() || tokens == from_pos,
+            "cannot copy partial prefix ({tokens} < {from_pos}) of recurrent GDN state",
+        );
+        ensure!(
+            self.spec.dflash2_state().is_none() || tokens == from_pos,
+            "cannot copy partial prefix ({tokens} < {from_pos}) of DFlash2 state",
+        );
+        ensure!(
+            self.spec.mtp_state().is_some() == src.spec.mtp_state().is_some(),
+            "graph_ir MTP prefix copy mismatch",
+        );
+        let dst_pos = self.core.pos();
+        if let Some(dflash2) = self.spec.dflash2_state_mut() {
+            dflash2.ensure_full_capacity_for_pos(ctx, tokens, dst_pos)?;
+        }
+        if let Some(m) = self.spec.mtp_state_mut() {
+            m.ensure_capacity(ctx, tokens)?;
+        }
+        self.core.copy_prefix_from(ctx, &src.core, tokens)?;
+        self.spec.copy_prefix_from(&src.spec, tokens)
     }
 }
 
 enum GraphStateInner {
-    Generic {
-        core: UnifiedState,
-        spec: GraphSpecState,
-    },
-    Gemma4(Gemma4GraphState),
-    Glimmer(GlimmerGraphState),
-    Glm53(Glm53GraphState),
-    Ds4(Ds4GraphState),
-    Qwen4Exp(Qwen4ExpGraphState),
-    Inkling2(Inkling2GraphState),
+    Generic(Box<GenericGraphState>),
+    Gemma4(Box<Gemma4GraphState>),
+    Glimmer(Box<GlimmerGraphState>),
+    Glm53(Box<Glm53GraphState>),
+    Ds4(Box<Ds4GraphState>),
+    Qwen4Exp(Box<Qwen4ExpGraphState>),
+    Inkling2(Box<Inkling2GraphState>),
     #[cfg(target_os = "linux")]
-    Mistral5(Mistral5GraphState),
+    Mistral5(Box<Mistral5GraphState>),
 }
 
 /// Per-session KV caches, optional recurrent GDN states or sliding-window rings,
@@ -370,19 +726,19 @@ pub struct GraphState {
 #[cfg(test)]
 impl GraphState {
     pub(crate) fn from_inkling2(inner: Inkling2GraphState) -> Self {
-        Self { inner: GraphStateInner::Inkling2(inner) }
+        Self { inner: GraphStateInner::Inkling2(Box::new(inner)) }
     }
 
     pub(crate) fn as_inkling2(&self) -> Option<&Inkling2GraphState> {
         match &self.inner {
-            GraphStateInner::Inkling2(s) => Some(s),
+            GraphStateInner::Inkling2(s) => Some(&**s),
             _ => None,
         }
     }
 
     pub(crate) fn as_inkling2_mut(&mut self) -> Option<&mut Inkling2GraphState> {
         match &mut self.inner {
-            GraphStateInner::Inkling2(s) => Some(s),
+            GraphStateInner::Inkling2(s) => Some(&mut **s),
             _ => None,
         }
     }
@@ -396,10 +752,7 @@ impl GraphState {
     /// [`DecodeStateApi::reset`].
     pub fn truncate(&mut self, pos: usize) {
         match &mut self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.truncate(pos);
-                spec.truncate(pos);
-            }
+            GraphStateInner::Generic(s) => s.truncate(pos),
             GraphStateInner::Gemma4(s) => s.truncate(pos),
             GraphStateInner::Glimmer(s) => s.truncate(pos),
             GraphStateInner::Glm53(s) => s.pos = s.pos.min(pos),
@@ -407,7 +760,7 @@ impl GraphState {
             GraphStateInner::Qwen4Exp(s) => s.truncate(pos),
             GraphStateInner::Inkling2(s) => s.truncate(pos),
             #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.pos = s.pos.min(pos),
+            GraphStateInner::Mistral5(s) => s.truncate(pos),
         }
     }
 
@@ -415,11 +768,7 @@ impl GraphState {
     /// current position.
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
         match &mut self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.rollback(pos)?;
-                spec.truncate(pos);
-                Ok(())
-            }
+            GraphStateInner::Generic(s) => s.rollback(pos),
             GraphStateInner::Gemma4(s) => s.rollback(pos),
             GraphStateInner::Glimmer(s) => {
                 ensure!(pos <= s.pos(), "cannot rollback from {} to {pos}", s.pos());
@@ -435,11 +784,7 @@ impl GraphState {
             GraphStateInner::Qwen4Exp(s) => s.rollback(pos),
             GraphStateInner::Inkling2(s) => s.rollback(pos),
             #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => {
-                ensure!(pos <= s.pos, "cannot rollback from {} to {pos}", s.pos);
-                s.pos = pos;
-                Ok(())
-            }
+            GraphStateInner::Mistral5(s) => s.rollback(pos),
         }
     }
 }
@@ -449,7 +794,7 @@ impl DecodeStateApi for GraphState {
 
     fn pos(&self) -> usize {
         match &self.inner {
-            GraphStateInner::Generic { core, .. } => core.pos(),
+            GraphStateInner::Generic(s) => s.position(),
             GraphStateInner::Gemma4(s) => s.position(),
             GraphStateInner::Glimmer(s) => s.pos(),
             GraphStateInner::Glm53(s) => s.position(),
@@ -462,32 +807,15 @@ impl DecodeStateApi for GraphState {
     }
 
     fn advance(&mut self, n: usize) {
-        match &mut self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.advance(n);
-                if n > 0
-                    && let Some(h) = spec.hybrid_mut()
-                {
-                    h.invalidate_mtp();
-                }
-            }
-            GraphStateInner::Gemma4(s) => s.advance(n),
-            GraphStateInner::Glimmer(s) => s.advance(n),
-            GraphStateInner::Glm53(s) => s.advance(n),
-            GraphStateInner::Ds4(s) => s.advance(n),
-            GraphStateInner::Qwen4Exp(s) => s.advance(n),
-            GraphStateInner::Inkling2(s) => s.advance(n),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.advance(n),
-        }
+        dispatch_state!(&mut self.inner, |s| s.advance(n));
     }
 
     fn advance_batch(&mut self) {
         match &mut self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.advance(1);
-                if let Some(m) = spec.mtp_state_mut() {
-                    m.pos = core.pos();
+            GraphStateInner::Generic(gs) => {
+                gs.core.advance(1);
+                if let Some(m) = gs.spec.mtp_state_mut() {
+                    m.pos = gs.core.pos();
                 }
             }
             _ => self.advance(1),
@@ -508,26 +836,12 @@ impl DecodeStateApi for GraphState {
     }
 
     fn reset(&mut self) -> Result<()> {
-        match &mut self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.reset()?;
-                spec.reset();
-                Ok(())
-            }
-            GraphStateInner::Gemma4(s) => s.reset(),
-            GraphStateInner::Glimmer(s) => s.reset(),
-            GraphStateInner::Glm53(s) => s.reset(),
-            GraphStateInner::Ds4(s) => s.reset(),
-            GraphStateInner::Qwen4Exp(s) => s.reset(),
-            GraphStateInner::Inkling2(s) => s.reset(),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.reset(),
-        }
+        dispatch_state!(&mut self.inner, |s| s.reset())
     }
 
     fn capacity(&self) -> usize {
         match &self.inner {
-            GraphStateInner::Generic { core, .. } => core.capacity(),
+            GraphStateInner::Generic(s) => s.capacity(),
             GraphStateInner::Gemma4(s) => s.capacity(),
             GraphStateInner::Glimmer(s) => s.capacity(),
             GraphStateInner::Glm53(s) => s.capacity,
@@ -535,71 +849,20 @@ impl DecodeStateApi for GraphState {
             GraphStateInner::Qwen4Exp(s) => s.capacity(),
             GraphStateInner::Inkling2(s) => s.capacity,
             #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.capacity,
+            GraphStateInner::Mistral5(s) => s.capacity(),
         }
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
-        match &mut self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                if let Some(dst) = spec.dflash2_state_mut() {
-                    dst.ensure_full_capacity_for_pos(ctx, tokens, core.pos())?;
-                }
-                if let Some(m) = spec.mtp_state_mut() {
-                    m.ensure_capacity(ctx, tokens)?;
-                }
-                core.ensure_capacity(ctx, tokens)
-            }
-            GraphStateInner::Gemma4(s) => s.ensure_capacity(ctx, tokens),
-            GraphStateInner::Glimmer(s) => s.ensure_capacity(ctx, tokens),
-            GraphStateInner::Glm53(s) => s.ensure_capacity(ctx, tokens),
-            GraphStateInner::Ds4(s) => s.ensure_capacity(ctx, tokens),
-            GraphStateInner::Qwen4Exp(s) => s.ensure_capacity(ctx, tokens),
-            GraphStateInner::Inkling2(s) => s.ensure_capacity(ctx, tokens),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.ensure_capacity(ctx, tokens),
-        }
+        dispatch_state!(&mut self.inner, |s| s.ensure_capacity(ctx, tokens))
     }
 
     fn bytes(&self) -> usize {
-        match &self.inner {
-            GraphStateInner::Generic { core, spec } => core.bytes() + spec.bytes(),
-            GraphStateInner::Gemma4(s) => s.bytes(),
-            GraphStateInner::Glimmer(s) => s.bytes(),
-            GraphStateInner::Glm53(s) => s.bytes(),
-            GraphStateInner::Ds4(s) => s.bytes(),
-            GraphStateInner::Qwen4Exp(s) => s.bytes(),
-            GraphStateInner::Inkling2(s) => s.bytes(),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.bytes(),
-        }
+        dispatch_state!(&self.inner, |s| s.bytes())
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Self::Snapshot> {
-        let inner = match &self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                let core = core.snapshot(ctx)?;
-                let dflash2 = spec.snapshot(ctx)?.map(Rc::new);
-                let mtp = spec.snapshot_mtp(core.pos());
-                GraphSnapshotInner::Generic { core, dflash2, mtp, mtp_pending: None }
-            }
-            GraphStateInner::Gemma4(s) => GraphSnapshotInner::Gemma4(s.snapshot(ctx)?),
-            GraphStateInner::Glimmer(s) => {
-                GraphSnapshotInner::Glimmer(s.snapshot(ctx)?)
-            }
-            GraphStateInner::Glm53(s) => GraphSnapshotInner::Glm53(s.snapshot(ctx)?),
-            GraphStateInner::Ds4(s) => GraphSnapshotInner::Ds4(s.snapshot(ctx)?),
-            GraphStateInner::Qwen4Exp(s) => {
-                GraphSnapshotInner::Qwen4Exp(s.snapshot(ctx)?)
-            }
-            GraphStateInner::Inkling2(s) => {
-                GraphSnapshotInner::Inkling2(s.snapshot(ctx)?)
-            }
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => {
-                GraphSnapshotInner::Mistral5(s.snapshot(ctx)?)
-            }
-        };
+        let inner = map_state_to_snapshot!(&self.inner, |s| s.snapshot(ctx)?);
         Ok(GraphSnapshot { inner })
     }
 
@@ -609,42 +872,21 @@ impl DecodeStateApi for GraphState {
         pos: usize,
         fed_from: usize,
     ) -> Result<Option<Self::Snapshot>> {
+        macro_rules! map_opt {
+            ($s:expr, $V:ident) => {
+                Ok($s.snapshot_at(ctx, pos, fed_from)?.map(|snap| GraphSnapshot {
+                    inner: GraphSnapshotInner::$V(Box::new(snap)),
+                }))
+            };
+        }
         match &self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                if spec.dflash2_state().is_some() || spec.mtp_state().is_some() {
-                    return Ok(None);
-                }
-                Ok(core.snapshot_at(ctx, pos, fed_from)?.map(|core| GraphSnapshot {
-                    inner: GraphSnapshotInner::Generic {
-                        core,
-                        dflash2: None,
-                        mtp: None,
-                        mtp_pending: None,
-                    },
-                }))
-            }
-            GraphStateInner::Gemma4(s) => Ok(s
-                .snapshot_at(ctx, pos, fed_from)?
-                .map(|snap| GraphSnapshot { inner: GraphSnapshotInner::Gemma4(snap) })),
-            GraphStateInner::Glimmer(s) => {
-                Ok(s.snapshot_at(ctx, pos, fed_from)?.map(|snap| GraphSnapshot {
-                    inner: GraphSnapshotInner::Glimmer(snap),
-                }))
-            }
-            GraphStateInner::Glm53(s) => Ok(s
-                .snapshot_at(ctx, pos, fed_from)?
-                .map(|snap| GraphSnapshot { inner: GraphSnapshotInner::Glm53(snap) })),
+            GraphStateInner::Generic(s) => map_opt!(s, Generic),
+            GraphStateInner::Gemma4(s) => map_opt!(s, Gemma4),
+            GraphStateInner::Glimmer(s) => map_opt!(s, Glimmer),
+            GraphStateInner::Glm53(s) => map_opt!(s, Glm53),
             GraphStateInner::Ds4(_) => Ok(None),
-            GraphStateInner::Qwen4Exp(s) => {
-                Ok(s.snapshot_at(ctx, pos, fed_from)?.map(|snap| GraphSnapshot {
-                    inner: GraphSnapshotInner::Qwen4Exp(snap),
-                }))
-            }
-            GraphStateInner::Inkling2(s) => {
-                Ok(s.snapshot_at(ctx, pos, fed_from)?.map(|snap| GraphSnapshot {
-                    inner: GraphSnapshotInner::Inkling2(snap),
-                }))
-            }
+            GraphStateInner::Qwen4Exp(s) => map_opt!(s, Qwen4Exp),
+            GraphStateInner::Inkling2(s) => map_opt!(s, Inkling2),
             #[cfg(target_os = "linux")]
             GraphStateInner::Mistral5(_) => Ok(None),
         }
@@ -652,11 +894,7 @@ impl DecodeStateApi for GraphState {
 
     fn can_snapshot_at(&self) -> bool {
         match &self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.can_snapshot_at()
-                    && spec.dflash2_state().is_none()
-                    && spec.mtp_state().is_none()
-            }
+            GraphStateInner::Generic(s) => s.can_snapshot_at(),
             GraphStateInner::Gemma4(s) => s.can_snapshot_at(),
             GraphStateInner::Glimmer(s) => s.can_snapshot_at(),
             GraphStateInner::Glm53(s) => s.can_snapshot_at(),
@@ -669,55 +907,12 @@ impl DecodeStateApi for GraphState {
     }
 
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Self::Snapshot) -> Result<()> {
-        match (&mut self.inner, &snapshot.inner) {
-            (
-                GraphStateInner::Generic { core, spec },
-                GraphSnapshotInner::Generic {
-                    core: snap_core,
-                    dflash2,
-                    mtp,
-                    mtp_pending,
-                },
-            ) => {
-                core.restore(ctx, snap_core)?;
-                spec.restore(ctx, dflash2.as_deref())?;
-                if let Some(m) = mtp {
-                    spec.restore_mtp(Some(m))?;
-                } else if let Some(pending) = mtp_pending {
-                    ensure!(
-                        spec.mtp_state().is_some(),
-                        "graph_ir MTP snapshot mismatch"
-                    );
-                    spec.restore_mtp_pending(snap_core.pos(), pending)?;
-                } else {
-                    spec.restore_mtp(None)?;
-                }
-                Ok(())
-            }
-            (GraphStateInner::Gemma4(s), GraphSnapshotInner::Gemma4(snap)) => {
-                s.restore(ctx, snap)
-            }
-            (GraphStateInner::Glimmer(s), GraphSnapshotInner::Glimmer(snap)) => {
-                s.restore(ctx, snap)
-            }
-            (GraphStateInner::Glm53(s), GraphSnapshotInner::Glm53(snap)) => {
-                s.restore(ctx, snap)
-            }
-            (GraphStateInner::Ds4(s), GraphSnapshotInner::Ds4(snap)) => {
-                s.restore(ctx, snap)
-            }
-            (GraphStateInner::Qwen4Exp(s), GraphSnapshotInner::Qwen4Exp(snap)) => {
-                s.restore(ctx, snap)
-            }
-            (GraphStateInner::Inkling2(s), GraphSnapshotInner::Inkling2(snap)) => {
-                s.restore(ctx, snap)
-            }
-            #[cfg(target_os = "linux")]
-            (GraphStateInner::Mistral5(s), GraphSnapshotInner::Mistral5(snap)) => {
-                s.restore(ctx, snap)
-            }
-            _ => bail!("graph_ir snapshot backend does not match state backend"),
-        }
+        dispatch_state_snapshot!(
+            &mut self.inner,
+            &snapshot.inner,
+            |s, snap| s.restore(ctx, snap),
+            mismatch: "graph_ir snapshot backend does not match state backend"
+        )
     }
 
     fn visit_prefix(
@@ -726,50 +921,11 @@ impl DecodeStateApi for GraphState {
         written: usize,
         visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
-        match &self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                core.visit_prefix(tokens, written, visitor)?;
-                if let Some(m) = spec.mtp_state() {
-                    let skip = written - tokens;
-                    visit_kv_cache_rows(&m.k, tokens, skip, visitor)?;
-                    visit_kv_cache_rows(&m.v, tokens, skip, visitor)?;
-                }
-                Ok(())
-            }
-            GraphStateInner::Gemma4(s) => s.visit_prefix(tokens, written, visitor),
-            GraphStateInner::Glimmer(s) => s.visit_prefix(tokens, written, visitor),
-            GraphStateInner::Glm53(s) => s.visit_prefix(tokens, written, visitor),
-            GraphStateInner::Ds4(s) => s.visit_prefix(tokens, written, visitor),
-            GraphStateInner::Qwen4Exp(s) => s.visit_prefix(tokens, written, visitor),
-            GraphStateInner::Inkling2(s) => s.visit_prefix(tokens, written, visitor),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.visit_prefix(tokens, written, visitor),
-        }
+        dispatch_state!(&self.inner, |s| s.visit_prefix(tokens, written, visitor))
     }
 
     fn live_layout(&self) -> Result<Vec<Segment>> {
-        match &self.inner {
-            GraphStateInner::Generic { core, spec } => {
-                ensure!(
-                    spec.dflash2_state().is_none(),
-                    "graph_ir DFlash2 state cannot be persisted"
-                );
-                ensure!(!spec.is_pending(), "a speculative step is still pending");
-                let mut out = core.live_layout()?;
-                if let Some((_, pending)) = spec.mtp_pending_snapshot() {
-                    out.push(Segment::Bytes(pending));
-                }
-                Ok(out)
-            }
-            GraphStateInner::Gemma4(s) => s.live_layout(),
-            GraphStateInner::Glimmer(s) => s.live_layout(),
-            GraphStateInner::Glm53(s) => s.live_layout(),
-            GraphStateInner::Ds4(s) => s.live_layout(),
-            GraphStateInner::Qwen4Exp(s) => s.live_layout(),
-            GraphStateInner::Inkling2(s) => s.live_layout(),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.live_layout(),
-        }
+        dispatch_state!(&self.inner, |s| s.live_layout())
     }
 
     fn copy_prefix_from(
@@ -778,120 +934,31 @@ impl DecodeStateApi for GraphState {
         from: &Self,
         tokens: usize,
     ) -> Result<()> {
-        match (&mut self.inner, &from.inner) {
-            (
-                GraphStateInner::Generic { .. },
-                GraphStateInner::Generic { .. },
-            ) => {
-                {
-                    let GraphStateInner::Generic { core: src, spec: src_spec } =
-                        &from.inner
-                    else {
-                        unreachable!()
-                    };
-                    let GraphStateInner::Generic { core: dst, spec: dst_spec } =
-                        &self.inner
-                    else {
-                        unreachable!()
-                    };
-                    let from_pos = src.pos();
-                    ensure!(
-                        tokens <= from_pos,
-                        "prefix of {tokens} from a state at {from_pos}"
-                    );
-                    ensure!(
-                        dst.can_snapshot_at() || tokens == from_pos,
-                        "cannot copy partial prefix ({tokens} < {from_pos}) of recurrent GDN state",
-                    );
-                    ensure!(
-                        dst_spec.dflash2_state().is_none() || tokens == from_pos,
-                        "cannot copy partial prefix ({tokens} < {from_pos}) of DFlash2 state",
-                    );
-                    ensure!(
-                        dst_spec.mtp_state().is_some()
-                            == src_spec.mtp_state().is_some(),
-                        "graph_ir MTP prefix copy mismatch",
-                    );
-                }
-                let GraphStateInner::Generic { core: src, spec: src_spec } =
-                    &from.inner
-                else {
-                    unreachable!()
-                };
-                let GraphStateInner::Generic { core: dst, spec: dst_spec } =
-                    &mut self.inner
-                else {
-                    unreachable!()
-                };
-                if let Some(dflash2) = dst_spec.dflash2_state_mut() {
-                    dflash2.ensure_full_capacity_for_pos(ctx, tokens, dst.pos())?;
-                }
-                if let Some(m) = dst_spec.mtp_state_mut() {
-                    m.ensure_capacity(ctx, tokens)?;
-                }
-                dst.copy_prefix_from(ctx, src, tokens)?;
-                dst_spec.copy_prefix_from(src_spec, tokens)
-            }
-            (GraphStateInner::Gemma4(_), GraphStateInner::Gemma4(src)) => {
-                let GraphStateInner::Gemma4(dst) = &mut self.inner else {
-                    unreachable!()
-                };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            (GraphStateInner::Glimmer(_), GraphStateInner::Glimmer(src)) => {
-                let GraphStateInner::Glimmer(dst) = &mut self.inner else {
-                    unreachable!()
-                };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            (GraphStateInner::Glm53(_), GraphStateInner::Glm53(src)) => {
-                let GraphStateInner::Glm53(dst) = &mut self.inner else {
-                    unreachable!()
-                };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            (GraphStateInner::Ds4(_), GraphStateInner::Ds4(src)) => {
-                let GraphStateInner::Ds4(dst) = &mut self.inner else { unreachable!() };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            (GraphStateInner::Qwen4Exp(_), GraphStateInner::Qwen4Exp(src)) => {
-                let GraphStateInner::Qwen4Exp(dst) = &mut self.inner else {
-                    unreachable!()
-                };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            (GraphStateInner::Inkling2(_), GraphStateInner::Inkling2(src)) => {
-                let GraphStateInner::Inkling2(dst) = &mut self.inner else {
-                    unreachable!()
-                };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            #[cfg(target_os = "linux")]
-            (GraphStateInner::Mistral5(_), GraphStateInner::Mistral5(src)) => {
-                let GraphStateInner::Mistral5(dst) = &mut self.inner else {
-                    unreachable!()
-                };
-                dst.copy_prefix_from(ctx, src, tokens)
-            }
-            _ => bail!("graph_ir copy_prefix_from backend mismatch"),
-        }
+        dispatch_state_pair!(
+            &mut self.inner,
+            &from.inner,
+            |dst, src| dst.copy_prefix_from(ctx, src, tokens),
+            mismatch: "graph_ir copy_prefix_from backend mismatch"
+        )
     }
 }
 
+struct GenericGraphScratch {
+    core: UnifiedScratch,
+    exec: RefCell<ExecScratch>,
+    spec: RefCell<GraphSpecScratch>,
+}
+
 enum GraphScratchInner {
-    Generic {
-        core: UnifiedScratch,
-        exec: RefCell<ExecScratch>,
-        spec: RefCell<GraphSpecScratch>,
-    },
-    Gemma4(Gemma4GraphBatchScratch),
-    Glimmer(GlimmerGraphBatchScratch),
-    Glm53(Glm53GraphBatchScratch),
-    Ds4(Ds4GraphBatchScratch),
-    Qwen4Exp(Qwen4ExpGraphBatchScratch),
-    Inkling2(Inkling2GraphBatchScratch),
+    Generic(Box<GenericGraphScratch>),
+    Gemma4(Box<Gemma4GraphBatchScratch>),
+    Glimmer(Box<GlimmerGraphBatchScratch>),
+    Glm53(Box<Glm53GraphBatchScratch>),
+    Ds4(Box<Ds4GraphBatchScratch>),
+    Qwen4Exp(Box<Qwen4ExpGraphBatchScratch>),
+    Inkling2(Box<Inkling2GraphBatchScratch>),
     #[cfg(target_os = "linux")]
-    Mistral5(Mistral5GraphBatchScratch),
+    Mistral5(Box<Mistral5GraphBatchScratch>),
 }
 
 /// Reusable per-engine buffers and sampler state for [`GraphModel`].
@@ -901,31 +968,11 @@ pub struct GraphScratch {
 
 impl GraphScratch {
     fn core(&self) -> &UnifiedScratch {
-        match &self.inner {
-            GraphScratchInner::Generic { core, .. } => core,
-            GraphScratchInner::Gemma4(b) => &b.core,
-            GraphScratchInner::Glimmer(b) => &b.core,
-            GraphScratchInner::Glm53(b) => &b.core,
-            GraphScratchInner::Ds4(b) => &b.core,
-            GraphScratchInner::Qwen4Exp(b) => &b.core,
-            GraphScratchInner::Inkling2(b) => &b.core,
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => &b.core,
-        }
+        dispatch_scratch!(&self.inner, |b| &b.core)
     }
 
     fn core_mut(&mut self) -> &mut UnifiedScratch {
-        match &mut self.inner {
-            GraphScratchInner::Generic { core, .. } => core,
-            GraphScratchInner::Gemma4(b) => &mut b.core,
-            GraphScratchInner::Glimmer(b) => &mut b.core,
-            GraphScratchInner::Glm53(b) => &mut b.core,
-            GraphScratchInner::Ds4(b) => &mut b.core,
-            GraphScratchInner::Qwen4Exp(b) => &mut b.core,
-            GraphScratchInner::Inkling2(b) => &mut b.core,
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5(b) => &mut b.core,
-        }
+        dispatch_scratch!(&mut self.inner, |b| &mut b.core)
     }
 }
 
@@ -940,8 +987,8 @@ impl ScratchApi for GraphScratch {
 
     fn begin_request(&self) {
         self.core().begin_request();
-        if let GraphScratchInner::Generic { spec, .. } = &self.inner {
-            spec.borrow_mut().clear_copy_drafts();
+        if let GraphScratchInner::Generic(sc) = &self.inner {
+            sc.spec.borrow_mut().clear_copy_drafts();
         }
     }
 }
@@ -1030,17 +1077,7 @@ impl MemoryPolicy for GraphModel {
     }
 
     fn memory_limit(&self) -> Option<u64> {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.memory_limit(),
-            GraphBackend::Gemma4(exec) => exec.memory_limit(),
-            GraphBackend::Glimmer(exec) => exec.memory_limit(),
-            GraphBackend::Glm53(exec) => exec.memory_limit(),
-            GraphBackend::Ds4(exec) => exec.memory_limit(),
-            GraphBackend::Qwen4Exp(exec) => exec.memory_limit(),
-            GraphBackend::Inkling2(exec) => exec.memory_limit(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.memory_limit(),
-        }
+        dispatch_backend!(&self.backend, |exec| exec.memory_limit())
     }
 
     fn session_reserve(&self) -> Option<u64> {
@@ -1065,21 +1102,15 @@ impl MemoryPolicy for GraphModel {
     }
 
     fn bytes_per_token(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph
+        dispatch_backend!(
+            &self.backend,
+            generic: |graph| graph
                 .kv_shapes
                 .iter()
                 .map(|&(kvh, hd)| 2 * kvh * hd * DType::BF16.size())
                 .sum(),
-            GraphBackend::Gemma4(exec) => exec.bytes_per_token(),
-            GraphBackend::Glimmer(exec) => exec.bytes_per_token(),
-            GraphBackend::Glm53(exec) => exec.bytes_per_token(),
-            GraphBackend::Ds4(exec) => exec.bytes_per_token(),
-            GraphBackend::Qwen4Exp(exec) => exec.bytes_per_token(),
-            GraphBackend::Inkling2(exec) => exec.bytes_per_token(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.bytes_per_token(),
-        }
+            other: |exec| exec.bytes_per_token()
+        )
     }
 
     fn kv_format(&self) -> KvFormat {
@@ -1143,33 +1174,11 @@ impl MemoryPolicy for GraphModel {
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        match &self.backend {
-            GraphBackend::Generic(graph) => {
-                Some(graph.session_bytes_for(capacity, checkpoints))
-            }
-            GraphBackend::Gemma4(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-            GraphBackend::Glimmer(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-            GraphBackend::Glm53(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-            GraphBackend::Ds4(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-            GraphBackend::Qwen4Exp(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-            GraphBackend::Inkling2(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => {
-                Some(exec.session_bytes(capacity, checkpoints) as u64)
-            }
-        }
+        dispatch_backend!(
+            &self.backend,
+            generic: |graph| Some(graph.session_bytes_for(capacity, checkpoints)),
+            other: |exec| Some(exec.session_bytes(capacity, checkpoints) as u64)
+        )
     }
 }
 
@@ -1200,8 +1209,10 @@ impl Persistence for GraphModel {
         ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<GraphSnapshot> {
-        let inner = match &self.backend {
-            GraphBackend::Generic(graph) => {
+        let inner = map_backend_to!(
+            &self.backend,
+            GraphSnapshotInner,
+            generic: |graph| {
                 ensure!(
                     !graph.has_dflash2(),
                     "graph_ir DFlash2 state cannot be persisted"
@@ -1221,7 +1232,7 @@ impl Persistence for GraphModel {
                         vec![0u8; graph.spec.dims.hidden_size * DType::F32.size()];
                     r.read_exact(&mut pending)?;
                     crate::engine::expect_layout_end(r, "snapshot")?;
-                    GraphSnapshotInner::Generic {
+                    GenericGraphSnapshot {
                         core,
                         dflash2: None,
                         mtp: None,
@@ -1235,37 +1246,16 @@ impl Persistence for GraphModel {
                         graph.cached_states(),
                         r,
                     )?;
-                    GraphSnapshotInner::Generic {
+                    GenericGraphSnapshot {
                         core,
                         dflash2: None,
                         mtp: None,
                         mtp_pending: None,
                     }
                 }
-            }
-            GraphBackend::Gemma4(exec) => {
-                GraphSnapshotInner::Gemma4(exec.read_snapshot(ctx, r)?)
-            }
-            GraphBackend::Glimmer(exec) => {
-                GraphSnapshotInner::Glimmer(exec.read_snapshot(ctx, r)?)
-            }
-            GraphBackend::Glm53(exec) => {
-                GraphSnapshotInner::Glm53(exec.read_snapshot(ctx, r)?)
-            }
-            GraphBackend::Ds4(exec) => {
-                GraphSnapshotInner::Ds4(exec.read_snapshot(ctx, r)?)
-            }
-            GraphBackend::Qwen4Exp(exec) => {
-                GraphSnapshotInner::Qwen4Exp(exec.read_snapshot(ctx, r)?)
-            }
-            GraphBackend::Inkling2(exec) => {
-                GraphSnapshotInner::Inkling2(exec.read_snapshot(ctx, r)?)
-            }
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => {
-                GraphSnapshotInner::Mistral5(exec.read_snapshot(ctx, r)?)
-            }
-        };
+            },
+            other: |exec| exec.read_snapshot(ctx, r)?
+        );
         Ok(GraphSnapshot { inner })
     }
 }
@@ -1304,17 +1294,7 @@ impl Speculation for GraphModel {
     }
 
     fn max_drafts(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.max_drafts(),
-            GraphBackend::Gemma4(exec) => exec.max_drafts(),
-            GraphBackend::Glimmer(exec) => exec.max_drafts(),
-            GraphBackend::Glm53(exec) => exec.max_drafts(),
-            GraphBackend::Ds4(exec) => exec.max_drafts(),
-            GraphBackend::Qwen4Exp(exec) => exec.max_drafts(),
-            GraphBackend::Inkling2(exec) => exec.max_drafts(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.max_drafts(),
-        }
+        dispatch_backend!(&self.backend, |exec| exec.max_drafts())
     }
 
     fn max_copy_drafts(&self) -> usize {
@@ -1366,10 +1346,9 @@ impl Speculation for GraphModel {
 
     fn self_gating_drafts(&self, state: &GraphState, drafts: usize) -> bool {
         match (&self.backend, &state.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphStateInner::Generic { spec, .. },
-            ) => graph.self_gating_drafts(spec, drafts),
+            (GraphBackend::Generic(graph), GraphStateInner::Generic(gs)) => {
+                graph.self_gating_drafts(&gs.spec, drafts)
+            }
             (GraphBackend::Glimmer(exec), GraphStateInner::Glimmer(st)) => {
                 exec.self_gating_drafts(st, drafts)
             }
@@ -1400,14 +1379,14 @@ impl Speculation for GraphModel {
         from_copy: bool,
     ) {
         match (&self.backend, &mut state.inner) {
-            (GraphBackend::Generic(_), GraphStateInner::Generic { core, spec }) => {
-                let verified = if spec.last_verified_dflash2() {
+            (GraphBackend::Generic(_), GraphStateInner::Generic(gs)) => {
+                let verified = if gs.spec.last_verified_dflash2() {
                     crate::spec::control::DrafterKind::DFlash2
                 } else {
                     crate::spec::control::DrafterKind::Mtp
                 };
-                let pos = core.pos();
-                if let Some(hybrid) = spec.hybrid_mut() {
+                let pos = gs.core.pos();
+                if let Some(hybrid) = gs.spec.hybrid_mut() {
                     hybrid.observe(
                         pos, verified, max_drafts, proposed, accepted, step_ms,
                         from_copy,
@@ -1435,8 +1414,8 @@ impl Speculation for GraphModel {
 
     fn reset_draft_rng(&self, state: &mut GraphState) {
         match (&self.backend, &mut state.inner) {
-            (GraphBackend::Generic(_), GraphStateInner::Generic { spec, .. }) => {
-                spec.reset_rng();
+            (GraphBackend::Generic(_), GraphStateInner::Generic(gs)) => {
+                gs.spec.reset_rng();
             }
             (GraphBackend::Glimmer(exec), GraphStateInner::Glimmer(st)) => {
                 exec.reset_draft_rng(st);
@@ -1460,8 +1439,8 @@ impl Speculation for GraphModel {
         drafts: &[u32],
     ) -> Result<()> {
         match (&self.backend, &mut scratch.inner) {
-            (GraphBackend::Generic(graph), GraphScratchInner::Generic { spec, .. }) => {
-                graph.set_copy_draft_dists(spec.get_mut(), drafts)
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(sc)) => {
+                graph.set_copy_draft_dists(sc.spec.get_mut(), drafts)
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
                 exec.set_copy_draft_dists(&mut b.scratch, drafts)
@@ -1501,28 +1480,28 @@ impl Speculation for GraphModel {
     ) -> Result<Vec<u32>> {
         if let (
             GraphBackend::Generic(_),
-            GraphStateInner::Generic { core: st, .. },
-            GraphScratchInner::Generic { .. },
+            GraphStateInner::Generic(st),
+            GraphScratchInner::Generic(_),
         ) = (&self.backend, &state.inner, &scratch.inner)
         {
-            let need = st.pos().saturating_add(1 + drafts).min(self.max_seq);
+            let need = st.core.pos().saturating_add(1 + drafts).min(self.max_seq);
             state.ensure_capacity(ctx, need)?;
         }
         match (&self.backend, &mut state.inner, &mut scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic { core: st, spec },
-                GraphScratchInner::Generic { core, exec, spec: spec_sc },
+                GraphStateInner::Generic(st),
+                GraphScratchInner::Generic(sc),
             ) => {
-                let exec = exec.get_mut();
-                exec.ensure_splits(ctx, graph, st.capacity())?;
+                let exec = sc.exec.get_mut();
+                exec.ensure_splits(ctx, graph, st.core.capacity())?;
                 graph.draft_initial_with_exec(
                     ctx,
                     exec,
-                    &core.sampler,
-                    spec,
-                    spec_sc.get_mut(),
-                    st.pos(),
+                    &sc.core.sampler,
+                    &mut st.spec,
+                    sc.spec.get_mut(),
+                    st.core.pos(),
                     self.max_seq,
                     first,
                     drafts,
@@ -1614,78 +1593,43 @@ impl Speculation for GraphModel {
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         if let (
             GraphBackend::Generic(graph),
-            GraphStateInner::Generic { core: st, .. },
-            GraphScratchInner::Generic { .. },
+            GraphStateInner::Generic(st),
+            GraphScratchInner::Generic(_),
         ) = (&self.backend, &state.inner, &scratch.inner)
             && drafts.len() <= graph.max_copy_drafts()
         {
-            let need = st.pos().saturating_add(1 + drafts.len() + 1).min(self.max_seq);
+            let need =
+                st.core.pos().saturating_add(1 + drafts.len() + 1).min(self.max_seq);
             state.ensure_capacity(ctx, need)?;
         }
-        match (&self.backend, &mut state.inner, &mut scratch.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphStateInner::Generic { core: st, spec },
-                GraphScratchInner::Generic { core, exec, spec: spec_sc },
-            ) => {
-                let exec = exec.get_mut();
-                exec.ensure_splits(ctx, graph, st.capacity())?;
+        dispatch_triple!(
+            &self.backend,
+            &mut state.inner,
+            &mut scratch.inner,
+            generic: |graph, st, sc| {
+                let exec = sc.exec.get_mut();
+                exec.ensure_splits(ctx, graph, st.core.capacity())?;
                 graph.verify(
                     ctx,
-                    st,
+                    &mut st.core,
                     self.max_seq,
                     exec,
-                    &core.batch_logits,
-                    &core.sampler,
-                    spec,
-                    spec_sc.get_mut(),
+                    &sc.core.batch_logits,
+                    &sc.core.sampler,
+                    &mut st.spec,
+                    sc.spec.get_mut(),
                     pending,
                     drafts,
                     params,
                     step0,
                     next_drafts,
                 )
-            }
-            (
-                GraphBackend::Gemma4(exec),
-                GraphStateInner::Gemma4(st),
-                GraphScratchInner::Gemma4(b),
-            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
-            (
-                GraphBackend::Glimmer(exec),
-                GraphStateInner::Glimmer(st),
-                GraphScratchInner::Glimmer(batch),
-            ) => {
-                exec.verify(ctx, st, batch, pending, drafts, params, step0, next_drafts)
-            }
-            (
-                GraphBackend::Glm53(exec),
-                GraphStateInner::Glm53(st),
-                GraphScratchInner::Glm53(b),
-            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
-            (
-                GraphBackend::Ds4(exec),
-                GraphStateInner::Ds4(st),
-                GraphScratchInner::Ds4(b),
-            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
-            (
-                GraphBackend::Qwen4Exp(exec),
-                GraphStateInner::Qwen4Exp(st),
-                GraphScratchInner::Qwen4Exp(b),
-            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
-            (
-                GraphBackend::Inkling2(exec),
-                GraphStateInner::Inkling2(st),
-                GraphScratchInner::Inkling2(b),
-            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
-            #[cfg(target_os = "linux")]
-            (
-                GraphBackend::Mistral5(exec),
-                GraphStateInner::Mistral5(st),
-                GraphScratchInner::Mistral5(b),
-            ) => exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts),
-            _ => bail!("graph_ir backend/state/scratch mismatch during verify"),
-        }
+            },
+            other: |exec, st, b| {
+                exec.verify(ctx, st, b, pending, drafts, params, step0, next_drafts)
+            },
+            mismatch: "graph_ir backend/state/scratch mismatch during verify"
+        )
     }
 
     fn verify_tree<'a>(
@@ -1730,67 +1674,31 @@ impl Speculation for GraphModel {
         propose: bool,
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
-        match (&self.backend, &mut state.inner, &mut scratch.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphStateInner::Generic { core: st, spec },
-                GraphScratchInner::Generic { core, exec, spec: spec_sc },
-            ) => {
-                let exec = exec.get_mut();
-                exec.ensure_splits(ctx, graph, st.capacity())?;
+        dispatch_triple!(
+            &self.backend,
+            &mut state.inner,
+            &mut scratch.inner,
+            generic: |graph, st, sc| {
+                let exec = sc.exec.get_mut();
+                exec.ensure_splits(ctx, graph, st.core.capacity())?;
                 graph.finish_speculation_with_exec(
                     ctx,
-                    st,
+                    &mut st.core,
                     self.max_seq,
                     exec,
-                    &core.sampler,
-                    spec,
-                    spec_sc.get_mut(),
+                    &sc.core.sampler,
+                    &mut st.spec,
+                    sc.spec.get_mut(),
                     accepted,
                     propose,
                     draft,
                 )
-            }
-            (
-                GraphBackend::Gemma4(exec),
-                GraphStateInner::Gemma4(st),
-                GraphScratchInner::Gemma4(b),
-            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
-            (
-                GraphBackend::Glimmer(exec),
-                GraphStateInner::Glimmer(st),
-                GraphScratchInner::Glimmer(batch),
-            ) => exec.finish_speculation(ctx, st, batch, accepted, propose, draft),
-            (
-                GraphBackend::Glm53(exec),
-                GraphStateInner::Glm53(st),
-                GraphScratchInner::Glm53(b),
-            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
-            (
-                GraphBackend::Ds4(exec),
-                GraphStateInner::Ds4(st),
-                GraphScratchInner::Ds4(b),
-            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
-            (
-                GraphBackend::Qwen4Exp(exec),
-                GraphStateInner::Qwen4Exp(st),
-                GraphScratchInner::Qwen4Exp(b),
-            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
-            (
-                GraphBackend::Inkling2(exec),
-                GraphStateInner::Inkling2(st),
-                GraphScratchInner::Inkling2(b),
-            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
-            #[cfg(target_os = "linux")]
-            (
-                GraphBackend::Mistral5(exec),
-                GraphStateInner::Mistral5(st),
-                GraphScratchInner::Mistral5(b),
-            ) => exec.finish_speculation(ctx, st, b, accepted, propose, draft),
-            _ => bail!(
-                "graph_ir backend/state/scratch mismatch during finish_speculation"
-            ),
-        }
+            },
+            other: |exec, st, b| {
+                exec.finish_speculation(ctx, st, b, accepted, propose, draft)
+            },
+            mismatch: "graph_ir backend/state/scratch mismatch during finish_speculation"
+        )
     }
 }
 
@@ -1831,14 +1739,39 @@ impl GraphModel {
             ensure!((tok as usize) < vocab, "token id {tok} out of vocab {vocab}");
         }
         state.ensure_capacity(ctx, state.pos() + tokens.len())?;
+        macro_rules! prefill_standalone {
+            ($exec:expr, $st:expr, $b:expr, $sc:expr) => {
+                prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
+                    let need_logits = last && draw.is_some();
+                    $exec.prefill(ctx, $st, $sc, part, need_logits)?;
+                    if last && let Some(d) = draw {
+                        let p = ctx.begin_concurrent()?;
+                        sample_f32(
+                            ctx,
+                            &p,
+                            &$b.core.logits,
+                            &$b.core.sampler,
+                            d.params,
+                            d.step,
+                            &$b.core.next_token.view(0, &[1])?,
+                        )?;
+                        p.commit_wait()?;
+                    }
+                    Ok(())
+                })
+            };
+        }
         match (&self.backend, &mut state.inner, &mut scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic { core: st, spec: spec_state },
-                GraphScratchInner::Generic { core, exec, spec: spec_sc },
+                GraphStateInner::Generic(gst),
+                GraphScratchInner::Generic(gsc),
             ) => {
-                let exec = exec.get_mut();
-                let spec_sc = spec_sc.get_mut();
+                let st = &mut gst.core;
+                let spec_state = &mut gst.spec;
+                let core = &gsc.core;
+                let exec = gsc.exec.get_mut();
+                let spec_sc = gsc.spec.get_mut();
                 exec.ensure_splits(ctx, graph, st.capacity())?;
                 let chunk_cap = self.prefill_chunk.min(exec.max_m());
                 let logits_view = core.logits.view(0, &[1, vocab])?;
@@ -2050,157 +1983,38 @@ impl GraphModel {
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, b, part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &b.core.logits,
-                        &b.core.sampler,
-                        d.params,
-                        d.step,
-                        &b.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, b, b),
             (
                 GraphBackend::Glimmer(exec),
                 GraphStateInner::Glimmer(st),
                 GraphScratchInner::Glimmer(batch),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, batch.scratch_mut(), part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &batch.core.logits,
-                        &batch.core.sampler,
-                        d.params,
-                        d.step,
-                        &batch.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, batch, batch.scratch_mut()),
             (
                 GraphBackend::Glm53(exec),
                 GraphStateInner::Glm53(st),
                 GraphScratchInner::Glm53(b),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, b, part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &b.core.logits,
-                        &b.core.sampler,
-                        d.params,
-                        d.step,
-                        &b.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, b, b),
             (
                 GraphBackend::Ds4(exec),
                 GraphStateInner::Ds4(st),
                 GraphScratchInner::Ds4(b),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, b, part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &b.core.logits,
-                        &b.core.sampler,
-                        d.params,
-                        d.step,
-                        &b.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, b, b),
             (
                 GraphBackend::Qwen4Exp(exec),
                 GraphStateInner::Qwen4Exp(st),
                 GraphScratchInner::Qwen4Exp(b),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, b, part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &b.core.logits,
-                        &b.core.sampler,
-                        d.params,
-                        d.step,
-                        &b.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, b, b),
             (
                 GraphBackend::Inkling2(exec),
                 GraphStateInner::Inkling2(st),
                 GraphScratchInner::Inkling2(b),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, b, part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &b.core.logits,
-                        &b.core.sampler,
-                        d.params,
-                        d.step,
-                        &b.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, b, b),
             #[cfg(target_os = "linux")]
             (
                 GraphBackend::Mistral5(exec),
                 GraphStateInner::Mistral5(st),
                 GraphScratchInner::Mistral5(b),
-            ) => prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
-                let need_logits = last && draw.is_some();
-                exec.prefill(ctx, st, b, part, need_logits)?;
-                if last && let Some(d) = draw {
-                    let p = ctx.begin_concurrent()?;
-                    sample_f32(
-                        ctx,
-                        &p,
-                        &b.core.logits,
-                        &b.core.sampler,
-                        d.params,
-                        d.step,
-                        &b.core.next_token.view(0, &[1])?,
-                    )?;
-                    p.commit_wait()?;
-                }
-                Ok(())
-            }),
+            ) => prefill_standalone!(exec, st, b, b),
             _ => bail!("graph_ir backend/state/scratch mismatch during prefill"),
         }
     }
@@ -2383,20 +2197,36 @@ impl rows::DeviceGraph for GraphModel {
         layout: rows::Layout<'_, GraphState>,
         ids: &Tensor,
     ) -> Result<ComputePass<'c>> {
+        macro_rules! collect_runs {
+            ($V:ident, |$st:ident, $r:ident| $item:expr) => {{
+                let mut runs = Vec::new();
+                for $r in layout.runs() {
+                    let GraphStateInner::$V(boxed) = &$r.state.inner else {
+                        bail!("graph_ir encode_batch state backend mismatch");
+                    };
+                    let $st = &**boxed;
+                    runs.push($item);
+                }
+                runs
+            }};
+        }
         match (&self.backend, &sc.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphScratchInner::Generic { core, exec, spec },
-            ) => {
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
+                let core = &gsc.core;
+                let exec = &gsc.exec;
+                let spec = &gsc.spec;
                 let mut runs = Vec::new();
                 let mut max_cap = 1usize;
                 for r in layout.runs() {
-                    let GraphStateInner::Generic { core: st, .. } = &r.state.inner
-                    else {
+                    let GraphStateInner::Generic(gst) = &r.state.inner else {
                         bail!("graph_ir encode_batch state backend mismatch");
                     };
-                    max_cap = max_cap.max(st.capacity());
-                    runs.push(SessionRun { state: st, pos: st.pos(), len: r.len });
+                    max_cap = max_cap.max(gst.core.capacity());
+                    runs.push(SessionRun {
+                        state: &gst.core,
+                        pos: gst.core.pos(),
+                        len: r.len,
+                    });
                 }
                 exec.borrow_mut().ensure_splits(ctx, graph, max_cap)?;
                 let spec_sc = spec.borrow();
@@ -2432,18 +2262,14 @@ impl rows::DeviceGraph for GraphModel {
                         layout.len(),
                         |i| {
                             let (st, within) = layout.state_and_offset_at(i);
-                            let GraphStateInner::Generic {
-                                core: st_core,
-                                spec: st_spec,
-                            } = &st.inner
-                            else {
+                            let GraphStateInner::Generic(gst) = &st.inner else {
                                 bail!("graph_ir encode_batch state backend mismatch");
                             };
                             Ok((
-                                st_spec
+                                gst.spec
                                     .dflash2_state()
                                     .context("missing DFlash2 state")?,
-                                st_core.pos() + within,
+                                gst.core.pos() + within,
                                 0,
                             ))
                         },
@@ -2452,12 +2278,10 @@ impl rows::DeviceGraph for GraphModel {
                 if graph.has_mtp() {
                     let mut mtp_states = Vec::with_capacity(runs.len());
                     for r in layout.runs() {
-                        let GraphStateInner::Generic { spec: st_spec, .. } =
-                            &r.state.inner
-                        else {
+                        let GraphStateInner::Generic(gst) = &r.state.inner else {
                             bail!("graph_ir encode_batch state backend mismatch");
                         };
-                        mtp_states.push(st_spec.mtp_state());
+                        mtp_states.push(gst.spec.mtp_state());
                     }
                     graph.encode_mtp_sessions(
                         ctx,
@@ -2476,80 +2300,42 @@ impl rows::DeviceGraph for GraphModel {
                     layout,
                     rows::Layout::Sessions(_) | rows::Layout::Blocks(_)
                 );
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Gemma4(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push((st, r.offset, r.len));
-                }
+                let runs = collect_runs!(Gemma4, |st, r| (st, r.offset, r.len));
                 exec.encode_batch_runs(ctx, b, runs, layout.len(), sessions, ids)
             }
             (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(batch)) => {
                 let is_blocks = matches!(layout, rows::Layout::Blocks(_));
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Glimmer(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push(rows::Run { state: st, offset: r.offset, len: r.len });
-                }
+                let runs = collect_runs!(Glimmer, |st, r| rows::Run {
+                    state: st,
+                    offset: r.offset,
+                    len: r.len,
+                });
                 exec.encode_batch_runs(ctx, batch, runs, layout.len(), is_blocks, ids)
             }
             (GraphBackend::Glm53(exec), GraphScratchInner::Glm53(b)) => {
                 let sessions = matches!(layout, rows::Layout::Sessions(_));
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Glm53(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push((st, r.offset, r.len));
-                }
+                let runs = collect_runs!(Glm53, |st, r| (st, r.offset, r.len));
                 exec.encode_batch_runs(ctx, b, runs, layout.len(), sessions, ids)
             }
             (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
                 let defer = matches!(layout, rows::Layout::Blocks(_));
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Ds4(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push((st, r.offset, r.len));
-                }
+                let runs = collect_runs!(Ds4, |st, r| (st, r.offset, r.len));
                 exec.encode_batch_runs(ctx, b, runs, layout.len(), defer, ids)
             }
             (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Qwen4Exp(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push((st, r.offset, r.len));
-                }
+                let runs = collect_runs!(Qwen4Exp, |st, r| (st, r.offset, r.len));
                 exec.encode_batch_runs(ctx, b, runs, layout.len(), ids)
             }
             (GraphBackend::Inkling2(exec), GraphScratchInner::Inkling2(b)) => {
                 let sessions = matches!(layout, rows::Layout::Sessions(_));
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Inkling2(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push((st, r.offset, r.len));
-                }
+                let runs = collect_runs!(Inkling2, |st, r| (st, r.offset, r.len));
                 exec.encode_batch_runs(ctx, b, runs, layout.len(), sessions, ids)
             }
             #[cfg(target_os = "linux")]
             (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
                 let sessions = matches!(layout, rows::Layout::Sessions(_));
                 let blocks = matches!(layout, rows::Layout::Blocks(_));
-                let mut runs = Vec::new();
-                for r in layout.runs() {
-                    let GraphStateInner::Mistral5(st) = &r.state.inner else {
-                        bail!("graph_ir encode_batch state backend mismatch");
-                    };
-                    runs.push((st, r.offset, r.len));
-                }
+                let runs = collect_runs!(Mistral5, |st, r| (st, r.offset, r.len));
                 exec.encode_batch_runs(
                     ctx,
                     b,
@@ -2565,8 +2351,8 @@ impl rows::DeviceGraph for GraphModel {
     }
 
     fn note_input(state: &mut Self::State, pos: usize, token: u32) {
-        if let GraphStateInner::Generic { spec, .. } = &mut state.inner {
-            spec.note_input(pos, &[token]);
+        if let GraphStateInner::Generic(gst) = &mut state.inner {
+            gst.spec.note_input(pos, &[token]);
         }
     }
 }
@@ -2651,19 +2437,11 @@ impl Scheduling for GraphModel {
         if !self.gpu_batch {
             return 0;
         }
-        match &self.backend {
-            GraphBackend::Generic(graph) => {
-                graph.max_batch_rows().min(self.verify_batch_rows)
-            }
-            GraphBackend::Gemma4(exec) => exec.max_batch_rows(),
-            GraphBackend::Glimmer(exec) => exec.max_batch_rows(),
-            GraphBackend::Glm53(exec) => exec.max_batch_rows(),
-            GraphBackend::Ds4(exec) => exec.max_batch_rows(),
-            GraphBackend::Qwen4Exp(exec) => exec.max_batch_rows(),
-            GraphBackend::Inkling2(exec) => exec.max_batch_rows(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.max_batch_rows(),
-        }
+        dispatch_backend!(
+            &self.backend,
+            generic: |graph| graph.max_batch_rows().min(self.verify_batch_rows),
+            other: |exec| exec.max_batch_rows()
+        )
     }
 
     fn supports_speculation_turns(&self) -> bool {
@@ -2679,16 +2457,14 @@ impl Scheduling for GraphModel {
             return 0;
         }
         match (&self.backend, &sc.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphScratchInner::Generic { core, spec, .. },
-            ) => {
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
                 if graph.memory_limit().is_some() || graph.max_copy_drafts() == 0 {
                     0
                 } else {
-                    core.batch_draws
+                    gsc.core
+                        .batch_draws
                         .numel()
-                        .min(spec.borrow().verify_rows)
+                        .min(gsc.spec.borrow().verify_rows)
                         .min(self.verify_batch_rows)
                 }
             }
@@ -2714,16 +2490,14 @@ impl Scheduling for GraphModel {
             return 0;
         }
         match (&self.backend, &sc.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphScratchInner::Generic { core, spec, .. },
-            ) => {
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
                 if graph.memory_limit().is_some() || graph.max_copy_drafts() == 0 {
                     0
                 } else {
-                    core.batch_draws
+                    gsc.core
+                        .batch_draws
                         .numel()
-                        .min(spec.borrow().verify_rows)
+                        .min(gsc.spec.borrow().verify_rows)
                         .min(self.verify_batch_rows)
                 }
             }
@@ -2763,10 +2537,10 @@ impl Scheduling for GraphModel {
         blocks: &mut [VerifyBlock<'_, GraphState>],
     ) -> Result<Vec<u32>> {
         match (&self.backend, &mut sc.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphScratchInner::Generic { core, exec, spec },
-            ) => {
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
+                let core = &mut gsc.core;
+                let exec = &mut gsc.exec;
+                let spec = &mut gsc.spec;
                 let slots = self
                     .max_batch_rows()
                     .min(crate::engine::scheduling::DEFAULT_MAX_BATCH);
@@ -2800,14 +2574,12 @@ impl Scheduling for GraphModel {
                         "invalid or duplicate verification slot {}",
                         row.slot
                     );
-                    let GraphStateInner::Generic { core: st, spec: st_spec } =
-                        &row.state.inner
-                    else {
+                    let GraphStateInner::Generic(gst) = &row.state.inner else {
                         bail!("graph_ir verify_batch state backend mismatch");
                     };
-                    ensure!(!st_spec.is_pending(), "a verify pass is already pending");
-                    let pos = st.pos();
-                    let capacity = st.capacity();
+                    ensure!(!gst.spec.is_pending(), "a verify pass is already pending");
+                    let pos = gst.core.pos();
+                    let capacity = gst.core.capacity();
                     ensure!(
                         pos > 0
                             && capacity.saturating_sub(pos) > b.drafts.len()
@@ -2828,13 +2600,11 @@ impl Scheduling for GraphModel {
                 core.resize_session_slots(ctx, last_slot + 1)?;
                 let kv_count = graph.kv_shapes.len();
                 for b in blocks.iter_mut() {
-                    if let GraphStateInner::Generic { core: st, spec: st_spec } =
-                        &mut b.row.state.inner
-                    {
-                        st_spec.clear_last_drafts();
+                    if let GraphStateInner::Generic(gst) = &mut b.row.state.inner {
+                        gst.spec.clear_last_drafts();
                         if !b.drafts.is_empty() {
                             for g in 0..graph.gdn_shapes.len() {
-                                st.ensure_gdn_rollback_alt(ctx, kv_count + g)?;
+                                gst.core.ensure_gdn_rollback_alt(ctx, kv_count + g)?;
                             }
                         }
                     }
@@ -2845,9 +2615,9 @@ impl Scheduling for GraphModel {
                 let runs: Vec<SessionRun<'_>> = blocks
                     .iter()
                     .map(|b| match &b.row.state.inner {
-                        GraphStateInner::Generic { core: st, .. } => Ok(SessionRun {
-                            state: st,
-                            pos: st.pos(),
+                        GraphStateInner::Generic(gst) => Ok(SessionRun {
+                            state: &gst.core,
+                            pos: gst.core.pos(),
                             len: 1 + b.drafts.len(),
                         }),
                         _ => bail!("graph_ir verify_batch state backend mismatch"),
@@ -2875,20 +2645,18 @@ impl Scheduling for GraphModel {
                             for b in blocks.iter() {
                                 let len = 1 + b.drafts.len();
                                 if cur < len {
-                                    let GraphStateInner::Generic {
-                                        core: st_core,
-                                        spec: st_spec,
-                                    } = &b.row.state.inner
+                                    let GraphStateInner::Generic(gst) =
+                                        &b.row.state.inner
                                     else {
                                         bail!(
                                             "graph_ir verify_batch state backend mismatch"
                                         );
                                     };
                                     return Ok((
-                                        st_spec
+                                        gst.spec
                                             .dflash2_state()
                                             .context("missing DFlash2 state")?,
-                                        st_core.pos() + cur,
+                                        gst.core.pos() + cur,
                                         0,
                                     ));
                                 }
@@ -2973,7 +2741,7 @@ impl Scheduling for GraphModel {
                     .map(|blk| match &mut blk.row.state.inner {
                         GraphStateInner::Gemma4(st) => Ok(VerifyBlock {
                             row: BatchRow {
-                                state: st,
+                                state: &mut **st,
                                 token: blk.row.token,
                                 draw: blk.row.draw,
                                 slot: blk.row.slot,
@@ -2991,7 +2759,7 @@ impl Scheduling for GraphModel {
                     .map(|blk| match &mut blk.row.state.inner {
                         GraphStateInner::Glimmer(st) => Ok(VerifyBlock {
                             row: BatchRow {
-                                state: st,
+                                state: &mut **st,
                                 token: blk.row.token,
                                 draw: blk.row.draw,
                                 slot: blk.row.slot,
@@ -3008,7 +2776,7 @@ impl Scheduling for GraphModel {
                     .iter()
                     .map(|blk| match &blk.row.state.inner {
                         GraphStateInner::Ds4(st) => Ok((
-                            st,
+                            &**st,
                             blk.row.slot,
                             blk.row.token,
                             blk.drafts,
@@ -3026,7 +2794,7 @@ impl Scheduling for GraphModel {
                         .iter()
                         .map(|blk| match &blk.row.state.inner {
                             GraphStateInner::Mistral5(st) => Ok((
-                                st,
+                                &**st,
                                 blk.row.slot,
                                 blk.row.token,
                                 blk.drafts,
@@ -3053,24 +2821,24 @@ impl Scheduling for GraphModel {
         match (&self.backend, &block.row.state.inner, &sc.inner) {
             (
                 GraphBackend::Generic(_),
-                GraphStateInner::Generic { .. },
-                GraphScratchInner::Generic { .. },
+                GraphStateInner::Generic(_),
+                GraphScratchInner::Generic(_),
             ) => {
                 rows::finish_block(sc, block, draws, kept)?;
                 let (
                     GraphBackend::Generic(graph),
-                    GraphStateInner::Generic { core: st, spec: st_spec },
-                    GraphScratchInner::Generic { spec, .. },
+                    GraphStateInner::Generic(gst),
+                    GraphScratchInner::Generic(gsc),
                 ) = (&self.backend, &mut block.row.state.inner, &sc.inner)
                 else {
                     unreachable!()
                 };
-                spec.borrow_mut().clear_copy_drafts();
+                gsc.spec.borrow_mut().clear_copy_drafts();
                 graph.finish_verify_block_with_mtp(
                     ctx,
-                    st,
-                    st_spec,
-                    &spec.borrow(),
+                    &mut gst.core,
+                    &mut gst.spec,
+                    &gsc.spec.borrow(),
                     offset,
                     draws.len(),
                     kept,
@@ -3115,7 +2883,7 @@ impl Scheduling for GraphModel {
                 };
                 let mut inner = VerifyBlock {
                     row: BatchRow {
-                        state: st,
+                        state: &mut **st,
                         token: block.row.token,
                         draw: block.row.draw,
                         slot: block.row.slot,
@@ -3160,7 +2928,7 @@ impl Scheduling for GraphModel {
                 .iter_mut()
                 .map(|r| match &mut r.state.inner {
                     GraphStateInner::Glimmer(st) => Ok(DraftRequest {
-                        state: st,
+                        state: &mut **st,
                         slot: r.slot,
                         first: r.first,
                         drafts: r.drafts,
@@ -3224,7 +2992,7 @@ impl Scheduling for GraphModel {
                     let mut staged: Vec<(&mut Qwen4ExpGraphState, u32)> = rows
                         .iter_mut()
                         .map(|r| match &mut r.state.inner {
-                            GraphStateInner::Qwen4Exp(qs) => Ok((qs, r.token)),
+                            GraphStateInner::Qwen4Exp(qs) => Ok((&mut **qs, r.token)),
                             _ => bail!("graph_ir commit_rows state backend mismatch"),
                         })
                         .collect::<Result<_>>()?;
@@ -3240,7 +3008,7 @@ impl Scheduling for GraphModel {
                         let GraphStateInner::Qwen4Exp(qs) = &r.state.inner else {
                             bail!("graph_ir commit_rows state backend mismatch");
                         };
-                        runs.push((qs, i, 1));
+                        runs.push((&**qs, i, 1));
                     }
                     let io = b.buffers();
                     let ids_view = io.tokens.view(0, &[rows.len()])?;
@@ -3291,7 +3059,7 @@ impl Scheduling for GraphModel {
                         let GraphStateInner::Qwen4Exp(qs) = &r.state.inner else {
                             bail!("graph_ir park_rows state backend mismatch");
                         };
-                        runs.push((qs, i, 1));
+                        runs.push((&**qs, i, 1));
                     }
                     let io = b.buffers();
                     let ids_buf = if input == 0 { io.draws } else { io.tokens };
@@ -3330,7 +3098,7 @@ impl Scheduling for GraphModel {
                 let mut staged: Vec<(&mut Qwen4ExpGraphState, u32)> = rows
                     .iter_mut()
                     .map(|r| match &mut r.state.inner {
-                        GraphStateInner::Qwen4Exp(qs) => Ok((qs, r.token)),
+                        GraphStateInner::Qwen4Exp(qs) => Ok((&mut **qs, r.token)),
                         _ => bail!("graph_ir release_rows state backend mismatch"),
                     })
                     .collect::<Result<_>>()?;
@@ -3352,33 +3120,11 @@ impl Scheduling for GraphModel {
         if !self.gpu_batch {
             return None;
         }
-        match &self.backend {
-            GraphBackend::Generic(graph) => {
-                graph.rotation_reserve(max_seq, checkpoints)
-            }
-            GraphBackend::Gemma4(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-            GraphBackend::Glimmer(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-            GraphBackend::Glm53(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-            GraphBackend::Ds4(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-            GraphBackend::Qwen4Exp(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-            GraphBackend::Inkling2(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => {
-                Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
-            }
-        }
+        dispatch_backend!(
+            &self.backend,
+            generic: |graph| graph.rotation_reserve(max_seq, checkpoints),
+            other: |exec| Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
+        )
     }
 
     fn resize_session_slots(
@@ -3423,24 +3169,22 @@ impl Scheduling for GraphModel {
         ensure!((token as usize) < vocab, "token id {token} out of vocab {vocab}");
         ensure!(slot_out < 2, "invalid draw slot {slot_out}");
         match (&self.backend, &scratch.inner) {
-            (
-                GraphBackend::Generic(graph),
-                GraphScratchInner::Generic { core, exec, .. },
-            ) => {
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
+                let core = &gsc.core;
+                let exec = &gsc.exec;
                 let next = state.pos() + 1;
                 state.ensure_capacity(ctx, next)?;
-                let GraphStateInner::Generic { core: st, spec } = &mut state.inner
-                else {
+                let GraphStateInner::Generic(gst) = &mut state.inner else {
                     bail!("graph_ir backend/state/scratch mismatch during decode step");
                 };
-                spec.note_input(st.pos(), &[token]);
-                exec.borrow_mut().ensure_splits(ctx, graph, st.capacity())?;
+                gst.spec.note_input(gst.core.pos(), &[token]);
+                exec.borrow_mut().ensure_splits(ctx, graph, gst.core.capacity())?;
                 let exec_ref = exec.borrow();
                 let logits_view = core.logits.view(0, &[1, vocab])?;
                 let mut pass = None;
                 graph.forward_chunk_pass(
                     ctx,
-                    st,
+                    &mut gst.core,
                     &exec_ref,
                     &logits_view,
                     &[token],
@@ -3511,7 +3255,7 @@ impl Scheduling for GraphModel {
                 };
                 let input = b.core.batch_tokens.view(0, &[1])?;
                 input.write_bytes(bytemuck::cast_slice(&[token]))?;
-                st.ensure_capacity(ctx, st.pos + 1)?;
+                st.ensure_capacity(ctx, st.position() + 1)?;
                 let p =
                     exec.encode_decode_pass(ctx, st, b, &input, &b.core.logits)?;
                 sample_f32(
@@ -3617,7 +3361,7 @@ impl GraphModel {
         let prefill_chunk = graph.prefill_chunk_rows();
         let spec = graph.spec.clone();
         Self {
-            backend: GraphBackend::Generic(graph),
+            backend: GraphBackend::Generic(Box::new(graph)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3632,7 +3376,7 @@ impl GraphModel {
         let prefill_chunk = exec.prefill_rows();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Gemma4(exec),
+            backend: GraphBackend::Gemma4(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3648,7 +3392,7 @@ impl GraphModel {
         let gpu_decode = exec.is_canonical();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Glimmer(exec),
+            backend: GraphBackend::Glimmer(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3663,7 +3407,7 @@ impl GraphModel {
         let prefill_chunk = exec.prefill_rows();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Glm53(exec),
+            backend: GraphBackend::Glm53(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3678,7 +3422,7 @@ impl GraphModel {
         let prefill_chunk = exec.prefill_rows();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Ds4(exec),
+            backend: GraphBackend::Ds4(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3694,7 +3438,7 @@ impl GraphModel {
         let gpu_decode = !exec.uses_adaptive_decode();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Qwen4Exp(exec),
+            backend: GraphBackend::Qwen4Exp(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3709,7 +3453,7 @@ impl GraphModel {
         let prefill_chunk = exec.prefill_rows();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Inkling2(exec),
+            backend: GraphBackend::Inkling2(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -3726,7 +3470,7 @@ impl GraphModel {
         let gpu_decode = !exec.uses_adaptive_decode();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
-            backend: GraphBackend::Mistral5(exec),
+            backend: GraphBackend::Mistral5(Box::new(exec)),
             spec,
             max_seq,
             prefill_chunk,
@@ -4276,31 +4020,19 @@ impl LanguageModel for GraphModel {
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.spec.dims.eos_token_ids.clone(),
-            GraphBackend::Gemma4(exec) => exec.eos_token_ids(),
-            GraphBackend::Glimmer(exec) => exec.eos_token_ids(),
-            GraphBackend::Glm53(exec) => exec.eos_token_ids(),
-            GraphBackend::Ds4(exec) => exec.eos_token_ids(),
-            GraphBackend::Qwen4Exp(exec) => exec.eos_token_ids(),
-            GraphBackend::Inkling2(exec) => exec.eos_token_ids(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.eos_token_ids(),
-        }
+        dispatch_backend!(
+            &self.backend,
+            generic: |graph| graph.spec.dims.eos_token_ids.clone(),
+            other: |exec| exec.eos_token_ids()
+        )
     }
 
     fn vocab_size(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.spec.dims.vocab_size,
-            GraphBackend::Gemma4(exec) => exec.vocab_size(),
-            GraphBackend::Glimmer(exec) => exec.vocab_size(),
-            GraphBackend::Glm53(exec) => exec.vocab_size(),
-            GraphBackend::Ds4(exec) => exec.vocab_size(),
-            GraphBackend::Qwen4Exp(exec) => exec.vocab_size(),
-            GraphBackend::Inkling2(exec) => exec.vocab_size(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.vocab_size(),
-        }
+        dispatch_backend!(
+            &self.backend,
+            generic: |graph| graph.spec.dims.vocab_size,
+            other: |exec| exec.vocab_size()
+        )
     }
 
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<GraphState> {
@@ -4312,27 +4044,29 @@ impl LanguageModel for GraphModel {
                 core.set_cached_states(graph.cached_states());
                 let spec =
                     GraphSpecState::new_with_capacity(ctx, graph, cap, self.max_seq)?;
-                GraphStateInner::Generic { core, spec }
+                GraphStateInner::Generic(Box::new(GenericGraphState { core, spec }))
             }
             GraphBackend::Gemma4(exec) => {
-                GraphStateInner::Gemma4(exec.new_state(ctx, capacity)?)
+                GraphStateInner::Gemma4(Box::new(exec.new_state(ctx, capacity)?))
             }
             GraphBackend::Glimmer(exec) => {
-                GraphStateInner::Glimmer(exec.new_state(ctx, cap)?)
+                GraphStateInner::Glimmer(Box::new(exec.new_state(ctx, cap)?))
             }
             GraphBackend::Glm53(exec) => {
-                GraphStateInner::Glm53(exec.new_state(ctx, cap)?)
+                GraphStateInner::Glm53(Box::new(exec.new_state(ctx, cap)?))
             }
-            GraphBackend::Ds4(exec) => GraphStateInner::Ds4(exec.new_state(ctx, cap)?),
+            GraphBackend::Ds4(exec) => {
+                GraphStateInner::Ds4(Box::new(exec.new_state(ctx, cap)?))
+            }
             GraphBackend::Qwen4Exp(exec) => {
-                GraphStateInner::Qwen4Exp(exec.new_state(ctx, cap)?)
+                GraphStateInner::Qwen4Exp(Box::new(exec.new_state(ctx, cap)?))
             }
             GraphBackend::Inkling2(exec) => {
-                GraphStateInner::Inkling2(exec.new_state(ctx, cap)?)
+                GraphStateInner::Inkling2(Box::new(exec.new_state(ctx, cap)?))
             }
             #[cfg(target_os = "linux")]
             GraphBackend::Mistral5(exec) => {
-                GraphStateInner::Mistral5(exec.new_state(ctx, cap)?)
+                GraphStateInner::Mistral5(Box::new(exec.new_state(ctx, cap)?))
             }
         };
         Ok(GraphState { inner })
@@ -4366,33 +4100,33 @@ impl LanguageModel for GraphModel {
                     Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
                     SamplerScratch::new(ctx, vocab)?,
                 );
-                GraphScratchInner::Generic {
+                GraphScratchInner::Generic(Box::new(GenericGraphScratch {
                     core,
                     exec: RefCell::new(ExecScratch::new(ctx, graph, cap)?),
                     spec: RefCell::new(GraphSpecScratch::new(ctx, graph)?),
-                }
+                }))
             }
             GraphBackend::Gemma4(exec) => {
-                GraphScratchInner::Gemma4(exec.new_batch_scratch(ctx, cap)?)
+                GraphScratchInner::Gemma4(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
             GraphBackend::Glimmer(exec) => {
-                GraphScratchInner::Glimmer(exec.new_batch_scratch(ctx)?)
+                GraphScratchInner::Glimmer(Box::new(exec.new_batch_scratch(ctx)?))
             }
             GraphBackend::Glm53(exec) => {
-                GraphScratchInner::Glm53(exec.new_batch_scratch(ctx, cap)?)
+                GraphScratchInner::Glm53(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
             GraphBackend::Ds4(exec) => {
-                GraphScratchInner::Ds4(exec.new_batch_scratch(ctx, cap)?)
+                GraphScratchInner::Ds4(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
             GraphBackend::Qwen4Exp(exec) => {
-                GraphScratchInner::Qwen4Exp(exec.new_batch_scratch(ctx, cap)?)
+                GraphScratchInner::Qwen4Exp(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
             GraphBackend::Inkling2(exec) => {
-                GraphScratchInner::Inkling2(exec.new_batch_scratch(ctx, cap)?)
+                GraphScratchInner::Inkling2(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
             #[cfg(target_os = "linux")]
             GraphBackend::Mistral5(exec) => {
-                GraphScratchInner::Mistral5(exec.new_batch_scratch(ctx, cap)?)
+                GraphScratchInner::Mistral5(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
         };
         Ok(GraphScratch { inner })
@@ -4409,10 +4143,10 @@ impl LanguageModel for GraphModel {
         match (&self.backend, &mut state.inner, &scratch.inner) {
             (
                 GraphBackend::Generic(_),
-                GraphStateInner::Generic { core, spec },
-                GraphScratchInner::Generic { .. },
+                GraphStateInner::Generic(gst),
+                GraphScratchInner::Generic(_),
             ) => {
-                spec.note_input(core.pos(), &[token]);
+                gst.spec.note_input(gst.core.pos(), &[token]);
             }
             (
                 GraphBackend::Qwen4Exp(exec),
@@ -4424,11 +4158,7 @@ impl LanguageModel for GraphModel {
             (GraphBackend::Qwen4Exp(_), _, _) => {
                 bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
             }
-            (
-                GraphBackend::Inkling2(exec),
-                _,
-                GraphScratchInner::Inkling2(b),
-            ) => {
+            (GraphBackend::Inkling2(exec), _, GraphScratchInner::Inkling2(b)) => {
                 exec.prepare_step_inputs(&b.scratch, token)?;
             }
             (GraphBackend::Inkling2(_), _, _) => {
@@ -4454,12 +4184,34 @@ impl LanguageModel for GraphModel {
         );
         ensure!(state.pos() < state.capacity(), "decode step past state capacity");
         ensure!(slot_in < 2 && slot_out < 2, "invalid draw slot");
+        macro_rules! decode_standalone {
+            ($exec:expr, $st:expr, $b:expr, $method:ident, $sc:expr) => {{
+                let tok_in = $b.core.next_token.view(slot_in, &[1])?;
+                let tok_out = $b.core.next_token.view(slot_out, &[1])?;
+                let p = $exec.$method(ctx, $st, $sc, &tok_in, &$b.core.logits)?;
+                sample_f32(
+                    ctx,
+                    &p,
+                    &$b.core.logits,
+                    &$b.core.sampler,
+                    draw.params,
+                    draw.step,
+                    &tok_out,
+                )?;
+                p.end()
+            }};
+        }
         match (&self.backend, &state.inner, &scratch.inner) {
             (
                 GraphBackend::Generic(graph),
-                GraphStateInner::Generic { core: st, spec: st_spec },
-                GraphScratchInner::Generic { core, exec, spec },
+                GraphStateInner::Generic(gst),
+                GraphScratchInner::Generic(gsc),
             ) => {
+                let st = &gst.core;
+                let st_spec = &gst.spec;
+                let core = &gsc.core;
+                let exec = &gsc.exec;
+                let spec = &gsc.spec;
                 exec.borrow_mut().ensure_splits(ctx, graph, st.capacity())?;
                 let vocab = self.vocab_size();
                 let tok_in = core.next_token.view(slot_in, &[1])?;
@@ -4486,7 +4238,12 @@ impl LanguageModel for GraphModel {
                 let p = pass.context("GPU decode pass unexpectedly flushed")?;
                 if graph.has_dflash2() {
                     graph.materialize_dflash2_verify(
-                        ctx, &p, st_spec, &spec_sc, st.pos(), 1,
+                        ctx,
+                        &p,
+                        st_spec,
+                        &spec_sc,
+                        st.pos(),
+                        1,
                     )?;
                 }
                 sample_f32(
@@ -4504,92 +4261,28 @@ impl LanguageModel for GraphModel {
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
-            ) => {
-                let tok_in = b.core.next_token.view(slot_in, &[1])?;
-                let tok_out = b.core.next_token.view(slot_out, &[1])?;
-                let p =
-                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
-                sample_f32(
-                    ctx,
-                    &p,
-                    &b.core.logits,
-                    &b.core.sampler,
-                    draw.params,
-                    draw.step,
-                    &tok_out,
-                )?;
-                p.end()
-            }
+            ) => decode_standalone!(exec, st, b, encode_decode_pass, b),
             (
                 GraphBackend::Glimmer(exec),
                 GraphStateInner::Glimmer(st),
                 GraphScratchInner::Glimmer(batch),
-            ) => {
-                let tok_in = batch.core.next_token.view(slot_in, &[1])?;
-                let tok_out = batch.core.next_token.view(slot_out, &[1])?;
-                let p = exec.encode_decode_step_pass(
-                    ctx,
-                    st,
-                    batch.scratch(),
-                    &tok_in,
-                    &batch.core.logits,
-                )?;
-                sample_f32(
-                    ctx,
-                    &p,
-                    &batch.core.logits,
-                    &batch.core.sampler,
-                    draw.params,
-                    draw.step,
-                    &tok_out,
-                )?;
-                p.end()
-            }
+            ) => decode_standalone!(
+                exec,
+                st,
+                batch,
+                encode_decode_step_pass,
+                batch.scratch()
+            ),
             (
                 GraphBackend::Glm53(exec),
                 GraphStateInner::Glm53(st),
                 GraphScratchInner::Glm53(b),
-            ) => {
-                let tok_in = b.core.next_token.view(slot_in, &[1])?;
-                let tok_out = b.core.next_token.view(slot_out, &[1])?;
-                let p = exec.encode_decode_pass(
-                    ctx,
-                    st,
-                    &b.scratch,
-                    &tok_in,
-                    &b.core.logits,
-                )?;
-                sample_f32(
-                    ctx,
-                    &p,
-                    &b.core.logits,
-                    &b.core.sampler,
-                    draw.params,
-                    draw.step,
-                    &tok_out,
-                )?;
-                p.end()
-            }
+            ) => decode_standalone!(exec, st, b, encode_decode_pass, &b.scratch),
             (
                 GraphBackend::Ds4(exec),
                 GraphStateInner::Ds4(st),
                 GraphScratchInner::Ds4(b),
-            ) => {
-                let tok_in = b.core.next_token.view(slot_in, &[1])?;
-                let tok_out = b.core.next_token.view(slot_out, &[1])?;
-                let p =
-                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
-                sample_f32(
-                    ctx,
-                    &p,
-                    &b.core.logits,
-                    &b.core.sampler,
-                    draw.params,
-                    draw.step,
-                    &tok_out,
-                )?;
-                p.end()
-            }
+            ) => decode_standalone!(exec, st, b, encode_decode_pass, b),
             (
                 GraphBackend::Qwen4Exp(exec),
                 GraphStateInner::Qwen4Exp(st),
@@ -4620,43 +4313,13 @@ impl LanguageModel for GraphModel {
                 GraphBackend::Inkling2(exec),
                 GraphStateInner::Inkling2(st),
                 GraphScratchInner::Inkling2(b),
-            ) => {
-                let tok_in = b.core.next_token.view(slot_in, &[1])?;
-                let tok_out = b.core.next_token.view(slot_out, &[1])?;
-                let p =
-                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
-                sample_f32(
-                    ctx,
-                    &p,
-                    &b.core.logits,
-                    &b.core.sampler,
-                    draw.params,
-                    draw.step,
-                    &tok_out,
-                )?;
-                p.end()
-            }
+            ) => decode_standalone!(exec, st, b, encode_decode_pass, b),
             #[cfg(target_os = "linux")]
             (
                 GraphBackend::Mistral5(exec),
                 GraphStateInner::Mistral5(st),
                 GraphScratchInner::Mistral5(b),
-            ) => {
-                let tok_in = b.core.next_token.view(slot_in, &[1])?;
-                let tok_out = b.core.next_token.view(slot_out, &[1])?;
-                let p =
-                    exec.encode_decode_pass(ctx, st, b, &tok_in, &b.core.logits)?;
-                sample_f32(
-                    ctx,
-                    &p,
-                    &b.core.logits,
-                    &b.core.sampler,
-                    draw.params,
-                    draw.step,
-                    &tok_out,
-                )?;
-                p.end()
-            }
+            ) => decode_standalone!(exec, st, b, encode_decode_pass, b),
             _ => bail!("graph_ir backend/state/scratch mismatch during decode step"),
         }
     }
