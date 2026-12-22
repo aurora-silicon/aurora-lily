@@ -2418,33 +2418,77 @@ impl Inkling2GraphExec {
                 )
             {
                 let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
-                ik::moe_grouped_mu_slotted(
+                let use_moe_i8 = ik::moe_grouped_mu_i8_supported(
                     ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    xb,
                     &layer.gate_up_exps,
-                    layer.gate_up_scale.as_ref(),
                     &layer.down_exps,
+                    layer.gate_up_scale.as_ref(),
                     layer.down_scale.as_ref(),
-                    &sc.exp_ids,
-                    &sc.exp_w,
-                    &sc.sorted_rk,
-                    gtiles,
-                    &sc.moe_n_tiles,
-                    mid_bf16,
-                    &sc.down_out,
-                    &sc.moe_out,
                     slot_arg,
                     rows,
                     h,
                     self.cfg.ff_expert,
-                    self.cfg.n_expert,
                     self.cfg.n_expert_used,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                    None,
-                )?;
+                ) && ik::moe_i8_act_bytes(rows, h)
+                    .is_some_and(|need| xb.byte_len() >= need)
+                    && ik::moe_i8_act_bytes(rows_k, self.cfg.ff_expert)
+                        .is_some_and(|need| mid_bf16.byte_len() >= need);
+                if use_moe_i8 {
+                    ik::moe_grouped_mu_i8_slotted(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        xb,
+                        &layer.gate_up_exps,
+                        layer.gate_up_scale.as_ref(),
+                        &layer.down_exps,
+                        layer.down_scale.as_ref(),
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        &sc.sorted_rk,
+                        gtiles,
+                        &sc.moe_n_tiles,
+                        mid_bf16,
+                        &sc.down_out,
+                        &sc.moe_out,
+                        slot_arg,
+                        rows,
+                        h,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                } else {
+                    ik::moe_grouped_mu_slotted(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        xb,
+                        &layer.gate_up_exps,
+                        layer.gate_up_scale.as_ref(),
+                        &layer.down_exps,
+                        layer.down_scale.as_ref(),
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        &sc.sorted_rk,
+                        gtiles,
+                        &sc.moe_n_tiles,
+                        mid_bf16,
+                        &sc.down_out,
+                        &sc.moe_out,
+                        slot_arg,
+                        rows,
+                        h,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                        None,
+                    )?;
+                }
             } else if use_moe_sgemm && let Some(gtiles) = sc.moe_group_tiles.as_ref() {
                 let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
                 ik::moe_grouped_sgemm_slotted(
@@ -2713,7 +2757,7 @@ impl Inkling2GraphExec {
                         count,
                     )?;
                 } else {
-                    linear(ctx, cp, &self.output, &input, raw, count)?;
+                    linear_bx(ctx, cp, &self.output, &input, sc.xb.as_ref(), raw, count)?;
                 }
                 cp.memory_barrier()?;
                 ik::softcap(
