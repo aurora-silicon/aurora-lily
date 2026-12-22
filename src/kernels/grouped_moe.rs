@@ -4,14 +4,14 @@
 
 use anyhow::Result;
 
+#[cfg(target_os = "linux")]
+use super::ensure_disjoint;
 use super::glm53::{MoeGroupScratch, QWeight, QWeightLayout};
 use super::linear::GpuCaps;
 use super::moe_dispatch::{
     check_slot_table, grouped_max_tiles, int8_moe_gguf_enabled, pair_row_shift,
 };
 use super::{f32_bytes, u32_bytes};
-#[cfg(target_os = "linux")]
-use super::ensure_disjoint;
 #[cfg(target_os = "linux")]
 use crate::gguf::GgmlType;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
@@ -186,13 +186,18 @@ pub(crate) fn quant_f32_to_i8_g32_moe(
         anyhow::anyhow!("invalid MAT_I8_G32 no-qs shape ({rows_cap}, {k})")
     })?;
     anyhow::ensure!(rows_cap >= rows, "rows_cap {rows_cap} < rows {rows}");
-    anyhow::ensure!(x_f32.dtype() == DType::F32, "expected F32 x, got {:?}", x_f32.dtype());
+    anyhow::ensure!(
+        x_f32.dtype() == DType::F32,
+        "expected F32 x, got {:?}",
+        x_f32.dtype()
+    );
     anyhow::ensure!(
         x_f32.binding().1.is_multiple_of(4),
         "x_f32 must be 4-byte aligned"
     );
     anyhow::ensure!(
-        x_f32.numel() >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
+        x_f32.numel()
+            >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
         "x_f32 too small for {rows} x {k}"
     );
     anyhow::ensure!(
@@ -293,7 +298,8 @@ pub(crate) fn gemm_moe_gate_up_i8_iq2_xxs(
         "group metadata tensors must be U32"
     );
     ensure_disjoint(x_i8, out_i8, "glm53_gemm_moe_gate_up_i8_iq2_xxs")?;
-    let pipe = ctx.pipeline("glm53_gemm_moe_gate_up_i8_iq2_xxs", "", MslVersion::V3_1)?;
+    let pipe =
+        ctx.pipeline("glm53_gemm_moe_gate_up_i8_iq2_xxs", "", MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipe,
         &[
@@ -320,6 +326,21 @@ pub(crate) fn gemm_moe_gate_up_i8_iq2_xxs(
             threadgroup: (128, 1, 1),
         },
     )
+}
+
+/// Whether automatic executor routing of `Q2_K` grouped MoE prefill through
+/// `glm53_gemm_moe_i8_q2_k` is enabled (`LILY_GLM53_MOE_I8_Q2=1`, default off
+/// because BF16 `Q2_K` grouped MoE is faster on M5 Max; direct calls from unit
+/// tests remain enabled).
+#[allow(dead_code)]
+pub(crate) fn moe_i8_q2_k_auto_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LILY_GLM53_MOE_I8_Q2").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    })
 }
 
 /// Whether `w` can execute through `glm53_gemm_moe_i8_q2_k` on `ctx`
@@ -368,13 +389,18 @@ pub(crate) fn quant_f32_to_i8_g16_moe(
     let need = moe_i8_g16_bytes(rows_cap, k)
         .ok_or_else(|| anyhow::anyhow!("invalid MAT_I8_G16 shape ({rows_cap}, {k})"))?;
     anyhow::ensure!(rows_cap >= rows, "rows_cap {rows_cap} < rows {rows}");
-    anyhow::ensure!(x_f32.dtype() == DType::F32, "expected F32 x, got {:?}", x_f32.dtype());
+    anyhow::ensure!(
+        x_f32.dtype() == DType::F32,
+        "expected F32 x, got {:?}",
+        x_f32.dtype()
+    );
     anyhow::ensure!(
         x_f32.binding().1.is_multiple_of(4),
         "x_f32 must be 4-byte aligned"
     );
     anyhow::ensure!(
-        x_f32.numel() >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
+        x_f32.numel()
+            >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
         "x_f32 too small for {rows} x {k}"
     );
     anyhow::ensure!(
@@ -429,7 +455,8 @@ pub(crate) fn quant_bf16_to_i8_g16_moe(
         "x_bf16 must be 2-byte aligned"
     );
     anyhow::ensure!(
-        x_bf16.numel() >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
+        x_bf16.numel()
+            >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
         "x_bf16 too small for {rows} x {k}"
     );
     anyhow::ensure!(
@@ -489,9 +516,14 @@ pub(crate) fn gemm_moe_i8_q2_k(
             && w.t.binding().1.is_multiple_of(2),
         "glm53_gemm_moe_i8_q2_k requires row-major Q2_K with K % 256 == 0"
     );
-    anyhow::ensure!(n >= 1 && n <= w.rows, "invalid output width {n} (rows {})", w.rows);
-    let need = moe_i8_g16_bytes(a_row_cap, w.cols)
-        .ok_or_else(|| anyhow::anyhow!("invalid MAT_I8_G16 shape ({a_row_cap}, {})", w.cols))?;
+    anyhow::ensure!(
+        n >= 1 && n <= w.rows,
+        "invalid output width {n} (rows {})",
+        w.rows
+    );
+    let need = moe_i8_g16_bytes(a_row_cap, w.cols).ok_or_else(|| {
+        anyhow::anyhow!("invalid MAT_I8_G16 shape ({a_row_cap}, {})", w.cols)
+    })?;
     anyhow::ensure!(
         x_i8.binding().1.is_multiple_of(16) && x_i8.byte_len() >= need,
         "x_i8 invalid: align {} bytes {} < {need}",
@@ -612,9 +644,19 @@ pub(crate) fn moe_grouped_q2_k_i8(
         let (mid_b, mid_o) = sc.mid.binding();
         let (act_b, act_o) = act_i8.binding();
         let (dn_b, dn_o) = sc.down.binding();
-        if act_b.ranges_may_overlap(act_o, act_i8.byte_len(), mid_b, mid_o, sc.mid.byte_len())
-            || act_b.ranges_may_overlap(act_o, act_i8.byte_len(), dn_b, dn_o, sc.down.byte_len())
-        {
+        if act_b.ranges_may_overlap(
+            act_o,
+            act_i8.byte_len(),
+            mid_b,
+            mid_o,
+            sc.mid.byte_len(),
+        ) || act_b.ranges_may_overlap(
+            act_o,
+            act_i8.byte_len(),
+            dn_b,
+            dn_o,
+            sc.down.byte_len(),
+        ) {
             return Ok(false);
         }
 
@@ -627,9 +669,16 @@ pub(crate) fn moe_grouped_q2_k_i8(
             && weights.dtype() == DType::F32
             && weights.binding().1.is_multiple_of(4)
             && weights.numel() >= pairs
-            && moe_i8_g32_noqs_bytes(m, hidden)
-                .is_some_and(|need| xb_o.is_multiple_of(16) && sc.xb.byte_len() >= need)
-            && !xb_b.ranges_may_overlap(xb_o, sc.xb.byte_len(), act_b, act_o, act_i8.byte_len())
+            && moe_i8_g32_noqs_bytes(m, hidden).is_some_and(|need| {
+                xb_o.is_multiple_of(16) && sc.xb.byte_len() >= need
+            })
+            && !xb_b.ranges_may_overlap(
+                xb_o,
+                sc.xb.byte_len(),
+                act_b,
+                act_o,
+                act_i8.byte_len(),
+            )
             && {
                 let (x_b, x_o) = x.binding();
                 !x_b.ranges_may_overlap(x_o, x.byte_len(), xb_b, xb_o, sc.xb.byte_len())
@@ -645,8 +694,9 @@ pub(crate) fn moe_grouped_q2_k_i8(
             && sc.xb.numel() >= m * hidden;
         let is_q2k_gate_up = moe_i8_q2_k_takes(ctx, gate)
             && moe_i8_q2_k_takes(ctx, up)
-            && moe_i8_g16_bytes(m, hidden)
-                .is_some_and(|need| sc.xb.binding().1.is_multiple_of(16) && sc.xb.byte_len() >= need)
+            && moe_i8_g16_bytes(m, hidden).is_some_and(|need| {
+                sc.xb.binding().1.is_multiple_of(16) && sc.xb.byte_len() >= need
+            })
             && sc.g.dtype() == DType::F32
             && sc.u.dtype() == DType::F32
             && sc.g.numel() >= pairs * ff

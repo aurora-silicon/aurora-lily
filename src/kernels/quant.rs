@@ -707,10 +707,7 @@ pub fn gemv_q8_r4_i8_hc_inject(
         hyper.dtype() == DType::BF16 && hyper.numel() == hyper_elems,
         "hyper must be BF16 [{g} * {n}]"
     );
-    ensure!(
-        inj.dtype() == DType::BF16 && inj.numel() == g,
-        "inj must be BF16 [{g}]"
-    );
+    ensure!(inj.dtype() == DType::BF16 && inj.numel() == g, "inj must be BF16 [{g}]");
     crate::kernels::ensure_disjoint_quant(w, hyper, "gemv hc_inject weight/hyper")?;
     crate::kernels::ensure_disjoint(x, hyper, "gemv hc_inject input/hyper")?;
     crate::kernels::ensure_disjoint(inj, hyper, "gemv hc_inject inj/hyper")?;
@@ -739,10 +736,7 @@ pub fn gemv_q8_r4_i8_hc_inject(
             &g_u32.to_ne_bytes(),
             &inv_g.to_ne_bytes(),
         ],
-        Grid::Threadgroups {
-            groups: (n.div_ceil(8), 1, 1),
-            threadgroup: (tg, 1, 1),
-        },
+        Grid::Threadgroups { groups: (n.div_ceil(8), 1, 1), threadgroup: (tg, 1, 1) },
     )
 }
 
@@ -886,63 +880,6 @@ fn dequant_to_bf16(
     )
 }
 
-/// Whether the dense affine-Q8 2x INT8 NAX prefill GEMM
-/// (`gemm_q8_nt_nax_i8_m256`/`m128`) is enabled (default ON;
-/// `LILY_QWEN4_DENSE_I8=0` forces legacy `dequant_q8_bf16 + gemm_bf16_nt_nax`).
-#[cfg(target_os = "linux")]
-fn q8_dense_i8_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_QWEN4_DENSE_I8").ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
-        )
-    })
-}
-
-/// Dense affine-Q8 prefill GEMM via `quant_bf16_to_i8_g32` followed by
-/// `gemm_q8_nt_nax_i8_m256` (`m >= 256`) or `gemm_q8_nt_nax_i8_m128`
-/// (`128 <= m < 256`), reusing `scratch` for the packed INT8 activations
-/// (`m * k + (m * k / 32) * 8` bytes).
-#[cfg(target_os = "linux")]
-fn gemm_q8_dense_i8_nt(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    a: &Tensor,
-    w: &QuantWeights,
-    c: &Tensor,
-    scratch: &Tensor,
-) -> Result<()> {
-    let (m, k) = (a.shape()[0], w.in_features());
-    let n = w.out_features();
-    let (aq, meta) = i8_g32_bindings(scratch, m, k)?;
-    quant_bf16_to_i8_g32(ctx, pass, a, scratch)?;
-    pass.level_barrier(&[scratch])?;
-    let (fn_name, tile_m) = if m >= 256 {
-        ("gemm_q8_nt_nax_i8_m256", 256usize)
-    } else {
-        ("gemm_q8_nt_nax_i8_m128", 128usize)
-    };
-    let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V4_0)?;
-    pass.dispatch_at(
-        &pipeline,
-        &[
-            w.codes.binding(),
-            w.scales.binding(),
-            w.biases.binding(),
-            aq,
-            meta,
-            c.binding(),
-        ],
-        &[&u32_bytes(m), &u32_bytes(n), &u32_bytes(k), &u32_bytes(w.group_size)],
-        Grid::Threadgroups {
-            groups: (n.div_ceil(64), m.div_ceil(tile_m), 1),
-            threadgroup: (256, 1, 1),
-        },
-    )?;
-    pass.level_barrier(&[c])
-}
-
 /// Dequantizes `W` into bf16 scratch, then computes
 /// `C[M, N] = A[M, K] . W[N, K]^T`.
 pub fn gemm_quant_bf16_nt(
@@ -961,31 +898,6 @@ pub fn gemm_quant_bf16_nt(
     } else {
         (w.out_features(), w.in_features())
     };
-    #[cfg(target_os = "linux")]
-    if q8_dense_i8_enabled()
-        && ctx.matrix16_int8()
-        && w.mode() == QuantMode::Affine
-        && w.bits == 8
-        && w.group_size == 64
-        && k.is_multiple_of(64)
-        && a.shape().len() == 2
-        && a.shape()[1] == k
-        && a.dtype() == DType::BF16
-        && c.dtype() == DType::BF16
-        && a.shape()[0] >= 128
-        && c.numel() == a.shape()[0] * n
-        && u32::try_from(a.shape()[0]).is_ok()
-        && u32::try_from(n).is_ok()
-        && u32::try_from(k).is_ok()
-        && scratch.binding().1.is_multiple_of(8)
-    {
-        let m = a.shape()[0];
-        let need_bytes =
-            m.checked_mul(k).and_then(|aq| aq.checked_add((aq / 32) * 8));
-        if need_bytes.is_some_and(|need| scratch.byte_len() >= need) {
-            return gemm_q8_dense_i8_nt(ctx, pass, a, w, c, scratch);
-        }
-    }
     ensure!(
         scratch.numel() >= n * k && scratch.dtype() == DType::BF16,
         "dequant scratch holds {} bf16 elements, needs {}",

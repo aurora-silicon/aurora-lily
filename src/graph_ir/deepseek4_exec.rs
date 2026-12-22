@@ -1903,14 +1903,7 @@ impl Ds4GraphExec {
     ) -> Result<Vec<u32>> {
         scratch.scratch.copy_drafts.clear();
         state.ensure_capacity(ctx, state.pos + self.max_drafts() + 1)?;
-        self.scheduled_block(
-            ctx,
-            state,
-            &scratch.scratch,
-            &scratch.core,
-            first,
-            drafts,
-        )
+        self.scheduled_block(ctx, state, &scratch.scratch, &scratch.core, first, drafts)
     }
 
     /// Verifies `pending` and `drafts` in a single synchronous GPU pass
@@ -3329,7 +3322,8 @@ impl Ds4GraphExec {
                         _ => rest.push(pair),
                     }
                 }
-                let q8_ok = !q8.is_empty() && policy.can_use_i8_q8_0(ctx, &q8, x, scratch);
+                let q8_ok =
+                    !q8.is_empty() && policy.can_use_i8_q8_0(ctx, &q8, x, scratch);
                 let kq_ok = !kq.is_empty()
                     && (policy.can_use_i8_q4_k_repacked(ctx, &kq, x, scratch)
                         || policy.can_use_i8_kquant_raw(ctx, &kq, x, scratch));
@@ -3768,11 +3762,7 @@ impl Ds4GraphExec {
         self.proj_b_scratch(
             ctx,
             pass,
-            &[
-                (&l.router, &sc.rlogits),
-                (&l.sh_gate, &sc.fg),
-                (&l.sh_up, &sc.fu),
-            ],
+            &[(&l.router, &sc.rlogits), (&l.sh_gate, &sc.fg), (&l.sh_up, &sc.fu)],
             &sc.xn,
             &sc.xb,
             m,
@@ -3916,26 +3906,27 @@ impl Ds4GraphExec {
                 return Ok(());
             }
             let act_i8 = sc.moe_i8_act.as_ref().unwrap_or(&sc.moe_group.g);
-            let ran_i8 = crate::kernels::grouped_moe::moe_grouped_q2_k_i8(
-                ctx,
-                pass,
-                &l.gate,
-                &l.up,
-                &l.down,
-                cfg.ff_expert,
-                cfg.hidden,
-                &sc.xn,
-                &sc.rsel,
-                &sc.rw,
-                &sc.ffn_out,
-                &sc.moe_group,
-                act_i8,
-                m,
-                used,
-                cfg.n_expert,
-                lim,
-                0,
-            )?;
+            let ran_i8 = crate::kernels::grouped_moe::moe_i8_q2_k_auto_enabled()
+                && crate::kernels::grouped_moe::moe_grouped_q2_k_i8(
+                    ctx,
+                    pass,
+                    &l.gate,
+                    &l.up,
+                    &l.down,
+                    cfg.ff_expert,
+                    cfg.hidden,
+                    &sc.xn,
+                    &sc.rsel,
+                    &sc.rw,
+                    &sc.ffn_out,
+                    &sc.moe_group,
+                    act_i8,
+                    m,
+                    used,
+                    cfg.n_expert,
+                    lim,
+                    0,
+                )?;
             if !ran_i8 {
                 k::moe_grouped_tiles(
                     ctx,
@@ -4530,6 +4521,7 @@ impl Ds4GraphScratch {
         }
         let need_moe_i8 = !separate
             && ctx.matrix16_int8()
+            && crate::kernels::grouped_moe::moe_i8_q2_k_auto_enabled()
             && crate::kernels::moe_dispatch::int8_moe_gguf_enabled(
                 crate::kernels::linear::GpuCaps::from_ctx(ctx),
             )

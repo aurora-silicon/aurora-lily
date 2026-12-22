@@ -53,8 +53,8 @@ use crate::engine::cache::{blit_tensors, host_copy};
 use crate::engine::memory::SessionFit;
 use crate::engine::proposals::Proposals;
 use crate::engine::{
-    LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint,
-    expect_layout_end, rows,
+    LoadOptions, PrefixVisitor, ScratchApi, Segment, checkpoint, expect_layout_end,
+    rows,
 };
 use crate::generate::completed_verification;
 use crate::gguf::{GgmlType, Gguf, Mapped};
@@ -1510,15 +1510,14 @@ impl Glm53GraphExec {
                 .dflash2
                 .as_ref()
                 .map_or(0, |df| chunk.len().min(df.config.sliding_window));
-            let df_aux = (df_tail > 0)
-                .then(|| {
-                    scratch
-                        .scratch
-                        .dflash2
-                        .as_ref()
-                        .map(|dsc| (&dsc.aux_prefill, chunk.len() - df_tail, df_tail))
-                })
-                .flatten();
+            let df_aux =
+                (df_tail > 0)
+                    .then(|| {
+                        scratch.scratch.dflash2.as_ref().map(|dsc| {
+                            (&dsc.aux_prefill, chunk.len() - df_tail, df_tail)
+                        })
+                    })
+                    .flatten();
             let pos_before = state.pos;
             let sc = &scratch.scratch;
             self.run_rows(
@@ -2873,7 +2872,8 @@ impl Glm53GraphExec {
                         _ => rest.push(pair),
                     }
                 }
-                let q8_ok = !q8.is_empty() && policy.can_use_i8_q8_0(ctx, &q8, x, scratch);
+                let q8_ok =
+                    !q8.is_empty() && policy.can_use_i8_q8_0(ctx, &q8, x, scratch);
                 let kq_ok = !kq.is_empty()
                     && (policy.can_use_i8_q4_k_repacked(ctx, &kq, x, scratch)
                         || policy.can_use_i8_kquant_raw(ctx, &kq, x, scratch));
@@ -3550,6 +3550,7 @@ impl Glm53GraphExec {
                         return Ok(());
                     }
                     let ran_i8 = m >= 64
+                        && crate::kernels::grouped_moe::moe_i8_q2_k_auto_enabled()
                         && crate::kernels::grouped_moe::moe_grouped_q2_k_i8(
                             ctx,
                             pass,

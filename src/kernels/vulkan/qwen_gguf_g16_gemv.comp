@@ -452,21 +452,8 @@ void main() {
     [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) {
         [[unroll]] for (uint i = 0u; i < QG16_Q4KR4_ACC_M; i++) acc[r][i] = 0.0;
     }
-#if defined(KERNEL_qg_g16_gemv_q4_k_r2_m2) || defined(KERNEL_qg_g16_gemv_q4_k_r2_m3) || \
-    defined(KERNEL_qg_g16_gemv_q4_k_r2_m4)
-#define QG16_Q4KR4_C_LOOP [[dont_unroll]]
-#define QG16_Q4KR4_LOAD_W(r, c) (qs[r].x)
-#define QG16_Q4KR4_STEP_QS() \
-    [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) { \
-        qs[r] = qs[r].yzwx; \
-    }
-#else
-#define QG16_Q4KR4_C_LOOP [[unroll]]
-#define QG16_Q4KR4_LOAD_W(r, c) (qs[r][c])
-#define QG16_Q4KR4_STEP_QS()
-#endif
 #define QG16_Q4KR4_CHUNK(I0, CNT) \
-    QG16_Q4KR4_C_LOOP for (uint c = 0u; c < 4u; c++) { \
+    [[unroll]] for (uint c = 0u; c < 4u; c++) { \
         /* Low half (elements 0..32). */ \
         { \
             vec4 xa[CNT]; \
@@ -474,7 +461,7 @@ void main() {
                 xa[k] = qg16_bf16_vec4(U32x2(xb_ptr).v[((I0) + k) * x_stride_v2 + c]); \
             } \
             [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) { \
-                const uint w = QG16_Q4KR4_LOAD_W(r, c); \
+                const uint w = qs[r][c]; \
                 const uint w8 = w >> 8u; \
                 const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0); \
                 const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0); \
@@ -494,7 +481,7 @@ void main() {
                 xb[k] = qg16_bf16_vec4(U32x2(xb_ptr).v[((I0) + k) * x_stride_v2 + 8u + c]); \
             } \
             [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) { \
-                const uint w = QG16_Q4KR4_LOAD_W(r, c); \
+                const uint w = qs[r][c]; \
                 const uint w8 = w >> 8u; \
                 const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0); \
                 const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0); \
@@ -507,7 +494,6 @@ void main() {
                 } \
             } \
         } \
-        QG16_Q4KR4_STEP_QS() \
     }
     for (uint b = 0u; b < nb; b++) {
         const uint blk = 9u * b;
@@ -557,9 +543,6 @@ void main() {
 #endif
     }
 #undef QG16_Q4KR4_CHUNK
-#undef QG16_Q4KR4_STEP_QS
-#undef QG16_Q4KR4_LOAD_W
-#undef QG16_Q4KR4_C_LOOP
 #undef QG16_Q4KR4_ACC_M
     const uint64_t Y = arg(5u + set);
     const uint y_stride_param = arg_u32(19);

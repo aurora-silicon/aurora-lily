@@ -10258,9 +10258,8 @@ fn moe_grouped_i8_q2_k_and_mixed_iq2_xxs_match_cpu() {
     let gate =
         QWeight::from_bytes(&ctx, &g_raw, GgmlType::Iq2Xxs, hidden, experts * ff)
             .unwrap();
-    let up =
-        QWeight::from_bytes(&ctx, &u_raw, GgmlType::Iq2Xxs, hidden, experts * ff)
-            .unwrap();
+    let up = QWeight::from_bytes(&ctx, &u_raw, GgmlType::Iq2Xxs, hidden, experts * ff)
+        .unwrap();
     let down =
         QWeight::from_bytes(&ctx, &d_raw, GgmlType::Q2K, down_cols, experts * hidden)
             .unwrap();
@@ -10269,17 +10268,12 @@ fn moe_grouped_i8_q2_k_and_mixed_iq2_xxs_match_cpu() {
     let d_dec = decode(GgmlType::Q2K, &d_raw);
     let sel_cpu: Vec<u32> =
         (0..pairs).map(|p| ((p * 3 + p / used) % experts) as u32).collect();
-    let scores_cpu: Vec<f32> =
-        (0..pairs).map(|_| rng.gen_range(0.1f32..0.9)).collect();
+    let scores_cpu: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.1f32..0.9)).collect();
     let (sh_out_cpu, t_sh_out) = bf16_input(&ctx, &mut rng, m * hidden);
     let (sh_gate_cpu, t_sh_gate) = bf16_input(&ctx, &mut rng, m);
-    let t_sel = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&sel_cpu),
-        &[pairs],
-        DType::U32,
-    )
-    .unwrap();
+    let t_sel =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel_cpu), &[pairs], DType::U32)
+            .unwrap();
     let t_scores = Tensor::from_bytes(
         &ctx,
         bytemuck::cast_slice(&scores_cpu),
@@ -10451,8 +10445,7 @@ fn moe_grouped_i8_iq2_xxs_matches_cpu() {
         )
         .unwrap();
         let sc = MoeGroupScratch::new(&ctx, pairs, experts, down_cols, hidden).unwrap();
-        let need_x =
-            moe_grouped_i8_x_bytes_for(m, hidden, GgmlType::Iq2Xxs).unwrap();
+        let need_x = moe_grouped_i8_x_bytes_for(m, hidden, GgmlType::Iq2Xxs).unwrap();
         let x_i8 = Tensor::zeros(&ctx, &[need_x.div_ceil(4)], DType::U32).unwrap();
         let out = Tensor::zeros(&ctx, &[m, hidden], DType::BF16).unwrap();
         run(&ctx, |p| {
@@ -11079,17 +11072,21 @@ fn g16_gemv_q8_0_r4_i8_matches_cpu_and_is_row0_invariant() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(0x5A84_1808);
-    let expect_rows =
-        |c: &[f32], cols: usize, n_rows: usize, x: &[f32], x_stride: usize, m: usize| {
-            let mut e = Vec::with_capacity(m * n_rows);
-            for i in 0..m {
-                let xi = &x[i * x_stride..i * x_stride + cols];
-                for n in 0..n_rows {
-                    e.push(dot(&c[n * cols..(n + 1) * cols], xi));
-                }
+    let expect_rows = |c: &[f32],
+                       cols: usize,
+                       n_rows: usize,
+                       x: &[f32],
+                       x_stride: usize,
+                       m: usize| {
+        let mut e = Vec::with_capacity(m * n_rows);
+        for i in 0..m {
+            let xi = &x[i * x_stride..i * x_stride + cols];
+            for n in 0..n_rows {
+                e.push(dot(&c[n * cols..(n + 1) * cols], xi));
             }
-            e
-        };
+        }
+        e
+    };
     const NAMES: [&str; GEMV_MAX_ROWS_WIDE] = [
         "qg_g16_gemv_q8_0_r4_i8_m1",
         "qg_g16_gemv_q8_0_r4_i8_m2",

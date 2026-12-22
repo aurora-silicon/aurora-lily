@@ -1,6 +1,7 @@
 #version 460
-// M5-family (16x16x16 SINT8 x SINT8 -> SINT32 cooperative-matrix) F32-output
-// dense prefill GEMMs for raw GGUF K-quant weights (`Q4_K`, `Q5_K`, `Q6_K`):
+// M5-family (16x16x16 SINT8 x SINT8 -> SINT32 cooperative-matrix) direct
+// zero-shared-memory, zero-barrier F32-output dense prefill GEMMs for raw
+// GGUF K-quant weights (`Q4_K`, `Q5_K`, `Q6_K`):
 //
 //   - glm53_i8_q4_k_sets_m64n64 / glm53_i8_q4_k_sets_m16
 //   - glm53_i8_q5_k_sets_m64n64 / glm53_i8_q5_k_sets_m16
@@ -34,16 +35,10 @@
 //   Grid:    m64n64 -> (sum_s ceil(N_s / 64), ceil(M / 64), 1), tg (128, 1, 1)
 //            m16    -> (sum_s ceil(N_s / 16), ceil(M / 16), 1), tg (32, 1, 1)
 //
-// m64n64 (128 threads = 4 subgroups) uses 10 KB double-buffered cooperative
-// SMEM (8 KB raw int8 weights + 2 KB factors, K=64 per step, 1 barrier/64-K,
-// XOR bank-conflict swizzle): each thread loads 16 contiguous bytes for one
-// row (`st_row = tid >> 1`, `st_h = tid & 1`) via 2-byte-aligned KqU16x4RO
-// loads, loads headers/scales once per row per 256-K superblock (8x fewer
-// header loads), and transposes 4 rows x 16 bytes into MatB_i8 uvec2 layout
-// with 4 subgroupShuffleXor ops. Each subgroup owns 32 M x 32 N (2x2 tiles,
-// 2x aq_a reuse and 2x sm_w reuse, 16 INT8 MMAs/SG/barrier).
-//
-// m16 (32 threads = 1 subgroup) stays zero-SMEM, zero-barrier for small M.
+// Each subgroup handles 16 N columns across 4 M tiles (64 M x 16 N in m64n64)
+// or 1 M tile (16 M x 16 N in m16), decoding only 4 weight rows per lane and
+// reusing each decoded weight tile across all M tiles while all 4 subgroups
+// share L1/L2-cached `aq_a`/`am_a`/`qs_a` tiles.
 #define LILY_PRECISE_ISOLATED
 #include "common.glsl"
 #include "matmul.glsl"
@@ -132,72 +127,6 @@ vec2 kq_k4_factors(uvec4 hdr, float d, float dm, uint j) {
 }
 #endif
 
-#ifndef KQ_M16
-// Double-buffered K=64 tile for m64n64:
-//   sm_w: 64 N rows x 64 K bytes x 2 buffers = 8,192 B (uvec2 = 4 rows x 2 K).
-//   sm_f: 64 N rows x 2 sub-blocks x vec2 x 2 buffers = 2,048 B.
-//   Total SMEM = 10,240 B (<= 16 KiB -> 2 WGs/core).
-shared uvec2 sm_w[2u * 64u * 8u];
-shared vec2 sm_f[2u * 2u * 64u];
-
-uvec4 kq_load_u16x8(uint64_t addr) {
-    const u16vec4 v0 = KqU16x4RO(addr).v[0];
-    const u16vec4 v1 = KqU16x4RO(addr + 8ul).v[0];
-    return uvec4(
-        uint(v0.x) | (uint(v0.y) << 16u),
-        uint(v0.z) | (uint(v0.w) << 16u),
-        uint(v1.x) | (uint(v1.y) << 16u),
-        uint(v1.z) | (uint(v1.w) << 16u)
-    );
-}
-
-// Transposes 4 rows x 16 packed int8 bytes (held across the 4 lanes r=0..3
-// sharing `(quad, st_h)` in the same subgroup: tid = 8*quad + 2*r + st_h)
-// into 8 MatB_i8-ordered uvec2s and stores them into `sm_w` with XOR
-// bank-conflict swizzling (`quad ^ ((k_pair << 1) & 15)` -> 2-way, 16/16 banks
-// on both stores and MatB_i8 reads).
-void kq_transpose_store(uint tile_at, uint h32, uint st_h, uint quad, uint r,
-                        uvec4 x) {
-    const bool r_odd = (r & 1u) != 0u;
-    const bool r_hi  = (r & 2u) != 0u;
-
-    // Stage 1: exchange r=0<->1 and r=2<->3 (lane ^ 2u).
-    const uint s1_a = subgroupShuffleXor(r_odd ? x.x : x.y, 2u);
-    const uint s1_b = subgroupShuffleXor(r_odd ? x.z : x.w, 2u);
-    const uint p0 = r_odd ? s1_a : x.x;
-    const uint p1 = r_odd ? x.y  : s1_a;
-    const uint p2 = r_odd ? s1_b : x.z;
-    const uint p3 = r_odd ? x.w  : s1_b;
-
-    // Stage 2: exchange (r=0,1)<->(r=2,3) (lane ^ 4u).
-    const uint s2_0 = subgroupShuffleXor(r_hi ? p0 : p2, 4u);
-    const uint s2_1 = subgroupShuffleXor(r_hi ? p1 : p3, 4u);
-    const uint a0 = r_hi ? s2_0 : p0;
-    const uint a1 = r_hi ? s2_1 : p1;
-    const uint a2 = r_hi ? p2   : s2_0;
-    const uint a3 = r_hi ? p3   : s2_1;
-
-    const uint b0 = (a0 & 0xffu) | ((a1 & 0xffu) << 8u) | ((a2 & 0xffu) << 16u) | ((a3 & 0xffu) << 24u);
-    const uint b1 = ((a0 >> 8u) & 0xffu) | (((a1 >> 8u) & 0xffu) << 8u) | (((a2 >> 8u) & 0xffu) << 16u) | (((a3 >> 8u) & 0xffu) << 24u);
-    const uint b2 = ((a0 >> 16u) & 0xffu) | (((a1 >> 16u) & 0xffu) << 8u) | (((a2 >> 16u) & 0xffu) << 16u) | (((a3 >> 16u) & 0xffu) << 24u);
-    const uint b3 = (a0 >> 24u) | ((a1 >> 24u) << 8u) | ((a2 >> 24u) << 16u) | ((a3 >> 24u) << 24u);
-
-    const uint k_pair0 = 16u * h32 + 8u * st_h + 2u * r;
-    const uint k_pair1 = k_pair0 + 1u;
-    const uint swz0 = quad ^ ((k_pair0 << 1u) & 15u);
-    const uint swz1 = quad ^ ((k_pair1 << 1u) & 15u);
-    sm_w[tile_at + (k_pair0 << 4u) + swz0] = uvec2(b0, b1);
-    sm_w[tile_at + (k_pair1 << 4u) + swz1] = uvec2(b2, b3);
-}
-
-#if defined(KQ_TYPE_Q6K)
-// Branchless byte-wise (q - 32) for 4 packed 6-bit unsigned values q in [0, 63].
-uint kq_q6_sub32(uint q) {
-    return ((q | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-}
-#endif
-#endif
-
 void main() {
     uint wg = gl_WorkGroupID.x;
     uint set = 0u;
@@ -220,6 +149,10 @@ void main() {
 #ifdef KQ_M16
     const uint m0 = tile_y * 16u;
     const uint n0 = wg * 16u;
+#else
+    const uint m0 = tile_y * 64u;
+    const uint n0 = wg * 64u + gl_SubgroupID * 16u;
+#endif
     if (m0 >= M || n0 >= N) return;
 
     const uint lane = gl_SubgroupInvocationID;
@@ -230,7 +163,15 @@ void main() {
     const uint n_sb = K >> 8u;
     const uint K32 = K >> 5u;
     const uint M16 = (M + 15u) >> 4u;
-    const uint mb_base = min(tile_y, M16 - 1u) * K32;
+
+    uint mb_base[KQ_M_TILES];
+    [[unroll]] for (uint t = 0u; t < KQ_M_TILES; ++t) {
+#ifdef KQ_M16
+        mb_base[t] = min(tile_y, M16 - 1u) * K32;
+#else
+        mb_base[t] = min(tile_y * 4u + t, M16 - 1u) * K32;
+#endif
+    }
 
     const uint64_t W_base = arg(3u + set);
     uint64_t wr[4];
@@ -244,8 +185,12 @@ void main() {
     KqF32x2RO qs_a = KqF32x2RO(arg(2));
 #endif
 
-    vec4 acc0 = vec4(0.0);
-    vec4 acc1 = vec4(0.0);
+    vec4 acc0[KQ_M_TILES];
+    vec4 acc1[KQ_M_TILES];
+    [[unroll]] for (uint t = 0u; t < KQ_M_TILES; ++t) {
+        acc0[t] = vec4(0.0);
+        acc1[t] = vec4(0.0);
+    }
 
 #if defined(KQ_TYPE_Q4K) || defined(KQ_TYPE_Q5K)
 #ifdef KQ_TYPE_Q5K
@@ -309,18 +254,20 @@ void main() {
                     mb_hi[4u + r] = int8_t(hi1);
                 }
 
-                const uint tile_idx = mb_base + g32;
-                const uvec4 qa = aq_a.v[tile_idx * 32u + lane];
-                const vec2 sx = am_a.v[tile_idx * 8u + lr2];
-                const vec2 qs = qs_a.v[tile_idx * 8u + lr2];
-                MatA_i8 ma0, ma1;
-                MAT_I8_OF_VEC2(ma0, qa.xy)
-                MAT_I8_OF_VEC2(ma1, qa.zw)
-                MatC_i32 ia = MatC_i32(0);
-                ia = coopMatMulAdd(ma0, mb_lo, ia);
-                ia = coopMatMulAdd(ma1, mb_hi, ia);
-                acc0 = fma(vec4(sx.x), fma(dv, vec4(ia[0], ia[1], ia[2], ia[3]), -mv * qs.x), acc0);
-                acc1 = fma(vec4(sx.y), fma(dv, vec4(ia[4], ia[5], ia[6], ia[7]), -mv * qs.y), acc1);
+                [[unroll]] for (uint t = 0u; t < KQ_M_TILES; ++t) {
+                    const uint tile_idx = mb_base[t] + g32;
+                    const uvec4 qa = aq_a.v[tile_idx * 32u + lane];
+                    const vec2 sx = am_a.v[tile_idx * 8u + lr2];
+                    const vec2 qs = qs_a.v[tile_idx * 8u + lr2];
+                    MatA_i8 ma0, ma1;
+                    MAT_I8_OF_VEC2(ma0, qa.xy)
+                    MAT_I8_OF_VEC2(ma1, qa.zw)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb_lo, ia);
+                    ia = coopMatMulAdd(ma1, mb_hi, ia);
+                    acc0[t] = fma(vec4(sx.x), fma(dv, vec4(ia[0], ia[1], ia[2], ia[3]), -mv * qs.x), acc0[t]);
+                    acc1[t] = fma(vec4(sx.y), fma(dv, vec4(ia[4], ia[5], ia[6], ia[7]), -mv * qs.y), acc1[t]);
+                }
             }
         }
     }
@@ -370,22 +317,24 @@ void main() {
                         mb_hi[4u + r] = int8_t(c_hi1);
                     }
 
-                    const uint tile_idx = mb_base + g32;
-                    const uvec4 qa = aq_a.v[tile_idx * 32u + lane];
-                    const vec2 sx = am_a.v[tile_idx * 8u + lr2];
-                    MatA_i8 ma0, ma1;
-                    MAT_I8_OF_VEC2(ma0, qa.xy)
-                    MAT_I8_OF_VEC2(ma1, qa.zw)
-                    MatC_i32 ia_lo = MatC_i32(0);
-                    MatC_i32 ia_hi = MatC_i32(0);
-                    ia_lo = coopMatMulAdd(ma0, mb_lo, ia_lo);
-                    ia_hi = coopMatMulAdd(ma1, mb_hi, ia_hi);
-                    const vec4 s0 = fma(dl_lo, vec4(ia_lo[0], ia_lo[1], ia_lo[2], ia_lo[3]),
-                                        dl_hi * vec4(ia_hi[0], ia_hi[1], ia_hi[2], ia_hi[3]));
-                    const vec4 s1 = fma(dl_lo, vec4(ia_lo[4], ia_lo[5], ia_lo[6], ia_lo[7]),
-                                        dl_hi * vec4(ia_hi[4], ia_hi[5], ia_hi[6], ia_hi[7]));
-                    acc0 = fma(vec4(sx.x), s0, acc0);
-                    acc1 = fma(vec4(sx.y), s1, acc1);
+                    [[unroll]] for (uint t = 0u; t < KQ_M_TILES; ++t) {
+                        const uint tile_idx = mb_base[t] + g32;
+                        const uvec4 qa = aq_a.v[tile_idx * 32u + lane];
+                        const vec2 sx = am_a.v[tile_idx * 8u + lr2];
+                        MatA_i8 ma0, ma1;
+                        MAT_I8_OF_VEC2(ma0, qa.xy)
+                        MAT_I8_OF_VEC2(ma1, qa.zw)
+                        MatC_i32 ia_lo = MatC_i32(0);
+                        MatC_i32 ia_hi = MatC_i32(0);
+                        ia_lo = coopMatMulAdd(ma0, mb_lo, ia_lo);
+                        ia_hi = coopMatMulAdd(ma1, mb_hi, ia_hi);
+                        const vec4 s0 = fma(dl_lo, vec4(ia_lo[0], ia_lo[1], ia_lo[2], ia_lo[3]),
+                                            dl_hi * vec4(ia_hi[0], ia_hi[1], ia_hi[2], ia_hi[3]));
+                        const vec4 s1 = fma(dl_lo, vec4(ia_lo[4], ia_lo[5], ia_lo[6], ia_lo[7]),
+                                            dl_hi * vec4(ia_hi[4], ia_hi[5], ia_hi[6], ia_hi[7]));
+                        acc0[t] = fma(vec4(sx.x), s0, acc0[t]);
+                        acc1[t] = fma(vec4(sx.y), s1, acc1[t]);
+                    }
                 }
             }
         }
@@ -393,392 +342,11 @@ void main() {
 #endif
 
     const uint64_t Y_addr = arg(7u + set);
-    kq_store_f32_row4(Y_addr, M, N, m0 + lr,      n0 + lc, acc0);
-    kq_store_f32_row4(Y_addr, M, N, m0 + lr + 1u, n0 + lc, acc1);
-#else // m64n64: double-buffered cooperative SMEM (K=64, 10 KiB, 32M x 32N / SG)
-    const uint m0 = tile_y * 64u;
-    const uint n0 = wg * 64u;
-    // Uniform across the entire workgroup, so early return is barrier-safe.
-    if (m0 >= M || n0 >= N) return;
-
-    const uint sg = gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID;
-    const uint tid = sg * gl_SubgroupSize + lane;
-    const uint st_row = tid >> 1u;
-    const uint st_h = tid & 1u;
-    const uint quad = st_row >> 2u;
-    const uint rr = st_row & 3u;
-
-    const uint lr = mat_lane_row();
-    const uint lc = mat_lane_col();
-    const uint lr2 = lr >> 1u;
-    const uint sg_m = sg >> 1u;
-    const uint sg_n = sg & 1u;
-    const uint tm0 = 2u * sg_m;
-    const uint tn0 = 2u * sg_n;
-    const bool working = (m0 + 32u * sg_m < M) && (n0 + 32u * sg_n < N);
-
-    const uint n_sb = K >> 8u;
-    const uint total_steps = n_sb * 4u;
-    const uint K32 = K >> 5u;
-    const uint M16 = (M + 15u) >> 4u;
-
-    const uint mb_base0 = min(tile_y * 4u + tm0,      M16 - 1u) * K32;
-    const uint mb_base1 = min(tile_y * 4u + tm0 + 1u, M16 - 1u) * K32;
-
-    const uint64_t W_base = arg(3u + set);
-    const uint64_t wr = W_base + uint64_t(min(n0 + st_row, N - 1u)) * uint64_t(row_bytes);
-
-    // Loop-invariant swizzled SMEM B offsets for k16=0 (k16=1 adds 128, h32=1 adds 256).
-    // Adding 8 (k16=1) or 16 (h32=1) to lr2 leaves ((k_pair << 1) & 15) unchanged.
-    const uint k_swz = (lr2 << 1u) & 15u;
-    const uint col4 = lc >> 2u;
-    const uint b_at_base0 = (lr2 << 4u) + ((col4 + 4u * tn0) ^ k_swz);
-    const uint b_at_base1 = (lr2 << 4u) + ((col4 + 4u * (tn0 + 1u)) ^ k_swz);
-    const uint fb_base0 = 32u * sg_n + lc;
-    const uint fb_base1 = fb_base0 + 16u;
-
-    RO_U32x4 aq_a = RO_U32x4(arg(0));
-    KqF32x2RO am_a = KqF32x2RO(arg(1));
-#ifndef KQ_TYPE_Q6K
-    KqF32x2RO qs_a = KqF32x2RO(arg(2));
-#endif
-
-    vec4 acc0[2][2];
-    vec4 acc1[2][2];
-    [[unroll]] for (uint tm = 0u; tm < 2u; ++tm) {
-        [[unroll]] for (uint tn = 0u; tn < 2u; ++tn) {
-            acc0[tm][tn] = vec4(0.0);
-            acc1[tm][tn] = vec4(0.0);
-        }
+    [[unroll]] for (uint t = 0u; t < KQ_M_TILES; ++t) {
+        const uint mr = m0 + 16u * t + lr;
+        const uint nc = n0 + lc;
+        kq_store_f32_row4(Y_addr, M, N, mr,      nc, acc0[t]);
+        kq_store_f32_row4(Y_addr, M, N, mr + 1u, nc, acc1[t]);
     }
-
-#if defined(KQ_TYPE_Q4K) || defined(KQ_TYPE_Q5K)
-#ifdef KQ_TYPE_Q5K
-    const uint64_t SB_BYTES = 176ul;
-    const uint64_t Q_BASE = 48ul;
-    uvec4 qh_cache = uvec4(0u);
-#else
-    const uint64_t SB_BYTES = 144ul;
-    const uint64_t Q_BASE = 16ul;
-#endif
-    uvec4 hdr_cache = uvec4(0u);
-    vec2 dd_cache = vec2(0.0);
-
-    // Prologue: stage step 0 (sb=0, c=0) into buffer 0.
-    {
-        if (st_h == 0u) {
-            hdr_cache = kq_load_hdr(wr);
-            dd_cache = unpackHalf2x16(hdr_cache.x);
-            sm_f[st_row]       = kq_k4_factors(hdr_cache, dd_cache.x, dd_cache.y, 0u);
-            sm_f[64u + st_row] = kq_k4_factors(hdr_cache, dd_cache.x, dd_cache.y, 1u);
-        }
-#ifdef KQ_TYPE_Q5K
-        qh_cache = kq_load_u16x8(wr + 16ul + uint64_t(16u * st_h));
-#endif
-        const uvec4 qs = kq_load_u16x8(wr + Q_BASE + uint64_t(16u * st_h));
-#ifdef KQ_TYPE_Q5K
-        const uvec4 w0 = (qs & 0x0f0f0f0fu) | ((qh_cache & 0x01010101u) << 4u);
-        const uvec4 w1 = ((qs >> 4u) & 0x0f0f0f0fu) | (((qh_cache >> 1u) & 0x01010101u) << 4u);
-#else
-        const uvec4 w0 = qs & 0x0f0f0f0fu;
-        const uvec4 w1 = (qs >> 4u) & 0x0f0f0f0fu;
-#endif
-        kq_transpose_store(0u, 0u, st_h, quad, rr, w0);
-        kq_transpose_store(0u, 1u, st_h, quad, rr, w1);
-    }
-    barrier();
-
-    uint cur = 0u;
-    for (uint step = 0u; step < total_steps; ++step) {
-        const uint next_step = step + 1u;
-        const uint nxt = cur ^ 1u;
-        const uint tile_at = cur * 512u;
-        const uint sc_at = cur * 128u;
-
-        // Stage next_step into `nxt` (free since the previous barrier()) before
-        // computing `cur`, avoiding any barrier stall between staging and MMA.
-        if (next_step < total_steps) {
-            const uint n_tile_at = nxt * 512u;
-            const uint n_sc_at = nxt * 128u;
-            const uint n_sb_idx = next_step >> 2u;
-            const uint n_c = next_step & 3u;
-            const uint64_t sb_off = uint64_t(n_sb_idx) * SB_BYTES;
-            if (n_c == 0u) {
-                if (st_h == 0u) {
-                    hdr_cache = kq_load_hdr(wr + sb_off);
-                    dd_cache = unpackHalf2x16(hdr_cache.x);
-                }
-#ifdef KQ_TYPE_Q5K
-                qh_cache = kq_load_u16x8(wr + sb_off + 16ul + uint64_t(16u * st_h));
-#endif
-            }
-            const uint j0 = 2u * n_c;
-            const uint j1 = j0 + 1u;
-            if (st_h == 0u) {
-                sm_f[n_sc_at + st_row]       = kq_k4_factors(hdr_cache, dd_cache.x, dd_cache.y, j0);
-                sm_f[n_sc_at + 64u + st_row] = kq_k4_factors(hdr_cache, dd_cache.x, dd_cache.y, j1);
-            }
-            const uvec4 qs = kq_load_u16x8(wr + sb_off + Q_BASE + uint64_t(32u * n_c + 16u * st_h));
-#ifdef KQ_TYPE_Q5K
-            const uvec4 w0 = (qs & 0x0f0f0f0fu) | (((qh_cache >> j0) & 0x01010101u) << 4u);
-            const uvec4 w1 = ((qs >> 4u) & 0x0f0f0f0fu) | (((qh_cache >> j1) & 0x01010101u) << 4u);
-#else
-            const uvec4 w0 = qs & 0x0f0f0f0fu;
-            const uvec4 w1 = (qs >> 4u) & 0x0f0f0f0fu;
-#endif
-            kq_transpose_store(n_tile_at, 0u, st_h, quad, rr, w0);
-            kq_transpose_store(n_tile_at, 1u, st_h, quad, rr, w1);
-        }
-
-        if (working) {
-            [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
-                const uint g32 = step * 2u + h32;
-                const uint t0 = mb_base0 + g32;
-                const uint t1 = mb_base1 + g32;
-                const uint b_h = tile_at + h32 * 256u;
-                const uint fb_h = sc_at + h32 * 64u;
-
-                const uvec4 qa0 = aq_a.v[t0 * 32u + lane];
-                const uvec4 qa1 = aq_a.v[t1 * 32u + lane];
-                const vec2 sx0 = am_a.v[t0 * 8u + lr2];
-                const vec2 sx1 = am_a.v[t1 * 8u + lr2];
-                const vec2 qs0 = qs_a.v[t0 * 8u + lr2];
-                const vec2 qs1 = qs_a.v[t1 * 8u + lr2];
-                const uvec2 bw00 = sm_w[b_h + b_at_base0];
-                const uvec2 bw10 = sm_w[b_h + b_at_base0 + 128u];
-                const uvec2 bw01 = sm_w[b_h + b_at_base1];
-                const uvec2 bw11 = sm_w[b_h + b_at_base1 + 128u];
-
-                MatA_i8 ma00, ma10, ma01, ma11;
-                MAT_I8_OF_VEC2(ma00, qa0.xy)
-                MAT_I8_OF_VEC2(ma10, qa0.zw)
-                MAT_I8_OF_VEC2(ma01, qa1.xy)
-                MAT_I8_OF_VEC2(ma11, qa1.zw)
-
-                {
-                    MatB_i8 mb0, mb1;
-                    MAT_I8_OF_VEC2(mb0, bw00)
-                    MAT_I8_OF_VEC2(mb1, bw10)
-                    MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
-                    ia0 = coopMatMulAdd(ma00, mb0, ia0);
-                    ia1 = coopMatMulAdd(ma01, mb0, ia1);
-                    ia0 = coopMatMulAdd(ma10, mb1, ia0);
-                    ia1 = coopMatMulAdd(ma11, mb1, ia1);
-                    vec4 dv, mv;
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const vec2 f = sm_f[fb_h + fb_base0 + j];
-                        dv[j] = f.x;
-                        mv[j] = f.y;
-                    }
-                    acc0[0][0] = fma(vec4(sx0.x), fma(dv, vec4(ia0[0], ia0[1], ia0[2], ia0[3]), -mv * qs0.x), acc0[0][0]);
-                    acc1[0][0] = fma(vec4(sx0.y), fma(dv, vec4(ia0[4], ia0[5], ia0[6], ia0[7]), -mv * qs0.y), acc1[0][0]);
-                    acc0[1][0] = fma(vec4(sx1.x), fma(dv, vec4(ia1[0], ia1[1], ia1[2], ia1[3]), -mv * qs1.x), acc0[1][0]);
-                    acc1[1][0] = fma(vec4(sx1.y), fma(dv, vec4(ia1[4], ia1[5], ia1[6], ia1[7]), -mv * qs1.y), acc1[1][0]);
-                }
-                {
-                    MatB_i8 mb0, mb1;
-                    MAT_I8_OF_VEC2(mb0, bw01)
-                    MAT_I8_OF_VEC2(mb1, bw11)
-                    MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
-                    ia0 = coopMatMulAdd(ma00, mb0, ia0);
-                    ia1 = coopMatMulAdd(ma01, mb0, ia1);
-                    ia0 = coopMatMulAdd(ma10, mb1, ia0);
-                    ia1 = coopMatMulAdd(ma11, mb1, ia1);
-                    vec4 dv, mv;
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const vec2 f = sm_f[fb_h + fb_base1 + j];
-                        dv[j] = f.x;
-                        mv[j] = f.y;
-                    }
-                    acc0[0][1] = fma(vec4(sx0.x), fma(dv, vec4(ia0[0], ia0[1], ia0[2], ia0[3]), -mv * qs0.x), acc0[0][1]);
-                    acc1[0][1] = fma(vec4(sx0.y), fma(dv, vec4(ia0[4], ia0[5], ia0[6], ia0[7]), -mv * qs0.y), acc1[0][1]);
-                    acc0[1][1] = fma(vec4(sx1.x), fma(dv, vec4(ia1[0], ia1[1], ia1[2], ia1[3]), -mv * qs1.x), acc0[1][1]);
-                    acc1[1][1] = fma(vec4(sx1.y), fma(dv, vec4(ia1[4], ia1[5], ia1[6], ia1[7]), -mv * qs1.y), acc1[1][1]);
-                }
-            }
-        }
-        if (next_step < total_steps) {
-            barrier();
-        }
-        cur = nxt;
-    }
-#else // KQ_TYPE_Q6K
-    float d_cache = 0.0;
-    uvec4 sc_cache = uvec4(0u);
-    uvec4 qh_cache = uvec4(0u);
-    uvec4 ql0_cache = uvec4(0u);
-    uvec4 ql1_cache = uvec4(0u);
-
-    // Prologue: stage step 0 (sb=0, n=0, hi=0) into buffer 0.
-    {
-        if (st_h == 0u) {
-            d_cache = unpackHalf2x16(uint(KqU16RO(wr + 208ul).v[0])).x;
-            sc_cache = kq_load_u16x8(wr + 192ul);
-            const uint sw = sc_cache[0];
-            sm_f[st_row]       = vec2(d_cache * float(int(sw << 24u) >> 24), d_cache * float(int(sw << 16u) >> 24));
-            sm_f[64u + st_row] = vec2(d_cache * float(int(sw << 8u)  >> 24), d_cache * float(int(sw) >> 24));
-        }
-        qh_cache  = kq_load_u16x8(wr + 128ul + uint64_t(16u * st_h));
-        ql0_cache = kq_load_u16x8(wr + uint64_t(16u * st_h));
-        ql1_cache = kq_load_u16x8(wr + 32ul + uint64_t(16u * st_h));
-        const uvec4 w0 = uvec4(
-            kq_q6_sub32((ql0_cache.x & 0x0f0f0f0fu) | ((qh_cache.x & 0x03030303u) << 4u)),
-            kq_q6_sub32((ql0_cache.y & 0x0f0f0f0fu) | ((qh_cache.y & 0x03030303u) << 4u)),
-            kq_q6_sub32((ql0_cache.z & 0x0f0f0f0fu) | ((qh_cache.z & 0x03030303u) << 4u)),
-            kq_q6_sub32((ql0_cache.w & 0x0f0f0f0fu) | ((qh_cache.w & 0x03030303u) << 4u))
-        );
-        const uvec4 w1 = uvec4(
-            kq_q6_sub32((ql1_cache.x & 0x0f0f0f0fu) | (((qh_cache.x >> 2u) & 0x03030303u) << 4u)),
-            kq_q6_sub32((ql1_cache.y & 0x0f0f0f0fu) | (((qh_cache.y >> 2u) & 0x03030303u) << 4u)),
-            kq_q6_sub32((ql1_cache.z & 0x0f0f0f0fu) | (((qh_cache.z >> 2u) & 0x03030303u) << 4u)),
-            kq_q6_sub32((ql1_cache.w & 0x0f0f0f0fu) | (((qh_cache.w >> 2u) & 0x03030303u) << 4u))
-        );
-        kq_transpose_store(0u, 0u, st_h, quad, rr, w0);
-        kq_transpose_store(0u, 1u, st_h, quad, rr, w1);
-    }
-    barrier();
-
-    uint cur = 0u;
-    for (uint step = 0u; step < total_steps; ++step) {
-        const uint next_step = step + 1u;
-        const uint nxt = cur ^ 1u;
-        const uint tile_at = cur * 512u;
-        const uint sc_at = cur * 128u;
-
-        if (next_step < total_steps) {
-            const uint n_tile_at = nxt * 512u;
-            const uint n_sc_at = nxt * 128u;
-            const uint n_sb_idx = next_step >> 2u;
-            const uint n_s64 = next_step & 3u;
-            const uint n_half = n_s64 >> 1u;
-            const uint n_hi = n_s64 & 1u;
-            const uint64_t sb_off = uint64_t(n_sb_idx) * 210ul;
-            if (n_s64 == 0u && st_h == 0u) {
-                d_cache = unpackHalf2x16(uint(KqU16RO(wr + sb_off + 208ul).v[0])).x;
-                sc_cache = kq_load_u16x8(wr + sb_off + 192ul);
-            }
-            if (n_hi == 0u) {
-                qh_cache  = kq_load_u16x8(wr + sb_off + 128ul + uint64_t(32u * n_half + 16u * st_h));
-                ql0_cache = kq_load_u16x8(wr + sb_off + uint64_t(64u * n_half + 16u * st_h));
-                ql1_cache = kq_load_u16x8(wr + sb_off + uint64_t(64u * n_half + 32u + 16u * st_h));
-            }
-            if (st_h == 0u) {
-                const uint sw = sc_cache[n_s64];
-                sm_f[n_sc_at + st_row]       = vec2(d_cache * float(int(sw << 24u) >> 24), d_cache * float(int(sw << 16u) >> 24));
-                sm_f[n_sc_at + 64u + st_row] = vec2(d_cache * float(int(sw << 8u)  >> 24), d_cache * float(int(sw) >> 24));
-            }
-            const uint lshift = 4u * n_hi;
-            const uint hshift0 = 4u * n_hi;
-            const uint hshift1 = 4u * n_hi + 2u;
-            const uvec4 w0 = uvec4(
-                kq_q6_sub32(((ql0_cache.x >> lshift) & 0x0f0f0f0fu) | (((qh_cache.x >> hshift0) & 0x03030303u) << 4u)),
-                kq_q6_sub32(((ql0_cache.y >> lshift) & 0x0f0f0f0fu) | (((qh_cache.y >> hshift0) & 0x03030303u) << 4u)),
-                kq_q6_sub32(((ql0_cache.z >> lshift) & 0x0f0f0f0fu) | (((qh_cache.z >> hshift0) & 0x03030303u) << 4u)),
-                kq_q6_sub32(((ql0_cache.w >> lshift) & 0x0f0f0f0fu) | (((qh_cache.w >> hshift0) & 0x03030303u) << 4u))
-            );
-            const uvec4 w1 = uvec4(
-                kq_q6_sub32(((ql1_cache.x >> lshift) & 0x0f0f0f0fu) | (((qh_cache.x >> hshift1) & 0x03030303u) << 4u)),
-                kq_q6_sub32(((ql1_cache.y >> lshift) & 0x0f0f0f0fu) | (((qh_cache.y >> hshift1) & 0x03030303u) << 4u)),
-                kq_q6_sub32(((ql1_cache.z >> lshift) & 0x0f0f0f0fu) | (((qh_cache.z >> hshift1) & 0x03030303u) << 4u)),
-                kq_q6_sub32(((ql1_cache.w >> lshift) & 0x0f0f0f0fu) | (((qh_cache.w >> hshift1) & 0x03030303u) << 4u))
-            );
-            kq_transpose_store(n_tile_at, 0u, st_h, quad, rr, w0);
-            kq_transpose_store(n_tile_at, 1u, st_h, quad, rr, w1);
-        }
-
-        if (working) {
-            [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
-                const uint g32 = step * 2u + h32;
-                const uint t0 = mb_base0 + g32;
-                const uint t1 = mb_base1 + g32;
-                const uint b_h = tile_at + h32 * 256u;
-                const uint fb_h = sc_at + h32 * 64u;
-
-                const uvec4 qa0 = aq_a.v[t0 * 32u + lane];
-                const uvec4 qa1 = aq_a.v[t1 * 32u + lane];
-                const vec2 sx0 = am_a.v[t0 * 8u + lr2];
-                const vec2 sx1 = am_a.v[t1 * 8u + lr2];
-                const uvec2 bw00 = sm_w[b_h + b_at_base0];
-                const uvec2 bw10 = sm_w[b_h + b_at_base0 + 128u];
-                const uvec2 bw01 = sm_w[b_h + b_at_base1];
-                const uvec2 bw11 = sm_w[b_h + b_at_base1 + 128u];
-
-                MatA_i8 ma00, ma10, ma01, ma11;
-                MAT_I8_OF_VEC2(ma00, qa0.xy)
-                MAT_I8_OF_VEC2(ma10, qa0.zw)
-                MAT_I8_OF_VEC2(ma01, qa1.xy)
-                MAT_I8_OF_VEC2(ma11, qa1.zw)
-
-                {
-                    MatB_i8 mb0, mb1;
-                    MAT_I8_OF_VEC2(mb0, bw00)
-                    MAT_I8_OF_VEC2(mb1, bw10)
-                    vec4 dl_lo, dl_hi;
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const vec2 f = sm_f[fb_h + fb_base0 + j];
-                        dl_lo[j] = f.x;
-                        dl_hi[j] = f.y;
-                    }
-                    MatC_i32 ia0_lo = MatC_i32(0), ia0_hi = MatC_i32(0);
-                    ia0_lo = coopMatMulAdd(ma00, mb0, ia0_lo);
-                    ia0_hi = coopMatMulAdd(ma10, mb1, ia0_hi);
-                    acc0[0][0] = fma(vec4(sx0.x), fma(dl_lo, vec4(ia0_lo[0], ia0_lo[1], ia0_lo[2], ia0_lo[3]),
-                                                      dl_hi * vec4(ia0_hi[0], ia0_hi[1], ia0_hi[2], ia0_hi[3])), acc0[0][0]);
-                    acc1[0][0] = fma(vec4(sx0.y), fma(dl_lo, vec4(ia0_lo[4], ia0_lo[5], ia0_lo[6], ia0_lo[7]),
-                                                      dl_hi * vec4(ia0_hi[4], ia0_hi[5], ia0_hi[6], ia0_hi[7])), acc1[0][0]);
-                    MatC_i32 ia1_lo = MatC_i32(0), ia1_hi = MatC_i32(0);
-                    ia1_lo = coopMatMulAdd(ma01, mb0, ia1_lo);
-                    ia1_hi = coopMatMulAdd(ma11, mb1, ia1_hi);
-                    acc0[1][0] = fma(vec4(sx1.x), fma(dl_lo, vec4(ia1_lo[0], ia1_lo[1], ia1_lo[2], ia1_lo[3]),
-                                                      dl_hi * vec4(ia1_hi[0], ia1_hi[1], ia1_hi[2], ia1_hi[3])), acc0[1][0]);
-                    acc1[1][0] = fma(vec4(sx1.y), fma(dl_lo, vec4(ia1_lo[4], ia1_lo[5], ia1_lo[6], ia1_lo[7]),
-                                                      dl_hi * vec4(ia1_hi[4], ia1_hi[5], ia1_hi[6], ia1_hi[7])), acc1[1][0]);
-                }
-                {
-                    MatB_i8 mb0, mb1;
-                    MAT_I8_OF_VEC2(mb0, bw01)
-                    MAT_I8_OF_VEC2(mb1, bw11)
-                    vec4 dl_lo, dl_hi;
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const vec2 f = sm_f[fb_h + fb_base1 + j];
-                        dl_lo[j] = f.x;
-                        dl_hi[j] = f.y;
-                    }
-                    MatC_i32 ia0_lo = MatC_i32(0), ia0_hi = MatC_i32(0);
-                    ia0_lo = coopMatMulAdd(ma00, mb0, ia0_lo);
-                    ia0_hi = coopMatMulAdd(ma10, mb1, ia0_hi);
-                    acc0[0][1] = fma(vec4(sx0.x), fma(dl_lo, vec4(ia0_lo[0], ia0_lo[1], ia0_lo[2], ia0_lo[3]),
-                                                      dl_hi * vec4(ia0_hi[0], ia0_hi[1], ia0_hi[2], ia0_hi[3])), acc0[0][1]);
-                    acc1[0][1] = fma(vec4(sx0.y), fma(dl_lo, vec4(ia0_lo[4], ia0_lo[5], ia0_lo[6], ia0_lo[7]),
-                                                      dl_hi * vec4(ia0_hi[4], ia0_hi[5], ia0_hi[6], ia0_hi[7])), acc1[0][1]);
-                    MatC_i32 ia1_lo = MatC_i32(0), ia1_hi = MatC_i32(0);
-                    ia1_lo = coopMatMulAdd(ma01, mb0, ia1_lo);
-                    ia1_hi = coopMatMulAdd(ma11, mb1, ia1_hi);
-                    acc0[1][1] = fma(vec4(sx1.x), fma(dl_lo, vec4(ia1_lo[0], ia1_lo[1], ia1_lo[2], ia1_lo[3]),
-                                                      dl_hi * vec4(ia1_hi[0], ia1_hi[1], ia1_hi[2], ia1_hi[3])), acc0[1][1]);
-                    acc1[1][1] = fma(vec4(sx1.y), fma(dl_lo, vec4(ia1_lo[4], ia1_lo[5], ia1_lo[6], ia1_lo[7]),
-                                                      dl_hi * vec4(ia1_hi[4], ia1_hi[5], ia1_hi[6], ia1_hi[7])), acc1[1][1]);
-                }
-            }
-        }
-        if (next_step < total_steps) {
-            barrier();
-        }
-        cur = nxt;
-    }
-#endif
-
-    if (!working) return;
-    const uint64_t Y_addr = arg(7u + set);
-    [[unroll]] for (uint tm = 0u; tm < 2u; ++tm) {
-        const uint mr = m0 + 16u * (tm0 + tm) + lr;
-        [[unroll]] for (uint tn = 0u; tn < 2u; ++tn) {
-            const uint nc = n0 + 16u * (tn0 + tn) + lc;
-            kq_store_f32_row4(Y_addr, M, N, mr,      nc, acc0[tm][tn]);
-            kq_store_f32_row4(Y_addr, M, N, mr + 1u, nc, acc1[tm][tn]);
-        }
-    }
-#endif
 }
 #endif

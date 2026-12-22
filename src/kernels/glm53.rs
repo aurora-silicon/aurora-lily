@@ -276,9 +276,8 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
 }
 
 /// Selects the `shaderInt8` Q8_0 GEMV kernel family (`LILY_GLM53_Q8_MODE`:
-/// `r1`, `r4`, `r2`, or `base`). Unset defaults to `r1` for `m <= 4` (same
-/// `R=1` thread/WG geometry and grid as `base`, using hardware `shaderInt8`
-/// `unpack8` instead of software biased-FP16) and `r4` for `m > 4`.
+/// `base`, `r1`, `r4`, or `r2`). Unset defaults to `base` for `m <= 4`
+/// (measured faster on M5 Max Gemma-4 and GLM-5.3 decode) and `r4` for `m > 4`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Q8GemvMode {
     R1,
@@ -288,7 +287,8 @@ enum Q8GemvMode {
 }
 
 fn glm53_q8_gemv_mode(m: usize) -> Q8GemvMode {
-    static OVERRIDE: std::sync::OnceLock<Option<Q8GemvMode>> = std::sync::OnceLock::new();
+    static OVERRIDE: std::sync::OnceLock<Option<Q8GemvMode>> =
+        std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         match std::env::var("LILY_GLM53_Q8_MODE").ok().as_deref() {
             None | Some("") => None,
@@ -304,7 +304,7 @@ fn glm53_q8_gemv_mode(m: usize) -> Q8GemvMode {
             }
         }
     });
-    ov.unwrap_or(if m <= 4 { Q8GemvMode::R1 } else { Q8GemvMode::R4 })
+    ov.unwrap_or(if m <= 4 { Q8GemvMode::Base } else { Q8GemvMode::R4 })
 }
 
 /// Hardware `shaderInt8` one-weight-row-per-subgroup Q8_0 GEMV of `m` (1 to
@@ -1132,11 +1132,8 @@ pub(crate) fn dispatch_i8_kquant_raw_sets_f32(
     let am = (sbuf, sbase + am_off);
     let qs = (sbuf, sbase + qs_off);
 
-    let q_pipe = ctx.pipeline(
-        "glm53_quant_f32_to_i8_g32_a_qs_m32",
-        SOURCE,
-        MslVersion::V4_0,
-    )?;
+    let q_pipe =
+        ctx.pipeline("glm53_quant_f32_to_i8_g32_a_qs_m32", SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &q_pipe,
         &[x_f32.binding(), aq, am, qs],
@@ -1149,8 +1146,11 @@ pub(crate) fn dispatch_i8_kquant_raw_sets_f32(
     pass.memory_barrier()?;
 
     let use_m16 = m <= 16;
-    let (tile_n, groups_y, tg) =
-        if use_m16 { (16usize, m16, 32usize) } else { (64usize, m.div_ceil(64), 128usize) };
+    let (tile_n, groups_y, tg) = if use_m16 {
+        (16usize, m16, 32usize)
+    } else {
+        (64usize, m.div_ceil(64), 128usize)
+    };
     for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
         if !sets.iter().any(|&(w, _)| w.ty == ty) {
             continue;
@@ -1177,9 +1177,7 @@ pub(crate) fn dispatch_i8_kquant_raw_sets_f32(
             let mut groups_x = 0usize;
             for (s, &(w, y)) in chunk.iter().enumerate() {
                 ensure!(
-                    i8_kquant_raw_takes(w)
-                        && w.cols == k
-                        && w.row_bytes == row_bytes,
+                    i8_kquant_raw_takes(w) && w.cols == k && w.row_bytes == row_bytes,
                     "i8 kquant raw weight mismatch for {ty:?}"
                 );
                 check_f32(&[y])?;
@@ -1187,11 +1185,7 @@ pub(crate) fn dispatch_i8_kquant_raw_sets_f32(
                     y.numel() >= m * w.rows && aligned_offset(y, 4),
                     "i8 kquant raw output invalid"
                 );
-                crate::kernels::ensure_disjoint(
-                    scratch,
-                    y,
-                    "i8 kquant raw scratch/y",
-                )?;
+                crate::kernels::ensure_disjoint(scratch, y, "i8 kquant raw scratch/y")?;
                 crate::kernels::ensure_disjoint(&w.t, y, "i8 kquant raw w/y")?;
                 w_binds[s] = w.t.binding();
                 y_binds[s] = y.binding();
@@ -3634,8 +3628,7 @@ fn gemv_dispatch(
     // Hardware `shaderInt8` R=1 Q8_0 GEMV (exact same 256 thr/WG, 8 rows/WG
     // geometry and grid as `base`, using `unpack8` + `u16vec4` + readonly
     // loads), bit-exact with `base` across `m = 1..=4`. Default for `m <= 4`.
-    let q8_r1_i8 =
-        !r2 && q8_base_ok && m <= GEMV_MAX_ROWS && q8_mode == Q8GemvMode::R1;
+    let q8_r1_i8 = !r2 && q8_base_ok && m <= GEMV_MAX_ROWS && q8_mode == Q8GemvMode::R1;
     // Hardware `shaderInt8` paired Q8_0 R2 kernel (256 threads/WG, 16 rows/WG,
     // `unpack8` + `u16vec4`, no `w[32]` register arrays), bit-exact across
     // `m = 1..=8`.
@@ -5557,7 +5550,15 @@ fn kda_wy(
     );
     kda_prepare(ctx, pass, p, x, conv_state, rows, None, KDA_CHUNK, true)?;
     pass.memory_barrier()?;
-    let use_nax = ctx.matrix_units()
+    static KDA_SCAN_NAX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let kda_scan_nax_opt_in = *KDA_SCAN_NAX.get_or_init(|| {
+        matches!(
+            std::env::var("LILY_KDA_SCAN_NAX").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    });
+    let use_nax = kda_scan_nax_opt_in
+        && ctx.matrix_units()
         && ctx.max_workgroup_invocations() >= 128
         && KDA_CHUNK.is_multiple_of(16)
         && [x.q, x.k, x.v, x.gate, scratch, state, out]
