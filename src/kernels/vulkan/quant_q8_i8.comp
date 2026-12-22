@@ -1,0 +1,451 @@
+#version 460
+// Dense affine-Q8 2x INT8 NAX cooperative-matrix prefill GEMMs for M5-family
+// GPUs (`matrix16_int8`: subgroup 16x16x16 SINT8 x UINT8 -> SINT32):
+//
+//   - gemm_q8_nt_nax_i8_m256: 64 N x 256 M tile (8 SGs = 256 threads/WG,
+//     4 N x 2 M tiles per SG, 64 FP32 acc regs, 32 INT8xUINT8 MMAs/SG/barrier)
+//     for M >= 256.
+//   - gemm_q8_nt_nax_i8_m128: 64 N x 128 M tile (8 SGs = 256 threads/WG,
+//     2 N x 2 M tiles per SG, 32 FP32 acc regs, 16 INT8xUINT8 MMAs/SG/barrier)
+//     for 128 <= M < 256.
+//
+// Consumes packed `MAT_I8_G32` activations written by the existing zero-SMEM,
+// zero-barrier `quant_bf16_to_i8_g32` kernel (quant_grouped_i8.glsl):
+//   Buffers: 0 codes (U32, affine uint8 0..255), 1 scales (BF16 [N, K/64]),
+//            2 biases (BF16 [N, K/64]), 3 aq (U32x2 [M, K/8]),
+//            4 meta (F32 [M, K/32 * 2] = (sx, qsum)), 5 C (BF16 [M, N]).
+//   Params:  6 M, 7 N, 8 K (multiple of 64), 9 GS (64).
+//
+// Affine uint8 math per 64-element weight group (= two 32-element activation
+// groups g32 = 2 * g64 and 2 * g64 + 1):
+//   dot(x_g32, scale * q_u8 + bias) = sx * (scale * float(iacc) + bias * qsum)
+// Raw unsigned 8-bit weights are transposed directly into double-buffered
+// shared memory with zero FP dequantization, zero XOR sign flip, and zero
+// temporary BF16 weight matrix:
+//   - q8_sm_w:  2 buffers x 64 N x 64 K bytes (uvec2[1024]) = 8,192 B
+//   - q8_sm_sb: 2 buffers x 64 N x vec2(scale, bias)        = 1,024 B
+//   - Total SMEM = 9,216 B (<= 16 KiB -> 2 WGs/core on M5 Max).
+//
+// SMEM bank-conflict swizzle (`tid = 128*h32 + 8*quad + 2*r + st_h`):
+//   swz = quad ^ ((k_pair << 1u) & 15u)
+// Verified write_max = 2, read_max = 2 (16/16 bank pairs, conflict-free for
+// 8-byte uvec2 accesses on both stores and MatB_u8 loads).
+//
+// Max |iacc| per 32-element group: 32 * 127 * 255 = 1,036,320 << 2^31.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+#define MatA_i8  coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_u8  coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#define MAT_I8_OF_WORDS(m, w0, w1)                                                            \
+    {                                                                                         \
+        i8vec4 a0 = i8vec4(unpack8(w0));                                                      \
+        i8vec4 a1 = i8vec4(unpack8(w1));                                                      \
+        m[0] = a0.x; m[1] = a0.y; m[2] = a0.z; m[3] = a0.w;                                   \
+        m[4] = a1.x; m[5] = a1.y; m[6] = a1.z; m[7] = a1.w;                                   \
+    }
+
+#define MAT_U8_OF_VEC2(m, v)                                                                  \
+    {                                                                                         \
+        uvec2 bv = v;                                                                         \
+        u8vec4 b0 = unpack8(bv.x);                                                            \
+        u8vec4 b1 = unpack8(bv.y);                                                            \
+        m[0] = b0.x; m[1] = b0.y; m[2] = b0.z; m[3] = b0.w;                                   \
+        m[4] = b1.x; m[5] = b1.y; m[6] = b1.z; m[7] = b1.w;                                   \
+    }
+
+#if defined(KERNEL_gemm_q8_nt_nax_i8_m256) || defined(KERNEL_gemm_q8_nt_nax_i8_m128)
+
+#ifdef KERNEL_gemm_q8_nt_nax_i8_m256
+#define Q8D_WG_M 256u
+#else
+#define Q8D_WG_M 128u
+#endif
+
+// Double-buffered K = 64 raw uint8 weights (8,192 B) + scale/bias (1,024 B)
+// = 9,216 B total (<= 16 KiB).
+shared uvec2 q8_sm_w[2u * 512u];
+shared vec2  q8_sm_sb[2u * 64u];
+
+// Transposes 4 N-rows x 16 raw uint8 bytes (held across the 4 lanes r = 0..3
+// sharing (h32, quad, st_h) within the same subgroup) into 8 MatB_u8 uvec2s
+// with conflict-free XOR swizzle `quad ^ ((k_pair << 1u) & 15u)`.
+void q8_transpose_store(uint tile_at, uint h32, uint st_h, uint quad, uint r, uvec4 x) {
+    const bool r_odd = (r & 1u) != 0u;
+    const bool r_hi  = (r & 2u) != 0u;
+
+    const uint s1_a = subgroupShuffleXor(r_odd ? x.x : x.y, 2u);
+    const uint s1_b = subgroupShuffleXor(r_odd ? x.z : x.w, 2u);
+    const uint p0 = r_odd ? s1_a : x.x;
+    const uint p1 = r_odd ? x.y  : s1_a;
+    const uint p2 = r_odd ? s1_b : x.z;
+    const uint p3 = r_odd ? x.w  : s1_b;
+
+    const uint s2_0 = subgroupShuffleXor(r_hi ? p0 : p2, 4u);
+    const uint s2_1 = subgroupShuffleXor(r_hi ? p1 : p3, 4u);
+    const uint a0 = r_hi ? s2_0 : p0;
+    const uint a1 = r_hi ? s2_1 : p1;
+    const uint a2 = r_hi ? p2   : s2_0;
+    const uint a3 = r_hi ? p3   : s2_1;
+
+    const uint b0 = (a0 & 0xffu) | ((a1 & 0xffu) << 8u) | ((a2 & 0xffu) << 16u) | ((a3 & 0xffu) << 24u);
+    const uint b1 = ((a0 >> 8u) & 0xffu) | (((a1 >> 8u) & 0xffu) << 8u) | (((a2 >> 8u) & 0xffu) << 16u) | (((a3 >> 8u) & 0xffu) << 24u);
+    const uint b2 = ((a0 >> 16u) & 0xffu) | (((a1 >> 16u) & 0xffu) << 8u) | (((a2 >> 16u) & 0xffu) << 16u) | (((a3 >> 16u) & 0xffu) << 24u);
+    const uint b3 = (a0 >> 24u) | ((a1 >> 24u) << 8u) | ((a2 >> 24u) << 16u) | ((a3 >> 24u) << 24u);
+
+    const uint kp0 = 16u * h32 + 8u * st_h + 2u * r;
+    const uint kp1 = kp0 + 1u;
+    q8_sm_w[tile_at + (kp0 << 4u) + (quad ^ ((kp0 << 1u) & 15u))] = uvec2(b0, b1);
+    q8_sm_w[tile_at + (kp1 << 4u) + (quad ^ ((kp1 << 1u) & 15u))] = uvec2(b2, b3);
+}
+
+void q8_store_block(uint64_t c_ptr, uint M, uint N, bool c_wide,
+                    uint m_out, uint n_out, vec4 a0, vec4 a1) {
+    if (n_out >= N) return;
+    if (m_out < M) {
+        if (n_out + 3u < N && c_wide) {
+            MAT_STORE_HALF(c_ptr, m_out * N + n_out, a0);
+        } else {
+            BF16 dst = BF16(c_ptr + uint64_t(2u) * uint64_t(m_out) * uint64_t(N));
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                if (n_out + j < N) dst.v[n_out + j] = bfloat16_t(a0[j]);
+            }
+        }
+    }
+    if (m_out + 1u < M) {
+        if (n_out + 3u < N && c_wide) {
+            MAT_STORE_HALF(c_ptr, (m_out + 1u) * N + n_out, a1);
+        } else {
+            BF16 dst = BF16(c_ptr + uint64_t(2u) * uint64_t(m_out + 1u) * uint64_t(N));
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                if (n_out + j < N) dst.v[n_out + j] = bfloat16_t(a1[j]);
+            }
+        }
+    }
+}
+
+void main() {
+    const uint M = arg_u32_ro(6), N = arg_u32_ro(7), K = arg_u32_ro(8);
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    const uint num_x = gl_NumWorkGroups.x;
+    const uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        const uint linear = tile_y * num_x + tile_x;
+        const uint strip_size = SW * num_y;
+        const uint strip = linear / strip_size;
+        const uint rem = linear - strip * strip_size;
+        const uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+
+    const uint n_wg = tile_x * 64u;
+    const uint m_wg = tile_y * Q8D_WG_M;
+    if (n_wg >= N || m_wg >= M) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * gl_SubgroupSize + lane;
+
+#ifdef KERNEL_gemm_q8_nt_nax_i8_m256
+    const uint n0 = n_wg;
+    const uint m0 = m_wg + sg * 32u;
+    const uint q_base = 0u;
+    const uint sb_base = 0u;
+    const bool working = (m0 < M);
+#else
+    const uint sg_n = sg & 1u;
+    const uint sg_m = sg >> 1u;
+    const uint n0 = n_wg + sg_n * 32u;
+    const uint m0 = m_wg + sg_m * 32u;
+    const uint q_base = sg_n * 8u;
+    const uint sb_base = sg_n * 32u;
+    const bool working = (n0 < N) && (m0 < M);
+#endif
+
+    // Cooperative staging thread map: tid = 128*h32 + 8*quad + 2*r + st_h
+    // (each of the 256 threads loads 16 contiguous bytes from one weight row).
+    const uint st_h32  = tid >> 7u;
+    const uint st_quad = (tid >> 3u) & 15u;
+    const uint st_r    = (tid >> 1u) & 3u;
+    const uint st_h    = tid & 1u;
+    const uint st_row  = min(n_wg + 4u * st_quad + st_r, N - 1u);
+    const uint64_t codes_ptr = arg(0);
+    const uint64_t st_wrow = codes_ptr + uint64_t(st_row) * uint64_t(K)
+                           + uint64_t(32u * st_h32 + 16u * st_h);
+    const uint groups = K >> 6u;
+    const uint K8 = K >> 3u;
+    const uint K32 = K >> 5u;
+    BF16RO scales = BF16RO(arg(1));
+    BF16RO biases = BF16RO(arg(2));
+    const uint sb_row = min(n_wg + tid, N - 1u);
+    const uint sb_ri = sb_row * groups;
+
+    U32x2RO aq = U32x2RO(arg(3));
+    F32RO am = F32RO(arg(4));
+
+    const uint lr = mat_lane_row();
+    const uint lc = mat_lane_col();
+    const uint lr2 = lr >> 1u;
+    const uint lc4 = lc >> 2u;
+    const uint pair_idx = 2u * mat_a_odd() + mat_a_half();
+
+    const uint ar00 = min(m0 + lr,        M - 1u);
+    const uint ar01 = min(m0 + lr + 1u,   M - 1u);
+    const uint ar10 = min(m0 + 16u + lr,  M - 1u);
+    const uint ar11 = min(m0 + 16u + lr + 1u, M - 1u);
+    const uint aq_b00 = ar00 * K8 + pair_idx;
+    const uint aq_b01 = ar01 * K8 + pair_idx;
+    const uint aq_b10 = ar10 * K8 + pair_idx;
+    const uint aq_b11 = ar11 * K8 + pair_idx;
+    const uint am_b00 = ar00 * (2u * K32);
+    const uint am_b01 = ar01 * (2u * K32);
+    const uint am_b10 = ar10 * (2u * K32);
+    const uint am_b11 = ar11 * (2u * K32);
+
+#ifdef KERNEL_gemm_q8_nt_nax_i8_m256
+    vec4 acc0_00 = vec4(0.0), acc1_00 = vec4(0.0);
+    vec4 acc0_01 = vec4(0.0), acc1_01 = vec4(0.0);
+    vec4 acc0_10 = vec4(0.0), acc1_10 = vec4(0.0);
+    vec4 acc0_11 = vec4(0.0), acc1_11 = vec4(0.0);
+    vec4 acc0_20 = vec4(0.0), acc1_20 = vec4(0.0);
+    vec4 acc0_21 = vec4(0.0), acc1_21 = vec4(0.0);
+    vec4 acc0_30 = vec4(0.0), acc1_30 = vec4(0.0);
+    vec4 acc0_31 = vec4(0.0), acc1_31 = vec4(0.0);
+#else
+    vec4 acc0_00 = vec4(0.0), acc1_00 = vec4(0.0);
+    vec4 acc0_01 = vec4(0.0), acc1_01 = vec4(0.0);
+    vec4 acc0_10 = vec4(0.0), acc1_10 = vec4(0.0);
+    vec4 acc0_11 = vec4(0.0), acc1_11 = vec4(0.0);
+#endif
+
+    // Prologue: stage K = 0..63 into buffer 0.
+    {
+        const uvec4 w0 = U32x4RO(st_wrow).v[0];
+        if (tid < 64u) {
+            q8_sm_sb[tid] = vec2(float(scales.v[sb_ri]), float(biases.v[sb_ri]));
+        }
+        q8_transpose_store(0u, st_h32, st_h, st_quad, st_r, w0);
+    }
+    barrier();
+
+    uint buf = 0u;
+    [[dont_unroll]] for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        const uint k_next = k0 + 64u;
+        const bool has_next = (k_next < K);
+        uvec4 next_w = uvec4(0u);
+        vec2 next_sb = vec2(0.0);
+        if (has_next) {
+            next_w = U32x4RO(st_wrow + uint64_t(k_next)).v[0];
+            if (tid < 64u) {
+                const uint si = sb_ri + (k_next >> 6u);
+                next_sb = vec2(float(scales.v[si]), float(biases.v[si]));
+            }
+        }
+
+        if (working) {
+            const uint tile_at = buf * 512u;
+            const uint sb_at = buf * 64u + sb_base + lc;
+            const uint g32_base = k0 >> 5u;
+
+            // Process M-tile 0 completely before M-tile 1 to keep peak GPRs low.
+            [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
+                const uint g32 = g32_base + h32;
+                const uvec2 va0 = aq.v[aq_b00 + g32 * 4u];
+                const uvec2 va1 = aq.v[aq_b01 + g32 * 4u];
+                const float sx0 = am.v[am_b00 + 2u * g32];
+                const float xs0 = am.v[am_b00 + 2u * g32 + 1u];
+                const float sx1 = am.v[am_b01 + 2u * g32];
+                const float xs1 = am.v[am_b01 + 2u * g32 + 1u];
+                MatA_i8 ma0, ma1;
+                MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
+                MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
+                const uint kb0 = tile_at + 256u * h32 + (lr2 << 4u);
+                const uint kb1 = kb0 + 128u;
+                {
+                    const uint sw0 = (q_base + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw0];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw0];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + j];
+                        acc0_00[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_00[j]);
+                        acc1_00[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_00[j]);
+                    }
+                }
+                {
+                    const uint sw1 = (q_base + 4u + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw1];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw1];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + 16u + j];
+                        acc0_10[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_10[j]);
+                        acc1_10[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_10[j]);
+                    }
+                }
+#ifdef KERNEL_gemm_q8_nt_nax_i8_m256
+                {
+                    const uint sw2 = (8u + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw2];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw2];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + 32u + j];
+                        acc0_20[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_20[j]);
+                        acc1_20[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_20[j]);
+                    }
+                }
+                {
+                    const uint sw3 = (12u + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw3];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw3];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + 48u + j];
+                        acc0_30[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_30[j]);
+                        acc1_30[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_30[j]);
+                    }
+                }
+#endif
+            }
+
+            // M-tile 1
+            [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
+                const uint g32 = g32_base + h32;
+                const uvec2 va0 = aq.v[aq_b10 + g32 * 4u];
+                const uvec2 va1 = aq.v[aq_b11 + g32 * 4u];
+                const float sx0 = am.v[am_b10 + 2u * g32];
+                const float xs0 = am.v[am_b10 + 2u * g32 + 1u];
+                const float sx1 = am.v[am_b11 + 2u * g32];
+                const float xs1 = am.v[am_b11 + 2u * g32 + 1u];
+                MatA_i8 ma0, ma1;
+                MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
+                MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
+                const uint kb0 = tile_at + 256u * h32 + (lr2 << 4u);
+                const uint kb1 = kb0 + 128u;
+                {
+                    const uint sw0 = (q_base + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw0];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw0];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + j];
+                        acc0_01[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_01[j]);
+                        acc1_01[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_01[j]);
+                    }
+                }
+                {
+                    const uint sw1 = (q_base + 4u + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw1];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw1];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + 16u + j];
+                        acc0_11[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_11[j]);
+                        acc1_11[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_11[j]);
+                    }
+                }
+#ifdef KERNEL_gemm_q8_nt_nax_i8_m256
+                {
+                    const uint sw2 = (8u + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw2];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw2];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + 32u + j];
+                        acc0_21[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_21[j]);
+                        acc1_21[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_21[j]);
+                    }
+                }
+                {
+                    const uint sw3 = (12u + lc4) ^ lr;
+                    const uvec2 b0 = q8_sm_w[kb0 + sw3];
+                    const uvec2 b1 = q8_sm_w[kb1 + sw3];
+                    MatB_u8 mb0, mb1;
+                    MAT_U8_OF_VEC2(mb0, b0)
+                    MAT_U8_OF_VEC2(mb1, b1)
+                    MatC_i32 ia = MatC_i32(0);
+                    ia = coopMatMulAdd(ma0, mb0, ia);
+                    ia = coopMatMulAdd(ma1, mb1, ia);
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                        const vec2 sb = q8_sm_sb[sb_at + 48u + j];
+                        acc0_31[j] = fma(sx0, fma(sb.x, float(ia[j]),      sb.y * xs0), acc0_31[j]);
+                        acc1_31[j] = fma(sx1, fma(sb.x, float(ia[4u + j]), sb.y * xs1), acc1_31[j]);
+                    }
+                }
+#endif
+            }
+        }
+
+        if (has_next) {
+            const uint next_buf = buf ^ 1u;
+            if (tid < 64u) {
+                q8_sm_sb[next_buf * 64u + tid] = next_sb;
+            }
+            q8_transpose_store(next_buf * 512u, st_h32, st_h, st_quad, st_r, next_w);
+            barrier();
+            buf = next_buf;
+        }
+    }
+
+    if (!working) return;
+    const uint64_t c_ptr = arg(5);
+    const bool c_wide = ((c_ptr & 3ul) == 0ul) && ((N & 1u) == 0u);
+    const uint col = n0 + lc;
+    const uint mr0 = m0 + lr;
+    const uint mr1 = m0 + 16u + lr;
+    q8_store_block(c_ptr, M, N, c_wide, mr0, col,        acc0_00, acc1_00);
+    q8_store_block(c_ptr, M, N, c_wide, mr1, col,        acc0_01, acc1_01);
+    q8_store_block(c_ptr, M, N, c_wide, mr0, col + 16u,  acc0_10, acc1_10);
+    q8_store_block(c_ptr, M, N, c_wide, mr1, col + 16u,  acc0_11, acc1_11);
+#ifdef KERNEL_gemm_q8_nt_nax_i8_m256
+    q8_store_block(c_ptr, M, N, c_wide, mr0, col + 32u,  acc0_20, acc1_20);
+    q8_store_block(c_ptr, M, N, c_wide, mr1, col + 32u,  acc0_21, acc1_21);
+    q8_store_block(c_ptr, M, N, c_wide, mr0, col + 48u,  acc0_30, acc1_30);
+    q8_store_block(c_ptr, M, N, c_wide, mr1, col + 48u,  acc0_31, acc1_31);
+#endif
+}
+#endif
