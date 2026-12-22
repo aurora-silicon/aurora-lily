@@ -226,7 +226,11 @@ pub fn moe_gather_gemv_gate_up(
     y: &Tensor,
 ) -> Result<()> {
     let name = if cfg!(target_os = "linux") && gate.bits == 8 {
-        "moe_gather_gemv_q8_gate_up"
+        if ctx.shader_int8() {
+            "moe_gather_gemv_q8_gate_up_i8"
+        } else {
+            "moe_gather_gemv_q8_gate_up"
+        }
     } else {
         "moe_gather_gemv_q4_gate_up"
     };
@@ -299,6 +303,12 @@ pub fn moe_gather_gemv_gate_up_named(
         crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
     }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let rows_per_tg =
+        if cfg!(target_os = "linux") && name == "moe_gather_gemv_q8_gate_up_i8" {
+            2
+        } else {
+            1
+        };
     pass.dispatch_at(
         &pipeline,
         &[
@@ -314,7 +324,7 @@ pub fn moe_gather_gemv_gate_up_named(
         ],
         &[&u32_bytes(k_in), &u32_bytes(gate.group_size), &u32_bytes(n_per_expert)],
         Grid::Threadgroups {
-            groups: (n_per_expert, slots, 1),
+            groups: (n_per_expert.div_ceil(rows_per_tg), slots, 1),
             threadgroup: (32, 1, 1),
         },
     )
