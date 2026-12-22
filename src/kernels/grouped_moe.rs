@@ -124,6 +124,204 @@ pub(crate) fn moe_i8_g16_bytes(rows: usize, k: usize) -> Option<usize> {
     aq.checked_add(meta)
 }
 
+/// Total byte length of a `MAT_I8_G32` activation buffer without `qsum`
+/// metadata for `rows` rows of width `k` (`k >= 32`, `k % 32 == 0`):
+/// `rows * k` int8 codes followed by `rows * (k / 32) * 4` bytes of `sx`
+/// metadata (`1.125 * rows * k`).
+#[allow(dead_code)]
+pub(crate) fn moe_i8_g32_noqs_bytes(rows: usize, k: usize) -> Option<usize> {
+    if rows == 0 || k < 32 || !k.is_multiple_of(32) {
+        return None;
+    }
+    let aq = rows.checked_mul(k)?;
+    let meta = rows.checked_mul(k / 32)?.checked_mul(4)?;
+    aq.checked_add(meta)
+}
+
+/// Whether `w` can execute through `glm53_gemm_moe_gate_up_i8_iq2_xxs` on
+/// `ctx` (gated by `matrix16_int8` and `LILY_INT8_MOE`, default on).
+#[allow(dead_code)]
+pub(crate) fn moe_i8_iq2_xxs_takes(ctx: &MetalContext, w: &QWeight) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        int8_moe_gguf_enabled(GpuCaps::from_ctx(ctx))
+            && w.mlx.is_none()
+            && w.layout == QWeightLayout::RowMajor
+            && w.ty == GgmlType::Iq2Xxs
+            && w.rows >= 32
+            && w.rows.is_multiple_of(32)
+            && w.cols >= 256
+            && w.cols.is_multiple_of(256)
+            && w.ty.row_bytes(w.cols).ok() == Some(w.row_bytes)
+            && w.t.binding().1.is_multiple_of(2)
+            && u32::try_from(w.rows).is_ok()
+            && u32::try_from(w.cols).is_ok()
+            && u32::try_from(w.row_bytes).is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, w);
+        false
+    }
+}
+
+/// Quantizes F32 `x_f32 [rows, k]` into `MAT_I8_G32` (no `qsum`) layout
+/// inside `out_i8` (codes at offset `0`, `sx` at offset `rows_cap * k`) using
+/// `glm53_quant_f32_to_i8_g32_moe` (Splash rules).
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn quant_f32_to_i8_g32_moe(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    out_i8: &Tensor,
+    rows: usize,
+    k: usize,
+    rows_cap: usize,
+) -> Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let need = moe_i8_g32_noqs_bytes(rows_cap, k).ok_or_else(|| {
+        anyhow::anyhow!("invalid MAT_I8_G32 no-qs shape ({rows_cap}, {k})")
+    })?;
+    anyhow::ensure!(rows_cap >= rows, "rows_cap {rows_cap} < rows {rows}");
+    anyhow::ensure!(x_f32.dtype() == DType::F32, "expected F32 x, got {:?}", x_f32.dtype());
+    anyhow::ensure!(
+        x_f32.binding().1.is_multiple_of(4),
+        "x_f32 must be 4-byte aligned"
+    );
+    anyhow::ensure!(
+        x_f32.numel() >= rows.checked_mul(k).ok_or_else(|| anyhow::anyhow!("x size overflow"))?,
+        "x_f32 too small for {rows} x {k}"
+    );
+    anyhow::ensure!(
+        out_i8.binding().1.is_multiple_of(16),
+        "out_i8 must be 16-byte aligned"
+    );
+    anyhow::ensure!(
+        out_i8.byte_len() >= need,
+        "out_i8 too small: {} < {need}",
+        out_i8.byte_len()
+    );
+    ensure_disjoint(x_f32, out_i8, "glm53_quant_f32_to_i8_g32_moe")?;
+    let gx = (k / 32).div_ceil(16);
+    let gy = rows.min(32768);
+    let gz = rows.div_ceil(32768);
+    let pipe = ctx.pipeline("glm53_quant_f32_to_i8_g32_moe", "", MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipe,
+        &[x_f32.binding(), out_i8.binding()],
+        &[&u32_bytes(rows), &u32_bytes(k), &u32_bytes(rows_cap)],
+        Grid::Threadgroups { groups: (gx, gy, gz), threadgroup: (128, 1, 1) },
+    )
+}
+
+/// Dispatches fused `glm53_gemm_moe_gate_up_i8_iq2_xxs` over `MAT_I8_G32`
+/// (no `qsum`) activations `x_i8` and raw `IQ2_XXS` `gate`/`up` weights,
+/// writing clamped weighted SwiGLU directly as `MAT_I8_G16` into `out_i8`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn gemm_moe_gate_up_i8_iq2_xxs(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_i8: &Tensor,
+    gate: &QWeight,
+    up: &QWeight,
+    out_i8: &Tensor,
+    pairs: &Tensor,
+    tiles: &Tensor,
+    tile_count: &Tensor,
+    weights: &Tensor,
+    n: usize,
+    x_shift: usize,
+    limit: f32,
+    a_row_cap: usize,
+    out_row_cap: usize,
+    max_tiles: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        ctx.matrix16_int8(),
+        "glm53_gemm_moe_gate_up_i8_iq2_xxs requires 16x16x16 INT8 cooperative matrices"
+    );
+    anyhow::ensure!(
+        gate.mlx.is_none()
+            && up.mlx.is_none()
+            && gate.layout == QWeightLayout::RowMajor
+            && up.layout == QWeightLayout::RowMajor
+            && gate.ty == GgmlType::Iq2Xxs
+            && up.ty == GgmlType::Iq2Xxs
+            && gate.cols == up.cols
+            && gate.row_bytes == up.row_bytes
+            && gate.cols >= 256
+            && gate.cols.is_multiple_of(256)
+            && gate.ty.row_bytes(gate.cols).ok() == Some(gate.row_bytes)
+            && gate.t.binding().1.is_multiple_of(2)
+            && up.t.binding().1.is_multiple_of(2),
+        "glm53_gemm_moe_gate_up_i8_iq2_xxs requires row-major IQ2_XXS with K % 256 == 0"
+    );
+    anyhow::ensure!(
+        n >= 32 && n.is_multiple_of(32) && n <= gate.rows && n <= up.rows,
+        "invalid gate/up width {n}"
+    );
+    let x_need = moe_i8_g32_noqs_bytes(a_row_cap, gate.cols).ok_or_else(|| {
+        anyhow::anyhow!("invalid MAT_I8_G32 no-qs shape ({a_row_cap}, {})", gate.cols)
+    })?;
+    let out_need = moe_i8_g16_bytes(out_row_cap, n).ok_or_else(|| {
+        anyhow::anyhow!("invalid MAT_I8_G16 shape ({out_row_cap}, {n})")
+    })?;
+    anyhow::ensure!(
+        x_i8.binding().1.is_multiple_of(16) && x_i8.byte_len() >= x_need,
+        "x_i8 invalid: align {} bytes {} < {x_need}",
+        x_i8.binding().1,
+        x_i8.byte_len()
+    );
+    anyhow::ensure!(
+        out_i8.binding().1.is_multiple_of(16) && out_i8.byte_len() >= out_need,
+        "out_i8 invalid: align {} bytes {} < {out_need}",
+        out_i8.binding().1,
+        out_i8.byte_len()
+    );
+    anyhow::ensure!(
+        weights.dtype() == DType::F32 && weights.binding().1.is_multiple_of(4),
+        "weights must be 4-byte aligned F32"
+    );
+    anyhow::ensure!(
+        pairs.dtype() == DType::U32
+            && tiles.dtype() == DType::U32
+            && tile_count.dtype() == DType::U32,
+        "group metadata tensors must be U32"
+    );
+    ensure_disjoint(x_i8, out_i8, "glm53_gemm_moe_gate_up_i8_iq2_xxs")?;
+    let pipe = ctx.pipeline("glm53_gemm_moe_gate_up_i8_iq2_xxs", "", MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipe,
+        &[
+            x_i8.binding(),
+            gate.t.binding(),
+            out_i8.binding(),
+            pairs.binding(),
+            tiles.binding(),
+            tile_count.binding(),
+            up.t.binding(),
+            weights.binding(),
+        ],
+        &[
+            &u32_bytes(n),
+            &u32_bytes(gate.cols),
+            &u32_bytes(gate.row_bytes),
+            &u32_bytes(x_shift),
+            &f32_bytes(limit),
+            &u32_bytes(a_row_cap),
+            &u32_bytes(out_row_cap),
+        ],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(32), max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
 /// Whether `w` can execute through `glm53_gemm_moe_i8_q2_k` on `ctx`
 /// (gated by `matrix16_int8` and `LILY_INT8_MOE`, default on).
 #[allow(dead_code)]
@@ -420,6 +618,22 @@ pub(crate) fn moe_grouped_q2_k_i8(
             return Ok(false);
         }
 
+        let (xb_b, xb_o) = sc.xb.binding();
+        let is_iq2_i8_gate_up = dot_rows == 0
+            && moe_i8_iq2_xxs_takes(ctx, gate)
+            && moe_i8_iq2_xxs_takes(ctx, up)
+            && up.row_bytes == gate.row_bytes
+            && x.binding().1.is_multiple_of(4)
+            && weights.dtype() == DType::F32
+            && weights.binding().1.is_multiple_of(4)
+            && weights.numel() >= pairs
+            && moe_i8_g32_noqs_bytes(m, hidden)
+                .is_some_and(|need| xb_o.is_multiple_of(16) && sc.xb.byte_len() >= need)
+            && !xb_b.ranges_may_overlap(xb_o, sc.xb.byte_len(), act_b, act_o, act_i8.byte_len())
+            && {
+                let (x_b, x_o) = x.binding();
+                !x_b.ranges_may_overlap(x_o, x.byte_len(), xb_b, xb_o, sc.xb.byte_len())
+            };
         let is_iq2_gate_up = gate.mlx.is_none()
             && up.mlx.is_none()
             && gate.ty == GgmlType::Iq2Xxs
@@ -451,7 +665,28 @@ pub(crate) fn moe_grouped_q2_k_i8(
         .dispatch(ctx, pass, sel, None, pairs, experts, 64, Grouping::Fixed)?;
         let shift = pair_row_shift(used)?;
 
-        if is_iq2_gate_up {
+        if is_iq2_i8_gate_up {
+            quant_f32_to_i8_g32_moe(ctx, pass, x, &sc.xb, m, hidden, m)?;
+            pass.memory_barrier()?;
+            gemm_moe_gate_up_i8_iq2_xxs(
+                ctx,
+                pass,
+                &sc.xb,
+                gate,
+                up,
+                act_i8,
+                &sc.pairs,
+                &sc.tiles,
+                &sc.tile_count,
+                weights,
+                ff,
+                shift,
+                limit,
+                m,
+                pairs,
+                max_tiles,
+            )?;
+        } else if is_iq2_gate_up {
             super::glm53::to_bf16(ctx, pass, x, &sc.xb, m * hidden)?;
             pass.memory_barrier()?;
             let gate_up =
@@ -481,6 +716,8 @@ pub(crate) fn moe_grouped_q2_k_i8(
                     threadgroup: (128, 1, 1),
                 },
             )?;
+            pass.memory_barrier()?;
+            quant_bf16_to_i8_g16_moe(ctx, pass, &sc.mid, act_i8, pairs, ff, pairs)?;
         } else {
             quant_f32_to_i8_g16_moe(ctx, pass, x, &sc.xb, m, hidden, m)?;
             pass.memory_barrier()?;
@@ -520,10 +757,10 @@ pub(crate) fn moe_grouped_q2_k_i8(
                 &[&u32_bytes(ff), &f32_bytes(limit)],
                 Grid::Threads { grid: (ff, pairs, 1), threadgroup: (256, 1, 1) },
             )?;
+            pass.memory_barrier()?;
+            quant_bf16_to_i8_g16_moe(ctx, pass, &sc.mid, act_i8, pairs, ff, pairs)?;
         }
 
-        pass.memory_barrier()?;
-        quant_bf16_to_i8_g16_moe(ctx, pass, &sc.mid, act_i8, pairs, ff, pairs)?;
         pass.memory_barrier()?;
         gemm_moe_i8_q2_k(
             ctx,

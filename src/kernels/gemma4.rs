@@ -747,11 +747,14 @@ pub fn moe_gate_up_q8x(
         };
     let mut bindings =
         vec![gate_up.t.binding(), x.binding(), sel.binding(), mid.binding()];
-    let name = if gate_up.ty == GgmlType::Q5K && !ctx.g16() {
+    let (name, rows_per_tg) = if gate_up.ty == GgmlType::Q5K && !ctx.g16() {
         let q8_name = "gemma4_moe_gate_up_q5_k_q8x";
-        q8_variant(q8, m, gate_up.cols, &mut bindings, name, q8_name)?
+        let chosen = q8_variant(q8, m, gate_up.cols, &mut bindings, name, q8_name)?;
+        // `gemma4_moe_gate_up_q5_k_q8x` runs r2 (2 (gate, up) pairs per subgroup).
+        let rpt = if chosen == q8_name { 16 } else { rows_per_tg };
+        (chosen, rpt)
     } else {
-        name
+        (name, rows_per_tg)
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
