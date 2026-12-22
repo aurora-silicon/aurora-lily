@@ -22,7 +22,10 @@
 //
 // Wide kernels (256 threads, 8 subgroups in a 2x4 grid) compute a 64x128 tile
 // (32x32 = 4x4 8x8 accumulators per subgroup) walking K in steps of 32 with a
-// 2x-unrolled inner K-slice loop (<= 16 KiB shared memory -> 2 WGs/core).
+// 2x-unrolled inner K-slice loop (stride 40 = 80B bank-conflict-reduced,
+// 4-phase epilogue staging buffer, <= 15,876 B BF16 / <= 16,180 B FP16 ->
+// 2 WGs/core). K-quants (Q4_K, Q5_K, Q6_K) hoist superblock headers and shared
+// bytes across k0 += 256.
 // Small kernels (`_small_*`, 256 threads, 8 subgroups as 2 K-splits x 4 N)
 // compute a 16x32 tile walking K in steps of 64 (handling K % 64 == 32 tails
 // by zero-padding the upper 32-element half, < 16 KiB shared memory).
@@ -126,6 +129,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgM
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgM8U16x4 { u16vec4 v[]; };
 #ifdef QGM8_FP16
 layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer QgM8Y16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer QgM8Y16x2 { uint v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer QgM8Y32 { float v[]; };
 #endif
 
@@ -160,14 +164,23 @@ shared uint qgm8_row_meta[16u];
 shared QGM8_ELEM qgm8_x[32u * QGM8_S_STRIDE];
 shared QGM8_ELEM qgm8_w[128u * QGM8_S_STRIDE];
 shared float qgm8_out[4u * 64u];
-#else
+#elif defined(QGM8_HC_UP_MIX)
 // 32 elements = 64 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
-// keeps wide 64x128 shared memory with an 8-subgroup parallel epilogue buffer
-// <= 14,368 B (BF16) / <= 14,644 B (FP16) (<= 16 KiB -> 2 WGs/core).
+// keeps HC_UP_MIX shared memory at 14,340 B (<= 16 KiB -> 2 WGs/core).
 #define QGM8_S_STRIDE 32u
 shared QGM8_ELEM qgm8_x[64u * QGM8_S_STRIDE];
 shared QGM8_ELEM qgm8_w[128u * QGM8_S_STRIDE];
 shared float qgm8_out[8u * 64u];
+#else
+// 40 elements = 80 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
+// reduces shared-memory bank conflicts. 4-phase epilogue (2 SGs x 64 floats =
+// 512 B) keeps wide 64x128 shared memory at 15,876 B (BF16) / <= 16,180 B (FP16)
+// (<= 16 KiB -> 2 WGs/core).
+#define QGM8_S_STRIDE 40u
+#define QGM8_OUT_SGS 2u
+shared QGM8_ELEM qgm8_x[64u * QGM8_S_STRIDE];
+shared QGM8_ELEM qgm8_w[128u * QGM8_S_STRIDE];
+shared float qgm8_out[QGM8_OUT_SGS * 64u];
 #ifdef QGM8_FP16
 shared uint qgm8_row_meta[64u];
 #endif
@@ -270,11 +283,6 @@ float qgm8_exact_dot_f32(uint64_t xr, uint64_t wr, uint K) {
 #ifndef QGM8_FP16
 bfloat16_t qgm8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
 bfloat16_t qgm8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
-// Branchless round-to-nearest-even f32 -> bf16 for finite values.
-bfloat16_t qgm8_fast_bf16(float x) {
-    const uint u = floatBitsToUint(x);
-    return uintBitsToBFloat16EXT(uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u));
-}
 void qgm8_store_x8(uvec4 xv, uint dst) {
     qgm8_x[dst + 0u] = qgm8_lo(xv.x); qgm8_x[dst + 1u] = qgm8_hi(xv.x);
     qgm8_x[dst + 2u] = qgm8_lo(xv.y); qgm8_x[dst + 3u] = qgm8_hi(xv.y);
@@ -441,14 +449,12 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
         const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-        qgm8_w[dst + 8u * g + 0u] = qgm8_fast_bf16(d * float(w02.x));
-        qgm8_w[dst + 8u * g + 1u] = qgm8_fast_bf16(d * float(w13.x));
-        qgm8_w[dst + 8u * g + 2u] = qgm8_fast_bf16(d * float(w02.y));
-        qgm8_w[dst + 8u * g + 3u] = qgm8_fast_bf16(d * float(w13.y));
-        qgm8_w[dst + 8u * g + 4u] = qgm8_fast_bf16(d * float(w46.x));
-        qgm8_w[dst + 8u * g + 5u] = qgm8_fast_bf16(d * float(w57.x));
-        qgm8_w[dst + 8u * g + 6u] = qgm8_fast_bf16(d * float(w46.y));
-        qgm8_w[dst + 8u * g + 7u] = qgm8_fast_bf16(d * float(w57.y));
+        const bf16vec4 b0 = bf16_native(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        const bf16vec4 b1 = bf16_native(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+        qgm8_w[dst + 8u * g + 0u] = b0.x; qgm8_w[dst + 8u * g + 1u] = b0.y;
+        qgm8_w[dst + 8u * g + 2u] = b0.z; qgm8_w[dst + 8u * g + 3u] = b0.w;
+        qgm8_w[dst + 8u * g + 4u] = b1.x; qgm8_w[dst + 8u * g + 5u] = b1.y;
+        qgm8_w[dst + 8u * g + 6u] = b1.z; qgm8_w[dst + 8u * g + 7u] = b1.w;
     }
     // FP16 0x5ffc == 511.0; every nonzero finite FP16 is >= 2^-24.
     return (d_bits & 0x7fffu) > 0x5ffcu;
@@ -474,10 +480,11 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const uint w = q[c];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-        qgm8_w[dst + 4u * c + 0u] = qgm8_fast_bf16(fma(factors.x, float(q02.x), -factors.y));
-        qgm8_w[dst + 4u * c + 1u] = qgm8_fast_bf16(fma(factors.x, float(q13.x), -factors.y));
-        qgm8_w[dst + 4u * c + 2u] = qgm8_fast_bf16(fma(factors.x, float(q02.y), -factors.y));
-        qgm8_w[dst + 4u * c + 3u] = qgm8_fast_bf16(fma(factors.x, float(q13.y), -factors.y));
+        const bf16vec4 bv = bf16_native(fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y)));
+        qgm8_w[dst + 4u * c + 0u] = bv.x;
+        qgm8_w[dst + 4u * c + 1u] = bv.y;
+        qgm8_w[dst + 4u * c + 2u] = bv.z;
+        qgm8_w[dst + 4u * c + 3u] = bv.w;
     }
     return qgm8_f32_oob_range(factors.x, 0x45000000u, 0x33800000u)
         || qgm8_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
@@ -492,10 +499,11 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const uint w = cv[c];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-        qgm8_w[dst + 4u * c + 0u] = qgm8_fast_bf16(fma(factors.x, float(q02.x), -factors.y));
-        qgm8_w[dst + 4u * c + 1u] = qgm8_fast_bf16(fma(factors.x, float(q13.x), -factors.y));
-        qgm8_w[dst + 4u * c + 2u] = qgm8_fast_bf16(fma(factors.x, float(q02.y), -factors.y));
-        qgm8_w[dst + 4u * c + 3u] = qgm8_fast_bf16(fma(factors.x, float(q13.y), -factors.y));
+        const bf16vec4 bv = bf16_native(fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y)));
+        qgm8_w[dst + 4u * c + 0u] = bv.x;
+        qgm8_w[dst + 4u * c + 1u] = bv.y;
+        qgm8_w[dst + 4u * c + 2u] = bv.z;
+        qgm8_w[dst + 4u * c + 3u] = bv.w;
     }
     return qgm8_f32_oob_range(factors.x, 0x44800000u, 0x33800000u)
         || qgm8_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
@@ -518,14 +526,12 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
         const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-        qgm8_w[dst + 8u * g + 0u] = qgm8_fast_bf16(s * float(w02.x));
-        qgm8_w[dst + 8u * g + 1u] = qgm8_fast_bf16(s * float(w13.x));
-        qgm8_w[dst + 8u * g + 2u] = qgm8_fast_bf16(s * float(w02.y));
-        qgm8_w[dst + 8u * g + 3u] = qgm8_fast_bf16(s * float(w13.y));
-        qgm8_w[dst + 8u * g + 4u] = qgm8_fast_bf16(s * float(w46.x));
-        qgm8_w[dst + 8u * g + 5u] = qgm8_fast_bf16(s * float(w57.x));
-        qgm8_w[dst + 8u * g + 6u] = qgm8_fast_bf16(s * float(w46.y));
-        qgm8_w[dst + 8u * g + 7u] = qgm8_fast_bf16(s * float(w57.y));
+        const bf16vec4 b0 = bf16_native(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        const bf16vec4 b1 = bf16_native(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+        qgm8_w[dst + 8u * g + 0u] = b0.x; qgm8_w[dst + 8u * g + 1u] = b0.y;
+        qgm8_w[dst + 8u * g + 2u] = b0.z; qgm8_w[dst + 8u * g + 3u] = b0.w;
+        qgm8_w[dst + 8u * g + 4u] = b1.x; qgm8_w[dst + 8u * g + 5u] = b1.y;
+        qgm8_w[dst + 8u * g + 6u] = b1.z; qgm8_w[dst + 8u * g + 7u] = b1.w;
     }
     return qgm8_f32_oob_range(s, 0x44800000u, 0x33800000u);
 #elif defined(QGM8_TY_IQ4_NL)
@@ -535,10 +541,15 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
     const uint sh = kh * 4u;
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
         const u16vec2 p = QgM8U16x2(b + 2u + 4u * g).v[0];
-        qgm8_w[dst + 4u * g + 0u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.x) >> sh) & 15u]));
-        qgm8_w[dst + 4u * g + 1u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.x) >> (8u + sh)) & 15u]));
-        qgm8_w[dst + 4u * g + 2u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.y) >> sh) & 15u]));
-        qgm8_w[dst + 4u * g + 3u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.y) >> (8u + sh)) & 15u]));
+        const bf16vec4 bv = bf16_native(d * vec4(
+            float(qgm8_iq4_lut16[(uint(p.x) >> sh) & 15u]),
+            float(qgm8_iq4_lut16[(uint(p.x) >> (8u + sh)) & 15u]),
+            float(qgm8_iq4_lut16[(uint(p.y) >> sh) & 15u]),
+            float(qgm8_iq4_lut16[(uint(p.y) >> (8u + sh)) & 15u])));
+        qgm8_w[dst + 4u * g + 0u] = bv.x;
+        qgm8_w[dst + 4u * g + 1u] = bv.y;
+        qgm8_w[dst + 4u * g + 2u] = bv.z;
+        qgm8_w[dst + 4u * g + 3u] = bv.w;
     }
     return (d_bits & 0x7fffu) > 0x5ffcu;
 #endif
@@ -1175,6 +1186,197 @@ void main() {
     uint max_x_bits = 0u;
     uint min_nz_m1 = 0xffffffffu;
 #endif
+#ifdef QGM8_FP16
+#define QGM8_WIDE_SCAN_X(XV_) max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_scan(XV_, min_nz_m1))
+#else
+#define QGM8_WIDE_SCAN_X(XV_)
+#endif
+#define QGM8_WIDE_LOAD_X_AND_MMA(K_CUR) do { \
+    const uvec4 xv_ = U32x4(x_load + 2u * uint64_t(K_CUR)).v[0]; \
+    QGM8_WIDE_SCAN_X(xv_); \
+    qgm8_store_x8(xv_, x_dst); \
+    barrier(); \
+    [[dont_unroll]] for (uint ks0_ = 0u; ks0_ < 32u; ks0_ += 16u) { \
+        [[unroll]] for (uint sub_ = 0u; sub_ < 16u; sub_ += 8u) { \
+            const uint ks_ = ks0_ + sub_; \
+            MatA8 ma_[4]; \
+            MatB8 mb_[4]; \
+            [[unroll]] for (uint i_ = 0u; i_ < 4u; i_++) { \
+                coopMatLoad(ma_[i_], qgm8_x, (sg_m + 8u * i_) * QGM8_S_STRIDE + ks_, \
+                            QGM8_S_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            } \
+            [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) { \
+                coopMatLoad(mb_[j_], qgm8_w, (sg_n + 8u * j_) * QGM8_S_STRIDE + ks_, \
+                            QGM8_S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+            } \
+            [[unroll]] for (uint i_ = 0u; i_ < 4u; i_++) { \
+                [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) { \
+                    acc[i_][j_] = coopMatMulAdd(ma_[i_], mb_[j_], acc[i_][j_]); \
+                } \
+            } \
+        } \
+    } \
+    barrier(); \
+} while (false)
+
+#if defined(QGM8_TY_Q4_K)
+    // K % 256 == 0 for Q4_K: hoist superblock header (8x) and nibble words (2x).
+    for (uint k0 = 0u; k0 < K; k0 += 256u) {
+        const uint64_t b = w_row + uint64_t(k0 >> 8u) * 144u;
+        const uvec4 hdr = U32x4(b).v[0];
+        const float d = glm53_h2f(hdr.x & 0xffffu);
+        const float dmin = glm53_h2f(hdr.x >> 16u);
+        [[unroll]] for (uint pair = 0u; pair < 4u; pair++) {
+            const uvec4 q_raw = U32x4(b + 16u + 32u * pair + 16u * kh).v[0];
+            [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
+                const uint j = 2u * pair + sub;
+                const uint sh = 8u * (j & 3u);
+                const uint sb = hdr.y >> sh, mb = hdr.z >> sh, ex = hdr.w >> sh;
+                const uint sc = j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
+                const uint mn = j < 4u ? (mb & 63u) : (((ex >> 4u) & 15u) | ((mb >> 2u) & 48u));
+                const float fx_f = d * float(sc);
+                const float fy_f = dmin * float(mn);
+                local_ovf = local_ovf
+                    || qgm8_f32_oob_range(fx_f, 0x45000000u, 0x33800000u)
+                    || qgm8_f32_oob_range(fy_f, 0x46ff0000u, 0x33800000u);
+                const uvec4 q = (sub == 0u) ? q_raw : (q_raw >> 4u);
+#ifdef QGM8_FP16
+                max_w_abs = max(max_w_abs, abs(fx_f) * 15.0 + abs(fy_f));
+                const f16vec2 fx = f16vec2(fx_f);
+                const f16vec2 fy = f16vec2(fy_f);
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const uint w = q[c];
+                    const f16vec2 q02 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0), -fy);
+                    const f16vec2 q13 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0), -fy);
+                    qgm8_w[w_dst + 4u * c + 0u] = q02.x; qgm8_w[w_dst + 4u * c + 1u] = q13.x;
+                    qgm8_w[w_dst + 4u * c + 2u] = q02.y; qgm8_w[w_dst + 4u * c + 3u] = q13.y;
+                }
+#else
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const uint w = q[c];
+                    const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
+                    const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
+                    const bf16vec4 bv = bf16_native(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
+                    qgm8_w[w_dst + 4u * c + 0u] = bv.x;
+                    qgm8_w[w_dst + 4u * c + 1u] = bv.y;
+                    qgm8_w[w_dst + 4u * c + 2u] = bv.z;
+                    qgm8_w[w_dst + 4u * c + 3u] = bv.w;
+                }
+#endif
+                QGM8_WIDE_LOAD_X_AND_MMA(k0 + 32u * j);
+            }
+        }
+    }
+#elif defined(QGM8_TY_Q5_K)
+    // K % 256 == 0 for Q5_K: hoist header (8x), high bits (8x), nibbles (2x).
+    for (uint k0 = 0u; k0 < K; k0 += 256u) {
+        const uint64_t b = w_row + uint64_t(k0 >> 8u) * 176u;
+        const uvec4 hdr = U32x4(b).v[0];
+        const float d = glm53_h2f(hdr.x & 0xffffu);
+        const float dmin = glm53_h2f(hdr.x >> 16u);
+        const uvec4 h_raw = U32x4(b + 16u + 16u * kh).v[0];
+        [[unroll]] for (uint pair = 0u; pair < 4u; pair++) {
+            const uvec4 q_raw = U32x4(b + 48u + 32u * pair + 16u * kh).v[0];
+            [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
+                const uint j = 2u * pair + sub;
+                const uint sh = 8u * (j & 3u);
+                const uint sb = hdr.y >> sh, mb = hdr.z >> sh, ex = hdr.w >> sh;
+                const uint sc = j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
+                const uint mn = j < 4u ? (mb & 63u) : (((ex >> 4u) & 15u) | ((mb >> 2u) & 48u));
+                const float fx_f = d * float(sc);
+                const float fy_f = dmin * float(mn);
+                local_ovf = local_ovf
+                    || qgm8_f32_oob_range(fx_f, 0x44800000u, 0x33800000u)
+                    || qgm8_f32_oob_range(fy_f, 0x46ff0000u, 0x33800000u);
+                const uvec4 q = (sub == 0u) ? q_raw : (q_raw >> 4u);
+                const uvec4 cv = (q & 0x0f0f0f0fu) | (((h_raw >> j) << 4u) & 0x10101010u);
+#ifdef QGM8_FP16
+                max_w_abs = max(max_w_abs, abs(fx_f) * 31.0 + abs(fy_f));
+                const f16vec2 fx = f16vec2(fx_f);
+                const f16vec2 fy = f16vec2(fy_f);
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const uint w = cv[c];
+                    const f16vec2 q02 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0), -fy);
+                    const f16vec2 q13 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0), -fy);
+                    qgm8_w[w_dst + 4u * c + 0u] = q02.x; qgm8_w[w_dst + 4u * c + 1u] = q13.x;
+                    qgm8_w[w_dst + 4u * c + 2u] = q02.y; qgm8_w[w_dst + 4u * c + 3u] = q13.y;
+                }
+#else
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    const uint w = cv[c];
+                    const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
+                    const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+                    const bf16vec4 bv = bf16_native(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
+                    qgm8_w[w_dst + 4u * c + 0u] = bv.x;
+                    qgm8_w[w_dst + 4u * c + 1u] = bv.y;
+                    qgm8_w[w_dst + 4u * c + 2u] = bv.z;
+                    qgm8_w[w_dst + 4u * c + 3u] = bv.w;
+                }
+#endif
+                QGM8_WIDE_LOAD_X_AND_MMA(k0 + 32u * j);
+            }
+        }
+    }
+#elif defined(QGM8_TY_Q6_K)
+    // K % 256 == 0 for Q6_K: hoist d (8x), scales (4x), qh (4x), ql (2x).
+    for (uint k0 = 0u; k0 < K; k0 += 256u) {
+        const uint64_t b = w_row + uint64_t(k0 >> 8u) * 210u;
+        const float d = glm53_h2f(uint(U16(b).v[104]));
+        [[unroll]] for (uint n = 0u; n < 2u; n++) {
+            const u16vec4 sw_vec = QgM8U16x4(b + 192u + 8u * n).v[0];
+            const u16vec4 qh0 = QgM8U16x4(b + 128u + 32u * n + 16u * kh).v[0];
+            const u16vec4 qh1 = QgM8U16x4(b + 128u + 32u * n + 16u * kh + 8u).v[0];
+            const u16vec4 ql0_0 = QgM8U16x4(b + 64u * n + 16u * kh).v[0];
+            const u16vec4 ql0_1 = QgM8U16x4(b + 64u * n + 16u * kh + 8u).v[0];
+            const u16vec4 ql1_0 = QgM8U16x4(b + 64u * n + 32u + 16u * kh).v[0];
+            const u16vec4 ql1_1 = QgM8U16x4(b + 64u * n + 32u + 16u * kh + 8u).v[0];
+            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                const uint sw = uint(sw_vec[q]);
+                const float s = d * float(int(sw << (kh == 0u ? 24u : 16u)) >> 24);
+                local_ovf = local_ovf || qgm8_f32_oob_range(s, 0x44800000u, 0x33800000u);
+                const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
+                const u16vec4 lo0 = (q & 1u) == 0u ? ql0_0 : ql1_0;
+                const u16vec4 lo1 = (q & 1u) == 0u ? ql0_1 : ql1_1;
+#ifdef QGM8_FP16
+                max_w_abs = max(max_w_abs, abs(s) * 32.0);
+                const f16vec2 s2 = f16vec2(s);
+                [[unroll]] for (uint g = 0u; g < 2u; g++) {
+                    const u16vec4 lo = (g == 0u) ? lo0 : lo1;
+                    const u16vec4 hi = (g == 0u) ? qh0 : qh1;
+                    const uint q0 = ((pack32(lo.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.xy) >> hshift) & 0x03030303u) << 4u);
+                    const uint q1 = ((pack32(lo.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.zw) >> hshift) & 0x03030303u) << 4u);
+                    const f16vec2 w02 = (uint16BitsToFloat16(unpack16(0x64006400u | (q0 & 0x003f003fu))) - f16vec2(1056.0)) * s2;
+                    const f16vec2 w13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0)) * s2;
+                    const f16vec2 w46 = (uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0)) * s2;
+                    const f16vec2 w57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0)) * s2;
+                    qgm8_w[w_dst + 8u * g + 0u] = w02.x; qgm8_w[w_dst + 8u * g + 1u] = w13.x;
+                    qgm8_w[w_dst + 8u * g + 2u] = w02.y; qgm8_w[w_dst + 8u * g + 3u] = w13.y;
+                    qgm8_w[w_dst + 8u * g + 4u] = w46.x; qgm8_w[w_dst + 8u * g + 5u] = w57.x;
+                    qgm8_w[w_dst + 8u * g + 6u] = w46.y; qgm8_w[w_dst + 8u * g + 7u] = w57.y;
+                }
+#else
+                [[unroll]] for (uint g = 0u; g < 2u; g++) {
+                    const u16vec4 lo = (g == 0u) ? lo0 : lo1;
+                    const u16vec4 hi = (g == 0u) ? qh0 : qh1;
+                    const uint q0 = ((pack32(lo.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.xy) >> hshift) & 0x03030303u) << 4u);
+                    const uint q1 = ((pack32(lo.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.zw) >> hshift) & 0x03030303u) << 4u);
+                    const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (q0 & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
+                    const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+                    const bf16vec4 b0 = bf16_native(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+                    const bf16vec4 b1 = bf16_native(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+                    qgm8_w[w_dst + 8u * g + 0u] = b0.x; qgm8_w[w_dst + 8u * g + 1u] = b0.y;
+                    qgm8_w[w_dst + 8u * g + 2u] = b0.z; qgm8_w[w_dst + 8u * g + 3u] = b0.w;
+                    qgm8_w[w_dst + 8u * g + 4u] = b1.x; qgm8_w[w_dst + 8u * g + 5u] = b1.y;
+                    qgm8_w[w_dst + 8u * g + 6u] = b1.z; qgm8_w[w_dst + 8u * g + 7u] = b1.w;
+                }
+#endif
+                QGM8_WIDE_LOAD_X_AND_MMA(k0 + 32u * (4u * n + q));
+            }
+        }
+    }
+#else
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
 #ifdef QGM8_TRACK_OVF
         local_ovf = local_ovf || qgm8_decode16_store(w_row, k0, kh, w_dst, max_w_abs);
@@ -1183,35 +1385,9 @@ void main() {
 #else
         qgm8_decode16_store(w_row, k0, kh, w_dst);
 #endif
-        const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
-#ifdef QGM8_FP16
-        max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_scan(xv, min_nz_m1));
-#endif
-        qgm8_store_x8(xv, x_dst);
-        barrier();
-
-        [[dont_unroll]] for (uint ks0 = 0u; ks0 < 32u; ks0 += 16u) {
-            [[unroll]] for (uint sub = 0u; sub < 16u; sub += 8u) {
-                const uint ks = ks0 + sub;
-                MatA8 ma[4];
-                MatB8 mb[4];
-                [[unroll]] for (uint i = 0u; i < 4u; i++) {
-                    coopMatLoad(ma[i], qgm8_x, (sg_m + 8u * i) * QGM8_S_STRIDE + ks,
-                                QGM8_S_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-                }
-                [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                    coopMatLoad(mb[j], qgm8_w, (sg_n + 8u * j) * QGM8_S_STRIDE + ks,
-                                QGM8_S_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                }
-                [[unroll]] for (uint i = 0u; i < 4u; i++) {
-                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                        acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
-                    }
-                }
-            }
-        }
-        barrier();
+        QGM8_WIDE_LOAD_X_AND_MMA(k0);
     }
+#endif
 
     const uint64_t Y = arg(2);
 #ifdef QGM8_TRACK_OVF
@@ -1247,46 +1423,73 @@ void main() {
     if (!tile_ovf) {
 #endif
 
-    const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
     const uint lr = e0 >> 3u;
     const uint lc0 = e0 & 7u;
     const uint e1 = e0 + 1u;
-    if (sg_m < rows) {
-        [[unroll]] for (uint i = 0u; i < 4u; i++) {
-            const uint r = sg_m + 8u * i + lr;
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                coopMatStore(acc[i][j], qgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
-                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-                if (r < rows) {
-                    const uint c0 = n0 + sg_n + 8u * j + lc0;
-                    if (c0 < N) {
-                        const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + c0);
-                        const float v0 = qgm8_out[out_base + e0];
+    [[unroll]] for (uint ph = 0u; ph < 4u; ph++) {
+        const uint sg_lo = ph * QGM8_OUT_SGS;
+        if (sg >= sg_lo && sg < sg_lo + QGM8_OUT_SGS && sg_m < rows) {
+            const uint out_base = (sg - sg_lo) * 64u;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                const uint r = sg_m + 8u * i + lr;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatStore(acc[i][j], qgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    if (r < rows) {
+                        const uint c0 = n0 + sg_n + 8u * j + lc0;
+                        if (c0 < N) {
+                            const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + c0);
+                            const float v0 = qgm8_out[out_base + e0];
+                            if (out_bf) {
+                                const uint16_t b0 = bf16_bits(v0);
+                                if (c0 + 1u < N) {
+                                    const uint16_t b1 = bf16_bits(qgm8_out[out_base + e1]);
+                                    const uint64_t dst_addr = Y + 2u * y_idx;
 #ifdef QGM8_FP16
-                        if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v0);
-                        else QgM8Y32(Y + 4u * y_idx).v[0] = v0;
+                                    if ((dst_addr & 3u) == 0u) {
+                                        QgM8Y16x2(dst_addr).v[0] = uint(b0) | (uint(b1) << 16u);
+                                    } else {
+                                        QgM8Y16(dst_addr).v[0] = b0;
+                                        QgM8Y16(dst_addr + 2u).v[0] = b1;
+                                    }
 #else
-                        if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v0);
-                        else F32(Y + 4u * y_idx).v[0] = v0;
+                                    if ((dst_addr & 3u) == 0u) {
+                                        U32(dst_addr).v[0] = uint(b0) | (uint(b1) << 16u);
+                                    } else {
+                                        U16(dst_addr).v[0] = b0;
+                                        U16(dst_addr + 2u).v[0] = b1;
+                                    }
 #endif
-                        if (c0 + 1u < N) {
-                            const float v1 = qgm8_out[out_base + e1];
+                                } else {
 #ifdef QGM8_FP16
-                            if (out_bf) QgM8Y16(Y + 2u * (y_idx + 1u)).v[0] = bf16_bits(v1);
-                            else QgM8Y32(Y + 4u * (y_idx + 1u)).v[0] = v1;
+                                    QgM8Y16(Y + 2u * y_idx).v[0] = b0;
 #else
-                            if (out_bf) U16(Y + 2u * (y_idx + 1u)).v[0] = bf16_bits(v1);
-                            else F32(Y + 4u * (y_idx + 1u)).v[0] = v1;
+                                    U16(Y + 2u * y_idx).v[0] = b0;
 #endif
+                                }
+                            } else {
+#ifdef QGM8_FP16
+                                QgM8Y32(Y + 4u * y_idx).v[0] = v0;
+                                if (c0 + 1u < N) {
+                                    QgM8Y32(Y + 4u * (y_idx + 1u)).v[0] = qgm8_out[out_base + e1];
+                                }
+#else
+                                F32(Y + 4u * y_idx).v[0] = v0;
+                                if (c0 + 1u < N) {
+                                    F32(Y + 4u * (y_idx + 1u)).v[0] = qgm8_out[out_base + e1];
+                                }
+#endif
+                            }
                         }
                     }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 }
-                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             }
         }
+        if (ph < 3u) barrier();
     }
 #ifdef QGM8_TRACK_OVF
     }
