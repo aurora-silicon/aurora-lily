@@ -946,6 +946,191 @@ pub fn repack_q4_k_nax_tile(
     repack_q4_k_nax_tile_into(ctx, pass, src, dst_t)
 }
 
+/// Minimum scratch bytes for raw K-quant (`Q4_K` / `Q5_K` / `Q6_K`) F32-I/O
+/// INT8 NAX prefill (`glm53_quant_f32_to_i8_g32_a_qs_m32` +
+/// `glm53_i8_{q4_k,q5_k,q6_k}_sets_*`): `aq_a` codes plus 256-byte-aligned
+/// `am_a` (`sx`) and `qs_a` (`qsum`) F32 buffers.
+#[cfg(target_os = "linux")]
+pub(crate) fn i8_kquant_scratch_bytes(m: usize, k: usize) -> Option<usize> {
+    if !k.is_multiple_of(32) || m == 0 || k == 0 {
+        return None;
+    }
+    let m_pad = m.div_ceil(16).checked_mul(16)?;
+    let aq_bytes = m_pad.checked_mul(k)?;
+    let am_off = aq_bytes.checked_add(255)? & !255;
+    let meta_bytes = m_pad.checked_mul(k / 32)?.checked_mul(4)?;
+    let qs_off = am_off.checked_add(meta_bytes)?.checked_add(255)? & !255;
+    qs_off.checked_add(meta_bytes)
+}
+
+/// Whether `w` can execute through the raw K-quant F32-I/O INT8 NAX kernels
+/// in `glm53_kquant_i8.comp` (`Q4_K`, `Q5_K`, or `Q6_K`, row-major,
+/// `K >= 256 && K % 256 == 0`, 2-byte aligned).
+pub(crate) fn i8_kquant_raw_takes(w: &QWeight) -> bool {
+    w.mlx.is_none()
+        && w.layout == QWeightLayout::RowMajor
+        && matches!(w.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+        && w.cols >= 256
+        && w.cols.is_multiple_of(256)
+        && w.ty.row_bytes(w.cols).ok() == Some(w.row_bytes)
+        && w.t.binding().1.is_multiple_of(2)
+        && u32::try_from(w.rows).is_ok()
+        && u32::try_from(w.cols).is_ok()
+        && u32::try_from(w.row_bytes).is_ok()
+}
+
+/// Quantizes F32 `x_f32 [m, k]` once via `glm53_quant_f32_to_i8_g32_a_qs_m32`
+/// into `scratch` and dispatches raw `Q4_K` / `Q5_K` / `Q6_K` weights (in
+/// compatible groups of up to 4 sets) through `glm53_kquant_i8.comp`, writing
+/// F32 outputs.
+///
+/// Requires `ctx.matrix16_int8()`, `m >= 16`, `k >= 256 && k % 256 == 0`,
+/// `scratch` aligned to 16 bytes with at least
+/// [`i8_kquant_scratch_bytes`]`(m, k)` bytes, and `x_f32` aligned to 4 bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn dispatch_i8_kquant_raw_sets_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    scratch: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "i8 kquant raw sets empty");
+    ensure!(
+        ctx.matrix16_int8(),
+        "i8 kquant raw GEMM requires 16x16x16 INT8 cooperative matrices"
+    );
+    let k = sets[0].0.cols;
+    ensure!(m >= 16, "i8 kquant raw GEMM requires m >= 16, got {m}");
+    ensure!(
+        k >= 256 && k.is_multiple_of(256),
+        "i8 kquant raw GEMM requires K % 256 == 0, got {k}"
+    );
+    ensure!(
+        x_f32.dtype() == DType::F32
+            && x_f32.numel() >= m * k
+            && aligned_offset(x_f32, 4),
+        "i8 kquant raw F32 input invalid"
+    );
+    let need = i8_kquant_scratch_bytes(m, k)
+        .ok_or_else(|| anyhow::anyhow!("invalid i8 kquant scratch shape {m}x{k}"))?;
+    ensure!(
+        scratch.byte_len() >= need && aligned_offset(scratch, 16),
+        "i8 kquant scratch {} (aligned={}) insufficient for {need}",
+        scratch.byte_len(),
+        aligned_offset(scratch, 16)
+    );
+    let m16 = m.div_ceil(16);
+    let k32 = k / 32;
+    ensure!(
+        m16.checked_mul(k32)
+            .and_then(|v| v.checked_mul(32))
+            .is_some_and(|v| v <= i32::MAX as usize),
+        "i8 kquant tile index overflow for {m}x{k}"
+    );
+    crate::kernels::ensure_disjoint(x_f32, scratch, "glm53 quant_i8_kq x/scratch")?;
+    let m_pad = m16 * 16;
+    let am_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * k32 * 4;
+    let qs_off = (am_off + meta_bytes + 255) & !255;
+    let (sbuf, sbase) = scratch.binding();
+    let aq = (sbuf, sbase);
+    let am = (sbuf, sbase + am_off);
+    let qs = (sbuf, sbase + qs_off);
+
+    let q_pipe = ctx.pipeline(
+        "glm53_quant_f32_to_i8_g32_a_qs_m32",
+        SOURCE,
+        MslVersion::V4_0,
+    )?;
+    pass.dispatch_at(
+        &q_pipe,
+        &[x_f32.binding(), aq, am, qs],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k32, m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+
+    let use_m16 = m <= 16;
+    let (tile_n, groups_y, tg) =
+        if use_m16 { (16usize, m16, 32usize) } else { (64usize, m.div_ceil(64), 128usize) };
+    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        if !sets.iter().any(|&(w, _)| w.ty == ty) {
+            continue;
+        }
+        let name = match (ty, use_m16) {
+            (GgmlType::Q4K, false) => "glm53_i8_q4_k_sets_m64n64",
+            (GgmlType::Q4K, true) => "glm53_i8_q4_k_sets_m16",
+            (GgmlType::Q5K, false) => "glm53_i8_q5_k_sets_m64n64",
+            (GgmlType::Q5K, true) => "glm53_i8_q5_k_sets_m16",
+            (GgmlType::Q6K, false) => "glm53_i8_q6_k_sets_m64n64",
+            (GgmlType::Q6K, true) => "glm53_i8_q6_k_sets_m16",
+            _ => continue,
+        };
+        let gemm_pipe = ctx.pipeline(name, SOURCE, MslVersion::V4_0)?;
+        let matching: Vec<(&QWeight, &Tensor)> =
+            sets.iter().copied().filter(|&(w, _)| w.ty == ty).collect();
+        let row_bytes = matching[0].0.row_bytes;
+        for chunk in matching.chunks(4) {
+            let w0b = chunk[0].0.t.binding();
+            let y0b = chunk[0].1.binding();
+            let mut w_binds = [w0b; 4];
+            let mut y_binds = [y0b; 4];
+            let mut ns = [0usize; 4];
+            let mut groups_x = 0usize;
+            for (s, &(w, y)) in chunk.iter().enumerate() {
+                ensure!(
+                    i8_kquant_raw_takes(w)
+                        && w.cols == k
+                        && w.row_bytes == row_bytes,
+                    "i8 kquant raw weight mismatch for {ty:?}"
+                );
+                check_f32(&[y])?;
+                ensure!(
+                    y.numel() >= m * w.rows && aligned_offset(y, 4),
+                    "i8 kquant raw output invalid"
+                );
+                crate::kernels::ensure_disjoint(
+                    scratch,
+                    y,
+                    "i8 kquant raw scratch/y",
+                )?;
+                crate::kernels::ensure_disjoint(&w.t, y, "i8 kquant raw w/y")?;
+                w_binds[s] = w.t.binding();
+                y_binds[s] = y.binding();
+                ns[s] = w.rows;
+                groups_x += w.rows.div_ceil(tile_n);
+            }
+            let params = [
+                &u32_bytes(k)[..],
+                &u32_bytes(m),
+                &u32_bytes(ns[0]),
+                &u32_bytes(ns[1]),
+                &u32_bytes(ns[2]),
+                &u32_bytes(ns[3]),
+                &u32_bytes(row_bytes),
+            ];
+            pass.dispatch_at(
+                &gemm_pipe,
+                &[
+                    aq, am, qs, w_binds[0], w_binds[1], w_binds[2], w_binds[3],
+                    y_binds[0], y_binds[1], y_binds[2], y_binds[3],
+                ],
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups_x, groups_y, 1),
+                    threadgroup: (tg, 1, 1),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) -> bool {
     if !cfg!(target_os = "linux")
         || !ctx.matrix_units()

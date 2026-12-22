@@ -3335,14 +3335,23 @@ impl Gemma4GraphExec {
                 },
             );
         }
-        let xb = if m > sc.verify_rows
-            && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w))
+        if m > sc.verify_rows
+            && sets.iter().all(|(w, _)| {
+                w.cols == cols
+                    && (k::gemm_bx_takes(w)
+                        || w.layout == QWeightLayout::Q4KNaxTile16x32)
+            })
         {
-            policy.prepare(ctx, pass, x, cols, &sc.xb)?
-        } else {
-            None
-        };
-        policy.project(ctx, pass, sets, x, xb, k::GemvMode::Standard)
+            return policy.project_with_scratch(
+                ctx,
+                pass,
+                &sc.xb,
+                x,
+                sets,
+                k::GemvMode::Standard,
+            );
+        }
+        policy.project(ctx, pass, sets, x, None, k::GemvMode::Standard)
     }
 
     /// Runs `m` rows staged in `core.batch_tokens` without advancing `st`.
