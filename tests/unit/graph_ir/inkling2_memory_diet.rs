@@ -86,6 +86,7 @@ fn want_stream_exact_accounting_fits_iq2_xxs_resident_under_budget() {
             total_gguf_bytes: iq2_xxs_bytes,
             repack_savings,
             paged_embed_savings,
+            vision_bytes: 0,
             drafter_weight_bytes: df_weights,
             draft_output_bytes: 0,
             scratch_bytes: scratch_128,
@@ -121,13 +122,21 @@ fn want_stream_exact_accounting_fits_iq2_xxs_resident_under_budget() {
             est_large.total_bytes() as f64 / (1u64 << 30) as f64
         );
 
-        // Standalone DSpark (500 MiB) is accounted for and triggers streaming under 8.8 GiB.
+        // Standalone DSpark (500 MiB) is accounted for: pushes F16 KV over 8.8 GiB
+        // (streaming), while Q8 KV's smaller session peak stays resident at ~8.69 GiB
+        // and streams under 8.6 GiB.
         let est_dspark =
             ResidentEstimate { drafter_weight_bytes: 500 * MIB, ..est_serve_1 };
+        let dspark_limit = match kv {
+            KvFormat::Bf16 => limit_8_8_gib,
+            KvFormat::Q8 => limit_8_6_gib,
+            KvFormat::Nvfp4 => unreachable!(),
+        };
         assert!(
-            est_dspark.should_stream(limit_8_8_gib),
-            "UD-IQ2_XXS + 500 MiB DSpark ({kv:?}, {:.2} GiB) should stream under 8.8 GiB",
-            est_dspark.total_bytes() as f64 / (1u64 << 30) as f64
+            est_dspark.should_stream(dspark_limit),
+            "UD-IQ2_XXS + 500 MiB DSpark ({kv:?}, {:.2} GiB) should stream under {:.1} GiB",
+            est_dspark.total_bytes() as f64 / (1u64 << 30) as f64,
+            dspark_limit as f64 / (1u64 << 30) as f64
         );
     }
 
@@ -142,4 +151,56 @@ fn want_stream_exact_accounting_fits_iq2_xxs_resident_under_budget() {
         peak_f16,
         live_f16 + snap_f16 + capacity_cap(2048) as u64 * (tok_f16 + wide_f16)
     );
+}
+
+#[test]
+fn want_stream_accounts_for_vision_tower_bytes() {
+    const MIB: u64 = 1 << 20;
+    let limit_8_2_gib = (8.2 * (1u64 << 30) as f64) as u64;
+    let cfg = inkling2_test_cfg();
+    let iq2_xxs_bytes = (7.96 * (1u64 << 30) as f64) as u64;
+    let repack_savings = 54 * MIB;
+    let paged_embed_savings = 201_024u64 * 1224;
+    let scratch_64 = estimate_scratch_bytes(&cfg, 64, false, true, false, 0, None);
+    let session_1 = session_peak_for_cfg(&cfg, capacity_cap(2048), 1, KvFormat::Q8);
+
+    let est_no_vision = ResidentEstimate {
+        total_gguf_bytes: iq2_xxs_bytes,
+        repack_savings,
+        paged_embed_savings,
+        vision_bytes: 0,
+        drafter_weight_bytes: 0,
+        draft_output_bytes: 0,
+        scratch_bytes: scratch_64,
+        session_bytes: session_1,
+        safety_margin_bytes: RESIDENT_SAFETY_MARGIN,
+    };
+    assert!(
+        !est_no_vision.should_stream(limit_8_2_gib),
+        "UD-IQ2_XXS without vision (Q8 KV, 1 ckpt, no drafter, {:.2} GiB) must fit resident under 8.2 GiB",
+        est_no_vision.total_bytes() as f64 / (1u64 << 30) as f64
+    );
+
+    let est_with_vision =
+        ResidentEstimate { vision_bytes: 600 * MIB, ..est_no_vision };
+    assert!(
+        est_with_vision.should_stream(limit_8_2_gib),
+        "UD-IQ2_XXS + 600 MiB vision (Q8 KV, 1 ckpt, no drafter, {:.2} GiB) must stream under 8.2 GiB",
+        est_with_vision.total_bytes() as f64 / (1u64 << 30) as f64
+    );
+}
+
+#[test]
+fn paged_embed_setting_respects_env_and_matrix_units() {
+    let lim = Some(8u64 << 30);
+    // Default (env unset): active only when limited on GPUs without matrix units.
+    assert!(paged_embed_setting(None, false, lim));
+    assert!(!paged_embed_setting(None, false, None));
+    assert!(!paged_embed_setting(None, true, lim));
+    assert!(!paged_embed_setting(None, true, None));
+    // Explicit env override applies regardless of matrix units or memory limit.
+    assert!(paged_embed_setting(Some("1"), true, lim));
+    assert!(paged_embed_setting(Some("true"), true, None));
+    assert!(!paged_embed_setting(Some("0"), false, lim));
+    assert!(!paged_embed_setting(Some(" FALSE "), false, lim));
 }

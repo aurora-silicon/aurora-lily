@@ -2215,12 +2215,14 @@ const RESIDENT_SAFETY_MARGIN: u64 = 128 << 20;
 
 /// Post-diet resident memory breakdown evaluated before mapping GGUF weights
 /// so `want_stream` credits BF16 controller repack, paged `token_embd`, dropped
-/// `rel_table`, capped prefill scratch, and slim drafter weights/rings.
+/// `rel_table`, capped prefill scratch, vision tower, and slim drafter
+/// weights/rings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResidentEstimate {
     total_gguf_bytes: u64,
     repack_savings: u64,
     paged_embed_savings: u64,
+    vision_bytes: u64,
     drafter_weight_bytes: u64,
     draft_output_bytes: u64,
     scratch_bytes: u64,
@@ -2233,6 +2235,7 @@ impl ResidentEstimate {
         self.total_gguf_bytes
             .saturating_sub(self.repack_savings)
             .saturating_sub(self.paged_embed_savings)
+            .saturating_add(self.vision_bytes)
             .saturating_add(self.drafter_weight_bytes)
             .saturating_add(self.draft_output_bytes)
             .saturating_add(self.scratch_bytes)
@@ -2245,10 +2248,28 @@ impl ResidentEstimate {
     }
 }
 
-/// Whether `token_embd.weight` should stay file-backed via [`PagedEmbed`]
-/// under a memory limit (`LILY_EMBED_PAGED=0` maps it whole for A/B).
-fn paged_embed_enabled(memory_limited: bool) -> bool {
-    memory_limited && std::env::var("LILY_EMBED_PAGED").map_or(true, |v| v != "0")
+fn paged_embed_setting(
+    env_val: Option<&str>,
+    matrix_units: bool,
+    effective_limit: Option<u64>,
+) -> bool {
+    match env_val.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") => {
+            false
+        }
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true") => {
+            true
+        }
+        _ => effective_limit.is_some() && !matrix_units,
+    }
+}
+
+/// Whether `token_embd.weight` should stay file-backed via [`PagedEmbed`].
+/// Defaults to on when memory-limited on GPUs without matrix units;
+/// `LILY_EMBED_PAGED=1`/`true` forces it on and `0`/`false` disables it.
+fn paged_embed_enabled(ctx: &MetalContext, effective_limit: Option<u64>) -> bool {
+    let val = std::env::var("LILY_EMBED_PAGED").ok();
+    paged_embed_setting(val.as_deref(), ctx.matrix_units(), effective_limit)
 }
 
 /// Whether `Inkling2GraphScratch::rel_table` (`[min(r, ATTN_ROWS), max_nh * max_ext]`
@@ -2403,6 +2424,27 @@ fn find_vision_path(model_path: &Path, text_hidden: usize) -> Result<Option<Path
         return Ok(Some(found));
     }
     find_vision_beside(model_path, text_hidden)
+}
+
+/// Resolves the optional `inkling2v` vision `mmproj` path, rejecting
+/// `--mmproj` paired with `--vision off` upfront.
+fn resolve_mmproj_path(
+    model_path: &Path,
+    text_hidden: usize,
+    options: &LoadOptions,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        options.mmproj.is_none() || options.vision != VisionMode::Off,
+        "--mmproj cannot be combined with --vision off"
+    );
+    if options.vision == VisionMode::Off {
+        return Ok(None);
+    }
+    if let Some(mmproj) = &options.mmproj {
+        Ok(Some(mmproj.clone()))
+    } else {
+        find_vision_path(model_path, text_hidden)
+    }
 }
 
 /// Repacks unpacked oMLX F32 loop controllers (`4 x [down, gain, forget]`)
@@ -2592,6 +2634,7 @@ impl Inkling2GraphExec {
         let kv_format = resolve_kv_format(ctx, requested_kv)?;
         let cfg = Config::from_hf_dir(dir)?;
         validate_spec_dims(spec, &cfg)?;
+        let mmproj_path = resolve_mmproj_path(dir, cfg.hidden, options)?;
         let ckpt = Checkpoint::open(dir)?;
         let checkpoints = options.session_checkpoints.unwrap_or(
             crate::serve::CHECKPOINTS_PER_SESSION
@@ -2641,6 +2684,7 @@ impl Inkling2GraphExec {
             None,
             None,
             dflash2_dir,
+            mmproj_path,
         )?;
         Ok(exec)
     }
@@ -3403,8 +3447,17 @@ impl Inkling2GraphExec {
             crate::serve::CHECKPOINTS_PER_SESSION
                 + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
         );
-        let effective_limit =
-            plan::memory_limit(ctx, &gguf.path, options.memory_limit, None);
+        // Resolve optional external DFlash2 drafter and vision mmproj before
+        // memory-limit derivation and resident-vs-streaming sizing so both
+        // auto limits and `want_stream` account for companion files.
+        let dflash2_dir = resolve_dflash2_dir(options)?;
+        let mmproj_path = resolve_mmproj_path(&gguf.path, cfg.hidden, options)?;
+        let effective_limit = plan::memory_limit(
+            ctx,
+            &gguf.path,
+            options.memory_limit,
+            mmproj_path.as_deref(),
+        );
         if options.memory_limit.is_none()
             && let Some(limit) = effective_limit
         {
@@ -3414,10 +3467,6 @@ impl Inkling2GraphExec {
                 limit as f64 / 1e9,
             );
         }
-
-        // Resolve optional external DFlash2 drafter before sizing resident vs
-        // streaming so `want_stream` accounts for slim DFlash2 weights & rings.
-        let dflash2_dir = resolve_dflash2_dir(options)?;
 
         // Decide before mapping the GGUF whether routed experts should stream
         // from SSD via `ExpertCache` (2-tensor fused gate+up + down layout).
@@ -3440,11 +3489,19 @@ impl Inkling2GraphExec {
                     } else {
                         0
                     };
-                let paged_embed = paged_embed_enabled(true);
+                let paged_embed = paged_embed_enabled(ctx, effective_limit);
                 let paged_embed_savings = if paged_embed {
                     gguf.tensor("token_embd.weight").map_or(0, |t| t.bytes)
                 } else {
                     0
+                };
+                let vision_bytes = match mmproj_path.as_deref() {
+                    Some(p) => std::fs::metadata(p)
+                        .with_context(|| {
+                            format!("reading mmproj metadata {}", p.display())
+                        })?
+                        .len(),
+                    None => 0,
                 };
                 let df_cfg = dflash2_dir.as_deref().and_then(|dir| {
                     crate::dflash2::DFlash2Config::from_dir(dir, &cfg).ok()
@@ -3493,7 +3550,7 @@ impl Inkling2GraphExec {
                 // prefill width (64 rows, matching `select_prefill_rows_for_limit`
                 // stepping down 256 -> 128 -> 64 -> 32) so models that fit
                 // resident never stream experts unnecessarily.
-                let min_prefill_rows = plan::prefill_rows_for_limit(64, Some(limit));
+                let min_prefill_rows = 64usize;
                 let scratch_bytes = estimate_scratch_bytes(
                     &cfg,
                     min_prefill_rows,
@@ -3517,6 +3574,7 @@ impl Inkling2GraphExec {
                     total_gguf_bytes: all_bytes,
                     repack_savings,
                     paged_embed_savings,
+                    vision_bytes,
                     drafter_weight_bytes: dflash2_weight_bytes
                         .saturating_add(dspark_weight_bytes),
                     draft_output_bytes,
@@ -3533,7 +3591,7 @@ impl Inkling2GraphExec {
             }
         }
         let skip_routed_experts = stream_store.is_some();
-        let paged_embed = paged_embed_enabled(effective_limit.is_some());
+        let paged_embed = paged_embed_enabled(ctx, effective_limit);
 
         let generation = checkpoint::file_generation(&gguf.path)?;
         // Repacked controllers stay out of the mapping: their F32 ranges are
@@ -3743,8 +3801,11 @@ impl Inkling2GraphExec {
         } else {
             PREFILL_CHUNK_FALLBACK
         };
-        let prefill_rows =
-            plan::prefill_rows_for_limit(default_prefill, effective_limit);
+        let prefill_rows = if ctx.matrix_units() {
+            default_prefill
+        } else {
+            plan::prefill_rows_for_limit(default_prefill, effective_limit)
+        };
         let context_cap = max_seq.max(1).min(cfg.context_length).min(MAX_SEQ);
         let stop_ids = tokenizer::stop_ids(gguf).unwrap_or_else(|_| {
             if spec.dims.eos_token_ids.is_empty() {
@@ -3791,6 +3852,7 @@ impl Inkling2GraphExec {
             stream_store,
             explicit_slots,
             dflash2_dir,
+            mmproj_path,
         )?;
         Ok(exec)
     }
@@ -3806,9 +3868,12 @@ impl Inkling2GraphExec {
         stream_store: Option<GgufExpertStore>,
         explicit_slots: Option<usize>,
         dflash2_dir: Option<PathBuf>,
+        mmproj_path: Option<PathBuf>,
     ) -> Result<()> {
-        self.prefill_rows =
-            plan::prefill_rows_for_limit(self.prefill_rows, self.memory_limit);
+        if !ctx.matrix_units() {
+            self.prefill_rows =
+                plan::prefill_rows_for_limit(self.prefill_rows, self.memory_limit);
+        }
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
         // / `LILY_DFLASH2`), plus optional hybrid DSpark fallback.
         if let Some(df_dir) = &dflash2_dir {
@@ -3901,29 +3966,22 @@ impl Inkling2GraphExec {
             }
         }
 
-        // Optional `inkling2v` vision tower when `options.vision != VisionMode::Off`.
-        if options.vision != VisionMode::Off {
-            let vp = if let Some(mmproj) = &options.mmproj {
-                Some(mmproj.clone())
+        // Optional `inkling2v` vision tower resolved before `want_stream`.
+        if let Some(vp) = mmproj_path {
+            let v = Inkling2Vision::load(ctx, &vp, self.cfg.hidden)?;
+            let ane = v.ane_non_vulkan_bytes();
+            let ane_note = if ane > 0 {
+                format!(", {:.2} GB ANE outside Vulkan", ane as f64 / 1e9)
             } else {
-                find_vision_path(model_path, self.cfg.hidden)?
+                String::new()
             };
-            if let Some(vp) = vp {
-                let v = Inkling2Vision::load(ctx, &vp, self.cfg.hidden)?;
-                let ane = v.ane_non_vulkan_bytes();
-                let ane_note = if ane > 0 {
-                    format!(", {:.2} GB ANE outside Vulkan", ane as f64 / 1e9)
-                } else {
-                    String::new()
-                };
-                eprintln!(
-                    "inkling2 vision: {} ({} blocks, {:.2} GB{ane_note})",
-                    vp.display(),
-                    v.cfg.n_layer,
-                    v.bytes as f64 / 1e9
-                );
-                self.vision = MultimodalTower::Inkling2 { vision: Box::new(v) };
-            }
+            eprintln!(
+                "inkling2 vision: {} ({} blocks, {:.2} GB{ane_note})",
+                vp.display(),
+                v.cfg.n_layer,
+                v.bytes as f64 / 1e9
+            );
+            self.vision = MultimodalTower::Inkling2 { vision: Box::new(v) };
         }
 
         // Load optional ANE prefill projections for the 24 physical layers
@@ -4034,15 +4092,24 @@ impl Inkling2GraphExec {
             };
             let (rows, allocated, ctx_len) = match fit_for_exec(self) {
                 Ok(fit) => fit,
-                #[cfg(target_os = "linux")]
-                Err(e) if ane_auto && self.ane.is_some() => {
-                    eprintln!(
-                        "inkling2 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
-                    );
-                    self.ane = None;
-                    fit_for_exec(self)?
+                Err(e) => {
+                    let mut dropped = false;
+                    #[cfg(target_os = "linux")]
+                    if ane_auto && self.ane.is_some() {
+                        eprintln!(
+                            "inkling2 ane: dropping auto-enabled ANE text programs ({e:#}) and retrying fit on GPU"
+                        );
+                        self.ane = None;
+                        dropped = true;
+                    }
+                    if self.vision.drop_auto_ane() {
+                        eprintln!(
+                            "inkling2 ane: dropping auto-enabled ANE vision programs ({e:#}) and retrying fit on GPU"
+                        );
+                        dropped = true;
+                    }
+                    if dropped { fit_for_exec(self)? } else { return Err(e) }
                 }
-                Err(e) => return Err(e),
             };
             self.prefill_rows = rows;
             self.fitted_context = Some(ctx_len);
