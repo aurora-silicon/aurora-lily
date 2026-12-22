@@ -72,11 +72,10 @@
 //   Total                  = 18,436 B (<= 32 KiB -> 1 WG/core x 8 SGs = 8 SGs/core)
 //
 // Software-pipelined single-barrier loop (8 barriers per 256-K superblock):
-// All 256 threads cooperatively load+decode 8 W elements AND load+stage 8 X
-// elements per thread (w_row/x_row = tid >> 2, k = (tid & 3) * 8):
-//   1. All 8 SGs issue global loads for W[s+1] and X[s+1] (1x U32x4 for BF16 X).
+//   1. sg 0..3 (tid < 128) issue global loads for W[s+1];
+//      sg 4..7 (tid >= 128) issue global loads for X[s+1].
 //   2. All 8 SGs execute 32 8x8x8 coopMatMulAdd ops from buffer (s & 1).
-//   3. All 8 SGs decode W[s+1] to qgm8_pp_w[nxt] and store X[s+1] to qgm8_pp_x[nxt].
+//   3. sg 0..3 decode W[s+1] to qgm8_pp_w[nxt]; sg 4..7 store X[s+1] to qgm8_pp_x[nxt].
 //   4. Single barrier() before advancing to slice s+1.
 //
 // Buffers: 0 X (bf16 [M, ldx]), 1 W (GGUF [N, K]), 2 Y (bf16/f32 [M, ldy]).
@@ -124,15 +123,19 @@ vec4 qgm8_pp_bf16_vec4(uvec2 p) {
 bfloat16_t qgm8_pp_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
 bfloat16_t qgm8_pp_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
 
-void qgm8_pp_store_x8(uvec4 v0, uint dst) {
-    qgm8_pp_x[dst + 0u] = qgm8_pp_lo(v0.x); qgm8_pp_x[dst + 1u] = qgm8_pp_hi(v0.x);
-    qgm8_pp_x[dst + 2u] = qgm8_pp_lo(v0.y); qgm8_pp_x[dst + 3u] = qgm8_pp_hi(v0.y);
-    qgm8_pp_x[dst + 4u] = qgm8_pp_lo(v0.z); qgm8_pp_x[dst + 5u] = qgm8_pp_hi(v0.z);
-    qgm8_pp_x[dst + 6u] = qgm8_pp_lo(v0.w); qgm8_pp_x[dst + 7u] = qgm8_pp_hi(v0.w);
+void qgm8_pp_store_x16(uvec4 v0, uvec4 v1, uint dst) {
+    qgm8_pp_x[dst +  0u] = qgm8_pp_lo(v0.x); qgm8_pp_x[dst +  1u] = qgm8_pp_hi(v0.x);
+    qgm8_pp_x[dst +  2u] = qgm8_pp_lo(v0.y); qgm8_pp_x[dst +  3u] = qgm8_pp_hi(v0.y);
+    qgm8_pp_x[dst +  4u] = qgm8_pp_lo(v0.z); qgm8_pp_x[dst +  5u] = qgm8_pp_hi(v0.z);
+    qgm8_pp_x[dst +  6u] = qgm8_pp_lo(v0.w); qgm8_pp_x[dst +  7u] = qgm8_pp_hi(v0.w);
+    qgm8_pp_x[dst +  8u] = qgm8_pp_lo(v1.x); qgm8_pp_x[dst +  9u] = qgm8_pp_hi(v1.x);
+    qgm8_pp_x[dst + 10u] = qgm8_pp_lo(v1.y); qgm8_pp_x[dst + 11u] = qgm8_pp_hi(v1.y);
+    qgm8_pp_x[dst + 12u] = qgm8_pp_lo(v1.z); qgm8_pp_x[dst + 13u] = qgm8_pp_hi(v1.z);
+    qgm8_pp_x[dst + 14u] = qgm8_pp_lo(v1.w); qgm8_pp_x[dst + 15u] = qgm8_pp_hi(v1.w);
 }
 
 #if defined(QGM8_PP_TY_Q4_K)
-bool qgm8_pp_decode_q4k(uvec4 hdr, uvec2 q_raw, uint j, uint dst) {
+bool qgm8_pp_decode_q4k(uvec4 hdr, uvec4 q_raw, uint j, uint dst) {
     const float d = glm53_h2f(hdr.x & 0xffffu);
     const float dmin = glm53_h2f(hdr.x >> 16u);
     const uint sh = 8u * (j & 3u);
@@ -141,8 +144,8 @@ bool qgm8_pp_decode_q4k(uvec4 hdr, uvec2 q_raw, uint j, uint dst) {
     const uint mn = j < 4u ? (mb & 63u) : (((ex >> 4u) & 15u) | ((mb >> 2u) & 48u));
     const float fx_f = d * float(sc);
     const float fy_f = dmin * float(mn);
-    const uvec2 q = (j & 1u) == 0u ? q_raw : (q_raw >> 4u);
-    [[unroll]] for (uint c = 0u; c < 2u; c++) {
+    const uvec4 q = (j & 1u) == 0u ? q_raw : (q_raw >> 4u);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
         const uint w = q[c];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
@@ -156,20 +159,23 @@ bool qgm8_pp_decode_q4k(uvec4 hdr, uvec2 q_raw, uint j, uint dst) {
         || qgm8_pp_f32_oob_range(fy_f, 0x46ff0000u, 0x33800000u);
 }
 #elif defined(QGM8_PP_TY_Q8_0)
-bool qgm8_pp_decode_q8_0(uint d_bits, u16vec4 p, uint dst) {
+bool qgm8_pp_decode_q8_0(uint d_bits, u16vec4 p0, u16vec4 p1, uint dst) {
     const float d = glm53_h2f(d_bits);
-    const uint pw0 = pack32(p.xy) ^ 0x80808080u;
-    const uint pw1 = pack32(p.zw) ^ 0x80808080u;
-    const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
-    const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-    const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
-    const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-    const bf16vec4 b0 = bf16_native(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
-    const bf16vec4 b1 = bf16_native(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
-    qgm8_pp_w[dst + 0u] = b0.x; qgm8_pp_w[dst + 1u] = b0.y;
-    qgm8_pp_w[dst + 2u] = b0.z; qgm8_pp_w[dst + 3u] = b0.w;
-    qgm8_pp_w[dst + 4u] = b1.x; qgm8_pp_w[dst + 5u] = b1.y;
-    qgm8_pp_w[dst + 6u] = b1.z; qgm8_pp_w[dst + 7u] = b1.w;
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const u16vec4 p = (g == 0u) ? p0 : p1;
+        const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+        const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+        const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+        const bf16vec4 b0 = bf16_native(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        const bf16vec4 b1 = bf16_native(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+        qgm8_pp_w[dst + 8u * g + 0u] = b0.x; qgm8_pp_w[dst + 8u * g + 1u] = b0.y;
+        qgm8_pp_w[dst + 8u * g + 2u] = b0.z; qgm8_pp_w[dst + 8u * g + 3u] = b0.w;
+        qgm8_pp_w[dst + 8u * g + 4u] = b1.x; qgm8_pp_w[dst + 8u * g + 5u] = b1.y;
+        qgm8_pp_w[dst + 8u * g + 6u] = b1.z; qgm8_pp_w[dst + 8u * g + 7u] = b1.w;
+    }
     return (d_bits & 0x7fffu) > 0x5ffcu;
 }
 #endif
@@ -239,15 +245,18 @@ void main() {
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
 
-    // All 256 threads load+decode 64x32 W (8 weights/thr) AND load+stage 64x32 X (8 BF16s/thr).
-    const uint dr = tid >> 2u;
-    const uint kq = tid & 3u;
+    // sg 0..3 (tid < 128) load 64x32 W (16 weights/thr);
+    // sg 4..7 (tid >= 128) load 64x32 X (16 BF16s/thr).
+    const bool load_w = tid < 128u;
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
     const uint64_t W = arg(1) + uint64_t(n0) * uint64_t(row_bytes);
     const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
-    const uint w_dst = dr * QGM8_PP_STRIDE + 8u * kq;
+    const uint w_dst = dr * QGM8_PP_STRIDE + 16u * kh;
 
-    const uint xm = tid >> 2u;
-    const uint xk = (tid & 3u) * 8u;
+    const uint xtid = tid - 128u;
+    const uint xm = xtid >> 1u;
+    const uint xk = (xtid & 1u) * 16u;
     const uint64_t x_load = arg(0) + 2u * (uint64_t(m0 + min(xm, rows - 1u)) * uint64_t(ldx) + uint64_t(xk));
     const uint x_dst = xm * QGM8_PP_STRIDE + xk;
 
@@ -260,19 +269,22 @@ void main() {
 
     // Prologue: load and stage slice 0 into buffer 0.
     if (total_slices > 0u) {
+        if (load_w) {
 #if defined(QGM8_PP_TY_Q4_K)
-        const uvec4 hdr0 = U32x4(w_row).v[0];
-        const uvec2 q0 = U32x2RO(w_row + 16u + 8u * kq).v[0];
-        const uvec4 xv0 = U32x4(x_load).v[0];
-        local_ovf = qgm8_pp_decode_q4k(hdr0, q0, 0u, w_dst);
-        qgm8_pp_store_x8(xv0, x_dst);
+            const uvec4 hdr0 = U32x4(w_row).v[0];
+            const uvec4 q0 = U32x4(w_row + 16u + 16u * kh).v[0];
+            local_ovf = qgm8_pp_decode_q4k(hdr0, q0, 0u, w_dst);
 #elif defined(QGM8_PP_TY_Q8_0)
-        const uint db0 = uint(U16(w_row).v[0]);
-        const u16vec4 p0 = QgM8PpU16x4(w_row + 2u + 8u * kq).v[0];
-        const uvec4 xv0 = U32x4(x_load).v[0];
-        local_ovf = qgm8_pp_decode_q8_0(db0, p0, w_dst);
-        qgm8_pp_store_x8(xv0, x_dst);
+            const uint db0 = uint(U16(w_row).v[0]);
+            const u16vec4 p0 = QgM8PpU16x4(w_row + 2u + 16u * kh).v[0];
+            const u16vec4 p1 = QgM8PpU16x4(w_row + 10u + 16u * kh).v[0];
+            local_ovf = qgm8_pp_decode_q8_0(db0, p0, p1, w_dst);
 #endif
+        } else {
+            const uvec4 xv0 = U32x4(x_load).v[0];
+            const uvec4 xv1 = U32x4(x_load + 16u).v[0];
+            qgm8_pp_store_x16(xv0, xv1, x_dst);
+        }
     }
     barrier();
 
@@ -291,26 +303,34 @@ void main() {
         // 1. Issue independent global loads for slice s+1 before MMA.
 #if defined(QGM8_PP_TY_Q4_K)
         uvec4 nx_hdr;
-        uvec2 nx_q;
+        uvec4 nx_q;
         uint nx_j = 0u;
 #elif defined(QGM8_PP_TY_Q8_0)
         uint nx_dbits = 0u;
-        u16vec4 nx_p;
+        u16vec4 nx_p0;
+        u16vec4 nx_p1;
 #endif
-        uvec4 nx_xv;
+        uvec4 nx_xv0;
+        uvec4 nx_xv1;
 
         if (has_next) {
+            if (load_w) {
 #if defined(QGM8_PP_TY_Q4_K)
-            const uint64_t b = w_row + uint64_t(k_nxt >> 8u) * 144u;
-            nx_j = (k_nxt >> 5u) & 7u;
-            nx_hdr = U32x4(b).v[0];
-            nx_q = U32x2RO(b + 16u + 32u * (nx_j >> 1u) + 8u * kq).v[0];
+                const uint64_t b = w_row + uint64_t(k_nxt >> 8u) * 144u;
+                nx_j = (k_nxt >> 5u) & 7u;
+                nx_hdr = U32x4(b).v[0];
+                nx_q = U32x4(b + 16u + 32u * (nx_j >> 1u) + 16u * kh).v[0];
 #elif defined(QGM8_PP_TY_Q8_0)
-            const uint64_t b = w_row + uint64_t(k_nxt >> 5u) * 34u;
-            nx_dbits = uint(U16(b).v[0]);
-            nx_p = QgM8PpU16x4(b + 2u + 8u * kq).v[0];
+                const uint64_t b = w_row + uint64_t(k_nxt >> 5u) * 34u;
+                nx_dbits = uint(U16(b).v[0]);
+                nx_p0 = QgM8PpU16x4(b + 2u + 16u * kh).v[0];
+                nx_p1 = QgM8PpU16x4(b + 10u + 16u * kh).v[0];
 #endif
-            nx_xv = U32x4(x_load + 2u * uint64_t(k_nxt)).v[0];
+            } else {
+                const uint64_t xp = x_load + 2u * uint64_t(k_nxt);
+                nx_xv0 = U32x4(xp).v[0];
+                nx_xv1 = U32x4(xp + 16u).v[0];
+            }
         }
 
         // 2. Consume slice s from cur_off (32 8x8x8 MMAs/SG, 16 acc GPRs).
@@ -334,12 +354,15 @@ void main() {
 
         // 3. Dequantize and store slice s+1 into nxt_off.
         if (has_next) {
+            if (load_w) {
 #if defined(QGM8_PP_TY_Q4_K)
-            local_ovf = local_ovf || qgm8_pp_decode_q4k(nx_hdr, nx_q, nx_j, nxt_off + w_dst);
+                local_ovf = local_ovf || qgm8_pp_decode_q4k(nx_hdr, nx_q, nx_j, nxt_off + w_dst);
 #elif defined(QGM8_PP_TY_Q8_0)
-            local_ovf = local_ovf || qgm8_pp_decode_q8_0(nx_dbits, nx_p, nxt_off + w_dst);
+                local_ovf = local_ovf || qgm8_pp_decode_q8_0(nx_dbits, nx_p0, nx_p1, nxt_off + w_dst);
 #endif
-            qgm8_pp_store_x8(nx_xv, nxt_off + x_dst);
+            } else {
+                qgm8_pp_store_x16(nx_xv0, nx_xv1, nxt_off + x_dst);
+            }
         }
 
         // 4. Single barrier per slice (8 barriers per 256-K superblock).

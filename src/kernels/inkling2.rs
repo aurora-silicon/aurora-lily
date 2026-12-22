@@ -3168,9 +3168,13 @@ pub fn moe_grouped_sgemm_slotted(
     );
     let total_pairs = rows * k_exp;
     let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
+    // On Inkling-2-Mini-Q2 (M4), legacy 32M x 128N `sgemm_moe_*_m8` beats
+    // 32M x 64N `_t32` by ~15% on IQ2_S/IQ1_S/Q2_0 (94.3 vs 87.5 tok/s), while
+    // dense projections still gain 10-16% from `_t64`. Keep `_t32` opt-in here
+    // via `LILY_I2_M8_MOE_T32=1` (Gemma-4 keeps `_t32` on in `gemma4.rs`).
     let pingpong = can_m8
         && crate::kernels::glm53::m8_pingpong_enabled()
-        && total_pairs <= 36 * n_expert;
+        && std::env::var("LILY_I2_M8_MOE_T32").ok().as_deref() == Some("1");
     let gu_m8 = can_m8
         .then(|| {
             if pingpong { sgemm_moe_m8_t32_name(gate_up.ty) } else { None }
