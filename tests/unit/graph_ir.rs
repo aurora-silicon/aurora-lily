@@ -4607,3 +4607,633 @@ fn graph_model_kernel_context_and_served_id() {
         "graph_ir"
     );
 }
+
+#[test]
+fn generic_mtp_snapshot_omits_kv_and_preserves_hybrid_valid() {
+    use crate::engine::draft_vocab::DraftVocab;
+    use crate::graph_ir::runner::GenericMtpSnapshot;
+    use crate::spec::control::HybridDrafter;
+
+    let hidden = 256usize;
+    let pending_bytes = hidden * std::mem::size_of::<f32>();
+    let mut dv = DraftVocab::default();
+    dv.note(12, &[200_000]);
+
+    let snap_small = GenericMtpSnapshot {
+        pos: 0,
+        pending_h: vec![0u8; pending_bytes],
+        draft_vocab: dv.at(0),
+        mtp_valid: Some(true),
+    };
+    let snap_mid = GenericMtpSnapshot {
+        pos: 64,
+        pending_h: vec![1u8; pending_bytes],
+        draft_vocab: dv.at(64),
+        mtp_valid: Some(true),
+    };
+    let snap_large = GenericMtpSnapshot {
+        pos: 8192,
+        pending_h: vec![2u8; pending_bytes],
+        draft_vocab: dv.at(8192),
+        mtp_valid: Some(false),
+    };
+    // MTP KV is append-only and omitted from host snapshots, so bytes() is
+    // strictly O(hidden) and independent of sequence position.
+    assert_eq!(snap_small.bytes(), pending_bytes);
+    assert_eq!(snap_mid.bytes(), pending_bytes);
+    assert_eq!(snap_large.bytes(), pending_bytes);
+    assert_eq!(snap_small.mtp_valid, Some(true));
+    assert_eq!(snap_large.mtp_valid, Some(false));
+    assert!(!snap_small.draft_vocab.wide(12));
+    assert!(snap_mid.draft_vocab.wide(64));
+
+    // HybridDrafter::reset_for_generation preserves mtp_valid in both states.
+    let mut hybrid = HybridDrafter::new(128);
+    assert!(hybrid.mtp_valid());
+    hybrid.reset_for_generation();
+    assert!(hybrid.mtp_valid());
+
+    hybrid.invalidate_mtp();
+    assert!(!hybrid.mtp_valid());
+    hybrid.reset_for_generation();
+    assert!(!hybrid.mtp_valid());
+
+    hybrid.set_mtp_valid(snap_mid.mtp_valid.expect("mtp_valid"));
+    assert!(hybrid.mtp_valid());
+}
+
+#[test]
+fn plan_draft_limits_and_mtp_pairs_edge_cases() {
+    use crate::graph_ir::runner::{
+        MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS, draft_fits, mtp_pairs, plan_draft_limits,
+    };
+
+    // draft_fits reserves two verify rows plus one MTP catch-up row.
+    assert!(!draft_fits(62, 64));
+    assert!(!draft_fits(63, 64));
+    assert!(draft_fits(61, 64));
+
+    // Partial accept: accepted = 0, room abundant.
+    assert_eq!(mtp_pairs(10, 0, true, 64), (1, true));
+    assert_eq!(mtp_pairs(10, 0, false, 64), (0, false));
+    // Partial accept: accepted = 2 of 4 drafts.
+    assert_eq!(mtp_pairs(10, 2, true, 64), (3, true));
+    assert_eq!(mtp_pairs(10, 2, false, 64), (2, false));
+    // Full accept: accepted = 3 with plenty of room.
+    assert_eq!(mtp_pairs(10, 3, true, 64), (4, true));
+    assert_eq!(mtp_pairs(10, 3, false, 64), (3, false));
+    // Exact capacity boundary: pos0 = 60, capacity = 64 -> room = 3.
+    assert_eq!(mtp_pairs(60, 2, true, 64), (3, true));
+    assert_eq!(mtp_pairs(60, 3, true, 64), (3, false));
+    assert_eq!(mtp_pairs(60, 3, false, 64), (3, false));
+    // Past capacity boundary: pos0 + 1 >= capacity -> room = 0.
+    assert_eq!(mtp_pairs(63, 0, true, 64), (0, false));
+    assert_eq!(mtp_pairs(64, 1, false, 64), (0, false));
+
+    // plan_draft_limits: disabled, clamped to MTP_MAX_DRAFTS, narrow vs wide.
+    let huge_mem = 128u64 << 30;
+    assert_eq!(plan_draft_limits(false, 4, None, huge_mem), (0, 0));
+    assert_eq!(plan_draft_limits(true, 0, None, huge_mem), (0, 0));
+    assert_eq!(
+        plan_draft_limits(true, 4, None, huge_mem),
+        (4, WIDE_MAX_DRAFTS)
+    );
+    assert_eq!(
+        plan_draft_limits(true, 16, None, huge_mem),
+        (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
+    );
+    assert_eq!(plan_draft_limits(true, 4, Some(1u64 << 30), huge_mem), (4, 4));
+}
+
+enum SyntheticGgufMeta<'a> {
+    Str(&'a str),
+    U32(u32),
+    F32(f32),
+    BoolArray(&'a [bool]),
+}
+
+fn write_synthetic_gguf_with_meta(
+    dir: &Path,
+    filename: &str,
+    meta: &[(&str, SyntheticGgufMeta<'_>)],
+    tensors: &[(&str, Vec<u64>, u32, Vec<u8>)],
+) -> PathBuf {
+    let path = dir.join(filename);
+    let align = 32u64;
+    let mut out = Vec::<u8>::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+
+    for (key, val) in meta {
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        match val {
+            SyntheticGgufMeta::Str(s) => {
+                out.extend_from_slice(&8u32.to_le_bytes());
+                out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            SyntheticGgufMeta::U32(v) => {
+                out.extend_from_slice(&4u32.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            SyntheticGgufMeta::F32(v) => {
+                out.extend_from_slice(&6u32.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            SyntheticGgufMeta::BoolArray(vals) => {
+                out.extend_from_slice(&9u32.to_le_bytes());
+                out.extend_from_slice(&7u32.to_le_bytes());
+                out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                for &b in *vals {
+                    out.push(u8::from(b));
+                }
+            }
+        }
+    }
+
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cur = 0u64;
+    for (_, _, _, bytes) in tensors {
+        let pad = (align - (cur % align)) % align;
+        cur += pad;
+        offsets.push(cur);
+        cur += bytes.len() as u64;
+    }
+
+    for (i, (name, dims, ty_id, _)) in tensors.iter().enumerate() {
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&ty_id.to_le_bytes());
+        out.extend_from_slice(&offsets[i].to_le_bytes());
+    }
+    let pad = (align as usize - (out.len() % align as usize)) % align as usize;
+    out.resize(out.len() + pad, 0);
+    let data_start = out.len();
+    for (i, (_, _, _, bytes)) in tensors.iter().enumerate() {
+        let target = data_start + offsets[i] as usize;
+        if out.len() < target {
+            out.resize(target, 0);
+        }
+        out.extend_from_slice(bytes);
+    }
+    fs::write(&path, out).expect("write gguf with meta");
+    path
+}
+
+#[test]
+fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
+    use crate::engine::{
+        DecodeStateApi, Draw, LanguageModel, LoadOptions, Prefill, ScratchApi,
+        SnapshotApi, Speculation,
+    };
+    use crate::kernels::sample::SamplingParams;
+
+    let cfg = crate::qwen36::config::Config {
+        arch: crate::qwen36::config::ARCH_DENSE,
+        n_layer: 2,
+        hidden: 256,
+        vocab: 256,
+        rms_eps: 1e-5,
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 256,
+        rope_dim: 64,
+        rope_theta: 10_000.0,
+        n_expert: 0,
+        n_expert_used: 0,
+        ff_expert: 0,
+        ff_shared: 0,
+        ff_dense: 1024,
+        gdn_k_heads: 2,
+        gdn_v_heads: 2,
+        gdn_dim: 128,
+        gdn_conv: 4,
+        recurrent: vec![true, false],
+        context_length: 64,
+        eos: 2,
+        pad: 0,
+    };
+    let h = cfg.hidden as u64;
+    let vocab = cfg.vocab as u64;
+    let ff = cfg.ff_dense as u64;
+    let nq = cfg.n_head as u64;
+    let nkv = cfg.n_head_kv as u64;
+    let hd = cfg.head_dim as u64;
+    let kh = cfg.gdn_k_heads as u64;
+    let vh = cfg.gdn_v_heads as u64;
+    let gd = cfg.gdn_dim as u64;
+    let gc = cfg.gdn_conv as u64;
+    let qkv_dim = (2 * kh + vh) * gd;
+    let v_dim = vh * gd;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+
+    let trunk_meta = [
+        ("general.architecture", SyntheticGgufMeta::Str("qwen35")),
+        ("qwen35.block_count", SyntheticGgufMeta::U32(cfg.n_layer as u32)),
+        ("qwen35.embedding_length", SyntheticGgufMeta::U32(cfg.hidden as u32)),
+        (
+            "qwen35.attention.layer_norm_rms_epsilon",
+            SyntheticGgufMeta::F32(cfg.rms_eps),
+        ),
+        ("qwen35.attention.head_count", SyntheticGgufMeta::U32(cfg.n_head as u32)),
+        (
+            "qwen35.attention.head_count_kv",
+            SyntheticGgufMeta::U32(cfg.n_head_kv as u32),
+        ),
+        ("qwen35.attention.key_length", SyntheticGgufMeta::U32(cfg.head_dim as u32)),
+        (
+            "qwen35.attention.value_length",
+            SyntheticGgufMeta::U32(cfg.head_dim as u32),
+        ),
+        ("qwen35.rope.dimension_count", SyntheticGgufMeta::U32(cfg.rope_dim as u32)),
+        ("qwen35.rope.freq_base", SyntheticGgufMeta::F32(cfg.rope_theta)),
+        ("qwen35.feed_forward_length", SyntheticGgufMeta::U32(cfg.ff_dense as u32)),
+        ("qwen35.ssm.time_step_rank", SyntheticGgufMeta::U32(cfg.gdn_v_heads as u32)),
+        (
+            "qwen35.ssm.inner_size",
+            SyntheticGgufMeta::U32((cfg.gdn_v_heads * cfg.gdn_dim) as u32),
+        ),
+        ("qwen35.ssm.group_count", SyntheticGgufMeta::U32(cfg.gdn_k_heads as u32)),
+        ("qwen35.ssm.state_size", SyntheticGgufMeta::U32(cfg.gdn_dim as u32)),
+        ("qwen35.ssm.conv_kernel", SyntheticGgufMeta::U32(cfg.gdn_conv as u32)),
+        (
+            "qwen35.attention.recurrent_layers",
+            SyntheticGgufMeta::BoolArray(&[true, false]),
+        ),
+        ("qwen35.context_length", SyntheticGgufMeta::U32(cfg.context_length as u32)),
+        ("tokenizer.ggml.eos_token_id", SyntheticGgufMeta::U32(cfg.eos)),
+        ("tokenizer.ggml.padding_token_id", SyntheticGgufMeta::U32(cfg.pad)),
+    ];
+    let trunk_tensors = vec![
+        (
+            "token_embd.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 301),
+        ),
+        ("output_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "output.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 302),
+        ),
+        ("blk.0.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.0.attn_qkv.weight",
+            vec![h, qkv_dim],
+            bf16_id,
+            bf16_bytes((h * qkv_dim) as usize, 303),
+        ),
+        (
+            "blk.0.attn_gate.weight",
+            vec![h, v_dim],
+            bf16_id,
+            bf16_bytes((h * v_dim) as usize, 304),
+        ),
+        (
+            "blk.0.ssm_alpha.weight",
+            vec![h, vh],
+            bf16_id,
+            bf16_bytes((h * vh) as usize, 305),
+        ),
+        (
+            "blk.0.ssm_beta.weight",
+            vec![h, vh],
+            bf16_id,
+            bf16_bytes((h * vh) as usize, 306),
+        ),
+        (
+            "blk.0.ssm_out.weight",
+            vec![v_dim, h],
+            bf16_id,
+            bf16_bytes((v_dim * h) as usize, 307),
+        ),
+        (
+            "blk.0.ssm_conv1d.weight",
+            vec![gc, qkv_dim],
+            f32_id,
+            f32_bytes((gc * qkv_dim) as usize, 0.05),
+        ),
+        ("blk.0.ssm_a", vec![vh], f32_id, f32_bytes(vh as usize, -0.5)),
+        ("blk.0.ssm_dt.bias", vec![vh], f32_id, f32_bytes(vh as usize, 0.1)),
+        ("blk.0.ssm_norm.weight", vec![gd], f32_id, f32_bytes(gd as usize, 1.0)),
+        (
+            "blk.0.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.0.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 308),
+        ),
+        (
+            "blk.0.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 309),
+        ),
+        (
+            "blk.0.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 310),
+        ),
+        ("blk.1.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.1.attn_q.weight",
+            vec![h, 2 * nq * hd],
+            bf16_id,
+            bf16_bytes((h * 2 * nq * hd) as usize, 311),
+        ),
+        (
+            "blk.1.attn_k.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 312),
+        ),
+        (
+            "blk.1.attn_v.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 313),
+        ),
+        ("blk.1.attn_q_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        ("blk.1.attn_k_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        (
+            "blk.1.attn_output.weight",
+            vec![nq * hd, h],
+            bf16_id,
+            bf16_bytes((nq * hd * h) as usize, 314),
+        ),
+        (
+            "blk.1.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.1.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 315),
+        ),
+        (
+            "blk.1.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 316),
+        ),
+        (
+            "blk.1.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 317),
+        ),
+    ];
+
+    let mtp_meta = [
+        ("general.architecture", SyntheticGgufMeta::Str("qwen35")),
+        ("qwen35.block_count", SyntheticGgufMeta::U32(3)),
+        ("qwen35.nextn_predict_layers", SyntheticGgufMeta::U32(1)),
+        ("qwen35.embedding_length", SyntheticGgufMeta::U32(cfg.hidden as u32)),
+    ];
+    let mtp_tensors = vec![
+        ("blk.2.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.2.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.2.attn_q.weight",
+            vec![h, 2 * nq * hd],
+            bf16_id,
+            bf16_bytes((h * 2 * nq * hd) as usize, 401),
+        ),
+        (
+            "blk.2.attn_k.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 402),
+        ),
+        (
+            "blk.2.attn_v.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 403),
+        ),
+        ("blk.2.attn_q_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        ("blk.2.attn_k_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        (
+            "blk.2.attn_output.weight",
+            vec![nq * hd, h],
+            bf16_id,
+            bf16_bytes((nq * hd * h) as usize, 404),
+        ),
+        (
+            "blk.2.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 405),
+        ),
+        (
+            "blk.2.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 406),
+        ),
+        (
+            "blk.2.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 407),
+        ),
+        (
+            "blk.2.nextn.eh_proj.weight",
+            vec![2 * h, h],
+            bf16_id,
+            bf16_bytes((2 * h * h) as usize, 408),
+        ),
+        ("blk.2.nextn.enorm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        ("blk.2.nextn.hnorm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.2.nextn.shared_head_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+    ];
+
+    let tmp = TempDir::new("mtp-gdn-hybrid");
+    let gguf_path = write_synthetic_gguf_with_meta(
+        tmp.path(),
+        "model.gguf",
+        &trunk_meta,
+        &trunk_tensors,
+    );
+    let _mtp_path = write_synthetic_gguf_with_meta(
+        tmp.path(),
+        "mtp-test.gguf",
+        &mtp_meta,
+        &mtp_tensors,
+    );
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open trunk gguf");
+    let spec = qwen36_spec_from_gguf(&gguf, &cfg);
+    validate_spec_gguf(&spec, &gguf).unwrap_or_else(|r| {
+        panic!("GDN hybrid MTP validation failed:\n{}", r.to_repair_prompt())
+    });
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec json"),
+    )
+    .expect("write lily-graph.json");
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let opts = LoadOptions { mtp_drafts: 3, ..LoadOptions::default() };
+    let model = GraphModel::load_locked(&ctx, tmp.path(), &opts, || Ok(()))
+        .expect("load GDN hybrid GraphModel with MTP");
+    assert_eq!(model.max_drafts(), 3);
+
+    let greedy = SamplingParams::greedy();
+    let mut state = model.new_state(&ctx, 32).expect("new_state");
+    let mut scratch = model.new_scratch_with_capacity(&ctx, 32).expect("new_scratch");
+    // Finding E: self_gating_drafts must be false when drafting with MTP.
+    assert!(!model.self_gating_drafts(&state, 3));
+
+    // Blocker A regression: warm_up sequence (prefill -> plain decode -> draft_initial).
+    scratch.begin_request();
+    model
+        .prefill(&ctx, &mut state, &mut scratch, &[1, 2], Some(Draw { params: &greedy, step: 0 }))
+        .expect("warm_up prefill");
+    let mut tok = scratch.next_token().view(0, &[1]).expect("tok").to_u32().expect("u32")[0];
+    for (step, slot) in [(1usize, 0usize), (2, 1)] {
+        crate::engine::submit_decode(
+            &model,
+            &ctx,
+            &mut state,
+            &mut scratch,
+            slot,
+            tok,
+            Draw { params: &greedy, step },
+        )
+        .expect("plain decode")
+        .wait()
+        .expect("wait plain decode");
+        tok = scratch.next_token().view(1 - slot, &[1]).expect("tok").to_u32().expect("u32")[0];
+    }
+    let warm_drafts = model
+        .draft_initial(&ctx, &mut state, &mut scratch, tok, 3, &greedy, 3)
+        .expect("draft_initial after plain decode must not abort");
+    assert!(warm_drafts.iter().all(|&t| (t as usize) < cfg.vocab));
+
+    // Compute plain-decode greedy baseline tokens [b0, b1, b2, b3, b4] from [1, 2, 3, 4].
+    let prompt = [1u32, 2, 3, 4];
+    let mut base_state = model.new_state(&ctx, 32).expect("base_state");
+    scratch.begin_request();
+    model
+        .prefill(&ctx, &mut base_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .expect("baseline prefill");
+    let mut baseline = Vec::with_capacity(5);
+    let mut cur = scratch.next_token().view(0, &[1]).expect("b0").to_u32().expect("u32")[0];
+    baseline.push(cur);
+    for step in 1..5 {
+        let slot_in = (step - 1) & 1;
+        crate::engine::submit_decode(
+            &model,
+            &ctx,
+            &mut base_state,
+            &mut scratch,
+            slot_in,
+            cur,
+            Draw { params: &greedy, step },
+        )
+        .expect("baseline decode")
+        .wait()
+        .expect("wait baseline decode");
+        cur = scratch
+            .next_token()
+            .view(1 - slot_in, &[1])
+            .expect("bi")
+            .to_u32()
+            .expect("u32")[0];
+        baseline.push(cur);
+    }
+
+    // Blocker B regression (partial accept: accepted = 0 < drafts.len()).
+    let mut partial_state = model.new_state(&ctx, 32).expect("partial_state");
+    scratch.begin_request();
+    model
+        .prefill(&ctx, &mut partial_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .expect("partial prefill");
+    let snap_at_4 = partial_state.snapshot(&ctx).expect("snapshot at pos 4");
+    let _ = model
+        .draft_initial(&ctx, &mut partial_state, &mut scratch, baseline[0], 3, &greedy, 1)
+        .expect("partial draft_initial");
+    let wrong0 = (baseline[1] + 1) % cfg.vocab as u32;
+    let wrong1 = (baseline[2] + 1) % cfg.vocab as u32;
+    let (draws, pending) = model
+        .verify(&ctx, &mut partial_state, &mut scratch, baseline[0], &[wrong0, wrong1], &greedy, 1, 3)
+        .expect("partial verify");
+    assert_eq!(draws[0], baseline[1]);
+    let _ = model
+        .finish_speculation(&ctx, &mut partial_state, &mut scratch, 0, true, pending)
+        .expect("partial finish_speculation");
+    // Follow-up verify runs with folded MTP catch-up (ms.pos == state.pos() + 1).
+    let (draws2, pending2) = model
+        .verify(&ctx, &mut partial_state, &mut scratch, baseline[1], &[baseline[2]], &greedy, 2, 3)
+        .expect("partial follow-up folded verify");
+    assert_eq!(draws2[0], baseline[2]);
+    assert_eq!(draws2[1], baseline[3]);
+    let _ = model
+        .finish_speculation(&ctx, &mut partial_state, &mut scratch, 1, false, pending2)
+        .expect("partial follow-up finish");
+
+    // Blocker B regression (full accept: accepted == drafts.len()).
+    let mut full_state = model.new_state(&ctx, 32).expect("full_state");
+    scratch.begin_request();
+    model
+        .prefill(&ctx, &mut full_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .expect("full prefill");
+    let _ = model
+        .draft_initial(&ctx, &mut full_state, &mut scratch, baseline[0], 3, &greedy, 1)
+        .expect("full draft_initial");
+    let (fdraws, fpending) = model
+        .verify(&ctx, &mut full_state, &mut scratch, baseline[0], &[baseline[1], baseline[2]], &greedy, 1, 3)
+        .expect("full verify");
+    assert_eq!(fdraws[0], baseline[1]);
+    assert_eq!(fdraws[1], baseline[2]);
+    assert_eq!(fdraws[2], baseline[3]);
+    let _ = model
+        .finish_speculation(&ctx, &mut full_state, &mut scratch, 2, true, fpending)
+        .expect("full finish_speculation");
+    // Follow-up 1-row verify exercises folded catch-up on rows == 1 after full accept.
+    let (fdraws2, fpending2) = model
+        .verify(&ctx, &mut full_state, &mut scratch, baseline[3], &[], &greedy, 4, 3)
+        .expect("full follow-up folded verify");
+    assert_eq!(fdraws2[0], baseline[4]);
+    let _ = model
+        .finish_speculation(&ctx, &mut full_state, &mut scratch, 0, false, fpending2)
+        .expect("full follow-up finish");
+
+    // Finding C regression: snapshot size is independent of sequence position.
+    let snap_at_8 = full_state.snapshot(&ctx).expect("snapshot at pos 8");
+    assert_eq!(snap_at_4.bytes(), snap_at_8.bytes());
+    full_state.restore(&ctx, &snap_at_4).expect("restore snap_at_4");
+    let restored_drafts = model
+        .draft_initial(&ctx, &mut full_state, &mut scratch, baseline[0], 3, &greedy, 1)
+        .expect("draft_initial after restore");
+    assert!(restored_drafts.iter().all(|&t| (t as usize) < cfg.vocab));
+}

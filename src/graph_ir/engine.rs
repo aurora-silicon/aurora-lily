@@ -654,7 +654,7 @@ impl DecodeStateApi for GraphState {
                 core.restore(ctx, snap_core)?;
                 spec.restore(ctx, dflash2.as_deref())?;
                 if let Some(m) = mtp {
-                    spec.restore_mtp(ctx, Some(m))?;
+                    spec.restore_mtp(Some(m))?;
                 } else if let Some(pending) = mtp_pending {
                     ensure!(
                         spec.mtp_state().is_some(),
@@ -662,7 +662,7 @@ impl DecodeStateApi for GraphState {
                     );
                     spec.restore_mtp_pending(snap_core.pos(), pending)?;
                 } else {
-                    spec.restore_mtp(ctx, None)?;
+                    spec.restore_mtp(None)?;
                 }
                 Ok(())
             }
@@ -1337,9 +1337,10 @@ impl Speculation for GraphModel {
 
     fn self_gating_drafts(&self, state: &GraphState, drafts: usize) -> bool {
         match (&self.backend, &state.inner) {
-            (GraphBackend::Generic(graph), GraphStateInner::Generic { .. }) => {
-                graph.self_gating_drafts(drafts)
-            }
+            (
+                GraphBackend::Generic(graph),
+                GraphStateInner::Generic { spec, .. },
+            ) => graph.self_gating_drafts(spec, drafts),
             (GraphBackend::Glimmer(exec), GraphStateInner::Glimmer(st)) => {
                 exec.self_gating_drafts(st, drafts)
             }
@@ -1814,11 +1815,9 @@ impl GraphModel {
                 let logits_view = core.logits.view(0, &[1, vocab])?;
                 if graph.has_mtp() {
                     if let Some(d) = draw {
-                        if tokens.len() > 1 {
-                            let prefix = &tokens[..tokens.len() - 1];
-                            let mut fed = 0usize;
-                            while fed < prefix.len() {
-                                let chunk_len = (prefix.len() - fed).min(chunk_cap);
+                        let mut fed = 0usize;
+                        prefill::chunks(tokens, chunk_cap, stop, |chunk, last| {
+                            if !last {
                                 fed += graph.prefill_mtp(
                                     ctx,
                                     st,
@@ -1826,82 +1825,98 @@ impl GraphModel {
                                     &logits_view,
                                     spec_state,
                                     spec_sc,
-                                    &prefix[fed..fed + chunk_len],
+                                    chunk,
                                     &|| false,
                                 )?;
+                                return Ok(());
                             }
-                        }
-                        let last_tok = tokens[tokens.len() - 1];
-                        let pos0 = st.pos();
-                        let h = graph.spec.dims.hidden_size;
-                        spec_state.note_input(pos0, &[last_tok]);
-                        spec_state.ensure_capacity(ctx, graph, pos0 + 1, pos0)?;
-                        let m = spec_state.mtp_state().context("missing MTP state")?;
-                        spec_sc
-                            .mtp_hbuf()
-                            .view(0, &[h])?
-                            .write_bytes(m.pending_h.contents())?;
-                        let tok_v = spec_sc.tokens.view(0, &[1])?;
-                        tok_v.write_bytes(bytemuck::cast_slice(&[last_tok]))?;
-                        let df_aux = spec_sc
-                            .dflash2_aux_prefill()
-                            .map(|t| (t, 0usize, 1usize));
-                        let mut pass = None;
-                        let runs = [SessionRun { state: st, pos: pos0, len: 1 }];
-                        graph.forward_layout_pass_with_mtp(
-                            ctx,
-                            &mut pass,
-                            None,
-                            &runs,
-                            exec,
-                            None,
-                            Some(&[last_tok]),
-                            &logits_view,
-                            LogitsMode::Last,
-                            None,
-                            df_aux,
-                            None,
-                            Some(spec_sc.mtp_hidden_norm()),
-                        )?;
-                        if graph.has_dflash2() {
-                            let p = open_pass(ctx, &mut pass)?;
-                            graph.materialize_dflash2_prefill(
-                                ctx, p, spec_state, spec_sc, pos0, 1,
+                            let chunk_len = chunk.len();
+                            let pos0 = st.pos();
+                            let h = graph.spec.dims.hidden_size;
+                            spec_state.note_input(pos0, chunk);
+                            spec_state.ensure_capacity(
+                                ctx,
+                                graph,
+                                pos0 + chunk_len,
+                                pos0,
                             )?;
-                        }
-                        let ms = spec_state.mtp_state().context("missing MTP state")?;
-                        graph.encode_mtp_prompt(
-                            ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0, 1,
-                        )?;
-                        let p = open_pass(ctx, &mut pass)?;
-                        sample_f32(
-                            ctx,
-                            p,
-                            &core.logits,
-                            &core.sampler,
-                            d.params,
-                            d.step,
-                            &core.next_token.view(0, &[1])?,
-                        )?;
-                        flush_pass(&mut pass)?;
-                        if let Some(ms) = spec_state.mtp_state_mut() {
-                            let last_bf = spec_sc.mtp_hidden_norm().view(0, &[h])?;
-                            let last_f32: Vec<f32> =
-                                bytemuck::cast_slice::<u8, half::bf16>(
-                                    last_bf.contents(),
-                                )
-                                .iter()
-                                .map(|v| v.to_f32())
-                                .collect();
-                            ms.pending_h
-                                .write_bytes(bytemuck::cast_slice(&last_f32))?;
-                            ms.pos = pos0 + 1;
-                        }
-                        if let Some(hybrid) = spec_state.hybrid_mut() {
-                            hybrid.reset_for_generation();
-                        }
-                        st.advance(1);
-                        return Ok(tokens.len());
+                            let m = spec_state
+                                .mtp_state()
+                                .context("missing MTP state")?;
+                            spec_sc
+                                .mtp_hbuf()
+                                .view(0, &[h])?
+                                .write_bytes(m.pending_h.contents())?;
+                            let tok_v = spec_sc.mtp_tokens_buf().view(0, &[chunk_len])?;
+                            tok_v.write_bytes(bytemuck::cast_slice(chunk))?;
+                            let df_aux = spec_sc
+                                .dflash2_aux_prefill()
+                                .map(|t| (t, 0usize, chunk_len));
+                            let mut pass = None;
+                            let runs =
+                                [SessionRun { state: st, pos: pos0, len: chunk_len }];
+                            graph.forward_layout_pass_with_mtp(
+                                ctx,
+                                &mut pass,
+                                None,
+                                &runs,
+                                exec,
+                                None,
+                                Some(chunk),
+                                &logits_view,
+                                LogitsMode::Last,
+                                None,
+                                df_aux,
+                                None,
+                                Some(spec_sc.mtp_hidden_norm()),
+                            )?;
+                            if graph.has_dflash2() {
+                                let p = open_pass(ctx, &mut pass)?;
+                                graph.materialize_dflash2_prefill(
+                                    ctx, p, spec_state, spec_sc, pos0, chunk_len,
+                                )?;
+                            }
+                            let ms = spec_state
+                                .mtp_state()
+                                .context("missing MTP state")?;
+                            graph.encode_mtp_prompt(
+                                ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0,
+                                chunk_len,
+                            )?;
+                            let p = open_pass(ctx, &mut pass)?;
+                            sample_f32(
+                                ctx,
+                                p,
+                                &core.logits,
+                                &core.sampler,
+                                d.params,
+                                d.step,
+                                &core.next_token.view(0, &[1])?,
+                            )?;
+                            flush_pass(&mut pass)?;
+                            if let Some(ms) = spec_state.mtp_state_mut() {
+                                let last_bf = spec_sc
+                                    .mtp_hidden_norm()
+                                    .view((chunk_len - 1) * h, &[h])?;
+                                let last_f32: Vec<f32> =
+                                    bytemuck::cast_slice::<u8, half::bf16>(
+                                        last_bf.contents(),
+                                    )
+                                    .iter()
+                                    .map(|v| v.to_f32())
+                                    .collect();
+                                ms.pending_h
+                                    .write_bytes(bytemuck::cast_slice(&last_f32))?;
+                                ms.pos = pos0 + chunk_len;
+                            }
+                            if let Some(hybrid) = spec_state.hybrid_mut() {
+                                hybrid.reset_for_generation();
+                            }
+                            st.advance(chunk_len);
+                            fed += chunk_len;
+                            Ok(())
+                        })?;
+                        return Ok(fed);
                     }
                     let mut fed = 0usize;
                     while fed < tokens.len() {
@@ -2517,6 +2532,12 @@ impl rows::DeviceGraph for GraphModel {
                 )
             }
             _ => bail!("graph_ir backend/scratch mismatch during encode_batch"),
+        }
+    }
+
+    fn note_input(state: &mut Self::State, pos: usize, token: u32) {
+        if let GraphStateInner::Generic { spec, .. } = &mut state.inner {
+            spec.note_input(pos, &[token]);
         }
     }
 }
@@ -3377,10 +3398,11 @@ impl Scheduling for GraphModel {
             ) => {
                 let next = state.pos() + 1;
                 state.ensure_capacity(ctx, next)?;
-                let GraphStateInner::Generic { core: st, .. } = &mut state.inner
+                let GraphStateInner::Generic { core: st, spec } = &mut state.inner
                 else {
                     bail!("graph_ir backend/state/scratch mismatch during decode step");
                 };
+                spec.note_input(st.pos(), &[token]);
                 exec.borrow_mut().ensure_splits(ctx, graph, st.capacity())?;
                 let exec_ref = exec.borrow();
                 let logits_view = core.logits.view(0, &[1, vocab])?;
@@ -4039,6 +4061,11 @@ impl GraphModel {
                     Ok(Self::from_inkling2(exec, validated.spec))
                 }
                 _ => {
+                    ensure!(
+                        options.mmproj.is_none(),
+                        "--mmproj is not supported for lily-graph.json checkpoints ({})",
+                        dir.display()
+                    );
                     let graph = LoadedGraph::load_gguf_with_options(
                         ctx,
                         &gguf_path,
@@ -4049,6 +4076,11 @@ impl GraphModel {
                 }
             };
         }
+        ensure!(
+            options.mmproj.is_none(),
+            "--mmproj is not supported for lily-graph.json checkpoints ({})",
+            dir.display()
+        );
         ensure!(
             options.loop_sidecar.is_none(),
             "--loop-sidecar is only supported for Qwen4 checkpoints"
@@ -4247,7 +4279,8 @@ impl LanguageModel for GraphModel {
                 let plans = graph.state_plans();
                 let mut core = UnifiedState::new(ctx, &plans, cap, self.max_seq, false)?;
                 core.set_cached_states(graph.cached_states());
-                let spec = GraphSpecState::new_with_capacity(ctx, graph, cap)?;
+                let spec =
+                    GraphSpecState::new_with_capacity(ctx, graph, cap, self.max_seq)?;
                 GraphStateInner::Generic { core, spec }
             }
             GraphBackend::Gemma4(exec) => {
@@ -4342,13 +4375,25 @@ impl LanguageModel for GraphModel {
     ) -> Result<()> {
         let vocab = self.vocab_size();
         ensure!((token as usize) < vocab, "token id {token} out of vocab {vocab}");
-        if let GraphBackend::Qwen4Exp(exec) = &self.backend {
-            let (GraphStateInner::Qwen4Exp(st), GraphScratchInner::Qwen4Exp(b)) =
-                (&mut state.inner, &scratch.inner)
-            else {
+        match (&self.backend, &mut state.inner, &scratch.inner) {
+            (
+                GraphBackend::Generic(_),
+                GraphStateInner::Generic { core, spec },
+                GraphScratchInner::Generic { .. },
+            ) => {
+                spec.note_input(core.pos(), &[token]);
+            }
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(b),
+            ) => {
+                exec.prepare_step_inputs(st, &b.scratch, token)?;
+            }
+            (GraphBackend::Qwen4Exp(_), _, _) => {
                 bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
-            };
-            exec.prepare_step_inputs(st, &b.scratch, token)?;
+            }
+            _ => {}
         }
         Ok(())
     }

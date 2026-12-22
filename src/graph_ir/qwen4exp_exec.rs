@@ -49,7 +49,8 @@ use crate::dflash2::{
 use crate::engine::batch::StepSync;
 use crate::engine::cache::blit_tensors;
 use crate::engine::draft_vocab::{
-    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
+    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, in_narrow_head,
+    narrow_head_env,
 };
 use crate::engine::media::{ImageEmbeds, VisionInput};
 use crate::engine::memory::{
@@ -148,6 +149,7 @@ use crate::qwen4exp::config::{
     CheckpointLayout, GateAct, LayerType, OMLX_VISION_PREFIX, PleConfig, Q8Group,
     Qwen4ExpConfig, StoragePolicy, VISION_PREFIX, checkpoint_identity,
 };
+use crate::qwen4exp::embed::PagedEmbed;
 use crate::qwen4exp::gguf::{
     ARCH as QWEN4EXP_GGUF_ARCH, config_from_gguf, gguf_identity, resolve_mmproj,
     resolve_ngram_source, validate_schema, vision_config_from_mmproj,
@@ -446,6 +448,7 @@ fn probe_ane_driver_key() -> Option<String> {
 fn prefill_pipeline_scratch_budget_bytes(
     cfg: &Qwen4ExpConfig,
     prefill_chunk: usize,
+    embed_paged: bool,
 ) -> u64 {
     let m = prefill_chunk as u64;
     let h = cfg.hidden_size as u64;
@@ -460,6 +463,7 @@ fn prefill_pipeline_scratch_budget_bytes(
     let u32_b = DType::U32.size() as u64;
 
     let ids = m.saturating_mul(u32_b);
+    let x = if embed_paged { m.saturating_mul(h).saturating_mul(bf16_b) } else { 0 };
     let per_tok_bf16 =
         w.saturating_add(h).saturating_add(g).saturating_add(h).saturating_add(gated_w);
     let rows_bf16 = m.saturating_mul(per_tok_bf16).saturating_mul(bf16_b);
@@ -469,7 +473,10 @@ fn prefill_pipeline_scratch_budget_bytes(
         let ple_ids = m.saturating_mul(p.ngram_heads() as u64).saturating_mul(u32_b);
         conv.saturating_add(ple_ids)
     });
-    ids.saturating_add(rows_bf16).saturating_add(mid_conv).saturating_add(ple_extra)
+    ids.saturating_add(x)
+        .saturating_add(rows_bf16)
+        .saturating_add(mid_conv)
+        .saturating_add(ple_extra)
 }
 
 fn memory_reserve(ram: u64) -> u64 {
@@ -490,10 +497,22 @@ fn gguf_scratch_reserve(config: &Qwen4ExpConfig, has_matrix_units: bool) -> u64 
     }
 }
 
+const EMBED_TYPES: &[GgmlType] = &[
+    GgmlType::Bf16,
+    GgmlType::Q8_0,
+    GgmlType::Q6K,
+    GgmlType::Q5K,
+    GgmlType::Q4K,
+    GgmlType::Iq4Nl,
+];
+
 fn gguf_resident_bytes(
     g: &Gguf,
     config: &Qwen4ExpConfig,
     first_unused: usize,
+    embed_name: &str,
+    paged_embed: bool,
+    loads_draft_embed: bool,
 ) -> u64 {
     let trunk = config.num_hidden_layers;
     let dv = config.linear_value_head_dim;
@@ -509,6 +528,14 @@ fn gguf_resident_bytes(
         if blk.is_some_and(|il| il < trunk)
             && GGUF_REGION_NAMES.iter().any(|s| t.name.ends_with(s))
         {
+            continue;
+        }
+        if paged_embed && t.name == embed_name {
+            if loads_draft_embed {
+                let kept = DRAFT_LOW_ROWS
+                    + config.vocab_size.saturating_sub(DRAFT_SPECIAL_FROM);
+                bytes += (kept * t.row_bytes()) as u64;
+            }
             continue;
         }
         if t.name.ends_with("ssm_out.weight") && !dv.is_multiple_of(t.ty.block_values())
@@ -3675,6 +3702,7 @@ impl SpecScratch {
 struct PrefillPipelineScratch {
     m: usize,
     ids: Tensor,
+    x: Option<Tensor>,
     hyper: Tensor,
     hc_mixed: Tensor,
     hc_inj: Tensor,
@@ -3691,6 +3719,7 @@ impl PrefillPipelineScratch {
         ctx: &MetalContext,
         cfg: &Qwen4ExpConfig,
         capacity: usize,
+        embed_paged: bool,
         ple_table: Option<&NgramTable>,
     ) -> Result<Self> {
         ensure!(capacity > 0, "prefill pipeline scratch capacity must be nonzero");
@@ -3717,6 +3746,7 @@ impl PrefillPipelineScratch {
         Ok(Self {
             m,
             ids: Tensor::zeros(ctx, &[m], DType::U32)?,
+            x: embed_paged.then(|| Tensor::zeros(ctx, &[m, h], bf)).transpose()?,
             hyper: Tensor::zeros(ctx, &[m, cfg.hc_width()], bf)?,
             hc_mixed: Tensor::zeros(ctx, &[m, h], bf)?,
             hc_inj: Tensor::zeros(ctx, &[m, g], bf)?,
@@ -3745,6 +3775,12 @@ impl PrefillPipelineScratch {
         let mut ps_b = capacity.rows(m)?;
         ps_b.ids = prefix_rows(&self.ids, m)?;
         ps_b.ids.write_bytes(bytemuck::cast_slice(tokens_b))?;
+        if let Some(x_b) = &self.x {
+            ps_b.x = prefix_rows(x_b, m)?;
+            if let Some(e) = &capacity.embed {
+                e.fill(tokens_b, &ps_b.x)?;
+            }
+        }
         ps_b.hyper = prefix_rows(&self.hyper, m)?;
         ps_b.hc.mixed = prefix_rows(&self.hc_mixed, m)?;
         ps_b.hc.inj = prefix_rows(&self.hc_inj, m)?;
@@ -3805,6 +3841,7 @@ struct PrefillScratch {
     kv_staging: Option<[Tensor; 2]>,
     #[cfg(target_os = "linux")]
     attn_rows_split: Tensor,
+    embed: Option<Arc<PagedEmbed>>,
     loop_prefill: Option<LoopPrefillScratch>,
 }
 
@@ -3819,6 +3856,7 @@ impl PrefillScratch {
         with_mtp: bool,
         kv_format: KvFormat,
         double_staging: bool,
+        embed: Option<Arc<PagedEmbed>>,
         loop_sidecar: Option<&LoopSidecarWeights>,
     ) -> Result<Self> {
         ensure!(capacity > 0, "prefill scratch capacity must be nonzero");
@@ -3918,6 +3956,7 @@ impl PrefillScratch {
                 }],
                 DType::F32,
             )?,
+            embed,
             loop_prefill: loop_sidecar
                 .filter(|sc| sc.num_passes > 1)
                 .map(|sc| LoopPrefillScratch::new(ctx, cfg, sc, kv_format, m))
@@ -4001,6 +4040,7 @@ impl PrefillScratch {
             attn_rows_split: self
                 .attn_rows_split
                 .view(0, self.attn_rows_split.shape())?,
+            embed: self.embed.clone(),
             loop_prefill: self
                 .loop_prefill
                 .as_ref()
@@ -4012,6 +4052,9 @@ impl PrefillScratch {
     fn chunk(&self, tokens: &[u32]) -> Result<Self> {
         let view = self.rows(tokens.len())?;
         view.ids.write_bytes(bytemuck::cast_slice(tokens))?;
+        if let Some(e) = &self.embed {
+            e.fill(tokens, &view.x)?;
+        }
         Ok(view)
     }
 }
@@ -4019,6 +4062,7 @@ impl PrefillScratch {
 /// Reusable per-step decode and prefill intermediates for [`Qwen4ExpGraphExec`].
 pub(crate) struct Qwen4ExpGraphScratch {
     pub(crate) sync: StepSync,
+    embed_row: Option<Tensor>,
     x: Tensor,
     hyper: Tensor,
     hc: HcScratch,
@@ -4118,6 +4162,11 @@ impl Qwen4ExpGraphScratch {
         };
         let mut scratch = Self {
             sync: StepSync::new(ctx)?,
+            embed_row: exec
+                .embed_paged
+                .as_ref()
+                .map(|_| Tensor::zeros(ctx, &[h], bf))
+                .transpose()?,
             x: Tensor::zeros(ctx, &[h], bf)?,
             hyper: Tensor::zeros(ctx, &[wide], bf)?,
             hc: HcScratch::new(ctx, cfg, 1)?,
@@ -4206,6 +4255,7 @@ impl Qwen4ExpGraphScratch {
                 exec.mtp.is_some(),
                 exec.kv_format,
                 true,
+                exec.embed_paged.clone(),
                 exec.loop_sidecar.as_deref(),
             )?);
             #[cfg(target_os = "linux")]
@@ -4219,6 +4269,7 @@ impl Qwen4ExpGraphScratch {
                     ctx,
                     &exec.cfg,
                     target,
+                    exec.embed_paged.is_some(),
                     exec.ple_table(),
                 )?);
             }
@@ -4237,6 +4288,7 @@ impl Qwen4ExpGraphScratch {
                     ctx,
                     &exec.cfg,
                     cap_m,
+                    exec.embed_paged.is_some(),
                     exec.ple_table(),
                 )?);
             }
@@ -4311,6 +4363,7 @@ impl Qwen4ExpGraphBatchScratch {
             exec.mtp.is_some(),
             exec.kv_format,
             false,
+            None,
             exec.loop_sidecar.as_deref(),
         )?;
         // Qwen4Exp ping-pongs between `next_token[0]` and `next_token[1]` during
@@ -4393,6 +4446,7 @@ pub(crate) struct Qwen4ExpGraphExec {
     mapped: Option<Mapped>,
     weight_buffers: Vec<Buffer>,
     embed_tokens: LinearWeights,
+    embed_paged: Option<Arc<PagedEmbed>>,
     lm_head: LinearWeights,
     final_mixer: HcW,
     layers: Vec<LayerW>,
@@ -4747,26 +4801,49 @@ impl Qwen4ExpGraphExec {
                     .sum()
             })
             .unwrap_or(0);
+        let embed_name = resolve_name_or_default(
+            gguf,
+            &spec.embeddings.embed_tokens,
+            "token_embd.weight",
+        );
+        let head_spec = spec.embeddings.lm_head.as_deref().unwrap_or("output.weight");
+        let head_name = resolve_name_or_default(gguf, head_spec, "output.weight");
+        let loads_draft_embed = load_mtp || dflash2_budget.is_some();
+        let paged = effective_limit.is_some()
+            && cfg.vocab_size == QWEN38_VOCAB
+            && std::env::var("LILY_EMBED_PAGED").map_or(true, |v| v != "0");
+
         let loop_kv_format = options.session_context.map_or(kv_format, |s| s.kv_format);
         let loop_sidecar_reserve =
             loop_sidecar_budget_bytes(&cfg, loop_core, 512, loop_kv_format);
         let base_scratch_reserve = gguf_scratch_reserve(&cfg, ctx.matrix_units())
             .saturating_add(loop_sidecar_reserve);
-        let base_resident_bytes = gguf_resident_bytes(gguf, &cfg, first_unused)
-            .saturating_add(repack_q8_bytes)
-            .saturating_add(vision_bytes)
-            .saturating_add(dflash2_fixed_bytes);
+        let base_resident_bytes = gguf_resident_bytes(
+            gguf,
+            &cfg,
+            first_unused,
+            &embed_name,
+            paged,
+            loads_draft_embed,
+        )
+        .saturating_add(repack_q8_bytes)
+        .saturating_add(vision_bytes)
+        .saturating_add(dflash2_fixed_bytes);
 
         #[cfg(target_os = "linux")]
         let ane_auto = std::env::var_os("LILY_ANE_PREFILL").is_none();
         #[cfg(target_os = "linux")]
         let ane_driver_key = probe_ane_driver_key();
         #[cfg(target_os = "linux")]
-        let mut ane_prefill = {
+        let mut ane_prefill = if loop_core.is_some() {
+            // Looped prefill (`num_passes > 1`) skips ANE prefill, so do not
+            // load or reserve memory for unused ANE programs.
+            None
+        } else {
             let max_ane_bytes = if let Some(limit) = effective_limit {
                 let store = GgufExpertStore::open(gguf, &cfg)?;
                 let plan_pipe_reserve = if pipeline_may_activate(ctx) {
-                    prefill_pipeline_scratch_budget_bytes(&cfg, 512)
+                    prefill_pipeline_scratch_budget_bytes(&cfg, 512, paged)
                 } else {
                     0
                 };
@@ -4776,8 +4853,12 @@ impl Qwen4ExpGraphExec {
                 let fixed = base_fixed.saturating_add(plan_session);
                 let ane_fixed = if let Some(req_peak) = requested_session_peak {
                     let chunk_pipe_extra = if pipeline_may_activate(ctx) {
-                        prefill_pipeline_scratch_budget_bytes(&cfg, prefill_chunk)
-                            .saturating_sub(plan_pipe_reserve)
+                        prefill_pipeline_scratch_budget_bytes(
+                            &cfg,
+                            prefill_chunk,
+                            paged,
+                        )
+                        .saturating_sub(plan_pipe_reserve)
                     } else {
                         0
                     };
@@ -4840,7 +4921,7 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         let mut ane_pipe_scratch_reserve =
             if ane_prefill.as_ref().is_some_and(|a| a.pipeline_enabled) {
-                prefill_pipeline_scratch_budget_bytes(&cfg, 512)
+                prefill_pipeline_scratch_budget_bytes(&cfg, 512, paged)
             } else {
                 0u64
             };
@@ -4849,6 +4930,43 @@ impl Qwen4ExpGraphExec {
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut scratch_reserve =
             base_scratch_reserve.saturating_add(ane_pipe_scratch_reserve);
+        #[cfg(target_os = "linux")]
+        let mut allow_draft_head = if load_mtp
+            && std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
+            && let Ok(t) = gguf.require(&head_name)
+            && matches!(
+                t.ty,
+                GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
+            )
+            && t.row_len().is_multiple_of(64)
+            && (t.ty != GgmlType::Q6K || t.row_len().is_multiple_of(256))
+        {
+            if let Some(limit) = effective_limit {
+                let store = GgufExpertStore::open(gguf, &cfg)?;
+                let fixed = base_resident_bytes
+                    .saturating_add(scratch_reserve)
+                    .saturating_add(plan_session);
+                let avail = limit.saturating_sub(fixed);
+                // Under tight SSD expert streaming (< 70% experts resident), keep
+                // the 4-bit draft head's ~270 MiB for extra resident experts.
+                avail.saturating_mul(10) >= store.total_expert_bytes().saturating_mul(7)
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        #[cfg(target_os = "linux")]
+        let draft_head_bytes =
+            if allow_draft_head && let Ok(t) = gguf.require(&head_name) {
+                (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4)
+                    as u64
+            } else {
+                0
+            };
+        #[cfg(not(target_os = "linux"))]
+        let draft_head_bytes = 0u64;
+        let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut resident_bytes = base_resident_bytes.saturating_add(ane_total_bytes);
 
@@ -4896,6 +5014,7 @@ impl Qwen4ExpGraphExec {
             let before = ctx.current_allocated() as u64;
             let mapped = Mapped::map_only(ctx, gguf, |t| {
                 t.name != NGRAM_TABLE
+                    && !(paged && t.name == embed_name)
                     && !COPIED_SUFFIXES.iter().any(|c| t.name.ends_with(c))
                     && !block_index(&t.name).is_some_and(|il| il >= first_unused)
                     && !(skip_trunk.is_some_and(|trunk| {
@@ -5012,6 +5131,11 @@ impl Qwen4ExpGraphExec {
                 };
                 let chosen: usize = bucket_slots.iter().sum();
                 let total_slices = cfg.num_hidden_layers * cfg.num_experts;
+                #[cfg(target_os = "linux")]
+                {
+                    allow_draft_head &=
+                        chosen.saturating_mul(10) >= total_slices.saturating_mul(7);
+                }
                 let slab_bytes = store.slab_bytes(&bucket_slots);
                 let trunk_exps = store.total_expert_bytes();
                 let actual_target = resident_bytes
@@ -5054,16 +5178,45 @@ impl Qwen4ExpGraphExec {
             expert_cache: expert_cache.as_ref(),
             repack,
         };
-        let embed_name = resolve_name_or_default(
-            gguf,
-            &spec.embeddings.embed_tokens,
-            "token_embd.weight",
-        );
-        let head_spec = spec.embeddings.lm_head.as_deref().unwrap_or("output.weight");
-        let head_name = resolve_name_or_default(gguf, head_spec, "output.weight");
-        let embed_tokens = mapped_linear(&mapped, &[&embed_name])?;
+        let (embed_tokens, embed_paged) = if paged {
+            let t = gguf.require(&embed_name)?;
+            ensure!(
+                EMBED_TYPES.contains(&t.ty)
+                    && t.rows() == cfg.vocab_size
+                    && t.row_len() == cfg.hidden_size,
+                "token_embd is {:?} {} x {}",
+                t.ty,
+                t.rows(),
+                t.row_len()
+            );
+            let table = PagedEmbed::open_typed(
+                &gguf.path,
+                t.offset,
+                t.rows(),
+                cfg.hidden_size,
+                t.ty,
+            )?;
+            let parts = if loads_draft_embed {
+                let (low, spec) = (DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM);
+                let mut rows = table.read_rows(0, low)?;
+                rows.extend(table.read_rows(spec, cfg.vocab_size - spec)?);
+                let n = low + cfg.vocab_size - spec;
+                vec![QWeight::new(
+                    Tensor::from_bytes(ctx, &rows, &[rows.len()], DType::I8)?,
+                    t.ty,
+                    cfg.hidden_size,
+                    n,
+                )?]
+            } else {
+                Vec::new()
+            };
+            (LinearWeights::Gguf(GgufLinear { parts }), Some(Arc::new(table)))
+        } else {
+            let e = mapped_linear(&mapped, &[&embed_name])?;
+            e.expect_features(cfg.vocab_size, cfg.hidden_size, "token_embd")?;
+            (e, None)
+        };
         let lm_head = mapped_linear(&mapped, &[&head_name])?;
-        embed_tokens.expect_features(cfg.vocab_size, cfg.hidden_size, "token_embd")?;
         lm_head.expect_features(cfg.vocab_size, cfg.hidden_size, "lm_head")?;
         let final_mixer = loader.hc_with_norm(
             "output_",
@@ -5099,8 +5252,32 @@ impl Qwen4ExpGraphExec {
             let ffn = loader.ffn(&b, &names, cached_trunk.then_some(il))?;
             layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
         }
-        let mtp =
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut mtp =
             if load_mtp { Some(Box::new(loader.mtp(trunk_layers)?)) } else { None };
+        #[cfg(target_os = "linux")]
+        if allow_draft_head
+            && let (Some(mtp), LinearWeights::Gguf(g)) = (mtp.as_mut(), &lm_head)
+            && mtp.lm_head.is_none()
+            && g.parts.len() == 1
+        {
+            let p = &g.parts[0];
+            if matches!(
+                p.ty,
+                GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
+            ) && p.cols.is_multiple_of(64)
+                && (p.ty != GgmlType::Q6K || p.cols.is_multiple_of(256))
+            {
+                let draft_bytes =
+                    (p.rows * (p.cols / 2) + p.rows * (p.cols / 64) * 4) as u64;
+                let margin = if expert_cache.is_some() { 256 << 20 } else { 512 << 20 };
+                if probe_gpu_headroom(ctx, draft_bytes + margin).is_ok() {
+                    mtp.lm_head = Some(LinearWeights::Affine(
+                        crate::kernels::qwen_gguf::quantize_affine_q4_g64(ctx, p)?,
+                    ));
+                }
+            }
+        }
 
         let slab_addrs =
             expert_cache.as_ref().map(ExpertCache::buffer_addresses).unwrap_or_default();
@@ -5221,6 +5398,7 @@ impl Qwen4ExpGraphExec {
             mapped: Some(mapped),
             weight_buffers,
             embed_tokens,
+            embed_paged,
             lm_head,
             final_mixer,
             layers,
@@ -5762,10 +5940,6 @@ impl Qwen4ExpGraphExec {
             .max(1)
             .min(cfg.max_position_embeddings)
             .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-        );
 
         let hasher = match &cfg.ple {
             Some(p) => Some(NgramHasher::new(
@@ -5821,6 +5995,7 @@ impl Qwen4ExpGraphExec {
             mapped: None,
             weight_buffers,
             embed_tokens,
+            embed_paged: None,
             lm_head,
             final_mixer,
             layers,
@@ -5873,16 +6048,6 @@ impl Qwen4ExpGraphExec {
         };
         #[cfg(target_os = "linux")]
         exec.configure_draft_depth(ctx);
-        if let Some(limit) = exec.memory_limit {
-            let context = exec.fit_context(ctx, limit, checkpoints)?;
-            eprintln!(
-                "qwen3.8: --memory-limit-gb {:.1} ({:.1} GB): contexts of up to {context} tokens \
-                 (prefill chunks of {} rows)",
-                limit as f64 / (1u64 << 30) as f64,
-                limit as f64 / 1e9,
-                exec.prefill_chunk,
-            );
-        }
         Ok(exec)
     }
 
@@ -6417,9 +6582,10 @@ impl Qwen4ExpGraphExec {
 
     pub(crate) fn max_batch_rows(&self) -> usize {
         if self.dflash2.is_some()
-            || self.memory_limit.is_some()
+            || self.acquire_reserve.is_some()
             || self.expert_cache.is_some()
             || self.loop_sidecar.is_some()
+            || self.embed_paged.is_some()
         {
             0
         } else {
@@ -6728,8 +6894,69 @@ impl Qwen4ExpGraphExec {
         }
     }
 
+    fn narrow_embed(&self) -> Result<&QWeight> {
+        self.embed_tokens
+            .gguf()
+            .and_then(|g| g.parts.first())
+            .ok_or_else(|| anyhow::anyhow!("a paged embedding without its narrow rows"))
+    }
+
+    fn embed_draft_rows(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        ids: &Tensor,
+        out: &Tensor,
+    ) -> Result<()> {
+        if self.embed_paged.is_none() {
+            return embed_rows(ctx, pass, &self.embed_tokens, ids, out);
+        }
+        crate::kernels::qwen_gguf::embed_narrow_bf16(
+            ctx,
+            pass,
+            self.narrow_embed()?,
+            DRAFT_LOW_ROWS,
+            DRAFT_SPECIAL_FROM,
+            ids,
+            out,
+            ids.numel(),
+        )
+    }
+
+    fn embed_draws_staged(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        draws: &Tensor,
+        inputs: &Tensor,
+        ps: &PrefillScratch,
+    ) -> Result<()> {
+        crate::kernels::qwen_gguf::embed_draws_bf16(
+            ctx,
+            pass,
+            self.narrow_embed()?,
+            DRAFT_LOW_ROWS,
+            DRAFT_SPECIAL_FROM,
+            draws,
+            inputs,
+            &ps.x,
+            &ps.branch_out,
+            ps.m,
+        )?;
+        pass.level_barrier(&[&ps.branch_out])?;
+        copy_words(ctx, pass, &ps.branch_out, &ps.x)
+    }
+
+    fn stage_draft_rows(&self, s: &Qwen4ExpGraphScratch, ids: &[u32]) -> Result<()> {
+        if let (Some(e), Some(ps)) = (&self.embed_paged, &s.prefill) {
+            e.fill(ids, &ps.x)?;
+        }
+        Ok(())
+    }
+
     /// Host-side preparation for the single-token decode step consuming
-    /// `token` (stages PLE n-gram rows and advances the hash history).
+    /// `token` (stages PLE n-gram rows and advances the hash history, plus
+    /// the token's row when the embedding table is paged).
     pub(crate) fn prepare_step_inputs(
         &self,
         state: &mut Qwen4ExpGraphState,
@@ -6745,6 +6972,9 @@ impl Qwen4ExpGraphExec {
                 .expect("PLE state without weights");
             self.stage_ngram(w, p, &[token], pst.hist)?;
             pst.hist = NgramHasher::advance(pst.hist, &[token]);
+        }
+        if let (Some(e), Some(row)) = (&self.embed_paged, &scratch.embed_row) {
+            e.fill(&[token], row)?;
         }
         Ok(())
     }
@@ -7931,7 +8161,15 @@ impl Qwen4ExpGraphExec {
         let conv_slot = state.conv_slot;
 
         let ids = token_buf.view(0, &[1])?;
-        embed_rows(ctx, &pass, &self.embed_tokens, &ids, &scratch.x)?;
+        match &scratch.embed_row {
+            Some(row) => {
+                if let Some(value) = park.take() {
+                    scratch.sync.encode_wait(&pass, value)?;
+                }
+                copy_words(ctx, &pass, row, &scratch.x)?;
+            }
+            None => embed_rows(ctx, &pass, &self.embed_tokens, &ids, &scratch.x)?,
+        }
         pass.level_barrier(&[&scratch.x])?;
         hc_broadcast_bf16(ctx, &pass, &scratch.x, &scratch.hyper, h, g)?;
         pass.level_barrier(&[&scratch.hyper])?;
@@ -8191,7 +8429,10 @@ impl Qwen4ExpGraphExec {
             let pass = ctx.begin_concurrent()?;
             pass.set_label("decode-loop-p1");
             let ids = core.next_token.view(slot_in, &[1])?;
-            embed_rows(ctx, &pass, &self.embed_tokens, &ids, &s.x)?;
+            match &s.embed_row {
+                Some(row) => copy_words(ctx, &pass, row, &s.x)?,
+                None => embed_rows(ctx, &pass, &self.embed_tokens, &ids, &s.x)?,
+            }
             pass.level_barrier(&[&s.x])?;
             hc_broadcast_bf16(ctx, &pass, &s.x, &s.hyper, h, g)?;
             pass.level_barrier(&[&s.hyper])?;
@@ -9375,6 +9616,7 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         ps: &'p PrefillScratch,
         overrides: &[RowOverride],
+        x_staged: bool,
     ) -> Result<&'p Tensor> {
         let cfg = &self.cfg;
         let (h, g, eps) = (cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps);
@@ -9399,7 +9641,9 @@ impl Qwen4ExpGraphExec {
             eps,
             NORM_WEIGHT_BIAS,
         )?;
-        embed_rows(ctx, pass, &self.embed_tokens, ids, &ps.x)?;
+        if !x_staged {
+            self.embed_draft_rows(ctx, pass, ids, &ps.x)?;
+        }
         if !overrides.is_empty() {
             pass.level_barrier(&[&ps.x])?;
             override_rows(ctx, pass, &ps.x, overrides, h)?;
@@ -9448,10 +9692,12 @@ impl Qwen4ExpGraphExec {
         ps: &PrefillScratch,
         rope: Rope<'_>,
         overrides: &[RowOverride],
+        x_staged: bool,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
-        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps, overrides)?;
+        let hyper =
+            self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps, overrides, x_staged)?;
         let theta = self.mtp_theta();
 
         let MixerW::Attn(w) = &mtp.layer.mixer else {
@@ -9636,8 +9882,10 @@ impl Qwen4ExpGraphExec {
         ps: &PrefillScratch,
         rope: Rope<'_>,
         overrides: &[RowOverride],
+        x_staged: bool,
     ) -> Result<()> {
-        let hyper = self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps, overrides)?;
+        let hyper =
+            self.mtp_input(ctx, pass, mtp, hidden, ids, s, ps, overrides, x_staged)?;
         let MixerW::Attn(w) = &mtp.layer.mixer else {
             bail!("draft head block is not attention")
         };
@@ -9704,8 +9952,27 @@ impl Qwen4ExpGraphExec {
             pass.level_barrier(&[hidden_in])?;
             let ps_rows = ps.rows(rows)?;
             let hidden = hidden_in.view(0, &[rows, wide])?;
+            let x_staged = self.embed_paged.is_some();
+            if x_staged && pos == 0 {
+                let h = self.cfg.hidden_size;
+                let shifted = ps.branch_out.view(0, &[rows, h])?;
+                copy_words(ctx, pass, &ps.x.view(h, &[rows, h])?, &shifted)?;
+                pass.level_barrier(&[&shifted])?;
+                copy_words(ctx, pass, &shifted, &ps_rows.x)?;
+            }
             self.mtp_block_caches(
-                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope, &overrides,
+                ctx,
+                pass,
+                mtp,
+                mst,
+                &hidden,
+                &ids,
+                pos0,
+                s,
+                &ps_rows,
+                rope,
+                &overrides,
+                x_staged,
             )?;
         }
         copy_words(ctx, pass, &ps.hyper.view((m - 1) * wide, &[wide])?, &mst.hidden)?;
@@ -9756,7 +10023,9 @@ impl Qwen4ExpGraphExec {
             None => Rope::Delta(state.rope_delta),
         };
 
-        embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        if self.embed_paged.is_none() {
+            embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        }
         if let Some(v) = vision {
             let overrides = row_overrides(v.images, pos, m, h)?;
             if !overrides.is_empty() {
@@ -10392,7 +10661,9 @@ impl Qwen4ExpGraphExec {
         let mut pass = begin_batched(ctx, m)?;
         pass.set_label("qwen4exp graph prefill ane");
 
-        embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        if self.embed_paged.is_none() {
+            embed_rows(ctx, &pass, &self.embed_tokens, &ps.ids, &ps.x)?;
+        }
         if let Some(v) = vision {
             let overrides = row_overrides(v.images, pos, m, h)?;
             if !overrides.is_empty() {
@@ -10946,12 +11217,16 @@ impl Qwen4ExpGraphExec {
         let mut pass = begin_batched(ctx, m_max)?;
         pass.set_label("qwen4exp graph prefill ane_pipe");
 
-        embed_rows(ctx, &pass, &self.embed_tokens, &ps_a.ids, &ps_a.x)?;
-        pass.level_barrier(&[&ps_a.x])?;
+        if self.embed_paged.is_none() {
+            embed_rows(ctx, &pass, &self.embed_tokens, &ps_a.ids, &ps_a.x)?;
+            pass.level_barrier(&[&ps_a.x])?;
+        }
         hc_broadcast_bf16(ctx, &pass, &ps_a.x, &ps_a.hyper, h, g)?;
         pass.level_barrier(&[&ps_a.hyper, &ps_a.x])?;
-        embed_rows(ctx, &pass, &self.embed_tokens, &ps_b.ids, &ps_b.x)?;
-        pass.level_barrier(&[&ps_b.x])?;
+        if self.embed_paged.is_none() {
+            embed_rows(ctx, &pass, &self.embed_tokens, &ps_b.ids, &ps_b.x)?;
+            pass.level_barrier(&[&ps_b.x])?;
+        }
         hc_broadcast_bf16(ctx, &pass, &ps_b.x, &ps_b.hyper, h, g)?;
         pass.level_barrier(&[&ps_b.hyper])?;
 
@@ -13298,6 +13573,7 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         core: &UnifiedScratch,
         pos0: usize,
+        pending: u32,
         m: usize,
         chain: usize,
         params: &SamplingParams,
@@ -13378,9 +13654,37 @@ impl Qwen4ExpGraphExec {
         }
 
         let rope = Rope::Delta(state.rope_delta);
+        let x_staged = self.embed_paged.is_some();
+        if x_staged && !in_narrow_head(pending) {
+            ensure!(pos0 > 0, "a verify pass at position 0");
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &mst.hidden.view(0, &[1, wide])?,
+                &capacity.ids.view(0, &[1])?,
+                pos0 - 1,
+                s,
+                &capacity.rows(1)?,
+                rope,
+                &[],
+                true,
+            )?;
+            pass.level_barrier(&[])?;
+        }
         let hidden = capacity.hyper.view(0, &[m, wide])?;
         copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
         let ps = capacity.rows(m)?;
+        if x_staged {
+            self.embed_draws_staged(
+                ctx,
+                &pass,
+                &draws,
+                &capacity.ids.view(0, &[m])?,
+                &ps,
+            )?;
+        }
         self.mtp_block(
             ctx,
             &pass,
@@ -13393,6 +13697,7 @@ impl Qwen4ExpGraphExec {
             &ps,
             rope,
             &[],
+            x_staged,
         )?;
         if chain > 0 {
             let hyper = ps
@@ -13460,6 +13765,7 @@ impl Qwen4ExpGraphExec {
                         &ps1,
                         rope,
                         &[],
+                        false,
                     )?;
                     last = hyper.view(0, &[1, wide])?;
 
@@ -13533,6 +13839,7 @@ impl Qwen4ExpGraphExec {
                             &ps1,
                             rope,
                             &[],
+                            false,
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                         self.hc_read_rows_with_inject(
@@ -13619,6 +13926,7 @@ impl Qwen4ExpGraphExec {
                             &ps1,
                             rope,
                             &[],
+                            false,
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                     }
@@ -13690,6 +13998,7 @@ impl Qwen4ExpGraphExec {
                 &ps,
                 rope,
                 &[],
+                self.embed_paged.is_some(),
             )?;
             if drafts > 0 {
                 let hyper = ps.mtp_hyper.as_ref().expect("draft head scratch");
@@ -13737,6 +14046,7 @@ impl Qwen4ExpGraphExec {
                             &ps1,
                             rope,
                             &[],
+                            false,
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                     }
@@ -13766,6 +14076,7 @@ impl Qwen4ExpGraphExec {
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         if hybrid {
             sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+            self.stage_draft_rows(s, &[first])?;
         }
 
         let pass = ctx.begin_concurrent()?;
@@ -13790,14 +14101,17 @@ impl Qwen4ExpGraphExec {
             dsc.block_ids
                 .view(0, &[block_len])?
                 .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
-            embed_rows(
-                ctx,
-                &pass,
-                &self.embed_tokens,
-                &dsc.block_ids.view(0, &[block_len])?,
-                &dsc.x.view(0, &[block_len, h])?,
-            )?;
-            pass.level_barrier(&[&dsc.x])?;
+            if let Some(paged) = &self.embed_paged {
+                paged.fill(&block_ids_host, &dsc.x.view(0, &[block_len, h])?)?;
+            } else {
+                self.embed_draft_rows(
+                    ctx,
+                    &pass,
+                    &dsc.block_ids.view(0, &[block_len])?,
+                    &dsc.x.view(0, &[block_len, h])?,
+                )?;
+                pass.level_barrier(&[&dsc.x])?;
+            }
             let rng_step = dst.next_rng_step(drafts);
             df.encode_draft_block(
                 ctx,
@@ -13839,6 +14153,7 @@ impl Qwen4ExpGraphExec {
                 &capacity.rows(1)?,
                 Rope::Delta(state.rope_delta),
                 &[],
+                self.embed_paged.is_some(),
             )?;
         }
         s.sync.signal_done(&pass)?;
@@ -13863,9 +14178,11 @@ impl Qwen4ExpGraphExec {
         state: &Qwen4ExpGraphState,
         s: &Qwen4ExpGraphScratch,
         pos0: usize,
+        pending: u32,
         m: usize,
         chain: usize,
         params: &SamplingParams,
+        x_pre_staged: bool,
     ) -> Result<EncodedPass<'a>> {
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
@@ -13933,24 +14250,25 @@ impl Qwen4ExpGraphExec {
 
         if let Some(pos_word) = slot0_pos {
             let block_len = df.config.attn_block_len(chain);
-            fill_block_ids_u32(
-                ctx,
-                &pass,
-                Some(&draws),
-                &dsc.block_ids,
-                Arg::Gpu(&accepted),
-                df.config.mask_token_id,
-                block_len,
-            )?;
-            pass.level_barrier(&[&dsc.block_ids])?;
-            embed_rows(
-                ctx,
-                &pass,
-                &self.embed_tokens,
-                &dsc.block_ids.view(0, &[block_len])?,
-                &dsc.x.view(0, &[block_len, h])?,
-            )?;
-            pass.level_barrier(&[&dsc.x])?;
+            if !x_pre_staged {
+                fill_block_ids_u32(
+                    ctx,
+                    &pass,
+                    Some(&draws),
+                    &dsc.block_ids,
+                    Arg::Gpu(&accepted),
+                    df.config.mask_token_id,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&dsc.block_ids])?;
+                self.embed_draft_rows(
+                    ctx,
+                    &pass,
+                    &dsc.block_ids.view(0, &[block_len])?,
+                    &dsc.x.view(0, &[block_len, h])?,
+                )?;
+                pass.level_barrier(&[&dsc.x])?;
+            }
             let base_pos = Pos::gpu(&pos_word, pos0 + 1, pos0 + m);
             let rng_step = dst.next_rng_step(chain);
             df.encode_draft_block(
@@ -13975,10 +14293,38 @@ impl Qwen4ExpGraphExec {
         if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
             let wide = cfg.hc_width();
             let rope = Rope::Delta(state.rope_delta);
+            let x_staged = self.embed_paged.is_some();
             pass.level_barrier(&[&s.dequant])?;
+            if x_staged && !in_narrow_head(pending) {
+                ensure!(pos0 > 0, "a verify pass at position 0");
+                self.mtp_block_caches(
+                    ctx,
+                    &pass,
+                    mtp,
+                    mst,
+                    &mst.hidden.view(0, &[1, wide])?,
+                    &capacity.ids.view(0, &[1])?,
+                    pos0 - 1,
+                    s,
+                    &capacity.rows(1)?,
+                    rope,
+                    &[],
+                    true,
+                )?;
+                pass.level_barrier(&[])?;
+            }
             let hidden = capacity.hyper.view(0, &[m, wide])?;
             copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
             let ps = capacity.rows(m)?;
+            if x_staged {
+                self.embed_draws_staged(
+                    ctx,
+                    &pass,
+                    &draws,
+                    &capacity.ids.view(0, &[m])?,
+                    &ps,
+                )?;
+            }
             self.mtp_block_caches(
                 ctx,
                 &pass,
@@ -13991,6 +14337,7 @@ impl Qwen4ExpGraphExec {
                 &ps,
                 rope,
                 &[],
+                x_staged,
             )?;
         }
         s.sync.signal_done(&pass)?;
@@ -14078,6 +14425,7 @@ impl Qwen4ExpGraphExec {
         )?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+        self.stage_draft_rows(s, &[first])?;
         let done = encoded.commit()?.wait_retain_polled()?;
         if self.profile {
             let t = done.timing()?;
@@ -14160,24 +14508,64 @@ impl Qwen4ExpGraphExec {
 
         let verified_dflash2 = state.last_draft_dflash2;
         let drafted_dflash2 = state.use_dflash2();
-        let draft_pass = if drafted_dflash2 {
-            self.encode_dflash2_selected(ctx, state, s, pos_before, m, chain, params)?
+        let (done, sampled, draft) = if drafted_dflash2
+            && let (Some(df), Some(paged)) = (&self.dflash2, &self.embed_paged)
+            && state.draft_vocab.wide(pos_before)
+        {
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            if chain > 0 {
+                let gpu_accepted = sampled
+                    .iter()
+                    .zip(&tokens[1..])
+                    .take_while(|(draw, draft)| draw == draft)
+                    .count();
+                let dsc = s
+                    .dflash2
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+                let block_len = df.config.attn_block_len(chain);
+                let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+                block_ids_host[0] = sampled[gpu_accepted];
+                dsc.block_ids
+                    .view(0, &[block_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+                paged.fill(
+                    &block_ids_host,
+                    &dsc.x.view(0, &[block_len, self.cfg.hidden_size])?,
+                )?;
+            }
+            let draft = self
+                .encode_dflash2_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, true,
+                )?
+                .commit()?;
+            (done, sampled, draft)
         } else {
-            let mtp_draw0 = match &state.hybrid {
-                Some(h) => h.next_mtp_rng_step(chain),
-                None => step0 + m,
+            let draft_pass = if drafted_dflash2 {
+                self.encode_dflash2_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, false,
+                )?
+            } else {
+                let mtp_draw0 = match &state.hybrid {
+                    Some(h) => h.next_mtp_rng_step(chain),
+                    None => step0 + m,
+                };
+                self.encode_draft_selected(
+                    ctx, state, s, core, pos_before, pending, m, chain, params,
+                    mtp_draw0,
+                )?
             };
-            self.encode_draft_selected(
-                ctx, state, s, core, pos_before, m, chain, params, mtp_draw0,
+            queue_draft(
+                committed,
+                draft_pass,
+                &s.spec.as_ref().expect("spec scratch").verify_tokens,
+                m,
+                || {},
             )?
         };
-        let (done, sampled, draft) = queue_draft(
-            committed,
-            draft_pass,
-            &s.spec.as_ref().expect("spec scratch").verify_tokens,
-            m,
-            || {},
-        )?;
         let verify_gpu_end = if self.profile {
             let t = done.timing()?;
             let gap = DRAFT_GPU_END
@@ -14408,6 +14796,10 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         pass.set_short();
 
+        ensure!(
+            self.embed_paged.is_none(),
+            "batched decode over a paged token embedding"
+        );
         embed_rows(ctx, &pass, &self.embed_tokens, ids, &ps.x)?;
         pass.level_barrier(&[&ps.x])?;
         hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
