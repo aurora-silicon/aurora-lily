@@ -976,6 +976,18 @@ fn dflash2_project_sets(
     sets: &[(&LinearWeights, &Tensor)],
     dequant: &Tensor,
 ) -> Result<()> {
+    let single = sets
+        .iter()
+        .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
+            [part] => Some((part, y)),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(single) = single
+        && kd::draft_gemm_sets(ctx, pass, a, &single, a.shape()[0])?
+    {
+        return Ok(());
+    }
     if !gguf_project_sets(ctx, pass, a, sets)? {
         for &(w, out) in sets {
             project_mat(ctx, pass, a, w, out, dequant)?;

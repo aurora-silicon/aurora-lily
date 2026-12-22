@@ -1526,3 +1526,83 @@ fn dflash2_selector_bf16_q8_0_codebooks_matches_cpu_ref() {
         assert!(res.is_err(), "expected selector_bf16 to reject invalid Q8_0 codebooks");
     }
 }
+
+/// Q4_K weights over a whole draft block: every row count, four weights of
+/// different heights in one dispatch, partial workgroups, both output types in
+/// every place, block scales of either sign up to 100.
+#[test]
+fn dflash2_draft_gemm_matches_cpu() {
+    let ctx = MetalContext::new().unwrap();
+    if !ctx.matrix8_bf16() || ctx.matrix_units() {
+        return;
+    }
+    // `lcg` only reaches -1 to 0.
+    let signed = |state: &mut u64| lcg(state) * 2.0 + 1.0;
+    let mut rng = 7u64;
+    let mut weight = |rows: usize, cols: usize| {
+        let ty = GgmlType::Q4K;
+        let mut raw: Vec<u8> = (0..rows * ty.row_bytes(cols).unwrap())
+            .map(|_| ((lcg(&mut rng) + 1.0) * 256.0) as u8)
+            .collect();
+        for blk in raw.chunks_exact_mut(ty.block_bytes()) {
+            for at in [0, 2] {
+                let size = if signed(&mut rng) > 0.9 { 100.0 } else { 0.01 };
+                let d = half::f16::from_f32(size * signed(&mut rng));
+                blk[at..at + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            }
+        }
+        let mut vals = vec![0f32; rows * cols];
+        crate::gguf::dequantize(ty, &raw, &mut vals).unwrap();
+        (QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap(), vals)
+    };
+    for cols in [256usize, 2304] {
+        let weights = [72usize, 9, 64, 33].map(|rows| weight(rows, cols));
+        for m in 1..=9usize {
+            let mut seed = 100 + m as u64;
+            let xv: Vec<f32> =
+                (0..m * cols).map(|_| f32_to_bf16_round(signed(&mut seed))).collect();
+            let x = bf16_tensor(&ctx, &xv, &[m, cols]);
+            let outs: Vec<Tensor> = (weights.iter().enumerate())
+                .map(|(s, (w, _))| {
+                    let ty = if (s + m) % 2 == 0 { DType::BF16 } else { DType::F32 };
+                    Tensor::zeros(&ctx, &[m, w.rows], ty).unwrap()
+                })
+                .collect();
+            let sets: Vec<_> = weights.iter().map(|(w, _)| w).zip(&outs).collect();
+            let half = Tensor::zeros(&ctx, &[m, weights[0].0.rows], DType::F16).unwrap();
+            let pass = ctx.begin().unwrap();
+            let done = draft_gemm_sets(&ctx, &pass, &x, &sets, m).unwrap();
+            let other = [(&weights[0].0, &half)];
+            assert!(!draft_gemm_sets(&ctx, &pass, &x, &other, m).unwrap(), "F16 output");
+            pass.commit_wait().unwrap();
+            assert_eq!(done, (5..=8).contains(&m), "m={m}");
+            if !done {
+                continue;
+            }
+            for ((w, vals), y) in weights.iter().zip(&outs) {
+                let got = if y.dtype() == DType::BF16 {
+                    read_bf16(y)
+                } else {
+                    y.to_f32().unwrap()
+                };
+                for (i, g) in got.iter().enumerate() {
+                    let (r, n) = (i / w.rows, i % w.rows);
+                    let terms = vals[n * cols..(n + 1) * cols]
+                        .iter()
+                        .zip(&xv[r * cols..(r + 1) * cols]);
+                    let want: f64 =
+                        terms.clone().map(|(w, x)| f64::from(*w) * f64::from(*x)).sum();
+                    // Half a BF16 ulp on every weight, one on the output.
+                    let size: f64 =
+                        terms.map(|(w, x)| f64::from(*w * *x).powi(2)).sum();
+                    let tol = size.sqrt() * 0.004 * 4.0 + want.abs() * 0.004;
+                    assert!(
+                        (f64::from(*g) - want).abs() <= tol,
+                        "k={cols} m={m} height {} row {r} out {n}: {g} against {want}",
+                        w.rows
+                    );
+                }
+            }
+        }
+    }
+}
