@@ -1193,19 +1193,21 @@ fn iq1_m_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
 fn iq_gate_up_tiles_match_decode_bitwise() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(0x2140);
-    let (h, ff) = (2304usize, 1152usize);
+    let h = 2304usize;
     let uints = |data: &[u32]| {
         Tensor::from_bytes(&ctx, bytemuck::cast_slice(data), &[data.len()], DType::U32)
             .unwrap()
     };
     let mut report = String::new();
-    for ty in [
+    let types = [
         GgmlType::Iq2Xxs,
         GgmlType::Iq1S,
         GgmlType::Iq1M,
         GgmlType::Iq2Xs,
         GgmlType::Iq2S,
-    ] {
+    ];
+    // 72 leaves the last workgroup of either kernel partly filled.
+    for (ty, ff) in types.into_iter().flat_map(|ty| [(ty, 1152usize), (ty, 72)]) {
         let raw = random_moe_m8_blocks(&mut rng, ty, 2 * ff * h);
         let gu = QWeight::from_bytes(&ctx, &raw, ty, h, 2 * ff).unwrap();
         let x = f32s(&mut rng, 8 * h, -0.125, 0.125);
@@ -1239,7 +1241,7 @@ fn iq_gate_up_tiles_match_decode_bitwise() {
                 .count();
             if differ > 0 {
                 report += &format!(
-                    "{ty:?} tile of {count}: {differ} of {} differ\n",
+                    "{ty:?} ff {ff} tile of {count}: {differ} of {} differ\n",
                     got.len()
                 );
             }

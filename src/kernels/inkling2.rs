@@ -5593,9 +5593,6 @@ pub fn moe_gate_up_situ_ex(
     let p = ctx.pipeline(moe_gu_situ_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
     let (gx, tg) = match w.ty {
         GgmlType::Nvfp4 => (ff.div_ceil(32), 64),
-        GgmlType::Iq2Xs | GgmlType::Iq2S => {
-            (ff.div_ceil(32 * GATE_UP_IQ2_CHANNELS), 256)
-        }
         _ => (ff.div_ceil(64), 256),
     };
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
@@ -5716,10 +5713,6 @@ pub fn moe_down_sum_sconv4_ex(
 const DOWN_Q2_0_ROWS: usize = 2;
 /// Subgroups a workgroup of `inkling2_moe_down_sum_q2_0` (its `DSQ2_SG`).
 const DOWN_Q2_0_SUBGROUPS: usize = 1;
-/// Gate/up channels a lane group of the IQ2_XS and IQ2_S decode gate/up
-/// kernels takes (their `GU_IQ2_CH`): each activation load feeds the gate and
-/// up rows of all of them. A workgroup covers `32 * GATE_UP_IQ2_CHANNELS`.
-const GATE_UP_IQ2_CHANNELS: usize = 1;
 /// Adjacent rows a row group of `inkling2_moe_down_m4_q2_0` takes (its
 /// `DM4Q2_RM`). Its workgroup keeps 64 rows, the count the router writes into
 /// the indirect dispatch, so it runs `8 / DOWN_M4_Q2_0_ROWS` subgroups. On
@@ -6462,6 +6455,8 @@ impl GateGrid {
         let (channels, threads) = match ty {
             GgmlType::Q8_0 if sessions => (8, 64),
             GgmlType::Nvfp4 => (32, 64),
+            // GUM4_R of inkling2_moe_m4.comp: four weight rows a lane.
+            GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S => (64, 256),
             _ => (32, 256),
         };
         Self { ff, groups: ff.div_ceil(channels), threads }
