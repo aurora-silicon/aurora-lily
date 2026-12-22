@@ -2985,6 +2985,38 @@ pub(super) fn run_moe_block<'a>(
             && inter > 0
             && h > 0
             && e > 0;
+        #[cfg(target_os = "linux")]
+        let grouped_i8 = m >= 16
+            && shapes_match
+            && e <= 512
+            && ctx.matrix16_int8()
+            && qwen_gguf::i8_moe_enabled(ctx)
+            && qwen_gguf::moe_grouped_i8_supports(gq.ty, dq.ty)
+            && inter == dq.cols
+            && inter.is_multiple_of(32)
+            && h.is_multiple_of(64)
+            && gq.cols.is_multiple_of(if gq.ty == GgmlType::Q4K { 256 } else { 64 })
+            && dq.cols.is_multiple_of(if dq.ty == GgmlType::Q4K { 256 } else { 64 })
+            && gq.t.binding().1.is_multiple_of(2)
+            && uq.t.binding().1.is_multiple_of(2)
+            && dq.t.binding().1.is_multiple_of(2)
+            && dequant_scratch.binding().1.is_multiple_of(8)
+            && qwen_gguf::moe_grouped_i8_x_bytes(m, gq.cols)
+                .is_some_and(|need| dequant_scratch.byte_len() >= need)
+            && ms.gguf_group(dq.cols, h).is_some_and(|sc| {
+                sc.capacity() >= m * k
+                    && sc.act.binding().1.is_multiple_of(8)
+                    && sc.capacity()
+                        .checked_mul(inter)
+                        .and_then(|n| {
+                            (n / 32)
+                                .checked_mul(8)
+                                .and_then(|meta| n.checked_add(meta))
+                        })
+                        .is_some_and(|need| sc.act.byte_len() >= need)
+            });
+        #[cfg(not(target_os = "linux"))]
+        let grouped_i8 = false;
         let grouped_cmat = m > 1
             && shapes_match
             && e <= 512
@@ -3003,7 +3035,7 @@ pub(super) fn run_moe_block<'a>(
             && gq.cols.is_multiple_of(32)
             && dq.cols.is_multiple_of(32)
             && ms.gguf_group(dq.cols, h).is_some_and(|sc| sc.capacity() >= m * k);
-        if grouped_cmat || grouped_sgemm {
+        if grouped_i8 || grouped_cmat || grouped_sgemm {
             let has_shared = dispatch_shared_expert(
                 ctx,
                 pass,
@@ -3028,6 +3060,30 @@ pub(super) fn run_moe_block<'a>(
             };
             let sc = ms.gguf_group(dq.cols, h).context("MoE group scratch missing")?;
             let p = open_pass(ctx, pass)?;
+            #[cfg(target_os = "linux")]
+            if grouped_i8 {
+                qwen_gguf::moe_grouped_i8(
+                    ctx,
+                    p,
+                    gq,
+                    uq,
+                    dq,
+                    inter,
+                    h,
+                    inp,
+                    &topk_idx,
+                    &topk_scores,
+                    shared,
+                    out,
+                    sc,
+                    dequant_scratch,
+                    None,
+                    m,
+                    k,
+                    e,
+                )?;
+                return p.memory_barrier();
+            }
             if grouped_cmat {
                 qwen_gguf::moe_grouped(
                     ctx,
@@ -4504,57 +4560,98 @@ fn run_gdn_block_layout<'a>(
                                 .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
                             let y_r = y_bf.view(off * v_dim, &[run.len, v_dim])?;
                             let conv_win_v = conv_win.view(0, &[qkv_dim, 3])?;
-                            let qk_norm = gs
-                                .qk_norm_bf16
-                                .view(off * qk_stride, &[run.len, qk_stride])?;
-                            let decay = gs
-                                .decay_f32
-                                .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
-                            let beta_f = gs
-                                .beta_f32
-                                .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
-                            let staging = gdn::GdnRegscanStaging {
-                                qk_norm: &qk_norm,
-                                decay: &decay,
-                                beta: &beta_f,
-                                chunk: None,
+                            #[cfg(target_os = "linux")]
+                            let fused_verify = if run.len <= 16 {
+                                gdn::gdn_verify_conv_gated_fused(
+                                    ctx,
+                                    p,
+                                    &qkv_r,
+                                    &conv_win_v,
+                                    &win_out,
+                                    &gdn.conv_w_bf16_kc,
+                                    &alpha_r,
+                                    &beta_r,
+                                    &gdn.a_log_f32,
+                                    &gdn.dt_bias_bf16,
+                                    st.state,
+                                    &gate_r,
+                                    &gdn.norm_w_f32,
+                                    &y_r,
+                                    scale,
+                                    gdn.k_heads,
+                                    gdn::GdnVerifyRollback::None,
+                                    None,
+                                    true,
+                                    gdn.eps,
+                                    gdn::GdnGate::Silu,
+                                )?
+                            } else {
+                                false
                             };
-                            gdn::conv1d_prefill(
-                                ctx,
-                                p,
-                                &conv_win_v,
-                                &win_out,
-                                &qkv_r,
-                                &gdn.conv_w_bf16_kc,
-                                &conv_out_r,
-                            )?;
-                            p.memory_barrier()?;
-                            elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
-                            gdn::gdn_prefill(
-                                ctx,
-                                p,
-                                &conv_out_r,
-                                &alpha_r,
-                                &beta_r,
-                                &gdn.a_log_f32,
-                                &gdn.dt_bias_bf16,
-                                &staging,
-                                st.state,
-                                &y_r,
-                                scale,
-                                gdn.k_heads,
-                            )?;
-                            p.memory_barrier()?;
-                            gdn::gated_rmsnorm(
-                                ctx,
-                                p,
-                                &y_r,
-                                &gate_r,
-                                &gdn.norm_w_f32,
-                                &y_r,
-                                gdn.eps,
-                                gdn::GdnGate::Silu,
-                            )?;
+                            #[cfg(not(target_os = "linux"))]
+                            let fused_verify = false;
+                            if fused_verify {
+                                p.memory_barrier()?;
+                                elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
+                                if off + run.len < m {
+                                    p.memory_barrier()?;
+                                }
+                            } else {
+                                let qk_norm = gs
+                                    .qk_norm_bf16
+                                    .view(off * qk_stride, &[run.len, qk_stride])?;
+                                let decay = gs
+                                    .decay_f32
+                                    .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
+                                let beta_f = gs
+                                    .beta_f32
+                                    .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
+                                let staging = gdn::GdnRegscanStaging {
+                                    qk_norm: &qk_norm,
+                                    decay: &decay,
+                                    beta: &beta_f,
+                                    chunk: None,
+                                };
+                                gdn::conv1d_prefill(
+                                    ctx,
+                                    p,
+                                    &conv_win_v,
+                                    &win_out,
+                                    &qkv_r,
+                                    &gdn.conv_w_bf16_kc,
+                                    &conv_out_r,
+                                )?;
+                                p.memory_barrier()?;
+                                elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
+                                gdn::gdn_prefill(
+                                    ctx,
+                                    p,
+                                    &conv_out_r,
+                                    &alpha_r,
+                                    &beta_r,
+                                    &gdn.a_log_f32,
+                                    &gdn.dt_bias_bf16,
+                                    &staging,
+                                    st.state,
+                                    &y_r,
+                                    scale,
+                                    gdn.k_heads,
+                                )?;
+                                p.memory_barrier()?;
+                                gdn::gated_rmsnorm(
+                                    ctx,
+                                    p,
+                                    &y_r,
+                                    &gate_r,
+                                    &gdn.norm_w_f32,
+                                    &y_r,
+                                    gdn.eps,
+                                    gdn::GdnGate::Silu,
+                                )?;
+                                if off + run.len < m {
+                                    p.memory_barrier()?;
+                                }
+                            }
                         }
                         off += run.len;
                     }

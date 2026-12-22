@@ -1146,10 +1146,11 @@ pub fn gdn_step(
     k_heads: usize,
     eps: f32,
 ) -> Result<()> {
-    let kernel = if y.dtype() == DType::BF16 {
-        "qwen36_gdn_step_bf16"
-    } else {
-        "qwen36_gdn_step"
+    let kernel = match (y.dtype(), m) {
+        (DType::BF16, 1) => "qwen36_gdn_step_bf16_m1",
+        (DType::BF16, _) => "qwen36_gdn_step_bf16",
+        (_, 1) => "qwen36_gdn_step_m1",
+        _ => "qwen36_gdn_step",
     };
     dispatch_gdn_step(
         ctx, pass, kernel, 4, p, st, snap, qkv, alpha, beta, z, y, m, k_heads, eps,
