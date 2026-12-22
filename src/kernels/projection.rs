@@ -384,9 +384,12 @@ impl GemvMode {
         let max_limit =
             sets.iter().map(|(w, _)| self.max_rows_for(ctx, w)).max().unwrap_or(1);
         if m <= min_limit || min_limit == max_limit {
-            return gemv_chunks(sets, x, m, min_limit, |group, xv, _, rows| {
-                self.sets(ctx, pass, group, xv, rows)
-            });
+            for part in sets.chunks(4) {
+                gemv_chunks(part, x, m, min_limit, |group, xv, _, rows| {
+                    self.sets(ctx, pass, group, xv, rows)
+                })?;
+            }
+            return Ok(());
         }
         // Mixed row limits at `m > min_limit` (e.g. a narrow fallback weight
         // grouped with a wide `cmat` weight at `m = 9..=16`): partition so
@@ -400,13 +403,13 @@ impl GemvMode {
                 narrow.push((w, y));
             }
         }
-        if !wide.is_empty() {
-            gemv_chunks(&wide, x, m, max_limit, |group, xv, _, rows| {
+        for part in wide.chunks(4) {
+            gemv_chunks(part, x, m, max_limit, |group, xv, _, rows| {
                 self.sets(ctx, pass, group, xv, rows)
             })?;
         }
-        if !narrow.is_empty() {
-            gemv_chunks(&narrow, x, m, min_limit, |group, xv, _, rows| {
+        for part in narrow.chunks(4) {
+            gemv_chunks(part, x, m, min_limit, |group, xv, _, rows| {
                 self.sets(ctx, pass, group, xv, rows)
             })?;
         }

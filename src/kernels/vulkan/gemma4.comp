@@ -28,6 +28,11 @@
 #define KERNEL_gemma4_moe_gate_up_q5_k
 #define G4_Q8X
 #endif
+#ifdef KERNEL_gemma4_moe_gate_up_q5_k_q8x_r2
+#define KERNEL_gemma4_moe_gate_up_q5_k
+#define G4_Q8X
+#define G4_Q5K_R2
+#endif
 #ifdef KERNEL_gemma4_moe_gate_up_iq2_xxs_xh
 #define KERNEL_gemma4_moe_gate_up_iq2_xxs
 #define G4_XH
@@ -795,7 +800,7 @@ void main() {
     const uint used = arg_u32(G4_MP(7u));
     const uint slot = gl_WorkGroupID.y;
     const uint i = slot / used;
-#if defined(KERNEL_gemma4_moe_gate_up_q5_k) && defined(G4_Q8X)
+#if defined(KERNEL_gemma4_moe_gate_up_q5_k) && defined(G4_Q8X) && defined(G4_Q5K_R2)
     // r2: reuse each task's int8 x0/x1/dsx across 2 (gate, up) pairs (4 rows).
     const uint r0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
     if (r0 >= F) return;
@@ -836,7 +841,14 @@ void main() {
     const uint tasks = K / GLM53_TASK;
     float ag = 0.0, au = 0.0;
     for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
-#if defined(KERNEL_gemma4_moe_gate_up_q5_k)
+#if defined(KERNEL_gemma4_moe_gate_up_q5_k) && defined(G4_Q8X)
+        const uint64_t C = arg(4) + uint64_t(i) * K + 32u * t;
+        const uvec4 x0 = U32x4(C).v[0], x1 = U32x4(C + 16u).v[0];
+        const uint at = 2u * (i * tasks + t);
+        const vec2 dsx = vec2(F32(arg(5)).v[at], F32(arg(5)).v[at + 1u]);
+        ag += g4_q5k_dot_q8(gate, t, x0, x1, dsx);
+        au += g4_q5k_dot_q8(up, t, x0, x1, dsx);
+#elif defined(KERNEL_gemma4_moe_gate_up_q5_k)
         vec4 xv[8];
         [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(X).v[8u * t + q];
         float sx = 0.0;
