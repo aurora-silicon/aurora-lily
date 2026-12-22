@@ -61,7 +61,7 @@
 #define H_LO(w) uint16BitsToHalf(uint16_t(w))
 #define H_HI(w) uint16BitsToHalf(uint16_t((w) >> 16))
 
-// Query tile: row-major [16][16 uvec4] for BK64_1, MAT_K64 [256 uvec4] otherwise (4 KB).
+// Query tile: row-major [16][16 uvec4] (4 KB).
 shared uvec4 q_tile[AD / 16u * 32u];
 // Scores, row-major, 4 keys per vec4 (8 KB for BK=128, 4 KB for BK=64).
 shared vec4 s_tile[BQ * BK / 4u];
@@ -70,13 +70,16 @@ shared f16vec4 p_tile[BQ * BK / 4u];
 #ifdef ATTN_MU_REL_F32
 // Fused rel_bias (D == 16, F32) clipped R vectors per tile row (1 KB).
 shared vec4 r_tile[BQ * 4u];
-#endif
 #ifdef ATTN_MU_BK64_1
 // Shared tile of rel_bias entries covering [d_base, d_max] (<= 80 entries * 16 floats = 5 KB).
 shared vec4 rb_tile[80u * 4u];
+#else
+// Shared tile of rel_bias entries covering [d_base, d_max] (<= 144 entries * 16 floats = 9 KB).
+shared vec4 rb_tile[144u * 4u];
+#endif
 #endif
 shared float row_max[BQ], row_sum[BQ], row_alpha[BQ];
-shared float q_factor[BQ], row_sink[BQ];
+shared float row_sink[BQ];
 
 void main() {
 #ifdef ATTN_MU_SPLIT
@@ -205,33 +208,48 @@ void main() {
     const uint k_end = min(k_lo + chunk_keys, k_end_tile);
     barrier();
 #else
+    // Fused Step 1 + Step 2: load Q & q_clip ONCE with coalesced F32x4 loads, apply
+    // clip/tau/scale in registers, and pack directly into row-major q_tile[16][16 uvec4]
+    // (eliminates 32 scalar global loads/thread + 1 full workgroup barrier!).
     {
         const uint qr = tid >> 3u;
         const uint ql = tid & 7u;
         const uint P = min(P0 + qr, rows - 1u);
         const uint row = P / G, head = kv * G + P % G;
+        const uint64_t Q = arg(0) + 4u * ((uint64_t(row) * H + head) * AD + 16u * ql);
+        vec4 v0 = F32x4(Q).v[0];
+        vec4 v1 = F32x4(Q).v[1];
+        vec4 v2 = F32x4(Q).v[2];
+        vec4 v3 = F32x4(Q).v[3];
+        float factor = inversesqrt(128.0);
         if (has_q_clip != 0u) {
-            const uint64_t Q = arg(0) + 4u * ((uint64_t(row) * H + head) * AD + 16u * ql);
             const uint64_t QC = q_clip_addr + 4u * (uint64_t(head) * AD + 16u * ql);
-            float sq = 0.0;
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                const vec4 v = F32x4(Q).v[j] * F32x4(QC).v[j];
-                sq += dot(v, v);
-            }
+            v0 *= F32x4(QC).v[0];
+            v1 *= F32x4(QC).v[1];
+            v2 *= F32x4(QC).v[2];
+            v3 *= F32x4(QC).v[3];
+            float sq = (dot(v0, v0) + dot(v1, v1)) + (dot(v2, v2) + dot(v3, v3));
             sq += subgroupShuffleXor(sq, 1u);
             sq += subgroupShuffleXor(sq, 2u);
             sq += subgroupShuffleXor(sq, 4u);
-            if (ql == 0u) {
-                float factor = clamp(qk_clip / (sqrt(sq) + 1e-6), 0.0, 1.0);
-                if (log_alpha > 0.0 && log_floor > 0u) {
-                    const float ratio = float(pos0 + row + 1u) / float(log_floor);
-                    if (ratio > 1.0) factor *= (1.0 + log_alpha * log(ratio));
-                }
-                q_factor[qr] = factor * inversesqrt(128.0);
-                row_sink[qr] = F32(arg(4)).v[row * H + head];
+            float cf = clamp(qk_clip / (sqrt(sq) + 1e-6), 0.0, 1.0);
+            if (log_alpha > 0.0 && log_floor > 0u) {
+                const float ratio = float(pos0 + row + 1u) / float(log_floor);
+                if (ratio > 1.0) cf *= (1.0 + log_alpha * log(ratio));
             }
-        } else if (ql == 0u) {
-            q_factor[qr] = inversesqrt(128.0);
+            factor *= cf;
+        }
+        v0 *= factor;
+        v1 *= factor;
+        v2 *= factor;
+        v3 *= factor;
+        q_tile[qr * 16u + 2u * ql + 0u] = uvec4(
+            packHalf2x16(v0.xy), packHalf2x16(v0.zw),
+            packHalf2x16(v1.xy), packHalf2x16(v1.zw));
+        q_tile[qr * 16u + 2u * ql + 1u] = uvec4(
+            packHalf2x16(v2.xy), packHalf2x16(v2.zw),
+            packHalf2x16(v3.xy), packHalf2x16(v3.zw));
+        if (ql == 0u) {
             row_sink[qr] = F32(arg(4)).v[row * H + head];
         }
 #ifdef ATTN_MU_REL_F32
@@ -266,32 +284,6 @@ void main() {
         row_max[tid] = 0.0;
         row_sum[tid] = 1.0;
 #endif
-    }
-    barrier();
-
-    // Step 2: build q_tile in MAT_K64 order (256 uvec4s -> 2 iters/thread).
-    for (uint idx = tid; idx < AD * 2u; idx += 128u) {
-        const uint s = idx >> 5u, l = idx & 31u;
-        const uint g = s >> 2u, t = s & 3u;
-        const uint r0 = (l & 6u) | ((l >> 1u) & 8u);
-        const uint half_ = l & 1u, odd = (l >> 3u) & 1u;
-        const uint d0 = 64u * g + 32u * half_ + 2u * t + odd;
-        uint w[4];
-        [[unroll]] for (uint h = 0u; h < 2u; h++) {
-            const uint P = min(P0 + r0 + h, rows - 1u);
-            const uint row = P / G, head = kv * G + P % G;
-            const uint64_t Q = arg(0) + 4u * ((uint64_t(row) * H + head) * AD);
-            F32 q = F32(Q);
-            vec4 v = vec4(q.v[d0], q.v[d0 + 8u], q.v[d0 + 16u], q.v[d0 + 24u]);
-            if (has_q_clip != 0u) {
-                F32 qc = F32(q_clip_addr + 4u * uint64_t(head) * AD);
-                v *= vec4(qc.v[d0], qc.v[d0 + 8u], qc.v[d0 + 16u], qc.v[d0 + 24u]);
-            }
-            v *= q_factor[r0 + h];
-            w[2u * h] = packHalf2x16(v.xy);
-            w[2u * h + 1u] = packHalf2x16(v.zw);
-        }
-        q_tile[idx] = uvec4(w[0], w[1], w[2], w[3]);
     }
     const uint first_pos = pos0 + P0 / G;
     const uint last_pos = pos0 + (min(P0 + BQ, rows) - 1u) / G;
@@ -532,6 +524,17 @@ void main() {
 #else
     for (uint k0 = k_lo; k0 < k_end; k0 += BK) {
         const uint slot0 = is_swa != 0u ? (k0 % slots_n) : k0;
+#ifdef ATTN_MU_REL_F32
+        // Cooperatively preload rel_bias[d_base..=d_max] into rb_tile before the
+        // existing barrier (13x fewer global rel_bias loads, 100% coalesced).
+        const int d_base = max(0, int(first_pos) - int(k0 + BK - 1u));
+        const int d_max = min(int(ext) - 1, int(last_pos) - int(k0));
+        const uint n_rb = d_max >= d_base ? uint(d_max - d_base + 1) : 0u;
+        for (uint idx = tid; idx < n_rb * 4u; idx += 128u) {
+            const uint dd = uint(d_base) + (idx >> 2u);
+            rb_tile[idx] = F32x4(rel_bias_addr + uint64_t(dd) * 64u).v[idx & 3u];
+        }
+#endif
         // S = Q K^T for key blocks 2 sg, 2 sg + 1 (sequential s0 then s1 to cut GPRs!).
         const uint kb = k0 + 32u * sg;
         if (kb < k_end) {
@@ -544,16 +547,24 @@ void main() {
                     k_slots[j] = slot;
                 }
                 MatCf s = MatCf(0.0);
+                const uint odd16 = 16u * mat_a_odd();
                 [[unroll]] for (uint g = 0u; g < AD / 64u; g++) {
                     const uint at = (64u * g) / 8u + (lane_row >> 1u);
                     uvec4 kw[4];
                     [[unroll]] for (uint j = 0u; j < 4u; j++) kw[j] = kc.v[k_slots[j] * row8 + at];
+                    const uint qa_base0 = lane_row * 16u + 8u * g + 4u * mat_a_half();
+                    const uint qa_base1 = (lane_row + 1u) * 16u + 8u * g + 4u * mat_a_half();
                     [[unroll]] for (uint t = 0u; t < 4u; t++) {
-                        const uvec4 q = q_tile[32u * (4u * g + t) + lane];
                         MatAh a;
                         MatBh b;
-                        a[0] = H_LO(q[0]); a[1] = H_HI(q[0]); a[2] = H_LO(q[1]); a[3] = H_HI(q[1]);
-                        a[4] = H_LO(q[2]); a[5] = H_HI(q[2]); a[6] = H_LO(q[3]); a[7] = H_HI(q[3]);
+                        a[0] = uint16BitsToHalf(uint16_t(q_tile[qa_base0 + 0u][t] >> odd16));
+                        a[1] = uint16BitsToHalf(uint16_t(q_tile[qa_base0 + 1u][t] >> odd16));
+                        a[2] = uint16BitsToHalf(uint16_t(q_tile[qa_base0 + 2u][t] >> odd16));
+                        a[3] = uint16BitsToHalf(uint16_t(q_tile[qa_base0 + 3u][t] >> odd16));
+                        a[4] = uint16BitsToHalf(uint16_t(q_tile[qa_base1 + 0u][t] >> odd16));
+                        a[5] = uint16BitsToHalf(uint16_t(q_tile[qa_base1 + 1u][t] >> odd16));
+                        a[6] = uint16BitsToHalf(uint16_t(q_tile[qa_base1 + 2u][t] >> odd16));
+                        a[7] = uint16BitsToHalf(uint16_t(q_tile[qa_base1 + 3u][t] >> odd16));
                         b[0] = H_LO(kw[0][t]); b[1] = H_LO(kw[1][t]); b[2] = H_LO(kw[2][t]); b[3] = H_LO(kw[3][t]);
                         b[4] = H_HI(kw[0][t]); b[5] = H_HI(kw[1][t]); b[6] = H_HI(kw[2][t]); b[7] = H_HI(kw[3][t]);
                         s = coopMatMulAdd(a, b, s);
@@ -582,11 +593,11 @@ void main() {
                         float rb = 0.0;
                         if (dist < ext) {
 #ifdef ATTN_MU_REL_F32
-                            const uint64_t ba = rel_bias_addr + uint64_t(dist) * 64u;
-                            rb = dot(r_tile[srow * 4u + 0u], F32x4(ba).v[0])
-                               + dot(r_tile[srow * 4u + 1u], F32x4(ba + 16u).v[0])
-                               + dot(r_tile[srow * 4u + 2u], F32x4(ba + 32u).v[0])
-                               + dot(r_tile[srow * 4u + 3u], F32x4(ba + 48u).v[0]);
+                            const uint rbi = (dist - uint(d_base)) * 4u;
+                            rb = (dot(r_tile[srow * 4u + 0u], rb_tile[rbi + 0u])
+                                + dot(r_tile[srow * 4u + 1u], rb_tile[rbi + 1u]))
+                               + (dot(r_tile[srow * 4u + 2u], rb_tile[rbi + 2u])
+                                + dot(r_tile[srow * 4u + 3u], rb_tile[rbi + 3u]));
 #else
                             rb = F32(s_rel_row).v[dist];
 #endif
