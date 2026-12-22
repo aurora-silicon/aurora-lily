@@ -748,10 +748,14 @@ pub fn moe_gate_up_q8x(
     let mut bindings =
         vec![gate_up.t.binding(), x.binding(), sel.binding(), mid.binding()];
     let (name, rows_per_tg) = if gate_up.ty == GgmlType::Q5K && !ctx.g16() {
-        let q8_name = "gemma4_moe_gate_up_q5_k_q8x";
+        let q5k_r2 = moe_q5k_r2_enabled();
+        let q8_name = if q5k_r2 {
+            "gemma4_moe_gate_up_q5_k_q8x_r2"
+        } else {
+            "gemma4_moe_gate_up_q5_k_q8x"
+        };
         let chosen = q8_variant(q8, m, gate_up.cols, &mut bindings, name, q8_name)?;
-        // `gemma4_moe_gate_up_q5_k_q8x` runs r2 (2 (gate, up) pairs per subgroup).
-        let rpt = if chosen == q8_name { 16 } else { rows_per_tg };
+        let rpt = if q5k_r2 && chosen == q8_name { 16 } else { rows_per_tg };
         (chosen, rpt)
     } else {
         (name, rows_per_tg)
@@ -771,6 +775,14 @@ pub fn moe_gate_up_q8x(
             threadgroup: (threads_per_tg, 1, 1),
         },
     )
+}
+
+/// Opt-in override (`LILY_G4_MOE_Q5K_R2=1`) for the r2 variant of
+/// `gemma4_moe_gate_up_q5_k_q8x` (default r1 keeps full WG count and lower GPRs
+/// while retaining the packed int8 dot product).
+fn moe_q5k_r2_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LILY_G4_MOE_Q5K_R2").ok().as_deref() == Some("1"))
 }
 
 /// Routed experts' down, weighted and summed: `out[i] = sum_s w[i][s]

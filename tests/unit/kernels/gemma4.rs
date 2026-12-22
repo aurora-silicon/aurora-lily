@@ -1127,11 +1127,21 @@ fn moe_grouped_matches_a_bf16_reference() {
     let (hid, ff, ne, used, m) = (512, 128, 12, 8, 140);
     let bf = |v: f32| half::bf16::from_f32(v).to_f32();
     let bfw = bf;
+    let i8_moe = cfg!(target_os = "linux")
+        && crate::kernels::moe_dispatch::int8_moe_gguf_enabled(
+            crate::kernels::linear::GpuCaps::from_ctx(&ctx),
+        );
     for (gt, dt) in [
         (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
         (GgmlType::Iq2S, GgmlType::Iq4Nl),
         (GgmlType::Q5K, GgmlType::Q8_0),
     ] {
+        // On matrix16_int8 Linux GPUs with INT8 MoE enabled, Q5_K/Q8_0 routes
+        // through the INT8 NAX kernel (verified by `moe_grouped_i8_matches_cpu_splash`)
+        // rather than the BF16 path.
+        if i8_moe && (moe_i8_takes(gt, hid) || moe_i8_takes(dt, ff)) {
+            continue;
+        }
         let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
         let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
         let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).unwrap();
@@ -3405,9 +3415,10 @@ mod i8_nax_tests {
             let mut wants = Vec::new();
             for (ti, &ty) in tys.iter().enumerate() {
                 let raw = random_blocks(&mut rng, ty, n * k);
-                // Shift weight buffer by 2 bytes on alternating cases to test
-                // unaligned 2-byte-aligned header loading.
-                let pad = if ti == 1 { 2usize } else { 0usize };
+                // Shift weight buffer by 4 bytes on alternating cases to test
+                // non-zero view offsets (`Tensor::view` enforces 4-byte offset
+                // alignment; odd Q6_K/Q8_0 rows still hit 2-byte-aligned reads).
+                let pad = if ti == 1 { 4usize } else { 0usize };
                 let mut padded = vec![0xA5u8; pad];
                 padded.extend_from_slice(&raw);
                 let buf =
@@ -3563,6 +3574,7 @@ mod i8_nax_tests {
         let mut rng = StdRng::seed_from_u64(0xB00B_5678);
         for &(gt, dt, hid, ff, ne, used, m) in &[
             (GgmlType::Q5K, GgmlType::Q8_0, 256, 64, 6, 4, 17),
+            (GgmlType::Q5K, GgmlType::Q8_0, 512, 128, 12, 8, 140),
             (GgmlType::Q5K, GgmlType::Q8_0, 512, 704, 4, 2, 18),
             (GgmlType::Q4K, GgmlType::Q6K, 256, 256, 6, 4, 19),
             (GgmlType::Q6K, GgmlType::Q5K, 256, 256, 6, 4, 16),
@@ -3592,6 +3604,10 @@ mod i8_nax_tests {
             });
             let dn_uses_i8 = moe_i8_takes(dt, ff);
             let mut want = vec![0.0f32; m * hid];
+            // Bound for borderline `±1` int8 code flips in `moe_geglu_to_i8_g32`
+            // caused by F32 summation-order / tanh differences in `gate_up`
+            // crossing a `.5` rounding tie.
+            let mut step_bound = vec![0.0f32; m * hid];
             for i in 0..m {
                 let xq = splash_dequant_row(&x[i * hid..(i + 1) * hid]);
                 for s in 0..used {
@@ -3603,21 +3619,48 @@ mod i8_nax_tests {
                         let u = dot(&guw[(e * 2 * ff + ff + r) * hid..][..hid], &xq);
                         mid[r] = w * (gelu(g) * u);
                     }
-                    let mid_q = if dn_uses_i8 {
-                        splash_dequant_row(&mid)
+                    let (mid_q, mid_sx) = if dn_uses_i8 {
+                        let mut q = Vec::with_capacity(ff);
+                        let mut sxs = Vec::with_capacity(ff / 32);
+                        for g in mid.chunks_exact(32) {
+                            let (codes, sx, _) = splash_quant_group32(g);
+                            sxs.push(sx);
+                            for c in codes {
+                                q.push(sx * c as f32);
+                            }
+                        }
+                        (q, sxs)
                     } else {
-                        mid.into_iter()
-                            .map(|v| half::bf16::from_f32(v).to_f32())
-                            .collect()
+                        (
+                            mid.into_iter()
+                                .map(|v| half::bf16::from_f32(v).to_f32())
+                                .collect(),
+                            Vec::new(),
+                        )
                     };
                     for r in 0..hid {
-                        want[i * hid + r] += dot(&dnw[(e * hid + r) * ff..][..ff], &mid_q);
+                        let d_row = &dnw[(e * hid + r) * ff..][..ff];
+                        want[i * hid + r] += dot(d_row, &mid_q);
+                        if dn_uses_i8 {
+                            let max_step = d_row
+                                .iter()
+                                .enumerate()
+                                .map(|(j, &dv)| dv.abs() * mid_sx[j / 32])
+                                .fold(0.0f32, f32::max);
+                            step_bound[i * hid + r] += max_step;
+                        }
                     }
                 }
             }
             let got = out.to_f32().unwrap();
-            let tol = if dn_uses_i8 { 5e-3 } else { 2e-2 };
-            assert_close(&got, &want, tol, tol);
+            let base_tol = if dn_uses_i8 { 5e-3 } else { 2e-2 };
+            for (idx, (&a, &e)) in got.iter().zip(&want).enumerate() {
+                let tol = base_tol + base_tol * e.abs() + step_bound[idx];
+                assert!(
+                    (a - e).abs() <= tol,
+                    "{gt:?}/{dt:?} m={m} ff={ff} mismatch at {idx}: actual={a} expected={e} (tol {tol})"
+                );
+            }
         }
     }
 }

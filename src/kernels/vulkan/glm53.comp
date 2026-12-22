@@ -3440,9 +3440,10 @@ void main() {
 }
 #endif
 
-// glm53_kda_chunk_scan_nax: cooperative-matrix 16x16x16 BF16->FP32 variant of
-// glm53_kda_chunk_scan (matching gdn_chunk_scan's precision, full FP32 exponent
-// range, and ColumnMajor [heads][value][key] state layout).
+// glm53_kda_chunk_scan_nax: cooperative-matrix 16x16x16 FP16->FP32 variant of
+// glm53_kda_chunk_scan (10-bit mantissa vs BF16's 7-bit mantissa keeps prefill
+// error well within 1e-3, matching ColumnMajor [heads][value][key] state layout;
+// q/k are L2-normalized and exp(g), exp(g_last - g) lie in (0, 1]).
 // Grid: (128 / 16 = 8 value blocks, heads, 1), 128 threads (4 subgroups).
 // Subgroups 0..1 compute Wb * S_0 -> U = (t < nt) ? (Uv - Wb * S_0) : 0;
 // subgroups 2..3 compute q * S_0 in parallel, then add M_qk * U and store out;
@@ -3450,24 +3451,27 @@ void main() {
 // Buffers: 0 q (q exp(g)), 1 k (k exp(g_31 - g)), 2 Uv, 3 Wb, 4 scratch,
 // 5 state [heads][value][key], 6 out (pre-norm o). Params: 7 n_heads, 8 n_rows.
 #ifdef KERNEL_glm53_kda_chunk_scan_nax
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "matmul.glsl"
 #define KC 32u
 #define NB 16u
-#define MatCb coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define KDA_STORE_BF16(c, dst, at, stride)                                              \
+#define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatCh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define KDA_STORE_F16(c, dst, at, stride)                                               \
     {                                                                                   \
-        MatCb mat_r;                                                                    \
+        MatCh mat_r;                                                                    \
         [[unroll]] for (uint mat_e = 0u; mat_e < 8u; mat_e++) {                         \
-            mat_r[mat_e] = bfloat16_t(c[mat_e]);                                        \
+            mat_r[mat_e] = float16_t(c[mat_e]);                                         \
         }                                                                               \
         coopMatStore(mat_r, dst, at, stride, gl_CooperativeMatrixLayoutRowMajor);       \
     }
 // Shared memory: 4 + 1 + 8 + 8 + 2 = 23 KB (<= 32 KB Apple GPU limit).
-shared bfloat16_t kda_s_b[128u * NB];   // S_0 [key][value]
-shared bfloat16_t kda_u_b[KC * NB];     // U [t][value]
-shared bfloat16_t kda_tmp[KC * 128u];   // Wb, then k [t][key]
-shared bfloat16_t kda_q_b[KC * 128u];   // q [t][key]
-shared bfloat16_t kda_p_b[KC * KC];     // M_qk [t][s]
+shared float16_t kda_s_h[128u * NB];    // S_0 [key][value]
+shared float16_t kda_u_h[KC * NB];      // U [t][value]
+shared float16_t kda_tmp[KC * 128u];    // Wb, then k [t][key]
+shared float16_t kda_q_h[KC * 128u];    // q [t][key]
+shared float16_t kda_p_h[KC * KC];      // M_qk [t][s]
 void main() {
     const uint D = 128u;
     const uint n_heads = arg_u32(7);
@@ -3487,45 +3491,45 @@ void main() {
     MatC S[2];
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         coopMatLoad(S[i], st.v, srow0 + 16u * i, D, gl_CooperativeMatrixLayoutColumnMajor);
-        KDA_STORE_BF16(S[i], kda_s_b, (srow0 + 16u * i) * NB, NB)
+        KDA_STORE_F16(S[i], kda_s_h, (srow0 + 16u * i) * NB, NB)
     }
 
-    const bfloat16_t z_bf16 = uintBitsToBFloat16EXT(uint16_t(0u));
+    const float16_t z_f16 = float16_t(0.0);
     for (uint t0 = 0u; t0 < n_rows; t0 += KC) {
         const uint nt = min(KC, n_rows - t0);
         const uint base = t0 * projection + head * D;
         const uint scratch = ((t0 / KC) * n_heads + head) * (KC * KC + D);
 
-        // Cooperatively stage Wb -> kda_tmp, q -> kda_q_b, M_qk -> kda_p_b.
+        // Cooperatively stage Wb -> kda_tmp, q -> kda_q_h, M_qk -> kda_p_h.
         for (uint v = tid; v < KC * 32u; v += 128u) {
             const uint t = v >> 5u;
             const uint d4 = v & 31u;
             const uint si = v * 4u;
             if (t < nt) {
                 const uint at = (base + t * projection) / 4u + d4;
-                const bf16vec4 wb = bf16(F32x4(arg(3)).v[at]);
-                const bf16vec4 qv = bf16(F32x4(arg(0)).v[at]);
+                const f16vec4 wb = f16vec4(F32x4(arg(3)).v[at]);
+                const f16vec4 qv = f16vec4(F32x4(arg(0)).v[at]);
                 kda_tmp[si + 0u] = wb.x; kda_tmp[si + 1u] = wb.y;
                 kda_tmp[si + 2u] = wb.z; kda_tmp[si + 3u] = wb.w;
-                kda_q_b[si + 0u] = qv.x; kda_q_b[si + 1u] = qv.y;
-                kda_q_b[si + 2u] = qv.z; kda_q_b[si + 3u] = qv.w;
+                kda_q_h[si + 0u] = qv.x; kda_q_h[si + 1u] = qv.y;
+                kda_q_h[si + 2u] = qv.z; kda_q_h[si + 3u] = qv.w;
             } else {
-                kda_tmp[si + 0u] = z_bf16; kda_tmp[si + 1u] = z_bf16;
-                kda_tmp[si + 2u] = z_bf16; kda_tmp[si + 3u] = z_bf16;
-                kda_q_b[si + 0u] = z_bf16; kda_q_b[si + 1u] = z_bf16;
-                kda_q_b[si + 2u] = z_bf16; kda_q_b[si + 3u] = z_bf16;
+                kda_tmp[si + 0u] = z_f16; kda_tmp[si + 1u] = z_f16;
+                kda_tmp[si + 2u] = z_f16; kda_tmp[si + 3u] = z_f16;
+                kda_q_h[si + 0u] = z_f16; kda_q_h[si + 1u] = z_f16;
+                kda_q_h[si + 2u] = z_f16; kda_q_h[si + 3u] = z_f16;
             }
         }
         for (uint v = tid; v < KC * 8u; v += 128u) {
             const uint t = v >> 3u;
             const uint si = v * 4u;
             if (t < nt) {
-                const bf16vec4 pv = bf16(F32x4(arg(4)).v[scratch / 4u + v]);
-                kda_p_b[si + 0u] = pv.x; kda_p_b[si + 1u] = pv.y;
-                kda_p_b[si + 2u] = pv.z; kda_p_b[si + 3u] = pv.w;
+                const f16vec4 pv = f16vec4(F32x4(arg(4)).v[scratch / 4u + v]);
+                kda_p_h[si + 0u] = pv.x; kda_p_h[si + 1u] = pv.y;
+                kda_p_h[si + 2u] = pv.z; kda_p_h[si + 3u] = pv.w;
             } else {
-                kda_p_b[si + 0u] = z_bf16; kda_p_b[si + 1u] = z_bf16;
-                kda_p_b[si + 2u] = z_bf16; kda_p_b[si + 3u] = z_bf16;
+                kda_p_h[si + 0u] = z_f16; kda_p_h[si + 1u] = z_f16;
+                kda_p_h[si + 2u] = z_f16; kda_p_h[si + 3u] = z_f16;
             }
         }
         barrier();
@@ -3534,33 +3538,33 @@ void main() {
         MatC acc = MatC(0.0);
         if (sg < 2u) {
             for (uint k0 = 0u; k0 < D; k0 += 16u) {
-                MatA ma;
-                MatB mb;
+                MatAh ma;
+                MatBh mb;
                 coopMatLoad(ma, kda_tmp, row0 * D + k0, D, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, kda_s_b, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, kda_s_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
                 acc = coopMatMulAdd(ma, mb, acc);
             }
-            MatCb ut;
+            MatCh ut;
             [[unroll]] for (uint rh = 0u; rh < 2u; rh++) {
                 const uint t = row0 + lane_row + rh;
                 if (t < nt) {
                     const vec4 uv = F32x4(arg(2)).v[(base + t * projection + col0 + lane_col) / 4u];
                     [[unroll]] for (uint cj = 0u; cj < 4u; cj++) {
-                        ut[4u * rh + cj] = bfloat16_t(uv[cj] - acc[4u * rh + cj]);
+                        ut[4u * rh + cj] = float16_t(uv[cj] - acc[4u * rh + cj]);
                     }
                 } else {
                     [[unroll]] for (uint cj = 0u; cj < 4u; cj++) {
-                        ut[4u * rh + cj] = z_bf16;
+                        ut[4u * rh + cj] = z_f16;
                     }
                 }
             }
-            coopMatStore(ut, kda_u_b, row0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(ut, kda_u_h, row0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
         } else {
             for (uint k0 = 0u; k0 < D; k0 += 16u) {
-                MatA ma;
-                MatB mb;
-                coopMatLoad(ma, kda_q_b, row0 * D + k0, D, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, kda_s_b, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+                MatAh ma;
+                MatBh mb;
+                coopMatLoad(ma, kda_q_h, row0 * D + k0, D, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, kda_s_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
                 acc = coopMatMulAdd(ma, mb, acc);
             }
         }
@@ -3573,22 +3577,22 @@ void main() {
             const uint si = v * 4u;
             if (t < nt) {
                 const uint at = (base + t * projection) / 4u + d4;
-                const bf16vec4 kv = bf16(F32x4(arg(1)).v[at]);
+                const f16vec4 kv = f16vec4(F32x4(arg(1)).v[at]);
                 kda_tmp[si + 0u] = kv.x; kda_tmp[si + 1u] = kv.y;
                 kda_tmp[si + 2u] = kv.z; kda_tmp[si + 3u] = kv.w;
             } else {
-                kda_tmp[si + 0u] = z_bf16; kda_tmp[si + 1u] = z_bf16;
-                kda_tmp[si + 2u] = z_bf16; kda_tmp[si + 3u] = z_bf16;
+                kda_tmp[si + 0u] = z_f16; kda_tmp[si + 1u] = z_f16;
+                kda_tmp[si + 2u] = z_f16; kda_tmp[si + 3u] = z_f16;
             }
         }
 
         // Phase 2A: sg 2..3 finish o = q * S_0 + M_qk * U and store out (t < nt).
         if (sg >= 2u) {
             for (uint k0 = 0u; k0 < KC; k0 += 16u) {
-                MatA ma;
-                MatB mb;
-                coopMatLoad(ma, kda_p_b, row0 * KC + k0, KC, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, kda_u_b, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+                MatAh ma;
+                MatBh mb;
+                coopMatLoad(ma, kda_p_h, row0 * KC + k0, KC, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, kda_u_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
                 acc = coopMatMulAdd(ma, mb, acc);
             }
             [[unroll]] for (uint rh = 0u; rh < 2u; rh++) {
@@ -3610,17 +3614,17 @@ void main() {
             [[unroll]] for (uint e = 4u; e < 8u; e++) S[i][e] *= g1;
         }
         for (uint k0 = 0u; k0 < KC; k0 += 16u) {
-            MatB mb;
-            coopMatLoad(mb, kda_u_b, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+            MatBh mb;
+            coopMatLoad(mb, kda_u_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
             [[unroll]] for (uint i = 0u; i < 2u; i++) {
-                MatA ma;
+                MatAh ma;
                 coopMatLoad(ma, kda_tmp, k0 * D + srow0 + 16u * i, D, gl_CooperativeMatrixLayoutColumnMajor);
                 S[i] = coopMatMulAdd(ma, mb, S[i]);
             }
         }
         if (t0 + KC < n_rows) {
             [[unroll]] for (uint i = 0u; i < 2u; i++) {
-                KDA_STORE_BF16(S[i], kda_s_b, (srow0 + 16u * i) * NB, NB)
+                KDA_STORE_F16(S[i], kda_s_h, (srow0 + 16u * i) * NB, NB)
             }
             barrier();
         }
@@ -3630,8 +3634,10 @@ void main() {
         coopMatStore(S[i], st.v, srow0 + 16u * i, D, gl_CooperativeMatrixLayoutColumnMajor);
     }
 }
-#undef KDA_STORE_BF16
-#undef MatCb
+#undef KDA_STORE_F16
+#undef MatCh
+#undef MatBh
+#undef MatAh
 #undef KC
 #undef NB
 #endif
