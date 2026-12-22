@@ -177,8 +177,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Sg
 #endif
 
 // 32 halfs = 64 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
-// keeps every configuration <= 16 KiB (2 WGs/core).
+// keeps every configuration <= 16 KiB (2 WGs/core). Stored packed as uvec2
+// (4 elements = 8 bytes per entry) for 64-bit SMEM writes.
 #define SGM8_STRIDE 32u
+#define SGM8_X_STRIDE (SGM8_STRIDE >> 2u)
+#define SGM8_W_STRIDE (SGM8_STRIDE >> 2u)
 
 #if defined(SGM8_SMALL)
 #define SGM8_TM 32u
@@ -208,8 +211,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Sg
 #endif
 #define SGM8_OUT_PHASES ((SGM8_SGS + SGM8_OUT_SGS - 1u) / SGM8_OUT_SGS)
 
-shared SGM8_ELEM sgm8_x[SGM8_TM * SGM8_STRIDE];
-shared SGM8_ELEM sgm8_w[SGM8_TN * SGM8_STRIDE];
+shared uvec2 sgm8_x[SGM8_TM * SGM8_X_STRIDE];
+shared uvec2 sgm8_w[SGM8_TN * SGM8_W_STRIDE];
 shared float sgm8_out[SGM8_OUT_SGS * 64u];
 #if defined(SGM8_MOE_FAST_VEC)
 #if !(defined(SGM8_NVFP4) && defined(SGM8_X_F16))
@@ -309,12 +312,20 @@ uint sgm8_vec4_max_bits(vec4 v) {
     return max(max(ab.x, ab.y), max(ab.z, ab.w));
 }
 
+uvec2 sgm8_pack4(f16vec4 h) {
+    const u16vec4 u = float16BitsToUint16(h);
+    return uvec2(pack32(u.xy), pack32(u.zw));
+}
+#ifdef SGM8_BF16_MAT
+uvec2 sgm8_pack4_bf(bf16vec4 b) {
+    const u16vec4 u = bfloat16BitsToUintEXT(b);
+    return uvec2(pack32(u.xy), pack32(u.zw));
+}
+#endif
+
 #if !defined(SGM8_MOE_FAST_VEC) && !defined(SGM8_BF16_MAT)
 void sgm8_store_w4(uint dst, f16vec4 h) {
-    sgm8_w[dst + 0u] = h.x;
-    sgm8_w[dst + 1u] = h.y;
-    sgm8_w[dst + 2u] = h.z;
-    sgm8_w[dst + 3u] = h.w;
+    sgm8_w[dst] = sgm8_pack4(h);
 }
 
 void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ovf) {
@@ -335,9 +346,9 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         uintBitsToFloat(v1.z << 16u), uintBitsToFloat(v1.z & 0xffff0000u),
         uintBitsToFloat(v1.w << 16u), uintBitsToFloat(v1.w & 0xffff0000u));
     sgm8_store_w4(dst + 0u, f16vec4(f0));
-    sgm8_store_w4(dst + 4u, f16vec4(f1));
-    sgm8_store_w4(dst + 8u, f16vec4(f2));
-    sgm8_store_w4(dst + 12u, f16vec4(f3));
+    sgm8_store_w4(dst + 1u, f16vec4(f1));
+    sgm8_store_w4(dst + 2u, f16vec4(f2));
+    sgm8_store_w4(dst + 3u, f16vec4(f3));
     const uvec4 lo = max(v0 & uvec4(0x7fffu), v1 & uvec4(0x7fffu));
     const uvec4 hi = max((v0 >> 16u) & uvec4(0x7fffu), (v1 >> 16u) & uvec4(0x7fffu));
     const uvec4 am = max(lo, hi);
@@ -357,14 +368,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         const f16vec2 w13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
         const f16vec2 w46 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
         const f16vec2 w57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
-        sgm8_w[dst + 8u * g + 0u] = w02.x;
-        sgm8_w[dst + 8u * g + 1u] = w13.x;
-        sgm8_w[dst + 8u * g + 2u] = w02.y;
-        sgm8_w[dst + 8u * g + 3u] = w13.y;
-        sgm8_w[dst + 8u * g + 4u] = w46.x;
-        sgm8_w[dst + 8u * g + 5u] = w57.x;
-        sgm8_w[dst + 8u * g + 6u] = w46.y;
-        sgm8_w[dst + 8u * g + 7u] = w57.y;
+        sgm8_store_w4(dst + 2u * g + 0u, f16vec4(w02.x, w13.x, w02.y, w13.y));
+        sgm8_store_w4(dst + 2u * g + 1u, f16vec4(w46.x, w57.x, w46.y, w57.y));
     }
 #elif defined(SGM8_NVFP4)
     const uint t = k0 >> 5u;
@@ -387,16 +392,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         const f16vec2 a1 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 8u) & 255u]);
         const f16vec2 a2p = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 16u) & 255u]);
         const f16vec2 a3 = uint16BitsToFloat16(sgm8_fp4_lut[word >> 24u]);
-        const f16vec4 hx = dh * f16vec4(a0.x, a1.x, a2p.x, a3.x);
-        const f16vec4 hy = dh * f16vec4(a0.y, a1.y, a2p.y, a3.y);
-        sgm8_w[dst + 4u * q + 0u] = hx.x;
-        sgm8_w[dst + 4u * q + 1u] = hx.y;
-        sgm8_w[dst + 4u * q + 2u] = hx.z;
-        sgm8_w[dst + 4u * q + 3u] = hx.w;
-        sgm8_w[dst + 8u + 4u * q + 0u] = hy.x;
-        sgm8_w[dst + 8u + 4u * q + 1u] = hy.y;
-        sgm8_w[dst + 8u + 4u * q + 2u] = hy.z;
-        sgm8_w[dst + 8u + 4u * q + 3u] = hy.w;
+        sgm8_store_w4(dst + q, dh * f16vec4(a0.x, a1.x, a2p.x, a3.x));
+        sgm8_store_w4(dst + 2u + q, dh * f16vec4(a0.y, a1.y, a2p.y, a3.y));
     }
 #elif defined(SGM8_MXFP4)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 17u;
@@ -413,7 +410,7 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         const vec4 v = kh == 0u
             ? vec4(float(a0.x), float(a1.x), float(a2.x), float(a3.x))
             : vec4(float(a0.y), float(a1.y), float(a2.y), float(a3.y));
-        sgm8_store_w4(dst + 4u * g, f16vec4(d * v));
+        sgm8_store_w4(dst + g, f16vec4(d * v));
     }
 #elif defined(SGM8_IQ4_NL)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 18u;
@@ -438,8 +435,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         const f16vec4 v1 = kh == 0u
             ? f16vec4(a4.x, a5.x, a6.x, a7.x)
             : f16vec4(a4.y, a5.y, a6.y, a7.y);
-        sgm8_store_w4(dst + 8u * g + 0u, dh * v0);
-        sgm8_store_w4(dst + 8u * g + 4u, dh * v1);
+        sgm8_store_w4(dst + 2u * g + 0u, dh * v0);
+        sgm8_store_w4(dst + 2u * g + 1u, dh * v1);
     }
 #elif defined(SGM8_IQ2_S)
     const uint64_t b = row + uint64_t(k0 >> 8u) * 82u;
@@ -470,8 +467,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         const vec4 s1 = vec4(
             (signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
             (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
-        sgm8_store_w4(dst + 8u * half_l + 0u, f16vec4((dl * m0) * s0));
-        sgm8_store_w4(dst + 8u * half_l + 4u, f16vec4((dl * m1) * s1));
+        sgm8_store_w4(dst + 2u * half_l + 0u, f16vec4((dl * m0) * s0));
+        sgm8_store_w4(dst + 2u * half_l + 1u, f16vec4((dl * m1) * s1));
     }
 #elif defined(SGM8_IQ2_XS)
     const uint64_t b = row + uint64_t(k0 >> 8u) * 74u;
@@ -500,8 +497,8 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
         const vec4 s1 = vec4(
             (signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
             (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
-        sgm8_store_w4(dst + 8u * half_l + 0u, f16vec4((dl * m0) * s0));
-        sgm8_store_w4(dst + 8u * half_l + 4u, f16vec4((dl * m1) * s1));
+        sgm8_store_w4(dst + 2u * half_l + 0u, f16vec4((dl * m0) * s0));
+        sgm8_store_w4(dst + 2u * half_l + 1u, f16vec4((dl * m1) * s1));
     }
 #elif defined(SGM8_IQ1_M)
     const uint64_t b = row + uint64_t(k0 >> 8u) * 56u;
@@ -533,29 +530,17 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
             float(bitfieldExtract(int(p16), 10, 2)),
             float(bitfieldExtract(int(p16), 12, 2)),
             float(bitfieldExtract(int(p16), 14, 2))) + vec4(delta));
-        sgm8_store_w4(dst + 8u * half_l + 0u, f16vec4(f0));
-        sgm8_store_w4(dst + 8u * half_l + 4u, f16vec4(f1));
+        sgm8_store_w4(dst + 2u * half_l + 0u, f16vec4(f0));
+        sgm8_store_w4(dst + 2u * half_l + 1u, f16vec4(f1));
     }
 #elif defined(SGM8_F16)
     const uint64_t p = row + 2u * uint64_t(k0 + 16u * kh);
     const uvec4 v0 = SgM8ROU32x4(p).v[0];
     const uvec4 v1 = SgM8ROU32x4(p + 16u).v[0];
-    sgm8_w[dst + 0u]  = uint16BitsToFloat16(uint16_t(v0.x));
-    sgm8_w[dst + 1u]  = uint16BitsToFloat16(uint16_t(v0.x >> 16u));
-    sgm8_w[dst + 2u]  = uint16BitsToFloat16(uint16_t(v0.y));
-    sgm8_w[dst + 3u]  = uint16BitsToFloat16(uint16_t(v0.y >> 16u));
-    sgm8_w[dst + 4u]  = uint16BitsToFloat16(uint16_t(v0.z));
-    sgm8_w[dst + 5u]  = uint16BitsToFloat16(uint16_t(v0.z >> 16u));
-    sgm8_w[dst + 6u]  = uint16BitsToFloat16(uint16_t(v0.w));
-    sgm8_w[dst + 7u]  = uint16BitsToFloat16(uint16_t(v0.w >> 16u));
-    sgm8_w[dst + 8u]  = uint16BitsToFloat16(uint16_t(v1.x));
-    sgm8_w[dst + 9u]  = uint16BitsToFloat16(uint16_t(v1.x >> 16u));
-    sgm8_w[dst + 10u] = uint16BitsToFloat16(uint16_t(v1.y));
-    sgm8_w[dst + 11u] = uint16BitsToFloat16(uint16_t(v1.y >> 16u));
-    sgm8_w[dst + 12u] = uint16BitsToFloat16(uint16_t(v1.z));
-    sgm8_w[dst + 13u] = uint16BitsToFloat16(uint16_t(v1.z >> 16u));
-    sgm8_w[dst + 14u] = uint16BitsToFloat16(uint16_t(v1.w));
-    sgm8_w[dst + 15u] = uint16BitsToFloat16(uint16_t(v1.w >> 16u));
+    sgm8_w[dst + 0u] = v0.xy;
+    sgm8_w[dst + 1u] = v0.zw;
+    sgm8_w[dst + 2u] = v1.xy;
+    sgm8_w[dst + 3u] = v1.zw;
     const uvec4 lo = max(v0 & uvec4(0x7fffu), v1 & uvec4(0x7fffu));
     const uvec4 hi = max((v0 >> 16u) & uvec4(0x7fffu), (v1 >> 16u) & uvec4(0x7fffu));
     const uvec4 am = max(lo, hi);
@@ -566,20 +551,11 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout bool ov
 
 #ifdef SGM8_MOE_FAST_VEC
 void sgm8_fast_store_x4(uint x_dst, f16vec4 hx) {
-    sgm8_x[x_dst + 0u] = hx.x;
-    sgm8_x[x_dst + 1u] = hx.y;
-    sgm8_x[x_dst + 2u] = hx.z;
-    sgm8_x[x_dst + 3u] = hx.w;
+    sgm8_x[x_dst] = sgm8_pack4(hx);
 }
 #ifdef SGM8_X_F16
 void sgm8_fast_load_x16(uint x_dst, uint64_t addr) {
-    const uvec2 xh = SgM8ROU32x2(addr).v[0];
-    const f16vec2 h0 = uint16BitsToFloat16(unpack16(xh.x));
-    const f16vec2 h1 = uint16BitsToFloat16(unpack16(xh.y));
-    sgm8_x[x_dst + 0u] = h0.x;
-    sgm8_x[x_dst + 1u] = h0.y;
-    sgm8_x[x_dst + 2u] = h1.x;
-    sgm8_x[x_dst + 3u] = h1.y;
+    sgm8_x[x_dst] = SgM8ROU32x2(addr).v[0];
 }
 #endif
 
@@ -591,16 +567,8 @@ void sgm8_nvfp4_fast_store(uint dst, float16_t dh, uvec2 qv) {
         const f16vec2 a1 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 8u) & 255u]);
         const f16vec2 a2 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 16u) & 255u]);
         const f16vec2 a3 = uint16BitsToFloat16(sgm8_fp4_lut[word >> 24u]);
-        const f16vec4 hx = dh * f16vec4(a0.x, a1.x, a2.x, a3.x);
-        const f16vec4 hy = dh * f16vec4(a0.y, a1.y, a2.y, a3.y);
-        sgm8_w[dst + 4u * q + 0u] = hx.x;
-        sgm8_w[dst + 4u * q + 1u] = hx.y;
-        sgm8_w[dst + 4u * q + 2u] = hx.z;
-        sgm8_w[dst + 4u * q + 3u] = hx.w;
-        sgm8_w[dst + 8u + 4u * q + 0u] = hy.x;
-        sgm8_w[dst + 8u + 4u * q + 1u] = hy.y;
-        sgm8_w[dst + 8u + 4u * q + 2u] = hy.z;
-        sgm8_w[dst + 8u + 4u * q + 3u] = hy.w;
+        sgm8_w[dst + q] = sgm8_pack4(dh * f16vec4(a0.x, a1.x, a2.x, a3.x));
+        sgm8_w[dst + 2u + q] = sgm8_pack4(dh * f16vec4(a0.y, a1.y, a2.y, a3.y));
     }
 }
 #endif
@@ -652,12 +620,12 @@ void main() {
         + (uint64_t(expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
     const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
 #endif
-    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+    const uint w_dst = dr * SGM8_W_STRIDE + 4u * kh;
 
     // 256 threads load 32x32 X: 4 elements per thread.
     const uint xm = tid >> 3u;
     const uint xk = (tid & 7u) * 4u;
-    const uint x_dst = xm * SGM8_STRIDE + xk;
+    const uint x_dst = xm * SGM8_X_STRIDE + (xk >> 2u);
 
     const uint sg_m = (sg >> 2u) * 16u;
 #ifdef SGM8_SITU_F16
@@ -711,12 +679,16 @@ void main() {
             const uint sw = RO_U32(b).v[0];
             // Half 0 (k0)
             {
+#ifdef SGM8_X_F16
+                const uvec2 xh0 = SgM8ROU32x2(x_load + 2u * uint64_t(k0)).v[0];
+#else
+                const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
+#endif
                 const uvec2 q_lo = SgM8ROU32x2(b + 4u + 8u * kh).v[0];
                 sgm8_nvfp4_fast_store(w_dst, uint16BitsToFloat16(sgm8_e4m3_lut[(sw >> (8u * kh)) & 0xffu]), q_lo);
 #ifdef SGM8_X_F16
-                sgm8_fast_load_x16(x_dst, x_load + 2u * uint64_t(k0));
+                sgm8_x[x_dst] = xh0;
 #else
-                const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
                 max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx0));
                 sgm8_fast_store_x4(x_dst, f16vec4(fx0));
 #endif
@@ -725,13 +697,13 @@ void main() {
                     if (tiny_m) {
                         [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                             MatA8 ma0; MatB8 mb[2];
-                            coopMatLoad(ma0, sgm8_x, ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(ma0, sgm8_x, ks >> 2u, SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
-                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
                                 acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
@@ -740,13 +712,13 @@ void main() {
                         [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                             MatA8 ma[2]; MatB8 mb[2];
                             [[unroll]] for (uint i = 0u; i < 2u; i++)
-                                coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                                coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
-                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                             [[unroll]] for (uint i = 0u; i < 2u; i++)
                                 [[unroll]] for (uint j = 0u; j < 2u; j++)
@@ -757,15 +729,15 @@ void main() {
                     [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                         MatA8 ma[2]; MatB8 mb[4];
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
-                            coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                        coopMatLoad(mb[0], sgm8_w, (sg_n + 0u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[1], sgm8_w, (sg_n + 8u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[2], sgm8_w, (64u + sg_n + 0u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[3], sgm8_w, (64u + sg_n + 8u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[0], sgm8_w, (sg_n + 0u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[1], sgm8_w, (sg_n + 8u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[2], sgm8_w, (64u + sg_n + 0u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[3], sgm8_w, (64u + sg_n + 8u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                         [[unroll]] for (uint j = 0u; j < 4u; j++)
-                            coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
                             [[unroll]] for (uint j = 0u; j < 4u; j++)
@@ -776,12 +748,16 @@ void main() {
             }
             // Half 1 (k0 + 32)
             {
+#ifdef SGM8_X_F16
+                const uvec2 xh1 = SgM8ROU32x2(x_load + 2u * uint64_t(k0 + 32u)).v[0];
+#else
+                const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u)).v[0];
+#endif
                 const uvec2 q_hi = SgM8ROU32x2(b + 20u + 8u * kh).v[0];
                 sgm8_nvfp4_fast_store(w_dst, uint16BitsToFloat16(sgm8_e4m3_lut[(sw >> (16u + 8u * kh)) & 0xffu]), q_hi);
 #ifdef SGM8_X_F16
-                sgm8_fast_load_x16(x_dst, x_load + 2u * uint64_t(k0 + 32u));
+                sgm8_x[x_dst] = xh1;
 #else
-                const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u)).v[0];
                 max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx1));
                 sgm8_fast_store_x4(x_dst, f16vec4(fx1));
 #endif
@@ -790,13 +766,13 @@ void main() {
                     if (tiny_m) {
                         [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                             MatA8 ma0; MatB8 mb[2];
-                            coopMatLoad(ma0, sgm8_x, ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(ma0, sgm8_x, ks >> 2u, SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
-                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
                                 acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
@@ -805,13 +781,13 @@ void main() {
                         [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                             MatA8 ma[2]; MatB8 mb[2];
                             [[unroll]] for (uint i = 0u; i < 2u; i++)
-                                coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                                coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
-                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                             [[unroll]] for (uint i = 0u; i < 2u; i++)
                                 [[unroll]] for (uint j = 0u; j < 2u; j++)
@@ -822,15 +798,15 @@ void main() {
                     [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                         MatA8 ma[2]; MatB8 mb[4];
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
-                            coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                        coopMatLoad(mb[0], sgm8_w, (sg_n + 0u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[1], sgm8_w, (sg_n + 8u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[2], sgm8_w, (64u + sg_n + 0u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[3], sgm8_w, (64u + sg_n + 8u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[0], sgm8_w, (sg_n + 0u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[1], sgm8_w, (sg_n + 8u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[2], sgm8_w, (64u + sg_n + 0u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[3], sgm8_w, (64u + sg_n + 8u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                         [[unroll]] for (uint j = 0u; j < 4u; j++)
-                            coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
                             [[unroll]] for (uint j = 0u; j < 4u; j++)
@@ -842,6 +818,11 @@ void main() {
         }
 #elif defined(SGM8_Q8_0)
         for (uint k0 = 0u; k0 < K; k0 += 32u) {
+#ifdef SGM8_X_F16
+            const uvec2 xh = SgM8ROU32x2(x_load + 2u * uint64_t(k0)).v[0];
+#else
+            const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
+#endif
             const uint64_t b = w_row + uint64_t(k0 >> 5u) * 34u;
             const uint dbits = uint(SgM8ROU16(b).v[0]);
             const f16vec2 d2 = f16vec2(uint16BitsToFloat16(uint16_t(dbits)));
@@ -854,19 +835,12 @@ void main() {
                 const f16vec2 h13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
                 const f16vec2 h46 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
                 const f16vec2 h57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
-                sgm8_w[w_dst + 8u * g + 0u] = h02.x;
-                sgm8_w[w_dst + 8u * g + 1u] = h13.x;
-                sgm8_w[w_dst + 8u * g + 2u] = h02.y;
-                sgm8_w[w_dst + 8u * g + 3u] = h13.y;
-                sgm8_w[w_dst + 8u * g + 4u] = h46.x;
-                sgm8_w[w_dst + 8u * g + 5u] = h57.x;
-                sgm8_w[w_dst + 8u * g + 6u] = h46.y;
-                sgm8_w[w_dst + 8u * g + 7u] = h57.y;
+                sgm8_w[w_dst + 2u * g + 0u] = sgm8_pack4(f16vec4(h02.x, h13.x, h02.y, h13.y));
+                sgm8_w[w_dst + 2u * g + 1u] = sgm8_pack4(f16vec4(h46.x, h57.x, h46.y, h57.y));
             }
 #ifdef SGM8_X_F16
-            sgm8_fast_load_x16(x_dst, x_load + 2u * uint64_t(k0));
+            sgm8_x[x_dst] = xh;
 #else
-            const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
             max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx));
             sgm8_fast_store_x4(x_dst, f16vec4(fx));
 #endif
@@ -875,13 +849,13 @@ void main() {
                 if (tiny_m) {
                     [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                         MatA8 ma0; MatB8 mb[2];
-                        coopMatLoad(ma0, sgm8_x, ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(ma0, sgm8_x, ks >> 2u, SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                        coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                         [[unroll]] for (uint j = 0u; j < 2u; j++)
-                            coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                         [[unroll]] for (uint j = 0u; j < 2u; j++)
                             acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
@@ -890,13 +864,13 @@ void main() {
                     [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                         MatA8 ma[2]; MatB8 mb[2];
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
-                            coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                        coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                        coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[0], sgm8_w, eff_sg_n * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[1], sgm8_w, (64u + eff_sg_n) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                         [[unroll]] for (uint j = 0u; j < 2u; j++)
-                            coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
                             [[unroll]] for (uint j = 0u; j < 2u; j++)
@@ -907,15 +881,15 @@ void main() {
                 [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                     MatA8 ma[2]; MatB8 mb[4];
                     [[unroll]] for (uint i = 0u; i < 2u; i++)
-                        coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef SGM8_SITU_F16
-                    coopMatLoad(mb[0], sgm8_w, (sg_n + 0u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(mb[1], sgm8_w, (sg_n + 8u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(mb[2], sgm8_w, (64u + sg_n + 0u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(mb[3], sgm8_w, (64u + sg_n + 8u) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(mb[0], sgm8_w, (sg_n + 0u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(mb[1], sgm8_w, (sg_n + 8u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(mb[2], sgm8_w, (64u + sg_n + 0u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(mb[3], sgm8_w, (64u + sg_n + 8u) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #else
                     [[unroll]] for (uint j = 0u; j < 4u; j++)
-                        coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
                     [[unroll]] for (uint i = 0u; i < 2u; i++)
                         [[unroll]] for (uint j = 0u; j < 4u; j++)
@@ -1105,22 +1079,17 @@ void main() {
     }
 }
 #else
-#define SGM8_MOE_LOAD_X_AND_MMA(K_CUR) do { \
-    const vec4 fx_ = SgM8ROF32x4(x_load + 4u * uint64_t(K_CUR)).v[0]; \
-    max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx_)); \
-    const f16vec4 hx_ = f16vec4(fx_); \
-    sgm8_x[x_dst + 0u] = hx_.x; \
-    sgm8_x[x_dst + 1u] = hx_.y; \
-    sgm8_x[x_dst + 2u] = hx_.z; \
-    sgm8_x[x_dst + 3u] = hx_.w; \
+#define SGM8_MOE_MMA_ONLY(FX_) do { \
+    max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(FX_)); \
+    sgm8_x[x_dst] = sgm8_pack4(f16vec4(FX_)); \
     barrier(); \
     if (narrow_m) { \
         if (tiny_m) { \
             [[unroll]] for (uint ks_ = 0u; ks_ < 32u; ks_ += 8u) { \
                 MatA8 ma0_; MatB8 mb_[2]; \
-                coopMatLoad(ma0_, sgm8_x, ks_, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(ma0_, sgm8_x, ks_ >> 2u, SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
                 [[unroll]] for (uint j_ = 0u; j_ < 2u; j_++) \
-                    coopMatLoad(mb_[j_], sgm8_w, (eff_sg_n + 8u * j_) * SGM8_STRIDE + ks_, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+                    coopMatLoad(mb_[j_], sgm8_w, (eff_sg_n + 8u * j_) * SGM8_W_STRIDE + (ks_ >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
                 [[unroll]] for (uint j_ = 0u; j_ < 2u; j_++) \
                     acc[0][j_] = coopMatMulAdd(ma0_, mb_[j_], acc[0][j_]); \
             } \
@@ -1128,9 +1097,9 @@ void main() {
             [[unroll]] for (uint ks_ = 0u; ks_ < 32u; ks_ += 8u) { \
                 MatA8 ma_[2]; MatB8 mb_[2]; \
                 [[unroll]] for (uint i_ = 0u; i_ < 2u; i_++) \
-                    coopMatLoad(ma_[i_], sgm8_x, (8u * i_) * SGM8_STRIDE + ks_, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+                    coopMatLoad(ma_[i_], sgm8_x, (8u * i_) * SGM8_X_STRIDE + (ks_ >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
                 [[unroll]] for (uint j_ = 0u; j_ < 2u; j_++) \
-                    coopMatLoad(mb_[j_], sgm8_w, (eff_sg_n + 8u * j_) * SGM8_STRIDE + ks_, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+                    coopMatLoad(mb_[j_], sgm8_w, (eff_sg_n + 8u * j_) * SGM8_W_STRIDE + (ks_ >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
                 [[unroll]] for (uint i_ = 0u; i_ < 2u; i_++) \
                     [[unroll]] for (uint j_ = 0u; j_ < 2u; j_++) \
                         acc[i_][j_] = coopMatMulAdd(ma_[i_], mb_[j_], acc[i_][j_]); \
@@ -1140,9 +1109,9 @@ void main() {
         [[unroll]] for (uint ks_ = 0u; ks_ < 32u; ks_ += 8u) { \
             MatA8 ma_[2]; MatB8 mb_[4]; \
             [[unroll]] for (uint i_ = 0u; i_ < 2u; i_++) \
-                coopMatLoad(ma_[i_], sgm8_x, (sg_m + 8u * i_) * SGM8_STRIDE + ks_, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(ma_[i_], sgm8_x, (sg_m + 8u * i_) * SGM8_X_STRIDE + (ks_ >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
             [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) \
-                coopMatLoad(mb_[j_], sgm8_w, (sg_n + 8u * j_) * SGM8_STRIDE + ks_, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+                coopMatLoad(mb_[j_], sgm8_w, (sg_n + 8u * j_) * SGM8_W_STRIDE + (ks_ >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
             [[unroll]] for (uint i_ = 0u; i_ < 2u; i_++) \
                 [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) \
                     acc[i_][j_] = coopMatMulAdd(ma_[i_], mb_[j_], acc[i_][j_]); \
@@ -1173,12 +1142,12 @@ void main() {
     const uint dr = tid >> 1u;
     const uint kh = tid & 1u;
     const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
-    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+    const uint w_dst = dr * SGM8_W_STRIDE + 4u * kh;
 
     // 256 threads load 32x32 X: 1 F32x4 per thread.
     const uint xm = tid >> 3u;
     const uint xk = (tid & 7u) * 4u;
-    const uint x_dst = xm * SGM8_STRIDE + xk;
+    const uint x_dst = xm * SGM8_X_STRIDE + (xk >> 2u);
 
     const uint sg_m = (sg >> 2u) * 16u;
     const uint sg_n = (sg & 3u) * 32u;
@@ -1214,10 +1183,11 @@ void main() {
             const float d = glm53_h2f(hdr.x & 0xffffu);
             const float dmin = glm53_h2f(hdr.x >> 16u);
             local_ovf = local_ovf || ((hdr.x & 0x7fffu) >= 0x7c00u) || (((hdr.x >> 16u) & 0x7fffu) >= 0x7c00u);
-            [[unroll]] for (uint pair = 0u; pair < 4u; pair++) {
+            [[dont_unroll]] for (uint pair = 0u; pair < 4u; pair++) {
                 const uvec4 q_raw = SgM8ROU32x4(b + 16u + 32u * pair + 16u * kh).v[0];
                 [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
                     const uint j = 2u * pair + sub;
+                    const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u * j)).v[0];
                     const uint sh = 8u * (j & 3u);
                     const uint sb = hdr.y >> sh, mb = hdr.z >> sh, ex = hdr.w >> sh;
                     const uint sc = j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
@@ -1233,9 +1203,9 @@ void main() {
                         const uint w = q[c];
                         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
                         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-                        sgm8_store_w4(w_dst + 4u * c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
+                        sgm8_store_w4(w_dst + c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
                     }
-                    SGM8_MOE_LOAD_X_AND_MMA(k0 + 32u * j);
+                    SGM8_MOE_MMA_ONLY(fx);
                 }
             }
         }
@@ -1248,10 +1218,11 @@ void main() {
             const float dmin = glm53_h2f(hdr.x >> 16u);
             local_ovf = local_ovf || ((hdr.x & 0x7fffu) >= 0x7c00u) || (((hdr.x >> 16u) & 0x7fffu) >= 0x7c00u);
             const uvec4 h_raw = SgM8ROU32x4(b + 16u + 16u * kh).v[0];
-            [[unroll]] for (uint pair = 0u; pair < 4u; pair++) {
+            [[dont_unroll]] for (uint pair = 0u; pair < 4u; pair++) {
                 const uvec4 q_raw = SgM8ROU32x4(b + 48u + 32u * pair + 16u * kh).v[0];
                 [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
                     const uint j = 2u * pair + sub;
+                    const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u * j)).v[0];
                     const uint sh = 8u * (j & 3u);
                     const uint sb = hdr.y >> sh, mb = hdr.z >> sh, ex = hdr.w >> sh;
                     const uint sc = j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
@@ -1268,9 +1239,9 @@ void main() {
                         const uint w = cv[c];
                         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
                         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                        sgm8_store_w4(w_dst + 4u * c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
+                        sgm8_store_w4(w_dst + c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
                     }
-                    SGM8_MOE_LOAD_X_AND_MMA(k0 + 32u * j);
+                    SGM8_MOE_MMA_ONLY(fx);
                 }
             }
         }
@@ -1281,7 +1252,7 @@ void main() {
             const uint dbits = uint(SgM8ROU16(b).v[104]);
             const float d = glm53_h2f(dbits);
             local_ovf = local_ovf || ((dbits & 0x7fffu) >= 0x7c00u);
-            [[unroll]] for (uint n = 0u; n < 2u; n++) {
+            [[dont_unroll]] for (uint n = 0u; n < 2u; n++) {
                 const u16vec4 sw_vec = SgM8U16x4(b + 192u + 8u * n).v[0];
                 const u16vec4 qh0 = SgM8U16x4(b + 128u + 32u * n + 16u * kh).v[0];
                 const u16vec4 qh1 = SgM8U16x4(b + 128u + 32u * n + 16u * kh + 8u).v[0];
@@ -1289,7 +1260,8 @@ void main() {
                 const u16vec4 ql0_1 = SgM8U16x4(b + 64u * n + 16u * kh + 8u).v[0];
                 const u16vec4 ql1_0 = SgM8U16x4(b + 64u * n + 32u + 16u * kh).v[0];
                 const u16vec4 ql1_1 = SgM8U16x4(b + 64u * n + 32u + 16u * kh + 8u).v[0];
-                [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                [[dont_unroll]] for (uint q = 0u; q < 4u; q++) {
+                    const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u * (4u * n + q))).v[0];
                     const uint sw = uint(sw_vec[q]);
                     const float s = d * float(int(sw << (kh == 0u ? 24u : 16u)) >> 24);
                     // Max |code - 32| = 32; 0x44ffe000 = 2047.0 (2047 * 32 = 65504).
@@ -1306,76 +1278,123 @@ void main() {
                         const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
                         const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
                         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                        sgm8_store_w4(w_dst + 8u * g + 0u, f16vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y))));
-                        sgm8_store_w4(w_dst + 8u * g + 4u, f16vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y))));
+                        sgm8_store_w4(w_dst + 2u * g + 0u, f16vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y))));
+                        sgm8_store_w4(w_dst + 2u * g + 1u, f16vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y))));
                     }
-                    SGM8_MOE_LOAD_X_AND_MMA(k0 + 32u * (4u * n + q));
+                    SGM8_MOE_MMA_ONLY(fx);
                 }
             }
         }
 #elif defined(SGM8_IQ1_S)
-        // K % 256 == 0 for IQ1_S: hoist superblock d (8x) and use shared LUT.
+        // K % 256 == 0 for IQ1_S: hoist superblock d (8x), use shared LUT,
+        // native FP16 dequant when dl is normal/zero (grid+delta in {-1.125..1.125}
+        // is exact in FP16), exact FP32 fallback on subnormal dl, and exact ovf.
         for (uint k0 = 0u; k0 < K; k0 += 256u) {
             const uint64_t b = w_row + uint64_t(k0 >> 8u) * 50u;
             const uint dbits = uint(SgM8ROU16(b).v[0]);
             const float d = glm53_h2f(dbits);
             local_ovf = local_ovf || ((dbits & 0x7fffu) >= 0x7c00u);
-            [[unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+            [[dont_unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+                const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u * ib)).v[0];
                 const uint qh = uint(SgM8ROU16(b + 34u).v[ib]);
                 const float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
+                const uint dl_ab = floatBitsToUint(dl) & 0x7fffffffu;
                 // Max |IQ1_S grid + delta| = 1.125; 0x47637100 = 58225.0.
-                local_ovf = local_ovf || ((floatBitsToUint(dl) & 0x7fffffffu) > 0x47637100u);
-                const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+                local_ovf = local_ovf || (dl_ab > 0x47637100u);
                 const uint qs = uint(SgM8ROU16(b + 2u).v[2u * ib + kh]);
-                [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
-                    const uint l = 2u * kh + half_l;
-                    const uint idx = ((qs >> (8u * half_l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
-                    const uint p16 = (sgm8_iq1s_lut[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
-                    const vec4 f0 = dl * (vec4(
-                        float(bitfieldExtract(int(p16), 0, 2)),
-                        float(bitfieldExtract(int(p16), 2, 2)),
-                        float(bitfieldExtract(int(p16), 4, 2)),
-                        float(bitfieldExtract(int(p16), 6, 2))) + vec4(delta));
-                    const vec4 f1 = dl * (vec4(
-                        float(bitfieldExtract(int(p16), 8, 2)),
-                        float(bitfieldExtract(int(p16), 10, 2)),
-                        float(bitfieldExtract(int(p16), 12, 2)),
-                        float(bitfieldExtract(int(p16), 14, 2))) + vec4(delta));
-                    sgm8_store_w4(w_dst + 8u * half_l + 0u, f16vec4(f0));
-                    sgm8_store_w4(w_dst + 8u * half_l + 4u, f16vec4(f1));
+                if ((dl_ab - 1u) < 0x387fffffu) {
+                    const float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+                    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+                        const uint l = 2u * kh + half_l;
+                        const uint idx = ((qs >> (8u * half_l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+                        const uint p16 = (sgm8_iq1s_lut[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+                        const vec4 f0 = dl * (vec4(
+                            float(bitfieldExtract(int(p16), 0, 2)),
+                            float(bitfieldExtract(int(p16), 2, 2)),
+                            float(bitfieldExtract(int(p16), 4, 2)),
+                            float(bitfieldExtract(int(p16), 6, 2))) + vec4(delta));
+                        const vec4 f1 = dl * (vec4(
+                            float(bitfieldExtract(int(p16), 8, 2)),
+                            float(bitfieldExtract(int(p16), 10, 2)),
+                            float(bitfieldExtract(int(p16), 12, 2)),
+                            float(bitfieldExtract(int(p16), 14, 2))) + vec4(delta));
+                        sgm8_store_w4(w_dst + 2u * half_l + 0u, f16vec4(f0));
+                        sgm8_store_w4(w_dst + 2u * half_l + 1u, f16vec4(f1));
+                    }
+                } else {
+                    const float16_t dlh = float16_t(dl);
+                    const float16_t delta = (qh & 0x8000u) != 0u ? float16_t(-0.125) : float16_t(0.125);
+                    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+                        const uint l = 2u * kh + half_l;
+                        const uint idx = ((qs >> (8u * half_l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+                        const uint p16 = (sgm8_iq1s_lut[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+                        const f16vec4 f0 = dlh * (f16vec4(
+                            float16_t(bitfieldExtract(int(p16), 0, 2)),
+                            float16_t(bitfieldExtract(int(p16), 2, 2)),
+                            float16_t(bitfieldExtract(int(p16), 4, 2)),
+                            float16_t(bitfieldExtract(int(p16), 6, 2))) + f16vec4(delta));
+                        const f16vec4 f1 = dlh * (f16vec4(
+                            float16_t(bitfieldExtract(int(p16), 8, 2)),
+                            float16_t(bitfieldExtract(int(p16), 10, 2)),
+                            float16_t(bitfieldExtract(int(p16), 12, 2)),
+                            float16_t(bitfieldExtract(int(p16), 14, 2))) + f16vec4(delta));
+                        sgm8_store_w4(w_dst + 2u * half_l + 0u, f0);
+                        sgm8_store_w4(w_dst + 2u * half_l + 1u, f1);
+                    }
                 }
-                SGM8_MOE_LOAD_X_AND_MMA(k0 + 32u * ib);
+                SGM8_MOE_MMA_ONLY(fx);
             }
         }
 #elif defined(SGM8_IQ2_XXS)
-        // K % 256 == 0 for IQ2_XXS: hoist d (8x), use shared grid LUT + ALU signs.
+        // K % 256 == 0 for IQ2_XXS: hoist d (8x), use shared grid LUT + ALU signs,
+        // native FP16 dequant when scale is normal/zero, FP32 fallback on subnormal scale.
         for (uint k0 = 0u; k0 < K; k0 += 256u) {
             const uint64_t b = w_row + uint64_t(k0 >> 8u) * 66u;
             const uint dbits = uint(SgM8ROU16(b).v[0]);
             const float d = glm53_h2f(dbits);
             local_ovf = local_ovf || ((dbits & 0x7fffu) >= 0x7c00u);
-            [[unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+            [[dont_unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+                const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u * ib)).v[0];
                 const u16vec4 av = SgM8U16x4(b + 2u + 8u * ib).v[0];
                 const uint aux0 = pack32(av.xy);
                 const uint aux1 = pack32(av.zw);
                 const float scale = 0.125 * d * float(2u * (aux1 >> 28u) + 1u);
+                const uint sc_ab = floatBitsToUint(scale) & 0x7fffffffu;
                 // Max IQ2_XXS grid magnitude is 43; 0x44be6000 = 1523.0.
-                local_ovf = local_ovf || ((floatBitsToUint(scale) & 0x7fffffffu) > 0x44be6000u);
-                [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
-                    const uint l = 2u * kh + half_l;
-                    const uint gi = (aux0 >> (8u * l)) & 0xffu;
-                    const uint si = (aux1 >> (7u * l)) & 127u;
-                    const uint q = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
-                    const uvec4 sgv = (uvec4(q) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
-                    const uvec4 g = sgm8_iq2xxs_lut[gi] ^ sgv;
-                    const vec2 p0 = unpackHalf2x16(g.x);
-                    const vec2 p1 = unpackHalf2x16(g.y);
-                    const vec2 p2 = unpackHalf2x16(g.z);
-                    const vec2 p3 = unpackHalf2x16(g.w);
-                    sgm8_store_w4(w_dst + 8u * half_l + 0u, f16vec4(scale * vec4(p0.x, p1.x, p2.x, p3.x)));
-                    sgm8_store_w4(w_dst + 8u * half_l + 4u, f16vec4(scale * vec4(p0.y, p1.y, p2.y, p3.y)));
+                local_ovf = local_ovf || (sc_ab > 0x44be6000u);
+                if ((sc_ab - 1u) < 0x387fffffu) {
+                    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+                        const uint l = 2u * kh + half_l;
+                        const uint gi = (aux0 >> (8u * l)) & 0xffu;
+                        const uint si = (aux1 >> (7u * l)) & 127u;
+                        const uint q = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+                        const uvec4 sgv = (uvec4(q) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                        const uvec4 g = sgm8_iq2xxs_lut[gi] ^ sgv;
+                        const vec2 p0 = unpackHalf2x16(g.x);
+                        const vec2 p1 = unpackHalf2x16(g.y);
+                        const vec2 p2 = unpackHalf2x16(g.z);
+                        const vec2 p3 = unpackHalf2x16(g.w);
+                        sgm8_store_w4(w_dst + 2u * half_l + 0u, f16vec4(scale * vec4(p0.x, p1.x, p2.x, p3.x)));
+                        sgm8_store_w4(w_dst + 2u * half_l + 1u, f16vec4(scale * vec4(p0.y, p1.y, p2.y, p3.y)));
+                    }
+                } else {
+                    const float16_t sc_h = float16_t(scale);
+                    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+                        const uint l = 2u * kh + half_l;
+                        const uint gi = (aux0 >> (8u * l)) & 0xffu;
+                        const uint si = (aux1 >> (7u * l)) & 127u;
+                        const uint q = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+                        const uvec4 sgv = (uvec4(q) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+                        const uvec4 g = sgm8_iq2xxs_lut[gi] ^ sgv;
+                        const f16vec2 p0 = uint16BitsToFloat16(unpack16(g.x)) * sc_h;
+                        const f16vec2 p1 = uint16BitsToFloat16(unpack16(g.y)) * sc_h;
+                        const f16vec2 p2 = uint16BitsToFloat16(unpack16(g.z)) * sc_h;
+                        const f16vec2 p3 = uint16BitsToFloat16(unpack16(g.w)) * sc_h;
+                        sgm8_store_w4(w_dst + 2u * half_l + 0u, f16vec4(p0.x, p1.x, p2.x, p3.x));
+                        sgm8_store_w4(w_dst + 2u * half_l + 1u, f16vec4(p0.y, p1.y, p2.y, p3.y));
+                    }
                 }
-                SGM8_MOE_LOAD_X_AND_MMA(k0 + 32u * ib);
+                SGM8_MOE_MMA_ONLY(fx);
             }
         }
 #elif defined(SGM8_Q2_0)
@@ -1386,23 +1405,25 @@ void main() {
             const f16vec4 d4 = f16vec4(uint16BitsToFloat16(uint16_t(dbits)));
             // Max |code - 1| = 2; FP16 0x77ff = 32752 (32752 * 2 = 65504); >= 0x7800 catches >= 32768, Inf, NaN.
             local_ovf = local_ovf || ((dbits & 0x7fffu) > 0x77ffu);
-            [[unroll]] for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+            [[dont_unroll]] for (uint half_idx = 0u; half_idx < 2u; half_idx++) {
+                const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u * half_idx)).v[0];
                 const u16vec2 pv = SgM8U16x2(b + 2u + 8u * half_idx + 4u * kh).v[0];
                 const f16vec4 w0 = uint16BitsToFloat16(sgm8_q2_lut[uint(pv.x) & 0xffu]) * d4;
                 const f16vec4 w1 = uint16BitsToFloat16(sgm8_q2_lut[uint(pv.x) >> 8u]) * d4;
                 const f16vec4 w2 = uint16BitsToFloat16(sgm8_q2_lut[uint(pv.y) & 0xffu]) * d4;
                 const f16vec4 w3 = uint16BitsToFloat16(sgm8_q2_lut[uint(pv.y) >> 8u]) * d4;
                 sgm8_store_w4(w_dst + 0u, w0);
-                sgm8_store_w4(w_dst + 4u, w1);
-                sgm8_store_w4(w_dst + 8u, w2);
-                sgm8_store_w4(w_dst + 12u, w3);
-                SGM8_MOE_LOAD_X_AND_MMA(k0 + 32u * half_idx);
+                sgm8_store_w4(w_dst + 1u, w1);
+                sgm8_store_w4(w_dst + 2u, w2);
+                sgm8_store_w4(w_dst + 3u, w3);
+                SGM8_MOE_MMA_ONLY(fx);
             }
         }
 #else
         for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
             sgm8_decode16_store(w_row, k0, kh, w_dst, local_ovf);
-            SGM8_MOE_LOAD_X_AND_MMA(k0);
+            SGM8_MOE_MMA_ONLY(fx);
         }
 #endif
 
@@ -1495,11 +1516,11 @@ void main() {
     const uint dr = tid >> 1u;
     const uint kh = tid & 1u;
     const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
-    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+    const uint w_dst = dr * SGM8_W_STRIDE + 4u * kh;
 
     const uint xm = tid >> 2u;
     const uint xk = (tid & 3u) * 8u;
-    const uint x_dst = xm * SGM8_STRIDE + xk;
+    const uint x_dst = xm * SGM8_X_STRIDE + (xk >> 2u);
 #ifdef SGM8_SMALL
     const uint sg_m = (sg >> 1u) * 16u;
     const uint sg_n = (sg & 1u) * 32u;
@@ -1515,36 +1536,17 @@ void main() {
             acc[i][j] = MatC8(0.0);
 
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
+        const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 4u)).v[0];
         const uint64_t p = w_row + 2u * uint64_t(k0 + 16u * kh);
         const uvec4 v0 = SgM8ROU32x4(p).v[0];
         const uvec4 v1 = SgM8ROU32x4(p + 16u).v[0];
-        sgm8_w[w_dst + 0u] = sgm8_lo_bf16(v0.x);
-        sgm8_w[w_dst + 1u] = sgm8_hi_bf16(v0.x);
-        sgm8_w[w_dst + 2u] = sgm8_lo_bf16(v0.y);
-        sgm8_w[w_dst + 3u] = sgm8_hi_bf16(v0.y);
-        sgm8_w[w_dst + 4u] = sgm8_lo_bf16(v0.z);
-        sgm8_w[w_dst + 5u] = sgm8_hi_bf16(v0.z);
-        sgm8_w[w_dst + 6u] = sgm8_lo_bf16(v0.w);
-        sgm8_w[w_dst + 7u] = sgm8_hi_bf16(v0.w);
-        sgm8_w[w_dst + 8u] = sgm8_lo_bf16(v1.x);
-        sgm8_w[w_dst + 9u] = sgm8_hi_bf16(v1.x);
-        sgm8_w[w_dst + 10u] = sgm8_lo_bf16(v1.y);
-        sgm8_w[w_dst + 11u] = sgm8_hi_bf16(v1.y);
-        sgm8_w[w_dst + 12u] = sgm8_lo_bf16(v1.z);
-        sgm8_w[w_dst + 13u] = sgm8_hi_bf16(v1.z);
-        sgm8_w[w_dst + 14u] = sgm8_lo_bf16(v1.w);
-        sgm8_w[w_dst + 15u] = sgm8_hi_bf16(v1.w);
-
-        const bf16vec4 bx0 = bf16_native(SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0]);
-        const bf16vec4 bx1 = bf16_native(SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 4u)).v[0]);
-        sgm8_x[x_dst + 0u] = bx0.x;
-        sgm8_x[x_dst + 1u] = bx0.y;
-        sgm8_x[x_dst + 2u] = bx0.z;
-        sgm8_x[x_dst + 3u] = bx0.w;
-        sgm8_x[x_dst + 4u] = bx1.x;
-        sgm8_x[x_dst + 5u] = bx1.y;
-        sgm8_x[x_dst + 6u] = bx1.z;
-        sgm8_x[x_dst + 7u] = bx1.w;
+        sgm8_w[w_dst + 0u] = v0.xy;
+        sgm8_w[w_dst + 1u] = v0.zw;
+        sgm8_w[w_dst + 2u] = v1.xy;
+        sgm8_w[w_dst + 3u] = v1.zw;
+        sgm8_x[x_dst + 0u] = sgm8_pack4_bf(bf16_native(fx0));
+        sgm8_x[x_dst + 1u] = sgm8_pack4_bf(bf16_native(fx1));
         barrier();
 
 #ifdef SGM8_SMALL
@@ -1552,9 +1554,9 @@ void main() {
             [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                 MatA8 ma[SGM8_M_BLOCKS]; MatB8 mb[4];
                 [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
-                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint j = 0u; j < 4u; j++)
-                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
                     [[unroll]] for (uint j = 0u; j < 4u; j++)
                         acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
@@ -1566,9 +1568,9 @@ void main() {
                 const uint ks = ks0 + sub;
                 MatA8 ma[SGM8_M_BLOCKS]; MatB8 mb[4];
                 [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
-                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_X_STRIDE + (ks >> 2u), SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
                 [[unroll]] for (uint j = 0u; j < 4u; j++)
-                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_W_STRIDE + (ks >> 2u), SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
                     [[unroll]] for (uint j = 0u; j < 4u; j++)
                         acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
@@ -1617,32 +1619,22 @@ uint64_t sgm8_y_row(uint i) {
 }
 
 #ifdef SGM8_SMALL
-#define SGM8_DENSE_LOAD_X_AND_MMA(K_CUR) do { \
-    const vec4 fx0_ = SgM8ROF32x4(x_load + 4u * uint64_t(K_CUR)).v[0]; \
-    const vec4 fx1_ = SgM8ROF32x4(x_load + 4u * uint64_t((K_CUR) + 4u)).v[0]; \
-    max_x_bits = max(max_x_bits, max(sgm8_vec4_max_bits(fx0_), sgm8_vec4_max_bits(fx1_))); \
-    const f16vec4 hx0_ = f16vec4(fx0_); \
-    const f16vec4 hx1_ = f16vec4(fx1_); \
-    sgm8_x[x_dst + 0u] = hx0_.x; \
-    sgm8_x[x_dst + 1u] = hx0_.y; \
-    sgm8_x[x_dst + 2u] = hx0_.z; \
-    sgm8_x[x_dst + 3u] = hx0_.w; \
-    sgm8_x[x_dst + 4u] = hx1_.x; \
-    sgm8_x[x_dst + 5u] = hx1_.y; \
-    sgm8_x[x_dst + 6u] = hx1_.z; \
-    sgm8_x[x_dst + 7u] = hx1_.w; \
+#define SGM8_DENSE_MMA_ONLY(FX0_, FX1_) do { \
+    max_x_bits = max(max_x_bits, max(sgm8_vec4_max_bits(FX0_), sgm8_vec4_max_bits(FX1_))); \
+    sgm8_x[x_dst + 0u] = sgm8_pack4(f16vec4(FX0_)); \
+    sgm8_x[x_dst + 1u] = sgm8_pack4(f16vec4(FX1_)); \
     barrier(); \
     if (sg_m < rows) { \
         [[unroll]] for (uint ks_ = 0u; ks_ < 32u; ks_ += 8u) { \
             MatA8 ma_[SGM8_M_BLOCKS]; \
             MatB8 mb_[4]; \
             [[unroll]] for (uint i_ = 0u; i_ < SGM8_M_BLOCKS; i_++) { \
-                coopMatLoad(ma_[i_], sgm8_x, (sg_m + 8u * i_) * SGM8_STRIDE + ks_, \
-                            SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(ma_[i_], sgm8_x, (sg_m + 8u * i_) * SGM8_X_STRIDE + (ks_ >> 2u), \
+                            SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
             } \
             [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) { \
-                coopMatLoad(mb_[j_], sgm8_w, (sg_n + 8u * j_) * SGM8_STRIDE + ks_, \
-                            SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+                coopMatLoad(mb_[j_], sgm8_w, (sg_n + 8u * j_) * SGM8_W_STRIDE + (ks_ >> 2u), \
+                            SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
             } \
             [[unroll]] for (uint i_ = 0u; i_ < SGM8_M_BLOCKS; i_++) { \
                 [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) { \
@@ -1654,20 +1646,10 @@ uint64_t sgm8_y_row(uint i) {
     barrier(); \
 } while (false)
 #else
-#define SGM8_DENSE_LOAD_X_AND_MMA(K_CUR) do { \
-    const vec4 fx0_ = SgM8ROF32x4(x_load + 4u * uint64_t(K_CUR)).v[0]; \
-    const vec4 fx1_ = SgM8ROF32x4(x_load + 4u * uint64_t((K_CUR) + 4u)).v[0]; \
-    max_x_bits = max(max_x_bits, max(sgm8_vec4_max_bits(fx0_), sgm8_vec4_max_bits(fx1_))); \
-    const f16vec4 hx0_ = f16vec4(fx0_); \
-    const f16vec4 hx1_ = f16vec4(fx1_); \
-    sgm8_x[x_dst + 0u] = hx0_.x; \
-    sgm8_x[x_dst + 1u] = hx0_.y; \
-    sgm8_x[x_dst + 2u] = hx0_.z; \
-    sgm8_x[x_dst + 3u] = hx0_.w; \
-    sgm8_x[x_dst + 4u] = hx1_.x; \
-    sgm8_x[x_dst + 5u] = hx1_.y; \
-    sgm8_x[x_dst + 6u] = hx1_.z; \
-    sgm8_x[x_dst + 7u] = hx1_.w; \
+#define SGM8_DENSE_MMA_ONLY(FX0_, FX1_) do { \
+    max_x_bits = max(max_x_bits, max(sgm8_vec4_max_bits(FX0_), sgm8_vec4_max_bits(FX1_))); \
+    sgm8_x[x_dst + 0u] = sgm8_pack4(f16vec4(FX0_)); \
+    sgm8_x[x_dst + 1u] = sgm8_pack4(f16vec4(FX1_)); \
     barrier(); \
     [[dont_unroll]] for (uint ks0_ = 0u; ks0_ < 32u; ks0_ += 16u) { \
         [[unroll]] for (uint sub_ = 0u; sub_ < 16u; sub_ += 8u) { \
@@ -1675,12 +1657,12 @@ uint64_t sgm8_y_row(uint i) {
             MatA8 ma_[SGM8_M_BLOCKS]; \
             MatB8 mb_[4]; \
             [[unroll]] for (uint i_ = 0u; i_ < SGM8_M_BLOCKS; i_++) { \
-                coopMatLoad(ma_[i_], sgm8_x, (sg_m + 8u * i_) * SGM8_STRIDE + ks_, \
-                            SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+                coopMatLoad(ma_[i_], sgm8_x, (sg_m + 8u * i_) * SGM8_X_STRIDE + (ks_ >> 2u), \
+                            SGM8_X_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
             } \
             [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) { \
-                coopMatLoad(mb_[j_], sgm8_w, (sg_n + 8u * j_) * SGM8_STRIDE + ks_, \
-                            SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
+                coopMatLoad(mb_[j_], sgm8_w, (sg_n + 8u * j_) * SGM8_W_STRIDE + (ks_ >> 2u), \
+                            SGM8_W_STRIDE, gl_CooperativeMatrixLayoutColumnMajor); \
             } \
             [[unroll]] for (uint i_ = 0u; i_ < SGM8_M_BLOCKS; i_++) { \
                 [[unroll]] for (uint j_ = 0u; j_ < 4u; j_++) { \
@@ -1715,7 +1697,7 @@ void main() {
     const uint dr = tid >> 1u;
     const uint kh = tid & 1u;
     const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
-    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+    const uint w_dst = dr * SGM8_W_STRIDE + 4u * kh;
 
     // 128 threads load 32x32 X (small) or 256 threads load 64x32 X (wide): 8 F32/thread.
     const uint xm = tid >> 2u;
@@ -1727,7 +1709,7 @@ void main() {
     const uint sg_m = (sg >> 2u) * 32u;
     const uint sg_n = (sg & 3u) * 32u;
 #endif
-    const uint x_dst = xm * SGM8_STRIDE + xk;
+    const uint x_dst = xm * SGM8_X_STRIDE + (xk >> 2u);
     const uint64_t x_load = arg(0) + 4u * (sgm8_x_row(min(xm, rows - 1u)) + uint64_t(xk));
 
     MatC8 acc[SGM8_M_BLOCKS][4];
@@ -1745,10 +1727,13 @@ void main() {
         const float d = glm53_h2f(hdr.x & 0xffffu);
         const float dmin = glm53_h2f(hdr.x >> 16u);
         local_ovf = local_ovf || ((hdr.x & 0x7fffu) >= 0x7c00u) || (((hdr.x >> 16u) & 0x7fffu) >= 0x7c00u);
-        [[unroll]] for (uint pair = 0u; pair < 4u; pair++) {
+        [[dont_unroll]] for (uint pair = 0u; pair < 4u; pair++) {
             const uvec4 q_raw = SgM8ROU32x4(b + 16u + 32u * pair + 16u * kh).v[0];
             [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
                 const uint j = 2u * pair + sub;
+                const uint k_cur = k0 + 32u * j;
+                const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k_cur)).v[0];
+                const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k_cur + 4u)).v[0];
                 const uint sh = 8u * (j & 3u);
                 const uint sb = hdr.y >> sh, mb = hdr.z >> sh, ex = hdr.w >> sh;
                 const uint sc = j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
@@ -1764,9 +1749,9 @@ void main() {
                     const uint w = q[c];
                     const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
                     const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-                    sgm8_store_w4(w_dst + 4u * c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
+                    sgm8_store_w4(w_dst + c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
                 }
-                SGM8_DENSE_LOAD_X_AND_MMA(k0 + 32u * j);
+                SGM8_DENSE_MMA_ONLY(fx0, fx1);
             }
         }
     }
@@ -1779,10 +1764,13 @@ void main() {
         const float dmin = glm53_h2f(hdr.x >> 16u);
         local_ovf = local_ovf || ((hdr.x & 0x7fffu) >= 0x7c00u) || (((hdr.x >> 16u) & 0x7fffu) >= 0x7c00u);
         const uvec4 h_raw = SgM8ROU32x4(b + 16u + 16u * kh).v[0];
-        [[unroll]] for (uint pair = 0u; pair < 4u; pair++) {
+        [[dont_unroll]] for (uint pair = 0u; pair < 4u; pair++) {
             const uvec4 q_raw = SgM8ROU32x4(b + 48u + 32u * pair + 16u * kh).v[0];
             [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
                 const uint j = 2u * pair + sub;
+                const uint k_cur = k0 + 32u * j;
+                const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k_cur)).v[0];
+                const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k_cur + 4u)).v[0];
                 const uint sh = 8u * (j & 3u);
                 const uint sb = hdr.y >> sh, mb = hdr.z >> sh, ex = hdr.w >> sh;
                 const uint sc = j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
@@ -1799,9 +1787,9 @@ void main() {
                     const uint w = cv[c];
                     const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
                     const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                    sgm8_store_w4(w_dst + 4u * c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
+                    sgm8_store_w4(w_dst + c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
                 }
-                SGM8_DENSE_LOAD_X_AND_MMA(k0 + 32u * j);
+                SGM8_DENSE_MMA_ONLY(fx0, fx1);
             }
         }
     }
@@ -1812,7 +1800,7 @@ void main() {
         const uint dbits = uint(SgM8ROU16(b).v[104]);
         const float d = glm53_h2f(dbits);
         local_ovf = local_ovf || ((dbits & 0x7fffu) >= 0x7c00u);
-        [[unroll]] for (uint n = 0u; n < 2u; n++) {
+        [[dont_unroll]] for (uint n = 0u; n < 2u; n++) {
             const u16vec4 sw_vec = SgM8U16x4(b + 192u + 8u * n).v[0];
             const u16vec4 qh0 = SgM8U16x4(b + 128u + 32u * n + 16u * kh).v[0];
             const u16vec4 qh1 = SgM8U16x4(b + 128u + 32u * n + 16u * kh + 8u).v[0];
@@ -1820,7 +1808,10 @@ void main() {
             const u16vec4 ql0_1 = SgM8U16x4(b + 64u * n + 16u * kh + 8u).v[0];
             const u16vec4 ql1_0 = SgM8U16x4(b + 64u * n + 32u + 16u * kh).v[0];
             const u16vec4 ql1_1 = SgM8U16x4(b + 64u * n + 32u + 16u * kh + 8u).v[0];
-            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            [[dont_unroll]] for (uint q = 0u; q < 4u; q++) {
+                const uint k_cur = k0 + 32u * (4u * n + q);
+                const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k_cur)).v[0];
+                const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k_cur + 4u)).v[0];
                 const uint sw = uint(sw_vec[q]);
                 const float s = d * float(int(sw << (kh == 0u ? 24u : 16u)) >> 24);
                 // Max |code - 32| = 32; 0x44ffe000 = 2047.0 (2047 * 32 = 65504).
@@ -1837,17 +1828,19 @@ void main() {
                     const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
                     const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
                     const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                    sgm8_store_w4(w_dst + 8u * g + 0u, f16vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y))));
-                    sgm8_store_w4(w_dst + 8u * g + 4u, f16vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y))));
+                    sgm8_store_w4(w_dst + 2u * g + 0u, f16vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y))));
+                    sgm8_store_w4(w_dst + 2u * g + 1u, f16vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y))));
                 }
-                SGM8_DENSE_LOAD_X_AND_MMA(k0 + 32u * (4u * n + q));
+                SGM8_DENSE_MMA_ONLY(fx0, fx1);
             }
         }
     }
 #else
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
+        const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 4u)).v[0];
         sgm8_decode16_store(w_row, k0, kh, w_dst, local_ovf);
-        SGM8_DENSE_LOAD_X_AND_MMA(k0);
+        SGM8_DENSE_MMA_ONLY(fx0, fx1);
     }
 #endif
 
