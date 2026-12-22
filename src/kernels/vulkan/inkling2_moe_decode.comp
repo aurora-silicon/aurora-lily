@@ -223,6 +223,10 @@
     defined(KERNEL_inkling2_moe_q8_0)
 #define GLM53_NO_IQ2_XXS_DOT
 #endif
+#if defined(KERNEL_inkling2_moe_gu_situ_iq2_s) || \
+    defined(KERNEL_inkling2_moe_gu_situ_iq2_xs)
+#define INKLING2_HAS_IQ2_4LUT
+#endif
 #if defined(KERNEL_inkling2_moe_down_sum_nvfp4) || \
     defined(KERNEL_inkling2_moe_gu_situ_nvfp4)
 #define INKLING2_HAS_NVFP4
@@ -831,8 +835,10 @@ void main() {
 shared uvec4 gu_iq2xxs_grid[256];
 #elif defined(KERNEL_inkling2_moe_gu_situ_iq2_xs)
 shared uint gu_iq2xs_p[256];
+shared uvec2 gu_iq2_4lut[256];
 #elif defined(KERNEL_inkling2_moe_gu_situ_iq2_s)
 shared uint gu_iq2s_p[512];
+shared uvec2 gu_iq2_4lut[256];
 #elif defined(KERNEL_inkling2_moe_gu_situ_iq1_s) || defined(KERNEL_inkling2_moe_gu_situ_iq1_m)
 shared uint gu_iq1s_p[1024];
 #endif
@@ -851,32 +857,10 @@ float gu_group_sum8(float v) {
 #define GU_IQ2_CH 1u
 #endif
 #define GU_IQ2_ROWS (2u * GU_IQ2_CH)
-// Pure-ALU IQ2 magnitude+sign decode for 8 values packed in `p` (2-bit codes in {0, 1, 2}):
-// 0x5808 + 17*c + (c>>1) gives biased FP16 {129.0, 131.125, 133.375}; subtracting 128.0
-// yields exact {1.0, 3.125, 5.375} = 0.125 * {8, 25, 43}, matching gu_iq2_4lut bit-for-bit
-// with zero shared-memory lookups or bank conflicts.
-void gu_iq2_alu_dot8(uint p, uint signs, vec4 xa, vec4 xb, inout vec4 acc) {
-    const uint qq = (p & 0xffu) | ((p & 0xff00u) << 8u);
-    const uint sq = (signs & 0x0fu) | ((signs & 0xf0u) << 12u);
-    const uvec4 c4 = (uvec4(qq) >> uvec4(0u, 2u, 4u, 6u)) & 0x00030003u;
-    const uvec4 m4 = 0x58085808u + c4 * 17u + ((c4 >> 1u) & 0x00010001u);
-    const uvec4 sg4 = (uvec4(sq) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
-    const f16vec2 p0 = uint16BitsToFloat16(
-        float16BitsToUint16(uint16BitsToFloat16(unpack16(m4.x)) - f16vec2(128.0)) ^ unpack16(sg4.x));
-    const f16vec2 p1 = uint16BitsToFloat16(
-        float16BitsToUint16(uint16BitsToFloat16(unpack16(m4.y)) - f16vec2(128.0)) ^ unpack16(sg4.y));
-    const f16vec2 p2 = uint16BitsToFloat16(
-        float16BitsToUint16(uint16BitsToFloat16(unpack16(m4.z)) - f16vec2(128.0)) ^ unpack16(sg4.z));
-    const f16vec2 p3 = uint16BitsToFloat16(
-        float16BitsToUint16(uint16BitsToFloat16(unpack16(m4.w)) - f16vec2(128.0)) ^ unpack16(sg4.w));
-    acc = fma(vec4(float(p0.x), float(p1.x), float(p2.x), float(p3.x)), xa, acc);
-    acc = fma(vec4(float(p0.y), float(p1.y), float(p2.y), float(p3.y)), xb, acc);
-}
-
 // IQ2_XS / IQ2_S gate and up rows of GU_IQ2_CH channels over one 32-value
 // task. The lane loads each activation slice once for all GU_IQ2_ROWS rows
-// (rows are ordered gate, up, gate, up, ...); processes l=0..1 then l=2..3
-// with vec4 accumulators for 4x ILP and half the live accumulator registers.
+// (rows are ordered gate, up, gate, up, ...); every row keeps the order of
+// the one-row dot: s0 over the first 16 values, s1 over the last 16.
 void gu_dot_iq2_rows(in uint64_t rows[GU_IQ2_ROWS], uint t, uint64_t xt, out float res[GU_IQ2_ROWS]) {
     const uint ib = t & 7u;
     float d[GU_IQ2_ROWS];
@@ -901,10 +885,9 @@ void gu_dot_iq2_rows(in uint64_t rows[GU_IQ2_ROWS], uint t, uint64_t xt, out flo
         scb[r] = uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u));
 #endif
     }
-    vec4 s[GU_IQ2_ROWS];
-    float t0[GU_IQ2_ROWS];
-    [[unroll]] for (uint r = 0u; r < GU_IQ2_ROWS; r++) s[r] = vec4(0.0);
-    [[unroll]] for (uint l = 0u; l < 2u; l++) {
+    float s0[GU_IQ2_ROWS], s1[GU_IQ2_ROWS];
+    [[unroll]] for (uint r = 0u; r < GU_IQ2_ROWS; r++) { s0[r] = 0.0; s1[r] = 0.0; }
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const vec4 xa = F32x4(xt + 32u * l).v[0];
         const vec4 xb = F32x4(xt + 32u * l + 16u).v[0];
         [[unroll]] for (uint r = 0u; r < GU_IQ2_ROWS; r++) {
@@ -919,34 +902,19 @@ void gu_dot_iq2_rows(in uint64_t rows[GU_IQ2_ROWS], uint t, uint64_t xt, out flo
             const uint signs = (sg[r] >> (8u * l)) & 0xffu;
             const uint p = (gu_iq2s_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
 #endif
-            gu_iq2_alu_dot8(p, signs, xa, xb, s[r]);
+            const uint sq = (signs & 0x55u) | ((signs & 0xaau) << 15u);
+            const uvec2 ulo = gu_iq2_4lut[p & 0xffu] ^ (uvec2(sq << 15u, sq << 13u) & 0x80008000u);
+            const uvec2 uhi = gu_iq2_4lut[p >> 8u]   ^ (uvec2(sq << 11u, sq << 9u)  & 0x80008000u);
+            const vec2 w01 = unpackHalf2x16(ulo.x), w23 = unpackHalf2x16(ulo.y);
+            const vec2 w45 = unpackHalf2x16(uhi.x), w67 = unpackHalf2x16(uhi.y);
+            const float e = fma(w01.x, xa.x, fma(w01.y, xa.y, fma(w23.x, xa.z, w23.y * xa.w)))
+                          + fma(w45.x, xb.x, fma(w45.y, xb.y, fma(w67.x, xb.z, w67.y * xb.w)));
+            if (l < 2u) s0[r] += e; else s1[r] += e;
         }
     }
     [[unroll]] for (uint r = 0u; r < GU_IQ2_ROWS; r++) {
-        t0[r] = float(2u * (scb[r] & 0xfu) + 1u) * ((s[r].x + s[r].y) + (s[r].z + s[r].w));
-        s[r] = vec4(0.0);
-    }
-    [[unroll]] for (uint l = 2u; l < 4u; l++) {
-        const vec4 xa = F32x4(xt + 32u * l).v[0];
-        const vec4 xb = F32x4(xt + 32u * l + 16u).v[0];
-        [[unroll]] for (uint r = 0u; r < GU_IQ2_ROWS; r++) {
-#if defined(KERNEL_inkling2_moe_gu_situ_iq2_xs)
-            const uint q = uint(qv[r][l]);
-            const uint g = q & 511u;
-            const uint s7 = q >> 9u;
-            const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
-            const uint p = (gu_iq2xs_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-#else
-            const uint g = ((qs[r] >> (8u * l)) & 0xffu) | (((hs[r] & 0xffu) << (8u - 2u * l)) & 0x300u);
-            const uint signs = (sg[r] >> (8u * l)) & 0xffu;
-            const uint p = (gu_iq2s_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-#endif
-            gu_iq2_alu_dot8(p, signs, xa, xb, s[r]);
-        }
-    }
-    [[unroll]] for (uint r = 0u; r < GU_IQ2_ROWS; r++) {
-        res[r] = d[r] * fma(float(2u * ((scb[r] >> 4u) & 0xfu) + 1u),
-                            (s[r].x + s[r].y) + (s[r].z + s[r].w), t0[r]);
+        res[r] = d[r] * (float(2u * (scb[r] & 0xfu) + 1u) * s0[r]
+                       + float(2u * ((scb[r] >> 4u) & 0xfu) + 1u) * s1[r]);
     }
 }
 #else
@@ -1217,9 +1185,11 @@ void main() {
 #elif defined(KERNEL_inkling2_moe_gu_situ_iq2_xs)
     for (uint k = li; k < 256u; k += gl_WorkGroupSize.x) {
         gu_iq2xs_p[k] = i2_iq2xs_grid_p[k];
+        gu_iq2_4lut[k] = i2_iq2_4lut_entry(k);
     }
 #elif defined(KERNEL_inkling2_moe_gu_situ_iq2_s)
     for (uint k = li; k < 512u; k += gl_WorkGroupSize.x) gu_iq2s_p[k] = i2_iq2s_grid_p[k];
+    for (uint k = li; k < 256u; k += gl_WorkGroupSize.x) gu_iq2_4lut[k] = i2_iq2_4lut_entry(k);
 #elif defined(KERNEL_inkling2_moe_gu_situ_iq1_s) || defined(KERNEL_inkling2_moe_gu_situ_iq1_m)
     [[unroll]] for (uint k = 0u; k < 1024u; k += 256u) {
         gu_iq1s_p[k + li] = i2_iq1s_grid_p[k + li];
