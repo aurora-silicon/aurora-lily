@@ -715,6 +715,7 @@ void main() {
         const uint64_t ql1 = b1 + 64u * n_half + 32u * (q_sub & 1u);
         const uint64_t qh1 = b1 + 128u + 32u * n_half;
         const uint64_t xt = x_base + uint64_t(b_idx) * 1024u;
+        float blk0[GEMV6_M], blk1[GEMV6_M];
         [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
             vec4 q0[GEMV6_M], q1[GEMV6_M];
             [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) { q0[i] = vec4(0.0); q1[i] = vec4(0.0); }
@@ -755,11 +756,16 @@ void main() {
                     }
                 }
             }
-            const float sc0 = (sb == 0u) ? s0_0 : s1_0;
-            const float sc1 = (sb == 0u) ? s0_1 : s1_1;
-            [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
-                acc0[i] = g16_pfma(sc0, g16_sum4(q0[i]), acc0[i]);
-                acc1[i] = g16_pfma(sc1, g16_sum4(q1[i]), acc1[i]);
+            if (sb == 0u) {
+                [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
+                    blk0[i] = g16_pmul(s0_0, g16_sum4(q0[i]));
+                    blk1[i] = g16_pmul(s0_1, g16_sum4(q1[i]));
+                }
+            } else {
+                [[unroll]] for (uint i = 0u; i < GEMV6_M; i++) {
+                    acc0[i] = g16_padd(acc0[i], g16_pfma(s1_0, g16_sum4(q0[i]), blk0[i]));
+                    acc1[i] = g16_padd(acc1[i], g16_pfma(s1_1, g16_sum4(q1[i]), blk1[i]));
+                }
             }
         }
     }
@@ -903,9 +909,14 @@ void main() {
                 } \
             } \
             [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
-                const float sc = ((SB) == 0u) ? s0[r] : s1[r]; \
-                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                    acc[r][(I0) + k] = g16_pfma(sc, g16_sum4(qacc[r][k]), acc[r][(I0) + k]); \
+                if ((SB) == 0u) { \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        blk[r][(I0) + k] = g16_pmul(s0[r], g16_sum4(qacc[r][k])); \
+                    } \
+                } else { \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        acc[r][(I0) + k] = g16_padd(acc[r][(I0) + k], g16_pfma(s1[r], g16_sum4(qacc[r][k]), blk[r][(I0) + k])); \
+                    } \
                 } \
             } \
         }
@@ -942,13 +953,19 @@ void main() {
                 } \
             } \
             [[unroll]] for (uint r = 0u; r < GEMV6W_R; r++) { \
-                const float sc = ((SB) == 0u) ? s0[r] : s1[r]; \
-                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                    acc[r][(I0) + k] = g16_pfma(sc, g16_sum4(qacc[r][k]), acc[r][(I0) + k]); \
+                if ((SB) == 0u) { \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        blk[r][(I0) + k] = g16_pmul(s0[r], g16_sum4(qacc[r][k])); \
+                    } \
+                } else { \
+                    [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                        acc[r][(I0) + k] = g16_padd(acc[r][(I0) + k], g16_pfma(s1[r], g16_sum4(qacc[r][k]), blk[r][(I0) + k])); \
+                    } \
                 } \
             } \
         }
 #endif
+        float blk[GEMV6W_R][GEMV6W_M];
         GEMV6W_CHUNK(0u, 0u, 4u)
         GEMV6W_CHUNK(0u, 4u, GEMV6W_M - 4u)
         GEMV6W_CHUNK(1u, 0u, 4u)
