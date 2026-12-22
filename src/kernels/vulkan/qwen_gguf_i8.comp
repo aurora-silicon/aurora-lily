@@ -9,6 +9,9 @@
 //   loads, zero shared memory, zero barriers, zero subgroup shuffles) and A^T
 //   loaded into MatB_i8 across 4 M-blocks (64 M rows per subgroup).
 //   4 subgroups/WG = 64 N x 64 M tile, 175 GPRs, 576 threads, 0:0 spills.
+// - qg_gemm_q8_0_nt_nax_i8_m256: 64 N x 256 M tile (8 subgroups/WG, 256
+//   threads/WG, 4 N x 2 M = 8 FP32 MatC tiles per subgroup) with 9,216 B
+//   double-buffered K=64 SMEM (1 barrier per 64 K, 32 MMAs/SG/barrier).
 #define LILY_PRECISE_ISOLATED
 #define GLM53_NO_IQ2_XXS_DOT
 #define GLM53_EXT_TYPES
@@ -234,6 +237,7 @@ void main() {
 // Params: 4 M, 5 N, 6 K (multiple of 32), 7 row_bytes, 8 ldc, 9 c_col_off.
 // Grid: (ceil(N / 64), ceil(M / 64), 1), threadgroup (128, 1, 1).
 #if defined(KERNEL_qg_gemm_q8_0_nt_nax_i8_direct) \
+ || defined(KERNEL_qg_gemm_q8_0_nt_nax_i8_m256) \
  || defined(KERNEL_qg_gemm_q8_0_nt_nax_i8_direct_m16)
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgiU16RO { uint16_t v[]; };
 
@@ -362,6 +366,222 @@ void main() {
     const uint64_t c_base = arg(3);
     [[unroll]] for (uint mb = 0u; mb < 4u; ++mb) {
         q8d_store_block(c_base, ldc, c_col_off, M, N, n0 + lr, m0 + 16u * mb + lc, acc0[mb], acc1[mb]);
+    }
+}
+#endif
+
+// ===========================================================================
+// 2b. Double-buffered 64 N x 256 M Q8_0 INT8 prefill GEMM (M >= 256, K % 64 == 0)
+// ===========================================================================
+// Same buffers/params as `direct`:
+//   Buffers: 0 aq_b (U32x2), 1 am_b (F32), 2 W (Q8_0), 3 C (BF16 [M, ldc]).
+//   Params:  4 M, 5 N, 6 K (multiple of 64), 7 row_bytes, 8 ldc, 9 c_col_off.
+// Grid: (ceil(N / 64), ceil(M / 256), 1), threadgroup (256, 1, 1).
+//
+// SMEM budget: 9,216 B <= 16 KiB (2 WGs/core):
+//   - q8_sm_w[1024] uvec2: 8,192 B (2 bufs x 2 32-K blks x 256 uvec2 in MatA_i8 order)
+//   - q8_sm_d[256]  float: 1,024 B (2 bufs x 2 32-K blks x 64 rows of d * (1/127))
+// Each of the 256 threads cooperatively stages 16 B (2 x QgiU16x4) of Q8_0 codes;
+// 128 threads (st_kh == 0) each load 1 fp16 scale per 64-K step (no 16x reload).
+// Single-barrier ping-pong stages `next` into `nxt_buf` BEFORE computing `cur_buf`
+// so zero prefetch GPRs stay live during MMAs. Outer K-loop is [[dont_unroll]]
+// and M-tile 0 completes fully before M-tile 1 so peak live GPRs stay low.
+#ifdef KERNEL_qg_gemm_q8_0_nt_nax_i8_m256
+shared uvec2 q8_sm_w[1024];
+shared float q8_sm_d[256];
+
+void q8m256_stage_half(u16vec4 q_lo, u16vec4 q_hi, bool odd_r,
+                       uint out_base, uint swz, uint lane_m0) {
+    const uint16_t sh8 = uint16_t(8u);
+    const uint e0 = pack32(i8vec4(q_lo));
+    const uint o0 = pack32(i8vec4(q_lo >> sh8));
+    const uint e1 = pack32(i8vec4(q_hi));
+    const uint o1 = pack32(i8vec4(q_hi >> sh8));
+    const uint r0 = subgroupShuffleXor(odd_r ? e0 : o0, 4u);
+    const uint r1 = subgroupShuffleXor(odd_r ? e1 : o1, 4u);
+    q8_sm_w[out_base + (lane_m0 ^ swz)]         = uvec2(odd_r ? r0 : e0, odd_r ? o0 : r0);
+    q8_sm_w[out_base + ((lane_m0 | 1u) ^ swz)]  = uvec2(odd_r ? r1 : e1, odd_r ? o1 : r1);
+}
+
+void main() {
+    const uint M = arg_u32(4), N = arg_u32(5), K = arg_u32(6);
+    const uint row_bytes = arg_u32(7), ldc = arg_u32(8), c_col_off = arg_u32(9);
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    const uint num_x = gl_NumWorkGroups.x;
+    const uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        const uint linear = tile_y * num_x + tile_x;
+        const uint strip_size = SW * num_y;
+        const uint strip = linear / strip_size;
+        const uint rem = linear - strip * strip_size;
+        const uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+
+    const uint n_wg = tile_x * 64u;
+    const uint m_wg = tile_y * 256u;
+    // Workgroup-uniform early exit so all remaining subgroups reach barrier().
+    if (n_wg >= N || m_wg >= M) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * gl_SubgroupSize + lane;
+    const uint n0 = n_wg;
+    const uint m0 = m_wg + sg * 32u;
+    const bool working = (m0 < M);
+
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint lc4 = lc >> 2u;
+
+    // Cooperative staging mapping: 256 threads = 64 rows x 4 threads/row.
+    // q8 = (st_hi << 1) | st_kh selects the 32-K block (0/1) and 16-K half (0/1).
+    const uint st_row = tid >> 2u;
+    const uint q8 = tid & 3u;
+    const uint st_hi = q8 >> 1u;
+    const uint st_kh = q8 & 1u;
+    const bool odd_r = (st_row & 1u) != 0u;
+    const uint st_ao = odd_r ? 1u : 0u;
+    const uint st_lr = st_row & 14u;
+    const uint st_nt = st_row >> 4u;
+    const uint st_lane_m0 = ((st_lr & 8u) << 1u) | (st_ao << 3u) | (st_lr & 6u);
+    const uint st_swz = (st_kh << 4u) ^ st_hi;
+    const uint st_w_off = st_hi * 256u + st_nt * 64u + st_kh * 32u;
+    const uint st_d_off = st_hi * 64u + st_row;
+    const uint64_t st_d_byte = uint64_t(st_hi) * 34ul;
+    const uint64_t st_q_byte = st_d_byte + 2ul + uint64_t(st_kh) * 16ul;
+
+    const uint64_t W_base = arg(2);
+    const uint64_t st_wr = W_base + uint64_t(min(n_wg + st_row, N - 1u)) * uint64_t(row_bytes);
+
+    U32x2 aq_b = U32x2(arg(0));
+    F32x4 am_b = F32x4(arg(1));
+    const uint K32 = K >> 5u;
+    const uint K64 = K >> 6u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint mt_base = m0 >> 4u;
+    const uint mb0 = min(mt_base,      M16 - 1u) * K32;
+    const uint mb1 = min(mt_base + 1u, M16 - 1u) * K32;
+
+    // 4 N-tiles x 2 M-tiles = 8 FP32 MatC accumulators (64 FP32 GPRs).
+    vec4 acc0_00 = vec4(0.0), acc1_00 = vec4(0.0);
+    vec4 acc0_01 = vec4(0.0), acc1_01 = vec4(0.0);
+    vec4 acc0_10 = vec4(0.0), acc1_10 = vec4(0.0);
+    vec4 acc0_11 = vec4(0.0), acc1_11 = vec4(0.0);
+    vec4 acc0_20 = vec4(0.0), acc1_20 = vec4(0.0);
+    vec4 acc0_21 = vec4(0.0), acc1_21 = vec4(0.0);
+    vec4 acc0_30 = vec4(0.0), acc1_30 = vec4(0.0);
+    vec4 acc0_31 = vec4(0.0), acc1_31 = vec4(0.0);
+
+#define Q8M256_NT_STEP(sw_hi, sf_hi, nt, mb_lo, mb_hi, sx, a0, a1)                            \
+    {                                                                                         \
+        const uint q8_sw = (sw_hi) + (nt) * 64u;                                              \
+        const uint q8_sf = (sf_hi) + (nt) * 16u;                                              \
+        const uvec2 q8_w0 = q8_sm_w[q8_sw + lane_s0];                                         \
+        const uvec2 q8_w1 = q8_sm_w[q8_sw + 32u + lane_s1];                                   \
+        const float q8_d0 = q8_sm_d[q8_sf];                                                   \
+        const float q8_d1 = q8_sm_d[q8_sf + 1u];                                              \
+        MatA_i8 q8_ma0, q8_ma1;                                                               \
+        MAT_I8_OF_VEC2(q8_ma0, q8_w0)                                                         \
+        MAT_I8_OF_VEC2(q8_ma1, q8_w1)                                                         \
+        MatC_i32 q8_ia = MatC_i32(0);                                                         \
+        q8_ia = coopMatMulAdd(q8_ma0, (mb_lo), q8_ia);                                        \
+        q8_ia = coopMatMulAdd(q8_ma1, (mb_hi), q8_ia);                                        \
+        (a0) = fma((sx), q8d_pmul4(q8_d0, vec4(q8_ia[0], q8_ia[1], q8_ia[2], q8_ia[3])), (a0)); \
+        (a1) = fma((sx), q8d_pmul4(q8_d1, vec4(q8_ia[4], q8_ia[5], q8_ia[6], q8_ia[7])), (a1)); \
+    }
+
+#define Q8M256_COMPUTE_SUB(buf, hi, g32)                                                      \
+    {                                                                                         \
+        const uint sw_hi = (buf) * 512u + (hi) * 256u;                                        \
+        const uint sf_hi = (buf) * 128u + (hi) * 64u + lr;                                    \
+        const uint lane_s0 = lane ^ (hi);                                                     \
+        const uint lane_s1 = lane ^ (16u ^ (hi));                                             \
+        /* M-tile 0 completely before M-tile 1 to minimize live GPRs. */                      \
+        {                                                                                     \
+            const uint t0 = mb0 + (g32);                                                      \
+            const uvec2 bv00 = aq_b.v[t0 * 64u + lane];                                       \
+            const uvec2 bv01 = aq_b.v[t0 * 64u + 32u + lane];                                 \
+            const vec4  sx0  = am_b.v[t0 * 4u + lc4];                                         \
+            MatB_i8 mb00, mb01;                                                               \
+            MAT_I8_OF_VEC2(mb00, bv00)                                                        \
+            MAT_I8_OF_VEC2(mb01, bv01)                                                        \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 0u, mb00, mb01, sx0, acc0_00, acc1_00)               \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 1u, mb00, mb01, sx0, acc0_10, acc1_10)               \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 2u, mb00, mb01, sx0, acc0_20, acc1_20)               \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 3u, mb00, mb01, sx0, acc0_30, acc1_30)               \
+        }                                                                                     \
+        {                                                                                     \
+            const uint t1 = mb1 + (g32);                                                      \
+            const uvec2 bv10 = aq_b.v[t1 * 64u + lane];                                       \
+            const uvec2 bv11 = aq_b.v[t1 * 64u + 32u + lane];                                 \
+            const vec4  sx1  = am_b.v[t1 * 4u + lc4];                                         \
+            MatB_i8 mb10, mb11;                                                               \
+            MAT_I8_OF_VEC2(mb10, bv10)                                                        \
+            MAT_I8_OF_VEC2(mb11, bv11)                                                        \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 0u, mb10, mb11, sx1, acc0_01, acc1_01)               \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 1u, mb10, mb11, sx1, acc0_11, acc1_11)               \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 2u, mb10, mb11, sx1, acc0_21, acc1_21)               \
+            Q8M256_NT_STEP(sw_hi, sf_hi, 3u, mb10, mb11, sx1, acc0_31, acc1_31)               \
+        }                                                                                     \
+    }
+
+    // Prologue: stage first 64-K chunk into buffer 0.
+    {
+        const u16vec4 q_lo = QgiU16x4(st_wr + st_q_byte).v[0];
+        const u16vec4 q_hi = QgiU16x4(st_wr + st_q_byte + 8ul).v[0];
+        if (st_kh == 0u) {
+            const uint16_t dh = QgiU16RO(st_wr + st_d_byte).v[0];
+            q8_sm_d[st_d_off] = glm53_h2f(uint(dh)) * (1.0 / 127.0);
+        }
+        q8m256_stage_half(q_lo, q_hi, odd_r, st_w_off, st_swz, st_lane_m0);
+        barrier();
+    }
+
+    // Single-barrier ping-pong K-loop: stage `next` into `nxt_buf` BEFORE
+    // computing `cur_buf` so zero prefetch GPRs stay live across MMAs.
+    [[dont_unroll]] for (uint g64 = 0u; g64 < K64; ++g64) {
+        const uint cur_buf = g64 & 1u;
+        const uint nxt_buf = cur_buf ^ 1u;
+        const bool has_next = (g64 + 1u < K64);
+        if (has_next) {
+            const uint64_t next_off = uint64_t(g64 + 1u) * 68ul;
+            const u16vec4 q_lo = QgiU16x4(st_wr + next_off + st_q_byte).v[0];
+            const u16vec4 q_hi = QgiU16x4(st_wr + next_off + st_q_byte + 8ul).v[0];
+            if (st_kh == 0u) {
+                const uint16_t dh = QgiU16RO(st_wr + next_off + st_d_byte).v[0];
+                q8_sm_d[nxt_buf * 128u + st_d_off] = glm53_h2f(uint(dh)) * (1.0 / 127.0);
+            }
+            q8m256_stage_half(q_lo, q_hi, odd_r, nxt_buf * 512u + st_w_off, st_swz, st_lane_m0);
+        }
+        if (working) {
+            const uint g32_lo = g64 * 2u;
+            [[dont_unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
+                Q8M256_COMPUTE_SUB(cur_buf, hi, g32_lo + hi)
+            }
+        }
+        if (has_next) {
+            barrier();
+        }
+    }
+
+#undef Q8M256_COMPUTE_SUB
+#undef Q8M256_NT_STEP
+
+    if (!working) return;
+    const uint64_t c_base = arg(3);
+    const vec4 s_a0[8] = vec4[8](acc0_00, acc0_01, acc0_10, acc0_11,
+                                 acc0_20, acc0_21, acc0_30, acc0_31);
+    const vec4 s_a1[8] = vec4[8](acc1_00, acc1_01, acc1_10, acc1_11,
+                                 acc1_20, acc1_21, acc1_30, acc1_31);
+    [[dont_unroll]] for (uint i = 0u; i < 8u; ++i) {
+        q8d_store_block(c_base, ldc, c_col_off, M, N,
+                        n0 + (i >> 1u) * 16u + lr, m0 + (i & 1u) * 16u + lc,
+                        s_a0[i], s_a1[i]);
     }
 }
 #endif

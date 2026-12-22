@@ -6119,10 +6119,24 @@ fn i8_g32_b_bindings(
     Ok(((buf, base), (buf, base + am_off)))
 }
 
+/// Optional tile override (`LILY_Q8_I8_TILE=64|256`) for A/B benchmarking
+/// `qg_gemm_q8_0_nt_nax_i8_direct` vs `qg_gemm_q8_0_nt_nax_i8_m256` on M5 Max.
+#[cfg(target_os = "linux")]
+fn q8_i8_tile_override() -> Option<usize> {
+    static TILE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *TILE.get_or_init(|| match std::env::var("LILY_Q8_I8_TILE").ok().as_deref() {
+        Some("64") => Some(64),
+        Some("256") => Some(256),
+        _ => None,
+    })
+}
+
 /// Fused direct zero-shared-memory Q8_0 dense prefill GEMM over one or more
 /// sibling projections sharing the same BF16 input `a [m, k]`. Row-major
 /// weights quantize `a` once into `MatB_i8` tiled layout in `scratch`
-/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_direct`;
+/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_m256`
+/// (`m >= 256 && k % 64 == 0`), `qg_gemm_q8_0_nt_nax_i8_direct` (`16 < m < 256`),
+/// or `qg_gemm_q8_0_nt_nax_i8_direct_m16` (`m <= 16`);
 /// `Q8_0NaxTile16x32` repacked weights quantize `a` once into `MatA_i8`
 /// layout (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
 /// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch
@@ -6186,6 +6200,11 @@ pub fn gemm_q8_0_i8_sets(
         pass.level_barrier(&[scratch])?;
         let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
             ("qg_gemm_q8_0_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
+        } else if m >= 256 && k.is_multiple_of(64) && q8_i8_tile_override() != Some(64)
+        {
+            ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
+        } else if k.is_multiple_of(64) && q8_i8_tile_override() == Some(256) {
+            ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
         } else {
             ("qg_gemm_q8_0_nt_nax_i8_direct", 64usize, 128usize, 64usize)
         };
