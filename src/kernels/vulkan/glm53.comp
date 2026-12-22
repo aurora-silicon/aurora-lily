@@ -149,6 +149,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_f16_m6) || defined(KERNEL_glm53_gemv_f16_m7) || \
     defined(KERNEL_glm53_gemv_f16_m8)
 #define GEMV_TYPE GLM53_F16
+#define GEMV_F16 1
 #elif defined(KERNEL_glm53_gemv_q4_0_m1) || \
     defined(KERNEL_glm53_gemv_q4_0_m2) || \
     defined(KERNEL_glm53_gemv_q4_0_m3) || defined(KERNEL_glm53_gemv_q4_0_m4)
@@ -355,11 +356,27 @@ vec3 glm53_task_dot2_sum(in float w[32], in float wb[32], uint64_t x) {
 // Q8_0 blocks are 34 bytes apart. The four pairs in a load can start at
 // any two-byte boundary, including the codes immediately after the scale.
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8Pairs { u16vec4 v[]; };
+// Parameter-only precise helpers so glslang keeps NoContraction contained to
+// the arithmetic ops while emitting explicit hardware FMAs and matching the
+// same per-row dot order across all m = 1..8.
+float glm53_q8_pfma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+vec4 glm53_q8_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float glm53_q8_sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
 #if !defined(KERNEL_glm53_gemv_q8_0_m1)
 // Exact dual-rate biased-FP16 dot product over 32 pre-XORed (w ^ 0x80) signed
-// int8 bytes packed into pq[0..4], matching glm53_task_dot's accumulation order.
+// int8 bytes packed into pq[0..4], accumulating in vec4 lanes for ILP and
+// zero Int8 capability dependency.
 float glm53_q8_0_dot(in uvec2 pq[4], uint64_t xt) {
-    float sum = 0.0;
+    vec4 s = vec4(0.0);
     [[unroll]] for (uint h = 0u; h < 4u; h++) {
         const uint p0 = pq[h].x, p1 = pq[h].y;
         const f16vec2 a0 = uint16BitsToFloat16(unpack16(0x64006400u | (p0 & 0x00ff00ffu))) - f16vec2(1152.0);
@@ -368,10 +385,10 @@ float glm53_q8_0_dot(in uvec2 pq[4], uint64_t xt) {
         const f16vec2 b1 = uint16BitsToFloat16(unpack16(0x64006400u | ((p1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
         const vec4 v0 = F32x4(xt).v[2u * h];
         const vec4 v1 = F32x4(xt).v[2u * h + 1u];
-        sum += float(a0.x) * v0.x + float(b0.x) * v0.y + float(a0.y) * v0.z + float(b0.y) * v0.w;
-        sum += float(a1.x) * v1.x + float(b1.x) * v1.y + float(a1.y) * v1.z + float(b1.y) * v1.w;
+        s = glm53_q8_pfma4(vec4(float(a0.x), float(b0.x), float(a0.y), float(b0.y)), v0, s);
+        s = glm53_q8_pfma4(vec4(float(a1.x), float(b1.x), float(a1.y), float(b1.y)), v1, s);
     }
-    return sum;
+    return glm53_q8_sum4(s);
 }
 #endif
 #endif
@@ -436,7 +453,7 @@ void main() {
         const uint64_t b = row + uint64_t(t) * 34u;
         const float d = glm53_h2f(uint(U16(b).v[0]));
         const uint64_t xt = X + 4u * (uint64_t(g) * K + t * GLM53_TASK);
-        float sum = 0.0;
+        vec4 s = vec4(0.0);
         [[unroll]] for (uint h = 0u; h < 4u; h++) {
             const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
             const uint p0 = pack32(pairs.xy) ^ 0x80808080u;
@@ -447,10 +464,10 @@ void main() {
             const f16vec2 b1 = uint16BitsToFloat16(unpack16(0x64006400u | ((p1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
             const vec4 v0 = F32x4(xt).v[2u * h];
             const vec4 v1 = F32x4(xt).v[2u * h + 1u];
-            sum += float(a0.x) * v0.x + float(b0.x) * v0.y + float(a0.y) * v0.z + float(b0.y) * v0.w;
-            sum += float(a1.x) * v1.x + float(b1.x) * v1.y + float(a1.y) * v1.z + float(b1.y) * v1.w;
+            s = glm53_q8_pfma4(vec4(float(a0.x), float(b0.x), float(a0.y), float(b0.y)), v0, s);
+            s = glm53_q8_pfma4(vec4(float(a1.x), float(b1.x), float(a1.y), float(b1.y)), v1, s);
         }
-        acc0 += d * sum;
+        acc0 = glm53_q8_pfma(d, glm53_q8_sum4(s), acc0);
     }
 #else
     for (uint t = sub; t < tasks; t += width) {
@@ -462,15 +479,15 @@ void main() {
             pq[h] = uvec2(pack32(pairs.xy), pack32(pairs.zw)) ^ 0x80808080u;
         }
         const uint64_t xt = X + 4u * (uint64_t(g) * K + t * GLM53_TASK);
-        acc0 += d * glm53_q8_0_dot(pq, xt);
-        if (m > 1u) acc1 += d * glm53_q8_0_dot(pq, xt + 4u * uint64_t(x_row_stride));
-        if (m > 2u) acc2 += d * glm53_q8_0_dot(pq, xt + 8u * uint64_t(x_row_stride));
-        if (m > 3u) acc3 += d * glm53_q8_0_dot(pq, xt + 12u * uint64_t(x_row_stride));
+        acc0 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt), acc0);
+        if (m > 1u) acc1 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 4u * uint64_t(x_row_stride)), acc1);
+        if (m > 2u) acc2 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 8u * uint64_t(x_row_stride)), acc2);
+        if (m > 3u) acc3 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 12u * uint64_t(x_row_stride)), acc3);
 #ifdef GEMV_WIDE
-        if (m > 4u) acc4 += d * glm53_q8_0_dot(pq, xt + 16u * uint64_t(x_row_stride));
-        if (m > 5u) acc5 += d * glm53_q8_0_dot(pq, xt + 20u * uint64_t(x_row_stride));
-        if (m > 6u) acc6 += d * glm53_q8_0_dot(pq, xt + 24u * uint64_t(x_row_stride));
-        if (m > 7u) acc7 += d * glm53_q8_0_dot(pq, xt + 28u * uint64_t(x_row_stride));
+        if (m > 4u) acc4 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 16u * uint64_t(x_row_stride)), acc4);
+        if (m > 5u) acc5 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 20u * uint64_t(x_row_stride)), acc5);
+        if (m > 6u) acc6 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 24u * uint64_t(x_row_stride)), acc6);
+        if (m > 7u) acc7 = glm53_q8_pfma(d, glm53_q8_0_dot(pq, xt + 28u * uint64_t(x_row_stride)), acc7);
 #endif
     }
 #endif
@@ -598,6 +615,73 @@ void main() {
 #endif
     }
 #endif
+#elif defined(GEMV_F16)
+    // Streaming F16 GEMV (8 weights = 16B U32x4 load at a time, zero w[32]
+    // spill, vec4 accumulators held across the whole K loop with one sum4 at
+    // the end).
+    const uint chunks8 = K >> 3u;
+    const uint64_t x_base = X + 4u * uint64_t(g) * uint64_t(K);
+    vec4 f0 = vec4(0.0), f1 = vec4(0.0), f2 = vec4(0.0), f3 = vec4(0.0);
+#ifdef GEMV_WIDE
+    vec4 f4 = vec4(0.0), f5 = vec4(0.0), f6 = vec4(0.0), f7 = vec4(0.0);
+#endif
+    for (uint c = sub; c < chunks8; c += width) {
+        const uvec4 u = U32x4(row + uint64_t(c) * 16u).v[0];
+        const vec2 h0 = unpackHalf2x16(u.x), h1 = unpackHalf2x16(u.y);
+        const vec2 h2 = unpackHalf2x16(u.z), h3 = unpackHalf2x16(u.w);
+        const vec4 wa = vec4(h0.x, h0.y, h1.x, h1.y);
+        const vec4 wb = vec4(h2.x, h2.y, h3.x, h3.y);
+        const uint64_t xq = x_base + uint64_t(c) * 32u;
+        f0 = fma(wa, F32x4(xq).v[0], f0);
+        f0 = fma(wb, F32x4(xq + 16u).v[0], f0);
+        if (m > 1u) {
+            const uint64_t x1 = xq + 4u * uint64_t(x_row_stride);
+            f1 = fma(wa, F32x4(x1).v[0], f1);
+            f1 = fma(wb, F32x4(x1 + 16u).v[0], f1);
+        }
+        if (m > 2u) {
+            const uint64_t x2 = xq + 8u * uint64_t(x_row_stride);
+            f2 = fma(wa, F32x4(x2).v[0], f2);
+            f2 = fma(wb, F32x4(x2 + 16u).v[0], f2);
+        }
+        if (m > 3u) {
+            const uint64_t x3 = xq + 12u * uint64_t(x_row_stride);
+            f3 = fma(wa, F32x4(x3).v[0], f3);
+            f3 = fma(wb, F32x4(x3 + 16u).v[0], f3);
+        }
+#ifdef GEMV_WIDE
+        if (m > 4u) {
+            const uint64_t x4 = xq + 16u * uint64_t(x_row_stride);
+            f4 = fma(wa, F32x4(x4).v[0], f4);
+            f4 = fma(wb, F32x4(x4 + 16u).v[0], f4);
+        }
+        if (m > 5u) {
+            const uint64_t x5 = xq + 20u * uint64_t(x_row_stride);
+            f5 = fma(wa, F32x4(x5).v[0], f5);
+            f5 = fma(wb, F32x4(x5 + 16u).v[0], f5);
+        }
+        if (m > 6u) {
+            const uint64_t x6 = xq + 24u * uint64_t(x_row_stride);
+            f6 = fma(wa, F32x4(x6).v[0], f6);
+            f6 = fma(wb, F32x4(x6 + 16u).v[0], f6);
+        }
+        if (m > 7u) {
+            const uint64_t x7 = xq + 28u * uint64_t(x_row_stride);
+            f7 = fma(wa, F32x4(x7).v[0], f7);
+            f7 = fma(wb, F32x4(x7 + 16u).v[0], f7);
+        }
+#endif
+    }
+    acc0 = (f0.x + f0.y) + (f0.z + f0.w);
+    if (m > 1u) acc1 = (f1.x + f1.y) + (f1.z + f1.w);
+    if (m > 2u) acc2 = (f2.x + f2.y) + (f2.z + f2.w);
+    if (m > 3u) acc3 = (f3.x + f3.y) + (f3.z + f3.w);
+#ifdef GEMV_WIDE
+    if (m > 4u) acc4 = (f4.x + f4.y) + (f4.z + f4.w);
+    if (m > 5u) acc5 = (f5.x + f5.y) + (f5.z + f5.w);
+    if (m > 6u) acc6 = (f6.x + f6.y) + (f6.z + f6.w);
+    if (m > 7u) acc7 = (f7.x + f7.y) + (f7.z + f7.w);
+#endif
 #elif defined(GEMV_R2)
     // Two weight rows per subgroup sharing the 8 vec4 activation loads.
     for (uint t = sub; t < tasks; t += width) {
@@ -690,6 +774,40 @@ void main() {
 #define R2_M 8u
 #endif
 #ifdef R2_M
+// Q8_0 blocks are 34 bytes apart (2-byte aligned).
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R2Pairs { u16vec4 v[]; };
+
+float glm53_r2_pfma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+vec4 glm53_r2_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float glm53_r2_sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
+float glm53_r2_padd(float a, float b) {
+    precise float r = a + b;
+    return r;
+}
+float glm53_r2_reduce32(float v) {
+    v = glm53_r2_padd(v, subgroupShuffleXor(v, 16u));
+    v = glm53_r2_padd(v, subgroupShuffleXor(v, 8u));
+    v = glm53_r2_padd(v, subgroupShuffleXor(v, 4u));
+    v = glm53_r2_padd(v, subgroupShuffleXor(v, 2u));
+    v = glm53_r2_padd(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+vec4 glm53_r2_q8_u32(uint u) {
+    const uint p = u ^ 0x80808080u;
+    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (p & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 b = uint16BitsToFloat16(unpack16(0x64006400u | ((p >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    return vec4(float(a.x), float(b.x), float(a.y), float(b.y));
+}
+
 void main() {
     const uint64_t X = arg(0);
     const uint K = arg_u32(9);
@@ -727,35 +845,722 @@ void main() {
     for (uint t = lane; t < tasks; t += 32u) {
         const uint64_t b0 = row0 + uint64_t(t) * 34u, b1 = row1 + uint64_t(t) * 34u;
         const float d0 = glm53_h2f(uint(U16(b0).v[0])), d1 = glm53_h2f(uint(U16(b1).v[0]));
-        float w0[32], w1[32];
-        [[unroll]] for (uint i = 0u; i < 16u; i++) {
-            const uint p0 = uint(U16(b0 + 2u).v[i]), p1 = uint(U16(b1 + 2u).v[i]);
-            w0[2u * i] = float(int(p0 << 24) >> 24);
-            w0[2u * i + 1u] = float(int(p0 << 16) >> 24);
-            w1[2u * i] = float(int(p1 << 24) >> 24);
-            w1[2u * i + 1u] = float(int(p1 << 16) >> 24);
-        }
         const uint64_t xt = X + 4u * (uint64_t(g) * K + t * GLM53_TASK);
-        [[unroll]] for (uint r = 0u; r < R2_M; r++) {
-            const uint64_t xr = xt + 4u * uint64_t(r) * x_row_stride;
-            float s0 = 0.0, s1 = 0.0;
-            [[unroll]] for (uint q = 0u; q < 8u; q++) {
-                const vec4 v = F32x4(xr + 16u * q).v[0];
-                s0 += w0[4u * q] * v.x + w0[4u * q + 1u] * v.y + w0[4u * q + 2u] * v.z + w0[4u * q + 3u] * v.w;
-                s1 += w1[4u * q] * v.x + w1[4u * q + 1u] * v.y + w1[4u * q + 2u] * v.z + w1[4u * q + 3u] * v.w;
-            }
-            a0[r] += d0 * s0;
-            a1[r] += d1 * s1;
+#if defined(KERNEL_glm53_gemv_q8_0_r2_m1)
+        vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const u16vec4 p0 = Q8R2Pairs(b0 + 2u).v[h];
+            const u16vec4 p1 = Q8R2Pairs(b1 + 2u).v[h];
+            const vec4 v0 = F32x4(xt).v[2u * h];
+            const vec4 v1 = F32x4(xt).v[2u * h + 1u];
+            s0 = glm53_r2_pfma4(glm53_r2_q8_u32(pack32(p0.xy)), v0, s0);
+            s1 = glm53_r2_pfma4(glm53_r2_q8_u32(pack32(p1.xy)), v0, s1);
+            s0 = glm53_r2_pfma4(glm53_r2_q8_u32(pack32(p0.zw)), v1, s0);
+            s1 = glm53_r2_pfma4(glm53_r2_q8_u32(pack32(p1.zw)), v1, s1);
         }
+        a0[0] = glm53_r2_pfma(d0, glm53_r2_sum4(s0), a0[0]);
+        a1[0] = glm53_r2_pfma(d1, glm53_r2_sum4(s1), a1[0]);
+#else
+        u16vec4 pb0[4], pb1[4];
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            pb0[h] = Q8R2Pairs(b0 + 2u).v[h];
+            pb1[h] = Q8R2Pairs(b1 + 2u).v[h];
+        }
+#define R2_CHUNK(I0, CNT) \
+        { \
+            vec4 s0[CNT], s1[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                s0[k] = vec4(0.0); \
+                s1[k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                const vec4 w0l = glm53_r2_q8_u32(pack32(pb0[h].xy)); \
+                const vec4 w0h = glm53_r2_q8_u32(pack32(pb0[h].zw)); \
+                const vec4 w1l = glm53_r2_q8_u32(pack32(pb1[h].xy)); \
+                const vec4 w1h = glm53_r2_q8_u32(pack32(pb1[h].zw)); \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    const uint64_t xr = xt + 4u * uint64_t((I0) + k) * uint64_t(x_row_stride); \
+                    const vec4 v0 = F32x4(xr).v[2u * h]; \
+                    const vec4 v1 = F32x4(xr).v[2u * h + 1u]; \
+                    s0[k] = glm53_r2_pfma4(w0l, v0, s0[k]); \
+                    s1[k] = glm53_r2_pfma4(w1l, v0, s1[k]); \
+                    s0[k] = glm53_r2_pfma4(w0h, v1, s0[k]); \
+                    s1[k] = glm53_r2_pfma4(w1h, v1, s1[k]); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                a0[(I0) + k] = glm53_r2_pfma(d0, glm53_r2_sum4(s0[k]), a0[(I0) + k]); \
+                a1[(I0) + k] = glm53_r2_pfma(d1, glm53_r2_sum4(s1[k]), a1[(I0) + k]); \
+            } \
+        }
+#if defined(KERNEL_glm53_gemv_q8_0_r2_m2)
+        R2_CHUNK(0u, 2u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_m3)
+        R2_CHUNK(0u, 2u)
+        R2_CHUNK(2u, 1u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_m4)
+        R2_CHUNK(0u, 2u)
+        R2_CHUNK(2u, 2u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_m5)
+        R2_CHUNK(0u, 2u)
+        R2_CHUNK(2u, 2u)
+        R2_CHUNK(4u, 1u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_m6)
+        R2_CHUNK(0u, 2u)
+        R2_CHUNK(2u, 2u)
+        R2_CHUNK(4u, 2u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_m7)
+        R2_CHUNK(0u, 2u)
+        R2_CHUNK(2u, 2u)
+        R2_CHUNK(4u, 2u)
+        R2_CHUNK(6u, 1u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_m8)
+        R2_CHUNK(0u, 2u)
+        R2_CHUNK(2u, 2u)
+        R2_CHUNK(4u, 2u)
+        R2_CHUNK(6u, 2u)
+#endif
+#undef R2_CHUNK
+#endif
     }
     [[unroll]] for (uint r = 0u; r < R2_M; r++) {
-        a0[r] = subgroupAdd(a0[r]);
-        a1[r] = subgroupAdd(a1[r]);
+        a0[r] = glm53_r2_reduce32(a0[r]);
+        a1[r] = glm53_r2_reduce32(a1[r]);
     }
     if (lane == 0u) {
         [[unroll]] for (uint r = 0u; r < R2_M; r++) {
-            F32(Y).v[r * y_row_stride + n0] = a0[r];
-            if (live1) F32(Y).v[r * y_row_stride + n0 + 1u] = a1[r];
+            F32(Y + 4u * (uint64_t(r) * uint64_t(y_row_stride) + uint64_t(n0))).v[0] = a0[r];
+            if (live1) F32(Y + 4u * (uint64_t(r) * uint64_t(y_row_stride) + uint64_t(n0 + 1u))).v[0] = a1[r];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Hardware shaderInt8 Q8_0 GEMV with 4 weight rows per thread (M5 Max / M4
+// decode target): 64 threads/WG (2 subgroups x 32 lanes), 32 lanes/row,
+// 8 output rows/WG, zero shared memory, zero barriers.
+// - All 32 lanes read consecutive 34-byte Q8_0 blocks (1088 B/row coalesced)
+//   and consecutive 128-byte F32 X blocks (4096 B coalesced).
+// - Uses hardware `unpack8(int(u))` -> `i8vec4` -> `vec4` instead of biased
+//   FP16 software unpacking (~4x fewer decode instructions per 8 weights).
+// - Shares every F32x4 X load across 4 weight rows at m = 1..2 (2 rows at
+//   m = 3..4; 1 row pass with L1-hot X and 1x W loads at m = 5..8).
+// - Parameter-only precise helpers keep every row bit-identical across m=1..8
+//   and across single-set vs multi-set dispatches.
+// Requires shaderInt8, K >= 1024, K % 32 == 0, x_group >= max_rows or
+// x_group % 4 == 0, X 4-byte aligned, W 2-byte aligned.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_glm53_gemv_q8_0_r4_i8_m1)
+#define Q8R4_I8_M 1u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m2)
+#define Q8R4_I8_M 2u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m3)
+#define Q8R4_I8_M 3u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m4)
+#define Q8R4_I8_M 4u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m5)
+#define Q8R4_I8_M 5u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m6)
+#define Q8R4_I8_M 6u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m7)
+#define Q8R4_I8_M 7u
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m8)
+#define Q8R4_I8_M 8u
+#endif
+#ifdef Q8R4_I8_M
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R4Pairs { u16vec4 v[]; };
+
+float glm53_q8i8_pfma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+vec4 glm53_q8i8_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float glm53_q8i8_sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
+float glm53_q8i8_padd(float a, float b) {
+    precise float r = a + b;
+    return r;
+}
+float glm53_q8i8_reduce32(float v) {
+    v = glm53_q8i8_padd(v, subgroupShuffleXor(v, 16u));
+    v = glm53_q8i8_padd(v, subgroupShuffleXor(v, 8u));
+    v = glm53_q8i8_padd(v, subgroupShuffleXor(v, 4u));
+    v = glm53_q8i8_padd(v, subgroupShuffleXor(v, 2u));
+    v = glm53_q8i8_padd(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+vec4 glm53_q8i8_u32(uint u) {
+    return vec4(unpack8(int(u)));
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint tasks = K / GLM53_TASK;
+    // 64 threads/WG = 2 subgroups x 4 rows/subgroup = 8 output rows/WG.
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + 7u) / 8u;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint n_base = (tg * 2u + gl_SubgroupID) * 4u;
+    if (n_base >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    uint64_t w_rows[4];
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
+    }
+    const uint g = n_base / x_group;
+    const uint64_t x_base = X + 4u * uint64_t(g) * uint64_t(K);
+    const uint64_t x_stride_b = 4u * uint64_t(x_row_stride);
+
+    float acc0[Q8R4_I8_M], acc1[Q8R4_I8_M], acc2[Q8R4_I8_M], acc3[Q8R4_I8_M];
+    [[unroll]] for (uint i = 0u; i < Q8R4_I8_M; i++) {
+        acc0[i] = 0.0;
+        acc1[i] = 0.0;
+        acc2[i] = 0.0;
+        acc3[i] = 0.0;
+    }
+
+    for (uint t = lane; t < tasks; t += 32u) {
+        const uint64_t off_t = uint64_t(t) * 34u;
+        const uint64_t b0 = w_rows[0] + off_t;
+        const uint64_t b1 = w_rows[1] + off_t;
+        const uint64_t b2 = w_rows[2] + off_t;
+        const uint64_t b3 = w_rows[3] + off_t;
+        const float d0 = glm53_h2f(uint(U16(b0).v[0]));
+        const float d1 = glm53_h2f(uint(U16(b1).v[0]));
+        const float d2 = glm53_h2f(uint(U16(b2).v[0]));
+        const float d3 = glm53_h2f(uint(U16(b3).v[0]));
+        const uint64_t xt = x_base + uint64_t(t) * 128u;
+#if defined(KERNEL_glm53_gemv_q8_0_r4_i8_m1)
+        // Stream h = 0..3: 4 weight rows share every F32x4 X load.
+        vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const u16vec4 p0 = Q8R4Pairs(b0 + 2u).v[h];
+            const u16vec4 p1 = Q8R4Pairs(b1 + 2u).v[h];
+            const u16vec4 p2 = Q8R4Pairs(b2 + 2u).v[h];
+            const u16vec4 p3 = Q8R4Pairs(b3 + 2u).v[h];
+            const vec4 v0 = F32x4(xt).v[2u * h];
+            const vec4 v1 = F32x4(xt).v[2u * h + 1u];
+            s0 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p0.xy)), v0, s0);
+            s1 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p1.xy)), v0, s1);
+            s2 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p2.xy)), v0, s2);
+            s3 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p3.xy)), v0, s3);
+            s0 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p0.zw)), v1, s0);
+            s1 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p1.zw)), v1, s1);
+            s2 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p2.zw)), v1, s2);
+            s3 = glm53_q8i8_pfma4(glm53_q8i8_u32(pack32(p3.zw)), v1, s3);
+        }
+        acc0[0] = glm53_q8i8_pfma(d0, glm53_q8i8_sum4(s0), acc0[0]);
+        acc1[0] = glm53_q8i8_pfma(d1, glm53_q8i8_sum4(s1), acc1[0]);
+        acc2[0] = glm53_q8i8_pfma(d2, glm53_q8i8_sum4(s2), acc2[0]);
+        acc3[0] = glm53_q8i8_pfma(d3, glm53_q8i8_sum4(s3), acc3[0]);
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m2)
+        // Stream h = 0..3: 4 weight rows share every F32x4 X load for both m rows.
+        vec4 s0a = vec4(0.0), s1a = vec4(0.0), s2a = vec4(0.0), s3a = vec4(0.0);
+        vec4 s0b = vec4(0.0), s1b = vec4(0.0), s2b = vec4(0.0), s3b = vec4(0.0);
+        const uint64_t x1 = xt + x_stride_b;
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const u16vec4 p0 = Q8R4Pairs(b0 + 2u).v[h];
+            const u16vec4 p1 = Q8R4Pairs(b1 + 2u).v[h];
+            const u16vec4 p2 = Q8R4Pairs(b2 + 2u).v[h];
+            const u16vec4 p3 = Q8R4Pairs(b3 + 2u).v[h];
+            const vec4 w0l = glm53_q8i8_u32(pack32(p0.xy));
+            const vec4 w1l = glm53_q8i8_u32(pack32(p1.xy));
+            const vec4 w2l = glm53_q8i8_u32(pack32(p2.xy));
+            const vec4 w3l = glm53_q8i8_u32(pack32(p3.xy));
+            {
+                const vec4 v0a = F32x4(xt).v[2u * h];
+                s0a = glm53_q8i8_pfma4(w0l, v0a, s0a);
+                s1a = glm53_q8i8_pfma4(w1l, v0a, s1a);
+                s2a = glm53_q8i8_pfma4(w2l, v0a, s2a);
+                s3a = glm53_q8i8_pfma4(w3l, v0a, s3a);
+                const vec4 v0b = F32x4(x1).v[2u * h];
+                s0b = glm53_q8i8_pfma4(w0l, v0b, s0b);
+                s1b = glm53_q8i8_pfma4(w1l, v0b, s1b);
+                s2b = glm53_q8i8_pfma4(w2l, v0b, s2b);
+                s3b = glm53_q8i8_pfma4(w3l, v0b, s3b);
+            }
+            const vec4 w0h = glm53_q8i8_u32(pack32(p0.zw));
+            const vec4 w1h = glm53_q8i8_u32(pack32(p1.zw));
+            const vec4 w2h = glm53_q8i8_u32(pack32(p2.zw));
+            const vec4 w3h = glm53_q8i8_u32(pack32(p3.zw));
+            {
+                const vec4 v1a = F32x4(xt).v[2u * h + 1u];
+                s0a = glm53_q8i8_pfma4(w0h, v1a, s0a);
+                s1a = glm53_q8i8_pfma4(w1h, v1a, s1a);
+                s2a = glm53_q8i8_pfma4(w2h, v1a, s2a);
+                s3a = glm53_q8i8_pfma4(w3h, v1a, s3a);
+                const vec4 v1b = F32x4(x1).v[2u * h + 1u];
+                s0b = glm53_q8i8_pfma4(w0h, v1b, s0b);
+                s1b = glm53_q8i8_pfma4(w1h, v1b, s1b);
+                s2b = glm53_q8i8_pfma4(w2h, v1b, s2b);
+                s3b = glm53_q8i8_pfma4(w3h, v1b, s3b);
+            }
+        }
+        acc0[0] = glm53_q8i8_pfma(d0, glm53_q8i8_sum4(s0a), acc0[0]);
+        acc1[0] = glm53_q8i8_pfma(d1, glm53_q8i8_sum4(s1a), acc1[0]);
+        acc2[0] = glm53_q8i8_pfma(d2, glm53_q8i8_sum4(s2a), acc2[0]);
+        acc3[0] = glm53_q8i8_pfma(d3, glm53_q8i8_sum4(s3a), acc3[0]);
+        acc0[1] = glm53_q8i8_pfma(d0, glm53_q8i8_sum4(s0b), acc0[1]);
+        acc1[1] = glm53_q8i8_pfma(d1, glm53_q8i8_sum4(s1b), acc1[1]);
+        acc2[1] = glm53_q8i8_pfma(d2, glm53_q8i8_sum4(s2b), acc2[1]);
+        acc3[1] = glm53_q8i8_pfma(d3, glm53_q8i8_sum4(s3b), acc3[1]);
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m3) || defined(KERNEL_glm53_gemv_q8_0_r4_i8_m4)
+        // Two weight rows share every F32x4 X load at a time; W is loaded once.
+#define Q8R4_PAIR_CHUNK(BA, BB, DA, DB, ACCA, ACCB, I0, CNT) \
+        { \
+            vec4 sa[CNT], sb[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                sa[k] = vec4(0.0); \
+                sb[k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                const vec4 w0l = glm53_q8i8_u32(pack32(pb0[h].xy)); \
+                const vec4 w1l = glm53_q8i8_u32(pack32(pb1[h].xy)); \
+                const vec4 w0h = glm53_q8i8_u32(pack32(pb0[h].zw)); \
+                const vec4 w1h = glm53_q8i8_u32(pack32(pb1[h].zw)); \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    const uint64_t xi = xt + uint64_t((I0) + k) * x_stride_b; \
+                    const vec4 v0 = F32x4(xi).v[2u * h]; \
+                    const vec4 v1 = F32x4(xi).v[2u * h + 1u]; \
+                    sa[k] = glm53_q8i8_pfma4(w0l, v0, sa[k]); \
+                    sb[k] = glm53_q8i8_pfma4(w1l, v0, sb[k]); \
+                    sa[k] = glm53_q8i8_pfma4(w0h, v1, sa[k]); \
+                    sb[k] = glm53_q8i8_pfma4(w1h, v1, sb[k]); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                ACCA[(I0) + k] = glm53_q8i8_pfma(DA, glm53_q8i8_sum4(sa[k]), ACCA[(I0) + k]); \
+                ACCB[(I0) + k] = glm53_q8i8_pfma(DB, glm53_q8i8_sum4(sb[k]), ACCB[(I0) + k]); \
+            } \
+        }
+#if defined(KERNEL_glm53_gemv_q8_0_r4_i8_m3)
+#define Q8R4_PAIR(BA, BB, DA, DB, ACCA, ACCB) \
+        { \
+            u16vec4 pb0[4], pb1[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                pb0[h] = Q8R4Pairs((BA) + 2u).v[h]; \
+                pb1[h] = Q8R4Pairs((BB) + 2u).v[h]; \
+            } \
+            Q8R4_PAIR_CHUNK(BA, BB, DA, DB, ACCA, ACCB, 0u, 2u) \
+            Q8R4_PAIR_CHUNK(BA, BB, DA, DB, ACCA, ACCB, 2u, 1u) \
+        }
+#else
+#define Q8R4_PAIR(BA, BB, DA, DB, ACCA, ACCB) \
+        { \
+            u16vec4 pb0[4], pb1[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                pb0[h] = Q8R4Pairs((BA) + 2u).v[h]; \
+                pb1[h] = Q8R4Pairs((BB) + 2u).v[h]; \
+            } \
+            Q8R4_PAIR_CHUNK(BA, BB, DA, DB, ACCA, ACCB, 0u, 2u) \
+            Q8R4_PAIR_CHUNK(BA, BB, DA, DB, ACCA, ACCB, 2u, 2u) \
+        }
+#endif
+        Q8R4_PAIR(b0, b1, d0, d1, acc0, acc1)
+        Q8R4_PAIR(b2, b3, d2, d3, acc2, acc3)
+#undef Q8R4_PAIR
+#undef Q8R4_PAIR_CHUNK
+#else
+        // m = 5..8: load each row's 32-byte block once and tile activation rows
+        // by 4 to keep register pressure low (X stays L1-resident across rows).
+#define Q8R4_ROW_CHUNK(D, ACC, I0, CNT) \
+        { \
+            vec4 sa[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) sa[k] = vec4(0.0); \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                const vec4 wl = glm53_q8i8_u32(pack32(pb[h].xy)); \
+                const vec4 wh = glm53_q8i8_u32(pack32(pb[h].zw)); \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    const uint64_t xi = xt + uint64_t((I0) + k) * x_stride_b; \
+                    sa[k] = glm53_q8i8_pfma4(wl, F32x4(xi).v[2u * h], sa[k]); \
+                    sa[k] = glm53_q8i8_pfma4(wh, F32x4(xi).v[2u * h + 1u], sa[k]); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                ACC[(I0) + k] = glm53_q8i8_pfma(D, glm53_q8i8_sum4(sa[k]), ACC[(I0) + k]); \
+            } \
+        }
+#if defined(KERNEL_glm53_gemv_q8_0_r4_i8_m5)
+#define Q8R4_ROW(B, D, ACC) \
+        { \
+            u16vec4 pb[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) pb[h] = Q8R4Pairs((B) + 2u).v[h]; \
+            Q8R4_ROW_CHUNK(D, ACC, 0u, 4u) \
+            Q8R4_ROW_CHUNK(D, ACC, 4u, 1u) \
+        }
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m6)
+#define Q8R4_ROW(B, D, ACC) \
+        { \
+            u16vec4 pb[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) pb[h] = Q8R4Pairs((B) + 2u).v[h]; \
+            Q8R4_ROW_CHUNK(D, ACC, 0u, 4u) \
+            Q8R4_ROW_CHUNK(D, ACC, 4u, 2u) \
+        }
+#elif defined(KERNEL_glm53_gemv_q8_0_r4_i8_m7)
+#define Q8R4_ROW(B, D, ACC) \
+        { \
+            u16vec4 pb[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) pb[h] = Q8R4Pairs((B) + 2u).v[h]; \
+            Q8R4_ROW_CHUNK(D, ACC, 0u, 4u) \
+            Q8R4_ROW_CHUNK(D, ACC, 4u, 3u) \
+        }
+#else
+#define Q8R4_ROW(B, D, ACC) \
+        { \
+            u16vec4 pb[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) pb[h] = Q8R4Pairs((B) + 2u).v[h]; \
+            Q8R4_ROW_CHUNK(D, ACC, 0u, 4u) \
+            Q8R4_ROW_CHUNK(D, ACC, 4u, 4u) \
+        }
+#endif
+        Q8R4_ROW(b0, d0, acc0)
+        Q8R4_ROW(b1, d1, acc1)
+        Q8R4_ROW(b2, d2, acc2)
+        Q8R4_ROW(b3, d3, acc3)
+#undef Q8R4_ROW
+#undef Q8R4_ROW_CHUNK
+#endif
+    }
+
+    const uint64_t Y = arg(5u + set);
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    [[unroll]] for (uint i = 0u; i < Q8R4_I8_M; i++) {
+        const float o0 = glm53_q8i8_reduce32(acc0[i]);
+        const float o1 = glm53_q8i8_reduce32(acc1[i]);
+        const float o2 = glm53_q8i8_reduce32(acc2[i]);
+        const float o3 = glm53_q8i8_reduce32(acc3[i]);
+        if (lane == 0u) {
+            const uint64_t yr = Y + 4u * uint64_t(i) * y_row_stride;
+            if (n_base < N) F32(yr + 4u * uint64_t(n_base)).v[0] = o0;
+            if (n_base + 1u < N) F32(yr + 4u * uint64_t(n_base + 1u)).v[0] = o1;
+            if (n_base + 2u < N) F32(yr + 4u * uint64_t(n_base + 2u)).v[0] = o2;
+            if (n_base + 3u < N) F32(yr + 4u * uint64_t(n_base + 3u)).v[0] = o3;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Hardware shaderInt8 variant of glm53_gemv_q8_0_r2_m1..8 (DeepSeek V4's
+// 1024-column paired Q8_0 GEMV): 256 threads/WG (8 subgroups), 2 weight
+// rows/subgroup = 16 rows/WG, Q8Pairs (u16vec4) loads, unpack8 signed int8
+// decode, vec4 accumulators, zero w[32] register arrays. Bit-exact per row
+// across m = 1..8.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_glm53_gemv_q8_0_r2_i8_m1)
+#define R2_I8_M 1u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m2)
+#define R2_I8_M 2u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m3)
+#define R2_I8_M 3u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m4)
+#define R2_I8_M 4u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m5)
+#define R2_I8_M 5u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m6)
+#define R2_I8_M 6u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m7)
+#define R2_I8_M 7u
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m8)
+#define R2_I8_M 8u
+#endif
+#ifdef R2_I8_M
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R2I8Pairs { u16vec4 v[]; };
+
+float glm53_r2i8_pfma(float a, float b, float c) {
+    precise float r = fma(a, b, c);
+    return r;
+}
+vec4 glm53_r2i8_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float glm53_r2i8_sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
+float glm53_r2i8_padd(float a, float b) {
+    precise float r = a + b;
+    return r;
+}
+float glm53_r2i8_reduce32(float v) {
+    v = glm53_r2i8_padd(v, subgroupShuffleXor(v, 16u));
+    v = glm53_r2i8_padd(v, subgroupShuffleXor(v, 8u));
+    v = glm53_r2i8_padd(v, subgroupShuffleXor(v, 4u));
+    v = glm53_r2i8_padd(v, subgroupShuffleXor(v, 2u));
+    v = glm53_r2i8_padd(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+vec4 glm53_r2i8_u32(uint u) {
+    return vec4(unpack8(int(u)));
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint tasks = K / GLM53_TASK;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + 15u) / 16u;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint y_row_stride = y_stride_param != 0u ? y_stride_param : N;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n0 = (tg * 8u + gl_SubgroupID) * 2u;
+    if (n0 >= N) return;
+    const bool live1 = n0 + 1u < N;
+    const uint64_t row0 = W + uint64_t(n0) * row_bytes;
+    const uint64_t row1 = W + uint64_t(live1 ? n0 + 1u : n0) * row_bytes;
+    const uint g = n0 / x_group;
+    float a0[R2_I8_M], a1[R2_I8_M];
+    [[unroll]] for (uint r = 0u; r < R2_I8_M; r++) {
+        a0[r] = 0.0;
+        a1[r] = 0.0;
+    }
+    for (uint t = lane; t < tasks; t += 32u) {
+        const uint64_t b0 = row0 + uint64_t(t) * 34u, b1 = row1 + uint64_t(t) * 34u;
+        const float d0 = glm53_h2f(uint(U16(b0).v[0])), d1 = glm53_h2f(uint(U16(b1).v[0]));
+        const uint64_t xt = X + 4u * (uint64_t(g) * K + t * GLM53_TASK);
+#if defined(KERNEL_glm53_gemv_q8_0_r2_i8_m1)
+        vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const u16vec4 p0 = Q8R2I8Pairs(b0 + 2u).v[h];
+            const u16vec4 p1 = Q8R2I8Pairs(b1 + 2u).v[h];
+            const vec4 v0 = F32x4(xt).v[2u * h];
+            const vec4 v1 = F32x4(xt).v[2u * h + 1u];
+            s0 = glm53_r2i8_pfma4(glm53_r2i8_u32(pack32(p0.xy)), v0, s0);
+            s1 = glm53_r2i8_pfma4(glm53_r2i8_u32(pack32(p1.xy)), v0, s1);
+            s0 = glm53_r2i8_pfma4(glm53_r2i8_u32(pack32(p0.zw)), v1, s0);
+            s1 = glm53_r2i8_pfma4(glm53_r2i8_u32(pack32(p1.zw)), v1, s1);
+        }
+        a0[0] = glm53_r2i8_pfma(d0, glm53_r2i8_sum4(s0), a0[0]);
+        a1[0] = glm53_r2i8_pfma(d1, glm53_r2i8_sum4(s1), a1[0]);
+#else
+        u16vec4 pb0[4], pb1[4];
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            pb0[h] = Q8R2I8Pairs(b0 + 2u).v[h];
+            pb1[h] = Q8R2I8Pairs(b1 + 2u).v[h];
+        }
+#define R2I8_CHUNK(I0, CNT) \
+        { \
+            vec4 s0[CNT], s1[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                s0[k] = vec4(0.0); \
+                s1[k] = vec4(0.0); \
+            } \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                const vec4 w0l = glm53_r2i8_u32(pack32(pb0[h].xy)); \
+                const vec4 w0h = glm53_r2i8_u32(pack32(pb0[h].zw)); \
+                const vec4 w1l = glm53_r2i8_u32(pack32(pb1[h].xy)); \
+                const vec4 w1h = glm53_r2i8_u32(pack32(pb1[h].zw)); \
+                [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                    const uint64_t xr = xt + 4u * uint64_t((I0) + k) * uint64_t(x_row_stride); \
+                    const vec4 v0 = F32x4(xr).v[2u * h]; \
+                    const vec4 v1 = F32x4(xr).v[2u * h + 1u]; \
+                    s0[k] = glm53_r2i8_pfma4(w0l, v0, s0[k]); \
+                    s1[k] = glm53_r2i8_pfma4(w1l, v0, s1[k]); \
+                    s0[k] = glm53_r2i8_pfma4(w0h, v1, s0[k]); \
+                    s1[k] = glm53_r2i8_pfma4(w1h, v1, s1[k]); \
+                } \
+            } \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
+                a0[(I0) + k] = glm53_r2i8_pfma(d0, glm53_r2i8_sum4(s0[k]), a0[(I0) + k]); \
+                a1[(I0) + k] = glm53_r2i8_pfma(d1, glm53_r2i8_sum4(s1[k]), a1[(I0) + k]); \
+            } \
+        }
+#if defined(KERNEL_glm53_gemv_q8_0_r2_i8_m2)
+        R2I8_CHUNK(0u, 2u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m3)
+        R2I8_CHUNK(0u, 2u)
+        R2I8_CHUNK(2u, 1u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m4)
+        R2I8_CHUNK(0u, 2u)
+        R2I8_CHUNK(2u, 2u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m5)
+        R2I8_CHUNK(0u, 2u)
+        R2I8_CHUNK(2u, 2u)
+        R2I8_CHUNK(4u, 1u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m6)
+        R2I8_CHUNK(0u, 2u)
+        R2I8_CHUNK(2u, 2u)
+        R2I8_CHUNK(4u, 2u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m7)
+        R2I8_CHUNK(0u, 2u)
+        R2I8_CHUNK(2u, 2u)
+        R2I8_CHUNK(4u, 2u)
+        R2I8_CHUNK(6u, 1u)
+#elif defined(KERNEL_glm53_gemv_q8_0_r2_i8_m8)
+        R2I8_CHUNK(0u, 2u)
+        R2I8_CHUNK(2u, 2u)
+        R2I8_CHUNK(4u, 2u)
+        R2I8_CHUNK(6u, 2u)
+#endif
+#undef R2I8_CHUNK
+#endif
+    }
+    [[unroll]] for (uint r = 0u; r < R2_I8_M; r++) {
+        a0[r] = glm53_r2i8_reduce32(a0[r]);
+        a1[r] = glm53_r2i8_reduce32(a1[r]);
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint r = 0u; r < R2_I8_M; r++) {
+            F32(Y + 4u * (uint64_t(r) * uint64_t(y_row_stride) + uint64_t(n0))).v[0] = a0[r];
+            if (live1) F32(Y + 4u * (uint64_t(r) * uint64_t(y_row_stride) + uint64_t(n0 + 1u))).v[0] = a1[r];
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Streaming 2-weight-rows-per-subgroup F16 GEMV (32 threads/WG = 1 subgroup,
+// 2 rows/WG): cuts F32 X L1 LSU traffic 2x while keeping 40-core M5 Max
+// populated on small N (e.g. DeepSeek V4 N = 64..256), streams 16B U32x4
+// (8 F16 weights) per iteration, and holds vec4 accumulators across the
+// entire K loop with a single sum4 after the loop. Zero w[32] spill, bit-exact
+// per row across m = 1..8.
+// Requires K >= 1024, K % 32 == 0, x_group >= max_rows or x_group % 2 == 0,
+// X and W 4-byte aligned, row_bytes == K * 2.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_glm53_gemv_f16_r2_m1)
+#define F16R2_M 1u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m2)
+#define F16R2_M 2u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m3)
+#define F16R2_M 3u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m4)
+#define F16R2_M 4u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m5)
+#define F16R2_M 5u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m6)
+#define F16R2_M 6u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m7)
+#define F16R2_M 7u
+#elif defined(KERNEL_glm53_gemv_f16_r2_m8)
+#define F16R2_M 8u
+#endif
+#ifdef F16R2_M
+float glm53_f16r2_padd(float a, float b) {
+    precise float r = a + b;
+    return r;
+}
+vec4 glm53_f16r2_pfma4(vec4 a, vec4 b, vec4 c) {
+    precise vec4 r = fma(a, b, c);
+    return r;
+}
+float glm53_f16r2_sum4(vec4 v) {
+    precise float r = (v.x + v.y) + (v.z + v.w);
+    return r;
+}
+float glm53_f16r2_reduce32(float v) {
+    v = glm53_f16r2_padd(v, subgroupShuffleXor(v, 16u));
+    v = glm53_f16r2_padd(v, subgroupShuffleXor(v, 8u));
+    v = glm53_f16r2_padd(v, subgroupShuffleXor(v, 4u));
+    v = glm53_f16r2_padd(v, subgroupShuffleXor(v, 2u));
+    v = glm53_f16r2_padd(v, subgroupShuffleXor(v, 1u));
+    return v;
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + 1u) / 2u;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint64_t Y = arg(5u + set);
+    const uint y_row_stride = y_stride_param != 0u ? y_stride_param : N;
+    const uint n0 = tg * 2u;
+    if (n0 >= N) return;
+    const bool live1 = n0 + 1u < N;
+    const uint64_t row0 = W + uint64_t(n0) * uint64_t(row_bytes);
+    const uint64_t row1 = W + uint64_t(live1 ? n0 + 1u : n0) * uint64_t(row_bytes);
+    const uint g = n0 / x_group;
+    const uint64_t x_base = X + 4u * uint64_t(g) * uint64_t(K);
+    const uint64_t x_stride_b = 4u * uint64_t(x_row_stride);
+    const uint chunks8 = K >> 3u;
+    const uint lane = gl_SubgroupInvocationID;
+
+    vec4 s0[F16R2_M], s1[F16R2_M];
+    [[unroll]] for (uint r = 0u; r < F16R2_M; r++) {
+        s0[r] = vec4(0.0);
+        s1[r] = vec4(0.0);
+    }
+    for (uint c = lane; c < chunks8; c += 32u) {
+        const uint64_t off_w = uint64_t(c) * 16u;
+        const uvec4 u0 = U32x4(row0 + off_w).v[0];
+        const uvec4 u1 = U32x4(row1 + off_w).v[0];
+        const vec2 a0 = unpackHalf2x16(u0.x), a1 = unpackHalf2x16(u0.y);
+        const vec2 a2 = unpackHalf2x16(u0.z), a3 = unpackHalf2x16(u0.w);
+        const vec4 w0a = vec4(a0.x, a0.y, a1.x, a1.y);
+        const vec4 w0b = vec4(a2.x, a2.y, a3.x, a3.y);
+        const vec2 b0 = unpackHalf2x16(u1.x), b1 = unpackHalf2x16(u1.y);
+        const vec2 b2 = unpackHalf2x16(u1.z), b3 = unpackHalf2x16(u1.w);
+        const vec4 w1a = vec4(b0.x, b0.y, b1.x, b1.y);
+        const vec4 w1b = vec4(b2.x, b2.y, b3.x, b3.y);
+        const uint64_t xq = x_base + uint64_t(c) * 32u;
+        [[unroll]] for (uint r = 0u; r < F16R2_M; r++) {
+            const uint64_t xr = xq + uint64_t(r) * x_stride_b;
+            const vec4 xa = F32x4(xr).v[0];
+            const vec4 xb = F32x4(xr + 16u).v[0];
+            s0[r] = glm53_f16r2_pfma4(w0a, xa, s0[r]);
+            s1[r] = glm53_f16r2_pfma4(w1a, xa, s1[r]);
+            s0[r] = glm53_f16r2_pfma4(w0b, xb, s0[r]);
+            s1[r] = glm53_f16r2_pfma4(w1b, xb, s1[r]);
+        }
+    }
+    float o0[F16R2_M], o1[F16R2_M];
+    [[unroll]] for (uint r = 0u; r < F16R2_M; r++) {
+        o0[r] = glm53_f16r2_reduce32(glm53_f16r2_sum4(s0[r]));
+        o1[r] = glm53_f16r2_reduce32(glm53_f16r2_sum4(s1[r]));
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint r = 0u; r < F16R2_M; r++) {
+            F32(Y + 4u * (uint64_t(r) * uint64_t(y_row_stride) + uint64_t(n0))).v[0] = o0[r];
+            if (live1) F32(Y + 4u * (uint64_t(r) * uint64_t(y_row_stride) + uint64_t(n0 + 1u))).v[0] = o1[r];
         }
     }
 }
