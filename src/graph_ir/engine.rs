@@ -3045,6 +3045,8 @@ impl Scheduling for GraphModel {
                     offset,
                     draws.len(),
                     kept,
+                    block.row.token,
+                    &block.drafts[..kept.saturating_sub(1)],
                 )
             }
             #[cfg(target_os = "linux")]

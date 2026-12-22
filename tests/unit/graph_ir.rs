@@ -5236,4 +5236,50 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         .draft_initial(&ctx, &mut full_state, &mut scratch, baseline[0], 3, &greedy, 1)
         .expect("draft_initial after restore");
     assert!(restored_drafts.iter().all(|&t| (t as usize) < cfg.vocab));
+
+    // Split-prefill regression (serve.rs prefill(n - 1) + generate_checkpointed(1)):
+    // a 1-token final prefill with fused final norm must still update MTP `pending_h`
+    // to match a single-pass prefill of the whole prompt.
+    let mut whole_state = model.new_state(&ctx, 32).expect("whole_state");
+    scratch.begin_request();
+    model
+        .prefill(&ctx, &mut whole_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .expect("whole prefill");
+    let whole_pending = whole_state.snapshot(&ctx).expect("whole snapshot");
+    let whole_layout = whole_pending.layout().expect("whole layout");
+    let whole_h: Vec<f32> = match whole_layout.last().expect("whole pending_h") {
+        crate::engine::Segment::Bytes(b) => bytemuck::cast_slice::<u8, f32>(b).to_vec(),
+        crate::engine::Segment::Host(_) => panic!("expected Bytes segment for pending_h"),
+    };
+
+    // Poison scratch with an unrelated prefill before the 1-token final step.
+    let mut poison_state = model.new_state(&ctx, 32).expect("poison_state");
+    model
+        .prefill(&ctx, &mut poison_state, &mut scratch, &[15, 14, 13, 12], Some(Draw { params: &greedy, step: 0 }))
+        .expect("poison prefill");
+
+    let mut split_state = model.new_state(&ctx, 32).expect("split_state");
+    scratch.begin_request();
+    model
+        .prefill(&ctx, &mut split_state, &mut scratch, &prompt[..prompt.len() - 1], None)
+        .expect("split prefix prefill");
+    model
+        .prefill(&ctx, &mut split_state, &mut scratch, &prompt[prompt.len() - 1..], Some(Draw { params: &greedy, step: 0 }))
+        .expect("split 1-token final prefill");
+    let split_pending = split_state.snapshot(&ctx).expect("split snapshot");
+    let split_layout = split_pending.layout().expect("split layout");
+    let split_h: Vec<f32> = match split_layout.last().expect("split pending_h") {
+        crate::engine::Segment::Bytes(b) => bytemuck::cast_slice::<u8, f32>(b).to_vec(),
+        crate::engine::Segment::Host(_) => panic!("expected Bytes segment for pending_h"),
+    };
+    assert_eq!(whole_h.len(), split_h.len());
+    let max_diff = whole_h
+        .iter()
+        .zip(split_h.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-2,
+        "1-token final prefill left MTP pending_h stale (max_diff={max_diff})"
+    );
 }

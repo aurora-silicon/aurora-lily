@@ -7168,7 +7168,8 @@ impl LoadedGraph {
     }
 
     /// [`Self::finish_verify_block`] that also updates `spec_state`'s companion
-    /// MTP `pending_h` row when `total_rows > 1`.
+    /// MTP `pending_h` row when `total_rows > 1` and notes verified tokens in
+    /// `draft_vocab`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_verify_block_with_mtp(
         &self,
@@ -7179,6 +7180,8 @@ impl LoadedGraph {
         offset: usize,
         total_rows: usize,
         kept: usize,
+        pending_token: u32,
+        accepted_drafts: &[u32],
     ) -> Result<()> {
         self.finish_verify_block(ctx, state, spec_sc, offset, total_rows, kept)?;
         if total_rows > 1
@@ -7196,6 +7199,9 @@ impl LoadedGraph {
             ms.pending_h.write_bytes(bytemuck::cast_slice(&row_f32))?;
             ms.pos = state.pos();
         }
+        let pos = state.pos().saturating_sub(kept);
+        spec_state.draft_vocab.note(pos, &[pending_token]);
+        spec_state.draft_vocab.note(pos + 1, accepted_drafts);
         spec_state.last_verified_dflash2 = spec_state.last_draft_dflash2;
         spec_state.last_drafts.clear();
         Ok(())
@@ -9009,6 +9015,15 @@ impl LoadedGraph {
                         )?;
                         p.level_barrier(&[&exec.final_norm_out])?;
                         final_norm_done = true;
+                    } else {
+                        // Fused final norm (m == 1) wrote only `exec.final_norm_out`.
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::copy_words(
+                            ctx,
+                            p,
+                            &exec.final_norm_out,
+                            &dst_v,
+                        )?;
                     }
                 }
                 if !final_norm_done {
