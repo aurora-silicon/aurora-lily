@@ -123,7 +123,9 @@ float i2m_tanh(float x) {
 // 256 threads (8 SGs x 32 lanes) stage 64 weight rows x 64 K: each subgroup
 // owns k_off = 8*sg, lane = 2*quad + half_q owns 2 rows x 8 K (two 8-byte
 // I2mU16x4RO loads), and adjacent lanes exchange their other 4 K elements via
-// two subgroupShuffleXors to write two full 4-row uvec2 tile entries directly.
+// two subgroupShuffleXors to write two full 4-row uvec2 tile entries directly
+// with XOR bank-conflict swizzling (`quad ^ ((k_pair << 1) & 15)` -> 2-way,
+// 16/16 banks on both stores and MatB_i8 reads).
 void i2m_stage_tile_r128(uint64_t wr0, uint64_t wr1, uint quad, uint half_q,
                          uint k_off, uint k0, uint tile_at, uint sc_at) {
     const uint h32 = k_off >> 5u;
@@ -133,6 +135,12 @@ void i2m_stage_tile_r128(uint64_t wr0, uint64_t wr1, uint quad, uint half_q,
     const uint64_t q_off = blk_off + 2u + k_in_blk;
     const u16vec4 qv0 = I2mU16x4RO(wr0 + q_off).v[0];
     const u16vec4 qv1 = I2mU16x4RO(wr1 + q_off).v[0];
+    // Hoist subgroup-uniform scale loads so DRAM latency overlaps byte packing/shuffles.
+    uint16_t d0_raw = uint16_t(0u), d1_raw = uint16_t(0u);
+    if (k_in_blk == 0u) {
+        d0_raw = I2mU16RO(wr0 + blk_off).v[0];
+        d1_raw = I2mU16RO(wr1 + blk_off).v[0];
+    }
     uint lo[4], hi[4];
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         const uint v0 = uint(qv0[i]);
@@ -153,19 +161,23 @@ void i2m_stage_tile_r128(uint64_t wr0, uint64_t wr1, uint quad, uint half_q,
     const uint r23_a = odd_h ? own_a : peer_a;
     const uint r01_b = odd_h ? peer_b : own_b;
     const uint r23_b = odd_h ? own_b : peer_b;
-    const uint at = tile_at + (k_off + 4u * half_q) * 8u + quad;
-    i2m_tile[at] = uvec2(
+    const uint k_pair0 = (k_off >> 1u) + 2u * half_q;
+    const uint k_pair1 = k_pair0 + 1u;
+    const uint swz0 = quad ^ ((k_pair0 << 1u) & 15u);
+    const uint swz1 = quad ^ ((k_pair1 << 1u) & 15u);
+    i2m_tile[tile_at + (k_pair0 << 4u) + swz0] = uvec2(
         (r01_a & 0xffffu) | (r23_a << 16u),
         (r01_b & 0xffffu) | (r23_b << 16u)
     );
-    i2m_tile[at + 16u] = uvec2(
+    i2m_tile[tile_at + (k_pair1 << 4u) + swz1] = uvec2(
         (r01_a >> 16u) | (r23_a & 0xffff0000u),
         (r01_b >> 16u) | (r23_b & 0xffff0000u)
     );
     if (k_in_blk == 0u) {
         const uint base = sc_at + h32 * 64u + 4u * quad + 2u * half_q;
-        i2m_sc[base + 0u] = unpackHalf2x16(uint(I2mU16RO(wr0 + blk_off).v[0])).x;
-        i2m_sc[base + 1u] = unpackHalf2x16(uint(I2mU16RO(wr1 + blk_off).v[0])).x;
+        const vec2 d01 = unpackHalf2x16(uint(d0_raw) | (uint(d1_raw) << 16u));
+        i2m_sc[base + 0u] = d01.x;
+        i2m_sc[base + 1u] = d01.y;
     }
 }
 #else
@@ -173,7 +185,6 @@ void i2m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
                     uint quad, uint k_off, uint k0, uint tile_at, uint sc_at) {
     const uint h32 = k_off >> 5u;
     const uint k_in_blk = k_off & 31u;
-    const uint at = tile_at + k_off * 8u + quad;
     // 34-byte Q8_0 blocks are 2-byte aligned; stay on naturally aligned U16 loads.
     const uint64_t blk_off = uint64_t((k0 >> 5u) + h32) * 34u;
     const uint64_t q_off = blk_off + 2u + k_in_blk;
@@ -181,6 +192,16 @@ void i2m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
     const u16vec4 qv1 = I2mU16x4RO(wr1 + q_off).v[0];
     const u16vec4 qv2 = I2mU16x4RO(wr2 + q_off).v[0];
     const u16vec4 qv3 = I2mU16x4RO(wr3 + q_off).v[0];
+    // Hoist scale loads so DRAM latency overlaps byte packing.
+    uint16_t d0_raw = uint16_t(0u), d1_raw = uint16_t(0u);
+    uint16_t d2_raw = uint16_t(0u), d3_raw = uint16_t(0u);
+    if (k_in_blk == 0u) {
+        d0_raw = I2mU16RO(wr0 + blk_off).v[0];
+        d1_raw = I2mU16RO(wr1 + blk_off).v[0];
+        d2_raw = I2mU16RO(wr2 + blk_off).v[0];
+        d3_raw = I2mU16RO(wr3 + blk_off).v[0];
+    }
+    const uint kp_base = k_off >> 1u;
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         const uint p0 = (uint(qv0[i]) & 0xffu)
                       | ((uint(qv1[i]) & 0xffu) << 8u)
@@ -190,14 +211,18 @@ void i2m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
                       | (((uint(qv1[i]) >> 8u) & 0xffu) << 8u)
                       | (((uint(qv2[i]) >> 8u) & 0xffu) << 16u)
                       | (((uint(qv3[i]) >> 8u) & 0xffu) << 24u);
-        i2m_tile[at + 16u * i] = uvec2(p0, p1);
+        const uint k_pair = kp_base + i;
+        const uint swz = quad ^ ((k_pair << 1u) & 15u);
+        i2m_tile[tile_at + (k_pair << 4u) + swz] = uvec2(p0, p1);
     }
     if (k_in_blk == 0u) {
         const uint base = sc_at + h32 * 64u + 4u * quad;
-        i2m_sc[base + 0u] = unpackHalf2x16(uint(I2mU16RO(wr0 + blk_off).v[0])).x;
-        i2m_sc[base + 1u] = unpackHalf2x16(uint(I2mU16RO(wr1 + blk_off).v[0])).x;
-        i2m_sc[base + 2u] = unpackHalf2x16(uint(I2mU16RO(wr2 + blk_off).v[0])).x;
-        i2m_sc[base + 3u] = unpackHalf2x16(uint(I2mU16RO(wr3 + blk_off).v[0])).x;
+        const vec2 d01 = unpackHalf2x16(uint(d0_raw) | (uint(d1_raw) << 16u));
+        const vec2 d23 = unpackHalf2x16(uint(d2_raw) | (uint(d3_raw) << 16u));
+        i2m_sc[base + 0u] = d01.x;
+        i2m_sc[base + 1u] = d01.y;
+        i2m_sc[base + 2u] = d23.x;
+        i2m_sc[base + 3u] = d23.y;
     }
 }
 #endif
@@ -280,7 +305,16 @@ void main() {
     const uint lane_row = mat_lane_row();
     const uint lane_col = mat_lane_col();
     const uint pair_idx = 2u * mat_a_odd() + mat_a_half();
-    const uint lane_at = (lane_row >> 1u) * 16u + (lane_col >> 2u);
+    // Loop-invariant XOR-swizzled SMEM B offsets: adding 8 (b_base1) or 16
+    // (h32=1) to k_pair leaves ((k_pair << 1) & 15) unchanged.
+    const uint lr2 = lane_row >> 1u;
+    const uint k_swz = (lr2 << 1u) & 15u;
+    const uint col4 = lane_col >> 2u;
+    const uint b_row0 = lr2 << 4u;
+    const uint b_c0 = (col4 + 0u) ^ k_swz;
+    const uint b_c1 = (col4 + 4u) ^ k_swz;
+    const uint b_c2 = (col4 + 8u) ^ k_swz;
+    const uint b_c3 = (col4 + 12u) ^ k_swz;
 
     const uint row0 = 16u * sg;
     const bool working = row0 < rows;
@@ -303,17 +337,32 @@ void main() {
         acc0[e] = 0.0; acc1[e] = 0.0; acc2[e] = 0.0; acc3[e] = 0.0;
     }
 
-    if (expert != 0xffffffffu) {
-        for (uint k0 = 0u; k0 < K; k0 += I2M_STEP) {
-            const uint parity = (k0 / I2M_STEP) & 1u;
-            const uint tile_at = parity * (I2M_STEP * 8u);
-            const uint sc_at = parity * 128u;
+    if (expert != 0xffffffffu && K > 0u) {
+        // Software-pipelined double-buffered K-loop: stage k0=0 into buffer 0
+        // in the prologue, then inside each iteration stage next_k0 into `nxt`
+        // (guaranteed free by the prior barrier()) before computing `cur`.
 #ifdef I2M_R128
-            i2m_stage_tile_r128(wr0, wr1, quad, half_q, k_off, k0, tile_at, sc_at);
+        i2m_stage_tile_r128(wr0, wr1, quad, half_q, k_off, 0u, 0u, 0u);
 #else
-            i2m_stage_tile(wr0, wr1, wr2, wr3, quad, k_off, k0, tile_at, sc_at);
+        i2m_stage_tile(wr0, wr1, wr2, wr3, quad, k_off, 0u, 0u, 0u);
 #endif
-            barrier();
+        barrier();
+
+        uint cur = 0u;
+        for (uint k0 = 0u; k0 < K; k0 += I2M_STEP) {
+            const uint next_k0 = k0 + I2M_STEP;
+            const uint nxt = cur ^ 1u;
+            const uint tile_at = cur * (I2M_STEP * 8u);
+            const uint sc_at = cur * 128u;
+            if (next_k0 < K) {
+#ifdef I2M_R128
+                i2m_stage_tile_r128(wr0, wr1, quad, half_q, k_off, next_k0,
+                                    nxt * (I2M_STEP * 8u), nxt * 128u);
+#else
+                i2m_stage_tile(wr0, wr1, wr2, wr3, quad, k_off, next_k0,
+                               nxt * (I2M_STEP * 8u), nxt * 128u);
+#endif
+            }
             if (working) {
                 [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
                     const uint g32 = (k0 >> 5u) + h32;
@@ -325,14 +374,14 @@ void main() {
                     MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
                     MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
 
-                    const uint b_at0 = tile_at + lane_at + (32u * h32) * 8u;
-                    const uint b_at1 = b_at0 + 16u * 8u;
+                    const uint b_at0 = tile_at + h32 * 256u + b_row0;
+                    const uint b_at1 = b_at0 + 128u;
                     const uint sb_base = sc_at + h32 * 64u + lane_col;
 
                     // Blocks 0 and 1 (gate cols 0..31, or down cols 0..31)
                     {
-                        const uvec2 b00 = i2m_tile[b_at0], b01 = i2m_tile[b_at0 + 4u];
-                        const uvec2 b10 = i2m_tile[b_at1], b11 = i2m_tile[b_at1 + 4u];
+                        const uvec2 b00 = i2m_tile[b_at0 + b_c0], b01 = i2m_tile[b_at0 + b_c1];
+                        const uvec2 b10 = i2m_tile[b_at1 + b_c0], b11 = i2m_tile[b_at1 + b_c1];
                         MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
                         MatB_i8 mb;
                         MAT_I8_OF_VEC2(mb, b00) ia0 = coopMatMulAdd(ma0, mb, ia0);
@@ -350,8 +399,8 @@ void main() {
                     }
                     // Blocks 2 and 3 (up cols 0..31, or down cols 32..63)
                     {
-                        const uvec2 b02 = i2m_tile[b_at0 + 8u], b03 = i2m_tile[b_at0 + 12u];
-                        const uvec2 b12 = i2m_tile[b_at1 + 8u], b13 = i2m_tile[b_at1 + 12u];
+                        const uvec2 b02 = i2m_tile[b_at0 + b_c2], b03 = i2m_tile[b_at0 + b_c3];
+                        const uvec2 b12 = i2m_tile[b_at1 + b_c2], b13 = i2m_tile[b_at1 + b_c3];
                         MatC_i32 ia2 = MatC_i32(0), ia3 = MatC_i32(0);
                         MatB_i8 mb;
                         MAT_I8_OF_VEC2(mb, b02) ia2 = coopMatMulAdd(ma0, mb, ia2);
@@ -369,6 +418,10 @@ void main() {
                     }
                 }
             }
+            if (next_k0 < K) {
+                barrier();
+            }
+            cur = nxt;
         }
     }
 
