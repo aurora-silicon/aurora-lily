@@ -66,7 +66,7 @@ the embedding was paged (2026-11-14): 32 760 tokens at 44.7 with the draft head.
 ### The token embedding, read from the file
 
 Under `--memory-limit-gb` the token embedding (`token_embd`, BF16, 1 271 398 400
-bytes) is not mapped for the GPU (`src/qwen4exp/embed.rs`):
+bytes) is not mapped for the GPU (`src/gguf/embed.rs`):
 
 - The trunk embeds only tokens the host knows before a pass reads them, and their
   rows are read from the file: a prompt chunk's and a verify pass's into the

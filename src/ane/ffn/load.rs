@@ -403,5 +403,5 @@ impl<'a> ProgramLoader<'a> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ane_load.rs"]
+#[path = "../../../tests/unit/ane_load.rs"]
 mod tests;

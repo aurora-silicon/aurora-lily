@@ -220,5 +220,5 @@ pub(crate) fn retire_subchunk<'a>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ane_projection.rs"]
+#[path = "../../../tests/unit/ane_projection.rs"]
 mod tests;
