@@ -981,12 +981,13 @@ void main() {
 // ---------------------------------------------------------------------------
 // The routed experts' decode kernels for Apple G16 GPUs (the M4), which
 // src/kernels/gemma4.rs takes there in place of the two above: 8 lanes per
-// output row (32 rows/WG), with `gate_up` using 256 threads/WG (1 row/group,
-// 8-byte u16vec4 loads, 4 KB shared grid LUT, fused gate/up streaming f32 x)
-// and `down` using 128 threads/WG (2 rows/group, coalesced 18-byte blocks per
-// expert across all 8 lanes, 1 KB shared f16vec2 LUT, fused 2-row streaming
-// f32 x). All XOR reductions complete before any store branch, with
-// workgroup-converged loops.
+// Each subgroup has 4 groups of 8 lanes: `gate_up` uses 256 threads/WG
+// (2 (gate, up) pairs/group = 64 rows/WG, 8-byte u16vec4 loads, 4 KB shared
+// grid LUT, fused 4-row streaming f32 x with vec4 accumulators) and `down`
+// uses 128 threads/WG (2 rows/group = 32 rows/WG, flattened expert*block
+// traversal across all 8 lanes, 1 KB shared f16vec2 LUT, streaming word loads
+// with vec4 accumulators). All XOR reductions complete before any store branch,
+// with workgroup-converged loops.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_g16_moe_gate_up_iq2_xxs) || defined(KERNEL_g16_moe_down_iq4_nl)
 float g16_moe_padd(float a, float b) {
@@ -1013,66 +1014,58 @@ float g16_moe_reduce8(float v) {
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G16Iq2Q { u16vec4 v[]; };
 shared uvec4 g16_iq2_grid[256];
 
-void g16_dot_iq2_xxs_pair_f32(uint64_t g_ptr, uint64_t u_ptr, uint t, uint64_t xp,
-                              out float dg, out float du) {
+void g16_iq2_xxs_accum_row(uint q01, uint aux, uint l, vec4 a, vec4 b, inout vec4 acc) {
+    const uint si = (aux >> (7u * l)) & 127u;
+    const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+    const uvec4 sg = (uvec4(qb) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+    const uvec4 g = g16_iq2_grid[(q01 >> (8u * l)) & 0xffu] ^ sg;
+    const f16vec2 p0 = uint16BitsToFloat16(unpack16(g.x));
+    const f16vec2 p1 = uint16BitsToFloat16(unpack16(g.y));
+    const f16vec2 p2 = uint16BitsToFloat16(unpack16(g.z));
+    const f16vec2 p3 = uint16BitsToFloat16(unpack16(g.w));
+    precise vec4 r = fma(vec4(float(p0.x), float(p1.x), float(p2.x), float(p3.x)), a, acc);
+    r = fma(vec4(float(p0.y), float(p1.y), float(p2.y), float(p3.y)), b, r);
+    acc = r;
+}
+
+float g16_iq2_xxs_finish(float d, uint aux1, vec4 acc) {
+    const float s = g16_moe_padd(g16_moe_padd(acc.x, acc.y), g16_moe_padd(acc.z, acc.w));
+    const float k = g16_moe_pmul(g16_moe_pmul(0.125, d), float(2u * (aux1 >> 28u) + 1u));
+    return g16_moe_pmul(k, s);
+}
+
+void g16_dot_iq2_xxs_quad_f32(
+    uint64_t g_ptr0, uint64_t u_ptr0, uint64_t g_ptr1, uint64_t u_ptr1,
+    uint t, uint64_t xp,
+    out float dg0, out float du0, out float dg1, out float du1
+) {
     const uint64_t bo = uint64_t(t >> 3u) * 66u;
     const uint64_t qo = 2u + 8u * (t & 7u);
-    const uint64_t gblk = g_ptr + bo;
-    const uint64_t ublk = u_ptr + bo;
-    const float gd = glm53_h2f(uint(U16(gblk).v[0]));
-    const float ud = glm53_h2f(uint(U16(ublk).v[0]));
-    const u16vec4 gq = G16Iq2Q(gblk + qo).v[0];
-    const u16vec4 uq = G16Iq2Q(ublk + qo).v[0];
-    const uint gaux0 = pack32(gq.xy), gaux1 = pack32(gq.zw);
-    const uint uaux0 = pack32(uq.xy), uaux1 = pack32(uq.zw);
-    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
-    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+    const uint64_t gblk0 = g_ptr0 + bo, ublk0 = u_ptr0 + bo;
+    const uint64_t gblk1 = g_ptr1 + bo, ublk1 = u_ptr1 + bo;
+    const float gd0 = glm53_h2f(uint(U16(gblk0).v[0]));
+    const float ud0 = glm53_h2f(uint(U16(ublk0).v[0]));
+    const float gd1 = glm53_h2f(uint(U16(gblk1).v[0]));
+    const float ud1 = glm53_h2f(uint(U16(ublk1).v[0]));
+    const u16vec4 gq0 = G16Iq2Q(gblk0 + qo).v[0], uq0 = G16Iq2Q(ublk0 + qo).v[0];
+    const u16vec4 gq1 = G16Iq2Q(gblk1 + qo).v[0], uq1 = G16Iq2Q(ublk1 + qo).v[0];
+    const uint gaux0_0 = pack32(gq0.xy), gaux1_0 = pack32(gq0.zw);
+    const uint uaux0_0 = pack32(uq0.xy), uaux1_0 = pack32(uq0.zw);
+    const uint gaux0_1 = pack32(gq1.xy), gaux1_1 = pack32(gq1.zw);
+    const uint uaux0_1 = pack32(uq1.xy), uaux1_1 = pack32(uq1.zw);
+    vec4 g0 = vec4(0.0), u0 = vec4(0.0), g1 = vec4(0.0), u1 = vec4(0.0);
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const vec4 a = F32x4(xp).v[2u * l];
         const vec4 b = F32x4(xp).v[2u * l + 1u];
-        {
-            const uint si = (gaux1 >> (7u * l)) & 127u;
-            const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
-            const uvec4 sg = (uvec4(qb) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            const uvec4 g = g16_iq2_grid[(gaux0 >> (8u * l)) & 0xffu] ^ sg;
-            const f16vec2 p0 = uint16BitsToFloat16(unpack16(g.x));
-            const f16vec2 p1 = uint16BitsToFloat16(unpack16(g.y));
-            const f16vec2 p2 = uint16BitsToFloat16(unpack16(g.z));
-            const f16vec2 p3 = uint16BitsToFloat16(unpack16(g.w));
-            g0 = g16_moe_pfma(float(p0.x), a.x, g0);
-            g1 = g16_moe_pfma(float(p0.y), b.x, g1);
-            g2 = g16_moe_pfma(float(p1.x), a.y, g2);
-            g3 = g16_moe_pfma(float(p1.y), b.y, g3);
-            g0 = g16_moe_pfma(float(p2.x), a.z, g0);
-            g1 = g16_moe_pfma(float(p2.y), b.z, g1);
-            g2 = g16_moe_pfma(float(p3.x), a.w, g2);
-            g3 = g16_moe_pfma(float(p3.y), b.w, g3);
-        }
-        {
-            const uint si = (uaux1 >> (7u * l)) & 127u;
-            const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
-            const uvec4 sg = (uvec4(qb) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
-            const uvec4 g = g16_iq2_grid[(uaux0 >> (8u * l)) & 0xffu] ^ sg;
-            const f16vec2 p0 = uint16BitsToFloat16(unpack16(g.x));
-            const f16vec2 p1 = uint16BitsToFloat16(unpack16(g.y));
-            const f16vec2 p2 = uint16BitsToFloat16(unpack16(g.z));
-            const f16vec2 p3 = uint16BitsToFloat16(unpack16(g.w));
-            u0 = g16_moe_pfma(float(p0.x), a.x, u0);
-            u1 = g16_moe_pfma(float(p0.y), b.x, u1);
-            u2 = g16_moe_pfma(float(p1.x), a.y, u2);
-            u3 = g16_moe_pfma(float(p1.y), b.y, u3);
-            u0 = g16_moe_pfma(float(p2.x), a.z, u0);
-            u1 = g16_moe_pfma(float(p2.y), b.z, u1);
-            u2 = g16_moe_pfma(float(p3.x), a.w, u2);
-            u3 = g16_moe_pfma(float(p3.y), b.w, u3);
-        }
+        g16_iq2_xxs_accum_row(gaux0_0, gaux1_0, l, a, b, g0);
+        g16_iq2_xxs_accum_row(uaux0_0, uaux1_0, l, a, b, u0);
+        g16_iq2_xxs_accum_row(gaux0_1, gaux1_1, l, a, b, g1);
+        g16_iq2_xxs_accum_row(uaux0_1, uaux1_1, l, a, b, u1);
     }
-    const float gs = g16_moe_padd(g16_moe_padd(g0, g1), g16_moe_padd(g2, g3));
-    const float gk = g16_moe_pmul(g16_moe_pmul(0.125, gd), float(2u * (gaux1 >> 28u) + 1u));
-    dg = g16_moe_pmul(gk, gs);
-    const float us = g16_moe_padd(g16_moe_padd(u0, u1), g16_moe_padd(u2, u3));
-    const float uk = g16_moe_pmul(g16_moe_pmul(0.125, ud), float(2u * (uaux1 >> 28u) + 1u));
-    du = g16_moe_pmul(uk, us);
+    dg0 = g16_iq2_xxs_finish(gd0, gaux1_0, g0);
+    du0 = g16_iq2_xxs_finish(ud0, uaux1_0, u0);
+    dg1 = g16_iq2_xxs_finish(gd1, gaux1_1, g1);
+    du1 = g16_iq2_xxs_finish(ud1, uaux1_1, u1);
 }
 
 void main() {
@@ -1085,42 +1078,55 @@ void main() {
     const uint used = arg_u32(7u);
     const uint slot = gl_WorkGroupID.y;
     const uint i = slot / used;
-    const uint n0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 4u;
+    const uint n0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 8u;
     const uint lane = gl_SubgroupInvocationID;
     const uint grp = lane >> 3u;
     const uint l = lane & 7u;
-    const uint rr = n0 + grp;
-    const uint row = min(rr, F - 1u);
+    const uint c0 = n0 + grp * 2u;
+    const uint c1 = c0 + 1u;
+    const uint row0 = min(c0, F - 1u);
+    const uint row1 = min(c1, F - 1u);
     const uint e = U32(arg(2)).v[slot];
     const uint64_t W = arg(0) + uint64_t(e) * 2u * uint64_t(F) * uint64_t(row_bytes);
-    const uint64_t g_row = W + uint64_t(row) * uint64_t(row_bytes);
-    const uint64_t u_row = g_row + uint64_t(F) * uint64_t(row_bytes);
+    const uint64_t f_stride = uint64_t(F) * uint64_t(row_bytes);
+    const uint64_t g_row0 = W + uint64_t(row0) * uint64_t(row_bytes);
+    const uint64_t u_row0 = g_row0 + f_stride;
+    const uint64_t g_row1 = W + uint64_t(row1) * uint64_t(row_bytes);
+    const uint64_t u_row1 = g_row1 + f_stride;
     const uint64_t X = arg(1) + 4u * uint64_t(i) * uint64_t(K);
     const uint tasks = K / GLM53_TASK;
-    float ag = 0.0, au = 0.0;
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
     if (tasks > 0u) {
         for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
             const uint t = t0 + l;
-            const uint tr = min(t, tasks - 1u);
-            float dg, du;
-            g16_dot_iq2_xxs_pair_f32(g_row, u_row, tr, X + uint64_t(tr) * 128u, dg, du);
-            ag = g16_moe_padd(ag, t < tasks ? dg : 0.0);
-            au = g16_moe_padd(au, t < tasks ? du : 0.0);
+            if (t < tasks) {
+                float dg0, du0, dg1, du1;
+                g16_dot_iq2_xxs_quad_f32(g_row0, u_row0, g_row1, u_row1,
+                                         t, X + uint64_t(t) * 128u, dg0, du0, dg1, du1);
+                ag0 = g16_moe_padd(ag0, dg0);
+                au0 = g16_moe_padd(au0, du0);
+                ag1 = g16_moe_padd(ag1, dg1);
+                au1 = g16_moe_padd(au1, du1);
+            }
         }
     }
-    const float out_g = g16_moe_reduce8(ag);
-    const float out_u = g16_moe_reduce8(au);
-    if (l == 0u && rr < F) {
-        F32(arg(3) + 4u * (uint64_t(slot) * uint64_t(F) + uint64_t(rr))).v[0] =
-            gemma4_gelu(out_g) * out_u;
+    const float out_g0 = g16_moe_reduce8(ag0);
+    const float out_u0 = g16_moe_reduce8(au0);
+    const float out_g1 = g16_moe_reduce8(ag1);
+    const float out_u1 = g16_moe_reduce8(au1);
+    if (l == 0u) {
+        const uint64_t dst = arg(3) + 4u * uint64_t(slot) * uint64_t(F);
+        if (c0 < F) F32(dst + 4u * uint64_t(c0)).v[0] = gemma4_gelu(out_g0) * out_u0;
+        if (c1 < F) F32(dst + 4u * uint64_t(c1)).v[0] = gemma4_gelu(out_g1) * out_u1;
     }
 }
 #endif
 
-// IQ4_NL down: all 8 lanes in a group work on the SAME expert s along contiguous
-// 18-byte blocks t = t0 + l (100% coalesced across all 8 lanes), 2 rows/group
-// (128 threads/WG = 32 rows/WG), streaming 8 f32 activations at a time across
-// both rows, 1 KB shared f16vec2 LUT.
+// IQ4_NL down: flattens `used * blocks` across the 8 lanes in each group (no
+// tail lane waste at F=704, blocks=22; division-free incremental tracking for
+// blocks >= 8), 2 rows/group (128 threads/WG = 32 rows/WG), streaming weight
+// words per half-block and 8 f32 activations at a time across both rows with
+// vec4 accumulators, 1 KB shared f16vec2 LUT.
 #ifdef KERNEL_g16_moe_down_iq4_nl
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G16Iq4Q { u16vec4 v[]; };
 shared uint g16_kv2[256];
@@ -1130,54 +1136,54 @@ float g16_kv(uint c) {
     return float(int(kv[c >> 2u] << (24u - 8u * (c & 3u))) >> 24);
 }
 
+void g16_iq4_nl_accum_word(uint word, vec4 a, vec4 b, inout vec4 acc) {
+    const f16vec2 v0 = uint16BitsToFloat16(unpack16(g16_kv2[word & 0xffu]));
+    const f16vec2 v1 = uint16BitsToFloat16(unpack16(g16_kv2[(word >> 8u) & 0xffu]));
+    const f16vec2 v2 = uint16BitsToFloat16(unpack16(g16_kv2[(word >> 16u) & 0xffu]));
+    const f16vec2 v3 = uint16BitsToFloat16(unpack16(g16_kv2[word >> 24u]));
+    precise vec4 r = fma(vec4(float(v0.x), float(v1.x), float(v2.x), float(v3.x)), a, acc);
+    r = fma(vec4(float(v0.y), float(v1.y), float(v2.y), float(v3.y)), b, r);
+    acc = r;
+}
+
 void g16_dot_iq4_nl_pair_f32(uint64_t blk0, uint64_t blk1, uint64_t xp,
                              out float d0, out float d1) {
     const float sc0 = glm53_h2f(uint(U16(blk0).v[0]));
     const float sc1 = glm53_h2f(uint(U16(blk1).v[0]));
-    const u16vec4 a0 = G16Iq4Q(blk0 + 2u).v[0];
-    const u16vec4 a1 = G16Iq4Q(blk0 + 10u).v[0];
-    const u16vec4 b0 = G16Iq4Q(blk1 + 2u).v[0];
-    const u16vec4 b1 = G16Iq4Q(blk1 + 10u).v[0];
-    const uvec4 cw0 = uvec4(pack32(a0.xy), pack32(a0.zw), pack32(a1.xy), pack32(a1.zw));
-    const uvec4 cw1 = uvec4(pack32(b0.xy), pack32(b0.zw), pack32(b1.xy), pack32(b1.zw));
-    float r00 = 0.0, r01 = 0.0, r02 = 0.0, r03 = 0.0;
-    float r10 = 0.0, r11 = 0.0, r12 = 0.0, r13 = 0.0;
-    [[unroll]] for (uint q = 0u; q < 4u; q++) {
-        const vec4 a = F32x4(xp).v[q];
-        const vec4 b = F32x4(xp + 64u).v[q];
-        {
-            const uint word = cw0[q];
-            const f16vec2 v0 = uint16BitsToFloat16(unpack16(g16_kv2[word & 0xffu]));
-            const f16vec2 v1 = uint16BitsToFloat16(unpack16(g16_kv2[(word >> 8u) & 0xffu]));
-            const f16vec2 v2 = uint16BitsToFloat16(unpack16(g16_kv2[(word >> 16u) & 0xffu]));
-            const f16vec2 v3 = uint16BitsToFloat16(unpack16(g16_kv2[word >> 24u]));
-            r00 = g16_moe_pfma(float(v0.x), a.x, r00);
-            r01 = g16_moe_pfma(float(v0.y), b.x, r01);
-            r02 = g16_moe_pfma(float(v1.x), a.y, r02);
-            r03 = g16_moe_pfma(float(v1.y), b.y, r03);
-            r00 = g16_moe_pfma(float(v2.x), a.z, r00);
-            r01 = g16_moe_pfma(float(v2.y), b.z, r01);
-            r02 = g16_moe_pfma(float(v3.x), a.w, r02);
-            r03 = g16_moe_pfma(float(v3.y), b.w, r03);
-        }
-        {
-            const uint word = cw1[q];
-            const f16vec2 v0 = uint16BitsToFloat16(unpack16(g16_kv2[word & 0xffu]));
-            const f16vec2 v1 = uint16BitsToFloat16(unpack16(g16_kv2[(word >> 8u) & 0xffu]));
-            const f16vec2 v2 = uint16BitsToFloat16(unpack16(g16_kv2[(word >> 16u) & 0xffu]));
-            const f16vec2 v3 = uint16BitsToFloat16(unpack16(g16_kv2[word >> 24u]));
-            r10 = g16_moe_pfma(float(v0.x), a.x, r10);
-            r11 = g16_moe_pfma(float(v0.y), b.x, r11);
-            r12 = g16_moe_pfma(float(v1.x), a.y, r12);
-            r13 = g16_moe_pfma(float(v1.y), b.y, r13);
-            r10 = g16_moe_pfma(float(v2.x), a.z, r10);
-            r11 = g16_moe_pfma(float(v2.y), b.z, r11);
-            r12 = g16_moe_pfma(float(v3.x), a.w, r12);
-            r13 = g16_moe_pfma(float(v3.y), b.w, r13);
+    vec4 r0 = vec4(0.0), r1 = vec4(0.0);
+    // Stream 2 weight words per row per half instead of holding cw0, cw1 (8 GPRs) live across q=0..3.
+    [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+        const u16vec4 a = G16Iq4Q(blk0 + 2u + 8u * half_i).v[0];
+        const u16vec4 b = G16Iq4Q(blk1 + 2u + 8u * half_i).v[0];
+        const uint w0[2] = uint[2](pack32(a.xy), pack32(a.zw));
+        const uint w1[2] = uint[2](pack32(b.xy), pack32(b.zw));
+        [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
+            const uint q = 2u * half_i + sub;
+            const vec4 xa = F32x4(xp).v[q];
+            const vec4 xb = F32x4(xp + 64u).v[q];
+            g16_iq4_nl_accum_word(w0[sub], xa, xb, r0);
+            g16_iq4_nl_accum_word(w1[sub], xa, xb, r1);
         }
     }
-    d0 = g16_moe_pmul(sc0, g16_moe_padd(g16_moe_padd(r00, r01), g16_moe_padd(r02, r03)));
-    d1 = g16_moe_pmul(sc1, g16_moe_padd(g16_moe_padd(r10, r11), g16_moe_padd(r12, r13)));
+    d0 = g16_moe_pmul(sc0, g16_moe_padd(g16_moe_padd(r0.x, r0.y), g16_moe_padd(r0.z, r0.w)));
+    d1 = g16_moe_pmul(sc1, g16_moe_padd(g16_moe_padd(r1.x, r1.y), g16_moe_padd(r1.z, r1.w)));
+}
+
+void g16_iq4_nl_accum_task(
+    uint i, uint used, uint s, uint b, uint F, uint H, uint row_bytes,
+    uint64_t row0_off, uint64_t row1_off,
+    inout float acc0, inout float acc1
+) {
+    const uint slot = i * used + s;
+    const uint e = U32(arg(2)).v[slot];
+    const float we = F32(arg(3)).v[slot];
+    const uint64_t w_exp = arg(0) + uint64_t(e) * uint64_t(H) * uint64_t(row_bytes);
+    const uint64_t bo = uint64_t(b) * 18u;
+    const uint64_t xp = arg(1) + 4u * uint64_t(slot) * uint64_t(F) + uint64_t(b) * 128u;
+    float d0, d1;
+    g16_dot_iq4_nl_pair_f32(w_exp + row0_off + bo, w_exp + row1_off + bo, xp, d0, d1);
+    acc0 = g16_moe_pfma(we, d0, acc0);
+    acc1 = g16_moe_pfma(we, d1, acc1);
 }
 
 void main() {
@@ -1200,29 +1206,27 @@ void main() {
     const uint rr1 = rr0 + 1u;
     const uint row0 = min(rr0, H - 1u);
     const uint row1 = min(rr1, H - 1u);
+    const uint64_t row0_off = uint64_t(row0) * uint64_t(row_bytes);
+    const uint64_t row1_off = uint64_t(row1) * uint64_t(row_bytes);
     const uint blocks = F >> 5u;
+    const uint total = used * blocks;
     float acc0 = 0.0, acc1 = 0.0;
-    if (blocks > 0u) {
-        for (uint s = 0u; s < used; s++) {
-            const uint slot = i * used + s;
-            const uint e = U32(arg(2)).v[slot];
-            const float we = F32(arg(3)).v[slot];
-            const uint64_t w_exp = arg(0) + uint64_t(e) * uint64_t(H) * uint64_t(row_bytes);
-            const uint64_t w_row0 = w_exp + uint64_t(row0) * uint64_t(row_bytes);
-            const uint64_t w_row1 = w_exp + uint64_t(row1) * uint64_t(row_bytes);
-            const uint64_t X = arg(1) + 4u * uint64_t(slot) * uint64_t(F);
-            float k0 = 0.0, k1 = 0.0;
-            for (uint t0 = 0u; t0 < blocks; t0 += 8u) {
-                const uint t = t0 + l;
-                const uint tr = min(t, blocks - 1u);
-                const uint64_t bo = uint64_t(tr) * 18u;
-                float d0, d1;
-                g16_dot_iq4_nl_pair_f32(w_row0 + bo, w_row1 + bo, X + uint64_t(tr) * 128u, d0, d1);
-                k0 = g16_moe_padd(k0, t < blocks ? d0 : 0.0);
-                k1 = g16_moe_padd(k1, t < blocks ? d1 : 0.0);
+    if (blocks >= 8u) {
+        uint s = 0u;
+        uint b = l;
+        for (uint idx = l; idx < total; idx += 8u) {
+            if (b >= blocks) {
+                b -= blocks;
+                s += 1u;
             }
-            acc0 = g16_moe_pfma(we, k0, acc0);
-            acc1 = g16_moe_pfma(we, k1, acc1);
+            g16_iq4_nl_accum_task(i, used, s, b, F, H, row_bytes, row0_off, row1_off, acc0, acc1);
+            b += 8u;
+        }
+    } else if (blocks > 0u) {
+        for (uint idx = l; idx < total; idx += 8u) {
+            const uint s = idx / blocks;
+            const uint b = idx - s * blocks;
+            g16_iq4_nl_accum_task(i, used, s, b, F, H, row_bytes, row0_off, row1_off, acc0, acc1);
         }
     }
     const float out_v0 = g16_moe_reduce8(acc0);

@@ -121,6 +121,43 @@ void i2_nvfp4_dot64_single(uint64_t w_blk, uint64_t x_blk, inout float acc) {
     }
 }
 
+void i2_nvfp4_dot64_pair(uint64_t w0, uint64_t w1, uint64_t x_blk, inout float acc0, inout float acc1) {
+    const uint sw0 = I2ROU32(w0).v[0];
+    const uint sw1 = I2ROU32(w1).v[0];
+    vec4 wa, wb;
+    // Process sub-blocks (0, 1) then (2, 3) so only two uvec4 weight words per row stay live.
+    [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+        const uvec4 q0 = I2ROU32x4(w0 + 4u + 16u * half_i).v[0];
+        const uvec4 q1 = I2ROU32x4(w1 + 4u + 16u * half_i).v[0];
+        [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
+            const uint sb = 2u * half_i + sub;
+            const uint a0 = sub == 0u ? q0.x : q0.z;
+            const uint b0 = sub == 0u ? q0.y : q0.w;
+            const uint a1 = sub == 0u ? q1.x : q1.z;
+            const uint b1 = sub == 0u ? q1.y : q1.w;
+            const float d0 = i2_aos_ue4m3_x16k(sw0 >> (8u * sb));
+            const float d1 = i2_aos_ue4m3_x16k(sw1 >> (8u * sb));
+            const uint64_t xb = x_blk + uint64_t(sb) * 64u;
+            const vec4 x0 = I2ROF32x4(xb).v[0];
+            const vec4 x1 = I2ROF32x4(xb + 16u).v[0];
+            const vec4 x2 = I2ROF32x4(xb + 32u).v[0];
+            const vec4 x3 = I2ROF32x4(xb + 48u).v[0];
+            i2_nvfp4_decode_u1(a0, wa, wb);
+            vec4 s0 = fma(wb, x2, wa * x0);
+            i2_nvfp4_decode_u1(b0, wa, wb);
+            s0 = fma(wa, x1, s0);
+            s0 = fma(wb, x3, s0);
+            i2_nvfp4_decode_u1(a1, wa, wb);
+            vec4 s1 = fma(wb, x2, wa * x0);
+            i2_nvfp4_decode_u1(b1, wa, wb);
+            s1 = fma(wa, x1, s1);
+            s1 = fma(wb, x3, s1);
+            acc0 = fma(d0, (s0.x + s0.y) + (s0.z + s0.w), acc0);
+            acc1 = fma(d1, (s1.x + s1.y) + (s1.z + s1.w), acc1);
+        }
+    }
+}
+
 void i2_nvfp4_dot_pair_ptr(uint64_t w0, uint64_t w1, bool has1, uint t, uint64_t xt, inout float k0, inout float k1) {
     const uint64_t off = uint64_t(t >> 1u) * 36u;
     const uint half_idx = t & 1u;

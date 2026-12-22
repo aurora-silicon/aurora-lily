@@ -18,7 +18,9 @@ use crate::tensor::{DType, Tensor};
 const SOURCE: &str = "";
 
 /// Output rows per threadgroup and threads per threadgroup for the G16
-/// routed-expert kernels (gemma4.comp: 8 lanes/row, 32 rows/threadgroup).
+/// routed-expert kernels (gemma4.comp: 8 lanes/row; `gate_up` runs 2 pairs/group
+/// = 64 rows/threadgroup, `down` runs 2 rows/group = 32 rows/threadgroup).
+const G16_GATE_UP_ROWS_PER_TG: usize = 64;
 const G16_MOE_ROWS_PER_TG: usize = 32;
 const G16_GATE_UP_THREADS_PER_TG: usize = 256;
 const G16_DOWN_THREADS_PER_TG: usize = 128;
@@ -735,7 +737,11 @@ pub fn moe_gate_up_q8x(
     // On a G16 GPU (an M4) IQ2_XXS takes the G16 kernel.
     let (name, rows_per_tg, threads_per_tg) =
         if ctx.g16() && gate_up.ty == GgmlType::Iq2Xxs {
-            ("g16_moe_gate_up_iq2_xxs", G16_MOE_ROWS_PER_TG, G16_GATE_UP_THREADS_PER_TG)
+            (
+                "g16_moe_gate_up_iq2_xxs",
+                G16_GATE_UP_ROWS_PER_TG,
+                G16_GATE_UP_THREADS_PER_TG,
+            )
         } else {
             (name, 8, 256)
         };
