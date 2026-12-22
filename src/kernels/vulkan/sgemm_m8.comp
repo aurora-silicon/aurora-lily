@@ -32,7 +32,10 @@
     defined(KERNEL_sgemm_q5_k_m8_small) || defined(KERNEL_sgemm_q6_k_m8_small) || \
     defined(KERNEL_sgemm_iq4_nl_m8_small) || \
     defined(KERNEL_sgemm_moe_q5_k_m8) || defined(KERNEL_sgemm_moe_q6_k_m8) || \
-    defined(KERNEL_sgemm_moe_iq4_nl_m8) || defined(KERNEL_sgemm_moe_iq2_s_m8)
+    defined(KERNEL_sgemm_moe_iq4_nl_m8) || defined(KERNEL_sgemm_moe_iq2_s_m8) || \
+    defined(KERNEL_sgemm_q5_k_m8_t64) || defined(KERNEL_sgemm_q6_k_m8_t64) || \
+    defined(KERNEL_sgemm_moe_q5_k_m8_t32) || defined(KERNEL_sgemm_moe_q6_k_m8_t32) || \
+    defined(KERNEL_sgemm_moe_iq4_nl_m8_t32) || defined(KERNEL_sgemm_moe_iq2_s_m8_t32)
 #define GLM53_EXT_TYPES
 #endif
 #if defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_mxfp4_m8) || \
@@ -40,7 +43,8 @@
     defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_nvfp4_m8_x16) || \
     defined(KERNEL_sgemm_moe_gu_situ_nvfp4_m8) || defined(KERNEL_sgemm_moe_mxfp4_m8) || \
     defined(KERNEL_sgemm_moe_iq2_xs_m8) || defined(KERNEL_sgemm_moe_iq1_s_m8) || \
-    defined(KERNEL_sgemm_moe_iq1_m_m8) || defined(KERNEL_sgemm_moe_q2_0_m8)
+    defined(KERNEL_sgemm_moe_iq1_m_m8) || defined(KERNEL_sgemm_moe_q2_0_m8) || \
+    defined(KERNEL_sgemm_moe_iq1_s_m8_t32) || defined(KERNEL_sgemm_moe_q2_0_m8_t32)
 #define GLM53_INKLING_TYPES
 #endif
 #include "common.glsl"
@@ -48,6 +52,881 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #pragma use_vulkan_memory_model
+
+#if defined(KERNEL_sgemm_q4_k_m8_t64) || defined(KERNEL_sgemm_q5_k_m8_t64) || \
+    defined(KERNEL_sgemm_q6_k_m8_t64) || defined(KERNEL_sgemm_q8_0_m8_t64) || \
+    defined(KERNEL_sgemm_moe_q8_0_m8_t32) || defined(KERNEL_sgemm_moe_q4_k_m8_t32) || \
+    defined(KERNEL_sgemm_moe_q5_k_m8_t32) || defined(KERNEL_sgemm_moe_q6_k_m8_t32) || \
+    defined(KERNEL_sgemm_moe_iq2_xxs_m8_t32) || defined(KERNEL_sgemm_moe_iq2_s_m8_t32) || \
+    defined(KERNEL_sgemm_moe_iq1_s_m8_t32) || defined(KERNEL_sgemm_moe_iq4_nl_m8_t32) || \
+    defined(KERNEL_sgemm_moe_q2_k_m8_t32) || defined(KERNEL_sgemm_moe_q2_0_m8_t32)
+// ===========================================================================
+// Ping-pong double-buffered 8x8x8 FP16 -> F32 cooperative-matrix GEMMs:
+// - Dense `_t64`: 64M x 64N x 32K, 256 threads = 8 subgroups in 4M x 2N
+//   (16M x 32N = 8 MatC8 = 16 acc GPRs/thr, 18,436 B shared <= 32 KiB ->
+//   1 WG/core x 8 SGs = 8 SGs/core, 1x W traffic, 8 barriers/superblock).
+// - Grouped MoE `_t32`: 32M x 64N x 32K, 128 threads = 4 subgroups in 2M x 2N
+//   (16M x 32N = 8 MatC8 = 16 acc GPRs/thr, 13,316 B - 15,364 B <= 16 KiB ->
+//   2 WGs/core x 4 SGs = 8 SGs/core, 8 barriers/superblock, narrow/tiny-M).
+//
+// Both variants use software-pipelined single-barrier ping-pong:
+//   1. Issue independent global loads for slice s+1 before MMA.
+//   2. Execute 8x8x8 coopMatMulAdd over slice s from buffer (s & 1).
+//   3. Dequantize/convert and store slice s+1 into buffer ((s & 1) ^ 1).
+//   4. Single barrier() before advancing to slice s+1.
+//
+// IQ1_S / IQ2_XXS / IQ2_S read their small read-only grids straight from the
+// L1-cached GPU LUT buffer (0 B LDS) so every `_t32` MoE kernel stays <= 16 KiB.
+// ===========================================================================
+
+#if defined(KERNEL_sgemm_q8_0_m8_t64)
+#define SGM8_PP_Q8_0 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q8_0
+#elif defined(KERNEL_sgemm_q4_k_m8_t64)
+#define SGM8_PP_Q4_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q4_K
+#elif defined(KERNEL_sgemm_q5_k_m8_t64)
+#define SGM8_PP_Q5_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q5_K
+#elif defined(KERNEL_sgemm_q6_k_m8_t64)
+#define SGM8_PP_Q6_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q6_K
+#elif defined(KERNEL_sgemm_moe_q8_0_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_Q8_0 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q8_0
+#elif defined(KERNEL_sgemm_moe_q4_k_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_Q4_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q4_K
+#elif defined(KERNEL_sgemm_moe_q5_k_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_Q5_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q5_K
+#elif defined(KERNEL_sgemm_moe_q6_k_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_Q6_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q6_K
+#elif defined(KERNEL_sgemm_moe_iq2_xxs_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_IQ2_XXS 1
+#define SGM8_PP_GLM53_TYPE GLM53_IQ2_XXS
+#elif defined(KERNEL_sgemm_moe_iq2_s_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_IQ2_S 1
+#define SGM8_PP_GLM53_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_sgemm_moe_iq1_s_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_IQ1_S 1
+#define SGM8_PP_GLM53_TYPE GLM53_IQ1_S
+#elif defined(KERNEL_sgemm_moe_iq4_nl_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_IQ4_NL 1
+#define SGM8_PP_GLM53_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_sgemm_moe_q2_k_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_Q2_K 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q2_K
+#elif defined(KERNEL_sgemm_moe_q2_0_m8_t32)
+#define SGM8_PP_MOE 1
+#define SGM8_PP_Q2_0 1
+#define SGM8_PP_GLM53_TYPE GLM53_Q2_0
+#endif
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM8PpU16x2 { u16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM8PpU16x4 { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM8PpROU16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SgM8PpROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer SgM8PpWOF32x2 { vec2 v[]; };
+
+#define MatA8Pp coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8Pp coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8Pp coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#define SGM8_PP_STRIDE 32u
+#define SGM8_PP_TN     64u
+#define SGM8_PP_W_BUF  (SGM8_PP_TN * SGM8_PP_STRIDE)
+
+#ifdef SGM8_PP_MOE
+#define SGM8_PP_TM      32u
+#define SGM8_PP_SGS     4u
+#define SGM8_PP_THREADS 128u
+#else
+#define SGM8_PP_TM      64u
+#define SGM8_PP_SGS     8u
+#define SGM8_PP_THREADS 256u
+#endif
+#define SGM8_PP_X_BUF (SGM8_PP_TM * SGM8_PP_STRIDE)
+
+shared float16_t sgm8_pp_x[2u * SGM8_PP_X_BUF];
+shared float16_t sgm8_pp_w[2u * SGM8_PP_W_BUF];
+shared float     sgm8_pp_out[SGM8_PP_SGS * 64u];
+shared uint      sgm8_pp_ovf;
+
+#if defined(SGM8_PP_IQ4_NL)
+#define SGM8_PP_HAS_LUT 1
+shared float16_t sgm8_pp_iq4_lut[16];
+float sgm8_pp_iq4_val(uint c) {
+    const uint lo = c < 4u ? 0xBFAD9881u : 0xF6EADDCFu;
+    const uint hi = c < 12u ? 0x26190D01u : 0x71594535u;
+    return float(bitfieldExtract(int(c < 8u ? lo : hi), int(8u * (c & 3u)), 8));
+}
+void sgm8_pp_init_lut() {
+    const uint li = gl_LocalInvocationIndex;
+    if (li < 16u) sgm8_pp_iq4_lut[li] = float16_t(sgm8_pp_iq4_val(li));
+}
+#elif defined(SGM8_PP_Q2_0)
+#define SGM8_PP_HAS_LUT 1
+shared u16vec4 sgm8_pp_q2_lut[256];
+void sgm8_pp_init_lut() {
+    const uint li = gl_LocalInvocationIndex;
+    sgm8_pp_q2_lut[li] = u16vec4(
+        float16BitsToUint16(float16_t(int(li & 3u) - 1)),
+        float16BitsToUint16(float16_t(int((li >> 2u) & 3u) - 1)),
+        float16BitsToUint16(float16_t(int((li >> 4u) & 3u) - 1)),
+        float16BitsToUint16(float16_t(int((li >> 6u) & 3u) - 1))
+    );
+    sgm8_pp_q2_lut[li + 128u] = u16vec4(
+        float16BitsToUint16(float16_t(int((li + 128u) & 3u) - 1)),
+        float16BitsToUint16(float16_t(int(((li + 128u) >> 2u) & 3u) - 1)),
+        float16BitsToUint16(float16_t(int(((li + 128u) >> 4u) & 3u) - 1)),
+        float16BitsToUint16(float16_t(int(((li + 128u) >> 6u) & 3u) - 1))
+    );
+}
+#else
+void sgm8_pp_init_lut() {}
+#endif
+
+uint sgm8_pp_vec4_max_bits(vec4 v) {
+    const uvec4 ab = floatBitsToUint(v) & uvec4(0x7fffffffu);
+    return max(max(ab.x, ab.y), max(ab.z, ab.w));
+}
+
+void sgm8_pp_store_w4(uint dst, f16vec4 h) {
+    sgm8_pp_w[dst + 0u] = h.x;
+    sgm8_pp_w[dst + 1u] = h.y;
+    sgm8_pp_w[dst + 2u] = h.z;
+    sgm8_pp_w[dst + 3u] = h.w;
+}
+
+uint sgm8_pp_store_x8(vec4 fx0, vec4 fx1, uint dst) {
+    const f16vec4 hx0 = f16vec4(fx0);
+    const f16vec4 hx1 = f16vec4(fx1);
+    sgm8_pp_x[dst + 0u] = hx0.x; sgm8_pp_x[dst + 1u] = hx0.y;
+    sgm8_pp_x[dst + 2u] = hx0.z; sgm8_pp_x[dst + 3u] = hx0.w;
+    sgm8_pp_x[dst + 4u] = hx1.x; sgm8_pp_x[dst + 5u] = hx1.y;
+    sgm8_pp_x[dst + 6u] = hx1.z; sgm8_pp_x[dst + 7u] = hx1.w;
+    return max(sgm8_pp_vec4_max_bits(fx0), sgm8_pp_vec4_max_bits(fx1));
+}
+
+#ifndef SGM8_PP_MOE
+uint sgm8_pp_store_x16(vec4 fx0, vec4 fx1, vec4 fx2, vec4 fx3, uint dst) {
+    return max(sgm8_pp_store_x8(fx0, fx1, dst), sgm8_pp_store_x8(fx2, fx3, dst + 8u));
+}
+#endif
+
+// Type-specific raw global load (before MMA) and dequant+store (after MMA).
+#if defined(SGM8_PP_Q8_0)
+struct SgM8PpRaw { uint dbits; u16vec4 p0; u16vec4 p1; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 5u) * 34u;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[0]);
+    r.p0 = SgM8PpU16x4(b + 2u + 16u * kh).v[0];
+    r.p1 = SgM8PpU16x4(b + 10u + 16u * kh).v[0];
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(uint16_t(r.dbits)));
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const u16vec4 p = (g == 0u) ? r.p0 : r.p1;
+        const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+        const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+        const f16vec2 w02 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+        const f16vec2 w13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+        const f16vec2 w46 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+        const f16vec2 w57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+        sgm8_pp_w[dst + 8u * g + 0u] = w02.x; sgm8_pp_w[dst + 8u * g + 1u] = w13.x;
+        sgm8_pp_w[dst + 8u * g + 2u] = w02.y; sgm8_pp_w[dst + 8u * g + 3u] = w13.y;
+        sgm8_pp_w[dst + 8u * g + 4u] = w46.x; sgm8_pp_w[dst + 8u * g + 5u] = w57.x;
+        sgm8_pp_w[dst + 8u * g + 6u] = w46.y; sgm8_pp_w[dst + 8u * g + 7u] = w57.y;
+    }
+    return (r.dbits & 0x7fffu) > 0x5fffu;
+}
+#elif defined(SGM8_PP_Q4_K)
+struct SgM8PpRaw { uvec4 hdr; uvec4 q; uint j; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 144u;
+    const uint j = (k0 >> 5u) & 7u;
+    SgM8PpRaw r;
+    r.hdr = U32x4(b).v[0];
+    r.q = U32x4(b + 16u + 32u * (j >> 1u) + 16u * kh).v[0];
+    r.j = j;
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.hdr.x & 0xffffu);
+    const float dmin = glm53_h2f(r.hdr.x >> 16u);
+    const uint sh = 8u * (r.j & 3u);
+    const uint sb = r.hdr.y >> sh, mb = r.hdr.z >> sh, ex = r.hdr.w >> sh;
+    const uint sc = r.j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
+    const uint mn = r.j < 4u ? (mb & 63u) : (((ex >> 4u) & 15u) | ((mb >> 2u) & 48u));
+    const float fx_f = d * float(sc);
+    const float fy_f = dmin * float(mn);
+    const uint fx_ab = floatBitsToUint(fx_f) & 0x7fffffffu;
+    const uint fy_ab = floatBitsToUint(fy_f) & 0x7fffffffu;
+    const bool oob = ((r.hdr.x & 0x7fffu) >= 0x7c00u) || (((r.hdr.x >> 16u) & 0x7fffu) >= 0x7c00u)
+        || (fx_ab >= 0x7f800000u) || (fy_ab >= 0x7f800000u)
+        || ((floatBitsToUint(15.0 * abs(fx_f) + abs(fy_f)) & 0x7fffffffu) > 0x477fe000u);
+    const uvec4 q = (r.j & 1u) == 0u ? r.q : (r.q >> 4u);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint w = q[c];
+        const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
+        const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
+        sgm8_pp_store_w4(dst + 4u * c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_Q5_K)
+struct SgM8PpRaw { uvec4 hdr; uvec4 q; uvec4 h; uint j; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 176u;
+    const uint j = (k0 >> 5u) & 7u;
+    SgM8PpRaw r;
+    r.hdr = U32x4(b).v[0];
+    r.h = U32x4(b + 16u + 16u * kh).v[0];
+    r.q = U32x4(b + 48u + 32u * (j >> 1u) + 16u * kh).v[0];
+    r.j = j;
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.hdr.x & 0xffffu);
+    const float dmin = glm53_h2f(r.hdr.x >> 16u);
+    const uint sh = 8u * (r.j & 3u);
+    const uint sb = r.hdr.y >> sh, mb = r.hdr.z >> sh, ex = r.hdr.w >> sh;
+    const uint sc = r.j < 4u ? (sb & 63u) : ((ex & 15u) | ((sb >> 2u) & 48u));
+    const uint mn = r.j < 4u ? (mb & 63u) : (((ex >> 4u) & 15u) | ((mb >> 2u) & 48u));
+    const float fx_f = d * float(sc);
+    const float fy_f = dmin * float(mn);
+    const uint fx_ab = floatBitsToUint(fx_f) & 0x7fffffffu;
+    const uint fy_ab = floatBitsToUint(fy_f) & 0x7fffffffu;
+    const bool oob = ((r.hdr.x & 0x7fffu) >= 0x7c00u) || (((r.hdr.x >> 16u) & 0x7fffu) >= 0x7c00u)
+        || (fx_ab >= 0x7f800000u) || (fy_ab >= 0x7f800000u)
+        || ((floatBitsToUint(31.0 * abs(fx_f) + abs(fy_f)) & 0x7fffffffu) > 0x477fe000u);
+    const uvec4 q = (r.j & 1u) == 0u ? r.q : (r.q >> 4u);
+    const uvec4 cv = (q & 0x0f0f0f0fu) | (((r.h >> r.j) << 4u) & 0x10101010u);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint w = cv[c];
+        const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
+        const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+        sgm8_pp_store_w4(dst + 4u * c, f16vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f))));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_Q6_K)
+struct SgM8PpRaw { uint dbits; uint sw; u16vec4 lo0; u16vec4 lo1; u16vec4 hi0; u16vec4 hi1; uint q; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 210u;
+    const uint t = (k0 >> 5u) & 7u;
+    const uint n = t >> 2u, q = t & 3u;
+    const uint64_t ql = b + 64u * n + 32u * (q & 1u) + 16u * kh;
+    const uint64_t qh = b + 128u + 32u * n + 16u * kh;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[104]);
+    r.sw = uint(SgM8PpROU16(b + 192u).v[t]);
+    r.lo0 = SgM8PpU16x4(ql).v[0];
+    r.lo1 = SgM8PpU16x4(ql + 8u).v[0];
+    r.hi0 = SgM8PpU16x4(qh).v[0];
+    r.hi1 = SgM8PpU16x4(qh + 8u).v[0];
+    r.q = q;
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.dbits);
+    const float s = d * float(int(r.sw << (kh == 0u ? 24u : 16u)) >> 24);
+    const bool oob = ((r.dbits & 0x7fffu) >= 0x7c00u)
+        || ((floatBitsToUint(s) & 0x7fffffffu) > 0x44ffe000u);
+    const uint lshift = 4u * (r.q >> 1u), hshift = 2u * r.q;
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const u16vec4 lo = (g == 0u) ? r.lo0 : r.lo1;
+        const u16vec4 hi = (g == 0u) ? r.hi0 : r.hi1;
+        const uint q0 = ((pack32(lo.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.xy) >> hshift) & 0x03030303u) << 4u);
+        const uint q1 = ((pack32(lo.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.zw) >> hshift) & 0x03030303u) << 4u);
+        const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (q0 & 0x003f003fu))) - f16vec2(1056.0);
+        const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+        const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
+        const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+        sgm8_pp_store_w4(dst + 8u * g + 0u, f16vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y))));
+        sgm8_pp_store_w4(dst + 8u * g + 4u, f16vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y))));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_IQ4_NL)
+struct SgM8PpRaw { uint dbits; u16vec4 p0; u16vec4 p1; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 5u) * 18u;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[0]);
+    r.p0 = SgM8PpU16x4(b + 2u).v[0];
+    r.p1 = SgM8PpU16x4(b + 10u).v[0];
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float16_t d16 = uint16BitsToFloat16(uint16_t(r.dbits));
+    const uint sh = kh * 4u;
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const u16vec4 p = (g == 0u) ? r.p0 : r.p1;
+        sgm8_pp_w[dst + 8u * g + 0u] = sgm8_pp_iq4_lut[(uint(p.x) >> sh) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 1u] = sgm8_pp_iq4_lut[(uint(p.x) >> (8u + sh)) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 2u] = sgm8_pp_iq4_lut[(uint(p.y) >> sh) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 3u] = sgm8_pp_iq4_lut[(uint(p.y) >> (8u + sh)) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 4u] = sgm8_pp_iq4_lut[(uint(p.z) >> sh) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 5u] = sgm8_pp_iq4_lut[(uint(p.z) >> (8u + sh)) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 6u] = sgm8_pp_iq4_lut[(uint(p.w) >> sh) & 15u] * d16;
+        sgm8_pp_w[dst + 8u * g + 7u] = sgm8_pp_iq4_lut[(uint(p.w) >> (8u + sh)) & 15u] * d16;
+    }
+    return (r.dbits & 0x7fffu) > 0x6007u;
+}
+#elif defined(SGM8_PP_IQ2_XXS)
+struct SgM8PpRaw { uint dbits; u16vec4 av; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 66u;
+    const uint ib = (k0 >> 5u) & 7u;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[0]);
+    r.av = SgM8PpU16x4(b + 2u + 8u * ib).v[0];
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.dbits);
+    const uint aux0 = pack32(r.av.xy);
+    const uint aux1 = pack32(r.av.zw);
+    const float scale = 0.125 * d * float(2u * (aux1 >> 28u) + 1u);
+    const bool oob = ((r.dbits & 0x7fffu) >= 0x7c00u)
+        || ((floatBitsToUint(scale) & 0x7fffffffu) > 0x44be6000u);
+    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+        const uint l = 2u * kh + half_l;
+        const uint gi = (aux0 >> (8u * l)) & 0xffu;
+        const uint si = (aux1 >> (7u * l)) & 127u;
+        const uint q = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+        const uvec4 sgv = (uvec4(q) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uvec4 g = glm53_iq2xxs_grid_h[gi] ^ sgv;
+        const vec2 p0 = unpackHalf2x16(g.x);
+        const vec2 p1 = unpackHalf2x16(g.y);
+        const vec2 p2 = unpackHalf2x16(g.z);
+        const vec2 p3 = unpackHalf2x16(g.w);
+        sgm8_pp_store_w4(dst + 8u * half_l + 0u, f16vec4(scale * vec4(p0.x, p1.x, p2.x, p3.x)));
+        sgm8_pp_store_w4(dst + 8u * half_l + 4u, f16vec4(scale * vec4(p0.y, p1.y, p2.y, p3.y)));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_IQ2_S)
+struct SgM8PpRaw { uint dbits; uint qs; uint sg; uint hs; uint scb; uint ib; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 82u;
+    const uint ib = (k0 >> 5u) & 7u;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[0]);
+    r.qs = uint(SgM8PpROU16(b + 2u).v[2u * ib + kh]);
+    r.sg = uint(SgM8PpROU16(b + 34u).v[2u * ib + kh]);
+    r.hs = uint(SgM8PpROU16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u));
+    r.scb = uint(SgM8PpROU16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u));
+    r.ib = ib;
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.dbits);
+    const float dl = d * (0.5 + float((r.scb >> (4u * kh)) & 0xfu)) * 0.25;
+    const bool oob = ((r.dbits & 0x7fffu) >= 0x7c00u)
+        || ((floatBitsToUint(dl) & 0x7fffffffu) > 0x44be6000u);
+    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+        const uint l = 2u * kh + half_l;
+        const uint g = ((r.qs >> (8u * half_l)) & 0xffu) | (((r.hs & 0xffu) << (8u - 2u * l)) & 0x300u);
+        const uint lo = glm53_iq2s_grid[2u * g];
+        const uint hi = glm53_iq2s_grid[2u * g + 1u];
+        const uint signs = (r.sg >> (8u * half_l)) & 0xffu;
+        const vec4 m0 = vec4(
+            float(lo & 0xffu), float((lo >> 8u) & 0xffu),
+            float((lo >> 16u) & 0xffu), float(lo >> 24u));
+        const vec4 m1 = vec4(
+            float(hi & 0xffu), float((hi >> 8u) & 0xffu),
+            float((hi >> 16u) & 0xffu), float(hi >> 24u));
+        const vec4 s0 = vec4(
+            (signs & 1u) != 0u ? -1.0 : 1.0, (signs & 2u) != 0u ? -1.0 : 1.0,
+            (signs & 4u) != 0u ? -1.0 : 1.0, (signs & 8u) != 0u ? -1.0 : 1.0);
+        const vec4 s1 = vec4(
+            (signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
+            (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
+        sgm8_pp_store_w4(dst + 8u * half_l + 0u, f16vec4((dl * m0) * s0));
+        sgm8_pp_store_w4(dst + 8u * half_l + 4u, f16vec4((dl * m1) * s1));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_IQ1_S)
+struct SgM8PpRaw { uint dbits; uint qs; uint qh; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 50u;
+    const uint ib = (k0 >> 5u) & 7u;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[0]);
+    r.qs = uint(SgM8PpROU16(b + 2u).v[2u * ib + kh]);
+    r.qh = uint(SgM8PpROU16(b + 34u).v[ib]);
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.dbits);
+    const float dl = d * float(2u * ((r.qh >> 12u) & 7u) + 1u);
+    const bool oob = ((r.dbits & 0x7fffu) >= 0x7c00u)
+        || ((floatBitsToUint(dl) & 0x7fffffffu) > 0x47637100u);
+    const float delta = (r.qh & 0x8000u) != 0u ? -0.125 : 0.125;
+    [[unroll]] for (uint half_l = 0u; half_l < 2u; half_l++) {
+        const uint l = 2u * kh + half_l;
+        const uint idx = ((r.qs >> (8u * half_l)) & 0xffu) | (((r.qh >> (3u * l)) & 7u) << 8u);
+        const uint p16 = (glm53_iq1s_grid_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
+        const vec4 f0 = dl * (vec4(
+            float(bitfieldExtract(int(p16), 0, 2)),
+            float(bitfieldExtract(int(p16), 2, 2)),
+            float(bitfieldExtract(int(p16), 4, 2)),
+            float(bitfieldExtract(int(p16), 6, 2))) + vec4(delta));
+        const vec4 f1 = dl * (vec4(
+            float(bitfieldExtract(int(p16), 8, 2)),
+            float(bitfieldExtract(int(p16), 10, 2)),
+            float(bitfieldExtract(int(p16), 12, 2)),
+            float(bitfieldExtract(int(p16), 14, 2))) + vec4(delta));
+        sgm8_pp_store_w4(dst + 8u * half_l + 0u, f16vec4(f0));
+        sgm8_pp_store_w4(dst + 8u * half_l + 4u, f16vec4(f1));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_Q2_K)
+struct SgM8PpRaw { uint dd; uint sc2; uint shift; uvec4 q; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 8u) * 84u;
+    const uint j = (k0 >> 5u) & 7u;
+    SgM8PpRaw r;
+    r.dd = U32(b + 80u).v[0];
+    r.sc2 = uint(SgM8PpROU16(b + 2u * j).v[0]);
+    r.shift = (j & 3u) * 2u;
+    r.q = U32x4(b + 16u + (j >> 2u) * 32u + 16u * kh).v[0];
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const float d = glm53_h2f(r.dd & 0xffffu);
+    const float dmin = glm53_h2f(r.dd >> 16u);
+    const uint sc = (r.sc2 >> (8u * kh)) & 0xffu;
+    const float scale = d * float(sc & 0xfu);
+    const float minv = dmin * float(sc >> 4u);
+    const uint scale_ab = floatBitsToUint(scale) & 0x7fffffffu;
+    const uint minv_ab = floatBitsToUint(minv) & 0x7fffffffu;
+    const bool oob = ((r.dd & 0x7fffu) >= 0x7c00u) || (((r.dd >> 16u) & 0x7fffu) >= 0x7c00u)
+        || (scale_ab >= 0x7f800000u) || (minv_ab >= 0x7f800000u)
+        || ((floatBitsToUint(3.0 * abs(scale) + abs(minv)) & 0x7fffffffu) > 0x477fe000u);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint w = r.q[c] >> r.shift;
+        const vec4 qv = vec4(
+            float(w & 3u),
+            float((w >> 8u) & 3u),
+            float((w >> 16u) & 3u),
+            float((w >> 24u) & 3u));
+        sgm8_pp_store_w4(dst + 4u * c, f16vec4(fma(vec4(scale), qv, vec4(-minv))));
+    }
+    return oob;
+}
+#elif defined(SGM8_PP_Q2_0)
+struct SgM8PpRaw { uint dbits; u16vec2 pv; };
+SgM8PpRaw sgm8_pp_load_w(uint64_t w_row, uint k0, uint kh) {
+    const uint64_t b = w_row + uint64_t(k0 >> 6u) * 18u;
+    const uint half_idx = (k0 >> 5u) & 1u;
+    SgM8PpRaw r;
+    r.dbits = uint(SgM8PpROU16(b).v[0]);
+    r.pv = SgM8PpU16x2(b + 2u + 8u * half_idx + 4u * kh).v[0];
+    return r;
+}
+bool sgm8_pp_decode_w(SgM8PpRaw r, uint kh, uint dst) {
+    const f16vec4 d4 = f16vec4(uint16BitsToFloat16(uint16_t(r.dbits)));
+    sgm8_pp_store_w4(dst +  0u, uint16BitsToFloat16(sgm8_pp_q2_lut[uint(r.pv.x) & 0xffu]) * d4);
+    sgm8_pp_store_w4(dst +  4u, uint16BitsToFloat16(sgm8_pp_q2_lut[uint(r.pv.x) >> 8u]) * d4);
+    sgm8_pp_store_w4(dst +  8u, uint16BitsToFloat16(sgm8_pp_q2_lut[uint(r.pv.y) & 0xffu]) * d4);
+    sgm8_pp_store_w4(dst + 12u, uint16BitsToFloat16(sgm8_pp_q2_lut[uint(r.pv.y) >> 8u]) * d4);
+    return (r.dbits & 0x7fffu) > 0x77ffu;
+}
+#endif
+
+#ifdef SGM8_PP_MOE
+uint64_t sgm8_pp_moe_x_row(uint first, uint i, uint K, uint shift) {
+    return uint64_t(RO_U32(arg(3)).v[first + i] >> shift) * uint64_t(K);
+}
+uint64_t sgm8_pp_moe_y_row(uint first, uint i, uint N) {
+    return uint64_t(RO_U32(arg(3)).v[first + i]) * uint64_t(N);
+}
+
+void main() {
+    if (gl_WorkGroupID.y >= RO_U32(arg(5)).v[0]) return;
+    const uint expert = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y];
+    const uint first = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
+    const uint total_rows = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
+    const uint N = arg_u32(6), K = arg_u32(7), row_bytes = arg_u32(8), shift = arg_u32(9);
+    const uint n0 = gl_WorkGroupID.x * SGM8_PP_TN;
+    if (total_rows == 0u || n0 >= N) return;
+    const uint total_slices = K >> 5u;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * 32u + lane;
+#ifdef SGM8_PP_HAS_LUT
+    sgm8_pp_init_lut();
+    barrier();
+#endif
+
+    const uint64_t W = arg(1)
+        + (uint64_t(expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
+    const uint64_t Y = arg(2);
+
+    // All 128 threads load 64x32 W (16 weights/thr) AND 32x32 X (8 F32/thr).
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * SGM8_PP_STRIDE + 16u * kh;
+
+    const uint xm = tid >> 2u;
+    const uint xk = (tid & 3u) * 8u;
+    const uint x_dst = xm * SGM8_PP_STRIDE + xk;
+
+    // 4 subgroups in 2M x 2N (16M x 32N = 8 MatC8/SG).
+    const uint sg_m = (sg >> 1u) * 16u;
+    const uint sg_n = (sg & 1u) * 32u;
+
+    for (uint chunk = 0u; chunk < total_rows; chunk += 32u) {
+        if (tid == 0u) sgm8_pp_ovf = 0u;
+
+        const uint rows = min(32u, total_rows - chunk);
+        const uint c_first = first + chunk;
+        const uint64_t x_load = arg(0)
+            + 4u * (sgm8_pp_moe_x_row(c_first, min(xm, rows - 1u), K, shift) + uint64_t(xk));
+
+        const bool narrow_m = rows <= 16u;
+        const bool tiny_m = rows <= 8u;
+        const uint eff_sg_m = narrow_m ? 0u : sg_m;
+        const uint eff_sg_n = narrow_m ? (sg * 16u) : sg_n;
+
+        bool local_ovf = false;
+        uint max_x_bits = 0u;
+
+        // Prologue: stage slice 0 into buffer 0.
+        if (total_slices > 0u) {
+            const SgM8PpRaw wr0 = sgm8_pp_load_w(w_row, 0u, kh);
+            const vec4 fx0 = SgM8PpROF32x4(x_load).v[0];
+            const vec4 fx1 = SgM8PpROF32x4(x_load + 16u).v[0];
+            local_ovf = sgm8_pp_decode_w(wr0, kh, w_dst);
+            max_x_bits = sgm8_pp_store_x8(fx0, fx1, x_dst);
+        }
+        barrier();
+
+        MatC8Pp acc[2][4];
+        [[unroll]] for (uint i = 0u; i < 2u; i++)
+            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                acc[i][j] = MatC8Pp(0.0);
+
+        for (uint s = 0u; s < total_slices; s++) {
+            const uint cur_x_off = (s & 1u) * SGM8_PP_X_BUF;
+            const uint cur_w_off = (s & 1u) * SGM8_PP_W_BUF;
+            const uint nxt_x_off = ((s & 1u) ^ 1u) * SGM8_PP_X_BUF;
+            const uint nxt_w_off = ((s & 1u) ^ 1u) * SGM8_PP_W_BUF;
+            const bool has_next = (s + 1u) < total_slices;
+            const uint k_nxt = (s + 1u) << 5u;
+
+            // 1. Issue independent global loads for slice s+1 before MMA.
+            SgM8PpRaw nx_wr;
+            vec4 nx_fx0, nx_fx1;
+            if (has_next) {
+                nx_wr = sgm8_pp_load_w(w_row, k_nxt, kh);
+                const uint64_t xp = x_load + 4u * uint64_t(k_nxt);
+                nx_fx0 = SgM8PpROF32x4(xp).v[0];
+                nx_fx1 = SgM8PpROF32x4(xp + 16u).v[0];
+            }
+
+            // 2. Compute slice s from cur buffer.
+            if (narrow_m) {
+                if (tiny_m) {
+                    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                        MatA8Pp ma0; MatB8Pp mb[2];
+                        coopMatLoad(ma0, sgm8_pp_x, cur_x_off + ks, SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint j = 0u; j < 2u; j++)
+                            coopMatLoad(mb[j], sgm8_pp_w, cur_w_off + (eff_sg_n + 8u * j) * SGM8_PP_STRIDE + ks,
+                                        SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint j = 0u; j < 2u; j++)
+                            acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
+                    }
+                } else {
+                    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                        MatA8Pp ma[2]; MatB8Pp mb[2];
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            coopMatLoad(ma[i], sgm8_pp_x, cur_x_off + (8u * i) * SGM8_PP_STRIDE + ks,
+                                        SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint j = 0u; j < 2u; j++)
+                            coopMatLoad(mb[j], sgm8_pp_w, cur_w_off + (eff_sg_n + 8u * j) * SGM8_PP_STRIDE + ks,
+                                        SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                    MatA8Pp ma[2]; MatB8Pp mb[4];
+                    [[unroll]] for (uint i = 0u; i < 2u; i++)
+                        coopMatLoad(ma[i], sgm8_pp_x, cur_x_off + (sg_m + 8u * i) * SGM8_PP_STRIDE + ks,
+                                    SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++)
+                        coopMatLoad(mb[j], sgm8_pp_w, cur_w_off + (sg_n + 8u * j) * SGM8_PP_STRIDE + ks,
+                                    SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint i = 0u; i < 2u; i++)
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+
+            // 3. Dequantize/convert and store slice s+1 into nxt buffer.
+            if (has_next) {
+                local_ovf = local_ovf || sgm8_pp_decode_w(nx_wr, kh, nxt_w_off + w_dst);
+                max_x_bits = max(max_x_bits, sgm8_pp_store_x8(nx_fx0, nx_fx1, nxt_x_off + x_dst));
+            }
+
+            // 4. Single barrier per slice (8 barriers per 256-K superblock).
+            if (has_next) barrier();
+        }
+
+        if (local_ovf || max_x_bits > 0x477fe000u) atomicOr(sgm8_pp_ovf, 1u);
+        barrier();
+
+        if (sgm8_pp_ovf != 0u) {
+            const uint cols = min(SGM8_PP_TN, N - n0);
+            for (uint idx = tid; idx < rows * cols; idx += SGM8_PP_THREADS) {
+                const uint r = idx / cols;
+                const uint col = idx % cols;
+                const uint64_t xr = arg(0) + 4u * sgm8_pp_moe_x_row(c_first, r, K, shift);
+                const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
+                float sum = 0.0;
+                for (uint k0 = 0u; k0 < K; k0 += 32u) {
+                    float w32[32];
+                    glm53_decode(SGM8_PP_GLM53_TYPE, wr, k0 >> 5u, w32);
+                    for (uint q = 0u; q < 8u; q++) {
+                        const vec4 xv = SgM8PpROF32x4(xr + 4u * uint64_t(k0 + 4u * q)).v[0];
+                        sum = fma(w32[4u * q + 0u], xv.x, sum);
+                        sum = fma(w32[4u * q + 1u], xv.y, sum);
+                        sum = fma(w32[4u * q + 2u], xv.z, sum);
+                        sum = fma(w32[4u * q + 3u], xv.w, sum);
+                    }
+                }
+                F32(Y + 4u * (sgm8_pp_moe_y_row(c_first, r, N) + uint64_t(n0 + col))).v[0] = sum;
+            }
+        } else {
+            const uint e0 = 2u * lane;
+            const uint lr = e0 >> 3u, lc = e0 & 7u;
+            const uint j_lim = narrow_m ? 2u : 4u;
+            const uint out_base = sg * 64u;
+            if (eff_sg_m < rows) {
+                [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                    if (eff_sg_m + 8u * i < rows) {
+                        const uint r = eff_sg_m + 8u * i + lr;
+                        const uint64_t yr = r < rows ? sgm8_pp_moe_y_row(c_first, r, N) : 0ul;
+                        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                            if (j < j_lim) {
+                                coopMatStore(acc[i][j], sgm8_pp_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                                const uint c0 = n0 + eff_sg_n + 8u * j + lc;
+                                if (r < rows && c0 + 1u < N) {
+                                    SgM8PpWOF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                                        vec2(sgm8_pp_out[out_base + e0], sgm8_pp_out[out_base + e0 + 1u]);
+                                } else if (r < rows && c0 < N) {
+                                    F32(Y + 4u * (yr + uint64_t(c0))).v[0] = sgm8_pp_out[out_base + e0];
+                                }
+                                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (chunk + 32u < total_rows) barrier();
+    }
+}
+#else
+uint sgm8_pp_m0;
+uint64_t sgm8_pp_x_row(uint i) {
+    return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(9)) + uint64_t(sgm8_pp_m0 + i) * uint64_t(arg_u32(7));
+}
+uint64_t sgm8_pp_y_row(uint i) {
+    return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(11)) + uint64_t(sgm8_pp_m0 + i) * uint64_t(arg_u32(8));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint M = arg_u32(3), N = arg_u32(4), K = arg_u32(5), row_bytes = arg_u32(6);
+    sgm8_pp_m0 = gl_WorkGroupID.y * SGM8_PP_TM;
+    const uint n0 = gl_WorkGroupID.x * SGM8_PP_TN;
+    if (sgm8_pp_m0 >= M || n0 >= N) return;
+    const uint rows = min(SGM8_PP_TM, M - sgm8_pp_m0);
+    const uint total_slices = K >> 5u;
+    const uint64_t W = arg(1)
+        + (uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(10)) + uint64_t(n0)) * uint64_t(row_bytes);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    // sg 0..3 (tid < 128) load 64x32 W (16 weights/thr);
+    // sg 4..7 (tid >= 128) load 64x32 X (16 F32/thr).
+    const bool load_w = tid < 128u;
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * SGM8_PP_STRIDE + 16u * kh;
+
+    const uint xtid = tid - 128u;
+    const uint xm = xtid >> 1u;
+    const uint xk = (xtid & 1u) * 16u;
+    const uint x_dst = xm * SGM8_PP_STRIDE + xk;
+    const uint64_t x_load = arg(0) + 4u * (sgm8_pp_x_row(min(xm, rows - 1u)) + uint64_t(xk));
+
+    // 8 subgroups in 4M x 2N (16M x 32N = 8 MatC8/SG).
+    const uint sg_m = (sg >> 1u) * 16u;
+    const uint sg_n = (sg & 1u) * 32u;
+
+    if (tid == 0u) sgm8_pp_ovf = 0u;
+    bool local_ovf = false;
+    uint max_x_bits = 0u;
+
+    // Prologue: stage slice 0 into buffer 0.
+    if (total_slices > 0u) {
+        if (load_w) {
+            const SgM8PpRaw wr0 = sgm8_pp_load_w(w_row, 0u, kh);
+            local_ovf = sgm8_pp_decode_w(wr0, kh, w_dst);
+        } else {
+            const vec4 fx0 = SgM8PpROF32x4(x_load).v[0];
+            const vec4 fx1 = SgM8PpROF32x4(x_load + 16u).v[0];
+            const vec4 fx2 = SgM8PpROF32x4(x_load + 32u).v[0];
+            const vec4 fx3 = SgM8PpROF32x4(x_load + 48u).v[0];
+            max_x_bits = sgm8_pp_store_x16(fx0, fx1, fx2, fx3, x_dst);
+        }
+    }
+    barrier();
+
+    MatC8Pp acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; i++)
+        [[unroll]] for (uint j = 0u; j < 4u; j++)
+            acc[i][j] = MatC8Pp(0.0);
+
+    for (uint s = 0u; s < total_slices; s++) {
+        const uint cur_x_off = (s & 1u) * SGM8_PP_X_BUF;
+        const uint cur_w_off = (s & 1u) * SGM8_PP_W_BUF;
+        const uint nxt_x_off = ((s & 1u) ^ 1u) * SGM8_PP_X_BUF;
+        const uint nxt_w_off = ((s & 1u) ^ 1u) * SGM8_PP_W_BUF;
+        const bool has_next = (s + 1u) < total_slices;
+        const uint k_nxt = (s + 1u) << 5u;
+
+        // 1. Issue independent global loads for slice s+1 before MMA.
+        SgM8PpRaw nx_wr;
+        vec4 nx_fx0, nx_fx1, nx_fx2, nx_fx3;
+        if (has_next) {
+            if (load_w) {
+                nx_wr = sgm8_pp_load_w(w_row, k_nxt, kh);
+            } else {
+                const uint64_t xp = x_load + 4u * uint64_t(k_nxt);
+                nx_fx0 = SgM8PpROF32x4(xp).v[0];
+                nx_fx1 = SgM8PpROF32x4(xp + 16u).v[0];
+                nx_fx2 = SgM8PpROF32x4(xp + 32u).v[0];
+                nx_fx3 = SgM8PpROF32x4(xp + 48u).v[0];
+            }
+        }
+
+        // 2. Consume slice s from cur buffer (32 8x8x8 MMAs/SG).
+        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+            MatA8Pp ma[2]; MatB8Pp mb[4];
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                coopMatLoad(ma[i], sgm8_pp_x, cur_x_off + (sg_m + 8u * i) * SGM8_PP_STRIDE + ks,
+                            SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatLoad(mb[j], sgm8_pp_w, cur_w_off + (sg_n + 8u * j) * SGM8_PP_STRIDE + ks,
+                            SGM8_PP_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+
+        // 3. Dequantize/convert and store slice s+1 into nxt buffer.
+        if (has_next) {
+            if (load_w) {
+                local_ovf = local_ovf || sgm8_pp_decode_w(nx_wr, kh, nxt_w_off + w_dst);
+            } else {
+                max_x_bits = max(max_x_bits, sgm8_pp_store_x16(nx_fx0, nx_fx1, nx_fx2, nx_fx3, nxt_x_off + x_dst));
+            }
+        }
+
+        // 4. Single barrier per slice (8 barriers per 256-K superblock).
+        if (has_next) barrier();
+    }
+
+    if (local_ovf || max_x_bits > 0x477fe000u) atomicOr(sgm8_pp_ovf, 1u);
+    barrier();
+
+    const uint64_t Y = arg(2);
+    if (sgm8_pp_ovf != 0u) {
+        const uint cols = min(SGM8_PP_TN, N - n0);
+        for (uint idx = tid; idx < rows * cols; idx += SGM8_PP_THREADS) {
+            const uint r = idx / cols;
+            const uint col = idx % cols;
+            const uint64_t xr = arg(0) + 4u * sgm8_pp_x_row(r);
+            const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
+            float sum = 0.0;
+            for (uint k0 = 0u; k0 < K; k0 += 32u) {
+                float w32[32];
+                glm53_decode(SGM8_PP_GLM53_TYPE, wr, k0 >> 5u, w32);
+                for (uint q = 0u; q < 8u; q++) {
+                    const vec4 xv = SgM8PpROF32x4(xr + 4u * uint64_t(k0 + 4u * q)).v[0];
+                    sum = fma(w32[4u * q + 0u], xv.x, sum);
+                    sum = fma(w32[4u * q + 1u], xv.y, sum);
+                    sum = fma(w32[4u * q + 2u], xv.z, sum);
+                    sum = fma(w32[4u * q + 3u], xv.w, sum);
+                }
+            }
+            F32(Y + 4u * (sgm8_pp_y_row(r) + uint64_t(n0 + col))).v[0] = sum;
+        }
+        return;
+    }
+
+    const uint e0 = 2u * lane;
+    const uint lr = e0 >> 3u, lc = e0 & 7u;
+    const uint out_base = sg * 64u;
+    if (sg_m < rows) {
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            const uint r = sg_m + 8u * i + lr;
+            const uint64_t yr = r < rows ? sgm8_pp_y_row(r) : 0ul;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatStore(acc[i][j], sgm8_pp_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                const uint c0 = n0 + sg_n + 8u * j + lc;
+                if (r < rows && c0 + 1u < N) {
+                    SgM8PpWOF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                        vec2(sgm8_pp_out[out_base + e0], sgm8_pp_out[out_base + e0 + 1u]);
+                } else if (r < rows && c0 < N) {
+                    F32(Y + 4u * (yr + uint64_t(c0))).v[0] = sgm8_pp_out[out_base + e0];
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+    }
+}
+#endif
+
+#else
 
 #if defined(KERNEL_sgemm_bf16_bm8) || defined(KERNEL_sgemm_bf16_bm8_small)
 #define SGM8_BF16 1
@@ -1907,5 +2786,6 @@ void main() {
         if (ph + 1u < SGM8_OUT_PHASES) barrier();
     }
 }
+#endif
 #endif
 #endif

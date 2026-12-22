@@ -1480,11 +1480,27 @@ pub fn moe_grouped_slotted(
         && sc.down.binding().1.is_multiple_of(4)
         && i8_bytes(pairs, ff).is_some_and(|need| sc.mid.byte_len() >= need);
     let can_m8 = !mu && ctx.matrix8_f16();
+    let pingpong = can_m8 && crate::kernels::glm53::m8_pingpong_enabled();
     let gu_m8 = can_m8
-        .then(|| crate::kernels::inkling2::sgemm_moe_m8_name(gate_up.ty))
+        .then(|| {
+            if pingpong {
+                crate::kernels::inkling2::sgemm_moe_m8_t32_name(gate_up.ty)
+            } else {
+                None
+            }
+            .or_else(|| crate::kernels::inkling2::sgemm_moe_m8_name(gate_up.ty))
+        })
         .flatten();
-    let dn_m8 =
-        can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(down.ty)).flatten();
+    let dn_m8 = can_m8
+        .then(|| {
+            if pingpong {
+                crate::kernels::inkling2::sgemm_moe_m8_t32_name(down.ty)
+            } else {
+                None
+            }
+            .or_else(|| crate::kernels::inkling2::sgemm_moe_m8_name(down.ty))
+        })
+        .flatten();
     let tiles_32 = pairs.div_ceil(32) + experts;
     let tile_rows =
         if gu_m8.is_some() && dn_m8.is_some() && sc.tiles.numel() >= 3 * tiles_32 {
@@ -1560,6 +1576,8 @@ pub fn moe_grouped_slotted(
                 }
             }
         };
+        let (tile_n, threads) =
+            if mu || name.ends_with("_t32") { (64, 128) } else { (128, 256) };
         let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &pipeline,
@@ -1578,8 +1596,8 @@ pub fn moe_grouped_slotted(
                 &u32_bytes(x_shift),
             ],
             Grid::Threadgroups {
-                groups: (n.div_ceil(if mu { 64 } else { 128 }), max_tiles, 1),
-                threadgroup: (if mu { 128 } else { 256 }, 1, 1),
+                groups: (n.div_ceil(tile_n), max_tiles, 1),
+                threadgroup: (threads, 1, 1),
             },
         )
     };

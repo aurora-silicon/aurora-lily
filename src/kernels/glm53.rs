@@ -3885,12 +3885,19 @@ pub fn gemm_with(
     if !ctx.matrix_units() {
         let small =
             ctx.prefer_small_m8() || n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
-        if ctx.matrix8_f16()
-            && let Some(m8) = sgemm_m8_name(w.ty, small)
-        {
-            let (tile, threads) =
-                if small { ((32, 64), 128) } else { ((64, 128), 256) };
-            return gemm_any(ctx, pass, w, x, y, m, n, l, m8, tile, threads);
+        if ctx.matrix8_f16() {
+            if !small
+                && m > 32
+                && m8_pingpong_enabled()
+                && let Some(m8) = sgemm_m8_t64_name(w.ty)
+            {
+                return gemm_any(ctx, pass, w, x, y, m, n, l, m8, (64, 64), 256);
+            }
+            if let Some(m8) = sgemm_m8_name(w.ty, small) {
+                let (tile, threads) =
+                    if small { ((32, 64), 128) } else { ((64, 128), 256) };
+                return gemm_any(ctx, pass, w, x, y, m, n, l, m8, tile, threads);
+            }
         }
         return gemm_any(
             ctx,
@@ -3940,6 +3947,30 @@ pub fn gemm_bf16_m8(
         return gemm_any(ctx, pass, w, x, y, m, n, l, name, tile, threads);
     }
     gemm(ctx, pass, w, x, y, m)
+}
+
+/// Whether ping-pong double-buffered 8x8x8 cooperative-matrix kernels
+/// (`_t64` dense / `_t32` MoE) are enabled. Default ON; set
+/// `LILY_M8_PINGPONG=0` to fall back to the legacy `64x128` kernels for A/B.
+pub(crate) fn m8_pingpong_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LILY_M8_PINGPONG")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true)
+    })
+}
+
+/// Cooperative-matrix 8x8x8 FP16 -> F32 ping-pong double-buffered dense
+/// prefill GEMM (`sgemm_m8.comp`, `64M x 64N x 32K`, 256 threads).
+fn sgemm_m8_t64_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q4K => "sgemm_q4_k_m8_t64",
+        GgmlType::Q5K => "sgemm_q5_k_m8_t64",
+        GgmlType::Q6K => "sgemm_q6_k_m8_t64",
+        GgmlType::Q8_0 => "sgemm_q8_0_m8_t64",
+        _ => return None,
+    })
 }
 
 /// Cooperative-matrix 8x8x8 FP16 -> F32 dense prefill GEMM (`sgemm_m8.comp`).
@@ -5500,7 +5531,14 @@ fn kda_wy(
     );
     kda_prepare(ctx, pass, p, x, conv_state, rows, None, KDA_CHUNK, true)?;
     pass.memory_barrier()?;
-    let wy = ctx.pipeline("glm53_kda_chunk_wy", SOURCE, MslVersion::V3_1)?;
+    let use_nax = ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 128
+        && KDA_CHUNK.is_multiple_of(16)
+        && [x.q, x.k, x.v, x.gate, scratch, state, out]
+            .iter()
+            .all(|t| aligned_offset(t, 16));
+    let wy_name = if use_nax { "glm53_kda_chunk_wy_nax" } else { "glm53_kda_chunk_wy" };
+    let wy = ctx.pipeline(wy_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &wy,
         &[
@@ -5515,12 +5553,6 @@ fn kda_wy(
         Grid::Threadgroups { groups: (chunks, p.heads, 1), threadgroup: (128, 1, 1) },
     )?;
     pass.memory_barrier()?;
-    let use_nax = ctx.matrix_units()
-        && ctx.max_workgroup_invocations() >= 128
-        && KDA_CHUNK.is_multiple_of(16)
-        && [x.q, x.k, x.v, x.gate, scratch, state, out]
-            .iter()
-            .all(|t| aligned_offset(t, 16));
     const _: () = assert!(KDA_CHUNK == 32);
     let (scan_name, scan_groups) = if use_nax {
         ("glm53_kda_chunk_scan_nax", 8)
