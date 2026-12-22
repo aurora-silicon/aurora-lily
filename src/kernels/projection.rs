@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 
 use super::glm53::{self, GemvLayout, GemvMode, QWeight};
 #[cfg(target_os = "linux")]
-use super::linear::env_bool_not_false;
+use super::linear::{env_bool_not_false, env_flag_default_on};
 use super::linear::{
     GpuCaps, ProjectionPlan, compatible_weight_key, plan_projection_rows,
 };
@@ -14,11 +14,14 @@ use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
 /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` projection prefill path
-/// is available on `ctx` and not disabled via `LILY_PROJECTION_I8=0`.
+/// is available on `ctx` and not disabled via `LILY_INT8_PREFILL=0` or
+/// `LILY_PROJECTION_I8=0`.
 pub(crate) fn projection_i8_available(ctx: &MetalContext) -> bool {
     #[cfg(target_os = "linux")]
     {
-        ctx.matrix16_int8() && env_bool_not_false("LILY_PROJECTION_I8")
+        ctx.matrix16_int8()
+            && env_flag_default_on("LILY_INT8_PREFILL")
+            && env_bool_not_false("LILY_PROJECTION_I8")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -123,11 +126,60 @@ impl ProjectionRows {
             .is_some_and(|need| scratch.byte_len() >= need)
     }
 
+    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` raw K-quant
+    /// (`Q4_K`, `Q5_K`, `Q6_K`, including mixed sets sharing one activation
+    /// quantization) prefill GEMM path can serve `sets` using `scratch` in
+    /// place of BF16 `prepare`.
+    #[cfg(target_os = "linux")]
+    pub fn can_use_i8_kquant_raw(
+        self,
+        ctx: &MetalContext,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+    ) -> bool {
+        if self.len <= self.gemv_limit
+            || self.len < 16
+            || !projection_i8_available(ctx)
+            || sets.is_empty()
+            || x.dtype() != crate::tensor::DType::F32
+            || !x.binding().1.is_multiple_of(4)
+            || !scratch.binding().1.is_multiple_of(16)
+        {
+            return false;
+        }
+        let k = sets[0].0.cols;
+        if k < 256 || !k.is_multiple_of(256) || x.numel() < self.len * k {
+            return false;
+        }
+        let m16 = self.len.div_ceil(16);
+        let k32 = k / 32;
+        if m16
+            .checked_mul(k32)
+            .and_then(|v| v.checked_mul(32))
+            .is_none_or(|v| v > i32::MAX as usize)
+        {
+            return false;
+        }
+        if !sets.iter().all(|&(w, y)| {
+            glm53::i8_kquant_raw_takes(w)
+                && w.cols == k
+                && y.dtype() == crate::tensor::DType::F32
+                && y.numel() >= self.len * w.rows
+                && y.binding().1.is_multiple_of(4)
+        }) {
+            return false;
+        }
+        glm53::i8_kquant_scratch_bytes(self.len, k)
+            .is_some_and(|need| scratch.byte_len() >= need)
+    }
+
     /// Runs `prepare` + `project`, taking the M5 `SINT8 x SINT8 -> SINT32`
     /// direct Q8_0 GEMM path (quantizing F32 `x` directly into `scratch`,
-    /// skipping BF16 conversion) whenever `can_use_i8_q8_0` holds, and the
+    /// skipping BF16 conversion) whenever `can_use_i8_q8_0` holds, the
     /// repacked `Q4_K` INT8 GEMM path whenever `can_use_i8_q4_k_repacked`
-    /// holds.
+    /// holds, and the raw K-quant (`Q4_K`/`Q5_K`/`Q6_K`) INT8 GEMM path
+    /// whenever `can_use_i8_kquant_raw` holds.
     pub fn project_with_scratch(
         self,
         ctx: &MetalContext,
@@ -146,6 +198,12 @@ impl ProjectionRows {
         #[cfg(target_os = "linux")]
         if self.can_use_i8_q4_k_repacked(ctx, sets, x, scratch) {
             return super::embeddinggemma2::dispatch_i8_q4_k_repacked_sets_f32(
+                ctx, pass, x, scratch, sets, self.len,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if self.can_use_i8_kquant_raw(ctx, sets, x, scratch) {
+            return glm53::dispatch_i8_kquant_raw_sets_f32(
                 ctx, pass, x, scratch, sets, self.len,
             );
         }
