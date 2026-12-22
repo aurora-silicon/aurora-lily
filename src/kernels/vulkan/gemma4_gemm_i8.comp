@@ -13,9 +13,10 @@
 //     and zero extra dispatch or global round-trip).
 // - gemma4_gemm_moe_i8_{q4_k,q5_k,q6_k,q8_0}:
 //     Grouped 64 N x 64 pair-rows cooperative-matrix INT8 MoE GEMMs
-//     (4 subgroups/WG, 16 pair-rows/subgroup, 4-8 KB double-buffered raw
-//     int8 tile shared across all 4 subgroups so each expert's weights are
-//     unpacked once per tile), writing F32 Y[pairs[k], N].
+//     (4 subgroups/WG, 16 pair-rows/subgroup, 9-10 KB double-buffered
+//     K=64 raw int8 tile + scales shared across all 4 subgroups so each
+//     expert's weights are unpacked once per tile and software-pipelined
+//     across the single barrier per 64 K), writing F32 Y[pairs[k], N].
 //
 // Exact ABI for gemma4_gemm_moe_i8_*:
 //   Buffers: 0 X_i8 (MAT_I8_G32), 1 W, 2 Y (F32), 3 pairs (U32),
@@ -120,17 +121,14 @@ void main() {
 
 #if defined(KERNEL_gemma4_gemm_moe_i8_q4_k)
 #define G4M_Q4_K 1
-#define G4M_STEP 64u
 #elif defined(KERNEL_gemma4_gemm_moe_i8_q5_k)
 #define G4M_Q5_K 1
-#define G4M_STEP 64u
 #elif defined(KERNEL_gemma4_gemm_moe_i8_q6_k)
 #define G4M_Q6_K 1
-#define G4M_STEP 32u
 #else
 #define G4M_Q8_0 1
-#define G4M_STEP 32u
 #endif
+#define G4M_STEP 64u
 
 #define MatA_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatB_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -153,17 +151,15 @@ void main() {
         m[4] = b1.x; m[5] = b1.y; m[6] = b1.z; m[7] = b1.w;                                   \
     }
 
-// Double-buffered raw int8 weight tile: 64 rows x G4M_STEP K bytes.
-//   G4M_STEP == 64 (Q4_K / Q5_K): 8 KB tile + 2 KB (d*sc, dmin*mn) factors.
-//   G4M_STEP == 32 (Q6_K):        4 KB tile + 1 KB (dl_lo, dl_hi) factors.
-//   G4M_STEP == 32 (Q8_0):        4 KB tile + 512 B (d) factors.
+// Double-buffered raw int8 weight tile: 64 rows x 64 K bytes (8 KB total).
+//   Q4_K / Q5_K: 8 KB tile + 2 KB (d*sc, dmin*mn) factors = 10 KB.
+//   Q6_K:        8 KB tile + 2 KB (dl_lo, dl_hi) factors  = 10 KB.
+//   Q8_0:        8 KB tile + 1 KB (d) factors             =  9 KB.
 shared uvec2 g4m_tile[2u * G4M_STEP * 8u];
-#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
+#if defined(G4M_Q4_K) || defined(G4M_Q5_K) || defined(G4M_Q6_K)
 shared vec2 g4m_sb[2u * 2u * 64u];
-#elif defined(G4M_Q6_K)
-shared vec2 g4m_sb[2u * 64u];
 #else
-shared float g4m_sc[2u * 64u];
+shared float g4m_sc[2u * 2u * 64u];
 #endif
 
 #if defined(G4M_Q4_K) || defined(G4M_Q5_K)
@@ -181,26 +177,24 @@ uvec4 g4m_load_hdr(uint64_t b) {
     );
 }
 
-vec2 g4m_k4_factors(uint64_t b, uint j) {
-    const uvec4 hdr = g4m_load_hdr(b);
+vec2 g4m_k4_extract(uvec4 hdr, vec2 dd, uint j) {
     const uint shift = 8u * (j & 3u);
     const uint sc_b = hdr.y >> shift;
     const uint mn_b = hdr.z >> shift;
     const uint ex_b = hdr.w >> shift;
     const uint sc = j < 4u ? (sc_b & 63u) : ((ex_b & 15u) | ((sc_b >> 2u) & 48u));
     const uint mn = j < 4u ? (mn_b & 63u) : (((ex_b >> 4u) & 15u) | ((mn_b >> 2u) & 48u));
-    const vec2 dd = unpackHalf2x16(hdr.x);
     return vec2(dd.x * float(sc), dd.y * float(mn));
 }
 #endif
 
 void g4m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
-                    uint quad, uint tid, uint k0, uint tile_at, uint sc_at) {
-#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
+                    uint quad, uint tid, uint k0, uint K, uint tile_at, uint sc_at) {
     const uint k_off = 8u * (tid >> 4u);
     const uint h32 = k_off >> 5u;
     const uint k_in_blk = k_off & 31u;
     const uint at = tile_at + k_off * 8u + quad;
+#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
     const uint chunk = (k0 >> 6u) & 3u;
     const uint j = 2u * chunk + h32;
     const uint sh = 4u * h32;
@@ -246,38 +240,49 @@ void g4m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
         g4m_tile[at + 16u * i] = uvec2(p0, p1);
     }
 #endif
-    if (k_in_blk == 0u) {
-        const uint base = sc_at + h32 * 64u + 4u * quad;
-        g4m_sb[base + 0u] = g4m_k4_factors(wr0 + sb_off, j);
-        g4m_sb[base + 1u] = g4m_k4_factors(wr1 + sb_off, j);
-        g4m_sb[base + 2u] = g4m_k4_factors(wr2 + sb_off, j);
-        g4m_sb[base + 3u] = g4m_k4_factors(wr3 + sb_off, j);
+    // Load each row's 16-byte header once per 64-K chunk (tid < 16 => h32==0,
+    // k_in_blk==0) and emit factors for both sub-blocks j0 and j0+1.
+    if (tid < 16u) {
+        const uint j0 = 2u * chunk;
+        const uint j1 = j0 + 1u;
+        const uint base0 = sc_at + 4u * quad;
+        const uint base1 = base0 + 64u;
+        const uvec4 h0 = g4m_load_hdr(wr0 + sb_off);
+        const uvec4 h1 = g4m_load_hdr(wr1 + sb_off);
+        const uvec4 h2 = g4m_load_hdr(wr2 + sb_off);
+        const uvec4 h3 = g4m_load_hdr(wr3 + sb_off);
+        const vec2 d0 = unpackHalf2x16(h0.x);
+        const vec2 d1 = unpackHalf2x16(h1.x);
+        const vec2 d2 = unpackHalf2x16(h2.x);
+        const vec2 d3 = unpackHalf2x16(h3.x);
+        g4m_sb[base0 + 0u] = g4m_k4_extract(h0, d0, j0);
+        g4m_sb[base1 + 0u] = g4m_k4_extract(h0, d0, j1);
+        g4m_sb[base0 + 1u] = g4m_k4_extract(h1, d1, j0);
+        g4m_sb[base1 + 1u] = g4m_k4_extract(h1, d1, j1);
+        g4m_sb[base0 + 2u] = g4m_k4_extract(h2, d2, j0);
+        g4m_sb[base1 + 2u] = g4m_k4_extract(h2, d2, j1);
+        g4m_sb[base0 + 3u] = g4m_k4_extract(h3, d3, j0);
+        g4m_sb[base1 + 3u] = g4m_k4_extract(h3, d3, j1);
     }
 #elif defined(G4M_Q6_K)
-    // G4M_STEP == 32: k_off = 0, 4, 8, ..., 28 (4 bytes per thread per row).
-    const uint k_off = 4u * (tid >> 4u);
-    const uint at = tile_at + (k_off >> 1u) * 16u + quad;
+    // G4M_STEP == 64: both h32=0 and h32=1 share n=(k0>>7)&1 and hi=(k0>>6)&1.
+    // 210-byte Q6_K rows are 2-byte aligned, so G4mU16x4RO loads 8 bytes at once.
     const uint64_t sb_off = uint64_t(k0 >> 8u) * 210ul;
-    const uint t = (k0 >> 5u) & 7u;
-    const uint n = t >> 2u;
-    const uint q = t & 3u;
-    const uint lshift = 4u * (q >> 1u);
-    const uint hshift = 2u * q;
-    const uint ql_off = 64u * n + 32u * (q & 1u) + k_off;
-    const uint qh_off = 128u + 32u * n + k_off;
-    uint16_t ql0[2], ql1[2], ql2[2], ql3[2];
-    uint16_t qh0[2], qh1[2], qh2[2], qh3[2];
-    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-        ql0[i] = G4mU16RO(wr0 + sb_off + ql_off + 2u * i).v[0];
-        ql1[i] = G4mU16RO(wr1 + sb_off + ql_off + 2u * i).v[0];
-        ql2[i] = G4mU16RO(wr2 + sb_off + ql_off + 2u * i).v[0];
-        ql3[i] = G4mU16RO(wr3 + sb_off + ql_off + 2u * i).v[0];
-        qh0[i] = G4mU16RO(wr0 + sb_off + qh_off + 2u * i).v[0];
-        qh1[i] = G4mU16RO(wr1 + sb_off + qh_off + 2u * i).v[0];
-        qh2[i] = G4mU16RO(wr2 + sb_off + qh_off + 2u * i).v[0];
-        qh3[i] = G4mU16RO(wr3 + sb_off + qh_off + 2u * i).v[0];
-    }
-    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+    const uint n = (k0 >> 7u) & 1u;
+    const uint hi = (k0 >> 6u) & 1u;
+    const uint lshift = 4u * hi;
+    const uint hshift = 4u * hi + 2u * h32;
+    const uint ql_off = 64u * n + 32u * h32 + k_in_blk;
+    const uint qh_off = 128u + 32u * n + k_in_blk;
+    const u16vec4 ql0 = G4mU16x4RO(wr0 + sb_off + ql_off).v[0];
+    const u16vec4 ql1 = G4mU16x4RO(wr1 + sb_off + ql_off).v[0];
+    const u16vec4 ql2 = G4mU16x4RO(wr2 + sb_off + ql_off).v[0];
+    const u16vec4 ql3 = G4mU16x4RO(wr3 + sb_off + ql_off).v[0];
+    const u16vec4 qh0 = G4mU16x4RO(wr0 + sb_off + qh_off).v[0];
+    const u16vec4 qh1 = G4mU16x4RO(wr1 + sb_off + qh_off).v[0];
+    const u16vec4 qh2 = G4mU16x4RO(wr2 + sb_off + qh_off).v[0];
+    const u16vec4 qh3 = G4mU16x4RO(wr3 + sb_off + qh_off).v[0];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         const uint c0_0 = uint(int(((uint(ql0[i]) >> lshift) & 0x0fu) | (((uint(qh0[i]) >> hshift) & 3u) << 4u)) - 32) & 0xffu;
         const uint c1_0 = uint(int(((uint(ql1[i]) >> lshift) & 0x0fu) | (((uint(qh1[i]) >> hshift) & 3u) << 4u)) - 32) & 0xffu;
         const uint c2_0 = uint(int(((uint(ql2[i]) >> lshift) & 0x0fu) | (((uint(qh2[i]) >> hshift) & 3u) << 4u)) - 32) & 0xffu;
@@ -291,40 +296,54 @@ void g4m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
             c0_1 | (c1_1 << 8u) | (c2_1 << 16u) | (c3_1 << 24u)
         );
     }
-    if (k_off == 0u) {
-        const uint64_t sc_off = sb_off + 192ul + uint64_t(8u * n + 2u * q);
-        const uint base = sc_at + 4u * quad;
+    if (tid < 16u) {
+        const uint64_t sc_off = sb_off + 192ul + uint64_t(8u * n + 4u * hi);
+        const uint base0 = sc_at + 4u * quad;
+        const uint base1 = base0 + 64u;
         const float d0 = unpackHalf2x16(uint(G4mU16RO(wr0 + sb_off + 208ul).v[0])).x;
         const float d1 = unpackHalf2x16(uint(G4mU16RO(wr1 + sb_off + 208ul).v[0])).x;
         const float d2 = unpackHalf2x16(uint(G4mU16RO(wr2 + sb_off + 208ul).v[0])).x;
         const float d3 = unpackHalf2x16(uint(G4mU16RO(wr3 + sb_off + 208ul).v[0])).x;
-        const uint sw0 = uint(G4mU16RO(wr0 + sc_off).v[0]);
-        const uint sw1 = uint(G4mU16RO(wr1 + sc_off).v[0]);
-        const uint sw2 = uint(G4mU16RO(wr2 + sc_off).v[0]);
-        const uint sw3 = uint(G4mU16RO(wr3 + sc_off).v[0]);
-        g4m_sb[base + 0u] = vec2(d0 * float(int(sw0 << 24u) >> 24), d0 * float(int(sw0 << 16u) >> 24));
-        g4m_sb[base + 1u] = vec2(d1 * float(int(sw1 << 24u) >> 24), d1 * float(int(sw1 << 16u) >> 24));
-        g4m_sb[base + 2u] = vec2(d2 * float(int(sw2 << 24u) >> 24), d2 * float(int(sw2 << 16u) >> 24));
-        g4m_sb[base + 3u] = vec2(d3 * float(int(sw3 << 24u) >> 24), d3 * float(int(sw3 << 16u) >> 24));
+        const uint s0a = uint(G4mU16RO(wr0 + sc_off).v[0]);
+        const uint s0b = uint(G4mU16RO(wr0 + sc_off + 2ul).v[0]);
+        const uint s1a = uint(G4mU16RO(wr1 + sc_off).v[0]);
+        const uint s1b = uint(G4mU16RO(wr1 + sc_off + 2ul).v[0]);
+        const uint s2a = uint(G4mU16RO(wr2 + sc_off).v[0]);
+        const uint s2b = uint(G4mU16RO(wr2 + sc_off + 2ul).v[0]);
+        const uint s3a = uint(G4mU16RO(wr3 + sc_off).v[0]);
+        const uint s3b = uint(G4mU16RO(wr3 + sc_off + 2ul).v[0]);
+        g4m_sb[base0 + 0u] = vec2(d0 * float(int(s0a << 24u) >> 24), d0 * float(int(s0a << 16u) >> 24));
+        g4m_sb[base1 + 0u] = vec2(d0 * float(int(s0b << 24u) >> 24), d0 * float(int(s0b << 16u) >> 24));
+        g4m_sb[base0 + 1u] = vec2(d1 * float(int(s1a << 24u) >> 24), d1 * float(int(s1a << 16u) >> 24));
+        g4m_sb[base1 + 1u] = vec2(d1 * float(int(s1b << 24u) >> 24), d1 * float(int(s1b << 16u) >> 24));
+        g4m_sb[base0 + 2u] = vec2(d2 * float(int(s2a << 24u) >> 24), d2 * float(int(s2a << 16u) >> 24));
+        g4m_sb[base1 + 2u] = vec2(d2 * float(int(s2b << 24u) >> 24), d2 * float(int(s2b << 16u) >> 24));
+        g4m_sb[base0 + 3u] = vec2(d3 * float(int(s3a << 24u) >> 24), d3 * float(int(s3a << 16u) >> 24));
+        g4m_sb[base1 + 3u] = vec2(d3 * float(int(s3b << 24u) >> 24), d3 * float(int(s3b << 16u) >> 24));
     }
 #else // G4M_Q8_0
-    // G4M_STEP == 32: k_off = 0, 4, 8, ..., 28 (4 bytes per thread per row).
-    const uint k_off = 4u * (tid >> 4u);
-    const uint at = tile_at + (k_off >> 1u) * 16u + quad;
-    const uint64_t blk_off = uint64_t(k0 >> 5u) * 34ul;
-    const uint64_t q_off = blk_off + 2ul + uint64_t(k_off);
-    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-        const uint q0 = uint(G4mU16RO(wr0 + q_off + 2u * i).v[0]);
-        const uint q1 = uint(G4mU16RO(wr1 + q_off + 2u * i).v[0]);
-        const uint q2 = uint(G4mU16RO(wr2 + q_off + 2u * i).v[0]);
-        const uint q3 = uint(G4mU16RO(wr3 + q_off + 2u * i).v[0]);
-        const uint p0 = (q0 & 0xffu) | ((q1 & 0xffu) << 8u) | ((q2 & 0xffu) << 16u) | ((q3 & 0xffu) << 24u);
-        const uint p1 = ((q0 >> 8u) & 0xffu) | (((q1 >> 8u) & 0xffu) << 8u)
-                      | (((q2 >> 8u) & 0xffu) << 16u) | (((q3 >> 8u) & 0xffu) << 24u);
+    // Guard h32=1 because moe_i8_takes(Q8_0, K) permits odd multiples of 32.
+    if (k0 + (h32 << 5u) >= K) return;
+    // 34-byte Q8_0 blocks are 2-byte aligned; stay on naturally aligned U16x4 loads.
+    const uint64_t blk_off = uint64_t((k0 >> 5u) + h32) * 34ul;
+    const uint64_t q_off = blk_off + 2ul + uint64_t(k_in_blk);
+    const u16vec4 qv0 = G4mU16x4RO(wr0 + q_off).v[0];
+    const u16vec4 qv1 = G4mU16x4RO(wr1 + q_off).v[0];
+    const u16vec4 qv2 = G4mU16x4RO(wr2 + q_off).v[0];
+    const u16vec4 qv3 = G4mU16x4RO(wr3 + q_off).v[0];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint p0 = (uint(qv0[i]) & 0xffu)
+                      | ((uint(qv1[i]) & 0xffu) << 8u)
+                      | ((uint(qv2[i]) & 0xffu) << 16u)
+                      | ((uint(qv3[i]) & 0xffu) << 24u);
+        const uint p1 = ((uint(qv0[i]) >> 8u) & 0xffu)
+                      | (((uint(qv1[i]) >> 8u) & 0xffu) << 8u)
+                      | (((uint(qv2[i]) >> 8u) & 0xffu) << 16u)
+                      | (((uint(qv3[i]) >> 8u) & 0xffu) << 24u);
         g4m_tile[at + 16u * i] = uvec2(p0, p1);
     }
-    if (k_off == 0u) {
-        const uint base = sc_at + 4u * quad;
+    if (k_in_blk == 0u) {
+        const uint base = sc_at + h32 * 64u + 4u * quad;
         g4m_sc[base + 0u] = unpackHalf2x16(uint(G4mU16RO(wr0 + blk_off).v[0])).x;
         g4m_sc[base + 1u] = unpackHalf2x16(uint(G4mU16RO(wr1 + blk_off).v[0])).x;
         g4m_sc[base + 2u] = unpackHalf2x16(uint(G4mU16RO(wr2 + blk_off).v[0])).x;
@@ -402,27 +421,37 @@ void main() {
         acc0[e] = 0.0; acc1[e] = 0.0; acc2[e] = 0.0; acc3[e] = 0.0;
     }
 
-    if (expert != 0xffffffffu) {
+    if (expert != 0xffffffffu && K > 0u) {
+        // Software-pipelined double-buffered K-loop: stage k0=0 into buffer 0
+        // in the prologue, then inside each iteration stage next_k0 into `nxt`
+        // (guaranteed free by the prior barrier()) before computing `cur`.
+        g4m_stage_tile(wr0, wr1, wr2, wr3, quad, tid, 0u, K, 0u, 0u);
+        barrier();
+
+        uint cur = 0u;
         for (uint k0 = 0u; k0 < K; k0 += G4M_STEP) {
-            const uint parity = (k0 / G4M_STEP) & 1u;
-            const uint tile_at = parity * (G4M_STEP * 8u);
-#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
-            const uint sc_at = parity * 128u;
-#else
-            const uint sc_at = parity * 64u;
-#endif
-            g4m_stage_tile(wr0, wr1, wr2, wr3, quad, tid, k0, tile_at, sc_at);
-            barrier();
+            const uint next_k0 = k0 + G4M_STEP;
+            const uint nxt = cur ^ 1u;
+            const uint tile_at = cur * (G4M_STEP * 8u);
+            const uint sc_at = cur * 128u;
+            if (next_k0 < K) {
+                g4m_stage_tile(wr0, wr1, wr2, wr3, quad, tid, next_k0, K,
+                               nxt * (G4M_STEP * 8u), nxt * 128u);
+            }
             if (working) {
-#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
                 [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
                     const uint g32 = (k0 >> 5u) + h32;
+#ifdef G4M_Q8_0
+                    if (g32 >= K32) break;
+#endif
                     const uvec2 va0 = aq.v[aq_base0 + g32 * 4u];
                     const uvec2 va1 = aq.v[aq_base1 + g32 * 4u];
                     const float sx0 = am.v[am_base0 + 2u * g32];
                     const float sx1 = am.v[am_base1 + 2u * g32];
+#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
                     const float qs0 = am.v[am_base0 + 2u * g32 + 1u];
                     const float qs1 = am.v[am_base1 + 2u * g32 + 1u];
+#endif
                     MatA_i8 ma0, ma1;
                     MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
                     MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
@@ -431,6 +460,7 @@ void main() {
                     const uint b_at1 = b_at0 + 16u * 8u;
                     const uint sb_base = sc_at + h32 * 64u + lane_col;
 
+#if defined(G4M_Q4_K) || defined(G4M_Q5_K)
                     {
                         const uvec2 b00 = g4m_tile[b_at0], b01 = g4m_tile[b_at0 + 4u];
                         const uvec2 b10 = g4m_tile[b_at1], b11 = g4m_tile[b_at1 + 4u];
@@ -467,100 +497,89 @@ void main() {
                             acc3[4u + j] = fma(sx1, fma(f3.x, float(ia3[4u + j]), -f3.y * qs1), acc3[4u + j]);
                         }
                     }
-                }
-#else // G4M_Q6_K or G4M_Q8_0 (G4M_STEP == 32)
-                const uint g32 = k0 >> 5u;
-                const uvec2 va0 = aq.v[aq_base0 + g32 * 4u];
-                const uvec2 va1 = aq.v[aq_base1 + g32 * 4u];
-                const float sx0 = am.v[am_base0 + 2u * g32];
-                const float sx1 = am.v[am_base1 + 2u * g32];
-                MatA_i8 ma0, ma1;
-                MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
-                MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
-
-                const uint b_at0 = tile_at + lane_at;
-                const uint b_at1 = b_at0 + 16u * 8u;
-                const uint sb_base = sc_at + lane_col;
-
-#ifdef G4M_Q6_K
-                {
-                    const uvec2 b00 = g4m_tile[b_at0], b01 = g4m_tile[b_at0 + 4u];
-                    const uvec2 b10 = g4m_tile[b_at1], b11 = g4m_tile[b_at1 + 4u];
-                    MatC_i32 ia0_lo = MatC_i32(0), ia0_hi = MatC_i32(0);
-                    MatC_i32 ia1_lo = MatC_i32(0), ia1_hi = MatC_i32(0);
-                    MatB_i8 mb;
-                    MAT_I8_OF_VEC2(mb, b00) ia0_lo = coopMatMulAdd(ma0, mb, ia0_lo);
-                    MAT_I8_OF_VEC2(mb, b01) ia1_lo = coopMatMulAdd(ma0, mb, ia1_lo);
-                    MAT_I8_OF_VEC2(mb, b10) ia0_hi = coopMatMulAdd(ma1, mb, ia0_hi);
-                    MAT_I8_OF_VEC2(mb, b11) ia1_hi = coopMatMulAdd(ma1, mb, ia1_hi);
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const vec2 f0 = g4m_sb[sb_base + j];
-                        const vec2 f1 = g4m_sb[sb_base + 16u + j];
-                        acc0[j]      = fma(sx0, fma(f0.x, float(ia0_lo[j]),      f0.y * float(ia0_hi[j])),      acc0[j]);
-                        acc0[4u + j] = fma(sx1, fma(f0.x, float(ia0_lo[4u + j]), f0.y * float(ia0_hi[4u + j])), acc0[4u + j]);
-                        acc1[j]      = fma(sx0, fma(f1.x, float(ia1_lo[j]),      f1.y * float(ia1_hi[j])),      acc1[j]);
-                        acc1[4u + j] = fma(sx1, fma(f1.x, float(ia1_lo[4u + j]), f1.y * float(ia1_hi[4u + j])), acc1[4u + j]);
+#elif defined(G4M_Q6_K)
+                    {
+                        const uvec2 b00 = g4m_tile[b_at0], b01 = g4m_tile[b_at0 + 4u];
+                        const uvec2 b10 = g4m_tile[b_at1], b11 = g4m_tile[b_at1 + 4u];
+                        MatC_i32 ia0_lo = MatC_i32(0), ia0_hi = MatC_i32(0);
+                        MatC_i32 ia1_lo = MatC_i32(0), ia1_hi = MatC_i32(0);
+                        MatB_i8 mb;
+                        MAT_I8_OF_VEC2(mb, b00) ia0_lo = coopMatMulAdd(ma0, mb, ia0_lo);
+                        MAT_I8_OF_VEC2(mb, b01) ia1_lo = coopMatMulAdd(ma0, mb, ia1_lo);
+                        MAT_I8_OF_VEC2(mb, b10) ia0_hi = coopMatMulAdd(ma1, mb, ia0_hi);
+                        MAT_I8_OF_VEC2(mb, b11) ia1_hi = coopMatMulAdd(ma1, mb, ia1_hi);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const vec2 f0 = g4m_sb[sb_base + j];
+                            const vec2 f1 = g4m_sb[sb_base + 16u + j];
+                            acc0[j]      = fma(sx0, fma(f0.x, float(ia0_lo[j]),      f0.y * float(ia0_hi[j])),      acc0[j]);
+                            acc0[4u + j] = fma(sx1, fma(f0.x, float(ia0_lo[4u + j]), f0.y * float(ia0_hi[4u + j])), acc0[4u + j]);
+                            acc1[j]      = fma(sx0, fma(f1.x, float(ia1_lo[j]),      f1.y * float(ia1_hi[j])),      acc1[j]);
+                            acc1[4u + j] = fma(sx1, fma(f1.x, float(ia1_lo[4u + j]), f1.y * float(ia1_hi[4u + j])), acc1[4u + j]);
+                        }
                     }
-                }
-                {
-                    const uvec2 b02 = g4m_tile[b_at0 + 8u], b03 = g4m_tile[b_at0 + 12u];
-                    const uvec2 b12 = g4m_tile[b_at1 + 8u], b13 = g4m_tile[b_at1 + 12u];
-                    MatC_i32 ia2_lo = MatC_i32(0), ia2_hi = MatC_i32(0);
-                    MatC_i32 ia3_lo = MatC_i32(0), ia3_hi = MatC_i32(0);
-                    MatB_i8 mb;
-                    MAT_I8_OF_VEC2(mb, b02) ia2_lo = coopMatMulAdd(ma0, mb, ia2_lo);
-                    MAT_I8_OF_VEC2(mb, b03) ia3_lo = coopMatMulAdd(ma0, mb, ia3_lo);
-                    MAT_I8_OF_VEC2(mb, b12) ia2_hi = coopMatMulAdd(ma1, mb, ia2_hi);
-                    MAT_I8_OF_VEC2(mb, b13) ia3_hi = coopMatMulAdd(ma1, mb, ia3_hi);
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const vec2 f2 = g4m_sb[sb_base + 32u + j];
-                        const vec2 f3 = g4m_sb[sb_base + 48u + j];
-                        acc2[j]      = fma(sx0, fma(f2.x, float(ia2_lo[j]),      f2.y * float(ia2_hi[j])),      acc2[j]);
-                        acc2[4u + j] = fma(sx1, fma(f2.x, float(ia2_lo[4u + j]), f2.y * float(ia2_hi[4u + j])), acc2[4u + j]);
-                        acc3[j]      = fma(sx0, fma(f3.x, float(ia3_lo[j]),      f3.y * float(ia3_hi[j])),      acc3[j]);
-                        acc3[4u + j] = fma(sx1, fma(f3.x, float(ia3_lo[4u + j]), f3.y * float(ia3_hi[4u + j])), acc3[4u + j]);
+                    {
+                        const uvec2 b02 = g4m_tile[b_at0 + 8u], b03 = g4m_tile[b_at0 + 12u];
+                        const uvec2 b12 = g4m_tile[b_at1 + 8u], b13 = g4m_tile[b_at1 + 12u];
+                        MatC_i32 ia2_lo = MatC_i32(0), ia2_hi = MatC_i32(0);
+                        MatC_i32 ia3_lo = MatC_i32(0), ia3_hi = MatC_i32(0);
+                        MatB_i8 mb;
+                        MAT_I8_OF_VEC2(mb, b02) ia2_lo = coopMatMulAdd(ma0, mb, ia2_lo);
+                        MAT_I8_OF_VEC2(mb, b03) ia3_lo = coopMatMulAdd(ma0, mb, ia3_lo);
+                        MAT_I8_OF_VEC2(mb, b12) ia2_hi = coopMatMulAdd(ma1, mb, ia2_hi);
+                        MAT_I8_OF_VEC2(mb, b13) ia3_hi = coopMatMulAdd(ma1, mb, ia3_hi);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const vec2 f2 = g4m_sb[sb_base + 32u + j];
+                            const vec2 f3 = g4m_sb[sb_base + 48u + j];
+                            acc2[j]      = fma(sx0, fma(f2.x, float(ia2_lo[j]),      f2.y * float(ia2_hi[j])),      acc2[j]);
+                            acc2[4u + j] = fma(sx1, fma(f2.x, float(ia2_lo[4u + j]), f2.y * float(ia2_hi[4u + j])), acc2[4u + j]);
+                            acc3[j]      = fma(sx0, fma(f3.x, float(ia3_lo[j]),      f3.y * float(ia3_hi[j])),      acc3[j]);
+                            acc3[4u + j] = fma(sx1, fma(f3.x, float(ia3_lo[4u + j]), f3.y * float(ia3_hi[4u + j])), acc3[4u + j]);
+                        }
                     }
-                }
 #else // G4M_Q8_0
-                {
-                    const uvec2 b00 = g4m_tile[b_at0], b01 = g4m_tile[b_at0 + 4u];
-                    const uvec2 b10 = g4m_tile[b_at1], b11 = g4m_tile[b_at1 + 4u];
-                    MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
-                    MatB_i8 mb;
-                    MAT_I8_OF_VEC2(mb, b00) ia0 = coopMatMulAdd(ma0, mb, ia0);
-                    MAT_I8_OF_VEC2(mb, b01) ia1 = coopMatMulAdd(ma0, mb, ia1);
-                    MAT_I8_OF_VEC2(mb, b10) ia0 = coopMatMulAdd(ma1, mb, ia0);
-                    MAT_I8_OF_VEC2(mb, b11) ia1 = coopMatMulAdd(ma1, mb, ia1);
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const float d0 = g4m_sc[sb_base + j];
-                        const float d1 = g4m_sc[sb_base + 16u + j];
-                        acc0[j]      = fma(sx0, d0 * float(ia0[j]),      acc0[j]);
-                        acc0[4u + j] = fma(sx1, d0 * float(ia0[4u + j]), acc0[4u + j]);
-                        acc1[j]      = fma(sx0, d1 * float(ia1[j]),      acc1[j]);
-                        acc1[4u + j] = fma(sx1, d1 * float(ia1[4u + j]), acc1[4u + j]);
+                    {
+                        const uvec2 b00 = g4m_tile[b_at0], b01 = g4m_tile[b_at0 + 4u];
+                        const uvec2 b10 = g4m_tile[b_at1], b11 = g4m_tile[b_at1 + 4u];
+                        MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
+                        MatB_i8 mb;
+                        MAT_I8_OF_VEC2(mb, b00) ia0 = coopMatMulAdd(ma0, mb, ia0);
+                        MAT_I8_OF_VEC2(mb, b01) ia1 = coopMatMulAdd(ma0, mb, ia1);
+                        MAT_I8_OF_VEC2(mb, b10) ia0 = coopMatMulAdd(ma1, mb, ia0);
+                        MAT_I8_OF_VEC2(mb, b11) ia1 = coopMatMulAdd(ma1, mb, ia1);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const float d0 = g4m_sc[sb_base + j];
+                            const float d1 = g4m_sc[sb_base + 16u + j];
+                            acc0[j]      = fma(sx0, d0 * float(ia0[j]),      acc0[j]);
+                            acc0[4u + j] = fma(sx1, d0 * float(ia0[4u + j]), acc0[4u + j]);
+                            acc1[j]      = fma(sx0, d1 * float(ia1[j]),      acc1[j]);
+                            acc1[4u + j] = fma(sx1, d1 * float(ia1[4u + j]), acc1[4u + j]);
+                        }
                     }
-                }
-                {
-                    const uvec2 b02 = g4m_tile[b_at0 + 8u], b03 = g4m_tile[b_at0 + 12u];
-                    const uvec2 b12 = g4m_tile[b_at1 + 8u], b13 = g4m_tile[b_at1 + 12u];
-                    MatC_i32 ia2 = MatC_i32(0), ia3 = MatC_i32(0);
-                    MatB_i8 mb;
-                    MAT_I8_OF_VEC2(mb, b02) ia2 = coopMatMulAdd(ma0, mb, ia2);
-                    MAT_I8_OF_VEC2(mb, b03) ia3 = coopMatMulAdd(ma0, mb, ia3);
-                    MAT_I8_OF_VEC2(mb, b12) ia2 = coopMatMulAdd(ma1, mb, ia2);
-                    MAT_I8_OF_VEC2(mb, b13) ia3 = coopMatMulAdd(ma1, mb, ia3);
-                    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        const float d2 = g4m_sc[sb_base + 32u + j];
-                        const float d3 = g4m_sc[sb_base + 48u + j];
-                        acc2[j]      = fma(sx0, d2 * float(ia2[j]),      acc2[j]);
-                        acc2[4u + j] = fma(sx1, d2 * float(ia2[4u + j]), acc2[4u + j]);
-                        acc3[j]      = fma(sx0, d3 * float(ia3[j]),      acc3[j]);
-                        acc3[4u + j] = fma(sx1, d3 * float(ia3[4u + j]), acc3[4u + j]);
+                    {
+                        const uvec2 b02 = g4m_tile[b_at0 + 8u], b03 = g4m_tile[b_at0 + 12u];
+                        const uvec2 b12 = g4m_tile[b_at1 + 8u], b13 = g4m_tile[b_at1 + 12u];
+                        MatC_i32 ia2 = MatC_i32(0), ia3 = MatC_i32(0);
+                        MatB_i8 mb;
+                        MAT_I8_OF_VEC2(mb, b02) ia2 = coopMatMulAdd(ma0, mb, ia2);
+                        MAT_I8_OF_VEC2(mb, b03) ia3 = coopMatMulAdd(ma0, mb, ia3);
+                        MAT_I8_OF_VEC2(mb, b12) ia2 = coopMatMulAdd(ma1, mb, ia2);
+                        MAT_I8_OF_VEC2(mb, b13) ia3 = coopMatMulAdd(ma1, mb, ia3);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const float d2 = g4m_sc[sb_base + 32u + j];
+                            const float d3 = g4m_sc[sb_base + 48u + j];
+                            acc2[j]      = fma(sx0, d2 * float(ia2[j]),      acc2[j]);
+                            acc2[4u + j] = fma(sx1, d2 * float(ia2[4u + j]), acc2[4u + j]);
+                            acc3[j]      = fma(sx0, d3 * float(ia3[j]),      acc3[j]);
+                            acc3[4u + j] = fma(sx1, d3 * float(ia3[4u + j]), acc3[4u + j]);
+                        }
                     }
+#endif
                 }
-#endif
-#endif
             }
+            if (next_k0 < K) {
+                barrier();
+            }
+            cur = nxt;
         }
     }
 
