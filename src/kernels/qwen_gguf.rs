@@ -515,13 +515,6 @@ fn i8_decode_enabled() -> bool {
     })
 }
 
-fn g16_q4k_m1_r2_sg4() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LILY_QG_G16_Q4K_M1").ok().as_deref() == Some("r2_sg4")
-    })
-}
-
 fn g16_gemv_name(
     ty: GgmlType,
     k: usize,
@@ -580,14 +573,6 @@ fn g16_gemv_name(
     ];
     let (t, rows_per_tg, tg_threads) = match ty {
         GgmlType::Q4K if k.is_multiple_of(256) && matrix_units && m <= 4 => (11, 8, 32),
-        GgmlType::Q4K
-            if k.is_multiple_of(256)
-                && !matrix_units
-                && m == 1
-                && g16_q4k_m1_r2_sg4() =>
-        {
-            return Some(("qg_g16_gemv_q4_k_r2_sg4_m1", 32, 128));
-        }
         GgmlType::Q4K if k.is_multiple_of(256) && !matrix_units && m <= 4 => {
             (9, 64, 128)
         }
@@ -2646,7 +2631,7 @@ pub fn moe_grouped(
     experts: usize,
 ) -> Result<()> {
     let (pairs, n_slots, r128) = validate_moe_grouped_routed(
-        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts, true,
     )?;
     ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
@@ -2680,6 +2665,7 @@ fn validate_moe_grouped_routed(
     m: usize,
     used: usize,
     experts: usize,
+    check_bf16_support: bool,
 ) -> Result<(usize, usize, bool)> {
     ensure!(m > 0 && used > 0, "grouped MoE needs m > 0 and used > 0");
     ensure!(
@@ -2689,7 +2675,7 @@ fn validate_moe_grouped_routed(
         up.ty
     );
     ensure!(
-        moe_grouped_supports(gate.ty, down.ty),
+        !check_bf16_support || moe_grouped_supports(gate.ty, down.ty),
         "no grouped Qwen expert kernels for gate/up {:?} and down {:?}",
         gate.ty,
         down.ty
@@ -2841,7 +2827,7 @@ pub fn moe_grouped_routed_with_steps<'a>(
     mut on_stage: impl FnMut(ComputePass<'a>) -> Result<ComputePass<'a>>,
 ) -> Result<ComputePass<'a>> {
     let (pairs, n_slots, r128) = validate_moe_grouped_routed(
-        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts, true,
     )?;
     let tile_rows = if r128 { 128 } else { 64 };
     let max_tiles = dispatch_moe_group(
@@ -5689,13 +5675,36 @@ pub fn gemm_q4_k_i8_sets(
     pass.level_barrier(&outs)
 }
 
-/// Whether [`moe_grouped_i8`] supports `(gate, down)` expert formats.
+/// Whether [`moe_grouped_i8`] has kernels for `(gate, down)` expert formats.
 #[cfg(target_os = "linux")]
-pub fn moe_grouped_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
+fn moe_grouped_i8_kernel_supports(gate: GgmlType, down: GgmlType) -> bool {
     matches!(
         gate,
         GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs
     ) && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
+}
+
+/// Whether `LILY_QG_MOE_I8_Q2` enables automatic routing of `IQ2_XXS`/`Q2_K`
+/// gate/up experts through [`moe_grouped_i8`] (default off while optimizing
+/// Qwen3.8-Q2 prefill past the mixed BF16-gate/up + INT8-down baseline;
+/// direct [`moe_grouped_i8`] calls still run for unit tests).
+#[cfg(target_os = "linux")]
+fn moe_i8_q2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LILY_QG_MOE_I8_Q2").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    })
+}
+
+/// Whether [`moe_grouped_i8`] supports `(gate, down)` expert formats for
+/// automatic routing.
+#[cfg(target_os = "linux")]
+pub fn moe_grouped_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
+    let q2_gate = matches!(gate, GgmlType::Q2K | GgmlType::Iq2Xxs);
+    moe_grouped_i8_kernel_supports(gate, down) && (!q2_gate || moe_i8_q2_enabled())
 }
 
 /// Minimum bytes needed for the quantized buffer `x_i8_scratch` in
@@ -5772,7 +5781,7 @@ pub fn moe_grouped_i8(
         "grouped GGUF INT8 MoE requires 16x16x16 INT8 cooperative matrices"
     );
     ensure!(
-        moe_grouped_i8_supports(gate.ty, down.ty) && gate.ty == up.ty,
+        moe_grouped_i8_kernel_supports(gate.ty, down.ty) && gate.ty == up.ty,
         "grouped GGUF INT8 MoE unsupported types gate={:?} up={:?} down={:?}",
         gate.ty,
         up.ty,
@@ -5817,7 +5826,7 @@ pub fn moe_grouped_i8(
         "grouped GGUF INT8 MoE weight offsets must be 2-byte aligned"
     );
     let (pairs, n_slots, _) = validate_moe_grouped_routed(
-        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts, false,
     )?;
     ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
@@ -5974,7 +5983,7 @@ pub fn moe_grouped_mixed_down_i8(
         down.cols
     );
     let (pairs, n_slots, _) = validate_moe_grouped_routed(
-        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts, true,
     )?;
     let need_act = moe_grouped_mixed_down_i8_act_bytes(pairs, ff)
         .ok_or_else(|| anyhow::anyhow!("mixed grouped GGUF INT8 MoE act_i8 overflow"))?;

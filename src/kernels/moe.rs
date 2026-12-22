@@ -213,6 +213,17 @@ fn router_threadgroup(e: usize, renorm: bool) -> usize {
     if renorm { 32 } else { e.clamp(32, 256).next_multiple_of(32) }
 }
 
+#[cfg(target_os = "linux")]
+fn moe_m1_i8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_QWEN4_MOE_M1_I8").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
 /// Fused Q4 (or Q8 on Linux) gate/up gather GEMV with SwiGLU output.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gather_gemv_gate_up(
@@ -226,7 +237,7 @@ pub fn moe_gather_gemv_gate_up(
     y: &Tensor,
 ) -> Result<()> {
     let name = if cfg!(target_os = "linux") && gate.bits == 8 {
-        if ctx.shader_int8() {
+        if ctx.shader_int8() && moe_m1_i8_enabled() {
             "moe_gather_gemv_q8_gate_up_i8"
         } else {
             "moe_gather_gemv_q8_gate_up"
@@ -909,7 +920,8 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject_supported(
     g: usize,
 ) -> bool {
     let k_in = w.in_features();
-    ctx.shader_int8()
+    moe_m1_i8_enabled()
+        && ctx.shader_int8()
         && w.mode() == crate::weights::QuantMode::Affine
         && w.bits == 8
         && h > 0
@@ -1057,7 +1069,9 @@ pub fn moe_gather_gemv_down_combine(
     // for the K past it.
     let name = match (cfg!(target_os = "linux"), w.bits, w.in_features()) {
         (true, 8, 513..) => "moe_gather_gemv_q8_down_combine_sg4",
-        (true, 8, _) if ctx.shader_int8() => "moe_gather_gemv_q8_down_combine_i8",
+        (true, 8, _) if ctx.shader_int8() && moe_m1_i8_enabled() => {
+            "moe_gather_gemv_q8_down_combine_i8"
+        }
         (true, 8, _) => "moe_gather_gemv_q8_down_combine",
         (true, _, 1025..) => "moe_gather_gemv_q4_down_combine_sg4",
         _ => "moe_gather_gemv_q4_down_combine",

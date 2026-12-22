@@ -414,6 +414,17 @@ fn read_down_rows_per_tg(name: &str) -> usize {
     1
 }
 
+#[cfg(target_os = "linux")]
+fn hc_r4w_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_QWEN4_HC_R4W").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
 /// Fused decode read gate, first half: `down = W_down . rmsnorm_grouped(hyper)`
 /// (`[lowrank]`) and, with an inject weight, `inj = W_inject . hn` (`[G]`),
 /// plus the `groups` stream `inv_rms` values (F32) the second half reuses.
@@ -442,7 +453,11 @@ pub fn hc_read_down_q8(
         hyper, w, down, inject, down_out, inj_out, inv_rms, h, groups, 1,
     )?;
     #[cfg(target_os = "linux")]
-    let name = if ctx.shader_int8() { "hc_read_down_q8_i8_t2" } else { "hc_read_down_q8" };
+    let name = if ctx.shader_int8() && hc_r4w_enabled() {
+        "hc_read_down_q8_i8_t2"
+    } else {
+        "hc_read_down_q8"
+    };
     #[cfg(not(target_os = "linux"))]
     let name = "hc_read_down_q8";
     dispatch_read_down(
@@ -497,7 +512,8 @@ pub fn hc_read_down_q8_rows(
     #[cfg(target_os = "linux")]
     let name: &'static str = if ctx.shader_int8() {
         match rows {
-            1 => "hc_read_down_q8_m1_i8_t2",
+            1 if hc_r4w_enabled() => "hc_read_down_q8_m1_i8_t2",
+            1 => "hc_read_down_q8_m1",
             2 => "hc_read_down_q8_m2_i8_t2",
             3 => "hc_read_down_q8_m3_i8_t2",
             4 => "hc_read_down_q8_m4_i8_t2",
@@ -747,6 +763,7 @@ pub fn hc_read_up_mix_q8(
     // (G = 4, R = 256, GS = 64).
     #[cfg(target_os = "linux")]
     if ctx.shader_int8()
+        && hc_r4w_enabled()
         && groups == 4
         && down.numel() == 256
         && up.group_size == 64
@@ -854,6 +871,7 @@ pub fn hc_read_up_mix_q8_rows(
     if rows == 1
         && groups == 4
         && ctx.shader_int8()
+        && hc_r4w_enabled()
         && act.numel() == 256
         && up.group_size == 64
         && hc_read_up_mix_fast_supported(up, act, h, groups, 1)
@@ -942,6 +960,7 @@ pub fn hc_read_up_mix_fast_q8_g4(
     let r4w_i8 = up.in_features() == 256
         && up.group_size == 64
         && ctx.shader_int8()
+        && (rows != 1 || hc_r4w_enabled())
         && up.scales.binding().1.is_multiple_of(4)
         && up.biases.binding().1.is_multiple_of(4);
     let name = match (rows, r4w_i8) {

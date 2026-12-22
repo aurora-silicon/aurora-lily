@@ -10627,7 +10627,7 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
             let e1 = expect_rows(&c1, cols, ns[1], x, m);
             let e2 = expect_rows(&c2, cols, ns[2], x, m);
 
-            let mut variants: Vec<(&str, usize, usize)> = if m <= 4 {
+            let variants: Vec<(&str, usize, usize)> = if m <= 4 {
                 vec![
                     (
                         match m {
@@ -10676,9 +10676,6 @@ fn g16_gemv_q4_k_r4_matches_cpu() {
                     32,
                 )]
             };
-            if m == 1 {
-                variants.push(("qg_g16_gemv_q4_k_r2_sg4_m1", 32, 128));
-            }
 
             // Verify single-set and 3-set mixed BF16/F32 outputs on both r4 variants.
             for (name, rpt, tg) in variants {
