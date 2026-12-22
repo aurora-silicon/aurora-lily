@@ -76,6 +76,7 @@ use crate::inkling2::native::{
 };
 use crate::inkling2::vision::{Inkling2Vision, find_beside as find_vision_beside};
 use crate::inkling2::{schema, tokenizer};
+use crate::kernels::attention::KvFormat;
 use crate::kernels::glm53::{self as k, QWeight, QWeightLayout};
 use crate::kernels::inkling2 as ik;
 use crate::kernels::projection::{ProjectionRows, compatible_groups, gemv_chunks};
@@ -113,6 +114,34 @@ const ATTN_SPLIT_MAX_ROWS: usize = 8;
 
 fn capacity_cap(context: usize) -> usize {
     (context + LOOKAHEAD).min(MAX_SEQ)
+}
+
+/// Parses `LILY_KV_CACHE` (`q8`, `bf16`, `nvfp4`) if set.
+pub(crate) fn kv_format_from_env() -> Result<Option<KvFormat>> {
+    match std::env::var("LILY_KV_CACHE") {
+        Ok(v) if !v.trim().is_empty() => Ok(Some(v.trim().parse()?)),
+        _ => Ok(None),
+    }
+}
+
+/// Resolves the K/V cache format Inkling 2 runs with for `requested`
+/// (`--kv-cache` / `LILY_KV_CACHE`) on `ctx`. `q8` (the default on GPUs
+/// without matrix units) packs K/V rows to 17/32 of f16 (1.0625 instead of 2
+/// bytes per value) across the scalar and 8x8x8 cooperative-matrix attention
+/// kernels. The 16x16 matrix-unit kernels read f16 caches only, so
+/// matrix-unit GPUs keep f16 caches. `nvfp4` is refused.
+pub(crate) fn resolve_kv_format(
+    ctx: &MetalContext,
+    requested: KvFormat,
+) -> Result<KvFormat> {
+    match requested {
+        KvFormat::Bf16 => Ok(KvFormat::Bf16),
+        KvFormat::Q8 if ctx.matrix_units() => Ok(KvFormat::Bf16),
+        KvFormat::Q8 => Ok(KvFormat::Q8),
+        KvFormat::Nvfp4 => {
+            bail!("--kv-cache nvfp4: Inkling 2 runs q8 or bf16 K/V caches")
+        }
+    }
 }
 
 fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
@@ -154,7 +183,11 @@ fn copy_f32(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn recurrent_bytes_for_rows(cfg: &Config, swa_slots: usize) -> usize {
+fn recurrent_bytes_for_rows(
+    cfg: &Config,
+    swa_slots: usize,
+    kv_format: KvFormat,
+) -> usize {
     let hist_len = cfg.sconv_l_cache - 1;
     (0..cfg.n_visits)
         .map(|slot| {
@@ -162,18 +195,50 @@ fn recurrent_bytes_for_rows(cfg: &Config, swa_slots: usize) -> usize {
             let kw = cfg.kv_width(p);
             let h = cfg.hidden;
             let sconv = 4 * hist_len * (2 * kw + 2 * h);
-            let ring = if cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
+            let ring = if cfg.swa[p] {
+                2 * swa_slots * ik::kv_row_bytes(kv_format, kw)
+            } else {
+                0
+            };
             sconv + ring
         })
         .sum()
 }
 
-fn recurrent_bytes_for_cfg(cfg: &Config) -> usize {
-    recurrent_bytes_for_rows(cfg, cfg.window + ATTN_ROWS)
+fn recurrent_bytes_for_cfg(cfg: &Config, kv_format: KvFormat) -> usize {
+    recurrent_bytes_for_rows(cfg, cfg.window + ATTN_ROWS, kv_format)
 }
 
-fn snapshot_bytes_for_cfg(cfg: &Config, pos: usize) -> usize {
-    recurrent_bytes_for_rows(cfg, pos.min(cfg.window))
+fn snapshot_bytes_for_cfg(cfg: &Config, pos: usize, kv_format: KvFormat) -> usize {
+    recurrent_bytes_for_rows(cfg, pos.min(cfg.window), kv_format)
+}
+
+/// Bytes one token of the target's global K/V takes in `kv_format` across all
+/// global visits, and the widest single global K+V pair (which
+/// `ensure_capacity` transiently holds twice while resizing layer by layer).
+pub(crate) fn global_kv_bytes_for_cfg(cfg: &Config, kv_format: KvFormat) -> (u64, u64) {
+    let pairs = (0..cfg.n_visits)
+        .map(|slot| cfg.phys_of_slot(slot))
+        .filter(|&p| !cfg.swa[p])
+        .map(|p| (2 * ik::kv_row_bytes(kv_format, cfg.kv_width(p))) as u64);
+    (pairs.clone().sum(), pairs.max().unwrap_or(0))
+}
+
+/// The longest context whose rows of `per_token` bytes fit the `room` a
+/// `--memory-limit-gb` fit leaves after weights, scratch and the recurrent
+/// state, less the speculative lookahead, capped at `max_context`.
+pub(crate) fn fit_context_tokens(
+    room: u64,
+    per_token: u64,
+    max_context: usize,
+) -> usize {
+    if per_token == 0 {
+        return max_context;
+    }
+    usize::try_from(room / per_token)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(LOOKAHEAD)
+        .min(max_context)
 }
 
 fn linear(
@@ -2110,32 +2175,14 @@ fn is_routed_expert_tensor(name: &str) -> bool {
 
 /// Estimates peak recurrent, snapshot, and KV bytes for one session from
 /// config metadata before weights are mapped (used to decide SSD streaming).
-fn session_peak_for_cfg(cfg: &Config, capacity: usize, checkpoints: usize) -> u64 {
-    let per_tok: u64 = (0..cfg.n_visits)
-        .map(|slot| {
-            let p = cfg.phys_of_slot(slot);
-            if cfg.swa[p] { 0u64 } else { (2 * 2 * cfg.kv_width(p)) as u64 }
-        })
-        .sum();
-    let resize: u64 = (0..cfg.n_visits)
-        .filter_map(|slot| {
-            let p = cfg.phys_of_slot(slot);
-            (!cfg.swa[p]).then(|| (2 * 2 * cfg.kv_width(p)) as u64)
-        })
-        .max()
-        .unwrap_or(0);
-    let hist_len = cfg.sconv_l_cache - 1;
-    let swa_slots = cfg.window + ATTN_ROWS;
-    let rec: u64 = (0..cfg.n_visits)
-        .map(|slot| {
-            let p = cfg.phys_of_slot(slot);
-            let kw = cfg.kv_width(p);
-            let h = cfg.hidden;
-            let sconv = 4 * hist_len * (2 * kw + 2 * h);
-            let ring = if cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
-            (sconv + ring) as u64
-        })
-        .sum();
+fn session_peak_for_cfg(
+    cfg: &Config,
+    capacity: usize,
+    checkpoints: usize,
+    kv_format: KvFormat,
+) -> u64 {
+    let (per_tok, resize) = global_kv_bytes_for_cfg(cfg, kv_format);
+    let rec = recurrent_bytes_for_cfg(cfg, kv_format) as u64;
     rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
 }
 
@@ -2285,6 +2332,11 @@ pub(crate) struct Inkling2GraphExec {
     expert_cache: Option<ExpertCache>,
     #[cfg(target_os = "linux")]
     ane: Option<Inkling2AnePrefill>,
+    /// Format of the attention K/V caches (`--kv-cache`, [`resolve_kv_format`]):
+    /// f16 rows for [`KvFormat::Bf16`], packed q8 rows for [`KvFormat::Q8`]
+    /// ([`ik::kv_row_bytes`]). Every session, snapshot, disk entry and memory
+    /// estimate of this model uses it.
+    kv_format: KvFormat,
 }
 
 impl Inkling2GraphExec {
@@ -2326,6 +2378,8 @@ impl Inkling2GraphExec {
         options: &LoadOptions,
     ) -> Result<Self> {
         ensure!(dir.is_dir(), "{} is not a directory", dir.display());
+        let requested_kv = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let kv_format = resolve_kv_format(ctx, requested_kv)?;
         let cfg = Config::from_hf_dir(dir)?;
         validate_spec_dims(spec, &cfg)?;
         let ckpt = Checkpoint::open(dir)?;
@@ -2340,7 +2394,15 @@ impl Inkling2GraphExec {
             spec.dims.eos_token_ids.clone()
         };
         let mut exec = if ckpt.meta("model.llm.embed.weight").is_some() {
-            Self::load_dir_tm(ctx, cfg, ckpt, max_seq, stop_ids, effective_limit)?
+            Self::load_dir_tm(
+                ctx,
+                cfg,
+                ckpt,
+                max_seq,
+                stop_ids,
+                effective_limit,
+                kv_format,
+            )?
         } else if ckpt.meta("model.embed.weight").is_some() {
             let qmap = QuantMap::from_hf_dir(dir)?;
             Self::load_dir_omlx(
@@ -2351,6 +2413,7 @@ impl Inkling2GraphExec {
                 max_seq,
                 stop_ids,
                 effective_limit,
+                kv_format,
             )?
         } else {
             bail!(
@@ -2362,6 +2425,7 @@ impl Inkling2GraphExec {
         Ok(exec)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_dir_omlx(
         ctx: &MetalContext,
         cfg: Config,
@@ -2370,6 +2434,7 @@ impl Inkling2GraphExec {
         max_seq: usize,
         stop_ids: Vec<u32>,
         memory_limit: Option<u64>,
+        kv_format: KvFormat,
     ) -> Result<Self> {
         let mut map_names = Vec::new();
         push_dense_names(&ckpt, "model.embed", &mut map_names);
@@ -2765,6 +2830,7 @@ impl Inkling2GraphExec {
             expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
+            kv_format,
         })
     }
 
@@ -2775,6 +2841,7 @@ impl Inkling2GraphExec {
         max_seq: usize,
         stop_ids: Vec<u32>,
         memory_limit: Option<u64>,
+        kv_format: KvFormat,
     ) -> Result<Self> {
         let mut map_names = vec![
             "model.llm.embed.weight".to_string(),
@@ -3088,6 +3155,7 @@ impl Inkling2GraphExec {
             expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
+            kv_format,
         })
     }
 
@@ -3107,6 +3175,8 @@ impl Inkling2GraphExec {
         validate_spec_dims(spec, &cfg)?;
 
         let explicit_slots = plan::explicit_slots(options);
+        let requested_kv = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let kv_format = resolve_kv_format(ctx, requested_kv)?;
         let checkpoints = options.session_checkpoints.unwrap_or(
             crate::serve::CHECKPOINTS_PER_SESSION
                 + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
@@ -3138,8 +3208,12 @@ impl Inkling2GraphExec {
                 true
             } else if let Some(limit) = effective_limit {
                 let all_bytes: u64 = gguf.tensors.iter().map(|t| t.bytes).sum();
-                let min_session =
-                    session_peak_for_cfg(&cfg, capacity_cap(4096), checkpoints);
+                let min_session = session_peak_for_cfg(
+                    &cfg,
+                    capacity_cap(4096),
+                    checkpoints,
+                    kv_format,
+                );
                 let min_overhead = (256u64 << 20).saturating_add(min_session);
                 all_bytes.saturating_add(min_overhead) > limit
             } else {
@@ -3365,6 +3439,7 @@ impl Inkling2GraphExec {
             expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
+            kv_format,
         };
         exec.finalize_load(
             ctx,
@@ -3643,13 +3718,18 @@ impl Inkling2GraphExec {
             } else {
                 String::new()
             };
+            let reserve = self.acquire_reserve.unwrap_or(0);
+            let kv_label = self.kv_format_name();
             eprintln!(
-                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch{ane_note}: \
-                 up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
+                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB \
+                 after {:.2} GB weights+scratch{ane_note}: up to {ctx_len} tokens \
+                 ({checkpoints} snapshots, {kv_label} K/V, {:.2} GB a session at \
+                 its largest), prompt runs of {rows} rows",
                 limit as f64 / (1u64 << 30) as f64,
                 limit as f64 / 1e9,
                 limit.saturating_sub(allocated) as f64 / 1e9,
                 allocated as f64 / 1e9,
+                reserve as f64 / 1e9,
             );
         }
 
@@ -3796,13 +3876,11 @@ impl Inkling2GraphExec {
             fixed as f64 / 1e9,
             limit as f64 / 1e9
         );
-        let room = limit - fixed;
-        let max_toks = if per_tok > 0 {
-            let max_cap = (room / per_tok) as usize;
-            max_cap.saturating_sub(LOOKAHEAD).min(MAX_SEQ).min(self.cfg.context_length)
-        } else {
-            MAX_SEQ.min(self.cfg.context_length)
-        };
+        let max_toks = fit_context_tokens(
+            limit - fixed,
+            per_tok,
+            MAX_SEQ.min(self.cfg.context_length),
+        );
         ensure!(
             max_toks >= 512,
             "Inkling 2 Mini fits only {max_toks} tokens under {:.2} GB limit (need >= 512)",
@@ -3820,31 +3898,42 @@ impl Inkling2GraphExec {
     }
 
     fn live_recurrent_bytes(&self, rows: usize) -> usize {
-        recurrent_bytes_for_rows(&self.cfg, self.local_slots(rows))
+        recurrent_bytes_for_rows(&self.cfg, self.local_slots(rows), self.kv_format)
             + self.draft_recurrent_bytes()
     }
 
     fn recurrent_bytes(&self) -> usize {
-        recurrent_bytes_for_cfg(&self.cfg) + self.draft_recurrent_bytes()
+        recurrent_bytes_for_cfg(&self.cfg, self.kv_format)
+            + self.draft_recurrent_bytes()
     }
 
     fn snapshot_bytes(&self, pos: usize) -> usize {
-        snapshot_bytes_for_cfg(&self.cfg, pos) + self.draft_recurrent_bytes()
+        snapshot_bytes_for_cfg(&self.cfg, pos, self.kv_format)
+            + self.draft_recurrent_bytes()
     }
 
     fn widest_global_kv_bytes_per_token(&self) -> usize {
-        let target = (0..self.cfg.n_visits)
-            .filter_map(|slot| {
-                let p = self.cfg.phys_of_slot(slot);
-                (!self.cfg.swa[p]).then(|| 2 * 2 * self.cfg.kv_width(p))
-            })
-            .max()
-            .unwrap_or(0);
+        let (_, target) = global_kv_bytes_for_cfg(&self.cfg, self.kv_format);
+        let target = target as usize;
         let dspark = self
             .dspark
             .as_ref()
             .map_or(0, |ds| 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim);
         target.max(dspark)
+    }
+
+    /// Resolved attention K/V cache format.
+    pub(crate) fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    /// Display name for the resolved attention K/V cache format (`"q8"` or
+    /// `"f16"`).
+    pub(crate) fn kv_format_name(&self) -> &'static str {
+        match self.kv_format {
+            KvFormat::Q8 => "q8",
+            KvFormat::Bf16 | KvFormat::Nvfp4 => "f16",
+        }
     }
 
     /// Allocates a new session state sized for `capacity` tokens.
@@ -3861,6 +3950,7 @@ impl Inkling2GraphExec {
             cap,
             max_cap,
             self.local_slots(cap),
+            self.kv_format,
         )?;
         let dflash2 = self
             .dflash2
@@ -3923,19 +4013,14 @@ impl Inkling2GraphExec {
         bufs
     }
 
-    /// Global-layer F16 K+V bytes per token across all global visit slots
-    /// plus DSpark KV when loaded.
+    /// Global-layer K+V bytes per token (in [`Self::kv_format`]) across all
+    /// global visit slots plus DSpark's F16 KV when loaded.
     pub(crate) fn bytes_per_token(&self) -> usize {
-        let target: usize = (0..self.cfg.n_visits)
-            .map(|slot| {
-                let p = self.cfg.phys_of_slot(slot);
-                if self.cfg.swa[p] { 0 } else { 2 * 2 * self.cfg.kv_width(p) }
-            })
-            .sum();
+        let (target, _) = global_kv_bytes_for_cfg(&self.cfg, self.kv_format);
         let dspark = self.dspark.as_ref().map_or(0, |ds| {
             ds.cfg.n_layer * 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim
         });
-        target + dspark
+        target as usize + dspark
     }
 
     /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
@@ -4001,13 +4086,19 @@ impl Inkling2GraphExec {
             return None;
         }
         let id = self.checkpoint_id.as_ref()?;
+        // q8 rings and prefixes are another layout than f16 ones; the f16
+        // tag keeps its old key so existing disk entries stay readable.
+        let id = match self.kv_format {
+            KvFormat::Bf16 => id.clone(),
+            other => format!("{id};kv_format={}", other.name()),
+        };
         (!self.vision.disables_persistence()
             && self.dspark.is_none()
             && self.dflash2.is_none())
         .then(|| {
             checkpoint::tag(
                 "inkling2",
-                id,
+                &id,
                 (self.prefill_rows, self.expert_cache.is_some(), ATTN_ROWS),
             )
         })
@@ -4020,17 +4111,7 @@ impl Inkling2GraphExec {
         ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<Inkling2GraphSnapshot> {
-        let pos = checkpoint::read_position(r, self.cfg.context_length)?;
-        let bytes = snapshot_bytes_for_cfg(&self.cfg, pos);
-        let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
-        expect_layout_end(r, "Inkling snapshot")?;
-        Ok(Inkling2GraphSnapshot {
-            pos,
-            recurrent,
-            dspark_f_rnn: None,
-            dspark_pos: 0,
-            dflash2: None,
-        })
+        read_recurrent(&self.cfg, self.kv_format, ctx, r)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7834,6 +7915,25 @@ impl Inkling2GraphExec {
     }
 }
 
+fn read_recurrent(
+    cfg: &Config,
+    kv_format: KvFormat,
+    ctx: &MetalContext,
+    r: &mut dyn Read,
+) -> Result<Inkling2GraphSnapshot> {
+    let pos = checkpoint::read_position(r, cfg.context_length)?;
+    let bytes = snapshot_bytes_for_cfg(cfg, pos, kv_format);
+    let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
+    expect_layout_end(r, "Inkling snapshot")?;
+    Ok(Inkling2GraphSnapshot {
+        pos,
+        recurrent,
+        dspark_f_rnn: None,
+        dspark_pos: 0,
+        dflash2: None,
+    })
+}
+
 /// Per-slot KV cache and causal short-convolution states.
 struct SlotCache {
     swa: bool,
@@ -7912,9 +8012,10 @@ impl Inkling2GraphState {
         cap: usize,
         max_cap: usize,
         swa_slots: usize,
+        kv_format: KvFormat,
     ) -> Result<Self> {
         let hist_len = cfg.sconv_l_cache - 1;
-        let size = recurrent_bytes_for_rows(cfg, 0) / DType::F32.size();
+        let size = recurrent_bytes_for_rows(cfg, 0, kv_format) / DType::F32.size();
         let histories = Tensor::zeros(ctx, &[size], DType::F32)?;
         let mut cursor = 0;
         let mut history = |width: usize| -> Result<Tensor> {
@@ -7924,13 +8025,16 @@ impl Inkling2GraphState {
         };
         let mut short = None;
         if swa_slots == ATTN_ROWS {
-            let width: usize = (0..cfg.n_visits)
-                .map(|slot| cfg.phys_of_slot(slot))
-                .filter(|&p| cfg.swa[p])
-                .map(|p| cfg.kv_width(p))
-                .sum();
+            let mut width = 0;
+            let mut dtype = DType::F16;
+            for p in (0..cfg.n_visits).map(|slot| cfg.phys_of_slot(slot)) {
+                if cfg.swa[p] {
+                    let (ty, row) = ik::kv_cache_layout(kv_format, cfg.kv_width(p))?;
+                    (dtype, width) = (ty, width + row);
+                }
+            }
             if width > 0 {
-                short = Some(Tensor::zeros(ctx, &[2 * swa_slots * width], DType::F16)?);
+                short = Some(Tensor::zeros(ctx, &[2 * swa_slots * width], dtype)?);
             }
         }
         let mut offset = 0;
@@ -7940,15 +8044,16 @@ impl Inkling2GraphState {
             let swa = cfg.swa[p];
             let n_slots = if swa { swa_slots } else { cap };
             let kw = cfg.kv_width(p);
+            let (dtype, row) = ik::kv_cache_layout(kv_format, kw)?;
             let h = cfg.hidden;
             let mut kv = || {
-                let shape = [n_slots, kw];
+                let shape = [n_slots, row];
                 if let Some(slab) = short.as_ref().filter(|_| swa) {
                     let view = slab.view(offset, &shape)?;
-                    offset += n_slots * kw;
+                    offset += n_slots * row;
                     Ok(view)
                 } else {
-                    Tensor::zeros(ctx, &shape, DType::F16)
+                    Tensor::zeros(ctx, &shape, dtype)
                 }
             };
             slots.push(SlotCache {
@@ -8121,15 +8226,16 @@ impl Inkling2GraphState {
                     continue;
                 }
                 ensure!(self.pos <= s.slots, "cannot grow a wrapped cache");
+                // Same element type and row as before: f16 or packed q8.
                 let shape = [slots, s.k.shape()[1]];
-                let k = Tensor::uninit(ctx, &shape, DType::F16)?;
-                let v = Tensor::uninit(ctx, &shape, DType::F16)?;
+                let k = Tensor::uninit(ctx, &shape, s.k.dtype())?;
+                let v = Tensor::uninit(ctx, &shape, s.v.dtype())?;
                 pending.push((s, k, v));
             }
             if self.pos > 0 && !pending.is_empty() {
                 let pass = ctx.begin_concurrent()?;
                 for (s, k, v) in &pending {
-                    let bytes = self.pos * s.k.shape()[1] * 2;
+                    let bytes = self.pos * (s.k.byte_len() / s.slots);
                     for (src, dst) in [(&s.k, k), (&s.v, v)] {
                         let (from, read) = src.binding();
                         let (to, write) = dst.binding();
@@ -8275,8 +8381,11 @@ impl Inkling2GraphState {
             if dst.swa {
                 continue;
             }
-            let kw = dst.k.shape()[1];
-            let bytes = tokens * kw * 2;
+            ensure!(
+                dst.k.dtype() == src.k.dtype() && dst.k.shape()[1] == src.k.shape()[1],
+                "copy_prefix between K/V caches of different formats"
+            );
+            let bytes = tokens * (dst.k.byte_len() / dst.slots);
             if bytes > 0 {
                 host_copy(&src.k, &dst.k, bytes);
                 host_copy(&src.v, &dst.v, bytes);
@@ -8767,3 +8876,7 @@ impl rows::BatchScratch for Inkling2GraphBatchScratch {
         rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/inkling2_kv_q8.rs"]
+mod tests;

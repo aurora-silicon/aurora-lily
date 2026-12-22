@@ -8,6 +8,7 @@
 use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
+use crate::kernels::attention::{KV_Q8_GROUP, KvFormat};
 use crate::kernels::glm53::QWeight;
 use crate::kernels::grouped_moe::{GroupTiles, Grouping};
 use crate::kernels::{f32_bytes, u32_bytes};
@@ -15,6 +16,110 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
 const SOURCE: &str = "";
+
+/// Bytes one Inkling 2 K or V cache row (one token, all `kv_width` channels
+/// of a layer) takes in `format`: `kv_width` f16 values for
+/// [`KvFormat::Bf16`] (the model's 16-bit cache), or `kv_width` int8 values
+/// followed by their `kv_width / KV_Q8_GROUP` f16 scales for [`KvFormat::Q8`]
+/// (1.0625 bytes a value). Every row stays contiguous, so the ring, prefix,
+/// snapshot and disk copies move q8 rows exactly as they move f16 rows.
+pub fn kv_row_bytes(format: KvFormat, kv_width: usize) -> usize {
+    match format {
+        KvFormat::Q8 => KvFormat::Q8.row_bytes(kv_width),
+        KvFormat::Bf16 | KvFormat::Nvfp4 => kv_width * DType::F16.size(),
+    }
+}
+
+/// The element type and row length of an Inkling 2 K/V cache in `format`
+/// (`[slots, row]`): f16 values, or the packed q8 bytes of [`kv_row_bytes`].
+pub fn kv_cache_layout(format: KvFormat, kv_width: usize) -> Result<(DType, usize)> {
+    match format {
+        KvFormat::Bf16 => Ok((DType::F16, kv_width)),
+        KvFormat::Q8 => {
+            ensure!(
+                kv_width.is_multiple_of(KV_Q8_GROUP),
+                "a q8 Inkling 2 K/V cache needs a width divisible by \
+                 {KV_Q8_GROUP}, not {kv_width}"
+            );
+            Ok((DType::I8, kv_row_bytes(KvFormat::Q8, kv_width)))
+        }
+        KvFormat::Nvfp4 => {
+            anyhow::bail!("Inkling 2 runs q8 or bf16 K/V caches, not nvfp4")
+        }
+    }
+}
+
+/// The format of an Inkling 2 K/V cache pair (`[slots, row]`), read from its
+/// element type: every kernel that reads or writes the caches calls this, so
+/// q8 bytes are never read as f16 or the other way round. q8 rows must hold
+/// `n_head_kv` 128-wide heads, the only layout the q8 kernels address; f16 rows
+/// keep the width the caller allocated.
+pub fn kv_cache_format(k: &Tensor, v: &Tensor, n_head_kv: usize) -> Result<KvFormat> {
+    ensure!(
+        k.shape().len() == 2 && k.shape() == v.shape() && k.dtype() == v.dtype(),
+        "Inkling 2 K/V caches differ: {:?} {:?} and {:?} {:?}",
+        k.dtype(),
+        k.shape(),
+        v.dtype(),
+        v.shape()
+    );
+    match k.dtype() {
+        DType::F16 => Ok(KvFormat::Bf16),
+        DType::I8 => {
+            let row = kv_cache_layout(KvFormat::Q8, n_head_kv * 128)?.1;
+            ensure!(
+                k.shape()[1] == row,
+                "Inkling 2 q8 K/V cache rows of {} bytes do not hold {n_head_kv} \
+                 128-wide heads ({row} bytes)",
+                k.shape()[1]
+            );
+            Ok(KvFormat::Q8)
+        }
+        other => anyhow::bail!("not an Inkling 2 K/V cache: {other:?} values"),
+    }
+}
+
+/// Kernels shared with Glimmer and the matrix-unit kernels read f16 caches
+/// only. Matrix-unit GPUs keep f16 Inkling 2 caches (see
+/// `Inkling2Model::kv_format`), so a q8 cache here is a routing bug.
+fn ensure_f16_kv(kernel: &str, k: &Tensor, v: &Tensor) -> Result<()> {
+    ensure!(
+        k.dtype() == DType::F16 && v.dtype() == DType::F16,
+        "{kernel} reads f16 K/V caches only, got {:?}/{:?}",
+        k.dtype(),
+        v.dtype()
+    );
+    Ok(())
+}
+
+/// The q8 K/V variant of an attention kernel: the same source compiled with
+/// `I2_KV_Q8`, reading [`kv_row_bytes`] rows instead of f16 ones.
+fn kv_kernel(name: &'static str, format: KvFormat) -> Result<&'static str> {
+    match format {
+        KvFormat::Bf16 => Ok(name),
+        KvFormat::Q8 => Ok(match name {
+            "inkling2_attn" => "inkling2_attn_q8",
+            "inkling2_attn_split" => "inkling2_attn_split_q8",
+            "inkling2_attn_m8" => "inkling2_attn_m8_q8",
+            "inkling2_attn_m8_rel_f32" => "inkling2_attn_m8_rel_f32_q8",
+            "inkling2_attn_m8_split" => "inkling2_attn_m8_split_q8",
+            "inkling2_attn_m8_split_rel_f32" => "inkling2_attn_m8_split_rel_f32_q8",
+            "inkling2_attn_m8_split_bk64_1_rel_f32" => {
+                "inkling2_attn_m8_split_bk64_1_rel_f32_q8"
+            }
+            "inkling2_attn_m8_bq8_split_rel_f32" => {
+                "inkling2_attn_m8_bq8_split_rel_f32_q8"
+            }
+            "inkling2_attn_m8_bq8_split_bk64_1_rel_f32" => {
+                "inkling2_attn_m8_bq8_split_bk64_1_rel_f32_q8"
+            }
+            other => anyhow::bail!("{other} has no q8 K/V cache variant"),
+        }),
+        KvFormat::Nvfp4 => {
+            anyhow::bail!("{name} has no {} K/V cache variant", format.name())
+        }
+    }
+}
 
 /// RMSNorm: `y[r] = rms(x[r], eps) * w` (or without `w` when `w` is `None`).
 #[allow(clippy::too_many_arguments)]
@@ -1373,6 +1478,7 @@ pub fn kv_store(
     slots: usize,
     is_swa: bool,
 ) -> Result<()> {
+    ensure_f16_kv("inkling2_kv_store", k_cache, v_cache)?;
     let p = ctx.pipeline("inkling2_kv_store", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -1494,6 +1600,7 @@ pub fn kv_prep_dyn(
     qk_clip: f32,
     rms_eps: f32,
 ) -> Result<()> {
+    let q8 = kv_cache_format(k_cache, v_cache, n_head_kv)? == KvFormat::Q8;
     let name = if n_conv == 4 { "inkling2_kv_prep_4" } else { "inkling2_kv_prep" };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let has_trace = k_trace.is_some() && v_trace.is_some();
@@ -1523,6 +1630,7 @@ pub fn kv_prep_dyn(
             Param::F32(qk_clip),
             Param::F32(rms_eps),
             Param::U32(u32::from(has_trace)),
+            Param::U32(u32::from(q8)),
         ],
         Grid::Threadgroups { groups: (n_head_kv, 2, 1), threadgroup: (32, 1, 1) },
     )
@@ -1580,7 +1688,9 @@ pub fn attention_fused(
     log_floor: usize,
     log_alpha: f32,
 ) -> Result<()> {
-    let p = ctx.pipeline("inkling2_attn", SOURCE, MslVersion::V3_1)?;
+    let format = kv_cache_format(k_cache, v_cache, n_head_kv)?;
+    let p =
+        ctx.pipeline(kv_kernel("inkling2_attn", format)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -2005,6 +2115,7 @@ fn attention_mu_inner<const SINK: bool>(
     log_alpha: f32,
 ) -> Result<()> {
     ensure!(ctx.matrix_units(), "inkling2_attn_mu requires matrix units");
+    ensure_f16_kv("inkling2_attn_mu", k_cache, v_cache)?;
     ensure!(!is_swa || slots >= 128, "inkling2_attn_mu requires slots >= 128 for SWA");
     ensure!(
         n_head.is_multiple_of(n_head_kv),
@@ -2165,7 +2276,8 @@ fn attention_m8_inner(
         None => ("inkling2_attn_m8", rel_table, rel_table, rel_table, 3u32, 0.0f32),
     };
     let g = n_head / n_head_kv;
-    let p = ctx.pipeline(kname, SOURCE, MslVersion::V3_1)?;
+    let format = kv_cache_format(k_cache, v_cache, n_head_kv)?;
+    let p = ctx.pipeline(kv_kernel(kname, format)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -3026,6 +3138,7 @@ pub fn kv_prep_prefill(
     qk_clip: f32,
     rms_eps: f32,
 ) -> Result<()> {
+    let q8 = kv_cache_format(k_cache, v_cache, n_head_kv)? == KvFormat::Q8;
     let p = ctx.pipeline("inkling2_kv_prep_prefill", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -3050,6 +3163,7 @@ pub fn kv_prep_prefill(
             &u32_bytes(slots),
             &f32_bytes(qk_clip),
             &f32_bytes(rms_eps),
+            &u32_bytes(usize::from(q8)),
         ],
         Grid::Threadgroups { groups: (n_head_kv, 2, rows), threadgroup: (32, 1, 1) },
     )
@@ -3585,11 +3699,18 @@ pub(crate) fn attention_split_inner<const SINK: bool>(
     log_floor: usize,
     log_alpha: f32,
 ) -> Result<()> {
+    let format = if SINK {
+        kv_cache_format(k_cache, v_cache, n_head_kv)?
+    } else {
+        ensure_f16_kv("glimmer_attn_split", k_cache, v_cache)?;
+        KvFormat::Bf16
+    };
     let g_step = choose_g_step_max(n_head, n_head_kv, 4);
     let max_keys = if is_swa { (pos0 + rows).min(window) } else { pos0 + rows }.max(1);
     let (chunks, chunk_keys) = split_grid(max_keys, (n_head / g_step) * rows);
 
     if let Some((rp, rb, rc, thr)) = rel_fused {
+        ensure_f16_kv("inkling2_attn_split_rel_f32", k_cache, v_cache)?;
         ensure!(
             rb.ty == GgmlType::F32,
             "attention_split fused rel_bias requires F32, got {:?}",
@@ -3640,7 +3761,11 @@ pub(crate) fn attention_split_inner<const SINK: bool>(
         )?;
     } else {
         let p_split = ctx.pipeline(
-            if SINK { "inkling2_attn_split" } else { "glimmer_attn_split" },
+            if SINK {
+                kv_kernel("inkling2_attn_split", format)?
+            } else {
+                "glimmer_attn_split"
+            },
             SOURCE,
             MslVersion::V3_1,
         )?;
@@ -3898,6 +4023,7 @@ pub(crate) fn attention_mu_split_inner(
     log_alpha: f32,
 ) -> Result<()> {
     ensure!(ctx.matrix_units(), "inkling2_attn_mu_split requires matrix units");
+    ensure_f16_kv("inkling2_attn_mu_split", k_cache, v_cache)?;
     ensure!(
         !is_swa || slots >= 128,
         "inkling2_attn_mu_split requires slots >= 128 for SWA"
@@ -4586,7 +4712,8 @@ pub(crate) fn attention_m8_split_inner(
             ("inkling2_attn_m8_split", rel_table, rel_table, rel_table, 3u32, 0.0f32)
         }
     };
-    let p_split = ctx.pipeline(kname, SOURCE, MslVersion::V3_1)?;
+    let format = kv_cache_format(k_cache, v_cache, n_head_kv)?;
+    let p_split = ctx.pipeline(kv_kernel(kname, format)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &p_split,
         &[
