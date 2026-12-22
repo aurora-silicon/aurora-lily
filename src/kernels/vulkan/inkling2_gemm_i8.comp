@@ -1,0 +1,371 @@
+#version 460
+// M5-family (16x16x16 SINT8 x SINT8 -> SINT32 cooperative-matrix) grouped
+// MoE prefill kernels for Inkling 2 Mini Q8_0 weights (`src/kernels/inkling2.rs`
+// `moe_grouped_mu_i8_slotted`):
+//
+// - inkling2_quant_f32_to_i8_g32_moe: quantizes F32 X [M, K] directly into
+//   row-major MAT_I8_G32 codes (M*K bytes) + vec2(sx, qsum) metadata
+//   (M*(K/32)*8 bytes) using int8_act.glsl (Splash rules: amax <= 2^-100 -> 0,
+//   explicit F32 exponent-bit Inf/NaN detection, qNaN bit propagation,
+//   parameter-only precise division). Skips the BF16 round-trip.
+// - inkling2_gemm_moe_gu_situ_i8_q8_0: packed [E, 2 * ff, H] raw Q8_0 gate+up
+//   (32 gate + 32 up cols per WG over up to 64 grouped pairs, raw int8 weights,
+//   zero FP dequant, 8 KB double-buffered tile), applies optional per-expert
+//   gate_up_scale[e] and Inkling 2's exact SITU activation in F32, and
+//   quantizes each 32-element output group in-threadgroup directly into
+//   act_i8 (MAT_I8_G32) with zero extra dispatch or global BF16 round-trip.
+// - inkling2_gemm_moe_down_i8_q8_0: [E, H, ff] raw Q8_0 reading act_i8
+//   (MAT_I8_G32) and writing F32 down_out[pair, H] (reduced by
+//   `inkling2_moe_sum`, which also applies optional down_scale[e]).
+//
+// Memory note: MAT_I8_G32 occupies 1.25 * rows * K bytes, fitting inside
+// Inkling2GraphScratch's existing BF16 `xb` (>= 4.0 * r * H) and
+// `moe_mid_bf16` (2.0 * r * k_exp * ff) buffers with zero extra allocation.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "int8_act.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2mU16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2mU16x4RO { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2mF32x4RO { vec4 v[]; };
+
+// ===========================================================================
+// 1. Row-major F32 -> MAT_I8_G32 activation quantizer (Splash rules)
+// ===========================================================================
+// Buffers: 0 X (F32 [M, K]), 1 out_i8 (aq at 0, meta at M*K).
+// Params:  2 M, 3 K (multiple of 32).
+// Grid: (ceil(K/32 / 16), min(M, 32768), ceil(M/32768)), threadgroup (128, 1, 1).
+#ifdef KERNEL_inkling2_quant_f32_to_i8_g32_moe
+void main() {
+    const uint M = arg_u32_ro(2), K = arg_u32_ro(3);
+    const uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
+    const uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
+    const uint groups = K >> 5u;
+    const bool live = (row < M && g < groups);
+
+    vec4 v = vec4(0.0);
+    bool fault = false;
+    uint64_t aq_row = 0ul;
+    uint64_t meta_row = 0ul;
+    if (live) {
+        const uint sub = gl_SubgroupInvocationID & 7u;
+        const uint64_t x_row = arg(0) + uint64_t(row) * uint64_t(K) * 4ul;
+        v = I2mF32x4RO(x_row).v[g * 8u + sub];
+        fault = i8a_f32x4_not_finite(v);
+        aq_row = arg(1) + uint64_t(row) * uint64_t(K);
+        meta_row = arg(1) + uint64_t(M) * uint64_t(K) + uint64_t(row) * uint64_t(8u * groups);
+    }
+    i8a_quant_group_g32_x4(v, fault, live, aq_row, meta_row, g);
+}
+#endif
+
+// ===========================================================================
+// 2. Grouped MoE INT8 Q8_0 GEMMs (gate_up + SITU + fused quant, and down)
+// ===========================================================================
+#if defined(KERNEL_inkling2_gemm_moe_gu_situ_i8_q8_0) || \
+    defined(KERNEL_inkling2_gemm_moe_down_i8_q8_0)
+
+#include "matmul.glsl"
+
+#ifdef KERNEL_inkling2_gemm_moe_gu_situ_i8_q8_0
+#define I2M_GATE_UP 1
+#endif
+
+#define MatA_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,    gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#define MAT_I8_OF_WORDS(m, w0, w1)                                                            \
+    {                                                                                         \
+        i8vec4 a0 = i8vec4(unpack8(w0));                                                      \
+        i8vec4 a1 = i8vec4(unpack8(w1));                                                      \
+        m[0] = a0.x; m[1] = a0.y; m[2] = a0.z; m[3] = a0.w;                                   \
+        m[4] = a1.x; m[5] = a1.y; m[6] = a1.z; m[7] = a1.w;                                   \
+    }
+
+#define MAT_I8_OF_VEC2(m, v)                                                                  \
+    {                                                                                         \
+        uvec2 bv = v;                                                                         \
+        i8vec4 b0 = i8vec4(unpack8(bv.x));                                                    \
+        i8vec4 b1 = i8vec4(unpack8(bv.y));                                                    \
+        m[0] = b0.x; m[1] = b0.y; m[2] = b0.z; m[3] = b0.w;                                   \
+        m[4] = b1.x; m[5] = b1.y; m[6] = b1.z; m[7] = b1.w;                                   \
+    }
+
+#define I2M_STEP 64u
+// Double-buffered raw int8 weight tile: 64 rows x 64 K = 4 KB/buf (8 KB total).
+// For gate_up, rows 0..31 hold gate and rows 32..63 hold up.
+shared uvec2 i2m_tile[2u * I2M_STEP * 8u];
+// Two 32-element Q8_0 blocks x 64 weight rows x float(d) = 1 KB total.
+shared float i2m_sc[2u * 2u * 64u];
+#ifdef I2M_GATE_UP
+// Parked F32 SITU(gate, up) for in-threadgroup MAT_I8_G32 quantization (8 KB).
+shared float i2m_act[64][32];
+
+// Matches inkling2_gemm.comp `i2_tanh`: exp(-2|x|) stays in [0, 1] and never overflows.
+float i2m_tanh(float x) {
+    const float t = exp(-2.0 * abs(x));
+    const float r = (1.0 - t) / (1.0 + t);
+    return x < 0.0 ? -r : r;
+}
+#endif
+
+void i2m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
+                    uint quad, uint k_off, uint k0, uint tile_at, uint sc_at) {
+    const uint h32 = k_off >> 5u;
+    const uint k_in_blk = k_off & 31u;
+    const uint at = tile_at + k_off * 8u + quad;
+    // 34-byte Q8_0 blocks are 2-byte aligned; stay on naturally aligned U16 loads.
+    const uint64_t blk_off = uint64_t((k0 >> 5u) + h32) * 34u;
+    const uint64_t q_off = blk_off + 2u + k_in_blk;
+    const u16vec4 qv0 = I2mU16x4RO(wr0 + q_off).v[0];
+    const u16vec4 qv1 = I2mU16x4RO(wr1 + q_off).v[0];
+    const u16vec4 qv2 = I2mU16x4RO(wr2 + q_off).v[0];
+    const u16vec4 qv3 = I2mU16x4RO(wr3 + q_off).v[0];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint p0 = (uint(qv0[i]) & 0xffu)
+                      | ((uint(qv1[i]) & 0xffu) << 8u)
+                      | ((uint(qv2[i]) & 0xffu) << 16u)
+                      | ((uint(qv3[i]) & 0xffu) << 24u);
+        const uint p1 = ((uint(qv0[i]) >> 8u) & 0xffu)
+                      | (((uint(qv1[i]) >> 8u) & 0xffu) << 8u)
+                      | (((uint(qv2[i]) >> 8u) & 0xffu) << 16u)
+                      | (((uint(qv3[i]) >> 8u) & 0xffu) << 24u);
+        i2m_tile[at + 16u * i] = uvec2(p0, p1);
+    }
+    if (k_in_blk == 0u) {
+        const uint base = sc_at + h32 * 64u + 4u * quad;
+        i2m_sc[base + 0u] = unpackHalf2x16(uint(I2mU16RO(wr0 + blk_off).v[0])).x;
+        i2m_sc[base + 1u] = unpackHalf2x16(uint(I2mU16RO(wr1 + blk_off).v[0])).x;
+        i2m_sc[base + 2u] = unpackHalf2x16(uint(I2mU16RO(wr2 + blk_off).v[0])).x;
+        i2m_sc[base + 3u] = unpackHalf2x16(uint(I2mU16RO(wr3 + blk_off).v[0])).x;
+    }
+}
+
+// gate_up ABI:
+//   Buffers: 0 x_i8, 1 gate_up_w (packed [E, 2*ff, H]), 2 act_i8, 3 pairs,
+//            4 tiles, 5 tile_count, 6 gate_up_scale (optional F32 [E])
+//   Params:  7 ff, 8 H, 9 row_bytes, 10 x_shift, 11 x_rows, 12 pairs_cap,
+//            13 has_scale, 14 beta, 15 lb
+//   Grid:    (ff / 32, max_tiles, 1), threadgroup (128, 1, 1)
+//
+// down ABI:
+//   Buffers: 0 act_i8, 1 down_w ([E, H, ff]), 2 down_out (F32 [pairs_cap, H]),
+//            3 pairs, 4 tiles, 5 tile_count
+//   Params:  6 H, 7 ff, 8 row_bytes, 9 pairs_cap
+//   Grid:    (H / 64, max_tiles, 1), threadgroup (128, 1, 1)
+void main() {
+    if (gl_WorkGroupID.y >= U32RO(arg(5)).v[0]) return;
+#ifdef I2M_GATE_UP
+    const uint N = arg_u32_ro(7);
+    const uint K = arg_u32_ro(8);
+    const uint row_bytes = arg_u32_ro(9);
+    const uint x_shift = arg_u32_ro(10);
+    const uint a_row_cap = arg_u32_ro(11);
+    const uint pairs_cap = arg_u32_ro(12);
+    const uint n0 = gl_WorkGroupID.x * 32u;
+#else
+    const uint N = arg_u32_ro(6);
+    const uint K = arg_u32_ro(7);
+    const uint row_bytes = arg_u32_ro(8);
+    const uint a_row_cap = arg_u32_ro(9);
+    const uint n0 = gl_WorkGroupID.x * 64u;
+#endif
+    const uint expert = U32RO(arg(4)).v[3u * gl_WorkGroupID.y];
+    const uint first = U32RO(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
+    const uint rows = U32RO(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
+    if (rows == 0u) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * gl_SubgroupSize + lane;
+    const uint quad = tid & 15u;
+    const uint k_off = 8u * (tid >> 4u);
+    const uint safe_expert = (expert == 0xffffffffu) ? 0u : expert;
+
+#ifdef I2M_GATE_UP
+    // Packed [E, 2*N, K]: quads 0..7 stage gate (n0..n0+32), quads 8..15 stage up (N+n0..N+n0+32).
+    const uint64_t W_exp = arg(1) + uint64_t(safe_expert) * uint64_t(2u * N) * uint64_t(row_bytes);
+    const uint64_t W_base = W_exp + uint64_t((quad < 8u ? 0u : N) + n0) * uint64_t(row_bytes);
+    const uint q_row = 4u * (quad & 7u);
+#else
+    const uint64_t W_base = arg(1)
+        + (uint64_t(safe_expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
+    const uint q_row = 4u * quad;
+#endif
+    const uint max_r = N - 1u - n0;
+    const uint64_t wr0 = W_base + uint64_t(min(q_row,      max_r)) * uint64_t(row_bytes);
+    const uint64_t wr1 = W_base + uint64_t(min(q_row + 1u, max_r)) * uint64_t(row_bytes);
+    const uint64_t wr2 = W_base + uint64_t(min(q_row + 2u, max_r)) * uint64_t(row_bytes);
+    const uint64_t wr3 = W_base + uint64_t(min(q_row + 3u, max_r)) * uint64_t(row_bytes);
+
+    const uint K8 = K >> 3u;
+    const uint K32 = K >> 5u;
+    U32x2RO aq = U32x2RO(arg(0));
+    F32RO am = F32RO(arg(0) + uint64_t(a_row_cap) * uint64_t(K));
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint pair_idx = 2u * mat_a_odd() + mat_a_half();
+    const uint lane_at = (lane_row >> 1u) * 16u + (lane_col >> 2u);
+
+    const uint row0 = 16u * sg;
+    const bool working = row0 < rows;
+    const uint p0 = U32RO(arg(3)).v[first + min(row0 + lane_row, rows - 1u)];
+    const uint p1 = U32RO(arg(3)).v[first + min(row0 + lane_row + 1u, rows - 1u)];
+#ifdef I2M_GATE_UP
+    const uint src0 = x_shift >= 0x80000000u ? p0 / (x_shift & 0x7fffffffu) : p0 >> x_shift;
+    const uint src1 = x_shift >= 0x80000000u ? p1 / (x_shift & 0x7fffffffu) : p1 >> x_shift;
+#else
+    const uint src0 = p0;
+    const uint src1 = p1;
+#endif
+    const uint aq_base0 = src0 * K8 + pair_idx;
+    const uint aq_base1 = src1 * K8 + pair_idx;
+    const uint am_base0 = src0 * (2u * K32);
+    const uint am_base1 = src1 * (2u * K32);
+
+    float acc0[8], acc1[8], acc2[8], acc3[8];
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        acc0[e] = 0.0; acc1[e] = 0.0; acc2[e] = 0.0; acc3[e] = 0.0;
+    }
+
+    if (expert != 0xffffffffu) {
+        for (uint k0 = 0u; k0 < K; k0 += I2M_STEP) {
+            const uint parity = (k0 / I2M_STEP) & 1u;
+            const uint tile_at = parity * (I2M_STEP * 8u);
+            const uint sc_at = parity * 128u;
+            i2m_stage_tile(wr0, wr1, wr2, wr3, quad, k_off, k0, tile_at, sc_at);
+            barrier();
+            if (working) {
+                [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
+                    const uint g32 = (k0 >> 5u) + h32;
+                    const uvec2 va0 = aq.v[aq_base0 + g32 * 4u];
+                    const uvec2 va1 = aq.v[aq_base1 + g32 * 4u];
+                    const float sx0 = am.v[am_base0 + 2u * g32];
+                    const float sx1 = am.v[am_base1 + 2u * g32];
+                    MatA_i8 ma0, ma1;
+                    MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
+                    MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
+
+                    const uint b_at0 = tile_at + lane_at + (32u * h32) * 8u;
+                    const uint b_at1 = b_at0 + 16u * 8u;
+                    const uint sb_base = sc_at + h32 * 64u + lane_col;
+
+                    // Blocks 0 and 1 (gate cols 0..31, or down cols 0..31)
+                    {
+                        const uvec2 b00 = i2m_tile[b_at0], b01 = i2m_tile[b_at0 + 4u];
+                        const uvec2 b10 = i2m_tile[b_at1], b11 = i2m_tile[b_at1 + 4u];
+                        MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
+                        MatB_i8 mb;
+                        MAT_I8_OF_VEC2(mb, b00) ia0 = coopMatMulAdd(ma0, mb, ia0);
+                        MAT_I8_OF_VEC2(mb, b01) ia1 = coopMatMulAdd(ma0, mb, ia1);
+                        MAT_I8_OF_VEC2(mb, b10) ia0 = coopMatMulAdd(ma1, mb, ia0);
+                        MAT_I8_OF_VEC2(mb, b11) ia1 = coopMatMulAdd(ma1, mb, ia1);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const float d0 = i2m_sc[sb_base + j];
+                            const float d1 = i2m_sc[sb_base + 16u + j];
+                            acc0[j]      = fma(sx0, d0 * float(ia0[j]),      acc0[j]);
+                            acc0[4u + j] = fma(sx1, d0 * float(ia0[4u + j]), acc0[4u + j]);
+                            acc1[j]      = fma(sx0, d1 * float(ia1[j]),      acc1[j]);
+                            acc1[4u + j] = fma(sx1, d1 * float(ia1[4u + j]), acc1[4u + j]);
+                        }
+                    }
+                    // Blocks 2 and 3 (up cols 0..31, or down cols 32..63)
+                    {
+                        const uvec2 b02 = i2m_tile[b_at0 + 8u], b03 = i2m_tile[b_at0 + 12u];
+                        const uvec2 b12 = i2m_tile[b_at1 + 8u], b13 = i2m_tile[b_at1 + 12u];
+                        MatC_i32 ia2 = MatC_i32(0), ia3 = MatC_i32(0);
+                        MatB_i8 mb;
+                        MAT_I8_OF_VEC2(mb, b02) ia2 = coopMatMulAdd(ma0, mb, ia2);
+                        MAT_I8_OF_VEC2(mb, b03) ia3 = coopMatMulAdd(ma0, mb, ia3);
+                        MAT_I8_OF_VEC2(mb, b12) ia2 = coopMatMulAdd(ma1, mb, ia2);
+                        MAT_I8_OF_VEC2(mb, b13) ia3 = coopMatMulAdd(ma1, mb, ia3);
+                        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                            const float d2 = i2m_sc[sb_base + 32u + j];
+                            const float d3 = i2m_sc[sb_base + 48u + j];
+                            acc2[j]      = fma(sx0, d2 * float(ia2[j]),      acc2[j]);
+                            acc2[4u + j] = fma(sx1, d2 * float(ia2[4u + j]), acc2[4u + j]);
+                            acc3[j]      = fma(sx0, d3 * float(ia3[j]),      acc3[j]);
+                            acc3[4u + j] = fma(sx1, d3 * float(ia3[4u + j]), acc3[4u + j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+#ifdef I2M_GATE_UP
+    // Optional per-expert gate_up_scale + exact Inkling 2 SITU activation in F32,
+    // quantized in-threadgroup directly into act_i8 (MAT_I8_G32).
+    const uint has_scale = arg_u32_ro(13);
+    const float sc = (has_scale != 0u && expert != 0xffffffffu) ? F32RO(arg(6)).v[safe_expert] : 1.0;
+    const float beta = arg_f32_ro(14);
+    const float lb = arg_f32_ro(15);
+    if (working) {
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            const uint r = row0 + lane_row + h;
+            if (r < rows) {
+                const uint h4 = 4u * h;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    const float g0 = acc0[h4 + j] * sc;
+                    const float u0 = acc2[h4 + j] * sc;
+                    const float a0 = beta * i2m_tanh(g0 / beta) / (1.0 + exp(-g0));
+                    const float l0 = lb > 0.0 ? lb * i2m_tanh(u0 / lb) : u0;
+                    i2m_act[r][lane_col + j] = a0 * l0;
+                    const float g1 = acc1[h4 + j] * sc;
+                    const float u1 = acc3[h4 + j] * sc;
+                    const float a1 = beta * i2m_tanh(g1 / beta) / (1.0 + exp(-g1));
+                    const float l1 = lb > 0.0 ? lb * i2m_tanh(u1 / lb) : u1;
+                    i2m_act[r][16u + lane_col + j] = a1 * l1;
+                }
+            }
+        }
+    }
+    barrier();
+    const uint sub = lane & 7u;
+    const uint r_in_sg = lane >> 3u;
+    const uint g32_out = gl_WorkGroupID.x;
+    const uint out_groups = N >> 5u;
+    for (uint r_base = sg * 4u; r_base < rows; r_base += 16u) {
+        const uint r = r_base + r_in_sg;
+        const bool live = r < rows;
+        vec4 v = vec4(0.0);
+        bool fault = false;
+        uint64_t aq_row = 0ul;
+        uint64_t meta_row = 0ul;
+        if (live) {
+            const uint at = sub * 4u;
+            v = vec4(i2m_act[r][at], i2m_act[r][at + 1u],
+                     i2m_act[r][at + 2u], i2m_act[r][at + 3u]);
+            fault = i8a_f32x4_not_finite(v);
+            const uint p_out = U32RO(arg(3)).v[first + r];
+            aq_row = arg(2) + uint64_t(p_out) * uint64_t(N);
+            meta_row = arg(2) + uint64_t(pairs_cap) * uint64_t(N)
+                     + uint64_t(p_out) * uint64_t(8u * out_groups);
+        }
+        i8a_quant_group_g32_x4(v, fault, live, aq_row, meta_row, g32_out);
+    }
+#else
+    if (!working) return;
+    const uint col = n0 + lane_col;
+#define I2M_STORE_F32(acc, blk)                                                               \
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {                                               \
+        const uint r = row0 + lane_row + h;                                                   \
+        if (r < rows) {                                                                       \
+            const uint c = col + 16u * (blk);                                                 \
+            if (c < N) {                                                                      \
+                const uint p_out = U32RO(arg(3)).v[first + r];                                \
+                const uint64_t dst = arg(2) + 4u * (uint64_t(p_out) * uint64_t(N) + uint64_t(c)); \
+                F32x4(dst).v[0] = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]); \
+            }                                                                                 \
+        }                                                                                     \
+    }
+    I2M_STORE_F32(acc0, 0u)
+    I2M_STORE_F32(acc1, 1u)
+    I2M_STORE_F32(acc2, 2u)
+    I2M_STORE_F32(acc3, 3u)
+#undef I2M_STORE_F32
+#endif
+}
+#endif

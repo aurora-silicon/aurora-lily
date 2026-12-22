@@ -7142,3 +7142,450 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
         );
     }
 }
+
+/// CPU Splash INT8 per-32 activation quantizer matching `int8_act.glsl`.
+fn cpu_quant_i8_g32(x: &[f32], rows: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
+    let min_amax = f32::from_bits(0x0d80_0000);
+    let groups = k / 32;
+    let mut qs = vec![0i8; rows * k];
+    let mut sx = vec![0.0f32; rows * groups];
+    for r in 0..rows {
+        for g in 0..groups {
+            let base = r * k + g * 32;
+            let mut amax = 0.0f32;
+            let mut fault = false;
+            for j in 0..32 {
+                let v = x[base + j];
+                if !v.is_finite() {
+                    fault = true;
+                } else {
+                    amax = amax.max(v.abs());
+                }
+            }
+            if fault {
+                sx[r * groups + g] = f32::from_bits(0x7fc0_0000);
+                continue;
+            }
+            let coded = amax > min_amax && amax.is_finite();
+            let scale = if coded { amax / 127.0 } else { 0.0 };
+            let inv = if coded { 127.0 / amax } else { 0.0 };
+            sx[r * groups + g] = scale;
+            for j in 0..32 {
+                let v = x[base + j];
+                qs[base + j] = (v * inv).clamp(-127.0, 127.0).round_ties_even() as i8;
+            }
+        }
+    }
+    (qs, sx)
+}
+
+/// Builds random raw Q8_0 weights `[rows, cols]` along with their exact
+/// `(qs_i8, d_f32)` blocks for Splash INT8 CPU reference checks.
+fn make_q8_0_weight(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    cols: usize,
+    rows: usize,
+) -> (QWeight, Vec<i8>, Vec<f32>) {
+    let blocks = cols / 32;
+    let mut raw = vec![0u8; rows * blocks * 34];
+    let mut qs = vec![0i8; rows * cols];
+    let mut ds = vec![0.0f32; rows * blocks];
+    for r in 0..rows {
+        for b in 0..blocks {
+            let d = half::f16::from_f32(rng.gen_range(0.002f32..0.02));
+            let off = (r * blocks + b) * 34;
+            raw[off..off + 2].copy_from_slice(&d.to_bits().to_le_bytes());
+            ds[r * blocks + b] = d.to_f32();
+            for j in 0..32 {
+                let q = rng.gen_range(-127i8..=127i8);
+                raw[off + 2 + j] = q as u8;
+                qs[r * cols + b * 32 + j] = q;
+            }
+        }
+    }
+    let qw = QWeight::from_bytes(ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+    (qw, qs, ds)
+}
+
+/// CPU Splash INT8 dot product matching `inkling2_gemm_i8.comp`: accumulates
+/// `sx[g] * (d[g] * sum_j(q_x * q_w))` per 32-element group in F32.
+fn cpu_i8_q8_0_dot(
+    qx: &[i8],
+    sx: &[f32],
+    qw: &[i8],
+    dw: &[f32],
+    k: usize,
+) -> f32 {
+    let groups = k / 32;
+    let mut acc = 0.0f32;
+    for g in 0..groups {
+        let mut s = 0i32;
+        let base = g * 32;
+        for j in 0..32 {
+            s += i32::from(qx[base + j]) * i32::from(qw[base + j]);
+        }
+        acc += sx[g] * (dw[g] * s as f32);
+    }
+    acc
+}
+
+fn cpu_moe_i8_ref(
+    x: &[f32],
+    gu_q: &[i8],
+    gu_d: &[f32],
+    gu_scale: Option<&[f32]>,
+    dn_q: &[i8],
+    dn_d: &[f32],
+    dn_scale: Option<&[f32]>,
+    exp_ids: &[u32],
+    exp_w: &[f32],
+    slot_of: Option<&[u32]>,
+    rows: usize,
+    h: usize,
+    ff: usize,
+    k_exp: usize,
+    beta: f32,
+    lb: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let (xq, xs) = cpu_quant_i8_g32(x, rows, h);
+    let total_pairs = rows * k_exp;
+    let h_g = h / 32;
+    let ff_g = ff / 32;
+    let mut mid = vec![0.0f32; total_pairs * ff];
+    for p in 0..total_pairs {
+        let r = p / k_exp;
+        let e = exp_ids[p] as usize;
+        let mapped = slot_of.map_or(e as u32, |t| t[e]);
+        if mapped == u32::MAX {
+            continue;
+        }
+        let slot = mapped as usize;
+        let sc = gu_scale.map_or(1.0, |s| s[e]);
+        for c in 0..ff {
+            let g_row = slot * 2 * ff + c;
+            let u_row = slot * 2 * ff + ff + c;
+            let g_raw = cpu_i8_q8_0_dot(
+                &xq[r * h..(r + 1) * h],
+                &xs[r * h_g..(r + 1) * h_g],
+                &gu_q[g_row * h..(g_row + 1) * h],
+                &gu_d[g_row * h_g..(g_row + 1) * h_g],
+                h,
+            );
+            let u_raw = cpu_i8_q8_0_dot(
+                &xq[r * h..(r + 1) * h],
+                &xs[r * h_g..(r + 1) * h_g],
+                &gu_q[u_row * h..(u_row + 1) * h],
+                &gu_d[u_row * h_g..(u_row + 1) * h_g],
+                h,
+            );
+            mid[p * ff + c] = cref::situ(g_raw * sc, u_raw * sc, beta, lb);
+        }
+    }
+    let (mq, ms) = cpu_quant_i8_g32(&mid, total_pairs, ff);
+    let mut down_out = vec![0.0f32; total_pairs * h];
+    let mut moe_out = vec![0.0f32; rows * h];
+    for p in 0..total_pairs {
+        let r = p / k_exp;
+        let e = exp_ids[p] as usize;
+        let mapped = slot_of.map_or(e as u32, |t| t[e]);
+        if mapped == u32::MAX {
+            continue;
+        }
+        let slot = mapped as usize;
+        let dsc = dn_scale.map_or(1.0, |s| s[e]);
+        let w_e = exp_w[p];
+        for c in 0..h {
+            let d_row = slot * h + c;
+            let v = cpu_i8_q8_0_dot(
+                &mq[p * ff..(p + 1) * ff],
+                &ms[p * ff_g..(p + 1) * ff_g],
+                &dn_q[d_row * ff..(d_row + 1) * ff],
+                &dn_d[d_row * ff_g..(d_row + 1) * ff_g],
+                ff,
+            );
+            down_out[p * h + c] = v;
+            moe_out[r * h + c] += v * dsc * w_e;
+        }
+    }
+    (down_out, moe_out)
+}
+
+#[test]
+fn moe_i8_act_bytes_checks_alignment_and_overflow() {
+    assert_eq!(moe_i8_act_bytes(1, 32), Some(32 + 8));
+    assert_eq!(moe_i8_act_bytes(17, 1152), Some(17 * 1152 + 17 * 36 * 8));
+    assert_eq!(moe_i8_act_bytes(4, 33), None);
+    assert_eq!(moe_i8_act_bytes(usize::MAX, 64), None);
+}
+
+#[test]
+fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
+    let ctx = ctx();
+    if !ctx.matrix16_int8() || !crate::kernels::qwen_gguf::i8_moe_enabled(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x12_00_18_2026);
+
+    // Covers:
+    //  - ff=1152 (Inkling 2 exact, 18*64 = 36*32)
+    //  - m=17 (partial single 64-row tile) and m=65 (crosses 64-row boundary)
+    //  - with and without gate_up_scale / down_scale
+    //  - slot_of remapping with evicted sentinel (u32::MAX)
+    //  - non-power-of-two k_exp=3 (x_shift division path) and linear_beta=0.0
+    struct Case {
+        name: &'static str,
+        rows: usize,
+        h: usize,
+        ff: usize,
+        n_exp: usize,
+        n_slots: usize,
+        k_exp: usize,
+        with_scales: bool,
+        slotted: bool,
+        beta: f32,
+        lb: f32,
+    }
+    let cases = [
+        Case {
+            name: "ff1152_m17_unscaled",
+            rows: 17,
+            h: 128,
+            ff: 1152,
+            n_exp: 8,
+            n_slots: 8,
+            k_exp: 4,
+            with_scales: false,
+            slotted: false,
+            beta: 4.0,
+            lb: 25.0,
+        },
+        Case {
+            name: "ff1152_m65_scaled",
+            rows: 65,
+            h: 128,
+            ff: 1152,
+            n_exp: 8,
+            n_slots: 8,
+            k_exp: 4,
+            with_scales: true,
+            slotted: false,
+            beta: 4.0,
+            lb: 25.0,
+        },
+        Case {
+            name: "ff1152_m17_slotted_evicted",
+            rows: 17,
+            h: 128,
+            ff: 1152,
+            n_exp: 8,
+            n_slots: 5,
+            k_exp: 4,
+            with_scales: false,
+            slotted: true,
+            beta: 4.0,
+            lb: 25.0,
+        },
+        Case {
+            name: "ff1152_m17_k3_nolb",
+            rows: 17,
+            h: 128,
+            ff: 1152,
+            n_exp: 6,
+            n_slots: 6,
+            k_exp: 3,
+            with_scales: true,
+            slotted: false,
+            beta: 4.0,
+            lb: 0.0,
+        },
+    ];
+
+    for c in cases {
+        let total_pairs = c.rows * c.k_exp;
+        let x = f32s(&mut rng, c.rows * c.h, -1.5, 1.5);
+        let (gu_w, gu_q, gu_d) =
+            make_q8_0_weight(&ctx, &mut rng, c.h, c.n_slots * 2 * c.ff);
+        let (dn_w, dn_q, dn_d) =
+            make_q8_0_weight(&ctx, &mut rng, c.ff, c.n_slots * c.h);
+        let gu_sc = c.with_scales.then(|| f32s(&mut rng, c.n_exp, 0.5, 1.5));
+        let dn_sc = c.with_scales.then(|| f32s(&mut rng, c.n_exp, 0.5, 1.5));
+        let slot_map = c.slotted.then(|| {
+            let mut m = vec![u32::MAX; c.n_exp];
+            m[0] = 2;
+            m[2] = 0;
+            m[3] = 4;
+            m[5] = 1;
+            m[7] = 3;
+            m
+        });
+        let mut ids = Vec::with_capacity(total_pairs);
+        let mut ew = Vec::with_capacity(total_pairs);
+        for _ in 0..c.rows {
+            let mut pick = Vec::new();
+            while pick.len() < c.k_exp {
+                let e = rng.gen_range(0..c.n_exp) as u32;
+                if !pick.contains(&e) {
+                    pick.push(e);
+                }
+            }
+            ids.extend_from_slice(&pick);
+            for _ in 0..c.k_exp {
+                ew.push(rng.gen_range(0.1f32..1.5));
+            }
+        }
+
+        let (exp_down, exp_out) = cpu_moe_i8_ref(
+            &x,
+            &gu_q,
+            &gu_d,
+            gu_sc.as_deref(),
+            &dn_q,
+            &dn_d,
+            dn_sc.as_deref(),
+            &ids,
+            &ew,
+            slot_map.as_deref(),
+            c.rows,
+            c.h,
+            c.ff,
+            c.k_exp,
+            c.beta,
+            c.lb,
+        );
+
+        let tx = Tensor::from_f32(&ctx, &x, &[c.rows, c.h]).unwrap();
+        let tx_i8 =
+            Tensor::zeros(&ctx, &[moe_i8_act_bytes(c.rows, c.h).unwrap()], DType::I8)
+                .unwrap();
+        let tmid_i8 = Tensor::zeros(
+            &ctx,
+            &[moe_i8_act_bytes(total_pairs, c.ff).unwrap()],
+            DType::I8,
+        )
+        .unwrap();
+        let tdown = Tensor::zeros(&ctx, &[total_pairs, c.h], DType::F32).unwrap();
+        let tout = Tensor::zeros(&ctx, &[c.rows, c.h], DType::F32).unwrap();
+        let tids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&ids),
+            &[total_pairs],
+            DType::U32,
+        )
+        .unwrap();
+        let tew = Tensor::from_f32(&ctx, &ew, &[total_pairs]).unwrap();
+        let tgu_sc =
+            gu_sc.as_ref().map(|v| Tensor::from_f32(&ctx, v, &[c.n_exp]).unwrap());
+        let tdn_sc =
+            dn_sc.as_ref().map(|v| Tensor::from_f32(&ctx, v, &[c.n_exp]).unwrap());
+        let tslot = slot_map.as_ref().map(|v| {
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(v), &[c.n_exp], DType::U32)
+                .unwrap()
+        });
+        let slot_arg = tslot.as_ref().map(|t| (t, c.n_slots));
+        let max_tiles = total_pairs.div_ceil(32) + c.n_exp + 1;
+        let tp = Tensor::zeros(&ctx, &[total_pairs], DType::U32).unwrap();
+        let ttiles = Tensor::zeros(&ctx, &[3 * max_tiles], DType::U32).unwrap();
+        let tcount = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+
+        assert!(
+            moe_grouped_mu_i8_supported(
+                &ctx,
+                &gu_w,
+                &dn_w,
+                tgu_sc.as_ref(),
+                tdn_sc.as_ref(),
+                slot_arg,
+                c.rows,
+                c.h,
+                c.ff,
+                c.k_exp,
+            ),
+            "case {} should be supported",
+            c.name
+        );
+
+        run(&ctx, |p| {
+            moe_grouped_mu_i8_slotted(
+                &ctx,
+                p,
+                &tx,
+                &tx_i8,
+                &gu_w,
+                tgu_sc.as_ref(),
+                &dn_w,
+                tdn_sc.as_ref(),
+                &tids,
+                &tew,
+                &tp,
+                &ttiles,
+                &tcount,
+                &tmid_i8,
+                &tdown,
+                &tout,
+                slot_arg,
+                c.rows,
+                c.h,
+                c.ff,
+                c.n_exp,
+                c.k_exp,
+                c.beta,
+                c.lb,
+            )
+            .unwrap()
+        });
+
+        assert_close(&tdown.to_f32().unwrap(), &exp_down, 5e-3, 5e-3);
+        assert_close(&tout.to_f32().unwrap(), &exp_out, 5e-3, 5e-3);
+
+        // PR #280 guard: slotted layers with per-expert scales must be rejected.
+        if let Some(sa) = slot_arg {
+            let dummy_sc = Tensor::from_f32(&ctx, &vec![1.0; c.n_exp], &[c.n_exp]).unwrap();
+            assert!(!moe_grouped_mu_i8_supported(
+                &ctx,
+                &gu_w,
+                &dn_w,
+                Some(&dummy_sc),
+                None,
+                Some(sa),
+                c.rows,
+                c.h,
+                c.ff,
+                c.k_exp,
+            ));
+            let pass = ctx.begin().unwrap();
+            assert!(
+                moe_grouped_mu_i8_slotted(
+                    &ctx,
+                    &pass,
+                    &tx,
+                    &tx_i8,
+                    &gu_w,
+                    Some(&dummy_sc),
+                    &dn_w,
+                    None,
+                    &tids,
+                    &tew,
+                    &tp,
+                    &ttiles,
+                    &tcount,
+                    &tmid_i8,
+                    &tdown,
+                    &tout,
+                    Some(sa),
+                    c.rows,
+                    c.h,
+                    c.ff,
+                    c.n_exp,
+                    c.k_exp,
+                    c.beta,
+                    c.lb,
+                )
+                .is_err(),
+                "PR #280 guard failed for {}",
+                c.name
+            );
+            pass.commit_wait().unwrap();
+        }
+    }
+}
