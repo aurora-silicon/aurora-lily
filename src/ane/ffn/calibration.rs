@@ -707,5 +707,5 @@ pub fn slice_quant_cols(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/ane_ffn_calibration.rs"]
+#[path = "../../../tests/unit/ane_ffn_calibration.rs"]
 mod tests;

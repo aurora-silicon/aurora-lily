@@ -3929,5 +3929,5 @@ pub fn unpack_fp16_surface_to_f32(
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/ane_ffn.rs"]
+#[path = "../../tests/unit/ane_ffn.rs"]
 mod tests;

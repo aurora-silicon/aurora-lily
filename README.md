@@ -183,7 +183,7 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
 | Inkling 2 Mini  | UD-Q2_K_XL |                   73.4 |     22.8–24.1 |            32.2 | 256p bench; drafted is `profile` `verify(4)` (3.27 tok/step)                              |
 | Qwen4-35B-A3B   | UD-IQ1_M   |            163.9–197.8 |     24.6–25.2 | 27.9–29.9 (served) / 35.3 (bench) | Full 40L + `--mtp-drafts 2` via GGUF SSD expert streaming alongside desktop (`gpu_mem_limit_pct=84`, 32K ctx); 22.9–28.7 tok/s served at stock `gpu_mem_limit_pct=0` |
 
-- **H16 ANE prefill (`src/ane_ffn.rs`).** Dense `qwen35` models automatically offload prefill to the
+- **H16 ANE prefill (`src/ane/ffn.rs`).** Dense `qwen35` models automatically offload prefill to the
   M4's H16 Apple Neural Engine over zero-copy `dma-buf` + `SYNC_FD` fences (`all:int4` by default).
   On Qwen3.5-4B, all 32 fused SwiGLU FFN subgraphs and 64 mixer projections load onto ANE (~12.8 s),
   boosting 1K prefill from `224` to **`813 tok/s` (3.6×)** while keeping exact `64/64` greedy parity.

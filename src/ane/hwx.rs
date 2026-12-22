@@ -7075,5 +7075,5 @@ pub fn compile_gelu_mlp(
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/ane_hwx.rs"]
+#[path = "../../tests/unit/ane_hwx.rs"]
 mod tests;

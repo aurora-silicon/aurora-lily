@@ -2108,5 +2108,5 @@ pub fn sync_file_is_signaled(fd: &OwnedFd) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/ane.rs"]
+#[path = "../../tests/unit/ane.rs"]
 mod tests;

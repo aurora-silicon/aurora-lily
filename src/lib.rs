@@ -10,9 +10,9 @@ pub mod activity;
 /// Apple Neural Engine (`accel/ane`) client for zero-copy Borealis interop.
 pub mod ane;
 /// ANE-accelerated dense prefill and vision projections on non-matrix-unit GPUs.
-pub mod ane_ffn;
+pub use ane::ffn as ane_ffn;
 /// Pure-Rust H16/H17 dense linear (`conv1x1`) HWX compiler.
-pub mod ane_hwx;
+pub use ane::hwx as ane_hwx;
 pub mod chat;
 pub mod config;
 pub mod engine;
