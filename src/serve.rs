@@ -2072,6 +2072,9 @@ fn checkpoint_has_vision_tower(
     model_dir: &Path,
     mmproj: Option<&Path>,
 ) -> Result<bool> {
+    if model_dir.is_dir() && model_dir.join("lily-graph.json").is_file() {
+        return Ok(false);
+    }
     if crate::qwen4exp::gguf::is_qwen_gguf(model_dir) {
         let g = crate::gguf::Gguf::open(model_dir)?;
         let hidden = g

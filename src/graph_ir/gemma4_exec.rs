@@ -467,8 +467,9 @@ fn fit_tokens_with_ring(
 /// GPU bytes of one session's caches for `capacity` tokens and `checkpoints`
 /// snapshots of the sliding-window rings plus `h_last`.
 ///
-/// Accounts for `RowMajorKv` / `RowMajorRingKv` allocating both K and V at
-/// `cfg.kv_width(il)` F16 elements per token.
+/// Accounts for global `RowMajorKv` storing K at `cfg.k_cache_width(il)` and V
+/// at `cfg.kv_width(il)` F16 elements per token (and SWA `RowMajorRingKv`
+/// storing both at `cfg.kv_width(il)`, which equals `cfg.k_cache_width(il)`).
 fn session_bytes_with_ring(
     cfg: &Config,
     capacity: usize,
@@ -478,7 +479,7 @@ fn session_bytes_with_ring(
     let per_row = |swa: bool| -> usize {
         (0..cfg.n_kv_layers())
             .filter(|&il| cfg.swa[il] == swa)
-            .map(|il| 4 * cfg.kv_width(il))
+            .map(|il| 2 * (cfg.k_cache_width(il) + cfg.kv_width(il)))
             .sum()
     };
     (per_row(false) * capacity
@@ -496,7 +497,7 @@ fn session_peak_with_ring(
 ) -> u64 {
     let widest = (0..cfg.n_kv_layers())
         .filter(|&il| !cfg.swa[il])
-        .map(|il| 2 * cfg.kv_width(il))
+        .map(|il| cfg.k_cache_width(il) + cfg.kv_width(il))
         .max()
         .unwrap_or(0);
     session_bytes_with_ring(cfg, capacity, checkpoints, swa_ring_slots)
@@ -2391,9 +2392,10 @@ impl Gemma4GraphExec {
     /// for shared-KV layers) plus one trailing `AuxTensor` slot for the F32
     /// `[hidden]` post-norm `h_last` vector.
     ///
-    /// Both K and V are planned with `kv_dim = cfg.kv_width(il)` F16 elements
-    /// per row, matching `state.rs`'s row-major KV layout; Gemma 4 kernels
-    /// still index `k_cache` tightly by `cfg.k_cache_width(il)`.
+    /// Global layers emit `k_dim = cfg.k_cache_width(il)` and
+    /// `v_dim = cfg.kv_width(il)` F16 elements per row, matching
+    /// `origin/main:src/gemma4/model.rs` and the Gemma 4 kernels' K cache
+    /// stride byte-for-byte.
     pub(crate) fn state_plans(&self) -> Vec<LayerStatePlan> {
         let mut plans = Vec::with_capacity(self.cfg.n_layer + 1);
         for il in 0..self.cfg.n_layer {
@@ -2408,7 +2410,8 @@ impl Gemma4GraphExec {
                 }
             } else {
                 LayerStatePlan::RowMajorKv {
-                    kv_dim: self.cfg.kv_width(il),
+                    k_dim: self.cfg.k_cache_width(il),
+                    v_dim: self.cfg.kv_width(il),
                     dtype: DType::F16,
                 }
             };
@@ -2514,7 +2517,7 @@ impl Gemma4GraphExec {
     pub(crate) fn bytes_per_token(&self) -> usize {
         (0..self.cfg.n_kv_layers())
             .filter(|&il| !self.cfg.swa[il])
-            .map(|il| 4 * self.cfg.kv_width(il))
+            .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
             .sum()
     }
 
@@ -5230,7 +5233,7 @@ impl Gemma4GraphState {
             let h = scratch.h_row(offset + kept - 1, h_last.numel())?;
             host_copy(&h, h_last, h_last.byte_len());
         }
-        self.core.set_verified_end(pos0 + rows);
+        self.core.set_verified_end(self.core.verified_end().max(pos0 + rows));
         self.last_drafts.clear();
         scratch.copy_drafts.clear();
         Ok(())

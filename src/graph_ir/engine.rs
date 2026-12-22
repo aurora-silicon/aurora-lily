@@ -24,7 +24,7 @@ use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, DraftRequest, Draw, LanguageModel,
     LoadOptions, MemoryPolicy, ModelState, Persistence, Prefill, PrefixVisitor,
     RowsInFlight, RowsStepTiming, Scheduling, ScratchApi, Segment, SnapshotApi,
-    Speculation, TreeOutcome, VerifyBlock, checkpoint, prefill, rows,
+    Speculation, TreeOutcome, VerifyBlock, prefill, rows,
 };
 use crate::gguf::Gguf;
 use crate::graph_ir::deepseek4_exec::{
@@ -54,21 +54,164 @@ use crate::graph_ir::qwen4exp_exec::{
     Qwen4ExpGraphState,
 };
 use crate::graph_ir::runner::{
-    ExecScratch, GraphLoadOptions, GraphSpecScratch, GraphSpecState, LoadedGraph,
-    LogitsMode, MAX_BATCH_ROWS, SessionRun, flush_pass, open_pass,
+    ExecScratch, GenericMtpSnapshot, GraphLoadOptions, GraphSpecScratch,
+    GraphSpecState, LoadedGraph, LogitsMode, MAX_BATCH_ROWS, SessionRun, flush_pass,
+    open_pass,
 };
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
-use crate::graph_ir::state::{UnifiedSnapshot, UnifiedState};
+use crate::graph_ir::state::{LayerStatePlan, UnifiedSnapshot, UnifiedState};
 use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
 use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::{SamplerScratch, SamplingParams, sample_f32};
+use crate::kernels::state_codec::{self, CachedStates};
 use crate::metal::{Buffer, ComputePass, EncodedPass, MetalContext, PendingPass};
 use crate::safetensors::Checkpoint;
 use crate::tensor::{DType, Tensor};
 
 /// Architecture identifier registered in [`crate::generation_backends!`].
 pub const ARCH: &str = "graph_ir";
+
+/// Standard split-attention kernel context cap used by every backend except
+/// Glimmer (which has its own 1M-token attention kernels).
+const STD_KERNEL_CONTEXT: usize = crate::kernels::attention::MAX_SEQ;
+
+/// Computes the served model id for a Gemma 4 checkpoint from its
+/// `general.name`, per-layer embedding width, and layer count, matching
+/// `origin/main:src/gemma4/engine.rs`.
+pub(crate) fn gemma4_served_id_of(
+    name: &str,
+    ple_dim: u64,
+    block_count: u64,
+) -> &'static str {
+    let is_med = name.to_ascii_lowercase().contains("medgemma");
+    if ple_dim > 0 {
+        if is_med {
+            "medgemma-2-e4b-it"
+        } else if block_count == 35 {
+            "gemma-4-e2b"
+        } else {
+            "gemma-4-e4b"
+        }
+    } else if is_med {
+        "medgemma-2-26b-a4b-it"
+    } else {
+        "gemma-4-26b-a4b"
+    }
+}
+
+fn qwen35_served_id(name: &str) -> &'static str {
+    let mut id = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() || c == '.' {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id = id.trim_end_matches('-');
+    if id.is_empty() {
+        "qwen3.5"
+    } else {
+        Box::leak(id.to_string().into_boxed_str())
+    }
+}
+
+fn visit_kv_cache_rows(
+    cache: &crate::kernels::attention::KvCache,
+    tokens: usize,
+    skip: usize,
+    visitor: &mut PrefixVisitor<'_>,
+) -> Result<()> {
+    for store in cache.tensors() {
+        let [heads, capacity, width] = *store.shape() else {
+            bail!("invalid graph_ir MTP cache shape");
+        };
+        ensure!(tokens <= capacity, "graph_ir MTP prefix past capacity");
+        for head in 0..heads {
+            visitor.rows(store, head * capacity, tokens, skip, width)?;
+        }
+    }
+    Ok(())
+}
+
+fn generic_snapshot_bytes(
+    plans: &[LayerStatePlan],
+    cached_states: CachedStates,
+) -> Result<u64> {
+    let mut total = 8u64;
+    let use_int8 = cached_states == CachedStates::Int8;
+    let mut gdn_count = 0usize;
+    let mut gdn_shape: Option<(usize, usize)> = None;
+    for plan in plans {
+        if let LayerStatePlan::Gdn {
+            qkv_dim,
+            conv_kernel,
+            v_heads,
+            head_dim,
+            ..
+        } = *plan
+        {
+            if use_int8 {
+                let rows = v_heads
+                    .checked_mul(head_dim)
+                    .context("GDN state codec rows overflow")?;
+                match gdn_shape {
+                    None => gdn_shape = Some((rows, head_dim)),
+                    Some(prev) => ensure!(
+                        prev == (rows, head_dim),
+                        "GDN state codec requires uniform layer shapes, got {prev:?} and ({rows}, {head_dim})"
+                    ),
+                }
+                gdn_count += 1;
+            } else {
+                let state_bytes = (v_heads as u64)
+                    .checked_mul(head_dim as u64)
+                    .and_then(|n| n.checked_mul(head_dim as u64))
+                    .and_then(|n| n.checked_mul(DType::F32.size() as u64))
+                    .context("GDN state snapshot size overflow")?;
+                total = total
+                    .checked_add(state_bytes)
+                    .context("GDN snapshot size overflow")?;
+            }
+            let conv_bytes = (qkv_dim as u64)
+                .checked_mul(conv_kernel.saturating_sub(1).max(1) as u64)
+                .and_then(|n| n.checked_mul(DType::F32.size() as u64))
+                .context("GDN conv snapshot size overflow")?;
+            total = total
+                .checked_add(conv_bytes)
+                .context("GDN snapshot size overflow")?;
+            if head_dim == crate::kernels::gdn::GDN_HEAD_DIM && conv_kernel == 4 {
+                let bf16_bytes = (qkv_dim as u64)
+                    .checked_mul(3)
+                    .and_then(|n| n.checked_mul(DType::BF16.size() as u64))
+                    .context("GDN conv_bf16 snapshot size overflow")?;
+                total = total
+                    .checked_add(bf16_bytes)
+                    .context("GDN snapshot size overflow")?;
+            }
+        } else {
+            ensure!(
+                matches!(plan, LayerStatePlan::LinearKv { .. }),
+                "unexpected non-LinearKv/Gdn slot in generic graph snapshot"
+            );
+        }
+    }
+    if use_int8 && let Some((rows, cols)) = gdn_shape {
+        ensure!(
+            rows > 0 && cols > 0 && cols.is_multiple_of(state_codec::STATE_CODEC_BLOCK),
+            "GDN state codec requires non-zero rows and columns divisible by {}, got {rows}x{cols}",
+            state_codec::STATE_CODEC_BLOCK
+        );
+        let codes_bytes = (gdn_count as u64)
+            .checked_mul(state_codec::state_codec_layer_bytes(rows, cols) as u64)
+            .context("GDN state codec snapshot size overflow")?;
+        total = total
+            .checked_add(codes_bytes)
+            .context("GDN snapshot size overflow")?;
+    }
+    Ok(total)
+}
 
 enum GraphBackend {
     Generic(LoadedGraph),
@@ -114,6 +257,8 @@ enum GraphSnapshotInner {
     Generic {
         core: UnifiedSnapshot,
         dflash2: Option<Rc<crate::dflash2::DFlash2Snapshot>>,
+        mtp: Option<GenericMtpSnapshot>,
+        mtp_pending: Option<Vec<u8>>,
     },
     Gemma4(Gemma4GraphSnapshot),
     Glimmer(GlimmerGraphSnapshot),
@@ -149,8 +294,11 @@ impl SnapshotApi for GraphSnapshot {
 
     fn bytes(&self) -> usize {
         match &self.inner {
-            GraphSnapshotInner::Generic { core, dflash2 } => {
-                core.bytes() + dflash2.as_ref().map_or(0, |d| d.bytes())
+            GraphSnapshotInner::Generic { core, dflash2, mtp, mtp_pending } => {
+                core.bytes()
+                    + dflash2.as_ref().map_or(0, |d| d.bytes())
+                    + mtp.as_ref().map_or(0, GenericMtpSnapshot::bytes)
+                    + mtp_pending.as_ref().map_or(0, Vec::len)
             }
             GraphSnapshotInner::Gemma4(s) => s.bytes(),
             GraphSnapshotInner::Glimmer(s) => s.bytes(),
@@ -165,12 +313,19 @@ impl SnapshotApi for GraphSnapshot {
 
     fn layout(&self) -> Result<Vec<Segment>> {
         match &self.inner {
-            GraphSnapshotInner::Generic { core, dflash2 } => {
+            GraphSnapshotInner::Generic { core, dflash2, mtp, mtp_pending } => {
                 ensure!(
                     dflash2.is_none(),
                     "graph_ir DFlash2 state cannot be persisted"
                 );
-                core.layout()
+                let mut out = core.layout()?;
+                if let Some(pending) = mtp_pending
+                    .as_deref()
+                    .or_else(|| mtp.as_ref().map(|m| m.pending_h.as_slice()))
+                {
+                    out.push(Segment::Bytes(pending.to_vec()));
+                }
+                Ok(out)
             }
             GraphSnapshotInner::Gemma4(s) => s.layout(),
             GraphSnapshotInner::Glimmer(s) => s.layout(),
@@ -213,7 +368,10 @@ impl GraphState {
     /// [`DecodeStateApi::reset`].
     pub fn truncate(&mut self, pos: usize) {
         match &mut self.inner {
-            GraphStateInner::Generic { core, .. } => core.truncate(pos),
+            GraphStateInner::Generic { core, spec } => {
+                core.truncate(pos);
+                spec.truncate(pos);
+            }
             GraphStateInner::Gemma4(s) => s.truncate(pos),
             GraphStateInner::Glimmer(s) => s.truncate(pos),
             GraphStateInner::Glm53(s) => s.pos = s.pos.min(pos),
@@ -229,7 +387,11 @@ impl GraphState {
     /// current position.
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
         match &mut self.inner {
-            GraphStateInner::Generic { core, .. } => core.rollback(pos),
+            GraphStateInner::Generic { core, spec } => {
+                core.rollback(pos)?;
+                spec.truncate(pos);
+                Ok(())
+            }
             GraphStateInner::Gemma4(s) => s.rollback(pos),
             GraphStateInner::Glimmer(s) => {
                 ensure!(pos <= s.pos(), "cannot rollback from {} to {pos}", s.pos());
@@ -273,7 +435,14 @@ impl DecodeStateApi for GraphState {
 
     fn advance(&mut self, n: usize) {
         match &mut self.inner {
-            GraphStateInner::Generic { core, .. } => core.advance(n),
+            GraphStateInner::Generic { core, spec } => {
+                core.advance(n);
+                if n > 0
+                    && let Some(h) = spec.hybrid_mut()
+                {
+                    h.invalidate_mtp();
+                }
+            }
             GraphStateInner::Gemma4(s) => s.advance(n),
             GraphStateInner::Glimmer(s) => s.advance(n),
             GraphStateInner::Glm53(s) => s.advance(n),
@@ -282,6 +451,18 @@ impl DecodeStateApi for GraphState {
             GraphStateInner::Inkling2(s) => s.advance(n),
             #[cfg(target_os = "linux")]
             GraphStateInner::Mistral5(s) => s.advance(n),
+        }
+    }
+
+    fn advance_batch(&mut self) {
+        match &mut self.inner {
+            GraphStateInner::Generic { core, spec } => {
+                core.advance(1);
+                if let Some(m) = spec.mtp_state_mut() {
+                    m.pos = core.pos();
+                }
+            }
+            _ => self.advance(1),
         }
     }
 
@@ -336,6 +517,9 @@ impl DecodeStateApi for GraphState {
                 if let Some(dst) = spec.dflash2_state_mut() {
                     dst.ensure_full_capacity_for_pos(ctx, tokens, core.pos())?;
                 }
+                if let Some(m) = spec.mtp_state_mut() {
+                    m.ensure_capacity(ctx, tokens)?;
+                }
                 core.ensure_capacity(ctx, tokens)
             }
             GraphStateInner::Gemma4(s) => s.ensure_capacity(ctx, tokens),
@@ -368,7 +552,8 @@ impl DecodeStateApi for GraphState {
             GraphStateInner::Generic { core, spec } => {
                 let core = core.snapshot(ctx)?;
                 let dflash2 = spec.snapshot(ctx)?.map(Rc::new);
-                GraphSnapshotInner::Generic { core, dflash2 }
+                let mtp = spec.snapshot_mtp(core.pos());
+                GraphSnapshotInner::Generic { core, dflash2, mtp, mtp_pending: None }
             }
             GraphStateInner::Gemma4(s) => GraphSnapshotInner::Gemma4(s.snapshot(ctx)?),
             GraphStateInner::Glimmer(s) => {
@@ -398,11 +583,16 @@ impl DecodeStateApi for GraphState {
     ) -> Result<Option<Self::Snapshot>> {
         match &self.inner {
             GraphStateInner::Generic { core, spec } => {
-                if spec.dflash2_state().is_some() {
+                if spec.dflash2_state().is_some() || spec.mtp_state().is_some() {
                     return Ok(None);
                 }
                 Ok(core.snapshot_at(ctx, pos, fed_from)?.map(|core| GraphSnapshot {
-                    inner: GraphSnapshotInner::Generic { core, dflash2: None },
+                    inner: GraphSnapshotInner::Generic {
+                        core,
+                        dflash2: None,
+                        mtp: None,
+                        mtp_pending: None,
+                    },
                 }))
             }
             GraphStateInner::Gemma4(s) => Ok(s
@@ -435,7 +625,9 @@ impl DecodeStateApi for GraphState {
     fn can_snapshot_at(&self) -> bool {
         match &self.inner {
             GraphStateInner::Generic { core, spec } => {
-                core.can_snapshot_at() && spec.dflash2_state().is_none()
+                core.can_snapshot_at()
+                    && spec.dflash2_state().is_none()
+                    && spec.mtp_state().is_none()
             }
             GraphStateInner::Gemma4(s) => s.can_snapshot_at(),
             GraphStateInner::Glimmer(s) => s.can_snapshot_at(),
@@ -452,10 +644,26 @@ impl DecodeStateApi for GraphState {
         match (&mut self.inner, &snapshot.inner) {
             (
                 GraphStateInner::Generic { core, spec },
-                GraphSnapshotInner::Generic { core: snap_core, dflash2 },
+                GraphSnapshotInner::Generic {
+                    core: snap_core,
+                    dflash2,
+                    mtp,
+                    mtp_pending,
+                },
             ) => {
                 core.restore(ctx, snap_core)?;
                 spec.restore(ctx, dflash2.as_deref())?;
+                if let Some(m) = mtp {
+                    spec.restore_mtp(ctx, Some(m))?;
+                } else if let Some(pending) = mtp_pending {
+                    ensure!(
+                        spec.mtp_state().is_some(),
+                        "graph_ir MTP snapshot mismatch"
+                    );
+                    spec.restore_mtp_pending(snap_core.pos(), pending)?;
+                } else {
+                    spec.restore_mtp(ctx, None)?;
+                }
                 Ok(())
             }
             (GraphStateInner::Gemma4(s), GraphSnapshotInner::Gemma4(snap)) => {
@@ -491,8 +699,14 @@ impl DecodeStateApi for GraphState {
         visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
         match &self.inner {
-            GraphStateInner::Generic { core, .. } => {
-                core.visit_prefix(tokens, written, visitor)
+            GraphStateInner::Generic { core, spec } => {
+                core.visit_prefix(tokens, written, visitor)?;
+                if let Some(m) = spec.mtp_state() {
+                    let skip = written - tokens;
+                    visit_kv_cache_rows(&m.k, tokens, skip, visitor)?;
+                    visit_kv_cache_rows(&m.v, tokens, skip, visitor)?;
+                }
+                Ok(())
             }
             GraphStateInner::Gemma4(s) => s.visit_prefix(tokens, written, visitor),
             GraphStateInner::Glimmer(s) => s.visit_prefix(tokens, written, visitor),
@@ -512,7 +726,12 @@ impl DecodeStateApi for GraphState {
                     spec.dflash2_state().is_none(),
                     "graph_ir DFlash2 state cannot be persisted"
                 );
-                core.live_layout()
+                ensure!(!spec.is_pending(), "a speculative step is still pending");
+                let mut out = core.live_layout()?;
+                if let Some((_, pending)) = spec.mtp_pending_snapshot() {
+                    out.push(Segment::Bytes(pending));
+                }
+                Ok(out)
             }
             GraphStateInner::Gemma4(s) => s.live_layout(),
             GraphStateInner::Glimmer(s) => s.live_layout(),
@@ -533,26 +752,57 @@ impl DecodeStateApi for GraphState {
     ) -> Result<()> {
         match (&mut self.inner, &from.inner) {
             (
-                GraphStateInner::Generic { core: dst, spec },
-                GraphStateInner::Generic { core: src, .. },
+                GraphStateInner::Generic { .. },
+                GraphStateInner::Generic { .. },
             ) => {
-                let from_pos = src.pos();
-                ensure!(
-                    tokens <= from_pos,
-                    "prefix of {tokens} from a state at {from_pos}"
-                );
-                ensure!(
-                    dst.can_snapshot_at() || tokens == from_pos,
-                    "cannot copy partial prefix ({tokens} < {from_pos}) of recurrent GDN state",
-                );
-                ensure!(
-                    spec.dflash2_state().is_none() || tokens == from_pos,
-                    "cannot copy partial prefix ({tokens} < {from_pos}) of DFlash2 state",
-                );
-                if let Some(dflash2) = spec.dflash2_state_mut() {
+                {
+                    let GraphStateInner::Generic { core: src, spec: src_spec } =
+                        &from.inner
+                    else {
+                        unreachable!()
+                    };
+                    let GraphStateInner::Generic { core: dst, spec: dst_spec } =
+                        &self.inner
+                    else {
+                        unreachable!()
+                    };
+                    let from_pos = src.pos();
+                    ensure!(
+                        tokens <= from_pos,
+                        "prefix of {tokens} from a state at {from_pos}"
+                    );
+                    ensure!(
+                        dst.can_snapshot_at() || tokens == from_pos,
+                        "cannot copy partial prefix ({tokens} < {from_pos}) of recurrent GDN state",
+                    );
+                    ensure!(
+                        dst_spec.dflash2_state().is_none() || tokens == from_pos,
+                        "cannot copy partial prefix ({tokens} < {from_pos}) of DFlash2 state",
+                    );
+                    ensure!(
+                        dst_spec.mtp_state().is_some()
+                            == src_spec.mtp_state().is_some(),
+                        "graph_ir MTP prefix copy mismatch",
+                    );
+                }
+                let GraphStateInner::Generic { core: src, spec: src_spec } =
+                    &from.inner
+                else {
+                    unreachable!()
+                };
+                let GraphStateInner::Generic { core: dst, spec: dst_spec } =
+                    &mut self.inner
+                else {
+                    unreachable!()
+                };
+                if let Some(dflash2) = dst_spec.dflash2_state_mut() {
                     dflash2.ensure_full_capacity_for_pos(ctx, tokens, dst.pos())?;
                 }
-                dst.copy_prefix_from(ctx, src, tokens)
+                if let Some(m) = dst_spec.mtp_state_mut() {
+                    m.ensure_capacity(ctx, tokens)?;
+                }
+                dst.copy_prefix_from(ctx, src, tokens)?;
+                dst_spec.copy_prefix_from(src_spec, tokens)
             }
             (GraphStateInner::Gemma4(_), GraphStateInner::Gemma4(src)) => {
                 let GraphStateInner::Gemma4(dst) = &mut self.inner else {
@@ -674,9 +924,17 @@ impl ModelState for GraphModel {
 }
 
 impl MemoryPolicy for GraphModel {
+    fn uses_single_session_expert_plan(&self) -> bool {
+        match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => exec.uses_single_session_expert_plan(),
+            _ => false,
+        }
+    }
+
     fn expert_cache_stats(&self) -> Option<crate::experts::ExpertCacheStats> {
         match &self.backend {
             GraphBackend::Gemma4(exec) => exec.expert_cache_stats(),
+            GraphBackend::Qwen4Exp(exec) => exec.expert_cache_stats(),
             GraphBackend::Inkling2(exec) => exec.expert_cache_stats(),
             _ => None,
         }
@@ -685,6 +943,7 @@ impl MemoryPolicy for GraphModel {
     fn expert_cache_slots(&self) -> Option<usize> {
         match &self.backend {
             GraphBackend::Gemma4(exec) => exec.expert_cache_slots(),
+            GraphBackend::Qwen4Exp(exec) => exec.expert_cache_slots(),
             GraphBackend::Inkling2(exec) => exec.expert_cache_slots(),
             _ => None,
         }
@@ -698,6 +957,13 @@ impl MemoryPolicy for GraphModel {
         match &self.backend {
             GraphBackend::Qwen4Exp(exec) => exec.ngram_table_bytes(),
             _ => None,
+        }
+    }
+
+    fn warm_storage(&self, lock: bool) -> Result<u64> {
+        match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => exec.warm_storage(lock),
+            _ => Ok(0),
         }
     }
 
@@ -728,27 +994,45 @@ impl MemoryPolicy for GraphModel {
         }
     }
 
+    fn planned_memory(&self) -> Option<u64> {
+        match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => exec.planned_memory(),
+            _ => None,
+        }
+    }
+
     fn memory_limit(&self) -> Option<u64> {
         match &self.backend {
+            GraphBackend::Generic(graph) => graph.memory_limit(),
             GraphBackend::Gemma4(exec) => exec.memory_limit(),
             GraphBackend::Glimmer(exec) => exec.memory_limit(),
             GraphBackend::Glm53(exec) => exec.memory_limit(),
+            GraphBackend::Ds4(exec) => exec.memory_limit(),
             GraphBackend::Qwen4Exp(exec) => exec.memory_limit(),
             GraphBackend::Inkling2(exec) => exec.memory_limit(),
             #[cfg(target_os = "linux")]
             GraphBackend::Mistral5(exec) => exec.memory_limit(),
+        }
+    }
+
+    fn session_reserve(&self) -> Option<u64> {
+        match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => exec.session_reserve(),
             _ => None,
         }
     }
 
     fn acquire_reserve(&self) -> Option<u64> {
         match &self.backend {
+            GraphBackend::Generic(graph) => graph.acquire_reserve(),
             GraphBackend::Gemma4(exec) => exec.acquire_reserve(),
             GraphBackend::Glimmer(exec) => exec.acquire_reserve(),
             GraphBackend::Glm53(exec) => exec.acquire_reserve(),
+            GraphBackend::Ds4(exec) => exec.acquire_reserve(),
             GraphBackend::Qwen4Exp(exec) => exec.acquire_reserve(),
             GraphBackend::Inkling2(exec) => exec.acquire_reserve(),
-            _ => None,
+            #[cfg(target_os = "linux")]
+            GraphBackend::Mistral5(_) => None,
         }
     }
 
@@ -832,43 +1116,7 @@ impl MemoryPolicy for GraphModel {
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
         match &self.backend {
             GraphBackend::Generic(graph) => {
-                let kv = (capacity.max(1) as u64)
-                    .checked_mul(self.bytes_per_token() as u64)?;
-                let gdn = gdn_bytes_per_copy(graph);
-                let live_gdn_copies =
-                    if graph.has_dflash2() || graph.max_copy_drafts() > 0 {
-                        2u64
-                    } else {
-                        1u64
-                    };
-                let gdn_total = gdn
-                    .checked_mul(live_gdn_copies.saturating_add(checkpoints as u64))?;
-                let df_ring = match graph.dflash2_weights() {
-                    Some(df) => {
-                        let cfg = &df.config;
-                        let full_slots = if cfg.has_full_attention() {
-                            crate::dflash2::ring_slots_for_window(
-                                capacity.max(cfg.sliding_window),
-                            )
-                            .ok()?
-                        } else {
-                            cfg.ring_slots
-                        };
-                        let per_slot = 2u64
-                            .checked_mul(cfg.num_key_value_heads as u64)?
-                            .checked_mul(cfg.head_dim as u64)?
-                            .checked_mul(2)?;
-                        cfg.layer_sliding_window.iter().try_fold(0u64, |acc, w| {
-                            let slots =
-                                if w.is_some() { cfg.ring_slots } else { full_slots };
-                            acc.checked_add(per_slot.checked_mul(slots as u64)?)
-                        })?
-                    }
-                    None => 0,
-                };
-                let df_total =
-                    df_ring.checked_mul(1u64.saturating_add(checkpoints as u64))?;
-                kv.checked_add(gdn_total)?.checked_add(df_total)
+                Some(graph.session_bytes_for(capacity, checkpoints))
             }
             GraphBackend::Gemma4(exec) => {
                 Some(exec.session_bytes(capacity, checkpoints) as u64)
@@ -899,19 +1147,10 @@ impl MemoryPolicy for GraphModel {
 impl Persistence for GraphModel {
     fn persistence_format(&self) -> Option<String> {
         match &self.backend {
-            GraphBackend::Generic(graph) => (!graph.has_dflash2()).then(|| {
-                checkpoint::tag(
-                    "graph_ir",
-                    graph.checkpoint_id(),
-                    (
-                        graph.spec_hash(),
-                        graph.spec.arch_family.as_str(),
-                        graph.spec.dims.num_layers,
-                        &graph.kv_shapes,
-                        &graph.gdn_shapes,
-                    ),
-                )
-            }),
+            GraphBackend::Generic(graph) => graph.persistence_format_for(
+                graph.spec.arch_family.as_str(),
+                KvFormat::Bf16,
+            ),
             GraphBackend::Gemma4(exec) => exec.persistence_format(),
             GraphBackend::Glimmer(exec) => exec.persistence_format(),
             GraphBackend::Glm53(exec) => exec.persistence_format_opt(),
@@ -934,9 +1173,46 @@ impl Persistence for GraphModel {
     ) -> Result<GraphSnapshot> {
         let inner = match &self.backend {
             GraphBackend::Generic(graph) => {
+                ensure!(
+                    !graph.has_dflash2(),
+                    "graph_ir DFlash2 state cannot be persisted"
+                );
                 let plans = graph.state_plans();
-                let core = UnifiedState::read_snapshot(ctx, &plans, self.max_seq, r)?;
-                GraphSnapshotInner::Generic { core, dflash2: None }
+                if graph.has_mtp() {
+                    let core_len =
+                        generic_snapshot_bytes(&plans, graph.cached_states())?;
+                    let core = UnifiedState::read_snapshot_with_mode(
+                        ctx,
+                        &plans,
+                        self.max_seq,
+                        graph.cached_states(),
+                        &mut (&mut *r).take(core_len),
+                    )?;
+                    let mut pending =
+                        vec![0u8; graph.spec.dims.hidden_size * DType::F32.size()];
+                    r.read_exact(&mut pending)?;
+                    crate::engine::expect_layout_end(r, "snapshot")?;
+                    GraphSnapshotInner::Generic {
+                        core,
+                        dflash2: None,
+                        mtp: None,
+                        mtp_pending: Some(pending),
+                    }
+                } else {
+                    let core = UnifiedState::read_snapshot_with_mode(
+                        ctx,
+                        &plans,
+                        self.max_seq,
+                        graph.cached_states(),
+                        r,
+                    )?;
+                    GraphSnapshotInner::Generic {
+                        core,
+                        dflash2: None,
+                        mtp: None,
+                        mtp_pending: None,
+                    }
+                }
             }
             GraphBackend::Gemma4(exec) => {
                 GraphSnapshotInner::Gemma4(exec.read_snapshot(ctx, r)?)
@@ -1094,6 +1370,20 @@ impl Speculation for GraphModel {
         from_copy: bool,
     ) {
         match (&self.backend, &mut state.inner) {
+            (GraphBackend::Generic(_), GraphStateInner::Generic { core, spec }) => {
+                let verified = if spec.last_verified_dflash2() {
+                    crate::spec::control::DrafterKind::DFlash2
+                } else {
+                    crate::spec::control::DrafterKind::Mtp
+                };
+                let pos = core.pos();
+                if let Some(hybrid) = spec.hybrid_mut() {
+                    hybrid.observe(
+                        pos, verified, max_drafts, proposed, accepted, step_ms,
+                        from_copy,
+                    );
+                }
+            }
             (GraphBackend::Glm53(exec), GraphStateInner::Glm53(st)) => {
                 exec.observe_spec_step(
                     st, max_drafts, proposed, accepted, step_ms, from_copy,
@@ -1192,17 +1482,24 @@ impl Speculation for GraphModel {
             (
                 GraphBackend::Generic(graph),
                 GraphStateInner::Generic { core: st, spec },
-                GraphScratchInner::Generic { spec: spec_sc, .. },
-            ) => graph.draft_initial(
-                ctx,
-                spec,
-                spec_sc.get_mut(),
-                st.pos(),
-                self.max_seq,
-                first,
-                drafts,
-                params,
-            ),
+                GraphScratchInner::Generic { core, exec, spec: spec_sc },
+            ) => {
+                let exec = exec.get_mut();
+                exec.ensure_splits(ctx, graph, st.capacity())?;
+                graph.draft_initial_with_exec(
+                    ctx,
+                    exec,
+                    &core.sampler,
+                    spec,
+                    spec_sc.get_mut(),
+                    st.pos(),
+                    self.max_seq,
+                    first,
+                    drafts,
+                    params,
+                    step0,
+                )
+            }
             (
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
@@ -1407,18 +1704,23 @@ impl Speculation for GraphModel {
             (
                 GraphBackend::Generic(graph),
                 GraphStateInner::Generic { core: st, spec },
-                GraphScratchInner::Generic { core, spec: spec_sc, .. },
-            ) => graph.finish_speculation(
-                ctx,
-                st,
-                self.max_seq,
-                &core.sampler,
-                spec,
-                spec_sc.get_mut(),
-                accepted,
-                propose,
-                draft,
-            ),
+                GraphScratchInner::Generic { core, exec, spec: spec_sc },
+            ) => {
+                let exec = exec.get_mut();
+                exec.ensure_splits(ctx, graph, st.capacity())?;
+                graph.finish_speculation_with_exec(
+                    ctx,
+                    st,
+                    self.max_seq,
+                    exec,
+                    &core.sampler,
+                    spec,
+                    spec_sc.get_mut(),
+                    accepted,
+                    propose,
+                    draft,
+                )
+            }
             (
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
@@ -1460,32 +1762,6 @@ impl Speculation for GraphModel {
             ),
         }
     }
-}
-
-fn gdn_bytes_per_copy(graph: &LoadedGraph) -> u64 {
-    graph
-        .gdn_shapes
-        .iter()
-        .map(|&(qkv_dim, conv_kernel, v_heads, head_dim)| {
-            let conv_len = conv_kernel.saturating_sub(1).max(1) as u64;
-            let state = (v_heads as u64)
-                .saturating_mul(head_dim as u64)
-                .saturating_mul(head_dim as u64)
-                .saturating_mul(DType::F32.size() as u64);
-            let conv = (qkv_dim as u64)
-                .saturating_mul(conv_len)
-                .saturating_mul(DType::F32.size() as u64);
-            let conv_bf16 =
-                if head_dim == crate::kernels::gdn::GDN_HEAD_DIM && conv_kernel == 4 {
-                    (qkv_dim as u64)
-                        .saturating_mul(3)
-                        .saturating_mul(DType::BF16.size() as u64)
-                } else {
-                    0
-                };
-            state.saturating_add(conv).saturating_add(conv_bf16)
-        })
-        .sum()
 }
 
 impl GraphModel {
@@ -1535,9 +1811,123 @@ impl GraphModel {
                 let spec_sc = spec_sc.get_mut();
                 exec.ensure_splits(ctx, graph, st.capacity())?;
                 let chunk_cap = self.prefill_chunk.min(exec.max_m());
+                let logits_view = core.logits.view(0, &[1, vocab])?;
+                if graph.has_mtp() {
+                    if let Some(d) = draw {
+                        if tokens.len() > 1 {
+                            let prefix = &tokens[..tokens.len() - 1];
+                            let mut fed = 0usize;
+                            while fed < prefix.len() {
+                                let chunk_len = (prefix.len() - fed).min(chunk_cap);
+                                fed += graph.prefill_mtp(
+                                    ctx,
+                                    st,
+                                    exec,
+                                    &logits_view,
+                                    spec_state,
+                                    spec_sc,
+                                    &prefix[fed..fed + chunk_len],
+                                    &|| false,
+                                )?;
+                            }
+                        }
+                        let last_tok = tokens[tokens.len() - 1];
+                        let pos0 = st.pos();
+                        let h = graph.spec.dims.hidden_size;
+                        spec_state.note_input(pos0, &[last_tok]);
+                        spec_state.ensure_capacity(ctx, graph, pos0 + 1, pos0)?;
+                        let m = spec_state.mtp_state().context("missing MTP state")?;
+                        spec_sc
+                            .mtp_hbuf()
+                            .view(0, &[h])?
+                            .write_bytes(m.pending_h.contents())?;
+                        let tok_v = spec_sc.tokens.view(0, &[1])?;
+                        tok_v.write_bytes(bytemuck::cast_slice(&[last_tok]))?;
+                        let df_aux = spec_sc
+                            .dflash2_aux_prefill()
+                            .map(|t| (t, 0usize, 1usize));
+                        let mut pass = None;
+                        let runs = [SessionRun { state: st, pos: pos0, len: 1 }];
+                        graph.forward_layout_pass_with_mtp(
+                            ctx,
+                            &mut pass,
+                            None,
+                            &runs,
+                            exec,
+                            None,
+                            Some(&[last_tok]),
+                            &logits_view,
+                            LogitsMode::Last,
+                            None,
+                            df_aux,
+                            None,
+                            Some(spec_sc.mtp_hidden_norm()),
+                        )?;
+                        if graph.has_dflash2() {
+                            let p = open_pass(ctx, &mut pass)?;
+                            graph.materialize_dflash2_prefill(
+                                ctx, p, spec_state, spec_sc, pos0, 1,
+                            )?;
+                        }
+                        let ms = spec_state.mtp_state().context("missing MTP state")?;
+                        graph.encode_mtp_prompt(
+                            ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0, 1,
+                        )?;
+                        let p = open_pass(ctx, &mut pass)?;
+                        sample_f32(
+                            ctx,
+                            p,
+                            &core.logits,
+                            &core.sampler,
+                            d.params,
+                            d.step,
+                            &core.next_token.view(0, &[1])?,
+                        )?;
+                        flush_pass(&mut pass)?;
+                        if let Some(ms) = spec_state.mtp_state_mut() {
+                            let last_bf = spec_sc.mtp_hidden_norm().view(0, &[h])?;
+                            let last_f32: Vec<f32> =
+                                bytemuck::cast_slice::<u8, half::bf16>(
+                                    last_bf.contents(),
+                                )
+                                .iter()
+                                .map(|v| v.to_f32())
+                                .collect();
+                            ms.pending_h
+                                .write_bytes(bytemuck::cast_slice(&last_f32))?;
+                            ms.pos = pos0 + 1;
+                        }
+                        if let Some(hybrid) = spec_state.hybrid_mut() {
+                            hybrid.reset_for_generation();
+                        }
+                        st.advance(1);
+                        return Ok(tokens.len());
+                    }
+                    let mut fed = 0usize;
+                    while fed < tokens.len() {
+                        if fed > 0 && stop() {
+                            break;
+                        }
+                        let chunk_len = (tokens.len() - fed).min(chunk_cap);
+                        let n = graph.prefill_mtp(
+                            ctx,
+                            st,
+                            exec,
+                            &logits_view,
+                            spec_state,
+                            spec_sc,
+                            &tokens[fed..fed + chunk_len],
+                            stop,
+                        )?;
+                        fed += n;
+                        if n < chunk_len {
+                            break;
+                        }
+                    }
+                    return Ok(fed);
+                }
                 prefill::chunks(tokens, chunk_cap, stop, |part, last| {
                     let need_logits = last && draw.is_some();
-                    let logits_view = core.logits.view(0, &[1, vocab])?;
                     let mut pass = None;
                     let mut pending = std::collections::VecDeque::new();
                     if graph.has_dflash2() {
@@ -1969,7 +2359,9 @@ impl rows::DeviceGraph for GraphModel {
                 let df_aux =
                     spec_sc.dflash2_aux_prefill().map(|t| (t, 0usize, layout.len()));
                 let mut pass = Some(ctx.begin_concurrent()?);
-                graph.forward_layout_pass_with_spec(
+                let mtp_hidden_out =
+                    graph.has_mtp().then_some(spec_sc.mtp_hidden_norm());
+                graph.forward_layout_pass_with_mtp(
                     ctx,
                     &mut pass,
                     None,
@@ -1982,12 +2374,15 @@ impl rows::DeviceGraph for GraphModel {
                     None,
                     df_aux,
                     None,
+                    mtp_hidden_out,
                 )?;
-                let p = pass.context("GPU batch pass unexpectedly flushed")?;
                 if graph.has_dflash2() {
+                    let p = pass
+                        .as_ref()
+                        .context("GPU batch pass unexpectedly flushed")?;
                     graph.materialize_dflash2_rows(
                         ctx,
-                        &p,
+                        p,
                         &spec_sc,
                         true,
                         layout.len(),
@@ -2010,7 +2405,27 @@ impl rows::DeviceGraph for GraphModel {
                         },
                     )?;
                 }
-                Ok(p)
+                if graph.has_mtp() {
+                    let mut mtp_states = Vec::with_capacity(runs.len());
+                    for r in layout.runs() {
+                        let GraphStateInner::Generic { spec: st_spec, .. } =
+                            &r.state.inner
+                        else {
+                            bail!("graph_ir encode_batch state backend mismatch");
+                        };
+                        mtp_states.push(st_spec.mtp_state());
+                    }
+                    graph.encode_mtp_sessions(
+                        ctx,
+                        &mut pass,
+                        &runs,
+                        &mtp_states,
+                        &exec.borrow(),
+                        &spec_sc,
+                        ids,
+                    )?;
+                }
+                pass.context("GPU batch pass unexpectedly flushed")
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
                 let sessions = matches!(
@@ -2108,7 +2523,10 @@ impl rows::DeviceGraph for GraphModel {
 
 impl Scheduling for GraphModel {
     fn supports_parking(&self) -> bool {
-        matches!(self.backend, GraphBackend::Qwen4Exp(_))
+        match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => !exec.uses_adaptive_decode(),
+            _ => false,
+        }
     }
 
     fn encode_parked_step<'a>(
@@ -2164,7 +2582,11 @@ impl Scheduling for GraphModel {
 
     fn release_parked(&self, scratch: &GraphScratch) -> Result<()> {
         match &scratch.inner {
-            GraphScratchInner::Qwen4Exp(b) => b.scratch.sync.release(),
+            GraphScratchInner::Qwen4Exp(b) => {
+                let r1 = b.scratch.sync.release();
+                let r2 = b.sync.release();
+                r1.and(r2)
+            }
             _ => Ok(()),
         }
     }
@@ -2180,7 +2602,9 @@ impl Scheduling for GraphModel {
             return 0;
         }
         match &self.backend {
-            GraphBackend::Generic(_) => self.verify_batch_rows,
+            GraphBackend::Generic(graph) => {
+                graph.max_batch_rows().min(self.verify_batch_rows)
+            }
             GraphBackend::Gemma4(exec) => exec.max_batch_rows(),
             GraphBackend::Glimmer(exec) => exec.max_batch_rows(),
             GraphBackend::Glm53(exec) => exec.max_batch_rows(),
@@ -2194,6 +2618,7 @@ impl Scheduling for GraphModel {
 
     fn supports_speculation_turns(&self) -> bool {
         match &self.backend {
+            GraphBackend::Generic(graph) => graph.has_drafter(),
             GraphBackend::Glimmer(exec) => exec.supports_speculation_turns(),
             _ => false,
         }
@@ -2204,11 +2629,17 @@ impl Scheduling for GraphModel {
             return 0;
         }
         match (&self.backend, &sc.inner) {
-            (GraphBackend::Generic(graph), GraphScratchInner::Generic { spec, .. }) => {
-                if graph.max_copy_drafts() == 0 {
+            (
+                GraphBackend::Generic(graph),
+                GraphScratchInner::Generic { core, spec, .. },
+            ) => {
+                if graph.memory_limit().is_some() || graph.max_copy_drafts() == 0 {
                     0
                 } else {
-                    spec.borrow().verify_rows.min(self.verify_batch_rows)
+                    core.batch_draws
+                        .numel()
+                        .min(spec.borrow().verify_rows)
+                        .min(self.verify_batch_rows)
                 }
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
@@ -2233,11 +2664,17 @@ impl Scheduling for GraphModel {
             return 0;
         }
         match (&self.backend, &sc.inner) {
-            (GraphBackend::Generic(graph), GraphScratchInner::Generic { spec, .. }) => {
-                if graph.max_copy_drafts() == 0 {
+            (
+                GraphBackend::Generic(graph),
+                GraphScratchInner::Generic { core, spec, .. },
+            ) => {
+                if graph.memory_limit().is_some() || graph.max_copy_drafts() == 0 {
                     0
                 } else {
-                    spec.borrow().verify_rows.min(self.verify_batch_rows)
+                    core.batch_draws
+                        .numel()
+                        .min(spec.borrow().verify_rows)
+                        .min(self.verify_batch_rows)
                 }
             }
             (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
@@ -2259,7 +2696,7 @@ impl Scheduling for GraphModel {
 
     fn max_verify_block_drafts(&self) -> usize {
         match &self.backend {
-            GraphBackend::Generic(graph) => graph.max_copy_drafts(),
+            GraphBackend::Generic(graph) => graph.max_verify_block_drafts(),
             GraphBackend::Gemma4(exec) => exec.max_verify_block_drafts(),
             GraphBackend::Glimmer(exec) => exec.max_verify_block_drafts(),
             GraphBackend::Ds4(exec) => exec.max_verify_block_drafts(),
@@ -2284,8 +2721,14 @@ impl Scheduling for GraphModel {
                     .max_batch_rows()
                     .min(crate::engine::scheduling::DEFAULT_MAX_BATCH);
                 let n: usize = blocks.iter().map(|b| 1 + b.drafts.len()).sum();
-                let max_rows = if self.gpu_batch && graph.max_copy_drafts() > 0 {
-                    spec.borrow().verify_rows.min(self.verify_batch_rows)
+                let max_rows = if self.gpu_batch
+                    && graph.memory_limit().is_none()
+                    && graph.max_copy_drafts() > 0
+                {
+                    core.batch_draws
+                        .numel()
+                        .min(spec.borrow().verify_rows)
+                        .min(self.verify_batch_rows)
                 } else {
                     0
                 };
@@ -2318,7 +2761,8 @@ impl Scheduling for GraphModel {
                     ensure!(
                         pos > 0
                             && capacity.saturating_sub(pos) > b.drafts.len()
-                            && b.drafts.len() <= graph.max_copy_drafts(),
+                            && b.drafts.len() <= graph.max_copy_drafts()
+                            && b.drafts.len() <= graph.max_verify_block_drafts(),
                         "verification block {i} exceeds available rows"
                     );
                     last_slot = last_slot.max(row.slot);
@@ -2571,11 +3015,11 @@ impl Scheduling for GraphModel {
                 else {
                     unreachable!()
                 };
-                st_spec.clear_last_drafts();
                 spec.borrow_mut().clear_copy_drafts();
-                graph.finish_verify_block(
+                graph.finish_verify_block_with_mtp(
                     ctx,
                     st,
+                    st_spec,
                     &spec.borrow(),
                     offset,
                     draws.len(),
@@ -2857,15 +3301,8 @@ impl Scheduling for GraphModel {
             return None;
         }
         match &self.backend {
-            GraphBackend::Generic(_) => {
-                // `GraphState::ensure_capacity` doubles up to `self.max_seq`,
-                // and during growth both old and new KV allocations coexist
-                // briefly. Reserve for the doubled peak capacity, matching the
-                // standalone executors' rotation reserve.
-                let peak_cap =
-                    max_seq.saturating_add(2).saturating_mul(2).min(self.max_seq);
-                self.session_bytes(peak_cap, checkpoints)
-                    .and_then(|b| usize::try_from(b).ok())
+            GraphBackend::Generic(graph) => {
+                graph.rotation_reserve(max_seq, checkpoints)
             }
             GraphBackend::Gemma4(exec) => {
                 Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
@@ -3001,9 +3438,12 @@ impl Scheduling for GraphModel {
                     "deepseek4 graph_ir uses pipelined GPU decode (encode_decode_step)"
                 )
             }
-            (GraphBackend::Qwen4Exp(_), _) => {
-                bail!(
-                    "qwen4exp graph_ir uses pipelined GPU decode (encode_decode_step)"
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                let GraphStateInner::Qwen4Exp(st) = &mut state.inner else {
+                    bail!("graph_ir backend/state/scratch mismatch during decode step");
+                };
+                exec.run_adaptive_decode_step(
+                    ctx, st, b, _slot_in, slot_out, token, draw,
                 )
             }
             (GraphBackend::Inkling2(_), _) => {
@@ -3107,9 +3547,12 @@ impl GraphModel {
     }
 
     fn from_graph(ctx: &MetalContext, graph: LoadedGraph, max_seq: usize) -> Self {
+        let max_seq = graph.context_cap().min(max_seq).clamp(1, STD_KERNEL_CONTEXT);
         let gpu_decode = graph.is_fully_gpu_for_rows(ctx, 1);
         let default_batch = crate::engine::scheduling::DEFAULT_MAX_BATCH;
-        let gpu_batch = gpu_decode && graph.is_fully_gpu_for_rows(ctx, default_batch);
+        let gpu_batch = gpu_decode
+            && graph.max_batch_rows() > 0
+            && graph.is_fully_gpu_for_rows(ctx, default_batch);
         let verify_batch_rows = if gpu_batch {
             (default_batch..=MAX_BATCH_ROWS)
                 .rev()
@@ -3195,13 +3638,14 @@ impl GraphModel {
     fn from_qwen4exp(exec: Qwen4ExpGraphExec, spec: ModelGraphSpec) -> Self {
         let max_seq = exec.context_cap();
         let prefill_chunk = exec.prefill_chunk();
+        let gpu_decode = !exec.uses_adaptive_decode();
         let gpu_batch = exec.max_batch_rows() > 0;
         Self {
             backend: GraphBackend::Qwen4Exp(exec),
             spec,
             max_seq,
             prefill_chunk,
-            gpu_decode: true,
+            gpu_decode,
             gpu_batch,
             verify_batch_rows: 0,
         }
@@ -3245,7 +3689,23 @@ impl GraphModel {
         spec: ModelGraphSpec,
         options: &LoadOptions,
     ) -> Result<Self> {
-        let max_seq = spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
+        let is_qwen4 = matches!(
+            spec.arch_family.as_str(),
+            crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe"
+        );
+        if !is_qwen4 {
+            ensure!(
+                options.loop_sidecar.is_none(),
+                "--loop-sidecar is only supported for Qwen4 checkpoints"
+            );
+        }
+        let max_seq = if spec.arch_family == crate::glimmer::ARCH {
+            spec.dims
+                .max_position_embeddings
+                .clamp(1, crate::graph_ir::glimmer_exec::CONTEXT)
+        } else {
+            spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT)
+        };
         match spec.arch_family.as_str() {
             crate::gemma4::config::ARCH => {
                 let gguf = Gguf::open(gguf_path)?;
@@ -3295,13 +3755,9 @@ impl GraphModel {
                     ctx,
                     gguf_path,
                     spec,
-                    &graph_load_options(options),
+                    &graph_load_options(Some(gguf_path), options),
                 )?;
-                let max_seq = graph
-                    .spec
-                    .dims
-                    .max_position_embeddings
-                    .clamp(1, Self::KERNEL_CONTEXT);
+                let max_seq = graph.context_cap().clamp(1, STD_KERNEL_CONTEXT);
                 Ok(Self::from_graph(ctx, graph, max_seq))
             }
         }
@@ -3346,9 +3802,13 @@ impl GraphModel {
         if !graph_path.is_file() {
             #[cfg(target_os = "linux")]
             if crate::mistral5::candidate(dir) {
+                ensure!(
+                    options.loop_sidecar.is_none(),
+                    "--loop-sidecar is only supported for Qwen4 checkpoints"
+                );
                 let spec = presets::mistral5_nano_spec();
                 let max_seq =
-                    spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
+                    spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT);
                 let exec = Mistral5GraphExec::load_dir_with_options(
                     ctx, dir, &spec, max_seq, options,
                 )?;
@@ -3367,25 +3827,33 @@ impl GraphModel {
                     .and_then(serde_json::Value::as_str);
                 match model_type {
                     Some("glm5_next") => {
+                        ensure!(
+                            options.loop_sidecar.is_none(),
+                            "--loop-sidecar is only supported for Qwen4 checkpoints"
+                        );
                         let cfg = crate::glm53::config::Config::from_config_json(&val)?;
                         let spec = presets::glm53_spec_from_config(&cfg);
                         let max_seq = spec
                             .dims
                             .max_position_embeddings
-                            .clamp(1, Self::KERNEL_CONTEXT);
+                            .clamp(1, STD_KERNEL_CONTEXT);
                         let exec = Glm53GraphExec::load_mlx_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
                         return Ok(Self::from_glm53(exec, spec));
                     }
                     Some("deepseek_v4") => {
+                        ensure!(
+                            options.loop_sidecar.is_none(),
+                            "--loop-sidecar is only supported for Qwen4 checkpoints"
+                        );
                         let cfg =
                             crate::deepseek4::config::Config::from_config_json(&val)?;
                         let spec = presets::deepseek4_spec_from_config(&cfg);
                         let max_seq = spec
                             .dims
                             .max_position_embeddings
-                            .clamp(1, Self::KERNEL_CONTEXT);
+                            .clamp(1, STD_KERNEL_CONTEXT);
                         let exec = Ds4GraphExec::load_mlx_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
@@ -3400,7 +3868,7 @@ impl GraphModel {
                         let max_seq = spec
                             .dims
                             .max_position_embeddings
-                            .clamp(1, Self::KERNEL_CONTEXT);
+                            .clamp(1, STD_KERNEL_CONTEXT);
                         let exec = Qwen4ExpGraphExec::load_dir_for_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
@@ -3413,28 +3881,36 @@ impl GraphModel {
                         | "qwen3_5_text"
                         | "qwen3_5_moe",
                     ) if crate::qwen36::mlx::is_mlx_dir(dir) => {
+                        ensure!(
+                            options.loop_sidecar.is_none(),
+                            "--loop-sidecar is only supported for Qwen4 checkpoints"
+                        );
                         let spec = presets::qwen36_mlx_spec_from_dir(dir)?;
                         let max_seq = spec
                             .dims
                             .max_position_embeddings
-                            .clamp(1, Self::KERNEL_CONTEXT);
+                            .clamp(1, STD_KERNEL_CONTEXT);
                         let graph = LoadedGraph::load_mlx_with_options(
                             ctx,
                             dir,
                             spec,
-                            &graph_load_options(options),
+                            &graph_load_options(Some(dir), options),
                         )?;
                         return Ok(Self::from_graph(ctx, graph, max_seq));
                     }
                     Some(crate::gemma4::config::ARCH | "gemma4_text")
                         if crate::gemma4::mlx::is_mlx_dir(dir) =>
                     {
+                        ensure!(
+                            options.loop_sidecar.is_none(),
+                            "--loop-sidecar is only supported for Qwen4 checkpoints"
+                        );
                         let cfg = crate::gemma4::config::Config::from_hf_dir(dir)?;
                         let spec = presets::gemma4_spec_from_config(&cfg);
                         let max_seq = spec
                             .dims
                             .max_position_embeddings
-                            .clamp(1, Self::KERNEL_CONTEXT);
+                            .clamp(1, STD_KERNEL_CONTEXT);
                         let exec = Gemma4GraphExec::load_mlx_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
@@ -3444,12 +3920,16 @@ impl GraphModel {
                         crate::inkling2::config::ARCH_LOOP
                         | crate::inkling2::config::ARCH_PLAIN,
                     ) => {
+                        ensure!(
+                            options.loop_sidecar.is_none(),
+                            "--loop-sidecar is only supported for Qwen4 checkpoints"
+                        );
                         let cfg = crate::inkling2::config::Config::from_hf_dir(dir)?;
                         let spec = presets::inkling2_spec_from_config(&cfg);
                         let max_seq = spec
                             .dims
                             .max_position_embeddings
-                            .clamp(1, Self::KERNEL_CONTEXT);
+                            .clamp(1, STD_KERNEL_CONTEXT);
                         let exec = Inkling2GraphExec::load_dir_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
@@ -3473,11 +3953,29 @@ impl GraphModel {
                     report.to_repair_prompt()
                 )
             })?;
-            let max_seq = validated
-                .spec
-                .dims
-                .max_position_embeddings
-                .clamp(1, Self::KERNEL_CONTEXT);
+            let is_qwen4 = matches!(
+                validated.spec.arch_family.as_str(),
+                crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe"
+            );
+            if !is_qwen4 {
+                ensure!(
+                    options.loop_sidecar.is_none(),
+                    "--loop-sidecar is only supported for Qwen4 checkpoints"
+                );
+            }
+            let max_seq = if validated.spec.arch_family == crate::glimmer::ARCH {
+                validated
+                    .spec
+                    .dims
+                    .max_position_embeddings
+                    .clamp(1, crate::graph_ir::glimmer_exec::CONTEXT)
+            } else {
+                validated
+                    .spec
+                    .dims
+                    .max_position_embeddings
+                    .clamp(1, STD_KERNEL_CONTEXT)
+            };
             return match validated.spec.arch_family.as_str() {
                 crate::gemma4::config::ARCH => {
                     let exec = Gemma4GraphExec::load_gguf_with_options(
@@ -3545,12 +4043,16 @@ impl GraphModel {
                         ctx,
                         &gguf_path,
                         validated.spec,
-                        &graph_load_options(options),
+                        &graph_load_options(Some(&gguf_path), options),
                     )?;
                     Ok(Self::from_graph(ctx, graph, max_seq))
                 }
             };
         }
+        ensure!(
+            options.loop_sidecar.is_none(),
+            "--loop-sidecar is only supported for Qwen4 checkpoints"
+        );
         let ckpt = Checkpoint::open(dir)?;
         let validated = validate_spec(&spec, &ckpt).map_err(|report| {
             anyhow::anyhow!(
@@ -3560,17 +4062,21 @@ impl GraphModel {
             )
         })?;
         let max_seq =
-            validated.spec.dims.max_position_embeddings.clamp(1, Self::KERNEL_CONTEXT);
+            validated.spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT);
         let graph = LoadedGraph::load(ctx, ckpt, &validated.spec)?;
         Ok(Self::from_graph(ctx, graph, max_seq))
     }
 }
 
-fn graph_load_options(options: &LoadOptions) -> GraphLoadOptions {
+fn graph_load_options(path: Option<&Path>, options: &LoadOptions) -> GraphLoadOptions {
     GraphLoadOptions {
         dflash2: options.dflash2.clone(),
         draft_depth: options.mtp_drafts,
-        constrained_memory: options.memory_limit.is_some(),
+        memory_limit: options.memory_limit,
+        session_checkpoints: options.session_checkpoints,
+        cached_states: options.cached_states,
+        mtp_drafts: options.mtp_drafts,
+        source_path: path.map(Path::to_path_buf),
         enable_ane: true,
     }
 }
@@ -3587,6 +4093,90 @@ fn find_single_gguf(dir: &Path) -> Option<std::path::PathBuf> {
 
 impl LanguageModel for GraphModel {
     const MODEL_ID: &'static str = ARCH;
+    const KERNEL_CONTEXT: usize = crate::graph_ir::glimmer_exec::CONTEXT;
+
+    fn served_id(path: &Path) -> &'static str {
+        if path.is_dir() {
+            if path.join("lily-graph.json").is_file() {
+                return Self::MODEL_ID;
+            }
+            if crate::mistral5::candidate(path) {
+                return "mistral-5-nano";
+            }
+            if crate::gemma4::mlx::is_mlx_dir(path) {
+                return match crate::gemma4::mlx::parse_hf_dir(path) {
+                    Ok(hf) => gemma4_served_id_of(
+                        "",
+                        hf.cfg.ple_dim as u64,
+                        hf.cfg.n_layer as u64,
+                    ),
+                    Err(_) => "gemma-4-26b-a4b",
+                };
+            }
+            if crate::qwen36::mlx::is_mlx_dir(path) {
+                return crate::qwen36::mlx::served_id(path);
+            }
+            if crate::glm53::mlx::is_mlx_dir(path) {
+                return "glm-5.3-flash";
+            }
+            if crate::deepseek4::mlx::is_mlx_dir(path) {
+                return "deepseek-v4-flash";
+            }
+            let cfg_path = path.join("config.json");
+            if cfg_path.is_file()
+                && let Ok(bytes) = std::fs::read(&cfg_path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                let model_type = val
+                    .get("model_type")
+                    .or_else(|| {
+                        val.get("text_config").and_then(|t| t.get("model_type"))
+                    })
+                    .and_then(serde_json::Value::as_str);
+                match model_type {
+                    Some(
+                        crate::inkling2::config::ARCH_LOOP
+                        | crate::inkling2::config::ARCH_PLAIN,
+                    ) => return "inkling-2-mini",
+                    Some("qwen4_exp" | "qwen4_moe") => return "Qwen3.8-Flash-Next",
+                    _ => {}
+                }
+            }
+            return Self::MODEL_ID;
+        }
+        let Ok(g) = Gguf::open(path) else {
+            return Self::MODEL_ID;
+        };
+        match g.architecture().ok() {
+            Some(crate::qwen36::config::ARCH_DENSE) => {
+                qwen35_served_id(g.str("general.name").unwrap_or("qwen3.5"))
+            }
+            Some(crate::qwen36::config::ARCH) => "qwen3.6-35b-a3b",
+            Some(crate::gemma4::config::ARCH) => gemma4_served_id_of(
+                g.str("general.name").unwrap_or(""),
+                g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0),
+                g.u64("gemma4.block_count").unwrap_or(0),
+            ),
+            Some(crate::glimmer::ARCH) => "muse-glimmer-1.5-30b",
+            Some(crate::glm53::config::ARCH) => "glm-5.3-flash",
+            Some(crate::deepseek4::config::ARCH) => "deepseek-v4-flash",
+            Some(crate::qwen4exp::gguf::ARCH) => {
+                if g.get("qwen4exp.embedding_length")
+                    .and_then(crate::gguf::Value::as_u64)
+                    == Some(2048)
+                {
+                    "qwen4-35b-a3b"
+                } else {
+                    "Qwen3.8-Flash-Next"
+                }
+            }
+            Some(
+                crate::inkling2::config::ARCH_LOOP
+                | crate::inkling2::config::ARCH_PLAIN,
+            ) => "inkling-2-mini",
+            _ => Self::MODEL_ID,
+        }
+    }
 
     fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
         match g.architecture()? {
@@ -3655,8 +4245,9 @@ impl LanguageModel for GraphModel {
         let inner = match &self.backend {
             GraphBackend::Generic(graph) => {
                 let plans = graph.state_plans();
-                let core = UnifiedState::new(ctx, &plans, cap, self.max_seq, false)?;
-                let spec = GraphSpecState::new(ctx, graph)?;
+                let mut core = UnifiedState::new(ctx, &plans, cap, self.max_seq, false)?;
+                core.set_cached_states(graph.cached_states());
+                let spec = GraphSpecState::new_with_capacity(ctx, graph, cap)?;
                 GraphStateInner::Generic { core, spec }
             }
             GraphBackend::Gemma4(exec) => {

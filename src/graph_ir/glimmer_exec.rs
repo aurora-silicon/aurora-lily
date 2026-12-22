@@ -75,7 +75,8 @@ const CANONICAL_NKV: usize = 2;
 const CANONICAL_HD: usize = 128;
 const CANONICAL_LAYERS: usize = 52;
 const CANONICAL_WINDOW: usize = 2048;
-const CANONICAL_CONTEXT: usize = 1 << 20;
+pub(crate) const CONTEXT: usize = 1 << 20;
+const CANONICAL_CONTEXT: usize = CONTEXT;
 
 const PREFILL_CHUNK: usize = 512;
 const VERIFY: usize = 16;
@@ -1732,7 +1733,11 @@ impl GlimmerGraphExec {
                         ring_slots: self.ring_slots,
                     }
                 } else {
-                    LayerStatePlan::RowMajorKv { kv_dim: self.kv_dim, dtype: DType::F16 }
+                    LayerStatePlan::RowMajorKv {
+                        k_dim: self.kv_dim,
+                        v_dim: self.kv_dim,
+                        dtype: DType::F16,
+                    }
                 }
             })
             .collect()

@@ -556,8 +556,7 @@ fn session_peak_bytes(
     support: usize,
 ) -> Option<u64> {
     let live = session_size(cfg, capacity, checkpoints, support)?;
-    let scores = (capacity as u64 / 4 + 1).checked_mul(4 * PREFILL_CHUNK as u64)?;
-    live.checked_add(scores)
+    crate::engine::memory::compressed_peak(live, capacity, PREFILL_CHUNK)
 }
 
 /// Builds the monotonic 4-cut layer ranges covering `0..n_layers` (for
@@ -1071,6 +1070,7 @@ impl<'a> ExecLayout<'a> {
 pub(crate) struct Ds4GraphExec {
     cfg: Config,
     checkpoint_id: String,
+    fit: Option<crate::engine::memory::SessionFit>,
     mapped: Option<Mapped>,
     extra_buffers: Vec<Buffer>,
     stop_ids: Vec<u32>,
@@ -1353,6 +1353,7 @@ impl Ds4GraphExec {
         let mut exec = Self {
             cfg,
             checkpoint_id,
+            fit: None,
             mapped: Some(mapped),
             extra_buffers: Vec::new(),
             stop_ids,
@@ -1378,6 +1379,7 @@ impl Ds4GraphExec {
             exec.verify_max_rows = verify_rows_for(wide_ok);
             eprintln!("DSpark drafter: {}", support.display());
         }
+        exec.fit = exec.compute_session_fit(ctx, options)?;
         Ok(exec)
     }
 
@@ -1670,6 +1672,7 @@ impl Ds4GraphExec {
         let mut exec = Self {
             cfg,
             checkpoint_id,
+            fit: None,
             mapped: None,
             extra_buffers: r.buffers,
             stop_ids,
@@ -1693,6 +1696,7 @@ impl Ds4GraphExec {
             exec.verify_max_rows = verify_rows_for(wide_ok);
             eprintln!("DSpark drafter: {}", support.display());
         }
+        exec.fit = exec.compute_session_fit(ctx, options)?;
         Ok(exec)
     }
 
@@ -1751,9 +1755,39 @@ impl Ds4GraphExec {
         self.cfg.vocab
     }
 
+    fn compute_session_fit(
+        &self,
+        ctx: &MetalContext,
+        options: &LoadOptions,
+    ) -> Result<Option<crate::engine::memory::SessionFit>> {
+        let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
+        crate::engine::memory::SessionFit::for_compressed(
+            ctx,
+            options,
+            self.cfg.context_length,
+            self.prefill_rows,
+            self.verify_max_rows,
+            || self.new_batch_scratch(ctx, self.prefill_rows),
+            |capacity, checkpoints| {
+                session_size(&self.cfg, capacity, checkpoints, support)
+            },
+        )
+    }
+
     /// Maximum sequence length served by this executor.
     pub(crate) fn max_seq(&self) -> usize {
-        self.max_seq
+        self.fit.map_or(self.max_seq, |f| f.context)
+    }
+
+    /// Fitted memory limit in bytes, when loaded with `options.memory_limit`.
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.fit.map(|f| f.limit)
+    }
+
+    /// Reserved session bytes from `SessionFit`, when loaded with
+    /// `options.memory_limit`.
+    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
+        self.fit.map(|f| f.reserve)
     }
 
     /// Stop / EOS token IDs.
@@ -1773,9 +1807,14 @@ impl Ds4GraphExec {
     }
 
     /// Maximum rows allowed in a continuous-batching pass (up to
-    /// [`EXACT_ROWS`]; disabled while DSpark owns shared scratch).
+    /// [`EXACT_ROWS`]; disabled for fitted loads reserving one live session
+    /// and while DSpark owns shared scratch).
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.dspark.is_some() { 0 } else { self.verify_max_rows.min(EXACT_ROWS) }
+        if self.fit.is_some() || self.dspark.is_some() {
+            0
+        } else {
+            self.verify_max_rows.min(EXACT_ROWS)
+        }
     }
 
     /// Maximum total rows allowed in a packed multi-request verification pass
@@ -2135,7 +2174,13 @@ impl Ds4GraphExec {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Ds4GraphState> {
-        let max_capacity = self.max_seq;
+        let max_capacity = self.fit.map_or(self.max_seq, |f| f.capacity);
+        if self.fit.is_some() {
+            ensure!(
+                capacity <= max_capacity,
+                "session exceeds fitted capacity {max_capacity}"
+            );
+        }
         let cap = capacity.max(4).min(max_capacity);
         let mut st = Ds4GraphState::new(ctx, &self.cfg, cap, max_capacity)?;
         if let Some(ds) = &self.dspark {

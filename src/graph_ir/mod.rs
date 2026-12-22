@@ -25,7 +25,7 @@ mod glm53_exec;
 mod inkling2_exec;
 #[cfg(target_os = "linux")]
 mod mistral5_exec;
-mod qwen4exp_exec;
+pub(crate) mod qwen4exp_exec;
 pub mod runner;
 pub(crate) mod scratch;
 pub(crate) mod state;

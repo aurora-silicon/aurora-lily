@@ -67,25 +67,131 @@ fn choose_prefill_chunk(
     cap.max(1)
 }
 
-/// Maximum concurrent session rows supported by
-/// [`LoadedGraph::forward_layout_pass`] with [`LogitsMode::All`]. Bounded by
-/// both [`qwen_gguf::GEMV_MAX_ROWS_WIDE`] (8, enabling 1+7 DFlash2 verification
-/// and multi-agent packed verification batches) and [`PREFILL_CHUNK_LIMITED`]
-/// so multi-row batch decode and `lm_head` stay on the fast GPU GEMV path.
-pub(crate) const MAX_BATCH_ROWS: usize = qwen_gguf::GEMV_MAX_ROWS_WIDE;
+/// Maximum chained neural MTP drafts per step (`--mtp-drafts` up to 7,
+/// verifying 8 rows including the pending token).
+pub(crate) const MTP_MAX_DRAFTS: usize = 7;
+
+/// Maximum drafts verified in a single wide pass (16 rows including the
+/// pending token, matching wide verbatim `ContextCopy` bursts on full-resident
+/// `>= 48 GiB` devices).
+pub(crate) const WIDE_MAX_DRAFTS: usize = qwen_gguf::GEMV_MAX_ROWS_CMAT - 1;
+
+/// Maximum concurrent session / verify rows supported by
+/// [`LoadedGraph::forward_layout_pass`] with [`LogitsMode::All`] (16, matching
+/// `qwen36::MAX_ROWS` / `qwen_gguf::GEMV_MAX_ROWS_CMAT` and enabling 1+15
+/// verbatim `ContextCopy` verification on full-resident `>= 48 GiB` devices).
+pub(crate) const MAX_BATCH_ROWS: usize = qwen_gguf::GEMV_MAX_ROWS_CMAT;
+/// Alias matching `qwen36::MAX_ROWS`.
+pub(crate) const MAX_ROWS: usize = MAX_BATCH_ROWS;
+const _: () = assert!(MAX_BATCH_ROWS == 16);
 const _: () = assert!(MAX_BATCH_ROWS <= qwen_gguf::GEMV_MAX_ROWS_CMAT);
 const _: () = assert!(MAX_BATCH_ROWS <= PREFILL_CHUNK_LIMITED);
 const _: () = assert!(MAX_BATCH_ROWS <= PREFILL_CHUNK);
+
+/// Lookahead rows reserved past `context_cap` so a wide verify pass never
+/// crosses the KV cache boundary.
+const LOOKAHEAD: usize = MAX_ROWS;
+
+/// A greedy draft whose probability under the MTP head is below this is not
+/// proposed (GLM's heuristic): raw MTP softmax at temperature 1.
+const DRAFT_MIN_PROB: f32 = 0.3;
+
+/// Minimum cumulative probability `prod(p_0..=p_i)` for chained greedy MTP
+/// proposals past the first token (overridable via `LILY_QWEN36_CHAIN_PROB`).
+const DRAFT_CHAIN_MIN_PROB: f32 = 0.55;
+
+fn chain_min_prob() -> f32 {
+    static PROB: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PROB.get_or_init(|| {
+        std::env::var("LILY_QWEN36_CHAIN_PROB")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .unwrap_or(DRAFT_CHAIN_MIN_PROB)
+    })
+}
+
+/// Maximum KV cache capacity (rounded down to a multiple of 4) for `context`,
+/// reserving [`LOOKAHEAD`] speculative verification rows.
+pub(crate) fn capacity_cap(context: usize) -> usize {
+    (context + LOOKAHEAD).min(attention::MAX_SEQ) / 4 * 4
+}
+
+/// Whether a draft may be proposed for the token at `p`: its verify pass feeds
+/// rows `p` and `p + 1`, and the MTP head's catch-up writes row `p + 2`.
+pub(crate) fn draft_fits(p: usize, max_capacity: usize) -> bool {
+    p + 3 <= max_capacity
+}
+
+/// The MTP pairs a finished verify pass from `pos0` writes (`pos0 + 1 ..= pos0 + pairs`)
+/// within `capacity` rows. Returns `(pairs, draft_ok)`.
+pub(crate) fn mtp_pairs(
+    pos0: usize,
+    accepted: usize,
+    propose: bool,
+    capacity: usize,
+) -> (usize, bool) {
+    let want = accepted + usize::from(propose);
+    let room = capacity.saturating_sub(pos0 + 1);
+    (want.min(room), propose && want <= room)
+}
+
+/// Plans `(draft_depth, verify_max_drafts)` for a loaded model given whether a
+/// drafter is present, the requested `--mtp-drafts`, any `--memory-limit-gb`
+/// cap, and the device's recommended GPU working set.
+pub(crate) fn plan_draft_limits(
+    has_drafter: bool,
+    requested_drafts: usize,
+    memory_limit: Option<u64>,
+    working_set_bytes: u64,
+) -> (usize, usize) {
+    if !has_drafter || requested_drafts == 0 {
+        return (0, 0);
+    }
+    let draft_depth = requested_drafts.min(MTP_MAX_DRAFTS);
+    let wide_ok =
+        crate::engine::calibration::wide_verify_ok(memory_limit, working_set_bytes);
+    let verify_max_drafts = if wide_ok { WIDE_MAX_DRAFTS } else { draft_depth };
+    (draft_depth, verify_max_drafts)
+}
+
+/// Converts one Q8_0 block (f16 scale, 32 int8) into a Q4_0 block (f16 scale,
+/// 16 bytes of nibbles: value `j` low, `j + 16` high), matching llama.cpp's
+/// `quantize_row_q4_0_ref`.
+fn q8_0_to_q4_0(b: &[u8], out: &mut [u8]) {
+    let d8 = f16::from_le_bytes([b[0], b[1]]).to_f32();
+    let x: [f32; 32] = std::array::from_fn(|i| d8 * f32::from(b[2 + i] as i8));
+    let max =
+        x.iter().copied().fold(0f32, |m, v| if v.abs() > m.abs() { v } else { m });
+    let d = max / -8.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    out[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+    let q = |v: f32| ((v * id + 8.5) as i32).clamp(0, 15) as u8;
+    for j in 0..16 {
+        out[2 + j] = q(x[j]) | (q(x[j + 16]) << 4);
+    }
+}
 
 /// Optional loader flags for [`LoadedGraph::load_gguf_with_options`].
 #[derive(Clone, Debug)]
 pub(crate) struct GraphLoadOptions {
     /// Path to a DFlash / DFlash2 draft checkpoint directory, if requested.
     pub(crate) dflash2: Option<std::path::PathBuf>,
-    /// Maximum speculative draft depth requested (`0` disables DFlash2 loading).
+    /// Maximum speculative draft depth requested (`0` disables drafter loading).
     pub(crate) draft_depth: usize,
-    /// Whether the model runs under a tight memory limit (selects compact DFlash2 pack).
-    pub(crate) constrained_memory: bool,
+    /// Optional byte limit from `--memory-limit-gb`. When `Some`, selects compact
+    /// DFlash2 packing (on non-MU GPUs), limits prefill chunk size, disables
+    /// wide 16-row verification and hybrid MTP fallback, and runs `fit_context`.
+    pub(crate) memory_limit: Option<u64>,
+    /// Maximum checkpoints per session used when fitting `--memory-limit-gb`.
+    pub(crate) session_checkpoints: Option<usize>,
+    /// How cached GDN states are stored in session snapshots (`Exact` or `Int8`).
+    pub(crate) cached_states: crate::kernels::state_codec::CachedStates,
+    /// Maximum speculative draft count requested (`--mtp-drafts`).
+    pub(crate) mtp_drafts: usize,
+    /// Original model path for sibling `mtp-*.gguf` discovery when `gguf.path`
+    /// differs from the user-supplied checkpoint path.
+    pub(crate) source_path: Option<std::path::PathBuf>,
     /// Enable ANE prefill offload for dense `qwen35` GGUFs on non-matrix-unit Linux GPUs.
     pub(crate) enable_ane: bool,
 }
@@ -95,7 +201,11 @@ impl Default for GraphLoadOptions {
         Self {
             dflash2: None,
             draft_depth: 0,
-            constrained_memory: false,
+            memory_limit: None,
+            session_checkpoints: None,
+            cached_states: crate::kernels::state_codec::CachedStates::default(),
+            mtp_drafts: 0,
+            source_path: None,
             enable_ane: true,
         }
     }
@@ -436,8 +546,20 @@ fn same_binding(a: &Tensor, b: &Tensor) -> bool {
     a.identity() == b.identity()
 }
 
+fn collect_layer_act_slots(h: usize, layer: &LoadedLayer) -> Vec<(String, usize)> {
+    collect_act_slots_inner(h, "mtp_x", std::slice::from_ref(layer))
+}
+
 fn collect_act_slots(
     spec: &ModelGraphSpec,
+    layers: &[LoadedLayer],
+) -> Vec<(String, usize)> {
+    collect_act_slots_inner(spec.dims.hidden_size, "x", layers)
+}
+
+fn collect_act_slots_inner(
+    h: usize,
+    initial_slot: &str,
     layers: &[LoadedLayer],
 ) -> Vec<(String, usize)> {
     fn record(
@@ -451,10 +573,9 @@ fn collect_act_slots(
             slots.insert((name.to_string(), width));
         }
     }
-    let h = spec.dims.hidden_size;
     let mut widths: HashMap<String, usize> = HashMap::new();
     let mut slots: BTreeSet<(String, usize)> = BTreeSet::new();
-    record(&mut widths, &mut slots, "x", h);
+    record(&mut widths, &mut slots, initial_slot, h);
     for layer in layers {
         for op in &layer.ops {
             match op {
@@ -954,33 +1075,253 @@ impl GdnReplayScratch {
     }
 }
 
+/// The companion Qwen3.5/3.6 MTP block (`blk.<n_layer>` of `mtp-*.gguf`): a
+/// full-attention block with its MoE or dense MLP, fed by `eh_proj` of the next
+/// token's normed embedding and the trunk's normed hidden state, reusing the
+/// trunk's embedding and LM head.
+struct MtpW {
+    layer: LoadedLayer,
+    attn_norm: Tensor,
+    k_weight: LinearWeights,
+    v_weight: LinearWeights,
+    k_norm: Tensor,
+    eh_proj: LinearWeights,
+    enorm: Tensor,
+    hnorm: Tensor,
+    head_norm: Tensor,
+    kv_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    rope_theta: f32,
+    rms_eps: f32,
+    mapped: gguf::Mapped,
+    checkpoint_id: String,
+}
+
+/// Per-session state for the companion Qwen3.5/3.6 MTP head.
+pub(crate) struct GenericMtpState {
+    pub(crate) k: KvCache,
+    pub(crate) v: KvCache,
+    pub(crate) pending_h: Tensor,
+    pub(crate) pos: usize,
+}
+
+impl GenericMtpState {
+    pub(crate) fn new(
+        ctx: &MetalContext,
+        kv_heads: usize,
+        head_dim: usize,
+        hidden: usize,
+        capacity: usize,
+    ) -> Result<Self> {
+        let cap = capacity.max(4).next_multiple_of(4);
+        Ok(Self {
+            k: KvCache::zeros(ctx, KvFormat::Bf16, kv_heads, cap, head_dim)?,
+            v: KvCache::zeros(ctx, KvFormat::Bf16, kv_heads, cap, head_dim)?,
+            pending_h: Tensor::zeros(ctx, &[hidden], DType::F32)?,
+            pos: 0,
+        })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.k.values.shape()[1]
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.k.bytes() + self.v.bytes() + self.pending_h.byte_len()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.pos = 0;
+        self.pending_h.zero_fill();
+    }
+
+    pub(crate) fn truncate(&mut self, pos: usize) {
+        if pos < self.pos {
+            self.pos = pos;
+        }
+    }
+
+    pub(crate) fn ensure_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        capacity: usize,
+    ) -> Result<()> {
+        let cur = self.capacity();
+        if capacity <= cur {
+            return Ok(());
+        }
+        let next = capacity.max(cur.saturating_mul(2)).next_multiple_of(4);
+        let s = self.k.values.shape();
+        let (heads, hd) = (s[0], s[2]);
+        let new_k = KvCache::zeros(ctx, KvFormat::Bf16, heads, next, hd)?;
+        let new_v = KvCache::zeros(ctx, KvFormat::Bf16, heads, next, hd)?;
+        let row_bytes = hd * DType::BF16.size();
+        let copy_rows = cur.min(self.pos);
+        if copy_rows > 0 {
+            let src_k = self.k.values.contents();
+            let src_v = self.v.values.contents();
+            let row_elems = copy_rows * hd;
+            let len = copy_rows * row_bytes;
+            for h in 0..heads {
+                let s_off = h * cur * row_bytes;
+                let d_elem = h * next * hd;
+                new_k
+                    .values
+                    .view(d_elem, &[row_elems])?
+                    .write_bytes(&src_k[s_off..s_off + len])?;
+                new_v
+                    .values
+                    .view(d_elem, &[row_elems])?
+                    .write_bytes(&src_v[s_off..s_off + len])?;
+            }
+        }
+        self.k = new_k;
+        self.v = new_v;
+        Ok(())
+    }
+
+    pub(crate) fn copy_prefix_from(
+        &mut self,
+        from: &GenericMtpState,
+        len: usize,
+    ) -> Result<()> {
+        ensure!(
+            len <= from.capacity() && len <= self.capacity(),
+            "MTP prefix copy {len} exceeds capacities ({}, {})",
+            from.capacity(),
+            self.capacity()
+        );
+        let s = self.k.values.shape();
+        let (heads, hd) = (s[0], s[2]);
+        let src_cap = from.capacity();
+        let dst_cap = self.capacity();
+        let row_bytes = hd * DType::BF16.size();
+        if len > 0 {
+            let src_k = from.k.values.contents();
+            let src_v = from.v.values.contents();
+            let row_elems = len * hd;
+            let bytes = len * row_bytes;
+            for h in 0..heads {
+                let s_off = h * src_cap * row_bytes;
+                let d_elem = h * dst_cap * hd;
+                self.k
+                    .values
+                    .view(d_elem, &[row_elems])?
+                    .write_bytes(&src_k[s_off..s_off + bytes])?;
+                self.v
+                    .values
+                    .view(d_elem, &[row_elems])?
+                    .write_bytes(&src_v[s_off..s_off + bytes])?;
+            }
+        }
+        self.pending_h.write_bytes(from.pending_h.contents())?;
+        self.pos = from.pos.min(len);
+        Ok(())
+    }
+}
+
+/// Host snapshot of a session's [`GenericMtpState`] and [`DraftVocab`].
+#[derive(Clone)]
+pub(crate) struct GenericMtpSnapshot {
+    pub(crate) pos: usize,
+    pub(crate) k_rows: Vec<u8>,
+    pub(crate) v_rows: Vec<u8>,
+    pub(crate) pending_h: Vec<u8>,
+    pub(crate) draft_vocab: crate::engine::draft_vocab::DraftVocab,
+}
+
+impl GenericMtpSnapshot {
+    pub(crate) fn bytes(&self) -> usize {
+        self.k_rows.len() + self.v_rows.len() + self.pending_h.len()
+    }
+}
+
 /// Pending speculative verify state recorded between [`LoadedGraph::verify`]
 /// and [`LoadedGraph::finish_speculation`].
 pub(crate) struct VerifiedGraphRows {
     pub(crate) pos: usize,
+    pub(crate) pending: u32,
     pub(crate) rows: usize,
     pub(crate) draws: Vec<u32>,
+    pub(crate) folded: bool,
     pub(crate) next_drafts: usize,
     pub(crate) params: crate::kernels::sample::SamplingParams,
     pub(crate) step0: usize,
     pub(crate) had_gdn_snapshot: bool,
+    pub(crate) verified_dflash2: bool,
 }
 
-/// Per-session speculative decoding state (DFlash2 KV rings + staged drafts).
+/// Per-session speculative decoding state (DFlash2 KV rings, companion MTP
+/// state, hybrid switcher, draft vocabulary history, and staged drafts).
 pub(crate) struct GraphSpecState {
     dflash2: Option<crate::dflash2::DFlash2State>,
+    mtp: Option<GenericMtpState>,
+    hybrid: Option<crate::spec::control::HybridDrafter>,
+    draft_vocab: crate::engine::draft_vocab::DraftVocab,
+    last_draft_dflash2: bool,
+    last_verified_dflash2: bool,
     last_drafts: Vec<u32>,
     pending: Option<VerifiedGraphRows>,
 }
 
 impl GraphSpecState {
-    pub(crate) fn new(ctx: &MetalContext, graph: &LoadedGraph) -> Result<Self> {
+    pub(crate) fn new_with_capacity(
+        ctx: &MetalContext,
+        graph: &LoadedGraph,
+        capacity: usize,
+    ) -> Result<Self> {
         let dflash2 = graph
             .dflash2
             .as_ref()
-            .map(|df| crate::dflash2::DFlash2State::new(ctx, &df.config))
+            .map(|df| {
+                let full_slots = if df.config.has_full_attention() {
+                    crate::dflash2::ring_slots_for_window(
+                        capacity.max(df.config.sliding_window),
+                    )?
+                } else {
+                    df.config.ring_slots
+                };
+                crate::dflash2::DFlash2State::new_with_full_slots(
+                    ctx, &df.config, full_slots,
+                )
+            })
             .transpose()?;
-        Ok(Self { dflash2, last_drafts: Vec::new(), pending: None })
+        let mtp = graph
+            .mtp
+            .as_ref()
+            .map(|m| {
+                GenericMtpState::new(
+                    ctx,
+                    m.kv_heads,
+                    m.head_dim,
+                    graph.spec.dims.hidden_size,
+                    capacity,
+                )
+            })
+            .transpose()?;
+        let hybrid = if graph.dflash2.is_some()
+            && graph.mtp.is_some()
+            && crate::spec::control::dflash2_hybrid_env()
+            && graph.memory_limit.is_none()
+        {
+            graph.dflash2.as_ref().map(|df| {
+                crate::spec::control::HybridDrafter::new(df.config.sliding_window)
+            })
+        } else {
+            None
+        };
+        let has_df2 = dflash2.is_some();
+        Ok(Self {
+            dflash2,
+            mtp,
+            hybrid,
+            draft_vocab: crate::engine::draft_vocab::DraftVocab::default(),
+            last_draft_dflash2: has_df2,
+            last_verified_dflash2: has_df2,
+            last_drafts: Vec::new(),
+            pending: None,
+        })
     }
 
     pub(crate) fn dflash2_state(&self) -> Option<&crate::dflash2::DFlash2State> {
@@ -993,22 +1334,83 @@ impl GraphSpecState {
         self.dflash2.as_mut()
     }
 
-    pub(crate) fn reset(&mut self) {
-        if let Some(d) = &self.dflash2 {
-            d.reset();
+    pub(crate) fn mtp_state(&self) -> Option<&GenericMtpState> {
+        self.mtp.as_ref()
+    }
+
+    pub(crate) fn mtp_state_mut(&mut self) -> Option<&mut GenericMtpState> {
+        self.mtp.as_mut()
+    }
+
+    pub(crate) fn hybrid_mut(
+        &mut self,
+    ) -> Option<&mut crate::spec::control::HybridDrafter> {
+        self.hybrid.as_mut()
+    }
+
+    pub(crate) fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
         }
+        match &self.hybrid {
+            Some(h) => {
+                h.active() == crate::spec::control::DrafterKind::DFlash2
+                    || !h.mtp_valid()
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn last_verified_dflash2(&self) -> bool {
+        self.last_verified_dflash2
+    }
+
+    pub(crate) fn note_input(&mut self, pos: usize, tokens: &[u32]) {
+        self.draft_vocab.note(pos, tokens);
+        self.last_drafts.clear();
+    }
+
+    pub(crate) fn truncate(&mut self, pos: usize) {
+        if let Some(m) = &mut self.mtp {
+            m.truncate(pos);
+        }
+        if let Some(h) = &self.hybrid {
+            h.invalidate_mtp();
+        }
+        self.draft_vocab = self.draft_vocab.at(pos);
         self.last_drafts.clear();
         self.pending = None;
     }
 
-    pub(crate) fn reset_rng(&self) {
+    pub(crate) fn reset(&mut self) {
+        if let Some(d) = &self.dflash2 {
+            d.reset();
+        }
+        if let Some(m) = &mut self.mtp {
+            m.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.draft_vocab = crate::engine::draft_vocab::DraftVocab::default();
+        self.last_draft_dflash2 = self.use_dflash2();
+        self.last_verified_dflash2 = self.last_draft_dflash2;
+        self.last_drafts.clear();
+        self.pending = None;
+    }
+
+    pub(crate) fn reset_rng(&mut self) {
         if let Some(d) = &self.dflash2 {
             d.reset_rng();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
         }
     }
 
     pub(crate) fn bytes(&self) -> usize {
         self.dflash2.as_ref().map_or(0, |d| d.bytes())
+            + self.mtp.as_ref().map_or(0, GenericMtpState::bytes)
     }
 
     pub(crate) fn ensure_capacity(
@@ -1020,6 +1422,9 @@ impl GraphSpecState {
     ) -> Result<()> {
         if let (Some(df), Some(dst)) = (&graph.dflash2, &mut self.dflash2) {
             dst.ensure_full_capacity(ctx, &df.config, tokens, pos)?;
+        }
+        if let Some(m) = &mut self.mtp {
+            m.ensure_capacity(ctx, tokens)?;
         }
         Ok(())
     }
@@ -1043,7 +1448,127 @@ impl GraphSpecState {
         if let (Some(dst), Some(s)) = (&mut self.dflash2, snap) {
             dst.restore(ctx, s)?;
         }
+        if let Some(h) = &mut self.hybrid {
+            h.invalidate_mtp();
+        }
+        self.last_draft_dflash2 = self.use_dflash2();
+        self.last_verified_dflash2 = self.last_draft_dflash2;
         self.last_drafts.clear();
+        self.pending = None;
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_mtp(&self, pos: usize) -> Option<GenericMtpSnapshot> {
+        let m = self.mtp.as_ref()?;
+        let mtp_pos = m.pos.min(pos);
+        let s = m.k.values.shape();
+        let (heads, cap, hd) = (s[0], s[1], s[2]);
+        let row_bytes = hd * DType::BF16.size();
+        let copy_bytes = mtp_pos * row_bytes;
+        let mut k_rows = vec![0u8; heads * copy_bytes];
+        let mut v_rows = vec![0u8; heads * copy_bytes];
+        if copy_bytes > 0 {
+            let src_k = m.k.values.contents();
+            let src_v = m.v.values.contents();
+            for h in 0..heads {
+                let s_off = h * cap * row_bytes;
+                let d_off = h * copy_bytes;
+                k_rows[d_off..d_off + copy_bytes]
+                    .copy_from_slice(&src_k[s_off..s_off + copy_bytes]);
+                v_rows[d_off..d_off + copy_bytes]
+                    .copy_from_slice(&src_v[s_off..s_off + copy_bytes]);
+            }
+        }
+        Some(GenericMtpSnapshot {
+            pos: mtp_pos,
+            k_rows,
+            v_rows,
+            pending_h: m.pending_h.contents().to_vec(),
+            draft_vocab: self.draft_vocab.at(pos),
+        })
+    }
+
+    pub(crate) fn restore_mtp(
+        &mut self,
+        ctx: &MetalContext,
+        snap: Option<&GenericMtpSnapshot>,
+    ) -> Result<()> {
+        ensure!(
+            self.mtp.is_some() == snap.is_some(),
+            "GraphSpecState MTP snapshot mismatch"
+        );
+        if let (Some(m), Some(s)) = (&mut self.mtp, snap) {
+            if s.pos > 0 {
+                m.ensure_capacity(ctx, s.pos)?;
+            }
+            let shape = m.k.values.shape();
+            let (heads, cap, hd) = (shape[0], shape[1], shape[2]);
+            let row_bytes = hd * DType::BF16.size();
+            let copy_bytes = s.pos * row_bytes;
+            ensure!(
+                s.k_rows.len() == heads * copy_bytes
+                    && s.v_rows.len() == heads * copy_bytes,
+                "MTP snapshot KV size mismatch"
+            );
+            if copy_bytes > 0 {
+                let row_elems = s.pos * hd;
+                for h in 0..heads {
+                    let s_off = h * copy_bytes;
+                    let d_elem = h * cap * hd;
+                    m.k.values
+                        .view(d_elem, &[row_elems])?
+                        .write_bytes(&s.k_rows[s_off..s_off + copy_bytes])?;
+                    m.v.values
+                        .view(d_elem, &[row_elems])?
+                        .write_bytes(&s.v_rows[s_off..s_off + copy_bytes])?;
+                }
+            }
+            m.pending_h.write_bytes(&s.pending_h)?;
+            m.pos = s.pos;
+            self.draft_vocab = s.draft_vocab;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mtp_pending_snapshot(&self) -> Option<(usize, Vec<u8>)> {
+        let m = self.mtp.as_ref()?;
+        Some((m.pos, m.pending_h.contents().to_vec()))
+    }
+
+    pub(crate) fn restore_mtp_pending(
+        &mut self,
+        pos: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let m = self.mtp.as_mut().context("missing MTP state")?;
+        m.pending_h.write_bytes(bytes)?;
+        m.pos = pos;
+        Ok(())
+    }
+
+    pub(crate) fn copy_prefix_from(
+        &mut self,
+        from: &GraphSpecState,
+        len: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.mtp.is_some() == from.mtp.is_some(),
+            "GraphSpecState MTP prefix copy mismatch"
+        );
+        if let (Some(dst), Some(src)) = (&mut self.mtp, &from.mtp) {
+            dst.copy_prefix_from(src, len)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            if let Some(src_h) = &from.hybrid {
+                h.set_mtp_valid(src_h.mtp_valid());
+            } else {
+                h.invalidate_mtp();
+            }
+        }
+        self.draft_vocab = from.draft_vocab.at(len);
+        self.last_drafts.clear();
+        self.last_draft_dflash2 = self.use_dflash2();
+        self.last_verified_dflash2 = self.last_draft_dflash2;
         self.pending = None;
         Ok(())
     }
@@ -1070,12 +1595,29 @@ pub(crate) struct GraphSpecScratch {
     dflash2: Option<crate::dflash2::DFlash2Scratch>,
     dflash2_dequant: Tensor,
     gdn_replay: Option<GdnReplayScratch>,
+    mtp_hn: Tensor,
+    mtp_hn_bf16: Tensor,
+    mtp_hn_step: Tensor,
+    mtp_io: Tensor,
+    mtp_prob: Tensor,
+    mtp_hbuf: Tensor,
+    mtp_hidden_norm_bf16: Tensor,
+    mtp_e_f32: Tensor,
+    mtp_e_bf16: Tensor,
+    mtp_cat_f32: Tensor,
+    mtp_cat_bf16: Tensor,
+    mtp_logits: Tensor,
+    mtp_narrow_logits: Tensor,
+    mtp_draft_argmax_sums: Tensor,
+    mtp_tokens_buf: Tensor,
 }
 
 impl GraphSpecScratch {
     pub(crate) fn new(ctx: &MetalContext, graph: &LoadedGraph) -> Result<Self> {
         let verify_rows = MAX_BATCH_ROWS;
         let prefill_cap = graph.prefill_chunk_rows();
+        let h = graph.spec.dims.hidden_size;
+        let vocab = graph.spec.dims.vocab_size;
         let dflash2 = graph
             .dflash2
             .as_ref()
@@ -1102,6 +1644,74 @@ impl GraphSpecScratch {
         } else {
             None
         };
+        let has_mtp = graph.mtp.is_some();
+        let mtp_prefill_cap = if has_mtp { prefill_cap.max(verify_rows) } else { 0 };
+        let mtp_hn =
+            Tensor::zeros(ctx, &[if has_mtp { verify_rows * h } else { 1 }], DType::F32)?;
+        let mtp_hn_bf16 = Tensor::zeros(
+            ctx,
+            &[if has_mtp { verify_rows * h } else { 2 }],
+            DType::BF16,
+        )?;
+        let mtp_hn_step = Tensor::zeros(ctx, &[if has_mtp { h } else { 1 }], DType::F32)?;
+        let mtp_io = Tensor::zeros(
+            ctx,
+            &[if has_mtp { 1 + verify_rows } else { 1 }],
+            DType::U32,
+        )?;
+        let mtp_prob =
+            Tensor::zeros(ctx, &[if has_mtp { verify_rows } else { 1 }], DType::F32)?;
+        let mtp_hbuf = Tensor::zeros(
+            ctx,
+            &[if has_mtp { (mtp_prefill_cap + 1) * h } else { 1 }],
+            DType::F32,
+        )?;
+        let mtp_hidden_norm_bf16 = Tensor::zeros(
+            ctx,
+            &[if has_mtp { mtp_prefill_cap * h } else { 2 }],
+            DType::BF16,
+        )?;
+        let mtp_e_f32 = Tensor::zeros(
+            ctx,
+            &[if has_mtp { mtp_prefill_cap * h } else { 1 }],
+            DType::F32,
+        )?;
+        let mtp_e_bf16 = Tensor::zeros(
+            ctx,
+            &[if has_mtp { mtp_prefill_cap * h } else { 2 }],
+            DType::BF16,
+        )?;
+        let mtp_cat_f32 = Tensor::zeros(
+            ctx,
+            &[if has_mtp { mtp_prefill_cap * 2 * h } else { 1 }],
+            DType::F32,
+        )?;
+        let mtp_cat_bf16 = Tensor::zeros(
+            ctx,
+            &[if has_mtp { mtp_prefill_cap * 2 * h } else { 2 }],
+            DType::BF16,
+        )?;
+        let mtp_logits =
+            Tensor::zeros(ctx, &[if has_mtp { vocab } else { 1 }], DType::F32)?;
+        let mtp_narrow_logits = Tensor::zeros(
+            ctx,
+            &[if has_mtp && graph.draft_narrow { vocab } else { 1 }],
+            DType::F32,
+        )?;
+        if has_mtp && graph.draft_narrow {
+            let neg_inf = vec![f32::NEG_INFINITY; vocab];
+            mtp_narrow_logits.write_bytes(bytemuck::cast_slice(&neg_inf))?;
+        }
+        let mtp_draft_argmax_sums = Tensor::zeros(
+            ctx,
+            &[if has_mtp { elementwise::ARGMAX_GROUPS } else { 1 }],
+            DType::F32,
+        )?;
+        let mtp_tokens_buf = Tensor::zeros(
+            ctx,
+            &[if has_mtp { mtp_prefill_cap } else { 1 }],
+            DType::U32,
+        )?;
         Ok(Self {
             verify_rows,
             tokens: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
@@ -1114,6 +1724,21 @@ impl GraphSpecScratch {
             dflash2,
             dflash2_dequant,
             gdn_replay,
+            mtp_hn,
+            mtp_hn_bf16,
+            mtp_hn_step,
+            mtp_io,
+            mtp_prob,
+            mtp_hbuf,
+            mtp_hidden_norm_bf16,
+            mtp_e_f32,
+            mtp_e_bf16,
+            mtp_cat_f32,
+            mtp_cat_bf16,
+            mtp_logits,
+            mtp_narrow_logits,
+            mtp_draft_argmax_sums,
+            mtp_tokens_buf,
         })
     }
 
@@ -1127,6 +1752,14 @@ impl GraphSpecScratch {
 
     pub(crate) fn dflash2_aux_verify(&self) -> Option<&Tensor> {
         self.dflash2.as_ref().map(|d| &d.aux_verify)
+    }
+
+    pub(crate) fn mtp_hidden_norm(&self) -> &Tensor {
+        &self.mtp_hidden_norm_bf16
+    }
+
+    pub(crate) fn mtp_hbuf(&self) -> &Tensor {
+        &self.mtp_hbuf
     }
 }
 
@@ -1161,8 +1794,16 @@ pub(crate) struct LoadedGraph {
     gdn_scratch_cfg: Option<GdnScratchCfg>,
     moe_scratch_cfg: Option<MoeScratchCfg>,
     dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
+    mtp: Option<Box<MtpW>>,
+    draft_head: Option<QWeight>,
+    draft_narrow: bool,
+    draft_min_prob: f32,
     draft_depth: usize,
     verify_max_drafts: usize,
+    memory_limit: Option<u64>,
+    acquire_reserve: Option<u64>,
+    context_cap: usize,
+    cached_states: crate::kernels::state_codec::CachedStates,
     #[cfg(target_os = "linux")]
     ane_ffn: Option<crate::ane_ffn::AneDenseFfn>,
     #[cfg(target_os = "linux")]
@@ -2250,12 +2891,16 @@ impl LoadedGraph {
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
         drop(loader);
+        let cached_states = crate::kernels::state_codec::CachedStates::from_env()?
+            .unwrap_or(options.cached_states);
+        let constrained_memory = options.memory_limit.is_some();
         let prefill_chunk = choose_prefill_chunk(
             ctx,
             spec.dims.max_position_embeddings,
-            options.constrained_memory,
+            constrained_memory,
             None,
         );
+        let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
         let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
@@ -2278,8 +2923,16 @@ impl LoadedGraph {
             gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
             moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
             dflash2: None,
+            mtp: None,
+            draft_head: None,
+            draft_narrow: false,
+            draft_min_prob: DRAFT_MIN_PROB,
             draft_depth: 0,
             verify_max_drafts: 0,
+            memory_limit: options.memory_limit,
+            acquire_reserve: None,
+            context_cap,
+            cached_states,
             #[cfg(target_os = "linux")]
             ane_ffn: None,
             #[cfg(target_os = "linux")]
@@ -2288,6 +2941,7 @@ impl LoadedGraph {
             ane_attn_norms: Vec::new(),
         };
         graph.attach_dflash2(ctx, h, vocab, options)?;
+        graph.plan_and_fit(ctx, &spec.arch_family, options)?;
         Ok(graph)
     }
 
@@ -2298,12 +2952,17 @@ impl LoadedGraph {
         vocab: usize,
         options: &GraphLoadOptions,
     ) -> Result<()> {
+        let requested_drafts = if options.mtp_drafts > 0 {
+            options.mtp_drafts
+        } else {
+            options.draft_depth
+        };
         let max_spec_rows = self.max_spec_verify_rows(ctx);
-        self.verify_max_drafts = max_spec_rows.saturating_sub(1);
-        let dflash2_dir = if options.draft_depth > 0 && self.verify_max_drafts > 0 {
+        let max_spec_drafts = max_spec_rows.saturating_sub(1);
+        let dflash2_dir = if requested_drafts > 0 && max_spec_drafts > 0 {
             options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
         } else {
-            if options.draft_depth > 0
+            if requested_drafts > 0
                 && (options.dflash2.is_some()
                     || crate::dflash2::dflash2_dir_from_env().is_some())
             {
@@ -2328,7 +2987,7 @@ impl LoadedGraph {
                 allow_final_norm_tap: false,
             };
             let pack = crate::dflash2::resolve_dflash2_pack(
-                options.constrained_memory && !ctx.matrix_units(),
+                options.memory_limit.is_some() && !ctx.matrix_units(),
             );
             let df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx,
@@ -2350,15 +3009,519 @@ impl LoadedGraph {
         } else {
             None
         };
-        let draft_depth = match &dflash2 {
-            Some(df) => {
-                let cap = df.config.max_drafts().min(self.verify_max_drafts);
-                if cap == 0 { 0 } else { options.draft_depth.clamp(1, cap) }
-            }
-            None => 0,
-        };
         self.dflash2 = dflash2;
+        Ok(())
+    }
+
+    fn plan_and_fit(
+        &mut self,
+        ctx: &MetalContext,
+        arch: &str,
+        options: &GraphLoadOptions,
+    ) -> Result<()> {
+        let requested_drafts = if options.mtp_drafts > 0 {
+            options.mtp_drafts
+        } else {
+            options.draft_depth
+        };
+        let max_spec_rows = self.max_spec_verify_rows(ctx);
+        let max_spec_drafts = max_spec_rows.saturating_sub(1);
+        let wide_ok = crate::engine::calibration::wide_verify_ok(
+            self.memory_limit,
+            ctx.recommended_working_set() as u64,
+        );
+        let (draft_depth, verify_max_drafts) = if let Some(df) = &self.dflash2 {
+            let depth = if max_spec_drafts == 0 {
+                0
+            } else {
+                requested_drafts.clamp(
+                    1,
+                    df.config.max_drafts().min(WIDE_MAX_DRAFTS).min(max_spec_drafts),
+                )
+            };
+            let vmax = max_spec_drafts
+                .min(if wide_ok { WIDE_MAX_DRAFTS.max(depth) } else { depth });
+            (depth, vmax)
+        } else if self.mtp.is_some() {
+            let (depth, vmax) = plan_draft_limits(
+                true,
+                requested_drafts,
+                self.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            (depth.min(max_spec_drafts), vmax.min(max_spec_drafts))
+        } else {
+            (0, max_spec_drafts.min(if wide_ok { WIDE_MAX_DRAFTS } else { MTP_MAX_DRAFTS }))
+        };
         self.draft_depth = draft_depth;
+        self.verify_max_drafts = verify_max_drafts;
+        if let Some(limit) = self.memory_limit {
+            let before = ctx.current_allocated();
+            let probe_exec = ExecScratch::new(ctx, self, self.context_cap)?;
+            let probe_spec = GraphSpecScratch::new(ctx, self)?;
+            let scratch = ctx.current_allocated().saturating_sub(before);
+            drop(probe_spec);
+            drop(probe_exec);
+            let ane = self.ane_non_vulkan_bytes();
+            let allocated = before + scratch + ane;
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
+            let context = self.fit_context(limit, allocated as u64, checkpoints)?;
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "{arch}: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
+                 scratch{ane_note}: contexts of up to {context} tokens (one session of {:.2} GB with \
+                 {checkpoints} snapshots); --max-seq is capped there",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+                limit.saturating_sub(allocated as u64) as f64 / 1e9,
+                allocated as f64 / 1e9,
+                self.session_bytes_for(capacity_cap(context), checkpoints) as f64 / 1e9,
+            );
+        }
+        Ok(())
+    }
+
+    /// Discovers the companion `mtp-*.gguf` file for a `qwen35`/`qwen35moe`
+    /// model at `path`: honors `LILY_QWEN36_MTP`, inline `blk.<n_layer>.nextn.eh_proj.weight`,
+    /// or the first sorted `mtp-*.gguf` in `path.parent()` with matching
+    /// architecture and embedding width.
+    pub(crate) fn find_mtp(
+        &self,
+        gguf: &Gguf,
+        path: &Path,
+        qcfg: &crate::qwen36::config::Config,
+    ) -> Result<Option<std::path::PathBuf>> {
+        if let Some(p) = std::env::var_os("LILY_QWEN36_MTP") {
+            return Ok(Some(p.into()));
+        }
+        if gguf
+            .tensor(&format!("blk.{}.nextn.eh_proj.weight", qcfg.n_layer))
+            .is_some()
+        {
+            return Ok(Some(path.to_path_buf()));
+        }
+        let Some(dir) = path.parent() else { return Ok(None) };
+        let mut found = Vec::new();
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(name.starts_with("mtp-") && name.ends_with(".gguf")) {
+                continue;
+            }
+            let g = Gguf::open(&p)?;
+            let arch = qcfg.arch;
+            if g.architecture()? == arch
+                && g.u64(&format!("{arch}.embedding_length"))? as usize == qcfg.hidden
+            {
+                found.push(p);
+            }
+        }
+        found.sort();
+        Ok(found.into_iter().next())
+    }
+
+    /// Maps the companion MTP block (`blk.<n_layer>`) of `path` and updates
+    /// graph scratch caps, activation slots, and optional compact Q4_0 draft head.
+    pub(crate) fn load_mtp(
+        &mut self,
+        ctx: &MetalContext,
+        path: &Path,
+        qcfg: &crate::qwen36::config::Config,
+    ) -> Result<()> {
+        let generation = crate::engine::checkpoint::file_generation(path)?;
+        let g = Gguf::open(path)?;
+        let arch = qcfg.arch;
+        ensure!(g.architecture()? == arch, "{} is not a {arch} GGUF", path.display());
+        ensure!(
+            g.u64(&format!("{arch}.nextn_predict_layers"))? == 1,
+            "{} has no single MTP layer",
+            path.display()
+        );
+        let il = qcfg.n_layer;
+        validate_mtp_gguf(&g, qcfg, il)?;
+        let prefix = format!("blk.{il}.");
+        let mapped = gguf::Mapped::map_only(ctx, &g, |t| t.name.starts_with(&prefix))?;
+        let n = |s: &str| format!("blk.{il}.{s}");
+        let nextn = |s: &str| format!("blk.{il}.nextn.{s}.weight");
+        let h = qcfg.hidden;
+        let q_heads = qcfg.n_head;
+        let kv_heads = qcfg.n_head_kv;
+        let head_dim = qcfg.head_dim;
+        let q_gate = qcfg.q_gate();
+        let kv_w = qcfg.kv_width();
+        let q_w = q_heads * head_dim;
+        let eps = qcfg.rms_eps;
+        let rope_dim = (qcfg.rope_dim & !1).clamp(2.min(head_dim), head_dim);
+        let rope_theta = qcfg.rope_theta;
+
+        let attn_norm = load_gguf_norm_bf16(ctx, &g, &n("attn_norm.weight"))?;
+        let post_norm =
+            load_gguf_norm_bf16(ctx, &g, &n("post_attention_norm.weight"))?;
+        let q_norm = load_gguf_norm_bf16(ctx, &g, &n("attn_q_norm.weight"))?;
+        let k_norm = load_gguf_norm_bf16(ctx, &g, &n("attn_k_norm.weight"))?;
+        let head_norm = load_gguf_norm_bf16(ctx, &g, &nextn("shared_head_norm"))?;
+        let enorm = mapped.f32(&nextn("enorm"))?;
+        let hnorm = mapped.f32(&nextn("hnorm"))?;
+        let eh_proj_q = load_gguf_qweight(&g, &mapped, &nextn("eh_proj"), h, 2 * h)?;
+        let attn_q =
+            load_gguf_qweight(&g, &mapped, &n("attn_q.weight"), q_gate, h)?;
+        let attn_k = load_gguf_qweight(&g, &mapped, &n("attn_k.weight"), kv_w, h)?;
+        let attn_v = load_gguf_qweight(&g, &mapped, &n("attn_v.weight"), kv_w, h)?;
+        let attn_o =
+            load_gguf_qweight(&g, &mapped, &n("attn_output.weight"), h, q_w)?;
+
+        self.max_linear_k = self.max_linear_k.max(2 * h).max(q_w);
+        self.max_out_features =
+            self.max_out_features.max(q_gate).max(kv_w).max(h);
+        self.max_dequant_elems = self
+            .max_dequant_elems
+            .max(h * 2 * h)
+            .max(q_gate * h)
+            .max(kv_w * h)
+            .max(h * q_w);
+        self.max_nq = self.max_nq.max(q_heads);
+        self.max_hd = self.max_hd.max(head_dim);
+        self.max_decode_splits = self.max_decode_splits.max(
+            attention::sdpa_decode_scratch_splits(ctx, q_heads, kv_heads, head_dim),
+        );
+
+        let k_weight = LinearWeights::Gguf(GgufLinear { parts: vec![attn_k.clone()] });
+        let v_weight = LinearWeights::Gguf(GgufLinear { parts: vec![attn_v.clone()] });
+
+        let mut ops = vec![
+            LoadedOp::RmsNorm {
+                input: "mtp_x".into(),
+                output: "mtp_xn".into(),
+                weight: attn_norm.clone(),
+                eps,
+                w_bias: 0.0,
+            },
+            LoadedOp::Linear {
+                input: "mtp_xn".into(),
+                output: "mtp_qg".into(),
+                weight: LinearWeights::Gguf(GgufLinear { parts: vec![attn_q] }),
+                bias: None,
+            },
+            LoadedOp::Linear {
+                input: "mtp_xn".into(),
+                output: "mtp_k".into(),
+                weight: LinearWeights::Gguf(GgufLinear { parts: vec![attn_k] }),
+                bias: None,
+            },
+            LoadedOp::Linear {
+                input: "mtp_xn".into(),
+                output: "mtp_v".into(),
+                weight: LinearWeights::Gguf(GgufLinear { parts: vec![attn_v] }),
+                bias: None,
+            },
+            LoadedOp::SplitQGate {
+                input: "mtp_qg".into(),
+                q: "mtp_q".into(),
+                gate: "mtp_gate".into(),
+                num_q_heads: q_heads,
+                head_dim,
+            },
+            LoadedOp::QkNorm {
+                q: "mtp_q".into(),
+                k: "mtp_k".into(),
+                q_weight: q_norm,
+                k_weight: k_norm.clone(),
+                head_dim,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                eps,
+                w_bias: 0.0,
+            },
+            LoadedOp::Rope {
+                q: "mtp_q".into(),
+                k: "mtp_k".into(),
+                head_dim,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                rot: rope_dim,
+            },
+            LoadedOp::GqaAttention {
+                kv_index: 0,
+                shared_kv: false,
+                q: "mtp_q".into(),
+                k: "mtp_k".into(),
+                v: "mtp_v".into(),
+                output: "mtp_attn".into(),
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+                sliding_window: None,
+                logit_softcap: None,
+                gate: Some("mtp_gate".into()),
+            },
+            LoadedOp::Linear {
+                input: "mtp_attn".into(),
+                output: "mtp_ao".into(),
+                weight: LinearWeights::Gguf(GgufLinear { parts: vec![attn_o] }),
+                bias: None,
+            },
+            LoadedOp::Add {
+                a: "mtp_x".into(),
+                b: "mtp_ao".into(),
+                output: "mtp_h2".into(),
+            },
+            LoadedOp::RmsNorm {
+                input: "mtp_h2".into(),
+                output: "mtp_fn".into(),
+                weight: post_norm,
+                eps,
+                w_bias: 0.0,
+            },
+        ];
+
+        if qcfg.is_moe() {
+            let e = qcfg.n_expert;
+            let k = qcfg.n_expert_used;
+            let inter = qcfg.ff_expert;
+            let s_inter = qcfg.ff_shared;
+            let router = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_gate_inp.weight"),
+                    e,
+                    h,
+                )?],
+            });
+            let expert_gate = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_gate_exps.weight"),
+                    e * inter,
+                    h,
+                )?],
+            });
+            let expert_up = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_up_exps.weight"),
+                    e * inter,
+                    h,
+                )?],
+            });
+            let expert_down = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_down_exps.weight"),
+                    e * h,
+                    inter,
+                )?],
+            });
+            let shared_gate = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_gate_shexp.weight"),
+                    s_inter,
+                    h,
+                )?],
+            });
+            let shared_up = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_up_shexp.weight"),
+                    s_inter,
+                    h,
+                )?],
+            });
+            let shared_down = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_down_shexp.weight"),
+                    h,
+                    s_inter,
+                )?],
+            });
+            let shared_expert_gate = LinearWeights::Gguf(GgufLinear {
+                parts: vec![load_gguf_qweight(
+                    &g,
+                    &mapped,
+                    &n("ffn_gate_inp_shexp.weight"),
+                    1,
+                    h,
+                )?],
+            });
+            self.max_linear_k = self.max_linear_k.max(inter).max(s_inter);
+            self.max_out_features = self.max_out_features.max(e).max(s_inter);
+            self.max_dequant_elems =
+                self.max_dequant_elems.max(e * h).max(s_inter * h).max(h * s_inter);
+            let loaded_moe = LoadedMoe {
+                router,
+                expert_gate,
+                expert_up,
+                expert_down,
+                num_experts: e,
+                top_k: k,
+                intermediate_size: inter,
+                norm_topk_prob: true,
+                shared_gate: Some(shared_gate),
+                shared_up: Some(shared_up),
+                shared_down: Some(shared_down),
+                shared_expert_gate: Some(shared_expert_gate),
+            };
+            self.moe_scratch_cfg
+                .get_or_insert_with(MoeScratchCfg::default)
+                .record(&loaded_moe, h);
+            ops.push(LoadedOp::MoeBlock {
+                input: "mtp_fn".into(),
+                output: "mtp_fo".into(),
+                moe: Box::new(loaded_moe),
+            });
+        } else {
+            let inter = qcfg.ff_dense;
+            let fg =
+                load_gguf_qweight(&g, &mapped, &n("ffn_gate.weight"), inter, h)?;
+            let fu = load_gguf_qweight(&g, &mapped, &n("ffn_up.weight"), inter, h)?;
+            let fd =
+                load_gguf_qweight(&g, &mapped, &n("ffn_down.weight"), h, inter)?;
+            self.max_linear_k = self.max_linear_k.max(inter);
+            self.max_out_features = self.max_out_features.max(inter);
+            self.max_dequant_elems =
+                self.max_dequant_elems.max(inter * h).max(h * inter);
+            ops.extend([
+                LoadedOp::Linear {
+                    input: "mtp_fn".into(),
+                    output: "mtp_fg".into(),
+                    weight: LinearWeights::Gguf(GgufLinear { parts: vec![fg] }),
+                    bias: None,
+                },
+                LoadedOp::Linear {
+                    input: "mtp_fn".into(),
+                    output: "mtp_fu".into(),
+                    weight: LinearWeights::Gguf(GgufLinear { parts: vec![fu] }),
+                    bias: None,
+                },
+                LoadedOp::SiluMul {
+                    gate: "mtp_fg".into(),
+                    up: "mtp_fu".into(),
+                    output: "mtp_fa".into(),
+                },
+                LoadedOp::Linear {
+                    input: "mtp_fa".into(),
+                    output: "mtp_fo".into(),
+                    weight: LinearWeights::Gguf(GgufLinear { parts: vec![fd] }),
+                    bias: None,
+                },
+            ]);
+        }
+        ops.push(LoadedOp::Add {
+            a: "mtp_h2".into(),
+            b: "mtp_fo".into(),
+            output: "mtp_x".into(),
+        });
+
+        let mtp_layer = LoadedLayer { ops };
+        let mut slot_set: BTreeSet<(String, usize)> =
+            self.act_slots.iter().cloned().collect();
+        slot_set.insert(("mtp_x".into(), h));
+        for extra in collect_layer_act_slots(h, &mtp_layer) {
+            slot_set.insert(extra);
+        }
+        self.act_slots = slot_set.into_iter().collect();
+
+        let checkpoint_id =
+            crate::engine::checkpoint::checkpoint_identity(&g, &generation)?;
+        self.mtp = Some(Box::new(MtpW {
+            layer: mtp_layer,
+            attn_norm,
+            k_weight,
+            v_weight,
+            k_norm,
+            eh_proj: LinearWeights::Gguf(GgufLinear { parts: vec![eh_proj_q] }),
+            enorm,
+            hnorm,
+            head_norm,
+            kv_heads,
+            head_dim,
+            rope_dim,
+            rope_theta,
+            rms_eps: eps,
+            mapped,
+            checkpoint_id,
+        }));
+        self.draft_narrow = self.spec.dims.vocab_size
+            == crate::engine::draft_vocab::QWEN38_VOCAB
+            && crate::engine::draft_vocab::narrow_head_env();
+        if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
+            && let Some(w) = self.lm_head_qweight()
+            && w.ty == GgmlType::Q8_0
+            && w.rows >= 65536
+        {
+            // Best-effort compact Q4_0 draft head (halves MTP LM-head DRAM
+            // traffic on large vocabularies; falls back to the exact LM head
+            // if tight on GPU memory).
+            let _ = self.build_draft_head(ctx);
+        }
+        Ok(())
+    }
+
+    /// Returns the single GGUF `QWeight` backing `lm_head` (or the tied GGUF
+    /// embedding table when `lm_head` is absent).
+    fn lm_head_qweight(&self) -> Option<&QWeight> {
+        match &self.lm_head {
+            Some(LinearWeights::Gguf(gw)) if gw.parts.len() == 1 => {
+                gw.parts.first()
+            }
+            Some(_) => None,
+            None => match &self.embed {
+                EmbedTable::Gguf(q) => Some(q),
+                _ => None,
+            },
+        }
+    }
+
+    /// Requantizes a Q8_0 output head to Q4_0 for MTP draft proposals only.
+    /// Verification always runs against the exact LM head, so emitted tokens
+    /// are unchanged.
+    pub(crate) fn build_draft_head(&mut self, ctx: &MetalContext) -> Result<()> {
+        let Some(w) = self.lm_head_qweight() else {
+            return Ok(());
+        };
+        if w.ty != GgmlType::Q8_0 || !w.cols.is_multiple_of(32) {
+            return Ok(());
+        }
+        let src = w.t.contents();
+        let blocks = w.rows * w.cols / 32;
+        ensure!(src.len() >= blocks * 34, "Q8_0 head of {} bytes", src.len());
+        let mut dst = vec![0u8; blocks * 18];
+        let threads =
+            std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let per = blocks.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, out) in dst.chunks_mut(per * 18).enumerate() {
+                let src = &src[t * per * 34..];
+                scope.spawn(move || {
+                    for (b, o) in out.chunks_mut(18).enumerate() {
+                        q8_0_to_q4_0(&src[b * 34..b * 34 + 34], o);
+                    }
+                });
+            }
+        });
+        self.draft_head = Some(QWeight::from_bytes(
+            ctx,
+            &dst,
+            GgmlType::Q4_0,
+            w.cols,
+            w.rows,
+        )?);
         Ok(())
     }
 
@@ -3123,12 +4286,16 @@ impl LoadedGraph {
         let ane_chunk_m = ane_ffn.as_ref().map(|a| a.chunk_m);
         #[cfg(not(target_os = "linux"))]
         let ane_chunk_m: Option<usize> = None;
+        let cached_states = crate::kernels::state_codec::CachedStates::from_env()?
+            .unwrap_or(options.cached_states);
+        let constrained_memory = options.memory_limit.is_some();
         let prefill_chunk = choose_prefill_chunk(
             ctx,
             spec.dims.max_position_embeddings,
-            options.constrained_memory,
+            constrained_memory,
             ane_chunk_m,
         );
+        let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
         let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
@@ -3151,8 +4318,16 @@ impl LoadedGraph {
             gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
             moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
             dflash2: None,
+            mtp: None,
+            draft_head: None,
+            draft_narrow: false,
+            draft_min_prob: DRAFT_MIN_PROB,
             draft_depth: 0,
             verify_max_drafts: 0,
+            memory_limit: options.memory_limit,
+            acquire_reserve: None,
+            context_cap,
+            cached_states,
             #[cfg(target_os = "linux")]
             ane_ffn,
             #[cfg(target_os = "linux")]
@@ -3161,6 +4336,49 @@ impl LoadedGraph {
             ane_attn_norms,
         };
         graph.attach_dflash2(ctx, h, vocab, options)?;
+        let requested_drafts = if options.mtp_drafts > 0 {
+            options.mtp_drafts
+        } else {
+            options.draft_depth
+        };
+        let model_path = options.source_path.as_deref().unwrap_or(gguf.path.as_path());
+        let arch = gguf.architecture().unwrap_or(&spec.arch_family).to_string();
+        if crate::qwen36::config::is_arch(&arch) && requested_drafts > 0 {
+            if let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf) {
+                if graph.dflash2.is_some() {
+                    let load_hybrid_mtp = graph.memory_limit.is_none()
+                        && crate::spec::control::dflash2_hybrid_env();
+                    if load_hybrid_mtp
+                        && let Some(p) = graph.find_mtp(gguf, model_path, &qcfg)?
+                    {
+                        graph.load_mtp(ctx, &p, &qcfg)?;
+                        if let Some(df) = graph.dflash2.as_deref_mut() {
+                            df.hybrid_path = Some(p.clone());
+                        }
+                        eprintln!(
+                            "{arch}: MTP head from {} (hybrid fallback)",
+                            p.display()
+                        );
+                    } else if std::env::var_os("LILY_NO_DRAFT_HEAD")
+                        .is_none_or(|v| v == "0")
+                    {
+                        let _ = graph.build_draft_head(ctx);
+                    }
+                } else {
+                    match graph.find_mtp(gguf, model_path, &qcfg)? {
+                        Some(p) => {
+                            graph.load_mtp(ctx, &p, &qcfg)?;
+                            eprintln!("{arch}: MTP head from {}", p.display());
+                        }
+                        None => eprintln!(
+                            "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                            model_path.display()
+                        ),
+                    }
+                }
+            }
+        }
+        graph.plan_and_fit(ctx, &arch, options)?;
         Ok(graph)
     }
 
@@ -3450,16 +4668,6 @@ impl LoadedGraph {
         }
     }
 
-    /// Short hex identifier derived from checkpoint path and file metadata.
-    pub(crate) fn checkpoint_id(&self) -> &str {
-        &self.checkpoint_id
-    }
-
-    /// Short hex identifier derived from the serialized [`ModelGraphSpec`].
-    pub(crate) fn spec_hash(&self) -> &str {
-        &self.spec_hash
-    }
-
     /// Collects every unique backing weight buffer owned by this graph (for `WeightPin`).
     pub(crate) fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
         fn push_tensor(
@@ -3569,6 +4777,31 @@ impl LoadedGraph {
                 }
             }
         }
+        if let Some(m) = &self.mtp {
+            for b in m.mapped.buffers() {
+                let key = b.contents().as_ptr() as usize;
+                if seen.insert(key) {
+                    out.push(b);
+                }
+            }
+            push_tensor(&mut seen, &mut out, &m.attn_norm);
+            push_tensor(&mut seen, &mut out, &m.k_norm);
+            push_tensor(&mut seen, &mut out, &m.head_norm);
+            push_tensor(&mut seen, &mut out, &m.enorm);
+            push_tensor(&mut seen, &mut out, &m.hnorm);
+            push_linear(&mut seen, &mut out, &m.eh_proj);
+        }
+        if let Some(dh) = &self.draft_head {
+            push_tensor(&mut seen, &mut out, &dh.t);
+        }
+        if let Some(df) = &self.dflash2 {
+            for b in &df.buffers {
+                let key = b.contents().as_ptr() as usize;
+                if seen.insert(key) {
+                    out.push(b.clone());
+                }
+            }
+        }
         out
     }
 
@@ -3596,6 +4829,202 @@ impl LoadedGraph {
         self.dflash2.is_some()
     }
 
+    pub(crate) fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub(crate) fn has_drafter(&self) -> bool {
+        self.mtp.is_some() || self.dflash2.is_some()
+    }
+
+    pub(crate) fn mtp_checkpoint_id(&self) -> Option<&str> {
+        self.mtp.as_ref().map(|m| m.checkpoint_id.as_str())
+    }
+
+    pub(crate) fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    pub(crate) fn context_cap(&self) -> usize {
+        self.context_cap
+    }
+
+    pub(crate) fn cached_states(&self) -> crate::kernels::state_codec::CachedStates {
+        self.cached_states
+    }
+
+    /// Maximum concurrent batch rows (`0` when fitted under `--memory-limit-gb`,
+    /// else [`MAX_ROWS`] = 16).
+    pub(crate) fn max_batch_rows(&self) -> usize {
+        if self.memory_limit.is_some() { 0 } else { MAX_ROWS }
+    }
+
+    /// Maximum draft count allowed inside one packed verify block.
+    pub(crate) fn max_verify_block_drafts(&self) -> usize {
+        self.verify_max_drafts.clamp(1, MAX_ROWS - 1)
+    }
+
+    /// GPU bytes one session holds with caches for `capacity` tokens and
+    /// `checkpoints` snapshots (KV caches including optional MTP head, GDN
+    /// windows/states and verify alternates, MTP `pending_h`, and DFlash2 KV rings).
+    pub(crate) fn session_bytes_for(&self, capacity: usize, checkpoints: usize) -> u64 {
+        let cap = capacity.next_multiple_of(4) as u64;
+        let mut kv_row_bytes_total = 0u64;
+        for &(kvh, hd) in &self.kv_shapes {
+            kv_row_bytes_total +=
+                kvh as u64 * KvFormat::Bf16.row_bytes(hd) as u64;
+        }
+        if let Some(m) = &self.mtp {
+            kv_row_bytes_total +=
+                m.kv_heads as u64 * KvFormat::Bf16.row_bytes(m.head_dim) as u64;
+        }
+        let kv = 2 * kv_row_bytes_total * cap;
+        let mut gdn_conv = 0u64;
+        let mut gdn_state = 0u64;
+        let mut gdn_state_snap = 0u64;
+        for &(qkv_dim, ck, vh, hd) in &self.gdn_shapes {
+            let conv_taps = ck.saturating_sub(1);
+            gdn_conv += 4 * (conv_taps * qkv_dim) as u64;
+            let st_bytes = 4 * (vh * hd * hd) as u64;
+            gdn_state += st_bytes;
+            gdn_state_snap += match self.cached_states {
+                crate::kernels::state_codec::CachedStates::Exact => st_bytes,
+                crate::kernels::state_codec::CachedStates::Int8 => {
+                    crate::kernels::state_codec::state_codec_layer_bytes(vh * hd, hd)
+                        as u64
+                }
+            };
+        }
+        let gdn_live = gdn_conv + gdn_state;
+        let gdn_snap = gdn_conv + gdn_state_snap;
+        let pending = if self.mtp.is_some() {
+            4 * self.spec.dims.hidden_size as u64
+        } else {
+            0
+        };
+        let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
+            let full_slots = if df.config.has_full_attention() {
+                crate::dflash2::ring_slots_for_window(
+                    capacity.max(df.config.sliding_window),
+                )
+                .unwrap_or(df.config.ring_slots)
+            } else {
+                df.config.ring_slots
+            };
+            df.config
+                .layer_sliding_window
+                .iter()
+                .map(|w| {
+                    let slots =
+                        if w.is_some() { df.config.ring_slots } else { full_slots };
+                    2u64 * slots as u64
+                        * df.config.num_key_value_heads as u64
+                        * df.config.head_dim as u64
+                        * 2
+                })
+                .sum()
+        });
+        kv + 2 * gdn_live
+            + pending
+            + df_ring
+            + checkpoints as u64 * (gdn_snap + pending + df_ring)
+    }
+
+    /// Under `--memory-limit-gb`: binary searches the longest context whose
+    /// session (with `checkpoints` snapshots, growth to full capacity, and
+    /// speculative lookahead) fits what `limit` leaves after `allocated` bytes
+    /// (weights + scratch + optional ANE non-Vulkan memory).
+    pub(crate) fn fit_context(
+        &mut self,
+        limit: u64,
+        allocated: u64,
+        checkpoints: usize,
+    ) -> Result<usize> {
+        let room = limit.saturating_sub(allocated);
+        let max_ctx = self.spec.dims.max_position_embeddings.min(attention::MAX_SEQ)
+            / 4
+            * 4;
+        let mut lo = 0usize;
+        let mut hi = max_ctx / 4;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let ctx_cand = mid * 4;
+            if self.session_bytes_for(capacity_cap(ctx_cand), checkpoints) <= room {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let context = lo * 4;
+        ensure!(
+            context >= 4096,
+            "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: a context \
+             of {context} tokens (lily wants at least 4096)",
+            limit as f64 / (1u64 << 30) as f64,
+            room as f64 / 1e9,
+            allocated as f64 / 1e9
+        );
+        self.context_cap = context;
+        self.acquire_reserve =
+            Some(self.session_bytes_for(capacity_cap(context), checkpoints));
+        Ok(context)
+    }
+
+    /// Memory reserve required for session rotation on unconstrained loads
+    /// (`None` when fitted under `--memory-limit-gb`).
+    pub(crate) fn rotation_reserve(
+        &self,
+        max_seq: usize,
+        checkpoints: usize,
+    ) -> Option<usize> {
+        if self.memory_limit.is_some() {
+            return None;
+        }
+        let need = max_seq + self.verify_max_drafts + 2;
+        let capacity = (2 * need)
+            .next_multiple_of(4)
+            .min(capacity_cap(self.context_cap));
+        usize::try_from(self.session_bytes_for(capacity, checkpoints)).ok()
+    }
+
+    /// Persistence format key for `qwen35`/`qwen35moe` sessions (includes MTP
+    /// checkpoint identity and `cached_states`). Returns `None` when DFlash2 is
+    /// attached (DFlash2 sessions are not persisted).
+    pub(crate) fn persistence_format_for(
+        &self,
+        arch: &str,
+        kv: KvFormat,
+    ) -> Option<String> {
+        if self.dflash2.is_some() {
+            return None;
+        }
+        let states_part = match self.cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => "",
+            crate::kernels::state_codec::CachedStates::Int8 => ";states=int8",
+        };
+        let identity = format!(
+            "{};spec={};os={};mtp={};rows={};kv={:?};hidden={};gdn={:?}{states_part}",
+            self.checkpoint_id,
+            self.spec_hash,
+            std::env::consts::OS,
+            self.mtp_checkpoint_id().unwrap_or("none"),
+            self.prefill_chunk,
+            self.kv_shapes,
+            self.spec.dims.hidden_size,
+            self.gdn_shapes,
+        );
+        let hash = crate::sha256::hex(&crate::sha256::sha256(identity.as_bytes()));
+        let suffix = match self.cached_states {
+            crate::kernels::state_codec::CachedStates::Exact => "",
+            crate::kernels::state_codec::CachedStates::Int8 => "-int8",
+        };
+        Some(format!("qwen36-v1-{arch}-{}{suffix}-{hash}", kv.name()))
+    }
+
     /// Builds the flat [`LayerStatePlan`] blueprint consumed by
     /// [`UnifiedState`]. Slots `0..self.kv_shapes.len()` hold append-only BF16
     /// linear KV caches and slots `self.kv_shapes.len()..` hold GDN recurrent
@@ -3610,7 +5039,7 @@ impl LoadedGraph {
                 format: KvFormat::Bf16,
             });
         }
-        let with_alt = self.has_dflash2();
+        let with_alt = self.has_dflash2() || self.has_mtp();
         for &(qkv_dim, ck, vh, hd) in &self.gdn_shapes {
             plans.push(LayerStatePlan::Gdn {
                 qkv_dim,
@@ -3623,10 +5052,6 @@ impl LoadedGraph {
         plans
     }
 
-    pub(crate) fn dflash2_weights(&self) -> Option<&crate::dflash2::DFlash2Weights> {
-        self.dflash2.as_deref()
-    }
-
     #[cfg(target_os = "linux")]
     pub(crate) fn dflash2_weights_mut(
         &mut self,
@@ -3635,7 +5060,7 @@ impl LoadedGraph {
     }
 
     pub(crate) fn max_drafts(&self) -> usize {
-        if self.dflash2.is_some() { self.draft_depth } else { 0 }
+        if self.has_drafter() { self.draft_depth } else { 0 }
     }
 
     pub(crate) fn max_copy_drafts(&self) -> usize {
@@ -3647,7 +5072,7 @@ impl LoadedGraph {
     }
 
     pub(crate) fn self_gating_drafts(&self, _drafts: usize) -> bool {
-        self.dflash2.is_some() && crate::spec::control::draft_gate_env()
+        self.has_drafter() && crate::spec::control::draft_gate_env()
     }
 
     pub(crate) fn set_copy_draft_dists(
@@ -3916,11 +5341,914 @@ impl LoadedGraph {
         )
     }
 
-    /// Runs an initial DFlash2 draft block from anchor token `first` at `pos`.
+    /// Projects one normed MTP hidden row (`[hidden]`, F32) through the draft
+    /// LM head, using the narrow 98.6k-row view when `!wide && self.draft_narrow`
+    /// and falling back to the full vocabulary otherwise.
+    fn draft_head_logits<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        spec_sc: &GraphSpecScratch,
+        hn: &Tensor,
+        wide: bool,
+    ) -> Result<Tensor> {
+        use crate::engine::draft_vocab::{
+            DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, QWEN38_VOCAB,
+        };
+        let head = self
+            .draft_head
+            .as_ref()
+            .or_else(|| self.lm_head_qweight())
+            .context("missing LM head for MTP drafting")?;
+        if !wide
+            && self.draft_narrow
+            && head.rows == QWEN38_VOCAB
+            && head.mlx.is_none()
+            && (DRAFT_SPECIAL_FROM * head.row_bytes).is_multiple_of(4)
+        {
+            let low_bytes = DRAFT_LOW_ROWS * head.row_bytes;
+            let spec_rows = QWEN38_VOCAB - DRAFT_SPECIAL_FROM;
+            let spec_off = DRAFT_SPECIAL_FROM * head.row_bytes;
+            let low = QWeight {
+                t: head.t.view(0, &[low_bytes])?,
+                ty: head.ty,
+                cols: head.cols,
+                rows: DRAFT_LOW_ROWS,
+                row_bytes: head.row_bytes,
+                layout: head.layout,
+                mlx: None,
+            };
+            let special = QWeight {
+                t: head.t.view(spec_off, &[spec_rows * head.row_bytes])?,
+                ty: head.ty,
+                cols: head.cols,
+                rows: spec_rows,
+                row_bytes: head.row_bytes,
+                layout: head.layout,
+                mlx: None,
+            };
+            let low_out = spec_sc.mtp_narrow_logits.view(0, &[DRAFT_LOW_ROWS])?;
+            let spec_out =
+                spec_sc.mtp_narrow_logits.view(DRAFT_SPECIAL_FROM, &[spec_rows])?;
+            let p = open_pass(ctx, pass)?;
+            if qwen36::gemv_q8_0_k4096_takes(head) {
+                qwen36::gemv_q8_0_k4096(ctx, p, &low, hn, &low_out, 1)?;
+                qwen36::gemv_q8_0_k4096(ctx, p, &special, hn, &spec_out, 1)?;
+            } else {
+                glm53::gemv_sets(
+                    ctx,
+                    p,
+                    &[(&low, &low_out), (&special, &spec_out)],
+                    hn,
+                    1,
+                )?;
+            }
+            p.memory_barrier()?;
+            return Ok(spec_sc.mtp_narrow_logits.clone());
+        }
+        let vocab = self.spec.dims.vocab_size;
+        let out = spec_sc.mtp_logits.view(0, &[vocab])?;
+        let p = open_pass(ctx, pass)?;
+        glm53::gemv(ctx, p, head, hn, &out, 1)?;
+        p.memory_barrier()?;
+        Ok(out)
+    }
+
+    /// Embeds `tokens` (`[m]` U32), combines them with `hin` (`[m * h]` F32)
+    /// via `qwen36::mtp_cat`, and projects through `eh_proj` into `out_x`
+    /// (`[m, h]` BF16).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft_initial(
+    fn mtp_input<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        exec: &ExecScratch,
+        spec_sc: &GraphSpecScratch,
+        w: &MtpW,
+        tokens: &Tensor,
+        hin: &Tensor,
+        out_x: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        let h = self.spec.dims.hidden_size;
+        let e_f32 = spec_sc.mtp_e_f32.view(0, &[m * h])?;
+        match &self.embed {
+            EmbedTable::Gguf(q)
+                if matches!(q.ty, GgmlType::Q4K | GgmlType::Q8_0) =>
+            {
+                let p = open_pass(ctx, pass)?;
+                qwen36::embed(ctx, p, q, tokens, &e_f32, m)?;
+                p.memory_barrier()?;
+            }
+            EmbedTable::Gguf(q) if gpu_embed_gguf_ok(q) => {
+                let e_bf = spec_sc.mtp_e_bf16.view(0, &[m, h])?;
+                let p = open_pass(ctx, pass)?;
+                qwen_gguf::embed_bf16(ctx, p, q, tokens, &e_bf, m)?;
+                p.memory_barrier()?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &e_bf,
+                    &e_f32,
+                    m * h,
+                )?;
+                p.memory_barrier()?;
+            }
+            EmbedTable::Bf16(table) => {
+                let e_bf = spec_sc.mtp_e_bf16.view(0, &[m, h])?;
+                let p = open_pass(ctx, pass)?;
+                elementwise::gather_rows_bf16(ctx, p, table, tokens, &e_bf)?;
+                p.memory_barrier()?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &e_bf,
+                    &e_f32,
+                    m * h,
+                )?;
+                p.memory_barrier()?;
+            }
+            EmbedTable::Affine(qw) if gpu_embed_affine_ok(qw) => {
+                let e_bf = spec_sc.mtp_e_bf16.view(0, &[m, h])?;
+                let p = open_pass(ctx, pass)?;
+                quant::gather_rows_quant(ctx, p, qw, tokens, &e_bf)?;
+                p.memory_barrier()?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &e_bf,
+                    &e_f32,
+                    m * h,
+                )?;
+                p.memory_barrier()?;
+            }
+            EmbedTable::Affine(qw) => {
+                flush_pass(pass)?;
+                let ids = tokens.to_u32()?;
+                let e_bf = spec_sc.mtp_e_bf16.view(0, &[m, h])?;
+                embed_affine_host(qw, &ids[..m], h, &e_bf)?;
+                let p = open_pass(ctx, pass)?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &e_bf,
+                    &e_f32,
+                    m * h,
+                )?;
+                p.memory_barrier()?;
+            }
+            EmbedTable::Gguf(q) => {
+                flush_pass(pass)?;
+                let ids = tokens.to_u32()?;
+                let e_bf = spec_sc.mtp_e_bf16.view(0, &[m, h])?;
+                embed_gguf_host(q, &ids[..m], h, &e_bf)?;
+                let p = open_pass(ctx, pass)?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &e_bf,
+                    &e_f32,
+                    m * h,
+                )?;
+                p.memory_barrier()?;
+            }
+        }
+        let cat_f32 = spec_sc.mtp_cat_f32.view(0, &[m * 2 * h])?;
+        let cat_bf16 = spec_sc.mtp_cat_bf16.view(0, &[m, 2 * h])?;
+        let p = open_pass(ctx, pass)?;
+        qwen36::mtp_cat(
+            ctx,
+            p,
+            &e_f32,
+            hin,
+            &w.enorm,
+            &w.hnorm,
+            &cat_f32,
+            m,
+            h,
+            w.rms_eps,
+        )?;
+        p.memory_barrier()?;
+        elementwise::cast_f32_to_bf16(ctx, p, &cat_f32, &cat_bf16)?;
+        p.memory_barrier()?;
+        dispatch_linear_pass(
+            ctx,
+            pass,
+            &w.eh_proj,
+            &cat_bf16,
+            out_x,
+            m,
+            &exec.dequant_scratch,
+            &exec.f32_gemm_scratch,
+        )
+    }
+
+    /// Runs the companion MTP block (`w.layer`) over `m` tokens starting at
+    /// `pos0` against `ms.k` / `ms.v`, writing `keep` normed hidden rows into
+    /// `hn_out[0..keep * h]` (F32).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_hidden_into<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        ms: &GenericMtpState,
+        exec: &ExecScratch,
+        spec_sc: &GraphSpecScratch,
+        tokens: &Tensor,
+        hin: &Tensor,
+        pos0: usize,
+        m: usize,
+        keep: usize,
+        hn_out: &Tensor,
+    ) -> Result<()> {
+        let w = self.mtp.as_ref().context("no MTP head loaded")?;
+        let h = self.spec.dims.hidden_size;
+        ensure!(
+            keep <= m.min(spec_sc.verify_rows),
+            "{keep} hiddens of {m} MTP pairs"
+        );
+        ensure!((1..=exec.max_m).contains(&m), "MTP over {m} pairs");
+        ensure!(pos0 + m <= ms.capacity(), "MTP rows past the state's capacity");
+        let mut pool = exec.acts.state();
+        let x_in = pool.alloc_out("mtp_x", h, m, &[])?;
+        self.mtp_input(ctx, pass, exec, spec_sc, w, tokens, hin, &x_in, m)?;
+        for op in &w.layer.ops {
+            match op {
+                LoadedOp::RmsNorm { input, output, weight, eps, w_bias } => {
+                    let inp = pool.get(input, m)?;
+                    let width = inp.shape()[1];
+                    let out = pool.alloc_out(output, width, m, &[input])?;
+                    let p = open_pass(ctx, pass)?;
+                    norm::rmsnorm_bf16(ctx, p, &inp, weight, &out, *eps, *w_bias)?;
+                    p.memory_barrier()?;
+                }
+                LoadedOp::Linear { input, output, weight, bias } => {
+                    let inp = pool.get(input, m)?;
+                    let out_f = weight.out_features();
+                    let out = pool.alloc_out(output, out_f, m, &[input])?;
+                    dispatch_linear_pass(
+                        ctx,
+                        pass,
+                        weight,
+                        &inp,
+                        &out,
+                        m,
+                        &exec.dequant_scratch,
+                        &exec.f32_gemm_scratch,
+                    )?;
+                    ensure!(
+                        bias.is_none(),
+                        "companion MTP linear op does not support bias"
+                    );
+                }
+                LoadedOp::SplitQGate { input, q, gate, num_q_heads, head_dim } => {
+                    let inp_v = pool
+                        .get(input, m)?
+                        .view(0, &[m * num_q_heads, 2 * head_dim])?;
+                    let width = num_q_heads * head_dim;
+                    let q_v = pool
+                        .alloc_out(q, width, m, &[input])?
+                        .view(0, &[m * num_q_heads, *head_dim])?;
+                    let gate_v = pool
+                        .alloc_out(gate, width, m, &[input, q])?
+                        .view(0, &[m * num_q_heads, *head_dim])?;
+                    let p = open_pass(ctx, pass)?;
+                    attention::split_q_gate(ctx, p, &inp_v, &q_v, &gate_v)?;
+                    p.memory_barrier()?;
+                }
+                LoadedOp::QkNorm {
+                    q,
+                    k,
+                    q_weight,
+                    k_weight,
+                    head_dim,
+                    num_q_heads,
+                    num_kv_heads,
+                    eps,
+                    w_bias,
+                } => {
+                    let q_in =
+                        pool.get(q, m)?.view(0, &[m * num_q_heads, *head_dim])?;
+                    let q_out = pool
+                        .alloc_out(q, num_q_heads * head_dim, m, &[q])?
+                        .view(0, &[m * num_q_heads, *head_dim])?;
+                    let k_in =
+                        pool.get(k, m)?.view(0, &[m * num_kv_heads, *head_dim])?;
+                    let k_out = pool
+                        .alloc_out(k, num_kv_heads * head_dim, m, &[k])?
+                        .view(0, &[m * num_kv_heads, *head_dim])?;
+                    let p = open_pass(ctx, pass)?;
+                    norm::rmsnorm_bf16(
+                        ctx, p, &q_in, q_weight, &q_out, *eps, *w_bias,
+                    )?;
+                    norm::rmsnorm_bf16(
+                        ctx, p, &k_in, k_weight, &k_out, *eps, *w_bias,
+                    )?;
+                    p.memory_barrier()?;
+                }
+                LoadedOp::Rope { q, k, head_dim, num_q_heads, num_kv_heads, rot } => {
+                    let q_v = pool
+                        .get(q, m)?
+                        .view(0, &[m, *num_q_heads, *head_dim])?;
+                    let k_v = pool
+                        .get(k, m)?
+                        .view(0, &[m, *num_kv_heads, *head_dim])?;
+                    let p = open_pass(ctx, pass)?;
+                    attention::rope_neox(
+                        ctx,
+                        p,
+                        &q_v,
+                        *num_q_heads,
+                        *rot,
+                        pos0,
+                        w.rope_theta,
+                        Rope::Delta(0),
+                    )?;
+                    attention::rope_neox(
+                        ctx,
+                        p,
+                        &k_v,
+                        *num_kv_heads,
+                        *rot,
+                        pos0,
+                        w.rope_theta,
+                        Rope::Delta(0),
+                    )?;
+                    p.memory_barrier()?;
+                }
+                LoadedOp::GqaAttention {
+                    q,
+                    k,
+                    v,
+                    output,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                    gate,
+                    ..
+                } => {
+                    let q_t = pool.get(q, m)?;
+                    let k_t = pool.get(k, m)?;
+                    let v_t = pool.get(v, m)?;
+                    let gate_t = match gate.as_deref() {
+                        Some(gn) => Some((gn, pool.get(gn, m)?)),
+                        None => None,
+                    };
+                    let q_stride = num_q_heads * head_dim;
+                    let out_t = match gate.as_deref() {
+                        Some(gn) => {
+                            pool.alloc_out(output, q_stride, m, &[q, k, v, gn])?
+                        }
+                        None => pool.alloc_out(output, q_stride, m, &[q, k, v])?,
+                    };
+                    let p = open_pass(ctx, pass)?;
+                    let k_v = k_t.view(0, &[m, *num_kv_heads, *head_dim])?;
+                    let v_v = v_t.view(0, &[m, *num_kv_heads, *head_dim])?;
+                    attention::scatter_kv(ctx, p, &ms.k, &k_v, pos0)?;
+                    attention::scatter_kv(ctx, p, &ms.v, &v_v, pos0)?;
+                    p.level_barrier(&[&ms.k.values, &ms.v.values])?;
+                    let q_v = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
+                    let out_v = out_t.view(0, &[m, *num_q_heads, *head_dim])?;
+                    let mut gate_fused = false;
+                    if m == 1 {
+                        if let Some((_, ref g_t)) = gate_t {
+                            let g_m = g_t.view(0, &[1, *num_q_heads, *head_dim])?;
+                            attention::sdpa_decode_split64_bf16_gated_rows(
+                                ctx,
+                                p,
+                                &q_v,
+                                |_| Ok(((&ms.k).into(), (&ms.v).into(), pos0 + 1)),
+                                &g_m,
+                                &out_v,
+                                &exec.attn_gated_scratch,
+                                exec.attn_gated_scratch_per_slot,
+                                *scale,
+                                &exec.split_partials,
+                                exec.split_partials_per_slot,
+                                &exec.split_stats,
+                                exec.split_stats_per_slot,
+                            )?;
+                            gate_fused = true;
+                        } else {
+                            attention::sdpa_decode(
+                                ctx,
+                                p,
+                                &q_v,
+                                &ms.k,
+                                &ms.v,
+                                &out_v,
+                                pos0 + 1,
+                                *scale,
+                                Some((&exec.split_partials, &exec.split_stats)),
+                            )?;
+                        }
+                    } else if *head_dim == 256 && *num_q_heads / *num_kv_heads <= 8 {
+                        attention::sdpa_prefill(
+                            ctx,
+                            p,
+                            &q_v,
+                            &ms.k.values,
+                            &ms.v.values,
+                            &out_v,
+                            pos0,
+                            *scale,
+                        )?;
+                    } else {
+                        for t in 0..m {
+                            let q_row =
+                                q_v.view(t * q_stride, &[*num_q_heads, *head_dim])?;
+                            let o_row =
+                                out_v.view(t * q_stride, &[*num_q_heads, *head_dim])?;
+                            attention::sdpa_decode(
+                                ctx,
+                                p,
+                                &q_row,
+                                &ms.k,
+                                &ms.v,
+                                &o_row,
+                                pos0 + t + 1,
+                                *scale,
+                                Some((&exec.split_partials, &exec.split_stats)),
+                            )?;
+                            if pos0 + t + 1 > attention::SDPA_SPLIT {
+                                p.level_barrier(&[
+                                    &exec.split_partials,
+                                    &exec.split_stats,
+                                ])?;
+                            }
+                        }
+                    }
+                    p.memory_barrier()?;
+                    if !gate_fused && let Some((gate_name, g_t)) = gate_t {
+                        let gated = pool.alloc_out(
+                            output,
+                            q_stride,
+                            m,
+                            &[output, gate_name],
+                        )?;
+                        let o_flat = out_t.view(0, &[m, q_stride])?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::sigmoid_mul_bf16(ctx, p, &g_t, &o_flat, &gated)?;
+                        p.memory_barrier()?;
+                    }
+                }
+                LoadedOp::SiluMul { gate, up, output } => {
+                    let g = pool.get(gate, m)?;
+                    let u = pool.get(up, m)?;
+                    let width = g.shape()[1];
+                    let out = pool.alloc_out(output, width, m, &[gate, up])?;
+                    let p = open_pass(ctx, pass)?;
+                    elementwise::silu_mul_bf16(ctx, p, &g, &u, &out)?;
+                    p.memory_barrier()?;
+                }
+                LoadedOp::Add { a, b, output } => {
+                    let ta = pool.get(a, m)?;
+                    let tb = pool.get(b, m)?;
+                    let width = ta.shape()[1];
+                    let out = pool.alloc_out(output, width, m, &[a, b])?;
+                    let p = open_pass(ctx, pass)?;
+                    elementwise::add_bf16(ctx, p, &ta, &tb, &out)?;
+                    p.memory_barrier()?;
+                }
+                LoadedOp::MoeBlock { input, output, moe: m_cfg } => {
+                    let inp = pool.get(input, m)?;
+                    let out = pool.alloc_out(output, h, m, &[input])?;
+                    run_moe_block(
+                        ctx,
+                        pass,
+                        m_cfg,
+                        &inp,
+                        &out,
+                        m,
+                        h,
+                        &exec.dequant_scratch,
+                        &exec.f32_gemm_scratch,
+                        exec.moe.as_ref().context("MoE scratch missing")?,
+                    )?;
+                }
+                _ => bail!("unsupported op inside companion MTP layer"),
+            }
+        }
+        if keep == 0 {
+            return Ok(());
+        }
+        let x_final = pool.get("mtp_x", m)?;
+        let x_tail = x_final.view((m - keep) * h, &[keep, h])?;
+        let hn_bf = spec_sc.mtp_hn_bf16.view(0, &[keep, h])?;
+        let hn_dst = hn_out.view(0, &[keep * h])?;
+        let p = open_pass(ctx, pass)?;
+        norm::rmsnorm_bf16(ctx, p, &x_tail, &w.head_norm, &hn_bf, w.rms_eps, 0.0)?;
+        p.memory_barrier()?;
+        crate::kernels::dflash2::cast_bf16_to_f32(
+            ctx,
+            p,
+            &hn_bf,
+            &hn_dst,
+            keep * h,
+        )?;
+        p.memory_barrier()
+    }
+
+    /// Chains `limit` MTP proposals inside a single command buffer, starting
+    /// from the already-computed normed MTP hidden row `spec_sc.mtp_hn[row0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_chain<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        ms: &GenericMtpState,
+        exec: &ExecScratch,
+        spec_sc: &GraphSpecScratch,
+        sampler: &crate::kernels::sample::SamplerScratch,
+        row0: usize,
+        next_pos: usize,
+        limit: usize,
+        wide: bool,
+        params: &crate::kernels::sample::SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let max_chain = MTP_MAX_DRAFTS.min(spec_sc.verify_rows.saturating_sub(1));
+        ensure!(limit <= max_chain, "MTP chain of {limit} exceeds {max_chain}");
+        let h = self.spec.dims.hidden_size;
+        let head_params = crate::kernels::sample::draft_params(params);
+        for i in 0..limit {
+            let hn = if i == 0 {
+                spec_sc.mtp_hn.view(row0 * h, &[h])?
+            } else {
+                spec_sc.mtp_hn_step.clone()
+            };
+            let logits = self.draft_head_logits(ctx, pass, spec_sc, &hn, wide)?;
+            let out = spec_sc.mtp_io.view(1 + i, &[1])?;
+            let prob = spec_sc.mtp_prob.view(i, &[1])?;
+            let dist = spec_sc.draft_dists.slot(i)?;
+            let p = open_pass(ctx, pass)?;
+            crate::kernels::sample::sample_draft_prob_f32(
+                ctx,
+                p,
+                &logits,
+                sampler,
+                &head_params,
+                crate::kernels::sample::draft_step(step0 + i),
+                &out,
+                &dist,
+                &prob,
+                &spec_sc.mtp_draft_argmax_sums,
+            )?;
+            p.memory_barrier()?;
+            if i + 1 < limit {
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    pass,
+                    ms,
+                    exec,
+                    spec_sc,
+                    &out,
+                    &hn,
+                    next_pos + i,
+                    1,
+                    1,
+                    &spec_sc.mtp_hn_step,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// For a prompt run with the MTP head: `spec_sc.mtp_hidden_norm_bf16`
+    /// already holds the `m` normed trunk hidden rows (and `spec_sc.mtp_hbuf[0..h]`
+    /// holds the session's `pending_h`). Casts rows `0..m` into `mtp_hbuf[h..]`
+    /// and runs the MTP block over `(tokens[0..m], mtp_hbuf[0..m])` at `pos0..`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_prompt<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        ms: &GenericMtpState,
+        exec: &ExecScratch,
+        spec_sc: &GraphSpecScratch,
+        tokens: &Tensor,
+        pos0: usize,
+        m: usize,
+    ) -> Result<()> {
+        let h = self.spec.dims.hidden_size;
+        let norm_bf = spec_sc.mtp_hidden_norm_bf16.view(0, &[m * h])?;
+        let norm_dst = spec_sc.mtp_hbuf.view(h, &[m * h])?;
+        let p = open_pass(ctx, pass)?;
+        crate::kernels::dflash2::cast_bf16_to_f32(
+            ctx,
+            p,
+            &norm_bf,
+            &norm_dst,
+            m * h,
+        )?;
+        p.memory_barrier()?;
+        let hin = spec_sc.mtp_hbuf.view(0, &[m * h])?;
+        self.encode_mtp_hidden_into(
+            ctx,
+            pass,
+            ms,
+            exec,
+            spec_sc,
+            tokens,
+            &hin,
+            pos0,
+            m,
+            0,
+            &spec_sc.mtp_hn,
+        )
+    }
+
+    /// Batched MTP prefix update for packed multi-session decode/verify passes:
+    /// computes only the MTP K/V projections (+ QK norm and RoPE on K), scatters
+    /// each session's rows into its `GenericMtpState` KV cache, and updates
+    /// single-row `pending_h`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_sessions<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        runs: &[SessionRun<'_>],
+        mtp_states: &[Option<&GenericMtpState>],
+        exec: &ExecScratch,
+        spec_sc: &GraphSpecScratch,
+        ids: &Tensor,
+    ) -> Result<()> {
+        let Some(w) = self.mtp.as_ref() else {
+            return Ok(());
+        };
+        ensure!(runs.len() == mtp_states.len(), "MTP session slice length mismatch");
+        let h = self.spec.dims.hidden_size;
+        let m: usize = runs.iter().map(|r| r.len).sum();
+        if m == 0 {
+            return Ok(());
+        }
+        let mut off = 0usize;
+        for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
+            let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
+            let start = off * h;
+            let p = open_pass(ctx, pass)?;
+            elementwise::copy_words(
+                ctx,
+                p,
+                &ms.pending_h,
+                &spec_sc.mtp_hbuf.view(start, &[h])?,
+            )?;
+            if run.len > 1 {
+                let width = (run.len - 1) * h;
+                let src_bf =
+                    spec_sc.mtp_hidden_norm_bf16.view(start, &[width])?;
+                let dst_f = spec_sc.mtp_hbuf.view(start + h, &[width])?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx, p, &src_bf, &dst_f, width,
+                )?;
+            }
+            off += run.len;
+        }
+        let p = open_pass(ctx, pass)?;
+        p.memory_barrier()?;
+        let mut pool = exec.acts.state();
+        let x_in = pool.alloc_out("mtp_x", h, m, &[])?;
+        let hin = spec_sc.mtp_hbuf.view(0, &[m * h])?;
+        self.mtp_input(ctx, pass, exec, spec_sc, w, ids, &hin, &x_in, m)?;
+        let xn = pool.alloc_out("mtp_xn", h, m, &["mtp_x"])?;
+        let p = open_pass(ctx, pass)?;
+        norm::rmsnorm_bf16(ctx, p, &x_in, &w.attn_norm, &xn, w.rms_eps, 0.0)?;
+        p.memory_barrier()?;
+        let kv_w = w.kv_heads * w.head_dim;
+        let k_out = pool.alloc_out("mtp_k", kv_w, m, &["mtp_xn"])?;
+        let v_out = pool.alloc_out("mtp_v", kv_w, m, &["mtp_xn"])?;
+        dispatch_linear_pass(
+            ctx,
+            pass,
+            &w.k_weight,
+            &xn,
+            &k_out,
+            m,
+            &exec.dequant_scratch,
+            &exec.f32_gemm_scratch,
+        )?;
+        dispatch_linear_pass(
+            ctx,
+            pass,
+            &w.v_weight,
+            &xn,
+            &v_out,
+            m,
+            &exec.dequant_scratch,
+            &exec.f32_gemm_scratch,
+        )?;
+        let k_in = k_out.view(0, &[m * w.kv_heads, w.head_dim])?;
+        let k_normed = pool
+            .alloc_out("mtp_k", kv_w, m, &["mtp_k"])?
+            .view(0, &[m * w.kv_heads, w.head_dim])?;
+        let p = open_pass(ctx, pass)?;
+        norm::rmsnorm_bf16(ctx, p, &k_in, &w.k_norm, &k_normed, w.rms_eps, 0.0)?;
+        p.memory_barrier()?;
+        let mut run_off = 0usize;
+        for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
+            let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
+            let skip = usize::from(ms.pos > run.pos);
+            let k_view =
+                k_normed.view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
+            let v_view =
+                v_out.view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
+            if run.len > skip {
+                let p = open_pass(ctx, pass)?;
+                attention::rope_neox(
+                    ctx,
+                    p,
+                    &k_view,
+                    w.kv_heads,
+                    w.rope_dim,
+                    run.pos,
+                    w.rope_theta,
+                    Rope::Delta(0),
+                )?;
+                p.memory_barrier()?;
+                let k_sc = k_view.view(
+                    skip * kv_w,
+                    &[run.len - skip, w.kv_heads, w.head_dim],
+                )?;
+                let v_sc = v_view.view(
+                    skip * kv_w,
+                    &[run.len - skip, w.kv_heads, w.head_dim],
+                )?;
+                attention::scatter_kv(ctx, p, &ms.k, &k_sc, run.pos + skip)?;
+                attention::scatter_kv(ctx, p, &ms.v, &v_sc, run.pos + skip)?;
+                p.level_barrier(&[&ms.k.values, &ms.v.values])?;
+            }
+            if run.len == 1 {
+                let src_bf = spec_sc
+                    .mtp_hidden_norm_bf16
+                    .view(run_off * h, &[h])?;
+                let p = open_pass(ctx, pass)?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &src_bf,
+                    &ms.pending_h,
+                    h,
+                )?;
+                p.memory_barrier()?;
+            }
+            run_off += run.len;
+        }
+        Ok(())
+    }
+
+    /// Runs trunk prefill and companion MTP catch-up over `tokens` in chunks
+    /// up to `exec.max_m()`, updating `state`, `spec_state.mtp`, and
+    /// `spec_state.draft_vocab`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_mtp(
         &self,
         ctx: &MetalContext,
+        state: &mut UnifiedState,
+        exec: &ExecScratch,
+        logits_buf: &Tensor,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &mut GraphSpecScratch,
+        tokens: &[u32],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let h = self.spec.dims.hidden_size;
+        let has_mtp = self.mtp.is_some() && spec_state.mtp.is_some();
+        let has_df2 = self.dflash2.is_some()
+            && spec_state.dflash2.is_some()
+            && spec_sc.dflash2.is_some();
+        let step_cap = exec.max_m().max(1);
+        let mut fed = 0usize;
+        while fed < tokens.len() {
+            if fed > 0 && stop() {
+                break;
+            }
+            let chunk_len = (tokens.len() - fed).min(step_cap);
+            let chunk = &tokens[fed..fed + chunk_len];
+            let pos0 = state.pos();
+            spec_state.note_input(pos0, chunk);
+            if has_mtp {
+                spec_state.ensure_capacity(ctx, self, pos0 + chunk_len, pos0)?;
+                let m = spec_state.mtp.as_ref().context("missing MTP state")?;
+                spec_sc
+                    .mtp_hbuf
+                    .view(0, &[h])?
+                    .write_bytes(m.pending_h.contents())?;
+                spec_sc
+                    .mtp_tokens_buf
+                    .view(0, &[chunk_len])?
+                    .write_bytes(bytemuck::cast_slice(chunk))?;
+            }
+            let df_aux = spec_sc
+                .dflash2
+                .as_ref()
+                .map(|dsc| (&dsc.aux_prefill, 0usize, chunk_len));
+            let mtp_hidden_out =
+                has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
+            let mut pass = None;
+            let run = SessionRun { state: &*state, pos: pos0, len: chunk_len };
+            self.forward_layout_pass_inner(
+                ctx,
+                &mut pass,
+                None,
+                &[run],
+                exec,
+                None,
+                Some(chunk),
+                logits_buf,
+                LogitsMode::None,
+                None,
+                df_aux,
+                None,
+                mtp_hidden_out,
+            )?;
+            if has_df2 {
+                let p = open_pass(ctx, &mut pass)?;
+                self.materialize_dflash2_prefill(
+                    ctx, p, spec_state, spec_sc, pos0, chunk_len,
+                )?;
+            }
+            if has_mtp {
+                let tok_v = spec_sc.mtp_tokens_buf.view(0, &[chunk_len])?;
+                let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
+                self.encode_mtp_prompt(
+                    ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0, chunk_len,
+                )?;
+            }
+            if let Some(p) = pass.take() {
+                p.commit_wait()?;
+            }
+            if let Some(ms) = &mut spec_state.mtp {
+                let last_bf = spec_sc
+                    .mtp_hidden_norm_bf16
+                    .view((chunk_len - 1) * h, &[h])?;
+                let last_f32: Vec<f32> = bytemuck::cast_slice::<u8, bf16>(
+                    last_bf.contents(),
+                )
+                .iter()
+                .map(|v| v.to_f32())
+                .collect();
+                ms.pending_h.write_bytes(bytemuck::cast_slice(&last_f32))?;
+                ms.pos = pos0 + chunk_len;
+            }
+            state.advance(chunk_len);
+            fed += chunk_len;
+        }
+        if let Some(h) = &mut spec_state.hybrid {
+            h.reset_for_generation();
+        }
+        Ok(fed)
+    }
+
+    fn collect_mtp_proposals(
+        &self,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &GraphSpecScratch,
+        limit: usize,
+        params: &crate::kernels::sample::SamplingParams,
+    ) -> Result<Vec<u32>> {
+        crate::engine::proposals::Proposals::after_anchor(
+            &spec_sc.mtp_io,
+            &spec_sc.mtp_prob,
+        )
+        .stage_chain(limit, &mut spec_state.last_drafts, |ids, probs| {
+            if crate::kernels::sample::samples(params) {
+                return ids.to_vec();
+            }
+            let chain_floor = chain_min_prob();
+            let mut cum_prob = 1.0f32;
+            for (i, &prob) in probs.iter().enumerate() {
+                cum_prob *= prob;
+                let floor = if i == 0 { self.draft_min_prob } else { chain_floor };
+                if cum_prob < floor {
+                    return ids[..i].to_vec();
+                }
+            }
+            ids.to_vec()
+        })
+    }
+
+    fn collect_dflash2_proposals(
+        &self,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &GraphSpecScratch,
+        limit: usize,
+    ) -> Result<Vec<u32>> {
+        crate::dflash2::Proposals::new(&spec_sc.draft_tokens, &spec_sc.draft_probs)
+            .stage(limit, self.dflash2_gate(), &mut spec_state.last_drafts)
+    }
+
+    /// Runs an initial draft block from anchor token `first` at `pos`,
+    /// supporting DFlash2, companion MTP, and hybrid DFlash2+MTP switching.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_initial_with_exec(
+        &self,
+        ctx: &MetalContext,
+        exec: &ExecScratch,
+        sampler: &crate::kernels::sample::SamplerScratch,
         spec_state: &mut GraphSpecState,
         spec_sc: &mut GraphSpecScratch,
         pos: usize,
@@ -3928,58 +6256,157 @@ impl LoadedGraph {
         first: u32,
         drafts: usize,
         params: &crate::kernels::sample::SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        self.draft_initial_inner(
+            ctx,
+            Some(exec),
+            Some(sampler),
+            spec_state,
+            spec_sc,
+            pos,
+            max_capacity,
+            first,
+            drafts,
+            params,
+            step0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_initial_inner(
+        &self,
+        ctx: &MetalContext,
+        exec: Option<&ExecScratch>,
+        sampler: Option<&crate::kernels::sample::SamplerScratch>,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &mut GraphSpecScratch,
+        pos: usize,
+        max_capacity: usize,
+        first: u32,
+        drafts: usize,
+        params: &crate::kernels::sample::SamplingParams,
+        step0: usize,
     ) -> Result<Vec<u32>> {
         let vocab = self.spec.dims.vocab_size;
         ensure!((first as usize) < vocab, "token id {first} out of vocab {vocab}");
         spec_sc.copy_drafts.clear();
-        let Some(df) = self.dflash2.as_ref() else {
+        if !self.has_drafter() {
             spec_state.last_drafts.clear();
             return Ok(Vec::new());
-        };
+        }
+        let use_df2 = spec_state.use_dflash2();
+        spec_state.last_draft_dflash2 = use_df2;
         let room = max_capacity.saturating_sub(pos + 2);
-        let limit = drafts.min(self.max_drafts()).min(room);
+        let cap = if use_df2 {
+            self.max_drafts()
+        } else {
+            self.max_drafts().min(MTP_MAX_DRAFTS)
+        };
+        let limit = drafts.min(cap).min(room);
         if limit == 0 {
             spec_state.last_drafts.clear();
             return Ok(Vec::new());
         }
         let need_cap = (pos + 1 + limit).max(pos + 3).min(max_capacity);
         spec_state.ensure_capacity(ctx, self, need_cap, pos)?;
-        let dst = spec_state.dflash2.as_ref().context("missing DFlash2 state")?;
-        let dsc = spec_sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
-        let attn_len = df.config.attn_block_len(limit);
-        let mut block_ids = vec![df.config.mask_token_id; attn_len];
-        block_ids[0] = first;
-        dsc.block_ids
-            .view(0, &[attn_len])?
-            .write_bytes(bytemuck::cast_slice(&block_ids))?;
-        let h = self.spec.dims.hidden_size;
-        let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
-        let host_embedded = self.embed_tokens_host_if_needed(&block_ids, &x_bf16)?;
-        let rng_step = dst.next_rng_step(limit);
-        let pass = ctx.begin_concurrent()?;
-        #[cfg(target_os = "linux")]
-        pass.set_short();
-        self.encode_dflash2_draft(
-            ctx,
-            &pass,
-            dst,
-            dsc,
-            spec_sc,
-            pos,
-            limit,
-            params,
-            rng_step,
-            host_embedded,
+        if use_df2 {
+            let df = self.dflash2.as_ref().context("missing DFlash2 weights")?;
+            let dst =
+                spec_state.dflash2.as_ref().context("missing DFlash2 state")?;
+            let dsc =
+                spec_sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = first;
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            let h = self.spec.dims.hidden_size;
+            let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+            let host_embedded =
+                self.embed_tokens_host_if_needed(&block_ids, &x_bf16)?;
+            let rng_step = dst.next_rng_step(limit);
+            let pass = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            pass.set_short();
+            self.encode_dflash2_draft(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                spec_sc,
+                pos,
+                limit,
+                params,
+                rng_step,
+                host_embedded,
+            )?;
+            pass.commit_wait()?;
+            return self.collect_dflash2_proposals(spec_state, spec_sc, limit);
+        }
+        let exec = exec.context(
+            "companion MTP drafting requires ExecScratch; use draft_initial_with_exec",
         )?;
-        pass.commit_wait()?;
-        crate::dflash2::Proposals::new(&spec_sc.draft_tokens, &spec_sc.draft_probs)
-            .stage(limit, self.dflash2_gate(), &mut spec_state.last_drafts)
+        let sampler = sampler.context(
+            "companion MTP drafting requires SamplerScratch; use draft_initial_with_exec",
+        )?;
+        let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
+        ensure!(ms.pos == pos, "MTP state at {}, expected {pos}", ms.pos);
+        spec_sc.mtp_io.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+        let wide = spec_state.draft_vocab.wide(pos);
+        let mtp_step0 = spec_state
+            .hybrid
+            .as_ref()
+            .map_or(step0, |h| h.next_mtp_rng_step(limit));
+        let token = spec_sc.mtp_io.view(0, &[1])?;
+        let hin = ms.pending_h.clone();
+        let mut pass = Some(ctx.begin_concurrent()?);
+        #[cfg(target_os = "linux")]
+        if let Some(p) = pass.as_ref() {
+            p.set_short();
+        }
+        self.encode_mtp_hidden_into(
+            ctx,
+            &mut pass,
+            ms,
+            exec,
+            spec_sc,
+            &token,
+            &hin,
+            pos,
+            1,
+            1,
+            &spec_sc.mtp_hn,
+        )?;
+        self.encode_mtp_chain(
+            ctx,
+            &mut pass,
+            ms,
+            exec,
+            spec_sc,
+            sampler,
+            0,
+            pos + 1,
+            limit,
+            wide,
+            params,
+            mtp_step0,
+        )?;
+        if let Some(p) = pass.take() {
+            p.commit_wait()?;
+        }
+        if let Some(m) = &mut spec_state.mtp {
+            m.pos = pos + 1;
+        }
+        self.collect_mtp_proposals(spec_state, spec_sc, limit, params)
     }
 
     /// Runs speculative verification over `[pending, drafts...]` using
     /// [`LogitsMode::All`] and [`crate::kernels::sample::VerifySampling`].
     /// Captures post-row-0 GDN rollback snapshots when `rows > 1` and the model
-    /// has tiled GDN layers.
+    /// has tiled GDN layers, and folds companion MTP hidden catch-up when
+    /// drafting with MTP.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify<'a>(
         &self,
@@ -4055,9 +6482,15 @@ impl LoadedGraph {
         let snap_row = had_gdn_snapshot.then_some(0);
         let df_aux =
             spec_sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
+        let has_mtp = self.mtp.is_some() && spec_state.mtp.is_some();
+        let fold = !spec_state.use_dflash2()
+            && has_mtp
+            && spec_state.mtp.as_ref().is_some_and(|m| m.pos == pos + 1)
+            && rows > 1;
+        let mtp_hidden_out = has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
         let mut pass: Option<ComputePass<'a>> = None;
         let run = SessionRun { state: &*state, pos, len: rows };
-        self.forward_layout_pass_with_spec(
+        self.forward_layout_pass_inner(
             ctx,
             &mut pass,
             None,
@@ -4070,7 +6503,39 @@ impl LoadedGraph {
             snap_row,
             df_aux,
             spec_sc.gdn_replay.as_ref(),
+            mtp_hidden_out,
         )?;
+        if fold && let Some(ms) = spec_state.mtp.as_ref() {
+            let h = self.spec.dims.hidden_size;
+            let count = rows - 1;
+            let norm_bf = spec_sc.mtp_hidden_norm_bf16.view(0, &[count * h])?;
+            let hin = spec_sc.mtp_hbuf.view(0, &[count * h])?;
+            let p = open_pass(ctx, &mut pass)?;
+            #[cfg(target_os = "linux")]
+            p.set_short();
+            crate::kernels::dflash2::cast_bf16_to_f32(
+                ctx,
+                p,
+                &norm_bf,
+                &hin,
+                count * h,
+            )?;
+            p.memory_barrier()?;
+            let draft_toks = spec_sc.tokens.view(1, &[count])?;
+            self.encode_mtp_hidden_into(
+                ctx,
+                &mut pass,
+                ms,
+                exec,
+                spec_sc,
+                &draft_toks,
+                &hin,
+                pos + 1,
+                count,
+                count,
+                &spec_sc.mtp_hn,
+            )?;
+        }
         let p = open_pass(ctx, &mut pass)?;
         #[cfg(target_os = "linux")]
         p.set_short();
@@ -4091,26 +6556,57 @@ impl LoadedGraph {
             crate::generate::completed_verification(ctx, &spec_sc.draws, rows)?;
         spec_state.pending = Some(VerifiedGraphRows {
             pos,
+            pending,
             rows,
             draws: draws.clone(),
+            folded: fold,
             next_drafts,
             params: *params,
             step0,
             had_gdn_snapshot,
+            verified_dflash2: spec_state.last_draft_dflash2,
         });
         state.advance(rows);
         Ok((draws, done))
     }
 
-    /// Commits `accepted` verified drafts, rolls back GDN state if needed,
-    /// materializes accepted rows into DFlash2 KV rings, and optionally drafts
-    /// the next block.
+    /// Commits `accepted` verified drafts with full companion MTP catch-up,
+    /// MTP chain drafting, DFlash2 ring materialization, and hybrid switching.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_speculation(
+    pub(crate) fn finish_speculation_with_exec(
         &self,
         ctx: &MetalContext,
         state: &mut UnifiedState,
         max_capacity: usize,
+        exec: &ExecScratch,
+        sampler: &crate::kernels::sample::SamplerScratch,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &mut GraphSpecScratch,
+        accepted: usize,
+        propose: bool,
+        draft: crate::metal::PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        self.finish_speculation_inner(
+            ctx,
+            state,
+            max_capacity,
+            Some(exec),
+            sampler,
+            spec_state,
+            spec_sc,
+            accepted,
+            propose,
+            draft,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_speculation_inner(
+        &self,
+        ctx: &MetalContext,
+        state: &mut UnifiedState,
+        max_capacity: usize,
+        exec: Option<&ExecScratch>,
         sampler: &crate::kernels::sample::SamplerScratch,
         spec_state: &mut GraphSpecState,
         spec_sc: &mut GraphSpecScratch,
@@ -4121,18 +6617,23 @@ impl LoadedGraph {
         draft.wait()?;
         let VerifiedGraphRows {
             pos: pos0,
+            pending,
             rows,
             draws,
+            folded,
             next_drafts,
             params,
             step0,
             had_gdn_snapshot,
+            verified_dflash2,
         } = spec_state.pending.take().context("no graph_ir verify pass pending")?;
         let rb = crate::spec::accept::RollbackState::from_step(
             pos0, rows, step0, &draws, accepted,
         )?;
         let kept = rb.kept;
         state.rollback(rb.new_pos)?;
+        spec_state.last_verified_dflash2 = verified_dflash2;
+        spec_state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
         spec_state.last_drafts.clear();
         spec_sc.copy_drafts.clear();
         let need_replay = rb.need_replay && had_gdn_snapshot;
@@ -4144,20 +6645,65 @@ impl LoadedGraph {
         }
         rb.uncount_if_penalized(&params, &draws, sampler);
 
+        let use_df2 = spec_state.use_dflash2();
+        spec_state.last_draft_dflash2 = use_df2;
         let has_df2 = self.dflash2.is_some()
             && spec_state.dflash2.is_some()
             && spec_sc.dflash2.is_some();
-        let room = max_capacity.saturating_sub(state.pos() + 2);
-        let limit = if propose && has_df2 && next_drafts > 0 {
-            next_drafts.min(self.max_drafts()).min(room)
+        let has_mtp = self.mtp.is_some() && spec_state.mtp.is_some();
+
+        let propose = propose && next_drafts > 0 && draft_fits(pos0 + kept, max_capacity);
+        let mtp_cap = spec_state
+            .mtp
+            .as_ref()
+            .map_or(max_capacity, GenericMtpState::capacity);
+        let (pairs, draft_ok) = mtp_pairs(pos0, accepted, propose, mtp_cap);
+        let limit = if (has_mtp && draft_ok) || (has_df2 && use_df2 && propose) {
+            let room = max_capacity.saturating_sub(state.pos() + 2);
+            let cap = if use_df2 {
+                self.max_drafts()
+            } else {
+                self.max_drafts().min(MTP_MAX_DRAFTS)
+            };
+            next_drafts.min(cap).min(room)
         } else {
             0
         };
+        let next_mtp_pos = pos0 + 1 + pairs;
+        if has_mtp && folded && let Some(m) = &mut spec_state.mtp {
+            m.pos = next_mtp_pos;
+        }
         if limit > 0 {
-            let grow_to = (state.pos() + 1 + limit).min(max_capacity);
+            let grow_to = (next_mtp_pos + limit - 1).min(max_capacity);
             spec_state.ensure_capacity(ctx, self, grow_to, state.pos())?;
         }
-        let need_df2_draft = has_df2 && limit > 0;
+        let need_pending_mtp = has_mtp
+            && !folded
+            && spec_state.mtp.as_ref().is_some_and(|m| m.pos == pos0)
+            && pos0 < spec_state.mtp.as_ref().map_or(0, GenericMtpState::capacity);
+        let need_mtp_hidden = has_mtp && pairs > 0 && !folded;
+        let need_mtp_chain = has_mtp && !use_df2 && limit > 0;
+        let need_df2_draft = has_df2 && use_df2 && limit > 0;
+        let h = self.spec.dims.hidden_size;
+
+        if need_pending_mtp || need_mtp_hidden || need_mtp_chain {
+            ensure!(
+                exec.is_some(),
+                "companion MTP catch-up/drafting requires ExecScratch; use finish_speculation_with_exec"
+            );
+        }
+        if need_pending_mtp {
+            spec_sc
+                .mtp_tokens_buf
+                .view(0, &[1])?
+                .write_bytes(bytemuck::cast_slice(&[pending]))?;
+            if let Some(m) = &spec_state.mtp {
+                spec_sc
+                    .mtp_hbuf
+                    .view(0, &[h])?
+                    .write_bytes(m.pending_h.contents())?;
+            }
+        }
         let host_embedded = if need_df2_draft {
             let df = self.dflash2.as_ref().expect("checked");
             let dsc = spec_sc.dflash2.as_ref().expect("checked");
@@ -4167,29 +6713,43 @@ impl LoadedGraph {
             dsc.block_ids
                 .view(0, &[attn_len])?
                 .write_bytes(bytemuck::cast_slice(&block_ids))?;
-            let h = self.spec.dims.hidden_size;
             let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
             self.embed_tokens_host_if_needed(&block_ids, &x_bf16)?
         } else {
             false
         };
 
-        if need_replay || has_df2 || need_df2_draft {
-            let pass = ctx.begin_concurrent()?;
+        if need_replay
+            || has_df2
+            || need_pending_mtp
+            || need_mtp_hidden
+            || need_mtp_chain
+            || need_df2_draft
+        {
+            let mut pass = Some(ctx.begin_concurrent()?);
             #[cfg(target_os = "linux")]
-            pass.set_short();
+            if let Some(p) = pass.as_ref() {
+                p.set_short();
+            }
             if need_replay {
-                self.encode_replay_gdn(ctx, &pass, state, spec_sc, 0, accepted)?;
-                if has_df2 || need_df2_draft {
-                    pass.memory_barrier()?;
+                let p = open_pass(ctx, &mut pass)?;
+                self.encode_replay_gdn(ctx, p, state, spec_sc, 0, accepted)?;
+                if has_df2
+                    || need_pending_mtp
+                    || need_mtp_hidden
+                    || need_mtp_chain
+                    || need_df2_draft
+                {
+                    p.memory_barrier()?;
                 }
             }
             if let (Some(df), Some(dst), Some(dsc)) =
                 (&self.dflash2, &spec_state.dflash2, &spec_sc.dflash2)
             {
+                let p = open_pass(ctx, &mut pass)?;
                 df.materialize_ctx(
                     ctx,
-                    &pass,
+                    p,
                     dst,
                     dsc,
                     &dsc.aux_verify,
@@ -4200,13 +6760,68 @@ impl LoadedGraph {
                     &spec_sc.dflash2_dequant,
                 )?;
             }
+            if need_pending_mtp
+                && let (Some(ex), Some(ms)) = (exec, spec_state.mtp.as_ref())
+            {
+                let tok = spec_sc.mtp_tokens_buf.view(0, &[1])?;
+                let hin = spec_sc.mtp_hbuf.view(0, &[h])?;
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    &mut pass,
+                    ms,
+                    ex,
+                    spec_sc,
+                    &tok,
+                    &hin,
+                    pos0,
+                    1,
+                    0,
+                    &spec_sc.mtp_hn,
+                )?;
+                if need_mtp_hidden || need_mtp_chain {
+                    open_pass(ctx, &mut pass)?.memory_barrier()?;
+                }
+            }
+            if need_mtp_hidden
+                && let (Some(ex), Some(ms)) = (exec, spec_state.mtp.as_ref())
+            {
+                let norm_bf = spec_sc.mtp_hidden_norm_bf16.view(0, &[pairs * h])?;
+                let hin = spec_sc.mtp_hbuf.view(0, &[pairs * h])?;
+                let p = open_pass(ctx, &mut pass)?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    &norm_bf,
+                    &hin,
+                    pairs * h,
+                )?;
+                p.memory_barrier()?;
+                let tok_v = spec_sc.draws.view(0, &[pairs])?;
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    &mut pass,
+                    ms,
+                    ex,
+                    spec_sc,
+                    &tok_v,
+                    &hin,
+                    pos0 + 1,
+                    pairs,
+                    usize::from(need_mtp_chain),
+                    &spec_sc.mtp_hn,
+                )?;
+                if need_df2_draft {
+                    open_pass(ctx, &mut pass)?.memory_barrier()?;
+                }
+            }
             if need_df2_draft {
                 let dst = spec_state.dflash2.as_ref().expect("checked");
                 let dsc = spec_sc.dflash2.as_ref().expect("checked");
                 let rng_step = dst.next_rng_step(limit);
+                let p = open_pass(ctx, &mut pass)?;
                 self.encode_dflash2_draft(
                     ctx,
-                    &pass,
+                    p,
                     dst,
                     dsc,
                     spec_sc,
@@ -4216,15 +6831,53 @@ impl LoadedGraph {
                     rng_step,
                     host_embedded,
                 )?;
+            } else if need_mtp_chain
+                && let (Some(ex), Some(ms)) = (exec, spec_state.mtp.as_ref())
+            {
+                let row0 = if folded { accepted } else { 0 };
+                let wide = spec_state.draft_vocab.wide(state.pos());
+                let chain_step0 = spec_state
+                    .hybrid
+                    .as_ref()
+                    .map_or(step0 + kept, |h| h.next_mtp_rng_step(limit));
+                self.encode_mtp_chain(
+                    ctx,
+                    &mut pass,
+                    ms,
+                    ex,
+                    spec_sc,
+                    sampler,
+                    row0,
+                    next_mtp_pos,
+                    limit,
+                    wide,
+                    &params,
+                    chain_step0,
+                )?;
             }
-            pass.commit_wait()?;
+            if let Some(p) = pass.take() {
+                p.commit_wait()?;
+            }
         }
-
+        if let Some(ms) = &mut spec_state.mtp {
+            let last_bf =
+                spec_sc.mtp_hidden_norm_bf16.view(accepted * h, &[h])?;
+            let last_f32: Vec<f32> =
+                bytemuck::cast_slice::<u8, bf16>(last_bf.contents())
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect();
+            ms.pending_h.write_bytes(bytemuck::cast_slice(&last_f32))?;
+            ms.pos = next_mtp_pos;
+        }
         if limit == 0 {
             return Ok(Vec::new());
         }
-        crate::dflash2::Proposals::new(&spec_sc.draft_tokens, &spec_sc.draft_probs)
-            .stage(limit, self.dflash2_gate(), &mut spec_state.last_drafts)
+        if use_df2 {
+            self.collect_dflash2_proposals(spec_state, spec_sc, limit)
+        } else {
+            self.collect_mtp_proposals(spec_state, spec_sc, limit, &params)
+        }
     }
 
     /// Replays `rows` accepted tiled-GDN draft rows starting at `offset + 1`
@@ -4455,7 +7108,9 @@ impl LoadedGraph {
         if let Some(p) = pass.as_ref() {
             p.set_short();
         }
-        self.forward_layout_pass_with_spec(
+        let mtp_hidden_out =
+            self.mtp.is_some().then_some(&spec_sc.mtp_hidden_norm_bf16);
+        self.forward_layout_pass_inner(
             ctx,
             &mut pass,
             None,
@@ -4468,6 +7123,7 @@ impl LoadedGraph {
             snap_row,
             df_aux,
             spec_sc.gdn_replay.as_ref(),
+            mtp_hidden_out,
         )?;
         pass.context("GPU verify_batch pass unexpectedly flushed")
     }
@@ -4498,6 +7154,40 @@ impl LoadedGraph {
             self.encode_replay_gdn(ctx, &pass, state, spec_sc, offset, kept - 1)?;
             pass.commit_wait()?;
         }
+        Ok(())
+    }
+
+    /// [`Self::finish_verify_block`] that also updates `spec_state`'s companion
+    /// MTP `pending_h` row when `total_rows > 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_verify_block_with_mtp(
+        &self,
+        ctx: &MetalContext,
+        state: &mut UnifiedState,
+        spec_state: &mut GraphSpecState,
+        spec_sc: &GraphSpecScratch,
+        offset: usize,
+        total_rows: usize,
+        kept: usize,
+    ) -> Result<()> {
+        self.finish_verify_block(ctx, state, spec_sc, offset, total_rows, kept)?;
+        if total_rows > 1
+            && let Some(ms) = &mut spec_state.mtp
+        {
+            let h = self.spec.dims.hidden_size;
+            let row_bf = spec_sc
+                .mtp_hidden_norm_bf16
+                .view((offset + kept - 1) * h, &[h])?;
+            let row_f32: Vec<f32> =
+                bytemuck::cast_slice::<u8, bf16>(row_bf.contents())
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect();
+            ms.pending_h.write_bytes(bytemuck::cast_slice(&row_f32))?;
+            ms.pos = state.pos();
+        }
+        spec_state.last_verified_dflash2 = spec_state.last_draft_dflash2;
+        spec_state.last_drafts.clear();
         Ok(())
     }
 
@@ -4612,6 +7302,80 @@ impl LoadedGraph {
         &self,
         ctx: &'a MetalContext,
         pass: &mut Option<ComputePass<'a>>,
+        pending: Option<
+            &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
+        >,
+        runs: &[SessionRun<'_>],
+        exec: &ExecScratch,
+        tokens_gpu: Option<&Tensor>,
+        tokens_host: Option<&[u32]>,
+        logits_buf: &Tensor,
+        logits_mode: LogitsMode,
+        snap_row: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+        gdn_replay: Option<&GdnReplayScratch>,
+    ) -> Result<()> {
+        self.forward_layout_pass_inner(
+            ctx,
+            pass,
+            pending,
+            runs,
+            exec,
+            tokens_gpu,
+            tokens_host,
+            logits_buf,
+            logits_mode,
+            snap_row,
+            dflash2_aux,
+            gdn_replay,
+            None,
+        )
+    }
+
+    /// [`Self::forward_layout_pass_with_spec`] that also captures the normed
+    /// final trunk hidden rows (`[m, h]` BF16) into `mtp_hidden_out` for
+    /// companion MTP catch-up and batch prefix updates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_layout_pass_with_mtp<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
+        pending: Option<
+            &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
+        >,
+        runs: &[SessionRun<'_>],
+        exec: &ExecScratch,
+        tokens_gpu: Option<&Tensor>,
+        tokens_host: Option<&[u32]>,
+        logits_buf: &Tensor,
+        logits_mode: LogitsMode,
+        snap_row: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+        gdn_replay: Option<&GdnReplayScratch>,
+        mtp_hidden_out: Option<&Tensor>,
+    ) -> Result<()> {
+        self.forward_layout_pass_inner(
+            ctx,
+            pass,
+            pending,
+            runs,
+            exec,
+            tokens_gpu,
+            tokens_host,
+            logits_buf,
+            logits_mode,
+            snap_row,
+            dflash2_aux,
+            gdn_replay,
+            mtp_hidden_out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layout_pass_inner<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: &mut Option<ComputePass<'a>>,
         mut pending: Option<
             &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
         >,
@@ -4624,6 +7388,7 @@ impl LoadedGraph {
         snap_row: Option<usize>,
         dflash2_aux: Option<(&Tensor, usize, usize)>,
         gdn_replay: Option<&GdnReplayScratch>,
+        mtp_hidden_out: Option<&Tensor>,
     ) -> Result<()> {
         ensure!(!runs.is_empty(), "forward_layout_pass requires at least one run");
         let mut m = 0usize;
@@ -6189,10 +8954,53 @@ impl LoadedGraph {
             }
         }
 
-        // 3. Final norm + lm_head -> F32 logits.
+        // 3. Final norm + lm_head -> F32 logits (and optional MTP hidden rows).
         let logits_res = match logits_mode {
-            LogitsMode::None => Ok(()),
+            LogitsMode::None => {
+                if let Some(dst) = mtp_hidden_out {
+                    let x_final = pool.get("x", m)?;
+                    let dst_v = dst.view(0, &[m, h])?;
+                    let p = open_pass(ctx, pass)?;
+                    norm::rmsnorm_bf16(
+                        ctx,
+                        p,
+                        &x_final,
+                        &self.final_norm,
+                        &dst_v,
+                        self.spec.dims.rms_norm_eps,
+                        final_norm_w_bias,
+                    )?;
+                    p.level_barrier(&[&dst_v])?;
+                }
+                Ok(())
+            }
             LogitsMode::Last => {
+                if let Some(dst) = mtp_hidden_out {
+                    let dst_v = dst.view(0, &[m, h])?;
+                    if !final_norm_done {
+                        let x_final = pool.get("x", m)?;
+                        let p = open_pass(ctx, pass)?;
+                        norm::rmsnorm_bf16(
+                            ctx,
+                            p,
+                            &x_final,
+                            &self.final_norm,
+                            &dst_v,
+                            self.spec.dims.rms_norm_eps,
+                            final_norm_w_bias,
+                        )?;
+                        p.level_barrier(&[&dst_v])?;
+                        let last_src = dst_v.view((m - 1) * h, &[1, h])?;
+                        elementwise::copy_words(
+                            ctx,
+                            p,
+                            &last_src,
+                            &exec.final_norm_out,
+                        )?;
+                        p.level_barrier(&[&exec.final_norm_out])?;
+                        final_norm_done = true;
+                    }
+                }
                 if !final_norm_done {
                     let x_final = pool.get("x", m)?;
                     let x_last = x_final.view((m - 1) * h, &[1, h])?;
@@ -6234,6 +9042,12 @@ impl LoadedGraph {
                         final_norm_w_bias,
                     )?;
                     p.level_barrier(&[&norm_out])?;
+                }
+                if let Some(dst) = mtp_hidden_out {
+                    let dst_v = dst.view(0, &[m, h])?;
+                    let p = open_pass(ctx, pass)?;
+                    elementwise::copy_words(ctx, p, &norm_out, &dst_v)?;
+                    p.level_barrier(&[&dst_v])?;
                 }
                 let out_view = logits_buf.view(0, &[m, vocab])?;
                 self.project_logits_pass(ctx, pass, &norm_out, &out_view, m, exec)?;
@@ -6771,6 +9585,96 @@ fn load_gguf_f32_vec(gguf: &Gguf, name: &str) -> Result<Vec<f32>> {
     let mut out = vec![0.0f32; total];
     gguf::dequantize(info.ty, &raw, &mut out)?;
     Ok(out)
+}
+
+/// Validates the companion Qwen3.5/3.6 MTP block (`blk.<il>`) in `g`:
+/// required tensors present, expected ggml dimensions, supported types,
+/// 32-byte offset alignment, and matching routed-expert gate/up types.
+fn validate_mtp_gguf(
+    g: &Gguf,
+    c: &crate::qwen36::config::Config,
+    il: usize,
+) -> Result<()> {
+    const ALIGNMENT: u64 = 32;
+    const F32: &[GgmlType] = &[GgmlType::F32];
+    const DENSE: &[GgmlType] = &[
+        GgmlType::Q8_0,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Iq4Nl,
+        GgmlType::Bf16,
+    ];
+    let check_spec = |name: String, dims: &[usize], types: &[GgmlType]| -> Result<()> {
+        let t = g.require(&name)?;
+        let expected: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
+        ensure!(
+            t.dims == expected,
+            "tensor {name} has dimensions {:?}, MTP needs {expected:?}",
+            t.dims
+        );
+        ensure!(
+            types.contains(&t.ty),
+            "tensor {name} is {}, MTP kernels expect one of {:?}",
+            t.ty.name(),
+            types.iter().map(|ty| ty.name()).collect::<Vec<_>>()
+        );
+        ensure!(
+            t.offset.is_multiple_of(ALIGNMENT),
+            "tensor {name} is at offset {}, not a multiple of {ALIGNMENT}",
+            t.offset
+        );
+        Ok(())
+    };
+    let h = c.hidden;
+    let n = |s: &str| format!("blk.{il}.{s}");
+    check_spec(n("attn_norm.weight"), &[h], F32)?;
+    check_spec(n("post_attention_norm.weight"), &[h], F32)?;
+    check_spec(n("attn_q.weight"), &[h, c.q_gate()], DENSE)?;
+    check_spec(n("attn_k.weight"), &[h, c.kv_width()], DENSE)?;
+    check_spec(n("attn_v.weight"), &[h, c.kv_width()], DENSE)?;
+    check_spec(n("attn_q_norm.weight"), &[c.head_dim], F32)?;
+    check_spec(n("attn_k_norm.weight"), &[c.head_dim], F32)?;
+    check_spec(n("attn_output.weight"), &[c.n_head * c.head_dim, h], DENSE)?;
+    if c.is_moe() {
+        check_spec(n("ffn_gate_inp.weight"), &[h, c.n_expert], F32)?;
+        check_spec(
+            n("ffn_gate_exps.weight"),
+            &[h, c.ff_expert, c.n_expert],
+            DENSE,
+        )?;
+        check_spec(
+            n("ffn_up_exps.weight"),
+            &[h, c.ff_expert, c.n_expert],
+            DENSE,
+        )?;
+        check_spec(
+            n("ffn_down_exps.weight"),
+            &[c.ff_expert, h, c.n_expert],
+            DENSE,
+        )?;
+        check_spec(n("ffn_gate_inp_shexp.weight"), &[h], F32)?;
+        check_spec(n("ffn_gate_shexp.weight"), &[h, c.ff_shared], DENSE)?;
+        check_spec(n("ffn_up_shexp.weight"), &[h, c.ff_shared], DENSE)?;
+        check_spec(n("ffn_down_shexp.weight"), &[c.ff_shared, h], DENSE)?;
+        let g_ty = g.require(&n("ffn_gate_exps.weight"))?.ty;
+        let u_ty = g.require(&n("ffn_up_exps.weight"))?.ty;
+        ensure!(
+            g_ty == u_ty,
+            "MTP expert gate ({}) and up ({}) types must match",
+            g_ty.name(),
+            u_ty.name()
+        );
+    } else {
+        check_spec(n("ffn_gate.weight"), &[h, c.ff_dense], DENSE)?;
+        check_spec(n("ffn_up.weight"), &[h, c.ff_dense], DENSE)?;
+        check_spec(n("ffn_down.weight"), &[c.ff_dense, h], DENSE)?;
+    }
+    check_spec(n("nextn.eh_proj.weight"), &[2 * h, h], DENSE)?;
+    for s in ["enorm", "hnorm", "shared_head_norm"] {
+        check_spec(n(&format!("nextn.{s}.weight")), &[h], F32)?;
+    }
+    Ok(())
 }
 
 fn load_gguf_norm_bf16(ctx: &MetalContext, gguf: &Gguf, name: &str) -> Result<Tensor> {
