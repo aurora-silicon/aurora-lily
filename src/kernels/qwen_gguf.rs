@@ -5428,10 +5428,11 @@ pub fn gemm_q4_k_i8_scratch_bytes(m: usize, k: usize) -> Option<usize> {
     crate::kernels::quant::i8_b_qs_scratch_bytes(m, k)
 }
 
-/// Fused direct zero-shared-memory Q4_K dense prefill GEMM over one or more
+/// Fused cooperative-staged INT8 NAX Q4_K dense prefill GEMM over one or more
 /// sibling projections sharing the same BF16 input `a [m, k]`: quantizes `a`
 /// once via Splash-rule `i8_quant_bf16_to_g32_b_qs` and dispatches every part
-/// directly into its destination columns (`qg_gemm_q4_k_nt_nax_i8_direct[_m16]`).
+/// directly into its destination columns
+/// (`qg_gemm_q4_k_nt_nax_i8_{direct_m16,direct,m128}`).
 #[cfg(target_os = "linux")]
 pub fn gemm_q4_k_i8_sets(
     ctx: &MetalContext,
@@ -5453,8 +5454,10 @@ pub fn gemm_q4_k_i8_sets(
     pass.level_barrier(&[scratch])?;
     let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
         ("qg_gemm_q4_k_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
-    } else {
+    } else if m <= 128 {
         ("qg_gemm_q4_k_nt_nax_i8_direct", 64usize, 128usize, 64usize)
+    } else {
+        ("qg_gemm_q4_k_nt_nax_i8_m128", 64usize, 256usize, 128usize)
     };
     let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
     let mut outs: Vec<&Tensor> = Vec::with_capacity(sets.len());
