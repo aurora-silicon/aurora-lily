@@ -806,7 +806,6 @@ pub fn gemv_sets(
     gemv_sets_inner(ctx, pass, x, sets, m, x_row_stride, y_row_stride, None)
 }
 
-/// Workgroup count on the X axis for [`gemv_sets_indirect`].
 /// Whether narrow BF16 sets (`N < 1024`, `total_rows <= 640`, `K >= 512`,
 /// `m = 1..=8`) should bypass split-K `qg_cmat_bf16_n16_sk8` and run the
 /// zero-SMEM, zero-barrier `qg_g16_gemv_bf16_narrow_m*` kernel instead.
@@ -882,6 +881,7 @@ fn prefer_g16_narrow_q8_0(
         })
 }
 
+/// Workgroup count on the X axis for [`gemv_sets_indirect`].
 #[cfg(target_os = "linux")]
 pub fn gemv_sets_groups_x(
     ctx: &MetalContext,
@@ -6138,9 +6138,9 @@ fn q8_i8_tile_override() -> Option<usize> {
 /// Fused direct zero-shared-memory Q8_0 dense prefill GEMM over one or more
 /// sibling projections sharing the same BF16 input `a [m, k]`. Row-major
 /// weights quantize `a` once into `MatB_i8` tiled layout in `scratch`
-/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_m256`
-/// (`m >= 256 && k % 64 == 0`), `qg_gemm_q8_0_nt_nax_i8_direct` (`16 < m < 256`),
-/// or `qg_gemm_q8_0_nt_nax_i8_direct_m16` (`m <= 16`);
+/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_direct_m16`
+/// (`m <= 16`), `qg_gemm_q8_0_nt_nax_i8_direct` (`m > 16`, default), or
+/// `qg_gemm_q8_0_nt_nax_i8_m256` (when `LILY_Q8_I8_TILE=256` and `k % 64 == 0`);
 /// `Q8_0NaxTile16x32` repacked weights quantize `a` once into `MatA_i8`
 /// layout (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
 /// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch

@@ -296,7 +296,8 @@ impl Inkling2GraphExec {
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<PendingPass<'c>> {
-        self.encode_decode_pass(ctx, state, batch_scratch, token_buf, out_logits)?.commit()
+        self.encode_decode_pass(ctx, state, batch_scratch, token_buf, out_logits)?
+            .commit()
     }
 
     /// Encodes a continuous batch matching [`rows::DeviceGraph::encode_batch`]
@@ -409,7 +410,6 @@ impl Inkling2GraphExec {
             self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &sc.ids)?;
         pass.commit()
     }
-
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_forward_rows_pass<'a, 'b>(
@@ -1993,22 +1993,22 @@ impl Inkling2GraphExec {
             let ffn_ptrs = sc.ptrs_table.view(ffn_off, &[32])?;
             let ffn_mix_ctrl_fused =
                 if has_msg && rows > 4 && rows <= 8 && ctx.matrix_units() {
-                layer.loop_core.as_ref().is_some_and(|lc| {
-                    let ty = lc.ctrl[3].down.ty;
-                    matches!(ty, GgmlType::F32 | GgmlType::Bf16)
-                        && lc.ctrl[3].gain.ty == ty
-                        && lc.ctrl[3].forget.ty == ty
-                        && ik::ctrl_full_norm_supported(
-                            ctx,
-                            h,
-                            self.cfg.loop_gate_rank,
-                            ffn_n_states,
-                        )
-                        .is_some()
-                })
-            } else {
-                false
-            };
+                    layer.loop_core.as_ref().is_some_and(|lc| {
+                        let ty = lc.ctrl[3].down.ty;
+                        matches!(ty, GgmlType::F32 | GgmlType::Bf16)
+                            && lc.ctrl[3].gain.ty == ty
+                            && lc.ctrl[3].forget.ty == ty
+                            && ik::ctrl_full_norm_supported(
+                                ctx,
+                                h,
+                                self.cfg.loop_gate_rank,
+                                ffn_n_states,
+                            )
+                            .is_some()
+                    })
+                } else {
+                    false
+                };
 
             let mut ffn_norm_fused = !has_msg;
             if ffn_mix_ctrl_fused {
@@ -2768,7 +2768,9 @@ impl Inkling2GraphExec {
             }
             if compute_logits {
                 let (count, raw, logits) = match logits_mode {
-                    Logits::All if sessions => (rows, &sc.logits_raw, &core.batch_logits),
+                    Logits::All if sessions => {
+                        (rows, &sc.logits_raw, &core.batch_logits)
+                    }
                     Logits::All if verify_mode => {
                         let vs = sc.verify.as_ref().ok_or_else(|| {
                             anyhow::anyhow!("verify logits requested without scratch")
@@ -2816,7 +2818,15 @@ impl Inkling2GraphExec {
                         count,
                     )?;
                 } else {
-                    linear_bx(ctx, cp, &self.output, &input, sc.xb.as_ref(), raw, count)?;
+                    linear_bx(
+                        ctx,
+                        cp,
+                        &self.output,
+                        &input,
+                        sc.xb.as_ref(),
+                        raw,
+                        count,
+                    )?;
                 }
                 cp.memory_barrier()?;
                 ik::softcap(

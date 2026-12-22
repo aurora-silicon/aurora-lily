@@ -10223,10 +10223,10 @@ fn moe_grouped_i8_q2_k_and_mixed_iq2_xxs_match_cpu() {
                     act[j] = (gv / (1.0 + (-gv).exp())) * uv;
                 }
                 let (aq, asx) = quant_g(&act, dn_gsz);
-                for c in 0..hidden {
+                for (c, acc_c) in acc.iter_mut().enumerate().take(hidden) {
                     let d_row = (e * hidden + c) * down_cols;
                     let dv = dot_i8_g(&aq, &asx, &d_dec[d_row..d_row + ff], dn_gsz);
-                    acc[c] += sc_w * dv;
+                    *acc_c += sc_w * dv;
                 }
             }
             for c in 0..hidden {
@@ -10335,10 +10335,10 @@ fn moe_grouped_i8_q2_k_and_mixed_iq2_xxs_match_cpu() {
                 act[j] = round_bf16((gv / (1.0 + (-gv).exp())) * uv);
             }
             let (aq, asx) = quant_g(&act, 16);
-            for c in 0..hidden {
+            for (c, acc_c) in acc.iter_mut().enumerate().take(hidden) {
                 let d_row = (e * hidden + c) * down_cols;
                 let dv = dot_i8_g(&aq, &asx, &d_dec[d_row..d_row + ff], 16);
-                acc[c] += sc_w * dv;
+                *acc_c += sc_w * dv;
             }
         }
         for c in 0..hidden {
@@ -10504,10 +10504,10 @@ fn moe_grouped_i8_iq2_xxs_matches_cpu() {
                     act[j] = (gv / (1.0 + (-gv).exp())) * uv;
                 }
                 let (aq, asx) = quant_g(&act, dn_gsz);
-                for c in 0..hidden {
+                for (c, acc_c) in acc.iter_mut().enumerate().take(hidden) {
                     let d_row = (e * hidden + c) * down_cols;
                     let dv = dot_i8_g(&aq, &asx, &d_dec[d_row..d_row + ff], dn_gsz);
-                    acc[c] += sc_w * dv;
+                    *acc_c += sc_w * dv;
                 }
             }
             for c in 0..hidden {

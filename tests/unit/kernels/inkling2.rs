@@ -7230,6 +7230,7 @@ fn cpu_i8_q8_0_dot(
     acc
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_moe_i8_mid_ref(
     x: &[f32],
     gu_q: &[i8],
@@ -7280,6 +7281,7 @@ fn cpu_moe_i8_mid_ref(
     cpu_quant_i8_g32(&mid, total_pairs, ff)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_moe_i8_down_ref(
     mq: &[i8],
     ms: &[f32],
@@ -7338,7 +7340,7 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
     if !ctx.matrix16_int8() || !crate::kernels::qwen_gguf::i8_moe_enabled(&ctx) {
         return;
     }
-    let mut rng = StdRng::seed_from_u64(0x12_00_18_2026);
+    let mut rng = StdRng::seed_from_u64(0x0012_0018_2026);
 
     // Covers:
     //  - ff=1152 (Inkling 2 exact, 18*64 = 36*32)

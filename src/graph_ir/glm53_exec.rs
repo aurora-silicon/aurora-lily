@@ -2878,10 +2878,10 @@ impl Glm53GraphExec {
                     && (policy.can_use_i8_q4_k_repacked(ctx, &kq, x, scratch)
                         || policy.can_use_i8_kquant_raw(ctx, &kq, x, scratch));
                 if !q8_ok {
-                    rest.extend(q8.drain(..));
+                    rest.append(&mut q8);
                 }
                 if !kq_ok {
-                    rest.extend(kq.drain(..));
+                    rest.append(&mut kq);
                 }
                 if q8_ok || kq_ok {
                     let mut scratch_dirty = false;

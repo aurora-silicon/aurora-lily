@@ -3307,7 +3307,7 @@ mod i8_nax_tests {
             return ([0i8; 32], f32::NAN, f32::NAN);
         }
         let amax = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        if !(amax > I8A_MIN_AMAX) {
+        if amax <= I8A_MIN_AMAX || amax.is_nan() {
             return ([0i8; 32], 0.0, 0.0);
         }
         let sx = amax / 127.0;
@@ -3398,7 +3398,7 @@ mod i8_nax_tests {
             // Exercise near-zero zeroing (amax <= 2^-100) and NaN propagation.
             if m >= 16 && k >= 256 {
                 for c in 0..32 {
-                    x[1 * k + 32 + c] = 1e-35;
+                    x[k + 32 + c] = 1e-35;
                 }
                 x[2 * k + 5] = f32::NAN;
                 x[3 * k + 7] = f32::INFINITY;
@@ -3438,8 +3438,7 @@ mod i8_nax_tests {
                 outs.push(zeros(&ctx, m * n));
                 wants.push(want);
             }
-            let sets: Vec<(&QWeight, &Tensor)> =
-                weights.iter().zip(&outs).map(|(w, y)| (w, y)).collect();
+            let sets: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&outs).collect();
             let policy = crate::kernels::projection::ProjectionRows {
                 len: m,
                 gemv_limit: 8,
@@ -3493,7 +3492,7 @@ mod i8_nax_tests {
         let (m, k) = (9, 128);
         let mut x = f32s(&mut rng, m * k, -2.0, 2.0);
         for c in 0..32 {
-            x[1 * k + 32 + c] = 1e-35;
+            x[k + 32 + c] = 1e-35;
         }
         x[2 * k + 11] = f32::NAN;
         let tx = tensor(&ctx, &x);

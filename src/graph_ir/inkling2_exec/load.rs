@@ -2358,10 +2358,8 @@ impl Inkling2GraphExec {
                 let dflash2_weight_bytes = df_cfg.as_ref().map_or(0, |df| {
                     df.approx_weight_bytes_with_codebooks(df_pack, df_q8_cb)
                 });
-                let df_ring_bytes = df_cfg
-                    .as_ref()
-                    .and_then(|df| df.ring_bytes().ok())
-                    .unwrap_or(0);
+                let df_ring_bytes =
+                    df_cfg.as_ref().and_then(|df| df.ring_bytes().ok()).unwrap_or(0);
                 let dspark_path = if df_cfg.is_none() && options.mtp_drafts > 0 {
                     crate::inkling2::dspark::find_beside(&gguf.path, &cfg)?
                 } else {
@@ -2981,5 +2979,4 @@ impl Inkling2GraphExec {
 
         Ok(())
     }
-
 }

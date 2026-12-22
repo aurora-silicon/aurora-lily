@@ -70,9 +70,7 @@ use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
 };
-use crate::graph_ir::state::{
-    LayerStatePlan, UnifiedSnapshot, UnifiedState,
-};
+use crate::graph_ir::state::{LayerStatePlan, UnifiedSnapshot, UnifiedState};
 use crate::graph_ir::vision::MultimodalTower;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight, QWeightLayout};
@@ -1418,7 +1416,12 @@ impl Gemma4GraphExec {
                     )
                 } else {
                     (
-                        load_q_checked(&mapped, &gate_up_name, h, 2 * cfg.ff_expert * e)?,
+                        load_q_checked(
+                            &mapped,
+                            &gate_up_name,
+                            h,
+                            2 * cfg.ff_expert * e,
+                        )?,
                         load_q_checked(&mapped, &down_exps_name, cfg.ff_expert, h * e)?,
                     )
                 };
@@ -2192,8 +2195,9 @@ impl Gemma4GraphExec {
         let fit = PROMPT_RUN_POLICY
             .select([PREFILL_CHUNK, PREFILL_CHUNK / 2, shortest], |rows| {
                 model.prefill_rows = rows;
-                let scratch =
-                    plan::scratch_bytes(ctx, before, || model.new_batch_scratch(ctx, 1))?;
+                let scratch = plan::scratch_bytes(ctx, before, || {
+                    model.new_batch_scratch(ctx, 1)
+                })?;
                 let allocated = resident + scratch;
                 match model.fit_context(limit, allocated, checkpoints) {
                     Ok(context) => Ok(Some((allocated, context))),
@@ -2624,7 +2628,8 @@ impl Gemma4GraphExec {
             let st = &*row.state;
             ensure!(
                 st.core.pos() > 0
-                    && st.core.capacity().saturating_sub(st.core.pos()) > b.drafts.len()
+                    && st.core.capacity().saturating_sub(st.core.pos())
+                        > b.drafts.len()
                     && b.drafts.len() <= self.max_verify_block_drafts(),
                 "verification block {i} exceeds available rows"
             );
@@ -2830,16 +2835,7 @@ impl Gemma4GraphExec {
         pass.set_short();
         let h_last = state.core.aux_tensor(self.cfg.n_layer)?;
         draft.encode_with_params(
-            ctx,
-            &pass,
-            self,
-            state,
-            core,
-            scratch,
-            h_last,
-            n,
-            params,
-            step0,
+            ctx, &pass, self, state, core, scratch, h_last, n, params, step0,
         )?;
         pass.commit_wait()?;
         let min_prob = (!samples(params)).then_some(self.draft_min_prob);
@@ -3336,11 +3332,7 @@ impl Gemma4GraphExec {
             );
         }
         if m > sc.verify_rows
-            && sets.iter().all(|(w, _)| {
-                w.cols == cols
-                    && (k::gemm_bx_takes(w)
-                        || w.layout == QWeightLayout::Q4KNaxTile16x32)
-            })
+            && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w))
         {
             return policy.project_with_scratch(
                 ctx,
@@ -3369,9 +3361,7 @@ impl Gemma4GraphExec {
         out_logits: Option<&Tensor>,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.run_rows_ext(
-            ctx, st, core, sc, m, logits, out_logits, None, None, 0, tail,
-        )
+        self.run_rows_ext(ctx, st, core, sc, m, logits, out_logits, None, None, 0, tail)
     }
 
     /// Extended [`Self::run_rows`] with optional PLE token overrides,
@@ -3765,28 +3755,30 @@ impl Gemma4GraphExec {
                 g4::attention_sessions(
                     ctx,
                     pass,
-                    session_runs.iter().zip(kv_slice).map(|(r, &(k_cache, v_cache))| {
-                        let slots = if swa {
-                            self.swa_ring_slots
-                        } else {
-                            r.state.core.capacity()
-                        };
-                        (
-                            AttnShape {
-                                head_dim: d,
-                                heads: cfg.n_head,
-                                kv_heads: cfg.n_head_kv[il],
-                                ring: slots,
-                                window: if swa { cfg.window } else { 0 },
-                                k_cache,
-                                v_cache,
-                                k_rot: cfg.k_rot[il],
-                                k_norm,
-                            },
-                            r.state.core.pos(),
-                            r.len,
-                        )
-                    }),
+                    session_runs.iter().zip(kv_slice).map(
+                        |(r, &(k_cache, v_cache))| {
+                            let slots = if swa {
+                                self.swa_ring_slots
+                            } else {
+                                r.state.core.capacity()
+                            };
+                            (
+                                AttnShape {
+                                    head_dim: d,
+                                    heads: cfg.n_head,
+                                    kv_heads: cfg.n_head_kv[il],
+                                    ring: slots,
+                                    window: if swa { cfg.window } else { 0 },
+                                    k_cache,
+                                    v_cache,
+                                    k_rot: cfg.k_rot[il],
+                                    k_norm,
+                                },
+                                r.state.core.pos(),
+                                r.len,
+                            )
+                        },
+                    ),
                     &sc.qo,
                     &sc.partial,
                     &sc.heads,
@@ -4163,7 +4155,15 @@ impl Gemma4GraphExec {
             crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
         let mut pass = begin_pass(ctx)?;
 
-        g4::embed(ctx, &pass, &self.embed, &core.batch_tokens, &sc.x, m, self.embed_scale)?;
+        g4::embed(
+            ctx,
+            &pass,
+            &self.embed,
+            &core.batch_tokens,
+            &sc.x,
+            m,
+            self.embed_scale,
+        )?;
         if let Some((soft_f32, dst_rows, n_soft)) = soft
             && n_soft > 0
         {
