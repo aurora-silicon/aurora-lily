@@ -56,10 +56,11 @@ use crate::engine::{
     LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower, checkpoint,
     expect_layout_end, rows, scheduling,
 };
-use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::plan::{self, SlabPlan};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::experts::expert_store::GgufExpertStore;
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
+use crate::graph_ir::fit::{fit_with_ane_fallback, select_prefill_rows_for_limit};
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::graph_ir::vision::MultimodalTower;
@@ -1038,53 +1039,6 @@ fn quantize_bf16_to_q8_0(ctx: &MetalContext, w: &QWeight) -> Result<(QWeight, Bu
     let buf = ctx.new_buffer_with_bytes(&out)?;
     let t = Tensor::from_buffer(buf.clone(), &[out.len()], DType::I8)?;
     Ok((QWeight::new(t, GgmlType::Q8_0, w.cols, w.rows)?, buf))
-}
-
-fn is_out_of_device_memory(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        let msg = cause.to_string();
-        msg.contains("ERROR_OUT_OF_DEVICE_MEMORY")
-            || msg.contains("ERROR_OUT_OF_HOST_MEMORY")
-            || msg.contains("failed to allocate")
-    })
-}
-
-fn select_prefill_rows_for_limit<FProbe, FFit>(
-    start_rows: usize,
-    limit: u64,
-    mut probe_allocated: FProbe,
-    mut fit_context: FFit,
-) -> Result<(usize, u64, usize)>
-where
-    FProbe: FnMut(usize) -> Result<u64>,
-    FFit: FnMut(u64) -> Result<usize>,
-{
-    let mut last_oom = None;
-    let widths = [1024, 512, 256, 128, 64, 32].into_iter().filter(|&r| r <= start_rows);
-    let chosen = PrefillPolicy::FirstFit(8192).select(widths, |rows| {
-        let allocated = match probe_allocated(rows) {
-            Ok(bytes) => bytes,
-            Err(err) if is_out_of_device_memory(&err) => {
-                last_oom = Some(err);
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(fit_context(allocated).ok().map(|context| (allocated, context)))
-    })?;
-    if let Some(fit) = chosen {
-        return Ok((fit.rows, fit.allocated, fit.context));
-    }
-    if let Some(err) = last_oom {
-        return Err(err.context(format!(
-            "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
-            limit as f64 / (1u64 << 30) as f64
-        )));
-    }
-    anyhow::bail!(
-        "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
-        limit as f64 / (1u64 << 30) as f64
-    )
 }
 
 /// Which rows' logits a forward pass computes.
@@ -4075,42 +4029,37 @@ impl Inkling2GraphExec {
         // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
         if let Some(limit) = self.memory_limit {
             let start_rows = self.prefill_rows;
-            let fit_for_exec = |m: &Inkling2GraphExec| -> Result<(usize, u64, usize)> {
-                let before = ctx.current_allocated();
-                let resident = (before + m.ane_non_vulkan_bytes()) as u64;
-                select_prefill_rows_for_limit(
-                    start_rows,
-                    limit,
-                    |rows| {
-                        let scratch = plan::scratch_bytes(ctx, before, || {
-                            Inkling2GraphBatchScratch::new_with_rows(ctx, m, rows)
-                        })?;
-                        Ok(resident + scratch)
-                    },
-                    |allocated| m.fit_context(limit, allocated, checkpoints),
-                )
-            };
-            let (rows, allocated, ctx_len) = match fit_for_exec(self) {
-                Ok(fit) => fit,
-                Err(e) => {
+            let (rows, allocated, ctx_len) = fit_with_ane_fallback(
+                self,
+                "inkling2 ane",
+                |m| {
+                    let before = ctx.current_allocated();
+                    let resident = (before + m.ane_non_vulkan_bytes()) as u64;
+                    select_prefill_rows_for_limit(
+                        start_rows,
+                        limit,
+                        |rows| {
+                            let scratch = plan::scratch_bytes(ctx, before, || {
+                                Inkling2GraphBatchScratch::new_with_rows(ctx, m, rows)
+                            })?;
+                            Ok(resident + scratch)
+                        },
+                        |allocated| m.fit_context(limit, allocated, checkpoints),
+                    )
+                },
+                |m, _| {
                     let mut dropped = false;
                     #[cfg(target_os = "linux")]
-                    if ane_auto && self.ane.is_some() {
-                        eprintln!(
-                            "inkling2 ane: dropping auto-enabled ANE text programs ({e:#}) and retrying fit on GPU"
-                        );
-                        self.ane = None;
+                    if ane_auto && m.ane.is_some() {
+                        m.ane = None;
                         dropped = true;
                     }
-                    if self.vision.drop_auto_ane() {
-                        eprintln!(
-                            "inkling2 ane: dropping auto-enabled ANE vision programs ({e:#}) and retrying fit on GPU"
-                        );
+                    if m.vision.drop_auto_ane() {
                         dropped = true;
                     }
-                    if dropped { fit_for_exec(self)? } else { return Err(e) }
-                }
-            };
+                    dropped
+                },
+            )?;
             self.prefill_rows = rows;
             self.fitted_context = Some(ctx_len);
             self.context_cap = max_seq.max(1).min(ctx_len).min(MAX_SEQ);

@@ -72,7 +72,9 @@ use crate::experts::expert_store::{
     ExpertStore, GGUF_REGION_NAMES, GgufExpertStore, LiveUsage, SlotPolicy,
     UsageRanking,
 };
+use crate::gguf::embed::PagedEmbed;
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
+use crate::graph_ir::fit::fit_with_ane_fallback;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
@@ -149,7 +151,6 @@ use crate::qwen4exp::config::{
     CheckpointLayout, GateAct, LayerType, OMLX_VISION_PREFIX, PleConfig, Q8Group,
     Qwen4ExpConfig, StoragePolicy, VISION_PREFIX, checkpoint_identity,
 };
-use crate::qwen4exp::embed::PagedEmbed;
 use crate::qwen4exp::gguf::{
     ARCH as QWEN4EXP_GGUF_ARCH, config_from_gguf, gguf_identity, resolve_mmproj,
     resolve_ngram_source, validate_schema, vision_config_from_mmproj,
@@ -4835,7 +4836,7 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         let ane_driver_key = probe_ane_driver_key();
         #[cfg(target_os = "linux")]
-        let mut ane_prefill = if loop_core.is_some() {
+        let ane_prefill = if loop_core.is_some() {
             // Looped prefill (`num_passes > 1`) skips ANE prefill, so do not
             // load or reserve memory for unused ANE programs.
             None
@@ -4919,7 +4920,7 @@ impl Qwen4ExpGraphExec {
         #[cfg(not(target_os = "linux"))]
         let ane_total_bytes = 0u64;
         #[cfg(target_os = "linux")]
-        let mut ane_pipe_scratch_reserve =
+        let ane_pipe_scratch_reserve =
             if ane_prefill.as_ref().is_some_and(|a| a.pipeline_enabled) {
                 prefill_pipeline_scratch_budget_bytes(&cfg, 512, paged)
             } else {
@@ -4927,8 +4928,7 @@ impl Qwen4ExpGraphExec {
             };
         #[cfg(not(target_os = "linux"))]
         let ane_pipe_scratch_reserve = 0u64;
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut scratch_reserve =
+        let scratch_reserve =
             base_scratch_reserve.saturating_add(ane_pipe_scratch_reserve);
         #[cfg(target_os = "linux")]
         let mut allow_draft_head = if load_mtp
@@ -4967,8 +4967,7 @@ impl Qwen4ExpGraphExec {
         #[cfg(not(target_os = "linux"))]
         let draft_head_bytes = 0u64;
         let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut resident_bytes = base_resident_bytes.saturating_add(ane_total_bytes);
+        let resident_bytes = base_resident_bytes.saturating_add(ane_total_bytes);
 
         let plan_buckets = |res_bytes: u64,
                             scr_reserve: u64|
@@ -4989,22 +4988,50 @@ impl Qwen4ExpGraphExec {
                 Ok(None)
             }
         };
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut planned = match plan_buckets(resident_bytes, scratch_reserve) {
-            Ok(p) => p,
+        struct AneBudget {
             #[cfg(target_os = "linux")]
-            Err(e) if ane_auto && ane_prefill.is_some() => {
-                eprintln!(
-                    "qwen4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying plan on GPU"
-                );
-                ane_prefill = None;
-                resident_bytes = base_resident_bytes;
-                scratch_reserve = scratch_reserve
-                    .saturating_sub(std::mem::take(&mut ane_pipe_scratch_reserve));
-                plan_buckets(resident_bytes, scratch_reserve)?
+            ane_prefill: Option<Qwen4AnePrefill>,
+            resident_bytes: u64,
+            scratch_reserve: u64,
+            #[cfg(target_os = "linux")]
+            ane_pipe_scratch_reserve: u64,
+            #[cfg(target_os = "linux")]
+            base_resident_bytes: u64,
+            #[cfg(target_os = "linux")]
+            ane_auto: bool,
+        }
+        impl AneBudget {
+            fn drop_auto_ane(&mut self) -> bool {
+                #[cfg(target_os = "linux")]
+                if self.ane_auto && self.ane_prefill.is_some() {
+                    self.ane_prefill = None;
+                    self.resident_bytes = self.base_resident_bytes;
+                    self.scratch_reserve = self.scratch_reserve.saturating_sub(
+                        std::mem::take(&mut self.ane_pipe_scratch_reserve),
+                    );
+                    return true;
+                }
+                false
             }
-            Err(e) => return Err(e),
+        }
+        let mut ane_budget = AneBudget {
+            #[cfg(target_os = "linux")]
+            ane_prefill,
+            resident_bytes,
+            scratch_reserve,
+            #[cfg(target_os = "linux")]
+            ane_pipe_scratch_reserve,
+            #[cfg(target_os = "linux")]
+            base_resident_bytes,
+            #[cfg(target_os = "linux")]
+            ane_auto,
         };
+        let mut planned = fit_with_ane_fallback(
+            &mut ane_budget,
+            "qwen4 ane",
+            |b| plan_buckets(b.resident_bytes, b.scratch_reserve),
+            |b, _| b.drop_auto_ane(),
+        )?;
 
         let recording = ctx.record_buffers()?;
         let map_with_optional_headroom = |skip_trunk: Option<usize>,
@@ -5046,89 +5073,81 @@ impl Qwen4ExpGraphExec {
             }
             Ok((mapped, vision, used))
         };
-        let skip_trunk_experts = planned.as_ref().map(|_| trunk_layers);
         #[cfg(target_os = "linux")]
         let check_resident_headroom =
-            planned.is_none() && ane_auto && ane_prefill.is_some();
+            planned.is_none() && ane_budget.ane_auto && ane_budget.ane_prefill.is_some();
         #[cfg(not(target_os = "linux"))]
         let check_resident_headroom = false;
-        let (mapped, vision, mapped_bytes) = match map_with_optional_headroom(
-            skip_trunk_experts,
-            check_resident_headroom,
-            scratch_reserve,
-        ) {
-            Ok(res) => res,
-            #[cfg(target_os = "linux")]
-            Err(e) if ane_auto && ane_prefill.is_some() => {
-                eprintln!(
-                    "qwen4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying model mapping on GPU"
-                );
-                ane_prefill = None;
-                resident_bytes = base_resident_bytes;
-                scratch_reserve = scratch_reserve
-                    .saturating_sub(std::mem::take(&mut ane_pipe_scratch_reserve));
-                planned = plan_buckets(resident_bytes, scratch_reserve)?;
-                let retry_skip = planned.as_ref().map(|_| trunk_layers);
-                map_with_optional_headroom(retry_skip, false, scratch_reserve)?
-            }
-            Err(e) => return Err(e),
-        };
+        let mut map_state = (&mut ane_budget, &mut planned, check_resident_headroom, false);
+        let (mapped, vision, mapped_bytes) = fit_with_ane_fallback(
+            &mut map_state,
+            "qwen4 ane",
+            |(b, p, check_headroom, needs_replan)| {
+                if *needs_replan {
+                    **p = plan_buckets(b.resident_bytes, b.scratch_reserve)?;
+                    *needs_replan = false;
+                }
+                let skip_trunk = p.as_ref().map(|_| trunk_layers);
+                map_with_optional_headroom(skip_trunk, *check_headroom, b.scratch_reserve)
+            },
+            |(b, _, check_headroom, needs_replan), _| {
+                if !b.drop_auto_ane() {
+                    return false;
+                }
+                *check_headroom = false;
+                *needs_replan = true;
+                true
+            },
+        )?;
         let remaining_resident = base_resident_bytes.saturating_sub(mapped_bytes);
 
         let mut effective_limit = effective_limit;
         let expert_cache = match planned {
             Some((store, initial_buckets)) => {
-                let probe_bytes = remaining_resident
-                    .saturating_add(scratch_reserve)
-                    .saturating_add(plan_session);
                 let allow_shrink = expert_slots.is_none();
-                let (cache, bucket_slots, backed_off) = match alloc_gguf_cache_dynamic(
-                    ctx,
-                    &store,
-                    initial_buckets,
-                    probe_bytes,
-                    allow_shrink,
-                ) {
-                    Ok(res) => res,
-                    #[cfg(target_os = "linux")]
-                    Err(e) if ane_auto && ane_prefill.is_some() => {
-                        eprintln!(
-                            "qwen4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying expert slab on GPU"
-                        );
-                        ane_prefill = None;
-                        resident_bytes = base_resident_bytes;
-                        scratch_reserve = scratch_reserve.saturating_sub(
-                            std::mem::take(&mut ane_pipe_scratch_reserve),
-                        );
-                        let retry_probe_bytes = remaining_resident
-                            .saturating_add(scratch_reserve)
+                let mut slab_state = (&mut ane_budget, initial_buckets, false);
+                let (cache, bucket_slots, backed_off) = fit_with_ane_fallback(
+                    &mut slab_state,
+                    "qwen4 ane",
+                    |(b, buckets, needs_replan)| {
+                        if *needs_replan {
+                            *buckets = plan_gguf_expert_buckets(
+                                &store,
+                                &cfg,
+                                b.resident_bytes,
+                                effective_limit,
+                                expert_slots,
+                                b.scratch_reserve,
+                                plan_session,
+                            )?
+                            .unwrap_or_else(|| {
+                                store
+                                    .buckets()
+                                    .iter()
+                                    .map(|bk| bk.layers.len() * store.experts())
+                                    .collect()
+                            });
+                            *needs_replan = false;
+                        }
+                        let cur_probe_bytes = remaining_resident
+                            .saturating_add(b.scratch_reserve)
                             .saturating_add(plan_session);
-                        let retry_buckets = plan_gguf_expert_buckets(
-                            &store,
-                            &cfg,
-                            resident_bytes,
-                            effective_limit,
-                            expert_slots,
-                            scratch_reserve,
-                            plan_session,
-                        )?
-                        .unwrap_or_else(|| {
-                            store
-                                .buckets()
-                                .iter()
-                                .map(|b| b.layers.len() * store.experts())
-                                .collect()
-                        });
                         alloc_gguf_cache_dynamic(
                             ctx,
                             &store,
-                            retry_buckets,
-                            retry_probe_bytes,
+                            buckets.clone(),
+                            cur_probe_bytes,
                             allow_shrink,
-                        )?
-                    }
-                    Err(e) => return Err(e),
-                };
+                        )
+                    },
+                    |(b, _, needs_replan), _| {
+                        if !b.drop_auto_ane() {
+                            return false;
+                        }
+                        *needs_replan = true;
+                        true
+                    },
+                )?;
                 let chosen: usize = bucket_slots.iter().sum();
                 let total_slices = cfg.num_hidden_layers * cfg.num_experts;
                 #[cfg(target_os = "linux")]
@@ -5138,9 +5157,10 @@ impl Qwen4ExpGraphExec {
                 }
                 let slab_bytes = store.slab_bytes(&bucket_slots);
                 let trunk_exps = store.total_expert_bytes();
-                let actual_target = resident_bytes
+                let actual_target = ane_budget
+                    .resident_bytes
                     .saturating_add(slab_bytes)
-                    .saturating_add(scratch_reserve)
+                    .saturating_add(ane_budget.scratch_reserve)
                     .saturating_add(plan_session);
                 if backed_off {
                     effective_limit = Some(
@@ -5152,8 +5172,8 @@ impl Qwen4ExpGraphExec {
                     "expert cache (GGUF): a {:.1} GiB target{} holds {:.2} GiB of resident weights, {:.2} GiB scratch+session and {chosen} of {total_slices} experts ({:.2} of {:.2} GiB); the rest is streamed from disk",
                     effective_limit.unwrap_or(actual_target) as f64 / GB,
                     if backed_off { " (fitted to GPU allocation ceiling)" } else { "" },
-                    resident_bytes as f64 / GB,
-                    (scratch_reserve + plan_session) as f64 / GB,
+                    ane_budget.resident_bytes as f64 / GB,
+                    (ane_budget.scratch_reserve + plan_session) as f64 / GB,
                     slab_bytes as f64 / GB,
                     trunk_exps as f64 / GB,
                 );
@@ -5408,7 +5428,7 @@ impl Qwen4ExpGraphExec {
             expert_cache,
             vision,
             #[cfg(target_os = "linux")]
-            ane_prefill,
+            ane_prefill: ane_budget.ane_prefill,
             #[cfg(target_os = "linux")]
             ane_driver_key,
             ane_cache_tag: String::new(),

@@ -39,6 +39,7 @@ use crate::engine::{
 use crate::experts::expert_cache::plan;
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glimmer::{ARCH, H, STOPS, VOCAB, vision};
+use crate::graph_ir::fit::fit_with_ane_fallback;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
@@ -1523,36 +1524,31 @@ impl GlimmerGraphExec {
             );
             let base_session =
                 model.session_cost(0, checkpoints.saturating_mul(model.window));
-            let fit_for_model = |m: &Self| -> Result<(usize, u64)> {
-                let before = ctx.current_allocated();
-                ensure!(
-                    (before as u64) < limit,
-                    "Glimmer weights alone exceed memory limit"
-                );
-                let scratch = plan::scratch_bytes(ctx, before, || {
-                    GlimmerGraphScratch::new(ctx, m)
-                })?;
-                fit_context_for_limit(
-                    limit,
-                    before,
-                    m.ane_non_vulkan_bytes(),
-                    scratch,
-                    base_session,
-                    m.bytes_per_token(),
-                    m.kv_dim,
-                    m.max_seq,
-                )
-            };
-            let (context, reserve) = match fit_for_model(&model) {
-                Ok(fit) => fit,
-                Err(e) if model.vision.drop_auto_ane() => {
-                    eprintln!(
-                        "glimmer_ane_vision: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+            let (context, reserve) = fit_with_ane_fallback(
+                &mut model,
+                "glimmer_ane_vision",
+                |m| {
+                    let before = ctx.current_allocated();
+                    ensure!(
+                        (before as u64) < limit,
+                        "Glimmer weights alone exceed memory limit"
                     );
-                    fit_for_model(&model)?
-                }
-                Err(e) => return Err(e),
-            };
+                    let scratch = plan::scratch_bytes(ctx, before, || {
+                        GlimmerGraphScratch::new(ctx, m)
+                    })?;
+                    fit_context_for_limit(
+                        limit,
+                        before,
+                        m.ane_non_vulkan_bytes(),
+                        scratch,
+                        base_session,
+                        m.bytes_per_token(),
+                        m.kv_dim,
+                        m.max_seq,
+                    )
+                },
+                |m, _| m.vision.drop_auto_ane(),
+            )?;
             model.max_seq = context;
             model.limit = Some(limit);
             model.reserve = Some(reserve);
