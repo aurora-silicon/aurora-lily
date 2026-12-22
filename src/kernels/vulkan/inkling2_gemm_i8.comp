@@ -8,13 +8,15 @@
 //   (M*(K/32)*8 bytes) using int8_act.glsl (Splash rules: amax <= 2^-100 -> 0,
 //   explicit F32 exponent-bit Inf/NaN detection, qNaN bit propagation,
 //   parameter-only precise division). Skips the BF16 round-trip.
-// - inkling2_gemm_moe_gu_situ_i8_q8_0: packed [E, 2 * ff, H] raw Q8_0 gate+up
-//   (32 gate + 32 up cols per WG over up to 64 grouped pairs, raw int8 weights,
-//   zero FP dequant, 8 KB double-buffered tile), applies optional per-expert
-//   gate_up_scale[e] and Inkling 2's exact SITU activation in F32, and
-//   quantizes each 32-element output group in-threadgroup directly into
-//   act_i8 (MAT_I8_G32) with zero extra dispatch or global BF16 round-trip.
-// - inkling2_gemm_moe_down_i8_q8_0: [E, H, ff] raw Q8_0 reading act_i8
+// - inkling2_gemm_moe_gu_situ_i8_q8_0[_r128]: packed [E, 2 * ff, H] raw Q8_0
+//   gate+up (32 gate + 32 up cols per WG over up to 64 or 128 grouped pairs,
+//   raw int8 weights, zero FP dequant, 8 KB double-buffered tile + 1 KB scales
+//   = 9 KB total SMEM), applies optional per-expert gate_up_scale[e] and
+//   Inkling 2's exact SITU activation in F32, and quantizes each 32-element
+//   output group directly in registers across the 4 MatC lanes sharing
+//   lane_row into act_i8 (MAT_I8_G32) with zero SMEM, zero epilogue barrier,
+//   and zero extra dispatch or global BF16 round-trip.
+// - inkling2_gemm_moe_down_i8_q8_0[_r128]: [E, H, ff] raw Q8_0 reading act_i8
 //   (MAT_I8_G32) and writing F32 down_out[pair, H] (reduced by
 //   `inkling2_moe_sum`, which also applies optional down_scale[e]).
 //
@@ -62,6 +64,16 @@ void main() {
 // ===========================================================================
 // 2. Grouped MoE INT8 Q8_0 GEMMs (gate_up + SITU + fused quant, and down)
 // ===========================================================================
+// Map _r128 aliases (256 threads = 8 SGs x 16 rows/SG = 128 pair-rows/WG)
+// onto the base kernel macros with I2M_R128 enabled.
+#ifdef KERNEL_inkling2_gemm_moe_gu_situ_i8_q8_0_r128
+#define KERNEL_inkling2_gemm_moe_gu_situ_i8_q8_0
+#define I2M_R128 1
+#elif defined(KERNEL_inkling2_gemm_moe_down_i8_q8_0_r128)
+#define KERNEL_inkling2_gemm_moe_down_i8_q8_0
+#define I2M_R128 1
+#endif
+
 #if defined(KERNEL_inkling2_gemm_moe_gu_situ_i8_q8_0) || \
     defined(KERNEL_inkling2_gemm_moe_down_i8_q8_0)
 
@@ -99,9 +111,6 @@ shared uvec2 i2m_tile[2u * I2M_STEP * 8u];
 // Two 32-element Q8_0 blocks x 64 weight rows x float(d) = 1 KB total.
 shared float i2m_sc[2u * 2u * 64u];
 #ifdef I2M_GATE_UP
-// Parked F32 SITU(gate, up) for in-threadgroup MAT_I8_G32 quantization (8 KB).
-shared float i2m_act[64][32];
-
 // Matches inkling2_gemm.comp `i2_tanh`: exp(-2|x|) stays in [0, 1] and never overflows.
 float i2m_tanh(float x) {
     const float t = exp(-2.0 * abs(x));
@@ -110,6 +119,56 @@ float i2m_tanh(float x) {
 }
 #endif
 
+#ifdef I2M_R128
+// 256 threads (8 SGs x 32 lanes) stage 64 weight rows x 64 K: each subgroup
+// owns k_off = 8*sg, lane = 2*quad + half_q owns 2 rows x 8 K (two 8-byte
+// I2mU16x4RO loads), and adjacent lanes exchange their other 4 K elements via
+// two subgroupShuffleXors to write two full 4-row uvec2 tile entries directly.
+void i2m_stage_tile_r128(uint64_t wr0, uint64_t wr1, uint quad, uint half_q,
+                         uint k_off, uint k0, uint tile_at, uint sc_at) {
+    const uint h32 = k_off >> 5u;
+    const uint k_in_blk = k_off & 31u;
+    // 34-byte Q8_0 blocks are 2-byte aligned; stay on naturally aligned U16 loads.
+    const uint64_t blk_off = uint64_t((k0 >> 5u) + h32) * 34u;
+    const uint64_t q_off = blk_off + 2u + k_in_blk;
+    const u16vec4 qv0 = I2mU16x4RO(wr0 + q_off).v[0];
+    const u16vec4 qv1 = I2mU16x4RO(wr1 + q_off).v[0];
+    uint lo[4], hi[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint v0 = uint(qv0[i]);
+        const uint v1 = uint(qv1[i]);
+        lo[i] = (v0 & 0xffu) | ((v1 & 0xffu) << 8u);
+        hi[i] = ((v0 >> 8u) & 0xffu) | (v1 & 0xff00u);
+    }
+    const uint a01 = lo[0] | (lo[1] << 16u);
+    const uint b01 = hi[0] | (hi[1] << 16u);
+    const uint a23 = lo[2] | (lo[3] << 16u);
+    const uint b23 = hi[2] | (hi[3] << 16u);
+    const bool odd_h = half_q != 0u;
+    const uint own_a = odd_h ? a23 : a01;
+    const uint own_b = odd_h ? b23 : b01;
+    const uint peer_a = subgroupShuffleXor(odd_h ? a01 : a23, 1u);
+    const uint peer_b = subgroupShuffleXor(odd_h ? b01 : b23, 1u);
+    const uint r01_a = odd_h ? peer_a : own_a;
+    const uint r23_a = odd_h ? own_a : peer_a;
+    const uint r01_b = odd_h ? peer_b : own_b;
+    const uint r23_b = odd_h ? own_b : peer_b;
+    const uint at = tile_at + (k_off + 4u * half_q) * 8u + quad;
+    i2m_tile[at] = uvec2(
+        (r01_a & 0xffffu) | (r23_a << 16u),
+        (r01_b & 0xffffu) | (r23_b << 16u)
+    );
+    i2m_tile[at + 16u] = uvec2(
+        (r01_a >> 16u) | (r23_a & 0xffff0000u),
+        (r01_b >> 16u) | (r23_b & 0xffff0000u)
+    );
+    if (k_in_blk == 0u) {
+        const uint base = sc_at + h32 * 64u + 4u * quad + 2u * half_q;
+        i2m_sc[base + 0u] = unpackHalf2x16(uint(I2mU16RO(wr0 + blk_off).v[0])).x;
+        i2m_sc[base + 1u] = unpackHalf2x16(uint(I2mU16RO(wr1 + blk_off).v[0])).x;
+    }
+}
+#else
 void i2m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
                     uint quad, uint k_off, uint k0, uint tile_at, uint sc_at) {
     const uint h32 = k_off >> 5u;
@@ -141,19 +200,20 @@ void i2m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
         i2m_sc[base + 3u] = unpackHalf2x16(uint(I2mU16RO(wr3 + blk_off).v[0])).x;
     }
 }
+#endif
 
 // gate_up ABI:
 //   Buffers: 0 x_i8, 1 gate_up_w (packed [E, 2*ff, H]), 2 act_i8, 3 pairs,
 //            4 tiles, 5 tile_count, 6 gate_up_scale (optional F32 [E])
 //   Params:  7 ff, 8 H, 9 row_bytes, 10 x_shift, 11 x_rows, 12 pairs_cap,
 //            13 has_scale, 14 beta, 15 lb
-//   Grid:    (ff / 32, max_tiles, 1), threadgroup (128, 1, 1)
+//   Grid:    (ff / 32, max_tiles, 1), threadgroup (128, 1, 1) [r64] or (256, 1, 1) [r128]
 //
 // down ABI:
 //   Buffers: 0 act_i8, 1 down_w ([E, H, ff]), 2 down_out (F32 [pairs_cap, H]),
 //            3 pairs, 4 tiles, 5 tile_count
 //   Params:  6 H, 7 ff, 8 row_bytes, 9 pairs_cap
-//   Grid:    (H / 64, max_tiles, 1), threadgroup (128, 1, 1)
+//   Grid:    (H / 64, max_tiles, 1), threadgroup (128, 1, 1) [r64] or (256, 1, 1) [r128]
 void main() {
     if (gl_WorkGroupID.y >= U32RO(arg(5)).v[0]) return;
 #ifdef I2M_GATE_UP
@@ -178,10 +238,17 @@ void main() {
 
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
+    const uint safe_expert = (expert == 0xffffffffu) ? 0u : expert;
+
+#ifdef I2M_R128
+    const uint quad = (lane >> 1u) & 15u;
+    const uint half_q = lane & 1u;
+    const uint k_off = 8u * sg;
+#else
     const uint tid = sg * gl_SubgroupSize + lane;
     const uint quad = tid & 15u;
     const uint k_off = 8u * (tid >> 4u);
-    const uint safe_expert = (expert == 0xffffffffu) ? 0u : expert;
+#endif
 
 #ifdef I2M_GATE_UP
     // Packed [E, 2*N, K]: quads 0..7 stage gate (n0..n0+32), quads 8..15 stage up (N+n0..N+n0+32).
@@ -194,10 +261,16 @@ void main() {
     const uint q_row = 4u * quad;
 #endif
     const uint max_r = N - 1u - n0;
+#ifdef I2M_R128
+    const uint q_row_h = q_row + 2u * half_q;
+    const uint64_t wr0 = W_base + uint64_t(min(q_row_h,      max_r)) * uint64_t(row_bytes);
+    const uint64_t wr1 = W_base + uint64_t(min(q_row_h + 1u, max_r)) * uint64_t(row_bytes);
+#else
     const uint64_t wr0 = W_base + uint64_t(min(q_row,      max_r)) * uint64_t(row_bytes);
     const uint64_t wr1 = W_base + uint64_t(min(q_row + 1u, max_r)) * uint64_t(row_bytes);
     const uint64_t wr2 = W_base + uint64_t(min(q_row + 2u, max_r)) * uint64_t(row_bytes);
     const uint64_t wr3 = W_base + uint64_t(min(q_row + 3u, max_r)) * uint64_t(row_bytes);
+#endif
 
     const uint K8 = K >> 3u;
     const uint K32 = K >> 5u;
@@ -235,7 +308,11 @@ void main() {
             const uint parity = (k0 / I2M_STEP) & 1u;
             const uint tile_at = parity * (I2M_STEP * 8u);
             const uint sc_at = parity * 128u;
+#ifdef I2M_R128
+            i2m_stage_tile_r128(wr0, wr1, quad, half_q, k_off, k0, tile_at, sc_at);
+#else
             i2m_stage_tile(wr0, wr1, wr2, wr3, quad, k_off, k0, tile_at, sc_at);
+#endif
             barrier();
             if (working) {
                 [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
@@ -297,54 +374,86 @@ void main() {
 
 #ifdef I2M_GATE_UP
     // Optional per-expert gate_up_scale + exact Inkling 2 SITU activation in F32,
-    // quantized in-threadgroup directly into act_i8 (MAT_I8_G32).
+    // quantized directly in registers across the 4 MatC lanes sharing `lane_row`
+    // (XOR masks 1 and 8 span lane_col = 0, 4, 8, 12; each lane holds cols
+    // lane_col..+3 and 16+lane_col..+3, covering all 32 cols per row) into
+    // act_i8 (MAT_I8_G32) with zero SMEM and zero epilogue barrier().
     const uint has_scale = arg_u32_ro(13);
     const float sc = (has_scale != 0u && expert != 0xffffffffu) ? F32RO(arg(6)).v[safe_expert] : 1.0;
     const float beta = arg_f32_ro(14);
     const float lb = arg_f32_ro(15);
     if (working) {
+        const uint g32_out = gl_WorkGroupID.x;
+        const uint out_groups = N >> 5u;
+        const uint s = lane_col >> 2u;
+        const uint out_pair_idx = ((s & 1u) << 1u) | (s >> 1u);
+        const bool even_s = (s & 1u) == 0u;
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            const uint h4 = 4u * h;
+            vec4 v0, v1;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const float g0 = acc0[h4 + j] * sc;
+                const float u0 = acc2[h4 + j] * sc;
+                const float a0 = beta * i2m_tanh(g0 / beta) / (1.0 + exp(-g0));
+                const float l0 = lb > 0.0 ? lb * i2m_tanh(u0 / lb) : u0;
+                v0[j] = a0 * l0;
+                const float g1 = acc1[h4 + j] * sc;
+                const float u1 = acc3[h4 + j] * sc;
+                const float a1 = beta * i2m_tanh(g1 / beta) / (1.0 + exp(-g1));
+                const float l1 = lb > 0.0 ? lb * i2m_tanh(u1 / lb) : u1;
+                v1[j] = a1 * l1;
+            }
+            const bool lf0 = i8a_f32x4_not_finite(v0);
+            const bool lf1 = i8a_f32x4_not_finite(v1);
+            uint fu = (lf0 || lf1) ? 1u : 0u;
+            fu |= subgroupShuffleXor(fu, 1u);
+            fu |= subgroupShuffleXor(fu, 8u);
+            const bool fault = fu != 0u;
+
+            const vec4 vf0 = lf0 ? vec4(0.0) : v0;
+            const vec4 vf1 = lf1 ? vec4(0.0) : v1;
+            const vec4 av0 = abs(vf0);
+            const vec4 av1 = abs(vf1);
+            float amax = max(max(max(av0.x, av0.y), max(av0.z, av0.w)),
+                             max(max(av1.x, av1.y), max(av1.z, av1.w)));
+            amax = max(amax, subgroupShuffleXor(amax, 1u));
+            amax = max(amax, subgroupShuffleXor(amax, 8u));
+
+            float sx = 0.0;
+            float inv = 0.0;
+            i8a_block(amax, sx, inv);
+            const ivec4 q0 = i8a_code4(vf0, inv);
+            const ivec4 q1 = i8a_code4(vf1, inv);
+            int qsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+            qsum += subgroupShuffleXor(qsum, 1u);
+            qsum += subgroupShuffleXor(qsum, 8u);
+
+            const uvec4 qb0 = uvec4(q0) & 0xffu;
+            const uvec4 qb1 = uvec4(q1) & 0xffu;
+            const uint even_p = qb0.x | (qb0.z << 8u) | (qb1.x << 16u) | (qb1.z << 24u);
+            const uint odd_p  = qb0.y | (qb0.w << 8u) | (qb1.y << 16u) | (qb1.w << 24u);
+            const uint peer_even_p = subgroupShuffleXor(even_p, 1u);
+            const uint peer_odd_p  = subgroupShuffleXor(odd_p,  1u);
+            const uint src_lo = even_s ? even_p : peer_odd_p;
+            const uint src_hi = even_s ? peer_even_p : odd_p;
+            const uint w0 = (src_lo & 0xffffu) | (src_hi << 16u);
+            const uint w1 = (src_lo >> 16u) | (src_hi & 0xffff0000u);
+
             const uint r = row0 + lane_row + h;
             if (r < rows) {
-                const uint h4 = 4u * h;
-                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                    const float g0 = acc0[h4 + j] * sc;
-                    const float u0 = acc2[h4 + j] * sc;
-                    const float a0 = beta * i2m_tanh(g0 / beta) / (1.0 + exp(-g0));
-                    const float l0 = lb > 0.0 ? lb * i2m_tanh(u0 / lb) : u0;
-                    i2m_act[r][lane_col + j] = a0 * l0;
-                    const float g1 = acc1[h4 + j] * sc;
-                    const float u1 = acc3[h4 + j] * sc;
-                    const float a1 = beta * i2m_tanh(g1 / beta) / (1.0 + exp(-g1));
-                    const float l1 = lb > 0.0 ? lb * i2m_tanh(u1 / lb) : u1;
-                    i2m_act[r][16u + lane_col + j] = a1 * l1;
+                const uint p_out = U32RO(arg(3)).v[first + r];
+                const uint64_t aq_row = arg(2) + uint64_t(p_out) * uint64_t(N);
+                U32x2(aq_row).v[g32_out * 4u + out_pair_idx] = uvec2(w0, w1);
+                if (lane_col == 0u) {
+                    const uint64_t meta_row = arg(2) + uint64_t(pairs_cap) * uint64_t(N)
+                                            + uint64_t(p_out) * uint64_t(8u * out_groups);
+                    U32x2(meta_row).v[g32_out] = uvec2(
+                        i8a_bits_if_finite(sx, fault),
+                        i8a_bits_if_finite(float(qsum), fault)
+                    );
                 }
             }
         }
-    }
-    barrier();
-    const uint sub = lane & 7u;
-    const uint r_in_sg = lane >> 3u;
-    const uint g32_out = gl_WorkGroupID.x;
-    const uint out_groups = N >> 5u;
-    for (uint r_base = sg * 4u; r_base < rows; r_base += 16u) {
-        const uint r = r_base + r_in_sg;
-        const bool live = r < rows;
-        vec4 v = vec4(0.0);
-        bool fault = false;
-        uint64_t aq_row = 0ul;
-        uint64_t meta_row = 0ul;
-        if (live) {
-            const uint at = sub * 4u;
-            v = vec4(i2m_act[r][at], i2m_act[r][at + 1u],
-                     i2m_act[r][at + 2u], i2m_act[r][at + 3u]);
-            fault = i8a_f32x4_not_finite(v);
-            const uint p_out = U32RO(arg(3)).v[first + r];
-            aq_row = arg(2) + uint64_t(p_out) * uint64_t(N);
-            meta_row = arg(2) + uint64_t(pairs_cap) * uint64_t(N)
-                     + uint64_t(p_out) * uint64_t(8u * out_groups);
-        }
-        i8a_quant_group_g32_x4(v, fault, live, aq_row, meta_row, g32_out);
     }
 #else
     if (!working) return;

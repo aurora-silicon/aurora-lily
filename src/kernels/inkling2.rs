@@ -2726,11 +2726,12 @@ pub fn moe_grouped_mu_i8_supported(
 
 /// M5-family 2x INT8 NAX grouped MoE for Inkling 2 Mini `Q8_0` prefill
 /// (`inkling2_gemm_i8.comp`):
-/// `GroupTiles` (64-row tiles) + `inkling2_quant_f32_to_i8_g32_moe` (direct
+/// `GroupTiles` (64-row or 128-row tiles via `select_r128_tile`; disable r128
+/// with `LILY_I2_MOE_I8_R128=0`) + `inkling2_quant_f32_to_i8_g32_moe` (direct
 /// F32 -> `MAT_I8_G32` into `x_i8`, skipping the BF16 round-trip) +
-/// `inkling2_gemm_moe_gu_situ_i8_q8_0` (fused gate/up + optional
-/// `gate_up_scale` + exact SITU + in-threadgroup `MAT_I8_G32` quant into
-/// `mid_i8`) + `inkling2_gemm_moe_down_i8_q8_0` (F32 `down_out`) +
+/// `inkling2_gemm_moe_gu_situ_i8_q8_0[_r128]` (fused gate/up + optional
+/// `gate_up_scale` + exact SITU + register-only `MAT_I8_G32` quant into
+/// `mid_i8`) + `inkling2_gemm_moe_down_i8_q8_0[_r128]` (F32 `down_out`) +
 /// `inkling2_moe_sum` (applies optional `down_scale`).
 ///
 /// `x_i8` and `mid_i8` may alias the existing BF16 `xb` and `moe_mid_bf16`
@@ -2875,6 +2876,26 @@ pub fn moe_grouped_mu_i8_slotted(
     crate::kernels::ensure_disjoint(mid_i8, down_out, "inkling2 moe_i8 mid_i8/down_out")?;
     crate::kernels::ensure_disjoint(down_out, moe_out, "inkling2 moe_i8 down_out/moe_out")?;
 
+    let r128 = crate::kernels::linear::env_flag_default_on("LILY_I2_MOE_I8_R128")
+        && ctx.max_workgroup_invocations() >= 256
+        && crate::kernels::moe_dispatch::select_r128_tile(
+            total_pairs,
+            n_expert,
+            None,
+        );
+    let tile_rows = if r128 { 128 } else { 64 };
+    let max_tiles_need = total_pairs
+        .div_ceil(tile_rows)
+        .checked_add(n_expert)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 max_tiles overflow"))?;
+    let tiles_need = max_tiles_need
+        .checked_mul(3)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 tiles size overflow"))?;
+    ensure!(
+        tiles.dtype() == DType::U32 && tiles.numel() >= tiles_need,
+        "moe_grouped_mu_i8 tiles len {} < {tiles_need}",
+        tiles.numel()
+    );
     let max_tiles = GroupTiles { pairs, tiles, tile_count }.dispatch(
         ctx,
         pass,
@@ -2882,7 +2903,7 @@ pub fn moe_grouped_mu_i8_slotted(
         slot_of,
         total_pairs,
         n_expert,
-        64,
+        tile_rows,
         Grouping::Fixed,
     )?;
 
@@ -2900,8 +2921,20 @@ pub fn moe_grouped_mu_i8_slotted(
     pass.memory_barrier()?;
 
     let x_shift = crate::kernels::moe_dispatch::pair_row_shift(k_exp)?;
-    let p_gu =
-        ctx.pipeline("inkling2_gemm_moe_gu_situ_i8_q8_0", SOURCE, MslVersion::V3_1)?;
+    let (gu_name, dn_name, tg_x) = if r128 {
+        (
+            "inkling2_gemm_moe_gu_situ_i8_q8_0_r128",
+            "inkling2_gemm_moe_down_i8_q8_0_r128",
+            256,
+        )
+    } else {
+        (
+            "inkling2_gemm_moe_gu_situ_i8_q8_0",
+            "inkling2_gemm_moe_down_i8_q8_0",
+            128,
+        )
+    };
+    let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_gu,
         &[
@@ -2926,13 +2959,12 @@ pub fn moe_grouped_mu_i8_slotted(
         ],
         Grid::Threadgroups {
             groups: (ff.div_ceil(32), max_tiles, 1),
-            threadgroup: (128, 1, 1),
+            threadgroup: (tg_x, 1, 1),
         },
     )?;
     pass.memory_barrier()?;
 
-    let p_dn =
-        ctx.pipeline("inkling2_gemm_moe_down_i8_q8_0", SOURCE, MslVersion::V3_1)?;
+    let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_dn,
         &[
@@ -2951,7 +2983,7 @@ pub fn moe_grouped_mu_i8_slotted(
         ],
         Grid::Threadgroups {
             groups: (h.div_ceil(64), max_tiles, 1),
-            threadgroup: (128, 1, 1),
+            threadgroup: (tg_x, 1, 1),
         },
     )?;
     pass.memory_barrier()?;
