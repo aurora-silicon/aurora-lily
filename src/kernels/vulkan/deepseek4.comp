@@ -691,58 +691,7 @@ void main() {
     float m = DS4_NEG_INF, l = 0.0;
     vec4 acc[4];
     [[unroll]] for (uint c = 0u; c < 4u; c++) acc[c] = vec4(0.0);
-    const uint64_t SEL_ROW = arg(4) + 4u * uint64_t(i) * S;
-    uint r = sg;
-    // Batch 4 keys per iteration to cut 512-dim acc rescales by 4x and exp()
-    // calls from 8 -> 5 per 4 keys, while overlapping all 4 key loads.
-    for (; r + 24u < total; r += 32u) {
-        uvec4 ka[4], kb[4];
-        [[unroll]] for (uint u = 0u; u < 4u; u++) {
-            const uint ru = r + 8u * u;
-            uint64_t K;
-            if (ru < n_raw) {
-                const uint pr = p + 1u - n_raw + ru;
-                K = pr >= pos0 ? arg(1) + 1024u * uint64_t(pr - pos0)
-                               : arg(2) + 1024u * uint64_t(pr % 128u);
-            } else {
-                const uint c = ru - n_raw;
-                const uint row = use_sel ? U32(SEL_ROW).v[c] : c;
-                K = arg(3) + 1024u * uint64_t(row);
-            }
-            ka[u] = U32x4(K + 32u * lane).v[0];
-            kb[u] = U32x4(K + 32u * lane + 16u).v[0];
-        }
-        float sc[4];
-        [[unroll]] for (uint u = 0u; u < 4u; u++) {
-            const uvec4 a = ka[u];
-            const uvec4 b = kb[u];
-            float d = dot(q[0], vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y)));
-            d += dot(q[1], vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w)));
-            d += dot(q[2], vec4(unpackHalf2x16(b.x), unpackHalf2x16(b.y)));
-            d += dot(q[3], vec4(unpackHalf2x16(b.z), unpackHalf2x16(b.w)));
-            sc[u] = subgroupAdd(d) * scale;
-        }
-        const float mn = max(m, max(max(sc[0], sc[1]), max(sc[2], sc[3])));
-        const float f = exp(m - mn);
-        const float w0 = exp(sc[0] - mn);
-        const float w1 = exp(sc[1] - mn);
-        const float w2 = exp(sc[2] - mn);
-        const float w3 = exp(sc[3] - mn);
-        l = l * f + (w0 + w1 + w2 + w3);
-        m = mn;
-        [[unroll]] for (uint c = 0u; c < 4u; c++) acc[c] *= f;
-        const float ws[4] = float[4](w0, w1, w2, w3);
-        [[unroll]] for (uint u = 0u; u < 4u; u++) {
-            const uvec4 a = ka[u];
-            const uvec4 b = kb[u];
-            const float w = ws[u];
-            acc[0] += w * vec4(unpackHalf2x16(a.x), unpackHalf2x16(a.y));
-            acc[1] += w * vec4(unpackHalf2x16(a.z), unpackHalf2x16(a.w));
-            acc[2] += w * vec4(unpackHalf2x16(b.x), unpackHalf2x16(b.y));
-            acc[3] += w * vec4(unpackHalf2x16(b.z), unpackHalf2x16(b.w));
-        }
-    }
-    for (; r < total; r += 8u) {
+    for (uint r = sg; r < total; r += 8u) {
         uint64_t K;
         if (r < n_raw) {
             const uint pr = p + 1u - n_raw + r;
@@ -750,7 +699,7 @@ void main() {
                            : arg(2) + 1024u * uint64_t(pr % 128u);
         } else {
             const uint c = r - n_raw;
-            const uint row = use_sel ? U32(SEL_ROW).v[c] : c;
+            const uint row = use_sel ? U32(arg(4) + 4u * uint64_t(i) * S).v[c] : c;
             K = arg(3) + 1024u * uint64_t(row);
         }
         const uvec4 a = U32x4(K + 32u * lane).v[0];
@@ -836,21 +785,9 @@ void main() {
 #define DS4_PS 136u
 shared float16_t qs[16u * DS4_QS];
 shared float16_t ps[16u * DS4_PS];
-shared uint64_t kaddr[2][128];
+shared uint64_t kaddr[128];
 shared float red_m[8u * 16u];
 shared float red_l[8u * 16u];
-
-uint64_t ds4_kaddr_for(uint r, uint n_raw, uint p, uint pos0, bool use_sel,
-                       uint64_t kv_run, uint64_t ring, uint64_t comp, uint64_t SEL) {
-    if (r < n_raw) {
-        const uint pr = p + 1u - n_raw + r;
-        return pr >= pos0 ? kv_run + 1024u * uint64_t(pr - pos0)
-                          : ring + 1024u * uint64_t(pr % 128u);
-    }
-    const uint c = r - n_raw;
-    const uint row = use_sel ? U32(SEL).v[c] : c;
-    return comp + 1024u * uint64_t(row);
-}
 void main() {
     const uint pos0 = arg_u32(9);
     const uint ratio = arg_u32(10);
@@ -913,28 +850,30 @@ void main() {
     MatC o[4];
     [[unroll]] for (uint c = 0u; c < 4u; c++) o[c] = MatC(0.0);
     const uint64_t SEL = arg(4) + 4u * uint64_t(i) * S;
-    const uint64_t KV_RUN = arg(1);
-    const uint64_t RING = arg(2);
-    const uint64_t COMP = arg(3);
-    // Double-buffer kaddr[2][128] (23.5 KiB total SMEM <= 24 KiB): prefetch
-    // tile 0 before the loop and tile kb + 128 during O += P V, dropping the
-    // dedicated kaddr barrier inside each iteration.
-    uint kbuf = 0u;
-    if (total > 0u && tid < 128u) {
-        const uint r = min(tid, total - 1u);
-        kaddr[0][tid] = ds4_kaddr_for(r, n_raw, p, pos0, use_sel, KV_RUN, RING, COMP, SEL);
-    }
     for (uint kb = 0u; kb < total; kb += 128u) {
-        const uint next_kb = kb + 128u;
-        const uint nbuf = kbuf ^ 1u;
+        barrier();
+        if (tid < 128u) {
+            const uint r = min(kb + tid, total - 1u);
+            uint64_t K;
+            if (r < n_raw) {
+                const uint pr = p + 1u - n_raw + r;
+                K = pr >= pos0 ? arg(1) + 1024u * uint64_t(pr - pos0)
+                               : arg(2) + 1024u * uint64_t(pr % 128u);
+            } else {
+                const uint c = r - n_raw;
+                const uint row = use_sel ? U32(SEL).v[c] : c;
+                K = arg(3) + 1024u * uint64_t(row);
+            }
+            kaddr[tid] = K;
+        }
         barrier();
         // Scores of keys kb + 16 sg ..: S = Q K^T over K = 512.
         MatC s = MatC(0.0);
         {
-            U32x4 k0 = U32x4(kaddr[kbuf][16u * sg + lcol]);
-            U32x4 k1 = U32x4(kaddr[kbuf][16u * sg + lcol + 1u]);
-            U32x4 k2 = U32x4(kaddr[kbuf][16u * sg + lcol + 2u]);
-            U32x4 k3 = U32x4(kaddr[kbuf][16u * sg + lcol + 3u]);
+            U32x4 k0 = U32x4(kaddr[16u * sg + lcol]);
+            U32x4 k1 = U32x4(kaddr[16u * sg + lcol + 1u]);
+            U32x4 k2 = U32x4(kaddr[16u * sg + lcol + 2u]);
+            U32x4 k3 = U32x4(kaddr[16u * sg + lcol + 3u]);
             const uint vr = lrow >> 1u;
             uvec4 w0 = k0.v[vr], w1 = k1.v[vr], w2 = k2.v[vr], w3 = k3.v[vr];
             [[unroll]] for (uint G = 0u; G < 512u; G += 64u) {
@@ -1004,35 +943,15 @@ void main() {
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             [[unroll]] for (uint e = 0u; e < 8u; e++) o[c][e] *= e < 4u ? f0 : f1;
         }
-        // Prefetch kaddr[nbuf] for kb + 128 while O += P V executes; safe
-        // because the barrier at the top of this iteration guaranteed every
-        // thread finished reading kaddr[nbuf] from kb - 128.
-        if (next_kb < total && tid < 128u) {
-            const uint r = min(next_kb + tid, total - 1u);
-            kaddr[nbuf][tid] = ds4_kaddr_for(r, n_raw, p, pos0, use_sel, KV_RUN, RING, COMP, SEL);
-        }
-        // O += P V: this subgroup's dims 64 sg .. of all 16 heads, with 1-step
-        // j+1 prefetching on V loads.
+        // O += P V: this subgroup's dims 64 sg .. of all 16 heads.
         const uint steps = min(8u, (total - kb + 15u) / 16u);
-        const uint v_off = (64u * sg + lcol) / 4u;
-        uvec2 h0[4], h1[4];
-        {
-            U32x2 va = U32x2(kaddr[kbuf][lrow]);
-            U32x2 vb = U32x2(kaddr[kbuf][lrow + 1u]);
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                h0[c] = va.v[v_off + 4u * c];
-                h1[c] = vb.v[v_off + 4u * c];
-            }
-        }
         for (uint j = 0u; j < steps; j++) {
-            uvec2 nh0[4], nh1[4];
-            if (j + 1u < steps) {
-                U32x2 va = U32x2(kaddr[kbuf][16u * (j + 1u) + lrow]);
-                U32x2 vb = U32x2(kaddr[kbuf][16u * (j + 1u) + lrow + 1u]);
-                [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                    nh0[c] = va.v[v_off + 4u * c];
-                    nh1[c] = vb.v[v_off + 4u * c];
-                }
+            U32x2 va = U32x2(kaddr[16u * j + lrow]);
+            U32x2 vb = U32x2(kaddr[16u * j + lrow + 1u]);
+            uvec2 h0[4], h1[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                h0[c] = va.v[(64u * sg + 16u * c + lcol) / 4u];
+                h1[c] = vb.v[(64u * sg + 16u * c + lcol) / 4u];
             }
             MatBh placed;
             MatAh a;
@@ -1044,14 +963,7 @@ void main() {
                 b[4] = DS4_HLO(h1[c].x); b[5] = DS4_HHI(h1[c].x); b[6] = DS4_HLO(h1[c].y); b[7] = DS4_HHI(h1[c].y);
                 o[c] = coopMatMulAdd(a, b, o[c]);
             }
-            if (j + 1u < steps) {
-                [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                    h0[c] = nh0[c];
-                    h1[c] = nh1[c];
-                }
-            }
         }
-        kbuf = nbuf;
     }
     // The sink in the denominator only.
     const float k0s = F32(arg(6)).v[16u * hg + lrow];

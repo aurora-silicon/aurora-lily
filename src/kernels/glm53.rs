@@ -3653,14 +3653,15 @@ fn gemv_dispatch(
         && q8_base_ok
         && q8_mode == Q8GemvMode::R4
         && (l.x_group >= max_rows || l.x_group.is_multiple_of(4));
-    // Streaming 2-rows/subgroup F16 GEMV (32 threads/WG, 2 rows/WG): cuts F32
-    // X loads 2x while keeping 40-core M5 Max busy on N = 64..256.
+    // Streaming 2-rows/subgroup F16 GEMV for m >= 2 (m = 1 keeps baseline
+    // glm53_gemv_f16_m1, which is faster on M5 Max DeepSeek-V4 decode).
     let f16_r2 = !r2
         && !q8_r1_i8
         && !q8_r2_i8
         && !q8_r4_i8
         && g16.is_none()
         && w0.ty == GgmlType::F16
+        && m >= 2
         && tasks >= 32
         && (l.x_group >= max_rows || l.x_group.is_multiple_of(2))
         && x.binding().1.is_multiple_of(4)
