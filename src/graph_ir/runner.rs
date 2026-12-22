@@ -4859,7 +4859,12 @@ impl LoadedGraph {
         let mut gdn_state_snap = 0u64;
         for &(qkv_dim, ck, vh, hd) in &self.gdn_shapes {
             let conv_taps = ck.saturating_sub(1);
-            gdn_conv += 4 * (conv_taps * qkv_dim) as u64;
+            let conv_bf16 = if hd == crate::kernels::gdn::GDN_HEAD_DIM && ck == 4 {
+                2 * (3 * qkv_dim) as u64
+            } else {
+                0
+            };
+            gdn_conv += 4 * (conv_taps * qkv_dim) as u64 + conv_bf16;
             let st_bytes = 4 * (vh * hd * hd) as u64;
             gdn_state += st_bytes;
             gdn_state_snap += match self.cached_states {
