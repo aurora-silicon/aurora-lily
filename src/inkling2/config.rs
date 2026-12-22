@@ -952,4 +952,4 @@ impl Meta<'_> {
 
 #[cfg(test)]
 #[path = "../../tests/unit/inkling2/config.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

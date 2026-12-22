@@ -277,6 +277,13 @@ pub struct GraphSnapshot {
     inner: GraphSnapshotInner,
 }
 
+#[cfg(test)]
+impl GraphSnapshot {
+    pub(crate) fn from_inkling2(inner: Inkling2GraphSnapshot) -> Self {
+        Self { inner: GraphSnapshotInner::Inkling2(inner) }
+    }
+}
+
 impl SnapshotApi for GraphSnapshot {
     fn pos(&self) -> usize {
         match &self.inner {
@@ -358,6 +365,27 @@ enum GraphStateInner {
 /// and sequence position for [`GraphModel`].
 pub struct GraphState {
     inner: GraphStateInner,
+}
+
+#[cfg(test)]
+impl GraphState {
+    pub(crate) fn from_inkling2(inner: Inkling2GraphState) -> Self {
+        Self { inner: GraphStateInner::Inkling2(inner) }
+    }
+
+    pub(crate) fn as_inkling2(&self) -> Option<&Inkling2GraphState> {
+        match &self.inner {
+            GraphStateInner::Inkling2(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_inkling2_mut(&mut self) -> Option<&mut Inkling2GraphState> {
+        match &mut self.inner {
+            GraphStateInner::Inkling2(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 impl GraphState {
@@ -1057,6 +1085,7 @@ impl MemoryPolicy for GraphModel {
     fn kv_format(&self) -> KvFormat {
         match &self.backend {
             GraphBackend::Qwen4Exp(exec) => exec.kv_format(),
+            GraphBackend::Inkling2(exec) => exec.kv_format(),
             _ => KvFormat::Bf16,
         }
     }
@@ -1069,7 +1098,7 @@ impl MemoryPolicy for GraphModel {
             GraphBackend::Glm53(_) => "f16",
             GraphBackend::Ds4(_) => "f16",
             GraphBackend::Qwen4Exp(exec) => exec.kv_format().name(),
-            GraphBackend::Inkling2(_) => "f16",
+            GraphBackend::Inkling2(exec) => exec.kv_format_name(),
             #[cfg(target_os = "linux")]
             GraphBackend::Mistral5(exec) => exec.kv_format_name(),
         }
@@ -4393,6 +4422,16 @@ impl LanguageModel for GraphModel {
                 exec.prepare_step_inputs(st, &b.scratch, token)?;
             }
             (GraphBackend::Qwen4Exp(_), _, _) => {
+                bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
+            }
+            (
+                GraphBackend::Inkling2(exec),
+                _,
+                GraphScratchInner::Inkling2(b),
+            ) => {
+                exec.prepare_step_inputs(&b.scratch, token)?;
+            }
+            (GraphBackend::Inkling2(_), _, _) => {
                 bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
             }
             _ => {}

@@ -82,13 +82,14 @@ struct Cli {
     #[arg(long)]
     cache_bytes: Option<String>,
 
-    /// Element format of the attention K/V caches: `q8` (the default: int8
-    /// with one f16 scale per 32 values, llama.cpp's q8_0), `nvfp4` (block-16
-    /// packed E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller
-    /// than q8, matching Qwen4's native QAT KV format), or `bf16` (what the
-    /// model computes; not with the expert cache). Each format keeps its own
-    /// disk tier directory, each with the full `--disk-cache-bytes`. The
-    /// `LILY_KV_CACHE` environment variable overrides this flag.
+    /// Element format of the attention K/V caches: `q8` (the default on Qwen
+    /// and non-matrix-unit Inkling 2: int8 with one f16 scale per 32 values,
+    /// llama.cpp's q8_0), `nvfp4` (block-16 packed E2M1 codes with one E4M3
+    /// scale byte per 16 values, ~1.9x smaller than q8, matching Qwen4's native
+    /// QAT KV format; unsupported on Inkling 2), or `bf16` (F16 on Inkling 2;
+    /// not with the Qwen expert cache). Each format keeps its own disk tier
+    /// directory, each with the full `--disk-cache-bytes`. The `LILY_KV_CACHE`
+    /// environment variable overrides this flag.
     #[arg(long)]
     kv_cache: Option<lily::kernels::attention::KvFormat>,
 

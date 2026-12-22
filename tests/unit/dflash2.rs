@@ -85,7 +85,7 @@ fn parses_radixark_qwen4_dflash2_config() {
     let cfg = DFlash2Config::from_json(json, &target).expect("parse valid config");
     assert_eq!(cfg.num_hidden_layers, 5);
     assert_eq!(cfg.max_drafts(), 7);
-    assert_eq!(cfg.ring_slots, 4096);
+    assert_eq!(cfg.ring_slots, 2080);
     assert_eq!(cfg.conv_num_groups(), 128);
     assert_eq!(cfg.conv_proj_out(), 512);
     assert_eq!(cfg.mask_token_id, 248_077);
@@ -100,7 +100,7 @@ fn parses_radixark_qwen4_dflash2_config() {
     assert_eq!(cfg.tap_index_at_layer_entry(36), Some(4));
     assert_eq!(cfg.tap_index_at_layer_entry(37), None);
     assert_eq!(cfg.tap_index_at_layer_exit(19), None);
-    assert_eq!(cfg.ring_bytes().unwrap(), 20 * 1024 * 1024);
+    assert_eq!(cfg.ring_bytes().unwrap(), 5 * 2 * 2080 * 2 * 128 * 2);
     let q8_bytes = cfg.approx_fixed_bytes(DFlash2Pack::Q8_0).unwrap();
     let q4_bytes = cfg.approx_fixed_bytes(DFlash2Pack::Q4K).unwrap();
     assert!(q8_bytes > 500 * 1024 * 1024);
@@ -280,7 +280,7 @@ fn parses_inkling2_dflash2_and_qwen35_dflash_v1_configs() {
         q35.layer_sliding_window,
         vec![Some(4096), Some(4096), Some(4096), Some(4096), Some(4096), None]
     );
-    assert_eq!(q35.ring_slots, 8192);
+    assert_eq!(q35.ring_slots, 4128);
 }
 
 #[test]
@@ -661,6 +661,271 @@ fn full_attention_capacity_tracks_restore_and_regrowth() -> Result<()> {
         assert_eq!(s.layer_ring_slots[0], 8);
         assert!(s.recent_kv(8, 8) == prefix);
         s.restore(&ctx, &snap)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ring_2080_wrap_and_rollback_never_alias_live_window() {
+    let window = 2048usize;
+    let slots = ring_slots_for_window(window).unwrap();
+    assert_eq!(slots, 2080);
+
+    // Simulate a ring buffer of slot -> written position across 3 full wraps,
+    // including speculative rollback at exact wrap boundaries (e.g. pos=2076
+    // writing 8 rows and rolling back to kept = 1..=8).
+    let mut ring = vec![usize::MAX; slots];
+    let mut pos = 0usize;
+    // Prefill in 256-row chunks past 2 wraps.
+    for _ in 0..20 {
+        for r in 0..256 {
+            let p = pos + r;
+            ring[p % slots] = p;
+        }
+        pos += 256;
+        let live_start = pos.saturating_sub(window);
+        for t in live_start..pos {
+            assert_eq!(ring[t % slots], t, "prefill aliased live pos {t} at pos={pos}");
+        }
+    }
+
+    // Walk across multiple exact wrap boundaries (pos near k * 2080) with
+    // speculative overwrites of up to MAX_BLOCK_SIZE (16) rows and rollback.
+    for base in [2048usize, 2076, 2079, 2080, 4155, 4160, 6235] {
+        ring.fill(usize::MAX);
+        let fill_start = base.saturating_sub(window);
+        for t in fill_start..base {
+            ring[t % slots] = t;
+        }
+        for kept in 1..=MAX_BLOCK_SIZE {
+            // Speculative writes up to 16 rows ahead at base..base+MAX_BLOCK_SIZE.
+            for r in 0..MAX_BLOCK_SIZE {
+                ring[(base + r) % slots] = base + r;
+            }
+            // Roll back to `base + kept`: every live key in any block query's
+            // window [base + kept + 1 - window .. base + kept) must remain intact!
+            let new_pos = base + kept;
+            let live_start = (new_pos + 1).saturating_sub(window);
+            for t in live_start..new_pos {
+                assert_eq!(
+                    ring[t % slots], t,
+                    "rollback aliased live pos {t} at base={base} kept={kept}"
+                );
+            }
+            // Restore ring for next `kept` trial.
+            for t in fill_start..base {
+                ring[t % slots] = t;
+            }
+        }
+    }
+}
+
+#[test]
+fn q4k_pack_uses_q8_0_codebooks_and_saves_92_mib_on_inkling2() {
+    let inkling_json = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "final_logit_softcapping": 30.0,
+            "mask_token_id": 200056,
+            "selector_rank": 256,
+            "selector_softcap_mode": "after_correction",
+            "selector_top_k": 16,
+            "target_layer_ids": [5, 23, 41, 48]
+        },
+        "head_dim": 128,
+        "hidden_size": 2304,
+        "intermediate_size": 6912,
+        "is_causal": false,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+        "num_attention_heads": 32,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": { "rope_theta": 10000.0 },
+        "sliding_window": 2048,
+        "vocab_size": 201024
+    }"#;
+    let target = DFlash2TargetInfo {
+        hidden_size: 2304,
+        vocab_size: 201_024,
+        valid_vocab_size: 200_064,
+        num_hidden_layers: 48,
+        allow_final_norm_tap: true,
+    };
+    let cfg = DFlash2Config::from_json(inkling_json, target).unwrap();
+    assert_eq!(cfg.ring_slots, 2080);
+    assert_eq!(cfg.ring_bytes().unwrap(), 5 * 2 * 2080 * 8 * 128 * 2);
+    assert!(!cfg.uses_q8_codebooks(DFlash2Pack::Bf16, true));
+    assert!(!cfg.uses_q8_codebooks(DFlash2Pack::Q8_0, true));
+    assert!(!cfg.uses_q8_codebooks(DFlash2Pack::Q4K, false));
+    assert!(cfg.uses_q8_codebooks(DFlash2Pack::Q4K, true));
+    // Q8_0 codebooks save 2 * 201024 * (512 - 272) = 96,491,520 bytes (~92.0 MiB).
+    let q4_bf16_cb = cfg.approx_weight_bytes(DFlash2Pack::Q4K);
+    let q4_q8_cb = cfg.approx_weight_bytes_with_codebooks(DFlash2Pack::Q4K, true);
+    let q8_w = cfg.approx_weight_bytes(DFlash2Pack::Q8_0);
+    assert_eq!(q4_bf16_cb - q4_q8_cb, 2 * 201_024 * (512 - 272));
+    assert!(
+        q4_q8_cb < 330 * (1 << 20),
+        "slim Q4K+Q8_0-cb weights {q4_q8_cb} should be < 330 MiB"
+    );
+    assert!(q8_w > q4_q8_cb + 150 * (1 << 20));
+    // 256-row prefill cap saves > 30 MiB in aux_prefill vs 2048 rows (and keeps
+    // total DFlash2 scratch compact at < 25 MiB).
+    assert!(cfg.approx_scratch_bytes(256) < 25 * (1 << 20));
+    assert!(cfg.approx_scratch_bytes(256) + (30 << 20) < cfg.approx_scratch_bytes(2048));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn materialize_runs_chunked_matches_unchunked_across_boundaries() -> Result<()> {
+    use crate::kernels::glm53::QWeight;
+    use crate::metal::MetalContext;
+    use crate::weights::{GgufLinear, LinearWeights};
+
+    let ctx = MetalContext::new()?;
+    let (h, nq, nkv, hd, ff, window) = (128usize, 1, 1, 128, 256, 600);
+    let ring_slots = ring_slots_for_window(window)?;
+    let cfg = DFlash2Config {
+        num_hidden_layers: 1,
+        hidden_size: h,
+        intermediate_size: ff,
+        num_attention_heads: nq,
+        num_key_value_heads: nkv,
+        head_dim: hd,
+        vocab_size: 256,
+        valid_vocab_size: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        sliding_window: window,
+        ring_slots,
+        is_causal: false,
+        layer_is_causal: vec![false],
+        layer_sliding_window: vec![Some(window)],
+        is_v2: false,
+        block_size: 8,
+        target_layer_ids: vec![0],
+        mask_token_id: 1,
+        conv_kernel_size: 0,
+        conv_group_size: 0,
+        selector_rank: 0,
+        selector_top_k: 16,
+        output_multiplier: 1.0,
+        final_logit_softcapping: 0.0,
+        softcap_mode: SoftcapMode::BeforeCorrection,
+    };
+
+    let rng = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
+    let next_bf16 = || -> u16 {
+        let next = rng
+            .get()
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng.set(next);
+        let f = (((next >> 33) as u32) as f32 / (u32::MAX as f32)) * 0.4 - 0.2;
+        bf16::from_f32(f).to_bits()
+    };
+    let make_bf16 = |shape: &[usize]| -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        let data: Vec<u16> = (0..n).map(|_| next_bf16()).collect();
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&data), shape, DType::BF16)
+    };
+    let make_lin = |rows: usize, cols: usize| -> Result<LinearWeights> {
+        let data: Vec<u16> = (0..rows * cols).map(|_| next_bf16()).collect();
+        let qw = QWeight::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&data),
+            crate::gguf::GgmlType::Bf16,
+            cols,
+            rows,
+        )?;
+        Ok(LinearWeights::Gguf(GgufLinear { parts: vec![qw] }))
+    };
+
+    let weights = DFlash2Weights {
+        verify_cost: None,
+        config: cfg.clone(),
+        hybrid_path: None,
+        fc: make_lin(h, h)?,
+        hidden_norm: make_bf16(&[h])?,
+        layers: vec![DFlash2LayerWeights {
+            input_layernorm: make_bf16(&[h])?,
+            post_attention_layernorm: make_bf16(&[h])?,
+            q_norm: make_bf16(&[hd])?,
+            k_norm: make_bf16(&[hd])?,
+            q_proj: make_lin(nq * hd, h)?,
+            k_proj: make_lin(nkv * hd, h)?,
+            v_proj: make_lin(nkv * hd, h)?,
+            o_proj: make_lin(h, nq * hd)?,
+            gate_proj: make_lin(ff, h)?,
+            up_proj: make_lin(ff, h)?,
+            down_proj: make_lin(h, ff)?,
+            attention_conv: None,
+            mlp_conv: None,
+        }],
+        norm: make_bf16(&[h])?,
+        selector: None,
+        buffers: Vec::new(),
+        bytes: 0,
+    };
+
+    let sc_chunked =
+        DFlash2Scratch::new_with_prefill_cap(&ctx, &cfg, 513, cfg.block_size, None)?;
+    assert_eq!(sc_chunked.mat_cap, MAT_CHUNK_ROWS);
+    let mut sc_wide =
+        DFlash2Scratch::new_with_prefill_cap(&ctx, &cfg, 513, cfg.block_size, None)?;
+    sc_wide.mat_cap = 513;
+    sc_wide.ctx_hidden = Tensor::zeros(&ctx, &[513, h], DType::BF16)?;
+    sc_wide.ctx_k = Tensor::zeros(&ctx, &[513, nkv * hd], DType::BF16)?;
+    sc_wide.ctx_v = Tensor::zeros(&ctx, &[513, nkv * hd], DType::BF16)?;
+
+    let dequant = Tensor::zeros(&ctx, &[513 * h], DType::BF16)?;
+
+    for &rows in &[255usize, 256, 257, 513] {
+        let aux = make_bf16(&[rows, h])?;
+        let st_chunked = DFlash2State::new(&ctx, &cfg)?;
+        let st_wide = DFlash2State::new(&ctx, &cfg)?;
+        let pos0 = ring_slots - 10; // forces wrap inside the materialized run!
+
+        let pass = ctx.begin()?;
+        weights.materialize_ctx(
+            &ctx,
+            &pass,
+            &st_chunked,
+            &sc_chunked,
+            &aux,
+            rows,
+            rows,
+            pos0,
+            -2,
+            &dequant,
+        )?;
+        weights.materialize_ctx(
+            &ctx,
+            &pass,
+            &st_wide,
+            &sc_wide,
+            &aux,
+            rows,
+            rows,
+            pos0,
+            -2,
+            &dequant,
+        )?;
+        pass.commit_wait()?;
+
+        assert_eq!(
+            st_chunked.k_rings[0].raw_bytes(),
+            st_wide.k_rings[0].raw_bytes(),
+            "chunked vs unchunked K ring mismatch at rows={rows}"
+        );
+        assert_eq!(
+            st_chunked.v_rings[0].raw_bytes(),
+            st_wide.v_rings[0].raw_bytes(),
+            "chunked vs unchunked V ring mismatch at rows={rows}"
+        );
     }
     Ok(())
 }

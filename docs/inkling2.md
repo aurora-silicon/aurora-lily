@@ -26,7 +26,7 @@ to leave the companion unloaded or `--max-batch 1` for serial service.
 
 | Machine | Repository | File / Directory | Size | Notes |
 |---|---|---|---|---|
-| 16 GB | `unsloth/Inkling-2-Mini-GGUF` | `Inkling-2-Mini-UD-IQ2_XXS.gguf` | 8.49 GB | Fits `--memory-limit-gb 10.2` with room for context |
+| 16 GB | `unsloth/Inkling-2-Mini-GGUF` | `Inkling-2-Mini-UD-IQ2_XXS.gguf` | 8.49 GB | Fits resident with slim DFlash2 under `--memory-limit-gb 8.8` (`--checkpoints-per-session 1`) |
 | 16 GB | `unsloth/Inkling-2-Mini-GGUF` | `Inkling-2-Mini-UD-Q2_K_XL.gguf` | 9.14 GB | Higher-quality 2-bit dynamic quant for 16 GB |
 | 32 GB | `ggml-org/Inkling-2-Mini-GGUF` | `Inkling-2-Mini-IQ4_NL.gguf` | 17.63 GB | 4-bit layers 0–19 experts, Q8_0 layers 20–23 & attention |
 | 32 GB | `unsloth/Inkling-2-Mini-GGUF` | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | 17.63 GB | Unsloth dynamic 4-bit quant |
@@ -65,7 +65,9 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
   (5-layer bidirectional block-diffusion drafter with `block_size=8`, 2048-token
   sliding window, `final_logit_softcapping=30.0` with `after_correction` Markov
-  selector, quantized to Q8_0 on load, ~594 MiB). Taps the same 4 logical visit
+  selector; quantized to `Q8_0` on unconstrained loads ~594 MiB, or `Q4_K` with
+  opt-in `Q8_0` selector codebooks ~260 MiB and a compact `2080`-slot KV ring
+  under `--memory-limit-gb` on non-matrix-unit GPUs). Taps the same 4 logical visit
   points as DSpark (`[5, 23, 41, 48]`), pairs with a single-pass wide `Q8_0`
   draft LM head on full-resident native loads (`--mtp-drafts 7`), and
   outperforms DSpark across 1K, 4K, and 8K context with 128/128 bit-exact greedy
@@ -132,6 +134,24 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   kernels' order, and runs over 8 rows widen the weights back to F32 first, so
   the logits stay bit-identical (`src/inkling2/repack.rs`).
   `LILY_INKLING2_REPACK_BF16=0` keeps the F32 tensors for an A/B on one binary.
+- Under `--memory-limit-gb` (or the automatic 16 GB limit) on GPUs without
+  matrix units, Inkling 2 keeps `token_embd.weight` file-backed via shared
+  `PagedEmbed` (`-235 MiB` on `IQ4_XS`; override with `LILY_EMBED_PAGED=1` /
+  `0`), caps prompt prefill scratch to 256 rows (`-430+ MiB` vs 1024-row
+  scratch), skips the 24 MiB `rel_table` scratch buffer on GPUs where `m8`
+  attention always fuses relative-position bias inline, and packs DFlash2 with
+  `Q4_K` linears, opt-in `Q8_0` selector codebooks (`-92 MiB`), and a
+  `2080`-slot ring so `UD-IQ2_XXS` + DFlash2 fit resident under
+  `--memory-limit-gb 8.8` (`--checkpoints-per-session 1`) with bit-exact
+  target logits.
+- On GPUs without matrix units, Inkling 2 defaults to `q8` K/V caches
+  (`--kv-cache q8` / `LILY_KV_CACHE=q8`): 32-value `i8` groups with `f16`
+  scales (`17/32` of F16 size: `1.0625` vs `2` bytes/value) across `kv_prep`,
+  `kv_prep_prefill`, `attention_m8*`, `attention_split_fused`, and
+  `attention_fused` (`attention_split_rel` stays F16-only), keeping separate
+  disk-tier checkpoints from F16 runs. Pass `--kv-cache bf16` (or
+  `LILY_KV_CACHE=bf16`) for F16 caches. Matrix-unit GPUs keep F16 caches
+  (`q8` is ignored there); `--kv-cache nvfp4` is refused.
 - `src/kernels/inkling2.rs`, `src/kernels/vulkan/inkling2.comp`,
   `src/kernels/vulkan/inkling2_attn.comp`, and `src/kernels/vulkan/inkling2_gemm.comp`:
   RMSNorm, per-head L2 clip with log-scale `tau`, vectorized block

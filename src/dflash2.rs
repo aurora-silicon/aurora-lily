@@ -127,13 +127,34 @@ pub(crate) fn attention_chunks(pos: usize) -> usize {
 /// Maximum DFlash2 block size supported (`anchor + up to 15 proposals`).
 pub const MAX_BLOCK_SIZE: usize = 16;
 
-/// Power-of-two sliding KV ring capacity (`>= sliding_window + 32`).
-/// Keeping `ring_slots >= 2 * window` guarantees speculative writes up to 16
-/// rows past the accepted prefix never alias live window entries at `pos - window`.
+/// Safety slack slots past `sliding_window` in the KV ring (`window + 32`
+/// = `2080` for a 2048-token window), guaranteeing speculative writes up to 16
+/// rows past the accepted prefix never alias live window entries at
+/// `pos + 1 - window` while cutting ring memory nearly in half vs 4096 slots.
+pub const RING_SLACK_SLOTS: usize = 32;
+
+/// Maximum rows materialized per chunk inside `DFlash2Scratch` (`ctx_hidden`,
+/// `ctx_k`, `ctx_v`, and `dequant` scratch). Longer prefill buffers loop in
+/// chunks of `MAT_CHUNK_ROWS` with identical results.
+pub const MAT_CHUNK_ROWS: usize = 256;
+
+/// Sliding KV ring capacity (`sliding_window + RING_SLACK_SLOTS`).
+/// Keeping `ring_slots >= window + 32` guarantees speculative writes up to 16
+/// rows past the accepted prefix never alias live window entries at
+/// `pos + 1 - window`.
 pub fn ring_slots_for_window(window: usize) -> Result<usize> {
-    window.checked_add(32).and_then(usize::checked_next_power_of_two).ok_or_else(|| {
+    window.checked_add(RING_SLACK_SLOTS).ok_or_else(|| {
         anyhow::anyhow!("DFlash2 sliding_window={window} overflows ring size")
     })
+}
+
+/// Geometric capacity for dynamically growing `full_attention` layers so
+/// token-by-token decode growth stays amortized O(1).
+pub fn full_ring_slots_for_tokens(tokens: usize) -> Result<usize> {
+    tokens
+        .checked_add(RING_SLACK_SLOTS)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(|| anyhow::anyhow!("DFlash2 full capacity={tokens} overflows"))
 }
 
 /// When `final_logit_softcapping > 0`, controls whether softcapping applies
@@ -558,7 +579,7 @@ impl DFlash2Config {
         // (~m*k/2 + m*16 BF16 elements); keep >= 16M BF16 (32 MiB) or exact fit.
         #[cfg(target_os = "linux")]
         let i8_bytes = crate::kernels::qwen_gguf::gemm_q8_0_i8_scratch_bytes(
-            max_prefill_rows.max(self.block_size),
+            max_prefill_rows.min(MAT_CHUNK_ROWS).max(self.block_size),
             max_k,
         )
         .unwrap_or(0);
@@ -660,9 +681,28 @@ fn resolve_dflash2_pack_from(
 }
 
 impl DFlash2Config {
-    /// Approximate fixed GPU footprint (weights + per-engine scratch) used by
-    /// the GGUF memory planner before weights are loaded.
-    pub fn approx_fixed_bytes(&self, pack: DFlash2Pack) -> Result<u64> {
+    /// Whether selector codebooks pack to `Q8_0` (`-92 MiB` on Inkling 2 Mini)
+    /// when a caller opts in (`q8_codebooks = true`) alongside `DFlash2Pack::Q4K`.
+    pub fn uses_q8_codebooks(&self, pack: DFlash2Pack, q8_codebooks: bool) -> bool {
+        q8_codebooks
+            && pack == DFlash2Pack::Q4K
+            && self.selector_rank > 0
+            && self.selector_rank.is_multiple_of(32)
+    }
+
+    /// Approximate GPU weight footprint of this DFlash2 checkpoint under `pack`
+    /// with default BF16 selector codebooks.
+    pub fn approx_weight_bytes(&self, pack: DFlash2Pack) -> u64 {
+        self.approx_weight_bytes_with_codebooks(pack, false)
+    }
+
+    /// Approximate GPU weight footprint of this DFlash2 checkpoint under `pack`
+    /// and optional Q8_0 selector codebook packing.
+    pub fn approx_weight_bytes_with_codebooks(
+        &self,
+        pack: DFlash2Pack,
+        q8_codebooks: bool,
+    ) -> u64 {
         let h = self.hidden_size as u64;
         let k_taps = self.target_layer_ids.len() as u64;
         let q_w = (self.num_attention_heads * self.head_dim) as u64;
@@ -678,12 +718,45 @@ impl DFlash2Config {
         let extra_linear_bytes = pack.linear_bytes(h, k_taps * h)
             + layers * 2 * pack.linear_bytes(conv_out, h)
             + pack.linear_bytes(self.selector_rank as u64, h);
-        let bf16_weights = (2 * (self.vocab_size as u64) * (self.selector_rank as u64)
-            + layers * 2 * 2 * (self.conv_kernel_size as u64) * h)
-            * 2;
-        let weights = layers * layer_linear_bytes + extra_linear_bytes + bf16_weights;
+        let codebook_bytes = if self.uses_q8_codebooks(pack, q8_codebooks) {
+            2 * (self.vocab_size as u64) * ((self.selector_rank as u64) / 32 * 34)
+        } else {
+            2 * (self.vocab_size as u64) * (self.selector_rank as u64) * 2
+        };
+        let conv_base_bytes = layers * 2 * 2 * (self.conv_kernel_size as u64) * h * 2;
+        layers * layer_linear_bytes
+            + extra_linear_bytes
+            + codebook_bytes
+            + conv_base_bytes
+    }
+
+    /// Approximate GPU scratch footprint (`DFlash2Scratch` + `dequant`) for a
+    /// caller using `max_prefill_rows` (with `narrow_range = None`).
+    pub fn approx_scratch_bytes(&self, max_prefill_rows: usize) -> u64 {
+        let h = self.hidden_size as u64;
+        let k_taps = self.target_layer_ids.len() as u64;
+        let kv_w = (self.num_key_value_heads * self.head_dim) as u64;
+        let ctx_cap = max_prefill_rows.max(self.block_size) as u64;
+        let mat_cap = max_prefill_rows.min(MAT_CHUNK_ROWS).max(self.block_size) as u64;
+        let aux = (ctx_cap + self.block_size as u64) * k_taps * h * 2;
+        let mat = mat_cap * (h + 2 * kv_w) * 2;
+        let pred_logits = ((self.block_size - 1) as u64) * (self.vocab_size as u64) * 4;
+        let dequant = (self.dequant_scratch_elems(max_prefill_rows) as u64) * 2;
+        let block_misc = 4u64 << 20;
+        aux + mat + pred_logits + dequant + block_misc
+    }
+
+    /// Approximate fixed GPU footprint (weights + per-engine scratch) used by
+    /// the GGUF memory planner before weights are loaded.
+    pub fn approx_fixed_bytes(&self, pack: DFlash2Pack) -> Result<u64> {
+        let h = self.hidden_size as u64;
+        let k_taps = self.target_layer_ids.len() as u64;
+        let kv_w = (self.num_key_value_heads * self.head_dim) as u64;
+        let weights = self.approx_weight_bytes(pack);
         let ctx_cap = (self.sliding_window.max(16)) as u64;
-        let scratch = (ctx_cap * (k_taps * h + h + 2 * kv_w)) * 2
+        let mat_cap = self.sliding_window.clamp(16, MAT_CHUNK_ROWS) as u64;
+        let scratch = ctx_cap * k_taps * h * 2
+            + mat_cap * (h + 2 * kv_w) * 2
             + 2 * ((self.block_size - 1) as u64) * (self.vocab_size as u64) * 4
             + (16 << 20);
         weights
@@ -924,12 +997,27 @@ impl DFlash2Weights {
 
     /// Loads a `DFlash2DraftModel` checkpoint directory (`config.json` +
     /// `model.safetensors`), packing dense linear projections to `pack`
-    /// (`Q4_K` for memory-constrained loads, `Q8_0` by default, or `BF16`).
+    /// (`Q4_K` for memory-constrained loads, `Q8_0` by default, or `BF16`)
+    /// while keeping selector codebooks in BF16.
     pub fn load_with_pack(
         ctx: &MetalContext,
         dir: &Path,
         target: impl Into<DFlash2TargetInfo>,
         pack: DFlash2Pack,
+    ) -> Result<Self> {
+        Self::load_with_codebooks(ctx, dir, target, pack, false)
+    }
+
+    /// Loads a `DFlash2DraftModel` checkpoint directory (`config.json` +
+    /// `model.safetensors`), packing dense linear projections to `pack` and
+    /// optionally quantizing selector codebooks to `Q8_0` when `q8_codebooks`
+    /// is set alongside `DFlash2Pack::Q4K`.
+    pub fn load_with_codebooks(
+        ctx: &MetalContext,
+        dir: &Path,
+        target: impl Into<DFlash2TargetInfo>,
+        pack: DFlash2Pack,
+        q8_codebooks: bool,
     ) -> Result<Self> {
         let cfg = DFlash2Config::from_dir(dir, target)?;
         let ckpt = Checkpoint::open(dir).with_context(|| {
@@ -1102,6 +1190,44 @@ impl DFlash2Weights {
         }
 
         let selector = if cfg.has_selector() {
+            let load_codebook = |base: &str| -> Result<Tensor> {
+                let name = resolve_name(base)?;
+                let meta = ckpt.meta(&name).expect("checked");
+                ensure!(
+                    meta.dtype == SafetensorsDType::BF16,
+                    "DFlash2 tensor {name} has dtype {:?}, expected BF16",
+                    meta.dtype
+                );
+                ensure!(
+                    meta.shape == [cfg.vocab_size, cfg.selector_rank],
+                    "DFlash2 tensor {name} shape {:?} != expected [{}, {}]",
+                    meta.shape,
+                    cfg.vocab_size,
+                    cfg.selector_rank
+                );
+                let raw = ckpt.read(&name)?;
+                let t = if cfg.uses_q8_codebooks(pack, q8_codebooks) {
+                    let q8 =
+                        quantize_bf16_to_q8_0(&raw, cfg.vocab_size, cfg.selector_rank);
+                    let row_bytes = (cfg.selector_rank / 32) * 34;
+                    Tensor::from_bytes(
+                        ctx,
+                        &q8,
+                        &[cfg.vocab_size, row_bytes],
+                        DType::I8,
+                    )?
+                } else {
+                    Tensor::from_bytes(
+                        ctx,
+                        &raw,
+                        &[cfg.vocab_size, cfg.selector_rank],
+                        DType::BF16,
+                    )?
+                };
+                bytes.set(bytes.get() + t.byte_len());
+                consumed.borrow_mut().insert(name);
+                Ok(t)
+            };
             Some(DFlash2SelectorWeights {
                 hidden_projection: load_linear(
                     "candidate_selector.hidden_projection.weight",
@@ -1109,13 +1235,11 @@ impl DFlash2Weights {
                     h,
                     true,
                 )?,
-                predecessor_codebook: load_bf16_tensor(
+                predecessor_codebook: load_codebook(
                     "candidate_selector.predecessor_codebook",
-                    &[cfg.vocab_size, cfg.selector_rank],
                 )?,
-                successor_codebook: load_bf16_tensor(
+                successor_codebook: load_codebook(
                     "candidate_selector.successor_codebook",
-                    &[cfg.vocab_size, cfg.selector_rank],
                 )?,
             })
         } else {
@@ -1152,6 +1276,15 @@ impl DFlash2Weights {
             selector,
             buffers,
             bytes: bytes.get(),
+        })
+    }
+
+    /// Whether these weights can run `dflash2_tree_selector_bf16` (requires
+    /// BF16 selector codebooks when a selector is present).
+    pub fn supports_tree_selector(&self) -> bool {
+        self.selector.as_ref().is_none_or(|sel| {
+            sel.predecessor_codebook.dtype() == DType::BF16
+                && sel.successor_codebook.dtype() == DType::BF16
         })
     }
 
@@ -1204,6 +1337,8 @@ impl DFlash2Weights {
 
     /// A sequence scatters one contiguous range with a possibly dynamic
     /// accepted length. An independent batch scatters one row per session.
+    /// Sequences wider than `sc.mat_cap` (256 rows) loop in chunks so
+    /// `ctx_hidden`/`ctx_k`/`ctx_v`/`dequant` stay compact.
     #[allow(clippy::too_many_arguments)]
     fn materialize_runs<'s>(
         &self,
@@ -1218,13 +1353,72 @@ impl DFlash2Weights {
         dequant: &Tensor,
     ) -> Result<()> {
         let cfg = &self.config;
+        let row_elems = cfg.target_layer_ids.len() * cfg.hidden_size;
+        ensure!(
+            max_rows >= 1 && run_len >= 1 && max_rows.is_multiple_of(run_len),
+            "materialize_ctx invalid max_rows={max_rows} run_len={run_len}"
+        );
+        if max_rows > sc.mat_cap {
+            ensure!(
+                run_len == max_rows,
+                "materialize_ctx batched max_rows={max_rows} exceeds mat_cap={}",
+                sc.mat_cap
+            );
+            let Arg::Const(total_valid) = valid_rows else {
+                anyhow::bail!(
+                    "materialize_ctx dynamic valid_rows with max_rows={max_rows} \
+                     > mat_cap={}",
+                    sc.mat_cap
+                );
+            };
+            let (state, base_pos, delta) = at(0)?;
+            for chunk_off in (0..max_rows).step_by(sc.mat_cap) {
+                let chunk_rows = (max_rows - chunk_off).min(sc.mat_cap);
+                let chunk_valid = total_valid.saturating_sub(chunk_off).min(chunk_rows);
+                if chunk_valid == 0 {
+                    break;
+                }
+                let aux_chunk =
+                    aux.view(chunk_off * row_elems, &[chunk_rows, row_elems])?;
+                self.materialize_chunk(
+                    ctx,
+                    pass,
+                    sc,
+                    &aux_chunk,
+                    chunk_rows,
+                    chunk_rows,
+                    Arg::Const(chunk_valid),
+                    |_| Ok((state, base_pos + chunk_off, delta)),
+                    dequant,
+                )?;
+            }
+            return Ok(());
+        }
+        self.materialize_chunk(
+            ctx, pass, sc, aux, max_rows, run_len, valid_rows, at, dequant,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_chunk<'s>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &DFlash2Scratch,
+        aux: &Tensor,
+        max_rows: usize,
+        run_len: usize,
+        valid_rows: Arg<'_>,
+        at: impl Fn(usize) -> Result<(&'s DFlash2State, usize, i64)>,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
 
-        // Chunk by `sc.ctx_cap` if a caller ever passes more than `sliding_window` rows.
         ensure!(
-            (1..=sc.ctx_cap).contains(&max_rows),
-            "materialize_ctx invalid max_rows={max_rows} for scratch ctx_cap={}",
-            sc.ctx_cap
+            (1..=sc.mat_cap).contains(&max_rows),
+            "materialize_ctx invalid max_rows={max_rows} for scratch mat_cap={}",
+            sc.mat_cap
         );
         let aux_rows = prefix_rows(aux, max_rows)?;
         let ctx_h = prefix_rows(&sc.ctx_hidden, max_rows)?;
@@ -1270,7 +1464,7 @@ impl DFlash2Weights {
         };
         let n_layers = self.layers.len();
         if max_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
-            && max_rows * n_layers <= sc.ctx_cap
+            && max_rows * n_layers <= sc.mat_cap
         {
             let mut k_slices = Vec::with_capacity(n_layers);
             let mut v_slices = Vec::with_capacity(n_layers);
@@ -2145,6 +2339,11 @@ impl DFlash2Weights {
 
         let codebooks = match (&self.selector, &h_proj_opt) {
             (Some(sel), Some(hp)) => {
+                ensure!(
+                    sel.predecessor_codebook.dtype() == DType::BF16
+                        && sel.successor_codebook.dtype() == DType::BF16,
+                    "dflash2_tree_selector_bf16 requires BF16 selector codebooks"
+                );
                 Some((hp, &sel.predecessor_codebook, &sel.successor_codebook))
             }
             _ => None,
@@ -2376,23 +2575,37 @@ impl DFlash2State {
     }
 
     pub fn new(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Self> {
-        Self::new_with_full_slots(ctx, cfg, cfg.ring_slots)
+        Self::new_with_slots(ctx, cfg, cfg.ring_slots, cfg.ring_slots)
     }
 
     /// Allocates per-layer KV rings, sizing any `full_attention` layers to
-    /// `full_ring_slots` (rounded up to a power of two `>= cfg.ring_slots`).
+    /// `full_ring_slots` (`>= cfg.ring_slots`).
     pub fn new_with_full_slots(
         ctx: &MetalContext,
         cfg: &DFlash2Config,
         full_ring_slots: usize,
     ) -> Result<Self> {
-        let full_slots = full_ring_slots.max(cfg.ring_slots).next_power_of_two();
+        Self::new_with_slots(ctx, cfg, cfg.ring_slots, full_ring_slots)
+    }
+
+    /// Allocates per-layer KV rings with custom sliding (`>= cfg.ring_slots`)
+    /// and full-attention (`>= sliding_slots`) capacities so callers with
+    /// larger prefill rollback windows (such as Glimmer `snapshot_at`) keep
+    /// their exact ring slack.
+    pub fn new_with_slots(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        sliding_slots: usize,
+        full_ring_slots: usize,
+    ) -> Result<Self> {
+        let sliding = sliding_slots.max(cfg.ring_slots);
+        let full_slots = full_ring_slots.max(sliding);
         let mut k_rings = Vec::with_capacity(cfg.num_hidden_layers);
         let mut v_rings = Vec::with_capacity(cfg.num_hidden_layers);
         let mut layer_ring_slots = Vec::with_capacity(cfg.num_hidden_layers);
         let mut layer_is_full = Vec::with_capacity(cfg.num_hidden_layers);
         for &win in &cfg.layer_sliding_window {
-            let slots = if win.is_some() { cfg.ring_slots } else { full_slots };
+            let slots = if win.is_some() { sliding } else { full_slots };
             k_rings.push(Tensor::zeros(
                 ctx,
                 &[slots, cfg.num_key_value_heads, cfg.head_dim],
@@ -2413,7 +2626,7 @@ impl DFlash2State {
             layer_is_full,
             num_key_value_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
-            ring_slots: cfg.ring_slots,
+            ring_slots: sliding,
             window: cfg.sliding_window,
             rng_counter: std::cell::Cell::new(0),
         })
@@ -2430,7 +2643,7 @@ impl DFlash2State {
         if !self.layer_is_full.iter().any(|&f| f) {
             return Ok(());
         }
-        let need = ring_slots_for_window(tokens)?;
+        let need = full_ring_slots_for_tokens(tokens)?;
         let row_bytes = self.num_key_value_heads * self.head_dim * 2;
         let copy_len = pos * row_bytes;
         for (l, &is_full) in self.layer_is_full.iter().enumerate() {
@@ -2571,6 +2784,7 @@ impl DFlash2State {
 /// Pre-allocated per-engine GPU scratch for DFlash2 (zero per-step allocations).
 pub struct DFlash2Scratch {
     pub ctx_cap: usize,
+    pub mat_cap: usize,
     pub max_verify_rows: usize,
     pub max_batch: usize,
     pub aux_prefill: Tensor,
@@ -2653,6 +2867,7 @@ impl DFlash2Scratch {
         let h = cfg.hidden_size;
         let k_taps = cfg.target_layer_ids.len();
         let ctx_cap = max_prefill_rows.max(max_verify_rows);
+        let mat_cap = ctx_cap.min(MAT_CHUNK_ROWS).max(max_verify_rows);
         let b = cfg.block_size;
         let batch_b = b * max_batch;
         let max_pred = b - 1;
@@ -2664,13 +2879,14 @@ impl DFlash2Scratch {
 
         Ok(Self {
             ctx_cap,
+            mat_cap,
             max_verify_rows,
             max_batch,
             aux_prefill: Tensor::zeros(ctx, &[ctx_cap, k_taps * h], bf)?,
             aux_verify: Tensor::zeros(ctx, &[max_verify_rows, k_taps * h], bf)?,
-            ctx_hidden: Tensor::zeros(ctx, &[ctx_cap, h], bf)?,
-            ctx_k: Tensor::zeros(ctx, &[ctx_cap, kv_w], bf)?,
-            ctx_v: Tensor::zeros(ctx, &[ctx_cap, kv_w], bf)?,
+            ctx_hidden: Tensor::zeros(ctx, &[mat_cap, h], bf)?,
+            ctx_k: Tensor::zeros(ctx, &[mat_cap, kv_w], bf)?,
+            ctx_v: Tensor::zeros(ctx, &[mat_cap, kv_w], bf)?,
             block_ids: Tensor::zeros(ctx, &[batch_b], DType::U32)?,
             x: Tensor::zeros(ctx, &[batch_b, h], bf)?,
             x_norm: Tensor::zeros(ctx, &[batch_b, h], bf)?,

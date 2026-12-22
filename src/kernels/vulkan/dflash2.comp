@@ -244,9 +244,9 @@ void main() {
 #endif
 
 // Per-head RMSNorm (w_bias = 0, head_dim = 128) + NeoX RoPE (rot_dim = 128)
-// on k_in [max_rows, nkv, 128], scattering k and v_in into the power-of-two
-// sliding KV ring [ring_slots, nkv, 128] at slot = (pos0 + r) & ring_mask
-// for r < valid_rows (which may be GPU-supplied).
+// on k_in [max_rows, nkv, 128], scattering k and v_in into the sliding KV ring
+// [ring_slots, nkv, 128] at slot = (pos0 + r) % ring_slots for r < valid_rows
+// (which may be GPU-supplied).
 // Grid: Threadgroups (nkv, max_rows, 1), threadgroup (64, 1, 1).
 #ifdef KERNEL_dflash2_kv_scatter_ring_bf16
 shared float kv_sg_sum[2];
@@ -259,7 +259,7 @@ void main() {
     const uint pos0 = arg_u32(6);
     const int rope_delta = arg_i32(7);
     const uint nkv = arg_u32(8);
-    const uint ring_mask = arg_u32(9);
+    const uint ring_slots = arg_u32(9);
     const float eps = arg_f32(10);
     const float theta = arg_f32(11);
 
@@ -291,7 +291,7 @@ void main() {
     const float rk0 = k0 * cs - k1 * sn;
     const float rk1 = k1 * cs + k0 * sn;
 
-    const uint slot = (pos0 + r) & ring_mask;
+    const uint slot = (pos0 + r) % ring_slots;
     const uint64_t dst_off = (uint64_t(slot) * uint64_t(nkv) + uint64_t(kv)) * 128ul;
     U16 k_ring = U16(arg(3) + 2ul * dst_off);
     U16 v_ring = U16(arg(4) + 2ul * dst_off);
@@ -381,7 +381,7 @@ void main() {
     const uint rows = arg_u32(7);
     const uint nq = arg_u32(8);
     const uint nkv = arg_u32(9);
-    const uint ring_mask = arg_u32(10);
+    const uint ring_slots = arg_u32(10);
     const uint window = arg_u32(11);
     const uint chunks = arg_u32(12);
     const float scale = arg_f32(13);
@@ -440,12 +440,12 @@ void main() {
         float m_max = -1e38;
         float l_sum = 0.0;
 
+        uint slot = (ctx_start + k0 + sg) % ring_slots;
         for (uint kb = k0; kb < k1; kb += 8u) {
             const uint idx = kb + sg;
             if (idx < k1) {
                 uint64_t k_addr, v_addr;
                 if (idx < ctx_len) {
-                    const uint slot = (ctx_start + idx) & ring_mask;
                     const uint64_t row_b = uint64_t(slot) * row_stride_bytes + kv_off_bytes;
                     k_addr = k_ring_base + row_b;
                     v_addr = v_ring_base + row_b;
@@ -457,6 +457,10 @@ void main() {
                 }
                 attn_sh_k[sg][lane] = load_bf16x4(k_addr);
                 attn_sh_v[sg][lane] = load_bf16x4(v_addr);
+            }
+            slot += 8u;
+            if (slot >= ring_slots) {
+                slot = (slot < 2u * ring_slots) ? (slot - ring_slots) : (slot % ring_slots);
             }
             barrier();
 
@@ -781,7 +785,9 @@ void main() {
     const uint sample_top_k = arg_u32(22);
     const float sample_top_p = arg_f32(23);
     const float sample_min_p = arg_f32(24);
-    const uint softcap_after = arg_u32(25);
+    const uint sel_flags = arg_u32(25);
+    const uint softcap_after = sel_flags & 1u;
+    const bool codebook_q8 = (sel_flags & 2u) != 0u;
 
     if (tid == 0u) {
         sel_prev_tok = block_ids.v[0];
@@ -792,10 +798,25 @@ void main() {
         if (rank > 0u) {
             const uint prev_tok = sel_prev_tok;
             const bool prev_ok = prev_tok < vocab_size;
-            U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
             U16 hp_row = U16(h_proj_base + 2ul * uint64_t(e) * uint64_t(rank));
-            for (uint i = tid; i < rank; i += 256u) {
-                sel_pred[i] = prev_ok ? (bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i])) : 0.0;
+            if (codebook_q8) {
+                const uint64_t row_bytes = uint64_t(rank >> 5u) * 34ul;
+                const uint64_t pred_row_base =
+                    pred_cb_base + uint64_t(prev_ok ? prev_tok : 0u) * row_bytes;
+                for (uint i = tid; i < rank; i += 256u) {
+                    float pv = 0.0;
+                    if (prev_ok) {
+                        const uint64_t blk = pred_row_base + uint64_t(i >> 5u) * 34ul;
+                        const float d = unpackHalf2x16(uint(U16(blk).v[0])).x;
+                        pv = d * float(I8(blk + 2ul).v[i & 31u]);
+                    }
+                    sel_pred[i] = prev_ok ? (pv * bf16_value(hp_row.v[i])) : 0.0;
+                }
+            } else {
+                U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
+                for (uint i = tid; i < rank; i += 256u) {
+                    sel_pred[i] = prev_ok ? (bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i])) : 0.0;
+                }
             }
             barrier();
         }
@@ -806,9 +827,19 @@ void main() {
             const bool cid_ok = cid < vocab_size;
             float acc = 0.0;
             if (rank > 0u && cid_ok) {
-                U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank));
-                for (uint i = lane; i < rank; i += 32u) {
-                    acc += sel_pred[i] * bf16_value(succ_row.v[i]);
+                if (codebook_q8) {
+                    const uint64_t row_bytes = uint64_t(rank >> 5u) * 34ul;
+                    const uint64_t succ_row_base = succ_cb_base + uint64_t(cid) * row_bytes;
+                    for (uint i = lane; i < rank; i += 32u) {
+                        const uint64_t blk = succ_row_base + uint64_t(i >> 5u) * 34ul;
+                        const float d = unpackHalf2x16(uint(U16(blk).v[0])).x;
+                        acc += sel_pred[i] * (d * float(I8(blk + 2ul).v[i & 31u]));
+                    }
+                } else {
+                    U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank));
+                    for (uint i = lane; i < rank; i += 32u) {
+                        acc += sel_pred[i] * bf16_value(succ_row.v[i]);
+                    }
                 }
             }
             const float tr = (rank > 0u) ? subgroupAdd(acc) : 0.0;
