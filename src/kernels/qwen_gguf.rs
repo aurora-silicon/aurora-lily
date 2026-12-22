@@ -799,6 +799,87 @@ pub fn gemv_sets(
 }
 
 /// Workgroup count on the X axis for [`gemv_sets_indirect`].
+/// Whether narrow BF16 sets (`N < 1024`, `total_rows <= 640`, `K >= 512`,
+/// `m = 1..=8`) should bypass split-K `qg_cmat_bf16_n16_sk8` and run the
+/// zero-SMEM, zero-barrier `qg_g16_gemv_bf16_narrow_m*` kernel instead.
+fn prefer_g16_narrow_bf16(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    x_row_stride: usize,
+) -> bool {
+    if !g16_kernels_enabled()
+        || m > GEMV_MAX_ROWS_WIDE
+        || ctx.max_workgroup_invocations() < 256
+        || !x_row_stride.is_multiple_of(4)
+        || !x.binding().1.is_multiple_of(4)
+        || sets.is_empty()
+    {
+        return false;
+    }
+    let k = sets[0].0.cols;
+    if k < 512 || !k.is_multiple_of(32) {
+        return false;
+    }
+    let tasks = k / 32;
+    let mut width = 32;
+    while width > tasks && width > 1 {
+        width /= 2;
+    }
+    let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
+    split == 1
+        && (32..=640).contains(&total_rows)
+        && sets.iter().all(|(w, _)| {
+            w.ty == GgmlType::Bf16
+                && w.cols == k
+                && w.rows < 1024
+                && w.t.binding().1.is_multiple_of(4)
+        })
+}
+
+/// Whether narrow Q8_0 sets (`N < 1024`, `K >= 256 && K % 256 == 0`,
+/// `m = 1..=8`, `shaderInt8`) should bypass split-K `qg_cmat_q8_0_n16_sk16/8`
+/// and run the zero-SMEM, zero-barrier `qg_g16_gemv_q8_0_i8_m*` kernel instead.
+fn prefer_g16_narrow_q8_0(
+    ctx: &MetalContext,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    x_row_stride: usize,
+) -> bool {
+    if !ctx.shader_int8()
+        || !g16_kernels_enabled()
+        || m > GEMV_MAX_ROWS_WIDE
+        || ctx.max_workgroup_invocations() < 256
+        || !x_row_stride.is_multiple_of(4)
+        || !x.binding().1.is_multiple_of(4)
+        || sets.is_empty()
+    {
+        return false;
+    }
+    let k = sets[0].0.cols;
+    if k < 256 || !k.is_multiple_of(256) {
+        return false;
+    }
+    let tasks = k / 32;
+    let mut width = 32;
+    while width > tasks && width > 1 {
+        width /= 2;
+    }
+    let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
+    split == 1
+        && total_rows >= 32
+        && sets.iter().all(|(w, _)| {
+            w.ty == GgmlType::Q8_0
+                && w.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+                && w.cols == k
+                && w.rows < 1024
+        })
+}
+
 #[cfg(target_os = "linux")]
 pub fn gemv_sets_groups_x(
     ctx: &MetalContext,
@@ -807,10 +888,14 @@ pub fn gemv_sets_groups_x(
     m: usize,
     x_row_stride: usize,
 ) -> Result<usize> {
-    if let Some((_, rows_per_tg, _)) = cmat_bf16_select(ctx, sets, x, m, x_row_stride) {
+    if !prefer_g16_narrow_bf16(ctx, sets, x, m, x_row_stride)
+        && let Some((_, rows_per_tg, _)) =
+            cmat_bf16_select(ctx, sets, x, m, x_row_stride)
+    {
         return Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum());
     }
     if cmat_q8_0_auto_allowed(m)
+        && !prefer_g16_narrow_q8_0(ctx, sets, x, m, x_row_stride)
         && let Some((_, rows_per_tg, _)) =
             cmat_q8_0_select(ctx, sets, x, m, x_row_stride)
     {
@@ -1125,8 +1210,9 @@ fn gemv_sets_inner(
         }
         return Ok(());
     }
-    if let Some((name, rows_per_tg, tg_threads)) =
-        cmat_bf16_select(ctx, sets, x, m, x_row_stride)
+    if !prefer_g16_narrow_bf16(ctx, sets, x, m, x_row_stride)
+        && let Some((name, rows_per_tg, tg_threads)) =
+            cmat_bf16_select(ctx, sets, x, m, x_row_stride)
     {
         let mut groups = 0usize;
         let mut bf_mask = 0usize;
@@ -1187,7 +1273,57 @@ fn gemv_sets_inner(
         );
     }
     if cmat_q8_0_auto_allowed(m)
-        && dispatch_cmat_q8_0_sets_inner(
+        && !prefer_g16_narrow_q8_0(ctx, sets, x, m, x_row_stride)
+    {
+        let has_narrow_q8 = sets.iter().any(|(w, _)| w.rows < 1024);
+        let has_wide_q8 = sets.iter().any(|(w, _)| w.rows >= 1024);
+        if indirect.is_none()
+            && has_narrow_q8
+            && has_wide_q8
+            && y_row_stride.is_none_or(|ys| sets.iter().all(|(w, _)| ys >= w.rows))
+            && cmat_q8_0_all_eligible(ctx, sets, x, m, x_row_stride)
+        {
+            let narrow: Vec<(&QWeight, &Tensor)> =
+                sets.iter().copied().filter(|(w, _)| w.rows < 1024).collect();
+            if prefer_g16_narrow_q8_0(ctx, &narrow, x, m, x_row_stride) {
+                for &(w, y) in sets {
+                    let stride = y_row_stride.unwrap_or(w.rows);
+                    ensure!(
+                        y.numel() >= (m - 1) * stride + w.rows,
+                        "GEMV output of {}",
+                        y.numel()
+                    );
+                    ensure!(
+                        matches!(y.dtype(), DType::BF16 | DType::F32),
+                        "GEMV output of {:?}",
+                        y.dtype()
+                    );
+                }
+                let wide: Vec<(&QWeight, &Tensor)> =
+                    sets.iter().copied().filter(|(w, _)| w.rows >= 1024).collect();
+                gemv_sets_inner(
+                    ctx,
+                    pass,
+                    x,
+                    &narrow,
+                    m,
+                    x_row_stride,
+                    y_row_stride,
+                    None,
+                )?;
+                return gemv_sets_inner(
+                    ctx,
+                    pass,
+                    x,
+                    &wide,
+                    m,
+                    x_row_stride,
+                    y_row_stride,
+                    None,
+                );
+            }
+        }
+        if dispatch_cmat_q8_0_sets_inner(
             ctx,
             pass,
             x,
@@ -1196,9 +1332,9 @@ fn gemv_sets_inner(
             x_row_stride,
             y_row_stride,
             indirect,
-        )?
-    {
-        return Ok(());
+        )? {
+            return Ok(());
+        }
     }
     // Partition mixed Q8_0 + (BF16|F32) sets when Q8_0 is eligible for NAX
     // and the companion sets can dispatch cleanly on their own (validated up
@@ -1268,19 +1404,32 @@ fn gemv_sets_inner(
                         y.dtype()
                     );
                 }
-                let ok = dispatch_cmat_q8_0_sets(
-                    ctx,
-                    pass,
-                    x,
-                    &q8_sets,
-                    m,
-                    x_row_stride,
-                    y_row_stride,
-                )?;
-                ensure!(
-                    ok,
-                    "partitioned mixed cmat Q8_0 batch unexpectedly ineligible"
-                );
+                if prefer_g16_narrow_q8_0(ctx, &q8_sets, x, m, x_row_stride) {
+                    gemv_sets_inner(
+                        ctx,
+                        pass,
+                        x,
+                        &q8_sets,
+                        m,
+                        x_row_stride,
+                        y_row_stride,
+                        None,
+                    )?;
+                } else {
+                    let ok = dispatch_cmat_q8_0_sets(
+                        ctx,
+                        pass,
+                        x,
+                        &q8_sets,
+                        m,
+                        x_row_stride,
+                        y_row_stride,
+                    )?;
+                    ensure!(
+                        ok,
+                        "partitioned mixed cmat Q8_0 batch unexpectedly ineligible"
+                    );
+                }
                 return gemv_sets_inner(
                     ctx,
                     pass,
@@ -2009,13 +2158,13 @@ pub fn moe_down_slotted(
         && !old_moe()
         && matches!(down.ty, GgmlType::Q2K | GgmlType::Mxfp4 | GgmlType::Q8_0)
     {
-        let n = match down.ty {
-            GgmlType::Q2K => "qg_moe_down3_q2_k",
-            GgmlType::Mxfp4 => "qg_moe_down3_mxfp4",
-            GgmlType::Q8_0 => "qg_moe_down3_q8_0",
+        let (n, rpt) = match down.ty {
+            GgmlType::Q2K => ("qg_moe_down3_q2_k", 16),
+            GgmlType::Mxfp4 => ("qg_moe_down3_mxfp4", 8),
+            GgmlType::Q8_0 => ("qg_moe_down3_q8_0", 8),
             _ => unreachable!(),
         };
-        (n, true, 8, 256, false)
+        (n, true, rpt, 256, false)
     } else if g16_kernels_enabled()
         && ff == 512
         && m <= GEMV_MAX_ROWS_WIDE
@@ -4147,7 +4296,9 @@ pub fn hc_read_gguf(
         _ => unreachable!(),
     };
     let pipeline = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
-    let down_groups = if down.ty == GgmlType::Q8_0 && !down_q8_r1 {
+    let down_groups = if down.ty == GgmlType::F16
+        || (down.ty == GgmlType::Q8_0 && !down_q8_r1)
+    {
         (r + ni).div_ceil(2)
     } else {
         r + ni
@@ -4177,7 +4328,11 @@ pub fn hc_read_gguf(
     )?;
     pass.level_barrier(&[out_down, out_inj, inv_rms])?;
     let pipeline = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
-    let up_cols_per_tg = if up.ty == GgmlType::Bf16 { 16 } else { 8 };
+    let up_cols_per_tg = if matches!(up.ty, GgmlType::Bf16 | GgmlType::F16) {
+        16
+    } else {
+        8
+    };
     let up_tg_threads = 256;
     pass.dispatch_at(
         &pipeline,
