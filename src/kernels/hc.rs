@@ -418,9 +418,9 @@ fn read_down_rows_per_tg(name: &str) -> usize {
 fn hc_r4w_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("LILY_QWEN4_HC_R4W").ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
+            Some("1") | Some("true") | Some("yes")
         )
     })
 }

@@ -455,159 +455,6 @@ fn dispatch_cmat_q8_0_sets_inner(
     Ok(true)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CmatQ4KMode {
-    Off,
-    N16Verify,
-    N32Verify,
-    N16All,
-    N32All,
-}
-
-/// Cooperative-matrix BF16-input raw Q4_K GEMV/small-batch GEMM
-/// (`qwen_gguf_cmat_q4k.comp`) mode (`LILY_QG_CMAT_Q4K=0|n16|n32|n16_all|n32_all`).
-/// Default is `0` while we A/B `n16_sk4` and `n32_sk4` against `r2_m3` on M5 Max.
-fn cmat_q4_k_mode() -> CmatQ4KMode {
-    static MODE: std::sync::OnceLock<CmatQ4KMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LILY_QG_CMAT_Q4K").ok().as_deref() {
-        Some("n16") | Some("1") => CmatQ4KMode::N16Verify,
-        Some("n32") => CmatQ4KMode::N32Verify,
-        Some("n16_all") => CmatQ4KMode::N16All,
-        Some("n32_all") => CmatQ4KMode::N32All,
-        _ => CmatQ4KMode::Off,
-    })
-}
-
-fn cmat_q4_k_select(
-    ctx: &MetalContext,
-    sets: &[(&QWeight, &Tensor)],
-    x: &Tensor,
-    m: usize,
-    x_row_stride: usize,
-) -> Option<(&'static str, usize, usize)> {
-    let (name, rows_per_tg, min_m) = match cmat_q4_k_mode() {
-        CmatQ4KMode::Off => return None,
-        CmatQ4KMode::N16Verify => ("qg_cmat_q4_k_raw_n16_sk4", 16usize, 2usize),
-        CmatQ4KMode::N32Verify => ("qg_cmat_q4_k_raw_n32_sk4", 32usize, 2usize),
-        CmatQ4KMode::N16All => ("qg_cmat_q4_k_raw_n16_sk4", 16usize, 1usize),
-        CmatQ4KMode::N32All => ("qg_cmat_q4_k_raw_n32_sk4", 32usize, 1usize),
-    };
-    if !cfg!(target_os = "linux")
-        || !ctx.matrix_units()
-        || !(min_m..=GEMV_MAX_ROWS_CMAT).contains(&m)
-        || !(1..=4).contains(&sets.len())
-        || ctx.max_workgroup_invocations() < 128
-        || !x.binding().1.is_multiple_of(4)
-        || !x_row_stride.is_multiple_of(8)
-    {
-        return None;
-    }
-    let k = sets[0].0.cols;
-    if k < 256
-        || !k.is_multiple_of(256)
-        || x_row_stride < k
-        || u32::try_from(k).is_err()
-        || u32::try_from(x_row_stride).is_err()
-    {
-        return None;
-    }
-    let row_bytes = (k / 256).checked_mul(144)?;
-    if u32::try_from(row_bytes).is_err() {
-        return None;
-    }
-    let mut max_n = 0usize;
-    for &(w, _) in sets {
-        if w.layout != crate::kernels::glm53::QWeightLayout::RowMajor
-            || w.ty != GgmlType::Q4K
-            || w.cols != k
-            || w.row_bytes != row_bytes
-            || !w.t.binding().1.is_multiple_of(2)
-            || u32::try_from(w.rows).is_err()
-        {
-            return None;
-        }
-        max_n = max_n.max(w.rows);
-    }
-    if !vec_rows_fit_i32(GEMV_MAX_ROWS_CMAT, x_row_stride, 8)
-        || !u16_weight_fits_i32(max_n, row_bytes)
-    {
-        return None;
-    }
-    Some((name, rows_per_tg, 128))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_cmat_q4_k_sets_inner(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    x: &Tensor,
-    sets: &[(&QWeight, &Tensor)],
-    m: usize,
-    x_row_stride: usize,
-    y_row_stride: Option<usize>,
-    indirect: Option<&Tensor>,
-) -> Result<bool> {
-    let Some((name, rows_per_tg, tg_threads)) =
-        cmat_q4_k_select(ctx, sets, x, m, x_row_stride)
-    else {
-        return Ok(false);
-    };
-    let k = sets[0].0.cols;
-    let mut groups = 0usize;
-    let mut bf_mask = 0usize;
-    for (s, &(w, y)) in sets.iter().enumerate() {
-        let stride = y_row_stride.unwrap_or(w.rows);
-        ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
-        match y.dtype() {
-            DType::BF16 => bf_mask |= 1 << s,
-            DType::F32 => {}
-            other => anyhow::bail!("GEMV output of {other:?}"),
-        }
-        groups += w.rows.div_ceil(rows_per_tg);
-    }
-    let mut bindings = vec![x.binding()];
-    for s in 0..4 {
-        bindings.push(sets.get(s).map_or(x.binding(), |(w, _)| w.t.binding()));
-    }
-    for s in 0..4 {
-        bindings.push(sets.get(s).map_or(x.binding(), |(_, y)| y.binding()));
-    }
-    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
-    let p_k = u32_bytes(k);
-    let p_m = u32_bytes(m);
-    let p_rb = u32_bytes((k / 256) * 144);
-    let p_r0 = rows(0);
-    let p_r1 = rows(1);
-    let p_r2 = rows(2);
-    let p_r3 = rows(3);
-    let p_xs = u32_bytes(x_row_stride);
-    let p_ys = u32_bytes(y_row_stride.unwrap_or(0));
-    let p_bf = u32_bytes(bf_mask);
-    let params: [&[u8]; 10] =
-        [&p_k, &p_m, &p_rb, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs, &p_ys, &p_bf];
-    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    #[cfg(target_os = "linux")]
-    if let Some(ind) = indirect {
-        pass.dispatch_indirect_at(
-            &pipeline,
-            &bindings,
-            &params,
-            ind.binding(),
-            (groups, 1, 1),
-            (tg_threads, 1, 1),
-        )?;
-        return Ok(true);
-    }
-    let _ = indirect;
-    pass.dispatch_at(
-        &pipeline,
-        &bindings,
-        &params,
-        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg_threads, 1, 1) },
-    )?;
-    Ok(true)
-}
-
 /// Whether the G16 / non-matrix-unit fast kernels (`qwen_gguf_g16.comp`)
 /// are enabled for this context (on whenever the device lacks matrix units,
 /// unless `LILY_G16_KERNELS=0` is set for A/B testing).
@@ -1049,9 +896,6 @@ pub fn gemv_sets_groups_x(
     {
         return Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum());
     }
-    if let Some((_, rows_per_tg, _)) = cmat_q4_k_select(ctx, sets, x, m, x_row_stride) {
-        return Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum());
-    }
     if cmat_q8_0_auto_allowed(m)
         && !prefer_g16_narrow_q8_0(ctx, sets, x, m, x_row_stride)
         && let Some((_, rows_per_tg, _)) =
@@ -1433,18 +1277,6 @@ fn gemv_sets_inner(
                 threadgroup: (tg_threads, 1, 1),
             },
         );
-    }
-    if dispatch_cmat_q4_k_sets_inner(
-        ctx,
-        pass,
-        x,
-        sets,
-        m,
-        x_row_stride,
-        y_row_stride,
-        indirect,
-    )? {
-        return Ok(());
     }
     if cmat_q8_0_auto_allowed(m)
         && !prefer_g16_narrow_q8_0(ctx, sets, x, m, x_row_stride)
@@ -5902,8 +5734,9 @@ fn moe_i8_q2_enabled() -> bool {
 /// automatic routing.
 #[cfg(target_os = "linux")]
 pub fn moe_grouped_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
-    let q2_gate = matches!(gate, GgmlType::Q2K | GgmlType::Iq2Xxs);
-    moe_grouped_i8_kernel_supports(gate, down) && (!q2_gate || moe_i8_q2_enabled())
+    let q2 = matches!(gate, GgmlType::Q2K | GgmlType::Iq2Xxs)
+        || matches!(down, GgmlType::Q2K | GgmlType::Iq2Xxs);
+    moe_grouped_i8_kernel_supports(gate, down) && (!q2 || moe_i8_q2_enabled())
 }
 
 /// Minimum bytes needed for the quantized buffer `x_i8_scratch` in

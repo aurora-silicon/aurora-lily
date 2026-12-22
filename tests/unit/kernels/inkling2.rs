@@ -7552,7 +7552,24 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
         // reference on the exact GPU `tmid_i8` codes to 5e-3.
         let mid_bytes = tmid_i8.raw_bytes();
         let aq_len = total_pairs * c.ff;
-        let got_mq: Vec<i8> = mid_bytes[..aq_len].iter().map(|&b| b as i8).collect();
+        // Unshuffle MAT_I8_G32 per-32-element MatA_i8 lane order back to linear
+        // [pair, col] order (matching int8_act.glsl `i8a_quant_group_g32_x4`).
+        let mut got_mq = vec![0i8; aq_len];
+        let n_g32 = c.ff / 32;
+        for p in 0..total_pairs {
+            for g in 0..n_g32 {
+                let g_base = p * c.ff + g * 32;
+                for j in 0..32 {
+                    let odd = j & 1;
+                    let half = (j >> 4) & 1;
+                    let grp8 = (j >> 3) & 1;
+                    let pair_idx = (odd << 1) | grp8;
+                    let biw = (j >> 1) & 3;
+                    got_mq[g_base + j] =
+                        mid_bytes[g_base + pair_idx * 8 + half * 4 + biw] as i8;
+                }
+            }
+        }
         let meta_f32: &[f32] = bytemuck::cast_slice(&mid_bytes[aq_len..]);
         let got_ms: Vec<f32> = meta_f32.chunks_exact(2).map(|p| p[0]).collect();
         assert_close(&got_ms, &exp_ms, 1e-4, 1e-4);

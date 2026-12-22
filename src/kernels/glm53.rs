@@ -301,7 +301,7 @@ fn glm53_q8_gemv_mode(m: usize) -> Q8GemvMode {
             }
         }
     });
-    ov.unwrap_or(if m <= 4 { Q8GemvMode::R2 } else { Q8GemvMode::R4 })
+    ov.unwrap_or(if m <= 4 { Q8GemvMode::Base } else { Q8GemvMode::R4 })
 }
 
 /// Hardware `shaderInt8` two-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
@@ -5537,8 +5537,7 @@ fn kda_wy(
         && [x.q, x.k, x.v, x.gate, scratch, state, out]
             .iter()
             .all(|t| aligned_offset(t, 16));
-    let wy_name = if use_nax { "glm53_kda_chunk_wy_nax" } else { "glm53_kda_chunk_wy" };
-    let wy = ctx.pipeline(wy_name, SOURCE, MslVersion::V3_1)?;
+    let wy = ctx.pipeline("glm53_kda_chunk_wy", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &wy,
         &[

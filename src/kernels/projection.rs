@@ -357,7 +357,8 @@ pub(crate) fn row_chunks(
     (0..m).step_by(limit).map(move |off| (off, (m - off).min(limit)))
 }
 
-/// A single compatible set of projections using the ordinary f32-input GEMV.
+/// Projections using the ordinary f32-input GEMV, partitioned into compatible
+/// homogeneous groups before chunking to <= 4 sets per dispatch.
 pub(crate) fn gemv_sets_chunked(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -365,7 +366,9 @@ pub(crate) fn gemv_sets_chunked(
     x: &Tensor,
     m: usize,
 ) -> Result<()> {
-    GemvMode::Standard.sets_chunked(ctx, pass, sets, x, m)
+    compatible_groups(sets, |group| {
+        GemvMode::Standard.sets_chunked(ctx, pass, group, x, m)
+    })
 }
 
 impl GemvMode {
