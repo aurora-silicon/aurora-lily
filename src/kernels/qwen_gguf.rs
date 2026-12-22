@@ -3971,10 +3971,18 @@ pub fn sgemm_part(
     let can_m8_base = !ctx.matrix_units()
         && ctx.max_workgroup_invocations() >= 256
         && x.binding().1.is_multiple_of(4);
-    let name = if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
+    static PREFER_M8_F16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prefer_m8_f16 = *PREFER_M8_F16.get_or_init(|| {
+        std::env::var("LILY_QG_M8_F16")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    });
+    let name = if can_m8_base && ctx.matrix8_f16() && (prefer_m8_f16 || !ctx.matrix8_bf16()) {
+        sgemm_m8_f16_name(w.ty, small)
+            .or_else(|| if ctx.matrix8_bf16() { sgemm_m8_name(w.ty, small) } else { None })
+            .or_else(|| sgemm_name(w.ty, small))
+    } else if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
         sgemm_m8_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
-    } else if can_m8_base && ctx.matrix8_f16() {
-        sgemm_m8_f16_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
     } else {
         sgemm_name(w.ty, small)
     }

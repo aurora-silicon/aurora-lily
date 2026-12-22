@@ -1085,7 +1085,10 @@ void main() {
         const uint64_t xt = X + uint64_t(t) * 64u;
 #if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m1)
         // Stream h = 0..3: 4 weight rows share every 16B BF16x8 X load.
-        vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+        // Separate even/odd quad accumulators (s*l for xv.xy, s*h for xv.zw)
+        // match base cancellation/overflow order and double FMA ILP.
+        vec4 s0l = vec4(0.0), s1l = vec4(0.0), s2l = vec4(0.0), s3l = vec4(0.0);
+        vec4 s0h = vec4(0.0), s1h = vec4(0.0), s2h = vec4(0.0), s3h = vec4(0.0);
         [[unroll]] for (uint h = 0u; h < 4u; h++) {
             const u16vec4 p0 = QgU16x4(b0 + 2u).v[h];
             const u16vec4 p1 = QgU16x4(b1 + 2u).v[h];
@@ -1094,80 +1097,27 @@ void main() {
             const uvec4 xv = qg16_load_x16(xt, h, x_aligned16);
             const vec4 v0 = qg16_bf16_vec4(xv.xy);
             const vec4 v1 = qg16_bf16_vec4(xv.zw);
-            s0 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p0.xy)), v0, s0);
-            s1 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p1.xy)), v0, s1);
-            s2 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p2.xy)), v0, s2);
-            s3 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p3.xy)), v0, s3);
-            s0 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p0.zw)), v1, s0);
-            s1 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p1.zw)), v1, s1);
-            s2 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p2.zw)), v1, s2);
-            s3 = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p3.zw)), v1, s3);
+            s0l = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p0.xy)), v0, s0l);
+            s1l = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p1.xy)), v0, s1l);
+            s2l = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p2.xy)), v0, s2l);
+            s3l = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p3.xy)), v0, s3l);
+            s0h = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p0.zw)), v1, s0h);
+            s1h = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p1.zw)), v1, s1h);
+            s2h = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p2.zw)), v1, s2h);
+            s3h = qg16_pfma4(qg16_q8r4_i8_u32(pack32(p3.zw)), v1, s3h);
         }
-        acc0[0] = qg16_pfma(d0, qg16_sum4(s0), acc0[0]);
-        acc1[0] = qg16_pfma(d1, qg16_sum4(s1), acc1[0]);
-        acc2[0] = qg16_pfma(d2, qg16_sum4(s2), acc2[0]);
-        acc3[0] = qg16_pfma(d3, qg16_sum4(s3), acc3[0]);
-#elif defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m2)
-        // Stream h = 0..3: 4 weight rows share every 16B BF16x8 X load for both m rows.
-        vec4 s0a = vec4(0.0), s1a = vec4(0.0), s2a = vec4(0.0), s3a = vec4(0.0);
-        vec4 s0b = vec4(0.0), s1b = vec4(0.0), s2b = vec4(0.0), s3b = vec4(0.0);
-        const uint64_t x1 = xt + x_stride_b;
-        [[unroll]] for (uint h = 0u; h < 4u; h++) {
-            const u16vec4 p0 = QgU16x4(b0 + 2u).v[h];
-            const u16vec4 p1 = QgU16x4(b1 + 2u).v[h];
-            const u16vec4 p2 = QgU16x4(b2 + 2u).v[h];
-            const u16vec4 p3 = QgU16x4(b3 + 2u).v[h];
-            const uvec4 xva = qg16_load_x16(xt, h, x_aligned16);
-            const uvec4 xvb = qg16_load_x16(x1, h, x_aligned16);
-            const vec4 w0l = qg16_q8r4_i8_u32(pack32(p0.xy));
-            const vec4 w1l = qg16_q8r4_i8_u32(pack32(p1.xy));
-            const vec4 w2l = qg16_q8r4_i8_u32(pack32(p2.xy));
-            const vec4 w3l = qg16_q8r4_i8_u32(pack32(p3.xy));
-            {
-                const vec4 v0a = qg16_bf16_vec4(xva.xy);
-                s0a = qg16_pfma4(w0l, v0a, s0a);
-                s1a = qg16_pfma4(w1l, v0a, s1a);
-                s2a = qg16_pfma4(w2l, v0a, s2a);
-                s3a = qg16_pfma4(w3l, v0a, s3a);
-                const vec4 v0b = qg16_bf16_vec4(xvb.xy);
-                s0b = qg16_pfma4(w0l, v0b, s0b);
-                s1b = qg16_pfma4(w1l, v0b, s1b);
-                s2b = qg16_pfma4(w2l, v0b, s2b);
-                s3b = qg16_pfma4(w3l, v0b, s3b);
-            }
-            const vec4 w0h = qg16_q8r4_i8_u32(pack32(p0.zw));
-            const vec4 w1h = qg16_q8r4_i8_u32(pack32(p1.zw));
-            const vec4 w2h = qg16_q8r4_i8_u32(pack32(p2.zw));
-            const vec4 w3h = qg16_q8r4_i8_u32(pack32(p3.zw));
-            {
-                const vec4 v1a = qg16_bf16_vec4(xva.zw);
-                s0a = qg16_pfma4(w0h, v1a, s0a);
-                s1a = qg16_pfma4(w1h, v1a, s1a);
-                s2a = qg16_pfma4(w2h, v1a, s2a);
-                s3a = qg16_pfma4(w3h, v1a, s3a);
-                const vec4 v1b = qg16_bf16_vec4(xvb.zw);
-                s0b = qg16_pfma4(w0h, v1b, s0b);
-                s1b = qg16_pfma4(w1h, v1b, s1b);
-                s2b = qg16_pfma4(w2h, v1b, s2b);
-                s3b = qg16_pfma4(w3h, v1b, s3b);
-            }
-        }
-        acc0[0] = qg16_pfma(d0, qg16_sum4(s0a), acc0[0]);
-        acc1[0] = qg16_pfma(d1, qg16_sum4(s1a), acc1[0]);
-        acc2[0] = qg16_pfma(d2, qg16_sum4(s2a), acc2[0]);
-        acc3[0] = qg16_pfma(d3, qg16_sum4(s3a), acc3[0]);
-        acc0[1] = qg16_pfma(d0, qg16_sum4(s0b), acc0[1]);
-        acc1[1] = qg16_pfma(d1, qg16_sum4(s1b), acc1[1]);
-        acc2[1] = qg16_pfma(d2, qg16_sum4(s2b), acc2[1]);
-        acc3[1] = qg16_pfma(d3, qg16_sum4(s3b), acc3[1]);
-#elif defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m4)
+        acc0[0] = qg16_pfma(d0, qg16_sum4(qg16_padd4(s0l, s0h)), acc0[0]);
+        acc1[0] = qg16_pfma(d1, qg16_sum4(qg16_padd4(s1l, s1h)), acc1[0]);
+        acc2[0] = qg16_pfma(d2, qg16_sum4(qg16_padd4(s2l, s2h)), acc2[0]);
+        acc3[0] = qg16_pfma(d3, qg16_sum4(qg16_padd4(s3l, s3h)), acc3[0]);
+#elif defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m2) || defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m3) || defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m4)
         // Two weight rows share every 16B BF16x8 X load at a time; W is loaded once.
 #define QG16_Q8R4_PAIR_CHUNK(DA, DB, ACCA, ACCB, I0, CNT) \
         { \
-            vec4 sa[CNT], sb[CNT]; \
+            vec4 sal[CNT], sah[CNT], sbl[CNT], sbh[CNT]; \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                sa[k] = vec4(0.0); \
-                sb[k] = vec4(0.0); \
+                sal[k] = vec4(0.0); sah[k] = vec4(0.0); \
+                sbl[k] = vec4(0.0); sbh[k] = vec4(0.0); \
             } \
             [[unroll]] for (uint h = 0u; h < 4u; h++) { \
                 const vec4 w0l = qg16_q8r4_i8_u32(pack32(pb0[h].xy)); \
@@ -1179,18 +1129,28 @@ void main() {
                     const uvec4 xv = qg16_load_x16(xi, h, x_aligned16); \
                     const vec4 v0 = qg16_bf16_vec4(xv.xy); \
                     const vec4 v1 = qg16_bf16_vec4(xv.zw); \
-                    sa[k] = qg16_pfma4(w0l, v0, sa[k]); \
-                    sb[k] = qg16_pfma4(w1l, v0, sb[k]); \
-                    sa[k] = qg16_pfma4(w0h, v1, sa[k]); \
-                    sb[k] = qg16_pfma4(w1h, v1, sb[k]); \
+                    sal[k] = qg16_pfma4(w0l, v0, sal[k]); \
+                    sbl[k] = qg16_pfma4(w1l, v0, sbl[k]); \
+                    sah[k] = qg16_pfma4(w0h, v1, sah[k]); \
+                    sbh[k] = qg16_pfma4(w1h, v1, sbh[k]); \
                 } \
             } \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                ACCA[(I0) + k] = qg16_pfma(DA, qg16_sum4(sa[k]), ACCA[(I0) + k]); \
-                ACCB[(I0) + k] = qg16_pfma(DB, qg16_sum4(sb[k]), ACCB[(I0) + k]); \
+                ACCA[(I0) + k] = qg16_pfma(DA, qg16_sum4(qg16_padd4(sal[k], sah[k])), ACCA[(I0) + k]); \
+                ACCB[(I0) + k] = qg16_pfma(DB, qg16_sum4(qg16_padd4(sbl[k], sbh[k])), ACCB[(I0) + k]); \
             } \
         }
-#if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m3)
+#if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m2)
+#define QG16_Q8R4_PAIR(BA, BB, DA, DB, ACCA, ACCB) \
+        { \
+            u16vec4 pb0[4], pb1[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                pb0[h] = QgU16x4((BA) + 2u).v[h]; \
+                pb1[h] = QgU16x4((BB) + 2u).v[h]; \
+            } \
+            QG16_Q8R4_PAIR_CHUNK(DA, DB, ACCA, ACCB, 0u, 2u) \
+        }
+#elif defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m3)
 #define QG16_Q8R4_PAIR(BA, BB, DA, DB, ACCA, ACCB) \
         { \
             u16vec4 pb0[4], pb1[4]; \
@@ -1222,20 +1182,20 @@ void main() {
         // by 4 to keep register pressure low (X stays L1-resident across rows).
 #define QG16_Q8R4_ROW_CHUNK(D, ACC, I0, CNT) \
         { \
-            vec4 sa[CNT]; \
-            [[unroll]] for (uint k = 0u; k < (CNT); k++) sa[k] = vec4(0.0); \
+            vec4 sal[CNT], sah[CNT]; \
+            [[unroll]] for (uint k = 0u; k < (CNT); k++) { sal[k] = vec4(0.0); sah[k] = vec4(0.0); } \
             [[unroll]] for (uint h = 0u; h < 4u; h++) { \
                 const vec4 wl = qg16_q8r4_i8_u32(pack32(pb[h].xy)); \
                 const vec4 wh = qg16_q8r4_i8_u32(pack32(pb[h].zw)); \
                 [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
                     const uint64_t xi = xt + uint64_t((I0) + k) * x_stride_b; \
                     const uvec4 xv = qg16_load_x16(xi, h, x_aligned16); \
-                    sa[k] = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), sa[k]); \
-                    sa[k] = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), sa[k]); \
+                    sal[k] = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), sal[k]); \
+                    sah[k] = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), sah[k]); \
                 } \
             } \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                ACC[(I0) + k] = qg16_pfma(D, qg16_sum4(sa[k]), ACC[(I0) + k]); \
+                ACC[(I0) + k] = qg16_pfma(D, qg16_sum4(qg16_padd4(sal[k], sah[k])), ACC[(I0) + k]); \
             } \
         }
 #if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_m5)
@@ -1380,7 +1340,8 @@ void main() {
         const float d3 = glm53_h2f(uint(U16(b3).v[0]));
         const uint64_t xt = X + uint64_t(t) * 64u;
 #if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_hc_inject_m1)
-        vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+        vec4 s0l = vec4(0.0), s1l = vec4(0.0), s2l = vec4(0.0), s3l = vec4(0.0);
+        vec4 s0h = vec4(0.0), s1h = vec4(0.0), s2h = vec4(0.0), s3h = vec4(0.0);
         [[unroll]] for (uint h = 0u; h < 4u; h++) {
             const u16vec4 p0 = QgU16x4(b0 + 2u).v[h];
             const u16vec4 p1 = QgU16x4(b1 + 2u).v[h];
@@ -1389,78 +1350,26 @@ void main() {
             const uvec4 xv = qg16_load_x16(xt, h, x_aligned16);
             const vec4 v0 = qg16_bf16_vec4(xv.xy);
             const vec4 v1 = qg16_bf16_vec4(xv.zw);
-            s0 = qg16_pfma4(qg16_q8r4i_u32(pack32(p0.xy)), v0, s0);
-            s1 = qg16_pfma4(qg16_q8r4i_u32(pack32(p1.xy)), v0, s1);
-            s2 = qg16_pfma4(qg16_q8r4i_u32(pack32(p2.xy)), v0, s2);
-            s3 = qg16_pfma4(qg16_q8r4i_u32(pack32(p3.xy)), v0, s3);
-            s0 = qg16_pfma4(qg16_q8r4i_u32(pack32(p0.zw)), v1, s0);
-            s1 = qg16_pfma4(qg16_q8r4i_u32(pack32(p1.zw)), v1, s1);
-            s2 = qg16_pfma4(qg16_q8r4i_u32(pack32(p2.zw)), v1, s2);
-            s3 = qg16_pfma4(qg16_q8r4i_u32(pack32(p3.zw)), v1, s3);
+            s0l = qg16_pfma4(qg16_q8r4i_u32(pack32(p0.xy)), v0, s0l);
+            s1l = qg16_pfma4(qg16_q8r4i_u32(pack32(p1.xy)), v0, s1l);
+            s2l = qg16_pfma4(qg16_q8r4i_u32(pack32(p2.xy)), v0, s2l);
+            s3l = qg16_pfma4(qg16_q8r4i_u32(pack32(p3.xy)), v0, s3l);
+            s0h = qg16_pfma4(qg16_q8r4i_u32(pack32(p0.zw)), v1, s0h);
+            s1h = qg16_pfma4(qg16_q8r4i_u32(pack32(p1.zw)), v1, s1h);
+            s2h = qg16_pfma4(qg16_q8r4i_u32(pack32(p2.zw)), v1, s2h);
+            s3h = qg16_pfma4(qg16_q8r4i_u32(pack32(p3.zw)), v1, s3h);
         }
-        acc0[0] = qg16_pfma(d0, qg16_sum4(s0), acc0[0]);
-        acc1[0] = qg16_pfma(d1, qg16_sum4(s1), acc1[0]);
-        acc2[0] = qg16_pfma(d2, qg16_sum4(s2), acc2[0]);
-        acc3[0] = qg16_pfma(d3, qg16_sum4(s3), acc3[0]);
-#elif defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_hc_inject_m2)
-        vec4 s0a = vec4(0.0), s1a = vec4(0.0), s2a = vec4(0.0), s3a = vec4(0.0);
-        vec4 s0b = vec4(0.0), s1b = vec4(0.0), s2b = vec4(0.0), s3b = vec4(0.0);
-        const uint64_t x1 = xt + x_stride_b;
-        [[unroll]] for (uint h = 0u; h < 4u; h++) {
-            const u16vec4 p0 = QgU16x4(b0 + 2u).v[h];
-            const u16vec4 p1 = QgU16x4(b1 + 2u).v[h];
-            const u16vec4 p2 = QgU16x4(b2 + 2u).v[h];
-            const u16vec4 p3 = QgU16x4(b3 + 2u).v[h];
-            const uvec4 xva = qg16_load_x16(xt, h, x_aligned16);
-            const uvec4 xvb = qg16_load_x16(x1, h, x_aligned16);
-            const vec4 w0l = qg16_q8r4i_u32(pack32(p0.xy));
-            const vec4 w1l = qg16_q8r4i_u32(pack32(p1.xy));
-            const vec4 w2l = qg16_q8r4i_u32(pack32(p2.xy));
-            const vec4 w3l = qg16_q8r4i_u32(pack32(p3.xy));
-            {
-                const vec4 v0a = qg16_bf16_vec4(xva.xy);
-                s0a = qg16_pfma4(w0l, v0a, s0a);
-                s1a = qg16_pfma4(w1l, v0a, s1a);
-                s2a = qg16_pfma4(w2l, v0a, s2a);
-                s3a = qg16_pfma4(w3l, v0a, s3a);
-                const vec4 v0b = qg16_bf16_vec4(xvb.xy);
-                s0b = qg16_pfma4(w0l, v0b, s0b);
-                s1b = qg16_pfma4(w1l, v0b, s1b);
-                s2b = qg16_pfma4(w2l, v0b, s2b);
-                s3b = qg16_pfma4(w3l, v0b, s3b);
-            }
-            const vec4 w0h = qg16_q8r4i_u32(pack32(p0.zw));
-            const vec4 w1h = qg16_q8r4i_u32(pack32(p1.zw));
-            const vec4 w2h = qg16_q8r4i_u32(pack32(p2.zw));
-            const vec4 w3h = qg16_q8r4i_u32(pack32(p3.zw));
-            {
-                const vec4 v1a = qg16_bf16_vec4(xva.zw);
-                s0a = qg16_pfma4(w0h, v1a, s0a);
-                s1a = qg16_pfma4(w1h, v1a, s1a);
-                s2a = qg16_pfma4(w2h, v1a, s2a);
-                s3a = qg16_pfma4(w3h, v1a, s3a);
-                const vec4 v1b = qg16_bf16_vec4(xvb.zw);
-                s0b = qg16_pfma4(w0h, v1b, s0b);
-                s1b = qg16_pfma4(w1h, v1b, s1b);
-                s2b = qg16_pfma4(w2h, v1b, s2b);
-                s3b = qg16_pfma4(w3h, v1b, s3b);
-            }
-        }
-        acc0[0] = qg16_pfma(d0, qg16_sum4(s0a), acc0[0]);
-        acc1[0] = qg16_pfma(d1, qg16_sum4(s1a), acc1[0]);
-        acc2[0] = qg16_pfma(d2, qg16_sum4(s2a), acc2[0]);
-        acc3[0] = qg16_pfma(d3, qg16_sum4(s3a), acc3[0]);
-        acc0[1] = qg16_pfma(d0, qg16_sum4(s0b), acc0[1]);
-        acc1[1] = qg16_pfma(d1, qg16_sum4(s1b), acc1[1]);
-        acc2[1] = qg16_pfma(d2, qg16_sum4(s2b), acc2[1]);
-        acc3[1] = qg16_pfma(d3, qg16_sum4(s3b), acc3[1]);
+        acc0[0] = qg16_pfma(d0, qg16_sum4(qg16_padd4(s0l, s0h)), acc0[0]);
+        acc1[0] = qg16_pfma(d1, qg16_sum4(qg16_padd4(s1l, s1h)), acc1[0]);
+        acc2[0] = qg16_pfma(d2, qg16_sum4(qg16_padd4(s2l, s2h)), acc2[0]);
+        acc3[0] = qg16_pfma(d3, qg16_sum4(qg16_padd4(s3l, s3h)), acc3[0]);
 #else
 #define QG16_Q8R4I_PAIR_CHUNK(DA, DB, ACCA, ACCB, I0, CNT) \
         { \
-            vec4 sa[CNT], sb[CNT]; \
+            vec4 sal[CNT], sah[CNT], sbl[CNT], sbh[CNT]; \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                sa[k] = vec4(0.0); \
-                sb[k] = vec4(0.0); \
+                sal[k] = vec4(0.0); sah[k] = vec4(0.0); \
+                sbl[k] = vec4(0.0); sbh[k] = vec4(0.0); \
             } \
             [[unroll]] for (uint h = 0u; h < 4u; h++) { \
                 const vec4 w0l = qg16_q8r4i_u32(pack32(pb0[h].xy)); \
@@ -1472,18 +1381,28 @@ void main() {
                     const uvec4 xv = qg16_load_x16(xi, h, x_aligned16); \
                     const vec4 v0 = qg16_bf16_vec4(xv.xy); \
                     const vec4 v1 = qg16_bf16_vec4(xv.zw); \
-                    sa[k] = qg16_pfma4(w0l, v0, sa[k]); \
-                    sb[k] = qg16_pfma4(w1l, v0, sb[k]); \
-                    sa[k] = qg16_pfma4(w0h, v1, sa[k]); \
-                    sb[k] = qg16_pfma4(w1h, v1, sb[k]); \
+                    sal[k] = qg16_pfma4(w0l, v0, sal[k]); \
+                    sbl[k] = qg16_pfma4(w1l, v0, sbl[k]); \
+                    sah[k] = qg16_pfma4(w0h, v1, sah[k]); \
+                    sbh[k] = qg16_pfma4(w1h, v1, sbh[k]); \
                 } \
             } \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                ACCA[(I0) + k] = qg16_pfma(DA, qg16_sum4(sa[k]), ACCA[(I0) + k]); \
-                ACCB[(I0) + k] = qg16_pfma(DB, qg16_sum4(sb[k]), ACCB[(I0) + k]); \
+                ACCA[(I0) + k] = qg16_pfma(DA, qg16_sum4(qg16_padd4(sal[k], sah[k])), ACCA[(I0) + k]); \
+                ACCB[(I0) + k] = qg16_pfma(DB, qg16_sum4(qg16_padd4(sbl[k], sbh[k])), ACCB[(I0) + k]); \
             } \
         }
-#if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_hc_inject_m3)
+#if defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_hc_inject_m2)
+#define QG16_Q8R4I_PAIR(BA, BB, DA, DB, ACCA, ACCB) \
+        { \
+            u16vec4 pb0[4], pb1[4]; \
+            [[unroll]] for (uint h = 0u; h < 4u; h++) { \
+                pb0[h] = QgU16x4((BA) + 2u).v[h]; \
+                pb1[h] = QgU16x4((BB) + 2u).v[h]; \
+            } \
+            QG16_Q8R4I_PAIR_CHUNK(DA, DB, ACCA, ACCB, 0u, 2u) \
+        }
+#elif defined(KERNEL_qg_g16_gemv_q8_0_r4_i8_hc_inject_m3)
 #define QG16_Q8R4I_PAIR(BA, BB, DA, DB, ACCA, ACCB) \
         { \
             u16vec4 pb0[4], pb1[4]; \
