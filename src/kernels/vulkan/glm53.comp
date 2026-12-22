@@ -55,8 +55,17 @@
     defined(KERNEL_glm53_gemv_iq4_xs_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m4)
 #define GLM53_INKLING_TYPES
 #endif
+#if defined(KERNEL_glm53_moe_gate_up_iq2_xxs_xh) || \
+    defined(KERNEL_glm53_moe_down_q2_k)
+// Isolate `precise` decorations so glslang cannot leak NoContraction out of
+// unrelated glm53_quant.glsl helpers (matches glm53_moe_fast.comp).
+#define LILY_PRECISE_ISOLATED
+#endif
+#ifdef KERNEL_glm53_moe_gate_up_iq2_xxs_xh
+// Compute IQ2_XXS f16 sign masks in the ALU instead of reading signs_h.
+#define GLM53_SIGN_ALU
+#endif
 #if !defined(KERNEL_glm53_moe_gate_up_iq2_xxs) && \
-    !defined(KERNEL_glm53_moe_gate_up_iq2_xxs_xh) && \
     !defined(KERNEL_glm53_moe_gate_up_iq2_xxs_m2)
 // Keep the `precise` IQ2_XXS dot helpers out of unrelated kernels so glslang
 // does not disable hardware FMA across GEMV and other paths.
@@ -2077,28 +2086,31 @@ void main() {
 // experts, 2048 x 4096): 108.3 -> 91.2 us a layer (2026-11-15); the same
 // for the Q2_K down kernel's activations gained nothing (74.4 -> 73.7).
 #ifdef KERNEL_glm53_moe_gate_up_iq2_xxs_xh
-float glm53_dot_iq2_xxs_xh(uint64_t row, uint t, in uvec4 xh[4]) {
-    const uint bw = (t >> 3u) * 33u;
-    const uint qw = bw + 1u + 4u * (t & 7u);
-    const float d = glm53_h2f(uint(U16(row).v[bw]));
-    const uint aux0 = uint(U16(row).v[qw]) | (uint(U16(row).v[qw + 1u]) << 16u);
-    const uint aux1 = uint(U16(row).v[qw + 2u]) | (uint(U16(row).v[qw + 3u]) << 16u);
-    precise float s = 0.0;
-    [[unroll]] for (uint l = 0u; l < 4u; l++) {
-        const uint gi = (aux0 >> (8u * l)) & 0xffu;
-        const uint si = (aux1 >> (7u * l)) & 127u;
-        const uvec4 g = glm53_iq2xxs_grid_h[gi] ^ glm53_iq2xxs_signs_h[si];
-        const vec2 p0 = unpackHalf2x16(g.x), p1 = unpackHalf2x16(g.y);
-        const vec2 p2 = unpackHalf2x16(g.z), p3 = unpackHalf2x16(g.w);
-        const vec2 a0 = unpackHalf2x16(xh[l].x), a1 = unpackHalf2x16(xh[l].y);
-        const vec2 a2 = unpackHalf2x16(xh[l].z), a3 = unpackHalf2x16(xh[l].w);
-        precise float e = ((p0.x * a0.x + p0.y * a0.y) + (p1.x * a1.x + p1.y * a1.y))
-                        + ((p2.x * a2.x + p2.y * a2.y) + (p3.x * a3.x + p3.y * a3.y));
-        s += e;
-    }
-    precise float k = 0.125 * d * float(2u * (aux1 >> 28u) + 1u);
-    precise float v = k * s;
-    return v;
+float glm53_iq2_xxs_xh_subdot(
+    uint aux0,
+    uint aux1,
+    uint l,
+    vec2 a0,
+    vec2 a1,
+    vec2 a2,
+    vec2 a3
+) {
+    const uint gi = (aux0 >> (8u * l)) & 0xffu;
+    const uint si = (aux1 >> (7u * l)) & 127u;
+#if defined(GLM53_SIGN_ALU)
+    // Eliminates the 2 KiB global signs_h lookup while producing bit-identical
+    // f16 sign masks for all si in 0..127 (matches glm53_moe_fast.comp).
+    const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+    const uvec4 sg = (uvec4(qb) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+#else
+    const uvec4 sg = glm53_iq2xxs_signs_h[si];
+#endif
+    const uvec4 g = glm53_iq2xxs_grid_h[gi] ^ sg;
+    const vec2 p0 = unpackHalf2x16(g.x), p1 = unpackHalf2x16(g.y);
+    const vec2 p2 = unpackHalf2x16(g.z), p3 = unpackHalf2x16(g.w);
+    precise float e = ((p0.x * a0.x + p0.y * a0.y) + (p1.x * a1.x + p1.y * a1.y))
+                    + ((p2.x * a2.x + p2.y * a2.y) + (p3.x * a3.x + p3.y * a3.y));
+    return e;
 }
 void main() {
     const uint K = arg_u32(6);
@@ -2117,12 +2129,36 @@ void main() {
     const uint64_t up = arg(1) + off;
     U32x4 X = U32x4(arg(2) + 2u * uint64_t(i) * K);
     const uint tasks = K / GLM53_TASK;
-    float ag = 0.0, au = 0.0;
+    precise float ag = 0.0, au = 0.0;
     for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
-        uvec4 xh[4];
-        [[unroll]] for (uint q = 0u; q < 4u; q++) xh[q] = X.v[4u * t + q];
-        ag += glm53_dot_iq2_xxs_xh(gate, t, xh);
-        au += glm53_dot_iq2_xxs_xh(up, t, xh);
+        const uint bw = (t >> 3u) * 33u;
+        const uint qw = bw + 1u + 4u * (t & 7u);
+        // 66-byte IQ2_XXS blocks are 2-byte aligned; read aux0/aux1 in one
+        // 8-byte GlmU16x4 load instead of four scalar U16 loads.
+        const u16vec4 gw = GlmU16x4(gate + 2u * qw).v[0];
+        const uint aux0_g = pack32(gw.xy);
+        const uint aux1_g = pack32(gw.zw);
+        const u16vec4 uw = GlmU16x4(up + 2u * qw).v[0];
+        const uint aux0_u = pack32(uw.xy);
+        const uint aux1_u = pack32(uw.zw);
+        precise float sg = 0.0, su = 0.0;
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            const uvec4 xhl = X.v[4u * t + l];
+            const vec2 a0 = unpackHalf2x16(xhl.x), a1 = unpackHalf2x16(xhl.y);
+            const vec2 a2 = unpackHalf2x16(xhl.z), a3 = unpackHalf2x16(xhl.w);
+            sg += glm53_iq2_xxs_xh_subdot(aux0_g, aux1_g, l, a0, a1, a2, a3);
+            su += glm53_iq2_xxs_xh_subdot(aux0_u, aux1_u, l, a0, a1, a2, a3);
+        }
+        // Load block scale d after the l loop to reduce live GPRs; it shares
+        // the 66-byte IQ2_XXS block cache line with aux0/aux1.
+        const float dg = glm53_h2f(uint(U16(gate).v[bw]));
+        precise float kg = 0.125 * dg * float(2u * (aux1_g >> 28u) + 1u);
+        precise float vg = kg * sg;
+        ag += vg;
+        const float du = glm53_h2f(uint(U16(up).v[bw]));
+        precise float ku = 0.125 * du * float(2u * (aux1_u >> 28u) + 1u);
+        precise float vu = ku * su;
+        au += vu;
     }
     ag = subgroupAdd(ag);
     au = subgroupAdd(au);
@@ -2368,33 +2404,48 @@ void main() {
     const uint i = gl_WorkGroupID.y;
     const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (r >= H) return;
+    const uint units = F / 64u;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint my_e = lane < used ? U32(arg(2)).v[i * used + lane] : 0u;
     float acc = 0.0;
     for (uint s = 0u; s < used; s++) {
         const uint slot = i * used + s;
-        const uint e = U32(arg(2)).v[slot];
+        // `s` is subgroup-uniform and all 32 lanes are active, so shuffling
+        // `my_e` eliminates repeated sel loads for used <= 32.
+        const uint e = used <= 32u ? subgroupShuffle(my_e, s) : U32(arg(2)).v[slot];
         const uint64_t X = arg(1) + 4u * uint64_t(slot) * F;
         const uint64_t row = arg(0) + (uint64_t(e) * H + r) * row_bytes;
-        for (uint u = gl_SubgroupInvocationID; u < F / 64u; u += 32u) {
+        for (uint u = lane; u < units; u += 32u) {
             const uint b = u >> 2u, h = (u >> 1u) & 1u, c = u & 1u;
             const uint xi = 64u * b + 32u * h + 4u * c;
             const uint64_t blk = row + 84u * b;
             const uvec4 qw = U32x4(blk).v[1u + 2u * h + c];
-            float sq[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            const uint dd = U32(blk).v[20];
+            const uvec2 sw = U32x2(blk).v[h];
+            vec4 sq = vec4(0.0);
             vec4 xs = vec4(0.0);
             [[unroll]] for (uint w = 0u; w < 4u; w++) {
                 vec4 xj[4];
-                [[unroll]] for (uint j = 0u; j < 4u; j++) xj[j] = F32x4(X).v[xi + 8u * j + w];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    xj[j] = F32x4(X).v[xi + 8u * j + w];
+                }
                 [[unroll]] for (uint j = 0u; j < 4u; j++) {
                     xs[j] += (xj[j].x + xj[j].y) + (xj[j].z + xj[j].w);
-                    [[unroll]] for (uint n = 0u; n < 4u; n++)
-                        sq[j] += float((qw[w] >> (8u * n + 2u * j)) & 3u) * xj[j][n];
+                    // Dual-rate biased-FP16 2-bit decode (0x6400 | q - 1024.0
+                    // is exact for q in 0..3), accumulated in n = 0..3 order
+                    // to remain bit-identical to glm53_moe_down_q2_k_r{2,4}.
+                    const uint qsh = qw[w] >> (2u * j);
+                    const f16vec2 qe = uint16BitsToFloat16(unpack16(0x64006400u | (qsh & 0x00030003u))) - f16vec2(1024.0);
+                    const f16vec2 qo = uint16BitsToFloat16(unpack16(0x64006400u | ((qsh >> 8u) & 0x00030003u))) - f16vec2(1024.0);
+                    sq[j] += float(qe.x) * xj[j].x;
+                    sq[j] += float(qo.x) * xj[j].y;
+                    sq[j] += float(qe.y) * xj[j].z;
+                    sq[j] += float(qo.y) * xj[j].w;
                 }
             }
-            const uint dd = U32(blk).v[20];
             const float d = glm53_h2f(dd & 0xffffu), dmin = glm53_h2f(dd >> 16u);
             // Scale bytes 8 h + 2 j + c: bytes c and c + 2 of the two words
             // at 8 h.
-            const uvec2 sw = U32x2(blk).v[h];
             [[unroll]] for (uint j = 0u; j < 4u; j++) {
                 const uint sc = (sw[j >> 1u] >> (8u * (c + 2u * (j & 1u)))) & 0xffu;
                 acc += d * float(sc & 0xfu) * sq[j] - dmin * float(sc >> 4u) * xs[j];
