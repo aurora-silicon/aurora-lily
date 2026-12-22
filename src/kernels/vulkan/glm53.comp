@@ -3440,14 +3440,349 @@ void main() {
 }
 #endif
 
+// glm53_kda_chunk_wy_nax: cooperative-matrix 16x16x16 FP16->FP32 variant of
+// glm53_kda_chunk_wy for matrix-unit GPUs (same exact ABI, bindings, params,
+// and grid as glm53_kda_chunk_wy).
+// - Phase 1 (M_kk / M_qk): stays in exact F32 because per-key exp(g_t - g_ref)
+//   can reach exp(80) (~5.5e34) at lower_bound = -5.0, which overflows FP16.
+//   Uses coalesced F32x4 loads (8 per thread per slice vs 25 scalar loads in
+//   baseline), folded row-pairs (t_a = p, t_b = 31 - p) keeping ku/qu in
+//   registers with zero SMEM transpose and 100% active threads, 8-lane
+//   butterfly reductions into conflict-free shared memory, and in-place
+//   F32x4 writes of q*exp(g), k*exp(g_last - g), exp(g_last), plus single-pass
+//   FP16 staging of k*exp(g) into wy_kexp_h (no DRAM re-reads).
+// - Phase 2: overlaps sg 0 forward substitution T = (I + L)^-1 -> T' (packed
+//   into wy_t_h via subgroupShuffleDown + uvec2) with sg 1..3 staging v into
+//   wy_pool (reusing Phase 1's wy_kd + wy_mq memory).
+// - Phase 3: float16_t 16x16x16 coopMatMulAdd for Wb = T' * (k*exp(g)) and
+//   Uv = T' * v (|k*exp(g)| <= 1.0, exact 10-bit FP16 mantissa, F32
+//   accumulator, F32x4 outputs; skips zero upper-right block of T' for rows
+//   0..15).
+// Grid: (chunks, heads, 1), 128 threads (4 subgroups of 32 lanes).
+// Buffers: 0 q, 1 k, 2 v, 3 g, 4 raw beta, 5 scratch.
+// Params: 6 n_heads, 7 n_rows.
+#ifdef KERNEL_glm53_kda_chunk_wy_nax
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "matmul.glsl"
+#define KC 32u
+#define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define WY_H_LO(w) uint16BitsToFloat16(uint16_t(w))
+#define WY_H_HI(w) uint16BitsToFloat16(uint16_t((w) >> 16u))
+#define WY_LOAD_A_ROW_H(ma, arr, r0, k0, stride_u2)                                     \
+    {                                                                                   \
+        const uint _ku2 = ((k0) >> 2u) + (a_half << 1u);                                \
+        const uint _ra0 = ((r0) + lane_row) * (stride_u2) + _ku2;                       \
+        const uint _ra1 = _ra0 + (stride_u2);                                           \
+        uvec2 _a00 = (arr)[_ra0];                                                       \
+        uvec2 _a01 = (arr)[_ra0 + 1u];                                                  \
+        uvec2 _a10 = (arr)[_ra1];                                                       \
+        uvec2 _a11 = (arr)[_ra1 + 1u];                                                  \
+        _a00 >>= a_odd16; _a01 >>= a_odd16;                                             \
+        _a10 >>= a_odd16; _a11 >>= a_odd16;                                             \
+        (ma)[0] = WY_H_LO(_a00.x); (ma)[1] = WY_H_LO(_a00.y);                           \
+        (ma)[2] = WY_H_LO(_a01.x); (ma)[3] = WY_H_LO(_a01.y);                           \
+        (ma)[4] = WY_H_LO(_a10.x); (ma)[5] = WY_H_LO(_a10.y);                           \
+        (ma)[6] = WY_H_LO(_a11.x); (ma)[7] = WY_H_LO(_a11.y);                           \
+    }
+#define WY_UNPACK_B_H(mb, h0, h1)                                                       \
+    {                                                                                   \
+        (mb)[0] = WY_H_LO((h0).x); (mb)[1] = WY_H_HI((h0).x);                           \
+        (mb)[2] = WY_H_LO((h0).y); (mb)[3] = WY_H_HI((h0).y);                           \
+        (mb)[4] = WY_H_LO((h1).x); (mb)[5] = WY_H_HI((h1).x);                           \
+        (mb)[6] = WY_H_LO((h1).y); (mb)[7] = WY_H_HI((h1).y);                           \
+    }
+#define WY_H_REDUCE8(x)                                                                 \
+    {                                                                                   \
+        (x) += subgroupShuffleXor((x), 4u);                                             \
+        (x) += subgroupShuffleXor((x), 2u);                                             \
+        (x) += subgroupShuffleXor((x), 1u);                                             \
+    }
+// Shared memory: 8 + 8 + 4 + 2 + 0.125 = 22.125 KB (<= 32 KB Apple GPU limit).
+shared uvec2 wy_kexp_h[KC * 32u];  // k * exp(g) [32][128] FP16 (8 KB)
+// Phase 1: wy_kd [32][32] F32 at [0..511], wy_mq [32][32] F32 at [512..1023].
+// Phase 2/3: v [32][128] FP16 at [0..1023].
+shared uvec2 wy_pool[KC * 32u];    // (8 KB)
+shared float wy_lt[KC * KC];       // L transposed [s][t] (4 KB, race-free scalar)
+shared uvec2 wy_t_h[KC * 8u];      // T' = T * diag(beta) [32][32] FP16 (2 KB)
+shared float wy_beta[KC];          // beta [32] (128 B)
+void main() {
+    const uint D = 128u;
+    const uint n_heads = arg_u32(6);
+    const uint n_rows = arg_u32(7);
+    const uint c = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint projection = n_heads * D;
+    const uint t0 = c * KC;
+    const uint nt = min(KC, n_rows - t0);
+    const uint ref = min(16u, nt - 1u);
+    const uint base = t0 * projection + head * D;
+    const uint scratch = (c * n_heads + head) * (KC * KC + D);
+
+    if (tid < KC) {
+        wy_beta[tid] = tid < nt ? 1.0 / (1.0 + exp(-F32(arg(4)).v[(t0 + tid) * n_heads + head])) : 0.0;
+    }
+    for (uint i = tid; i < KC * KC; i += 128u) {
+        wy_lt[i] = 0.0;
+    }
+    for (uint i = tid; i < 512u; i += 128u) {
+        wy_pool[512u + i] = uvec2(0u);
+    }
+    barrier();
+
+    // Folded row-pairs (t_a = p, t_b = 31 - p): each (p, d4) thread loads 2 rows
+    // x 4 keys per slice, keeps ku/qu in registers, writes only kd to SMEM, and
+    // stages k*exp(g) (FP16), q*exp(g), k*exp(g_last - g), exp(g_last) in one pass.
+    const uint p = tid >> 3u;     // 0..15
+    const uint d4 = tid & 7u;     // 0..7
+    const uint t_a = p;           // 0..15
+    const uint t_b = 31u - p;     // 16..31
+    const uint ra = base + min(t_a, nt - 1u) * projection;
+    const uint rb = base + min(t_b, nt - 1u) * projection;
+    const uint rref = base + ref * projection;
+    const uint rlast = base + (nt - 1u) * projection;
+    const bool live_a = t_a < nt;
+    const bool live_b = t_b < nt;
+
+    for (uint slice = 0u; slice < D; slice += 32u) {
+        const uint sd4 = (slice >> 2u) + d4;
+        const vec4 gr = F32x4(arg(3)).v[(rref >> 2u) + sd4];
+        const vec4 glast = F32x4(arg(3)).v[(rlast >> 2u) + sd4];
+        const vec4 ga = F32x4(arg(3)).v[(ra >> 2u) + sd4];
+        const vec4 gb = F32x4(arg(3)).v[(rb >> 2u) + sd4];
+        const vec4 ka_raw = F32x4(arg(1)).v[(ra >> 2u) + sd4];
+        const vec4 kb_raw = F32x4(arg(1)).v[(rb >> 2u) + sd4];
+        const vec4 qa_raw = F32x4(arg(0)).v[(ra >> 2u) + sd4];
+        const vec4 qb_raw = F32x4(arg(0)).v[(rb >> 2u) + sd4];
+
+        const vec4 ka = live_a ? ka_raw : vec4(0.0);
+        const vec4 kb = live_b ? kb_raw : vec4(0.0);
+        const vec4 qa = live_a ? qa_raw : vec4(0.0);
+        const vec4 qb = live_b ? qb_raw : vec4(0.0);
+
+        const vec4 up_a = exp(ga - gr);
+        const vec4 dn_a = 1.0 / up_a;
+        const vec4 up_b = exp(gb - gr);
+        const vec4 dn_b = 1.0 / up_b;
+
+        const vec4 ku_a = ka * up_a;
+        const vec4 qu_a = qa * up_a;
+        const vec4 ku_b = kb * up_b;
+        const vec4 qu_b = qb * up_b;
+        const vec4 kd_a = ka * dn_a;
+        const vec4 kd_b = kb * dn_b;
+
+        const uint kda_u2 = t_a * 16u + 2u * d4;
+        const uint kdb_u2 = t_b * 16u + 2u * d4;
+        wy_pool[kda_u2] = floatBitsToUint(kd_a.xy);
+        wy_pool[kda_u2 + 1u] = floatBitsToUint(kd_a.zw);
+        wy_pool[kdb_u2] = floatBitsToUint(kd_b.xy);
+        wy_pool[kdb_u2 + 1u] = floatBitsToUint(kd_b.zw);
+
+        // Single-pass staging of k*exp(g) (FP16) and in-place q, k, exp(g_last) writes.
+        // arg(3) is read-only until Phase 3; each (t, slice + 4*d4) of arg(0)/arg(1)
+        // is owned exclusively by this thread.
+        if (live_a) {
+            const vec4 ega = exp(ga);
+            const vec4 kega = ka * ega;
+            wy_kexp_h[t_a * 32u + sd4] = uvec2(packHalf2x16(kega.xy), packHalf2x16(kega.zw));
+            const uint ata = (ra >> 2u) + sd4;
+            F32x4(arg(0)).v[ata] = qa * ega;
+            F32x4(arg(1)).v[ata] = ka * exp(glast - ga);
+        } else {
+            wy_kexp_h[t_a * 32u + sd4] = uvec2(0u);
+        }
+        if (live_b) {
+            const vec4 egb = exp(gb);
+            const vec4 kegb = kb * egb;
+            wy_kexp_h[t_b * 32u + sd4] = uvec2(packHalf2x16(kegb.xy), packHalf2x16(kegb.zw));
+            const uint atb = (rb >> 2u) + sd4;
+            F32x4(arg(0)).v[atb] = qb * egb;
+            F32x4(arg(1)).v[atb] = kb * exp(glast - gb);
+        } else {
+            wy_kexp_h[t_b * 32u + sd4] = uvec2(0u);
+        }
+        if (p == 0u) {
+            F32x4(arg(5)).v[((scratch + KC * KC) >> 2u) + sd4] = exp(glast);
+        }
+        barrier();
+
+        // Accumulate M_kk (strict lower -> wy_lt[s][t]) and M_qk (lower -> wy_pool[512..]).
+        // All 8 lanes of a given p share the exact same loop bounds, keeping
+        // subgroupShuffleXor strictly within the aligned 8-lane group.
+        for (uint s = 0u; s <= p; s++) {
+            const uint kds = s * 16u + 2u * d4;
+            const vec4 kd = uintBitsToFloat(uvec4(wy_pool[kds], wy_pool[kds + 1u]));
+            float mka = dot(ku_a, kd);
+            float mqa = dot(qu_a, kd);
+            float mkb = dot(ku_b, kd);
+            float mqb = dot(qu_b, kd);
+            WY_H_REDUCE8(mka)
+            WY_H_REDUCE8(mqa)
+            WY_H_REDUCE8(mkb)
+            WY_H_REDUCE8(mqb)
+            if (d4 == 0u) {
+                if (s < t_a) wy_lt[s * KC + t_a] += mka;
+                const uint ma_idx = 512u + t_a * 16u + (s >> 1u);
+                if ((s & 1u) == 0u) {
+                    wy_pool[ma_idx].x = floatBitsToUint(uintBitsToFloat(wy_pool[ma_idx].x) + mqa);
+                } else {
+                    wy_pool[ma_idx].y = floatBitsToUint(uintBitsToFloat(wy_pool[ma_idx].y) + mqa);
+                }
+                // Since s <= p <= 15 < 16 <= t_b, s < t_b always holds here.
+                wy_lt[s * KC + t_b] += mkb;
+                const uint mb_idx = 512u + t_b * 16u + (s >> 1u);
+                if ((s & 1u) == 0u) {
+                    wy_pool[mb_idx].x = floatBitsToUint(uintBitsToFloat(wy_pool[mb_idx].x) + mqb);
+                } else {
+                    wy_pool[mb_idx].y = floatBitsToUint(uintBitsToFloat(wy_pool[mb_idx].y) + mqb);
+                }
+            }
+        }
+        for (uint s = p + 1u; s <= t_b; s++) {
+            const uint kds = s * 16u + 2u * d4;
+            const vec4 kd = uintBitsToFloat(uvec4(wy_pool[kds], wy_pool[kds + 1u]));
+            float mkb = dot(ku_b, kd);
+            float mqb = dot(qu_b, kd);
+            WY_H_REDUCE8(mkb)
+            WY_H_REDUCE8(mqb)
+            if (d4 == 0u) {
+                if (s < t_b) wy_lt[s * KC + t_b] += mkb;
+                const uint mb_idx = 512u + t_b * 16u + (s >> 1u);
+                if ((s & 1u) == 0u) {
+                    wy_pool[mb_idx].x = floatBitsToUint(uintBitsToFloat(wy_pool[mb_idx].x) + mqb);
+                } else {
+                    wy_pool[mb_idx].y = floatBitsToUint(uintBitsToFloat(wy_pool[mb_idx].y) + mqb);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Flush M_qk to scratch with coalesced F32x4 stores and scale L by beta[t].
+    for (uint i = tid; i < 256u; i += 128u) {
+        const uvec2 a = wy_pool[512u + 2u * i];
+        const uvec2 b = wy_pool[512u + 2u * i + 1u];
+        F32x4(arg(5)).v[(scratch >> 2u) + i] = uintBitsToFloat(uvec4(a.x, a.y, b.x, b.y));
+    }
+    for (uint i = tid; i < KC * KC; i += 128u) {
+        wy_lt[i] *= wy_beta[i & 31u];
+    }
+    barrier();
+
+    // Phase 2: overlap sg 0 forward substitution T = (I + L)^-1 -> T' (packed
+    // into wy_t_h via uvec2) with sg 1..3 staging v -> wy_pool (FP16).
+    if (sg == 0u) {
+        float x[KC];
+        float acc[KC];
+        [[unroll]] for (uint i = 0u; i < KC; i++) acc[i] = 0.0;
+        [[unroll]] for (uint j = 0u; j < KC; j++) {
+            x[j] = (j == lane) ? 1.0 : ((j < lane) ? 0.0 : -acc[j]);
+            if (j >= lane) {
+                [[unroll]] for (uint i = j + 1u; i < KC; i++) {
+                    acc[i] = fma(wy_lt[j * KC + i], x[j], acc[i]);
+                }
+            }
+        }
+        const float bc = wy_beta[lane];
+        [[unroll]] for (uint t = 0u; t < KC; t++) {
+            const float v0 = (t >= lane) ? x[t] * bc : 0.0;
+            const float v1 = subgroupShuffleXor(v0, 1u);
+            const float v2 = subgroupShuffleXor(v0, 2u);
+            const float v3 = subgroupShuffleXor(v1, 2u);
+            if ((lane & 3u) == 0u) {
+                wy_t_h[t * 8u + (lane >> 2u)] = uvec2(packHalf2x16(vec2(v0, v1)),
+                                                      packHalf2x16(vec2(v2, v3)));
+            }
+        }
+    } else {
+        for (uint i = tid - 32u; i < KC * 32u; i += 96u) {
+            const uint t = i >> 5u;
+            const uint d4v = i & 31u;
+            if (t < nt) {
+                const vec4 vv = F32x4(arg(2)).v[((base + t * projection) >> 2u) + d4v];
+                wy_pool[i] = uvec2(packHalf2x16(vv.xy), packHalf2x16(vv.zw));
+            } else {
+                wy_pool[i] = uvec2(0u);
+            }
+        }
+    }
+    barrier();
+
+    // Phase 3: Wb = T' * (k * exp(g)) -> arg(3), Uv = T' * v -> arg(2).
+    // 4 subgroups cover 2 row blocks x 8 col blocks (each sg owns 1 row block
+    // x 4 col blocks); T' tiles ma0/ma1 are loaded once and reused 8x.
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd16 = 16u * mat_a_odd();
+    const uint row0 = 16u * (sg & 1u);
+    const uint cb0 = 4u * (sg >> 1u);
+
+    MatAh ma0, ma1;
+    WY_LOAD_A_ROW_H(ma0, wy_t_h, row0, 0u, 8u)
+    if (row0 != 0u) {
+        WY_LOAD_A_ROW_H(ma1, wy_t_h, row0, 16u, 8u)
+    }
+
+    for (uint ci = 0u; ci < 4u; ci++) {
+        const uint cb = cb0 + ci;
+        const uint col0 = 16u * cb;
+        const uint c0_u2 = (cb << 2u) + (lane_col >> 2u);
+
+        const uvec2 kw0 = wy_kexp_h[lane_row * 32u + c0_u2];
+        const uvec2 kw1 = wy_kexp_h[(lane_row + 1u) * 32u + c0_u2];
+        const uvec2 vw0 = wy_pool[lane_row * 32u + c0_u2];
+        const uvec2 vw1 = wy_pool[(lane_row + 1u) * 32u + c0_u2];
+        MatBh mb_w, mb_u;
+        WY_UNPACK_B_H(mb_w, kw0, kw1)
+        WY_UNPACK_B_H(mb_u, vw0, vw1)
+        MatC aw = coopMatMulAdd(ma0, mb_w, MatC(0.0));
+        MatC au = coopMatMulAdd(ma0, mb_u, MatC(0.0));
+
+        if (row0 != 0u) {
+            const uvec2 kw2 = wy_kexp_h[(16u + lane_row) * 32u + c0_u2];
+            const uvec2 kw3 = wy_kexp_h[(17u + lane_row) * 32u + c0_u2];
+            const uvec2 vw2 = wy_pool[(16u + lane_row) * 32u + c0_u2];
+            const uvec2 vw3 = wy_pool[(17u + lane_row) * 32u + c0_u2];
+            WY_UNPACK_B_H(mb_w, kw2, kw3)
+            WY_UNPACK_B_H(mb_u, vw2, vw3)
+            aw = coopMatMulAdd(ma1, mb_w, aw);
+            au = coopMatMulAdd(ma1, mb_u, au);
+        }
+
+        [[unroll]] for (uint rh = 0u; rh < 2u; rh++) {
+            const uint t = row0 + lane_row + rh;
+            if (t < nt) {
+                const uint dst4 = (base + t * projection + col0 + lane_col) >> 2u;
+                F32x4(arg(3)).v[dst4] = vec4(aw[4u * rh], aw[4u * rh + 1u], aw[4u * rh + 2u], aw[4u * rh + 3u]);
+                F32x4(arg(2)).v[dst4] = vec4(au[4u * rh], au[4u * rh + 1u], au[4u * rh + 2u], au[4u * rh + 3u]);
+            }
+        }
+    }
+}
+#undef WY_H_REDUCE8
+#undef WY_UNPACK_B_H
+#undef WY_LOAD_A_ROW_H
+#undef WY_H_HI
+#undef WY_H_LO
+#undef MatBh
+#undef MatAh
+#undef KC
+#endif
+
 // glm53_kda_chunk_scan_nax: cooperative-matrix 16x16x16 FP16->FP32 variant of
 // glm53_kda_chunk_scan (10-bit mantissa vs BF16's 7-bit mantissa keeps prefill
 // error well within 1e-3, matching ColumnMajor [heads][value][key] state layout;
 // q/k are L2-normalized and exp(g), exp(g_last - g) lie in (0, 1]).
 // Grid: (128 / 16 = 8 value blocks, heads, 1), 128 threads (4 subgroups).
 // Subgroups 0..1 compute Wb * S_0 -> U = (t < nt) ? (Uv - Wb * S_0) : 0;
-// subgroups 2..3 compute q * S_0 in parallel, then add M_qk * U and store out;
-// all 4 subgroups decay S by per-key diag(exp(g_last)) and add k^T * U.
+// subgroups 2..3 compute q * S_0 in parallel, then overlap k staging (sg 0..1)
+// with o += M_qk * U and out store (sg 2..3); all 4 subgroups decay S by
+// vectorized per-key diag(exp(g_last)) and add k^T * U.
 // Buffers: 0 q (q exp(g)), 1 k (k exp(g_31 - g)), 2 Uv, 3 Wb, 4 scratch,
 // 5 state [heads][value][key], 6 out (pre-norm o). Params: 7 n_heads, 8 n_rows.
 #ifdef KERNEL_glm53_kda_chunk_scan_nax
@@ -3457,21 +3792,62 @@ void main() {
 #define NB 16u
 #define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-#define MatCh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define KDA_STORE_F16(c, dst, at, stride)                                               \
+#define KDA_H_LO(w) uint16BitsToFloat16(uint16_t(w))
+#define KDA_H_HI(w) uint16BitsToFloat16(uint16_t((w) >> 16u))
+#define KDA_STORE_S_H(c, row_base)                                                      \
     {                                                                                   \
-        MatCh mat_r;                                                                    \
-        [[unroll]] for (uint mat_e = 0u; mat_e < 8u; mat_e++) {                         \
-            mat_r[mat_e] = float16_t(c[mat_e]);                                         \
-        }                                                                               \
-        coopMatStore(mat_r, dst, at, stride, gl_CooperativeMatrixLayoutRowMajor);       \
+        const uint _sb = ((row_base) + lane_row) * 4u + (lane_col >> 2u);               \
+        kda_s_h[_sb] = uvec2(packHalf2x16(vec2((c)[0], (c)[1])),                        \
+                             packHalf2x16(vec2((c)[2], (c)[3])));                       \
+        kda_s_h[_sb + 4u] = uvec2(packHalf2x16(vec2((c)[4], (c)[5])),                   \
+                                  packHalf2x16(vec2((c)[6], (c)[7])));                  \
+    }
+#define KDA_LOAD_B_H(mb, arr, r0, stride_u2, c0_u2)                                     \
+    {                                                                                   \
+        const uvec2 _h0 = (arr)[((r0) + lane_row) * (stride_u2) + (c0_u2)];             \
+        const uvec2 _h1 = (arr)[((r0) + lane_row + 1u) * (stride_u2) + (c0_u2)];        \
+        (mb)[0] = KDA_H_LO(_h0.x); (mb)[1] = KDA_H_HI(_h0.x);                           \
+        (mb)[2] = KDA_H_LO(_h0.y); (mb)[3] = KDA_H_HI(_h0.y);                           \
+        (mb)[4] = KDA_H_LO(_h1.x); (mb)[5] = KDA_H_HI(_h1.x);                           \
+        (mb)[6] = KDA_H_LO(_h1.y); (mb)[7] = KDA_H_HI(_h1.y);                           \
+    }
+#define KDA_LOAD_A_ROW_H(ma, arr, r0, k0, stride_u2)                                    \
+    {                                                                                   \
+        const uint _ku2 = ((k0) >> 2u) + (a_half << 1u);                                \
+        const uint _ra0 = ((r0) + lane_row) * (stride_u2) + _ku2;                       \
+        const uint _ra1 = _ra0 + (stride_u2);                                           \
+        uvec2 _a00 = (arr)[_ra0];                                                       \
+        uvec2 _a01 = (arr)[_ra0 + 1u];                                                  \
+        uvec2 _a10 = (arr)[_ra1];                                                       \
+        uvec2 _a11 = (arr)[_ra1 + 1u];                                                  \
+        _a00 >>= a_odd16; _a01 >>= a_odd16;                                             \
+        _a10 >>= a_odd16; _a11 >>= a_odd16;                                             \
+        (ma)[0] = KDA_H_LO(_a00.x); (ma)[1] = KDA_H_LO(_a00.y);                         \
+        (ma)[2] = KDA_H_LO(_a01.x); (ma)[3] = KDA_H_LO(_a01.y);                         \
+        (ma)[4] = KDA_H_LO(_a10.x); (ma)[5] = KDA_H_LO(_a10.y);                         \
+        (ma)[6] = KDA_H_LO(_a11.x); (ma)[7] = KDA_H_LO(_a11.y);                         \
+    }
+#define KDA_LOAD_A_COL_H(ma, arr, r_col0, k0, stride_u2)                                \
+    {                                                                                   \
+        const uint _key0 = (r_col0) + lane_row;                                         \
+        const uint _ku2 = _key0 >> 2u;                                                  \
+        const bool _khi = (_key0 & 2u) != 0u;                                           \
+        const uint _tb = ((k0) + (a_half << 3u) + a_odd) * (stride_u2) + _ku2;          \
+        const uint _p0 = _khi ? (arr)[_tb].y : (arr)[_tb].x;                            \
+        const uint _p1 = _khi ? (arr)[_tb + 2u * (stride_u2)].y : (arr)[_tb + 2u * (stride_u2)].x; \
+        const uint _p2 = _khi ? (arr)[_tb + 4u * (stride_u2)].y : (arr)[_tb + 4u * (stride_u2)].x; \
+        const uint _p3 = _khi ? (arr)[_tb + 6u * (stride_u2)].y : (arr)[_tb + 6u * (stride_u2)].x; \
+        (ma)[0] = KDA_H_LO(_p0); (ma)[1] = KDA_H_LO(_p1);                               \
+        (ma)[2] = KDA_H_LO(_p2); (ma)[3] = KDA_H_LO(_p3);                               \
+        (ma)[4] = KDA_H_HI(_p0); (ma)[5] = KDA_H_HI(_p1);                               \
+        (ma)[6] = KDA_H_HI(_p2); (ma)[7] = KDA_H_HI(_p3);                               \
     }
 // Shared memory: 4 + 1 + 8 + 8 + 2 = 23 KB (<= 32 KB Apple GPU limit).
-shared float16_t kda_s_h[128u * NB];    // S_0 [key][value]
-shared float16_t kda_u_h[KC * NB];      // U [t][value]
-shared float16_t kda_tmp[KC * 128u];    // Wb, then k [t][key]
-shared float16_t kda_q_h[KC * 128u];    // q [t][key]
-shared float16_t kda_p_h[KC * KC];      // M_qk [t][s]
+shared uvec2 kda_s_h[128u * 4u];    // S_0 [key][value]
+shared uvec2 kda_u_h[KC * 4u];      // U [t][value]
+shared uvec2 kda_tmp[KC * 32u];     // Wb, then k [t][key]
+shared uvec2 kda_q_h[KC * 32u];     // q [t][key]
+shared uvec2 kda_p_h[KC * 8u];      // M_qk [t][s]
 void main() {
     const uint D = 128u;
     const uint n_heads = arg_u32(7);
@@ -3482,6 +3858,10 @@ void main() {
     const uint sg = gl_SubgroupID;
     const uint lane_row = mat_lane_row();
     const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+    const uint a_odd16 = 16u * a_odd;
+    const uint b_col4 = lane_col >> 2u;
     const uint srow0 = 32u * sg;
     const uint row0 = 16u * (sg & 1u);
     const uint projection = n_heads * D;
@@ -3491,45 +3871,36 @@ void main() {
     MatC S[2];
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         coopMatLoad(S[i], st.v, srow0 + 16u * i, D, gl_CooperativeMatrixLayoutColumnMajor);
-        KDA_STORE_F16(S[i], kda_s_h, (srow0 + 16u * i) * NB, NB)
+        KDA_STORE_S_H(S[i], srow0 + 16u * i)
     }
 
-    const float16_t z_f16 = float16_t(0.0);
     for (uint t0 = 0u; t0 < n_rows; t0 += KC) {
         const uint nt = min(KC, n_rows - t0);
         const uint base = t0 * projection + head * D;
         const uint scratch = ((t0 / KC) * n_heads + head) * (KC * KC + D);
 
-        // Cooperatively stage Wb -> kda_tmp, q -> kda_q_h, M_qk -> kda_p_h.
+        // Cooperatively stage Wb -> kda_tmp, q -> kda_q_h, M_qk -> kda_p_h as uvec2 (8 B stores).
         for (uint v = tid; v < KC * 32u; v += 128u) {
             const uint t = v >> 5u;
             const uint d4 = v & 31u;
-            const uint si = v * 4u;
             if (t < nt) {
                 const uint at = (base + t * projection) / 4u + d4;
-                const f16vec4 wb = f16vec4(F32x4(arg(3)).v[at]);
-                const f16vec4 qv = f16vec4(F32x4(arg(0)).v[at]);
-                kda_tmp[si + 0u] = wb.x; kda_tmp[si + 1u] = wb.y;
-                kda_tmp[si + 2u] = wb.z; kda_tmp[si + 3u] = wb.w;
-                kda_q_h[si + 0u] = qv.x; kda_q_h[si + 1u] = qv.y;
-                kda_q_h[si + 2u] = qv.z; kda_q_h[si + 3u] = qv.w;
+                const vec4 wb = F32x4(arg(3)).v[at];
+                const vec4 qv = F32x4(arg(0)).v[at];
+                kda_tmp[v] = uvec2(packHalf2x16(wb.xy), packHalf2x16(wb.zw));
+                kda_q_h[v] = uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
             } else {
-                kda_tmp[si + 0u] = z_f16; kda_tmp[si + 1u] = z_f16;
-                kda_tmp[si + 2u] = z_f16; kda_tmp[si + 3u] = z_f16;
-                kda_q_h[si + 0u] = z_f16; kda_q_h[si + 1u] = z_f16;
-                kda_q_h[si + 2u] = z_f16; kda_q_h[si + 3u] = z_f16;
+                kda_tmp[v] = uvec2(0u);
+                kda_q_h[v] = uvec2(0u);
             }
         }
         for (uint v = tid; v < KC * 8u; v += 128u) {
             const uint t = v >> 3u;
-            const uint si = v * 4u;
             if (t < nt) {
-                const f16vec4 pv = f16vec4(F32x4(arg(4)).v[scratch / 4u + v]);
-                kda_p_h[si + 0u] = pv.x; kda_p_h[si + 1u] = pv.y;
-                kda_p_h[si + 2u] = pv.z; kda_p_h[si + 3u] = pv.w;
+                const vec4 pv = F32x4(arg(4)).v[scratch / 4u + v];
+                kda_p_h[v] = uvec2(packHalf2x16(pv.xy), packHalf2x16(pv.zw));
             } else {
-                kda_p_h[si + 0u] = z_f16; kda_p_h[si + 1u] = z_f16;
-                kda_p_h[si + 2u] = z_f16; kda_p_h[si + 3u] = z_f16;
+                kda_p_h[v] = uvec2(0u);
             }
         }
         barrier();
@@ -3540,59 +3911,56 @@ void main() {
             for (uint k0 = 0u; k0 < D; k0 += 16u) {
                 MatAh ma;
                 MatBh mb;
-                coopMatLoad(ma, kda_tmp, row0 * D + k0, D, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, kda_s_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+                KDA_LOAD_A_ROW_H(ma, kda_tmp, row0, k0, 32u)
+                KDA_LOAD_B_H(mb, kda_s_h, k0, 4u, b_col4)
                 acc = coopMatMulAdd(ma, mb, acc);
             }
-            MatCh ut;
-            [[unroll]] for (uint rh = 0u; rh < 2u; rh++) {
-                const uint t = row0 + lane_row + rh;
-                if (t < nt) {
-                    const vec4 uv = F32x4(arg(2)).v[(base + t * projection + col0 + lane_col) / 4u];
-                    [[unroll]] for (uint cj = 0u; cj < 4u; cj++) {
-                        ut[4u * rh + cj] = float16_t(uv[cj] - acc[4u * rh + cj]);
-                    }
-                } else {
-                    [[unroll]] for (uint cj = 0u; cj < 4u; cj++) {
-                        ut[4u * rh + cj] = z_f16;
-                    }
-                }
+            const uint ub = (row0 + lane_row) * 4u + b_col4;
+            if (row0 + lane_row < nt) {
+                const vec4 uv0 = F32x4(arg(2)).v[(base + (row0 + lane_row) * projection + col0 + lane_col) / 4u];
+                const vec4 d0 = uv0 - vec4(acc[0], acc[1], acc[2], acc[3]);
+                kda_u_h[ub] = uvec2(packHalf2x16(d0.xy), packHalf2x16(d0.zw));
+            } else {
+                kda_u_h[ub] = uvec2(0u);
             }
-            coopMatStore(ut, kda_u_h, row0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+            if (row0 + lane_row + 1u < nt) {
+                const vec4 uv1 = F32x4(arg(2)).v[(base + (row0 + lane_row + 1u) * projection + col0 + lane_col) / 4u];
+                const vec4 d1 = uv1 - vec4(acc[4], acc[5], acc[6], acc[7]);
+                kda_u_h[ub + 4u] = uvec2(packHalf2x16(d1.xy), packHalf2x16(d1.zw));
+            } else {
+                kda_u_h[ub + 4u] = uvec2(0u);
+            }
         } else {
             for (uint k0 = 0u; k0 < D; k0 += 16u) {
                 MatAh ma;
                 MatBh mb;
-                coopMatLoad(ma, kda_q_h, row0 * D + k0, D, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, kda_s_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+                KDA_LOAD_A_ROW_H(ma, kda_q_h, row0, k0, 32u)
+                KDA_LOAD_B_H(mb, kda_s_h, k0, 4u, b_col4)
                 acc = coopMatMulAdd(ma, mb, acc);
             }
         }
         barrier();
 
-        // Reuse kda_tmp to stage k [t][key] for the state update while sg 2..3 finish o.
-        for (uint v = tid; v < KC * 32u; v += 128u) {
-            const uint t = v >> 5u;
-            const uint d4 = v & 31u;
-            const uint si = v * 4u;
-            if (t < nt) {
-                const uint at = (base + t * projection) / 4u + d4;
-                const f16vec4 kv = f16vec4(F32x4(arg(1)).v[at]);
-                kda_tmp[si + 0u] = kv.x; kda_tmp[si + 1u] = kv.y;
-                kda_tmp[si + 2u] = kv.z; kda_tmp[si + 3u] = kv.w;
-            } else {
-                kda_tmp[si + 0u] = z_f16; kda_tmp[si + 1u] = z_f16;
-                kda_tmp[si + 2u] = z_f16; kda_tmp[si + 3u] = z_f16;
+        // Phase 2A: overlap sg 0..1 staging k [t][key] -> kda_tmp (8 B stores)
+        // with sg 2..3 finishing o = q * S_0 + M_qk * U and storing out (t < nt).
+        if (sg < 2u) {
+            for (uint v = tid; v < KC * 32u; v += 64u) {
+                const uint t = v >> 5u;
+                const uint d4 = v & 31u;
+                if (t < nt) {
+                    const uint at = (base + t * projection) / 4u + d4;
+                    const vec4 kv = F32x4(arg(1)).v[at];
+                    kda_tmp[v] = uvec2(packHalf2x16(kv.xy), packHalf2x16(kv.zw));
+                } else {
+                    kda_tmp[v] = uvec2(0u);
+                }
             }
-        }
-
-        // Phase 2A: sg 2..3 finish o = q * S_0 + M_qk * U and store out (t < nt).
-        if (sg >= 2u) {
+        } else {
             for (uint k0 = 0u; k0 < KC; k0 += 16u) {
                 MatAh ma;
                 MatBh mb;
-                coopMatLoad(ma, kda_p_h, row0 * KC + k0, KC, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mb, kda_u_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+                KDA_LOAD_A_ROW_H(ma, kda_p_h, row0, k0, 8u)
+                KDA_LOAD_B_H(mb, kda_u_h, k0, 4u, b_col4)
                 acc = coopMatMulAdd(ma, mb, acc);
             }
             [[unroll]] for (uint rh = 0u; rh < 2u; rh++) {
@@ -3606,25 +3974,27 @@ void main() {
         barrier();
 
         // Phase 2B: S = diag(exp(g_last)) S_0 + (k exp(g_last - g))^T U.
+        // Vectorized F32x4 g_last loads (2 loads instead of 4 scalar loads per lane).
         [[unroll]] for (uint i = 0u; i < 2u; i++) {
-            const uint g_off = scratch + KC * KC + srow0 + 16u * i;
-            const float g0 = F32(arg(4)).v[g_off + lane_row];
-            const float g1 = F32(arg(4)).v[g_off + lane_row + 1u];
+            const uint g_off4 = (scratch + KC * KC + srow0 + 16u * i) >> 2u;
+            const vec4 gv = F32x4(arg(4)).v[g_off4 + (lane_row >> 2u)];
+            const float g0 = (lane_row & 2u) != 0u ? gv.z : gv.x;
+            const float g1 = (lane_row & 2u) != 0u ? gv.w : gv.y;
             [[unroll]] for (uint e = 0u; e < 4u; e++) S[i][e] *= g0;
             [[unroll]] for (uint e = 4u; e < 8u; e++) S[i][e] *= g1;
         }
         for (uint k0 = 0u; k0 < KC; k0 += 16u) {
             MatBh mb;
-            coopMatLoad(mb, kda_u_h, k0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+            KDA_LOAD_B_H(mb, kda_u_h, k0, 4u, b_col4)
             [[unroll]] for (uint i = 0u; i < 2u; i++) {
                 MatAh ma;
-                coopMatLoad(ma, kda_tmp, k0 * D + srow0 + 16u * i, D, gl_CooperativeMatrixLayoutColumnMajor);
+                KDA_LOAD_A_COL_H(ma, kda_tmp, srow0 + 16u * i, k0, 32u)
                 S[i] = coopMatMulAdd(ma, mb, S[i]);
             }
         }
         if (t0 + KC < n_rows) {
             [[unroll]] for (uint i = 0u; i < 2u; i++) {
-                KDA_STORE_F16(S[i], kda_s_h, (srow0 + 16u * i) * NB, NB)
+                KDA_STORE_S_H(S[i], srow0 + 16u * i)
             }
             barrier();
         }
@@ -3634,8 +4004,12 @@ void main() {
         coopMatStore(S[i], st.v, srow0 + 16u * i, D, gl_CooperativeMatrixLayoutColumnMajor);
     }
 }
-#undef KDA_STORE_F16
-#undef MatCh
+#undef KDA_LOAD_A_COL_H
+#undef KDA_LOAD_A_ROW_H
+#undef KDA_LOAD_B_H
+#undef KDA_STORE_S_H
+#undef KDA_H_HI
+#undef KDA_H_LO
 #undef MatBh
 #undef MatAh
 #undef KC

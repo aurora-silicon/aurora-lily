@@ -2983,6 +2983,24 @@ pub fn sgemm_moe_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
+/// Whether `sgemm_m8.comp`'s ping-pong double-buffered `32M x 64N x 32K`
+/// grouped 8x8x8 FP16 cooperative-matrix MoE kernel supports weights of `ty`.
+pub(crate) fn sgemm_moe_m8_t32_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "sgemm_moe_q8_0_m8_t32",
+        GgmlType::Q4K => "sgemm_moe_q4_k_m8_t32",
+        GgmlType::Q5K => "sgemm_moe_q5_k_m8_t32",
+        GgmlType::Q6K => "sgemm_moe_q6_k_m8_t32",
+        GgmlType::Iq4Nl => "sgemm_moe_iq4_nl_m8_t32",
+        GgmlType::Iq2Xxs => "sgemm_moe_iq2_xxs_m8_t32",
+        GgmlType::Iq2S => "sgemm_moe_iq2_s_m8_t32",
+        GgmlType::Iq1S => "sgemm_moe_iq1_s_m8_t32",
+        GgmlType::Q2K => "sgemm_moe_q2_k_m8_t32",
+        GgmlType::Q2_0 => "sgemm_moe_q2_0_m8_t32",
+        _ => return None,
+    })
+}
+
 /// Whether `sgemm_m8.comp`'s grouped 8x8x8 FP16 cooperative-matrix MoE kernel
 /// supports weights of `ty`.
 pub(crate) fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
@@ -3117,7 +3135,13 @@ pub fn moe_grouped_sgemm_slotted(
         "moe_grouped_sgemm requires H={h}, ff={ff} multiples of 64, 2*ff <= H, power-of-2 k_exp={k_exp}"
     );
     let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
-    let gu_m8 = can_m8.then(|| sgemm_moe_m8_name(gate_up.ty)).flatten();
+    let pingpong = can_m8 && crate::kernels::glm53::m8_pingpong_enabled();
+    let gu_m8 = can_m8
+        .then(|| {
+            if pingpong { sgemm_moe_m8_t32_name(gate_up.ty) } else { None }
+                .or_else(|| sgemm_moe_m8_name(gate_up.ty))
+        })
+        .flatten();
     let use_situ_f16 = can_m8
         && ctx.max_workgroup_invocations() >= 256
         && beta > 0.0
@@ -3128,7 +3152,12 @@ pub fn moe_grouped_sgemm_slotted(
     let dn_m8 = if use_situ_f16 {
         sgemm_moe_m8_x16_name(down.ty)
     } else {
-        can_m8.then(|| sgemm_moe_m8_name(down.ty)).flatten()
+        can_m8
+            .then(|| {
+                if pingpong { sgemm_moe_m8_t32_name(down.ty) } else { None }
+                    .or_else(|| sgemm_moe_m8_name(down.ty))
+            })
+            .flatten()
     };
     let gu_name = match gu_m8 {
         Some(name) => name,
@@ -3226,6 +3255,8 @@ pub fn moe_grouped_sgemm_slotted(
         )?;
         pass.memory_barrier()?;
     } else {
+        let (gu_tile_n, gu_threads) =
+            if gu_name.ends_with("_t32") { (64, 128) } else { (128, 256) };
         let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &p_gu,
@@ -3244,8 +3275,8 @@ pub fn moe_grouped_sgemm_slotted(
                 &u32_bytes(k_exp.trailing_zeros() as usize),
             ],
             Grid::Threadgroups {
-                groups: ((2 * ff).div_ceil(128), max_tiles, 1),
-                threadgroup: (256, 1, 1),
+                groups: ((2 * ff).div_ceil(gu_tile_n), max_tiles, 1),
+                threadgroup: (gu_threads, 1, 1),
             },
         )?;
         pass.memory_barrier()?;
@@ -3280,6 +3311,8 @@ pub fn moe_grouped_sgemm_slotted(
         pass.memory_barrier()?;
     }
 
+    let (dn_tile_n, dn_threads) =
+        if dn_name.ends_with("_t32") { (64, 128) } else { (128, 256) };
     let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_dn,
@@ -3293,8 +3326,8 @@ pub fn moe_grouped_sgemm_slotted(
         ],
         &[&u32_bytes(h), &u32_bytes(ff), &u32_bytes(down.row_bytes), &u32_bytes(0)],
         Grid::Threadgroups {
-            groups: (h.div_ceil(128), max_tiles, 1),
-            threadgroup: (256, 1, 1),
+            groups: (h.div_ceil(dn_tile_n), max_tiles, 1),
+            threadgroup: (dn_threads, 1, 1),
         },
     )?;
     pass.memory_barrier()?;
