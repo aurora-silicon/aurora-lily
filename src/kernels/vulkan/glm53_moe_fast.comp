@@ -49,11 +49,15 @@ void main() {
     const uint r0 = gl_WorkGroupID.x * (8u * MOE_DOWN_Q2K_R) + gl_SubgroupID * MOE_DOWN_Q2K_R;
     if (r0 >= H) return;
     const uint units = F / 64u;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint my_e = lane < used ? U32(arg(2)).v[i * used + lane] : 0u;
     float acc[MOE_DOWN_Q2K_R];
     [[unroll]] for (uint k = 0u; k < MOE_DOWN_Q2K_R; k++) acc[k] = 0.0;
     for (uint s = 0u; s < used; s++) {
         const uint slot = i * used + s;
-        const uint e = U32(arg(2)).v[slot];
+        // `s` is subgroup-uniform and all 32 lanes are active, so shuffling
+        // `my_e` eliminates repeated sel loads for used <= 32.
+        const uint e = used <= 32u ? subgroupShuffle(my_e, s) : U32(arg(2)).v[slot];
         const uint64_t X = arg(1) + 4u * uint64_t(slot) * F;
         uint64_t row[MOE_DOWN_Q2K_R];
         [[unroll]] for (uint k = 0u; k < MOE_DOWN_Q2K_R; k++) {
@@ -62,17 +66,22 @@ void main() {
             const uint rr = min(r0 + k, H - 1u);
             row[k] = arg(0) + (uint64_t(e) * H + rr) * row_bytes;
         }
-        for (uint u = gl_SubgroupInvocationID; u < units; u += 32u) {
+        for (uint u = lane; u < units; u += 32u) {
             const uint b = u >> 2u, h = (u >> 1u) & 1u, c = u & 1u;
             const uint xi = 64u * b + 32u * h + 4u * c;
             const uint qw_idx = 1u + 2u * h + c;
             uvec4 qw[MOE_DOWN_Q2K_R];
+            uint dd[MOE_DOWN_Q2K_R];
+            uvec2 sw[MOE_DOWN_Q2K_R];
             [[unroll]] for (uint k = 0u; k < MOE_DOWN_Q2K_R; k++) {
-                qw[k] = U32x4(row[k] + 84u * b).v[qw_idx];
+                const uint64_t blk = row[k] + 84u * b;
+                qw[k] = U32x4(blk).v[qw_idx];
+                dd[k] = U32(blk).v[20];
+                sw[k] = U32x2(blk).v[h];
             }
-            float sq[MOE_DOWN_Q2K_R][4];
+            vec4 sq[MOE_DOWN_Q2K_R];
             [[unroll]] for (uint k = 0u; k < MOE_DOWN_Q2K_R; k++) {
-                [[unroll]] for (uint j = 0u; j < 4u; j++) sq[k][j] = 0.0;
+                sq[k] = vec4(0.0);
             }
             vec4 xs = vec4(0.0);
             [[unroll]] for (uint w = 0u; w < 4u; w++) {
@@ -83,22 +92,23 @@ void main() {
                 [[unroll]] for (uint j = 0u; j < 4u; j++) {
                     xs[j] += (xj[j].x + xj[j].y) + (xj[j].z + xj[j].w);
                     [[unroll]] for (uint k = 0u; k < MOE_DOWN_Q2K_R; k++) {
-                        const uint word = qw[k][w];
-                        [[unroll]] for (uint n = 0u; n < 4u; n++) {
-                            sq[k][j] += float((word >> (8u * n + 2u * j)) & 3u) * xj[j][n];
-                        }
+                        // Dual-rate biased-FP16 2-bit decode (0x6400 | q - 1024.0
+                        // is exact for q in 0..3), accumulated in n = 0..3 order
+                        // to remain bit-identical to glm53_moe_down_q2_k (r1).
+                        const uint qsh = qw[k][w] >> (2u * j);
+                        const f16vec2 qe = uint16BitsToFloat16(unpack16(0x64006400u | (qsh & 0x00030003u))) - f16vec2(1024.0);
+                        const f16vec2 qo = uint16BitsToFloat16(unpack16(0x64006400u | ((qsh >> 8u) & 0x00030003u))) - f16vec2(1024.0);
+                        sq[k][j] += float(qe.x) * xj[j].x;
+                        sq[k][j] += float(qo.x) * xj[j].y;
+                        sq[k][j] += float(qe.y) * xj[j].z;
+                        sq[k][j] += float(qo.y) * xj[j].w;
                     }
                 }
             }
-            // Load d, dmin, and scale words after the w loop to avoid keeping
-            // them live alongside qw/sq; they share the Q2_K block cache line.
             [[unroll]] for (uint k = 0u; k < MOE_DOWN_Q2K_R; k++) {
-                const uint64_t blk = row[k] + 84u * b;
-                const uint dd = U32(blk).v[20];
-                const float d = glm53_h2f(dd & 0xffffu), dmin = glm53_h2f(dd >> 16u);
-                const uvec2 sw = U32x2(blk).v[h];
+                const float d = glm53_h2f(dd[k] & 0xffffu), dmin = glm53_h2f(dd[k] >> 16u);
                 [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                    const uint sc = (sw[j >> 1u] >> (8u * (c + 2u * (j & 1u)))) & 0xffu;
+                    const uint sc = (sw[k][j >> 1u] >> (8u * (c + 2u * (j & 1u)))) & 0xffu;
                     acc[k] += d * float(sc & 0xfu) * sq[k][j] - dmin * float(sc >> 4u) * xs[j];
                 }
             }
@@ -168,7 +178,11 @@ float glm53_iq2_xxs_xh_subdot(
 ) {
     const uint gi = (aux0 >> (8u * l)) & 0xffu;
     const uint si = (aux1 >> (7u * l)) & 127u;
-    const uvec4 g = glm53_iq2xxs_grid_h[gi] ^ glm53_iq2xxs_signs_h[si];
+    // GLM53_SIGN_ALU: eliminates 2 KiB global signs_h table load while
+    // producing bit-identical f16 sign masks for all si in 0..127.
+    const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+    const uvec4 sg = (uvec4(qb) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+    const uvec4 g = glm53_iq2xxs_grid_h[gi] ^ sg;
     const vec2 p0 = unpackHalf2x16(g.x), p1 = unpackHalf2x16(g.y);
     const vec2 p2 = unpackHalf2x16(g.z), p3 = unpackHalf2x16(g.w);
     precise float e = ((p0.x * a0.x + p0.y * a0.y) + (p1.x * a1.x + p1.y * a1.y))

@@ -722,15 +722,32 @@ float g4_q5k_dot_q8(uint64_t row, uint t, uvec4 x0, uvec4 x1, vec2 dsx) {
     const uvec4 qb = U32x4(b + 64u + (j >> 1u) * 32u).v[0];
     const uvec4 ha = U32x4(b + 16u).v[0];
     const uvec4 hb = U32x4(b + 32u).v[0];
-    int isum = 0;
+    // Packed 2-byte-per-32-bit-multiply int8 dot product (exact match to
+    // gemma4_q8x.comp:116-148): shifts activations unsigned (q + 128 <= 255)
+    // and pairs swapped 5-bit codes so each 32-bit multiply accumulates two
+    // byte products in bits 16..31 without carry from bits 0..15.
+    uint ce[8], co[8];
+    uint cs = 0u;
     [[unroll]] for (uint c = 0u; c < 8u; c++) {
         const uint word = (c < 4u ? qa[c] : qb[c - 4u]) >> shift;
         const uint hw = (c < 4u ? ha[c] : hb[c - 4u]) >> j;
         const uint c4 = (word & 0x0f0f0f0fu) | ((hw & 0x01010101u) << 4u);
-        const uint xw = c < 4u ? x0[c] : x1[c - 4u];
-        [[unroll]] for (uint k = 0u; k < 4u; k++) {
-            isum += int((c4 >> (8u * k)) & 0xffu) * (int(xw << (24u - 8u * k)) >> 24);
+        cs += c4;
+        const uint r = (c4 << 16u) | (c4 >> 16u);
+        ce[c] = r & 0x00ff00ffu;
+        co[c] = (r >> 8u) & 0x00ff00ffu;
+    }
+    cs = (cs & 0x00ff00ffu) + ((cs >> 8u) & 0x00ff00ffu);
+    const int csum = int((cs & 0xffffu) + (cs >> 16u));
+    int isum = -128 * csum;
+    [[unroll]] for (uint c = 0u; c < 8u; c += 2u) {
+        uint part = 0u;
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint xw = (c + h < 4u ? x0[c + h] : x1[c + h - 4u]) ^ 0x80808080u;
+            part += ce[c + h] * (xw & 0x00ff00ffu);
+            part += co[c + h] * ((xw >> 8u) & 0x00ff00ffu);
         }
+        isum += int(part >> 16u);
     }
     const float scale = glm53_h2f(hd.x & 0xffffu) * float(sc);
     const float minv = glm53_h2f(hd.x >> 16u) * float(mn);
@@ -778,6 +795,38 @@ void main() {
     const uint used = arg_u32(G4_MP(7u));
     const uint slot = gl_WorkGroupID.y;
     const uint i = slot / used;
+#if defined(KERNEL_gemma4_moe_gate_up_q5_k) && defined(G4_Q8X)
+    // r2: reuse each task's int8 x0/x1/dsx across 2 (gate, up) pairs (4 rows).
+    const uint r0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (r0 >= F) return;
+    const uint r1 = min(r0 + 1u, F - 1u);
+    const uint e = U32(arg(2)).v[slot];
+    const uint64_t up_off = uint64_t(F) * row_bytes;
+    const uint64_t g0 = arg(0) + (uint64_t(e) * 2u * F + r0) * row_bytes;
+    const uint64_t u0 = g0 + up_off;
+    const uint64_t g1 = arg(0) + (uint64_t(e) * 2u * F + r1) * row_bytes;
+    const uint64_t u1 = g1 + up_off;
+    const uint tasks = K / GLM53_TASK;
+    float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
+        const uint64_t C = arg(4) + uint64_t(i) * K + 32u * t;
+        const uvec4 x0 = U32x4(C).v[0], x1 = U32x4(C + 16u).v[0];
+        const uint at = 2u * (i * tasks + t);
+        const vec2 dsx = vec2(F32(arg(5)).v[at], F32(arg(5)).v[at + 1u]);
+        ag0 += g4_q5k_dot_q8(g0, t, x0, x1, dsx);
+        au0 += g4_q5k_dot_q8(u0, t, x0, x1, dsx);
+        ag1 += g4_q5k_dot_q8(g1, t, x0, x1, dsx);
+        au1 += g4_q5k_dot_q8(u1, t, x0, x1, dsx);
+    }
+    ag0 = subgroupAdd(ag0);
+    au0 = subgroupAdd(au0);
+    ag1 = subgroupAdd(ag1);
+    au1 = subgroupAdd(au1);
+    if (gl_SubgroupInvocationID == 0u) {
+        F32(arg(3)).v[slot * F + r0] = gemma4_gelu(ag0) * au0;
+        if (r0 + 1u < F) F32(arg(3)).v[slot * F + r0 + 1u] = gemma4_gelu(ag1) * au1;
+    }
+#else
     const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (r >= F) return;
     const uint e = U32(arg(2)).v[slot];
@@ -787,14 +836,7 @@ void main() {
     const uint tasks = K / GLM53_TASK;
     float ag = 0.0, au = 0.0;
     for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
-#if defined(KERNEL_gemma4_moe_gate_up_q5_k) && defined(G4_Q8X)
-        const uint64_t C = arg(4) + uint64_t(i) * K + 32u * t;
-        const uvec4 x0 = U32x4(C).v[0], x1 = U32x4(C + 16u).v[0];
-        const uint at = 2u * (i * tasks + t);
-        const vec2 dsx = vec2(F32(arg(5)).v[at], F32(arg(5)).v[at + 1u]);
-        ag += g4_q5k_dot_q8(gate, t, x0, x1, dsx);
-        au += g4_q5k_dot_q8(up, t, x0, x1, dsx);
-#elif defined(KERNEL_gemma4_moe_gate_up_q5_k)
+#if defined(KERNEL_gemma4_moe_gate_up_q5_k)
         vec4 xv[8];
         [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(X).v[8u * t + q];
         float sx = 0.0;
@@ -830,6 +872,7 @@ void main() {
             uint16_t(g4_half(v));
 #endif
     }
+#endif
 }
 #endif
 
@@ -867,8 +910,49 @@ void main() {
     const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (r >= H) return;
     const uint tasks = F / GLM53_TASK;
+    const uint lane = gl_SubgroupInvocationID;
     float acc = 0.0;
-    for (uint u = gl_SubgroupInvocationID; u < used * tasks; u += 32u) {
+#ifdef KERNEL_gemma4_moe_down_q8_0
+    if (tasks > 0u) {
+        // Direct biased-FP16 Q8_0 decode (0x6400 | (q ^ 0x80) - 1152.0 is exact
+        // for every int8 in -128..127), factoring d out of the 32-elem vec4 sum
+        // with flattened (slot, block) traversal and division-free increment.
+        uint s = lane / tasks;
+        uint t = lane - s * tasks;
+        const uint total = used * tasks;
+        for (uint u = lane; u < total; u += 32u) {
+            const uint slot = i * used + s;
+            const uint e = U32(arg(2)).v[slot];
+            const float we = F32(arg(3)).v[slot];
+            const uint64_t b = arg(0) + (uint64_t(e) * H + r) * row_bytes + uint64_t(t) * 34u;
+            const uint64_t x = arg(1) + 4u * (uint64_t(slot) * F + t * GLM53_TASK);
+            const float d = glm53_h2f(uint(U16(b).v[0]));
+            const u16vec4 qv0 = GlmU16x4(b + 2u).v[0];
+            const u16vec4 qv1 = GlmU16x4(b + 10u).v[0];
+            const u16vec4 qv2 = GlmU16x4(b + 18u).v[0];
+            const u16vec4 qv3 = GlmU16x4(b + 26u).v[0];
+            const u16vec4 qvs[4] = u16vec4[4](qv0, qv1, qv2, qv3);
+            vec4 sum = vec4(0.0);
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                const uint pw0 = (uint(qvs[g].x) | (uint(qvs[g].y) << 16u)) ^ 0x80808080u;
+                const uint pw1 = (uint(qvs[g].z) | (uint(qvs[g].w) << 16u)) ^ 0x80808080u;
+                const f16vec2 e0 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 o0 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 e1 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 o1 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                sum = fma(vec4(float(e0.x), float(o0.x), float(e0.y), float(o0.y)), F32x4(x).v[2u * g], sum);
+                sum = fma(vec4(float(e1.x), float(o1.x), float(e1.y), float(o1.y)), F32x4(x).v[2u * g + 1u], sum);
+            }
+            acc = fma(we * d, (sum.x + sum.y) + (sum.z + sum.w), acc);
+            t += 32u;
+            while (t >= tasks) {
+                t -= tasks;
+                s += 1u;
+            }
+        }
+    }
+#else
+    for (uint u = lane; u < used * tasks; u += 32u) {
         const uint s = u / tasks, t = u - s * tasks;
         const uint slot = i * used + s;
         const uint e = U32(arg(2)).v[slot];
@@ -877,8 +961,9 @@ void main() {
         glm53_decode(DOWN_TYPE, row, t, w);
         acc += F32(arg(3)).v[slot] * glm53_task_dot(w, arg(1) + 4u * (uint64_t(slot) * F + t * GLM53_TASK));
     }
+#endif
     acc = subgroupAdd(acc);
-    if (gl_SubgroupInvocationID == 0u) F32(arg(4)).v[i * H + r] = acc;
+    if (lane == 0u) F32(arg(4)).v[i * H + r] = acc;
 }
 #endif
 
