@@ -20,7 +20,7 @@ pub mod gdn;
 pub mod gemm;
 pub mod gemma4;
 pub mod glm53;
-mod grouped_moe;
+pub(crate) mod grouped_moe;
 pub mod hc;
 pub mod inkling2;
 pub(crate) mod linear;

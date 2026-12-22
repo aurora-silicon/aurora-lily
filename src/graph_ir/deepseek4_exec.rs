@@ -52,7 +52,7 @@ use crate::kernels::glm53::{
     self as k, GemmLayout, GemvLayout, GemvMode, MoeGroupScratch, MoeTiles, QWeight,
 };
 use crate::kernels::inkling2;
-use crate::kernels::projection::{gemv_with_chunked, row_chunks};
+use crate::kernels::projection::{ProjectionRows, gemv_with_chunked, row_chunks};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
     sample_f32, samples,
@@ -3276,8 +3276,123 @@ impl Ds4GraphExec {
         pass.memory_barrier()
     }
 
-    /// Converts `m * width` F32 values in `x` to BF16 in `xb` for prompt runs.
+    /// [`Self::proj_b`], routing dense F32-I/O prompt runs (`Q8_0`, `Q4_K`,
+    /// `Q5_K`, `Q6_K`) through `ProjectionRows::project_with_scratch` onto
+    /// 2x INT8 NAX while reusing `scratch` and keeping `F16` / non-INT8 /
+    /// small-`m` fallbacks intact.
     #[allow(clippy::too_many_arguments)]
+    fn proj_b_scratch(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+        m: usize,
+        exact_rows: usize,
+    ) -> Result<()> {
+        if sets.is_empty() {
+            return Ok(());
+        }
+        if m <= exact_rows {
+            return self.proj_b(ctx, pass, sets, x, None, m, exact_rows);
+        }
+        let policy = ProjectionRows { len: m, gemv_limit: exact_rows };
+        #[cfg(target_os = "linux")]
+        {
+            if policy.can_use_i8_q8_0(ctx, sets, x, scratch)
+                || policy.can_use_i8_q4_k_repacked(ctx, sets, x, scratch)
+                || policy.can_use_i8_kquant_raw(ctx, sets, x, scratch)
+            {
+                return policy.project_with_scratch(
+                    ctx,
+                    pass,
+                    scratch,
+                    x,
+                    sets,
+                    GemvMode::R2,
+                );
+            }
+            if sets.iter().any(|(w, _)| {
+                matches!(
+                    w.ty,
+                    GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
+                )
+            }) {
+                let mut q8: Vec<(&QWeight, &Tensor)> = Vec::new();
+                let mut kq: Vec<(&QWeight, &Tensor)> = Vec::new();
+                let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
+                for &pair in sets {
+                    match pair.0.ty {
+                        GgmlType::Q8_0 => q8.push(pair),
+                        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => kq.push(pair),
+                        _ => rest.push(pair),
+                    }
+                }
+                let q8_ok = !q8.is_empty() && policy.can_use_i8_q8_0(ctx, &q8, x, scratch);
+                let kq_ok = !kq.is_empty()
+                    && (policy.can_use_i8_q4_k_repacked(ctx, &kq, x, scratch)
+                        || policy.can_use_i8_kquant_raw(ctx, &kq, x, scratch));
+                if !q8_ok {
+                    rest.extend(q8.drain(..));
+                }
+                if !kq_ok {
+                    rest.extend(kq.drain(..));
+                }
+                if q8_ok || kq_ok {
+                    let mut scratch_dirty = false;
+                    if q8_ok {
+                        policy.project_with_scratch(
+                            ctx,
+                            pass,
+                            scratch,
+                            x,
+                            &q8,
+                            GemvMode::R2,
+                        )?;
+                        scratch_dirty = true;
+                    }
+                    if kq_ok {
+                        if scratch_dirty {
+                            pass.memory_barrier()?;
+                        }
+                        policy.project_with_scratch(
+                            ctx,
+                            pass,
+                            scratch,
+                            x,
+                            &kq,
+                            GemvMode::R2,
+                        )?;
+                        scratch_dirty = true;
+                    }
+                    if !rest.is_empty() {
+                        let needs_bf16 =
+                            rest.iter().any(|(w, _)| k::gemm_bx_with_takes(w));
+                        let xb = if needs_bf16 {
+                            if scratch_dirty {
+                                pass.memory_barrier()?;
+                            }
+                            k::to_bf16(ctx, pass, x, scratch, m * rest[0].0.cols)?;
+                            pass.memory_barrier()?;
+                            Some(scratch)
+                        } else {
+                            None
+                        };
+                        self.proj_b(ctx, pass, &rest, x, xb, m, exact_rows)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let _ = policy;
+        k::to_bf16(ctx, pass, x, scratch, m * sets[0].0.cols)?;
+        pass.memory_barrier()?;
+        self.proj_b(ctx, pass, sets, x, Some(scratch), m, exact_rows)
+    }
+
+    /// Converts `m * width` F32 values in `x` to BF16 in `xb` for prompt runs.
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn bf16_copy<'a>(
         &self,
         ctx: &MetalContext,
@@ -3315,45 +3430,24 @@ impl Ds4GraphExec {
         let exact = sc.verify_rows;
 
         // Level 1: projections of xn.
-        let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden, exact)?;
-        self.proj_b(
-            ctx,
-            pass,
-            &[(&l.q_a, &sc.qr), (&l.kv, &sc.kv)],
-            &sc.xn,
-            xb,
-            m,
-            exact,
-        )?;
+        let mut sets = vec![(&l.q_a, &sc.qr), (&l.kv, &sc.kv)];
         match (&l.comp, &l.indexer) {
-            (Some(c), Some(ix)) => self.proj_b(
-                ctx,
-                pass,
-                &[
-                    (&c.kv, b.ckv),
-                    (&c.gate, b.csc),
-                    (&ix.comp.kv, b.ikv),
-                    (&ix.comp.gate, b.isc),
-                ],
-                &sc.xn,
-                xb,
-                m,
-                exact,
-            )?,
-            (Some(c), None) => self.proj_b(
-                ctx,
-                pass,
-                &[(&c.kv, b.ckv), (&c.gate, b.csc)],
-                &sc.xn,
-                xb,
-                m,
-                exact,
-            )?,
+            (Some(c), Some(ix)) => {
+                sets.push((&c.kv, b.ckv));
+                sets.push((&c.gate, b.csc));
+                sets.push((&ix.comp.kv, b.ikv));
+                sets.push((&ix.comp.gate, b.isc));
+            }
+            (Some(c), None) => {
+                sets.push((&c.kv, b.ckv));
+                sets.push((&c.gate, b.csc));
+            }
             _ => {}
         }
         if let Some(ix) = &l.indexer {
-            self.proj_b(ctx, pass, &[(&ix.proj, &sc.iw)], &sc.xn, xb, m, exact)?;
+            sets.push((&ix.proj, &sc.iw));
         }
+        self.proj_b_scratch(ctx, pass, &sets, &sc.xn, &sc.xb, m, exact)?;
         pass.memory_barrier()?;
 
         // Level 2: norms and compressor pools.
@@ -3399,15 +3493,15 @@ impl Ds4GraphExec {
         pass.memory_barrier()?;
 
         // Level 3: queries, KV store, compressor rings.
-        let qrb = self.bf16_copy(ctx, pass, &sc.qr, &sc.qrb, m, cfg.q_lora, exact)?;
-        self.proj_b(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, qrb, m, exact)?;
+        let mut q_sets = vec![(&l.q_b, &sc.q)];
         let selected = |erun: &ExecRun<'_>| {
             l.indexer.is_some() && (erun.state.pos + erun.len) / 4 > TOP_K
         };
         let sparse = layout.runs.iter().any(selected);
         if let (true, Some(ix)) = (sparse, &l.indexer) {
-            self.proj_b(ctx, pass, &[(&ix.q_b, &sc.iq)], &sc.qr, qrb, m, exact)?;
+            q_sets.push((&ix.q_b, &sc.iq));
         }
+        self.proj_b_scratch(ctx, pass, &q_sets, &sc.qr, &sc.qrb, m, exact)?;
         for erun in &layout.runs {
             let run = erun.to_rows_run();
             let st = run.state;
@@ -3640,16 +3734,15 @@ impl Ds4GraphExec {
             )?;
         }
         pass.memory_barrier()?;
-        let lb = self.bf16_copy(
+        self.proj_b_scratch(
             ctx,
             pass,
+            &[(&l.out_b, &sc.attn_out)],
             &sc.low,
             &sc.lowb,
             m,
-            cfg.o_groups * cfg.o_lora,
             exact,
         )?;
-        self.proj_b(ctx, pass, &[(&l.out_b, &sc.attn_out)], &sc.low, lb, m, exact)?;
         pass.memory_barrier()
     }
 
@@ -3668,18 +3761,20 @@ impl Ds4GraphExec {
         let exact = sc.verify_rows;
         let lim = cfg.swiglu_limit;
         let used = cfg.n_expert_used;
-        let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden, exact)?;
         let xh = m <= exact && l.gate.mlx.is_none() && l.gate.ty == GgmlType::Iq2Xxs;
         if xh {
             d::x_f16_iq2(ctx, pass, &sc.xn, &sc.xh, m, cfg.hidden)?;
         }
-        self.proj_b(ctx, pass, &[(&l.router, &sc.rlogits)], &sc.xn, xb, m, exact)?;
-        self.proj_b(
+        self.proj_b_scratch(
             ctx,
             pass,
-            &[(&l.sh_gate, &sc.fg), (&l.sh_up, &sc.fu)],
+            &[
+                (&l.router, &sc.rlogits),
+                (&l.sh_gate, &sc.fg),
+                (&l.sh_up, &sc.fu),
+            ],
             &sc.xn,
-            xb,
+            &sc.xb,
             m,
             exact,
         )?;
@@ -3708,17 +3803,12 @@ impl Ds4GraphExec {
             && l.up.ty == GgmlType::Mxfp4
             && l.down.ty == GgmlType::Mxfp4;
         if is_mxfp4_moe {
-            let fb = if m > exact {
-                self.bf16_copy(ctx, pass, &sc.fmid, &sc.fmidb, m, cfg.ff_expert, exact)?
-            } else {
-                None
-            };
-            self.proj_b(
+            self.proj_b_scratch(
                 ctx,
                 pass,
                 &[(&l.sh_down, &sc.ffn_out)],
                 &sc.fmid,
-                fb,
+                &sc.fmidb,
                 m,
                 exact,
             )?;
@@ -3777,21 +3867,12 @@ impl Ds4GraphExec {
         }
 
         if m > exact {
-            let fb = self.bf16_copy(
-                ctx,
-                pass,
-                &sc.fmid,
-                &sc.fmidb,
-                m,
-                cfg.ff_expert,
-                exact,
-            )?;
-            self.proj_b(
+            self.proj_b_scratch(
                 ctx,
                 pass,
                 &[(&l.sh_down, &sc.ffn_out)],
                 &sc.fmid,
-                fb,
+                &sc.fmidb,
                 m,
                 exact,
             )?;
@@ -3834,7 +3915,8 @@ impl Ds4GraphExec {
                 }
                 return Ok(());
             }
-            k::moe_grouped_tiles(
+            let act_i8 = sc.moe_i8_act.as_ref().unwrap_or(&sc.moe_group.g);
+            let ran_i8 = crate::kernels::grouped_moe::moe_grouped_q2_k_i8(
                 ctx,
                 pass,
                 &l.gate,
@@ -3847,12 +3929,34 @@ impl Ds4GraphExec {
                 &sc.rw,
                 &sc.ffn_out,
                 &sc.moe_group,
+                act_i8,
                 m,
                 used,
                 cfg.n_expert,
                 lim,
-                MoeTiles::R64,
+                0,
             )?;
+            if !ran_i8 {
+                k::moe_grouped_tiles(
+                    ctx,
+                    pass,
+                    &l.gate,
+                    &l.up,
+                    &l.down,
+                    cfg.ff_expert,
+                    cfg.hidden,
+                    &sc.xn,
+                    &sc.rsel,
+                    &sc.rw,
+                    &sc.ffn_out,
+                    &sc.moe_group,
+                    m,
+                    used,
+                    cfg.n_expert,
+                    lim,
+                    MoeTiles::R64,
+                )?;
+            }
             return pass.memory_barrier();
         }
 
@@ -4391,6 +4495,7 @@ pub(crate) struct Ds4GraphScratch {
     rw: Tensor,
     moe_mid: Tensor,
     moe_group: MoeGroupScratch,
+    moe_i8_act: Option<Tensor>,
     opre: Tensor,
     hidden: Tensor,
     hidden_norm: Tensor,
@@ -4422,6 +4527,23 @@ impl Ds4GraphScratch {
         )?;
         if let Some(ds) = &exec.dspark {
             sc.ds = Some(ds.new_scratch(ctx, &exec.cfg)?);
+        }
+        let need_moe_i8 = !separate
+            && ctx.matrix16_int8()
+            && crate::kernels::moe_dispatch::int8_moe_gguf_enabled(
+                crate::kernels::linear::GpuCaps::from_ctx(ctx),
+            )
+            && exec
+                .layers
+                .iter()
+                .any(|l| l.down.ty == GgmlType::Q2K && l.down.mlx.is_none());
+        if need_moe_i8
+            && let Some(bytes) = crate::kernels::grouped_moe::moe_i8_g16_bytes(
+                PREFILL_CHUNK * exec.cfg.n_expert_used,
+                exec.cfg.ff_expert,
+            )
+        {
+            sc.moe_i8_act = Some(Tensor::zeros(ctx, &[bytes], DType::I8)?);
         }
         Ok((sc, core))
     }
@@ -4495,6 +4617,7 @@ impl Ds4GraphScratch {
                 (cfg.n_expert_used, cfg.n_expert, cfg.ff_expert, cfg.hidden),
                 separate,
             )?,
+            moe_i8_act: None,
             opre: f(m * cfg.n_hc)?,
             hidden: f(m * cfg.hidden)?,
             hidden_norm: f(m * cfg.hidden)?,
