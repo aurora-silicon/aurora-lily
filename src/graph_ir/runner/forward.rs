@@ -2061,6 +2061,7 @@ pub(super) fn qweight_route(
             #[cfg(target_os = "linux")]
             {
                 if q.ty == GgmlType::Q4K
+                    && q.layout == glm53::QWeightLayout::RowMajor
                     && qwen_gguf::i8_q4k_dense_enabled(ctx)
                     && q.cols.is_multiple_of(256)
                     && q.t.binding().1.is_multiple_of(2)
@@ -2441,8 +2442,11 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
             && ctx.matrix_units()
             && m > qwen_gguf::GEMV_MAX_ROWS_CMAT
         {
-            let all_q4k = gw.parts.iter().zip(out_tensors).all(|(part, dst)| {
-                qweight_route(
+            let mut q4k_sets: Vec<(&[QWeight], &Tensor)> = Vec::new();
+            let mut q8_sets: Vec<(&[QWeight], &Tensor)> = Vec::new();
+            let mut other_parts: Vec<(&QWeight, &Tensor)> = Vec::new();
+            for (part, dst) in gw.parts.iter().zip(out_tensors) {
+                match qweight_route(
                     ctx,
                     part,
                     inp,
@@ -2450,43 +2454,60 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
                     dst.dtype(),
                     scratch_bytes,
                     f32_scratch_elems,
-                ) == Some(GgufRoute::I8Q4k)
-            });
-            let all_q8_0 = !all_q4k
-                && gw.parts.iter().zip(out_tensors).all(|(part, dst)| {
-                    qweight_route(
-                        ctx,
-                        part,
-                        inp,
-                        m,
-                        dst.dtype(),
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ) == Some(GgufRoute::I8Q8_0)
-                });
-            if all_q4k || all_q8_0 {
-                let sets: Vec<(&[QWeight], &Tensor)> = gw
-                    .parts
-                    .iter()
-                    .zip(out_tensors)
-                    .map(|(part, dst)| (std::slice::from_ref(part), dst))
-                    .collect();
-                if all_q4k {
+                ) {
+                    Some(GgufRoute::I8Q4k) => {
+                        q4k_sets.push((std::slice::from_ref(part), dst));
+                    }
+                    Some(GgufRoute::I8Q8_0) => {
+                        q8_sets.push((std::slice::from_ref(part), dst));
+                    }
+                    _ => other_parts.push((part, dst)),
+                }
+            }
+            if !q4k_sets.is_empty() || !q8_sets.is_empty() {
+                if !q4k_sets.is_empty() {
                     qwen_gguf::gemm_q4_k_i8_sets(
                         ctx,
                         p,
                         inp,
-                        &sets,
+                        &q4k_sets,
                         &exec.dequant_scratch,
                     )?;
-                } else {
+                    if !q8_sets.is_empty() || !other_parts.is_empty() {
+                        p.level_barrier(&[&exec.dequant_scratch])?;
+                    }
+                }
+                if !q8_sets.is_empty() {
                     qwen_gguf::gemm_q8_0_i8_sets(
                         ctx,
                         p,
                         inp,
-                        &sets,
+                        &q8_sets,
                         &exec.dequant_scratch,
                     )?;
+                    if !other_parts.is_empty() {
+                        p.level_barrier(&[&exec.dequant_scratch])?;
+                    }
+                }
+                let last_idx = other_parts.len().saturating_sub(1);
+                for (i, &(part, dst)) in other_parts.iter().enumerate() {
+                    let route = dispatch_qweight(
+                        ctx,
+                        p,
+                        part,
+                        inp,
+                        dst,
+                        m,
+                        &exec.dequant_scratch,
+                        &exec.f32_gemm_scratch,
+                    )?;
+                    if i < last_idx {
+                        if route_uses_f32_scratch(route) {
+                            p.level_barrier(&[dst, &exec.f32_gemm_scratch])?;
+                        } else if route_uses_dequant_scratch(route) {
+                            p.level_barrier(&[dst, &exec.dequant_scratch])?;
+                        }
+                    }
                 }
                 true
             } else {
@@ -2549,7 +2570,7 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
                     if route_uses_f32_scratch(route) {
                         p.level_barrier(&[dst, &exec.f32_gemm_scratch])?;
                     } else if route_uses_dequant_scratch(route) {
-                        p.level_barrier(&[dst])?;
+                        p.level_barrier(&[dst, &exec.dequant_scratch])?;
                     }
                 }
             }
