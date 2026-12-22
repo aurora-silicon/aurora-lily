@@ -2,7 +2,59 @@
 // Inkling 2 Mini Vulkan kernels: Short convolution, KV prep, relative bias, and GQA attention kernels.
 // Split from inkling2.comp; shared helpers live in inkling2_common.glsl.
 
+// q8 K/V variants: the same kernels reading the packed q8 rows of
+// `kernels::inkling2::kv_row_bytes` instead of f16 rows.
+#if defined(KERNEL_inkling2_attn_q8)
+#define KERNEL_inkling2_attn
+#define I2_KV_Q8 1
+#elif defined(KERNEL_inkling2_attn_split_q8)
+#define KERNEL_inkling2_attn_split
+#define I2_KV_Q8 1
+#endif
+
 #include "inkling2_common.glsl"
+#include "attention_common.glsl"
+
+// ---------------------------------------------------------------------------
+// K/V cache rows. f16: `C = n_head_kv * 128` halves. q8 (`--kv-cache q8`,
+// `kernels::inkling2::kv_row_bytes`): `C` int8 values, then `C / 32` f16
+// scales, one per 32-channel group (llama.cpp's q8_0, as `kv_q8` in
+// attention.comp computes it), so a row stays one contiguous run of
+// `C + C / 16` bytes that ring, prefix and snapshot copies move whole.
+// ---------------------------------------------------------------------------
+
+// Stores this lane's four channels `c0..c0 + 3` of row `slot`. All 32 lanes of
+// the subgroup must call it together: with q8, each 32-channel group spans 8
+// lanes, which share their absolute maximum and the group's first lane writes
+// the scale.
+void i2_kv_store4(uint64_t cache, uint slot, uint C, uint c0, uint lane, vec4 val, bool q8) {
+    if (!q8) {
+        U32x2(cache + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
+            uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+        return;
+    }
+    const uint64_t row = cache + uint64_t(slot) * uint64_t(C + (C >> 4u));
+    float amax = max(max(abs(val.x), abs(val.y)), max(abs(val.z), abs(val.w)));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    precise float step = amax / 127.0;
+    const uint d = f16_rne_bits(min(step, 65504.0));
+    const float step_h = f16_bits_value(d);
+    const float id = step_h != 0.0 ? 1.0 / step_h : 0.0;
+    const ivec4 q = ivec4(clamp(roundEven(val * id), vec4(-127.0), vec4(127.0)));
+    U32(row + uint64_t(c0)).v[0] = uint(q.x & 0xff) | (uint(q.y & 0xff) << 8u)
+        | (uint(q.z & 0xff) << 16u) | (uint(q.w & 0xff) << 24u);
+    if ((lane & 7u) == 0u) U16(row + uint64_t(C) + uint64_t(c0 >> 5u) * 2u).v[0] = uint16_t(d);
+}
+
+// Channels `c0..c0 + 3` (`c0 % 4 == 0`) of a q8 row starting at `row`.
+vec4 i2_kv_q8_load4(uint64_t row, uint C, uint c0) {
+    const int w = int(U32(row + uint64_t(c0)).v[0]);
+    const float d = float(F16(row + uint64_t(C) + uint64_t(c0 >> 5u) * 2u).v[0]);
+    return vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8),
+                bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8)) * d;
+}
 
 
 // ---------------------------------------------------------------------------
@@ -232,6 +284,11 @@ void main() {
     const uint k_end = pos_q + 1u;
     const uint64_t kv_stride = uint64_t(n_head_kv) * 128u * 2u;
     const uint64_t kv_h_off = uint64_t(kv_h) * 128u * 2u;
+#ifdef I2_KV_Q8
+    const uint q8_C = n_head_kv * 128u;
+    const uint64_t q8_stride = uint64_t(q8_C + (q8_C >> 4u));
+    const uint q8_c0 = kv_h * 128u + lane * 4u;
+#endif
 
     // Implicit zero attention sink: m = 0.0, l = 1.0 (exp(0 - 0) = 1.0).
     float m = 0.0;
@@ -240,9 +297,13 @@ void main() {
 
     for (uint p = k_start; p < k_end; p++) {
         const uint slot = is_swa != 0u ? (p % slots) : p;
+#ifdef I2_KV_Q8
+        const vec4 kv = i2_kv_q8_load4(arg(1) + uint64_t(slot) * q8_stride, q8_C, q8_c0);
+#else
         const uint64_t k_ptr = arg(1) + uint64_t(slot) * kv_stride + kv_h_off + uint64_t(lane) * 8u;
         const uvec2 kp = U32x2(k_ptr).v[0];
         const vec4 kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+#endif
         const float dot = subgroupAdd(dot(qv, kv));
 
         const uint dist = pos_q - p;
@@ -255,9 +316,13 @@ void main() {
         l = l * alpha + beta;
         m = m_new;
 
+#ifdef I2_KV_Q8
+        const vec4 vv = i2_kv_q8_load4(arg(2) + uint64_t(slot) * q8_stride, q8_C, q8_c0);
+#else
         const uint64_t v_ptr = arg(2) + uint64_t(slot) * kv_stride + kv_h_off + uint64_t(lane) * 8u;
         const uvec2 vp = U32x2(v_ptr).v[0];
         const vec4 vv = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+#endif
         acc = acc * alpha + vv * beta;
     }
 
@@ -462,7 +527,7 @@ void main() {
 // Buffers: 0 k_raw, 1 v_raw, 2 k_conv_w, 3 v_conv_w, 4 k_dyn, 5 v_dyn,
 //          6 k_hist, 7 v_hist, 8 k_cache, 9 v_cache, 10 k_trace, 11 v_trace.
 // Params: 12 rows, 13 n_head_kv, 14 n_conv, 15 is_swa, 16 pos0, 17 slots,
-//         18 qk_clip, 19 rms_eps, 20 has_trace.
+//         18 qk_clip, 19 rms_eps, 20 has_trace, 21 kv_q8 (q8 cache rows).
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_inkling2_kv_prep_4
 void main() {
@@ -477,6 +542,7 @@ void main() {
     const float qk_clip = arg_f32(18);
     const float rms_eps = arg_f32(19);
     const uint has_trace = arg_u32(20);
+    const bool kv_q8 = arg_u32(21) != 0u;
     const uint C = nkv * 128u;
     const uint c0 = kh * 128u + lane * 4u;
 
@@ -529,8 +595,7 @@ void main() {
         val *= factor;
         const uint pos = pos0 + r;
         const uint slot = is_swa != 0u ? (pos % slots) : pos;
-        U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
-            uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+        i2_kv_store4(c_buf, slot, C, c0, lane, val, kv_q8);
     }
     F32x4(h_base + uint64_t(c0) * 4u).v[0] = r0;
     F32x4(h_base + uint64_t(C + c0) * 4u).v[0] = r1;
@@ -552,6 +617,7 @@ void main() {
     const float qk_clip = arg_f32(18);
     const float rms_eps = arg_f32(19);
     const uint has_trace = arg_u32(20);
+    const bool kv_q8 = arg_u32(21) != 0u;
     const uint hist_len = n_conv - 1u;
     const uint C = nkv * 128u;
     const uint c0 = kh * 128u + lane * 4u;
@@ -606,8 +672,7 @@ void main() {
             val *= factor;
             const uint pos = pos0 + r;
             const uint slot = is_swa != 0u ? (pos % slots) : pos;
-            U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
-                uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+            i2_kv_store4(c_buf, slot, C, c0, lane, val, kv_q8);
         }
         F32x4(h_base + uint64_t(c0) * 4u).v[0] = r0;
         F32x4(h_base + uint64_t(C + c0) * 4u).v[0] = r1;
@@ -661,8 +726,7 @@ void main() {
 
         const uint pos = pos0 + r;
         const uint slot = is_swa != 0u ? (pos % slots) : pos;
-        U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
-            uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+        i2_kv_store4(c_buf, slot, C, c0, lane, val, kv_q8);
     }
 
     for (uint k = 0u; k < hist_len; k++) {
@@ -796,9 +860,15 @@ void main() {
     const uint last = min(first + keys_per_sg, k_end);
 
     if (first < last) {
+#ifdef I2_KV_Q8
+        const uint q8_C = nkv * 128u;
+        const uint64_t q8_stride = uint64_t(q8_C + (q8_C >> 4u));
+        const uint q8_c0 = kv_h * 128u + lane * 4u;
+#else
         U32x2 kbuf = U32x2(arg(1) + uint64_t(kv_h) * 256u);
         U32x2 vbuf = U32x2(arg(2) + uint64_t(kv_h) * 256u);
         const uint kv_row = nkv * 32u;
+#endif
         uint slot = is_swa != 0u ? (first % slots) : first;
 
         [[dont_unroll]] for (uint key = first; key < last; key += 4u) {
@@ -807,10 +877,15 @@ void main() {
             [[unroll]] for (uint u = 0u; u < 4u; u++) {
                 uint su = slot + min(u, rem);
                 if (is_swa != 0u && su >= slots) su -= slots;
+#ifdef I2_KV_Q8
+                kr[u] = i2_kv_q8_load4(arg(1) + uint64_t(su) * q8_stride, q8_C, q8_c0);
+                vr[u] = i2_kv_q8_load4(arg(2) + uint64_t(su) * q8_stride, q8_C, q8_c0);
+#else
                 const uvec2 kp = kbuf.v[su * kv_row + lane];
                 const uvec2 vp = vbuf.v[su * kv_row + lane];
                 kr[u] = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
                 vr[u] = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+#endif
             }
             [[unroll]] for (uint g = 0u; g < 4u; g++) {
                 if (g >= g_step) break;
@@ -1330,7 +1405,7 @@ void main() {
 // Buffers: 0 k_raw, 1 v_raw, 2 k_conv_w, 3 v_conv_w, 4 k_dyn, 5 v_dyn,
 //          6 k_hist (RO), 7 v_hist (RO), 8 k_cache, 9 v_cache.
 // Params: 10 rows, 11 n_head_kv, 12 n_conv, 13 is_swa, 14 pos0, 15 slots,
-//         16 qk_clip, 17 rms_eps.
+//         16 qk_clip, 17 rms_eps, 18 kv_q8 (q8 cache rows).
 #ifdef KERNEL_inkling2_kv_prep_prefill
 void main() {
     const uint kh = gl_WorkGroupID.x;
@@ -1344,6 +1419,7 @@ void main() {
     const uint slots = arg_u32(15);
     const float qk_clip = arg_f32(16);
     const float rms_eps = arg_f32(17);
+    const bool kv_q8 = arg_u32(18) != 0u;
     const uint hist_len = n_conv - 1u;
     const uint C = nkv * 128u;
     const uint c0 = kh * 128u + lane * 4u;
@@ -1423,8 +1499,7 @@ void main() {
 
     const uint pos = pos0 + r;
     const uint slot = is_swa != 0u ? (pos % slots) : pos;
-    U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
-        uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+    i2_kv_store4(c_buf, slot, C, c0, lane, val, kv_q8);
 }
 #endif
 
