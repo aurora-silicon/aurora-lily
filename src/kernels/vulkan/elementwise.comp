@@ -533,3 +533,30 @@ void main() {
     U16(arg(1)).v[gid] = bf16_bits(F32(arg(0)).v[gid]);
 }
 #endif
+
+// Vectorized F32 -> BF16 cast (8 elements/thread: 2 x 16 B loads, 1 x 16 B store)
+// with exact round-to-nearest-even matching `cast_f32_to_bf16`.
+// Buffers: 0 src (F32), 1 dst (BF16). Requires n % 8 == 0 and 16-byte alignment.
+#ifdef KERNEL_cast_f32_to_bf16_vec8
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    U32x4 src = U32x4(arg(0));
+    uvec4 a = src.v[2u * gid];
+    uvec4 b = src.v[2u * gid + 1u];
+    uint o0 = uint(bf16_bits(uintBitsToFloat(a.x)));
+    uint o1 = uint(bf16_bits(uintBitsToFloat(a.y)));
+    uint o2 = uint(bf16_bits(uintBitsToFloat(a.z)));
+    uint o3 = uint(bf16_bits(uintBitsToFloat(a.w)));
+    uint o4 = uint(bf16_bits(uintBitsToFloat(b.x)));
+    uint o5 = uint(bf16_bits(uintBitsToFloat(b.y)));
+    uint o6 = uint(bf16_bits(uintBitsToFloat(b.z)));
+    uint o7 = uint(bf16_bits(uintBitsToFloat(b.w)));
+    U32x4(arg(1)).v[gid] = uvec4(
+        o0 | (o1 << 16u),
+        o2 | (o3 << 16u),
+        o4 | (o5 << 16u),
+        o6 | (o7 << 16u)
+    );
+}
+#endif

@@ -167,12 +167,15 @@ void main() {
 // Single-set and multi-set (`_sets`) share identical arithmetic via
 // parameter-only `precise` helpers, guaranteeing bit-identity across
 // `gemv_quant` and `gemv_quant_sets`.
+// `_hc_inject` folds `bf16(acc0..3)` into `hyper[g * N + row]` with `inj[g]`
+// on `hlane == 0` (bindings: 4 hyper, 5 inj; params: 6 K, 7 GS, 8 N, 9 G,
+// 10 inv_g), bit-identical to `gemv_q8_r4_i8_bf16` followed by `hc_inject_bf16`.
 #if defined(KERNEL_gemv_q8_r4_i8_bf16) || defined(KERNEL_gemv_q8_r4_i8_f32out) || \
-    defined(KERNEL_gemv_q8_r4_i8_sets) || \
+    defined(KERNEL_gemv_q8_r4_i8_sets) || defined(KERNEL_gemv_q8_r4_i8_hc_inject) || \
     defined(KERNEL_gemv_q8_r4_k512_i8_bf16) || defined(KERNEL_gemv_q8_r4_k512_i8_f32out) || \
-    defined(KERNEL_gemv_q8_r4_k512_i8_sets)
+    defined(KERNEL_gemv_q8_r4_k512_i8_sets) || defined(KERNEL_gemv_q8_r4_k512_i8_hc_inject)
 #if defined(KERNEL_gemv_q8_r4_k512_i8_bf16) || defined(KERNEL_gemv_q8_r4_k512_i8_f32out) || \
-    defined(KERNEL_gemv_q8_r4_k512_i8_sets)
+    defined(KERNEL_gemv_q8_r4_k512_i8_sets) || defined(KERNEL_gemv_q8_r4_k512_i8_hc_inject)
 #define Q8R4_LANES 16
 #else
 #define Q8R4_LANES 32
@@ -182,6 +185,9 @@ void main() {
 #endif
 #if defined(KERNEL_gemv_q8_r4_i8_f32out) || defined(KERNEL_gemv_q8_r4_k512_i8_f32out)
 #define Q8R4_F32
+#endif
+#if defined(KERNEL_gemv_q8_r4_i8_hc_inject) || defined(KERNEL_gemv_q8_r4_k512_i8_hc_inject)
+#define Q8R4_HC_INJECT
 #endif
 
 vec4 q8i8_u32(uint word) { return vec4(u8vec4(unpack8(word))); }
@@ -240,6 +246,8 @@ void main() {
             f32_out = ((f32_mask >> s) & 1u) != 0u;
         }
     }
+#elif defined(Q8R4_HC_INJECT)
+    uint K = arg_u32_ro(6), GS = arg_u32_ro(7), N = arg_u32_ro(8);
 #else
     uint K = arg_u32_ro(5), GS = arg_u32_ro(6), N = arg_u32_ro(7);
 #endif
@@ -313,6 +321,35 @@ void main() {
         if (row0 + 1u < N) F32(y).v[row0 + 1u] = acc1;
         if (row0 + 2u < N) F32(y).v[row0 + 2u] = acc2;
         if (row0 + 3u < N) F32(y).v[row0 + 3u] = acc3;
+#elif defined(Q8R4_HC_INJECT)
+        uint G = arg_u32_ro(9);
+        float inv_g = arg_f32_ro(10);
+        BF16RO inj = BF16RO(arg(5));
+        float bv0 = float(bfloat16_t(acc0));
+        float bv1 = float(bfloat16_t(acc1));
+        float bv2 = float(bfloat16_t(acc2));
+        float bv3 = float(bfloat16_t(acc3));
+        for (uint g_idx = 0u; g_idx < G; ++g_idx) {
+            float logit = float(inj.v[g_idx]) * inv_g;
+            float w_inj = 2.0 / (1.0 + exp(-logit));
+            uint64_t hbase = y + uint64_t(2) * (uint64_t(g_idx) * uint64_t(N));
+            if (row0 < N) {
+                uint64_t hp = hbase + uint64_t(2) * uint64_t(row0);
+                BF16(hp).v[0] = bfloat16_t(fma(bv0, w_inj, float(BF16(hp).v[0])));
+            }
+            if (row0 + 1u < N) {
+                uint64_t hp = hbase + uint64_t(2) * uint64_t(row0 + 1u);
+                BF16(hp).v[0] = bfloat16_t(fma(bv1, w_inj, float(BF16(hp).v[0])));
+            }
+            if (row0 + 2u < N) {
+                uint64_t hp = hbase + uint64_t(2) * uint64_t(row0 + 2u);
+                BF16(hp).v[0] = bfloat16_t(fma(bv2, w_inj, float(BF16(hp).v[0])));
+            }
+            if (row0 + 3u < N) {
+                uint64_t hp = hbase + uint64_t(2) * uint64_t(row0 + 3u);
+                BF16(hp).v[0] = bfloat16_t(fma(bv3, w_inj, float(BF16(hp).v[0])));
+            }
+        }
 #else
         if (row0 < N) BF16(y).v[row0] = bfloat16_t(acc0);
         if (row0 + 1u < N) BF16(y).v[row0 + 1u] = bfloat16_t(acc1);

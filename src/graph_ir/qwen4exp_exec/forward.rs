@@ -764,6 +764,18 @@ impl Qwen4ExpGraphExec {
                 return Ok(true);
             }
             if !self.hc_unfused
+                && m == 1
+                && let Ok(aw) = w.affine()
+                && crate::kernels::quant::gemv_q8_r4_i8_hc_inject_supported(
+                    ctx, aw, x, hc.g,
+                )
+            {
+                crate::kernels::quant::gemv_q8_r4_i8_hc_inject(
+                    ctx, pass, aw, x, hc.hyper, hc.inj, hc.g,
+                )?;
+                return Ok(true);
+            }
+            if !self.hc_unfused
                 && let Ok(aw) = w.affine()
                 && skinny::gemm_skinny_quant_hc_inject_supported(aw, x, m, hc.g)
             {
