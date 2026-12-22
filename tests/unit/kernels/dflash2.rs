@@ -1114,3 +1114,415 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         prev_sc = exp_tok as usize;
     }
 }
+
+/// `tree_selector_bf16` reads `h_proj`, `pred_cb`, and `succ_cb` as BF16
+/// matrices; it must reject Q8_0 (`I8`) codebooks, non-BF16 `h_proj`, and
+/// undersized codebook shapes before dispatching.
+#[test]
+fn tree_selector_bf16_rejects_non_bf16_or_bad_shape_codebooks() {
+    let ctx = MetalContext::new().unwrap();
+    let (vocab, rank) = (16usize, 256usize);
+    let u32s = |n: usize| Tensor::zeros(&ctx, &[n], DType::U32).unwrap();
+    let ids = u32s(16);
+    let vals = Tensor::zeros(&ctx, &[16], DType::F32).unwrap();
+    let h_bf16 = Tensor::zeros(&ctx, &[1, rank], DType::BF16).unwrap();
+    let h_f32 = Tensor::zeros(&ctx, &[1, rank], DType::F32).unwrap();
+    let cb_ok = Tensor::zeros(&ctx, &[vocab, rank], DType::BF16).unwrap();
+    let cb_i8 = Tensor::zeros(&ctx, &[vocab, (rank / 32) * 34], DType::I8).unwrap();
+    let cb_short = Tensor::zeros(&ctx, &[vocab - 1, rank], DType::BF16).unwrap();
+    for (hp, pred, succ, want) in [
+        (&h_bf16, &cb_i8, &cb_ok, "requires BF16 codebooks"),
+        (&h_bf16, &cb_ok, &cb_i8, "requires BF16 codebooks"),
+        (&h_bf16, &cb_short, &cb_short, "requires BF16 codebooks"),
+        (&h_f32, &cb_ok, &cb_ok, "requires BF16 h_proj"),
+    ] {
+        let pass = ctx.begin().unwrap();
+        let got = crate::kernels::dflash2::tree_selector_bf16(
+            &ctx,
+            &pass,
+            &ids,
+            &vals,
+            Some((hp, pred, succ)),
+            &ids,
+            &ids,
+            &ids,
+            &ids,
+            &ids,
+            &ids,
+            1,
+            4,
+            vocab,
+            rank,
+            16,
+            1.0,
+            0.0,
+            false,
+            -20.0,
+        );
+        pass.commit_wait().unwrap();
+        let err = got.expect_err("invalid tree_selector_bf16 input accepted");
+        assert!(err.to_string().contains(want), "expected '{want}', got '{err}'");
+    }
+}
+
+/// Verifies `kv_scatter_ring_bf16` and `attn_bf16` with a non-power-of-two
+/// `ring_slots` (`window = 16, ring_slots = 24`) across a wrap boundary.
+#[test]
+fn dflash2_non_pow2_ring_kv_and_attention_match_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (nq, nkv, hd) = (16, 2, 128);
+    let (window, ring_slots) = (16, 24);
+    let (pos0, ctx_rows, blk_rows) = (20, 8, 4); // writes slots 20..23, 0..3
+    let eps = 1e-6f32;
+    let theta = 10_000.0f32;
+    let rope_delta = -1i64;
+    let mut rng = 1337u64;
+
+    let pre_k_raw: Vec<f32> =
+        (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let pre_v_raw: Vec<f32> =
+        (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let k_ctx_raw: Vec<f32> =
+        (0..ctx_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let v_ctx_raw: Vec<f32> =
+        (0..ctx_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let q_blk_raw: Vec<f32> =
+        (0..blk_rows * nq * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let k_blk_raw: Vec<f32> =
+        (0..blk_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let v_blk_raw: Vec<f32> =
+        (0..blk_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let q_norm_v: Vec<f32> =
+        (0..hd).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect();
+    let k_norm_v: Vec<f32> =
+        (0..hd).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect();
+
+    let pre_k = bf16_tensor(&ctx, &pre_k_raw, &[pos0, nkv, hd]);
+    let pre_v = bf16_tensor(&ctx, &pre_v_raw, &[pos0, nkv, hd]);
+    let k_ctx = bf16_tensor(&ctx, &k_ctx_raw, &[ctx_rows, nkv, hd]);
+    let v_ctx = bf16_tensor(&ctx, &v_ctx_raw, &[ctx_rows, nkv, hd]);
+    let k_ring = Tensor::zeros(&ctx, &[ring_slots, nkv, hd], DType::BF16).unwrap();
+    let v_ring = Tensor::zeros(&ctx, &[ring_slots, nkv, hd], DType::BF16).unwrap();
+    let q_blk = bf16_tensor(&ctx, &q_blk_raw, &[blk_rows, nq, hd]);
+    let k_blk = bf16_tensor(&ctx, &k_blk_raw, &[blk_rows, nkv, hd]);
+    let v_blk = bf16_tensor(&ctx, &v_blk_raw, &[blk_rows, nkv, hd]);
+    let q_norm = bf16_tensor(&ctx, &q_norm_v, &[hd]);
+    let k_norm = bf16_tensor(&ctx, &k_norm_v, &[hd]);
+    let base_pos = pos0 + ctx_rows;
+    let partial = Tensor::zeros(&ctx, &[blk_rows, nq, 4, 130], DType::F32).unwrap();
+    let out = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &pre_k,
+        &pre_v,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        pos0,
+        Arg::Const(pos0),
+        0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &k_ctx,
+        &v_ctx,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        ctx_rows,
+        Arg::Const(ctx_rows),
+        pos0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    qk_norm_rope_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_blk,
+        &q_norm,
+        &k_norm,
+        blk_rows,
+        Pos::host(base_pos),
+        rope_delta,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )
+    .unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out,
+        blk_rows,
+        Pos::host(base_pos),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        4,
+        false,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let mut cpu_k = vec![vec![0.0f32; nkv * hd]; base_pos];
+    let mut cpu_v = vec![vec![0.0f32; nkv * hd]; base_pos];
+    for t in 0..pos0 {
+        for kv in 0..nkv {
+            let off = (t * nkv + kv) * hd;
+            let kn = rmsnorm_head_cpu(&pre_k_raw[off..off + hd], &k_norm_v, eps);
+            let kr = rope_neox_cpu(&kn, t as i32 + rope_delta as i32, theta);
+            cpu_k[t][kv * hd..(kv + 1) * hd].copy_from_slice(&kr);
+            cpu_v[t][kv * hd..(kv + 1) * hd].copy_from_slice(&pre_v_raw[off..off + hd]);
+        }
+    }
+    for r in 0..ctx_rows {
+        let t = pos0 + r;
+        for kv in 0..nkv {
+            let off = (r * nkv + kv) * hd;
+            let kn = rmsnorm_head_cpu(&k_ctx_raw[off..off + hd], &k_norm_v, eps);
+            let kr = rope_neox_cpu(&kn, t as i32 + rope_delta as i32, theta);
+            cpu_k[t][kv * hd..(kv + 1) * hd].copy_from_slice(&kr);
+            cpu_v[t][kv * hd..(kv + 1) * hd].copy_from_slice(&v_ctx_raw[off..off + hd]);
+        }
+    }
+    let mut cpu_qb = vec![vec![0.0f32; nq * hd]; blk_rows];
+    let mut cpu_kb = vec![vec![0.0f32; nkv * hd]; blk_rows];
+    for r in 0..blk_rows {
+        let p = (base_pos + r) as i32 + rope_delta as i32;
+        for h in 0..nq {
+            let off = (r * nq + h) * hd;
+            let qn = rmsnorm_head_cpu(&q_blk_raw[off..off + hd], &q_norm_v, eps);
+            let qr = rope_neox_cpu(&qn, p, theta);
+            cpu_qb[r][h * hd..(h + 1) * hd].copy_from_slice(&qr);
+        }
+        for kv in 0..nkv {
+            let off = (r * nkv + kv) * hd;
+            let kn = rmsnorm_head_cpu(&k_blk_raw[off..off + hd], &k_norm_v, eps);
+            let kr = rope_neox_cpu(&kn, p, theta);
+            cpu_kb[r][kv * hd..(kv + 1) * hd].copy_from_slice(&kr);
+        }
+    }
+
+    let got = read_bf16(&out);
+    let scale = (hd as f32).powf(-0.5);
+    let mut max_err = 0.0f32;
+    for r in 0..blk_rows {
+        let p = base_pos + r;
+        let ctx_start = (p + 1).saturating_sub(window);
+        for h in 0..nq {
+            let kv = h / (nq / nkv);
+            let qv = &cpu_qb[r][h * hd..(h + 1) * hd];
+            let mut scores = Vec::new();
+            let mut vs: Vec<&[f32]> = Vec::new();
+            for t in ctx_start..base_pos {
+                let kvec = &cpu_k[t][kv * hd..(kv + 1) * hd];
+                scores.push(qv.iter().zip(kvec).map(|(a, b)| a * b).sum::<f32>() * scale);
+                vs.push(&cpu_v[t][kv * hd..(kv + 1) * hd]);
+            }
+            for (j, kb_row) in cpu_kb.iter().enumerate() {
+                let kvec = &kb_row[kv * hd..(kv + 1) * hd];
+                scores.push(qv.iter().zip(kvec).map(|(a, b)| a * b).sum::<f32>() * scale);
+                let off = (j * nkv + kv) * hd;
+                vs.push(&v_blk_raw[off..off + hd]);
+            }
+            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            for d in 0..hd {
+                let exp_v: f32 =
+                    exps.iter().zip(&vs).map(|(&e, v)| (e / sum_e) * v[d]).sum();
+                let got_v = got[(r * nq + h) * hd + d];
+                max_err = max_err.max((got_v - f32_to_bf16_round(exp_v)).abs());
+            }
+        }
+    }
+    assert!(
+        max_err < 0.02,
+        "non-pow2 ring_slots=24 attention max_err={max_err}"
+    );
+}
+
+/// Verifies `selector_bf16` with `Q8_0` (`DType::I8`) codebooks against an
+/// independent CPU reference for both `softcap_after = false/true`, out-of-range
+/// `prev_tok` with `NaN` in `h_proj`, and input validation rejections.
+#[test]
+fn dflash2_selector_bf16_q8_0_codebooks_matches_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (rows, vocab, rank, top_k) = (4usize, 64, 64, 16);
+    let row_bytes = (rank / 32) * 34;
+    let mut rng = 0x517c_c1b7_2722_0a95u64;
+
+    let mut cand_ids_v = Vec::with_capacity(rows * top_k);
+    let mut cand_vals_v = Vec::with_capacity(rows * top_k);
+    for r in 0..rows {
+        for c in 0..top_k {
+            cand_ids_v.push(((r * 13 + c * 3) % vocab) as u32);
+            cand_vals_v.push(2.0 - 0.15 * c as f32 + 0.1 * lcg(&mut rng));
+        }
+    }
+    let h_proj_v: Vec<f32> =
+        (0..rows * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
+    let pred_bf16_v: Vec<u16> =
+        (0..vocab * rank).map(|_| bf16::from_f32(lcg(&mut rng) * 0.6).to_bits()).collect();
+    let succ_bf16_v: Vec<u16> =
+        (0..vocab * rank).map(|_| bf16::from_f32(lcg(&mut rng) * 0.6).to_bits()).collect();
+    let pred_q8 =
+        crate::dflash2::quantize_bf16_to_q8_0(bytemuck::cast_slice(&pred_bf16_v), vocab, rank);
+    let succ_q8 =
+        crate::dflash2::quantize_bf16_to_q8_0(bytemuck::cast_slice(&succ_bf16_v), vocab, rank);
+    let dequant_q8 = |raw: &[u8]| -> Vec<f32> {
+        let mut out = vec![0.0f32; vocab * rank];
+        for r in 0..vocab {
+            for b in 0..(rank / 32) {
+                let off = r * row_bytes + b * 34;
+                let d = half::f16::from_le_bytes([raw[off], raw[off + 1]]).to_f32();
+                for j in 0..32 {
+                    out[r * rank + b * 32 + j] = d * (raw[off + 2 + j] as i8 as f32);
+                }
+            }
+        }
+        out
+    };
+    let pred_ref = dequant_q8(&pred_q8);
+    let succ_ref = dequant_q8(&succ_q8);
+
+    let cand_ids = u32_tensor(&ctx, &cand_ids_v, &[rows, top_k]).unwrap();
+    let cand_vals = Tensor::from_f32(&ctx, &cand_vals_v, &[rows, top_k]).unwrap();
+    let h_proj = bf16_tensor(&ctx, &h_proj_v, &[rows, rank]);
+    let pred_cb = Tensor::from_bytes(&ctx, &pred_q8, &[vocab, row_bytes], DType::I8).unwrap();
+    let succ_cb = Tensor::from_bytes(&ctx, &succ_q8, &[vocab, row_bytes], DType::I8).unwrap();
+    let anchor = 7u32;
+    let block_ids = u32_tensor(&ctx, &[anchor, 0, 0, 0, 0], &[rows + 1]).unwrap();
+
+    for &(softcap, softcap_after) in &[(0.0f32, false), (3.0f32, true)] {
+        let out_toks = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+        let out_probs = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+        let dists = DraftDists::new(&ctx, rows).unwrap();
+        let pass = ctx.begin().unwrap();
+        selector_bf16(
+            &ctx,
+            &pass,
+            &cand_ids,
+            &cand_vals,
+            Some((&h_proj, &pred_cb, &succ_cb)),
+            &block_ids,
+            &out_toks,
+            &out_probs,
+            &dists,
+            rows,
+            vocab,
+            rank,
+            top_k,
+            0.0,
+            0,
+            1.0,
+            0.0,
+            1.0,
+            softcap,
+            softcap_after,
+            0,
+            0,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        let got_toks = out_toks.to_u32().unwrap();
+        let got_probs = out_probs.to_f32().unwrap();
+        let mut prev = anchor as usize;
+        for e in 0..rows {
+            let mut scores = vec![0.0f32; top_k];
+            let mut best_c = 0usize;
+            let mut best_s = f32::NEG_INFINITY;
+            for c in 0..top_k {
+                let cid = cand_ids_v[e * top_k + c] as usize;
+                let mut dot = 0.0f32;
+                for i in 0..rank {
+                    dot += (pred_ref[prev * rank + i] * h_proj_v[e * rank + i])
+                        * succ_ref[cid * rank + i];
+                }
+                let raw = cand_vals_v[e * top_k + c] + dot;
+                let s = if softcap > 0.0 && softcap_after {
+                    (raw / softcap).tanh() * softcap
+                } else {
+                    raw
+                };
+                scores[c] = s;
+                if s > best_s {
+                    best_s = s;
+                    best_c = c;
+                }
+            }
+            let exp_tok = cand_ids_v[e * top_k + best_c];
+            assert_eq!(got_toks[e], exp_tok, "q8 selector token mismatch row {e}");
+            let sum_e: f32 = scores.iter().map(|&s| (s - best_s).exp()).sum();
+            assert!(
+                (got_probs[e] - 1.0 / sum_e).abs() < 1e-4,
+                "q8 selector prob mismatch row {e}: got {} exp {}",
+                got_probs[e],
+                1.0 / sum_e
+            );
+            prev = exp_tok as usize;
+        }
+    }
+
+    // Out-of-range anchor (`prev_ok == false`) must ignore NaN in `h_proj` without tainting scores.
+    let mut nan_hp = h_proj_v.clone();
+    nan_hp[0] = f32::NAN;
+    let h_proj_nan = bf16_tensor(&ctx, &nan_hp, &[rows, rank]);
+    let oob_block = u32_tensor(&ctx, &[vocab as u32 + 5, 0, 0, 0, 0], &[rows + 1]).unwrap();
+    let out_oob = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let probs_oob = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+    let dists_oob = DraftDists::new(&ctx, rows).unwrap();
+    let pass = ctx.begin().unwrap();
+    selector_bf16(
+        &ctx, &pass, &cand_ids, &cand_vals, Some((&h_proj_nan, &pred_cb, &succ_cb)),
+        &oob_block, &out_oob, &probs_oob, &dists_oob, rows, vocab, rank, top_k, 0.0, 0,
+        1.0, 0.0, 1.0, 0.0, false, 0, 0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let oob_probs = probs_oob.to_f32().unwrap();
+    assert!(oob_probs[0].is_finite(), "prev_ok=false produced non-finite prob");
+
+    // Validation rejections: mixed dtypes, rank not multiple of 32, and wrong row_bytes.
+    let cb_bf16 = Tensor::zeros(&ctx, &[vocab, rank], DType::BF16).unwrap();
+    let cb_bad_rb = Tensor::zeros(&ctx, &[vocab, row_bytes - 2], DType::I8).unwrap();
+    let h_bad_rank = Tensor::zeros(&ctx, &[rows, 48], DType::BF16).unwrap();
+    let cb_bad_rank = Tensor::zeros(&ctx, &[vocab, 51], DType::I8).unwrap();
+    for (hp, pc, sc, r_check) in [
+        (&h_proj, &pred_cb, &cb_bf16, rank),
+        (&h_proj, &cb_bad_rb, &cb_bad_rb, rank),
+        (&h_bad_rank, &cb_bad_rank, &cb_bad_rank, 48),
+    ] {
+        let pass = ctx.begin().unwrap();
+        let res = selector_bf16(
+            &ctx, &pass, &cand_ids, &cand_vals, Some((hp, pc, sc)), &block_ids,
+            &out_oob, &probs_oob, &dists_oob, rows, vocab, r_check, top_k, 0.0, 0, 1.0,
+            0.0, 1.0, 0.0, false, 0, 0,
+        );
+        pass.commit_wait().unwrap();
+        assert!(res.is_err(), "expected selector_bf16 to reject invalid Q8_0 codebooks");
+    }
+}

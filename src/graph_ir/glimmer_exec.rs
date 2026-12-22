@@ -376,6 +376,13 @@ impl GlimmerGraphState {
         pos: usize,
         fed_from: usize,
     ) -> Result<Option<GlimmerGraphSnapshot>> {
+        if let Some(d) = &self.draft {
+            let draft_ring =
+                crate::engine::cache::Ring { window: d.window, slots: d.ring_slots };
+            if !draft_ring.holds(self.core.pos(), fed_from, pos, VERIFY) {
+                return Ok(None);
+            }
+        }
         let Some(core) = self.core.snapshot_at(ctx, pos, fed_from)? else {
             return Ok(None);
         };
@@ -1630,7 +1637,10 @@ impl GlimmerGraphExec {
         } else {
             0
         };
-        let draft_slots = self.draft.as_ref().map_or(0, |d| d.config.ring_slots as u64);
+        let draft_slots = self
+            .draft
+            .as_ref()
+            .map_or(0, |d| d.config.ring_slots.max(self.ring_slots) as u64);
         (capacity as u64)
             .saturating_mul(self.bytes_per_token() as u64)
             .saturating_add(local.saturating_mul(self.ring_slots as u64))
@@ -1770,7 +1780,14 @@ impl GlimmerGraphExec {
         let draft = self
             .draft
             .as_ref()
-            .map(|d| DFlash2State::new(ctx, &d.config))
+            .map(|d| {
+                DFlash2State::new_with_slots(
+                    ctx,
+                    &d.config,
+                    self.ring_slots,
+                    self.ring_slots,
+                )
+            })
             .transpose()?;
         Ok(GlimmerGraphState { core, draft, pending: None })
     }
@@ -3405,7 +3422,10 @@ impl GlimmerGraphExec {
     #[cfg(target_os = "linux")]
     fn tree_spec_active(&self, ctx: &MetalContext, params: &SamplingParams) -> bool {
         Self::tree_policy().enabled
-            && self.draft.is_some()
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(crate::dflash2::DFlash2Weights::supports_tree_selector)
             && !samples(params)
             && ctx.matrix_units()
             && ctx.max_workgroup_invocations() >= 256

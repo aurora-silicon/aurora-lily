@@ -4424,6 +4424,16 @@ impl LanguageModel for GraphModel {
             (GraphBackend::Qwen4Exp(_), _, _) => {
                 bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
             }
+            (
+                GraphBackend::Inkling2(exec),
+                _,
+                GraphScratchInner::Inkling2(b),
+            ) => {
+                exec.prepare_step_inputs(&b.scratch, token)?;
+            }
+            (GraphBackend::Inkling2(_), _, _) => {
+                bail!("graph_ir backend/state/scratch mismatch in prepare_step_inputs");
+            }
             _ => {}
         }
         Ok(())

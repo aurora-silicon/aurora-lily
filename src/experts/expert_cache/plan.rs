@@ -61,6 +61,20 @@ pub(crate) fn memory_limit_with_extra(
     )
 }
 
+/// Maximum prompt prefill width under a memory limit so activation scratch
+/// stays compact (~430+ MiB smaller than 1024-row scratch on Inkling 2 Mini)
+/// while chunked prefill outputs stay bit-identical.
+pub(crate) const MEMORY_LIMITED_PREFILL_ROWS: usize = 256;
+
+/// Caps a model's default prompt prefill width when a memory limit is active.
+pub(crate) fn prefill_rows_for_limit(default_rows: usize, limit: Option<u64>) -> usize {
+    if limit.is_some() {
+        default_rows.min(MEMORY_LIMITED_PREFILL_ROWS)
+    } else {
+        default_rows
+    }
+}
+
 /// Drop each scratch before probing another width or allocating a slab.
 /// Use the same baseline for all widths during the final context fit.
 pub(crate) fn scratch_bytes<S>(
