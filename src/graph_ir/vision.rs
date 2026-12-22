@@ -185,6 +185,10 @@ impl MultimodalTower {
                 vision.drop_ane();
                 true
             }
+            Self::Inkling2 { vision } if vision.has_auto_ane() => {
+                vision.drop_ane();
+                true
+            }
             _ => false,
         }
     }

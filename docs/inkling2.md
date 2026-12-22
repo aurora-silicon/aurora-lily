@@ -134,15 +134,16 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   kernels' order, and runs over 8 rows widen the weights back to F32 first, so
   the logits stay bit-identical (`src/inkling2/repack.rs`).
   `LILY_INKLING2_REPACK_BF16=0` keeps the F32 tensors for an A/B on one binary.
-- Under `--memory-limit-gb` (or the automatic 16 GB limit), Inkling 2 keeps
-  `token_embd.weight` file-backed via shared `PagedEmbed` (`-235 MiB` on
-  `IQ4_XS`, override with `LILY_EMBED_PAGED=0`), caps prompt prefill
-  scratch to 256 rows (`-430+ MiB` vs 1024-row scratch), skips the 24 MiB
-  `rel_table` scratch buffer on GPUs where `m8` attention always fuses
-  relative-position bias inline, and packs DFlash2 with `Q4_K` linears, opt-in
-  `Q8_0` selector codebooks (`-92 MiB`), and a `2080`-slot ring so
-  `UD-IQ2_XXS` + DFlash2 fit resident under `--memory-limit-gb 8.8`
-  (`--checkpoints-per-session 1`) with bit-exact target logits.
+- Under `--memory-limit-gb` (or the automatic 16 GB limit) on GPUs without
+  matrix units, Inkling 2 keeps `token_embd.weight` file-backed via shared
+  `PagedEmbed` (`-235 MiB` on `IQ4_XS`; override with `LILY_EMBED_PAGED=1` /
+  `0`), caps prompt prefill scratch to 256 rows (`-430+ MiB` vs 1024-row
+  scratch), skips the 24 MiB `rel_table` scratch buffer on GPUs where `m8`
+  attention always fuses relative-position bias inline, and packs DFlash2 with
+  `Q4_K` linears, opt-in `Q8_0` selector codebooks (`-92 MiB`), and a
+  `2080`-slot ring so `UD-IQ2_XXS` + DFlash2 fit resident under
+  `--memory-limit-gb 8.8` (`--checkpoints-per-session 1`) with bit-exact
+  target logits.
 - On GPUs without matrix units, Inkling 2 defaults to `q8` K/V caches
   (`--kv-cache q8` / `LILY_KV_CACHE=q8`): 32-value `i8` groups with `f16`
   scales (`17/32` of F16 size: `1.0625` vs `2` bytes/value) across `kv_prep`,

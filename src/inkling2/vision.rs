@@ -155,6 +155,7 @@ struct AneVisionBlock {
 struct AneVisionAccel {
     chunk_m: usize,
     non_vulkan_bytes: usize,
+    auto_enabled: bool,
     blocks: Vec<Option<std::cell::RefCell<AneVisionBlock>>>,
     projector: Option<std::cell::RefCell<AneGeluMlp>>,
 }
@@ -542,7 +543,14 @@ impl AneVisionAccel {
             non_vulkan_bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64(),
         );
-        Ok(Some(Self { chunk_m, non_vulkan_bytes, blocks: ane_blocks, projector }))
+        let auto_enabled = env_val.is_none() && auto_enable;
+        Ok(Some(Self {
+            chunk_m,
+            non_vulkan_bytes,
+            auto_enabled,
+            blocks: ane_blocks,
+            projector,
+        }))
     }
 
     fn run_qkv(
@@ -899,6 +907,27 @@ impl Inkling2Vision {
         #[cfg(not(target_os = "linux"))]
         {
             0
+        }
+    }
+
+    /// Returns whether ANE vision acceleration was auto-enabled (not forced via
+    /// `LILY_ANE_VISION`) and is currently loaded.
+    pub fn has_auto_ane(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane.as_ref().is_some_and(|a| a.auto_enabled)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Drops loaded ANE vision programs so the tower runs on GPU instead.
+    pub fn drop_ane(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane = None;
         }
     }
 
