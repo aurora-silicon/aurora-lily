@@ -2252,10 +2252,12 @@ void main() {
     const uint k0 = lane * 4u;
     const uint64_t sp = arg(5) + 4u * ((uint64_t(head) * D + value) * D + k0);
     vec4 h = F32x4(sp).v[0];
-    // Blocks of four tokens: overlaps four tokens' inputs per batch without
-    // overflowing the register file (eight tokens held 112 floats live and
-    // spilled 18:19 at 384 threads; four drops to 0:0 spills, 183 GPRs, and
-    // 576 resident threads with bit-identical recurrence order).
+    // Blocks of four tokens, each block's inputs loaded before its first token
+    // is used (a token a loop step waited for its loads every step: 5.5 ms a
+    // call at 1 024 rows; 2026-11-14; eight tokens held 112 floats live and
+    // spilled 18:19 at 384 threads, whereas four drops to 0:0 spills, 183 GPRs,
+    // and 576 resident threads with bit-identical recurrence order; 2026-12-22).
+    // Rows past n_rows load the last row and are skipped.
     for (uint t0 = 0u; t0 < n_rows; t0 += 4u) {
         vec4 qb[4], kb[4], db[4];
         float vb[4], bb[4];

@@ -271,7 +271,7 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 2. BF16 Multi-set GEMM (1..3 sets): 64x64 tile (2 subgroups = 64 threads)
+// 2. BF16 Multi-set GEMM (1..3 sets): 64x64 tile (4 subgroups = 128 threads)
 // for M > 64, K % 64 == 0, following gemm.comp's spill-free 16-row MAT_K64.
 // Grid: (sum_s ceil(N_s / 64), ceil(M / 64), 1), 128 threads (4 subgroups x 16 rows).
 // Buffers: 0 X (BF16), 1-3 W_s (BF16), 4-6 Y_s (F32).
@@ -733,9 +733,9 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 6b. BF16 Fused PLE gate (M > 64): 64x64 tile (2 subgroups = 64 threads,
-// 8 accumulators per subgroup, gemm.comp software pipeline).
-// Grid: (ceil(ple / 64), ceil(M / 64), 1), 64 threads.
+// 6b. BF16 Fused PLE gate (M > 64): 64x64 tile (4 subgroups = 128 threads,
+// 4 accumulators per subgroup, spill-free 16-row MAT_K64).
+// Grid: (ceil(ple / 64), ceil(M / 64), 1), 128 threads.
 // Buffers: 0 X (BF16), 1 W_inp_gate (BF16), 2 inp_ple (F32), 3 out_bf16.
 // Params:  4 K, 5 N (ple), 6 M, 7 row_bytes.
 // ---------------------------------------------------------------------------

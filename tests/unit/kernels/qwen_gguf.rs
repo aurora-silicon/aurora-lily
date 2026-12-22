@@ -3554,9 +3554,12 @@ fn hc_up_mix_prefill_bf16_matches_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(7163);
-    for (m, h, g, r) in
-        [(17usize, 64usize, 4usize, 64usize), (32, 64, 4, 80), (65, 128, 4, 256)]
-    {
+    for (m, h, g, r) in [
+        (17usize, 64usize, 4usize, 64usize),
+        (19, 64, 2, 64),
+        (32, 64, 4, 80),
+        (65, 128, 4, 256),
+    ] {
         let wide = g * h;
         let (act_v, t_act) = bf16_input(&ctx, &mut rng, m * r);
         let (hn_v, t_hn) = bf16_input(&ctx, &mut rng, m * wide);
@@ -3590,9 +3593,10 @@ fn hc_up_mix_prefill_bf16_matches_cpu() {
 }
 
 /// `hc_up_mix_prefill_bf16` at Qwen4's prefill shape. Prints the median and
-/// best ms a call and an FNV-1a hash of the output bits: run it once per
-/// shader build (`LILY_VK_SHADER_DIR`), interleaved. Equal hashes mean the
-/// builds are bit-identical on this input.
+/// best ms a call and an FNV-1a hash of the output bits: compare two full test
+/// binaries (base and head), interleaved, so the Rust dispatch grid matches
+/// the embedded SPIR-V. Equal hashes mean the builds are bit-identical on this
+/// input.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "timing only"]

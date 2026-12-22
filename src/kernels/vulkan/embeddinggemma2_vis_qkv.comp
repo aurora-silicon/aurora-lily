@@ -1,14 +1,15 @@
 #version 460
 // EmbeddingGemma 2 Vision (`gemma4v`) fused QKV projection + per-head RMSNorm
 // + 2D Axial NeoX RoPE -> F16 (`src/kernels/embeddinggemma2_mm.rs`):
-// - `eg2_v_qkv_rope2d_bf16_m64`: BF16 weights, 64-thread (2-subgroup) NAX GEMM.
+// - `eg2_v_qkv_rope2d_bf16_m64`: BF16 weights, 128-thread (4-subgroup) NAX GEMM.
 // - `eg2_v_qkv_rope2d_q8_0_m128`: Q8_0 weights, 128-thread (4-subgroup)
 //   double-buffered BF16-activation NAX GEMM + zero-SMEM register epilogue.
 //
 // Exploits the exact alignment between a `64`-column NAX GEMM tile and Vision's
 // `head_dim = 64`:
 // - Both variants assign each workgroup one exact 64-dim head of Q, K, or V
-//   (`32` patches/subgroup = 8 `MatC` accumulators per subgroup). In the
+//   (`16` patches/subgroup = 4 `MatC` accumulators for BF16, `32`
+//   patches/subgroup = 8 `MatC` accumulators for Q8_0). In the
 //   epilogue, each lane holds 16 elements across all 4 column blocks
 //   (`lane_col + {0, 16, 32, 48}`), so 4 lanes (`xor 1`, `xor 8`) cover all 64
 //   dims -> exact RMSNorm in 2 shuffles (0 SMEM, 0 barriers) and 2D RoPE pairs
@@ -19,7 +20,7 @@
 //   round-trips, 16 separate `eg2_v_qkv_rope2d_64` dispatches, and 16 barriers
 //   on all matrix-unit GPUs.
 //
-// BF16 Grid: (3 * n_head, ceil(M / 64), 1), 64 threads (2 subgroups).
+// BF16 Grid: (3 * n_head, ceil(M / 64), 1), 128 threads (4 subgroups).
 // BF16 Buffers:
 //   0 X_bf16 [M, K] (RO), 1 W_q [N, K] (RO), 2 W_k [N, K] (RO), 3 W_v [N, K] (RO),
 //   4 q_norm [64] (RO), 5 k_norm [64] (RO), 6 inv_freq [16] (RO),

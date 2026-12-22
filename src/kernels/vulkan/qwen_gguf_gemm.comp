@@ -644,10 +644,11 @@ void main() {
 // ---------------------------------------------------------------------------
 // Fused prefill hyper-connection up projection + sigmoid stream mix over
 // contiguous BF16 up weights (`[G * H, R]`), eliminating the `[M, G * H]`
-// intermediate DRAM write+read. Grid: (H / 64, ceil(M / 32), 1), 128 threads
-// (4 subgroups, one per stream g < G; each subgroup owns 32 rows x 64 cols
-// = 8 accumulators with pipelined B loads matching gemm_bf16_nt_nax, and the
-// epilogue streams hyper_n and mixed in full 128-byte cache lines via U32x4).
+// intermediate DRAM write+read. Grid: (H / 64, ceil(M / 16), 1), 128 threads
+// (4 subgroups, one per stream g < G; each subgroup owns 16 rows x 64 cols
+// = 4 accumulators with on-demand MAT_K64 B loads to avoid register spills,
+// and the epilogue streams hyper_n and mixed in full 128-byte cache lines via
+// U32x4).
 // Buffers: 0 act bf16 [M, R], 1 up bf16 [G*H, R], 2 hyper_n bf16 [M, G*H],
 //          3 mixed bf16 [M, H].
 // Params: 4 M, 5 H (% 64 == 0), 6 G (<= 4), 7 R (% 16 == 0).
