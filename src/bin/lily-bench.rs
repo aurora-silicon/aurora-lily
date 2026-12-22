@@ -591,7 +591,9 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     )?;
     let window = model.max_position_embeddings();
     let needed = match cli.tail_len {
-        Some(tail) if cli.batch_rows.is_none() => tail_total::<M>(cli, tail)?,
+        Some(tail) if cli.batch_rows.is_none() => tail_total::<M>(cli, tail)?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("benchmark token budget overflow"))?,
         _ => max_seq,
     };
     ensure!(

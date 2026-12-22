@@ -20,6 +20,7 @@ use crate::engine::{
 };
 use crate::kernels::attention::{KV_NVFP4_GROUP, KV_Q8_GROUP, KvCache, KvFormat};
 use crate::kernels::gdn;
+use crate::kernels::state_codec::{self, CachedStates};
 use crate::metal::{BlitCopy, MetalContext};
 use crate::tensor::{DType, Tensor};
 
@@ -31,10 +32,12 @@ pub(crate) enum LayerStatePlan {
     /// position alone. Covers Qwen3.6, Glimmer global, Gemma4 global, and
     /// Inkling2 global attention layers.
     LinearKv { kv_heads: usize, head_dim: usize, format: KvFormat },
-    /// Append-only row-major KV cache (`[capacity, kv_dim]` of `dtype`),
-    /// matching Gemma 4 global, Glimmer global, and Inkling 2 global Vulkan
-    /// shader layouts directly with zero extra copies.
-    RowMajorKv { kv_dim: usize, dtype: DType },
+    /// Append-only row-major KV cache (`k: [capacity, k_dim]`,
+    /// `v: [capacity, v_dim]` of `dtype`), matching Gemma 4 global (where
+    /// `k_eq_v` layers store fewer rotated K pairs than V), Glimmer global,
+    /// and Inkling 2 global Vulkan shader layouts directly with zero extra
+    /// copies.
+    RowMajorKv { k_dim: usize, v_dim: usize, dtype: DType },
     /// Fixed-size row-major sliding-window KV ring (`[ring_slots, kv_dim]` of
     /// `dtype`), matching Gemma 4 SWA, Glimmer SWA, and Inkling 2 SWA Vulkan
     /// shader layouts directly with zero extra copies.
@@ -68,7 +71,7 @@ impl LayerStatePlan {
             Self::LinearKv { kv_heads, head_dim, format } => {
                 2 * kv_heads * format.row_bytes(head_dim)
             }
-            Self::RowMajorKv { kv_dim, dtype } => 2 * kv_dim * dtype.size(),
+            Self::RowMajorKv { k_dim, v_dim, dtype } => (k_dim + v_dim) * dtype.size(),
             Self::RowMajorRingKv { .. }
             | Self::SharedKv { .. }
             | Self::Gdn { .. }
@@ -136,11 +139,13 @@ pub(crate) enum LayerStateSlot {
         head_dim: usize,
         format: KvFormat,
     },
-    /// Append-only row-major KV cache (`[capacity, kv_dim]` of `dtype`).
+    /// Append-only row-major KV cache (`k: [capacity, k_dim]`,
+    /// `v: [capacity, v_dim]` of `dtype`).
     RowMajorKv {
         k: Tensor,
         v: Tensor,
-        kv_dim: usize,
+        k_dim: usize,
+        v_dim: usize,
         dtype: DType,
     },
     /// Fixed-size row-major sliding-window KV ring (`[ring_slots, kv_dim]` of
@@ -186,10 +191,11 @@ impl LayerStateSlot {
                 head_dim,
                 format,
             },
-            LayerStatePlan::RowMajorKv { kv_dim, dtype } => Self::RowMajorKv {
-                k: Tensor::zeros(ctx, &[capacity, kv_dim], dtype)?,
-                v: Tensor::zeros(ctx, &[capacity, kv_dim], dtype)?,
-                kv_dim,
+            LayerStatePlan::RowMajorKv { k_dim, v_dim, dtype } => Self::RowMajorKv {
+                k: Tensor::zeros(ctx, &[capacity, k_dim], dtype)?,
+                v: Tensor::zeros(ctx, &[capacity, v_dim], dtype)?,
+                k_dim,
+                v_dim,
                 dtype,
             },
             LayerStatePlan::RowMajorRingKv { kv_dim, dtype, window, ring_slots } => {
@@ -331,8 +337,12 @@ pub(crate) enum SlotSnapshot {
     /// [`LayerStateSlot::RowMajorRingKv`] (`k`, `v`), in chronological order
     /// for `pos.min(window)` rows.
     Ring { buffers: Vec<Vec<u8>> },
-    /// GPU snapshot of a [`LayerStateSlot::Gdn`] slot.
+    /// GPU snapshot of a [`LayerStateSlot::Gdn`] slot (uncompressed FP32
+    /// recurrent state).
     Gdn { state: Tensor, conv: Tensor, conv_bf16: Option<Tensor> },
+    /// GPU snapshot of a [`LayerStateSlot::Gdn`] slot whose FP32 recurrent
+    /// state is packed in [`UnifiedSnapshot::gdn_codes`].
+    GdnCompressed { conv: Tensor, conv_bf16: Option<Tensor> },
     /// GPU snapshot of a snapshotted [`LayerStateSlot::AuxTensor`] slot.
     AuxTensor { data: Tensor },
 }
@@ -347,6 +357,9 @@ impl SlotSnapshot {
                 state.byte_len()
                     + conv.byte_len()
                     + conv_bf16.as_ref().map_or(0, Tensor::byte_len)
+            }
+            Self::GdnCompressed { conv, conv_bf16 } => {
+                conv.byte_len() + conv_bf16.as_ref().map_or(0, Tensor::byte_len)
             }
             Self::AuxTensor { data } => data.byte_len(),
         }
@@ -369,6 +382,12 @@ impl SlotSnapshot {
                     out.push(Segment::tensor(cb));
                 }
             }
+            Self::GdnCompressed { conv, conv_bf16 } => {
+                out.push(Segment::tensor(conv));
+                if let Some(cb) = conv_bf16 {
+                    out.push(Segment::tensor(cb));
+                }
+            }
             Self::AuxTensor { data } => {
                 out.push(Segment::tensor(data));
             }
@@ -382,6 +401,10 @@ impl SlotSnapshot {
 pub(crate) struct UnifiedSnapshot {
     pos: usize,
     slots: Vec<SlotSnapshot>,
+    /// Packed INT8 + BF16-scale GDN recurrent states when captured or read in
+    /// [`CachedStates::Int8`] mode. Serialized immediately after the 8-byte
+    /// position header, matching `qwen36::engine`.
+    gdn_codes: Option<Tensor>,
 }
 
 impl UnifiedSnapshot {
@@ -390,19 +413,31 @@ impl UnifiedSnapshot {
         self.pos
     }
 
-    /// Total snapshot payload size in bytes across all slots.
+    /// Total snapshot payload size in bytes across all slots and any packed
+    /// INT8 GDN state codes.
     pub(crate) fn bytes(&self) -> usize {
-        self.slots.iter().map(SlotSnapshot::bytes).sum()
+        self.gdn_codes.as_ref().map_or(0, Tensor::byte_len)
+            + self.slots.iter().map(SlotSnapshot::bytes).sum::<usize>()
     }
 
     /// Disk serialization segment layout matching
     /// [`UnifiedState::live_layout`].
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
         let mut out = checkpoint::layout(self.pos, []);
+        if let Some(codes) = &self.gdn_codes {
+            out.push(Segment::tensor(codes));
+        }
         for slot in &self.slots {
             slot.push_layout(&mut out);
         }
         Ok(out)
+    }
+
+    /// Packed INT8 GDN recurrent state tensor, if this snapshot was captured
+    /// or read in [`CachedStates::Int8`] mode.
+    #[allow(dead_code)]
+    pub(crate) fn gdn_codes(&self) -> Option<&Tensor> {
+        self.gdn_codes.as_ref()
     }
 
     /// Per-slot snapshot entries in layer order.
@@ -441,6 +476,7 @@ pub(crate) struct UnifiedState {
     verified_end: usize,
     rope_delta: i64,
     supports_rope_delta: bool,
+    cached_states: CachedStates,
     slots: Vec<LayerStateSlot>,
     bytes_per_token: usize,
     fixed_bytes: usize,
@@ -448,7 +484,8 @@ pub(crate) struct UnifiedState {
 
 impl UnifiedState {
     /// Validates `plans` and allocates all live layer slots at `capacity`
-    /// (clamped to at least `1` token, up to `max_seq`).
+    /// (clamped to at least `1` token, up to `max_seq`). Defaults
+    /// `cached_states` to [`CachedStates::Exact`].
     pub(crate) fn new(
         ctx: &MetalContext,
         plans: &[LayerStatePlan],
@@ -483,10 +520,24 @@ impl UnifiedState {
             verified_end: 0,
             rope_delta: 0,
             supports_rope_delta,
+            cached_states: CachedStates::Exact,
             slots,
             bytes_per_token,
             fixed_bytes,
         })
+    }
+
+    /// Configures the snapshot storage format for GDN recurrent states.
+    #[allow(dead_code)]
+    pub(crate) fn set_cached_states(&mut self, mode: CachedStates) {
+        self.cached_states = mode;
+    }
+
+    /// Returns the configured snapshot storage format for GDN recurrent
+    /// states.
+    #[allow(dead_code)]
+    pub(crate) fn cached_states(&self) -> CachedStates {
+        self.cached_states
     }
 
     /// Current sequence position.
@@ -497,6 +548,11 @@ impl UnifiedState {
     /// Advances the position cursor after a committed GPU pass.
     pub(crate) fn advance(&mut self, n: usize) {
         self.pos += n;
+    }
+
+    /// Furthest provisional speculative write recorded past `self.pos`.
+    pub(crate) fn verified_end(&self) -> usize {
+        self.verified_end
     }
 
     /// Records the furthest provisional speculative write past `self.pos` so
@@ -527,11 +583,11 @@ impl UnifiedState {
     }
 
     /// Clamps the state cursor back to `pos`. Recurrent and sliding-window
-    /// slots are not rewound; use [`Self::restore`] or [`Self::reset`] to
-    /// invalidate them.
+    /// slots are not rewound; `verified_end` is kept non-decreasing because
+    /// truncated ring slots still contain previously written speculative rows.
+    /// Use [`Self::restore`] or [`Self::reset`] to invalidate them.
     pub(crate) fn truncate(&mut self, pos: usize) {
         self.pos = self.pos.min(pos);
-        self.verified_end = self.verified_end.min(self.pos);
     }
 
     /// Rewinds the state cursor back to `pos`, failing if `pos` is past the
@@ -753,12 +809,12 @@ impl UnifiedState {
                         },
                     ));
                 }
-                LayerStateSlot::RowMajorKv { kv_dim, dtype, .. } => {
+                LayerStateSlot::RowMajorKv { k_dim, v_dim, dtype, .. } => {
                     pending.push((
                         idx,
                         GrownSlot::RowMajorKv {
-                            k: Tensor::zeros(ctx, &[new_cap, *kv_dim], *dtype)?,
-                            v: Tensor::zeros(ctx, &[new_cap, *kv_dim], *dtype)?,
+                            k: Tensor::zeros(ctx, &[new_cap, *k_dim], *dtype)?,
+                            v: Tensor::zeros(ctx, &[new_cap, *v_dim], *dtype)?,
                         },
                     ));
                 }
@@ -861,6 +917,9 @@ impl UnifiedState {
         let mut snap_slots = Vec::with_capacity(self.slots.len());
         let mut gpu_pairs: Vec<(&Tensor, usize)> = Vec::new();
         let mut gpu_dsts: Vec<Tensor> = Vec::new();
+        let use_int8 = self.cached_states == CachedStates::Int8;
+        let mut gdn_state_refs: Vec<&Tensor> = Vec::new();
+        let mut gdn_dims: Vec<(usize, usize)> = Vec::new();
 
         for slot in &self.slots {
             match slot {
@@ -869,12 +928,15 @@ impl UnifiedState {
                         pack_row_major_ring_kv(k, v, *window, *ring_slots, pos);
                     snap_slots.push(SlotSnapshot::Ring { buffers });
                 }
-                LayerStateSlot::Gdn { state, conv, conv_bf16, .. } => {
-                    let s_dst = Tensor::uninit(ctx, state.shape(), state.dtype())?;
+                LayerStateSlot::Gdn {
+                    state,
+                    conv,
+                    conv_bf16,
+                    v_heads,
+                    head_dim,
+                    ..
+                } => {
                     let c_dst = Tensor::uninit(ctx, conv.shape(), conv.dtype())?;
-                    let s_idx = gpu_dsts.len();
-                    gpu_dsts.push(s_dst.clone());
-                    gpu_pairs.push((state, s_idx));
                     let c_idx = gpu_dsts.len();
                     gpu_dsts.push(c_dst.clone());
                     gpu_pairs.push((conv, c_idx));
@@ -887,11 +949,27 @@ impl UnifiedState {
                     } else {
                         None
                     };
-                    snap_slots.push(SlotSnapshot::Gdn {
-                        state: s_dst,
-                        conv: c_dst,
-                        conv_bf16: cb_dst,
-                    });
+                    if use_int8 {
+                        let rows = v_heads
+                            .checked_mul(*head_dim)
+                            .context("GDN state codec rows overflow")?;
+                        gdn_dims.push((rows, *head_dim));
+                        gdn_state_refs.push(state);
+                        snap_slots.push(SlotSnapshot::GdnCompressed {
+                            conv: c_dst,
+                            conv_bf16: cb_dst,
+                        });
+                    } else {
+                        let s_dst = Tensor::uninit(ctx, state.shape(), state.dtype())?;
+                        let s_idx = gpu_dsts.len();
+                        gpu_dsts.push(s_dst.clone());
+                        gpu_pairs.push((state, s_idx));
+                        snap_slots.push(SlotSnapshot::Gdn {
+                            state: s_dst,
+                            conv: c_dst,
+                            conv_bf16: cb_dst,
+                        });
+                    }
                 }
                 LayerStateSlot::AuxTensor { tensor: Some(t), snapshot: true } => {
                     let dst = Tensor::uninit(ctx, t.shape(), t.dtype())?;
@@ -910,6 +988,37 @@ impl UnifiedState {
             }
         }
 
+        let gdn_codes = if use_int8 {
+            if let Some((layers, rows, cols)) = uniform_gdn_codec_shape(gdn_dims)? {
+                let state_bytes = checked_f32_bytes(rows, cols)?;
+                for state in &gdn_state_refs {
+                    ensure!(
+                        state.dtype() == DType::F32 && state.byte_len() == state_bytes,
+                        "GDN state codec expects FP32 state of {state_bytes} bytes, got {:?} {} bytes",
+                        state.dtype(),
+                        state.byte_len()
+                    );
+                }
+                let layer_bytes = checked_codec_layer_bytes(rows, cols)?;
+                let total = layers
+                    .checked_mul(layer_bytes)
+                    .context("GDN state codec snapshot size overflow")?;
+                let codes = Tensor::uninit(ctx, &[total], DType::I8)?;
+                state_codec::quantize_f32_ptrs(
+                    ctx,
+                    &gdn_state_refs,
+                    &codes,
+                    rows,
+                    cols,
+                )?;
+                Some(codes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         if !gpu_pairs.is_empty() {
             let copies: Vec<BlitCopy<'_>> = gpu_pairs
                 .into_iter()
@@ -924,7 +1033,7 @@ impl UnifiedState {
             ctx.blit_copy(&copies)?;
         }
 
-        Ok(UnifiedSnapshot { pos, slots: snap_slots })
+        Ok(UnifiedSnapshot { pos, slots: snap_slots, gdn_codes })
     }
 
     /// Restores all recurrent and sliding-window ring slots and the position
@@ -950,6 +1059,9 @@ impl UnifiedState {
 
         let mut copies: Vec<BlitCopy<'_>> = Vec::new();
         let mut ring_restores: Vec<(usize, &[Vec<u8>])> = Vec::new();
+        let has_gdn_codes = snapshot.gdn_codes.is_some();
+        let mut gdn_state_refs: Vec<&Tensor> = Vec::new();
+        let mut gdn_dims: Vec<(usize, usize)> = Vec::new();
 
         for (idx, (dst, src)) in self.slots.iter().zip(&snapshot.slots).enumerate() {
             match (dst, src) {
@@ -980,6 +1092,10 @@ impl UnifiedState {
                     },
                 ) => {
                     ensure!(
+                        !has_gdn_codes,
+                        "slot {idx} uncompressed GDN snapshot conflicts with gdn_codes buffer"
+                    );
+                    ensure!(
                         ss.byte_len() == ds.byte_len(),
                         "slot {idx} GDN state len {} != expected {}",
                         ss.byte_len(),
@@ -1008,6 +1124,47 @@ impl UnifiedState {
                     }
                 }
                 (
+                    LayerStateSlot::Gdn {
+                        state: ds,
+                        conv: dc,
+                        conv_bf16: dcb,
+                        v_heads,
+                        head_dim,
+                        ..
+                    },
+                    SlotSnapshot::GdnCompressed { conv: sc, conv_bf16: scb },
+                ) => {
+                    ensure!(
+                        has_gdn_codes,
+                        "slot {idx} compressed GDN snapshot missing gdn_codes buffer"
+                    );
+                    ensure!(
+                        sc.byte_len() == dc.byte_len(),
+                        "slot {idx} GDN conv len {} != expected {}",
+                        sc.byte_len(),
+                        dc.byte_len()
+                    );
+                    copies.push(full_blit(sc, dc));
+                    match (dcb, scb) {
+                        (Some(dst_cb), Some(src_cb)) => {
+                            ensure!(
+                                src_cb.byte_len() == dst_cb.byte_len(),
+                                "slot {idx} GDN conv_bf16 len {} != expected {}",
+                                src_cb.byte_len(),
+                                dst_cb.byte_len()
+                            );
+                            copies.push(full_blit(src_cb, dst_cb));
+                        }
+                        (None, None) => {}
+                        _ => bail!("slot {idx} GDN conv_bf16 presence mismatch"),
+                    }
+                    let rows = v_heads
+                        .checked_mul(*head_dim)
+                        .context("GDN state codec rows overflow")?;
+                    gdn_dims.push((rows, *head_dim));
+                    gdn_state_refs.push(ds);
+                }
+                (
                     LayerStateSlot::AuxTensor { tensor: Some(dt), snapshot: true },
                     SlotSnapshot::AuxTensor { data: st },
                 ) => {
@@ -1031,8 +1188,38 @@ impl UnifiedState {
             }
         }
 
+        let pending_dequant = if let Some(codes) = &snapshot.gdn_codes {
+            let Some((layers, rows, cols)) = uniform_gdn_codec_shape(gdn_dims)? else {
+                bail!("snapshot carries gdn_codes but state has no compressed GDN slots");
+            };
+            let state_bytes = checked_f32_bytes(rows, cols)?;
+            for state in &gdn_state_refs {
+                ensure!(
+                    state.dtype() == DType::F32 && state.byte_len() == state_bytes,
+                    "GDN state codec expects FP32 state of {state_bytes} bytes, got {:?} {} bytes",
+                    state.dtype(),
+                    state.byte_len()
+                );
+            }
+            let expected = layers
+                .checked_mul(checked_codec_layer_bytes(rows, cols)?)
+                .context("GDN state codec snapshot size overflow")?;
+            ensure!(
+                codes.dtype() == DType::I8 && codes.byte_len() == expected,
+                "GDN state codec buffer mismatch: {:?} {} bytes != expected I8 {expected} bytes",
+                codes.dtype(),
+                codes.byte_len()
+            );
+            Some((codes, rows, cols))
+        } else {
+            None
+        };
+
         if !copies.is_empty() {
             ctx.blit_copy(&copies)?;
+        }
+        if let Some((codes, rows, cols)) = pending_dequant {
+            state_codec::dequantize_f32_ptrs(ctx, codes, &gdn_state_refs, rows, cols)?;
         }
         for (idx, buffers) in ring_restores {
             match &self.slots[idx] {
@@ -1078,15 +1265,15 @@ impl UnifiedState {
                     visit_kv_cache(k, tokens, skip, visitor, idx)?;
                     visit_kv_cache(v, tokens, skip, visitor, idx)?;
                 }
-                LayerStateSlot::RowMajorKv { k, v, kv_dim, .. } => {
+                LayerStateSlot::RowMajorKv { k, v, k_dim, v_dim, .. } => {
                     ensure!(
                         tokens <= k.shape()[0] && tokens <= v.shape()[0],
                         "slot {idx} RowMajorKv prefix {tokens} past capacity (k={}, v={})",
                         k.shape()[0],
                         v.shape()[0]
                     );
-                    visitor.rows(k, 0, tokens, skip, *kv_dim)?;
-                    visitor.rows(v, 0, tokens, skip, *kv_dim)?;
+                    visitor.rows(k, 0, tokens, skip, *k_dim)?;
+                    visitor.rows(v, 0, tokens, skip, *v_dim)?;
                 }
                 LayerStateSlot::RowMajorRingKv { .. }
                 | LayerStateSlot::SharedKv { .. }
@@ -1101,6 +1288,40 @@ impl UnifiedState {
     /// state, matching [`UnifiedSnapshot::layout`] byte-for-byte.
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
         let mut out = checkpoint::layout(self.pos, []);
+        let use_int8 = self.cached_states == CachedStates::Int8;
+        if use_int8 {
+            let mut gdn_dims = Vec::new();
+            let mut gdn_states = Vec::new();
+            for slot in &self.slots {
+                if let LayerStateSlot::Gdn { state, v_heads, head_dim, .. } = slot {
+                    let rows = v_heads
+                        .checked_mul(*head_dim)
+                        .context("GDN state codec rows overflow")?;
+                    gdn_dims.push((rows, *head_dim));
+                    gdn_states.push((state, rows, *head_dim));
+                }
+            }
+            if let Some((_layers, _rows, _cols)) = uniform_gdn_codec_shape(gdn_dims)? {
+                let mut encoded_codes = Vec::new();
+                for (state, rows, cols) in gdn_states {
+                    let state_bytes = checked_f32_bytes(rows, cols)?;
+                    ensure!(
+                        state.dtype() == DType::F32 && state.byte_len() == state_bytes,
+                        "GDN state codec expects FP32 state of {state_bytes} bytes, got {:?} {} bytes",
+                        state.dtype(),
+                        state.byte_len()
+                    );
+                    encoded_codes.extend_from_slice(
+                        &state_codec::quantize_f32_bytes_to_codec_bytes(
+                            state.raw_bytes(),
+                            rows,
+                            cols,
+                        )?,
+                    );
+                }
+                out.push(Segment::Bytes(encoded_codes));
+            }
+        }
         for slot in &self.slots {
             match slot {
                 LayerStateSlot::RowMajorRingKv { k, v, window, ring_slots } => {
@@ -1126,7 +1347,9 @@ impl UnifiedState {
                     }
                 }
                 LayerStateSlot::Gdn { state, conv, conv_bf16, .. } => {
-                    out.push(Segment::tensor(state));
+                    if !use_int8 {
+                        out.push(Segment::tensor(state));
+                    }
                     out.push(Segment::tensor(conv));
                     if let Some(cb) = conv_bf16 {
                         out.push(Segment::tensor(cb));
@@ -1284,15 +1507,55 @@ impl UnifiedState {
         ctx.blit_copy(&copies)
     }
 
-    /// Reads a serialized [`UnifiedSnapshot`] from `r` according to `plans`.
+    /// Reads a serialized [`UnifiedSnapshot`] from `r` according to `plans`
+    /// in [`CachedStates::Exact`] mode.
     pub(crate) fn read_snapshot(
         ctx: &MetalContext,
         plans: &[LayerStatePlan],
         max_seq: usize,
         r: &mut dyn Read,
     ) -> Result<UnifiedSnapshot> {
+        Self::read_snapshot_with_mode(ctx, plans, max_seq, CachedStates::Exact, r)
+    }
+
+    /// Reads a serialized [`UnifiedSnapshot`] from `r` according to `plans`
+    /// and `cached_states`.
+    #[allow(dead_code)]
+    pub(crate) fn read_snapshot_with_mode(
+        ctx: &MetalContext,
+        plans: &[LayerStatePlan],
+        max_seq: usize,
+        cached_states: CachedStates,
+        r: &mut dyn Read,
+    ) -> Result<UnifiedSnapshot> {
         validate_plans(plans)?;
         let pos = checkpoint::read_position(r, max_seq)?;
+        let use_int8 = cached_states == CachedStates::Int8;
+        let gdn_codes = if use_int8 {
+            let mut gdn_dims = Vec::new();
+            for plan in plans {
+                if let LayerStatePlan::Gdn { v_heads, head_dim, .. } = *plan {
+                    let rows = v_heads
+                        .checked_mul(head_dim)
+                        .context("GDN state codec rows overflow")?;
+                    gdn_dims.push((rows, head_dim));
+                }
+            }
+            if let Some((layers, rows, cols)) = uniform_gdn_codec_shape(gdn_dims)? {
+                let total = layers
+                    .checked_mul(checked_codec_layer_bytes(rows, cols)?)
+                    .context("GDN state codec snapshot size overflow")?;
+                let codes = Tensor::uninit(ctx, &[total], DType::I8)?;
+                if total > 0 {
+                    codes.fill_from(r)?;
+                }
+                Some(codes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut slots = Vec::with_capacity(plans.len());
         for (idx, plan) in plans.iter().enumerate() {
             let snap = match *plan {
@@ -1331,17 +1594,30 @@ impl UnifiedState {
                     let conv_elems = qkv_dim
                         .checked_mul(conv_kernel.saturating_sub(1).max(1))
                         .with_context(|| format!("slot {idx} GDN conv size overflow"))?;
-                    let state = checkpoint::read_tensor(ctx, r, state_elems, DType::F32)?;
-                    let conv = checkpoint::read_tensor(ctx, r, conv_elems, DType::F32)?;
-                    let conv_bf16 = if gdn_has_conv_bf16(head_dim, conv_kernel) {
-                        let elems = qkv_dim.checked_mul(3).with_context(|| {
-                            format!("slot {idx} GDN conv_bf16 size overflow")
-                        })?;
-                        Some(checkpoint::read_tensor(ctx, r, elems, DType::BF16)?)
+                    if use_int8 {
+                        let conv = checkpoint::read_tensor(ctx, r, conv_elems, DType::F32)?;
+                        let conv_bf16 = if gdn_has_conv_bf16(head_dim, conv_kernel) {
+                            let elems = qkv_dim.checked_mul(3).with_context(|| {
+                                format!("slot {idx} GDN conv_bf16 size overflow")
+                            })?;
+                            Some(checkpoint::read_tensor(ctx, r, elems, DType::BF16)?)
+                        } else {
+                            None
+                        };
+                        SlotSnapshot::GdnCompressed { conv, conv_bf16 }
                     } else {
-                        None
-                    };
-                    SlotSnapshot::Gdn { state, conv, conv_bf16 }
+                        let state = checkpoint::read_tensor(ctx, r, state_elems, DType::F32)?;
+                        let conv = checkpoint::read_tensor(ctx, r, conv_elems, DType::F32)?;
+                        let conv_bf16 = if gdn_has_conv_bf16(head_dim, conv_kernel) {
+                            let elems = qkv_dim.checked_mul(3).with_context(|| {
+                                format!("slot {idx} GDN conv_bf16 size overflow")
+                            })?;
+                            Some(checkpoint::read_tensor(ctx, r, elems, DType::BF16)?)
+                        } else {
+                            None
+                        };
+                        SlotSnapshot::Gdn { state, conv, conv_bf16 }
+                    }
                 }
                 LayerStatePlan::AuxTensor { elems, dtype, snapshot } => {
                     if snapshot && elems > 0 {
@@ -1355,7 +1631,7 @@ impl UnifiedState {
             slots.push(snap);
         }
         expect_layout_end(r, "snapshot")?;
-        Ok(UnifiedSnapshot { pos, slots })
+        Ok(UnifiedSnapshot { pos, slots, gdn_codes })
     }
 
     /// Whether a plan slice permits historical snapshots via
@@ -1452,6 +1728,44 @@ fn gdn_has_conv_bf16(head_dim: usize, conv_kernel: usize) -> bool {
     head_dim == gdn::GDN_HEAD_DIM && conv_kernel == 4
 }
 
+fn uniform_gdn_codec_shape(
+    dims: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<Option<(usize, usize, usize)>> {
+    let mut count = 0usize;
+    let mut shape: Option<(usize, usize)> = None;
+    for (rows, cols) in dims {
+        ensure!(
+            rows > 0 && cols > 0 && cols.is_multiple_of(state_codec::STATE_CODEC_BLOCK),
+            "GDN state codec requires non-zero rows and columns divisible by {}, got {rows}x{cols}",
+            state_codec::STATE_CODEC_BLOCK
+        );
+        match shape {
+            None => shape = Some((rows, cols)),
+            Some(prev) => ensure!(
+                prev == (rows, cols),
+                "GDN state codec requires uniform layer shapes, got {prev:?} and ({rows}, {cols})"
+            ),
+        }
+        count += 1;
+    }
+    Ok(shape.map(|(rows, cols)| (count, rows, cols)))
+}
+
+fn checked_f32_bytes(rows: usize, cols: usize) -> Result<usize> {
+    rows.checked_mul(cols)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+        .context("GDN state byte size overflow")
+}
+
+fn checked_codec_layer_bytes(rows: usize, cols: usize) -> Result<usize> {
+    let codes = rows.checked_mul(cols).context("GDN state codec codes overflow")?;
+    let scales = (cols / state_codec::STATE_CODEC_BLOCK)
+        .checked_mul(2)
+        .and_then(|b| b.checked_mul(rows))
+        .context("GDN state codec scales overflow")?;
+    codes.checked_add(scales).context("GDN state codec layer bytes overflow")
+}
+
 fn kv_format_row_bytes(format: KvFormat, head_dim: usize) -> Result<Vec<usize>> {
     match format {
         KvFormat::Bf16 => Ok(vec![head_dim * DType::BF16.size()]),
@@ -1488,10 +1802,10 @@ fn validate_plans(plans: &[LayerStatePlan]) -> Result<()> {
                 );
                 let _ = kv_format_row_bytes(format, head_dim)?;
             }
-            LayerStatePlan::RowMajorKv { kv_dim, .. } => {
+            LayerStatePlan::RowMajorKv { k_dim, v_dim, .. } => {
                 ensure!(
-                    kv_dim > 0,
-                    "slot {idx} RowMajorKv requires non-zero kv_dim"
+                    k_dim > 0 && v_dim > 0,
+                    "slot {idx} RowMajorKv requires non-zero k_dim and v_dim"
                 );
             }
             LayerStatePlan::RowMajorRingKv { kv_dim, window, ring_slots, .. } => {

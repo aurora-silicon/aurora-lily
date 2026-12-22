@@ -4582,3 +4582,28 @@ fn graph_model_continuous_batching_gdn_hybrid() {
     let p1 = [7u32, 11, 23, 5, 19];
     verify_batch_matches_solo(&ctx, &model, &[&p0, &p1], "gdn_hybrid");
 }
+
+#[test]
+fn graph_model_kernel_context_and_served_id() {
+    use crate::engine::LanguageModel;
+    use crate::graph_ir::engine::gemma4_served_id_of;
+
+    assert_eq!(GraphModel::KERNEL_CONTEXT, 1_048_576);
+
+    assert_eq!(gemma4_served_id_of("Gemma 4 E2B", 256, 35), "gemma-4-e2b");
+    assert_eq!(gemma4_served_id_of("Gemma 4 E4B", 256, 42), "gemma-4-e4b");
+    assert_eq!(gemma4_served_id_of("Gemma 4 26B A4B", 0, 30), "gemma-4-26b-a4b");
+    assert_eq!(gemma4_served_id_of("MedGemma 2 E4B", 256, 42), "medgemma-2-e4b-it");
+    assert_eq!(
+        gemma4_served_id_of("MedGemma 2 26B A4B", 0, 30),
+        "medgemma-2-26b-a4b-it"
+    );
+
+    let tmp = TempDir::new("served-id");
+    fs::write(tmp.path().join("lily-graph.json"), b"{}").expect("write marker");
+    assert_eq!(GraphModel::served_id(tmp.path()), "graph_ir");
+    assert_eq!(
+        GraphModel::served_id(&tmp.path().join("nonexistent-model.gguf")),
+        "graph_ir"
+    );
+}

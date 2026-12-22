@@ -7,6 +7,7 @@ pub mod ane_prefill;
 pub mod config;
 pub mod gguf;
 pub mod image;
+pub(crate) mod loop_sidecar;
 pub mod positions;
 pub mod tokenizer;
 pub mod vision;
