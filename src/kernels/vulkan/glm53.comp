@@ -2252,14 +2252,14 @@ void main() {
     const uint k0 = lane * 4u;
     const uint64_t sp = arg(5) + 4u * ((uint64_t(head) * D + value) * D + k0);
     vec4 h = F32x4(sp).v[0];
-    // Blocks of eight tokens, each block's inputs loaded before its first
-    // token is used (a token a loop step waited for its loads every step:
-    // 5.5 ms a call at 1 024 rows; 2026-11-14). Rows past n_rows load the
-    // last row and are skipped.
-    for (uint t0 = 0u; t0 < n_rows; t0 += 8u) {
-        vec4 qb[8], kb[8], db[8];
-        float vb[8], bb[8];
-        [[unroll]] for (uint u = 0u; u < 8u; u++) {
+    // Blocks of four tokens: overlaps four tokens' inputs per batch without
+    // overflowing the register file (eight tokens held 112 floats live and
+    // spilled 18:19 at 384 threads; four drops to 0:0 spills, 183 GPRs, and
+    // 576 resident threads with bit-identical recurrence order).
+    for (uint t0 = 0u; t0 < n_rows; t0 += 4u) {
+        vec4 qb[4], kb[4], db[4];
+        float vb[4], bb[4];
+        [[unroll]] for (uint u = 0u; u < 4u; u++) {
             const uint token = min(t0 + u, n_rows - 1u);
             const uint64_t base = uint64_t(token) * projection + head * D;
             qb[u] = F32x4(arg(0) + 4u * (base + k0)).v[0];
@@ -2268,7 +2268,7 @@ void main() {
             vb[u] = F32(arg(2) + 4u * base).v[value];
             bb[u] = F32(arg(4)).v[token * n_heads + head];
         }
-        [[unroll]] for (uint u = 0u; u < 8u; u++) {
+        [[unroll]] for (uint u = 0u; u < 4u; u++) {
             const uint token = t0 + u;
             if (token >= n_rows) break;
             const uint64_t base = uint64_t(token) * projection + head * D;

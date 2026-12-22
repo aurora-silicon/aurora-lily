@@ -318,7 +318,7 @@ pub fn vision_qkv_rope2d_bf16(
         &[&u32_bytes(k), &u32_bytes(n_head), &u32_bytes(m), &f32_bytes(eps)],
         Grid::Threadgroups {
             groups: (3 * n_head, m.div_ceil(64), 1),
-            threadgroup: (64, 1, 1),
+            threadgroup: (128, 1, 1),
         },
     )
 }
@@ -1411,7 +1411,7 @@ pub fn audio_ffn_up_silu_bf16(
     let (name, groups, tg) = if m <= 64 {
         ("eg2_a_ffn_up_silu_bf16_m16", (n.div_ceil(32), m.div_ceil(16), 1), 32)
     } else {
-        ("eg2_a_ffn_up_silu_bf16_m64", (n.div_ceil(64), m.div_ceil(64), 1), 64)
+        ("eg2_a_ffn_up_silu_bf16_m64", (n.div_ceil(64), m.div_ceil(64), 1), 128)
     };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

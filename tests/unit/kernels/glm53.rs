@@ -9488,3 +9488,121 @@ fn g16_q8_0_q6_k_rows_timing() {
         }
     }
 }
+
+/// Interleaved A/B timing for `glm53_kda_prefill_recurrence` and repacked Q8_0
+/// `_bx4` (`m = 64`). Prints median/best ms and FNV-1a output hash for
+/// bit-exact verification.
+#[test]
+#[ignore = "timing only"]
+fn glm53_kda_and_bx_ab_timing() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x6153_2026);
+    // 1. KDA prefill recurrence (16 heads, 512 rows — directly dispatches glm53_kda_prefill_recurrence).
+    {
+        let (heads, rows) = (16usize, 512usize);
+        let p = heads * 128;
+        let q = tensor(&ctx, &f32s(&mut rng, rows * p, -0.5, 0.5));
+        let k = tensor(&ctx, &f32s(&mut rng, rows * p, -0.5, 0.5));
+        let v = tensor(&ctx, &f32s(&mut rng, rows * p, -0.5, 0.5));
+        let decay = tensor(&ctx, &f32s(&mut rng, rows * p, 0.85, 0.99));
+        let beta = tensor(&ctx, &f32s(&mut rng, rows * heads, -1.0, 1.0));
+        let state = zeros(&ctx, heads * 128 * 128);
+        let out = zeros(&ctx, rows * p);
+        let snap = zeros(&ctx, heads * 128 * 128);
+        let rec = ctx
+            .pipeline("glm53_kda_prefill_recurrence", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let mut ms = Vec::new();
+        for rep in 0..32 {
+            let pass = ctx.begin().unwrap();
+            pass.dispatch_at(
+                &rec,
+                &[
+                    q.binding(),
+                    k.binding(),
+                    v.binding(),
+                    decay.binding(),
+                    beta.binding(),
+                    state.binding(),
+                    out.binding(),
+                    snap.binding(),
+                ],
+                &[&u32_bytes(heads), &u32_bytes(rows), &u32_bytes(rows)],
+                Grid::Threadgroups { groups: (heads, 32, 1), threadgroup: (128, 1, 1) },
+            )
+            .unwrap();
+            let t = std::time::Instant::now();
+            pass.commit_wait().unwrap();
+            if rep >= 6 {
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let st0 = zeros(&ctx, heads * 128 * 128);
+        let out0 = zeros(&ctx, rows * p);
+        run(&ctx, |pass| {
+            pass.dispatch_at(
+                &rec,
+                &[
+                    q.binding(),
+                    k.binding(),
+                    v.binding(),
+                    decay.binding(),
+                    beta.binding(),
+                    st0.binding(),
+                    out0.binding(),
+                    snap.binding(),
+                ],
+                &[&u32_bytes(heads), &u32_bytes(rows), &u32_bytes(rows)],
+                Grid::Threadgroups { groups: (heads, 32, 1), threadgroup: (128, 1, 1) },
+            )
+            .unwrap();
+        });
+        let hash =
+            out0.to_f32().unwrap().iter().fold(0xcbf2_9ce4_8422_2325u64, |a, val| {
+                (a ^ u64::from(val.to_bits())).wrapping_mul(0x100_0000_01b3)
+            });
+        eprintln!(
+            "AB glm53_kda_rec rows={rows} median {:.4} best {:.4} ms hash {hash:016x}",
+            ms[ms.len() / 2],
+            ms[0]
+        );
+    }
+    // 2. Repacked Q8_0 _bx4 (m=64).
+    let (n, k, m, calls) = (4096usize, 4096usize, 64usize, 16usize);
+    let raw_q8 = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+    let w_q8_raw = QWeight::from_bytes(&ctx, &raw_q8, GgmlType::Q8_0, k, n).unwrap();
+    let mut w_q8_rep = None;
+    run(&ctx, |p| {
+        w_q8_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_q8_raw).unwrap());
+    });
+    let w_q8_rep = w_q8_rep.unwrap();
+    let x = tensor(&ctx, &f32s(&mut rng, m * k, -1.0, 1.0));
+    let xb = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+    let y = zeros(&ctx, m * n);
+    run(&ctx, |p| to_bf16(&ctx, p, &x, &xb, m * k).unwrap());
+    let mut ms = Vec::new();
+    for rep in 0..32 {
+        let pass = ctx.begin().unwrap();
+        for _ in 0..calls {
+            gemm_bx(&ctx, &pass, &w_q8_rep, &xb, &y, m).unwrap();
+        }
+        let t = std::time::Instant::now();
+        pass.commit_wait().unwrap();
+        if rep >= 6 {
+            ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+        }
+    }
+    ms.sort_by(f64::total_cmp);
+    let hash = y.to_f32().unwrap().iter().fold(0xcbf2_9ce4_8422_2325u64, |a, val| {
+        (a ^ u64::from(val.to_bits())).wrapping_mul(0x100_0000_01b3)
+    });
+    eprintln!(
+        "AB glm53_rq8_bx4_m64 median {:.4} best {:.4} ms hash {hash:016x}",
+        ms[ms.len() / 2],
+        ms[0]
+    );
+}

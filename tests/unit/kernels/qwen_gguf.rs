@@ -3589,6 +3589,57 @@ fn hc_up_mix_prefill_bf16_matches_cpu() {
     }
 }
 
+/// `hc_up_mix_prefill_bf16` at Qwen4's prefill shape. Prints the median and
+/// best ms a call and an FNV-1a hash of the output bits: run it once per
+/// shader build (`LILY_VK_SHADER_DIR`), interleaved. Equal hashes mean the
+/// builds are bit-identical on this input.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn hc_up_mix_prefill_bf16_timing() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7164);
+    let (h, g, r) = (2048usize, 4usize, 256usize);
+    let wide = g * h;
+    let raw_up = random_blocks(&mut rng, GgmlType::Bf16, wide * r);
+    let w_up = QWeight::from_bytes(&ctx, &raw_up, GgmlType::Bf16, r, wide).unwrap();
+    for m in [128usize, 512, 2048] {
+        let (_, t_act) = bf16_input(&ctx, &mut rng, m * r);
+        let (_, t_hn) = bf16_input(&ctx, &mut rng, m * wide);
+        let t_mixed = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+        let calls = 8192 / m;
+        let mut ms = Vec::new();
+        for rep in 0..40 {
+            let pass = ctx.begin().unwrap();
+            for _ in 0..calls {
+                hc_up_mix_prefill_bf16(
+                    &ctx, &pass, &t_act, &w_up, &t_hn, &t_mixed, m, h, g,
+                )
+                .unwrap();
+            }
+            let t = std::time::Instant::now();
+            pass.commit_wait().unwrap();
+            // The GPU clock ramps up over the first passes.
+            if rep >= 10 {
+                ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let hash =
+            t_mixed.to_f32().unwrap().iter().fold(0xcbf2_9ce4_8422_2325u64, |a, v| {
+                (a ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3)
+            });
+        eprintln!(
+            "AB hc_up_mix_bf16 m={m} median {:.4} best {:.4} ms hash {hash:016x}",
+            ms[ms.len() / 2],
+            ms[0]
+        );
+    }
+}
+
 /// Fused 8x8x8 BF16 cooperative-matrix prefill hyper-connection up-projection +
 /// stream mix (`hc_up_mix_prefill_m8`) matches the f32 CPU reference for Q8_0
 /// and BF16 weights across ragged row counts, `G < 4`, and scale-overflow
