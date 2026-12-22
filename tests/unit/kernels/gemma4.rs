@@ -3640,14 +3640,22 @@ mod i8_nax_tests {
                     };
                     for r in 0..hid {
                         let d_row = &dnw[(e * hid + r) * ff..][..ff];
-                        want[i * hid + r] += dot(d_row, &mid_q);
                         if dn_uses_i8 {
+                            want[i * hid + r] += dot(d_row, &mid_q);
                             let max_step = d_row
                                 .iter()
                                 .enumerate()
                                 .map(|(j, &dv)| dv.abs() * mid_sx[j / 32])
                                 .fold(0.0f32, f32::max);
                             step_bound[i * hid + r] += max_step;
+                        } else {
+                            // Non-INT8 down (`glm53_gemm_moe_*`) rounds weights
+                            // to BF16 in `GM_STORE_TILE2` before MMA.
+                            let d_bf16: Vec<f32> = d_row
+                                .iter()
+                                .map(|&v| half::bf16::from_f32(v).to_f32())
+                                .collect();
+                            want[i * hid + r] += dot(&d_bf16, &mid_q);
                         }
                     }
                 }
