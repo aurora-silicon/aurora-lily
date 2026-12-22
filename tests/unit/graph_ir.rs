@@ -3117,8 +3117,12 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
     .expect("write lily-graph.json");
 
     let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let exact_opts = LoadOptions {
+        cached_states: crate::kernels::state_codec::CachedStates::Exact,
+        ..LoadOptions::default()
+    };
     let model =
-        GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
+        GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
             .expect("load GDN hybrid GraphModel");
     assert!(!model.weight_buffers().is_empty());
     let fmt = model.persistence_format().expect("persistence_format");
@@ -3221,6 +3225,48 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
     for (i, (&a, &b)) in orig_logits.iter().zip(&got_logits).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "GDN hybrid restored logit {i}");
     }
+
+    // Also exercise default CachedStates::Int8 persistence (snapshot/live_layout/read_snapshot/restore).
+    let int8_model =
+        GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
+            .expect("load GDN hybrid GraphModel (int8)");
+    let gdn_snap_state_bytes =
+        crate::kernels::state_codec::state_codec_layer_bytes(
+            (vh * gd) as usize,
+            gd as usize,
+        ) as u64;
+    let gdn_snap_int8 =
+        gdn_snap_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
+    assert_eq!(
+        int8_model.session_bytes(cap, 1),
+        Some(
+            cap as u64 * kv_bytes_per_tok
+                + live_gdn_copies * gdn_per_copy
+                + gdn_snap_int8
+        )
+    );
+    let mut int8_state = int8_model.new_state(&ctx, cap).expect("int8 state");
+    let mut int8_sc =
+        int8_model.new_scratch_with_capacity(&ctx, cap).expect("int8 scratch");
+    int8_sc.begin_request();
+    int8_model
+        .prefill(&ctx, &mut int8_state, &mut int8_sc, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .expect("int8 prefill");
+    let int8_snap = int8_state.snapshot(&ctx).expect("int8 snapshot");
+    assert_eq!(int8_snap.bytes() as u64, gdn_snap_int8);
+    let mut int8_snap_bytes = Vec::new();
+    int8_snap.write_to(&mut int8_snap_bytes).expect("int8 snap.write_to");
+    let int8_live = int8_state.live_layout().expect("int8 live_layout");
+    let mut int8_live_bytes = Vec::new();
+    unsafe { write_layout(&int8_live, &mut int8_live_bytes, None) }
+        .expect("int8 write_layout");
+    assert_eq!(int8_snap_bytes, int8_live_bytes);
+    let int8_restored_snap = int8_model
+        .read_snapshot(&ctx, &mut Cursor::new(&int8_snap_bytes))
+        .expect("int8 read_snapshot");
+    let mut int8_restored = int8_model.new_state(&ctx, cap).expect("int8 restored");
+    int8_restored.restore(&ctx, &int8_restored_snap).expect("int8 restore");
+    assert_eq!(int8_restored.pos(), prompt.len());
 }
 
 #[test]
@@ -4571,8 +4617,12 @@ fn graph_model_continuous_batching_gdn_hybrid() {
     .expect("write lily-graph.json");
 
     let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let exact_opts = LoadOptions {
+        cached_states: crate::kernels::state_codec::CachedStates::Exact,
+        ..LoadOptions::default()
+    };
     let model =
-        GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
+        GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
             .expect("load GDN hybrid GraphModel");
     assert_eq!(model.max_batch_rows(), crate::graph_ir::runner::MAX_BATCH_ROWS);
     assert!(model.supports_rows_parking());
@@ -5103,7 +5153,7 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
 
     let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
     let opts = LoadOptions { mtp_drafts: 3, ..LoadOptions::default() };
-    let model = GraphModel::load_locked(&ctx, tmp.path(), &opts, || Ok(()))
+    let model = GraphModel::load_locked(&ctx, &gguf_path, &opts, || Ok(()))
         .expect("load GDN hybrid GraphModel with MTP");
     assert_eq!(model.max_drafts(), 3);
 
