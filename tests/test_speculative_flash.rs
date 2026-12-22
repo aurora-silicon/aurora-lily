@@ -4,7 +4,7 @@
 //! a session survives the disk-tier round trip, and plain decoding grows the
 //! caches across a capacity step while a step is parked.
 
-use lily::engine::{Persistence, Speculation};
+use lily::engine::{Persistence, Prefill, Speculation};
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::path::Path;
@@ -15,7 +15,7 @@ use lily::engine::{DecodeStateApi, LanguageModel, LoadOptions, SnapshotApi};
 use lily::generate::{FinishReason, GenerateOptions, Generator};
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
-use lily::qwen4exp::Qwen4ExpModel;
+use lily::graph_ir::{GraphModel, GraphState};
 use lily::thinking::{
     Action, ThinkingControl, ThinkingSettings, ThinkingTexts, ThinkingTokens,
 };
@@ -32,7 +32,7 @@ fn prompt(generator: &Generator) -> Result<Vec<u32>> {
 
 fn run(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     generator: &Generator,
     prompt: &[u32],
     params: &SamplingParams,
@@ -74,7 +74,7 @@ fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
     let dir = Path::new(&path);
     let ctx = MetalContext::new()?;
     assert!(ctx.matrix_units());
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         &ctx,
         dir,
         &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
@@ -113,7 +113,7 @@ fn flash_next_wide_agrees_with_short_verification() -> Result<()> {
     let path = model_dir()?;
     let dir = Path::new(&path);
     let ctx = MetalContext::new()?;
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         &ctx,
         dir,
         &LoadOptions {
@@ -142,140 +142,6 @@ fn flash_next_wide_agrees_with_short_verification() -> Result<()> {
     Ok(())
 }
 
-/// Every draft count yields the same tokens (each emitted token is the
-/// trunk's own draw for its prefix; drafts only decide how many rows a pass
-/// confirms), under greedy and under seeded sampling. Seeded sampling runs
-/// without the narrow draft head and the draft gate: they change the
-/// proposals and the rows a step verifies (the narrow head switches to the
-/// whole one at a step boundary, which depends on the draft count), which
-/// keeps the distribution but not a seed's tokens.
-#[test]
-#[ignore = "requires LILY_MODEL_DIR_FLASH"]
-fn speculative_output_is_invariant_to_the_draft_count() -> Result<()> {
-    let dir = model_dir()?;
-    let ctx = MetalContext::new()?;
-    let mut model = <Qwen4ExpModel as LanguageModel>::load(
-        &ctx,
-        Path::new(&dir),
-        &LoadOptions { mtp_drafts: 3, ..LoadOptions::default() },
-    )?;
-    assert!(model.max_drafts() > 0, "checkpoint has no draft head");
-    let mut generator = Generator::from_model_dir(Path::new(&dir))?;
-    generator.add_stop_tokens(&model.eos_token_ids());
-    let prompt = prompt(&generator)?;
-    let sampled = SamplingParams {
-        temperature: 0.8,
-        top_k: 40,
-        top_p: 0.95,
-        seed: 11,
-        ..SamplingParams::greedy()
-    };
-    for params in [SamplingParams::greedy(), sampled] {
-        model.set_draft_policy(params.is_greedy(), params.is_greedy());
-        let (one, drafted, _) = run(&ctx, &model, &generator, &prompt, &params, 1, 48)?;
-        assert!(drafted > 0, "no drafts were proposed");
-        for k in [2usize, 3] {
-            let (many, _, _) = run(&ctx, &model, &generator, &prompt, &params, k, 48)?;
-            assert_eq!(
-                many, one,
-                "drafts={k} vs drafts=1 (temperature {})",
-                params.temperature
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The draft head's narrow LM head and the draft gate never change greedy
-/// output: with both on and with both off, every draft count gives the
-/// same tokens, on English and on Italian text (where the narrow head
-/// falls back to the whole one).
-#[test]
-#[ignore = "requires LILY_MODEL_DIR_FLASH"]
-fn the_narrow_head_and_the_gate_keep_greedy_output() -> Result<()> {
-    let dir = model_dir()?;
-    let ctx = MetalContext::new()?;
-    let mut model = <Qwen4ExpModel as LanguageModel>::load(
-        &ctx,
-        Path::new(&dir),
-        &LoadOptions { mtp_drafts: 3, ..LoadOptions::default() },
-    )?;
-    let mut generator = Generator::from_model_dir(Path::new(&dir))?;
-    generator.add_stop_tokens(&model.eos_token_ids());
-    let italian = generator.tokenizer().encode(
-        "<|im_start|>user\nRaccontami in poche frasi la storia di Firenze nel Rinascimento.<|im_end|>\n<|im_start|>assistant\n",
-    )?;
-    let greedy = SamplingParams::greedy();
-    for prompt in [prompt(&generator)?, italian] {
-        model.set_draft_policy(false, false);
-        let (want, _, _) = run(&ctx, &model, &generator, &prompt, &greedy, 2, 64)?;
-        model.set_draft_policy(true, true);
-        for k in [1usize, 2, 3] {
-            let (got, drafted, _) = run(&ctx, &model, &generator, &prompt, &greedy, k, 64)?;
-            assert!(drafted > 0, "no drafts were proposed");
-            assert_eq!(got, want, "narrow head and gate, drafts={k}");
-        }
-    }
-    Ok(())
-}
-
-/// Under the expert cache every MoE layer of a pass waits for its misses to
-/// be read; a prefill pass is gated, submitted layer by layer as they are
-/// (`ComputePass::gate_host_waits`), and a decode or verify pass waits on
-/// the queue. Both produce what the resident model does, and no wait is
-/// reported as timed out (that faults the context and fails the run).
-#[test]
-#[ignore = "requires LILY_MODEL_DIR_FLASH"]
-fn the_expert_cache_generates_what_the_resident_model_does() -> Result<()> {
-    let dir = model_dir()?;
-    let ctx = MetalContext::new()?;
-    let load = |expert_slots| {
-        <Qwen4ExpModel as LanguageModel>::load(
-            &ctx,
-            Path::new(&dir),
-            &LoadOptions { mtp_drafts: 2, expert_slots, ..LoadOptions::default() },
-        )
-    };
-    let sampled = SamplingParams {
-        temperature: 0.8,
-        top_k: 40,
-        top_p: 0.95,
-        seed: 11,
-        ..SamplingParams::greedy()
-    };
-    let runs = |model: &Qwen4ExpModel| -> Result<Vec<Vec<u32>>> {
-        let mut generator = Generator::from_model_dir(Path::new(&dir))?;
-        generator.add_stop_tokens(&model.eos_token_ids());
-        // Four times the prompt: a prefill pass of more rows than a verify
-        // pass, so it is gated.
-        let prompt = prompt(&generator)?.repeat(4);
-        let mut out = Vec::new();
-        for (params, drafts) in [(SamplingParams::greedy(), 0), (sampled, 2)] {
-            out.push(run(&ctx, model, &generator, &prompt, &params, drafts, 48)?.0);
-        }
-        Ok(out)
-    };
-    let resident = load(None)?;
-    assert!(resident.expert_cache_stats().is_none());
-    let expected = runs(&resident)?;
-    let (layers, experts, _) = resident.moe_shape();
-    drop(resident);
-    // An eighth of the experts not resident: a prefill misses some in every
-    // layer, and no resolution can need more than the LRU region holds.
-    let cached = load(Some(layers * experts * 7 / 8))?;
-    let actual = runs(&cached)?;
-    let stats = cached.expert_cache_stats().context("no expert cache")?;
-    assert!(stats.misses > 0, "nothing was read: {}", stats.describe());
-    assert_eq!(
-        actual,
-        expected,
-        "the cached model's tokens differ ({})",
-        stats.describe()
-    );
-    assert!(ctx.fault().is_none(), "{:?}", ctx.fault());
-    Ok(())
-}
-
 /// A session written to and read from the disk-tier layout continues exactly
 /// like the original: prefix caches, recurrent snapshot and draft-head state.
 #[test]
@@ -283,7 +149,7 @@ fn the_expert_cache_generates_what_the_resident_model_does() -> Result<()> {
 fn persisted_session_continues_like_the_original() -> Result<()> {
     let dir = model_dir()?;
     let ctx = MetalContext::new()?;
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         &ctx,
         Path::new(&dir),
         &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
@@ -384,7 +250,7 @@ fn a_checkpoint_inside_an_entry_longer_than_the_restoring_state_restores_exactly
 -> Result<()> {
     let dir = model_dir()?;
     let ctx = MetalContext::new()?;
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         &ctx,
         Path::new(&dir),
         &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
@@ -470,7 +336,7 @@ fn a_checkpoint_inside_an_entry_longer_than_the_restoring_state_restores_exactly
 fn plain_decoding_grows_the_caches_across_a_capacity_step() -> Result<()> {
     let dir = model_dir()?;
     let ctx = MetalContext::new()?;
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         &ctx,
         Path::new(&dir),
         &LoadOptions { mtp_drafts: 0, ..LoadOptions::default() },
@@ -523,12 +389,11 @@ fn plain_decoding_grows_the_caches_across_a_capacity_step() -> Result<()> {
 #[ignore = "requires LILY_MODEL_DIR_FLASH"]
 fn decode_checkpoints_change_no_token() -> Result<()> {
     use lily::generate::DecodeCheckpointer;
-    use lily::qwen4exp::DecodeState;
     use lily::serve::session::DecodeCheckpoints;
 
     let dir = model_dir()?;
     let ctx = MetalContext::new()?;
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         &ctx,
         Path::new(&dir),
         &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
@@ -553,8 +418,8 @@ fn decode_checkpoints_change_no_token() -> Result<()> {
             let mut state = model.new_state(&ctx, capacity)?;
             model.prefill(&ctx, &mut state, &mut scratch, &prompt[..n - 1], None)?;
             let mut checkpoints =
-                DecodeCheckpoints::<DecodeState>::new(every, 64, n - 1);
-            let checkpointer: &mut dyn DecodeCheckpointer<DecodeState> =
+                DecodeCheckpoints::<GraphState>::new(every, 64, n - 1);
+            let checkpointer: &mut dyn DecodeCheckpointer<GraphState> =
                 &mut checkpoints;
             let g = generator.generate_checkpointed(
                 &ctx,
@@ -614,14 +479,14 @@ fn thinking_tokens(generator: &Generator) -> Result<Arc<ThinkingTokens>> {
 #[allow(clippy::too_many_arguments)]
 fn controlled_run(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     generator: &Generator,
     prompt: &[u32],
     drafts: usize,
     max_tokens: usize,
     thinking: Option<&RefCell<ThinkingControl>>,
     every: usize,
-) -> Result<(Vec<u32>, lily::qwen4exp::DecodeState, FinishReason)> {
+) -> Result<(Vec<u32>, lily::graph_ir::GraphState, FinishReason)> {
     controlled_run_stopping(
         ctx,
         model,
@@ -639,7 +504,7 @@ fn controlled_run(
 #[allow(clippy::too_many_arguments)]
 fn controlled_run_stopping(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     generator: &Generator,
     prompt: &[u32],
     drafts: usize,
@@ -647,9 +512,8 @@ fn controlled_run_stopping(
     thinking: Option<&RefCell<ThinkingControl>>,
     every: usize,
     stops: &[u32],
-) -> Result<(Vec<u32>, lily::qwen4exp::DecodeState, FinishReason)> {
+) -> Result<(Vec<u32>, lily::graph_ir::GraphState, FinishReason)> {
     use lily::generate::DecodeCheckpointer;
-    use lily::qwen4exp::DecodeState;
     use lily::serve::session::DecodeCheckpoints;
 
     let greedy = SamplingParams::greedy();
@@ -658,8 +522,8 @@ fn controlled_run_stopping(
     let mut state = model.new_state(ctx, capacity)?;
     let mut scratch = model.new_scratch_with_capacity(ctx, capacity)?;
     model.prefill(ctx, &mut state, &mut scratch, &prompt[..n - 1], None)?;
-    let mut checkpoints = DecodeCheckpoints::<DecodeState>::new(every, 64, n - 1);
-    let checkpointer: &mut dyn DecodeCheckpointer<DecodeState> = &mut checkpoints;
+    let mut checkpoints = DecodeCheckpoints::<GraphState>::new(every, 64, n - 1);
+    let checkpointer: &mut dyn DecodeCheckpointer<GraphState> = &mut checkpoints;
     let options = GenerateOptions {
         max_tokens,
         sampling: &greedy,
@@ -686,7 +550,7 @@ fn controlled_run_stopping(
 /// The logits after feeding `tokens` into a fresh state as one prompt.
 fn prefill_logits(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     tokens: &[u32],
 ) -> Result<Vec<f32>> {
     use lily::engine::ScratchApi;
@@ -729,9 +593,9 @@ fn max_gap(a: &[f32], b: &[f32]) -> f32 {
 /// with a draw each), and the worst logit gap of every step is returned.
 fn forced_gaps(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
-    a: &mut lily::qwen4exp::DecodeState,
-    b: &mut lily::qwen4exp::DecodeState,
+    model: &GraphModel,
+    a: &mut lily::graph_ir::GraphState,
+    b: &mut lily::graph_ir::GraphState,
     feed: &[u32],
 ) -> Result<Vec<f32>> {
     use lily::engine::ScratchApi;
@@ -762,8 +626,8 @@ fn forced_gaps(
 /// thinking control or generation loop involved.
 fn decode_fed(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
-    state: &mut lily::qwen4exp::DecodeState,
+    model: &GraphModel,
+    state: &mut lily::graph_ir::GraphState,
     tokens: &[u32],
 ) -> Result<()> {
     use lily::engine::ScratchApi;
@@ -776,7 +640,7 @@ fn decode_fed(
             state.ensure_capacity(ctx, pos + 1)?;
         }
         scratch.next_token().view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[t]))?;
-        let encoded = <Qwen4ExpModel as LanguageModel>::encode_decode_step(
+        let encoded = <GraphModel as LanguageModel>::encode_decode_step(
             model,
             ctx,
             state,
@@ -800,11 +664,11 @@ fn decode_fed(
 /// one prefill where the loop rests for it.
 fn replica(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     prompt: &[u32],
     stream: &[u32],
     spans: &[std::ops::Range<usize>],
-) -> Result<lily::qwen4exp::DecodeState> {
+) -> Result<lily::graph_ir::GraphState> {
     let n = prompt.len();
     let fed = &stream[..stream.len() - 1];
     let mut state = prefilled(ctx, model, &prompt[..n - 1])?;
@@ -832,9 +696,9 @@ fn replica(
 /// A fresh state that was fed `tokens` as one prompt.
 fn prefilled(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     tokens: &[u32],
-) -> Result<lily::qwen4exp::DecodeState> {
+) -> Result<lily::graph_ir::GraphState> {
     let mut state = model.new_state(ctx, tokens.len() + 64)?;
     let mut scratch = model.new_scratch_with_capacity(ctx, tokens.len() + 64)?;
     model.prefill(ctx, &mut state, &mut scratch, tokens, None)?;
@@ -845,7 +709,7 @@ fn prefilled(
 /// margin there (the common prefix fed as one prompt).
 fn first_divergence(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     prompt: &[u32],
     a: &[u32],
     b: &[u32],
@@ -949,9 +813,9 @@ fn replay_with(
     Ok((control, spans))
 }
 
-fn load_with_head(ctx: &MetalContext) -> Result<(Qwen4ExpModel, Generator)> {
+fn load_with_head(ctx: &MetalContext) -> Result<(GraphModel, Generator)> {
     let dir = model_dir()?;
-    let model = <Qwen4ExpModel as LanguageModel>::load(
+    let model = <GraphModel as LanguageModel>::load(
         ctx,
         Path::new(&dir),
         &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
@@ -1027,11 +891,11 @@ const FORCED_FEED: &str = " The answer is blue, because the sky scatters short w
 /// `other`, fed the generation's last token and then [`FORCED_FEED`].
 fn gaps_against(
     ctx: &MetalContext,
-    model: &Qwen4ExpModel,
+    model: &GraphModel,
     generator: &Generator,
     generated: &[u32],
-    state: &mut lily::qwen4exp::DecodeState,
-    other: &mut lily::qwen4exp::DecodeState,
+    state: &mut lily::graph_ir::GraphState,
+    other: &mut lily::graph_ir::GraphState,
 ) -> Result<Vec<f32>> {
     let mut feed = vec![*generated.last().expect("generated")];
     feed.extend(generator.tokenizer().encode(FORCED_FEED)?);

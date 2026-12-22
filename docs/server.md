@@ -676,17 +676,20 @@ lily wire \
   GPU with KV caches capped at `--verify-max-seq` (default `4096`), and runs
   a finite-logit forward smoke test.
 
-Once `<model-dir>/lily-graph.json` exists, `lily`, `lily-bench`, and
-`lily-probe` automatically select the declarative `graph_ir` backend
-(`GraphModel`) whenever the checkpoint directory is not already served by a
-native directory backend (or whenever `LILY_USE_GRAPH_IR=1` is set). Stop ids
+`GraphModel` (`src/graph_ir/`) is the single, default, unified generation
+engine for all 8 generation model families (`qwen36`, `gemma4`, `glimmer`,
+`glm53`, `deepseek4`, `qwen4exp`, `inkling2`, and `mistral5`) plus any wired
+`<model-dir>/lily-graph.json` checkpoint (`lily wire` / `--auto-wire`).
+`lily`, `lily-bench`, `lily-probe`, `lily-qwen38`, and `lily-inkling2` all
+load generation checkpoints through `GraphModel`, while embedding models
+(`embeddinggemma2`, `mistral_embed`) remain on `EmbeddingBackend`. Stop ids
 and context length are read from `config.json` with fallback to
 `lily-graph.json`'s `dims` (and context capped by `dims.max_position_embeddings`
-when `graph_ir` is selected). `GraphModel` supports continuous batching and
-disk-tier session persistence (with speculative drafting disabled), and
-`LILY_USE_GRAPH_IR=1` loads all 8 generation backends directly through
-`GraphModel` (`qwen36`, `gemma4`, `glimmer`, `glm53`, `deepseek4`, `qwen4exp`,
-`inkling2`, and Linux `mistral5`). The checkpoint conformance test uses
+when running a generic `lily-graph.json` graph). `GraphModel` supports
+vision/multimodal input (`MultimodalTower`), SSD `ExpertCache` streaming, ANE
+prefill, speculative decoding (MTP, DFlash2, DSpark, SpecInfer tree,
+ContextCopy, and Gemma 4 draft), continuous batching, parked decode steps, and
+disk-tier session persistence. The checkpoint conformance test uses
 `LILY_GRAPH_IR_DIR` when pointing at a wired directory.
 
 To wire and immediately serve or benchmark an unknown safetensors checkpoint in

@@ -10,10 +10,10 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand};
-use lily::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi};
+use lily::engine::{Draw, LanguageModel, LoadOptions, ScratchApi};
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
-use lily::qwen4exp::Qwen4ExpModel;
+use lily::graph_ir::GraphModel;
 use lily::tokenizer::Tokenizer;
 
 #[derive(Parser)]
@@ -137,14 +137,14 @@ fn top2(row: &[f32]) -> (usize, f32) {
 
 struct Runner {
     ctx: MetalContext,
-    model: Qwen4ExpModel,
+    model: GraphModel,
 }
 
 impl Runner {
     fn load(path: &Path) -> Result<Self> {
         let ctx = MetalContext::new()?;
         let t = Instant::now();
-        let model = <Qwen4ExpModel as LanguageModel>::load(
+        let model = <GraphModel as LanguageModel>::load(
             &ctx,
             path,
             &LoadOptions { mtp_drafts: 0, ..LoadOptions::default() },
@@ -197,23 +197,20 @@ impl Runner {
                 scratch.next_token().view(slot, &[1])?.to_u32()?[0]
             };
             let step = i - split + 1;
-            let encoded = LanguageModel::encode_decode_step(
-                m,
-                ctx,
-                &state,
-                &scratch,
-                slot,
-                1 - slot,
-                Draw { params: &greedy, step },
-            )?;
-            LanguageModel::prepare_step_inputs(m, &mut state, &scratch, input)?;
             scratch
                 .next_token()
                 .view(slot, &[1])?
                 .write_bytes(bytemuck::bytes_of(&input))?;
-            let pending = encoded.commit()?;
-            state.advance(1);
-            pending.wait()?;
+            lily::engine::submit_decode(
+                m,
+                ctx,
+                &mut state,
+                &scratch,
+                slot,
+                input,
+                Draw { params: &greedy, step },
+            )?
+            .wait()?;
             slot = 1 - slot;
         }
         Ok((prefill, t.elapsed().as_secs_f64()))

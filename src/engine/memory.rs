@@ -199,23 +199,6 @@ pub(crate) fn aurora_gpu_budget(ctx: &MetalContext) -> Option<u64> {
     None
 }
 
-/// What the plan keeps free of `ram` for the OS, other apps and the page
-/// cache that streams the experts: 12 GB, or a sixth of memory.
-pub(crate) fn memory_reserve(ram: u64) -> u64 {
-    const GB: u64 = 1 << 30;
-    (12 * GB).max(ram / 6)
-}
-
-/// The process footprint the load sizes itself for: what `ram` leaves after
-/// [`memory_reserve`], lowered to `limit` (`--memory-limit-gb`) when that
-/// is smaller. A limit only lowers it: the reserve holds the page cache the
-/// streamed experts go through, so giving it away would cost more than the
-/// slots it buys.
-pub(crate) fn footprint_target(ram: u64, limit: Option<u64>) -> u64 {
-    let target = ram.saturating_sub(memory_reserve(ram));
-    limit.map_or(target, |l| target.min(l))
-}
-
 /// Derives an automatic memory limit for a GGUF load when `--memory-limit-gb`
 /// is not passed. Returns `Some(bytes)` whenever the checkpoint plus
 /// unconstrained scratch and session cache would exceed the machine's safe GPU
@@ -513,21 +496,6 @@ impl ExecutionPlan {
     }
 }
 
-/// GLM and DeepSeek replace one compressed store at a time. In both
-/// graphs the largest temporary allocation is the old F32 score matrix,
-/// one column per four tokens plus a partial column. It is larger than a
-/// latent/pooled pair or both rotary tables. Recurrent state stays in place.
-pub(crate) fn compressed_peak(
-    model: &impl super::MemoryPolicy,
-    capacity: usize,
-    checkpoints: usize,
-    prefill: usize,
-) -> Option<u64> {
-    let live = model.session_bytes(capacity, checkpoints)?;
-    let scores = (capacity as u64 / 4 + 1).checked_mul(4 * prefill as u64)?;
-    live.checked_add(scores)
-}
-
 /// A fitted load caps geometric growth at the reserved capacity, including
 /// space for a verification block. Unfitted loads retain normal doubling.
 #[derive(Clone, Copy)]
@@ -538,38 +506,8 @@ pub(crate) struct SessionFit {
     pub reserve: u64,
 }
 
+#[cfg(test)]
 impl SessionFit {
-    pub(crate) fn for_compressed<M: LanguageModel>(
-        ctx: &MetalContext,
-        model: &M,
-        options: &super::LoadOptions,
-        prefill: usize,
-        lookahead: usize,
-    ) -> anyhow::Result<Option<Self>> {
-        let Some(limit) = options.memory_limit else { return Ok(None) };
-        #[cfg(target_os = "linux")]
-        let limit =
-            cap_limit_to_working_set(limit, ctx.recommended_working_set() as u64);
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-        );
-        let before = ctx.current_allocated();
-        anyhow::ensure!(
-            (before as u64) < limit,
-            "model weights exceed the memory limit"
-        );
-        let scratch =
-            crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
-                model.new_scratch_with_capacity(ctx, prefill)
-            })?;
-        let room = limit.saturating_sub(before as u64).saturating_sub(scratch);
-        Self::fit(limit, room, model.max_position_embeddings(), lookahead, |capacity| {
-            compressed_peak(model, capacity, checkpoints, prefill)
-        })
-        .map(Some)
-    }
-
     fn fit(
         limit: u64,
         room: u64,

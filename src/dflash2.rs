@@ -2366,6 +2366,7 @@ impl DFlash2Snapshot {
 impl DFlash2State {
     /// Full-attention layers cannot wrap. A queued step must stop before
     /// any such ring needs growth, even if the target still has capacity.
+    #[cfg(test)]
     pub(crate) fn full_capacity(&self) -> usize {
         self.layer_ring_slots
             .iter()

@@ -902,38 +902,6 @@ pub(crate) fn router_select_rows(
     moe::moe_router_topk_rows(ctx, pass, logits, indices, scores, dims.norm_topk_prob)
 }
 
-/// [`router_project_rows`] then [`router_select_rows`], with the barrier
-/// between them; leaves `indices`/`scores` unordered for the caller.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn route_rows(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    dims: &MoeDims,
-    gate: &LinearWeights,
-    x: &Tensor,
-    logits: &Tensor,
-    indices: &Tensor,
-    scores: &Tensor,
-    dequant: &Tensor,
-) -> Result<()> {
-    router_project_rows(ctx, pass, gate, x, logits, dequant)?;
-    pass.level_barrier(&[logits])?;
-    router_select_rows(ctx, pass, dims, logits, indices, scores)
-}
-
-/// The decode router's projection: one row `x` `[h]` through the router
-/// `gate` into `logits` `[E]` (f32). Shared with the prediction log as
-/// [`router_project_rows`] is.
-pub(crate) fn router_project_decode(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    gate: &LinearWeights,
-    x: &Tensor,
-    logits: &Tensor,
-) -> Result<()> {
-    linear_gemv(ctx, pass, gate, x, logits)
-}
-
 /// The decode routing decision over `logits` `[E]` (see
 /// [`router_select_rows`]).
 pub(crate) fn router_select_decode(
@@ -945,24 +913,6 @@ pub(crate) fn router_select_decode(
     scores: &Tensor,
 ) -> Result<()> {
     moe::moe_router_topk(ctx, pass, logits, indices, scores, dims.norm_topk_prob)
-}
-
-/// [`router_project_decode`] then [`router_select_decode`], with the
-/// barrier between them; leaves `indices`/`scores` unordered.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn route_decode(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    dims: &MoeDims,
-    gate: &LinearWeights,
-    x: &Tensor,
-    logits: &Tensor,
-    indices: &Tensor,
-    scores: &Tensor,
-) -> Result<()> {
-    router_project_decode(ctx, pass, gate, x, logits)?;
-    pass.level_barrier(&[logits])?;
-    router_select_decode(ctx, pass, dims, logits, indices, scores)
 }
 
 /// The per-chunk tensors the prefill FFN reads and writes.
@@ -1655,7 +1605,7 @@ pub(crate) fn decode_moe(
         return gguf_decode_moe(ctx, pass, dims, moe_w, io, ms);
     }
     // Level 0 — everything whose only input is `x`: the router's projection
-    // (`router_project_decode`) and the shared expert's, as one dispatch
+    // and the shared expert's, as one dispatch
     // where the backend does not overlap a level's dispatches.
     let mut level0: Vec<(&LinearWeights, &Tensor)> = Vec::with_capacity(3);
     if !crate::ablate::on(crate::ablate::Group::Router) {

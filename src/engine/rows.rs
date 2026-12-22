@@ -18,6 +18,7 @@ pub(crate) enum Layout<'a, S> {
     /// One token per session. Scratch order can change at every step.
     Sessions(&'a [BatchRow<'a, S>]),
     /// One pending token and zero or more predictions per session.
+    #[allow(dead_code)]
     Blocks(&'a [VerifyBlock<'a, S>]),
 }
 
@@ -49,10 +50,6 @@ impl<'a, S> Layout<'a, S> {
         }
     }
 
-    pub fn state_at(&self, row: usize) -> &'a S {
-        self.state_and_offset_at(row).0
-    }
-
     /// Convert a packed row to a position relative to its own live prefix.
     pub fn state_and_offset_at(&self, row: usize) -> (&'a S, usize) {
         match self {
@@ -74,6 +71,7 @@ impl<'a, S> Layout<'a, S> {
     /// Split long prompts at the cache's write limit. The offset in the
     /// packed activations and the position within the session differ for
     /// independent requests, where every token starts a fresh run.
+    #[cfg(test)]
     pub fn chunks(
         &self,
         limit: usize,
@@ -143,55 +141,6 @@ pub(crate) trait DeviceGraph: LanguageModel<Scratch: BatchScratch> {
     /// records them on release, after its position has already advanced.
     fn note_input(_state: &mut Self::State, _pos: usize, _token: u32) {}
 }
-
-/// Keep the scheduling hooks together so a graph cannot opt into a queued
-/// step without alternating the readback buffer and recording its inputs.
-macro_rules! device_batch {
-    () => {
-        fn supports_rows_parking(&self) -> bool {
-            self.max_batch_rows() > 0
-        }
-
-        fn commit_rows<'a>(
-            &self,
-            ctx: &'a MetalContext,
-            scratch: &mut Self::Scratch,
-            rows: &mut [BatchRow<'_, Self::State>],
-            timed: bool,
-        ) -> Result<RowsInFlight<'a>> {
-            rows::commit(self, ctx, scratch, rows, timed)
-        }
-
-        fn park_rows<'a>(
-            &self,
-            ctx: &'a MetalContext,
-            scratch: &Self::Scratch,
-            rows: &mut [BatchRow<'_, Self::State>],
-            after: &RowsInFlight<'a>,
-            timed: bool,
-        ) -> Result<RowsInFlight<'a>> {
-            rows::park(self, ctx, scratch, rows, after, timed)
-        }
-
-        fn release_rows(
-            &self,
-            _scratch: &Self::Scratch,
-            step: &mut RowsInFlight<'_>,
-            rows: &mut [BatchRow<'_, Self::State>],
-        ) -> Result<()> {
-            rows::release::<Self>(step, rows)
-        }
-
-        fn finish_rows(
-            &self,
-            scratch: &Self::Scratch,
-            step: RowsInFlight<'_>,
-        ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-            rows::finish(scratch, step)
-        }
-    };
-}
-pub(crate) use device_batch;
 
 impl<'a> Buffers<'a> {
     /// Step zero consumes the host-staged IDs and produces draws. Each
@@ -394,93 +343,6 @@ pub(crate) fn sample<'a, S>(
         )?;
     }
     Ok(())
-}
-
-/// Each run samples its own target distribution. A draft only predicts
-/// which row we will need next, so a miss needs no residual resampling.
-/// Overlap sampling across slots, but keep a dependency between successive
-/// draws of the same request (penalties and sampler scratch).
-pub(crate) fn verify<M: DeviceGraph>(
-    model: &M,
-    ctx: &MetalContext,
-    sc: &mut M::Scratch,
-    blocks: &mut [VerifyBlock<'_, M::State>],
-) -> Result<Vec<u32>> {
-    let slots = model.max_batch_rows().min(DEFAULT_MAX_BATCH);
-    let n = Layout::Blocks(blocks).len();
-    ensure!(
-        (2..=slots).contains(&blocks.len()) && n <= model.max_verify_batch_rows(sc),
-        "cannot verify {} requests in {n} rows",
-        blocks.len()
-    );
-    let mut last_slot = 0;
-    let mut depth = 0;
-    let mut ids = Vec::with_capacity(n);
-    for (i, b) in blocks.iter().enumerate() {
-        let row = &b.row;
-        ensure!(
-            row.slot < slots && blocks[..i].iter().all(|a| a.row.slot != row.slot),
-            "invalid or duplicate verification slot {}",
-            row.slot
-        );
-        let state = &*row.state;
-        ensure!(
-            state.pos() > 0
-                && state.capacity().saturating_sub(state.pos()) > b.drafts.len()
-                && b.drafts.len() <= model.max_verify_block_drafts(),
-            "verification block {i} exceeds available rows"
-        );
-        last_slot = last_slot.max(row.slot);
-        depth = depth.max(b.drafts.len());
-        ids.push(row.token);
-        ids.extend_from_slice(b.drafts);
-    }
-    ensure!(
-        ids.iter().all(|&id| (id as usize) < model.vocab_size()),
-        "invalid verification token"
-    );
-    ensure_slot(model, ctx, sc, CountsSlot::Batch(last_slot))?;
-    let io = sc.buffers();
-    io.tokens.view(0, &[n])?.write_bytes(bytemuck::cast_slice(&ids))?;
-    let pass = model.encode_batch(ctx, sc, Layout::Blocks(blocks), io.tokens)?;
-    #[cfg(target_os = "linux")]
-    if let Some(sampler) =
-        greedy_scratch(blocks.iter().map(|b| (b.row.slot, b.row.draw.params)), |slot| {
-            sc.sampler_at(slot)
-        })
-        && sampler.try_argmax_rows(ctx, &pass, io.logits, io.draws, n)?
-    {
-        pass.commit_wait()?;
-        return io.draws.view(0, &[n])?.to_u32();
-    }
-    for local in 0..=depth {
-        let mut offset = 0;
-        for b in blocks.iter() {
-            let row = &b.row;
-            if local <= b.drafts.len() {
-                let sampler = sc.sampler_at(row.slot).ok_or_else(|| {
-                    anyhow::anyhow!("missing batch sampler {}", row.slot)
-                })?;
-                let vocab = sampler.vocab();
-                let i = offset + local;
-                sample_f32(
-                    ctx,
-                    &pass,
-                    &io.logits.view(i * vocab, &[vocab])?,
-                    sampler,
-                    row.draw.params,
-                    row.draw.step + local,
-                    &io.draws.view(i, &[1])?,
-                )?;
-            }
-            offset += 1 + b.drafts.len();
-        }
-        if local < depth {
-            pass.memory_barrier()?;
-        }
-    }
-    pass.commit_wait()?;
-    io.draws.view(0, &[n])?.to_u32()
 }
 
 /// A rejected suffix may have updated counts. Undo only that suffix and

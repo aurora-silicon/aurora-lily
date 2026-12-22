@@ -1038,107 +1038,114 @@ fn assert_logits_close(label: &str, gpu: &[f32], cpu: &[f32]) {
 }
 
 #[test]
-fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
+fn checkpoint_model_type_routes_builtin_and_graph_ir() {
     let mut spec = example_llama_spec();
     spec.dims.eos_token_ids = vec![2, 9];
     spec.dims.max_position_embeddings = 128;
     let spec_json = serde_json::to_vec_pretty(&spec).expect("spec json");
 
-    // 1. Unknown model_type with lily-graph.json -> graph_ir.
+    // 1. Unknown model_type needs --auto-wire until lily-graph.json is present.
     let unknown_dir = TempDir::new("detect-unknown");
     fs::write(
         unknown_dir.path().join("config.json"),
         serde_json::to_vec(&json!({ "model_type": "custom_unseen_mlx" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(crate::serve::needs_auto_wire_with(unknown_dir.path(), false));
+    assert!(crate::serve::needs_auto_wire(unknown_dir.path()));
     fs::write(unknown_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
-    assert!(!crate::serve::needs_auto_wire_with(unknown_dir.path(), false));
+    assert!(!crate::serve::needs_auto_wire(unknown_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type_with(unknown_dir.path(), false)
-            .expect("type"),
+        crate::serve::checkpoint_model_type(unknown_dir.path()).expect("type"),
         crate::graph_ir::ARCH
     );
 
-    // 2. Directory-native model_type (qwen4_exp) has built-in GraphModel support
-    //    (so neither mode needs --auto-wire) and preserves native when force_graph = false.
-    let native_dir = TempDir::new("detect-native");
+    // 2. Built-in directory model_type (qwen4_exp) routes directly to graph_ir
+    //    with or without lily-graph.json.
+    let builtin_dir = TempDir::new("detect-builtin");
     fs::write(
-        native_dir.path().join("config.json"),
+        builtin_dir.path().join("config.json"),
         serde_json::to_vec(&json!({ "model_type": "qwen4_exp" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(!crate::serve::needs_auto_wire_with(native_dir.path(), false));
-    assert!(!crate::serve::needs_auto_wire_with(native_dir.path(), true));
-    fs::write(native_dir.path().join("lily-graph.json"), &spec_json)
-        .expect("write graph");
+    assert!(!crate::serve::needs_auto_wire(builtin_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type_with(native_dir.path(), false)
-            .expect("native"),
-        "qwen4_exp"
+        crate::serve::checkpoint_model_type(builtin_dir.path()).expect("builtin"),
+        crate::graph_ir::ARCH
     );
-
-    // 3. LILY_USE_GRAPH_IR=1 (force_graph = true) overrides native when lily-graph.json exists.
+    fs::write(builtin_dir.path().join("lily-graph.json"), &spec_json)
+        .expect("write graph");
+    assert!(!crate::serve::needs_auto_wire(builtin_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type_with(native_dir.path(), true)
-            .expect("override"),
+        crate::serve::checkpoint_model_type(builtin_dir.path()).expect("graph"),
         crate::graph_ir::ARCH
     );
 
-    // 4. Directories declaring an oMLX model_type without compatible native
-    //    safetensors weights still route to graph_ir / --auto-wire cleanly
-    //    (preventing raw HF layouts or existing lily-graph.json directories
-    //    from failing hard in a native loader).
-    for mt in ["qwen3_5", "gemma4", "glm5_next", "deepseek_v4"] {
+    // 3. Directories declaring an oMLX model_type without MLX weights still
+    //    require --auto-wire until lily-graph.json is present.
+    for mt in ["qwen3_5", "gemma4"] {
         let dir = TempDir::new(&format!("detect-omlx-no-weights-{mt}"));
         fs::write(
             dir.path().join("config.json"),
             serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
         )
         .expect("write config");
-        assert!(crate::serve::needs_auto_wire_with(dir.path(), false));
+        assert!(crate::serve::needs_auto_wire(dir.path()));
         fs::write(dir.path().join("lily-graph.json"), &spec_json).expect("write graph");
-        assert!(!crate::serve::needs_auto_wire_with(dir.path(), false));
+        assert!(!crate::serve::needs_auto_wire(dir.path()));
         assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), false)
-                .expect("fallback graph_ir"),
+            crate::serve::checkpoint_model_type(dir.path()).expect("graph_ir"),
             crate::graph_ir::ARCH
         );
     }
 
-    // 5. Directory with a GGUF-only model_type (e.g. muse-glimmer) still routes to
-    //    graph_ir because the native backend does not load safetensors directories.
+    // 4. Directory with a GGUF-only model_type (e.g. muse-glimmer) needs
+    //    --auto-wire until lily-graph.json is present.
     let gguf_only_dir = TempDir::new("detect-gguf-only");
     fs::write(
         gguf_only_dir.path().join("config.json"),
         serde_json::to_vec(&json!({ "model_type": "muse-glimmer" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(crate::serve::needs_auto_wire_with(gguf_only_dir.path(), false));
+    assert!(crate::serve::needs_auto_wire(gguf_only_dir.path()));
     fs::write(gguf_only_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
-    assert!(!crate::serve::needs_auto_wire_with(gguf_only_dir.path(), false));
+    assert!(!crate::serve::needs_auto_wire(gguf_only_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type_with(gguf_only_dir.path(), false)
+        crate::serve::checkpoint_model_type(gguf_only_dir.path())
             .expect("gguf-only dir"),
         crate::graph_ir::ARCH
     );
+
+    // 5. Embedding checkpoints keep their own model_type and never need --auto-wire.
+    for emb in [
+        crate::embeddinggemma2::config::ARCH,
+        crate::mistral_embed::MODEL_TYPE,
+    ] {
+        let dir = TempDir::new(&format!("detect-embed-{emb}"));
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&json!({ "model_type": emb })).expect("cfg"),
+        )
+        .expect("write config");
+        assert!(!crate::serve::needs_auto_wire(dir.path()));
+        assert_eq!(crate::serve::checkpoint_model_type(dir.path()).expect("embed"), emb);
+    }
 
     // 6. Directory with lily-graph.json and no config.json -> graph_ir.
     let bare_dir = TempDir::new("detect-bare");
     fs::write(bare_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
     assert_eq!(
-        crate::serve::checkpoint_model_type_with(bare_dir.path(), false).expect("bare"),
+        crate::serve::checkpoint_model_type(bare_dir.path()).expect("bare"),
         crate::graph_ir::ARCH
     );
 }
 
 #[test]
-fn force_graph_routes_direct_backends_and_preserves_pre_branch_spec_json() {
-    // 1. glm5_next, deepseek_v4, qwen4_exp, and qwen4_moe directories stay native
-    //    with force_graph = false and route to graph_ir with force_graph = true.
+fn graph_model_routes_direct_backends_and_preserves_pre_branch_spec_json() {
+    // 1. glm5_next, deepseek_v4, qwen4_exp, and qwen4_moe directories route
+    //    directly to graph_ir without needing lily-graph.json.
     for mt in ["glm5_next", "deepseek_v4", "qwen4_exp", "qwen4_moe"] {
         let dir = TempDir::new(&format!("detect-direct-{mt}"));
         fs::write(
@@ -1146,20 +1153,15 @@ fn force_graph_routes_direct_backends_and_preserves_pre_branch_spec_json() {
             serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
         )
         .expect("write config");
+        assert!(!crate::serve::needs_auto_wire(dir.path()));
         assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), false)
-                .expect("native"),
-            mt
-        );
-        assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), true)
-                .expect("force graph"),
+            crate::serve::checkpoint_model_type(dir.path()).expect("graph_ir"),
             crate::graph_ir::ARCH
         );
     }
 
-    // 2. Mistral 5 directory (params.json + tekken.json) stays native with
-    //    force_graph = false and routes to graph_ir with force_graph = true on Linux.
+    // 2. Mistral 5 directory (params.json + tekken.json) routes directly to
+    //    graph_ir on Linux.
     #[cfg(target_os = "linux")]
     {
         let dir = TempDir::new("detect-direct-mistral5");
@@ -1220,14 +1222,10 @@ fn force_graph_routes_direct_backends_and_preserves_pre_branch_spec_json() {
         )
         .expect("write params");
         fs::write(dir.path().join("tekken.json"), b"{}").expect("write tekken");
+        assert!(!crate::serve::needs_auto_wire(dir.path()));
         assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), false)
-                .expect("native mistral5"),
-            crate::mistral5::ARCH
-        );
-        assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), true)
-                .expect("force graph mistral5"),
+            crate::serve::checkpoint_model_type(dir.path())
+                .expect("graph_ir mistral5"),
             crate::graph_ir::ARCH
         );
     }

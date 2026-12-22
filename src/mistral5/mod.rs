@@ -6,17 +6,9 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-mod model;
-#[cfg(target_os = "linux")]
-mod weights;
-#[cfg(target_os = "linux")]
-pub use model::Nano;
 pub(crate) mod tokenizer;
 
 pub const ARCH: &str = "mistral5_nano";
-#[cfg(target_os = "linux")]
-const ROWS: usize = 8;
 pub const VOCAB: usize = 262144;
 pub const CONTEXT: usize = 1048576;
 const PATTERN: &str =

@@ -2860,8 +2860,8 @@ impl Scheduling for GraphModel {
             GraphBackend::Generic(_) => {
                 // `GraphState::ensure_capacity` doubles up to `self.max_seq`,
                 // and during growth both old and new KV allocations coexist
-                // briefly. Reserve for the doubled peak capacity, matching
-                // `Qwen36Model::rotation_reserve`.
+                // briefly. Reserve for the doubled peak capacity, matching the
+                // standalone executors' rotation reserve.
                 let peak_cap =
                     max_seq.saturating_add(2).saturating_mul(2).min(self.max_seq);
                 self.session_bytes(peak_cap, checkpoints)
@@ -3587,6 +3587,32 @@ fn find_single_gguf(dir: &Path) -> Option<std::path::PathBuf> {
 
 impl LanguageModel for GraphModel {
     const MODEL_ID: &'static str = ARCH;
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        match g.architecture()? {
+            crate::qwen36::config::ARCH | crate::qwen36::config::ARCH_DENSE => {
+                crate::qwen36::tokenizer::stop_ids(g).map(Some)
+            }
+            crate::gemma4::config::ARCH => {
+                crate::gemma4::tokenizer::stop_ids(g).map(Some)
+            }
+            crate::glimmer::ARCH => Ok(Some(crate::glimmer::STOPS.to_vec())),
+            crate::glm53::config::ARCH => {
+                crate::glm53::tokenizer::stop_ids(g).map(Some)
+            }
+            crate::deepseek4::config::ARCH => {
+                crate::deepseek4::tokenizer::stop_ids(g).map(Some)
+            }
+            crate::qwen4exp::gguf::ARCH => {
+                crate::qwen4exp::tokenizer::stop_ids(g).map(Some)
+            }
+            crate::inkling2::config::ARCH_LOOP
+            | crate::inkling2::config::ARCH_PLAIN => {
+                crate::inkling2::tokenizer::stop_ids(g).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
 
     fn load(ctx: &MetalContext, dir: &Path, options: &LoadOptions) -> Result<Self> {
         Self::load_locked(ctx, dir, options, crate::instance::acquire)

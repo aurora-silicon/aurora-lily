@@ -37,7 +37,6 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, ensure};
 
 use super::config::Config;
-use super::model::LayerW;
 use crate::ane_ffn::load::{
     PrefillSetup, ProgramLoader, ProgramShape, dequant_qweight_f32,
 };
@@ -79,7 +78,7 @@ pub struct DenseFfnState {
 }
 
 /// Borrowed per-layer dense projection weights needed to compile Gemma 4 ANE
-/// prefill programs (decoupled from `super::model::LayerW`).
+/// prefill programs.
 pub(crate) struct Gemma4AneLayerWeights<'a> {
     pub q: &'a crate::kernels::glm53::QWeight,
     pub k: Option<&'a crate::kernels::glm53::QWeight>,
@@ -120,30 +119,6 @@ impl Gemma4AnePrefill {
     /// When `max_ane_bytes` is `Some(cap)`, caps total physical ANE resident
     /// memory (Vulkan-imported `dma-buf` surfaces plus non-Vulkan kernel
     /// HWX/snapshot allocations) to `cap`.
-    pub(super) fn maybe_load(
-        ctx: &MetalContext,
-        cfg: &Config,
-        model_layers: &[LayerW],
-        max_ane_bytes: Option<u64>,
-    ) -> Result<Option<Self>> {
-        let refs: Vec<Gemma4AneLayerWeights<'_>> = model_layers
-            .iter()
-            .map(|lw| Gemma4AneLayerWeights {
-                q: &lw.q,
-                k: lw.k.as_ref(),
-                v: lw.v.as_ref(),
-                o: &lw.o,
-                gate: &lw.gate,
-                up: &lw.up,
-                down: &lw.down,
-            })
-            .collect();
-        Self::maybe_load_from(ctx, cfg, &refs, max_ane_bytes)
-    }
-
-    /// Like [`Self::maybe_load`], taking borrowed [`Gemma4AneLayerWeights`] so
-    /// Graph IR executors can reuse ANE prefill without depending on
-    /// `Gemma4Model`.
     pub(crate) fn maybe_load_from(
         ctx: &MetalContext,
         cfg: &Config,

@@ -28,28 +28,12 @@ name = "lily-probe"
 path = "src/bin/lily-probe.rs"
 
 [[bin]]
-name = "lily-glm53"
-path = "src/bin/lily-glm53.rs"
-
-[[bin]]
-name = "lily-qwen36"
-path = "src/bin/lily-qwen36.rs"
-
-[[bin]]
 name = "lily-qwen38"
 path = "src/bin/lily-qwen38.rs"
 
 [[bin]]
-name = "lily-gemma4"
-path = "src/bin/lily-gemma4.rs"
-
-[[bin]]
 name = "lily-embed"
 path = "src/bin/lily-embed.rs"
-
-[[bin]]
-name = "lily-vision-probe"
-path = "src/bin/lily-vision-probe.rs"
 
 [[bin]]
 name = "lily-ane-probe"
