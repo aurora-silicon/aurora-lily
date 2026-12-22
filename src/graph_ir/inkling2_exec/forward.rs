@@ -2198,9 +2198,12 @@ impl Inkling2GraphExec {
             let rows_k = rows * self.cfg.n_expert_used;
             let has_mlx_moe =
                 layer.gate_up_exps.mlx.is_some() || layer.down_exps.mlx.is_some();
-            let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
-                && !has_mlx_moe
-                && ctx.matrix_units()
+            let use_moe_mu = !has_mlx_moe
+                && moe_rows_use_mu(
+                    rows,
+                    ctx.matrix_units(),
+                    layer.slotted_with_scales(),
+                )
                 && h.is_multiple_of(64)
                 && self.cfg.ff_expert.is_multiple_of(64)
                 && sc.xb.is_some()
@@ -2224,7 +2227,7 @@ impl Inkling2GraphExec {
                 ik::GateGrid::new(layer.gate_up_exps.ty, self.cfg.ff_expert, sessions);
             let fused_router_bucket = (!sessions || share_gate)
                 && !has_mlx_moe
-                && (2..=8).contains(&rows)
+                && moe_rows_fuse_router(rows, layer.slot_of.is_some())
                 && !use_moe_mu
                 && self.cfg.n_expert <= 256
                 && self.cfg.n_expert_used <= 16;
