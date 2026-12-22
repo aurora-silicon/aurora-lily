@@ -3905,49 +3905,25 @@ impl Ds4GraphExec {
                 }
                 return Ok(());
             }
-            let act_i8 = sc.moe_i8_act.as_ref().unwrap_or(&sc.moe_group.g);
-            let ran_i8 = crate::kernels::grouped_moe::moe_i8_q2_k_auto_enabled()
-                && crate::kernels::grouped_moe::moe_grouped_q2_k_i8(
-                    ctx,
-                    pass,
-                    &l.gate,
-                    &l.up,
-                    &l.down,
-                    cfg.ff_expert,
-                    cfg.hidden,
-                    &sc.xn,
-                    &sc.rsel,
-                    &sc.rw,
-                    &sc.ffn_out,
-                    &sc.moe_group,
-                    act_i8,
-                    m,
-                    used,
-                    cfg.n_expert,
-                    lim,
-                    0,
-                )?;
-            if !ran_i8 {
-                k::moe_grouped_tiles(
-                    ctx,
-                    pass,
-                    &l.gate,
-                    &l.up,
-                    &l.down,
-                    cfg.ff_expert,
-                    cfg.hidden,
-                    &sc.xn,
-                    &sc.rsel,
-                    &sc.rw,
-                    &sc.ffn_out,
-                    &sc.moe_group,
-                    m,
-                    used,
-                    cfg.n_expert,
-                    lim,
-                    MoeTiles::R64,
-                )?;
-            }
+            k::moe_grouped_tiles(
+                ctx,
+                pass,
+                &l.gate,
+                &l.up,
+                &l.down,
+                cfg.ff_expert,
+                cfg.hidden,
+                &sc.xn,
+                &sc.rsel,
+                &sc.rw,
+                &sc.ffn_out,
+                &sc.moe_group,
+                m,
+                used,
+                cfg.n_expert,
+                lim,
+                MoeTiles::R64,
+            )?;
             return pass.memory_barrier();
         }
 
@@ -4486,7 +4462,6 @@ pub(crate) struct Ds4GraphScratch {
     rw: Tensor,
     moe_mid: Tensor,
     moe_group: MoeGroupScratch,
-    moe_i8_act: Option<Tensor>,
     opre: Tensor,
     hidden: Tensor,
     hidden_norm: Tensor,
@@ -4518,24 +4493,6 @@ impl Ds4GraphScratch {
         )?;
         if let Some(ds) = &exec.dspark {
             sc.ds = Some(ds.new_scratch(ctx, &exec.cfg)?);
-        }
-        let need_moe_i8 = !separate
-            && ctx.matrix16_int8()
-            && crate::kernels::grouped_moe::moe_i8_q2_k_auto_enabled()
-            && crate::kernels::moe_dispatch::int8_moe_gguf_enabled(
-                crate::kernels::linear::GpuCaps::from_ctx(ctx),
-            )
-            && exec
-                .layers
-                .iter()
-                .any(|l| l.down.ty == GgmlType::Q2K && l.down.mlx.is_none());
-        if need_moe_i8
-            && let Some(bytes) = crate::kernels::grouped_moe::moe_i8_g16_bytes(
-                PREFILL_CHUNK * exec.cfg.n_expert_used,
-                exec.cfg.ff_expert,
-            )
-        {
-            sc.moe_i8_act = Some(Tensor::zeros(ctx, &[bytes], DType::I8)?);
         }
         Ok((sc, core))
     }
@@ -4609,7 +4566,6 @@ impl Ds4GraphScratch {
                 (cfg.n_expert_used, cfg.n_expert, cfg.ff_expert, cfg.hidden),
                 separate,
             )?,
-            moe_i8_act: None,
             opre: f(m * cfg.n_hc)?,
             hidden: f(m * cfg.hidden)?,
             hidden_norm: f(m * cfg.hidden)?,

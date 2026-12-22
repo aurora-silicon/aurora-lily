@@ -3549,48 +3549,24 @@ impl Glm53GraphExec {
                         }
                         return Ok(());
                     }
-                    let ran_i8 = m >= 64
-                        && crate::kernels::grouped_moe::moe_i8_q2_k_auto_enabled()
-                        && crate::kernels::grouped_moe::moe_grouped_q2_k_i8(
-                            ctx,
-                            pass,
-                            gate,
-                            up,
-                            down,
-                            cfg.ff_expert,
-                            cfg.hidden,
-                            &sc.xn,
-                            &sc.rsel,
-                            &sc.rw,
-                            &sc.ffn_out,
-                            &sc.moe_group,
-                            &sc.moe_group.g,
-                            m,
-                            used,
-                            cfg.n_expert,
-                            lim,
-                            k::MOE_DOT_ROWS,
-                        )?;
-                    if !ran_i8 {
-                        k::moe_grouped_dot(
-                            ctx,
-                            pass,
-                            gate,
-                            up,
-                            down,
-                            cfg.ff_expert,
-                            cfg.hidden,
-                            &sc.xn,
-                            &sc.rsel,
-                            &sc.rw,
-                            &sc.ffn_out,
-                            &sc.moe_group,
-                            m,
-                            used,
-                            cfg.n_expert,
-                            lim,
-                        )?;
-                    }
+                    k::moe_grouped_dot(
+                        ctx,
+                        pass,
+                        gate,
+                        up,
+                        down,
+                        cfg.ff_expert,
+                        cfg.hidden,
+                        &sc.xn,
+                        &sc.rsel,
+                        &sc.rw,
+                        &sc.ffn_out,
+                        &sc.moe_group,
+                        m,
+                        used,
+                        cfg.n_expert,
+                        lim,
+                    )?;
                     return pass.memory_barrier();
                 }
                 if xh {
