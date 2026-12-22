@@ -1,13 +1,16 @@
-//! Inkling 2 Mini bring-up, memory-fit, and benchmark CLI (`lily-inkling2`).
+//! Inkling 2 Mini bring-up, memory-fit, and benchmark CLI (`lily-inkling2`),
+//! running through the unified [`GraphModel`] engine traits.
 
-use lily::engine::{Prefill, Speculation};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
-use lily::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi};
-use lily::inkling2::Inkling2Model;
+use lily::engine::{
+    DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy, Prefill,
+    ScratchApi, Speculation,
+};
+use lily::graph_ir::GraphModel;
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
 use lily::tokenizer::{ChatRender, Tokenizer};
@@ -49,7 +52,7 @@ enum Cmd {
     Profile {
         #[arg(long, default_value_t = 10)]
         iters: usize,
-        /// Record per-kernel GPU timestamps for prefill, decode, verify, and DSpark.
+        /// Record per-kernel GPU timestamps for prefill, decode, and verify.
         #[arg(long)]
         kernel_profile: bool,
         /// Context length before profiling decode/verify.
@@ -118,34 +121,41 @@ fn run() -> Result<()> {
         vision: lily::engine::VisionMode::Off,
         ..LoadOptions::default()
     };
-    let model = <Inkling2Model as LanguageModel>::load(&ctx, &cli.model, &opts)?;
+    let model = <GraphModel as LanguageModel>::load(&ctx, &cli.model, &opts)?;
+    let prefill_rows = model.prefill_chunk_size();
 
     match cli.cmd {
         Cmd::Fit { checkpoints } => {
+            let spec = model.spec();
             println!(
-                "inkling2: arch={} phys={} visits={} hidden={} experts={}x{} (top {})",
-                model.cfg.arch,
-                model.cfg.n_phys,
-                model.cfg.n_visits,
-                model.cfg.hidden,
-                model.cfg.n_expert,
-                model.cfg.ff_expert,
-                model.cfg.n_expert_used
+                "graph_ir: name={} arch={} layers={} hidden={} vocab={} max_ctx={}",
+                spec.name,
+                spec.arch_family,
+                spec.dims.num_layers,
+                spec.dims.hidden_size,
+                spec.dims.vocab_size,
+                model.max_position_embeddings(),
             );
             let w_bytes: usize =
                 model.weight_buffers().iter().map(|b| b.length()).sum();
             println!(
-                "weights: {:.2} GB, global KV: {} B/tok, recurrent: {:.2} MB, prefill_rows: {}",
+                "weights: {:.2} GB, KV: {} B/tok, prefill_rows: {}",
                 w_bytes as f64 / 1e9,
                 model.bytes_per_token(),
-                model.recurrent_bytes() as f64 / 1e6,
-                model.prefill_rows,
+                prefill_rows,
             );
+            let scratch = model.new_scratch_with_capacity(&ctx, prefill_rows)?;
+            let alloc = ctx.current_allocated() as u64;
+            drop(scratch);
+            let max_ctx = model.max_position_embeddings();
+            if let Some(session) = model.session_bytes(max_ctx, checkpoints) {
+                println!(
+                    "session({max_ctx}, {checkpoints} snapshots): {:.2} GB, alloc_with_scratch: {:.2} GB",
+                    session as f64 / 1e9,
+                    alloc as f64 / 1e9,
+                );
+            }
             if let Some(limit) = opts.memory_limit {
-                let scratch = model.new_scratch(&ctx, model.prefill_rows)?;
-                let alloc = ctx.current_allocated() as u64;
-                drop(scratch);
-                let max_ctx = model.fit_context(limit, alloc, checkpoints)?;
                 println!(
                     "fit: limit={:.2} GB -> max_context={max_ctx} ({checkpoints} snapshots)",
                     limit as f64 / 1e9
@@ -167,16 +177,17 @@ fn run() -> Result<()> {
                 preserve_thinking: None,
             })?;
             let mut state = model.new_state(&ctx, ids.len() + max_tokens + 16)?;
-            let mut scratch = model.new_scratch(&ctx, model.prefill_rows)?;
+            let mut scratch = model.new_scratch_with_capacity(&ctx, prefill_rows)?;
             scratch.begin_request();
             let params = SamplingParams::greedy();
             let draw = Draw { params: &params, step: 0 };
             model.prefill(&ctx, &mut state, &mut scratch, &ids, Some(draw))?;
             let mut out = Vec::with_capacity(max_tokens);
-            let mut next = scratch.next_token().to_u32()?[0];
+            let mut next = scratch.next_token().view(0, &[1])?.to_u32()?[0];
+            let eos = model.eos_token_ids();
             let max_drafts = model.max_drafts();
             if max_drafts > 0 {
-                let mut drafts = if model.eos_token_ids().contains(&next) {
+                let mut drafts = if eos.contains(&next) {
                     Vec::new()
                 } else {
                     model.draft_initial(
@@ -190,7 +201,7 @@ fn run() -> Result<()> {
                     )?
                 };
                 while out.len() < max_tokens {
-                    if model.eos_token_ids().contains(&next) {
+                    if eos.contains(&next) {
                         break;
                     }
                     let rem = max_tokens - out.len();
@@ -199,18 +210,21 @@ fn run() -> Result<()> {
                         if out.len() >= max_tokens {
                             break;
                         }
-                        model.prepare_step_inputs(&mut state, &scratch, next)?;
-                        let pass = model.encode_decode_step(
+                        scratch
+                            .next_token()
+                            .view(0, &[1])?
+                            .write_bytes(bytemuck::bytes_of(&next))?;
+                        lily::engine::submit_decode(
+                            &model,
                             &ctx,
-                            &state,
+                            &mut state,
                             &scratch,
                             0,
-                            0,
+                            next,
                             Draw { params: &params, step: out.len() },
-                        )?;
-                        pass.commit()?.wait()?;
-                        state.advance(1);
-                        next = scratch.next_token().to_u32()?[0];
+                        )?
+                        .wait()?;
+                        next = scratch.next_token().view(1, &[1])?.to_u32()?[0];
                         continue;
                     }
                     let use_drafts = &drafts[..drafts.len().min(rem - 1)];
@@ -228,7 +242,7 @@ fn run() -> Result<()> {
                     let mut hit_eos = false;
                     out.push(next);
                     while acc < use_drafts.len() && draws[acc] == use_drafts[acc] {
-                        if model.eos_token_ids().contains(&draws[acc]) {
+                        if eos.contains(&draws[acc]) {
                             hit_eos = true;
                             break;
                         }
@@ -236,7 +250,7 @@ fn run() -> Result<()> {
                         acc += 1;
                     }
                     next = draws[acc];
-                    if hit_eos || model.eos_token_ids().contains(&next) {
+                    if hit_eos || eos.contains(&next) {
                         let _ = model.finish_speculation(
                             &ctx,
                             &mut state,
@@ -258,23 +272,24 @@ fn run() -> Result<()> {
                     )?;
                 }
             } else {
+                let mut slot = 0usize;
                 for step in 0..max_tokens {
-                    if model.eos_token_ids().contains(&next) {
+                    if eos.contains(&next) {
                         break;
                     }
                     out.push(next);
-                    model.prepare_step_inputs(&mut state, &scratch, next)?;
-                    let pass = model.encode_decode_step(
+                    lily::engine::submit_decode(
+                        &model,
                         &ctx,
-                        &state,
+                        &mut state,
                         &scratch,
-                        0,
-                        0,
+                        slot,
+                        next,
                         Draw { params: &params, step: step + 1 },
-                    )?;
-                    pass.commit()?.wait()?;
-                    state.advance(1);
-                    next = scratch.next_token().to_u32()?[0];
+                    )?
+                    .wait()?;
+                    slot = 1 - slot;
+                    next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
                 }
             }
             println!("{}", tok.decode(&out, true)?);
@@ -284,7 +299,7 @@ fn run() -> Result<()> {
                 (0..prompt_tokens).map(|i| (100 + (i % 1000)) as u32).collect();
             let mut state =
                 model.new_state(&ctx, prompt_tokens + decode_tokens + 16)?;
-            let mut scratch = model.new_scratch(&ctx, model.prefill_rows)?;
+            let mut scratch = model.new_scratch_with_capacity(&ctx, prefill_rows)?;
             scratch.begin_request();
             let params = SamplingParams::greedy();
             let t0 = Instant::now();
@@ -296,7 +311,7 @@ fn run() -> Result<()> {
                 Some(Draw { params: &params, step: 0 }),
             )?;
             let prefill_s = t0.elapsed().as_secs_f64();
-            let mut next = scratch.next_token().to_u32()?[0];
+            let mut next = scratch.next_token().view(0, &[1])?.to_u32()?[0];
             let max_drafts = model.max_drafts();
             let mut generated = 0usize;
             let mut accepted_total = 0usize;
@@ -316,21 +331,20 @@ fn run() -> Result<()> {
                     let rem = decode_tokens - generated;
                     if drafts.is_empty() || rem <= 1 {
                         scratch
-                            .next_token
+                            .next_token()
                             .view(0, &[1])?
-                            .write_bytes(bytemuck::cast_slice(&[next]))?;
-                        model.prepare_step_inputs(&mut state, &scratch, next)?;
-                        let pass = model.encode_decode_step(
+                            .write_bytes(bytemuck::bytes_of(&next))?;
+                        lily::engine::submit_decode(
+                            &model,
                             &ctx,
-                            &state,
+                            &mut state,
                             &scratch,
                             0,
-                            0,
+                            next,
                             Draw { params: &params, step: generated + 1 },
-                        )?;
-                        pass.commit()?.wait()?;
-                        state.advance(1);
-                        next = scratch.next_token().to_u32()?[0];
+                        )?
+                        .wait()?;
+                        next = scratch.next_token().view(1, &[1])?.to_u32()?[0];
                         generated += 1;
                         continue;
                     }
@@ -364,19 +378,20 @@ fn run() -> Result<()> {
                     )?;
                 }
             } else {
+                let mut slot = 0usize;
                 for step in 0..decode_tokens {
-                    model.prepare_step_inputs(&mut state, &scratch, next)?;
-                    let pass = model.encode_decode_step(
+                    lily::engine::submit_decode(
+                        &model,
                         &ctx,
-                        &state,
+                        &mut state,
                         &scratch,
-                        0,
-                        0,
+                        slot,
+                        next,
                         Draw { params: &params, step: step + 1 },
-                    )?;
-                    pass.commit()?.wait()?;
-                    state.advance(1);
-                    next = scratch.next_token().to_u32()?[0];
+                    )?
+                    .wait()?;
+                    slot = 1 - slot;
+                    next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
                     generated += 1;
                 }
             }
@@ -406,32 +421,26 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Profile { iters, kernel_profile, ctx_len } => {
+            ensure!(ctx_len >= 1, "ctx_len must be >= 1");
             let ids: Vec<u32> = (0..ctx_len).map(|i| (100 + (i % 1000)) as u32).collect();
-            let mut state = model.new_state(&ctx, ctx_len + 128)?;
-            let mut scratch = model.new_scratch(&ctx, model.prefill_rows)?;
-            let min_rows = if kernel_profile {
-                scratch
-                    .verify
-                    .as_ref()
-                    .map_or(4, |v| v.max_rows)
-                    .min(scratch.max_rows)
-            } else if scratch.max_rows >= 4
-                && scratch.verify.as_ref().is_none_or(|v| v.max_rows >= 4)
-            {
-                4
+            let extra = if kernel_profile { 128 } else { iters + 128 };
+            let mut state = model.new_state(&ctx, ctx_len + extra)?;
+            let mut scratch = model.new_scratch_with_capacity(&ctx, prefill_rows)?;
+            let min_extra = if kernel_profile {
+                4 + model.max_drafts()
             } else {
-                1
+                iters + 1
             };
-            anyhow::ensure!(
-                ctx_len + min_rows <= state.capacity,
-                "ctx_len={ctx_len} leaves fewer than {min_rows} KV slots below capacity {}",
-                state.capacity
+            ensure!(
+                ctx_len + min_extra <= state.capacity(),
+                "ctx_len={ctx_len} leaves fewer than {min_extra} KV slots below capacity {}",
+                state.capacity()
             );
             scratch.begin_request();
             let params = SamplingParams::greedy();
             if kernel_profile {
                 // Warmup one short forward first so pipelines are compiled.
-                let warm_ids: Vec<u32> = (0..model.prefill_rows.min(ctx_len))
+                let warm_ids: Vec<u32> = (0..prefill_rows.min(ctx_len))
                     .map(|i| (100 + i) as u32)
                     .collect();
                 model.prefill(
@@ -455,92 +464,81 @@ fn run() -> Result<()> {
                 print_kernel_profile(&format!("prefill ctx={ctx_len}"));
 
                 // 2. Plain decode (1 tok) profile.
-                scratch.stage_tokens(&[100])?;
-                model.forward_rows(&ctx, &state, &scratch, 1, false, true, None)?;
+                let mut slot = 0usize;
+                let mut next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
+                lily::engine::submit_decode(
+                    &model,
+                    &ctx,
+                    &mut state,
+                    &scratch,
+                    slot,
+                    next,
+                    Draw { params: &params, step: 1 },
+                )?
+                .wait()?;
+                slot = 1 - slot;
+                next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
                 let _ = lily::metal::profile::take();
-                for _ in 0..iters.min(3) {
-                    model.forward_rows(&ctx, &state, &scratch, 1, false, true, None)?;
-                }
-                print_kernel_profile(&format!("decode(1) ctx={ctx_len}"));
-
-                // 3. Verify (v_rows tok) profile.
-                let v_rows = scratch
-                    .verify
-                    .as_ref()
-                    .map_or(4, |v| v.max_rows)
-                    .min(scratch.max_rows)
-                    .min(state.capacity.saturating_sub(state.pos));
-                if v_rows >= 2 {
-                    let v_drafts = v_rows - 1;
-                    let v_toks: Vec<u32> = (1..=v_rows as u32).collect();
-                    scratch.stage_tokens(&v_toks)?;
-                    let cp = ctx.begin()?;
-                    model.encode_forward_rows(
+                let decode_iters = iters.min(3);
+                for i in 0..decode_iters {
+                    lily::engine::submit_decode(
+                        &model,
                         &ctx,
-                        &cp,
-                        &state,
+                        &mut state,
                         &scratch,
-                        v_rows,
-                        None,
-                        false,
-                        true,
-                        model.dspark.is_some(),
-                        scratch.verify.is_some(),
-                    )?;
-                    cp.commit_wait()?;
-                    let _ = lily::metal::profile::take();
-                    for _ in 0..iters.min(3) {
-                        let cp = ctx.begin()?;
-                        model.encode_forward_rows(
-                            &ctx,
-                            &cp,
-                            &state,
-                            &scratch,
-                            v_rows,
-                            None,
-                            false,
-                            true,
-                            model.dspark.is_some(),
-                            scratch.verify.is_some(),
-                        )?;
-                        cp.commit_wait()?;
-                    }
-                    print_kernel_profile(&format!("verify({v_rows}) ctx={ctx_len}"));
+                        slot,
+                        next,
+                        Draw { params: &params, step: 2 + i },
+                    )?
+                    .wait()?;
+                    slot = 1 - slot;
+                    next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
+                }
+                if decode_iters > 0 {
+                    print_kernel_profile(&format!("decode(1) ctx={ctx_len}"));
+                }
 
-                    // 4. DSpark (inj v_rows + prop v_drafts) profile.
-                    if let (Some(ds), Some(ds_state), Some(cap_buf)) =
-                        (&model.dspark, &mut state.dspark, &scratch.dspark_cap)
+                // 3. Speculative verify profile (when a draft head is loaded).
+                let max_drafts = model.max_drafts();
+                if max_drafts > 0 && state.pos() + max_drafts + 1 <= state.capacity() {
+                    let drafts = model.draft_initial(
+                        &ctx,
+                        &mut state,
+                        &mut scratch,
+                        next,
+                        max_drafts,
+                        &params,
+                        2 + decode_iters,
+                    )?;
+                    if !drafts.is_empty()
+                        && state.pos() + drafts.len() + 1 <= state.capacity()
                     {
-                        let anchor_embd =
-                            scratch.logits_raw.view(0, &[model.cfg.hidden])?;
-                        ds.prepare_propose(1)?;
                         let _ = lily::metal::profile::take();
-                        for _ in 0..iters.min(3) {
-                            let cp = ctx.begin()?;
-                            ds.encode_inject(
-                                &ctx,
-                                &cp,
-                                ds_state,
-                                cap_buf,
-                                scratch.max_rows,
-                                v_rows,
-                                ctx_len.saturating_sub(v_rows),
-                            )?;
-                            cp.memory_barrier()?;
-                            ds.encode_propose(
-                                &ctx,
-                                &cp,
-                                ds_state,
-                                &anchor_embd,
-                                model.draft_output_head(),
-                                model.cfg.vocab_unpadded,
-                                ctx_len,
-                                v_drafts,
-                            )?;
-                            cp.commit_wait()?;
+                        let (draws, pending) = model.verify(
+                            &ctx,
+                            &mut state,
+                            &mut scratch,
+                            next,
+                            &drafts,
+                            &params,
+                            3 + decode_iters,
+                            max_drafts,
+                        )?;
+                        let mut acc = 0usize;
+                        while acc < drafts.len() && draws[acc] == drafts[acc] {
+                            acc += 1;
                         }
+                        let _ = model.finish_speculation(
+                            &ctx,
+                            &mut state,
+                            &mut scratch,
+                            acc,
+                            false,
+                            pending,
+                        )?;
                         print_kernel_profile(&format!(
-                            "dspark(inj{v_rows}+prop{v_drafts}) ctx={ctx_len}"
+                            "verify({}) ctx={ctx_len}",
+                            drafts.len() + 1
                         ));
                     }
                 }
@@ -552,7 +550,52 @@ fn run() -> Result<()> {
                     &ids,
                     Some(Draw { params: &params, step: 0 }),
                 )?;
-                model.profile_decode(&ctx, &mut state, &scratch, iters)?;
+                let mut slot = 0usize;
+                let mut next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
+                if iters > 0 {
+                    lily::engine::submit_decode(
+                        &model,
+                        &ctx,
+                        &mut state,
+                        &scratch,
+                        slot,
+                        next,
+                        Draw { params: &params, step: 1 },
+                    )?
+                    .wait()?;
+                    slot = 1 - slot;
+                    next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
+                }
+                let mut times_ms = Vec::with_capacity(iters);
+                for step in 0..iters {
+                    let t0 = Instant::now();
+                    lily::engine::submit_decode(
+                        &model,
+                        &ctx,
+                        &mut state,
+                        &scratch,
+                        slot,
+                        next,
+                        Draw { params: &params, step: step + 2 },
+                    )?
+                    .wait()?;
+                    times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                    slot = 1 - slot;
+                    next = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
+                }
+                if !times_ms.is_empty() {
+                    let mean_ms = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
+                    times_ms.sort_by(f64::total_cmp);
+                    let median_ms = times_ms[times_ms.len() / 2];
+                    println!(
+                        "decode(1) ctx={ctx_len}: {} iters, mean {:.2} ms ({:.1} tok/s), median {:.2} ms ({:.1} tok/s)",
+                        times_ms.len(),
+                        mean_ms,
+                        1e3 / mean_ms,
+                        median_ms,
+                        1e3 / median_ms,
+                    );
+                }
             }
         }
     }

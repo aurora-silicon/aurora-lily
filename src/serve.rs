@@ -82,7 +82,7 @@ use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
 use crate::qwen4exp::image::ImageLimits;
-use crate::qwen4exp::weights::SessionContext;
+use crate::engine::memory::SessionContext;
 use crate::registry::EmbeddingBackend;
 use crate::thinking::{ThinkingTexts, ThinkingTokens};
 use api::{Defaults, ImagePolicy, Kind, Prepared};
@@ -1845,66 +1845,6 @@ fn warm_up<M: LanguageModel>(
 
 // --- startup -----------------------------------------------------------------
 
-/// Whether `model_type` at `model_dir` is already served by a native
-/// hand-tuned or embedding backend rather than the declarative
-/// [`crate::graph_ir::GraphModel`] fallback.
-///
-/// For safetensors directories, only backends that actually implement directory
-/// loading return `true`; GGUF-only backends (such as `muse-glimmer` or
-/// `gemma-embedding2`) return `false` so directory checkpoints with those
-/// `model_type` values can still be wired and served via `lily-graph.json`.
-fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
-    if model_type == crate::graph_ir::ARCH {
-        return false;
-    }
-    if model_dir.is_dir() {
-        if EmbeddingBackend::identify(model_type) == Some(EmbeddingBackend::Mistral) {
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        if model_type == crate::mistral5::ARCH {
-            return crate::mistral5::candidate(model_dir);
-        }
-        if matches!(
-            model_type,
-            crate::qwen36::config::ARCH
-                | crate::qwen36::config::ARCH_DENSE
-                | "qwen3_5"
-                | "qwen3_5_text"
-                | "qwen3_5_moe"
-        ) {
-            return crate::qwen36::mlx::is_mlx_dir(model_dir);
-        }
-        if matches!(model_type, crate::gemma4::config::ARCH | "gemma4_text") {
-            return crate::gemma4::mlx::is_mlx_dir(model_dir);
-        }
-        if matches!(model_type, crate::glm53::config::ARCH | "glm5_next") {
-            return crate::glm53::mlx::is_mlx_dir(model_dir);
-        }
-        if matches!(model_type, crate::deepseek4::config::ARCH | "deepseek_v4") {
-            return crate::deepseek4::mlx::is_mlx_dir(model_dir);
-        }
-        return matches!(
-            model_type,
-            "qwen4_exp"
-                | "qwen4_moe"
-                | crate::inkling2::config::ARCH_LOOP
-                | crate::inkling2::config::ARCH_PLAIN
-        );
-    }
-    if EmbeddingBackend::identify(model_type).is_some() {
-        return true;
-    }
-    crate::dispatch_generation_model!(model_type, |_M| true, |_other| false)
-}
-
-fn use_graph_ir_env() -> bool {
-    if std::env::var("LILY_LEGACY_BACKEND").as_deref() == Ok("1") {
-        return false;
-    }
-    std::env::var("LILY_USE_GRAPH_IR").as_deref() != Ok("0")
-}
-
 /// Whether `model_dir` is a known generation directory checkpoint that
 /// [`crate::graph_ir::GraphModel`] loads directly without a `lily-graph.json`.
 fn has_builtin_graph_dir(model_dir: &Path, model_type: &str) -> bool {
@@ -1942,32 +1882,22 @@ fn has_builtin_graph_dir(model_dir: &Path, model_type: &str) -> bool {
     false
 }
 
-/// Pure helper backing [`needs_auto_wire`] so tests can exercise both
-/// `force_graph = false` and `force_graph = true` without mutating process env.
-pub(crate) fn needs_auto_wire_with(model_dir: &Path, force_graph: bool) -> bool {
+/// Whether `model_dir` is a directory without `lily-graph.json` that is not
+/// already handled by an embedding backend or built-in
+/// [`crate::graph_ir::GraphModel`] support.
+pub fn needs_auto_wire(model_dir: &Path) -> bool {
     if !model_dir.is_dir()
         || model_dir.join("lily-graph.json").symlink_metadata().is_ok()
     {
         return false;
     }
-    if let Ok(arch) = checkpoint_model_type_with(model_dir, false) {
-        if EmbeddingBackend::identify(&arch).is_some() {
-            return false;
-        }
-        if force_graph {
-            return !has_builtin_graph_dir(model_dir, &arch);
-        }
-        if has_native_backend(model_dir, &arch) {
-            return false;
-        }
+    if let Ok(arch) = checkpoint_model_type(model_dir)
+        && (EmbeddingBackend::identify(&arch).is_some()
+            || arch == crate::graph_ir::ARCH)
+    {
+        return false;
     }
     true
-}
-
-/// Whether `model_dir` is a directory without `lily-graph.json` that is not
-/// already handled by a native hand-tuned or embedding backend.
-pub fn needs_auto_wire(model_dir: &Path) -> bool {
-    needs_auto_wire_with(model_dir, use_graph_ir_env())
 }
 
 fn read_graph_dims(model_dir: &Path) -> Option<crate::graph_ir::ModelDims> {
@@ -1976,25 +1906,13 @@ fn read_graph_dims(model_dir: &Path) -> Option<crate::graph_ir::ModelDims> {
     Some(spec.dims)
 }
 
-/// Pure helper backing [`checkpoint_model_type`] so unit tests can exercise
-/// `LILY_USE_GRAPH_IR=1` without mutating process environment variables.
-pub(crate) fn checkpoint_model_type_with(
-    model_dir: &Path,
-    force_graph: bool,
-) -> Result<String> {
-    let has_graph = model_dir.is_dir() && model_dir.join("lily-graph.json").is_file();
-    if has_graph && force_graph {
+/// The `model_type` a checkpoint declares: embedding checkpoints return their
+/// own identifier, built-in generation checkpoints (GGUF or directory) and
+/// directories carrying `lily-graph.json` return `"graph_ir"`, and unknown
+/// checkpoints return their `config.json` `model_type`.
+pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
+    if model_dir.is_dir() && model_dir.join("lily-graph.json").is_file() {
         return Ok(crate::graph_ir::ARCH.to_string());
-    }
-    if has_graph {
-        match read_config(model_dir).ok().and_then(|c| {
-            c.get("model_type").and_then(Value::as_str).map(str::to_string)
-        }) {
-            Some(native) if has_native_backend(model_dir, &native) => {
-                return Ok(native);
-            }
-            _ => return Ok(crate::graph_ir::ARCH.to_string()),
-        }
     }
     let config = read_config(model_dir)?;
     let model_type = config
@@ -2005,35 +1923,29 @@ pub(crate) fn checkpoint_model_type_with(
         .with_context(|| {
             format!("{} has no model_type", model_dir.join("config.json").display())
         })?;
-    if force_graph {
-        if crate::gguf::is_gguf(model_dir) {
-            if matches!(
-                model_type.as_str(),
-                "qwen35"
-                    | "qwen35moe"
-                    | "gemma4"
-                    | "muse-glimmer"
-                    | "glm5-next"
-                    | "deepseek4"
-                    | "qwen4_exp"
-                    | "qwen4exp"
-                    | "inkling2_loop"
-                    | "inkling2"
-            ) {
-                return Ok(crate::graph_ir::ARCH.to_string());
-            }
-        } else if has_builtin_graph_dir(model_dir, model_type.as_str()) {
+    if EmbeddingBackend::identify(&model_type).is_some() {
+        return Ok(model_type);
+    }
+    if crate::gguf::is_gguf(model_dir) {
+        if matches!(
+            model_type.as_str(),
+            "qwen35"
+                | "qwen35moe"
+                | "gemma4"
+                | "muse-glimmer"
+                | "glm5-next"
+                | "deepseek4"
+                | "qwen4_exp"
+                | "qwen4exp"
+                | "inkling2_loop"
+                | "inkling2"
+        ) {
             return Ok(crate::graph_ir::ARCH.to_string());
         }
+    } else if has_builtin_graph_dir(model_dir, model_type.as_str()) {
+        return Ok(crate::graph_ir::ARCH.to_string());
     }
     Ok(model_type)
-}
-
-/// The `model_type` a checkpoint's `config.json` declares, or `"graph_ir"` when
-/// `lily-graph.json` is present and either no native backend matches or
-/// `LILY_USE_GRAPH_IR=1` is set.
-pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
-    checkpoint_model_type_with(model_dir, use_graph_ir_env())
 }
 
 fn read_config(model_dir: &Path) -> Result<Value> {

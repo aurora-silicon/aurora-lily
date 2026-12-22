@@ -1488,6 +1488,44 @@ impl GgufExpertStore {
     }
 }
 
+impl ExpertStore {
+    /// Translate a Qwen4Exp native checkpoint's quantization into the shared layout.
+    pub fn open(
+        ckpt: &Checkpoint,
+        config: &crate::qwen4exp::config::Qwen4ExpConfig,
+    ) -> Result<Self> {
+        ensure!(
+            config.quantization.bits == 4,
+            "expert store expects 4-bit codes, checkpoint has {} bits",
+            config.quantization.bits
+        );
+        Self::open_quantized(
+            ckpt,
+            config.num_hidden_layers,
+            config.num_experts,
+            config.moe_intermediate_size,
+            config.hidden_size,
+            config.quantization.group_size,
+        )
+    }
+}
+
+impl GgufExpertStore {
+    /// Qwen4Exp GGUF stores gate and up as separate projections.
+    pub fn open(
+        g: &crate::gguf::Gguf,
+        config: &crate::qwen4exp::config::Qwen4ExpConfig,
+    ) -> Result<Self> {
+        Self::open_split_gate_up(
+            g,
+            config.num_hidden_layers,
+            config.num_experts,
+            config.moe_intermediate_size,
+            config.hidden_size,
+        )
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/experts/expert_store.rs"]
 mod tests;

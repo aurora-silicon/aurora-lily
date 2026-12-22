@@ -1,7 +1,5 @@
 //! Draft vocabulary policy shared by graphs using the Qwen3.8 tokenizer.
 
-use anyhow::{Result, ensure};
-
 /// The draft head's narrow LM head: Qwen3.8's ids below this and from
 /// [`DRAFT_SPECIAL_FROM`] on (the tokenizer's added tokens: turn, tool and
 /// thinking markers). On English prose, code and lily's own sources 99.8 to
@@ -54,17 +52,6 @@ impl DraftVocab {
     /// Kept for a snapshot at `pos`: nothing past it.
     pub fn at(self, pos: usize) -> Self {
         Self { last_wide: self.last_wide.filter(|&at| at < pos) }
-    }
-
-    /// Checkpoints that carry the exact narrow-head history encode the
-    /// last wide position plus one, leaving zero for no such token.
-    pub(crate) fn disk_position(self) -> usize {
-        self.last_wide.map_or(0, |at| at + 1)
-    }
-
-    pub(crate) fn from_disk_position(pos: usize, encoded: usize) -> Result<Self> {
-        ensure!(encoded <= pos, "draft vocabulary history past the checkpoint");
-        Ok(Self { last_wide: encoded.checked_sub(1) })
     }
 
     /// A state read back from the disk tier, whose layout does not carry

@@ -1083,18 +1083,6 @@ impl GlimmerVision {
         }
     }
 
-    /// Whether ANE vision acceleration is loaded on this tower.
-    pub fn has_ane(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.ane.is_some()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
-
     /// Whether ANE vision acceleration was auto-enabled rather than explicitly
     /// requested via `LILY_ANE_VISION`.
     pub(crate) fn has_auto_ane(&self) -> bool {

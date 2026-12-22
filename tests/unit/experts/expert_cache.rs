@@ -311,7 +311,6 @@ fn a_warm_pass_nobody_releases_ends_at_its_cap() {
 #[test]
 fn uniform_ranking_uses_full_lru_and_ranked_keeps_pinned() {
     use super::{UsageRanking, gguf_bucket_lru_share};
-    use crate::qwen4exp::weights::native_lru_share;
 
     let uniform = UsageRanking::uniform(4, 128);
     assert!(uniform.is_uniform());
@@ -332,12 +331,6 @@ fn uniform_ranking_uses_full_lru_and_ranked_keeps_pinned() {
     // Partial bucket with a real usage ranking preserves pinned slots.
     let ranked_share = gguf_bucket_lru_share(None, 128, 2048, 29, false);
     assert!((ranked_share - 0.1).abs() < 1e-6, "got {ranked_share}");
-
-    // Native ExpertCache mirrors the same policy.
-    assert_eq!(native_lru_share(None, true, 16000, 48, 512), 1.0);
-    assert!((native_lru_share(Some(0.25), true, 16000, 48, 512) - 0.25).abs() < 1e-6);
-    assert!((native_lru_share(None, false, 16000, 48, 512) - 0.1).abs() < 1e-6);
-    assert!(native_lru_share(None, true, 48 * 512, 48, 512) < 1.0);
 }
 
 #[test]

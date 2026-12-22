@@ -70,27 +70,3 @@ fn nano_template_turns_tools_and_effort() -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(target_os = "linux")]
-#[test]
-fn nano_expert_budget_and_batch_eviction() -> Result<()> {
-    use weights::{MOE_LAYERS, Placement, Slots};
-    assert_eq!(MOE_LAYERS, PATTERN.matches('E').count());
-    assert!(Placement::plan(9).is_err());
-    assert_eq!(Placement::plan(10)?, Placement::Shared(10));
-    assert_eq!(Placement::plan(50 * MOE_LAYERS)?.rows(), 5);
-    assert_eq!(Placement::plan(512 * MOE_LAYERS)?, Placement::Resident);
-    let mut slots = Slots::default();
-    let mut reads = vec![];
-    let mut load = |slot, id| {
-        reads.push((slot, id));
-        Ok(())
-    };
-    assert_eq!(slots.stage(&[1, 2, 3], 3, &mut load)?, [0, 1, 2]);
-    // 1 is the oldest entry. The miss for 4 must not evict it.
-    assert_eq!(slots.stage(&[4, 1, 4], 3, &mut load)?, [1, 0, 1]);
-    assert_eq!(reads, [(0, 1), (1, 2), (2, 3), (1, 4)]);
-    assert!(slots.stage(&[5], 3, |_, _| anyhow::bail!("short read")).is_err());
-    assert_eq!(slots.stage(&[3], 3, |_, _| Ok(()))?, [0]);
-    Ok(())
-}

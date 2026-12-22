@@ -24,7 +24,6 @@ use anyhow::{Result, anyhow, ensure};
 use rayon::prelude::*;
 
 use super::config::Config;
-use super::model::LayerW;
 use crate::ane_ffn::load::{
     PrefillSetup, ProgramLoader, ProgramShape, dequant_qweight_f32,
 };
@@ -107,33 +106,8 @@ impl Inkling2AnePrefill {
     /// compiles/loads Inkling 2 Mini's 24 physical layers' dense attention
     /// projections onto ANE. Honors `LILY_ANE_PREFILL` (`0`/`off`, `int8`,
     /// `int4`, `fp16`, `all`, etc.), `LILY_ANE_PREFILL_MIXER`,
-    /// `LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_MIN_ROWS`,
-    /// `LILY_ANE_PREFILL_LAYERS`, and `LILY_ANE_NO_DMABUF`.
-    ///
-    /// When `max_ane_bytes` is `Some(cap)`, caps total physical ANE resident
-    /// memory (both Vulkan-imported `dma-buf` surfaces and non-Vulkan kernel
-    /// HWX/snapshot allocations) to `cap` so memory-limited machines stay
-    /// inside `--memory-limit-gb`.
-    pub(super) fn maybe_load(
-        ctx: &MetalContext,
-        cfg: &Config,
-        model_layers: &[LayerW],
-        max_ane_bytes: Option<u64>,
-    ) -> Result<Option<Self>> {
-        let borrowed: Vec<Inkling2AneLayerWeights<'_>> = model_layers
-            .iter()
-            .map(|lw| Inkling2AneLayerWeights {
-                wq: &lw.wq,
-                attn_gate: &lw.attn_gate,
-                wo: &lw.wo,
-            })
-            .collect();
-        Self::maybe_load_weights(ctx, cfg, &borrowed, max_ane_bytes)
-    }
-
-    /// Variant of [`Self::maybe_load`] taking borrowed per-layer projections
-    /// so external executors can reuse `Inkling2AnePrefill` without depending
-    /// on `Inkling2Model`.
+    /// Loads ANE attention prefill projections from borrowed per-layer weights
+    /// without depending on the removed native `Inkling2Model`.
     pub(crate) fn maybe_load_weights(
         ctx: &MetalContext,
         cfg: &Config,

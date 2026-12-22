@@ -32,10 +32,14 @@ Concrete callers should import the trait that provides each method.
 `Capabilities::of` queries the loaded configuration, so a base checkpoint
 and a checkpoint with a drafter can report different features.
 
-Add one row to `generation_backends!` in `src/registry.rs`. It supplies the
-server, benchmark, probe, checkpoint tests and benchmark matrix. Dispatch
-selects a concrete model at startup. For standard GGUF files, that same
-dispatch reads the graph's stop IDs before loading weights.
+`GraphModel` (`src/graph_ir/`) is the single, default, unified generation
+engine registered in `generation_backends!` (`src/registry.rs`). It drives all
+8 generation model families (`qwen36`, `gemma4`, `glimmer`, `glm53`,
+`deepseek4`, `qwen4exp`, `inkling2`, and `mistral5`) plus arbitrary
+`lily-graph.json` checkpoints (`lily wire` / `--auto-wire`). It supplies the
+server, benchmark, probe, checkpoint tests and benchmark matrix through static
+dispatch selected at startup. For standard GGUF files, that same dispatch
+reads the graph's stop IDs before loading weights.
 
 EmbeddingGemma 2 and Mistral Embed register with `EmbeddingBackend`.
 Both use `serve::embedding` for the bounded worker queue, GPU thread and
@@ -102,9 +106,14 @@ Qwen4 oMLX directories that ship `tiktoken.model` without `tokenizer.json` or
 (`qwen4exp::tokenizer`) with a Qwen ChatML fallback when `<|im_start|>` /
 `<|im_end|>` are present.
 
-For checkpoints without a hand-written Rust backend, `src/graph_ir/` provides a
-declarative `ModelGraphSpec` (`schema_version = 1`) describing dimensions,
-RoPE, embeddings, reusable layer templates (`rms_norm`, `linear`, `fused_linear`,
+`GraphModel` (`src/graph_ir/`) is the single, default, unified generation
+engine for all 8 generation model families (`qwen36`, `gemma4`, `glimmer`,
+`glm53`, `deepseek4`, `qwen4exp`, `inkling2`, and `mistral5`) plus arbitrary
+`lily-graph.json` checkpoints (`lily wire` / `--auto-wire`). Embedding models
+(`embeddinggemma2`, `mistral_embed`) remain on `EmbeddingBackend`. For
+checkpoints without a preset executor, `src/graph_ir/` provides a declarative
+`ModelGraphSpec` (`schema_version = 1`) describing dimensions, RoPE,
+embeddings, reusable layer templates (`rms_norm`, `linear`, `fused_linear`,
 `rope`, `qk_norm`, `gqa_attention`, `silu_mul`, `gelu_mul`, `add`, `scale`,
 `moe_block`), and the layer schedule:
 
@@ -121,15 +130,16 @@ RoPE, embeddings, reusable layer templates (`rms_norm`, `linear`, `fused_linear`
 - `graph_ir::runner`: loads and executes any validated `ModelGraphSpec` on
   Lily's native Metal/Vulkan kernels (`--verify-gpu` runs a finite-logit smoke
   test under the machine-wide instance lock).
-- `graph_ir::engine`: exposes validated `lily-graph.json` checkpoints and
-  direct `LILY_USE_GRAPH_IR=1` loading for all 8 generation backends (`qwen36`,
-  `gemma4`, `glimmer`, `glm53`, `deepseek4`, `qwen4exp`, `inkling2`, and Linux
-  `mistral5`) as `GraphModel` (`ARCH = "graph_ir"`), registered in
-  `generation_backends!` so `lily`, `lily-bench`, and `lily-probe` serve them
-  directly. Each session owns independent KV caches and state snapshots with
-  exact truncation, continuous batching, and disk-tier session persistence;
-  speculation is disabled. Native backends take precedence unless
-  `LILY_USE_GRAPH_IR=1` is set.
+- `graph_ir::engine`: implements `GraphModel` (`ARCH = "graph_ir"`), serving
+  all 8 generation model families and validated `lily-graph.json` checkpoints
+  directly across `lily`, `lily-bench`, `lily-probe`, `lily-qwen38`, and
+  `lily-inkling2`. It supports vision and multimodal input (`MultimodalTower`
+  in `src/graph_ir/vision.rs`: Qwen4 vision with 3-axis M-RoPE, Gemma 4
+  `mmproj` vision and audio, `GlimmerVision`, and `Inkling2Vision`), SSD
+  `ExpertCache` streaming, ANE prefill, speculative decoding (MTP, DFlash2,
+  DSpark, SpecInfer tree, ContextCopy, and Gemma 4 draft), continuous batching,
+  parked decode steps, independent per-session KV/state snapshots with exact
+  truncation, and disk-tier session persistence.
 
 ### From load to execution
 
@@ -671,10 +681,8 @@ Scratch is a `VisionScratch` grown to the largest patch count seen: the
 pixel rows, two `[N, 1152]` buffers for the residual and the normed input,
 `[N, 3456]` for qkv, two more `[N, 1152]`, `[N, 4304]` for the MLP (the
 merger's `fc1` output reuses it) and `[N / 4, 2560]`; 237 MB at 8 160
-patches, under the plan's 1 GB. `lily-vision-probe` runs the tower alone over
-a golden's `pixel_values`, writes the candidate record for
-`compare_vision.py`, and prints the per-kernel profile with
-`--kernel-profile`.
+patches, under the plan's 1 GB. The tower is verified against the reference
+goldens with `compare_vision.py` and the model-gated unit tests.
 
 **Preprocessing** (`src/qwen4exp/image.rs`) turns the request's PNG or JPEG
 bytes into those pixel rows on the host, following the reference processor
@@ -772,8 +780,8 @@ next token, so its catch-up during prefill gets the same override shifted by
 one row: when row `j`'s token is a placeholder the head is fed the image row,
 and its caches are built from the input the trunk saw. Acceptance is exact
 equality, so this decides draft quality after an image and nothing else.
-Comparison 4 on the four-layer conversion (`lily-vision-probe --forward`,
-`compare.py`, and the same check as a model-gated Rust test): the 282-token
+Comparison 4 on the four-layer conversion (`compare.py` and the model-gated
+Rust test): the 282-token
 image prompt agrees with the reference's argmax at all 16 top-8 positions and
 the 3 greedy tokens that follow the prompt (top-8 overlap 7 to 8, worst
 shared-id logit gap 0.051),
@@ -800,12 +808,12 @@ server's pixel cap of 2 097 152 pixels, which the goldens record:
    difference: cosine at least 0.995, relative L2 at most 0.10, and the
    fraction within 0.02 absolute or 5 % relative no more than 0.002 below the
    bf16 reference's own floor for that image (`tests/unit/qwen4exp/vision.rs`,
-   `lily-vision-probe`, `compare_vision.py`).
+   `compare_vision.py`).
 3. **Positions.** lily's token numbering for a prompt with an image against
    the reference's, exactly (`tests/unit/qwen4exp/positions.rs`).
 4. **The forward pass** with an image on the four-layer conversion, argmax
    agreement at every recorded position and over the greedy continuation
-   (`tests/unit/qwen4exp/probe.rs`, `lily-vision-probe --forward`).
+   (`compare.py` with the `hf_l4_vision_*` goldens).
 
 The reference side is `tools/reference/hf_vision_reference.py` (one
 subcommand per comparison and the measurements behind the tolerances),
@@ -1823,7 +1831,7 @@ account started either (`src/instance.rs`). The load path itself
 (`qwen4exp::weights::load`, and `VisionTower::load_from_dir` for the tower
 alone) takes an exclusive `flock(LOCK_EX | LOCK_NB)` on
 `/Users/Shared/lily-instance.lock`, so the server, `lily-bench`,
-`lily-probe`, `lily-vision-probe`, `lily-experts`, `lily-trace-routing` and
+`lily-probe`, `lily-qwen38`, `lily-inkling2`, `lily-embed` and
 the ignored tests that load a real checkpoint are all covered; the server
 takes it again, first thing, before it binds the port, so a second server
 names the holder instead of failing on "address in use". The path is

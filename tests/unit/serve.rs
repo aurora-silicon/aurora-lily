@@ -1,5 +1,5 @@
 use super::*;
-use crate::qwen4exp::ImageSpan;
+use crate::engine::media::ImageSpan;
 
 #[test]
 fn call_ids_are_stable_per_request_and_index() {
@@ -185,18 +185,14 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
 #[test]
 fn effective_context_takes_the_smallest_of_flag_kernel_and_checkpoint() {
     use crate::kernels::attention::MAX_SEQ;
-    let qwen_limit = effective_max_seq::<crate::qwen4exp::Qwen4ExpModel>;
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        effective_max_seq::<crate::glimmer::Glimmer>(usize::MAX, 1 << 20),
-        1 << 20
-    );
-    assert_eq!(qwen_limit(131_072, 262_144), 131_072);
-    assert_eq!(qwen_limit(300_000, 262_144), MAX_SEQ.min(262_144));
-    assert_eq!(qwen_limit(131_072, 65_536), 65_536);
+    let limit = effective_max_seq::<crate::graph_ir::GraphModel>;
+    assert_eq!(limit(131_072, 262_144), 131_072);
+    assert_eq!(limit(300_000, 262_144), MAX_SEQ.min(262_144));
+    assert_eq!(limit(131_072, 65_536), 65_536);
+    assert_eq!(limit(usize::MAX, 1 << 20), MAX_SEQ.min(1 << 20));
     // An undeclared window (0) only leaves the kernel limit.
-    assert_eq!(qwen_limit(131_072, 0), 131_072);
-    assert_eq!(qwen_limit(usize::MAX, 0), MAX_SEQ);
+    assert_eq!(limit(131_072, 0), 131_072);
+    assert_eq!(limit(usize::MAX, 0), MAX_SEQ);
 }
 
 #[test]
@@ -572,7 +568,7 @@ fn warm_up_on_load_and_reload() {
     };
     for round in ["load", "reload"] {
         let ctx = MetalContext::new().expect("metal");
-        let model = <crate::qwen4exp::Qwen4ExpModel as LanguageModel>::load(
+        let model = <crate::graph_ir::GraphModel as LanguageModel>::load(
             &ctx,
             Path::new(&dir),
             &options,
