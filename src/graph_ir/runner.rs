@@ -5691,14 +5691,14 @@ impl LoadedGraph {
                     let q_v = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
                     let out_v = out_t.view(0, &[m, *num_q_heads, *head_dim])?;
                     let mut gate_fused = false;
-                    if m == 1 {
+                    if m <= MAX_BATCH_ROWS {
                         if let Some((_, ref g_t)) = gate_t {
-                            let g_m = g_t.view(0, &[1, *num_q_heads, *head_dim])?;
+                            let g_m = g_t.view(0, &[m, *num_q_heads, *head_dim])?;
                             attention::sdpa_decode_split64_bf16_gated_rows(
                                 ctx,
                                 p,
                                 &q_v,
-                                |_| Ok(((&ms.k).into(), (&ms.v).into(), pos0 + 1)),
+                                |r| Ok(((&ms.k).into(), (&ms.v).into(), pos0 + r + 1)),
                                 &g_m,
                                 &out_v,
                                 &exec.attn_gated_scratch,
@@ -5711,17 +5711,31 @@ impl LoadedGraph {
                             )?;
                             gate_fused = true;
                         } else {
-                            attention::sdpa_decode(
-                                ctx,
-                                p,
-                                &q_v,
-                                &ms.k,
-                                &ms.v,
-                                &out_v,
-                                pos0 + 1,
-                                *scale,
-                                Some((&exec.split_partials, &exec.split_stats)),
-                            )?;
+                            for r in 0..m {
+                                let q_r =
+                                    q_v.view(r * q_stride, &[*num_q_heads, *head_dim])?;
+                                let o_r = out_v
+                                    .view(r * q_stride, &[*num_q_heads, *head_dim])?;
+                                let sp = exec.split_partials.view(
+                                    r * exec.split_partials_per_slot,
+                                    &[exec.split_partials_per_slot],
+                                )?;
+                                let ss = exec.split_stats.view(
+                                    r * exec.split_stats_per_slot,
+                                    &[exec.split_stats_per_slot],
+                                )?;
+                                attention::sdpa_decode_split64(
+                                    ctx,
+                                    p,
+                                    &q_r,
+                                    &ms.k,
+                                    &ms.v,
+                                    &o_r,
+                                    pos0 + r + 1,
+                                    *scale,
+                                    (&sp, &ss),
+                                )?;
+                            }
                         }
                     } else if *head_dim == 256 && *num_q_heads / *num_kv_heads <= 8 {
                         attention::sdpa_prefill(
@@ -8516,16 +8530,27 @@ impl LoadedGraph {
                         }
 
                         // Step B: SDPA for each session run.
+                        // Route decode and speculative verify rows (m <= MAX_BATCH_ROWS)
+                        // through the batched split64 decode kernel (fused gate, bit-exact
+                        // with m == 1 decode so speculation matches plain greedy).
                         let need_masked_any = runs.iter().any(|r| {
                             logit_softcap.is_some()
                                 || sliding_window.is_some_and(|w| r.pos + r.len > w)
                         });
-                        let all_single_decode_unmasked = !need_masked_any
-                            && runs.iter().all(|r| r.len == 1)
-                            && runs.len() <= MAX_BATCH_ROWS;
+                        let all_decode_or_verify_unmasked =
+                            !need_masked_any && m <= MAX_BATCH_ROWS;
                         let mut gate_fused = false;
-                        if all_single_decode_unmasked {
+                        if all_decode_or_verify_unmasked {
                             let p = open_pass(ctx, pass)?;
+                            let mut row_map: [(usize, usize); MAX_BATCH_ROWS] =
+                                [(0, 0); MAX_BATCH_ROWS];
+                            let mut row_i = 0usize;
+                            for (run_idx, run) in runs.iter().enumerate() {
+                                for within in 0..run.len {
+                                    row_map[row_i] = (run_idx, within);
+                                    row_i += 1;
+                                }
+                            }
                             if let Some((_, ref g_t)) = gate_t {
                                 let q_m = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
                                 let g_m = g_t.view(0, &[m, *num_q_heads, *head_dim])?;
@@ -8536,10 +8561,15 @@ impl LoadedGraph {
                                     p,
                                     &q_m,
                                     |r| {
-                                        let run = &runs[r];
+                                        let (run_idx, within) = row_map[r];
+                                        let run = &runs[run_idx];
                                         let (kv_k, kv_v) =
                                             kv_slot(run.state, *kv_index)?;
-                                        Ok((kv_k.into(), kv_v.into(), run.pos + 1))
+                                        Ok((
+                                            kv_k.into(),
+                                            kv_v.into(),
+                                            run.pos + within + 1,
+                                        ))
                                     },
                                     &g_m,
                                     &o_m,
@@ -8553,22 +8583,25 @@ impl LoadedGraph {
                                 )?;
                                 gate_fused = true;
                             } else {
-                                for (run_idx, run) in runs.iter().enumerate() {
+                                for (r, &(run_idx, within)) in
+                                    row_map[..m].iter().enumerate()
+                                {
+                                    let run = &runs[run_idx];
                                     let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
                                     let q_r = q_t.view(
-                                        run_idx * q_stride,
+                                        r * q_stride,
                                         &[*num_q_heads, *head_dim],
                                     )?;
                                     let o_r = out_t.view(
-                                        run_idx * q_stride,
+                                        r * q_stride,
                                         &[*num_q_heads, *head_dim],
                                     )?;
                                     let sp = exec.split_partials.view(
-                                        run_idx * exec.split_partials_per_slot,
+                                        r * exec.split_partials_per_slot,
                                         &[exec.split_partials_per_slot],
                                     )?;
                                     let ss = exec.split_stats.view(
-                                        run_idx * exec.split_stats_per_slot,
+                                        r * exec.split_stats_per_slot,
                                         &[exec.split_stats_per_slot],
                                     )?;
                                     attention::sdpa_decode_split64(
@@ -8578,7 +8611,7 @@ impl LoadedGraph {
                                         kv_k,
                                         kv_v,
                                         &o_r,
-                                        run.pos + 1,
+                                        run.pos + within + 1,
                                         *scale,
                                         (&sp, &ss),
                                     )?;
