@@ -65,6 +65,7 @@ use crate::gemma4::draft;
 use crate::gemma4::mlx::parse_hf_dir;
 use crate::gemma4::tokenizer;
 use crate::gguf::{GgmlType, Gguf, Mapped};
+use crate::graph_ir::fit::fit_with_ane_fallback;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
@@ -1677,25 +1678,20 @@ impl Gemma4GraphExec {
             model.attach_expert_cache(cache)?;
         }
         if let Some(limit) = model.memory_limit {
-            match Self::fit_memory_limit(&mut model, ctx, limit, checkpoints, "gemma4")
-            {
-                Ok(_) => {}
-                #[cfg(target_os = "linux")]
-                Err(e) if ane_auto && model.ane.is_some() => {
-                    eprintln!(
-                        "gemma4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
-                    );
-                    model.ane = None;
-                    Self::fit_memory_limit(
-                        &mut model,
-                        ctx,
-                        limit,
-                        checkpoints,
-                        "gemma4",
-                    )?;
-                }
-                Err(e) => return Err(e),
-            }
+            fit_with_ane_fallback(
+                &mut model,
+                "gemma4 ane",
+                |m| Self::fit_memory_limit(m, ctx, limit, checkpoints, "gemma4"),
+                |m, _| {
+                    #[cfg(target_os = "linux")]
+                    if ane_auto && m.ane.is_some() {
+                        m.ane = None;
+                        return true;
+                    }
+                    let _ = m;
+                    false
+                },
+            )?;
         }
         Ok(model)
     }
@@ -2035,30 +2031,20 @@ impl Gemma4GraphExec {
             ane,
         };
         if let Some(limit) = model.memory_limit {
-            match Self::fit_memory_limit(
+            fit_with_ane_fallback(
                 &mut model,
-                ctx,
-                limit,
-                checkpoints,
-                "gemma4 mlx",
-            ) {
-                Ok(_) => {}
-                #[cfg(target_os = "linux")]
-                Err(e) if ane_auto && model.ane.is_some() => {
-                    eprintln!(
-                        "gemma4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
-                    );
-                    model.ane = None;
-                    Self::fit_memory_limit(
-                        &mut model,
-                        ctx,
-                        limit,
-                        checkpoints,
-                        "gemma4 mlx",
-                    )?;
-                }
-                Err(e) => return Err(e),
-            }
+                "gemma4 ane",
+                |m| Self::fit_memory_limit(m, ctx, limit, checkpoints, "gemma4 mlx"),
+                |m, _| {
+                    #[cfg(target_os = "linux")]
+                    if ane_auto && m.ane.is_some() {
+                        m.ane = None;
+                        return true;
+                    }
+                    let _ = m;
+                    false
+                },
+            )?;
         }
         Ok(model)
     }

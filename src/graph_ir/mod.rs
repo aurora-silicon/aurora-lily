@@ -19,6 +19,7 @@ pub mod wire;
 
 mod deepseek4_exec;
 pub mod engine;
+pub(crate) mod fit;
 mod gemma4_exec;
 mod glimmer_exec;
 mod glm53_exec;
