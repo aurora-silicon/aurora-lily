@@ -1600,7 +1600,9 @@ void main() {
             const uint qoff = 2u + 8u * (tr & 1u);
             [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) {
                 const uint64_t b = blk + row_off[i];
-                const float d = t < tasks ? glm53_h2f(uint(U16(b).v[0])) : 0.0;
+                // Selected, not branched: a load inside the ternary compiles to a jump.
+                const float scale = glm53_h2f(uint(U16(b).v[0]));
+                const float d = mix(0.0, scale, t < tasks);
                 const u16vec4 qv = I2U16x4(b + qoff).v[0];
                 ka[i] = fma(d, ds_q2_0_dot(pack32(qv.xy), pack32(qv.zw), xv), ka[i]);
             }
