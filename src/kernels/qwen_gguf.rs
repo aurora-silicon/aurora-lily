@@ -4464,7 +4464,7 @@ pub fn hc_up_mix_prefill_bf16(
         &[act.binding(), up.t.binding(), hyper_n.binding(), mixed.binding()],
         &[&u32_bytes(m), &u32_bytes(h), &u32_bytes(g), &u32_bytes(r)],
         Grid::Threadgroups {
-            groups: (h / 64, m.div_ceil(32), 1),
+            groups: (h / 64, m.div_ceil(16), 1),
             threadgroup: (128, 1, 1),
         },
     )

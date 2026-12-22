@@ -1546,3 +1546,82 @@ fn i8_prequant_sets_geglu_ple_and_edge_cases_match_cpu() {
         cp.iter().zip(&inp_ple).map(|(&g, &p)| eg2_gelu_tanh(g) * p).collect();
     assert_rms_close(&ple_out.to_f32().unwrap(), &exp_ple, 2e-2, "i8 ple");
 }
+
+/// EmbeddingGemma 2 BF16 `m64` GEMM timing (`sets`, `ple`) at prefill/batch
+/// shapes `M = 512, 2048`. Prints median/best ms and output hash for
+/// interleaved A/B.
+#[test]
+#[ignore = "timing only"]
+fn eg2_gemm_bf16_m64_ab_timing() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xE620_2026);
+    let (k, n_q, n_ple) = (1536usize, 1536usize, 256usize);
+    let w_sets = glm53::QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, n_q * k),
+        GgmlType::Bf16,
+        k,
+        n_q,
+    )
+    .unwrap();
+    let w_ple = glm53::QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, n_ple * k),
+        GgmlType::Bf16,
+        k,
+        n_ple,
+    )
+    .unwrap();
+    for m in [512usize, 2048usize] {
+        let xv = f32s(&mut rng, m * k, -0.5, 0.5);
+        let xf = Tensor::from_f32(&ctx, &xv, &[m, k]).unwrap();
+        let xb = bf16_tensor(&ctx, &xv, &[m, k]);
+        let y_sets = Tensor::zeros(&ctx, &[m, n_q], DType::F32).unwrap();
+        let inp_ple =
+            Tensor::from_f32(&ctx, &f32s(&mut rng, m * n_ple, -0.5, 0.5), &[m, n_ple])
+                .unwrap();
+        let ple_out = Tensor::zeros(&ctx, &[m, n_ple], DType::BF16).unwrap();
+        let ple_sc = Tensor::zeros(&ctx, &[m, n_ple], DType::F32).unwrap();
+        let calls = 4096 / m;
+        for (label, is_ple) in [("sets", false), ("ple", true)] {
+            let mut ms = Vec::new();
+            for rep in 0..36 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..calls {
+                    if is_ple {
+                        ple_proj(
+                            &ctx, &pass, &w_ple, &xf, &xb, &inp_ple, &ple_out, None,
+                            &ple_sc, m,
+                        )
+                        .unwrap();
+                    } else {
+                        proj_sets(&ctx, &pass, &xf, &xb, &[(&w_sets, &y_sets)], m)
+                            .unwrap();
+                    }
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                if rep >= 8 {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+                }
+            }
+            ms.sort_by(f64::total_cmp);
+            let out_t = if is_ple { &ple_out } else { &y_sets };
+            let hash = out_t
+                .to_f32()
+                .unwrap()
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                    (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3)
+                });
+            eprintln!(
+                "AB eg2_bf16_{label} m={m} median {:.4} best {:.4} ms hash {hash:016x}",
+                ms[ms.len() / 2],
+                ms[0]
+            );
+        }
+    }
+}

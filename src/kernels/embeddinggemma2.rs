@@ -1659,7 +1659,7 @@ pub fn proj_sets_i8(
                     m,
                     64,
                     m.div_ceil(64),
-                    64,
+                    128,
                 );
             }
         }
@@ -2202,7 +2202,7 @@ pub fn ple_proj_i8(
             } else if m <= 64 {
                 ("eg2_gemm_ple_bf16_m16", (ple.div_ceil(32), m.div_ceil(16), 1), 32)
             } else {
-                ("eg2_gemm_ple_bf16_m64", (ple.div_ceil(64), m.div_ceil(64), 1), 64)
+                ("eg2_gemm_ple_bf16_m64", (ple.div_ceil(64), m.div_ceil(64), 1), 128)
             }),
             GgmlType::Q8_0 if k.is_multiple_of(32) => Some(if m <= 32 {
                 ("eg2_gemm_ple_q8_0_sk4", (ple.div_ceil(16), m.div_ceil(16), 1), 128)

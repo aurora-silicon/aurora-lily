@@ -3748,7 +3748,7 @@ pub fn gemm_bx_with(
             || !w.cols.is_multiple_of(64)
             || ctx.max_workgroup_invocations() < 256;
         let (kname, tile_m, tg) = if use_bx4 {
-            ("glm53_gemm_q8_0_repacked_bx4", 128usize, 128usize)
+            ("glm53_gemm_q8_0_repacked_bx4", 64usize, 128usize)
         } else {
             ("glm53_gemm_q8_0_repacked_bx", 256usize, 256usize)
         };
