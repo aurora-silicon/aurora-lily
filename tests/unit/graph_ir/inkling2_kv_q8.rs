@@ -90,12 +90,7 @@ fn check_disk_snapshot(kv: KvFormat, head_dim: usize) -> Result<()> {
         kv,
     )?);
     let mut dst = GraphState::from_inkling2(Inkling2GraphState::base(
-        &ctx,
-        &cfg,
-        64,
-        1024,
-        ATTN_ROWS,
-        kv,
+        &ctx, &cfg, 64, 1024, ATTN_ROWS, kv,
     )?);
     let kw = cfg.kv_width(0);
     {
@@ -104,10 +99,9 @@ fn check_disk_snapshot(kv: KvFormat, head_dim: usize) -> Result<()> {
             assert_eq!(s.k.byte_len(), s.slots * ik::kv_row_bytes(kv, kw));
         }
         for (i, s) in inner.slots.iter().enumerate() {
-            for (j, t) in
-                [&s.k, &s.v, &s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]
-                    .into_iter()
-                    .enumerate()
+            for (j, t) in [&s.k, &s.v, &s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]
+                .into_iter()
+                .enumerate()
             {
                 pattern(t, i * 6 + j)?;
             }
@@ -126,7 +120,8 @@ fn check_disk_snapshot(kv: KvFormat, head_dim: usize) -> Result<()> {
                     let stride = t.byte_len() / slots;
                     for i in pos.saturating_sub(cfg.window)..pos {
                         let start = (i % slots) * stride;
-                        expected.extend_from_slice(&t.contents()[start..start + stride]);
+                        expected
+                            .extend_from_slice(&t.contents()[start..start + stride]);
                     }
                 }
             }
@@ -320,9 +315,8 @@ fn q8_kv_session_accounting_is_17_32_of_f16() {
     let (tok8, wide8) = global_kv_bytes_for_cfg(&cfg, KvFormat::Q8);
     assert_eq!((tok16, wide16), (8 * 2 * 1024 * 2, 2 * 1024 * 2));
     assert_eq!((tok8 * 32, wide8 * 32), (tok16 * 17, wide16 * 17));
-    let rings = |kv| {
-        recurrent_bytes_for_cfg(&cfg, kv) - snapshot_bytes_for_cfg(&cfg, 0, kv)
-    };
+    let rings =
+        |kv| recurrent_bytes_for_cfg(&cfg, kv) - snapshot_bytes_for_cfg(&cfg, 0, kv);
     let snaps = |kv| {
         snapshot_bytes_for_cfg(&cfg, cfg.window, kv)
             - snapshot_bytes_for_cfg(&cfg, 0, kv)

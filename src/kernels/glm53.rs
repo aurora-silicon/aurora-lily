@@ -1059,6 +1059,7 @@ pub(crate) fn i8_kquant_scratch_bytes(m: usize, k: usize) -> Option<usize> {
 /// Whether `w` can execute through the raw K-quant F32-I/O INT8 NAX kernels
 /// in `glm53_kquant_i8.comp` (`Q4_K`, `Q5_K`, or `Q6_K`, row-major,
 /// `K >= 256 && K % 256 == 0`, 2-byte aligned).
+#[cfg(target_os = "linux")]
 pub(crate) fn i8_kquant_raw_takes(w: &QWeight) -> bool {
     w.mlx.is_none()
         && w.layout == QWeightLayout::RowMajor
@@ -3627,7 +3628,8 @@ fn gemv_dispatch(
         });
     // Hardware `shaderInt8` R=1 Q8_0 GEMV (exact same 256 thr/WG, 8 rows/WG
     // geometry and grid as `base`, using `unpack8` + `u16vec4` + readonly
-    // loads), bit-exact with `base` across `m = 1..=4`. Default for `m <= 4`.
+    // loads), bit-exact with `base` across `m = 1..=4`. Opt-in via
+    // `LILY_GLM53_Q8_MODE=r1` (default for `m <= 4` is `base`).
     let q8_r1_i8 = !r2 && q8_base_ok && m <= GEMV_MAX_ROWS && q8_mode == Q8GemvMode::R1;
     // Hardware `shaderInt8` paired Q8_0 R2 kernel (256 threads/WG, 16 rows/WG,
     // `unpack8` + `u16vec4`, no `w[32]` register arrays), bit-exact across

@@ -6,12 +6,17 @@ use anyhow::Result;
 
 #[cfg(target_os = "linux")]
 use super::ensure_disjoint;
-use super::glm53::{MoeGroupScratch, QWeight, QWeightLayout};
+#[cfg(target_os = "linux")]
+use super::f32_bytes;
+#[cfg(target_os = "linux")]
+use super::glm53::QWeightLayout;
+use super::glm53::{MoeGroupScratch, QWeight};
+#[cfg(target_os = "linux")]
 use super::linear::GpuCaps;
-use super::moe_dispatch::{
-    check_slot_table, grouped_max_tiles, int8_moe_gguf_enabled, pair_row_shift,
-};
-use super::{f32_bytes, u32_bytes};
+use super::moe_dispatch::{check_slot_table, grouped_max_tiles};
+#[cfg(target_os = "linux")]
+use super::moe_dispatch::{int8_moe_gguf_enabled, pair_row_shift};
+use super::u32_bytes;
 #[cfg(target_os = "linux")]
 use crate::gguf::GgmlType;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};

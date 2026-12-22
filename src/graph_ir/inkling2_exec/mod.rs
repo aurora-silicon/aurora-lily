@@ -454,9 +454,10 @@ struct LoopCtrlW {
 struct LoopCoreW {
     msg_query: Tensor,
     ctrl: [LoopCtrlW; 4],
-    /// The controllers are BF16 repacked losslessly from F32: the BF16 kernels
-    /// sum in the F32 kernels' order, and runs those kernels do not take widen
-    /// the weights back to F32 first.
+    /// The controllers are BF16 repacked losslessly from F32: the 1..=4 row
+    /// BF16 kernels sum in the F32 kernels' order, 5..=8 row full-norm kernels
+    /// on matrix-unit GPUs accumulate eight-wide in F32 (within rounding of
+    /// F32), and runs over 8 rows widen the weights back to F32 first.
     bf16_from_f32: bool,
 }
 
@@ -1232,8 +1233,7 @@ impl Inkling2GraphExec {
     }
 
     fn needs_rel_table(&self, ctx: &MetalContext) -> bool {
-        let all_f32 =
-            self.layers.iter().all(|l| l.attn_rel_bias.ty == GgmlType::F32);
+        let all_f32 = self.layers.iter().all(|l| l.attn_rel_bias.ty == GgmlType::F32);
         needs_rel_table_for_ctx(ctx, &self.cfg, all_f32)
     }
 
@@ -1516,7 +1516,6 @@ impl Inkling2GraphExec {
     ) -> Result<Inkling2GraphSnapshot> {
         read_recurrent(&self.cfg, self.kv_format, ctx, r)
     }
-
 }
 
 /// Reusable per-engine working activations for [`Inkling2GraphExec`].

@@ -305,53 +305,6 @@ void main() {
 // subgroup per row (4 rows per 128-thread workgroup), caching `x` in
 // registers so each row is read once.
 #if defined(KERNEL_rmsnorm_bf16_sg128) || defined(KERNEL_rmsnorm_bf16_sg256)
-// Single-barrier vectorized RMSNorm for even H in [2, 8192] with
-// 4-byte-aligned x, w, and dst. Caches packed BF16 pairs in registers so the
-// second pass does not re-read `x` from memory (safe for exact in-place
-// x == dst).
-#ifdef KERNEL_rmsnorm_bf16_vec2
-void main() {
-    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    uint H = arg_u32(3);
-    uint half_h = H >> 1u;
-    float eps = arg_f32(4), w_bias = arg_f32(5);
-    uint64_t row_off = 2u * uint64_t(row) * uint64_t(H);
-    U32 x = U32(arg(0) + row_off), w = U32(arg(1)), dst = U32(arg(2) + row_off);
-    uint cached[16];
-
-    float acc = 0.0;
-    for (uint j = 0u; j < 16u; ++j) {
-        uint i = tid + j * TG;
-        if (i >= half_h) break;
-        uint xp = x.v[i];
-        cached[j] = xp;
-        float v0 = uintBitsToFloat(xp << 16u);
-        float v1 = uintBitsToFloat(xp & 0xffff0000u);
-        acc += v0 * v0 + v1 * v1;
-    }
-    acc = subgroupAdd(acc);
-    if (lane == 0u) partial[sg] = acc;
-    barrier();
-    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
-    total = subgroupAdd(total);
-    float inv = inversesqrt(total / float(H) + eps);
-    for (uint j = 0u; j < 16u; ++j) {
-        uint i = tid + j * TG;
-        if (i >= half_h) break;
-        uint cp = cached[j];
-        uint wp = w.v[i];
-        float v0 = uintBitsToFloat(cp << 16u);
-        float v1 = uintBitsToFloat(cp & 0xffff0000u);
-        float w0 = uintBitsToFloat(wp << 16u);
-        float w1 = uintBitsToFloat(wp & 0xffff0000u);
-        uint o0 = uint(bf16_bits(v0 * inv * (w_bias + w0)));
-        uint o1 = uint(bf16_bits(v1 * inv * (w_bias + w1)));
-        dst.v[i] = o0 | (o1 << 16u);
-    }
-}
-#endif
-
 #ifdef KERNEL_rmsnorm_bf16_sg128
 #define SG_H 128u
 #define SG_N 4u
