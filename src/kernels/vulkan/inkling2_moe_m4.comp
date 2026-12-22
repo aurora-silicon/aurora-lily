@@ -1518,7 +1518,9 @@ void main() {
         f16vec2 wp[DM4Q2_RM][16];
         [[unroll]] for (uint i = 0u; i < DM4Q2_RM; i++) {
             const uint64_t b = w_row[i] + uint64_t(tr >> 1u) * 18u;
-            d[i] = t < tasks ? glm53_h2f(uint(U16(b).v[0])) : 0.0;
+            // Selected, not branched: a load inside the ternary compiles to a jump.
+            const float scale = glm53_h2f(uint(U16(b).v[0]));
+            d[i] = mix(0.0, scale, t < tasks);
             const u16vec4 qv = I2U16x4(b + 2u + 8u * (tr & 1u)).v[0];
             const uint q0 = pack32(qv.xy), q1 = pack32(qv.zw);
             [[unroll]] for (uint j = 0u; j < 8u; j++) {
