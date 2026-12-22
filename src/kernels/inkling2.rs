@@ -3166,8 +3166,11 @@ pub fn moe_grouped_sgemm_slotted(
             && k_exp.is_power_of_two(),
         "moe_grouped_sgemm requires H={h}, ff={ff} multiples of 64, 2*ff <= H, power-of-2 k_exp={k_exp}"
     );
+    let total_pairs = rows * k_exp;
     let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
-    let pingpong = can_m8 && crate::kernels::glm53::m8_pingpong_enabled();
+    let pingpong = can_m8
+        && crate::kernels::glm53::m8_pingpong_enabled()
+        && total_pairs <= 36 * n_expert;
     let gu_m8 = can_m8
         .then(|| {
             if pingpong { sgemm_moe_m8_t32_name(gate_up.ty) } else { None }
@@ -3202,7 +3205,6 @@ pub fn moe_grouped_sgemm_slotted(
         None => sgemm_moe_name(down.ty)
             .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", down.ty))?,
     };
-    let total_pairs = rows * k_exp;
     let tiles_32 = total_pairs.div_ceil(32) + n_expert;
     let tile_rows =
         if gu_m8.is_some() && dn_m8.is_some() && tiles.numel() >= 3 * tiles_32 {
