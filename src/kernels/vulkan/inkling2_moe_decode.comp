@@ -1381,6 +1381,40 @@ void main() {
         const uint t = t0 + lane_t;
         if (t < tasks) {
             const uint64_t xt = x_row + uint64_t(t) * 128u;
+#if defined(KERNEL_inkling2_moe_gu_situ_q8_0)
+            // Stream (x0, x1) per h slice instead of holding vec4 xv[8] (32 GPRs) live
+            // across all 4 weight rows; keeps exact 4x X reuse and pairwise vec4 order.
+            const uint64_t bg0 = w_g0 + uint64_t(t) * 34u;
+            const uint64_t bu0 = w_u0 + uint64_t(t) * 34u;
+            const uint64_t bg1 = w_g1 + uint64_t(t) * 34u;
+            const uint64_t bu1 = w_u1 + uint64_t(t) * 34u;
+            const float dg0 = unpackHalf2x16(uint(U16(bg0).v[0])).x;
+            const float du0 = unpackHalf2x16(uint(U16(bu0).v[0])).x;
+            const float dg1 = has1 ? unpackHalf2x16(uint(U16(bg1).v[0])).x : 0.0;
+            const float du1 = has1 ? unpackHalf2x16(uint(U16(bu1).v[0])).x : 0.0;
+            vec4 sg0 = vec4(0.0), su0 = vec4(0.0), sg1 = vec4(0.0), su1 = vec4(0.0);
+            [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                const vec4 x0 = F32x4(xt + 32u * h).v[0];
+                const vec4 x1 = F32x4(xt + 32u * h + 16u).v[0];
+                vec4 wa, wb;
+                i2_q8_unpack8(Q8Pairs(bg0 + 2u).v[h], wa, wb);
+                sg0 = fma(wa, x0, sg0); sg0 = fma(wb, x1, sg0);
+                i2_q8_unpack8(Q8Pairs(bu0 + 2u).v[h], wa, wb);
+                su0 = fma(wa, x0, su0); su0 = fma(wb, x1, su0);
+                if (has1) {
+                    i2_q8_unpack8(Q8Pairs(bg1 + 2u).v[h], wa, wb);
+                    sg1 = fma(wa, x0, sg1); sg1 = fma(wb, x1, sg1);
+                    i2_q8_unpack8(Q8Pairs(bu1 + 2u).v[h], wa, wb);
+                    su1 = fma(wa, x0, su1); su1 = fma(wb, x1, su1);
+                }
+            }
+            ag0 = fma(dg0, i2_q8_sum(sg0), ag0);
+            au0 = fma(du0, i2_q8_sum(su0), au0);
+            if (has1) {
+                ag1 = fma(dg1, i2_q8_sum(sg1), ag1);
+                au1 = fma(du1, i2_q8_sum(su1), au1);
+            }
+#else
             vec4 xv[8];
             [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
             ag0 += gu_dot_task(w_g0, t, xv, 0.0);
@@ -1389,6 +1423,7 @@ void main() {
                 ag1 += gu_dot_task(w_g1, t, xv, 0.0);
                 au1 += gu_dot_task(w_u1, t, xv, 0.0);
             }
+#endif
         }
     }
     ag0 = gu_group_sum8(ag0);
@@ -1722,16 +1757,18 @@ void main() {
     const uint K_exp = arg_u32(15);
     const uint has_scale = arg_u32(16);
 
-    if (gl_LocalInvocationIndex < K_exp) {
-        const uint k = gl_LocalInvocationIndex;
-        const uint e = U32(arg(2)).v[r * K_exp + k];
-        float w = F32(arg(3)).v[r * K_exp + k];
-        if (has_scale == 2u) w *= F32(arg(4)).v[r * K_exp + k];
-        else if (has_scale != 0u) w *= F32(arg(4)).v[e];
-        ds_exp[k] = e;
-        ds_w[k] = w;
+    if (K_exp > 8u) {
+        if (gl_LocalInvocationIndex < K_exp) {
+            const uint k = gl_LocalInvocationIndex;
+            const uint e = U32(arg(2)).v[r * K_exp + k];
+            float w = F32(arg(3)).v[r * K_exp + k];
+            if (has_scale == 2u) w *= F32(arg(4)).v[r * K_exp + k];
+            else if (has_scale != 0u) w *= F32(arg(4)).v[e];
+            ds_exp[k] = e;
+            ds_w[k] = w;
+        }
+        barrier();
     }
-    barrier();
     if (n0 >= H) return;
     const bool has1 = n1 < H;
     const uint tasks = KK >> 5u;
@@ -1739,11 +1776,14 @@ void main() {
     if (K_exp == 8u) {
         const uint k = gl_SubgroupInvocationID >> 2u;
         const uint lane_t = gl_SubgroupInvocationID & 3u;
-        const uint e = ds_exp[k];
-        const float wk = ds_w[k];
+        const uint rk = r * 8u + k;
+        const uint e = U32(arg(2)).v[rk];
+        float wk = F32(arg(3)).v[rk];
+        if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+        else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
         const uint64_t w0 = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n0)) * uint64_t(row_bytes);
         const uint64_t w1 = has1 ? (w0 + uint64_t(row_bytes)) : w0;
-        const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
+        const uint64_t x_row = arg(0) + uint64_t(rk) * uint64_t(KK) * 4u;
         float k0 = 0.0, k1 = 0.0;
         for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
             const uint t = t0 + lane_t;
@@ -1752,10 +1792,7 @@ void main() {
 #if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
                 i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, xt, k0, k1);
 #else
-                vec4 xv[8];
-                [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
-                k0 += i2_q8_dot_xv(w0, t, xv);
-                if (has1) k1 += i2_q8_dot_xv(w1, t, xv);
+                i2_q8_dot_pair_stream(w0, w1, has1, t, xt, k0, k1);
 #endif
             }
         }
@@ -1763,8 +1800,18 @@ void main() {
         if (has1) acc1 = wk * k1;
     } else {
         for (uint k = 0u; k < K_exp; k++) {
-            const uint e = ds_exp[k];
-            const float wk = ds_w[k];
+            uint e;
+            float wk;
+            if (K_exp > 8u) {
+                e = ds_exp[k];
+                wk = ds_w[k];
+            } else {
+                const uint rk = r * K_exp + k;
+                e = U32(arg(2)).v[rk];
+                wk = F32(arg(3)).v[rk];
+                if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+                else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+            }
             const uint64_t w0 = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n0)) * uint64_t(row_bytes);
             const uint64_t w1 = has1 ? (w0 + uint64_t(row_bytes)) : w0;
             const uint64_t x_row = arg(0) + uint64_t(r * K_exp + k) * uint64_t(KK) * 4u;
@@ -1776,10 +1823,7 @@ void main() {
 #if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
                     i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, xt, k0, k1);
 #else
-                    vec4 xv[8];
-                    [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
-                    k0 += i2_q8_dot_xv(w0, t, xv);
-                    if (has1) k1 += i2_q8_dot_xv(w1, t, xv);
+                    i2_q8_dot_pair_stream(w0, w1, has1, t, xt, k0, k1);
 #endif
                 }
             }

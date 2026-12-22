@@ -221,21 +221,25 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8P
 float i2_q8_sum(vec4 s) {
     return (s.x + s.y) + (s.z + s.w);
 }
+// Branchless biased-FP16 SWAR int8 -> f32 decode (exact for all [-128, 127],
+// works on all GPUs without OpCapability Int8):
+// (b ^ 0x80) | 0x6400 is FP16 1024 + (b + 128) = b + 1152.
+void i2_q8_unpack8(u16vec4 pairs, out vec4 w0, out vec4 w1) {
+    const uvec2 xw = uvec2(pack32(pairs.xy), pack32(pairs.zw)) ^ uvec2(0x80808080u);
+    const vec2 l0 = unpackHalf2x16((xw.x & 0x00ff00ffu) | 0x64006400u);
+    const vec2 h0 = unpackHalf2x16(((xw.x >> 8u) & 0x00ff00ffu) | 0x64006400u);
+    const vec2 l1 = unpackHalf2x16((xw.y & 0x00ff00ffu) | 0x64006400u);
+    const vec2 h1 = unpackHalf2x16(((xw.y >> 8u) & 0x00ff00ffu) | 0x64006400u);
+    w0 = vec4(l0.x, h0.x, l0.y, h0.y) - 1152.0;
+    w1 = vec4(l1.x, h1.x, l1.y, h1.y) - 1152.0;
+}
 float i2_q8_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
     const uint64_t b = row + uint64_t(t) * 34u;
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
     vec4 s = vec4(0.0);
     [[unroll]] for (uint h = 0u; h < 4u; h++) {
-        const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
-        const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
-        const vec4 w0 = vec4(
-            float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
-            float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
-        );
-        const vec4 w1 = vec4(
-            float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
-            float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
-        );
+        vec4 w0, w1;
+        i2_q8_unpack8(Q8Pairs(b + 2u).v[h], w0, w1);
         s = fma(w0, xv[2u * h], s);
         s = fma(w1, xv[2u * h + 1u], s);
     }
@@ -246,16 +250,8 @@ float i2_q8_dot_ptr(uint64_t row, uint t, uint64_t x) {
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
     vec4 s = vec4(0.0);
     [[unroll]] for (uint h = 0u; h < 4u; h++) {
-        const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
-        const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
-        const vec4 w0 = vec4(
-            float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
-            float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
-        );
-        const vec4 w1 = vec4(
-            float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
-            float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
-        );
+        vec4 w0, w1;
+        i2_q8_unpack8(Q8Pairs(b + 2u).v[h], w0, w1);
         s = fma(w0, F32x4(x + 32u * h).v[0], s);
         s = fma(w1, F32x4(x + 32u * h + 16u).v[0], s);
     }
@@ -265,16 +261,32 @@ void i2_q8_decode_raw(uint64_t row, uint t, out float d, out vec4 w[8]) {
     const uint64_t b = row + uint64_t(t) * 34u;
     d = unpackHalf2x16(uint(U16(b).v[0])).x;
     [[unroll]] for (uint h = 0u; h < 4u; h++) {
-        const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
-        const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
-        w[2u * h] = vec4(
-            float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
-            float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
-        );
-        w[2u * h + 1u] = vec4(
-            float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
-            float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
-        );
+        i2_q8_unpack8(Q8Pairs(b + 2u).v[h], w[2u * h], w[2u * h + 1u]);
     }
+}
+// Streamed 2-row Q8_0 dot product: loads one (x0, x1) slice per h instead of
+// holding vec4 xv[8] (32 GPRs) live across the task. Keeps exact pairwise order.
+void i2_q8_dot_pair_stream(uint64_t w0, uint64_t w1, bool has1, uint t, uint64_t xt, inout float k0, inout float k1) {
+    const uint64_t b0 = w0 + uint64_t(t) * 34u;
+    const uint64_t b1 = w1 + uint64_t(t) * 34u;
+    const float d0 = unpackHalf2x16(uint(U16(b0).v[0])).x;
+    const float d1 = has1 ? unpackHalf2x16(uint(U16(b1).v[0])).x : 0.0;
+    vec4 s0 = vec4(0.0);
+    vec4 s1 = vec4(0.0);
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        const vec4 x0 = F32x4(xt + 32u * h).v[0];
+        const vec4 x1 = F32x4(xt + 32u * h + 16u).v[0];
+        vec4 wa, wb;
+        i2_q8_unpack8(Q8Pairs(b0 + 2u).v[h], wa, wb);
+        s0 = fma(wa, x0, s0);
+        s0 = fma(wb, x1, s0);
+        if (has1) {
+            i2_q8_unpack8(Q8Pairs(b1 + 2u).v[h], wa, wb);
+            s1 = fma(wa, x0, s1);
+            s1 = fma(wb, x1, s1);
+        }
+    }
+    k0 = fma(d0, i2_q8_sum(s0), k0);
+    if (has1) k1 = fma(d1, i2_q8_sum(s1), k1);
 }
 #endif

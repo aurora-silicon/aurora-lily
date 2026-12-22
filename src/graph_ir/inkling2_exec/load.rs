@@ -1586,7 +1586,7 @@ impl Inkling2GraphExec {
         let output_res_query =
             load_f32_gpu(ctx, &ckpt, "model.final_input.query", &[h])?;
 
-        let allow_repack = repack_bf16_env_enabled() && !ctx.matrix_units();
+        let allow_repack = repack_bf16_env_enabled();
         let mut repacked_tensors = 0usize;
         let mut kept_layers = 0usize;
         let mut saved_bytes = 0u64;
@@ -2331,12 +2331,11 @@ impl Inkling2GraphExec {
                 true
             } else if let Some(limit) = effective_limit {
                 let all_bytes: u64 = gguf.tensors.iter().map(|t| t.bytes).sum();
-                let repack_savings =
-                    if repack_bf16_env_enabled() && !ctx.matrix_units() {
-                        CtrlRepack::estimate_saved_bytes(gguf, &cfg)
-                    } else {
-                        0
-                    };
+                let repack_savings = if repack_bf16_env_enabled() {
+                    CtrlRepack::estimate_saved_bytes(gguf, &cfg)
+                } else {
+                    0
+                };
                 let paged_embed = paged_embed_enabled(ctx, effective_limit);
                 let paged_embed_savings = if paged_embed {
                     gguf.tensor("token_embd.weight").map_or(0, |t| t.bytes)
@@ -2444,7 +2443,7 @@ impl Inkling2GraphExec {
         let generation = checkpoint::file_generation(&gguf.path)?;
         // Repacked controllers stay out of the mapping: their F32 ranges are
         // whole 9 MiB runs per layer, past the mapping's 1 MiB gap merge.
-        let mut repacked = if repack_bf16_env_enabled() && !ctx.matrix_units() {
+        let mut repacked = if repack_bf16_env_enabled() {
             CtrlRepack::build(ctx, gguf, &cfg)?
         } else {
             CtrlRepack::default()
