@@ -2233,7 +2233,9 @@ fn gguf_prefill_moe(
         && gate.cols.is_multiple_of(
             if matches!(
                 gate.ty,
-                crate::gguf::GgmlType::Q4K | crate::gguf::GgmlType::Q2K
+                crate::gguf::GgmlType::Q4K
+                    | crate::gguf::GgmlType::Q2K
+                    | crate::gguf::GgmlType::Iq2Xxs
             ) {
                 256
             } else {

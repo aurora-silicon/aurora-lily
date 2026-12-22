@@ -2993,26 +2993,32 @@ pub(super) fn run_moe_block<'a>(
             && qwen_gguf::i8_moe_enabled(ctx)
             && qwen_gguf::moe_grouped_i8_supports(gq.ty, dq.ty)
             && inter == dq.cols
-            && inter.is_multiple_of(32)
+            && inter.is_multiple_of(if dq.ty == GgmlType::Q2K { 64 } else { 32 })
             && h.is_multiple_of(64)
-            && gq.cols.is_multiple_of(if gq.ty == GgmlType::Q4K { 256 } else { 64 })
-            && dq.cols.is_multiple_of(if dq.ty == GgmlType::Q4K { 256 } else { 64 })
+            && gq.cols.is_multiple_of(
+                if matches!(gq.ty, GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs) {
+                    256
+                } else {
+                    64
+                },
+            )
+            && dq.cols.is_multiple_of(
+                if matches!(dq.ty, GgmlType::Q4K | GgmlType::Q2K) {
+                    256
+                } else {
+                    64
+                },
+            )
             && gq.t.binding().1.is_multiple_of(2)
             && uq.t.binding().1.is_multiple_of(2)
             && dq.t.binding().1.is_multiple_of(2)
             && dequant_scratch.binding().1.is_multiple_of(8)
-            && qwen_gguf::moe_grouped_i8_x_bytes(m, gq.cols)
+            && qwen_gguf::moe_grouped_i8_x_bytes_for(m, gq.cols, gq.ty)
                 .is_some_and(|need| dequant_scratch.byte_len() >= need)
             && ms.gguf_group(dq.cols, h).is_some_and(|sc| {
                 sc.capacity() >= m * k
                     && sc.act.binding().1.is_multiple_of(8)
-                    && sc.capacity()
-                        .checked_mul(inter)
-                        .and_then(|n| {
-                            (n / 32)
-                                .checked_mul(8)
-                                .and_then(|meta| n.checked_add(meta))
-                        })
+                    && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), inter, dq.ty)
                         .is_some_and(|need| sc.act.byte_len() >= need)
             });
         #[cfg(not(target_os = "linux"))]
