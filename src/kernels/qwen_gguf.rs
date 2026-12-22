@@ -5659,14 +5659,16 @@ pub fn gemm_q4_k_i8_sets(
 /// Whether [`moe_grouped_i8`] supports `(gate, down)` expert formats.
 #[cfg(target_os = "linux")]
 pub fn moe_grouped_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
-    matches!(gate, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
-        && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
+    matches!(
+        gate,
+        GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs
+    ) && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
 }
 
 /// Minimum bytes needed for the quantized buffer `x_i8_scratch` in
 /// [`moe_grouped_i8`] for a specific weight type `ty` (`1.5 * m * k` bytes for
-/// `Q2_K`'s per-16 metadata, `1.25 * m * k` bytes for `Q8_0`/`Q4_K`'s per-32
-/// metadata).
+/// `Q2_K`'s per-16 metadata, `1.25 * m * k` bytes for
+/// `Q8_0`/`Q4_K`/`IQ2_XXS`'s per-32 metadata).
 #[cfg(target_os = "linux")]
 pub fn moe_grouped_i8_x_bytes_for(m: usize, k: usize, ty: GgmlType) -> Option<usize> {
     if !k.is_multiple_of(64) || m == 0 || k == 0 {
@@ -5703,13 +5705,13 @@ pub fn moe_grouped_mixed_down_i8_act_bytes(pairs: usize, ff: usize) -> Option<us
 }
 
 /// Grouped MoE prefill using 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative
-/// matrices for GGUF `Q8_0`, `Q4_K`, and `Q2_K` experts
+/// matrices for GGUF `Q8_0`, `Q4_K`, `Q2_K`, and `IQ2_XXS` experts
 /// (`qwen_gguf_moe_i8.comp`): quantizes `x` once into `x_i8_scratch` (g32 for
-/// `Q8_0`/`Q4_K`, g16 for `Q2_K`), fuses `SiLU(gate) * up` + in-threadgroup
-/// quantization straight into `sc.act` (g32 for `Q8_0`/`Q4_K` down, g16 for
-/// `Q2_K` down), runs the raw-int8 down pass over active width `ff`
-/// (skipping any padded tail when `ff < down.cols`) into `sc.down`, and
-/// finishes with `moe_combine`.
+/// `Q8_0`/`Q4_K`/`IQ2_XXS`, g16 for `Q2_K`), fuses `SiLU(gate) * up` +
+/// in-threadgroup/in-register quantization straight into `sc.act` (g32 for
+/// `Q8_0`/`Q4_K` down, g16 for `Q2_K` down), runs the raw-int8 down pass over
+/// active width `ff` (skipping any padded tail when `ff < down.cols`) into
+/// `sc.down`, and finishes with `moe_combine`.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_i8(
@@ -5744,7 +5746,11 @@ pub fn moe_grouped_i8(
         down.ty
     );
     let k_align = |ty: GgmlType| {
-        if matches!(ty, GgmlType::Q4K | GgmlType::Q2K) { 256usize } else { 64usize }
+        if matches!(ty, GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs) {
+            256usize
+        } else {
+            64usize
+        }
     };
     ensure!(
         gate.cols.is_multiple_of(k_align(gate.ty))
@@ -5816,6 +5822,8 @@ pub fn moe_grouped_i8(
     pass.memory_barrier()?;
 
     let gu_name = match (gate.ty, act_g16) {
+        (GgmlType::Iq2Xxs, true) => "qg_gemm_moe_gate_up_i8_iq2_xxs",
+        (GgmlType::Iq2Xxs, false) => "qg_gemm_moe_gate_up_i8_iq2_xxs_g32",
         (GgmlType::Q2K, true) => "qg_gemm_moe_gate_up_i8_q2_k",
         (GgmlType::Q2K, false) => "qg_gemm_moe_gate_up_i8_q2_k_g32",
         (GgmlType::Q4K, true) => "qg_gemm_moe_gate_up_i8_q4_k_g16",
@@ -5883,12 +5891,13 @@ pub fn moe_grouped_i8(
     moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
-/// Mixed grouped MoE prefill for non-INT8 `gate_up` (e.g. `IQ2_XXS` in
-/// Qwen3.8-Flash-Next-Q2) paired with 2x INT8 NAX `Q2_K` `down`: runs the
-/// existing BF16 grouped `gate_up` into `sc.act`, quantizes active columns
-/// `0..ff` (row stride `down.cols`) to `MAT_I8_G16` in `act_i8_scratch`, runs
-/// `qg_gemm_moe_down_i8_q2_k` over `0..ff` (skipping padded tail columns when
-/// `ff < down.cols`), and finishes with `moe_combine`.
+/// Mixed grouped MoE prefill for non-INT8 `gate_up` (fallback when a BF16
+/// grouped `gate_up` type is not handled directly by [`moe_grouped_i8`]) paired
+/// with 2x INT8 NAX `Q2_K` `down`: runs the existing BF16 grouped `gate_up`
+/// into `sc.act`, quantizes active columns `0..ff` (row stride `down.cols`) to
+/// `MAT_I8_G16` in `act_i8_scratch`, runs `qg_gemm_moe_down_i8_q2_k` over
+/// `0..ff` (skipping padded tail columns when `ff < down.cols`), and finishes
+/// with `moe_combine`.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_mixed_down_i8(
