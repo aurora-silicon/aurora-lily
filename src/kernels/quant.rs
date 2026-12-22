@@ -584,8 +584,20 @@ pub(crate) fn sets_dispatch_args<'a>(
 }
 
 #[cfg(target_os = "linux")]
+fn q8_r4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LILY_QWEN4_Q8_R4").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn q8_r4_i8_ok(ctx: &MetalContext, w: &QuantWeights) -> bool {
-    ctx.shader_int8()
+    q8_r4_enabled()
+        && ctx.shader_int8()
         && w.bits == 8
         && w.in_features() >= 512
         && w.in_features().is_multiple_of(512)
