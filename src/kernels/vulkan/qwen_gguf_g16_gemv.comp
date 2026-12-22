@@ -398,6 +398,9 @@ void main() {
 #define QG16_Q4KR4_R 4
 #endif
 #ifdef QG16_Q4KR4_M
+#if QG16_Q4KR4_SG == 4
+shared vec2 qg16_q4k_sx[QG16_Q4KR4_M][128];
+#endif
 void main() {
     const uint64_t X = arg(0);
     const uint K = arg_u32(9);
@@ -430,15 +433,20 @@ void main() {
 #else
     if (tg * rows_per_tg >= N) return;
     const uint n0 = (tg * uint(QG16_Q4KR4_SG) + gl_SubgroupID) * rows_per_sg;
-    if (n0 >= N) return;
 #endif
     const uint n_base = n0 + grp * uint(QG16_Q4KR4_R);
     uint64_t w_rows[QG16_Q4KR4_R];
     [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) {
         w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
     }
+#if QG16_Q4KR4_SG == 4
+    const uint tid = gl_LocalInvocationIndex;
+    const uint x_stride_u32 = x_row_stride >> 1u;
+    const uint sx_lo = 32u * pg + 8u * h;
+#else
     const uint64_t x_base = X + 2u * uint64_t(64u * pg + 16u * h);
     const uint x_stride_v2 = x_row_stride >> 2u;
+#endif
 
     // Pad M=5..7 accumulator dim to 8 so glslc -O scalarizes acc[] to SSA in
     // one pass (unused lanes are dead-code eliminated; zero Function stack vars).
@@ -452,13 +460,20 @@ void main() {
     [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) {
         [[unroll]] for (uint i = 0u; i < QG16_Q4KR4_ACC_M; i++) acc[r][i] = 0.0;
     }
+#if QG16_Q4KR4_SG == 4
+#define QG16_Q4KR4_LOAD_X(DST, ROW, OFF_V2) \
+    (DST) = vec4(qg16_q4k_sx[(ROW)][sx_lo + 2u * (OFF_V2)], qg16_q4k_sx[(ROW)][sx_lo + 2u * (OFF_V2) + 1u])
+#else
+#define QG16_Q4KR4_LOAD_X(DST, ROW, OFF_V2) \
+    (DST) = qg16_bf16_vec4(U32x2(xb_ptr).v[(ROW) * x_stride_v2 + (OFF_V2)])
+#endif
 #define QG16_Q4KR4_CHUNK(I0, CNT) \
     [[unroll]] for (uint c = 0u; c < 4u; c++) { \
         /* Low half (elements 0..32). */ \
         { \
             vec4 xa[CNT]; \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                xa[k] = qg16_bf16_vec4(U32x2(xb_ptr).v[((I0) + k) * x_stride_v2 + c]); \
+                QG16_Q4KR4_LOAD_X(xa[k], (I0) + k, c); \
             } \
             [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) { \
                 const uint w = qs[r][c]; \
@@ -478,7 +493,7 @@ void main() {
         { \
             vec4 xb[CNT]; \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                xb[k] = qg16_bf16_vec4(U32x2(xb_ptr).v[((I0) + k) * x_stride_v2 + 8u + c]); \
+                QG16_Q4KR4_LOAD_X(xb[k], (I0) + k, 8u + c); \
             } \
             [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) { \
                 const uint w = qs[r][c]; \
@@ -497,6 +512,14 @@ void main() {
     }
     for (uint b = 0u; b < nb; b++) {
         const uint blk = 9u * b;
+#if QG16_Q4KR4_SG == 4
+        if (b > 0u) barrier();
+        const uint64_t xb_u32 = X + uint64_t(b) * 512u;
+        [[unroll]] for (uint i = 0u; i < QG16_Q4KR4_M; i++) {
+            const uint p = U32(xb_u32).v[i * x_stride_u32 + tid];
+            qg16_q4k_sx[i][tid] = vec2(uintBitsToFloat(p << 16u), uintBitsToFloat(p & 0xffff0000u));
+        }
+#endif
         uvec4 qs[QG16_Q4KR4_R];
         float d_sc0[QG16_Q4KR4_R], dm_mn0[QG16_Q4KR4_R], d_sc1[QG16_Q4KR4_R], dm_mn1[QG16_Q4KR4_R];
         [[unroll]] for (uint r = 0u; r < uint(QG16_Q4KR4_R); r++) {
@@ -511,7 +534,11 @@ void main() {
             d_sc1[r] = qg16_pmul(d, float(scales >> 8u));
             dm_mn1[r] = qg16_pmul(dm, float(mins >> 8u));
         }
+#if QG16_Q4KR4_SG == 4
+        barrier();
+#else
         const uint64_t xb_ptr = x_base + uint64_t(b) * 512u;
+#endif
 #if QG16_Q4KR4_R == 2 || \
     defined(KERNEL_qg_g16_gemv_q4_k_r4_m1) || defined(KERNEL_qg_g16_gemv_q4_k_r4_m2) || \
     defined(KERNEL_qg_g16_gemv_q4_k_r4_sg4_m1) || defined(KERNEL_qg_g16_gemv_q4_k_r4_sg4_m2)
@@ -543,6 +570,7 @@ void main() {
 #endif
     }
 #undef QG16_Q4KR4_CHUNK
+#undef QG16_Q4KR4_LOAD_X
 #undef QG16_Q4KR4_ACC_M
     const uint64_t Y = arg(5u + set);
     const uint y_stride_param = arg_u32(19);

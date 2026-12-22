@@ -120,6 +120,14 @@ vec4 qgm8_pp_bf16_vec4(uvec2 p) {
     );
 }
 
+// Vectorized branchless round-to-nearest-even f32 -> bf16 for finite values.
+// Required on G16G (M4), where untagged OpFConvert (bf16_native) truncates
+// toward zero and doubles BF16 weight quantization RMS error.
+bf16vec4 qgm8_fast_bf16_vec4(vec4 x) {
+    const uvec4 u = floatBitsToUint(x);
+    return uintBitsToBFloat16EXT(u16vec4((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u));
+}
+
 bfloat16_t qgm8_pp_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
 bfloat16_t qgm8_pp_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
 
@@ -149,7 +157,7 @@ bool qgm8_pp_decode_q4k(uvec4 hdr, uvec4 q_raw, uint j, uint dst) {
         const uint w = q[c];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-        const bf16vec4 bv = bf16_native(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
+        const bf16vec4 bv = qgm8_fast_bf16_vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
         qgm8_pp_w[dst + 4u * c + 0u] = bv.x;
         qgm8_pp_w[dst + 4u * c + 1u] = bv.y;
         qgm8_pp_w[dst + 4u * c + 2u] = bv.z;
@@ -169,8 +177,8 @@ bool qgm8_pp_decode_q8_0(uint d_bits, u16vec4 p0, u16vec4 p1, uint dst) {
         const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
         const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-        const bf16vec4 b0 = bf16_native(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
-        const bf16vec4 b1 = bf16_native(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+        const bf16vec4 b0 = qgm8_fast_bf16_vec4(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        const bf16vec4 b1 = qgm8_fast_bf16_vec4(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
         qgm8_pp_w[dst + 8u * g + 0u] = b0.x; qgm8_pp_w[dst + 8u * g + 1u] = b0.y;
         qgm8_pp_w[dst + 8u * g + 2u] = b0.z; qgm8_pp_w[dst + 8u * g + 3u] = b0.w;
         qgm8_pp_w[dst + 8u * g + 4u] = b1.x; qgm8_pp_w[dst + 8u * g + 5u] = b1.y;
@@ -649,6 +657,14 @@ float qgm8_exact_dot_f32(uint64_t xr, uint64_t wr, uint K) {
 #endif
 
 #ifndef QGM8_FP16
+// Vectorized branchless round-to-nearest-even f32 -> bf16 for finite values.
+// Required on G16G (M4), where untagged OpFConvert (bf16_native) truncates
+// toward zero and doubles BF16 weight quantization RMS error.
+bf16vec4 qgm8_fast_bf16_vec4(vec4 x) {
+    const uvec4 u = floatBitsToUint(x);
+    return uintBitsToBFloat16EXT(u16vec4((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u));
+}
+
 bfloat16_t qgm8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
 bfloat16_t qgm8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
 void qgm8_store_x8(uvec4 xv, uint dst) {
@@ -817,8 +833,8 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
         const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-        const bf16vec4 b0 = bf16_native(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
-        const bf16vec4 b1 = bf16_native(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+        const bf16vec4 b0 = qgm8_fast_bf16_vec4(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        const bf16vec4 b1 = qgm8_fast_bf16_vec4(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
         qgm8_w[dst + 8u * g + 0u] = b0.x; qgm8_w[dst + 8u * g + 1u] = b0.y;
         qgm8_w[dst + 8u * g + 2u] = b0.z; qgm8_w[dst + 8u * g + 3u] = b0.w;
         qgm8_w[dst + 8u * g + 4u] = b1.x; qgm8_w[dst + 8u * g + 5u] = b1.y;
@@ -848,7 +864,7 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const uint w = q[c];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-        const bf16vec4 bv = bf16_native(fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y)));
+        const bf16vec4 bv = qgm8_fast_bf16_vec4(fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y)));
         qgm8_w[dst + 4u * c + 0u] = bv.x;
         qgm8_w[dst + 4u * c + 1u] = bv.y;
         qgm8_w[dst + 4u * c + 2u] = bv.z;
@@ -867,7 +883,7 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const uint w = cv[c];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-        const bf16vec4 bv = bf16_native(fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y)));
+        const bf16vec4 bv = qgm8_fast_bf16_vec4(fma(vec4(factors.x), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-factors.y)));
         qgm8_w[dst + 4u * c + 0u] = bv.x;
         qgm8_w[dst + 4u * c + 1u] = bv.y;
         qgm8_w[dst + 4u * c + 2u] = bv.z;
@@ -894,8 +910,8 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
         const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
         const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
         const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-        const bf16vec4 b0 = bf16_native(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
-        const bf16vec4 b1 = bf16_native(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+        const bf16vec4 b0 = qgm8_fast_bf16_vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        const bf16vec4 b1 = qgm8_fast_bf16_vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
         qgm8_w[dst + 8u * g + 0u] = b0.x; qgm8_w[dst + 8u * g + 1u] = b0.y;
         qgm8_w[dst + 8u * g + 2u] = b0.z; qgm8_w[dst + 8u * g + 3u] = b0.w;
         qgm8_w[dst + 8u * g + 4u] = b1.x; qgm8_w[dst + 8u * g + 5u] = b1.y;
@@ -909,7 +925,7 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
     const uint sh = kh * 4u;
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
         const u16vec2 p = QgM8U16x2(b + 2u + 4u * g).v[0];
-        const bf16vec4 bv = bf16_native(d * vec4(
+        const bf16vec4 bv = qgm8_fast_bf16_vec4(d * vec4(
             float(qgm8_iq4_lut16[(uint(p.x) >> sh) & 15u]),
             float(qgm8_iq4_lut16[(uint(p.x) >> (8u + sh)) & 15u]),
             float(qgm8_iq4_lut16[(uint(p.y) >> sh) & 15u]),
@@ -998,8 +1014,8 @@ void main() {
         local_ovf = local_ovf || ((d_bits & 0x7fffu) > 0x5ffcu);
         [[unroll]] for (uint g = 0u; g < 4u; g++) {
             const u16vec4 p = QgM8U16x4(b + 2u).v[g];
-            const bf16vec4 w0 = bf16_native(vec4(unpack8(int(pack32(p.xy)))) * d);
-            const bf16vec4 w1 = bf16_native(vec4(unpack8(int(pack32(p.zw)))) * d);
+            const bf16vec4 w0 = qgm8_fast_bf16_vec4(vec4(unpack8(int(pack32(p.xy)))) * d);
+            const bf16vec4 w1 = qgm8_fast_bf16_vec4(vec4(unpack8(int(pack32(p.zw)))) * d);
             qgm8_w[w_dst + 8u * g + 0u] = w0.x;
             qgm8_w[w_dst + 8u * g + 1u] = w0.y;
             qgm8_w[w_dst + 8u * g + 2u] = w0.z;
@@ -1623,7 +1639,7 @@ void main() {
                     const uint w = q[c];
                     const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
                     const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-                    const bf16vec4 bv = bf16_native(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
+                    const bf16vec4 bv = qgm8_fast_bf16_vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
                     qgm8_w[w_dst + 4u * c + 0u] = bv.x;
                     qgm8_w[w_dst + 4u * c + 1u] = bv.y;
                     qgm8_w[w_dst + 4u * c + 2u] = bv.z;
@@ -1672,7 +1688,7 @@ void main() {
                     const uint w = cv[c];
                     const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
                     const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-                    const bf16vec4 bv = bf16_native(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
+                    const bf16vec4 bv = qgm8_fast_bf16_vec4(fma(vec4(fx_f), vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), vec4(-fy_f)));
                     qgm8_w[w_dst + 4u * c + 0u] = bv.x;
                     qgm8_w[w_dst + 4u * c + 1u] = bv.y;
                     qgm8_w[w_dst + 4u * c + 2u] = bv.z;
@@ -1731,8 +1747,8 @@ void main() {
                     const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
                     const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
                     const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
-                    const bf16vec4 b0 = bf16_native(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
-                    const bf16vec4 b1 = bf16_native(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+                    const bf16vec4 b0 = qgm8_fast_bf16_vec4(s * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+                    const bf16vec4 b1 = qgm8_fast_bf16_vec4(s * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
                     qgm8_w[w_dst + 8u * g + 0u] = b0.x; qgm8_w[w_dst + 8u * g + 1u] = b0.y;
                     qgm8_w[w_dst + 8u * g + 2u] = b0.z; qgm8_w[w_dst + 8u * g + 3u] = b0.w;
                     qgm8_w[w_dst + 8u * g + 4u] = b1.x; qgm8_w[w_dst + 8u * g + 5u] = b1.y;

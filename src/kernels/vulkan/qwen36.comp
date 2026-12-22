@@ -1006,48 +1006,25 @@ void main() {
 // [m][H][128] (f32, or bf16 for `_bf16`).
 // Params: 13 HK, 14 H, 15 m (<= 4), 16 snap_row, 17 eps.
 // ---------------------------------------------------------------------------
-// `_m1` / `_bf16_m1` specialize m == 1 (decode): 4x smaller shared memory
-// and zero token-loop overhead. Both variants hoist the state and parameter
-// loads ahead of the first barrier to overlap DRAM latency with the conv1d.
-#if defined(KERNEL_qwen36_gdn_step) || defined(KERNEL_qwen36_gdn_step_bf16) || \
-    defined(KERNEL_qwen36_gdn_step_m1) || defined(KERNEL_qwen36_gdn_step_bf16_m1)
-#if defined(KERNEL_qwen36_gdn_step_bf16) || defined(KERNEL_qwen36_gdn_step_bf16_m1)
+#if defined(KERNEL_qwen36_gdn_step) || defined(KERNEL_qwen36_gdn_step_bf16)
+#ifdef KERNEL_qwen36_gdn_step_bf16
 #define Q36_Y_BF16 1
 #endif
-#if defined(KERNEL_qwen36_gdn_step_m1) || defined(KERNEL_qwen36_gdn_step_bf16_m1)
-#define Q36_STEP_M1 1
-#endif
 #define COLS 4u
-#ifdef Q36_STEP_M1
-shared float gs_c[384];
-shared float gs_o[128];
-shared float gs_part[4];
-#else
 shared float gs_c[4][384];
 shared float gs_o[4][128];
 shared float gs_part[4][4];
-#endif
 void main() {
     const uint D = 128u;
     const uint HK = arg_u32(13);
     const uint H = arg_u32(14);
-#ifndef Q36_STEP_M1
     const uint m = arg_u32(15);
-#endif
     const uint snap_row = arg_u32(16);
     const float eps = arg_f32(17);
     const uint h = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
     const uint kh = h % HK;
     const uint C = (2u * HK + H) * D;
-    const uint lane = gl_SubgroupInvocationID;
-    const uint j0 = gl_SubgroupID * COLS;
-    const float a_h = F32(arg(6)).v[h];
-    const float dt_h = F32(arg(7)).v[h];
-    const uint64_t state = arg(8) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
-    // Overlap the 64 KiB/head FP32 state read with conv1d before barrier #1.
-    vec4 s[COLS];
-    [[unroll]] for (uint c = 0u; c < COLS; c++) s[c] = F32x4(state + 4u * c * D).v[0];
     if (tid < 384u) {
         const uint part = tid / 128u, at = tid % 128u;
         const uint ch = part == 0u ? kh * D + at : (part == 1u ? (HK + kh) * D + at : (2u * HK + h) * D + at);
@@ -1055,14 +1032,6 @@ void main() {
         F32 st = F32(arg(2));
         float x0 = st.v[ch], x1 = st.v[C + ch], x2 = st.v[2u * C + ch];
         F32 in_rows = F32(arg(0));
-#ifdef Q36_STEP_M1
-        const float xn = in_rows.v[ch];
-        precise float acc = x0 * w.x;
-        acc += x1 * w.y;
-        acc += x2 * w.z;
-        acc += xn * w.w;
-        gs_c[tid] = qwen36_silu(acc);
-#else
         [[dont_unroll]] for (uint t = 0u; t < m; t++) {
             const float xn = in_rows.v[t * C + ch];
             precise float acc = x0 * w.x;
@@ -1074,45 +1043,17 @@ void main() {
             x1 = x2;
             x2 = xn;
         }
-#endif
     }
     barrier();
     {
+        const uint lane = gl_SubgroupInvocationID;
+        const uint j0 = gl_SubgroupID * COLS;
+        const float a_h = F32(arg(6)).v[h];
+        const float dt_h = F32(arg(7)).v[h];
+        const uint64_t state = arg(8) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
+        vec4 s[COLS];
+        [[unroll]] for (uint c = 0u; c < COLS; c++) s[c] = F32x4(state + 4u * c * D).v[0];
         const float scale = inversesqrt(float(D));
-#ifdef Q36_STEP_M1
-        vec4 q = vec4(gs_c[4u * lane], gs_c[4u * lane + 1u], gs_c[4u * lane + 2u], gs_c[4u * lane + 3u]);
-        vec4 k = vec4(gs_c[128u + 4u * lane], gs_c[129u + 4u * lane], gs_c[130u + 4u * lane], gs_c[131u + 4u * lane]);
-        const float alpha = F32(arg(4)).v[h];
-        const float braw = F32(arg(5)).v[h];
-        const float qq = subgroupAdd(dot(q, q));
-        const float kk = subgroupAdd(dot(k, k));
-        q *= inversesqrt(qq + eps);
-        k *= inversesqrt(kk + eps);
-        const float x = alpha + dt_h;
-        const float sp = x > 20.0 ? x : log(1.0 + exp(x));
-        const float decay = exp(sp * a_h);
-        const float beta = qwen36_sigmoid(braw);
-        float o[COLS];
-        [[unroll]] for (uint c = 0u; c < COLS; c++) {
-            const float v = gs_c[256u + j0 + c];
-            s[c] *= decay;
-            const float kv = subgroupAdd(dot(s[c], k));
-            const float d = (v - kv) * beta;
-            s[c] = fma(k, vec4(d), s[c]);
-            o[c] = subgroupAdd(dot(s[c], q)) * scale;
-        }
-        if (lane < COLS) {
-            float mine = o[0];
-            [[unroll]] for (uint c = 1u; c < COLS; c++) {
-                if (lane == c) mine = o[c];
-            }
-            gs_o[j0 + lane] = mine;
-        }
-        if (snap_row == 0u) {
-            const uint64_t sn = arg(9) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
-            [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(sn + 4u * c * D).v[0] = s[c];
-        }
-#else
         [[dont_unroll]] for (uint t = 0u; t < m; t++) {
             vec4 q = vec4(gs_c[t][4u * lane], gs_c[t][4u * lane + 1u], gs_c[t][4u * lane + 2u], gs_c[t][4u * lane + 3u]);
             vec4 k = vec4(gs_c[t][128u + 4u * lane], gs_c[t][129u + 4u * lane], gs_c[t][130u + 4u * lane], gs_c[t][131u + 4u * lane]);
@@ -1147,31 +1088,9 @@ void main() {
                 [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(sn + 4u * c * D).v[0] = s[c];
             }
         }
-#endif
         [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(state + 4u * c * D).v[0] = s[c];
     }
     barrier();
-#ifdef Q36_STEP_M1
-    if (tid < D) {
-        const float o = gs_o[tid];
-        const float sum = subgroupAdd(o * o);
-        if (gl_SubgroupInvocationID == 0u) gs_part[gl_SubgroupID] = sum;
-    }
-    barrier();
-    if (tid < D) {
-        const uint i = h * D + tid;
-        const float o = gs_o[tid];
-        const float total = (gs_part[0] + gs_part[1]) + (gs_part[2] + gs_part[3]);
-        const float scale = inversesqrt(total / float(D) + eps);
-        precise float y = o * scale * F32(arg(11)).v[tid];
-        y = y * qwen36_silu(F32(arg(10)).v[i]);
-#ifdef Q36_Y_BF16
-        U16(arg(12)).v[i] = bf16_bits(y);
-#else
-        F32(arg(12)).v[i] = y;
-#endif
-    }
-#else
     if (tid < D) {
         for (uint t = 0u; t < m; t++) {
             const float o = gs_o[t][tid];
@@ -1195,9 +1114,7 @@ void main() {
 #endif
         }
     }
-#endif
 }
-#undef Q36_STEP_M1
 #undef Q36_Y_BF16
 #endif
 // ---------------------------------------------------------------------------
