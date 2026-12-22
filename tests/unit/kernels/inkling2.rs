@@ -7230,16 +7230,12 @@ fn cpu_i8_q8_0_dot(
     acc
 }
 
-fn cpu_moe_i8_ref(
+fn cpu_moe_i8_mid_ref(
     x: &[f32],
     gu_q: &[i8],
     gu_d: &[f32],
     gu_scale: Option<&[f32]>,
-    dn_q: &[i8],
-    dn_d: &[f32],
-    dn_scale: Option<&[f32]>,
     exp_ids: &[u32],
-    exp_w: &[f32],
     slot_of: Option<&[u32]>,
     rows: usize,
     h: usize,
@@ -7247,11 +7243,10 @@ fn cpu_moe_i8_ref(
     k_exp: usize,
     beta: f32,
     lb: f32,
-) -> (Vec<f32>, Vec<f32>) {
+) -> (Vec<i8>, Vec<f32>) {
     let (xq, xs) = cpu_quant_i8_g32(x, rows, h);
     let total_pairs = rows * k_exp;
     let h_g = h / 32;
-    let ff_g = ff / 32;
     let mut mid = vec![0.0f32; total_pairs * ff];
     for p in 0..total_pairs {
         let r = p / k_exp;
@@ -7282,7 +7277,25 @@ fn cpu_moe_i8_ref(
             mid[p * ff + c] = cref::situ(g_raw * sc, u_raw * sc, beta, lb);
         }
     }
-    let (mq, ms) = cpu_quant_i8_g32(&mid, total_pairs, ff);
+    cpu_quant_i8_g32(&mid, total_pairs, ff)
+}
+
+fn cpu_moe_i8_down_ref(
+    mq: &[i8],
+    ms: &[f32],
+    dn_q: &[i8],
+    dn_d: &[f32],
+    dn_scale: Option<&[f32]>,
+    exp_ids: &[u32],
+    exp_w: &[f32],
+    slot_of: Option<&[u32]>,
+    rows: usize,
+    h: usize,
+    ff: usize,
+    k_exp: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let total_pairs = rows * k_exp;
+    let ff_g = ff / 32;
     let mut down_out = vec![0.0f32; total_pairs * h];
     let mut moe_out = vec![0.0f32; rows * h];
     for p in 0..total_pairs {
@@ -7435,16 +7448,12 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
             }
         }
 
-        let (exp_down, exp_out) = cpu_moe_i8_ref(
+        let (exp_mq, exp_ms) = cpu_moe_i8_mid_ref(
             &x,
             &gu_q,
             &gu_d,
             gu_sc.as_deref(),
-            &dn_q,
-            &dn_d,
-            dn_sc.as_deref(),
             &ids,
-            &ew,
             slot_map.as_deref(),
             c.rows,
             c.h,
@@ -7534,6 +7543,51 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
             )
             .unwrap()
         });
+
+        // Verify fused gate_up + SITU + quant directly on `tmid_i8`: GPU `exp`
+        // vs libm `tanh` can flip a single borderline `.5` roundEven tie by ±1
+        // int8 step, which then amplifies by `w_d * ms` in the down GEMM. Check
+        // that every mid scale matches tightly, every code is within ±1 (with
+        // <1% boundary flips), and that `tdown`/`tout` match the CPU Q8_0×I8
+        // reference on the exact GPU `tmid_i8` codes to 5e-3.
+        let mid_bytes = tmid_i8.to_bytes().unwrap();
+        let aq_len = total_pairs * c.ff;
+        let got_mq: Vec<i8> = mid_bytes[..aq_len].iter().map(|&b| b as i8).collect();
+        let meta_f32: &[f32] = bytemuck::cast_slice(&mid_bytes[aq_len..]);
+        let got_ms: Vec<f32> = meta_f32.chunks_exact(2).map(|p| p[0]).collect();
+        assert_close(&got_ms, &exp_ms, 1e-4, 1e-4);
+        let mut flipped = 0usize;
+        for (idx, (&g, &e)) in got_mq.iter().zip(&exp_mq).enumerate() {
+            let diff = (i32::from(g) - i32::from(e)).abs();
+            assert!(
+                diff <= 1,
+                "case {} mid_i8 code mismatch at {idx}: got={g} exp={e}",
+                c.name
+            );
+            if diff != 0 {
+                flipped += 1;
+            }
+        }
+        assert!(
+            flipped * 100 <= got_mq.len(),
+            "case {} too many ±1 mid_i8 boundary flips: {flipped}/{}",
+            c.name,
+            got_mq.len()
+        );
+        let (exp_down, exp_out) = cpu_moe_i8_down_ref(
+            &got_mq,
+            &got_ms,
+            &dn_q,
+            &dn_d,
+            dn_sc.as_deref(),
+            &ids,
+            &ew,
+            slot_map.as_deref(),
+            c.rows,
+            c.h,
+            c.ff,
+            c.k_exp,
+        );
 
         assert_close(&tdown.to_f32().unwrap(), &exp_down, 5e-3, 5e-3);
         assert_close(&tout.to_f32().unwrap(), &exp_out, 5e-3, 5e-3);
