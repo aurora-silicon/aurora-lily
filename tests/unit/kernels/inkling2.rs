@@ -7550,7 +7550,7 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
         // that every mid scale matches tightly, every code is within ±1 (with
         // <1% boundary flips), and that `tdown`/`tout` match the CPU Q8_0×I8
         // reference on the exact GPU `tmid_i8` codes to 5e-3.
-        let mid_bytes = tmid_i8.to_bytes().unwrap();
+        let mid_bytes = tmid_i8.raw_bytes();
         let aq_len = total_pairs * c.ff;
         let got_mq: Vec<i8> = mid_bytes[..aq_len].iter().map(|&b| b as i8).collect();
         let meta_f32: &[f32] = bytemuck::cast_slice(&mid_bytes[aq_len..]);
