@@ -9704,7 +9704,8 @@ fn q2_k_i8_g16_dot_cpu_ref(x_row: &[f32], w_row: &[u8], k: usize) -> f32 {
                     let (aq, sx, qs) = i8_g16_quant_cpu_ref(&x16);
                     let mut iacc = 0i32;
                     for l in 0..16 {
-                        let q2 = ((blk[16 + 32 * h + 16 * half16 + l] >> (2 * j)) & 3) as i32;
+                        let q2 = ((blk[16 + 32 * h + 16 * half16 + l] >> (2 * j)) & 3)
+                            as i32;
                         iacc += (aq[l] as i32) * q2;
                     }
                     acc = sx.mul_add(f_sc.mul_add(iacc as f32, -f_mn * qs), acc);
@@ -9730,7 +9731,16 @@ fn moe_i8_q2_k_matches_cpu_reference() {
     let cases = [
         // (k, n, experts, rows_in, used, x_shift, x_cap_extra, use_bf16)
         (256usize, 19usize, 3usize, 5usize, 1usize, 0usize, 7usize, false),
-        (768usize, 67usize, 4usize, 12usize, 6usize, 0x8000_0000 | 6usize, 0usize, false),
+        (
+            768usize,
+            67usize,
+            4usize,
+            12usize,
+            6usize,
+            0x8000_0000 | 6usize,
+            0usize,
+            false,
+        ),
         (2048usize, 130usize, 2usize, 9usize, 8usize, 3usize, 5usize, false),
         (768usize, 67usize, 3usize, 8usize, 1usize, 0usize, 4usize, true),
     ];
@@ -9815,8 +9825,8 @@ fn moe_i8_q2_k_matches_cpu_reference() {
             }
             pass.memory_barrier().expect("barrier");
             gemm_moe_i8_q2_k(
-                &ctx, pass, &act_i8, &w, &y_t, &pairs_t, &tiles_t, &count_t, n, x_shift,
-                x_cap, max_tiles,
+                &ctx, pass, &act_i8, &w, &y_t, &pairs_t, &tiles_t, &count_t, n,
+                x_shift, x_cap, max_tiles,
             )
             .expect("gemm_moe_i8_q2_k");
         });
@@ -9881,29 +9891,18 @@ fn moe_i8_q2_k_nan_and_inf_propagate() {
     x_f32[k + 255] = f32::INFINITY; // row 1: Inf inside last sub-block
     // row 2 stays finite.
 
-    let pairs_t = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&[0u32, 1, 2]),
-        &[3],
-        DType::U32,
-    )
-    .expect("pairs");
-    let tiles_t = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&[0u32, 0, 3]),
-        &[3],
-        DType::U32,
-    )
-    .expect("tiles");
-    let count_t = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&[1u32]),
-        &[1],
-        DType::U32,
-    )
-    .expect("count");
-    let act_i8 = Tensor::zeros(&ctx, &[moe_i8_g16_bytes(rows, k).expect("bytes")], DType::I8)
-        .expect("act_i8");
+    let pairs_t =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[0u32, 1, 2]), &[3], DType::U32)
+            .expect("pairs");
+    let tiles_t =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[0u32, 0, 3]), &[3], DType::U32)
+            .expect("tiles");
+    let count_t =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[1u32]), &[1], DType::U32)
+            .expect("count");
+    let act_i8 =
+        Tensor::zeros(&ctx, &[moe_i8_g16_bytes(rows, k).expect("bytes")], DType::I8)
+            .expect("act_i8");
 
     for use_bf16 in [false, true] {
         let x_dev = if use_bf16 {
@@ -9926,8 +9925,8 @@ fn moe_i8_q2_k_nan_and_inf_propagate() {
             }
             pass.memory_barrier().expect("barrier");
             gemm_moe_i8_q2_k(
-                &ctx, pass, &act_i8, &w, &y_t, &pairs_t, &tiles_t, &count_t, n, 0, rows,
-                1,
+                &ctx, pass, &act_i8, &w, &y_t, &pairs_t, &tiles_t, &count_t, n, 0,
+                rows, 1,
             )
             .expect("gemm_moe_i8_q2_k");
         });
@@ -9950,10 +9949,7 @@ fn moe_i8_q2_k_nan_and_inf_propagate() {
             );
         }
         let xr2: Vec<f32> = if use_bf16 {
-            x_f32[2 * k..]
-                .iter()
-                .map(|&v| half::bf16::from_f32(v).to_f32())
-                .collect()
+            x_f32[2 * k..].iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect()
         } else {
             x_f32[2 * k..].to_vec()
         };
@@ -9984,25 +9980,23 @@ fn moe_grouped_q2_k_i8_end_to_end_matches_reference() {
     let base_out = f32s(&mut rng, m * hidden, -0.2, 0.2);
 
     let down_bytes = random_blocks(&mut rng, GgmlType::Q2K, experts * hidden * ff);
-    let down = QWeight::from_bytes(&ctx, &down_bytes, GgmlType::Q2K, ff, experts * hidden)
-        .expect("down q2_k");
+    let down =
+        QWeight::from_bytes(&ctx, &down_bytes, GgmlType::Q2K, ff, experts * hidden)
+            .expect("down q2_k");
 
     for gate_ty in [GgmlType::Q2K, GgmlType::Iq2Xxs] {
         let gate_bytes = random_blocks(&mut rng, gate_ty, experts * ff * hidden);
         let up_bytes = random_blocks(&mut rng, gate_ty, experts * ff * hidden);
-        let gate = QWeight::from_bytes(&ctx, &gate_bytes, gate_ty, hidden, experts * ff)
-            .expect("gate");
+        let gate =
+            QWeight::from_bytes(&ctx, &gate_bytes, gate_ty, hidden, experts * ff)
+                .expect("gate");
         let up = QWeight::from_bytes(&ctx, &up_bytes, gate_ty, hidden, experts * ff)
             .expect("up");
 
         let x_t = tensor(&ctx, &x);
-        let sel_t = Tensor::from_bytes(
-            &ctx,
-            bytemuck::cast_slice(&sel),
-            &[pairs],
-            DType::U32,
-        )
-        .expect("sel");
+        let sel_t =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+                .expect("sel");
         let w_t = tensor(&ctx, &weights);
         let out_ref = tensor(&ctx, &base_out);
         let out_i8 = tensor(&ctx, &base_out);
@@ -10017,8 +10011,23 @@ fn moe_grouped_q2_k_i8_end_to_end_matches_reference() {
         let mut ran = false;
         run(&ctx, |pass| {
             moe_grouped_tiles(
-                &ctx, pass, &gate, &up, &down, ff, hidden, &x_t, &sel_t, &w_t, &out_ref,
-                &sc, m, used, experts, 0.0, MoeTiles::R64,
+                &ctx,
+                pass,
+                &gate,
+                &up,
+                &down,
+                ff,
+                hidden,
+                &x_t,
+                &sel_t,
+                &w_t,
+                &out_ref,
+                &sc,
+                m,
+                used,
+                experts,
+                0.0,
+                MoeTiles::R64,
             )
             .expect("moe_grouped_tiles ref");
             pass.memory_barrier().expect("barrier");

@@ -117,10 +117,7 @@ pub fn hc_mix_bf16(
             &pipeline,
             &[up.binding(), hn.binding(), mixed.binding()],
             &[&u32_bytes(h), &u32_bytes(groups)],
-            Grid::Threads {
-                grid: (h8, rows, 1),
-                threadgroup: (tg.min(h8), 1, 1),
-            },
+            Grid::Threads { grid: (h8, rows, 1), threadgroup: (tg.min(h8), 1, 1) },
         );
     }
     let pipeline = ctx.pipeline("hc_mix_bf16", SOURCE, MslVersion::V3_1)?;
@@ -461,22 +458,8 @@ pub fn hc_read_down_q8(
     #[cfg(not(target_os = "linux"))]
     let name = "hc_read_down_q8";
     dispatch_read_down(
-        ctx,
-        pass,
-        name,
-        hyper,
-        w,
-        down,
-        inject,
-        down_out,
-        inj_out,
-        inv_rms,
-        None,
-        dims,
-        h,
-        groups,
-        eps,
-        w_bias,
+        ctx, pass, name, hyper, w, down, inject, down_out, inj_out, inv_rms, None,
+        dims, h, groups, eps, w_bias,
     )
 }
 
@@ -510,10 +493,9 @@ pub fn hc_read_down_q8_rows(
     );
     let rows = hyper.shape()[0];
     #[cfg(target_os = "linux")]
-    let name: &'static str = if ctx.shader_int8() {
+    let name: &'static str = if ctx.shader_int8() && hc_r4w_enabled() {
         match rows {
-            1 if hc_r4w_enabled() => "hc_read_down_q8_m1_i8_t2",
-            1 => "hc_read_down_q8_m1",
+            1 => "hc_read_down_q8_m1_i8_t2",
             2 => "hc_read_down_q8_m2_i8_t2",
             3 => "hc_read_down_q8_m3_i8_t2",
             4 => "hc_read_down_q8_m4_i8_t2",
@@ -980,9 +962,9 @@ pub fn hc_read_up_mix_fast_q8_g4(
         (6, false) => "hc_up_mix_fast_q8_g4_m6",
         (7, false) => "hc_up_mix_fast_q8_g4_m7",
         (8, false) => "hc_up_mix_fast_q8_g4_m8",
-        _ => anyhow::bail!(
-            "hc_read_up_mix_fast_q8_g4 unsupported for rows={rows} h={h}"
-        ),
+        _ => {
+            anyhow::bail!("hc_read_up_mix_fast_q8_g4 unsupported for rows={rows} h={h}")
+        }
     };
     dispatch_up_mix_fast_named(
         ctx, pass, name, up, act, hyper, w, inv_rms, mixed, h, rows, w_bias,

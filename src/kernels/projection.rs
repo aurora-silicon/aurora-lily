@@ -5,11 +5,11 @@
 use anyhow::{Result, ensure};
 
 use super::glm53::{self, GemvLayout, GemvMode, QWeight};
-#[cfg(target_os = "linux")]
-use super::linear::{env_bool_not_false, env_flag_default_on};
 use super::linear::{
     GpuCaps, ProjectionPlan, compatible_weight_key, plan_projection_rows,
 };
+#[cfg(target_os = "linux")]
+use super::linear::{env_bool_not_false, env_flag_default_on};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
@@ -372,7 +372,8 @@ pub(crate) fn gemv_sets_chunked(
 }
 
 impl GemvMode {
-    /// Keep the chosen reduction through the last short chunk.
+    /// Keep the chosen reduction through the last short chunk, partitioning
+    /// mixed-type/layout/width sets into compatible homogeneous groups first.
     pub(crate) fn sets_chunked(
         self,
         ctx: &MetalContext,
@@ -382,41 +383,50 @@ impl GemvMode {
         m: usize,
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "GEMV of 0 sets");
-        let min_limit =
-            sets.iter().map(|(w, _)| self.max_rows_for(ctx, w)).min().unwrap_or(1);
-        let max_limit =
-            sets.iter().map(|(w, _)| self.max_rows_for(ctx, w)).max().unwrap_or(1);
-        if m <= min_limit || min_limit == max_limit {
-            for part in sets.chunks(4) {
+        compatible_groups(sets, |compat| {
+            let min_limit = compat
+                .iter()
+                .map(|(w, _)| self.max_rows_for(ctx, w))
+                .min()
+                .unwrap_or(1);
+            let max_limit = compat
+                .iter()
+                .map(|(w, _)| self.max_rows_for(ctx, w))
+                .max()
+                .unwrap_or(1);
+            if m <= min_limit || min_limit == max_limit {
+                for part in compat.chunks(4) {
+                    gemv_chunks(part, x, m, min_limit, |group, xv, _, rows| {
+                        self.sets(ctx, pass, group, xv, rows)
+                    })?;
+                }
+                return Ok(());
+            }
+            // Mixed row limits at `m > min_limit` (e.g. a narrow fallback
+            // weight grouped with a wide `cmat` weight at `m = 9..=16`):
+            // partition so each weight keeps the exact same kernel and
+            // precision as standalone.
+            let mut narrow = Vec::new();
+            let mut wide = Vec::new();
+            for &(w, y) in compat {
+                if self.max_rows_for(ctx, w) > min_limit {
+                    wide.push((w, y));
+                } else {
+                    narrow.push((w, y));
+                }
+            }
+            for part in wide.chunks(4) {
+                gemv_chunks(part, x, m, max_limit, |group, xv, _, rows| {
+                    self.sets(ctx, pass, group, xv, rows)
+                })?;
+            }
+            for part in narrow.chunks(4) {
                 gemv_chunks(part, x, m, min_limit, |group, xv, _, rows| {
                     self.sets(ctx, pass, group, xv, rows)
                 })?;
             }
-            return Ok(());
-        }
-        // Mixed row limits at `m > min_limit` (e.g. a narrow fallback weight
-        // grouped with a wide `cmat` weight at `m = 9..=16`): partition so
-        // each weight keeps the exact same kernel and precision as standalone.
-        let mut narrow = Vec::new();
-        let mut wide = Vec::new();
-        for &(w, y) in sets {
-            if self.max_rows_for(ctx, w) > min_limit {
-                wide.push((w, y));
-            } else {
-                narrow.push((w, y));
-            }
-        }
-        for part in wide.chunks(4) {
-            gemv_chunks(part, x, m, max_limit, |group, xv, _, rows| {
-                self.sets(ctx, pass, group, xv, rows)
-            })?;
-        }
-        for part in narrow.chunks(4) {
-            gemv_chunks(part, x, m, min_limit, |group, xv, _, rows| {
-                self.sets(ctx, pass, group, xv, rows)
-            })?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

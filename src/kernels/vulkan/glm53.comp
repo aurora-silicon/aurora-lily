@@ -4695,114 +4695,6 @@ void main() {
     const uint g = gl_WorkGroupID.x;
     const uint groups = gl_NumWorkGroups.x;
     const uint lane = gl_SubgroupInvocationID;
-    const uint64_t Hs = arg(0) + 16u * uint64_t(i) * hidden;
-    const uint64_t W = arg(3);
-
-    // Wide coalesced path: 8 hidden elements/lane via U32x4 (16B) loads/stores.
-    // 8 lanes cover the workgroup's 64 positions; rq = 0..2 cover 2 fn rows each
-    // (6 rows/subgroup x 4 subgroups = 24 rows, 4x fewer weight loads/WG).
-    const bool vec8_ok = ((hidden & 7u) == 0u)
-        && ((uint(arg(0)) & 15u) == 0u)
-        && (!has_post || (uint(arg(1)) & 15u) == 0u)
-        && ((uint(arg(3)) & 15u) == 0u);
-    if (vec8_ok) {
-        const uint rq = lane >> 3u;
-        const uint pl = lane & 7u;
-        const uint d = g * 64u + 8u * pl;
-        const uint row_u4 = hidden >> 1u; // 4 * hidden * 2B / 16B
-        const uint r_base = 6u * gl_SubgroupID + 2u * rq;
-        vec4 h0[4], h1[4];
-        uvec4 w[2][4];
-        if (rq < 3u) {
-            [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                const uint64_t ha = Hs + 4u * (s * hidden + d);
-                h0[s] = uintBitsToFloat(U32x4(ha).v[0]);
-                h1[s] = uintBitsToFloat(U32x4(ha + 16u).v[0]);
-            }
-            [[unroll]] for (uint r = 0u; r < 2u; r++) {
-                const uint wb = (r_base + r) * row_u4;
-                [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                    w[r][s] = U32x4(W).v[wb + ((s * hidden + d) >> 3u)];
-                }
-            }
-            if (has_post) {
-                const uint64_t S = arg(2) + 96u * uint64_t(i);
-                const uint64_t ba = arg(1) + 4u * (i * hidden + d);
-                const vec4 b0 = uintBitsToFloat(U32x4(ba).v[0]);
-                const vec4 b1 = uintBitsToFloat(U32x4(ba + 16u).v[0]);
-                vec4 o0[4], o1[4];
-                [[unroll]] for (uint dst = 0u; dst < 4u; dst++) {
-                    const float p = F32(S).v[4u + dst];
-                    const float c0 = F32(S).v[8u + dst];
-                    const float c1 = F32(S).v[8u + dst + 4u];
-                    const float c2 = F32(S).v[8u + dst + 8u];
-                    const float c3 = F32(S).v[8u + dst + 12u];
-                    o0[dst] = b0 * p + c0 * h0[0] + c1 * h0[1] + c2 * h0[2] + c3 * h0[3];
-                    o1[dst] = b1 * p + c0 * h1[0] + c1 * h1[1] + c2 * h1[2] + c3 * h1[3];
-                }
-                [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                    h0[s] = o0[s];
-                    h1[s] = o1[s];
-                }
-            }
-        }
-        barrier();
-        if (has_post && gl_SubgroupID == 0u && rq == 0u) {
-            [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                const uint64_t ha = Hs + 4u * (s * hidden + d);
-                U32x4(ha).v[0] = floatBitsToUint(h0[s]);
-                U32x4(ha + 16u).v[0] = floatBitsToUint(h1[s]);
-            }
-        }
-        float ss = 0.0;
-        float acc0 = 0.0;
-        float acc1 = 0.0;
-        if (rq < 3u) {
-            [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                ss += dot(h0[s], h0[s]) + dot(h1[s], h1[s]);
-            }
-            [[unroll]] for (uint s = 0u; s < 4u; s++) {
-                const vec4 f0 = h0[s];
-                const vec4 f1 = h1[s];
-                const uvec4 w0 = w[0][s];
-                const uvec4 w1 = w[1][s];
-#ifdef KERNEL_glm53_hc_post_mix_f16
-                acc0 += dot(vec4(unpackHalf2x16(w0.x), unpackHalf2x16(w0.y)), f0)
-                      + dot(vec4(unpackHalf2x16(w0.z), unpackHalf2x16(w0.w)), f1);
-                acc1 += dot(vec4(unpackHalf2x16(w1.x), unpackHalf2x16(w1.y)), f0)
-                      + dot(vec4(unpackHalf2x16(w1.z), unpackHalf2x16(w1.w)), f1);
-#else
-                acc0 += uintBitsToFloat(w0.x << 16u) * f0.x + uintBitsToFloat(w0.x & 0xffff0000u) * f0.y
-                      + uintBitsToFloat(w0.y << 16u) * f0.z + uintBitsToFloat(w0.y & 0xffff0000u) * f0.w
-                      + uintBitsToFloat(w0.z << 16u) * f1.x + uintBitsToFloat(w0.z & 0xffff0000u) * f1.y
-                      + uintBitsToFloat(w0.w << 16u) * f1.z + uintBitsToFloat(w0.w & 0xffff0000u) * f1.w;
-                acc1 += uintBitsToFloat(w1.x << 16u) * f0.x + uintBitsToFloat(w1.x & 0xffff0000u) * f0.y
-                      + uintBitsToFloat(w1.y << 16u) * f0.z + uintBitsToFloat(w1.y & 0xffff0000u) * f0.w
-                      + uintBitsToFloat(w1.z << 16u) * f1.x + uintBitsToFloat(w1.z & 0xffff0000u) * f1.y
-                      + uintBitsToFloat(w1.w << 16u) * f1.z + uintBitsToFloat(w1.w & 0xffff0000u) * f1.w;
-#endif
-            }
-        }
-        // Keep subgroupShuffleXor outside rq < 3u so all 32 lanes participate.
-        ss += subgroupShuffleXor(ss, 1u);
-        ss += subgroupShuffleXor(ss, 2u);
-        ss += subgroupShuffleXor(ss, 4u);
-        acc0 += subgroupShuffleXor(acc0, 1u);
-        acc0 += subgroupShuffleXor(acc0, 2u);
-        acc0 += subgroupShuffleXor(acc0, 4u);
-        acc1 += subgroupShuffleXor(acc1, 1u);
-        acc1 += subgroupShuffleXor(acc1, 2u);
-        acc1 += subgroupShuffleXor(acc1, 4u);
-        if (pl == 0u && rq < 3u) {
-            const uint pbase = (i * groups + g) * 25u;
-            F32(arg(4)).v[pbase + r_base + 0u] = acc0;
-            F32(arg(4)).v[pbase + r_base + 1u] = acc1;
-            if (gl_SubgroupID == 0u && rq == 0u) F32(arg(4)).v[pbase + 24u] = ss;
-        }
-        return;
-    }
-
-    // Fallback path for unaligned buffers or hidden % 8 != 0.
     // Four subgroups share the threadgroup's 64 positions, each the fn rows
     // 6 sg .. 6 sg + 6: a quarter of the weight loads a lane, four times
     // the threads (one subgroup of 24 rows, 64 threadgroups of 32 threads,
@@ -4810,8 +4702,10 @@ void main() {
     // same lanes' same products in the same order.
     const uint r0 = 6u * gl_SubgroupID;
     const uint d = g * 64u + 2u * lane;
+    const uint64_t Hs = arg(0) + 16u * uint64_t(i) * hidden;
     vec2 h[4];
     [[unroll]] for (uint s = 0u; s < 4u; s++) h[s] = uintBitsToFloat(U32x2(Hs + 4u * (s * hidden + d)).v[0]);
+    const uint64_t W = arg(3);
     const uint row_words = 2u * hidden; // 4 * hidden bf16 = 2 * hidden words
     uint w[6][4];
     [[unroll]] for (uint r = 0u; r < 6u; r++)

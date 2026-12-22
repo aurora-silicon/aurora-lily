@@ -1478,10 +1478,8 @@ fn gemv_sets_inner(
             .all(|(w, _)| w.t.binding().1.is_multiple_of(16));
     let mixed_q8 = mixed_q8_bf16 || mixed_q8_f32;
     let sel_ty = if mixed_q8 { GgmlType::Q8_0 } else { w0.ty };
-    let r4_q8_ok = sel_ty == GgmlType::Q8_0
-        && ctx.shader_int8()
-        && !mixed_q8
-        && total_rows >= 16;
+    let r4_q8_ok =
+        sel_ty == GgmlType::Q8_0 && ctx.shader_int8() && !mixed_q8 && total_rows >= 16;
     let g16_sel = if g16_kernels_enabled()
         && (split == 1 || r4_q8_ok)
         && (total_rows >= 32 || r4_q8_ok || m > GEMV_MAX_ROWS)
@@ -3963,25 +3961,28 @@ pub fn sgemm_part(
             .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
             .unwrap_or(false)
     });
-    let name = if can_m8_base && ctx.matrix8_f16() && (prefer_m8_f16 || !ctx.matrix8_bf16()) {
-        sgemm_m8_f16_name(w.ty, small)
-            .or_else(|| if ctx.matrix8_bf16() { sgemm_m8_name(w.ty, small) } else { None })
-            .or_else(|| sgemm_name(w.ty, small))
-    } else if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
-        if !small && m > 32 && crate::kernels::glm53::m8_pingpong_enabled() {
-            match w.ty {
-                GgmlType::Q4K => Some("qg_sgemm_q4_k_m8_t64"),
-                GgmlType::Q8_0 => Some("qg_sgemm_q8_0_m8_t64"),
-                _ => sgemm_m8_name(w.ty, small),
+    let name =
+        if can_m8_base && ctx.matrix8_f16() && (prefer_m8_f16 || !ctx.matrix8_bf16()) {
+            sgemm_m8_f16_name(w.ty, small)
+                .or_else(|| {
+                    if ctx.matrix8_bf16() { sgemm_m8_name(w.ty, small) } else { None }
+                })
+                .or_else(|| sgemm_name(w.ty, small))
+        } else if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
+            if !small && m > 32 && crate::kernels::glm53::m8_pingpong_enabled() {
+                match w.ty {
+                    GgmlType::Q4K => Some("qg_sgemm_q4_k_m8_t64"),
+                    GgmlType::Q8_0 => Some("qg_sgemm_q8_0_m8_t64"),
+                    _ => sgemm_m8_name(w.ty, small),
+                }
+            } else {
+                sgemm_m8_name(w.ty, small)
             }
+            .or_else(|| sgemm_name(w.ty, small))
         } else {
-            sgemm_m8_name(w.ty, small)
+            sgemm_name(w.ty, small)
         }
-        .or_else(|| sgemm_name(w.ty, small))
-    } else {
-        sgemm_name(w.ty, small)
-    }
-    .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
     sgemm_part_dispatch(
         ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16,
     )
@@ -4326,13 +4327,12 @@ pub fn hc_read_gguf(
         _ => unreachable!(),
     };
     let pipeline = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
-    let down_groups = if down.ty == GgmlType::F16
-        || (down.ty == GgmlType::Q8_0 && !down_q8_r1)
-    {
-        (r + ni).div_ceil(2)
-    } else {
-        r + ni
-    };
+    let down_groups =
+        if down.ty == GgmlType::F16 || (down.ty == GgmlType::Q8_0 && !down_q8_r1) {
+            (r + ni).div_ceil(2)
+        } else {
+            r + ni
+        };
     pass.dispatch_at(
         &pipeline,
         &[
@@ -4358,11 +4358,8 @@ pub fn hc_read_gguf(
     )?;
     pass.level_barrier(&[out_down, out_inj, inv_rms])?;
     let pipeline = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
-    let up_cols_per_tg = if matches!(up.ty, GgmlType::Bf16 | GgmlType::F16) {
-        16
-    } else {
-        8
-    };
+    let up_cols_per_tg =
+        if matches!(up.ty, GgmlType::Bf16 | GgmlType::F16) { 16 } else { 8 };
     let up_tg_threads = 256;
     pass.dispatch_at(
         &pipeline,
@@ -5709,10 +5706,8 @@ pub fn gemm_q4_k_i8_sets(
 /// Whether [`moe_grouped_i8`] has kernels for `(gate, down)` expert formats.
 #[cfg(target_os = "linux")]
 fn moe_grouped_i8_kernel_supports(gate: GgmlType, down: GgmlType) -> bool {
-    matches!(
-        gate,
-        GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs
-    ) && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
+    matches!(gate, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs)
+        && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
 }
 
 /// Whether `LILY_QG_MOE_I8_Q2` enables automatic routing of `IQ2_XXS`/`Q2_K`
@@ -5763,12 +5758,20 @@ pub fn moe_grouped_i8_x_bytes(m: usize, k: usize) -> Option<usize> {
     moe_grouped_i8_x_bytes_for(m, k, GgmlType::Q2K)
 }
 
+/// Kernel-level format support for [`moe_grouped_mixed_down_i8`] (always
+/// enabled for direct unit-test calls regardless of `LILY_QG_MOE_I8_Q2`).
+#[cfg(target_os = "linux")]
+fn moe_grouped_mixed_down_i8_kernel_supports(gate: GgmlType, down: GgmlType) -> bool {
+    grouped_gate_up_name(gate, false).is_some() && down == GgmlType::Q2K
+}
+
 /// Whether [`moe_grouped_mixed_down_i8`] supports running BF16-grouped
-/// `gate_up` followed by 2x INT8 NAX `Q2_K` `down` (e.g. Qwen3.8-Flash-Next-Q2
-/// `IQ2_XXS` gate/up + `Q2_K` down).
+/// `gate_up` followed by 2x INT8 NAX `Q2_K` `down` for automatic routing
+/// (gated behind `LILY_QG_MOE_I8_Q2=1`, default off since BF16 `Q2_K` down
+/// is faster on M5 Max).
 #[cfg(target_os = "linux")]
 pub fn moe_grouped_mixed_down_i8_supports(gate: GgmlType, down: GgmlType) -> bool {
-    grouped_gate_up_name(gate, false).is_some() && down == GgmlType::Q2K
+    moe_grouped_mixed_down_i8_kernel_supports(gate, down) && moe_i8_q2_enabled()
 }
 
 /// Minimum bytes needed for `act_i8_scratch` in [`moe_grouped_mixed_down_i8`]
@@ -5999,7 +6002,7 @@ pub fn moe_grouped_mixed_down_i8(
         "mixed grouped GGUF INT8 MoE requires 16x16x16 INT8 cooperative matrices"
     );
     ensure!(
-        moe_grouped_mixed_down_i8_supports(gate.ty, down.ty) && gate.ty == up.ty,
+        moe_grouped_mixed_down_i8_kernel_supports(gate.ty, down.ty) && gate.ty == up.ty,
         "mixed grouped GGUF INT8 MoE unsupported types gate={:?} up={:?} down={:?}",
         gate.ty,
         up.ty,
@@ -6017,8 +6020,9 @@ pub fn moe_grouped_mixed_down_i8(
     let (pairs, n_slots, _) = validate_moe_grouped_routed(
         gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts, true,
     )?;
-    let need_act = moe_grouped_mixed_down_i8_act_bytes(pairs, ff)
-        .ok_or_else(|| anyhow::anyhow!("mixed grouped GGUF INT8 MoE act_i8 overflow"))?;
+    let need_act = moe_grouped_mixed_down_i8_act_bytes(pairs, ff).ok_or_else(|| {
+        anyhow::anyhow!("mixed grouped GGUF INT8 MoE act_i8 overflow")
+    })?;
     ensure!(
         act_i8_scratch.byte_len() >= need_act
             && act_i8_scratch.binding().1.is_multiple_of(8),
@@ -6200,9 +6204,6 @@ pub fn gemm_q8_0_i8_sets(
         pass.level_barrier(&[scratch])?;
         let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
             ("qg_gemm_q8_0_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
-        } else if m >= 256 && k.is_multiple_of(64) && q8_i8_tile_override() != Some(64)
-        {
-            ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
         } else if k.is_multiple_of(64) && q8_i8_tile_override() == Some(256) {
             ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
         } else {
