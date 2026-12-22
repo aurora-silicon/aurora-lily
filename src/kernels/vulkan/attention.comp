@@ -1460,7 +1460,6 @@ void main() {
 #define MAX_GQA 8
 shared float scores[GQA_HPP][SDPA_SPLIT];
 shared float part[GQA_HPP][TG / 32];
-shared float red[GQA_HPP];
 shared float v_stage[(TG / 32) * 256];
 void main() {
     uint D = arg_u32(5), max_seq = arg_u32(6), len = arg_u32(7), splits = arg_u32(8), group = arg_u32(9);
@@ -1553,34 +1552,33 @@ void main() {
                 if (lane == 0) part[h][sg] = m;
             }
             barrier();
-            if (tid == 0) {
-                for (uint h = 0; h < gh; ++h) {
-                    float m = NEG_INFINITY;
-                    for (uint i = 0; i < TG / 32; ++i) m = max(m, part[h][i]);
-                    red[h] = m;
-                }
-            }
-            barrier();
 
+            // Every thread reduces part[h] across subgroups (no red[]/tid==0
+            // barrier) and stages per-head sums in v_stage[0..gh*8-1], which
+            // is idle until the V-stage epilogue. Softmax drops from 14 -> 2
+            // barriers (+1 barrier after V loop before reusing v_stage).
+            float chunk_max[GQA_HPP];
             for (uint h = 0; h < gh; ++h) {
-                float chunk_max = red[h];
+                float m = NEG_INFINITY;
+                for (uint i = 0; i < TG / 32; ++i) m = max(m, part[h][i]);
+                chunk_max[h] = m;
                 float e = 0.0;
                 if (tid < count) {
-                    e = exp(scores[h][tid] - chunk_max);
+                    e = exp(scores[h][tid] - m);
                     scores[h][tid] = e;
                 }
                 float local_sum = subgroupAdd(e);
-                barrier();
-                if (lane == 0) part[h][sg] = local_sum;
-                barrier();
-                if (tid == 0) {
+                if (lane == 0) v_stage[h * (TG / 32) + sg] = local_sum;
+            }
+            barrier();
+            if (tid == 0) {
+                for (uint h = 0; h < gh; ++h) {
                     float s = 0.0;
-                    for (uint i = 0; i < TG / 32; ++i) s += part[h][i];
+                    for (uint i = 0; i < TG / 32; ++i) s += v_stage[h * (TG / 32) + i];
                     uint hq = kh * gfull + hbase + h0 + h;
-                    stats.v[(hq * splits + split) * 2] = chunk_max;
+                    stats.v[(hq * splits + split) * 2] = chunk_max[h];
                     stats.v[(hq * splits + split) * 2 + 1] = s;
                 }
-                barrier();
             }
 
             // Stage one head at a time while reusing V rows.
@@ -1618,6 +1616,12 @@ void main() {
                 if (g2) GQA_V_WEIGH(p0 + 2 * vstride, s2)
                 if (g3) GQA_V_WEIGH(p0 + 3 * vstride, s3)
             }
+            // Ensure tid == 0 finished reading v_stage[0..gh*8-1] before
+            // overwriting v_stage with V accumulators. With zero extra SMEM
+            // (v_stage stays 8 KiB = 1 head of D=256), staging 4 heads takes
+            // 7 barriers (skipping the trailing barrier on the last iteration)
+            // for 22 -> 10 total barriers (-16 B SMEM) and exact math.
+            barrier();
             for (uint h = 0; h < gh; ++h) {
                 for (uint j = 0; j < 4; ++j) {
                     v_stage[sg * D + lane * 8 + j] = acc0[h][j];
@@ -1631,7 +1635,7 @@ void main() {
                     for (uint s = 0; s < TG / 32; ++s) acc += v_stage[s * D + d];
                     partials.v[d] = acc;
                 }
-                barrier();
+                if (h + 1u < gh || h0 + uint(GQA_HPP) < g || gcc + 1u < uint(GQA_GCPT)) barrier();
             }
         }
     }
