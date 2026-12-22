@@ -1620,9 +1620,27 @@ impl Mistral5GraphState {
         self.pos
     }
 
+    /// Current allocated KV capacity in tokens.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Advances the position cursor after a committed GPU pass.
     pub(crate) fn advance(&mut self, n: usize) {
         self.pos += n;
+    }
+
+    /// Clamps the sequence position cursor back to `pos`.
+    pub(crate) fn truncate(&mut self, pos: usize) {
+        self.pos = self.pos.min(pos);
+    }
+
+    /// Rewinds the sequence position cursor back to `pos`, failing if past the
+    /// current position.
+    pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
+        ensure!(pos <= self.pos, "cannot rollback from {} to {pos}", self.pos);
+        self.pos = pos;
+        Ok(())
     }
 
     /// Resets the recurrent state and position cursor to 0.
