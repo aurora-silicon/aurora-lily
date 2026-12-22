@@ -2226,25 +2226,80 @@ fn gguf_prefill_moe(
         && m >= GGUF_GROUPED_MIN_ROWS
         && qwen_gguf::moe_grouped_i8_supports(gate.ty, down.ty)
         && gate.ty == up.ty
-        && inter == down.cols
+        && inter <= down.cols
         && down.cols == sc.down_cols()
-        && inter.is_multiple_of(32)
+        && inter.is_multiple_of(64)
         && dims.hidden.is_multiple_of(64)
-        && gate.cols.is_multiple_of(if gate.ty == crate::gguf::GgmlType::Q4K {
-            256
-        } else {
-            64
-        })
-        && down.cols.is_multiple_of(if down.ty == crate::gguf::GgmlType::Q4K {
-            256
-        } else {
-            64
-        })
-        && qwen_gguf::moe_grouped_i8_x_bytes(m, gate.cols)
+        && gate.cols.is_multiple_of(
+            if matches!(
+                gate.ty,
+                crate::gguf::GgmlType::Q4K | crate::gguf::GgmlType::Q2K
+            ) {
+                256
+            } else {
+                64
+            },
+        )
+        && down.cols.is_multiple_of(
+            if matches!(
+                down.ty,
+                crate::gguf::GgmlType::Q4K | crate::gguf::GgmlType::Q2K
+            ) {
+                256
+            } else {
+                64
+            },
+        )
+        && gate.t.binding().1.is_multiple_of(2)
+        && up.t.binding().1.is_multiple_of(2)
+        && down.t.binding().1.is_multiple_of(2)
+        && io.dequant.binding().1.is_multiple_of(8)
+        && sc.act.binding().1.is_multiple_of(8)
+        && qwen_gguf::moe_grouped_i8_x_bytes_for(m, gate.cols, gate.ty)
             .is_some_and(|need| io.dequant.byte_len() >= need)
     {
         pass.level_barrier(&[&ms.shared_out])?;
         qwen_gguf::moe_grouped_i8(
+            ctx,
+            pass,
+            gate,
+            up,
+            down,
+            inter,
+            dims.hidden,
+            io.x,
+            &ms.indices,
+            &ms.scores,
+            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+            io.out,
+            sc,
+            io.dequant,
+            moe_w.slot_of.as_ref(),
+            m,
+            k,
+            dims.num_experts,
+        )?;
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(sc) = &ms.gguf
+        && qwen_gguf::i8_moe_enabled(ctx)
+        && m >= GGUF_GROUPED_MIN_ROWS
+        && qwen_gguf::moe_grouped_mixed_down_i8_supports(gate.ty, down.ty)
+        && gate.ty == up.ty
+        && gate.cols.is_multiple_of(64)
+        && down.cols.is_multiple_of(256)
+        && down.cols == sc.down_cols()
+        && inter <= down.cols
+        && inter.is_multiple_of(64)
+        && dims.hidden.is_multiple_of(64)
+        && down.t.binding().1.is_multiple_of(2)
+        && io.dequant.binding().1.is_multiple_of(8)
+        && qwen_gguf::moe_grouped_mixed_down_i8_act_bytes(m * k, inter)
+            .is_some_and(|need| io.dequant.byte_len() >= need)
+    {
+        pass.level_barrier(&[&ms.shared_out])?;
+        qwen_gguf::moe_grouped_mixed_down_i8(
             ctx,
             pass,
             gate,
