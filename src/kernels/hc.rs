@@ -153,7 +153,6 @@ pub fn hc_inject_bf16(
     );
     let inv_g = 1.0 / groups as f32;
     if cfg!(target_os = "linux")
-        && rows >= 2
         && h.is_multiple_of(8)
         && hyper.binding().1.is_multiple_of(4)
         && branch.binding().1.is_multiple_of(4)
@@ -940,26 +939,28 @@ pub fn hc_read_up_mix_fast_q8_g4(
     rows: usize,
     w_bias: f32,
 ) -> Result<()> {
-    let name = match rows {
-        1 => {
-            if up.in_features() == 256
-                && up.group_size == 64
-                && ctx.shader_int8()
-                && up.scales.binding().1.is_multiple_of(4)
-                && up.biases.binding().1.is_multiple_of(4)
-            {
-                "hc_up_mix_fast_q8_g4_m1_r4w_i8"
-            } else {
-                "hc_up_mix_fast_q8_g4_m1"
-            }
-        }
-        2 => "hc_up_mix_fast_q8_g4_m2",
-        3 => "hc_up_mix_fast_q8_g4_m3",
-        4 => "hc_up_mix_fast_q8_g4_m4",
-        5 => "hc_up_mix_fast_q8_g4_m5",
-        6 => "hc_up_mix_fast_q8_g4_m6",
-        7 => "hc_up_mix_fast_q8_g4_m7",
-        8 => "hc_up_mix_fast_q8_g4_m8",
+    let r4w_i8 = up.in_features() == 256
+        && up.group_size == 64
+        && ctx.shader_int8()
+        && up.scales.binding().1.is_multiple_of(4)
+        && up.biases.binding().1.is_multiple_of(4);
+    let name = match (rows, r4w_i8) {
+        (1, true) => "hc_up_mix_fast_q8_g4_m1_r4w_i8",
+        (2, true) => "hc_up_mix_fast_q8_g4_m2_r4w_i8",
+        (3, true) => "hc_up_mix_fast_q8_g4_m3_r4w_i8",
+        (4, true) => "hc_up_mix_fast_q8_g4_m4_r4w_i8",
+        (5, true) => "hc_up_mix_fast_q8_g4_m5_r4w_i8",
+        (6, true) => "hc_up_mix_fast_q8_g4_m6_r4w_i8",
+        (7, true) => "hc_up_mix_fast_q8_g4_m7_r4w_i8",
+        (8, true) => "hc_up_mix_fast_q8_g4_m8_r4w_i8",
+        (1, false) => "hc_up_mix_fast_q8_g4_m1",
+        (2, false) => "hc_up_mix_fast_q8_g4_m2",
+        (3, false) => "hc_up_mix_fast_q8_g4_m3",
+        (4, false) => "hc_up_mix_fast_q8_g4_m4",
+        (5, false) => "hc_up_mix_fast_q8_g4_m5",
+        (6, false) => "hc_up_mix_fast_q8_g4_m6",
+        (7, false) => "hc_up_mix_fast_q8_g4_m7",
+        (8, false) => "hc_up_mix_fast_q8_g4_m8",
         _ => anyhow::bail!(
             "hc_read_up_mix_fast_q8_g4 unsupported for rows={rows} h={h}"
         ),

@@ -642,6 +642,21 @@ pub fn cast_f32_to_bf16(
         n > 0 && n == dst.numel(),
         "cast_f32_to_bf16 expects equal non-empty tensors"
     );
+    #[cfg(target_os = "linux")]
+    if n >= 8
+        && n.is_multiple_of(8)
+        && src.binding().1.is_multiple_of(16)
+        && dst.binding().1.is_multiple_of(16)
+    {
+        let n8 = n / 8;
+        let pipeline = ctx.pipeline("cast_f32_to_bf16_vec8", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[src.binding(), dst.binding()],
+            &[],
+            Grid::Threads { grid: (n8, 1, 1), threadgroup: (256.min(n8), 1, 1) },
+        );
+    }
     let pipeline = ctx.pipeline("cast_f32_to_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

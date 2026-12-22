@@ -576,22 +576,28 @@ pub fn moe_smallm_gate_up(
         (false, false, true) => ("moe_smallm_q4_gate_up_r8_w", 8),
     };
     // On Vulkan the K > 512 tiers are one kernel that walks two rows per
-    // threadgroup of one simdgroup, each pair's threadgroups its own expert
-    // (no union: moe.comp says why).
-    let (name, r4, threads) = if cfg!(target_os = "linux") && k_in > 512 {
+    // threadgroup of one simdgroup (four rows with shaderInt8, two per
+    // half-subgroup sharing activations), each pair's threadgroups its own
+    // expert (no union: moe.comp says why).
+    let (name, r4, threads, rows_per_tg) = if cfg!(target_os = "linux") && k_in > 512 {
+        let i8 = q8 && ctx.shader_int8();
         // Both row tiers use the same pair-parallel walk on Vulkan.
         let name = if large_stack(gate) || large_stack(up) {
-            if q8 {
+            if i8 {
+                "moe_smallm_q8_gate_up_large_i8"
+            } else if q8 {
                 "moe_smallm_q8_gate_up_large"
             } else {
                 "moe_smallm_q4_gate_up_large"
             }
+        } else if i8 {
+            if m <= 4 { "moe_smallm_q8_gate_up_r4_i8" } else { "moe_smallm_q8_gate_up_r8_i8" }
         } else {
             name
         };
-        (name, 1, 32)
+        (name, 1, 32, if i8 { 4 } else { 2 })
     } else {
-        (name, r4, 64)
+        (name, r4, 64, 2 * r4)
     };
     let (k_in, m, s) = check_smallm(gate, n_per_expert, indices, top_k, r4)?;
     ensure!(
@@ -631,7 +637,7 @@ pub fn moe_smallm_gate_up(
             &u32_bytes(top_k),
         ],
         Grid::Threadgroups {
-            groups: (n_per_expert / (2 * r4), s, 1),
+            groups: (n_per_expert.div_ceil(rows_per_tg), s, 1),
             threadgroup: (threads, 1, 1),
         },
     )
@@ -677,6 +683,12 @@ pub fn moe_smallm_down_combine(
     let (name, r4) = if q8 {
         if !vulkan_rows {
             ("moe_smallm_q8_down_combine_l", 4)
+        } else if ctx.shader_int8() {
+            if large_stack(w) {
+                ("moe_smallm_q8_down_combine_large_i8", 4)
+            } else {
+                ("moe_smallm_q8_down_combine_i8", 4)
+            }
         } else if large_stack(w) {
             ("moe_smallm_q8_down_combine_large", 4)
         } else {
@@ -846,11 +858,13 @@ pub fn moe_smallm_down_combine_hc_inject(
     crate::kernels::ensure_disjoint(shared_gate, hyper, "moe shared_gate/hyper")?;
     crate::kernels::ensure_disjoint(inj, hyper, "moe inj/hyper")?;
     let inv_g = 1.0f32 / g as f32;
-    let name = match (w.bits, large_stack(w)) {
-        (8, true) => "moe_smallm_q8_down_combine_hc_inject_large",
-        (8, false) => "moe_smallm_q8_down_combine_hc_inject",
-        (_, true) => "moe_smallm_q4_down_combine_hc_inject_large",
-        (_, false) => "moe_smallm_q4_down_combine_hc_inject",
+    let name = match (w.bits, large_stack(w), ctx.shader_int8()) {
+        (8, true, true) => "moe_smallm_q8_down_combine_hc_inject_large_i8",
+        (8, false, true) => "moe_smallm_q8_down_combine_hc_inject_i8",
+        (8, true, false) => "moe_smallm_q8_down_combine_hc_inject_large",
+        (8, false, false) => "moe_smallm_q8_down_combine_hc_inject",
+        (_, true, _) => "moe_smallm_q4_down_combine_hc_inject_large",
+        (_, false, _) => "moe_smallm_q4_down_combine_hc_inject",
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -878,6 +892,150 @@ pub fn moe_smallm_down_combine_hc_inject(
         Grid::Threadgroups {
             groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
             threadgroup: (32 * top_k, 1, 1),
+        },
+    )
+}
+
+/// Whether [`moe_gather_gemv_q8_down_combine_hc_inject`] can run this
+/// single-token decode down weight (`shaderInt8`, affine Q8, `32 <= K <= 512`,
+/// `slots <= MAX_K`, `g > 0`).
+#[cfg(target_os = "linux")]
+pub fn moe_gather_gemv_q8_down_combine_hc_inject_supported(
+    ctx: &MetalContext,
+    w: &QuantWeights,
+    h: usize,
+    x: &Tensor,
+    slots: usize,
+    g: usize,
+) -> bool {
+    let k_in = w.in_features();
+    ctx.shader_int8()
+        && w.mode() == crate::weights::QuantMode::Affine
+        && w.bits == 8
+        && h > 0
+        && h.is_multiple_of(2)
+        && w.out_features().is_multiple_of(h)
+        && (32..=512).contains(&k_in)
+        && w.group_size >= 32
+        && w.group_size.is_multiple_of(32)
+        && k_in.is_multiple_of(w.group_size)
+        && w.group_size.is_power_of_two()
+        && w.codes.binding().1.is_multiple_of(16)
+        && x.binding().1.is_multiple_of(4)
+        && slots <= MAX_K
+        && g > 0
+        && u32::try_from(k_in).is_ok()
+        && u32::try_from(w.group_size).is_ok()
+        && u32::try_from(h).is_ok()
+        && u32::try_from(slots).is_ok()
+        && u32::try_from(g).is_ok()
+        && g.checked_mul(h).is_some()
+}
+
+/// Fused single-token decode Q8 MoE down + combine + gated shared add +
+/// `hc_inject_bf16` epilogue (`moe_gather_gemv_q8_down_combine_hc_inject_i8`),
+/// bit-identical to `moe_gather_gemv_down_combine` followed by `hc_inject_bf16`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gather_gemv_q8_down_combine_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    h: usize,
+    x: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    shared: Option<(&Tensor, &Tensor)>,
+    hyper: &Tensor,
+    inj: &Tensor,
+    g: usize,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    let k_in = w.in_features();
+    ensure!(indices.dtype() == DType::U32, "indices must be U32");
+    let slots = indices.numel();
+    ensure!(
+        moe_gather_gemv_q8_down_combine_hc_inject_supported(ctx, w, h, x, slots, g),
+        "moe_gather_gemv_q8_down_combine_hc_inject unsupported for k={k_in} h={h} slots={slots} g={g}"
+    );
+    let x_elems = slots.checked_mul(k_in).context("x element count overflow")?;
+    let hyper_elems = g.checked_mul(h).context("hyper element count overflow")?;
+    ensure!(
+        scores.numel() == slots && scores.dtype() == DType::F32,
+        "bad scores"
+    );
+    ensure!(
+        x.numel() == x_elems && x.dtype() == DType::BF16,
+        "x must be BF16 [{slots}, {k_in}]"
+    );
+    ensure!(
+        hyper.numel() == hyper_elems && hyper.dtype() == DType::BF16,
+        "hyper must be BF16 [{g} * {h}]"
+    );
+    ensure!(
+        inj.numel() == g && inj.dtype() == DType::BF16,
+        "inj must be BF16 [{g}]"
+    );
+    if let Some((shared_out, gate)) = shared {
+        ensure!(
+            shared_out.numel() == h && shared_out.dtype() == DType::BF16,
+            "shared_out must be BF16 [{h}]"
+        );
+        ensure!(
+            gate.numel() == 1 && gate.dtype() == DType::F32,
+            "gate must be F32 [1]"
+        );
+    }
+    let (shared_out, gate) = match shared {
+        Some((shared_out, gate)) => (shared_out, gate),
+        None => (x, scores),
+    };
+    crate::kernels::ensure_disjoint_quant(w, hyper, "moe down weight/hyper")?;
+    crate::kernels::ensure_disjoint(x, hyper, "moe input/hyper")?;
+    crate::kernels::ensure_disjoint(indices, hyper, "moe indices/hyper")?;
+    crate::kernels::ensure_disjoint(scores, hyper, "moe scores/hyper")?;
+    crate::kernels::ensure_disjoint(shared_out, hyper, "moe shared_out/hyper")?;
+    crate::kernels::ensure_disjoint(gate, hyper, "moe gate/hyper")?;
+    crate::kernels::ensure_disjoint(inj, hyper, "moe inj/hyper")?;
+    let inv_g = 1.0f32 / g as f32;
+    let k_u32 = u32::try_from(k_in).context("k_in exceeds u32")?;
+    let gs_u32 = u32::try_from(w.group_size).context("group_size exceeds u32")?;
+    let h_u32 = u32::try_from(h).context("h exceeds u32")?;
+    let s_u32 = u32::try_from(slots).context("slots exceeds u32")?;
+    let has_shared_u32 = u32::from(shared.is_some());
+    let g_u32 = u32::try_from(g).context("g exceeds u32")?;
+    let pipeline = ctx.pipeline(
+        "moe_gather_gemv_q8_down_combine_hc_inject_i8",
+        SOURCE,
+        MslVersion::V3_1,
+    )?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            x.binding(),
+            indices.binding(),
+            scores.binding(),
+            shared_out.binding(),
+            gate.binding(),
+            hyper.binding(),
+            inj.binding(),
+        ],
+        &[
+            &k_u32.to_ne_bytes(),
+            &gs_u32.to_ne_bytes(),
+            &h_u32.to_ne_bytes(),
+            &s_u32.to_ne_bytes(),
+            &has_shared_u32.to_ne_bytes(),
+            &g_u32.to_ne_bytes(),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(VULKAN_DOWN_ROWS), 1, 1),
+            threadgroup: (32 * slots.max(1), 1, 1),
         },
     )
 }

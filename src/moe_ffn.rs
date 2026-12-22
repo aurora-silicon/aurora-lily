@@ -1709,6 +1709,33 @@ pub(crate) fn decode_moe(
         )?;
         return Ok(false);
     }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+        && let Some(hc) = io.hc_inject
+        && moe::moe_gather_gemv_q8_down_combine_hc_inject_supported(
+            ctx,
+            down_w,
+            dims.hidden,
+            &ms.act,
+            slots.numel(),
+            hc.g,
+        )
+    {
+        moe::moe_gather_gemv_q8_down_combine_hc_inject(
+            ctx,
+            pass,
+            down_w,
+            dims.hidden,
+            &ms.act,
+            slots,
+            &ms.scores,
+            Some((&ms.shared_out, &ms.shared_gate)),
+            hc.hyper,
+            hc.inj,
+            hc.g,
+        )?;
+        return Ok(true);
+    }
     moe::moe_gather_gemv_down_combine(
         ctx,
         pass,

@@ -591,6 +591,102 @@ fn q8_r4_i8_ok(ctx: &MetalContext, w: &QuantWeights) -> bool {
         && w.in_features().is_multiple_of(512)
 }
 
+/// Whether [`gemv_q8_r4_i8_hc_inject`] can compute `y = w . x` and fuse
+/// `hc_inject_bf16` in place into `hyper[g * n]`.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r4_i8_hc_inject_supported(
+    ctx: &MetalContext,
+    w: &QuantWeights,
+    x: &Tensor,
+    g: usize,
+) -> bool {
+    if !q8_r4_i8_ok(ctx, w) || g == 0 || u32::try_from(g).is_err() {
+        return false;
+    }
+    let Ok((n, k)) = check_quant(w) else {
+        return false;
+    };
+    n > 0
+        && n.checked_add(8).is_some_and(|v| u32::try_from(v).is_ok())
+        && u32::try_from(k).is_ok()
+        && u32::try_from(w.group_size).is_ok()
+        && g.checked_mul(n).is_some()
+        && x.dtype() == DType::BF16
+        && x.numel() == k
+        && x.binding().1.is_multiple_of(4)
+}
+
+/// Single-row shaderInt8 Q8 GEMV with fused `hc_inject_bf16` epilogue,
+/// bit-identical to `gemv_q8_r4_i8_bf16` followed by `hc_inject_bf16`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_r4_i8_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    hyper: &Tensor,
+    inj: &Tensor,
+    g: usize,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    ensure!(
+        gemv_q8_r4_i8_hc_inject_supported(ctx, w, x, g),
+        "gemv_q8_r4_i8_hc_inject unsupported for bits={} k={} n={} g={g}",
+        w.bits,
+        w.in_features(),
+        w.out_features()
+    );
+    let (n, k) = check_quant(w)?;
+    let k_u32 = u32::try_from(k).context("k exceeds u32")?;
+    let gs_u32 = u32::try_from(w.group_size).context("group_size exceeds u32")?;
+    let n_u32 = u32::try_from(n).context("n exceeds u32")?;
+    let g_u32 = u32::try_from(g).context("g exceeds u32")?;
+    let hyper_elems = g.checked_mul(n).context("hyper element count overflow")?;
+    ensure!(
+        hyper.dtype() == DType::BF16 && hyper.numel() == hyper_elems,
+        "hyper must be BF16 [{g} * {n}]"
+    );
+    ensure!(
+        inj.dtype() == DType::BF16 && inj.numel() == g,
+        "inj must be BF16 [{g}]"
+    );
+    crate::kernels::ensure_disjoint_quant(w, hyper, "gemv hc_inject weight/hyper")?;
+    crate::kernels::ensure_disjoint(x, hyper, "gemv hc_inject input/hyper")?;
+    crate::kernels::ensure_disjoint(inj, hyper, "gemv hc_inject inj/hyper")?;
+    let inv_g = 1.0f32 / g as f32;
+    let fn_name = if k == 512 {
+        "gemv_q8_r4_k512_i8_hc_inject"
+    } else {
+        "gemv_q8_r4_i8_hc_inject"
+    };
+    let tg = if k == 512 { 32 } else { 64 };
+    let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            x.binding(),
+            hyper.binding(),
+            inj.binding(),
+        ],
+        &[
+            &k_u32.to_ne_bytes(),
+            &gs_u32.to_ne_bytes(),
+            &n_u32.to_ne_bytes(),
+            &g_u32.to_ne_bytes(),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(8), 1, 1),
+            threadgroup: (tg, 1, 1),
+        },
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn gemv_sets_dispatch(
     ctx: &MetalContext,
