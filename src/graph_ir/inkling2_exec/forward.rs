@@ -712,7 +712,8 @@ impl Inkling2GraphExec {
                             && lc.ctrl[j].forget.ty == ctrl_ty
                     });
                 let rank = self.cfg.loop_gate_rank;
-                if rows <= 8
+                if rows > 4
+                    && rows <= 8
                     && all_fused
                     && ctx.matrix_units()
                     && ik::ctrl_full3_norm_supported(ctx, h, rank).is_some()
@@ -1934,7 +1935,8 @@ impl Inkling2GraphExec {
 
             let (ffn_off, ffn_n_states) = plan.ffn_ptrs;
             let ffn_ptrs = sc.ptrs_table.view(ffn_off, &[32])?;
-            let ffn_mix_ctrl_fused = if has_msg && rows <= 8 && ctx.matrix_units() {
+            let ffn_mix_ctrl_fused =
+                if has_msg && rows > 4 && rows <= 8 && ctx.matrix_units() {
                 layer.loop_core.as_ref().is_some_and(|lc| {
                     let ty = lc.ctrl[3].down.ty;
                     matches!(ty, GgmlType::F32 | GgmlType::Bf16)
@@ -2010,7 +2012,8 @@ impl Inkling2GraphExec {
                 let msg_ffn = sc.msg_out.view(3 * row_elems, &[rows, h])?;
                 let rank = self.cfg.loop_gate_rank;
                 let ffn_ctrl_ty = lc.ctrl[3].down.ty;
-                if rows <= 8
+                if rows > 4
+                    && rows <= 8
                     && ctx.matrix_units()
                     && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
                     && lc.ctrl[3].gain.ty == ffn_ctrl_ty
