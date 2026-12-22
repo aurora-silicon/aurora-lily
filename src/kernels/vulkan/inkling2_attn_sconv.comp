@@ -1340,27 +1340,90 @@ void main() {
 // Params: 6 rows, 7 C, 8 n_conv, 9 n_heads, 10 has_res.
 #ifdef KERNEL_inkling2_sconv_prefill
 void main() {
-    const uint c = gl_GlobalInvocationID.x;
     const uint r = gl_WorkGroupID.y;
     const uint C = arg_u32(7);
-    if (c >= C) return;
     const uint n_conv = arg_u32(8);
     const uint n_heads = arg_u32(9);
     const uint has_res = arg_u32(10);
     const uint hist_len = n_conv - 1u;
 
     const uint64_t x_buf = arg(0);
-    const uint64_t w_buf = arg(1) + uint64_t(c) * uint64_t(n_conv) * 4u;
+    const uint64_t w_base = arg(1);
     const uint64_t d_buf = arg(2);
     const uint64_t h_buf = arg(3);
+    const uint64_t y_buf = arg(4);
+    const uint64_t res_buf = arg(5);
+    const float scale = inversesqrt(float(((n_heads > 0u ? 2u : 1u) * n_conv) + 1u));
+
+    const bool vec4_ok = ((C & 3u) == 0u)
+        && (n_heads == 0u || (((C / n_heads) & 3u) == 0u))
+        && (((uint(x_buf) | uint(h_buf) | uint(y_buf)) & 15u) == 0u)
+        && (has_res == 0u || (uint(res_buf) & 15u) == 0u);
+    if (vec4_ok) {
+        const uint tid = gl_LocalInvocationIndex;
+        if (tid >= 64u) return;
+        const uint c0 = gl_WorkGroupID.x * 256u + tid * 4u;
+        if (c0 >= C) return;
+
+        const uint C4 = C >> 2u;
+        const uint c4 = c0 >> 2u;
+        vec4 ring[8];
+        if (r < hist_len) {
+            const uint h_taps = hist_len - r;
+            for (uint k = 0u; k < h_taps; k++) {
+                ring[k] = F32x4(h_buf).v[(k + r) * C4 + c4];
+            }
+            for (uint k = h_taps; k < n_conv; k++) {
+                ring[k] = F32x4(x_buf).v[(r + k - hist_len) * C4 + c4];
+            }
+        } else {
+            const uint r_base = (r - hist_len) * C4 + c4;
+            for (uint k = 0u; k < n_conv; k++) {
+                ring[k] = F32x4(x_buf).v[r_base + k * C4];
+            }
+        }
+
+        const vec4 xr = ring[hist_len];
+        vec4 acc = vec4(0.0);
+        const uint64_t w0 = w_base + uint64_t(c0 + 0u) * uint64_t(n_conv) * 4u;
+        const uint64_t w1 = w_base + uint64_t(c0 + 1u) * uint64_t(n_conv) * 4u;
+        const uint64_t w2 = w_base + uint64_t(c0 + 2u) * uint64_t(n_conv) * 4u;
+        const uint64_t w3 = w_base + uint64_t(c0 + 3u) * uint64_t(n_conv) * 4u;
+        for (uint k = 0u; k < n_conv; k++) {
+            const vec4 wv = vec4(F32(w0).v[k], F32(w1).v[k], F32(w2).v[k], F32(w3).v[k]);
+            acc += ring[k] * wv;
+        }
+        if (n_heads > 0u) {
+            const uint head = c0 / (C / n_heads);
+            const uint64_t d_off = (uint64_t(r) * uint64_t(n_heads) + uint64_t(head)) * uint64_t(n_conv) * 4u;
+            for (uint lag = 0u; lag < n_conv; lag++) {
+                acc += ring[n_conv - 1u - lag] * F32(d_buf + d_off).v[lag];
+            }
+        }
+        vec4 out_v = (xr + acc) * scale;
+        const uint y_idx = r * C4 + c4;
+        if (has_res != 0u) out_v += F32x4(res_buf).v[y_idx];
+        F32x4(y_buf).v[y_idx] = out_v;
+        return;
+    }
+
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= C) return;
+    const uint64_t w_buf = w_base + uint64_t(c) * uint64_t(n_conv) * 4u;
 
     float ring[8];
-    for (uint k = 0u; k < n_conv; k++) {
-        const int src_r = int(r) + int(k) - int(hist_len);
-        if (src_r < 0) {
+    if (r < hist_len) {
+        const uint h_taps = hist_len - r;
+        for (uint k = 0u; k < h_taps; k++) {
             ring[k] = F32(h_buf).v[(k + r) * C + c];
-        } else {
-            ring[k] = F32(x_buf).v[uint(src_r) * C + c];
+        }
+        for (uint k = h_taps; k < n_conv; k++) {
+            ring[k] = F32(x_buf).v[(r + k - hist_len) * C + c];
+        }
+    } else {
+        const uint r_base = (r - hist_len) * C + c;
+        for (uint k = 0u; k < n_conv; k++) {
+            ring[k] = F32(x_buf).v[r_base + k * C];
         }
     }
     const float xr = ring[hist_len];
@@ -1375,10 +1438,9 @@ void main() {
             acc += ring[n_conv - 1u - lag] * F32(d_buf + d_off).v[lag];
         }
     }
-    const float scale = inversesqrt(float(((n_heads > 0u ? 2u : 1u) * n_conv) + 1u));
     float out_v = (xr + acc) * scale;
-    if (has_res != 0u) out_v += F32(arg(5)).v[r * C + c];
-    F32(arg(4)).v[r * C + c] = out_v;
+    if (has_res != 0u) out_v += F32(res_buf).v[r * C + c];
+    F32(y_buf).v[r * C + c] = out_v;
 }
 #endif
 

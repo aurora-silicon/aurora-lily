@@ -1359,7 +1359,7 @@ impl Inkling2GraphExec {
                 self.cfg.rel_len == 16 && layer.attn_rel_bias.ty == GgmlType::F32;
             let fused = |sub: usize| {
                 can_fuse
-                    && if sub <= ATTN_SPLIT_MAX_ROWS { mu || m8 } else { m8_prefill }
+                    && (mu || if sub <= ATTN_SPLIT_MAX_ROWS { m8 } else { m8_prefill })
             };
             let extent = |pos: usize, sub: usize| {
                 if layer.is_swa
@@ -1655,6 +1655,62 @@ impl Inkling2GraphExec {
                             la,
                         )?;
                     }
+                } else if mu && can_fuse {
+                    ensure!(
+                        slot_cache.k.dtype() == DType::F16
+                            && slot_cache.v.dtype() == DType::F16,
+                        "inkling2_attn_mu_rel_f32 requires F16 KV cache"
+                    );
+                    ensure!(
+                        nh.is_multiple_of(nkv),
+                        "inkling2_attn_mu_rel_f32 H={nh} kvh={nkv}"
+                    );
+                    let g = nh / nkv;
+                    let p = ctx.pipeline(
+                        "inkling2_attn_mu_rel_f32",
+                        "",
+                        crate::metal::MslVersion::V3_1,
+                    )?;
+                    cp.dispatch_at(
+                        &p,
+                        &[
+                            q_sub.binding(),
+                            slot_cache.k.binding(),
+                            slot_cache.v.binding(),
+                            r_sub.binding(),
+                            sinks_sub.binding(),
+                            ao_sub.binding(),
+                            gate_sub.binding(),
+                            layer.attn_q_clip.binding(),
+                            r_sub.binding(),
+                            layer.attn_rel_bias.t.binding(),
+                            layer.attn_rel_clip.binding(),
+                        ],
+                        &[
+                            &crate::kernels::u32_bytes(nh),
+                            &crate::kernels::u32_bytes(nkv),
+                            &crate::kernels::u32_bytes(sub_pos0),
+                            &crate::kernels::u32_bytes(slot_cache.slots),
+                            &crate::kernels::u32_bytes(usize::from(layer.is_swa)),
+                            &crate::kernels::u32_bytes(self.cfg.window),
+                            &crate::kernels::u32_bytes(active_ext),
+                            &crate::kernels::u32_bytes(sub),
+                            &crate::kernels::u32_bytes(1),
+                            &crate::kernels::u32_bytes(1),
+                            &crate::kernels::f32_bytes(self.cfg.qk_clip),
+                            &crate::kernels::u32_bytes(lf),
+                            &crate::kernels::f32_bytes(la),
+                            &crate::kernels::u32_bytes(0),
+                            &crate::kernels::f32_bytes(self.cfg.rel_clip),
+                            &crate::kernels::u32_bytes(usize::from(
+                                ao_sub.dtype() == DType::BF16,
+                            )),
+                        ],
+                        crate::metal::Grid::Threadgroups {
+                            groups: ((sub * g).div_ceil(16), nkv, 1),
+                            threadgroup: (128, 1, 1),
+                        },
+                    )?;
                 } else if mu {
                     let table = table.as_deref().context(
                         "rel_table scratch missing for matrix-unit prefill attention",

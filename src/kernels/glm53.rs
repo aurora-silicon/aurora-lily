@@ -5472,7 +5472,19 @@ fn kda_wy(
         Grid::Threadgroups { groups: (chunks, p.heads, 1), threadgroup: (128, 1, 1) },
     )?;
     pass.memory_barrier()?;
-    let scan = ctx.pipeline("glm53_kda_chunk_scan", SOURCE, MslVersion::V3_1)?;
+    let use_nax = ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 128
+        && KDA_CHUNK.is_multiple_of(16)
+        && [x.q, x.k, x.v, x.gate, scratch, state, out]
+            .iter()
+            .all(|t| aligned_offset(t, 16));
+    const _: () = assert!(KDA_CHUNK == 32);
+    let (scan_name, scan_groups) = if use_nax {
+        ("glm53_kda_chunk_scan_nax", 8)
+    } else {
+        ("glm53_kda_chunk_scan", 4)
+    };
+    let scan = ctx.pipeline(scan_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &scan,
         &[
@@ -5485,7 +5497,10 @@ fn kda_wy(
             out.binding(),
         ],
         &[&u32_bytes(p.heads), &u32_bytes(rows)],
-        Grid::Threadgroups { groups: (4, p.heads, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups {
+            groups: (scan_groups, p.heads, 1),
+            threadgroup: (128, 1, 1),
+        },
     )?;
     pass.memory_barrier()?;
     kda_output(ctx, pass, p, x, out, rows)
