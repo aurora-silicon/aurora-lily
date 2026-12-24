@@ -5,6 +5,8 @@
 #define LILY_BF16_BITS
 #define LILY_PRECISE_ISOLATED
 #include "common.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer U8RO { uint8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32x4RO { vec4 v[]; };
 #define ROW (gl_WorkGroupID.x * 4u + gl_SubgroupID)
 #define LANE gl_SubgroupInvocationID
 #define TID gl_LocalInvocationIndex
@@ -54,25 +56,26 @@ void main() {
     uint64_t weights = arg(1 + part), dst = arg(7 + part);
 #if GDP_ROWS == 1
     float acc = 0;
-    // Keep the same loop as nano_linear. Unrolling the constant trip count
-    // changed low bits on M5 for two-row verification (2026-12-17).
-    [[dont_unroll]] for (uint j = LANE; j < 768; j += 32) {
-        uvec2 w = U32x2(weights).v[row * 768 + j];
-        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
-        acc += dot(v, F32x4(arg(0)).v[j]);
+    // Keep the same 8-element U32x4RO loop as nano_linear so decode and
+    // verification stay bit-identical while using 16-byte readonly loads.
+    [[dont_unroll]] for (uint j = LANE; j < 384u; j += 32u) {
+        uvec4 w = U32x4RO(weights).v[row * 384u + j];
+        vec4 va = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+        vec4 vb = uintBitsToFloat(uvec4(w.z << 16, w.z & 0xffff0000u, w.w << 16, w.w & 0xffff0000u));
+        acc += dot(va, F32x4RO(arg(0)).v[2u * j]) + dot(vb, F32x4RO(arg(0)).v[2u * j + 1u]);
     }
     float y = subgroupAdd(acc);
     if (LANE == 0) F32(dst).v[row] = y;
 #else
     float acc[GDP_ROWS];
     for (uint r = 0; r < GDP_ROWS; r++) acc[r] = 0;
-    // Keep the same loop as nano_linear. Unrolling the constant trip count
-    // changed low bits on M5 for two-row verification (2026-12-17).
-    [[dont_unroll]] for (uint j = LANE; j < 768; j += 32) {
-        uvec2 w = U32x2(weights).v[row * 768 + j];
-        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+    [[dont_unroll]] for (uint j = LANE; j < 384u; j += 32u) {
+        uvec4 w = U32x4RO(weights).v[row * 384u + j];
+        vec4 va = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+        vec4 vb = uintBitsToFloat(uvec4(w.z << 16, w.z & 0xffff0000u, w.w << 16, w.w & 0xffff0000u));
         [[unroll]] for (uint r = 0; r < GDP_ROWS; r++)
-            acc[r] += dot(v, F32x4(arg(0)).v[r * 768 + j]);
+            acc[r] += dot(va, F32x4RO(arg(0)).v[r * 768u + 2u * j])
+                    + dot(vb, F32x4RO(arg(0)).v[r * 768u + 2u * j + 1u]);
     }
     [[unroll]] for (uint r = 0; r < GDP_ROWS; r++) {
         float y = subgroupAdd(acc[r]);
@@ -103,28 +106,33 @@ void main() {
     else if (row < 18504u) { part = 4u; row -= 18432u; }
     else                   { part = 5u; row -= 18504u; }
     uint64_t weights = arg(1u + part), dst = arg(7u + part);
-    uint base0 = row * 768u;
+    uint base0 = row * 384u;
     float acc0 = 0.0, acc1 = 0.0;
 #if GDP_DECODE_R == 4
     float acc2 = 0.0, acc3 = 0.0;
 #endif
-    [[dont_unroll]] for (uint j = LANE; j < 768u; j += 32u) {
-        uvec2 w0 = U32x2(weights).v[base0 + j];
-        uvec2 w1 = U32x2(weights).v[base0 + 768u + j];
+    [[dont_unroll]] for (uint j = LANE; j < 384u; j += 32u) {
+        uvec4 w0 = U32x4RO(weights).v[base0 + j];
+        uvec4 w1 = U32x4RO(weights).v[base0 + 384u + j];
 #if GDP_DECODE_R == 4
-        uvec2 w2 = U32x2(weights).v[base0 + 1536u + j];
-        uvec2 w3 = U32x2(weights).v[base0 + 2304u + j];
+        uvec4 w2 = U32x4RO(weights).v[base0 + 768u + j];
+        uvec4 w3 = U32x4RO(weights).v[base0 + 1152u + j];
 #endif
-        vec4 x = F32x4(arg(0)).v[j];
-        vec4 v0 = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
-        vec4 v1 = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
-        acc0 += dot(v0, x);
-        acc1 += dot(v1, x);
+        vec4 xa = F32x4RO(arg(0)).v[2u * j];
+        vec4 xb = F32x4RO(arg(0)).v[2u * j + 1u];
+        vec4 v0a = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
+        vec4 v0b = uintBitsToFloat(uvec4(w0.z << 16, w0.z & 0xffff0000u, w0.w << 16, w0.w & 0xffff0000u));
+        vec4 v1a = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
+        vec4 v1b = uintBitsToFloat(uvec4(w1.z << 16, w1.z & 0xffff0000u, w1.w << 16, w1.w & 0xffff0000u));
+        acc0 += dot(v0a, xa) + dot(v0b, xb);
+        acc1 += dot(v1a, xa) + dot(v1b, xb);
 #if GDP_DECODE_R == 4
-        vec4 v2 = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
-        vec4 v3 = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
-        acc2 += dot(v2, x);
-        acc3 += dot(v3, x);
+        vec4 v2a = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
+        vec4 v2b = uintBitsToFloat(uvec4(w2.z << 16, w2.z & 0xffff0000u, w2.w << 16, w2.w & 0xffff0000u));
+        vec4 v3a = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
+        vec4 v3b = uintBitsToFloat(uvec4(w3.z << 16, w3.z & 0xffff0000u, w3.w << 16, w3.w & 0xffff0000u));
+        acc2 += dot(v2a, xa) + dot(v2b, xb);
+        acc3 += dot(v3a, xa) + dot(v3b, xb);
 #endif
     }
     float y0 = subgroupAdd(acc0);
@@ -170,12 +178,26 @@ void main() {
     float acc[BATCH];
     for (uint r = 0; r < BATCH; r++)
         acc[r] = 0;
-    for (uint j = LANE; j < k / 4; j += 32) {
-        uvec2 w = U32x2(arg(0)).v[row * (k / 4) + j];
-        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
-        [[unroll]] for (uint r = 0; r < BATCH; r++) {
-            uint base = min(first + r, rows - 1) * (k / 4);
-            acc[r] += dot(v, F32x4(arg(1)).v[base + j]);
+    if ((k & 7u) == 0u) {
+        uint k8 = k / 8u, k4 = k / 4u;
+        for (uint j = LANE; j < k8; j += 32u) {
+            uvec4 w = U32x4RO(arg(0)).v[row * k8 + j];
+            vec4 va = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+            vec4 vb = uintBitsToFloat(uvec4(w.z << 16, w.z & 0xffff0000u, w.w << 16, w.w & 0xffff0000u));
+            [[unroll]] for (uint r = 0; r < BATCH; r++) {
+                uint base = min(first + r, rows - 1u) * k4;
+                acc[r] += dot(va, F32x4RO(arg(1)).v[base + 2u * j])
+                        + dot(vb, F32x4RO(arg(1)).v[base + 2u * j + 1u]);
+            }
+        }
+    } else {
+        for (uint j = LANE; j < k / 4; j += 32) {
+            uvec2 w = U32x2RO(arg(0)).v[row * (k / 4) + j];
+            vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+            [[unroll]] for (uint r = 0; r < BATCH; r++) {
+                uint base = min(first + r, rows - 1) * (k / 4);
+                acc[r] += dot(v, F32x4RO(arg(1)).v[base + j]);
+            }
         }
     }
     [[unroll]] for (uint r = 0; r < BATCH; r++) {
@@ -191,10 +213,20 @@ void main() {
 void main() {
     uint row = ROW + gl_WorkGroupID.y * 131072u, k = arg_u32_ro(3);
     float acc = 0;
-    for (uint j = LANE; j < k / 4; j += 32) {
-        uvec2 w = U32x2(arg(0)).v[row * (k / 4) + j];
-        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
-        acc += dot(v, F32x4(arg(1)).v[j]);
+    if ((k & 7u) == 0u) {
+        uint k8 = k / 8u;
+        for (uint j = LANE; j < k8; j += 32u) {
+            uvec4 w = U32x4RO(arg(0)).v[row * k8 + j];
+            vec4 va = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+            vec4 vb = uintBitsToFloat(uvec4(w.z << 16, w.z & 0xffff0000u, w.w << 16, w.w & 0xffff0000u));
+            acc += dot(va, F32x4RO(arg(1)).v[2u * j]) + dot(vb, F32x4RO(arg(1)).v[2u * j + 1u]);
+        }
+    } else {
+        for (uint j = LANE; j < k / 4; j += 32) {
+            uvec2 w = U32x2RO(arg(0)).v[row * (k / 4) + j];
+            vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+            acc += dot(v, F32x4RO(arg(1)).v[j]);
+        }
     }
     acc = subgroupAdd(acc);
     if (LANE == 0)
@@ -204,8 +236,8 @@ void main() {
 
 // Multi-row decode linear projection: one input vector, R output rows per
 // subgroup. Param 5 is `n` (total output rows); tail rows past n-1 are
-// clamped for safe loads and skipped on store. Keep the exact loop order and
-// dot(v, x) + subgroupAdd reduction for bit-exact parity with nano_linear.
+// clamped for safe loads and skipped on store. Uses 16-byte U32x4RO loads
+// when k % 8 == 0, matching nano_linear bit-for-bit.
 #if defined(KERNEL_nano_linear_r2)
 #define LINEAR_DECODE_R 2
 #elif defined(KERNEL_nano_linear_r4)
@@ -213,36 +245,71 @@ void main() {
 #endif
 #ifdef LINEAR_DECODE_R
 void main() {
-    uint k = arg_u32_ro(3), n = arg_u32_ro(5), k4 = k / 4u;
+    uint k = arg_u32_ro(3), n = arg_u32_ro(5);
     uint row0 = ROW * uint(LINEAR_DECODE_R) + gl_WorkGroupID.y * 131072u;
-    uint r0 = min(row0, n - 1u) * k4;
-    uint r1 = min(row0 + 1u, n - 1u) * k4;
-#if LINEAR_DECODE_R == 4
-    uint r2 = min(row0 + 2u, n - 1u) * k4;
-    uint r3 = min(row0 + 3u, n - 1u) * k4;
-#endif
     float acc0 = 0.0, acc1 = 0.0;
 #if LINEAR_DECODE_R == 4
     float acc2 = 0.0, acc3 = 0.0;
 #endif
-    for (uint j = LANE; j < k4; j += 32u) {
-        uvec2 w0 = U32x2(arg(0)).v[r0 + j];
-        uvec2 w1 = U32x2(arg(0)).v[r1 + j];
+    if ((k & 7u) == 0u) {
+        uint k8 = k / 8u;
+        uint r0 = min(row0, n - 1u) * k8;
+        uint r1 = min(row0 + 1u, n - 1u) * k8;
 #if LINEAR_DECODE_R == 4
-        uvec2 w2 = U32x2(arg(0)).v[r2 + j];
-        uvec2 w3 = U32x2(arg(0)).v[r3 + j];
+        uint r2 = min(row0 + 2u, n - 1u) * k8;
+        uint r3 = min(row0 + 3u, n - 1u) * k8;
 #endif
-        vec4 x = F32x4(arg(1)).v[j];
-        vec4 v0 = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
-        vec4 v1 = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
-        acc0 += dot(v0, x);
-        acc1 += dot(v1, x);
+        for (uint j = LANE; j < k8; j += 32u) {
+            uvec4 w0 = U32x4RO(arg(0)).v[r0 + j];
+            uvec4 w1 = U32x4RO(arg(0)).v[r1 + j];
 #if LINEAR_DECODE_R == 4
-        vec4 v2 = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
-        vec4 v3 = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
-        acc2 += dot(v2, x);
-        acc3 += dot(v3, x);
+            uvec4 w2 = U32x4RO(arg(0)).v[r2 + j];
+            uvec4 w3 = U32x4RO(arg(0)).v[r3 + j];
 #endif
+            vec4 xa = F32x4RO(arg(1)).v[2u * j];
+            vec4 xb = F32x4RO(arg(1)).v[2u * j + 1u];
+            vec4 v0a = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
+            vec4 v0b = uintBitsToFloat(uvec4(w0.z << 16, w0.z & 0xffff0000u, w0.w << 16, w0.w & 0xffff0000u));
+            vec4 v1a = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
+            vec4 v1b = uintBitsToFloat(uvec4(w1.z << 16, w1.z & 0xffff0000u, w1.w << 16, w1.w & 0xffff0000u));
+            acc0 += dot(v0a, xa) + dot(v0b, xb);
+            acc1 += dot(v1a, xa) + dot(v1b, xb);
+#if LINEAR_DECODE_R == 4
+            vec4 v2a = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
+            vec4 v2b = uintBitsToFloat(uvec4(w2.z << 16, w2.z & 0xffff0000u, w2.w << 16, w2.w & 0xffff0000u));
+            vec4 v3a = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
+            vec4 v3b = uintBitsToFloat(uvec4(w3.z << 16, w3.z & 0xffff0000u, w3.w << 16, w3.w & 0xffff0000u));
+            acc2 += dot(v2a, xa) + dot(v2b, xb);
+            acc3 += dot(v3a, xa) + dot(v3b, xb);
+#endif
+        }
+    } else {
+        uint k4 = k / 4u;
+        uint r0 = min(row0, n - 1u) * k4;
+        uint r1 = min(row0 + 1u, n - 1u) * k4;
+#if LINEAR_DECODE_R == 4
+        uint r2 = min(row0 + 2u, n - 1u) * k4;
+        uint r3 = min(row0 + 3u, n - 1u) * k4;
+#endif
+        for (uint j = LANE; j < k4; j += 32u) {
+            uvec2 w0 = U32x2RO(arg(0)).v[r0 + j];
+            uvec2 w1 = U32x2RO(arg(0)).v[r1 + j];
+#if LINEAR_DECODE_R == 4
+            uvec2 w2 = U32x2RO(arg(0)).v[r2 + j];
+            uvec2 w3 = U32x2RO(arg(0)).v[r3 + j];
+#endif
+            vec4 x = F32x4RO(arg(1)).v[j];
+            vec4 v0 = uintBitsToFloat(uvec4(w0.x << 16, w0.x & 0xffff0000u, w0.y << 16, w0.y & 0xffff0000u));
+            vec4 v1 = uintBitsToFloat(uvec4(w1.x << 16, w1.x & 0xffff0000u, w1.y << 16, w1.y & 0xffff0000u));
+            acc0 += dot(v0, x);
+            acc1 += dot(v1, x);
+#if LINEAR_DECODE_R == 4
+            vec4 v2 = uintBitsToFloat(uvec4(w2.x << 16, w2.x & 0xffff0000u, w2.y << 16, w2.y & 0xffff0000u));
+            vec4 v3 = uintBitsToFloat(uvec4(w3.x << 16, w3.x & 0xffff0000u, w3.y << 16, w3.y & 0xffff0000u));
+            acc2 += dot(v2, x);
+            acc3 += dot(v3, x);
+#endif
+        }
     }
     bool act = arg_u32_ro(4) != 0u;
     float y0 = subgroupAdd(acc0);
@@ -520,7 +587,7 @@ void main() {
     sh_pairs[TID + 128u] = e2m1_pair(TID + 128u);
     barrier();
     uint slot = TOKEN * 10u + gl_WorkGroupID.y, k = arg_u32_ro(5);
-    uint expert = U32(arg(2)).v[slot];
+    uint expert = U32RO(arg(2)).v[slot];
     bool up = k == 768u;
     uint row0 = ROW * uint(EXPERT_R), n = up ? 4096u : 768u;
     uint stride = k / 8u, s_stride = stride / 4u;
@@ -534,33 +601,90 @@ void main() {
 #if EXPERT_R == 4
     float acc2 = 0.0, acc3 = 0.0;
 #endif
-    for (uint i = LANE; i < stride; i += 32u) {
-        uint w0 = U32(arg(0)).v[base0 + i];
+    if (!up) {
+        // k == 4096: 128 MXFP4 blocks (4 * 32 lanes) — load one full 16-byte
+        // uvec4 block + one U8RO scale byte per lane (4x fewer weight & scale
+        // loads and 4x fewer scale multiplies).
+        uint base4 = (expert * n + row0) * s_stride;
+        for (uint b = LANE; b < s_stride; b += 32u) {
+            uvec4 w0 = U32x4RO(arg(0)).v[base4 + b];
 #if EXPERT_R >= 2
-        uint w1 = U32(arg(0)).v[base0 + stride + i];
+            uvec4 w1 = U32x4RO(arg(0)).v[base4 + s_stride + b];
 #endif
 #if EXPERT_R == 4
-        uint w2 = U32(arg(0)).v[base0 + 2u * stride + i];
-        uint w3 = U32(arg(0)).v[base0 + 3u * stride + i];
+            uvec4 w2 = U32x4RO(arg(0)).v[base4 + 2u * s_stride + b];
+            uvec4 w3 = U32x4RO(arg(0)).v[base4 + 3u * s_stride + b];
 #endif
-        uint e0 = uint(U8(arg(1)).v[sbase0 + (i >> 2u)]);
+            float sc0 = uintBitsToFloat(uint(U8RO(arg(1)).v[sbase0 + b]) << 23u);
 #if EXPERT_R >= 2
-        uint e1 = uint(U8(arg(1)).v[sbase0 + s_stride + (i >> 2u)]);
+            float sc1 = uintBitsToFloat(uint(U8RO(arg(1)).v[sbase0 + s_stride + b]) << 23u);
 #endif
 #if EXPERT_R == 4
-        uint e2 = uint(U8(arg(1)).v[sbase0 + 2u * s_stride + (i >> 2u)]);
-        uint e3 = uint(U8(arg(1)).v[sbase0 + 3u * s_stride + (i >> 2u)]);
+            float sc2 = uintBitsToFloat(uint(U8RO(arg(1)).v[sbase0 + 2u * s_stride + b]) << 23u);
+            float sc3 = uintBitsToFloat(uint(U8RO(arg(1)).v[sbase0 + 3u * s_stride + b]) << 23u);
 #endif
-        vec4 x0 = F32x4(arg(3)).v[input_base + 2u * i];
-        vec4 x1 = F32x4(arg(3)).v[input_base + 2u * i + 1u];
-        acc0 += uintBitsToFloat(e0 << 23) * (dot(fp4x4(w0), x0) + dot(fp4x4(w0 >> 16u), x1));
+            float d0 = 0.0;
 #if EXPERT_R >= 2
-        acc1 += uintBitsToFloat(e1 << 23) * (dot(fp4x4(w1), x0) + dot(fp4x4(w1 >> 16u), x1));
+            float d1 = 0.0;
 #endif
 #if EXPERT_R == 4
-        acc2 += uintBitsToFloat(e2 << 23) * (dot(fp4x4(w2), x0) + dot(fp4x4(w2 >> 16u), x1));
-        acc3 += uintBitsToFloat(e3 << 23) * (dot(fp4x4(w3), x0) + dot(fp4x4(w3 >> 16u), x1));
+            float d2 = 0.0, d3 = 0.0;
 #endif
+            uint xb = input_base + b * 8u;
+            [[unroll]] for (uint q = 0u; q < 4u; q++) {
+                vec4 x0 = F32x4RO(arg(3)).v[xb + 2u * q];
+                vec4 x1 = F32x4RO(arg(3)).v[xb + 2u * q + 1u];
+                uint u0 = w0[q];
+                d0 += dot(fp4x4(u0), x0) + dot(fp4x4(u0 >> 16u), x1);
+#if EXPERT_R >= 2
+                uint u1 = w1[q];
+                d1 += dot(fp4x4(u1), x0) + dot(fp4x4(u1 >> 16u), x1);
+#endif
+#if EXPERT_R == 4
+                uint u2 = w2[q];
+                uint u3 = w3[q];
+                d2 += dot(fp4x4(u2), x0) + dot(fp4x4(u2 >> 16u), x1);
+                d3 += dot(fp4x4(u3), x0) + dot(fp4x4(u3 >> 16u), x1);
+#endif
+            }
+            acc0 += sc0 * d0;
+#if EXPERT_R >= 2
+            acc1 += sc1 * d1;
+#endif
+#if EXPERT_R == 4
+            acc2 += sc2 * d2;
+            acc3 += sc3 * d3;
+#endif
+        }
+    } else {
+        for (uint i = LANE; i < stride; i += 32u) {
+            uint w0 = U32RO(arg(0)).v[base0 + i];
+#if EXPERT_R >= 2
+            uint w1 = U32RO(arg(0)).v[base0 + stride + i];
+#endif
+#if EXPERT_R == 4
+            uint w2 = U32RO(arg(0)).v[base0 + 2u * stride + i];
+            uint w3 = U32RO(arg(0)).v[base0 + 3u * stride + i];
+#endif
+            uint e0 = uint(U8RO(arg(1)).v[sbase0 + (i >> 2u)]);
+#if EXPERT_R >= 2
+            uint e1 = uint(U8RO(arg(1)).v[sbase0 + s_stride + (i >> 2u)]);
+#endif
+#if EXPERT_R == 4
+            uint e2 = uint(U8RO(arg(1)).v[sbase0 + 2u * s_stride + (i >> 2u)]);
+            uint e3 = uint(U8RO(arg(1)).v[sbase0 + 3u * s_stride + (i >> 2u)]);
+#endif
+            vec4 x0 = F32x4RO(arg(3)).v[input_base + 2u * i];
+            vec4 x1 = F32x4RO(arg(3)).v[input_base + 2u * i + 1u];
+            acc0 += uintBitsToFloat(e0 << 23) * (dot(fp4x4(w0), x0) + dot(fp4x4(w0 >> 16u), x1));
+#if EXPERT_R >= 2
+            acc1 += uintBitsToFloat(e1 << 23) * (dot(fp4x4(w1), x0) + dot(fp4x4(w1 >> 16u), x1));
+#endif
+#if EXPERT_R == 4
+            acc2 += uintBitsToFloat(e2 << 23) * (dot(fp4x4(w2), x0) + dot(fp4x4(w2 >> 16u), x1));
+            acc3 += uintBitsToFloat(e3 << 23) * (dot(fp4x4(w3), x0) + dot(fp4x4(w3 >> 16u), x1));
+#endif
+        }
     }
     acc0 = subgroupAdd(acc0);
 #if EXPERT_R >= 2

@@ -1330,42 +1330,43 @@ float gu_dot_task(uint64_t row, uint t, in vec4 xv[8], float xsum_in) {
 
 #if defined(KERNEL_inkling2_moe_gu_situ_nvfp4)
 void main() {
-    // 16 pairs/sg (2 lanes/pair) x 2 subgroups (64 threads/WG) = 32 pairs/WG:
-    // 2x grid occupancy (288 WGs at ff=1152, k=8) + single-pass gate+up over full
-    // 64-element NVFP4 blocks (1x X load, 36/2 = 18 exact waves).
-    const uint pair_in_sg = gl_SubgroupInvocationID >> 1u;
-    const uint lane_t = gl_SubgroupInvocationID & 1u;
-    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupID * 16u + pair_in_sg;
+    // 8 pairs/sg (4 lanes/pair) x 2 subgroups (64 threads/WG) = 16 pairs/WG:
+    // 2x grid occupancy (576 WGs = 1,152 SGs = 14.4 SGs/core on 80-core M5 Ultra
+    // at ff=1152, k=8) + single-pass fused gate+up via i2_nvfp4_dot64_pair
+    // (halving X loads; 36/4 = 9 exact waves at KK=2304).
+    const uint pair_in_sg = gl_SubgroupInvocationID >> 2u;
+    const uint lane_t = gl_SubgroupInvocationID & 3u;
+    const uint j = gl_WorkGroupID.x * 16u + gl_SubgroupID * 8u + pair_in_sg;
     const uint rk = gl_WorkGroupID.y;
-    const uint ff = arg_u32(5);
+    const uint ff = arg_u32_ro(5);
     if (j >= ff) return;
-    const uint KK = arg_u32(6);
-    const uint row_bytes = arg_u32(7);
-    const uint K_exp = arg_u32(8);
+    const uint KK = arg_u32_ro(6);
+    const uint row_bytes = arg_u32_ro(7);
+    const uint K_exp = arg_u32_ro(8);
     const uint x_idx = rk / K_exp;
     const uint64_t x_row = arg(0) + uint64_t(x_idx) * uint64_t(KK) * 4u;
 
-    const uint e = U32(arg(2)).v[rk];
+    const uint e = U32RO(arg(2)).v[rk];
     const uint64_t w_exp = arg(1) + uint64_t(e) * uint64_t(2u * ff) * uint64_t(row_bytes);
     const uint64_t w_g = w_exp + uint64_t(j) * uint64_t(row_bytes);
     const uint64_t w_u = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
     const uint n_blks64 = KK >> 6u;
 
     float ag = 0.0;
-    for (uint b = lane_t; b < n_blks64; b += 2u) {
-        i2_nvfp4_dot64_single(w_g + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, ag);
-    }
-    ag += subgroupShuffleXor(ag, 1u);
     float au = 0.0;
-    for (uint b = lane_t; b < n_blks64; b += 2u) {
-        i2_nvfp4_dot64_single(w_u + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, au);
+    for (uint b = lane_t; b < n_blks64; b += 4u) {
+        const uint64_t wb = uint64_t(b) * 36u;
+        i2_nvfp4_dot64_pair(w_g + wb, w_u + wb, x_row + uint64_t(b) * 256u, ag, au);
     }
+    ag += subgroupShuffleXor(ag, 2u);
+    ag += subgroupShuffleXor(ag, 1u);
+    au += subgroupShuffleXor(au, 2u);
     au += subgroupShuffleXor(au, 1u);
     if (lane_t == 0u) {
-        const float beta = arg_f32(10);
-        const float lb = arg_f32(11);
-        const uint sm = arg_u32(9);
-        const float sc = sm == 2u ? F32(arg(3)).v[rk] : (sm != 0u ? F32(arg(3)).v[e] : 1.0);
+        const float beta = arg_f32_ro(10);
+        const float lb = arg_f32_ro(11);
+        const uint sm = arg_u32_ro(9);
+        const float sc = sm == 2u ? F32RO(arg(3)).v[rk] : (sm != 0u ? F32RO(arg(3)).v[e] : 1.0);
         const float g0 = ag * sc;
         const float u0 = au * sc;
         const float a0 = beta * tanh(g0 / beta) / (1.0 + exp(-g0));
@@ -1692,10 +1693,10 @@ void main() {
     vec2 acc = vec2(0.0);
     if (n < H) {
         const uint rk = r * 8u + k;
-        const uint e = U32(arg(2)).v[rk];
-        float wk = F32(arg(3)).v[rk];
-        if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
-        else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+        const uint e = U32RO(arg(2)).v[rk];
+        float wk = F32RO(arg(3)).v[rk];
+        if (has_scale == 2u) wk *= F32RO(arg(4)).v[rk];
+        else if (has_scale != 0u) wk *= F32RO(arg(4)).v[e];
         const uint64_t w0 = arg(1) + (uint64_t(e) * H + n) * row_bytes;
         // Repeat the last live row for odd H so both lanes always read in bounds.
         const uint64_t w1 = n + 1u < H ? w0 + row_bytes : w0;

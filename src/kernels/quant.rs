@@ -366,6 +366,18 @@ pub fn gemv_quant(
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn q4_i8_enabled(ctx: &MetalContext) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ctx.shader_int8()
+        && *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LILY_Q4_I8").ok().as_deref(),
+                Some("0") | Some("false") | Some("no")
+            )
+        })
+}
+
 /// Vulkan: a 4-bit GEMV through the raw-code projection body at one
 /// activation row (`vulkan/quant_rows.glsl`), with its params and grid.
 #[cfg(target_os = "linux")]
@@ -380,11 +392,16 @@ fn gemv_q4_rows(
     indirect: Option<&Tensor>,
 ) -> Result<()> {
     let (lanes_log2, rows) = rows_layout(w);
-    let fn_name = match (y.dtype(), rows) {
-        (DType::BF16, 1) => "gemv_q4_bf16",
-        (DType::BF16, _) => "gemv_q4_bf16_2row",
-        (DType::F32, 1) => "gemv_q4_bf16_f32out",
-        (DType::F32, _) => "gemv_q4_bf16_f32out_2row",
+    let i8 = q4_i8_enabled(ctx);
+    let fn_name = match (i8, y.dtype(), rows) {
+        (true, DType::BF16, 1) => "gemv_q4_i8_bf16",
+        (true, DType::BF16, _) => "gemv_q4_i8_bf16_2row",
+        (true, DType::F32, 1) => "gemv_q4_i8_bf16_f32out",
+        (true, DType::F32, _) => "gemv_q4_i8_bf16_f32out_2row",
+        (false, DType::BF16, 1) => "gemv_q4_bf16",
+        (false, DType::BF16, _) => "gemv_q4_bf16_2row",
+        (false, DType::F32, 1) => "gemv_q4_bf16_f32out",
+        (false, DType::F32, _) => "gemv_q4_bf16_f32out_2row",
         _ => anyhow::bail!("gemv output must be BF16 or F32"),
     };
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
@@ -773,9 +790,12 @@ fn gemv_sets_dispatch(
     } else if use_q8_r1_i8 {
         "gemv_q8_r1_i8_sets"
     } else {
-        match (bits, rows) {
-            (4, 1) => "gemv_q4_sets",
-            (4, _) => "gemv_q4_sets_2row",
+        let q4_i8 = bits == 4 && q4_i8_enabled(ctx);
+        match (bits, q4_i8, rows) {
+            (4, true, 1) => "gemv_q4_i8_sets",
+            (4, true, _) => "gemv_q4_i8_sets_2row",
+            (4, false, 1) => "gemv_q4_sets",
+            (4, false, _) => "gemv_q4_sets_2row",
             _ => "gemv_q8_sets",
         }
     };

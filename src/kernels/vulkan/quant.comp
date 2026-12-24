@@ -16,19 +16,28 @@
 // vector in one dispatch, for the projections that share a dependency level.
 // They take that body's params (K, N, GS and the lanes per row set), not the
 // Metal kernels' (K, GS), and its grid.
-#if defined(KERNEL_gemv_q4_bf16) || defined(KERNEL_gemv_q4_bf16_f32out) || defined(KERNEL_gemv_q4_sets)
+#if defined(KERNEL_gemv_q4_bf16) || defined(KERNEL_gemv_q4_bf16_f32out) || defined(KERNEL_gemv_q4_sets) || \
+    defined(KERNEL_gemv_q4_i8_bf16) || defined(KERNEL_gemv_q4_i8_bf16_f32out) || defined(KERNEL_gemv_q4_i8_sets)
 #define QR_BITS 4
 #define QR_RR 1
 #endif
-#if defined(KERNEL_gemv_q4_bf16_2row) || defined(KERNEL_gemv_q4_bf16_f32out_2row) || defined(KERNEL_gemv_q4_sets_2row)
+#if defined(KERNEL_gemv_q4_bf16_2row) || defined(KERNEL_gemv_q4_bf16_f32out_2row) || defined(KERNEL_gemv_q4_sets_2row) || \
+    defined(KERNEL_gemv_q4_i8_bf16_2row) || defined(KERNEL_gemv_q4_i8_bf16_f32out_2row) || defined(KERNEL_gemv_q4_i8_sets_2row)
 #define QR_BITS 4
 #define QR_RR 2
 #endif
-#if defined(KERNEL_gemv_q4_bf16_f32out) || defined(KERNEL_gemv_q4_bf16_f32out_2row)
+#if defined(KERNEL_gemv_q4_bf16_f32out) || defined(KERNEL_gemv_q4_bf16_f32out_2row) || \
+    defined(KERNEL_gemv_q4_i8_bf16_f32out) || defined(KERNEL_gemv_q4_i8_bf16_f32out_2row)
 #define QR_F32
 #endif
-#if defined(KERNEL_gemv_q4_sets) || defined(KERNEL_gemv_q4_sets_2row)
+#if defined(KERNEL_gemv_q4_sets) || defined(KERNEL_gemv_q4_sets_2row) || \
+    defined(KERNEL_gemv_q4_i8_sets) || defined(KERNEL_gemv_q4_i8_sets_2row)
 #define QR_SETS
+#endif
+#if defined(KERNEL_gemv_q4_i8_bf16) || defined(KERNEL_gemv_q4_i8_bf16_2row) || \
+    defined(KERNEL_gemv_q4_i8_bf16_f32out) || defined(KERNEL_gemv_q4_i8_bf16_f32out_2row) || \
+    defined(KERNEL_gemv_q4_i8_sets) || defined(KERNEL_gemv_q4_i8_sets_2row)
+#define QR_I8
 #endif
 #ifdef QR_BITS
 #define QR_MB 1

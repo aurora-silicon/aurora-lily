@@ -33,6 +33,31 @@ void main() {
 }
 #endif
 
+// Contiguous per-workgroup readonly U32x4RO bandwidth probe (4x unrolled):
+// avoids the 256 MB per-iteration TLB-thrashing stride of bw_read_u4 and tests
+// readonly device-load peak across all DRAM channels.
+#ifdef KERNEL_bw_read_u4_ro
+void main() {
+    uint per_thread = arg_u32_ro(2);
+    uint wg = threadgroup_position_in_grid.x;
+    uint lid = thread_index_in_threadgroup;
+    uint base = wg * (256u * per_thread) + lid;
+    U32x4RO src = U32x4RO(arg(0));
+    uvec4 a0 = uvec4(0u), a1 = uvec4(0u), a2 = uvec4(0u), a3 = uvec4(0u);
+    uint i = 0u;
+    for (; i + 3u < per_thread; i += 4u) {
+        a0 ^= src.v[base + i * 256u];
+        a1 ^= src.v[base + (i + 1u) * 256u];
+        a2 ^= src.v[base + (i + 2u) * 256u];
+        a3 ^= src.v[base + (i + 3u) * 256u];
+    }
+    for (; i < per_thread; ++i) a0 ^= src.v[base + i * 256u];
+    uvec4 acc = (a0 ^ a1) ^ (a2 ^ a3);
+    uint r = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    if (r == 0x12345678u) U32(arg(1)).v[lid & 255u] = r;
+}
+#endif
+
 #ifdef KERNEL_bw_copy_u4
 void main() {
     if (!LILY_THREAD_IN_GRID) return;

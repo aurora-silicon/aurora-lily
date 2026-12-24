@@ -5953,7 +5953,7 @@ pub fn moe_gate_up_situ_ex(
     let q8_i8 = w.ty == GgmlType::Q8_0 && moe_q8_i8_enabled(ctx);
     let p = ctx.pipeline(moe_gu_situ_name(w.ty, q8_i8)?, SOURCE, MslVersion::V3_1)?;
     let (gx, tg) = match w.ty {
-        GgmlType::Nvfp4 => (ff.div_ceil(32), 64),
+        GgmlType::Nvfp4 => (ff.div_ceil(16), 64),
         GgmlType::Iq2Xs | GgmlType::Iq2S => {
             (ff.div_ceil(32 * GATE_UP_IQ2_CHANNELS), 256)
         }
