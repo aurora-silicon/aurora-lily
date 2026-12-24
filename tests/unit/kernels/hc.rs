@@ -1830,7 +1830,8 @@ fn up_mix_shape_kernels_match_generic() {
             };
             let special = up_mix_shape_kernel(&ctx, generic, g, r, up.group_size);
             assert_ne!(special, generic, "no specialized kernel for {generic} (r={r})");
-            let (a, b) = (run(generic), run(special));
+            let a = run(generic);
+            let b = run(special);
             let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
             assert_eq!(
                 diff,
@@ -1838,6 +1839,17 @@ fn up_mix_shape_kernels_match_generic() {
                 "{special} (r={r}): {diff} of {} differ from {generic}",
                 a.len()
             );
+            // Also verify the non-i8 `_r4w` fallback directly on shaderInt8 GPUs.
+            if r == 256 && let Some(base_r4w) = special.strip_suffix("_i8") {
+                let c = run(base_r4w);
+                let diff = a.iter().zip(&c).filter(|(x, y)| x != y).count();
+                assert_eq!(
+                    diff,
+                    0,
+                    "{base_r4w} (r={r}): {diff} of {} differ from {generic}",
+                    a.len()
+                );
+            }
         }
     }
 }

@@ -123,15 +123,17 @@ void main() {
 }
 #endif
 
-// Hardware shaderInt8 1-row/WG Q8 GEMV (`r1_i8`): keeps the exact 1 row/WG
-// (32 threads/WG, 1 subgroup/WG, zero SMEM, zero barriers, zero spill) grid
-// and loop shape of `gemv_q8_bf16*`, upgrading only the inner block math to:
+// Hardware shaderInt8 1-row/subgroup Q8 GEMV (`r1_i8`): packs 1..=8 subgroups
+// per workgroup (`sgs_per_wg = threads_per_threadgroup.x >> 5`, zero SMEM,
+// zero barriers, zero spill), upgrading the inner block math to:
 //   1) `vec4(u8vec4(unpack8(word)))` (hardware unsigned byte unpack instead
 //      of software shifts/masks/uint->float casts), and
 //   2) scale/bias hoisted once per 16-element block (`s * qx + b * xs`, 4x
 //      fewer scale/bias multiplies per block).
-// Single-set and multi-set (`_sets`) call the same parameter-only helper so
-// `gemv_quant` and `gemv_quant_sets` stay bit-identical.
+// Single-set (`arg_u32_ro(7)` = `N`) and multi-set (`_sets`, reading per-set
+// `gs_log2` packed 8 bits/set from `arg_u32_ro(20)` rather than `GS` from
+// `arg_u32_ro(19)`) call the same helper so `gemv_quant` and `gemv_quant_sets`
+// stay bit-identical even across heterogeneous group sizes.
 #if defined(KERNEL_gemv_q8_r1_i8_bf16) || defined(KERNEL_gemv_q8_r1_i8_f32out) || \
     defined(KERNEL_gemv_q8_r1_i8_sets) || defined(KERNEL_gemv_q8_r1_i8_hc_inject) || \
     defined(KERNEL_gemv_q8_r1_i8_from_swiglu)

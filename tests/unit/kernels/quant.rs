@@ -2766,7 +2766,14 @@ fn gemv_q8_r1_i8_from_swiglu_matches_unfused() {
     let mut rng = StdRng::seed_from_u64(0x981c_0002);
     for (n, k) in [(17usize, 512usize), (35, 1024), (2048, 512)] {
         let (w, _) = random_quant_q8(&ctx, &mut rng, n, k);
-        let gate: Vec<f32> = (0..k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let mut gate: Vec<f32> =
+            (0..k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        // Cover saturation, exp(-x) overflow, and signed zero.
+        for (i, &edge) in
+            [-100.0f32, -20.0, -0.0, 0.0, 20.0, 100.0].iter().enumerate()
+        {
+            gate[i] = edge;
+        }
         let up: Vec<f32> = (0..k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
         let tgate = Tensor::from_f32_as_bf16(&ctx, &gate, &[k]).expect("gate");
         let tup = Tensor::from_f32_as_bf16(&ctx, &up, &[k]).expect("up");
@@ -2855,4 +2862,128 @@ fn gemv_q8_r1_i8_sets_mixed_group_size_matches_separate() {
     assert_eq!(output_bits(&y0_s), output_bits(&y0_r), "set 0 (gs=128) mismatch");
     assert_eq!(output_bits(&y1_s), output_bits(&y1_r), "set 1 (gs=64 f32) mismatch");
     assert_eq!(output_bits(&y2_s), output_bits(&y2_r), "set 2 (gs=32) mismatch");
+}
+
+/// Indirect single-set and heterogeneous-`group_size` two-set `gemv_q8_r1_i8`
+/// dispatches (including concurrent `copy_buffer` -> `level_barrier` /
+/// `memory_barrier_indirect` synchronization) match direct `gemv_quant` bits.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_indirect_and_copy_barrier_match_direct() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x981c_0004);
+    let make_q8 = |rng: &mut StdRng, n: usize, k: usize, gs: usize| -> QuantWeights {
+        let words = k / 4;
+        let groups = k / gs;
+        let codes: Vec<u32> = (0..n * words).map(|_| rng.r#gen()).collect();
+        let scales: Vec<bf16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(0.01f32..0.2)))
+            .collect();
+        let biases: Vec<bf16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(-1.0f32..0.0)))
+            .collect();
+        QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[n, words],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("biases"),
+            group_size: gs,
+            bits: 8,
+        }
+    };
+    let k = 1024usize;
+    let w0 = make_q8(&mut rng, 19, k, 128);
+    let w1 = make_q8(&mut rng, 5, k, 64);
+    let x_vals: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let x_src = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[k]).expect("x_src");
+    let x_dst = Tensor::zeros(&ctx, &[k], DType::BF16).expect("x_dst");
+
+    let gx_single = gemv_quant_groups_x(&w0).expect("gx_single") as u32;
+    let y0_ind = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y0_ind");
+    let y0_sets = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y0_sets");
+    let y1_sets = Tensor::zeros(&ctx, &[5], DType::F32).expect("y1_sets");
+    let gx_sets = gemv_quant_sets_groups_x(&x_dst, &[(&w0, &y0_sets), (&w1, &y1_sets)])
+        .expect("gx_sets") as u32;
+
+    let cmd_single_src = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[gx_single, 1u32, 1u32]),
+        &[3],
+        DType::U32,
+    )
+    .expect("cmd_single_src");
+    let cmd_single_dst = Tensor::zeros(&ctx, &[3], DType::U32).expect("cmd_single_dst");
+    let cmd_sets_src = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[gx_sets, 1u32, 1u32]),
+        &[3],
+        DType::U32,
+    )
+    .expect("cmd_sets_src");
+    let cmd_sets_dst = Tensor::zeros(&ctx, &[3], DType::U32).expect("cmd_sets_dst");
+
+    let y0_ref = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y0_ref");
+    let y1_ref = Tensor::zeros(&ctx, &[5], DType::F32).expect("y1_ref");
+
+    let pass = ctx.begin_concurrent().expect("pass");
+    // Exercise both:
+    //  1) concurrent copy_buffer -> level_barrier -> compute + chained indirect barrier, and
+    //  2) concurrent copy_buffer -> memory_barrier_indirect directly.
+    pass.copy_buffer(x_src.buffer(), 0, x_dst.buffer(), 0, x_src.byte_len())
+        .expect("copy x");
+    pass.copy_buffer(
+        cmd_single_src.buffer(),
+        0,
+        cmd_single_dst.buffer(),
+        0,
+        cmd_single_src.byte_len(),
+    )
+    .expect("copy cmd single");
+    pass.level_barrier(&[&x_dst, &cmd_single_dst]).expect("level_barrier");
+    pass.copy_buffer(
+        cmd_sets_src.buffer(),
+        0,
+        cmd_sets_dst.buffer(),
+        0,
+        cmd_sets_src.byte_len(),
+    )
+    .expect("copy cmd sets");
+    pass.memory_barrier_indirect().expect("barrier_indirect");
+    gemv_quant_indirect(&ctx, &pass, &w0, &x_dst, &y0_ind, &cmd_single_dst)
+        .expect("indirect single");
+    gemv_quant_sets_indirect(
+        &ctx,
+        &pass,
+        &x_dst,
+        &[(&w0, &y0_sets), (&w1, &y1_sets)],
+        &cmd_sets_dst,
+    )
+    .expect("indirect sets");
+    gemv_quant(&ctx, &pass, &w0, &x_src, &y0_ref).expect("ref 0");
+    gemv_quant(&ctx, &pass, &w1, &x_src, &y1_ref).expect("ref 1");
+    pass.commit_wait().expect("commit");
+
+    assert_eq!(output_bits(&y0_ind), output_bits(&y0_ref), "indirect single mismatch");
+    assert_eq!(output_bits(&y0_sets), output_bits(&y0_ref), "indirect set 0 mismatch");
+    assert_eq!(output_bits(&y1_sets), output_bits(&y1_ref), "indirect set 1 mismatch");
 }
