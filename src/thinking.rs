@@ -349,6 +349,12 @@ pub struct ThinkingSettings {
     /// Nudges before the budget (only with a budget).
     pub nudges: bool,
     pub tool_call_ends_thinking: bool,
+    /// Prevent a stop token drawn while the thinking block is open from
+    /// ending the turn even without a thinking budget (closes the block with
+    /// `\n</think>\n\n` once per request so the model emits its answer or tool
+    /// call). Ignored when `ignore_eos` is set or the prompt does not open
+    /// thinking.
+    pub strict_thinking: bool,
     /// Picks the variant of each inserted text (the request's sampling seed).
     pub seed: u64,
 }
@@ -357,7 +363,7 @@ impl ThinkingSettings {
     /// Whether any control is on (otherwise no [`ThinkingControl`] is made
     /// and the decode is exactly what it was without them).
     pub fn any(&self) -> bool {
-        self.budget.is_some() || self.tool_call_ends_thinking
+        self.budget.is_some() || self.tool_call_ends_thinking || self.strict_thinking
     }
 }
 
@@ -490,10 +496,14 @@ impl ThinkingControl {
     /// it must not have a following step committed behind it, since that
     /// step would feed the draw before anything inserted in front of or
     /// after it, or feed a stop token that is to be replaced. With a budget
-    /// that is every draw inside the block (a stop token can come at any);
-    /// with only tool calls ending thinking, every line start inside it.
+    /// or `strict_thinking` that is every draw inside the block (a stop
+    /// token can come at any); with only tool calls ending thinking, every
+    /// line start inside it.
     pub fn may_act_next(&self) -> bool {
-        self.open && (self.settings.budget.is_some() || self.tool_call_would_close())
+        self.open
+            && (self.settings.budget.is_some()
+                || self.settings.strict_thinking
+                || self.tool_call_would_close())
     }
 
     /// Whether a `<tool_call>` emitted next would end the block: the rule
@@ -596,17 +606,19 @@ impl ThinkingControl {
     }
 
     /// Takes a stop token the generation drew, before it ends the
-    /// generation: with a budget, inside the block, [`Action::Replace`]
-    /// with the close (`\n</think>\n\n` placed by the seam rules, no
-    /// preface), and the block is closed; otherwise [`Action::Keep`]. So it
-    /// replaces at most one per generation.
+    /// generation: with a budget or `strict_thinking`, inside the block,
+    /// [`Action::Replace`] with the close (`\n</think>\n\n` placed by the
+    /// seam rules, no preface), and the block is closed; otherwise
+    /// [`Action::Keep`]. So it replaces at most one per generation.
     // TODO(thinking): the replaced draw stays in the sampler's penalty
     // counts (with penalties on), which makes a later end of turn slightly
     // less likely. Undoing it needs an engine call that reaches the row's
     // counts slot (engine scratch or batch slot) in all three loops; left
     // until it can be tested on the GPU.
     pub fn decide_stop(&mut self) -> Action {
-        if !self.open || self.settings.budget.is_none() {
+        if !self.open
+            || (self.settings.budget.is_none() && !self.settings.strict_thinking)
+        {
             return Action::Keep;
         }
         self.open = false;

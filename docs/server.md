@@ -259,7 +259,7 @@ view or its routes; every other flag is shown read-only.
 | settings | a change applies |
 |---|---|
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` (the defaults a request that sets none gets) | at the next request |
-| `--reasoning-effort` (`low`, `medium` or `xhigh`; `high` and `max` are stored as `xhigh`), `--thinking-budget`, `--thinking-budget-tool-turn-factor`, `--thinking-budget-grace`, `--thinking-nudges`, `--tool-call-ends-thinking` | at the next request |
+| `--reasoning-effort` (`low`, `medium` or `xhigh`; `high` and `max` are stored as `xhigh`), `--thinking-budget`, `--thinking-budget-tool-turn-factor`, `--thinking-budget-grace`, `--thinking-nudges`, `--tool-call-ends-thinking`, `--strict-thinking` | at the next request |
 | `--durable-min-tokens` | at the next request's admission |
 | `--idle-unload` | at once: the timer is re-armed, the new delay counting from the last request (a delay shorter than the time already idle unloads now; the page asks first) |
 | `--pin-hold` | at once, the same way: a shorter hold than the time since the last request releases the pin now |
@@ -599,6 +599,7 @@ stream while it is drawn; for chat requests they are on by default:
 | `--thinking-budget` | `low=8000,medium=8000,xhigh=16000` | `thinking_budget` |
 | `--thinking-nudges` | `true` | `thinking_nudges` |
 | `--tool-call-ends-thinking` | `true` | `tool_call_ends_thinking` |
+| `--strict-thinking` | `false` | `strict_thinking` |
 
 On a captured opencode turn where the model kept reasoning (56K tokens of
 context, `low` effort, 30 samples each, 4-bit checkpoint), the defaults
@@ -627,6 +628,12 @@ went on to a tool call from 9 to 18. The 16 000 at `xhigh` is not measured.
   (CommonMark's rules) and outside a tool call the block kept, ends the
   block, with `</think>` inserted in front of it. One mid-line or in a fence
   is reasoning text.
+- **`strict_thinking`** (off by default; ignored when thinking is off or
+  `ignore_eos` is set): even with `--thinking-budget off`, a stop token drawn
+  while the reasoning block is open does not end the turn with reasoning alone;
+  it is replaced once by `\n</think>\n\n` (the same seam-safe close used with
+  a budget, with no GPU sampler overhead across model families), so the model
+  continues to its answer or tool call.
 
 Request fields go at the top level or in `chat_template_kwargs` (which
 wins). `/v1/completions` takes only the request fields, and only for a

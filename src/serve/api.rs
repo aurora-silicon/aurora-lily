@@ -870,6 +870,10 @@ pub struct ThinkingFields {
     /// A tool call at a line start inside the block ends it.
     #[serde(default)]
     pub tool_call_ends_thinking: Option<bool>,
+    /// Prevent a stop token drawn while thinking is open from ending the turn
+    /// (closes `<think>` with `\n</think>\n\n` even without a budget).
+    #[serde(default)]
+    pub strict_thinking: Option<bool>,
 }
 
 impl ThinkingFields {
@@ -907,6 +911,7 @@ impl ThinkingFields {
             thinking_budget,
             thinking_nudges: bool_field("thinking_nudges")?,
             tool_call_ends_thinking: bool_field("tool_call_ends_thinking")?,
+            strict_thinking: bool_field("strict_thinking")?,
         };
         fields.check("chat_template_kwargs.")?;
         Ok(fields)
@@ -920,6 +925,7 @@ impl ThinkingFields {
             tool_call_ends_thinking: self
                 .tool_call_ends_thinking
                 .or(other.tool_call_ends_thinking),
+            strict_thinking: self.strict_thinking.or(other.strict_thinking),
         }
     }
 
@@ -944,6 +950,7 @@ impl ThinkingFields {
             tool_call_ends_thinking: self
                 .tool_call_ends_thinking
                 .unwrap_or(defaults.tool_call_ends_thinking),
+            strict_thinking: self.strict_thinking.unwrap_or(defaults.strict_thinking),
             seed,
         }
     }
@@ -1031,6 +1038,7 @@ pub struct ThinkingDefaults {
     pub tool_turn_factor: f64,
     pub nudges: bool,
     pub tool_call_ends_thinking: bool,
+    pub strict_thinking: bool,
     pub grace: usize,
 }
 
@@ -1041,6 +1049,7 @@ impl Default for ThinkingDefaults {
             tool_turn_factor: 1.0,
             nudges: false,
             tool_call_ends_thinking: false,
+            strict_thinking: false,
             grace: crate::thinking::DEFAULT_GRACE,
         }
     }
@@ -1632,6 +1641,7 @@ pub fn prepare_chat(
         sampling.seed,
     );
     thinking.tool_call_ends_thinking &= tools.is_some();
+    thinking.strict_thinking &= enable_thinking && !request.ignore_eos;
     let nano = tokenizer.tool_grammar() == super::tools::ToolGrammar::Mistral5;
     if nano || tokenizer.tool_grammar() == super::tools::ToolGrammar::Glimmer {
         // The model settings in the prompt control reasoning. The generic
@@ -1696,7 +1706,7 @@ pub fn prepare_completion(
     // defaults are for chat, and the engine applies them only when the
     // prompt ends with `<think>\n`.
     request.thinking_controls.check("")?;
-    let thinking = request.thinking_controls.resolve(
+    let mut thinking = request.thinking_controls.resolve(
         &ThinkingDefaults {
             grace: defaults.thinking_controls.grace,
             ..ThinkingDefaults::default()
@@ -1704,6 +1714,7 @@ pub fn prepare_completion(
         None,
         sampling.seed,
     );
+    thinking.strict_thinking &= !request.ignore_eos;
     Ok(Prepared {
         kind: Kind::Completion,
         prompt,

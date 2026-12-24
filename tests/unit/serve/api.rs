@@ -183,6 +183,7 @@ fn thinking_fields_override_the_defaults_and_kwargs_win() {
             grace: 64,
             nudges: true,
             tool_call_ends_thinking: true,
+            strict_thinking: false,
             seed: 5
         }
     );
@@ -195,6 +196,7 @@ fn thinking_fields_override_the_defaults_and_kwargs_win() {
         thinking_budget: Some(3000),
         thinking_nudges: Some(false),
         tool_call_ends_thinking: Some(false),
+        strict_thinking: Some(true),
     };
     let s = own.resolve(&defaults, Some(8000), 5);
     assert_eq!(
