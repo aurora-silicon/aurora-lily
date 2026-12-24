@@ -74,6 +74,7 @@ pub const RUNTIME: &[(&str, &str)] = &[
     ("thinking_budget_grace", NEXT_REQUEST),
     ("thinking_nudges", NEXT_REQUEST),
     ("tool_call_ends_thinking", NEXT_REQUEST),
+    ("strict_thinking", NEXT_REQUEST),
     ("idle_unload", "timer re-armed on change"),
     ("pin_hold", "hold re-armed on change"),
     ("disk_cache_ttl", "next expiry pass"),
@@ -221,6 +222,10 @@ impl Snapshot {
             }
             "tool_call_ends_thinking" => {
                 thinking.tool_call_ends_thinking = parse_bool(name, &text)?;
+                text
+            }
+            "strict_thinking" => {
+                thinking.strict_thinking = parse_bool(name, &text)?;
                 text
             }
             "idle_unload" | "pin_hold" | "disk_cache_ttl" => {
@@ -761,6 +766,7 @@ pub mod testing {
                 flag("thinking_budget_grace", None, Some("128")),
                 flag("thinking_nudges", None, Some("true")),
                 flag("tool_call_ends_thinking", None, Some("true")),
+                flag("strict_thinking", None, Some("false")),
                 flag("max_seq", None, Some("131072")),
             ],
             &[
@@ -796,6 +802,7 @@ pub mod testing {
                     tool_turn_factor: 1.0,
                     nudges: true,
                     tool_call_ends_thinking: true,
+                    strict_thinking: false,
                     grace: crate::thinking::DEFAULT_GRACE,
                 },
             },

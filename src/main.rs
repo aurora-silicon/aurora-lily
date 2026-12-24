@@ -232,7 +232,8 @@ struct Cli {
     mtp_drafts: Option<usize>,
 
     /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
-    /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
+    /// directory (e.g. `incoai/Qwen4-35B-A3B-DFlash2`,
+    /// `RadixArk/Qwen4-35B-A3B-Dflash2`,
     /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
     /// `meta-models/Muse-Glimmer-1.5-30B-assistant`,
     /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
@@ -371,6 +372,14 @@ struct Cli {
     /// requests with tools (request field `tool_call_ends_thinking`).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     tool_call_ends_thinking: bool,
+
+    /// While a request's thinking block is open, do not end the turn on a
+    /// stop token even when `--thinking-budget off`: close the block with
+    /// `\n</think>\n\n` once so the model continues to its answer or tool
+    /// call (request field `strict_thinking`). Ignored with `ignore_eos` or
+    /// when thinking is off.
+    #[arg(long, default_value_t = false)]
+    strict_thinking: bool,
 
     /// JSON file replacing the texts the thinking controls insert:
     /// `{"close": ["..."], "nudges": [{"at": 0.5, "texts": ["..."]}]}`.
@@ -674,6 +683,7 @@ fn run() -> Result<()> {
             },
             nudges: cli.thinking_nudges,
             tool_call_ends_thinking: cli.tool_call_ends_thinking,
+            strict_thinking: cli.strict_thinking,
             grace: cli.thinking_budget_grace,
         },
         thinking_texts: cli.thinking_texts,

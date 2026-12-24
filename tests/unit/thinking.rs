@@ -505,6 +505,7 @@ fn the_control_never_acts_unannounced() {
             grace: rng.gen_range(0..6),
             nudges: rng.gen_bool(0.5),
             tool_call_ends_thinking: rng.gen_bool(0.5),
+            strict_thinking: rng.gen_bool(0.5),
             seed: rng.r#gen(),
         };
         let mut c = control(settings);
@@ -739,4 +740,46 @@ fn without_tool_call_tags_the_budget_still_closes() {
     // DeepSeek's generation prompt opens the block without a line end.
     assert!(opens_thinking("<｜Assistant｜><think>") && opens_thinking("<think>\n"));
     assert!(!opens_thinking("<｜Assistant｜></think>"));
+}
+
+#[test]
+fn strict_thinking_replaces_stop_token_without_budget_once() {
+    let off = ThinkingSettings::default();
+    assert!(!off.any());
+    let mut c = control(off);
+    assert!(!c.may_act_next());
+    assert_eq!(c.decide_stop(), Action::Keep);
+
+    let strict = ThinkingSettings { strict_thinking: true, ..Default::default() };
+    assert!(strict.any());
+    let mut c = control(strict);
+    assert!(c.may_act_next(), "strict_thinking watches every draw inside <think>");
+    let Action::Replace(ids) = c.decide_stop() else {
+        panic!("expected Replace for stop token inside open <think>");
+    };
+    assert!(ids.contains(&THINK_END));
+    assert!(!c.is_open());
+    assert!(!c.may_act_next());
+    assert_eq!(c.closed().map(|cl| cl.by), Some(ClosedBy::EndOfTurn));
+    // A second stop token after the block closed ends the turn normally.
+    assert_eq!(c.decide_stop(), Action::Keep);
+
+    // Requests that did not open a thinking block are unaffected.
+    let mut closed = ThinkingControl::new(
+        Arc::new(
+            ThinkingTokens::new(
+                THINK_END,
+                Some(TOOL_CALL),
+                None,
+                &texts(),
+                encode,
+                is_added,
+            )
+            .expect("toy"),
+        ),
+        strict,
+        false,
+    );
+    assert!(!closed.may_act_next());
+    assert_eq!(closed.decide_stop(), Action::Keep);
 }

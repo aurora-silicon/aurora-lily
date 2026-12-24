@@ -107,6 +107,9 @@ const DESCRIPTORS: &[Descriptor] = &[
     d("thinking_budget_grace", THINKING, Kind::Int).bounds(Some(0.0), None),
     d("thinking_nudges", THINKING, Kind::Bool),
     d("tool_call_ends_thinking", THINKING, Kind::Bool),
+    d("strict_thinking", THINKING, Kind::Bool).help(
+        "Close an open <think> block instead of stopping on EOS, even without a budget.",
+    ),
     d("thinking_texts", THINKING, Kind::Text),
     d("idle_unload", LIFECYCLE, Kind::Duration).help("0 never unloads."),
     d("pin_weights", LIFECYCLE, Kind::Enum(&["auto", "always", "off"])),

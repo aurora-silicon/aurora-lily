@@ -3603,14 +3603,15 @@ fn describe_thinking_defaults(
         )
     };
     format!(
-        "{budget}; a tool call ends thinking: {}; per request: thinking_budget, thinking_nudges, tool_call_ends_thinking",
+        "{budget}; a tool call ends thinking: {}; strict thinking: {}; per request: thinking_budget, thinking_nudges, tool_call_ends_thinking, strict_thinking",
         if !tokens.tool_calls() {
             "unavailable (no <tool_call> tag in the vocabulary)"
         } else if d.tool_call_ends_thinking {
             "on"
         } else {
             "off"
-        }
+        },
+        if d.strict_thinking { "on" } else { "off" }
     )
 }
 
