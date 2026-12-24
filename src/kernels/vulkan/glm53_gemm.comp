@@ -35,6 +35,7 @@
 #include "common.glsl"
 #include "glm53_quant.glsl"
 #include "matmul.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32x4RO { vec4 v[]; };
 
 // float to bfloat bits, rounded to nearest even (no NaN case: the operands
 // are finite).
@@ -1451,17 +1452,17 @@ void main() {
     const uint a0_base = r0 * K8 + 4u * a_half;
     const uint a1_base = r1 * K8 + 4u * a_half;
     const uint odd16 = 16u * a_odd;
-    U32x4 xa_b = U32x4(X_addr);
+    U32x4RO xa_b = U32x4RO(X_addr);
 #else
     const uint a0_base = r0 * K4 + 8u * a_half;
     const uint a1_base = r1 * K4 + 8u * a_half;
-    F32x4 xa = F32x4(X_addr);
+    F32x4RO xa = F32x4RO(X_addr);
 #endif
     const uint b_col = col0 + lane_col;
     const uint b_vec = lane_row >> 1u;
     const uint b_at = b_col * K8 + b_vec;
 
-    U32x4 bw = U32x4(W_addr);
+    U32x4RO bw = U32x4RO(W_addr);
 
     MatC acc0 = MatC(0.0);
 #if CMAT_NB >= 2
@@ -1546,8 +1547,8 @@ void main() {
     const uint K4 = K >> 2u;
     if (n >= N) return;
 
-    U32x4 wbuf = U32x4(arg(1) + uint64_t(n) * uint64_t(K) * 2u);
-    F32x4 xbuf = F32x4(arg(0) + uint64_t(r) * uint64_t(K) * 4u);
+    U32x4RO wbuf = U32x4RO(arg(1) + uint64_t(n) * uint64_t(K) * 2u);
+    F32x4RO xbuf = F32x4RO(arg(0) + uint64_t(r) * uint64_t(K) * 4u);
 
     float a0 = 0.0;
     for (uint q = sk * 32u + lane; q < K8; q += 96u) {

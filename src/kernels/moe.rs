@@ -242,6 +242,8 @@ pub fn moe_gather_gemv_gate_up(
         } else {
             "moe_gather_gemv_q8_gate_up"
         }
+    } else if cfg!(target_os = "linux") && ctx.shader_int8() && moe_m1_i8_enabled() {
+        "moe_gather_gemv_q4_gate_up_i8"
     } else {
         "moe_gather_gemv_q4_gate_up"
     };
@@ -314,12 +316,15 @@ pub fn moe_gather_gemv_gate_up_named(
         crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
     }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    let rows_per_tg =
-        if cfg!(target_os = "linux") && name == "moe_gather_gemv_q8_gate_up_i8" {
-            2
-        } else {
-            1
-        };
+    let rows_per_tg = if cfg!(target_os = "linux")
+        && matches!(
+            name,
+            "moe_gather_gemv_q8_gate_up_i8" | "moe_gather_gemv_q4_gate_up_i8"
+        ) {
+        2
+    } else {
+        1
+    };
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1074,6 +1079,9 @@ pub fn moe_gather_gemv_down_combine(
         }
         (true, 8, _) => "moe_gather_gemv_q8_down_combine",
         (true, _, 1025..) => "moe_gather_gemv_q4_down_combine_sg4",
+        (true, _, _) if ctx.shader_int8() && moe_m1_i8_enabled() => {
+            "moe_gather_gemv_q4_down_combine_i8"
+        }
         _ => "moe_gather_gemv_q4_down_combine",
     };
     moe_gather_gemv_down_combine_named(

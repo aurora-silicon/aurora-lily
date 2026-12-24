@@ -2,6 +2,9 @@
 // The kernels of src/kernels/metal/moe.metal: sparse-MoE routing, expert
 // projection and weighted combine. The comments there say why each is as it
 // is; this is the same arithmetic in the same order.
+#if defined(KERNEL_moe_gather_gemv_q4_gate_up_i8) || defined(KERNEL_moe_gather_gemv_q4_down_combine_i8)
+#define LILY_PRECISE_ISOLATED
+#endif
 #include "common.glsl"
 
 // moe_smallm_q4_down_combine_l: the Metal moe_smallm_q4_down_combine, which
@@ -261,6 +264,105 @@ void main() {
 }
 #endif
 
+// Hardware shaderInt8 fused Q4 gate + up + SwiGLU: 2 output rows per subgroup
+// sharing every 16-byte activation load + `x_sum` across 4 weight vectors
+// (`gate0`, `up0`, `gate1`, `up1`), using `u8vec4(unpack8(...))` on even/odd
+// nibbles against pre-split `xe = uintBitsToFloat(x8 << 16u)` and
+// `xo = uintBitsToFloat(x8 & 0xFFFF0000u)`, bit-shift group index, and
+// isolated FMA. Grid: (ceil(N / 2), slots, 1) x (32, 1, 1).
+#ifdef KERNEL_moe_gather_gemv_q4_gate_up_i8
+float mq4_dot4(vec4 q, vec4 x) {
+    vec4 p = q * x;
+    precise float r = (p.x + p.y) + (p.z + p.w);
+    return r;
+}
+float mq4_sum4(vec4 x) {
+    precise float r = (x.x + x.y) + (x.z + x.w);
+    return r;
+}
+float mq4_fold(float acc, float s, float qx, float b, float xs) {
+    precise float r = fma(b, xs, fma(s, qx, acc));
+    return r;
+}
+float mq4_silu_mul(float g, float u) {
+    precise float s = g / (1.0 + exp(-g));
+    precise float a = s * u;
+    return a;
+}
+
+void main() {
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11);
+    uint row0 = threadgroup_position_in_grid.x * 2u, slot = threadgroup_position_in_grid.y;
+    uint lane = thread_index_in_simdgroup;
+    bool has_row1 = (row0 + 1u) < N;
+    uint grow0 = U32RO(arg(7)).v[slot] * N + row0;
+    uint blocks = K >> 5u, bpg = GS >> 5u, groups = K / GS;
+    bool bpg_pow2 = (bpg & (bpg - 1u)) == 0u;
+    uint bpg_sh = uint(findLSB(bpg));
+    uint r1_coff = has_row1 ? blocks : 0u;
+    uint r1_soff = has_row1 ? groups : 0u;
+    uint64_t wrow = uint64_t(grow0) * (blocks * 16u);
+    uint64_t srow = uint64_t(grow0) * (groups * 2u);
+    U32x4RO gate_wrow = U32x4RO(arg(0) + wrow);
+    U32x4RO up_wrow = U32x4RO(arg(3) + wrow);
+    BF16RO gate_scales = BF16RO(arg(1) + srow), gate_biases = BF16RO(arg(2) + srow);
+    BF16RO up_scales = BF16RO(arg(4) + srow), up_biases = BF16RO(arg(5) + srow);
+    U32x4RO xv = U32x4RO(arg(6));
+    float gate_sum0 = 0.0, up_sum0 = 0.0;
+    float gate_sum1 = 0.0, up_sum1 = 0.0;
+    for (uint i = lane; i < blocks; i += 32u) {
+        uint g = bpg_pow2 ? (i >> bpg_sh) : (i / bpg);
+        uvec4 gw0 = gate_wrow.v[i];
+        uvec4 uw0 = up_wrow.v[i];
+        uvec4 gw1 = gate_wrow.v[r1_coff + i];
+        uvec4 uw1 = up_wrow.v[r1_coff + i];
+        float gs0 = float(gate_scales.v[g]), gb0 = float(gate_biases.v[g]);
+        float us0 = float(up_scales.v[g]), ub0 = float(up_biases.v[g]);
+        float gs1 = float(gate_scales.v[r1_soff + g]), gb1 = float(gate_biases.v[r1_soff + g]);
+        float us1 = float(up_scales.v[r1_soff + g]), ub1 = float(up_biases.v[r1_soff + g]);
+        float gqx0 = 0.0, uqx0 = 0.0, gqx1 = 0.0, uqx1 = 0.0, xs = 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uvec4 x8 = xv.v[4u * i + j];
+            vec4 xe = uintBitsToFloat(x8 << 16u);
+            vec4 xo = uintBitsToFloat(x8 & 0xFFFF0000u);
+            xs += mq4_sum4(xe) + mq4_sum4(xo);
+            uint w;
+            w = gw0[j];
+            gqx0 += mq4_dot4(vec4(u8vec4(unpack8(w & 0x0f0f0f0fu))), xe)
+                  + mq4_dot4(vec4(u8vec4(unpack8((w >> 4u) & 0x0f0f0f0fu))), xo);
+            w = uw0[j];
+            uqx0 += mq4_dot4(vec4(u8vec4(unpack8(w & 0x0f0f0f0fu))), xe)
+                  + mq4_dot4(vec4(u8vec4(unpack8((w >> 4u) & 0x0f0f0f0fu))), xo);
+            w = gw1[j];
+            gqx1 += mq4_dot4(vec4(u8vec4(unpack8(w & 0x0f0f0f0fu))), xe)
+                  + mq4_dot4(vec4(u8vec4(unpack8((w >> 4u) & 0x0f0f0f0fu))), xo);
+            w = uw1[j];
+            uqx1 += mq4_dot4(vec4(u8vec4(unpack8(w & 0x0f0f0f0fu))), xe)
+                  + mq4_dot4(vec4(u8vec4(unpack8((w >> 4u) & 0x0f0f0f0fu))), xo);
+        }
+        gate_sum0 = mq4_fold(gate_sum0, gs0, gqx0, gb0, xs);
+        up_sum0 = mq4_fold(up_sum0, us0, uqx0, ub0, xs);
+        gate_sum1 = mq4_fold(gate_sum1, gs1, gqx1, gb1, xs);
+        up_sum1 = mq4_fold(up_sum1, us1, uqx1, ub1, xs);
+    }
+    gate_sum0 = subgroupAdd(gate_sum0);
+    up_sum0 = subgroupAdd(up_sum0);
+    gate_sum1 = subgroupAdd(gate_sum1);
+    up_sum1 = subgroupAdd(up_sum1);
+    if (lane == 0u) {
+        BF16 yrow = BF16(arg(8) + 2u * (uint64_t(slot) * N));
+        float gv0 = float(bfloat16_t(gate_sum0));
+        float uv0 = float(bfloat16_t(up_sum0));
+        yrow.v[row0] = bfloat16_t(mq4_silu_mul(gv0, uv0));
+        if (has_row1) {
+            float gv1 = float(bfloat16_t(gate_sum1));
+            float uv1 = float(bfloat16_t(up_sum1));
+            yrow.v[row0 + 1u] = bfloat16_t(mq4_silu_mul(gv1, uv1));
+        }
+    }
+}
+#endif
+
 // The routed experts' down projections gathered and combined with the scores
 // (and the gated shared expert): moe_down_combine_body<LANES, SG>, LANES
 // lanes per output row and SG subgroups per threadgroup taking alternate
@@ -425,6 +527,95 @@ void main() {
         if (has_shared != 0) {
             precise float gate = 1.0 / (1.0 + exp(-F32(arg(7)).v[0]));
             combined += gate * float(BF16(arg(6)).v[row]);
+        }
+        BF16(arg(8)).v[row] = bfloat16_t(combined);
+    }
+}
+#endif
+
+// Hardware shaderInt8 Q4 down + weighted combine (K <= 1024): same register-
+// resident activation layout and DOWN_ROWS = 16 walk as
+// `moe_gather_gemv_q4_down_combine`, upgrading inner nibble decode to
+// `u8vec4(unpack8(...))` on pre-split `xe[4]`/`xo[4]` with isolated FMA.
+#ifdef KERNEL_moe_gather_gemv_q4_down_combine_i8
+#define DOWN_ROWS 16
+shared float xchg[MOE_MAX_K * DOWN_ROWS];
+float mq4d_dot4(vec4 q, vec4 x) {
+    vec4 p = q * x;
+    precise float r = (p.x + p.y) + (p.z + p.w);
+    return r;
+}
+float mq4d_sum4(vec4 x) {
+    precise float r = (x.x + x.y) + (x.z + x.w);
+    return r;
+}
+float mq4d_term(float s, float qx, float b, float xs) {
+    precise float r = fma(b, xs, s * qx);
+    return r;
+}
+float mq4d_acc(float acc, float sc, float val) {
+    precise float r = fma(sc, val, acc);
+    return r;
+}
+float mq4d_sigmoid(float x) {
+    precise float r = 1.0 / (1.0 + exp(-x));
+    return r;
+}
+
+void main() {
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), H = arg_u32_ro(11), S = arg_u32_ro(12), has_shared = arg_u32_ro(13);
+    uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2);
+    U32x4RO xv = U32x4RO(arg(3));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint nsg = threads_per_threadgroup.x / 32u;
+    uint row0 = threadgroup_position_in_grid.x * uint(DOWN_ROWS);
+    uint nrows = min(uint(DOWN_ROWS), H - row0);
+    uint blocks = K >> 5u, groups = K / GS, bpg = GS >> 5u;
+    uint k = lane >> 1u;
+    uint i = (((k & 1u) << 3u) | ((k & 2u) << 1u) | ((k & 4u) >> 1u) | ((k & 8u) >> 3u)) + 16u * (lane & 1u);
+    bool on = i < blocks;
+    i = on ? i : 0u;
+    uint g = (bpg & (bpg - 1u)) == 0u ? (i >> uint(findLSB(bpg))) : (i / bpg);
+    for (uint slot = sg; slot < S; slot += nsg) {
+        vec4 xe[4], xo[4];
+        float xs = 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uvec4 x8 = xv.v[slot * (K >> 3u) + 4u * i + j];
+            xe[j] = uintBitsToFloat(x8 << 16u);
+            xo[j] = uintBitsToFloat(x8 & 0xFFFF0000u);
+            xs += mq4d_sum4(xe[j]) + mq4d_sum4(xo[j]);
+        }
+        uint grow = indices.v[slot] * H + row0;
+        U32x4RO wrow = U32x4RO(codes + 16u * (uint64_t(grow) * blocks));
+        BF16RO scales = BF16RO(scales_at + 2u * (uint64_t(grow) * groups));
+        BF16RO biases = BF16RO(biases_at + 2u * (uint64_t(grow) * groups));
+        for (uint r = 0u; r < nrows; ++r) {
+            uvec4 w4 = wrow.v[r * blocks + i];
+            float scale = float(scales.v[r * groups + g]);
+            float bias = float(biases.v[r * groups + g]);
+            float qx = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                uint w = w4[j];
+                qx += mq4d_dot4(vec4(u8vec4(unpack8(w & 0x0f0f0f0fu))), xe[j])
+                    + mq4d_dot4(vec4(u8vec4(unpack8((w >> 4u) & 0x0f0f0f0fu))), xo[j]);
+            }
+            float term = mq4d_term(scale, qx, bias, xs);
+            float sum = subgroupAdd(on ? term : 0.0);
+            if (lane == 0u) xchg[slot * uint(DOWN_ROWS) + r] = float(bfloat16_t(sum));
+        }
+    }
+    barrier();
+    if (sg == 0u && lane < nrows) {
+        uint row = row0 + lane;
+        float combined = 0.0;
+        for (uint slot = 0u; slot < S; ++slot) {
+            combined = mq4d_acc(combined, scores.v[slot], xchg[slot * uint(DOWN_ROWS) + lane]);
+        }
+        if (has_shared != 0u) {
+            float gate = mq4d_sigmoid(F32RO(arg(7)).v[0]);
+            combined = mq4d_acc(combined, gate, float(BF16RO(arg(6)).v[row]));
         }
         BF16(arg(8)).v[row] = bfloat16_t(combined);
     }

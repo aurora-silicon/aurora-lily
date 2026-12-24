@@ -201,6 +201,29 @@ void main() {
                 }
             }
         }
+#elif defined(QR_I8) && QR_BITS == 4
+        // Hardware shaderInt8 4-bit nibble unpack: even nibbles (elems 0,2,4,6)
+        // align directly with `raw[i] << 16u`, odd nibbles (elems 1,3,5,7) with
+        // `raw[i] & 0xFFFF0000u`. Cuts 32 scalar shifts/casts/FMAs per block to
+        // 2 `unpack8` + 2 `vec4` dots per 8 elements.
+        [[unroll]] for (uint st = 0; st < QR_STEPS; ++st) {
+            uvec4 raw[QR_MB];
+            [[unroll]] for (uint i = 0; i < QR_MB; ++i) raw[i] = a.v[i * (K >> 3) + blk * QR_STEPS + st];
+            vec4 qe[QR_RR], qo[QR_RR];
+            [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
+                uint w32 = wv[r][st];
+                qe[r] = vec4(u8vec4(unpack8(w32 & 0x0f0f0f0fu)));
+                qo[r] = vec4(u8vec4(unpack8((w32 >> 4u) & 0x0f0f0f0fu)));
+            }
+            [[unroll]] for (uint i = 0; i < QR_MB; ++i) {
+                vec4 xe = uintBitsToFloat(raw[i] << 16u);
+                vec4 xo = uintBitsToFloat(raw[i] & 0xFFFF0000u);
+                xs[i] = qr_add(xs[i], qr_add(qr_i8_sum4(xe), qr_i8_sum4(xo)));
+                [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
+                    qx[r][i] = qr_add(qx[r][i], qr_add(qr_i8_dot4(qe[r], xe), qr_i8_dot4(qo[r], xo)));
+                }
+            }
+        }
 #else
         [[unroll]] for (uint st = 0; st < QR_STEPS; ++st) {
             uvec4 raw[QR_MB];
