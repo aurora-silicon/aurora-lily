@@ -6,6 +6,27 @@ use anyhow::Context as _;
 use super::state::{HcScratch, PleScratch, PrefillScratch};
 use super::*;
 
+/// Whether to overlap `qsa_block_keys` with dense `sdpa_decode` (opt-out via
+/// `LILY_QSA_BLK_OVERLAP=0`): in dense mode (`len <= dense_limit()`), SDPA
+/// does not read `blk_keys`, so deferring its barrier into the post-SDPA
+/// barrier eliminates up to 10 cross-die barriers on every `compress_ratio`-th
+/// decode step with zero shader or memory overhead.
+#[cfg(target_os = "linux")]
+fn qsa_blk_overlap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_QSA_BLK_OVERLAP").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn qsa_blk_overlap_enabled() -> bool {
+    false
+}
+
 impl Qwen4ExpGraphExec {
     // --- n-gram staging / gather -------------------------------------------
 
@@ -1136,6 +1157,7 @@ impl Qwen4ExpGraphExec {
             &s.idx_q,
             idx_keys,
         ])?;
+        let mut deferred_blk_keys = false;
         if len.is_multiple_of(idx.compress_ratio) {
             let block = len / idx.compress_ratio - 1;
             qsa::qsa_block_keys(
@@ -1152,7 +1174,11 @@ impl Qwen4ExpGraphExec {
                 eps,
                 Rope::Delta(rope_delta),
             )?;
-            pass.level_barrier(&[blk_keys])?;
+            if len <= idx.dense_limit() && qsa_blk_overlap_enabled() {
+                deferred_blk_keys = true;
+            } else {
+                pass.level_barrier(&[blk_keys])?;
+            }
         }
         if len <= idx.dense_limit() {
             sdpa_decode_split64_bf16_gated(
@@ -1214,7 +1240,11 @@ impl Qwen4ExpGraphExec {
                 self.attn_scale,
             )?;
         }
-        pass.level_barrier(&[&s.attn_gated])?;
+        if deferred_blk_keys {
+            pass.level_barrier(&[&s.attn_gated, blk_keys])?;
+        } else {
+            pass.level_barrier(&[&s.attn_gated])?;
+        }
         self.project_branch_out(
             ctx,
             pass,
