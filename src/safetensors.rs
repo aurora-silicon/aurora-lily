@@ -208,11 +208,15 @@ fn set_nocache(_file: &File) {}
 /// Drop the pages of the read range from the page cache right after reading
 /// (`POSIX_FADV_DONTNEED`). The cache then holds at most one tensor of the
 /// weights at a time instead of all of them, leaving the paged n-gram
-/// table's pages alone. Pages that a mapping uses (the n-gram table's,
-/// where a tensor's first or last page is shared with it) are not dropped.
-/// Best effort.
-fn drop_cached(file: &File, start: u64, len: usize) {
+/// table's pages alone. Pages that a live mapping uses (the n-gram table's
+/// or a `new_buffer_mapped` `FileMapping`, where a tensor's first or last
+/// page is shared with it) are kept by the kernel. Best effort.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_cached(file: &File, start: u64, len: usize) {
     use std::os::unix::io::AsRawFd as _;
+    if len == 0 {
+        return;
+    }
     // SAFETY: advice on a valid descriptor; the return value is ignored.
     unsafe {
         libc::posix_fadvise(
@@ -223,6 +227,9 @@ fn drop_cached(file: &File, start: u64, len: usize) {
         );
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn drop_cached(_file: &File, _start: u64, _len: usize) {}
 
 /// Maximum JSON header size accepted before allocating (matches upstream
 /// HuggingFace `safetensors` 100 MiB cap).

@@ -3738,6 +3738,10 @@ impl MetalContext {
         file.read_exact_at(bytes, base).with_context(|| {
             format!("reading {} bytes of {}", inner + len, path.display())
         })?;
+        // Non-mmapped fallback only: bytes now live in the GPU buffer, so drop
+        // clean unmapped pages from the Linux page cache (mapped FileMapping
+        // buffers return above and are never advised DONTNEED).
+        crate::safetensors::drop_cached(&file, base, inner + len);
         Ok((buf, inner))
     }
 
