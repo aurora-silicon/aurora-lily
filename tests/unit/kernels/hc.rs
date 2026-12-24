@@ -1779,58 +1779,66 @@ fn inject_chain_timing() {
 fn up_mix_shape_kernels_match_generic() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(1113);
-    let (h, g, r) = (2560usize, 4usize, 320usize);
-    let k = g * h;
-    let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
-    let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
-    let up = random_q8(&ctx, &mut rng, k, r).0;
-    let bits = |t: &Tensor| -> Vec<u32> {
-        t.to_f32().expect("read").iter().map(|v| v.to_bits()).collect()
-    };
-    for m in 0..=HC_FUSED_MAX_ROWS {
-        // m = 0: the single-row kernel on logits.
-        let rows = m.max(1);
-        let hyper = cpu_ref::round_bf16(&random(&mut rng, rows * k, -3.0, 3.0));
-        let t_hyper =
-            Tensor::from_f32_as_bf16(&ctx, &hyper, &[rows, k]).expect("hyper");
-        let act = cpu_ref::round_bf16(&random(&mut rng, rows * r, -12.0, 12.0));
-        let t_act = Tensor::from_f32_as_bf16(&ctx, &act, &[rows, r]).expect("act");
-        let inv: Vec<f32> = random(&mut rng, rows * g, 0.05, 4.0);
-        let t_inv = Tensor::from_f32(&ctx, &inv, &[rows, g]).expect("inv_rms");
-        let run = |name: &'static str| -> Vec<u32> {
-            let mixed = Tensor::zeros(&ctx, &[rows, h], DType::BF16).expect("mixed");
-            let pass = ctx.begin_concurrent().expect("pass");
-            dispatch_read_up_mix(
-                &ctx,
-                &pass,
-                name,
-                &up,
-                &t_act,
-                &t_hyper,
-                &t_norm,
-                &t_inv,
-                &mixed,
-                h,
-                g,
-                rows,
-                m == 0,
-                1.0,
-            )
-            .expect("dispatch");
-            pass.level_barrier(&[&mixed]).expect("barrier");
-            pass.commit().expect("commit").wait_retain().expect("wait");
-            bits(&mixed)
+    let g = 4usize;
+    for (h, r) in [(2560usize, 320usize), (2048usize, 256usize)] {
+        let k = g * h;
+        let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
+        let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
+        let up = random_q8(&ctx, &mut rng, k, r).0;
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.to_f32().expect("read").iter().map(|v| v.to_bits()).collect()
         };
-        let generic = if m == 0 {
-            "hc_read_up_mix_q8_g4"
-        } else {
-            HC_UP_MIX_ROWS_FNS[g - 1][m - 1]
-        };
-        let special = up_mix_shape_kernel(generic, g, r, up.group_size);
-        assert_ne!(special, generic, "no specialized kernel for {generic}");
-        let (a, b) = (run(generic), run(special));
-        let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-        assert_eq!(diff, 0, "{special}: {diff} of {} differ from {generic}", a.len());
+        for m in 0..=HC_FUSED_MAX_ROWS {
+            // m = 0: the single-row kernel on logits.
+            let rows = m.max(1);
+            let hyper = cpu_ref::round_bf16(&random(&mut rng, rows * k, -3.0, 3.0));
+            let t_hyper =
+                Tensor::from_f32_as_bf16(&ctx, &hyper, &[rows, k]).expect("hyper");
+            let act = cpu_ref::round_bf16(&random(&mut rng, rows * r, -12.0, 12.0));
+            let t_act = Tensor::from_f32_as_bf16(&ctx, &act, &[rows, r]).expect("act");
+            let inv: Vec<f32> = random(&mut rng, rows * g, 0.05, 4.0);
+            let t_inv = Tensor::from_f32(&ctx, &inv, &[rows, g]).expect("inv_rms");
+            let run = |name: &'static str| -> Vec<u32> {
+                let mixed =
+                    Tensor::zeros(&ctx, &[rows, h], DType::BF16).expect("mixed");
+                let pass = ctx.begin_concurrent().expect("pass");
+                dispatch_read_up_mix(
+                    &ctx,
+                    &pass,
+                    name,
+                    &up,
+                    &t_act,
+                    &t_hyper,
+                    &t_norm,
+                    &t_inv,
+                    &mixed,
+                    h,
+                    g,
+                    rows,
+                    m == 0,
+                    1.0,
+                )
+                .expect("dispatch");
+                pass.level_barrier(&[&mixed]).expect("barrier");
+                pass.commit().expect("commit").wait_retain().expect("wait");
+                bits(&mixed)
+            };
+            let generic = if m == 0 {
+                "hc_read_up_mix_q8_g4"
+            } else {
+                HC_UP_MIX_ROWS_FNS[g - 1][m - 1]
+            };
+            let special = up_mix_shape_kernel(&ctx, generic, g, r, up.group_size);
+            assert_ne!(special, generic, "no specialized kernel for {generic} (r={r})");
+            let (a, b) = (run(generic), run(special));
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            assert_eq!(
+                diff,
+                0,
+                "{special} (r={r}): {diff} of {} differ from {generic}",
+                a.len()
+            );
+        }
     }
 }
 
