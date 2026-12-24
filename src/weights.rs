@@ -879,12 +879,13 @@ impl Loader<'_> {
         let has_q6 = src_bits.iter().any(|&(b, _)| b == 6);
         let has_q8 = src_bits.iter().any(|&(b, _)| b == 8);
         let mixed_bits = src_bits.iter().any(|&(b, _)| b != src_bits[0].0);
+        let all_unpackable =
+            src_bits.iter().all(|&(b, _)| matches!(b, 4 | 5 | 6 | 8));
         // Losslessly unpack sub-8-bit parts to 8-bit whenever a fused stack
         // mixes bit widths (e.g. oMLX 4-bit in_proj_qkv + 5-bit in_proj_z) or
         // contains 6-bit parts on a backend without native 6-bit kernels.
-        let unpack_to_q8 = (has_q6 && (!native_ext_bits || has_q8))
-            || (mixed_bits
-                && src_bits.iter().all(|&(b, _)| matches!(b, 4 | 5 | 6 | 8)));
+        let unpack_to_q8 = all_unpackable
+            && ((has_q6 && (!native_ext_bits || has_q8)) || mixed_bits);
         let mut target_bits: Option<usize> = None;
         for (i, &(b_raw, _)) in src_bits.iter().enumerate() {
             let b_eff = if unpack_to_q8 { 8 } else { b_raw };

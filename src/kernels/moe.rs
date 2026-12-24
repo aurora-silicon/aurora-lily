@@ -1140,6 +1140,7 @@ pub fn moe_gather_gemv_down_combine_named(
         && matches!(
             name,
             "moe_gather_gemv_q4_down_combine"
+                | "moe_gather_gemv_q4_down_combine_i8"
                 | "moe_gather_gemv_q8_down_combine"
                 | "moe_gather_gemv_q8_down_combine_i8"
         );

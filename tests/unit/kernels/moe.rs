@@ -1954,6 +1954,114 @@ fn gather_gate_up_matches_reference_form() {
     }
 }
 
+/// Default Q4 dispatch (`moe_gather_gemv_gate_up` / `moe_gather_gemv_down_combine`,
+/// which select the `_i8` kernels on `shaderInt8` Vulkan GPUs) against the
+/// reference forms, including odd `inter`, non-multiple-of-16 `H`, and
+/// non-power-of-two `gs`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gather_gemv_q4_default_dispatch_matches_reference() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(99);
+    let shared_gate = Tensor::from_f32(&ctx, &[0.3], &[1]).expect("gate");
+    for &(e, inter, gate_k, down_h, top_k, gs) in &[
+        (16usize, 193usize, 256usize, 130usize, 4usize, 64usize),
+        (8usize, 192usize, 192usize, 130usize, 4usize, 96usize),
+        (32usize, 640usize, 2560usize, 2560usize, 8usize, 64usize),
+    ] {
+        let gate = random_q4_stack(&ctx, &mut rng, e * inter, gate_k, gs);
+        let up = random_q4_stack(&ctx, &mut rng, e * inter, gate_k, gs);
+        let inp = smallm_inputs(&ctx, &mut rng, e, down_h, down_h, 1, top_k, "random");
+        let x = Tensor::from_f32_as_bf16(
+            &ctx,
+            &random_vec(&mut rng, gate_k, -2.0, 2.0),
+            &[gate_k],
+        )
+        .expect("x");
+
+        let act_ref = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act_ref");
+        let act_got = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act_got");
+        let pass = ctx.begin_concurrent().expect("pass");
+        moe_gather_gemv_gate_up_named(
+            &ctx,
+            &pass,
+            "moe_gather_gemv_q4_gate_up_ref",
+            &gate,
+            &up,
+            inter,
+            &x,
+            &inp.indices,
+            &act_ref,
+        )
+        .expect("ref gate_up");
+        moe_gather_gemv_gate_up(
+            &ctx,
+            &pass,
+            &gate,
+            &up,
+            inter,
+            &x,
+            &inp.indices,
+            &act_got,
+        )
+        .expect("default gate_up");
+        pass.commit_wait().expect("commit");
+        cpu_ref::assert_close(
+            &act_got.to_f32().expect("got"),
+            &act_ref.to_f32().expect("ref"),
+            2e-2,
+            2e-2,
+        );
+
+        let down_k = inter - (inter % gs);
+        let down = random_q4_stack(&ctx, &mut rng, e * down_h, down_k, gs);
+        let d_act = Tensor::from_f32_as_bf16(
+            &ctx,
+            &random_vec(&mut rng, top_k * down_k, -2.0, 2.0),
+            &[top_k, down_k],
+        )
+        .expect("d_act");
+        for shared in [false, true] {
+            let out_ref = Tensor::zeros(&ctx, &[down_h], DType::BF16).expect("out_ref");
+            let out_got = Tensor::zeros(&ctx, &[down_h], DType::BF16).expect("out_got");
+            let sh = if shared { Some((&inp.shared_out, &shared_gate)) } else { None };
+            let pass = ctx.begin_concurrent().expect("pass");
+            moe_gather_gemv_down_combine_named(
+                &ctx,
+                &pass,
+                "moe_gather_gemv_q4_down_combine_sg1",
+                &down,
+                down_h,
+                &d_act,
+                &inp.indices,
+                &inp.scores,
+                sh,
+                &out_ref,
+            )
+            .expect("ref down");
+            moe_gather_gemv_down_combine(
+                &ctx,
+                &pass,
+                &down,
+                down_h,
+                &d_act,
+                &inp.indices,
+                &inp.scores,
+                sh,
+                &out_got,
+            )
+            .expect("default down");
+            pass.commit_wait().expect("commit");
+            cpu_ref::assert_close(
+                &out_got.to_f32().expect("got"),
+                &out_ref.to_f32().expect("ref"),
+                2e-2,
+                2e-2,
+            );
+        }
+    }
+}
+
 /// What a dispatch's grid costs by itself on this driver: a kernel whose
 /// threads load one param and return (`moe_grid_probe`), over threadgroup
 /// counts and sizes (`LILY_GRID_PROBE=AxBxT,..`), 256 dispatches with a
