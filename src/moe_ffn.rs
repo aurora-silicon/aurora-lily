@@ -1666,7 +1666,14 @@ pub(crate) fn decode_moe(
                 (sg, &ms.shared_gate),
                 &target,
             )?;
-            pass.level_barrier(&[io.mlp_gu, &ms.shared_gate, &ms.indices, &ms.scores])?;
+            pass.level_barrier(&[
+                io.mlp_gu,
+                &ms.shared_gate,
+                &ms.router_logits,
+                &ms.indices,
+                &ms.scores,
+                &ms.router_done,
+            ])?;
             true
         } else {
             false

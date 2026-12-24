@@ -71,7 +71,7 @@ shared float k_norm_cf[DIM];
 shared float v_in_cf[DIM];
 shared float part_q_cf[DIM / 32];
 shared float part_k_cf[DIM / 32];
-shared float gates_cf[4];
+shared float gates_cf[2];
 shared float out_part_cf[4][DIM];
 shared float kv_part_cf[4][DIM];
 shared float norm_part_cf[DIM / 32];
@@ -103,8 +103,8 @@ void main() {
     } else if (tid == 3u * DIM) {
         const float x = bf16_value(U16(arg(1)).v[h]) + bf16_value(U16(arg(4)).v[h]);
         const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
-        gates_cf[2] = exp(-exp(F32(arg(3)).v[h]) * softplus);
-        gates_cf[3] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(2)).v[h])));
+        gates_cf[0] = exp(-exp(F32(arg(3)).v[h]) * softplus);
+        gates_cf[1] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(2)).v[h])));
     }
 
     const uint dv_tile = sg >> 2u;   // 0..3
@@ -125,8 +125,8 @@ void main() {
     const float tk = (part_k_cf[0] + part_k_cf[1]) + (part_k_cf[2] + part_k_cf[3]);
     const float inv_q_scale = (1.0 / max(sqrt(tq), 1e-12)) * scale;
     const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
-    const float decay = gates_cf[2];
-    const float beta = gates_cf[3];
+    const float decay = gates_cf[0];
+    const float beta = gates_cf[1];
 
     float kv_p = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {

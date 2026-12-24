@@ -243,6 +243,47 @@ pub fn gdn_step_conv_gated_fused(
     Ok(true)
 }
 
+/// Whether [`gdn_step_gated_coalesced_fast`] can run for the given tensors and
+/// head counts without failing preconditions after an earlier in-place conv
+/// window shift.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_gated_coalesced_fast_supported(
+    ctx: &MetalContext,
+    qkv_conv: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    state: &Tensor,
+    z: &Tensor,
+    norm_w: &Tensor,
+    out: &Tensor,
+    num_k_heads: usize,
+) -> bool {
+    if old_gdn_step() || ctx.max_workgroup_invocations() < 512 {
+        return false;
+    }
+    let num_heads = a.numel();
+    let dim = GDN_HEAD_DIM;
+    if num_heads == 0 || num_k_heads == 0 || !num_heads.is_multiple_of(num_k_heads) {
+        return false;
+    }
+    let c = (2 * num_k_heads + num_heads) * dim;
+    [qkv_conv, a, b, dt_bias, z, out].iter().all(|t| t.dtype() == DType::BF16)
+        && qkv_conv.numel() == c
+        && b.numel() == num_heads
+        && dt_bias.numel() == num_heads
+        && a_log.numel() == num_heads
+        && a_log.dtype() == DType::F32
+        && state.numel() == num_heads * dim * dim
+        && state.dtype() == DType::F32
+        && z.numel() == num_heads * dim
+        && norm_w.numel() == dim
+        && norm_w.dtype() == DType::F32
+        && out.numel() == num_heads * dim
+}
+
 /// Coalesced single-pass GDN decode step + fused gated RMSNorm for pre-convolved
 /// QKV (`qkv_conv`, written by `gemv_q8_r1_i8_bf16_conv4`): launches
 /// `(num_heads, 1, 1)` workgroups of 512 threads (2x the cores of

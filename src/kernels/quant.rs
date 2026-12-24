@@ -986,6 +986,8 @@ pub fn gemv_q8_r1_i8_sets_router_bf16_topk_e8_supported(
         && router.done.dtype() == DType::U32
         && router.done.numel() == 1
         && router.logits.binding().1.is_multiple_of(4)
+        && router.indices.binding().1.is_multiple_of(4)
+        && router.scores.binding().1.is_multiple_of(4)
         && router.done.binding().1.is_multiple_of(4)
 }
 
@@ -1010,11 +1012,15 @@ pub fn gemv_q8_r1_i8_sets_router_bf16_topk_e8(
     let (n1, _) = check_quant(w1)?;
     let e = router.w.rows;
     let top_k = router.indices.numel();
-    for out in [y0, y1, router.logits, router.indices, router.scores, router.done] {
+    let outs = [y0, y1, router.logits, router.indices, router.scores, router.done];
+    for (i, out) in outs.iter().enumerate() {
         crate::kernels::ensure_disjoint(x, out, "moe l0 input/out")?;
         crate::kernels::ensure_disjoint_quant(w0, out, "moe l0 s0/out")?;
         crate::kernels::ensure_disjoint_quant(w1, out, "moe l0 s1/out")?;
         crate::kernels::ensure_disjoint(&router.w.t, out, "moe l0 router_w/out")?;
+        for other in &outs[i + 1..] {
+            crate::kernels::ensure_disjoint(out, other, "moe l0 out/out")?;
+        }
     }
     let sg = moe_router_sg(ctx, router.renorm);
     let router_wgs = e.div_ceil(sg);
@@ -1137,6 +1143,7 @@ pub fn gemv_q8_r1_i8_bf16_conv4(
     }
     crate::kernels::ensure_disjoint(conv_win, qkv_conv, "gdn conv4 win/qkv_conv")?;
     crate::kernels::ensure_disjoint(y, qkv_conv, "gdn conv4 y/qkv_conv")?;
+    crate::kernels::ensure_disjoint(y, conv_win, "gdn conv4 y/win")?;
     let sg = q8_r1_sg().min(n.max(1));
     let pipeline =
         ctx.pipeline("gemv_q8_r1_i8_bf16_conv4", SOURCE, MslVersion::V3_1)?;

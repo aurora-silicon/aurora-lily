@@ -159,7 +159,8 @@ float q8r1_conv4_silu(float b0, float w0, float b1, float w1, float b2, float w2
     acc += b1 * w1;
     acc += b2 * w2;
     acc += bx * w3;
-    return acc / (1.0 + exp(-acc));
+    precise float y = acc / (1.0 + exp(-acc));
+    return y;
 }
 #endif
 #ifdef KERNEL_gemv_q8_r1_i8_from_swiglu
@@ -413,7 +414,12 @@ void main() {
             }
         }
         memoryBarrierBuffer();
-        barrier();
+        controlBarrier(
+            gl_ScopeWorkgroup,
+            gl_ScopeWorkgroup,
+            gl_StorageSemanticsBuffer | gl_StorageSemanticsShared,
+            gl_SemanticsAcquireRelease
+        );
         if (tid == 0u) {
             uint prev = atomicAdd(
                 CohU32R(arg(13)).v[0],
@@ -426,6 +432,11 @@ void main() {
         }
         barrier();
         if (sh_last_router == 0u) return;
+        memoryBarrier(
+            gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire
+        );
 
         // Phase 2: Last exiting router WG executes moe_router_topk_e8.
         const uint EPL = 8u;
@@ -464,7 +475,8 @@ void main() {
 
             precise float local_sum = 0.0;
             for (uint i = tid; i < E; i += tg_size) {
-                precise float ev = exp(r_logits.v[i] - gmax);
+                float lv = r_logits.v[i];
+                precise float ev = exp(lv - gmax);
                 sh_probs[i] = ev;
                 local_sum += ev;
             }
