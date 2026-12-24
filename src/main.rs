@@ -378,7 +378,7 @@ struct Cli {
     /// `\n</think>\n\n` once so the model continues to its answer or tool
     /// call (request field `strict_thinking`). Ignored with `ignore_eos` or
     /// when thinking is off.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
     strict_thinking: bool,
 
     /// JSON file replacing the texts the thinking controls insert:

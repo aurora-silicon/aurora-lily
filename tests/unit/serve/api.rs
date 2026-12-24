@@ -200,18 +200,22 @@ fn thinking_fields_override_the_defaults_and_kwargs_win() {
     };
     let s = own.resolve(&defaults, Some(8000), 5);
     assert_eq!(
-        (s.budget, s.nudges, s.tool_call_ends_thinking),
-        (Some(3000), false, false)
+        (s.budget, s.nudges, s.tool_call_ends_thinking, s.strict_thinking),
+        (Some(3000), false, false, true)
     );
     // chat_template_kwargs win over the top-level fields.
-    let kwargs =
-        serde_json::json!({"thinking_budget": 100, "tool_call_ends_thinking": true});
+    let kwargs = serde_json::json!({
+        "thinking_budget": 100,
+        "tool_call_ends_thinking": true,
+        "strict_thinking": false
+    });
     let merged = ThinkingFields::from_kwargs(kwargs.as_object().unwrap())
         .unwrap()
         .or(own.clone());
     assert_eq!(merged.thinking_budget, Some(100));
     assert_eq!(merged.tool_call_ends_thinking, Some(true));
     assert_eq!(merged.thinking_nudges, Some(false));
+    assert_eq!(merged.strict_thinking, Some(false));
     let bad = serde_json::json!({"thinking_nudges": "yes"});
     assert!(ThinkingFields::from_kwargs(bad.as_object().unwrap()).is_err());
     // Off by default: no control at all.

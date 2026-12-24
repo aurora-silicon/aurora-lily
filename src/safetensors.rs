@@ -217,14 +217,13 @@ pub(crate) fn drop_cached(file: &File, start: u64, len: usize) {
     if len == 0 {
         return;
     }
+    let (Ok(off), Ok(n)) = (libc::off_t::try_from(start), libc::off_t::try_from(len))
+    else {
+        return;
+    };
     // SAFETY: advice on a valid descriptor; the return value is ignored.
     unsafe {
-        libc::posix_fadvise(
-            file.as_raw_fd(),
-            start as libc::off_t,
-            len as libc::off_t,
-            libc::POSIX_FADV_DONTNEED,
-        );
+        libc::posix_fadvise(file.as_raw_fd(), off, n, libc::POSIX_FADV_DONTNEED);
     }
 }
 
