@@ -111,6 +111,66 @@ fn parses_radixark_qwen4_dflash2_config() {
 }
 
 #[test]
+fn parses_incoai_qwen4_dflash2_config() {
+    // Matches https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/raw/main/config.json
+    let json = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "draft_vocab_size": 248320,
+        "dflash_config": {
+            "block_size": 8,
+            "target_layer_ids": [19, 23, 27, 31, 35],
+            "num_target_layers": null,
+            "mask_token_id": 248077,
+            "mask_token": "<|MASK|>",
+            "attention_mode": "gqa",
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "output_multiplier": 1.0,
+            "final_logit_softcapping": null
+        },
+        "head_dim": 128,
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "is_causal": true,
+        "layer_types": [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention"
+        ],
+        "num_attention_heads": 16,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 2,
+        "partial_rotary_factor": 1.0,
+        "rms_norm_eps": 1e-06,
+        "rope_parameters": {
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 1.0,
+            "rope_type": "default",
+            "use_fope": false
+        },
+        "rope_theta": 10000000,
+        "sliding_window": 2048,
+        "use_gemma_norm": false,
+        "vocab_size": 248320
+    }"#;
+    let target = dummy_qwen4_config();
+    let cfg =
+        DFlash2Config::from_json(json, &target).expect("parse incoai Qwen4 config");
+    assert!(cfg.is_v2);
+    assert!(cfg.is_causal);
+    assert!(!cfg.uses_hc_mean_capture());
+    assert_eq!(cfg.max_drafts(), 7);
+    assert_eq!(cfg.target_layer_ids, vec![19, 23, 27, 31, 35]);
+    assert_eq!(cfg.mask_token_id, 248_077);
+    assert_eq!(cfg.selector_rank, 256);
+}
+
+#[test]
 fn parses_incoai_qwen38_and_glm53_bidirectional_dflash2_configs() {
     let qwen38_json = br#"{
         "architectures": ["DFlash2DraftModel"],

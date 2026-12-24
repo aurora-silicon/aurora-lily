@@ -121,7 +121,8 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     tails: usize,
     /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
-    /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
+    /// directory (e.g. `incoai/Qwen4-35B-A3B-DFlash2`,
+    /// `RadixArk/Qwen4-35B-A3B-Dflash2`,
     /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
     /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
     /// (default: `LILY_DFLASH2`; keeps the checkpoint's built-in MTP / DSpark

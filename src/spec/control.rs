@@ -390,6 +390,71 @@ pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
     )
 }
 
+/// Confidence-budgeted allocation of `total_spare` speculative verify rows
+/// across concurrent requests in a batch (oMLX #6913).
+///
+/// Each request `r` provides its top-1 proposal probability chain `probs[r]`
+/// and per-request ceiling `caps[r]`. Because expected accepted tokens
+/// `E_r(k_r) = 1 + sum_{j=1}^{k_r} prod_{i<j} (p_{r,i} * CAL)` is separable
+/// and strictly concave in `k_r` while verify step cost grows linearly with
+/// total extra rows (`1.0` for 0 extra rows,
+/// `first_step_cost + marginal_slope * (extra - 1)` for `extra >= 1`), greedily awarding the next row to the
+/// request with the largest conditional acceptance probability maximizes total
+/// expected emitted tokens at every budget level. Stops early once adding a
+/// row would lower aggregate expected tokens per unit step cost (unless
+/// `first_step_cost <= 0.0`, in which case all available `total_spare` rows
+/// are assigned up to the sum of caps).
+pub fn allocate_batched_dflash2_budget(
+    prob_chains: &[&[f32]],
+    caps: &[usize],
+    total_spare: usize,
+    first_step_cost: f32,
+    marginal_slope: f32,
+) -> Vec<usize> {
+    let n = prob_chains.len().min(caps.len());
+    let mut alloc = vec![0usize; prob_chains.len()];
+    if n == 0 || total_spare == 0 {
+        return alloc;
+    }
+    const CAL: f32 = 0.85;
+    let mut cum_p = vec![1.0f32; n];
+    let mut used = 0usize;
+    let mut total_exp = n as f32;
+    let cost_for = |extra: usize| -> f32 {
+        if extra == 0 {
+            1.0
+        } else {
+            first_step_cost + marginal_slope * ((extra - 1) as f32)
+        }
+    };
+    while used < total_spare {
+        let mut best: Option<(usize, f32)> = None;
+        for r in 0..n {
+            let k = alloc[r];
+            if k >= caps[r] || k >= prob_chains[r].len() {
+                continue;
+            }
+            let next_p = cum_p[r] * (prob_chains[r][k].clamp(0.0, 1.0) * CAL).min(1.0);
+            if best.is_none_or(|(_, bp)| next_p > bp) {
+                best = Some((r, next_p));
+            }
+        }
+        let Some((r, gain)) = best else { break };
+        if first_step_cost > 0.0 && marginal_slope >= 0.0 {
+            let cur_score = total_exp / cost_for(used).max(1e-6);
+            let next_score = (total_exp + gain) / cost_for(used + 1).max(1e-6);
+            if next_score <= cur_score {
+                break;
+            }
+        }
+        alloc[r] += 1;
+        cum_p[r] = gain;
+        total_exp += gain;
+        used += 1;
+    }
+    alloc
+}
+
 /// Truncates an MTP proposal sequence using per-position raw softmax confidence
 /// thresholds (`thresholds[i]` is the minimum probability required to keep
 /// proposal `i`). Always stops at the first position below its threshold.

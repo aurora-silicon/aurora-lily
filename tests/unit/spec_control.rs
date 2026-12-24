@@ -124,6 +124,37 @@ fn adaptive_depth_disabled_stays_pinned() {
 }
 
 #[test]
+fn batched_dflash2_budget_favors_confident_request_and_stops_when_unprofitable() {
+    let sure: &[f32] = &[0.98, 0.96, 0.94, 0.92];
+    let unsure: &[f32] = &[0.10, 0.05, 0.05, 0.05];
+    let alloc =
+        allocate_batched_dflash2_budget(&[sure, unsure], &[4, 4], 4, 1.16, 0.16);
+    // At CAL=0.85 with two requests (base exp=2.0), the 4th draft on `sure`
+    // adds 0.4247 expected tokens while raising cost from 1.48 to 1.64,
+    // lowering E/cost (2.7404 -> 2.7320), so stopping at [3, 0] is optimal.
+    assert_eq!(alloc, vec![3, 0], "confident request should get optimal rows only");
+
+    // Empty / zero-budget edge cases.
+    assert_eq!(
+        allocate_batched_dflash2_budget(&[], &[], 4, 1.16, 0.16),
+        Vec::<usize>::new()
+    );
+    assert_eq!(
+        allocate_batched_dflash2_budget(&[sure, unsure], &[4, 4], 0, 1.16, 0.16),
+        vec![0, 0]
+    );
+    // Caps are strictly respected.
+    let capped = allocate_batched_dflash2_budget(
+        &[sure, &[0.95, 0.90, 0.85, 0.80]],
+        &[2, 1],
+        6,
+        0.0,
+        0.0,
+    );
+    assert_eq!(capped, vec![2, 1]);
+}
+
+#[test]
 fn suffix_only_matches_full_index_through_a_history_rebuild() {
     let mut full = ContextCopy::new(true);
     let mut suffix = ContextCopy::suffix_only();
