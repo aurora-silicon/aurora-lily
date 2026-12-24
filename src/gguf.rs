@@ -540,6 +540,7 @@ impl Gguf {
         let file = File::open(&self.path)?;
         let mut b = vec![0u8; len];
         file.read_exact_at(&mut b, offset)?;
+        crate::safetensors::drop_cached(&file, offset, len);
         Ok(b)
     }
 

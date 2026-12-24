@@ -111,3 +111,15 @@ fn rejects_shape_dtype_byte_length_mismatch() {
     assert!(ckpt.read("z").unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn drop_cached_handles_zero_and_nonzero_ranges() {
+    let payload = vec![0xABu8; 64 * 1024];
+    let path = temp_file("drop-cached", &payload);
+    let file = File::open(&path).expect("open temp file");
+    drop_cached(&file, 0, 0);
+    drop_cached(&file, 0, payload.len());
+    // File contents remain completely readable after DONTNEED advice.
+    assert_eq!(std::fs::read(&path).expect("re-read"), payload);
+    let _ = std::fs::remove_file(&path);
+}
