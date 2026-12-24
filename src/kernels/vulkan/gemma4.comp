@@ -935,41 +935,44 @@ void main() {
         uint s = lane / tasks;
         uint t = lane - s * tasks;
         const uint total = used * tasks;
-        for (uint u = lane; u < total; u += 32u) {
-            const uint slot = i * used + s;
-            const uint e = subgroupShuffle(my_e, s);
-            const float we = subgroupShuffle(my_w, s);
-            const uint64_t b = arg(0) + (uint64_t(e) * H + r) * row_bytes + uint64_t(t) * 34u;
-            const uint64_t x = arg(1) + 4u * (uint64_t(slot) * F + t * GLM53_TASK);
-            const float d = glm53_h2f(uint(G4U16RO(b).v[0]));
-            const u16vec4 qv0 = G4U16x4RO(b + 2u).v[0];
-            const u16vec4 qv1 = G4U16x4RO(b + 10u).v[0];
-            const u16vec4 qv2 = G4U16x4RO(b + 18u).v[0];
-            const u16vec4 qv3 = G4U16x4RO(b + 26u).v[0];
-            const u16vec4 qvs[4] = u16vec4[4](qv0, qv1, qv2, qv3);
-            vec4 sum = vec4(0.0);
-            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        for (uint u0 = 0u; u0 < total; u0 += 32u) {
+            const bool live = (u0 + lane) < total;
+            const uint e = subgroupShuffle(my_e, live ? s : 0u);
+            const float we = subgroupShuffle(my_w, live ? s : 0u);
+            if (live) {
+                const uint slot = i * used + s;
+                const uint64_t b = arg(0) + (uint64_t(e) * H + r) * row_bytes + uint64_t(t) * 34u;
+                const uint64_t x = arg(1) + 4u * (uint64_t(slot) * F + t * GLM53_TASK);
+                const float d = glm53_h2f(uint(G4U16RO(b).v[0]));
+                const u16vec4 qv0 = G4U16x4RO(b + 2u).v[0];
+                const u16vec4 qv1 = G4U16x4RO(b + 10u).v[0];
+                const u16vec4 qv2 = G4U16x4RO(b + 18u).v[0];
+                const u16vec4 qv3 = G4U16x4RO(b + 26u).v[0];
+                const u16vec4 qvs[4] = u16vec4[4](qv0, qv1, qv2, qv3);
+                vec4 sum = vec4(0.0);
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
 #ifdef KERNEL_gemma4_moe_down_q8_0_i8
-                const vec4 w0 = vec4(unpack8(int(pack32(qvs[g].xy))));
-                const vec4 w1 = vec4(unpack8(int(pack32(qvs[g].zw))));
-                sum = fma(w0, G4F32x4RO(x).v[2u * g], sum);
-                sum = fma(w1, G4F32x4RO(x).v[2u * g + 1u], sum);
+                    const vec4 w0 = vec4(unpack8(int(pack32(qvs[g].xy))));
+                    const vec4 w1 = vec4(unpack8(int(pack32(qvs[g].zw))));
+                    sum = fma(w0, G4F32x4RO(x).v[2u * g], sum);
+                    sum = fma(w1, G4F32x4RO(x).v[2u * g + 1u], sum);
 #else
-                const uint pw0 = (uint(qvs[g].x) | (uint(qvs[g].y) << 16u)) ^ 0x80808080u;
-                const uint pw1 = (uint(qvs[g].z) | (uint(qvs[g].w) << 16u)) ^ 0x80808080u;
-                const f16vec2 e0 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
-                const f16vec2 o0 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                const f16vec2 e1 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
-                const f16vec2 o1 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                sum = fma(vec4(float(e0.x), float(o0.x), float(e0.y), float(o0.y)), G4F32x4RO(x).v[2u * g], sum);
-                sum = fma(vec4(float(e1.x), float(o1.x), float(e1.y), float(o1.y)), G4F32x4RO(x).v[2u * g + 1u], sum);
+                    const uint pw0 = (uint(qvs[g].x) | (uint(qvs[g].y) << 16u)) ^ 0x80808080u;
+                    const uint pw1 = (uint(qvs[g].z) | (uint(qvs[g].w) << 16u)) ^ 0x80808080u;
+                    const f16vec2 e0 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+                    const f16vec2 o0 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                    const f16vec2 e1 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+                    const f16vec2 o1 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                    sum = fma(vec4(float(e0.x), float(o0.x), float(e0.y), float(o0.y)), G4F32x4RO(x).v[2u * g], sum);
+                    sum = fma(vec4(float(e1.x), float(o1.x), float(e1.y), float(o1.y)), G4F32x4RO(x).v[2u * g + 1u], sum);
 #endif
-            }
-            acc = fma(we * d, (sum.x + sum.y) + (sum.z + sum.w), acc);
-            t += 32u;
-            while (t >= tasks) {
-                t -= tasks;
-                s += 1u;
+                }
+                acc = fma(we * d, (sum.x + sum.y) + (sum.z + sum.w), acc);
+                t += 32u;
+                while (t >= tasks) {
+                    t -= tasks;
+                    s += 1u;
+                }
             }
         }
     }

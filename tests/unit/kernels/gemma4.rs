@@ -1108,6 +1108,50 @@ fn moe_down_partial_rows_match_cpu() {
     }
 }
 
+/// Q8_0 `moe_down` tail iterations where `0 < (used * (F / 32)) % 32 < used`:
+/// `subgroupShuffle(my_e, s)` must remain uniform across all 32 lanes so tail
+/// lanes never read from inactive lanes.
+#[test]
+fn moe_down_q8_0_tail_shuffle_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(35);
+    const UNWRITTEN: f32 = 1234.5;
+    for &(ff, ne, used, hid) in &[(128usize, 12usize, 9usize, 37usize), (192, 10, 6, 41)] {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, ne * hid * ff);
+        let dn = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, ff, ne * hid).unwrap();
+        let dnw = decode(GgmlType::Q8_0, &raw);
+        let m = 2usize;
+        let mid = f32s(&mut rng, m * used * ff, -1.0, 1.0);
+        let sel: Vec<u32> = (0..m * used)
+            .map(|k| ((3 * (k / used) + k % used) % ne) as u32)
+            .collect();
+        let wts = f32s(&mut rng, m * used, 0.1, 0.5);
+        let out = tensor(&ctx, &vec![UNWRITTEN; m * hid + 64]);
+        let tmid = tensor(&ctx, &mid);
+        let tsel = u32s(&ctx, &sel);
+        let twts = tensor(&ctx, &wts);
+        run(&ctx, |p| {
+            moe_down(&ctx, p, &dn, hid, &tmid, &tsel, &twts, &out, m, used).unwrap()
+        });
+        let mut want = vec![UNWRITTEN; m * hid + 64];
+        for i in 0..m {
+            for r in 0..hid {
+                want[i * hid + r] = (0..used)
+                    .map(|s| {
+                        let (k, e) = (i * used + s, sel[i * used + s] as usize);
+                        wts[k]
+                            * dot(
+                                &dnw[(e * hid + r) * ff..][..ff],
+                                &mid[k * ff..][..ff],
+                            )
+                    })
+                    .sum();
+            }
+        }
+        assert_close(&out.to_f32().unwrap(), &want, 1e-4, 1e-4);
+    }
+}
+
 /// The grouped experts of a prompt run against a CPU reference that rounds
 /// as the kernels do: weights to bfloat to nearest with ties away from zero,
 /// the input and the weighted GeGLU output to nearest even, f32 sums. Each

@@ -2911,7 +2911,7 @@ pub(super) fn run_moe_block<'a>(
                 )?;
                 let _ = sdq;
                 shared_down_done = true;
-                p.level_barrier(&[&topk_idx, &topk_scores])?;
+                p.level_barrier(&[&topk_idx, &topk_scores, &shared_buf])?;
             } else {
                 elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
                 p.level_barrier(&[&topk_idx, &topk_scores, &a_s])?;
@@ -3316,7 +3316,7 @@ pub(super) fn run_moe_block<'a>(
                     m,
                     k,
                 )?;
-                p.level_barrier(&[&expert_act, &shared_buf])?;
+                p.level_barrier(&[&expert_act])?;
                 true
             } else if let Some(a_s) = &shared_act_ready
                 && let Some(sd) = &m_cfg.shared_down
