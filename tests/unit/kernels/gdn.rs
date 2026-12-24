@@ -2994,3 +2994,72 @@ fn gdn_verify_packed_timing() {
          rollback copy={rc:.3}ms replay(keep=4)={rr:.3}ms"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_step_gated_coalesced_fast_matches_conv_gated() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let (hk, h, dim) = (4usize, 8usize, GDN_HEAD_DIM);
+    let c = (2 * hk + h) * dim;
+    let scale = (dim as f32).sqrt().recip();
+    let eps = 1e-6f32;
+    let mut rng = StdRng::seed_from_u64(9002);
+
+    let conv_w = random_vec(&mut rng, 4 * c, -0.5, 0.5);
+    let win_init = random_vec(&mut rng, 3 * c, -0.5, 0.5);
+    let state_init = random_vec(&mut rng, h * dim * dim, -0.1, 0.1);
+    let a_log = random_vec(&mut rng, h, -1.0, 0.5);
+    let dt_bias = random_vec(&mut rng, h, -0.5, 0.5);
+    let norm_w = random_vec(&mut rng, dim, 0.5, 1.5);
+
+    let t_cw = Tensor::from_f32_as_bf16(&ctx, &conv_w, &[4, c]).unwrap();
+    let t_alog = Tensor::from_f32(&ctx, &a_log, &[h]).unwrap();
+    let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).unwrap();
+    let t_nw = Tensor::from_f32(&ctx, &norm_w, &[dim]).unwrap();
+
+    for gate_act in [GdnGate::Silu, GdnGate::Sigmoid] {
+        let win_ref = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+        let win_fast = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+        let st_ref = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+        let st_fast = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+
+        for _step in 0..3 {
+            let qkv = random_vec(&mut rng, c, -0.5, 0.5);
+            let a = random_vec(&mut rng, h, -1.0, 1.0);
+            let b = random_vec(&mut rng, h, -1.0, 1.0);
+            let z = random_vec(&mut rng, h * dim, -1.0, 1.0);
+            let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[c]).unwrap();
+            let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[h]).unwrap();
+            let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[h]).unwrap();
+            let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[h, dim]).unwrap();
+            let qkv_conv = Tensor::zeros(&ctx, &[c], DType::BF16).unwrap();
+            let out_ref = Tensor::zeros(&ctx, &[h, dim], DType::BF16).unwrap();
+            let out_fast = Tensor::zeros(&ctx, &[h, dim], DType::BF16).unwrap();
+
+            let pass = ctx.begin().unwrap();
+            assert!(
+                gdn_step_conv_gated_fused(
+                    &ctx, &pass, &t_qkv, &win_ref, &t_cw, &t_a, &t_b, &t_alog, &t_dt,
+                    &st_ref, &t_z, &t_nw, &out_ref, scale, hk, eps, gate_act,
+                )
+                .unwrap()
+            );
+            conv1d_step(&ctx, &pass, &win_fast, &t_qkv, &t_cw, &qkv_conv).unwrap();
+            pass.level_barrier(&[&qkv_conv, &win_fast]).unwrap();
+            assert!(
+                gdn_step_gated_coalesced_fast(
+                    &ctx, &pass, &qkv_conv, &t_a, &t_b, &t_alog, &t_dt, &st_fast, &t_z,
+                    &t_nw, &out_fast, scale, hk, eps, gate_act,
+                )
+                .unwrap()
+            );
+            pass.commit_wait().unwrap();
+
+            assert_eq!(out_fast.raw_bytes(), out_ref.raw_bytes(), "out mismatch");
+            assert_eq!(st_fast.raw_bytes(), st_ref.raw_bytes(), "state mismatch");
+        }
+    }
+}

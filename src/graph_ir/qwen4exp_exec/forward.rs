@@ -3,8 +3,8 @@
 
 use anyhow::Context as _;
 
-use super::*;
 use super::state::{HcScratch, PleScratch, PrefillScratch};
+use super::*;
 
 impl Qwen4ExpGraphExec {
     // --- n-gram staging / gather -------------------------------------------
@@ -128,7 +128,11 @@ impl Qwen4ExpGraphExec {
         copy_words(ctx, pass, &ps.branch_out, &ps.x)
     }
 
-    pub(super) fn stage_draft_rows(&self, s: &Qwen4ExpGraphScratch, ids: &[u32]) -> Result<()> {
+    pub(super) fn stage_draft_rows(
+        &self,
+        s: &Qwen4ExpGraphScratch,
+        ids: &[u32],
+    ) -> Result<()> {
         if let (Some(e), Some(ps)) = (&self.embed_paged, &s.prefill) {
             e.fill(ids, &ps.x)?;
         }
@@ -913,6 +917,67 @@ impl Qwen4ExpGraphExec {
         conv_window: &Tensor,
         hc_inject: Option<HcInjectTarget<'_>>,
     ) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Ok(in_w) = w.in_proj.affine()
+            && !crate::kernels::gdn::old_gdn_step()
+            && ctx.max_workgroup_invocations() >= 512
+            && self.cfg.linear_num_value_heads > 0
+            && self.cfg.linear_num_key_heads > 0
+            && self
+                .cfg
+                .linear_num_value_heads
+                .is_multiple_of(self.cfg.linear_num_key_heads)
+            && crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4_supported(
+                ctx,
+                in_w,
+                &s.hc.mixed,
+                &s.gdn_in,
+                conv_window,
+                &w.conv_w,
+                &s.qkv_conv,
+            )
+        {
+            crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4(
+                ctx,
+                pass,
+                in_w,
+                &s.hc.mixed,
+                &s.gdn_in,
+                conv_window,
+                &w.conv_w,
+                &s.qkv_conv,
+            )?;
+            pass.level_barrier(&[&s.qkv_conv, &s.gdn_in, conv_window])?;
+            let did_fast = crate::kernels::gdn::gdn_step_gated_coalesced_fast(
+                ctx,
+                pass,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.gdn_scale,
+                self.cfg.linear_num_key_heads,
+                self.cfg.rms_norm_eps,
+                self.gdn_gate,
+            )?;
+            ensure!(did_fast, "gdn_step_gated_coalesced_fast unexpectedly declined");
+            pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
+            return self.project_branch_out(
+                ctx,
+                pass,
+                &s.gdn_gated,
+                &w.out_proj,
+                &s.branch_out,
+                None,
+                1,
+                hc_inject,
+            );
+        }
         linear_gemv(ctx, pass, &w.in_proj, &s.hc.mixed, &s.gdn_in)?;
         pass.level_barrier(&[&s.gdn_in])?;
         #[cfg(target_os = "linux")]
@@ -1481,7 +1546,15 @@ impl Qwen4ExpGraphExec {
                 if sidecar.adaptive {
                     if pass_idx == 0 {
                         copy_words(ctx, &pass, &scratch.hyper, &ld.s_prev)?;
-                        loop_hc_syndrome(ctx, &pass, &scratch.hyper, &ld.syn2, 1, h, g)?;
+                        loop_hc_syndrome(
+                            ctx,
+                            &pass,
+                            &scratch.hyper,
+                            &ld.syn2,
+                            1,
+                            h,
+                            g,
+                        )?;
                         loop_select_rows(
                             ctx,
                             &pass,
@@ -1586,10 +1659,8 @@ impl Qwen4ExpGraphExec {
         token: u32,
         draw: Draw<'_>,
     ) -> Result<Option<PendingPass<'a>>> {
-        let Some(sidecar) = self
-            .loop_sidecar
-            .as_deref()
-            .filter(|sc| sc.uses_adaptive_decode())
+        let Some(sidecar) =
+            self.loop_sidecar.as_deref().filter(|sc| sc.uses_adaptive_decode())
         else {
             return Ok(None);
         };
@@ -1855,9 +1926,7 @@ impl Qwen4ExpGraphExec {
         let scratch = &mut scratch.scratch;
         check_tokens(&[token], self.cfg.vocab_size)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
-        core.next_token
-            .view(0, &[1])?
-            .write_bytes(bytemuck::cast_slice(&[token]))?;
+        core.next_token.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[token]))?;
         self.prepare_step_inputs(state, scratch, token)?;
         let token_buf = core.next_token.view(0, &[1])?;
         let pending =
@@ -3453,7 +3522,6 @@ impl Qwen4ExpGraphExec {
         }
         Ok(())
     }
-
 
     // --- continuous batching (rows::DeviceGraph) ---------------------------
 
