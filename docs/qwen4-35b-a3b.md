@@ -513,7 +513,8 @@ non-matrix-unit path) on 2026-12-03:
 
 Pass `--dflash2 <DIR>` (or set `LILY_DFLASH2=<DIR>`) to `lily` or `lily-bench`
 to run an external `DFlash2DraftModel` checkpoint such as
-[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+[`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+(or [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), same layout and config)
 on Qwen4-35B-A3B, [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
 on Qwen3.8-Flash-Next, or [`incoai/GLM-5.3-Flash-DFlash2`](https://huggingface.co/incoai/GLM-5.3-Flash-DFlash2)
 on GLM-5.3-Flash (`src/dflash2.rs`, `src/kernels/dflash2.rs`,

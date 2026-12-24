@@ -1,11 +1,13 @@
 //! DFlash2 parallel block-diffusion speculative drafter shared across models
-//! (`RadixArk/Qwen4-35B-A3B-Dflash2`, `incoai/Qwen3.8-Flash-Next-DFlash2`,
-//! `incoai/GLM-5.3-Flash-DFlash2`; `architectures: ["DFlash2DraftModel"]`).
+//! (`incoai/Qwen4-35B-A3B-DFlash2`, `RadixArk/Qwen4-35B-A3B-Dflash2`,
+//! `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`;
+//! `architectures: ["DFlash2DraftModel"]`).
 //!
 //! Architecture summary (matching SGLang `srt/models/dflash.py` at commit
 //! `c19e9c7d` and oMLX `v0.8.6rc1` PRs `#5941` / `#6059`):
 //! - Taps `K = 5` target hidden states (`target_layer_ids`).
-//!   - Causal checkpoints (`is_causal: true`, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!   - Causal checkpoints (`is_causal: true`, e.g. `incoai/Qwen4-35B-A3B-DFlash2`
+//!     and `RadixArk/Qwen4-35B-A3B-Dflash2`)
 //!     tap the already-computed `[m, H]` mixed attention input (`attn_hc`)
 //!     entering layer `l + 1`.
 //!   - Bidirectional checkpoints (`is_causal: false`, e.g.
@@ -262,7 +264,8 @@ pub struct DFlash2Config {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub rms_norm_eps: f32,
-    /// True when every draft layer is causal (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
+    /// True when every draft layer is causal (e.g. `incoai/Qwen4-35B-A3B-DFlash2`
+    /// or `RadixArk/Qwen4-35B-A3B-Dflash2`).
     pub is_causal: bool,
     /// Per-layer causality (`layer_types` + optional `is_causal` override,
     /// matching `z-lab/dflash/main/dflash/model.py`).
@@ -777,8 +780,8 @@ pub fn dflash2_dir_from_env() -> Option<PathBuf> {
 }
 
 pub use crate::spec::control::{
-    DrafterKind, HybridDrafter, dflash2_hybrid_env, draft_gate_env,
-    gate_dflash2_proposals, gate_dflash2_proposals_with_cost,
+    DrafterKind, HybridDrafter, allocate_batched_dflash2_budget, dflash2_hybrid_env,
+    draft_gate_env, gate_dflash2_proposals, gate_dflash2_proposals_with_cost,
 };
 
 /// One grouped dynamic convolution's weights (`attention_conv` or `mlp_conv`).
