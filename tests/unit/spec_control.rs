@@ -152,6 +152,15 @@ fn batched_dflash2_budget_favors_confident_request_and_stops_when_unprofitable()
         0.0,
     );
     assert_eq!(capped, vec![2, 1]);
+
+    // Non-finite and zero probabilities must never steal budget, even when
+    // early stopping is disabled (`first_step_cost <= 0.0` or `marginal_slope < 0.0`).
+    let bad: &[f32] = &[f32::NAN, f32::INFINITY, 0.99];
+    let zero: &[f32] = &[0.0, 0.95];
+    assert_eq!(
+        allocate_batched_dflash2_budget(&[bad, zero, &[0.8]], &[3, 2, 1], 6, 0.0, -0.1),
+        vec![0, 0, 1]
+    );
 }
 
 #[test]

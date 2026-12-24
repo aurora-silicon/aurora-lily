@@ -402,8 +402,14 @@ pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
 /// request with the largest conditional acceptance probability maximizes total
 /// expected emitted tokens at every budget level. Stops early once adding a
 /// row would lower aggregate expected tokens per unit step cost (unless
-/// `first_step_cost <= 0.0`, in which case all available `total_spare` rows
-/// are assigned up to the sum of caps).
+/// `first_step_cost <= 0.0` or `marginal_slope < 0.0`, in which case all
+/// positive-gain proposals up to `total_spare` and the per-request caps are
+/// assigned). Non-finite or non-positive probabilities contribute zero gain
+/// and are never assigned.
+///
+/// Pure policy helper alongside [`gate_dflash2_proposals_with_cost`], ready for
+/// batched DFlash2 verify once `draft_initial_batch` surfaces per-proposal
+/// probabilities.
 pub fn allocate_batched_dflash2_budget(
     prob_chains: &[&[f32]],
     caps: &[usize],
@@ -434,12 +440,20 @@ pub fn allocate_batched_dflash2_budget(
             if k >= caps[r] || k >= prob_chains[r].len() {
                 continue;
             }
-            let next_p = cum_p[r] * (prob_chains[r][k].clamp(0.0, 1.0) * CAL).min(1.0);
+            let raw = prob_chains[r][k];
+            let p = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+            let next_p = cum_p[r] * p * CAL;
+            if next_p <= 0.0 {
+                continue;
+            }
             if best.is_none_or(|(_, bp)| next_p > bp) {
                 best = Some((r, next_p));
             }
         }
         let Some((r, gain)) = best else { break };
+        if gain <= 0.0 {
+            break;
+        }
         if first_step_cost > 0.0 && marginal_slope >= 0.0 {
             let cur_score = total_exp / cost_for(used).max(1e-6);
             let next_score = (total_exp + gain) / cost_for(used + 1).max(1e-6);

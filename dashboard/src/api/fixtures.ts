@@ -612,6 +612,24 @@ export const settings: SettingsResponse = {
       "applies": "next request"
     },
     {
+      "name": "strict_thinking",
+      "group": "Thinking",
+      "type": "bool",
+      "editable": true,
+      "flag": "--strict-thinking",
+      "default": null,
+      "flag_value": null,
+      "value": null,
+      "value_s": null,
+      "source": "default",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": null,
+      "help": "Close an open <think> block instead of stopping on EOS, even without a budget.",
+      "applies": "next request"
+    },
+    {
       "name": "thinking_texts",
       "group": "Thinking",
       "type": "string",
@@ -940,7 +958,8 @@ export const settings: SettingsResponse = {
       "step": null,
       "options": [
         "q8",
-        "bf16"
+        "bf16",
+        "nvfp4"
       ],
       "help": null,
       "applies": null

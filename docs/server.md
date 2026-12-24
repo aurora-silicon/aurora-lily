@@ -591,8 +591,8 @@ startup line says so (`thinking controls: unavailable ...`).
 
 The model sometimes reasons for many thousands of tokens without closing its
 `<think>` block, writes a tool call inside the block, or ends its turn there,
-so an agent receives nothing but reasoning. Three controls act on the token
-stream while it is drawn; for chat requests they are on by default:
+so an agent receives nothing but reasoning. Four controls act on the token
+stream while it is drawn; for chat requests the first three are on by default:
 
 | flag | default | request field |
 |---|---|---|
@@ -638,8 +638,8 @@ went on to a tool call from 9 to 18. The 16 000 at `xhigh` is not measured.
 Request fields go at the top level or in `chat_template_kwargs` (which
 wins). `/v1/completions` takes only the request fields, and only for a
 prompt that ends with `<think>\n`. `--thinking-budget off`,
-`--thinking-nudges false` and `--tool-call-ends-thinking false` turn the
-defaults off. `--thinking-texts` replaces the inserted texts with a JSON
+`--thinking-nudges false`, `--tool-call-ends-thinking false`, and
+`--strict-thinking true`/`false` configure the server defaults. `--thinking-texts` replaces the inserted texts with a JSON
 file (`{"close": ["..."], "nudges": [{"at": 0.5, "texts": ["..."]}]}`);
 texts containing special tokens are refused.
 

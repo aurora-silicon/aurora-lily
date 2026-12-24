@@ -415,6 +415,7 @@ export function buildSettings(): Setting[] {
     s('thinking_budget_grace', 'Thinking', 'int', 128, { flag: '--thinking-budget-grace', min: 0, max: 2048, applies: NEXT_REQUEST }),
     s('thinking_nudges', 'Thinking', 'bool', true, { flag: '--thinking-nudges', applies: NEXT_REQUEST }),
     s('tool_call_ends_thinking', 'Thinking', 'bool', true, { flag: '--tool-call-ends-thinking', applies: NEXT_REQUEST }),
+    s('strict_thinking', 'Thinking', 'bool', false, { flag: '--strict-thinking', applies: NEXT_REQUEST }),
     // Lifecycle and caches (runtime).
     s('idle_unload', 'Lifecycle', 'duration', '0', { flag: '--idle-unload', value: '30m', source: 'flag', help: '0 never unloads.', applies: 'timer re-armed on change' }),
     s('pin_hold', 'Lifecycle', 'duration', '1m', { flag: '--pin-hold', applies: 'hold re-armed on change' }),
