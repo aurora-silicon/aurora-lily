@@ -675,7 +675,7 @@ void main() {
 float g4_q5k_dot(uint64_t row, uint t, in vec4 xv[8], float sx) {
     const uint64_t b = row + uint64_t(t >> 3u) * 176u;
     const uint j = t & 7u;
-    const uvec4 hd = U32x4(b).v[0];
+    const uvec4 hd = U32x4RO(b).v[0];
     const uvec3 sw = hd.yzw;
     #define K5_BYTE(i) ((sw[(i) >> 2u] >> (8u * ((i) & 3u))) & 0xffu)
     uint sc, mn;
@@ -688,10 +688,10 @@ float g4_q5k_dot(uint64_t row, uint t, in vec4 xv[8], float sx) {
     }
     #undef K5_BYTE
     const uint shift = (j & 1u) * 4u;
-    const uvec4 qa = U32x4(b + 48u + (j >> 1u) * 32u).v[0];
-    const uvec4 qb = U32x4(b + 64u + (j >> 1u) * 32u).v[0];
-    const uvec4 ha = U32x4(b + 16u).v[0];
-    const uvec4 hb = U32x4(b + 32u).v[0];
+    const uvec4 qa = U32x4RO(b + 48u + (j >> 1u) * 32u).v[0];
+    const uvec4 qb = U32x4RO(b + 64u + (j >> 1u) * 32u).v[0];
+    const uvec4 ha = U32x4RO(b + 16u).v[0];
+    const uvec4 hb = U32x4RO(b + 32u).v[0];
     // A word's four codes at once (as glm53_q5_k_codes).
     float s = 0.0;
     [[unroll]] for (uint c = 0u; c < 8u; c++) {
@@ -710,7 +710,7 @@ float g4_q5k_dot(uint64_t row, uint t, in vec4 xv[8], float sx) {
 float g4_q5k_dot_q8(uint64_t row, uint t, uvec4 x0, uvec4 x1, vec2 dsx) {
     const uint64_t b = row + uint64_t(t >> 3u) * 176u;
     const uint j = t & 7u;
-    const uvec4 hd = U32x4(b).v[0];
+    const uvec4 hd = U32x4RO(b).v[0];
     const uvec3 sw = hd.yzw;
     #define K5_BYTE(i) ((sw[(i) >> 2u] >> (8u * ((i) & 3u))) & 0xffu)
     uint sc, mn;
@@ -723,10 +723,10 @@ float g4_q5k_dot_q8(uint64_t row, uint t, uvec4 x0, uvec4 x1, vec2 dsx) {
     }
     #undef K5_BYTE
     const uint shift = (j & 1u) * 4u;
-    const uvec4 qa = U32x4(b + 48u + (j >> 1u) * 32u).v[0];
-    const uvec4 qb = U32x4(b + 64u + (j >> 1u) * 32u).v[0];
-    const uvec4 ha = U32x4(b + 16u).v[0];
-    const uvec4 hb = U32x4(b + 32u).v[0];
+    const uvec4 qa = U32x4RO(b + 48u + (j >> 1u) * 32u).v[0];
+    const uvec4 qb = U32x4RO(b + 64u + (j >> 1u) * 32u).v[0];
+    const uvec4 ha = U32x4RO(b + 16u).v[0];
+    const uvec4 hb = U32x4RO(b + 32u).v[0];
     // Packed 2-byte-per-32-bit-multiply int8 dot product (exact match to
     // gemma4_q8x.comp:116-148): shifts activations unsigned (q + 128 <= 255)
     // and pairs swapped 5-bit codes so each 32-bit multiply accumulates two
@@ -815,9 +815,9 @@ void main() {
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
     for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
         const uint64_t C = arg(4) + uint64_t(i) * K + 32u * t;
-        const uvec4 x0 = U32x4(C).v[0], x1 = U32x4(C + 16u).v[0];
+        const uvec4 x0 = U32x4RO(C).v[0], x1 = U32x4RO(C + 16u).v[0];
         const uint at = 2u * (i * tasks + t);
-        const vec2 dsx = vec2(F32(arg(5)).v[at], F32(arg(5)).v[at + 1u]);
+        const vec2 dsx = vec2(F32RO(arg(5)).v[at], F32RO(arg(5)).v[at + 1u]);
         ag0 += g4_q5k_dot_q8(g0, t, x0, x1, dsx);
         au0 += g4_q5k_dot_q8(u0, t, x0, x1, dsx);
         ag1 += g4_q5k_dot_q8(g1, t, x0, x1, dsx);
@@ -843,9 +843,9 @@ void main() {
     for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
 #if defined(KERNEL_gemma4_moe_gate_up_q5_k) && defined(G4_Q8X)
         const uint64_t C = arg(4) + uint64_t(i) * K + 32u * t;
-        const uvec4 x0 = U32x4(C).v[0], x1 = U32x4(C + 16u).v[0];
+        const uvec4 x0 = U32x4RO(C).v[0], x1 = U32x4RO(C + 16u).v[0];
         const uint at = 2u * (i * tasks + t);
-        const vec2 dsx = vec2(F32(arg(5)).v[at], F32(arg(5)).v[at + 1u]);
+        const vec2 dsx = vec2(F32RO(arg(5)).v[at], F32RO(arg(5)).v[at + 1u]);
         ag += g4_q5k_dot_q8(gate, t, x0, x1, dsx);
         au += g4_q5k_dot_q8(up, t, x0, x1, dsx);
 #elif defined(KERNEL_gemma4_moe_gate_up_q5_k)
@@ -902,10 +902,14 @@ void main() {
 // with 2-byte loads and a select tree, 48.1 now; 77.1 at two rows, 87.0
 // at four; Q8_0 39.3 as below, 43.5 in the pair form).
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_gemma4_moe_down_q8_0) || defined(KERNEL_gemma4_moe_down_q5_0) || \
+#if defined(KERNEL_gemma4_moe_down_q8_0) || defined(KERNEL_gemma4_moe_down_q8_0_i8) || \
+    defined(KERNEL_gemma4_moe_down_q5_0) || \
     defined(KERNEL_gemma4_moe_down_q5_1) || defined(KERNEL_gemma4_moe_down_bf16)
-#if defined(KERNEL_gemma4_moe_down_q8_0)
+#if defined(KERNEL_gemma4_moe_down_q8_0) || defined(KERNEL_gemma4_moe_down_q8_0_i8)
 #define DOWN_TYPE GLM53_Q8_0
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G4U16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer G4U16x4RO { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer G4F32x4RO { vec4 v[]; };
 #elif defined(KERNEL_gemma4_moe_down_q5_0)
 #define DOWN_TYPE GLM53_Q5_0
 #elif defined(KERNEL_gemma4_moe_down_q5_1)
@@ -919,41 +923,47 @@ void main() {
     const uint row_bytes = arg_u32(7);
     const uint used = arg_u32(8);
     const uint i = gl_WorkGroupID.y;
-    const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint r = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     if (r >= H) return;
     const uint tasks = F / GLM53_TASK;
     const uint lane = gl_SubgroupInvocationID;
     float acc = 0.0;
-#ifdef KERNEL_gemma4_moe_down_q8_0
+#if defined(KERNEL_gemma4_moe_down_q8_0) || defined(KERNEL_gemma4_moe_down_q8_0_i8)
     if (tasks > 0u) {
-        // Direct biased-FP16 Q8_0 decode (0x6400 | (q ^ 0x80) - 1152.0 is exact
-        // for every int8 in -128..127), factoring d out of the 32-elem vec4 sum
-        // with flattened (slot, block) traversal and division-free increment.
+        const uint my_e = lane < used ? U32RO(arg(2)).v[i * used + lane] : 0u;
+        const float my_w = lane < used ? F32RO(arg(3)).v[i * used + lane] : 0.0;
         uint s = lane / tasks;
         uint t = lane - s * tasks;
         const uint total = used * tasks;
         for (uint u = lane; u < total; u += 32u) {
             const uint slot = i * used + s;
-            const uint e = U32(arg(2)).v[slot];
-            const float we = F32(arg(3)).v[slot];
+            const uint e = subgroupShuffle(my_e, s);
+            const float we = subgroupShuffle(my_w, s);
             const uint64_t b = arg(0) + (uint64_t(e) * H + r) * row_bytes + uint64_t(t) * 34u;
             const uint64_t x = arg(1) + 4u * (uint64_t(slot) * F + t * GLM53_TASK);
-            const float d = glm53_h2f(uint(U16(b).v[0]));
-            const u16vec4 qv0 = GlmU16x4(b + 2u).v[0];
-            const u16vec4 qv1 = GlmU16x4(b + 10u).v[0];
-            const u16vec4 qv2 = GlmU16x4(b + 18u).v[0];
-            const u16vec4 qv3 = GlmU16x4(b + 26u).v[0];
+            const float d = glm53_h2f(uint(G4U16RO(b).v[0]));
+            const u16vec4 qv0 = G4U16x4RO(b + 2u).v[0];
+            const u16vec4 qv1 = G4U16x4RO(b + 10u).v[0];
+            const u16vec4 qv2 = G4U16x4RO(b + 18u).v[0];
+            const u16vec4 qv3 = G4U16x4RO(b + 26u).v[0];
             const u16vec4 qvs[4] = u16vec4[4](qv0, qv1, qv2, qv3);
             vec4 sum = vec4(0.0);
             [[unroll]] for (uint g = 0u; g < 4u; g++) {
+#ifdef KERNEL_gemma4_moe_down_q8_0_i8
+                const vec4 w0 = vec4(unpack8(int(pack32(qvs[g].xy))));
+                const vec4 w1 = vec4(unpack8(int(pack32(qvs[g].zw))));
+                sum = fma(w0, G4F32x4RO(x).v[2u * g], sum);
+                sum = fma(w1, G4F32x4RO(x).v[2u * g + 1u], sum);
+#else
                 const uint pw0 = (uint(qvs[g].x) | (uint(qvs[g].y) << 16u)) ^ 0x80808080u;
                 const uint pw1 = (uint(qvs[g].z) | (uint(qvs[g].w) << 16u)) ^ 0x80808080u;
                 const f16vec2 e0 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
                 const f16vec2 o0 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
                 const f16vec2 e1 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
                 const f16vec2 o1 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
-                sum = fma(vec4(float(e0.x), float(o0.x), float(e0.y), float(o0.y)), F32x4(x).v[2u * g], sum);
-                sum = fma(vec4(float(e1.x), float(o1.x), float(e1.y), float(o1.y)), F32x4(x).v[2u * g + 1u], sum);
+                sum = fma(vec4(float(e0.x), float(o0.x), float(e0.y), float(o0.y)), G4F32x4RO(x).v[2u * g], sum);
+                sum = fma(vec4(float(e1.x), float(o1.x), float(e1.y), float(o1.y)), G4F32x4RO(x).v[2u * g + 1u], sum);
+#endif
             }
             acc = fma(we * d, (sum.x + sum.y) + (sum.z + sum.w), acc);
             t += 32u;

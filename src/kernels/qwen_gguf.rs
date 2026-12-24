@@ -515,6 +515,38 @@ fn i8_decode_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q4kGemvMode {
+    R2,
+    K4I8R2,
+}
+
+fn q4k_gemv_mode() -> Q4kGemvMode {
+    static MODE: std::sync::OnceLock<Q4kGemvMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LILY_QG_Q4K_MODE").ok().as_deref() {
+        Some("r2") => Q4kGemvMode::R2,
+        Some("k4_i8_r2") => Q4kGemvMode::K4I8R2,
+        _ => Q4kGemvMode::K4I8R2,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q8GemvR {
+    R1,
+    R2,
+    R4,
+}
+
+fn q8_gemv_r() -> Q8GemvR {
+    static MODE: std::sync::OnceLock<Q8GemvR> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LILY_QG_Q8_R").ok().as_deref() {
+        Some("1") => Q8GemvR::R1,
+        Some("2") => Q8GemvR::R2,
+        Some("4") => Q8GemvR::R4,
+        _ => Q8GemvR::R1,
+    })
+}
+
 fn g16_gemv_name(
     ty: GgmlType,
     k: usize,
@@ -538,7 +570,7 @@ fn g16_gemv_name(
             ]
         };
     }
-    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 13] = [
+    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 16] = [
         rows8!("q4_k"),
         rows8!("q5_k"),
         rows8!("q6_k"),
@@ -570,9 +602,22 @@ fn g16_gemv_name(
             None,
         ],
         rows8!("q8_0_r4_i8"),
+        rows8!("q8_0_r1_i8"),
+        rows8!("q8_0_r2_i8"),
+        rows8!("q4_k_k4_i8_r2"),
     ];
     let (t, rows_per_tg, tg_threads) = match ty {
-        GgmlType::Q4K if k.is_multiple_of(256) && matrix_units && m <= 4 => (11, 8, 32),
+        GgmlType::Q4K if k.is_multiple_of(256) && matrix_units => match q4k_gemv_mode()
+        {
+            Q4kGemvMode::K4I8R2 if shader_int8 => (15, 4, 64),
+            _ => {
+                if m <= 4 {
+                    (11, 8, 32)
+                } else {
+                    (8, 16, 32)
+                }
+            }
+        },
         GgmlType::Q4K if k.is_multiple_of(256) && !matrix_units && m <= 4 => {
             (9, 64, 128)
         }
@@ -580,7 +625,11 @@ fn g16_gemv_name(
         GgmlType::Q5K if k.is_multiple_of(256) => (1, 32, 256),
         GgmlType::Q6K if k.is_multiple_of(256) => (2, 32, 256),
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 && total_rows >= 16 => {
-            (12, 8, 64)
+            match q8_gemv_r() {
+                Q8GemvR::R1 => (13, 4, 128),
+                Q8GemvR::R2 => (14, 4, 64),
+                Q8GemvR::R4 => (12, 8, 64),
+            }
         }
         GgmlType::Q8_0 if k >= 1024 && k.is_multiple_of(32) && !matrix_units => {
             (10, 32, 128)

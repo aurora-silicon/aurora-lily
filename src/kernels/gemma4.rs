@@ -785,6 +785,19 @@ fn moe_q5k_r2_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("LILY_G4_MOE_Q5K_R2").ok().as_deref() == Some("1"))
 }
 
+/// Subgroups per workgroup for `gemma4_moe_down_q8_0_i8` (`LILY_G4_MOE_DOWN_SG`
+/// = `2`, `4`, or `8`; default `4` = 128 threads/WG for higher occupancy on
+/// wide GPUs).
+fn moe_down_q8_sg() -> usize {
+    static SG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SG.get_or_init(|| match std::env::var("LILY_G4_MOE_DOWN_SG").ok().as_deref() {
+        Some("2") => 2,
+        Some("4") => 4,
+        Some("8") => 8,
+        _ => 4,
+    })
+}
+
 /// Routed experts' down, weighted and summed: `out[i] = sum_s w[i][s]
 /// down_{sel[i][s]} mid[i * used + s]`.
 #[allow(clippy::too_many_arguments)]
@@ -840,6 +853,12 @@ pub fn moe_down(
     let (name, rows_per_tg, threads_per_tg) = if ctx.g16() && down.ty == GgmlType::Iq4Nl
     {
         ("g16_moe_down_iq4_nl", G16_MOE_ROWS_PER_TG, G16_DOWN_THREADS_PER_TG)
+    } else if cfg!(target_os = "linux")
+        && down.ty == GgmlType::Q8_0
+        && ctx.shader_int8()
+    {
+        let sg = moe_down_q8_sg();
+        ("gemma4_moe_down_q8_0_i8", sg, sg * 32)
     } else {
         (name, 8, 256)
     };

@@ -8,6 +8,7 @@
 #include "common.glsl"
 #include "glm53_quant.glsl"
 
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgU16RO { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgU16x2 { u16vec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgU16x4 { u16vec4 v[]; };
 
