@@ -14,6 +14,7 @@
 #define GDN_GATE_SIGMOID 1u
 
 #if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gdn_step_gated_coalesced) || \
+    defined(KERNEL_gdn_step_gated_coalesced_fast) || \
     defined(KERNEL_gdn_step_conv_gated_coalesced) || \
     defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode) || \
     defined(KERNEL_gdn_verify_conv_gated_decode_packed) || \
@@ -53,6 +54,119 @@ void main() {
     float gate = bf16_value(U16(arg(8)).v[h * DIM + tid]);
     float act = gate_activation(gate, gate_act);
     U16(arg(10)).v[h * DIM + tid] = bf16_bits(F32(arg(9)).v[tid] * rv * inv_rms * act);
+}
+#endif
+
+// Coalesced single-pass GDN decode step + fused gated RMSNorm for pre-convolved
+// QKV (`qkv_conv` written by `gemv_q8_r1_i8_bf16_conv4`).
+// Launches (H, 1, 1) workgroups of 512 threads (2x the cores of the 16-WG
+// `gdn_step_conv_gated_coalesced` kernel), overlaps the 128 KB/head FP32 state
+// read with q/k/gate setup before barrier #1, and uses identical arithmetic
+// (`precise float sv = s[i] * decay`) for bit-exact parity.
+// Buffers: 0 qkv_conv, 1 a, 2 b, 3 a_log, 4 dt_bias, 5 state, 6 z, 7 norm_w, 8 out.
+// Params: 9 scale, 10 vpk, 11 eps, 12 gate_act, 13 HK.
+#ifdef KERNEL_gdn_step_gated_coalesced_fast
+shared float q_norm_cf[DIM];
+shared float k_norm_cf[DIM];
+shared float v_in_cf[DIM];
+shared float part_q_cf[DIM / 32];
+shared float part_k_cf[DIM / 32];
+shared float gates_cf[4];
+shared float out_part_cf[4][DIM];
+shared float kv_part_cf[4][DIM];
+shared float norm_part_cf[DIM / 32];
+
+void main() {
+    const float scale = arg_f32(9), eps = arg_f32(11);
+    const uint vpk = arg_u32(10), gate_act = arg_u32(12), HK = arg_u32(13);
+    const uint h = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint hk = h / vpk;
+    U16 qkv = U16(arg(0));
+
+    if (tid < DIM) {
+        const float qv = bf16_value(qkv.v[hk * DIM + tid]);
+        const float sq = subgroupAdd(qv * qv);
+        if (lane == 0u) part_q_cf[sg] = sq;
+        q_norm_cf[tid] = qv;
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        const float kv_in = bf16_value(qkv.v[(HK + hk) * DIM + d]);
+        const float sk = subgroupAdd(kv_in * kv_in);
+        if (lane == 0u) part_k_cf[sg - 4u] = sk;
+        k_norm_cf[d] = kv_in;
+    } else if (tid < 3u * DIM) {
+        const uint d = tid - 2u * DIM;
+        v_in_cf[d] = bf16_value(qkv.v[(2u * HK + h) * DIM + d]);
+    } else if (tid == 3u * DIM) {
+        const float x = bf16_value(U16(arg(1)).v[h]) + bf16_value(U16(arg(4)).v[h]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        gates_cf[2] = exp(-exp(F32(arg(3)).v[h]) * softplus);
+        gates_cf[3] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(2)).v[h])));
+    }
+
+    const uint dv_tile = sg >> 2u;   // 0..3
+    const uint k_qtr = sg & 3u;      // 0..3
+    const uint dv = dv_tile * 32u + lane;
+    const uint k_base = k_qtr * 32u;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    F32 st = F32(arg(5) + 4u * row_base);
+
+    // Overlap the 128 KB/head DRAM state read with q/k/gate setup before barrier #1.
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        s[i] = st.v[i * DIM];
+    }
+    barrier();
+
+    const float tq = (part_q_cf[0] + part_q_cf[1]) + (part_q_cf[2] + part_q_cf[3]);
+    const float tk = (part_k_cf[0] + part_k_cf[1]) + (part_k_cf[2] + part_k_cf[3]);
+    const float inv_q_scale = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+    const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+    const float decay = gates_cf[2];
+    const float beta = gates_cf[3];
+
+    float kv_p = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        precise float sv = s[i] * decay;
+        s[i] = sv;
+        kv_p += (k_norm_cf[k_base + i] * inv_k) * sv;
+    }
+    kv_part_cf[k_qtr][dv] = kv_p;
+    barrier();
+
+    const float kv_all = (kv_part_cf[0][dv] + kv_part_cf[1][dv]) +
+                         (kv_part_cf[2][dv] + kv_part_cf[3][dv]);
+    const float v_new = (v_in_cf[dv] - kv_all) * beta;
+    float o_p = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const float sv = s[i] + (k_norm_cf[k_base + i] * inv_k) * v_new;
+        st.v[i * DIM] = sv;
+        o_p += (q_norm_cf[k_base + i] * inv_q_scale) * sv;
+    }
+    out_part_cf[k_qtr][dv] = o_p;
+    barrier();
+
+    float rv = 0.0;
+    if (tid < DIM) {
+        const float o = (out_part_cf[0][tid] + out_part_cf[1][tid]) +
+                        (out_part_cf[2][tid] + out_part_cf[3][tid]);
+        rv = bf16_value(bf16_bits(o));
+        const float ss = subgroupAdd(rv * rv);
+        if (lane == 0u) norm_part_cf[sg] = ss;
+    }
+    barrier();
+    if (tid < DIM) {
+        const float total = (norm_part_cf[0] + norm_part_cf[1]) +
+                            (norm_part_cf[2] + norm_part_cf[3]);
+        const float inv_rms = inversesqrt(total / float(DIM) + eps);
+        const float gate = bf16_value(U16(arg(6)).v[h * DIM + tid]);
+        const float act = gate_activation(gate, gate_act);
+        U16(arg(8)).v[h * DIM + tid] =
+            bf16_bits(F32(arg(7)).v[tid] * rv * inv_rms * act);
+    }
 }
 #endif
 

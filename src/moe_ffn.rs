@@ -691,6 +691,10 @@ pub(crate) struct MoeScratch {
     /// `indices` when the experts are resident.
     pub slots: Tensor,
     pub scores: Tensor,
+    /// Zero-initialized atomic counter used by the fused Level-0 MoE router +
+    /// top-K dispatch on Linux (reset by the last exiting router workgroup).
+    #[cfg(target_os = "linux")]
+    pub router_done: Tensor,
     pub act: Tensor,
     pub shared_out: Tensor,
     pub shared_gate: Tensor,
@@ -705,6 +709,8 @@ impl MoeScratch {
             indices: Tensor::zeros(ctx, &[k], DType::U32)?,
             slots: Tensor::zeros(ctx, &[k], DType::U32)?,
             scores: Tensor::zeros(ctx, &[k], DType::F32)?,
+            #[cfg(target_os = "linux")]
+            router_done: Tensor::zeros(ctx, &[1], DType::U32)?,
             act: Tensor::zeros(ctx, &[k, i], DType::BF16)?,
             shared_out: Tensor::zeros(ctx, &[h], DType::BF16)?,
             shared_gate: Tensor::zeros(ctx, &[1], DType::F32)?,
@@ -1604,20 +1610,6 @@ pub(crate) fn decode_moe(
     if moe_w.expert_gate.gguf().is_some() {
         return gguf_decode_moe(ctx, pass, dims, moe_w, io, ms);
     }
-    // Level 0 — everything whose only input is `x`: the router's projection
-    // and the shared expert's, as one dispatch
-    // where the backend does not overlap a level's dispatches.
-    let mut level0: Vec<(&LinearWeights, &Tensor)> = Vec::with_capacity(3);
-    if !crate::ablate::on(crate::ablate::Group::Router) {
-        level0.push((&moe_w.gate, &ms.router_logits));
-    }
-    if !crate::ablate::on(crate::ablate::Group::Shared) {
-        level0.push((&shared.gate_up_proj, io.mlp_gu));
-        level0.push((&moe_w.shared_gate, &ms.shared_gate));
-    }
-    linear_gemv_sets(ctx, pass, io.x, &level0)?;
-    pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
-
     // Level 1 — the routing decision, and the shared expert's activation
     // (or fused SwiGLU + shared down_proj when affine Q8 supports it).
     #[cfg(target_os = "linux")]
@@ -1639,20 +1631,82 @@ pub(crate) fn decode_moe(
     #[cfg(not(target_os = "linux"))]
     let fused_shared_down: Option<&QuantWeights> = None;
 
-    if !crate::ablate::on(crate::ablate::Group::Topk) {
-        router_select_decode(
+    // Level 0 + Level 1 fused when router is single-part BF16, shared expert
+    // is affine Q8, and Level 1 has only router top-k (no separate SwiGLU).
+    #[cfg(target_os = "linux")]
+    let did_fused_l0_router = if fused_shared_down.is_some()
+        && !crate::ablate::on(crate::ablate::Group::Router)
+        && !crate::ablate::on(crate::ablate::Group::Shared)
+        && !crate::ablate::on(crate::ablate::Group::Topk)
+        && moe_w.slot_of.is_none()
+        && let Some(rg) = moe_w.gate.gguf().filter(|g| g.parts.len() == 1)
+        && let (Ok(sgu), Ok(sg)) =
+            (shared.gate_up_proj.affine(), moe_w.shared_gate.affine())
+    {
+        let target = quant::RouterBf16TopkTarget {
+            w: &rg.parts[0],
+            logits: &ms.router_logits,
+            indices: &ms.indices,
+            scores: &ms.scores,
+            done: &ms.router_done,
+            renorm: dims.norm_topk_prob,
+        };
+        if quant::gemv_q8_r1_i8_sets_router_bf16_topk_e8_supported(
             ctx,
-            pass,
-            dims,
-            &ms.router_logits,
-            &ms.indices,
-            &ms.scores,
-        )?;
-        if fused_shared_down.is_some() {
-            pass.level_barrier(&[&ms.indices, &ms.scores])?;
+            io.x,
+            (sgu, io.mlp_gu),
+            (sg, &ms.shared_gate),
+            &target,
+        ) {
+            quant::gemv_q8_r1_i8_sets_router_bf16_topk_e8(
+                ctx,
+                pass,
+                io.x,
+                (sgu, io.mlp_gu),
+                (sg, &ms.shared_gate),
+                &target,
+            )?;
+            pass.level_barrier(&[io.mlp_gu, &ms.shared_gate, &ms.indices, &ms.scores])?;
+            true
         } else {
-            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
-            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+            false
+        }
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "linux"))]
+    let did_fused_l0_router = false;
+
+    if !did_fused_l0_router {
+        // Level 0 — everything whose only input is `x`: the router's projection
+        // and the shared expert's, as one dispatch
+        // where the backend does not overlap a level's dispatches.
+        let mut level0: Vec<(&LinearWeights, &Tensor)> = Vec::with_capacity(3);
+        if !crate::ablate::on(crate::ablate::Group::Router) {
+            level0.push((&moe_w.gate, &ms.router_logits));
+        }
+        if !crate::ablate::on(crate::ablate::Group::Shared) {
+            level0.push((&shared.gate_up_proj, io.mlp_gu));
+            level0.push((&moe_w.shared_gate, &ms.shared_gate));
+        }
+        linear_gemv_sets(ctx, pass, io.x, &level0)?;
+        pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
+
+        if !crate::ablate::on(crate::ablate::Group::Topk) {
+            router_select_decode(
+                ctx,
+                pass,
+                dims,
+                &ms.router_logits,
+                &ms.indices,
+                &ms.scores,
+            )?;
+            if fused_shared_down.is_some() {
+                pass.level_barrier(&[&ms.indices, &ms.scores])?;
+            } else {
+                silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+                pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+            }
         }
     }
     let slots = match &moe_w.slot_of {

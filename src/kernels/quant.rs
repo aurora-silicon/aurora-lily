@@ -869,6 +869,297 @@ pub fn gemv_q8_r1_i8_from_swiglu(
     )
 }
 
+/// Target for fusing the BF16 MoE router GEMV (`E <= 256`) and softmax/top-K
+/// selection (`moe_router_topk_e8`) directly into Level 0's Q8 `gemv_sets`.
+#[cfg(target_os = "linux")]
+pub struct RouterBf16TopkTarget<'a> {
+    pub w: &'a crate::kernels::qwen_gguf::QWeight,
+    pub logits: &'a Tensor,
+    pub indices: &'a Tensor,
+    pub scores: &'a Tensor,
+    pub done: &'a Tensor,
+    pub renorm: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn moe_router_fuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_MOE_ROUTER_FUSE").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn moe_router_sg(ctx: &MetalContext, renorm: bool) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(sg) =
+        *ENV.get_or_init(|| match std::env::var("LILY_MOE_ROUTER_SG").ok().as_deref() {
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("4") => Some(4),
+            Some("8") => Some(8),
+            _ => None,
+        })
+    {
+        return sg;
+    }
+    if !renorm {
+        return 8;
+    }
+    if ctx.is_m5_ultra() { 4 } else { q8_r1_sg() }
+}
+
+/// Whether [`gemv_q8_r1_i8_sets_router_bf16_topk_e8`] can fuse two affine Q8
+/// sets (`shared.gate_up_proj`, `shared_gate`), the BF16 router GEMV, and
+/// `moe_router_topk_e8` into one dispatch with zero intermediate barrier.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r1_i8_sets_router_bf16_topk_e8_supported(
+    ctx: &MetalContext,
+    x: &Tensor,
+    s0: (&QuantWeights, &Tensor),
+    s1: (&QuantWeights, &Tensor),
+    router: &RouterBf16TopkTarget<'_>,
+) -> bool {
+    if !moe_router_fuse_enabled()
+        || !ctx.shader_int8()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return false;
+    }
+    let (w0, y0) = s0;
+    let (w1, y1) = s1;
+    if !q8_r1_i8_ok(ctx, w0)
+        || !q8_r1_i8_ok(ctx, w1)
+        || !w0.group_size.is_power_of_two()
+        || w0.group_size < 16
+        || !w1.group_size.is_power_of_two()
+        || w1.group_size < 16
+    {
+        return false;
+    }
+    let (Ok((n0, k0)), Ok((n1, k1))) = (check_quant(w0), check_quant(w1)) else {
+        return false;
+    };
+    if k0 != k1 || k0 < 512 || !k0.is_multiple_of(32) || u32::try_from(k0).is_err() {
+        return false;
+    }
+    if n0 == 0 || n1 == 0 || u32::try_from(n0).is_err() || u32::try_from(n1).is_err() {
+        return false;
+    }
+    if x.dtype() != DType::BF16 || x.numel() != k0 || !x.binding().1.is_multiple_of(4) {
+        return false;
+    }
+    if !matches!(y0.dtype(), DType::BF16 | DType::F32)
+        || y0.numel() != n0
+        || !matches!(y1.dtype(), DType::BF16 | DType::F32)
+        || y1.numel() != n1
+    {
+        return false;
+    }
+    let rw = router.w;
+    let e = rw.rows;
+    let top_k = router.indices.numel();
+    let sg = moe_router_sg(ctx, router.renorm);
+    if rw.ty != crate::gguf::GgmlType::Bf16
+        || rw.cols != k0
+        || rw.row_bytes != k0 * 2
+        || !rw.t.binding().1.is_multiple_of(4)
+        || e == 0
+        || e > 256
+        || top_k == 0
+        || top_k > 32
+        || top_k > e
+    {
+        return false;
+    }
+    if !router.renorm && e.clamp(32, 256).next_multiple_of(32) != 32 * sg {
+        return false;
+    }
+    router.logits.dtype() == DType::F32
+        && router.logits.numel() == e
+        && router.indices.dtype() == DType::U32
+        && router.scores.dtype() == DType::F32
+        && router.scores.numel() == top_k
+        && router.done.dtype() == DType::U32
+        && router.done.numel() == 1
+        && router.logits.binding().1.is_multiple_of(4)
+        && router.done.binding().1.is_multiple_of(4)
+}
+
+/// Fused Level-0 MoE dispatch: BF16 router GEMV + last-WG atomic
+/// `moe_router_topk_e8` + two affine Q8 projections (`s0`, `s1`).
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r1_i8_sets_router_bf16_topk_e8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    s0: (&QuantWeights, &Tensor),
+    s1: (&QuantWeights, &Tensor),
+    router: &RouterBf16TopkTarget<'_>,
+) -> Result<()> {
+    ensure!(
+        gemv_q8_r1_i8_sets_router_bf16_topk_e8_supported(ctx, x, s0, s1, router),
+        "gemv_q8_r1_i8_sets_router_bf16_topk_e8 preconditions not met"
+    );
+    let (w0, y0) = s0;
+    let (w1, y1) = s1;
+    let (n0, k) = check_quant(w0)?;
+    let (n1, _) = check_quant(w1)?;
+    let e = router.w.rows;
+    let top_k = router.indices.numel();
+    for out in [y0, y1, router.logits, router.indices, router.scores, router.done] {
+        crate::kernels::ensure_disjoint(x, out, "moe l0 input/out")?;
+        crate::kernels::ensure_disjoint_quant(w0, out, "moe l0 s0/out")?;
+        crate::kernels::ensure_disjoint_quant(w1, out, "moe l0 s1/out")?;
+        crate::kernels::ensure_disjoint(&router.w.t, out, "moe l0 router_w/out")?;
+    }
+    let sg = moe_router_sg(ctx, router.renorm);
+    let router_wgs = e.div_ceil(sg);
+    let q8_wgs = (n0 + n1).div_ceil(sg);
+    let total_wgs = router_wgs + q8_wgs;
+    let gs_pack =
+        w0.group_size.trailing_zeros() | (w1.group_size.trailing_zeros() << 8);
+    let f32_mask = u32::from(y0.dtype() == DType::F32)
+        | (u32::from(y1.dtype() == DType::F32) << 1);
+    let pipeline = ctx.pipeline(
+        "gemv_q8_r1_i8_sets_router_bf16_topk_e8",
+        SOURCE,
+        MslVersion::V3_1,
+    )?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            x.binding(),
+            w0.codes.binding(),
+            w0.scales.binding(),
+            w0.biases.binding(),
+            y0.binding(),
+            w1.codes.binding(),
+            w1.scales.binding(),
+            w1.biases.binding(),
+            y1.binding(),
+            router.w.t.binding(),
+            router.logits.binding(),
+            router.indices.binding(),
+            router.scores.binding(),
+            router.done.binding(),
+        ],
+        &[
+            &u32_bytes(k),
+            &u32_bytes(n0),
+            &u32_bytes(n1),
+            &u32_bytes(e),
+            &u32_bytes(top_k),
+            &gs_pack.to_ne_bytes(),
+            &f32_mask.to_ne_bytes(),
+            &u32_bytes(usize::from(router.renorm)),
+            &u32_bytes(router_wgs),
+        ],
+        Grid::Threadgroups { groups: (total_wgs, 1, 1), threadgroup: (32 * sg, 1, 1) },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn gdn_conv_fuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_GDN_CONV_FUSE").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
+/// Whether [`gemv_q8_r1_i8_bf16_conv4`] can fuse causal depthwise conv1d
+/// (`KD == 4`, in-place window shift + SiLU) into GDN `in_proj`.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r1_i8_bf16_conv4_supported(
+    ctx: &MetalContext,
+    w: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+    conv_win: &Tensor,
+    conv_w: &Tensor,
+    qkv_conv: &Tensor,
+) -> bool {
+    if !gdn_conv_fuse_enabled() || !q8_r1_i8_ok(ctx, w) || y.dtype() != DType::BF16 {
+        return false;
+    }
+    let Ok((n, k)) = check_quant(w) else {
+        return false;
+    };
+    let conv_c = qkv_conv.numel();
+    n > 0
+        && conv_c > 0
+        && conv_c <= n
+        && u32::try_from(n).is_ok()
+        && u32::try_from(k).is_ok()
+        && u32::try_from(w.group_size).is_ok()
+        && u32::try_from(conv_c).is_ok()
+        && x.dtype() == DType::BF16
+        && x.numel() == k
+        && x.binding().1.is_multiple_of(4)
+        && y.numel() == n
+        && conv_win.dtype() == DType::BF16
+        && conv_win.numel() == 3 * conv_c
+        && conv_w.dtype() == DType::BF16
+        && conv_w.numel() == 4 * conv_c
+        && qkv_conv.dtype() == DType::BF16
+}
+
+/// Fused GDN `in_proj` (`gemv_q8_r1_i8_bf16`) + in-place causal conv1d
+/// (`KD == 4`) + SiLU epilogue on the first `conv_c` rows.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_r1_i8_bf16_conv4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+    conv_win: &Tensor,
+    conv_w: &Tensor,
+    qkv_conv: &Tensor,
+) -> Result<()> {
+    ensure!(
+        gemv_q8_r1_i8_bf16_conv4_supported(ctx, w, x, y, conv_win, conv_w, qkv_conv),
+        "gemv_q8_r1_i8_bf16_conv4 preconditions not met"
+    );
+    let (n, k) = check_quant(w)?;
+    let conv_c = qkv_conv.numel();
+    for out in [y, conv_win, qkv_conv] {
+        crate::kernels::ensure_disjoint_quant(w, out, "gdn conv4 weight/out")?;
+        crate::kernels::ensure_disjoint(x, out, "gdn conv4 input/out")?;
+        crate::kernels::ensure_disjoint(conv_w, out, "gdn conv4 conv_w/out")?;
+    }
+    crate::kernels::ensure_disjoint(conv_win, qkv_conv, "gdn conv4 win/qkv_conv")?;
+    crate::kernels::ensure_disjoint(y, qkv_conv, "gdn conv4 y/qkv_conv")?;
+    let sg = q8_r1_sg().min(n.max(1));
+    let pipeline =
+        ctx.pipeline("gemv_q8_r1_i8_bf16_conv4", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            x.binding(),
+            y.binding(),
+            conv_win.binding(),
+            conv_w.binding(),
+            qkv_conv.binding(),
+        ],
+        &[&u32_bytes(k), &u32_bytes(w.group_size), &u32_bytes(n), &u32_bytes(conv_c)],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(sg), 1, 1),
+            threadgroup: (32 * sg, 1, 1),
+        },
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn q8_r4_i8_ok(ctx: &MetalContext, w: &QuantWeights) -> bool {
     q8_r4_enabled()

@@ -825,6 +825,10 @@ struct Dev {
     /// `sgemm_*_m8_small` (32x64, 128 threads, 8 MatC8 accumulators/subgroup)
     /// over the 64x128 16-accumulator tile (+33% prefill on M1 Air, 2026-12-06).
     prefer_small_m8: bool,
+    /// Whether the GPU is an Apple M5 Ultra (G17D dual-die, 80 cores): selects
+    /// wider workgroup packing where it boosts M5 Ultra DRAM bandwidth without
+    /// regressing 40-core M5 Max.
+    is_m5_ultra: bool,
     /// Whether every pipeline requests 32-lane subgroups. The kernels are
     /// written for 32 lanes, the only width Apple's GPUs have; a device
     /// that defaults to another width (RADV runs RDNA compute in wave64) but
@@ -985,8 +989,7 @@ impl Dev {
             let has_bf16_ext = has(BFLOAT16_EXTENSION);
             let want_matrix_units =
                 has_cmat_ext && has_bf16_ext && matrix16(&coop_props);
-            let want_matrix16_int8 =
-                want_matrix_units && matrix16_int8(&coop_props);
+            let want_matrix16_int8 = want_matrix_units && matrix16_int8(&coop_props);
             let want_matrix8_bf16 =
                 has_cmat_ext && has_bf16_ext && matrix8_bf16(&coop_props);
             let want_matrix8_f16 = has_cmat_ext && matrix8_f16(&coop_props);
@@ -1122,8 +1125,10 @@ impl Dev {
                 && bfloat.shader_bfloat16_cooperative_matrix == vk::TRUE;
             let matrix_units =
                 want_matrix_units && coop_ok && bf16_ok && v12_vulkan_memory_model;
-            let matrix16_int8_features =
-                want_matrix16_int8 && matrix_units && shader_int8 && storage_buffer8_bit_access;
+            let matrix16_int8_features = want_matrix16_int8
+                && matrix_units
+                && shader_int8
+                && storage_buffer8_bit_access;
             let matrix8_bf16 =
                 want_matrix8_bf16 && coop_ok && bf16_ok && v12_vulkan_memory_model;
             let matrix8_f16 = want_matrix8_f16
@@ -1344,6 +1349,8 @@ impl Dev {
                 .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
             let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
+            let is_m5_ultra = dev_name_bytes.windows(4).any(|w| w == b"(G17")
+                || dev_name_bytes.windows(8).any(|w| w == b"M5 Ultra");
             let calibrated = calibrate.then(|| {
                 ash::khr::calibrated_timestamps::Device::new(&instance, &device)
             });
@@ -1458,6 +1465,7 @@ impl Dev {
                 cooperative_matrix_register_ops,
                 g16,
                 prefer_small_m8,
+                is_m5_ultra,
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
@@ -1529,7 +1537,9 @@ impl Dev {
             && !(self.matrix16_int8_hw && name == "cmat_i8_layout_probe")
             && spirv_needs_matrix16_int8(&words)
         {
-            bail!("kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks");
+            bail!(
+                "kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks"
+            );
         }
         // SAFETY: `words` is a SPIR-V module.
         let module = unsafe {
@@ -3950,6 +3960,11 @@ impl MetalContext {
     /// (`sgemm_*_m8_small`, 128 threads): true on Apple G13 (M1).
     pub fn prefer_small_m8(&self) -> bool {
         self.dev.prefer_small_m8
+    }
+
+    /// Whether the GPU is an Apple M5 Ultra (dual-die G17D).
+    pub fn is_m5_ultra(&self) -> bool {
+        self.dev.is_m5_ultra
     }
 
     /// Whether kernel `name` was built into the crate (one that needs a
