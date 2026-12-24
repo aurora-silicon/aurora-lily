@@ -1618,7 +1618,27 @@ pub(crate) fn decode_moe(
     linear_gemv_sets(ctx, pass, io.x, &level0)?;
     pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
 
-    // Level 1 — the routing decision, and the shared expert's activation.
+    // Level 1 — the routing decision, and the shared expert's activation
+    // (or fused SwiGLU + shared down_proj when affine Q8 supports it).
+    #[cfg(target_os = "linux")]
+    let fused_shared_down = if !crate::ablate::on(crate::ablate::Group::Shared)
+        && !crate::ablate::on(crate::ablate::Group::Topk)
+        && moe_w.slot_of.is_none()
+        && let Ok(sd_w) = shared.down_proj.affine()
+        && quant::gemv_q8_r1_i8_from_swiglu_supported(
+            ctx,
+            sd_w,
+            io.mlp_gate,
+            io.mlp_up,
+            &ms.shared_out,
+        ) {
+        Some(sd_w)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fused_shared_down: Option<&QuantWeights> = None;
+
     if !crate::ablate::on(crate::ablate::Group::Topk) {
         router_select_decode(
             ctx,
@@ -1628,8 +1648,12 @@ pub(crate) fn decode_moe(
             &ms.indices,
             &ms.scores,
         )?;
-        silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
-        pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        if fused_shared_down.is_some() {
+            pass.level_barrier(&[&ms.indices, &ms.scores])?;
+        } else {
+            silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+            pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+        }
     }
     let slots = match &moe_w.slot_of {
         Some(table) => {
@@ -1680,7 +1704,18 @@ pub(crate) fn decode_moe(
     }
     #[cfg(not(target_os = "linux"))]
     moe::moe_gather_gemv_gate_up(ctx, pass, gate_w, up_w, inter, io.x, slots, &ms.act)?;
-    if !crate::ablate::on(crate::ablate::Group::Shared) {
+    if let Some(sd_w) = fused_shared_down {
+        #[cfg(target_os = "linux")]
+        quant::gemv_q8_r1_i8_from_swiglu(
+            ctx,
+            pass,
+            sd_w,
+            io.mlp_gate,
+            io.mlp_up,
+            &ms.shared_out,
+        )?;
+        let _ = sd_w;
+    } else if !crate::ablate::on(crate::ablate::Group::Shared) {
         linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
     }
     pass.level_barrier(&[&ms.act, &ms.shared_out])?;

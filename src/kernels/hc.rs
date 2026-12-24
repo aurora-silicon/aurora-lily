@@ -452,6 +452,8 @@ pub fn hc_read_down_q8(
     #[cfg(target_os = "linux")]
     let name = if ctx.shader_int8() && hc_r4w_enabled() {
         "hc_read_down_q8_i8_t2"
+    } else if ctx.shader_int8() {
+        "hc_read_down_q8_i8"
     } else {
         "hc_read_down_q8"
     };
@@ -781,19 +783,19 @@ pub fn hc_read_up_mix_q8(
         8 => "hc_read_up_mix_q8_g8",
         _ => anyhow::bail!("streams {groups} outside 1..={HC_MAX_G}"),
     };
-    let name = up_mix_shape_kernel(name, groups, down.numel(), up.group_size);
+    let name = up_mix_shape_kernel(ctx, name, groups, down.numel(), up.group_size);
     dispatch_read_up_mix(
         ctx, pass, name, up, down, hyper, w, inv_rms, mixed, h, groups, 1, true, w_bias,
     )
 }
 
 /// The up kernel specialized for the model's shape where one is built: on
-/// Vulkan, 4 streams at low rank 320 in quant groups of 64 (five turns, a
-/// row's five scales in one window) take hc.comp's `_r5w` kernels,
-/// whose turns are straight-line code (three rows 13.5 to 12.4 us a level,
-/// one row 11.6 to 10.8; the same bits). `r` is the low rank, `gs` the up
-/// weight's group size.
+/// Vulkan, 4 streams at low rank 320 (`_r5w`) or 256 (`_r4w`) in quant groups
+/// of 64 take straight-line unrolled turns (with `shaderInt8` byte unpack when
+/// available), bit-identical to the generic kernel. `r` is the low rank, `gs`
+/// the up weight's group size.
 fn up_mix_shape_kernel(
+    ctx: &MetalContext,
     name: &'static str,
     groups: usize,
     r: usize,
@@ -802,6 +804,9 @@ fn up_mix_shape_kernel(
     #[cfg(target_os = "linux")]
     if groups == 4 && r == 320 && gs == 64 {
         return match name {
+            "hc_read_up_mix_q8_g4" if ctx.shader_int8() => {
+                "hc_read_up_mix_q8_g4_r5w_i8"
+            }
             "hc_read_up_mix_q8_g4" => "hc_read_up_mix_q8_g4_r5w",
             "hc_read_up_mix_q8_g4_m1" => "hc_read_up_mix_q8_g4_m1_r5w",
             "hc_read_up_mix_q8_g4_m2" => "hc_read_up_mix_q8_g4_m2_r5w",
@@ -810,7 +815,24 @@ fn up_mix_shape_kernel(
             _ => name,
         };
     }
-    let _ = (groups, r, gs);
+    #[cfg(target_os = "linux")]
+    if groups == 4 && r == 256 && gs == 64 {
+        let i8 = ctx.shader_int8();
+        return match (name, i8) {
+            ("hc_read_up_mix_q8_g4", true) => "hc_read_up_mix_q8_g4_r4w_i8",
+            ("hc_read_up_mix_q8_g4", false) => "hc_read_up_mix_q8_g4_r4w",
+            ("hc_read_up_mix_q8_g4_m1", true) => "hc_read_up_mix_q8_g4_m1_r4w_i8",
+            ("hc_read_up_mix_q8_g4_m1", false) => "hc_read_up_mix_q8_g4_m1_r4w",
+            ("hc_read_up_mix_q8_g4_m2", true) => "hc_read_up_mix_q8_g4_m2_r4w_i8",
+            ("hc_read_up_mix_q8_g4_m2", false) => "hc_read_up_mix_q8_g4_m2_r4w",
+            ("hc_read_up_mix_q8_g4_m3", true) => "hc_read_up_mix_q8_g4_m3_r4w_i8",
+            ("hc_read_up_mix_q8_g4_m3", false) => "hc_read_up_mix_q8_g4_m3_r4w",
+            ("hc_read_up_mix_q8_g4_m4", true) => "hc_read_up_mix_q8_g4_m4_r4w_i8",
+            ("hc_read_up_mix_q8_g4_m4", false) => "hc_read_up_mix_q8_g4_m4_r4w",
+            _ => name,
+        };
+    }
+    let _ = (ctx, groups, r, gs);
     name
 }
 
@@ -876,6 +898,7 @@ pub fn hc_read_up_mix_q8_rows(
         );
     }
     let name = up_mix_shape_kernel(
+        ctx,
         HC_UP_MIX_ROWS_FNS[groups - 1][rows - 1],
         groups,
         act.numel() / rows,

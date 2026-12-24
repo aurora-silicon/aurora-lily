@@ -272,7 +272,7 @@ float hc_half(uvec4 w, uint at) {
 // `hc_read_rows_chain_timing` (2026-11-13).
 #define HC_GROUP_SHIFT(bpg) uint bsh = uint(findLSB(bpg));
 
-#ifdef KERNEL_hc_read_down_q8
+#if defined(KERNEL_hc_read_down_q8) || defined(KERNEL_hc_read_down_q8_i8)
 shared float part[HC_MAX_G];
 shared float rms[HC_MAX_G];
 void main() {
@@ -307,7 +307,11 @@ void main() {
         [[unroll]] for (uint j = 0; j < 4; ++j) {
             vec4 x = xb[j];
             vec4 xn = x * (w_bias + nb[j]);
+#ifdef KERNEL_hc_read_down_q8_i8
+            acc_w += hc_dot_q8(hc_unpack_q8_i8(w4[j]), s, b, xn);
+#else
             acc_w += hc_dot_q8(hc_unpack_q8(w4[j]), s, b, xn);
+#endif
             acc_x2 += dot(x, x);
         }
     }
@@ -763,6 +767,56 @@ void main() {
 #define GG 4
 #define MB 4
 #define UP_TURNS 5
+// Qwen4-35B-A3B shape (4 streams, low rank 256 in 64-code groups: four turns,
+// four quant groups a row), straight-line unrolled; `_i8` uses hardware
+// shaderInt8 `unpack8` (IEEE-754 bit-identical to `hc_unpack_q8`).
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_r4w)
+#define GG 4
+#define UP_TURNS 4
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_r4w_i8)
+#define GG 4
+#define UP_TURNS 4
+#define UP_USE_I8
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m1_r4w)
+#define GG 4
+#define MB 1
+#define UP_TURNS 4
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m1_r4w_i8)
+#define GG 4
+#define MB 1
+#define UP_TURNS 4
+#define UP_USE_I8
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m2_r4w)
+#define GG 4
+#define MB 2
+#define UP_TURNS 4
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m2_r4w_i8)
+#define GG 4
+#define MB 2
+#define UP_TURNS 4
+#define UP_USE_I8
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m3_r4w)
+#define GG 4
+#define MB 3
+#define UP_TURNS 4
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m3_r4w_i8)
+#define GG 4
+#define MB 3
+#define UP_TURNS 4
+#define UP_USE_I8
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m4_r4w)
+#define GG 4
+#define MB 4
+#define UP_TURNS 4
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m4_r4w_i8)
+#define GG 4
+#define MB 4
+#define UP_TURNS 4
+#define UP_USE_I8
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_r5w_i8)
+#define GG 4
+#define UP_TURNS 5
+#define UP_USE_I8
 #endif
 
 
@@ -934,15 +988,48 @@ void main() {
     // one subgroup sum).
     U32x4 codes = U32x4(arg(0));
     uint co = wrow * blocks;
+#ifdef UP_TURNS
+    float qs[UP_TURNS * UP_MB];
+    [[unroll]] for (uint j = 0; j < UP_TURNS; ++j) {
+        uint b = 4 * j + p;
+        uvec4 w4 = codes.v[co + b];
+        uint q = b >> bshift;
+        float s = hc_half(sw, sh + q);
+        float bi = hc_half(bw, sh + q);
+#ifdef UP_USE_I8
+        vec4 q0 = hc_unpack_q8_i8(w4.x);
+        vec4 q1 = hc_unpack_q8_i8(w4.y);
+        vec4 q2 = hc_unpack_q8_i8(w4.z);
+        vec4 q3 = hc_unpack_q8_i8(w4.w);
+#else
+        vec4 q0 = hc_unpack_q8(w4.x);
+        vec4 q1 = hc_unpack_q8(w4.y);
+        vec4 q2 = hc_unpack_q8(w4.z);
+        vec4 q3 = hc_unpack_q8(w4.w);
+#endif
+        [[unroll]] for (uint m = 0; m < UP_MB; ++m) {
+            uint at = m * (R >> 2) + 4 * b;
+            float am = hc_turn_sum(q0, q1, q2, q3, s, bi, up_act[at], up_act[at + 1],
+                                   up_act[at + 2], up_act[at + 3]);
+            qs[j * UP_MB + m] = subgroupClusteredAdd(am, 4);
+        }
+    }
+    [[unroll]] for (uint m = 0; m < UP_MB; ++m) {
+#if UP_TURNS == 4
+        precise float total = (qs[m] + qs[UP_MB + m]) + (qs[2 * UP_MB + m] + qs[3 * UP_MB + m]);
+#elif UP_TURNS == 5
+        precise float total = ((qs[m] + qs[UP_MB + m]) + (qs[2 * UP_MB + m] + qs[3 * UP_MB + m]))
+            + qs[4 * UP_MB + m];
+#else
+        precise float total = 0.0;
+        [[unroll]] for (uint j = 0; j < UP_TURNS; ++j) total += qs[j * UP_MB + m];
+#endif
+#else
     float qs[8 * UP_MB];
     [[unroll]] for (uint j = 0; j < 8; ++j) {
         float a[UP_MB];
         [[unroll]] for (uint m = 0; m < UP_MB; ++m) a[m] = 0.0;
-#ifdef UP_TURNS
-        if (j < UP_TURNS) {
-#else
         if (j < turns) {
-#endif
             uint b = 4 * j + p;
             uvec4 w4 = codes.v[co + b];
             uint q = b >> bshift;
@@ -969,6 +1056,7 @@ void main() {
     [[unroll]] for (uint m = 0; m < UP_MB; ++m) {
         precise float total = ((qs[m] + qs[UP_MB + m]) + (qs[2 * UP_MB + m] + qs[3 * UP_MB + m]))
             + ((qs[4 * UP_MB + m] + qs[5 * UP_MB + m]) + (qs[6 * UP_MB + m] + qs[7 * UP_MB + m]));
+#endif
 #ifdef UP_DEBUG_TOTAL
         if (live && p == 0u) F32(arg(7)).v[m * K + wrow] = total;
 #endif

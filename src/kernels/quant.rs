@@ -322,6 +322,7 @@ pub fn gemv_quant(
                 DType::F32 => "gemv_q8_r1_i8_f32out",
                 _ => anyhow::bail!("gemv output must be BF16 or F32"),
             };
+            let sg = q8_r1_sg().min(n.max(1));
             let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
             return pass.dispatch_at(
                 &pipeline,
@@ -332,8 +333,11 @@ pub fn gemv_quant(
                     x.binding(),
                     y.binding(),
                 ],
-                &[&u32_bytes(k), &u32_bytes(w.group_size)],
-                Grid::Threadgroups { groups: (n, 1, 1), threadgroup: (32, 1, 1) },
+                &[&u32_bytes(k), &u32_bytes(w.group_size), &u32_bytes(n)],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(sg), 1, 1),
+                    threadgroup: (32 * sg, 1, 1),
+                },
             );
         }
     }
@@ -474,6 +478,11 @@ pub fn gemv_quant_indirect(
         _ => anyhow::bail!("gemv output must be BF16 or F32"),
     };
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+    let p_k = u32_bytes(k);
+    let p_gs = u32_bytes(w.group_size);
+    let p_n = u32_bytes(n);
+    let params: &[&[u8]] =
+        if use_r1_i8 { &[&p_k, &p_gs, &p_n] } else { &[&p_k, &p_gs] };
     pass.dispatch_indirect_at(
         &pipeline,
         &[
@@ -483,7 +492,7 @@ pub fn gemv_quant_indirect(
             x.binding(),
             y.binding(),
         ],
-        &[&u32_bytes(k), &u32_bytes(w.group_size)],
+        params,
         indirect.binding(),
         (n, 1, 1),
         (32, 1, 1),
@@ -513,10 +522,16 @@ pub fn gemv_quant_sets(
                 .copied()
                 .filter(|(w, _)| w.mode() == QuantMode::Affine && w.bits == bits)
                 .collect();
+            let allow_mixed_gs = bits == 8
+                && same.iter().all(|(w, _)| {
+                    q8_r1_i8_ok(ctx, w)
+                        && w.group_size.is_power_of_two()
+                        && w.group_size >= 16
+                });
             let fused = same.len() >= 2
                 && same.iter().all(|(w, _)| {
                     w.in_features() == same[0].0.in_features()
-                        && w.group_size == same[0].0.group_size
+                        && (allow_mixed_gs || w.group_size == same[0].0.group_size)
                 });
             for group in same.chunks(if fused { SETS_MAX } else { 1 }) {
                 match group {
@@ -557,6 +572,17 @@ pub(crate) fn sets_dispatch_args<'a>(
     sets: &[(&'a QuantWeights, &'a Tensor)],
     layout: Option<(usize, usize)>,
 ) -> Result<(usize, Vec<(&'a crate::metal::GpuBuffer, usize)>, [u32; 8], Grid)> {
+    sets_dispatch_args_inner(a, sets, layout, false)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::type_complexity)]
+fn sets_dispatch_args_inner<'a>(
+    a: &'a Tensor,
+    sets: &[(&'a QuantWeights, &'a Tensor)],
+    layout: Option<(usize, usize)>,
+    allow_mixed_gs: bool,
+) -> Result<(usize, Vec<(&'a crate::metal::GpuBuffer, usize)>, [u32; 8], Grid)> {
     ensure!(
         (1..=SETS_MAX).contains(&sets.len()),
         "a multi-weight projection takes 1..={SETS_MAX} weights (got {})",
@@ -570,7 +596,9 @@ pub(crate) fn sets_dispatch_args<'a>(
     for (s, (w, c)) in sets.iter().enumerate() {
         let (n, wk) = check_quant(w)?;
         ensure!(
-            wk == k && w.bits == bits && w.group_size == first.group_size,
+            wk == k
+                && w.bits == bits
+                && (allow_mixed_gs || w.group_size == first.group_size),
             "the weights of a multi-weight projection differ in K, bits or group size"
         );
         ensure!(
@@ -645,7 +673,19 @@ fn q8_r1_i8_enabled() -> bool {
     })
 }
 
-/// Whether the 1-row/WG `shaderInt8` Q8 GEMV (`gemv_q8_r1_i8_*`) should run:
+#[cfg(target_os = "linux")]
+fn q8_r1_sg() -> usize {
+    static SG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SG.get_or_init(|| match std::env::var("LILY_Q8_R1_SG").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        Some("4") => 4,
+        Some("8") => 8,
+        _ => 8,
+    })
+}
+
+/// Whether the 1-row/SG `shaderInt8` Q8 GEMV (`gemv_q8_r1_i8_*`) should run:
 /// default ON on `shaderInt8` GPUs when `LILY_QWEN4_Q8_R4!=1`, for
 /// `K >= 512` (keeping `K = 320, 128, 64` bit-identical to `hc.comp`).
 #[cfg(target_os = "linux")]
@@ -656,6 +696,181 @@ fn q8_r1_i8_ok(ctx: &MetalContext, w: &QuantWeights) -> bool {
         && w.bits == 8
         && w.in_features() >= 512
         && w.in_features().is_multiple_of(16)
+}
+
+/// Whether [`gemv_q8_r1_i8_hc_inject`] can compute `y = w . x` and fuse
+/// `hc_inject_bf16` in place into `hyper[g * n]`.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r1_i8_hc_inject_supported(
+    ctx: &MetalContext,
+    w: &QuantWeights,
+    x: &Tensor,
+    g: usize,
+) -> bool {
+    if !q8_r1_i8_ok(ctx, w)
+        || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
+        || g == 0
+        || u32::try_from(g).is_err()
+    {
+        return false;
+    }
+    let Ok((n, k)) = check_quant(w) else {
+        return false;
+    };
+    n > 0
+        && u32::try_from(n).is_ok()
+        && u32::try_from(k).is_ok()
+        && u32::try_from(w.group_size).is_ok()
+        && g.checked_mul(n).is_some()
+        && x.dtype() == DType::BF16
+        && x.numel() == k
+        && x.binding().1.is_multiple_of(4)
+}
+
+/// Single-row `shaderInt8` Q8 GEMV with fused `hc_inject_bf16` epilogue,
+/// bit-identical to `gemv_q8_r1_i8_bf16` followed by `hc_inject_bf16`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q8_r1_i8_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    hyper: &Tensor,
+    inj: &Tensor,
+    g: usize,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    ensure!(
+        gemv_q8_r1_i8_hc_inject_supported(ctx, w, x, g),
+        "gemv_q8_r1_i8_hc_inject unsupported for bits={} k={} n={} g={g}",
+        w.bits,
+        w.in_features(),
+        w.out_features()
+    );
+    let (n, k) = check_quant(w)?;
+    let k_u32 = u32::try_from(k).context("k exceeds u32")?;
+    let gs_u32 = u32::try_from(w.group_size).context("gs exceeds u32")?;
+    let n_u32 = u32::try_from(n).context("n exceeds u32")?;
+    let g_u32 = u32::try_from(g).context("g exceeds u32")?;
+    let hyper_elems = g.checked_mul(n).context("hyper element count overflow")?;
+    ensure!(
+        hyper.dtype() == DType::BF16 && hyper.numel() == hyper_elems,
+        "hyper must be BF16 [{g} * {n}]"
+    );
+    ensure!(inj.dtype() == DType::BF16 && inj.numel() == g, "inj must be BF16 [{g}]");
+    crate::kernels::ensure_disjoint_quant(w, hyper, "gemv hc_inject weight/hyper")?;
+    crate::kernels::ensure_disjoint(x, hyper, "gemv hc_inject input/hyper")?;
+    crate::kernels::ensure_disjoint(inj, hyper, "gemv hc_inject inj/hyper")?;
+    let inv_g = 1.0f32 / g as f32;
+    let sg = q8_r1_sg().min(n.max(1));
+    let pipeline = ctx.pipeline("gemv_q8_r1_i8_hc_inject", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            x.binding(),
+            hyper.binding(),
+            inj.binding(),
+        ],
+        &[
+            &k_u32.to_ne_bytes(),
+            &gs_u32.to_ne_bytes(),
+            &n_u32.to_ne_bytes(),
+            &g_u32.to_ne_bytes(),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(sg), 1, 1),
+            threadgroup: (32 * sg, 1, 1),
+        },
+    )
+}
+
+/// Whether [`gemv_q8_r1_i8_from_swiglu`] can fuse `silu(gate) * up` directly
+/// into the `shaderInt8` Q8 GEMV (`y = w . bf16(silu(gate) * up)`).
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r1_i8_from_swiglu_supported(
+    ctx: &MetalContext,
+    w: &QuantWeights,
+    gate: &Tensor,
+    up: &Tensor,
+    y: &Tensor,
+) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_QWEN4_SWIGLU_FUSE").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    });
+    if !enabled || !q8_r1_i8_ok(ctx, w) || y.dtype() != DType::BF16 {
+        return false;
+    }
+    let Ok((n, k)) = check_quant(w) else {
+        return false;
+    };
+    n > 0
+        && u32::try_from(n).is_ok()
+        && u32::try_from(k).is_ok()
+        && u32::try_from(w.group_size).is_ok()
+        && gate.dtype() == DType::BF16
+        && up.dtype() == DType::BF16
+        && gate.numel() == k
+        && up.numel() == k
+        && y.numel() == n
+        && gate.binding().1.is_multiple_of(4)
+        && up.binding().1.is_multiple_of(4)
+}
+
+/// Fused `y = w . bf16(silu(gate) * up)` for affine Q8 weights.
+#[cfg(target_os = "linux")]
+pub fn gemv_q8_r1_i8_from_swiglu(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    gate: &Tensor,
+    up: &Tensor,
+    y: &Tensor,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    ensure!(
+        gemv_q8_r1_i8_from_swiglu_supported(ctx, w, gate, up, y),
+        "gemv_q8_r1_i8_from_swiglu unsupported for bits={} k={} n={}",
+        w.bits,
+        w.in_features(),
+        w.out_features()
+    );
+    let (n, k) = check_quant(w)?;
+    let k_u32 = u32::try_from(k).context("k exceeds u32")?;
+    let gs_u32 = u32::try_from(w.group_size).context("gs exceeds u32")?;
+    let n_u32 = u32::try_from(n).context("n exceeds u32")?;
+    crate::kernels::ensure_disjoint_quant(w, y, "gemv from_swiglu weight/out")?;
+    crate::kernels::ensure_disjoint(gate, y, "gemv from_swiglu gate/out")?;
+    crate::kernels::ensure_disjoint(up, y, "gemv from_swiglu up/out")?;
+    let sg = q8_r1_sg().min(n.max(1));
+    let pipeline =
+        ctx.pipeline("gemv_q8_r1_i8_from_swiglu", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            gate.binding(),
+            up.binding(),
+            y.binding(),
+        ],
+        &[&k_u32.to_ne_bytes(), &gs_u32.to_ne_bytes(), &n_u32.to_ne_bytes()],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(sg), 1, 1),
+            threadgroup: (32 * sg, 1, 1),
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -775,12 +990,21 @@ fn gemv_sets_dispatch(
             w.out_features()
         );
     }
-    let use_q8_r4 = bits == 8 && indirect.is_none() && q8_r4_i8_ok(ctx, sets[0].0);
-    let use_q8_r1_i8 = bits == 8 && !use_q8_r4 && q8_r1_i8_ok(ctx, sets[0].0);
+    let use_q8_r4 = bits == 8
+        && indirect.is_none()
+        && sets
+            .iter()
+            .all(|(w, _)| q8_r4_i8_ok(ctx, w) && w.group_size == sets[0].0.group_size);
+    let use_q8_r1_i8 = bits == 8
+        && !use_q8_r4
+        && sets.iter().all(|(w, _)| {
+            q8_r1_i8_ok(ctx, w) && w.group_size.is_power_of_two() && w.group_size >= 16
+        });
     // The 8-bit GEMV is one subgroup per row, as on Metal; the r4_i8 variant
     // always packs 8 output rows per workgroup.
     let layout = (bits == 8).then_some((5, 1));
-    let (rows, buffers, params, mut grid) = sets_dispatch_args(x, sets, layout)?;
+    let (rows, buffers, mut params, mut grid) =
+        sets_dispatch_args_inner(x, sets, layout, use_q8_r1_i8)?;
     let fn_name = if use_q8_r4 {
         let groups_x: usize =
             sets.iter().map(|(w, _)| w.out_features().div_ceil(8)).sum();
@@ -788,6 +1012,20 @@ fn gemv_sets_dispatch(
         grid = Grid::Threadgroups { groups: (groups_x, 1, 1), threadgroup: (tg, 1, 1) };
         if k == 512 { "gemv_q8_r4_k512_i8_sets" } else { "gemv_q8_r4_i8_sets" }
     } else if use_q8_r1_i8 {
+        let mut gs_pack = 0u32;
+        for s in 0..SETS_MAX {
+            let gs = sets.get(s).unwrap_or(&sets[0]).0.group_size;
+            gs_pack |= gs.trailing_zeros() << (8 * s);
+        }
+        params[3] = gs_pack;
+        if indirect.is_none() {
+            let total_rows: usize = sets.iter().map(|(w, _)| w.out_features()).sum();
+            let sg = q8_r1_sg().min(total_rows.max(1));
+            grid = Grid::Threadgroups {
+                groups: (total_rows.div_ceil(sg), 1, 1),
+                threadgroup: (32 * sg, 1, 1),
+            };
+        }
         "gemv_q8_r1_i8_sets"
     } else {
         let q4_i8 = bits == 4 && q4_i8_enabled(ctx);

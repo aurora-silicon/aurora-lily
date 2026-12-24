@@ -4012,6 +4012,7 @@ impl MetalContext {
             slot: RefCell::new(slot),
             on_abandon: RefCell::new(AbandonHooks::default()),
             indirect_gate: RefCell::new(None),
+            xfer_written: Cell::new(false),
             trace,
             trace_ns: Cell::new((0, 0)),
         })
@@ -4433,6 +4434,11 @@ pub struct ComputePass<'a> {
     /// 12-byte slots of `buf` and records each dispatch's `(gx, gy, gz)` for
     /// the caller to write into the gate spec table before commit.
     indirect_gate: RefCell<Option<IndirectGate>>,
+    /// Whether a `vkCmdCopyBuffer` has been encoded on this pass since the
+    /// last barrier that flushed `TRANSFER` source writes. Kept per pass (not
+    /// per command-buffer segment) so a barrier in a later segment still
+    /// covers a copy from an earlier segment.
+    xfer_written: Cell<bool>,
     /// The pass's number in the trace, and the nanoseconds its encoding
     /// spent in the driver's recording calls and in `dispatch_with`.
     trace: u64,
@@ -4475,14 +4481,32 @@ pub enum Grid {
     Threadgroups { groups: (usize, usize, usize), threadgroup: (usize, usize, usize) },
 }
 
-fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let stages =
-        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-    let barriers = [vk::MemoryBarrier::default()
-        .src_access_mask(
-            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+fn compute_only_barrier_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_COMPUTE_ONLY_BARRIER").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
         )
-        .dst_access_mask(
+    })
+}
+
+fn barrier(device: &ash::Device, cmd: vk::CommandBuffer, include_transfer: bool) {
+    let flush_xfer = include_transfer || !compute_only_barrier_enabled();
+    let src_stages = if flush_xfer {
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER
+    } else {
+        vk::PipelineStageFlags::COMPUTE_SHADER
+    };
+    let dst_stages =
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+    let src_access = if flush_xfer {
+        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
+    } else {
+        vk::AccessFlags::SHADER_WRITE
+    };
+    let barriers =
+        [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(
             vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
                 | vk::AccessFlags::TRANSFER_READ
@@ -4492,8 +4516,8 @@ fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     unsafe {
         device.cmd_pipeline_barrier(
             cmd,
-            stages,
-            stages,
+            src_stages,
+            dst_stages,
             vk::DependencyFlags::empty(),
             &barriers,
             &[],
@@ -4502,15 +4526,27 @@ fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     };
 }
 
-fn barrier_indirect(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let src_stages =
-        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-    let dst_stages = src_stages | vk::PipelineStageFlags::DRAW_INDIRECT;
-    let barriers = [vk::MemoryBarrier::default()
-        .src_access_mask(
-            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-        )
-        .dst_access_mask(
+fn barrier_indirect(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    include_transfer: bool,
+) {
+    let flush_xfer = include_transfer || !compute_only_barrier_enabled();
+    let src_stages = if flush_xfer {
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER
+    } else {
+        vk::PipelineStageFlags::COMPUTE_SHADER
+    };
+    let dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER
+        | vk::PipelineStageFlags::TRANSFER
+        | vk::PipelineStageFlags::DRAW_INDIRECT;
+    let src_access = if flush_xfer {
+        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
+    } else {
+        vk::AccessFlags::SHADER_WRITE
+    };
+    let barriers =
+        [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(
             vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
                 | vk::AccessFlags::TRANSFER_READ
@@ -4672,12 +4708,10 @@ impl<'a> ComputePass<'a> {
         indirect: (&GpuBuffer, usize),
         cap: usize,
     ) -> Result<()> {
+        ensure!(self.indirect_gate.borrow().is_none(), "nested indirect gate region");
         ensure!(
-            self.indirect_gate.borrow().is_none(),
-            "nested indirect gate region"
-        );
-        ensure!(
-            indirect.1.is_multiple_of(4) && indirect.1 + cap * 12 <= indirect.0.length(),
+            indirect.1.is_multiple_of(4)
+                && indirect.1 + cap * 12 <= indirect.0.length(),
             "indirect gate buffer too small for {cap} slots at byte {} (len {})",
             indirect.1,
             indirect.0.length()
@@ -4850,7 +4884,8 @@ impl<'a> ComputePass<'a> {
                 }
             }
             if serial {
-                barrier(device, seg.cmd);
+                barrier(device, seg.cmd, self.xfer_written.get());
+                self.xfer_written.set(false);
             }
             if let Some(recording) = recording {
                 let (driver, whole) = self.trace_ns.get();
@@ -4946,7 +4981,8 @@ impl<'a> ComputePass<'a> {
                 );
             }
             if serial {
-                barrier(device, seg.cmd);
+                barrier(device, seg.cmd, self.xfer_written.get());
+                self.xfer_written.set(false);
             }
             if let Some(recording) = recording {
                 let (driver, whole) = self.trace_ns.get();
@@ -4985,7 +5021,10 @@ impl<'a> ComputePass<'a> {
                 device.cmd_copy_buffer(seg.cmd, src.buffer, dst.buffer, &regions)
             };
             if serial {
-                barrier(device, seg.cmd);
+                barrier(device, seg.cmd, true);
+                self.xfer_written.set(false);
+            } else {
+                self.xfer_written.set(true);
             }
             seg.dispatches += 1;
             seg.kernel = "copy_buffer";
@@ -5151,7 +5190,12 @@ impl<'a> ComputePass<'a> {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
                 let recording = trace::on().then(Instant::now);
-                barrier_indirect(&self.ctx.dev.device, seg.cmd);
+                barrier_indirect(
+                    &self.ctx.dev.device,
+                    seg.cmd,
+                    self.xfer_written.get(),
+                );
+                self.xfer_written.set(false);
                 if let Some(recording) = recording {
                     let (driver, whole) = self.trace_ns.get();
                     self.trace_ns
@@ -5170,7 +5214,8 @@ impl<'a> ComputePass<'a> {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
                 let recording = trace::on().then(Instant::now);
-                barrier(&self.ctx.dev.device, seg.cmd);
+                barrier(&self.ctx.dev.device, seg.cmd, self.xfer_written.get());
+                self.xfer_written.set(false);
                 if let Some(recording) = recording {
                     let (driver, whole) = self.trace_ns.get();
                     self.trace_ns
