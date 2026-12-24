@@ -3036,16 +3036,17 @@ fn gemv_q8_r1_i8_sets_router_bf16_topk_e8_matches_separate() {
         (0..n).map(|_| rng.gen_range(lo..hi)).collect()
     };
     let mut rng = StdRng::seed_from_u64(0xB1F6_E801);
-    let (k, n0, n1, e, top_k) = (2048usize, 1024usize, 1usize, 256usize, 8usize);
+    let (k, n0, n1) = (2048usize, 1024usize, 1usize);
     let x_f = cpu_ref::round_bf16(&rand_vec(&mut rng, k, -1.0, 1.0));
     let w0 = make_q8(&mut rng, n0, k, 128);
     let w1 = make_q8(&mut rng, n1, k, 64);
-    let rw_f = cpu_ref::round_bf16(&rand_vec(&mut rng, e * k, -0.25, 0.25));
-    let rw_t = Tensor::from_f32_as_bf16(&ctx, &rw_f, &[e, k]).expect("rw");
-    let rw = QWeight::new(rw_t, GgmlType::Bf16, k, e).expect("qweight");
     let x = Tensor::from_f32_as_bf16(&ctx, &x_f, &[k]).expect("x");
-
-    for renorm in [true, false] {
+    for (e, top_k, renorm) in
+        [(256usize, 8usize, true), (256, 8, false), (130, 6, true)]
+    {
+        let rw_f = cpu_ref::round_bf16(&rand_vec(&mut rng, e * k, -0.25, 0.25));
+        let rw_t = Tensor::from_f32_as_bf16(&ctx, &rw_f, &[e, k]).expect("rw");
+        let rw = QWeight::new(rw_t, GgmlType::Bf16, k, e).expect("qweight");
         let y0_ref = Tensor::zeros(&ctx, &[n0], DType::BF16).expect("y0_ref");
         let y1_ref = Tensor::zeros(&ctx, &[n1], DType::F32).expect("y1_ref");
         let logits_ref = Tensor::zeros(&ctx, &[e], DType::F32).expect("logits_ref");
@@ -3099,15 +3100,27 @@ fn gemv_q8_r1_i8_sets_router_bf16_topk_e8_matches_separate() {
         }
         pass.commit_wait().expect("wait");
 
-        assert_eq!(output_bits(&y0_f), output_bits(&y0_ref), "y0 renorm={renorm}");
-        assert_eq!(output_bits(&y1_f), output_bits(&y1_ref), "y1 renorm={renorm}");
+        assert_eq!(
+            output_bits(&y0_f),
+            output_bits(&y0_ref),
+            "y0 e={e} renorm={renorm}"
+        );
+        assert_eq!(
+            output_bits(&y1_f),
+            output_bits(&y1_ref),
+            "y1 e={e} renorm={renorm}"
+        );
         assert_eq!(
             logits_f.raw_bytes(),
             logits_ref.raw_bytes(),
-            "logits renorm={renorm}"
+            "logits e={e} renorm={renorm}"
         );
-        assert_eq!(idx_f.raw_bytes(), idx_ref.raw_bytes(), "idx renorm={renorm}");
-        assert_eq!(sc_f.raw_bytes(), sc_ref.raw_bytes(), "scores renorm={renorm}");
+        assert_eq!(idx_f.raw_bytes(), idx_ref.raw_bytes(), "idx e={e} renorm={renorm}");
+        assert_eq!(
+            sc_f.raw_bytes(),
+            sc_ref.raw_bytes(),
+            "scores e={e} renorm={renorm}"
+        );
         assert_eq!(done.raw_bytes(), &[0u8; 4], "done counter not reset");
     }
 }
@@ -3181,26 +3194,30 @@ fn gemv_q8_r1_i8_bf16_conv4_matches_separate() {
     assert!(gemv_q8_r1_i8_bf16_conv4_supported(
         &ctx, &w, &x, &y_f, &win_f_t, &cw, &qkv_f
     ));
-    let pass = ctx.begin().expect("pass");
-    gemv_quant(&ctx, &pass, &w, &x, &y_ref).expect("ref gemv");
-    pass.level_barrier(&[&y_ref]).expect("bar");
-    let qkv_in_ref = y_ref.view(0, &[conv_c]).expect("view");
-    conv1d_step(&ctx, &pass, &win_ref, &qkv_in_ref, &cw, &qkv_ref).expect("ref conv");
+    for step in 0..3 {
+        let x_step = cpu_ref::round_bf16(&rand_vec(&mut rng, k, -1.0, 1.0));
+        let x_t = Tensor::from_f32_as_bf16(&ctx, &x_step, &[k]).expect("x_t");
+        let pass = ctx.begin().expect("pass");
+        gemv_quant(&ctx, &pass, &w, &x_t, &y_ref).expect("ref gemv");
+        pass.level_barrier(&[&y_ref]).expect("bar");
+        let qkv_in_ref = y_ref.view(0, &[conv_c]).expect("view");
+        conv1d_step(&ctx, &pass, &win_ref, &qkv_in_ref, &cw, &qkv_ref)
+            .expect("ref conv");
 
-    gemv_q8_r1_i8_bf16_conv4(&ctx, &pass, &w, &x, &y_f, &win_f_t, &cw, &qkv_f)
-        .expect("fused");
-    pass.commit_wait().expect("wait");
+        gemv_q8_r1_i8_bf16_conv4(&ctx, &pass, &w, &x_t, &y_f, &win_f_t, &cw, &qkv_f)
+            .expect("fused");
+        pass.commit_wait().expect("wait");
 
-    assert_eq!(win_f_t.raw_bytes(), win_ref.raw_bytes(), "conv window mismatch");
-    assert_eq!(
-        &y_f.raw_bytes()[conv_c * 2..],
-        &y_ref.raw_bytes()[conv_c * 2..],
-        "y tail mismatch"
-    );
-    cpu_ref::assert_close(
-        &qkv_f.to_f32().expect("qkv_f"),
-        &qkv_ref.to_f32().expect("qkv_ref"),
-        1e-2,
-        1e-2,
-    );
+        assert_eq!(win_f_t.raw_bytes(), win_ref.raw_bytes(), "conv window step={step}");
+        assert_eq!(
+            &y_f.raw_bytes()[conv_c * 2..],
+            &y_ref.raw_bytes()[conv_c * 2..],
+            "y tail step={step}"
+        );
+        assert_eq!(
+            qkv_f.raw_bytes(),
+            qkv_ref.raw_bytes(),
+            "qkv_conv bit-exact step={step}"
+        );
+    }
 }

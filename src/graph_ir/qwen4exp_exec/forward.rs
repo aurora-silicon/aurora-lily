@@ -919,14 +919,6 @@ impl Qwen4ExpGraphExec {
     ) -> Result<bool> {
         #[cfg(target_os = "linux")]
         if let Ok(in_w) = w.in_proj.affine()
-            && !crate::kernels::gdn::old_gdn_step()
-            && ctx.max_workgroup_invocations() >= 512
-            && self.cfg.linear_num_value_heads > 0
-            && self.cfg.linear_num_key_heads > 0
-            && self
-                .cfg
-                .linear_num_value_heads
-                .is_multiple_of(self.cfg.linear_num_key_heads)
             && crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4_supported(
                 ctx,
                 in_w,
@@ -935,6 +927,19 @@ impl Qwen4ExpGraphExec {
                 conv_window,
                 &w.conv_w,
                 &s.qkv_conv,
+            )
+            && crate::kernels::gdn::gdn_step_gated_coalesced_fast_supported(
+                ctx,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.cfg.linear_num_key_heads,
             )
         {
             crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4(

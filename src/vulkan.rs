@@ -1349,7 +1349,7 @@ impl Dev {
                 .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
             let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
-            let is_m5_ultra = dev_name_bytes.windows(4).any(|w| w == b"(G17")
+            let is_m5_ultra = dev_name_bytes.windows(5).any(|w| w == b"(G17D")
                 || dev_name_bytes.windows(8).any(|w| w == b"M5 Ultra");
             let calibrated = calibrate.then(|| {
                 ash::khr::calibrated_timestamps::Device::new(&instance, &device)
