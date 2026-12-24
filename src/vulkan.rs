@@ -4434,10 +4434,13 @@ pub struct ComputePass<'a> {
     /// 12-byte slots of `buf` and records each dispatch's `(gx, gy, gz)` for
     /// the caller to write into the gate spec table before commit.
     indirect_gate: RefCell<Option<IndirectGate>>,
-    /// Whether a `vkCmdCopyBuffer` has been encoded on this pass since the
-    /// last barrier that flushed `TRANSFER` source writes. Kept per pass (not
-    /// per command-buffer segment) so a barrier in a later segment still
-    /// covers a copy from an earlier segment.
+    /// Whether a transfer command (currently `vkCmdCopyBuffer`) has been
+    /// encoded on this pass since the last barrier that included `TRANSFER`
+    /// in `src_stages`. Every transfer command added to `ComputePass` must
+    /// set this flag; it covers both write-after-write/read-after-write on
+    /// transfer destinations and write-after-read on transfer sources. Kept
+    /// per pass (not per command-buffer segment) so a barrier in a later
+    /// segment still covers a copy from an earlier segment.
     xfer_written: Cell<bool>,
     /// The pass's number in the trace, and the nanoseconds its encoding
     /// spent in the driver's recording calls and in `dispatch_with`.

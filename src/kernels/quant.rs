@@ -707,11 +707,7 @@ pub fn gemv_q8_r1_i8_hc_inject_supported(
     x: &Tensor,
     g: usize,
 ) -> bool {
-    if !q8_r1_i8_ok(ctx, w)
-        || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
-        || g == 0
-        || u32::try_from(g).is_err()
-    {
+    if !q8_r1_i8_ok(ctx, w) || g == 0 || u32::try_from(g).is_err() {
         return false;
     }
     let Ok((n, k)) = check_quant(w) else {
@@ -1066,7 +1062,11 @@ pub fn gemv_quant_sets_groups_x(
 ) -> Result<usize> {
     let bits = sets[0].0.bits;
     let layout = (bits == 8).then_some((5, 1));
-    let (_, _, _, grid) = sets_dispatch_args(x, sets, layout)?;
+    let allow_mixed_gs = bits == 8
+        && sets
+            .iter()
+            .all(|(w, _)| w.group_size.is_power_of_two() && w.group_size >= 16);
+    let (_, _, _, grid) = sets_dispatch_args_inner(x, sets, layout, allow_mixed_gs)?;
     let Grid::Threadgroups { groups, .. } = grid else {
         unreachable!();
     };
