@@ -18,8 +18,8 @@
 #include "attention_common.glsl"
 #include "nvfp4_common.glsl"
 #include "q4_common.glsl"
-#if defined(KERNEL_sdpa_prefill_nax_qdev128) || defined(KERNEL_sdpa_rows_split_nax) || \
-    defined(KERNEL_sdpa_rows_split_combine)
+#if defined(KERNEL_sdpa_prefill_nax_qdev128) || defined(KERNEL_sdpa_prefill_nax_k64) || \
+    defined(KERNEL_sdpa_rows_split_nax) || defined(KERNEL_sdpa_rows_split_combine)
 #include "matmul.glsl"
 #endif
 
@@ -608,6 +608,16 @@ void main() {
 #define FA_SG 4
 #endif
 
+// sdpa_prefill_nax_k64: MAT_K64 16-byte uvec4 K-loading variant of
+// sdpa_prefill_nax_qdev128 (4x fewer K load instructions per Q K^T step,
+// 2 barriers per 128-key tile, descending head-fastest causal launch).
+#ifdef KERNEL_sdpa_prefill_nax_k64
+#define FA_BQ 16
+#define FA_BK 128
+#define FA_SG 4
+#define FA_K64
+#endif
+
 // sdpa_rows_split_nax: the same tile for a chunk of at most FA_BQ rows (the
 // verify pass of speculative decode), its keys split across threadgroups,
 // one key tile each, as the split decode kernels do (no Metal counterpart:
@@ -650,6 +660,31 @@ shared uvec4 q_tile[FA_D / 16 * 32];
 // are the elements of the lane's four keys of block b. A step's nine loads
 // are issued before any is used (matmul.glsl: a thread waits at the first
 // use, and a threadgroup's time here is its chain of steps).
+#ifdef FA_K64
+#define FA_SCORES_K64(vec_load)                                                               \
+    [[dont_unroll]] for (uint g64 = 0u; g64 < FA_D / 64u; ++g64) {                            \
+        uint g8 = g64 * 8u;                                                                   \
+        uvec4 k00 = vec_load(kv0.x + g8), k01 = vec_load(kv0.y + g8),                         \
+              k02 = vec_load(kv0.z + g8), k03 = vec_load(kv0.w + g8);                         \
+        uint qbase = (4u * g64) * 32u + gl_SubgroupInvocationID;                              \
+        uvec4 qw0 = q_tile[qbase],        qw1 = q_tile[qbase + 32u],                          \
+              qw2 = q_tile[qbase + 64u],  qw3 = q_tile[qbase + 96u];                          \
+        uvec4 k10 = vec_load(kv1.x + g8), k11 = vec_load(kv1.y + g8),                         \
+              k12 = vec_load(kv1.z + g8), k13 = vec_load(kv1.w + g8);                         \
+        MatA mq;                                                                              \
+        MatB mk;                                                                              \
+        MAT_OF_WORDS(mq, qw0) MAT_K64_B(mk, 0, k00, k01, k02, k03) s_acc0 = coopMatMulAdd(mq, mk, s_acc0); \
+        MAT_OF_WORDS(mq, qw1) MAT_K64_B(mk, 1, k00, k01, k02, k03) s_acc0 = coopMatMulAdd(mq, mk, s_acc0); \
+        MAT_OF_WORDS(mq, qw2) MAT_K64_B(mk, 2, k00, k01, k02, k03) s_acc0 = coopMatMulAdd(mq, mk, s_acc0); \
+        MAT_OF_WORDS(mq, qw3) MAT_K64_B(mk, 3, k00, k01, k02, k03) s_acc0 = coopMatMulAdd(mq, mk, s_acc0); \
+        MAT_OF_WORDS(mq, qw0) MAT_K64_B(mk, 0, k10, k11, k12, k13) s_acc1 = coopMatMulAdd(mq, mk, s_acc1); \
+        MAT_OF_WORDS(mq, qw1) MAT_K64_B(mk, 1, k10, k11, k12, k13) s_acc1 = coopMatMulAdd(mq, mk, s_acc1); \
+        MAT_OF_WORDS(mq, qw2) MAT_K64_B(mk, 2, k10, k11, k12, k13) s_acc1 = coopMatMulAdd(mq, mk, s_acc1); \
+        MAT_OF_WORDS(mq, qw3) MAT_K64_B(mk, 3, k10, k11, k12, k13) s_acc1 = coopMatMulAdd(mq, mk, s_acc1); \
+    }
+#define FA_K64_VEC_WIDE(at) kw.v[at]
+#define FA_K64_VEC_UNALIGNED(at) MAT_VECTOR_UNALIGNED(k_head, 8u * (at))
+#else
 #define FA_SCORES(pair)                                                                       \
     for (uint t = 0; t < FA_D / 16; ++t) {                                                    \
         uint d0 = 16 * t;                                                                     \
@@ -666,6 +701,7 @@ shared uvec4 q_tile[FA_D / 16 * 32];
         MAT_B_OF_PAIRS(mk, k1w.x, k1w.y, k1w.z, k1w.w)                                        \
         s_acc1 = coopMatMulAdd(mq, mk, s_acc1);                                               \
     }
+#endif
 // acc += P V for the tile's key block b: `v_at` are the elements of the
 // lane's two keys at the subgroup's first head dims.
 #define FA_VALUE_LOAD(half, i) uvec2 v0w##i = half(v_head, v_at.x + 16 * i), v1w##i = half(v_head, v_at.y + 16 * i);
@@ -718,14 +754,18 @@ void main() {
     uint splits = parallel_softmax, split = tg.x;
     uint qb = threadgroup_position_in_grid.z;
     uint kv = tg.y, n_rows = M * group;
+    uint hq = tg.y;
 #define FA_ROW_T(p) ((p) % M)
 #define FA_ROW_HEAD(p) (kv * group + (p) / M)
 #else
-    uint qb = descending_blocks != 0u ? ((M + FA_BQ - 1) / FA_BQ) - 1u - tg.x : tg.x;
-    uint kv = tg.y / group, n_rows = M;
+    uint n_qb = (M + FA_BQ - 1u) / FA_BQ;
+    uint hq = descending_blocks == 2u ? tg.x : tg.y;
+    uint qb = descending_blocks == 2u ? (n_qb - 1u - tg.y)
+            : descending_blocks != 0u ? (n_qb - 1u - tg.x)
+            : tg.x;
+    uint kv = hq / group, n_rows = M;
 #endif
     int q0 = int(qb) * FA_BQ;
-    uint hq = tg.y;
     int len_total = int(base_len) + int(M);
 
     // Tile layout requires SG * 32 threads.
@@ -749,9 +789,35 @@ void main() {
 #endif
     bool wide = ((arg(0) | arg(1) | arg(2)) & 3) == 0, wide_out = (arg(3) & 3) == 0;
 
-    // The query tile, once: a thread assembles four lanes' operands of one
-    // head-dim step, each the even or the odd bfloats of eight head dims of
-    // two rows (a row past M reads the last: its scores are never used).
+    // The query tile, once.
+#ifdef FA_K64
+    {
+        uint g64 = sg;
+        uint lr_p = mat_lane_row(), ah_p = mat_a_half(), odd16_p = 16u * mat_a_odd();
+        uint r0_p = min(lr_p, q_valid - 1u), r1_p = min(lr_p + 1u, q_valid - 1u);
+        uint d_base = 64u * g64 + 32u * ah_p;
+        uint at0 = FA_Q_ROW(r0_p) + d_base, at1 = FA_Q_ROW(r1_p) + d_base;
+        uvec4 v00, v01, v02, v03, v10, v11, v12, v13;
+        if (wide) {
+            v00 = MAT_VECTOR(q_rows, at0);       v01 = MAT_VECTOR(q_rows, at0 + 8u);
+            v02 = MAT_VECTOR(q_rows, at0 + 16u); v03 = MAT_VECTOR(q_rows, at0 + 24u);
+            v10 = MAT_VECTOR(q_rows, at1);       v11 = MAT_VECTOR(q_rows, at1 + 8u);
+            v12 = MAT_VECTOR(q_rows, at1 + 16u); v13 = MAT_VECTOR(q_rows, at1 + 24u);
+        } else {
+            v00 = MAT_VECTOR_UNALIGNED(q_rows, at0);       v01 = MAT_VECTOR_UNALIGNED(q_rows, at0 + 8u);
+            v02 = MAT_VECTOR_UNALIGNED(q_rows, at0 + 16u); v03 = MAT_VECTOR_UNALIGNED(q_rows, at0 + 24u);
+            v10 = MAT_VECTOR_UNALIGNED(q_rows, at1);       v11 = MAT_VECTOR_UNALIGNED(q_rows, at1 + 8u);
+            v12 = MAT_VECTOR_UNALIGNED(q_rows, at1 + 16u); v13 = MAT_VECTOR_UNALIGNED(q_rows, at1 + 24u);
+        }
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uvec4 a0 = (uvec4(v00[t], v01[t], v02[t], v03[t]) >> odd16_p) & 0xFFFFu;
+            uvec4 a1 = (uvec4(v10[t], v11[t], v12[t], v13[t]) >> odd16_p) & 0xFFFFu;
+            q_tile[(4u * g64 + t) * 32u + gl_SubgroupInvocationID] =
+                uvec4(a0.x | (a0.y << 16u), a0.z | (a0.w << 16u),
+                      a1.x | (a1.y << 16u), a1.z | (a1.w << 16u));
+        }
+    }
+#else
     {
         uint t = tid / 8;
         [[unroll]] for (uint j = 0; j < 4; ++j) {
@@ -772,6 +838,7 @@ void main() {
             q_tile[32 * t + lane] = uvec4(w0.x | (w0.y << 16), w0.z | (w0.w << 16), w1.x | (w1.y << 16), w1.z | (w1.w << 16));
         }
     }
+#endif
     barrier();
 
     uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
@@ -798,6 +865,16 @@ void main() {
             // rows reads the last: its score is masked), at its two rows of
             // the head dim.
             uvec4 keys = uvec4(key_s) + lane_col + uvec4(0, 1, 2, 3);
+#ifdef FA_K64
+            uvec4 kv0 = min(keys, uvec4(last_key)) * (FA_D / 8u) + (lane_row >> 1u);
+            uvec4 kv1 = min(keys + 16u, uvec4(last_key)) * (FA_D / 8u) + (lane_row >> 1u);
+            if (wide) {
+                U32x4RO kw = U32x4RO(k_head);
+                FA_SCORES_K64(FA_K64_VEC_WIDE)
+            } else {
+                FA_SCORES_K64(FA_K64_VEC_UNALIGNED)
+            }
+#else
             uvec4 k_at0 = min(keys, uvec4(last_key)) * FA_D + lane_row;
             uvec4 k_at1 = min(keys + 16, uvec4(last_key)) * FA_D + lane_row;
             if (wide) {
@@ -805,6 +882,7 @@ void main() {
             } else {
                 FA_SCORES(MAT_PAIR_UNALIGNED)
             }
+#endif
             coopMatStore(s_acc0, s_tile, 8 * sg, FA_BK / 4, gl_CooperativeMatrixLayoutRowMajor);
             if (key_s + 16 < k_end) coopMatStore(s_acc1, s_tile, 8 * sg + 4, FA_BK / 4, gl_CooperativeMatrixLayoutRowMajor);
         }
@@ -896,8 +974,11 @@ void main() {
         } else {
             FA_VALUES(MAT_HALF_UNALIGNED)
         }
-        // Finish the matrix ops before reusing p_tile and s_tile.
-        barrier();
+        // No 3rd barrier needed: softmax finished reading s_tile before the
+        // second barrier (so the next tile's Q K^T can write s_tile while
+        // other subgroups finish P V), and the next tile's first barrier
+        // synchronizes all P V reads of p_tile/row_alpha before softmax writes
+        // them again.
     }
 
 #ifdef FA_SPLIT

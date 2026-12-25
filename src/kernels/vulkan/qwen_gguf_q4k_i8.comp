@@ -208,10 +208,13 @@ void main() {
     q4k_store_block(arg(4), ldc, c_col_off, M, N, n0 + lr, lc, acc0, acc1);
 }
 #else
-#ifdef Q4K_M256
+#if defined(Q4K_M256) || defined(Q4K_M128)
 // Double-buffered 64 N x 64 K raw 4-bit codes in exact MatA_i8 lane order
 // (8 KiB = 2 buffers x 2 sub-blocks x 256 uvec2) + pre-decoded vec2(d*sc, dm*mn)
 // factors (2 KiB = 2 buffers x 2 sub-blocks x 64 rows) = 10,240 B total.
+// Both m256 (8 SGs x 4N x 2M) and m128 (8 SGs x 4N x 1M) share this 10 KiB
+// single-barrier K=64 staging: m128 uses 32 FP32 acc regs (half of m256,
+// 2 WGs/core on 80-core G17D) and half the global aq_b loads of 2N x 2M.
 shared uvec2 q4k_sm_w[1024];
 shared vec2  q4k_sm_f[256];
 #else
@@ -238,7 +241,7 @@ void q4k_stage_pair(uvec2 raw, uint sh, bool odd_r, uint xor_mask, uint out_idx)
     q4k_sm_w[out_idx] = uvec2(w_r0, w_r1);
 }
 
-#ifdef Q4K_M256
+#if defined(Q4K_M256) || defined(Q4K_M128)
 #define Q4K_LOAD_RAW_256(ptr, align4) ((align4) ? U32x2RO(ptr).v[0] : q4k_load_u32x2_u16(ptr))
 #define Q4K_STAGE_CHUNK(buf, raw, c_idx)                                                      \
     {                                                                                         \
@@ -286,10 +289,7 @@ void q4k_stage_pair(uvec2 raw, uint sh, bool odd_r, uint xor_mask, uint out_idx)
         Q4K_M256_NT_MT(sw_hi, sf_hi, 3u, mb_lo, mb_hi, sx, qs, a03, a13)                      \
     }
 
-// Compute one 32-K sub-block for a subgroup's 4x2 tiles (64 N x 32 M) using
-// staged weights in q4k_sm_w[buf] / q4k_sm_f[buf]. Process M-tile 0 first,
-// then M-tile 1, reusing the same MatB/sx/qs registers across both passes to
-// match glm53_gemm_q4_k_bx's ~72-GPR footprint and eliminate spilling.
+#ifdef Q4K_M256
 #define Q4K_COMPUTE_SUB(buf, hi, g32)                                                         \
     if (working) {                                                                            \
         const uint sw_hi = (buf) * 512u + (hi) * 256u + lane;                                 \
@@ -301,6 +301,16 @@ void q4k_stage_pair(uvec2 raw, uint sh, bool odd_r, uint xor_mask, uint out_idx)
                          acc0_01, acc1_01, acc0_11, acc1_11,                                  \
                          acc0_21, acc1_21, acc0_31, acc1_31)                                  \
     }
+#else
+#define Q4K_COMPUTE_SUB(buf, hi, g32)                                                         \
+    if (working) {                                                                            \
+        const uint sw_hi = (buf) * 512u + (hi) * 256u + lane;                                 \
+        const uint sf_hi = (buf) * 128u + (hi) * 64u + lr;                                    \
+        Q4K_M256_MT_PASS(sw_hi, sf_hi, mb0 + (g32),                                           \
+                         acc0_00, acc1_00, acc0_10, acc1_10,                                  \
+                         acc0_20, acc1_20, acc0_30, acc1_30)                                  \
+    }
+#endif
 
 void main() {
     const uint M = arg_u32_ro(5), N = arg_u32_ro(6), K = arg_u32_ro(7);
@@ -323,7 +333,11 @@ void main() {
     }
 
     const uint n_wg = tile_x * 64u;
+#ifdef Q4K_M256
     const uint m_wg = tile_y * 256u;
+#else
+    const uint m_wg = tile_y * 128u;
+#endif
     // Workgroup-uniform early exit so all remaining subgroups reach barrier().
     if (n_wg >= N || m_wg >= M) return;
 
@@ -331,7 +345,11 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint tid = sg * gl_SubgroupSize + lane;
     const uint n0 = n_wg;
+#ifdef Q4K_M256
     const uint m0 = m_wg + sg * 32u;
+#else
+    const uint m0 = m_wg + sg * 16u;
+#endif
     const bool working = (m0 < M);
 
     const uint lr = mat_lane_row(), lc = mat_lane_col();
@@ -361,19 +379,22 @@ void main() {
     const uint K32 = K >> 5u;
     const uint M16 = (M + 15u) >> 4u;
     const uint mt_base = (m0 >> 4u);
-    const uint mb0 = min(mt_base,      M16 - 1u) * K32;
+    const uint mb0 = min(mt_base, M16 - 1u) * K32;
+#ifdef Q4K_M256
     const uint mb1 = min(mt_base + 1u, M16 - 1u) * K32;
+#endif
 
-    // 4x2 FP32 accumulators per subgroup (acc{row0/1}_{nt}{mt}) = 64 GPRs,
-    // matching glm53_gemm_q4_k_bx.
+    // FP32 accumulators per subgroup: 4x2 = 64 GPRs (m256) or 4x1 = 32 GPRs (m128).
     vec4 acc0_00 = vec4(0.0), acc1_00 = vec4(0.0);
-    vec4 acc0_01 = vec4(0.0), acc1_01 = vec4(0.0);
     vec4 acc0_10 = vec4(0.0), acc1_10 = vec4(0.0);
-    vec4 acc0_11 = vec4(0.0), acc1_11 = vec4(0.0);
     vec4 acc0_20 = vec4(0.0), acc1_20 = vec4(0.0);
-    vec4 acc0_21 = vec4(0.0), acc1_21 = vec4(0.0);
     vec4 acc0_30 = vec4(0.0), acc1_30 = vec4(0.0);
+#ifdef Q4K_M256
+    vec4 acc0_01 = vec4(0.0), acc1_01 = vec4(0.0);
+    vec4 acc0_11 = vec4(0.0), acc1_11 = vec4(0.0);
+    vec4 acc0_21 = vec4(0.0), acc1_21 = vec4(0.0);
     vec4 acc0_31 = vec4(0.0), acc1_31 = vec4(0.0);
+#endif
 
     // Prologue: load first superblock header + chunk 0 raw bytes and stage
     // both sub-blocks (0 and 1) into buf 0.
@@ -394,19 +415,19 @@ void main() {
             const uint g32_lo = sb * 8u + 2u * c;
             const bool has_next = (c < 3u) || has_next_sb;
 
-            // Stage next chunk into nxt_buf BEFORE computing cur_buf so zero
-            // prefetch raw GPRs stay live across the MMAs (matching
-            // glm53_gemm_q4_k_bx and keeping peak GPRs near ~76).
+            // Issue global prefetch loads for the next 64-K chunk BEFORE
+            // computing cur_buf so DRAM/L2 latency hides behind all 32 MMAs;
+            // unpack and store into nxt_buf after compute (only 2 live GPRs
+            // for next_raw; cur_hdr is reused since cur_buf factors are in SMEM).
+            uvec2 next_raw = uvec2(0u);
             if (has_next) {
                 const uint64_t next_off = (c < 3u)
                     ? (sb_off + uint64_t(32u * (c + 1u)) + st_q_byte)
                     : (sb_off + 144ul + st_q_byte);
-                const uvec2 next_raw = Q4K_LOAD_RAW_256(st_wr + next_off, w_align4);
+                next_raw = Q4K_LOAD_RAW_256(st_wr + next_off, w_align4);
                 if (c == 3u && st_hdr_load) {
                     cur_hdr = q4k_load_hdr(st_wr + sb_off + 144ul, w_align4);
                 }
-                const uint next_c = (c < 3u) ? (c + 1u) : 0u;
-                Q4K_STAGE_CHUNK(nxt_buf, next_raw, next_c)
             }
 
             [[dont_unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
@@ -414,6 +435,8 @@ void main() {
             }
 
             if (has_next) {
+                const uint next_c = (c < 3u) ? (c + 1u) : 0u;
+                Q4K_STAGE_CHUNK(nxt_buf, next_raw, next_c)
                 barrier();
             }
         }
@@ -427,6 +450,7 @@ void main() {
 
     if (!working) return;
     const uint64_t c_base = arg(4);
+#ifdef Q4K_M256
     [[dont_unroll]] for (uint blk = 0u; blk < 8u; ++blk) {
         const uint n_out = n0 + ((blk >> 1u) * 16u) + lr;
         const uint m_out = m0 + ((blk & 1u) * 16u) + lc;
@@ -440,20 +464,13 @@ void main() {
         else if (blk == 7u) { a0 = acc0_31; a1 = acc1_31; }
         q4k_store_block(c_base, ldc, c_col_off, M, N, n_out, m_out, a0, a1);
     }
-}
 #else
-#ifdef Q4K_M128
-#define Q4K_WG_M 128u
-#define Q4K_RAW_T uvec2
-#define Q4K_LOAD_RAW(ptr, align4) ((align4) ? U32x2RO(ptr).v[0] : q4k_load_u32x2_u16(ptr))
-#define Q4K_STAGE_SUB(buf, raw, hi, j)                                                        \
-    {                                                                                         \
-        const uint sh = (hi) * 4u;                                                            \
-        q4k_stage_pair((raw), sh, odd_r, 4u, (buf) * 256u + st_w_off);                        \
-        if (q8 == 0u) {                                                                       \
-            q4k_sm_f[(buf) * 64u + st_row] = q4k_factors(cur_hdr, cur_d, cur_dm, (j));        \
-        }                                                                                     \
-    }
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + lr,       m0 + lc, acc0_00, acc1_00);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + 16u + lr, m0 + lc, acc0_10, acc1_10);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + 32u + lr, m0 + lc, acc0_20, acc1_20);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + 48u + lr, m0 + lc, acc0_30, acc1_30);
+#endif
+}
 #else
 #define Q4K_WG_M 64u
 #define Q4K_RAW_T uvec4
@@ -467,7 +484,6 @@ void main() {
             q4k_sm_f[(buf) * 64u + st_row] = q4k_factors(cur_hdr, cur_d, cur_dm, (j));        \
         }                                                                                     \
     }
-#endif
 
 // Compute one 32-K sub-block for a subgroup's 2x2 tiles (32 N x 32 M) using
 // staged weights in q4k_sm_w[buf] / q4k_sm_f[buf]. All global and SMEM loads
@@ -571,20 +587,6 @@ void main() {
     const uint64_t W_base = arg(3);
     const bool w_align4 = (W_base & 3ul) == 0ul;
 
-#ifdef Q4K_M128
-    const uint st_row = tid >> 2u;
-    const uint q8 = tid & 3u;
-    const uint st_kh = q8 >> 1u;
-    const uint st_ah = q8 & 1u;
-    const bool odd_r = (st_row & 1u) != 0u;
-    const uint st_ao = odd_r ? 1u : 0u;
-    const uint st_lr = st_row & 14u;
-    const uint st_nt = st_row >> 4u;
-    const uint st_lane_m = ((st_lr & 8u) << 1u) | (st_ao << 3u) | (st_lr & 6u) | st_ah;
-    const uint st_w_off = st_nt * 64u + st_kh * 32u + st_lane_m;
-    const uint64_t st_q_byte = 16ul + uint64_t(8u * q8);
-    const bool st_hdr_load = (q8 == 0u);
-#else
     const uint st_row = tid >> 1u;
     const uint st_kh = tid & 1u;
     const bool odd_r = (st_row & 1u) != 0u;
@@ -596,7 +598,6 @@ void main() {
     const uint st_w_off1 = st_w_off0 + 1u;
     const uint64_t st_q_byte = 16ul + uint64_t(16u * st_kh);
     const bool st_hdr_load = (st_kh == 0u);
-#endif
     const uint64_t st_wr = W_base + uint64_t(min(n_wg + st_row, N - 1u)) * uint64_t(row_bytes);
 
     U32x2RO aq_b = U32x2RO(arg(0));

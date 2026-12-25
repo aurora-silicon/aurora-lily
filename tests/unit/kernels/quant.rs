@@ -921,6 +921,121 @@ fn gemm_q8_grouped_i8_matches_cpu() {
     }
 }
 
+/// Direct 2x INT8 NAX dense affine Q8 and Q4 GEMM (`gemm_quant_i8_sets` /
+/// `gemm_quant_i8_nt`, `gemm_q{4,8}_nt_nax_i8_m128`) vs Splash CPU reference
+/// across odd/medium/large M (17, 64, 128, 512, 1024), odd and tile-straddling
+/// N (17, 65, 130, 192), K = 64/256/512, group sizes 64 and 128, sibling sets,
+/// NaN propagation, and `2^-100` underflow zeroing.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_i8_sets_matches_cpu_and_propagates_nan() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(8080);
+
+    // 1. Shape sweep for Q8 (gs=64 and gs=128) and Q4 (gs=64).
+    let cases: [(usize, usize, usize, usize, usize); 7] = [
+        (17, 17, 64, 8, 64),
+        (64, 65, 256, 8, 64),
+        (128, 130, 256, 8, 128),
+        (512, 192, 256, 8, 64),
+        (1024, 128, 512, 8, 64),
+        (17, 65, 128, 4, 64),
+        (512, 192, 256, 4, 64),
+    ];
+    for (m, n, k, bits, gs) in cases {
+        let mut a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        // Inject a NaN in row 0 to verify exact NaN propagation.
+        a[0] = f32::NAN;
+        // Fill last row with 2^-100 to verify Splash underflow zeroing.
+        if m > 1 {
+            for x in &mut a[(m - 1) * k..m * k] {
+                *x = cpu_ref::INT8_ACT_MIN_AMAX;
+            }
+        }
+
+        let (w, w_deq) = if bits == 8 {
+            random_quant_q8_gs(&ctx, &mut rng, n, k, gs)
+        } else {
+            random_quant(&ctx, &mut rng, n, k)
+        };
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+        let need = i8_b_qs_scratch_bytes(m, k).expect("scratch bytes");
+        let scratch =
+            Tensor::zeros(&ctx, &[need.div_ceil(2)], DType::BF16).expect("scratch");
+
+        let pass = ctx.begin().expect("pass");
+        gemm_quant_i8_nt(&ctx, &pass, &ta, &w, &tc, &scratch)
+            .expect("gemm_quant_i8_nt");
+        pass.commit_wait().expect("commit");
+
+        let got = tc.to_f32().expect("read");
+        assert!(
+            got[..n].iter().all(|v| v.is_nan()),
+            "q{bits} gs={gs} {m}x{n}x{k}: NaN row 0 did not propagate"
+        );
+        if m > 1 {
+            assert!(
+                got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
+                "q{bits} gs={gs} {m}x{n}x{k}: 2^-100 row did not zero"
+            );
+        }
+        let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
+        let expected = cpu_ref::gemm_nt(&a_ref, &w_deq, m, k, n);
+        let got_mid = &got[n..(m - 1) * n];
+        let exp_mid = &expected[n..(m - 1) * n];
+        let rms = (got_mid
+            .iter()
+            .zip(exp_mid)
+            .map(|(x, y)| f64::from(x - y).powi(2))
+            .sum::<f64>()
+            / got_mid.len() as f64)
+            .sqrt();
+        let out_rms = (exp_mid.iter().map(|y| f64::from(*y).powi(2)).sum::<f64>()
+            / exp_mid.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1e-2 * out_rms.max(1e-6),
+            "q{bits} gs={gs} {m}x{n}x{k}: rms {rms} of {out_rms}"
+        );
+        cpu_ref::assert_close(got_mid, exp_mid, 1e-1, 2e-2);
+    }
+
+    // 2. Multi-projection sibling batching (Q8 + Q4 sharing one activation quant).
+    let (m, k) = (135usize, 256usize);
+    let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let (w0, d0) = random_quant_q8_gs(&ctx, &mut rng, 192, k, 64);
+    let (w1, d1) = random_quant(&ctx, &mut rng, 130, k);
+    let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+    let tc0 = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c0");
+    let tc1 = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c1");
+    let need = i8_b_qs_scratch_bytes(m, k).expect("scratch bytes");
+    let scratch =
+        Tensor::zeros(&ctx, &[need.div_ceil(2)], DType::BF16).expect("scratch");
+
+    let pass = ctx.begin().expect("pass");
+    gemm_quant_i8_sets(&ctx, &pass, &ta, &[(&w0, &tc0), (&w1, &tc1)], &scratch)
+        .expect("gemm_quant_i8_sets");
+    pass.commit_wait().expect("commit");
+
+    let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
+    cpu_ref::assert_close(
+        &tc0.to_f32().expect("read c0"),
+        &cpu_ref::gemm_nt(&a_ref, &d0, m, k, 192),
+        1e-1,
+        2e-2,
+    );
+    cpu_ref::assert_close(
+        &tc1.to_f32().expect("read c1"),
+        &cpu_ref::gemm_nt(&a_ref, &d1, m, k, 130),
+        1e-1,
+        2e-2,
+    );
+}
+
 /// Host block map at row-tile height `t`, mirroring the production
 /// router exactly: each expert emits ceil(r/t) fixed-height tiles (the
 /// last m_end-clipped at the expert boundary) x n_per/64 column tiles,

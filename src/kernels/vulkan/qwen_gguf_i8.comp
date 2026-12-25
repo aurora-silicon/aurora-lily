@@ -542,21 +542,22 @@ void main() {
         barrier();
     }
 
-    // Single-barrier ping-pong K-loop: stage `next` into `nxt_buf` BEFORE
-    // computing `cur_buf` so zero prefetch GPRs stay live across MMAs.
+    // Single-barrier ping-pong K-loop: issue global loads for `next` BEFORE
+    // computing `cur_buf` so DRAM/L2 latency hides behind all 32 MMAs, then
+    // transpose/store into `nxt_buf` before barrier.
     [[dont_unroll]] for (uint g64 = 0u; g64 < K64; ++g64) {
         const uint cur_buf = g64 & 1u;
         const uint nxt_buf = cur_buf ^ 1u;
         const bool has_next = (g64 + 1u < K64);
+        u16vec4 nq_lo = u16vec4(0u), nq_hi = u16vec4(0u);
+        uint16_t ndh = uint16_t(0u);
         if (has_next) {
             const uint64_t next_off = uint64_t(g64 + 1u) * 68ul;
-            const u16vec4 q_lo = QgiU16x4(st_wr + next_off + st_q_byte).v[0];
-            const u16vec4 q_hi = QgiU16x4(st_wr + next_off + st_q_byte + 8ul).v[0];
+            nq_lo = QgiU16x4(st_wr + next_off + st_q_byte).v[0];
+            nq_hi = QgiU16x4(st_wr + next_off + st_q_byte + 8ul).v[0];
             if (st_kh == 0u) {
-                const uint16_t dh = QgiU16RO(st_wr + next_off + st_d_byte).v[0];
-                q8_sm_d[nxt_buf * 128u + st_d_off] = glm53_h2f(uint(dh)) * (1.0 / 127.0);
+                ndh = QgiU16RO(st_wr + next_off + st_d_byte).v[0];
             }
-            q8m256_stage_half(q_lo, q_hi, odd_r, nxt_buf * 512u + st_w_off, st_swz, st_lane_m0);
         }
         if (working) {
             const uint g32_lo = g64 * 2u;
@@ -565,6 +566,10 @@ void main() {
             }
         }
         if (has_next) {
+            if (st_kh == 0u) {
+                q8_sm_d[nxt_buf * 128u + st_d_off] = glm53_h2f(uint(ndh)) * (1.0 / 127.0);
+            }
+            q8m256_stage_half(nq_lo, nq_hi, odd_r, nxt_buf * 512u + st_w_off, st_swz, st_lane_m0);
             barrier();
         }
     }

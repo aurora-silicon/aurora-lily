@@ -289,30 +289,33 @@ shared uvec2 qgi_tile[2u * QGI_STEP * 8u];
 // Total SMEM = 9,216 B (<= 16 KiB -> 2 WGs/core on M5 Max).
 shared vec2 qgi_sb[2u * 64u];
 
-void qgi_load_sb(BF16RO scales, BF16RO biases, uint sb_p, uint groups,
-                 out bfloat16_t ns0, out bfloat16_t ns1, out bfloat16_t ns2, out bfloat16_t ns3,
-                 out bfloat16_t nb0, out bfloat16_t nb1, out bfloat16_t nb2, out bfloat16_t nb3) {
-    ns0 = scales.v[sb_p];               nb0 = biases.v[sb_p];
-    ns1 = scales.v[sb_p + groups];      nb1 = biases.v[sb_p + groups];
-    ns2 = scales.v[sb_p + 2u * groups]; nb2 = biases.v[sb_p + 2u * groups];
-    ns3 = scales.v[sb_p + 3u * groups]; nb3 = biases.v[sb_p + 3u * groups];
-}
-
-void qgi_store_sb(uint sb_dst,
-                  bfloat16_t ns0, bfloat16_t ns1, bfloat16_t ns2, bfloat16_t ns3,
-                  bfloat16_t nb0, bfloat16_t nb1, bfloat16_t nb2, bfloat16_t nb3) {
-    qgi_sb[sb_dst]      = vec2(float(ns0), float(nb0));
-    qgi_sb[sb_dst + 1u] = vec2(float(ns1), float(nb1));
-    qgi_sb[sb_dst + 2u] = vec2(float(ns2), float(nb2));
-    qgi_sb[sb_dst + 3u] = vec2(float(ns3), float(nb3));
+void qgi_store_sb(uint sb_dst, bfloat16_t ns, bfloat16_t nb) {
+    qgi_sb[sb_dst] = vec2(float(ns), float(nb));
 }
 
 #if QGI_BITS == 4
-uvec4 qgi_load_w(U32RO code, uint c, uint words) {
-    return uvec4(code.v[c], code.v[c + words], code.v[c + 2u * words], code.v[c + 3u * words]);
-}
+// Each pair of adjacent lanes loads one contiguous 32-byte row segment
+// (one 16-byte uvec4 per thread = 32 Q4 codes), so 128 threads cover
+// 64 rows x 64 K with full cache-line coalescing. A 2-stage
+// subgroupShuffleXor butterfly across the 4 rows of a quad (lanes ^ 2 and ^ 4)
+// transposes 4 x 4-byte K slices so each lane holds 8 K codes across all 4
+// rows and emits 4 conflict-free XOR-swizzled uvec2 stores into qgi_tile.
+void qgi_store_w(uvec4 w, uint r_in_q, uint quad, uint k_base, uint tile_at) {
+    bool b0 = (r_in_q & 1u) != 0u;
+    uvec2 keep1 = b0 ? w.zw : w.xy;
+    uvec2 send1 = b0 ? w.xy : w.zw;
+    uvec2 recv1 = subgroupShuffleXor(send1, 2u);
+    uvec2 pair_lo = b0 ? recv1 : keep1;
+    uvec2 pair_hi = b0 ? keep1 : recv1;
 
-void qgi_store_w(uvec4 word, uint quad, uint k_base, uint tile_at) {
+    bool b1 = (r_in_q & 2u) != 0u;
+    uvec2 keep2 = b1 ? uvec2(pair_lo.y, pair_hi.y) : uvec2(pair_lo.x, pair_hi.x);
+    uvec2 send2 = b1 ? uvec2(pair_lo.x, pair_hi.x) : uvec2(pair_lo.y, pair_hi.y);
+    uvec2 recv2 = subgroupShuffleXor(send2, 4u);
+    uvec2 q_lo = b1 ? recv2 : keep2;
+    uvec2 q_hi = b1 ? keep2 : recv2;
+
+    uvec4 word = uvec4(q_lo.x, q_lo.y, q_hi.x, q_hi.y);
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         uvec4 q0 = (word >> (8u * i)) & 0xFu;
         uvec4 q1 = (word >> (8u * i + 4u)) & 0xFu;
@@ -324,20 +327,29 @@ void qgi_store_w(uvec4 word, uint quad, uint k_base, uint tile_at) {
     }
 }
 #else
-// Raw unsigned 8-bit MLX affine codes (4 bytes per uint32 word), unpacked
-// directly as uint8 into the same double-buffered 4 KB tile (zero FP
-// dequant, zero XOR flip: SINT8 x UINT8 -> SINT32 handles 0..255 natively;
-// max |iacc| per 32-group is 32 * 127 * 255 = 1,036,320 << 2^31).
-void qgi_load_w(U32x2RO code2, uint c, uint w2,
-                out uvec2 r0, out uvec2 r1, out uvec2 r2, out uvec2 r3) {
-    r0 = code2.v[c];
-    r1 = code2.v[c + w2];
-    r2 = code2.v[c + 2u * w2];
-    r3 = code2.v[c + 3u * w2];
-}
+// Raw unsigned 8-bit MLX affine codes (4 bytes per uint32 word): each pair of
+// adjacent lanes loads one contiguous 64-byte row segment (two 16-byte uvec4
+// loads per thread), transposing 4 x 8-byte K slices across the quad via a
+// 2-stage subgroupShuffleXor butterfly (lanes ^ 2 and ^ 4) directly into the
+// XOR-swizzled double-buffered 4 KB uint8 tile (zero FP dequant, zero XOR
+// sign flip: SINT8 x UINT8 -> SINT32 handles 0..255 natively; max |iacc| per
+// 32-group is 32 * 127 * 255 = 1,036,320 << 2^31).
+void qgi_store_w(uvec4 w0, uvec4 w1, uint r_in_q, uint quad, uint k_base, uint tile_at) {
+    bool b0 = (r_in_q & 1u) != 0u;
+    uvec4 keep1 = b0 ? w1 : w0;
+    uvec4 send1 = b0 ? w0 : w1;
+    uvec4 recv1 = subgroupShuffleXor(send1, 2u);
+    uvec4 pair_lo = b0 ? recv1 : keep1;
+    uvec4 pair_hi = b0 ? keep1 : recv1;
 
-void qgi_store_w(uvec2 r0, uvec2 r1, uvec2 r2, uvec2 r3,
-                 uint quad, uint k_base, uint tile_at) {
+    bool b1 = (r_in_q & 2u) != 0u;
+    uvec4 keep2 = b1 ? uvec4(pair_lo.zw, pair_hi.zw) : uvec4(pair_lo.xy, pair_hi.xy);
+    uvec4 send2 = b1 ? uvec4(pair_lo.xy, pair_hi.xy) : uvec4(pair_lo.zw, pair_hi.zw);
+    uvec4 recv2 = subgroupShuffleXor(send2, 4u);
+    uvec4 q_lo = b1 ? recv2 : keep2;
+    uvec4 q_hi = b1 ? keep2 : recv2;
+
+    uvec2 r0 = q_lo.xy, r1 = q_lo.zw, r2 = q_hi.xy, r3 = q_hi.zw;
     [[unroll]] for (uint i = 0u; i < 2u; ++i) {
         uint sh0 = 16u * i;
         uint sh1 = sh0 + 8u;
@@ -419,19 +431,22 @@ void main() {
     uint b_c3 = (12u + lc4) ^ k_swz;
 #endif
 
-    // Cooperative staging invariants across K steps.
-    uint st_quad = tid & 15u;
-    uint st_k_off = 8u * (tid >> 4u);
-    uint st_k_base = st_k_off >> 1u;
-    uint st_sb_p_base = (b_row0 + 4u * st_quad) * groups;
-    uint st_sb_off = 4u * st_quad;
+    // Cooperative coalesced staging invariants across K steps:
+    // 2 adjacent threads per row x 64 rows = 128 threads.
+    uint st_row = tid >> 1u;
+    uint st_kh = tid & 1u;
+    uint st_r_in_q = st_row & 3u;
+    uint st_quad = st_row >> 2u;
+    uint st_k_local = 32u * st_kh + 8u * (((st_r_in_q & 1u) << 1u) | (st_r_in_q >> 1u));
+    uint st_k_base = st_k_local >> 1u;
+    uint st_sb_p_base = (b_row0 + st_row) * groups;
+    U32x4RO code4 = U32x4RO(codes);
 #if QGI_BITS == 4
-    U32RO code = U32RO(codes);
-    uint st_c_base = 4u * st_quad * words + (st_k_off >> 3u);
+    uint st_c_vecs = K >> 5u;
+    uint st_c_base = st_row * st_c_vecs + st_kh;
 #else
-    U32x2RO code2 = U32x2RO(codes);
-    uint st_w2 = words >> 1u;
-    uint st_c_base = 4u * st_quad * st_w2 + (st_k_off >> 3u);
+    uint st_c_vecs = K >> 4u;
+    uint st_c_base = st_row * st_c_vecs + 2u * st_kh;
 #endif
 
     float acc0[8], acc1[8];
@@ -447,68 +462,51 @@ void main() {
 
     // Prologue: stage K = 0..63 into buffer 0.
     {
-        if (tid < 16u) {
-            bfloat16_t ns0 = bfloat16_t(0.0), ns1 = bfloat16_t(0.0), ns2 = bfloat16_t(0.0), ns3 = bfloat16_t(0.0);
-        bfloat16_t nb0 = bfloat16_t(0.0), nb1 = bfloat16_t(0.0), nb2 = bfloat16_t(0.0), nb3 = bfloat16_t(0.0);
-            qgi_load_sb(scales, biases, st_sb_p_base, groups,
-                        ns0, ns1, ns2, ns3, nb0, nb1, nb2, nb3);
-            qgi_store_sb(st_sb_off, ns0, ns1, ns2, ns3, nb0, nb1, nb2, nb3);
+        if (st_kh == 0u) {
+            qgi_store_sb(st_row, scales.v[st_sb_p_base], biases.v[st_sb_p_base]);
         }
 #if QGI_BITS == 4
-        uvec4 w0 = qgi_load_w(code, st_c_base, words);
-        qgi_store_w(w0, st_quad, st_k_base, 0u);
+        uvec4 w0 = code4.v[st_c_base];
+        qgi_store_w(w0, st_r_in_q, st_quad, st_k_base, 0u);
 #else
-        uvec2 r0, r1, r2, r3;
-        qgi_load_w(code2, st_c_base, st_w2, r0, r1, r2, r3);
-        qgi_store_w(r0, r1, r2, r3, st_quad, st_k_base, 0u);
+        uvec4 w0 = code4.v[st_c_base];
+        uvec4 w1 = code4.v[st_c_base + 1u];
+        qgi_store_w(w0, w1, st_r_in_q, st_quad, st_k_base, 0u);
 #endif
     }
     barrier();
 
-    // Single-barrier ping-pong pipeline: issue global loads for next_k0 into
-    // registers before computing cur, then unpack/store into nxt before barrier.
+    // Single-barrier ping-pong pipeline: issue coalesced global loads for
+    // next_k0 into registers before computing cur, then transpose/store into
+    // nxt before barrier.
     uint cur = 0u;
     [[dont_unroll]] for (uint k0 = 0u; k0 < K; k0 += QGI_STEP) {
         uint next_k0 = k0 + QGI_STEP;
         bool has_next = (next_k0 < K);
-        bfloat16_t ns0 = bfloat16_t(0.0), ns1 = bfloat16_t(0.0), ns2 = bfloat16_t(0.0), ns3 = bfloat16_t(0.0);
-        bfloat16_t nb0 = bfloat16_t(0.0), nb1 = bfloat16_t(0.0), nb2 = bfloat16_t(0.0), nb3 = bfloat16_t(0.0);
+        bfloat16_t ns = bfloat16_t(0.0), nb = bfloat16_t(0.0);
 #if QGI_BITS == 4
         uvec4 next_w = uvec4(0u);
 #else
-        uvec2 nr0 = uvec2(0u), nr1 = uvec2(0u), nr2 = uvec2(0u), nr3 = uvec2(0u);
+        uvec4 nw0 = uvec4(0u), nw1 = uvec4(0u);
 #endif
         if (has_next) {
-            if (tid < 16u) {
-                qgi_load_sb(scales, biases, st_sb_p_base + (next_k0 >> g_shift), groups,
-                            ns0, ns1, ns2, ns3, nb0, nb1, nb2, nb3);
+            if (st_kh == 0u) {
+                uint sb_p = st_sb_p_base + (next_k0 >> g_shift);
+                ns = scales.v[sb_p];
+                nb = biases.v[sb_p];
             }
 #if QGI_BITS == 4
-            next_w = qgi_load_w(code, st_c_base + (next_k0 >> 3u), words);
+            next_w = code4.v[st_c_base + (next_k0 >> 5u)];
 #else
-            qgi_load_w(code2, st_c_base + (next_k0 >> 3u), st_w2, nr0, nr1, nr2, nr3);
+            uint c_next = st_c_base + (next_k0 >> 4u);
+            nw0 = code4.v[c_next];
+            nw1 = code4.v[c_next + 1u];
 #endif
         }
 
         if (working) {
             uint tile_at = cur * (QGI_STEP * 8u);
             uint sb_at = cur * 64u + n_sub + lane_col;
-            vec4 sw0, bw0, sw1, bw1;
-#ifndef QGI_T32
-            vec4 sw2, bw2, sw3, bw3;
-#endif
-            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                vec2 p0 = qgi_sb[sb_at + j];
-                vec2 p1 = qgi_sb[sb_at + 16u + j];
-                sw0[j] = p0.x; bw0[j] = p0.y;
-                sw1[j] = p1.x; bw1[j] = p1.y;
-#ifndef QGI_T32
-                vec2 p2 = qgi_sb[sb_at + 32u + j];
-                vec2 p3 = qgi_sb[sb_at + 48u + j];
-                sw2[j] = p2.x; bw2[j] = p2.y;
-                sw3[j] = p3.x; bw3[j] = p3.y;
-#endif
-            }
             [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
                 uint g32 = (k0 >> 5u) + h32;
                 uvec2 va0 = aq.v[aq_base0 + g32 * 4u];
@@ -518,21 +516,16 @@ void main() {
 
                 uint bk0 = tile_at + lane_k + (256u * h32);
                 uint bk1 = bk0 + 128u;
-                uvec2 b00 = qgi_tile[bk0 + b_c0], b01 = qgi_tile[bk0 + b_c1];
-                uvec2 b10 = qgi_tile[bk1 + b_c0], b11 = qgi_tile[bk1 + b_c1];
-#ifndef QGI_T32
-                uvec2 b02 = qgi_tile[bk0 + b_c2], b03 = qgi_tile[bk0 + b_c3];
-                uvec2 b12 = qgi_tile[bk1 + b_c2], b13 = qgi_tile[bk1 + b_c3];
-#endif
-
                 float sx0 = uintBitsToFloat(m0.x), xs0 = uintBitsToFloat(m0.y);
                 float sx1 = uintBitsToFloat(m1.x), xs1 = uintBitsToFloat(m1.y);
                 MatA_i8 ma0, ma1;
                 MAT_I8_OF_WORDS(ma0, va0.x, va1.x)
                 MAT_I8_OF_WORDS(ma1, va0.y, va1.y)
 
-                // Blocks 0 and 1 (for t32x4, the subgroup's assigned 32 N columns)
+                // Blocks 0 and 1 (scoped SMEM loads + scale/bias to avoid GPR spills in t64x4)
                 {
+                    uvec2 b00 = qgi_tile[bk0 + b_c0], b01 = qgi_tile[bk0 + b_c1];
+                    uvec2 b10 = qgi_tile[bk1 + b_c0], b11 = qgi_tile[bk1 + b_c1];
                     MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);
                     MatB_u8 mb;
                     MAT_U8_OF_VEC2(mb, b00) ia0 = coopMatMulAdd(ma0, mb, ia0);
@@ -540,15 +533,19 @@ void main() {
                     MAT_U8_OF_VEC2(mb, b10) ia0 = coopMatMulAdd(ma1, mb, ia0);
                     MAT_U8_OF_VEC2(mb, b11) ia1 = coopMatMulAdd(ma1, mb, ia1);
                     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        acc0[j]      = fma(sx0, fma(sw0[j], float(ia0[j]),      bw0[j] * xs0), acc0[j]);
-                        acc0[4u + j] = fma(sx1, fma(sw0[j], float(ia0[4u + j]), bw0[j] * xs1), acc0[4u + j]);
-                        acc1[j]      = fma(sx0, fma(sw1[j], float(ia1[j]),      bw1[j] * xs0), acc1[j]);
-                        acc1[4u + j] = fma(sx1, fma(sw1[j], float(ia1[4u + j]), bw1[j] * xs1), acc1[4u + j]);
+                        vec2 p0 = qgi_sb[sb_at + j];
+                        vec2 p1 = qgi_sb[sb_at + 16u + j];
+                        acc0[j]      = fma(sx0, fma(p0.x, float(ia0[j]),      p0.y * xs0), acc0[j]);
+                        acc0[4u + j] = fma(sx1, fma(p0.x, float(ia0[4u + j]), p0.y * xs1), acc0[4u + j]);
+                        acc1[j]      = fma(sx0, fma(p1.x, float(ia1[j]),      p1.y * xs0), acc1[j]);
+                        acc1[4u + j] = fma(sx1, fma(p1.x, float(ia1[4u + j]), p1.y * xs1), acc1[4u + j]);
                     }
                 }
 #ifndef QGI_T32
-                // Blocks 2 and 3 (t64x4 only)
+                // Blocks 2 and 3 (t64x4 only, scoped separately to keep live GPRs low)
                 {
+                    uvec2 b02 = qgi_tile[bk0 + b_c2], b03 = qgi_tile[bk0 + b_c3];
+                    uvec2 b12 = qgi_tile[bk1 + b_c2], b13 = qgi_tile[bk1 + b_c3];
                     MatC_i32 ia2 = MatC_i32(0), ia3 = MatC_i32(0);
                     MatB_u8 mb;
                     MAT_U8_OF_VEC2(mb, b02) ia2 = coopMatMulAdd(ma0, mb, ia2);
@@ -556,10 +553,12 @@ void main() {
                     MAT_U8_OF_VEC2(mb, b12) ia2 = coopMatMulAdd(ma1, mb, ia2);
                     MAT_U8_OF_VEC2(mb, b13) ia3 = coopMatMulAdd(ma1, mb, ia3);
                     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        acc2[j]      = fma(sx0, fma(sw2[j], float(ia2[j]),      bw2[j] * xs0), acc2[j]);
-                        acc2[4u + j] = fma(sx1, fma(sw2[j], float(ia2[4u + j]), bw2[j] * xs1), acc2[4u + j]);
-                        acc3[j]      = fma(sx0, fma(sw3[j], float(ia3[j]),      bw3[j] * xs0), acc3[j]);
-                        acc3[4u + j] = fma(sx1, fma(sw3[j], float(ia3[4u + j]), bw3[j] * xs1), acc3[4u + j]);
+                        vec2 p2 = qgi_sb[sb_at + 32u + j];
+                        vec2 p3 = qgi_sb[sb_at + 48u + j];
+                        acc2[j]      = fma(sx0, fma(p2.x, float(ia2[j]),      p2.y * xs0), acc2[j]);
+                        acc2[4u + j] = fma(sx1, fma(p2.x, float(ia2[4u + j]), p2.y * xs1), acc2[4u + j]);
+                        acc3[j]      = fma(sx0, fma(p3.x, float(ia3[j]),      p3.y * xs0), acc3[j]);
+                        acc3[4u + j] = fma(sx1, fma(p3.x, float(ia3[4u + j]), p3.y * xs1), acc3[4u + j]);
                     }
                 }
 #endif
@@ -568,13 +567,13 @@ void main() {
 
         if (has_next) {
             uint nxt = cur ^ 1u;
-            if (tid < 16u) {
-                qgi_store_sb(nxt * 64u + st_sb_off, ns0, ns1, ns2, ns3, nb0, nb1, nb2, nb3);
+            if (st_kh == 0u) {
+                qgi_store_sb(nxt * 64u + st_row, ns, nb);
             }
 #if QGI_BITS == 4
-            qgi_store_w(next_w, st_quad, st_k_base, nxt * (QGI_STEP * 8u));
+            qgi_store_w(next_w, st_r_in_q, st_quad, st_k_base, nxt * (QGI_STEP * 8u));
 #else
-            qgi_store_w(nr0, nr1, nr2, nr3, st_quad, st_k_base, nxt * (QGI_STEP * 8u));
+            qgi_store_w(nw0, nw1, st_r_in_q, st_quad, st_k_base, nxt * (QGI_STEP * 8u));
 #endif
             barrier();
             cur = nxt;

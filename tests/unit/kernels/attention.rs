@@ -689,14 +689,37 @@ fn sdpa_prefill_kernel_follows_device() {
         "register operations {}: sdpa_prefill dispatches {chosen}",
         ctx.cooperative_matrix_register_ops()
     );
-    let asked = std::env::var("LILY_VK_PREFILL_CM2").is_ok_and(|v| v == "1");
+    let asked_cm2 = std::env::var("LILY_VK_PREFILL_CM2").is_ok_and(|v| v == "1");
+    let k64_off = matches!(
+        std::env::var("LILY_FA_K64").ok().as_deref(),
+        Some("0") | Some("false") | Some("no")
+    );
     if !ctx.matrix_units() {
         assert_eq!(chosen, SDPA_PREFILL_ROWS_KERNEL);
-    } else if ctx.cooperative_matrix_register_ops() && asked {
+    } else if ctx.cooperative_matrix_register_ops() && asked_cm2 {
         assert_eq!(chosen, SDPA_PREFILL_CM2[0]);
+    } else if !k64_off && ctx.has_kernel(SDPA_PREFILL_K64_KERNEL) {
+        assert_eq!(chosen, SDPA_PREFILL_K64_KERNEL);
     } else {
         assert_eq!(chosen, SDPA_PREFILL_KERNEL);
     }
+}
+
+/// `sdpa_prefill_nax_k64` (MAT_K64 16-byte K loads, 2-barrier loop, descending
+/// head-fastest causal grid) against the f32 CPU reference across short,
+/// odd-aligned, and medium/long prefill lengths.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_prefill_k64_matches_cpu_causal() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        return;
+    }
+    drop(ctx);
+    check_sdpa_prefill_with(SDPA_PREFILL_K64_KERNEL, 1, 16, 2, FA_D, 64, 0, 201);
+    check_sdpa_prefill_with(SDPA_PREFILL_K64_KERNEL, 17, 8, 2, FA_D, 128, 9, 202);
+    check_sdpa_prefill_with(SDPA_PREFILL_K64_KERNEL, 64, 16, 4, FA_D, 256, 47, 203);
+    check_sdpa_prefill_with(SDPA_PREFILL_K64_KERNEL, 512, 4, 2, FA_D, 1024, 256, 204);
 }
 
 /// Prompt attention without matrix units against the CPU: the group sizes
