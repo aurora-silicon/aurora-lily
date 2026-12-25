@@ -3752,11 +3752,6 @@ fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
     }
 }
 
-/// Checks `moe_smallm_q8_gate_up_{r4,r8}_i8` across `sg = 1, 2, 4`
-/// (32/64/128 threads/WG) and `moe_smallm_q8_down_combine[_hc_inject]_k512_i8`
-/// across `M = 2, 3, 4, 6, 8`, duplicate and disjoint experts, odd `N`/`H`,
-/// and non-trivial group sizes (`GS = 32, 64, 96, 128`). Verifies strict
-/// bit-exactness across SG counts and against the CPU reference.
 /// Verifies that the K <= 512 specialized `moe_smallm_q8_down_combine_k512_i8`
 /// and `moe_smallm_q8_down_combine_hc_inject_k512_i8` kernels are bit-identical
 /// to their general `_i8` counterparts and standalone `down_combine +
