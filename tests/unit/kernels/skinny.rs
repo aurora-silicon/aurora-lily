@@ -2928,7 +2928,7 @@ fn gemm_skinny_cmat_stack_matches_slices_bits() {
 }
 
 /// Checks `gemm_skinny_cmat_sets` (2..=4 sets, odd `N`, mixed BF16/F32
-/// outputs) and `gemm_skinny_cmat_hc_inject` (Q4/Q8, `sk = 1/4/8`, odd `H`)
+/// outputs) and `gemm_skinny_cmat_hc_inject` (Q4/Q8, `sk = 4/8`, odd `H`)
 /// across `M = 1, 2, 3, 4, 6, 8, 12, 16` against individual `dispatch_cmat_sk`
 /// (+ `hc_inject_bf16`) bit-for-bit and against the CPU reference.
 #[cfg(target_os = "linux")]

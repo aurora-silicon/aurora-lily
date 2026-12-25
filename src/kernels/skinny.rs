@@ -321,9 +321,10 @@ fn dispatch_cmat_sets_sk(
 ) -> Result<()> {
     use anyhow::Context as _;
 
-    let m = a.shape()[0];
+    let m = a.shape().first().copied().unwrap_or(0);
     let first = sets[0].0;
     let (bits, k, gs) = (first.bits, first.in_features(), first.group_size);
+    ensure!(a.shape() == [m, k], "skinny cmat sets A {:?} != [{m}, {k}]", a.shape());
     for group in sets.chunks(4) {
         if let [(w, c)] = group {
             dispatch_cmat_sk(ctx, pass, a, w, c, (m, k, w.out_features()), sk)?;
@@ -747,7 +748,8 @@ fn skinny_q8_sg(ctx: &MetalContext, m: usize, n: usize, rows_per_sg: usize) -> u
         return 1;
     }
     let sg = forced.unwrap_or(if ctx.is_m5_ultra() && n >= 256 { 4 } else { 1 });
-    sg.min(n.div_ceil(rows_per_sg).max(1))
+    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    sg.min(max_sg).min(n.div_ceil(rows_per_sg).max(1))
 }
 
 #[cfg(target_os = "linux")]
