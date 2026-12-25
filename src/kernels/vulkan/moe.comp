@@ -292,7 +292,10 @@ float mq4_silu_mul(float g, float u) {
 
 void main() {
     uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11);
-    uint row0 = threadgroup_position_in_grid.x * 2u, slot = threadgroup_position_in_grid.y;
+    uint sgs = threads_per_threadgroup.x >> 5u;
+    uint row0 = (threadgroup_position_in_grid.x * sgs + simdgroup_index_in_threadgroup) * 2u;
+    if (row0 >= N) return;
+    uint slot = threadgroup_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
     bool has_row1 = (row0 + 1u) < N;
     uint grow0 = U32RO(arg(7)).v[slot] * N + row0;
@@ -564,14 +567,15 @@ float mq4d_sigmoid(float x) {
 
 void main() {
     uint K = arg_u32_ro(9), GS = arg_u32_ro(10), H = arg_u32_ro(11), S = arg_u32_ro(12), has_shared = arg_u32_ro(13);
+    uint down_rows = arg_u32_ro(14);
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2);
     U32x4RO xv = U32x4RO(arg(3));
     U32RO indices = U32RO(arg(4));
     F32RO scores = F32RO(arg(5));
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint nsg = threads_per_threadgroup.x / 32u;
-    uint row0 = threadgroup_position_in_grid.x * uint(DOWN_ROWS);
-    uint nrows = min(uint(DOWN_ROWS), H - row0);
+    uint row0 = threadgroup_position_in_grid.x * down_rows;
+    uint nrows = min(down_rows, H - row0);
     uint blocks = K >> 5u, groups = K / GS, bpg = GS >> 5u;
     uint k = lane >> 1u;
     uint i = (((k & 1u) << 3u) | ((k & 2u) << 1u) | ((k & 4u) >> 1u) | ((k & 8u) >> 3u)) + 16u * (lane & 1u);

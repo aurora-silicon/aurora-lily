@@ -224,6 +224,41 @@ fn moe_m1_i8_enabled() -> bool {
     })
 }
 
+/// Subgroups per workgroup for `moe_gather_gemv_q{4,8}_gate_up_i8`
+/// (`LILY_MOE_GU_SG`: `1`, `2`, `4`, or `8`; defaults to `4` on 80-core M5
+/// Ultra for activation L1 reuse across 8 output rows/WG, and `1` otherwise).
+#[cfg(target_os = "linux")]
+fn moe_gu_sg(ctx: &MetalContext) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env =
+        *ENV.get_or_init(|| match std::env::var("LILY_MOE_GU_SG").ok().as_deref() {
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("4") => Some(4),
+            Some("8") => Some(8),
+            _ => None,
+        });
+    env.unwrap_or_else(|| if ctx.is_m5_ultra() { 4 } else { 1 })
+}
+
+/// Output rows per workgroup for `moe_gather_gemv_q{4,8}_down_combine_i8` and
+/// `moe_gather_gemv_q8_down_combine_hc_inject_i8` (`LILY_MOE_DOWN_ROWS`:
+/// `4`, `8`, or `16`; defaults to `8` on 80-core M5 Ultra to eliminate the
+/// 1.6-wave tail at H=2048, and `16` otherwise).
+#[cfg(target_os = "linux")]
+fn moe_down_rows(ctx: &MetalContext) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        match std::env::var("LILY_MOE_DOWN_ROWS").ok().as_deref() {
+            Some("4") => Some(4),
+            Some("8") => Some(8),
+            Some("16") => Some(16),
+            _ => None,
+        }
+    });
+    env.unwrap_or_else(|| if ctx.is_m5_ultra() { 8 } else { VULKAN_DOWN_ROWS })
+}
+
 /// Fused Q4 (or Q8 on Linux) gate/up gather GEMV with SwiGLU output.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gather_gemv_gate_up(
@@ -316,14 +351,18 @@ pub fn moe_gather_gemv_gate_up_named(
         crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
     }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    let rows_per_tg = if cfg!(target_os = "linux")
+    let (rows_per_tg, tg_threads) = if cfg!(target_os = "linux")
         && matches!(
             name,
             "moe_gather_gemv_q8_gate_up_i8" | "moe_gather_gemv_q4_gate_up_i8"
         ) {
-        2
+        #[cfg(target_os = "linux")]
+        let sg = moe_gu_sg(ctx);
+        #[cfg(not(target_os = "linux"))]
+        let sg = 1;
+        (2 * sg, 32 * sg)
     } else {
-        1
+        (1, 32)
     };
     pass.dispatch_at(
         &pipeline,
@@ -341,7 +380,7 @@ pub fn moe_gather_gemv_gate_up_named(
         &[&u32_bytes(k_in), &u32_bytes(gate.group_size), &u32_bytes(n_per_expert)],
         Grid::Threadgroups {
             groups: (n_per_expert.div_ceil(rows_per_tg), slots, 1),
-            threadgroup: (32, 1, 1),
+            threadgroup: (tg_threads, 1, 1),
         },
     )
 }
@@ -1023,6 +1062,8 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject(
     let s_u32 = u32::try_from(slots).context("slots exceeds u32")?;
     let has_shared_u32 = u32::from(shared.is_some());
     let g_u32 = u32::try_from(g).context("g exceeds u32")?;
+    let down_rows = moe_down_rows(ctx);
+    let down_rows_u32 = u32::try_from(down_rows).context("down_rows exceeds u32")?;
     let pipeline = ctx.pipeline(
         "moe_gather_gemv_q8_down_combine_hc_inject_i8",
         SOURCE,
@@ -1050,9 +1091,10 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject(
             &has_shared_u32.to_ne_bytes(),
             &g_u32.to_ne_bytes(),
             &inv_g.to_ne_bytes(),
+            &down_rows_u32.to_ne_bytes(),
         ],
         Grid::Threadgroups {
-            groups: (h.div_ceil(VULKAN_DOWN_ROWS), 1, 1),
+            groups: (h.div_ceil(down_rows), 1, 1),
             threadgroup: (32 * slots.max(1), 1, 1),
         },
     )
@@ -1176,6 +1218,24 @@ pub fn moe_gather_gemv_down_combine_named(
         crate::kernels::ensure_disjoint(scores, out, "moe scores/output")?;
     }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let is_i8_down = cfg!(target_os = "linux")
+        && matches!(
+            name,
+            "moe_gather_gemv_q4_down_combine_i8" | "moe_gather_gemv_q8_down_combine_i8"
+        );
+    #[cfg(target_os = "linux")]
+    let down_rows = if is_i8_down { moe_down_rows(ctx) } else { VULKAN_DOWN_ROWS };
+    #[cfg(not(target_os = "linux"))]
+    let down_rows = VULKAN_DOWN_ROWS;
+    let p_k = u32_bytes(k_in);
+    let p_gs = u32_bytes(w.group_size);
+    let p_h = u32_bytes(h);
+    let p_slots = u32_bytes(slots);
+    let p_shared = u32_bytes(shared.is_some() as usize);
+    let p_down_rows = u32_bytes(down_rows);
+    let params_base: [&[u8]; 5] = [&p_k, &p_gs, &p_h, &p_slots, &p_shared];
+    let params_i8: [&[u8]; 6] = [&p_k, &p_gs, &p_h, &p_slots, &p_shared, &p_down_rows];
+    let params: &[&[u8]] = if is_i8_down { &params_i8 } else { &params_base };
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1189,16 +1249,10 @@ pub fn moe_gather_gemv_down_combine_named(
             gate.binding(),
             out.binding(),
         ],
-        &[
-            &u32_bytes(k_in),
-            &u32_bytes(w.group_size),
-            &u32_bytes(h),
-            &u32_bytes(slots),
-            &u32_bytes(shared.is_some() as usize),
-        ],
+        params,
         if vulkan_rows {
             Grid::Threadgroups {
-                groups: (h.div_ceil(VULKAN_DOWN_ROWS), 1, 1),
+                groups: (h.div_ceil(down_rows), 1, 1),
                 threadgroup: (32 * slots.max(1), 1, 1),
             }
         } else {

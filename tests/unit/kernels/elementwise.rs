@@ -73,10 +73,11 @@ fn argmax_f32_stages_match_first_max_reference() {
         .expect("argmax_f32_partial");
     partial_pass.commit_wait().expect("partial commit");
 
-    let chunk = n.div_ceil(ARGMAX_GROUPS);
+    let groups = argmax_groups_for(&ctx);
+    let chunk = n.div_ceil(groups);
     let bytes = partials.raw_bytes();
-    for group in 0..ARGMAX_GROUPS {
-        let start = group * chunk;
+    for group in 0..groups {
+        let start = (group * chunk).min(n);
         let end = ((group + 1) * chunk).min(n);
         let (expected_value, expected_index) = x[start..end].iter().enumerate().fold(
             (f32::NEG_INFINITY, 0usize),
@@ -1681,5 +1682,84 @@ fn silu_mul_bf16_vec4_and_scalar_match_cpu() {
                 "silu_mul_bf16_vec8 must match scalar bits"
             );
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn argmax_f32_v4_matches_reference() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x4004_a865);
+    let p_v4 =
+        ctx.pipeline("argmax_f32_partial_v4", SOURCE, MslVersion::V3_1).expect("v4");
+    let p_fin =
+        ctx.pipeline("argmax_f32_final", SOURCE, MslVersion::V3_1).expect("final");
+    for (n, groups) in [
+        (1usize, 64usize),
+        (7, 64),
+        (4097, 80),
+        (32771, 160),
+        (248_320, 80),
+        (248_320, 160),
+        (248_320, 256),
+    ] {
+        let mut x: Vec<f32> = (0..n).map(|_| rng.gen_range(-10.0f32..10.0)).collect();
+        if n > 10 {
+            x[n / 5] = 25.0;
+            x[(4 * n) / 5] = 25.0;
+        }
+        let want = cpu_ref::argmax_first(&x);
+        let tx = Tensor::from_f32(&ctx, &x, &[n]).expect("x");
+        let partials =
+            Tensor::zeros(&ctx, &[ARGMAX_GROUPS * 2], DType::U32).expect("partials");
+        let out = Tensor::zeros(&ctx, &[1], DType::U32).expect("out");
+        let chunk = n.div_ceil(groups);
+        let pass = ctx.begin().expect("pass");
+        pass.dispatch_at(
+            &p_v4,
+            &[tx.binding(), partials.binding()],
+            &[&u32_bytes(n), &u32_bytes(chunk)],
+            Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .expect("partial");
+        pass.level_barrier(&[&partials]).expect("bar");
+        pass.dispatch_at(
+            &p_fin,
+            &[partials.binding(), out.binding()],
+            &[&u32_bytes(groups)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .expect("final");
+        pass.commit_wait().expect("commit");
+        assert_eq!(out.to_u32().expect("out")[0], want, "n={n} groups={groups}");
+    }
+    // Edge case: all NaN / all -inf.
+    for fill in [f32::NAN, f32::NEG_INFINITY] {
+        let x = vec![fill; 1025];
+        let want = cpu_ref::argmax_first(&x);
+        let tx = Tensor::from_f32(&ctx, &x, &[x.len()]).expect("x");
+        let partials =
+            Tensor::zeros(&ctx, &[ARGMAX_GROUPS * 2], DType::U32).expect("partials");
+        let out = Tensor::zeros(&ctx, &[1], DType::U32).expect("out");
+        let groups = 160usize;
+        let chunk = x.len().div_ceil(groups);
+        let pass = ctx.begin().expect("pass");
+        pass.dispatch_at(
+            &p_v4,
+            &[tx.binding(), partials.binding()],
+            &[&u32_bytes(x.len()), &u32_bytes(chunk)],
+            Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .expect("partial");
+        pass.level_barrier(&[&partials]).expect("bar");
+        pass.dispatch_at(
+            &p_fin,
+            &[partials.binding(), out.binding()],
+            &[&u32_bytes(groups)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+        )
+        .expect("final");
+        pass.commit_wait().expect("commit");
+        assert_eq!(out.to_u32().expect("out")[0], want, "fill={fill:?}");
     }
 }

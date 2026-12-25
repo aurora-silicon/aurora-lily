@@ -194,7 +194,7 @@ void main() {
 }
 #endif
 
-#if defined(KERNEL_argmax_f32_partial) || defined(KERNEL_argmax_f32_final)
+#if defined(KERNEL_argmax_f32_partial) || defined(KERNEL_argmax_f32_partial_v4) || defined(KERNEL_argmax_f32_final)
 #define ARGMAX_TG 256
 // {float v; uint i;} pairs, eight bytes each.
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer ArgMaxPairs { uvec2 v[]; };
@@ -218,8 +218,8 @@ void argmax_fold(inout float bv, inout uint bi) {
 }
 #endif
 
-// Grid: (64, rows, 1), 256 threads (8 subgroups).
-// Buffers: 0 logits [rows, vocab], 1 part_val [rows, 64], 2 part_idx [rows, 64].
+// Grid: (groups, rows, 1), 256 threads (8 subgroups).
+// Buffers: 0 logits [rows, vocab], 1 part_val [rows, groups], 2 part_idx [rows, groups].
 // Params: 3 vocab.
 #ifdef KERNEL_argmax_rows_partial
 shared float arp_v[8];
@@ -227,6 +227,7 @@ shared uint arp_i[8];
 
 void main() {
     const uint g = gl_WorkGroupID.x;
+    const uint groups = gl_NumWorkGroups.x;
     const uint r = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
@@ -237,7 +238,7 @@ void main() {
     float bv = -1.0 / 0.0;
     // Match argmax_f32_partial even when every logit is NaN or -inf.
     uint bi = 0u;
-    for (uint i = g * 256u + tid; i < vocab; i += 64u * 256u) {
+    for (uint i = g * 256u + tid; i < vocab; i += groups * 256u) {
         const float v = F32(row).v[i];
         if (v > bv || (v == bv && i < bi)) {
             bv = v;
@@ -257,26 +258,28 @@ void main() {
         const float mv = subgroupMax(lv);
         const uint mi = subgroupMin(lv == mv ? li : 0xffffffffu);
         if (lane == 0u) {
-            F32(arg(1)).v[r * 64u + g] = mv;
-            U32(arg(2)).v[r * 64u + g] = mi;
+            F32(arg(1)).v[r * groups + g] = mv;
+            U32(arg(2)).v[r * groups + g] = mi;
         }
     }
 }
 #endif
 
-// Grid: (1, rows, 1), 64 threads (2 subgroups).
-// Buffers: 0 part_val [rows, 64], 1 part_idx [rows, 64], 2 out [rows].
+// Grid: (1, rows, 1), 256 threads (8 subgroups).
+// Buffers: 0 part_val [rows, groups], 1 part_idx [rows, groups], 2 out [rows].
+// Params: 3 groups (1..=256).
 #ifdef KERNEL_argmax_rows_final
-shared float arf_v[2];
-shared uint arf_i[2];
+shared float arf_v[8];
+shared uint arf_i[8];
 
 void main() {
     const uint r = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const float bv = F32(arg(0)).v[r * 64u + tid];
-    const uint bi = U32(arg(1)).v[r * 64u + tid];
+    const uint groups = arg_u32(3);
+    const float bv = tid < groups ? F32(arg(0)).v[r * groups + tid] : (-1.0 / 0.0);
+    const uint bi = tid < groups ? U32(arg(1)).v[r * groups + tid] : 0xffffffffu;
     const float sv = subgroupMax(bv);
     const uint si = subgroupMin(bv == sv ? bi : 0xffffffffu);
     if (lane == 0u) {
@@ -284,9 +287,75 @@ void main() {
         arf_i[sg] = si;
     }
     barrier();
-    if (tid == 0u) {
-        const bool pick1 = arf_v[1] > arf_v[0] || (arf_v[1] == arf_v[0] && arf_i[1] < arf_i[0]);
-        U32(arg(2)).v[r] = pick1 ? arf_i[1] : arf_i[0];
+    if (sg == 0u) {
+        const float lv = lane < 8u ? arf_v[lane] : (-1.0 / 0.0);
+        const uint li = lane < 8u ? arf_i[lane] : 0xffffffffu;
+        const float mv = subgroupMax(lv);
+        const uint mi = subgroupMin(lv == mv ? li : 0xffffffffu);
+        if (lane == 0u) {
+            U32(arg(2)).v[r] = mi;
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_argmax_f32_partial_v4
+void main() {
+    F32 x = F32(arg(0));
+    F32x4 x4 = F32x4(arg(0));
+    uint n = arg_u32(2), chunk = arg_u32(3);
+    uint g = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    float bv = -1.0 / 0.0;
+    uint bi = 0u;
+    uint start = g * chunk;
+    uint end = min(start + chunk, n);
+    if (start < end) {
+        uint v_start = (start + 3u) & ~3u;
+        uint v_end = end & ~3u;
+        if (v_start < v_end) {
+            // Unaligned prefix (at most 3 elements).
+            if (start + tid < v_start) {
+                uint idx = start + tid;
+                argmax_merge(bv, bi, x.v[idx], idx);
+            }
+            // Vectorized 16-byte F32x4 body.
+            uint q_start = v_start >> 2u;
+            uint q_end = v_end >> 2u;
+            for (uint q = q_start + tid; q < q_end; q += ARGMAX_TG) {
+                vec4 v = x4.v[q];
+                uint base = q << 2u;
+                argmax_merge(bv, bi, v.x, base);
+                argmax_merge(bv, bi, v.y, base + 1u);
+                argmax_merge(bv, bi, v.z, base + 2u);
+                argmax_merge(bv, bi, v.w, base + 3u);
+            }
+            // Unaligned suffix (at most 3 elements).
+            if (v_end + tid < end) {
+                uint idx = v_end + tid;
+                argmax_merge(bv, bi, x.v[idx], idx);
+            }
+        } else {
+            for (uint i = start + tid; i < end; i += ARGMAX_TG) {
+                argmax_merge(bv, bi, x.v[i], i);
+            }
+        }
+    }
+    const float sv = subgroupMax(bv);
+    const uint si = subgroupMin(bv == sv ? bi : 0xffffffffu);
+    if (lane == 0u) {
+        part_v[sg] = sv;
+        part_i[sg] = si;
+    }
+    barrier();
+    if (sg == 0u) {
+        const float lv = lane < (ARGMAX_TG / 32u) ? part_v[lane] : (-1.0 / 0.0);
+        const uint li = lane < (ARGMAX_TG / 32u) ? part_i[lane] : 0xffffffffu;
+        const float mv = subgroupMax(lv);
+        const uint mi = subgroupMin(lv == mv ? li : 0xffffffffu);
+        if (lane == 0u) {
+            ArgMaxPairs(arg(1)).v[g] = uvec2(floatBitsToUint(mv), mi);
+        }
     }
 }
 #endif

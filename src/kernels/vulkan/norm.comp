@@ -9,7 +9,7 @@
 const uint RESIDUAL_H = 2048;
 
 #if !defined(KERNEL_rmsnorm_bf16_sg128) && !defined(KERNEL_rmsnorm_bf16_sg256)
-shared float partial[TG / 32];
+shared float partial[32];
 #endif
 
 #ifdef KERNEL_add_rmsnorm_bf16
@@ -192,6 +192,7 @@ void main() {
 #ifdef KERNEL_add_rmsnorm_bf16_vec4
 void main() {
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint tg = threads_per_threadgroup.x, nsg = tg >> 5u;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint H = arg_u32(4);
     uint quarter_h = H >> 2u;
@@ -203,7 +204,7 @@ void main() {
 
     float acc = 0.0;
     for (uint j = 0u; j < 8u; ++j) {
-        uint i = tid + j * TG;
+        uint i = tid + j * tg;
         if (i >= quarter_h) break;
         uvec2 xv = x.v[i];
         uvec2 bv = b.v[i];
@@ -224,11 +225,11 @@ void main() {
     acc = subgroupAdd(acc);
     if (lane == 0u) partial[sg] = acc;
     barrier();
-    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
+    float total = lane < nsg ? partial[lane] : 0.0;
     total = subgroupAdd(total);
     float inv = inversesqrt(total / float(H) + eps);
     for (uint j = 0u; j < 8u; ++j) {
-        uint i = tid + j * TG;
+        uint i = tid + j * tg;
         if (i >= quarter_h) break;
         uvec2 cv = cached[j];
         uvec2 wv = w.v[i];
@@ -255,6 +256,7 @@ void main() {
 #ifdef KERNEL_add_rmsnorm_bf16_vec2
 void main() {
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint tg = threads_per_threadgroup.x, nsg = tg >> 5u;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint H = arg_u32(4);
     uint half_h = H >> 1u;
@@ -266,7 +268,7 @@ void main() {
 
     float acc = 0.0;
     for (uint j = 0u; j < 8u; ++j) {
-        uint i = tid + j * TG;
+        uint i = tid + j * tg;
         if (i >= half_h) break;
         uint xp = x.v[i];
         uint bp = b.v[i];
@@ -282,11 +284,11 @@ void main() {
     acc = subgroupAdd(acc);
     if (lane == 0u) partial[sg] = acc;
     barrier();
-    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
+    float total = lane < nsg ? partial[lane] : 0.0;
     total = subgroupAdd(total);
     float inv = inversesqrt(total / float(H) + eps);
     for (uint j = 0u; j < 8u; ++j) {
-        uint i = tid + j * TG;
+        uint i = tid + j * tg;
         if (i >= half_h) break;
         uint cp = cached[j];
         uint wp = w.v[i];
@@ -338,6 +340,62 @@ void main() {
 }
 #endif
 
+// Single-barrier vectorized RMSNorm for H % 4 == 0 in [4, 8192] with
+// 4-byte-aligned x, w, and dst. Caches packed BF16 quads in registers so the
+// second pass does not re-read `x` from memory (safe for in-place x == dst).
+#ifdef KERNEL_rmsnorm_bf16_vec4
+void main() {
+    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint tg = threads_per_threadgroup.x, nsg = tg >> 5u;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint H = arg_u32(3);
+    uint quarter_h = H >> 2u;
+    float eps = arg_f32(4), w_bias = arg_f32(5);
+    uint64_t row_off = 2u * uint64_t(row) * uint64_t(H);
+    U32x2 x = U32x2(arg(0) + row_off), w = U32x2(arg(1)), dst = U32x2(arg(2) + row_off);
+    uvec2 cached[8];
+
+    float acc = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint i = tid + j * tg;
+        if (i >= quarter_h) break;
+        uvec2 xv = x.v[i];
+        cached[j] = xv;
+        float v0 = uintBitsToFloat(xv.x << 16u);
+        float v1 = uintBitsToFloat(xv.x & 0xffff0000u);
+        float v2 = uintBitsToFloat(xv.y << 16u);
+        float v3 = uintBitsToFloat(xv.y & 0xffff0000u);
+        acc += v0 * v0 + v1 * v1;
+        acc += v2 * v2 + v3 * v3;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) partial[sg] = acc;
+    barrier();
+    float total = lane < nsg ? partial[lane] : 0.0;
+    total = subgroupAdd(total);
+    float inv = inversesqrt(total / float(H) + eps);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint i = tid + j * tg;
+        if (i >= quarter_h) break;
+        uvec2 cv = cached[j];
+        uvec2 wv = w.v[i];
+        float v0 = uintBitsToFloat(cv.x << 16u);
+        float v1 = uintBitsToFloat(cv.x & 0xffff0000u);
+        float v2 = uintBitsToFloat(cv.y << 16u);
+        float v3 = uintBitsToFloat(cv.y & 0xffff0000u);
+        float w0 = uintBitsToFloat(wv.x << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+        float w2 = uintBitsToFloat(wv.y << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+        uint o0 = uint(bf16_bits(v0 * inv * (w_bias + w0)));
+        uint o1 = uint(bf16_bits(v1 * inv * (w_bias + w1)));
+        uint o2 = uint(bf16_bits(v2 * inv * (w_bias + w2)));
+        uint o3 = uint(bf16_bits(v3 * inv * (w_bias + w3)));
+        dst.v[i] = uvec2(o0 | (o1 << 16u), o2 | (o3 << 16u));
+    }
+}
+#endif
+
 // Single-barrier vectorized RMSNorm for even H in [2, 8192] with
 // 4-byte-aligned x, w, and dst. Caches packed BF16 pairs in registers so the
 // second pass does not re-read `x` from memory (safe for exact in-place
@@ -345,6 +403,7 @@ void main() {
 #ifdef KERNEL_rmsnorm_bf16_vec2
 void main() {
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint tg = threads_per_threadgroup.x, nsg = tg >> 5u;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint H = arg_u32(3);
     uint half_h = H >> 1u;
@@ -355,7 +414,7 @@ void main() {
 
     float acc = 0.0;
     for (uint j = 0u; j < 16u; ++j) {
-        uint i = tid + j * TG;
+        uint i = tid + j * tg;
         if (i >= half_h) break;
         uint xp = x.v[i];
         cached[j] = xp;
@@ -366,11 +425,11 @@ void main() {
     acc = subgroupAdd(acc);
     if (lane == 0u) partial[sg] = acc;
     barrier();
-    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
+    float total = lane < nsg ? partial[lane] : 0.0;
     total = subgroupAdd(total);
     float inv = inversesqrt(total / float(H) + eps);
     for (uint j = 0u; j < 16u; ++j) {
-        uint i = tid + j * TG;
+        uint i = tid + j * tg;
         if (i >= half_h) break;
         uint cp = cached[j];
         uint wp = w.v[i];

@@ -12,7 +12,7 @@ fn rmsnorm_matches_cpu() {
     for (m, h) in [(5, 128), (7, 256), (3, 1024)] {
         let x: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
         let w: Vec<f32> = (0..h).map(|_| rng.gen_range(0.5f32..1.5)).collect();
-        let eps = 1e-6;
+        let eps: f32 = 1e-6;
 
         let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, h]).expect("x");
         let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
@@ -40,7 +40,7 @@ fn add_rmsnorm_matches_unfused_pair() {
     let x: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
     let b: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
     let w: Vec<f32> = (0..h).map(|_| rng.gen_range(-0.5f32..0.5)).collect();
-    let eps = 1e-6;
+    let eps: f32 = 1e-6;
     let w_bias = 1.0;
 
     let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
@@ -84,7 +84,7 @@ fn add_rmsnorm_matches_unfused_pair() {
 fn add_rmsnorm_bf16_any_h_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(19);
-    let eps = 1e-6;
+    let eps: f32 = 1e-6;
     // Cover add_rmsnorm_bf16 (2048), add_rmsnorm_bf16_h2560 (2560),
     // add_rmsnorm_bf16_vec2 (other even h <= 4096), and add_rmsnorm_bf16_any
     // (odd h and h > 4096).
@@ -143,7 +143,7 @@ fn layernorm_matches_cpu() {
         .collect();
     let w: Vec<f32> = (0..h).map(|_| rng.gen_range(0.5f32..1.5)).collect();
     let b: Vec<f32> = (0..h).map(|_| rng.gen_range(-0.5f32..0.5)).collect();
-    let eps = 1e-6;
+    let eps: f32 = 1e-6;
 
     let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, h]).expect("x");
     let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
@@ -168,4 +168,124 @@ fn layernorm_matches_cpu() {
     }
     // Normalized values of order 1 in bf16: one ulp is 2^-8.
     cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 1e-2, 1e-2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rmsnorm_vec4_matches_cpu_across_tg() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(29);
+    let eps: f32 = 1e-6;
+    let pipe = ctx
+        .pipeline("rmsnorm_bf16_vec4", SOURCE, MslVersion::V3_1)
+        .expect("rmsnorm_bf16_vec4");
+    for h in [1024usize, 2048, 2560, 4096, 5120] {
+        for m in [1usize, 4] {
+            let x: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let w: Vec<f32> = (0..h).map(|_| rng.gen_range(-0.5f32..0.5)).collect();
+            let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, h]).expect("x");
+            let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
+            let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+            let tg = norm_tg_for_vec(&ctx, h, 8, 4);
+            let pass = ctx.begin().expect("pass");
+            pass.dispatch_at(
+                &pipe,
+                &[tx.binding(), tw.binding(), out.binding()],
+                &[&u32_bytes(h), &eps.to_ne_bytes(), &1.0f32.to_ne_bytes()],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (tg, 1, 1) },
+            )
+            .expect("dispatch");
+            pass.commit_wait().expect("commit");
+            let rx = cpu_ref::round_bf16(&x);
+            let rw = cpu_ref::round_bf16(&w);
+            let gain: Vec<f32> = rw.iter().map(|&v| 1.0 + v).collect();
+            let expected = cpu_ref::rmsnorm(&rx, &gain, h, eps);
+            cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+        }
+    }
+}
+
+/// Shared `add_rmsnorm_bf16` and `rmsnorm_bf16` decode micro-benchmark for
+/// `hillclimb.py` across `LILY_NORM_TG`, `LILY_NORM_H2048_VEC`, and
+/// `LILY_NORM_VEC4`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn norm_decode_hillclimb_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x9080_7100);
+    let iters: usize = std::env::var("LILY_HILLCLIMB_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
+    let eps = 1e-6f32;
+    let mut total_us = 0.0f64;
+    let mut total_bytes = 0.0f64;
+
+    for (h, m) in
+        [(2048usize, 1usize), (2048, 4), (2560, 1), (2560, 6), (4096, 1), (5120, 1)]
+    {
+        let xv: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let bv: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-0.5f32..0.5)).collect();
+        let wv: Vec<f32> = (0..h).map(|_| rng.gen_range(-0.5f32..0.5)).collect();
+        let x = Tensor::from_f32_as_bf16(&ctx, &xv, &[m, h]).expect("x");
+        let b = Tensor::from_f32_as_bf16(&ctx, &bv, &[m, h]).expect("b");
+        let w = Tensor::from_f32_as_bf16(&ctx, &wv, &[h]).expect("w");
+        let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+
+        let mut add_us = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                add_rmsnorm_bf16(&ctx, &pass, &x, &b, &w, &out, eps, 1.0)
+                    .expect("add_rmsnorm");
+                pass.level_barrier(&[&x, &out]).expect("bar");
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            add_us = add_us.min(secs * 1e6 / iters as f64);
+        }
+        let add_bytes = ((4 * m + 1) * h * 2) as f64;
+        eprintln!(
+            "HILLCLIMB_METRIC name=add_rmsnorm_h{h}_m{m} us={add_us:.3} gbps={:.2}",
+            add_bytes / (add_us * 1e3)
+        );
+        total_us += add_us;
+        total_bytes += add_bytes;
+
+        let mut rms_us = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                rmsnorm_bf16(&ctx, &pass, &x, &w, &out, eps, 1.0).expect("rmsnorm");
+                pass.level_barrier(&[&out]).expect("bar");
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            rms_us = rms_us.min(secs * 1e6 / iters as f64);
+        }
+        let rms_bytes = ((2 * m + 1) * h * 2) as f64;
+        eprintln!(
+            "HILLCLIMB_METRIC name=rmsnorm_h{h}_m{m} us={rms_us:.3} gbps={:.2}",
+            rms_bytes / (rms_us * 1e3)
+        );
+        total_us += rms_us;
+        total_bytes += rms_bytes;
+    }
+    eprintln!(
+        "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
+        total_bytes / (total_us * 1e3)
+    );
 }

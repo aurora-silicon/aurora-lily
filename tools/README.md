@@ -466,3 +466,41 @@ The JSON records workload sizes, pass status, checkpoint capabilities
 when available, prefill and decode samples and medians. The script uses
 synthetic prompts and discards the temporary raw benchmark reports.
 Run the host tests with `.venv/bin/python tools/bench/test_engine_matrix.py`.
+
+## bench/hillclimb.py
+
+Correctness-gated GPU micro-kernel hill-climber and autotuning harness
+(`mlx.fast` / `dwijen.com` style). Searches over runtime dispatch parameters
+(`LILY_*` env vars, zero rebuild per candidate), Vulkan shader compile-time
+defines (`glslc` + `LILY_VK_SHADER_DIR`), or full `kb` incremental rebuilds
+via coordinate ascent, exhaustive grid search, or evolutionary hill-climbing.
+
+Every candidate must pass its CPU-reference / bit-exact unit test filter
+(`passed > 0`, `failed == 0`) before being accepted, and timing always uses
+balanced interleaved A/B execution (`ABBA`) with median, IQR, and win-count
+reporting to reject thermal and DVFS drift. Reports default to `/tmp` (or
+`--out-json` / `--out-md`) so the repository stays clean.
+
+Built-in presets (`--preset quant|qwen-gguf|moe|norm|sample|all`) cover the
+shared decode, MoE, normalization, argmax, and sampling kernels. Runs locally
+against `lily_unit` or remotely over `hwlock ssh <token>`:
+
+```sh
+# Sweep all shared-kernel presets on a leased Mac
+python3 tools/bench/hillclimb.py \
+    --preset all --hwlock-token <token> \
+    --binary /var/tmp/lily_unit --repeats 4 \
+    --out-json /tmp/hillclimb.json --out-md /tmp/hillclimb.md
+
+# Custom shader compile-constant sweep (recompiles only the target .comp)
+python3 tools/bench/hillclimb.py \
+    --binary ./lily_unit \
+    --probe-test kernels::norm::tests::norm_decode_hillclimb_timing \
+    --verify-test kernels::norm::tests:: \
+    --shader-src src/kernels/vulkan/norm.comp \
+    --shader-kernel add_rmsnorm_bf16_vec4 \
+    --shader-define MY_UNROLL=2,4:2
+```
+
+Host unit tests need only stdlib Python:
+`python3 -m unittest discover -s tools/bench -p 'test_hillclimb.py'`.

@@ -1180,12 +1180,13 @@ void main() {
     const uint K = arg_u32(9);
     const uint x_row_stride = arg_u32(18);
     const uint tasks = K >> 5u;
-    // 64 threads/WG = 2 subgroups x 4 rows/subgroup = 8 output rows/WG.
+    // gl_NumSubgroups subgroups x 4 rows/subgroup output rows/WG.
+    const uint rows_per_tg = gl_NumSubgroups * 4u;
     uint tg = gl_WorkGroupID.x;
     uint set = 0u;
     uint N = arg_u32(14);
     [[unroll]] for (uint s = 0u; s < 3u; s++) {
-        const uint tgs = (N + 7u) / 8u;
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
         if (set == s && tg >= tgs) {
             tg -= tgs;
             set = s + 1u;
@@ -1194,7 +1195,7 @@ void main() {
     }
     const uint64_t W = arg(1u + set);
     const uint row_bytes = arg_u32(10u + set);
-    const uint n_base = (tg * 2u + gl_SubgroupID) * 4u;
+    const uint n_base = (tg * gl_NumSubgroups + gl_SubgroupID) * 4u;
     if (n_base >= N) return;
     const uint lane = gl_SubgroupInvocationID;
     uint64_t w_rows[4];
@@ -1483,13 +1484,14 @@ void main() {
     const uint K = arg_u32(9);
     const uint x_row_stride = arg_u32(18);
     const uint tasks = K >> 5u;
-    // r1_i8: 4 SGs x 1 row/SG = 4 rows/WG (128 threads).
-    // r2_i8: 2 SGs x 2 rows/SG = 4 rows/WG (64 threads).
+    // Dynamic subgroups/WG x QG16_Q8R12_I8_R rows/SG.
+    const uint rows_per_sg = uint(QG16_Q8R12_I8_R);
+    const uint rows_per_tg = gl_NumSubgroups * rows_per_sg;
     uint tg = gl_WorkGroupID.x;
     uint set = 0u;
     uint N = arg_u32(14);
     [[unroll]] for (uint s = 0u; s < 3u; s++) {
-        const uint tgs = (N + 3u) / 4u;
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
         if (set == s && tg >= tgs) {
             tg -= tgs;
             set = s + 1u;
@@ -1498,7 +1500,7 @@ void main() {
     }
     const uint64_t W = arg(1u + set);
     const uint row_bytes = arg_u32(10u + set);
-    const uint n_base = tg * 4u + gl_SubgroupID * uint(QG16_Q8R12_I8_R);
+    const uint n_base = (tg * gl_NumSubgroups + gl_SubgroupID) * rows_per_sg;
     if (n_base >= N) return;
     const uint lane = gl_SubgroupInvocationID;
     uint64_t w_rows[QG16_Q8R12_I8_R];

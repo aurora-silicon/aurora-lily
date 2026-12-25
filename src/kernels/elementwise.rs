@@ -103,7 +103,10 @@ pub fn copy_words(
             &pipeline,
             &[src.binding(), dst.binding()],
             &[&u32_bytes(vec4s)],
-            Grid::Threads { grid: (threads, 1, 1), threadgroup: (256.min(threads), 1, 1) },
+            Grid::Threads {
+                grid: (threads, 1, 1),
+                threadgroup: (256.min(threads), 1, 1),
+            },
         );
     }
     let pipeline = ctx.pipeline("copy_u32", SOURCE, MslVersion::V3_1)?;
@@ -308,8 +311,41 @@ pub fn gather_row_bf16(
     )
 }
 
-/// Threadgroups and partial pairs used by argmax.
-pub const ARGMAX_GROUPS: usize = 64;
+/// Maximum threadgroups and partial pairs allocated for argmax scratch.
+pub const ARGMAX_GROUPS: usize = 256;
+
+const ARGMAX_GROUPS_DEFAULT: usize = 64;
+
+/// Active partial threadgroup count for `argmax_f32`, `argmax_rows`, and
+/// `argmax_prob_f32` (`LILY_ARGMAX_GROUPS`: `1..=256`; defaults to `160` on
+/// 80-core M5 Ultra to saturate two full waves, and `64` otherwise).
+pub fn argmax_groups_for(ctx: &MetalContext) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("LILY_ARGMAX_GROUPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=ARGMAX_GROUPS).contains(n))
+    });
+    env.unwrap_or_else(|| {
+        #[cfg(target_os = "linux")]
+        if ctx.is_m5_ultra() {
+            return 160;
+        }
+        let _ = ctx;
+        ARGMAX_GROUPS_DEFAULT
+    })
+}
+
+fn argmax_vec4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_ARGMAX_VEC4").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
 
 /// Parallel greedy argmax over all `rows` of `logits[rows, vocab]` -> `out[rows]`.
 #[allow(clippy::too_many_arguments)]
@@ -323,12 +359,13 @@ pub fn argmax_rows(
     rows: usize,
     vocab: usize,
 ) -> Result<()> {
+    let groups = argmax_groups_for(ctx);
     ensure!(
         vocab > 0
             && rows > 0
             && rows <= logits.numel() / vocab
             && rows <= out.numel()
-            && rows <= part_val.numel().min(part_idx.numel()) / ARGMAX_GROUPS,
+            && rows <= part_val.numel().min(part_idx.numel()) / groups,
         "invalid multi-row argmax shape"
     );
     ensure!(
@@ -343,18 +380,15 @@ pub fn argmax_rows(
         &p1,
         &[logits.binding(), part_val.binding(), part_idx.binding()],
         &[&u32_bytes(vocab)],
-        Grid::Threadgroups {
-            groups: (ARGMAX_GROUPS, rows, 1),
-            threadgroup: (256, 1, 1),
-        },
+        Grid::Threadgroups { groups: (groups, rows, 1), threadgroup: (256, 1, 1) },
     )?;
     pass.level_barrier(&[part_val, part_idx])?;
     let p2 = ctx.pipeline("argmax_rows_final", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p2,
         &[part_val.binding(), part_idx.binding(), out.binding()],
-        &[],
-        Grid::Threadgroups { groups: (1, rows, 1), threadgroup: (64, 1, 1) },
+        &[&u32_bytes(groups)],
+        Grid::Threadgroups { groups: (1, rows, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -366,19 +400,25 @@ fn argmax_f32_partial(
     partials: &Tensor,
 ) -> Result<()> {
     let n = x.numel();
+    let groups = argmax_groups_for(ctx);
     ensure!(n > 0, "empty argmax input");
     ensure!(x.dtype() == DType::F32, "argmax input must be F32");
     ensure!(
-        partials.numel() * partials.dtype().size() >= ARGMAX_GROUPS * 8,
+        partials.numel() * partials.dtype().size() >= groups * 8,
         "partials scratch too small"
     );
-    let chunk = n.div_ceil(ARGMAX_GROUPS);
-    let partial = ctx.pipeline("argmax_f32_partial", SOURCE, MslVersion::V3_1)?;
+    let chunk = n.div_ceil(groups);
+    let fn_name = if argmax_vec4_enabled() && x.binding().1.is_multiple_of(16) {
+        "argmax_f32_partial_v4"
+    } else {
+        "argmax_f32_partial"
+    };
+    let partial = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &partial,
         &[x.binding(), partials.binding()],
         &[&u32_bytes(n), &u32_bytes(chunk)],
-        Grid::Threadgroups { groups: (ARGMAX_GROUPS, 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -389,16 +429,17 @@ fn argmax_f32_final(
     partials: &Tensor,
     out: &Tensor,
 ) -> Result<()> {
+    let groups = argmax_groups_for(ctx);
     ensure!(out.dtype() == DType::U32 && out.numel() >= 1, "out must be U32[1]");
     ensure!(
-        partials.numel() * partials.dtype().size() >= ARGMAX_GROUPS * 8,
+        partials.numel() * partials.dtype().size() >= groups * 8,
         "partials scratch too small"
     );
     let pipeline = ctx.pipeline("argmax_f32_final", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[partials.binding(), out.binding()],
-        &[&u32_bytes(ARGMAX_GROUPS)],
+        &[&u32_bytes(groups)],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
@@ -430,29 +471,30 @@ pub fn argmax_prob_f32(
     prob: &Tensor,
 ) -> Result<()> {
     let n = x.numel();
+    let groups = argmax_groups_for(ctx);
     ensure!(n > 0 && x.dtype() == DType::F32, "argmax input must be non-empty F32");
     ensure!(
-        partials.numel() * partials.dtype().size() >= ARGMAX_GROUPS * 8
+        partials.numel() * partials.dtype().size() >= groups * 8
             && sums.dtype() == DType::F32
-            && sums.numel() >= ARGMAX_GROUPS,
+            && sums.numel() >= groups,
         "argmax scratch too small"
     );
     ensure!(out.dtype() == DType::U32 && out.numel() >= 1, "out must be U32[1]");
     ensure!(prob.dtype() == DType::F32 && prob.numel() >= 1, "prob must be F32[1]");
-    let chunk = n.div_ceil(ARGMAX_GROUPS);
+    let chunk = n.div_ceil(groups);
     let partial = ctx.pipeline("argmax_prob_f32_partial", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &partial,
         &[x.binding(), partials.binding(), sums.binding()],
         &[&u32_bytes(n), &u32_bytes(chunk)],
-        Grid::Threadgroups { groups: (ARGMAX_GROUPS, 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (256, 1, 1) },
     )?;
     pass.level_barrier(&[partials, sums])?;
     let fin = ctx.pipeline("argmax_prob_f32_final", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &fin,
         &[partials.binding(), sums.binding(), out.binding(), prob.binding()],
-        &[&u32_bytes(ARGMAX_GROUPS)],
+        &[&u32_bytes(groups)],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )
 }
@@ -649,7 +691,8 @@ pub fn cast_f32_to_bf16(
         && dst.binding().1.is_multiple_of(16)
     {
         let n8 = n / 8;
-        let pipeline = ctx.pipeline("cast_f32_to_bf16_vec8", SOURCE, MslVersion::V3_1)?;
+        let pipeline =
+            ctx.pipeline("cast_f32_to_bf16_vec8", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &pipeline,
             &[src.binding(), dst.binding()],

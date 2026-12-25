@@ -19,12 +19,12 @@ void main() {
     U32 counts = U32(arg(2));
     float temperature = arg_f32(4), presence = arg_f32(5), frequency = arg_f32(6);
     float repetition = arg_f32(7);
-    uint V = arg_u32(8), use_penalties = arg_u32(9);
+    uint V = arg_u32(8), use_penalties = arg_u32(9), prep_groups = arg_u32(10);
     uint gid = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 
     float inv_t = 1.0 / temperature;
-    uint chunk = (V + SAMPLE_PREP_GROUPS - 1) / SAMPLE_PREP_GROUPS;
+    uint chunk = (V + prep_groups - 1) / prep_groups;
     uint begin = gid * chunk;
     uint end = min(begin + chunk, V);
     float local_max = -1.0 / 0.0;
@@ -173,11 +173,15 @@ uint sample_id(U32 map, bool mapped, uint i) {
     return i;
 }
 
-// Every subgroup reduces the 64 partials (Metal: a serial loop per thread).
+// Every subgroup reduces the prep_groups partials (up to 256).
 // Called in uniform control flow by whole subgroups.
-float sample_top(F32 maxima) {
+float sample_top(F32 maxima, uint prep_groups) {
     uint lane = gl_SubgroupInvocationID;
-    return subgroupMax(max(maxima.v[lane], maxima.v[lane + 32]));
+    float m = -SAMPLE_INF;
+    for (uint i = lane; i < prep_groups; i += 32u) {
+        m = max(m, maxima.v[i]);
+    }
+    return subgroupMax(m);
 }
 
 // The kept candidate set (sample.metal's sample_select): on return
@@ -391,11 +395,11 @@ uint sample_pick(float target, bool residual, uint n_keep, uint tid) {
 
 // Metal's SAMPLE_SELECT: the mapped and the direct selection, each its own
 // inlined instantiation.
-#define SAMPLE_SELECT(MAPPED, ADJ, MAP, MAXIMA, TOP_P, MIN_P, TOP_K, V, P, C, N_KEEP)          \
+#define SAMPLE_SELECT(MAPPED, ADJ, MAP, MAXIMA, PG, TOP_P, MIN_P, TOP_K, V, P, C, N_KEEP)          \
     if (MAPPED) {                                                                          \
-        sample_select(true, ADJ, MAP, sample_top(MAXIMA), TOP_P, MIN_P, TOP_K, V, P, C, N_KEEP); \
+        sample_select(true, ADJ, MAP, sample_top(MAXIMA, PG), TOP_P, MIN_P, TOP_K, V, P, C, N_KEEP); \
     } else {                                                                               \
-        sample_select(false, ADJ, MAP, sample_top(MAXIMA), TOP_P, MIN_P, TOP_K, V, P, C, N_KEEP); \
+        sample_select(false, ADJ, MAP, sample_top(MAXIMA, PG), TOP_P, MIN_P, TOP_K, V, P, C, N_KEEP); \
     }
 #endif
 
@@ -405,11 +409,11 @@ void main() {
     U32 counts = U32(arg(2)), out_id = U32(arg(3)), map = U32(arg(4));
     float top_p = arg_f32(5), min_p = arg_f32(6);
     uint top_k = arg_u32(7), V = arg_u32(8), seed_lo = arg_u32(9), seed_hi = arg_u32(10);
-    uint step = arg_u32(11), use_penalties = arg_u32(12), mapped = arg_u32(13);
+    uint step = arg_u32(11), use_penalties = arg_u32(12), mapped = arg_u32(13), prep_groups = arg_u32(14);
     uint tid = thread_index_in_threadgroup;
     float p, c;
     uint n_keep;
-    SAMPLE_SELECT(mapped != 0u, adjusted, map, maxima, top_p, min_p, top_k, V, p, c, n_keep)
+    SAMPLE_SELECT(mapped != 0u, adjusted, map, maxima, prep_groups, top_p, min_p, top_k, V, p, c, n_keep)
 
     // 8. Inverse-CDF draw within the kept mass.
     float target = sample_uniform(seed_lo, seed_hi, step) * cum[n_keep - 1];
@@ -430,12 +434,12 @@ void main() {
     U32 q_n = U32(arg(6)), map = U32(arg(7));
     float top_p = arg_f32(8), min_p = arg_f32(9);
     uint top_k = arg_u32(10), V = arg_u32(11), seed_lo = arg_u32(12), seed_hi = arg_u32(13);
-    uint step = arg_u32(14), use_penalties = arg_u32(15), mapped = arg_u32(16);
+    uint step = arg_u32(14), use_penalties = arg_u32(15), mapped = arg_u32(16), prep_groups = arg_u32(17);
     uint tid = thread_index_in_threadgroup;
     float p, c;
     uint n_keep;
     bool via = mapped != 0u;
-    SAMPLE_SELECT(via, adjusted, map, maxima, top_p, min_p, top_k, V, p, c, n_keep)
+    SAMPLE_SELECT(via, adjusted, map, maxima, prep_groups, top_p, min_p, top_k, V, p, c, n_keep)
     float mass = cum[n_keep - 1];
     if (tid < n_keep) {
         q_ids.v[tid] = sample_id(map, via, cand_id[tid]);
@@ -462,12 +466,12 @@ void main() {
     U32 q_n = U32(arg(6)), draft = U32(arg(7)), map = U32(arg(8));
     float top_p = arg_f32(9), min_p = arg_f32(10);
     uint top_k = arg_u32(11), V = arg_u32(12), seed_lo = arg_u32(13), seed_hi = arg_u32(14);
-    uint step = arg_u32(15), use_penalties = arg_u32(16), mapped = arg_u32(17);
+    uint step = arg_u32(15), use_penalties = arg_u32(16), mapped = arg_u32(17), prep_groups = arg_u32(18);
     uint tid = thread_index_in_threadgroup;
     float p, c;
     uint n_keep;
     bool via = mapped != 0u;
-    SAMPLE_SELECT(via, adjusted, map, maxima, top_p, min_p, top_k, V, p, c, n_keep)
+    SAMPLE_SELECT(via, adjusted, map, maxima, prep_groups, top_p, min_p, top_k, V, p, c, n_keep)
     float mass = cum[n_keep - 1];
     uint d = draft.v[0];
     uint qn = min(q_n.v[0], uint(SAMPLE_K_CAP));
@@ -526,7 +530,7 @@ void main() {
     uint64_t adjusted = arg(0);
     F32 maxima = F32(arg(1));
     uint64_t local_ids = arg(2);
-    uint top_k = arg_u32(3), V = arg_u32(4), groups = arg_u32(5);
+    uint top_k = arg_u32(3), V = arg_u32(4), groups = arg_u32(5), prep_groups = arg_u32(6);
     uint g = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint chunk = (V + groups - 1) / groups;
     uint begin = g * chunk;
@@ -537,8 +541,8 @@ void main() {
         return;
     }
     float top;
-    if (groups == SAMPLE_PREP_GROUPS) top = maxima.v[g];
-    else top = sample_top(maxima);
+    if (groups == prep_groups) top = maxima.v[g];
+    else top = sample_top(maxima, prep_groups);
     float p, c;
     uint n_keep;
     sample_select(false, F32(adjusted + 4 * uint64_t(begin)), U32(local_ids), top, 1.0, 0.0,
