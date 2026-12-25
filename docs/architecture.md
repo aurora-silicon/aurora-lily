@@ -1,13 +1,14 @@
 # Architecture
 
 How the engine is put together: the model graph it runs, the Apple Silicon
-Linux (Borealis Vulkan + `drm/aurora` + `accel/ane`) and macOS Metal 4
-transports below it, the kernels, speculative decoding, the memory layout and
-the session cache. Lily targets Apple Silicon from M1 through M5 Ultra across
-both Linux Vulkan and macOS Metal 4. Historical single-model measurements in
-the later Metal 4 sections are from an M5 Max (40-core GPU, 128 GB) running
-the full Qwen3.8-Flash-Next conversion; the method behind them is in
-[performance.md](performance.md).
+Linux transport below it (Borealis Vulkan + `drm/aurora` + `accel/ane`,
+mounted as `crate::metal` from `src/vulkan.rs`), the kernels, speculative
+decoding, the memory layout and the session cache. Lily targets Apple Silicon
+from M1 through M5 Ultra on Aurora Linux. Historical single-model
+measurements and API design notes in the later Metal 4 sections come from the
+upstream macOS M5 Max (40-core GPU, 128 GB) Qwen3.8-Flash-Next port whose
+`MetalContext` / `ComputePass` contract `src/vulkan.rs` preserves; the
+measurement method is in [performance.md](performance.md).
 
 [Muse Glimmer 1.5](glimmer.md) uses a Linux Vulkan graph with separate
 local and global KV storage. It overrides `LanguageModel::KERNEL_CONTEXT`
@@ -271,10 +272,11 @@ full block, which cost about 4.7% of prefill time.
 The head drives speculative decoding. It is optional: `--mtp-drafts 0`, or a
 conversion made with `--no-mtp`, runs the single-token decode graph.
 
-## GPU and ANE transports: Linux Vulkan and macOS Metal 4
+## GPU and ANE transports: Aurora Linux Vulkan and ANE
 
-Lily exposes one `MetalContext` / `ComputePass` abstraction over two native
-Apple Silicon transports:
+This tree runs on Apple Silicon Linux: `src/lib.rs` mounts `src/vulkan.rs` as
+`pub mod metal`, preserving the explicit `MetalContext` / `ComputePass`
+contract originated by the upstream macOS Metal 4 port.
 
 - **Apple Silicon Linux (`src/vulkan.rs` + `src/ane/`):** runs compute shaders
   from `crates/lily-shaders` on Mesa Borealis Vulkan over the `drm/aurora`
@@ -300,15 +302,14 @@ Apple Silicon transports:
     once into Borealis Vulkan and chains GPU `<->` ANE submissions in-kernel
     via `SYNC_FILE` external semaphores tracked in `PendingRing`, with zero
     CPU copies and CPU `mmap` in-place fallback under `LILY_ANE_NO_DMABUF=1`.
-- **macOS Metal 4 (`src/metal.rs`):** runs MSL shaders compiled at runtime on
-  Apple Silicon macOS, detailed below.
 
-### The Metal 4 transport
+### Historical Metal 4 transport contract
 
-`src/metal.rs` owns the GPU. Everything above it works with a `ComputePass`:
-allocate buffers, encode dispatches into a pass, commit, wait. The transport
-under that API is Metal 4, which removes most of the implicit behaviour the
-classic Metal API provided and replaces it with explicit contracts.
+The upstream macOS Metal 4 port established the explicit `MetalContext` /
+`ComputePass` contract that `src/vulkan.rs` (`crate::metal`) preserves on
+Aurora Linux: allocate buffers, encode dispatches into a pass, commit, wait.
+The notes below explain why the pass API makes ordering, residency, and
+barrier placement explicit:
 
 | Metal 4 has no ...                   | lily therefore ...                                                                                                                                                            |
 |--------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -1053,8 +1054,8 @@ native MTP:
   tokens per step through the prefill path while keeping decode-precision
   fused GDN (`gdn_verify_conv_gated_decode_packed`) with deferred state
   commit. Exiting a verbatim copy streak hands straight back to DFlash2 via
-  the model-agnostic `SpecController` (`exited_verbatim_streak`) without a
-  wasted 4-gram verify step.
+  the model-agnostic `SpecController` (`ContextCopy::exited_verbatim_streak`)
+  without a wasted 4-gram verify step.
 - **Idle MTP weight skip.** `spec::control::decide_mtp_load` skips loading
   and budgeting unused MTP head tensors when `--mtp-drafts 0` or when
   `--dflash2` supersedes MTP without hybrid fallback (`LILY_DFLASH2_HYBRID=0`,
