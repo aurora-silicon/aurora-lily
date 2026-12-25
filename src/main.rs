@@ -86,7 +86,10 @@ struct Cli {
     /// and non-matrix-unit Inkling 2: int8 with one f16 scale per 32 values,
     /// llama.cpp's q8_0), `q4` (affine 4-bit unsigned codes with f16 scale +
     /// min per 32 values, `q4_gs32`: 0.625 B/val, 1.7x smaller than q8, 3.2x
-    /// smaller than bf16; unsupported on Inkling 2), `nvfp4` (block-16 packed
+    /// smaller than bf16; supported on Qwen4 and generic GraphIR full-attention
+    /// models, rejected on Inkling 2, ignored by specialized non-KvCache
+    /// backends such as Gemma 4, Glimmer, Mistral 5, GLM 5.3, and DeepSeek V4),
+    /// `nvfp4` (block-16 packed
     /// E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller than
     /// q8, matching Qwen4's native QAT KV format; unsupported on Inkling 2),
     /// or `bf16` (F16 on Inkling 2; not with the Qwen expert cache). Each
