@@ -371,7 +371,11 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
                 && w.gguf().is_some_and(|g| {
                     !g.parts.is_empty()
                         && g.parts.iter().all(|p| {
-                            p.ty == crate::gguf::GgmlType::Q4K && p.cols == a.shape()[1]
+                            p.ty == crate::gguf::GgmlType::Q4K
+                                && p.layout
+                                    == crate::kernels::glm53::QWeightLayout::RowMajor
+                                && p.t.binding().1.is_multiple_of(2)
+                                && p.cols == a.shape()[1]
                         })
                 })
         })
@@ -617,7 +621,12 @@ fn gguf_project_mat(
         && a.shape().len() == 2
         && k.is_multiple_of(256)
         && !g.parts.is_empty()
-        && g.parts.iter().all(|p| p.ty == crate::gguf::GgmlType::Q4K)
+        && g.parts.iter().all(|p| {
+            p.ty == crate::gguf::GgmlType::Q4K
+                && p.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+                && p.t.binding().1.is_multiple_of(2)
+                && p.cols == k
+        })
         && qwen_gguf::gemm_q4_k_i8_scratch_bytes(m, k)
             .is_some_and(|need| scratch.byte_len() >= need)
     {
