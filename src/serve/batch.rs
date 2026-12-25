@@ -39,7 +39,7 @@
 //! `docs/architecture.md`, "Continuous batching", has the design and what
 //! it was measured to give.
 
-pub(super) mod verify;
+pub(crate) mod verify;
 
 use std::cell::Cell;
 use std::sync::mpsc::Receiver;
@@ -821,10 +821,11 @@ impl<M: LanguageModel> Engine<M> {
         let mut slots = Slots::new(self.schedule.max_active);
         let mut held = Some(first);
         let mut seq = 0u64;
+        let neural_active = self.neural_batch_verify_active();
         let mut batch_spec = BatchSpecScheduler::new(
             batch_spec_enabled()
                 && self.drafts > 0
-                && !(self.batch_verify.neural
+                && !(neural_active
                     && self.model.max_verify_batch_rows(&self.scratch) > 0),
         );
         while self.ctx.fault().is_none() {
@@ -1231,6 +1232,7 @@ impl<M: LanguageModel> Engine<M> {
         max_steps: usize,
         admission: &dyn Fn() -> bool,
     ) -> Result<usize> {
+        let neural_active = self.neural_batch_verify_active();
         let total = if self.batch_verify.enabled && rows.len() >= 2 {
             self.model.max_verify_batch_rows(&self.scratch)
         } else {
@@ -1254,10 +1256,10 @@ impl<M: LanguageModel> Engine<M> {
             let packed = limit > rows.len();
             let left = max_steps - steps;
             // Preserve a pending turn's proposals on the first pass. The
-            // explicit neural mode requests drafting even without matches.
+            // neural mode requests drafting even without suffix matches.
             let reference = pace.needs_reference()
                 && left >= 4
-                && !self.batch_verify.neural
+                && !neural_active
                 && rows.iter().all(|row| row.turn.is_none());
             let verified = if packed && !reference && pace.cooldown == 0 {
                 self.packed_step(generator, rows, &members, limit, left, &mut pace)?

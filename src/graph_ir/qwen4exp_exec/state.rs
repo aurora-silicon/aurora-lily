@@ -269,6 +269,9 @@ pub(crate) struct Qwen4ExpGraphState {
     pub(super) ple: Option<PleState>,
     pub(super) mtp: Option<MtpState>,
     pub(super) dflash2: Option<DFlash2State>,
+    /// Indices of `full_attention` DFlash2 layers whose KV rings cannot wrap
+    /// and therefore bound `capacity()` until grown via `ensure_capacity`.
+    pub(super) dflash2_full_layers: Vec<usize>,
     pub(super) hybrid: Option<HybridDrafter>,
     pub(super) last_draft_dflash2: bool,
     pub(super) last_verified_dflash2: bool,
@@ -300,7 +303,15 @@ impl Qwen4ExpGraphState {
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        let mut cap = self.capacity;
+        if let Some(dst) = &self.dflash2 {
+            for &l in &self.dflash2_full_layers {
+                if let Some(&slots) = dst.layer_ring_slots.get(l) {
+                    cap = cap.min(slots);
+                }
+            }
+        }
+        cap
     }
 
     pub(crate) fn advance(&mut self, n: usize) {
@@ -436,19 +447,31 @@ impl Qwen4ExpGraphState {
         Ok(())
     }
 
+    pub(crate) fn ensure_dflash2_full_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        tokens: usize,
+    ) -> Result<()> {
+        if let Some(dst) = &mut self.dflash2 {
+            dst.ensure_full_capacity_for_pos(ctx, tokens, self.pos)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_capacity(
         &mut self,
         ctx: &MetalContext,
         tokens: usize,
     ) -> Result<()> {
-        if tokens <= self.capacity {
-            return Ok(());
-        }
         ensure!(
             tokens <= self.max_capacity,
             "a session of {tokens} tokens exceeds max_capacity {}",
             self.max_capacity
         );
+        self.ensure_dflash2_full_capacity(ctx, tokens)?;
+        if tokens <= self.capacity {
+            return Ok(());
+        }
         let capacity = round_capacity(tokens)?.min(self.max_capacity);
         let mut layers = std::mem::take(&mut self.layers);
         for lstate in &mut layers {
@@ -1879,12 +1902,8 @@ impl Qwen4ExpGraphScratch {
                 .map(|df| {
                     let narrow = (df.config.vocab_size == QWEN38_VOCAB)
                         .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
-                    DFlash2Scratch::new(
-                        ctx,
-                        &df.config,
-                        exec.verify_max_drafts + 1,
-                        narrow,
-                    )
+                    let rows = (exec.verify_max_drafts + 1).max(exec.max_batch_rows());
+                    DFlash2Scratch::new(ctx, &df.config, rows, narrow)
                 })
                 .transpose()?,
             #[cfg(target_os = "linux")]

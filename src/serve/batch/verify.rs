@@ -9,9 +9,10 @@ use crate::spec::control::{
 };
 
 #[derive(Clone, Copy)]
-pub(in crate::serve) struct Policy {
+pub(crate) struct Policy {
     pub(super) enabled: bool,
     pub(super) neural: bool,
+    pub(super) neural_auto: bool,
     copy: bool,
     trace: bool,
 }
@@ -22,7 +23,7 @@ impl Policy {
         Self::select(drafts, &mode, batch_spec_enabled(), context_copy_env())
     }
 
-    pub(super) fn select(
+    pub(crate) fn select(
         drafts: Option<usize>,
         mode: &str,
         batch: bool,
@@ -35,9 +36,48 @@ impl Policy {
         Self {
             enabled,
             neural: enabled && mode == "neural",
+            neural_auto: enabled && mode.is_empty(),
             copy: enabled && copy,
             trace: trace_spec_env(),
         }
+    }
+
+    /// Whether batched neural drafting is active for a model whose DFlash2
+    /// drafter supports shared multi-request verify (`has_dflash2_batch`).
+    /// Explicit `LILY_BATCH_VERIFY=0|copy|neural` always takes precedence;
+    /// when unset, auto-enables neural batched drafting for DFlash2 models.
+    pub(crate) fn uses_neural(self, has_dflash2_batch: bool) -> bool {
+        self.neural || (self.neural_auto && has_dflash2_batch)
+    }
+}
+
+/// Ensures total drafted proposals across a batch never exceed `spare` when
+/// peer rows already consumed part of the verify budget (for example via
+/// suffix-copy hits). Trims from the longest proposal lists first so
+/// shorter high-priority prefixes stay intact.
+pub(crate) fn trim_batch_proposals_to_spare(
+    proposals: &mut [Vec<u32>],
+    caps: &[usize],
+    spare: usize,
+) {
+    for (ids, &cap) in proposals.iter_mut().zip(caps.iter()) {
+        if ids.len() > cap {
+            ids.truncate(cap);
+        }
+    }
+    let mut total: usize = proposals.iter().map(Vec::len).sum();
+    while total > spare {
+        let mut best_idx = None;
+        let mut best_len = 0usize;
+        for (i, ids) in proposals.iter().enumerate() {
+            if ids.len() > best_len {
+                best_len = ids.len();
+                best_idx = Some(i);
+            }
+        }
+        let Some(idx) = best_idx else { break };
+        proposals[idx].pop();
+        total -= 1;
     }
 }
 
@@ -182,6 +222,14 @@ impl<M: LanguageModel> Engine<M> {
         policy.copy && rows.iter_mut().any(|r| !r.copy_prediction(1).is_empty())
     }
 
+    /// Whether neural batched drafting should run for this engine's model.
+    pub(super) fn neural_batch_verify_active(&self) -> bool {
+        let has_dflash2_batch = self.model.has_neural_batch_drafter()
+            && self.drafts > 0
+            && self.model.max_verify_batch_rows(&self.scratch) > 0;
+        self.batch_verify.uses_neural(has_dflash2_batch)
+    }
+
     /// A complete verifier boundary, including consumption and rollback.
     /// Zero means no predictions were available, so park ordinary steps.
     pub(super) fn packed_step(
@@ -197,6 +245,7 @@ impl<M: LanguageModel> Engine<M> {
         let width = rows.len();
         let depth = pace.depth(self.model.max_verify_block_drafts());
         let policy = self.batch_verify;
+        let neural_active = self.neural_batch_verify_active();
         let mut proposed: Vec<Vec<u32>> = vec![Vec::new(); width];
         let mut spare = total - width;
         let mut from_copy = [false; crate::engine::scheduling::DEFAULT_MAX_BATCH];
@@ -225,7 +274,7 @@ impl<M: LanguageModel> Engine<M> {
             if ids.is_empty() && cap > 0 {
                 if let Some(t) = turn {
                     ids = t.into_proposals();
-                } else if policy.neural && self.drafts > 0 {
+                } else if neural_active && self.drafts > 0 {
                     neural_rows.push(i);
                     continue;
                 }
@@ -234,53 +283,70 @@ impl<M: LanguageModel> Engine<M> {
             spare -= ids.len();
             proposed[i] = ids;
         }
-        if !neural_rows.is_empty() {
-            let mut neural_caps = Vec::with_capacity(neural_rows.len());
+        let mut used_batched_neural = false;
+        if !neural_rows.is_empty() && spare > 0 {
+            let mut per_req_caps = vec![0usize; width];
+            let mut equal_caps = vec![0usize; width];
             let mut rem_spare = spare;
             for (k, &i) in neural_rows.iter().enumerate() {
-                let cap = allowance(rem_spare, neural_rows.len() - k, lefts[i])
+                per_req_caps[i] =
+                    lefts[i].saturating_sub(1).min(depth).min(self.drafts).min(spare);
+                let eq = allowance(rem_spare, neural_rows.len() - k, lefts[i])
                     .min(depth)
                     .min(self.drafts);
-                neural_caps.push(cap);
-                rem_spare = rem_spare.saturating_sub(cap);
+                equal_caps[i] = eq;
+                rem_spare = rem_spare.saturating_sub(eq);
             }
             let batched = if neural_rows.len() >= 2 {
                 let Self { model, ctx, scratch, .. } = self;
-                let mut cap_by_row = vec![0usize; width];
-                for (&i, &cap) in neural_rows.iter().zip(&neural_caps) {
-                    cap_by_row[i] = cap;
+                type BatchedDrafts = (Vec<usize>, Vec<Vec<u32>>);
+                let mut try_batch = |caps: &[usize],
+                                     rows: &mut [Row<'_, M>]|
+                 -> Result<Option<BatchedDrafts>> {
+                    let active_rows: Vec<usize> =
+                        (0..width).filter(|&i| caps[i] > 0).collect();
+                    if active_rows.len() < 2 {
+                        return Ok(None);
+                    }
+                    let mut reqs: Vec<crate::engine::DraftRequest<'_, M::State>> = rows
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| caps[*i] > 0)
+                        .map(|(i, row)| crate::engine::DraftRequest {
+                            state: &mut row.req.session.state,
+                            slot: row.slot,
+                            first: *row.generated.last().expect("a row has drawn"),
+                            drafts: caps[i],
+                            params: row.req.p.sampling,
+                            step0: row.generated.len(),
+                        })
+                        .collect();
+                    let out = model.draft_initial_batch_budgeted(
+                        ctx, scratch, &mut reqs, spare, width,
+                    )?;
+                    Ok(out.map(|batch_ids| (active_rows, batch_ids)))
+                };
+                // First request full per-session ceilings so backends with
+                // confidence-budgeted allocation (`allocate_batched_dflash2_budget`)
+                // can shift verify rows toward high-acceptance sessions. If a
+                // backend caps `sum(drafts)` tightly (e.g. Glimmer), retry with
+                // equal-split `allowance` caps.
+                let wide_sum: usize = per_req_caps.iter().sum();
+                let mut res = try_batch(&per_req_caps, rows)?;
+                if res.is_none() && wide_sum > spare {
+                    res = try_batch(&equal_caps, rows)?;
                 }
-                let mut reqs: Vec<crate::engine::DraftRequest<'_, M::State>> = rows
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(i, _)| cap_by_row[*i] > 0)
-                    .map(|(i, row)| crate::engine::DraftRequest {
-                        state: &mut row.req.session.state,
-                        slot: row.slot,
-                        first: *row.generated.last().expect("a row has drawn"),
-                        drafts: cap_by_row[i],
-                        params: row.req.p.sampling,
-                        step0: row.generated.len(),
-                    })
-                    .collect();
-                if reqs.len() >= 2 {
-                    let out = model.draft_initial_batch(ctx, scratch, &mut reqs)?;
-                    out.map(|batch_ids| {
-                        let active_rows: Vec<usize> =
-                            (0..width).filter(|i| cap_by_row[*i] > 0).collect();
-                        (active_rows, batch_ids)
-                    })
-                } else {
-                    None
-                }
+                res
             } else {
                 None
             };
-            if let Some((active_rows, batch_ids)) = batched {
-                for (i, mut ids) in active_rows.into_iter().zip(batch_ids) {
-                    let cap =
-                        neural_caps[neural_rows.iter().position(|&r| r == i).unwrap()];
-                    ids.truncate(cap);
+            if let Some((active_rows, mut batch_ids)) = batched {
+                used_batched_neural = true;
+                let active_caps: Vec<usize> =
+                    active_rows.iter().map(|&i| per_req_caps[i]).collect();
+                trim_batch_proposals_to_spare(&mut batch_ids, &active_caps, spare);
+                for (i, ids) in active_rows.into_iter().zip(batch_ids) {
+                    spare = spare.saturating_sub(ids.len());
                     proposed[i] = ids;
                 }
             } else {
@@ -381,8 +447,9 @@ impl<M: LanguageModel> Engine<M> {
             longest = longest.max(kept);
         }
         if policy.trace {
+            let alloc: Vec<usize> = proposed.iter().map(Vec::len).collect();
             eprintln!(
-                "packed verify sessions={width} proposals={predictions} accepted={accepted}"
+                "packed verify sessions={width} proposals={predictions} accepted={accepted} batched_neural={used_batched_neural} alloc={alloc:?}"
             );
         }
         feed_inserted_rows(ctx, model, scratch, rows)?;

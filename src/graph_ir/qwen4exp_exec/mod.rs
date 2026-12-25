@@ -168,6 +168,7 @@ use crate::weights::{
     expect_shape, infer_affine_bits,
 };
 
+mod batch_draft;
 mod forward;
 mod load;
 mod prefill;
@@ -175,6 +176,8 @@ mod spec;
 mod state;
 #[cfg(target_os = "linux")]
 mod tree;
+
+pub(crate) use batch_draft::Qwen4BatchDraftScratch;
 
 use load::{compute_session_bytes_for, compute_session_peak};
 use state::{CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches};
@@ -1141,8 +1144,7 @@ impl Qwen4ExpGraphExec {
     }
 
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.dflash2.is_some()
-            || self.acquire_reserve.is_some()
+        if self.acquire_reserve.is_some()
             || self.expert_cache.is_some()
             || self.loop_sidecar.is_some()
             || self.embed_paged.is_some()
@@ -1341,6 +1343,18 @@ impl Qwen4ExpGraphExec {
                 DFlash2State::new_with_slots(ctx, &df.config, slots, slots)
             })
             .transpose()?;
+        let dflash2_full_layers = self
+            .dflash2
+            .as_ref()
+            .map(|df| {
+                df.config
+                    .layer_sliding_window
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(l, win)| win.is_none().then_some(l))
+                    .collect()
+            })
+            .unwrap_or_default();
         let hybrid = match (&self.dflash2, &self.mtp) {
             (Some(df), Some(_)) => Some(HybridDrafter::new(df.config.sliding_window)),
             _ => None,
@@ -1358,6 +1372,7 @@ impl Qwen4ExpGraphExec {
             ple,
             mtp,
             dflash2,
+            dflash2_full_layers,
             hybrid,
             last_draft_dflash2: starts_dflash2,
             last_verified_dflash2: starts_dflash2,

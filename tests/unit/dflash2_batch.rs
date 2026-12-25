@@ -1,0 +1,586 @@
+use super::*;
+use crate::engine::proposals::VerifyCost;
+use crate::serve::batch::verify::{Policy, trim_batch_proposals_to_spare};
+
+#[test]
+fn batch_verify_cost_preserves_solo_and_scales_for_batch() {
+    let base = VerifyCost::DEFAULT;
+    let solo = batch_verify_cost(base, 1);
+    assert_eq!(solo.first, base.first);
+    assert_eq!(solo.marginal, base.marginal);
+
+    let b2 = batch_verify_cost(base, 2);
+    let b4 = batch_verify_cost(base, 4);
+    assert!(b2.first > 1.0 && b2.first < base.first);
+    assert!(b2.marginal > 0.0 && b2.marginal < base.marginal);
+    assert!(b4.first > 1.0 && b4.first < b2.first);
+    assert!(b4.marginal > 0.0 && b4.marginal < b2.marginal);
+}
+
+#[test]
+fn apply_batched_dflash2_budget_shifts_rows_toward_high_confidence_sessions() {
+    let proposals = vec![
+        // High-confidence boilerplate stream.
+        DFlash2BatchProposal {
+            tokens: vec![10, 11, 12, 13, 14, 15, 16],
+            probs: vec![0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93],
+        },
+        // High-entropy creative stream.
+        DFlash2BatchProposal {
+            tokens: vec![20, 21, 22, 23, 24, 25, 26],
+            probs: vec![0.15, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05],
+        },
+        // Medium-confidence stream that drops off after 2 tokens.
+        DFlash2BatchProposal {
+            tokens: vec![30, 31, 32, 33, 34, 35, 36],
+            probs: vec![0.96, 0.92, 0.20, 0.15, 0.10, 0.10, 0.10],
+        },
+        // Very low confidence stream.
+        DFlash2BatchProposal {
+            tokens: vec![40, 41, 42, 43, 44, 45, 46],
+            probs: vec![0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05],
+        },
+    ];
+    let caps = [7, 7, 7, 7];
+    let (tokens, alloc) = apply_batched_dflash2_budget(
+        &proposals,
+        &caps,
+        12,
+        4,
+        Some(VerifyCost::DEFAULT),
+    );
+
+    let total: usize = alloc.iter().sum();
+    assert!(total <= 12, "allocated {total} exceeds spare=12");
+    assert!(
+        alloc[0] > alloc[2] && alloc[2] > alloc[1] && alloc[1] == 0 && alloc[3] == 0,
+        "expected skewed allocation favoring high-confidence sessions, got {alloc:?}"
+    );
+    for (toks, (prop, &k)) in tokens.iter().zip(proposals.iter().zip(&alloc)) {
+        assert_eq!(toks.len(), k);
+        assert_eq!(toks.as_slice(), &prop.tokens[..k]);
+    }
+}
+
+#[test]
+fn apply_batched_dflash2_budget_handles_ungated_and_nonfinite_probs() {
+    let proposals = vec![
+        DFlash2BatchProposal {
+            tokens: vec![1, 2, 3, 4],
+            probs: vec![0.9, 0.8, f32::NAN, 0.9],
+        },
+        DFlash2BatchProposal {
+            tokens: vec![5, 6, 7, 8],
+            probs: vec![0.7, 0.6, 0.5, 0.4],
+        },
+    ];
+    let caps = [4, 3];
+    let (tokens, alloc) = apply_batched_dflash2_budget(&proposals, &caps, 4, 2, None);
+    assert_eq!(alloc.iter().sum::<usize>(), 4);
+    assert!(alloc[0] <= 2, "NaN probability at index 2 must stop allocation");
+    assert!(alloc[1] <= 3);
+    assert_eq!(tokens[0].len(), alloc[0]);
+    assert_eq!(tokens[1].len(), alloc[1]);
+}
+
+#[test]
+fn apply_batched_dflash2_budget_respects_mixed_spare_and_full_batch_width() {
+    // Simulates a B = 4 packed batch where 1 session already consumed 6 copy
+    // rows (leaving `spare = 6`) and 1 session has `left == 1`, so only 2
+    // neural sessions draft. The allocator must stay within `spare = 6` and
+    // preserve the highest-confidence stream rather than over-allocating and
+    // relying on index-order trimming.
+    let proposals = vec![
+        DFlash2BatchProposal {
+            tokens: vec![1, 2, 3, 4, 5, 6],
+            probs: vec![0.99, 0.98, 0.97, 0.96, 0.95, 0.94],
+        },
+        DFlash2BatchProposal {
+            tokens: vec![10, 11, 12, 13, 14, 15],
+            probs: vec![0.60, 0.55, 0.50, 0.45, 0.40, 0.35],
+        },
+    ];
+    let caps = [6, 6];
+    let (tokens, alloc) = apply_batched_dflash2_budget(
+        &proposals,
+        &caps,
+        6,
+        4,
+        Some(VerifyCost::DEFAULT),
+    );
+    let total: usize = alloc.iter().sum();
+    assert!(total <= 6, "allocated {total} exceeds remaining spare=6");
+    assert!(
+        alloc[0] > alloc[1],
+        "higher-confidence stream should receive the bulk of remaining spare: {alloc:?}"
+    );
+    assert_eq!(tokens[0].len(), alloc[0]);
+    assert_eq!(tokens[1].len(), alloc[1]);
+}
+
+#[test]
+fn serve_batch_verify_policy_respects_overrides_and_auto_dflash2() {
+    // Explicit overrides always win.
+    let off = Policy::select(None, "0", true, true);
+    assert!(!off.uses_neural(true));
+    assert!(!off.uses_neural(false));
+
+    let copy = Policy::select(None, "copy", true, true);
+    assert!(!copy.uses_neural(true));
+    assert!(!copy.uses_neural(false));
+
+    let forced = Policy::select(None, "neural", true, true);
+    assert!(forced.uses_neural(false));
+    assert!(forced.uses_neural(true));
+
+    // Unset mode auto-enables neural only when a DFlash2 batch drafter is ready.
+    let default_pol = Policy::select(None, "", true, true);
+    assert!(!default_pol.uses_neural(false));
+    assert!(default_pol.uses_neural(true));
+
+    // Explicit `--mtp-drafts 0` keeps neural disabled even if DFlash2 flag is passed.
+    let zero = Policy::select(Some(0), "", true, true);
+    assert!(!zero.uses_neural(true));
+}
+
+#[test]
+fn trim_batch_proposals_to_spare_enforces_caps_and_total_budget() {
+    let mut proposals =
+        vec![vec![1, 2, 3, 4, 5, 6], vec![10, 11, 12], vec![20, 21, 22, 23, 24]];
+    trim_batch_proposals_to_spare(&mut proposals, &[5, 2, 5], 8);
+    assert!(proposals[0].len() <= 5);
+    assert!(proposals[1].len() <= 2);
+    assert!(proposals[2].len() <= 5);
+    let total: usize = proposals.iter().map(Vec::len).sum();
+    assert_eq!(total, 8);
+    assert_eq!(proposals[1], vec![10, 11]);
+}
+
+#[cfg(target_os = "linux")]
+mod gpu_tests {
+    use super::*;
+    use crate::dflash2::{
+        DFlash2Config, DFlash2ConvWeights, DFlash2LayerWeights, DFlash2Scratch,
+        DFlash2SelectorWeights, DFlash2State, DFlash2Weights, SoftcapMode,
+        ring_slots_for_window,
+    };
+    use crate::kernels::qwen_gguf::QWeight;
+    use crate::kernels::sample::{DraftDists, SamplingParams};
+    use crate::metal::MetalContext;
+    use crate::moe_ffn::embed_rows;
+    use crate::weights::{GgufLinear, LinearWeights};
+    use half::bf16;
+
+    struct SyntheticFixture {
+        ctx: MetalContext,
+        cfg: DFlash2Config,
+        weights: DFlash2Weights,
+        embed_tokens: LinearWeights,
+        lm_head: LinearWeights,
+        rng: std::cell::Cell<u64>,
+    }
+
+    impl SyntheticFixture {
+        fn new(is_causal: bool, with_conv_and_selector: bool) -> Result<Self> {
+            let ctx = MetalContext::new()?;
+            let (h, nq, nkv, hd, ff, vocab, window) =
+                (128usize, 2, 1, 128, 256, 256, 512);
+            let ring_slots = ring_slots_for_window(window)?;
+            let cfg = DFlash2Config {
+                is_v2: with_conv_and_selector,
+                hidden_size: h,
+                vocab_size: vocab,
+                valid_vocab_size: vocab,
+                num_hidden_layers: 2,
+                intermediate_size: ff,
+                num_attention_heads: nq,
+                num_key_value_heads: nkv,
+                head_dim: hd,
+                rms_norm_eps: 1e-6,
+                is_causal,
+                layer_is_causal: vec![is_causal; 2],
+                layer_sliding_window: vec![Some(window); 2],
+                sliding_window: window,
+                ring_slots,
+                rope_theta: 10_000.0,
+                block_size: 8,
+                target_layer_ids: vec![0, 1],
+                mask_token_id: 255,
+                conv_kernel_size: if with_conv_and_selector { 2 } else { 0 },
+                conv_group_size: if with_conv_and_selector { 16 } else { 0 },
+                selector_rank: if with_conv_and_selector { 64 } else { 0 },
+                selector_top_k: 16,
+                output_multiplier: 1.0,
+                final_logit_softcapping: 0.0,
+                softcap_mode: SoftcapMode::BeforeCorrection,
+            };
+
+            let rng = std::cell::Cell::new(0x1234_5678_9abc_def0u64);
+            let next_bf16 = || -> u16 {
+                let next = rng
+                    .get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng.set(next);
+                let f = (((next >> 33) as u32) as f32 / (u32::MAX as f32)) * 0.4 - 0.2;
+                bf16::from_f32(f).to_bits()
+            };
+            let make_bf16 = |shape: &[usize]| -> Result<Tensor> {
+                let n: usize = shape.iter().product();
+                let data: Vec<u16> = (0..n).map(|_| next_bf16()).collect();
+                Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&data),
+                    shape,
+                    DType::BF16,
+                )
+            };
+            let make_lin = |rows: usize, cols: usize| -> Result<LinearWeights> {
+                let data: Vec<u16> = (0..rows * cols).map(|_| next_bf16()).collect();
+                let qw = QWeight::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&data),
+                    crate::gguf::GgmlType::Bf16,
+                    cols,
+                    rows,
+                )?;
+                Ok(LinearWeights::Gguf(GgufLinear { parts: vec![qw] }))
+            };
+
+            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+            for _ in 0..cfg.num_hidden_layers {
+                let (attention_conv, mlp_conv) = if with_conv_and_selector {
+                    (
+                        Some(DFlash2ConvWeights {
+                            base_kernel: make_bf16(&[2, cfg.conv_kernel_size, h])?,
+                            kernel_projection: make_lin(cfg.conv_proj_out(), h)?,
+                        }),
+                        Some(DFlash2ConvWeights {
+                            base_kernel: make_bf16(&[2, cfg.conv_kernel_size, h])?,
+                            kernel_projection: make_lin(cfg.conv_proj_out(), h)?,
+                        }),
+                    )
+                } else {
+                    (None, None)
+                };
+                layers.push(DFlash2LayerWeights {
+                    input_layernorm: make_bf16(&[h])?,
+                    post_attention_layernorm: make_bf16(&[h])?,
+                    q_norm: make_bf16(&[hd])?,
+                    k_norm: make_bf16(&[hd])?,
+                    q_proj: make_lin(nq * hd, h)?,
+                    k_proj: make_lin(nkv * hd, h)?,
+                    v_proj: make_lin(nkv * hd, h)?,
+                    o_proj: make_lin(h, nq * hd)?,
+                    gate_proj: make_lin(ff, h)?,
+                    up_proj: make_lin(ff, h)?,
+                    down_proj: make_lin(h, ff)?,
+                    attention_conv,
+                    mlp_conv,
+                });
+            }
+            let selector = if with_conv_and_selector {
+                Some(DFlash2SelectorWeights {
+                    hidden_projection: make_lin(cfg.selector_rank, h)?,
+                    predecessor_codebook: make_bf16(&[vocab, cfg.selector_rank])?,
+                    successor_codebook: make_bf16(&[vocab, cfg.selector_rank])?,
+                })
+            } else {
+                None
+            };
+            let weights = DFlash2Weights {
+                verify_cost: None,
+                hybrid_path: None,
+                config: cfg.clone(),
+                fc: make_lin(h, cfg.target_layer_ids.len() * h)?,
+                hidden_norm: make_bf16(&[h])?,
+                layers,
+                norm: make_bf16(&[h])?,
+                selector,
+                buffers: Vec::new(),
+                bytes: 0,
+            };
+            let embed_tokens = make_lin(vocab, h)?;
+            let lm_head = make_lin(vocab, h)?;
+            Ok(Self { ctx, cfg, weights, embed_tokens, lm_head, rng })
+        }
+
+        fn random_bf16(&self, shape: &[usize]) -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let mut data = Vec::with_capacity(n);
+            for _ in 0..n {
+                let next = self
+                    .rng
+                    .get()
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.rng.set(next);
+                let f = (((next >> 33) as u32) as f32 / (u32::MAX as f32)) * 0.5 - 0.25;
+                data.push(bf16::from_f32(f).to_bits());
+            }
+            Tensor::from_bytes(
+                &self.ctx,
+                bytemuck::cast_slice(&data),
+                shape,
+                DType::BF16,
+            )
+        }
+
+        fn make_populated_state(
+            &self,
+            pos: usize,
+            rope_delta: i64,
+        ) -> Result<DFlash2State> {
+            let state = DFlash2State::new(&self.ctx, &self.cfg)?;
+            let sc =
+                DFlash2Scratch::new(&self.ctx, &self.cfg, self.cfg.block_size, None)?;
+            let dequant = Tensor::zeros(
+                &self.ctx,
+                &[self.cfg.dequant_scratch_elems(pos.max(1))],
+                DType::BF16,
+            )?;
+            let k_taps = self.cfg.target_layer_ids.len();
+            let fill_rows = pos.min(self.cfg.sliding_window);
+            let start_pos = pos - fill_rows;
+            if fill_rows > 0 {
+                let aux =
+                    self.random_bf16(&[fill_rows, k_taps * self.cfg.hidden_size])?;
+                let pass = self.ctx.begin()?;
+                self.weights.materialize_ctx(
+                    &self.ctx, &pass, &state, &sc, &aux, fill_rows, fill_rows,
+                    start_pos, rope_delta, &dequant,
+                )?;
+                pass.commit_wait()?;
+            }
+            Ok(state)
+        }
+
+        fn run_single(
+            &self,
+            state: &DFlash2State,
+            pos: usize,
+            rope_delta: i64,
+            first: u32,
+            drafts: usize,
+            params: SamplingParams,
+        ) -> Result<DFlash2BatchProposal> {
+            let sc =
+                DFlash2Scratch::new(&self.ctx, &self.cfg, self.cfg.block_size, None)?;
+            let dequant = Tensor::zeros(
+                &self.ctx,
+                &[self.cfg.dequant_scratch_elems(self.cfg.block_size)],
+                DType::BF16,
+            )?;
+            let out_tokens = Tensor::zeros(&self.ctx, &[drafts], DType::U32)?;
+            let out_probs = Tensor::zeros(&self.ctx, &[drafts], DType::F32)?;
+            let dists = DraftDists::new(&self.ctx, self.cfg.max_drafts())?;
+            let block_len = self.cfg.attn_block_len(drafts);
+            let mut ids = vec![self.cfg.mask_token_id; block_len];
+            ids[0] = first;
+            let ids_view = sc.block_ids.view(0, &[block_len])?;
+            ids_view.write_bytes(bytemuck::cast_slice(&ids))?;
+
+            let pass = self.ctx.begin_concurrent()?;
+            let x_view = sc.x.view(0, &[block_len, self.cfg.hidden_size])?;
+            embed_rows(&self.ctx, &pass, &self.embed_tokens, &ids_view, &x_view)?;
+            pass.level_barrier(&[&x_view])?;
+            let step = state.next_rng_step(drafts);
+            self.weights.encode_draft_block(
+                &self.ctx,
+                &pass,
+                state,
+                &sc,
+                &self.lm_head,
+                true,
+                &sc.block_ids,
+                Pos::host(pos),
+                rope_delta,
+                drafts,
+                &params,
+                step,
+                &out_tokens,
+                &out_probs,
+                &dists,
+                &dequant,
+            )?;
+            pass.end()?.commit()?.wait_polled()?;
+            Ok(DFlash2BatchProposal {
+                tokens: out_tokens.to_u32()?,
+                probs: out_probs.to_f32()?,
+            })
+        }
+    }
+
+    #[test]
+    fn batched_dflash2_matches_single_request_bit_for_bit_b2_and_b4() -> Result<()> {
+        for is_causal in [true, false] {
+            let fx = SyntheticFixture::new(is_causal, true)?;
+            let params = SamplingParams::greedy();
+
+            // Test both B = 2 and B = 4 with diverse positions (including
+            // short context, split-K >= 256, and ring wrap > 544) and
+            // distinct per-session rope_deltas.
+            type SessionSpec = (usize, i64, u32, usize);
+            let cases: &[(&[SessionSpec], &str)] = &[
+                (&[(7, 0, 12, 3), (300, -2, 77, 3)], "B=2 equal drafts=3"),
+                (&[(9, 0, 5, 7), (560, 1, 99, 5)], "B=2 wrap + mixed drafts"),
+                (
+                    &[(5, 0, 11, 3), (42, -1, 33, 3), (280, 0, 55, 3), (570, 2, 88, 2)],
+                    "B=4 mixed pos/rope_delta/drafts",
+                ),
+                (
+                    &[(8, 0, 15, 5), (50, 0, 44, 5), (275, -1, 66, 5), (555, 1, 91, 5)],
+                    "B=4 wide total_pred=20 chunked lm_head",
+                ),
+            ];
+
+            for &(sessions, label) in cases {
+                let batch = sessions.len();
+                let states: Vec<DFlash2State> = sessions
+                    .iter()
+                    .map(|&(pos, delta, _, _)| fx.make_populated_state(pos, delta))
+                    .collect::<Result<_>>()?;
+
+                // Single-request golden reference.
+                let mut expected = Vec::with_capacity(batch);
+                for (st, &(pos, delta, first, drafts)) in states.iter().zip(sessions) {
+                    st.reset_rng();
+                    expected
+                        .push(fx.run_single(st, pos, delta, first, drafts, params)?);
+                }
+
+                // Reset RNG counters and run ONE shared batched GPU pass.
+                for st in &states {
+                    st.reset_rng();
+                }
+                let batch_sc =
+                    DFlash2BatchScratch::new(&fx.ctx, &fx.cfg, batch, None, false)?;
+                let dists: Vec<DraftDists> = (0..batch)
+                    .map(|_| DraftDists::new(&fx.ctx, fx.cfg.max_drafts()))
+                    .collect::<Result<_>>()?;
+                let reqs: Vec<DFlash2BatchRequest<'_>> = states
+                    .iter()
+                    .zip(sessions.iter())
+                    .zip(dists.iter())
+                    .map(|((st, &(pos, delta, first, drafts)), d)| {
+                        DFlash2BatchRequest {
+                            state: st,
+                            pos,
+                            rope_delta: delta,
+                            first,
+                            drafts,
+                            params,
+                            wide_head: true,
+                            dists: d,
+                        }
+                    })
+                    .collect();
+
+                let actual = run_dflash2_draft_batch(
+                    &fx.weights,
+                    &fx.ctx,
+                    &fx.lm_head,
+                    &batch_sc,
+                    &batch_sc.dequant,
+                    &reqs,
+                    |pass, ids, x| embed_rows(&fx.ctx, pass, &fx.embed_tokens, ids, x),
+                )?;
+
+                let block_len = sessions
+                    .iter()
+                    .map(|&(_, _, _, d)| fx.cfg.attn_block_len(d))
+                    .max()
+                    .unwrap_or(0);
+                let total_rows = batch * block_len;
+                assert_eq!(actual.len(), expected.len());
+                for (bi, (got, exp)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        got.tokens, exp.tokens,
+                        "token mismatch (is_causal={is_causal}, {label}, session {bi})"
+                    );
+                    if total_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT {
+                        let got_bits: Vec<u32> =
+                            got.probs.iter().map(|p| p.to_bits()).collect();
+                        let exp_bits: Vec<u32> =
+                            exp.probs.iter().map(|p| p.to_bits()).collect();
+                        assert_eq!(
+                            got_bits, exp_bits,
+                            "prob bit mismatch (is_causal={is_causal}, {label}, session {bi}): got {:?} vs exp {:?}",
+                            got.probs, exp.probs
+                        );
+                    } else {
+                        for (j, (&gp, &ep)) in
+                            got.probs.iter().zip(&exp.probs).enumerate()
+                        {
+                            assert!(
+                                (gp - ep).abs() <= 1e-4,
+                                "prob mismatch > 1e-4 (is_causal={is_causal}, {label}, session {bi}, pos {j}): got {gp} vs exp {ep}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_dflash2_isolates_per_session_kv_rings() -> Result<()> {
+        let fx = SyntheticFixture::new(true, true)?;
+        let params = SamplingParams::greedy();
+        let mut states = vec![
+            fx.make_populated_state(24, 0)?,
+            fx.make_populated_state(48, 0)?,
+            fx.make_populated_state(12, 0)?,
+            fx.make_populated_state(300, 0)?,
+        ];
+        let batch_sc = DFlash2BatchScratch::new(&fx.ctx, &fx.cfg, 4, None, false)?;
+        let dists: Vec<DraftDists> = (0..4)
+            .map(|_| DraftDists::new(&fx.ctx, fx.cfg.max_drafts()))
+            .collect::<Result<_>>()?;
+        let anchors = [10u32, 20, 30, 40];
+        let positions = [24usize, 48, 12, 300];
+
+        let run_once = |sts: &[DFlash2State]| -> Result<Vec<DFlash2BatchProposal>> {
+            for st in sts {
+                st.reset_rng();
+            }
+            let reqs: Vec<DFlash2BatchRequest<'_>> = (0..4)
+                .map(|i| DFlash2BatchRequest {
+                    state: &sts[i],
+                    pos: positions[i],
+                    rope_delta: 0,
+                    first: anchors[i],
+                    drafts: 4,
+                    params,
+                    wide_head: true,
+                    dists: &dists[i],
+                })
+                .collect();
+            run_dflash2_draft_batch(
+                &fx.weights,
+                &fx.ctx,
+                &fx.lm_head,
+                &batch_sc,
+                &batch_sc.dequant,
+                &reqs,
+                |pass, ids, x| embed_rows(&fx.ctx, pass, &fx.embed_tokens, ids, x),
+            )
+        };
+
+        let before = run_once(&states)?;
+        // Replace session 0's KV ring with completely different data.
+        states[0] = fx.make_populated_state(24, 0)?;
+        let after = run_once(&states)?;
+
+        // Sessions 1..4 must be bit-for-bit unaffected by session 0's ring change.
+        for i in 1..4 {
+            assert_eq!(before[i].tokens, after[i].tokens, "session {i} tokens leaked");
+            let b_bits: Vec<u32> =
+                before[i].probs.iter().map(|p| p.to_bits()).collect();
+            let a_bits: Vec<u32> = after[i].probs.iter().map(|p| p.to_bits()).collect();
+            assert_eq!(b_bits, a_bits, "session {i} probs leaked");
+        }
+        Ok(())
+    }
+}

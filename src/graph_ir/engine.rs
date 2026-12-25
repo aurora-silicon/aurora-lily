@@ -50,8 +50,8 @@ use crate::graph_ir::mistral5_exec::{
 };
 use crate::graph_ir::presets;
 use crate::graph_ir::qwen4exp_exec::{
-    Qwen4ExpGraphBatchScratch, Qwen4ExpGraphExec, Qwen4ExpGraphSnapshot,
-    Qwen4ExpGraphState,
+    Qwen4BatchDraftScratch, Qwen4ExpGraphBatchScratch, Qwen4ExpGraphExec,
+    Qwen4ExpGraphSnapshot, Qwen4ExpGraphState,
 };
 use crate::graph_ir::runner::{
     ExecScratch, GenericMtpSnapshot, GraphLoadOptions, GraphSpecScratch,
@@ -956,6 +956,7 @@ enum GraphScratchInner {
 /// Reusable per-engine buffers and sampler state for [`GraphModel`].
 pub struct GraphScratch {
     inner: GraphScratchInner,
+    qwen4_batch_draft: Option<Box<Qwen4BatchDraftScratch>>,
 }
 
 impl GraphScratch {
@@ -2382,7 +2383,18 @@ impl rows::DeviceGraph for GraphModel {
             }
             (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
                 let runs = collect_runs!(Qwen4Exp, |st, r| (st, r.offset, r.len));
-                exec.encode_batch_runs(ctx, b, runs, layout.len(), ids)
+                if exec.has_dflash2() {
+                    exec.encode_batch_runs_dflash2(
+                        ctx,
+                        b,
+                        runs,
+                        layout.len(),
+                        ids,
+                        None,
+                    )
+                } else {
+                    exec.encode_batch_runs(ctx, b, runs, layout.len(), ids)
+                }
             }
             (GraphBackend::Inkling2(exec), GraphScratchInner::Inkling2(b)) => {
                 let sessions = matches!(layout, rows::Layout::Sessions(_));
@@ -2535,6 +2547,9 @@ impl Scheduling for GraphModel {
             (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
                 exec.max_verify_batch_rows(&b.scratch)
             }
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                exec.max_verify_batch_rows(b, sc.qwen4_batch_draft.as_deref())
+            }
             #[cfg(target_os = "linux")]
             (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
                 exec.max_verify_batch_rows(&b.scratch)
@@ -2568,6 +2583,9 @@ impl Scheduling for GraphModel {
             (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
                 exec.verify_rows_at(&b.scratch, end)
             }
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                exec.verify_rows_at(b, sc.qwen4_batch_draft.as_deref(), end)
+            }
             #[cfg(target_os = "linux")]
             (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
                 exec.verify_rows_at(&b.scratch, end)
@@ -2582,6 +2600,7 @@ impl Scheduling for GraphModel {
             GraphBackend::Gemma4(exec) => exec.max_verify_block_drafts(),
             GraphBackend::Glimmer(exec) => exec.max_verify_block_drafts(),
             GraphBackend::Ds4(exec) => exec.max_verify_block_drafts(),
+            GraphBackend::Qwen4Exp(exec) => exec.max_verify_block_drafts(),
             #[cfg(target_os = "linux")]
             GraphBackend::Mistral5(exec) => exec.max_verify_block_drafts(),
             _ => usize::MAX,
@@ -2845,6 +2864,29 @@ impl Scheduling for GraphModel {
                     .collect::<Result<_>>()?;
                 exec.verify_batch_runs(ctx, b, &runs)
             }
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                let mut inner: Vec<VerifyBlock<'_, Qwen4ExpGraphState>> = blocks
+                    .iter_mut()
+                    .map(|blk| match &mut blk.row.state.inner {
+                        GraphStateInner::Qwen4Exp(st) => Ok(VerifyBlock {
+                            row: BatchRow {
+                                state: &mut **st,
+                                token: blk.row.token,
+                                draw: blk.row.draw,
+                                slot: blk.row.slot,
+                            },
+                            drafts: blk.drafts,
+                        }),
+                        _ => bail!("graph_ir verify_batch state backend mismatch"),
+                    })
+                    .collect::<Result<_>>()?;
+                exec.verify_batch(
+                    ctx,
+                    b,
+                    sc.qwen4_batch_draft.as_deref_mut(),
+                    &mut inner,
+                )
+            }
             #[cfg(target_os = "linux")]
             (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
                 let runs: Vec<(&Mistral5GraphState, usize, u32, &[u32], Draw<'_>)> =
@@ -2969,8 +3011,38 @@ impl Scheduling for GraphModel {
                     kept,
                 )
             }
+            (GraphBackend::Qwen4Exp(exec), _, _) => {
+                let GraphScratchInner::Qwen4Exp(b) = &mut sc.inner else {
+                    bail!("graph_ir finish_verify_block scratch backend mismatch");
+                };
+                let GraphStateInner::Qwen4Exp(st) = &mut block.row.state.inner else {
+                    bail!("graph_ir finish_verify_block state backend mismatch");
+                };
+                let mut inner = VerifyBlock {
+                    row: BatchRow {
+                        state: &mut **st,
+                        token: block.row.token,
+                        draw: block.row.draw,
+                        slot: block.row.slot,
+                    },
+                    drafts: block.drafts,
+                };
+                exec.finish_verify_block(
+                    ctx,
+                    b,
+                    sc.qwen4_batch_draft.as_deref_mut(),
+                    &mut inner,
+                    offset,
+                    draws,
+                    kept,
+                )
+            }
             _ => bail!("this graph_ir model cannot finish a packed verification"),
         }
+    }
+
+    fn has_neural_batch_drafter(&self) -> bool {
+        matches!(&self.backend, GraphBackend::Qwen4Exp(exec) if exec.has_dflash2())
     }
 
     fn draft_initial_batch(
@@ -2979,26 +3051,90 @@ impl Scheduling for GraphModel {
         scratch: &mut GraphScratch,
         requests: &mut [DraftRequest<'_, GraphState>],
     ) -> Result<Option<Vec<Vec<u32>>>> {
-        if let (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(batch)) =
-            (&self.backend, &mut scratch.inner)
-        {
-            let mut inner: Vec<DraftRequest<'_, GlimmerGraphState>> = requests
-                .iter_mut()
-                .map(|r| match &mut r.state.inner {
-                    GraphStateInner::Glimmer(st) => Ok(DraftRequest {
-                        state: &mut **st,
-                        slot: r.slot,
-                        first: r.first,
-                        drafts: r.drafts,
-                        params: r.params,
-                        step0: r.step0,
-                    }),
-                    _ => bail!("graph_ir draft_initial_batch state backend mismatch"),
-                })
-                .collect::<Result<_>>()?;
-            return exec.draft_initial_batch(ctx, batch, &mut inner);
+        match (&self.backend, &mut scratch.inner) {
+            (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(batch)) => {
+                let mut inner: Vec<DraftRequest<'_, GlimmerGraphState>> = requests
+                    .iter_mut()
+                    .map(|r| match &mut r.state.inner {
+                        GraphStateInner::Glimmer(st) => Ok(DraftRequest {
+                            state: &mut **st,
+                            slot: r.slot,
+                            first: r.first,
+                            drafts: r.drafts,
+                            params: r.params,
+                            step0: r.step0,
+                        }),
+                        _ => {
+                            bail!("graph_ir draft_initial_batch state backend mismatch")
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                exec.draft_initial_batch(ctx, batch, &mut inner)
+            }
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                let mut inner: Vec<DraftRequest<'_, Qwen4ExpGraphState>> = requests
+                    .iter_mut()
+                    .map(|r| match &mut r.state.inner {
+                        GraphStateInner::Qwen4Exp(st) => Ok(DraftRequest {
+                            state: &mut **st,
+                            slot: r.slot,
+                            first: r.first,
+                            drafts: r.drafts,
+                            params: r.params,
+                            step0: r.step0,
+                        }),
+                        _ => {
+                            bail!("graph_ir draft_initial_batch state backend mismatch")
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                exec.draft_initial_batch(
+                    ctx,
+                    b,
+                    scratch.qwen4_batch_draft.as_deref_mut(),
+                    &mut inner,
+                )
+            }
+            _ => Ok(None),
         }
-        Ok(None)
+    }
+
+    fn draft_initial_batch_budgeted(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut GraphScratch,
+        requests: &mut [DraftRequest<'_, GraphState>],
+        spare: usize,
+        batch_width: usize,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        match (&self.backend, &mut scratch.inner) {
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                let mut inner: Vec<DraftRequest<'_, Qwen4ExpGraphState>> = requests
+                    .iter_mut()
+                    .map(|r| match &mut r.state.inner {
+                        GraphStateInner::Qwen4Exp(st) => Ok(DraftRequest {
+                            state: &mut **st,
+                            slot: r.slot,
+                            first: r.first,
+                            drafts: r.drafts,
+                            params: r.params,
+                            step0: r.step0,
+                        }),
+                        _ => {
+                            bail!("graph_ir draft_initial_batch state backend mismatch")
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                exec.draft_initial_batch_with_budget(
+                    ctx,
+                    b,
+                    scratch.qwen4_batch_draft.as_deref_mut(),
+                    &mut inner,
+                    Some((spare, batch_width)),
+                )
+            }
+            _ => self.draft_initial_batch(ctx, scratch, requests),
+        }
     }
 
     fn supports_rows_parking(&self) -> bool {
@@ -3050,7 +3186,10 @@ impl Scheduling for GraphModel {
                     let mut staged: Vec<(&mut Qwen4ExpGraphState, u32)> = rows
                         .iter_mut()
                         .map(|r| match &mut r.state.inner {
-                            GraphStateInner::Qwen4Exp(qs) => Ok((&mut **qs, r.token)),
+                            GraphStateInner::Qwen4Exp(qs) => {
+                                qs.ensure_dflash2_full_capacity(ctx, qs.pos + 1)?;
+                                Ok((&mut **qs, r.token))
+                            }
                             _ => bail!("graph_ir commit_rows state backend mismatch"),
                         })
                         .collect::<Result<_>>()?;
@@ -3070,8 +3209,18 @@ impl Scheduling for GraphModel {
                     }
                     let io = b.buffers();
                     let ids_view = io.tokens.view(0, &[rows.len()])?;
-                    let pass =
-                        exec.encode_batch_runs(ctx, b, runs, rows.len(), &ids_view)?;
+                    let pass = if exec.has_dflash2() {
+                        exec.encode_batch_runs_dflash2(
+                            ctx,
+                            b,
+                            runs,
+                            rows.len(),
+                            &ids_view,
+                            None,
+                        )?
+                    } else {
+                        exec.encode_batch_runs(ctx, b, runs, rows.len(), &ids_view)?
+                    };
                     rows::sample(ctx, &pass, rows, io.logits, io.draws, |slot| {
                         b.sampler_at(slot)
                     })?;
@@ -3104,8 +3253,15 @@ impl Scheduling for GraphModel {
                     crate::engine::batch::validate(
                         rows,
                         self.max_batch_rows(),
-                        |_, st| match &st.inner {
-                            GraphStateInner::Qwen4Exp(_) => Ok(()),
+                        |r, st| match &st.inner {
+                            GraphStateInner::Qwen4Exp(qs) => {
+                                ensure!(
+                                    qs.pos < qs.capacity(),
+                                    "row {r}: parked decode step past state capacity {}",
+                                    qs.capacity()
+                                );
+                                Ok(())
+                            }
                             _ => bail!("graph_ir park_rows state backend mismatch"),
                         },
                     )?;
@@ -3123,14 +3279,25 @@ impl Scheduling for GraphModel {
                     let ids_buf = if input == 0 { io.draws } else { io.tokens };
                     let draws_buf = if output == 0 { io.draws } else { io.tokens };
                     let ids_view = ids_buf.view(0, &[rows.len()])?;
-                    let pass = exec.encode_batch_runs_parked(
-                        ctx,
-                        b,
-                        runs,
-                        rows.len(),
-                        &ids_view,
-                        value,
-                    )?;
+                    let pass = if exec.has_dflash2() {
+                        exec.encode_batch_runs_dflash2(
+                            ctx,
+                            b,
+                            runs,
+                            rows.len(),
+                            &ids_view,
+                            value,
+                        )?
+                    } else {
+                        exec.encode_batch_runs_parked(
+                            ctx,
+                            b,
+                            runs,
+                            rows.len(),
+                            &ids_view,
+                            value,
+                        )?
+                    };
                     rows::sample(ctx, &pass, rows, io.logits, draws_buf, |slot| {
                         b.sampler_at(slot)
                     })?;
@@ -4190,7 +4357,11 @@ impl LanguageModel for GraphModel {
                 GraphScratchInner::Mistral5(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }
         };
-        Ok(GraphScratch { inner })
+        let qwen4_batch_draft = match &self.backend {
+            GraphBackend::Qwen4Exp(exec) => exec.new_batch_draft_scratch(ctx)?,
+            _ => None,
+        };
+        Ok(GraphScratch { inner, qwen4_batch_draft })
     }
 
     fn prepare_step_inputs(
