@@ -52,19 +52,23 @@ pub(super) fn host_rollback(
 pub(super) fn read_recurrent(
     cfg: &Config,
     kv_format: KvFormat,
+    dflash2: Option<&crate::dflash2::DFlash2Config>,
     ctx: &MetalContext,
     r: &mut dyn Read,
 ) -> Result<Inkling2GraphSnapshot> {
     let pos = checkpoint::read_position(r, cfg.context_length)?;
     let bytes = snapshot_bytes_for_cfg(cfg, pos, kv_format);
     let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
+    let dflash2 = dflash2
+        .map(|df| crate::dflash2::DFlash2Snapshot::read(ctx, df, pos, r).map(Rc::new))
+        .transpose()?;
     expect_layout_end(r, "Inkling snapshot")?;
     Ok(Inkling2GraphSnapshot {
         pos,
         recurrent,
         dspark_f_rnn: None,
         dspark_pos: 0,
-        dflash2: None,
+        dflash2,
     })
 }
 
@@ -109,10 +113,14 @@ impl Inkling2GraphSnapshot {
     /// [`Inkling2GraphState::live_layout`].
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
         ensure!(
-            self.dspark_f_rnn.is_none() && self.dflash2.is_none(),
-            "Inkling assistant state cannot be persisted"
+            self.dspark_f_rnn.is_none(),
+            "Inkling DSpark state cannot be persisted"
         );
-        Ok(checkpoint::layout(self.pos, [&self.recurrent]))
+        let mut out = checkpoint::layout(self.pos, [&self.recurrent]);
+        if let Some(d) = &self.dflash2 {
+            out.extend(d.layout(self.pos));
+        }
+        Ok(out)
     }
 }
 
@@ -447,6 +455,10 @@ impl Inkling2GraphState {
         ctx: &MetalContext,
         snapshot: &Inkling2GraphSnapshot,
     ) -> Result<()> {
+        ensure!(
+            self.dflash2.is_some() == snapshot.dflash2.is_some(),
+            "only one of the session and its snapshot has a DFlash2 drafter"
+        );
         self.ensure_capacity(ctx, snapshot.pos)?;
         self.transfer_recurrent(
             ctx,
@@ -471,18 +483,18 @@ impl Inkling2GraphState {
         Ok(())
     }
 
-    /// Disk serialization layout of the live sliding-window rings and
-    /// short-conv histories.
+    /// Disk serialization layout of the live sliding-window rings, short-conv
+    /// histories and DFlash2 context rings.
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
-        ensure!(
-            self.dspark.is_none() && self.dflash2.is_none(),
-            "Inkling assistant state cannot be persisted"
-        );
+        ensure!(self.dspark.is_none(), "Inkling DSpark state cannot be persisted");
         let mut out = checkpoint::layout(self.pos, []);
         out.extend(
             self.recurrent_ranges(self.pos)
                 .map(|(t, start, n)| Segment::host(&t.contents()[start..start + n])),
         );
+        if let Some(d) = &self.dflash2 {
+            out.extend(d.layout(self.pos));
+        }
         Ok(out)
     }
 

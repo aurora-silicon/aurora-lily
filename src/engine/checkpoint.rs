@@ -18,6 +18,24 @@ pub(crate) fn file_generation(path: &Path) -> Result<String> {
     Ok(format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
+/// [`file_generation`] of every file under `dir` that defines a safetensors
+/// model: its configs and index, and its weights in one file or in shards.
+pub(crate) fn dir_generation(dir: &Path) -> Result<String> {
+    let mut files = std::fs::read_dir(dir)
+        .and_then(|entries| {
+            entries.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()
+        })
+        .with_context(|| format!("listing {}", dir.display()))?;
+    files.retain(|f| f.extension().is_some_and(|e| e == "json" || e == "safetensors"));
+    files.sort();
+    let mut id = String::new();
+    for file in &files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        id += &format!("{name}:{};", file_generation(file)?);
+    }
+    Ok(id)
+}
+
 /// The mapping, ANE load and GGUF sampling open the file independently.
 /// Never tag the old mapping with the identity of a later replacement.
 pub(crate) fn checkpoint_identity(

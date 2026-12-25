@@ -36,6 +36,8 @@ use anyhow::{Context as _, Result, ensure};
 use half::bf16;
 use serde::Deserialize;
 
+use crate::engine::cache::Ring;
+use crate::engine::{Segment, checkpoint};
 use crate::gguf::GgmlType;
 use crate::kernels::dflash2 as kd;
 use crate::kernels::elementwise::{add_bf16, silu_mul_bf16};
@@ -2569,9 +2571,57 @@ pub struct DFlash2State {
 pub struct DFlash2Snapshot {
     k_rings: Vec<Tensor>,
     v_rings: Vec<Tensor>,
+    rings: Vec<Ring>,
+}
+
+/// The rows a drafter resumed at `pos` can attend to, layer by layer, keys
+/// first: the disk order of its state.
+fn ring_layout(
+    k_rings: &[Tensor],
+    v_rings: &[Tensor],
+    rings: &[Ring],
+    pos: usize,
+) -> Vec<Segment> {
+    let mut out = Vec::new();
+    for ((k, v), &ring) in k_rings.iter().zip(v_rings).zip(rings) {
+        checkpoint::push_ring(&mut out, k, pos, ring);
+        checkpoint::push_ring(&mut out, v, pos, ring);
+    }
+    out
 }
 
 impl DFlash2Snapshot {
+    /// Disk layout of a snapshot taken at `pos` ([`DFlash2State::layout`]).
+    pub(crate) fn layout(&self, pos: usize) -> Vec<Segment> {
+        ring_layout(&self.k_rings, &self.v_rings, &self.rings, pos)
+    }
+
+    /// Reads what [`Self::layout`] wrote at `pos`. Every size comes from `cfg`.
+    pub(crate) fn read(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        pos: usize,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Self> {
+        let full_slots = full_ring_slots_for_tokens(pos)?.max(cfg.ring_slots);
+        let shape = [cfg.num_key_value_heads, cfg.head_dim];
+        let (mut k_rings, mut v_rings, mut rings) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for window in &cfg.layer_sliding_window {
+            let ring = match window {
+                Some(_) => Ring { window: cfg.sliding_window, slots: cfg.ring_slots },
+                None => Ring { window: full_slots, slots: full_slots },
+            };
+            for out in [&mut k_rings, &mut v_rings] {
+                let width = shape[0] * shape[1];
+                let t = checkpoint::read_ring(ctx, r, pos, ring, width, DType::BF16)?;
+                out.push(t.view(0, &[ring.slots, shape[0], shape[1]])?);
+            }
+            rings.push(ring);
+        }
+        Ok(Self { k_rings, v_rings, rings })
+    }
+
     pub fn bytes(&self) -> usize {
         self.k_rings.iter().chain(&self.v_rings).map(Tensor::byte_len).sum()
     }
@@ -2741,6 +2791,24 @@ impl DFlash2State {
         self.rng_counter.set(0);
     }
 
+    /// The live context window and capacity of each layer's ring.
+    fn rings(&self) -> Vec<Ring> {
+        self.layer_ring_slots
+            .iter()
+            .zip(&self.layer_is_full)
+            .map(|(&slots, &full)| Ring {
+                window: if full { slots } else { self.window },
+                slots,
+            })
+            .collect()
+    }
+
+    /// Disk layout of the live state at `pos`, the bytes a snapshot taken now
+    /// would write.
+    pub(crate) fn layout(&self, pos: usize) -> Vec<Segment> {
+        ring_layout(&self.k_rings, &self.v_rings, &self.rings(), pos)
+    }
+
     pub fn snapshot(&self, ctx: &MetalContext) -> Result<DFlash2Snapshot> {
         let mut k_rings = Vec::with_capacity(self.k_rings.len());
         let mut v_rings = Vec::with_capacity(self.v_rings.len());
@@ -2752,7 +2820,7 @@ impl DFlash2State {
             ctx,
             self.k_rings.iter().zip(&k_rings).chain(self.v_rings.iter().zip(&v_rings)),
         )?;
-        Ok(DFlash2Snapshot { k_rings, v_rings })
+        Ok(DFlash2Snapshot { k_rings, v_rings, rings: self.rings() })
     }
 
     pub fn restore(

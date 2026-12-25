@@ -989,3 +989,84 @@ fn materialize_runs_chunked_matches_unchunked_across_boundaries() -> Result<()> 
     }
     Ok(())
 }
+
+/// A session read back from disk has to draft from the same context rows as
+/// the one that was written, before and after the ring wraps.
+#[cfg(target_os = "linux")]
+#[test]
+fn dflash2_context_rows_survive_the_disk() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let window = 8;
+    let cfg = DFlash2Config {
+        hidden_size: 32,
+        num_hidden_layers: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: 2,
+        head_dim: 16,
+        intermediate_size: 32,
+        vocab_size: 256,
+        valid_vocab_size: 256,
+        rms_norm_eps: 1e-6,
+        rope_theta: 10_000.0,
+        sliding_window: window,
+        ring_slots: ring_slots_for_window(window)?,
+        is_causal: false,
+        layer_is_causal: vec![false, false],
+        layer_sliding_window: vec![Some(window), None],
+        is_v2: false,
+        block_size: 8,
+        target_layer_ids: vec![0],
+        mask_token_id: 1,
+        conv_kernel_size: 0,
+        conv_group_size: 0,
+        selector_rank: 0,
+        selector_top_k: 16,
+        output_multiplier: 1.0,
+        final_logit_softcapping: 0.0,
+        softcap_mode: SoftcapMode::BeforeCorrection,
+    };
+    let bytes_of = |layout: &[Segment]| -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        // SAFETY: the rings outlive the call and the GPU is idle on them.
+        unsafe { crate::engine::write_layout(layout, &mut out, None) }?;
+        Ok(out)
+    };
+    for pos in [3, cfg.ring_slots - 1, cfg.ring_slots + 5] {
+        let new_state = || DFlash2State::new_with_full_slots(&ctx, &cfg, 256);
+        let saved = new_state()?;
+        for (t, ring) in saved.k_rings.iter().chain(&saved.v_rings).enumerate() {
+            let rows: Vec<u8> =
+                (0..ring.byte_len()).map(|i| (i * 7 + t) as u8).collect();
+            ring.write_bytes(&rows)?;
+        }
+        let written = bytes_of(&saved.layout(pos))?;
+        assert_eq!(written, bytes_of(&saved.snapshot(&ctx)?.layout(pos))?);
+
+        let mut file = &written[..];
+        let snapshot = DFlash2Snapshot::read(&ctx, &cfg, pos, &mut file)?;
+        assert!(file.is_empty(), "{} bytes left at {pos}", file.len());
+        // A file cut short, in the last ring or before the first.
+        for len in [written.len() - 1, 0] {
+            let cut = DFlash2Snapshot::read(&ctx, &cfg, pos, &mut &written[..len]);
+            assert!(cut.is_err(), "{len} of {} bytes read at {pos}", written.len());
+        }
+        let mut resumed = new_state()?;
+        resumed.restore(&ctx, &snapshot)?;
+        for (l, live) in [pos.min(window), pos].into_iter().enumerate() {
+            for (a, b) in [
+                (&saved.k_rings[l], &resumed.k_rings[l]),
+                (&saved.v_rings[l], &resumed.v_rings[l]),
+            ] {
+                let row = |t: &Tensor, at: usize| {
+                    let slots = t.shape()[0];
+                    let stride = t.byte_len() / slots;
+                    t.raw_bytes()[at % slots * stride..][..stride].to_vec()
+                };
+                for at in pos - live..pos {
+                    assert_eq!(row(a, at), row(b, at), "layer {l}, row {at} of {pos}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

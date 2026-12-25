@@ -139,7 +139,9 @@ fn check_disk_snapshot(kv: KvFormat, head_dim: usize) -> Result<()> {
         assert!(actual == expected, "snapshot mismatch at {pos}");
         if pos > 0 {
             round_trip(&ctx, &st, &mut dst, |r| {
-                Ok(GraphSnapshot::from_inkling2(read_recurrent(&cfg, kv, &ctx, r)?))
+                Ok(GraphSnapshot::from_inkling2(read_recurrent(
+                    &cfg, kv, None, &ctx, r,
+                )?))
             })?;
         }
         // A restore must neither rely on zero padding nor touch the first

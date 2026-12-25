@@ -1643,15 +1643,18 @@ impl<M: LanguageModel> Engine<M> {
     }
 }
 
-/// The tokens that open a user turn in the chat template,
-/// `<|im_start|>user\n`, encoded as the chat prompt encodes the template's
-/// own opener (the marker as the special token, then the text; for
-/// Qwen3.8-Flash-Next that is `[248045, 846, 198]`, the golden prompts'
-/// ids). Message text cannot produce it: its special spellings are encoded
-/// as text ([`crate::tokenizer::Tokenizer::encode_chat`]). Empty, which
-/// turns the durable boundary's snap off, when the vocabulary has no
-/// `<|im_start|>`.
+/// The tokens that open a user turn in the chat template: Inkling 2's
+/// `<|message_user|>`, or `<|im_start|>user\n` encoded as the chat prompt
+/// encodes the template's own opener (the marker as the special token, then
+/// the text; for Qwen3.8-Flash-Next that is `[248045, 846, 198]`, the golden
+/// prompts' ids). Message text cannot produce either: its special spellings
+/// are encoded as text ([`crate::tokenizer::Tokenizer::encode_chat`]). Empty,
+/// which turns the durable boundary's snap off, when the vocabulary has
+/// neither marker.
 fn user_turn_opener(tokenizer: &crate::tokenizer::Tokenizer) -> Vec<u32> {
+    if let Some(user) = tokenizer.token_id("<|message_user|>") {
+        return vec![user];
+    }
     let Some(start) = tokenizer.token_id("<|im_start|>") else {
         return Vec::new();
     };
