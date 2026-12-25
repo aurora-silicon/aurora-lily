@@ -398,27 +398,12 @@ impl LoadedGraph {
                 if let Some(ane) = ane_active
                     && ane.has_layer(layer_idx)
                     && let Some(ane_sc) = exec.ane.as_ref()
-                    && let Some((inp_name, out_name, consumed)) =
-                        match_dense_ffn_at(&layer.ops, op_idx)
+                    && let Some(ffn) = match_dense_ffn_at(&layer.ops, op_idx)
                 {
-                    let inp_bf = pool.get(inp_name, m)?;
-                    let out_bf = pool.alloc_out(out_name, h, m, &[inp_name])?;
+                    let inp_bf = pool.get(ffn.inp_name, m)?;
                     let xn_f32 = ane_sc.xn_f32.view(0, &[m, h])?;
                     let sout_f32 = ane_sc.sout_f32.view(0, &[m, h])?;
-                    {
-                        let p = open_pass(ctx, pass)?;
-                        crate::kernels::dflash2::cast_bf16_to_f32(
-                            ctx,
-                            p,
-                            &inp_bf,
-                            &xn_f32,
-                            m * h,
-                        )?;
-                        p.memory_barrier()?;
-                    }
-                    let owned_pass = pass.take().context("ANE FFN missing pass")?;
-                    let ring = ane_ring.0.as_mut().context("ANE FFN missing ring")?;
-                    let next_pass = if ane.i_gpu > 0
+                    let chan_slice = if ane.i_gpu > 0
                         && let Some(gs) =
                             self.ane_gpu_ffn.get(layer_idx).and_then(|o| o.as_ref())
                         && let (Some(sg_b), Some(su_b), Some(sa_b), Some(so_b)) = (
@@ -427,86 +412,282 @@ impl LoadedGraph {
                             &ane_sc.split_act,
                             &ane_sc.split_out_bf16,
                         ) {
-                        let i_gpu = gs.i_gpu;
-                        let sg = sg_b.view(0, &[m, i_gpu])?;
-                        let su = su_b.view(0, &[m, i_gpu])?;
-                        let sa = sa_b.view(0, &[m, i_gpu])?;
-                        let so = so_b.view(0, &[m, h])?;
-                        ane.run_ffn_layer_split(
+                        Some((gs, sg_b, su_b, sa_b, so_b))
+                    } else {
+                        None
+                    };
+                    let token_split_rows = if chan_slice.is_some() {
+                        m
+                    } else {
+                        ane.token_split_ane_rows(m)
+                    };
+                    let gpu_tail_ok = chan_slice.is_none()
+                        && ane.i_gpu == 0
+                        && token_split_rows < m
+                        && dense_ffn_token_split_gpu_ok(
                             ctx,
-                            owned_pass,
-                            ring,
-                            |c| c.begin_concurrent(),
-                            layer_idx,
-                            &xn_f32,
-                            &sout_f32,
-                            m,
-                            |p| {
-                                let g_route = dispatch_qweight(
-                                    ctx,
-                                    p,
-                                    &gs.gate,
-                                    &inp_bf,
-                                    &sg,
-                                    m,
-                                    &exec.dequant_scratch,
-                                    &exec.f32_gemm_scratch,
-                                )?;
-                                if route_uses_dequant_scratch(g_route)
-                                    || route_uses_f32_scratch(g_route)
-                                {
-                                    p.level_barrier(&[&sg, &exec.f32_gemm_scratch])?;
-                                }
-                                dispatch_qweight(
-                                    ctx,
-                                    p,
-                                    &gs.up,
-                                    &inp_bf,
-                                    &su,
-                                    m,
-                                    &exec.dequant_scratch,
-                                    &exec.f32_gemm_scratch,
-                                )?;
-                                p.memory_barrier()?;
-                                elementwise::silu_mul_bf16(ctx, p, &sg, &su, &sa)?;
-                                p.memory_barrier()?;
-                                dispatch_qweight(
-                                    ctx,
-                                    p,
-                                    &gs.down,
-                                    &sa,
-                                    &so,
-                                    m,
-                                    &exec.dequant_scratch,
-                                    &exec.f32_gemm_scratch,
-                                )?;
-                                p.memory_barrier()?;
+                            &ffn,
+                            &inp_bf,
+                            m - token_split_rows,
+                            scratch_bytes,
+                            f32_scratch_elems,
+                        );
+                    let dispatch = plan_dense_ffn_ane_dispatch(
+                        ane.i_gpu,
+                        chan_slice.is_some(),
+                        m,
+                        token_split_rows,
+                        gpu_tail_ok,
+                    );
+                    let (out_bf, next_pass, cast_rows) = match dispatch {
+                        DenseFfnAneDispatch::ChannelSplit => {
+                            let (gs, sg_b, su_b, sa_b, so_b) =
+                                chan_slice.context("ANE FFN missing channel slice")?;
+                            let out_bf =
+                                pool.alloc_out(ffn.out_name, h, m, &[ffn.inp_name])?;
+                            {
+                                let p = open_pass(ctx, pass)?;
                                 crate::kernels::dflash2::cast_bf16_to_f32(
                                     ctx,
                                     p,
-                                    &so,
-                                    &sout_f32,
+                                    &inp_bf,
+                                    &xn_f32,
                                     m * h,
                                 )?;
-                                p.memory_barrier()
-                            },
-                        )?
-                    } else {
-                        ane.run_ffn_layer(
-                            ctx,
-                            owned_pass,
-                            ring,
-                            |c| c.begin_concurrent(),
-                            layer_idx,
-                            &xn_f32,
-                            &sout_f32,
-                            m,
-                        )?
+                                p.memory_barrier()?;
+                            }
+                            let owned_pass =
+                                pass.take().context("ANE FFN missing pass")?;
+                            let ring =
+                                ane_ring.0.as_mut().context("ANE FFN missing ring")?;
+                            let i_gpu = gs.i_gpu;
+                            let sg = sg_b.view(0, &[m, i_gpu])?;
+                            let su = su_b.view(0, &[m, i_gpu])?;
+                            let sa = sa_b.view(0, &[m, i_gpu])?;
+                            let so = so_b.view(0, &[m, h])?;
+                            let next_pass = ane.run_ffn_layer_split(
+                                ctx,
+                                owned_pass,
+                                ring,
+                                |c| c.begin_concurrent(),
+                                layer_idx,
+                                &xn_f32,
+                                &sout_f32,
+                                m,
+                                |p| {
+                                    let g_route = dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        &gs.gate,
+                                        &inp_bf,
+                                        &sg,
+                                        m,
+                                        &exec.dequant_scratch,
+                                        &exec.f32_gemm_scratch,
+                                    )?;
+                                    if route_uses_dequant_scratch(g_route)
+                                        || route_uses_f32_scratch(g_route)
+                                    {
+                                        p.level_barrier(&[
+                                            &sg,
+                                            &exec.f32_gemm_scratch,
+                                        ])?;
+                                    }
+                                    dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        &gs.up,
+                                        &inp_bf,
+                                        &su,
+                                        m,
+                                        &exec.dequant_scratch,
+                                        &exec.f32_gemm_scratch,
+                                    )?;
+                                    p.memory_barrier()?;
+                                    elementwise::silu_mul_bf16(ctx, p, &sg, &su, &sa)?;
+                                    p.memory_barrier()?;
+                                    dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        &gs.down,
+                                        &sa,
+                                        &so,
+                                        m,
+                                        &exec.dequant_scratch,
+                                        &exec.f32_gemm_scratch,
+                                    )?;
+                                    p.memory_barrier()?;
+                                    crate::kernels::dflash2::cast_bf16_to_f32(
+                                        ctx,
+                                        p,
+                                        &so,
+                                        &sout_f32,
+                                        m * h,
+                                    )?;
+                                    p.memory_barrier()
+                                },
+                            )?;
+                            (out_bf, next_pass, m)
+                        }
+                        DenseFfnAneDispatch::TokenSplit { ane_rows } => {
+                            let ff_w = ffn.gate_weight.rows;
+                            let gate_buf = pool.alloc_out(
+                                ffn.gate_name,
+                                ff_w,
+                                m,
+                                &[ffn.inp_name],
+                            )?;
+                            let up_buf = pool.alloc_out(
+                                ffn.up_name,
+                                ff_w,
+                                m,
+                                &[ffn.inp_name, ffn.gate_name],
+                            )?;
+                            let act_buf = pool.alloc_out(
+                                ffn.act_name,
+                                ff_w,
+                                m,
+                                &[ffn.inp_name, ffn.gate_name, ffn.up_name],
+                            )?;
+                            let out_bf = pool.alloc_out(
+                                ffn.out_name,
+                                h,
+                                m,
+                                &[
+                                    ffn.inp_name,
+                                    ffn.gate_name,
+                                    ffn.up_name,
+                                    ffn.act_name,
+                                ],
+                            )?;
+                            if ane_rows > 0 {
+                                let p = open_pass(ctx, pass)?;
+                                let inp_ane = inp_bf.view(0, &[ane_rows, h])?;
+                                let xn_ane = xn_f32.view(0, &[ane_rows, h])?;
+                                crate::kernels::dflash2::cast_bf16_to_f32(
+                                    ctx,
+                                    p,
+                                    &inp_ane,
+                                    &xn_ane,
+                                    ane_rows * h,
+                                )?;
+                                p.memory_barrier()?;
+                            } else {
+                                let _ = open_pass(ctx, pass)?;
+                            }
+                            let owned_pass =
+                                pass.take().context("ANE FFN missing pass")?;
+                            let ring =
+                                ane_ring.0.as_mut().context("ANE FFN missing ring")?;
+                            let next_pass = ane.run_ffn_layer_token_split(
+                                ctx,
+                                owned_pass,
+                                ring,
+                                |c| c.begin_concurrent(),
+                                layer_idx,
+                                &xn_f32,
+                                &sout_f32,
+                                m,
+                                |p, row_start, row_count| {
+                                    let x_sl =
+                                        inp_bf.view(row_start * h, &[row_count, h])?;
+                                    let g_sl = gate_buf
+                                        .view(row_start * ff_w, &[row_count, ff_w])?;
+                                    let u_sl = up_buf
+                                        .view(row_start * ff_w, &[row_count, ff_w])?;
+                                    let a_sl = act_buf
+                                        .view(row_start * ff_w, &[row_count, ff_w])?;
+                                    let o_sl =
+                                        out_bf.view(row_start * h, &[row_count, h])?;
+                                    let g_route = dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        ffn.gate_weight,
+                                        &x_sl,
+                                        &g_sl,
+                                        row_count,
+                                        &exec.dequant_scratch,
+                                        &exec.f32_gemm_scratch,
+                                    )?;
+                                    if route_uses_dequant_scratch(g_route)
+                                        || route_uses_f32_scratch(g_route)
+                                    {
+                                        p.level_barrier(&[
+                                            &g_sl,
+                                            &exec.f32_gemm_scratch,
+                                        ])?;
+                                    }
+                                    dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        ffn.up_weight,
+                                        &x_sl,
+                                        &u_sl,
+                                        row_count,
+                                        &exec.dequant_scratch,
+                                        &exec.f32_gemm_scratch,
+                                    )?;
+                                    p.memory_barrier()?;
+                                    elementwise::silu_mul_bf16(
+                                        ctx, p, &g_sl, &u_sl, &a_sl,
+                                    )?;
+                                    p.memory_barrier()?;
+                                    dispatch_qweight(
+                                        ctx,
+                                        p,
+                                        ffn.down_weight,
+                                        &a_sl,
+                                        &o_sl,
+                                        row_count,
+                                        &exec.dequant_scratch,
+                                        &exec.f32_gemm_scratch,
+                                    )?;
+                                    p.memory_barrier()
+                                },
+                            )?;
+                            (out_bf, next_pass, ane_rows)
+                        }
+                        DenseFfnAneDispatch::FullAne => {
+                            let out_bf =
+                                pool.alloc_out(ffn.out_name, h, m, &[ffn.inp_name])?;
+                            {
+                                let p = open_pass(ctx, pass)?;
+                                crate::kernels::dflash2::cast_bf16_to_f32(
+                                    ctx,
+                                    p,
+                                    &inp_bf,
+                                    &xn_f32,
+                                    m * h,
+                                )?;
+                                p.memory_barrier()?;
+                            }
+                            let owned_pass =
+                                pass.take().context("ANE FFN missing pass")?;
+                            let ring =
+                                ane_ring.0.as_mut().context("ANE FFN missing ring")?;
+                            let next_pass = ane.run_ffn_layer(
+                                ctx,
+                                owned_pass,
+                                ring,
+                                |c| c.begin_concurrent(),
+                                layer_idx,
+                                &xn_f32,
+                                &sout_f32,
+                                m,
+                            )?;
+                            (out_bf, next_pass, m)
+                        }
                     };
-                    elementwise::cast_f32_to_bf16(ctx, &next_pass, &sout_f32, &out_bf)?;
-                    next_pass.memory_barrier()?;
+                    if cast_rows > 0 {
+                        let sout_ane = sout_f32.view(0, &[cast_rows, h])?;
+                        let out_ane = out_bf.view(0, &[cast_rows, h])?;
+                        elementwise::cast_f32_to_bf16(
+                            ctx, &next_pass, &sout_ane, &out_ane,
+                        )?;
+                        next_pass.memory_barrier()?;
+                    }
                     *pass = Some(next_pass);
-                    op_idx += consumed;
+                    op_idx += ffn.ops_consumed;
                     continue;
                 }
                 #[cfg(target_os = "linux")]
@@ -3813,14 +3994,120 @@ impl Drop for AneRingGuard<'_> {
     }
 }
 
+/// Selected Linux ANE dense SwiGLU FFN dispatch mode for one prefill chunk.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DenseFfnAneDispatch {
+    /// Channel-split (`i_gpu > 0`): ANE runs `0..i_ane` while GPU runs
+    /// `i_ane..ff` concurrently and accumulates into `sout_f32`.
+    ChannelSplit,
+    /// Token-split (`i_gpu == 0`, `ane_rows < m`): ANE runs rows `0..ane_rows`
+    /// while GPU runs rows `ane_rows..m` directly into BF16 `out_bf`
+    /// concurrently (`ane_rows == 0` runs GPU-only).
+    TokenSplit { ane_rows: usize },
+    /// Full ANE (`i_gpu == 0`, `ane_rows == m` or GPU tail unsupported):
+    /// falls back to `AneDenseFfn::run_ffn_layer`.
+    FullAne,
+}
+
+/// Chooses between channel-split, simultaneous token-split, and full-ANE
+/// execution for a dense SwiGLU FFN layer.
+#[cfg(target_os = "linux")]
+fn plan_dense_ffn_ane_dispatch(
+    i_gpu: usize,
+    has_channel_slice: bool,
+    m: usize,
+    token_split_rows: usize,
+    gpu_tail_ok: bool,
+) -> DenseFfnAneDispatch {
+    if i_gpu > 0 && has_channel_slice {
+        return DenseFfnAneDispatch::ChannelSplit;
+    }
+    if i_gpu == 0 && token_split_rows < m && gpu_tail_ok {
+        return DenseFfnAneDispatch::TokenSplit { ane_rows: token_split_rows };
+    }
+    DenseFfnAneDispatch::FullAne
+}
+
+/// Matched dense SwiGLU FFN sequence (`gate` + `up` -> `SiluMul` -> `down`)
+/// in either fused (3-op) or unfused (4-op) GGUF form.
+#[cfg(target_os = "linux")]
+struct DenseFfnMatch<'a> {
+    inp_name: &'a str,
+    gate_name: &'a str,
+    up_name: &'a str,
+    act_name: &'a str,
+    out_name: &'a str,
+    gate_weight: &'a QWeight,
+    up_weight: &'a QWeight,
+    down_weight: &'a QWeight,
+    ops_consumed: usize,
+}
+
+/// Checks whether a matched dense SwiGLU FFN's full-channel GGUF weights and
+/// intermediate activation names can safely run the `[split..m)` GPU tail slice
+/// concurrently with ANE.
+#[cfg(target_os = "linux")]
+fn dense_ffn_token_split_gpu_ok(
+    ctx: &MetalContext,
+    ffn: &DenseFfnMatch<'_>,
+    inp_bf: &Tensor,
+    m_gpu: usize,
+    scratch_bytes: usize,
+    f32_scratch_elems: usize,
+) -> bool {
+    if m_gpu == 0
+        || ffn.gate_name == ffn.up_name
+        || ffn.gate_name == ffn.inp_name
+        || ffn.up_name == ffn.inp_name
+        || ffn.act_name == ffn.inp_name
+        || ffn.gate_name == ffn.out_name
+        || ffn.up_name == ffn.out_name
+        || ffn.act_name == ffn.out_name
+        || ffn.gate_weight.rows != ffn.up_weight.rows
+        || ffn.gate_weight.rows != ffn.down_weight.cols
+    {
+        return false;
+    }
+    qweight_route(
+        ctx,
+        ffn.gate_weight,
+        inp_bf,
+        m_gpu,
+        DType::BF16,
+        scratch_bytes,
+        f32_scratch_elems,
+    )
+    .is_some()
+        && qweight_route(
+            ctx,
+            ffn.up_weight,
+            inp_bf,
+            m_gpu,
+            DType::BF16,
+            scratch_bytes,
+            f32_scratch_elems,
+        )
+        .is_some()
+        && qweight_route(
+            ctx,
+            ffn.down_weight,
+            inp_bf,
+            m_gpu,
+            DType::BF16,
+            scratch_bytes,
+            f32_scratch_elems,
+        )
+        .is_some()
+}
+
 /// Matches a dense SwiGLU FFN sequence (`gate` + `up` -> `SiluMul` -> `down`)
 /// starting at `op_idx` in either fused (3-op) or unfused (4-op) form.
-/// Returns `(input_name, output_name, ops_consumed)`.
 #[cfg(target_os = "linux")]
 fn match_dense_ffn_at<'a>(
     ops: &'a [LoadedOp],
     op_idx: usize,
-) -> Option<(&'a str, &'a str, usize)> {
+) -> Option<DenseFfnMatch<'a>> {
     if op_idx + 2 < ops.len()
         && let (
             LoadedOp::FusedLinear {
@@ -3841,10 +4128,33 @@ fn match_dense_ffn_at<'a>(
         && gw.parts.len() == 2
         && dw.parts.len() == 1
         && down_in == act_out
-        && ((gate == &outputs[0].0 && up == &outputs[1].0)
-            || (gate == &outputs[1].0 && up == &outputs[0].0))
     {
-        return Some((input.as_str(), ffn_out.as_str(), 3));
+        if gate == &outputs[0].0 && up == &outputs[1].0 {
+            return Some(DenseFfnMatch {
+                inp_name: input.as_str(),
+                gate_name: outputs[0].0.as_str(),
+                up_name: outputs[1].0.as_str(),
+                act_name: act_out.as_str(),
+                out_name: ffn_out.as_str(),
+                gate_weight: &gw.parts[0],
+                up_weight: &gw.parts[1],
+                down_weight: &dw.parts[0],
+                ops_consumed: 3,
+            });
+        }
+        if gate == &outputs[1].0 && up == &outputs[0].0 {
+            return Some(DenseFfnMatch {
+                inp_name: input.as_str(),
+                gate_name: outputs[1].0.as_str(),
+                up_name: outputs[0].0.as_str(),
+                act_name: act_out.as_str(),
+                out_name: ffn_out.as_str(),
+                gate_weight: &gw.parts[1],
+                up_weight: &gw.parts[0],
+                down_weight: &dw.parts[0],
+                ops_consumed: 3,
+            });
+        }
     }
     if op_idx + 3 < ops.len()
         && let (
@@ -3873,9 +4183,33 @@ fn match_dense_ffn_at<'a>(
         && uw.parts.len() == 1
         && dw.parts.len() == 1
         && down_in == act_out
-        && ((gate == g_out && up == u_out) || (gate == u_out && up == g_out))
     {
-        return Some((g_in.as_str(), ffn_out.as_str(), 4));
+        if gate == g_out && up == u_out {
+            return Some(DenseFfnMatch {
+                inp_name: g_in.as_str(),
+                gate_name: g_out.as_str(),
+                up_name: u_out.as_str(),
+                act_name: act_out.as_str(),
+                out_name: ffn_out.as_str(),
+                gate_weight: &gw.parts[0],
+                up_weight: &uw.parts[0],
+                down_weight: &dw.parts[0],
+                ops_consumed: 4,
+            });
+        }
+        if gate == u_out && up == g_out {
+            return Some(DenseFfnMatch {
+                inp_name: g_in.as_str(),
+                gate_name: u_out.as_str(),
+                up_name: g_out.as_str(),
+                act_name: act_out.as_str(),
+                out_name: ffn_out.as_str(),
+                gate_weight: &uw.parts[0],
+                up_weight: &gw.parts[0],
+                down_weight: &dw.parts[0],
+                ops_consumed: 4,
+            });
+        }
     }
     None
 }
@@ -3886,45 +4220,10 @@ fn match_dense_ffn_at<'a>(
 pub(super) fn find_dense_ffn_qweights(
     ops: &[LoadedOp],
 ) -> Option<(&QWeight, &QWeight, &QWeight)> {
-    for op_idx in 0..ops.len() {
-        let Some((_, _, consumed)) = match_dense_ffn_at(ops, op_idx) else {
-            continue;
-        };
-        if consumed == 3
-            && let (
-                LoadedOp::FusedLinear {
-                    outputs, weight: LinearWeights::Gguf(gw), ..
-                },
-                LoadedOp::SiluMul { gate, .. },
-                LoadedOp::Linear { weight: LinearWeights::Gguf(dw), .. },
-            ) = (&ops[op_idx], &ops[op_idx + 1], &ops[op_idx + 2])
-        {
-            let (g_part, u_part) = if gate == &outputs[0].0 {
-                (&gw.parts[0], &gw.parts[1])
-            } else {
-                (&gw.parts[1], &gw.parts[0])
-            };
-            return Some((g_part, u_part, &dw.parts[0]));
-        }
-        if consumed == 4
-            && let (
-                LoadedOp::Linear {
-                    output: o0, weight: LinearWeights::Gguf(w0), ..
-                },
-                LoadedOp::Linear { weight: LinearWeights::Gguf(w1), .. },
-                LoadedOp::SiluMul { gate, .. },
-                LoadedOp::Linear { weight: LinearWeights::Gguf(dw), .. },
-            ) = (&ops[op_idx], &ops[op_idx + 1], &ops[op_idx + 2], &ops[op_idx + 3])
-        {
-            let (g_part, u_part) = if gate == o0 {
-                (&w0.parts[0], &w1.parts[0])
-            } else {
-                (&w1.parts[0], &w0.parts[0])
-            };
-            return Some((g_part, u_part, &dw.parts[0]));
-        }
-    }
-    None
+    (0..ops.len()).find_map(|op_idx| {
+        let m = match_dense_ffn_at(ops, op_idx)?;
+        Some((m.gate_weight, m.up_weight, m.down_weight))
+    })
 }
 
 /// Matched full-attention dense mixer sequence (`q`/`k`/`v` projections in
@@ -5273,3 +5572,7 @@ fn run_gdn_block_host(
     )?;
     flush_pass(&mut pass)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/unit/graph_ir/runner_ane_token_split.rs"]
+mod ane_token_split_tests;

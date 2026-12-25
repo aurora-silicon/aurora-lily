@@ -1,10 +1,13 @@
 # Architecture
 
-How the engine is put together: the model graph it runs, the Metal transport
-below it, the kernels, speculative decoding, the memory layout and the
-session cache. Measured numbers in this document are from an M5 Max
-(40-core GPU, 128 GB) running the full Qwen3.8-Flash-Next conversion; the
-method behind them is in [performance.md](performance.md).
+How the engine is put together: the model graph it runs, the Apple Silicon
+Linux (Borealis Vulkan + `drm/aurora` + `accel/ane`) and macOS Metal 4
+transports below it, the kernels, speculative decoding, the memory layout and
+the session cache. Lily targets Apple Silicon from M1 through M5 Ultra across
+both Linux Vulkan and macOS Metal 4. Historical single-model measurements in
+the later Metal 4 sections are from an M5 Max (40-core GPU, 128 GB) running
+the full Qwen3.8-Flash-Next conversion; the method behind them is in
+[performance.md](performance.md).
 
 [Muse Glimmer 1.5](glimmer.md) uses a Linux Vulkan graph with separate
 local and global KV storage. It overrides `LanguageModel::KERNEL_CONTEXT`
@@ -33,13 +36,22 @@ Concrete callers should import the trait that provides each method.
 and a checkpoint with a drafter can report different features.
 
 `GraphModel` (`src/graph_ir/`) is the single, default, unified generation
-engine registered in `generation_backends!` (`src/registry.rs`). It drives all
-8 generation model families (`qwen36`, `gemma4`, `glimmer`, `glm53`,
-`deepseek4`, `qwen4exp`, `inkling2`, and `mistral5`) plus arbitrary
-`lily-graph.json` checkpoints (`lily wire` / `--auto-wire`). It supplies the
-server, benchmark, probe, checkpoint tests and benchmark matrix through static
-dispatch selected at startup. For standard GGUF files, that same dispatch
-reads the graph's stop IDs before loading weights.
+engine registered in `generation_backends!` (`src/registry.rs`). It combines
+the generic `LoadedGraph` runner (`src/graph_ir/runner/`) with exact-schedule
+executors (`qwen4exp`, `gemma4`, `inkling2`, `glimmer`, `glm53`, `deepseek4`,
+`mistral5`) to drive all 8 generation model families (`qwen36`, `gemma4`,
+`glimmer`, `glm53`, `deepseek4`, `qwen4exp`, `inkling2`, and `mistral5`) plus
+arbitrary `lily-graph.json` checkpoints (`lily wire` / `--auto-wire`). It
+supplies the server, benchmark, probe, checkpoint tests and benchmark matrix
+through static dispatch selected at startup. For standard GGUF files, that
+same dispatch reads the graph's stop IDs before loading weights.
+
+Linux Vulkan compute shaders live in the dedicated `crates/lily-shaders`
+crate, which compiles GLSL to SPIR-V at build time with a per-shader
+content-hashed cache so incremental builds only recompile edited shaders.
+Optimized unit-test builds use Cargo's `release-test` profile. Attention K/V
+storage selects from `KvFormat::{Bf16, Q8, Q4, Nvfp4}` depending on the
+backend and `--kv-cache` / `LILY_KV_CACHE`.
 
 EmbeddingGemma 2 and Mistral Embed register with `EmbeddingBackend`.
 Both use `serve::embedding` for the bounded worker queue, GPU thread and
@@ -49,10 +61,16 @@ preparation, batching, shutdown and optional timing fields.
 
 - Reuse the projection and grouped MoE helpers in `src/kernels/` for
   compatible weight layouts. The model selects the kernel family and
-  workgroup sizes. On Linux, `ane_ffn` also handles projection loading,
-  memory admission, row splits and channel-split dense FFN calibration
-  (`ane_ffn::calibration`, controlled by `LILY_ANE_FFN_SPLIT`). Keep overlap
-  and synchronization decisions with the graph.
+  workgroup sizes. On Linux, `src/ane/ffn*` (`ane_ffn`) handles ANE program
+  loading, memory admission, shared external `dma-buf` surface pools, and
+  simultaneous ANE+GPU split prefill (`LILY_ANE_GPU_SPLIT`, falling back to
+  legacy `LILY_ANE_FFN_SPLIT`): per-chip calibrated auto shares
+  (`ane_ffn::calibration`), channel-split dense FFN (`run_ffn_layer_split`),
+  simultaneous token-split (`run_ffn_layer_token_split`) for non-channel-split
+  `FusedSubgraph` layers (`[0..split)` ANE concurrent with `[split..m)` GPU),
+  mixer token-split (`run_mixer_in`/`run_mixer_out`), and shared-expert ANE
+  overlap with GPU routed MoE (`kick_shared_ffn` + `prefill_moe_ane_shared`).
+  Keep overlap and synchronization decisions with the graph.
 - Use `engine::prefill` for resumable prompt chunks and `engine::cache` for
   circular windows, byte ranges and grouped copies. The graph owns the
   layout and submission boundaries. Image spans and three-axis positions
@@ -253,7 +271,39 @@ full block, which cost about 4.7% of prefill time.
 The head drives speculative decoding. It is optional: `--mtp-drafts 0`, or a
 conversion made with `--no-mtp`, runs the single-token decode graph.
 
-## The Metal 4 transport
+## GPU and ANE transports: Linux Vulkan and macOS Metal 4
+
+Lily exposes one `MetalContext` / `ComputePass` abstraction over two native
+Apple Silicon transports:
+
+- **Apple Silicon Linux (`src/vulkan.rs` + `src/ane/`):** runs compute shaders
+  from `crates/lily-shaders` on Mesa Borealis Vulkan over the `drm/aurora`
+  kernel driver across M1–M5 Ultra. Hardware capability probes select
+  per-tier kernel families automatically:
+  - **M5 / M5 Ultra (AGX3 NAX):** `16×16×16` cooperative-matrix GEMM,
+    direct INT8-activation dense and grouped MoE prefill (`Q8_0`, `Q4_K`,
+    `Q5_K`, affine Q4/Q8), `skinny_cmat` small-M GEMM, repacked `Q8_0`
+    (`Q8_0NaxTile16x32`) NAX projections, and register-shuffle NAX vision
+    FlashAttention (`vision_attn_nax_d72`) + fused-epilogue vision GEMMs.
+  - **M4 (`matrix8_bf16`, H16 ANE):** hardware `8×8×8` BF16 cooperative-matrix
+    vision attention (`vision_attn_m8_d72`) and GEMMs (`vision_gemm_m8`),
+    G16 tiled SGEMM / grouped MoE SGEMM, row-own sliding-window attention
+    (`attention_swa_non_nax.comp`, BF16 and Q4), and simultaneous GPU+ANE
+    prefill via `/dev/accel/accel*`.
+  - **M1–M3 (G13/G14/G15):** matrix-free row-own sliding-window attention
+    (`attention_swa_non_nax.comp`), FP16-FMA tiled BF16 prompt projections
+    (`qg_sgemm_bf16` with exact-FP32 overflow/subnormal replay), streaming
+    `Q6_K` dots, and 4-row-per-subgroup vision attention
+    (`vision_attn_row4_d72`) + FP16-FMA vision GEMMs.
+  - **Zero-copy `accel/ane` interop (`src/ane/ffn.rs`):** exports ANE I/O
+    surfaces (including shared external surface pairs) as `dma-buf`s imported
+    once into Borealis Vulkan and chains GPU `<->` ANE submissions in-kernel
+    via `SYNC_FILE` external semaphores tracked in `PendingRing`, with zero
+    CPU copies and CPU `mmap` in-place fallback under `LILY_ANE_NO_DMABUF=1`.
+- **macOS Metal 4 (`src/metal.rs`):** runs MSL shaders compiled at runtime on
+  Apple Silicon macOS, detailed below.
+
+### The Metal 4 transport
 
 `src/metal.rs` owns the GPU. Everything above it works with a `ComputePass`:
 allocate buffers, encode dispatches into a pass, commit, wait. The transport
@@ -836,6 +886,12 @@ are 2 520 tokens and 3.8 s; the follow-up about a cached image took 0.7 s
 with no tower pass. The first tower pass after a load is slower (0.68 s at
 1 260 tokens) while the GPU ramps.
 
+**Affine-quantized MLX vision loading.** In addition to BF16 safetensors and
+GGUF `mmproj` towers, `qwen4exp::vision` and `graph_ir::vision` load MLX
+affine-quantized vision weights directly (`VisionLinearWeight`), dequantizing
+on the GPU through `dequant_affine_vision_bf16` without pre-converting the
+checkpoint.
+
 ## Speculative decoding
 
 With the draft head loaded, a decode step becomes two GPU passes.
@@ -964,6 +1020,52 @@ row. A 3-row pass measures about 18.9 ms at 1K and 20.6 ms at 8K against
 about 11 and 12.9 ms for the decode graph. With 2 drafts a step yields about
 2.2 to 2.6 tokens.
 
+### Linux Vulkan speculative stack (DFlash2, Markov tree, wide verify, burst copy)
+
+On Linux Vulkan, `GraphModel` layers four speculative mechanisms on top of
+native MTP:
+
+- **DFlash2 with repacked NAX `Q8_0` and streaming zero-copy load.**
+  DFlash2 parallel block-diffusion drafters stream-read BF16 weights in
+  bounded 16-row-aligned chunks (~4 MiB host staging) and quantize/repack
+  directly into `Q8_0NaxTile16x32`, `Q8_0`, `Q4_K`, or BF16 GPU tensors
+  without holding a full BF16 copy in RAM.
+- **Cost-aware default-ON Markov tree (`qwen4_tree.comp`).** On Qwen4 with
+  DFlash2, `LILY_QWEN4_TREE` defaults to enabled and constructs a
+  multi-branch speculative tree pruned against measured `VerifyCost`
+  (`LILY_QWEN4_TREE_BUDGET`, `LILY_QWEN4_TREE_DEPTH`,
+  `LILY_QWEN4_TREE_MIN_PROB`, `LILY_QWEN4_TREE_OVERHEAD`), falling back with
+  zero overhead to linear drafting when tree branching does not pay off.
+- **Wide `m = 17..=64` batched DFlash2 verify and two-bucket indirect sorted
+  NAX MoE.** Qwen4 multi-request batched DFlash2 verification scales up to
+  `BATCH_VERIFY_MAX_ROWS = 64` (`LILY_BATCH_VERIFY_MAX_ROWS`), growing
+  `verify_prefill` lazily so `m <= 16` pays zero extra VRAM, chunking
+  `lm_head` to `<= 16` rows, and gating `n = 17..=64` behind a two-regime
+  step-cost guard (`LILY_WIDE_VERIFY_CLIFF`). For `m = 17..=64`, a
+  single-workgroup counting sort + tile builder (`moe_sort_tiles_t16`) emits
+  indirect dispatch commands into two buckets—coalesced `uvec4` Q8 kernels
+  for 1–4 pairs/expert and `16×16×16` NAX MoE kernels
+  (`moe_sorted_nax.comp`) for `> 4` pairs/expert and Q4—with zero dead
+  workgroups, fused `moe_combine_rows_gate_add_hc_inject`, and full non-NAX
+  fallback.
+- **Burst `ContextCopy` (`<= 255` tok/step) and seamless `SpecController`
+  handoff.** On Qwen4, long verbatim suffix matches verify up to 255 copied
+  tokens per step through the prefill path while keeping decode-precision
+  fused GDN (`gdn_verify_conv_gated_decode_packed`) with deferred state
+  commit. Exiting a verbatim copy streak hands straight back to DFlash2 via
+  the model-agnostic `SpecController` (`exited_verbatim_streak`) without a
+  wasted 4-gram verify step.
+- **Idle MTP weight skip.** `spec::control::decide_mtp_load` skips loading
+  and budgeting unused MTP head tensors when `--mtp-drafts 0` or when
+  `--dflash2` supersedes MTP without hybrid fallback (`LILY_DFLASH2_HYBRID=0`,
+  memory-limited loads, or `max_seq` fitting inside DFlash2's sliding
+  window).
+- **`join-preserves-drafts`.** In continuous batching (`src/serve/batch.rs`,
+  `src/serve/batch/verify.rs`), `PendingDraft` is keyed strictly to
+  `(anchor_pos, anchor_token)`, preserving valid in-flight per-request
+  drafts across solo-to-batch preemption, new request admissions, and
+  trimmed greedy prefixes.
+
 ## Memory layout
 
 On a 128 GB machine with the full checkpoint:
@@ -1043,9 +1145,23 @@ what 8 GiB of bf16 ones did (two full 131 072-token contexts). The disk tier
 holds the rest. The server logs the derivation at load. An explicit
 `--cache-bytes` below 8 GiB with `--kv-cache bf16` refuses to start.
 
-### The 8-bit K/V cache
+### K/V cache formats (`KvFormat::{Bf16, Q8, Q4, Nvfp4}`)
 
-`--kv-cache q8` stores the attention K and V caches as signed bytes with
+`--kv-cache` / `LILY_KV_CACHE` selects the attention K/V cache representation:
+
+- **`q8`** (default on Qwen and non-matrix-unit Inkling 2): signed 8-bit
+  values with one f16 scale per 32 values (`q8_0`), 18 304 bytes per token
+  on Qwen3.8-Flash-Next (40% smaller than `bf16`).
+- **`q4`**: affine 4-bit unsigned codes with f16 scale + min per 32 values
+  (`q4_gs32`, 20 bytes per 32 values = 0.625 B/val, 1.7× smaller than `q8`
+  and 3.2× smaller than `bf16`), shared across Qwen4 and generic `GraphModel`
+  full-attention models (`qwen36`, wired checkpoints).
+- **`nvfp4`**: block-16 packed E2M1 codes with one E4M3 scale byte per 16
+  values (~1.9× smaller than `q8`, matching Qwen4's native QAT KV format).
+- **`bf16`**: full model precision (F16 on Inkling 2; 30 784 bytes per token
+  on Qwen3.8-Flash-Next).
+
+On Qwen3.8-Flash-Next, `--kv-cache q8` stores the attention K and V caches as signed bytes with
 one f16 scale per 32 values of a row, llama.cpp's q8_0: the scale is
 `absmax / 127` rounded to half, a value is `x / scale` rounded to nearest
 even and clamped to +-127. The indexer and block keys stay bf16 (they pick
@@ -1103,6 +1219,17 @@ key, so they never mix with bf16 ones (each directory has the full
 SHA-256 of its `config.json` and tensor index, 12 hex digits), so two
 conversions of the architecture, q4 and q4-xl, never resume each other's
 sessions either.
+
+### Dynamic `ExpertCache` borrowing
+
+Under low-RAM expert streaming ([low-ram-experts.md](low-ram-experts.md)),
+`ExpertCache` dynamically borrows idle KV-cache and vision-scratch headroom
+when active sessions sit below peak reservation: `IdleMemoryPool` tracks free
+KV/vision bytes, `BorrowPlan` converts available bytes to whole expert slots,
+`SlotPolicy::grow_borrowed` / `shrink_borrowed` expands and shrinks trailing
+borrowed slots under a busy-tick guard (without eroding base pinned slots),
+and `ExpertBorrowManager` deterministically reclaims borrowed slots before KV
+cache growth or vision tower passes.
 
 ## The session cache
 
@@ -1185,6 +1312,17 @@ older ones at the release. The disk tier writes them like every other
 checkpoint (one file per position), so a spilled or written-ahead session
 resumes at one from the file. Under the expert cache they are off: its plan
 reserves one session with three checkpoints, exactly.
+
+**64-token re-tokenization-tolerant multi-turn prefix resume.** In addition
+to the coarse `--decode-checkpoint-tokens` cadence, the session store
+supports 64-token (`PREFIX_BLOCK_TOKENS`) prefix-block checkpoints and
+assistant-turn boundary analysis (`src/serve/session.rs`,
+`src/serve/disk.rs`): when a multi-turn client re-sends prior assistant text
+or tool calls with minor whitespace/tokenization drift, the store classifies
+the divergence (strictly preserving exact-prefix safety and resetting to
+semantic mismatch on any image mismatch), applies opener-boundary cut-back
+slack, and resumes cleanly from the nearest 64-token block with
+backward-compatible disk metadata.
 
 Acquiring a session for a new prompt: for every session, find the longest
 common prefix with the prompt and the latest checkpoint at or below

@@ -19,8 +19,10 @@ The model can emit reasoning at every level. Lily returns it separately
 in `reasoning_content`. Tool calls are delivered at the end of the turn.
 Resident Nano automatically uses [matrix prefill](mistral5.md#matrix-prefill)
 and [ANE projections](mistral5.md#ane-prefill) when supported. Set
-`LILY_ANE_PREFILL=0` for GPU only or `LILY_NANO_MATRIX=0` to restore the
-original float path with automatic offload disabled.
+`LILY_ANE_PREFILL=0` for GPU only, `LILY_ANE_GPU_SPLIT=<0..1|auto|off>` (which
+takes precedence over legacy `LILY_ANE_FFN_SPLIT`) to control simultaneous
+ANE+GPU prefill splitting across supported models, or `LILY_NANO_MATRIX=0` to
+restore the original float path with automatic offload disabled.
 
 A `gemma-embedding2` checkpoint (with `--mmproj` for images, audio and video;
 [embeddinggemma2.md](embeddinggemma2.md)) or a `mistral_contrastive` checkpoint
@@ -363,13 +365,15 @@ and the cache budget. `--max-batch 1` serves one at a time. Prefills run
 one at a time and can yield to ongoing decodes between chunks. Extra
 requests wait in the queue (`--queue`), with HTTP 503 when it fills.
 
-Qwen4 can decode up to four requests in one GPU pass. Fully resident
-Qwen3.5/3.6, Gemma 4 and Muse Glimmer 1.5 can also share GPU passes with
-or without a drafter. Inkling 2, GLM 5.3 Flash, DeepSeek V4 Flash and
-Mistral 5 Nano can share passes on resident loads without a drafter.
-An explicit or automatic memory limit that fits just one session keeps
-the load serial. The Qwen4 expert-cache plan rejects an explicit
-`--max-batch` above 1.
+Qwen4 can decode up to four requests in one GPU pass, and on Linux Vulkan
+with DFlash2 supports wide batched verification up to 64 total packed rows
+(`LILY_BATCH_VERIFY_MAX_ROWS`, gated by the two-regime step-cost threshold
+`LILY_WIDE_VERIFY_CLIFF`). Fully resident Qwen3.5/3.6, Gemma 4 and Muse
+Glimmer 1.5 can also share GPU passes with or without a drafter. Inkling 2,
+GLM 5.3 Flash, DeepSeek V4 Flash and Mistral 5 Nano can share passes on
+resident loads without a drafter. An explicit or automatic memory limit that
+fits just one session keeps the load serial. The Qwen4 expert-cache plan
+rejects an explicit `--max-batch` above 1.
 
 When both shared GPU steps and speculation are available, Lily measures
 the total tokens per second across the active requests. A comparison
@@ -411,7 +415,10 @@ The single-request draft limit is unchanged.
   steps, disabling both shared verification and speculative turns.
   A lone request can still speculate.
 
-Each request keeps its own sampler and cache. Qwen3.5/3.6 and Glimmer
+Each request keeps its own sampler and cache. When a new request joins an
+active generation or triggers solo-to-batch preemption, valid in-flight
+drafts keyed to `(anchor_pos, anchor_token)` are preserved per request
+(`join-preserves-drafts`) instead of discarded. Qwen3.5/3.6 and Glimmer
 finish the current verifier step before yielding a speculative turn
 and retain the next proposals and their probabilities for that request.
 Stops and cancellations still take effect at individual tokens. Shared
@@ -491,7 +498,23 @@ With the Qwen4 expert cache enabled (see
 are served one at a time: `--kv-cache bf16` or `--max-batch` above 1
 refuses to start there. Its default budget is the one full `--max-seq`
 session the plan reserved (2.7 GB at 131 072 tokens), not the floor
-above.
+above. While active sessions sit below peak KV or vision reservation, the
+expert cache dynamically borrows idle headroom for extra expert slots and
+reclaims them deterministically before KV cache growth or vision passes.
+
+For multi-turn conversations where client re-tokenization shifts a prior
+assistant reply or tool call, `--decode-checkpoint-tokens` (default `2048`,
+restart-only; `0` disables) works alongside 64-token prefix-block decode
+checkpoints and assistant-turn boundary analysis so follow-up turns cut back
+only to the nearest matching 64-token boundary instead of re-prefilling the
+whole conversation.
+
+When `--mtp-drafts 0` is set, or when `--dflash2` supersedes the built-in
+MTP head without hybrid fallback (`LILY_DFLASH2_HYBRID=0`, a memory-limited
+load, or `--max-seq` within DFlash2's sliding window), Lily skips loading and
+budgeting the idle MTP head weights. DFlash2 checkpoints stream-quantize
+their BF16 weights on load in bounded ~4 MiB chunks rather than staging a
+full BF16 copy in host RAM.
 
 Qwen3.6 can spill sessions to disk with or without MTP. Restores recover
 the attention prefix, recurrent state, draft vocabulary history and MTP
@@ -545,9 +568,13 @@ This also applies when DFlash2 hands off to native MTP.
 
 On Qwen4, if you supply a DFlash2 checkpoint and both heads fit, DFlash2 can trim
 its proposals using confidence within the same ceiling, limited by its
-block size. Past its sliding window, low acceptance triggers a timed
-probe of native MTP. DFlash2 stays opt-in because it disables continuous
-batching and disk persistence.
+block size. Cost-aware multi-branch Markov tree verification
+(`LILY_QWEN4_TREE`, default on; `LILY_QWEN4_TREE=0` disables,
+`LILY_QWEN4_TREE_BUDGET` and `LILY_QWEN4_TREE_OVERHEAD` tune pruning)
+automatically falls back to linear drafting when branching does not pay off.
+Past DFlash2's sliding window, low acceptance triggers a timed probe of
+native MTP. DFlash2 disables disk persistence, while resident Qwen4,
+Qwen3.5/3.6 and Glimmer loads can still batch requests with it.
 
 On Qwen4-35B-A3B, `--loop-sidecar <path>` (`LILY_LOOP_SIDECAR`;
 [qwen4-35b-a3b.md](qwen4-35b-a3b.md)) loads an Adaptive-Looped-Qwen4 core
@@ -564,7 +591,10 @@ Its gate and ContextCopy are independent of the adaptive depth setting.
 Other models and memory-limited loads default to two when supported.
 
 ContextCopy can propose longer verbatim matches within the verification
-window. On the seven-draft Flash Q4 path, the pending token and up to
+window: up to 15 candidates on standard verify passes, and up to 255
+candidates per step via prefill-path burst verification on Qwen4 (with
+immediate handoff back to DFlash2 when a verbatim streak exits). On the
+seven-draft Flash Q4 path, the pending token and up to
 seven proposals fit the same eight-row fused calculation. Lowering the
 ceiling to two also limits copies to two on this path. This can slow long
 verbatim runs. Explicit ceilings above seven can switch to a different
