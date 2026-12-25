@@ -1428,11 +1428,19 @@ fn dequant_to_bf16(
     );
     let fn_name = if w.bits == 4 { "dequant_q4_bf16" } else { "dequant_q8_bf16" };
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+    #[cfg(target_os = "linux")]
+    let (grid_x, tg_x) = {
+        // One thread processes one 16-byte uvec4 of codes (16 Q8 or 32 Q4).
+        let gx = k / (128 / w.bits);
+        (gx, gx.min(256))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (grid_x, tg_x) = (k / (32 / w.bits), 32);
     pass.dispatch_at(
         &pipeline,
         &[w.codes.binding(), w.scales.binding(), w.biases.binding(), out.binding()],
         &[&u32_bytes(k), &u32_bytes(w.group_size)],
-        Grid::Threads { grid: (k / (32 / w.bits), n, 1), threadgroup: (32, 1, 1) },
+        Grid::Threads { grid: (grid_x, n, 1), threadgroup: (tg_x, 1, 1) },
     )
 }
 
@@ -1766,6 +1774,29 @@ pub fn int8_moe_enabled(ctx: &MetalContext, bits: usize) -> bool {
     )
 }
 
+/// Tile-aware variant of [`int8_moe_enabled`]: on `matrix16_int8` GPUs, the
+/// coalesced `T32Sg4` Q8 grouped kernel (`gemm_q8_nt_nax_i8_grouped_t32x4`,
+/// 2 M x 2 N subgroup split) beats BF16 `t32x4` by ~8.5% (+3.2% end-to-end on
+/// Qwen4 1K prefill with identical digest), so Q8 `T32Sg4` defaults ON unless
+/// `LILY_INT8_MOE=0` disables it. Q8 `T64Sg4` stays on BF16 unless opted in.
+#[cfg(target_os = "linux")]
+pub fn int8_moe_enabled_for_tile(
+    ctx: &MetalContext,
+    bits: usize,
+    tile: MoeTile,
+) -> bool {
+    if !ctx.matrix16_int8() {
+        return false;
+    }
+    if bits == 8 && tile == MoeTile::T32Sg4 {
+        return !matches!(
+            std::env::var("LILY_INT8_MOE").ok().as_deref(),
+            Some("0" | "false" | "off")
+        );
+    }
+    int8_moe_enabled(ctx, bits)
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn int8_moe_enabled(_ctx: &MetalContext, _bits: usize) -> bool {
     false
@@ -2061,6 +2092,118 @@ pub fn quant_bf16_to_i8_g32_b_qs<'a>(
         },
     )?;
     Ok((aq_b, sx_b, qs_b))
+}
+
+/// Whether the direct 2x INT8 NAX affine Q4/Q8 dense prefill GEMM
+/// (`gemm_q{4,8}_nt_nax_i8_m128` in `quant_dense_i8.comp`) is enabled on this
+/// device. Defaults ON on `matrix16_int8` GPUs (`LILY_AFFINE_I8_DENSE=0`
+/// disables it for A/B comparison against dequant+BF16 / fused dense).
+#[cfg(target_os = "linux")]
+pub fn affine_i8_dense_enabled(ctx: &MetalContext) -> bool {
+    if !ctx.matrix16_int8() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_AFFINE_I8_DENSE").ok().as_deref(),
+            Some("0" | "false" | "off")
+        )
+    })
+}
+
+/// Whether `gemm_quant_i8_sets` / `gemm_quant_i8_nt` supports this affine
+/// weight and activation/output pair.
+#[cfg(target_os = "linux")]
+pub fn affine_i8_dense_takes(a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
+    a.shape().len() == 2
+        && a.shape()[1] == w.in_features()
+        && c.numel() == a.shape()[0] * w.out_features()
+        && w.mode() == QuantMode::Affine
+        && matches!(w.bits, 4 | 8)
+        && w.in_features().is_multiple_of(64)
+        && w.group_size >= 64
+        && w.group_size.is_power_of_two()
+        && w.codes.binding().1.is_multiple_of(4)
+        && a.dtype() == DType::BF16
+        && c.dtype() == DType::BF16
+}
+
+/// Direct 2x INT8 NAX dense affine Q4/Q8 prefill GEMM across one or more
+/// sibling projections sharing BF16 input `a [M, K]`: quantizes `a` once via
+/// `i8_quant_bf16_to_g32_b_qs` into `scratch`, then dispatches
+/// `gemm_q{4,8}_nt_nax_i8_m128` (`64 N x 128 M`, 4N x 1M per subgroup) for
+/// each `(w, c)` pair with zero BF16 weight dequantization.
+#[cfg(target_os = "linux")]
+pub fn gemm_quant_i8_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    sets: &[(&QuantWeights, &Tensor)],
+    scratch: &Tensor,
+) -> Result<()> {
+    ensure!(
+        ctx.matrix16_int8(),
+        "affine INT8 dense GEMM requires 16x16x16 INT8 cooperative matrices"
+    );
+    ensure!(a.dtype() == DType::BF16 && a.shape().len() == 2, "a must be 2D BF16");
+    if sets.is_empty() || a.shape()[0] == 0 {
+        return Ok(());
+    }
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    ensure!(k.is_multiple_of(64), "affine INT8 dense GEMM needs K % 64 == 0 (got {k})");
+    let (aq_b, sx_b, qs_b) = quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?;
+    pass.level_barrier(&[scratch])?;
+    let mut barriers: Vec<&Tensor> = Vec::with_capacity(sets.len() + 1);
+    barriers.push(scratch);
+    for &(w, c) in sets {
+        let (n, wk) = check_quant(w)?;
+        ensure!(wk == k, "affine INT8 dense GEMM weight K {wk} != A K {k}");
+        ensure!(
+            affine_i8_dense_takes(a, w, c),
+            "affine INT8 dense GEMM does not support this weight/tensor layout"
+        );
+        let kernel = if w.bits == 8 {
+            "gemm_q8_nt_nax_i8_m128"
+        } else {
+            "gemm_q4_nt_nax_i8_m128"
+        };
+        let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+        pass.dispatch_at(
+            &pipe,
+            &[
+                aq_b,
+                sx_b,
+                qs_b,
+                w.codes.binding(),
+                w.scales.binding(),
+                w.biases.binding(),
+                c.binding(),
+            ],
+            &[&u32_bytes(m), &u32_bytes(n), &u32_bytes(k), &u32_bytes(w.group_size)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(64), m.div_ceil(128), 1),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+        barriers.push(c);
+    }
+    pass.level_barrier(&barriers)
+}
+
+/// Direct 2x INT8 NAX dense affine Q4/Q8 prefill GEMM for a single projection:
+/// `C[M, N] = A[M, K] . dequant(W)^T` using `scratch` for the quantized
+/// `MatB_i8` activations (no BF16 weight dequantization).
+#[cfg(target_os = "linux")]
+pub fn gemm_quant_i8_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    w: &QuantWeights,
+    c: &Tensor,
+    scratch: &Tensor,
+) -> Result<()> {
+    gemm_quant_i8_sets(ctx, pass, a, &[(w, c)], scratch)
 }
 
 /// `out[M, K]` = dequantized embedding rows for `ids` (batched prefill

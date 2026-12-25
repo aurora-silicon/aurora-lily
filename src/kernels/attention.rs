@@ -1523,6 +1523,13 @@ pub(crate) fn sdpa_prefill_with(
         );
     }
     let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+    let head_fast_desc =
+        kernel == SDPA_PREFILL_KERNEL || kernel == SDPA_PREFILL_K64_KERNEL;
+    let groups = if head_fast_desc {
+        (nq, m.div_ceil(SDPA_PREFILL_BQ), 1)
+    } else {
+        (m.div_ceil(SDPA_PREFILL_BQ), nq, 1)
+    };
     pass.dispatch_with(
         &pipeline,
         &[q.binding(), k_cache.binding(), v_cache.binding(), out.binding()],
@@ -1534,17 +1541,19 @@ pub(crate) fn sdpa_prefill_with(
             Param::U32((nq / kvh) as u32),
             Param::F32(scale),
             Param::U32(1), // parallel softmax
-            Param::U32(0), // ascending query blocks
+            Param::U32(if head_fast_desc { 2 } else { 0 }), // descending head-fastest query blocks
         ],
         Grid::Threadgroups {
             // Geometry must match the selected query tile and simdgroup count.
-            groups: (m.div_ceil(SDPA_PREFILL_BQ), nq, 1),
+            groups,
             threadgroup: (SDPA_PREFILL_THREADS, 1, 1),
         },
     )
 }
 
 const SDPA_PREFILL_KERNEL: &str = "sdpa_prefill_nax_qdev128";
+/// MAT_K64 16-byte K-load prefill flash-attention kernel on 16x16x16 matrix units.
+pub(crate) const SDPA_PREFILL_K64_KERNEL: &str = "sdpa_prefill_nax_k64";
 /// Prompt attention without matrix units (attention.comp's
 /// `sdpa_prefill_rows`): its own geometry, the same arguments.
 pub(crate) const SDPA_PREFILL_ROWS_KERNEL: &str = "sdpa_prefill_rows";
@@ -1619,6 +1628,16 @@ pub(crate) fn sdpa_prefill_kernel(ctx: &MetalContext) -> &'static str {
             && ctx.has_kernel(SDPA_PREFILL_CM2_KERNEL)
         {
             return SDPA_PREFILL_CM2_KERNEL;
+        }
+        static K64_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let k64_on = *K64_ON.get_or_init(|| {
+            !matches!(
+                std::env::var("LILY_FA_K64").ok().as_deref(),
+                Some("0") | Some("false") | Some("no")
+            )
+        });
+        if k64_on && ctx.has_kernel(SDPA_PREFILL_K64_KERNEL) {
+            return SDPA_PREFILL_K64_KERNEL;
         }
     }
     #[cfg(not(target_os = "linux"))]

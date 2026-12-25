@@ -598,12 +598,84 @@ void main() {
 }
 #endif
 
-// Materializes weights, one thread per code word: dequant_* row by row,
-// gather_rows_* the embedding rows of `ids`. The word's quant group is a
-// shift (GS is a power of two; Metal divides, which costs a thread about
-// twenty instructions on this compiler).
-#if defined(KERNEL_dequant_q4_bf16) || defined(KERNEL_dequant_q8_bf16) || defined(KERNEL_gather_rows_q4_bf16) || defined(KERNEL_gather_rows_q8_bf16)
-#if defined(KERNEL_dequant_q8_bf16) || defined(KERNEL_gather_rows_q8_bf16)
+// Materializes weights into BF16:
+// - dequant_q4_bf16 / dequant_q8_bf16: vectorized 16-byte code loads
+//   (16 Q8 or 32 Q4 codes per thread, never crossing a quant group since
+//   GS >= 128/bits) and 16-byte U32x4 BF16 stores (4x fewer loads and 16x
+//   fewer stores than 2-byte BF16x4 stores, bit-identical to bf16_weight).
+// - gather_rows_q4_bf16 / gather_rows_q8_bf16: one thread per code word.
+#if defined(KERNEL_dequant_q4_bf16) || defined(KERNEL_dequant_q8_bf16)
+uvec2 dq_bf16_words(vec4 w) {
+    uvec4 u = floatBitsToUint(w);
+    uvec4 r = (u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u;
+    return uvec2(r.x | (r.y << 16u), r.z | (r.w << 16u));
+}
+
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    BF16RO scales = BF16RO(arg(1)), biases = BF16RO(arg(2));
+    uint64_t dst = arg(3);
+    uint K = arg_u32(4), GS = arg_u32(5);
+    uint vec_idx = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    uint gs_log2 = uint(findLSB(GS));
+    uint groups = K >> gs_log2;
+#ifdef KERNEL_dequant_q8_bf16
+    uint vecs = K >> 4u; // 16 Q8 codes per uvec4
+    if (vec_idx >= vecs) return;
+    uint g = vec_idx >> (gs_log2 - 4u);
+    float s = float(scales.v[row * groups + g]);
+    float b = float(biases.v[row * groups + g]);
+    uvec4 w4 = U32x4RO(arg(0) + uint64_t(row) * uint64_t(K)).v[vec_idx];
+    uint64_t dst_row = dst + uint64_t(row) * (2ul * uint64_t(K));
+    if ((dst_row & 3ul) == 0ul) {
+        U32x4 d4 = U32x4(dst_row);
+        d4.v[2u * vec_idx]      = uvec4(dq_bf16_words(q8_codes(w4.x) * s + b),
+                                        dq_bf16_words(q8_codes(w4.y) * s + b));
+        d4.v[2u * vec_idx + 1u] = uvec4(dq_bf16_words(q8_codes(w4.z) * s + b),
+                                        dq_bf16_words(q8_codes(w4.w) * s + b));
+    } else {
+        BF16x4 d = BF16x4(dst_row);
+        d.v[4u * vec_idx + 0u] = bf16_weight(q8_codes(w4.x) * s + b);
+        d.v[4u * vec_idx + 1u] = bf16_weight(q8_codes(w4.y) * s + b);
+        d.v[4u * vec_idx + 2u] = bf16_weight(q8_codes(w4.z) * s + b);
+        d.v[4u * vec_idx + 3u] = bf16_weight(q8_codes(w4.w) * s + b);
+    }
+#else
+    uint vecs = K >> 5u; // 32 Q4 codes per uvec4
+    if (vec_idx >= vecs) return;
+    uint g = vec_idx >> (gs_log2 - 5u);
+    float s = float(scales.v[row * groups + g]);
+    float b = float(biases.v[row * groups + g]);
+    uvec4 w4 = U32x4RO(arg(0) + uint64_t(row) * (uint64_t(K) >> 1u)).v[vec_idx];
+    uint64_t dst_row = dst + uint64_t(row) * (2ul * uint64_t(K));
+    if ((dst_row & 3ul) == 0ul) {
+        U32x4 d4 = U32x4(dst_row);
+        d4.v[4u * vec_idx + 0u] = uvec4(dq_bf16_words(q4_lo(w4.x) * s + b),
+                                        dq_bf16_words(q4_hi(w4.x) * s + b));
+        d4.v[4u * vec_idx + 1u] = uvec4(dq_bf16_words(q4_lo(w4.y) * s + b),
+                                        dq_bf16_words(q4_hi(w4.y) * s + b));
+        d4.v[4u * vec_idx + 2u] = uvec4(dq_bf16_words(q4_lo(w4.z) * s + b),
+                                        dq_bf16_words(q4_hi(w4.z) * s + b));
+        d4.v[4u * vec_idx + 3u] = uvec4(dq_bf16_words(q4_lo(w4.w) * s + b),
+                                        dq_bf16_words(q4_hi(w4.w) * s + b));
+    } else {
+        BF16x4 d = BF16x4(dst_row);
+        d.v[8u * vec_idx + 0u] = bf16_weight(q4_lo(w4.x) * s + b);
+        d.v[8u * vec_idx + 1u] = bf16_weight(q4_hi(w4.x) * s + b);
+        d.v[8u * vec_idx + 2u] = bf16_weight(q4_lo(w4.y) * s + b);
+        d.v[8u * vec_idx + 3u] = bf16_weight(q4_hi(w4.y) * s + b);
+        d.v[8u * vec_idx + 4u] = bf16_weight(q4_lo(w4.z) * s + b);
+        d.v[8u * vec_idx + 5u] = bf16_weight(q4_hi(w4.z) * s + b);
+        d.v[8u * vec_idx + 6u] = bf16_weight(q4_lo(w4.w) * s + b);
+        d.v[8u * vec_idx + 7u] = bf16_weight(q4_hi(w4.w) * s + b);
+    }
+#endif
+}
+#endif
+
+#if defined(KERNEL_gather_rows_q4_bf16) || defined(KERNEL_gather_rows_q8_bf16)
+#if defined(KERNEL_gather_rows_q8_bf16)
 #define WORD_CODES 4
 #else
 #define WORD_CODES 8
@@ -612,19 +684,11 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     BF16 scales = BF16(arg(1)), biases = BF16(arg(2));
     uint w = thread_position_in_grid.x;
-#if defined(KERNEL_gather_rows_q4_bf16) || defined(KERNEL_gather_rows_q8_bf16)
     uint64_t dst = arg(4);
     uint K = arg_u32(5), GS = arg_u32(6);
     uint words = K / WORD_CODES;
     if (w >= words) return;
     uint row = U32(arg(3)).v[thread_position_in_grid.y];
-#else
-    uint64_t dst = arg(3);
-    uint K = arg_u32(4), GS = arg_u32(5);
-    uint words = K / WORD_CODES;
-    if (w >= words) return;
-    uint row = thread_position_in_grid.y;
-#endif
     uint gs_log2 = uint(findLSB(GS));
     uint groups = K >> gs_log2;
     uint g = w >> (gs_log2 - (WORD_CODES == 8 ? 3 : 2));

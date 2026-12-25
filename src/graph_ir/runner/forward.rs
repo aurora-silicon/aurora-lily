@@ -2143,15 +2143,16 @@ pub(super) fn qweight_route(
         }
         if out_dtype == DType::BF16 && q.rows > 0 && q.cols > 0 {
             #[cfg(target_os = "linux")]
+            let i8_q4k_ok = q.ty == GgmlType::Q4K
+                && q.layout == glm53::QWeightLayout::RowMajor
+                && qwen_gguf::i8_q4k_dense_enabled(ctx)
+                && q.cols.is_multiple_of(256)
+                && q.t.binding().1.is_multiple_of(2)
+                && qwen_gguf::gemm_q4_k_i8_scratch_bytes(m, q.cols)
+                    .is_some_and(|need| scratch_bytes >= need);
+            #[cfg(target_os = "linux")]
             {
-                if q.ty == GgmlType::Q4K
-                    && q.layout == glm53::QWeightLayout::RowMajor
-                    && qwen_gguf::i8_q4k_dense_enabled(ctx)
-                    && q.cols.is_multiple_of(256)
-                    && q.t.binding().1.is_multiple_of(2)
-                    && qwen_gguf::gemm_q4_k_i8_scratch_bytes(m, q.cols)
-                        .is_some_and(|need| scratch_bytes >= need)
-                {
+                if i8_q4k_ok && qwen_gguf::i8_q4k_force_before_bx() {
                     return Some(GgufRoute::I8Q4k);
                 }
                 if q.ty == GgmlType::Q8_0
@@ -2170,6 +2171,10 @@ pub(super) fn qweight_route(
                 && m.checked_mul(q.rows).is_some_and(|need| f32_scratch_elems >= need)
             {
                 return Some(GgufRoute::Glm53BxToBf16);
+            }
+            #[cfg(target_os = "linux")]
+            if i8_q4k_ok {
+                return Some(GgufRoute::I8Q4k);
             }
             if matches!(
                 q.ty,
@@ -2432,6 +2437,23 @@ fn dispatch_linear(
                 }
             } else {
                 let x2 = x.view(0, &[m, qw.in_features()])?;
+                #[cfg(target_os = "linux")]
+                if m >= 128
+                    && qw.out_features() >= 512
+                    && quant::affine_i8_dense_enabled(ctx)
+                    && quant::affine_i8_dense_takes(&x2, qw, y)
+                    && quant::i8_b_qs_scratch_bytes(m, qw.in_features())
+                        .is_some_and(|need| dequant_scratch.byte_len() >= need)
+                {
+                    return quant::gemm_quant_i8_nt(
+                        ctx,
+                        pass,
+                        &x2,
+                        qw,
+                        y,
+                        dequant_scratch,
+                    );
+                }
                 quant::gemm_quant_bf16_nt(ctx, pass, &x2, qw, y, dequant_scratch)
             }
         }

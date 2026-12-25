@@ -9877,7 +9877,10 @@ fn gemm_q4_k_i8_sets_matches_cpu_and_propagates_nan() {
         (7, 256, vec![33, 64]),
         (16, 512, vec![64]),
         (17, 256, vec![70]),
+        (64, 512, vec![64, 130]),
         (65, 512, vec![64, 130]),
+        (512, 256, vec![130]),
+        (1024, 256, vec![192]),
     ] {
         let total_n: usize = part_ns.iter().sum();
         let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * k);

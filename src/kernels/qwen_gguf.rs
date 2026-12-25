@@ -5633,11 +5633,19 @@ pub fn i8_dense_enabled(ctx: &MetalContext) -> bool {
     ctx.matrix16_int8() && qwen_i8_dense_enabled()
 }
 
-/// Whether opt-in M5 16x16x16 `SINT8 x SINT8 -> SINT32` Q4_K dense prefill
-/// GEMM is enabled (`LILY_INT8_PREFILL=1`).
+/// Whether M5 16x16x16 `SINT8 x SINT8 -> SINT32` Q4_K dense prefill GEMM is
+/// enabled (`LILY_INT8_PREFILL=0`, `LILY_QWEN_I8_PREFILL=0`, or
+/// `LILY_QWEN_I8_DENSE=0` disables it).
 #[cfg(target_os = "linux")]
 pub fn i8_q4k_dense_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix16_int8() && env_flag_strict_on("LILY_INT8_PREFILL")
+    ctx.matrix16_int8() && qwen_i8_dense_enabled()
+}
+
+/// Whether `LILY_INT8_PREFILL=1` explicitly forces `I8Q4k` ahead of
+/// `Glm53BxToBf16` when `2 * m < K`.
+#[cfg(target_os = "linux")]
+pub fn i8_q4k_force_before_bx() -> bool {
+    env_flag_strict_on("LILY_INT8_PREFILL")
 }
 
 /// Whether M5 16x16x16 `SINT8 x SINT8 -> SINT32` grouped Q8_0/Q4_K MoE prefill
@@ -5695,22 +5703,8 @@ pub fn gemm_q4_k_i8_sets(
     let (aq_b, sx_b, qs_b) =
         crate::kernels::quant::quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?;
     pass.level_barrier(&[scratch])?;
-    let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
-        ("qg_gemm_q4_k_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
-    } else if m <= 64 {
-        ("qg_gemm_q4_k_nt_nax_i8_direct", 64usize, 128usize, 64usize)
-    } else if m >= 256 {
-        if q4k_i8_tile_override() == Some(128) {
-            ("qg_gemm_q4_k_nt_nax_i8_m128", 64usize, 256usize, 128usize)
-        } else {
-            ("qg_gemm_q4_k_nt_nax_i8_m256", 64usize, 256usize, 256usize)
-        }
-    } else if q4k_i8_tile_override() == Some(256) {
-        ("qg_gemm_q4_k_nt_nax_i8_m256", 64usize, 256usize, 256usize)
-    } else {
-        ("qg_gemm_q4_k_nt_nax_i8_m128", 64usize, 256usize, 128usize)
-    };
-    let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
+    let min_m256_wgs = if ctx.is_m5_ultra() { 160usize } else { 80usize };
+    let tile_ov = q4k_i8_tile_override();
     let mut outs: Vec<&Tensor> = Vec::with_capacity(sets.len());
     for &(parts, c) in sets {
         let ldc: usize = parts.iter().map(|p| p.rows).sum();
@@ -5729,6 +5723,32 @@ pub fn gemm_q4_k_i8_sets(
                 "Q4_K i8 GEMM output"
             );
             let n = p.rows;
+            let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
+                ("qg_gemm_q4_k_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
+            } else if m <= 64 {
+                ("qg_gemm_q4_k_nt_nax_i8_direct", 64usize, 128usize, 64usize)
+            } else if m >= 256 {
+                let use_m256 = match tile_ov {
+                    Some(128) => false,
+                    Some(256) => true,
+                    // On 80-core M5 Ultra, 4N x 1M m128 (32 acc regs, 2x WGs)
+                    // beats m256 (64 acc regs) across 1K/4K/8K prefill.
+                    _ => {
+                        !ctx.is_m5_ultra()
+                            && n.div_ceil(64) * m.div_ceil(256) >= min_m256_wgs
+                    }
+                };
+                if use_m256 {
+                    ("qg_gemm_q4_k_nt_nax_i8_m256", 64usize, 256usize, 256usize)
+                } else {
+                    ("qg_gemm_q4_k_nt_nax_i8_m128", 64usize, 256usize, 128usize)
+                }
+            } else if tile_ov == Some(256) {
+                ("qg_gemm_q4_k_nt_nax_i8_m256", 64usize, 256usize, 256usize)
+            } else {
+                ("qg_gemm_q4_k_nt_nax_i8_m128", 64usize, 256usize, 128usize)
+            };
+            let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
             pass.dispatch_at(
                 &gemm_pipe,
                 &[aq_b, sx_b, qs_b, p.t.binding(), c.binding()],
