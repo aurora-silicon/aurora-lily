@@ -562,6 +562,7 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
             .is_some_and(|need| scratch.byte_len() >= need)
     {
         let mut i8_sets: Vec<(&QuantWeights, &Tensor)> = Vec::with_capacity(N);
+        let mut i8_linear: Vec<(&LinearWeights, &Tensor)> = Vec::with_capacity(N);
         let mut rest: Vec<(&LinearWeights, &Tensor)> = Vec::new();
         let mut total_i8_n = 0usize;
         for (w, out) in projections {
@@ -571,12 +572,14 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
             {
                 total_i8_n += qw.out_features();
                 i8_sets.push((qw, out));
+                i8_linear.push((w, out));
             } else {
                 rest.push((w, out));
             }
         }
         if !i8_sets.is_empty() && total_i8_n >= I8_DENSE_MIN_N {
             quant::gemm_quant_i8_sets(ctx, pass, a, &i8_sets, scratch)?;
+            apply_linear_sets_lora(ctx, pass, a, &i8_linear, m)?;
             for (w, out) in rest {
                 project_mat(ctx, pass, a, w, out, scratch)?;
             }
@@ -593,7 +596,7 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
         if let Some(sets) = affine_sets
             && skinny::gemm_skinny_cmat_sets(ctx, pass, a, &sets)?
         {
-            return Ok(());
+            return apply_linear_sets_lora(ctx, pass, a, &projections, m);
         }
     }
     if skinny::stack_as_slices(m)
@@ -1267,7 +1270,12 @@ pub(crate) fn prefill_moe(
             )?;
             Some(c)
         }
-        Some(c) if skinny_q8(&shared.gate_up_proj) && skinny_q8(&moe_w.shared_gate) => {
+        Some(c)
+            if skinny_q8(&shared.gate_up_proj)
+                && skinny_q8(&moe_w.shared_gate)
+                && !shared.gate_up_proj.has_lora()
+                && !moe_w.shared_gate.has_lora() =>
+        {
             router_project_rows(
                 ctx,
                 pass,
