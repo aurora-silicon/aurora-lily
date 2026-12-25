@@ -223,12 +223,8 @@ impl<M: LanguageModel> Engine<M> {
     }
 
     /// Whether neural batched drafting should run for this engine's model.
-    pub(super) fn neural_batch_verify_active(&mut self) -> bool {
-        #[cfg(target_os = "linux")]
-        let has_dflash2 = self.model.calibration_head().is_some();
-        #[cfg(not(target_os = "linux"))]
-        let has_dflash2 = false;
-        let has_dflash2_batch = has_dflash2
+    pub(super) fn neural_batch_verify_active(&self) -> bool {
+        let has_dflash2_batch = self.model.has_neural_batch_drafter()
             && self.drafts > 0
             && self.model.max_verify_batch_rows(&self.scratch) > 0;
         self.batch_verify.uses_neural(has_dflash2_batch)
@@ -325,7 +321,9 @@ impl<M: LanguageModel> Engine<M> {
                             step0: row.generated.len(),
                         })
                         .collect();
-                    let out = model.draft_initial_batch(ctx, scratch, &mut reqs)?;
+                    let out = model.draft_initial_batch_budgeted(
+                        ctx, scratch, &mut reqs, spare, width,
+                    )?;
                     Ok(out.map(|batch_ids| (active_rows, batch_ids)))
                 };
                 // First request full per-session ceilings so backends with

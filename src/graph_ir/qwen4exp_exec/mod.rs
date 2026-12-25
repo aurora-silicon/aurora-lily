@@ -1319,6 +1319,18 @@ impl Qwen4ExpGraphExec {
             .as_ref()
             .map(|df| DFlash2State::new(ctx, &df.config))
             .transpose()?;
+        let dflash2_full_layers = self
+            .dflash2
+            .as_ref()
+            .map(|df| {
+                df.config
+                    .layer_sliding_window
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(l, win)| win.is_none().then_some(l))
+                    .collect()
+            })
+            .unwrap_or_default();
         let hybrid = match (&self.dflash2, &self.mtp) {
             (Some(df), Some(_)) => Some(HybridDrafter::new(df.config.sliding_window)),
             _ => None,
@@ -1336,6 +1348,7 @@ impl Qwen4ExpGraphExec {
             ple,
             mtp,
             dflash2,
+            dflash2_full_layers,
             hybrid,
             last_draft_dflash2: starts_dflash2,
             last_verified_dflash2: starts_dflash2,

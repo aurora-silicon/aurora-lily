@@ -2992,6 +2992,10 @@ impl Scheduling for GraphModel {
         }
     }
 
+    fn has_neural_batch_drafter(&self) -> bool {
+        matches!(&self.backend, GraphBackend::Qwen4Exp(exec) if exec.has_dflash2())
+    }
+
     fn draft_initial_batch(
         &self,
         ctx: &MetalContext,
@@ -3046,6 +3050,44 @@ impl Scheduling for GraphModel {
         }
     }
 
+    fn draft_initial_batch_budgeted(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut GraphScratch,
+        requests: &mut [DraftRequest<'_, GraphState>],
+        spare: usize,
+        batch_width: usize,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        match (&self.backend, &mut scratch.inner) {
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
+                let mut inner: Vec<DraftRequest<'_, Qwen4ExpGraphState>> = requests
+                    .iter_mut()
+                    .map(|r| match &mut r.state.inner {
+                        GraphStateInner::Qwen4Exp(st) => Ok(DraftRequest {
+                            state: &mut **st,
+                            slot: r.slot,
+                            first: r.first,
+                            drafts: r.drafts,
+                            params: r.params,
+                            step0: r.step0,
+                        }),
+                        _ => {
+                            bail!("graph_ir draft_initial_batch state backend mismatch")
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                exec.draft_initial_batch_with_budget(
+                    ctx,
+                    b,
+                    scratch.qwen4_batch_draft.as_deref_mut(),
+                    &mut inner,
+                    Some((spare, batch_width)),
+                )
+            }
+            _ => self.draft_initial_batch(ctx, scratch, requests),
+        }
+    }
+
     fn supports_rows_parking(&self) -> bool {
         if self.max_batch_rows() == 0 {
             return false;
@@ -3095,7 +3137,10 @@ impl Scheduling for GraphModel {
                     let mut staged: Vec<(&mut Qwen4ExpGraphState, u32)> = rows
                         .iter_mut()
                         .map(|r| match &mut r.state.inner {
-                            GraphStateInner::Qwen4Exp(qs) => Ok((&mut **qs, r.token)),
+                            GraphStateInner::Qwen4Exp(qs) => {
+                                qs.ensure_dflash2_full_capacity(ctx, qs.pos + 1)?;
+                                Ok((&mut **qs, r.token))
+                            }
                             _ => bail!("graph_ir commit_rows state backend mismatch"),
                         })
                         .collect::<Result<_>>()?;
@@ -3159,8 +3204,15 @@ impl Scheduling for GraphModel {
                     crate::engine::batch::validate(
                         rows,
                         self.max_batch_rows(),
-                        |_, st| match &st.inner {
-                            GraphStateInner::Qwen4Exp(_) => Ok(()),
+                        |r, st| match &st.inner {
+                            GraphStateInner::Qwen4Exp(qs) => {
+                                ensure!(
+                                    qs.pos < qs.capacity(),
+                                    "row {r}: parked decode step past state capacity {}",
+                                    qs.capacity()
+                                );
+                                Ok(())
+                            }
                             _ => bail!("graph_ir park_rows state backend mismatch"),
                         },
                     )?;

@@ -42,8 +42,13 @@ fn apply_batched_dflash2_budget_shifts_rows_toward_high_confidence_sessions() {
         },
     ];
     let caps = [7, 7, 7, 7];
-    let (tokens, alloc) =
-        apply_batched_dflash2_budget(&proposals, &caps, 12, Some(VerifyCost::DEFAULT));
+    let (tokens, alloc) = apply_batched_dflash2_budget(
+        &proposals,
+        &caps,
+        12,
+        4,
+        Some(VerifyCost::DEFAULT),
+    );
 
     let total: usize = alloc.iter().sum();
     assert!(total <= 12, "allocated {total} exceeds spare=12");
@@ -70,10 +75,45 @@ fn apply_batched_dflash2_budget_handles_ungated_and_nonfinite_probs() {
         },
     ];
     let caps = [4, 3];
-    let (tokens, alloc) = apply_batched_dflash2_budget(&proposals, &caps, 4, None);
+    let (tokens, alloc) = apply_batched_dflash2_budget(&proposals, &caps, 4, 2, None);
     assert_eq!(alloc.iter().sum::<usize>(), 4);
     assert!(alloc[0] <= 2, "NaN probability at index 2 must stop allocation");
     assert!(alloc[1] <= 3);
+    assert_eq!(tokens[0].len(), alloc[0]);
+    assert_eq!(tokens[1].len(), alloc[1]);
+}
+
+#[test]
+fn apply_batched_dflash2_budget_respects_mixed_spare_and_full_batch_width() {
+    // Simulates a B = 4 packed batch where 1 session already consumed 6 copy
+    // rows (leaving `spare = 6`) and 1 session has `left == 1`, so only 2
+    // neural sessions draft. The allocator must stay within `spare = 6` and
+    // preserve the highest-confidence stream rather than over-allocating and
+    // relying on index-order trimming.
+    let proposals = vec![
+        DFlash2BatchProposal {
+            tokens: vec![1, 2, 3, 4, 5, 6],
+            probs: vec![0.99, 0.98, 0.97, 0.96, 0.95, 0.94],
+        },
+        DFlash2BatchProposal {
+            tokens: vec![10, 11, 12, 13, 14, 15],
+            probs: vec![0.60, 0.55, 0.50, 0.45, 0.40, 0.35],
+        },
+    ];
+    let caps = [6, 6];
+    let (tokens, alloc) = apply_batched_dflash2_budget(
+        &proposals,
+        &caps,
+        6,
+        4,
+        Some(VerifyCost::DEFAULT),
+    );
+    let total: usize = alloc.iter().sum();
+    assert!(total <= 6, "allocated {total} exceeds remaining spare=6");
+    assert!(
+        alloc[0] > alloc[1],
+        "higher-confidence stream should receive the bulk of remaining spare: {alloc:?}"
+    );
     assert_eq!(tokens[0].len(), alloc[0]);
     assert_eq!(tokens[1].len(), alloc[1]);
 }

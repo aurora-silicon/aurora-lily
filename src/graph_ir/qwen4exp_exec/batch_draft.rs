@@ -325,6 +325,21 @@ impl Qwen4ExpGraphExec {
         batch_sc: Option<&mut Qwen4BatchDraftScratch>,
         requests: &mut [DraftRequest<'_, Qwen4ExpGraphState>],
     ) -> Result<Option<Vec<Vec<u32>>>> {
+        self.draft_initial_batch_with_budget(ctx, bs, batch_sc, requests, None)
+    }
+
+    /// Like [`Self::draft_initial_batch`], with an optional `(spare, batch_width)`
+    /// budget from the caller so mixed copy/neural or `left == 1` batches
+    /// allocate strictly inside the true remaining verify rows and scale step
+    /// cost by the full batch width.
+    pub(crate) fn draft_initial_batch_with_budget(
+        &self,
+        ctx: &MetalContext,
+        bs: &Qwen4ExpGraphBatchScratch,
+        batch_sc: Option<&mut Qwen4BatchDraftScratch>,
+        requests: &mut [DraftRequest<'_, Qwen4ExpGraphState>],
+        budget: Option<(usize, usize)>,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
         if !batch_dflash2_enabled() || requests.len() < 2 {
             return Ok(None);
         }
@@ -407,10 +422,21 @@ impl Qwen4ExpGraphExec {
         )?;
 
         let total_rows = self.max_verify_batch_rows(bs, Some(bsc));
-        let total_spare = total_rows.saturating_sub(requests.len());
+        let (total_spare, batch_width) = match budget {
+            Some((spare, width)) => {
+                let bw = width.max(requests.len());
+                (spare.min(total_rows.saturating_sub(bw)), bw)
+            }
+            None => (total_rows.saturating_sub(requests.len()), requests.len()),
+        };
         let gate = self.batch_verify_cost_gate(max_n);
-        let (tokens, _alloc) =
-            apply_batched_dflash2_budget(&proposals, &caps, total_spare, gate);
+        let (tokens, _alloc) = apply_batched_dflash2_budget(
+            &proposals,
+            &caps,
+            total_spare,
+            batch_width,
+            gate,
+        );
         Ok(Some(tokens))
     }
 
@@ -556,7 +582,19 @@ impl Qwen4ExpGraphExec {
                 state.pos,
                 state.rope_delta
             );
-            ensure!(state.dflash2.is_some(), "missing DFlash2 state in batch run");
+            let dst =
+                state.dflash2.as_ref().context("missing DFlash2 state in batch run")?;
+            for (l, win) in df.config.layer_sliding_window.iter().enumerate() {
+                if win.is_none() {
+                    ensure!(
+                        state.pos + len <= dst.layer_ring_slots[l],
+                        "batch run {}..{} exceeds DFlash2 full-attention layer {l} capacity {}",
+                        state.pos,
+                        state.pos + len,
+                        dst.layer_ring_slots[l]
+                    );
+                }
+            }
             if let Some(h) = &state.hybrid {
                 h.invalidate_mtp();
             }
@@ -937,6 +975,7 @@ impl Qwen4ExpGraphExec {
                     0,
                     m,
                 )?;
+                pass.level_barrier(&[&dsc.aux_verify])?;
             }
         }
 
@@ -1035,6 +1074,12 @@ impl Qwen4ExpGraphExec {
                 row.state.pos,
                 row.state.capacity,
                 b.drafts.len()
+            );
+            ensure!(
+                row.state.pos as i64 + row.state.rope_delta >= 0,
+                "verify_batch rotary position {} + {} is negative",
+                row.state.pos,
+                row.state.rope_delta
             );
             if let Some(dst) = &mut row.state.dflash2 {
                 dst.ensure_full_capacity_for_pos(
@@ -1534,6 +1579,7 @@ impl Qwen4ExpGraphExec {
                     0,
                     n,
                 )?;
+                pass.level_barrier(&[&dsc.aux_verify])?;
             }
         }
 
@@ -1794,6 +1840,26 @@ impl Qwen4ExpGraphExec {
                     )?;
                 }
                 pass.end()?.commit()?.wait_polled()?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (heads, conv_c, conv_s);
+                if kept < len
+                    && let (Some(pst), Some(ple_x)) = (&state.ple, &sp.ple_conv_in)
+                {
+                    let pass = ctx.begin_concurrent()?;
+                    pass.set_label("qwen4exp graph finish_verify_block ple");
+                    let x = slice_rows(ple_x, offset, len)?;
+                    conv_window_rollback(
+                        ctx,
+                        &pass,
+                        &pst.conv_windows[slot],
+                        &x,
+                        &pst.conv_windows[1 - slot],
+                        kept,
+                    )?;
+                    pass.end()?.commit()?.wait_polled()?;
+                }
             }
             state.conv_slot = 1 - slot;
         }

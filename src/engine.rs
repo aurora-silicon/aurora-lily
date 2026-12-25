@@ -1445,6 +1445,13 @@ pub trait Scheduling: ModelState {
         anyhow::bail!("this model cannot batch decode steps across sessions")
     }
 
+    /// Whether this model has a shared neural batch drafter (e.g. Qwen4 DFlash2)
+    /// that can be auto-enabled for batched verification regardless of whether
+    /// confidence-gate calibration is active.
+    fn has_neural_batch_drafter(&self) -> bool {
+        false
+    }
+
     /// Propose initial neural drafts for several sessions in one shared GPU pass,
     /// writing each session's draft distributions directly into its batch slot.
     /// Returning `Ok(None)` falls back to per-session [`Speculation::draft_initial`].
@@ -1455,6 +1462,22 @@ pub trait Scheduling: ModelState {
         _requests: &mut [DraftRequest<'_, Self::State>],
     ) -> Result<Option<Vec<Vec<u32>>>> {
         Ok(None)
+    }
+
+    /// Like [`Self::draft_initial_batch`], while passing the remaining packed
+    /// verify row budget (`spare`) and the total concurrent batch width
+    /// (`batch_width`, including non-neural rows) so confidence-budgeted
+    /// drafters allocate inside the true remaining budget and scale step cost
+    /// by the full batch width.
+    fn draft_initial_batch_budgeted(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Self::Scratch,
+        requests: &mut [DraftRequest<'_, Self::State>],
+        _spare: usize,
+        _batch_width: usize,
+    ) -> Result<Option<Vec<Vec<u32>>>> {
+        self.draft_initial_batch(ctx, scratch, requests)
     }
 }
 

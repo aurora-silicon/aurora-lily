@@ -510,6 +510,9 @@ fn project_lm_head_chunked(
         let a_r = pred_hs.view(r * h, &[rows, h])?;
         let c_r = out.view(r * out_cols, &[rows, out_cols])?;
         project_mat(ctx, pass, &a_r, w, &c_r, dequant)?;
+        if r + chunk_max < total_pred {
+            pass.level_barrier(&[dequant])?;
+        }
     }
     Ok(())
 }
@@ -701,6 +704,7 @@ where
                 low_rows,
                 dequant,
             )?;
+            pass.level_barrier(&[dequant])?;
             project_lm_head_chunked(
                 ctx,
                 &pass,
@@ -867,39 +871,52 @@ pub(crate) fn batch_verify_cost(base: VerifyCost, batch_size: usize) -> VerifyCo
 /// Greedily allocates `total_spare` verify rows across `proposals` by marginal
 /// conditional acceptance probability via [`allocate_batched_dflash2_budget`].
 ///
-/// When `cost` is `Some(c)`, normalizes `c` for the active batch width via
-/// [`batch_verify_cost`] and stops early once adding a row would lower
-/// aggregate expected tokens per unit step cost. When `cost` is `None` (gating
-/// disabled), assigns all positive-gain proposals up to `caps` and
+/// `batch_width` is the total number of concurrent requests in the packed step
+/// (including non-neural copy/`left == 1` rows). When `cost` is `Some(c)`,
+/// normalizes `c` for `batch_width` via [`batch_verify_cost`] and pads the
+/// expected-token baseline to `batch_width` so adding a neural verify row is
+/// judged against the true full-batch step throughput. When `cost` is `None`
+/// (gating disabled), assigns all positive-gain proposals up to `caps` and
 /// `total_spare`.
 pub(crate) fn apply_batched_dflash2_budget(
     proposals: &[DFlash2BatchProposal],
     caps: &[usize],
     total_spare: usize,
+    batch_width: usize,
     cost: Option<VerifyCost>,
 ) -> (Vec<Vec<u32>>, Vec<usize>) {
-    let prob_slices: Vec<&[f32]> =
-        proposals.iter().map(|p| p.probs.as_slice()).collect();
     let active_batch = proposals
         .iter()
         .zip(caps.iter())
         .filter(|(p, c)| !p.tokens.is_empty() && **c > 0)
-        .count()
-        .max(1);
+        .count();
+    let cost_width = batch_width.max(proposals.len()).max(active_batch).max(1);
+    let mut prob_slices: Vec<&[f32]> = Vec::with_capacity(cost_width);
+    prob_slices.extend(proposals.iter().map(|p| p.probs.as_slice()));
+    let mut alloc_caps: Vec<usize> = Vec::with_capacity(cost_width);
+    alloc_caps.extend_from_slice(&caps[..proposals.len().min(caps.len())]);
+    while alloc_caps.len() < proposals.len() {
+        alloc_caps.push(0);
+    }
+    while prob_slices.len() < cost_width {
+        prob_slices.push(&[]);
+        alloc_caps.push(0);
+    }
     let (first_cost, marginal_slope) = match cost {
         Some(base) => {
-            let scaled = batch_verify_cost(base, active_batch);
+            let scaled = batch_verify_cost(base, cost_width);
             (scaled.first, scaled.marginal)
         }
         None => (0.0, 0.0),
     };
-    let alloc = allocate_batched_dflash2_budget(
+    let mut alloc = allocate_batched_dflash2_budget(
         &prob_slices,
-        caps,
+        &alloc_caps,
         total_spare,
         first_cost,
         marginal_slope,
     );
+    alloc.truncate(proposals.len());
     let tokens = proposals
         .iter()
         .zip(alloc.iter())
