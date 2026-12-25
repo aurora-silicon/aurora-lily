@@ -238,7 +238,8 @@ fn moe_gu_sg(ctx: &MetalContext) -> usize {
             Some("8") => Some(8),
             _ => None,
         });
-    env.unwrap_or_else(|| if ctx.is_m5_ultra() { 4 } else { 1 })
+    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    env.unwrap_or_else(|| if ctx.is_m5_ultra() { 4 } else { 1 }).min(max_sg)
 }
 
 /// Output rows per workgroup for `moe_gather_gemv_q{4,8}_down_combine_i8` and
