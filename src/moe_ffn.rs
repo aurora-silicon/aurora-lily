@@ -1172,6 +1172,12 @@ pub(crate) struct PrefillMoeIo<'a> {
     pub hc_inject: Option<qwen_gguf::HcInjectTarget<'a>>,
 }
 
+#[cfg(target_os = "linux")]
+fn qwen_hc_unfused_env() -> bool {
+    static UNFUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNFUSED.get_or_init(|| std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some())
+}
+
 /// Whether chunked `moe_smallm_q4` execution is enabled for `m = 9..=16` on
 /// Linux (`LILY_MOE_SMALLM_M16`, default on).
 #[cfg(target_os = "linux")]
@@ -1523,7 +1529,7 @@ pub(crate) fn prefill_moe(
                         plan,
                     )?;
                     pass.level_barrier(&[&ms.ed, &ms.shared_out])?;
-                    if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                    if !qwen_hc_unfused_env()
                         && let Some(hc) = io.hc_inject
                         && h.is_multiple_of(4)
                         && hc.g > 0
@@ -1665,7 +1671,7 @@ pub(crate) fn prefill_moe(
                 return Ok(false);
             }
             #[cfg(target_os = "linux")]
-            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            if !qwen_hc_unfused_env()
                 && let Some(hc) = io.hc_inject
                 && moe::moe_smallm_down_combine_hc_inject_supported(down_w, h, m, hc.g)
             {

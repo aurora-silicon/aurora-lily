@@ -1198,12 +1198,12 @@ impl<M: LanguageModel> Engine<M> {
                     && let Some(turn) = row.turn.take()
                     && let Some(&last) = row.generated.last()
                 {
-                    let proposals = turn.into_proposals();
+                    let (proposals, from_copy) = turn.into_proposals_with_copy();
                     row.pending_draft = verify::PendingDraft::new(
                         row.req.session.state.pos(),
                         last,
                         proposals,
-                        false,
+                        from_copy,
                     );
                 }
                 model.move_sampler_counts(

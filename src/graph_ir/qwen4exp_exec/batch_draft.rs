@@ -24,8 +24,8 @@ use super::state::{HcScratch, PleScratch, PrefillScratch, QsaScratch};
 use super::*;
 use crate::dflash2::VerifyCost;
 use crate::dflash2_batch::{
-    DFlash2BatchRequest, DFlash2BatchScratch, apply_batched_dflash2_budget,
-    run_dflash2_draft_batch,
+    DFlash2BatchProposal, DFlash2BatchRequest, DFlash2BatchScratch,
+    apply_batched_dflash2_budget, batch_verify_cost, run_dflash2_draft_batch,
 };
 use crate::engine::{DraftRequest, VerifyBlock};
 use crate::kernels::sample::samples;
@@ -92,7 +92,7 @@ impl Qwen4BatchDraftScratch {
         } else {
             base_verify_rows
         };
-        let logits_rows = base_verify_rows.clamp(1, skinny::DENSE_SMALLM_THRESHOLD);
+        let logits_rows = max_verify_rows.clamp(1, skinny::DENSE_SMALLM_THRESHOLD);
         let narrow = (df.config.vocab_size == QWEN38_VOCAB)
             .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
         let use_strided_narrow = exec.lm_head.gguf().is_some();
@@ -173,6 +173,152 @@ impl Qwen4BatchDraftScratch {
         self.verify_prefill
             .as_ref()
             .context("Qwen4BatchDraftScratch missing verify_prefill")
+    }
+}
+
+/// Measured relative step-cost cliff when crossing from `n <= 16`
+/// (`skinny_cmat`, `moe_smallm`, 1x `lm_head`) to `n = 17..=64` (2x `lm_head`,
+/// dense NAX 32-row tile, sorted MoE) on M5 Ultra, plus the sublinear
+/// wide-regime marginal slope ratio reflecting expert-overlap saturation
+/// (`m = 20..=64`).
+const DEFAULT_WIDE_VERIFY_CLIFF: f32 = 0.16;
+const WIDE_VERIFY_MARGINAL_RATIO: f32 = 0.45;
+
+fn wide_verify_cliff_env() -> f32 {
+    static CLIFF: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *CLIFF.get_or_init(|| {
+        std::env::var("LILY_WIDE_VERIFY_CLIFF")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_WIDE_VERIFY_CLIFF)
+    })
+}
+
+/// Two-regime batched verify budget selector comparing the best narrow
+/// allocation (`total_rows <= 16`) against the best wide allocation
+/// (`total_rows = 17..=64`) under the measured `n = 16 -> 17` step-cost cliff
+/// and flattened sublinear wide marginal slope. Low-acceptance batches stay
+/// cleanly at `n <= 16` without paying the cliff for weak tail drafts, while
+/// high-acceptance batches cross into `n = 17..=64` whenever expected
+/// tokens/cost strictly improves.
+pub(crate) fn select_wide_verify_budget(
+    proposals: &[DFlash2BatchProposal],
+    caps: &[usize],
+    total_spare: usize,
+    batch_width: usize,
+    gate: Option<VerifyCost>,
+    wide_cliff: f32,
+) -> (Vec<Vec<u32>>, Vec<usize>) {
+    let narrow_spare = skinny::DENSE_SMALLM_THRESHOLD.saturating_sub(batch_width);
+    let Some(cost) = gate else {
+        return apply_batched_dflash2_budget(
+            proposals,
+            caps,
+            total_spare,
+            batch_width,
+            None,
+        );
+    };
+    if total_spare <= narrow_spare || wide_cliff <= 0.0 {
+        return apply_batched_dflash2_budget(
+            proposals,
+            caps,
+            total_spare,
+            batch_width,
+            Some(cost),
+        );
+    }
+
+    let (narrow_tokens, narrow_alloc) = apply_batched_dflash2_budget(
+        proposals,
+        caps,
+        narrow_spare,
+        batch_width,
+        Some(cost),
+    );
+    let n_reqs = proposals.len().min(caps.len());
+    let cost_width = batch_width.max(proposals.len()).max(1);
+    let scaled = batch_verify_cost(cost, cost_width);
+    const CAL: f32 = 0.85;
+
+    let narrow_cost = |extra: usize| -> f32 {
+        if extra == 0 {
+            1.0
+        } else {
+            scaled.first + scaled.marginal * ((extra - 1) as f32)
+        }
+    };
+    let mut narrow_exp = cost_width as f32;
+    let mut narrow_used = 0usize;
+    for r in 0..n_reqs {
+        let mut cum = 1.0f32;
+        let k = narrow_alloc[r].min(caps[r]).min(proposals[r].probs.len());
+        narrow_used += k;
+        for &raw in &proposals[r].probs[..k] {
+            let p = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+            cum *= p * CAL;
+            narrow_exp += cum;
+        }
+    }
+    let narrow_rate = narrow_exp / narrow_cost(narrow_used);
+
+    // Greedily explore the wide regime (`used > narrow_spare`), charging the
+    // `n = 16 -> 17` step cliff once upon crossing `narrow_spare` and using the
+    // sublinear wide marginal slope for additional rows.
+    let base_at_16 = narrow_cost(narrow_spare);
+    let wide_marginal = scaled.marginal * WIDE_VERIFY_MARGINAL_RATIO;
+    let mut alloc = vec![0usize; n_reqs];
+    let mut cum_p = vec![1.0f32; n_reqs];
+    let mut total_exp = cost_width as f32;
+    let mut used = 0usize;
+    let mut best_wide_rate = narrow_rate;
+    let mut best_wide_alloc: Option<Vec<usize>> = None;
+
+    while used < total_spare {
+        let mut best: Option<(usize, f32)> = None;
+        for r in 0..n_reqs {
+            let k = alloc[r];
+            if k >= caps[r] || k >= proposals[r].probs.len() {
+                continue;
+            }
+            let raw = proposals[r].probs[k];
+            let p = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+            let next_p = cum_p[r] * p * CAL;
+            if next_p <= 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(_, bp)| next_p > bp) {
+                best = Some((r, next_p));
+            }
+        }
+        let Some((r, gain)) = best else { break };
+        alloc[r] += 1;
+        cum_p[r] = gain;
+        total_exp += gain;
+        used += 1;
+        if used > narrow_spare {
+            let c_wide = base_at_16
+                + wide_cliff
+                + wide_marginal * ((used - narrow_spare) as f32);
+            let rate = total_exp / c_wide;
+            if rate > best_wide_rate {
+                best_wide_rate = rate;
+                best_wide_alloc = Some(alloc.clone());
+            }
+        }
+    }
+
+    if let Some(mut wide_alloc) = best_wide_alloc {
+        wide_alloc.resize(proposals.len(), 0);
+        let tokens = proposals
+            .iter()
+            .zip(wide_alloc.iter())
+            .map(|(p, &k)| p.tokens[..k.min(p.tokens.len())].to_vec())
+            .collect();
+        (tokens, wide_alloc)
+    } else {
+        (narrow_tokens, narrow_alloc)
     }
 }
 
@@ -491,12 +637,13 @@ impl Qwen4ExpGraphExec {
             None => (total_rows.saturating_sub(requests.len()), requests.len()),
         };
         let gate = self.batch_verify_cost_gate(max_n);
-        let (tokens, _alloc) = apply_batched_dflash2_budget(
+        let (tokens, _alloc) = select_wide_verify_budget(
             &proposals,
             &caps,
             total_spare,
             batch_width,
             gate,
+            wide_verify_cliff_env(),
         );
         Ok(Some(tokens))
     }
@@ -1233,8 +1380,18 @@ impl Qwen4ExpGraphExec {
             inj: &ps.hc.inj,
             g,
         });
+        let moe_hc = (n <= BATCH_VERIFY_MAX_ROWS).then_some(HcInjectTarget {
+            hyper: &ps.hyper,
+            inj: &ps.hc.inj,
+            g,
+        });
 
-        let pass = if cfg!(target_os = "linux")
+        let forced_serial = std::env::var_os("LILY_BATCHED_ENCODER")
+            .as_deref()
+            .is_some_and(|v| v == std::ffi::OsStr::new("serial"));
+        let pass = if forced_serial {
+            ctx.begin()?
+        } else if cfg!(target_os = "linux")
             && self.cfg.gguf_down_cols.is_none()
             && ctx.matrix_units()
             && n <= BATCH_VERIFY_MAX_ROWS
@@ -1563,22 +1720,40 @@ impl Qwen4ExpGraphExec {
                         )?;
                         if bi + 1 < blocks.len() {
                             #[cfg(target_os = "linux")]
-                            pass.level_barrier(&[
-                                &ps.attn_gated,
-                                &ps.attn_rows_split,
-                                &ps.qsa.scores,
-                                &ps.qsa.sel,
-                                &ps.qsa.n_sel,
-                            ])?;
+                            match &ps.kv_staging {
+                                Some([ks, vs]) => pass.level_barrier(&[
+                                    &ps.attn_gated,
+                                    &ps.attn_rows_split,
+                                    &ps.qsa.scores,
+                                    &ps.qsa.sel,
+                                    &ps.qsa.n_sel,
+                                    ks,
+                                    vs,
+                                ])?,
+                                None => pass.level_barrier(&[
+                                    &ps.attn_gated,
+                                    &ps.attn_rows_split,
+                                    &ps.qsa.scores,
+                                    &ps.qsa.sel,
+                                    &ps.qsa.n_sel,
+                                ])?,
+                            }
                             #[cfg(not(target_os = "linux"))]
-                            pass.level_barrier(&[
-                                &ps.attn_gated,
-                                &ps.qsa.scores,
-                                &ps.qsa.sel,
-                                &ps.qsa.n_sel,
-                            ])?;
-                            if let Some([ks, vs]) = &ps.kv_staging {
-                                pass.level_barrier(&[ks, vs])?;
+                            match &ps.kv_staging {
+                                Some([ks, vs]) => pass.level_barrier(&[
+                                    &ps.attn_gated,
+                                    &ps.qsa.scores,
+                                    &ps.qsa.sel,
+                                    &ps.qsa.n_sel,
+                                    ks,
+                                    vs,
+                                ])?,
+                                None => pass.level_barrier(&[
+                                    &ps.attn_gated,
+                                    &ps.qsa.scores,
+                                    &ps.qsa.sel,
+                                    &ps.qsa.n_sel,
+                                ])?,
                             }
                         }
                     }
@@ -1635,7 +1810,7 @@ impl Qwen4ExpGraphExec {
                     mlp_up: &ps.mlp_up,
                     mlp_act: &ps.mlp_act,
                     dequant,
-                    hc_inject: hc_target,
+                    hc_inject: moe_hc,
                 },
                 &ps.moe,
             )?;
@@ -2022,3 +2197,7 @@ impl Qwen4ExpGraphExec {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_batch_draft.rs"]
+mod tests;

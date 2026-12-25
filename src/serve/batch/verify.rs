@@ -7,6 +7,7 @@ use crate::engine::VerifyBlock;
 use crate::spec::control::{
     ContextCopy, context_copy_env, trace_spec_env, verified_prefix,
 };
+use anyhow::Context as _;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {
@@ -349,7 +350,7 @@ impl<M: LanguageModel> Engine<M> {
         for (i, row) in rows.iter_mut().enumerate() {
             let state = &row.req.session.state;
             let pos = state.pos();
-            let last_tok = *row.generated.last().expect("a row has drawn");
+            let last_tok = *row.generated.last().context("a row has drawn")?;
             let left = remaining
                 .min(row.req.p.max_tokens.saturating_sub(row.generated.len()))
                 .min(self.max_seq.saturating_sub(pos));
@@ -376,10 +377,11 @@ impl<M: LanguageModel> Engine<M> {
                     from_copy[i] = was_copy;
                     row.turn = None;
                 } else if let Some(t) = row.turn.take() {
-                    let full = t.into_proposals();
+                    let (full, was_copy) = t.into_proposals_with_copy();
                     if !full.is_empty() {
                         ids = full[..full.len().min(cap)].to_vec();
                         full_proposals[i] = full;
+                        from_copy[i] = was_copy;
                     }
                 }
                 if ids.is_empty() && neural_active && self.drafts > 0 {
