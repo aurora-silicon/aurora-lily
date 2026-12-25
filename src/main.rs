@@ -310,10 +310,17 @@ struct Cli {
     #[arg(long, hide = true)]
     memory_gb: Option<f64>,
 
-    /// The vision tower of a Qwen3.8-Flash-Next conversion that carries it:
-    /// `auto` loads it (0.9 GB), `off` leaves it on disk.
-    #[arg(long, default_value = "auto")]
-    vision: VisionMode,
+    /// Whether to load a multimodal checkpoint's vision tower (`Qwen4`,
+    /// `Qwen3.8`, `Mistral 5`, `Gemma 4`, `Inkling 2`, `Glimmer`,
+    /// `EmbeddingGemma 2`): `auto` loads it when present, `off` leaves it on
+    /// disk and rejects image inputs.
+    #[arg(long)]
+    vision: Option<VisionMode>,
+
+    /// Skip loading vision weights on all multimodal models and reject image
+    /// inputs with a clear error (shorthand for `--vision off`).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::SetTrue)]
+    no_vision: bool,
 
     /// Multimodal projector GGUF (`mmproj`) for GGUF checkpoints whose vision
     /// or audio tower lives in a companion file (Qwen4-35B-A3B, EmbeddingGemma 2).
@@ -667,7 +674,7 @@ fn run() -> Result<()> {
             cli.memory_limit_gb,
             cli.memory_gb,
         )?,
-        vision: cli.vision,
+        vision: lily::engine::resolve_vision_mode(cli.vision, cli.no_vision)?,
         mmproj: cli.mmproj,
         image_max_pixels: cli.image_max_pixels,
         image_min_pixels: cli.image_min_pixels,
