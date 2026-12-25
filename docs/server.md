@@ -38,7 +38,7 @@ other OpenAI-compatible servers:
   context); the server never fetches URLs. A 1920 x 1080 screenshot costs
   about 2 000 prompt tokens. No video. Pass `--no-vision` (shorthand for
   `--vision off`, also accepted by `lily-bench`) on any multimodal model
-  (`Qwen4`, `Qwen3.8`, `Mistral 5`, `Gemma 4`, `Inkling 2`, `Glimmer`,
+  (`Qwen4`, `Qwen3.8`, `Gemma 4`, `Inkling 2`, `Glimmer`,
   `EmbeddingGemma 2`) to skip loading vision weights and reject image inputs
   with a clear error. Passing `--no-vision` together with an explicit
   `--vision auto` or `--mmproj` is refused at startup.

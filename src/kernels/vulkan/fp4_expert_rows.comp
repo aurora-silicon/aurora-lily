@@ -147,8 +147,13 @@ vec4 fp4_unpack4(uint w) {
     return vec4(unpackHalf2x16(h0), unpackHalf2x16(h1));
 }
 
-float fp4_e8m0_x16k(uint e) {
-    return e == 0u ? 0.0 : uintBitsToFloat((e + 14u) << 23u);
+// Scales a dot product already scaled by 2^-14 (from fp4_unpack4) by the
+// E8M0 power-of-two factor `uintBitsToFloat(e << 23u)` matching mistral5.comp
+// without overflowing `(e + 14u) << 23u` into the FP32 sign bit for e >= 241.
+float fp4_scale_dot(uint e, float d) {
+    if (e == 0u) return 0.0;
+    if (e <= 240u) return uintBitsToFloat((e + 14u) << 23u) * d;
+    return uintBitsToFloat(e << 23u) * (d * 16384.0);
 }
 
 void fp4_init_e2m1_lut() {}
@@ -181,20 +186,22 @@ void fp4_split_row_c1(
     bool h1 = (row0 + 1u) < n;
     bool h2 = (row0 + 2u) < n;
     bool h3 = (row0 + 3u) < n;
-    uint wb0 = (expert * n + row0) * n_blks;
-    uint wb1 = h1 ? wb0 + n_blks : wb0;
-    uint wb2 = h2 ? wb0 + 2u * n_blks : wb0;
-    uint wb3 = h3 ? wb0 + 3u * n_blks : wb0;
+    uint64_t row_off = (uint64_t(expert) * uint64_t(n) + uint64_t(row0)) * uint64_t(n_blks);
+    w_addr += row_off * 16u;
+    s_addr += row_off;
+    uint wb1 = h1 ? n_blks : 0u;
+    uint wb2 = h2 ? 2u * n_blks : 0u;
+    uint wb3 = h3 ? 3u * n_blks : 0u;
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     for (uint b = FP4_LANE; b < n_blks; b += 32u) {
-        uvec4 w0 = U32x4RO(w_addr).v[wb0 + b];
-        float s0 = fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb0 + b]));
+        uvec4 w0 = U32x4RO(w_addr).v[b];
+        uint e0 = uint(U8RO(s_addr).v[b]);
         uvec4 w1 = h1 ? U32x4RO(w_addr).v[wb1 + b] : w0;
-        float s1 = h1 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb1 + b])) : 0.0;
+        uint e1 = h1 ? uint(U8RO(s_addr).v[wb1 + b]) : 0u;
         uvec4 w2 = h2 ? U32x4RO(w_addr).v[wb2 + b] : w0;
-        float s2 = h2 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb2 + b])) : 0.0;
+        uint e2 = h2 ? uint(U8RO(s_addr).v[wb2 + b]) : 0u;
         uvec4 w3 = h3 ? U32x4RO(w_addr).v[wb3 + b] : w0;
-        float s3 = h3 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb3 + b])) : 0.0;
+        uint e3 = h3 ? uint(U8RO(s_addr).v[wb3 + b]) : 0u;
         float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
         uint xb = ib0 + b * 8u;
         [[unroll]] for (uint q = 0u; q < 4u; q++) {
@@ -206,10 +213,10 @@ void fp4_split_row_c1(
             if (h2) { uint u2 = w2[q]; d2 += dot(fp4_unpack4(u2), x0) + dot(fp4_unpack4(u2 >> 16u), x1); }
             if (h3) { uint u3 = w3[q]; d3 += dot(fp4_unpack4(u3), x0) + dot(fp4_unpack4(u3 >> 16u), x1); }
         }
-        a0 += s0 * d0;
-        if (h1) a1 += s1 * d1;
-        if (h2) a2 += s2 * d2;
-        if (h3) a3 += s3 * d3;
+        a0 += fp4_scale_dot(e0, d0);
+        if (h1) a1 += fp4_scale_dot(e1, d1);
+        if (h2) a2 += fp4_scale_dot(e2, d2);
+        if (h3) a3 += fp4_scale_dot(e3, d3);
     }
     a0 = subgroupAdd(a0);
     if (h1) a1 = subgroupAdd(a1);
@@ -231,21 +238,23 @@ void fp4_split_row_c2(
     bool h1 = (row0 + 1u) < n;
     bool h2 = (row0 + 2u) < n;
     bool h3 = (row0 + 3u) < n;
-    uint wb0 = (expert * n + row0) * n_blks;
-    uint wb1 = h1 ? wb0 + n_blks : wb0;
-    uint wb2 = h2 ? wb0 + 2u * n_blks : wb0;
-    uint wb3 = h3 ? wb0 + 3u * n_blks : wb0;
+    uint64_t row_off = (uint64_t(expert) * uint64_t(n) + uint64_t(row0)) * uint64_t(n_blks);
+    w_addr += row_off * 16u;
+    s_addr += row_off;
+    uint wb1 = h1 ? n_blks : 0u;
+    uint wb2 = h2 ? 2u * n_blks : 0u;
+    uint wb3 = h3 ? 3u * n_blks : 0u;
     float a00 = 0.0, a01 = 0.0, a10 = 0.0, a11 = 0.0;
     float a20 = 0.0, a21 = 0.0, a30 = 0.0, a31 = 0.0;
     for (uint b = FP4_LANE; b < n_blks; b += 32u) {
-        uvec4 w0 = U32x4RO(w_addr).v[wb0 + b];
-        float s0 = fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb0 + b]));
+        uvec4 w0 = U32x4RO(w_addr).v[b];
+        uint e0 = uint(U8RO(s_addr).v[b]);
         uvec4 w1 = h1 ? U32x4RO(w_addr).v[wb1 + b] : w0;
-        float s1 = h1 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb1 + b])) : 0.0;
+        uint e1 = h1 ? uint(U8RO(s_addr).v[wb1 + b]) : 0u;
         uvec4 w2 = h2 ? U32x4RO(w_addr).v[wb2 + b] : w0;
-        float s2 = h2 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb2 + b])) : 0.0;
+        uint e2 = h2 ? uint(U8RO(s_addr).v[wb2 + b]) : 0u;
         uvec4 w3 = h3 ? U32x4RO(w_addr).v[wb3 + b] : w0;
-        float s3 = h3 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb3 + b])) : 0.0;
+        uint e3 = h3 ? uint(U8RO(s_addr).v[wb3 + b]) : 0u;
         float d00 = 0.0, d01 = 0.0, d10 = 0.0, d11 = 0.0;
         float d20 = 0.0, d21 = 0.0, d30 = 0.0, d31 = 0.0;
         uint xb = b * 8u;
@@ -261,10 +270,10 @@ void fp4_split_row_c2(
             if (h2) { l = fp4_unpack4(w2[q]); h = fp4_unpack4(w2[q] >> 16u); d20 += dot(l, x0a) + dot(h, x0b); d21 += dot(l, x1a) + dot(h, x1b); }
             if (h3) { l = fp4_unpack4(w3[q]); h = fp4_unpack4(w3[q] >> 16u); d30 += dot(l, x0a) + dot(h, x0b); d31 += dot(l, x1a) + dot(h, x1b); }
         }
-        a00 += s0 * d00; a01 += s0 * d01;
-        if (h1) { a10 += s1 * d10; a11 += s1 * d11; }
-        if (h2) { a20 += s2 * d20; a21 += s2 * d21; }
-        if (h3) { a30 += s3 * d30; a31 += s3 * d31; }
+        a00 += fp4_scale_dot(e0, d00); a01 += fp4_scale_dot(e0, d01);
+        if (h1) { a10 += fp4_scale_dot(e1, d10); a11 += fp4_scale_dot(e1, d11); }
+        if (h2) { a20 += fp4_scale_dot(e2, d20); a21 += fp4_scale_dot(e2, d21); }
+        if (h3) { a30 += fp4_scale_dot(e3, d30); a31 += fp4_scale_dot(e3, d31); }
     }
     a00 = subgroupAdd(a00); a01 = subgroupAdd(a01);
     if (h1) { a10 = subgroupAdd(a10); a11 = subgroupAdd(a11); }
@@ -287,23 +296,25 @@ void fp4_split_row_c3(
     bool h1 = (row0 + 1u) < n;
     bool h2 = (row0 + 2u) < n;
     bool h3 = (row0 + 3u) < n;
-    uint wb0 = (expert * n + row0) * n_blks;
-    uint wb1 = h1 ? wb0 + n_blks : wb0;
-    uint wb2 = h2 ? wb0 + 2u * n_blks : wb0;
-    uint wb3 = h3 ? wb0 + 3u * n_blks : wb0;
+    uint64_t row_off = (uint64_t(expert) * uint64_t(n) + uint64_t(row0)) * uint64_t(n_blks);
+    w_addr += row_off * 16u;
+    s_addr += row_off;
+    uint wb1 = h1 ? n_blks : 0u;
+    uint wb2 = h2 ? 2u * n_blks : 0u;
+    uint wb3 = h3 ? 3u * n_blks : 0u;
     float a00 = 0.0, a01 = 0.0, a02 = 0.0;
     float a10 = 0.0, a11 = 0.0, a12 = 0.0;
     float a20 = 0.0, a21 = 0.0, a22 = 0.0;
     float a30 = 0.0, a31 = 0.0, a32 = 0.0;
     for (uint b = FP4_LANE; b < n_blks; b += 32u) {
-        uvec4 w0 = U32x4RO(w_addr).v[wb0 + b];
-        float s0 = fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb0 + b]));
+        uvec4 w0 = U32x4RO(w_addr).v[b];
+        uint e0 = uint(U8RO(s_addr).v[b]);
         uvec4 w1 = h1 ? U32x4RO(w_addr).v[wb1 + b] : w0;
-        float s1 = h1 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb1 + b])) : 0.0;
+        uint e1 = h1 ? uint(U8RO(s_addr).v[wb1 + b]) : 0u;
         uvec4 w2 = h2 ? U32x4RO(w_addr).v[wb2 + b] : w0;
-        float s2 = h2 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb2 + b])) : 0.0;
+        uint e2 = h2 ? uint(U8RO(s_addr).v[wb2 + b]) : 0u;
         uvec4 w3 = h3 ? U32x4RO(w_addr).v[wb3 + b] : w0;
-        float s3 = h3 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb3 + b])) : 0.0;
+        uint e3 = h3 ? uint(U8RO(s_addr).v[wb3 + b]) : 0u;
         float d00 = 0.0, d01 = 0.0, d02 = 0.0;
         float d10 = 0.0, d11 = 0.0, d12 = 0.0;
         float d20 = 0.0, d21 = 0.0, d22 = 0.0;
@@ -322,10 +333,10 @@ void fp4_split_row_c3(
             if (h2) { l = fp4_unpack4(w2[q]); h = fp4_unpack4(w2[q] >> 16u); d20 += dot(l, x0a) + dot(h, x0b); d21 += dot(l, x1a) + dot(h, x1b); d22 += dot(l, x2a) + dot(h, x2b); }
             if (h3) { l = fp4_unpack4(w3[q]); h = fp4_unpack4(w3[q] >> 16u); d30 += dot(l, x0a) + dot(h, x0b); d31 += dot(l, x1a) + dot(h, x1b); d32 += dot(l, x2a) + dot(h, x2b); }
         }
-        a00 += s0 * d00; a01 += s0 * d01; a02 += s0 * d02;
-        if (h1) { a10 += s1 * d10; a11 += s1 * d11; a12 += s1 * d12; }
-        if (h2) { a20 += s2 * d20; a21 += s2 * d21; a22 += s2 * d22; }
-        if (h3) { a30 += s3 * d30; a31 += s3 * d31; a32 += s3 * d32; }
+        a00 += fp4_scale_dot(e0, d00); a01 += fp4_scale_dot(e0, d01); a02 += fp4_scale_dot(e0, d02);
+        if (h1) { a10 += fp4_scale_dot(e1, d10); a11 += fp4_scale_dot(e1, d11); a12 += fp4_scale_dot(e1, d12); }
+        if (h2) { a20 += fp4_scale_dot(e2, d20); a21 += fp4_scale_dot(e2, d21); a22 += fp4_scale_dot(e2, d22); }
+        if (h3) { a30 += fp4_scale_dot(e3, d30); a31 += fp4_scale_dot(e3, d31); a32 += fp4_scale_dot(e3, d32); }
     }
     a00 = subgroupAdd(a00); a01 = subgroupAdd(a01); a02 = subgroupAdd(a02);
     if (h1) { a10 = subgroupAdd(a10); a11 = subgroupAdd(a11); a12 = subgroupAdd(a12); }
@@ -350,23 +361,25 @@ void fp4_split_row_c4(
     bool h1 = (row0 + 1u) < n;
     bool h2 = (row0 + 2u) < n;
     bool h3 = (row0 + 3u) < n;
-    uint wb0 = (expert * n + row0) * n_blks;
-    uint wb1 = h1 ? wb0 + n_blks : wb0;
-    uint wb2 = h2 ? wb0 + 2u * n_blks : wb0;
-    uint wb3 = h3 ? wb0 + 3u * n_blks : wb0;
+    uint64_t row_off = (uint64_t(expert) * uint64_t(n) + uint64_t(row0)) * uint64_t(n_blks);
+    w_addr += row_off * 16u;
+    s_addr += row_off;
+    uint wb1 = h1 ? n_blks : 0u;
+    uint wb2 = h2 ? 2u * n_blks : 0u;
+    uint wb3 = h3 ? 3u * n_blks : 0u;
     float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
     float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
     float a20 = 0.0, a21 = 0.0, a22 = 0.0, a23 = 0.0;
     float a30 = 0.0, a31 = 0.0, a32 = 0.0, a33 = 0.0;
     for (uint b = FP4_LANE; b < n_blks; b += 32u) {
-        uvec4 w0 = U32x4RO(w_addr).v[wb0 + b];
-        float s0 = fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb0 + b]));
+        uvec4 w0 = U32x4RO(w_addr).v[b];
+        uint e0 = uint(U8RO(s_addr).v[b]);
         uvec4 w1 = h1 ? U32x4RO(w_addr).v[wb1 + b] : w0;
-        float s1 = h1 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb1 + b])) : 0.0;
+        uint e1 = h1 ? uint(U8RO(s_addr).v[wb1 + b]) : 0u;
         uvec4 w2 = h2 ? U32x4RO(w_addr).v[wb2 + b] : w0;
-        float s2 = h2 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb2 + b])) : 0.0;
+        uint e2 = h2 ? uint(U8RO(s_addr).v[wb2 + b]) : 0u;
         uvec4 w3 = h3 ? U32x4RO(w_addr).v[wb3 + b] : w0;
-        float s3 = h3 ? fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb3 + b])) : 0.0;
+        uint e3 = h3 ? uint(U8RO(s_addr).v[wb3 + b]) : 0u;
         float d00 = 0.0, d01 = 0.0, d02 = 0.0, d03 = 0.0;
         float d10 = 0.0, d11 = 0.0, d12 = 0.0, d13 = 0.0;
         float d20 = 0.0, d21 = 0.0, d22 = 0.0, d23 = 0.0;
@@ -388,10 +401,10 @@ void fp4_split_row_c4(
             if (h2) { l = fp4_unpack4(w2[q]); h = fp4_unpack4(w2[q] >> 16u); d20 += dot(l, x0a) + dot(h, x0b); d21 += dot(l, x1a) + dot(h, x1b); d22 += dot(l, x2a) + dot(h, x2b); d23 += dot(l, x3a) + dot(h, x3b); }
             if (h3) { l = fp4_unpack4(w3[q]); h = fp4_unpack4(w3[q] >> 16u); d30 += dot(l, x0a) + dot(h, x0b); d31 += dot(l, x1a) + dot(h, x1b); d32 += dot(l, x2a) + dot(h, x2b); d33 += dot(l, x3a) + dot(h, x3b); }
         }
-        a00 += s0 * d00; a01 += s0 * d01; a02 += s0 * d02; a03 += s0 * d03;
-        if (h1) { a10 += s1 * d10; a11 += s1 * d11; a12 += s1 * d12; a13 += s1 * d13; }
-        if (h2) { a20 += s2 * d20; a21 += s2 * d21; a22 += s2 * d22; a23 += s2 * d23; }
-        if (h3) { a30 += s3 * d30; a31 += s3 * d31; a32 += s3 * d32; a33 += s3 * d33; }
+        a00 += fp4_scale_dot(e0, d00); a01 += fp4_scale_dot(e0, d01); a02 += fp4_scale_dot(e0, d02); a03 += fp4_scale_dot(e0, d03);
+        if (h1) { a10 += fp4_scale_dot(e1, d10); a11 += fp4_scale_dot(e1, d11); a12 += fp4_scale_dot(e1, d12); a13 += fp4_scale_dot(e1, d13); }
+        if (h2) { a20 += fp4_scale_dot(e2, d20); a21 += fp4_scale_dot(e2, d21); a22 += fp4_scale_dot(e2, d22); a23 += fp4_scale_dot(e2, d23); }
+        if (h3) { a30 += fp4_scale_dot(e3, d30); a31 += fp4_scale_dot(e3, d31); a32 += fp4_scale_dot(e3, d32); a33 += fp4_scale_dot(e3, d33); }
     }
     a00 = subgroupAdd(a00); a01 = subgroupAdd(a01); a02 = subgroupAdd(a02); a03 = subgroupAdd(a03);
     if (h1) { a10 = subgroupAdd(a10); a11 = subgroupAdd(a11); a12 = subgroupAdd(a12); a13 = subgroupAdd(a13); }
@@ -425,7 +438,9 @@ void fp4_split_single_row_16(
     uint base_plan
 ) {
     U32RO plan = U32RO(arg(2));
-    uint wb = (expert * n + row) * n_blks;
+    uint64_t row_off = (uint64_t(expert) * uint64_t(n) + uint64_t(row)) * uint64_t(n_blks);
+    w_addr += row_off * 16u;
+    s_addr += row_off;
     // Pure scalar accumulators for up to 16 member rows — zero stack spills,
     // one DRAM read of each weight row across all `count` member rows!
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
@@ -433,8 +448,8 @@ void fp4_split_single_row_16(
     float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0;
     float a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
     for (uint b = FP4_LANE; b < n_blks; b += 32u) {
-        uvec4 wv = U32x4RO(w_addr).v[wb + b];
-        float sc = fp4_e8m0_x16k(uint(U8RO(s_addr).v[wb + b]));
+        uvec4 wv = U32x4RO(w_addr).v[b];
+        uint eb = uint(U8RO(s_addr).v[b]);
         vec4 wl0 = fp4_unpack4(wv.x); vec4 wh0 = fp4_unpack4(wv.x >> 16u);
         vec4 wl1 = fp4_unpack4(wv.y); vec4 wh1 = fp4_unpack4(wv.y >> 16u);
         vec4 wl2 = fp4_unpack4(wv.z); vec4 wh2 = fp4_unpack4(wv.z >> 16u);
@@ -447,7 +462,7 @@ void fp4_split_single_row_16(
                     + dot(wl1, F32x4RO(x_addr).v[xb + 2u]) + dot(wh1, F32x4RO(x_addr).v[xb + 3u]) \
                     + dot(wl2, F32x4RO(x_addr).v[xb + 4u]) + dot(wh2, F32x4RO(x_addr).v[xb + 5u]) \
                     + dot(wl3, F32x4RO(x_addr).v[xb + 6u]) + dot(wh3, F32x4RO(x_addr).v[xb + 7u]); \
-            ACC += sc * d; \
+            ACC += fp4_scale_dot(eb, d); \
         }
         FP4_ACC_MEMBER(0u, a0) FP4_ACC_MEMBER(1u, a1) FP4_ACC_MEMBER(2u, a2) FP4_ACC_MEMBER(3u, a3)
         FP4_ACC_MEMBER(4u, a4)
@@ -580,8 +595,9 @@ void main() {
     }
 
     uint n_blks = k >> 5u;
-    uint w_base = (expert * n + row) * n_blks;
-    uint64_t wg = arg(0), sg = arg(1), wu = arg(2), su = arg(3);
+    uint64_t row_off = (uint64_t(expert) * uint64_t(n) + uint64_t(row)) * uint64_t(n_blks);
+    uint64_t wg = arg(0) + row_off * 16u, sg = arg(1) + row_off;
+    uint64_t wu = arg(2) + row_off * 16u, su = arg(3) + row_off;
     uint64_t x_addr = arg(5), y_addr = arg(6);
 
     float ag[16];
@@ -591,10 +607,10 @@ void main() {
         au[j] = 0.0;
     }
     for (uint b = FP4_LANE; b < n_blks; b += 32u) {
-        uvec4 gv = U32x4RO(wg).v[w_base + b];
-        uvec4 uv = U32x4RO(wu).v[w_base + b];
-        float gsc = fp4_e8m0_x16k(uint(U8RO(sg).v[w_base + b]));
-        float usc = fp4_e8m0_x16k(uint(U8RO(su).v[w_base + b]));
+        uvec4 gv = U32x4RO(wg).v[b];
+        uvec4 uv = U32x4RO(wu).v[b];
+        uint ge = uint(U8RO(sg).v[b]);
+        uint ue = uint(U8RO(su).v[b]);
         float dg[16];
         float du[16];
         for (uint j = 0u; j < count; j++) {
@@ -615,8 +631,8 @@ void main() {
             }
         }
         for (uint j = 0u; j < count; j++) {
-            ag[j] += gsc * dg[j];
-            au[j] += usc * du[j];
+            ag[j] += fp4_scale_dot(ge, dg[j]);
+            au[j] += fp4_scale_dot(ue, du[j]);
         }
     }
     for (uint j = 0u; j < count; j++) {
@@ -809,44 +825,40 @@ float fp4_nvfp4_scale_byte(uint sb) {
 }
 
 // Decodes one 16-element NVFP4 sub-block (8 bytes half-split: byte[j] low =
-// elem j, high = elem j+8) using nvfp4_common.glsl's E2M1 and E4M3 helpers.
-void fp4_nvfp4_dot_sub16(
+// elem j, high = elem j+8) once so all member rows reuse the decoded weights.
+void fp4_nvfp4_decode_sub16(
     uint64_t qs,
-    float scale,
-    uint64_t xp,
-    inout float acc
+    out vec4 lo0,
+    out vec4 lo1,
+    out vec4 hi0,
+    out vec4 hi1
 ) {
     uint w0 = U32RO(qs).v[0];
     uint w1 = U32RO(qs).v[1];
-    vec4 lo0 = vec4(
+    lo0 = vec4(
         nvfp4_decode_code(w0 & 0xfu, 1.0),
         nvfp4_decode_code((w0 >> 8u) & 0xfu, 1.0),
         nvfp4_decode_code((w0 >> 16u) & 0xfu, 1.0),
         nvfp4_decode_code((w0 >> 24u) & 0xfu, 1.0)
     );
-    vec4 hi0 = vec4(
+    hi0 = vec4(
         nvfp4_decode_code((w0 >> 4u) & 0xfu, 1.0),
         nvfp4_decode_code((w0 >> 12u) & 0xfu, 1.0),
         nvfp4_decode_code((w0 >> 20u) & 0xfu, 1.0),
         nvfp4_decode_code((w0 >> 28u) & 0xfu, 1.0)
     );
-    vec4 lo1 = vec4(
+    lo1 = vec4(
         nvfp4_decode_code(w1 & 0xfu, 1.0),
         nvfp4_decode_code((w1 >> 8u) & 0xfu, 1.0),
         nvfp4_decode_code((w1 >> 16u) & 0xfu, 1.0),
         nvfp4_decode_code((w1 >> 24u) & 0xfu, 1.0)
     );
-    vec4 hi1 = vec4(
+    hi1 = vec4(
         nvfp4_decode_code((w1 >> 4u) & 0xfu, 1.0),
         nvfp4_decode_code((w1 >> 12u) & 0xfu, 1.0),
         nvfp4_decode_code((w1 >> 20u) & 0xfu, 1.0),
         nvfp4_decode_code((w1 >> 28u) & 0xfu, 1.0)
     );
-    float s = dot(lo0, F32x4RO(xp).v[0])
-            + dot(lo1, F32x4RO(xp).v[1])
-            + dot(hi0, F32x4RO(xp).v[2])
-            + dot(hi1, F32x4RO(xp).v[3]);
-    acc = fma(scale, s, acc);
 }
 #endif
 
@@ -907,13 +919,20 @@ void main() {
         [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
             float gs = fp4_nvfp4_scale_byte(gsw >> (8u * sb));
             float us = fp4_nvfp4_scale_byte(usw >> (8u * sb));
-            uint64_t gqs = gblk + 4u + 8u * sb;
-            uint64_t uqs = ublk + 4u + 8u * sb;
+            vec4 glo0, glo1, ghi0, ghi1, ulo0, ulo1, uhi0, uhi1;
+            fp4_nvfp4_decode_sub16(gblk + 4u + 8u * sb, glo0, glo1, ghi0, ghi1);
+            fp4_nvfp4_decode_sub16(ublk + 4u + 8u * sb, ulo0, ulo1, uhi0, uhi1);
             uint x_off = b * 16u + sb * 4u;
             for (uint j = 0u; j < count; j++) {
                 uint64_t xp = x_addr + uint64_t(in_base[j] + x_off) * 16u;
-                fp4_nvfp4_dot_sub16(gqs, gs, xp, ag[j]);
-                fp4_nvfp4_dot_sub16(uqs, us, xp, au[j]);
+                vec4 x0 = F32x4RO(xp).v[0];
+                vec4 x1 = F32x4RO(xp).v[1];
+                vec4 x2 = F32x4RO(xp).v[2];
+                vec4 x3 = F32x4RO(xp).v[3];
+                float dg = dot(glo0, x0) + dot(glo1, x1) + dot(ghi0, x2) + dot(ghi1, x3);
+                float du = dot(ulo0, x0) + dot(ulo1, x1) + dot(uhi0, x2) + dot(uhi1, x3);
+                ag[j] = fma(gs, dg, ag[j]);
+                au[j] = fma(us, du, au[j]);
             }
         }
     }
@@ -975,11 +994,16 @@ void main() {
         uint sw = U32RO(blk).v[0];
         [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
             float sc = fp4_nvfp4_scale_byte(sw >> (8u * sb));
-            uint64_t qs = blk + 4u + 8u * sb;
+            vec4 lo0, lo1, hi0, hi1;
+            fp4_nvfp4_decode_sub16(blk + 4u + 8u * sb, lo0, lo1, hi0, hi1);
             uint x_off = b * 16u + sb * 4u;
             for (uint j = 0u; j < count; j++) {
                 uint64_t xp = x_addr + uint64_t(in_base[j] + x_off) * 16u;
-                fp4_nvfp4_dot_sub16(qs, sc, xp, acc[j]);
+                float ds = dot(lo0, F32x4RO(xp).v[0])
+                         + dot(lo1, F32x4RO(xp).v[1])
+                         + dot(hi0, F32x4RO(xp).v[2])
+                         + dot(hi1, F32x4RO(xp).v[3]);
+                acc[j] = fma(sc, ds, acc[j]);
             }
         }
     }

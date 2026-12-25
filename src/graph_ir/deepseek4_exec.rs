@@ -3818,6 +3818,12 @@ impl Ds4GraphExec {
                     && crate::kernels::fp4_moe::fp4_single_pass_enabled()
                     && sc.moe_group.g.numel() >= plan_words
                 {
+                    ensure!(
+                        l.up.row_bytes == l.gate.row_bytes,
+                        "MXFP4 gate/up row_bytes mismatch ({} vs {})",
+                        l.gate.row_bytes,
+                        l.up.row_bytes
+                    );
                     let plan_v = sc
                         .moe_group
                         .g

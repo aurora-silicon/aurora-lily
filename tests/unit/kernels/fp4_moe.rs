@@ -662,6 +662,81 @@ fn fp4_nvfp4_ggml_gate_up_and_down_match_cpu_ref() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn fp4_mxfp4_split_e8m0_edge_scales_and_all_codes_match_cpu_ref() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let k = 32usize;
+    let edge_scales: [u8; 7] = [0, 1, 127, 240, 241, 242, 254];
+    let n = edge_scales.len();
+    let mut codes = vec![0u8; n * (k / 2)];
+    for row in 0..n {
+        // Pack all 16 E2M1 codes twice across the 32 elements of each row,
+        // picking a single non-zero input slot per row so extreme scales
+        // (2^-126 and 2^127) stay finite and test exact sign + magnitude.
+        for b in 0..(k / 2) {
+            let lo = (2 * b) as u8 & 0xf;
+            let hi = (2 * b + 1) as u8 & 0xf;
+            codes[row * (k / 2) + b] = lo | (hi << 4);
+        }
+    }
+    let mut x_vec = vec![0.0f32; k];
+    // Code 2 -> +1.0, code 10 -> -1.0; use small x so even scale 2^127 stays finite.
+    x_vec[2] = 0.25;
+    x_vec[3] = 0.5;
+    x_vec[11] = -0.125;
+
+    let codes_t = Tensor::from_bytes(&ctx, &codes, &[codes.len() / 4], DType::U32)?;
+    let scales_t = Tensor::from_bytes(&ctx, &edge_scales, &[n], DType::I8)?;
+    let ids =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[0u32]), &[1], DType::U32)?;
+    let plan = Tensor::zeros(&ctx, &[fp4_plan_words(1)], DType::U32)?;
+    let x = Tensor::from_f32(&ctx, &x_vec, &[k])?;
+    let y = Tensor::zeros(&ctx, &[n], DType::F32)?;
+
+    let pass = ctx.begin()?;
+    let max_tiles = dispatch_fp4_expert_plan(&ctx, &pass, &ids, &plan, 1)?;
+    pass.memory_barrier()?;
+    dispatch_mxfp4_split_proj(
+        &ctx,
+        &pass,
+        &codes_t,
+        &scales_t,
+        &plan,
+        &x,
+        &y,
+        k,
+        n,
+        1,
+        max_tiles,
+        true,
+        Fp4ProjAct::None,
+    )?;
+    pass.commit_wait()?;
+
+    let got = y.to_f32()?;
+    for (row, &sc) in edge_scales.iter().enumerate() {
+        let want = ref_mxfp4_split_dot(
+            &x_vec,
+            &codes[row * (k / 2)..(row + 1) * (k / 2)],
+            &[sc],
+        );
+        assert!(
+            got[row].is_finite() && want.is_finite(),
+            "edge scale {sc}: non-finite got={} want={}",
+            got[row],
+            want
+        );
+        let tol = want.abs() * 1e-5 + 1e-37;
+        assert!(
+            (got[row] - want).abs() <= tol,
+            "edge scale {sc}: got={} want={}",
+            got[row],
+            want
+        );
+    }
+    Ok(())
+}
+
 /// Microbenchmark comparing single-pass FP4 MoE verify (`fp4_expert_plan` +
 /// `fp4_mxfp4_split_proj`) against the per-row fallback (`nano_expert_r4`) at
 /// Mistral 5 Nano 95B dimensions (`E=512, topk=10, latent=768, inter=4096`).

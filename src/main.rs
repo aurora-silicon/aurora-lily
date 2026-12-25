@@ -310,9 +310,9 @@ struct Cli {
     memory_gb: Option<f64>,
 
     /// Whether to load a multimodal checkpoint's vision tower (`Qwen4`,
-    /// `Qwen3.8`, `Mistral 5`, `Gemma 4`, `Inkling 2`, `Glimmer`,
-    /// `EmbeddingGemma 2`): `auto` loads it when present, `off` leaves it on
-    /// disk and rejects image inputs.
+    /// `Qwen3.8`, `Gemma 4`, `Inkling 2`, `Glimmer`, `EmbeddingGemma 2`):
+    /// `auto` (default) loads it when present, `off` leaves it on disk and
+    /// rejects image inputs.
     #[arg(long)]
     vision: Option<VisionMode>,
 
