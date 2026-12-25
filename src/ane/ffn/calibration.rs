@@ -18,7 +18,7 @@
 
 use anyhow::{Result, ensure};
 
-use crate::ane::{DRM_ANE_CHIP_H15, DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17};
+use crate::ane::{DRM_ANE_CHIP_H15, DRM_ANE_CHIP_H17};
 use crate::gguf::GgmlType;
 
 /// Minimum predicted speedup over GPU-alone before enabling a channel split.
@@ -43,14 +43,10 @@ pub const DEFAULT_TOKEN_SPLIT_ANE_SHARE: f64 = 0.75;
 /// (`LILY_ANE_GPU_SPLIT=auto` / unset without on-device timings).
 pub fn default_auto_ane_share(chip_family: u32, matrix_units: bool) -> f64 {
     if matrix_units {
-        match chip_family {
-            DRM_ANE_CHIP_H17 => 0.50,
-            _ => 0.50,
-        }
+        0.50
     } else {
         match chip_family {
             DRM_ANE_CHIP_H15 => 0.78,
-            DRM_ANE_CHIP_H16 => DEFAULT_AUTO_ANE_SHARE,
             DRM_ANE_CHIP_H17 => 0.80,
             _ => DEFAULT_AUTO_ANE_SHARE,
         }
@@ -61,15 +57,10 @@ pub fn default_auto_ane_share(chip_family: u32, matrix_units: bool) -> f64 {
 /// prefill (`[0..split)` on ANE, `[split..M)` on GPU).
 pub fn default_token_split_ane_share(chip_family: u32, matrix_units: bool) -> f64 {
     if matrix_units {
-        match chip_family {
-            DRM_ANE_CHIP_H17 => 0.55,
-            _ => 0.55,
-        }
+        0.55
     } else {
         match chip_family {
             DRM_ANE_CHIP_H15 => 0.70,
-            DRM_ANE_CHIP_H16 => DEFAULT_TOKEN_SPLIT_ANE_SHARE,
-            DRM_ANE_CHIP_H17 => DEFAULT_TOKEN_SPLIT_ANE_SHARE,
             _ => DEFAULT_TOKEN_SPLIT_ANE_SHARE,
         }
     }
@@ -316,11 +307,13 @@ pub fn token_split_ane_rows(
         return m;
     }
     let target = ((m as f64) * share).floor() as usize;
-    if m >= 2 * chunk_m {
-        ((target / chunk_m).max(1) * chunk_m).min(m)
+    if m >= chunk_m.saturating_mul(2) {
+        (target / chunk_m).max(1).saturating_mul(chunk_m).min(m)
     } else {
         let tile = gpu_tile.max(1);
-        ((target / tile) * tile).clamp(tile, chunk_m).min(m)
+        let upper = chunk_m.min(m);
+        let lower = tile.min(upper);
+        ((target / tile) * tile).clamp(lower, upper)
     }
 }
 

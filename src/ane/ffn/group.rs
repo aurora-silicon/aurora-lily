@@ -216,11 +216,18 @@ impl ProjectionGroup {
             ane_rows <= total_m && total_m > 0,
             "invalid ANE projection group split ({ane_rows}/{total_m})"
         );
+        ensure!(
+            inputs.len() == self.inputs.len(),
+            "ANE projection group input count {} != {}",
+            inputs.len(),
+            self.inputs.len()
+        );
         if ane_rows == 0 {
             gpu_row_slice(&pass, 0, total_m)?;
             pass.memory_barrier()?;
             return Ok(pass);
         }
+        let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
         let tile = gpu_tile.max(1);
         let n_chunks = ane_rows.div_ceil(self.chunk_m);
         let mut gpu_start = ane_rows;
@@ -254,7 +261,16 @@ impl ProjectionGroup {
             let out_refs: Vec<(&Tensor, usize)> =
                 out_views.iter().map(|(t, w)| (t, *w)).collect();
             self.finish_f32(ctx, &next_pass, &out_refs, handle)?;
-            pass = next_pass;
+            if need_retire && idx + 1 < n_chunks {
+                if let Err(e) = ring.drain() {
+                    self.quarantine();
+                    return Err(e);
+                }
+                next_pass.commit_wait()?;
+                pass = ctx.begin()?;
+            } else {
+                pass = next_pass;
+            }
         }
         Ok(pass)
     }

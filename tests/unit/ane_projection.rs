@@ -1,6 +1,9 @@
 //! Exact launch and overlap schedules, independent of ANE hardware.
 
-use super::{ProjectionPlan, attention_ane_rows, attention_ane_rows_with_policy};
+use super::{
+    ProjectionPlan, attention_ane_rows, attention_ane_rows_with_policy,
+    validate_token_split_range,
+};
 use crate::ane_ffn::calibration::SplitPolicy;
 use std::ops::Range;
 
@@ -79,4 +82,16 @@ fn attention_ane_rows_with_policy_honors_explicit_and_fallback_modes() {
         attention_ane_rows_with_policy(false, SplitPolicy::Auto, 0.75, 384, 1024),
         1024
     );
+}
+
+#[test]
+fn validate_token_split_range_rejects_out_of_bounds_and_inverted_ranges() {
+    assert!(validate_token_split_range(&(0..0), 512).is_ok());
+    assert!(validate_token_split_range(&(0..384), 512).is_ok());
+    assert!(validate_token_split_range(&(128..512), 512).is_ok());
+    assert!(validate_token_split_range(&(0..513), 512).is_err());
+    assert!(validate_token_split_range(&(600..700), 512).is_err());
+    #[allow(clippy::reversed_empty_ranges)]
+    let inverted = 256..128;
+    assert!(validate_token_split_range(&inverted, 512).is_err());
 }

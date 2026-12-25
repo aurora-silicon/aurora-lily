@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 #[cfg(test)]
 use super::calibration::DEFAULT_TOKEN_SPLIT_ANE_SHARE;
@@ -115,6 +115,20 @@ pub(crate) enum ProjectionOutput<'t> {
     F32Pair((&'t Tensor, usize), (&'t Tensor, usize)),
     Bf16(&'t Tensor),
     Bf16Slices(&'t [(&'t Tensor, usize, usize)]),
+}
+
+/// Validates that an ANE token-split range fits within `0..=total_m`.
+pub(crate) fn validate_token_split_range(
+    ane_range: &Range<usize>,
+    total_m: usize,
+) -> Result<()> {
+    ensure!(
+        ane_range.start <= ane_range.end && ane_range.end <= total_m,
+        "invalid ANE token split range {}..{} for total_m={total_m}",
+        ane_range.start,
+        ane_range.end
+    );
+    Ok(())
 }
 
 impl AneLinear {
@@ -230,6 +244,7 @@ impl AneLinear {
         gpu_tile: usize,
         mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
     ) -> Result<ComputePass<'a>> {
+        validate_token_split_range(&ane_range, total_m)?;
         if ane_range.is_empty() {
             if ane_range.start < total_m {
                 gpu_row_slice(&pass, ane_range.start, total_m - ane_range.start)?;

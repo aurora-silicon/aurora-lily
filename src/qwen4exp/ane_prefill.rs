@@ -1118,7 +1118,8 @@ impl Qwen4AnePrefill {
                 self.split_policy,
                 self.default_ane_share,
                 self.chunk_m,
-                rem,
+                next_off,
+                m,
             );
             let rem_gpu = rem - rem_ane;
             let out_views: Vec<(Tensor, usize, usize)> = outputs
@@ -1155,7 +1156,8 @@ impl Qwen4AnePrefill {
                 self.split_policy,
                 self.default_ane_share,
                 self.chunk_m,
-                rem,
+                row_off,
+                m,
             );
             rem_ane_end = row_off + rem_ane;
             let gpu_rem = rem - rem_ane;
@@ -1332,7 +1334,8 @@ impl Qwen4AnePrefill {
                 self.split_policy,
                 self.default_ane_share,
                 self.chunk_m,
-                rem,
+                next_off,
+                m,
             );
             let rem_gpu = rem - rem_ane;
             let out_view = output.view(row_off * out_c, &[cm * out_c])?;
@@ -1359,7 +1362,8 @@ impl Qwen4AnePrefill {
                 self.split_policy,
                 self.default_ane_share,
                 self.chunk_m,
-                rem,
+                row_off,
+                m,
             );
             rem_ane_end = row_off + rem_ane;
             let gpu_rem = rem - rem_ane;
@@ -1478,20 +1482,25 @@ fn remaining_ane_rows_with_policy(
     policy: SplitPolicy,
     default_share: f64,
     chunk_m: usize,
-    rem: usize,
+    launched: usize,
+    total_m: usize,
 ) -> usize {
+    let rem = total_m.saturating_sub(launched);
     match policy {
         SplitPolicy::GpuOnly => 0,
         SplitPolicy::FullAne => rem,
-        SplitPolicy::Explicit(_) => token_split_ane_rows(
-            dmabuf_sync,
-            policy,
-            default_share,
-            chunk_m,
-            64,
-            128,
-            rem,
-        ),
+        SplitPolicy::Explicit(_) => {
+            let desired_ane = token_split_ane_rows(
+                dmabuf_sync,
+                policy,
+                default_share,
+                chunk_m,
+                64,
+                128,
+                total_m,
+            );
+            desired_ane.saturating_sub(launched).min(rem)
+        }
         SplitPolicy::Auto => {
             remaining_ane_rows_for(dmabuf_sync, matrix_units, chunk_m, rem)
         }
@@ -2233,7 +2242,8 @@ mod tests {
                 SplitPolicy::GpuOnly,
                 0.55,
                 512,
-                1024
+                512,
+                1536
             ),
             0
         );
@@ -2244,7 +2254,36 @@ mod tests {
                 SplitPolicy::FullAne,
                 0.55,
                 512,
+                512,
+                1536
+            ),
+            1024
+        );
+        // Explicit(0.5) on m=1024, chunk_m=512 with 512 rows already launched
+        // must send the remaining 512 rows to GPU (exact 50/50, no overshoot).
+        assert_eq!(
+            remaining_ane_rows_with_policy(
+                true,
+                false,
+                SplitPolicy::Explicit(0.5),
+                0.75,
+                512,
+                512,
                 1024
+            ),
+            0
+        );
+        // Explicit(0.75) on m=2048, chunk_m=512 with 512 already launched keeps
+        // 1024 more rows on ANE (total 1536 ANE / 512 GPU = exact 75/25).
+        assert_eq!(
+            remaining_ane_rows_with_policy(
+                true,
+                false,
+                SplitPolicy::Explicit(0.75),
+                0.75,
+                512,
+                512,
+                2048
             ),
             1024
         );
