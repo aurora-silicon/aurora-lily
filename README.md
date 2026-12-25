@@ -57,7 +57,7 @@ leaves the GPU, and fits the longest context that budget allows.
   Qwen4-35B-A3B runs on non-matrix-unit GPUs with tuned FP16-FMA prefill GEMMs,
   8-lanes/row decode GEMVs, exact-F32 grouped verify MoE, automatic H16 ANE
   `int8` prefill offload via `dma-buf` + `SYNC_FD`, and automatic GGUF
-  SSD expert streaming (`[docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)`),
+  SSD expert streaming ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)),
   serving full 40-layer `UD-IQ1_M` with MTP drafting on a 16 GB M4 Air even
   alongside an active desktop session.
   The other models' kernels need matrix units and are refused on these GPUs.
@@ -195,7 +195,7 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
 - **Fanless thermal throttling.** The M4 Air clocks down under sustained GPU load as the die reaches
   80–100 °C. Heat-soaked runs measure lower than cool starts.
 - **Qwen4-35B-A3B (`UD-IQ1_M`) on 16 GB M4 Air.** Fused-dequant FP16-FMA dense and grouped MoE
-  prefill GEMMs (`qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`), 8-lanes/row decode GEMVs,
+  prefill GEMMs (`qwen_gguf_g16_sgemm.comp`, `qwen_gguf_sgemm_moe.comp`), 8-lanes/row decode GEMVs,
   shared-LUT IQ MoE decode, exact-F32 grouped verify MoE (`m=2..4`), and fused `Q8_0`/`K`-quant
   hyper-connection reads lift 36-layer resident interleaved A/B throughput from `61.1–65.1` to
   **`167.8–214.2 tok/s`** prefill (`207.2–239.4` cool start, **2.75–3.68×**) and `27.9–28.1` to

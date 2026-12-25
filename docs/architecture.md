@@ -497,7 +497,8 @@ memory limits or `ExpertCache`):
 - **Shared GPU passes (`engine::rows::Layout`):** independent sessions pack
   into one `m`-row GPU step sharing weight reads across projections and
   output heads, with grouped attention (`grouped_gemma_attention`,
-  `grouped_dsa`, batched Qwen4 Q8 attention) sharing barriers across rows.
+  batched GLM 5.3 DSA, and batched Qwen4 Q8 attention) sharing barriers across
+  rows.
 - **Prefill interleaving:** long prefills run one chunk at a time and yield to
   ongoing decode batches between chunks so interactive token latency stays low.
 - **Adaptive shared-step vs speculative-turn scheduling:** when both shared

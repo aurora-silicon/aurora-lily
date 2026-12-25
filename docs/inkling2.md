@@ -117,13 +117,13 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   safetensors + `mtp.safetensors` loader with lossless parallel NVFP4 repack and
   MXFP8→Q8_0 conversion), `schema` (validates every tensor's shape and GGML
   block type, including optional per-expert NVFP4/MXFP4 `.scale` tensors),
-  `reference` (f32 CPU reference for every op), `model` (48-slot KV + short-conv
-  state, looped core), `dspark` (3-layer DFlare drafter + `rnn_hidden` Markov
-  head), `vision` (23-layer `inkling2v` ViT with 2D RoPE, LayerScale, 2x2 merge
-  + GELU-ERF projector), `tokenizer` (GPT-4o / o200k BPE + chat template),
-  `engine` (`LanguageModel`, auto memory limit, 2-tensor GGUF SSD expert
-  streaming with per-expert `.scale` remapping, and `--memory-limit-gb` fit;
-  on tight-RAM Linux laptops, streamed reads default to `POSIX_FADV_DONTNEED`
+  `reference` (f32 CPU reference for every op), `dspark` (3-layer DFlare
+  drafter + `rnn_hidden` Markov head), `vision` (23-layer `inkling2v` ViT with
+  2D RoPE, LayerScale, 2x2 merge + GELU-ERF projector), `ane_prefill` (H16/H17
+  ANE prefill offload), and `tokenizer` (GPT-4o / o200k BPE + chat template).
+  Execution, 48-slot KV + short-conv state, looped core, auto memory limit,
+  and 2-tensor GGUF SSD expert streaming live in `src/graph_ir/inkling2_exec/`
+  (on tight-RAM Linux laptops, streamed reads default to `POSIX_FADV_DONTNEED`
   and auto-ANE takes only the memory above 75% expert residency, skipping
   when there is none, unless `LILY_ANE_PREFILL` is set).
 - Unsloth GGUFs store the loop controllers in F32 although every value is

@@ -256,7 +256,7 @@ activity/frequency counters together:
 
 ### 7.1 Runtime-editable
 
-Seventeen settings apply without a restart (see [server.md](server.md#runtime-settings)
+Eighteen settings apply without a restart (see [server.md](server.md#runtime-settings)
 for full descriptions and limits):
 
 | Setting | Flag | Applies |

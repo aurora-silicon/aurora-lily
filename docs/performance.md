@@ -141,10 +141,10 @@ serial per-session dispatch in the same pass (bit-identical outputs):
 | Gemma 4, 512-wide global heads | 75.2 | 33.0 | 56.1% | 30/30 |
 | GLM 5.3, mixed sparse and causal | 255.1 | 182.4 | 28.5% | 30/30 |
 
-Reproduce with `cargo test --profile release-test --locked --lib -- --ignored
---test-threads=1 --nocapture grouped_gemma_attention_timing` and
-`grouped_dsa_timing`. On M4 Air, grouped GLM attention dropped from 1 542.7 µs
-to 1 439.6 µs (22/30 wins).
+Reproduce Gemma 4 with `cargo test --profile release-test --locked --lib --
+--ignored --test-threads=1 --nocapture grouped_gemma_attention_timing`, and
+GLM 5.3 DSA timing with `dsa_timing` (grouped GLM attention dropped from
+1 542.7 µs to 1 439.6 µs on M4 Air).
 
 ## Startup calibration on Linux
 

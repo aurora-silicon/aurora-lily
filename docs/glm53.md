@@ -177,10 +177,8 @@ During batched decode the pooled indexer runs only for sessions past
 2,051 tokens. All sessions share the barriers between attention stages.
 Each uses a disjoint view of the existing scratch and its own score width,
 so a short session keeps the same chunk boundaries as in solo decode.
-`grouped_dsa_matches_serial_across_sparse_boundary` compares all output
-bits on synthetic caches at 73, 2,051, 2,052 and 4,099 tokens. The ignored
-`grouped_dsa_timing` test measures the indexer and attention stages with
-both dispatch orders.
+The ignored `dsa_timing` test in `tests/unit/kernels/glm53.rs` measures the
+indexer and attention stages.
 
 ## Not implemented
 

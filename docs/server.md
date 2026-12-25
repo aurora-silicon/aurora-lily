@@ -193,7 +193,7 @@ v3 database as newer and runs with history off (leaving the file untouched).
 
 ### Runtime settings
 
-Seventeen settings change without a restart, from the dashboard's Settings
+Eighteen settings change without a restart, from the dashboard's Settings
 view or its routes; every other flag is shown read-only.
 
 | settings | a change applies |

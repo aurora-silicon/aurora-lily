@@ -86,8 +86,7 @@ routed expert down kernel.
   routed experts do not fit alongside weights, scratch, and a minimum 4K
   session, 2-tensor GGUF SSD expert streaming engages automatically (with
   `POSIX_FADV_RANDOM` + `POSIX_FADV_DONTNEED` on tight-RAM Linux laptops;
-  override via `LILY_EXPERT_NOCACHE=0|1` or `--expert-slots` /
-  `LILY_EXPERT_SLOTS`). On Linux machines without GPU matrix units exposing
+  override via `LILY_EXPERT_NOCACHE=0|1` or `LILY_EXPERT_SLOTS`). On Linux machines without GPU matrix units exposing
   ABI v3 ANE (`/dev/accel/accel*`), dense shared GeGLU + attention prefill
   offload (`src/gemma4/ane_prefill.rs`) is supported via `LILY_ANE_PREFILL`
   and skipped automatically when SSD expert residency is below 75% so ANE
