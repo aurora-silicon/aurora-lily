@@ -975,14 +975,18 @@ void main() {
 #endif
 
 // Combines expert outputs in ascending slot order; moe_combine_rows_gate_add
-// is moe_combine_rows followed by moe_row_gate_add in one pass.
-#if defined(KERNEL_moe_combine_rows) || defined(KERNEL_moe_combine_rows_gate_add)
+// is moe_combine_rows followed by moe_row_gate_add in one pass, and
+// moe_combine_rows_gate_add_hc_inject additionally fuses hc_inject_bf16.
+#if defined(KERNEL_moe_combine_rows) || defined(KERNEL_moe_combine_rows_gate_add) || defined(KERNEL_moe_combine_rows_gate_add_hc_inject)
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint64_t ed = arg(0);
     U32 slots = U32(arg(1));
     F32 scores = F32(arg(2));
-#ifdef KERNEL_moe_combine_rows_gate_add
+#if defined(KERNEL_moe_combine_rows_gate_add_hc_inject)
+    uint H = arg_u32(7), TOPK = arg_u32(8), G = arg_u32(9);
+    float inv_g = arg_f32(10);
+#elif defined(KERNEL_moe_combine_rows_gate_add)
     uint H = arg_u32(6), TOPK = arg_u32(7);
 #else
     uint H = arg_u32(4), TOPK = arg_u32(5);
@@ -1002,7 +1006,7 @@ void main() {
         );
         acc += s * e;
     }
-#ifdef KERNEL_moe_combine_rows_gate_add
+#if defined(KERNEL_moe_combine_rows_gate_add) || defined(KERNEL_moe_combine_rows_gate_add_hc_inject)
     precise float g = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[row])));
     uvec2 sp = U32x2(arg(3) + 2 * (uint64_t(row) * H)).v[c4];
     vec4 src = vec4(
@@ -1018,10 +1022,37 @@ void main() {
         bf16_value(bf16_bits(acc.w))
     );
     precise vec4 v = rounded + g * src;
+#ifdef KERNEL_moe_combine_rows_gate_add_hc_inject
+    vec4 bv = vec4(
+        bf16_value(bf16_bits(v.x)),
+        bf16_value(bf16_bits(v.y)),
+        bf16_value(bf16_bits(v.z)),
+        bf16_value(bf16_bits(v.w))
+    );
+    U16 inj_row = U16(arg(6) + 2 * (uint64_t(row) * G));
+    for (uint gg = 0u; gg < G; ++gg) {
+        float logit = bf16_value(inj_row.v[gg]) * inv_g;
+        float weight = 2.0 / (1.0 + exp(-logit));
+        uint64_t hp_addr = arg(5) + 2 * ((uint64_t(row) * G + gg) * H);
+        uvec2 hp = U32x2(hp_addr).v[c4];
+        vec4 hv = vec4(
+            bf16_value(uint16_t(hp.x & 0xFFFFu)),
+            bf16_value(uint16_t(hp.x >> 16)),
+            bf16_value(uint16_t(hp.y & 0xFFFFu)),
+            bf16_value(uint16_t(hp.y >> 16))
+        );
+        vec4 res = fma(bv, vec4(weight), hv);
+        U32x2(hp_addr).v[c4] = uvec2(
+            uint(bf16_bits(res.x)) | (uint(bf16_bits(res.y)) << 16),
+            uint(bf16_bits(res.z)) | (uint(bf16_bits(res.w)) << 16)
+        );
+    }
+#else
     U32x2(arg(5) + 2 * (uint64_t(row) * H)).v[c4] = uvec2(
         uint(bf16_bits(v.x)) | (uint(bf16_bits(v.y)) << 16),
         uint(bf16_bits(v.z)) | (uint(bf16_bits(v.w)) << 16)
     );
+#endif
 #else
     U32x2(arg(3) + 2 * (uint64_t(row) * H)).v[c4] = uvec2(
         uint(bf16_bits(acc.x)) | (uint(bf16_bits(acc.y)) << 16),
@@ -1147,5 +1178,140 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     uint n = arg_u32(3), gid = thread_position_in_grid.x;
     if (gid < n) U32(arg(2)).v[gid] = U32(arg(1)).v[U32(arg(0)).v[gid]];
+}
+#endif
+
+// Single-workgroup counting sort + two-bucket tile builder + indirect dispatch
+// command writer for sparse sorted MoE (E <= 1024, any S > 0). Keeps histogram,
+// prefix offsets, and scatter cursors in shared memory (8 KiB): zero fill_zero
+// dispatches, zero global atomics, zero dead/sentinel workgroups.
+//
+// Active experts with `1 <= c <= SMALL_MAX` emit one tile into `small_tiles`
+// (for coalesced uvec4 Q8 kernels); active experts with `c > SMALL_MAX` emit
+// `ceil(c / 16)` tiles of height <= 16 into `nax_tiles` (for NAX 16x16x16
+// cooperative-matrix kernels). Writes four VkDispatchIndirectCommand triples
+// into `indirect_args` (`small_gu`, `small_dn`, `nax_gu`, `nax_dn`).
+//
+// Bindings:
+//   0 indices       U32   [S]
+//   1 slot_table    U32   [E] (read only when REMAP != 0)
+//   2 ids_sorted    U32   [S]
+//   3 slot_of       U32   [S]
+//   4 small_tiles   U32x4 [max_tiles]  (m0, expert_or_slot, m_end, 0)
+//   5 nax_tiles     U32x4 [max_tiles]  (m0, expert_or_slot, m_end, 0)
+//   6 indirect_args U32   [12]
+// Params: 7 E, 8 TOPK, 9 S, 10 REMAP, 11 SMALL_MAX,
+//         12 GX_SMALL_GU, 13 GX_SMALL_DN, 14 GX_NAX_GU, 15 GX_NAX_DN.
+// Grid: Threadgroups (1, 1, 1) x (256, 1, 1).
+#ifdef KERNEL_moe_sort_tiles_t16
+#define SORT_T16_THREADS 256u
+shared uint st16_counts[MOE_MAX_E];
+shared uint st16_offsets[MOE_MAX_E];
+shared uint st16_sg_rows[SORT_T16_THREADS / 32u];
+shared uint st16_sg_small[SORT_T16_THREADS / 32u];
+shared uint st16_sg_nax[SORT_T16_THREADS / 32u];
+void main() {
+    U32RO indices = U32RO(arg(0));
+    U32RO slot_table = U32RO(arg(1));
+    U32 ids_sorted = U32(arg(2));
+    U32 slot_of = U32(arg(3));
+    U32x4 small_tiles_out = U32x4(arg(4));
+    U32x4 nax_tiles_out = U32x4(arg(5));
+    U32 indirect_out = U32(arg(6));
+    uint E = arg_u32_ro(7), TOPK = arg_u32_ro(8), S = arg_u32_ro(9), REMAP = arg_u32_ro(10);
+    uint SMALL_MAX = arg_u32_ro(11);
+    uint GX_SMALL_GU = arg_u32_ro(12), GX_SMALL_DN = arg_u32_ro(13);
+    uint GX_NAX_GU = arg_u32_ro(14), GX_NAX_DN = arg_u32_ro(15);
+    uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    uint tid = sg * 32u + lane;
+
+    for (uint e = tid; e < E; e += SORT_T16_THREADS) {
+        st16_counts[e] = 0u;
+    }
+    barrier();
+
+    for (uint i = tid; i < S; i += SORT_T16_THREADS) {
+        uint e = indices.v[i];
+        if (e < E) {
+            atomicAdd(st16_counts[e], 1u);
+        }
+    }
+    barrier();
+
+    uint per = (E + SORT_T16_THREADS - 1u) / SORT_T16_THREADS;
+    uint e0 = min(tid * per, E), e1 = min(e0 + per, E);
+    uint rows = 0u, nsmall = 0u, nnax = 0u;
+    for (uint e = e0; e < e1; ++e) {
+        uint c = st16_counts[e];
+        rows += c;
+        if (c > 0u) {
+            if (c <= SMALL_MAX) {
+                nsmall += 1u;
+            } else {
+                nnax += (c + 15u) >> 4u;
+            }
+        }
+    }
+    uint rows_before = subgroupExclusiveAdd(rows);
+    uint small_before = subgroupExclusiveAdd(nsmall);
+    uint nax_before = subgroupExclusiveAdd(nnax);
+    if (lane == 31u) {
+        st16_sg_rows[sg] = rows_before + rows;
+        st16_sg_small[sg] = small_before + nsmall;
+        st16_sg_nax[sg] = nax_before + nnax;
+    }
+    barrier();
+    for (uint g = 0u; g < sg; ++g) {
+        rows_before += st16_sg_rows[g];
+        small_before += st16_sg_small[g];
+        nax_before += st16_sg_nax[g];
+    }
+    uint acc = rows_before, sacc = small_before, nacc = nax_before;
+    for (uint e = e0; e < e1; ++e) {
+        uint c = st16_counts[e];
+        st16_offsets[e] = acc;
+        st16_counts[e] = 0u; // repurpose as per-expert scatter cursor
+        if (c > 0u) {
+            uint rows_of = (REMAP != 0u) ? slot_table.v[e] : e;
+            if (c <= SMALL_MAX) {
+                small_tiles_out.v[sacc] = uvec4(acc, rows_of, acc + c, 0u);
+                sacc += 1u;
+            } else {
+                uint nt = (c + 15u) >> 4u;
+                for (uint ti = 0u; ti < nt; ++ti) {
+                    uint m0 = acc + (ti << 4u);
+                    uint m_end = min(acc + c, m0 + 16u);
+                    nax_tiles_out.v[nacc + ti] = uvec4(m0, rows_of, m_end, 0u);
+                }
+                nacc += nt;
+            }
+        }
+        acc += c;
+    }
+    if (tid == SORT_T16_THREADS - 1u) {
+        indirect_out.v[0] = GX_SMALL_GU;
+        indirect_out.v[1] = sacc;
+        indirect_out.v[2] = 1u;
+        indirect_out.v[3] = GX_SMALL_DN;
+        indirect_out.v[4] = sacc;
+        indirect_out.v[5] = 1u;
+        indirect_out.v[6] = GX_NAX_GU;
+        indirect_out.v[7] = nacc;
+        indirect_out.v[8] = 1u;
+        indirect_out.v[9] = GX_NAX_DN;
+        indirect_out.v[10] = nacc;
+        indirect_out.v[11] = 1u;
+    }
+    barrier();
+
+    for (uint i = tid; i < S; i += SORT_T16_THREADS) {
+        uint e = indices.v[i];
+        if (e < E) {
+            uint pos = atomicAdd(st16_counts[e], 1u);
+            uint slot = st16_offsets[e] + pos;
+            ids_sorted.v[slot] = i / TOPK;
+            slot_of.v[i] = slot;
+        }
+    }
 }
 #endif

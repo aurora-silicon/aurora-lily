@@ -51,6 +51,100 @@ impl Policy {
     }
 }
 
+/// In-flight draft proposals preserved for one request across continuous-
+/// batching joins, prefill interleaving, solo-to-batch transitions, and peer
+/// departures (inspired by oMLX `#6913` `join-preserves-drafts`).
+///
+/// Keyed strictly to `(anchor_pos, anchor_token)` so any state advancement
+/// (plain decode step, thinking insertion, or rollback) invalidates stale
+/// proposals automatically, and per-row ownership guarantees zero cross-
+/// request leakage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDraft {
+    anchor_pos: usize,
+    anchor_token: u32,
+    proposals: Vec<u32>,
+    from_copy: bool,
+}
+
+impl PendingDraft {
+    pub(crate) fn new(
+        anchor_pos: usize,
+        anchor_token: u32,
+        proposals: Vec<u32>,
+        from_copy: bool,
+    ) -> Option<Self> {
+        (!proposals.is_empty()).then_some(Self {
+            anchor_pos,
+            anchor_token,
+            proposals,
+            from_copy,
+        })
+    }
+
+    /// Whether this draft still matches the row's current `(pos, anchor_token)`.
+    pub(crate) fn matches(&self, pos: usize, anchor_token: u32) -> bool {
+        !self.proposals.is_empty()
+            && self.anchor_pos == pos
+            && self.anchor_token == anchor_token
+    }
+
+    /// Returns the preserved proposals (alongside their `from_copy` flag) when
+    /// the anchor matches and `cap > 0`, leaving a valid draft intact if
+    /// `cap == 0` and clearing stale drafts automatically.
+    ///
+    /// Returns `(trimmed, full, from_copy)` so greedy verifiers can retain any
+    /// unverified suffix if the entire trimmed prefix accepts.
+    pub(crate) fn take_matching(
+        slot: &mut Option<Self>,
+        pos: usize,
+        anchor_token: u32,
+        cap: usize,
+    ) -> Option<(Vec<u32>, Vec<u32>, bool)> {
+        if cap == 0 {
+            if let Some(d) = slot.as_ref()
+                && !d.matches(pos, anchor_token)
+            {
+                *slot = None;
+            }
+            return None;
+        }
+        let d = slot.take()?;
+        if !d.matches(pos, anchor_token) {
+            return None;
+        }
+        let full = d.proposals;
+        let trimmed = full[..full.len().min(cap)].to_vec();
+        (!trimmed.is_empty()).then_some((trimmed, full, d.from_copy))
+    }
+
+    /// Preserves the unverified suffix of a trimmed proposal chain when a
+    /// greedy verify pass accepted every verified draft (`kept == verified_len + 1`)
+    /// and the bonus target draw matched the next unverified draft token.
+    pub(crate) fn remainder_after_accept(
+        full_proposals: &[u32],
+        verified_len: usize,
+        kept: usize,
+        next_pos: usize,
+        next_anchor: u32,
+        from_copy: bool,
+    ) -> Option<Self> {
+        if verified_len == 0
+            || kept != verified_len + 1
+            || full_proposals.len() <= verified_len + 1
+            || full_proposals[verified_len] != next_anchor
+        {
+            return None;
+        }
+        Self::new(
+            next_pos,
+            next_anchor,
+            full_proposals[verified_len + 1..].to_vec(),
+            from_copy,
+        )
+    }
+}
+
 /// Ensures total drafted proposals across a batch never exceed `spare` when
 /// peer rows already consumed part of the verify budget (for example via
 /// suffix-copy hits). Trims from the longest proposal lists first so
@@ -247,13 +341,15 @@ impl<M: LanguageModel> Engine<M> {
         let policy = self.batch_verify;
         let neural_active = self.neural_batch_verify_active();
         let mut proposed: Vec<Vec<u32>> = vec![Vec::new(); width];
+        let mut full_proposals: Vec<Vec<u32>> = vec![Vec::new(); width];
         let mut spare = total - width;
-        let mut from_copy = [false; crate::engine::scheduling::DEFAULT_MAX_BATCH];
+        let mut from_copy = vec![false; width];
         let mut lefts = vec![0usize; width];
         let mut neural_rows: Vec<usize> = Vec::new();
         for (i, row) in rows.iter_mut().enumerate() {
             let state = &row.req.session.state;
             let pos = state.pos();
+            let last_tok = *row.generated.last().expect("a row has drawn");
             let left = remaining
                 .min(row.req.p.max_tokens.saturating_sub(row.generated.len()))
                 .min(self.max_seq.saturating_sub(pos));
@@ -262,9 +358,6 @@ impl<M: LanguageModel> Engine<M> {
             // Lend unused rows to later requests, including the three
             // clients sharing four activation rows case.
             let cap = allowance(spare, width - i, left).min(depth);
-            // A proposal left by a turn may already have committed the
-            // pending MTP pair. Never draft that same pair from stale hidden.
-            let turn = row.turn.take();
             let mut ids = if cap > 0 && policy.copy {
                 row.copy_prediction(cap)
             } else {
@@ -272,12 +365,30 @@ impl<M: LanguageModel> Engine<M> {
             };
             from_copy[i] = !ids.is_empty();
             if ids.is_empty() && cap > 0 {
-                if let Some(t) = turn {
-                    ids = t.into_proposals();
-                } else if neural_active && self.drafts > 0 {
+                if let Some((trimmed, full, was_copy)) = PendingDraft::take_matching(
+                    &mut row.pending_draft,
+                    pos,
+                    last_tok,
+                    cap,
+                ) {
+                    ids = trimmed;
+                    full_proposals[i] = full;
+                    from_copy[i] = was_copy;
+                    row.turn = None;
+                } else if let Some(t) = row.turn.take() {
+                    let full = t.into_proposals();
+                    if !full.is_empty() {
+                        ids = full[..full.len().min(cap)].to_vec();
+                        full_proposals[i] = full;
+                    }
+                }
+                if ids.is_empty() && neural_active && self.drafts > 0 {
                     neural_rows.push(i);
                     continue;
                 }
+            } else if !ids.is_empty() {
+                row.pending_draft = None;
+                row.turn = None;
             }
             ids.truncate(cap);
             spare -= ids.len();
@@ -342,6 +453,9 @@ impl<M: LanguageModel> Engine<M> {
             };
             if let Some((active_rows, mut batch_ids)) = batched {
                 used_batched_neural = true;
+                for (&i, ids) in active_rows.iter().zip(batch_ids.iter()) {
+                    full_proposals[i] = ids.clone();
+                }
                 let active_caps: Vec<usize> =
                     active_rows.iter().map(|&i| per_req_caps[i]).collect();
                 trim_batch_proposals_to_spare(&mut batch_ids, &active_caps, spare);
@@ -434,6 +548,23 @@ impl<M: LanguageModel> Engine<M> {
             let confirmed = kept - 1;
             row.drafted += ids.len();
             row.accepted += confirmed;
+            row.turn = None;
+            row.pending_draft = if row.finish.is_none()
+                && !row.inserted
+                && !crate::kernels::sample::samples(&row.req.p.sampling)
+                && let Some(&next_anchor) = row.generated.last()
+            {
+                PendingDraft::remainder_after_accept(
+                    &full_proposals[i],
+                    ids.len(),
+                    kept,
+                    row.req.session.state.pos(),
+                    next_anchor,
+                    from_copy[i],
+                )
+            } else {
+                None
+            };
             if let Some(history) = &mut row.history {
                 history.copy.note_outcome_with_mtp(
                     from_copy[i],

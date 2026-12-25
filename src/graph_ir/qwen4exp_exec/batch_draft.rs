@@ -40,14 +40,33 @@ pub(crate) struct PendingVerifyBlock {
     tokens: Vec<u32>,
 }
 
+/// Maximum total packed rows supported by Qwen4 multi-request verification
+/// (`B = 4..8` sessions with wide DFlash2/copy draft blocks).
+pub(crate) const BATCH_VERIFY_MAX_ROWS: usize = 64;
+
+fn batch_verify_max_rows_env() -> usize {
+    static MAX_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_ROWS.get_or_init(|| {
+        std::env::var("LILY_BATCH_VERIFY_MAX_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(BATCH_VERIFY_MAX_ROWS, |n| n.clamp(2, BATCH_VERIFY_MAX_ROWS))
+    })
+}
+
 /// Reusable GPU scratch for Qwen4 batched DFlash2 drafting and packed
 /// multi-session verification (`2..=DEFAULT_MAX_BATCH` sessions, up to
-/// `verify_max_drafts + 1` total packed rows).
+/// [`BATCH_VERIFY_MAX_ROWS`] total packed rows).
+///
+/// `verify_prefill` starts sized for `verify_max_drafts + 1` (`<= 16`) rows
+/// and grows lazily on the first wide (`> 16` rows) batch verify so single-
+/// stream `m = 1..=16` uses zero extra scratch. `verify_logits` stays bounded
+/// to `<= 16` rows and wide passes chunk the F32 LM-head projection.
 pub(crate) struct Qwen4BatchDraftScratch {
     max_verify_rows: usize,
     df_batch: DFlash2BatchScratch,
     slot_dists: Vec<DraftDists>,
-    verify_prefill: PrefillScratch,
+    verify_prefill: Option<PrefillScratch>,
     verify_ids: Tensor,
     verify_logits: Tensor,
     verify_draws: Tensor,
@@ -66,7 +85,14 @@ impl Qwen4BatchDraftScratch {
             .context("Qwen4BatchDraftScratch requires DFlash2 weights")?;
         let max_batch = exec.max_batch_rows().min(scheduling::DEFAULT_MAX_BATCH);
         ensure!(max_batch >= 2, "Qwen4BatchDraftScratch requires max_batch >= 2");
-        let max_verify_rows = (exec.verify_max_drafts + 1).max(max_batch);
+        let base_verify_rows = (exec.verify_max_drafts + 1).max(max_batch);
+        let max_verify_rows = if cfg!(target_os = "linux") {
+            let wide_cap = max_batch.saturating_mul(exec.max_verify_block_drafts() + 1);
+            wide_cap.min(batch_verify_max_rows_env()).max(base_verify_rows)
+        } else {
+            base_verify_rows
+        };
+        let logits_rows = base_verify_rows.clamp(1, skinny::DENSE_SMALLM_THRESHOLD);
         let narrow = (df.config.vocab_size == QWEN38_VOCAB)
             .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
         let use_strided_narrow = exec.lm_head.gguf().is_some();
@@ -83,7 +109,7 @@ impl Qwen4BatchDraftScratch {
         let verify_prefill = PrefillScratch::new(
             ctx,
             &exec.cfg,
-            max_verify_rows,
+            base_verify_rows,
             MAX_SEQ,
             exec.ple_table(),
             false,
@@ -94,7 +120,7 @@ impl Qwen4BatchDraftScratch {
         )?;
         let verify_ids = Tensor::zeros(ctx, &[max_verify_rows], DType::U32)?;
         let verify_logits =
-            Tensor::zeros(ctx, &[max_verify_rows, exec.cfg.vocab_size], DType::F32)?;
+            Tensor::zeros(ctx, &[logits_rows, exec.cfg.vocab_size], DType::F32)?;
         let verify_draws = Tensor::zeros(ctx, &[max_verify_rows], DType::U32)?;
         #[cfg(target_os = "linux")]
         let gdn_layers =
@@ -107,7 +133,7 @@ impl Qwen4BatchDraftScratch {
             max_verify_rows,
             df_batch,
             slot_dists,
-            verify_prefill,
+            verify_prefill: Some(verify_prefill),
             verify_ids,
             verify_logits,
             verify_draws,
@@ -117,6 +143,36 @@ impl Qwen4BatchDraftScratch {
             conv_ptrs,
             pending_blocks: Vec::with_capacity(max_batch),
         })
+    }
+
+    fn ensure_verify_prefill(
+        &mut self,
+        ctx: &MetalContext,
+        exec: &Qwen4ExpGraphExec,
+        needed: usize,
+    ) -> Result<&PrefillScratch> {
+        let have = self.verify_prefill.as_ref().map_or(0, |p| p.m);
+        if have < needed {
+            let target =
+                needed.next_power_of_two().min(self.max_verify_rows).max(needed);
+            // Drop the smaller scratch first so peak VRAM never doubles.
+            self.verify_prefill = None;
+            self.verify_prefill = Some(PrefillScratch::new(
+                ctx,
+                &exec.cfg,
+                target,
+                MAX_SEQ,
+                exec.ple_table(),
+                false,
+                exec.kv_format,
+                false,
+                None,
+                None,
+            )?);
+        }
+        self.verify_prefill
+            .as_ref()
+            .context("Qwen4BatchDraftScratch missing verify_prefill")
     }
 }
 
@@ -269,12 +325,17 @@ impl Qwen4ExpGraphExec {
         {
             return 0;
         }
-        let aux_cap = bs
-            .scratch
-            .dflash2
-            .as_ref()
-            .map_or(0, |d| d.aux_verify.shape()[0].min(d.mat_cap));
-        bsc.max_verify_rows.min(aux_cap).min(self.verify_max_drafts + 1)
+        let aux_cap = bs.scratch.dflash2.as_ref().map_or(0, |d| {
+            d.aux_prefill.shape()[0].max(d.aux_verify.shape()[0]).min(d.mat_cap)
+        });
+        let spec_cap = bs.scratch.spec.as_ref().map_or(0, |sp| {
+            #[cfg(target_os = "linux")]
+            let can_grow = sp.mid.is_empty() && sp.state_before.is_empty();
+            #[cfg(not(target_os = "linux"))]
+            let can_grow = sp.mid.is_empty();
+            if can_grow { bsc.max_verify_rows } else { sp.verify_rows }
+        });
+        bsc.max_verify_rows.min(aux_cap).min(spec_cap)
     }
 
     pub(crate) fn verify_rows_at(
@@ -296,15 +357,15 @@ impl Qwen4ExpGraphExec {
         let df = self.dflash2.as_deref()?;
         let enabled = if self.draft_gate_force {
             cfg!(target_os = "linux")
+        } else if self.cfg.gguf_down_cols.is_none() {
+            // Affine Q4/Q8 models support wide packed verify up to 64 rows
+            // without losing VerifyCost pruning when per-request draft caps
+            // exceed GEMV_MAX_ROWS_WIDE.
+            self.draft_gate && max_n <= self.max_verify_block_drafts()
+        } else if self.wide_row_invariant {
+            self.draft_gate && max_n < GEMV_MAX_ROWS_WIDE
         } else {
-            let wide = self.wide_row_invariant || self.cfg.gguf_down_cols.is_none();
-            if wide {
-                self.draft_gate && max_n < GEMV_MAX_ROWS_WIDE
-            } else {
-                self.draft_gate
-                    && max_n < CONCURRENT_ROWS_MAX
-                    && (self.cfg.gguf_down_cols.is_none() || self.g16_row_invariant)
-            }
+            self.draft_gate && max_n < CONCURRENT_ROWS_MAX && self.g16_row_invariant
         };
         let base = if self.cfg.num_experts >= 512 {
             VerifyCost::LARGE_MOE
@@ -1050,7 +1111,6 @@ impl Qwen4ExpGraphExec {
         let vocab = self.cfg.vocab_size;
         let max_block_drafts = self.max_verify_block_drafts();
         let mut last_slot = 0usize;
-        let mut depth = 0usize;
         let mut ids = Vec::with_capacity(n);
         let mut hists = Vec::with_capacity(n);
 
@@ -1094,7 +1154,6 @@ impl Qwen4ExpGraphExec {
                 h.invalidate_mtp();
             }
             last_slot = last_slot.max(row.slot);
-            depth = depth.max(b.drafts.len());
 
             let mut block_tokens = Vec::with_capacity(len);
             block_tokens.push(row.token);
@@ -1132,7 +1191,16 @@ impl Qwen4ExpGraphExec {
         let ids_view = bsc.verify_ids.view(0, &[n])?;
         ids_view.write_bytes(bytemuck::cast_slice(&ids))?;
 
-        let ps = bsc.verify_prefill.rows(n)?.for_verify(&bs.scratch)?;
+        if let Some(sp) = bs.scratch.spec.as_mut()
+            && n > sp.verify_rows
+        {
+            let target = bsc.max_verify_rows.max(n);
+            sp.ensure_rows(ctx, &self.cfg, target)?;
+        }
+        let ps = bsc
+            .ensure_verify_prefill(ctx, self, n)?
+            .rows(n)?
+            .for_verify(&bs.scratch)?;
         let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
         if let (Some(w), Some(p)) = (ple_w, &ps.ple) {
             self.stage_ple_rows_batch(w, p, &ids, &hists)?;
@@ -1145,6 +1213,16 @@ impl Qwen4ExpGraphExec {
             .dflash2
             .as_ref()
             .context("verify_batch without DFlash2 scratch")?;
+        let aux_buf = if n <= dsc.aux_verify.shape()[0] {
+            &dsc.aux_verify
+        } else {
+            ensure!(
+                n <= dsc.aux_prefill.shape()[0],
+                "verify_batch rows {n} exceed aux_prefill {}",
+                dsc.aux_prefill.shape()[0]
+            );
+            &dsc.aux_prefill
+        };
         let dequant = &bs.scratch.dequant;
         let cfg = &self.cfg;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
@@ -1156,7 +1234,15 @@ impl Qwen4ExpGraphExec {
             g,
         });
 
-        let pass = begin_batched(ctx, n)?;
+        let pass = if cfg!(target_os = "linux")
+            && self.cfg.gguf_down_cols.is_none()
+            && ctx.matrix_units()
+            && n <= BATCH_VERIFY_MAX_ROWS
+        {
+            ctx.begin_concurrent()?
+        } else {
+            begin_batched(ctx, n)?
+        };
         pass.set_label("qwen4exp graph verify_batch");
         #[cfg(target_os = "linux")]
         pass.set_short();
@@ -1272,17 +1358,7 @@ impl Qwen4ExpGraphExec {
                 true,
             )?;
             if let Some(tap) = df.config.tap_index_at_layer_entry(li) {
-                pack_aux_bf16(
-                    ctx,
-                    &pass,
-                    &ps.hc.mixed,
-                    &dsc.aux_verify,
-                    h,
-                    k_taps,
-                    tap,
-                    0,
-                    n,
-                )?;
+                pack_aux_bf16(ctx, &pass, &ps.hc.mixed, aux_buf, h, k_taps, tap, 0, n)?;
             }
 
             let mixer_injected = match &layer.mixer {
@@ -1486,12 +1562,24 @@ impl Qwen4ExpGraphExec {
                             Rope::Delta(b.row.state.rope_delta),
                         )?;
                         if bi + 1 < blocks.len() {
+                            #[cfg(target_os = "linux")]
+                            pass.level_barrier(&[
+                                &ps.attn_gated,
+                                &ps.attn_rows_split,
+                                &ps.qsa.scores,
+                                &ps.qsa.sel,
+                                &ps.qsa.n_sel,
+                            ])?;
+                            #[cfg(not(target_os = "linux"))]
                             pass.level_barrier(&[
                                 &ps.attn_gated,
                                 &ps.qsa.scores,
                                 &ps.qsa.sel,
                                 &ps.qsa.n_sel,
                             ])?;
+                            if let Some([ks, vs]) = &ps.kv_staging {
+                                pass.level_barrier(&[ks, vs])?;
+                            }
                         }
                     }
                     pass.level_barrier(&[&ps.attn_gated])?;
@@ -1568,18 +1656,9 @@ impl Qwen4ExpGraphExec {
             }
             if let Some(tap) = df.config.tap_index_at_layer_exit(li) {
                 pack_aux_hc_mean_bf16(
-                    ctx,
-                    &pass,
-                    &ps.hyper,
-                    &dsc.aux_verify,
-                    h,
-                    g,
-                    k_taps,
-                    tap,
-                    0,
-                    n,
+                    ctx, &pass, &ps.hyper, aux_buf, h, g, k_taps, tap, 0, n,
                 )?;
-                pass.level_barrier(&[&dsc.aux_verify])?;
+                pass.level_barrier(&[aux_buf])?;
             }
         }
 
@@ -1594,19 +1673,135 @@ impl Qwen4ExpGraphExec {
             None,
             true,
         )?;
-        let logits = prefix_rows(&bsc.verify_logits, n)?;
-        project_mat(ctx, &pass, &ps.hc.mixed, &self.lm_head, &logits, dequant)?;
-        pass.level_barrier(&[&logits, &dsc.aux_verify])?;
+        let logits_cap = bsc.verify_logits.shape()[0];
+        let head_chunk = match &self.lm_head {
+            LinearWeights::Affine(_) => skinny::DENSE_SMALLM_THRESHOLD.min(logits_cap),
+            LinearWeights::Gguf(g) => {
+                let mut chunk = GEMV_MAX_ROWS.min(logits_cap);
+                for cand in
+                    [crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT, GEMV_MAX_ROWS_WIDE]
+                {
+                    let c = cand.min(logits_cap);
+                    if c > chunk
+                        && g.parts.iter().all(|p| {
+                            crate::kernels::qwen_gguf::gemv_supports_part(
+                                ctx,
+                                p,
+                                &ps.hc.mixed,
+                                c,
+                            )
+                        })
+                    {
+                        chunk = c;
+                        break;
+                    }
+                }
+                chunk
+            }
+        }
+        .max(1);
+
+        #[cfg(target_os = "linux")]
+        let greedy_sampler = {
+            let mut first_sampler: Option<&SamplerScratch> = None;
+            let mut ok = true;
+            for b in blocks.iter() {
+                if samples(b.row.draw.params) {
+                    ok = false;
+                    break;
+                }
+                let Some(s) = bs.sampler_at(b.row.slot) else {
+                    ok = false;
+                    break;
+                };
+                if first_sampler.get_or_insert(s).vocab() != s.vocab() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok { first_sampler } else { None }
+        };
+
+        for r0 in (0..n).step_by(head_chunk) {
+            let rc = head_chunk.min(n - r0);
+            let x_sl = ps.hc.mixed.view(r0 * h, &[rc, h])?;
+            let logits = prefix_rows(&bsc.verify_logits, rc)?;
+            let draws_sl = bsc.verify_draws.view(r0, &[rc])?;
+            project_mat(ctx, &pass, &x_sl, &self.lm_head, &logits, dequant)?;
+            pass.level_barrier(&[&logits])?;
+
+            #[cfg(target_os = "linux")]
+            let chunk_greedy = if let Some(s) = greedy_sampler
+                && rc >= 2
+            {
+                s.try_argmax_rows(ctx, &pass, &logits, &draws_sl, rc)?
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let chunk_greedy = {
+                let _ = &draws_sl;
+                false
+            };
+
+            if !chunk_greedy {
+                let mut min_local = usize::MAX;
+                let mut max_local = 0usize;
+                for meta in &bsc.pending_blocks {
+                    let b_start = meta.offset.max(r0);
+                    let b_end = (meta.offset + meta.len).min(r0 + rc);
+                    if b_start < b_end {
+                        min_local = min_local.min(b_start - meta.offset);
+                        max_local = max_local.max(b_end - 1 - meta.offset);
+                    }
+                }
+                if min_local <= max_local {
+                    for local in min_local..=max_local {
+                        for (b, meta) in blocks.iter().zip(&bsc.pending_blocks) {
+                            let idx = meta.offset + local;
+                            if local < meta.len && idx >= r0 && idx < r0 + rc {
+                                let sampler =
+                                    bs.sampler_at(b.row.slot).ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "missing batch sampler {}",
+                                            b.row.slot
+                                        )
+                                    })?;
+                                let local_row = idx - r0;
+                                sample_f32(
+                                    ctx,
+                                    &pass,
+                                    &bsc.verify_logits
+                                        .view(local_row * vocab, &[vocab])?,
+                                    sampler,
+                                    b.row.draw.params,
+                                    b.row.draw.step + local,
+                                    &bsc.verify_draws.view(idx, &[1])?,
+                                )?;
+                            }
+                        }
+                        if local < max_local {
+                            pass.level_barrier(&[&bsc.verify_draws])?;
+                        }
+                    }
+                }
+            }
+            if r0 + rc < n {
+                pass.level_barrier(&[&bsc.verify_logits, &bsc.verify_draws])?;
+            }
+        }
 
         // One shared DFlash2 context materialization across all `n` packed
         // rows: speculative tail rows beyond `kept` sit inside the 32-slot
         // ring slack and are overwritten on the next step without aliasing
-        // any live window key.
+        // any live window key. Run after LM-head chunking so `dequant` is
+        // never shared concurrently.
+        pass.level_barrier(&[aux_buf, dequant])?;
         df.materialize_ctx_rows(
             ctx,
             &pass,
             dsc,
-            &dsc.aux_verify,
+            aux_buf,
             n,
             |row_idx| {
                 for (b, meta) in blocks.iter().zip(&bsc.pending_blocks) {
@@ -1624,58 +1819,6 @@ impl Qwen4ExpGraphExec {
             },
             dequant,
         )?;
-
-        #[cfg(target_os = "linux")]
-        let greedy_done = {
-            let mut first_sampler: Option<&SamplerScratch> = None;
-            let mut ok = true;
-            for b in blocks.iter() {
-                if samples(b.row.draw.params) {
-                    ok = false;
-                    break;
-                }
-                let Some(s) = bs.sampler_at(b.row.slot) else {
-                    ok = false;
-                    break;
-                };
-                if first_sampler.get_or_insert(s).vocab() != s.vocab() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && let Some(s) = first_sampler {
-                s.try_argmax_rows(ctx, &pass, &bsc.verify_logits, &bsc.verify_draws, n)?
-            } else {
-                false
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let greedy_done = false;
-
-        if !greedy_done {
-            for local in 0..=depth {
-                for (b, meta) in blocks.iter().zip(&bsc.pending_blocks) {
-                    if local < meta.len {
-                        let sampler = bs.sampler_at(b.row.slot).ok_or_else(|| {
-                            anyhow::anyhow!("missing batch sampler {}", b.row.slot)
-                        })?;
-                        let idx = meta.offset + local;
-                        sample_f32(
-                            ctx,
-                            &pass,
-                            &bsc.verify_logits.view(idx * vocab, &[vocab])?,
-                            sampler,
-                            b.row.draw.params,
-                            b.row.draw.step + local,
-                            &bsc.verify_draws.view(idx, &[1])?,
-                        )?;
-                    }
-                }
-                if local < depth {
-                    pass.level_barrier(&[&bsc.verify_draws])?;
-                }
-            }
-        }
 
         pass.end()?.commit()?.wait_polled()?;
         bsc.verify_draws.view(0, &[n])?.to_u32()
