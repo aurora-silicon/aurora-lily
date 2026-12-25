@@ -28,8 +28,8 @@ use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
 use crate::kernels::sample::{SamplingParams, samples};
 use crate::spec::control::{
-    AdaptiveDepth, ContextCopy, NARROW_COPY, VerifiedPrefix, context_copy_env,
-    trace_spec_env, verified_prefix,
+    AdaptiveDepth, ContextCopy, MAX_COPY, NARROW_COPY, VerifiedPrefix,
+    context_copy_env, trace_spec_env, verified_prefix,
 };
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
@@ -385,6 +385,37 @@ impl DraftBudget {
             self.allowance(earliest)
         }
     }
+
+    /// Maximum `ContextCopy` proposal width allowed for `generated` tokens
+    /// emitted so far. In sampled mode (`!greedy`), caps copy proposals to
+    /// `MAX_COPY` (or `max_k`) so `DraftDists` stays bounded to neural verify
+    /// size; in greedy mode, avoids verifying wide bursts past `max_tokens`.
+    fn copy_limit(&self, max_copy: usize, max_k: usize, generated: usize) -> usize {
+        copy_limit_for_budget(
+            max_copy,
+            max_k,
+            self.greedy,
+            self.can_trim,
+            self.max_tokens.saturating_sub(generated).saturating_sub(1),
+        )
+    }
+}
+
+pub(crate) fn copy_limit_for_budget(
+    max_copy: usize,
+    max_k: usize,
+    greedy: bool,
+    can_trim: bool,
+    remaining: usize,
+) -> usize {
+    if !greedy {
+        return max_copy.min(MAX_COPY).max(max_k);
+    }
+    if can_trim {
+        max_copy.min(remaining)
+    } else {
+        max_copy.min(remaining.max(MAX_COPY).max(max_k))
+    }
 }
 
 /// [`speculate`] with decode checkpoints. A step after which one is due
@@ -425,8 +456,12 @@ fn speculate_checkpointed<M: LanguageModel>(
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     let max_k = drafts.min(model.max_drafts()).max(1);
-    let max_copy = model.max_copy_drafts().max(max_k);
     let greedy = !samples(params);
+    let max_copy = if greedy {
+        model.max_copy_drafts().max(max_k)
+    } else {
+        model.max_copy_drafts().min(MAX_COPY).max(max_k)
+    };
     let budget =
         DraftBudget { max_tokens, greedy, can_trim: model.can_trim_drafts(max_k) };
     // The last drawn token is the one not yet fed: the prefill's draw for a
@@ -472,10 +507,11 @@ fn speculate_checkpointed<M: LanguageModel>(
             params,
             tokens.len(),
         )?;
+        let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
         let (proposals, used_copy) = copy_drafter.merge_with_alpha(
             &mtp_init,
             init_k,
-            max_copy,
+            copy_limit,
             adaptive.alpha(),
             greedy,
         );
@@ -627,10 +663,11 @@ fn speculate_checkpointed<M: LanguageModel>(
                 params,
                 tokens.len(),
             )?;
+            let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
             (proposals, used_copy) = copy_drafter.merge_with_alpha(
                 &mtp,
                 k,
-                max_copy,
+                copy_limit,
                 adaptive.alpha(),
                 greedy,
             );
@@ -695,10 +732,11 @@ fn speculate_checkpointed<M: LanguageModel>(
                         c.take(ctx, &*state)?;
                     }
                 } else {
+                    let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
                     (proposals, used_copy) = copy_drafter.merge_with_alpha(
                         &mtp,
                         target_k,
-                        max_copy,
+                        copy_limit,
                         adaptive.alpha(),
                         greedy,
                     );
@@ -718,10 +756,11 @@ fn speculate_checkpointed<M: LanguageModel>(
                     params,
                     tokens.len(),
                 )?;
+                let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
                 (proposals, used_copy) = copy_drafter.merge_with_alpha(
                     &fresh,
                     target_k,
-                    max_copy,
+                    copy_limit,
                     adaptive.alpha(),
                     greedy,
                 );

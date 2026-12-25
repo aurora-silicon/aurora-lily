@@ -1057,6 +1057,13 @@ impl GdnStageScratch {
 }
 
 pub(super) struct SpecScratch {
+    /// Current row capacity of per-verify-row buffers (`verify_tokens`,
+    /// `mtp_ids`, `conv_in`, `ple_conv_in`, `deferred_kv`, `deferred_gates`,
+    /// `verify_gates`). Starts at `neural_max + 1` (`<= 16`) and grows lazily up
+    /// to `copy_verify_max + 1` (`<= 256`) on the first wide `ContextCopy` burst.
+    /// `logits` stays bounded to `neural_max + 1` (`<= 16`) because wide verify
+    /// chunks the F32 LM-head projection into skinny/GEMV tiles.
+    pub(super) verify_rows: usize,
     pub(super) verify_gates: Option<(Tensor, Tensor)>,
     pub(super) mid: Vec<Tensor>,
     #[cfg(target_os = "linux")]
@@ -1128,6 +1135,7 @@ impl SpecScratch {
         #[cfg(not(target_os = "linux"))]
         let (use_replay, use_deferred) = (false, false);
         Ok(Self {
+            verify_rows: rows,
             verify_gates: if cfg!(target_os = "linux") && cfg.gguf_down_cols.is_some() {
                 Some((
                     Tensor::zeros(ctx, &[rows, cfg.num_experts], DType::F32)?,
@@ -1251,6 +1259,87 @@ impl SpecScratch {
             rollback_ptrs_tag: AtomicU64::new(0),
             chain_in: Tensor::zeros(ctx, &[1, cfg.hc_width()], DType::BF16)?,
         })
+    }
+
+    /// Lazily grows per-verify-row buffers to `target_rows` for wide
+    /// `ContextCopy` bursts (`16 < m <= copy_verify_max + 1`) while leaving
+    /// neural draft buffers (`dists`, `draft_tokens`, `draft_probs`, `ctrl`,
+    /// `draft_gate_*`) sized to `MAX_DRAFTS`.
+    ///
+    /// Callers MUST flush any pending `state.deferred_gdn` before calling this
+    /// method when `target_rows > self.verify_rows`, because `deferred_kv` and
+    /// `deferred_gates` are reallocated.
+    pub(super) fn ensure_rows(
+        &mut self,
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        target_rows: usize,
+    ) -> Result<bool> {
+        if target_rows <= self.verify_rows {
+            return Ok(false);
+        }
+        let gdn_layers = cfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, LayerType::LinearAttention))
+            .count();
+        #[cfg(target_os = "linux")]
+        ensure!(
+            self.mid.is_empty() && self.state_before.is_empty(),
+            "wide copy verification ({target_rows} rows) requires deferred GDN commit"
+        );
+        #[cfg(not(target_os = "linux"))]
+        ensure!(
+            self.mid.is_empty(),
+            "wide copy verification ({target_rows} rows) is unsupported without deferred GDN"
+        );
+        let heads = cfg.linear_num_value_heads;
+        let c = cfg.gdn_conv_channels();
+
+        // Free old per-row allocations before creating the larger ones so peak
+        // GPU scratch stays bounded during the one-time expansion.
+        if self.verify_gates.is_some() {
+            self.verify_gates = None;
+            self.verify_gates = Some((
+                Tensor::zeros(ctx, &[target_rows, cfg.num_experts], DType::F32)?,
+                Tensor::zeros(ctx, &[target_rows], DType::F32)?,
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if !self.deferred_kv.is_empty() {
+            self.deferred_kv.clear();
+            self.deferred_kv = (0..gdn_layers)
+                .map(|_| {
+                    Tensor::zeros(
+                        ctx,
+                        &[target_rows, 2 * heads, GDN_HEAD_DIM],
+                        DType::BF16,
+                    )
+                })
+                .collect::<Result<_>>()?;
+            self.deferred_gates.clear();
+            self.deferred_gates = (0..gdn_layers)
+                .map(|_| Tensor::zeros(ctx, &[target_rows, 3, heads], DType::F32))
+                .collect::<Result<_>>()?;
+            self.deferred_ptrs_tag.store(0, Ordering::Relaxed);
+        }
+        if !self.conv_in.is_empty() {
+            self.conv_in.clear();
+            self.conv_in = (0..gdn_layers)
+                .map(|_| Tensor::zeros(ctx, &[target_rows, c], DType::BF16))
+                .collect::<Result<_>>()?;
+        }
+        if self.ple_conv_in.is_some() {
+            self.ple_conv_in = None;
+            self.ple_conv_in =
+                Some(Tensor::zeros(ctx, &[target_rows, cfg.hc_width()], DType::BF16)?);
+        }
+        #[cfg(target_os = "linux")]
+        self.rollback_ptrs_tag.store(0, Ordering::Relaxed);
+        self.verify_tokens = Tensor::zeros(ctx, &[target_rows], DType::U32)?;
+        self.mtp_ids = Tensor::zeros(ctx, &[target_rows], DType::U32)?;
+        self.verify_rows = target_rows;
+        Ok(true)
     }
 }
 
@@ -1853,6 +1942,40 @@ impl Qwen4ExpGraphScratch {
                     exec.ple_table(),
                 )?);
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_spec_rows(
+        &mut self,
+        ctx: &MetalContext,
+        exec: &Qwen4ExpGraphExec,
+        state: &mut Qwen4ExpGraphState,
+        needed: usize,
+    ) -> Result<()> {
+        let Some(sp) = self.spec.as_mut() else {
+            return Ok(());
+        };
+        if needed <= sp.verify_rows {
+            return Ok(());
+        }
+        let max_rows = exec.max_verify_drafts() + 1;
+        ensure!(needed <= max_rows, "verify batch of {needed} rows exceeds {max_rows}");
+        // Commit any pending deferred GDN rows from the existing `deferred_kv`
+        // before reallocating it for the wider burst window.
+        #[cfg(target_os = "linux")]
+        if let Some(def) = state.deferred_gdn {
+            state.ahead.verify.clear();
+            let pass = ctx.begin()?;
+            exec.encode_deferred_gdn_commit(ctx, &pass, state, sp, def.m, def.keep)?;
+            pass.commit()?.wait()?;
+            state.deferred_gdn = None;
+        }
+        // Grow straight to `max_rows` (`copy_verify_max + 1`) on the first wide
+        // burst so a 64 -> 256 ladder escalation never reallocates or flushes twice.
+        if sp.ensure_rows(ctx, &exec.cfg, max_rows)? {
+            #[cfg(target_os = "linux")]
+            state.ahead.verify.clear();
         }
         Ok(())
     }

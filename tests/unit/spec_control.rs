@@ -751,3 +751,43 @@ fn context_copy_poor_copy_backoff_escalates_cooldown() {
     }
     assert_eq!(copy.cooldown, 16);
 }
+
+#[test]
+fn context_copy_reaches_255_and_reenters_after_mid_block_edit() {
+    let mut copy = ContextCopy::with_wide_window(true, true);
+    let src: Vec<u32> = (1000..1700).collect();
+    let mut hist = src.clone();
+    hist.extend_from_slice(&src[..80]);
+    copy.ingest(&hist);
+
+    // Escalate 7 -> 15 -> 63 -> 255 under Qwen4's wide copy limit (255).
+    let expected = [NARROW_COPY, MAX_COPY, 63, 255];
+    let mut pos = 80usize;
+    for &want in &expected {
+        let (draft, _) = copy.propose_suffix(255).expect("burst proposal");
+        assert_eq!(draft.len(), want, "expected burst width {want}");
+        assert_eq!(draft, src[pos..pos + want]);
+        let mut committed = draft;
+        committed.push(src[pos + want]);
+        copy.ingest(&committed);
+        copy.note_outcome_clamped(true, want, want, 0.75, false);
+        assert!(copy.in_verbatim_streak());
+        pos += want + 1;
+    }
+
+    // Mid-block edit triggers a partial acceptance at token 10 of a 255 burst.
+    let (draft, _) = copy.propose_suffix(255).expect("pre-edit burst");
+    assert_eq!(draft.len(), 255);
+    let mut partial = draft[..10].to_vec();
+    partial.push(99_001); // edit token
+    copy.ingest(&partial);
+    copy.note_outcome_clamped(true, draft.len(), 10, 0.75, false);
+    assert!(!copy.in_verbatim_streak());
+    assert!(copy.proven_wide);
+
+    // After a 2-token edit, matching 15 tokens resumes straight at 15 -> 63.
+    let resume = pos + 13;
+    copy.ingest(&src[resume..resume + 20]);
+    let (reenter, _) = copy.propose_suffix(255).expect("post-edit re-entry");
+    assert_eq!(reenter.len(), MAX_COPY);
+}

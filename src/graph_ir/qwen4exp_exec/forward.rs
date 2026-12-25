@@ -2732,12 +2732,15 @@ impl Qwen4ExpGraphExec {
             Ok(false)
         };
 
-        // With a gated dense prefix on a verify pass, at most MAX_DRAFTS sparse
-        // rows remain and must use Split so they are gated in place too.
+        // With a gated dense prefix on a small verify pass (`m <= MAX_DRAFTS + 1`),
+        // at most MAX_DRAFTS sparse rows remain and must use Split so they are
+        // gated in place too. Wide copy bursts (`m > MAX_DRAFTS + 1`) route
+        // directly through the prefill FlashAttention / QSA path.
         const { assert!(MAX_DRAFTS < qsa::QSA_QUERY_MIN_ROWS) };
         let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
         #[cfg(target_os = "linux")]
         let dense_gated = if ps.verify
+            && m <= MAX_DRAFTS + 1
             && ctx.matrix_units()
             && dense_rows > 0
             && k_cache.scales.is_some()
@@ -2975,12 +2978,14 @@ impl Qwen4ExpGraphExec {
         }
         if verify {
             ensure!(
-                m <= self.verify_max_drafts() + 1,
+                m <= self.max_verify_drafts() + 1,
                 "verify batch of {m} rows exceeds {}",
-                self.verify_max_drafts() + 1
+                self.max_verify_drafts() + 1
             );
             #[cfg(target_os = "linux")]
-            pass.set_short();
+            if m <= MAX_DRAFTS + 1 {
+                pass.set_short();
+            }
         }
         let spec = if verify { s.spec.as_ref() } else { None };
         #[cfg(target_os = "linux")]
@@ -3031,7 +3036,17 @@ impl Qwen4ExpGraphExec {
         }
         let dflash2_aux = match (&self.dflash2, &s.dflash2, mode) {
             (Some(_), Some(dsc), BatchMode::Verify { .. }) => {
-                Some((&dsc.aux_verify, 0usize, m))
+                let dst = if m <= dsc.max_verify_rows {
+                    &dsc.aux_verify
+                } else {
+                    ensure!(
+                        m <= dsc.ctx_cap,
+                        "verify batch of {m} rows exceeds DFlash2 aux_prefill cap {}",
+                        dsc.ctx_cap
+                    );
+                    &dsc.aux_prefill
+                };
+                Some((dst, 0usize, m))
             }
             (Some(_), Some(dsc), BatchMode::Prefill { dflash2_tail, .. })
                 if dflash2_tail > 0 =>
@@ -3570,28 +3585,102 @@ impl Qwen4ExpGraphExec {
                     None,
                     ps.verify,
                 )?;
-                let logits = prefix_rows(&sp.logits, m)?;
-                project_mat(
-                    ctx,
-                    &pass,
-                    &ps.hc.mixed,
-                    &self.lm_head,
-                    &logits,
-                    &s.dequant,
-                )?;
-                pass.level_barrier(&[&logits])?;
-                VerifySampling {
-                    logits: &logits,
-                    tokens: &ps.ids,
-                    draws: &sp.verify_tokens,
-                    sampler: &core.sampler,
-                    params,
-                    step0,
-                    rows: m,
-                    use_spec: true,
-                    barriers: VerifyBarriers::AfterEachLevel,
+                let logits_cap = sp.logits.shape()[0];
+                // Keep F32 LM-head projections within the skinny/GEMV row cap
+                // (<= 16) so wide copy bursts never dequantize the full
+                // `[vocab, hidden]` weight matrix into `s.dequant` and `sp.logits`
+                // stays bounded to neural verify size.
+                let head_chunk = match &self.lm_head {
+                    LinearWeights::Affine(_) => {
+                        skinny::DENSE_SMALLM_THRESHOLD.min(logits_cap)
+                    }
+                    LinearWeights::Gguf(g) => {
+                        let mut chunk = GEMV_MAX_ROWS.min(logits_cap);
+                        for cand in [
+                            crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT,
+                            GEMV_MAX_ROWS_WIDE,
+                        ] {
+                            let c = cand.min(logits_cap);
+                            if c > chunk
+                                && g.parts.iter().all(|p| {
+                                    crate::kernels::qwen_gguf::gemv_supports_part(
+                                        ctx,
+                                        p,
+                                        &ps.hc.mixed,
+                                        c,
+                                    )
+                                })
+                            {
+                                chunk = c;
+                                break;
+                            }
+                        }
+                        chunk
+                    }
                 }
-                .encode(ctx, &pass, |j| sp.dists.slot(j))?;
+                .max(1);
+                if m <= head_chunk
+                    || (m <= logits_cap && crate::kernels::sample::samples(params))
+                {
+                    let logits = prefix_rows(&sp.logits, m)?;
+                    project_mat(
+                        ctx,
+                        &pass,
+                        &ps.hc.mixed,
+                        &self.lm_head,
+                        &logits,
+                        &s.dequant,
+                    )?;
+                    pass.level_barrier(&[&logits])?;
+                    VerifySampling {
+                        logits: &logits,
+                        tokens: &ps.ids,
+                        draws: &sp.verify_tokens,
+                        sampler: &core.sampler,
+                        params,
+                        step0,
+                        rows: m,
+                        use_spec: true,
+                        barriers: VerifyBarriers::AfterEachLevel,
+                    }
+                    .encode(ctx, &pass, |j| sp.dists.slot(j))?;
+                } else {
+                    ensure!(
+                        !crate::kernels::sample::samples(params),
+                        "wide verify chunking ({m} rows) is greedy-only"
+                    );
+                    for r0 in (0..m).step_by(head_chunk) {
+                        let rc = head_chunk.min(m - r0);
+                        let x_sl = ps.hc.mixed.view(r0 * h, &[rc, h])?;
+                        let logits = prefix_rows(&sp.logits, rc)?;
+                        let ids_sl = ps.ids.view(r0, &[rc])?;
+                        let draws_sl = sp.verify_tokens.view(r0, &[rc])?;
+                        project_mat(
+                            ctx,
+                            &pass,
+                            &x_sl,
+                            &self.lm_head,
+                            &logits,
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&logits])?;
+                        VerifySampling {
+                            logits: &logits,
+                            tokens: &ids_sl,
+                            draws: &draws_sl,
+                            sampler: &core.sampler,
+                            params,
+                            step0: step0 + r0,
+                            rows: rc,
+                            use_spec: false,
+                            barriers: VerifyBarriers::AfterEachLevel,
+                        }
+                        .encode(ctx, &pass, |j| sp.dists.slot(j))?;
+                        if r0 + rc < m {
+                            pass.level_barrier(&[&sp.logits])?;
+                        }
+                    }
+                }
             }
         }
         s.sync.signal_done(&pass)?;

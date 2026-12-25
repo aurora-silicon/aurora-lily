@@ -410,8 +410,25 @@ impl Qwen4ExpGraphExec {
         s: &mut Qwen4ExpGraphScratch,
         m: usize,
     ) -> Result<()> {
+        let prev_cap = state.capacity;
         state.ensure_capacity(ctx, state.pos + m + self.verify_max_drafts())?;
-        s.ensure_prefill(ctx, self, m)
+        let cap_grew = state.capacity > prev_cap;
+        if let Some(dst) = &mut state.dflash2 {
+            dst.ensure_full_capacity_for_pos(
+                ctx,
+                state.pos + m + self.verify_max_drafts(),
+                state.pos,
+            )?;
+        }
+        let prefill_grew =
+            s.prefill.as_ref().map_or(0, |p| p.m) < m.min(self.prefill_chunk);
+        s.ensure_prefill(ctx, self, m)?;
+        #[cfg(target_os = "linux")]
+        if cap_grew || prefill_grew {
+            state.ahead.verify.clear();
+        }
+        let _ = (cap_grew, prefill_grew);
+        s.ensure_spec_rows(ctx, self, state, m)
     }
 
     #[cfg(target_os = "linux")]
@@ -446,11 +463,11 @@ impl Qwen4ExpGraphExec {
     }
 
     pub(crate) fn max_copy_drafts(&self) -> usize {
-        #[cfg(target_os = "linux")]
-        if self.mtp_wide_row_invariant && self.cfg.gguf_down_cols.is_none() {
-            return self.verify_max_drafts().min(NARROW_COPY);
-        }
-        self.verify_max_drafts()
+        if self.has_drafter() { self.copy_verify_max } else { 0 }
+    }
+
+    pub(super) fn max_verify_drafts(&self) -> usize {
+        self.verify_max_drafts().max(self.max_copy_drafts())
     }
 
     pub(crate) fn can_trim_drafts(&self, drafts: usize) -> bool {
@@ -1534,7 +1551,7 @@ impl Qwen4ExpGraphExec {
             .prefill
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
-        let verify_limit = self.verify_max_drafts();
+        let verify_limit = self.max_verify_drafts();
         let chain_limit = self.max_drafts();
         ensure!(
             (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
@@ -1582,12 +1599,17 @@ impl Qwen4ExpGraphExec {
         if let (Some(df), Some(dst), Some(dsc)) =
             (&self.dflash2, &state.dflash2, &s.dflash2)
         {
+            let aux_buf = if m <= dsc.max_verify_rows {
+                &dsc.aux_verify
+            } else {
+                &dsc.aux_prefill
+            };
             df.materialize_ctx(
                 ctx,
                 &pass,
                 dst,
                 dsc,
-                &dsc.aux_verify,
+                aux_buf,
                 m,
                 Arg::Gpu(&keep_rows),
                 pos0,
@@ -1629,20 +1651,37 @@ impl Qwen4ExpGraphExec {
                 &ps,
             )?;
         }
-        self.mtp_block(
-            ctx,
-            &pass,
-            mtp,
-            mst,
-            &hidden,
-            &draws,
-            AttnPos::host(pos0),
-            s,
-            &ps,
-            rope,
-            &[],
-            x_staged,
-        )?;
+        if chain == 0 {
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &hidden,
+                &draws,
+                pos0,
+                s,
+                &ps,
+                rope,
+                &[],
+                x_staged,
+            )?;
+        } else {
+            self.mtp_block(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &hidden,
+                &draws,
+                AttnPos::host(pos0),
+                s,
+                &ps,
+                rope,
+                &[],
+                x_staged,
+            )?;
+        }
         if chain > 0 {
             let hyper = ps
                 .mtp_hyper
@@ -1909,7 +1948,7 @@ impl Qwen4ExpGraphExec {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
         let head_params = draft_params(params);
-        ensure!(rows <= self.verify_max_drafts() + 1, "too many catch-up rows");
+        ensure!(rows <= self.max_verify_drafts() + 1, "too many catch-up rows");
         ensure!(
             drafts == 0 || chain_row < rows,
             "drafts need a catch-up row to follow"
@@ -2143,7 +2182,7 @@ impl Qwen4ExpGraphExec {
             .prefill
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
-        let verify_limit = self.verify_max_drafts();
+        let verify_limit = self.max_verify_drafts();
         let chain_limit = self.max_drafts();
         ensure!(
             (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
@@ -2179,12 +2218,14 @@ impl Qwen4ExpGraphExec {
         self.encode_trunk_rollback_selected(
             ctx, &pass, state, sp, m, &accepted, &keep_rows,
         )?;
+        let aux_buf =
+            if m <= dsc.max_verify_rows { &dsc.aux_verify } else { &dsc.aux_prefill };
         df.materialize_ctx(
             ctx,
             &pass,
             dst,
             dsc,
-            &dsc.aux_verify,
+            aux_buf,
             m,
             Arg::Gpu(&keep_rows),
             pos0,
@@ -2406,13 +2447,29 @@ impl Qwen4ExpGraphExec {
         let core = &s.core;
         let s = &mut s.scratch;
         ensure!(state.spec.is_none(), "verify while a speculative step is pending");
-        let verify_limit = self.verify_max_drafts();
+        let verify_limit = if crate::kernels::sample::samples(params) {
+            self.verify_max_drafts()
+        } else {
+            self.max_verify_drafts()
+        };
         ensure!(
             drafts.len() <= verify_limit,
             "{} drafts exceed {verify_limit}",
             drafts.len()
         );
         ensure!(s.spec.is_some() && self.has_drafter(), "verify without a draft head");
+        // Clamp wide copy bursts when nearing `state.max_capacity` so the
+        // caller's `verified_prefix` / clamped streak handling keeps running
+        // smoothly instead of hitting a capacity error.
+        let drafts = if drafts.len() > self.verify_max_drafts() {
+            let max_room = state
+                .max_capacity
+                .saturating_sub(state.pos)
+                .saturating_sub(1 + self.verify_max_drafts());
+            if drafts.len() > max_room { &drafts[..max_room] } else { drafts }
+        } else {
+            drafts
+        };
         let mut tokens = Vec::with_capacity(drafts.len() + 1);
         tokens.push(pending);
         tokens.extend_from_slice(drafts);
