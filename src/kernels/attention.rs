@@ -10,7 +10,9 @@ use crate::tensor::{DType, Tensor};
 type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
 
 /// Whether the ordered shared-max split-K attention merge kernel is enabled
-/// (default ON; opt-out via `LILY_ATTN_MERGE_OPT=0` for A/B debugging).
+/// (default ON; opt-out via `LILY_ATTN_MERGE_OPT=0` for A/B debugging on NAX
+/// GPUs where `bfloat_kernels(ctx)` is true; non-NAX GPUs always use the
+/// ordered `_bits` path).
 #[cfg(target_os = "linux")]
 fn attn_merge_opt_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -100,7 +102,7 @@ fn dispatch_sdpa_decode_combine(
             let k = match combine {
                 DecodeCombine::Plain => "sdpa_decode_combine_legacy",
                 DecodeCombine::Bf16Gate(_) => "sdpa_decode_combine_bf16_gate_legacy",
-                DecodeCombine::F32Gate(_) => "sdpa_decode_combine_gate",
+                DecodeCombine::F32Gate(_) => "sdpa_decode_combine_gate_legacy",
             };
             (k, 256usize)
         } else {
@@ -175,6 +177,7 @@ pub fn attn_gate_mul_to_i8_g32_b_qs<'a>(
     m: usize,
     k: usize,
 ) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(ctx.shader_int8(), "attn_gate_mul_to_i8_g32_b_qs requires shaderInt8");
     ensure!(
         gate.dtype() == DType::BF16 && attn_o.dtype() == DType::BF16,
         "attn_gate_mul_to_i8_g32_b_qs expects BF16 gate and attn_o"
@@ -191,8 +194,10 @@ pub fn attn_gate_mul_to_i8_g32_b_qs<'a>(
         m * k
     );
     ensure!(
-        gate.binding().1.is_multiple_of(4) && attn_o.binding().1.is_multiple_of(4),
-        "attn_gate_mul_to_i8_g32_b_qs requires 4-byte aligned gate and attn_o"
+        gate.binding().1.is_multiple_of(4)
+            && attn_o.binding().1.is_multiple_of(4)
+            && scratch.binding().1.is_multiple_of(4),
+        "attn_gate_mul_to_i8_g32_b_qs requires 4-byte aligned gate, attn_o, and scratch"
     );
     let (aq_b, sx_b, qs_b) = crate::kernels::quant::i8_b_qs_bindings(scratch, m, k)?;
     let pipe =
