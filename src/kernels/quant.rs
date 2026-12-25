@@ -2117,14 +2117,20 @@ pub fn affine_i8_dense_enabled(ctx: &MetalContext) -> bool {
 #[cfg(target_os = "linux")]
 pub fn affine_i8_dense_takes(a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
     a.shape().len() == 2
+        && w.out_features() > 0
         && a.shape()[1] == w.in_features()
         && c.numel() == a.shape()[0] * w.out_features()
         && w.mode() == QuantMode::Affine
         && matches!(w.bits, 4 | 8)
+        && w.codes.dtype() == DType::U32
+        && w.scales.dtype() == DType::BF16
+        && w.biases.dtype() == DType::BF16
+        && w.biases.shape() == w.scales.shape()
         && w.in_features().is_multiple_of(64)
+        && w.in_features().is_multiple_of(w.group_size)
         && w.group_size >= 64
         && w.group_size.is_power_of_two()
-        && w.codes.binding().1.is_multiple_of(4)
+        && w.codes.binding().1.is_multiple_of(16)
         && a.dtype() == DType::BF16
         && c.dtype() == DType::BF16
 }
