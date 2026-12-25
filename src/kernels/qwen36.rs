@@ -128,7 +128,9 @@ pub struct GdnSnapshot<'a> {
 pub struct GdnChunk<'a> {
     /// BF16 `[rows][C]`: q (scaled) and k L2-normed, v.
     pub qkv: &'a Tensor,
-    /// BF16 `[rows][H][128]` W and U.
+    /// BF16 `[rows][H][128]` staging (`W` in legacy `2pass`/`nm` modes, or
+    /// lower-triangular `T_w [rows/64, H, 64, 64]` in the first half in the
+    /// default `_tw` reordered-`WS` path) and `U`.
     pub w: &'a Tensor,
     pub u: &'a Tensor,
     /// BF16 `[rows][H][64]`: the chunk's decayed causal Q K^T.
@@ -233,7 +235,18 @@ pub fn gdn(
     let (wy_name, scan_name) = match forced_mode.as_deref() {
         Some("gdn_chunk_2pass") => ("gdn_chunk_wy3_q36", "gdn_chunk_scan_q36"),
         Some("gdn_chunk_nm") => ("gdn_chunk_wy3_nm_q36", "gdn_chunk_scan_v2_q36"),
-        _ => ("gdn_chunk_wy3_tw_q36", "gdn_chunk_scan_tw_q36"),
+        Some("gdn_chunk") | Some("gdn_chunk_tw") | None => {
+            ("gdn_chunk_wy3_tw_q36", "gdn_chunk_scan_tw_q36")
+        }
+        Some(other) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "qwen36::gdn: unrecognized LILY_GDN_SCAN_KERNEL={other:?}, using gdn_chunk_tw"
+                );
+            });
+            ("gdn_chunk_wy3_tw_q36", "gdn_chunk_scan_tw_q36")
+        }
     };
     let m_main = m - m % GDN_CHUNK;
     if let Some(chunk) = chunk {

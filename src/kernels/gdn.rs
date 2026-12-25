@@ -698,9 +698,6 @@ pub struct GdnRegscanStaging<'a> {
 
 /// Tokens per chunk of the chunked prefill scan (`GDN_CHUNK` in gdn.metal).
 pub const GDN_CHUNK: usize = 64;
-/// Tokens per chunk of the fused single-pass cooperative-matrix scan.
-#[cfg(target_os = "linux")]
-pub const GDN_FUSED_CHUNK: usize = 16;
 /// State columns per `gdn_chunk_scan` threadgroup (`GDN_CHUNK_NB`).
 pub const GDN_CHUNK_NB: usize = 16;
 /// Rows from which a prefill takes the chunked scan; shorter batches (the
@@ -710,7 +707,9 @@ pub const GDN_CHUNK_MIN_ROWS: usize = 128;
 /// Per-chunk WY staging the chunked scan writes in its first pass and reads
 /// in its second: [`gdn_chunk_staging_shapes`] gives the tensors' shapes.
 pub struct GdnChunkStaging<'a> {
-    /// BF16 `[M, H, 128]` W = T diag(beta exp(G)) K.
+    /// BF16 `[M, H, 128]` staging: holds `W = T diag(beta exp(G)) K` in legacy
+    /// `2pass`/`nm` modes, or lower-triangular `T_w [M/64, H, 64, 64]` in the
+    /// first half in the default `_tw` reordered-`WS` path.
     pub w: &'a Tensor,
     /// BF16 `[M, H, 128]` U = T diag(beta) V.
     pub u: &'a Tensor,
