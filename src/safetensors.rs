@@ -121,7 +121,21 @@ impl Checkpoint {
             let mut names: Vec<&String> = index.weight_map.values().collect();
             names.sort();
             names.dedup();
-            names.into_iter().map(|n| dir.join(n)).collect()
+            let mut out = Vec::with_capacity(names.len());
+            for n in names {
+                let rel = Path::new(n);
+                ensure!(
+                    !rel.is_absolute()
+                        && rel
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        && !n.is_empty(),
+                    "invalid safetensors shard path {n:?} in {}",
+                    index_path.display()
+                );
+                out.push(dir.join(rel));
+            }
+            out
         } else {
             let single = dir.join(SINGLE_FILE_NAME);
             ensure!(

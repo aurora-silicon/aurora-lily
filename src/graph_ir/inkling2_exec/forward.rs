@@ -1247,6 +1247,18 @@ impl Inkling2GraphExec {
                         rows,
                     )?;
                 }
+                let inps = [inp_q, inp_k, inp_v];
+                for &(w, y, idx) in &proj_sets[..count] {
+                    if w.lora.is_some() {
+                        crate::lora::apply_lora_qweight_sets(
+                            ctx,
+                            cp,
+                            &[(w, y)],
+                            inps[idx as usize],
+                            rows,
+                        )?;
+                    }
+                }
             } else if layer.is_swa && !has_msg {
                 linear_multi_bx(
                     ctx,
@@ -1929,6 +1941,13 @@ impl Inkling2GraphExec {
                         cp,
                         [&wo_x, &wo_x, &wo_x],
                         &[(&layer.wo, &sc.wo_out, 0)],
+                        rows,
+                    )?;
+                    crate::lora::apply_lora_qweight_sets(
+                        ctx,
+                        cp,
+                        &[(&layer.wo, &sc.wo_out)],
+                        &wo_x,
                         rows,
                     )?;
                     cp.memory_barrier()?;
@@ -2811,6 +2830,13 @@ impl Inkling2GraphExec {
                     k::to_bf16(ctx, cp, &input, &xb_rows, count * h)?;
                     cp.memory_barrier()?;
                     k::gemv_cmat_bf16_sets(
+                        ctx,
+                        cp,
+                        &[(&self.output, raw)],
+                        &xb_rows,
+                        count,
+                    )?;
+                    crate::lora::apply_lora_qweight_sets(
                         ctx,
                         cp,
                         &[(&self.output, raw)],

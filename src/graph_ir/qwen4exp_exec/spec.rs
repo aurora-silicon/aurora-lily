@@ -633,11 +633,13 @@ impl Qwen4ExpGraphExec {
     ) -> Result<Tensor> {
         let vocab = self.cfg.vocab_size;
         let head = mtp.head(&self.lm_head);
-        let narrow = sp.draft_logits.as_ref().filter(|_| !wide);
+        let narrow = sp.draft_logits.as_ref().filter(|_| !wide && !head.has_lora());
         let Some(out) = narrow else {
             let logits = sp.logits.view(0, &[1, vocab])?;
             #[cfg(target_os = "linux")]
-            if let Some(step) = gate_step {
+            if let Some(step) = gate_step
+                && !head.has_lora()
+            {
                 let ind = sp.draft_indirect.view(step * 3, &[3])?;
                 let x1 = x.view(0, &[x.numel()])?;
                 let out1 = logits.view(0, &[vocab])?;
@@ -718,7 +720,9 @@ impl Qwen4ExpGraphExec {
                 }
             }
             let _ = gate_step;
-            if let LinearWeights::Affine(q) = head {
+            if let LinearWeights::Affine(q) = head
+                && q.lora.is_none()
+            {
                 let x1 = x.view(0, &[x.numel()])?;
                 let out1 = logits.view(0, &[vocab])?;
                 #[cfg(target_os = "linux")]

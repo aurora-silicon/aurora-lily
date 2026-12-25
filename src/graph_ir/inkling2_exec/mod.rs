@@ -241,28 +241,27 @@ fn linear(
     rows: usize,
 ) -> Result<()> {
     if w.mlx.is_some() {
-        return k::gemv(ctx, pass, w, x, y, rows);
-    }
-    if ctx.matrix_units()
+        k::gemv(ctx, pass, w, x, y, rows)?;
+    } else if ctx.matrix_units()
         && w.ty == GgmlType::Bf16
         && w.cols.is_multiple_of(64)
         && rows <= 16
     {
-        return k::gemv_cmat_bf16_sets(ctx, pass, &[(w, y)], x, rows);
-    }
-    if rows <= k::GemvMode::Standard.max_rows_for(ctx, w) {
-        k::GemvMode::Standard.sets_chunked(ctx, pass, &[(w, y)], x, rows)
+        k::gemv_cmat_bf16_sets(ctx, pass, &[(w, y)], x, rows)?;
+    } else if rows <= k::GemvMode::Standard.max_rows_for(ctx, w) {
+        k::GemvMode::Standard.sets_chunked(ctx, pass, &[(w, y)], x, rows)?;
     } else if rows > 12 && w.cols.is_multiple_of(64) {
         if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
-            k::gemm_bf16_m8(ctx, pass, w, x, y, rows)
+            k::gemm_bf16_m8(ctx, pass, w, x, y, rows)?;
         } else {
-            k::gemm(ctx, pass, w, x, y, rows)
+            k::gemm(ctx, pass, w, x, y, rows)?;
         }
     } else {
         gemv_chunks(&[(w, y)], x, rows, k::gemv_max_rows(w.ty), |group, xv, _, m| {
             k::gemv(ctx, pass, w, xv, group[0].1, m)
-        })
+        })?;
     }
+    crate::lora::apply_lora_qweight_sets(ctx, pass, &[(w, y)], x, rows)
 }
 
 fn linear_bx(
@@ -298,7 +297,8 @@ fn linear_bx(
         if ctx.matrix_units() && k::gemm_bx_takes(w) {
             k::to_bf16(ctx, pass, x, xb, rows * w.cols)?;
             pass.memory_barrier()?;
-            return k::gemm_bx(ctx, pass, w, xb, y, rows);
+            k::gemm_bx(ctx, pass, w, xb, y, rows)?;
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, &[(w, y)], x, rows);
         }
     }
     linear(ctx, pass, w, x, y, rows)
@@ -355,6 +355,13 @@ fn linear_multi_bx(
                         for &(w, y) in &rest {
                             if k::gemm_bx_takes(w) && w.cols == r0.cols {
                                 k::gemm_bx(ctx, pass, w, rxb, y, rows)?;
+                                crate::lora::apply_lora_qweight_sets(
+                                    ctx,
+                                    pass,
+                                    &[(w, y)],
+                                    x,
+                                    rows,
+                                )?;
                             } else {
                                 linear(ctx, pass, w, x, y, rows)?;
                             }
@@ -372,6 +379,13 @@ fn linear_multi_bx(
             for &(w, y) in sets {
                 if k::gemm_bx_takes(w) && w.cols == first_w.cols {
                     k::gemm_bx(ctx, pass, w, xb, y, rows)?;
+                    crate::lora::apply_lora_qweight_sets(
+                        ctx,
+                        pass,
+                        &[(w, y)],
+                        x,
+                        rows,
+                    )?;
                 } else {
                     linear(ctx, pass, w, x, y, rows)?;
                 }
@@ -395,7 +409,7 @@ fn linear_multi(
             for &(gw, gy) in group {
                 k::gemv(ctx, pass, gw, x, gy, rows)?;
             }
-            return Ok(());
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, group, x, rows);
         }
         let cmat = ctx.matrix_units() && w.cols.is_multiple_of(64) && rows <= 16;
         let x3 = !ctx.matrix_units() && w.cols.is_multiple_of(8) && rows <= 8;
@@ -406,10 +420,11 @@ fn linear_multi(
             }
             let batch = &triples[..group.len()];
             if cmat {
-                k::gemv_cmat_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)
+                k::gemv_cmat_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)?;
             } else {
-                k::gemv_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)
+                k::gemv_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)?;
             }
+            crate::lora::apply_lora_qweight_sets(ctx, pass, group, x, rows)
         } else if rows <= k::gemv_max_rows(w.ty) {
             for batch in group.chunks(4) {
                 if let &[(w, y)] = batch {
@@ -418,7 +433,7 @@ fn linear_multi(
                     k::gemv_sets(ctx, pass, batch, x, rows)?;
                 }
             }
-            Ok(())
+            crate::lora::apply_lora_qweight_sets(ctx, pass, group, x, rows)
         } else if rows <= k::GEMV_MAX_ROWS_VERIFY {
             let mut eligible: Vec<(&QWeight, &Tensor)> = Vec::new();
             let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
@@ -431,6 +446,7 @@ fn linear_multi(
             }
             for batch in eligible.chunks(4) {
                 k::GemvMode::Standard.sets_chunked(ctx, pass, batch, x, rows)?;
+                crate::lora::apply_lora_qweight_sets(ctx, pass, batch, x, rows)?;
             }
             for &(gw, gy) in &rest {
                 linear(ctx, pass, gw, x, gy, rows)?;

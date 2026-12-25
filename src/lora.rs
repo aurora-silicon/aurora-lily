@@ -88,6 +88,8 @@ struct RawAdapterConfig {
     #[serde(default)]
     use_rslora: bool,
     #[serde(default)]
+    fan_in_fan_out: bool,
+    #[serde(default)]
     lora_parameters: Option<RawMlxLoraParams>,
     #[serde(default)]
     rank_pattern: HashMap<String, usize>,
@@ -131,6 +133,10 @@ impl LoraConfig {
                 "unsupported MLX fine_tune_type {ft:?}; only lora is supported"
             );
         }
+        ensure!(
+            !raw.fan_in_fan_out,
+            "adapter_config.json: fan_in_fan_out=true is not supported"
+        );
         let is_mlx = raw.lora_parameters.is_some()
             || raw.fine_tune_type.is_some()
             || (raw.scale.is_some() && raw.peft_type.is_none())
@@ -620,6 +626,16 @@ impl LoraAdapter {
                     hasher.update(&dur.as_nanos().to_le_bytes());
                 }
             }
+            if b_meta.shard() != a_meta.shard()
+                && let Ok(md) = std::fs::metadata(b_meta.shard())
+            {
+                hasher.update(&md.len().to_le_bytes());
+                if let Ok(mtime) = md.modified()
+                    && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+                {
+                    hasher.update(&dur.as_nanos().to_le_bytes());
+                }
+            }
 
             pairs.insert(
                 target.clone(),
@@ -907,33 +923,40 @@ impl LoraAttachment {
             return Ok(self.clone());
         }
         let mut out = Vec::with_capacity(self.slices.len());
+        let span_end = start_row + v_heads * head_dim;
         for s in self.slices.iter() {
+            let s_start = s.col_offset;
+            let s_end = s_start + s.pair.out_features;
+            if s_end <= start_row || s_start >= span_end {
+                out.push(s.clone());
+                continue;
+            }
+            ensure!(
+                s_start <= start_row && s_end >= span_end,
+                "LoRA slice [{s_start}..{s_end}) partially overlaps GDN head span [{start_row}..{span_end})"
+            );
             let b_raw = s.pair.b.raw_bytes();
             let row_bytes = s.pair.rank * DType::BF16.size();
-            let local_start = start_row.saturating_sub(s.col_offset);
-            if local_start + v_heads * head_dim <= s.pair.out_features {
-                let perm = crate::qwen36::mlx::permute_head_rows_bytes(
-                    b_raw,
-                    s.pair.out_features,
-                    row_bytes,
-                    local_start,
-                    k_heads,
-                    v_heads,
-                    head_dim,
-                )?;
-                let b_new = Tensor::from_bytes(
-                    ctx,
-                    &perm,
-                    &[s.pair.out_features, s.pair.rank],
-                    DType::BF16,
-                )?;
-                out.push(LoraSlice {
-                    col_offset: s.col_offset,
-                    pair: LoraPair { b: b_new, ..s.pair.clone() },
-                });
-            } else {
-                out.push(s.clone());
-            }
+            let local_start = start_row - s_start;
+            let perm = crate::qwen36::mlx::permute_head_rows_bytes(
+                b_raw,
+                s.pair.out_features,
+                row_bytes,
+                local_start,
+                k_heads,
+                v_heads,
+                head_dim,
+            )?;
+            let b_new = Tensor::from_bytes(
+                ctx,
+                &perm,
+                &[s.pair.out_features, s.pair.rank],
+                DType::BF16,
+            )?;
+            out.push(LoraSlice {
+                col_offset: s.col_offset,
+                pair: LoraPair { b: b_new, ..s.pair.clone() },
+            });
         }
         Ok(Self { slices: Arc::from(out) })
     }
@@ -1402,6 +1425,10 @@ pub fn apply_lora_batch(
             row_off += chunk_m;
         }
     }
+    // Order Step 2 reads of the shared LoraScratch slots before any subsequent
+    // same-level apply_lora_batch call reuses slot 0. Only runs when a LoRA
+    // batch was actually dispatched (zero cost when --lora is omitted).
+    pass.memory_barrier()?;
     Ok(())
 }
 

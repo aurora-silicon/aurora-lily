@@ -977,7 +977,12 @@ impl Inkling2GraphExec {
             row_bytes: head.row_bytes,
             layout: head.layout,
             mlx: None,
-            lora: None,
+            lora: head
+                .lora
+                .as_ref()
+                .map(|l| l.view_rows(0, valid_vocab))
+                .transpose()?
+                .flatten(),
         };
         let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
         if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {
@@ -1009,6 +1014,13 @@ impl Inkling2GraphExec {
                     h,
                     None,
                 )?;
+                crate::lora::apply_lora_qweight_sets(
+                    ctx,
+                    pass,
+                    &[(&head_valid, &yv)],
+                    &xv,
+                    chunk,
+                )?;
             }
         } else {
             let pred_f32 = sc.dflash2_pred_f32.view(0, &[limit * h])?;
@@ -1026,6 +1038,13 @@ impl Inkling2GraphExec {
                 let xv = pred_f32.view(off * h, &[chunk * h])?;
                 let yv = pred_logits.view(off * valid_vocab, &[chunk * valid_vocab])?;
                 k::gemv(ctx, pass, &head_valid, &xv, &yv, chunk)?;
+                crate::lora::apply_lora_qweight_sets(
+                    ctx,
+                    pass,
+                    &[(&head_valid, &yv)],
+                    &xv,
+                    chunk,
+                )?;
             }
         }
 
