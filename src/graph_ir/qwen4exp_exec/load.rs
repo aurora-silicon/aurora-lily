@@ -2543,11 +2543,9 @@ impl Qwen4ExpGraphExec {
                                     .resident_bytes
                                     .saturating_add(ane_budget.scratch_reserve),
                                 kv_reserved_bytes: plan_session,
-                                vision_reserved_bytes: if vision_bytes > 0 {
-                                    vision_bytes.clamp(64 << 20, 256 << 20)
-                                } else {
-                                    0
-                                },
+                                // Vision headroom stays 0 until `prefill.rs`
+                                // wires vision borrow guards around image encoding.
+                                vision_reserved_bytes: 0,
                                 safety_margin_bytes: 0,
                             },
                         );
@@ -3231,7 +3229,9 @@ impl Qwen4ExpGraphExec {
                             .unwrap_or(working_set),
                         fixed_resident_bytes: before_slab,
                         kv_reserved_bytes: session.max(fit_session),
-                        vision_reserved_bytes: if load_vision { 128 << 20 } else { 0 },
+                        // Vision headroom stays 0 until `prefill.rs` wires
+                        // vision borrow guards around image encoding.
+                        vision_reserved_bytes: 0,
                         safety_margin_bytes: 0,
                     },
                 );
@@ -3835,19 +3835,6 @@ impl Qwen4ExpGraphExec {
     ) -> Result<crate::experts::expert_cache::BorrowDelta> {
         match &self.expert_cache {
             Some(cache) => cache.prepare_kv_bytes(new_kv_active),
-            None => Ok(crate::experts::expert_cache::BorrowDelta::default()),
-        }
-    }
-
-    /// Reclaims borrowed expert slots BEFORE a vision pass or re-expands when
-    /// vision finishes on low-RAM streaming loads (no-op on resident loads).
-    #[allow(dead_code)]
-    pub(crate) fn prepare_vision_bytes(
-        &self,
-        new_vision_active: u64,
-    ) -> Result<crate::experts::expert_cache::BorrowDelta> {
-        match &self.expert_cache {
-            Some(cache) => cache.prepare_vision_bytes(new_vision_active),
             None => Ok(crate::experts::expert_cache::BorrowDelta::default()),
         }
     }

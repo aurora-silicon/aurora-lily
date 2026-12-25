@@ -1969,5 +1969,58 @@ mod store {
         let div_sem = acq_sem.divergence.expect("semantic divergence");
         assert_eq!(div_sem.kind, DivergenceKind::SemanticMismatch);
         assert!(acq_sem.reused <= div_sem.safe_resume_limit);
+        drop(acq_sem.session);
+
+        // 5. Equal-LCP tie-breaking: when a shorter exact-prefix session and a
+        //    longer divergent session share the same LCP, the exact-prefix
+        //    session wins and skips calling `decode` altogether.
+        let mut f_tie = fixture("retok-tie", 8_000_000, None);
+        f_tie.store =
+            std::mem::replace(&mut f_tie.store, SessionStore::new(8_000_000, 16, 3))
+                .with_prefix_block_checkpoints(4)
+                .with_turn_markers(TurnMarkers {
+                    im_start: 901,
+                    im_end: 902,
+                    assistant: vec![903, 904],
+                });
+        let base = prompt(5, 100);
+        let mut longer_div = base.clone();
+        longer_div.extend(prompt(6, 40));
+        serve(&mut f_tie, &longer_div);
+        serve(&mut f_tie, &base);
+        let calls_before = decode_calls.load(Ordering::Relaxed);
+        let mut exact_ext = base.clone();
+        exact_ext.extend(prompt(7, 20));
+        let acq_tie = f_tie
+            .store
+            .acquire_with_decoder(&f_tie.ctx, &Model, &exact_ext, &[], None, &decode)
+            .expect("tie acquire");
+        assert_eq!(acq_tie.reused, base.len());
+        assert_eq!(
+            acq_tie.divergence.map(|d| d.kind),
+            Some(DivergenceKind::ExactPrefix)
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::Relaxed),
+            calls_before,
+            "exact-prefix tie winner must not invoke decoder"
+        );
+        drop(acq_tie.session);
+
+        // 6. Unrelated prompt (`lcp == 0`): skips `classify_prefix_divergence`
+        //    entirely (no decoder call and `divergence == None`).
+        let calls_before = decode_calls.load(Ordering::Relaxed);
+        let unrelated = prompt(99, 60);
+        let acq_miss = f_tie
+            .store
+            .acquire_with_decoder(&f_tie.ctx, &Model, &unrelated, &[], None, &decode)
+            .expect("unrelated acquire");
+        assert_eq!(acq_miss.reused, 0);
+        assert!(acq_miss.divergence.is_none());
+        assert_eq!(
+            decode_calls.load(Ordering::Relaxed),
+            calls_before,
+            "lcp == 0 cold miss must never invoke decoder"
+        );
     }
 }

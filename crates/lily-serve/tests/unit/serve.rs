@@ -1687,3 +1687,36 @@ fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explici
         Some(512)
     );
 }
+
+#[test]
+fn dashboard_decode_checkpoint_default_shows_prefix_block_size_when_omitted() {
+    use dashboard::contract::{SettingSource, SettingValue};
+    use dashboard::settings::FlagValue;
+
+    let row = |given: Option<&str>| {
+        let flags = [FlagValue {
+            name: "decode_checkpoint_tokens".to_owned(),
+            given: given.map(str::to_owned),
+            default: Some("2048".to_owned()),
+        }];
+        let mut listing = dashboard::settings::build(&flags, &[]);
+        apply_decode_checkpoint_default(&mut listing);
+        listing
+            .into_iter()
+            .find(|s| s.name == "decode_checkpoint_tokens")
+            .expect("decode_checkpoint_tokens")
+    };
+
+    let omitted = row(None);
+    let expected = Some(SettingValue::Int(disk::PREFIX_BLOCK_TOKENS as u64));
+    assert_eq!(omitted.default, expected);
+    assert_eq!(omitted.flag_value, None);
+    assert_eq!(omitted.value, expected);
+    assert_eq!(omitted.source, SettingSource::Default);
+
+    let explicit = row(Some("512"));
+    assert_eq!(explicit.default, expected);
+    assert_eq!(explicit.flag_value, Some(SettingValue::Int(512)));
+    assert_eq!(explicit.value, Some(SettingValue::Int(512)));
+    assert_eq!(explicit.source, SettingSource::Flag);
+}

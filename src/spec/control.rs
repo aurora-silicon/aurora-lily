@@ -1012,9 +1012,16 @@ impl AdaptiveDepth {
     /// Resets adaptive depth, latency, and acceptance EWMAs to a clean baseline
     /// when a hybrid session hands off from DFlash2 to MTP.
     pub fn reset_for_drafter_switch(&mut self) {
+        self.reset_for_drafter_switch_with_ramp(self.serial_ramp);
+    }
+
+    /// Like [`Self::reset_for_drafter_switch`], also configuring `serial_ramp`
+    /// for the newly active drafter (for example when switching from
+    /// self-gating DFlash2 to serial-ramped native MTP).
+    pub fn reset_for_drafter_switch_with_ramp(&mut self, serial_ramp: bool) {
         *self = Self::new(self.max_drafts, self.enabled)
             .with_plain_steps(self.plain)
-            .with_serial_ramp(self.serial_ramp);
+            .with_serial_ramp(serial_ramp);
     }
 
     /// Updates only the acceptance estimates for [`ContextCopy`] without
@@ -2101,7 +2108,7 @@ impl SpecController {
         serial_ramp: bool,
     ) {
         if was_self_gated && !now_self_gated {
-            self.adaptive.reset_for_drafter_switch();
+            self.adaptive.reset_for_drafter_switch_with_ramp(serial_ramp);
         }
         self.policy = if now_self_gated {
             DraftPolicy::DFlash2 { max_drafts, gated: true, tree_enabled: false }

@@ -3362,6 +3362,22 @@ fn apply_thinking_default(
     }
 }
 
+/// Updates the dashboard's `decode_checkpoint_tokens` setting so the Settings
+/// view reflects the 64-token prefix-block default when the CLI flag was
+/// omitted, while preserving any explicit `--decode-checkpoint-tokens` flag.
+fn apply_decode_checkpoint_default(listing: &mut [dashboard::contract::Setting]) {
+    if let Some(setting) =
+        listing.iter_mut().find(|s| s.name == "decode_checkpoint_tokens")
+    {
+        let block =
+            dashboard::contract::SettingValue::Int(disk::PREFIX_BLOCK_TOKENS as u64);
+        setting.default = Some(block.clone());
+        if setting.flag_value.is_none() {
+            setting.value = Some(block);
+        }
+    }
+}
+
 /// The startup line's account of the thinking controls' defaults.
 fn describe_thinking_defaults(
     d: &api::ThinkingDefaults,
@@ -3474,6 +3490,7 @@ fn run_with<M: LanguageModel + 'static>(
     let mut listing =
         dashboard::settings::build(&options.flags, &computed_defaults(model_dir));
     apply_thinking_default(&mut listing, has_reasoning);
+    apply_decode_checkpoint_default(&mut listing);
     let settings = Arc::new(runtime::RuntimeSettings::new(
         runtime::Snapshot {
             defaults: defaults.clone(),
