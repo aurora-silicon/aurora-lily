@@ -1230,8 +1230,10 @@ impl LoadedGraph {
                             let p = open_pass(ctx, pass)?;
                             let mut off = 0usize;
                             let mut split_dirty = false;
+                            let mut staging_dirty = false;
                             for run in runs {
                                 let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
+                                let is_q4 = kv_k.kv().format()? == KvFormat::Q4;
                                 let q_v = q_t.view(
                                     off * q_stride,
                                     &[run.len, *num_q_heads, *head_dim],
@@ -1244,7 +1246,7 @@ impl LoadedGraph {
                                     || sliding_window
                                         .is_some_and(|w| run.pos + run.len > w);
                                 if need_masked_sdpa {
-                                    if kv_k.kv().format()? == KvFormat::Q4 {
+                                    if is_q4 {
                                         attention::sdpa_masked_q4(
                                             ctx,
                                             p,
@@ -1296,14 +1298,14 @@ impl LoadedGraph {
                                     }
                                 } else if *head_dim == 256
                                     && *num_q_heads / *num_kv_heads <= 8
-                                    && (kv_k.scales.is_none()
+                                    && (!is_q4
                                         || exec.kv_staging.as_ref().is_some_and(
                                             |[ks, _]| {
                                                 run.pos + run.len <= ks.shape()[1]
                                             },
                                         ))
                                 {
-                                    if kv_k.scales.is_some() {
+                                    if is_q4 {
                                         let [ks, vs] = exec
                                             .kv_staging
                                             .as_ref()
@@ -1318,6 +1320,9 @@ impl LoadedGraph {
                                             &[*num_kv_heads, cap, *head_dim],
                                         )?;
                                         let total_len = run.pos + run.len;
+                                        if staging_dirty {
+                                            p.level_barrier(&[&ks_v, &vs_v])?;
+                                        }
                                         attention::kv_dequant_q4(
                                             ctx, p, kv_k, &ks_v, total_len,
                                         )?;
@@ -1329,6 +1334,7 @@ impl LoadedGraph {
                                             ctx, p, &q_v, &ks_v, &vs_v, &out_v,
                                             run.pos, *scale,
                                         )?;
+                                        staging_dirty = true;
                                     } else {
                                         attention::sdpa_prefill(
                                             ctx,

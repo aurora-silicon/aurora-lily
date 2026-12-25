@@ -959,7 +959,8 @@ export const settings: SettingsResponse = {
       "options": [
         "q8",
         "bf16",
-        "nvfp4"
+        "nvfp4",
+        "q4"
       ],
       "help": null,
       "applies": null
