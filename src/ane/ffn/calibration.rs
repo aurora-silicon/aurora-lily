@@ -18,6 +18,7 @@
 
 use anyhow::{Result, ensure};
 
+use crate::ane::{DRM_ANE_CHIP_H15, DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17};
 use crate::gguf::GgmlType;
 
 /// Minimum predicted speedup over GPU-alone before enabling a channel split.
@@ -26,12 +27,53 @@ pub const MINIMUM_GAIN: f64 = 0.05;
 /// Timing noise band for per-chunk comparisons (`minimum_rows`, `slower_nowhere`).
 pub const CHUNK_NOISE: f64 = 0.02;
 
-/// Default ANE channel fraction used when `LILY_ANE_FFN_SPLIT=auto` (or unset
-/// on `dma-buf` + `SYNC_FD` devices) and no on-device calibration timings are
-/// supplied yet. Measured on J713 M4 Air (Qwen3.5-4B-Q4_K, 2048p ABBA): `0.84`
-/// (83.3% ANE / 16.7% GPU concurrently) reaches 809.2 tok/s vs 711.5 tok/s for
-/// 100% ANE (+13.7%, bit-identical greedy digest).
+/// Default ANE channel fraction used when `LILY_ANE_GPU_SPLIT=auto` /
+/// `LILY_ANE_FFN_SPLIT=auto` (or unset on `dma-buf` + `SYNC_FD` devices) and
+/// no on-device calibration timings are supplied yet. Measured on J713 M4 Air
+/// (Qwen3.5-4B-Q4_K, 2048p ABBA): `0.84` (83.3% ANE / 16.7% GPU concurrently)
+/// reaches 809.2 tok/s vs 711.5 tok/s for 100% ANE (+13.7%, bit-identical
+/// greedy digest).
 pub const DEFAULT_AUTO_ANE_SHARE: f64 = 0.84;
+
+/// Default token-row ANE fraction for simultaneous ANE `[0..split)` + GPU
+/// `[split..M)` prefill on non-matrix-unit H16 (M4) devices.
+pub const DEFAULT_TOKEN_SPLIT_ANE_SHARE: f64 = 0.75;
+
+/// Calibrated per-chip default ANE share for channel-split dense FFN prefill
+/// (`LILY_ANE_GPU_SPLIT=auto` / unset without on-device timings).
+pub fn default_auto_ane_share(chip_family: u32, matrix_units: bool) -> f64 {
+    if matrix_units {
+        match chip_family {
+            DRM_ANE_CHIP_H17 => 0.50,
+            _ => 0.50,
+        }
+    } else {
+        match chip_family {
+            DRM_ANE_CHIP_H15 => 0.78,
+            DRM_ANE_CHIP_H16 => DEFAULT_AUTO_ANE_SHARE,
+            DRM_ANE_CHIP_H17 => 0.80,
+            _ => DEFAULT_AUTO_ANE_SHARE,
+        }
+    }
+}
+
+/// Calibrated per-chip default ANE share for simultaneous token-row split
+/// prefill (`[0..split)` on ANE, `[split..M)` on GPU).
+pub fn default_token_split_ane_share(chip_family: u32, matrix_units: bool) -> f64 {
+    if matrix_units {
+        match chip_family {
+            DRM_ANE_CHIP_H17 => 0.55,
+            _ => 0.55,
+        }
+    } else {
+        match chip_family {
+            DRM_ANE_CHIP_H15 => 0.70,
+            DRM_ANE_CHIP_H16 => DEFAULT_TOKEN_SPLIT_ANE_SHARE,
+            DRM_ANE_CHIP_H17 => DEFAULT_TOKEN_SPLIT_ANE_SHARE,
+            _ => DEFAULT_TOKEN_SPLIT_ANE_SHARE,
+        }
+    }
+}
 
 /// Default intermediate-channel split unit (matches Splash's 512-channel unit
 /// and covers all standard GGUF block sizes up to `QK_K = 256`).
@@ -68,16 +110,7 @@ impl SplitPolicy {
     }
 }
 
-/// Parses `LILY_ANE_FFN_SPLIT`.
-///
-/// - `None` (unset) -> [`SplitPolicy::Auto`] (uses [`DEFAULT_AUTO_ANE_SHARE`]
-///   on `dma-buf` + `SYNC_FD`, falling back to [`SplitPolicy::FullAne`] on
-///   `mmap` in-place devices).
-/// - `"off"` / `"1"` / `"1.0"` / `"full"` / `"ane"` -> [`SplitPolicy::FullAne`].
-/// - `"0"` / `"0.0"` / `"gpu"` -> [`SplitPolicy::GpuOnly`].
-/// - `"auto"` / `"calibrate"` -> [`SplitPolicy::Auto`].
-/// - Finite float in `(0.0, 1.0)` -> [`SplitPolicy::Explicit`].
-pub fn parse_split_env(raw: Option<&str>) -> Result<SplitPolicy> {
+fn parse_split_env_named(var_name: &str, raw: Option<&str>) -> Result<SplitPolicy> {
     let Some(raw) = raw else {
         return Ok(SplitPolicy::Auto);
     };
@@ -93,12 +126,12 @@ pub fn parse_split_env(raw: Option<&str>) -> Result<SplitPolicy> {
     }
     let val: f64 = s.parse().map_err(|_| {
         anyhow::anyhow!(
-            "invalid LILY_ANE_FFN_SPLIT={raw:?} (expected off, auto, or float in 0.0..=1.0)"
+            "invalid {var_name}={raw:?} (expected off, auto, or float in 0.0..=1.0)"
         )
     })?;
     ensure!(
         val.is_finite() && (0.0..=1.0).contains(&val),
-        "invalid LILY_ANE_FFN_SPLIT={raw:?} (must be finite in 0.0..=1.0)"
+        "invalid {var_name}={raw:?} (must be finite in 0.0..=1.0)"
     );
     if val == 0.0 {
         Ok(SplitPolicy::GpuOnly)
@@ -107,6 +140,35 @@ pub fn parse_split_env(raw: Option<&str>) -> Result<SplitPolicy> {
     } else {
         Ok(SplitPolicy::Explicit(val))
     }
+}
+
+/// Parses `LILY_ANE_FFN_SPLIT`.
+///
+/// - `None` (unset) -> [`SplitPolicy::Auto`] (uses [`DEFAULT_AUTO_ANE_SHARE`]
+///   on `dma-buf` + `SYNC_FD`, falling back to [`SplitPolicy::FullAne`] on
+///   `mmap` in-place devices).
+/// - `"off"` / `"1"` / `"1.0"` / `"full"` / `"ane"` -> [`SplitPolicy::FullAne`].
+/// - `"0"` / `"0.0"` / `"gpu"` -> [`SplitPolicy::GpuOnly`].
+/// - `"auto"` / `"calibrate"` -> [`SplitPolicy::Auto`].
+/// - Finite float in `(0.0, 1.0)` -> [`SplitPolicy::Explicit`].
+pub fn parse_split_env(raw: Option<&str>) -> Result<SplitPolicy> {
+    parse_split_env_named("LILY_ANE_FFN_SPLIT", raw)
+}
+
+/// Parses `LILY_ANE_GPU_SPLIT` with fallback to legacy `LILY_ANE_FFN_SPLIT`.
+///
+/// When `LILY_ANE_GPU_SPLIT` is set and non-empty, it takes precedence over
+/// `LILY_ANE_FFN_SPLIT`.
+pub fn parse_gpu_split_env(
+    gpu_split: Option<&str>,
+    ffn_split: Option<&str>,
+) -> Result<SplitPolicy> {
+    if let Some(raw) = gpu_split
+        && !raw.trim().is_empty()
+    {
+        return parse_split_env_named("LILY_ANE_GPU_SPLIT", Some(raw));
+    }
+    parse_split_env_named("LILY_ANE_FFN_SPLIT", ffn_split)
 }
 
 /// Greatest common divisor (`gcd(0, b) == b`).
@@ -143,14 +205,17 @@ pub fn ane_split_unit(ff: usize, down_block_values: usize) -> usize {
     lcm(32, block).unwrap_or(block)
 }
 
-/// Computes aligned `(i_ane, i_gpu)` channel counts summing to `ff`.
+/// Computes aligned `(i_ane, i_gpu)` channel counts summing to `ff`, using
+/// `default_share` when `policy == SplitPolicy::Auto` and no calibrated
+/// `model`/`gpu_alone_ms` timings are provided.
 ///
 /// Falls back to `(ff, 0)` when `ff` cannot be split cleanly into at least two
 /// aligned `unit`-channel slices (unless `policy == SplitPolicy::GpuOnly`).
-pub fn split_channels(
+pub fn split_channels_for_share(
     ff: usize,
     policy: SplitPolicy,
     unit: usize,
+    default_share: f64,
     model: Option<&Model>,
     gpu_alone_ms: Option<f64>,
 ) -> (usize, usize) {
@@ -185,7 +250,7 @@ pub fn split_channels(
                     Err(_) => (ff, 0),
                 };
             }
-            match nearest_units(DEFAULT_AUTO_ANE_SHARE, units) {
+            match nearest_units(default_share, units) {
                 Ok(u) => {
                     let i_ane = (u as usize) * unit;
                     (i_ane, ff - i_ane)
@@ -193,6 +258,69 @@ pub fn split_channels(
                 Err(_) => (ff, 0),
             }
         }
+    }
+}
+
+/// Computes aligned `(i_ane, i_gpu)` channel counts summing to `ff` using
+/// [`DEFAULT_AUTO_ANE_SHARE`].
+pub fn split_channels(
+    ff: usize,
+    policy: SplitPolicy,
+    unit: usize,
+    model: Option<&Model>,
+    gpu_alone_ms: Option<f64>,
+) -> (usize, usize) {
+    split_channels_for_share(
+        ff,
+        policy,
+        unit,
+        DEFAULT_AUTO_ANE_SHARE,
+        model,
+        gpu_alone_ms,
+    )
+}
+
+/// Computes the token split point `split` in `0..=m` for simultaneous ANE
+/// `[0..split)` + GPU `[split..m)` prefill.
+///
+/// - Returns `0` when `m == 0` or `policy == SplitPolicy::GpuOnly`.
+/// - Returns `m` (full ANE) when `dma-buf` + `SYNC_FD` is unavailable,
+///   `chunk_m == 0`, `policy == SplitPolicy::FullAne`, or `m < min_split_rows`.
+/// - Otherwise splits `[0..split)` on ANE using whole `chunk_m` launches for
+///   `m >= 2 * chunk_m`, or `gpu_tile`-aligned rows for a single ANE launch.
+pub fn token_split_ane_rows(
+    dmabuf_sync: bool,
+    policy: SplitPolicy,
+    default_share: f64,
+    chunk_m: usize,
+    gpu_tile: usize,
+    min_split_rows: usize,
+    m: usize,
+) -> usize {
+    if m == 0 {
+        return 0;
+    }
+    let share = match policy {
+        SplitPolicy::GpuOnly => return 0,
+        SplitPolicy::FullAne => return m,
+        SplitPolicy::Explicit(s) => s,
+        SplitPolicy::Auto => default_share,
+    };
+    if !dmabuf_sync || chunk_m == 0 || m < min_split_rows || !share.is_finite() {
+        return m;
+    }
+    if share <= 0.0 {
+        return 0;
+    }
+    if share >= 1.0 {
+        return m;
+    }
+    let target = ((m as f64) * share).floor() as usize;
+    if m >= 2 * chunk_m {
+        ((target / chunk_m).max(1) * chunk_m).min(m)
+    } else {
+        let tile = gpu_tile.max(1);
+        ((target / tile) * tile).clamp(tile, chunk_m).min(m)
     }
 }
 

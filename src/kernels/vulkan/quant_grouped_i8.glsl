@@ -319,8 +319,8 @@ void qgi_store_w(uvec4 w, uint r_in_q, uint quad, uint k_base, uint tile_at) {
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         uvec4 q0 = (word >> (8u * i)) & 0xFu;
         uvec4 q1 = (word >> (8u * i + 4u)) & 0xFu;
-        uint p0 = q0.x | (q0.y << 8u) | (q0.z << 16u) | (q0.w << 24u);
-        uint p1 = q1.x | (q1.y << 8u) | (q1.z << 16u) | (q1.w << 24u);
+        uint p0 = pack32(u8vec4(q0));
+        uint p1 = pack32(u8vec4(q1));
         uint k_pair = k_base + i;
         uint swz = quad ^ ((k_pair << 1u) & 15u);
         qgi_tile[tile_at + (k_pair << 4u) + swz] = uvec2(p0, p1);
@@ -349,29 +349,24 @@ void qgi_store_w(uvec4 w0, uvec4 w1, uint r_in_q, uint quad, uint k_base, uint t
     uvec4 q_lo = b1 ? recv2 : keep2;
     uvec4 q_hi = b1 ? keep2 : recv2;
 
-    uvec2 r0 = q_lo.xy, r1 = q_lo.zw, r2 = q_hi.xy, r3 = q_hi.zw;
-    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-        uint sh0 = 16u * i;
-        uint sh1 = sh0 + 8u;
-        uint p0 = ((r0.x >> sh0) & 0xffu) | (((r1.x >> sh0) & 0xffu) << 8u)
-                | (((r2.x >> sh0) & 0xffu) << 16u) | (((r3.x >> sh0) & 0xffu) << 24u);
-        uint p1 = ((r0.x >> sh1) & 0xffu) | (((r1.x >> sh1) & 0xffu) << 8u)
-                | (((r2.x >> sh1) & 0xffu) << 16u) | (((r3.x >> sh1) & 0xffu) << 24u);
-        uint k_pair = k_base + i;
-        uint swz = quad ^ ((k_pair << 1u) & 15u);
-        qgi_tile[tile_at + (k_pair << 4u) + swz] = uvec2(p0, p1);
-    }
-    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
-        uint sh0 = 16u * i;
-        uint sh1 = sh0 + 8u;
-        uint p0 = ((r0.y >> sh0) & 0xffu) | (((r1.y >> sh0) & 0xffu) << 8u)
-                | (((r2.y >> sh0) & 0xffu) << 16u) | (((r3.y >> sh0) & 0xffu) << 24u);
-        uint p1 = ((r0.y >> sh1) & 0xffu) | (((r1.y >> sh1) & 0xffu) << 8u)
-                | (((r2.y >> sh1) & 0xffu) << 16u) | (((r3.y >> sh1) & 0xffu) << 24u);
-        uint k_pair = k_base + (i + 2u);
-        uint swz = quad ^ ((k_pair << 1u) & 15u);
-        qgi_tile[tile_at + (k_pair << 4u) + swz] = uvec2(p0, p1);
-    }
+    u8vec4 r0a = unpack8(q_lo.x), r1a = unpack8(q_lo.z), r2a = unpack8(q_hi.x), r3a = unpack8(q_hi.z);
+    u8vec4 r0b = unpack8(q_lo.y), r1b = unpack8(q_lo.w), r2b = unpack8(q_hi.y), r3b = unpack8(q_hi.w);
+    uint swz0 = quad ^ ((k_base << 1u) & 15u);
+    uint swz1 = quad ^ (((k_base + 1u) << 1u) & 15u);
+    uint swz2 = quad ^ (((k_base + 2u) << 1u) & 15u);
+    uint swz3 = quad ^ (((k_base + 3u) << 1u) & 15u);
+    qgi_tile[tile_at + (k_base << 4u) + swz0] = uvec2(
+        pack32(u8vec4(r0a.x, r1a.x, r2a.x, r3a.x)),
+        pack32(u8vec4(r0a.y, r1a.y, r2a.y, r3a.y)));
+    qgi_tile[tile_at + ((k_base + 1u) << 4u) + swz1] = uvec2(
+        pack32(u8vec4(r0a.z, r1a.z, r2a.z, r3a.z)),
+        pack32(u8vec4(r0a.w, r1a.w, r2a.w, r3a.w)));
+    qgi_tile[tile_at + ((k_base + 2u) << 4u) + swz2] = uvec2(
+        pack32(u8vec4(r0b.x, r1b.x, r2b.x, r3b.x)),
+        pack32(u8vec4(r0b.y, r1b.y, r2b.y, r3b.y)));
+    qgi_tile[tile_at + ((k_base + 3u) << 4u) + swz3] = uvec2(
+        pack32(u8vec4(r0b.z, r1b.z, r2b.z, r3b.z)),
+        pack32(u8vec4(r0b.w, r1b.w, r2b.w, r3b.w)));
 }
 #endif
 

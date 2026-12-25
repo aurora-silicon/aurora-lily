@@ -89,12 +89,91 @@ fn split_unit_and_channels_alignment() {
     );
     assert_eq!(
         split_channels(17408, SplitPolicy::Auto, 512, None, None),
-        (17 * 512, 17 * 512)
+        (29 * 512, 5 * 512)
     );
     // Tiny un-splittable ff falls back cleanly to full ANE.
     assert_eq!(
         split_channels(256, SplitPolicy::Explicit(0.5), 512, None, None),
         (256, 0)
+    );
+}
+
+#[test]
+fn parse_gpu_split_env_and_chip_defaults_and_token_split() {
+    use crate::ane::{DRM_ANE_CHIP_H15, DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17};
+
+    // LILY_ANE_GPU_SPLIT takes precedence over LILY_ANE_FFN_SPLIT.
+    assert_eq!(
+        parse_gpu_split_env(Some("0.6"), Some("0.8")).unwrap(),
+        SplitPolicy::Explicit(0.6)
+    );
+    assert_eq!(
+        parse_gpu_split_env(Some("  "), Some("0.8")).unwrap(),
+        SplitPolicy::Explicit(0.8)
+    );
+    assert_eq!(parse_gpu_split_env(None, Some("off")).unwrap(), SplitPolicy::FullAne);
+    assert_eq!(
+        parse_gpu_split_env(Some("gpu"), Some("1.0")).unwrap(),
+        SplitPolicy::GpuOnly
+    );
+    assert_eq!(parse_gpu_split_env(None, None).unwrap(), SplitPolicy::Auto);
+    assert!(parse_gpu_split_env(Some("invalid"), None).is_err());
+
+    // Per-chip defaults differentiate H15, H16, and matrix-unit GPUs.
+    assert!((default_auto_ane_share(DRM_ANE_CHIP_H16, false) - 0.84).abs() < 1e-9);
+    assert!((default_auto_ane_share(DRM_ANE_CHIP_H15, false) - 0.78).abs() < 1e-9);
+    assert!((default_auto_ane_share(DRM_ANE_CHIP_H17, true) - 0.50).abs() < 1e-9);
+    assert!(
+        (default_token_split_ane_share(DRM_ANE_CHIP_H16, false) - 0.75).abs() < 1e-9
+    );
+    assert!(
+        (default_token_split_ane_share(DRM_ANE_CHIP_H17, true) - 0.55).abs() < 1e-9
+    );
+
+    // Chip-aware split_channels_for_share respects custom share.
+    assert_eq!(
+        split_channels_for_share(17408, SplitPolicy::Auto, 512, 0.50, None, None),
+        (17 * 512, 17 * 512)
+    );
+
+    // Simultaneous token-row split: [0..split) on ANE, [split..m) on GPU.
+    assert_eq!(
+        token_split_ane_rows(true, SplitPolicy::GpuOnly, 0.75, 512, 64, 128, 1024),
+        0
+    );
+    assert_eq!(
+        token_split_ane_rows(true, SplitPolicy::FullAne, 0.75, 512, 64, 128, 1024),
+        1024
+    );
+    // Without dma-buf or below min_split_rows -> safe full-ANE fallback.
+    assert_eq!(
+        token_split_ane_rows(false, SplitPolicy::Auto, 0.75, 512, 64, 128, 1024),
+        1024
+    );
+    assert_eq!(
+        token_split_ane_rows(true, SplitPolicy::Auto, 0.75, 512, 64, 128, 96),
+        96
+    );
+    // Single-launch and multi-launch splits align cleanly.
+    assert_eq!(
+        token_split_ane_rows(true, SplitPolicy::Auto, 0.75, 384, 64, 128, 512),
+        384
+    );
+    assert_eq!(
+        token_split_ane_rows(true, SplitPolicy::Explicit(0.5), 0.75, 512, 64, 128, 512),
+        256
+    );
+    assert_eq!(
+        token_split_ane_rows(
+            true,
+            SplitPolicy::Explicit(0.5),
+            0.75,
+            512,
+            64,
+            128,
+            2048
+        ),
+        1024
     );
 }
 

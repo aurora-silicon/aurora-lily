@@ -3,6 +3,9 @@
 
 use anyhow::{Result, anyhow, ensure};
 
+use super::calibration::{
+    SplitPolicy, default_token_split_ane_share, parse_gpu_split_env,
+};
 use super::{
     AneLinear, AneQuant, AneSharedSurfacePair, estimate_gated_ffn_resident_bytes_for,
     estimate_linear_resident_bytes_for, h16_load_transient_hwx_bytes, parse_bool_env,
@@ -18,6 +21,8 @@ pub(crate) struct PrefillSetup {
     pub dev: AneDeviceInfo,
     pub dmabuf_sync: bool,
     pub quant: AneQuant,
+    pub split_policy: SplitPolicy,
+    pub default_token_ane_share: f64,
     pub enable_mixer: bool,
     pub enable_shared: bool,
     pub max_layers: usize,
@@ -87,12 +92,32 @@ impl PrefillSetup {
             !ctx.matrix_units() && dmabuf_sync,
             default_quant,
         )?;
+        let gpu_split_env = std::env::var("LILY_ANE_GPU_SPLIT").ok();
+        let ffn_split_env = std::env::var("LILY_ANE_FFN_SPLIT").ok();
+        let split_policy = match parse_gpu_split_env(
+            gpu_split_env.as_deref(),
+            ffn_split_env.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{model} ane: {e:#}; keeping auto ANE+GPU split");
+                SplitPolicy::Auto
+            }
+        };
+        if split_policy == SplitPolicy::GpuOnly {
+            eprintln!("{model} ane: LILY_ANE_GPU_SPLIT=0.0; staying on GPU");
+            return None;
+        }
+        let default_token_ane_share =
+            default_token_split_ane_share(dev.chip_family, ctx.matrix_units());
         let explicit_layers = number("LILY_ANE_PREFILL_LAYERS");
         Some(Self {
             model,
             dev,
             dmabuf_sync,
             quant: cfg.quant,
+            split_policy,
+            default_token_ane_share,
             enable_mixer: cfg.enable_mixer,
             enable_shared: flag("LILY_ANE_PREFILL_SHARED").unwrap_or(true)
                 && !flag("LILY_ANE_NO_SUBGRAPH").unwrap_or(false),

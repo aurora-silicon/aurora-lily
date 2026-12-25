@@ -2055,10 +2055,7 @@ pub fn gemm_quant_grouped_i8_nt(
             blocks.binding(),
         ],
         &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(w.group_size)],
-        Grid::Threadgroups {
-            groups: (n_blocks, 1, 1),
-            threadgroup: (32 * tile.simdgroups(), 1, 1),
-        },
+        Grid::Threadgroups { groups: (n_blocks, 1, 1), threadgroup: (128, 1, 1) },
     )
 }
 
@@ -2125,6 +2122,83 @@ pub fn quant_bf16_to_i8_g32_b_qs<'a>(
     Ok((aq_b, sx_b, qs_b))
 }
 
+/// Minimum scratch bytes required by [`quant_bf16_to_i8_g64_b_qs`] for `[m, k]`.
+#[cfg(target_os = "linux")]
+pub fn i8_b_qs_g64_scratch_bytes(m: usize, k: usize) -> Option<usize> {
+    if !k.is_multiple_of(64) || m == 0 || k == 0 {
+        return None;
+    }
+    let m_pad = m.div_ceil(16) * 16;
+    let aq_bytes = m_pad.checked_mul(k)?;
+    let sx_off = (aq_bytes + 255) & !255;
+    let meta_bytes = m_pad.checked_mul(k / 64)?.checked_mul(4)?;
+    let qs_off = (sx_off.checked_add(meta_bytes)? + 255) & !255;
+    qs_off.checked_add(meta_bytes)
+}
+
+/// Splits a scratch tensor into `(aq_b, sx_b, qs_b)` bindings matching
+/// `i8_quant_bf16_to_g64_b_qs` (`quant_dense_i8.comp`).
+#[cfg(target_os = "linux")]
+pub fn i8_b_qs_g64_bindings(
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+) -> Result<(BufferBinding<'_>, BufferBinding<'_>, BufferBinding<'_>)> {
+    let need = i8_b_qs_g64_scratch_bytes(m, k)
+        .ok_or_else(|| anyhow::anyhow!("invalid i8 g64 b_qs shape {m}x{k}"))?;
+    ensure!(
+        scratch.byte_len() >= need,
+        "i8 g64 b_qs scratch {} < {need}",
+        scratch.byte_len()
+    );
+    let m_pad = m.div_ceil(16) * 16;
+    let sx_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * (k / 64) * 4;
+    let qs_off = (sx_off + meta_bytes + 255) & !255;
+    let (buf, base) = scratch.binding();
+    Ok(((buf, base), (buf, base + sx_off), (buf, base + qs_off)))
+}
+
+/// Quantizes BF16 `a [m, k]` into zero-SMEM `MatB_i8` tiled codes + per-64-K
+/// SoA `(sx_b, qs_b)` inside `scratch` using Splash's `int8_activations.h` rules.
+#[cfg(target_os = "linux")]
+pub fn quant_bf16_to_i8_g64_b_qs<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    scratch: &'a Tensor,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(a.dtype() == DType::BF16 && a.shape().len() == 2, "a must be 2D BF16");
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    let (aq_b, sx_b, qs_b) = i8_b_qs_g64_bindings(scratch, m, k)?;
+    let pipe = ctx.pipeline("i8_quant_bf16_to_g64_b_qs", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[a.binding(), aq_b, sx_b, qs_b],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 64, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    Ok((aq_b, sx_b, qs_b))
+}
+
+/// Whether `gemm_quant_i8_sets` uses group-64 activation quantization
+/// (`i8_quant_bf16_to_g64_b_qs` + `gemm_q{4,8}_nt_nax_i8_g64_m128`, accumulating
+/// 4 MMAs per 64-K step before a single FP32 rescale). Defaults ON (`true`);
+/// set `LILY_AFFINE_I8_G64=0` to force per-32 activation quantization for A/B.
+#[cfg(target_os = "linux")]
+pub fn affine_i8_g64_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_AFFINE_I8_G64").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
 /// Whether the direct 2x INT8 NAX affine Q4/Q8 dense prefill GEMM
 /// (`gemm_q{4,8}_nt_nax_i8_m128` in `quant_dense_i8.comp`) is enabled on this
 /// device. Defaults ON on `matrix16_int8` GPUs (`LILY_AFFINE_I8_DENSE=0`
@@ -2168,9 +2242,10 @@ pub fn affine_i8_dense_takes(a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
 
 /// Direct 2x INT8 NAX dense affine Q4/Q8 prefill GEMM across one or more
 /// sibling projections sharing BF16 input `a [M, K]`: quantizes `a` once via
-/// `i8_quant_bf16_to_g32_b_qs` into `scratch`, then dispatches
-/// `gemm_q{4,8}_nt_nax_i8_m128` (`64 N x 128 M`, 4N x 1M per subgroup) for
-/// each `(w, c)` pair with zero BF16 weight dequantization.
+/// `i8_quant_bf16_to_g32_b_qs` (or `i8_quant_bf16_to_g64_b_qs` when
+/// `LILY_AFFINE_I8_G64=1`) into `scratch`, then dispatches
+/// `gemm_q{4,8}_nt_nax_i8[_g64]_m128` (`64 N x 128 M`, 4N x 1M per subgroup)
+/// for each `(w, c)` pair with zero BF16 weight dequantization.
 #[cfg(target_os = "linux")]
 pub fn gemm_quant_i8_sets(
     ctx: &MetalContext,
@@ -2178,6 +2253,20 @@ pub fn gemm_quant_i8_sets(
     a: &Tensor,
     sets: &[(&QuantWeights, &Tensor)],
     scratch: &Tensor,
+) -> Result<()> {
+    gemm_quant_i8_sets_with_g64(ctx, pass, a, sets, scratch, affine_i8_g64_enabled())
+}
+
+/// Explicit g32 / g64 variant of [`gemm_quant_i8_sets`] for direct unit testing
+/// and A/B verification.
+#[cfg(target_os = "linux")]
+pub fn gemm_quant_i8_sets_with_g64(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    sets: &[(&QuantWeights, &Tensor)],
+    scratch: &Tensor,
+    use_g64: bool,
 ) -> Result<()> {
     ensure!(
         ctx.matrix16_int8(),
@@ -2189,7 +2278,11 @@ pub fn gemm_quant_i8_sets(
     }
     let (m, k) = (a.shape()[0], a.shape()[1]);
     ensure!(k.is_multiple_of(64), "affine INT8 dense GEMM needs K % 64 == 0 (got {k})");
-    let (aq_b, sx_b, qs_b) = quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?;
+    let (aq_b, sx_b, qs_b) = if use_g64 {
+        quant_bf16_to_i8_g64_b_qs(ctx, pass, a, scratch)?
+    } else {
+        quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?
+    };
     pass.level_barrier(&[scratch])?;
     let mut barriers: Vec<&Tensor> = Vec::with_capacity(sets.len() + 1);
     barriers.push(scratch);
@@ -2200,10 +2293,11 @@ pub fn gemm_quant_i8_sets(
             affine_i8_dense_takes(a, w, c),
             "affine INT8 dense GEMM does not support this weight/tensor layout"
         );
-        let kernel = if w.bits == 8 {
-            "gemm_q8_nt_nax_i8_m128"
-        } else {
-            "gemm_q4_nt_nax_i8_m128"
+        let kernel = match (w.bits, use_g64) {
+            (8, true) => "gemm_q8_nt_nax_i8_g64_m128",
+            (8, false) => "gemm_q8_nt_nax_i8_m128",
+            (_, true) => "gemm_q4_nt_nax_i8_g64_m128",
+            (_, false) => "gemm_q4_nt_nax_i8_m128",
         };
         let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
         pass.dispatch_at(

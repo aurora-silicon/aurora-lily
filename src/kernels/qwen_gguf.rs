@@ -5721,12 +5721,13 @@ pub fn gemm_q4_k_i8_scratch_bytes(m: usize, k: usize) -> Option<usize> {
     crate::kernels::quant::i8_b_qs_scratch_bytes(m, k)
 }
 
-/// Optional tile override (`LILY_Q4K_I8_TILE=128|256`) for A/B benchmarking
-/// `qg_gemm_q4_k_nt_nax_i8_m128` vs `qg_gemm_q4_k_nt_nax_i8_m256` on M5 Max.
+/// Optional tile override (`LILY_Q4K_I8_TILE=64|128|256`) for A/B benchmarking
+/// `qg_gemm_q4_k_nt_nax_i8_{m64_sg8,m128,m256}` on M5 Max / M5 Ultra.
 #[cfg(target_os = "linux")]
 fn q4k_i8_tile_override() -> Option<usize> {
     static TILE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *TILE.get_or_init(|| match std::env::var("LILY_Q4K_I8_TILE").ok().as_deref() {
+        Some("64") => Some(64),
         Some("128") => Some(128),
         Some("256") => Some(256),
         _ => None,
@@ -5737,7 +5738,7 @@ fn q4k_i8_tile_override() -> Option<usize> {
 /// sibling projections sharing the same BF16 input `a [m, k]`: quantizes `a`
 /// once via Splash-rule `i8_quant_bf16_to_g32_b_qs` and dispatches every part
 /// directly into its destination columns
-/// (`qg_gemm_q4_k_nt_nax_i8_{direct_m16,direct,m128,m256}`).
+/// (`qg_gemm_q4_k_nt_nax_i8_{direct_m16,direct,m64_sg8,m128,m256}`).
 #[cfg(target_os = "linux")]
 pub fn gemm_q4_k_i8_sets(
     ctx: &MetalContext,
@@ -5781,6 +5782,8 @@ pub fn gemm_q4_k_i8_sets(
                 ("qg_gemm_q4_k_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
             } else if m <= 64 {
                 ("qg_gemm_q4_k_nt_nax_i8_direct", 64usize, 128usize, 64usize)
+            } else if tile_ov == Some(64) {
+                ("qg_gemm_q4_k_nt_nax_i8_m64_sg8", 64usize, 256usize, 64usize)
             } else if m >= 256 {
                 let use_m256 = match tile_ov {
                     Some(128) => false,
@@ -5826,11 +5829,97 @@ pub fn gemm_q4_k_i8_sets(
     pass.level_barrier(&outs)
 }
 
+/// Minimum scratch byte length needed by [`gemm_q5_k_i8_sets`] for `[m, k]`
+/// BF16 activations quantized via `i8_quant_bf16_to_g32_b_qs`.
+#[cfg(target_os = "linux")]
+pub fn gemm_q5_k_i8_scratch_bytes(m: usize, k: usize) -> Option<usize> {
+    gemm_q4_k_i8_scratch_bytes(m, k)
+}
+
+/// Fused cooperative-staged INT8 NAX Q5_K dense prefill GEMM over one or more
+/// sibling projections sharing the same BF16 input `a [m, k]`: quantizes `a`
+/// once via Splash-rule `i8_quant_bf16_to_g32_b_qs` and dispatches every part
+/// directly into its destination columns
+/// (`qg_gemm_q5_k_nt_nax_i8_{direct_m16,direct,m128}`).
+#[cfg(target_os = "linux")]
+pub fn gemm_q5_k_i8_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    sets: &[(&[QWeight], &Tensor)],
+    scratch: &Tensor,
+) -> Result<()> {
+    ensure!(
+        ctx.matrix16_int8(),
+        "Q5_K i8 GEMM requires 16x16x16 INT8 cooperative matrices"
+    );
+    ensure!(a.dtype() == DType::BF16 && a.shape().len() == 2, "Q5_K i8 GEMM input");
+    let m = a.shape()[0];
+    let k = a.shape()[1];
+    ensure!(k.is_multiple_of(256), "Q5_K i8 GEMM requires K % 256 == 0 (got {k})");
+    let (aq_b, sx_b, qs_b) =
+        crate::kernels::quant::quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?;
+    pass.level_barrier(&[scratch])?;
+    let mut outs: Vec<&Tensor> = Vec::with_capacity(sets.len());
+    for &(parts, c) in sets {
+        let ldc: usize = parts.iter().map(|p| p.rows).sum();
+        let mut off = 0usize;
+        for p in parts {
+            ensure!(
+                p.ty == GgmlType::Q5K && p.cols == k,
+                "Q5_K i8 GEMM weight mismatch"
+            );
+            ensure!(
+                p.t.binding().1.is_multiple_of(2),
+                "Q5_K i8 GEMM weight offset must be 2-byte aligned"
+            );
+            ensure!(
+                c.dtype() == DType::BF16 && c.numel() >= m * ldc,
+                "Q5_K i8 GEMM output"
+            );
+            let n = p.rows;
+            let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
+                ("qg_gemm_q5_k_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
+            } else if m <= 64 {
+                ("qg_gemm_q5_k_nt_nax_i8_direct", 64usize, 128usize, 64usize)
+            } else {
+                ("qg_gemm_q5_k_nt_nax_i8_m128", 64usize, 256usize, 128usize)
+            };
+            let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
+            pass.dispatch_at(
+                &gemm_pipe,
+                &[aq_b, sx_b, qs_b, p.t.binding(), c.binding()],
+                &[
+                    &u32_bytes(m),
+                    &u32_bytes(n),
+                    &u32_bytes(k),
+                    &u32_bytes(p.row_bytes),
+                    &u32_bytes(ldc),
+                    &u32_bytes(off),
+                ],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(n_per_tg), m.div_ceil(m_per_tg), 1),
+                    threadgroup: (tg_threads, 1, 1),
+                },
+            )?;
+            off += p.rows;
+        }
+        outs.push(c);
+    }
+    pass.level_barrier(&outs)
+}
+
 /// Whether [`moe_grouped_i8`] has kernels for `(gate, down)` expert formats.
 #[cfg(target_os = "linux")]
 fn moe_grouped_i8_kernel_supports(gate: GgmlType, down: GgmlType) -> bool {
-    matches!(gate, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs)
-        && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q2K)
+    matches!(
+        gate,
+        GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q2K
+            | GgmlType::Iq2Xxs
+    ) && matches!(down, GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2K)
 }
 
 /// Whether `LILY_QG_MOE_I8_Q2` enables automatic routing of `IQ2_XXS`/`Q2_K`
@@ -5946,7 +6035,10 @@ pub fn moe_grouped_i8(
         down.ty
     );
     let k_align = |ty: GgmlType| {
-        if matches!(ty, GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs) {
+        if matches!(
+            ty,
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q2K | GgmlType::Iq2Xxs
+        ) {
             256usize
         } else {
             64usize
@@ -6028,6 +6120,8 @@ pub fn moe_grouped_i8(
         (GgmlType::Q2K, false) => "qg_gemm_moe_gate_up_i8_q2_k_g32",
         (GgmlType::Q4K, true) => "qg_gemm_moe_gate_up_i8_q4_k_g16",
         (GgmlType::Q4K, false) => "qg_gemm_moe_gate_up_i8_q4_k",
+        (GgmlType::Q5K, true) => "qg_gemm_moe_gate_up_i8_q5_k_g16",
+        (GgmlType::Q5K, false) => "qg_gemm_moe_gate_up_i8_q5_k",
         (GgmlType::Q8_0, true) => "qg_gemm_moe_gate_up_i8_q8_0_g16",
         (GgmlType::Q8_0, false) => "qg_gemm_moe_gate_up_i8_q8_0",
         (other, _) => anyhow::bail!("grouped GGUF INT8 MoE unsupported gate {other:?}"),
@@ -6062,6 +6156,7 @@ pub fn moe_grouped_i8(
     let dn_name = match down.ty {
         GgmlType::Q2K => "qg_gemm_moe_down_i8_q2_k",
         GgmlType::Q4K => "qg_gemm_moe_down_i8_q4_k",
+        GgmlType::Q5K => "qg_gemm_moe_down_i8_q5_k",
         GgmlType::Q8_0 => "qg_gemm_moe_down_i8_q8_0",
         other => anyhow::bail!("grouped GGUF INT8 MoE unsupported down {other:?}"),
     };
@@ -6246,13 +6341,14 @@ fn i8_g32_b_bindings(
     Ok(((buf, base), (buf, base + am_off)))
 }
 
-/// Optional tile override (`LILY_Q8_I8_TILE=64|256`) for A/B benchmarking
-/// `qg_gemm_q8_0_nt_nax_i8_direct` vs `qg_gemm_q8_0_nt_nax_i8_m256` on M5 Max.
+/// Optional tile override (`LILY_Q8_I8_TILE=64|128|256`) for A/B benchmarking
+/// `qg_gemm_q8_0_nt_nax_i8_{direct,m128,m256}` on M5 Max / M5 Ultra.
 #[cfg(target_os = "linux")]
 fn q8_i8_tile_override() -> Option<usize> {
     static TILE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *TILE.get_or_init(|| match std::env::var("LILY_Q8_I8_TILE").ok().as_deref() {
         Some("64") => Some(64),
+        Some("128") => Some(128),
         Some("256") => Some(256),
         _ => None,
     })
@@ -6325,10 +6421,16 @@ pub fn gemm_q8_0_i8_sets(
             },
         )?;
         pass.level_barrier(&[scratch])?;
+        let tile_ov = q8_i8_tile_override();
         let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
             ("qg_gemm_q8_0_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
-        } else if k.is_multiple_of(64) && q8_i8_tile_override() == Some(256) {
+        } else if k.is_multiple_of(64) && tile_ov == Some(256) {
             ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
+        } else if k.is_multiple_of(64)
+            && (tile_ov == Some(128)
+                || (tile_ov.is_none() && m >= 128 && ctx.is_m5_ultra()))
+        {
+            ("qg_gemm_q8_0_nt_nax_i8_m128", 64usize, 256usize, 128usize)
         } else {
             ("qg_gemm_q8_0_nt_nax_i8_direct", 64usize, 128usize, 64usize)
         };
