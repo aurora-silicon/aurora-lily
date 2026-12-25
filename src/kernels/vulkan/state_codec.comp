@@ -11,8 +11,8 @@
 //   and place Inf/NaN above every finite value even under fast math.
 // - block scale is `bf16_bits(amax / 127.0)` (or quiet NaN `0x7FC0` if any
 //   element in the 32-value block is Inf/NaN).
-// - code is `clamp(roundEven(x / bf16_value(scale)), -127.0, 127.0)` when the
-//   scale is finite and positive, else 0.
+// - code is the integer nearest to `x / bf16_value(scale)`, ties to even, in
+//   -127..127 when the scale is finite and positive, else 0.
 // - dequant explicitly emits quiet NaN when the scale has exponent bits 0x7F80.
 //
 // Each thread handles 16 consecutive values (half a block); two neighboring
@@ -42,6 +42,19 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer StateCodecPa
 };
 
 #if defined(KERNEL_state_quantize_f32) || defined(KERNEL_state_quantize_f32_ptrs)
+// The bytes must equal those of the CPU encoder in state_codec.rs. A GPU may
+// round the quotient to the other side of a tie. A BF16 scale has 8 significant
+// bits and a code 7, so FP32 holds the remainder exactly, and it settles the code.
+vec4 nearest_codes(vec4 x, float scale) {
+    const vec4 q = roundEven(x / scale);
+    precise const vec4 rest = x - q * scale;
+    const vec4 twice = 2.0 * abs(rest);
+    const bvec4 odd = notEqual(ivec4(q) & 1, ivec4(0));
+    const bvec4 off = bvec4(uvec4(greaterThan(twice, vec4(scale)))
+        | (uvec4(equal(twice, vec4(scale))) & uvec4(odd)));
+    return clamp(q + mix(vec4(0.0), sign(rest), off), vec4(-127.0), vec4(127.0));
+}
+
 void state_quantize_layer(uint64_t state_base, uint64_t codes_base, uint64_t scales_offset, uint index) {
     uint64_t val_addr = state_base + uint64_t(index) * (STATE_CODEC_THREAD_VALUES * 4u);
     F32x4 vals = F32x4(val_addr);
@@ -72,7 +85,7 @@ void state_quantize_layer(uint64_t state_base, uint64_t codes_base, uint64_t sca
     vec4 arr[4] = vec4[4](v0, v1, v2, v3);
     if (valid) {
         for (uint g = 0u; g < 4u; ++g) {
-            vec4 q = clamp(roundEven(arr[g] / wide), vec4(-127.0), vec4(127.0));
+            vec4 q = nearest_codes(arr[g], wide);
             out_c.v[g * 4u + 0u] = int8_t(int(q.x));
             out_c.v[g * 4u + 1u] = int8_t(int(q.y));
             out_c.v[g * 4u + 2u] = int8_t(int(q.z));
