@@ -1446,6 +1446,8 @@ impl Qwen4ExpGraphExec {
         out_logits: &Tensor,
         mut park: Option<u64>,
     ) -> Result<ComputePass<'c>> {
+        #[cfg(target_os = "linux")]
+        ensure!(state.deferred_gdn.is_none(), "deferred GDN state is still pending");
         ensure!(state.pos < state.capacity, "sequence full ({})", state.capacity);
         ensure!(
             token_buf.dtype() == DType::U32 && token_buf.numel() >= 1,
@@ -1957,6 +1959,8 @@ impl Qwen4ExpGraphExec {
         scratch: &mut Qwen4ExpGraphBatchScratch,
         token: u32,
     ) -> Result<Vec<f32>> {
+        #[cfg(target_os = "linux")]
+        ensure!(state.deferred_gdn.is_none(), "deferred GDN state is still pending");
         let core = &scratch.core;
         let scratch = &mut scratch.scratch;
         check_tokens(&[token], self.cfg.vocab_size)?;
@@ -2948,10 +2952,15 @@ impl Qwen4ExpGraphExec {
         }
         let spec = if verify { s.spec.as_ref() } else { None };
         #[cfg(target_os = "linux")]
-        if let Some(def) = state.deferred_gdn
-            && let Some(sp) = s.spec.as_ref()
-            && !sp.deferred_kv.is_empty()
-        {
+        if let Some(def) = state.deferred_gdn {
+            let sp =
+                s.spec.as_ref().filter(|sp| !sp.deferred_kv.is_empty()).ok_or_else(
+                    || {
+                        anyhow::anyhow!(
+                            "deferred GDN state pending without deferred scratch"
+                        )
+                    },
+                )?;
             self.encode_deferred_gdn_commit(ctx, &pass, state, sp, def.m, def.keep)?;
             pass.level_barrier(&[])?;
         }
@@ -3649,6 +3658,13 @@ impl Qwen4ExpGraphExec {
         ids: &Tensor,
         mut park: Option<u64>,
     ) -> Result<ComputePass<'c>> {
+        #[cfg(target_os = "linux")]
+        for &(state, _, _) in &runs {
+            ensure!(
+                state.deferred_gdn.is_none(),
+                "deferred GDN state is still pending"
+            );
+        }
         let layout = ExecLayout {
             runs: runs
                 .into_iter()

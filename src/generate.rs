@@ -491,6 +491,7 @@ fn speculate_checkpointed<M: LanguageModel>(
         if let Some(turn) = turn
             && turn.requested.replace(false)
         {
+            model.flush_deferred_gdn(ctx, state, scratch)?;
             turn.continuation.set(Some(Speculation {
                 adaptive,
                 copy_drafter,

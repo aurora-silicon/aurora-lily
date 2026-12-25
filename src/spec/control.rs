@@ -1153,9 +1153,8 @@ pub struct ContextCopy {
     buckets3: HashMap<u64, Vec<u32>>,
     /// Active continuation cursor (0-based end index of the matched occurrence).
     cursor_end: Option<usize>,
-    /// End index and proposed length from the most recent `propose_suffix` call.
+    /// End index from the most recent `propose_suffix` call.
     last_proposed_end: Cell<Option<usize>>,
-    last_proposed_len: Cell<usize>,
     /// Consecutive full-copy acceptances driving the escalating wide ladder.
     whole_copies: usize,
     prev_full_copy: bool,
@@ -1236,7 +1235,6 @@ impl ContextCopy {
                 buckets3: HashMap::new(),
                 cursor_end: None,
                 last_proposed_end: Cell::new(None),
-                last_proposed_len: Cell::new(0),
                 whole_copies: 0,
                 prev_full_copy: false,
                 proven_wide: false,
@@ -1268,7 +1266,6 @@ impl ContextCopy {
             buckets3: HashMap::with_capacity(4096),
             cursor_end: None,
             last_proposed_end: Cell::new(None),
-            last_proposed_len: Cell::new(0),
             whole_copies: 0,
             prev_full_copy: false,
             proven_wide: false,
@@ -1314,7 +1311,6 @@ impl ContextCopy {
             self.buckets3.clear();
             self.cursor_end = None;
             self.last_proposed_end.set(None);
-            self.last_proposed_len.set(0);
             start = 0;
         }
         self.history.extend_from_slice(slice);
@@ -1381,7 +1377,6 @@ impl ContextCopy {
     /// [`SUFFIX_DEEP_MATCH`].
     pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
         self.last_proposed_end.set(None);
-        self.last_proposed_len.set(0);
         if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
             return None;
         }
@@ -1496,7 +1491,6 @@ impl ContextCopy {
             return None;
         }
         self.last_proposed_end.set(Some(end));
-        self.last_proposed_len.set(len);
         Some((self.history[end + 1..end + 1 + len].to_vec(), best_len))
     }
 
@@ -1650,7 +1644,6 @@ impl ContextCopy {
             return;
         }
         let last_end = self.last_proposed_end.take();
-        let _last_len = self.last_proposed_len.replace(0);
         if used_copy {
             if let Some(end) = last_end {
                 let next_end = end.saturating_add(accepted).saturating_add(1);

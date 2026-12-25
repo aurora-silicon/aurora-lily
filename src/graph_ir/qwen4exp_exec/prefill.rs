@@ -24,6 +24,7 @@ impl Qwen4ExpGraphExec {
         dflash2_tail: usize,
         ane: &Qwen4AnePrefill,
     ) -> Result<()> {
+        ensure!(state.deferred_gdn.is_none(), "deferred GDN state is still pending");
         let m = ps.m;
         ensure!(state.pos + m <= state.capacity, "sequence full ({})", state.capacity);
         let cfg = &self.cfg;
@@ -569,6 +570,7 @@ impl Qwen4ExpGraphExec {
         logits_last: bool,
         ane: &Qwen4AnePrefill,
     ) -> Result<()> {
+        ensure!(state.deferred_gdn.is_none(), "deferred GDN state is still pending");
         let (m_a, m_b) = (ps_a.m, ps_b.m);
         let m_max = m_a.max(m_b);
         let m_total = m_a + m_b;

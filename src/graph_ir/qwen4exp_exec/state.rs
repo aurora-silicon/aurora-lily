@@ -656,6 +656,8 @@ impl Qwen4ExpGraphState {
 
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
         ensure!(self.spec.is_none(), "a speculative step is still pending");
+        #[cfg(target_os = "linux")]
+        ensure!(self.deferred_gdn.is_none(), "deferred GDN state is still pending");
         ensure!(
             self.dflash2.is_none(),
             "sessions with DFlash2 do not persist to the disk tier"

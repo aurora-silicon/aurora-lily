@@ -2655,4 +2655,42 @@ impl Qwen4ExpGraphExec {
         )?;
         self.collect_drafts(s, draft, chain, &pending)
     }
+
+    /// Flushes any pending scratch-backed deferred GDN commit into `state`'s
+    /// live recurrent buffers and drops any pre-encoded verify-ahead pass that
+    /// baked in that commit. Called before yielding a session on a shared
+    /// scratch (e.g. `SpeculationTurn` time-slicing).
+    pub(crate) fn flush_deferred_gdn(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphBatchScratch,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(def) = state.deferred_gdn else {
+                return Ok(());
+            };
+            let sp = s
+                .scratch
+                .spec
+                .as_ref()
+                .filter(|sp| !sp.deferred_kv.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "deferred GDN state pending without deferred scratch"
+                    )
+                })?;
+            state.ahead.verify.clear();
+            let pass = ctx.begin()?;
+            self.encode_deferred_gdn_commit(ctx, &pass, state, sp, def.m, def.keep)?;
+            pass.commit()?.wait()?;
+            state.deferred_gdn = None;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ctx, state, s);
+        }
+        Ok(())
+    }
 }

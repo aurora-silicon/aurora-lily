@@ -1651,6 +1651,19 @@ pub trait Speculation: ModelState {
         let _ = (ctx, state, scratch, accepted, propose, draft);
         anyhow::bail!("this model has no draft head")
     }
+
+    /// Commits any scratch-backed deferred recurrent state before yielding
+    /// control to another session sharing `scratch`. No-op for backends
+    /// without deferred scratch state or when nothing is pending.
+    fn flush_deferred_gdn(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+    ) -> Result<()> {
+        let _ = (ctx, state, scratch);
+        Ok(())
+    }
 }
 
 /// Core model construction and single-token execution. Each backend must explicitly implement every capability group.
