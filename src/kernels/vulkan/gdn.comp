@@ -2663,9 +2663,10 @@ void main() {
 //    T_w [64, 64] (half the bytes of W [64, 128]) into chunk.w.
 //
 // 2. `gdn_chunk_scan_v2{,_q36}` and `gdn_chunk_scan_tw{,_q36}`:
-//    - Double-buffers scan_Sb[2] (12 KiB total shared memory), eliminating a
-//      barrier per chunk in `_v2` (3 -> 2 barriers/chunk) and overlapping the
-//      updated state store with O = Q*Sb + P*Ut.
+//    - Double-buffers scan2_Sb[2] (12 KiB total shared memory in `_v2`, 14 KiB
+//      with `scan2_KS` in `_tw`), eliminating a barrier per chunk in `_v2`
+//      (3 -> 2 barriers/chunk) and overlapping the updated state store with
+//      O = Q*Sb + P*Ut.
 //    - Skips the 6 zero upper-triangular blocks of P * Ut (-37.5% P loads and
 //      matmuls).
 //    - Uses native hardware f32 -> bf16 conversion (`bf16_native`).
