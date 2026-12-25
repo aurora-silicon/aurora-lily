@@ -1,3 +1,13 @@
+[workspace]
+members = [
+    ".",
+    "crates/lily-shaders",
+    "crates/lily-ane",
+    "crates/lily-gguf-tables",
+    "crates/lily-serve",
+]
+default-members = [".", "crates/lily-serve"]
+
 [package]
 name = "lily"
 version = "0.1.0"
@@ -14,10 +24,6 @@ exclude = ["tools/"]
 [lib]
 name = "lily"
 path = "src/lib.rs"
-
-[[bin]]
-name = "lily"
-path = "src/main.rs"
 
 [[bin]]
 name = "lily-bench"
@@ -80,11 +86,6 @@ tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 # The expert cache's read threads (`qwen4exp::expert_cache`): one pool for
 # the life of the cache instead of threads started per resolution.
 rayon = "1.12.0"
-# The dashboard's 7-day history (`serve::recorder`). `bundled` compiles
-# SQLite into the binary, so no system library or version is assumed.
-# `fallible_uint` reads and writes `u64` columns (ids, counts, unix ms) as
-# SQLite's i64, refusing a value out of range instead of wrapping it.
-rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 # Vulkan (Borealis on Apple GPUs under Aurora Linux): `src/vulkan.rs` is
 # mounted as `crate::metal`. `ash` is the thin binding; it loads the system's
 # Vulkan loader at run time. The kernels are built by `crates/lily-shaders`
@@ -93,6 +94,11 @@ ash = { version = "0.38", features = ["loaded"] }
 # Pre-compiled SPIR-V table kept out of `liblily` so Rust edits do not re-embed
 # 94 MB of shader bytes and shader edits stay isolated to per-shader rebuilds.
 lily-shaders = { path = "crates/lily-shaders" }
+# Apple Neural Engine runtime and HWX compiler kept out of `liblily` so edits
+# to `lily` do not recompile ~9.2k LOC of ANE compiler/runtime code.
+lily-ane = { path = "crates/lily-ane" }
+# Static GGUF I-quantization lookup tables kept out of `liblily`.
+lily-gguf-tables = { path = "crates/lily-gguf-tables" }
 # Stop-signal handling (`pthread_sigmask`/`sigwait`), `getpwuid_r`, `statvfs`,
 # `posix_fadvise`, `setpriority`, and `mmap` helpers.
 libc = "0.2.189"

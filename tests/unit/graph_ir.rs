@@ -1051,12 +1051,12 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
         serde_json::to_vec(&json!({ "model_type": "custom_unseen_mlx" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(crate::serve::needs_auto_wire(unknown_dir.path()));
+    assert!(crate::registry::needs_auto_wire(unknown_dir.path()));
     fs::write(unknown_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
-    assert!(!crate::serve::needs_auto_wire(unknown_dir.path()));
+    assert!(!crate::registry::needs_auto_wire(unknown_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type(unknown_dir.path()).expect("type"),
+        crate::registry::checkpoint_model_type(unknown_dir.path()).expect("type"),
         crate::graph_ir::ARCH
     );
 
@@ -1068,16 +1068,16 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
         serde_json::to_vec(&json!({ "model_type": "qwen4_exp" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(!crate::serve::needs_auto_wire(builtin_dir.path()));
+    assert!(!crate::registry::needs_auto_wire(builtin_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type(builtin_dir.path()).expect("builtin"),
+        crate::registry::checkpoint_model_type(builtin_dir.path()).expect("builtin"),
         crate::graph_ir::ARCH
     );
     fs::write(builtin_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
-    assert!(!crate::serve::needs_auto_wire(builtin_dir.path()));
+    assert!(!crate::registry::needs_auto_wire(builtin_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type(builtin_dir.path()).expect("graph"),
+        crate::registry::checkpoint_model_type(builtin_dir.path()).expect("graph"),
         crate::graph_ir::ARCH
     );
 
@@ -1090,11 +1090,11 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
             serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
         )
         .expect("write config");
-        assert!(crate::serve::needs_auto_wire(dir.path()));
+        assert!(crate::registry::needs_auto_wire(dir.path()));
         fs::write(dir.path().join("lily-graph.json"), &spec_json).expect("write graph");
-        assert!(!crate::serve::needs_auto_wire(dir.path()));
+        assert!(!crate::registry::needs_auto_wire(dir.path()));
         assert_eq!(
-            crate::serve::checkpoint_model_type(dir.path()).expect("graph_ir"),
+            crate::registry::checkpoint_model_type(dir.path()).expect("graph_ir"),
             crate::graph_ir::ARCH
         );
     }
@@ -1107,12 +1107,12 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
         serde_json::to_vec(&json!({ "model_type": "muse-glimmer" })).expect("cfg"),
     )
     .expect("write config");
-    assert!(crate::serve::needs_auto_wire(gguf_only_dir.path()));
+    assert!(crate::registry::needs_auto_wire(gguf_only_dir.path()));
     fs::write(gguf_only_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
-    assert!(!crate::serve::needs_auto_wire(gguf_only_dir.path()));
+    assert!(!crate::registry::needs_auto_wire(gguf_only_dir.path()));
     assert_eq!(
-        crate::serve::checkpoint_model_type(gguf_only_dir.path())
+        crate::registry::checkpoint_model_type(gguf_only_dir.path())
             .expect("gguf-only dir"),
         crate::graph_ir::ARCH
     );
@@ -1128,8 +1128,8 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
             serde_json::to_vec(&json!({ "model_type": emb })).expect("cfg"),
         )
         .expect("write config");
-        assert!(!crate::serve::needs_auto_wire(dir.path()));
-        assert_eq!(crate::serve::checkpoint_model_type(dir.path()).expect("embed"), emb);
+        assert!(!crate::registry::needs_auto_wire(dir.path()));
+        assert_eq!(crate::registry::checkpoint_model_type(dir.path()).expect("embed"), emb);
     }
 
     // 6. Directory with lily-graph.json and no config.json -> graph_ir.
@@ -1137,7 +1137,7 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
     fs::write(bare_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");
     assert_eq!(
-        crate::serve::checkpoint_model_type(bare_dir.path()).expect("bare"),
+        crate::registry::checkpoint_model_type(bare_dir.path()).expect("bare"),
         crate::graph_ir::ARCH
     );
 }
@@ -1153,9 +1153,9 @@ fn graph_model_routes_direct_backends_and_preserves_pre_branch_spec_json() {
             serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
         )
         .expect("write config");
-        assert!(!crate::serve::needs_auto_wire(dir.path()));
+        assert!(!crate::registry::needs_auto_wire(dir.path()));
         assert_eq!(
-            crate::serve::checkpoint_model_type(dir.path()).expect("graph_ir"),
+            crate::registry::checkpoint_model_type(dir.path()).expect("graph_ir"),
             crate::graph_ir::ARCH
         );
     }
@@ -1222,9 +1222,9 @@ fn graph_model_routes_direct_backends_and_preserves_pre_branch_spec_json() {
         )
         .expect("write params");
         fs::write(dir.path().join("tekken.json"), b"{}").expect("write tekken");
-        assert!(!crate::serve::needs_auto_wire(dir.path()));
+        assert!(!crate::registry::needs_auto_wire(dir.path()));
         assert_eq!(
-            crate::serve::checkpoint_model_type(dir.path())
+            crate::registry::checkpoint_model_type(dir.path())
                 .expect("graph_ir mistral5"),
             crate::graph_ir::ARCH
         );
@@ -1400,7 +1400,7 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
     .expect("write lily-graph.json");
 
     assert_eq!(
-        crate::serve::checkpoint_model_type(dir.path()).expect("detect"),
+        crate::registry::checkpoint_model_type(dir.path()).expect("detect"),
         crate::graph_ir::ARCH
     );
 

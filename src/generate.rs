@@ -338,7 +338,7 @@ struct Speculation {
 /// The callback can ask to rotate sessions without terminating a partially
 /// accepted block. A real stop still takes effect on the exact token.
 #[derive(Default)]
-pub(crate) struct SpeculationTurn {
+pub struct SpeculationTurn {
     requested: Cell<bool>,
     continuation: Cell<Option<Speculation>>,
 }
@@ -348,13 +348,13 @@ impl SpeculationTurn {
     /// advances the prefix and invalidates the rest of the continuation,
     /// preserving whether they originated from the suffix-copy drafter
     /// (`Speculation::used_copy`).
-    pub(crate) fn into_proposals_with_copy(self) -> (Vec<u32>, bool) {
+    pub fn into_proposals_with_copy(self) -> (Vec<u32>, bool) {
         self.continuation
             .into_inner()
             .map_or_else(|| (Vec::new(), false), |s| (s.proposals, s.used_copy))
     }
 
-    pub(crate) fn yield_after_step(&self) {
+    pub fn yield_after_step(&self) {
         self.requested.set(true);
     }
 }
@@ -1029,7 +1029,7 @@ impl Generator {
     /// A rotating session also resumes its in-progress draft chain. The
     /// caller must restore that session's sampler before continuing it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resume_turn<M: LanguageModel>(
+    pub fn resume_turn<M: LanguageModel>(
         &self,
         ctx: &MetalContext,
         model: &M,

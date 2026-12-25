@@ -1530,8 +1530,8 @@ impl GlimmerGraphExec {
         };
         if let Some(limit) = limit {
             let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+                crate::engine::memory::CHECKPOINTS_PER_SESSION
+                    + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
             );
             let base_session =
                 model.session_cost(0, checkpoints.saturating_mul(model.window));

@@ -1,0 +1,42 @@
+[package]
+name = "lily-serve"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0"
+publish = false
+description = "OpenAI-compatible HTTP server, dashboard, session cache, and CLI for lily"
+
+[lib]
+name = "lily_serve"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lily"
+path = "src/main.rs"
+
+[[bin]]
+name = "lily-render-chat"
+path = "src/bin/lily-render-chat.rs"
+
+[dependencies]
+lily = { path = "../.." }
+anyhow = { version = "1.0.102", features = ["backtrace"] }
+bytemuck = { version = "1.25.0", features = ["extern_crate_alloc"] }
+clap = { version = "4.5.7", features = ["derive"] }
+half = { version = "2.7.1", features = ["bytemuck"] }
+libc = "0.2.189"
+png = { version = "0.18.1", default-features = false }
+rayon = "1.12.0"
+# The dashboard's 7-day history (`recorder`). `bundled` compiles
+# SQLite into the binary, so no system library or version is assumed.
+# `fallible_uint` reads and writes `u64` columns (ids, counts, unix ms) as
+# SQLite's i64, refusing a value out of range instead of wrapping it.
+rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
+
+[dev-dependencies]
+minijinja = { version = "2.5", features = ["loader", "json", "preserve_order", "loop_controls"] }
+rand = { version = "0.8.5", features = ["small_rng"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }

@@ -26,6 +26,77 @@ use minijinja::{Environment, Error as JinjaError, ErrorKind as JinjaErrorKind};
 
 use crate::chat::{Conversation, Role};
 
+/// The tool-call syntax a model writes between `<tool_call>` and
+/// `</tool_call>`, chosen by its tokenizer ([`Tokenizer::tool_grammar`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolGrammar {
+    /// Qwen3.8's `<function=name><parameter=key>...`.
+    #[default]
+    Qwen,
+    /// GLM's `name<arg_key>k</arg_key><arg_value>v</arg_value>...`.
+    Glm,
+    /// DeepSeek V4's DSML: a `<｜DSML｜tool_calls>` block of `invoke`s.
+    Dsml,
+    /// Gemma 4's `call:name{key:value,...}` between `<|tool_call>` and
+    /// `<tool_call|>`, strings quoted by `<|"|>`,
+    /// its reasoning in `<|channel>thought\n...<channel|>`.
+    Gemma,
+    /// Inkling 2's `<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>`.
+    Inkling2,
+    /// Muse Glimmer addresses each message to a recipient and uses ATEM calls.
+    Glimmer,
+    /// Tekken v15 repeats the opener for parallel calls, then ends the turn.
+    Mistral5,
+}
+
+impl ToolGrammar {
+    /// The text that opens and closes a tool-call block.
+    pub fn markers(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Qwen | Self::Glm => ("<tool_call>", "</tool_call>"),
+            Self::Glimmer => ("<atem:function_calls>", "</atem:function_calls>"),
+            Self::Dsml => ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
+            Self::Gemma => ("<|tool_call>", "<tool_call|>"),
+            Self::Mistral5 => ("[TOOL_CALLS]", "</s>"),
+            Self::Inkling2 => ("<|message_model|><|content_xml|>", "<|end_message|>"),
+        }
+    }
+
+    /// The marker that ends the reasoning block.
+    pub fn think_end(self) -> &'static str {
+        match self {
+            Self::Mistral5 => "[/THINK]",
+            Self::Gemma => "<channel|>",
+            Self::Inkling2 => "<|end_message|>",
+            Self::Glimmer => "<|eom|>",
+            _ => "</think>",
+        }
+    }
+
+    /// What the model writes to open its reasoning when the prompt does not
+    /// (Gemma's generation prompt with thinking on ends at the turn header).
+    pub fn think_open(self) -> Option<&'static str> {
+        match self {
+            Self::Mistral5 => Some("[THINK]"),
+            Self::Gemma => Some("<|channel>thought"),
+            Self::Inkling2 => Some("<|message_model|><|content_thinking|>"),
+            _ => None,
+        }
+    }
+}
+
+/// A reasoning effort as the chat template knows it: `low`, `medium` or
+/// `xhigh` (`high` and `max` are `xhigh`); `None` for anything else. The
+/// one mapping for requests and the runtime setting.
+pub fn template_effort(value: &str) -> Option<&'static str> {
+    match value {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 /// Whether the generation prompt opens a reasoning block for the model to
 /// continue inside, or closes an empty one so the model answers directly.
 ///
@@ -103,7 +174,7 @@ pub struct Tokenizer {
     /// (`preserve_thinking`) keep every block themselves.
     legacy_nothink_rewrite: bool,
     /// The syntax of the model's tool calls (GLM's for a GGUF tokenizer).
-    tool_grammar: crate::serve::tools::ToolGrammar,
+    tool_grammar: ToolGrammar,
     /// The template's `bos_token` (Gemma's starts the prompt with it).
     bos_token: Option<String>,
     /// Whether the chat template's `reasoning_effort` enum uses `'high'`
@@ -161,7 +232,7 @@ impl Tokenizer {
                 &serde_json::json!({"eos_token":"</s>"}),
                 crate::mistral5::tokenizer::TEMPLATE.to_owned(),
             )?;
-            tokenizer.tool_grammar = crate::serve::tools::ToolGrammar::Mistral5;
+            tokenizer.tool_grammar = ToolGrammar::Mistral5;
             return Ok(tokenizer);
         }
         let config: serde_json::Value =
@@ -210,7 +281,7 @@ impl Tokenizer {
             let mut t = Self::new(inner, &config, template)?;
             t.add_stop_tokens(&[cfg.eos, cfg.pad]);
             t.legacy_nothink_rewrite = false;
-            t.tool_grammar = crate::serve::tools::ToolGrammar::Inkling2;
+            t.tool_grammar = ToolGrammar::Inkling2;
             return Ok(t);
         }
         let mut t = Self::new(inner, &config, template)?;
@@ -226,12 +297,12 @@ impl Tokenizer {
                     t.add_stop_tokens(&[id]);
                 }
                 t.legacy_nothink_rewrite = false;
-                t.tool_grammar = crate::serve::tools::ToolGrammar::Gemma;
+                t.tool_grammar = ToolGrammar::Gemma;
                 t.bos_token = Some("<bos>".to_string());
             }
             Some(crate::glm53::config::ARCH | "glm5_next") => {
                 t.legacy_nothink_rewrite = false;
-                t.tool_grammar = crate::serve::tools::ToolGrammar::Glm;
+                t.tool_grammar = ToolGrammar::Glm;
             }
             Some(crate::deepseek4::config::ARCH | "deepseek_v4") => {
                 if let Some(id) = t.inner.token_to_id("<｜User｜>") {
@@ -243,7 +314,7 @@ impl Tokenizer {
                     t.bos_token = Some("<｜begin▁of▁sentence｜>".to_string());
                 }
                 t.legacy_nothink_rewrite = false;
-                t.tool_grammar = crate::serve::tools::ToolGrammar::Dsml;
+                t.tool_grammar = ToolGrammar::Dsml;
             }
             _ => {}
         }
@@ -300,7 +371,7 @@ impl Tokenizer {
             let mut t = Self::new(inner, &serde_json::Value::Null, template)?;
             t.add_stop_tokens(&STOPS);
             t.legacy_nothink_rewrite = false;
-            t.tool_grammar = crate::serve::tools::ToolGrammar::Glimmer;
+            t.tool_grammar = ToolGrammar::Glimmer;
             t.bos_token = Some("<|begin_of_text|>".into());
             return Ok(t);
         }
@@ -314,7 +385,7 @@ impl Tokenizer {
                 Self::new(inner, &serde_json::Value::Null, gt::chat_template(&g)?)?;
             t.add_stop_tokens(&gt::stop_ids(&g)?);
             t.legacy_nothink_rewrite = false;
-            t.tool_grammar = crate::serve::tools::ToolGrammar::Gemma;
+            t.tool_grammar = ToolGrammar::Gemma;
             t.bos_token = Some("<bos>".to_string());
             return Ok(t);
         }
@@ -330,7 +401,7 @@ impl Tokenizer {
                 Self::new(inner, &serde_json::Value::Null, it::chat_template(&g)?)?;
             t.add_stop_tokens(&it::stop_ids(&g)?);
             t.legacy_nothink_rewrite = false;
-            t.tool_grammar = crate::serve::tools::ToolGrammar::Inkling2;
+            t.tool_grammar = ToolGrammar::Inkling2;
             return Ok(t);
         }
         let deepseek = g.architecture()? == crate::deepseek4::config::ARCH;
@@ -350,10 +421,10 @@ impl Tokenizer {
         let mut t = Self::new(inner, &serde_json::Value::Null, template)?;
         if deepseek {
             t.add_stop_tokens(&crate::deepseek4::tokenizer::stop_ids(&g)?);
-            t.tool_grammar = crate::serve::tools::ToolGrammar::Dsml;
+            t.tool_grammar = ToolGrammar::Dsml;
         } else {
             t.add_stop_tokens(&crate::glm53::tokenizer::stop_ids(&g)?);
-            t.tool_grammar = crate::serve::tools::ToolGrammar::Glm;
+            t.tool_grammar = ToolGrammar::Glm;
         }
         t.legacy_nothink_rewrite = false;
         Ok(t)
@@ -375,7 +446,7 @@ impl Tokenizer {
 
     /// The tokenizer from its parts: the loaded `tokenizer.json`, the parsed
     /// `tokenizer_config.json` (`Null` when absent) and the template source.
-    pub(crate) fn new(
+    pub fn new(
         inner: tokenizers::Tokenizer,
         config: &serde_json::Value,
         template: String,
@@ -657,7 +728,7 @@ impl Tokenizer {
         // `is undefined` defaults apply otherwise.
         let mut extra = serde_json::Map::new();
         // Meta has no off setting. Use its minimum effort for these requests.
-        if self.tool_grammar == crate::serve::tools::ToolGrammar::Glimmer
+        if self.tool_grammar == ToolGrammar::Glimmer
             && !chat.enable_thinking
         {
             extra.insert("reasoning_effort".into(), serde_json::json!("low"));
@@ -687,7 +758,7 @@ impl Tokenizer {
     }
 
     /// The syntax the model writes tool calls in.
-    pub fn tool_grammar(&self) -> crate::serve::tools::ToolGrammar {
+    pub fn tool_grammar(&self) -> ToolGrammar {
         self.tool_grammar
     }
 
@@ -696,7 +767,7 @@ impl Tokenizer {
     /// accepts `low`/`medium`/`xhigh` (`high` -> `xhigh`); Qwen4 accepts
     /// `low`/`high`/`xhigh` (`medium` -> `high`, `high` -> `high`).
     pub fn template_effort(&self, value: &str) -> Option<&'static str> {
-        if self.tool_grammar == crate::serve::tools::ToolGrammar::Glimmer
+        if self.tool_grammar == ToolGrammar::Glimmer
             && value == "high"
         {
             return Some("high");
@@ -709,7 +780,7 @@ impl Tokenizer {
                 _ => None,
             }
         } else {
-            crate::serve::api::template_effort(value)
+            template_effort(value)
         }
     }
 

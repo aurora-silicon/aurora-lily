@@ -52,7 +52,7 @@ pub fn tiktoken_to_tokenizer_json(
                 line
             );
         };
-        let bytes = crate::serve::data_uri::decode_base64(b64).with_context(|| {
+        let bytes = crate::base64::decode_base64(b64).with_context(|| {
             format!("tiktoken.model line {}: invalid base64 token", lineno + 1)
         })?;
         ensure!(

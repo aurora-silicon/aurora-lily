@@ -6,7 +6,7 @@ use anyhow::Result;
 /// Transfer ownership of the whole sampler at rest. This avoids copying a
 /// vocabulary-sized histogram twice per turn. A fresh request resets whichever
 /// sampler is in the engine, and a resumed request gets its own sampler back.
-pub(crate) fn swap_session_sampler<T>(
+pub fn swap_session_sampler<T>(
     engine: &mut T,
     slots: &mut [T],
     from: CountsSlot,
@@ -37,15 +37,15 @@ pub(crate) fn swap_session_sampler<T>(
 /// the full lifetime cost of each active session, so later cache growth cannot
 /// strand a request already streaming to a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Schedule {
-    pub(crate) max_active: usize,
-    pub(crate) rr_reserve: Option<usize>,
+pub struct Schedule {
+    pub max_active: usize,
+    pub rr_reserve: Option<usize>,
 }
 
 impl Schedule {
     /// Only prepare sampler slots on an explicit opt-in for an unfitted
     /// model without GPU row batching. The budget may lower this cap.
-    pub(crate) fn rr_slots(
+    pub fn rr_slots(
         requested: usize,
         gpu_rows: usize,
         opt_in: Option<&str>,
@@ -55,7 +55,7 @@ impl Schedule {
             .then_some(requested.min(DEFAULT_MAX_BATCH))
     }
 
-    pub(crate) fn new(
+    pub fn new(
         requested: usize,
         gpu_rows: usize,
         rr_reserve: Option<usize>,
@@ -74,11 +74,11 @@ impl Schedule {
 }
 /// Requests decoding together when `--max-batch` is not given (and the
 /// configuration batches at all).
-pub(crate) const DEFAULT_MAX_BATCH: usize = 4;
+pub const DEFAULT_MAX_BATCH: usize = 4;
 
 /// Allocation is a startup operation. Shrinking never allocates or recreates
 /// a retained sampler.
-pub(crate) fn resize_slots<T>(
+pub fn resize_slots<T>(
     slots: &mut Vec<T>,
     count: usize,
     mut create: impl FnMut() -> Result<T>,

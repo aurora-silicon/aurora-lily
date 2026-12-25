@@ -14,7 +14,7 @@ pub mod ngram;
 pub(crate) mod prefill;
 pub(crate) mod proposals;
 pub(crate) mod rows;
-pub(crate) mod scheduling;
+pub mod scheduling;
 pub mod sidecar;
 #[cfg(target_os = "linux")]
 mod tune;
@@ -1020,7 +1020,7 @@ pub trait MemoryPolicy: ModelState {
     }
 
     /// What the session store keeps free for the session a request holds
-    /// ([`crate::serve::session::SessionStore::with_acquire_reserve`]): the
+    /// (`lily_serve::session::SessionStore::with_acquire_reserve`): the
     /// most that session takes on its way to the fitted context under
     /// `--memory-limit-gb`, for a load that fits one session and serves one
     /// request at a time (`max_batch_rows` 0); `None` otherwise.

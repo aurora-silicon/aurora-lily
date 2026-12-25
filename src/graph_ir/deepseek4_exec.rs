@@ -2270,8 +2270,8 @@ impl Ds4GraphExec {
     pub(crate) fn rotation_reserve(&self, max_seq: usize) -> usize {
         self.rotation_reserve_with_checkpoints(
             max_seq,
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         )
     }
 

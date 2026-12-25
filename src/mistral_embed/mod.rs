@@ -8,7 +8,6 @@ pub mod config;
 pub mod model;
 pub mod preprocess;
 pub mod reference;
-pub mod serve;
 pub mod tokenizer;
 
 pub use config::{Config, MODEL_TYPE, PreprocessDefaults, TransformKind};

@@ -14,7 +14,7 @@ use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
 use lily::metal::profile::{self, PassProfile};
 use lily::metal::{EncodedPass, PendingPass, host_secs};
-use lily::serve::checkpoint_model_type;
+use lily::registry::checkpoint_model_type;
 
 #[derive(Parser)]
 #[command(name = "lily-bench", about = "In-process production generation benchmark")]
@@ -283,7 +283,7 @@ fn run() -> Result<()> {
     };
     let _activity = lily::activity::Activity::begin("lily-bench");
     if let Some(ref url) = cli.auto_wire {
-        if lily::serve::needs_auto_wire(&cli.model) {
+        if lily::registry::needs_auto_wire(&cli.model) {
             let api_key = std::env::var("LILY_WIRE_API_KEY").ok();
             let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(url.clone())
                 .with_model(cli.auto_wire_model.clone())
@@ -317,7 +317,7 @@ fn run() -> Result<()> {
     let params = if cli.sample {
         SamplingParams {
             seed: cli.seed,
-            ..lily::serve::sampling_defaults(&cli.model, &Default::default())?
+            ..lily::registry::sampling_defaults(&cli.model, &Default::default())?
         }
     } else {
         SamplingParams::greedy()

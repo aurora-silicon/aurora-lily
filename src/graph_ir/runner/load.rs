@@ -1097,8 +1097,8 @@ impl LoadedGraph {
             let ane = self.ane_non_vulkan_bytes();
             let allocated = before + scratch + ane;
             let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+                crate::engine::memory::CHECKPOINTS_PER_SESSION
+                    + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
             );
             let context = self.fit_context(limit, allocated as u64, checkpoints)?;
             let ane_note = if ane > 0 {
