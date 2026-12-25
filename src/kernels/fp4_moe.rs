@@ -31,13 +31,14 @@ pub const fn fp4_plan_words(max_tiles: usize) -> usize {
 }
 
 /// Returns whether `LILY_FP4_MOE_SINGLE_PASS` enables single-pass FP4 MoE
-/// verify dispatch (default ON; `0` / `false` / `no` disables for A/B tests).
+/// verify dispatch (default OFF; `1` / `true` / `yes` opts in until full-model
+/// cold-DRAM A/B benchmarks validate a net win).
 pub fn fp4_single_pass_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("LILY_FP4_MOE_SINGLE_PASS").ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
+            Some("1") | Some("true") | Some("yes")
         )
     })
 }
@@ -330,6 +331,12 @@ pub fn dispatch_nvfp4_ggml_gate_up(
         plan.numel() >= fp4_plan_words(max_tiles),
         "fp4_nvfp4_ggml_gate_up plan buffer too small"
     );
+    if let Some(os) = outer_scales {
+        ensure!(
+            os.dtype() == DType::F32,
+            "fp4_nvfp4_ggml_gate_up outer_scales expects F32"
+        );
+    }
     let has_outer = outer_scales.is_some();
     let scales_binding = outer_scales.unwrap_or(x).binding();
     let pipeline = ctx.pipeline("fp4_nvfp4_ggml_gate_up", "", MslVersion::V3_1)?;
@@ -389,6 +396,12 @@ pub fn dispatch_nvfp4_ggml_down(
         plan.numel() >= fp4_plan_words(max_tiles),
         "fp4_nvfp4_ggml_down plan buffer too small"
     );
+    if let Some(os) = outer_scales {
+        ensure!(
+            os.dtype() == DType::F32,
+            "fp4_nvfp4_ggml_down outer_scales expects F32"
+        );
+    }
     let has_outer = outer_scales.is_some();
     let scales_binding = outer_scales.unwrap_or(x).binding();
     let pipeline = ctx.pipeline("fp4_nvfp4_ggml_down", "", MslVersion::V3_1)?;
