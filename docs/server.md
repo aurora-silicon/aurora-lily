@@ -28,8 +28,9 @@ A `gemma-embedding2` checkpoint (with `--mmproj` for images, audio and video;
 [embeddinggemma2.md](embeddinggemma2.md)) or a `mistral_contrastive` checkpoint
 (Mistral-Multimodal-Embed-1B for text, images and video;
 [mistral-embed.md](mistral-embed.md)) serves `POST /v1/embeddings` in place of
-the chat routes. The rest of this section is about the chat models, which
-ignore `--mmproj`.
+the chat routes. The rest of this section is about the chat models (which also
+accept `--mmproj` when a companion vision/audio GGUF is supported, such as on
+Gemma 4, Qwen4-35B-A3B, and Inkling 2).
 
 `POST /v1/chat/completions` (streaming or not), `POST /v1/completions`,
 `GET /v1/models` and `GET /health`, with tools, `reasoning_content` and
@@ -135,134 +136,64 @@ the app's own routes survive a reload. Anything else (a client probing
 as before the dashboard.
 
 The history lives in a SQLite database, `--stats-db <path>` (an absolute
-path; default `~/Library/Application Support/lily/lily.sqlite`, no `~`
-expansion): one row of numbers per finished request (counts, durations,
-rates, never text or tokens), per-minute rollups, machine load and the cache
-tiers, all kept 7 days and an hour. A directory lily creates for it is
-`0700`, the database and its WAL files `0600`. A recorder thread of its own
-opens and writes it, so the start never waits on SQLite: an open that fails
-is retried (1 s, 2 s, 5 s, then every 30 s) while `/v1/lily/status` says
-`recorder.state: "opening"` with the error. The engine only offers each row
-to a bounded channel; a full one drops the row (counted as
-`recorder.dropped_rows`, as are rows of a batch that failed twice). A file
-that is not a database or is corrupt is renamed to
-`<path>.corrupt-<unix seconds>` and a fresh one started; a database written
-by a newer lily is left untouched and the history stays off
-(`state: "failed"`). On shutdown the recorder gets up to 2 s to write what
-it holds and checkpoint the WAL. `--stats-db off` records nothing: the
-history routes answer 503 and the per-session figures cover the last 1 024
-requests. The design is [dashboard.md](dashboard.md).
+path; default `$XDG_STATE_HOME/lily/lily.sqlite`, i.e.
+`~/.local/state/lily/lily.sqlite`, no `~` expansion): one row of numbers per
+finished request (counts, durations, rates, never text or tokens), per-minute
+rollups, machine load and the cache tiers, all kept 7 days and an hour. A
+directory lily creates for it is `0700`, the database and its WAL files
+`0600`. A recorder thread of its own opens and writes it, so the start never
+waits on SQLite: an open that fails is retried (1 s, 2 s, 5 s, then every
+30 s) while `/v1/lily/status` says `recorder.state: "opening"` with the error.
+The engine only offers each row to a bounded channel; a full one drops the row
+(counted as `recorder.dropped_rows`, as are rows of a batch that failed
+twice). A file that is not a database or is corrupt is renamed to
+`<path>.corrupt-<unix seconds>` and a fresh one started; a database written by
+a newer lily is left untouched and the history stays off (`state: "failed"`).
+On shutdown the recorder gets up to 2 s to write what it holds and checkpoint
+the WAL. `--stats-db off` records nothing: the history routes answer 503 and
+the per-session figures cover the last 1 024 requests. The design is
+[dashboard.md](dashboard.md).
 
 ### Machine power, GPU and temperatures
 
 `--machine-stats on|off` (default `on`, restart-only, listed read-only in the
-Settings view) runs a sampler thread of its own, at the utility quality of
-service, over the `macmon` crate (IOReport and the SMC, no root): system, CPU,
-GPU and ANE power, the GPU's activity and frequency and the CPU and GPU
-temperatures. The thread creates the sampler (about 0.7 s), never while the
-server starts, and takes a reading 2 s after the previous one while a request
-is running or a dashboard request came in within the last 10 s, 30 s after it
-otherwise, so the history has idle samples too. lily does the waiting itself
-(`macmon` is asked for no window after the first, so it measures exactly the
-time since its last call): the wait is cut short when the page opens (a
-dashboard request after the page was closed) and when the engine starts work
-(a request taken on, a reload, a recovery after a GPU fault), and ends at once
-at shutdown, so a page opened or a request arriving in the middle of an idle
-wait gets a fresh reading immediately. Nothing polls in between: the engine
-pays a fence and a relaxed load per request, and a lock and a notify only when
-it finds the sampler in an idle wait.
+Settings view) controls the machine-sensor sampler thread (`src/serve/machine.rs`).
+On Aurora Linux there is currently no hardware sensor source exposing per-rail
+CPU/GPU/ANE power and GPU activity/frequency together (`LinuxSensors`): with
+`--machine-stats on`, the sampler logs that once at startup, sets
+`machine.sampler` to `"failed"`, and stops its thread, leaving
+`machine.power`, `gpu_active`, `gpu_freq_mhz`, and `temp_c` as `null` in
+`/v1/lily/status` and in history buckets. Pass `--machine-stats off` to skip
+starting the sampler thread (`machine.sampler: "off"`).
 
-**Idle wake-ups.** How often lily's own threads wake, by state (the engine's
+CPU load, RAM, swap, process RSS, and memory pressure are probed directly by
+lily (`src/stats.rs`) and continue working regardless of `--machine-stats`.
+
+**Idle wake-ups.** How often the recorder thread wakes, by state (the engine's
 own idle timers, the pin's hold and the disk tier's write-ahead, are not the
 dashboard's and are unchanged):
 
-| state | sampler (`lily-machine`) | recorder (`lily-recorder`) |
-|---|---|---|
-| engine unloaded, no page within 10 s | every 30 s | every 60 s (and at the hour, to prune) |
-| engine loaded and idle, no page | every 30 s | every 10 s |
-| page open (a dashboard request within 10 s) | every 2 s | every 10 s |
-| a request running, a load, a reload, a recovery | every 2 s | every 10 s |
-| `--machine-stats off` | no thread | as above, the sampler's column never short |
-| `--stats-db off` | as above | no thread |
+| state | recorder (`lily-recorder`) |
+|---|---|
+| engine unloaded, no page within 10 s | every 60 s (and at the hour, to prune) |
+| engine loaded and idle, no page | every 10 s |
+| page open (a dashboard request within 10 s) | every 10 s |
+| a request running, a load, a reload, a recovery | every 10 s |
+| `--stats-db off` | no thread |
 
 The recorder's 60 s cadence holds while the engine is unloaded after a load
-with no request open, no dashboard request came within 10 s and the sampler is
-not at its 2 s cadence. It blocks on its channel until the next sample is
-due, so a request's row and a settings change still arrive at once, and a row
-that finds lily busy again brings the next sample forward; the minute rows
-aggregate whatever samples a minute got, so the history stays complete. A page
-or a request that starts during the recorder's 60 s wait is sampled at its
-end, at most a minute late (the sampler's power readings are not delayed).
-
-`/v1/lily/status` shows the latest reading as `machine.power`, `gpu_active`,
-`gpu_freq_mhz` and `temp_c` while it is younger than three waits (6 s, or 90 s
-after an idle one) and `null` otherwise. `machine.power.sys_w` is `null` when
-the SMC does not report the system's power: macmon then gives 0, or exactly
-the sum of the parts (it never reports less, so a sum means the SMC read below
-them). The parts are still shown. `machine.sampler` is `ok` (the thread
-runs; the figures can be `null` until the first fresh reading), `off`
-(`--machine-stats off`: no thread) or `failed` (it could not start, or stopped
-after repeated errors).
-
-`machine.power.lily` is lily's own share of that power, **an estimate**:
-`{ w, cpu_w, gpu_w }` in watts, `w` being the sum. `cpu_w` is the change of
-lily's CPU energy over the reading's window (the kernel's per-process account,
-`proc_pid_rusage` `ri_energy_nj`, both core clusters), `gpu_w` the reading's
-GPU power times lily's GPU busy time (its command buffers' spans from Metal's
-commit feedback) over the GPU's active time in the window, at most all of it.
-The ANE, DRAM and the rest of the SoC are not attributed, so `w` stays below
-what lily costs the machine, by a lot while decoding (DRAM). It is `null`
-when it cannot be told for a reading (a counter call failed, a counter went
-back, a value out of range); the rest of the reading is shown regardless.
-The dashboard labels it "lily CPU+GPU (est.)"; dashboard.md § 6 has the
-method and its limits.
-
-`machine.power.rest_w` is the system power the parts do not account for:
-`sys_w` minus CPU, GPU and ANE (never below 0, `null` with `sys_w`). It is
-memory, fabric, display, storage, board and conversion losses, measured only
-as a whole. While lily decoded on 2026-10-15 (macOS 26.6) it was about half
-the system's power, the memory side about 40 W of it; macOS 27 gives no split
-of it, so it is attributed to no one (dashboard.md § 6).
-
-A reading that fails, is not finite, or is out of range (a power or the system
-power above 1 000 W, a frequency above 10 000 MHz, a temperature outside
--20 to 150 °C) is skipped and counted, and one good reading resets the count;
-the first skip and every 100th are logged. Five failures in a row, a panic, or
-a sampler that cannot be created (IOReport refuses where a sandbox blocks it)
-log `machine: <what> failed: <cause>; the dashboard shows no power, ...` once;
-the sampler is then `failed`, its thread ends and the figures stay `null`;
-nothing else is affected, and a restart tries again. A Rust panic in the
-sampler is caught; a crash inside `macmon`'s FFI (a NULL CoreFoundation object
-dereferenced) would end the whole process, which a subprocess probe would
-prevent (a `TODO(dashboard)` in `src/serve/machine.rs`; the owner's decision).
-CPU load, memory, swap and pressure are lily's own probes and do not depend on
-the sampler.
-
-The recorder keeps each window in the `machine` table, spread over the
-minutes it overlaps: per minute the system power's least, time-weighted mean
-and most, the GPU's power, activity and frequency, the hottest temperatures,
-`power_covered_ms` (the milliseconds of the minute the windows covered, never
-more than 60 000) and `sys_covered_ms` (of those, the ones that had a system
-power). The history's power series are those means weighted by the covered
-time, and the summary's **energy is the sum over minutes of mean system power
-times the time that had a system power**: a minute the sampler did not cover (it
-was off or failed, lily was not running, a stall) or that had no system power
-adds nothing and is never filled in, so `summary.energy_wh` is what the machine
-used while it was being measured, not an extrapolation over the range, and
-`power_avg_w` is the mean over the same time. Both are `null` while no minute
-has a system power. lily's own estimated power is kept the same way, one
-series with a coverage of its own (`lily_w_mean`, `lily_covered_ms`): the
-buckets' `lily_power_w` and the summary's `lily_energy_wh`, `null` where no
-reading had a figure. The database is at schema 3 (`power_covered_ms`,
-`sys_covered_ms` and the temperature columns are added to a v1 database, the
-two lily columns to a v1 or v2 one, when it is opened). A lily from before
-schema 3 refuses a v3 database as newer and runs with history off (the file
-untouched): rolling the service back to such a binary stops the history until
-a schema-3 lily runs again.
+with no request open and no dashboard request came within 10 s. It blocks on
+its channel until the next sample is due, so a request's row and a settings
+change still arrive at once, and a row that finds lily busy again brings the
+next sample forward; the minute rows aggregate whatever samples a minute got,
+so the history stays complete. The database is at schema 3 (power coverage and
+temperature columns remain in the schema so history stays forward-compatible
+when a Linux sensor source is wired in). A lily from before schema 3 refuses a
+v3 database as newer and runs with history off (leaving the file untouched).
 
 ### Runtime settings
 
-Seventeen settings change without a restart, from the dashboard's Settings
+Eighteen settings change without a restart, from the dashboard's Settings
 view or its routes; every other flag is shown read-only.
 
 | settings | a change applies |
@@ -478,8 +409,11 @@ The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 | | default | otherwise |
 |---|---|---|
 | `--kv-cache` | `q8`: 8-bit attention K/V caches (q8_0), 18 304 bytes per token of context (Inkling 2 also defaults to `q8` on GPUs without matrix units, `17/32` of F16) | `q4`: affine 4-bit block-32 K/V caches (`q4_gs32`, 20 bytes per 32 values = `0.625 B/val`, 1.7x smaller than `q8` and 3.2x smaller than `bf16`, shared across Qwen4 and generic GraphIR full-attention models such as Qwen3.5/3.6 and wired checkpoints; rejected on Inkling 2, ignored by specialized non-`KvCache` backends such as Gemma 4, Glimmer, Mistral 5, GLM 5.3, and DeepSeek V4); `nvfp4`: block-16 E2M1 K/V caches; `bf16`: the model's precision, 30 784 bytes per token (F16 on Inkling 2) |
+| `--cached-states` | `int8`: block-32 INT8 codes + BF16 scales for cached GDN recurrent-state checkpoints (~3.76x smaller than FP32; overridden by `LILY_CACHED_STATES`) | `exact`: uncompressed FP32 recurrent-state checkpoints |
 | `--cache-bytes` | what the working set leaves after the weights and 8 GiB of headroom, at least 5 GiB with q8 (8 GiB with bf16, about the same context) | any size with q8; with bf16 at least 8 GiB, or the server refuses to start |
 | `--max-batch` | 4 | 1 serves one request at a time |
+| `--pin-weights` / `--pin-hold` | `auto` / `1m`: sets Vulkan buffer memory priority to `1.0` (`VK_EXT_pageable_device_local_memory`) while requests are active, resetting to `0.5` after `--pin-hold` or under memory pressure | `always` pins whenever below the limit; `off` disables pinning (recommended on large GGUF loads where weights are read-only page-cache mappings) |
+| `--repack-q8` / `--repack-q4k` | off (`LILY_REPACK_Q8=1` / `LILY_REPACK_Q4K=1`) | repacks `Q8_0` or `Q4_K` projections into `16×32` NAX tiles at load time on matrix-unit GPUs for coalesced `U32x4` loads |
 
 q8 runs at the same speed as bf16, at a teacher-forced KL of about 2e-3 to
 4e-3 against it (see [architecture.md](architecture.md), "The 8-bit K/V
