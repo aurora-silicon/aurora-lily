@@ -95,6 +95,19 @@ fn the_published_layout_validates() {
     check("good", &t).unwrap();
 }
 
+/// The same tables with every tensor's four dimensions written out, as
+/// llama.cpp's writer does since its #31845.
+#[test]
+fn tables_with_four_dimensions_validate() {
+    let c = Config::deepseek4_flash();
+    let pad = |mut t: Vec<(String, Vec<u64>, GgmlType)>| {
+        t.iter_mut().for_each(|e| e.1.resize(4, 1));
+        t
+    };
+    check("four-dims", &pad(table(&c))).unwrap();
+    check_dspark("dspark-four-dims", &pad(dspark_table(&c, &dspark_meta()))).unwrap();
+}
+
 #[test]
 fn wrong_tables_are_refused() {
     let c = Config::deepseek4_flash();
@@ -197,6 +210,11 @@ fn the_published_dspark_layout_validates() {
         .sum();
     assert_eq!(bytes, 5_989_108_652);
     check_dspark("dspark-good", &t).unwrap();
+    // The confidence head's single row may be written out.
+    let mut two = t.clone();
+    let e = two.iter_mut().find(|e| e.0.ends_with("confidence_head.proj.weight"));
+    e.unwrap().1.push(1);
+    check_dspark("dspark-one-row", &two).unwrap();
 }
 
 /// Short vectors, a wrong stage or expert layout, mixed fused types and
@@ -235,7 +253,7 @@ fn wrong_dspark_tables_are_refused() {
         ),
         (
             "rank",
-            edit("mtp.0.attn_q_a_norm.weight", &|e| e.1 = vec![1024, 1]),
+            edit("mtp.0.attn_q_a_norm.weight", &|e| e.1 = vec![1, 1024]),
             "dimensions",
         ),
         ("router", edit("mtp.0.ffn_gate_inp.weight", &|e| e.2 = GgmlType::F16), "F16"),

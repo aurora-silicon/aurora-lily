@@ -128,7 +128,7 @@ pub fn target(cfg: &Config) -> Vec<Expect> {
 
         if i > 0 {
             if swa {
-                // Mainline / ggml-org stores [h] (1D) or [h, 1] (2D). Handled in validate.
+                // Mainline / ggml-org stores [h] or [h, 1]; both read as [h].
                 out.push(req(n("attn_res_query.weight"), &[h], F32_ONLY));
             } else {
                 out.push(req(n("attn_res_query.weight"), &[h, 3], F32_ONLY));
@@ -202,13 +202,8 @@ pub fn validate(gguf: &Gguf, cfg: &Config) -> Result<()> {
             ensure!(exp.optional, "missing required tensor {}", exp.name);
             continue;
         };
-        // Allow trailing singleton dim (e.g. [h, 1] vs [h] for SWA attn_res_query).
-        let dims_match = info.dims == exp.dims
-            || (info.dims.len() == exp.dims.len() + 1
-                && info.dims[..exp.dims.len()] == exp.dims[..]
-                && *info.dims.last().unwrap_or(&0) == 1);
         ensure!(
-            dims_match,
+            info.dims == exp.dims,
             "tensor {}: expected dims {:?}, got {:?}",
             exp.name,
             exp.dims,
