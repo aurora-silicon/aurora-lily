@@ -134,7 +134,7 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   runs over 8 rows widen the weights back to F32 first (exact bit-identity
   on 1..=4 and >8 rows; 5..=8 row full-norm verify steps on matrix-unit GPUs
   accumulate eight-wide in F32, differing only in rounding;
-  `src/inkling2/repack.rs`).
+  `src/graph_ir/inkling2_exec/load.rs`).
   `LILY_INKLING2_REPACK_BF16=0` keeps the F32 tensors for an A/B on one binary.
 - Under `--memory-limit-gb` (or the automatic 16 GB limit) on GPUs without
   matrix units, Inkling 2 keeps `token_embd.weight` file-backed via shared
@@ -154,8 +154,10 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   disk-tier checkpoints from F16 runs. Pass `--kv-cache bf16` (or
   `LILY_KV_CACHE=bf16`) for F16 caches. Matrix-unit GPUs keep F16 caches
   (`q8` is ignored there); `--kv-cache nvfp4` is refused.
-- `src/kernels/inkling2.rs`, `src/kernels/vulkan/inkling2.comp`,
-  `src/kernels/vulkan/inkling2_attn.comp`, and `src/kernels/vulkan/inkling2_gemm.comp`:
+- `src/kernels/inkling2.rs` and the `inkling2` Vulkan compute shaders in
+  `src/kernels/vulkan/` (`inkling2_norm_mix.comp`, `inkling2_attn.comp`,
+  `inkling2_gemm.comp`, `inkling2_moe_decode.comp`, `inkling2_ctrl_dspark.comp`,
+  etc.):
   RMSNorm, per-head L2 clip with log-scale `tau`, vectorized block
   attention-residual mix with optional fused RMSNorm, rank-64 F32/BF16 cross-pass
   loop controllers, static and dynamic causal short convolutions (parallel

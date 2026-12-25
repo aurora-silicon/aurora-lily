@@ -334,13 +334,12 @@ You need:
   they add 2–15% to prefill.
 - The Rust toolchain pinned by `rust-toolchain.toml`.
 
-Weights are mapped read-only from the page cache rather than copied, and the
-GPU heap needs more than half of RAM:
+Weights are mapped read-only from the page cache rather than copied
+(`lily::init_vulkan_env()` defaults `hk_host_memory_read_only=true` at
+process entry), and the GPU heap needs more than half of RAM:
 
 ```sh
-VK_ICD_FILENAMES=$MESA/share/vulkan/icd.d/aurora_icd.aarch64.json
-[ -f "$VK_ICD_FILENAMES" ] || VK_ICD_FILENAMES=$MESA/share/vulkan/icd.d/asahi_icd.aarch64.json
-export VK_ICD_FILENAMES
+export VK_ICD_FILENAMES=$MESA/share/vulkan/icd.d/aurora_icd.aarch64.json
 export LD_LIBRARY_PATH=$MESA/lib
 export heap_memory_percent=0.84
 export hk_host_memory_read_only=true hk_host_memory_import_read_only=true
@@ -491,18 +490,22 @@ Every GGUF is checked against a schema of its tensors before anything is
 mapped, and every model has a CPU reference of its operations for
 layer-by-layer comparison.
 
-## How the Linux port works
+## How the Linux engine works
 
-`src/vulkan.rs` implements the Metal backend's API over Vulkan, so the
-engine and its dispatch code are shared, and every kernel is GLSL in
-`src/kernels/vulkan/` ([PORTING.md](src/kernels/vulkan/PORTING.md)).
+`src/vulkan.rs` implements the engine's explicit GPU transport over Vulkan
+(mounted under the legacy `crate::metal` module name from the upstream port),
+all compute shaders are GLSL in `src/kernels/vulkan/` compiled to SPIR-V at
+build time by `crates/lily-shaders` with `glslc`
+([shader contract](src/kernels/vulkan/PORTING.md)), and `GraphModel`
+(`src/graph_ir/`) drives all eight generation model families plus self-wired
+`lily-graph.json` checkpoints (`lily wire`).
 
 - **Matrix units.** On the M5, prompt GEMMs and attention run on the GPU's
-  matrix units through Vulkan's cooperative-matrix extensions. On GPUs
-  without them (the M4) the same work runs as tiled GEMMs that decode the
-  quantized weights into `f16` threadgroup memory, accumulate FP16 partial
-  sums per K-step, and widen into `f32` accumulators (falling back to `f32`
-  on FP16 overflow).
+  matrix units through Vulkan's cooperative-matrix extensions (`16×16×16`). On
+  M4 (`matrix8_bf16`) and M1–M3 GPUs without `16×16×16` NAX units, dense and
+  MoE prefill use tuned tiled FP16-FMA GEMMs (plus `8×8×8` BF16 cooperative
+  matrices on M4 where beneficial) and zero-copy H16 Apple Neural Engine
+  (`accel/ane`) offload via `dma-buf` + `SYNC_FILE` fences (`src/ane/`).
 - **Kernels shaped for the GPU.** A branch waits for every load in flight,
   registers bound how many loads stay in flight, dispatches in one
   dependency level do not overlap, and each dispatch fetches its code cold:
@@ -547,9 +550,9 @@ weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (Qwen3.8-Flash-Ne
 
 - **[Perplexity's lily](https://github.com/perplexityai/pplx-garden/tree/main/lily)**
   ([write-up](https://www.perplexity.ai/hub/blog/optimizing-on-device-inference-for-apple-silicon)):
-  the kernel foundations (4-bit weight streaming adapted from MLX, tensor-op
-  GEMMs, the MoE, Gated DeltaNet and attention kernels), the runtime shader
-  compiler and the server.
+  the original kernel foundations (4-bit weight streaming adapted from MLX,
+  tensor-op GEMMs, the MoE, Gated DeltaNet and attention kernels) and server
+  architecture.
 - **[fabiogreter/lily-qwen3.8-flash-next](https://github.com/fabiogreter/lily-qwen3.8-flash-next)**:
   the Qwen3.8-Flash-Next graph and converter, speculative decoding with the
   model's draft head, the session cache, and the kernel tuning the Vulkan

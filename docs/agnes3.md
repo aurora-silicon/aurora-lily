@@ -74,7 +74,7 @@ prediction and hidden state. The trunk verifies the sequence in one pass.
 If it accepts only a prefix, the engine restores the recurrent layers
 from their saved verify inputs. Depths two and three use about 12 MiB of
 additional scratch for the 64-layer model. Compare depths on the same
-prompt with `lily-qwen36 spec --drafts 1|2|3`.
+prompt with `lily-bench --drafts 1|2|3`.
 
 Resident loads can decode up to four requests together with the MTP
 head loaded. Each plain batch updates the head's keys, values and pending
@@ -122,8 +122,8 @@ draft a step (78-95 % of drafts accepted). These are not Apple numbers.
 
 ## Speed on an M5 Max
 
-`lily-qwen36 bench` (a 4 096-token prompt, then 64 tokens decoded) and
-`lily-qwen36 spec` (128 tokens with one MTP draft a step, against plain
+`lily-bench` (a 4 096-token prompt, then 64 tokens decoded, and
+`--drafts 1` for 128 tokens with one MTP draft a step against plain
 greedy decoding), two interleaved runs a file, 16-inch M5 Max, 2026-11-17:
 
 | file | prefill | decode, plain | decode with one draft |
@@ -160,4 +160,4 @@ bfloat, which is its NLL's extra 0.002 (Qwen3.6's chunked prefill added
 0.001 to 0.003 the same way). On the M5 the branch leaves Qwen3.6's output
 unchanged byte for byte (teacher-forced NLL, a 9 000-token context and
 greedy generation, against `main`). Speculative decoding with the MTP head gives the
-same tokens as plain greedy decoding (64 of 64; `lily-qwen36 spec`).
+same tokens as plain greedy decoding (64 of 64; `lily-bench --drafts 1`).

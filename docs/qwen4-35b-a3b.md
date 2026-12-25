@@ -564,10 +564,9 @@ evicted past DFlash2's 2,048-token sliding window:
   picks the per-step verify depth. All 11 custom GLSL kernels use
   `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
   capabilities.
-- **Platform & server notes:** Currently Linux Vulkan only (no Metal MSL
-  shaders yet; macOS rejects `--dflash2` at load time). Sessions with DFlash2
-  do not persist to the disk tier and serve single-stream (`--max-batch` is
-  clamped to 1) while the sliding KV ring is active.
+- **Server notes:** Sessions with DFlash2 do not persist to the disk tier.
+  Resident Qwen4 loads with DFlash2 support continuous batching and wide
+  batched verification (`m = 17..=64`); see [docs/server.md](server.md#batching).
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`
   with Dec 7 grafted MTP, 2026-12-08, rebased on `7d12e07`, stock defaults:
   `DRAFT_GATE` + `self_gating_drafts` + `ContextCopy` + hybrid MTP ON, fans

@@ -74,7 +74,7 @@ is already there:
 ```json
 {
   "plugins": [
-    "file:///Users/you/projects/personal/local-llms/lily/tools/opencode-plugin-timings"
+    "file:///path/to/aurora-lily/tools/opencode-plugin-timings"
   ]
 }
 ```
@@ -97,7 +97,7 @@ Options go in the object form of the plugin entry in `cli.json`:
 {
   "plugins": [
     {
-      "package": "file:///Users/you/projects/personal/local-llms/lily/tools/opencode-plugin-timings",
+      "package": "file:///path/to/aurora-lily/tools/opencode-plugin-timings",
       "options": { "baseUrl": "http://127.0.0.1:8000", "provider": "lily" }
     }
   ]

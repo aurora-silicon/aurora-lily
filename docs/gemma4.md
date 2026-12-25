@@ -145,12 +145,13 @@ attention takes the rest from V (times k_norm).
 
 ## What runs
 
-`src/gemma4/`: `config` (the GGUF metadata, checked), `model` (weights mapped
-from the file, caches, the forward pass), `draft` (the draft model),
-`engine` (the engine interface), `tokenizer` (the tokenizers JSON and
-template from the GGUF). Kernels: `src/kernels/gemma4.rs`,
-`vulkan/gemma4.comp` and `gemma4_gemm.comp`; the projections use the GGUF
-GEMV and GEMM of `kernels/glm53` with Gemma's block types added.
+`src/gemma4/`: `config` (the GGUF metadata, checked), `schema` (tensor schema
+validation), `draft` (the draft model), `ane_prefill` (H16 ANE offload), `mlx`
+(safetensors helpers), and `tokenizer` (the tokenizers JSON and template from
+the GGUF), executed through `GraphModel` (`src/graph_ir/gemma4_exec.rs`).
+Kernels: `src/kernels/gemma4.rs`, `src/kernels/vulkan/gemma4.comp`, and
+`src/kernels/vulkan/gemma4_gemm.comp`; the projections use the GGUF GEMV and
+GEMM of `src/kernels/glm53.rs` with Gemma's block types added.
 
 A decode step is one pass: GGUF GEMVs for the projections, per-head norms
 and RoPE with the K/V store, attention over 256-key chunks (two query heads
@@ -169,10 +170,10 @@ the routed experts grouped by expert on the matrix units, and flash
 attention on the matrix units (`gemma4_attn.comp`: 16 rows of a KV head's
 query heads a threadgroup, f16 operands, f32 sums), 256 rows at a time.
 
-`lily-gemma4` is the bring-up tool: `score` (teacher-forced NLL of token-id
-cases, comparable with `tools/reference/gemma4/llama_score.c` on the same
-file), `chat`, `bench`, `spec`, `state-check`, `mem`, `fit` (the context a
-`--memory-limit-gb` fits).
+Use `lily-bench` (with `--drafts`, `--memory-limit-gb`, `--kernel-profile`)
+and `lily-probe` (for teacher-forced logits comparable with
+`tools/reference/gemma4/llama_score.c` on the same file) to benchmark and check
+numerics.
 
 ## Quality and speed (M5 Max, 2026-11-15)
 
@@ -185,8 +186,8 @@ is 0.0018 / 0.010 on UD-Q5_K_M, about half of what Q8_0 to UD-Q5_K_M costs
 UD-IQ2_M costs (0.158 / 0.298). llama.cpp's CPU path quantizes the
 activations to 8 bits; lily keeps them f32.
 
-`lily-gemma4 bench` (greedy, English text, 1024-token prompt runs) and
-`spec` (2 drafts, greedy, 256 tokens), Mesa `mesa-night`:
+`lily-bench` (greedy, English text, 1024-token prompt runs; `--drafts 2` for
+256 tokens), Mesa Borealis:
 
 | | UD-IQ2_M | UD-Q5_K_M |
 |---|---|---|
@@ -202,8 +203,8 @@ the drafts accepted, its 4.9K-token prompt at 3270 tok/s.
 
 ## MedGemma 2 Benchmarks (Linux Vulkan)
 
-Measured with `lily-gemma4 bench --n 128 --runs 2`, `lily-gemma4 mem --ctx 8192 --checkpoints 1`,
-and `lily` HTTP serving (`--mtp-drafts 0`):
+Measured with `lily-bench --decode-steps 128` and `lily` HTTP serving
+(`--mtp-drafts 0`):
 
 | Metric | MedGemma 2 E4B (`Q4_K_M` + `mmproj Q8_0`) | MedGemma 2 26B-A4B (`Q4_K_M` + `mmproj Q8_0`) |
 |---|---|---|
@@ -215,7 +216,7 @@ and `lily` HTTP serving (`--mtp-drafts 0`):
 | HTTP decode (post-image/audio) | 66.1–66.7 tok/s | 67.9–70.1 tok/s |
 | KL divergence vs `llama.cpp` (`llama_score`) | 0.00062 (100% top-1) | 0.00538 (100% top-1) |
 
-- Multimodal (`/v1/chat/completions` and `lily-gemma4 chat --image ... --audio ...`):
+- Multimodal (`/v1/chat/completions`):
   when a companion `mmproj` GGUF is present (or passed via `--mmproj`), `lily`
   accepts OpenAI `image_url` / `input_image` data URIs (`gemma4v` dynamic
   resolution, 70–1120 soft tokens) and, on E4B checkpoints with an audio tower,
@@ -238,4 +239,4 @@ int8 projection inputs for unequal histories and wrapped sliding windows.
 Use `--mtp-drafts 0` to leave the companion unloaded
 or `--max-batch 1` to serve one request at a time.
 
-Metal kernels and video input remain unsupported.
+Video input remains unsupported.
