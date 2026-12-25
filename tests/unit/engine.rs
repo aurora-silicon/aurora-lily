@@ -117,3 +117,24 @@ fn the_memory_limit_is_gib_and_the_retired_flag_says_what_replaced_it() {
         assert!(memory_limit_bytes(Some(bad), None).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn resolve_vision_mode_handles_no_vision_and_conflicts() {
+    assert_eq!(resolve_vision_mode(None, false).unwrap(), VisionMode::Auto);
+    assert_eq!(
+        resolve_vision_mode(Some(VisionMode::Auto), false).unwrap(),
+        VisionMode::Auto
+    );
+    assert_eq!(
+        resolve_vision_mode(Some(VisionMode::Off), false).unwrap(),
+        VisionMode::Off
+    );
+    assert_eq!(resolve_vision_mode(None, true).unwrap(), VisionMode::Off);
+    assert_eq!(
+        resolve_vision_mode(Some(VisionMode::Off), true).unwrap(),
+        VisionMode::Off
+    );
+    let err =
+        resolve_vision_mode(Some(VisionMode::Auto), true).unwrap_err().to_string();
+    assert!(err.contains("--no-vision") && err.contains("--vision auto"), "{err}");
+}

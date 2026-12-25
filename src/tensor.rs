@@ -95,6 +95,30 @@ impl Tensor {
         })
     }
 
+    /// Reinterprets this contiguous tensor's raw bytes as a flat 1-D tensor
+    /// of `dtype`, checking alignment and exact size divisibility.
+    #[allow(dead_code)]
+    pub fn reinterpret(&self, dtype: DType) -> Result<Tensor> {
+        let bytes = self.byte_len();
+        ensure!(
+            self.offset.is_multiple_of(dtype.size()),
+            "reinterpret offset {} not aligned to {:?}",
+            self.offset,
+            dtype
+        );
+        ensure!(
+            bytes.is_multiple_of(dtype.size()),
+            "reinterpret byte length {bytes} not divisible by {:?}",
+            dtype
+        );
+        Ok(Tensor {
+            buf: self.buf.clone(),
+            shape: vec![bytes / dtype.size()],
+            dtype,
+            offset: self.offset,
+        })
+    }
+
     /// Raw payload bytes, for hashing without widening to f32. Same idle-GPU
     /// contract as [`Self::to_f32`].
     pub fn raw_bytes(&self) -> &[u8] {

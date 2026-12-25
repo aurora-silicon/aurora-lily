@@ -104,6 +104,12 @@ struct Cli {
     /// of parking on one binary.
     #[arg(long, default_value_t = false)]
     no_park: bool,
+    /// Whether to load a multimodal checkpoint's vision tower (`auto` or `off`).
+    #[arg(long)]
+    vision: Option<lily::engine::VisionMode>,
+    /// Skip loading vision weights on all multimodal models (shorthand for `--vision off`).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::SetTrue)]
+    no_vision: bool,
     /// Writes the measured run's tokens as a trace for `lily-trace-routing`
     /// and `lily-cache-replay`: `STEM.u32` (the prompt, then every drawn
     /// token) and `STEM.json` (one request, decoded from the prompt's end).
@@ -569,6 +575,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &cli.model,
         &LoadOptions {
             mtp_drafts: cli.drafts,
+            vision: lily::engine::resolve_vision_mode(cli.vision, cli.no_vision)?,
             dflash2: cli.dflash2.clone(),
             loop_sidecar: lily::engine::sidecar::LoopSidecarOptions::from_cli_and_env(
                 cli.loop_sidecar.clone(),

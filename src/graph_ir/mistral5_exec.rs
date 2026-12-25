@@ -55,13 +55,17 @@ use crate::ane_ffn::{
 };
 use crate::ane_hwx::{AneTarget, Fp16Projection, surface_alloc_bytes};
 use crate::engine::{
-    Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, cache,
-    checkpoint, expect_layout_end, memory, prefill,
+    Draw, LoadOptions, PrefixVisitor, ScratchApi, Segment, cache, checkpoint,
+    expect_layout_end, memory, prefill,
     rows::{self, Layout},
     scheduling,
 };
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
+use crate::kernels::fp4_moe::{
+    Fp4ProjAct, dispatch_fp4_expert_plan, dispatch_mxfp4_split_proj,
+    fp4_single_pass_enabled, is_single_pass_verify,
+};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
     draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32, sample_f32,
@@ -2533,6 +2537,31 @@ impl Graph<'_> {
 
     fn expert_first(&self, s: &Mistral5GraphScratch, r: &RoutedW) -> Result<()> {
         let b = &r.bank.data;
+        if is_single_pass_verify(self.rows) && fp4_single_pass_enabled() {
+            let max_tiles = dispatch_fp4_expert_plan(
+                self.ctx,
+                &self.pass,
+                &s.ids,
+                &s.groups,
+                self.rows * 10,
+            )?;
+            self.pass.memory_barrier()?;
+            return dispatch_mxfp4_split_proj(
+                self.ctx,
+                &self.pass,
+                &b[0],
+                &b[1],
+                &s.groups,
+                &s.latent,
+                &s.mid,
+                768,
+                4096,
+                10,
+                max_tiles,
+                true,
+                Fp4ProjAct::Relu2Clamped16,
+            );
+        }
         let (name, row_r) = match nano_expert_r() {
             2 => ("nano_expert_r2", 2),
             4 => ("nano_expert_r4", 4),
@@ -2549,6 +2578,23 @@ impl Graph<'_> {
 
     fn expert_second(&self, s: &Mistral5GraphScratch, r: &RoutedW) -> Result<()> {
         let b = &r.bank.data;
+        if is_single_pass_verify(self.rows) && fp4_single_pass_enabled() {
+            return dispatch_mxfp4_split_proj(
+                self.ctx,
+                &self.pass,
+                &b[2],
+                &b[3],
+                &s.groups,
+                &s.mid,
+                &s.expert,
+                4096,
+                768,
+                10,
+                self.rows * 10,
+                false,
+                Fp4ProjAct::None,
+            );
+        }
         let (name, row_r) = match nano_expert_r() {
             2 => ("nano_expert_r2", 2),
             4 => ("nano_expert_r4", 4),
@@ -2631,6 +2677,9 @@ impl Graph<'_> {
             )?;
         } else {
             self.expert_first(s, r)?;
+            if is_single_pass_verify(self.rows) && fp4_single_pass_enabled() {
+                self.pass.memory_barrier()?;
+            }
             self.expert_second(s, r)?;
         }
         self.combine(s)?;

@@ -465,6 +465,24 @@ impl std::str::FromStr for VisionMode {
     }
 }
 
+/// Resolves `--vision <auto|off>` and `--no-vision` into a single [`VisionMode`].
+///
+/// Passing `--no-vision` together with an explicit `--vision auto` is rejected;
+/// `--no-vision` alone or paired with `--vision off` returns [`VisionMode::Off`].
+pub fn resolve_vision_mode(
+    vision: Option<VisionMode>,
+    no_vision: bool,
+) -> Result<VisionMode> {
+    if no_vision {
+        anyhow::ensure!(
+            vision != Some(VisionMode::Auto),
+            "--no-vision cannot be combined with --vision auto"
+        );
+        return Ok(VisionMode::Off);
+    }
+    Ok(vision.unwrap_or(VisionMode::Auto))
+}
+
 /// What became of the vision tower at load, for the startup log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionTower {

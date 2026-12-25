@@ -3812,46 +3812,117 @@ impl Ds4GraphExec {
                 let u_v = sc.moe_group.u.view(0, &[chunk * used * cfg.ff_expert])?;
                 let mid_v = sc.moe_mid.view(0, &[chunk * used * cfg.ff_expert])?;
                 let tmp_v = sc.moe_group.down.view(0, &[chunk * cfg.hidden])?;
-                inkling2::moe_proj(
-                    ctx,
-                    pass,
-                    &xn_v,
-                    &l.gate,
-                    &rsel_v,
-                    &g_v,
-                    chunk * used,
-                    cfg.ff_expert,
-                    used,
-                )?;
-                inkling2::moe_proj(
-                    ctx,
-                    pass,
-                    &xn_v,
-                    &l.up,
-                    &rsel_v,
-                    &u_v,
-                    chunk * used,
-                    cfg.ff_expert,
-                    used,
-                )?;
-                pass.memory_barrier()?;
-                k::swiglu(
-                    ctx,
-                    pass,
-                    &g_v,
-                    &u_v,
-                    &mid_v,
-                    chunk * used * cfg.ff_expert,
-                    lim,
-                )?;
-                pass.memory_barrier()?;
-                inkling2::moe_down_sum(
-                    ctx, pass, &mid_v, &l.down, &rsel_v, &rw_v, None, &tmp_v, chunk,
-                    used, cfg.hidden,
-                )?;
-                pass.memory_barrier()?;
-                k::add(ctx, pass, &out_v, &tmp_v, &out_v, chunk * cfg.hidden)?;
-                pass.memory_barrier()?;
+                let pairs = chunk * used;
+                let plan_words = crate::kernels::fp4_moe::fp4_plan_words(pairs);
+                if crate::kernels::fp4_moe::is_single_pass_verify(chunk)
+                    && crate::kernels::fp4_moe::fp4_single_pass_enabled()
+                    && sc.moe_group.g.numel() >= plan_words
+                {
+                    let plan_v = sc
+                        .moe_group
+                        .g
+                        .view(0, &[plan_words])?
+                        .reinterpret(DType::U32)?;
+                    let max_tiles = crate::kernels::fp4_moe::dispatch_fp4_expert_plan(
+                        ctx, pass, &rsel_v, &plan_v, pairs,
+                    )?;
+                    pass.memory_barrier()?;
+                    crate::kernels::fp4_moe::dispatch_mxfp4_ggml_gate_up(
+                        ctx,
+                        pass,
+                        &l.gate.t,
+                        &l.up.t,
+                        &plan_v,
+                        &xn_v,
+                        &mid_v,
+                        cfg.hidden,
+                        cfg.ff_expert,
+                        used,
+                        l.gate.row_bytes,
+                        max_tiles,
+                        crate::kernels::fp4_moe::Fp4GateUpAct::Swiglu,
+                        lim,
+                    )?;
+                    pass.memory_barrier()?;
+                    let pair_out_v =
+                        sc.moe_group.down.view(0, &[pairs * cfg.hidden])?;
+                    crate::kernels::fp4_moe::dispatch_mxfp4_ggml_down(
+                        ctx,
+                        pass,
+                        &l.down.t,
+                        &plan_v,
+                        &mid_v,
+                        &pair_out_v,
+                        cfg.ff_expert,
+                        cfg.hidden,
+                        l.down.row_bytes,
+                        max_tiles,
+                    )?;
+                    pass.memory_barrier()?;
+                    inkling2::moe_sum(
+                        ctx,
+                        pass,
+                        &pair_out_v,
+                        &rsel_v,
+                        &rw_v,
+                        None,
+                        &sc.moe_group.u.view(0, &[chunk * cfg.hidden])?,
+                        chunk,
+                        used,
+                        cfg.hidden,
+                    )?;
+                    pass.memory_barrier()?;
+                    k::add(
+                        ctx,
+                        pass,
+                        &out_v,
+                        &sc.moe_group.u.view(0, &[chunk * cfg.hidden])?,
+                        &out_v,
+                        chunk * cfg.hidden,
+                    )?;
+                    pass.memory_barrier()?;
+                } else {
+                    inkling2::moe_proj(
+                        ctx,
+                        pass,
+                        &xn_v,
+                        &l.gate,
+                        &rsel_v,
+                        &g_v,
+                        pairs,
+                        cfg.ff_expert,
+                        used,
+                    )?;
+                    inkling2::moe_proj(
+                        ctx,
+                        pass,
+                        &xn_v,
+                        &l.up,
+                        &rsel_v,
+                        &u_v,
+                        pairs,
+                        cfg.ff_expert,
+                        used,
+                    )?;
+                    pass.memory_barrier()?;
+                    k::swiglu(
+                        ctx,
+                        pass,
+                        &g_v,
+                        &u_v,
+                        &mid_v,
+                        pairs * cfg.ff_expert,
+                        lim,
+                    )?;
+                    pass.memory_barrier()?;
+                    inkling2::moe_down_sum(
+                        ctx, pass, &mid_v, &l.down, &rsel_v, &rw_v, None, &tmp_v,
+                        chunk, used, cfg.hidden,
+                    )?;
+                    pass.memory_barrier()?;
+                    k::add(ctx, pass, &out_v, &tmp_v, &out_v, chunk * cfg.hidden)?;
+                    pass.memory_barrier()?;
+                }
             }
             return Ok(());
         }

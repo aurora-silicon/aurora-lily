@@ -36,7 +36,12 @@ other OpenAI-compatible servers:
 
 - **Images** are base64 data URIs (PNG or JPEG, no count limit beyond the
   context); the server never fetches URLs. A 1920 x 1080 screenshot costs
-  about 2 000 prompt tokens. No video.
+  about 2 000 prompt tokens. No video. Pass `--no-vision` (shorthand for
+  `--vision off`, also accepted by `lily-bench`) on any multimodal model
+  (`Qwen4`, `Qwen3.8`, `Mistral 5`, `Gemma 4`, `Inkling 2`, `Glimmer`,
+  `EmbeddingGemma 2`) to skip loading vision weights and reject image inputs
+  with a clear error. Passing `--no-vision` together with an explicit
+  `--vision auto` or `--mmproj` is refused at startup.
 - **Request limits.** A body may take 32 MiB plus 4 MiB for every image of
   the largest size the context holds (288 MiB at the default 131 072 tokens
   and 2 048-token image cap; 32 MiB without a vision tower); bodies held at
