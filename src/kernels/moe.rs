@@ -238,7 +238,7 @@ fn moe_gu_sg(ctx: &MetalContext) -> usize {
             Some("8") => Some(8),
             _ => None,
         });
-    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
     env.unwrap_or_else(|| if ctx.is_m5_ultra() { 4 } else { 1 }).min(max_sg)
 }
 
@@ -1576,6 +1576,72 @@ pub fn moe_combine_rows_gate_add(
     )
 }
 
+/// [`moe_combine_rows_gate_add`] fused with `hc_inject_bf16` in one dispatch,
+/// bit-identical to the two passes (eliminates the `branch_out` DRAM round-trip
+/// and barrier per MoE layer).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_combine_rows_gate_add_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ed: &Tensor,
+    slots: &Tensor,
+    scores: &Tensor,
+    shared: &Tensor,
+    gate: &Tensor,
+    hyper: &Tensor,
+    inj: &Tensor,
+    g: usize,
+    top_k: usize,
+) -> Result<()> {
+    ensure!(shared.shape().len() == 2, "shared must be [m, h]");
+    let (m, h) = (shared.shape()[0], shared.shape()[1]);
+    ensure!(h.is_multiple_of(4), "combine hc_inject needs h % 4 == 0 (got {h})");
+    ensure!(g > 0, "combine hc_inject needs g > 0");
+    ensure!(
+        ed.dtype() == DType::BF16 && ed.numel().is_multiple_of(h),
+        "ed must be [S, h]"
+    );
+    ensure!(
+        slots.dtype() == DType::U32 && slots.numel() == m * top_k,
+        "slots must be U32 [m, top_k]"
+    );
+    ensure!(
+        scores.dtype() == DType::F32 && scores.numel() == m * top_k,
+        "scores must be F32 [m, top_k]"
+    );
+    ensure!(shared.dtype() == DType::BF16, "shared must be BF16 [m, h]");
+    ensure!(
+        gate.numel() == m && gate.dtype() == DType::BF16,
+        "gate logits must be BF16 [m]"
+    );
+    ensure!(
+        hyper.numel() == m * g * h && hyper.dtype() == DType::BF16,
+        "hyper must be BF16 [{m}, {g} * {h}]"
+    );
+    ensure!(
+        inj.numel() == m * g && inj.dtype() == DType::BF16,
+        "inj must be BF16 [{m}, {g}]"
+    );
+    let inv_g = 1.0f32 / g as f32;
+    let pipeline =
+        ctx.pipeline("moe_combine_rows_gate_add_hc_inject", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            ed.binding(),
+            slots.binding(),
+            scores.binding(),
+            shared.binding(),
+            gate.binding(),
+            hyper.binding(),
+            inj.binding(),
+        ],
+        &[&u32_bytes(h), &u32_bytes(top_k), &u32_bytes(g), &inv_g.to_ne_bytes()],
+        Grid::Threads { grid: (h / 4, m, 1), threadgroup: (32, 1, 1) },
+    )
+}
+
 /// `dst[r, :] += sigmoid(gate[r]) * src[r, :]` (prefill shared-expert add).
 pub fn moe_row_gate_add(
     ctx: &MetalContext,
@@ -1597,6 +1663,534 @@ pub fn moe_row_gate_add(
         &[src.binding(), gate.binding(), dst.binding()],
         &[&u32_bytes(h)],
         Grid::Threads { grid: (h, m, 1), threadgroup: (32, 1, 1) },
+    )
+}
+
+/// Row-tile height for sorted packed NAX MoE (`moe_sorted_nax.comp`): handles
+/// `1..=16` routed pairs per active expert tile with 100% active subgroups.
+#[cfg(target_os = "linux")]
+pub const MOE_SORTED_NAX_TILE_M: usize = 16;
+
+/// Default lower/upper `m` bounds for routing sparse affine MoE passes to
+/// sorted packed NAX (`moe_sorted_nax_ffn`). Evaluated across `m = 12..=64`
+/// on `ewb-m5u`; overridable via `LILY_MOE_SORTED_NAX=0` or
+/// `LILY_MOE_SORTED_NAX_MIN_M` / `LILY_MOE_SORTED_NAX_MAX_M`.
+#[cfg(target_os = "linux")]
+pub const MOE_SORTED_NAX_DEFAULT_MIN_M: usize = 17;
+#[cfg(target_os = "linux")]
+pub const MOE_SORTED_NAX_DEFAULT_MAX_M: usize = 64;
+
+#[cfg(target_os = "linux")]
+fn moe_sorted_nax_bounds() -> Option<(usize, usize)> {
+    static BOUNDS: std::sync::OnceLock<Option<(usize, usize)>> =
+        std::sync::OnceLock::new();
+    *BOUNDS.get_or_init(|| {
+        if matches!(
+            std::env::var("LILY_MOE_SORTED_NAX").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        ) {
+            return None;
+        }
+        let min_m = std::env::var("LILY_MOE_SORTED_NAX_MIN_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MOE_SORTED_NAX_DEFAULT_MIN_M)
+            .max(1);
+        let max_m = std::env::var("LILY_MOE_SORTED_NAX_MAX_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MOE_SORTED_NAX_DEFAULT_MAX_M);
+        (min_m <= max_m).then_some((min_m, max_m))
+    })
+}
+
+/// Default maximum rows/expert routed to the coalesced `uvec4` Q8 fast path
+/// (`moe_sorted_uvec4_q8_{gate_up,down}`); experts with more rows route to
+/// NAX `16x16x16` (`moe_sorted_nax_{q8,q4}_{gate_up,down}`). Overridable via
+/// `LILY_MOE_SORTED_SMALL_MAX=0..=4` (`0` forces pure NAX).
+#[cfg(target_os = "linux")]
+pub const MOE_SORTED_UVEC4_MAX_ROWS: usize = 4;
+
+/// Number of `u32` words required in `indirect_args` for the 4 indirect
+/// dispatch command slots (`small_gu`, `small_dn`, `nax_gu`, `nax_dn`).
+#[cfg(target_os = "linux")]
+pub const MOE_SORTED_INDIRECT_WORDS: usize = 12;
+
+/// Subgroups per workgroup for `moe_sorted_nax_{q8,q4}_{gate_up,down}`
+/// (`LILY_MOE_SORTED_NAX_SG`: `1`, `2`, or `4`; defaults to `1` — measured
+/// fastest on 80-core M5 Ultra for register occupancy across sparse tiles).
+#[cfg(target_os = "linux")]
+fn moe_sorted_nax_sg(ctx: &MetalContext) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        match std::env::var("LILY_MOE_SORTED_NAX_SG").ok().as_deref() {
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("4") => Some(4),
+            _ => None,
+        }
+    });
+    let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
+    env.unwrap_or(1).min(max_sg)
+}
+
+/// Active `small_max_rows` threshold (`0..=4`) for the two-bucket sorted MoE
+/// dispatch (`LILY_MOE_SORTED_SMALL_MAX`, defaults to `4` for Q8 with
+/// `shaderInt8` and `0` otherwise).
+#[cfg(target_os = "linux")]
+pub fn moe_sorted_small_max_rows(
+    ctx: &MetalContext,
+    gate_bits: usize,
+    down_bits: usize,
+) -> usize {
+    if gate_bits != 8 || down_bits != 8 || !ctx.shader_int8() {
+        return 0;
+    }
+    static ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("LILY_MOE_SORTED_SMALL_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(MOE_SORTED_UVEC4_MAX_ROWS, |n| n.min(MOE_SORTED_UVEC4_MAX_ROWS))
+    })
+}
+
+/// Tight upper bound on compact `T = 16` tiles emitted by
+/// [`moe_sort_tiles_t16`] for `s` routed pairs across `num_experts` experts:
+/// every tile holds at least 1 pair (`<= s`) and each active expert contributes
+/// at most 1 partial tile (`<= ceil(s / 16) + num_experts`).
+#[cfg(target_os = "linux")]
+pub fn moe_sorted_nax_max_tiles(s: usize, num_experts: usize) -> usize {
+    s.min(s.div_ceil(MOE_SORTED_NAX_TILE_M).saturating_add(num_experts))
+}
+
+/// Whether `moe_sorted_nax` two-bucket dispatch is enabled and supported for
+/// this affine MoE layer and chunk row count `m` on Linux NAX GPUs
+/// (`ctx.matrix_units()`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_sorted_nax_supported(
+    ctx: &MetalContext,
+    gate: &QuantWeights,
+    up: &QuantWeights,
+    down: &QuantWeights,
+    num_experts: usize,
+    h: usize,
+    inter: usize,
+    m: usize,
+    top_k: usize,
+) -> bool {
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
+        return false;
+    }
+    let Some((min_m, max_m)) = moe_sorted_nax_bounds() else {
+        return false;
+    };
+    if !(min_m..=max_m).contains(&m) {
+        return false;
+    }
+    if num_experts == 0
+        || num_experts > MAX_E
+        || top_k == 0
+        || top_k > MAX_K
+        || h < 64
+        || !h.is_multiple_of(64)
+        || inter < 64
+        || !inter.is_multiple_of(64)
+    {
+        return false;
+    }
+    if gate.mode() != crate::weights::QuantMode::Affine
+        || up.mode() != crate::weights::QuantMode::Affine
+        || down.mode() != crate::weights::QuantMode::Affine
+    {
+        return false;
+    }
+    if !matches!(gate.bits, 4 | 8)
+        || up.bits != gate.bits
+        || !matches!(down.bits, 4 | 8)
+    {
+        return false;
+    }
+    if (up.out_features(), up.in_features(), up.group_size)
+        != (gate.out_features(), gate.in_features(), gate.group_size)
+    {
+        return false;
+    }
+    if gate.group_size < 64
+        || !gate.group_size.is_power_of_two()
+        || !h.is_multiple_of(gate.group_size)
+        || down.group_size < 64
+        || !down.group_size.is_power_of_two()
+        || !inter.is_multiple_of(down.group_size)
+    {
+        return false;
+    }
+    if gate.in_features() != h
+        || down.in_features() != inter
+        || !gate.out_features().is_multiple_of(inter)
+        || !down.out_features().is_multiple_of(h)
+    {
+        return false;
+    }
+    gate.codes.binding().1.is_multiple_of(16)
+        && up.codes.binding().1.is_multiple_of(16)
+        && down.codes.binding().1.is_multiple_of(16)
+}
+
+/// Dispatch metadata produced by [`moe_sort_tiles_t16`] and consumed by the
+/// indirect gate/up and down kernels.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub struct MoeSortedPlan {
+    pub max_tiles: usize,
+    pub small_max_rows: usize,
+    pub nax_sg: usize,
+}
+
+/// Single-workgroup counting sort + two-bucket tile builder + indirect dispatch
+/// command writer (`moe_sort_tiles_t16`): groups `S = m * top_k` routed pairs by
+/// expert in shared memory, emits `1..=small_max_rows` tiles into `small_tiles`
+/// and `> small_max_rows` tiles (`T = 16`) into `nax_tiles`, and writes 4
+/// `VkDispatchIndirectCommand` triples into `indirect_args` (`[12]` U32s).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_sort_tiles_t16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    indices: &Tensor,
+    slot_table: Option<&Tensor>,
+    ids_sorted: &Tensor,
+    slot_of: &Tensor,
+    small_tiles: &Tensor,
+    nax_tiles: &Tensor,
+    indirect_args: &Tensor,
+    num_experts: usize,
+    top_k: usize,
+    inter: usize,
+    h: usize,
+    small_max_rows: usize,
+) -> Result<MoeSortedPlan> {
+    let s = indices.numel();
+    ensure!(
+        num_experts > 0 && num_experts <= MAX_E,
+        "moe_sort_tiles_t16 supports 1..={MAX_E} experts (got {num_experts})"
+    );
+    ensure!(top_k > 0 && s > 0 && s.is_multiple_of(top_k), "bad S={s} / top_k={top_k}");
+    ensure!(
+        small_max_rows <= MOE_SORTED_UVEC4_MAX_ROWS,
+        "small_max_rows {small_max_rows} exceeds {MOE_SORTED_UVEC4_MAX_ROWS}"
+    );
+    ensure!(indices.dtype() == DType::U32, "indices must be U32");
+    ensure!(
+        ids_sorted.dtype() == DType::U32 && ids_sorted.numel() >= s,
+        "ids_sorted must be U32 [>= {s}]"
+    );
+    ensure!(
+        slot_of.dtype() == DType::U32 && slot_of.numel() >= s,
+        "slot_of must be U32 [>= {s}]"
+    );
+    let max_tiles = moe_sorted_nax_max_tiles(s, num_experts);
+    ensure!(
+        small_tiles.dtype() == DType::U32 && small_tiles.numel() >= max_tiles * 4,
+        "small_tiles must be U32 [>= {}] (got {})",
+        max_tiles * 4,
+        small_tiles.numel()
+    );
+    ensure!(
+        nax_tiles.dtype() == DType::U32 && nax_tiles.numel() >= max_tiles * 4,
+        "nax_tiles must be U32 [>= {}] (got {})",
+        max_tiles * 4,
+        nax_tiles.numel()
+    );
+    ensure!(
+        indirect_args.dtype() == DType::U32
+            && indirect_args.numel() >= MOE_SORTED_INDIRECT_WORDS,
+        "indirect_args must be U32 [>= {MOE_SORTED_INDIRECT_WORDS}]"
+    );
+    if let Some(table) = slot_table {
+        ensure!(
+            table.dtype() == DType::U32 && table.numel() >= num_experts,
+            "slot_table must be U32 [>= {num_experts}]"
+        );
+    }
+    let nax_sg = moe_sorted_nax_sg(ctx);
+    let gx_small_gu = inter.div_ceil(4);
+    let gx_small_dn = h.div_ceil(8);
+    let gx_nax_gu = inter.div_ceil(16 * nax_sg);
+    let gx_nax_dn = h.div_ceil(16 * nax_sg);
+    let pipeline = ctx.pipeline("moe_sort_tiles_t16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            indices.binding(),
+            slot_table.unwrap_or(indices).binding(),
+            ids_sorted.binding(),
+            slot_of.binding(),
+            small_tiles.binding(),
+            nax_tiles.binding(),
+            indirect_args.binding(),
+        ],
+        &[
+            &u32_bytes(num_experts),
+            &u32_bytes(top_k),
+            &u32_bytes(s),
+            &u32_bytes(usize::from(slot_table.is_some())),
+            &u32_bytes(small_max_rows),
+            &u32_bytes(gx_small_gu),
+            &u32_bytes(gx_small_dn),
+            &u32_bytes(gx_nax_gu),
+            &u32_bytes(gx_nax_dn),
+        ],
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+    )?;
+    Ok(MoeSortedPlan { max_tiles, small_max_rows, nax_sg })
+}
+
+/// Indirect sorted fused gate + up + SwiGLU across both buckets (`small_tiles`
+/// via coalesced `uvec4` Q8 for `1..=4` pairs/expert + `nax_tiles` via NAX
+/// `16x16x16` for `> small_max_rows` or Q4). Empty buckets launch 0 workgroups.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_sorted_nax_gate_up(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QuantWeights,
+    up: &QuantWeights,
+    n_per_expert: usize,
+    x: &Tensor,
+    ids_sorted: &Tensor,
+    ea: &Tensor,
+    small_tiles: &Tensor,
+    nax_tiles: &Tensor,
+    indirect_args: &Tensor,
+    plan: MoeSortedPlan,
+) -> Result<()> {
+    ensure!(ctx.matrix_units(), "moe_sorted_nax_gate_up requires matrix units");
+    ensure!(
+        gate.mode() == crate::weights::QuantMode::Affine
+            && up.mode() == crate::weights::QuantMode::Affine
+            && matches!(gate.bits, 4 | 8)
+            && up.bits == gate.bits,
+        "moe_sorted_nax_gate_up requires matching affine Q4/Q8 weights"
+    );
+    ensure!(
+        (up.out_features(), up.in_features(), up.group_size)
+            == (gate.out_features(), gate.in_features(), gate.group_size),
+        "gate/up shapes or group sizes differ"
+    );
+    let k = gate.in_features();
+    let gs = gate.group_size;
+    ensure!(
+        k >= 64
+            && k.is_multiple_of(64)
+            && gs >= 64
+            && gs.is_power_of_two()
+            && k.is_multiple_of(gs),
+        "moe_sorted_nax_gate_up requires K % 64 == 0 and power-of-two GS >= 64"
+    );
+    ensure!(
+        n_per_expert > 0 && gate.out_features().is_multiple_of(n_per_expert),
+        "bad n_per_expert {n_per_expert} for stacked rows {}",
+        gate.out_features()
+    );
+    let s = ids_sorted.numel();
+    ensure!(
+        x.dtype() == DType::BF16
+            && x.shape().len() == 2
+            && x.shape()[1] == k
+            && x.binding().1.is_multiple_of(4),
+        "x must be 4-byte aligned BF16 [M, {k}]"
+    );
+    ensure!(ids_sorted.dtype() == DType::U32 && s > 0, "bad ids_sorted");
+    ensure!(
+        ea.dtype() == DType::BF16 && ea.numel() >= s * n_per_expert,
+        "ea must be BF16 [{s}, {n_per_expert}]"
+    );
+    ensure!(
+        plan.max_tiles > 0
+            && small_tiles.dtype() == DType::U32
+            && small_tiles.numel() >= plan.max_tiles * 4
+            && nax_tiles.dtype() == DType::U32
+            && nax_tiles.numel() >= plan.max_tiles * 4,
+        "bad tiles buffer"
+    );
+    ensure!(
+        indirect_args.dtype() == DType::U32
+            && indirect_args.numel() >= MOE_SORTED_INDIRECT_WORDS,
+        "bad indirect_args"
+    );
+    crate::kernels::ensure_disjoint_quant(gate, ea, "sorted nax gate/ea")?;
+    crate::kernels::ensure_disjoint_quant(up, ea, "sorted nax up/ea")?;
+    crate::kernels::ensure_disjoint(x, ea, "sorted nax x/ea")?;
+    let (ind_buf, ind_off) = indirect_args.binding();
+    let params = [&u32_bytes(k) as &[u8], &u32_bytes(n_per_expert), &u32_bytes(gs)];
+
+    if plan.small_max_rows > 0 {
+        ensure!(
+            gate.bits == 8 && ctx.shader_int8(),
+            "small_max_rows > 0 requires Q8 + shaderInt8"
+        );
+        let small_pipe =
+            ctx.pipeline("moe_sorted_uvec4_q8_gate_up", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_indirect_at(
+            &small_pipe,
+            &[
+                gate.codes.binding(),
+                gate.scales.binding(),
+                gate.biases.binding(),
+                up.codes.binding(),
+                up.scales.binding(),
+                up.biases.binding(),
+                x.binding(),
+                ids_sorted.binding(),
+                ea.binding(),
+                small_tiles.binding(),
+            ],
+            &params,
+            (ind_buf, ind_off),
+            (n_per_expert.div_ceil(4), plan.max_tiles, 1),
+            (32, 1, 1),
+        )?;
+    }
+
+    let nax_name = if gate.bits == 8 {
+        "moe_sorted_nax_q8_gate_up"
+    } else {
+        "moe_sorted_nax_q4_gate_up"
+    };
+    let nax_pipe = ctx.pipeline(nax_name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_indirect_at(
+        &nax_pipe,
+        &[
+            gate.codes.binding(),
+            gate.scales.binding(),
+            gate.biases.binding(),
+            up.codes.binding(),
+            up.scales.binding(),
+            up.biases.binding(),
+            x.binding(),
+            ids_sorted.binding(),
+            ea.binding(),
+            nax_tiles.binding(),
+        ],
+        &params,
+        (ind_buf, ind_off + 24),
+        (n_per_expert.div_ceil(16 * plan.nax_sg), plan.max_tiles, 1),
+        (32 * plan.nax_sg, 1, 1),
+    )
+}
+
+/// Indirect sorted down projection across both buckets (`small_tiles` via
+/// coalesced `uvec4` Q8 for `1..=4` pairs/expert + `nax_tiles` via NAX
+/// `16x16x16` for `> small_max_rows` or Q4). Empty buckets launch 0 workgroups.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_sorted_nax_down(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QuantWeights,
+    n_per_expert: usize,
+    ea: &Tensor,
+    ed: &Tensor,
+    small_tiles: &Tensor,
+    nax_tiles: &Tensor,
+    indirect_args: &Tensor,
+    s: usize,
+    plan: MoeSortedPlan,
+) -> Result<()> {
+    ensure!(ctx.matrix_units(), "moe_sorted_nax_down requires matrix units");
+    ensure!(
+        down.mode() == crate::weights::QuantMode::Affine && matches!(down.bits, 4 | 8),
+        "moe_sorted_nax_down requires affine Q4/Q8 weights"
+    );
+    let k = down.in_features();
+    let gs = down.group_size;
+    ensure!(
+        k >= 64
+            && k.is_multiple_of(64)
+            && gs >= 64
+            && gs.is_power_of_two()
+            && k.is_multiple_of(gs),
+        "moe_sorted_nax_down requires K % 64 == 0 and power-of-two GS >= 64"
+    );
+    ensure!(
+        n_per_expert > 0 && down.out_features().is_multiple_of(n_per_expert),
+        "bad n_per_expert {n_per_expert} for stacked rows {}",
+        down.out_features()
+    );
+    ensure!(
+        ea.dtype() == DType::BF16
+            && ea.numel() >= s * k
+            && ea.binding().1.is_multiple_of(4),
+        "ea must be 4-byte aligned BF16 [{s}, {k}]"
+    );
+    ensure!(
+        ed.dtype() == DType::BF16 && ed.numel() >= s * n_per_expert,
+        "ed must be BF16 [{s}, {n_per_expert}]"
+    );
+    ensure!(
+        plan.max_tiles > 0
+            && small_tiles.dtype() == DType::U32
+            && small_tiles.numel() >= plan.max_tiles * 4
+            && nax_tiles.dtype() == DType::U32
+            && nax_tiles.numel() >= plan.max_tiles * 4,
+        "bad tiles buffer"
+    );
+    ensure!(
+        indirect_args.dtype() == DType::U32
+            && indirect_args.numel() >= MOE_SORTED_INDIRECT_WORDS,
+        "bad indirect_args"
+    );
+    crate::kernels::ensure_disjoint_quant(down, ed, "sorted nax down/ed")?;
+    crate::kernels::ensure_disjoint(ea, ed, "sorted nax ea/ed")?;
+    let (ind_buf, ind_off) = indirect_args.binding();
+    let params = [&u32_bytes(k) as &[u8], &u32_bytes(n_per_expert), &u32_bytes(gs)];
+
+    if plan.small_max_rows > 0 {
+        ensure!(
+            down.bits == 8 && ctx.shader_int8(),
+            "small_max_rows > 0 requires Q8 + shaderInt8"
+        );
+        let small_pipe =
+            ctx.pipeline("moe_sorted_uvec4_q8_down", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_indirect_at(
+            &small_pipe,
+            &[
+                down.codes.binding(),
+                down.scales.binding(),
+                down.biases.binding(),
+                ea.binding(),
+                ed.binding(),
+                small_tiles.binding(),
+            ],
+            &params,
+            (ind_buf, ind_off + 12),
+            (n_per_expert.div_ceil(8), plan.max_tiles, 1),
+            (32, 1, 1),
+        )?;
+    }
+
+    let nax_name = if down.bits == 8 {
+        "moe_sorted_nax_q8_down"
+    } else {
+        "moe_sorted_nax_q4_down"
+    };
+    let nax_pipe = ctx.pipeline(nax_name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_indirect_at(
+        &nax_pipe,
+        &[
+            down.codes.binding(),
+            down.scales.binding(),
+            down.biases.binding(),
+            ea.binding(),
+            ed.binding(),
+            nax_tiles.binding(),
+        ],
+        &params,
+        (ind_buf, ind_off + 36),
+        (n_per_expert.div_ceil(16 * plan.nax_sg), plan.max_tiles, 1),
+        (32 * plan.nax_sg, 1, 1),
     )
 }
 

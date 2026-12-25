@@ -345,9 +345,13 @@ pub(crate) struct SpeculationTurn {
 
 impl SpeculationTurn {
     /// A packed target pass can use these predictions once before it
-    /// advances the prefix and invalidates the rest of the continuation.
-    pub(crate) fn into_proposals(self) -> Vec<u32> {
-        self.continuation.into_inner().map_or_else(Vec::new, |s| s.proposals)
+    /// advances the prefix and invalidates the rest of the continuation,
+    /// preserving whether they originated from the suffix-copy drafter
+    /// (`Speculation::used_copy`).
+    pub(crate) fn into_proposals_with_copy(self) -> (Vec<u32>, bool) {
+        self.continuation
+            .into_inner()
+            .map_or_else(|| (Vec::new(), false), |s| (s.proposals, s.used_copy))
     }
 
     pub(crate) fn yield_after_step(&self) {

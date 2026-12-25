@@ -421,3 +421,112 @@ fn packed_windows_compare_delivered_tokens_and_retry_after_a_loss() {
     }
     assert_eq!(pace.cooldown, 16);
 }
+
+#[test]
+fn join_preserves_drafts_validates_anchor_and_preserves_on_cap_zero() {
+    use super::verify::PendingDraft;
+
+    assert!(PendingDraft::new(10, 42, Vec::new(), false).is_none());
+    let mut slot = PendingDraft::new(10, 42, vec![100, 101, 102, 103], false);
+    assert!(slot.as_ref().is_some_and(|d| d.matches(10, 42)));
+    assert!(slot.as_ref().is_some_and(|d| !d.matches(11, 42)));
+    assert!(slot.as_ref().is_some_and(|d| !d.matches(10, 43)));
+
+    // Receiving 0 spare rows for this turn preserves a valid draft intact.
+    assert!(PendingDraft::take_matching(&mut slot, 10, 42, 0).is_none());
+    assert!(slot.is_some(), "valid draft must survive cap == 0");
+
+    // Stale draft at cap == 0 is cleared automatically.
+    let mut stale = PendingDraft::new(10, 42, vec![100], true);
+    assert!(PendingDraft::take_matching(&mut stale, 11, 42, 0).is_none());
+    assert!(stale.is_none());
+
+    // Matching anchor returns trimmed + full proposals and consumes the slot.
+    let (trimmed, full, from_copy) =
+        PendingDraft::take_matching(&mut slot, 10, 42, 2).expect("matching draft");
+    assert_eq!(trimmed, vec![100, 101]);
+    assert_eq!(full, vec![100, 101, 102, 103]);
+    assert!(!from_copy);
+    assert!(slot.is_none());
+
+    // Wrong anchor token discards the stale draft instead of leaking it.
+    let mut wrong_tok = PendingDraft::new(20, 7, vec![8, 9], true);
+    assert!(PendingDraft::take_matching(&mut wrong_tok, 20, 99, 4).is_none());
+    assert!(wrong_tok.is_none());
+}
+
+#[test]
+fn join_preserves_drafts_keeps_unverified_suffix_after_full_greedy_accept() {
+    use super::verify::PendingDraft;
+
+    let full = vec![10, 20, 30, 40, 50, 60];
+    // Verified first 3 drafts ([10, 20, 30]); target accepted all 3 and drew
+    // bonus token 40 (matching full[3]), so [50, 60] stay valid at (pos+4, 40).
+    let rem = PendingDraft::remainder_after_accept(&full, 3, 4, 104, 40, false)
+        .expect("unverified suffix preserved");
+    assert!(rem.matches(104, 40));
+    let mut slot = Some(rem);
+    let (trimmed, kept_full, from_copy) =
+        PendingDraft::take_matching(&mut slot, 104, 40, 8).expect("consume remainder");
+    assert_eq!(trimmed, vec![50, 60]);
+    assert_eq!(kept_full, vec![50, 60]);
+    assert!(!from_copy);
+
+    // Partial accept (kept < verified_len + 1) invalidates the suffix.
+    assert!(
+        PendingDraft::remainder_after_accept(&full, 3, 3, 103, 99, false).is_none()
+    );
+    // Bonus draw mismatch invalidates the suffix.
+    assert!(
+        PendingDraft::remainder_after_accept(&full, 3, 4, 104, 41, false).is_none()
+    );
+    // No unverified suffix left past the bonus draw -> None.
+    assert!(
+        PendingDraft::remainder_after_accept(&full, 5, 6, 106, 60, false).is_none()
+    );
+    // Zero verified drafts -> None.
+    assert!(
+        PendingDraft::remainder_after_accept(&full, 0, 1, 101, 10, false).is_none()
+    );
+}
+
+#[test]
+fn join_preserves_drafts_isolates_per_request_state_with_zero_cross_leakage() {
+    use super::verify::{PendingDraft, trim_batch_proposals_to_spare};
+
+    // Simulate Request A decoding at (pos=50, tok=500) with 6 in-flight drafts
+    // when Request B joins at (pos=12, tok=900) and Request C joins at (pos=8, tok=700).
+    let mut draft_a =
+        PendingDraft::new(50, 500, vec![501, 502, 503, 504, 505, 506], false);
+    let mut draft_b: Option<PendingDraft> = None;
+    let draft_c: Option<PendingDraft> = None;
+
+    // A keeps its preserved draft while B and C have none (zero leakage).
+    assert!(draft_b.is_none() && draft_c.is_none());
+    let (a_trimmed, a_full, _) =
+        PendingDraft::take_matching(&mut draft_a, 50, 500, 3).expect("A draft intact");
+    assert_eq!(a_trimmed, vec![501, 502, 503]);
+
+    // B and C receive fresh batched neural drafts; trimming to spare never
+    // mixes tokens between B and C.
+    let mut new_batch = vec![vec![901, 902, 903, 904], vec![701, 702, 703, 704]];
+    trim_batch_proposals_to_spare(&mut new_batch, &[4, 4], 5);
+    assert_eq!(new_batch[0].len() + new_batch[1].len(), 5);
+    assert!(new_batch[0].iter().all(|&t| (901..=904).contains(&t)));
+    assert!(new_batch[1].iter().all(|&t| (701..=704).contains(&t)));
+
+    // A accepts all 3 verified drafts + bonus 504 -> preserves [505, 506] for
+    // the next step; B rejects at step 1 -> keeps nothing.
+    draft_a = PendingDraft::remainder_after_accept(&a_full, 3, 4, 54, 504, false);
+    draft_b = PendingDraft::remainder_after_accept(
+        &[901, 902, 903, 904],
+        3,
+        2,
+        14,
+        999,
+        false,
+    );
+    assert!(draft_a.as_ref().is_some_and(|d| d.matches(54, 504)));
+    assert!(draft_b.is_none());
+    assert!(draft_c.is_none());
+}

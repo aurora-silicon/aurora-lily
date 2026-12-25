@@ -353,6 +353,9 @@ struct Row<'g, M: LanguageModel> {
     /// A verifier may leave proposals for this request's next turn only
     /// when the sampler slot owns their distributions as well.
     turn: Option<Box<SpeculationTurn>>,
+    /// In-flight draft proposals preserved across continuous-batching joins,
+    /// prefill interleaving, solo-to-batch transitions, and peer departures.
+    pending_draft: Option<verify::PendingDraft>,
     history: Option<Box<verify::History>>,
     /// The store charges at least this much while the session is active.
     reserve: usize,
@@ -391,6 +394,8 @@ impl<M: LanguageModel> Row<'_, M> {
             None => Action::Keep,
         };
         if action != Action::Keep {
+            self.pending_draft = None;
+            self.turn = None;
             let Row { req: Admitted { parser, out, p, .. }, sink, generated, .. } =
                 self;
             let mut deliver = |t: u32| -> Result<bool> {
@@ -404,6 +409,7 @@ impl<M: LanguageModel> Row<'_, M> {
             self.inserted = true;
             return Ok(());
         }
+        self.pending_draft = None;
         self.generated.push(token);
         self.req.out.drew();
         if stop {
@@ -420,6 +426,20 @@ impl<M: LanguageModel> Row<'_, M> {
         Ok(())
     }
 
+    /// Whether this row holds preserved in-flight draft proposals valid for
+    /// its current `(pos, last_token)` anchor.
+    fn has_preserved_draft(&self) -> bool {
+        if self.turn.is_some() {
+            return true;
+        }
+        let Some(&last) = self.generated.last() else {
+            return false;
+        };
+        self.pending_draft
+            .as_ref()
+            .is_some_and(|d| d.matches(self.req.session.state.pos(), last))
+    }
+
     /// Feeds what the row's thinking control inserted, if anything is
     /// pending ([`Admitted::feed_inserted`]); the state must be at rest.
     fn feed_inserted(
@@ -429,6 +449,8 @@ impl<M: LanguageModel> Row<'_, M> {
         scratch: &mut M::Scratch,
     ) -> Result<()> {
         if std::mem::take(&mut self.inserted) {
+            self.pending_draft = None;
+            self.turn = None;
             self.req.feed_inserted(ctx, model, scratch, &self.generated)?;
         }
         Ok(())
@@ -1075,7 +1097,18 @@ impl<M: LanguageModel> Engine<M> {
         preempt: Option<&EngineQueue>,
         burst: Option<usize>,
     ) -> Result<()> {
-        let Engine { ctx, model, scratch, shutdown, drafts, .. } = self;
+        let Engine { ctx, model, scratch, shutdown, drafts, batch_verify, .. } = self;
+        // When a lone GPU-batched row can be preempted by an arriving request,
+        // give it a `SpeculationTurn` so yielding finishes its verified block
+        // cleanly and preserves its in-flight draft proposals for the joined
+        // batch instead of discarding them.
+        if preempt.is_some()
+            && *drafts > 0
+            && batch_verify.enabled
+            && model.supports_speculation_turns()
+        {
+            row.turn.get_or_insert_with(Box::default);
+        }
         model.move_sampler_counts(
             ctx,
             scratch,
@@ -1157,6 +1190,22 @@ impl<M: LanguageModel> Engine<M> {
                 None => {}
             }
             if row.finish.is_none() {
+                // Anchor any preserved solo-turn draft to the exact post-yield
+                // `(pos, last_token)` so a joining request can consume it in
+                // packed verify without re-drafting, while stale state clears
+                // it automatically.
+                if burst.is_none()
+                    && let Some(turn) = row.turn.take()
+                    && let Some(&last) = row.generated.last()
+                {
+                    let (proposals, from_copy) = turn.into_proposals_with_copy();
+                    row.pending_draft = verify::PendingDraft::new(
+                        row.req.session.state.pos(),
+                        last,
+                        proposals,
+                        from_copy,
+                    );
+                }
                 model.move_sampler_counts(
                     ctx,
                     scratch,
@@ -1255,18 +1304,16 @@ impl<M: LanguageModel> Engine<M> {
             };
             let packed = limit > rows.len();
             let left = max_steps - steps;
-            // Preserve a pending turn's proposals on the first pass. The
-            // neural mode requests drafting even without suffix matches.
+            // Preserve a pending turn's or joined row's draft proposals on the
+            // first pass. The neural mode requests drafting even without suffix
+            // matches.
             let reference = pace.needs_reference()
                 && left >= 4
                 && !neural_active
-                && rows.iter().all(|row| row.turn.is_none());
+                && rows.iter().all(|row| !row.has_preserved_draft());
             let verified = if packed && !reference && pace.cooldown == 0 {
                 self.packed_step(generator, rows, &members, limit, left, &mut pace)?
             } else {
-                for row in rows.iter_mut() {
-                    row.turn = None;
-                }
                 0
             };
             if verified == 0 {
@@ -1361,6 +1408,9 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
             let (draws, _) = model.finish_rows(scratch, current)?;
+            for row in rows.iter_mut() {
+                row.turn = None;
+            }
             take_draws(rows, &draws, members, generator, shutdown.cancel())?;
             if packed {
                 for row in rows.iter_mut() {
@@ -1518,6 +1568,7 @@ impl<M: LanguageModel> Engine<M> {
             generated: Vec::with_capacity(256),
             slot,
             history: None,
+            pending_draft: None,
             turn: (self.schedule.rr_reserve.is_some()
                 && self.drafts > 0
                 && self.model.max_drafts() > 0)

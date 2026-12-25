@@ -1172,6 +1172,12 @@ pub(crate) struct PrefillMoeIo<'a> {
     pub hc_inject: Option<qwen_gguf::HcInjectTarget<'a>>,
 }
 
+#[cfg(target_os = "linux")]
+fn qwen_hc_unfused_env() -> bool {
+    static UNFUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNFUSED.get_or_init(|| std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some())
+}
+
 /// Whether chunked `moe_smallm_q4` execution is enabled for `m = 9..=16` on
 /// Linux (`LILY_MOE_SMALLM_M16`, default on).
 #[cfg(target_os = "linux")]
@@ -1462,6 +1468,101 @@ pub(crate) fn prefill_moe(
                     );
                 }
                 if !any_ext
+                    && io.x.binding().1.is_multiple_of(4)
+                    && ms.ea.binding().1.is_multiple_of(4)
+                    && ms.tile_offsets.numel() >= moe::MOE_SORTED_INDIRECT_WORDS
+                    && ms.blocks_gu.numel()
+                        >= moe::moe_sorted_nax_max_tiles(s_slots, e) * 4
+                    && ms.blocks_dn.numel()
+                        >= moe::moe_sorted_nax_max_tiles(s_slots, e) * 4
+                    && moe::moe_sorted_nax_supported(
+                        ctx, gate_w, up_w, down_w, e, h, inter, m, top_k,
+                    )
+                {
+                    let indirect_args =
+                        ms.tile_offsets.view(0, &[moe::MOE_SORTED_INDIRECT_WORDS])?;
+                    let small_max =
+                        moe::moe_sorted_small_max_rows(ctx, gate_w.bits, down_w.bits);
+                    let plan = moe::moe_sort_tiles_t16(
+                        ctx,
+                        pass,
+                        &ms.indices,
+                        moe_w.slot_of.as_ref(),
+                        &ms.ids_sorted,
+                        &ms.slot_of,
+                        &ms.blocks_gu,
+                        &ms.blocks_dn,
+                        &indirect_args,
+                        e,
+                        top_k,
+                        inter,
+                        h,
+                        small_max,
+                    )?;
+                    pass.memory_barrier_indirect()?;
+                    moe::moe_sorted_nax_gate_up(
+                        ctx,
+                        pass,
+                        gate_w,
+                        up_w,
+                        inter,
+                        io.x,
+                        &ms.ids_sorted,
+                        &ms.ea,
+                        &ms.blocks_gu,
+                        &ms.blocks_dn,
+                        &indirect_args,
+                        plan,
+                    )?;
+                    pass.level_barrier(&[&ms.ea])?;
+                    moe::moe_sorted_nax_down(
+                        ctx,
+                        pass,
+                        down_w,
+                        h,
+                        &ms.ea,
+                        &ms.ed,
+                        &ms.blocks_gu,
+                        &ms.blocks_dn,
+                        &indirect_args,
+                        s_slots,
+                        plan,
+                    )?;
+                    pass.level_barrier(&[&ms.ed, &ms.shared_out])?;
+                    if !qwen_hc_unfused_env()
+                        && let Some(hc) = io.hc_inject
+                        && h.is_multiple_of(4)
+                        && hc.g > 0
+                    {
+                        moe::moe_combine_rows_gate_add_hc_inject(
+                            ctx,
+                            pass,
+                            &ms.ed,
+                            &ms.slot_of,
+                            &ms.scores,
+                            &ms.shared_out,
+                            &ms.shared_gate,
+                            hc.hyper,
+                            hc.inj,
+                            hc.g,
+                            top_k,
+                        )?;
+                        return Ok(true);
+                    }
+                    moe::moe_combine_rows_gate_add(
+                        ctx,
+                        pass,
+                        &ms.ed,
+                        &ms.slot_of,
+                        &ms.scores,
+                        &ms.shared_out,
+                        &ms.shared_gate,
+                        io.out,
+                        top_k,
+                    )?;
+                    return Ok(false);
+                }
+                if !any_ext
                     && moe_smallm_m16_enabled()
                     && moe::moe_smallm_chunked_supported(
                         gate_w, up_w, down_w, h, inter, m, top_k,
@@ -1570,7 +1671,7 @@ pub(crate) fn prefill_moe(
                 return Ok(false);
             }
             #[cfg(target_os = "linux")]
-            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            if !qwen_hc_unfused_env()
                 && let Some(hc) = io.hc_inject
                 && moe::moe_smallm_down_combine_hc_inject_supported(down_w, h, m, hc.g)
             {

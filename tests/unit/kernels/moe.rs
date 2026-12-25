@@ -4292,3 +4292,883 @@ fn moe_decode_hillclimb_timing() {
         (q8_gu_b + q8_dn_b + q4_gu_b + q4_dn_b) / (total_us * 1e3)
     );
 }
+
+/// CPU-reference verification of the sorted packed NAX Q8 MoE pipeline
+/// (`moe_sort_tiles_t16` -> `moe_sorted_nax_gate_up` -> `moe_sorted_nax_down`
+/// -> `moe_combine_rows_gate_add`) across `m = 16, 20, 24, 32, 48, 64`,
+/// including disjoint `1 pair/expert`, duplicate experts (`> 16` rows splitting
+/// across multiple tiles), and `slot_table` remapping.
+#[cfg(target_os = "linux")]
+#[test]
+fn sorted_nax_q8_matches_cpu_ref_wide_m_and_routing_patterns() {
+    let ctx = MetalContext::new().expect("context");
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x50a7_0008);
+    let (e, h, inter, gs, top_k) = (128usize, 128usize, 64usize, 64usize, 4usize);
+    let gate = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+    let up = random_q8_stack(&ctx, &mut rng, e * inter, h, gs);
+    let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
+    let gate_f32: Vec<Vec<f32>> =
+        (0..e).map(|ei| gate.dequant_expert(ei, inter)).collect();
+    let up_f32: Vec<Vec<f32>> = (0..e).map(|ei| up.dequant_expert(ei, inter)).collect();
+    let down_f32: Vec<Vec<f32>> = (0..e).map(|ei| down.dequant_expert(ei, h)).collect();
+
+    // Reverse slot table to exercise expert-cache remapping.
+    let remap_vec: Vec<u32> = (0..e as u32).rev().collect();
+    let remap_t =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&remap_vec), &[e], DType::U32)
+            .expect("remap");
+
+    let cases: &[(usize, &str, bool)] = &[
+        (16, "disjoint_1pair", false),
+        (20, "random", false),
+        (24, "duplicate_hot", false),
+        (32, "random", true),
+        (48, "duplicate_hot", false),
+        (64, "random", false),
+    ];
+
+    for &(m, mode, use_remap) in cases {
+        let s = m * top_k;
+        let x_f32 = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let shared_f32 = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let sgate_f32 = random_vec(&mut rng, m, -3.0, 3.0);
+        let scores_f32 = random_vec(&mut rng, s, 0.05, 0.5);
+        let mut indices = Vec::with_capacity(s);
+        match mode {
+            "disjoint_1pair" => {
+                // Every routed pair hits a unique expert -> exactly 1 pair/expert.
+                assert!(s <= e);
+                for i in 0..s {
+                    indices.push(((i * 7 + 3) % e) as u32);
+                }
+            }
+            "duplicate_hot" => {
+                // Concentrate heavy traffic on expert 0 (>16 rows -> multi-tile
+                // split + tail tile) while leaving other experts at 1..3 pairs.
+                for r in 0..m {
+                    indices.push(0); // m pairs on expert 0!
+                    indices.push(((r % 3) + 1) as u32);
+                    indices.push(((r + 10) % e) as u32);
+                    indices.push(((r * 5 + 31) % e) as u32);
+                }
+            }
+            _ => {
+                for _ in 0..m {
+                    let mut chosen = Vec::with_capacity(top_k);
+                    while chosen.len() < top_k {
+                        let cand = rng.gen_range(0..e as u32);
+                        if !chosen.contains(&cand) {
+                            chosen.push(cand);
+                        }
+                    }
+                    indices.extend(chosen);
+                }
+            }
+        }
+
+        let t_x = Tensor::from_f32_as_bf16(&ctx, &x_f32, &[m, h]).expect("x");
+        let t_idx = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&indices),
+            &[m, top_k],
+            DType::U32,
+        )
+        .expect("idx");
+        let t_scores =
+            Tensor::from_f32(&ctx, &scores_f32, &[m, top_k]).expect("scores");
+        let t_sh =
+            Tensor::from_f32_as_bf16(&ctx, &shared_f32, &[m, h]).expect("shared");
+        let t_sg = Tensor::from_f32_as_bf16(&ctx, &sgate_f32, &[m]).expect("sgate");
+        let max_tiles = moe_sorted_nax_max_tiles(s, e);
+        let t_ids_sorted = Tensor::zeros(&ctx, &[s], DType::U32).expect("ids_sorted");
+        let t_slot_of = Tensor::zeros(&ctx, &[m, top_k], DType::U32).expect("slot_of");
+        let t_small_tiles =
+            Tensor::zeros(&ctx, &[max_tiles * 4], DType::U32).expect("small_tiles");
+        let t_nax_tiles =
+            Tensor::zeros(&ctx, &[max_tiles * 4], DType::U32).expect("nax_tiles");
+        let t_indirect =
+            Tensor::zeros(&ctx, &[MOE_SORTED_INDIRECT_WORDS], DType::U32).expect("ind");
+        let t_ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");
+        let t_ed = Tensor::zeros(&ctx, &[s, h], DType::BF16).expect("ed");
+        let t_out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+
+        // Verify both hybrid (small_max_rows=4 -> exercises uvec4 1..=4 + NAX >4)
+        // and pure-NAX (small_max_rows=0 -> exercises NAX from 1 pair/expert).
+        for small_max in [moe_sorted_small_max_rows(&ctx, 8, 8), 0usize] {
+            let pass = ctx.begin_concurrent().expect("pass");
+            let plan = moe_sort_tiles_t16(
+                &ctx,
+                &pass,
+                &t_idx,
+                use_remap.then_some(&remap_t),
+                &t_ids_sorted,
+                &t_slot_of,
+                &t_small_tiles,
+                &t_nax_tiles,
+                &t_indirect,
+                e,
+                top_k,
+                inter,
+                h,
+                small_max,
+            )
+            .expect("sort_tiles_t16");
+            assert_eq!(plan.max_tiles, max_tiles);
+            pass.memory_barrier_indirect().expect("b1");
+            moe_sorted_nax_gate_up(
+                &ctx,
+                &pass,
+                &gate.w,
+                &up.w,
+                inter,
+                &t_x,
+                &t_ids_sorted,
+                &t_ea,
+                &t_small_tiles,
+                &t_nax_tiles,
+                &t_indirect,
+                plan,
+            )
+            .expect("sorted_nax_gate_up");
+            pass.level_barrier(&[&t_ea]).expect("b2");
+            moe_sorted_nax_down(
+                &ctx,
+                &pass,
+                &down.w,
+                h,
+                &t_ea,
+                &t_ed,
+                &t_small_tiles,
+                &t_nax_tiles,
+                &t_indirect,
+                s,
+                plan,
+            )
+            .expect("sorted_nax_down");
+            pass.level_barrier(&[&t_ed]).expect("b3");
+            moe_combine_rows_gate_add(
+                &ctx, &pass, &t_ed, &t_slot_of, &t_scores, &t_sh, &t_sg, &t_out, top_k,
+            )
+            .expect("combine");
+            pass.commit_wait().expect("commit");
+
+            let got_ea = t_ea.to_f32().expect("read ea");
+            let slot_of_host = t_slot_of.to_u32().expect("read slot_of");
+            let rx = cpu_ref::round_bf16(&x_f32);
+            let rsh = cpu_ref::round_bf16(&shared_f32);
+            let rsg = cpu_ref::round_bf16(&sgate_f32);
+            let mut expected_ea = vec![0.0f32; s * inter];
+            let mut expected = vec![0.0f32; m * h];
+            for row in 0..m {
+                let mut acc = vec![0.0f32; h];
+                for kk in 0..top_k {
+                    let raw_e = indices[row * top_k + kk] as usize;
+                    let ex = if use_remap { remap_vec[raw_e] as usize } else { raw_e };
+                    let sc = scores_f32[row * top_k + kk];
+                    let sl = slot_of_host[row * top_k + kk] as usize;
+                    let mut ea_row = vec![0.0f32; inter];
+                    for j in 0..inter {
+                        let mut g = 0.0f32;
+                        let mut u = 0.0f32;
+                        for k0 in 0..h {
+                            let xv = rx[row * h + k0];
+                            g += xv * gate_f32[ex][j * h + k0];
+                            u += xv * up_f32[ex][j * h + k0];
+                        }
+                        let gb = bf16::from_f32(g).to_f32();
+                        let ub = bf16::from_f32(u).to_f32();
+                        ea_row[j] =
+                            bf16::from_f32((gb / (1.0 + (-gb).exp())) * ub).to_f32();
+                        expected_ea[sl * inter + j] = ea_row[j];
+                    }
+                    for c in 0..h {
+                        let mut d = 0.0f32;
+                        for j in 0..inter {
+                            d += ea_row[j] * down_f32[ex][c * inter + j];
+                        }
+                        acc[c] += sc * bf16::from_f32(d).to_f32();
+                    }
+                }
+                let sg_w = 1.0 / (1.0 + (-rsg[row]).exp());
+                for c in 0..h {
+                    expected[row * h + c] =
+                        bf16::from_f32(acc[c]).to_f32() + sg_w * rsh[row * h + c];
+                }
+            }
+            let ea_scale = expected_ea.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            cpu_ref::assert_close(
+                &got_ea,
+                &expected_ea,
+                (3e-2f32).max(2e-2 * ea_scale),
+                2e-2,
+            );
+            let got = t_out.to_f32().expect("read out");
+            let out_scale = expected.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            cpu_ref::assert_close(
+                &got,
+                &expected,
+                (3e-2f32).max(2e-2 * out_scale),
+                2e-2,
+            );
+
+            // For m=16 disjoint 1-pair/expert on the uvec4 Q8 fast path, verify
+            // bit-exact parity against moe_smallm_chunked.
+            if m == 16 && mode == "disjoint_1pair" && small_max > 0 {
+                let sm_ea =
+                    Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("smea");
+                let sm_out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("smout");
+                let pass = ctx.begin_concurrent().expect("sm pass");
+                moe_smallm_chunked(
+                    &ctx, &pass, &gate.w, &up.w, &down.w, h, inter, &t_x, &t_idx,
+                    &t_scores, &sm_ea, &t_sh, &t_sg, &sm_out, m, top_k,
+                )
+                .expect("smallm chunked");
+                pass.commit_wait().expect("sm commit");
+                assert_eq!(
+                    t_out.contents(),
+                    sm_out.contents(),
+                    "uvec4 Q8 1-pair/expert must be bit-identical to moe_smallm_chunked"
+                );
+            }
+        }
+    }
+}
+
+/// CPU-reference verification of `moe_sorted_nax_{q8,q4}_{gate_up,down}` on
+/// odd `N` (`N = 1, 17, 33, 65`) and tail tiles (`rows = 1, 5, 17, 19`).
+#[cfg(target_os = "linux")]
+#[test]
+fn sorted_nax_odd_n_and_tail_tiles_match_cpu_ref() {
+    let ctx = MetalContext::new().expect("context");
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x50a7_0dd1);
+    let (e, k_in, gs, top_k) = (16usize, 128usize, 64usize, 2usize);
+
+    for bits in [8usize, 4usize] {
+        for &n_odd in &[1usize, 17usize, 33usize, 65usize] {
+            let (gate_w, gate_f32, up_w, up_f32, down_w, down_f32) = if bits == 8 {
+                let g = random_q8_stack(&ctx, &mut rng, e * n_odd, k_in, gs);
+                let u = random_q8_stack(&ctx, &mut rng, e * n_odd, k_in, gs);
+                let d = random_q8_stack(&ctx, &mut rng, e * n_odd, k_in, gs);
+                let gf: Vec<Vec<f32>> =
+                    (0..e).map(|ei| g.dequant_expert(ei, n_odd)).collect();
+                let uf: Vec<Vec<f32>> =
+                    (0..e).map(|ei| u.dequant_expert(ei, n_odd)).collect();
+                let df: Vec<Vec<f32>> =
+                    (0..e).map(|ei| d.dequant_expert(ei, n_odd)).collect();
+                (g.w, gf, u.w, uf, d.w, df)
+            } else {
+                let (gw, gf_all) =
+                    random_quant_stack(&ctx, &mut rng, e * n_odd, k_in, gs);
+                let (uw, uf_all) =
+                    random_quant_stack(&ctx, &mut rng, e * n_odd, k_in, gs);
+                let (dw, df_all) =
+                    random_quant_stack(&ctx, &mut rng, e * n_odd, k_in, gs);
+                let split = |all: Vec<f32>| -> Vec<Vec<f32>> {
+                    (0..e)
+                        .map(|ei| {
+                            all[ei * n_odd * k_in..(ei + 1) * n_odd * k_in].to_vec()
+                        })
+                        .collect()
+                };
+                (gw, split(gf_all), uw, split(uf_all), dw, split(df_all))
+            };
+
+            // m = 19 -> expert 0 gets 19 pairs (16 + 3 tail tile), expert 1.. gets 1 pair each.
+            let m = 19usize;
+            let s = m * top_k;
+            let mut indices = Vec::with_capacity(s);
+            for r in 0..m {
+                indices.push(0u32);
+                indices.push((1 + (r % (e - 1))) as u32);
+            }
+            let x_f32 = random_vec(&mut rng, m * k_in, -1.0, 1.0);
+            let ea_in_f32 = random_vec(&mut rng, s * k_in, -1.0, 1.0);
+
+            let t_x = Tensor::from_f32_as_bf16(&ctx, &x_f32, &[m, k_in]).expect("x");
+            let t_ea_in =
+                Tensor::from_f32_as_bf16(&ctx, &ea_in_f32, &[s, k_in]).expect("ea_in");
+            let t_idx = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&indices),
+                &[m, top_k],
+                DType::U32,
+            )
+            .expect("idx");
+            let max_tiles = moe_sorted_nax_max_tiles(s, e);
+            let t_ids = Tensor::zeros(&ctx, &[s], DType::U32).expect("ids");
+            let t_slot_of =
+                Tensor::zeros(&ctx, &[m, top_k], DType::U32).expect("slot_of");
+            let t_small_tiles =
+                Tensor::zeros(&ctx, &[max_tiles * 4], DType::U32).expect("small_tiles");
+            let t_nax_tiles =
+                Tensor::zeros(&ctx, &[max_tiles * 4], DType::U32).expect("nax_tiles");
+            let t_indirect =
+                Tensor::zeros(&ctx, &[MOE_SORTED_INDIRECT_WORDS], DType::U32)
+                    .expect("ind");
+            let t_gu_out =
+                Tensor::zeros(&ctx, &[s, n_odd], DType::BF16).expect("gu_out");
+            let t_dn_out =
+                Tensor::zeros(&ctx, &[s, n_odd], DType::BF16).expect("dn_out");
+
+            let modes: &[usize] =
+                if bits == 8 && ctx.shader_int8() { &[4, 0] } else { &[0] };
+            for &small_max in modes {
+                let pass = ctx.begin_concurrent().expect("pass");
+                let plan = moe_sort_tiles_t16(
+                    &ctx,
+                    &pass,
+                    &t_idx,
+                    None,
+                    &t_ids,
+                    &t_slot_of,
+                    &t_small_tiles,
+                    &t_nax_tiles,
+                    &t_indirect,
+                    e,
+                    top_k,
+                    n_odd,
+                    n_odd,
+                    small_max,
+                )
+                .expect("sort");
+                pass.memory_barrier_indirect().expect("b1");
+                moe_sorted_nax_gate_up(
+                    &ctx,
+                    &pass,
+                    &gate_w,
+                    &up_w,
+                    n_odd,
+                    &t_x,
+                    &t_ids,
+                    &t_gu_out,
+                    &t_small_tiles,
+                    &t_nax_tiles,
+                    &t_indirect,
+                    plan,
+                )
+                .expect("gu");
+                moe_sorted_nax_down(
+                    &ctx,
+                    &pass,
+                    &down_w,
+                    n_odd,
+                    &t_ea_in,
+                    &t_dn_out,
+                    &t_small_tiles,
+                    &t_nax_tiles,
+                    &t_indirect,
+                    s,
+                    plan,
+                )
+                .expect("dn");
+                pass.commit_wait().expect("commit");
+
+                let slot_of_host = t_slot_of.to_u32().expect("slot_of");
+                let rx = cpu_ref::round_bf16(&x_f32);
+                let rea = cpu_ref::round_bf16(&ea_in_f32);
+                let mut exp_gu = vec![0.0f32; s * n_odd];
+                let mut exp_dn = vec![0.0f32; s * n_odd];
+                for p in 0..s {
+                    let row = p / top_k;
+                    let ex = indices[p] as usize;
+                    let sl = slot_of_host[p] as usize;
+                    for j in 0..n_odd {
+                        let mut g = 0.0f32;
+                        let mut u = 0.0f32;
+                        let mut d = 0.0f32;
+                        for k0 in 0..k_in {
+                            let xv = rx[row * k_in + k0];
+                            g += xv * gate_f32[ex][j * k_in + k0];
+                            u += xv * up_f32[ex][j * k_in + k0];
+                            d += rea[sl * k_in + k0] * down_f32[ex][j * k_in + k0];
+                        }
+                        let gb = bf16::from_f32(g).to_f32();
+                        let ub = bf16::from_f32(u).to_f32();
+                        exp_gu[sl * n_odd + j] = (gb / (1.0 + (-gb).exp())) * ub;
+                        exp_dn[sl * n_odd + j] = d;
+                    }
+                }
+                cpu_ref::assert_close(
+                    &t_gu_out.to_f32().expect("gu"),
+                    &exp_gu,
+                    3e-2,
+                    3e-2,
+                );
+                cpu_ref::assert_close(
+                    &t_dn_out.to_f32().expect("dn"),
+                    &exp_dn,
+                    3e-2,
+                    3e-2,
+                );
+            }
+        }
+    }
+}
+
+/// Verifies `moe_combine_rows_gate_add_hc_inject` is bit-identical to
+/// `moe_combine_rows_gate_add` followed by `hc_inject_bf16`.
+#[cfg(target_os = "linux")]
+#[test]
+fn combine_rows_gate_add_hc_inject_matches_unfused_bits() {
+    use crate::kernels::hc::hc_inject_bf16;
+
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0xc0ab_1e4c);
+    let (m, h, top_k, g) = (24usize, 128usize, 8usize, 4usize);
+    let s = m * top_k;
+    let ed = Tensor::from_f32_as_bf16(
+        &ctx,
+        &random_vec(&mut rng, s * h, -1.0, 1.0),
+        &[s, h],
+    )
+    .expect("ed");
+    let slots_host: Vec<u32> = (0..s as u32).rev().collect();
+    let slots = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&slots_host),
+        &[m, top_k],
+        DType::U32,
+    )
+    .expect("slots");
+    let scores =
+        Tensor::from_f32(&ctx, &random_vec(&mut rng, s, 0.05, 0.5), &[m, top_k])
+            .expect("scores");
+    let shared = Tensor::from_f32_as_bf16(
+        &ctx,
+        &random_vec(&mut rng, m * h, -1.0, 1.0),
+        &[m, h],
+    )
+    .expect("shared");
+    let gate =
+        Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m, -1.0, 1.0), &[m])
+            .expect("gate");
+    let inj = Tensor::from_f32_as_bf16(
+        &ctx,
+        &random_vec(&mut rng, m * g, -1.0, 1.0),
+        &[m, g],
+    )
+    .expect("inj");
+    let hyper_init = random_vec(&mut rng, m * g * h, -1.0, 1.0);
+    let hyper_ref =
+        Tensor::from_f32_as_bf16(&ctx, &hyper_init, &[m, g * h]).expect("href");
+    let hyper_fused =
+        Tensor::from_f32_as_bf16(&ctx, &hyper_init, &[m, g * h]).expect("hfused");
+    let out_tmp = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out_tmp");
+
+    let pass = ctx.begin_concurrent().expect("pass");
+    moe_combine_rows_gate_add(
+        &ctx, &pass, &ed, &slots, &scores, &shared, &gate, &out_tmp, top_k,
+    )
+    .expect("unfused combine");
+    pass.level_barrier(&[&out_tmp]).expect("b");
+    hc_inject_bf16(&ctx, &pass, &hyper_ref, &out_tmp, &inj, h, g).expect("hc");
+    moe_combine_rows_gate_add_hc_inject(
+        &ctx,
+        &pass,
+        &ed,
+        &slots,
+        &scores,
+        &shared,
+        &gate,
+        &hyper_fused,
+        &inj,
+        g,
+        top_k,
+    )
+    .expect("fused combine");
+    pass.commit_wait().expect("commit");
+
+    assert_eq!(hyper_fused.contents(), hyper_ref.contents());
+}
+
+/// Micro-kernel timing probe comparing Q8 `moe_smallm_chunked`, `Grouped(T32Sg4)`
+/// BF16 NAX, `Grouped(T32Sg4)` INT8 NAX, and our new Sorted Packed NAX (`T = 16`)
+/// at Qwen4-35B-A3B `oQ8e` dims (`E=256, H=2048, inter=512, top_k=8, GS=64`)
+/// across `m = 8, 12, 16, 20, 24, 32, 48, 64, 128`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn sorted_nax_q8_verify_timing() {
+    use crate::kernels::elementwise::gather_rows_bf16;
+    use crate::kernels::quant::{
+        MoeTile, gather_quant_i8_g32, gemm_q8_grouped_nt, gemm_quant_grouped_i8_nt,
+        silu_mul_quant_i8_g32,
+    };
+
+    let ctx = MetalContext::new().expect("context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping sorted_nax_q8_verify_timing: no matrix units");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x50a7_cafe);
+    let (e, h, inter, gs, top_k) = (256usize, 2048usize, 512usize, 64usize, 8usize);
+    let layers = 4usize;
+    let stacks: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..layers)
+        .map(|_| {
+            (
+                random_q8_stack_gpu(&ctx, &mut rng, e * inter, h, gs),
+                random_q8_stack_gpu(&ctx, &mut rng, e * inter, h, gs),
+                random_q8_stack_gpu(&ctx, &mut rng, e * h, inter, gs),
+            )
+        })
+        .collect();
+
+    let max_m = 128usize;
+    let max_s = max_m * top_k;
+    let tile = MoeTile::T32Sg4;
+    let max_cap = max_s.div_ceil(tile.rows()) + e.min(max_s);
+    let counts = Tensor::zeros(&ctx, &[e], DType::U32).expect("counts");
+    let cursors = Tensor::zeros(&ctx, &[e], DType::U32).expect("cursors");
+    let offsets = Tensor::zeros(&ctx, &[e + 1], DType::U32).expect("offsets");
+    let tile_offsets = Tensor::zeros(&ctx, &[e + 1], DType::U32).expect("tile_offsets");
+    let ids_sorted = Tensor::zeros(&ctx, &[max_s], DType::U32).expect("ids_sorted");
+    let slot_of = Tensor::zeros(&ctx, &[max_m, top_k], DType::U32).expect("slot_of");
+    let blocks_gu =
+        Tensor::zeros(&ctx, &[max_cap * (inter / 64) * 4], DType::U32).expect("bgu");
+    let blocks_dn =
+        Tensor::zeros(&ctx, &[max_cap * (h / 64) * 4], DType::U32).expect("bdn");
+    let gx = Tensor::zeros(&ctx, &[max_s, h], DType::BF16).expect("gx");
+    let eg = Tensor::zeros(&ctx, &[max_s, inter], DType::BF16).expect("eg");
+    let eu = Tensor::zeros(&ctx, &[max_s, inter], DType::BF16).expect("eu");
+    let ea = Tensor::zeros(&ctx, &[max_s, inter], DType::BF16).expect("ea");
+    let ed = Tensor::zeros(&ctx, &[max_s, h], DType::BF16).expect("ed");
+    let out = Tensor::zeros(&ctx, &[max_m, h], DType::BF16).expect("out");
+
+    let time_us = |iters: usize, f: &dyn Fn(&ComputePass<'_>, usize)| -> f64 {
+        let mut samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..iters {
+                f(&pass, i);
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            samples.push(secs * 1e6 / iters as f64);
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    };
+
+    eprintln!(
+        "Qwen4-35B oQ8e MoE verify timing (E={e}, H={h}, I={inter}, K={top_k}, SG={}, small_max={}):",
+        moe_sorted_nax_sg(&ctx),
+        moe_sorted_small_max_rows(&ctx, 8, 8),
+    );
+    for &m in &[8usize, 12, 16, 20, 24, 32, 48, 64, 128] {
+        let s = m * top_k;
+        let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+        let idx_host = inp.indices.to_u32().expect("idx");
+        let mut uniq = idx_host.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let active_e = uniq.len();
+
+        let cap = s.div_ceil(tile.rows()) + e.min(s);
+        let ids_v = ids_sorted.view(0, &[s]).expect("ids_v");
+        let slot_v = slot_of.view(0, &[m, top_k]).expect("slot_v");
+        let bgu_v = blocks_gu.view(0, &[cap * (inter / 64) * 4]).expect("bgu_v");
+        let bdn_v = blocks_dn.view(0, &[cap * (h / 64) * 4]).expect("bdn_v");
+        let gx_v = gx.view(0, &[s, h]).expect("gx_v");
+        let eg_v = eg.view(0, &[s, inter]).expect("eg_v");
+        let eu_v = eu.view(0, &[s, inter]).expect("eu_v");
+        let ea_v = ea.view(0, &[s, inter]).expect("ea_v");
+        let ed_v = ed.view(0, &[s, h]).expect("ed_v");
+        let out_v = out.view(0, &[m, h]).expect("out_v");
+        let ind_v = tile_offsets.view(0, &[MOE_SORTED_INDIRECT_WORDS]).expect("ind_v");
+        let small_max = moe_sorted_small_max_rows(&ctx, 8, 8);
+        let iters = if m <= 24 { 16 } else { 8 };
+
+        let smallm_us = if m <= MOE_SMALLM_MAX_M {
+            Some(time_us(iters, &|pass, i| {
+                let (gate, up, down) = &stacks[i % layers];
+                moe_smallm_gate_up(
+                    &ctx,
+                    pass,
+                    gate,
+                    up,
+                    inter,
+                    &inp.x,
+                    &inp.indices,
+                    &ea_v,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&ea_v]).unwrap();
+                moe_smallm_down_combine(
+                    &ctx,
+                    pass,
+                    down,
+                    h,
+                    &ea_v,
+                    &inp.indices,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &out_v,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&out_v]).unwrap();
+            }))
+        } else if m <= MOE_SMALLM_M16_MAX_M {
+            Some(time_us(iters, &|pass, i| {
+                let (gate, up, down) = &stacks[i % layers];
+                moe_smallm_chunked(
+                    &ctx,
+                    pass,
+                    gate,
+                    up,
+                    down,
+                    h,
+                    inter,
+                    &inp.x,
+                    &inp.indices,
+                    &inp.scores,
+                    &ea_v,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &out_v,
+                    m,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&out_v]).unwrap();
+            }))
+        } else {
+            None
+        };
+
+        let grouped_bf16_us = time_us(iters, &|pass, i| {
+            let (gate, up, down) = &stacks[i % layers];
+            fill_zero_u32(&ctx, pass, &counts).unwrap();
+            fill_zero_u32(&ctx, pass, &cursors).unwrap();
+            pass.level_barrier(&[&counts, &cursors]).unwrap();
+            moe_sort_slots(
+                &ctx,
+                pass,
+                &MoeSortBuffers {
+                    indices: &inp.indices,
+                    counts: &counts,
+                    cursors: &cursors,
+                    offsets: &offsets,
+                    tile_offsets: &tile_offsets,
+                    ids_sorted: &ids_v,
+                    slot_of: &slot_v,
+                },
+                e,
+                top_k,
+                tile.rows(),
+            )
+            .unwrap();
+            pass.level_barrier(&[&ids_v, &offsets, &tile_offsets, &slot_v]).unwrap();
+            gather_rows_bf16(&ctx, pass, &inp.x, &ids_v, &gx_v).unwrap();
+            moe_build_blocks(
+                &ctx,
+                pass,
+                &offsets,
+                &tile_offsets,
+                &bgu_v,
+                None,
+                e,
+                inter,
+                tile.rows(),
+            )
+            .unwrap();
+            moe_build_blocks(
+                &ctx,
+                pass,
+                &offsets,
+                &tile_offsets,
+                &bdn_v,
+                None,
+                e,
+                h,
+                tile.rows(),
+            )
+            .unwrap();
+            pass.level_barrier(&[&gx_v, &bgu_v, &bdn_v]).unwrap();
+            let nb_gu = cap * (inter / 64);
+            let nb_dn = cap * (h / 64);
+            gemm_q8_grouped_nt(&ctx, pass, &gx_v, gate, &eg_v, &bgu_v, nb_gu, tile)
+                .unwrap();
+            gemm_q8_grouped_nt(&ctx, pass, &gx_v, up, &eu_v, &bgu_v, nb_gu, tile)
+                .unwrap();
+            pass.level_barrier(&[&eg_v, &eu_v]).unwrap();
+            silu_mul_bf16(&ctx, pass, &eg_v, &eu_v, &ea_v).unwrap();
+            pass.level_barrier(&[&ea_v]).unwrap();
+            gemm_q8_grouped_nt(&ctx, pass, &ea_v, down, &ed_v, &bdn_v, nb_dn, tile)
+                .unwrap();
+            pass.level_barrier(&[&ed_v]).unwrap();
+            moe_combine_rows_gate_add(
+                &ctx,
+                pass,
+                &ed_v,
+                &slot_v,
+                &inp.scores,
+                &inp.shared_out,
+                &inp.shared_gate,
+                &out_v,
+                top_k,
+            )
+            .unwrap();
+            pass.level_barrier(&[&out_v]).unwrap();
+        });
+
+        let grouped_i8_us = if ctx.matrix16_int8() {
+            Some(time_us(iters, &|pass, i| {
+                let (gate, up, down) = &stacks[i % layers];
+                fill_zero_u32(&ctx, pass, &counts).unwrap();
+                fill_zero_u32(&ctx, pass, &cursors).unwrap();
+                pass.level_barrier(&[&counts, &cursors]).unwrap();
+                moe_sort_slots(
+                    &ctx,
+                    pass,
+                    &MoeSortBuffers {
+                        indices: &inp.indices,
+                        counts: &counts,
+                        cursors: &cursors,
+                        offsets: &offsets,
+                        tile_offsets: &tile_offsets,
+                        ids_sorted: &ids_v,
+                        slot_of: &slot_v,
+                    },
+                    e,
+                    top_k,
+                    tile.rows(),
+                )
+                .unwrap();
+                pass.level_barrier(&[&ids_v, &offsets, &tile_offsets, &slot_v])
+                    .unwrap();
+                gather_quant_i8_g32(&ctx, pass, &inp.x, &ids_v, &gx_v, s, h).unwrap();
+                moe_build_blocks(
+                    &ctx,
+                    pass,
+                    &offsets,
+                    &tile_offsets,
+                    &bgu_v,
+                    None,
+                    e,
+                    inter,
+                    tile.rows(),
+                )
+                .unwrap();
+                moe_build_blocks(
+                    &ctx,
+                    pass,
+                    &offsets,
+                    &tile_offsets,
+                    &bdn_v,
+                    None,
+                    e,
+                    h,
+                    tile.rows(),
+                )
+                .unwrap();
+                pass.level_barrier(&[&gx_v, &bgu_v, &bdn_v]).unwrap();
+                let nb_gu = cap * (inter / 64);
+                let nb_dn = cap * (h / 64);
+                gemm_quant_grouped_i8_nt(
+                    &ctx, pass, &gx_v, s, gate, &eg_v, &bgu_v, nb_gu, tile,
+                )
+                .unwrap();
+                gemm_quant_grouped_i8_nt(
+                    &ctx, pass, &gx_v, s, up, &eu_v, &bgu_v, nb_gu, tile,
+                )
+                .unwrap();
+                pass.level_barrier(&[&eg_v, &eu_v]).unwrap();
+                silu_mul_quant_i8_g32(&ctx, pass, &eg_v, &eu_v, &ea_v, s, inter)
+                    .unwrap();
+                pass.level_barrier(&[&ea_v]).unwrap();
+                gemm_quant_grouped_i8_nt(
+                    &ctx, pass, &ea_v, s, down, &ed_v, &bdn_v, nb_dn, tile,
+                )
+                .unwrap();
+                pass.level_barrier(&[&ed_v]).unwrap();
+                moe_combine_rows_gate_add(
+                    &ctx,
+                    pass,
+                    &ed_v,
+                    &slot_v,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &out_v,
+                    top_k,
+                )
+                .unwrap();
+                pass.level_barrier(&[&out_v]).unwrap();
+            }))
+        } else {
+            None
+        };
+
+        let sorted_nax_us = time_us(iters, &|pass, i| {
+            let (gate, up, down) = &stacks[i % layers];
+            let plan = moe_sort_tiles_t16(
+                &ctx,
+                pass,
+                &inp.indices,
+                None,
+                &ids_v,
+                &slot_v,
+                &bgu_v,
+                &bdn_v,
+                &ind_v,
+                e,
+                top_k,
+                inter,
+                h,
+                small_max,
+            )
+            .unwrap();
+            pass.memory_barrier_indirect().unwrap();
+            moe_sorted_nax_gate_up(
+                &ctx, pass, gate, up, inter, &inp.x, &ids_v, &ea_v, &bgu_v, &bdn_v,
+                &ind_v, plan,
+            )
+            .unwrap();
+            pass.level_barrier(&[&ea_v]).unwrap();
+            moe_sorted_nax_down(
+                &ctx, pass, down, h, &ea_v, &ed_v, &bgu_v, &bdn_v, &ind_v, s, plan,
+            )
+            .unwrap();
+            pass.level_barrier(&[&ed_v]).unwrap();
+            moe_combine_rows_gate_add(
+                &ctx,
+                pass,
+                &ed_v,
+                &slot_v,
+                &inp.scores,
+                &inp.shared_out,
+                &inp.shared_gate,
+                &out_v,
+                top_k,
+            )
+            .unwrap();
+            pass.level_barrier(&[&out_v]).unwrap();
+        });
+
+        let sm_str =
+            smallm_us.map_or_else(|| "    n/a".to_string(), |v| format!("{v:7.1}"));
+        let i8_str =
+            grouped_i8_us.map_or_else(|| "    n/a".to_string(), |v| format!("{v:7.1}"));
+        let ref_us = grouped_i8_us.unwrap_or(grouped_bf16_us);
+        let gain_vs_grouped = (1.0 - sorted_nax_us / ref_us) * 100.0;
+        eprintln!(
+            "m={m:3} (S={s:4}, active_E={active_e:3}, avg={:.2}/E): smallm={sm_str} us | grp_bf16={grouped_bf16_us:7.1} us | grp_i8={i8_str} us | sorted_nax={sorted_nax_us:7.1} us ({gain_vs_grouped:+.1}% vs grp_i8)",
+            s as f64 / active_e as f64,
+        );
+    }
+}
