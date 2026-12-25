@@ -208,3 +208,50 @@ fn gpu_state_codec_matches_cpu_reference() -> Result<()> {
     }
     Ok(())
 }
+
+/// Every tie between two codes, and the FP32 values right below and above it,
+/// under all 128 BF16 mantissas. A division that is off by one ULP puts some
+/// of them on the wrong side, so the GPU only agrees with the CPU on these when
+/// it does not trust the quotient alone.
+#[test]
+fn codes_next_to_ties_match_on_gpu_and_cpu() -> Result<()> {
+    let mut vals: Vec<f32> = Vec::new();
+    for m in 0..128u32 {
+        let scale = f32::from_bits((0x3F80 + m) << 16) * 2f32.powi(m as i32 % 21 - 10);
+        let near = (0..127).flat_map(|c| {
+            let tie = (c as f32 + 0.5) * scale;
+            [tie.next_down(), tie, tie.next_up()]
+        });
+        let near: Vec<f32> = near.flat_map(|v| [v, -v]).collect();
+        for part in near.chunks(STATE_CODEC_BLOCK - 1) {
+            vals.push(127.0 * scale); // makes `scale` the block's scale
+            vals.extend(part);
+            vals.resize(vals.len().next_multiple_of(STATE_CODEC_BLOCK), 0.0);
+        }
+    }
+    let cols = 128;
+    vals.resize(vals.len().next_multiple_of(cols), 0.0);
+    let rows = vals.len() / cols;
+
+    let cpu = quantize_f32_to_codec_bytes(&vals, rows, cols)?;
+    let (codes, scales) = cpu.split_at(vals.len());
+    for (i, (&v, &code)) in vals.iter().zip(codes).enumerate() {
+        let at = i / STATE_CODEC_BLOCK * 2;
+        let scale = bf16_bits_to_f32(u16::from_le_bytes([scales[at], scales[at + 1]]));
+        // FP64 holds both and separates the quotient from the tie.
+        let want = if scale > 0.0 {
+            (f64::from(v) / f64::from(scale)).round_ties_even()
+        } else {
+            0.0
+        };
+        assert_eq!(f64::from(code as i8), want, "{v:e} / {scale:e}");
+    }
+
+    let ctx = MetalContext::new()?;
+    let state = Tensor::from_f32(&ctx, &vals, &[rows, cols])?;
+    let gpu = Tensor::zeros(&ctx, &[cpu.len()], DType::I8)?;
+    quantize_f32_ptrs(&ctx, &[&state], &gpu, rows, cols)?;
+    let differ = gpu.raw_bytes().iter().zip(&cpu).filter(|(g, c)| g != c).count();
+    assert_eq!(differ, 0, "of {} bytes", cpu.len());
+    Ok(())
+}

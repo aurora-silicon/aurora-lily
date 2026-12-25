@@ -13,6 +13,12 @@
 //! block scale is `bf16_rne(amax / 127.0)` (or quiet NaN `0x7FC0` when any
 //! element in the 32-value block is Inf/NaN), and codes are
 //! `clamp(round_ties_even(x / bf16_value(scale)), -127, 127)`.
+//!
+//! The server checks at start that a live state encoded here and a snapshot
+//! encoded on the GPU are the same bytes. Vulkan lets a division be off by
+//! 2.5 ULP, so `state_codec.comp` corrects its rounded quotient by the
+//! remainder. The correctly rounded division here needs no correction: a scale
+//! has 8 significant bits, so no quotient is rounded onto or across a tie.
 
 use anyhow::{Result, ensure};
 
