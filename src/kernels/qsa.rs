@@ -318,12 +318,36 @@ const SCORE_NAX_BN: usize = 128;
 /// ones (decode, verify) keep the scalar kernel.
 pub const SCORE_NAX_MIN_ROWS: usize = 16;
 
-/// `LILY_QSA_SCORES=scalar` keeps the scalar scores kernel for prefill.
+/// `LILY_QSA_SCORES`: `nax64` (default when `qb >= 64` on matrix-unit GPUs),
+/// `nax16` (16-row matrix-unit kernel), or `scalar`.
 fn score_route_nax() -> bool {
     static NAX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NAX.get_or_init(|| {
         std::env::var("LILY_QSA_SCORES").map_or(true, |v| v != "scalar")
     })
+}
+
+fn score_route_nax64() -> bool {
+    static NAX64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NAX64.get_or_init(|| {
+        std::env::var("LILY_QSA_SCORES").map_or(true, |v| v != "scalar" && v != "nax16")
+    })
+}
+
+/// `LILY_QSA_BALLOT=0` restores the legacy 4-pass 256-bin radix top-k select.
+fn select_ballot_enabled() -> bool {
+    static BALLOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BALLOT.get_or_init(|| std::env::var("LILY_QSA_BALLOT").map_or(true, |v| v != "0"))
+}
+
+/// `LILY_QSA_Q8Q=1` opts into INT8-query sparse QSA attention on Q8 KV caches.
+/// Default is off on G17D (measured 2026-12-24 on `ewb-m5u` Qwen4-35B-A3B:
+/// `qsa_attn_split_q8q` via `dotPacked4x8EXT` was +20-25% slower than `q8`
+/// and `qsa_attn_union_nax_q8q` was slower than `q8` while shifting the 16K
+/// digest; keeping `q8` default also preserves bit-exact Q8==BF16 parity).
+fn qsa_q8q_enabled() -> bool {
+    static Q8Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q8Q.get_or_init(|| std::env::var("LILY_QSA_Q8Q").is_ok_and(|v| v == "1"))
 }
 
 /// `scores[qi, b]` for every block visible to query `qi` at `base_pos + qi`;
@@ -357,6 +381,34 @@ pub fn qsa_scores<'t>(
         "scores must be F32 [QB, nb_max]"
     );
     let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+    if cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && n_heads == 4
+        && qb >= 64
+        && score_route_nax64()
+    {
+        let q_tiles = qb.div_ceil(64);
+        // One 32-block tile per workgroup maximizes parallelism across G17D
+        // (80c) and G17C (40c) without reloading Q across loop steps.
+        let steps = 1usize;
+        let pipeline = ctx.pipeline("qsa_scores_nax_64", SOURCE, MslVersion::V4_0)?;
+        return pass.dispatch_with(
+            &pipeline,
+            &[q.binding(), blocks.binding(), scores.binding()],
+            &[
+                Param::U32(nb_max as u32),
+                base_pos.param(),
+                Param::U32(ratio as u32),
+                Param::F32(inv_sqrt_d),
+                Param::U32(qb as u32),
+                Param::U32(steps as u32),
+            ],
+            Grid::Threadgroups {
+                groups: (nb_max.div_ceil(steps * 32), q_tiles, 1),
+                threadgroup: (256, 1, 1),
+            },
+        );
+    }
     if ctx.matrix_units()
         && n_heads == 4
         && qb >= SCORE_NAX_MIN_ROWS
@@ -426,7 +478,12 @@ pub fn qsa_select_blocks<'t>(
         n_sel.numel() >= qb && n_sel.dtype() == DType::U32,
         "n_sel must be U32 [QB]"
     );
-    let pipeline = ctx.pipeline("qsa_select_blocks", SOURCE, MslVersion::V3_1)?;
+    let name = if cfg!(target_os = "linux") && !select_ballot_enabled() {
+        "qsa_select_blocks_legacy"
+    } else {
+        "qsa_select_blocks"
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &pipeline,
         &[scores.binding(), sel.binding(), n_sel.binding()],
@@ -707,8 +764,13 @@ fn qsa_attention_named_inner<'t, 'c>(
     } else {
         "sdpa_decode_combine"
     };
+    let use_split_q8q = cfg!(target_os = "linux")
+        && format == KvFormat::Q8
+        && ctx.integer_dot_product()
+        && qsa_q8q_enabled();
     let (split_name, combine_name) = names.unwrap_or(match format {
         KvFormat::Bf16 => ("qsa_attn_split_bf16", combine),
+        KvFormat::Q8 if use_split_q8q => ("qsa_attn_split_q8q", combine),
         KvFormat::Q8 => ("qsa_attn_split_q8", combine),
         KvFormat::Nvfp4 => ("qsa_attn_split_nvfp4", combine),
     });
@@ -960,8 +1022,13 @@ pub fn qsa_attention_query<'t, 'c>(
         && env_qt != Some(0);
     if use_union {
         let q_tile = env_qt.unwrap_or(max_qt).clamp(1, max_qt);
+        let use_q8q = cfg!(target_os = "linux")
+            && format == KvFormat::Q8
+            && ctx.matrix16_int8()
+            && qsa_q8q_enabled();
         let name = match format {
             KvFormat::Bf16 => "qsa_attn_union_nax",
+            KvFormat::Q8 if use_q8q => "qsa_attn_union_nax_q8q",
             KvFormat::Q8 => "qsa_attn_union_nax_q8",
             KvFormat::Nvfp4 => unreachable!("nvfp4 staged to bf16 or routed to split"),
         };
@@ -994,8 +1061,13 @@ pub fn qsa_attention_query<'t, 'c>(
             },
         );
     }
+    let use_q8q = cfg!(target_os = "linux")
+        && format == KvFormat::Q8
+        && ctx.matrix16_int8()
+        && qsa_q8q_enabled();
     let name = match format {
         KvFormat::Bf16 => "qsa_attn_gqa_nax",
+        KvFormat::Q8 if use_q8q => "qsa_attn_gqa_nax_q8q",
         KvFormat::Q8 => "qsa_attn_gqa_nax_q8",
         KvFormat::Nvfp4 => unreachable!("nvfp4 staged to bf16 or routed to split"),
     };

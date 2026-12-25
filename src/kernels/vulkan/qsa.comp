@@ -228,14 +228,7 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_qsa_select_blocks
-// Two histograms: the one the next pass counts into is cleared while the
-// current pass picks its digit.
-shared uint hist[2][256];
-shared uint sums[QSA_SELECT_TG / 32];
-shared uint prefix_s;
-shared uint k_rem_s;
-
+#if defined(KERNEL_qsa_select_blocks) || defined(KERNEL_qsa_select_blocks_legacy)
 // Non-negative float scores order like their bit patterns. (The sign of a
 // key is clear: a negative zero or a NaN is key 0, as Metal's max gives.)
 uint qsa_key(float s) {
@@ -251,6 +244,38 @@ uint qsa_key_at(F32 row, uint b, uint nb) {
     float s = row.v[min(b, nb - 1)];
     return b < nb ? qsa_key(s) : QSA_NO_KEY;
 }
+
+#ifdef KERNEL_qsa_select_blocks
+#define QSA_SELECT_BALLOT_IMPL
+#include "qsa_select.glsl"
+#undef QSA_SELECT_BALLOT_IMPL
+
+void main() {
+    uint nb_max = arg_u32(3), base_pos = arg_u32(4), ratio = arg_u32(5), k_max = arg_u32(6);
+    uint qi = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint nb = qsa_visible_blocks(base_pos + qi, ratio);
+    F32 row = F32(arg(0) + 4 * uint64_t(qi) * nb_max);
+    U32 sel_row = U32(arg(1) + 4 * uint64_t(qi) * k_max);
+    U32 n_sel = U32(arg(2));
+
+    if (k_max == 0u) {
+        if (tid == 0u) n_sel.v[qi] = 0u;
+        return;
+    }
+    if (nb <= k_max) {
+        for (uint b = tid; b < nb; b += QSA_SELECT_TG) sel_row.v[b] = b;
+        if (tid == 0u) n_sel.v[qi] = nb;
+        return;
+    }
+    qsa_select_ballot_body(row, sel_row, nb, k_max);
+    if (tid == 0u) n_sel.v[qi] = k_max;
+}
+#else
+// Legacy two-histogram 4-pass radix select (`LILY_QSA_BALLOT=0`).
+shared uint hist[2][256];
+shared uint sums[QSA_SELECT_TG / 32];
+shared uint prefix_s;
+shared uint k_rem_s;
 
 // Exclusive prefix sum of one value per thread over the whole threadgroup
 // (the sum must fit 32 bits); returns this thread's rank and writes the
@@ -318,6 +343,10 @@ void main() {
     U32 sel_row = U32(arg(1) + 4 * uint64_t(qi) * k_max);
     U32 n_sel = U32(arg(2));
 
+    if (k_max == 0u) {
+        if (tid == 0u) n_sel.v[qi] = 0u;
+        return;
+    }
     if (nb <= k_max) {
         for (uint b = tid; b < nb; b += QSA_SELECT_TG) sel_row.v[b] = b;
         if (tid == 0) n_sel.v[qi] = nb;
@@ -333,6 +362,7 @@ void main() {
     if (tid == 0) n_sel.v[qi] = k_max;
 }
 #endif
+#endif
 
 // --- Sparse attention -----------------------------------------------------------
 
@@ -347,8 +377,13 @@ uint qsa_token_at(U32 sel_row, uint nblk, uint ratio, uint tail_start, uint i) {
     return i < in_blocks ? id * ratio + (i - block * ratio) : tail_start + (i - in_blocks);
 }
 
-#if defined(KERNEL_qsa_attn_split_bf16) || defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_nvfp4)
+#if defined(KERNEL_qsa_attn_split_bf16) || defined(KERNEL_qsa_attn_split_q8) || \
+    defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+#ifdef KERNEL_qsa_attn_split_q8q
+#extension GL_EXT_integer_dot_product : require
+#endif
 #define QSA_KB 4  // K (then V) rows a subgroup requests per step
+#define QSA_SPLIT_BLOCKS (QSA_SPLIT / 4u)
 // The threadgroup arrays of the Metal kernel, by vectors: a token's scores
 // of the pass's four heads are one float4 (Metal: scores[head][token]), as
 // are a subgroup's four maxima and sums, and a lane's eight staged V
@@ -358,17 +393,48 @@ uint qsa_token_at(U32 sel_row, uint nblk, uint ratio, uint tail_start, uint i) {
 // stores. A pass of fewer than four heads (a GQA group that is not a
 // multiple of four) runs the missing ones on a zero query and writes
 // nothing for them.
+//
+// Precomputed per-block base pointers (Splash #1307) eliminate repeated
+// index * stride + head base arithmetic inside the hot K and V loops: for
+// `ratio == 4` and full blocks (the QSA production path), each group of 4
+// tokens shares one 64-bit K/V (and Q8/NVFP4 scale) block base pointer.
 shared vec4 scores[QSA_SPLIT];
 shared vec4 part[TG / 32];
 shared vec4 part_sum[TG / 32];
 shared vec4 red;
 shared uint tok[QSA_SPLIT];
+shared uint64_t k_blk_ptr[QSA_SPLIT_BLOCKS];
+shared uint64_t v_blk_ptr[QSA_SPLIT_BLOCKS];
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+shared uint64_t ks_blk_ptr[QSA_SPLIT_BLOCKS];
+shared uint64_t vs_blk_ptr[QSA_SPLIT_BLOCKS];
+#endif
 shared vec4 v_stage[2][(TG / 32) * 64];
 
-#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_nvfp4)
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
 #define QSA_Q8_ARGS 2
 #else
 #define QSA_Q8_ARGS 0
+#endif
+
+#ifdef KERNEL_qsa_attn_split_q8q
+// Quantizes 8 floats (4 dims x 2 vectors) across 4 consecutive lanes
+// (`lane & 3`, one exact 32-dim Q8 group) into two packed signed i8x4 words
+// and returns the per-group scale (`amax / 127.0`, or 0 when `amax <= 2^-100`).
+float qsa_quant8_group4(vec4 a, vec4 b, out int pk_a, out int pk_b) {
+    vec4 av = max(abs(a), abs(b));
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    bool coded = amax > uintBitsToFloat(0x0d800000u) && (floatBitsToUint(amax) & 0x7f800000u) != 0x7f800000u;
+    float sc = coded ? (amax / 127.0) : 0.0;
+    float inv = coded ? (127.0 / amax) : 0.0;
+    ivec4 qa = ivec4(roundEven(clamp(a * inv, -127.0, 127.0)));
+    ivec4 qb = ivec4(roundEven(clamp(b * inv, -127.0, 127.0)));
+    pk_a = (qa.x & 0xFF) | ((qa.y & 0xFF) << 8) | ((qa.z & 0xFF) << 16) | ((qa.w & 0xFF) << 24);
+    pk_b = (qb.x & 0xFF) | ((qb.y & 0xFF) << 8) | ((qb.z & 0xFF) << 16) | ((qb.w & 0xFF) << 24);
+    return sc;
+}
 #endif
 
 void main() {
@@ -392,7 +458,8 @@ void main() {
     uint pos = base_pos + qi;
     uint nblk = n_sel.v[qi];
     uint tail_start = qsa_visible_blocks(pos, ratio) * ratio;
-    uint total = nblk * ratio + (pos + 1 - tail_start);
+    uint in_blocks = nblk * ratio;
+    uint total = in_blocks + (pos + 1 - tail_start);
     uint slot0 = split_idx * split;
     uint count = slot0 < total ? min(split, total - slot0) : 0;
     uint h_begin = hg * QSA_HPP;
@@ -402,21 +469,36 @@ void main() {
     // (rows of 16 or 8 bytes times 32 lanes), the head's offset is in the
     // address.
     uint row_step = D / 8;
-#ifdef KERNEL_qsa_attn_split_q8
-    U32x2 k_head = U32x2(arg(1) + uint64_t(kh) * max_seq * D);
-    U32x2 v_head = U32x2(arg(2) + uint64_t(kh) * max_seq * D);
-    F16 ks_head = F16(arg(3) + 2 * uint64_t(kh) * max_seq * (D / 32));
-    F16 vs_head = F16(arg(4) + 2 * uint64_t(kh) * max_seq * (D / 32));
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
+    uint64_t k_head_addr = arg(1) + uint64_t(kh) * max_seq * D;
+    uint64_t v_head_addr = arg(2) + uint64_t(kh) * max_seq * D;
+    uint64_t ks_head_addr = arg(3) + 2 * uint64_t(kh) * max_seq * (D / 32);
+    uint64_t vs_head_addr = arg(4) + 2 * uint64_t(kh) * max_seq * (D / 32);
+    U32x2 k_head = U32x2(k_head_addr);
+    U32x2 v_head = U32x2(v_head_addr);
+    F16 ks_head = F16(ks_head_addr);
+    F16 vs_head = F16(vs_head_addr);
     uint scale_step = D / 32;
+    uint64_t row_bytes = uint64_t(D);
+    uint64_t scale_bytes = uint64_t(scale_step) * 2u;
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
-    U32 k_head = U32(arg(1) + uint64_t(kh) * max_seq * (D / 2u));
-    U32 v_head = U32(arg(2) + uint64_t(kh) * max_seq * (D / 2u));
-    U8 ks_head = U8(arg(3) + uint64_t(kh) * max_seq * (D / KV_NVFP4_GROUP));
-    U8 vs_head = U8(arg(4) + uint64_t(kh) * max_seq * (D / KV_NVFP4_GROUP));
+    uint64_t k_head_addr = arg(1) + uint64_t(kh) * max_seq * (D / 2u);
+    uint64_t v_head_addr = arg(2) + uint64_t(kh) * max_seq * (D / 2u);
+    uint64_t ks_head_addr = arg(3) + uint64_t(kh) * max_seq * (D / KV_NVFP4_GROUP);
+    uint64_t vs_head_addr = arg(4) + uint64_t(kh) * max_seq * (D / KV_NVFP4_GROUP);
+    U32 k_head = U32(k_head_addr);
+    U32 v_head = U32(v_head_addr);
+    U8 ks_head = U8(ks_head_addr);
+    U8 vs_head = U8(vs_head_addr);
     uint scale_step = D / KV_NVFP4_GROUP;
+    uint64_t row_bytes = uint64_t(D / 2u);
+    uint64_t scale_bytes = uint64_t(scale_step);
 #else
-    U32x4 k_head = U32x4(arg(1) + 2 * uint64_t(kh) * max_seq * D);
-    U32x4 v_head = U32x4(arg(2) + 2 * uint64_t(kh) * max_seq * D);
+    uint64_t k_head_addr = arg(1) + 2 * uint64_t(kh) * max_seq * D;
+    uint64_t v_head_addr = arg(2) + 2 * uint64_t(kh) * max_seq * D;
+    U32x4 k_head = U32x4(k_head_addr);
+    U32x4 v_head = U32x4(v_head_addr);
+    uint64_t row_bytes = uint64_t(D) * 2u;
 #endif
     // First query head of the KV head.
     uint64_t hq0 = uint64_t(qi) * NQ + uint64_t(kh) * group;
@@ -431,12 +513,46 @@ void main() {
         }
         return;
     }
-    // The split's cache positions, one dependent load per thread.
-    if (tid < count) tok[tid] = qsa_token_at(sel_row, nblk, ratio, tail_start, slot0 + tid);
+    // Precompute per-block K/V (and scale) base pointers once in shared memory
+    // when the split is block-aligned with `ratio == 4` (Splash #1307); keep
+    // `tok[]` for general `ratio != 4` or unaligned splits.
+    bool use_blk_ptr = (ratio == 4u) && ((slot0 & 3u) == 0u);
+    if (use_blk_ptr) {
+        uint n_blk_step = (count + 3u) >> 2u;
+        if (tid < n_blk_step) {
+            uint i0 = slot0 + (tid << 2u);
+            uint tok0 = (i0 < in_blocks)
+                ? (sel_row.v[i0 >> 2u] << 2u)
+                : (tail_start + (i0 - in_blocks));
+            k_blk_ptr[tid] = k_head_addr + uint64_t(tok0) * row_bytes;
+            v_blk_ptr[tid] = v_head_addr + uint64_t(tok0) * row_bytes;
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+            ks_blk_ptr[tid] = ks_head_addr + uint64_t(tok0) * scale_bytes;
+            vs_blk_ptr[tid] = vs_head_addr + uint64_t(tok0) * scale_bytes;
+#endif
+        }
+    } else if (tid < count) {
+        tok[tid] = qsa_token_at(sel_row, nblk, ratio, tail_start, slot0 + tid);
+    }
     barrier();
 
     for (uint h0 = h_begin; h0 < h_end; h0 += QSA_HPP) {
         uint gh = min(uint(QSA_HPP), h_end - h0);
+#ifdef KERNEL_qsa_attn_split_q8q
+        int qa_i8[QSA_HPP];
+        int qb_i8[QSA_HPP];
+        vec4 qsc = vec4(0.0);
+        for (uint h = 0; h < QSA_HPP; ++h) {
+            vec4 qa_f = vec4(0.0);
+            vec4 qb_f = vec4(0.0);
+            if (h < gh) {
+                uvec4 qh = U32x4(q + 2 * (hq0 + h0 + h) * D).v[lane];
+                qa_f = qsa_bf16x4(qh.xy);
+                qb_f = qsa_bf16x4(qh.zw);
+            }
+            qsc[h] = qsa_quant8_group4(qa_f, qb_f, qa_i8[h], qb_i8[h]);
+        }
+#else
         vec4 qa[QSA_HPP];
         vec4 qb[QSA_HPP];
         for (uint h = 0; h < QSA_HPP; ++h) {
@@ -448,6 +564,7 @@ void main() {
                 qb[h] = qsa_bf16x4(qh.zw);
             }
         }
+#endif
         // The pass's first head's stats and partials of this split; head h's
         // are h * splits further.
         F32 st = F32(stats + 8 * ((hq0 + h0) * splits + split_idx));
@@ -456,7 +573,7 @@ void main() {
         // Subgroup sg takes tokens sg, sg + 8, ... in order, QSA_KB rows
         // requested per step.
         for (uint p0 = sg; p0 < count; p0 += QSA_KB * (TG / 32)) {
-#ifdef KERNEL_qsa_attn_split_q8
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
             uvec2 kq[QSA_KB];
             float ksc[QSA_KB];
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
@@ -465,33 +582,71 @@ void main() {
 #else
             uvec4 kq[QSA_KB];
 #endif
-            for (uint j = 0; j < QSA_KB; ++j) {
-                uint p = p0 + j * (TG / 32);
-                uint token = tok[p < count ? p : p0];
-                kq[j] = k_head.v[token * row_step + lane];
-#ifdef KERNEL_qsa_attn_split_q8
-                ksc[j] = float(ks_head.v[token * scale_step + lane / 4]);
+            // Branch outside the QSA_KB load batch so all four loads stay
+            // in flight together (Borealis never batches loads across a branch).
+            if (use_blk_ptr) {
+                for (uint j = 0; j < QSA_KB; ++j) {
+                    uint p = p0 + j * (TG / 32);
+                    uint pi = p < count ? p : p0;
+                    uint blk = pi >> 2u;
+                    uint sub = pi & 3u;
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
+                    kq[j] = U32x2(k_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
+                    ksc[j] = float(F16(ks_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 2u]);
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
-                ksb[j] = uint(ks_head.v[token * scale_step + (lane >> 1u)]);
+                    kq[j] = U32(k_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
+                    ksb[j] = uint(U8(ks_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 1u]);
+#else
+                    kq[j] = U32x4(k_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
 #endif
+                }
+            } else {
+                for (uint j = 0; j < QSA_KB; ++j) {
+                    uint p = p0 + j * (TG / 32);
+                    uint token = tok[p < count ? p : p0];
+                    kq[j] = k_head.v[token * row_step + lane];
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
+                    ksc[j] = float(ks_head.v[token * scale_step + lane / 4]);
+#elif defined(KERNEL_qsa_attn_split_nvfp4)
+                    ksb[j] = uint(ks_head.v[token * scale_step + (lane >> 1u)]);
+#endif
+                }
             }
             for (uint j = 0; j < QSA_KB; ++j) {
                 uint p = p0 + j * (TG / 32);
                 if (p < count) {
-#ifdef KERNEL_qsa_attn_split_q8
+#ifdef KERNEL_qsa_attn_split_q8q
+                    int k0 = int(kq[j].x);
+                    int k1 = int(kq[j].y);
+                    vec4 idots = vec4(
+                        float(dotPacked4x8EXT(k0, qa_i8[0]) + dotPacked4x8EXT(k1, qb_i8[0])),
+                        float(dotPacked4x8EXT(k0, qa_i8[1]) + dotPacked4x8EXT(k1, qb_i8[1])),
+                        float(dotPacked4x8EXT(k0, qa_i8[2]) + dotPacked4x8EXT(k1, qb_i8[2])),
+                        float(dotPacked4x8EXT(k0, qa_i8[3]) + dotPacked4x8EXT(k1, qb_i8[3]))
+                    );
+                    vec4 s = subgroupAdd(idots * (ksc[j] * qsc)) * scale;
+#elif defined(KERNEL_qsa_attn_split_q8)
                     vec4 ka = vec4(unpack8(int(kq[j].x))) * ksc[j];
                     vec4 kb = vec4(unpack8(int(kq[j].y))) * ksc[j];
-#elif defined(KERNEL_qsa_attn_split_nvfp4)
-                    vec4 ka, kb;
-                    nvfp4_decode_u32_vec(kq[j], ksb[j], ka, kb);
-#else
-                    vec4 ka = qsa_bf16x4(kq[j].xy);
-                    vec4 kb = qsa_bf16x4(kq[j].zw);
-#endif
                     vec4 s = subgroupAdd(vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
                                               dot(ka, qa[1]) + dot(kb, qb[1]),
                                               dot(ka, qa[2]) + dot(kb, qb[2]),
                                               dot(ka, qa[3]) + dot(kb, qb[3]))) * scale;
+#elif defined(KERNEL_qsa_attn_split_nvfp4)
+                    vec4 ka, kb;
+                    nvfp4_decode_u32_vec(kq[j], ksb[j], ka, kb);
+                    vec4 s = subgroupAdd(vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                                              dot(ka, qa[1]) + dot(kb, qb[1]),
+                                              dot(ka, qa[2]) + dot(kb, qb[2]),
+                                              dot(ka, qa[3]) + dot(kb, qb[3]))) * scale;
+#else
+                    vec4 ka = qsa_bf16x4(kq[j].xy);
+                    vec4 kb = qsa_bf16x4(kq[j].zw);
+                    vec4 s = subgroupAdd(vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                                              dot(ka, qa[1]) + dot(kb, qb[1]),
+                                              dot(ka, qa[2]) + dot(kb, qb[2]),
+                                              dot(ka, qa[3]) + dot(kb, qb[3]))) * scale;
+#endif
                     if (lane == 0) scores[p] = s;
                     local_max = max(local_max, s);
                 }
@@ -533,7 +688,7 @@ void main() {
             acc1[h] = vec4(0.0);
         }
         for (uint p0 = sg; p0 < count; p0 += QSA_KB * (TG / 32)) {
-#ifdef KERNEL_qsa_attn_split_q8
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
             uvec2 vq[QSA_KB];
             float vsc[QSA_KB];
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
@@ -542,20 +697,38 @@ void main() {
 #else
             uvec4 vq[QSA_KB];
 #endif
-            for (uint j = 0; j < QSA_KB; ++j) {
-                uint p = p0 + j * (TG / 32);
-                uint token = tok[p < count ? p : p0];
-                vq[j] = v_head.v[token * row_step + lane];
-#ifdef KERNEL_qsa_attn_split_q8
-                vsc[j] = float(vs_head.v[token * scale_step + lane / 4]);
+            if (use_blk_ptr) {
+                for (uint j = 0; j < QSA_KB; ++j) {
+                    uint p = p0 + j * (TG / 32);
+                    uint pi = p < count ? p : p0;
+                    uint blk = pi >> 2u;
+                    uint sub = pi & 3u;
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
+                    vq[j] = U32x2(v_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
+                    vsc[j] = float(F16(vs_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 2u]);
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
-                vsb[j] = uint(vs_head.v[token * scale_step + (lane >> 1u)]);
+                    vq[j] = U32(v_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
+                    vsb[j] = uint(U8(vs_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 1u]);
+#else
+                    vq[j] = U32x4(v_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
 #endif
+                }
+            } else {
+                for (uint j = 0; j < QSA_KB; ++j) {
+                    uint p = p0 + j * (TG / 32);
+                    uint token = tok[p < count ? p : p0];
+                    vq[j] = v_head.v[token * row_step + lane];
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
+                    vsc[j] = float(vs_head.v[token * scale_step + lane / 4]);
+#elif defined(KERNEL_qsa_attn_split_nvfp4)
+                    vsb[j] = uint(vs_head.v[token * scale_step + (lane >> 1u)]);
+#endif
+                }
             }
             for (uint j = 0; j < QSA_KB; ++j) {
                 uint p = p0 + j * (TG / 32);
                 if (p < count) {
-#ifdef KERNEL_qsa_attn_split_q8
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
                     vec4 va = vec4(unpack8(int(vq[j].x))) * vsc[j];
                     vec4 vb = vec4(unpack8(int(vq[j].y))) * vsc[j];
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
@@ -603,9 +776,10 @@ void main() {
 
 // --- Tensor-op kernels (Metal 4) --------------------------------------------------
 
-#if defined(KERNEL_qsa_scores_nax) || defined(KERNEL_qsa_attn_gqa_nax) || \
-    defined(KERNEL_qsa_attn_gqa_nax_q8) || defined(KERNEL_qsa_attn_union_nax) || \
-    defined(KERNEL_qsa_attn_union_nax_q8)
+#if defined(KERNEL_qsa_scores_nax) || defined(KERNEL_qsa_scores_nax_64) || \
+    defined(KERNEL_qsa_attn_gqa_nax) || defined(KERNEL_qsa_attn_gqa_nax_q8) || \
+    defined(KERNEL_qsa_attn_gqa_nax_q8q) || defined(KERNEL_qsa_attn_union_nax) || \
+    defined(KERNEL_qsa_attn_union_nax_q8) || defined(KERNEL_qsa_attn_union_nax_q8q)
 #include "matmul.glsl"
 
 // The elements a lane holds of a 16x16 matrix (matmul.glsl has the
@@ -1388,6 +1562,777 @@ void main() {
             uint qi_r = q0 + (rr / group);
             uint h_r = kh * group + (rr % group);
             U32x2 o4 = U32x2(out_addr + 2u * (uint64_t(qi_r * NQ + h_r) * QSA_U_D));
+            uint ob = 8u * sg + (lane_col >> 2u);
+            uint e0 = 4u * hh;
+            o4.v[ob + 0u] = qsa_bf16_words(vec4(o0[e0], o0[e0 + 1u], o0[e0 + 2u], o0[e0 + 3u]) * inv);
+            o4.v[ob + 4u] = qsa_bf16_words(vec4(o1[e0], o1[e0 + 1u], o1[e0 + 2u], o1[e0 + 3u]) * inv);
+        }
+    }
+}
+#endif
+
+// --- 64-row tiled shared-key block indexer (Splash #1088) ----------------------
+//
+// Each workgroup of 256 threads (8 subgroups) covers 64 queries (two 32-query
+// halves) across `steps` consecutive 32-block key tiles. Each 32x128 BF16
+// block-key tile is loaded cooperatively once into 8 KiB shared memory and
+// reused across all 64 queries (4x fewer block-key DRAM loads than the 16-row
+// `qsa_scores_nax`, keeping all 80c on G17D and 40c on G17C busy).
+//
+// Buffers: 0 q ([QB, 4, 128] BF16), 1 blocks ([>=nb_max, 128] BF16),
+//          2 scores ([QB, nb_max] F32).
+// Params:  3 nb_max, 4 base_pos, 5 ratio, 6 inv_sqrt_d (f32), 7 QB, 8 steps.
+#ifdef KERNEL_qsa_scores_nax_64
+#define QSA_S64_BN 32u
+#define QSA_S64_D  128u
+// Staged 32x128 BF16 block keys as packed u32 pairs (8 KiB) so staging uses
+// 2 uvec4 stores/thread and MMA reads 4-byte pairs directly via MAT_B_OF_PAIRS.
+shared uint s64_k[QSA_S64_BN * (QSA_S64_D / 2u)];
+
+#define QSA_S64_ROWS(k, a)                                                                   \
+    MatA a;                                                                                  \
+    if (rows < 16u) {                                                                        \
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {                                          \
+            uint r = mat_row(e);                                                             \
+            uint c = 16u * (k) + mat_a_col(e);                                               \
+            a[e] = (r < rows) ? BF16(a_rows + 2u * uint64_t(r) * QSA_S64_D).v[c] : bfloat16_t(0.0); \
+        }                                                                                    \
+    } else {                                                                                 \
+        MAT_LOAD_A(a, BF16(a_rows).v, 16u * (k), QSA_S64_D);                                 \
+    }
+
+void main() {
+    uint64_t q = arg(0), blk = arg(1), scores = arg(2);
+    uint nb_max = arg_u32(3), base_pos = arg_u32(4), ratio = arg_u32(5);
+    float inv_sqrt_d = arg_f32(6);
+    uint QB = arg_u32(7), steps = arg_u32(8);
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+
+    uint q_wg0 = threadgroup_position_in_grid.y * 64u;
+    uint cb_base = threadgroup_position_in_grid.x * (steps * QSA_S64_BN);
+    uint lr_half = mat_lane_row() >> 1u;
+    uint lc = mat_lane_col();
+
+    for (uint s = 0u; s < steps; ++s) {
+        uint cb = cb_base + s * QSA_S64_BN;
+        if (cb >= nb_max) break;
+        // Cooperatively load 32x128 BF16 block keys = 512 uvec4s (2 per thread).
+        [[unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+            uint idx = pass * 256u + tid;
+            uint b_loc = idx >> 4u;
+            uint c_vec = idx & 15u;
+            uint b_abs = cb + b_loc;
+            uvec4 v = (b_abs < nb_max)
+                ? U32x4(blk + 2u * uint64_t(b_abs) * QSA_S64_D).v[c_vec]
+                : uvec4(0u);
+            uint dst = b_loc * 64u + c_vec * 4u;
+            s64_k[dst + 0u] = v.x;
+            s64_k[dst + 1u] = v.y;
+            s64_k[dst + 2u] = v.z;
+            s64_k[dst + 3u] = v.w;
+        }
+        barrier();
+
+        bool has_b1 = (cb + 16u) < nb_max;
+        uint b0_off = lc * 64u + lr_half;
+        uint b1_off = (16u + lc) * 64u + lr_half;
+
+        // Two 32-query halves sharing the exact same staged 32-block key tile.
+        [[dont_unroll]] for (uint half_q = 0u; half_q < 2u; ++half_q) {
+            uint q0 = q_wg0 + half_q * 32u + sg * 4u;
+            if (q0 < QB) {
+                uint rows = min(16u, (QB - q0) * 4u);
+                uint64_t a_rows = q + 2u * uint64_t(q0) * 4u * QSA_S64_D;
+                QSA_S64_ROWS(0u, a0) QSA_S64_ROWS(1u, a1) QSA_S64_ROWS(2u, a2) QSA_S64_ROWS(3u, a3)
+                QSA_S64_ROWS(4u, a4) QSA_S64_ROWS(5u, a5) QSA_S64_ROWS(6u, a6) QSA_S64_ROWS(7u, a7)
+
+                MatC acc0 = MatC(0.0);
+                MatC acc1 = MatC(0.0);
+                #define QSA_S64_STEP(k, ma)                                                  \
+                    {                                                                        \
+                        MatB mb0;                                                            \
+                        MAT_B_OF_PAIRS(mb0,                                                  \
+                            s64_k[b0_off + 8u * (k)],                                        \
+                            s64_k[b0_off + 64u + 8u * (k)],                                  \
+                            s64_k[b0_off + 128u + 8u * (k)],                                 \
+                            s64_k[b0_off + 192u + 8u * (k)])                                 \
+                        acc0 = coopMatMulAdd(ma, mb0, acc0);                                 \
+                        if (has_b1) {                                                        \
+                            MatB mb1;                                                        \
+                            MAT_B_OF_PAIRS(mb1,                                              \
+                                s64_k[b1_off + 8u * (k)],                                    \
+                                s64_k[b1_off + 64u + 8u * (k)],                              \
+                                s64_k[b1_off + 128u + 8u * (k)],                             \
+                                s64_k[b1_off + 192u + 8u * (k)])                             \
+                            acc1 = coopMatMulAdd(ma, mb1, acc1);                             \
+                        }                                                                    \
+                    }
+                QSA_S64_STEP(0u, a0) QSA_S64_STEP(1u, a1) QSA_S64_STEP(2u, a2) QSA_S64_STEP(3u, a3)
+                QSA_S64_STEP(4u, a4) QSA_S64_STEP(5u, a5) QSA_S64_STEP(6u, a6) QSA_S64_STEP(7u, a7)
+                #undef QSA_S64_STEP
+
+                uint qi = q0 + ((lane >> 2u) & 1u) + ((lane >> 3u) & 2u);
+                bool writer = ((lane & 2u) == 0u) && (qi < QB);
+                uint nb = qsa_visible_blocks(base_pos + qi, ratio);
+                F32 row = F32(scores + 4u * uint64_t(qi) * nb_max);
+
+                vec4 v0 = max(vec4(acc0[0], acc0[1], acc0[2], acc0[3]), 0.0) +
+                          max(vec4(acc0[4], acc0[5], acc0[6], acc0[7]), 0.0);
+                v0 += subgroupShuffleXor(v0, 2u);
+                if (writer) {
+                    [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                        uint b = cb + 4u * QSA_MAT_QUAD + e;
+                        if (b < nb_max) row.v[b] = b < nb ? v0[e] * inv_sqrt_d : -INFINITY;
+                    }
+                }
+                if (has_b1) {
+                    vec4 v1 = max(vec4(acc1[0], acc1[1], acc1[2], acc1[3]), 0.0) +
+                              max(vec4(acc1[4], acc1[5], acc1[6], acc1[7]), 0.0);
+                    v1 += subgroupShuffleXor(v1, 2u);
+                    if (writer) {
+                        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                            uint b = cb + 16u + 4u * QSA_MAT_QUAD + e;
+                            if (b < nb_max) row.v[b] = b < nb ? v1[e] * inv_sqrt_d : -INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+        if (s + 1u < steps) barrier();
+    }
+}
+#endif
+
+// --- INT8-query (`q8q`) per-query tensor-op sparse attention (Q8 KV) -----------
+//
+// Uses M5-family 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative matrices for
+// `Q * K^T` against raw Q8 K bytes (zero K dequantization, 2x BF16 MMA
+// throughput, half the Q shared memory), with per-32-dim-group query scales
+// (`amax / 127.0`) matching Q8 KV's per-32-dim scale granularity. `P * V`
+// retains BF16 probabilities for high logit accuracy.
+#ifdef KERNEL_qsa_attn_gqa_nax_q8q
+#define QSA_G8Q_D  256u
+#define QSA_G8Q_DH 128u
+#define QSA_G8Q_BK 32u
+
+#define MatA_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,    gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared vec2 xs_g8q[2 * 2 * QSA_G8Q_BK * 8];
+// Quantized Q^T [subgroup][4 groups][32 dims][16 heads] (4 KiB) + scales (512 B).
+shared int8_t qt_i8[2 * 4 * 32 * 16];
+shared float qt_sc[2 * 4 * 16];
+
+bf16vec4 qsa_g8q_v4(uint bytes, float scale) {
+    return qsa_bf16_finite(vec4(unpack8(int(bytes))) * scale);
+}
+
+#define QSA_G8Q_K4(m, b0, b1, odd)                                                           \
+    {                                                                                        \
+        uvec2 x_lo = (b0) >> (8u * (odd));                                                   \
+        uvec2 x_hi = (b1) >> (8u * (odd));                                                   \
+        m[0] = int8_t(int(x_lo.x & 0xFFu));                                                  \
+        m[1] = int8_t(int((x_lo.x >> 16u) & 0xFFu));                                         \
+        m[2] = int8_t(int(x_lo.y & 0xFFu));                                                  \
+        m[3] = int8_t(int((x_lo.y >> 16u) & 0xFFu));                                         \
+        m[4] = int8_t(int(x_hi.x & 0xFFu));                                                  \
+        m[5] = int8_t(int((x_hi.x >> 16u) & 0xFFu));                                         \
+        m[6] = int8_t(int(x_hi.y & 0xFFu));                                                  \
+        m[7] = int8_t(int((x_hi.y >> 16u) & 0xFFu));                                         \
+    }
+
+#define QSA_G8Q_PV_SCALES(c2)                                                                \
+    uvec4 sc_at = tok * (QSA_G8Q_D / 32u) + sg * 4u + (c2);                                  \
+    vec4 sc = vec4(vs_head.v[sc_at.x], vs_head.v[sc_at.y], vs_head.v[sc_at.z], vs_head.v[sc_at.w]);
+#define QSA_G8Q_PV(c, m)                                                                     \
+    {                                                                                        \
+        uvec4 at = tok * 64u + v_at + 4u * (c);                                              \
+        MatB v0m, v1m;                                                                       \
+        QSA_MAT_FILL(v0m, qsa_g8q_v4(v_head.v[at.x], sc.x), qsa_g8q_v4(v_head.v[at.y], sc.y))\
+        QSA_MAT_FILL(v1m, qsa_g8q_v4(v_head.v[at.z], sc.z), qsa_g8q_v4(v_head.v[at.w], sc.w))\
+        m = coopMatMulAdd(p0m, v0m, m);                                                      \
+        m = coopMatMulAdd(p1m, v1m, m);                                                      \
+    }
+#define QSA_G8Q_PV2(c2, ma, mb)                                                              \
+    {                                                                                        \
+        QSA_G8Q_PV_SCALES(c2)                                                                \
+        QSA_G8Q_PV(2u * (c2), ma)                                                            \
+        QSA_G8Q_PV(2u * (c2) + 1u, mb)                                                       \
+    }
+#define QSA_G8Q_RESCALE(m)                                                                   \
+    m[0] *= alpha.x; m[1] *= alpha.x; m[2] *= alpha.x; m[3] *= alpha.x;                      \
+    m[4] *= alpha.y; m[5] *= alpha.y; m[6] *= alpha.y; m[7] *= alpha.y;
+#define QSA_G8Q_STORE(c, m)                                                                  \
+    if (row < group) out4.v[row * 64u + v_at + 4u * (c)] = qsa_bf16_words(vec4(m[0], m[1], m[2], m[3]) * inv.x); \
+    if (row + 1u < group) out4.v[(row + 1u) * 64u + v_at + 4u * (c)] = qsa_bf16_words(vec4(m[4], m[5], m[6], m[7]) * inv.y);
+
+void main() {
+    uint64_t q = arg(0);
+    U32x2 k_head = U32x2(arg(1) + uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * QSA_G8Q_D);
+    U32 v_head = U32(arg(2) + uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * QSA_G8Q_D);
+    F16 ks_head = F16(arg(3) + 2u * uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * (QSA_G8Q_D / 32u));
+    F16 vs_head = F16(arg(4) + 2u * uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * (QSA_G8Q_D / 32u));
+    U32 n_sel = U32(arg(6));
+    uint64_t out_rows = arg(7);
+    uint max_seq = arg_u32(8), group = arg_u32(9);
+    uint k_max = arg_u32(10), ratio = arg_u32(11);
+    uint base_pos = arg_u32(12);
+    float scale = arg_f32(13);
+    uint NQ = arg_u32(14);
+    uint kh = threadgroup_position_in_grid.x, qi = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+
+    uint pos = base_pos + qi;
+    uint nblk = n_sel.v[qi];
+    uint tail_start = qsa_visible_blocks(pos, ratio) * ratio;
+    uint in_blocks = nblk * ratio;
+    uint total = in_blocks + (pos + 1u - tail_start);
+    U32 sel_row = U32(arg(5) + 4u * uint64_t(qi) * k_max);
+
+    uint64_t group_at = 2u * (uint64_t(qi) * NQ + kh * group) * QSA_G8Q_D;
+    U32x2 q4 = U32x2(q + group_at);
+    U32x2 out4 = U32x2(out_rows + group_at);
+
+    uint row = QSA_MAT_ROW, quad = QSA_MAT_QUAD, left_col = QSA_MAT_LEFT_COL;
+    uint odd = left_col & 1u;
+    uint k_at = sg * 16u + (left_col >> 3u);
+    uint v_at = sg * 32u + quad;
+
+    // Quantize Q per (head, 32-dim group) into qt_i8[sg][c2][dim][head] and qt_sc.
+    // 4 consecutive lanes (`sub = lane & 3`) cover one exact 32-dim group (8 dims/lane).
+    {
+        uint sub = lane & 3u;
+        for (uint c2 = 0u; c2 < 4u; ++c2) {
+            for (uint hp = 0u; hp < 2u; ++hp) {
+                uint h = hp * 8u + (lane >> 2u);
+                vec4 qa_f = vec4(0.0), qb_f = vec4(0.0);
+                if (h < group) {
+                    uvec4 qv = U32x4(q + group_at + 2u * uint64_t(h) * QSA_G8Q_D).v[sg * 16u + c2 * 4u + sub];
+                    qa_f = qsa_bf16x4(qv.xy);
+                    qb_f = qsa_bf16x4(qv.zw);
+                }
+                vec4 av = max(abs(qa_f), abs(qb_f));
+                float amax = max(max(av.x, av.y), max(av.z, av.w));
+                amax = max(amax, subgroupShuffleXor(amax, 1u));
+                amax = max(amax, subgroupShuffleXor(amax, 2u));
+                bool coded = amax > uintBitsToFloat(0x0d800000u) && (floatBitsToUint(amax) & 0x7f800000u) != 0x7f800000u;
+                float qsc = coded ? (amax / 127.0) : 0.0;
+                float inv = coded ? (127.0 / amax) : 0.0;
+                ivec4 q0 = ivec4(roundEven(clamp(qa_f * inv, -127.0, 127.0)));
+                ivec4 q1 = ivec4(roundEven(clamp(qb_f * inv, -127.0, 127.0)));
+                if (sub == 0u) qt_sc[(sg * 4u + c2) * 16u + h] = qsc;
+                uint db = (sg * 4u + c2) * 512u + sub * 8u * 16u + h;
+                qt_i8[db + 0u * 16u] = int8_t(q0.x);
+                qt_i8[db + 1u * 16u] = int8_t(q0.y);
+                qt_i8[db + 2u * 16u] = int8_t(q0.z);
+                qt_i8[db + 3u * 16u] = int8_t(q0.w);
+                qt_i8[db + 4u * 16u] = int8_t(q1.x);
+                qt_i8[db + 5u * 16u] = int8_t(q1.y);
+                qt_i8[db + 6u * 16u] = int8_t(q1.z);
+                qt_i8[db + 7u * 16u] = int8_t(q1.w);
+            }
+        }
+    }
+    barrier();
+
+    MatC o0 = MatC(0.0), o1 = MatC(0.0), o2 = MatC(0.0), o3 = MatC(0.0);
+    MatC o4 = MatC(0.0), o5 = MatC(0.0), o6 = MatC(0.0), o7 = MatC(0.0);
+    vec2 m_run = vec2(-INFINITY);
+    precise vec2 l_run = vec2(0.0);
+    uvec4 key_at = uvec4(row, row + 1u, 16u + row, 17u + row);
+    uint parity = 0u;
+
+    for (uint k0 = 0u; k0 < total; k0 += QSA_G8Q_BK) {
+        uvec4 key = k0 + key_at;
+        uvec4 key_block = key / ratio;
+        bvec4 listed = lessThan(key, uvec4(in_blocks));
+        uvec4 id_at = mix(uvec4(0u), key_block, listed);
+        uvec4 id = uvec4(sel_row.v[id_at.x], sel_row.v[id_at.y], sel_row.v[id_at.z], sel_row.v[id_at.w]);
+        uvec4 tail = mix(uvec4(pos), tail_start + (key - in_blocks), lessThan(key, uvec4(total)));
+        uvec4 tok = mix(tail, id * ratio + (key - key_block * ratio), listed);
+        MatC s0 = MatC(0.0), s1 = MatC(0.0);
+        for (uint c2 = 0u; c2 < 4u; ++c2) {
+            MatC_i32 is0 = MatC_i32(0), is1 = MatC_i32(0);
+            uint sc_off = (sg * 4u + c2) * 16u + quad * 4u;
+            vec4 qs = vec4(qt_sc[sc_off], qt_sc[sc_off + 1u], qt_sc[sc_off + 2u], qt_sc[sc_off + 3u]);
+            uvec4 sc_at = tok * (QSA_G8Q_D / 32u) + sg * 4u + c2;
+            vec4 sc = vec4(ks_head.v[sc_at.x], ks_head.v[sc_at.y], ks_head.v[sc_at.z], ks_head.v[sc_at.w]);
+            for (uint t = 0u; t < 2u; ++t) {
+                uint c = 2u * c2 + t;
+                MatB_i8 qm;
+                coopMatLoad(qm, qt_i8, (sg * 4u + c2) * 512u + t * 16u * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                uvec4 at = tok * 32u + k_at + 2u * c;
+                MatA_i8 k0m, k1m;
+                QSA_G8Q_K4(k0m, k_head.v[at.x], k_head.v[at.y], odd)
+                QSA_G8Q_K4(k1m, k_head.v[at.z], k_head.v[at.w], odd)
+                is0 = coopMatMulAdd(k0m, qm, is0);
+                is1 = coopMatMulAdd(k1m, qm, is1);
+            }
+            vec4 f0a = vec4(is0[0], is0[1], is0[2], is0[3]) * (sc.x * qs);
+            vec4 f0b = vec4(is0[4], is0[5], is0[6], is0[7]) * (sc.y * qs);
+            vec4 f1a = vec4(is1[0], is1[1], is1[2], is1[3]) * (sc.z * qs);
+            vec4 f1b = vec4(is1[4], is1[5], is1[6], is1[7]) * (sc.w * qs);
+            s0[0] += f0a.x; s0[1] += f0a.y; s0[2] += f0a.z; s0[3] += f0a.w;
+            s0[4] += f0b.x; s0[5] += f0b.y; s0[6] += f0b.z; s0[7] += f0b.w;
+            s1[0] += f1a.x; s1[1] += f1a.y; s1[2] += f1a.z; s1[3] += f1a.w;
+            s1[4] += f1b.x; s1[5] += f1b.y; s1[6] += f1b.z; s1[7] += f1b.w;
+        }
+
+        uint mine = (parity * 2u + sg) * (QSA_G8Q_BK * 8u) + row * 8u + quad * 2u;
+        xs_g8q[mine] = vec2(s0[0], s0[1]);
+        xs_g8q[mine + 1u] = vec2(s0[2], s0[3]);
+        xs_g8q[mine + 8u] = vec2(s0[4], s0[5]);
+        xs_g8q[mine + 9u] = vec2(s0[6], s0[7]);
+        xs_g8q[mine + 128u] = vec2(s1[0], s1[1]);
+        xs_g8q[mine + 129u] = vec2(s1[2], s1[3]);
+        xs_g8q[mine + 136u] = vec2(s1[4], s1[5]);
+        xs_g8q[mine + 137u] = vec2(s1[6], s1[7]);
+        barrier();
+        vec2 s[8];
+        vec2 mx = m_run;
+        uint theirs = parity * 2u * (QSA_G8Q_BK * 8u) + left_col * 8u + (row >> 1u);
+        for (uint i = 0u; i < 8u; ++i) {
+            uint col = 16u * (i >> 2u) + left_col + 2u * (i & 3u);
+            uint at = theirs + (16u * (i >> 2u) + 2u * (i & 3u)) * 8u;
+            precise vec2 v = (xs_g8q[at] + xs_g8q[at + QSA_G8Q_BK * 8u]) * scale;
+            s[i] = k0 + col < total ? v : vec2(-INFINITY);
+            mx = max(mx, s[i]);
+        }
+        mx = max(mx, subgroupShuffleXor(mx, 1u));
+        mx = max(mx, subgroupShuffleXor(mx, 8u));
+        precise vec2 alpha = mix(exp(m_run - mx), vec2(1.0), equal(mx, vec2(-INFINITY)));
+        precise vec2 psum = vec2(0.0);
+        vec2 p[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            p[i] = mix(exp(s[i] - mx), vec2(0.0), equal(s[i], vec2(-INFINITY)));
+            psum += p[i];
+        }
+        psum += subgroupShuffleXor(psum, 1u);
+        psum += subgroupShuffleXor(psum, 8u);
+        l_run = l_run * alpha + psum;
+        m_run = mx;
+        MatA p0m, p1m;
+        QSA_MAT_FILL(p0m, qsa_bf16(vec4(p[0].x, p[1].x, p[2].x, p[3].x)), qsa_bf16(vec4(p[0].y, p[1].y, p[2].y, p[3].y)))
+        QSA_MAT_FILL(p1m, qsa_bf16(vec4(p[4].x, p[5].x, p[6].x, p[7].x)), qsa_bf16(vec4(p[4].y, p[5].y, p[6].y, p[7].y)))
+        if (alpha.x != 1.0 || alpha.y != 1.0) {
+            QSA_G8Q_RESCALE(o0) QSA_G8Q_RESCALE(o1) QSA_G8Q_RESCALE(o2) QSA_G8Q_RESCALE(o3)
+            QSA_G8Q_RESCALE(o4) QSA_G8Q_RESCALE(o5) QSA_G8Q_RESCALE(o6) QSA_G8Q_RESCALE(o7)
+        }
+        QSA_G8Q_PV2(0u, o0, o1)
+        QSA_G8Q_PV2(1u, o2, o3)
+        QSA_G8Q_PV2(2u, o4, o5)
+        QSA_G8Q_PV2(3u, o6, o7)
+        parity ^= 1u;
+    }
+    vec2 inv = 1.0 / l_run;
+    QSA_G8Q_STORE(0u, o0) QSA_G8Q_STORE(1u, o1) QSA_G8Q_STORE(2u, o2) QSA_G8Q_STORE(3u, o3)
+    QSA_G8Q_STORE(4u, o4) QSA_G8Q_STORE(5u, o5) QSA_G8Q_STORE(6u, o6) QSA_G8Q_STORE(7u, o7)
+}
+#endif
+
+// --- INT8-query (`q8q`) multi-query union-block sparse attention (Q8 KV) -------
+//
+// Same 8-subgroup (256-thread) 128-token union-block Flash-Attention layout as
+// `qsa_attn_union_nax_q8`, upgraded so `Q * K^T` runs on 16x16x16
+// `SINT8 x SINT8 -> SINT32` cooperative matrices directly against raw Q8 K
+// bytes (zero K dequantization, 2x BF16 MMA throughput, half the Q SMEM:
+// 4 KiB vs 8 KiB). Q is quantized per (row, 32-dim group) into exact
+// `MatA_i8` even/odd packed words with zero shuffling. `P * V` stays BF16.
+#ifdef KERNEL_qsa_attn_union_nax_q8q
+#define QSA_U8Q_D  256u
+#define QSA_U8Q_BK 128u
+
+#define MatA_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,    gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// Quantized Q in exact MatA_i8 even/odd byte order: [odd][group][row][sub] (4 KiB)
+// + per-(row, 32-dim group) scales (512 B).
+shared uint u8q_q_eo[2u * 8u * 16u * 4u];
+shared float u8q_q_sc[16u * 8u];
+shared vec4 u8q_s_tile[16u * (QSA_U8Q_BK / 4u)];
+shared bf16vec4 u8q_p_tile[8u * 16u * 4u];
+shared float u8q_row_max[16u];
+shared float u8q_row_sum[16u];
+shared float u8q_row_alpha[16u];
+
+shared uint u8q_mbuf[2u][64u];
+shared uint u8q_mhead[2u];
+shared uint u8q_mtail[2u];
+shared uint u8q_mn[2u];
+shared uint u8q_mnsel[2u];
+shared uint u8q_mtail_blk[2u];
+shared uint u8q_rem_blk;
+shared uint u8q_rem_mask;
+shared uint u8q_rem_off;
+shared uint u8q_step_tok[QSA_U8Q_BK];
+shared uint u8q_step_qmask[QSA_U8Q_BK];
+shared uint u8q_step_count;
+
+void u8q_load_mat_a(out MatA_i8 m, uint w0, uint w1) {
+    m[0] = int8_t(int(w0 & 0xFFu));
+    m[1] = int8_t(int((w0 >> 8u) & 0xFFu));
+    m[2] = int8_t(int((w0 >> 16u) & 0xFFu));
+    m[3] = int8_t(int((w0 >> 24u) & 0xFFu));
+    m[4] = int8_t(int(w1 & 0xFFu));
+    m[5] = int8_t(int((w1 >> 8u) & 0xFFu));
+    m[6] = int8_t(int((w1 >> 16u) & 0xFFu));
+    m[7] = int8_t(int((w1 >> 24u) & 0xFFu));
+}
+
+#define QSA_U8Q_V_STEP(w0, w1, s0, s1, o)                                                    \
+    {                                                                                        \
+        MatB mv;                                                                             \
+        bf16vec4 vr0 = qsa_bf16_finite(vec4(unpack8(int(w0))) * s0);                         \
+        bf16vec4 vr1 = qsa_bf16_finite(vec4(unpack8(int(w1))) * s1);                         \
+        QSA_MAT_FILL(mv, vr0, vr1)                                                           \
+        o = coopMatMulAdd(mp, mv, o);                                                        \
+    }
+
+#define QSA_U8Q_SCALE(m, a0, a1)                                                             \
+    m[0] *= (a0); m[1] *= (a0); m[2] *= (a0); m[3] *= (a0);                                  \
+    m[4] *= (a1); m[5] *= (a1); m[6] *= (a1); m[7] *= (a1);
+
+void main() {
+    uint64_t q_addr = arg(0);
+    U32x2 k_head = U32x2(arg(1) + uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * QSA_U8Q_D);
+    U32 v_head = U32(arg(2) + uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * QSA_U8Q_D);
+    F16 ks_head = F16(arg(3) + 2u * uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * (QSA_U8Q_D / 32u));
+    F16 vs_head = F16(arg(4) + 2u * uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * (QSA_U8Q_D / 32u));
+    uint64_t sel_addr = arg(5);
+    U32 n_sel = U32(arg(6));
+    uint64_t out_addr = arg(7);
+    uint max_seq = arg_u32(8);
+    uint group = arg_u32(9);
+    uint k_max = arg_u32(10);
+    uint ratio = arg_u32(11);
+    uint base_pos = arg_u32(12);
+    float scale = arg_f32(13);
+    uint NQ = arg_u32(14);
+    uint QB = arg_u32(15);
+    uint q_tile = arg_u32(16);
+
+    uint kh = threadgroup_position_in_grid.x;
+    uint qt_idx = threadgroup_position_in_grid.y;
+    uint q0 = qt_idx * q_tile;
+    if (q0 >= QB) return;
+    uint q_valid = min(q_tile, QB - q0);
+    uint n_rows = q_valid * group;
+
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_row = mat_lane_row();
+    uint lane_col = mat_lane_col();
+    uint ah = mat_a_half();
+    uint ao = mat_a_odd();
+    uint p_col = 2u * ah + ao;
+    uint q_lane = (lane >> 1u) & 3u;
+    uint k_half = (lane >> 4u) & 1u;
+    uint base4 = lane & ~6u;
+
+    // Quantize Q into exact MatA_i8 even/odd byte layout: 1 subgroup per
+    // 32-dim group `g = sg`, 4 lanes (`sub = lane & 3`) per row (8 dims/lane).
+    {
+        uint g = sg;
+        uint sub = lane & 3u;
+        for (uint rp = 0u; rp < 2u; ++rp) {
+            uint r = rp * 8u + (lane >> 2u);
+            vec4 qa_f = vec4(0.0), qb_f = vec4(0.0);
+            if (r < n_rows) {
+                uint qi_r = q0 + r / group;
+                uint h_r = kh * group + (r % group);
+                uvec4 qv = U32x4(q_addr + 2u * uint64_t(qi_r * NQ + h_r) * QSA_U8Q_D).v[g * 4u + sub];
+                qa_f = qsa_bf16x4(qv.xy);
+                qb_f = qsa_bf16x4(qv.zw);
+            }
+            vec4 av = max(abs(qa_f), abs(qb_f));
+            float amax = max(max(av.x, av.y), max(av.z, av.w));
+            amax = max(amax, subgroupShuffleXor(amax, 1u));
+            amax = max(amax, subgroupShuffleXor(amax, 2u));
+            bool coded = amax > uintBitsToFloat(0x0d800000u) && (floatBitsToUint(amax) & 0x7f800000u) != 0x7f800000u;
+            float qsc = coded ? (amax / 127.0) : 0.0;
+            float inv = coded ? (127.0 / amax) : 0.0;
+            ivec4 c0 = ivec4(roundEven(clamp(qa_f * inv, -127.0, 127.0)));
+            ivec4 c1 = ivec4(roundEven(clamp(qb_f * inv, -127.0, 127.0)));
+            if (sub == 0u) u8q_q_sc[r * 8u + g] = qsc;
+            uint even_w = (uint(c0.x) & 0xFFu) | ((uint(c0.z) & 0xFFu) << 8u) |
+                          ((uint(c1.x) & 0xFFu) << 16u) | ((uint(c1.z) & 0xFFu) << 24u);
+            uint odd_w = (uint(c0.y) & 0xFFu) | ((uint(c0.w) & 0xFFu) << 8u) |
+                         ((uint(c1.y) & 0xFFu) << 16u) | ((uint(c1.w) & 0xFFu) << 24u);
+            uint idx = (g * 16u + r) * 4u + sub;
+            u8q_q_eo[idx] = even_w;
+            u8q_q_eo[512u + idx] = odd_w;
+        }
+    }
+
+    if (tid < 16u) {
+        u8q_row_max[tid] = -INFINITY;
+        u8q_row_sum[tid] = 0.0;
+        u8q_row_alpha[tid] = 1.0;
+    }
+    if (tid < 2u) {
+        if (tid < q_valid) {
+            uint pos_r = base_pos + q0 + tid;
+            uint ns = n_sel.v[q0 + tid];
+            uint tb = qsa_visible_blocks(pos_r, ratio);
+            bool has_tail = (pos_r + 1u) > tb * ratio;
+            u8q_mhead[tid] = 0u;
+            u8q_mtail[tid] = 0u;
+            u8q_mnsel[tid] = ns;
+            u8q_mn[tid] = ns + (has_tail ? 1u : 0u);
+            u8q_mtail_blk[tid] = tb;
+        } else {
+            u8q_mhead[tid] = 0u;
+            u8q_mtail[tid] = 0u;
+            u8q_mnsel[tid] = 0u;
+            u8q_mn[tid] = 0u;
+            u8q_mtail_blk[tid] = 0u;
+        }
+    }
+    if (tid == 0u) {
+        u8q_rem_off = ratio;
+        u8q_rem_blk = 0u;
+        u8q_rem_mask = 0u;
+    }
+    barrier();
+
+    MatC o0 = MatC(0.0), o1 = MatC(0.0);
+    uint pos0 = base_pos + q0;
+    uint last_pos = pos0 + q_valid - 1u;
+
+    for (;;) {
+        if (sg < 4u) {
+            uint q_idx = sg >> 1u;
+            uint q_lane_m = ((sg & 1u) << 5u) | lane;
+            if (q_idx < q_valid) {
+                uint avail = u8q_mtail[q_idx] - u8q_mhead[q_idx];
+                uint rem = u8q_mn[q_idx] - u8q_mtail[q_idx];
+                if (avail < 32u && rem > 0u) {
+                    uint need = min(64u - avail, rem);
+                    if (q_lane_m < need) {
+                        uint idx = u8q_mtail[q_idx] + q_lane_m;
+                        uint val = idx < u8q_mnsel[q_idx]
+                            ? U32(sel_addr + 4u * uint64_t(q0 + q_idx) * k_max).v[idx]
+                            : u8q_mtail_blk[q_idx];
+                        u8q_mbuf[q_idx][idx & 63u] = val;
+                    }
+                }
+            }
+        }
+        barrier();
+
+        if (tid == 0u) {
+            for (uint qi_m = 0u; qi_m < q_valid; ++qi_m) {
+                uint avail = u8q_mtail[qi_m] - u8q_mhead[qi_m];
+                uint rem = u8q_mn[qi_m] - u8q_mtail[qi_m];
+                if (avail < 32u && rem > 0u) {
+                    u8q_mtail[qi_m] += min(64u - avail, rem);
+                }
+            }
+            uint cnt = 0u;
+            uint h0 = u8q_mhead[0], h1 = u8q_mhead[1];
+            uint t0 = u8q_mtail[0], t1 = u8q_mtail[1];
+            uint n0 = u8q_mn[0], n1 = u8q_mn[1];
+            uint rblk = u8q_rem_blk, rmask = u8q_rem_mask, roff = u8q_rem_off;
+            while (cnt < QSA_U8Q_BK) {
+                if (roff < ratio) {
+                    if (roff == 0u && ratio == 4u && cnt + 4u <= QSA_U8Q_BK && rblk * 4u + 3u <= pos0) {
+                        uint base_t = rblk * 4u;
+                        u8q_step_tok[cnt] = base_t;
+                        u8q_step_tok[cnt + 1u] = base_t + 1u;
+                        u8q_step_tok[cnt + 2u] = base_t + 2u;
+                        u8q_step_tok[cnt + 3u] = base_t + 3u;
+                        u8q_step_qmask[cnt] = rmask;
+                        u8q_step_qmask[cnt + 1u] = rmask;
+                        u8q_step_qmask[cnt + 2u] = rmask;
+                        u8q_step_qmask[cnt + 3u] = rmask;
+                        cnt += 4u;
+                        roff = 4u;
+                    } else {
+                        uint tok = rblk * ratio + roff;
+                        ++roff;
+                        uint tm = rmask;
+                        if (tok > pos0) tm &= ~1u;
+                        if (q_valid > 1u && tok > pos0 + 1u) tm &= ~2u;
+                        if (tm != 0u) {
+                            u8q_step_tok[cnt] = tok;
+                            u8q_step_qmask[cnt] = tm;
+                            ++cnt;
+                        }
+                    }
+                    continue;
+                }
+                if ((h0 == t0 && t0 < n0) || (h1 == t1 && t1 < n1)) {
+                    break;
+                }
+                uint b0 = h0 < t0 ? u8q_mbuf[0][h0 & 63u] : 0xFFFFFFFFu;
+                uint b1 = h1 < t1 ? u8q_mbuf[1][h1 & 63u] : 0xFFFFFFFFu;
+                uint mn = min(b0, b1);
+                if (mn == 0xFFFFFFFFu) break;
+                uint bm = 0u;
+                if (b0 == mn) { bm |= 1u; ++h0; }
+                if (b1 == mn) { bm |= 2u; ++h1; }
+                rblk = mn;
+                rmask = bm;
+                roff = 0u;
+            }
+            u8q_mhead[0] = h0; u8q_mhead[1] = h1;
+            u8q_rem_blk = rblk; u8q_rem_mask = rmask; u8q_rem_off = roff;
+            u8q_step_count = cnt;
+            for (uint i = cnt; i < QSA_U8Q_BK; ++i) {
+                u8q_step_tok[i] = last_pos;
+                u8q_step_qmask[i] = 0u;
+            }
+        }
+        barrier();
+
+        uint step_n = u8q_step_count;
+        if (step_n == 0u) break;
+
+        // S = Q_i8 * K_i8^T using 16x16x16 SINT8 x SINT8 -> SINT32 MMA.
+        // Direct L1-cached 16-bit pair loads per token avoid all 32
+        // subgroupShuffles and byte-extract selects per 16-K step.
+        uint key_s = 16u * sg;
+        if (key_s < step_n) {
+            uvec4 toks0 = uvec4(u8q_step_tok[key_s + lane_col],
+                                u8q_step_tok[key_s + lane_col + 1u],
+                                u8q_step_tok[key_s + lane_col + 2u],
+                                u8q_step_tok[key_s + lane_col + 3u]);
+            uint64_t k_base_addr = arg(1) + uint64_t(threadgroup_position_in_grid.x) * arg_u32(8) * QSA_U8Q_D;
+            U16 k_u16 = U16(k_base_addr);
+            uvec4 kr0 = toks0 * 128u + (lane_row >> 1u);
+            uvec4 ks0 = toks0 * 8u;
+            uint eo_base = ao * 512u;
+            MatC s0 = MatC(0.0);
+            [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+                MatC_i32 iacc = MatC_i32(0);
+                uint q_g_base = eo_base + g * 64u;
+                uint kg = g * 16u;
+                [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+                    uint kt = kg + t * 8u;
+                    uint p0 = uint(k_u16.v[kr0.x + kt]);
+                    uint p1 = uint(k_u16.v[kr0.y + kt]);
+                    uint p2 = uint(k_u16.v[kr0.z + kt]);
+                    uint p3 = uint(k_u16.v[kr0.w + kt]);
+                    MatA_i8 mq;
+                    u8q_load_mat_a(mq,
+                        u8q_q_eo[q_g_base + lane_row * 4u + t * 2u + ah],
+                        u8q_q_eo[q_g_base + (lane_row + 1u) * 4u + t * 2u + ah]);
+                    MatB_i8 mk;
+                    mk[0] = int8_t(int(p0 & 0xFFu)); mk[4] = int8_t(int((p0 >> 8u) & 0xFFu));
+                    mk[1] = int8_t(int(p1 & 0xFFu)); mk[5] = int8_t(int((p1 >> 8u) & 0xFFu));
+                    mk[2] = int8_t(int(p2 & 0xFFu)); mk[6] = int8_t(int((p2 >> 8u) & 0xFFu));
+                    mk[3] = int8_t(int(p3 & 0xFFu)); mk[7] = int8_t(int((p3 >> 8u) & 0xFFu));
+                    iacc = coopMatMulAdd(mq, mk, iacc);
+                }
+                float qs0 = u8q_q_sc[lane_row * 8u + g];
+                float qs1 = u8q_q_sc[(lane_row + 1u) * 8u + g];
+                vec4 ksc = vec4(ks_head.v[ks0.x + g], ks_head.v[ks0.y + g],
+                                ks_head.v[ks0.z + g], ks_head.v[ks0.w + g]);
+                vec4 f0 = vec4(iacc[0], iacc[1], iacc[2], iacc[3]) * (qs0 * ksc);
+                vec4 f1 = vec4(iacc[4], iacc[5], iacc[6], iacc[7]) * (qs1 * ksc);
+                s0[0] += f0.x; s0[1] += f0.y; s0[2] += f0.z; s0[3] += f0.w;
+                s0[4] += f1.x; s0[5] += f1.y; s0[6] += f1.z; s0[7] += f1.w;
+            }
+            coopMatStore(s0, u8q_s_tile, 4u * sg, QSA_U8Q_BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        {
+            uint row = (sg << 1u) | (lane >> 4u);
+            uint lane16 = lane & 15u;
+            uint b = lane16 >> 1u;
+            uint hb = lane16 & 1u;
+            if (row < n_rows) {
+                uint q_off = row / group;
+                uint j0 = lane16 * 8u;
+                float prev_max = (lane16 == 0u) ? u8q_row_max[row] : 0.0;
+                prev_max = subgroupShuffle(prev_max, lane & 16u);
+                float local = prev_max;
+                uint row_base = (row * QSA_U8Q_BK + j0) >> 2u;
+                vec4 sv0 = (j0 < step_n) ? (u8q_s_tile[row_base] * scale) : vec4(-INFINITY);
+                vec4 sv1 = (j0 + 4u < step_n) ? (u8q_s_tile[row_base + 1u] * scale) : vec4(-INFINITY);
+                float sm[8];
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    bool ok = ((u8q_step_qmask[j0 + j] >> q_off) & 1u) != 0u;
+                    float v = ok ? sv0[j] : -INFINITY;
+                    sm[j] = v;
+                    local = max(local, v);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    bool ok = ((u8q_step_qmask[j0 + 4u + j] >> q_off) & 1u) != 0u;
+                    float v = ok ? sv1[j] : -INFINITY;
+                    sm[4u + j] = v;
+                    local = max(local, v);
+                }
+                local = max(local, subgroupShuffleXor(local, 1u));
+                local = max(local, subgroupShuffleXor(local, 2u));
+                local = max(local, subgroupShuffleXor(local, 4u));
+                local = max(local, subgroupShuffleXor(local, 8u));
+                float mx = local;
+                precise float alpha = (mx == -INFINITY) ? 1.0 : exp(prev_max - mx);
+                precise float psum = 0.0;
+                float p[8];
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    float e = (sm[j] != -INFINITY) ? exp(sm[j] - mx) : 0.0;
+                    p[j] = e;
+                    psum += e;
+                }
+                u8q_p_tile[(b * 16u + row) * 4u + 2u * hb + 0u] = qsa_bf16(vec4(p[0], p[2], p[4], p[6]));
+                u8q_p_tile[(b * 16u + row) * 4u + 2u * hb + 1u] = qsa_bf16(vec4(p[1], p[3], p[5], p[7]));
+                psum += subgroupShuffleXor(psum, 1u);
+                psum += subgroupShuffleXor(psum, 2u);
+                psum += subgroupShuffleXor(psum, 4u);
+                psum += subgroupShuffleXor(psum, 8u);
+                if (lane16 == 0u) {
+                    u8q_row_sum[row] = u8q_row_sum[row] * alpha + psum;
+                    u8q_row_max[row] = mx;
+                    u8q_row_alpha[row] = alpha;
+                }
+            } else {
+                u8q_p_tile[(b * 16u + row) * 4u + 2u * hb + 0u] = bf16vec4(0.0);
+                u8q_p_tile[(b * 16u + row) * 4u + 2u * hb + 1u] = bf16vec4(0.0);
+            }
+        }
+        barrier();
+
+        float a0 = u8q_row_alpha[lane_row], a1 = u8q_row_alpha[lane_row + 1u];
+        if (a0 != 1.0 || a1 != 1.0) {
+            QSA_U8Q_SCALE(o0, a0, a1) QSA_U8Q_SCALE(o1, a0, a1)
+        }
+        uint v_col = 8u * sg + (lane_col >> 2u);
+        for (uint b = 0u; b < 8u; ++b) {
+            if (16u * b >= step_n) break;
+            uint tok0 = u8q_step_tok[16u * b + lane_row];
+            uint tok1 = u8q_step_tok[16u * b + lane_row + 1u];
+            uint p_base = (b * 16u + lane_row) * 4u + p_col;
+            bf16vec4 p0a = u8q_p_tile[p_base];
+            bf16vec4 p0b = u8q_p_tile[p_base + 4u];
+            float vs0 = float(vs_head.v[tok0 * 8u + sg]);
+            float vs1 = float(vs_head.v[tok1 * 8u + sg]);
+            uint vb0 = tok0 * 64u + v_col;
+            uint vb1 = tok1 * 64u + v_col;
+            uint vw00 = v_head.v[vb0 + 0u], vw01 = v_head.v[vb0 + 4u];
+            uint vw10 = v_head.v[vb1 + 0u], vw11 = v_head.v[vb1 + 4u];
+            MatA mp;
+            MAT_A_OF_ELEMENTS(mp, p0a, p0b)
+            QSA_U8Q_V_STEP(vw00, vw10, vs0, vs1, o0)
+            QSA_U8Q_V_STEP(vw01, vw11, vs0, vs1, o1)
+        }
+    }
+
+    [[unroll]] for (uint hh = 0u; hh < 2u; ++hh) {
+        uint rr = lane_row + hh;
+        if (rr < n_rows) {
+            float rsum = u8q_row_sum[rr];
+            float inv = (rsum > 0.0) ? (1.0 / rsum) : 0.0;
+            uint qi_r = q0 + (rr / group);
+            uint h_r = kh * group + (rr % group);
+            U32x2 o4 = U32x2(out_addr + 2u * (uint64_t(qi_r * NQ + h_r) * QSA_U8Q_D));
             uint ob = 8u * sg + (lane_col >> 2u);
             uint e0 = 4u * hh;
             o4.v[ob + 0u] = qsa_bf16_words(vec4(o0[e0], o0[e0 + 1u], o0[e0 + 2u], o0[e0 + 3u]) * inv);

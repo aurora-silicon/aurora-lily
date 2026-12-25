@@ -814,6 +814,9 @@ struct Dev {
     /// Whether Vulkan 1.2 `shaderInt8` is enabled: shaders using `unpack8`
     /// (`OpCapability Int8`) require this feature.
     shader_int8: bool,
+    /// Whether the device exposes Vulkan 1.3 `shaderIntegerDotProduct`
+    /// (`dotPacked4x8EXT` for INT8-query decode attention).
+    shader_integer_dot_product: bool,
     /// Whether VK_NV_cooperative_matrix2's conversions, reductions and
     /// per-element operations are enabled (the operations on a matrix in
     /// registers that the `_cm2` kernels use).
@@ -1411,6 +1414,7 @@ impl Dev {
                     vk::SubgroupFeatureFlags::ARITHMETIC
                         | vk::SubgroupFeatureFlags::VOTE,
                 );
+            let shader_integer_dot_product = v13.shader_integer_dot_product == vk::TRUE;
             let matrix16_int8_hw = matrix16_int8_features
                 && subgroup_arithmetic_vote
                 && v11_props
@@ -1462,6 +1466,7 @@ impl Dev {
                 matrix8_bf16,
                 matrix8_f16,
                 shader_int8,
+                shader_integer_dot_product,
                 cooperative_matrix_register_ops,
                 g16,
                 prefer_small_m8,
@@ -3929,6 +3934,12 @@ impl MetalContext {
     /// Whether the device supports Vulkan 1.2 `shaderInt8` (`OpCapability Int8`).
     pub fn shader_int8(&self) -> bool {
         self.dev.shader_int8
+    }
+
+    /// Whether the device supports Vulkan 1.3 `shaderIntegerDotProduct`
+    /// (`dotPacked4x8EXT`).
+    pub fn integer_dot_product(&self) -> bool {
+        self.dev.shader_integer_dot_product
     }
 
     /// Maximum 1D compute workgroup size supported by the device.

@@ -152,7 +152,9 @@ void main() {
         fa_corr[tid] = 1.0;
     }
     if (tid < QA8_BK) {
-        fa_tok[tid] = qa8_token_at(tid, n_tok, n_full, ratio, tail_base, sel_row);
+        // Store pre-scaled row offset (tok * QA8_D) to keep SMEM at exact
+        // 16,320 B (<= 16 KiB -> 2 WGs/core) while avoiding per-chunk multiplies.
+        fa_tok[tid] = qa8_token_at(tid, n_tok, n_full, ratio, tail_base, sel_row) * QA8_D;
     }
 
 #ifdef KERNEL_qsa_attn_gqa_m8_q8
@@ -194,14 +196,14 @@ void main() {
                 const uint kr = p * 32u + kr0;
                 const uint k_dst = kr * QA8_K_STRIDE + kc;
                 if (kr < blk_len) {
-                    const uint tok = fa_tok[kr];
+                    const uint row_off = fa_tok[kr];
 #ifdef KERNEL_qsa_attn_gqa_m8_q8
                     const uint dim = d0 + kc;
-                    const float sc = float(ks_head.v[tok * 8u + (dim >> 5u)]);
-                    const uvec2 qv = U32x2(k_head + uint64_t(tok) * QA8_D + dim).v[0];
+                    const float sc = float(ks_head.v[(row_off + dim) >> 5u]);
+                    const uvec2 qv = U32x2(k_head + uint64_t(row_off + dim)).v[0];
                     qa8_store_kv_q8(qv, sc, k_dst);
 #else
-                    qa8_store_kv(U32x4(k_head + 2u * (uint64_t(tok) * QA8_D + d0 + kc)).v[0], k_dst);
+                    qa8_store_kv(U32x4(k_head + 2u * uint64_t(row_off + d0 + kc)).v[0], k_dst);
 #endif
                 } else {
                     [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_kv[k_dst + z] = bfloat16_t(0.0);
@@ -283,13 +285,13 @@ void main() {
                 const uint v_dst = vr * QA8_V_STRIDE + vc;
                 const uint ki = kb + vr;
                 if (ki < blk_len) {
-                    const uint tok = fa_tok[ki];
+                    const uint row_off = fa_tok[ki];
 #ifdef KERNEL_qsa_attn_gqa_m8_q8
-                    const float sc = float(vs_head.v[tok * 8u + (vc >> 5u)]);
-                    const uvec2 qv = U32x2(v_head + uint64_t(tok) * QA8_D + vc).v[0];
+                    const float sc = float(vs_head.v[(row_off + vc) >> 5u]);
+                    const uvec2 qv = U32x2(v_head + uint64_t(row_off + vc)).v[0];
                     qa8_store_kv_q8(qv, sc, v_dst);
 #else
-                    qa8_store_kv(U32x4(v_head + 2u * (uint64_t(tok) * QA8_D + vc)).v[0], v_dst);
+                    qa8_store_kv(U32x4(v_head + 2u * uint64_t(row_off + vc)).v[0], v_dst);
 #endif
                 } else {
                     [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_kv[v_dst + z] = bfloat16_t(0.0);
@@ -298,7 +300,7 @@ void main() {
             barrier();
 
             if (kb == last_kb && tid < QA8_BK && base_i + QA8_BK < n_tok) {
-                fa_tok[tid] = qa8_token_at(base_i + QA8_BK + tid, n_tok, n_full, ratio, tail_base, sel_row);
+                fa_tok[tid] = qa8_token_at(base_i + QA8_BK + tid, n_tok, n_full, ratio, tail_base, sel_row) * QA8_D;
             }
 
             [[unroll]] for (uint ks = 0u; ks < 16u; ks += 8u) {

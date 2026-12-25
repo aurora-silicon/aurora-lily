@@ -1742,3 +1742,870 @@ fn qsa_attention_m8_gate_checks_capabilities_and_limits() {
     ));
     assert!(!qsa_attention_m8_eligible(ok.0, ok.1, ok.2, ok.3, false));
 }
+
+fn cpu_select_expected(scores: &[f32], nb: usize, k_max: usize) -> Vec<u32> {
+    let key = |s: f32| if s > 0.0 { s.to_bits() } else { 0u32 };
+    let k = k_max.min(nb);
+    let mut order: Vec<usize> = (0..nb).collect();
+    order.sort_by(|&a, &b| key(scores[b]).cmp(&key(scores[a])).then(a.cmp(&b)));
+    let mut sel: Vec<u32> = order[..k].iter().map(|&b| b as u32).collect();
+    sel.sort_unstable();
+    sel
+}
+
+fn run_select_named(
+    ctx: &MetalContext,
+    name: &'static str,
+    scores: &Tensor,
+    sel: &Tensor,
+    n_sel: &Tensor,
+    qb: usize,
+    nb_max: usize,
+    base_pos: usize,
+    ratio: usize,
+    k_max: usize,
+) {
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect(name);
+    let pass = ctx.begin().expect("pass");
+    pass.dispatch_with(
+        &pipeline,
+        &[scores.binding(), sel.binding(), n_sel.binding()],
+        &[
+            Param::U32(nb_max as u32),
+            Param::U32(base_pos as u32),
+            Param::U32(ratio as u32),
+            Param::U32(k_max as u32),
+        ],
+        Grid::Threadgroups { groups: (qb, 1, 1), threadgroup: (SELECT_TG, 1, 1) },
+    )
+    .expect("dispatch select");
+    pass.commit_wait().expect("commit");
+}
+
+#[test]
+fn ballot_selection_edge_cases_and_tie_breaking_match_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0xB411_0712);
+    let ratio = 4usize;
+
+    let check_case = |label: &str, scores: Vec<f32>, nb: usize, k_max: usize| {
+        let base_pos = nb * ratio;
+        let t_scores = Tensor::from_f32(&ctx, &scores, &[1, nb]).expect("scores");
+        let sel_b = Tensor::zeros(&ctx, &[1, k_max.max(1)], DType::U32).expect("sel_b");
+        let n_b = Tensor::zeros(&ctx, &[1], DType::U32).expect("n_b");
+        run_select_named(
+            &ctx,
+            "qsa_select_blocks",
+            &t_scores,
+            &sel_b,
+            &n_b,
+            1,
+            nb,
+            base_pos,
+            ratio,
+            k_max,
+        );
+        let expected = cpu_select_expected(&scores, nb, k_max);
+        let got_n = n_b.to_u32().expect("n_b")[0] as usize;
+        assert_eq!(got_n, expected.len(), "{label}: n_sel");
+        assert_eq!(
+            &sel_b.to_u32().expect("sel_b")[..got_n],
+            &expected[..],
+            "{label}: ballot != cpu"
+        );
+        if cfg!(target_os = "linux") {
+            let sel_l =
+                Tensor::zeros(&ctx, &[1, k_max.max(1)], DType::U32).expect("sel_l");
+            let n_l = Tensor::zeros(&ctx, &[1], DType::U32).expect("n_l");
+            run_select_named(
+                &ctx,
+                "qsa_select_blocks_legacy",
+                &t_scores,
+                &sel_l,
+                &n_l,
+                1,
+                nb,
+                base_pos,
+                ratio,
+                k_max,
+            );
+            assert_eq!(
+                n_l.to_u32().expect("n_l")[0] as usize,
+                got_n,
+                "{label}: legacy n"
+            );
+            assert_eq!(
+                &sel_b.to_u32().expect("sel_b")[..got_n],
+                &sel_l.to_u32().expect("sel_l")[..got_n],
+                "{label}: ballot != legacy"
+            );
+        }
+    };
+
+    // n_blocks < topk, n_blocks == topk, and odd/long sizes.
+    check_case("nb<k", random(&mut rng, 17, 0.0, 4.0), 17, 32);
+    check_case("nb==k", random(&mut rng, 64, 0.0, 4.0), 64, 64);
+    check_case("k==0", random(&mut rng, 32, 0.0, 4.0), 32, 0);
+    for nb in [129usize, 512, 2048, 4096, 16385] {
+        check_case(
+            &format!("random_{nb}"),
+            random(&mut rng, nb, 0.0, 8.0),
+            nb,
+            512.min(nb - 1),
+        );
+    }
+
+    // Exact Case A boundary: top 512 blocks strictly higher bin than the rest.
+    let mut exact = vec![1.0f32; 2048];
+    for i in 0..512 {
+        exact[(i * 3) % 2048] = 16.0;
+    }
+    check_case("case_a_exact_boundary", exact, 2048, 512);
+
+    // Case B heavy ties inside the threshold 12-bit bin (<= 1664 candidates).
+    let mut ties_b = vec![0.1f32; 2048];
+    for i in 0..1000 {
+        ties_b[(i * 2) % 2048] = 2.0 + (i % 3) as f32 * 0.0001;
+    }
+    check_case("case_b_ties", ties_b, 2048, 512);
+
+    // Exact duplicate scores exercising ascending block-id tie breaking.
+    check_case("all_equal_pos", vec![0.5f32; 2048], 2048, 512);
+    check_case("all_zero", vec![0.0f32; 2048], 2048, 512);
+
+    // Case C overflow (> 1664 candidates in bin 0) with mixed zeros, -0.0, -inf, NaN, +inf.
+    let mut special = vec![0.0f32; 4096];
+    for (i, s) in special.iter_mut().enumerate() {
+        *s = match i % 11 {
+            0 => -0.0,
+            1 => f32::NEG_INFINITY,
+            2 => f32::NAN,
+            3 => -5.0,
+            4 => 0.0,
+            5 => 1.0,
+            6 => 1.0,
+            7 => 2.5,
+            8 => f32::INFINITY,
+            _ => rng.gen_range(0.0..3.0),
+        };
+    }
+    check_case("special_vals_4096", special, 4096, 512);
+
+    // Many rows with ragged nb_max (non-multiple of 4) to verify unaligned float4 loads.
+    let (qb, nb_max, k_max, base_pos) = (5usize, 129usize, 37usize, 512usize);
+    let multi: Vec<f32> = random(&mut rng, qb * nb_max, -0.5, 4.0);
+    let t_multi = Tensor::from_f32(&ctx, &multi, &[qb, nb_max]).expect("multi");
+    let sel_m = Tensor::zeros(&ctx, &[qb, k_max], DType::U32).expect("sel_m");
+    let n_m = Tensor::zeros(&ctx, &[qb], DType::U32).expect("n_m");
+    run_select_named(
+        &ctx,
+        "qsa_select_blocks",
+        &t_multi,
+        &sel_m,
+        &n_m,
+        qb,
+        nb_max,
+        base_pos,
+        ratio,
+        k_max,
+    );
+    let got_sel = sel_m.to_u32().expect("sel_m");
+    let got_n = n_m.to_u32().expect("n_m");
+    for qi in 0..qb {
+        let nb = visible_blocks(base_pos + qi, ratio).min(nb_max);
+        let row = &multi[qi * nb_max..qi * nb_max + nb];
+        let expected = cpu_select_expected(row, nb, k_max);
+        assert_eq!(got_n[qi] as usize, expected.len());
+        assert_eq!(&got_sel[qi * k_max..qi * k_max + expected.len()], &expected[..]);
+    }
+}
+
+#[test]
+fn scores_nax64_matches_cpu_and_nax16() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(64_001);
+    let (nh, d, ratio) = (4usize, INDEXER_D, 4usize);
+    let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+    for (qb, base_pos, extra_blocks) in
+        [(64usize, 4096usize, 0usize), (65, 4096, 17), (130, 8192, 0)]
+    {
+        let nb_max = visible_blocks(base_pos + qb - 1, ratio) + extra_blocks;
+        let q = cpu_ref::round_bf16(&random(&mut rng, qb * nh * d, -1.0, 1.0));
+        let blocks = cpu_ref::round_bf16(&random(&mut rng, nb_max * d, -1.0, 1.0));
+        let t_q = Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nh, d]).expect("q");
+        let t_blk = Tensor::from_f32_as_bf16(&ctx, &blocks, &[nb_max, d]).expect("blk");
+        let s64 = Tensor::zeros(&ctx, &[qb, nb_max], DType::F32).expect("s64");
+        let s16 = Tensor::zeros(&ctx, &[qb, nb_max], DType::F32).expect("s16");
+
+        let steps = 1usize;
+        let p64 =
+            ctx.pipeline("qsa_scores_nax_64", SOURCE, MslVersion::V4_0).expect("p64");
+        let p16 =
+            ctx.pipeline("qsa_scores_nax", SOURCE, MslVersion::V4_0).expect("p16");
+        let pass = ctx.begin().expect("pass");
+        pass.dispatch_with(
+            &p64,
+            &[t_q.binding(), t_blk.binding(), s64.binding()],
+            &[
+                Param::U32(nb_max as u32),
+                Param::U32(base_pos as u32),
+                Param::U32(ratio as u32),
+                Param::F32(inv_sqrt_d),
+                Param::U32(qb as u32),
+                Param::U32(steps as u32),
+            ],
+            Grid::Threadgroups {
+                groups: (nb_max.div_ceil(steps * 32), qb.div_ceil(64), 1),
+                threadgroup: (256, 1, 1),
+            },
+        )
+        .expect("dispatch p64");
+        pass.dispatch_with(
+            &p16,
+            &[t_q.binding(), t_blk.binding(), s16.binding()],
+            &[
+                Param::U32(nb_max as u32),
+                Param::U32(base_pos as u32),
+                Param::U32(ratio as u32),
+                Param::F32(inv_sqrt_d),
+                Param::U32(qb as u32),
+            ],
+            Grid::Threadgroups {
+                groups: (nb_max.div_ceil(SCORE_NAX_BN), qb.div_ceil(16), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )
+        .expect("dispatch p16");
+        pass.commit_wait().expect("commit");
+
+        let g64 = s64.to_f32().expect("s64");
+        let g16 = s16.to_f32().expect("s16");
+        for (i, (&a, &b)) in g64.iter().zip(&g16).enumerate() {
+            if a == f32::NEG_INFINITY && b == f32::NEG_INFINITY {
+                continue;
+            }
+            let diff = (a - b).abs();
+            assert!(
+                diff <= 1e-5 + 1e-5 * b.abs(),
+                "qb={qb} idx={i}: s64={a} s16={b} diff={diff}"
+            );
+        }
+        for qi in [0usize, qb / 2, qb - 1] {
+            let nb = visible_blocks(base_pos + qi, ratio).min(nb_max);
+            let exp =
+                cpu_scores(&q[qi * nh * d..(qi + 1) * nh * d], &blocks, nh, d, nb);
+            cpu_ref::assert_close(
+                &g64[qi * nb_max..qi * nb_max + nb],
+                &exp,
+                2e-3,
+                2e-3,
+            );
+        }
+    }
+}
+
+fn cpu_qsa_attention_q8(
+    q: &[f32],
+    k_deq: &[f32],
+    v_deq: &[f32],
+    sel: &[u32],
+    n_sel: &[u32],
+    qb: usize,
+    kvh: usize,
+    group: usize,
+    max_seq: usize,
+    d: usize,
+    k_max: usize,
+    ratio: usize,
+    base_pos: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let nq = kvh * group;
+    let mut expected = vec![0.0f32; qb * nq * d];
+    for qi in 0..qb {
+        let pos = base_pos + qi;
+        let tail_start = visible_blocks(pos, ratio) * ratio;
+        let mut tokens: Vec<usize> = Vec::new();
+        for &b in &sel[qi * k_max..qi * k_max + n_sel[qi] as usize] {
+            tokens.extend((0..ratio).map(|i| b as usize * ratio + i));
+        }
+        tokens.extend(tail_start..=pos);
+        for hq in 0..nq {
+            let kh = hq / group;
+            let qrow = &q[(qi * nq + hq) * d..(qi * nq + hq + 1) * d];
+            let logits: Vec<f32> = tokens
+                .iter()
+                .map(|&t| {
+                    let krow =
+                        &k_deq[(kh * max_seq + t) * d..(kh * max_seq + t + 1) * d];
+                    qrow.iter().zip(krow).map(|(a, b)| a * b).sum::<f32>() * scale
+                })
+                .collect();
+            let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = logits.iter().map(|l| (l - m).exp()).collect();
+            let sum: f32 = weights.iter().sum();
+            let o = &mut expected[(qi * nq + hq) * d..(qi * nq + hq + 1) * d];
+            for (w, &t) in weights.iter().zip(&tokens) {
+                let vrow = &v_deq[(kh * max_seq + t) * d..(kh * max_seq + t + 1) * d];
+                for i in 0..d {
+                    o[i] += w / sum * vrow[i];
+                }
+            }
+        }
+    }
+    expected
+}
+
+fn fill_q8_kv(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    kvh: usize,
+    max_seq: usize,
+    d: usize,
+) -> (
+    crate::kernels::attention::KvCache,
+    crate::kernels::attention::KvCache,
+    Vec<f32>,
+    Vec<f32>,
+) {
+    use crate::kernels::attention::{KvCache, kv_dequant_q8};
+    let k_raw = cpu_ref::round_bf16(&random(rng, kvh * max_seq * d, -1.0, 1.0));
+    let v_raw = cpu_ref::round_bf16(&random(rng, kvh * max_seq * d, -1.0, 1.0));
+    let kc = KvCache::zeros(ctx, KvFormat::Q8, kvh, max_seq, d).expect("kc");
+    let vc = KvCache::zeros(ctx, KvFormat::Q8, kvh, max_seq, d).expect("vc");
+    let k_bf = Tensor::zeros(ctx, &[kvh, max_seq, d], DType::BF16).expect("k_bf");
+    let v_bf = Tensor::zeros(ctx, &[kvh, max_seq, d], DType::BF16).expect("v_bf");
+    let chunk = max_seq.min(256);
+    for t0 in (0..max_seq).step_by(chunk) {
+        let len = chunk.min(max_seq - t0);
+        let mut kt = vec![0.0f32; len * kvh * d];
+        let mut vt = vec![0.0f32; len * kvh * d];
+        for t in 0..len {
+            for h in 0..kvh {
+                let src = (h * max_seq + t0 + t) * d;
+                let dst = (t * kvh + h) * d;
+                kt[dst..dst + d].copy_from_slice(&k_raw[src..src + d]);
+                vt[dst..dst + d].copy_from_slice(&v_raw[src..src + d]);
+            }
+        }
+        let t_k = Tensor::from_f32_as_bf16(ctx, &kt, &[len, kvh, d]).expect("t_k");
+        let t_v = Tensor::from_f32_as_bf16(ctx, &vt, &[len, kvh, d]).expect("t_v");
+        let pass = ctx.begin().expect("pass");
+        crate::kernels::attention::scatter_kv(ctx, &pass, &kc, &t_k, t0)
+            .expect("scatter k");
+        crate::kernels::attention::scatter_kv(ctx, &pass, &vc, &t_v, t0)
+            .expect("scatter v");
+        pass.commit_wait().expect("commit");
+    }
+    let pass = ctx.begin().expect("pass");
+    kv_dequant_q8(ctx, &pass, &kc, &k_bf, max_seq).expect("deq k");
+    kv_dequant_q8(ctx, &pass, &vc, &v_bf, max_seq).expect("deq v");
+    pass.commit_wait().expect("commit");
+    (kc, vc, k_bf.to_f32().expect("k_bf"), v_bf.to_f32().expect("v_bf"))
+}
+
+#[test]
+fn qsa_q8q_decode_verify_and_prefill_match_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(808_001);
+    let (kvh, group, d, ratio, k_max, max_seq) =
+        (2usize, 8usize, 256usize, 4usize, 64usize, 512usize);
+    let nq = kvh * group;
+    let scale = 1.0 / (d as f32).sqrt();
+    let (kc, vc, k_deq, v_deq) = fill_q8_kv(&ctx, &mut rng, kvh, max_seq, d);
+
+    // 1. Decode & verify split kernels (`qsa_attn_split_q8` + `qsa_attn_split_q8q`).
+    for (qb, base_pos) in [(1usize, 303usize), (4, 301), (8, 299)] {
+        let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
+        let (sel, n_sel) =
+            random_selections(&mut rng, qb, k_max, base_pos, ratio, &[0, 5, 11]);
+        let t_q = Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nq, d]).expect("q");
+        let t_sel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[qb, k_max],
+            DType::U32,
+        )
+        .expect("sel");
+        let t_n =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&n_sel), &[qb], DType::U32)
+                .expect("n");
+        let expected = cpu_qsa_attention_q8(
+            &q, &k_deq, &v_deq, &sel, &n_sel, qb, kvh, group, max_seq, d, k_max, ratio,
+            base_pos, scale,
+        );
+        let plan = SparseSplitPlan::for_rows(qb, group);
+        let splits = plan.splits(k_max, ratio);
+        let slots = split_scratch_slots(qb, k_max, ratio);
+        let partials =
+            Tensor::zeros(&ctx, &[slots * nq, d], DType::F32).expect("partials");
+        let stats = Tensor::zeros(&ctx, &[slots * nq, 2], DType::F32).expect("stats");
+        let out = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).expect("out");
+
+        let mut names = vec!["qsa_attn_split_q8"];
+        if ctx.integer_dot_product() {
+            names.push("qsa_attn_split_q8q");
+        }
+        for split_name in names {
+            let p_split =
+                ctx.pipeline(split_name, SOURCE, MslVersion::V3_1).expect(split_name);
+            let p_comb = ctx
+                .pipeline("sdpa_decode_combine", attention::SOURCE, MslVersion::V3_1)
+                .expect("combine");
+            let pass = ctx.begin().expect("pass");
+            pass.dispatch_with(
+                &p_split,
+                &[
+                    t_q.binding(),
+                    kc.values.binding(),
+                    vc.values.binding(),
+                    kc.scales.as_ref().unwrap().binding(),
+                    vc.scales.as_ref().unwrap().binding(),
+                    t_sel.binding(),
+                    t_n.binding(),
+                    partials.binding(),
+                    stats.binding(),
+                ],
+                &[
+                    Param::U32(d as u32),
+                    Param::U32(max_seq as u32),
+                    Param::U32(group as u32),
+                    Param::U32(splits as u32),
+                    Param::U32(k_max as u32),
+                    Param::U32(ratio as u32),
+                    Param::U32(base_pos as u32),
+                    Param::F32(scale),
+                    Param::U32(nq as u32),
+                    Param::U32(plan.split as u32),
+                    Param::U32(plan.head_groups as u32),
+                ],
+                Grid::Threadgroups {
+                    groups: (kvh * plan.head_groups, splits, qb),
+                    threadgroup: (TG, 1, 1),
+                },
+            )
+            .expect("split");
+            pass.level_barrier(&[&partials, &stats]).expect("barrier");
+            pass.dispatch_at(
+                &p_comb,
+                &[partials.binding(), stats.binding(), out.binding()],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (qb * nq, 1, 1), threadgroup: (TG, 1, 1) },
+            )
+            .expect("combine");
+            pass.commit_wait().expect("commit");
+            let got = out.to_f32().expect("out");
+            let tol = if split_name == "qsa_attn_split_q8q" { 4e-2 } else { 2e-2 };
+            cpu_ref::assert_close(&got, &expected, tol, tol);
+        }
+    }
+
+    // 2. Prefill/query tensor-op `q8q` kernels (`qsa_attn_union_nax_q8q`, `qsa_attn_gqa_nax_q8q`).
+    if ctx.matrix16_int8() {
+        for (qb, base_pos) in
+            [(1usize, 303usize), (17usize, 301usize), (32usize, 300usize)]
+        {
+            let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
+            let (sel, n_sel) =
+                random_selections(&mut rng, qb, k_max, base_pos, ratio, &[0, 4, 9]);
+            let t_q = Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nq, d]).expect("q");
+            let t_sel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[qb, k_max],
+                DType::U32,
+            )
+            .expect("sel");
+            let t_n = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&n_sel),
+                &[qb],
+                DType::U32,
+            )
+            .expect("n");
+            let expected = cpu_qsa_attention_q8(
+                &q, &k_deq, &v_deq, &sel, &n_sel, qb, kvh, group, max_seq, d, k_max,
+                ratio, base_pos, scale,
+            );
+            let out = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).expect("out");
+
+            // Test gqa_nax_q8q
+            let p_gqa = ctx
+                .pipeline("qsa_attn_gqa_nax_q8q", SOURCE, MslVersion::V4_0)
+                .expect("gqa_nax_q8q");
+            let pass = ctx.begin().expect("pass");
+            pass.dispatch_with(
+                &p_gqa,
+                &[
+                    t_q.binding(),
+                    kc.values.binding(),
+                    vc.values.binding(),
+                    kc.scales.as_ref().unwrap().binding(),
+                    vc.scales.as_ref().unwrap().binding(),
+                    t_sel.binding(),
+                    t_n.binding(),
+                    out.binding(),
+                ],
+                &[
+                    Param::U32(max_seq as u32),
+                    Param::U32(group as u32),
+                    Param::U32(k_max as u32),
+                    Param::U32(ratio as u32),
+                    Param::U32(base_pos as u32),
+                    Param::F32(scale),
+                    Param::U32(nq as u32),
+                ],
+                Grid::Threadgroups {
+                    groups: (kvh, qb, 1),
+                    threadgroup: (QSA_GQA_THREADS, 1, 1),
+                },
+            )
+            .expect("dispatch gqa_nax_q8q");
+            pass.commit_wait().expect("commit");
+            cpu_ref::assert_close(&out.to_f32().expect("out"), &expected, 4e-2, 4e-2);
+
+            // Test union_nax_q8q (qb >= 2)
+            if qb >= 2 {
+                out.zero_fill();
+                let q_tile = (16 / group).clamp(1, 2);
+                let p_union = ctx
+                    .pipeline("qsa_attn_union_nax_q8q", SOURCE, MslVersion::V4_0)
+                    .expect("union_nax_q8q");
+                let pass = ctx.begin().expect("pass");
+                pass.dispatch_with(
+                    &p_union,
+                    &[
+                        t_q.binding(),
+                        kc.values.binding(),
+                        vc.values.binding(),
+                        kc.scales.as_ref().unwrap().binding(),
+                        vc.scales.as_ref().unwrap().binding(),
+                        t_sel.binding(),
+                        t_n.binding(),
+                        out.binding(),
+                    ],
+                    &[
+                        Param::U32(max_seq as u32),
+                        Param::U32(group as u32),
+                        Param::U32(k_max as u32),
+                        Param::U32(ratio as u32),
+                        Param::U32(base_pos as u32),
+                        Param::F32(scale),
+                        Param::U32(nq as u32),
+                        Param::U32(qb as u32),
+                        Param::U32(q_tile as u32),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (kvh, qb.div_ceil(q_tile), 1),
+                        threadgroup: (256, 1, 1),
+                    },
+                )
+                .expect("dispatch union_nax_q8q");
+                pass.commit_wait().expect("commit");
+                cpu_ref::assert_close(
+                    &out.to_f32().expect("out"),
+                    &expected,
+                    4e-2,
+                    4e-2,
+                );
+            }
+        }
+    }
+}
+
+/// Long-context microbenchmark for QSA ballot select, 64-row tiled indexer,
+/// precomputed-pointer split attention, and `q8q` sparse attention across
+/// 4K, 8K, 16K, and 32K contexts.
+#[test]
+#[ignore = "timing only"]
+fn qsa_long_context_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x71_4096);
+    let (kvh, group, d, nh, ratio, k_max) =
+        (2usize, 8usize, 256usize, 4usize, 4usize, 512usize);
+    let nq = kvh * group;
+    let scale = 1.0 / (d as f32).sqrt();
+    let inv_sqrt_d = 1.0 / (INDEXER_D as f32).sqrt();
+    eprintln!(
+        "QSA timing: matrix_units={} matrix16_int8={} integer_dot_product={}",
+        ctx.matrix_units(),
+        ctx.matrix16_int8(),
+        ctx.integer_dot_product()
+    );
+
+    for ctx_len in [4096usize, 8192, 16384, 32768, 65536] {
+        let nb_max = visible_blocks(ctx_len - 1, ratio);
+        let max_seq = ctx_len + 64;
+        // 1. Select: ballot vs legacy (qb = 1 decode, qb = 64 chunk)
+        for qb in [1usize, 64] {
+            let scores: Vec<f32> =
+                (0..qb * nb_max).map(|_| rng.gen_range(0.0f32..8.0)).collect();
+            let t_scores =
+                Tensor::from_f32(&ctx, &scores, &[qb, nb_max]).expect("scores");
+            let sel = Tensor::zeros(&ctx, &[qb, k_max], DType::U32).expect("sel");
+            let n_sel = Tensor::zeros(&ctx, &[qb], DType::U32).expect("n_sel");
+            for name in ["qsa_select_blocks_legacy", "qsa_select_blocks"] {
+                let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect(name);
+                run_select_named(
+                    &ctx,
+                    name,
+                    &t_scores,
+                    &sel,
+                    &n_sel,
+                    qb,
+                    nb_max,
+                    ctx_len - qb,
+                    ratio,
+                    k_max,
+                );
+                let iters = 32;
+                let mut best = f64::MAX;
+                for _ in 0..3 {
+                    let pass = ctx.begin().expect("pass");
+                    for _ in 0..iters {
+                        pass.dispatch_with(
+                            &p,
+                            &[t_scores.binding(), sel.binding(), n_sel.binding()],
+                            &[
+                                Param::U32(nb_max as u32),
+                                Param::U32((ctx_len - qb) as u32),
+                                Param::U32(ratio as u32),
+                                Param::U32(k_max as u32),
+                            ],
+                            Grid::Threadgroups {
+                                groups: (qb, 1, 1),
+                                threadgroup: (SELECT_TG, 1, 1),
+                            },
+                        )
+                        .expect("dispatch");
+                    }
+                    let t0 = std::time::Instant::now();
+                    pass.commit_wait().expect("wait");
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                eprintln!("ctx={ctx_len:5} select qb={qb:3} {name:24}: {best:7.1} us");
+            }
+        }
+
+        if ctx_len >= 65536 {
+            continue;
+        }
+        // 2. Scores: nax16 vs nax64 (qb = 256)
+        if ctx.matrix_units() {
+            let qb = 256usize;
+            let q =
+                cpu_ref::round_bf16(&random(&mut rng, qb * nh * INDEXER_D, -1.0, 1.0));
+            let blk =
+                cpu_ref::round_bf16(&random(&mut rng, nb_max * INDEXER_D, -1.0, 1.0));
+            let t_q =
+                Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nh, INDEXER_D]).expect("q");
+            let t_blk = Tensor::from_f32_as_bf16(&ctx, &blk, &[nb_max, INDEXER_D])
+                .expect("blk");
+            let t_s = Tensor::zeros(&ctx, &[qb, nb_max], DType::F32).expect("scores");
+            let steps = 1usize;
+            for (name, tg, gx, gy, extra) in [
+                (
+                    "qsa_scores_nax",
+                    128usize,
+                    nb_max.div_ceil(SCORE_NAX_BN),
+                    qb.div_ceil(16),
+                    None,
+                ),
+                (
+                    "qsa_scores_nax_64",
+                    256usize,
+                    nb_max.div_ceil(steps * 32),
+                    qb.div_ceil(64),
+                    Some(steps),
+                ),
+            ] {
+                let p = ctx.pipeline(name, SOURCE, MslVersion::V4_0).expect(name);
+                let mut best = f64::MAX;
+                let iters = 16;
+                for _ in 0..3 {
+                    let pass = ctx.begin().expect("pass");
+                    for _ in 0..iters {
+                        let mut params = vec![
+                            Param::U32(nb_max as u32),
+                            Param::U32((ctx_len - qb) as u32),
+                            Param::U32(ratio as u32),
+                            Param::F32(inv_sqrt_d),
+                            Param::U32(qb as u32),
+                        ];
+                        if let Some(st) = extra {
+                            params.push(Param::U32(st as u32));
+                        }
+                        pass.dispatch_with(
+                            &p,
+                            &[t_q.binding(), t_blk.binding(), t_s.binding()],
+                            &params,
+                            Grid::Threadgroups {
+                                groups: (gx, gy, 1),
+                                threadgroup: (tg, 1, 1),
+                            },
+                        )
+                        .expect("dispatch");
+                    }
+                    let t0 = std::time::Instant::now();
+                    pass.commit_wait().expect("wait");
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                eprintln!("ctx={ctx_len:5} scores qb={qb:3} {name:24}: {best:7.1} us");
+            }
+        }
+
+        // 3. Sparse Q8 attention: split q8 vs q8q (qb=1,4) and union q8 vs q8q (qb=64).
+        let (kc, vc, _, _) = fill_q8_kv(&ctx, &mut rng, kvh, max_seq, d);
+        for qb in [1usize, 4] {
+            let base_pos = ctx_len - qb;
+            let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
+            let (sel, n_sel) =
+                random_selections(&mut rng, qb, k_max, base_pos, ratio, &[0, 5, 11]);
+            let t_q = Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nq, d]).expect("q");
+            let t_sel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[qb, k_max],
+                DType::U32,
+            )
+            .expect("sel");
+            let t_n = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&n_sel),
+                &[qb],
+                DType::U32,
+            )
+            .expect("n");
+            let plan = SparseSplitPlan::for_rows(qb, group);
+            let splits = plan.splits(k_max, ratio);
+            let slots = split_scratch_slots(qb, k_max, ratio);
+            let partials =
+                Tensor::zeros(&ctx, &[slots * nq, d], DType::F32).expect("partials");
+            let stats =
+                Tensor::zeros(&ctx, &[slots * nq, 2], DType::F32).expect("stats");
+            let mut names = vec!["qsa_attn_split_q8"];
+            if ctx.integer_dot_product() {
+                names.push("qsa_attn_split_q8q");
+            }
+            for name in names {
+                let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect(name);
+                let mut best = f64::MAX;
+                let iters = 32;
+                for _ in 0..3 {
+                    let pass = ctx.begin().expect("pass");
+                    for _ in 0..iters {
+                        pass.dispatch_with(
+                            &p,
+                            &[
+                                t_q.binding(),
+                                kc.values.binding(),
+                                vc.values.binding(),
+                                kc.scales.as_ref().unwrap().binding(),
+                                vc.scales.as_ref().unwrap().binding(),
+                                t_sel.binding(),
+                                t_n.binding(),
+                                partials.binding(),
+                                stats.binding(),
+                            ],
+                            &[
+                                Param::U32(d as u32),
+                                Param::U32(max_seq as u32),
+                                Param::U32(group as u32),
+                                Param::U32(splits as u32),
+                                Param::U32(k_max as u32),
+                                Param::U32(ratio as u32),
+                                Param::U32(base_pos as u32),
+                                Param::F32(scale),
+                                Param::U32(nq as u32),
+                                Param::U32(plan.split as u32),
+                                Param::U32(plan.head_groups as u32),
+                            ],
+                            Grid::Threadgroups {
+                                groups: (kvh * plan.head_groups, splits, qb),
+                                threadgroup: (TG, 1, 1),
+                            },
+                        )
+                        .expect("dispatch");
+                    }
+                    let t0 = std::time::Instant::now();
+                    pass.commit_wait().expect("wait");
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                eprintln!("ctx={ctx_len:5} split  qb={qb:3} {name:24}: {best:7.1} us");
+            }
+        }
+        if ctx.matrix16_int8() {
+            let qb = 64usize;
+            let base_pos = ctx_len - qb;
+            let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
+            let (sel, n_sel) =
+                random_selections(&mut rng, qb, k_max, base_pos, ratio, &[0, 5, 11]);
+            let t_q = Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nq, d]).expect("q");
+            let t_sel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[qb, k_max],
+                DType::U32,
+            )
+            .expect("sel");
+            let t_n = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&n_sel),
+                &[qb],
+                DType::U32,
+            )
+            .expect("n");
+            let out = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).expect("out");
+            let q_tile = (16 / group).clamp(1, 2);
+            for name in ["qsa_attn_union_nax_q8", "qsa_attn_union_nax_q8q"] {
+                let p = ctx.pipeline(name, SOURCE, MslVersion::V4_0).expect(name);
+                let mut best = f64::MAX;
+                let iters = 16;
+                for _ in 0..3 {
+                    let pass = ctx.begin().expect("pass");
+                    for _ in 0..iters {
+                        pass.dispatch_with(
+                            &p,
+                            &[
+                                t_q.binding(),
+                                kc.values.binding(),
+                                vc.values.binding(),
+                                kc.scales.as_ref().unwrap().binding(),
+                                vc.scales.as_ref().unwrap().binding(),
+                                t_sel.binding(),
+                                t_n.binding(),
+                                out.binding(),
+                            ],
+                            &[
+                                Param::U32(max_seq as u32),
+                                Param::U32(group as u32),
+                                Param::U32(k_max as u32),
+                                Param::U32(ratio as u32),
+                                Param::U32(base_pos as u32),
+                                Param::F32(scale),
+                                Param::U32(nq as u32),
+                                Param::U32(qb as u32),
+                                Param::U32(q_tile as u32),
+                            ],
+                            Grid::Threadgroups {
+                                groups: (kvh, qb.div_ceil(q_tile), 1),
+                                threadgroup: (256, 1, 1),
+                            },
+                        )
+                        .expect("dispatch");
+                    }
+                    let t0 = std::time::Instant::now();
+                    pass.commit_wait().expect("wait");
+                    best = best.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                eprintln!("ctx={ctx_len:5} union  qb={qb:3} {name:24}: {best:7.1} us");
+            }
+        }
+    }
+}
