@@ -6,6 +6,209 @@ use crate::kernels::{MROPE_SECTION, Pos, Rope, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
+#[cfg(target_os = "linux")]
+type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
+
+/// Whether the ordered shared-max split-K attention merge kernel is enabled
+/// (default ON; opt-out via `LILY_ATTN_MERGE_OPT=0` for A/B debugging).
+#[cfg(target_os = "linux")]
+fn attn_merge_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_ATTN_MERGE_OPT").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Whether 256-dim split-K combine uses the 64-thread vectorized `F32x4`
+/// kernel (`sdpa_decode_combine_256*`). Default (`auto`) selects `vec4_64`
+/// for `nq > 128` (`m >= 9` on 16-head models, 1.28-1.49x over legacy on
+/// 80-core M5 Ultra) and 256-thread `sdpa_decode_combine*` for `nq <= 128`
+/// (`m = 1..=8`, 1.10-1.37x over legacy). Set `LILY_ATTN_MERGE_VEC4=1` to
+/// force `vec4_64` or `0` to disable it.
+#[cfg(target_os = "linux")]
+fn attn_merge_use_vec4(nq: usize) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| {
+        match std::env::var("LILY_ATTN_MERGE_VEC4").ok().as_deref() {
+            Some("1" | "true" | "on" | "yes") => Some(true),
+            Some("0" | "false" | "off" | "no") => Some(false),
+            _ => None,
+        }
+    }) {
+        Some(forced) => forced,
+        None => nq > 128,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecodeCombine<'a> {
+    Plain,
+    Bf16Gate(&'a Tensor),
+    F32Gate(&'a Tensor),
+}
+
+/// Dispatches the split-K decode/verify combine stage (ordered shared-max,
+/// strictly ascending split accumulation, vectorized `F32x4` for `D == 256`
+/// when buffers are 4-byte aligned, or legacy serial scan when
+/// `LILY_ATTN_MERGE_OPT=0`).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sdpa_decode_combine(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    partials: &Tensor,
+    stats: &Tensor,
+    out: &Tensor,
+    combine: DecodeCombine<'_>,
+    nq: usize,
+    d: usize,
+    splits: usize,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let (name, tg_x) = {
+        let opt = attn_merge_opt_enabled();
+        let vec4_ok = opt
+            && attn_merge_use_vec4(nq)
+            && d == 256
+            && out.binding().1.is_multiple_of(4)
+            && match combine {
+                DecodeCombine::Plain => true,
+                DecodeCombine::Bf16Gate(g) | DecodeCombine::F32Gate(g) => {
+                    g.binding().1.is_multiple_of(4)
+                }
+            };
+        if vec4_ok {
+            let k = match combine {
+                DecodeCombine::Plain => {
+                    bits(ctx, "sdpa_decode_combine_256", "sdpa_decode_combine_256_bits")
+                }
+                DecodeCombine::Bf16Gate(_) => bits(
+                    ctx,
+                    "sdpa_decode_combine_256_bf16_gate",
+                    "sdpa_decode_combine_256_bf16_gate_bits",
+                ),
+                DecodeCombine::F32Gate(_) => bits(
+                    ctx,
+                    "sdpa_decode_combine_256_gate",
+                    "sdpa_decode_combine_256_gate_bits",
+                ),
+            };
+            (k, 64usize)
+        } else if !opt && bfloat_kernels(ctx) {
+            let k = match combine {
+                DecodeCombine::Plain => "sdpa_decode_combine_legacy",
+                DecodeCombine::Bf16Gate(_) => "sdpa_decode_combine_bf16_gate_legacy",
+                DecodeCombine::F32Gate(_) => "sdpa_decode_combine_gate",
+            };
+            (k, 256usize)
+        } else {
+            let k = match combine {
+                DecodeCombine::Plain => {
+                    bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits")
+                }
+                DecodeCombine::Bf16Gate(_) => bits(
+                    ctx,
+                    "sdpa_decode_combine_bf16_gate",
+                    "sdpa_decode_combine_bf16_gate_bits",
+                ),
+                DecodeCombine::F32Gate(_) => bits(
+                    ctx,
+                    "sdpa_decode_combine_gate",
+                    "sdpa_decode_combine_gate_bits",
+                ),
+            };
+            (k, 256usize)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (name, tg_x) = {
+        let k = match combine {
+            DecodeCombine::Plain => {
+                bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits")
+            }
+            DecodeCombine::Bf16Gate(_) => bits(
+                ctx,
+                "sdpa_decode_combine_bf16_gate",
+                "sdpa_decode_combine_bf16_gate_bits",
+            ),
+            DecodeCombine::F32Gate(_) => {
+                bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits")
+            }
+        };
+        (k, 256usize)
+    };
+    let stage2 = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let grid = Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (tg_x, 1, 1) };
+    match combine {
+        DecodeCombine::Plain => pass.dispatch_at(
+            &stage2,
+            &[partials.binding(), stats.binding(), out.binding()],
+            &[&u32_bytes(d), &u32_bytes(splits)],
+            grid,
+        ),
+        DecodeCombine::Bf16Gate(g) | DecodeCombine::F32Gate(g) => pass.dispatch_at(
+            &stage2,
+            &[partials.binding(), stats.binding(), g.binding(), out.binding()],
+            &[&u32_bytes(d), &u32_bytes(splits)],
+            grid,
+        ),
+    }
+}
+
+/// Fused producer-side attention output gate (`sigmoid_mul_bf16(gate, attn_o)`)
+/// and Splash-rule dynamic INT8 `MatB_i8` activation quantization with SoA F32
+/// `(sx_b, qs_b)` row sums into `scratch`.
+///
+/// Bit-identical to `sigmoid_mul_bf16(gate, attn_o, attn_gated)` followed by
+/// `quant::quant_bf16_to_i8_g32_b_qs(attn_gated, scratch)`, eliminating the
+/// intermediate BF16 round-trip, standalone quantize dispatch, and cross-die
+/// barrier before `o_proj` (`gemm_q{4,8}_nt_nax_i8_m128`).
+#[cfg(target_os = "linux")]
+pub fn attn_gate_mul_to_i8_g32_b_qs<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &Tensor,
+    attn_o: &Tensor,
+    scratch: &'a Tensor,
+    m: usize,
+    k: usize,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(
+        gate.dtype() == DType::BF16 && attn_o.dtype() == DType::BF16,
+        "attn_gate_mul_to_i8_g32_b_qs expects BF16 gate and attn_o"
+    );
+    ensure!(
+        m > 0 && k > 0 && k.is_multiple_of(32),
+        "attn_gate_mul_to_i8_g32_b_qs requires m > 0 and k % 32 == 0 (got {m}x{k})"
+    );
+    ensure!(
+        gate.numel() == m * k && attn_o.numel() == m * k,
+        "attn_gate_mul_to_i8_g32_b_qs shape mismatch: gate={} attn_o={} expected {}",
+        gate.numel(),
+        attn_o.numel(),
+        m * k
+    );
+    ensure!(
+        gate.binding().1.is_multiple_of(4) && attn_o.binding().1.is_multiple_of(4),
+        "attn_gate_mul_to_i8_g32_b_qs requires 4-byte aligned gate and attn_o"
+    );
+    let (aq_b, sx_b, qs_b) = crate::kernels::quant::i8_b_qs_bindings(scratch, m, k)?;
+    let pipe =
+        ctx.pipeline("attn_gate_mul_to_i8_g32_b_qs", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[gate.binding(), attn_o.binding(), aq_b, sx_b, qs_b],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 32, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    Ok((aq_b, sx_b, qs_b))
+}
+
 /// Hard kernel limit; checkpoint and CLI limits may be lower.
 pub const MAX_SEQ: usize = 262144;
 
@@ -1687,18 +1890,68 @@ pub fn sdpa_rows_split_q8_scratch_numel(
 /// rounded against its own maxima), not bit for bit. Vulkan only.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-pub fn sdpa_rows_split<'t>(
+fn dispatch_rows_split_combine<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scratch: &Tensor,
+    gate: Option<&Tensor>,
+    out: &Tensor,
+    base_len: Pos<'t>,
+    m: usize,
+    nq: usize,
+    d: usize,
+    splits: usize,
+    bits_split_keys: Option<usize>,
+) -> Result<()> {
+    let (kernel, version) = match (gate.is_some(), bits_split_keys.is_some()) {
+        (false, false) => ("sdpa_rows_split_combine", MslVersion::V4_0),
+        (true, false) => ("sdpa_rows_split_combine_bf16_gate", MslVersion::V4_0),
+        (false, true) => ("sdpa_rows_split_combine_bits", MslVersion::V3_1),
+        (true, true) => ("sdpa_rows_split_combine_bf16_gate_bits", MslVersion::V3_1),
+    };
+    let combine = ctx.pipeline(kernel, SOURCE, version)?;
+    let grid = Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) };
+    let mut params = vec![
+        base_len.param(),
+        Param::U32(m as u32),
+        Param::U32(nq as u32),
+        Param::U32(splits as u32),
+    ];
+    if let Some(sk) = bits_split_keys {
+        params.push(Param::U32(sk as u32));
+    }
+    if let Some(g) = gate {
+        ensure!(
+            g.numel() == out.numel()
+                && g.dtype() == DType::BF16
+                && g.binding().1.is_multiple_of(4),
+            "gated rows split combine requires 4-byte aligned BF16 gate matching out"
+        );
+        pass.dispatch_with(
+            &combine,
+            &[scratch.binding(), g.binding(), out.binding()],
+            &params,
+            grid,
+        )
+    } else {
+        pass.dispatch_with(&combine, &[scratch.binding(), out.binding()], &params, grid)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn sdpa_rows_split_inner<'t>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
     k_cache: &Tensor,
     v_cache: &Tensor,
+    gate: Option<&Tensor>,
     out: &Tensor,
-    base_len: impl Into<Pos<'t>>,
+    base_len: Pos<'t>,
     scale: f32,
     scratch: &Tensor,
 ) -> Result<()> {
-    let base_len = base_len.into();
     ensure!(
         Kv::pair_format(&k_cache.into(), &v_cache.into())? == KvFormat::Bf16,
         "the split rows kernel reads bf16 caches (stage a q8 one with kv_dequant_q8)"
@@ -1715,7 +1968,7 @@ pub fn sdpa_rows_split<'t>(
         out.numel() == q.numel() && out.dtype() == DType::BF16,
         "out shape mismatch"
     );
-    ensure!(out.binding().1 % 4 == 0, "out must be 4-byte aligned");
+    ensure!(out.binding().1.is_multiple_of(4), "out must be 4-byte aligned");
     ensure!(nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
     ensure!(
         d == FA_D,
@@ -1754,242 +2007,88 @@ pub fn sdpa_rows_split<'t>(
         },
     )?;
     pass.level_barrier(&[scratch])?;
-    let combine = ctx.pipeline("sdpa_rows_split_combine", SOURCE, MslVersion::V4_0)?;
-    pass.dispatch_with(
-        &combine,
-        &[scratch.binding(), out.binding()],
-        &[
-            base_len.param(),
-            Param::U32(m as u32),
-            Param::U32(nq as u32),
-            Param::U32(splits as u32),
-        ],
-        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
+    dispatch_rows_split_combine(
+        ctx, pass, scratch, gate, out, base_len, m, nq, d, splits, None,
     )
 }
 
-/// Non-matrix-unit split-K causal attention over Q8 KV caches for small batches
-/// (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`): splits keys into 64-key tiles
-/// across threadgroups and reads Q8 caches directly without `kv_dequant_q8`,
-/// then combines via `sdpa_rows_split_combine_bits`. Vulkan only.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-pub fn sdpa_rows_split_q8<'t, 'c>(
+pub fn sdpa_rows_split<'t>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
-    k_cache: impl Into<Kv<'c>>,
-    v_cache: impl Into<Kv<'c>>,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
     out: &Tensor,
     base_len: impl Into<Pos<'t>>,
     scale: f32,
     scratch: &Tensor,
 ) -> Result<()> {
-    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
-    let base_len = base_len.into();
-    ensure!(
-        Kv::pair_format(&k_kv, &v_kv)? == KvFormat::Q8,
-        "sdpa_rows_split_q8 expects Q8 caches"
-    );
-    let (kvh, max_seq, d) = k_kv.shape();
-    ensure!(q.shape().len() == 3 && q.shape()[2] == d, "q must be [M, NQ, D]");
-    let (m, nq) = (q.shape()[0], q.shape()[1]);
-    ensure!(
-        (1..=SDPA_ROWS_SPLIT_MAX_ROWS).contains(&m),
-        "rows {m} outside 1..={SDPA_ROWS_SPLIT_MAX_ROWS}"
-    );
-    ensure!(
-        out.numel() == q.numel() && out.dtype() == DType::BF16,
-        "out shape mismatch"
-    );
-    ensure!(out.binding().1 % 4 == 0, "out must be 4-byte aligned");
-    ensure!(nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
-    let group = nq / kvh;
-    ensure!(
-        32 * group <= ctx.max_workgroup_invocations(),
-        "GQA group {group} exceeds workgroup limit"
-    );
-    ensure!(
-        d == FA_D,
-        "head dim {d} is not the compiled flash-attention head dim {FA_D}"
-    );
-    ensure!(
-        base_len.max + m <= max_seq && max_seq <= MAX_SEQ,
-        "chunk exceeds kernel MAX_SEQ"
-    );
-    let max_len = base_len.max + m;
-    let splits = max_len.div_ceil(SDPA_ROWS_SPLIT_Q8_KEYS);
-    ensure!(
-        scratch.dtype() == DType::F32
-            && scratch.numel() >= sdpa_rows_split_q8_scratch_numel(m, nq, d, max_len),
-        "split rows q8 scratch too small"
-    );
-    let (ks, vs) = (
-        k_kv.scales.ok_or_else(|| anyhow::anyhow!("q8 k cache missing scales"))?,
-        v_kv.scales.ok_or_else(|| anyhow::anyhow!("q8 v cache missing scales"))?,
-    );
-    let tiles = ctx.pipeline("sdpa_rows_split_q8", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_with(
-        &tiles,
-        &[
-            q.binding(),
-            k_kv.values.binding(),
-            ks.binding(),
-            v_kv.values.binding(),
-            vs.binding(),
-            scratch.binding(),
-        ],
-        &[
-            Param::U32(max_seq as u32),
-            base_len.param(),
-            Param::U32(m as u32),
-            Param::U32(nq as u32),
-            Param::U32(group as u32),
-            Param::F32(scale),
-            Param::U32(splits as u32),
-        ],
-        Grid::Threadgroups {
-            groups: (splits, kvh, m.div_ceil(2)),
-            threadgroup: (32 * group, 1, 1),
-        },
-    )?;
-    pass.level_barrier(&[scratch])?;
-    let combine =
-        ctx.pipeline("sdpa_rows_split_combine_bits", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_with(
-        &combine,
-        &[scratch.binding(), out.binding()],
-        &[
-            base_len.param(),
-            Param::U32(m as u32),
-            Param::U32(nq as u32),
-            Param::U32(splits as u32),
-            Param::U32(SDPA_ROWS_SPLIT_Q8_KEYS as u32),
-        ],
-        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
+    sdpa_rows_split_inner(
+        ctx,
+        pass,
+        q,
+        k_cache,
+        v_cache,
+        None,
+        out,
+        base_len.into(),
+        scale,
+        scratch,
     )
 }
 
-/// Non-matrix-unit split-K causal attention over NVFP4 KV caches for small batches
-/// (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`). Vulkan only.
+/// [`sdpa_rows_split`] with Qwen4's BF16 output gate folded directly into
+/// `sdpa_rows_split_combine_bf16_gate`, eliminating the standalone
+/// `sigmoid_mul_bf16` dispatch and barrier (bit-identical to unfused).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-pub fn sdpa_rows_split_nvfp4<'t, 'c>(
+pub fn sdpa_rows_split_bf16_gated<'t>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
-    k_cache: impl Into<Kv<'c>>,
-    v_cache: impl Into<Kv<'c>>,
-    out: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    gate: &Tensor,
+    gated_out: &Tensor,
     base_len: impl Into<Pos<'t>>,
     scale: f32,
     scratch: &Tensor,
 ) -> Result<()> {
-    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
-    let base_len = base_len.into();
-    ensure!(
-        Kv::pair_format(&k_kv, &v_kv)? == KvFormat::Nvfp4,
-        "sdpa_rows_split_nvfp4 expects NVFP4 caches"
-    );
-    let (kvh, max_seq, d) = k_kv.shape();
-    ensure!(q.shape().len() == 3 && q.shape()[2] == d, "q must be [M, NQ, D]");
-    let (m, nq) = (q.shape()[0], q.shape()[1]);
-    ensure!(
-        (1..=SDPA_ROWS_SPLIT_MAX_ROWS).contains(&m),
-        "rows {m} outside 1..={SDPA_ROWS_SPLIT_MAX_ROWS}"
-    );
-    ensure!(
-        out.numel() == q.numel() && out.dtype() == DType::BF16,
-        "out shape mismatch"
-    );
-    ensure!(out.binding().1 % 4 == 0, "out must be 4-byte aligned");
-    ensure!(nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
-    let group = nq / kvh;
-    ensure!(
-        32 * group <= ctx.max_workgroup_invocations(),
-        "GQA group {group} exceeds workgroup limit"
-    );
-    ensure!(
-        d == FA_D,
-        "head dim {d} is not the compiled flash-attention head dim {FA_D}"
-    );
-    ensure!(
-        base_len.max + m <= max_seq && max_seq <= MAX_SEQ,
-        "chunk exceeds kernel MAX_SEQ"
-    );
-    let max_len = base_len.max + m;
-    let splits = max_len.div_ceil(SDPA_ROWS_SPLIT_Q8_KEYS);
-    ensure!(
-        scratch.dtype() == DType::F32
-            && scratch.numel() >= sdpa_rows_split_q8_scratch_numel(m, nq, d, max_len),
-        "split rows nvfp4 scratch too small"
-    );
-    let (ks, vs) = (
-        k_kv.scales.ok_or_else(|| anyhow::anyhow!("nvfp4 k cache missing scales"))?,
-        v_kv.scales.ok_or_else(|| anyhow::anyhow!("nvfp4 v cache missing scales"))?,
-    );
-    let tiles = ctx.pipeline("sdpa_rows_split_nvfp4", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_with(
-        &tiles,
-        &[
-            q.binding(),
-            k_kv.values.binding(),
-            ks.binding(),
-            v_kv.values.binding(),
-            vs.binding(),
-            scratch.binding(),
-        ],
-        &[
-            Param::U32(max_seq as u32),
-            base_len.param(),
-            Param::U32(m as u32),
-            Param::U32(nq as u32),
-            Param::U32(group as u32),
-            Param::F32(scale),
-            Param::U32(splits as u32),
-        ],
-        Grid::Threadgroups {
-            groups: (splits, kvh, m.div_ceil(2)),
-            threadgroup: (32 * group, 1, 1),
-        },
-    )?;
-    pass.level_barrier(&[scratch])?;
-    let combine =
-        ctx.pipeline("sdpa_rows_split_combine_bits", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_with(
-        &combine,
-        &[scratch.binding(), out.binding()],
-        &[
-            base_len.param(),
-            Param::U32(m as u32),
-            Param::U32(nq as u32),
-            Param::U32(splits as u32),
-            Param::U32(SDPA_ROWS_SPLIT_Q8_KEYS as u32),
-        ],
-        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
+    sdpa_rows_split_inner(
+        ctx,
+        pass,
+        q,
+        k_cache,
+        v_cache,
+        Some(gate),
+        gated_out,
+        base_len.into(),
+        scale,
+        scratch,
     )
 }
 
-/// Non-matrix-unit split-K causal attention over affine Q4 block-32 KV caches
-/// for small batches (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`). Vulkan only.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-pub fn sdpa_rows_split_q4<'t, 'c>(
+fn sdpa_rows_split_quant_inner<'t, 'c>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
-    k_cache: impl Into<Kv<'c>>,
-    v_cache: impl Into<Kv<'c>>,
+    k_kv: Kv<'c>,
+    v_kv: Kv<'c>,
+    gate: Option<&Tensor>,
     out: &Tensor,
-    base_len: impl Into<Pos<'t>>,
+    base_len: Pos<'t>,
     scale: f32,
     scratch: &Tensor,
+    expected_fmt: KvFormat,
+    kernel_name: &'static str,
 ) -> Result<()> {
-    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
-    let base_len = base_len.into();
     ensure!(
-        Kv::pair_format(&k_kv, &v_kv)? == KvFormat::Q4,
-        "sdpa_rows_split_q4 expects Q4 caches"
+        Kv::pair_format(&k_kv, &v_kv)? == expected_fmt,
+        "{kernel_name} expects {expected_fmt:?} caches"
     );
     let (kvh, max_seq, d) = k_kv.shape();
     ensure!(q.shape().len() == 3 && q.shape()[2] == d, "q must be [M, NQ, D]");
@@ -2022,13 +2121,15 @@ pub fn sdpa_rows_split_q4<'t, 'c>(
     ensure!(
         scratch.dtype() == DType::F32
             && scratch.numel() >= sdpa_rows_split_q8_scratch_numel(m, nq, d, max_len),
-        "split rows q4 scratch too small"
+        "{kernel_name} scratch too small"
     );
     let (ks, vs) = (
-        k_kv.scales.ok_or_else(|| anyhow::anyhow!("q4 k cache missing scales"))?,
-        v_kv.scales.ok_or_else(|| anyhow::anyhow!("q4 v cache missing scales"))?,
+        k_kv.scales
+            .ok_or_else(|| anyhow::anyhow!("{kernel_name} k cache missing scales"))?,
+        v_kv.scales
+            .ok_or_else(|| anyhow::anyhow!("{kernel_name} v cache missing scales"))?,
     );
-    let tiles = ctx.pipeline("sdpa_rows_split_q4", SOURCE, MslVersion::V3_1)?;
+    let tiles = ctx.pipeline(kernel_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &tiles,
         &[
@@ -2054,19 +2155,209 @@ pub fn sdpa_rows_split_q4<'t, 'c>(
         },
     )?;
     pass.level_barrier(&[scratch])?;
-    let combine =
-        ctx.pipeline("sdpa_rows_split_combine_bits", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_with(
-        &combine,
-        &[scratch.binding(), out.binding()],
-        &[
-            base_len.param(),
-            Param::U32(m as u32),
-            Param::U32(nq as u32),
-            Param::U32(splits as u32),
-            Param::U32(SDPA_ROWS_SPLIT_Q8_KEYS as u32),
-        ],
-        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
+    dispatch_rows_split_combine(
+        ctx,
+        pass,
+        scratch,
+        gate,
+        out,
+        base_len,
+        m,
+        nq,
+        d,
+        splits,
+        Some(SDPA_ROWS_SPLIT_Q8_KEYS),
+    )
+}
+
+/// Non-matrix-unit split-K causal attention over Q8 KV caches for small batches
+/// (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`): splits keys into 64-key tiles
+/// across threadgroups and reads Q8 caches directly without `kv_dequant_q8`,
+/// then combines via `sdpa_rows_split_combine_bits`. Vulkan only.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_q8<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        None,
+        out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Q8,
+        "sdpa_rows_split_q8",
+    )
+}
+
+/// [`sdpa_rows_split_q8`] with Qwen4's BF16 output gate folded into
+/// `sdpa_rows_split_combine_bf16_gate_bits`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_q8_bf16_gated<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        Some(gate),
+        gated_out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Q8,
+        "sdpa_rows_split_q8",
+    )
+}
+
+/// Non-matrix-unit split-K causal attention over NVFP4 KV caches for small batches
+/// (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`). Vulkan only.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_nvfp4<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        None,
+        out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Nvfp4,
+        "sdpa_rows_split_nvfp4",
+    )
+}
+
+/// [`sdpa_rows_split_nvfp4`] with Qwen4's BF16 output gate folded into
+/// `sdpa_rows_split_combine_bf16_gate_bits`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_nvfp4_bf16_gated<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        Some(gate),
+        gated_out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Nvfp4,
+        "sdpa_rows_split_nvfp4",
+    )
+}
+
+/// Non-matrix-unit split-K causal attention over affine Q4 block-32 KV caches
+/// for small batches (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`). Vulkan only.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_q4<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        None,
+        out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Q4,
+        "sdpa_rows_split_q4",
+    )
+}
+
+/// [`sdpa_rows_split_q4`] with Qwen4's BF16 output gate folded into
+/// `sdpa_rows_split_combine_bf16_gate_bits`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_q4_bf16_gated<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        Some(gate),
+        gated_out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Q4,
+        "sdpa_rows_split_q4",
     )
 }
 
@@ -2270,16 +2561,16 @@ fn sdpa_decode_inner<'c>(
 
         // The combine pass consumes stage-one partials.
         pass.level_barrier(&[partials, stats])?;
-        let stage2 = ctx.pipeline(
-            bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
-            SOURCE,
-            MslVersion::V3_1,
-        )?;
-        return pass.dispatch_at(
-            &stage2,
-            &[partials.binding(), stats.binding(), out.binding()],
-            &[&u32_bytes(d), &u32_bytes(splits)],
-            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+        return dispatch_sdpa_decode_combine(
+            ctx,
+            pass,
+            partials,
+            stats,
+            out,
+            DecodeCombine::Plain,
+            nq,
+            d,
+            splits,
         );
     }
     // The single-pass kernel stores the full score row in threadgroup memory.
@@ -2427,16 +2718,16 @@ pub fn sdpa_decode_split64<'c>(
         Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
     )?;
     pass.level_barrier(&[partials, stats])?;
-    let stage2 = ctx.pipeline(
-        bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
-    pass.dispatch_at(
-        &stage2,
-        &[partials.binding(), stats.binding(), out.binding()],
-        &[&u32_bytes(d), &u32_bytes(splits)],
-        Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+    dispatch_sdpa_decode_combine(
+        ctx,
+        pass,
+        partials,
+        stats,
+        out,
+        DecodeCombine::Plain,
+        nq,
+        d,
+        splits,
     )
 }
 
@@ -2503,7 +2794,7 @@ fn sdpa_decode_q8_gated_rows(
             k,
             v,
             gated_out,
-            Q4Combine::Bf16Gate(gate),
+            DecodeCombine::Bf16Gate(gate),
             len,
             scale,
             split_scratch,
@@ -2750,25 +3041,16 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
                 },
             )?;
             pass.level_barrier(&[partials, stats])?;
-            let stage2 = ctx.pipeline(
-                bits(
-                    ctx,
-                    "sdpa_decode_combine_bf16_gate",
-                    "sdpa_decode_combine_bf16_gate_bits",
-                ),
-                SOURCE,
-                MslVersion::V3_1,
-            )?;
-            return pass.dispatch_at(
-                &stage2,
-                &[
-                    partials.binding(),
-                    stats.binding(),
-                    gate.binding(),
-                    gated_out.binding(),
-                ],
-                &[&u32_bytes(d), &u32_bytes(splits)],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            return dispatch_sdpa_decode_combine(
+                ctx,
+                pass,
+                partials,
+                stats,
+                gated_out,
+                DecodeCombine::Bf16Gate(gate),
+                nq,
+                d,
+                splits,
             );
         }
     }
@@ -2968,15 +3250,6 @@ where
         }
         if !split_rows.is_empty() {
             pass.level_barrier(&[split_partials, split_stats])?;
-            let stage2 = ctx.pipeline(
-                bits(
-                    ctx,
-                    "sdpa_decode_combine_bf16_gate",
-                    "sdpa_decode_combine_bf16_gate_bits",
-                ),
-                SOURCE,
-                MslVersion::V3_1,
-            )?;
             for (r, splits) in split_rows {
                 let sp_r = split_partials
                     .view(r * split_partials_per_slot, &[split_partials_per_slot])?;
@@ -2984,11 +3257,16 @@ where
                     .view(r * split_stats_per_slot, &[split_stats_per_slot])?;
                 let g_r = gate.view(r * nq * d, &[nq, d])?;
                 let o_r = gated_out.view(r * nq * d, &[nq, d])?;
-                pass.dispatch_at(
-                    &stage2,
-                    &[sp_r.binding(), ss_r.binding(), g_r.binding(), o_r.binding()],
-                    &[&u32_bytes(d), &u32_bytes(splits)],
-                    Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+                dispatch_sdpa_decode_combine(
+                    ctx,
+                    pass,
+                    &sp_r,
+                    &ss_r,
+                    &o_r,
+                    DecodeCombine::Bf16Gate(&g_r),
+                    nq,
+                    d,
+                    splits,
                 )?;
             }
         }
@@ -3035,15 +3313,6 @@ where
             )?;
         }
         pass.level_barrier(&[split_partials, split_stats])?;
-        let stage2 = ctx.pipeline(
-            bits(
-                ctx,
-                "sdpa_decode_combine_bf16_gate",
-                "sdpa_decode_combine_bf16_gate_bits",
-            ),
-            SOURCE,
-            MslVersion::V3_1,
-        )?;
         for (r, &(_, _, len)) in rows.iter().enumerate() {
             let splits = len.div_ceil(SDPA_SPLIT64);
             let sp_r = split_partials
@@ -3052,11 +3321,16 @@ where
                 split_stats.view(r * split_stats_per_slot, &[split_stats_per_slot])?;
             let g_r = gate.view(r * nq * d, &[nq, d])?;
             let o_r = gated_out.view(r * nq * d, &[nq, d])?;
-            pass.dispatch_at(
-                &stage2,
-                &[sp_r.binding(), ss_r.binding(), g_r.binding(), o_r.binding()],
-                &[&u32_bytes(d), &u32_bytes(splits)],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            dispatch_sdpa_decode_combine(
+                ctx,
+                pass,
+                &sp_r,
+                &ss_r,
+                &o_r,
+                DecodeCombine::Bf16Gate(&g_r),
+                nq,
+                d,
+                splits,
             )?;
         }
         return Ok(());
@@ -3141,7 +3415,7 @@ pub fn sdpa_decode_split64_gated<'c>(
                 k_kv,
                 v_kv,
                 y,
-                Q4Combine::F32Gate(qg),
+                DecodeCombine::F32Gate(qg),
                 len,
                 scale,
                 split_scratch,
@@ -3184,16 +3458,16 @@ pub fn sdpa_decode_split64_gated<'c>(
             Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
         )?;
         pass.level_barrier(&[partials, stats])?;
-        let stage2 = ctx.pipeline(
-            bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
-            SOURCE,
-            MslVersion::V3_1,
-        )?;
-        return pass.dispatch_at(
-            &stage2,
-            &[partials.binding(), stats.binding(), qg.binding(), y.binding()],
-            &[&u32_bytes(d), &u32_bytes(splits)],
-            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+        return dispatch_sdpa_decode_combine(
+            ctx,
+            pass,
+            partials,
+            stats,
+            y,
+            DecodeCombine::F32Gate(qg),
+            nq,
+            d,
+            splits,
         );
     }
     sdpa_decode_split64(
@@ -3343,11 +3617,6 @@ pub(crate) fn sdpa_decode_split64_gated_rows<'c>(
             )?;
         }
         pass.level_barrier(&[partials, stats])?;
-        let stage2 = ctx.pipeline(
-            bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
-            SOURCE,
-            MslVersion::V3_1,
-        )?;
         for r in 0..m {
             let (_, _, len) = cache(r)?;
             let splits = len.div_ceil(SDPA_SPLIT64);
@@ -3355,11 +3624,16 @@ pub(crate) fn sdpa_decode_split64_gated_rows<'c>(
             let sr = stats.view(r * s_stride, &[nq * splits * 2])?;
             let qgr = qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
             let yr = y.view(r * nq * d, &[nq * d])?;
-            pass.dispatch_at(
-                &stage2,
-                &[pr.binding(), sr.binding(), qgr.binding(), yr.binding()],
-                &[&u32_bytes(d), &u32_bytes(splits)],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            dispatch_sdpa_decode_combine(
+                ctx,
+                pass,
+                &pr,
+                &sr,
+                &yr,
+                DecodeCombine::F32Gate(&qgr),
+                nq,
+                d,
+                splits,
             )?;
         }
         return Ok(());
@@ -3490,12 +3764,6 @@ fn q4_split_plan(len: usize, max_splits: usize) -> Result<(&'static str, usize, 
     )
 }
 
-enum Q4Combine<'a> {
-    Plain,
-    Bf16Gate(&'a Tensor),
-    F32Gate(&'a Tensor),
-}
-
 /// Runs stage-1 Q4 split decode (`split64`, `split`, or `fixed128`) followed by
 /// the shared combine (optionally folding a BF16 or F32 output gate).
 #[allow(clippy::too_many_arguments)]
@@ -3506,7 +3774,7 @@ fn sdpa_decode_q4_two_pass(
     k: Kv<'_>,
     v: Kv<'_>,
     out: &Tensor,
-    combine: Q4Combine<'_>,
+    combine: DecodeCombine<'_>,
     len: usize,
     scale: f32,
     (partials, stats): (&Tensor, &Tensor),
@@ -3553,51 +3821,9 @@ fn sdpa_decode_q4_two_pass(
         Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (tg_x, 1, 1) },
     )?;
     pass.level_barrier(&[partials, stats])?;
-    match combine {
-        Q4Combine::Plain => {
-            let stage2 = ctx.pipeline(
-                bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
-                SOURCE,
-                MslVersion::V3_1,
-            )?;
-            pass.dispatch_at(
-                &stage2,
-                &[partials.binding(), stats.binding(), out.binding()],
-                &[&u32_bytes(d), &u32_bytes(splits)],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
-            )
-        }
-        Q4Combine::Bf16Gate(gate) => {
-            let stage2 = ctx.pipeline(
-                bits(
-                    ctx,
-                    "sdpa_decode_combine_bf16_gate",
-                    "sdpa_decode_combine_bf16_gate_bits",
-                ),
-                SOURCE,
-                MslVersion::V3_1,
-            )?;
-            pass.dispatch_at(
-                &stage2,
-                &[partials.binding(), stats.binding(), gate.binding(), out.binding()],
-                &[&u32_bytes(d), &u32_bytes(splits)],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
-            )
-        }
-        Q4Combine::F32Gate(qg) => {
-            let stage2 = ctx.pipeline(
-                bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
-                SOURCE,
-                MslVersion::V3_1,
-            )?;
-            pass.dispatch_at(
-                &stage2,
-                &[partials.binding(), stats.binding(), qg.binding(), out.binding()],
-                &[&u32_bytes(d), &u32_bytes(splits)],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
-            )
-        }
-    }
+    dispatch_sdpa_decode_combine(
+        ctx, pass, partials, stats, out, combine, nq, d, splits,
+    )
 }
 
 /// [`sdpa_decode`] over an affine Q4 block-32 cache: 1-pass up to 256 keys
@@ -3657,7 +3883,7 @@ fn sdpa_decode_q4(
         k,
         v,
         out,
-        Q4Combine::Plain,
+        DecodeCombine::Plain,
         len,
         scale,
         (partials, stats),
@@ -3767,33 +3993,12 @@ fn sdpa_decode_q8_split_inner(
         },
     )?;
     pass.level_barrier(&[partials, stats])?;
-    if let Some(gate) = bf16_gate {
-        let stage2 = ctx.pipeline(
-            bits(
-                ctx,
-                "sdpa_decode_combine_bf16_gate",
-                "sdpa_decode_combine_bf16_gate_bits",
-            ),
-            SOURCE,
-            MslVersion::V3_1,
-        )?;
-        return pass.dispatch_at(
-            &stage2,
-            &[partials.binding(), stats.binding(), gate.binding(), out.binding()],
-            &[&u32_bytes(d), &u32_bytes(splits)],
-            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
-        );
-    }
-    let stage2 = ctx.pipeline(
-        bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
-    pass.dispatch_at(
-        &stage2,
-        &[partials.binding(), stats.binding(), out.binding()],
-        &[&u32_bytes(d), &u32_bytes(splits)],
-        Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+    let combine = match bf16_gate {
+        Some(gate) => DecodeCombine::Bf16Gate(gate),
+        None => DecodeCombine::Plain,
+    };
+    dispatch_sdpa_decode_combine(
+        ctx, pass, partials, stats, out, combine, nq, d, splits,
     )
 }
 

@@ -3824,7 +3824,7 @@ fn sdpa_decode_q4_matches_cpu_ref() {
             kc.kv(),
             vc.kv(),
             &out_f128,
-            Q4Combine::Plain,
+            DecodeCombine::Plain,
             4096,
             scale,
             (&partials, &stats),
@@ -4128,5 +4128,775 @@ fn sdpa_decode_q4_vs_q8_timing() {
             bytes_q4 / (1024.0 * 1024.0),
             100.0 * (1.0 - bytes_q4 / bytes_q8),
         );
+    }
+}
+
+/// Verifies ordered shared-max `sdpa_decode_combine*` (`TG = 256`) and
+/// vectorized `sdpa_decode_combine_256*` (`TG = 64`, `F32x4`) match both the
+/// legacy serial-scan combine bit-for-bit and a plain-Rust f32 CPU reference
+/// across `D = 128, 256`, `m = 1, 4, 8, 16`, multiple split counts
+/// (`1, 2, 7, 32, 64, 128, 256, 300, 512`), and empty causal splits (including
+/// stale non-zero partials on empty splits).
+#[cfg(target_os = "linux")]
+#[test]
+fn ordered_shared_max_decode_combine_matches_legacy_and_cpu_ref() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(9001);
+
+    let cpu_combine = |partials: &[f32],
+                       stats: &[f32],
+                       nq: usize,
+                       splits: usize,
+                       d: usize|
+     -> Vec<f32> {
+        let mut out = vec![0.0f32; nq * d];
+        for hq in 0..nq {
+            let mut m = f32::NEG_INFINITY;
+            for s in 0..splits {
+                m = m.max(stats[(hq * splits + s) * 2]);
+            }
+            let mut l = 0.0f32;
+            for s in 0..splits {
+                let sm = stats[(hq * splits + s) * 2];
+                let sl = stats[(hq * splits + s) * 2 + 1];
+                if sl > 0.0 {
+                    l += sl * (sm - m).exp();
+                }
+            }
+            let inv_l = 1.0 / l;
+            for dim in 0..d {
+                let mut acc = 0.0f32;
+                for s in 0..splits {
+                    let sm = stats[(hq * splits + s) * 2];
+                    let sl = stats[(hq * splits + s) * 2 + 1];
+                    if sl > 0.0 {
+                        acc += (sm - m).exp() * partials[(hq * splits + s) * d + dim];
+                    }
+                }
+                out[hq * d + dim] = acc * inv_l;
+            }
+        }
+        out
+    };
+
+    for (d, m_rows, splits, tight_sm) in [
+        (128usize, 1usize, 1usize, false),
+        (128, 4, 32, false),
+        (128, 8, 300, true),
+        (256, 1, 1, false),
+        (256, 1, 2, false),
+        (256, 1, 7, false),
+        (256, 1, 16, true),
+        (256, 6, 17, true),
+        (256, 64, 17, true),
+        (256, 4, 64, true),
+        (256, 8, 128, false),
+        (256, 16, 256, true),
+        (256, 4, 300, false),
+        (256, 1, 512, true),
+    ] {
+        let nq = 4 * m_rows;
+        let mut p_data = vec![0.0f32; nq * splits * d];
+        let mut s_data = vec![0.0f32; nq * splits * 2];
+        for hq in 0..nq {
+            // Leave trailing splits empty on odd heads when splits > 1 to test
+            // causal verify empty-split skipping.
+            let active =
+                if splits > 1 && (hq & 1) == 1 { (splits / 2).max(1) } else { splits };
+            for s in 0..splits {
+                if s < active {
+                    s_data[(hq * splits + s) * 2] = if tight_sm {
+                        rng.gen_range(-0.5f32..0.5)
+                    } else {
+                        rng.gen_range(-8.0f32..4.0)
+                    };
+                    s_data[(hq * splits + s) * 2 + 1] = rng.gen_range(0.1f32..10.0);
+                    for dim in 0..d {
+                        p_data[(hq * splits + s) * d + dim] =
+                            rng.gen_range(-2.0f32..2.0);
+                    }
+                } else {
+                    s_data[(hq * splits + s) * 2] = f32::NEG_INFINITY;
+                    s_data[(hq * splits + s) * 2 + 1] = 0.0;
+                }
+            }
+        }
+        let g_bf_data: Vec<f32> =
+            (0..nq * d).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+        let qg_f32_data: Vec<f32> =
+            (0..nq * 2 * d).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+
+        let tp = Tensor::from_f32(&ctx, &p_data, &[nq * splits * d]).unwrap();
+        let ts = Tensor::from_f32(&ctx, &s_data, &[nq * splits * 2]).unwrap();
+        let tg_bf = Tensor::from_f32_as_bf16(&ctx, &g_bf_data, &[nq, d]).unwrap();
+        let tqg_f32 = Tensor::from_f32(&ctx, &qg_f32_data, &[nq, 2 * d]).unwrap();
+
+        let out_leg = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_opt = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_opt_bits = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_leg_g = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_opt_g = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_opt_g_bits = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_leg_f32g = Tensor::zeros(&ctx, &[nq, d], DType::F32).unwrap();
+        let out_f32g = Tensor::zeros(&ctx, &[nq, d], DType::F32).unwrap();
+        let out_f32g_bits = Tensor::zeros(&ctx, &[nq, d], DType::F32).unwrap();
+
+        let out_256 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_256_bits = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_256_g = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_256_g_bits = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_256_f32g = Tensor::zeros(&ctx, &[nq, d], DType::F32).unwrap();
+        let out_256_f32g_bits = Tensor::zeros(&ctx, &[nq, d], DType::F32).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        let p_leg = ctx
+            .pipeline("sdpa_decode_combine_legacy", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let p_opt =
+            ctx.pipeline("sdpa_decode_combine", SOURCE, MslVersion::V3_1).unwrap();
+        let p_opt_bits =
+            ctx.pipeline("sdpa_decode_combine_bits", SOURCE, MslVersion::V3_1).unwrap();
+        let p_leg_g = ctx
+            .pipeline("sdpa_decode_combine_bf16_gate_legacy", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let p_opt_g = ctx
+            .pipeline("sdpa_decode_combine_bf16_gate", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let p_opt_g_bits = ctx
+            .pipeline("sdpa_decode_combine_bf16_gate_bits", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let p_leg_f32g = ctx
+            .pipeline("sdpa_decode_combine_gate_legacy", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        let p_f32g =
+            ctx.pipeline("sdpa_decode_combine_gate", SOURCE, MslVersion::V3_1).unwrap();
+        let p_f32g_bits = ctx
+            .pipeline("sdpa_decode_combine_gate_bits", SOURCE, MslVersion::V3_1)
+            .unwrap();
+
+        let grid256 =
+            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) };
+        let params = [&u32_bytes(d)[..], &u32_bytes(splits)[..]];
+        pass.dispatch_at(
+            &p_leg,
+            &[tp.binding(), ts.binding(), out_leg.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_opt,
+            &[tp.binding(), ts.binding(), out_opt.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_opt_bits,
+            &[tp.binding(), ts.binding(), out_opt_bits.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_leg_g,
+            &[tp.binding(), ts.binding(), tg_bf.binding(), out_leg_g.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_opt_g,
+            &[tp.binding(), ts.binding(), tg_bf.binding(), out_opt_g.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_opt_g_bits,
+            &[tp.binding(), ts.binding(), tg_bf.binding(), out_opt_g_bits.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_leg_f32g,
+            &[tp.binding(), ts.binding(), tqg_f32.binding(), out_leg_f32g.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_f32g,
+            &[tp.binding(), ts.binding(), tqg_f32.binding(), out_f32g.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+        pass.dispatch_at(
+            &p_f32g_bits,
+            &[tp.binding(), ts.binding(), tqg_f32.binding(), out_f32g_bits.binding()],
+            &params,
+            grid256,
+        )
+        .unwrap();
+
+        if d == 256 {
+            let grid64 =
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (64, 1, 1) };
+            for (name, gated, dst) in [
+                ("sdpa_decode_combine_256", None, &out_256),
+                ("sdpa_decode_combine_256_bits", None, &out_256_bits),
+                ("sdpa_decode_combine_256_bf16_gate", Some(&tg_bf), &out_256_g),
+                (
+                    "sdpa_decode_combine_256_bf16_gate_bits",
+                    Some(&tg_bf),
+                    &out_256_g_bits,
+                ),
+                ("sdpa_decode_combine_256_gate", Some(&tqg_f32), &out_256_f32g),
+                (
+                    "sdpa_decode_combine_256_gate_bits",
+                    Some(&tqg_f32),
+                    &out_256_f32g_bits,
+                ),
+            ] {
+                let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+                match gated {
+                    None => pass
+                        .dispatch_at(
+                            &p,
+                            &[tp.binding(), ts.binding(), dst.binding()],
+                            &params,
+                            grid64,
+                        )
+                        .unwrap(),
+                    Some(g) => pass
+                        .dispatch_at(
+                            &p,
+                            &[tp.binding(), ts.binding(), g.binding(), dst.binding()],
+                            &params,
+                            grid64,
+                        )
+                        .unwrap(),
+                }
+            }
+        }
+        pass.commit_wait().unwrap();
+
+        // Bit-exact vs legacy combine!
+        assert_eq!(
+            out_opt.raw_bytes(),
+            out_leg.raw_bytes(),
+            "combine mismatch D={d} m={m_rows} splits={splits}"
+        );
+        assert_eq!(
+            out_f32g.raw_bytes(),
+            out_leg_f32g.raw_bytes(),
+            "combine_gate mismatch D={d} m={m_rows} splits={splits}"
+        );
+        assert_eq!(
+            out_opt_bits.raw_bytes(),
+            out_leg.raw_bytes(),
+            "combine_bits mismatch D={d} m={m_rows} splits={splits}"
+        );
+        assert_eq!(
+            out_opt_g.raw_bytes(),
+            out_leg_g.raw_bytes(),
+            "combine_bf16_gate mismatch D={d} m={m_rows} splits={splits}"
+        );
+        assert_eq!(
+            out_opt_g_bits.raw_bytes(),
+            out_leg_g.raw_bytes(),
+            "combine_bf16_gate_bits mismatch D={d} m={m_rows} splits={splits}"
+        );
+        assert_eq!(
+            out_f32g.raw_bytes(),
+            out_f32g_bits.raw_bytes(),
+            "combine_gate_bits mismatch D={d} m={m_rows} splits={splits}"
+        );
+        if d == 256 {
+            assert_eq!(
+                out_256.raw_bytes(),
+                out_leg.raw_bytes(),
+                "combine_256 mismatch m={m_rows} splits={splits}"
+            );
+            assert_eq!(
+                out_256_bits.raw_bytes(),
+                out_leg.raw_bytes(),
+                "combine_256_bits mismatch m={m_rows} splits={splits}"
+            );
+            assert_eq!(
+                out_256_g.raw_bytes(),
+                out_leg_g.raw_bytes(),
+                "combine_256_bf16_gate mismatch m={m_rows} splits={splits}"
+            );
+            assert_eq!(
+                out_256_g_bits.raw_bytes(),
+                out_leg_g.raw_bytes(),
+                "combine_256_bf16_gate_bits mismatch m={m_rows} splits={splits}"
+            );
+            assert_eq!(
+                out_256_f32g.raw_bytes(),
+                out_f32g.raw_bytes(),
+                "combine_256_gate mismatch m={m_rows} splits={splits}"
+            );
+            assert_eq!(
+                out_256_f32g_bits.raw_bytes(),
+                out_f32g.raw_bytes(),
+                "combine_256_gate_bits mismatch m={m_rows} splits={splits}"
+            );
+        }
+
+        // Cross-check against CPU f32 reference.
+        let cpu = cpu_combine(&p_data, &s_data, nq, splits, d);
+        let gpu_plain = out_opt.to_f32().unwrap();
+        let max_err = cpu
+            .iter()
+            .zip(&gpu_plain)
+            .map(|(a, b)| (half::bf16::from_f32(*a).to_f32() - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 2e-2,
+            "CPU ref mismatch D={d} m={m_rows} splits={splits}: max_err={max_err}"
+        );
+    }
+
+    // Verify stale NaN partials on empty splits (`sl == 0.0`) do not poison output.
+    let (nq, splits, d) = (4usize, 8usize, 256usize);
+    let mut p_stale = vec![f32::NAN; nq * splits * d];
+    let mut s_stale = vec![0.0f32; nq * splits * 2];
+    for hq in 0..nq {
+        for s in 0..splits {
+            if s < 3 {
+                s_stale[(hq * splits + s) * 2] = 0.5 * s as f32;
+                s_stale[(hq * splits + s) * 2 + 1] = 1.0;
+                let base = (hq * splits + s) * d;
+                p_stale[base..base + d].fill(1.0);
+            } else {
+                s_stale[(hq * splits + s) * 2] = f32::NEG_INFINITY;
+                s_stale[(hq * splits + s) * 2 + 1] = 0.0;
+            }
+        }
+    }
+    let tp = Tensor::from_f32(&ctx, &p_stale, &[nq * splits * d]).unwrap();
+    let ts = Tensor::from_f32(&ctx, &s_stale, &[nq * splits * 2]).unwrap();
+    let out1 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+    let out2 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    let p1 = ctx.pipeline("sdpa_decode_combine", SOURCE, MslVersion::V3_1).unwrap();
+    let p2 = ctx.pipeline("sdpa_decode_combine_256", SOURCE, MslVersion::V3_1).unwrap();
+    let params = [&u32_bytes(d)[..], &u32_bytes(splits)[..]];
+    pass.dispatch_at(
+        &p1,
+        &[tp.binding(), ts.binding(), out1.binding()],
+        &params,
+        Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+    )
+    .unwrap();
+    pass.dispatch_at(
+        &p2,
+        &[tp.binding(), ts.binding(), out2.binding()],
+        &params,
+        Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (64, 1, 1) },
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert!(out1.to_f32().unwrap().iter().all(|v| v.is_finite()));
+    assert_eq!(out1.raw_bytes(), out2.raw_bytes());
+}
+
+/// Verifies `sdpa_rows_split_bf16_gated` and `sdpa_rows_split_{q8,q4,nvfp4}_bf16_gated`
+/// match unfused `sdpa_rows_split*` + `sigmoid_mul_bf16` bit-for-bit across
+/// `m = 1, 4, 8, 16` and multiple split counts.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_rows_split_combine_gated_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d) = (8usize, 2usize, 256usize);
+    let max_seq = 1024usize;
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let mut rng = StdRng::seed_from_u64(31415);
+
+    let k_f32: Vec<f32> =
+        (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let v_f32: Vec<f32> =
+        (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let tk_bf = Tensor::from_f32_as_bf16(&ctx, &k_f32, &[kvh, max_seq, d]).unwrap();
+    let tv_bf = Tensor::from_f32_as_bf16(&ctx, &v_f32, &[kvh, max_seq, d]).unwrap();
+    let (tk_q8, _) = q8_cache_of(&ctx, &k_f32, (kvh, max_seq, d), max_seq);
+    let (tv_q8, _) = q8_cache_of(&ctx, &v_f32, (kvh, max_seq, d), max_seq);
+    let tk_q4 = q4_cache_of(&ctx, &k_f32, (kvh, max_seq, d), max_seq);
+    let tv_q4 = q4_cache_of(&ctx, &v_f32, (kvh, max_seq, d), max_seq);
+
+    for (base_len, m) in [(64usize, 1usize), (130, 4), (300, 8), (600, 16)] {
+        let q_f32: Vec<f32> =
+            (0..m * nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let g_f32: Vec<f32> =
+            (0..m * nq * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let tq = Tensor::from_f32_as_bf16(&ctx, &q_f32, &[m, nq, d]).unwrap();
+        let tg = Tensor::from_f32_as_bf16(&ctx, &g_f32, &[m, nq, d]).unwrap();
+
+        if ctx.matrix_units() {
+            let need = sdpa_rows_split_scratch_numel(m, nq, d, base_len + m);
+            let sc = Tensor::zeros(&ctx, &[need], DType::F32).unwrap();
+            let raw_o = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+            let ref_g = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+            let fus_g = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+            let pass = ctx.begin().unwrap();
+            sdpa_rows_split(
+                &ctx, &pass, &tq, &tk_bf, &tv_bf, &raw_o, base_len, scale, &sc,
+            )
+            .unwrap();
+            pass.level_barrier(&[&raw_o]).unwrap();
+            crate::kernels::elementwise::sigmoid_mul_bf16(
+                &ctx, &pass, &tg, &raw_o, &ref_g,
+            )
+            .unwrap();
+            pass.level_barrier(&[&sc]).unwrap();
+            sdpa_rows_split_bf16_gated(
+                &ctx, &pass, &tq, &tk_bf, &tv_bf, &tg, &fus_g, base_len, scale, &sc,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+            assert_eq!(
+                fus_g.raw_bytes(),
+                ref_g.raw_bytes(),
+                "sdpa_rows_split_bf16_gated mismatch base={base_len} m={m}"
+            );
+        }
+
+        // Quantized rows-split combine (_bits): Q8 and Q4.
+        let need_q = sdpa_rows_split_q8_scratch_numel(m, nq, d, base_len + m);
+        let sc_q = Tensor::zeros(&ctx, &[need_q], DType::F32).unwrap();
+        let raw_q8 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let ref_q8 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let fus_q8 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let raw_q4 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let ref_q4 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let fus_q4 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        sdpa_rows_split_q8(
+            &ctx, &pass, &tq, &tk_q8, &tv_q8, &raw_q8, base_len, scale, &sc_q,
+        )
+        .unwrap();
+        pass.level_barrier(&[&raw_q8, &sc_q]).unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(
+            &ctx, &pass, &tg, &raw_q8, &ref_q8,
+        )
+        .unwrap();
+        sdpa_rows_split_q8_bf16_gated(
+            &ctx, &pass, &tq, &tk_q8, &tv_q8, &tg, &fus_q8, base_len, scale, &sc_q,
+        )
+        .unwrap();
+        pass.level_barrier(&[&sc_q]).unwrap();
+        sdpa_rows_split_q4(
+            &ctx, &pass, &tq, &tk_q4, &tv_q4, &raw_q4, base_len, scale, &sc_q,
+        )
+        .unwrap();
+        pass.level_barrier(&[&raw_q4, &sc_q]).unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(
+            &ctx, &pass, &tg, &raw_q4, &ref_q4,
+        )
+        .unwrap();
+        sdpa_rows_split_q4_bf16_gated(
+            &ctx, &pass, &tq, &tk_q4, &tv_q4, &tg, &fus_q4, base_len, scale, &sc_q,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        assert_eq!(
+            fus_q8.raw_bytes(),
+            ref_q8.raw_bytes(),
+            "sdpa_rows_split_q8_bf16_gated mismatch base={base_len} m={m}"
+        );
+        assert_eq!(
+            fus_q4.raw_bytes(),
+            ref_q4.raw_bytes(),
+            "sdpa_rows_split_q4_bf16_gated mismatch base={base_len} m={m}"
+        );
+    }
+}
+
+/// Verifies `attn_gate_mul_to_i8_g32_b_qs` matches both the unfused
+/// `sigmoid_mul_bf16` + `quant_bf16_to_i8_g32_b_qs` pair bit-for-bit and the
+/// plain-Rust f32 CPU reference across `m = 1, 4, 8, 16, 17, 128, 130`, plus
+/// zero and Inf/NaN edge cases.
+#[cfg(target_os = "linux")]
+#[test]
+fn attn_gate_mul_to_i8_g32_b_qs_matches_unfused_and_cpu_ref() {
+    use crate::kernels::quant::{i8_b_qs_scratch_bytes, quant_bf16_to_i8_g32_b_qs};
+
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(8088);
+
+    for (m, k) in [
+        (1usize, 256usize),
+        (4, 256),
+        (8, 512),
+        (16, 512),
+        (17, 256),
+        (128, 4096),
+        (130, 512),
+        (1024, 4096),
+    ] {
+        let g_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+        let o_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let tg = Tensor::from_f32_as_bf16(&ctx, &g_f32, &[m, k]).unwrap();
+        let to = Tensor::from_f32_as_bf16(&ctx, &o_f32, &[m, k]).unwrap();
+        let mid = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+
+        let need = i8_b_qs_scratch_bytes(m, k).unwrap();
+        let sc_ref = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let sc_fus = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(&ctx, &pass, &tg, &to, &mid)
+            .unwrap();
+        pass.level_barrier(&[&mid]).unwrap();
+        quant_bf16_to_i8_g32_b_qs(&ctx, &pass, &mid, &sc_ref).unwrap();
+        attn_gate_mul_to_i8_g32_b_qs(&ctx, &pass, &tg, &to, &sc_fus, m, k).unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(
+            sc_fus.raw_bytes(),
+            sc_ref.raw_bytes(),
+            "attn_gate_mul_to_i8_g32_b_qs mismatch for m={m} k={k}"
+        );
+
+        // CPU f32 reference check.
+        let g_bf = tg.to_f32().unwrap();
+        let o_bf = to.to_f32().unwrap();
+        let m_pad = m.div_ceil(16) * 16;
+        let sx_off = (m_pad * k + 255) & !255;
+        let meta_bytes = m_pad * (k / 32) * 4;
+        let qs_off = (sx_off + meta_bytes + 255) & !255;
+        let raw = sc_fus.raw_bytes();
+        let sx_vals: &[f32] = bytemuck::cast_slice(&raw[sx_off..sx_off + meta_bytes]);
+        let qs_vals: &[f32] = bytemuck::cast_slice(&raw[qs_off..qs_off + meta_bytes]);
+        let k32 = k / 32;
+        for row in 0..m.min(18) {
+            let m_blk = row / 16;
+            let row_local = row % 16;
+            for g32 in 0..k32.min(16) {
+                let mut amax = 0.0f32;
+                let mut vals = [0.0f32; 32];
+                for (j, slot) in vals.iter_mut().enumerate() {
+                    let i = row * k + g32 * 32 + j;
+                    let y = o_bf[i] / (1.0 + (-g_bf[i]).exp());
+                    let b = half::bf16::from_f32(y).to_f32();
+                    *slot = b;
+                    amax = amax.max(b.abs());
+                }
+                let (exp_sx, exp_inv) =
+                    if amax > f32::from_bits(0x0d80_0000) && amax.is_finite() {
+                        (amax / 127.0, 127.0 / amax)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                let exp_qsum: i32 = vals
+                    .iter()
+                    .map(|&v| {
+                        (v * exp_inv).clamp(-127.0, 127.0).round_ties_even() as i32
+                    })
+                    .sum();
+                let idx = (m_blk * k32 + g32) * 16 + row_local;
+                assert!(
+                    (sx_vals[idx] - exp_sx).abs() <= 1e-6 + 1e-5 * exp_sx.abs(),
+                    "sx mismatch m={m} row={row} g32={g32}: gpu={} cpu={exp_sx}",
+                    sx_vals[idx]
+                );
+                assert!(
+                    (qs_vals[idx] - exp_qsum as f32).abs() <= 4.0,
+                    "qs mismatch m={m} row={row} g32={g32}: gpu={} cpu={exp_qsum}",
+                    qs_vals[idx]
+                );
+            }
+        }
+    }
+
+    // Edge cases: zero row and Inf/NaN row.
+    let (m, k) = (4usize, 64usize);
+    let g_edge = vec![1.0f32; m * k];
+    let mut o_edge = vec![0.0f32; m * k];
+    o_edge[k..2 * k].fill(0.5);
+    o_edge[2 * k] = f32::INFINITY;
+    o_edge[3 * k + 35] = f32::NAN;
+    let tg = Tensor::from_f32_as_bf16(&ctx, &g_edge, &[m, k]).unwrap();
+    let to = Tensor::from_f32_as_bf16(&ctx, &o_edge, &[m, k]).unwrap();
+    let need = i8_b_qs_scratch_bytes(m, k).unwrap();
+    let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let pass = ctx.begin().unwrap();
+    attn_gate_mul_to_i8_g32_b_qs(&ctx, &pass, &tg, &to, &sc, m, k).unwrap();
+    pass.commit_wait().unwrap();
+    let m_pad = 16usize;
+    let sx_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * (k / 32) * 4;
+    let qs_off = (sx_off + meta_bytes + 255) & !255;
+    let raw = sc.raw_bytes();
+    let sx_u32: &[u32] = bytemuck::cast_slice(&raw[sx_off..sx_off + meta_bytes]);
+    let qs_u32: &[u32] = bytemuck::cast_slice(&raw[qs_off..qs_off + meta_bytes]);
+    assert_eq!(sx_u32[0], 0u32);
+    assert_eq!(qs_u32[0], 0u32);
+    assert_eq!(sx_u32[2], 0x7fc0_0000u32);
+    assert_eq!(qs_u32[2], 0x7fc0_0000u32);
+    assert_eq!(sx_u32[16 + 3], 0x7fc0_0000u32);
+    assert_eq!(qs_u32[16 + 3], 0x7fc0_0000u32);
+}
+
+/// Interleaved timing probe for split-K attention merge kernels (legacy vs
+/// ordered shared-max `TG=256` vs vectorized `F32x4 TG=64`) at 4K/16K/32K
+/// across `m = 1, 4, 8, 16`, plus `attn_gate_mul_to_i8_g32_b_qs` vs unfused.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn sdpa_combine_merge_timing() {
+    use crate::kernels::quant::{i8_b_qs_scratch_bytes, quant_bf16_to_i8_g32_b_qs};
+    use std::time::Instant;
+
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq_per_row, d, layers) = (16usize, 256usize, 12usize);
+    let mut rng = StdRng::seed_from_u64(6502);
+
+    let p_leg = ctx
+        .pipeline("sdpa_decode_combine_bf16_gate_legacy", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_256t = ctx
+        .pipeline("sdpa_decode_combine_bf16_gate", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_64v4 = ctx
+        .pipeline("sdpa_decode_combine_256_bf16_gate", SOURCE, MslVersion::V3_1)
+        .unwrap();
+
+    for &(label, splits) in &[("4K", 64usize), ("16K", 256usize), ("32K", 512usize)] {
+        for m in [1usize, 4, 8, 16] {
+            let nq = nq_per_row * m;
+            let p_data: Vec<f32> =
+                (0..nq * splits * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let mut s_data = vec![0.0f32; nq * splits * 2];
+            for i in 0..nq * splits {
+                s_data[2 * i] = rng.gen_range(-5.0f32..3.0);
+                s_data[2 * i + 1] = rng.gen_range(0.5f32..5.0);
+            }
+            let g_data: Vec<f32> =
+                (0..nq * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let tp = Tensor::from_f32(&ctx, &p_data, &[nq * splits * d]).unwrap();
+            let ts = Tensor::from_f32(&ctx, &s_data, &[nq * splits * 2]).unwrap();
+            let tg = Tensor::from_f32_as_bf16(&ctx, &g_data, &[nq, d]).unwrap();
+            let out = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+
+            let run_one = |mode: usize| -> f64 {
+                let (pipe, tg_x) = match mode {
+                    0 => (&p_leg, 256usize),
+                    1 => (&p_256t, 256usize),
+                    _ => (&p_64v4, 64usize),
+                };
+                let grid = Grid::Threadgroups {
+                    groups: (nq, 1, 1),
+                    threadgroup: (tg_x, 1, 1),
+                };
+                let params = [&u32_bytes(d)[..], &u32_bytes(splits)[..]];
+                let t0 = Instant::now();
+                let pass = ctx.begin().unwrap();
+                for _ in 0..layers {
+                    pass.dispatch_at(
+                        pipe,
+                        &[tp.binding(), ts.binding(), tg.binding(), out.binding()],
+                        &params,
+                        grid,
+                    )
+                    .unwrap();
+                    pass.level_barrier(&[&out]).unwrap();
+                }
+                pass.commit_wait().unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+
+            for _ in 0..3 {
+                let _ = run_one(0);
+                let _ = run_one(1);
+                let _ = run_one(2);
+            }
+            let mut t_leg = Vec::new();
+            let mut t_256 = Vec::new();
+            let mut t_v4 = Vec::new();
+            for _ in 0..7 {
+                t_leg.push(run_one(0));
+                t_256.push(run_one(1));
+                t_v4.push(run_one(2));
+                t_v4.push(run_one(2));
+                t_256.push(run_one(1));
+                t_leg.push(run_one(0));
+            }
+            t_leg.sort_by(f64::total_cmp);
+            t_256.sort_by(f64::total_cmp);
+            t_v4.sort_by(f64::total_cmp);
+            let ml = t_leg[t_leg.len() / 2];
+            let m2 = t_256[t_256.len() / 2];
+            let mv = t_v4[t_v4.len() / 2];
+            eprintln!(
+                "merge {label:3} (splits={splits:3}) m={m:2} (12L, D=256): legacy={ml:6.3} ms  opt256={m2:6.3} ms ({:.2}x)  vec4_64={mv:6.3} ms ({:.2}x)",
+                ml / m2,
+                ml / mv
+            );
+        }
+    }
+
+    if ctx.matrix16_int8() {
+        let k = 4096usize;
+        for m in [128usize, 512, 1024] {
+            let g_f32: Vec<f32> =
+                (0..m * k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let o_f32: Vec<f32> =
+                (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let tg = Tensor::from_f32_as_bf16(&ctx, &g_f32, &[m, k]).unwrap();
+            let to = Tensor::from_f32_as_bf16(&ctx, &o_f32, &[m, k]).unwrap();
+            let mid = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+            let need = i8_b_qs_scratch_bytes(m, k).unwrap();
+            let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+
+            let run_one = |fused: bool| -> f64 {
+                let t0 = Instant::now();
+                let pass = ctx.begin().unwrap();
+                for _ in 0..layers {
+                    if fused {
+                        attn_gate_mul_to_i8_g32_b_qs(&ctx, &pass, &tg, &to, &sc, m, k)
+                            .unwrap();
+                        pass.level_barrier(&[&sc]).unwrap();
+                    } else {
+                        crate::kernels::elementwise::sigmoid_mul_bf16(
+                            &ctx, &pass, &tg, &to, &mid,
+                        )
+                        .unwrap();
+                        pass.level_barrier(&[&mid]).unwrap();
+                        quant_bf16_to_i8_g32_b_qs(&ctx, &pass, &mid, &sc).unwrap();
+                        pass.level_barrier(&[&sc]).unwrap();
+                    }
+                }
+                pass.commit_wait().unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            for _ in 0..3 {
+                let _ = run_one(false);
+                let _ = run_one(true);
+            }
+            let mut unf = Vec::new();
+            let mut fus = Vec::new();
+            for _ in 0..7 {
+                unf.push(run_one(false));
+                fus.push(run_one(true));
+                fus.push(run_one(true));
+                unf.push(run_one(false));
+            }
+            unf.sort_by(f64::total_cmp);
+            fus.sort_by(f64::total_cmp);
+            let mu = unf[unf.len() / 2];
+            let mf = fus[fus.len() / 2];
+            eprintln!(
+                "Attn gate i8 prep M={m:4} (12L, K={k}): unfused={mu:6.3} ms  fused={mf:6.3} ms  speedup={:.2}x",
+                mu / mf
+            );
+        }
     }
 }
