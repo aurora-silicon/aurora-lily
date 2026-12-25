@@ -1845,4 +1845,129 @@ mod store {
         assert_eq!(div.kind, DivergenceKind::SemanticMismatch);
         assert_eq!(div.enclosing_turn, None);
     }
+
+    #[test]
+    fn acquire_with_decoder_skips_decode_on_exact_hits_and_classifies_canonical_drift()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::transcript::{DivergenceKind, TurnMarkers};
+
+        let markers =
+            TurnMarkers { im_start: 901, im_end: 902, assistant: vec![903, 904] };
+        let mut f = fixture("retok-decoder-e2e", 10_000_000, None);
+        f.store = std::mem::replace(&mut f.store, SessionStore::new(10_000_000, 16, 3))
+            .with_prefix_block_checkpoints(4)
+            .with_turn_markers(markers);
+        assert_eq!(f.store.decode_interval(), 64);
+
+        // Synthetic vocabulary mapping token IDs to assistant/tool-call pieces:
+        // - 500..660: shared assistant prose ("x ")
+        // - 700: `<tool_call>{"b": 2, "a": 1}</tool_call>` (original generated)
+        // - 701, 702: `<tool_call>{"a":1,` + `"b":2}</tool_call>` (reformatted JSON)
+        // - 703, 704: `<tool_call>{"b": 2, ` + `"a": 1}</tool_call>` (pure BPE retok)
+        // - 705: `<tool_call>{"a":99,"b":2}</tool_call>` (semantic edit)
+        let decode_calls = AtomicUsize::new(0);
+        let decode = |ids: &[u32]| -> anyhow::Result<String> {
+            decode_calls.fetch_add(1, Ordering::Relaxed);
+            let mut out = String::new();
+            for &id in ids {
+                match id {
+                    700 => out.push_str(r#"<tool_call>{"b": 2, "a": 1}</tool_call>"#),
+                    701 => out.push_str(r#"<tool_call>{"a":1,"#),
+                    702 => out.push_str(r#""b":2}</tool_call>"#),
+                    703 => out.push_str(r#"<tool_call>{"b": 2, "#),
+                    704 => out.push_str(r#""a": 1}</tool_call>"#),
+                    705 => out.push_str(r#"<tool_call>{"a":99,"b":2}</tool_call>"#),
+                    _ => out.push_str("x "),
+                }
+            }
+            Ok(out)
+        };
+
+        // Turn 1: 140-token prompt ending in `<|im_start|>assistant\n` + 140-token
+        // reply ending with tool call token 700 and `<|im_end|>`.
+        let mut p1 = prompt(1, 137);
+        p1.extend_from_slice(&[901, 903, 904]);
+        let mut reply1: Vec<u32> = (500..638).collect();
+        reply1.push(700);
+        reply1.push(902);
+        serve_generating(&mut f, &p1, &reply1);
+        // Stored lineage has `p1` (140) + `reply1[..139]` (139) = 279 tokens;
+        // 64-token decode checkpoints sit at 139 + 64 = 203 and 139 + 128 = 267.
+        let lineage = [p1.clone(), reply1[..139].to_vec()].concat();
+        assert_eq!(positions_of(&f, 1), [139, 203, 267]);
+
+        // 1. Exact prefix hit: decoder MUST NOT be called (0 ns overhead).
+        let mut exact_next = lineage.clone();
+        exact_next.extend_from_slice(&[902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_exact = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &exact_next, &[], None, &decode)
+            .expect("exact acquire");
+        assert_eq!(acq_exact.reused, lineage.len());
+        assert_eq!(
+            acq_exact.divergence.map(|d| d.kind),
+            Some(DivergenceKind::ExactPrefix)
+        );
+        assert_eq!(
+            decode_calls.load(Ordering::Relaxed),
+            0,
+            "decoder must never run on exact prefix hits"
+        );
+        drop(acq_exact.session);
+
+        // Rebuild turn 1 so its 64-token decode checkpoints [203, 267] are live.
+        serve_generating(&mut f, &p1, &reply1);
+
+        // 2. Canonical tool-call JSON drift at token 278 (`700` -> `[701, 702]`):
+        //    resumes at 64-token checkpoint 267, cuts back in place, and
+        //    classifies as ToolCallReformat.
+        let mut tool_drift = lineage[..278].to_vec();
+        tool_drift.extend_from_slice(&[701, 702, 902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_tool = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &tool_drift, &[], None, &decode)
+            .expect("tool drift acquire");
+        assert_eq!(acq_tool.reused, 267);
+        assert!(acq_tool.cut_back.is_some());
+        let div_tool = acq_tool.divergence.expect("tool divergence");
+        assert_eq!(div_tool.kind, DivergenceKind::ToolCallReformat);
+        assert_eq!(div_tool.exact_lcp, 278);
+        assert!(acq_tool.reused <= div_tool.safe_resume_limit);
+        assert!(decode_calls.load(Ordering::Relaxed) >= 2);
+        drop(acq_tool.session);
+
+        // Rebuild turn 1 lineage for pure BPE re-tokenization & semantic-edit tests.
+        serve_generating(&mut f, &p1, &reply1);
+
+        // 3. Pure BPE re-tokenization drift (`700` -> `[703, 704]`):
+        //    byte-identical decoded text -> RetokenizationDrift.
+        let mut bpe_drift = lineage[..278].to_vec();
+        bpe_drift.extend_from_slice(&[703, 704, 902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_bpe = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &bpe_drift, &[], None, &decode)
+            .expect("bpe drift acquire");
+        assert_eq!(acq_bpe.reused, 267);
+        assert!(acq_bpe.cut_back.is_some());
+        assert_eq!(
+            acq_bpe.divergence.map(|d| d.kind),
+            Some(DivergenceKind::RetokenizationDrift)
+        );
+        drop(acq_bpe.session);
+
+        // 4. Semantic edit (`700` -> `705`): classified as SemanticMismatch while
+        //    still strictly enforcing reused <= exact_lcp.
+        serve_generating(&mut f, &p1, &reply1);
+        let mut sem_edit = lineage[..278].to_vec();
+        sem_edit.extend_from_slice(&[705, 902, 901, 10, 11, 902, 901, 903, 904]);
+        let acq_sem = f
+            .store
+            .acquire_with_decoder(&f.ctx, &Model, &sem_edit, &[], None, &decode)
+            .expect("semantic edit acquire");
+        let div_sem = acq_sem.divergence.expect("semantic divergence");
+        assert_eq!(div_sem.kind, DivergenceKind::SemanticMismatch);
+        assert!(acq_sem.reused <= div_sem.safe_resume_limit);
+    }
 }

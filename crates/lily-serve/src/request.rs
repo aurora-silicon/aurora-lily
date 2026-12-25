@@ -36,6 +36,7 @@ use super::timings::{
     EvictionPhase, EvictionTimings, MemoryStats, NgramStats, PrefillParts,
     PrefillPhases, Speculation, Timings, TimingsEntry,
 };
+use super::transcript::DivergenceKind;
 use super::{
     Collected, Engine, Job, Sink, call_id, chunk, describe_reuse, error_json, now,
     print_kernel_profile, response_id, text_chunk, user_turn_opener,
@@ -55,6 +56,8 @@ pub(super) struct Facts {
     pub(super) reused: usize,
     /// How far the prompt agreed with any lineage the cache knew.
     pub(super) agreement: usize,
+    /// Prefix divergence classification when turn markers were active.
+    pub(super) divergence: Option<DivergenceKind>,
     /// The cache cut its session back in place, by this many tokens.
     pub(super) cut_back: Option<usize>,
     /// The cache forked its session from a lineage.
@@ -228,6 +231,17 @@ fn from_disk(from_disk: Option<Duration>) -> String {
         .unwrap_or_default()
 }
 
+fn describe_divergence(kind: Option<DivergenceKind>) -> &'static str {
+    match kind {
+        Some(DivergenceKind::RetokenizationDrift) => ", retokenization drift",
+        Some(DivergenceKind::ToolCallReformat) => ", tool-call reformat",
+        Some(DivergenceKind::AssistantBoundaryDrift) => ", assistant-boundary drift",
+        Some(DivergenceKind::ExactPrefix | DivergenceKind::SemanticMismatch) | None => {
+            ""
+        }
+    }
+}
+
 /// The log line of a request whose prefill `by` (the client or the
 /// shutdown) stopped at `at`; `store` is [`store_line`], `details`
 /// [`Timings::log_details`].
@@ -262,7 +276,7 @@ pub(super) fn answer_line(
     details: &str,
 ) -> String {
     format!(
-        "{}: {} prompt tokens ({} cached{}{}{}{}){}, {} generated, prefix {:.2}s, decode {:.2}s ({:.1} tok/s){}, finish={finish_reason}{}{}{}, {store}{details}",
+        "{}: {} prompt tokens ({} cached{}{}{}{}{}){}, {} generated, prefix {:.2}s, decode {:.2}s ({:.1} tok/s){}, finish={finish_reason}{}{}{}, {store}{details}",
         id,
         f.n,
         f.reused,
@@ -273,6 +287,7 @@ pub(super) fn answer_line(
         } else {
             String::new()
         },
+        describe_divergence(f.divergence),
         f.durable
             .map(|(b, secs)| format!(", durable prefix {b} written in {secs:.2}s"))
             .unwrap_or_default(),
@@ -643,17 +658,23 @@ impl<M: LanguageModel> Engine<M> {
         let vm_start = lily::stats::vm_counters();
         let started = Instant::now();
         // Sessions other requests hold are checked out: the store makes room
-        // among the others.
+        // among the others. Pass the tokenizer decoder so assistant-turn
+        // re-tokenization / tool-call JSON drift is classified without touching
+        // the decoder on exact prefix hits.
         self.sessions.set_in_flight_bytes(prefill.in_flight_bytes());
-        let acquired = self.sessions.acquire(
+        let tokenizer = generator.tokenizer();
+        let decode = |ids: &[u32]| tokenizer.decode(ids, false);
+        let acquired = self.sessions.acquire_with_decoder(
             &self.ctx,
             &self.model,
             &p.prompt,
             &images,
             p.cache_key.as_deref(),
+            &decode,
         )?;
         let session_secs = started.elapsed().as_secs_f64();
         let mut session = acquired.session;
+        let divergence_kind = acquired.divergence.map(|d| d.kind);
         sink.lineage = Some(session.lineage.id);
         self.board.admitted(session.lineage, n, session.bytes() as u64);
         self.publish();
@@ -847,6 +868,7 @@ impl<M: LanguageModel> Engine<M> {
                 n,
                 reused,
                 agreement,
+                divergence: divergence_kind,
                 cut_back: acquired.cut_back,
                 forked: acquired.forked,
                 from_disk: acquired.from_disk,
@@ -980,8 +1002,16 @@ impl<M: LanguageModel> Engine<M> {
                     .unwrap_or_else(|e| format!("<undecodable: {e}>"))
             };
             let window = 12;
+            let kind_note = match divergence_kind {
+                Some(DivergenceKind::RetokenizationDrift) => " (retokenization drift)",
+                Some(DivergenceKind::ToolCallReformat) => " (tool-call reformat)",
+                Some(DivergenceKind::AssistantBoundaryDrift) => {
+                    " (assistant-boundary drift)"
+                }
+                _ => "",
+            };
             eprintln!(
-                "divergence at {agreement}: prompt {:?} | {:?}, cached lineage continued {:?}",
+                "divergence{kind_note} at {agreement}: prompt {:?} | {:?}, cached lineage continued {:?}",
                 text(&p.prompt[agreement.saturating_sub(window)..agreement]),
                 text(&p.prompt[agreement..(agreement + window).min(n)]),
                 text(
@@ -1067,6 +1097,7 @@ impl<M: LanguageModel> Engine<M> {
             n,
             reused,
             agreement,
+            divergence: divergence_kind,
             cut_back: acquired.cut_back,
             forked: acquired.forked,
             from_disk: acquired.from_disk,

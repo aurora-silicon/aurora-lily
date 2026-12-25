@@ -56,7 +56,9 @@ use crate::engine::{
     VisionTower, checkpoint, rows, scheduling,
 };
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
-use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
+use crate::experts::expert_cache::{
+    BorrowBudget, ExpertBorrowStats, ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
+};
 use crate::experts::expert_store::GgufExpertStore;
 #[cfg(target_os = "linux")]
 use crate::gemma4::ane_prefill::{Gemma4AneLayerWeights, Gemma4AnePrefill};
@@ -1014,7 +1016,13 @@ impl Gemma4GraphDraft {
         )?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.o, &sc.heads, &sc.attn, 1)?;
-        crate::lora::apply_lora_qweight_sets(ctx, pass, &[(&l.o, &sc.attn)], &sc.heads, 1)?;
+        crate::lora::apply_lora_qweight_sets(
+            ctx,
+            pass,
+            &[(&l.o, &sc.attn)],
+            &sc.heads,
+            1,
+        )?;
         pass.memory_barrier()?;
         g4::post_attn(
             ctx,
@@ -1042,7 +1050,13 @@ impl Gemma4GraphDraft {
         g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, self.ff)?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.down, &sc.mid, &sc.f, 1)?;
-        crate::lora::apply_lora_qweight_sets(ctx, pass, &[(&l.down, &sc.f)], &sc.mid, 1)?;
+        crate::lora::apply_lora_qweight_sets(
+            ctx,
+            pass,
+            &[(&l.down, &sc.f)],
+            &sc.mid,
+            1,
+        )?;
         pass.memory_barrier()?;
         let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
         g4::ffn_out1(
@@ -1715,7 +1729,30 @@ impl Gemma4GraphExec {
                         )
                 },
             )?;
+            let target_ctx = options
+                .session_context
+                .map(|s| s.max_seq)
+                .unwrap_or(8192)
+                .clamp(4096, 16384);
+            let kv_reserved =
+                model.session_peak(capacity_cap(target_ctx), checkpoints) as u64;
+            let vision_reserved = match model.vision_tower() {
+                Some(VisionTower::Loaded { bytes, .. }) => {
+                    (bytes as u64).clamp(64 << 20, 256 << 20)
+                }
+                _ => 0,
+            };
+            let borrow_budget = BorrowBudget {
+                total_budget_bytes: model
+                    .memory_limit
+                    .unwrap_or(ctx.recommended_working_set() as u64),
+                fixed_resident_bytes: resident.saturating_add(PASS_ARENAS as u64),
+                kv_reserved_bytes: kv_reserved,
+                vision_reserved_bytes: vision_reserved,
+                safety_margin_bytes: 0,
+            };
             let cache = ExpertCacheBuilder::from_options(&gguf.path, options)
+                .with_borrow_budget(borrow_budget)
                 .build_fused(
                     ctx,
                     store,
@@ -2332,6 +2369,47 @@ impl Gemma4GraphExec {
         self.expert_cache.as_ref().map(ExpertCache::n_slots)
     }
 
+    /// Dynamic KV/vision borrow stats when the SSD expert cache is active.
+    #[allow(dead_code)]
+    pub(crate) fn expert_borrow_stats(&self) -> Option<ExpertBorrowStats> {
+        self.expert_cache.as_ref().and_then(ExpertCache::borrow_stats)
+    }
+
+    /// Notifies the active [`ExpertCache`] borrow manager BEFORE committing a
+    /// KV allocation for `capacity` tokens (zero cost when `expert_cache` is
+    /// `None`).
+    fn prepare_kv_for_capacity(&self, capacity: usize) -> Result<()> {
+        if let Some(cache) = &self.expert_cache {
+            let kv_bytes =
+                session_bytes_with_ring(&self.cfg, capacity, 0, self.swa_ring_slots);
+            cache.prepare_kv_bytes(kv_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Grows `state` capacity to at least `tokens`, deterministically
+    /// reclaiming any conflicting borrowed expert slots BEFORE KV growth on
+    /// low-RAM streaming loads.
+    fn ensure_state_capacity(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4GraphState,
+        tokens: usize,
+    ) -> Result<()> {
+        if tokens <= state.core.capacity() {
+            return Ok(());
+        }
+        if self.expert_cache.is_some() {
+            let max_cap = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
+            let mut target = state.core.capacity().max(1);
+            while target < tokens && target < max_cap {
+                target = (target * 2).min(max_cap);
+            }
+            self.prepare_kv_for_capacity(target.min(max_cap))?;
+        }
+        state.core.ensure_capacity(ctx, tokens)
+    }
+
     /// Whether a vision tower is loaded on a model that runs non-causal SWA
     /// attention across image spans (26B-A4B / 31B).
     pub(crate) fn has_non_causal_vision(&self) -> bool {
@@ -2472,12 +2550,9 @@ impl Gemma4GraphExec {
         capacity: usize,
     ) -> Result<Gemma4GraphState> {
         let max_capacity = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
-        Gemma4GraphState::new_from_plans(
-            ctx,
-            &self.state_plans(),
-            capacity.max(1).min(max_capacity),
-            max_capacity,
-        )
+        let cap = capacity.max(1).min(max_capacity);
+        self.prepare_kv_for_capacity(cap)?;
+        Gemma4GraphState::new_from_plans(ctx, &self.state_plans(), cap, max_capacity)
     }
 
     /// Allocates reusable scratch buffers sized for `capacity` tokens.
@@ -2938,7 +3013,7 @@ impl Gemma4GraphExec {
         ensure!(rows <= max_rows, "verify of {rows} rows exceeds {max_rows}");
         ensure!(state.spec.is_none(), "a verify pass is already pending");
         let pos0 = state.core.pos();
-        state.ensure_capacity(ctx, pos0 + rows)?;
+        self.ensure_state_capacity(ctx, state, pos0 + rows)?;
         check_tokens(&[pending], self.cfg.vocab)?;
         check_tokens(drafts, self.cfg.vocab)?;
         let mut tok_buf = [0u32; WIDE_VERIFY_ROWS];
@@ -3039,7 +3114,7 @@ impl Gemma4GraphExec {
     ) -> Result<Option<Vec<f32>>> {
         ensure!(!tokens.is_empty(), "empty Gemma 4 graph prefill");
         check_tokens(tokens, self.cfg.vocab)?;
-        state.ensure_capacity(ctx, state.core.pos() + tokens.len())?;
+        self.ensure_state_capacity(ctx, state, state.core.pos() + tokens.len())?;
         let n_chunks = tokens.len().div_ceil(self.prefill_rows);
         let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
@@ -3064,7 +3139,7 @@ impl Gemma4GraphExec {
         token: u32,
     ) -> Result<Vec<f32>> {
         check_tokens(&[token], self.cfg.vocab)?;
-        state.ensure_capacity(ctx, state.core.pos() + 1)?;
+        self.ensure_state_capacity(ctx, state, state.core.pos() + 1)?;
         let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
         sc.stage_tokens(core, &[token])?;
@@ -3288,7 +3363,7 @@ impl Gemma4GraphExec {
         );
         check_tokens(tokens, self.cfg.vocab)?;
         for st in states.iter_mut() {
-            st.ensure_capacity(ctx, st.core.pos() + 1)?;
+            self.ensure_state_capacity(ctx, st, st.core.pos() + 1)?;
         }
         let core = &batch_scratch.core;
         let sc = &batch_scratch.scratch;
@@ -3296,7 +3371,7 @@ impl Gemma4GraphExec {
         let mut stack = [ExecRun { state: &*states[0], offset: 0, len: 1 };
             scheduling::DEFAULT_MAX_BATCH];
         for (i, st) in states.iter().enumerate().skip(1) {
-            stack[i] = ExecRun { state: &**st, offset: i, len: 1 };
+            stack[i] = ExecRun { state: st, offset: i, len: 1 };
         }
         let exec_layout = ExecLayout {
             runs: ExecRuns::Slice(&stack[..n]),
@@ -4951,6 +5026,7 @@ impl Gemma4GraphExec {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_head(
         &self,
         ctx: &MetalContext,
@@ -4993,6 +5069,28 @@ impl Gemma4GraphExec {
         media: &[PreparedMedia],
         reused: usize,
     ) -> Result<Vec<(MediaSpan, Vec<f32>)>> {
+        struct VisionBorrowGuard<'a>(Option<&'a ExpertCache>);
+        impl Drop for VisionBorrowGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(cache) = self.0 {
+                    let _ = cache.prepare_vision_bytes(0);
+                }
+            }
+        }
+        let _vision_guard = if let Some(cache) = &self.expert_cache
+            && !media.is_empty()
+        {
+            let vision_bytes = match self.vision_tower() {
+                Some(VisionTower::Loaded { bytes, .. }) => {
+                    (bytes as u64).clamp(64 << 20, 256 << 20)
+                }
+                _ => 64 << 20,
+            };
+            cache.prepare_vision_bytes(vision_bytes)?;
+            VisionBorrowGuard(Some(cache))
+        } else {
+            VisionBorrowGuard(None)
+        };
         self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused)
     }
 
@@ -5188,7 +5286,7 @@ impl Gemma4GraphExec {
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(!tokens.is_empty(), "empty prefill");
-        state.ensure_capacity(ctx, state.core.pos() + tokens.len())?;
+        self.ensure_state_capacity(ctx, state, state.core.pos() + tokens.len())?;
         self.prefill_with_media(
             ctx,
             state,
@@ -5329,6 +5427,16 @@ impl Gemma4GraphState {
         ctx: &MetalContext,
         tokens: usize,
     ) -> Result<()> {
+        if tokens > self.core.capacity()
+            && crate::experts::expert_cache::has_active_borrow()
+        {
+            let cur_cap = self.core.capacity().max(1);
+            let cur_bytes = self.core.bytes() as u64;
+            let scale = tokens.div_ceil(cur_cap) as u64;
+            let _ = crate::experts::expert_cache::prepare_active_kv_bytes(
+                cur_bytes.saturating_mul(scale.max(1)),
+            )?;
+        }
         self.core.ensure_capacity(ctx, tokens)
     }
 
@@ -5409,6 +5517,14 @@ struct MoeScratch {
     n2h: Tensor,
     emid_h: Tensor,
     moe_group: g4::MoeGroupScratch,
+}
+
+impl Drop for Gemma4GraphState {
+    fn drop(&mut self) {
+        if crate::experts::expert_cache::has_active_borrow() {
+            let _ = crate::experts::expert_cache::prepare_active_kv_bytes(0);
+        }
+    }
 }
 
 struct PleScratch {

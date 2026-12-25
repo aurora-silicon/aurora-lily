@@ -918,3 +918,98 @@ fn spec_controller_plain_policy_reports_plain_step_without_fabricating_drafter()
     );
     assert_eq!(ctrl.active_source(), ProposalSource::None);
 }
+
+#[test]
+fn spec_controller_plan_into_reuses_buffer_and_handles_plain_step_and_gating_sync() {
+    let policy =
+        DraftPolicy::DFlash2 { max_drafts: 7, gated: true, tree_enabled: false };
+    let mut ctrl = SpecController::new(policy, true, true, true, false);
+    let block: Vec<u32> = (2000..2064).collect();
+    let mut hist = block.clone();
+    hist.push(7777);
+    hist.extend_from_slice(&block[..20]);
+    ctrl.ingest(&hist);
+
+    // Pre-size proposal buffer; every step must reuse the same allocation.
+    let mut buf = Vec::with_capacity(64);
+    let ptr_before = buf.as_ptr();
+    let cap_before = buf.capacity();
+
+    let p1 =
+        ctrl.plan_next_proposals_into(&[1, 2, 3], false, 128, 63, true, true, &mut buf);
+    assert_eq!(p1, PlannedProposals::UseProposals(ProposalSource::ContextCopy));
+    assert_eq!(buf.as_ptr(), ptr_before);
+    assert_eq!(buf.capacity(), cap_before);
+
+    // Sync self_gating -> adaptive (simulating DFlash2 -> MTP hybrid switch).
+    ctrl.sync_self_gating(true, false, 7, false);
+    assert_eq!(ctrl.active_neural_drafter(), Some(DrafterKind::Mtp));
+    assert!(!ctrl.is_self_gating());
+    assert_eq!(ctrl.adaptive().depth(), 3);
+
+    let p2 = ctrl.plan_next_proposals_into(
+        &[10, 20, 30],
+        false,
+        128,
+        0,
+        true,
+        false,
+        &mut buf,
+    );
+    assert_eq!(
+        p2,
+        PlannedProposals::UseProposals(ProposalSource::Neural(DrafterKind::Mtp))
+    );
+    assert_eq!(buf, [10, 20, 30]);
+    assert_eq!(buf.as_ptr(), ptr_before);
+    assert_eq!(buf.capacity(), cap_before);
+
+    // Plain-step probing (proposed == 0) must advance observe_plain cleanly.
+    let plain_policy = DraftPolicy::Mtp {
+        max_drafts: 2,
+        gated: false,
+        narrow_head: false,
+        serial_ramp: false,
+    };
+    let mut plain_ctrl = SpecController::new(plain_policy, false, false, true, true);
+    // Drive adaptive depth down to 0 via slow, zero-acceptance drafting steps.
+    for s in 0..40 {
+        let k = plain_ctrl.next_verify_draft_budget(128, false);
+        let ms = match k {
+            0 => 10.0,
+            1 => 25.0,
+            _ => 40.0,
+        };
+        let src = if k == 0 {
+            ProposalSource::None
+        } else {
+            ProposalSource::Neural(DrafterKind::Mtp)
+        };
+        let _ = plain_ctrl.observe_verify(100 + s, src, k, 0, ms, false);
+    }
+    // Verify we reached depth 0 and that observing plain steps eventually triggers a probe.
+    let mut saw_zero = plain_ctrl.adaptive().depth() == 0;
+    let mut probed_back = false;
+    for s in 0..80 {
+        let k = plain_ctrl.next_verify_draft_budget(128, false);
+        if k == 0 {
+            saw_zero = true;
+            let _ = plain_ctrl.observe_verify(
+                200 + s,
+                ProposalSource::None,
+                0,
+                0,
+                10.0,
+                false,
+            );
+        } else if saw_zero {
+            probed_back = true;
+            break;
+        }
+    }
+    assert!(saw_zero, "expected adaptive controller to enter plain-step mode");
+    assert!(
+        probed_back,
+        "expected observe_verify(proposed=0) to drive plain-step probe"
+    );
+}

@@ -2534,7 +2534,23 @@ impl Qwen4ExpGraphExec {
                     trunk_exps as f64 / GB,
                 );
                 let builder =
-                    ExpertCacheBuilder::new(&gguf.path, expert_usage, expert_usage_out);
+                    ExpertCacheBuilder::new(&gguf.path, expert_usage, expert_usage_out)
+                        .with_borrow_budget(
+                            crate::experts::expert_cache::BorrowBudget {
+                                total_budget_bytes: effective_limit
+                                    .unwrap_or(actual_target),
+                                fixed_resident_bytes: ane_budget
+                                    .resident_bytes
+                                    .saturating_add(ane_budget.scratch_reserve),
+                                kv_reserved_bytes: plan_session,
+                                vision_reserved_bytes: if vision_bytes > 0 {
+                                    vision_bytes.clamp(64 << 20, 256 << 20)
+                                } else {
+                                    0
+                                },
+                                safety_margin_bytes: 0,
+                            },
+                        );
                 let cache = builder.build(
                     store,
                     effective_limit,
@@ -3192,26 +3208,12 @@ impl Qwen4ExpGraphExec {
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
-                let live = LiveUsage::new(&ranking, n_slots, cfg.num_experts_per_tok)
-                    .with_half_life(Some(half_life));
                 ensure!(
                     n_slots >= 2 * e,
                     "an expert cache needs at least {} slots (two layers' worth), got {n_slots}",
                     2 * e
                 );
-                let lru_share_env = std::env::var("LILY_EXPERT_LRU_SHARE")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok());
-                let lru_share = native_lru_share(
-                    lru_share_env,
-                    ranking.is_uniform(),
-                    n_slots,
-                    num_layers,
-                    e,
-                );
-                let policy =
-                    SlotPolicy::new(n_slots, num_layers, e, &ranking, lru_share)?;
-                let pinned_slots = policy.pinned();
+                let before_slab = ctx.current_allocated() as u64;
                 let mut cache = ExpertCache::new(
                     ctx,
                     n_slots,
@@ -3221,6 +3223,39 @@ impl Qwen4ExpGraphExec {
                     h,
                     cfg.quantization,
                 )?;
+                let borrow_init = cache.plan_affine_borrow(
+                    crate::experts::expert_cache::BorrowBudget {
+                        total_budget_bytes: options
+                            .memory_limit
+                            .or(machine_memory)
+                            .unwrap_or(working_set),
+                        fixed_resident_bytes: before_slab,
+                        kv_reserved_bytes: session.max(fit_session),
+                        vision_reserved_bytes: if load_vision { 128 << 20 } else { 0 },
+                        safety_margin_bytes: 0,
+                    },
+                );
+                let init_slots =
+                    borrow_init.as_ref().map_or(n_slots, |init| init.plan.base_slots);
+                if let Some(init) = borrow_init {
+                    cache = cache.with_borrow_init(init)?;
+                }
+                let live =
+                    LiveUsage::new(&ranking, init_slots, cfg.num_experts_per_tok)
+                        .with_half_life(Some(half_life));
+                let lru_share_env = std::env::var("LILY_EXPERT_LRU_SHARE")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok());
+                let lru_share = native_lru_share(
+                    lru_share_env,
+                    ranking.is_uniform(),
+                    init_slots,
+                    num_layers,
+                    e,
+                );
+                let policy =
+                    SlotPolicy::new(init_slots, num_layers, e, &ranking, lru_share)?;
+                let pinned_slots = policy.pinned();
                 eprintln!(
                     "expert cache: {n_slots} slots for {} experts, usage {}, live promotion {}, usage half-life {}, persisted to {}",
                     num_layers * e,
@@ -3779,6 +3814,42 @@ impl Qwen4ExpGraphExec {
         self.context_cap = context;
         self.acquire_reserve = Some(peak(self, context)?);
         Ok(context)
+    }
+
+    /// Live [`crate::experts::expert_cache::ExpertBorrowStats`] when streaming
+    /// experts with dynamic KV/vision borrowing enabled (`None` on resident
+    /// loads).
+    #[allow(dead_code)]
+    pub(crate) fn expert_borrow_stats(
+        &self,
+    ) -> Option<crate::experts::expert_cache::ExpertBorrowStats> {
+        self.expert_cache.as_ref().and_then(ExpertCache::borrow_stats)
+    }
+
+    /// Reclaims borrowed expert slots BEFORE KV growth or expands into freed KV
+    /// headroom on low-RAM streaming loads (no-op on resident loads).
+    #[allow(dead_code)]
+    pub(crate) fn prepare_kv_bytes(
+        &self,
+        new_kv_active: u64,
+    ) -> Result<crate::experts::expert_cache::BorrowDelta> {
+        match &self.expert_cache {
+            Some(cache) => cache.prepare_kv_bytes(new_kv_active),
+            None => Ok(crate::experts::expert_cache::BorrowDelta::default()),
+        }
+    }
+
+    /// Reclaims borrowed expert slots BEFORE a vision pass or re-expands when
+    /// vision finishes on low-RAM streaming loads (no-op on resident loads).
+    #[allow(dead_code)]
+    pub(crate) fn prepare_vision_bytes(
+        &self,
+        new_vision_active: u64,
+    ) -> Result<crate::experts::expert_cache::BorrowDelta> {
+        match &self.expert_cache {
+            Some(cache) => cache.prepare_vision_bytes(new_vision_active),
+            None => Ok(crate::experts::expert_cache::BorrowDelta::default()),
+        }
     }
 }
 

@@ -34,14 +34,14 @@
 //! experts by what this machine ran. `LILY_EXPERT_ADAPT=0` keeps the
 //! counts but never promotes.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, ensure};
@@ -251,6 +251,125 @@ impl ExpertBorrowManager {
     }
 }
 
+/// Memory budget inputs for configuring dynamic [`ExpertBorrowManager`]
+/// headroom on an active [`ExpertCache`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BorrowBudget {
+    pub total_budget_bytes: u64,
+    pub fixed_resident_bytes: u64,
+    pub kv_reserved_bytes: u64,
+    pub vision_reserved_bytes: u64,
+    pub safety_margin_bytes: u64,
+}
+
+/// Validated dynamic borrow initialization attached to an [`ExpertCache`]
+/// before its worker thread starts.
+pub(crate) struct BorrowInit {
+    pub bucket: usize,
+    pub pool: IdleMemoryPool,
+    pub plan: BorrowPlan,
+}
+
+enum BorrowControl {
+    Expand,
+    PrepareKv { new_kv_active: u64, busy_from: Option<u64> },
+    PrepareVision { new_vision_active: u64, busy_from: Option<u64> },
+    Stats,
+}
+
+enum BorrowReply {
+    Delta(BorrowDelta),
+    Stats(Option<ExpertBorrowStats>),
+}
+
+struct ControlRequest {
+    op: BorrowControl,
+    reply: std::sync::mpsc::SyncSender<Result<BorrowReply>>,
+}
+
+thread_local! {
+    /// Active thread-local borrow service for the single-instance low-RAM
+    /// [`ExpertCache`], registered ONLY when an `ExpertCache` attaches an
+    /// [`ExpertBorrowManager`] and cleared automatically on [`ExpertCache::drop`].
+    /// Resident models (where `expert_cache` is `None`) never touch this slot.
+    static ACTIVE_BORROW: RefCell<Option<Weak<Service>>> = const { RefCell::new(None) };
+}
+
+fn register_active_borrow(service: &Arc<Service>) {
+    ACTIVE_BORROW.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::downgrade(service));
+    });
+}
+
+fn unregister_active_borrow(service: &Arc<Service>) {
+    ACTIVE_BORROW.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, service))
+        {
+            *guard = None;
+        }
+    });
+}
+
+fn active_borrow_service() -> Option<Arc<Service>> {
+    ACTIVE_BORROW.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+}
+
+/// Returns whether a live low-RAM [`ExpertCache`] with dynamic borrowing is
+/// registered on the current thread (fast single TLS check; always `false`
+/// on resident models).
+pub(crate) fn has_active_borrow() -> bool {
+    ACTIVE_BORROW.with(|slot| slot.borrow().is_some())
+}
+
+/// Notifies the active thread-local [`ExpertCache`] borrow manager before a
+/// KV cache resize commits `new_kv_active` bytes. Returns `Ok(None)` with zero
+/// synchronization when no borrow-enabled `ExpertCache` is active.
+pub(crate) fn prepare_active_kv_bytes(
+    new_kv_active: u64,
+) -> Result<Option<BorrowDelta>> {
+    let Some(service) = active_borrow_service() else {
+        return Ok(None);
+    };
+    match service
+        .send_control(BorrowControl::PrepareKv { new_kv_active, busy_from: None })?
+    {
+        BorrowReply::Delta(delta) => Ok(Some(delta)),
+        BorrowReply::Stats(_) => Ok(None),
+    }
+}
+
+/// Notifies the active thread-local [`ExpertCache`] borrow manager before or
+/// after a vision pass needing `new_vision_active` bytes.
+#[allow(dead_code)]
+pub(crate) fn prepare_active_vision_bytes(
+    new_vision_active: u64,
+) -> Result<Option<BorrowDelta>> {
+    let Some(service) = active_borrow_service() else {
+        return Ok(None);
+    };
+    match service.send_control(BorrowControl::PrepareVision {
+        new_vision_active,
+        busy_from: None,
+    })? {
+        BorrowReply::Delta(delta) => Ok(Some(delta)),
+        BorrowReply::Stats(_) => Ok(None),
+    }
+}
+
+/// Snapshot of the active thread-local [`ExpertBorrowManager`] stats, if any.
+#[allow(dead_code)]
+pub(crate) fn active_borrow_stats() -> Option<ExpertBorrowStats> {
+    let service = active_borrow_service()?;
+    match service.send_control(BorrowControl::Stats).ok()? {
+        BorrowReply::Stats(stats) => stats,
+        BorrowReply::Delta(_) => None,
+    }
+}
+
 /// The slot-table entry of an expert that is not resident.
 pub const NONE: u32 = u32::MAX;
 
@@ -270,6 +389,10 @@ struct Request {
 struct Service {
     requests: Mutex<VecDeque<Request>>,
     wake: Condvar,
+    /// Synchronous dynamic-borrow control request processed by the worker
+    /// thread while the GPU is at rest between passes.
+    control: Mutex<Option<ControlRequest>>,
+    has_control: AtomicBool,
     /// Sequence ranges (inclusive) of passes that were encoded but will
     /// never run (`QueuedRequests`), for the request the thread may already
     /// hold; queued ones are removed at cancellation. Pruned as served.
@@ -308,6 +431,35 @@ impl Service {
         let mut cancelled = self.cancelled.lock().unwrap_or_else(|e| e.into_inner());
         cancelled.retain(|&(_, to)| to >= seq);
         cancelled.iter().any(|&(from, to)| from <= seq && seq <= to)
+    }
+
+    /// Dispatches a synchronous borrow-control operation to the worker thread
+    /// so `SlotPolicy`, `LiveUsage`, and GPU `slot_of` tables remain strictly
+    /// single-owner with zero locking on the per-layer hot path.
+    fn send_control(&self, op: BorrowControl) -> Result<BorrowReply> {
+        let default_reply = |op: &BorrowControl| match op {
+            BorrowControl::Stats => BorrowReply::Stats(None),
+            _ => BorrowReply::Delta(BorrowDelta::default()),
+        };
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(default_reply(&op));
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let fallback = default_reply(&op);
+        {
+            let _queue = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(fallback);
+            }
+            *self.control.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(ControlRequest { op, reply: tx });
+            self.has_control.store(true, Ordering::Release);
+        }
+        self.wake.notify_one();
+        match rx.recv() {
+            Ok(res) => res,
+            Err(_) => Ok(fallback),
+        }
     }
 }
 
@@ -560,6 +712,11 @@ pub struct ExpertCache {
     worker: Option<JoinHandle<UsageRanking>>,
     /// Where the live usage is persisted (`None`: not persisted).
     usage_out: Option<PathBuf>,
+    /// Optional dynamic KV/vision borrow configuration consumed when the
+    /// service thread starts.
+    pending_borrow: Option<BorrowInit>,
+    /// True while a live [`ExpertBorrowManager`] is active in the worker.
+    borrow_active: bool,
 }
 
 /// GGUF placement and startup are independent of the projection layout.
@@ -569,6 +726,7 @@ pub(crate) struct ExpertCacheBuilder<'a> {
     checkpoint: &'a Path,
     usage: Option<PathBuf>,
     usage_out: Option<PathBuf>,
+    borrow_budget: Option<BorrowBudget>,
 }
 
 impl<'a> ExpertCacheBuilder<'a> {
@@ -580,7 +738,7 @@ impl<'a> ExpertCacheBuilder<'a> {
     ) -> Self {
         let usage_out =
             std::env::var_os("LILY_EXPERT_USAGE_OUT").map(PathBuf::from).or(usage_out);
-        Self { checkpoint, usage, usage_out }
+        Self { checkpoint, usage, usage_out, borrow_budget: None }
     }
 
     pub(crate) fn from_options(path: &'a Path, options: &LoadOptions) -> Self {
@@ -588,6 +746,13 @@ impl<'a> ExpertCacheBuilder<'a> {
             .map(PathBuf::from)
             .or_else(|| options.expert_usage.clone());
         Self::new(path, usage, options.expert_usage_out.clone())
+    }
+
+    /// Enables dynamic idle KV/vision borrowing on the built [`ExpertCache`]
+    /// when sufficient slot headroom exists within the allocated slab.
+    pub(crate) fn with_borrow_budget(mut self, budget: BorrowBudget) -> Self {
+        self.borrow_budget = Some(budget);
+        self
     }
 
     /// A saved ranking takes precedence over the shipped file. An explicit
@@ -646,6 +811,11 @@ impl<'a> ExpertCacheBuilder<'a> {
             .ok()
             .and_then(|v| v.parse::<f64>().ok());
         let mut cache = allocate(&store)?;
+        if let Some(budget) = self.borrow_budget
+            && let Some(init) = cache.plan_gguf_borrow(budget)
+        {
+            cache = cache.with_borrow_init(init)?;
+        }
         cache.fill_and_serve_gguf(
             store,
             &ranking,
@@ -693,6 +863,8 @@ fn new_link(ctx: &MetalContext) -> Result<Rc<ExpertCacheLink>> {
         service: Arc::new(Service {
             requests: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
+            control: Mutex::new(None),
+            has_control: AtomicBool::new(false),
             cancelled: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             lookups: AtomicU64::new(0),
@@ -765,6 +937,8 @@ impl ExpertCache {
             link,
             worker: None,
             usage_out: None,
+            pending_borrow: None,
+            borrow_active: false,
         })
     }
 
@@ -828,6 +1002,8 @@ impl ExpertCache {
             link,
             worker: None,
             usage_out: None,
+            pending_borrow: None,
+            borrow_active: false,
         })
     }
 
@@ -841,6 +1017,149 @@ impl ExpertCache {
 
     pub fn experts(&self) -> usize {
         self.experts
+    }
+
+    /// Computes a safe [`BorrowInit`] for an affine [`ExpertCache`], strictly
+    /// bounded by the allocated GPU slab capacity (`max_total_slots <= n_slots`)
+    /// so borrowed slot indices can never exceed the backing GPU buffer.
+    pub(crate) fn plan_affine_borrow(
+        &self,
+        budget: BorrowBudget,
+    ) -> Option<BorrowInit> {
+        let CacheSlab::Affine(_) = &self.slab else {
+            return None;
+        };
+        let slot_bytes: u64 = self.region_lens().iter().map(|&n| n as u64).sum();
+        let min_base = (2 * self.experts).max(1);
+        plan_single_slab_borrow(0, self.n_slots, min_base, slot_bytes, 0, budget)
+    }
+
+    /// Computes a safe [`BorrowInit`] for the primary (largest) bucket of a
+    /// GGUF [`ExpertCache`], strictly bounded by that bucket's allocated GPU
+    /// slab capacity so borrowed slot indices can never exceed the GPU buffer.
+    pub(crate) fn plan_gguf_borrow(&self, budget: BorrowBudget) -> Option<BorrowInit> {
+        let CacheSlab::Gguf { buckets, .. } = &self.slab else {
+            return None;
+        };
+        let (b_idx, primary) = buckets.iter().enumerate().max_by_key(|(_, b)| {
+            let sb: usize = b.region_lens.iter().sum();
+            b.n_slots.saturating_mul(sb)
+        })?;
+        let slot_bytes: u64 = primary.region_lens.iter().map(|&n| n as u64).sum();
+        let other_buckets_bytes: u64 = buckets
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != b_idx)
+            .map(|(_, b)| {
+                let sb: u64 = b.region_lens.iter().map(|&n| n as u64).sum();
+                (b.n_slots as u64).saturating_mul(sb)
+            })
+            .sum();
+        // Keep at least one full layer's worth + 1 slot as the permanent base
+        // floor so a full prefill layer never hits `Lookup::Full`.
+        let min_base = self.experts.saturating_add(1).max(1);
+        plan_single_slab_borrow(
+            b_idx,
+            primary.n_slots,
+            min_base,
+            slot_bytes,
+            other_buckets_bytes,
+            budget,
+        )
+    }
+
+    /// Attaches a validated dynamic [`BorrowInit`] before starting the cache's
+    /// service thread. Fails if `plan.max_total_slots` exceeds the allocated
+    /// GPU slab capacity.
+    pub(crate) fn with_borrow_init(mut self, init: BorrowInit) -> Result<Self> {
+        ensure!(
+            self.worker.is_none(),
+            "cannot attach ExpertBorrowManager after the expert cache started"
+        );
+        let slab_slots = match &self.slab {
+            CacheSlab::Affine(_) => {
+                ensure!(init.bucket == 0, "affine cache has only bucket 0");
+                self.n_slots
+            }
+            CacheSlab::Gguf { buckets, .. } => {
+                ensure!(
+                    init.bucket < buckets.len(),
+                    "borrow bucket {} out of range ({})",
+                    init.bucket,
+                    buckets.len()
+                );
+                buckets[init.bucket].n_slots
+            }
+        };
+        ensure!(
+            init.plan.base_slots >= 1 && init.plan.base_slots <= slab_slots,
+            "borrow base_slots {} out of range 1..={slab_slots}",
+            init.plan.base_slots
+        );
+        ensure!(
+            init.plan.max_total_slots <= slab_slots,
+            "borrow max_total_slots {} exceeds allocated GPU slab capacity {slab_slots}",
+            init.plan.max_total_slots
+        );
+        self.pending_borrow = Some(init);
+        Ok(self)
+    }
+
+    /// Expands borrowed slots into any currently idle KV/vision headroom.
+    /// Returns a zero delta when borrowing is not active on this cache.
+    pub fn expand_into_idle(&self) -> Result<BorrowDelta> {
+        if !self.borrow_active {
+            return Ok(BorrowDelta::default());
+        }
+        match self.link.service.send_control(BorrowControl::Expand)? {
+            BorrowReply::Delta(delta) => Ok(delta),
+            BorrowReply::Stats(_) => Ok(BorrowDelta::default()),
+        }
+    }
+
+    /// Deterministically reclaims conflicting borrowed expert slots (clearing
+    /// their GPU slot-table entries to [`NONE`]) BEFORE committing a KV cache
+    /// resize to `new_kv_active`, or re-expands when KV shrinks.
+    pub fn prepare_kv_bytes(&self, new_kv_active: u64) -> Result<BorrowDelta> {
+        if !self.borrow_active {
+            return Ok(BorrowDelta::default());
+        }
+        match self
+            .link
+            .service
+            .send_control(BorrowControl::PrepareKv { new_kv_active, busy_from: None })?
+        {
+            BorrowReply::Delta(delta) => Ok(delta),
+            BorrowReply::Stats(_) => Ok(BorrowDelta::default()),
+        }
+    }
+
+    /// Deterministically reclaims conflicting borrowed expert slots BEFORE a
+    /// vision pass needing `new_vision_active` bytes, or re-expands when
+    /// `new_vision_active` drops back to `0`.
+    pub fn prepare_vision_bytes(&self, new_vision_active: u64) -> Result<BorrowDelta> {
+        if !self.borrow_active {
+            return Ok(BorrowDelta::default());
+        }
+        match self.link.service.send_control(BorrowControl::PrepareVision {
+            new_vision_active,
+            busy_from: None,
+        })? {
+            BorrowReply::Delta(delta) => Ok(delta),
+            BorrowReply::Stats(_) => Ok(BorrowDelta::default()),
+        }
+    }
+
+    /// Live snapshot of [`ExpertBorrowManager`] accounting, or `None` when
+    /// dynamic borrowing is inactive.
+    pub fn borrow_stats(&self) -> Option<ExpertBorrowStats> {
+        if !self.borrow_active {
+            return None;
+        }
+        match self.link.service.send_control(BorrowControl::Stats).ok()? {
+            BorrowReply::Stats(stats) => stats,
+            BorrowReply::Delta(_) => None,
+        }
     }
 
     /// The GPU addresses of the buffers the cache allocated (the slab
@@ -1007,13 +1326,35 @@ impl ExpertCache {
         prefetch: Option<PrefetchSetup>,
     ) -> Result<()> {
         ensure!(self.worker.is_none(), "the expert cache is already being served");
+        let pending_borrow = self.pending_borrow.take();
+        let expected_policy_slots =
+            pending_borrow.as_ref().map_or(self.n_slots, |b| b.plan.base_slots);
         ensure!(
-            policy.n_slots() == self.n_slots
+            policy.n_slots() == expected_policy_slots
                 && store.layers() == self.slot_of.len()
                 && store.experts() == self.experts
                 && store.region_lens() == self.region_lens(),
             "expert store, policy and slab disagree on the layout"
         );
+        let borrow_mgr = match pending_borrow {
+            Some(init) => {
+                let mut mgr = ExpertBorrowManager::new(init.pool, init.plan);
+                let delta = mgr.expand_into_idle(&mut policy, &mut usage)?;
+                eprintln!(
+                    "expert cache borrow: {} base + {} borrowed = {} active slots ({:.1} MiB from idle KV/vision)",
+                    init.plan.base_slots,
+                    delta.slots_delta,
+                    policy.n_slots(),
+                    delta.bytes_delta as f64 / (1u64 << 20) as f64,
+                );
+                Some(mgr)
+            }
+            None => None,
+        };
+        if borrow_mgr.is_some() {
+            register_active_borrow(&self.link.service);
+            self.borrow_active = true;
+        }
         let slab = self.pointers()?;
         let tables: Vec<usize> =
             self.slot_of.iter().map(|t| t.contents_ptr() as usize).collect();
@@ -1069,6 +1410,7 @@ impl ExpertCache {
                         prefetcher,
                         &mut policy,
                         &mut usage,
+                        borrow_mgr,
                         adapt,
                         usage_out.as_deref(),
                         slab,
@@ -1118,6 +1460,8 @@ impl ExpertCache {
         let tables: Vec<usize> =
             self.slot_of.iter().map(|t| t.contents_ptr() as usize).collect();
 
+        let mut pending_borrow = self.pending_borrow.take();
+        let mut borrow_mgr: Option<(usize, ExpertBorrowManager)> = None;
         let mut runtimes = Vec::with_capacity(buckets.len());
         let mut initial_entries: Vec<(usize, u32, usize, usize)> = Vec::new();
         let mut total_pinned = 0usize;
@@ -1129,23 +1473,38 @@ impl ExpertCache {
                 experts,
                 counts: sub_counts,
             };
+            let bucket_borrow = pending_borrow.take_if(|b| b.bucket == b_idx);
+            let init_slots =
+                bucket_borrow.as_ref().map_or(bucket.n_slots, |b| b.plan.base_slots);
             let lru_share = gguf_bucket_lru_share(
                 lru_share_req,
                 experts,
-                bucket.n_slots,
+                init_slots,
                 bucket.layers.len(),
                 sub_ranking.is_uniform(),
             );
-            let policy = SlotPolicy::new(
-                bucket.n_slots,
+            let mut policy = SlotPolicy::new(
+                init_slots,
                 bucket.layers.len(),
                 experts,
                 &sub_ranking,
                 lru_share,
             )?;
             total_pinned += policy.pinned();
-            let usage = LiveUsage::new(&sub_ranking, bucket.n_slots, top_k)
+            let mut usage = LiveUsage::new(&sub_ranking, init_slots, top_k)
                 .with_half_life(Some(half_life));
+            if let Some(init) = bucket_borrow {
+                let mut mgr = ExpertBorrowManager::new(init.pool, init.plan);
+                let delta = mgr.expand_into_idle(&mut policy, &mut usage)?;
+                eprintln!(
+                    "expert cache borrow (GGUF bucket {b_idx}): {} base + {} borrowed = {} active slots ({:.1} MiB from idle KV/vision)",
+                    init.plan.base_slots,
+                    delta.slots_delta,
+                    policy.n_slots(),
+                    delta.bytes_delta as f64 / (1u64 << 20) as f64,
+                );
+                borrow_mgr = Some((b_idx, mgr));
+            }
             for (slot, local_l, expert) in policy.initial_fill() {
                 initial_entries.push((b_idx, slot, bucket.layers[local_l], expert));
             }
@@ -1155,6 +1514,10 @@ impl ExpertCache {
                 slab: bucket.pointers(),
                 layers: bucket.layers.clone(),
             });
+        }
+        if borrow_mgr.is_some() {
+            register_active_borrow(&self.link.service);
+            self.borrow_active = true;
         }
         let slab_ptrs: Vec<GgufSlabPointers> =
             runtimes.iter().map(|r| r.slab).collect();
@@ -1191,6 +1554,7 @@ impl ExpertCache {
                         pool,
                         &store,
                         &mut runtimes,
+                        borrow_mgr,
                         &layer_bucket,
                         total_layers,
                         adapt,
@@ -1205,6 +1569,90 @@ impl ExpertCache {
                 },
             )?);
         Ok(())
+    }
+}
+
+/// Computes a single-slab [`BorrowInit`] strictly bounded by `slab_slots`
+/// (the allocated GPU slab capacity) and keeping at least `min_base` permanent
+/// slots so prefill sweeps never exhaust the LRU region.
+fn plan_single_slab_borrow(
+    bucket: usize,
+    slab_slots: usize,
+    min_base: usize,
+    slot_bytes: u64,
+    other_buckets_bytes: u64,
+    budget: BorrowBudget,
+) -> Option<BorrowInit> {
+    if slot_bytes == 0 || slab_slots <= min_base {
+        return None;
+    }
+    let idle_reserve =
+        budget.kv_reserved_bytes.saturating_add(budget.vision_reserved_bytes);
+    if idle_reserve < slot_bytes {
+        return None;
+    }
+    let max_borrow_slots = (idle_reserve / slot_bytes) as usize;
+    let borrow_slots = max_borrow_slots.min(slab_slots.saturating_sub(min_base));
+    if borrow_slots == 0 {
+        return None;
+    }
+    let base_slots = slab_slots - borrow_slots;
+    let plan = BorrowPlan::new(base_slots, slab_slots, slot_bytes).ok()?;
+    let base_slab_bytes = plan.bytes_for_slots(base_slots);
+    let fixed = budget.fixed_resident_bytes.saturating_add(other_buckets_bytes);
+    let min_total = fixed
+        .saturating_add(base_slab_bytes)
+        .saturating_add(budget.kv_reserved_bytes)
+        .saturating_add(budget.vision_reserved_bytes)
+        .saturating_add(budget.safety_margin_bytes);
+    let pool = IdleMemoryPool::new(
+        budget.total_budget_bytes.max(min_total),
+        fixed,
+        base_slab_bytes,
+        budget.kv_reserved_bytes,
+        budget.vision_reserved_bytes,
+        budget.safety_margin_bytes,
+    )
+    .ok()?;
+    Some(BorrowInit { bucket, pool, plan })
+}
+
+fn execute_borrow_control(
+    op: BorrowControl,
+    borrow_mgr: Option<&mut ExpertBorrowManager>,
+    policy: &mut SlotPolicy,
+    usage: &mut LiveUsage,
+    mut clear_table: impl FnMut(usize, usize),
+) -> Result<BorrowReply> {
+    let Some(mgr) = borrow_mgr else {
+        return Ok(match op {
+            BorrowControl::Stats => BorrowReply::Stats(None),
+            _ => BorrowReply::Delta(BorrowDelta::default()),
+        });
+    };
+    match op {
+        BorrowControl::Expand => {
+            Ok(BorrowReply::Delta(mgr.expand_into_idle(policy, usage)?))
+        }
+        BorrowControl::PrepareKv { new_kv_active, busy_from } => {
+            Ok(BorrowReply::Delta(mgr.prepare_kv_bytes(
+                new_kv_active,
+                policy,
+                usage,
+                busy_from,
+                &mut clear_table,
+            )?))
+        }
+        BorrowControl::PrepareVision { new_vision_active, busy_from } => {
+            Ok(BorrowReply::Delta(mgr.prepare_vision_bytes(
+                new_vision_active,
+                policy,
+                usage,
+                busy_from,
+                &mut clear_table,
+            )?))
+        }
+        BorrowControl::Stats => Ok(BorrowReply::Stats(Some(mgr.stats(policy)))),
     }
 }
 
@@ -1485,6 +1933,10 @@ fn persist(usage: &LiveUsage, path: &std::path::Path) {
 
 impl Drop for ExpertCache {
     fn drop(&mut self) {
+        if self.borrow_active {
+            unregister_active_borrow(&self.link.service);
+            self.borrow_active = false;
+        }
         let stats = self.link.stats();
         if stats.lookups > 0 {
             eprintln!(
@@ -1500,6 +1952,14 @@ impl Drop for ExpertCache {
             let _queue =
                 self.link.service.requests.lock().unwrap_or_else(|e| e.into_inner());
             self.link.service.stop.store(true, Ordering::Release);
+            let _ = self
+                .link
+                .service
+                .control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            self.link.service.has_control.store(false, Ordering::Release);
         }
         self.link.service.wake.notify_all();
         if let Some(worker) = self.worker.take()
@@ -1983,6 +2443,7 @@ fn serve(
     mut prefetcher: Option<Prefetcher>,
     policy: &mut SlotPolicy,
     usage: &mut LiveUsage,
+    mut borrow_mgr: Option<ExpertBorrowManager>,
     adapt: bool,
     usage_out: Option<&std::path::Path>,
     slab: SlabPointers,
@@ -2019,6 +2480,28 @@ fn serve(
                 }
                 if let Some(r) = queue.pop_front() {
                     break r;
+                }
+                if service.has_control.load(Ordering::Acquire) {
+                    let ctrl = service
+                        .control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    service.has_control.store(false, Ordering::Release);
+                    if let Some(ctrl) = ctrl {
+                        drop(queue);
+                        let reply = execute_borrow_control(
+                            ctrl.op,
+                            borrow_mgr.as_mut(),
+                            policy,
+                            usage,
+                            |l, e| set_table(l, e, NONE),
+                        );
+                        let _ = ctrl.reply.send(reply);
+                        queue =
+                            service.requests.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
                 }
                 queue = service.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
@@ -2360,6 +2843,7 @@ fn serve_gguf(
     pool: rayon::ThreadPool,
     store: &GgufExpertStore,
     runtimes: &mut [GgufBucketRuntime],
+    mut borrow_mgr: Option<(usize, ExpertBorrowManager)>,
     layer_bucket: &[(usize, usize)],
     total_layers: usize,
     adapt: bool,
@@ -2385,6 +2869,46 @@ fn serve_gguf(
                 }
                 if let Some(r) = queue.pop_front() {
                     break r;
+                }
+                if service.has_control.load(Ordering::Acquire) {
+                    let ctrl = service
+                        .control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    service.has_control.store(false, Ordering::Release);
+                    if let Some(ctrl) = ctrl {
+                        drop(queue);
+                        let reply = match borrow_mgr.as_mut() {
+                            Some((b_idx, mgr)) => {
+                                let bucket = &mut runtimes[*b_idx];
+                                let bucket_layers = &bucket.layers;
+                                execute_borrow_control(
+                                    ctrl.op,
+                                    Some(mgr),
+                                    &mut bucket.policy,
+                                    &mut bucket.usage,
+                                    |ll, expert| unsafe {
+                                        set_entry(
+                                            &tables,
+                                            experts,
+                                            bucket_layers[ll],
+                                            expert,
+                                            NONE,
+                                        )
+                                    },
+                                )
+                            }
+                            None => Ok(match ctrl.op {
+                                BorrowControl::Stats => BorrowReply::Stats(None),
+                                _ => BorrowReply::Delta(BorrowDelta::default()),
+                            }),
+                        };
+                        let _ = ctrl.reply.send(reply);
+                        queue =
+                            service.requests.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
                 }
                 queue = service.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }

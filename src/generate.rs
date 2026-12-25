@@ -28,8 +28,9 @@ use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
 use crate::kernels::sample::{SamplingParams, samples};
 use crate::spec::control::{
-    AdaptiveDepth, ContextCopy, MAX_COPY, NARROW_COPY, VerifiedPrefix,
-    context_copy_env, trace_spec_env, verified_prefix,
+    DraftPolicy, MAX_COPY, NARROW_COPY, PlannedProposals, ProposalSource,
+    SpecController, VerifiedPrefix, adaptive_depth_env, context_copy_env,
+    trace_spec_env, verified_prefix,
 };
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
@@ -325,13 +326,12 @@ pub fn speculate_with_prompt<M: LanguageModel>(
 
 /// Between turns the trunk has committed one complete verifier step and the
 /// draft head has already proposed the next block. Restarting the head here
-/// can change a seeded sample. Keep the proposals and their controllers with
+/// can change a seeded sample. Keep the proposals and their controller with
 /// this request. The corresponding GPU distributions travel with its sampler.
 struct Speculation {
-    adaptive: AdaptiveDepth,
-    copy_drafter: ContextCopy,
+    controller: SpecController,
     proposals: Vec<u32>,
-    used_copy: bool,
+    source: ProposalSource,
     proposals_self_gated: bool,
 }
 
@@ -347,11 +347,12 @@ impl SpeculationTurn {
     /// A packed target pass can use these predictions once before it
     /// advances the prefix and invalidates the rest of the continuation,
     /// preserving whether they originated from the suffix-copy drafter
-    /// (`Speculation::used_copy`).
+    /// (`ProposalSource::ContextCopy`).
     pub fn into_proposals_with_copy(self) -> (Vec<u32>, bool) {
-        self.continuation
-            .into_inner()
-            .map_or_else(|| (Vec::new(), false), |s| (s.proposals, s.used_copy))
+        self.continuation.into_inner().map_or_else(
+            || (Vec::new(), false),
+            |s| (s.proposals, s.source == ProposalSource::ContextCopy),
+        )
     }
 
     pub fn yield_after_step(&self) {
@@ -480,28 +481,44 @@ fn speculate_checkpointed<M: LanguageModel>(
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
     let Speculation {
-        mut adaptive,
-        mut copy_drafter,
+        mut controller,
         mut proposals,
-        mut used_copy,
+        mut source,
         mut proposals_self_gated,
     } = if let Some(saved) = turn.and_then(|t| t.continuation.take()) {
         saved
     } else {
-        let adaptive = AdaptiveDepth::from_env(max_k)
-            .with_plain_steps(model.verifies_plain_steps())
-            .with_serial_ramp(model.serial_draft_ramp());
         let allow_copy =
             context_copy_env() && (greedy || model.supports_sampled_copy());
         let wide_copy = max_copy > NARROW_COPY;
-        let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
-        if let Some(prompt) = prompt_tokens {
-            copy_drafter.ingest(prompt);
-        }
-        copy_drafter.ingest(tokens);
         let proposals_self_gated = model.self_gating_drafts(state, max_k);
-        let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
-        let init_k = init_k.min(budget.allowance(tokens.len()));
+        let policy = if proposals_self_gated {
+            DraftPolicy::DFlash2 { max_drafts: max_k, gated: true, tree_enabled: false }
+        } else {
+            DraftPolicy::Mtp {
+                max_drafts: max_k,
+                gated: false,
+                narrow_head: false,
+                serial_ramp: model.serial_draft_ramp(),
+            }
+        };
+        let mut controller = SpecController::new(
+            policy,
+            allow_copy,
+            wide_copy,
+            adaptive_depth_env(),
+            model.verifies_plain_steps(),
+        );
+        if let Some(prompt) = prompt_tokens {
+            controller.ingest(prompt);
+        }
+        controller.ingest(tokens);
+        let allowance = budget.allowance(tokens.len());
+        let init_k = controller.next_verify_draft_budget_with_gating(
+            allowance,
+            false,
+            proposals_self_gated,
+        );
         let mtp_init = model.draft_initial_tree(
             ctx,
             state,
@@ -512,20 +529,22 @@ fn speculate_checkpointed<M: LanguageModel>(
             tokens.len(),
         )?;
         let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
-        let (proposals, used_copy) = copy_drafter.merge_with_alpha(
+        let mut proposals = Vec::with_capacity(max_copy.max(max_k));
+        let source = match controller.plan_next_proposals_into(
             &mtp_init,
-            init_k,
+            false,
+            allowance,
             copy_limit,
-            adaptive.alpha(),
             greedy,
-        );
-        Speculation {
-            adaptive,
-            copy_drafter,
-            proposals,
-            used_copy,
             proposals_self_gated,
-        }
+            &mut proposals,
+        ) {
+            PlannedProposals::UseProposals(src) => src,
+            PlannedProposals::PlainStep | PlannedProposals::DraftFresh { .. } => {
+                ProposalSource::None
+            }
+        };
+        Speculation { controller, proposals, source, proposals_self_gated }
     };
     loop {
         if let Some(turn) = turn
@@ -533,10 +552,9 @@ fn speculate_checkpointed<M: LanguageModel>(
         {
             model.flush_deferred_gdn(ctx, state, scratch)?;
             turn.continuation.set(Some(Speculation {
-                adaptive,
-                copy_drafter,
+                controller,
                 proposals,
-                used_copy,
+                source,
                 proposals_self_gated,
             }));
             return Ok(Speculated {
@@ -546,20 +564,20 @@ fn speculate_checkpointed<M: LanguageModel>(
             });
         }
         let step_started = std::time::Instant::now();
-        let pending = *tokens.last().expect("tokens is never empty");
+        let pending = *tokens
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("speculation lost its pending token"))?;
         let step0 = tokens.len();
+        let used_copy = source == ProposalSource::ContextCopy;
         if used_copy && !greedy {
             model.set_copy_draft_dists(scratch, &proposals)?;
         }
         let next_self_gated = model.self_gating_drafts(state, max_k);
-        let next_k = if used_copy && copy_drafter.in_verbatim_streak() {
-            0
-        } else if next_self_gated {
-            max_k
-        } else {
-            adaptive.depth()
-        };
-        let next_k = next_k.min(budget.queued_allowance(step0));
+        let next_k = controller.next_verify_draft_budget_with_gating(
+            budget.queued_allowance(step0),
+            used_copy,
+            next_self_gated,
+        );
         let tree_res = if !used_copy {
             model.verify_tree(
                 ctx, state, scratch, pending, &proposals, params, step0, next_k,
@@ -653,11 +671,17 @@ fn speculate_checkpointed<M: LanguageModel>(
             {
                 c.take(ctx, &*state)?;
             }
-            copy_drafter.ingest(&group);
-            let last = *tokens.last().expect("an inserted group is never empty");
+            controller.ingest(&group);
+            let last = *tokens.last().ok_or_else(|| {
+                anyhow::anyhow!("an inserted group left tokens empty")
+            })?;
             proposals_self_gated = model.self_gating_drafts(state, max_k);
-            let k = if proposals_self_gated { max_k } else { adaptive.depth() };
-            let k = k.min(budget.allowance(tokens.len()));
+            let allowance = budget.allowance(tokens.len());
+            let k = controller.next_verify_draft_budget_with_gating(
+                allowance,
+                false,
+                proposals_self_gated,
+            );
             let mtp = model.draft_initial_tree(
                 ctx,
                 state,
@@ -668,13 +692,20 @@ fn speculate_checkpointed<M: LanguageModel>(
                 tokens.len(),
             )?;
             let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
-            (proposals, used_copy) = copy_drafter.merge_with_alpha(
+            source = match controller.plan_next_proposals_into(
                 &mtp,
-                k,
+                false,
+                allowance,
                 copy_limit,
-                adaptive.alpha(),
                 greedy,
-            );
+                proposals_self_gated,
+                &mut proposals,
+            ) {
+                PlannedProposals::UseProposals(src) => src,
+                PlannedProposals::PlainStep | PlannedProposals::DraftFresh { .. } => {
+                    ProposalSource::None
+                }
+            };
             continue;
         }
         match finish {
@@ -684,15 +715,8 @@ fn speculate_checkpointed<M: LanguageModel>(
             }
             None => {
                 let rest = base + tokens.len() - 1;
-                copy_drafter.ingest(&sampled[..=kept]);
+                controller.ingest(&sampled[..=kept]);
                 let clamped = used_copy && verified < proposals.len();
-                copy_drafter.note_outcome_clamped(
-                    used_copy,
-                    verified,
-                    kept,
-                    adaptive.alpha(),
-                    clamped,
-                );
                 let checkpoint = checkpoints.as_mut().is_some_and(|c| c.due(rest));
                 // With only the final pending input left, finish rollback
                 // and catch-up but skip proposal readback and verify-ahead.
@@ -706,13 +730,15 @@ fn speculate_checkpointed<M: LanguageModel>(
                     draft,
                 )?;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                if !used_copy {
-                    if proposals_self_gated {
-                        adaptive.observe_alpha_only(verified, kept, false);
-                    } else {
-                        adaptive.observe(verified, kept, step_ms);
-                    }
-                }
+                let _transition = controller.observe_verify_with_gating(
+                    rest,
+                    source,
+                    verified,
+                    kept,
+                    step_ms,
+                    clamped,
+                    proposals_self_gated,
+                );
                 model.observe_spec_step(
                     state, max_k, verified, kept, step_ms, used_copy,
                 );
@@ -721,12 +747,14 @@ fn speculate_checkpointed<M: LanguageModel>(
                 // drafter owns the proposals already in the pipeline.
                 let was_self_gated =
                     if checkpoint { proposals_self_gated } else { next_self_gated };
-                if was_self_gated && !now_self_gated {
-                    adaptive.reset_for_drafter_switch();
-                }
-                let target_k = if now_self_gated { max_k } else { adaptive.depth() };
-                let target_k = target_k.min(allowance);
-                if checkpoint {
+                controller.sync_self_gating(
+                    was_self_gated,
+                    now_self_gated,
+                    max_k,
+                    model.serial_draft_ramp(),
+                );
+                let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
+                let fresh_budget = if checkpoint {
                     ensure!(
                         state.pos() == rest,
                         "speculation came to rest at {} instead of {rest}",
@@ -735,40 +763,63 @@ fn speculate_checkpointed<M: LanguageModel>(
                     if let Some(c) = checkpoints.as_mut() {
                         c.take(ctx, &*state)?;
                     }
+                    Some(controller.next_verify_draft_budget_with_gating(
+                        allowance,
+                        false,
+                        now_self_gated,
+                    ))
                 } else {
-                    let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
-                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                    match controller.plan_next_proposals_into(
                         &mtp,
-                        target_k,
+                        next_k == 0,
+                        allowance,
                         copy_limit,
-                        adaptive.alpha(),
                         greedy,
-                    );
-                    if allowance == 0 || next_k != 0 || !proposals.is_empty() {
-                        proposals_self_gated = next_self_gated;
-                        continue;
+                        now_self_gated,
+                        &mut proposals,
+                    ) {
+                        PlannedProposals::UseProposals(next_source) => {
+                            source = next_source;
+                            proposals_self_gated = next_self_gated;
+                            continue;
+                        }
+                        PlannedProposals::PlainStep => {
+                            source = ProposalSource::None;
+                            proposals_self_gated = next_self_gated;
+                            continue;
+                        }
+                        PlannedProposals::DraftFresh { budget: fresh_k, .. } => {
+                            Some(fresh_k)
+                        }
                     }
-                }
+                };
                 // A checkpoint, or the end of a copy streak with drafting
                 // skipped, starts a fresh chain under the updated drafter.
-                let fresh = model.draft_initial_tree(
-                    ctx,
-                    state,
-                    scratch,
-                    sampled[kept],
-                    target_k,
-                    params,
-                    tokens.len(),
-                )?;
-                let copy_limit = budget.copy_limit(max_copy, max_k, tokens.len());
-                (proposals, used_copy) = copy_drafter.merge_with_alpha(
-                    &fresh,
-                    target_k,
-                    copy_limit,
-                    adaptive.alpha(),
-                    greedy,
-                );
-                proposals_self_gated = now_self_gated;
+                if let Some(target_k) = fresh_budget {
+                    let fresh = model.draft_initial_tree(
+                        ctx,
+                        state,
+                        scratch,
+                        sampled[kept],
+                        target_k,
+                        params,
+                        tokens.len(),
+                    )?;
+                    source = match controller.plan_next_proposals_into(
+                        &fresh,
+                        false,
+                        allowance,
+                        copy_limit,
+                        greedy,
+                        now_self_gated,
+                        &mut proposals,
+                    ) {
+                        PlannedProposals::UseProposals(src) => src,
+                        PlannedProposals::PlainStep
+                        | PlannedProposals::DraftFresh { .. } => ProposalSource::None,
+                    };
+                    proposals_self_gated = now_self_gated;
+                }
             }
         }
     }
