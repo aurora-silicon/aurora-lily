@@ -1,0 +1,1601 @@
+#version 460
+// Multi-branch speculative tree verification kernels for Qwen4 (`qwen4_moe` /
+// `qwen4_exp`) + DFlash2 (`<= 16` tree nodes in topological order: root = 0,
+// every non-root `parent[r] < r`, `depth[r] = depth[parent[r]] + 1`).
+//
+// Kernels:
+//   1. `qwen4_ple_conv1d_tree_bf16`: tree-aware dilated causal depthwise
+//      conv1d + SiLU residual add for Layer-1 PLE (`hyper += base + silu(conv)`).
+//   2. `qwen4_gdn_tree_verify_fused`: fused 4-tap tree conv1d + L2 norm +
+//      DFS branch-checkpointed GDN recurrence (<= 8 checkpoints, live state
+//      untouched) + gated RMSNorm + deferred K/V/gate recording.
+//   3. `qwen4_gdn_tree_commit_batched`: replays accepted winning-path rows
+//      `path_nodes[0..keep_len]` into live FP32 GDN states across all GDN
+//      layers in one dispatch.
+//   4. `qwen4_conv_window_tree_commit_batched`: commits winning-path conv
+//      windows for all GDN layers (S = 3) or PLE (S = (KD-1)*DIL) in one dispatch.
+//   5. `qwen4_attn_tree_prep_{bf16,q8,q4,nvfp4}`: fused depth-indexed Q/K
+//      RMSNorm + NeoX RoPE (`pos0 + tree_depths[r]`) + KV scatter to
+//      `pos0 + r` + QSA indexer query prep + raw key scatter.
+//   6. `qwen4_sdpa_tree_split_{bf16,q8,q4,nvfp4}` +
+//      `qwen4_sdpa_tree_combine_gate`: 4-head-folded split-64 dense attention
+//      with 16-bit intra-tree ancestor mask `tree_masks[r]` and gated combine.
+//   7. `qwen4_qsa_tree_extra_blk_keys`, `qwen4_qsa_tree_scores_f32`,
+//      `qwen4_qsa_tree_select_blocks`,
+//      `qwen4_qsa_tree_attn_split_{bf16,q8,q4,nvfp4}`: exact long-context QSA
+//      sparse tree attention using `path_lut[r, d]` to remap tree positions.
+//   8. `qwen4_kv_idx_compact_tree_{bf16,q8,q4,nvfp4}` +
+//      `qwen4_aux_compact_tree`: in-place ascending winning-path compaction.
+#define LILY_BF16_BITS
+#include "common.glsl"
+#include "attention_common.glsl"
+#include "qsa_common.glsl"
+#include "nvfp4_common.glsl"
+#include "q4_common.glsl"
+#include "gdn_common.glsl"
+
+#define TG 256
+#define QSA_HPP 4
+#define QSA_SELECT_TG 512
+#define SDPA_TREE_SPLIT 64u
+#define QSA_TREE_SPLIT 256u
+#define KV_Q8_GROUP 32u
+#define KV_Q8_SCALE_MAX 65504.0
+#define GDN_GATE_SIGMOID 1u
+#define TREE_MAX_NODES 16u
+#define TREE_MAX_CKPT 8u
+#define TREE_NO_SLOT 0xFFu
+#define TREE_WIN_FLAG 0x80000000u
+
+const float INFINITY_POS = 1.0 / 0.0;
+const float NEG_INFINITY = -1.0 / 0.0;
+
+vec4 bf4(uvec2 u) {
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xFFFF0000u, u.y << 16u, u.y & 0xFFFF0000u));
+}
+
+vec4 char4(uint u) {
+    int s = int(u);
+    return vec4(ivec4(s << 24, s << 16, s << 8, s) >> 24);
+}
+
+float q4t_rope_position(uint seq_index, int rope_delta) {
+    return float(int(seq_index) + rope_delta);
+}
+
+void q4t_rope_rotate(float position, uint j, uint rot, float theta, float lo, float hi,
+                     out uint16_t out_lo, out uint16_t out_hi) {
+    float inv_freq = pow(theta, -2.0 * float(j) / float(rot));
+    float ang = position * inv_freq;
+    float c = cos(ang);
+    float s = sin(ang);
+    precise float r_lo = lo * c - hi * s;
+    precise float r_hi = hi * c + lo * s;
+    out_lo = bf16_bits(r_lo);
+    out_hi = bf16_bits(r_hi);
+}
+
+int8_t q4t_kv_q8(float x, out uint d) {
+    precise float step = subgroupMax(abs(x)) / 127.0;
+    d = f16_rne_bits(min(step, KV_Q8_SCALE_MAX));
+    float step_h = f16_bits_value(d);
+    float id = step_h != 0.0 ? 1.0 / step_h : 0.0;
+    return int8_t(int(clamp(roundEven(x * id), -127.0, 127.0)));
+}
+
+uint16_t q4t_qsa_bf16_u16(float f) {
+    return uint16_t(qsa_bf16_bits(f) >> 16u);
+}
+
+float q4t_gate_activation(float gate, uint gate_act) {
+    float sig = 1.0 / (1.0 + exp(-gate));
+    return gate_act == GDN_GATE_SIGMOID ? sig : gate * sig;
+}
+
+uint16_t q4t_ple_bf16(float f) {
+    return bf16_bits(f);
+}
+
+// ===========================================================================
+// 1. Tree-Aware PLE Dilated Causal Conv1d
+// ===========================================================================
+// Buffers: 0 win_in [C, S] bf16, 1 x [M, C] bf16, 2 w [KD, C] bf16,
+//          3 base [M, C] bf16, 4 hyper [M, C] bf16 (in-place),
+//          5 tap_src [M * (KD - 1)] u32.
+// Params:  6 C, 7 KD, 8 S, 9 M.
+// Grid:    Threads (C, M, 1), threadgroup (min(256, C), 1, 1).
+#ifdef KERNEL_qwen4_ple_conv1d_tree_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint C = arg_u32(6), KD = arg_u32(7), S = arg_u32(8), M = arg_u32(9);
+    const uint c = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    if (c >= C || r >= M) return;
+
+    U16 win_in = U16(arg(0));
+    U16 w = U16(arg(2));
+    U32 tap_src = U32(arg(5));
+    const uint64_t row_off = 2ul * uint64_t(r) * uint64_t(C);
+    const float xc = bf16_value(U16(arg(1) + row_off).v[c]);
+    float acc = xc * bf16_value(w.v[(KD - 1u) * C + c]);
+    const uint taps = KD - 1u;
+    for (uint t = 0u; t < taps; ++t) {
+        const uint src = tap_src.v[r * taps + t];
+        const float tap = ((src & TREE_WIN_FLAG) != 0u)
+            ? bf16_value(win_in.v[c * S + (src & 0x7FFFFFFFu)])
+            : bf16_value(U16(arg(1) + 2ul * uint64_t(src) * uint64_t(C)).v[c]);
+        acc += tap * bf16_value(w.v[t * C + c]);
+    }
+    const float conv = acc / (1.0 + exp(-acc));
+    U16 hyper = U16(arg(4) + row_off);
+    const float base_v = bf16_value(U16(arg(3) + row_off).v[c]);
+    hyper.v[c] = q4t_ple_bf16(bf16_value(hyper.v[c]) + base_v + conv);
+}
+#endif
+
+// ===========================================================================
+// 2. Tree-Aware Fused GDN Conv1d + DFS Branch-Checkpointed Recurrence + Norm
+// ===========================================================================
+// Buffers: 0 qkv [M, C] bf16, 1 win_in [C, 3] bf16, 2 conv_w [4, C] bf16,
+//          3 a [M, H] bf16, 4 b [M, H] bf16, 5 a_log [H] f32, 6 dt_bias [H] bf16,
+//          7 state [H, 128, 128] f32 (read-only), 8 z [M, H, 128] bf16,
+//          9 norm_w [128] f32, 10 out [M, H, 128] bf16,
+//          11 ckpt [max_ckpt, H, 128, 128] f32,
+//          12 deferred_kv [M, H, 256] bf16,
+//          13 deferred_gates [M, 3, H] f32,
+//          14 conv_in_out [M, C] bf16,
+//          15 conv_taps [M * 3] u32,
+//          16 dfs_ops [M] u32.
+// Params:  17 scale (f32), 18 M, 19 H, 20 vpk, 21 eps (f32), 22 gate_act.
+// Grid:    Threadgroups (H, 1, 1), threadgroup (512, 1, 1).
+#ifdef KERNEL_qwen4_gdn_tree_verify_fused
+shared uint16_t q_norm_tr[TREE_MAX_NODES][DIM];
+shared uint16_t k_norm_tr[TREE_MAX_NODES][DIM];
+shared uint16_t v_conv_tr[TREE_MAX_NODES][DIM];
+shared uint16_t o_raw_tr[TREE_MAX_NODES][DIM];
+shared float part_q_tr[TREE_MAX_NODES][DIM / 32];
+shared float part_k_tr[TREE_MAX_NODES][DIM / 32];
+shared float decay_tr[TREE_MAX_NODES];
+shared float beta_tr[TREE_MAX_NODES];
+shared float norm_part_tr[TREE_MAX_NODES][DIM / 32];
+
+void main() {
+    const float scale = arg_f32(17), eps = arg_f32(21);
+    const uint M = min(arg_u32(18), TREE_MAX_NODES);
+    const uint H = arg_u32(19), vpk = arg_u32(20);
+    const uint gate_act = arg_u32(22);
+    const uint HK = H / vpk;
+    const uint C = (2u * HK + H) * DIM;
+    const uint h = threadgroup_position_in_grid.x;
+    const uint hk = h / vpk;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    U16 win_in = U16(arg(1));
+    U16 cw = U16(arg(2));
+    U32 conv_taps = U32(arg(15));
+    U32 dfs_ops = U32(arg(16));
+
+    // Phase 1: Tree-aware 4-tap conv1d + L2 partial sums + GDN gates.
+    float w0 = 0.0, w1 = 0.0, w2 = 0.0, w3 = 0.0;
+    uint16_t win0 = uint16_t(0), win1 = uint16_t(0), win2 = uint16_t(0);
+    uint conv_c = 0u;
+    bool conv_owner = false;
+    if (tid < DIM) {
+        conv_c = hk * DIM + tid;
+        conv_owner = (h % vpk) == 0u;
+    } else if (tid < 2u * DIM) {
+        conv_c = (HK + hk) * DIM + (tid - DIM);
+        conv_owner = (h % vpk) == 0u;
+    } else if (tid < 3u * DIM) {
+        conv_c = (2u * HK + h) * DIM + (tid - 2u * DIM);
+        conv_owner = true;
+    }
+
+    if (tid < 3u * DIM) {
+        w0 = bf16_value(cw.v[0u * C + conv_c]);
+        w1 = bf16_value(cw.v[1u * C + conv_c]);
+        w2 = bf16_value(cw.v[2u * C + conv_c]);
+        w3 = bf16_value(cw.v[3u * C + conv_c]);
+        win0 = win_in.v[conv_c * 3u + 0u];
+        win1 = win_in.v[conv_c * 3u + 1u];
+        win2 = win_in.v[conv_c * 3u + 2u];
+    }
+
+    if (tid < DIM) {
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t row_off = 2ul * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(arg(0) + row_off).v[conv_c];
+            if (conv_owner) {
+                U16(arg(14) + row_off).v[conv_c] = bx;
+            }
+            const uint s0 = conv_taps.v[tr * 3u + 0u];
+            const uint s1 = conv_taps.v[tr * 3u + 1u];
+            const uint s2 = conv_taps.v[tr * 3u + 2u];
+            const uint16_t b0 = ((s0 & TREE_WIN_FLAG) != 0u)
+                ? (((s0 & 3u) == 0u) ? win0 : (((s0 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s0) * uint64_t(C)).v[conv_c];
+            const uint16_t b1 = ((s1 & TREE_WIN_FLAG) != 0u)
+                ? (((s1 & 3u) == 0u) ? win0 : (((s1 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s1) * uint64_t(C)).v[conv_c];
+            const uint16_t b2 = ((s2 & TREE_WIN_FLAG) != 0u)
+                ? (((s2 & 3u) == 0u) ? win0 : (((s2 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s2) * uint64_t(C)).v[conv_c];
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            const uint16_t qb = bf16_bits(acc / (1.0 + exp(-acc)));
+            q_norm_tr[tr][tid] = qb;
+            const float qv = bf16_value(qb);
+            const float sq = subgroupAdd(qv * qv);
+            if (lane == 0u) part_q_tr[tr][sg] = sq;
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t row_off = 2ul * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(arg(0) + row_off).v[conv_c];
+            if (conv_owner) {
+                U16(arg(14) + row_off).v[conv_c] = bx;
+            }
+            const uint s0 = conv_taps.v[tr * 3u + 0u];
+            const uint s1 = conv_taps.v[tr * 3u + 1u];
+            const uint s2 = conv_taps.v[tr * 3u + 2u];
+            const uint16_t b0 = ((s0 & TREE_WIN_FLAG) != 0u)
+                ? (((s0 & 3u) == 0u) ? win0 : (((s0 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s0) * uint64_t(C)).v[conv_c];
+            const uint16_t b1 = ((s1 & TREE_WIN_FLAG) != 0u)
+                ? (((s1 & 3u) == 0u) ? win0 : (((s1 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s1) * uint64_t(C)).v[conv_c];
+            const uint16_t b2 = ((s2 & TREE_WIN_FLAG) != 0u)
+                ? (((s2 & 3u) == 0u) ? win0 : (((s2 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s2) * uint64_t(C)).v[conv_c];
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            const uint16_t kb = bf16_bits(acc / (1.0 + exp(-acc)));
+            k_norm_tr[tr][d] = kb;
+            const float kv_in = bf16_value(kb);
+            const float sk = subgroupAdd(kv_in * kv_in);
+            if (lane == 0u) part_k_tr[tr][sg - 4u] = sk;
+        }
+    } else if (tid < 3u * DIM) {
+        const uint d = tid - 2u * DIM;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t row_off = 2ul * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(arg(0) + row_off).v[conv_c];
+            U16(arg(14) + row_off).v[conv_c] = bx;
+            const uint s0 = conv_taps.v[tr * 3u + 0u];
+            const uint s1 = conv_taps.v[tr * 3u + 1u];
+            const uint s2 = conv_taps.v[tr * 3u + 2u];
+            const uint16_t b0 = ((s0 & TREE_WIN_FLAG) != 0u)
+                ? (((s0 & 3u) == 0u) ? win0 : (((s0 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s0) * uint64_t(C)).v[conv_c];
+            const uint16_t b1 = ((s1 & TREE_WIN_FLAG) != 0u)
+                ? (((s1 & 3u) == 0u) ? win0 : (((s1 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s1) * uint64_t(C)).v[conv_c];
+            const uint16_t b2 = ((s2 & TREE_WIN_FLAG) != 0u)
+                ? (((s2 & 3u) == 0u) ? win0 : (((s2 & 3u) == 1u) ? win1 : win2))
+                : U16(arg(0) + 2ul * uint64_t(s2) * uint64_t(C)).v[conv_c];
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            v_conv_tr[tr][d] = bf16_bits(acc / (1.0 + exp(-acc)));
+        }
+    } else if (tid >= 3u * DIM && tid < 3u * DIM + M) {
+        const uint tr = tid - 3u * DIM;
+        const float x = bf16_value(U16(arg(3)).v[tr * H + h]) + bf16_value(U16(arg(6)).v[h]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        const float dec = exp(-exp(F32(arg(5)).v[h]) * softplus);
+        const float bet = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[tr * H + h])));
+        decay_tr[tr] = dec;
+        beta_tr[tr] = bet;
+    }
+    barrier();
+
+    // Save deferred K, V, and (decay, beta, inv_k) for winning-path commit.
+    const uint64_t kv_addr = arg(12);
+    if (tid < DIM) {
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t kv_base = (uint64_t(tr) * uint64_t(H) + uint64_t(h)) * (2u * DIM);
+            U16(kv_addr + 2ul * kv_base).v[tid] = k_norm_tr[tr][tid];
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t kv_base = (uint64_t(tr) * uint64_t(H) + uint64_t(h)) * (2u * DIM) + DIM;
+            U16(kv_addr + 2ul * kv_base).v[d] = v_conv_tr[tr][d];
+        }
+    } else if (tid >= 3u * DIM && tid < 3u * DIM + M) {
+        const uint tr = tid - 3u * DIM;
+        const float tk = (part_k_tr[tr][0] + part_k_tr[tr][1]) + (part_k_tr[tr][2] + part_k_tr[tr][3]);
+        const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+        F32 dg = F32(arg(13));
+        dg.v[(tr * 3u + 0u) * H + h] = decay_tr[tr];
+        dg.v[(tr * 3u + 1u) * H + h] = beta_tr[tr];
+        dg.v[(tr * 3u + 2u) * H + h] = inv_k;
+    }
+
+    // Phase 2: DFS branch-checkpointed recurrence in registers (live state untouched).
+    const uint dv = sg * 8u + (lane >> 2u);
+    const uint k_qtr = lane & 3u;
+    const uint k_base = k_qtr * 32u;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    const uint64_t ckpt_stride = uint64_t(H) * (DIM * DIM);
+    F32 st = F32(arg(7) + 4ul * row_base);
+
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
+
+    for (uint step = 0u; step < M; ++step) {
+        const uint op = dfs_ops.v[step];
+        const uint tr = op & 0xFFu;
+        const uint load_slot = (op >> 8u) & 0xFFu;
+        const uint save_slot = (op >> 16u) & 0xFFu;
+
+        if (load_slot < TREE_MAX_CKPT) {
+            F32 ck = F32(arg(11) + 4ul * (uint64_t(load_slot) * ckpt_stride + row_base));
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = ck.v[i * DIM];
+        }
+
+        const float tq = (part_q_tr[tr][0] + part_q_tr[tr][1]) + (part_q_tr[tr][2] + part_q_tr[tr][3]);
+        const float tk = (part_k_tr[tr][0] + part_k_tr[tr][1]) + (part_k_tr[tr][2] + part_k_tr[tr][3]);
+        const float inv_q = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+        const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+        const float decay = decay_tr[tr];
+        const float beta = beta_tr[tr];
+
+        float kv_p = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            precise float sv = s[i] * decay;
+            s[i] = sv;
+            kv_p += (bf16_value(k_norm_tr[tr][k_base + i]) * inv_k) * sv;
+        }
+        const float kv01 = kv_p + subgroupShuffleXor(kv_p, 1u);
+        const float kv_all = kv01 + subgroupShuffleXor(kv01, 2u);
+        const float v_new = (bf16_value(v_conv_tr[tr][dv]) - kv_all) * beta;
+
+        float o_p = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            const float sv = s[i] + (bf16_value(k_norm_tr[tr][k_base + i]) * inv_k) * v_new;
+            s[i] = sv;
+            o_p += (bf16_value(q_norm_tr[tr][k_base + i]) * inv_q) * sv;
+        }
+        const float o01 = o_p + subgroupShuffleXor(o_p, 1u);
+        const float o_all = o01 + subgroupShuffleXor(o01, 2u);
+        if (k_qtr == 0u) {
+            o_raw_tr[tr][dv] = bf16_bits(o_all);
+        }
+
+        if (save_slot < TREE_MAX_CKPT) {
+            F32 ck = F32(arg(11) + 4ul * (uint64_t(save_slot) * ckpt_stride + row_base));
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) ck.v[i * DIM] = s[i];
+        }
+    }
+
+    // Phase 3: Gated RMSNorm (identical to gdn_verify_conv_gated_decode_packed).
+    barrier();
+    if (tid < DIM) {
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float rv = bf16_value(o_raw_tr[tr][tid]);
+            const float ss = subgroupAdd(rv * rv);
+            if (lane == 0u) norm_part_tr[tr][sg] = ss;
+        }
+    }
+    barrier();
+    if (tid < DIM) {
+        const float nw = F32(arg(9)).v[tid];
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float total = (norm_part_tr[tr][0] + norm_part_tr[tr][1]) +
+                                (norm_part_tr[tr][2] + norm_part_tr[tr][3]);
+            const float inv_rms = inversesqrt(total / float(DIM) + eps);
+            const float rv = bf16_value(o_raw_tr[tr][tid]);
+            const float gate = bf16_value(U16(arg(8)).v[(tr * H + h) * DIM + tid]);
+            const float act = q4t_gate_activation(gate, gate_act);
+            U16(arg(10)).v[(tr * H + h) * DIM + tid] = bf16_bits(nw * rv * inv_rms * act);
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// 3. Batched Multi-Layer GDN Winning-Path Commit
+// ===========================================================================
+// Buffers: 0 ptrs (3 u64 per layer: state, deferred_kv, deferred_gates),
+//          1 path_nodes [16] u32.
+// Params:  2 H, 3 keep_len (1..=16).
+// Grid:    Threadgroups (H, layers, 1), threadgroup (512, 1, 1).
+#ifdef KERNEL_qwen4_gdn_tree_commit_batched
+shared uint16_t k_tc[TREE_MAX_NODES][DIM];
+shared uint16_t v_tc[TREE_MAX_NODES][DIM];
+shared float decay_tc[TREE_MAX_NODES];
+shared float beta_tc[TREE_MAX_NODES];
+shared float inv_k_tc[TREE_MAX_NODES];
+
+void main() {
+    const uint H = arg_u32(2);
+    const uint keep = min(arg_u32(3), TREE_MAX_NODES);
+    if (keep == 0u) return;
+
+    const uint h = threadgroup_position_in_grid.x;
+    const uint layer = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    U64 ptrs = U64(arg(0));
+    U32 path = U32(arg(1));
+    const uint p_base = layer * 3u;
+    const uint64_t state_addr = ptrs.v[p_base + 0u];
+    const uint64_t kv_addr = ptrs.v[p_base + 1u];
+    F32 dg = F32(ptrs.v[p_base + 2u]);
+
+    const uint dv = sg * 8u + (lane >> 2u);
+    const uint k_qtr = lane & 3u;
+    const uint k_base = k_qtr * 32u;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    F32 st = F32(state_addr + 4ul * row_base);
+
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
+
+    if (tid < DIM) {
+        for (uint j = 0u; j < keep; ++j) {
+            const uint node = path.v[j];
+            const uint64_t kv_base = (uint64_t(node) * uint64_t(H) + uint64_t(h)) * (2u * DIM);
+            k_tc[j][tid] = U16(kv_addr + 2ul * kv_base).v[tid];
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        for (uint j = 0u; j < keep; ++j) {
+            const uint node = path.v[j];
+            const uint64_t kv_base = (uint64_t(node) * uint64_t(H) + uint64_t(h)) * (2u * DIM) + DIM;
+            v_tc[j][d] = U16(kv_addr + 2ul * kv_base).v[d];
+        }
+    } else if (tid >= 2u * DIM && tid < 2u * DIM + keep) {
+        const uint j = tid - 2u * DIM;
+        const uint node = path.v[j];
+        decay_tc[j] = dg.v[(node * 3u + 0u) * H + h];
+        beta_tc[j] = dg.v[(node * 3u + 1u) * H + h];
+        inv_k_tc[j] = dg.v[(node * 3u + 2u) * H + h];
+    }
+    barrier();
+
+    for (uint j = 0u; j < keep; ++j) {
+        const float decay = decay_tc[j];
+        const float beta = beta_tc[j];
+        const float inv_k = inv_k_tc[j];
+        float kv_p = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            precise float sv = s[i] * decay;
+            s[i] = sv;
+            kv_p += (bf16_value(k_tc[j][k_base + i]) * inv_k) * sv;
+        }
+        const float kv01 = kv_p + subgroupShuffleXor(kv_p, 1u);
+        const float kv_all = kv01 + subgroupShuffleXor(kv01, 2u);
+        const float v_new = (bf16_value(v_tc[j][dv]) - kv_all) * beta;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            const float sv = s[i] + (bf16_value(k_tc[j][k_base + i]) * inv_k) * v_new;
+            s[i] = sv;
+        }
+    }
+
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) st.v[i * DIM] = s[i];
+}
+#endif
+
+// ===========================================================================
+// 4. Batched Conv Window Winning-Path Commit (GDN S=3 & PLE S=9)
+// ===========================================================================
+// Buffers: 0 ptrs (3 u64 per layer: win_in, conv_in, win_out),
+//          1 path_nodes [16] u32.
+// Params:  2 C, 3 S (<= 16), 4 keep_len (1..=16).
+// Grid:    Threadgroups (ceil(C / 256), layers, 1), threadgroup (256, 1, 1).
+#ifdef KERNEL_qwen4_conv_window_tree_commit_batched
+void main() {
+    const uint C = arg_u32(2), S = arg_u32(3), keep = arg_u32(4);
+    const uint c = threadgroup_position_in_grid.x * 256u + thread_index_in_threadgroup;
+    if (c >= C) return;
+
+    const uint layer = threadgroup_position_in_grid.y;
+    U64 ptrs = U64(arg(0));
+    U32 path = U32(arg(1));
+    const uint p_base = layer * 3u;
+    U16 win_in = U16(ptrs.v[p_base + 0u]);
+    const uint64_t conv_in_addr = ptrs.v[p_base + 1u];
+    U16 win_out = U16(ptrs.v[p_base + 2u]);
+
+    for (uint s = 0u; s < S; ++s) {
+        const uint pos = keep + s;
+        uint16_t bits;
+        if (pos >= S) {
+            const uint node = path.v[pos - S];
+            bits = U16(conv_in_addr + 2ul * uint64_t(node) * uint64_t(C)).v[c];
+        } else {
+            bits = win_in.v[c * S + pos];
+        }
+        win_out.v[c * S + s] = bits;
+    }
+}
+#endif
+
+// ===========================================================================
+// 5. Depth-Indexed Fused Q/K/V + QSA Indexer Prep for Tree Verify
+// ===========================================================================
+// Buffers: 0 qg, 1 q_norm, 2 q_out, 3 gate_out, 4 k_new, 5 k_norm, 6 k_vals,
+//          7 k_scales, 8 v_new, 9 v_vals, 10 v_scales, 11 idx_qk,
+//          12 idx_q_norm, 13 idx_q_out, 14 idx_keys, 15 tree_depths [16] u32.
+// Params:  16 D, 17 idx_D, 18 rot, 19 pos0, 20 theta, 21 eps, 22 max_seq,
+//          23 rope_delta, 24 nq, 25 nkv, 26 n_idx.
+// Grid:    Threadgroups (nq + 2 * nkv + n_idx + 1, M, 1), threadgroup (256, 1, 1).
+#if defined(KERNEL_qwen4_attn_tree_prep_bf16) || defined(KERNEL_qwen4_attn_tree_prep_q8) || \
+    defined(KERNEL_qwen4_attn_tree_prep_q4) || defined(KERNEL_qwen4_attn_tree_prep_nvfp4)
+shared float prep_partial[8];
+shared float prep_inv_rms;
+shared uint16_t prep_normed[256];
+shared uint16_t prep_roped[256];
+
+void tree_prep_norm(float value, U16 w, uint D, float eps) {
+    const uint tid = thread_index_in_threadgroup;
+    const float v = tid < D ? value : 0.0;
+    float acc = subgroupAdd(v * v);
+    if (thread_index_in_simdgroup == 0u) prep_partial[simdgroup_index_in_threadgroup] = acc;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        const uint sgs = (D + 31u) / 32u;
+        for (uint i = 0u; i < sgs; ++i) total += prep_partial[i];
+        prep_inv_rms = inversesqrt(total / float(D) + eps);
+    }
+    barrier();
+    if (tid < D) {
+        precise float n = v * prep_inv_rms * (1.0 + bf16_value(w.v[tid]));
+        prep_normed[tid] = bf16_bits(n);
+    }
+    barrier();
+}
+
+void main() {
+    const uint D = arg_u32(16), idx_D = arg_u32(17), rot = arg_u32(18);
+    const uint pos0 = arg_u32(19);
+    const float theta = arg_f32(20), eps = arg_f32(21);
+    const uint max_seq = arg_u32(22);
+    const int rope_delta = arg_i32(23);
+    const uint nq = arg_u32(24), nkv = arg_u32(25), n_idx = arg_u32(26);
+    const uint wg = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    const uint slot_pos = pos0 + row;
+    const uint rope_pos = pos0 + U32(arg(15)).v[row];
+
+    if (wg < nq) {
+        const uint head = wg;
+        const uint q_idx = row * nq + head;
+        U16 qg = U16(arg(0) + 2ul * (uint64_t(q_idx) * 2ul * D));
+        U16 q = U16(arg(2) + 2ul * (uint64_t(q_idx) * D));
+        U16 gate = U16(arg(3) + 2ul * (uint64_t(q_idx) * D));
+        const float value = tid < D ? bf16_value(qg.v[tid]) : 0.0;
+        if (tid < D) gate.v[tid] = qg.v[D + tid];
+        tree_prep_norm(value, U16(arg(1)), D, eps);
+        const uint half_rot = rot / 2u;
+        if (tid < half_rot) {
+            uint16_t lo, hi;
+            q4t_rope_rotate(q4t_rope_position(rope_pos, rope_delta), tid, rot, theta,
+                            bf16_value(prep_normed[tid]), bf16_value(prep_normed[half_rot + tid]), lo, hi);
+            q.v[tid] = lo;
+            q.v[half_rot + tid] = hi;
+        } else if (tid >= rot && tid < D) {
+            q.v[tid] = prep_normed[tid];
+        }
+        return;
+    }
+
+    if (wg < nq + nkv) {
+        const uint head = wg - nq;
+        const uint k_idx = row * nkv + head;
+        U16 k = U16(arg(4) + 2ul * (uint64_t(k_idx) * D));
+        const uint64_t cache_row = uint64_t(head) * max_seq + slot_pos;
+        const float value = tid < D ? bf16_value(k.v[tid]) : 0.0;
+        tree_prep_norm(value, U16(arg(5)), D, eps);
+        const uint half_rot = rot / 2u;
+        if (tid < half_rot) {
+            uint16_t lo, hi;
+            q4t_rope_rotate(q4t_rope_position(rope_pos, rope_delta), tid, rot, theta,
+                            bf16_value(prep_normed[tid]), bf16_value(prep_normed[half_rot + tid]), lo, hi);
+            prep_roped[tid] = lo;
+            prep_roped[half_rot + tid] = hi;
+        } else if (tid >= rot && tid < D) {
+            prep_roped[tid] = prep_normed[tid];
+        }
+        barrier();
+        if (tid >= D) return;
+#ifdef KERNEL_qwen4_attn_tree_prep_bf16
+        U16(arg(6) + 2ul * cache_row * D).v[tid] = prep_roped[tid];
+#elif defined(KERNEL_qwen4_attn_tree_prep_q8)
+        uint scale;
+        I8(arg(6) + cache_row * D).v[tid] = q4t_kv_q8(bf16_value(prep_roped[tid]), scale);
+        if (thread_index_in_simdgroup == 0u) {
+            U16(arg(7) + 2ul * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        }
+#elif defined(KERNEL_qwen4_attn_tree_prep_q4)
+        uint code, sm_packed;
+        q4_quantize_lane(prep_roped[tid], code, sm_packed);
+        uint peer_code = subgroupShuffleXor(code, 1u);
+        if ((tid & 1u) == 0u) {
+            U8(arg(6) + cache_row * (D / 2u)).v[tid >> 1u] = uint8_t(code | (peer_code << 4u));
+        }
+        if (thread_index_in_simdgroup == 0u) {
+            U32(arg(7) + 4ul * (cache_row * (D / KV_Q4_GROUP))).v[tid >> 5u] = sm_packed;
+        }
+#elif defined(KERNEL_qwen4_attn_tree_prep_nvfp4)
+        uint code, scale_byte;
+        nvfp4_quantize_lane(prep_roped[tid], code, scale_byte);
+        uint peer_code = subgroupShuffleXor(code, 1u);
+        if ((tid & 1u) == 0u) {
+            U8(arg(6) + cache_row * (D / 2u)).v[tid >> 1u] = uint8_t(code | (peer_code << 4u));
+        }
+        if ((tid & 15u) == 0u) {
+            U8(arg(7) + cache_row * (D / KV_NVFP4_GROUP)).v[tid >> 4u] = uint8_t(scale_byte);
+        }
+#endif
+        return;
+    }
+
+    if (wg < nq + 2u * nkv) {
+        if (tid >= D) return;
+        const uint head = wg - (nq + nkv);
+        const uint v_idx = row * nkv + head;
+        const uint64_t cache_row = uint64_t(head) * max_seq + slot_pos;
+        const uint16_t vb = U16(arg(8) + 2ul * (uint64_t(v_idx) * D)).v[tid];
+#ifdef KERNEL_qwen4_attn_tree_prep_bf16
+        U16(arg(9) + 2ul * cache_row * D).v[tid] = vb;
+#elif defined(KERNEL_qwen4_attn_tree_prep_q8)
+        uint scale;
+        I8(arg(9) + cache_row * D).v[tid] = q4t_kv_q8(bf16_value(vb), scale);
+        if (thread_index_in_simdgroup == 0u) {
+            U16(arg(10) + 2ul * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        }
+#elif defined(KERNEL_qwen4_attn_tree_prep_q4)
+        uint code, sm_packed;
+        q4_quantize_lane(vb, code, sm_packed);
+        uint peer_code = subgroupShuffleXor(code, 1u);
+        if ((tid & 1u) == 0u) {
+            U8(arg(9) + cache_row * (D / 2u)).v[tid >> 1u] = uint8_t(code | (peer_code << 4u));
+        }
+        if (thread_index_in_simdgroup == 0u) {
+            U32(arg(10) + 4ul * (cache_row * (D / KV_Q4_GROUP))).v[tid >> 5u] = sm_packed;
+        }
+#elif defined(KERNEL_qwen4_attn_tree_prep_nvfp4)
+        uint code, scale_byte;
+        nvfp4_quantize_lane(vb, code, scale_byte);
+        uint peer_code = subgroupShuffleXor(code, 1u);
+        if ((tid & 1u) == 0u) {
+            U8(arg(9) + cache_row * (D / 2u)).v[tid >> 1u] = uint8_t(code | (peer_code << 4u));
+        }
+        if ((tid & 15u) == 0u) {
+            U8(arg(10) + cache_row * (D / KV_NVFP4_GROUP)).v[tid >> 4u] = uint8_t(scale_byte);
+        }
+#endif
+        return;
+    }
+
+    if (wg < nq + 2u * nkv + n_idx) {
+        const uint h = wg - (nq + 2u * nkv);
+        const uint seg = row * n_idx + h;
+        U16 src = U16(arg(11) + 2ul * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(h) * idx_D));
+        U16 dst = U16(arg(13) + 2ul * uint64_t(seg) * idx_D);
+        U16 w = U16(arg(12));
+        const float val = tid < idx_D ? bf16_value(src.v[tid]) : 0.0;
+        precise float acc = subgroupAdd(val * val);
+        if (thread_index_in_simdgroup == 0u) prep_partial[simdgroup_index_in_threadgroup] = acc;
+        barrier();
+        if (tid == 0u) {
+            precise float total = 0.0;
+            const uint sgs = (idx_D + 31u) / 32u;
+            for (uint i = 0u; i < sgs; ++i) total += prep_partial[i];
+            prep_inv_rms = inversesqrt(total / float(idx_D) + eps);
+        }
+        barrier();
+        if (tid < idx_D) {
+            precise float n = val * prep_inv_rms * (1.0 + bf16_value(w.v[tid]));
+            prep_normed[tid] = q4t_qsa_bf16_u16(n);
+        }
+        barrier();
+        if (tid < idx_D) {
+            const uint half_rot = rot / 2u;
+            if (tid < half_rot) {
+                precise float angle = q4t_rope_position(rope_pos, rope_delta) * pow(theta, -2.0 * float(tid) / float(rot));
+                precise float c = qsa_round_bf16(cos(angle));
+                precise float s = qsa_round_bf16(sin(angle));
+                precise float l = bf16_value(prep_normed[tid]);
+                precise float hi_v = bf16_value(prep_normed[half_rot + tid]);
+                precise float lc = l * c, hs = hi_v * s, hc = hi_v * c, ls = l * s;
+                precise float lo = qsa_round_bf16(lc) - qsa_round_bf16(hs);
+                precise float hi = qsa_round_bf16(hc) + qsa_round_bf16(ls);
+                dst.v[tid] = q4t_qsa_bf16_u16(lo);
+                dst.v[half_rot + tid] = q4t_qsa_bf16_u16(hi);
+            } else if (tid >= rot) {
+                dst.v[tid] = prep_normed[tid];
+            }
+        }
+        return;
+    }
+
+    if (tid < idx_D) {
+        U16(arg(14) + 2ul * uint64_t(slot_pos) * idx_D).v[tid] =
+            U16(arg(11) + 2ul * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(n_idx) * idx_D)).v[tid];
+    }
+}
+#endif
+
+// ===========================================================================
+// 6. Dense Tree-Masked Split-64 SDPA (4 Q-Heads Folded per WG) + Gated Combine
+// ===========================================================================
+// Buffers: 0 q [M, nq, D] bf16, 1 k_vals, 2 k_scales, 3 v_vals, 4 v_scales,
+//          5 partials [M * nq * splits, D] f32, 6 stats [M * nq * splits, 2] f32,
+//          7 tree_masks [16] u32.
+// Params:  8 D, 9 max_seq, 10 pos0, 11 splits, 12 nq, 13 group, 14 scale (f32).
+// Grid:    Threadgroups (nkv * ceil(group / 4), splits, M), threadgroup (256, 1, 1).
+#if defined(KERNEL_qwen4_sdpa_tree_split_bf16) || defined(KERNEL_qwen4_sdpa_tree_split_q8) || \
+    defined(KERNEL_qwen4_sdpa_tree_split_q4) || defined(KERNEL_qwen4_sdpa_tree_split_nvfp4)
+shared vec4 sdpa_scores[SDPA_TREE_SPLIT];
+shared vec4 sdpa_part[TG / 32];
+shared vec4 sdpa_part_sum[TG / 32];
+shared vec4 sdpa_red;
+shared vec4 sdpa_v_stage[2][(TG / 32) * 64];
+
+void main() {
+    const uint D = arg_u32(8), max_seq = arg_u32(9), pos0 = arg_u32(10);
+    const uint splits = arg_u32(11), nq = arg_u32(12), group = arg_u32(13);
+    const float scale = arg_f32(14);
+
+    const uint hg = threadgroup_position_in_grid.x;
+    const uint split = threadgroup_position_in_grid.y;
+    const uint r = threadgroup_position_in_grid.z;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    const uint h_groups_per_kv = (group + QSA_HPP - 1u) / QSA_HPP;
+    const uint kh = hg / h_groups_per_kv;
+    const uint h0 = (hg % h_groups_per_kv) * QSA_HPP;
+    const uint gh = min(uint(QSA_HPP), group - h0);
+    const uint64_t hq0 = uint64_t(r) * nq + uint64_t(kh) * group + uint64_t(h0);
+
+    const uint len = pos0 + r + 1u;
+    const uint base = split * SDPA_TREE_SPLIT;
+    const uint count = base < len ? min(SDPA_TREE_SPLIT, len - base) : 0u;
+    const uint tmask = U32(arg(7)).v[r];
+
+    F32 st_out = F32(arg(6) + 8ul * (hq0 * splits + split));
+    F32x4 part_out = F32x4(arg(5) + 4ul * ((hq0 * splits + split) * D));
+
+    if (count == 0u) {
+        if (tid == 0u) {
+            for (uint h = 0u; h < QSA_HPP; ++h) {
+                if (h < gh) {
+                    st_out.v[2u * splits * h] = NEG_INFINITY;
+                    st_out.v[2u * splits * h + 1u] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    const bool has_d = (lane * 8u) < D;
+    vec4 qa[QSA_HPP];
+    vec4 qb[QSA_HPP];
+#ifdef KERNEL_qwen4_sdpa_tree_split_q4
+    vec4 q_sum = vec4(0.0);
+#endif
+    for (uint h = 0u; h < QSA_HPP; ++h) {
+        qa[h] = vec4(0.0);
+        qb[h] = vec4(0.0);
+        if (h < gh && has_d) {
+            uvec4 qh = U32x4(arg(0) + 2ul * (hq0 + h) * D).v[lane];
+            qa[h] = bf4(qh.xy);
+            qb[h] = bf4(qh.zw);
+#ifdef KERNEL_qwen4_sdpa_tree_split_q4
+            q_sum[h] = (qa[h].x + qa[h].y) + (qa[h].z + qa[h].w)
+                     + (qb[h].x + qb[h].y) + (qb[h].z + qb[h].w);
+#endif
+        }
+    }
+
+    const uint64_t head_row = uint64_t(kh) * max_seq;
+#ifdef KERNEL_qwen4_sdpa_tree_split_bf16
+    U32x4 k_head = U32x4(arg(1) + 2ul * head_row * D);
+    U32x4 v_head = U32x4(arg(3) + 2ul * head_row * D);
+    const uint row_step = D / 8u;
+#elif defined(KERNEL_qwen4_sdpa_tree_split_q8)
+    const uint groups = D / KV_Q8_GROUP;
+    U32x2 k_head = U32x2(arg(1) + head_row * D);
+    U32x2 v_head = U32x2(arg(3) + head_row * D);
+    F16 ks_head = F16(arg(2) + 2ul * head_row * groups);
+    F16 vs_head = F16(arg(4) + 2ul * head_row * groups);
+    const uint row_step = D / 8u;
+#elif defined(KERNEL_qwen4_sdpa_tree_split_q4)
+    const uint groups = D / KV_Q4_GROUP;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u));
+    U32 v_head = U32(arg(3) + head_row * (D / 2u));
+    U32 ks_head = U32(arg(2) + 4ul * head_row * groups);
+    U32 vs_head = U32(arg(4) + 4ul * head_row * groups);
+    const uint row_step = D / 8u;
+#elif defined(KERNEL_qwen4_sdpa_tree_split_nvfp4)
+    const uint groups = D / KV_NVFP4_GROUP;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u));
+    U32 v_head = U32(arg(3) + head_row * (D / 2u));
+    U8 ks_head = U8(arg(2) + head_row * groups);
+    U8 vs_head = U8(arg(4) + head_row * groups);
+    const uint row_step = D / 8u;
+#endif
+
+    vec4 local_max = vec4(NEG_INFINITY);
+    for (uint p = sg; p < count; p += TG / 32) {
+        const uint t = base + p;
+        const bool valid = (t < pos0) || (((tmask >> (t - pos0)) & 1u) != 0u);
+        if (!valid) {
+            if (lane == 0u) sdpa_scores[p] = vec4(NEG_INFINITY);
+            continue;
+        }
+        vec4 dots = vec4(0.0);
+        if (has_d) {
+#ifdef KERNEL_qwen4_sdpa_tree_split_bf16
+            uvec4 kq = k_head.v[t * row_step + lane];
+            vec4 ka = bf4(kq.xy);
+            vec4 kb = bf4(kq.zw);
+            dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                        dot(ka, qa[1]) + dot(kb, qb[1]),
+                        dot(ka, qa[2]) + dot(kb, qb[2]),
+                        dot(ka, qa[3]) + dot(kb, qb[3]));
+#elif defined(KERNEL_qwen4_sdpa_tree_split_q8)
+            uvec2 kq = k_head.v[t * row_step + lane];
+            float ksc = float(ks_head.v[t * groups + (lane >> 2u)]);
+            vec4 ka = char4(kq.x) * ksc;
+            vec4 kb = char4(kq.y) * ksc;
+            dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                        dot(ka, qa[1]) + dot(kb, qb[1]),
+                        dot(ka, qa[2]) + dot(kb, qb[2]),
+                        dot(ka, qa[3]) + dot(kb, qb[3]));
+#elif defined(KERNEL_qwen4_sdpa_tree_split_q4)
+            uint kq = k_head.v[t * row_step + lane];
+            uint ksm = ks_head.v[t * groups + (lane >> 2u)];
+            vec4 ka, kb;
+            q4_unpack_u32_codes(kq, ka, kb);
+            vec2 sm = unpackHalf2x16(ksm);
+            vec4 d0 = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                           dot(ka, qa[1]) + dot(kb, qb[1]),
+                           dot(ka, qa[2]) + dot(kb, qb[2]),
+                           dot(ka, qa[3]) + dot(kb, qb[3]));
+            dots = fma(vec4(sm.x), d0, vec4(sm.y) * q_sum);
+#elif defined(KERNEL_qwen4_sdpa_tree_split_nvfp4)
+            uint kq = k_head.v[t * row_step + lane];
+            uint ksb = uint(ks_head.v[t * groups + (lane >> 1u)]);
+            vec4 ka, kb;
+            nvfp4_decode_u32_vec(kq, ksb, ka, kb);
+            dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                        dot(ka, qa[1]) + dot(kb, qb[1]),
+                        dot(ka, qa[2]) + dot(kb, qb[2]),
+                        dot(ka, qa[3]) + dot(kb, qb[3]));
+#endif
+        }
+        vec4 s = subgroupAdd(dots) * scale;
+        if (lane == 0u) sdpa_scores[p] = s;
+        local_max = max(local_max, s);
+    }
+
+    vec4 sg_max = subgroupMax(local_max);
+    if (lane == 0u) sdpa_part[sg] = sg_max;
+    barrier();
+    if (tid == 0u) {
+        vec4 m = vec4(NEG_INFINITY);
+        for (uint i = 0u; i < TG / 32; ++i) m = max(m, sdpa_part[i]);
+        sdpa_red = m;
+    }
+    barrier();
+    vec4 chunk_max = sdpa_red;
+
+    vec4 e = vec4(0.0);
+    if (tid < count) {
+        vec4 sc = sdpa_scores[tid];
+        for (uint h = 0u; h < QSA_HPP; ++h) {
+            e[h] = (sc[h] != NEG_INFINITY && chunk_max[h] != NEG_INFINITY)
+                ? exp(sc[h] - chunk_max[h])
+                : 0.0;
+        }
+        sdpa_scores[tid] = e;
+    }
+    vec4 local_sum = subgroupAdd(e);
+    if (lane == 0u) sdpa_part_sum[sg] = local_sum;
+    barrier();
+    if (tid == 0u) {
+        vec4 s = vec4(0.0);
+        for (uint i = 0u; i < TG / 32; ++i) s += sdpa_part_sum[i];
+        for (uint h = 0u; h < QSA_HPP; ++h) {
+            if (h < gh) {
+                st_out.v[2u * splits * h] = chunk_max[h];
+                st_out.v[2u * splits * h + 1u] = s[h];
+            }
+        }
+    }
+
+    vec4 acc0[QSA_HPP];
+    vec4 acc1[QSA_HPP];
+    for (uint h = 0u; h < QSA_HPP; ++h) {
+        acc0[h] = vec4(0.0);
+        acc1[h] = vec4(0.0);
+    }
+#ifdef KERNEL_qwen4_sdpa_tree_split_q4
+    vec4 bias_acc = vec4(0.0);
+#endif
+    for (uint p = sg; p < count; p += TG / 32) {
+        const uint t = base + p;
+        const bool valid = (t < pos0) || (((tmask >> (t - pos0)) & 1u) != 0u);
+        if (!valid || !has_d) continue;
+        vec4 wgt = sdpa_scores[p];
+#ifdef KERNEL_qwen4_sdpa_tree_split_bf16
+        uvec4 vq = v_head.v[t * row_step + lane];
+        vec4 va = bf4(vq.xy);
+        vec4 vb = bf4(vq.zw);
+#elif defined(KERNEL_qwen4_sdpa_tree_split_q8)
+        uvec2 vq = v_head.v[t * row_step + lane];
+        float vsc = float(vs_head.v[t * groups + (lane >> 2u)]);
+        vec4 va = char4(vq.x) * vsc;
+        vec4 vb = char4(vq.y) * vsc;
+#elif defined(KERNEL_qwen4_sdpa_tree_split_q4)
+        uint vq = v_head.v[t * row_step + lane];
+        uint vsm = vs_head.v[t * groups + (lane >> 2u)];
+        vec4 va, vb;
+        q4_unpack_u32_codes(vq, va, vb);
+        vec2 sm = unpackHalf2x16(vsm);
+        bias_acc = fma(wgt, vec4(sm.y), bias_acc);
+        wgt *= sm.x;
+#elif defined(KERNEL_qwen4_sdpa_tree_split_nvfp4)
+        uint vq = v_head.v[t * row_step + lane];
+        uint vsb = uint(vs_head.v[t * groups + (lane >> 1u)]);
+        vec4 va, vb;
+        nvfp4_decode_u32_vec(vq, vsb, va, vb);
+#endif
+        acc0[0] += wgt.x * va; acc1[0] += wgt.x * vb;
+        acc0[1] += wgt.y * va; acc1[1] += wgt.y * vb;
+        acc0[2] += wgt.z * va; acc1[2] += wgt.z * vb;
+        acc0[3] += wgt.w * va; acc1[3] += wgt.w * vb;
+    }
+#ifdef KERNEL_qwen4_sdpa_tree_split_q4
+    if (has_d) {
+        for (uint h = 0u; h < QSA_HPP; ++h) {
+            acc0[h] += vec4(bias_acc[h]);
+            acc1[h] += vec4(bias_acc[h]);
+        }
+    }
+#endif
+
+    const uint d4 = D / 4u;
+    for (uint hb = 0u; hb < QSA_HPP; hb += 2u) {
+        if (hb < gh) {
+            const uint nh = min(2u, gh - hb);
+            if (has_d) {
+                for (uint h = 0u; h < 2u; ++h) {
+                    sdpa_v_stage[h][sg * 64u + lane * 2u] = acc0[hb + h];
+                    sdpa_v_stage[h][sg * 64u + lane * 2u + 1u] = acc1[hb + h];
+                }
+            }
+            barrier();
+            if (tid < d4) {
+                for (uint h = 0u; h < 2u; ++h) {
+                    if (h < nh) {
+                        vec4 acc = vec4(0.0);
+                        for (uint s = 0u; s < TG / 32; ++s) {
+                            acc += sdpa_v_stage[h][s * 64u + tid];
+                        }
+                        part_out.v[(hb + h) * splits * d4 + tid] = acc;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}
+#endif
+
+// Combines split-attention partials and applies BF16 sigmoid output gate.
+// Buffers: 0 partials [total_heads * splits, D] f32, 1 stats [total_heads * splits, 2] f32,
+//          2 gate [total_heads, D] bf16, 3 out [total_heads, D] bf16.
+// Params:  4 D, 5 splits, 6 total_heads.
+// Grid:    Threadgroups (total_heads, 1, 1), threadgroup (256, 1, 1).
+#ifdef KERNEL_qwen4_sdpa_tree_combine_gate
+void main() {
+    const uint D = arg_u32(4), splits = arg_u32(5), total_heads = arg_u32(6);
+    const uint hq = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    if (hq >= total_heads || tid >= D) return;
+
+    F32 stats = F32(arg(1) + 8ul * uint64_t(hq) * splits);
+    float m_max = NEG_INFINITY;
+    for (uint s = 0u; s < splits; ++s) {
+        m_max = max(m_max, stats.v[2u * s]);
+    }
+    float l_tot = 0.0;
+    float acc = 0.0;
+    F32 partials = F32(arg(0) + 4ul * uint64_t(hq) * splits * D);
+    for (uint s = 0u; s < splits; ++s) {
+        const float ms = stats.v[2u * s];
+        const float ls = stats.v[2u * s + 1u];
+        if (ms != NEG_INFINITY && ls > 0.0) {
+            const float w = exp(ms - m_max);
+            l_tot += ls * w;
+            acc += partials.v[s * D + tid] * w;
+        }
+    }
+    const float inv_l = l_tot > 0.0 ? (1.0 / l_tot) : 0.0;
+    const float val = bf16_value(bf16_bits(acc * inv_l));
+    const float g = bf16_value(U16(arg(2) + 2ul * uint64_t(hq) * D).v[tid]);
+    U16(arg(3) + 2ul * uint64_t(hq) * D).v[tid] = bf16_bits(val / (1.0 + exp(-g)));
+}
+#endif
+
+// ===========================================================================
+// 7. Exact Long-Context QSA Sparse Tree Attention
+// ===========================================================================
+// Computes tree-local complete block keys [nb_prefix .. nb_total(r)) per node r.
+// Buffers: 0 idx_keys [max_seq, idx_D] bf16, 1 k_norm [idx_D] bf16,
+//          2 extra_blk_keys [M, max_extra, idx_D] bf16,
+//          3 tree_depths [16] u32, 4 path_lut [16 * 16] u32.
+// Params:  5 idx_D, 6 ratio, 7 pos0, 8 max_extra, 9 rot, 10 theta, 11 eps, 12 rope_delta.
+// Grid:    Threadgroups (max_extra, M, 1), threadgroup (idx_D, 1, 1).
+#ifdef KERNEL_qwen4_qsa_tree_extra_blk_keys
+shared float eb_partial[TG / 32];
+shared float eb_inv_rms;
+shared uint16_t eb_normed[TG];
+
+void main() {
+    const uint idx_D = arg_u32(5), ratio = arg_u32(6), pos0 = arg_u32(7);
+    const uint max_extra = arg_u32(8), rot = arg_u32(9);
+    const float theta = arg_f32(10), eps = arg_f32(11);
+    const int rope_delta = arg_i32(12);
+    const uint e = threadgroup_position_in_grid.x;
+    const uint r = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+
+    const uint nb_prefix = pos0 / ratio;
+    const uint depth = U32(arg(3)).v[r];
+    const uint nb_total = (pos0 + depth + 1u) / ratio;
+    const uint b = nb_prefix + e;
+    if (b >= nb_total) return;
+
+    U32 path_lut = U32(arg(4));
+    precise float pooled = 0.0;
+    for (uint i = 0u; i < ratio; ++i) {
+        const uint lt = b * ratio + i;
+        const uint slot = (lt < pos0) ? lt : (pos0 + path_lut.v[r * TREE_MAX_NODES + (lt - pos0)]);
+        pooled += bf16_value(U16(arg(0) + 2ul * uint64_t(slot) * idx_D).v[tid]);
+    }
+    precise float mean = pooled / float(ratio);
+    const float value = qsa_round_bf16(mean);
+
+    precise float acc = subgroupAdd(value * value);
+    if (thread_index_in_simdgroup == 0u) eb_partial[simdgroup_index_in_threadgroup] = acc;
+    barrier();
+    if (tid == 0u) {
+        precise float total = 0.0;
+        for (uint i = 0u; i < (idx_D + 31u) / 32u; ++i) total += eb_partial[i];
+        eb_inv_rms = inversesqrt(total / float(idx_D) + eps);
+    }
+    barrier();
+    precise float n = value * eb_inv_rms * (1.0 + bf16_value(U16(arg(1)).v[tid]));
+    eb_normed[tid] = q4t_qsa_bf16_u16(n);
+    barrier();
+
+    U16 dst = U16(arg(2) + 2ul * (uint64_t(r) * max_extra + e) * idx_D);
+    const uint half_rot = rot / 2u;
+    if (tid < half_rot) {
+        precise float angle = q4t_rope_position(b * ratio, rope_delta) * pow(theta, -2.0 * float(tid) / float(rot));
+        precise float c = qsa_round_bf16(cos(angle));
+        precise float s = qsa_round_bf16(sin(angle));
+        precise float l = bf16_value(eb_normed[tid]);
+        precise float hi_v = bf16_value(eb_normed[half_rot + tid]);
+        precise float lc = l * c, hs = hi_v * s, hc = hi_v * c, ls = l * s;
+        precise float lo = qsa_round_bf16(lc) - qsa_round_bf16(hs);
+        precise float hi = qsa_round_bf16(hc) + qsa_round_bf16(ls);
+        dst.v[tid] = q4t_qsa_bf16_u16(lo);
+        dst.v[half_rot + tid] = q4t_qsa_bf16_u16(hi);
+    } else if (tid >= rot) {
+        dst.v[tid] = eb_normed[tid];
+    }
+}
+#endif
+
+// Scores all visible blocks 0..nb_total(r) for each tree node r.
+// Buffers: 0 idx_q [M, NH, idx_D] bf16, 1 blk_keys [max_blocks, idx_D] bf16,
+//          2 extra_blk_keys [M, max_extra, idx_D] bf16,
+//          3 scores [M, nb_max] f32, 4 tree_depths [16] u32.
+// Params:  5 idx_D, 6 NH, 7 nb_max, 8 pos0, 9 ratio, 10 max_extra, 11 inv_sqrt_d.
+// Grid:    Threadgroups (ceil(nb_max / 256), M, 1), threadgroup (256, 1, 1).
+#ifdef KERNEL_qwen4_qsa_tree_scores_f32
+shared vec4 qts_q[4 * 128 / 4];
+
+void main() {
+    const uint idx_D = arg_u32(5), NH = arg_u32(6), nb_max = arg_u32(7);
+    const uint pos0 = arg_u32(8), ratio = arg_u32(9), max_extra = arg_u32(10);
+    const float inv_sqrt_d = arg_f32(11);
+    const uint tid = thread_index_in_threadgroup;
+    const uint qi = threadgroup_position_in_grid.y;
+
+    U32x2 q_row = U32x2(arg(0) + 2ul * uint64_t(qi) * NH * idx_D);
+    const uint q_vecs = NH * idx_D / 4u;
+    for (uint i = tid; i < 4u * 128u / 4u; i += TG) {
+        qts_q[i] = i < q_vecs ? bf4(q_row.v[i]) : vec4(0.0);
+    }
+    barrier();
+
+    const uint b = threadgroup_position_in_grid.x * TG + tid;
+    if (b >= nb_max) return;
+    const uint nb_prefix = pos0 / ratio;
+    const uint nb = (pos0 + U32(arg(4)).v[qi] + 1u) / ratio;
+    float score = NEG_INFINITY;
+    if (b < nb) {
+        const uint64_t k_addr = (b < nb_prefix)
+            ? (arg(1) + 2ul * uint64_t(b) * idx_D)
+            : (arg(2) + 2ul * (uint64_t(qi) * max_extra + (b - nb_prefix)) * idx_D);
+        U32x4 krow = U32x4(k_addr);
+        const uint loads = idx_D / 8u;
+        const uint head = idx_D / 4u;
+        vec4 dots = vec4(0.0);
+        for (uint i = 0u; i < loads; ++i) {
+            uvec4 kq = krow.v[i];
+            vec4 ka = bf4(kq.xy);
+            vec4 kb = bf4(kq.zw);
+            const uint at = 2u * i;
+            dots += vec4(
+                dot(ka, qts_q[at]) + dot(kb, qts_q[at + 1u]),
+                dot(ka, qts_q[head + at]) + dot(kb, qts_q[head + at + 1u]),
+                dot(ka, qts_q[2u * head + at]) + dot(kb, qts_q[2u * head + at + 1u]),
+                dot(ka, qts_q[3u * head + at]) + dot(kb, qts_q[3u * head + at + 1u])
+            );
+        }
+        score = 0.0;
+        for (uint h = 0u; h < 4u; ++h) {
+            if (h < NH) score += max(dots[h], 0.0);
+        }
+        score *= inv_sqrt_d;
+    }
+    F32(arg(3) + 4ul * uint64_t(qi) * nb_max).v[b] = score;
+}
+#endif
+
+// Per-tree-node top-k block selection using `qsa_select_ballot_body`.
+// Buffers: 0 scores [M, nb_max] f32, 1 sel [M, k_max] u32, 2 n_sel [M] u32,
+//          3 tree_depths [16] u32.
+// Params:  4 nb_max, 5 pos0, 6 ratio, 7 k_max.
+// Grid:    Threadgroups (M, 1, 1), threadgroup (512, 1, 1).
+#ifdef KERNEL_qwen4_qsa_tree_select_blocks
+uint qsa_key(float s) {
+    return floatBitsToUint(s > 0.0 ? s : 0.0);
+}
+uvec4 qsa_key(vec4 s) {
+    return floatBitsToUint(mix(vec4(0.0), s, greaterThan(s, vec4(0.0))));
+}
+const uint QSA_NO_KEY = 0x80000000u;
+uint qsa_key_at(F32 row, uint b, uint nb) {
+    float s = row.v[min(b, nb - 1u)];
+    return b < nb ? qsa_key(s) : QSA_NO_KEY;
+}
+#define QSA_SELECT_BALLOT_IMPL
+#include "qsa_select.glsl"
+#undef QSA_SELECT_BALLOT_IMPL
+
+void main() {
+    const uint nb_max = arg_u32(4), pos0 = arg_u32(5), ratio = arg_u32(6), k_max = arg_u32(7);
+    const uint qi = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint nb = (pos0 + U32(arg(3)).v[qi] + 1u) / ratio;
+    F32 row = F32(arg(0) + 4ul * uint64_t(qi) * nb_max);
+    U32 sel_row = U32(arg(1) + 4ul * uint64_t(qi) * k_max);
+    U32 n_sel = U32(arg(2));
+
+    if (k_max == 0u) {
+        if (tid == 0u) n_sel.v[qi] = 0u;
+        return;
+    }
+    if (nb <= k_max) {
+        for (uint b = tid; b < nb; b += QSA_SELECT_TG) sel_row.v[b] = b;
+        if (tid == 0u) n_sel.v[qi] = nb;
+        return;
+    }
+    qsa_select_ballot_body(row, sel_row, nb, k_max);
+    if (tid == 0u) n_sel.v[qi] = k_max;
+}
+#endif
+
+// QSA sparse tree split-256 attention (4 Q-heads folded per WG).
+// Buffers: 0 q [M, nq, D] bf16, 1 k_vals, 2 k_scales, 3 v_vals, 4 v_scales,
+//          5 sel [M, k_max] u32, 6 n_sel [M] u32,
+//          7 partials [M * nq * splits, D] f32, 8 stats [M * nq * splits, 2] f32,
+//          9 tree_depths [16] u32, 10 path_lut [16 * 16] u32.
+// Params:  11 D, 12 max_seq, 13 nq, 14 group, 15 k_max, 16 ratio, 17 pos0,
+//          18 splits, 19 scale (f32).
+// Grid:    Threadgroups (nkv * ceil(group / 4), splits, M), threadgroup (256, 1, 1).
+#if defined(KERNEL_qwen4_qsa_tree_attn_split_bf16) || defined(KERNEL_qwen4_qsa_tree_attn_split_q8) || \
+    defined(KERNEL_qwen4_qsa_tree_attn_split_q4) || defined(KERNEL_qwen4_qsa_tree_attn_split_nvfp4)
+shared vec4 qsa_tr_scores[QSA_TREE_SPLIT];
+shared vec4 qsa_tr_part[TG / 32];
+shared vec4 qsa_tr_part_sum[TG / 32];
+shared vec4 qsa_tr_red;
+shared uint qsa_tr_tok[QSA_TREE_SPLIT];
+shared vec4 qsa_tr_v_stage[2][(TG / 32) * 64];
+
+void main() {
+    const uint D = arg_u32(11), max_seq = arg_u32(12), nq = arg_u32(13);
+    const uint group = arg_u32(14), k_max = arg_u32(15), ratio = arg_u32(16);
+    const uint pos0 = arg_u32(17), splits = arg_u32(18);
+    const float scale = arg_f32(19);
+
+    const uint hg = threadgroup_position_in_grid.x;
+    const uint split = threadgroup_position_in_grid.y;
+    const uint r = threadgroup_position_in_grid.z;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    const uint h_groups_per_kv = (group + QSA_HPP - 1u) / QSA_HPP;
+    const uint kh = hg / h_groups_per_kv;
+    const uint h0 = (hg % h_groups_per_kv) * QSA_HPP;
+    const uint gh = min(uint(QSA_HPP), group - h0);
+    const uint64_t hq0 = uint64_t(r) * nq + uint64_t(kh) * group + uint64_t(h0);
+
+    const uint depth = U32(arg(9)).v[r];
+    const uint logical_pos = pos0 + depth;
+    const uint nblk = U32(arg(6)).v[r];
+    const uint in_blocks = nblk * ratio;
+    const uint tail_start = ((logical_pos + 1u) / ratio) * ratio;
+    const uint tail_len = (logical_pos + 1u) - tail_start;
+    const uint total_toks = in_blocks + tail_len;
+    const uint slot0 = split * QSA_TREE_SPLIT;
+    const uint count = slot0 < total_toks ? min(QSA_TREE_SPLIT, total_toks - slot0) : 0u;
+
+    F32 st_out = F32(arg(8) + 8ul * (hq0 * splits + split));
+    F32x4 part_out = F32x4(arg(7) + 4ul * ((hq0 * splits + split) * D));
+
+    if (count == 0u) {
+        if (tid == 0u) {
+            for (uint h = 0u; h < QSA_HPP; ++h) {
+                if (h < gh) {
+                    st_out.v[2u * splits * h] = NEG_INFINITY;
+                    st_out.v[2u * splits * h + 1u] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    if (tid < count) {
+        const uint i = slot0 + tid;
+        uint lt;
+        if (i < in_blocks) {
+            const uint blk = i / ratio;
+            const uint id = U32(arg(5) + 4ul * uint64_t(r) * k_max).v[blk];
+            lt = id * ratio + (i - blk * ratio);
+        } else {
+            lt = tail_start + (i - in_blocks);
+        }
+        qsa_tr_tok[tid] = (lt < pos0)
+            ? lt
+            : (pos0 + U32(arg(10)).v[r * TREE_MAX_NODES + (lt - pos0)]);
+    }
+    barrier();
+
+    const bool has_d = (lane * 8u) < D;
+    vec4 qa[QSA_HPP];
+    vec4 qb[QSA_HPP];
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_q4
+    vec4 q_sum = vec4(0.0);
+#endif
+    for (uint h = 0u; h < QSA_HPP; ++h) {
+        qa[h] = vec4(0.0);
+        qb[h] = vec4(0.0);
+        if (h < gh && has_d) {
+            uvec4 qh = U32x4(arg(0) + 2ul * (hq0 + h) * D).v[lane];
+            qa[h] = bf4(qh.xy);
+            qb[h] = bf4(qh.zw);
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_q4
+            q_sum[h] = (qa[h].x + qa[h].y) + (qa[h].z + qa[h].w)
+                     + (qb[h].x + qb[h].y) + (qb[h].z + qb[h].w);
+#endif
+        }
+    }
+
+    const uint64_t head_row = uint64_t(kh) * max_seq;
+    const uint row_step = D / 8u;
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_bf16
+    U32x4 k_head = U32x4(arg(1) + 2ul * head_row * D);
+    U32x4 v_head = U32x4(arg(3) + 2ul * head_row * D);
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_q8)
+    const uint groups = D / KV_Q8_GROUP;
+    U32x2 k_head = U32x2(arg(1) + head_row * D);
+    U32x2 v_head = U32x2(arg(3) + head_row * D);
+    F16 ks_head = F16(arg(2) + 2ul * head_row * groups);
+    F16 vs_head = F16(arg(4) + 2ul * head_row * groups);
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_q4)
+    const uint groups = D / KV_Q4_GROUP;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u));
+    U32 v_head = U32(arg(3) + head_row * (D / 2u));
+    U32 ks_head = U32(arg(2) + 4ul * head_row * groups);
+    U32 vs_head = U32(arg(4) + 4ul * head_row * groups);
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_nvfp4)
+    const uint groups = D / KV_NVFP4_GROUP;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u));
+    U32 v_head = U32(arg(3) + head_row * (D / 2u));
+    U8 ks_head = U8(arg(2) + head_row * groups);
+    U8 vs_head = U8(arg(4) + head_row * groups);
+#endif
+
+    vec4 local_max = vec4(NEG_INFINITY);
+    for (uint p = sg; p < count; p += TG / 32) {
+        const uint t = qsa_tr_tok[p];
+        vec4 dots = vec4(0.0);
+        if (has_d) {
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_bf16
+            uvec4 kq = k_head.v[t * row_step + lane];
+            vec4 ka = bf4(kq.xy);
+            vec4 kb = bf4(kq.zw);
+            dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                        dot(ka, qa[1]) + dot(kb, qb[1]),
+                        dot(ka, qa[2]) + dot(kb, qb[2]),
+                        dot(ka, qa[3]) + dot(kb, qb[3]));
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_q8)
+            uvec2 kq = k_head.v[t * row_step + lane];
+            float ksc = float(ks_head.v[t * groups + (lane >> 2u)]);
+            vec4 ka = char4(kq.x) * ksc;
+            vec4 kb = char4(kq.y) * ksc;
+            dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                        dot(ka, qa[1]) + dot(kb, qb[1]),
+                        dot(ka, qa[2]) + dot(kb, qb[2]),
+                        dot(ka, qa[3]) + dot(kb, qb[3]));
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_q4)
+            uint kq = k_head.v[t * row_step + lane];
+            uint ksm = ks_head.v[t * groups + (lane >> 2u)];
+            vec4 ka, kb;
+            q4_unpack_u32_codes(kq, ka, kb);
+            vec2 sm = unpackHalf2x16(ksm);
+            vec4 d0 = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                           dot(ka, qa[1]) + dot(kb, qb[1]),
+                           dot(ka, qa[2]) + dot(kb, qb[2]),
+                           dot(ka, qa[3]) + dot(kb, qb[3]));
+            dots = fma(vec4(sm.x), d0, vec4(sm.y) * q_sum);
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_nvfp4)
+            uint kq = k_head.v[t * row_step + lane];
+            uint ksb = uint(ks_head.v[t * groups + (lane >> 1u)]);
+            vec4 ka, kb;
+            nvfp4_decode_u32_vec(kq, ksb, ka, kb);
+            dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                        dot(ka, qa[1]) + dot(kb, qb[1]),
+                        dot(ka, qa[2]) + dot(kb, qb[2]),
+                        dot(ka, qa[3]) + dot(kb, qb[3]));
+#endif
+        }
+        vec4 s = subgroupAdd(dots) * scale;
+        if (lane == 0u) qsa_tr_scores[p] = s;
+        local_max = max(local_max, s);
+    }
+
+    vec4 sg_max = subgroupMax(local_max);
+    if (lane == 0u) qsa_tr_part[sg] = sg_max;
+    barrier();
+    if (tid == 0u) {
+        vec4 m = vec4(NEG_INFINITY);
+        for (uint i = 0u; i < TG / 32; ++i) m = max(m, qsa_tr_part[i]);
+        qsa_tr_red = m;
+    }
+    barrier();
+    vec4 chunk_max = qsa_tr_red;
+
+    vec4 e = vec4(0.0);
+    if (tid < count) {
+        e = exp(qsa_tr_scores[tid] - chunk_max);
+        qsa_tr_scores[tid] = e;
+    }
+    vec4 local_sum = subgroupAdd(e);
+    if (lane == 0u) qsa_tr_part_sum[sg] = local_sum;
+    barrier();
+    if (tid == 0u) {
+        vec4 s = vec4(0.0);
+        for (uint i = 0u; i < TG / 32; ++i) s += qsa_tr_part_sum[i];
+        for (uint h = 0u; h < QSA_HPP; ++h) {
+            if (h < gh) {
+                st_out.v[2u * splits * h] = chunk_max[h];
+                st_out.v[2u * splits * h + 1u] = s[h];
+            }
+        }
+    }
+
+    vec4 acc0[QSA_HPP];
+    vec4 acc1[QSA_HPP];
+    for (uint h = 0u; h < QSA_HPP; ++h) {
+        acc0[h] = vec4(0.0);
+        acc1[h] = vec4(0.0);
+    }
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_q4
+    vec4 bias_acc = vec4(0.0);
+#endif
+    for (uint p = sg; p < count; p += TG / 32) {
+        if (!has_d) continue;
+        const uint t = qsa_tr_tok[p];
+        vec4 wgt = qsa_tr_scores[p];
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_bf16
+        uvec4 vq = v_head.v[t * row_step + lane];
+        vec4 va = bf4(vq.xy);
+        vec4 vb = bf4(vq.zw);
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_q8)
+        uvec2 vq = v_head.v[t * row_step + lane];
+        float vsc = float(vs_head.v[t * groups + (lane >> 2u)]);
+        vec4 va = char4(vq.x) * vsc;
+        vec4 vb = char4(vq.y) * vsc;
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_q4)
+        uint vq = v_head.v[t * row_step + lane];
+        uint vsm = vs_head.v[t * groups + (lane >> 2u)];
+        vec4 va, vb;
+        q4_unpack_u32_codes(vq, va, vb);
+        vec2 sm = unpackHalf2x16(vsm);
+        bias_acc = fma(wgt, vec4(sm.y), bias_acc);
+        wgt *= sm.x;
+#elif defined(KERNEL_qwen4_qsa_tree_attn_split_nvfp4)
+        uint vq = v_head.v[t * row_step + lane];
+        uint vsb = uint(vs_head.v[t * groups + (lane >> 1u)]);
+        vec4 va, vb;
+        nvfp4_decode_u32_vec(vq, vsb, va, vb);
+#endif
+        acc0[0] += wgt.x * va; acc1[0] += wgt.x * vb;
+        acc0[1] += wgt.y * va; acc1[1] += wgt.y * vb;
+        acc0[2] += wgt.z * va; acc1[2] += wgt.z * vb;
+        acc0[3] += wgt.w * va; acc1[3] += wgt.w * vb;
+    }
+#ifdef KERNEL_qwen4_qsa_tree_attn_split_q4
+    if (has_d) {
+        for (uint h = 0u; h < QSA_HPP; ++h) {
+            acc0[h] += vec4(bias_acc[h]);
+            acc1[h] += vec4(bias_acc[h]);
+        }
+    }
+#endif
+
+    const uint d4 = D / 4u;
+    for (uint hb = 0u; hb < QSA_HPP; hb += 2u) {
+        if (hb < gh) {
+            const uint nh = min(2u, gh - hb);
+            if (has_d) {
+                for (uint h = 0u; h < 2u; ++h) {
+                    qsa_tr_v_stage[h][sg * 64u + lane * 2u] = acc0[hb + h];
+                    qsa_tr_v_stage[h][sg * 64u + lane * 2u + 1u] = acc1[hb + h];
+                }
+            }
+            barrier();
+            if (tid < d4) {
+                for (uint h = 0u; h < 2u; ++h) {
+                    if (h < nh) {
+                        vec4 acc = vec4(0.0);
+                        for (uint s = 0u; s < TG / 32; ++s) {
+                            acc += qsa_tr_v_stage[h][s * 64u + tid];
+                        }
+                        part_out.v[(hb + h) * splits * d4 + tid] = acc;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// 8. In-Place Ascending KV, Indexer Key, and DFlash2 Aux Compaction
+// ===========================================================================
+// Copies winning-path slots `pos0 + path_nodes[j]` -> `pos0 + j` for j = 1..keep_len-1.
+// Buffers: 0 k_vals, 1 k_scales, 2 v_vals, 3 v_scales, 4 idx_keys, 5 path_nodes [16] u32.
+// Params:  6 D, 7 idx_D, 8 max_seq, 9 nkv, 10 pos0, 11 keep_len.
+// Grid:    Threadgroups (nkv + 1, 1, 1), threadgroup (256, 1, 1).
+#if defined(KERNEL_qwen4_kv_idx_compact_tree_bf16) || defined(KERNEL_qwen4_kv_idx_compact_tree_q8) || \
+    defined(KERNEL_qwen4_kv_idx_compact_tree_q4) || defined(KERNEL_qwen4_kv_idx_compact_tree_nvfp4)
+void main() {
+    const uint D = arg_u32(6), idx_D = arg_u32(7), max_seq = arg_u32(8);
+    const uint nkv = arg_u32(9), pos0 = arg_u32(10), keep_len = arg_u32(11);
+    const uint wg = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    U32 path = U32(arg(5));
+
+    if (wg == nkv) {
+        for (uint j = 1u; j < keep_len; ++j) {
+            const uint src_node = path.v[j];
+            if (src_node != j && tid < idx_D) {
+                U16(arg(4) + 2ul * uint64_t(pos0 + j) * idx_D).v[tid] =
+                    U16(arg(4) + 2ul * uint64_t(pos0 + src_node) * idx_D).v[tid];
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+        return;
+    }
+
+    const uint head = wg;
+    const uint64_t head_base = uint64_t(head) * max_seq;
+    for (uint j = 1u; j < keep_len; ++j) {
+        const uint src_node = path.v[j];
+        if (src_node != j) {
+            const uint64_t src_row = head_base + uint64_t(pos0 + src_node);
+            const uint64_t dst_row = head_base + uint64_t(pos0 + j);
+#ifdef KERNEL_qwen4_kv_idx_compact_tree_bf16
+            if (tid < D) {
+                U16(arg(0) + 2ul * dst_row * D).v[tid] = U16(arg(0) + 2ul * src_row * D).v[tid];
+                U16(arg(2) + 2ul * dst_row * D).v[tid] = U16(arg(2) + 2ul * src_row * D).v[tid];
+            }
+#elif defined(KERNEL_qwen4_kv_idx_compact_tree_q8)
+            if (tid < D) {
+                I8(arg(0) + dst_row * D).v[tid] = I8(arg(0) + src_row * D).v[tid];
+                I8(arg(2) + dst_row * D).v[tid] = I8(arg(2) + src_row * D).v[tid];
+            }
+            const uint groups = D / KV_Q8_GROUP;
+            if (tid < groups) {
+                U16(arg(1) + 2ul * dst_row * groups).v[tid] = U16(arg(1) + 2ul * src_row * groups).v[tid];
+                U16(arg(3) + 2ul * dst_row * groups).v[tid] = U16(arg(3) + 2ul * src_row * groups).v[tid];
+            }
+#elif defined(KERNEL_qwen4_kv_idx_compact_tree_q4)
+            const uint half_d = D / 2u;
+            if (tid < half_d) {
+                U8(arg(0) + dst_row * half_d).v[tid] = U8(arg(0) + src_row * half_d).v[tid];
+                U8(arg(2) + dst_row * half_d).v[tid] = U8(arg(2) + src_row * half_d).v[tid];
+            }
+            const uint groups = D / KV_Q4_GROUP;
+            if (tid < groups) {
+                U32(arg(1) + 4ul * dst_row * groups).v[tid] = U32(arg(1) + 4ul * src_row * groups).v[tid];
+                U32(arg(3) + 4ul * dst_row * groups).v[tid] = U32(arg(3) + 4ul * src_row * groups).v[tid];
+            }
+#elif defined(KERNEL_qwen4_kv_idx_compact_tree_nvfp4)
+            const uint half_d = D / 2u;
+            if (tid < half_d) {
+                U8(arg(0) + dst_row * half_d).v[tid] = U8(arg(0) + src_row * half_d).v[tid];
+                U8(arg(2) + dst_row * half_d).v[tid] = U8(arg(2) + src_row * half_d).v[tid];
+            }
+            const uint groups = D / KV_NVFP4_GROUP;
+            if (tid < groups) {
+                U8(arg(1) + dst_row * groups).v[tid] = U8(arg(1) + src_row * groups).v[tid];
+                U8(arg(3) + dst_row * groups).v[tid] = U8(arg(3) + src_row * groups).v[tid];
+            }
+#endif
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
+#endif
+
+// Buffers: 0 aux_buf [M, row_u32s] u32 (BF16 packed as u32), 1 path_nodes [16] u32.
+// Params:  2 row_u32s, 3 keep_len.
+// Grid:    Threadgroups (1, 1, 1), threadgroup (256, 1, 1).
+#ifdef KERNEL_qwen4_aux_compact_tree
+void main() {
+    const uint tid = thread_index_in_threadgroup;
+    const uint row_u32s = arg_u32(2);
+    const uint keep_len = arg_u32(3);
+    U32 aux = U32(arg(0));
+    U32 path = U32(arg(1));
+
+    for (uint j = 1u; j < keep_len; ++j) {
+        const uint src_node = path.v[j];
+        if (src_node != j) {
+            const uint src_off = src_node * row_u32s;
+            const uint dst_off = j * row_u32s;
+            for (uint i = tid; i < row_u32s; i += 256u) {
+                aux.v[dst_off + i] = aux.v[src_off + i];
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
+#endif

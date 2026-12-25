@@ -1561,14 +1561,24 @@ impl Speculation for GraphModel {
         step0: usize,
     ) -> Result<Vec<u32>> {
         #[cfg(target_os = "linux")]
-        if let (
-            GraphBackend::Glimmer(exec),
-            GraphStateInner::Glimmer(st),
-            GraphScratchInner::Glimmer(batch),
-        ) = (&self.backend, &mut state.inner, &mut scratch.inner)
-        {
-            return exec
-                .draft_initial_tree(ctx, st, batch, first, drafts, params, step0);
+        match (&self.backend, &mut state.inner, &mut scratch.inner) {
+            (
+                GraphBackend::Glimmer(exec),
+                GraphStateInner::Glimmer(st),
+                GraphScratchInner::Glimmer(batch),
+            ) => {
+                return exec
+                    .draft_initial_tree(ctx, st, batch, first, drafts, params, step0);
+            }
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(batch),
+            ) => {
+                return exec
+                    .draft_initial_tree(ctx, st, batch, first, drafts, params, step0);
+            }
+            _ => {}
         }
         self.draft_initial(ctx, state, scratch, first, drafts, params, step0)
     }
@@ -1594,6 +1604,12 @@ impl Speculation for GraphModel {
             let need =
                 st.core.pos().saturating_add(1 + drafts.len() + 1).min(self.max_seq);
             state.ensure_capacity(ctx, need)?;
+        }
+        #[cfg(target_os = "linux")]
+        if let (GraphBackend::Qwen4Exp(exec), GraphStateInner::Qwen4Exp(st)) =
+            (&self.backend, &mut state.inner)
+        {
+            exec.flush_tree_before_linear(ctx, st)?;
         }
         dispatch_triple!(
             &self.backend,
@@ -1637,22 +1653,40 @@ impl Speculation for GraphModel {
         next_drafts: usize,
     ) -> Result<Option<(TreeOutcome, PendingPass<'a>)>> {
         #[cfg(target_os = "linux")]
-        if let (
-            GraphBackend::Glimmer(exec),
-            GraphStateInner::Glimmer(st),
-            GraphScratchInner::Glimmer(batch),
-        ) = (&self.backend, &mut state.inner, &mut scratch.inner)
-        {
-            return exec.verify_tree(
-                ctx,
-                st,
-                batch,
-                pending,
-                drafts,
-                params,
-                step0,
-                next_drafts,
-            );
+        match (&self.backend, &mut state.inner, &mut scratch.inner) {
+            (
+                GraphBackend::Glimmer(exec),
+                GraphStateInner::Glimmer(st),
+                GraphScratchInner::Glimmer(batch),
+            ) => {
+                return exec.verify_tree(
+                    ctx,
+                    st,
+                    batch,
+                    pending,
+                    drafts,
+                    params,
+                    step0,
+                    next_drafts,
+                );
+            }
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(batch),
+            ) => {
+                return exec.verify_tree(
+                    ctx,
+                    st,
+                    batch,
+                    pending,
+                    drafts,
+                    params,
+                    step0,
+                    next_drafts,
+                );
+            }
+            _ => {}
         }
         let _ = (ctx, state, scratch, pending, drafts, params, step0, next_drafts);
         Ok(None)
@@ -1667,6 +1701,16 @@ impl Speculation for GraphModel {
         propose: bool,
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
+        #[cfg(target_os = "linux")]
+        if let (
+            GraphBackend::Qwen4Exp(exec),
+            GraphStateInner::Qwen4Exp(st),
+            GraphScratchInner::Qwen4Exp(b),
+        ) = (&self.backend, &mut state.inner, &mut scratch.inner)
+            && exec.has_pending_tree_spec(st)
+        {
+            return exec.finish_tree_speculation(ctx, st, b, accepted, propose, draft);
+        }
         dispatch_triple!(
             &self.backend,
             &mut state.inner,
@@ -1706,6 +1750,8 @@ impl Speculation for GraphModel {
             GraphScratchInner::Qwen4Exp(b),
         ) = (&self.backend, &mut state.inner, &mut scratch.inner)
         {
+            #[cfg(target_os = "linux")]
+            exec.flush_tree_deferred_gdn(ctx, st)?;
             exec.flush_deferred_gdn(ctx, st, b)?;
         }
         Ok(())
