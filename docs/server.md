@@ -66,6 +66,8 @@ other OpenAI-compatible servers:
 - **`ignore_eos`** (`bool`, default `false`) on `/v1/chat/completions` and
   `/v1/completions` keeps decoding past the model's end-of-sequence tokens
   until `max_tokens` or an explicit `stop` string is reached.
+- **An optional field sent as `null`** counts as left out, and an empty
+  `stop` string is ignored.
 - **Every response carries a `timings` object** with prefill and decode
   rates, cached tokens and draft acceptance. `GET /v1/timings` keeps the
   last 32; `tools/opencode-plugin-timings/` shows them in opencode.
