@@ -26,7 +26,7 @@ use serde::Deserialize;
 
 use super::config::{LayerType, Qwen4ExpConfig};
 use crate::graph_ir::qwen4exp_exec::LayerState;
-use crate::kernels::attention::{KV_Q8_GROUP, KvFormat};
+use crate::kernels::attention::{KV_Q4_GROUP, KV_Q8_GROUP, KvFormat};
 use crate::kernels::elementwise::copy_words;
 use crate::kernels::gdn::{GDN_HEAD_DIM, GDN_STATE_DTYPE};
 use crate::kernels::gemm::{gemm_bf16_nt, gemm_bf16_nt_prefill};
@@ -309,6 +309,15 @@ impl QsaLayerSnap {
                     Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::F16)?),
                 )
             }
+            KvFormat::Q4 => {
+                let groups = 2 * (hd / KV_Q4_GROUP);
+                (
+                    Tensor::zeros(ctx, &[kvh, m_cap, hd / 2], DType::I8)?,
+                    Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::F16)?),
+                    Tensor::zeros(ctx, &[kvh, m_cap, hd / 2], DType::I8)?,
+                    Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::F16)?),
+                )
+            }
             KvFormat::Nvfp4 => {
                 let groups = hd / crate::kernels::attention::KV_NVFP4_GROUP;
                 (
@@ -578,6 +587,15 @@ fn qsa_layer_snap_bytes(
                 .saturating_mul(m)
                 .saturating_mul(hd)
                 .saturating_mul(DType::I8.size() as u64);
+            let scales = kvh
+                .saturating_mul(m)
+                .saturating_mul(groups)
+                .saturating_mul(DType::F16.size() as u64);
+            vals.saturating_add(scales).saturating_mul(2)
+        }
+        KvFormat::Q4 => {
+            let groups = (2 * (cfg.head_dim / KV_Q4_GROUP)) as u64;
+            let vals = kvh.saturating_mul(m).saturating_mul(hd / 2);
             let scales = kvh
                 .saturating_mul(m)
                 .saturating_mul(groups)
@@ -1608,7 +1626,6 @@ impl LoopSidecarWeights {
         }
         pass.level_barrier(&barriers)
     }
-
 }
 
 fn push_qsa_snap_barriers<'a>(barriers: &mut Vec<&'a Tensor>, snap: &'a QsaLayerSnap) {
@@ -1658,7 +1675,7 @@ fn copy_qsa_layer(
     let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = lstate else {
         bail!("expected Attn state for QSA loop snapshot");
     };
-    let (kvh, cap, hd) = (
+    let (kvh, cap, v_cols) = (
         k_cache.values.shape()[0],
         k_cache.values.shape()[1],
         k_cache.values.shape()[2],
@@ -1678,24 +1695,24 @@ fn copy_qsa_layer(
         }
     };
     for kh in 0..kvh {
-        let c_off = (kh * cap + pos) * hd;
-        let s_off = (kh * m_cap) * hd;
+        let c_off = (kh * cap + pos) * v_cols;
+        let s_off = (kh * m_cap) * v_cols;
         copy_dir(
-            &k_cache.values.view(c_off, &[m, hd])?,
-            &snap.k_vals.view(s_off, &[m, hd])?,
+            &k_cache.values.view(c_off, &[m, v_cols])?,
+            &snap.k_vals.view(s_off, &[m, v_cols])?,
         )?;
         copy_dir(
-            &v_cache.values.view(c_off, &[m, hd])?,
-            &snap.v_vals.view(s_off, &[m, hd])?,
+            &v_cache.values.view(c_off, &[m, v_cols])?,
+            &snap.v_vals.view(s_off, &[m, v_cols])?,
         )?;
         if let (Some(ks), Some(sks)) = (&k_cache.scales, &snap.k_scales) {
-            let g = hd / KV_Q8_GROUP;
+            let g = ks.shape()[2];
             let cs_off = (kh * cap + pos) * g;
             let ss_off = (kh * m_cap) * g;
             copy_dir(&ks.view(cs_off, &[m, g])?, &sks.view(ss_off, &[m, g])?)?;
         }
         if let (Some(vs), Some(svs)) = (&v_cache.scales, &snap.v_scales) {
-            let g = hd / KV_Q8_GROUP;
+            let g = vs.shape()[2];
             let cs_off = (kh * cap + pos) * g;
             let ss_off = (kh * m_cap) * g;
             copy_dir(&vs.view(cs_off, &[m, g])?, &svs.view(ss_off, &[m, g])?)?;

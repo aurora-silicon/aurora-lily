@@ -147,8 +147,11 @@ pub(crate) fn resolve_kv_format(
         KvFormat::Bf16 => Ok(KvFormat::Bf16),
         KvFormat::Q8 if ctx.matrix_units() => Ok(KvFormat::Bf16),
         KvFormat::Q8 => Ok(KvFormat::Q8),
-        KvFormat::Nvfp4 => {
-            bail!("--kv-cache nvfp4: Inkling 2 runs q8 or bf16 K/V caches")
+        KvFormat::Q4 | KvFormat::Nvfp4 => {
+            bail!(
+                "--kv-cache {}: Inkling 2 runs q8 or bf16 K/V caches",
+                requested.name()
+            )
         }
     }
 }
@@ -1330,7 +1333,7 @@ impl Inkling2GraphExec {
     pub(crate) fn kv_format_name(&self) -> &'static str {
         match self.kv_format {
             KvFormat::Q8 => "q8",
-            KvFormat::Bf16 | KvFormat::Nvfp4 => "f16",
+            KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 => "f16",
         }
     }
 

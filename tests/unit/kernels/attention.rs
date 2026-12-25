@@ -3425,3 +3425,685 @@ fn sdpa_masked_bf16_matches_cpu() {
     // m=1 with D=256 and logit_softcap=Some(20.0).
     check_sdpa_masked_bf16(1, 4, 1, 256, 24, 12, None, Some(20.0), 124);
 }
+
+// --- Affine Q4 block-32 (`q4_gs32`) KV cache CPU reference & GPU tests ---
+
+/// Builds an affine Q4 cache `[kvh, max_seq, d]` whose first `len` positions
+/// hold `x` (`[kvh, max_seq, d]` f32, bf16-rounded) via the GPU `scatter_kv`
+/// writer.
+fn q4_cache_of(
+    ctx: &MetalContext,
+    x: &[f32],
+    (kvh, max_seq, d): (usize, usize, usize),
+    len: usize,
+) -> KvCache {
+    let cache = KvCache::zeros(ctx, KvFormat::Q4, kvh, max_seq, d).expect("q4 cache");
+    let mut rows = vec![0.0f32; len * kvh * d];
+    for t in 0..len {
+        for h in 0..kvh {
+            let src = (h * max_seq + t) * d;
+            let dst = (t * kvh + h) * d;
+            rows[dst..dst + d].copy_from_slice(&x[src..src + d]);
+        }
+    }
+    let trows = Tensor::from_f32_as_bf16(ctx, &rows, &[len, kvh, d]).expect("rows");
+    let pass = ctx.begin().expect("pass");
+    scatter_kv(ctx, &pass, &cache, &trows, 0).expect("scatter q4");
+    pass.commit_wait().expect("commit");
+    cache
+}
+
+/// CPU f64 attention reference over the dequantized values of Q4 `k`/`v` caches
+/// for `q` (`[nq, d]`) over keys `start..end` with optional `logit_softcap`.
+#[allow(clippy::too_many_arguments)]
+fn q4_decode_ref(
+    q: &[f32],
+    k: &KvCache,
+    v: &KvCache,
+    nq: usize,
+    start: usize,
+    end: usize,
+    scale: f32,
+    logit_softcap: Option<f32>,
+) -> Vec<f32> {
+    let (kvh, max_seq, d) = k.kv().shape();
+    let group = nq / kvh;
+    let groups = d / KV_Q4_GROUP;
+    let k_vals = k.values.contents();
+    let k_scales: &[u16] =
+        bytemuck::cast_slice(k.scales.as_ref().expect("k scales").contents());
+    let v_vals = v.values.contents();
+    let v_scales: &[u16] =
+        bytemuck::cast_slice(v.scales.as_ref().expect("v scales").contents());
+
+    let deq_row = |vals: &[u8], scales: &[u16], h: usize, pos: usize| -> Vec<f64> {
+        let row = h * max_seq + pos;
+        let mut out = vec![0.0f64; d];
+        for g in 0..groups {
+            let v_off = row * (d / 2) + g * (KV_Q4_GROUP / 2);
+            let s_off = (row * groups + g) * 2;
+            let mut codes = [0u8; KV_Q4_GROUP / 2];
+            codes.copy_from_slice(&vals[v_off..v_off + KV_Q4_GROUP / 2]);
+            let block =
+                q4_dequantize_block_f32(&codes, [scales[s_off], scales[s_off + 1]]);
+            for i in 0..KV_Q4_GROUP {
+                out[g * KV_Q4_GROUP + i] = f64::from(block[i]);
+            }
+        }
+        out
+    };
+
+    let mut out = vec![0.0f32; nq * d];
+    for hq in 0..nq {
+        let h = hq / group;
+        let qv = &q[hq * d..(hq + 1) * d];
+        let mut scores = Vec::with_capacity(end - start);
+        for pos in start..end {
+            let kr = deq_row(k_vals, k_scales, h, pos);
+            let dot: f64 = (0..d).map(|i| f64::from(qv[i]) * kr[i]).sum();
+            let mut s = dot * f64::from(scale);
+            if let Some(cap) = logit_softcap
+                && cap > 0.0
+            {
+                let c = f64::from(cap);
+                s = c * (s / c).clamp(-20.0, 20.0).tanh();
+            }
+            scores.push(s);
+        }
+        let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = scores.iter().map(|&s| (s - mx).exp()).collect();
+        let sum: f64 = weights.iter().sum();
+        let mut acc = vec![0.0f64; d];
+        for (j, &w) in weights.iter().enumerate() {
+            let vr = deq_row(v_vals, v_scales, h, start + j);
+            for i in 0..d {
+                acc[i] += w * vr[i];
+            }
+        }
+        for i in 0..d {
+            out[hq * d + i] = (acc[i] / sum) as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn q4_format_metadata_and_row_sizing() {
+    assert_eq!(KvFormat::Q4.name(), "q4");
+    assert_eq!("q4".parse::<KvFormat>().unwrap(), KvFormat::Q4);
+    assert_eq!(KvFormat::Q4.row_bytes(32), 20);
+    assert_eq!(KvFormat::Q4.row_bytes(64), 40);
+    assert_eq!(KvFormat::Q4.row_bytes(128), 80);
+    assert_eq!(KvFormat::Q4.row_bytes(256), 160);
+    assert_eq!(KvFormat::Q8.row_bytes(256), 272);
+    assert_eq!(KvFormat::Bf16.row_bytes(256), 512);
+    // 1.7x smaller than Q8, 3.2x smaller than BF16.
+    assert_eq!(KvFormat::Q4.row_bytes(256) * 17, KvFormat::Q8.row_bytes(256) * 10);
+    assert_eq!(KvFormat::Q4.row_bytes(256) * 16, KvFormat::Bf16.row_bytes(256) * 5);
+
+    let ctx = MetalContext::new().expect("metal context");
+    for d in [32usize, 64, 128, 256] {
+        let q4 = KvCache::zeros(&ctx, KvFormat::Q4, 2, 8, d).expect("q4");
+        let q8 = KvCache::zeros(&ctx, KvFormat::Q8, 2, 8, d).expect("q8");
+        assert_eq!(q4.kv().format().unwrap(), KvFormat::Q4);
+        assert_eq!(q4.kv().shape(), (2, 8, d));
+        assert_eq!(q8.kv().format().unwrap(), KvFormat::Q8);
+        assert_eq!(q8.kv().shape(), (2, 8, d));
+    }
+}
+
+#[test]
+fn q4_quantize_dequantize_cpu_ref_and_gpu_parity() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(4041);
+    let bf = |x: f32| half::bf16::from_f32(x).to_bits();
+
+    for d in [64usize, 128, 256] {
+        let (kvh, m, max_seq) = (2usize, 6usize, 12usize);
+        let base_pos = 3usize;
+        let mut raw_bits = vec![0u16; m * kvh * d];
+        for t in 0..m {
+            for h in 0..kvh {
+                let row = (t * kvh + h) * d;
+                match t {
+                    0 => {
+                        // All zeros and -0.0.
+                        for i in 0..d {
+                            raw_bits[row + i] =
+                                if i % 2 == 0 { 0x0000 } else { 0x8000 };
+                        }
+                    }
+                    1 => {
+                        // Strictly negative range with large negative outlier.
+                        for i in 0..d {
+                            raw_bits[row + i] = bf(rng.gen_range(-8.0f32..-0.25));
+                        }
+                        raw_bits[row + 7] = bf(-42.5);
+                    }
+                    2 => {
+                        // Constant non-zero shifted groups.
+                        for g in 0..(d / KV_Q4_GROUP) {
+                            let c = if g % 2 == 0 { 3.75 } else { -12.5 };
+                            for i in 0..KV_Q4_GROUP {
+                                raw_bits[row + g * KV_Q4_GROUP + i] = bf(c);
+                            }
+                        }
+                    }
+                    3 => {
+                        // Asymmetric outliers + mixed positive/negative.
+                        for i in 0..d {
+                            raw_bits[row + i] = bf(rng.gen_range(-1.5f32..1.5));
+                        }
+                        raw_bits[row + 3] = bf(27.25);
+                        raw_bits[row + d - 1] = bf(-19.5);
+                    }
+                    4 => {
+                        // Non-finite values in selected groups (Inf, -Inf, NaN).
+                        for i in 0..d {
+                            raw_bits[row + i] = bf(rng.gen_range(-2.0f32..2.0));
+                        }
+                        raw_bits[row + 5] = 0x7F80; // +Inf
+                        raw_bits[row + 35] = 0xFF80; // -Inf
+                        if d >= 128 {
+                            raw_bits[row + 99] = 0x7FC0; // NaN
+                        }
+                    }
+                    _ => {
+                        // General realistic distribution.
+                        for i in 0..d {
+                            raw_bits[row + i] = bf(rng.gen_range(-4.0f32..6.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        let trows = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&raw_bits),
+            &[m, kvh, d],
+            DType::BF16,
+        )
+        .expect("bf16 rows");
+        let cache = KvCache::zeros(&ctx, KvFormat::Q4, kvh, max_seq, d).expect("q4");
+        let deq = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).expect("deq");
+
+        let pass = ctx.begin().expect("pass");
+        scatter_kv(&ctx, &pass, &cache, &trows, base_pos).expect("scatter_kv q4");
+        pass.level_barrier(&[&cache.values, cache.scales.as_ref().unwrap()])
+            .expect("barrier");
+        kv_dequant_q4(&ctx, &pass, &cache, &deq, base_pos + m).expect("kv_dequant_q4");
+        pass.commit_wait().expect("commit");
+
+        let gpu_vals = cache.values.contents();
+        let gpu_scales: &[u16] =
+            bytemuck::cast_slice(cache.scales.as_ref().unwrap().contents());
+        let gpu_deq: &[u16] = bytemuck::cast_slice(deq.contents());
+        let groups = d / KV_Q4_GROUP;
+
+        for t in 0..m {
+            for h in 0..kvh {
+                let src_row = (t * kvh + h) * d;
+                let dst_row = h * max_seq + base_pos + t;
+                for g in 0..groups {
+                    let mut blk = [0u16; KV_Q4_GROUP];
+                    blk.copy_from_slice(
+                        &raw_bits[src_row + g * KV_Q4_GROUP
+                            ..src_row + (g + 1) * KV_Q4_GROUP],
+                    );
+                    let (want_codes, want_params) = q4_quantize_block_bf16(&blk);
+                    let v_off = dst_row * (d / 2) + g * (KV_Q4_GROUP / 2);
+                    let s_off = (dst_row * groups + g) * 2;
+                    assert_eq!(
+                        &gpu_vals[v_off..v_off + KV_Q4_GROUP / 2],
+                        &want_codes[..],
+                        "D={d} t={t} h={h} g={g}: Q4 packed codes mismatch"
+                    );
+                    assert_eq!(
+                        [gpu_scales[s_off], gpu_scales[s_off + 1]],
+                        want_params,
+                        "D={d} t={t} h={h} g={g}: Q4 scale/min mismatch"
+                    );
+                    let want_deq = q4_dequantize_block_bf16(&want_codes, want_params);
+                    let d_off = dst_row * d + g * KV_Q4_GROUP;
+                    assert_eq!(
+                        &gpu_deq[d_off..d_off + KV_Q4_GROUP],
+                        &want_deq[..],
+                        "D={d} t={t} h={h} g={g}: Q4 dequantized BF16 mismatch"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn k_norm_rope_scatter_q4_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4042);
+    let (kvh, d, rot, max_seq, theta, eps, rope_delta) =
+        (2usize, 256usize, 64usize, 32usize, 10_000_000.0f32, 1e-6f32, 2i64);
+    let w = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[d],
+    )
+    .unwrap();
+
+    for (m, pos) in [(1usize, 5usize), (4, 11)] {
+        let k_data: Vec<f32> =
+            (0..m * kvh * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let k_fus = Tensor::from_f32_as_bf16(&ctx, &k_data, &[m, kvh, d]).unwrap();
+        let k_ref = Tensor::from_f32_as_bf16(&ctx, &k_data, &[m, kvh, d]).unwrap();
+        let kc_fus = KvCache::zeros(&ctx, KvFormat::Q4, kvh, max_seq, d).unwrap();
+        let kc_ref = KvCache::zeros(&ctx, KvFormat::Q4, kvh, max_seq, d).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        if m == 1 {
+            k_norm_rope_scatter_decode(
+                &ctx, &pass, &k_fus, &w, &kc_fus, rot, pos, theta, eps, rope_delta,
+            )
+            .unwrap();
+        } else {
+            k_norm_rope_scatter_rows(
+                &ctx, &pass, &k_fus, &w, &kc_fus, rot, pos, theta, eps, rope_delta,
+            )
+            .unwrap();
+        }
+        crate::kernels::norm::rmsnorm_bf16(&ctx, &pass, &k_ref, &w, &k_ref, eps, 1.0)
+            .unwrap();
+        pass.level_barrier(&[&k_ref]).unwrap();
+        rope_neox(&ctx, &pass, &k_ref, kvh, rot, pos, theta, Rope::Delta(rope_delta))
+            .unwrap();
+        pass.level_barrier(&[&k_ref]).unwrap();
+        scatter_kv(&ctx, &pass, &kc_ref, &k_ref, pos).unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(kc_ref.values.contents(), kc_fus.values.contents(), "m={m} vals");
+        assert_eq!(
+            kc_ref.scales.as_ref().unwrap().contents(),
+            kc_fus.scales.as_ref().unwrap().contents(),
+            "m={m} scales"
+        );
+    }
+}
+
+#[test]
+fn sdpa_decode_q4_matches_cpu_ref() {
+    let ctx = MetalContext::new().expect("metal context");
+    for (nq, kvh, d) in [(8usize, 2usize, 64usize), (8, 2, 128), (16, 2, 256)] {
+        let cap = 4096usize;
+        let mut rng = StdRng::seed_from_u64(5000 + d as u64);
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let kv: Vec<f32> =
+            (0..kvh * cap * d).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let vv: Vec<f32> =
+            (0..kvh * cap * d).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let qv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+
+        let kc = q4_cache_of(&ctx, &kv, (kvh, cap, d), cap);
+        let vc = q4_cache_of(&ctx, &vv, (kvh, cap, d), cap);
+        let tq = Tensor::from_f32_as_bf16(&ctx, &qv, &[nq, d]).unwrap();
+        let rq = tq.to_f32().unwrap();
+
+        let max_splits = cap.div_ceil(SDPA_SPLIT64).max(SDPA_MLX_BLOCKS);
+        let partials = Tensor::zeros(&ctx, &[nq * max_splits * d], DType::F32).unwrap();
+        let stats = Tensor::zeros(&ctx, &[nq * max_splits * 2], DType::F32).unwrap();
+
+        for len in [1usize, 63, 64, 256, 513, 4096] {
+            let out = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+            let pass = ctx.begin().unwrap();
+            sdpa_decode_split64(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &out,
+                len,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            let want = q4_decode_ref(&rq, &kc, &vc, nq, 0, len, scale, None);
+            cpu_ref::assert_close(&out.to_f32().unwrap(), &want, 2e-2, 2e-2);
+        }
+
+        // Also exercise the split-256 route (by capping scratch to 16 splits at len=4096)
+        // and the fixed-128 strided route (by passing 128 splits directly).
+        let p_256 = Tensor::zeros(&ctx, &[nq * 16 * d], DType::F32).unwrap();
+        let s_256 = Tensor::zeros(&ctx, &[nq * 16 * 2], DType::F32).unwrap();
+        let out_256 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_f128 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        sdpa_decode(
+            &ctx,
+            &pass,
+            &tq,
+            &kc,
+            &vc,
+            &out_256,
+            4096,
+            scale,
+            Some((&p_256, &s_256)),
+        )
+        .unwrap();
+        sdpa_decode_q4_two_pass(
+            &ctx,
+            &pass,
+            &tq,
+            kc.kv(),
+            vc.kv(),
+            &out_f128,
+            Q4Combine::Plain,
+            4096,
+            scale,
+            (&partials, &stats),
+            "sdpa_decode_fixed128_q4",
+            SDPA_MLX_BLOCKS,
+            true,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        let want_4096 = q4_decode_ref(&rq, &kc, &vc, nq, 0, 4096, scale, None);
+        cpu_ref::assert_close(&out_256.to_f32().unwrap(), &want_4096, 2e-2, 2e-2);
+        cpu_ref::assert_close(&out_f128.to_f32().unwrap(), &want_4096, 2e-2, 2e-2);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_q4_gated_verify_and_batched_rows_match_cpu_and_single_row() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(6060);
+    let (nq, kvh, d, cap) = (16usize, 2usize, 256usize, 600usize);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let mut data =
+        |len| (0..len).map(|_| rng.gen_range(-1.5f32..1.5)).collect::<Vec<_>>();
+    let kc = q4_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let vc = q4_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+
+    let splits = cap.div_ceil(SDPA_SPLIT64);
+    let partials = Tensor::zeros(&ctx, &[8 * nq * splits * d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[8 * nq * splits * 2], DType::F32).unwrap();
+    let tmp = Tensor::zeros(&ctx, &[8 * nq * d], DType::BF16).unwrap();
+
+    for m in [1usize, 4, 8] {
+        let q = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+        let gate =
+            Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+        let out_verify = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let out_batched = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let out_rows_split = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let step = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let v_scratch_n = sdpa_rows_split_q8_scratch_numel(m, nq, d, cap);
+        let poisoned =
+            Tensor::from_f32(&ctx, &vec![f32::NAN; v_scratch_n], &[v_scratch_n])
+                .unwrap();
+
+        for pos in [0usize, 63, 253, 256, 513] {
+            let pass = ctx.begin().unwrap();
+            sdpa_verify_q8_gated(
+                &ctx,
+                &pass,
+                &q,
+                &kc,
+                &vc,
+                &gate,
+                &out_verify,
+                pos,
+                scale,
+                &poisoned,
+            )
+            .unwrap();
+            sdpa_decode_split64_bf16_gated_rows(
+                &ctx,
+                &pass,
+                &q,
+                |r| Ok((kc.kv(), vc.kv(), pos + r + 1)),
+                &gate,
+                &out_batched,
+                &tmp,
+                nq * d,
+                scale,
+                &partials,
+                nq * splits * d,
+                &stats,
+                nq * splits * 2,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            // Also test non-MU register-tiled `sdpa_rows_split_q4`.
+            let pass = ctx.begin().unwrap();
+            sdpa_rows_split_q4(
+                &ctx,
+                &pass,
+                &q,
+                &kc,
+                &vc,
+                &out_rows_split,
+                pos,
+                scale,
+                &poisoned,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            assert_eq!(
+                out_verify.contents(),
+                out_batched.contents(),
+                "m={m} pos={pos}: verify vs batched rows must match bit-for-bit"
+            );
+
+            for r in 0..m {
+                let qr = q.view(r * nq * d, &[nq, d]).unwrap();
+                let gr = gate.view(r * nq * d, &[nq, d]).unwrap();
+                let pass = ctx.begin().unwrap();
+                sdpa_decode_split64_bf16_gated(
+                    &ctx,
+                    &pass,
+                    &qr,
+                    &kc,
+                    &vc,
+                    &gr,
+                    &step,
+                    &tmp.view(0, &[nq, d]).unwrap(),
+                    pos + r + 1,
+                    scale,
+                    (
+                        &partials.view(0, &[nq * splits * d]).unwrap(),
+                        &stats.view(0, &[nq * splits * 2]).unwrap(),
+                    ),
+                )
+                .unwrap();
+                pass.commit_wait().unwrap();
+
+                let vr = out_verify.view(r * nq * d, &[nq, d]).unwrap();
+                assert_eq!(
+                    vr.contents(),
+                    step.contents(),
+                    "m={m} pos={pos} row={r}: verify must match single-row gated decode bit-for-bit"
+                );
+
+                let rq = qr.to_f32().unwrap();
+                let rg = gr.to_f32().unwrap();
+                let want_ungated =
+                    q4_decode_ref(&rq, &kc, &vc, nq, 0, pos + r + 1, scale, None);
+                let want_gated: Vec<f32> = want_ungated
+                    .iter()
+                    .zip(&rg)
+                    .map(|(&w, &g)| w / (1.0 + (-g).exp()))
+                    .collect();
+                cpu_ref::assert_close(&step.to_f32().unwrap(), &want_gated, 2e-2, 2e-2);
+                let rs_row = out_rows_split.view(r * nq * d, &[nq, d]).unwrap();
+                cpu_ref::assert_close(
+                    &rs_row.to_f32().unwrap(),
+                    &want_ungated,
+                    2e-2,
+                    2e-2,
+                );
+            }
+        }
+    }
+
+    // Masked Q4 (sliding window + logit softcap) at D=128.
+    let (mnq, mkvh, md, mcap, mm, mbase) =
+        (4usize, 2usize, 128usize, 32usize, 5usize, 7usize);
+    let mscale = 1.0f32 / (md as f32).sqrt();
+    let mk = q4_cache_of(&ctx, &data(mkvh * mcap * md), (mkvh, mcap, md), mcap);
+    let mv = q4_cache_of(&ctx, &data(mkvh * mcap * md), (mkvh, mcap, md), mcap);
+    let mq =
+        Tensor::from_f32_as_bf16(&ctx, &data(mm * mnq * md), &[mm, mnq, md]).unwrap();
+    let mout = Tensor::zeros(&ctx, &[mm, mnq, md], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    sdpa_masked_q4(
+        &ctx,
+        &pass,
+        &mq,
+        &mk,
+        &mv,
+        &mout,
+        mbase,
+        mscale,
+        Some(4),
+        Some(20.0),
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let mq_f = mq.to_f32().unwrap();
+    let mout_f = mout.to_f32().unwrap();
+    for r in 0..mm {
+        let end = mbase + r + 1;
+        let start = end.saturating_sub(4);
+        let want = q4_decode_ref(
+            &mq_f[r * mnq * md..(r + 1) * mnq * md],
+            &mk,
+            &mv,
+            mnq,
+            start,
+            end,
+            mscale,
+            Some(20.0),
+        );
+        cpu_ref::assert_close(
+            &mout_f[r * mnq * md..(r + 1) * mnq * md],
+            &want,
+            2e-2,
+            2e-2,
+        );
+    }
+}
+
+/// Interleaved A/B timing probe comparing `KvFormat::Q8` vs `KvFormat::Q4`
+/// decode attention latency and effective KV bandwidth at 4K, 16K, and 32K
+/// context (`nq = 16, kvh = 2, d = 256`, 12 layers per pass).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn sdpa_decode_q4_vs_q8_timing() {
+    use std::time::Instant;
+
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d, layers) = (16usize, 2usize, 256usize, 12usize);
+    let max_len = 32768usize;
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let mut rng = StdRng::seed_from_u64(7777);
+
+    let q_data: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let g_data: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+    let kv_data: Vec<f32> =
+        (0..kvh * max_len * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let vv_data: Vec<f32> =
+        (0..kvh * max_len * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+
+    let tq = Tensor::from_f32_as_bf16(&ctx, &q_data, &[nq, d]).unwrap();
+    let tg = Tensor::from_f32_as_bf16(&ctx, &g_data, &[nq, d]).unwrap();
+    let out = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+
+    let (k_q8, _) = q8_cache_of(&ctx, &kv_data, (kvh, max_len, d), max_len);
+    let (v_q8, _) = q8_cache_of(&ctx, &vv_data, (kvh, max_len, d), max_len);
+    let k_q4 = q4_cache_of(&ctx, &kv_data, (kvh, max_len, d), max_len);
+    let v_q4 = q4_cache_of(&ctx, &vv_data, (kvh, max_len, d), max_len);
+
+    // 128 splits covers split64 at 4K (64 splits) and split256 at 16K/32K (64/128 splits).
+    let max_splits = 128usize;
+    let partials = Tensor::zeros(&ctx, &[nq * max_splits * d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[nq * max_splits * 2], DType::F32).unwrap();
+
+    let run_one = |use_q4: bool, len: usize| -> f64 {
+        let split = if len <= 8192 { SDPA_SPLIT64 } else { SDPA_SPLIT };
+        let kernel = match (use_q4, split == SDPA_SPLIT64) {
+            (false, true) => "sdpa_decode_split64_q8",
+            (false, false) => "sdpa_decode_split_q8",
+            (true, true) => "sdpa_decode_split64_q4",
+            (true, false) => "sdpa_decode_split_q4",
+        };
+        let (kc, vc) =
+            if use_q4 { (k_q4.kv(), v_q4.kv()) } else { (k_q8.kv(), v_q8.kv()) };
+        let t0 = Instant::now();
+        let pass = ctx.begin().unwrap();
+        for _ in 0..layers {
+            sdpa_decode_q8_split_inner(
+                &ctx,
+                &pass,
+                &tq,
+                kc,
+                vc,
+                &out,
+                Some(&tg),
+                len,
+                1,
+                scale,
+                (&partials, &stats),
+                split,
+                kernel,
+            )
+            .unwrap();
+            pass.level_barrier(&[&partials, &stats, &out]).unwrap();
+        }
+        pass.commit_wait().unwrap();
+        t0.elapsed().as_secs_f64() * 1e3
+    };
+
+    for len in [4096usize, 16384, 32768] {
+        // Warmup.
+        for _ in 0..4 {
+            let _ = run_one(false, len);
+            let _ = run_one(true, len);
+        }
+        // Interleaved ABBA repeats.
+        let mut q8_ms = Vec::new();
+        let mut q4_ms = Vec::new();
+        for _ in 0..7 {
+            q8_ms.push(run_one(false, len));
+            q4_ms.push(run_one(true, len));
+            q4_ms.push(run_one(true, len));
+            q8_ms.push(run_one(false, len));
+        }
+        q8_ms.sort_by(f64::total_cmp);
+        q4_ms.sort_by(f64::total_cmp);
+        let m8 = q8_ms[q8_ms.len() / 2];
+        let m4 = q4_ms[q4_ms.len() / 2];
+        let bytes_q8 = (layers * 2 * kvh * len * KvFormat::Q8.row_bytes(d)) as f64;
+        let bytes_q4 = (layers * 2 * kvh * len * KvFormat::Q4.row_bytes(d)) as f64;
+        let bw8 = bytes_q8 / (m8 * 1e6);
+        let bw4 = bytes_q4 / (m4 * 1e6);
+        eprintln!(
+            "S={len:5} (12L, nq={nq}, kvh={kvh}, D={d}): Q8={m8:6.3} ms ({bw8:5.1} GB/s)  Q4={m4:6.3} ms ({bw4:5.1} GB/s)  speedup={:.2}x  KV_mem={:.2}->{:.2} MiB ({:.1}% saved)",
+            m8 / m4,
+            bytes_q8 / (1024.0 * 1024.0),
+            bytes_q4 / (1024.0 * 1024.0),
+            100.0 * (1.0 - bytes_q4 / bytes_q8),
+        );
+    }
+}

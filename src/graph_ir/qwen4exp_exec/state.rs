@@ -1475,7 +1475,7 @@ impl PrefillScratch {
                 .transpose()?,
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
-                KvFormat::Q8 | KvFormat::Nvfp4 => {
+                KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 => {
                     let cap = if cfg!(target_os = "linux")
                         && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
                     {
@@ -1493,23 +1493,28 @@ impl PrefillScratch {
             #[cfg(target_os = "linux")]
             attn_rows_split: Tensor::zeros(
                 ctx,
-                &[if matches!(kv_format, KvFormat::Q8 | KvFormat::Nvfp4) {
-                    sdpa_rows_split_q8_scratch_numel(
-                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
-                        nq,
-                        hd,
-                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
-                    )
-                } else if ctx.matrix_units() {
-                    sdpa_rows_split_scratch_numel(
-                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
-                        nq,
-                        hd,
-                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
-                    )
-                } else {
-                    1
-                }],
+                &[
+                    if matches!(
+                        kv_format,
+                        KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4
+                    ) {
+                        sdpa_rows_split_q8_scratch_numel(
+                            m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                            nq,
+                            hd,
+                            cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                        )
+                    } else if ctx.matrix_units() {
+                        sdpa_rows_split_scratch_numel(
+                            m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                            nq,
+                            hd,
+                            cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                        )
+                    } else {
+                        1
+                    },
+                ],
                 DType::F32,
             )?,
             embed,

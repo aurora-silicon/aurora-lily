@@ -5,7 +5,6 @@
 //! KV caches and reusable scratch buffers on [`MetalContext`], and dispatches
 //! Lily's native Vulkan (Borealis) kernels.
 
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -29,15 +28,16 @@ use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights};
 
-
 mod forward;
 mod load;
 mod mtp;
 mod spec;
 
-use forward::{dequant_affine_row_into, gguf_moe_down_supports, gguf_moe_gate_up_supports};
 #[cfg(target_os = "linux")]
 use forward::match_dense_attn_at;
+use forward::{
+    dequant_affine_row_into, gguf_moe_down_supports, gguf_moe_gate_up_supports,
+};
 
 /// Default prompt prefill chunk cap on unconstrained matrix-unit GPUs,
 /// matching [`crate::qwen36::Qwen36Model::PREFILL_ROWS`] so 1024–2048 token
@@ -193,6 +193,8 @@ pub(crate) struct GraphLoadOptions {
     pub(crate) source_path: Option<std::path::PathBuf>,
     /// Enable ANE prefill offload for dense `qwen35` GGUFs on non-matrix-unit Linux GPUs.
     pub(crate) enable_ane: bool,
+    /// Requested attention K/V cache format (`--kv-cache` / `LILY_KV_CACHE`).
+    pub(crate) kv_format: KvFormat,
 }
 
 impl Default for GraphLoadOptions {
@@ -206,6 +208,7 @@ impl Default for GraphLoadOptions {
             mtp_drafts: 0,
             source_path: None,
             enable_ane: true,
+            kv_format: KvFormat::Bf16,
         }
     }
 }
@@ -775,41 +778,13 @@ impl GdnScratch {
                 (None, 0)
             };
             Some(GdnTiledScratch {
-                qkv_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m * cfg.max_qkv_dim],
-                    DType::F32,
-                )?,
-                gate_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m * cfg.max_v_dim],
-                    DType::F32,
-                )?,
-                alpha_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m * cfg.max_v_heads],
-                    DType::F32,
-                )?,
-                beta_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m * cfg.max_v_heads],
-                    DType::F32,
-                )?,
-                c_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m * cfg.max_qkv_dim],
-                    DType::F32,
-                )?,
-                o_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m * cfg.max_v_dim],
-                    DType::F32,
-                )?,
-                y_bf16: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_dim],
-                    DType::BF16,
-                )?,
+                qkv_f32: Tensor::zeros(ctx, &[max_m * cfg.max_qkv_dim], DType::F32)?,
+                gate_f32: Tensor::zeros(ctx, &[max_m * cfg.max_v_dim], DType::F32)?,
+                alpha_f32: Tensor::zeros(ctx, &[max_m * cfg.max_v_heads], DType::F32)?,
+                beta_f32: Tensor::zeros(ctx, &[max_m * cfg.max_v_heads], DType::F32)?,
+                c_f32: Tensor::zeros(ctx, &[max_m * cfg.max_qkv_dim], DType::F32)?,
+                o_f32: Tensor::zeros(ctx, &[max_m * cfg.max_v_dim], DType::F32)?,
+                y_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_dim], DType::BF16)?,
                 proj_bf16: Tensor::zeros(
                     ctx,
                     &[
@@ -826,11 +801,7 @@ impl GdnScratch {
         };
         let grouped = if cfg.has_grouped {
             Some(GdnGroupedScratch {
-                qkv_bf16: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_qkv_dim],
-                    DType::BF16,
-                )?,
+                qkv_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_qkv_dim], DType::BF16)?,
                 conv_out_bf16: Tensor::zeros(
                     ctx,
                     &[max_m, cfg.max_qkv_dim],
@@ -841,41 +812,17 @@ impl GdnScratch {
                     &[cfg.max_qkv_dim, 3],
                     DType::BF16,
                 )?,
-                gate_bf16: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_dim],
-                    DType::BF16,
-                )?,
-                alpha_bf16: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_heads],
-                    DType::BF16,
-                )?,
-                beta_bf16: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_heads],
-                    DType::BF16,
-                )?,
-                y_bf16: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_dim],
-                    DType::BF16,
-                )?,
+                gate_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_dim], DType::BF16)?,
+                alpha_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_heads], DType::BF16)?,
+                beta_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_heads], DType::BF16)?,
+                y_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_dim], DType::BF16)?,
                 qk_norm_bf16: Tensor::zeros(
                     ctx,
                     &[max_m, 2 * cfg.max_k_heads * gdn::GDN_HEAD_DIM],
                     DType::BF16,
                 )?,
-                decay_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_heads],
-                    DType::F32,
-                )?,
-                beta_f32: Tensor::zeros(
-                    ctx,
-                    &[max_m, cfg.max_v_heads],
-                    DType::F32,
-                )?,
+                decay_f32: Tensor::zeros(ctx, &[max_m, cfg.max_v_heads], DType::F32)?,
+                beta_f32: Tensor::zeros(ctx, &[max_m, cfg.max_v_heads], DType::F32)?,
             })
         } else {
             None
@@ -1615,14 +1562,18 @@ impl GraphSpecScratch {
         };
         let has_mtp = graph.mtp.is_some();
         let mtp_prefill_cap = if has_mtp { prefill_cap.max(verify_rows) } else { 0 };
-        let mtp_hn =
-            Tensor::zeros(ctx, &[if has_mtp { verify_rows * h } else { 1 }], DType::F32)?;
+        let mtp_hn = Tensor::zeros(
+            ctx,
+            &[if has_mtp { verify_rows * h } else { 1 }],
+            DType::F32,
+        )?;
         let mtp_hn_bf16 = Tensor::zeros(
             ctx,
             &[if has_mtp { verify_rows * h } else { 2 }],
             DType::BF16,
         )?;
-        let mtp_hn_step = Tensor::zeros(ctx, &[if has_mtp { h } else { 1 }], DType::F32)?;
+        let mtp_hn_step =
+            Tensor::zeros(ctx, &[if has_mtp { h } else { 1 }], DType::F32)?;
         let mtp_io = Tensor::zeros(
             ctx,
             &[if has_mtp { 1 + verify_rows } else { 1 }],
@@ -1777,6 +1728,8 @@ pub(crate) struct LoadedGraph {
     acquire_reserve: Option<u64>,
     context_cap: usize,
     cached_states: crate::kernels::state_codec::CachedStates,
+    /// Attention K/V cache format for `LinearKv` slots (`Bf16` or `Q4`).
+    pub(crate) kv_format: KvFormat,
     #[cfg(target_os = "linux")]
     ane_ffn: Option<crate::ane_ffn::AneDenseFfn>,
     #[cfg(target_os = "linux")]
@@ -1798,6 +1751,9 @@ pub(crate) struct ExecScratch {
     split_stats: Tensor,
     attn_gated_scratch_per_slot: usize,
     attn_gated_scratch: Tensor,
+    /// Optional BF16 K/V staging buffers (`[max_kvh, cap, 256]`) used to
+    /// dequantize `KvFormat::Q4` caches for matrix-unit `sdpa_prefill`.
+    kv_staging: Option<[Tensor; 2]>,
     dequant_scratch: Tensor,
     f32_gemm_scratch: Tensor,
     fused_scratch: Tensor,
@@ -1922,6 +1878,18 @@ impl ExecScratch {
         };
         let (dequant_bytes, f32_gemm_elems) = exec_scratch_caps(ctx, graph, max_m);
         let dequant_elems = dequant_bytes.div_ceil(2);
+        let max_kvh = graph.kv_shapes.iter().map(|&(kvh, _)| kvh).max().unwrap_or(0);
+        let has_hd256 = graph.kv_shapes.iter().any(|&(_, hd)| hd == 256);
+        let kv_staging = if graph.kv_format == KvFormat::Q4 && max_kvh > 0 && has_hd256
+        {
+            let cap = max_seq.min(16384);
+            Some([
+                Tensor::zeros(ctx, &[max_kvh, cap, 256], DType::BF16)?,
+                Tensor::zeros(ctx, &[max_kvh, cap, 256], DType::BF16)?,
+            ])
+        } else {
+            None
+        };
         let final_norm_out_batch =
             Tensor::zeros(ctx, &[MAX_BATCH_ROWS, h], DType::BF16)?;
         let final_norm_out = final_norm_out_batch.view(0, &[1, h])?;
@@ -1946,6 +1914,7 @@ impl ExecScratch {
                 &[MAX_BATCH_ROWS * attn_gated_scratch_per_slot],
                 DType::BF16,
             )?,
+            kv_staging,
             dequant_scratch: Tensor::zeros(ctx, &[dequant_elems], DType::BF16)?,
             f32_gemm_scratch: Tensor::zeros(ctx, &[f32_gemm_elems], DType::F32)?,
             fused_scratch: Tensor::zeros(
@@ -1980,6 +1949,18 @@ impl ExecScratch {
             .min(max_seq.div_ceil(attention::SDPA_SPLIT64))
             .max(attention::sdpa_split_scratch_splits(max_seq))
             .max(1);
+        if graph.kv_format == KvFormat::Q4 {
+            let want_cap = max_seq.min(16384);
+            if let Some([ks, _]) = &self.kv_staging
+                && ks.shape()[1] < want_cap
+            {
+                let max_kvh = ks.shape()[0];
+                self.kv_staging = Some([
+                    Tensor::zeros(ctx, &[max_kvh, want_cap, 256], DType::BF16)?,
+                    Tensor::zeros(ctx, &[max_kvh, want_cap, 256], DType::BF16)?,
+                ]);
+            }
+        }
         if needed <= self.splits {
             return Ok(());
         }
