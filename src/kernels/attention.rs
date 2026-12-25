@@ -214,6 +214,58 @@ pub fn attn_gate_mul_to_i8_g32_b_qs<'a>(
     Ok((aq_b, sx_b, qs_b))
 }
 
+/// Group-64 variant of [`attn_gate_mul_to_i8_g32_b_qs`] for affine weights with
+/// `GS >= 64`: bit-identical to `sigmoid_mul_bf16(gate, attn_o, attn_gated)`
+/// followed by `quant::quant_bf16_to_i8_g64_b_qs(attn_gated, scratch)`, feeding
+/// `gemm_q{4,8}_nt_nax_i8_g64_m128` via `quant::gemm_quant_i8_sets_prequantized`.
+#[cfg(target_os = "linux")]
+pub fn attn_gate_mul_to_i8_g64_b_qs<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &Tensor,
+    attn_o: &Tensor,
+    scratch: &'a Tensor,
+    m: usize,
+    k: usize,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(ctx.shader_int8(), "attn_gate_mul_to_i8_g64_b_qs requires shaderInt8");
+    ensure!(
+        gate.dtype() == DType::BF16 && attn_o.dtype() == DType::BF16,
+        "attn_gate_mul_to_i8_g64_b_qs expects BF16 gate and attn_o"
+    );
+    ensure!(
+        m > 0 && k > 0 && k.is_multiple_of(64),
+        "attn_gate_mul_to_i8_g64_b_qs requires m > 0 and k % 64 == 0 (got {m}x{k})"
+    );
+    ensure!(
+        gate.numel() == m * k && attn_o.numel() == m * k,
+        "attn_gate_mul_to_i8_g64_b_qs shape mismatch: gate={} attn_o={} expected {}",
+        gate.numel(),
+        attn_o.numel(),
+        m * k
+    );
+    ensure!(
+        gate.binding().1.is_multiple_of(4)
+            && attn_o.binding().1.is_multiple_of(4)
+            && scratch.binding().1.is_multiple_of(4),
+        "attn_gate_mul_to_i8_g64_b_qs requires 4-byte aligned gate, attn_o, and scratch"
+    );
+    let (aq_b, sx_b, qs_b) =
+        crate::kernels::quant::i8_b_qs_g64_bindings(scratch, m, k)?;
+    let pipe =
+        ctx.pipeline("attn_gate_mul_to_i8_g64_b_qs", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[gate.binding(), attn_o.binding(), aq_b, sx_b, qs_b],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 64, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    Ok((aq_b, sx_b, qs_b))
+}
+
 /// Hard kernel limit; checkpoint and CLI limits may be lower.
 pub const MAX_SEQ: usize = 262144;
 

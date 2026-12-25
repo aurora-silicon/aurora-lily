@@ -1740,6 +1740,71 @@ pub fn gated_rmsnorm_to_i8_g32_b_qs<'a>(
     Ok((aq_b, sx_b, qs_b))
 }
 
+/// Group-64 variant of [`gated_rmsnorm_to_i8_g32_b_qs`] for affine weights with
+/// `GS >= 64`: bit-identical to `gated_rmsnorm(x, gate, w, out, eps, gate_act)`
+/// followed by `quant::quant_bf16_to_i8_g64_b_qs(out, scratch)`, feeding
+/// `gemm_q{4,8}_nt_nax_i8_g64_m128` via `quant::gemm_quant_i8_sets_prequantized`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gated_rmsnorm_to_i8_g64_b_qs<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    gate: &Tensor,
+    w: &Tensor,
+    scratch: &'a Tensor,
+    m: usize,
+    num_heads: usize,
+    eps: f32,
+    gate_act: GdnGate,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(ctx.shader_int8(), "gated_rmsnorm_to_i8_g64_b_qs requires shaderInt8");
+    let dim = GDN_HEAD_DIM;
+    let k = num_heads * dim;
+    ensure!(
+        m > 0
+            && num_heads > 0
+            && k.is_multiple_of(64)
+            && w.numel() == dim
+            && w.dtype() == DType::F32,
+        "gated_rmsnorm_to_i8_g64_b_qs expects m > 0, H > 0, K % 64 == 0, F32 w[{dim}]"
+    );
+    ensure!(
+        x.dtype() == DType::BF16
+            && gate.dtype() == DType::BF16
+            && x.numel() == m * k
+            && gate.numel() == m * k,
+        "gated_rmsnorm_to_i8_g64_b_qs expects BF16 x/gate of {} elems",
+        m * k
+    );
+    ensure!(
+        x.binding().1.is_multiple_of(4)
+            && gate.binding().1.is_multiple_of(4)
+            && w.binding().1.is_multiple_of(4)
+            && scratch.binding().1.is_multiple_of(4),
+        "gated_rmsnorm_to_i8_g64_b_qs requires 4-byte aligned x/gate/w/scratch"
+    );
+    let (aq_b, sx_b, qs_b) =
+        crate::kernels::quant::i8_b_qs_g64_bindings(scratch, m, k)?;
+    let pipe =
+        ctx.pipeline("gated_rmsnorm_to_i8_g64_b_qs", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[x.binding(), gate.binding(), w.binding(), aq_b, sx_b, qs_b],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(num_heads),
+            &eps.to_ne_bytes(),
+            &u32_bytes(gate_act as usize),
+        ],
+        Grid::Threadgroups {
+            groups: (num_heads, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    Ok((aq_b, sx_b, qs_b))
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/kernels/gdn.rs"]
 mod tests;

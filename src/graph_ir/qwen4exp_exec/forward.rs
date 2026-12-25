@@ -42,6 +42,33 @@ fn fused_producer_i8_prep_enabled() -> bool {
     })
 }
 
+/// Whether producer-side fused INT8 activation quantization uses group-64
+/// (`gated_rmsnorm_to_i8_g64_b_qs` / `attn_gate_mul_to_i8_g64_b_qs` +
+/// `gemm_q{4,8}_nt_nax_i8_g64_m128`) when `LILY_AFFINE_I8_G64` is enabled.
+///
+/// Defaults OFF (`false`, keeping `g32` fused producers via
+/// `gemm_quant_i8_sets_prequantized(..., false)`): interleaved 3-repeat ABBA
+/// on `ewb-m5u` (`Qwen4-35B-A3B-oQ8e-mtp` + `DFlash2`, 4K/16K, `d=0`/`--dflash2`)
+/// measured `+1.1%` to `+1.8%` prefill for fused `g64` but `2.14` max top-8
+/// logit diff (685-token probe), greedy trajectory divergence on 3/4 cells,
+/// and `-15.1%` / `-2.5%` DFlash2 decode, whereas fused `g32` held `0.0000`
+/// top-8 logit diff, 4/4 bit-exact greedy parity, and `+0.06%..+0.44%` prefill
+/// / `-0.08%..+3.30%` decode. Opt in via `LILY_FUSED_PRODUCER_I8_G64=1`
+/// (always disabled when `LILY_AFFINE_I8_G64=0`).
+#[cfg(target_os = "linux")]
+fn fused_producer_i8_g64_enabled() -> bool {
+    if !crate::kernels::quant::affine_i8_g64_enabled() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LILY_FUSED_PRODUCER_I8_G64").ok().as_deref(),
+            Some("1" | "true" | "on" | "yes")
+        )
+    })
+}
+
 /// Whether `mixer_hc` epilogue fusion (`gemm_skinny_cmat_hc_inject`) extends
 /// up to `m = 16` (`skinny::DENSE_SMALLM_THRESHOLD`, default ON; opt-out via
 /// `LILY_FUSED_MIXER_HC_WIDE=0`).
@@ -57,15 +84,16 @@ fn fused_mixer_hc_wide_enabled() -> bool {
 }
 
 /// Minimum batch rows and output columns matching `moe_ffn::project_mat_affine_base`
-/// for the direct 2x INT8 NAX dense affine Q4/Q8 GEMM (`gemm_q{4,8}_nt_nax_i8_m128`).
+/// for the direct 2x INT8 NAX dense affine Q4/Q8 GEMM (`gemm_q{4,8}_nt_nax_i8[_g64]_m128`).
 #[cfg(target_os = "linux")]
 const AFFINE_I8_DENSE_MIN_M: usize = 128;
 #[cfg(target_os = "linux")]
 const AFFINE_I8_DENSE_MIN_N: usize = 512;
 
-/// Returns the affine weight when `gemm_q{4,8}_nt_nax_i8_m128` can directly
-/// consume producer-emitted `(aq_b, sx_b, qs_b)` in `dequant` for `w` without
-/// materializing BF16 `sample_a` or running standalone `i8_quant_bf16_to_g32_b_qs`.
+/// Returns `(aw, use_g64)` when `quant::gemm_quant_i8_sets_prequantized` can
+/// directly consume producer-emitted `(aq_b, sx_b, qs_b)` in `dequant` for `w`
+/// without materializing BF16 `sample_a` or running standalone
+/// `i8_quant_bf16_to_g{32,64}_b_qs`.
 #[cfg(target_os = "linux")]
 fn affine_i8_producer_target<'w>(
     ctx: &MetalContext,
@@ -75,67 +103,34 @@ fn affine_i8_producer_target<'w>(
     dequant: &Tensor,
     m: usize,
     hc_inject: Option<HcInjectTarget<'_>>,
-) -> Option<&'w QuantWeights> {
+) -> Option<(&'w QuantWeights, bool)> {
     if !fused_producer_i8_prep_enabled()
+        || !ctx.shader_int8()
         || m < AFFINE_I8_DENSE_MIN_M
         || hc_inject.is_some()
         || w.has_lora()
+        || !dequant.binding().1.is_multiple_of(4)
     {
         return None;
     }
     let aw = w.affine().ok()?;
+    let k = aw.in_features();
+    let use_g64 =
+        fused_producer_i8_g64_enabled() && k.is_multiple_of(64) && aw.group_size >= 64;
+    let scratch_need = if use_g64 {
+        crate::kernels::quant::i8_b_qs_g64_scratch_bytes(m, k)
+    } else {
+        crate::kernels::quant::i8_b_qs_scratch_bytes(m, k)
+    };
     if aw.out_features() >= AFFINE_I8_DENSE_MIN_N
         && crate::kernels::quant::affine_i8_dense_enabled(ctx)
         && crate::kernels::quant::affine_i8_dense_takes(sample_a, aw, branch_out)
-        && crate::kernels::quant::i8_b_qs_scratch_bytes(m, aw.in_features())
-            .is_some_and(|need| dequant.byte_len() >= need)
+        && scratch_need.is_some_and(|need| dequant.byte_len() >= need)
     {
-        Some(aw)
+        Some((aw, use_g64))
     } else {
         None
     }
-}
-
-/// Dispatches `gemm_q{4,8}_nt_nax_i8_m128` directly on pre-quantized
-/// `(aq_b, sx_b, qs_b)` emitted by a fused producer shader (`gated_rmsnorm_to_i8_g32_b_qs`
-/// or `attn_gate_mul_to_i8_g32_b_qs`) into `dequant`.
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-fn dispatch_affine_i8_branch_out(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    w: &QuantWeights,
-    branch_out: &Tensor,
-    dequant: &Tensor,
-    m: usize,
-) -> Result<()> {
-    let (n, k) = (w.out_features(), w.in_features());
-    let (aq_b, sx_b, qs_b) = crate::kernels::quant::i8_b_qs_bindings(dequant, m, k)?;
-    let kernel =
-        if w.bits == 8 { "gemm_q8_nt_nax_i8_m128" } else { "gemm_q4_nt_nax_i8_m128" };
-    let pipe = ctx.pipeline(kernel, "", crate::metal::MslVersion::V4_0)?;
-    pass.dispatch_at(
-        &pipe,
-        &[
-            aq_b,
-            sx_b,
-            qs_b,
-            w.codes.binding(),
-            w.scales.binding(),
-            w.biases.binding(),
-            branch_out.binding(),
-        ],
-        &[
-            &(m as u32).to_ne_bytes(),
-            &(n as u32).to_ne_bytes(),
-            &(k as u32).to_ne_bytes(),
-            &(w.group_size as u32).to_ne_bytes(),
-        ],
-        crate::metal::Grid::Threadgroups {
-            groups: (n.div_ceil(64), m.div_ceil(128), 1),
-            threadgroup: (256, 1, 1),
-        },
-    )
 }
 
 impl Qwen4ExpGraphExec {
@@ -2412,7 +2407,7 @@ impl Qwen4ExpGraphExec {
             && ps.gdn_out.binding().1.is_multiple_of(4)
             && ps.z.binding().1.is_multiple_of(4)
             && w.norm_w.binding().1.is_multiple_of(4)
-            && let Some(aw) = affine_i8_producer_target(
+            && let Some((aw, use_g64)) = affine_i8_producer_target(
                 ctx,
                 &ps.gdn_gated,
                 &w.out_proj,
@@ -2451,26 +2446,42 @@ impl Qwen4ExpGraphExec {
                 None,
             )?;
             pass.level_barrier(&[&ps.gdn_out, gdn_state])?;
-            crate::kernels::gdn::gated_rmsnorm_to_i8_g32_b_qs(
-                ctx,
-                pass,
-                &ps.gdn_out,
-                &ps.z,
-                &w.norm_w,
-                dequant,
-                ps.m,
-                self.cfg.linear_num_value_heads,
-                self.cfg.rms_norm_eps,
-                self.gdn_gate,
-            )?;
+            if use_g64 {
+                crate::kernels::gdn::gated_rmsnorm_to_i8_g64_b_qs(
+                    ctx,
+                    pass,
+                    &ps.gdn_out,
+                    &ps.z,
+                    &w.norm_w,
+                    dequant,
+                    ps.m,
+                    self.cfg.linear_num_value_heads,
+                    self.cfg.rms_norm_eps,
+                    self.gdn_gate,
+                )?;
+            } else {
+                crate::kernels::gdn::gated_rmsnorm_to_i8_g32_b_qs(
+                    ctx,
+                    pass,
+                    &ps.gdn_out,
+                    &ps.z,
+                    &w.norm_w,
+                    dequant,
+                    ps.m,
+                    self.cfg.linear_num_value_heads,
+                    self.cfg.rms_norm_eps,
+                    self.gdn_gate,
+                )?;
+            }
             pass.level_barrier(&[dequant])?;
-            dispatch_affine_i8_branch_out(
+            crate::kernels::quant::gemm_quant_i8_sets_prequantized(
                 ctx,
                 pass,
-                aw,
-                &ps.branch_out,
                 dequant,
                 ps.m,
+                aw.in_features(),
+                &[(aw, &ps.branch_out)],
+                use_g64,
             )?;
             return Ok(false);
         }
@@ -2561,7 +2572,7 @@ impl Qwen4ExpGraphExec {
             None
         };
         #[cfg(target_os = "linux")]
-        if let Some(aw) = i8_target {
+        if let Some((aw, use_g64)) = i8_target {
             if self.attn_batched_core_inner(
                 ctx,
                 pass,
@@ -2574,15 +2585,16 @@ impl Qwen4ExpGraphExec {
                 at,
                 theta,
                 rope,
-                Some(dequant),
+                Some((dequant, use_g64)),
             )? {
-                dispatch_affine_i8_branch_out(
+                crate::kernels::quant::gemm_quant_i8_sets_prequantized(
                     ctx,
                     pass,
-                    aw,
-                    &ps.branch_out,
                     dequant,
                     ps.m,
+                    aw.in_features(),
+                    &[(aw, &ps.branch_out)],
+                    use_g64,
                 )?;
                 return Ok(false);
             }
@@ -2635,10 +2647,11 @@ impl Qwen4ExpGraphExec {
     }
 
     /// Runs batched attention and its output gate; when `fuse_i8_scratch` is
-    /// `Some(dequant)` and the unfused `sigmoid_mul_bf16` epilogue is reached,
-    /// fuses `attn_gate_mul_to_i8_g32_b_qs` directly into `dequant` and returns
-    /// `Ok(true)` so the caller can dispatch `gemm_q{4,8}_nt_nax_i8_m128`
-    /// without materializing `ps.attn_gated` or taking an extra barrier.
+    /// `Some((dequant, use_g64))` and the unfused `sigmoid_mul_bf16` epilogue
+    /// is reached, fuses `attn_gate_mul_to_i8_g{32,64}_b_qs` directly into
+    /// `dequant` and returns `Ok(true)` so the caller can dispatch
+    /// `quant::gemm_quant_i8_sets_prequantized` without materializing
+    /// `ps.attn_gated` or taking an extra barrier.
     #[allow(clippy::too_many_arguments)]
     fn attn_batched_core_inner(
         &self,
@@ -2653,7 +2666,7 @@ impl Qwen4ExpGraphExec {
         at: AttnPos<'_>,
         theta: f32,
         rope: Rope<'_>,
-        fuse_i8_scratch: Option<&Tensor>,
+        fuse_i8_scratch: Option<(&Tensor, bool)>,
     ) -> Result<bool> {
         let cfg = &self.cfg;
         let eps = cfg.rms_norm_eps;
@@ -3321,16 +3334,28 @@ impl Qwen4ExpGraphExec {
         }
         pass.level_barrier(&[&ps.attn_o])?;
         #[cfg(target_os = "linux")]
-        if let Some(dequant) = fuse_i8_scratch {
-            crate::kernels::attention::attn_gate_mul_to_i8_g32_b_qs(
-                ctx,
-                pass,
-                &ps.gate,
-                &ps.attn_o,
-                dequant,
-                m,
-                nq * hd,
-            )?;
+        if let Some((dequant, use_g64)) = fuse_i8_scratch {
+            if use_g64 {
+                crate::kernels::attention::attn_gate_mul_to_i8_g64_b_qs(
+                    ctx,
+                    pass,
+                    &ps.gate,
+                    &ps.attn_o,
+                    dequant,
+                    m,
+                    nq * hd,
+                )?;
+            } else {
+                crate::kernels::attention::attn_gate_mul_to_i8_g32_b_qs(
+                    ctx,
+                    pass,
+                    &ps.gate,
+                    &ps.attn_o,
+                    dequant,
+                    m,
+                    nq * hd,
+                )?;
+            }
             pass.level_barrier(&[dequant])?;
             return Ok(true);
         }

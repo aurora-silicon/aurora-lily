@@ -2097,6 +2097,7 @@ pub fn i8_b_qs_bindings(
     let meta_bytes = m_pad * (k / 32) * 4;
     let qs_off = (sx_off + meta_bytes + 255) & !255;
     let (buf, base) = scratch.binding();
+    ensure!(base.is_multiple_of(4), "i8 b_qs scratch offset {base} not 4-byte aligned");
     Ok(((buf, base), (buf, base + sx_off), (buf, base + qs_off)))
 }
 
@@ -2159,6 +2160,7 @@ pub fn i8_b_qs_g64_bindings(
     let meta_bytes = m_pad * (k / 64) * 4;
     let qs_off = (sx_off + meta_bytes + 255) & !255;
     let (buf, base) = scratch.binding();
+    ensure!(base.is_multiple_of(4), "i8 b_qs scratch offset {base} not 4-byte aligned");
     Ok(((buf, base), (buf, base + sx_off), (buf, base + qs_off)))
 }
 
@@ -2222,27 +2224,118 @@ pub fn affine_i8_dense_enabled(ctx: &MetalContext) -> bool {
     })
 }
 
-/// Whether `gemm_quant_i8_sets` / `gemm_quant_i8_nt` supports this affine
-/// weight and activation/output pair.
+/// Whether `gemm_quant_i8_sets_prequantized` supports this weight/output pair
+/// for `[m, k]` pre-quantized activations.
 #[cfg(target_os = "linux")]
-pub fn affine_i8_dense_takes(a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
-    a.shape().len() == 2
-        && w.out_features() > 0
-        && a.shape()[1] == w.in_features()
-        && c.numel() == a.shape()[0] * w.out_features()
+fn affine_i8_dense_weight_out_ok(
+    m: usize,
+    k: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+) -> bool {
+    w.out_features() > 0
+        && w.in_features() == k
+        && m.checked_mul(w.out_features()).is_some_and(|mn| c.numel() == mn)
         && w.mode() == QuantMode::Affine
         && matches!(w.bits, 4 | 8)
         && w.codes.dtype() == DType::U32
         && w.scales.dtype() == DType::BF16
         && w.biases.dtype() == DType::BF16
         && w.biases.shape() == w.scales.shape()
-        && w.in_features().is_multiple_of(64)
-        && w.in_features().is_multiple_of(w.group_size)
+        && k.is_multiple_of(64)
+        && k.is_multiple_of(w.group_size)
         && w.group_size >= 64
         && w.group_size.is_power_of_two()
         && w.codes.binding().1.is_multiple_of(16)
-        && a.dtype() == DType::BF16
         && c.dtype() == DType::BF16
+}
+
+/// Whether `gemm_quant_i8_sets` / `gemm_quant_i8_nt` supports this affine
+/// weight and activation/output pair.
+#[cfg(target_os = "linux")]
+pub fn affine_i8_dense_takes(a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
+    a.shape().len() == 2
+        && a.dtype() == DType::BF16
+        && affine_i8_dense_weight_out_ok(a.shape()[0], a.shape()[1], w, c)
+}
+
+/// Dispatches `gemm_q{4,8}_nt_nax_i8[_g64]_m128` (`64 N x 128 M`, 4N x 1M per
+/// subgroup) across one or more affine Q4/Q8 projections whose `[m, k]`
+/// activations are already quantized into `scratch` as `(aq_b, sx_b, qs_b)`
+/// (either by `quant_bf16_to_i8_g{32,64}_b_qs` or by a fused producer shader
+/// such as `gated_rmsnorm_to_i8_g{32,64}_b_qs` /
+/// `attn_gate_mul_to_i8_g{32,64}_b_qs`), after the caller's barrier on
+/// `scratch`.
+///
+/// Ordering after the dispatched GEMMs (before reading `c` or reusing
+/// `scratch`) is the caller's responsibility, matching `gemm_bf16_nt` and
+/// `gemm_quant_fused_nt`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_quant_i8_sets_prequantized(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+    sets: &[(&QuantWeights, &Tensor)],
+    use_g64: bool,
+) -> Result<()> {
+    ensure!(
+        ctx.matrix16_int8(),
+        "affine INT8 dense GEMM requires 16x16x16 INT8 cooperative matrices"
+    );
+    if sets.is_empty() || m == 0 {
+        return Ok(());
+    }
+    ensure!(
+        k > 0 && k.is_multiple_of(64),
+        "affine INT8 dense GEMM needs K % 64 == 0 (got {k})"
+    );
+    ensure!(
+        scratch.binding().1.is_multiple_of(4),
+        "affine INT8 dense GEMM requires 4-byte aligned scratch"
+    );
+    let (aq_b, sx_b, qs_b) = if use_g64 {
+        i8_b_qs_g64_bindings(scratch, m, k)?
+    } else {
+        i8_b_qs_bindings(scratch, m, k)?
+    };
+    for &(w, c) in sets {
+        let (n, wk) = check_quant(w)?;
+        ensure!(wk == k, "affine INT8 dense GEMM weight K {wk} != A K {k}");
+        ensure!(
+            affine_i8_dense_weight_out_ok(m, k, w, c),
+            "affine INT8 dense GEMM does not support this weight/tensor layout"
+        );
+        crate::kernels::ensure_disjoint(scratch, c, "affine i8 scratch/output")?;
+        crate::kernels::ensure_disjoint_quant(w, c, "affine i8 weight/output")?;
+        let kernel = match (w.bits, use_g64) {
+            (8, true) => "gemm_q8_nt_nax_i8_g64_m128",
+            (8, false) => "gemm_q8_nt_nax_i8_m128",
+            (_, true) => "gemm_q4_nt_nax_i8_g64_m128",
+            (_, false) => "gemm_q4_nt_nax_i8_m128",
+        };
+        let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+        pass.dispatch_at(
+            &pipe,
+            &[
+                aq_b,
+                sx_b,
+                qs_b,
+                w.codes.binding(),
+                w.scales.binding(),
+                w.biases.binding(),
+                c.binding(),
+            ],
+            &[&u32_bytes(m), &u32_bytes(n), &u32_bytes(k), &u32_bytes(w.group_size)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(64), m.div_ceil(128), 1),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Direct 2x INT8 NAX dense affine Q4/Q8 prefill GEMM across one or more
@@ -2283,45 +2376,16 @@ pub fn gemm_quant_i8_sets_with_g64(
     }
     let (m, k) = (a.shape()[0], a.shape()[1]);
     ensure!(k.is_multiple_of(64), "affine INT8 dense GEMM needs K % 64 == 0 (got {k})");
-    let (aq_b, sx_b, qs_b) = if use_g64 {
-        quant_bf16_to_i8_g64_b_qs(ctx, pass, a, scratch)?
+    if use_g64 {
+        quant_bf16_to_i8_g64_b_qs(ctx, pass, a, scratch)?;
     } else {
-        quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?
-    };
+        quant_bf16_to_i8_g32_b_qs(ctx, pass, a, scratch)?;
+    }
     pass.level_barrier(&[scratch])?;
+    gemm_quant_i8_sets_prequantized(ctx, pass, scratch, m, k, sets, use_g64)?;
     let mut barriers: Vec<&Tensor> = Vec::with_capacity(sets.len() + 1);
     barriers.push(scratch);
-    for &(w, c) in sets {
-        let (n, wk) = check_quant(w)?;
-        ensure!(wk == k, "affine INT8 dense GEMM weight K {wk} != A K {k}");
-        ensure!(
-            affine_i8_dense_takes(a, w, c),
-            "affine INT8 dense GEMM does not support this weight/tensor layout"
-        );
-        let kernel = match (w.bits, use_g64) {
-            (8, true) => "gemm_q8_nt_nax_i8_g64_m128",
-            (8, false) => "gemm_q8_nt_nax_i8_m128",
-            (_, true) => "gemm_q4_nt_nax_i8_g64_m128",
-            (_, false) => "gemm_q4_nt_nax_i8_m128",
-        };
-        let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
-        pass.dispatch_at(
-            &pipe,
-            &[
-                aq_b,
-                sx_b,
-                qs_b,
-                w.codes.binding(),
-                w.scales.binding(),
-                w.biases.binding(),
-                c.binding(),
-            ],
-            &[&u32_bytes(m), &u32_bytes(n), &u32_bytes(k), &u32_bytes(w.group_size)],
-            Grid::Threadgroups {
-                groups: (n.div_ceil(64), m.div_ceil(128), 1),
-                threadgroup: (256, 1, 1),
-            },
-        )?;
+    for &(_, c) in sets {
         barriers.push(c);
     }
     pass.level_barrier(&barriers)

@@ -4,11 +4,11 @@
 // matrix units), the causal depthwise conv1d and the gated RMSNorm. The
 // comments there say why each is as it is; this is the same arithmetic in
 // the same order, and a comment here marks where the port differs.
-#ifdef KERNEL_gated_rmsnorm_to_i8_g32_b_qs
+#if defined(KERNEL_gated_rmsnorm_to_i8_g32_b_qs) || defined(KERNEL_gated_rmsnorm_to_i8_g64_b_qs)
 #define LILY_PRECISE_ISOLATED
 #endif
 #include "common.glsl"
-#ifdef KERNEL_gated_rmsnorm_to_i8_g32_b_qs
+#if defined(KERNEL_gated_rmsnorm_to_i8_g32_b_qs) || defined(KERNEL_gated_rmsnorm_to_i8_g64_b_qs)
 #include "int8_act.glsl"
 #endif
 #ifdef KERNEL_gdn_step_gated
@@ -26,7 +26,7 @@
     defined(KERNEL_gdn_verify_conv_gated_decode_packed) || \
     defined(KERNEL_gated_rmsnorm_bf16) || \
     defined(KERNEL_gated_rmsnorm_bf16_sg128) || defined(KERNEL_gated_rmsnorm_bf16_sg) || \
-    defined(KERNEL_gated_rmsnorm_to_i8_g32_b_qs)
+    defined(KERNEL_gated_rmsnorm_to_i8_g32_b_qs) || defined(KERNEL_gated_rmsnorm_to_i8_g64_b_qs)
 float gate_activation(float gate, uint gate_act) {
     float sig = 1.0 / (1.0 + exp(-gate));
     return gate_act == GDN_GATE_SIGMOID ? sig : gate * sig;
@@ -2208,6 +2208,134 @@ void main() {
             const uint col_k1 = ab_k1 | (peer_k1 << 16u);
             U32x2(arg(3)).v[tile_idx * 64u + kh * 32u + lane_out] = uvec2(col_k0, col_k1);
         }
+    }
+}
+#endif
+
+// Group-64 variant of `gated_rmsnorm_to_i8_g32_b_qs` for affine weights with
+// GS >= 64 (`gemm_q{4,8}_nt_nax_i8_g64_m128`): runs the exact same Phase 1
+// `gated_rmsnorm_bf16_sg` RMSNorm + gate activation into `gdn_y_smem[16][32]`
+// (128 dims = 2 contiguous g64 groups), then emits Splash-rule per-64-K
+// `(sx_b, qs_b)` metadata and two 32-K `MatB_i8` code tiles per group,
+// bit-identical to `gated_rmsnorm_bf16_sg` + `i8_quant_bf16_to_g64_b_qs`.
+// Buffers: 0 x (BF16 [M, H, 128]), 1 gate (BF16 [M, H, 128]), 2 w (F32 [128]),
+//          3 aq_b (U32x2), 4 sx_b (F32), 5 qs_b (F32).
+// Params:  6 M, 7 H, 8 eps, 9 gate_act.
+// Grid:    (H, ceil(M / 16), 1), threadgroup (128, 1, 1).
+#ifdef KERNEL_gated_rmsnorm_to_i8_g64_b_qs
+shared uvec2 gdn_y_smem[16][32];
+
+void gdn_store_matb_g32(
+    ivec4 q,
+    bool odd_r,
+    uint row_in_sg,
+    uint kh,
+    uint lane_out,
+    uint tile32_idx
+) {
+    const uint w = pack32(i8vec4(q));
+    const uint lo16 = w & 0xffffu;
+    const uint hi16 = w >> 16u;
+    const uint recv1 = subgroupShuffleXor(odd_r ? lo16 : hi16, 8u);
+    const uint a16 = odd_r ? recv1 : lo16;
+    const uint b16 = odd_r ? hi16 : recv1;
+    const uint ab_k0 = (a16 & 0xffu) | ((b16 & 0xffu) << 8u);
+    const uint ab_k1 = ((a16 >> 8u) & 0xffu) | (b16 & 0xff00u);
+    const uint peer_k0 = subgroupShuffleXor(ab_k0, 16u);
+    const uint peer_k1 = subgroupShuffleXor(ab_k1, 16u);
+    if (row_in_sg < 2u) {
+        const uint col_k0 = ab_k0 | (peer_k0 << 16u);
+        const uint col_k1 = ab_k1 | (peer_k1 << 16u);
+        U32x2(arg(3)).v[tile32_idx * 64u + kh * 32u + lane_out] = uvec2(col_k0, col_k1);
+    }
+}
+
+void main() {
+    const uint M = arg_u32_ro(6), H = arg_u32_ro(7);
+    const float eps = arg_f32_ro(8);
+    const uint gate_act = arg_u32_ro(9);
+    const uint h = gl_WorkGroupID.x;
+    const uint m_blk = gl_WorkGroupID.y;
+    const uint K64 = H * 2u;
+    const uint K32 = H * 4u;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_in_sg = lane >> 3u;
+    const uint sub = lane & 7u;
+    const uint row_local = sg * 4u + row_in_sg;
+    const uint m_row = m_blk * 16u + row_local;
+    const bool live = (m_row < M);
+
+    const vec4 wv = F32x4(arg(2)).v[lane];
+    [[dont_unroll]] for (uint r = 0u; r < 4u; ++r) {
+        const uint mr = m_blk * 16u + sg * 4u + r;
+        if (mr < M) {
+            const uint64_t r_off = 2u * (uint64_t(mr) * uint64_t(H) + uint64_t(h)) * 128u;
+            const uvec2 xv = U32x2(arg(0) + r_off).v[lane];
+            const uvec2 gv = U32x2(arg(1) + r_off).v[lane];
+            const vec4 xf = uintBitsToFloat(
+                uvec4(xv.x << 16u, xv.x & 0xFFFF0000u, xv.y << 16u, xv.y & 0xFFFF0000u));
+            const vec4 gf = uintBitsToFloat(
+                uvec4(gv.x << 16u, gv.x & 0xFFFF0000u, gv.y << 16u, gv.y & 0xFFFF0000u));
+            const float ss =
+                fma(xf.x, xf.x, fma(xf.y, xf.y, fma(xf.z, xf.z, xf.w * xf.w)));
+            const float total = subgroupAdd(ss);
+            const float ir = inversesqrt(fma(total, 1.0 / 128.0, eps));
+            const vec4 sf = vec4(
+                gate_activation(gf.x, gate_act),
+                gate_activation(gf.y, gate_act),
+                gate_activation(gf.z, gate_act),
+                gate_activation(gf.w, gate_act));
+            const vec4 yf = wv * xf * ir * sf;
+            const uint b0 = uint(bf16_bits(yf.x)), b1 = uint(bf16_bits(yf.y));
+            const uint b2 = uint(bf16_bits(yf.z)), b3 = uint(bf16_bits(yf.w));
+            gdn_y_smem[sg * 4u + r][lane] = uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+        }
+    }
+    subgroupBarrier();
+
+    const bool odd_r = (row_in_sg & 1u) != 0u;
+    const uint kh = sub >> 2u;
+    const uint kp8 = ((sub & 3u) << 1u) | row_in_sg;
+    const uint lane_out = ((kp8 & 3u) << 1u) | ((kp8 & 4u) << 2u)
+                        | (sg & 1u) | ((sg & 2u) << 2u);
+
+    [[unroll]] for (uint g = 0u; g < 2u; ++g) {
+        vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+        bool lf0 = false, lf1 = false;
+        if (live) {
+            v0 = i8a_bf4_bits(gdn_y_smem[row_local][g * 16u + sub], lf0);
+            v1 = i8a_bf4_bits(gdn_y_smem[row_local][g * 16u + 8u + sub], lf1);
+        }
+
+        const bool fault = i8a_or8(lf0 || lf1);
+        const vec4 vf0 = lf0 ? vec4(0.0) : v0;
+        const vec4 vf1 = lf1 ? vec4(0.0) : v1;
+        const vec4 av = max(abs(vf0), abs(vf1));
+        float amax = max(max(av.x, av.y), max(av.z, av.w));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+
+        float sx = 0.0;
+        float inv = 0.0;
+        i8a_block(amax, sx, inv);
+        const ivec4 q0 = i8a_code4(vf0, inv);
+        const ivec4 q1 = i8a_code4(vf1, inv);
+        int qsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+        qsum += subgroupShuffleXor(qsum, 1u);
+        qsum += subgroupShuffleXor(qsum, 2u);
+        qsum += subgroupShuffleXor(qsum, 4u);
+
+        const uint tile64_idx = m_blk * K64 + (h * 2u + g);
+        const uint tile32_lo = m_blk * K32 + (h * 4u + g * 2u);
+        if (sub == 0u) {
+            U32(arg(4)).v[tile64_idx * 16u + row_local] = i8a_bits_if_finite(sx, fault);
+            U32(arg(5)).v[tile64_idx * 16u + row_local] = i8a_bits_if_finite(float(qsum), fault);
+        }
+
+        gdn_store_matb_g32(q0, odd_r, row_in_sg, kh, lane_out, tile32_lo);
+        gdn_store_matb_g32(q1, odd_r, row_in_sg, kh, lane_out, tile32_lo + 1u);
     }
 }
 #endif
