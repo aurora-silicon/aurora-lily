@@ -330,7 +330,8 @@ pub fn dspark_expected(c: &Config, m: &DsparkMeta) -> Result<Vec<Spec>> {
                     Q8_0,
                 ));
             }
-            v.push(spec(n("confidence_head.proj.weight"), &[conf, 1], Q8_0));
+            // One row: `[conf, 1]` in the file, without the 1 once read.
+            v.push(spec(n("confidence_head.proj.weight"), &[conf], Q8_0));
         }
     }
     Ok(v)

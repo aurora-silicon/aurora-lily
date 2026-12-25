@@ -232,7 +232,8 @@ impl Value {
 pub struct TensorInfo {
     pub name: String,
     /// ggml order: `dims[0]` is the row length (contiguous). Every
-    /// dimension is at least 1.
+    /// dimension is at least 1, and the last one is above 1 unless it is
+    /// the only one ([`trim_dims`]).
     pub dims: Vec<u64>,
     pub ty: GgmlType,
     /// Absolute byte offset in the file, a multiple of the file's alignment.
@@ -460,6 +461,7 @@ impl Gguf {
                 ensure!(d >= 1, "tensor {name} has a zero dimension");
                 dims.push(d);
             }
+            trim_dims(&mut dims);
             let ty = h.u32()?;
             let offset = h.u64()?;
             raw.push((name, dims, ty, offset));
@@ -587,6 +589,16 @@ impl Gguf {
             .chunks_exact(4)
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
             .collect())
+    }
+}
+
+/// Drops trailing dimensions of 1, as `ggml_n_dims` counts them. llama.cpp's
+/// writer did this itself until its #31845 (merged 2026-12-15) and has written
+/// all four dimensions since, so a vector now arrives as `[n, 1, 1, 1]`. The
+/// loaders compare shapes exactly; they see one form for both.
+fn trim_dims(dims: &mut Vec<u64>) {
+    while dims.len() > 1 && dims.last() == Some(&1) {
+        dims.pop();
     }
 }
 

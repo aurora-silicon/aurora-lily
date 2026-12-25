@@ -279,15 +279,46 @@ fn open_err(name: &str, bytes: &[u8]) -> String {
     }
 }
 
+/// llama.cpp writes all four dimensions of every tensor since its #31845;
+/// they read as the shorter form that files had before. Only trailing ones
+/// go, and one dimension always stays.
+#[test]
+fn trailing_dimensions_of_one_are_dropped() {
+    let cases: [(&str, &[u64], &[u64]); 5] = [
+        ("vector", &[3, 1, 1, 1], &[3]),
+        ("matrix", &[4, 2, 1, 1], &[4, 2]),
+        ("scalar", &[1, 1, 1, 1], &[1]),
+        ("inner-one", &[3, 1, 2, 1], &[3, 1, 2]),
+        ("short", &[5, 3], &[5, 3]),
+    ];
+    let dir =
+        std::env::temp_dir().join(format!("lily-gguf-dims-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, written, read) in cases {
+        let path = dir.join(format!("{name}.gguf"));
+        std::fs::write(&path, gguf_bytes(1, 0, &tensor_entry(written, 0), 256))
+            .unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let t = g.require("t").unwrap();
+        assert_eq!(t.dims, read, "{name}");
+        assert_eq!(t.bytes, 4 * written.iter().product::<u64>(), "{name}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn malformed_tensor_tables_are_errors() {
     // The review's cases (128-byte files, one F32 tensor, data at 64).
-    let cases: [(&str, Vec<u64>, u64, &str); 5] = [
+    let cases: [(&str, Vec<u64>, u64, &str); 8] = [
         ("offset-wrap", vec![1], u64::MAX - 63, "overflow"),
         ("row-size-wrap", vec![1u64 << 62], 0, "overflow"),
         ("rows-wrap", vec![1, 1u64 << 63, 2], 0, "overflow"),
         ("unaligned", vec![1], 1, "multiple"),
         ("zero-dim", vec![0], 0, "zero dimension"),
+        // As llama.cpp writes an empty tensor since its #31845.
+        ("zero-of-four", vec![64, 0, 1, 1], 0, "zero dimension"),
+        ("no-dims", vec![], 0, "0 dimensions"),
+        ("five-dims", vec![1; 5], 0, "5 dimensions"),
     ];
     for (name, dims, offset, want) in cases {
         let e = open_err(name, &gguf_bytes(1, 0, &tensor_entry(&dims, offset), 128));
