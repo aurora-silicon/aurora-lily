@@ -4745,6 +4745,149 @@ fn attn_gate_mul_to_i8_g32_b_qs_matches_unfused_and_cpu_ref() {
     assert_eq!(qs_u32[16 + 3], 0x7fc0_0000u32);
 }
 
+/// Verifies `attn_gate_mul_to_i8_g64_b_qs` matches both the unfused
+/// `sigmoid_mul_bf16` + `quant_bf16_to_i8_g64_b_qs` pair bit-for-bit and the
+/// plain-Rust f32 CPU reference across `m = 1, 4, 8, 16, 17, 128, 130, 1024`,
+/// zero and Inf/NaN edge cases, plus `k % 64 != 0` and alignment guards.
+#[cfg(target_os = "linux")]
+#[test]
+fn attn_gate_mul_to_i8_g64_b_qs_matches_unfused_and_cpu_ref() {
+    use crate::kernels::quant::{i8_b_qs_g64_scratch_bytes, quant_bf16_to_i8_g64_b_qs};
+
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(8064);
+
+    for (m, k) in [
+        (1usize, 256usize),
+        (4, 256),
+        (8, 512),
+        (16, 512),
+        (17, 256),
+        (128, 4096),
+        (130, 512),
+        (1024, 4096),
+    ] {
+        let g_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+        let o_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let tg = Tensor::from_f32_as_bf16(&ctx, &g_f32, &[m, k]).unwrap();
+        let to = Tensor::from_f32_as_bf16(&ctx, &o_f32, &[m, k]).unwrap();
+        let mid = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+
+        let need = i8_b_qs_g64_scratch_bytes(m, k).unwrap();
+        let sc_ref = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let sc_fus = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(&ctx, &pass, &tg, &to, &mid)
+            .unwrap();
+        pass.level_barrier(&[&mid]).unwrap();
+        quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &mid, &sc_ref).unwrap();
+        attn_gate_mul_to_i8_g64_b_qs(&ctx, &pass, &tg, &to, &sc_fus, m, k).unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(
+            sc_fus.raw_bytes(),
+            sc_ref.raw_bytes(),
+            "attn_gate_mul_to_i8_g64_b_qs mismatch for m={m} k={k}"
+        );
+
+        let g_bf = tg.to_f32().unwrap();
+        let o_bf = to.to_f32().unwrap();
+        let m_pad = m.div_ceil(16) * 16;
+        let sx_off = (m_pad * k + 255) & !255;
+        let meta_bytes = m_pad * (k / 64) * 4;
+        let qs_off = (sx_off + meta_bytes + 255) & !255;
+        let raw = sc_fus.raw_bytes();
+        let sx_vals: &[f32] = bytemuck::cast_slice(&raw[sx_off..sx_off + meta_bytes]);
+        let qs_vals: &[f32] = bytemuck::cast_slice(&raw[qs_off..qs_off + meta_bytes]);
+        let k64 = k / 64;
+        for row in 0..m.min(18) {
+            let m_blk = row / 16;
+            let row_local = row % 16;
+            for g64 in 0..k64.min(16) {
+                let mut amax = 0.0f32;
+                let mut vals = [0.0f32; 64];
+                for (j, slot) in vals.iter_mut().enumerate() {
+                    let i = row * k + g64 * 64 + j;
+                    let y = o_bf[i] / (1.0 + (-g_bf[i]).exp());
+                    let b = half::bf16::from_f32(y).to_f32();
+                    *slot = b;
+                    amax = amax.max(b.abs());
+                }
+                let (exp_sx, exp_inv) =
+                    if amax > f32::from_bits(0x0d80_0000) && amax.is_finite() {
+                        (amax / 127.0, 127.0 / amax)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                let exp_qsum: i32 = vals
+                    .iter()
+                    .map(|&v| {
+                        (v * exp_inv).clamp(-127.0, 127.0).round_ties_even() as i32
+                    })
+                    .sum();
+                let idx = (m_blk * k64 + g64) * 16 + row_local;
+                assert!(
+                    (sx_vals[idx] - exp_sx).abs() <= 1e-6 + 1e-5 * exp_sx.abs(),
+                    "g64 sx mismatch m={m} row={row} g64={g64}: gpu={} cpu={exp_sx}",
+                    sx_vals[idx]
+                );
+                assert!(
+                    (qs_vals[idx] - exp_qsum as f32).abs() <= 6.0,
+                    "g64 qs mismatch m={m} row={row} g64={g64}: gpu={} cpu={exp_qsum}",
+                    qs_vals[idx]
+                );
+            }
+        }
+    }
+
+    // Edge cases: zero row and Inf/NaN rows.
+    let (m, k) = (4usize, 128usize);
+    let g_edge = vec![1.0f32; m * k];
+    let mut o_edge = vec![0.0f32; m * k];
+    o_edge[k..2 * k].fill(0.5);
+    o_edge[2 * k] = f32::INFINITY;
+    o_edge[3 * k + 70] = f32::NAN;
+    let tg = Tensor::from_f32_as_bf16(&ctx, &g_edge, &[m, k]).unwrap();
+    let to = Tensor::from_f32_as_bf16(&ctx, &o_edge, &[m, k]).unwrap();
+    let need = i8_b_qs_g64_scratch_bytes(m, k).unwrap();
+    let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let pass = ctx.begin().unwrap();
+    attn_gate_mul_to_i8_g64_b_qs(&ctx, &pass, &tg, &to, &sc, m, k).unwrap();
+    pass.commit_wait().unwrap();
+    let m_pad = 16usize;
+    let sx_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * (k / 64) * 4;
+    let qs_off = (sx_off + meta_bytes + 255) & !255;
+    let raw = sc.raw_bytes();
+    let sx_u32: &[u32] = bytemuck::cast_slice(&raw[sx_off..sx_off + meta_bytes]);
+    let qs_u32: &[u32] = bytemuck::cast_slice(&raw[qs_off..qs_off + meta_bytes]);
+    assert_eq!(sx_u32[0], 0u32);
+    assert_eq!(qs_u32[0], 0u32);
+    assert_eq!(sx_u32[2], 0x7fc0_0000u32);
+    assert_eq!(qs_u32[2], 0x7fc0_0000u32);
+    assert_eq!(sx_u32[16 + 3], 0x7fc0_0000u32);
+    assert_eq!(qs_u32[16 + 3], 0x7fc0_0000u32);
+
+    // K % 64 != 0, 4-byte alignment invariant, and undersized scratch guards.
+    let tg96 = Tensor::zeros(&ctx, &[m, 96], DType::BF16).unwrap();
+    let to96 = Tensor::zeros(&ctx, &[m, 96], DType::BF16).unwrap();
+    let sc_big = Tensor::zeros(&ctx, &[need.div_ceil(2) + 8], DType::BF16).unwrap();
+    assert!(sc_big.view(1, &[need.div_ceil(2)]).is_err());
+    let sc_small = Tensor::zeros(&ctx, &[16], DType::U32).unwrap();
+    let pass = ctx.begin().unwrap();
+    assert!(
+        attn_gate_mul_to_i8_g64_b_qs(&ctx, &pass, &tg96, &to96, &sc, m, 96).is_err()
+    );
+    assert!(
+        attn_gate_mul_to_i8_g64_b_qs(&ctx, &pass, &tg, &to, &sc_small, m, k).is_err()
+    );
+    drop(pass);
+}
+
 /// Interleaved timing probe for split-K attention merge kernels (legacy vs
 /// ordered shared-max `TG=256` vs vectorized `F32x4 TG=64`) at 4K/16K/32K
 /// across `m = 1, 4, 8, 16`, plus `attn_gate_mul_to_i8_g32_b_qs` vs unfused.

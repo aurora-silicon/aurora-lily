@@ -1164,6 +1164,288 @@ fn gemm_quant_i8_g64_sets_matches_cpu_and_propagates_nan() {
     }
 }
 
+/// Verifies `gemm_quant_i8_sets_prequantized` matches `gemm_quant_i8_sets_with_g64`
+/// bit-for-bit across `use_g64 = false | true`, Q4/Q8 weights, sibling sets,
+/// and fused GDN/attention producers, and enforces alignment/shape/GS/disjoint
+/// preconditions.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_i8_sets_prequantized_matches_full_and_guards() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(8092);
+
+    // 1. Standalone quant + gemm_quant_i8_sets_prequantized == gemm_quant_i8_sets_with_g64
+    //    for both g32 and g64, Q8 and Q4 sibling sets.
+    for use_g64 in [false, true] {
+        let (m, k) = (135usize, 256usize);
+        let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let (w0, _) = random_quant_q8_gs(&ctx, &mut rng, 192, k, 64);
+        let (w1, _) = random_quant(&ctx, &mut rng, 130, k);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tc0_ref = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c0_ref");
+        let tc1_ref = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c1_ref");
+        let tc0_pre = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c0_pre");
+        let tc1_pre = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c1_pre");
+        let need = if use_g64 {
+            i8_b_qs_g64_scratch_bytes(m, k).expect("g64 scratch")
+        } else {
+            i8_b_qs_scratch_bytes(m, k).expect("g32 scratch")
+        };
+        let sc_ref =
+            Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc_ref");
+        let sc_pre =
+            Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc_pre");
+
+        let pass = ctx.begin().expect("pass");
+        gemm_quant_i8_sets_with_g64(
+            &ctx,
+            &pass,
+            &ta,
+            &[(&w0, &tc0_ref), (&w1, &tc1_ref)],
+            &sc_ref,
+            use_g64,
+        )
+        .expect("full");
+        if use_g64 {
+            quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc_pre).expect("q64");
+        } else {
+            quant_bf16_to_i8_g32_b_qs(&ctx, &pass, &ta, &sc_pre).expect("q32");
+        }
+        pass.level_barrier(&[&sc_pre]).expect("barrier");
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_pre,
+            m,
+            k,
+            &[(&w0, &tc0_pre), (&w1, &tc1_pre)],
+            use_g64,
+        )
+        .expect("prequantized");
+        pass.commit_wait().expect("commit");
+
+        assert_eq!(
+            tc0_pre.raw_bytes(),
+            tc0_ref.raw_bytes(),
+            "Q8 prequantized mismatch use_g64={use_g64}"
+        );
+        assert_eq!(
+            tc1_pre.raw_bytes(),
+            tc1_ref.raw_bytes(),
+            "Q4 prequantized mismatch use_g64={use_g64}"
+        );
+    }
+
+    // 2. End-to-end fused GDN + Attention producers -> gemm_quant_i8_sets_prequantized
+    //    match unfused producer + gemm_quant_i8_sets_with_g64 bit-for-bit (g32 and g64).
+    for use_g64 in [false, true] {
+        let (m, h, n) = (130usize, 4usize, 128usize);
+        let k = h * crate::kernels::gdn::GDN_HEAD_DIM;
+        let x_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let g_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let nw_f32: Vec<f32> = (0..crate::kernels::gdn::GDN_HEAD_DIM)
+            .map(|_| rng.gen_range(0.5f32..1.5))
+            .collect();
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_f32, &[m, k]).expect("tx");
+        let tg = Tensor::from_f32_as_bf16(&ctx, &g_f32, &[m, k]).expect("tg");
+        let tnw = Tensor::from_f32(&ctx, &nw_f32, &[nw_f32.len()]).expect("tnw");
+        let (w_q8, _) = random_quant_q8_gs(&ctx, &mut rng, n, k, 64);
+        let mid_gdn = Tensor::zeros(&ctx, &[m, k], DType::BF16).expect("mid_gdn");
+        let mid_attn = Tensor::zeros(&ctx, &[m, k], DType::BF16).expect("mid_attn");
+        let c_gdn_ref = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_gdn_ref");
+        let c_gdn_fus = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_gdn_fus");
+        let c_attn_ref = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_attn_ref");
+        let c_attn_fus = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_attn_fus");
+        let need = i8_b_qs_scratch_bytes(m, k).expect("scratch");
+        let sc_ref = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+        let sc_fus = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+
+        let pass = ctx.begin().expect("pass");
+        crate::kernels::gdn::gated_rmsnorm(
+            &ctx,
+            &pass,
+            &tx,
+            &tg,
+            &tnw,
+            &mid_gdn,
+            1e-6,
+            crate::kernels::gdn::GdnGate::Sigmoid,
+        )
+        .expect("unfused gdn");
+        pass.level_barrier(&[&mid_gdn]).expect("b");
+        gemm_quant_i8_sets_with_g64(
+            &ctx,
+            &pass,
+            &mid_gdn,
+            &[(&w_q8, &c_gdn_ref)],
+            &sc_ref,
+            use_g64,
+        )
+        .expect("unfused gdn gemm");
+        if use_g64 {
+            crate::kernels::gdn::gated_rmsnorm_to_i8_g64_b_qs(
+                &ctx,
+                &pass,
+                &tx,
+                &tg,
+                &tnw,
+                &sc_fus,
+                m,
+                h,
+                1e-6,
+                crate::kernels::gdn::GdnGate::Sigmoid,
+            )
+            .expect("fused gdn g64");
+        } else {
+            crate::kernels::gdn::gated_rmsnorm_to_i8_g32_b_qs(
+                &ctx,
+                &pass,
+                &tx,
+                &tg,
+                &tnw,
+                &sc_fus,
+                m,
+                h,
+                1e-6,
+                crate::kernels::gdn::GdnGate::Sigmoid,
+            )
+            .expect("fused gdn g32");
+        }
+        pass.level_barrier(&[&sc_fus]).expect("b");
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_fus,
+            m,
+            k,
+            &[(&w_q8, &c_gdn_fus)],
+            use_g64,
+        )
+        .expect("fused gdn gemm");
+        pass.level_barrier(&[&sc_fus]).expect("b");
+
+        crate::kernels::elementwise::sigmoid_mul_bf16(&ctx, &pass, &tg, &tx, &mid_attn)
+            .expect("unfused attn");
+        pass.level_barrier(&[&mid_attn]).expect("b");
+        gemm_quant_i8_sets_with_g64(
+            &ctx,
+            &pass,
+            &mid_attn,
+            &[(&w_q8, &c_attn_ref)],
+            &sc_ref,
+            use_g64,
+        )
+        .expect("unfused attn gemm");
+        if use_g64 {
+            crate::kernels::attention::attn_gate_mul_to_i8_g64_b_qs(
+                &ctx, &pass, &tg, &tx, &sc_fus, m, k,
+            )
+            .expect("fused attn g64");
+        } else {
+            crate::kernels::attention::attn_gate_mul_to_i8_g32_b_qs(
+                &ctx, &pass, &tg, &tx, &sc_fus, m, k,
+            )
+            .expect("fused attn g32");
+        }
+        pass.level_barrier(&[&sc_fus]).expect("b");
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_fus,
+            m,
+            k,
+            &[(&w_q8, &c_attn_fus)],
+            use_g64,
+        )
+        .expect("fused attn gemm");
+        pass.commit_wait().expect("commit");
+
+        assert_eq!(
+            c_gdn_fus.raw_bytes(),
+            c_gdn_ref.raw_bytes(),
+            "fused GDN -> prequantized GEMM mismatch use_g64={use_g64}"
+        );
+        assert_eq!(
+            c_attn_fus.raw_bytes(),
+            c_attn_ref.raw_bytes(),
+            "fused Attn -> prequantized GEMM mismatch use_g64={use_g64}"
+        );
+    }
+
+    // 3. Precondition guards: Tensor::view 4-byte alignment invariant, too-small
+    //    scratch, K % 64 != 0, GS < 64, and scratch/output aliasing must all error.
+    let (m, k, n) = (16usize, 64usize, 64usize);
+    let (w_ok, _) = random_quant_q8_gs(&ctx, &mut rng, n, k, 64);
+    let (w_gs32, _) = random_quant_q8_gs(&ctx, &mut rng, n, k, 32);
+    let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+    let need = i8_b_qs_scratch_bytes(m, k).expect("need");
+    let sc_big = Tensor::zeros(&ctx, &[need.div_ceil(2).max(m * n) + 8], DType::BF16)
+        .expect("sc_big");
+    let sc_small = Tensor::zeros(&ctx, &[16], DType::U32).expect("sc_small");
+    assert!(
+        sc_big.view(1, &[need.div_ceil(2)]).is_err(),
+        "Tensor::view enforces 4-byte offset alignment"
+    );
+    let sc_alias_c = sc_big.view(0, &[m, n]).expect("alias c");
+    let pass = ctx.begin().expect("pass");
+    assert!(
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_small,
+            m,
+            k,
+            &[(&w_ok, &tc)],
+            true,
+        )
+        .is_err(),
+        "undersized scratch must be rejected"
+    );
+    assert!(
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_big,
+            m,
+            k,
+            &[(&w_gs32, &tc)],
+            true,
+        )
+        .is_err(),
+        "GS < 64 weight must be rejected"
+    );
+    assert!(
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_big,
+            m,
+            96,
+            &[(&w_ok, &tc)],
+            true,
+        )
+        .is_err(),
+        "K % 64 != 0 must be rejected"
+    );
+    assert!(
+        gemm_quant_i8_sets_prequantized(
+            &ctx,
+            &pass,
+            &sc_big,
+            m,
+            k,
+            &[(&w_ok, &sc_alias_c)],
+            true,
+        )
+        .is_err(),
+        "scratch/output aliasing must be rejected"
+    );
+    drop(pass);
+}
+
 /// Host block map at row-tile height `t`, mirroring the production
 /// router exactly: each expert emits ceil(r/t) fixed-height tiles (the
 /// last m_end-clipped at the expert boundary) x n_per/64 column tiles,

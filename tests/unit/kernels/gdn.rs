@@ -4006,6 +4006,206 @@ fn gated_rmsnorm_to_i8_g32_b_qs_matches_unfused_and_cpu_ref() {
     assert_eq!(qs_u32[16 + 3], 0x7fc0_0000u32);
 }
 
+/// Verifies `gated_rmsnorm_to_i8_g64_b_qs` matches both the unfused
+/// `gated_rmsnorm` + `quant_bf16_to_i8_g64_b_qs` pair bit-for-bit and the
+/// plain-Rust f32 CPU reference across `m = 1, 4, 8, 16, 17, 128, 130, 1024`,
+/// both gate activations (`Silu`, `Sigmoid`), zero rows, Inf/NaN rows, and
+/// scratch alignment guard.
+#[cfg(target_os = "linux")]
+#[test]
+fn gated_rmsnorm_to_i8_g64_b_qs_matches_unfused_and_cpu_ref() {
+    use crate::kernels::quant::{i8_b_qs_g64_scratch_bytes, quant_bf16_to_i8_g64_b_qs};
+
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let eps = 1e-6f32;
+    let dim = GDN_HEAD_DIM;
+    let mut rng = StdRng::seed_from_u64(4264);
+
+    for (m, h, gate_act) in [
+        (1usize, 4usize, GdnGate::Sigmoid),
+        (4, 4, GdnGate::Silu),
+        (8, 8, GdnGate::Sigmoid),
+        (16, 8, GdnGate::Silu),
+        (17, 4, GdnGate::Sigmoid),
+        (128, 32, GdnGate::Sigmoid),
+        (130, 8, GdnGate::Silu),
+        (1024, 32, GdnGate::Silu),
+    ] {
+        let k = h * dim;
+        let x_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let g_f32: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+        let w_f32: Vec<f32> = (0..dim).map(|_| rng.gen_range(0.5f32..1.5)).collect();
+
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_f32, &[m, k]).unwrap();
+        let tg = Tensor::from_f32_as_bf16(&ctx, &g_f32, &[m, k]).unwrap();
+        let tw = Tensor::from_f32(&ctx, &w_f32, &[dim]).unwrap();
+        let mid = Tensor::zeros(&ctx, &[m, k], DType::BF16).unwrap();
+
+        let need_bytes = i8_b_qs_g64_scratch_bytes(m, k).unwrap();
+        let sc_ref =
+            Tensor::zeros(&ctx, &[need_bytes.div_ceil(4)], DType::U32).unwrap();
+        let sc_fused =
+            Tensor::zeros(&ctx, &[need_bytes.div_ceil(4)], DType::U32).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        gated_rmsnorm(&ctx, &pass, &tx, &tg, &tw, &mid, eps, gate_act).unwrap();
+        pass.level_barrier(&[&mid]).unwrap();
+        quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &mid, &sc_ref).unwrap();
+        gated_rmsnorm_to_i8_g64_b_qs(
+            &ctx, &pass, &tx, &tg, &tw, &sc_fused, m, h, eps, gate_act,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(
+            sc_fused.raw_bytes(),
+            sc_ref.raw_bytes(),
+            "fused gated_rmsnorm_to_i8_g64_b_qs differed from unfused for m={m} h={h} gate={gate_act:?}"
+        );
+
+        let x_bf = tx.to_f32().unwrap();
+        let g_bf = tg.to_f32().unwrap();
+        let act_fn: fn(f32) -> f32 = match gate_act {
+            GdnGate::Sigmoid => |g| 1.0 / (1.0 + (-g).exp()),
+            GdnGate::Silu => |g| g / (1.0 + (-g).exp()),
+        };
+        let cpu_out =
+            cpu_ref::gated_rmsnorm_with(&x_bf, &g_bf, &w_f32, dim, eps, act_fn);
+        let m_pad = m.div_ceil(16) * 16;
+        let sx_off = (m_pad * k + 255) & !255;
+        let meta_bytes = m_pad * (k / 64) * 4;
+        let qs_off = (sx_off + meta_bytes + 255) & !255;
+        let raw = sc_fused.raw_bytes();
+        let sx_vals: &[f32] = bytemuck::cast_slice(&raw[sx_off..sx_off + meta_bytes]);
+        let qs_vals: &[f32] = bytemuck::cast_slice(&raw[qs_off..qs_off + meta_bytes]);
+        let k64 = k / 64;
+        for row in 0..m.min(18) {
+            let m_blk = row / 16;
+            let row_local = row % 16;
+            for g64 in 0..k64.min(16) {
+                let mut amax = 0.0f32;
+                let mut vals = [0.0f32; 64];
+                for (j, slot) in vals.iter_mut().enumerate() {
+                    let b =
+                        half::bf16::from_f32(cpu_out[row * k + g64 * 64 + j]).to_f32();
+                    *slot = b;
+                    amax = amax.max(b.abs());
+                }
+                let (exp_sx, exp_inv) =
+                    if amax > f32::from_bits(0x0d80_0000) && amax.is_finite() {
+                        (amax / 127.0, 127.0 / amax)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                let exp_qsum: i32 = vals
+                    .iter()
+                    .map(|&v| {
+                        (v * exp_inv).clamp(-127.0, 127.0).round_ties_even() as i32
+                    })
+                    .sum();
+                let idx = (m_blk * k64 + g64) * 16 + row_local;
+                let rel = (sx_vals[idx] - exp_sx).abs() / exp_sx.abs().max(1e-6);
+                assert!(
+                    rel <= 2e-2,
+                    "g64 sx mismatch m={m} row={row} g64={g64}: gpu={} cpu={exp_sx}",
+                    sx_vals[idx]
+                );
+                assert!(
+                    (qs_vals[idx] - exp_qsum as f32).abs() <= 6.0,
+                    "g64 qs mismatch m={m} row={row} g64={g64}: gpu={} cpu={exp_qsum}",
+                    qs_vals[idx]
+                );
+            }
+        }
+    }
+
+    // Edge cases: all-zero row (amax <= 2^-100 -> 0) and Inf/NaN rows (-> qNaN).
+    let (m, h) = (4usize, 2usize);
+    let k = h * dim;
+    let mut x_edge = vec![0.0f32; m * k];
+    let g_edge = vec![1.0f32; m * k];
+    let w_edge = vec![1.0f32; dim];
+    x_edge[k..2 * k].fill(0.5);
+    x_edge[2 * k] = f32::INFINITY;
+    x_edge[3 * k + 70] = f32::NAN;
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x_edge, &[m, k]).unwrap();
+    let tg = Tensor::from_f32_as_bf16(&ctx, &g_edge, &[m, k]).unwrap();
+    let tw = Tensor::from_f32(&ctx, &w_edge, &[dim]).unwrap();
+    let need_bytes = i8_b_qs_g64_scratch_bytes(m, k).unwrap();
+    let sc = Tensor::zeros(&ctx, &[need_bytes.div_ceil(4)], DType::U32).unwrap();
+    let pass = ctx.begin().unwrap();
+    gated_rmsnorm_to_i8_g64_b_qs(
+        &ctx,
+        &pass,
+        &tx,
+        &tg,
+        &tw,
+        &sc,
+        m,
+        h,
+        eps,
+        GdnGate::Sigmoid,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let m_pad = 16usize;
+    let sx_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * (k / 64) * 4;
+    let qs_off = (sx_off + meta_bytes + 255) & !255;
+    let raw = sc.raw_bytes();
+    let sx_u32: &[u32] = bytemuck::cast_slice(&raw[sx_off..sx_off + meta_bytes]);
+    let qs_u32: &[u32] = bytemuck::cast_slice(&raw[qs_off..qs_off + meta_bytes]);
+    assert_eq!(sx_u32[0], 0u32);
+    assert_eq!(qs_u32[0], 0u32);
+    assert_eq!(sx_u32[2], 0x7fc0_0000u32);
+    assert_eq!(qs_u32[2], 0x7fc0_0000u32);
+    // Row 3: NaN at elem 70 (head 0, g64 group 1).
+    assert_eq!(sx_u32[16 + 3], 0x7fc0_0000u32);
+    assert_eq!(qs_u32[16 + 3], 0x7fc0_0000u32);
+
+    // Alignment invariant and undersized scratch / zero-m guards.
+    let sc_big =
+        Tensor::zeros(&ctx, &[need_bytes.div_ceil(2) + 8], DType::BF16).unwrap();
+    assert!(sc_big.view(1, &[need_bytes.div_ceil(2)]).is_err());
+    let sc_small = Tensor::zeros(&ctx, &[16], DType::U32).unwrap();
+    let pass = ctx.begin().unwrap();
+    assert!(
+        gated_rmsnorm_to_i8_g64_b_qs(
+            &ctx,
+            &pass,
+            &tx,
+            &tg,
+            &tw,
+            &sc_small,
+            m,
+            h,
+            eps,
+            GdnGate::Sigmoid,
+        )
+        .is_err()
+    );
+    assert!(
+        gated_rmsnorm_to_i8_g64_b_qs(
+            &ctx,
+            &pass,
+            &tx,
+            &tg,
+            &tw,
+            &sc,
+            0,
+            h,
+            eps,
+            GdnGate::Sigmoid,
+        )
+        .is_err()
+    );
+    drop(pass);
+}
+
 /// Interleaved ABBA micro-kernel timing probe comparing unfused
 /// (`gated_rmsnorm` + barrier + `i8_quant_bf16_to_g32_b_qs`) vs fused
 /// (`gated_rmsnorm_to_i8_g32_b_qs`) across 36 GDN layers (`H = 32, K = 4096`).
