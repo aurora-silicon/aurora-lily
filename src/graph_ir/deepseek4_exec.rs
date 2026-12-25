@@ -3086,7 +3086,21 @@ impl Ds4GraphExec {
             pass.memory_barrier()?;
             let conf = dsc.conf.view(i, &[1])?;
             k::gemv(ctx, &pass, &ds.conf, &dsc.fvec, &conf, 1)?;
+            crate::lora::apply_lora_qweight_sets(
+                ctx,
+                &pass,
+                &[(&ds.conf, &conf)],
+                &dsc.fvec,
+                1,
+            )?;
             k::gemv(ctx, &pass, &ds.w2, &state, &dsc.mscore, 1)?;
+            crate::lora::apply_lora_qweight_sets(
+                ctx,
+                &pass,
+                &[(&ds.w2, &dsc.mscore)],
+                &state,
+                1,
+            )?;
             pass.memory_barrier()?;
             let logits = core.batch_logits.view(i * cfg.vocab, &[cfg.vocab])?;
             k::add(ctx, &pass, &logits, &dsc.mscore, &dsc.scores, cfg.vocab)?;
@@ -3204,7 +3218,7 @@ impl Ds4GraphExec {
                     _ => k::gemm(ctx, pass, w, x, y, m)?,
                 }
             }
-            return Ok(());
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m);
         }
         // Keep the two-weight-row Q8_0 kernel for 1024-wide q_b in every
         // chunk, including the final partial one. Never mix MLX and non-MLX
@@ -3213,9 +3227,10 @@ impl Ds4GraphExec {
             for &(w, y) in sets {
                 GemvMode::R2.sets_chunked(ctx, pass, &[(w, y)], x, m)?;
             }
-            return Ok(());
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m);
         }
-        GemvMode::R2.sets_chunked(ctx, pass, sets, x, m)
+        GemvMode::R2.sets_chunked(ctx, pass, sets, x, m)?;
+        crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m)
     }
 
     /// Fused HC post (of the preceding sublayer when `post` is `Some`) +

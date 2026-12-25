@@ -2386,6 +2386,13 @@ impl Glm53GraphExec {
         )?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &nx.eh_proj, &sc.mtp_cat, &sc.mtp_x, 1)?;
+        crate::lora::apply_lora_qweight_sets(
+            ctx,
+            pass,
+            &[(&nx.eh_proj, &sc.mtp_x)],
+            &sc.mtp_cat,
+            1,
+        )?;
         pass.memory_barrier()?;
         k::rmsnorm(
             ctx,
@@ -2420,6 +2427,13 @@ impl Glm53GraphExec {
             bail!("the MTP block's attention is not DSA");
         };
         k::gemv(ctx, pass, &w.kv_a, &sc.xn, &sc.kv_raw, 1)?;
+        crate::lora::apply_lora_qweight_sets(
+            ctx,
+            pass,
+            &[(&w.kv_a, &sc.kv_raw)],
+            &sc.xn,
+            1,
+        )?;
         pass.memory_barrier()?;
         k::kv_store(ctx, pass, &sc.kv_raw, &w.kv_a_norm, latent, p, 1, cfg.rms_eps)?;
         pass.memory_barrier()
@@ -2498,6 +2512,13 @@ impl Glm53GraphExec {
             )?;
             pass.memory_barrier()?;
             k::gemv(ctx, pass, head, &sc.hidden_norm, &core.batch_logits, 1)?;
+            crate::lora::apply_lora_qweight_sets(
+                ctx,
+                pass,
+                &[(head, &core.batch_logits)],
+                &sc.hidden_norm,
+                1,
+            )?;
             pass.memory_barrier()?;
             let out = sc.mtp_io.view(1 + j, &[1])?;
             let prob = sc.mtp_prob.view(j, &[1])?;
@@ -2832,7 +2853,7 @@ impl Glm53GraphExec {
                 _ => k::gemm(ctx, pass, w, x, y, m)?,
             }
         }
-        Ok(())
+        crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m)
     }
 
     /// Projections sharing an input `x`, routing dense F32-I/O prompt runs

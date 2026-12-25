@@ -872,13 +872,34 @@ impl Gemma4GraphDraft {
             )?;
             pass.memory_barrier()?;
             k::gemv(ctx, pass, &self.pre_proj, &sc.xh, &sc.x, 1)?;
+            crate::lora::apply_lora_qweight_sets(
+                ctx,
+                pass,
+                &[(&self.pre_proj, &sc.x)],
+                &sc.xh,
+                1,
+            )?;
             pass.memory_barrier()?;
             for (il, l) in self.layers.iter().enumerate() {
                 self.encode_layer(ctx, pass, target, st, tsc, l, il, p)?;
             }
             k::gemv(ctx, pass, &self.embed, &sc.hn, &sc.logits, 1)?;
+            crate::lora::apply_lora_qweight_sets(
+                ctx,
+                pass,
+                &[(&self.embed, &sc.logits)],
+                &sc.hn,
+                1,
+            )?;
             if d + 1 < n {
                 k::gemv(ctx, pass, &self.post_proj, &sc.hn, &sc.h_next, 1)?;
+                crate::lora::apply_lora_qweight_sets(
+                    ctx,
+                    pass,
+                    &[(&self.post_proj, &sc.h_next)],
+                    &sc.hn,
+                    1,
+                )?;
             }
             pass.memory_barrier()?;
             let out = sc.io.view(d + 1, &[1])?;
@@ -934,6 +955,7 @@ impl Gemma4GraphDraft {
         g4::rmsnorm(ctx, pass, &sc.x, &l.attn_norm, &sc.hn, 1, hd, eps)?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.q, &sc.hn, &sc.q, 1)?;
+        crate::lora::apply_lora_qweight_sets(ctx, pass, &[(&l.q, &sc.q)], &sc.hn, 1)?;
         pass.memory_barrier()?;
         let kv_il = l.kv_il;
         let k_norm = target.layers[kv_il]
@@ -992,6 +1014,7 @@ impl Gemma4GraphDraft {
         )?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.o, &sc.heads, &sc.attn, 1)?;
+        crate::lora::apply_lora_qweight_sets(ctx, pass, &[(&l.o, &sc.attn)], &sc.heads, 1)?;
         pass.memory_barrier()?;
         g4::post_attn(
             ctx,
@@ -1008,10 +1031,18 @@ impl Gemma4GraphDraft {
         )?;
         pass.memory_barrier()?;
         k::gemv_sets(ctx, pass, &[(&l.gate, &sc.g), (&l.up, &sc.u)], &sc.n, 1)?;
+        crate::lora::apply_lora_qweight_sets(
+            ctx,
+            pass,
+            &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+            &sc.n,
+            1,
+        )?;
         pass.memory_barrier()?;
         g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, self.ff)?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.down, &sc.mid, &sc.f, 1)?;
+        crate::lora::apply_lora_qweight_sets(ctx, pass, &[(&l.down, &sc.f)], &sc.mid, 1)?;
         pass.memory_barrier()?;
         let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
         g4::ffn_out1(
@@ -4942,6 +4973,7 @@ impl Gemma4GraphExec {
             let hn = sc.h.view((first + c0) * cfg.hidden, &[n * cfg.hidden])?;
             let lo = target.view(c0 * cfg.vocab, &[n * cfg.vocab])?;
             k::gemv(ctx, pass, head, &hn, &lo, n)?;
+            crate::lora::apply_lora_qweight_sets(ctx, pass, &[(head, &lo)], &hn, n)?;
         }
         pass.memory_barrier()?;
         if self.softcap > 0.0 {
