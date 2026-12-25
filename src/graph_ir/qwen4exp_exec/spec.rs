@@ -410,7 +410,9 @@ impl Qwen4ExpGraphExec {
         s: &mut Qwen4ExpGraphScratch,
         m: usize,
     ) -> Result<()> {
+        let prev_cap = state.capacity;
         state.ensure_capacity(ctx, state.pos + m + self.verify_max_drafts())?;
+        let cap_grew = state.capacity > prev_cap;
         if let Some(dst) = &mut state.dflash2 {
             dst.ensure_full_capacity_for_pos(
                 ctx,
@@ -422,10 +424,10 @@ impl Qwen4ExpGraphExec {
             s.prefill.as_ref().map_or(0, |p| p.m) < m.min(self.prefill_chunk);
         s.ensure_prefill(ctx, self, m)?;
         #[cfg(target_os = "linux")]
-        if prefill_grew {
+        if cap_grew || prefill_grew {
             state.ahead.verify.clear();
         }
-        let _ = prefill_grew;
+        let _ = (cap_grew, prefill_grew);
         s.ensure_spec_rows(ctx, self, state, m)
     }
 

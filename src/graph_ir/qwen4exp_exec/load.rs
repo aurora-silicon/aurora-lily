@@ -3618,13 +3618,10 @@ impl Qwen4ExpGraphExec {
         checkpoints: usize,
     ) -> Result<usize> {
         let mtp = self.mtp.is_some();
-        let df_ring_total = match &self.dflash2 {
-            Some(df) => df
-                .config
-                .ring_bytes()?
+        let df_ring_total = |exec: &Self| -> Result<u64> {
+            exec.dflash2_ring_bytes()
                 .checked_mul(1 + checkpoints as u64)
-                .context("DFlash2 session ring bytes overflow")?,
-            None => 0,
+                .context("DFlash2 session ring bytes overflow")
         };
         let peak = |exec: &Self, context: usize| -> Result<u64> {
             let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
@@ -3635,7 +3632,7 @@ impl Qwen4ExpGraphExec {
                 capacity,
                 checkpoints,
             )?
-            .saturating_add(df_ring_total))
+            .saturating_add(df_ring_total(exec)?))
         };
         self.prefill_upfront = true;
         let measure = |exec: &Self, capacity: usize| -> Result<u64> {
@@ -3652,7 +3649,7 @@ impl Qwen4ExpGraphExec {
                 mtp,
                 exec.kv_format,
                 exec.context_cap,
-                limit.saturating_sub(allocated).saturating_sub(df_ring_total),
+                limit.saturating_sub(allocated).saturating_sub(df_ring_total(exec)?),
                 checkpoints,
             )
         };

@@ -3595,22 +3595,27 @@ impl Qwen4ExpGraphExec {
                         skinny::DENSE_SMALLM_THRESHOLD.min(logits_cap)
                     }
                     LinearWeights::Gguf(g) => {
-                        let cmat = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT
-                            .min(logits_cap);
-                        if cmat > GEMV_MAX_ROWS
-                            && g.parts.iter().all(|p| {
-                                crate::kernels::qwen_gguf::gemv_supports_part(
-                                    ctx,
-                                    p,
-                                    &ps.hc.mixed,
-                                    cmat,
-                                )
-                            })
-                        {
-                            cmat
-                        } else {
-                            GEMV_MAX_ROWS.min(logits_cap)
+                        let mut chunk = GEMV_MAX_ROWS.min(logits_cap);
+                        for cand in [
+                            crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT,
+                            GEMV_MAX_ROWS_WIDE,
+                        ] {
+                            let c = cand.min(logits_cap);
+                            if c > chunk
+                                && g.parts.iter().all(|p| {
+                                    crate::kernels::qwen_gguf::gemv_supports_part(
+                                        ctx,
+                                        p,
+                                        &ps.hc.mixed,
+                                        c,
+                                    )
+                                })
+                            {
+                                chunk = c;
+                                break;
+                            }
                         }
+                        chunk
                     }
                 }
                 .max(1);
