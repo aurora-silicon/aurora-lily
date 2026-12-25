@@ -290,6 +290,14 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     repack_q4k: bool,
 
+    /// Optional runtime LoRA adapter directory (`adapter_config.json` plus
+    /// `adapter_model.safetensors` for HuggingFace PEFT or `adapters.safetensors`
+    /// for MLX-LM). Applied as a low-rank BF16 side-branch (`y += scale * (x @ A^T) @ B^T`)
+    /// without dequantizing or re-quantizing base weights, adding zero overhead
+    /// when omitted.
+    #[arg(long, value_name = "DIR")]
+    lora: Option<PathBuf>,
+
     /// The most memory lily should take, in GB (default: what the machine
     /// leaves after a reserve of 12 GB, or a sixth of memory, for the OS,
     /// other apps and the page cache). It can only lower that, never give
@@ -676,6 +684,7 @@ fn run() -> Result<()> {
         )?,
         repack_q8: cli.repack_q8,
         repack_q4k: cli.repack_q4k,
+        lora: cli.lora,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,

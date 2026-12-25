@@ -15,6 +15,7 @@ const REGION_BYTES: u64 = 1 << 30;
 pub(crate) struct Mapped {
     tensors: std::collections::HashMap<String, (Buffer, usize, TensorInfo)>,
     pub(crate) buffers: Vec<Buffer>,
+    lora: Option<std::rc::Rc<crate::lora::LoraSet>>,
 }
 
 /// Count the union of the selected file ranges in offset order. Gaps left
@@ -92,11 +93,21 @@ impl Mapped {
             buffers.push(buf);
             i = j;
         }
-        Ok(Self { tensors, buffers })
+        Ok(Self { tensors, buffers, lora: None })
     }
 
     pub(crate) fn from_buffers(buffers: Vec<Buffer>) -> Self {
-        Self { tensors: std::collections::HashMap::new(), buffers }
+        Self { tensors: std::collections::HashMap::new(), buffers, lora: None }
+    }
+
+    /// Attaches an optional runtime LoRA adapter set so every `Mapped::q` call
+    /// automatically matches and attaches its adapter slices.
+    pub(crate) fn with_lora(
+        mut self,
+        lora: Option<std::rc::Rc<crate::lora::LoraSet>>,
+    ) -> Self {
+        self.lora = lora;
+        self
     }
 
     pub(crate) fn buffers(&self) -> Vec<Buffer> {
@@ -111,7 +122,11 @@ impl Mapped {
         let (buf, at, t) = self.get(name)?;
         let whole = Tensor::from_buffer(buf.clone(), &[buf.length()], DType::I8)?;
         let view = whole.view(*at, &[t.bytes as usize])?;
-        QWeight::new(view, t.ty, t.row_len(), t.rows())
+        let mut q = QWeight::new(view, t.ty, t.row_len(), t.rows())?;
+        if let Some(ref lora) = self.lora {
+            q.lora = lora.match_tensor(name, q.rows, q.cols)?;
+        }
+        Ok(q)
     }
 
     pub(crate) fn f32(&self, name: &str) -> Result<Tensor> {

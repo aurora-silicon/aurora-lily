@@ -31,6 +31,7 @@ fn gather_q4_group32_matches_dequant() {
             .expect("biases"),
         group_size: gs,
         bits: 4,
+        lora: None,
     };
     let ids: Vec<u32> = (0..m * heads).map(|_| rng.gen_range(0..rows as u32)).collect();
     let t_ids =
@@ -443,6 +444,7 @@ fn gather_q8_matches_dequant() {
                 .expect("biases"),
             group_size: gs,
             bits: 8,
+            lora: None,
         };
         let ids: Vec<u32> =
             (0..m * heads).map(|_| rng.gen_range(0..rows as u32)).collect();
@@ -506,6 +508,7 @@ fn gather_qbits_matches_cpu_reference_all_widths() {
                     .expect("biases"),
                 group_size: gs,
                 bits,
+                lora: None,
             };
             assert_eq!(table.in_features(), k);
             let ids: Vec<u32> =

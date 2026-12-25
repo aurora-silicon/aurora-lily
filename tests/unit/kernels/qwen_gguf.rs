@@ -166,6 +166,7 @@ fn gemv_reads_a_column_view_of_wider_rows() {
         row_bytes: 2 * half_bytes,
         layout: crate::kernels::glm53::QWeightLayout::RowMajor,
         mlx: None,
+        lora: None,
     };
     let (x, tx) = bf16_input(&ctx, &mut rng, cols);
     let y = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
@@ -8650,6 +8651,7 @@ fn gguf_project_mat_bf16_noncontiguous_m6_falls_back_cleanly() {
         row_bytes,
         layout: crate::kernels::glm53::QWeightLayout::RowMajor,
         mlx: None,
+        lora: None,
     };
 
     let (x_f32, x_t) = bf16_input(&ctx, &mut rng, m * k);

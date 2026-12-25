@@ -415,6 +415,7 @@ fn random_quant_stack(
         .expect("biases"),
         group_size: gs,
         bits: 4,
+        lora: None,
     };
     (w, dequant)
 }
@@ -589,6 +590,7 @@ fn smallm_fused_rejects_m_above_register_bound() {
         biases: Tensor::zeros(&ctx, &[e * n, k_in / 64], DType::BF16).expect("biases"),
         group_size: 64,
         bits: 4,
+        lora: None,
     };
     let (gate, up) = (zeros_w(), zeros_w());
     let tx = Tensor::zeros(&ctx, &[m, k_in], DType::BF16).expect("x");
@@ -1027,6 +1029,7 @@ fn random_q4_stack(
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),
         group_size: gs,
         bits: 4,
+        lora: None,
     }
 }
 
@@ -3075,6 +3078,7 @@ fn random_q8_stack(
         ),
         group_size: gs,
         bits: 8,
+        lora: None,
     };
     let scales = scales_bf16.iter().map(|v| v.to_f32()).collect();
     let biases = biases_bf16.iter().map(|v| v.to_f32()).collect();
@@ -3110,6 +3114,7 @@ fn random_q8_stack_gpu(
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),
         group_size: gs,
         bits: 8,
+        lora: None,
     }
 }
 

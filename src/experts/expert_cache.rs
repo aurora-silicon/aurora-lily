@@ -556,6 +556,7 @@ impl ExpertCache {
                 biases: Tensor::zeros(ctx, &[rows, groups], DType::BF16)?,
                 group_size: quant.group_size,
                 bits: quant.bits,
+                lora: None,
             })
         };
         let slot_of = alloc_slot_tables(ctx, layers, experts)?;

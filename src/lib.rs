@@ -112,6 +112,7 @@ pub mod glimmer;
 pub mod glm53;
 pub mod graph_ir;
 pub mod inkling2;
+pub mod lora;
 pub mod mistral5;
 pub mod mistral_embed;
 pub mod moe_ffn;

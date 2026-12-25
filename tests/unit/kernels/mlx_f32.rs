@@ -98,6 +98,7 @@ fn make_affine_quant(
             biases: biases_t,
             group_size: gs,
             bits,
+            lora: None,
         },
         ref_w,
     )
@@ -154,6 +155,7 @@ fn make_mxfp8_quant(
             biases: empty_biases,
             group_size: 32,
             bits: 8,
+            lora: None,
         },
         ref_w,
     )
@@ -480,6 +482,7 @@ fn mlx_f32_mxfp8_edge_exponents() {
         biases: Tensor::zeros(&ctx, &[0], DType::BF16).unwrap(),
         group_size: 32,
         bits: 8,
+        lora: None,
     };
 
     let ids = tensor_from_u32(&ctx, &[0u32, 1u32], &[2]);
@@ -520,6 +523,7 @@ fn mlx_f32_mxfp8_edge_exponents() {
         biases: Tensor::zeros(&ctx, &[0], DType::BF16).unwrap(),
         group_size: 32,
         bits: 8,
+        lora: None,
     };
     let w_finite = QWeight::from_mlx(qw_finite).unwrap();
     let y_finite = Tensor::zeros(&ctx, &[1, 1], DType::F32).unwrap();

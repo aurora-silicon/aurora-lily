@@ -1216,11 +1216,17 @@ impl Gemma4GraphExec {
 
         let skip_routed_experts = stream_store.is_some() && cfg.is_moe();
         let generation = checkpoint::file_generation(&gguf.path)?;
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
         let mapped = if skip_routed_experts {
             Mapped::map_only(ctx, gguf, |t| !is_routed_expert_tensor(&t.name))?
         } else {
             Mapped::map(ctx, gguf)?
-        };
+        }
+        .with_lora(lora_set.clone());
         // Placeholder tiny 1-byte tensor used only when `skip_routed_experts` is
         // true; replaced with the ExpertCache slab views before any pass runs.
         let placeholder_q = |ty: GgmlType, cols: usize| -> Result<QWeight> {
@@ -1233,6 +1239,7 @@ impl Gemma4GraphExec {
                 row_bytes: 0,
                 layout: QWeightLayout::RowMajor,
                 mlx: None,
+                lora: None,
             })
         };
         let h = cfg.hidden;
@@ -1530,6 +1537,12 @@ impl Gemma4GraphExec {
         #[cfg(target_os = "linux")]
         let checkpoint_id =
             format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+        let checkpoint_id = if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            format!("{checkpoint_id};lora={}", lora.identity())
+        } else {
+            checkpoint_id
+        };
         let stop_ids = tokenizer::stop_ids(gguf).unwrap_or_else(|_| {
             if spec.dims.eos_token_ids.is_empty() {
                 vec![cfg.eos]
@@ -1556,7 +1569,9 @@ impl Gemma4GraphExec {
         #[cfg(target_os = "linux")]
         let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
         #[cfg(target_os = "linux")]
-        let ane = {
+        let ane = if options.lora.is_some() {
+            None
+        } else {
             let skip_auto_ane = ane_auto
                 && stream_store.as_ref().is_some_and(|store| {
                     let Some(limit) = effective_limit else {
@@ -1720,6 +1735,10 @@ impl Gemma4GraphExec {
         ensure!(
             options.mmproj.is_none(),
             "--mmproj is not supported for native MLX Gemma 4 directories"
+        );
+        ensure!(
+            options.lora.is_none(),
+            "--lora is currently supported for GGUF Gemma 4 checkpoints (not native MLX Gemma 4 directories yet)"
         );
         ensure!(
             spec.arch_family == GEMMA4_ARCH,
@@ -3317,7 +3336,7 @@ impl Gemma4GraphExec {
                 pass.memory_barrier()?;
             }
             let ds_stride = cols / 16;
-            return gemv_chunks(
+            gemv_chunks(
                 sets,
                 &sc.xq8,
                 m,
@@ -3329,7 +3348,8 @@ impl Gemma4GraphExec {
                     }
                     Ok(())
                 },
-            );
+            )?;
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m);
         }
         if m > sc.verify_rows
             && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w))
@@ -6117,7 +6137,7 @@ impl<'a> MlxLoader<'a> {
         let codes = self.read_to_buffer(w_name, &[rows, wm.shape[1]], DType::U32)?;
         let scales = self.read_bf16_to_buffer(s_name, &[rows, cols / gs])?;
         let biases = self.read_bf16_to_buffer(b_name, &[rows, cols / gs])?;
-        Ok(QuantWeights { codes, scales, biases, group_size: gs, bits })
+        Ok(QuantWeights { codes, scales, biases, group_size: gs, bits, lora: None })
     }
 
     fn load_mxfp8_2d(
@@ -6165,7 +6185,7 @@ impl<'a> MlxLoader<'a> {
         let scales = self.read_to_buffer(s_name, &[rows, s_cols], DType::I8)?;
         let biases = Tensor::zeros(self.ctx, &[rows, 0], DType::BF16)?;
         self.track_buffer(&biases);
-        Ok(QuantWeights { codes, scales, biases, group_size: 32, bits: 8 })
+        Ok(QuantWeights { codes, scales, biases, group_size: 32, bits: 8, lora: None })
     }
 
     /// Streams two 3D `[E, ff, cols]` expert tensors (`gate_proj`, `up_proj`)
@@ -6328,6 +6348,7 @@ impl<'a> MlxLoader<'a> {
                         biases,
                         group_size: 32,
                         bits: 8,
+                        lora: None,
                     })?
                 } else {
                     let gbm = self.require(&gb)?;
@@ -6392,6 +6413,7 @@ impl<'a> MlxLoader<'a> {
                         biases,
                         group_size,
                         bits,
+                        lora: None,
                     })?
                 }
             } else {
@@ -6470,6 +6492,7 @@ impl<'a> MlxLoader<'a> {
                         biases,
                         group_size: 32,
                         bits: 8,
+                        lora: None,
                     })?
                 } else {
                     let dbm = self.require(&db)?;
@@ -6508,6 +6531,7 @@ impl<'a> MlxLoader<'a> {
                         biases,
                         group_size,
                         bits,
+                        lora: None,
                     })?
                 }
             } else {

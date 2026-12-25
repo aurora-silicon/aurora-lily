@@ -977,6 +977,7 @@ impl Inkling2GraphExec {
             row_bytes: head.row_bytes,
             layout: head.layout,
             mlx: None,
+            lora: None,
         };
         let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
         if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {

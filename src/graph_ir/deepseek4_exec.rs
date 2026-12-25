@@ -1117,7 +1117,12 @@ impl Ds4GraphExec {
         Self::check_spec_dims(spec, &cfg)?;
 
         let generation = checkpoint::file_generation(&gguf.path)?;
-        let mapped = Mapped::map(ctx, gguf)?;
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
+        let mapped = Mapped::map(ctx, gguf)?.with_lora(lora_set.clone());
         let h = cfg.hidden;
         let group_in = cfg.o_group_heads() * cfg.head_dim;
 
@@ -1340,6 +1345,12 @@ impl Ds4GraphExec {
         #[cfg(target_os = "linux")]
         let checkpoint_id =
             format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+        let (checkpoint_id, extra_buffers) = if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            (format!("{checkpoint_id};lora={}", lora.identity()), lora.buffers())
+        } else {
+            (checkpoint_id, Vec::new())
+        };
 
         let stop_ids = tokenizer::stop_ids(gguf).unwrap_or_else(|_| {
             if spec.dims.eos_token_ids.is_empty() {
@@ -1355,7 +1366,7 @@ impl Ds4GraphExec {
             checkpoint_id,
             fit: None,
             mapped: Some(mapped),
-            extra_buffers: Vec::new(),
+            extra_buffers,
             stop_ids,
             layers,
             embed,
@@ -1412,6 +1423,10 @@ impl Ds4GraphExec {
             spec.arch_family
         );
         let cfg_path = dir.join("config.json");
+        ensure!(
+            options.lora.is_none(),
+            "--lora is currently supported for GGUF DeepSeek V4 checkpoints (not native MLX DeepSeek V4 directories yet)"
+        );
         let cfg_bytes = std::fs::read(&cfg_path)
             .with_context(|| format!("reading {}", cfg_path.display()))?;
         let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes)

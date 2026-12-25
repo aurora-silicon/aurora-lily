@@ -47,6 +47,8 @@ pub struct QuantWeights {
     pub biases: Tensor,
     pub group_size: usize,
     pub bits: usize,
+    /// Optional runtime LoRA adapter (`None` when `--lora` is not passed).
+    pub lora: Option<crate::lora::LoraAttachment>,
 }
 
 impl QuantWeights {
@@ -86,12 +88,17 @@ impl QuantWeights {
             let b_groups = self.biases.shape()[1];
             self.biases.view(start_row * b_groups, &[rows, b_groups])?
         };
+        let lora = match &self.lora {
+            Some(l) => l.view_rows(start_row, rows)?,
+            None => None,
+        };
         Ok(Self {
             codes: self.codes.view(start_row * words, &[rows, words])?,
             scales: self.scales.view(start_row * groups, &[rows, groups])?,
             biases,
             group_size: self.group_size,
             bits: self.bits,
+            lora,
         })
     }
 }
@@ -112,6 +119,10 @@ impl GgufLinear {
 
     pub fn in_features(&self) -> usize {
         self.parts.first().map_or(0, |p| p.cols)
+    }
+
+    pub fn has_lora(&self) -> bool {
+        self.parts.iter().any(|p| p.lora.is_some())
     }
 }
 
@@ -150,6 +161,13 @@ impl LinearWeights {
         match self {
             Self::Affine(w) => w.in_features(),
             Self::Gguf(g) => g.in_features(),
+        }
+    }
+
+    pub fn has_lora(&self) -> bool {
+        match self {
+            Self::Affine(w) => w.lora.is_some(),
+            Self::Gguf(g) => g.has_lora(),
         }
     }
 
@@ -259,6 +277,7 @@ pub(crate) struct Loader<'a> {
     expected_bits: BitsPolicy<'a>,
     infer_bits: bool,
     native_ext_bits: bool,
+    lora: Option<std::rc::Rc<crate::lora::LoraSet>>,
     consumed: RefCell<HashSet<String>>,
 }
 
@@ -277,7 +296,30 @@ impl<'a> Loader<'a> {
             expected_bits,
             infer_bits: false,
             native_ext_bits: false,
+            lora: None,
             consumed: RefCell::new(HashSet::new()),
+        }
+    }
+
+    /// Attaches an optional runtime LoRA adapter set so every loaded linear
+    /// projection automatically matches and attaches its adapter slices.
+    pub(crate) fn with_lora(
+        mut self,
+        lora: Option<std::rc::Rc<crate::lora::LoraSet>>,
+    ) -> Self {
+        self.lora = lora;
+        self
+    }
+
+    /// Matches optional LoRA slices for one or more fused projection bases.
+    pub(crate) fn match_lora(
+        &self,
+        parts: &[(&str, usize)],
+        in_features: usize,
+    ) -> Result<Option<crate::lora::LoraAttachment>> {
+        match &self.lora {
+            Some(l) => l.match_fused(parts, in_features),
+            None => Ok(None),
         }
     }
 
@@ -539,12 +581,13 @@ impl Loader<'_> {
         );
         let t = self.tensor_bf16(&name)?;
         expect_shape(&t, &[rows, cols], &name)?;
-        let q = crate::kernels::qwen_gguf::QWeight::new(
+        let mut q = crate::kernels::qwen_gguf::QWeight::new(
             t,
             crate::gguf::GgmlType::Bf16,
             cols,
             rows,
         )?;
+        q.lora = self.match_lora(&[(base, rows)], cols)?;
         Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
     }
 
@@ -773,12 +816,19 @@ impl Loader<'_> {
         let codes = Tensor::from_buffer(codes_buf, &[total_rows, w_words], DType::U32)?;
         let scales = Tensor::from_buffer(scales_buf, &[total_rows, s_cols], DType::I8)?;
         let biases = Tensor::zeros(self.ctx, &[total_rows, 0], DType::BF16)?;
+        let parts: Vec<(&str, usize)> = bases
+            .iter()
+            .zip(&w_meta)
+            .map(|(&b, &c_len)| (b, c_len / (w_words * 4)))
+            .collect();
+        let lora = self.match_lora(&parts, k)?;
         Ok(LinearWeights::Affine(QuantWeights {
             codes,
             scales,
             biases,
             group_size: 32,
             bits: 8,
+            lora,
         }))
     }
 
@@ -964,12 +1014,16 @@ impl Loader<'_> {
 
         let scales = self.concat_rows_upscaled(&scales, &group_sizes, min_gs, k)?;
         let biases = self.concat_rows_upscaled(&biases, &group_sizes, min_gs, k)?;
+        let parts: Vec<(&str, usize)> =
+            bases.iter().copied().zip(rows_per_part.iter().copied()).collect();
+        let lora = self.match_lora(&parts, k)?;
         Ok(LinearWeights::Affine(QuantWeights {
             codes,
             scales,
             biases,
             group_size: min_gs,
             bits,
+            lora,
         }))
     }
 

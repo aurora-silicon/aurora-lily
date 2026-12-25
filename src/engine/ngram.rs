@@ -1084,6 +1084,7 @@ impl StagedRows {
             biases: biases.view(0, &[rows, groups])?,
             group_size: *group_size,
             bits: *bits,
+            lora: None,
         })
     }
 

@@ -166,6 +166,7 @@ fn random_q8(
         .expect("biases"),
         group_size: GS,
         bits: 8,
+        lora: None,
     };
     (w, dequant)
 }
@@ -1581,6 +1582,7 @@ fn up_layouts_agree_on_wide_data() {
             .expect("biases"),
             group_size: GS,
             bits: 8,
+            lora: None,
         };
         let t_down = Tensor::from_f32_as_bf16(&ctx, &down, &[r]).expect("down");
         let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[k]).expect("hyper");

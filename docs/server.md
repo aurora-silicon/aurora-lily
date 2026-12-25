@@ -720,3 +720,35 @@ Qwen4 oMLX directories containing `tiktoken.model` (without `tokenizer.json` or
 `chat_template.jinja`) load directly without pre-conversion; directories lacking
 both a template and ChatML tokens remain usable on raw `/v1/completions` and
 refuse `/v1/chat/completions`.
+
+## Runtime LoRA adapters (`--lora`)
+
+Pass `--lora <DIR>` to `lily` or `lily-bench` to apply a LoRA adapter at
+runtime without modifying or re-quantizing the base checkpoint.
+
+- **Supported adapter formats:**
+  - **HuggingFace PEFT:** `adapter_config.json` (`r`, `lora_alpha`, optional
+    `use_rslora`, `rank_pattern`, `alpha_pattern`) + `adapter_model.safetensors`
+    (or sharded `adapter_model.safetensors.index.json`), with `lora_A`
+    (`[r, K]`) and `lora_B` (`[N, r]`) tensors in `BF16`, `F16`, or `F32`.
+  - **MLX-LM:** `adapter_config.json` (`lora_parameters.rank`,
+    `lora_parameters.scale`, or top-level `rank`/`scale`) +
+    `adapters.safetensors` (or sharded `adapters.safetensors.index.json`), with
+    `lora_a` (`[K, r]`) and `lora_b` (`[r, N]`) tensors transposed to Lily's
+    canonical BF16 layout on load.
+- **Execution and overhead:** matched projections attach an optional low-rank
+  BF16 side-branch (`y += scale * (x @ A^T) @ B^T`) on top of the base linear
+  output across single-token decode, speculative verify/batching, and prefill.
+  When `--lora` is omitted, no LoRA buffers or dispatches are allocated or run
+  (zero hot-path overhead). Passing `--lora` disables ANE prefill offload and
+  isolates disk-tier session caches by adapter identity.
+- **Matched projections and models:** supported across Qwen4/Qwen3.8 (GGUF and
+  MLX/oMLX), Qwen3.5/Qwen3.6 and self-wired `lily-graph.json` models (GGUF and
+  MLX/safetensors), and GGUF loads of Gemma 4, Muse Glimmer 1.5, GLM 5.3,
+  DeepSeek V4, and Inkling 2. Targets dense attention projections (`q_proj`,
+  `k_proj`, `v_proj`, `o_proj`, MLA `q_a`/`q_b`/`kv_a`/`kv_b`), GDN
+  projections (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`,
+  `out_proj`), dense MLP and MoE shared-expert projections (`gate_proj`,
+  `up_proj`, `down_proj`, router `mlp.gate`, `shared_expert_gate`), and
+  `lm_head`. Startup logs matched vs unmatched targets and fails if zero
+  adapter tensors match the loaded model.

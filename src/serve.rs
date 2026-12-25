@@ -270,6 +270,8 @@ pub struct ServeOptions {
     /// Repack `Q4_K` projection weights into 16x32 NAX tiles at load time
     /// (`--repack-q4k`; `LILY_REPACK_Q4K=1`).
     pub repack_q4k: bool,
+    /// Optional runtime LoRA adapter directory (`--lora <DIR>`): PEFT or MLX-LM.
+    pub lora: Option<std::path::PathBuf>,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1071,6 +1073,7 @@ impl<M: LanguageModel> Engine<M> {
                 session_checkpoints: Some(session_checkpoints),
                 repack_q8: options.repack_q8,
                 repack_q4k: options.repack_q4k,
+                lora: options.lora.clone(),
             },
         )?;
         check_memory_options(

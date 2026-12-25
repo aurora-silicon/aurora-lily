@@ -195,6 +195,8 @@ pub(crate) struct GraphLoadOptions {
     pub(crate) enable_ane: bool,
     /// Requested attention K/V cache format (`--kv-cache` / `LILY_KV_CACHE`).
     pub(crate) kv_format: KvFormat,
+    /// Optional runtime LoRA adapter directory (`--lora <DIR>`).
+    pub(crate) lora: Option<std::path::PathBuf>,
 }
 
 impl Default for GraphLoadOptions {
@@ -209,6 +211,7 @@ impl Default for GraphLoadOptions {
             source_path: None,
             enable_ane: true,
             kv_format: KvFormat::Bf16,
+            lora: None,
         }
     }
 }
