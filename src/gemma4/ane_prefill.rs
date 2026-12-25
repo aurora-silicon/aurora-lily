@@ -37,11 +37,12 @@ use std::time::Instant;
 use anyhow::{Result, anyhow, ensure};
 
 use super::config::Config;
+use crate::ane_ffn::calibration::{SplitPolicy, token_split_ane_rows};
 use crate::ane_ffn::load::{
     PrefillSetup, ProgramLoader, ProgramShape, dequant_qweight_f32,
 };
 use crate::ane_ffn::projection::{
-    ProjectionOutput, ProjectionPlan, attention_ane_rows as o_ane_rows_for,
+    ProjectionOutput, ProjectionPlan, attention_ane_rows_with_policy,
 };
 use crate::ane_ffn::{
     AneKickHandle, AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing,
@@ -95,6 +96,8 @@ pub struct Gemma4AnePrefill {
     pub o_chunk_m: usize,
     pub min_rows: usize,
     pub quant: AneQuant,
+    pub split_policy: SplitPolicy,
+    pub default_ane_share: f64,
     pub dmabuf_sync: bool,
     pub surface_bytes: u64,
     pub non_vulkan_bytes: u64,
@@ -321,6 +324,8 @@ impl Gemma4AnePrefill {
             o_chunk_m,
             min_rows,
             quant,
+            split_policy: setup.split_policy,
+            default_ane_share: setup.default_token_ane_share,
             dmabuf_sync,
             surface_bytes: budget.surface_bytes,
             non_vulkan_bytes: budget.non_vulkan_bytes,
@@ -417,7 +422,7 @@ impl Gemma4AnePrefill {
         input: &Tensor,
         output: &Tensor,
         m: usize,
-        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+        gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
     ) -> Result<ComputePass<'a>> {
         ensure!(m > 0, "Gemma4 ANE attn_o called with m == 0");
         let cell = self
@@ -430,16 +435,25 @@ impl Gemma4AnePrefill {
             .attn_o
             .as_mut()
             .ok_or_else(|| anyhow!("layer {il} has no ANE attn_o"))?;
-        let m_ane = o_ane_rows_for(self.dmabuf_sync, self.o_chunk_m, m);
-        proj.run_projection(
+        let m_ane = attention_ane_rows_with_policy(
+            self.dmabuf_sync,
+            self.split_policy,
+            self.default_ane_share,
+            self.o_chunk_m,
+            m,
+        );
+        proj.run_projection_token_split(
             ctx,
             pass,
             ring,
             begin_pass,
             input,
             ProjectionOutput::F32(output, proj.out_channels()),
-            ProjectionPlan::split(0..m_ane, m, self.o_chunk_m, 32),
-            |p, sub| sub.run_gpu(p, &mut gpu_row_slice),
+            0..m_ane,
+            m,
+            self.o_chunk_m,
+            32,
+            gpu_row_slice,
         )
     }
 
@@ -561,6 +575,92 @@ impl Gemma4AnePrefill {
     ) -> Result<ComputePass<'a>> {
         ensure!(m > 0, "Gemma4 ANE run_dense_ffn called with m == 0");
         self.run_dense_ffn_tail(ctx, pass, ring, begin_pass, il, input, output, 0, m)
+    }
+
+    /// Runs the dense GeGLU MLP over `start_row..total_m` split simultaneously
+    /// across ANE (`start_row..ane_end`) and GPU (`ane_end..total_m`) via
+    /// `dma-buf` + `SYNC_FD`, honoring `LILY_ANE_GPU_SPLIT` and per-chip
+    /// `default_ane_share`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dense_ffn_tail_split<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        output: &Tensor,
+        start_row: usize,
+        total_m: usize,
+        gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        if start_row >= total_m {
+            return Ok(pass);
+        }
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Gemma4 ANE layer"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .dense_ffn
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE dense_ffn"))?;
+        let rem = total_m - start_row;
+        let ane_rem = token_split_ane_rows(
+            self.dmabuf_sync,
+            self.split_policy,
+            self.default_ane_share,
+            self.chunk_m,
+            32,
+            128,
+            rem,
+        );
+        proj.run_projection_token_split(
+            ctx,
+            pass,
+            ring,
+            begin_pass,
+            input,
+            ProjectionOutput::F32(output, proj.out_channels()),
+            start_row..start_row + ane_rem,
+            total_m,
+            self.chunk_m,
+            32,
+            gpu_row_slice,
+        )
+    }
+
+    /// Runs layer `il`'s dense GeGLU MLP over `0..m` split simultaneously
+    /// across ANE `[0..split)` and GPU `[split..m)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dense_ffn_split<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        output: &Tensor,
+        m: usize,
+        gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "Gemma4 ANE run_dense_ffn_split called with m == 0");
+        self.run_dense_ffn_tail_split(
+            ctx,
+            pass,
+            ring,
+            begin_pass,
+            il,
+            input,
+            output,
+            0,
+            m,
+            gpu_row_slice,
+        )
     }
 }
 

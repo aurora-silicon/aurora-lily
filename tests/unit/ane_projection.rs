@@ -1,6 +1,7 @@
 //! Exact launch and overlap schedules, independent of ANE hardware.
 
-use super::{ProjectionPlan, attention_ane_rows};
+use super::{ProjectionPlan, attention_ane_rows, attention_ane_rows_with_policy};
+use crate::ane_ffn::calibration::SplitPolicy;
 use std::ops::Range;
 
 fn assignments(plan: ProjectionPlan) -> Vec<(Range<usize>, Range<usize>)> {
@@ -52,4 +53,30 @@ fn full_projection_and_dense_tail_keep_partial_launch_without_gpu_work() {
         [(512..1024, 1025..1025), (1024..1025, 1025..1025)]
     );
     assert!(assignments(ProjectionPlan::all(512..512, 512)).is_empty());
+}
+
+#[test]
+fn attention_ane_rows_with_policy_honors_explicit_and_fallback_modes() {
+    assert_eq!(
+        attention_ane_rows_with_policy(true, SplitPolicy::GpuOnly, 0.75, 384, 1024),
+        0
+    );
+    assert_eq!(
+        attention_ane_rows_with_policy(true, SplitPolicy::FullAne, 0.75, 384, 1024),
+        1024
+    );
+    assert_eq!(
+        attention_ane_rows_with_policy(
+            true,
+            SplitPolicy::Explicit(0.5),
+            0.75,
+            384,
+            512
+        ),
+        256
+    );
+    assert_eq!(
+        attention_ane_rows_with_policy(false, SplitPolicy::Auto, 0.75, 384, 1024),
+        1024
+    );
 }

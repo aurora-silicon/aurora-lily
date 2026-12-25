@@ -195,4 +195,67 @@ impl ProjectionGroup {
         ensure!(outputs.is_empty(), "extra ANE projection outputs");
         pass.memory_barrier()
     }
+
+    /// Executes this projection group simultaneously across ANE (`0..ane_rows`)
+    /// and GPU (`ane_rows..total_m`) via `dma-buf` + `SYNC_FD`. Falls back
+    /// cleanly to GPU-only when `ane_rows == 0`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn run_token_split_f32<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        inputs: &[&Tensor],
+        outputs: &[(&Tensor, usize)],
+        ane_rows: usize,
+        total_m: usize,
+        gpu_tile: usize,
+        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(
+            ane_rows <= total_m && total_m > 0,
+            "invalid ANE projection group split ({ane_rows}/{total_m})"
+        );
+        if ane_rows == 0 {
+            gpu_row_slice(&pass, 0, total_m)?;
+            pass.memory_barrier()?;
+            return Ok(pass);
+        }
+        let tile = gpu_tile.max(1);
+        let n_chunks = ane_rows.div_ceil(self.chunk_m);
+        let mut gpu_start = ane_rows;
+        for idx in 0..n_chunks {
+            let row = idx * self.chunk_m;
+            let cm = (ane_rows - row).min(self.chunk_m);
+            let in_views: Vec<Tensor> = self
+                .inputs
+                .iter()
+                .zip(inputs)
+                .map(|(s, &src)| src.view(row * s.channels, &[cm, s.channels]))
+                .collect::<Result<_>>()?;
+            let in_refs: Vec<&Tensor> = in_views.iter().collect();
+            let (next_pass, handle) = self.kick_f32(ctx, pass, ring, &in_refs, cm)?;
+            let remaining = total_m - gpu_start;
+            let launches = n_chunks - idx;
+            let gpu_rows = if remaining == 0 || launches == 1 {
+                remaining
+            } else {
+                let raw = remaining.div_ceil(launches);
+                raw.div_ceil(tile).saturating_mul(tile).min(remaining)
+            };
+            if gpu_rows > 0 {
+                gpu_row_slice(&next_pass, gpu_start, gpu_rows)?;
+                gpu_start += gpu_rows;
+            }
+            let out_views: Vec<(Tensor, usize)> = outputs
+                .iter()
+                .map(|&(dst, width)| Ok((dst.view(row * width, &[cm, width])?, width)))
+                .collect::<Result<_>>()?;
+            let out_refs: Vec<(&Tensor, usize)> =
+                out_views.iter().map(|(t, w)| (t, *w)).collect();
+            self.finish_f32(ctx, &next_pass, &out_refs, handle)?;
+            pass = next_pass;
+        }
+        Ok(pass)
+    }
 }

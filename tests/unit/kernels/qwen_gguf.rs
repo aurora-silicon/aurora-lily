@@ -9949,6 +9949,230 @@ fn gemm_q4_k_i8_sets_matches_cpu_and_propagates_nan() {
     }
 }
 
+/// Direct INT8 NAX `Q5_K` dense GEMM (`gemm_q5_k_i8_sets`, covering `direct_m16`,
+/// `direct`, and `m128`) against the Splash INT8 CPU reference across odd/large
+/// M, multi-part outputs, NaN propagation, and `2^-100` underflow zeroing.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q5_k_i8_sets_matches_cpu_and_propagates_nan() {
+    let ctx = ctx();
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9505);
+    for (m, k, part_ns) in [
+        (1usize, 256usize, vec![17usize]),
+        (13, 256, vec![33, 64]),
+        (48, 512, vec![64, 130]),
+        (135, 256, vec![130]),
+        (260, 512, vec![64, 128]),
+    ] {
+        let total_n: usize = part_ns.iter().sum();
+        let (mut x_cpu, _) = bf16_input(&ctx, &mut rng, m * k);
+        x_cpu[0] = f32::NAN;
+        if m > 1 {
+            for v in &mut x_cpu[(m - 1) * k..m * k] {
+                *v = crate::cpu_ref::INT8_ACT_MIN_AMAX;
+            }
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_cpu, &[m, k]).unwrap();
+        let mut parts = Vec::new();
+        let mut w_cpu = Vec::with_capacity(total_n * k);
+        for &pn in &part_ns {
+            let raw = random_blocks(&mut rng, GgmlType::Q5K, pn * k);
+            w_cpu.extend_from_slice(&decode(GgmlType::Q5K, &raw));
+            parts.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Q5K, k, pn).unwrap());
+        }
+        let need = gemm_q5_k_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, total_n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            gemm_q5_k_i8_sets(&ctx, p, &tx, &[(&parts, &out)], &scratch).unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        assert!(
+            got[..total_n].iter().all(|v| v.is_nan()),
+            "q5_k_i8 ({m}x{total_n}x{k}): NaN row 0 did not propagate"
+        );
+        if m > 1 {
+            assert!(
+                got[(m - 1) * total_n..m * total_n].iter().all(|&v| v == 0.0),
+                "q5_k_i8 ({m}x{total_n}x{k}): 2^-100 row did not zero"
+            );
+            let x_ref = crate::cpu_ref::quant_dequant_i8_g32_splash(&x_cpu, k);
+            let mut expect = vec![0f32; (m - 1) * total_n];
+            for r in 1..m {
+                for c in 0..total_n {
+                    expect[(r - 1) * total_n + c] =
+                        dot(&x_ref[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+                }
+            }
+            let got_mid = &got[total_n..(m - 1) * total_n];
+            let exp_mid = &expect[..(m - 2) * total_n];
+            if !got_mid.is_empty() {
+                let rms = (got_mid
+                    .iter()
+                    .zip(exp_mid)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / got_mid.len() as f64)
+                    .sqrt();
+                let out_rms =
+                    (exp_mid.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                        / exp_mid.len() as f64)
+                        .sqrt();
+                assert!(
+                    rms <= 1.5e-2 * out_rms.max(1e-6),
+                    "q5_k_i8 ({m}x{total_n}x{k}): rms {rms} of {out_rms}"
+                );
+            }
+        }
+    }
+}
+
+/// Direct validation of 80-core 64x64 (`qg_gemm_q4_k_nt_nax_i8_m64_sg8`) and
+/// 64x128 (`qg_gemm_q8_0_nt_nax_i8_m128`) INT8 NAX kernels against CPU reference.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q4_k_m64_sg8_and_q8_0_m128_i8_match_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9506);
+
+    // 1. qg_gemm_q4_k_nt_nax_i8_m64_sg8 across partial and multi-tile shapes.
+    for (m, n, k) in [(65usize, 130usize, 256usize), (135, 192, 512)] {
+        let (x_cpu, tx1d) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx1d.view(0, &[m, k]).unwrap();
+        let raw = random_blocks(&mut rng, GgmlType::Q4K, n * k);
+        let w_cpu = decode(GgmlType::Q4K, &raw);
+        let qw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n).unwrap();
+        let need = gemm_q4_k_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        let gemm_pipe = ctx
+            .pipeline("qg_gemm_q4_k_nt_nax_i8_m64_sg8", SOURCE, MslVersion::V4_0)
+            .unwrap();
+        run(&ctx, |p| {
+            let (aq_b, sx_b, qs_b) = crate::kernels::quant::quant_bf16_to_i8_g32_b_qs(
+                &ctx, p, &tx, &scratch,
+            )
+            .unwrap();
+            p.level_barrier(&[&scratch]).unwrap();
+            let p_m = u32_bytes(m);
+            let p_n = u32_bytes(n);
+            let p_k = u32_bytes(k);
+            let p_rb = u32_bytes(qw.row_bytes);
+            let p_ldc = u32_bytes(n);
+            let p_off = u32_bytes(0);
+            p.dispatch_at(
+                &gemm_pipe,
+                &[aq_b, sx_b, qs_b, qw.t.binding(), out.binding()],
+                &[&p_m, &p_n, &p_k, &p_rb, &p_ldc, &p_off],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(64), m.div_ceil(64), 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        let x_ref = crate::cpu_ref::quant_dequant_i8_g32_splash(&x_cpu, k);
+        let mut expect = vec![0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                expect[r * n + c] =
+                    dot(&x_ref[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+            }
+        }
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1.5e-2 * out_rms.max(1e-6),
+            "q4_k_m64_sg8 ({m}x{n}x{k}): rms {rms} of {out_rms}"
+        );
+    }
+
+    // 2. qg_gemm_q8_0_nt_nax_i8_m128 across partial and multi-tile shapes.
+    for (m, n, k) in [(135usize, 130usize, 128usize), (260, 192, 256)] {
+        let (x_cpu, tx1d) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx1d.view(0, &[m, k]).unwrap();
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+        let w_cpu = decode(GgmlType::Q8_0, &raw);
+        let qw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+        let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        let (aq_b, sx_b) = i8_g32_b_bindings(&scratch, m, k).unwrap();
+        let quant_pipe =
+            ctx.pipeline("quant_bf16_to_i8_g32_b", SOURCE, MslVersion::V4_0).unwrap();
+        let gemm_pipe = ctx
+            .pipeline("qg_gemm_q8_0_nt_nax_i8_m128", SOURCE, MslVersion::V4_0)
+            .unwrap();
+        run(&ctx, |p| {
+            let p_m = u32_bytes(m);
+            let p_k = u32_bytes(k);
+            p.dispatch_at(
+                &quant_pipe,
+                &[tx.binding(), aq_b, sx_b],
+                &[&p_m, &p_k],
+                Grid::Threadgroups {
+                    groups: (k / 32, m.div_ceil(16), 1),
+                    threadgroup: (128, 1, 1),
+                },
+            )
+            .unwrap();
+            p.level_barrier(&[&scratch]).unwrap();
+            let p_n = u32_bytes(n);
+            let p_rb = u32_bytes(qw.row_bytes);
+            let p_ldc = u32_bytes(n);
+            let p_off = u32_bytes(0);
+            p.dispatch_at(
+                &gemm_pipe,
+                &[aq_b, sx_b, qw.t.binding(), out.binding()],
+                &[&p_m, &p_n, &p_k, &p_rb, &p_ldc, &p_off],
+                Grid::Threadgroups {
+                    groups: (n.div_ceil(64), m.div_ceil(128), 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        let x_ref = crate::cpu_ref::quant_dequant_i8_g32_splash(&x_cpu, k);
+        let mut expect = vec![0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                expect[r * n + c] =
+                    dot(&x_ref[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+            }
+        }
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1.5e-2 * out_rms.max(1e-6),
+            "q8_0_m128 ({m}x{n}x{k}): rms {rms} of {out_rms}"
+        );
+    }
+}
+
 /// Grouped MoE INT8 NAX prefill (`moe_grouped_i8`) for `Q8_0`, `Q4_K`, and
 /// mixed `Q4_K` gate/up + `Q8_0` down against the f32 CPU reference, plus NaN
 /// row propagation and `slot_of` unmapped sentinel handling.
@@ -9964,6 +10188,8 @@ fn moe_grouped_i8_q8_0_and_q4_k_match_cpu() {
         (GgmlType::Q8_0, GgmlType::Q8_0),
         (GgmlType::Q4K, GgmlType::Q4K),
         (GgmlType::Q4K, GgmlType::Q8_0),
+        (GgmlType::Q5K, GgmlType::Q5K),
+        (GgmlType::Q5K, GgmlType::Q4K),
     ] {
         let (m, used, experts, ff, hidden) =
             (35usize, 2usize, 4usize, 256usize, 256usize);

@@ -6,22 +6,37 @@ use std::ops::Range;
 
 use anyhow::Result;
 
+#[cfg(test)]
+use super::calibration::DEFAULT_TOKEN_SPLIT_ANE_SHARE;
+use super::calibration::{SplitPolicy, token_split_ane_rows};
 use super::{AneLinear, PendingRing, SEM_RING_SLOTS};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
+/// Split attention output rows across ANE `[0..split)` and GPU `[split..m)`
+/// according to `policy` and per-chip `default_share`. Uses whole launches for
+/// long inputs and a 64-row boundary for a single launch.
+pub(crate) fn attention_ane_rows_with_policy(
+    dmabuf_sync: bool,
+    policy: SplitPolicy,
+    default_share: f64,
+    chunk_m: usize,
+    m: usize,
+) -> usize {
+    token_split_ane_rows(dmabuf_sync, policy, default_share, chunk_m, 64, 128, m)
+}
+
 /// Gemma and Inkling target 75% of attention output rows on ANE. Use whole
 /// launches for long inputs and a 64-row boundary for a single launch.
+#[cfg(test)]
 pub(crate) fn attention_ane_rows(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
-    if !dmabuf_sync || chunk_m == 0 || m < 128 {
-        return m;
-    }
-    let target = (m * 3) / 4;
-    if m >= 2 * chunk_m {
-        ((target / chunk_m).max(1) * chunk_m).min(m)
-    } else {
-        ((target / 64) * 64).clamp(64, chunk_m).min(m)
-    }
+    attention_ane_rows_with_policy(
+        dmabuf_sync,
+        SplitPolicy::Auto,
+        DEFAULT_TOKEN_SPLIT_ANE_SHARE,
+        chunk_m,
+        m,
+    )
 }
 
 pub(crate) struct ProjectionPlan {
@@ -195,6 +210,43 @@ impl AneLinear {
             }
         }
         Ok(pass)
+    }
+
+    /// Runs rows `ane_start..total_m` split simultaneously across ANE
+    /// (`ane_start..ane_end`) and GPU (`ane_end..total_m`), falling back
+    /// cleanly to GPU-only when `ane_start >= ane_end`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_projection_token_split<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        input: &Tensor,
+        output: ProjectionOutput<'_>,
+        ane_range: Range<usize>,
+        total_m: usize,
+        chunk_m: usize,
+        gpu_tile: usize,
+        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        if ane_range.is_empty() {
+            if ane_range.start < total_m {
+                gpu_row_slice(&pass, ane_range.start, total_m - ane_range.start)?;
+                pass.memory_barrier()?;
+            }
+            return Ok(pass);
+        }
+        self.run_projection(
+            ctx,
+            pass,
+            ring,
+            begin_pass,
+            input,
+            output,
+            ProjectionPlan::split(ane_range, total_m, chunk_m, gpu_tile),
+            |p, sub| sub.run_gpu(p, &mut gpu_row_slice),
+        )
     }
 }
 

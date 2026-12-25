@@ -92,18 +92,114 @@ void main() {
 }
 #endif
 
+// Group-64 variant of `i8_quant_bf16_to_g32_b_qs` for affine weights with
+// GS >= 64: quantizes 64 consecutive K elements per (sx, qsum) pair while
+// emitting the exact same `aq_b` MatB_i8 tile layout (two 32-K tiles per
+// 64-K group). Halves metadata memory traffic and halves FP32 rescaling /
+// int->float conversions inside `gemm_q{4,8}_nt_nax_i8_g64_m128`.
+// Buffers: 0 A (BF16 [M, K]), 1 aq_b (U32x2), 2 sx_b (F32), 3 qs_b (F32).
+// Params:  4 M, 5 K (multiple of 64).
+// Grid: (K / 64, ceil(M / 16), 1), threadgroup (128, 1, 1).
+#ifdef KERNEL_i8_quant_bf16_to_g64_b_qs
+void qdi_store_matb_g32(ivec4 q, uint sg, uint row_in_sg, uint sub, uint tile32_idx) {
+    const uint w = pack32(i8vec4(q));
+    const uint lo16 = w & 0xffffu;
+    const uint hi16 = w >> 16u;
+    const bool odd_r = (row_in_sg & 1u) != 0u;
+    const uint recv1 = subgroupShuffleXor(odd_r ? lo16 : hi16, 8u);
+    const uint a16 = odd_r ? recv1 : lo16;
+    const uint b16 = odd_r ? hi16 : recv1;
+    const uint ab_k0 = (a16 & 0xffu) | ((b16 & 0xffu) << 8u);
+    const uint ab_k1 = ((a16 >> 8u) & 0xffu) | (b16 & 0xff00u);
+    const uint peer_k0 = subgroupShuffleXor(ab_k0, 16u);
+    const uint peer_k1 = subgroupShuffleXor(ab_k1, 16u);
+    if (row_in_sg < 2u) {
+        const uint col_k0 = ab_k0 | (peer_k0 << 16u);
+        const uint col_k1 = ab_k1 | (peer_k1 << 16u);
+        const uint kh = sub >> 2u;
+        const uint kp8 = ((sub & 3u) << 1u) | row_in_sg;
+        const uint lane_out = ((kp8 & 3u) << 1u) | ((kp8 & 4u) << 2u)
+                            | (sg & 1u) | ((sg & 2u) << 2u);
+        U32x2(arg(1)).v[tile32_idx * 64u + kh * 32u + lane_out] = uvec2(col_k0, col_k1);
+    }
+}
+
+void main() {
+    const uint M = arg_u32_ro(4), K = arg_u32_ro(5);
+    const uint g64 = gl_WorkGroupID.x;
+    const uint m_blk = gl_WorkGroupID.y;
+    const uint K64 = K >> 6u;
+    const uint K32 = K >> 5u;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_in_sg = lane >> 3u;
+    const uint sub = lane & 7u;
+    const uint row_local = sg * 4u + row_in_sg;
+    const uint m_row = m_blk * 16u + row_local;
+    const uint tile64_idx = m_blk * K64 + g64;
+    const uint tile32_lo = m_blk * K32 + g64 * 2u;
+
+    vec4 v0 = vec4(0.0), v1 = vec4(0.0);
+    bool lf0 = false, lf1 = false;
+    if (m_row < M) {
+        const uint64_t row_ptr = arg(0) + 2u * (uint64_t(m_row) * uint64_t(K) + uint64_t(g64) * 64u);
+        if ((row_ptr & 3ul) == 0ul) {
+            v0 = i8a_bf4_bits(U32x2RO(row_ptr).v[sub], lf0);
+            v1 = i8a_bf4_bits(U32x2RO(row_ptr + 64ul).v[sub], lf1);
+        } else {
+            QdiU16RO u0 = QdiU16RO(row_ptr);
+            QdiU16RO u1 = QdiU16RO(row_ptr + 64ul);
+            const uint at = sub * 4u;
+            v0 = i8a_bf4_bits(uvec2(
+                uint(u0.v[at]) | (uint(u0.v[at + 1u]) << 16u),
+                uint(u0.v[at + 2u]) | (uint(u0.v[at + 3u]) << 16u)), lf0);
+            v1 = i8a_bf4_bits(uvec2(
+                uint(u1.v[at]) | (uint(u1.v[at + 1u]) << 16u),
+                uint(u1.v[at + 2u]) | (uint(u1.v[at + 3u]) << 16u)), lf1);
+        }
+    }
+
+    const bool fault = i8a_or8(lf0 || lf1);
+    const vec4 vf0 = lf0 ? vec4(0.0) : v0;
+    const vec4 vf1 = lf1 ? vec4(0.0) : v1;
+    const vec4 av = max(abs(vf0), abs(vf1));
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+
+    float sx = 0.0;
+    float inv = 0.0;
+    i8a_block(amax, sx, inv);
+    const ivec4 q0 = i8a_code4(vf0, inv);
+    const ivec4 q1 = i8a_code4(vf1, inv);
+    int qsum = (q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w);
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+
+    if (sub == 0u) {
+        U32(arg(2)).v[tile64_idx * 16u + row_local] = i8a_bits_if_finite(sx, fault);
+        U32(arg(3)).v[tile64_idx * 16u + row_local] = i8a_bits_if_finite(float(qsum), fault);
+    }
+
+    qdi_store_matb_g32(q0, sg, row_in_sg, sub, tile32_lo);
+    qdi_store_matb_g32(q1, sg, row_in_sg, sub, tile32_lo + 1u);
+}
+#endif
+
 // ===========================================================================
 // Dense affine Q8 / Q4 2x INT8 NAX prefill GEMMs (`64 N x 128 M`, 8 SGs/WG):
-//   - gemm_q8_nt_nax_i8_m128: affine uint8 weights (q_i8 = q_u8 ^ 0x80,
-//     bias_eff = bias + 128 * scale) -> MatA_i8 x MatB_i8 -> MatC_i32
-//   - gemm_q4_nt_nax_i8_m128: affine uint4 weights (0..15 fits in int8_t)
-//     -> MatA_i8 x MatB_i8 -> MatC_i32
+//   - gemm_q8_nt_nax_i8_m128 / gemm_q8_nt_nax_i8_g64_m128: affine uint8
+//     weights (q_i8 = q_u8 ^ 0x80, bias_eff = bias + 128 * scale)
+//   - gemm_q4_nt_nax_i8_m128 / gemm_q4_nt_nax_i8_g64_m128: affine uint4
+//     weights (0..15 fits in int8_t)
 //
 // Each of the 8 subgroups computes 4 N-tiles x 1 M-tile (64 N x 16 M = 32
 // FP32 acc regs, low live register pressure -> zero spilling, 2 WGs/core on
 // 80-core G17D, half the global activation bandwidth of 2N x 2M). Consumes
-// `i8_quant_bf16_to_g32_b_qs` per-32-K activations quantized once per shared
-// input across sibling projections.
+// `i8_quant_bf16_to_g32_b_qs` (or `i8_quant_bf16_to_g64_b_qs` for `_g64_`,
+// accumulating 4 MMAs per 64-K group before a single FP32 rescale).
 //
 // SMEM: 8,192 B (2 x 64N x 64K codes) + 1,024 B (2 x 64N vec2(scale, bias))
 //     = 9,216 B (<= 16 KiB -> 2 WGs/core).
@@ -114,8 +210,18 @@ void main() {
 // Params:  7 M, 8 N, 9 K (multiple of 64), 10 GS (power of two >= 64).
 // Grid:    (ceil(N / 64), ceil(M / 128), 1), threadgroup (256, 1, 1).
 // ===========================================================================
-#if defined(KERNEL_gemm_q8_nt_nax_i8_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_m128)
+#if defined(KERNEL_gemm_q8_nt_nax_i8_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_m128) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_g64_m128)
 #include "matmul.glsl"
+
+#if defined(KERNEL_gemm_q8_nt_nax_i8_m128) || defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128)
+#define QDI_BITS 8
+#else
+#define QDI_BITS 4
+#endif
+#if defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_g64_m128)
+#define QDI_G64 1
+#endif
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer QdiF32x4RO { vec4 v[]; };
 
@@ -137,7 +243,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Qdi
 shared uvec2 qdi_sm_w[1024];
 shared vec2  qdi_sm_sb[128];
 
-#ifdef KERNEL_gemm_q8_nt_nax_i8_m128
+#if QDI_BITS == 8
 void qdi_stage_w(uvec4 raw_u8, bool odd_r, uint out_base, uint swz, uint lane_m0) {
     const uvec4 raw = raw_u8 ^ uvec4(0x80808080u);
     const u8vec4 a0 = unpack8(raw.x);
@@ -188,23 +294,74 @@ void qdi_store_block(uint64_t c_base, uint M, uint N,
     }
 }
 
-#define QDI_NT_STEP(sw_hi, sb_base, nt, mb_lo, mb_hi, sx, qs, a0, a1)                         \
+#ifdef QDI_G64
+// Runs all 4 K-16 MMAs across a pair of N-tiles (nt0, nt1) before a single
+// int->float + affine rescale per 64-K group (half the rescaling ALU & itof).
+// Unpacks MatB_i8 on demand from compact uvec2 inputs to keep live GPRs low.
+#define QDI_NT_PAIR_G64(sw_buf, sb_base, nt0, nt1, bv00, bv01, bv10, bv11, sx, qs,            \
+                        a00, a10, a01, a11)                                                   \
+    {                                                                                         \
+        const uint qdi_sw0a = (sw_buf) + (nt0) * 64u;                                         \
+        const uint qdi_sw1a = (sw_buf) + (nt1) * 64u;                                         \
+        const uint qdi_sw0b = qdi_sw0a + 256u;                                                \
+        const uint qdi_sw1b = qdi_sw1a + 256u;                                                \
+        MatC_i32 ia0 = MatC_i32(0), ia1 = MatC_i32(0);                                        \
+        MatA_i8 ma;                                                                           \
+        MatB_i8 mb;                                                                           \
+        {                                                                                     \
+            const uvec2 w0a0 = qdi_sm_w[qdi_sw0a + lane_00];                                  \
+            const uvec2 w1a0 = qdi_sm_w[qdi_sw1a + lane_00];                                  \
+            QDI_MAT_I8_OF_VEC2(mb, (bv00))                                                    \
+            QDI_MAT_I8_OF_VEC2(ma, w0a0) ia0 = coopMatMulAdd(ma, mb, ia0);                    \
+            QDI_MAT_I8_OF_VEC2(ma, w1a0) ia1 = coopMatMulAdd(ma, mb, ia1);                    \
+        }                                                                                     \
+        {                                                                                     \
+            const uvec2 w0a1 = qdi_sm_w[qdi_sw0a + 32u + lane_01];                            \
+            const uvec2 w1a1 = qdi_sm_w[qdi_sw1a + 32u + lane_01];                            \
+            QDI_MAT_I8_OF_VEC2(mb, (bv01))                                                    \
+            QDI_MAT_I8_OF_VEC2(ma, w0a1) ia0 = coopMatMulAdd(ma, mb, ia0);                    \
+            QDI_MAT_I8_OF_VEC2(ma, w1a1) ia1 = coopMatMulAdd(ma, mb, ia1);                    \
+        }                                                                                     \
+        {                                                                                     \
+            const uvec2 w0b0 = qdi_sm_w[qdi_sw0b + lane_10];                                  \
+            const uvec2 w1b0 = qdi_sm_w[qdi_sw1b + lane_10];                                  \
+            QDI_MAT_I8_OF_VEC2(mb, (bv10))                                                    \
+            QDI_MAT_I8_OF_VEC2(ma, w0b0) ia0 = coopMatMulAdd(ma, mb, ia0);                    \
+            QDI_MAT_I8_OF_VEC2(ma, w1b0) ia1 = coopMatMulAdd(ma, mb, ia1);                    \
+        }                                                                                     \
+        {                                                                                     \
+            const uvec2 w0b1 = qdi_sm_w[qdi_sw0b + 32u + lane_11];                            \
+            const uvec2 w1b1 = qdi_sm_w[qdi_sw1b + 32u + lane_11];                            \
+            QDI_MAT_I8_OF_VEC2(mb, (bv11))                                                    \
+            QDI_MAT_I8_OF_VEC2(ma, w0b1) ia0 = coopMatMulAdd(ma, mb, ia0);                    \
+            QDI_MAT_I8_OF_VEC2(ma, w1b1) ia1 = coopMatMulAdd(ma, mb, ia1);                    \
+        }                                                                                     \
+        const vec2 f00 = qdi_sm_sb[(sb_base) + (nt0) * 16u];                                  \
+        const vec2 f01 = qdi_sm_sb[(sb_base) + (nt0) * 16u + 1u];                             \
+        const vec2 f10 = qdi_sm_sb[(sb_base) + (nt1) * 16u];                                  \
+        const vec2 f11 = qdi_sm_sb[(sb_base) + (nt1) * 16u + 1u];                             \
+        (a00) = fma((sx), fma(vec4(f00.x), vec4(ia0[0], ia0[1], ia0[2], ia0[3]), f00.y * (qs)), (a00)); \
+        (a10) = fma((sx), fma(vec4(f01.x), vec4(ia0[4], ia0[5], ia0[6], ia0[7]), f01.y * (qs)), (a10)); \
+        (a01) = fma((sx), fma(vec4(f10.x), vec4(ia1[0], ia1[1], ia1[2], ia1[3]), f10.y * (qs)), (a01)); \
+        (a11) = fma((sx), fma(vec4(f11.x), vec4(ia1[4], ia1[5], ia1[6], ia1[7]), f11.y * (qs)), (a11)); \
+    }
+#else
+#define QDI_NT_G32(sw_hi, sb_base, nt, mb_lo, mb_hi, sx, qs, a0, a1)                          \
     {                                                                                         \
         const uint qdi_sw = (sw_hi) + (nt) * 64u;                                             \
-        const uint qdi_sf = (sb_base) + (nt) * 16u;                                           \
-        const uvec2 qdi_w0 = qdi_sm_w[qdi_sw + lane_s0];                                      \
-        const uvec2 qdi_w1 = qdi_sm_w[qdi_sw + 32u + lane_s1];                                \
-        const vec2 qdi_f0 = qdi_sm_sb[qdi_sf];                                                \
-        const vec2 qdi_f1 = qdi_sm_sb[qdi_sf + 1u];                                           \
-        MatA_i8 qdi_ma0, qdi_ma1;                                                             \
-        QDI_MAT_I8_OF_VEC2(qdi_ma0, qdi_w0)                                                   \
-        QDI_MAT_I8_OF_VEC2(qdi_ma1, qdi_w1)                                                   \
-        MatC_i32 qdi_ia = MatC_i32(0);                                                        \
-        qdi_ia = coopMatMulAdd(qdi_ma0, (mb_lo), qdi_ia);                                     \
-        qdi_ia = coopMatMulAdd(qdi_ma1, (mb_hi), qdi_ia);                                     \
-        (a0) = fma((sx), fma(vec4(qdi_f0.x), vec4(qdi_ia[0], qdi_ia[1], qdi_ia[2], qdi_ia[3]), qdi_f0.y * (qs)), (a0)); \
-        (a1) = fma((sx), fma(vec4(qdi_f1.x), vec4(qdi_ia[4], qdi_ia[5], qdi_ia[6], qdi_ia[7]), qdi_f1.y * (qs)), (a1)); \
+        const uvec2 w0 = qdi_sm_w[qdi_sw + lane_s0];                                          \
+        const uvec2 w1 = qdi_sm_w[qdi_sw + 32u + lane_s1];                                    \
+        MatA_i8 ma0, ma1;                                                                     \
+        QDI_MAT_I8_OF_VEC2(ma0, w0)                                                           \
+        QDI_MAT_I8_OF_VEC2(ma1, w1)                                                           \
+        MatC_i32 iacc = coopMatMulAdd(ma0, (mb_lo), MatC_i32(0));                             \
+        iacc = coopMatMulAdd(ma1, (mb_hi), iacc);                                             \
+        const vec2 f0 = qdi_sm_sb[(sb_base) + (nt) * 16u];                                    \
+        const vec2 f1 = qdi_sm_sb[(sb_base) + (nt) * 16u + 1u];                               \
+        (a0) = fma((sx), fma(vec4(f0.x), vec4(iacc[0], iacc[1], iacc[2], iacc[3]), f0.y * (qs)), (a0)); \
+        (a1) = fma((sx), fma(vec4(f1.x), vec4(iacc[4], iacc[5], iacc[6], iacc[7]), f1.y * (qs)), (a1)); \
     }
+#endif
 
 void main() {
     const uint M = arg_u32_ro(7), N = arg_u32_ro(8), K = arg_u32_ro(9), GS = arg_u32_ro(10);
@@ -261,7 +418,7 @@ void main() {
     const uint st_c_vecs = K >> 4u; // 16 elems per uvec4 (Q8) or uvec2 (Q4)
     const uint st_c_base = w_row_clamped * st_c_vecs + q8;
 
-#ifdef KERNEL_gemm_q8_nt_nax_i8_m128
+#if QDI_BITS == 8
     U32x4RO codes = U32x4RO(arg(3));
 #else
     U32x2RO codes = U32x2RO(arg(3));
@@ -273,7 +430,11 @@ void main() {
     QdiF32x4RO qs_b = QdiF32x4RO(arg(2));
 
     const uint M16 = (M + 15u) >> 4u;
-    const uint mb0 = min(m0 >> 4u, M16 - 1u) * K32;
+    const uint m_tile = min(m0 >> 4u, M16 - 1u);
+    const uint mb0 = m_tile * K32;
+#ifdef QDI_G64
+    const uint mb0_64 = m_tile * K64;
+#endif
 
     // 4 N-tiles x 1 M-tile = 32 FP32 acc regs (half of m256 -> zero spill).
     vec4 acc0_0 = vec4(0.0), acc1_0 = vec4(0.0);
@@ -286,7 +447,7 @@ void main() {
         if (q8 == 0u) {
             const float s = float(scales.v[st_sb_base]);
             const float b = float(biases.v[st_sb_base]);
-#ifdef KERNEL_gemm_q8_nt_nax_i8_m128
+#if QDI_BITS == 8
             qdi_sm_sb[st_row] = vec2(s, fma(128.0, s, b));
 #else
             qdi_sm_sb[st_row] = vec2(s, b);
@@ -302,7 +463,7 @@ void main() {
         const uint cur_buf = g64 & 1u;
         const uint nxt_buf = cur_buf ^ 1u;
         const bool has_next = (g64 + 1u < K64);
-#ifdef KERNEL_gemm_q8_nt_nax_i8_m128
+#if QDI_BITS == 8
         uvec4 next_raw = uvec4(0u);
 #else
         uvec2 next_raw = uvec2(0u);
@@ -321,30 +482,51 @@ void main() {
         if (working) {
             const uint g32_lo = g64 * 2u;
             const uint sb_base = cur_buf * 64u + lr;
-            [[dont_unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
-                const uint t0 = mb0 + g32_lo + hi;
-                const uvec2 bv0 = aq_b.v[t0 * 64u + lane];
-                const uvec2 bv1 = aq_b.v[t0 * 64u + 32u + lane];
-                const vec4 sx = sx_b.v[t0 * 4u + lc4];
-                const vec4 qs = qs_b.v[t0 * 4u + lc4];
+#ifdef QDI_G64
+            const uint t0 = mb0 + g32_lo;
+            const uint t1 = t0 + 1u;
+            const uvec2 bv00 = aq_b.v[t0 * 64u + lane];
+            const uvec2 bv01 = aq_b.v[t0 * 64u + 32u + lane];
+            const uvec2 bv10 = aq_b.v[t1 * 64u + lane];
+            const uvec2 bv11 = aq_b.v[t1 * 64u + 32u + lane];
+            const uint t64 = mb0_64 + g64;
+            const vec4 sx = sx_b.v[t64 * 4u + lc4];
+            const vec4 qs = qs_b.v[t64 * 4u + lc4];
+            const uint sw_buf = cur_buf * 512u;
+            const uint lane_00 = lane;
+            const uint lane_01 = lane ^ 16u;
+            const uint lane_10 = lane ^ 1u;
+            const uint lane_11 = lane ^ 17u;
+            QDI_NT_PAIR_G64(sw_buf, sb_base, 0u, 1u, bv00, bv01, bv10, bv11, sx, qs,
+                            acc0_0, acc1_0, acc0_1, acc1_1)
+            QDI_NT_PAIR_G64(sw_buf, sb_base, 2u, 3u, bv00, bv01, bv10, bv11, sx, qs,
+                            acc0_2, acc1_2, acc0_3, acc1_3)
+#else
+            [[unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
+                const uint tile_idx = mb0 + g32_lo + hi;
+                const uvec2 bv_lo = aq_b.v[tile_idx * 64u + lane];
+                const uvec2 bv_hi = aq_b.v[tile_idx * 64u + 32u + lane];
+                const vec4 sx = sx_b.v[tile_idx * 4u + lc4];
+                const vec4 qs = qs_b.v[tile_idx * 4u + lc4];
                 MatB_i8 mb_lo, mb_hi;
-                QDI_MAT_I8_OF_VEC2(mb_lo, bv0)
-                QDI_MAT_I8_OF_VEC2(mb_hi, bv1)
+                QDI_MAT_I8_OF_VEC2(mb_lo, bv_lo)
+                QDI_MAT_I8_OF_VEC2(mb_hi, bv_hi)
                 const uint sw_hi = cur_buf * 512u + hi * 256u;
                 const uint lane_s0 = lane ^ hi;
-                const uint lane_s1 = lane ^ (16u ^ hi);
-                QDI_NT_STEP(sw_hi, sb_base, 0u, mb_lo, mb_hi, sx, qs, acc0_0, acc1_0)
-                QDI_NT_STEP(sw_hi, sb_base, 1u, mb_lo, mb_hi, sx, qs, acc0_1, acc1_1)
-                QDI_NT_STEP(sw_hi, sb_base, 2u, mb_lo, mb_hi, sx, qs, acc0_2, acc1_2)
-                QDI_NT_STEP(sw_hi, sb_base, 3u, mb_lo, mb_hi, sx, qs, acc0_3, acc1_3)
+                const uint lane_s1 = lane ^ (16u | hi);
+                QDI_NT_G32(sw_hi, sb_base, 0u, mb_lo, mb_hi, sx, qs, acc0_0, acc1_0)
+                QDI_NT_G32(sw_hi, sb_base, 1u, mb_lo, mb_hi, sx, qs, acc0_1, acc1_1)
+                QDI_NT_G32(sw_hi, sb_base, 2u, mb_lo, mb_hi, sx, qs, acc0_2, acc1_2)
+                QDI_NT_G32(sw_hi, sb_base, 3u, mb_lo, mb_hi, sx, qs, acc0_3, acc1_3)
             }
+#endif
         }
 
         if (has_next) {
             if (q8 == 0u) {
                 const float s = float(ns);
                 const float b = float(nb);
-#ifdef KERNEL_gemm_q8_nt_nax_i8_m128
+#if QDI_BITS == 8
                 qdi_sm_sb[nxt_buf * 64u + st_row] = vec2(s, fma(128.0, s, b));
 #else
                 qdi_sm_sb[nxt_buf * 64u + st_row] = vec2(s, b);
@@ -355,7 +537,11 @@ void main() {
         }
     }
 
-#undef QDI_NT_STEP
+#ifdef QDI_G64
+#undef QDI_NT_PAIR_G64
+#else
+#undef QDI_NT_G32
+#endif
 
     if (!working) return;
     const uint64_t c_base = arg(6);

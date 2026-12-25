@@ -563,8 +563,9 @@ fn gemm_q4_grouped_i8_matches_cpu() {
 
     // Zero-weight affine cancellation: scale=1, bias=-15, code=15 decodes every
     // weight to 0.0. Even with activations `[1.0, 1/256, 0, ...]` where 1/256
-    // rounds to 0 in INT8, using quantized xsum = sx * sum(q) must cancel to
-    // exact 0.0 (and NaN/Inf/subnormal inputs must stay finite, not NaN).
+    // rounds to 0 in INT8, using quantized xsum = sx * sum(q) cancels finite
+    // and subnormal rows (rows 0, 2, 3) to exact 0.0, while Splash NaN/Inf
+    // hygiene propagates NaN on row 1.
     let (s_z, k_z, n_z) = (4usize, 64usize, 64usize);
     let mut a_z = vec![0.0f32; s_z * k_z];
     a_z[0] = 1.0;
@@ -621,7 +622,15 @@ fn gemm_q4_grouped_i8_matches_cpu() {
     pass.commit_wait().expect("commit_z");
     let got_z = tc_z.to_f32().expect("read_z");
     for (idx, &v) in got_z.iter().enumerate() {
-        assert!(v == 0.0, "zero-weight cancellation failed at {idx}: got {v}");
+        let row = idx / n_z;
+        if row == 1 {
+            assert!(
+                v.is_nan(),
+                "NaN/Inf row 1 did not propagate NaN at {idx}: got {v}"
+            );
+        } else {
+            assert!(v == 0.0, "zero-weight cancellation failed at {idx}: got {v}");
+        }
     }
 
     // Fused gather_quant_i8_g32 and silu_mul_quant_i8_g32 vs standalone
@@ -847,7 +856,7 @@ fn gemm_q8_grouped_i8_matches_cpu() {
     let mut rng = StdRng::seed_from_u64(3141);
     for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
         let (k, n_per) = (128usize, 128usize);
-        let counts = [0usize, 3, 32, 33, 68];
+        let counts = [0usize, 3, 16, 17, 32, 33, 49, 64, 68];
         let e = counts.len();
         let s: usize = counts.iter().sum();
         let mut a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
@@ -971,8 +980,8 @@ fn gemm_quant_i8_sets_matches_cpu_and_propagates_nan() {
             Tensor::zeros(&ctx, &[need.div_ceil(2)], DType::BF16).expect("scratch");
 
         let pass = ctx.begin().expect("pass");
-        gemm_quant_i8_nt(&ctx, &pass, &ta, &w, &tc, &scratch)
-            .expect("gemm_quant_i8_nt");
+        gemm_quant_i8_sets_with_g64(&ctx, &pass, &ta, &[(&w, &tc)], &scratch, false)
+            .expect("gemm_quant_i8_sets_with_g64(false)");
         pass.commit_wait().expect("commit");
 
         let got = tc.to_f32().expect("read");
@@ -1020,8 +1029,15 @@ fn gemm_quant_i8_sets_matches_cpu_and_propagates_nan() {
         Tensor::zeros(&ctx, &[need.div_ceil(2)], DType::BF16).expect("scratch");
 
     let pass = ctx.begin().expect("pass");
-    gemm_quant_i8_sets(&ctx, &pass, &ta, &[(&w0, &tc0), (&w1, &tc1)], &scratch)
-        .expect("gemm_quant_i8_sets");
+    gemm_quant_i8_sets_with_g64(
+        &ctx,
+        &pass,
+        &ta,
+        &[(&w0, &tc0), (&w1, &tc1)],
+        &scratch,
+        false,
+    )
+    .expect("gemm_quant_i8_sets_with_g64(false)");
     pass.commit_wait().expect("commit");
 
     let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
@@ -1037,6 +1053,115 @@ fn gemm_quant_i8_sets_matches_cpu_and_propagates_nan() {
         1e-1,
         2e-2,
     );
+}
+
+/// Group-64 INT8 NAX dense affine Q8 and Q4 GEMM (`gemm_quant_i8_sets_with_g64`,
+/// `gemm_q{4,8}_nt_nax_i8_g64_m128`) vs CPU reference across shapes, group sizes
+/// 64 and 128, NaN propagation, and `2^-100` underflow zeroing.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_i8_g64_sets_matches_cpu_and_propagates_nan() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(8086);
+    let quant_dequant_g64 = |src: &[f32], k: usize| -> Vec<f32> {
+        let m = src.len() / k;
+        let mut out = vec![0.0f32; src.len()];
+        for r in 0..m {
+            for g in 0..(k / 64) {
+                let base = r * k + g * 64;
+                let mut amax = 0.0f32;
+                let mut bad = false;
+                let mut vals = [0.0f32; 64];
+                for i in 0..64 {
+                    let v = bf16::from_f32(src[base + i]).to_f32();
+                    vals[i] = v;
+                    if !v.is_finite() {
+                        bad = true;
+                    } else {
+                        amax = amax.max(v.abs());
+                    }
+                }
+                if bad {
+                    out[base..base + 64].fill(f32::NAN);
+                } else if amax > cpu_ref::INT8_ACT_MIN_AMAX {
+                    let sx = amax / 127.0;
+                    let inv = 127.0 / amax;
+                    for i in 0..64 {
+                        let q = (vals[i] * inv).round_ties_even().clamp(-127.0, 127.0);
+                        out[base + i] = q * sx;
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let cases: [(usize, usize, usize, usize, usize); 6] = [
+        (17, 17, 64, 8, 64),
+        (64, 65, 256, 8, 64),
+        (128, 130, 256, 8, 128),
+        (512, 192, 256, 8, 64),
+        (17, 65, 128, 4, 64),
+        (512, 192, 256, 4, 64),
+    ];
+    for (m, n, k, bits, gs) in cases {
+        let mut a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        a[0] = f32::NAN;
+        if m > 1 {
+            for x in &mut a[(m - 1) * k..m * k] {
+                *x = cpu_ref::INT8_ACT_MIN_AMAX;
+            }
+        }
+        let (w, w_deq) = if bits == 8 {
+            random_quant_q8_gs(&ctx, &mut rng, n, k, gs)
+        } else {
+            random_quant(&ctx, &mut rng, n, k)
+        };
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+        let need = i8_b_qs_g64_scratch_bytes(m, k).expect("scratch bytes");
+        let scratch =
+            Tensor::zeros(&ctx, &[need.div_ceil(2)], DType::BF16).expect("scratch");
+
+        let pass = ctx.begin().expect("pass");
+        gemm_quant_i8_sets_with_g64(&ctx, &pass, &ta, &[(&w, &tc)], &scratch, true)
+            .expect("gemm_quant_i8_sets_with_g64");
+        pass.commit_wait().expect("commit");
+
+        let got = tc.to_f32().expect("read");
+        assert!(
+            got[..n].iter().all(|v| v.is_nan()),
+            "g64 q{bits} gs={gs} {m}x{n}x{k}: NaN row 0 did not propagate"
+        );
+        if m > 1 {
+            assert!(
+                got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
+                "g64 q{bits} gs={gs} {m}x{n}x{k}: 2^-100 row did not zero"
+            );
+        }
+        let a_ref = quant_dequant_g64(&a, k);
+        let expected = cpu_ref::gemm_nt(&a_ref, &w_deq, m, k, n);
+        let got_mid = &got[n..(m - 1) * n];
+        let exp_mid = &expected[n..(m - 1) * n];
+        let rms = (got_mid
+            .iter()
+            .zip(exp_mid)
+            .map(|(x, y)| f64::from(x - y).powi(2))
+            .sum::<f64>()
+            / got_mid.len() as f64)
+            .sqrt();
+        let out_rms = (exp_mid.iter().map(|y| f64::from(*y).powi(2)).sum::<f64>()
+            / exp_mid.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1e-2 * out_rms.max(1e-6),
+            "g64 q{bits} gs={gs} {m}x{n}x{k}: rms {rms} of {out_rms}"
+        );
+        cpu_ref::assert_close(got_mid, exp_mid, 1e-1, 2e-2);
+    }
 }
 
 /// Host block map at row-tile height `t`, mirroring the production
@@ -2657,6 +2782,29 @@ fn project_mat_routes_match_staged() {
         let got = &all[c_at..c_at + m * n];
         let want = staged.to_f32().expect("read");
         assert!(want.iter().any(|&v| v != 0.0), "{label}: empty output");
+        let took_i8_dense = m >= 128
+            && n >= 64
+            && affine_i8_dense_enabled(&ctx)
+            && affine_i8_dense_takes(&a, &w, &c)
+            && i8_b_qs_scratch_bytes(m, k)
+                .is_some_and(|need| scratch.byte_len() >= need);
+        if took_i8_dense {
+            let rms = (got
+                .iter()
+                .zip(&want)
+                .map(|(g, w)| f64::from(g - w).powi(2))
+                .sum::<f64>()
+                / got.len() as f64)
+                .sqrt();
+            let out_rms = (want.iter().map(|w| f64::from(*w).powi(2)).sum::<f64>()
+                / want.len() as f64)
+                .sqrt();
+            assert!(
+                rms <= 2e-2 * out_rms.max(1e-6),
+                "{label} i8 dense route: rms {rms} of {out_rms}"
+            );
+            continue;
+        }
         match route {
             Some(tile) if tile.k > 1 => {
                 let wv = scratch_ref.to_f32().expect("weights");

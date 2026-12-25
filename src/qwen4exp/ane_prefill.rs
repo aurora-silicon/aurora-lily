@@ -28,6 +28,7 @@ use rayon::prelude::*;
 
 use super::config::{LayerType, Qwen4ExpConfig};
 use super::gguf::{dequant_attn_ane, dequant_gdn_ane, dequant_shared_ffn_ane};
+use crate::ane_ffn::calibration::{SplitPolicy, token_split_ane_rows};
 use crate::ane_ffn::load::{LazySharedPool, PrefillSetup, ProgramLoader, ProgramShape};
 use crate::ane_ffn::projection::{ProjectionOutput, ProjectionPlan, retire_subchunk};
 use crate::ane_ffn::{
@@ -192,6 +193,8 @@ pub struct Qwen4AnePrefill {
     pub shared_chunk_m: usize,
     pub min_rows: usize,
     pub quant: AneQuant,
+    pub split_policy: SplitPolicy,
+    pub default_ane_share: f64,
     pub dmabuf_sync: bool,
     pub shared_surfaces: bool,
     pub pipeline_enabled: bool,
@@ -615,6 +618,8 @@ impl Qwen4AnePrefill {
             shared_chunk_m,
             min_rows,
             quant,
+            split_policy: setup.split_policy,
+            default_ane_share: setup.default_token_ane_share,
             dmabuf_sync,
             shared_surfaces,
             pipeline_enabled,
@@ -652,10 +657,67 @@ impl Qwen4AnePrefill {
 
     /// Splits multi-subchunk dense mixer projections so ANE runs the bulk of
     /// rows while the GPU runs the remaining tail concurrently inside
-    /// `while_ane_runs`. GPU slices round up to the cooperative matrix tile
-    /// height of 64 rows on both standard and pipelined paths.
+    /// `while_ane_runs`. Honors `LILY_ANE_GPU_SPLIT` when explicitly set.
     fn mixer_ane_rows(&self, m: usize) -> usize {
-        mixer_ane_rows_for(self.dmabuf_sync, self.matrix_units, self.chunk_m, m)
+        mixer_ane_rows_with_policy(
+            self.dmabuf_sync,
+            self.matrix_units,
+            self.split_policy,
+            self.default_ane_share,
+            self.chunk_m,
+            m,
+        )
+    }
+
+    /// Runs layer `il`'s shared-expert SwiGLU FFN split simultaneously across
+    /// ANE `[0..split)` and GPU `[split..m)` using `split_policy` and
+    /// `default_ane_share`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_shared_ffn_token_split<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        shared_out: &Tensor,
+        m: usize,
+        gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "Qwen4 ANE shared_ffn_token_split called with m == 0");
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .shared_ffn
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE shared_ffn"))?;
+        let m_ane = token_split_ane_rows(
+            self.dmabuf_sync,
+            self.split_policy,
+            self.default_ane_share,
+            self.shared_chunk_m,
+            64,
+            128,
+            m,
+        );
+        proj.run_projection_token_split(
+            ctx,
+            pass,
+            ring,
+            begin_pass,
+            input,
+            ProjectionOutput::Bf16(shared_out),
+            0..m_ane,
+            m,
+            self.shared_chunk_m,
+            64,
+            gpu_row_slice,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -684,6 +746,15 @@ impl Qwen4AnePrefill {
             .as_mut()
             .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_in"))?;
         let mut while_ane = Some(while_ane_runs);
+        let m_ane = self.mixer_ane_rows(m);
+        if m_ane == 0 {
+            if let Some(f) = while_ane.take() {
+                f(&pass)?;
+            }
+            gpu_row_slice(&pass, 0, m)?;
+            pass.memory_barrier()?;
+            return Ok(pass);
+        }
         proj.run_projection(
             ctx,
             pass,
@@ -691,7 +762,7 @@ impl Qwen4AnePrefill {
             begin_pass,
             input,
             ProjectionOutput::Bf16Slices(outputs),
-            ProjectionPlan::split(0..self.mixer_ane_rows(m), m, self.chunk_m, 64),
+            ProjectionPlan::split(0..m_ane, m, self.chunk_m, 64),
             |p, sub| {
                 if let Some(f) = while_ane.take() {
                     f(p)?;
@@ -712,7 +783,7 @@ impl Qwen4AnePrefill {
         input: &Tensor,
         output: &Tensor,
         m: usize,
-        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+        gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
     ) -> Result<ComputePass<'a>> {
         ensure!(m > 0, "Qwen4 ANE mixer_out called with m == 0");
         let cell = self
@@ -725,15 +796,19 @@ impl Qwen4AnePrefill {
             .mixer_out
             .as_mut()
             .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_out"))?;
-        proj.run_projection(
+        let m_ane = self.mixer_ane_rows(m);
+        proj.run_projection_token_split(
             ctx,
             pass,
             ring,
             begin_pass,
             input,
             ProjectionOutput::Bf16(output),
-            ProjectionPlan::split(0..self.mixer_ane_rows(m), m, self.chunk_m, 64),
-            |p, sub| sub.run_gpu(p, &mut gpu_row_slice),
+            0..m_ane,
+            m,
+            self.chunk_m,
+            64,
+            gpu_row_slice,
         )
     }
 
@@ -1037,9 +1112,11 @@ impl Qwen4AnePrefill {
             );
             let next_off = row_off + cm;
             let rem = m - next_off;
-            let rem_ane = remaining_ane_rows_for(
+            let rem_ane = remaining_ane_rows_with_policy(
                 self.dmabuf_sync,
                 self.matrix_units,
+                self.split_policy,
+                self.default_ane_share,
                 self.chunk_m,
                 rem,
             );
@@ -1072,9 +1149,11 @@ impl Qwen4AnePrefill {
             }
         } else {
             let rem = m.saturating_sub(row_off);
-            let rem_ane = remaining_ane_rows_for(
+            let rem_ane = remaining_ane_rows_with_policy(
                 self.dmabuf_sync,
                 self.matrix_units,
+                self.split_policy,
+                self.default_ane_share,
                 self.chunk_m,
                 rem,
             );
@@ -1247,9 +1326,11 @@ impl Qwen4AnePrefill {
             );
             let next_off = row_off + cm;
             let rem = m - next_off;
-            let rem_ane = remaining_ane_rows_for(
+            let rem_ane = remaining_ane_rows_with_policy(
                 self.dmabuf_sync,
                 self.matrix_units,
+                self.split_policy,
+                self.default_ane_share,
                 self.chunk_m,
                 rem,
             );
@@ -1272,9 +1353,11 @@ impl Qwen4AnePrefill {
             }
         } else {
             let rem = m.saturating_sub(row_off);
-            let rem_ane = remaining_ane_rows_for(
+            let rem_ane = remaining_ane_rows_with_policy(
                 self.dmabuf_sync,
                 self.matrix_units,
+                self.split_policy,
+                self.default_ane_share,
                 self.chunk_m,
                 rem,
             );
@@ -1362,6 +1445,56 @@ fn build_layer_order(
         (cs..ce).chain(0..cs).chain(ce..n_layer).take(limit).collect()
     } else {
         (0..limit).collect()
+    }
+}
+
+fn mixer_ane_rows_with_policy(
+    dmabuf_sync: bool,
+    matrix_units: bool,
+    policy: SplitPolicy,
+    default_share: f64,
+    chunk_m: usize,
+    m: usize,
+) -> usize {
+    match policy {
+        SplitPolicy::GpuOnly => 0,
+        SplitPolicy::FullAne => m,
+        SplitPolicy::Explicit(_) => token_split_ane_rows(
+            dmabuf_sync,
+            policy,
+            default_share,
+            chunk_m,
+            64,
+            128,
+            m,
+        ),
+        SplitPolicy::Auto => mixer_ane_rows_for(dmabuf_sync, matrix_units, chunk_m, m),
+    }
+}
+
+fn remaining_ane_rows_with_policy(
+    dmabuf_sync: bool,
+    matrix_units: bool,
+    policy: SplitPolicy,
+    default_share: f64,
+    chunk_m: usize,
+    rem: usize,
+) -> usize {
+    match policy {
+        SplitPolicy::GpuOnly => 0,
+        SplitPolicy::FullAne => rem,
+        SplitPolicy::Explicit(_) => token_split_ane_rows(
+            dmabuf_sync,
+            policy,
+            default_share,
+            chunk_m,
+            64,
+            128,
+            rem,
+        ),
+        SplitPolicy::Auto => {
+            remaining_ane_rows_for(dmabuf_sync, matrix_units, chunk_m, rem)
+        }
     }
 }
 
@@ -2053,5 +2186,67 @@ mod tests {
         assert_eq!(remaining_ane_rows_for(true, false, 704, 320), 320);
         // Non-dmabuf keeps everything on ANE.
         assert_eq!(remaining_ane_rows_for(false, true, 704, 320), 320);
+    }
+
+    #[test]
+    fn mixer_ane_rows_policy_honors_explicit_and_gpu_only_overrides() {
+        use super::{mixer_ane_rows_with_policy, remaining_ane_rows_with_policy};
+        use crate::ane_ffn::calibration::SplitPolicy;
+
+        assert_eq!(
+            mixer_ane_rows_with_policy(
+                true,
+                false,
+                SplitPolicy::GpuOnly,
+                0.75,
+                512,
+                2048
+            ),
+            0
+        );
+        assert_eq!(
+            mixer_ane_rows_with_policy(
+                true,
+                false,
+                SplitPolicy::FullAne,
+                0.75,
+                512,
+                2048
+            ),
+            2048
+        );
+        assert_eq!(
+            mixer_ane_rows_with_policy(
+                true,
+                false,
+                SplitPolicy::Explicit(0.5),
+                0.75,
+                512,
+                2048
+            ),
+            1024
+        );
+        assert_eq!(
+            remaining_ane_rows_with_policy(
+                true,
+                true,
+                SplitPolicy::GpuOnly,
+                0.55,
+                512,
+                1024
+            ),
+            0
+        );
+        assert_eq!(
+            remaining_ane_rows_with_policy(
+                true,
+                true,
+                SplitPolicy::FullAne,
+                0.55,
+                512,
+                1024
+            ),
+            1024
+        );
     }
 }

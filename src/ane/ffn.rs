@@ -54,8 +54,14 @@ pub(crate) mod group;
 pub(crate) mod load;
 pub(crate) mod projection;
 
-/// Default prefill chunk rows compiled into each ANE program.
+/// Default prefill chunk rows compiled into each ANE program without shared
+/// external surfaces.
 pub const DEFAULT_CHUNK_M: usize = 256;
+/// Default prefill chunk rows when zero-copy `dma-buf` + shared external
+/// surfaces are available (doubles ANE spatial width with minimal extra
+/// surface memory, cutting `SYNC_FD` handoffs in half; measured on J713 M4 Air
+/// Qwen3.5-4B-Q4_K 2048p: 1101 tok/s vs 1051 tok/s at 256, +4.8%).
+pub const DEFAULT_SHARED_POOL_CHUNK_M: usize = 512;
 /// Minimum rows in a prefill step before routing dense layers to ANE.
 pub const DEFAULT_MIN_ROWS: usize = 32;
 /// Bounded ring size for asynchronous in-flight GPU passes during ANE prefill.
@@ -2169,6 +2175,8 @@ pub struct AneDenseFfn {
     /// Vulkan (`i_ane..ff`, `i_ane + i_gpu == ff`).
     pub i_gpu: usize,
     pub split_policy: calibration::SplitPolicy,
+    /// Calibrated per-chip default ANE share for auto split ratios.
+    pub default_ane_share: f64,
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
     ffn_layers: Vec<std::cell::RefCell<AneFfnLayer>>,
@@ -2526,11 +2534,16 @@ impl AneDenseFfn {
         let hidden = cfg.hidden;
         let ff = cfg.ff_dense;
 
+        let default_chunk_m = if dmabuf_sync && dev.supports_h16_external_surfaces() {
+            DEFAULT_SHARED_POOL_CHUNK_M
+        } else {
+            DEFAULT_CHUNK_M
+        };
         let chunk_m = std::env::var("LILY_ANE_PREFILL_M")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_CHUNK_M);
+            .unwrap_or(default_chunk_m);
         let min_rows = std::env::var("LILY_ANE_PREFILL_MIN_ROWS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -2547,8 +2560,12 @@ impl AneDenseFfn {
             .unwrap_or(max_layers)
             .min(n_layer);
 
-        let split_env = std::env::var("LILY_ANE_FFN_SPLIT").ok();
-        let split_policy = match calibration::parse_split_env(split_env.as_deref()) {
+        let gpu_split_env = std::env::var("LILY_ANE_GPU_SPLIT").ok();
+        let ffn_split_env = std::env::var("LILY_ANE_FFN_SPLIT").ok();
+        let split_policy = match calibration::parse_gpu_split_env(
+            gpu_split_env.as_deref(),
+            ffn_split_env.as_deref(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("ane_ffn: {e:#}; keeping full ANE FFN");
@@ -2556,9 +2573,11 @@ impl AneDenseFfn {
             }
         };
         if split_policy == calibration::SplitPolicy::GpuOnly {
-            eprintln!("ane_ffn: LILY_ANE_FFN_SPLIT=0.0; staying on GPU");
+            eprintln!("ane_ffn: LILY_ANE_GPU_SPLIT=0.0; staying on GPU");
             return Ok(None);
         }
+        let default_ane_share =
+            calibration::default_auto_ane_share(dev.chip_family, ctx.matrix_units());
         // Align `i_ane` to both ANE tiling and every loaded layer's `ffn_down`
         // GGUF block size so the GPU slice `down[:, i_ane..ff]` is a lossless,
         // zero-requant raw-block copy even on mixed-quant checkpoints.
@@ -2577,7 +2596,14 @@ impl AneDenseFfn {
                 // Without `dma-buf` + `SYNC_FD` there is no concurrent GPU/ANE overlap.
                 (ff, 0)
             } else {
-                calibration::split_channels(ff, split_policy, split_unit, None, None)
+                calibration::split_channels_for_share(
+                    ff,
+                    split_policy,
+                    split_unit,
+                    default_ane_share,
+                    None,
+                    None,
+                )
             };
         if i_ane == 0 {
             eprintln!(
@@ -2923,6 +2949,7 @@ impl AneDenseFfn {
             i_ane,
             i_gpu,
             split_policy,
+            default_ane_share,
             quant,
             dmabuf_sync,
             ffn_layers,
@@ -3319,6 +3346,105 @@ impl AneDenseFfn {
             m,
             None::<fn(&ComputePass<'a>) -> Result<()>>,
         )
+    }
+
+    /// Computes the token split point `split` in `0..=m` for simultaneous
+    /// token-row ANE `[0..split)` + GPU `[split..m)` FFN prefill.
+    pub fn token_split_ane_rows(&self, m: usize) -> usize {
+        calibration::token_split_ane_rows(
+            self.dmabuf_sync,
+            self.split_policy,
+            self.default_ane_share,
+            self.chunk_m,
+            32,
+            128,
+            m,
+        )
+    }
+
+    /// Runs a full-channel dense SwiGLU FFN for layer `il` over `m` tokens
+    /// split simultaneously across ANE (`0..split`) and Borealis GPU
+    /// (`split..m`) via `dma-buf` + `SYNC_FD`.
+    ///
+    /// Falls back cleanly to GPU-only when `split == 0`, or full ANE when
+    /// `dma-buf` is unavailable or `m < 128`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ffn_layer_token_split<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        xn: &Tensor,
+        sout: &Tensor,
+        m: usize,
+        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "ANE token-split FFN called with m == 0");
+        ensure!(
+            self.i_gpu == 0,
+            "layer {il} is channel-split (i_ane={}, i_gpu={}); call run_ffn_layer_split",
+            self.i_ane,
+            self.i_gpu
+        );
+        ensure!(
+            xn.dtype() == DType::F32 && sout.dtype() == DType::F32,
+            "expected F32 tensors"
+        );
+        let split = self.token_split_ane_rows(m);
+        if split == 0 {
+            gpu_row_slice(&pass, 0, m)?;
+            pass.memory_barrier()?;
+            return Ok(pass);
+        }
+        let layer_cell = self
+            .ffn_layers
+            .get(il)
+            .ok_or_else(|| anyhow!("layer {il} is not loaded on ANE"))?;
+        let mut layer = layer_cell.borrow_mut();
+        match &mut *layer {
+            AneFfnLayer::FusedSubgraph(prog) => prog.run_projection_token_split(
+                ctx,
+                pass,
+                ring,
+                begin_pass,
+                xn,
+                projection::ProjectionOutput::F32(sout, self.hidden),
+                0..split,
+                m,
+                self.chunk_m,
+                32,
+                gpu_row_slice,
+            ),
+            AneFfnLayer::Split { .. } => {
+                drop(layer);
+                let mut cur = pass;
+                let mut row = 0;
+                while row < split {
+                    let cm = (split - row).min(self.chunk_m);
+                    let xn_sub = xn.view(row * self.hidden, &[cm, self.hidden])?;
+                    let sout_sub = sout.view(row * self.hidden, &[cm, self.hidden])?;
+                    cur = self.run_ffn_layer_inner(
+                        ctx,
+                        cur,
+                        ring,
+                        &begin_pass,
+                        il,
+                        &xn_sub,
+                        &sout_sub,
+                        cm,
+                        None::<fn(&ComputePass<'a>) -> Result<()>>,
+                    )?;
+                    row += cm;
+                }
+                if split < m {
+                    gpu_row_slice(&cur, split, m - split)?;
+                    cur.memory_barrier()?;
+                }
+                Ok(cur)
+            }
+        }
     }
 
     /// Runs a channel-split dense SwiGLU FFN for layer `il` over `m` rows:

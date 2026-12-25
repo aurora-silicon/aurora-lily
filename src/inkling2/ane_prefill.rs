@@ -24,11 +24,12 @@ use anyhow::{Result, anyhow, ensure};
 use rayon::prelude::*;
 
 use super::config::Config;
+use crate::ane_ffn::calibration::SplitPolicy;
 use crate::ane_ffn::load::{
     PrefillSetup, ProgramLoader, ProgramShape, dequant_qweight_f32,
 };
 use crate::ane_ffn::projection::{
-    ProjectionOutput, ProjectionPlan, attention_ane_rows as wo_ane_rows_for,
+    ProjectionOutput, ProjectionPlan, attention_ane_rows_with_policy,
 };
 use crate::ane_ffn::{
     AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, compile_weights_with_bias,
@@ -89,6 +90,8 @@ pub struct Inkling2AnePrefill {
     pub wo_chunk_m: usize,
     pub min_rows: usize,
     pub quant: AneQuant,
+    pub split_policy: SplitPolicy,
+    pub default_ane_share: f64,
     pub dmabuf_sync: bool,
     pub surface_bytes: u64,
     pub non_vulkan_bytes: u64,
@@ -292,6 +295,8 @@ impl Inkling2AnePrefill {
             wo_chunk_m,
             min_rows,
             quant,
+            split_policy: setup.split_policy,
+            default_ane_share: setup.default_token_ane_share,
             dmabuf_sync,
             surface_bytes: budget.surface_bytes,
             non_vulkan_bytes: budget.non_vulkan_bytes,
@@ -369,7 +374,7 @@ impl Inkling2AnePrefill {
         input: &Tensor,
         output: &Tensor,
         m: usize,
-        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+        gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
     ) -> Result<ComputePass<'a>> {
         ensure!(m > 0, "Inkling2 ANE wo called with m == 0");
         let cell =
@@ -381,23 +386,35 @@ impl Inkling2AnePrefill {
             .wo
             .as_mut()
             .ok_or_else(|| anyhow!("physical layer {ip} has no ANE wo"))?;
-        let m_ane = wo_ane_rows_for(self.dmabuf_sync, self.wo_chunk_m, m);
-        proj.run_projection(
+        let m_ane = attention_ane_rows_with_policy(
+            self.dmabuf_sync,
+            self.split_policy,
+            self.default_ane_share,
+            self.wo_chunk_m,
+            m,
+        );
+        proj.run_projection_token_split(
             ctx,
             pass,
             ring,
             begin_pass,
             input,
             ProjectionOutput::F32(output, proj.out_channels()),
-            ProjectionPlan::split(0..m_ane, m, self.wo_chunk_m, 32),
-            |p, sub| sub.run_gpu(p, &mut gpu_row_slice),
+            0..m_ane,
+            m,
+            self.wo_chunk_m,
+            32,
+            gpu_row_slice,
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wo_ane_rows_for;
+    use crate::ane_ffn::calibration::SplitPolicy;
+    use crate::ane_ffn::projection::{
+        attention_ane_rows as wo_ane_rows_for, attention_ane_rows_with_policy,
+    };
 
     #[test]
     fn wo_ane_rows_splits_75_25_for_dmabuf_chunks() {
@@ -424,5 +441,25 @@ mod tests {
         assert_eq!(wo_ane_rows_for(true, 512, 512), 384);
         assert_eq!(wo_ane_rows_for(true, 512, 1024), 512);
         assert_eq!(wo_ane_rows_for(true, 512, 2048), 1536);
+
+        // Policy overrides: GpuOnly -> 0, FullAne -> m, Explicit(0.5) -> 50/50.
+        assert_eq!(
+            attention_ane_rows_with_policy(true, SplitPolicy::GpuOnly, 0.75, 768, 1024),
+            0
+        );
+        assert_eq!(
+            attention_ane_rows_with_policy(true, SplitPolicy::FullAne, 0.75, 768, 1024),
+            1024
+        );
+        assert_eq!(
+            attention_ane_rows_with_policy(
+                true,
+                SplitPolicy::Explicit(0.5),
+                0.75,
+                512,
+                1024
+            ),
+            512
+        );
     }
 }
