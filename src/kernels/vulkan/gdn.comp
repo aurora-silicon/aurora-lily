@@ -1989,6 +1989,22 @@ void main() {
 #define KERNEL_gdn_chunk_scan 1
 #define GDN_Q36 1
 #endif
+#ifdef KERNEL_gdn_chunk_wy3_nm_q36
+#define KERNEL_gdn_chunk_wy3_nm 1
+#define GDN_Q36 1
+#endif
+#ifdef KERNEL_gdn_chunk_wy3_tw_q36
+#define KERNEL_gdn_chunk_wy3_tw 1
+#define GDN_Q36 1
+#endif
+#ifdef KERNEL_gdn_chunk_scan_v2_q36
+#define KERNEL_gdn_chunk_scan_v2 1
+#define GDN_Q36 1
+#endif
+#ifdef KERNEL_gdn_chunk_scan_tw_q36
+#define KERNEL_gdn_chunk_scan_tw 1
+#define GDN_Q36 1
+#endif
 #ifdef GDN_Q36
 #define GDN_VHEAD(hk, v) ((hk) + (v) * HK)
 #define GDN_KHEAD(h) ((h) % HK)
@@ -2494,5 +2510,661 @@ void main() {
     }
 
     for (uint i = 0; i < 2; ++i) coopMatStore(S[i], st.v, GDN_STATE_AT(i), DIM, GDN_STATE_LAYOUT);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// V2 C=64 chunked prefill kernels (shared by Qwen4/3.8 and Qwen3.6/3.5/Agnes):
+//
+// 1. `gdn_chunk_wy{,3}_nm{,_q36}` and `gdn_chunk_wy{,3}_tw{,_q36}`:
+//    Replace scalar forward substitution `WY_SOLVE()` (2016 serial FMAs/lane,
+//    528 shared-mem loads, float t[64] register pressure) with a 4x4 block
+//    16x16 cooperative-matrix solve where the 4 diagonal 16x16 blocks are
+//    inverted in parallel via masked Neumann series + residual correction
+//    (arXiv 2606.06034, 6 16x16x16 matmuls each) and the 6 off-diagonal blocks
+//    run in 3 parallel matrix-multiply waves (2 + 3 + 4 = 9 matmuls critical
+//    path). Also skips the 6 zero upper-triangular blocks in T_u * V (and
+//    T_w * K), cutting 37.5% of WY_T_PRODUCT work.
+//    The `_tw` variants additionally reorder WS = T_w * (K * S_0), skipping
+//    W = T_w * K completely in the WY pass and writing lower-triangular
+//    T_w [64, 64] (half the bytes of W [64, 128]) into chunk.w.
+//
+// 2. `gdn_chunk_scan_v2{,_q36}` and `gdn_chunk_scan_tw{,_q36}`:
+//    - Double-buffers scan_Sb[2] (12 KiB total shared memory), eliminating a
+//      barrier per chunk in `_v2` (3 -> 2 barriers/chunk) and overlapping the
+//      updated state store with O = Q*Sb + P*Ut.
+//    - Skips the 6 zero upper-triangular blocks of P * Ut (-37.5% P loads and
+//      matmuls).
+//    - Uses native hardware f32 -> bf16 conversion (`bf16_native`).
+//    - `_tw` computes KS = K * Sb[cur] and lower-triangular WS = T_w * KS,
+//      halving chunk.w DRAM reads across all 8 NB-blocks.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_gdn_chunk_wy_tw
+#define KERNEL_gdn_chunk_wy_nm 1
+#define GDN_WY_TW 1
+#endif
+#ifdef KERNEL_gdn_chunk_wy3_tw
+#define KERNEL_gdn_chunk_wy3_nm 1
+#define GDN_WY_TW 1
+#endif
+
+#if defined(KERNEL_gdn_chunk_wy_nm) || defined(KERNEL_gdn_chunk_wy3_nm) || \
+    defined(KERNEL_gdn_chunk_scan_v2) || defined(KERNEL_gdn_chunk_scan_tw)
+#include "matmul.glsl"
+
+#define GDN_V2_C 64u
+#define GDN_V2_NB 16u
+#define WY_BLK(b, c) ((((b) * ((b) + 1u)) >> 1u) + (c))
+
+#define MatCb_v2 coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MAT_STORE_BF16_NATIVE(c, rows, at, stride)                                                \
+    {                                                                                             \
+        MatCb_v2 mat_r;                                                                           \
+        [[unroll]] for (uint mat_e = 0u; mat_e < 8u; ++mat_e) mat_r[mat_e] = bf16_native(c[mat_e]); \
+        coopMatStore(mat_r, rows, at, stride, gl_CooperativeMatrixLayoutRowMajor);                \
+    }
+#define GDN_STORE_BF16_V2(c, address, at, stride)                                                 \
+    for (uint gdn_h = 0u; gdn_h < 2u; ++gdn_h) {                                                  \
+        uint gdn_at = (at) + (mat_lane_row() + gdn_h) * (stride) + mat_lane_col();                \
+        vec4 gdn_v = vec4(c[4u * gdn_h], c[4u * gdn_h + 1u], c[4u * gdn_h + 2u], c[4u * gdn_h + 3u]); \
+        if (wide_out) {                                                                           \
+            MAT_STORE_HALF(address, gdn_at, gdn_v);                                               \
+        } else {                                                                                  \
+            MAT_STORE_HALF_UNALIGNED(address, gdn_at, gdn_v);                                     \
+        }                                                                                         \
+    }
+
+// Convert a 16x16 FP32 accumulator (MatC) to a BF16 B operand (MatB).
+MatB gdn_v2_matc_to_matb(MatC c) {
+    MatB b;
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+        b[e] = bf16_native(c[e]);
+    }
+    return b;
+}
+
+// Convert a 16x16 FP32 accumulator (MatC) to a BF16 A operand (MatA) purely
+// in registers via 4 packed subgroup shuffles per row.
+MatA gdn_v2_matc_to_mata(MatC c) {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint h = mat_a_half();
+    const uint o = mat_a_odd();
+    const uint src_lo = (lane & ~9u) | (h << 3u);
+    const uint src_hi = src_lo | 1u;
+    MatA a;
+    [[unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+        const uint b0 = uint(bf16_bits(c[4u * rh + 0u]));
+        const uint b1 = uint(bf16_bits(c[4u * rh + 1u]));
+        const uint b2 = uint(bf16_bits(c[4u * rh + 2u]));
+        const uint b3 = uint(bf16_bits(c[4u * rh + 3u]));
+        const uint p_even = b0 | (b2 << 16u);
+        const uint p_odd = b1 | (b3 << 16u);
+        const uint pe_lo = subgroupShuffle(p_even, src_lo);
+        const uint po_lo = subgroupShuffle(p_odd, src_lo);
+        const uint pe_hi = subgroupShuffle(p_even, src_hi);
+        const uint po_hi = subgroupShuffle(p_odd, src_hi);
+        const uint lo = (o == 0u) ? pe_lo : po_lo;
+        const uint hi = (o == 0u) ? pe_hi : po_hi;
+        a[4u * rh + 0u] = uintBitsToBFloat16EXT(uint16_t(lo));
+        a[4u * rh + 1u] = uintBitsToBFloat16EXT(uint16_t(lo >> 16u));
+        a[4u * rh + 2u] = uintBitsToBFloat16EXT(uint16_t(hi));
+        a[4u * rh + 3u] = uintBitsToBFloat16EXT(uint16_t(hi >> 16u));
+    }
+    return a;
+}
+
+// Compute I - X on a 16x16 accumulator without keeping an identity tile live.
+MatC gdn_v2_sub_from_eye(MatC x, uint r0, uint c0) {
+    MatC y;
+    [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+        const uint col = c0 + cj;
+        y[cj] = (r0 == col ? 1.0 : 0.0) - x[cj];
+        y[4u + cj] = (r0 + 1u == col ? 1.0 : 0.0) - x[4u + cj];
+    }
+    return y;
+}
+
+// Masked Neumann series + residual correction for (I + A)^-1 on 16x16
+// strictly lower-triangular A (arXiv 2606.06034): 6 16x16x16 matmuls.
+MatC gdn_v2_neumann_inv16_c(MatC a_c, uint r0, uint c0) {
+    MatA a_m = gdn_v2_matc_to_mata(a_c);
+    MatC t0 = gdn_v2_sub_from_eye(a_c, r0, c0);
+    // Two iterations yield T0 = I - A + A^2 - A^3.
+    [[unroll]] for (uint step = 0u; step < 2u; ++step) {
+        MatC tmp = MatC(0.0);
+        tmp = coopMatMulAdd(a_m, gdn_v2_matc_to_matb(t0), tmp);
+        t0 = gdn_v2_sub_from_eye(tmp, r0, c0);
+    }
+    // Exact sparsity mask for degree-3 truncation: zero where row - col > 3.
+    [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+        const int col = int(c0 + cj);
+        if (int(r0) - col > 3) t0[cj] = 0.0;
+        if (int(r0 + 1u) - col > 3) t0[4u + cj] = 0.0;
+    }
+    // Residual E = I - (I + A) T0 (also cancels BF16 rounding error in T0).
+    MatC e = t0;
+    e = coopMatMulAdd(a_m, gdn_v2_matc_to_matb(t0), e);
+    e = gdn_v2_sub_from_eye(e, r0, c0);
+    MatB e_b = gdn_v2_matc_to_matb(e);
+    MatC e2 = MatC(0.0);
+    e2 = coopMatMulAdd(gdn_v2_matc_to_mata(e), e_b, e2);
+    // T = T0 (I + E) (I + E^2).
+    MatC t1 = t0;
+    t1 = coopMatMulAdd(gdn_v2_matc_to_mata(t0), e_b, t1);
+    MatC tinv = t1;
+    tinv = coopMatMulAdd(gdn_v2_matc_to_mata(t1), gdn_v2_matc_to_matb(e2), tinv);
+    return tinv;
+}
+#endif
+
+#if defined(KERNEL_gdn_chunk_wy_nm) || defined(KERNEL_gdn_chunk_wy3_nm)
+#ifdef KERNEL_gdn_chunk_wy3_nm
+#define WY2_SG 8u
+#define WY2_HEADS 3u
+#else
+#define WY2_SG 4u
+#define WY2_HEADS 1u
+#endif
+#define WY2_RB (16u / WY2_SG)
+
+#ifdef GDN_Q36
+#define WY2_GATES(lg, bt, r, h)                                                                   \
+    {                                                                                             \
+        float gx = F32(arg(2) + 4u * (r)).v[h] + F32(arg(5)).v[h];                                \
+        lg = (gx > 20.0 ? gx : log(1.0 + exp(gx))) * F32(arg(4)).v[h];                            \
+        bt = 1.0 / (1.0 + exp(-F32(arg(3) + 4u * (r)).v[h]));                                     \
+    }
+#else
+#define WY2_GATES(lg, bt, r, h)                                                                   \
+    {                                                                                             \
+        float gx = float(BF16(arg(2) + 2u * (r)).v[h]) + float(BF16(arg(5)).v[h]);                \
+        float sp = gx > 20.0 ? gx : log(1.0 + exp(gx));                                           \
+        lg = -exp(F32(arg(4)).v[h]) * sp;                                                         \
+        bt = 1.0 / (1.0 + exp(-float(BF16(arg(3) + 2u * (r)).v[h])));                             \
+    }
+#endif
+
+// Total shared memory: 10 + 5 + 5 + 1.5 = 21.5 KiB (comfortably under 32 KiB).
+shared float wy2_kk[10u * 256u];       // Lower-triangular 16x16 K*K^T blocks (FP32)
+shared bfloat16_t wy2_T_rm[10u * 256u]; // Row-major T_{b,c} blocks (BF16)
+shared bfloat16_t wy2_T_pl[10u * 256u]; // Placed T_{b,b} / T_u / T_w blocks (BF16)
+shared float wy2_G[WY2_HEADS * 64u];
+shared float wy2_Bt[WY2_HEADS * 64u];
+shared float wy2_g_total[WY2_HEADS];
+
+MatC wy2_load_a_c(uint b, uint c, uint g_at, uint r0, uint c0) {
+    const uint base = WY_BLK(b, c) * 256u;
+    const uint gr_base = g_at + 16u * b;
+    const uint gc_base = g_at + 16u * c;
+    const float br0 = wy2_Bt[gr_base + r0];
+    const float br1 = wy2_Bt[gr_base + r0 + 1u];
+    const float gr0 = wy2_G[gr_base + r0];
+    const float gr1 = wy2_G[gr_base + r0 + 1u];
+    MatC a_c;
+    [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+        const uint col = c0 + cj;
+        const float g_c = wy2_G[gc_base + col];
+        const float v0 = wy2_kk[base + r0 * 16u + col];
+        const float v1 = wy2_kk[base + (r0 + 1u) * 16u + col];
+        const bool ok0 = (b > c) || (col < r0);
+        const bool ok1 = (b > c) || (col < r0 + 1u);
+        a_c[cj] = ok0 ? (br0 * v0 * exp(min(gr0 - g_c, 0.0))) : 0.0;
+        a_c[4u + cj] = ok1 ? (br1 * v1 * exp(min(gr1 - g_c, 0.0))) : 0.0;
+    }
+    return a_c;
+}
+
+void wy2_store_t_rm(uint b, uint c, MatC t_c, uint r0, uint c0) {
+    const uint base = WY_BLK(b, c) * 256u;
+    [[unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+        const uint row = r0 + rh;
+        [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+            const uint col = c0 + cj;
+            const bfloat16_t bv = bf16_native(t_c[4u * rh + cj]);
+            wy2_T_rm[base + row * 16u + col] = bv;
+            if (b == c) {
+                wy2_T_pl[base + row * 16u + mat_a_place(col)] = bv;
+            }
+        }
+    }
+}
+
+// Multiply -T_{b,b} * acc and store to wy2_T_rm[BLK(b, c)].
+void wy2_finish_offdiag(uint b, uint c, MatC acc, uint r0, uint c0) {
+    MatC neg_acc;
+    [[unroll]] for (uint e = 0u; e < 8u; ++e) neg_acc[e] = -acc[e];
+    MatA tbb;
+    MAT_LOAD_A_PLACED(tbb, wy2_T_pl, WY_BLK(b, b) * 256u, 16u);
+    MatC out_t = MatC(0.0);
+    out_t = coopMatMulAdd(tbb, gdn_v2_matc_to_matb(neg_acc), out_t);
+    wy2_store_t_rm(b, c, out_t, r0, c0);
+}
+
+// Scale lower-triangular T from wy2_T_rm into wy2_T_pl with column scale
+// (beta_j for T_u; beta_j * exp(G_j) for T_w).
+void wy2_fill_placed(uint g_at, bool with_exp, uint tid) {
+    for (uint idx = tid; idx < 10u * 256u; idx += WY2_SG * 32u) {
+        const uint blk = idx >> 8u;
+        const uint in_blk = idx & 255u;
+        const uint row = in_blk >> 4u;
+        const uint col = in_blk & 15u;
+        // Recover column block c from triangular index blk.
+        const uint c = blk == 0u ? 0u
+                     : blk < 3u  ? (blk - 1u)
+                     : blk < 6u  ? (blk - 3u)
+                                 : (blk - 6u);
+        const uint gc = g_at + 16u * c + col;
+        float sc = wy2_Bt[gc];
+        if (with_exp) sc *= exp(min(wy2_G[gc], 0.0));
+        const float tv = float(wy2_T_rm[idx]);
+        wy2_T_pl[(blk << 8u) + (row << 4u) + mat_a_place(col)] = bf16_native(tv * sc);
+    }
+}
+
+#define WY2_ROWS_PRODUCT_WITH(acc, left, pair, vector)                                            \
+    for (uint k0 = 0u; k0 < DIM; k0 += 16u) {                                                     \
+        MatB mb;                                                                                  \
+        uint b_idx = (16u * wy_cb + c0) * qk_stride + k0 + r0;                                    \
+        MAT_B_OF_PAIRS(mb, pair(k_rows, b_idx), pair(k_rows, b_idx + qk_stride),                  \
+                       pair(k_rows, b_idx + 2u * qk_stride), pair(k_rows, b_idx + 3u * qk_stride))\
+        for (uint i = 0u; i < WY2_RB; ++i) {                                                      \
+            MatA ma;                                                                              \
+            uint a_at = (16u * (wy_rb0 + i) + r0) * qk_stride + k0 + 8u * ahalf;                  \
+            MAT_A_OF_ROWS(ma, vector(left, a_at), vector(left, a_at + qk_stride), odd16)          \
+            acc[i] = coopMatMulAdd(ma, mb, acc[i]);                                               \
+        }                                                                                         \
+    }
+#define WY2_ROWS_PRODUCT(acc, left)                                                               \
+    for (uint i = 0u; i < WY2_RB; ++i) acc[i] = MatC(0.0);                                        \
+    if (wide) {                                                                                   \
+        WY2_ROWS_PRODUCT_WITH(acc, left, MAT_PAIR, MAT_VECTOR)                                    \
+    } else {                                                                                      \
+        WY2_ROWS_PRODUCT_WITH(acc, left, MAT_PAIR_UNALIGNED, MAT_VECTOR_UNALIGNED)                \
+    }
+
+#define WY2_STORE_P(qkp, g_at, h)                                                                 \
+    for (uint i = 0u; i < WY2_RB; ++i) {                                                          \
+        for (uint rh = 0u; rh < 2u; ++rh) {                                                       \
+            uint r = 16u * (wy_rb0 + i) + r0 + rh, j0 = 16u * wy_cb + c0;                         \
+            float g_r = wy2_G[(g_at) + r];                                                        \
+            vec4 pv;                                                                              \
+            [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {                                        \
+                uint col = j0 + cj;                                                               \
+                float dec = col < r ? exp(min(g_r - wy2_G[(g_at) + col], 0.0))                    \
+                                    : (col == r ? 1.0 : 0.0);                                     \
+                pv[cj] = col <= r ? (qkp[i][4u * rh + cj] * dec) : 0.0;                           \
+            }                                                                                     \
+            BF16x4(arg(8) + 2u * ((uint64_t(t0 + r) * H + (h)) * C + j0)).v[0] = bf16(pv);        \
+        }                                                                                         \
+    }
+
+// Lower-triangular T * right: skips k0 > 16*i (only 10 of 16 blocks, -37.5% work).
+#define WY2_T_PRODUCT_TRIL_WITH(right, right_stride, half)                                        \
+    for (uint kb = 0u; kb < 4u; ++kb) {                                                           \
+        MatB mb;                                                                                  \
+        uint b_at = (16u * kb + r0) * (right_stride) + 16u * cb + c0;                             \
+        MAT_B_OF_ROWS(mb, half(right, b_at), half(right, b_at + (right_stride)))                  \
+        for (uint i = kb; i < 4u; ++i) {                                                          \
+            MatA ma;                                                                              \
+            MAT_LOAD_A_PLACED(ma, wy2_T_pl, WY_BLK(i, kb) * 256u, 16u)                            \
+            acc[i] = coopMatMulAdd(ma, mb, acc[i]);                                               \
+        }                                                                                         \
+    }
+#define WY2_T_PRODUCT_TRIL(right, right_stride, dest)                                             \
+    for (uint cb = sg; cb < DIM / 16u; cb += WY2_SG) {                                            \
+        MatC acc[4];                                                                              \
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) acc[i] = MatC(0.0);                             \
+        if (wide) {                                                                               \
+            WY2_T_PRODUCT_TRIL_WITH(right, right_stride, MAT_HALF)                                \
+        } else {                                                                                  \
+            WY2_T_PRODUCT_TRIL_WITH(right, right_stride, MAT_HALF_UNALIGNED)                      \
+        }                                                                                         \
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)                                                 \
+            GDN_STORE_BF16_V2(acc[i], dest, 16u * i * wu_stride + 16u * cb, wu_stride)            \
+    }
+
+void wy2_solve_head(uint g_at, uint sg, uint r0, uint c0) {
+    // Wave 0: all 4 diagonal 16x16 blocks inverted in parallel (6 matmuls each).
+    if (sg < 4u) {
+        MatC a_c = wy2_load_a_c(sg, sg, g_at, r0, c0);
+        MatC t_c = gdn_v2_neumann_inv16_c(a_c, r0, c0);
+        wy2_store_t_rm(sg, sg, t_c, r0, c0);
+    }
+    barrier();
+
+    // Wave 1: super-subdiagonal blocks (1,0), (2,1), (3,2) in parallel.
+    if (sg < 3u) {
+        const uint b = sg + 1u, c = sg;
+        MatA a_bc = gdn_v2_matc_to_mata(wy2_load_a_c(b, c, g_at, r0, c0));
+        MatB t_cc;
+        MAT_LOAD_B_ROWS(t_cc, wy2_T_rm, WY_BLK(c, c) * 256u, 16u);
+        MatC acc = MatC(0.0);
+        acc = coopMatMulAdd(a_bc, t_cc, acc);
+        wy2_finish_offdiag(b, c, acc, r0, c0);
+    }
+    barrier();
+
+    // Wave 2: distance-2 blocks (2,0), (3,1) in parallel.
+    if (sg < 2u) {
+        const uint b = sg + 2u, c = sg;
+        MatC acc = MatC(0.0);
+        [[unroll]] for (uint m = 0u; m < 2u; ++m) {
+            MatA a_bm = gdn_v2_matc_to_mata(wy2_load_a_c(b, c + m, g_at, r0, c0));
+            MatB t_mc;
+            MAT_LOAD_B_ROWS(t_mc, wy2_T_rm, WY_BLK(c + m, c) * 256u, 16u);
+            acc = coopMatMulAdd(a_bm, t_mc, acc);
+        }
+        wy2_finish_offdiag(b, c, acc, r0, c0);
+    }
+    barrier();
+
+    // Wave 3: corner block (3,0).
+    if (sg == 0u) {
+        MatC acc = MatC(0.0);
+        [[unroll]] for (uint m = 0u; m < 3u; ++m) {
+            MatA a_3m = gdn_v2_matc_to_mata(wy2_load_a_c(3u, m, g_at, r0, c0));
+            MatB t_m0;
+            MAT_LOAD_B_ROWS(t_m0, wy2_T_rm, WY_BLK(m, 0u) * 256u, 16u);
+            acc = coopMatMulAdd(a_3m, t_m0, acc);
+        }
+        wy2_finish_offdiag(3u, 0u, acc, r0, c0);
+    }
+    barrier();
+}
+
+#ifdef GDN_WY_TW
+// Store lower-triangular 64x64 BF16 T_w contiguously into chunk.w at
+// ((t0 / 64) * H + h) * 4096 (half the size and DRAM traffic of W [64, 128]).
+void wy2_store_tw_global(uint64_t tw_addr, uint g_at, uint tid, bool wide_out) {
+    const uint n_vec = (64u * 64u) / 4u;  // 1024 vec4s
+    for (uint vi = tid; vi < n_vec; vi += WY2_SG * 32u) {
+        const uint elem = vi << 2u;
+        const uint row = elem >> 6u;
+        const uint col = elem & 63u;
+        const uint br = row >> 4u, bc = col >> 4u;
+        vec4 v = vec4(0.0);
+        if (br >= bc) {
+            const uint base = WY_BLK(br, bc) * 256u + ((row & 15u) << 4u) + (col & 15u);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint gc = g_at + col + j;
+                const float sc = wy2_Bt[gc] * exp(min(wy2_G[gc], 0.0));
+                v[j] = float(wy2_T_rm[base + j]) * sc;
+            }
+        }
+        if (wide_out) {
+            MAT_STORE_HALF(tw_addr, elem, v);
+        } else {
+            MAT_STORE_HALF_UNALIGNED(tw_addr, elem, v);
+        }
+    }
+}
+#endif
+
+void main() {
+    const uint C = GDN_V2_C;
+    const uint M = arg_u32(10), H = arg_u32(11), vpk = arg_u32(12);
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint r0 = mat_lane_row(), c0 = mat_lane_col();
+    const uint ahalf = mat_a_half(), odd16 = 16u * mat_a_odd();
+    const uint t0 = threadgroup_position_in_grid.x * C;
+    if (t0 >= M) return;
+    const uint hk = threadgroup_position_in_grid.y;
+    const uint HK = H / vpk;
+    const uint CW = (2u * HK + H) * DIM;
+    const uint qk_stride = GDN_QK_STRIDE, wu_stride = H * DIM;
+    const uint64_t q_rows = arg(1) + 2u * (uint64_t(t0) * qk_stride + hk * DIM);
+    const uint64_t k_rows = q_rows + 2u * (HK * DIM);
+    const bool wide = ((arg(0) | arg(1)) & 3u) == 0u;
+    const bool wide_out = ((arg(6) | arg(7)) & 3u) == 0u;
+#ifdef KERNEL_gdn_chunk_wy3_nm
+    const uint wy_cb = sg & 3u, wy_rb0 = (sg >> 2u) * WY2_RB;
+    const uint v = tid / C, c = tid % C;
+    {
+        float lg = 0.0, bt = 0.0;
+        if (v < vpk) {
+            uint64_t r = uint64_t(t0 + c) * H;
+            uint h = GDN_VHEAD(hk, v);
+            WY2_GATES(lg, bt, r, h)
+        }
+        float pre = subgroupInclusiveAdd(lg);
+        if ((sg & 1u) == 0u && lane == 31u && v < 3u) wy2_g_total[v] = pre;
+        if (v < 3u) wy2_Bt[v * C + c] = bt;
+        barrier();
+        if (v < 3u) wy2_G[v * C + c] = pre + ((sg & 1u) != 0u ? wy2_g_total[v] : 0.0);
+    }
+    barrier();
+    {
+        MatC qkp[WY2_RB];
+        WY2_ROWS_PRODUCT(qkp, q_rows)
+        for (uint vv = 0u; vv < vpk; ++vv) {
+            WY2_STORE_P(qkp, vv * C, GDN_VHEAD(hk, vv))
+        }
+    }
+    {
+        MatC kk[WY2_RB];
+        WY2_ROWS_PRODUCT(kk, k_rows)
+        for (uint i = 0u; i < WY2_RB; ++i) {
+            const uint b = wy_rb0 + i, col_b = wy_cb;
+            if (b >= col_b) {
+                const uint base = WY_BLK(b, col_b) * 256u;
+                [[unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+                    const uint row = r0 + rh;
+                    [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+                        wy2_kk[base + row * 16u + c0 + cj] = kk[i][4u * rh + cj];
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+    for (uint vv = 0u; vv < vpk; ++vv) {
+        const uint h = GDN_VHEAD(hk, vv);
+        const uint g_at = vv * C;
+        wy2_solve_head(g_at, sg, r0, c0);
+        wy2_fill_placed(g_at, false, tid);
+        barrier();
+        WY2_T_PRODUCT_TRIL(arg(0) + 2u * (uint64_t(t0) * CW + (2u * HK + h) * DIM), CW,
+                           arg(7) + 2u * ((uint64_t(t0) * H + h) * DIM))
+#ifdef GDN_WY_TW
+        wy2_store_tw_global(
+            arg(6) + 2u * ((uint64_t(t0 / C) * H + h) * (C * C)),
+            g_at, tid, wide_out);
+#else
+        barrier();
+        wy2_fill_placed(g_at, true, tid);
+        barrier();
+        WY2_T_PRODUCT_TRIL(k_rows, qk_stride, arg(6) + 2u * ((uint64_t(t0) * H + h) * DIM))
+#endif
+        if (tid < C) F32(arg(9) + 4u * (uint64_t(t0 + tid) * H)).v[h] = wy2_G[g_at + tid];
+        barrier();
+    }
+#else
+    const uint wy_cb = sg, wy_rb0 = 0u;
+    MatC kk[WY2_RB];
+    WY2_ROWS_PRODUCT(kk, k_rows)
+    for (uint i = 0u; i < WY2_RB; ++i) {
+        const uint b = wy_rb0 + i, col_b = wy_cb;
+        if (b >= col_b) {
+            const uint base = WY_BLK(b, col_b) * 256u;
+            [[unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+                const uint row = r0 + rh;
+                [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+                    wy2_kk[base + row * 16u + c0 + cj] = kk[i][4u * rh + cj];
+                }
+            }
+        }
+    }
+    for (uint v = 0u; v < vpk; ++v) {
+        const uint h = hk * vpk + v;
+        {
+            float lg = 0.0, bt = 0.0;
+            if (tid < C) {
+                uint64_t r = uint64_t(t0 + tid) * H;
+                WY2_GATES(lg, bt, r, h)
+            }
+            float pre = subgroupInclusiveAdd(lg);
+            if (sg == 0u && lane == 31u) wy2_g_total[0] = pre;
+            if (tid < C) wy2_Bt[tid] = bt;
+            barrier();
+            if (tid < C) wy2_G[tid] = pre + (sg == 1u ? wy2_g_total[0] : 0.0);
+        }
+        barrier();
+        {
+            MatC qkp[WY2_RB];
+            WY2_ROWS_PRODUCT(qkp, q_rows)
+            WY2_STORE_P(qkp, 0u, h)
+        }
+        wy2_solve_head(0u, sg, r0, c0);
+        wy2_fill_placed(0u, false, tid);
+        barrier();
+        WY2_T_PRODUCT_TRIL(arg(0) + 2u * (uint64_t(t0) * CW + (2u * HK + h) * DIM), CW,
+                           arg(7) + 2u * ((uint64_t(t0) * H + h) * DIM))
+#ifdef GDN_WY_TW
+        wy2_store_tw_global(
+            arg(6) + 2u * ((uint64_t(t0 / C) * H + h) * (C * C)),
+            0u, tid, wide_out);
+#else
+        barrier();
+        wy2_fill_placed(0u, true, tid);
+        barrier();
+        WY2_T_PRODUCT_TRIL(k_rows, qk_stride, arg(6) + 2u * ((uint64_t(t0) * H + h) * DIM))
+#endif
+        if (tid < C) F32(arg(9) + 4u * (uint64_t(t0 + tid) * H)).v[h] = wy2_G[tid];
+        barrier();
+    }
+#endif
+}
+#endif
+
+#if defined(KERNEL_gdn_chunk_scan_v2) || defined(KERNEL_gdn_chunk_scan_tw)
+// Double-buffered state halves barrier overhead in v2 (3 -> 2 barriers/chunk)
+// and overlaps the state store with O = Q*Sb + P*Ut.
+shared bfloat16_t scan2_Sb[2][DIM * GDN_V2_NB];       // 8 KiB
+shared bfloat16_t scan2_Ut[GDN_V2_C * GDN_V2_NB];     // 2 KiB
+shared bfloat16_t scan2_Ut2[GDN_V2_C * GDN_V2_NB];    // 2 KiB
+#ifdef KERNEL_gdn_chunk_scan_tw
+shared bfloat16_t scan2_KS[GDN_V2_C * GDN_V2_NB];     // 2 KiB
+#endif
+
+#define SCAN2_ROW_PRODUCT(acc, rows, stride, depth, right)                                        \
+    for (uint k0 = 0u; k0 < (depth); k0 += 16u) {                                                 \
+        MatA ma;                                                                                  \
+        MatB mb;                                                                                  \
+        MAT_LOAD_A(ma, BF16(rows).v, k0, stride);                                                 \
+        MAT_LOAD_B_ROWS(mb, right, k0 * NB, NB);                                                  \
+        acc = coopMatMulAdd(ma, mb, acc);                                                         \
+    }
+
+void main() {
+    const uint C = GDN_V2_C, NB = GDN_V2_NB;
+    const uint M = arg_u32(7), H = arg_u32(8), vpk = arg_u32(9);
+    const uint h = threadgroup_position_in_grid.y;
+    const uint HK = H / vpk, hk = GDN_KHEAD(h);
+    const uint col0 = threadgroup_position_in_grid.x * NB;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row0 = 16u * sg, srow0 = 32u * sg;
+    const uint qk_stride = GDN_QK_STRIDE, wu_stride = H * DIM, p_stride = H * C;
+
+#ifdef GDN_Q36
+    F32 st = F32(arg(5) + 4u * (uint64_t(h) * (DIM * DIM) + uint64_t(col0) * DIM));
+#define GDN2_STATE_LAYOUT gl_CooperativeMatrixLayoutColumnMajor
+#define GDN2_STATE_AT(i) (srow0 + 16u * (i))
+#else
+    F32 st = F32(arg(5) + 4u * (uint64_t(h) * (DIM * DIM) + col0));
+#define GDN2_STATE_LAYOUT gl_CooperativeMatrixLayoutRowMajor
+#define GDN2_STATE_AT(i) ((srow0 + 16u * (i)) * DIM)
+#endif
+    MatC S[2];
+    uint sb_cur = 0u;
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        coopMatLoad(S[i], st.v, GDN2_STATE_AT(i), DIM, GDN2_STATE_LAYOUT);
+        MAT_STORE_BF16_NATIVE(S[i], scan2_Sb[0], (srow0 + 16u * i) * NB, NB)
+    }
+    barrier();
+
+    for (uint t0 = 0u; t0 < M; t0 += C) {
+        const uint sb_next = sb_cur ^ 1u;
+        F32 gc = F32(arg(4) + 4u * (uint64_t(t0) * H + h));
+        const float gC = gc.v[(C - 1u) * H];
+        const uint64_t q_chunk = arg(0) + 2u * (uint64_t(t0) * qk_stride + hk * DIM);
+        const uint64_t k_chunk = q_chunk + 2u * (HK * DIM);
+        const uint64_t head_rows = uint64_t(t0 + row0) * H + h;
+
+#ifdef KERNEL_gdn_chunk_scan_tw
+        // Reordered WS: KS = K * S_0, then lower-triangular WS = T_w * KS.
+        MatC ks = MatC(0.0);
+        SCAN2_ROW_PRODUCT(ks, k_chunk + 2u * (uint64_t(row0) * qk_stride), qk_stride, DIM, scan2_Sb[sb_cur])
+        MAT_STORE_BF16_NATIVE(ks, scan2_KS, row0 * NB, NB)
+        barrier();
+
+        MatC acc = MatC(0.0);
+        const uint64_t tw_addr = arg(1) + 2u * ((uint64_t(t0 / C) * H + h) * (C * C) + uint64_t(row0) * C);
+        SCAN2_ROW_PRODUCT(acc, tw_addr, C, row0 + 16u, scan2_KS)
+#else
+        MatC acc = MatC(0.0);
+        SCAN2_ROW_PRODUCT(acc, arg(1) + 2u * (head_rows * DIM), wu_stride, DIM, scan2_Sb[sb_cur])
+#endif
+        {
+            MatCb_v2 ut, ut2;
+            [[unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+                uint r = row0 + mat_row(4u * rh);
+                vec4 uv = vec4(BF16x4(arg(2) + 2u * ((uint64_t(t0 + r) * H + h) * DIM + col0 + mat_col(0u))).v[0]);
+                float to_end = exp(min(gC - gc.v[r * H], 0.0));
+                [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) {
+                    float d = uv[cj] - acc[4u * rh + cj];
+                    ut[4u * rh + cj] = bf16_native(d);
+                    ut2[4u * rh + cj] = bf16_native(d * to_end);
+                }
+            }
+            coopMatStore(ut, scan2_Ut, row0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(ut2, scan2_Ut2, row0 * NB, NB, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        // S = exp(G_C) * S_0 + K^T * ut2, stored straight to scan2_Sb[sb_next]
+        // while scan2_Sb[sb_cur] remains untouched for O = Q * S_0 + P * ut.
+        {
+            float gamma = exp(min(gC, 0.0));
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) S[i][e] *= gamma;
+            }
+            for (uint k0 = 0u; k0 < C; k0 += 16u) {
+                MatB mb;
+                MAT_LOAD_B_ROWS(mb, scan2_Ut2, k0 * NB, NB);
+                [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                    MatA ma;
+                    coopMatLoad(ma, BF16(k_chunk + 2u * (uint64_t(k0) * qk_stride)).v,
+                                srow0 + 16u * i, qk_stride, gl_CooperativeMatrixLayoutColumnMajor);
+                    S[i] = coopMatMulAdd(ma, mb, S[i]);
+                }
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                MAT_STORE_BF16_NATIVE(S[i], scan2_Sb[sb_next], (srow0 + 16u * i) * NB, NB)
+            }
+        }
+
+        // o = exp(G_t) * q_t * S_0 + lower-triangular P * ut (-37.5% P work).
+        acc = MatC(0.0);
+        SCAN2_ROW_PRODUCT(acc, q_chunk + 2u * (uint64_t(row0) * qk_stride), qk_stride, DIM, scan2_Sb[sb_cur])
+        [[unroll]] for (uint rh = 0u; rh < 2u; ++rh) {
+            float to_row = exp(min(gc.v[(row0 + mat_row(4u * rh)) * H], 0.0));
+            [[unroll]] for (uint cj = 0u; cj < 4u; ++cj) acc[4u * rh + cj] *= to_row;
+        }
+        SCAN2_ROW_PRODUCT(acc, arg(3) + 2u * (head_rows * C), p_stride, row0 + 16u, scan2_Ut)
+#ifdef GDN_Q36
+        coopMatStore(acc, F32(arg(6) + 4u * (head_rows * DIM)).v, col0, wu_stride,
+                     gl_CooperativeMatrixLayoutRowMajor);
+#else
+        MAT_STORE_BF16_NATIVE(acc, BF16(arg(6) + 2u * (head_rows * DIM)).v, col0, wu_stride)
+#endif
+        barrier();
+        sb_cur = sb_next;
+    }
+
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        coopMatStore(S[i], st.v, GDN2_STATE_AT(i), DIM, GDN2_STATE_LAYOUT);
+    }
 }
 #endif

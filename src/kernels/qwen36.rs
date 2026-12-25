@@ -226,6 +226,15 @@ pub fn gdn(
     let chunk = chunk.filter(|_| {
         rows && snap.is_none() && m >= GDN_CHUNK_MIN_ROWS && ctx.matrix_units()
     });
+    static Q36_SCAN_MODE: std::sync::OnceLock<Option<String>> =
+        std::sync::OnceLock::new();
+    let forced_mode =
+        Q36_SCAN_MODE.get_or_init(|| std::env::var("LILY_GDN_SCAN_KERNEL").ok());
+    let (wy_name, scan_name) = match forced_mode.as_deref() {
+        Some("gdn_chunk_2pass") => ("gdn_chunk_wy3_q36", "gdn_chunk_scan_q36"),
+        Some("gdn_chunk_nm") => ("gdn_chunk_wy3_nm_q36", "gdn_chunk_scan_v2_q36"),
+        _ => ("gdn_chunk_wy3_tw_q36", "gdn_chunk_scan_tw_q36"),
+    };
     let m_main = m - m % GDN_CHUNK;
     if let Some(chunk) = chunk {
         for (t, (n, ty)) in [chunk.qkv, chunk.w, chunk.u, chunk.p, chunk.g]
@@ -318,9 +327,9 @@ pub fn gdn(
         )
     };
     if let Some(chunk) = chunk {
-        // Beside the window move: the WY pass.
+        // Beside the window move: the WY pass (4-block masked Neumann by default).
         let vpk = h / k_heads;
-        let wy = ctx.pipeline("gdn_chunk_wy3_q36", SOURCE, MslVersion::V3_1)?;
+        let wy = ctx.pipeline(wy_name, SOURCE, MslVersion::V3_1)?;
         ensure!(
             vpk <= 3,
             "the chunked WY pass takes up to 3 value heads a key head, not {vpk}"
@@ -346,7 +355,7 @@ pub fn gdn(
             },
         )?;
         pass.memory_barrier()?;
-        let scan = ctx.pipeline("gdn_chunk_scan_q36", SOURCE, MslVersion::V3_1)?;
+        let scan = ctx.pipeline(scan_name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &scan,
             &[

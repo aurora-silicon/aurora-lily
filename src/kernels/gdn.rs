@@ -698,6 +698,9 @@ pub struct GdnRegscanStaging<'a> {
 
 /// Tokens per chunk of the chunked prefill scan (`GDN_CHUNK` in gdn.metal).
 pub const GDN_CHUNK: usize = 64;
+/// Tokens per chunk of the fused single-pass cooperative-matrix scan.
+#[cfg(target_os = "linux")]
+pub const GDN_FUSED_CHUNK: usize = 16;
 /// State columns per `gdn_chunk_scan` threadgroup (`GDN_CHUNK_NB`).
 pub const GDN_CHUNK_NB: usize = 16;
 /// Rows from which a prefill takes the chunked scan; shorter batches (the
@@ -918,8 +921,21 @@ fn serial_scan(_ctx: &MetalContext, _rows: usize) -> &'static str {
     GDN_SCAN_KERNEL
 }
 
-/// The name that selects the chunked scan (`gdn_chunk_wy` + `gdn_chunk_scan`).
+/// The name that selects the default chunked scan (C=64 4-block masked
+/// Neumann + reordered WS on Linux Vulkan with matrix units; legacy 2-pass
+/// otherwise).
 pub const GDN_CHUNK_SCAN: &str = "gdn_chunk";
+/// The legacy 2-pass C=64 chunked scan (`gdn_chunk_wy` + `gdn_chunk_scan`),
+/// kept for interleaved A/B comparisons.
+pub const GDN_CHUNK_2PASS: &str = "gdn_chunk_2pass";
+/// C=64 4-block masked Neumann WY + upper-triangle skip + double-buffered scan.
+pub const GDN_CHUNK_NM: &str = "gdn_chunk_nm";
+/// C=64 4-block masked Neumann WY + reordered WS (`T_w * (K * S_0)`).
+pub const GDN_CHUNK_TW: &str = "gdn_chunk_tw";
+
+fn is_chunk_scan_name(name: &str) -> bool {
+    matches!(name, GDN_CHUNK_SCAN | GDN_CHUNK_2PASS | GDN_CHUNK_NM | GDN_CHUNK_TW)
+}
 
 /// [`gdn_prefill_mid`] through the scan kernel given by name (the shipped
 /// scan takes four value columns per simdgroup; `_c1` / `_c2` are the
@@ -981,17 +997,24 @@ pub fn gdn_prefill_scan_named(
         "beta must be F32 [M, H]"
     );
 
-    if scan_name == GDN_CHUNK_SCAN {
+    if is_chunk_scan_name(scan_name) {
         ensure!(mid.is_none(), "the chunked scan records no mid states");
         let chunk = staging.chunk.as_ref().ok_or_else(|| {
             anyhow::anyhow!("the chunked scan needs its chunk staging")
         })?;
+        #[cfg(target_os = "linux")]
+        let variant: &'static str = match scan_name {
+            GDN_CHUNK_2PASS => GDN_CHUNK_2PASS,
+            GDN_CHUNK_NM => GDN_CHUNK_NM,
+            _ => GDN_CHUNK_TW,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let variant: &'static str = GDN_CHUNK_2PASS;
         // Whole chunks through the tensor kernels; a ragged tail continues
-        // from their state through the token-serial scan (its kernels read
-        // whole chunks of rows, see gdn.metal).
+        // from their state through the token-serial scan.
         let m_main = m - m % GDN_CHUNK;
         if m_main == m {
-            return gdn_prefill_chunked(
+            return gdn_prefill_chunked_with(
                 ctx,
                 pass,
                 qkv,
@@ -1005,6 +1028,7 @@ pub fn gdn_prefill_scan_named(
                 out,
                 scale,
                 num_k_heads,
+                variant,
             );
         }
         let rows = |t: &Tensor, start: usize, len: usize| -> Result<Tensor> {
@@ -1025,7 +1049,7 @@ pub fn gdn_prefill_scan_named(
                     g: &rows(chunk.g, 0, m_main)?,
                 }),
             };
-            gdn_prefill_chunked(
+            gdn_prefill_chunked_with(
                 ctx,
                 pass,
                 &rows(qkv, 0, m_main)?,
@@ -1039,6 +1063,7 @@ pub fn gdn_prefill_scan_named(
                 &rows(out, 0, m_main)?,
                 scale,
                 num_k_heads,
+                variant,
             )?;
             pass.level_barrier(&[state])?;
         }
@@ -1150,11 +1175,11 @@ pub fn gdn_prefill_scan_named(
     )
 }
 
-/// The chunked scan: `gdn_chunk_wy` over every (chunk, key head), then
-/// `gdn_chunk_scan` over every (column block, value head) walking the
-/// chunks in order. Same operands, state and output as the serial scan.
+/// The chunked scan: `gdn_chunk_wy{,3}{,_nm,_tw}` over every (chunk, key
+/// head), then `gdn_chunk_scan{,_v2,_tw}` over every (column block, value
+/// head) walking the chunks in order.
 #[allow(clippy::too_many_arguments)]
-fn gdn_prefill_chunked(
+fn gdn_prefill_chunked_with(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     qkv: &Tensor,
@@ -1168,6 +1193,7 @@ fn gdn_prefill_chunked(
     out: &Tensor,
     scale: f32,
     num_k_heads: usize,
+    variant: &'static str,
 ) -> Result<()> {
     let num_heads = a_log.numel();
     let dim = GDN_HEAD_DIM;
@@ -1197,10 +1223,29 @@ fn gdn_prefill_chunked(
     );
     gdn_qk_l2norm(ctx, pass, qkv, staging.qk_norm, scale, num_k_heads, num_heads)?;
     pass.level_barrier(&[staging.qk_norm])?;
-    // The three-heads-at-once pass covers up to three value heads per key
-    // head; wider grouping takes the per-head pass.
-    let (wy_name, wy_threads) =
-        if vpk <= 3 { ("gdn_chunk_wy3", 256) } else { ("gdn_chunk_wy", 128) };
+    let (wy_name, wy_threads, scan_name) = match variant {
+        GDN_CHUNK_TW => {
+            if vpk <= 3 {
+                ("gdn_chunk_wy3_tw", 256, "gdn_chunk_scan_tw")
+            } else {
+                ("gdn_chunk_wy_tw", 128, "gdn_chunk_scan_tw")
+            }
+        }
+        GDN_CHUNK_NM => {
+            if vpk <= 3 {
+                ("gdn_chunk_wy3_nm", 256, "gdn_chunk_scan_v2")
+            } else {
+                ("gdn_chunk_wy_nm", 128, "gdn_chunk_scan_v2")
+            }
+        }
+        _ => {
+            if vpk <= 3 {
+                ("gdn_chunk_wy3", 256, "gdn_chunk_scan")
+            } else {
+                ("gdn_chunk_wy", 128, "gdn_chunk_scan")
+            }
+        }
+    };
     let wy = ctx.pipeline(wy_name, SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &wy,
@@ -1223,7 +1268,7 @@ fn gdn_prefill_chunked(
         },
     )?;
     pass.level_barrier(&[chunk.w, chunk.u, chunk.p, chunk.g])?;
-    let scan = ctx.pipeline("gdn_chunk_scan", SOURCE, MslVersion::V4_0)?;
+    let scan = ctx.pipeline(scan_name, SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &scan,
         &[
