@@ -84,12 +84,15 @@ struct Cli {
 
     /// Element format of the attention K/V caches: `q8` (the default on Qwen
     /// and non-matrix-unit Inkling 2: int8 with one f16 scale per 32 values,
-    /// llama.cpp's q8_0), `nvfp4` (block-16 packed E2M1 codes with one E4M3
-    /// scale byte per 16 values, ~1.9x smaller than q8, matching Qwen4's native
-    /// QAT KV format; unsupported on Inkling 2), or `bf16` (F16 on Inkling 2;
-    /// not with the Qwen expert cache). Each format keeps its own disk tier
-    /// directory, each with the full `--disk-cache-bytes`. The `LILY_KV_CACHE`
-    /// environment variable overrides this flag.
+    /// llama.cpp's q8_0), `q4` (affine 4-bit unsigned codes with f16 scale +
+    /// min per 32 values, `q4_gs32`: 0.625 B/val, 1.7x smaller than q8, 3.2x
+    /// smaller than bf16; unsupported on Inkling 2), `nvfp4` (block-16 packed
+    /// E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller than
+    /// q8, matching Qwen4's native QAT KV format; unsupported on Inkling 2),
+    /// or `bf16` (F16 on Inkling 2; not with the Qwen expert cache). Each
+    /// format keeps its own disk tier directory, each with the full
+    /// `--disk-cache-bytes`. The `LILY_KV_CACHE` environment variable
+    /// overrides this flag.
     #[arg(long)]
     kv_cache: Option<lily::kernels::attention::KvFormat>,
 
@@ -786,8 +789,11 @@ mod tests {
         ])
         .expect("parse");
         assert_eq!((cli.kv_cache, cli.max_batch), (Some(KvFormat::Bf16), Some(1)));
+        let q4 =
+            Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "q4"]).unwrap();
+        assert_eq!(q4.kv_cache, Some(KvFormat::Q4));
         assert!(
-            Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "q4"]).is_err()
+            Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "q2"]).is_err()
         );
         let nvfp4 = Cli::try_parse_from([
             "lily",

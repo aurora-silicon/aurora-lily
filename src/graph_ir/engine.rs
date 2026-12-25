@@ -110,11 +110,7 @@ fn qwen35_served_id(name: &str) -> &'static str {
         }
     }
     let id = id.trim_end_matches('-');
-    if id.is_empty() {
-        "qwen3.5"
-    } else {
-        Box::leak(id.to_string().into_boxed_str())
-    }
+    if id.is_empty() { "qwen3.5" } else { Box::leak(id.to_string().into_boxed_str()) }
 }
 
 fn visit_kv_cache_rows(
@@ -144,13 +140,8 @@ fn generic_snapshot_bytes(
     let mut gdn_count = 0usize;
     let mut gdn_shape: Option<(usize, usize)> = None;
     for plan in plans {
-        if let LayerStatePlan::Gdn {
-            qkv_dim,
-            conv_kernel,
-            v_heads,
-            head_dim,
-            ..
-        } = *plan
+        if let LayerStatePlan::Gdn { qkv_dim, conv_kernel, v_heads, head_dim, .. } =
+            *plan
         {
             if use_int8 {
                 let rows = v_heads
@@ -178,9 +169,8 @@ fn generic_snapshot_bytes(
                 .checked_mul(conv_kernel.saturating_sub(1).max(1) as u64)
                 .and_then(|n| n.checked_mul(DType::F32.size() as u64))
                 .context("GDN conv snapshot size overflow")?;
-            total = total
-                .checked_add(conv_bytes)
-                .context("GDN snapshot size overflow")?;
+            total =
+                total.checked_add(conv_bytes).context("GDN snapshot size overflow")?;
             if head_dim == crate::kernels::gdn::GDN_HEAD_DIM && conv_kernel == 4 {
                 let bf16_bytes = (qkv_dim as u64)
                     .checked_mul(3)
@@ -206,9 +196,7 @@ fn generic_snapshot_bytes(
         let codes_bytes = (gdn_count as u64)
             .checked_mul(state_codec::state_codec_layer_bytes(rows, cols) as u64)
             .context("GDN state codec snapshot size overflow")?;
-        total = total
-            .checked_add(codes_bytes)
-            .context("GDN snapshot size overflow")?;
+        total = total.checked_add(codes_bytes).context("GDN snapshot size overflow")?;
     }
     Ok(total)
 }
@@ -304,9 +292,13 @@ macro_rules! dispatch_state {
 macro_rules! map_state_to_snapshot {
     ($self:expr, |$s:ident| $body:expr) => {
         match $self {
-            GraphStateInner::Generic($s) => GraphSnapshotInner::Generic(Box::new($body)),
+            GraphStateInner::Generic($s) => {
+                GraphSnapshotInner::Generic(Box::new($body))
+            }
             GraphStateInner::Gemma4($s) => GraphSnapshotInner::Gemma4(Box::new($body)),
-            GraphStateInner::Glimmer($s) => GraphSnapshotInner::Glimmer(Box::new($body)),
+            GraphStateInner::Glimmer($s) => {
+                GraphSnapshotInner::Glimmer(Box::new($body))
+            }
             GraphStateInner::Glm53($s) => GraphSnapshotInner::Glm53(Box::new($body)),
             GraphStateInner::Ds4($s) => GraphSnapshotInner::Ds4(Box::new($body)),
             GraphStateInner::Qwen4Exp($s) => {
@@ -1107,7 +1099,7 @@ impl MemoryPolicy for GraphModel {
             generic: |graph| graph
                 .kv_shapes
                 .iter()
-                .map(|&(kvh, hd)| 2 * kvh * hd * DType::BF16.size())
+                .map(|&(kvh, hd)| 2 * kvh * graph.kv_format.row_bytes(hd))
                 .sum(),
             other: |exec| exec.bytes_per_token()
         )
@@ -1115,6 +1107,7 @@ impl MemoryPolicy for GraphModel {
 
     fn kv_format(&self) -> KvFormat {
         match &self.backend {
+            GraphBackend::Generic(graph) => graph.kv_format,
             GraphBackend::Qwen4Exp(exec) => exec.kv_format(),
             GraphBackend::Inkling2(exec) => exec.kv_format(),
             _ => KvFormat::Bf16,
@@ -1123,7 +1116,7 @@ impl MemoryPolicy for GraphModel {
 
     fn kv_format_name(&self) -> &'static str {
         match &self.backend {
-            GraphBackend::Generic(_) => KvFormat::Bf16.name(),
+            GraphBackend::Generic(graph) => graph.kv_format.name(),
             GraphBackend::Gemma4(_) => "f16",
             GraphBackend::Glimmer(exec) => exec.kv_format_name(),
             GraphBackend::Glm53(_) => "f16",
@@ -1187,7 +1180,7 @@ impl Persistence for GraphModel {
         match &self.backend {
             GraphBackend::Generic(graph) => graph.persistence_format_for(
                 graph.spec.arch_family.as_str(),
-                KvFormat::Bf16,
+                graph.kv_format,
             ),
             GraphBackend::Gemma4(exec) => exec.persistence_format(),
             GraphBackend::Glimmer(exec) => exec.persistence_format(),
@@ -1819,14 +1812,14 @@ impl GraphModel {
                                 pos0 + chunk_len,
                                 pos0,
                             )?;
-                            let m = spec_state
-                                .mtp_state()
-                                .context("missing MTP state")?;
+                            let m =
+                                spec_state.mtp_state().context("missing MTP state")?;
                             spec_sc
                                 .mtp_hbuf()
                                 .view(0, &[h])?
                                 .write_bytes(m.pending_h.contents())?;
-                            let tok_v = spec_sc.mtp_tokens_buf().view(0, &[chunk_len])?;
+                            let tok_v =
+                                spec_sc.mtp_tokens_buf().view(0, &[chunk_len])?;
                             tok_v.write_bytes(bytemuck::cast_slice(chunk))?;
                             let df_aux = spec_sc
                                 .dflash2_aux_prefill()
@@ -1855,9 +1848,8 @@ impl GraphModel {
                                     ctx, p, spec_state, spec_sc, pos0, chunk_len,
                                 )?;
                             }
-                            let ms = spec_state
-                                .mtp_state()
-                                .context("missing MTP state")?;
+                            let ms =
+                                spec_state.mtp_state().context("missing MTP state")?;
                             graph.encode_mtp_prompt(
                                 ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0,
                                 chunk_len,
@@ -1935,7 +1927,8 @@ impl GraphModel {
                         let df_aux = spec_sc
                             .dflash2_aux_prefill()
                             .map(|t| (t, 0usize, part.len()));
-                        let runs = [SessionRun { state: st, pos: pos0, len: part.len() }];
+                        let runs =
+                            [SessionRun { state: st, pos: pos0, len: part.len() }];
                         let mode = if need_logits {
                             LogitsMode::Last
                         } else {
@@ -2268,9 +2261,8 @@ impl rows::DeviceGraph for GraphModel {
                     mtp_hidden_out,
                 )?;
                 if graph.has_dflash2() {
-                    let p = pass
-                        .as_ref()
-                        .context("GPU batch pass unexpectedly flushed")?;
+                    let p =
+                        pass.as_ref().context("GPU batch pass unexpectedly flushed")?;
                     graph.materialize_dflash2_rows(
                         ctx,
                         p,
@@ -3273,8 +3265,7 @@ impl Scheduling for GraphModel {
                 let input = b.core.batch_tokens.view(0, &[1])?;
                 input.write_bytes(bytemuck::cast_slice(&[token]))?;
                 st.ensure_capacity(ctx, st.position() + 1)?;
-                let p =
-                    exec.encode_decode_pass(ctx, st, b, &input, &b.core.logits)?;
+                let p = exec.encode_decode_pass(ctx, st, b, &input, &b.core.logits)?;
                 sample_f32(
                     ctx,
                     &p,
@@ -3784,11 +3775,7 @@ impl GraphModel {
                     .max_position_embeddings
                     .clamp(1, crate::graph_ir::glimmer_exec::CONTEXT)
             } else {
-                validated
-                    .spec
-                    .dims
-                    .max_position_embeddings
-                    .clamp(1, STD_KERNEL_CONTEXT)
+                validated.spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT)
             };
             return match validated.spec.arch_family.as_str() {
                 crate::gemma4::config::ARCH => {
@@ -3902,6 +3889,7 @@ fn graph_load_options(path: Option<&Path>, options: &LoadOptions) -> GraphLoadOp
         mtp_drafts: options.mtp_drafts,
         source_path: path.map(Path::to_path_buf),
         enable_ane: true,
+        kv_format: options.kv_format,
     }
 }
 
@@ -4057,7 +4045,8 @@ impl LanguageModel for GraphModel {
         let inner = match &self.backend {
             GraphBackend::Generic(graph) => {
                 let plans = graph.state_plans();
-                let mut core = UnifiedState::new(ctx, &plans, cap, self.max_seq, false)?;
+                let mut core =
+                    UnifiedState::new(ctx, &plans, cap, self.max_seq, false)?;
                 core.set_cached_states(graph.cached_states());
                 let spec =
                     GraphSpecState::new_with_capacity(ctx, graph, cap, self.max_seq)?;

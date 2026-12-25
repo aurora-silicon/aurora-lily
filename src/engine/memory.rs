@@ -317,6 +317,8 @@ pub(crate) const BUDGET_FLOOR_BF16_BYTES: usize = 8 << 30;
 /// holds (q8 takes 18 304 bytes a token against 30 784), in 3 GiB less
 /// memory. `--cache-bytes` overrides it either way.
 pub(crate) const BUDGET_FLOOR_Q8_BYTES: usize = 5 << 30;
+/// The same floor with q4 K/V caches: 1.7x smaller K/V than q8.
+pub(crate) const BUDGET_FLOOR_Q4_BYTES: usize = 4 << 30;
 /// The same floor with nvfp4 K/V caches: ~1.9x smaller K/V than q8.
 pub(crate) const BUDGET_FLOOR_NVFP4_BYTES: usize = 4 << 30;
 /// The derived budget's floor for a K/V format.
@@ -324,6 +326,7 @@ pub(crate) fn budget_floor(format: KvFormat) -> usize {
     match format {
         KvFormat::Bf16 => BUDGET_FLOOR_BF16_BYTES,
         KvFormat::Q8 => BUDGET_FLOOR_Q8_BYTES,
+        KvFormat::Q4 => BUDGET_FLOOR_Q4_BYTES,
         KvFormat::Nvfp4 => BUDGET_FLOOR_NVFP4_BYTES,
     }
 }

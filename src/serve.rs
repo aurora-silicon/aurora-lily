@@ -72,6 +72,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::engine::memory::SessionContext;
 use crate::engine::ngram::{BackgroundPreload, NgramStorage};
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
@@ -82,7 +83,6 @@ use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
 use crate::qwen4exp::image::ImageLimits;
-use crate::engine::memory::SessionContext;
 use crate::registry::EmbeddingBackend;
 use crate::thinking::{ThinkingTexts, ThinkingTokens};
 use api::{Defaults, ImagePolicy, Kind, Prepared};
@@ -147,8 +147,8 @@ fn check_memory_options(
     }
     if small_machine {
         ensure!(
-            matches!(kv_format, KvFormat::Q8 | KvFormat::Nvfp4),
-            "--kv-cache bf16: the expert cache (small-machine mode) runs q8 or nvfp4 K/V caches only"
+            matches!(kv_format, KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4),
+            "--kv-cache bf16: the expert cache (small-machine mode) runs q8, q4, or nvfp4 K/V caches only"
         );
         if let Some(n) = max_batch {
             ensure!(

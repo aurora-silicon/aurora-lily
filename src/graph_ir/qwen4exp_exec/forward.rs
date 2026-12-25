@@ -2609,6 +2609,10 @@ impl Qwen4ExpGraphExec {
                             kv_dequant_q8(ctx, pass, k_cache, ks, len)?;
                             kv_dequant_q8(ctx, pass, v_cache, vs, len)?;
                         }
+                        KvFormat::Q4 => {
+                            kv_dequant_q4(ctx, pass, k_cache, ks, len)?;
+                            kv_dequant_q4(ctx, pass, v_cache, vs, len)?;
+                        }
                         KvFormat::Nvfp4 => {
                             kv_dequant_nvfp4(ctx, pass, k_cache, ks, len)?;
                             kv_dequant_nvfp4(ctx, pass, v_cache, vs, len)?;
@@ -2668,6 +2672,20 @@ impl Qwen4ExpGraphExec {
                     match k_cache.kv().format()? {
                         KvFormat::Q8 => {
                             sdpa_rows_split_q8(
+                                ctx,
+                                pass,
+                                q,
+                                k_cache,
+                                v_cache,
+                                out,
+                                pos,
+                                self.attn_scale,
+                                &ps.attn_rows_split,
+                            )?;
+                            return Ok(true);
+                        }
+                        KvFormat::Q4 => {
+                            sdpa_rows_split_q4(
                                 ctx,
                                 pass,
                                 q,
@@ -2864,10 +2882,12 @@ impl Qwen4ExpGraphExec {
                             base,
                             self.attn_scale,
                         )?,
-                        None if k_cache.kv().format()? == KvFormat::Nvfp4
-                            || (!ctx.matrix_units()
-                                && k_cache.scales.is_some()
-                                && !ctx.shader_int8()) =>
+                        None if matches!(
+                            k_cache.kv().format()?,
+                            KvFormat::Nvfp4 | KvFormat::Q4
+                        ) || (!ctx.matrix_units()
+                            && k_cache.scales.is_some()
+                            && !ctx.shader_int8()) =>
                         {
                             qsa::qsa_attention(
                                 ctx,

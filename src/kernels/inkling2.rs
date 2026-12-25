@@ -26,7 +26,7 @@ const SOURCE: &str = "";
 pub fn kv_row_bytes(format: KvFormat, kv_width: usize) -> usize {
     match format {
         KvFormat::Q8 => KvFormat::Q8.row_bytes(kv_width),
-        KvFormat::Bf16 | KvFormat::Nvfp4 => kv_width * DType::F16.size(),
+        KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 => kv_width * DType::F16.size(),
     }
 }
 
@@ -43,8 +43,8 @@ pub fn kv_cache_layout(format: KvFormat, kv_width: usize) -> Result<(DType, usiz
             );
             Ok((DType::I8, kv_row_bytes(KvFormat::Q8, kv_width)))
         }
-        KvFormat::Nvfp4 => {
-            anyhow::bail!("Inkling 2 runs q8 or bf16 K/V caches, not nvfp4")
+        KvFormat::Q4 | KvFormat::Nvfp4 => {
+            anyhow::bail!("Inkling 2 runs q8 or bf16 K/V caches, not {}", format.name())
         }
     }
 }
@@ -115,7 +115,7 @@ fn kv_kernel(name: &'static str, format: KvFormat) -> Result<&'static str> {
             }
             other => anyhow::bail!("{other} has no q8 K/V cache variant"),
         }),
-        KvFormat::Nvfp4 => {
+        KvFormat::Q4 | KvFormat::Nvfp4 => {
             anyhow::bail!("{name} has no {} K/V cache variant", format.name())
         }
     }
@@ -2873,16 +2873,20 @@ pub fn moe_grouped_mu_i8_slotted(
     );
     crate::kernels::ensure_disjoint(x, x_i8, "inkling2 moe_i8 x/x_i8")?;
     crate::kernels::ensure_disjoint(x_i8, mid_i8, "inkling2 moe_i8 x_i8/mid_i8")?;
-    crate::kernels::ensure_disjoint(mid_i8, down_out, "inkling2 moe_i8 mid_i8/down_out")?;
-    crate::kernels::ensure_disjoint(down_out, moe_out, "inkling2 moe_i8 down_out/moe_out")?;
+    crate::kernels::ensure_disjoint(
+        mid_i8,
+        down_out,
+        "inkling2 moe_i8 mid_i8/down_out",
+    )?;
+    crate::kernels::ensure_disjoint(
+        down_out,
+        moe_out,
+        "inkling2 moe_i8 down_out/moe_out",
+    )?;
 
     let r128 = crate::kernels::linear::env_flag_default_on("LILY_I2_MOE_I8_R128")
         && ctx.max_workgroup_invocations() >= 256
-        && crate::kernels::moe_dispatch::select_r128_tile(
-            total_pairs,
-            n_expert,
-            None,
-        );
+        && crate::kernels::moe_dispatch::select_r128_tile(total_pairs, n_expert, None);
     let tile_rows = if r128 { 128 } else { 64 };
     let max_tiles_need = total_pairs
         .div_ceil(tile_rows)
@@ -2928,11 +2932,7 @@ pub fn moe_grouped_mu_i8_slotted(
             256,
         )
     } else {
-        (
-            "inkling2_gemm_moe_gu_situ_i8_q8_0",
-            "inkling2_gemm_moe_down_i8_q8_0",
-            128,
-        )
+        ("inkling2_gemm_moe_gu_situ_i8_q8_0", "inkling2_gemm_moe_down_i8_q8_0", 128)
     };
     let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -3741,12 +3741,9 @@ pub(crate) fn glimmer_attention_tree(
         let base_keys =
             if window != 0 { (pos + rows).min(window) } else { pos + rows }.max(1);
         let (base_chunks, mut chunk_keys) = split_grid(base_keys, 8 * rows);
-        let max_span = if window == 0 {
-            pos + rows
-        } else {
-            (pos + rows).min(window + rows - 1)
-        }
-        .max(1);
+        let max_span =
+            if window == 0 { pos + rows } else { (pos + rows).min(window + rows - 1) }
+                .max(1);
         let chunks = if max_span.div_ceil(chunk_keys) <= ATTN_SPLIT_MAX_CHUNKS {
             max_span.div_ceil(chunk_keys).max(base_chunks)
         } else {

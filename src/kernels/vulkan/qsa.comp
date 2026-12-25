@@ -5,8 +5,10 @@
 // The comments there say why each kernel is as it is; a comment here marks
 // where the port differs.
 #include "common.glsl"
+#include "attention_common.glsl"
 #include "qsa_common.glsl"
 #include "nvfp4_common.glsl"
+#include "q4_common.glsl"
 
 #define TG 256
 #define QSA_SPLIT 256      // largest split (tokens per threadgroup) of the split kernel
@@ -378,7 +380,8 @@ uint qsa_token_at(U32 sel_row, uint nblk, uint ratio, uint tail_start, uint i) {
 }
 
 #if defined(KERNEL_qsa_attn_split_bf16) || defined(KERNEL_qsa_attn_split_q8) || \
-    defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+    defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4) || \
+    defined(KERNEL_qsa_attn_split_q4)
 #ifdef KERNEL_qsa_attn_split_q8q
 #extension GL_EXT_integer_dot_product : require
 #endif
@@ -405,13 +408,13 @@ shared vec4 red;
 shared uint tok[QSA_SPLIT];
 shared uint64_t k_blk_ptr[QSA_SPLIT_BLOCKS];
 shared uint64_t v_blk_ptr[QSA_SPLIT_BLOCKS];
-#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4) || defined(KERNEL_qsa_attn_split_q4)
 shared uint64_t ks_blk_ptr[QSA_SPLIT_BLOCKS];
 shared uint64_t vs_blk_ptr[QSA_SPLIT_BLOCKS];
 #endif
 shared vec4 v_stage[2][(TG / 32) * 64];
 
-#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4) || defined(KERNEL_qsa_attn_split_q4)
 #define QSA_Q8_ARGS 2
 #else
 #define QSA_Q8_ARGS 0
@@ -493,6 +496,18 @@ void main() {
     uint scale_step = D / KV_NVFP4_GROUP;
     uint64_t row_bytes = uint64_t(D / 2u);
     uint64_t scale_bytes = uint64_t(scale_step);
+#elif defined(KERNEL_qsa_attn_split_q4)
+    uint64_t k_head_addr = arg(1) + uint64_t(kh) * max_seq * (D / 2u);
+    uint64_t v_head_addr = arg(2) + uint64_t(kh) * max_seq * (D / 2u);
+    uint64_t ks_head_addr = arg(3) + 4u * uint64_t(kh) * max_seq * (D / KV_Q4_GROUP);
+    uint64_t vs_head_addr = arg(4) + 4u * uint64_t(kh) * max_seq * (D / KV_Q4_GROUP);
+    U32 k_head = U32(k_head_addr);
+    U32 v_head = U32(v_head_addr);
+    U32 ks_head = U32(ks_head_addr);
+    U32 vs_head = U32(vs_head_addr);
+    uint scale_step = D / KV_Q4_GROUP;
+    uint64_t row_bytes = uint64_t(D / 2u);
+    uint64_t scale_bytes = uint64_t(scale_step) * 4u;
 #else
     uint64_t k_head_addr = arg(1) + 2 * uint64_t(kh) * max_seq * D;
     uint64_t v_head_addr = arg(2) + 2 * uint64_t(kh) * max_seq * D;
@@ -526,7 +541,7 @@ void main() {
                 : (tail_start + (i0 - in_blocks));
             k_blk_ptr[tid] = k_head_addr + uint64_t(tok0) * row_bytes;
             v_blk_ptr[tid] = v_head_addr + uint64_t(tok0) * row_bytes;
-#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4)
+#if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q) || defined(KERNEL_qsa_attn_split_nvfp4) || defined(KERNEL_qsa_attn_split_q4)
             ks_blk_ptr[tid] = ks_head_addr + uint64_t(tok0) * scale_bytes;
             vs_blk_ptr[tid] = vs_head_addr + uint64_t(tok0) * scale_bytes;
 #endif
@@ -555,6 +570,9 @@ void main() {
 #else
         vec4 qa[QSA_HPP];
         vec4 qb[QSA_HPP];
+#ifdef KERNEL_qsa_attn_split_q4
+        vec4 q_sum = vec4(0.0);
+#endif
         for (uint h = 0; h < QSA_HPP; ++h) {
             qa[h] = vec4(0.0);
             qb[h] = vec4(0.0);
@@ -562,6 +580,10 @@ void main() {
                 uvec4 qh = U32x4(q + 2 * (hq0 + h0 + h) * D).v[lane];
                 qa[h] = qsa_bf16x4(qh.xy);
                 qb[h] = qsa_bf16x4(qh.zw);
+#ifdef KERNEL_qsa_attn_split_q4
+                q_sum[h] = (qa[h].x + qa[h].y) + (qa[h].z + qa[h].w)
+                         + (qb[h].x + qb[h].y) + (qb[h].z + qb[h].w);
+#endif
             }
         }
 #endif
@@ -579,6 +601,9 @@ void main() {
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
             uint kq[QSA_KB];
             uint ksb[QSA_KB];
+#elif defined(KERNEL_qsa_attn_split_q4)
+            uint kq[QSA_KB];
+            uint ksm[QSA_KB];
 #else
             uvec4 kq[QSA_KB];
 #endif
@@ -596,6 +621,9 @@ void main() {
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
                     kq[j] = U32(k_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
                     ksb[j] = uint(U8(ks_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 1u]);
+#elif defined(KERNEL_qsa_attn_split_q4)
+                    kq[j] = U32(k_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
+                    ksm[j] = U32(ks_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 2u];
 #else
                     kq[j] = U32x4(k_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
 #endif
@@ -609,6 +637,8 @@ void main() {
                     ksc[j] = float(ks_head.v[token * scale_step + lane / 4]);
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
                     ksb[j] = uint(ks_head.v[token * scale_step + (lane >> 1u)]);
+#elif defined(KERNEL_qsa_attn_split_q4)
+                    ksm[j] = ks_head.v[token * scale_step + (lane >> 2u)];
 #endif
                 }
             }
@@ -639,6 +669,15 @@ void main() {
                                               dot(ka, qa[1]) + dot(kb, qb[1]),
                                               dot(ka, qa[2]) + dot(kb, qb[2]),
                                               dot(ka, qa[3]) + dot(kb, qb[3]))) * scale;
+#elif defined(KERNEL_qsa_attn_split_q4)
+                    vec4 ka, kb;
+                    q4_unpack_u32_codes(kq[j], ka, kb);
+                    vec2 sm = unpackHalf2x16(ksm[j]);
+                    vec4 dots = vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                                     dot(ka, qa[1]) + dot(kb, qb[1]),
+                                     dot(ka, qa[2]) + dot(kb, qb[2]),
+                                     dot(ka, qa[3]) + dot(kb, qb[3]));
+                    vec4 s = subgroupAdd(fma(vec4(sm.x), dots, vec4(sm.y) * q_sum)) * scale;
 #else
                     vec4 ka = qsa_bf16x4(kq[j].xy);
                     vec4 kb = qsa_bf16x4(kq[j].zw);
@@ -683,6 +722,9 @@ void main() {
 
         vec4 acc0[QSA_HPP];
         vec4 acc1[QSA_HPP];
+#ifdef KERNEL_qsa_attn_split_q4
+        vec4 bias_acc = vec4(0.0);
+#endif
         for (uint h = 0; h < QSA_HPP; ++h) {
             acc0[h] = vec4(0.0);
             acc1[h] = vec4(0.0);
@@ -694,6 +736,9 @@ void main() {
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
             uint vq[QSA_KB];
             uint vsb[QSA_KB];
+#elif defined(KERNEL_qsa_attn_split_q4)
+            uint vq[QSA_KB];
+            uint vsm[QSA_KB];
 #else
             uvec4 vq[QSA_KB];
 #endif
@@ -709,6 +754,9 @@ void main() {
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
                     vq[j] = U32(v_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
                     vsb[j] = uint(U8(vs_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 1u]);
+#elif defined(KERNEL_qsa_attn_split_q4)
+                    vq[j] = U32(v_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
+                    vsm[j] = U32(vs_blk_ptr[blk] + uint64_t(sub) * scale_bytes).v[lane >> 2u];
 #else
                     vq[j] = U32x4(v_blk_ptr[blk] + uint64_t(sub) * row_bytes).v[lane];
 #endif
@@ -722,23 +770,18 @@ void main() {
                     vsc[j] = float(vs_head.v[token * scale_step + lane / 4]);
 #elif defined(KERNEL_qsa_attn_split_nvfp4)
                     vsb[j] = uint(vs_head.v[token * scale_step + (lane >> 1u)]);
+#elif defined(KERNEL_qsa_attn_split_q4)
+                    vsm[j] = vs_head.v[token * scale_step + (lane >> 2u)];
 #endif
                 }
             }
             for (uint j = 0; j < QSA_KB; ++j) {
                 uint p = p0 + j * (TG / 32);
                 if (p < count) {
+                    vec4 wgt = scores[p];
 #if defined(KERNEL_qsa_attn_split_q8) || defined(KERNEL_qsa_attn_split_q8q)
                     vec4 va = vec4(unpack8(int(vq[j].x))) * vsc[j];
                     vec4 vb = vec4(unpack8(int(vq[j].y))) * vsc[j];
-#elif defined(KERNEL_qsa_attn_split_nvfp4)
-                    vec4 va, vb;
-                    nvfp4_decode_u32_vec(vq[j], vsb[j], va, vb);
-#else
-                    vec4 va = qsa_bf16x4(vq[j].xy);
-                    vec4 vb = qsa_bf16x4(vq[j].zw);
-#endif
-                    vec4 wgt = scores[p];
                     acc0[0] += wgt.x * va;
                     acc1[0] += wgt.x * vb;
                     acc0[1] += wgt.y * va;
@@ -747,9 +790,52 @@ void main() {
                     acc1[2] += wgt.z * vb;
                     acc0[3] += wgt.w * va;
                     acc1[3] += wgt.w * vb;
+#elif defined(KERNEL_qsa_attn_split_nvfp4)
+                    vec4 va, vb;
+                    nvfp4_decode_u32_vec(vq[j], vsb[j], va, vb);
+                    acc0[0] += wgt.x * va;
+                    acc1[0] += wgt.x * vb;
+                    acc0[1] += wgt.y * va;
+                    acc1[1] += wgt.y * vb;
+                    acc0[2] += wgt.z * va;
+                    acc1[2] += wgt.z * vb;
+                    acc0[3] += wgt.w * va;
+                    acc1[3] += wgt.w * vb;
+#elif defined(KERNEL_qsa_attn_split_q4)
+                    vec4 va, vb;
+                    q4_unpack_u32_codes(vq[j], va, vb);
+                    vec2 sm = unpackHalf2x16(vsm[j]);
+                    vec4 ws = wgt * sm.x;
+                    bias_acc = fma(wgt, vec4(sm.y), bias_acc);
+                    acc0[0] = fma(vec4(ws.x), va, acc0[0]);
+                    acc1[0] = fma(vec4(ws.x), vb, acc1[0]);
+                    acc0[1] = fma(vec4(ws.y), va, acc0[1]);
+                    acc1[1] = fma(vec4(ws.y), vb, acc1[1]);
+                    acc0[2] = fma(vec4(ws.z), va, acc0[2]);
+                    acc1[2] = fma(vec4(ws.z), vb, acc1[2]);
+                    acc0[3] = fma(vec4(ws.w), va, acc0[3]);
+                    acc1[3] = fma(vec4(ws.w), vb, acc1[3]);
+#else
+                    vec4 va = qsa_bf16x4(vq[j].xy);
+                    vec4 vb = qsa_bf16x4(vq[j].zw);
+                    acc0[0] += wgt.x * va;
+                    acc1[0] += wgt.x * vb;
+                    acc0[1] += wgt.y * va;
+                    acc1[1] += wgt.y * vb;
+                    acc0[2] += wgt.z * va;
+                    acc1[2] += wgt.z * vb;
+                    acc0[3] += wgt.w * va;
+                    acc1[3] += wgt.w * vb;
+#endif
                 }
             }
         }
+#ifdef KERNEL_qsa_attn_split_q4
+        for (uint h = 0; h < QSA_HPP; ++h) {
+            acc0[h] += vec4(bias_acc[h]);
+            acc1[h] += vec4(bias_acc[h]);
+        }
+#endif
         for (uint hb = 0; hb < QSA_HPP; hb += 2) {
             if (hb < gh) {
                 uint nh = min(2u, gh - hb);

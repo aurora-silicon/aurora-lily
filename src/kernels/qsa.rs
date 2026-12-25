@@ -775,6 +775,7 @@ fn qsa_attention_named_inner<'t, 'c>(
         KvFormat::Bf16 => ("qsa_attn_split_bf16", combine),
         KvFormat::Q8 if use_split_q8q => ("qsa_attn_split_q8q", combine),
         KvFormat::Q8 => ("qsa_attn_split_q8", combine),
+        KvFormat::Q4 => ("qsa_attn_split_q4", combine),
         KvFormat::Nvfp4 => ("qsa_attn_split_nvfp4", combine),
     });
     let stage1 = ctx.pipeline(split_name, SOURCE, MslVersion::V3_1)?;
@@ -966,8 +967,8 @@ pub fn qsa_attention_query<'t, 'c>(
     ensure!(base_pos.max + qb <= max_seq, "queries exceed the cache");
     let group = nq / kvh;
     ensure!(
-        format != KvFormat::Nvfp4,
-        "qsa_attention_query expects bf16/q8 caches (stage nvfp4 to bf16 or use qsa_attention)"
+        !matches!(format, KvFormat::Nvfp4 | KvFormat::Q4),
+        "qsa_attention_query expects bf16/q8 caches (stage q4/nvfp4 to bf16 or use qsa_attention)"
     );
     #[cfg(target_os = "linux")]
     {
@@ -983,8 +984,8 @@ pub fn qsa_attention_query<'t, 'c>(
             let name = match format {
                 KvFormat::Bf16 => "qsa_attn_gqa_m8",
                 KvFormat::Q8 => "qsa_attn_gqa_m8_q8",
-                KvFormat::Nvfp4 => {
-                    unreachable!("nvfp4 staged to bf16 or routed to split")
+                KvFormat::Q4 | KvFormat::Nvfp4 => {
+                    unreachable!("q4/nvfp4 staged to bf16 or routed to split")
                 }
             };
             let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
@@ -1033,7 +1034,9 @@ pub fn qsa_attention_query<'t, 'c>(
             KvFormat::Bf16 => "qsa_attn_union_nax",
             KvFormat::Q8 if use_q8q => "qsa_attn_union_nax_q8q",
             KvFormat::Q8 => "qsa_attn_union_nax_q8",
-            KvFormat::Nvfp4 => unreachable!("nvfp4 staged to bf16 or routed to split"),
+            KvFormat::Q4 | KvFormat::Nvfp4 => {
+                unreachable!("q4/nvfp4 staged to bf16 or routed to split")
+            }
         };
         let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V4_0)?;
         let scales;
@@ -1072,7 +1075,9 @@ pub fn qsa_attention_query<'t, 'c>(
         KvFormat::Bf16 => "qsa_attn_gqa_nax",
         KvFormat::Q8 if use_q8q => "qsa_attn_gqa_nax_q8q",
         KvFormat::Q8 => "qsa_attn_gqa_nax_q8",
-        KvFormat::Nvfp4 => unreachable!("nvfp4 staged to bf16 or routed to split"),
+        KvFormat::Q4 | KvFormat::Nvfp4 => {
+            unreachable!("q4/nvfp4 staged to bf16 or routed to split")
+        }
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V4_0)?;
     let scales;

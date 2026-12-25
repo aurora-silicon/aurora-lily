@@ -44,7 +44,7 @@ struct Cli {
     /// Where to write the JSON record.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Element format of the attention K/V caches (`bf16`, `q8`, or `nvfp4`).
+    /// Element format of the attention K/V caches (`bf16`, `q8`, `q4`, or `nvfp4`).
     #[arg(long, default_value = "q8")]
     kv_cache: lily::kernels::attention::KvFormat,
     /// Storage format for cached GDN recurrent-state checkpoints (`exact` or `int8`).

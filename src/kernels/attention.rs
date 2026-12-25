@@ -63,6 +63,19 @@ fn sdpa_split_route(
 /// consecutive values of a cache row.
 pub const KV_Q8_GROUP: usize = 32;
 
+/// Values per affine Q4 group (`q4_gs32`): 32 unsigned 4-bit codes (16 packed
+/// bytes, low nibble even dim, high nibble odd dim) plus one f16 scale and one
+/// f16 minimum (4 bytes) = 20 bytes per 32 values (`0.625 B/elem`).
+pub const KV_Q4_GROUP: usize = 32;
+
+/// Largest finite magnitude representable in binary16 scales and minimums for
+/// [`KvFormat::Q4`].
+pub const Q4_SCALE_MAX: f32 = 65504.0;
+
+/// Binary16 quiet NaN marker written into both `scale` and `min` of a
+/// [`KvFormat::Q4`] group when any input in the group is non-finite.
+pub const Q4_NAN_F16: u16 = 0x7E00;
+
 /// Values per NVFP4 scale (Qwen4 QAT KV cache / Splash kv_nvfp4): 16 E2M1 codes
 /// (8 packed bytes) and 1 E4M3 scale byte = 9 bytes per 16 consecutive values.
 pub const KV_NVFP4_GROUP: usize = 16;
@@ -82,6 +95,12 @@ pub enum KvFormat {
     /// (docs/architecture.md, "The 8-bit K/V cache").
     #[default]
     Q8,
+    /// Affine 4-bit unsigned codes `[0..15]` (two per byte, low nibble even
+    /// dim, high nibble odd dim) with one f16 scale and one f16 min per
+    /// [`KV_Q4_GROUP`] values (`q4_gs32`): 20 bytes per 32 values (0.625 B/val,
+    /// 1.7x smaller than q8, 3.2x smaller than bf16), shared across all
+    /// full-attention models using [`KvCache`].
+    Q4,
     /// NVFP4 block-16 packed E2M1 values (two per byte, low nibble even dim,
     /// high nibble odd dim) with one E4M3 scale byte per [`KV_NVFP4_GROUP`]
     /// values: 9 bytes per 16 values (0.5625 B/val, ~1.9x smaller than q8,
@@ -95,6 +114,7 @@ impl KvFormat {
         match self {
             Self::Bf16 => d * DType::BF16.size(),
             Self::Q8 => d * DType::I8.size() + d / KV_Q8_GROUP * DType::F16.size(),
+            Self::Q4 => d / 2 + 2 * (d / KV_Q4_GROUP) * DType::F16.size(),
             Self::Nvfp4 => d / 2 + d / KV_NVFP4_GROUP,
         }
     }
@@ -104,6 +124,7 @@ impl KvFormat {
         match self {
             Self::Bf16 => "bf16",
             Self::Q8 => "q8",
+            Self::Q4 => "q4",
             Self::Nvfp4 => "nvfp4",
         }
     }
@@ -116,12 +137,95 @@ impl std::str::FromStr for KvFormat {
         match s {
             "bf16" => Ok(Self::Bf16),
             "q8" => Ok(Self::Q8),
+            "q4" => Ok(Self::Q4),
             "nvfp4" => Ok(Self::Nvfp4),
             other => {
-                anyhow::bail!("unknown KV cache format {other:?} (bf16, q8, or nvfp4)")
+                anyhow::bail!(
+                    "unknown KV cache format {other:?} (bf16, q8, q4, or nvfp4)"
+                )
             }
         }
     }
+}
+
+/// CPU reference: converts a finite FP32 value clamped to
+/// `[-Q4_SCALE_MAX, Q4_SCALE_MAX]` into signed binary16 RNE bits,
+/// canonicalizing `-0.0` to `+0.0`.
+pub fn q4_f32_to_f16_rne_signed(x: f32) -> u16 {
+    let clamped = x.clamp(-Q4_SCALE_MAX, Q4_SCALE_MAX);
+    let bits = half::f16::from_f32(clamped).to_bits();
+    if (bits & 0x7FFF) == 0 { 0 } else { bits }
+}
+
+/// CPU reference: widens signed binary16 bits to FP32.
+pub fn q4_f16_bits_to_f32_signed(bits: u16) -> f32 {
+    half::f16::from_bits(bits).to_f32()
+}
+
+/// CPU reference: quantizes one 32-value BF16 block into 16 packed code bytes
+/// (dim `2j` low nibble, `2j+1` high nibble) and `[scale_f16_bits, min_f16_bits]`.
+/// Matches `q4_common.glsl::q4_quantize_lane` bit-for-bit.
+pub fn q4_quantize_block_bf16(
+    bits: &[u16; KV_Q4_GROUP],
+) -> ([u8; KV_Q4_GROUP / 2], [u16; 2]) {
+    if bits.iter().any(|&b| (b & 0x7F80) == 0x7F80) {
+        return ([0u8; KV_Q4_GROUP / 2], [Q4_NAN_F16, Q4_NAN_F16]);
+    }
+    let vals: [f32; KV_Q4_GROUP] = bits.map(|b| f32::from_bits((b as u32) << 16));
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for &x in &vals {
+        if x < lo {
+            lo = x;
+        }
+        if x > hi {
+            hi = x;
+        }
+    }
+    let min_bits = q4_f32_to_f16_rne_signed(lo);
+    let min_h = q4_f16_bits_to_f32_signed(min_bits);
+    let span = (hi - min_h).max(0.0);
+    let step = (span / 15.0).min(Q4_SCALE_MAX);
+    let scale_bits = q4_f32_to_f16_rne_signed(step);
+    let scale_h = q4_f16_bits_to_f32_signed(scale_bits);
+    let inv = if scale_h != 0.0 { 1.0 / scale_h } else { 0.0 };
+    let mut packed = [0u8; KV_Q4_GROUP / 2];
+    for j in 0..(KV_Q4_GROUP / 2) {
+        let c0 = ((vals[2 * j] - min_h) * inv).round_ties_even().clamp(0.0, 15.0) as u8;
+        let c1 =
+            ((vals[2 * j + 1] - min_h) * inv).round_ties_even().clamp(0.0, 15.0) as u8;
+        packed[j] = c0 | (c1 << 4);
+    }
+    (packed, [scale_bits, min_bits])
+}
+
+/// CPU reference: dequantizes one affine Q4 block into 32 FP32 values.
+pub fn q4_dequantize_block_f32(
+    codes: &[u8; KV_Q4_GROUP / 2],
+    params: [u16; 2],
+) -> [f32; KV_Q4_GROUP] {
+    if (params[0] & 0x7FFF) > 0x7C00 {
+        return [f32::from_bits(0x7FC0_0000); KV_Q4_GROUP];
+    }
+    let scale = q4_f16_bits_to_f32_signed(params[0]);
+    let min = q4_f16_bits_to_f32_signed(params[1]);
+    let mut out = [0.0f32; KV_Q4_GROUP];
+    for j in 0..(KV_Q4_GROUP / 2) {
+        out[2 * j] = ((codes[j] & 0xF) as f32).mul_add(scale, min);
+        out[2 * j + 1] = ((codes[j] >> 4) as f32).mul_add(scale, min);
+    }
+    out
+}
+
+/// CPU reference: dequantizes one affine Q4 block into 32 BF16 bit patterns.
+pub fn q4_dequantize_block_bf16(
+    codes: &[u8; KV_Q4_GROUP / 2],
+    params: [u16; 2],
+) -> [u16; KV_Q4_GROUP] {
+    if (params[0] & 0x7FFF) > 0x7C00 {
+        return [0x7FC0u16; KV_Q4_GROUP];
+    }
+    q4_dequantize_block_f32(codes, params).map(|v| half::bf16::from_f32(v).to_bits())
 }
 
 /// CPU reference: computes the E4M3 scale rounded-to-nearest-even from a block's
@@ -276,6 +380,20 @@ impl KvCache {
                     )?),
                 }
             }
+            KvFormat::Q4 => {
+                ensure!(
+                    d.is_multiple_of(KV_Q4_GROUP),
+                    "a q4 cache needs a head dim divisible by {KV_Q4_GROUP}, not {d}"
+                );
+                Self {
+                    values: Tensor::zeros(ctx, &[heads, capacity, d / 2], DType::I8)?,
+                    scales: Some(Tensor::zeros(
+                        ctx,
+                        &[heads, capacity, 2 * (d / KV_Q4_GROUP)],
+                        DType::F16,
+                    )?),
+                }
+            }
             KvFormat::Nvfp4 => {
                 ensure!(
                     d.is_multiple_of(KV_NVFP4_GROUP),
@@ -330,17 +448,22 @@ impl<'t> From<&'t KvCache> for Kv<'t> {
 }
 
 impl<'t> Kv<'t> {
-    /// `(KVH, capacity, D)` (logical head dim `D`, including packed NVFP4 caches).
+    /// `(KVH, capacity, D)` (logical head dim `D`, including packed Q4/NVFP4 caches).
     pub fn shape(&self) -> (usize, usize, usize) {
         let s = self.values.shape();
-        let is_nvfp4 = self.values.dtype() == DType::I8
-            && self.scales.is_some_and(|sc| sc.dtype() == DType::I8);
-        (s[0], s[1], if is_nvfp4 { s[2] * 2 } else { s[2] })
+        let is_packed4 = self.values.dtype() == DType::I8
+            && self.scales.is_some_and(|sc| {
+                sc.dtype() == DType::I8
+                    || (sc.dtype() == DType::F16
+                        && sc.shape().len() == 3
+                        && s[2] == sc.shape()[2] * 8)
+            });
+        (s[0], s[1], if is_packed4 { s[2] * 2 } else { s[2] })
     }
 
     /// The format, after checking the tensors are a well-formed cache of it:
-    /// every kernel taking a cache calls this, so q8/nvfp4 bytes are never read
-    /// as bf16 or the other way round.
+    /// every kernel taking a cache calls this, so q8/q4/nvfp4 bytes are never
+    /// read as bf16 or the other way round.
     pub fn format(&self) -> Result<KvFormat> {
         ensure!(self.values.shape().len() == 3, "a K/V cache is [KVH, capacity, D]");
         let s = self.values.shape();
@@ -348,15 +471,25 @@ impl<'t> Kv<'t> {
         match (self.values.dtype(), self.scales) {
             (DType::BF16, None) => Ok(KvFormat::Bf16),
             (DType::I8, Some(scales)) if scales.dtype() == DType::F16 => {
-                ensure!(
-                    cols.is_multiple_of(KV_Q8_GROUP)
-                        && scales.shape() == [heads, capacity, cols / KV_Q8_GROUP],
-                    "q8 cache scales {:?} {:?} do not match values {:?}",
-                    scales.dtype(),
-                    scales.shape(),
-                    self.values.shape()
-                );
-                Ok(KvFormat::Q8)
+                if cols > 0
+                    && cols.is_multiple_of(KV_Q8_GROUP)
+                    && scales.shape() == [heads, capacity, cols / KV_Q8_GROUP]
+                {
+                    Ok(KvFormat::Q8)
+                } else {
+                    let d = cols * 2;
+                    ensure!(
+                        d > 0
+                            && d.is_multiple_of(KV_Q4_GROUP)
+                            && scales.shape()
+                                == [heads, capacity, 2 * (d / KV_Q4_GROUP)],
+                        "q8/q4 cache scales {:?} {:?} do not match values {:?}",
+                        scales.dtype(),
+                        scales.shape(),
+                        self.values.shape()
+                    );
+                    Ok(KvFormat::Q4)
+                }
             }
             (DType::I8, Some(scales)) if scales.dtype() == DType::I8 => {
                 let d = cols * 2;
@@ -598,6 +731,15 @@ pub fn scatter_kv<'t, 'c>(
                 grid,
             )
         }
+        KvFormat::Q4 => {
+            let pipeline = ctx.pipeline("scatter_kv_q4", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_with(
+                &pipeline,
+                &[cache.values.binding(), cache.scales()?.binding(), rows.binding()],
+                &params,
+                grid,
+            )
+        }
         KvFormat::Nvfp4 => {
             let pipeline =
                 ctx.pipeline("scatter_kv_nvfp4", SOURCE, MslVersion::V3_1)?;
@@ -709,6 +851,24 @@ pub fn k_norm_rope_scatter_decode<'c>(
         KvFormat::Q8 => {
             let pipeline = ctx.pipeline(
                 "k_norm_rope_scatter_decode_q8",
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    k.binding(),
+                    w.binding(),
+                    cache.values.binding(),
+                    cache.scales()?.binding(),
+                ],
+                &params,
+                grid,
+            )
+        }
+        KvFormat::Q4 => {
+            let pipeline = ctx.pipeline(
+                "k_norm_rope_scatter_decode_q4",
                 SOURCE,
                 MslVersion::V3_1,
             )?;
@@ -856,6 +1016,24 @@ pub fn k_norm_rope_scatter_rows<'t, 'c>(
         KvFormat::Q8 => {
             let pipeline = ctx.pipeline(
                 "k_norm_rope_scatter_decode_q8",
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_with(
+                &pipeline,
+                &[
+                    k.binding(),
+                    w.binding(),
+                    cache.values.binding(),
+                    cache.scales()?.binding(),
+                ],
+                &params,
+                grid,
+            )
+        }
+        KvFormat::Q4 => {
+            let pipeline = ctx.pipeline(
+                "k_norm_rope_scatter_decode_q4",
                 SOURCE,
                 MslVersion::V3_1,
             )?;
@@ -1084,6 +1262,45 @@ pub fn kv_dequant_nvfp4<'c>(
         return Ok(());
     }
     let pipeline = ctx.pipeline("kv_dequant_nvfp4", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[cache.values.binding(), cache.scales()?.binding(), out.binding()],
+        &[&u32_bytes(d), &u32_bytes(max_seq), &u32_bytes(len), &u32_bytes(out_cap)],
+        Grid::Threads { grid: (kvh * len * d, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Dequantizes rows `0..len` of an affine Q4 block-32 cache into the bf16 `out`
+/// (`[KVH, out_cap, D]`, `out_cap >= len`).
+pub fn kv_dequant_q4<'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    cache: impl Into<Kv<'c>>,
+    out: &Tensor,
+    len: usize,
+) -> Result<()> {
+    let cache = cache.into();
+    ensure!(cache.format()? == KvFormat::Q4, "dequantizing a cache that is not q4");
+    let (kvh, max_seq, d) = cache.shape();
+    ensure!(
+        out.dtype() == DType::BF16
+            && out.shape().len() == 3
+            && out.shape()[0] == kvh
+            && out.shape()[2] == d,
+        "staging {:?} {:?} does not fit the cache {:?}",
+        out.dtype(),
+        out.shape(),
+        cache.values.shape()
+    );
+    let out_cap = out.shape()[1];
+    ensure!(
+        len <= out_cap && len <= max_seq,
+        "dequantizing {len} rows into a staging of {out_cap} from a cache of {max_seq}"
+    );
+    if len == 0 {
+        return Ok(());
+    }
+    let pipeline = ctx.pipeline("kv_dequant_q4", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[cache.values.binding(), cache.scales()?.binding(), out.binding()],
@@ -1734,6 +1951,106 @@ pub fn sdpa_rows_split_nvfp4<'t, 'c>(
     )
 }
 
+/// Non-matrix-unit split-K causal attention over affine Q4 block-32 KV caches
+/// for small batches (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`). Vulkan only.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_q4<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
+    let base_len = base_len.into();
+    ensure!(
+        Kv::pair_format(&k_kv, &v_kv)? == KvFormat::Q4,
+        "sdpa_rows_split_q4 expects Q4 caches"
+    );
+    let (kvh, max_seq, d) = k_kv.shape();
+    ensure!(q.shape().len() == 3 && q.shape()[2] == d, "q must be [M, NQ, D]");
+    let (m, nq) = (q.shape()[0], q.shape()[1]);
+    ensure!(
+        (1..=SDPA_ROWS_SPLIT_MAX_ROWS).contains(&m),
+        "rows {m} outside 1..={SDPA_ROWS_SPLIT_MAX_ROWS}"
+    );
+    ensure!(
+        out.numel() == q.numel() && out.dtype() == DType::BF16,
+        "out shape mismatch"
+    );
+    ensure!(out.binding().1.is_multiple_of(4), "out must be 4-byte aligned");
+    ensure!(nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
+    let group = nq / kvh;
+    ensure!(
+        32 * group <= ctx.max_workgroup_invocations(),
+        "GQA group {group} exceeds workgroup limit"
+    );
+    ensure!(
+        d == FA_D,
+        "head dim {d} is not the compiled flash-attention head dim {FA_D}"
+    );
+    ensure!(
+        base_len.max + m <= max_seq && max_seq <= MAX_SEQ,
+        "chunk exceeds kernel MAX_SEQ"
+    );
+    let max_len = base_len.max + m;
+    let splits = max_len.div_ceil(SDPA_ROWS_SPLIT_Q8_KEYS);
+    ensure!(
+        scratch.dtype() == DType::F32
+            && scratch.numel() >= sdpa_rows_split_q8_scratch_numel(m, nq, d, max_len),
+        "split rows q4 scratch too small"
+    );
+    let (ks, vs) = (
+        k_kv.scales.ok_or_else(|| anyhow::anyhow!("q4 k cache missing scales"))?,
+        v_kv.scales.ok_or_else(|| anyhow::anyhow!("q4 v cache missing scales"))?,
+    );
+    let tiles = ctx.pipeline("sdpa_rows_split_q4", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &tiles,
+        &[
+            q.binding(),
+            k_kv.values.binding(),
+            ks.binding(),
+            v_kv.values.binding(),
+            vs.binding(),
+            scratch.binding(),
+        ],
+        &[
+            Param::U32(max_seq as u32),
+            base_len.param(),
+            Param::U32(m as u32),
+            Param::U32(nq as u32),
+            Param::U32(group as u32),
+            Param::F32(scale),
+            Param::U32(splits as u32),
+        ],
+        Grid::Threadgroups {
+            groups: (splits, kvh, m.div_ceil(2)),
+            threadgroup: (32 * group, 1, 1),
+        },
+    )?;
+    pass.level_barrier(&[scratch])?;
+    let combine =
+        ctx.pipeline("sdpa_rows_split_combine_bits", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &combine,
+        &[scratch.binding(), out.binding()],
+        &[
+            base_len.param(),
+            Param::U32(m as u32),
+            Param::U32(nq as u32),
+            Param::U32(splits as u32),
+            Param::U32(SDPA_ROWS_SPLIT_Q8_KEYS as u32),
+        ],
+        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
+    )
+}
+
 /// Single-token SDPA over `len` cached positions with GQA head mapping. A
 /// q8 cache always takes the split kernel (one split at most 256 positions)
 /// and needs its scratch; it covers the lengths dense decode reaches, those
@@ -1802,6 +2119,19 @@ fn sdpa_decode_inner<'c>(
     }
     if format == KvFormat::Nvfp4 {
         return sdpa_decode_nvfp4(
+            ctx,
+            pass,
+            q,
+            k_kv,
+            v_kv,
+            out,
+            len,
+            scale,
+            split_scratch,
+        );
+    }
+    if format == KvFormat::Q4 {
+        return sdpa_decode_q4(
             ctx,
             pass,
             q,
@@ -1987,6 +2317,22 @@ pub fn sdpa_decode_split64<'c>(
     ensure!(q.numel() == nq * d && out.numel() == nq * d, "q/out shape mismatch");
     ensure!(kvh > 0 && nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
     ensure!(len <= max_seq && max_seq <= MAX_SEQ, "len {len} exceeds kernel MAX_SEQ");
+    // A q4 cache supports every head dim divisible by 32 (<= 256) and every
+    // context length up to MAX_SEQ: 1-pass up to 256 keys, split64 while it
+    // fits, split256 next, and fixed-128 strided splits for ultra-long context.
+    if format == KvFormat::Q4 {
+        return sdpa_decode_q4(
+            ctx,
+            pass,
+            q,
+            k_kv,
+            v_kv,
+            out,
+            len,
+            scale,
+            Some(split_scratch),
+        );
+    }
     // A q8/nvfp4 cache (Qwen3.8/Qwen4's) takes its quantized kernel at 64 keys a split.
     if matches!(format, KvFormat::Q8 | KvFormat::Nvfp4)
         && len > SDPA_SPLIT64
@@ -1997,7 +2343,7 @@ pub fn sdpa_decode_split64<'c>(
         let kernel = match format {
             KvFormat::Q8 => "sdpa_decode_split64_q8",
             KvFormat::Nvfp4 => "sdpa_decode_split64_nvfp4",
-            KvFormat::Bf16 => unreachable!(),
+            KvFormat::Bf16 | KvFormat::Q4 => unreachable!(),
         };
         return sdpa_decode_q8_split(
             ctx,
@@ -2099,6 +2445,8 @@ fn sdpa_decode_q8_gated_rows(
         let name = match (format, rows == 1) {
             (KvFormat::Q8, true) => "sdpa_decode_single_q8_gate",
             (KvFormat::Q8, false) => "sdpa_verify_single_q8_gate",
+            (KvFormat::Q4, true) => "sdpa_decode_single_q4_gate",
+            (KvFormat::Q4, false) => "sdpa_verify_single_q4_gate",
             (KvFormat::Nvfp4, true) => "sdpa_decode_single_nvfp4_gate",
             (KvFormat::Nvfp4, false) => "sdpa_verify_single_nvfp4_gate",
             (KvFormat::Bf16, _) => anyhow::bail!("expected quantized KV cache"),
@@ -2125,9 +2473,31 @@ fn sdpa_decode_q8_gated_rows(
             Grid::Threadgroups { groups: (nq, 1, rows), threadgroup: (256, 1, 1) },
         );
     }
+    if format == KvFormat::Q4 && rows == 1 {
+        let (partials, stats) = split_scratch;
+        let max_splits = (partials.numel() / (nq * d)).min(stats.numel() / (nq * 2));
+        let (kernel, splits, is_fixed128) = q4_split_plan(len, max_splits)?;
+        return sdpa_decode_q4_two_pass(
+            ctx,
+            pass,
+            q,
+            k,
+            v,
+            gated_out,
+            Q4Combine::Bf16Gate(gate),
+            len,
+            scale,
+            split_scratch,
+            kernel,
+            splits,
+            is_fixed128,
+        );
+    }
     let kernel = match (format, rows == 1) {
         (KvFormat::Q8, true) => "sdpa_decode_split64_q8",
         (KvFormat::Q8, false) => "sdpa_verify_split64_q8",
+        (KvFormat::Q4, false) => "sdpa_verify_split64_q4",
+        (KvFormat::Q4, true) => unreachable!("handled above"),
         (KvFormat::Nvfp4, true) => "sdpa_decode_split64_nvfp4",
         (KvFormat::Nvfp4, false) => "sdpa_verify_split64_nvfp4",
         (KvFormat::Bf16, _) => anyhow::bail!("expected quantized KV cache"),
@@ -2191,9 +2561,15 @@ pub fn sdpa_verify_q8_gated<'c>(
 ) -> Result<()> {
     let (k, v) = (k_cache.into(), v_cache.into());
     let (kvh, max_seq, d) = k.shape();
+    let format = Kv::pair_format(&k, &v)?;
     ensure!(
-        matches!(Kv::pair_format(&k, &v)?, KvFormat::Q8 | KvFormat::Nvfp4) && d == 256,
-        "expected Q8 or NVFP4 KV with D=256"
+        matches!(format, KvFormat::Q8 | KvFormat::Nvfp4 | KvFormat::Q4)
+            && (d == 256
+                || (format == KvFormat::Q4
+                    && d > 0
+                    && d <= 256
+                    && d.is_multiple_of(KV_Q4_GROUP))),
+        "expected Q8/NVFP4 (D=256) or Q4 (D<=256, multiple of {KV_Q4_GROUP}) KV"
     );
     ensure!(q.shape().len() == 3 && q.shape()[2] == d, "expected [M, NQ, D]");
     let (m, nq) = (q.shape()[0], q.shape()[1]);
@@ -2284,6 +2660,22 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
         let splits = len.div_ceil(SDPA_SPLIT64);
         let fits =
             partials.numel() >= nq * splits * d && stats.numel() >= nq * splits * 2;
+        if format == KvFormat::Q4 && d > 0 && d <= 256 && d.is_multiple_of(KV_Q4_GROUP)
+        {
+            return sdpa_decode_q8_gated_rows(
+                ctx,
+                pass,
+                q,
+                k_kv,
+                v_kv,
+                gate,
+                gated_out,
+                len,
+                1,
+                scale,
+                split_scratch,
+            );
+        }
         if matches!(format, KvFormat::Q8 | KvFormat::Nvfp4)
             && d == 256
             && len < GQA_FOLD_MIN_CONTEXT
@@ -2441,7 +2833,17 @@ where
         && split_partials.dtype() == DType::F32
         && split_stats.dtype() == DType::F32;
     #[cfg(target_os = "linux")]
+    let mut all_q4_fast = ctx.max_workgroup_invocations() >= 256
+        && d > 0
+        && d <= 256
+        && d.is_multiple_of(KV_Q4_GROUP)
+        && split_partials.dtype() == DType::F32
+        && split_stats.dtype() == DType::F32;
+    #[cfg(target_os = "linux")]
     let bfloat = all_bf16_fast && bfloat_kernels(ctx);
+    #[cfg(target_os = "linux")]
+    let max_slot_splits =
+        (split_partials_per_slot / (nq * d)).min(split_stats_per_slot / (nq * 2));
     for r in 0..m {
         let (k_kv, v_kv, len) = caches(r)?;
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
@@ -2466,7 +2868,112 @@ where
                 && split_partials_per_slot >= nq * splits * d
                 && split_stats_per_slot >= nq * splits * 2;
         }
+        #[cfg(target_os = "linux")]
+        if all_q4_fast {
+            all_q4_fast = format == KvFormat::Q4
+                && (len <= SDPA_SPLIT || q4_split_plan(len, max_slot_splits).is_ok());
+        }
         rows.push((k_kv, v_kv, len));
+    }
+
+    #[cfg(target_os = "linux")]
+    if all_q4_fast {
+        let mut split_rows: Vec<(usize, usize)> = Vec::new();
+        for (r, &(k_kv, v_kv, len)) in rows.iter().enumerate() {
+            let (kvh, max_seq, _) = k_kv.shape();
+            let group = nq / kvh;
+            let q_r = q.view(r * nq * d, &[nq, d])?;
+            if len <= SDPA_SPLIT {
+                let g_r = gate.view(r * nq * d, &[nq, d])?;
+                let o_r = gated_out.view(r * nq * d, &[nq, d])?;
+                let p = ctx.pipeline(
+                    "sdpa_decode_single_q4_gate",
+                    SOURCE,
+                    MslVersion::V3_1,
+                )?;
+                pass.dispatch_at(
+                    &p,
+                    &[
+                        q_r.binding(),
+                        k_kv.values.binding(),
+                        k_kv.scales()?.binding(),
+                        v_kv.values.binding(),
+                        v_kv.scales()?.binding(),
+                        g_r.binding(),
+                        o_r.binding(),
+                    ],
+                    &[
+                        &u32_bytes(d),
+                        &u32_bytes(max_seq),
+                        &u32_bytes(len),
+                        &u32_bytes(group),
+                        &scale.to_ne_bytes(),
+                    ],
+                    Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+                )?;
+            } else {
+                let (kernel, splits, is_fixed128) =
+                    q4_split_plan(len, max_slot_splits)?;
+                let sp_r = split_partials
+                    .view(r * split_partials_per_slot, &[split_partials_per_slot])?;
+                let ss_r = split_stats
+                    .view(r * split_stats_per_slot, &[split_stats_per_slot])?;
+                let stage1 = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+                let tg_x = if is_fixed128 { 32 } else { 256 };
+                pass.dispatch_at(
+                    &stage1,
+                    &[
+                        q_r.binding(),
+                        k_kv.values.binding(),
+                        k_kv.scales()?.binding(),
+                        v_kv.values.binding(),
+                        v_kv.scales()?.binding(),
+                        sp_r.binding(),
+                        ss_r.binding(),
+                    ],
+                    &[
+                        &u32_bytes(d),
+                        &u32_bytes(max_seq),
+                        &u32_bytes(len),
+                        &u32_bytes(splits),
+                        &u32_bytes(group),
+                        &scale.to_ne_bytes(),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (nq, splits, 1),
+                        threadgroup: (tg_x, 1, 1),
+                    },
+                )?;
+                split_rows.push((r, splits));
+            }
+        }
+        if !split_rows.is_empty() {
+            pass.level_barrier(&[split_partials, split_stats])?;
+            let stage2 = ctx.pipeline(
+                bits(
+                    ctx,
+                    "sdpa_decode_combine_bf16_gate",
+                    "sdpa_decode_combine_bf16_gate_bits",
+                ),
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            for (r, splits) in split_rows {
+                let sp_r = split_partials
+                    .view(r * split_partials_per_slot, &[split_partials_per_slot])?;
+                let ss_r = split_stats
+                    .view(r * split_stats_per_slot, &[split_stats_per_slot])?;
+                let g_r = gate.view(r * nq * d, &[nq, d])?;
+                let o_r = gated_out.view(r * nq * d, &[nq, d])?;
+                pass.dispatch_at(
+                    &stage2,
+                    &[sp_r.binding(), ss_r.binding(), g_r.binding(), o_r.binding()],
+                    &[&u32_bytes(d), &u32_bytes(splits)],
+                    Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+                )?;
+            }
+        }
+        return Ok(());
     }
 
     #[cfg(target_os = "linux")]
@@ -2605,6 +3112,26 @@ pub fn sdpa_decode_split64_gated<'c>(
     // Match `sdpa_decode_split64`'s routing: on matrix-unit devices, short
     // contexts (`len <= SDPA_SPLIT64`) take single-pass `sdpa_decode_bf16`
     // rather than splitting, so the fused path stays bit-identical on every GPU.
+    if format == KvFormat::Q4 && d == 256 {
+        let max_splits = (partials.numel() / (nq * d)).min(stats.numel() / (nq * 2));
+        if let Ok((kernel, splits_q4, is_fixed128)) = q4_split_plan(len, max_splits) {
+            return sdpa_decode_q4_two_pass(
+                ctx,
+                pass,
+                q,
+                k_kv,
+                v_kv,
+                y,
+                Q4Combine::F32Gate(qg),
+                len,
+                scale,
+                split_scratch,
+                kernel,
+                splits_q4,
+                is_fixed128,
+            );
+        }
+    }
     let short = len <= SDPA_SPLIT64 && bfloat_kernels(ctx);
     if format == KvFormat::Bf16 && !short && fits && d == 256 {
         ensure!(
@@ -2924,6 +3451,203 @@ fn sdpa_decode_nvfp4(
     )
 }
 
+/// Chooses the stage-1 Q4 split kernel `(name, splits, is_fixed128)` that fits
+/// within `max_splits` scratch slots: 64-key splits first, then 256-key splits,
+/// then fixed 128 strided splits for arbitrary contexts up to [`MAX_SEQ`].
+fn q4_split_plan(len: usize, max_splits: usize) -> Result<(&'static str, usize, bool)> {
+    let splits64 = len.div_ceil(SDPA_SPLIT64);
+    if splits64 <= max_splits {
+        return Ok(("sdpa_decode_split64_q4", splits64, false));
+    }
+    let splits256 = len.div_ceil(SDPA_SPLIT);
+    if splits256 <= max_splits {
+        return Ok(("sdpa_decode_split_q4", splits256, false));
+    }
+    if SDPA_MLX_BLOCKS <= max_splits {
+        return Ok(("sdpa_decode_fixed128_q4", SDPA_MLX_BLOCKS, true));
+    }
+    anyhow::bail!(
+        "q4 decode split scratch too small: {max_splits} splits available for len={len}"
+    )
+}
+
+enum Q4Combine<'a> {
+    Plain,
+    Bf16Gate(&'a Tensor),
+    F32Gate(&'a Tensor),
+}
+
+/// Runs stage-1 Q4 split decode (`split64`, `split`, or `fixed128`) followed by
+/// the shared combine (optionally folding a BF16 or F32 output gate).
+#[allow(clippy::too_many_arguments)]
+fn sdpa_decode_q4_two_pass(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: Kv<'_>,
+    v: Kv<'_>,
+    out: &Tensor,
+    combine: Q4Combine<'_>,
+    len: usize,
+    scale: f32,
+    (partials, stats): (&Tensor, &Tensor),
+    kernel: &'static str,
+    splits: usize,
+    is_fixed128: bool,
+) -> Result<()> {
+    let (kvh, max_seq, d) = k.shape();
+    let nq = q.numel() / d;
+    ensure!(
+        d > 0 && d <= 256 && d.is_multiple_of(KV_Q4_GROUP),
+        "q4 decode requires 0 < D <= 256 divisible by {KV_Q4_GROUP}, not {d}"
+    );
+    ensure!(len > 0 && len <= max_seq && max_seq <= MAX_SEQ, "invalid q4 len {len}");
+    ensure!(
+        partials.numel() >= nq * splits * d && partials.dtype() == DType::F32,
+        "q4 split partials scratch too small"
+    );
+    ensure!(
+        stats.numel() >= nq * splits * 2 && stats.dtype() == DType::F32,
+        "q4 split stats scratch too small"
+    );
+    let stage1 = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+    let tg_x = if is_fixed128 { 32 } else { 256 };
+    pass.dispatch_at(
+        &stage1,
+        &[
+            q.binding(),
+            k.values.binding(),
+            k.scales()?.binding(),
+            v.values.binding(),
+            v.scales()?.binding(),
+            partials.binding(),
+            stats.binding(),
+        ],
+        &[
+            &u32_bytes(d),
+            &u32_bytes(max_seq),
+            &u32_bytes(len),
+            &u32_bytes(splits),
+            &u32_bytes(nq / kvh),
+            &scale.to_ne_bytes(),
+        ],
+        Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (tg_x, 1, 1) },
+    )?;
+    pass.level_barrier(&[partials, stats])?;
+    match combine {
+        Q4Combine::Plain => {
+            let stage2 = ctx.pipeline(
+                bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &stage2,
+                &[partials.binding(), stats.binding(), out.binding()],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            )
+        }
+        Q4Combine::Bf16Gate(gate) => {
+            let stage2 = ctx.pipeline(
+                bits(
+                    ctx,
+                    "sdpa_decode_combine_bf16_gate",
+                    "sdpa_decode_combine_bf16_gate_bits",
+                ),
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &stage2,
+                &[partials.binding(), stats.binding(), gate.binding(), out.binding()],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            )
+        }
+        Q4Combine::F32Gate(qg) => {
+            let stage2 = ctx.pipeline(
+                bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &stage2,
+                &[partials.binding(), stats.binding(), qg.binding(), out.binding()],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            )
+        }
+    }
+}
+
+/// [`sdpa_decode`] over an affine Q4 block-32 cache: 1-pass up to 256 keys
+/// (zero scratch), or fused 2-pass (`split64`, `split256`, or `fixed128`) for
+/// arbitrary contexts up to [`MAX_SEQ`] and any `D <= 256` divisible by 32.
+#[allow(clippy::too_many_arguments)]
+fn sdpa_decode_q4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: Kv<'_>,
+    v: Kv<'_>,
+    out: &Tensor,
+    len: usize,
+    scale: f32,
+    split_scratch: Option<(&Tensor, &Tensor)>,
+) -> Result<()> {
+    let (kvh, max_seq, d) = k.shape();
+    let nq = q.numel() / d;
+    ensure!(
+        d > 0 && d <= 256 && d.is_multiple_of(KV_Q4_GROUP),
+        "the q4 decode kernel requires 0 < D <= 256 divisible by {KV_Q4_GROUP}, not {d}"
+    );
+    ensure!(len > 0, "decode over an empty cache");
+    if len <= SDPA_SPLIT {
+        let pipeline =
+            ctx.pipeline("sdpa_decode_single_q4", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[
+                q.binding(),
+                k.values.binding(),
+                k.scales()?.binding(),
+                v.values.binding(),
+                v.scales()?.binding(),
+                out.binding(),
+            ],
+            &[
+                &u32_bytes(d),
+                &u32_bytes(max_seq),
+                &u32_bytes(len),
+                &u32_bytes(nq / kvh),
+                &scale.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+        );
+    }
+    let Some((partials, stats)) = split_scratch else {
+        anyhow::bail!("q4 decode past {SDPA_SPLIT} keys needs split scratch")
+    };
+    let max_splits = (partials.numel() / (nq * d)).min(stats.numel() / (nq * 2));
+    let (kernel, splits, is_fixed128) = q4_split_plan(len, max_splits)?;
+    sdpa_decode_q4_two_pass(
+        ctx,
+        pass,
+        q,
+        k,
+        v,
+        out,
+        Q4Combine::Plain,
+        len,
+        scale,
+        (partials, stats),
+        kernel,
+        splits,
+        is_fixed128,
+    )
+}
+
 /// [`sdpa_decode_q8`] with splits of `split` keys through the kernel of
 /// that split (`sdpa_decode_split_q8`: 256, `sdpa_decode_split64_q8`: 64).
 #[allow(clippy::too_many_arguments)]
@@ -2975,7 +3699,15 @@ fn sdpa_decode_q8_split_inner(
 ) -> Result<()> {
     let (kvh, max_seq, d) = k.shape();
     let nq = q.numel() / d;
-    ensure!(d == 256, "the q8 decode kernel is written for D=256, not {d}");
+    let format = Kv::pair_format(&k, &v)?;
+    if format == KvFormat::Q4 {
+        ensure!(
+            d > 0 && d <= 256 && d.is_multiple_of(KV_Q4_GROUP),
+            "the q4 decode kernel requires 0 < D <= 256 divisible by {KV_Q4_GROUP}, not {d}"
+        );
+    } else {
+        ensure!(d == 256, "the q8 decode kernel is written for D=256, not {d}");
+    }
     ensure!(len > 0, "decode over an empty cache");
     ensure!(q.numel() == nq * d && out.numel() == nq * d, "q/out shape mismatch");
     ensure!(kvh > 0 && nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
@@ -3103,6 +3835,80 @@ pub fn sdpa_masked_bf16(
             q.binding(),
             k_cache.values.binding(),
             v_cache.values.binding(),
+            out.binding(),
+        ],
+        &[
+            &u32_bytes(d),
+            &u32_bytes(max_seq),
+            &u32_bytes(base_pos),
+            &u32_bytes(nq),
+            &u32_bytes(nq / kvh),
+            &scale.to_ne_bytes(),
+            &u32_bytes(window_u32),
+            &cap.to_ne_bytes(),
+        ],
+        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Causal GQA SDPA over affine Q4 block-32 K/V caches (`[kvh, max_seq, D]`)
+/// with arbitrary `m >= 1`, `D <= 256` divisible by 32, optional
+/// `sliding_window`, and optional `logit_softcap`.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_masked_q4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: &KvCache,
+    v_cache: &KvCache,
+    out: &Tensor,
+    base_pos: usize,
+    scale: f32,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+) -> Result<()> {
+    let kv_fmt = Kv::pair_format(&k_cache.kv(), &v_cache.kv())?;
+    ensure!(
+        kv_fmt == KvFormat::Q4,
+        "sdpa_masked_q4 expects KvFormat::Q4, got {kv_fmt:?}"
+    );
+    let (kvh, max_seq, d) = k_cache.kv().shape();
+    ensure!(
+        d > 0 && d <= 256 && d.is_multiple_of(KV_Q4_GROUP),
+        "sdpa_masked_q4 expects 0 < D <= 256 divisible by {KV_Q4_GROUP}, got {d}"
+    );
+    ensure!(
+        q.dtype() == DType::BF16 && out.dtype() == DType::BF16,
+        "sdpa_masked_q4 expects BF16 q and out"
+    );
+    ensure!(
+        q.shape().len() == 3 && out.shape() == q.shape(),
+        "sdpa_masked_q4 expects matching [m, nq, D] q and out"
+    );
+    let (m, nq, qd) = (q.shape()[0], q.shape()[1], q.shape()[2]);
+    ensure!(
+        m > 0 && nq > 0 && qd == d,
+        "sdpa_masked_q4 q shape {:?} incompatible with cache D={d}",
+        q.shape()
+    );
+    ensure!(kvh > 0 && nq.is_multiple_of(kvh), "nq {nq} not a multiple of kvh {kvh}");
+    let end = base_pos
+        .checked_add(m)
+        .ok_or_else(|| anyhow::anyhow!("sdpa_masked_q4 position overflow"))?;
+    ensure!(end <= max_seq, "positions {base_pos}+{m} exceed max_seq {max_seq}");
+    ensure!(nq <= 65535 && m <= 65535, "sdpa_masked_q4 grid ({nq}, {m}) exceeds limit");
+    let window = sliding_window.unwrap_or(0);
+    let window_u32 = if window >= max_seq { 0 } else { window };
+    let cap = logit_softcap.unwrap_or(0.0);
+    let pipeline = ctx.pipeline("sdpa_masked_q4", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            q.binding(),
+            k_cache.values.binding(),
+            k_cache.kv().scales()?.binding(),
+            v_cache.values.binding(),
+            v_cache.kv().scales()?.binding(),
             out.binding(),
         ],
         &[

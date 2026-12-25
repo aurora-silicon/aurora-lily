@@ -539,6 +539,10 @@ impl LoadedGraph {
                         && k_buf.numel() >= m * kv_w
                         && v_buf.numel() >= m * kv_w
                         && y_buf.numel() >= m * q_w
+                        && (self.kv_format == KvFormat::Bf16
+                            || exec.kv_staging.as_ref().is_some_and(|[ks, _]| {
+                                runs[0].pos + m <= ks.shape()[1]
+                            }))
                     {
                         let inp_bf = pool.get(m_attn.inp_name, m)?;
                         let qb_t =
@@ -632,16 +636,44 @@ impl LoadedGraph {
                         mid_pass.memory_barrier()?;
                         let qb_v = qb_t.view(0, &[m, nq, hd])?;
                         let attn_v = attn_bf.view(0, &[m, nq, hd])?;
-                        attention::sdpa_prefill(
-                            ctx,
-                            &mid_pass,
-                            &qb_v,
-                            &kv_k.values,
-                            &kv_v.values,
-                            &attn_v,
-                            run.pos,
-                            m_attn.scale,
-                        )?;
+                        if kv_k.scales.is_some() {
+                            let [ks, vs] = exec
+                                .kv_staging
+                                .as_ref()
+                                .context("q4 ANE prefill missing kv_staging")?;
+                            let cap = ks.shape()[1];
+                            let ks_v = ks.view(0, &[nkv, cap, hd])?;
+                            let vs_v = vs.view(0, &[nkv, cap, hd])?;
+                            let total_len = run.pos + m;
+                            attention::kv_dequant_q4(
+                                ctx, &mid_pass, kv_k, &ks_v, total_len,
+                            )?;
+                            attention::kv_dequant_q4(
+                                ctx, &mid_pass, kv_v, &vs_v, total_len,
+                            )?;
+                            mid_pass.memory_barrier()?;
+                            attention::sdpa_prefill(
+                                ctx,
+                                &mid_pass,
+                                &qb_v,
+                                &ks_v,
+                                &vs_v,
+                                &attn_v,
+                                run.pos,
+                                m_attn.scale,
+                            )?;
+                        } else {
+                            attention::sdpa_prefill(
+                                ctx,
+                                &mid_pass,
+                                &qb_v,
+                                &kv_k.values,
+                                &kv_v.values,
+                                &attn_v,
+                                run.pos,
+                                m_attn.scale,
+                            )?;
+                        }
                         mid_pass.memory_barrier()?;
                         qwen36::attn_gate(
                             ctx, &mid_pass, &attn_bf, &qg_f32, &y_f32, m, nq,
@@ -1094,6 +1126,12 @@ impl LoadedGraph {
                                 attention::scatter_kv(ctx, p, kv_v, &v_v, run.pos)?;
                                 touched.push(&kv_k.values);
                                 touched.push(&kv_v.values);
+                                if let Some(s) = kv_k.scales.as_ref() {
+                                    touched.push(s);
+                                }
+                                if let Some(s) = kv_v.scales.as_ref() {
+                                    touched.push(s);
+                                }
                                 off += run.len;
                             }
                             p.level_barrier(&touched)?;
@@ -1206,18 +1244,33 @@ impl LoadedGraph {
                                     || sliding_window
                                         .is_some_and(|w| run.pos + run.len > w);
                                 if need_masked_sdpa {
-                                    attention::sdpa_masked_bf16(
-                                        ctx,
-                                        p,
-                                        &q_v,
-                                        kv_k,
-                                        kv_v,
-                                        &out_v,
-                                        run.pos,
-                                        *scale,
-                                        *sliding_window,
-                                        *logit_softcap,
-                                    )?;
+                                    if kv_k.kv().format()? == KvFormat::Q4 {
+                                        attention::sdpa_masked_q4(
+                                            ctx,
+                                            p,
+                                            &q_v,
+                                            kv_k,
+                                            kv_v,
+                                            &out_v,
+                                            run.pos,
+                                            *scale,
+                                            *sliding_window,
+                                            *logit_softcap,
+                                        )?;
+                                    } else {
+                                        attention::sdpa_masked_bf16(
+                                            ctx,
+                                            p,
+                                            &q_v,
+                                            kv_k,
+                                            kv_v,
+                                            &out_v,
+                                            run.pos,
+                                            *scale,
+                                            *sliding_window,
+                                            *logit_softcap,
+                                        )?;
+                                    }
                                 } else if run.len == 1 {
                                     let len_t = run.pos + 1;
                                     if split_dirty && len_t > attention::SDPA_SPLIT {
@@ -1243,17 +1296,51 @@ impl LoadedGraph {
                                     }
                                 } else if *head_dim == 256
                                     && *num_q_heads / *num_kv_heads <= 8
+                                    && (kv_k.scales.is_none()
+                                        || exec.kv_staging.as_ref().is_some_and(
+                                            |[ks, _]| {
+                                                run.pos + run.len <= ks.shape()[1]
+                                            },
+                                        ))
                                 {
-                                    attention::sdpa_prefill(
-                                        ctx,
-                                        p,
-                                        &q_v,
-                                        &kv_k.values,
-                                        &kv_v.values,
-                                        &out_v,
-                                        run.pos,
-                                        *scale,
-                                    )?;
+                                    if kv_k.scales.is_some() {
+                                        let [ks, vs] = exec
+                                            .kv_staging
+                                            .as_ref()
+                                            .context("q4 prefill missing kv_staging")?;
+                                        let cap = ks.shape()[1];
+                                        let ks_v = ks.view(
+                                            0,
+                                            &[*num_kv_heads, cap, *head_dim],
+                                        )?;
+                                        let vs_v = vs.view(
+                                            0,
+                                            &[*num_kv_heads, cap, *head_dim],
+                                        )?;
+                                        let total_len = run.pos + run.len;
+                                        attention::kv_dequant_q4(
+                                            ctx, p, kv_k, &ks_v, total_len,
+                                        )?;
+                                        attention::kv_dequant_q4(
+                                            ctx, p, kv_v, &vs_v, total_len,
+                                        )?;
+                                        p.level_barrier(&[&ks_v, &vs_v])?;
+                                        attention::sdpa_prefill(
+                                            ctx, p, &q_v, &ks_v, &vs_v, &out_v,
+                                            run.pos, *scale,
+                                        )?;
+                                    } else {
+                                        attention::sdpa_prefill(
+                                            ctx,
+                                            p,
+                                            &q_v,
+                                            &kv_k.values,
+                                            &kv_v.values,
+                                            &out_v,
+                                            run.pos,
+                                            *scale,
+                                        )?;
+                                    }
                                 } else {
                                     // `sdpa_prefill` requires head_dim == 256; run causal
                                     // `sdpa_decode` per query row for arbitrary head dims.

@@ -1,10 +1,38 @@
 //! Model loading, GGUF/MLX weight decoding, MTP and DFlash2 attachment,
 //! memory fitting, and GDN layout permutation for [`LoadedGraph`].
 
-use super::*;
-use super::forward::{linear_uses_gpu_for, qweight_route};
 #[cfg(target_os = "linux")]
 use super::forward::find_dense_ffn_qweights;
+use super::forward::{linear_uses_gpu_for, qweight_route};
+use super::*;
+
+/// Resolves the attention K/V cache format for the generic GraphIR runner
+/// (`Qwen3.5/3.6` and wired `lily-graph.json` checkpoints). Activates
+/// [`KvFormat::Q4`] when requested via `--kv-cache q4` or `LILY_KV_CACHE=q4`,
+/// and keeps [`KvFormat::Bf16`] otherwise so existing default/`q8` baselines
+/// stay bit-identical.
+fn resolve_generic_kv_format(
+    options: &GraphLoadOptions,
+    kv_shapes: &[(usize, usize)],
+) -> Result<KvFormat> {
+    let env_kv = match std::env::var("LILY_KV_CACHE") {
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().parse::<KvFormat>()?),
+        _ => None,
+    };
+    let requested = env_kv.unwrap_or(options.kv_format);
+    if requested == KvFormat::Q4 {
+        for &(kvh, hd) in kv_shapes {
+            ensure!(
+                hd > 0 && hd <= 256 && hd.is_multiple_of(attention::KV_Q4_GROUP),
+                "--kv-cache q4 requires KV head_dim <= 256 divisible by {}, got {hd} (kvh={kvh})",
+                attention::KV_Q4_GROUP
+            );
+        }
+        Ok(KvFormat::Q4)
+    } else {
+        Ok(KvFormat::Bf16)
+    }
+}
 
 impl LoadedGraph {
     /// Rejects schema fields that require a specialized GraphIR executor and
@@ -73,11 +101,13 @@ impl LoadedGraph {
                     | GraphOp::GqaAttention { log_tau: true, .. }
                     | GraphOp::MoeBlock { situ: true, .. }
                     | GraphOp::MoeBlock { concurrent_shortcut: true, .. }
-                    | GraphOp::MoeBlock { routed_scaling_factor: Some(_), .. } => bail!(
-                        "template {tpl_name:?}: specialized op flag requires a \
+                    | GraphOp::MoeBlock { routed_scaling_factor: Some(_), .. } => {
+                        bail!(
+                            "template {tpl_name:?}: specialized op flag requires a \
                          specialized GraphIR executor and is not yet supported by the \
                          generic runner"
-                    ),
+                        )
+                    }
                     _ => {}
                 }
             }
@@ -871,6 +901,7 @@ impl LoadedGraph {
             None,
         );
         let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
+        let kv_format = resolve_generic_kv_format(options, &kv_shapes)?;
         let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
@@ -903,6 +934,7 @@ impl LoadedGraph {
             acquire_reserve: None,
             context_cap,
             cached_states,
+            kv_format,
             #[cfg(target_os = "linux")]
             ane_ffn: None,
             #[cfg(target_os = "linux")]
@@ -1009,8 +1041,11 @@ impl LoadedGraph {
                     df.config.max_drafts().min(WIDE_MAX_DRAFTS).min(max_spec_drafts),
                 )
             };
-            let vmax = max_spec_drafts
-                .min(if wide_ok { WIDE_MAX_DRAFTS.max(depth) } else { depth });
+            let vmax = max_spec_drafts.min(if wide_ok {
+                WIDE_MAX_DRAFTS.max(depth)
+            } else {
+                depth
+            });
             (depth, vmax)
         } else if self.mtp.is_some() {
             let (depth, vmax) = plan_draft_limits(
@@ -1021,7 +1056,14 @@ impl LoadedGraph {
             );
             (depth.min(max_spec_drafts), vmax.min(max_spec_drafts))
         } else {
-            (0, max_spec_drafts.min(if wide_ok { WIDE_MAX_DRAFTS } else { MTP_MAX_DRAFTS }))
+            (
+                0,
+                max_spec_drafts.min(if wide_ok {
+                    WIDE_MAX_DRAFTS
+                } else {
+                    MTP_MAX_DRAFTS
+                }),
+            )
         };
         self.draft_depth = draft_depth;
         self.verify_max_drafts = verify_max_drafts;
@@ -1071,9 +1113,7 @@ impl LoadedGraph {
         if let Some(p) = std::env::var_os("LILY_QWEN36_MTP") {
             return Ok(Some(p.into()));
         }
-        if gguf
-            .tensor(&format!("blk.{}.nextn.eh_proj.weight", qcfg.n_layer))
-            .is_some()
+        if gguf.tensor(&format!("blk.{}.nextn.eh_proj.weight", qcfg.n_layer)).is_some()
         {
             return Ok(Some(path.to_path_buf()));
         }
@@ -1132,24 +1172,20 @@ impl LoadedGraph {
         let rope_theta = qcfg.rope_theta;
 
         let attn_norm = load_gguf_norm_bf16(ctx, &g, &n("attn_norm.weight"))?;
-        let post_norm =
-            load_gguf_norm_bf16(ctx, &g, &n("post_attention_norm.weight"))?;
+        let post_norm = load_gguf_norm_bf16(ctx, &g, &n("post_attention_norm.weight"))?;
         let q_norm = load_gguf_norm_bf16(ctx, &g, &n("attn_q_norm.weight"))?;
         let k_norm = load_gguf_norm_bf16(ctx, &g, &n("attn_k_norm.weight"))?;
         let head_norm = load_gguf_norm_bf16(ctx, &g, &nextn("shared_head_norm"))?;
         let enorm = mapped.f32(&nextn("enorm"))?;
         let hnorm = mapped.f32(&nextn("hnorm"))?;
         let eh_proj_q = load_gguf_qweight(&g, &mapped, &nextn("eh_proj"), h, 2 * h)?;
-        let attn_q =
-            load_gguf_qweight(&g, &mapped, &n("attn_q.weight"), q_gate, h)?;
+        let attn_q = load_gguf_qweight(&g, &mapped, &n("attn_q.weight"), q_gate, h)?;
         let attn_k = load_gguf_qweight(&g, &mapped, &n("attn_k.weight"), kv_w, h)?;
         let attn_v = load_gguf_qweight(&g, &mapped, &n("attn_v.weight"), kv_w, h)?;
-        let attn_o =
-            load_gguf_qweight(&g, &mapped, &n("attn_output.weight"), h, q_w)?;
+        let attn_o = load_gguf_qweight(&g, &mapped, &n("attn_output.weight"), h, q_w)?;
 
         self.max_linear_k = self.max_linear_k.max(2 * h).max(q_w);
-        self.max_out_features =
-            self.max_out_features.max(q_gate).max(kv_w).max(h);
+        self.max_out_features = self.max_out_features.max(q_gate).max(kv_w).max(h);
         self.max_dequant_elems = self
             .max_dequant_elems
             .max(h * 2 * h)
@@ -1354,11 +1390,9 @@ impl LoadedGraph {
             });
         } else {
             let inter = qcfg.ff_dense;
-            let fg =
-                load_gguf_qweight(&g, &mapped, &n("ffn_gate.weight"), inter, h)?;
+            let fg = load_gguf_qweight(&g, &mapped, &n("ffn_gate.weight"), inter, h)?;
             let fu = load_gguf_qweight(&g, &mapped, &n("ffn_up.weight"), inter, h)?;
-            let fd =
-                load_gguf_qweight(&g, &mapped, &n("ffn_down.weight"), h, inter)?;
+            let fd = load_gguf_qweight(&g, &mapped, &n("ffn_down.weight"), h, inter)?;
             self.max_linear_k = self.max_linear_k.max(inter);
             self.max_out_features = self.max_out_features.max(inter);
             self.max_dequant_elems =
@@ -1368,13 +1402,8 @@ impl LoadedGraph {
             ops.extend([
                 LoadedOp::FusedLinear {
                     input: "mtp_fn".into(),
-                    outputs: vec![
-                        ("mtp_fg".into(), inter),
-                        ("mtp_fu".into(), inter),
-                    ],
-                    weight: LinearWeights::Gguf(GgufLinear {
-                        parts: vec![fg, fu],
-                    }),
+                    outputs: vec![("mtp_fg".into(), inter), ("mtp_fu".into(), inter)],
+                    weight: LinearWeights::Gguf(GgufLinear { parts: vec![fg, fu] }),
                     total_out: gate_up_out,
                 },
                 LoadedOp::SiluMul {
@@ -1444,9 +1473,7 @@ impl LoadedGraph {
     /// embedding table when `lm_head` is absent).
     pub(super) fn lm_head_qweight(&self) -> Option<&QWeight> {
         match &self.lm_head {
-            Some(LinearWeights::Gguf(gw)) if gw.parts.len() == 1 => {
-                gw.parts.first()
-            }
+            Some(LinearWeights::Gguf(gw)) if gw.parts.len() == 1 => gw.parts.first(),
             Some(_) => None,
             None => match &self.embed {
                 EmbedTable::Gguf(q) => Some(q),
@@ -1482,13 +1509,8 @@ impl LoadedGraph {
                 });
             }
         });
-        self.draft_head = Some(QWeight::from_bytes(
-            ctx,
-            &dst,
-            GgmlType::Q4_0,
-            w.cols,
-            w.rows,
-        )?);
+        self.draft_head =
+            Some(QWeight::from_bytes(ctx, &dst, GgmlType::Q4_0, w.cols, w.rows)?);
         Ok(())
     }
 
@@ -2263,6 +2285,7 @@ impl LoadedGraph {
             ane_chunk_m,
         );
         let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
+        let kv_format = resolve_generic_kv_format(options, &kv_shapes)?;
         let mut graph = Self {
             spec: spec.clone(),
             checkpoint_id,
@@ -2295,6 +2318,7 @@ impl LoadedGraph {
             acquire_reserve: None,
             context_cap,
             cached_states,
+            kv_format,
             #[cfg(target_os = "linux")]
             ane_ffn,
             #[cfg(target_os = "linux")]
@@ -2838,8 +2862,7 @@ impl LoadedGraph {
         let cap = capacity.next_multiple_of(4) as u64;
         let mut kv_row_bytes_total = 0u64;
         for &(kvh, hd) in &self.kv_shapes {
-            kv_row_bytes_total +=
-                kvh as u64 * KvFormat::Bf16.row_bytes(hd) as u64;
+            kv_row_bytes_total += kvh as u64 * self.kv_format.row_bytes(hd) as u64;
         }
         if let Some(m) = &self.mtp {
             kv_row_bytes_total +=
@@ -2869,11 +2892,8 @@ impl LoadedGraph {
         }
         let gdn_live = gdn_conv + gdn_state;
         let gdn_snap = gdn_conv + gdn_state_snap;
-        let pending = if self.mtp.is_some() {
-            4 * self.spec.dims.hidden_size as u64
-        } else {
-            0
-        };
+        let pending =
+            if self.mtp.is_some() { 4 * self.spec.dims.hidden_size as u64 } else { 0 };
         let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
             let full_slots = if df.config.has_full_attention() {
                 crate::dflash2::full_ring_slots_for_tokens(
@@ -2913,9 +2933,8 @@ impl LoadedGraph {
         checkpoints: usize,
     ) -> Result<usize> {
         let room = limit.saturating_sub(allocated);
-        let max_ctx = self.spec.dims.max_position_embeddings.min(attention::MAX_SEQ)
-            / 4
-            * 4;
+        let max_ctx =
+            self.spec.dims.max_position_embeddings.min(attention::MAX_SEQ) / 4 * 4;
         let mut lo = 0usize;
         let mut hi = max_ctx / 4;
         while lo < hi {
@@ -2953,9 +2972,8 @@ impl LoadedGraph {
             return None;
         }
         let need = max_seq + self.verify_max_drafts + 2;
-        let capacity = (2 * need)
-            .next_multiple_of(4)
-            .min(capacity_cap(self.context_cap));
+        let capacity =
+            (2 * need).next_multiple_of(4).min(capacity_cap(self.context_cap));
         usize::try_from(self.session_bytes_for(capacity, checkpoints)).ok()
     }
 
@@ -3004,7 +3022,7 @@ impl LoadedGraph {
             plans.push(LayerStatePlan::LinearKv {
                 kv_heads: kvh,
                 head_dim: hd,
-                format: KvFormat::Bf16,
+                format: self.kv_format,
             });
         }
         let with_alt = self.has_dflash2() || self.has_mtp();
@@ -3135,21 +3153,9 @@ fn validate_mtp_gguf(
     check_spec(n("attn_output.weight"), &[c.n_head * c.head_dim, h], DENSE)?;
     if c.is_moe() {
         check_spec(n("ffn_gate_inp.weight"), &[h, c.n_expert], F32)?;
-        check_spec(
-            n("ffn_gate_exps.weight"),
-            &[h, c.ff_expert, c.n_expert],
-            DENSE,
-        )?;
-        check_spec(
-            n("ffn_up_exps.weight"),
-            &[h, c.ff_expert, c.n_expert],
-            DENSE,
-        )?;
-        check_spec(
-            n("ffn_down_exps.weight"),
-            &[c.ff_expert, h, c.n_expert],
-            DENSE,
-        )?;
+        check_spec(n("ffn_gate_exps.weight"), &[h, c.ff_expert, c.n_expert], DENSE)?;
+        check_spec(n("ffn_up_exps.weight"), &[h, c.ff_expert, c.n_expert], DENSE)?;
+        check_spec(n("ffn_down_exps.weight"), &[c.ff_expert, h, c.n_expert], DENSE)?;
         check_spec(n("ffn_gate_inp_shexp.weight"), &[h], F32)?;
         check_spec(n("ffn_gate_shexp.weight"), &[h, c.ff_shared], DENSE)?;
         check_spec(n("ffn_up_shexp.weight"), &[h, c.ff_shared], DENSE)?;

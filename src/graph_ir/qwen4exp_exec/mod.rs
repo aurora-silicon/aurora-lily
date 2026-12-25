@@ -82,13 +82,13 @@ use crate::graph_ir::vision::{
 #[cfg(target_os = "linux")]
 use crate::kernels::attention::{
     GQA_FOLD_MIN_CONTEXT, SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows,
-    q_norm_rope_split_rows, sdpa_rows_split, sdpa_rows_split_nvfp4, sdpa_rows_split_q8,
-    sdpa_rows_split_q8_scratch_numel, sdpa_rows_split_scratch_numel,
-    sdpa_verify_q8_gated,
+    q_norm_rope_split_rows, sdpa_rows_split, sdpa_rows_split_nvfp4, sdpa_rows_split_q4,
+    sdpa_rows_split_q8, sdpa_rows_split_q8_scratch_numel,
+    sdpa_rows_split_scratch_numel, sdpa_verify_q8_gated,
 };
 use crate::kernels::attention::{
-    Kv, KvCache, KvFormat, k_norm_rope_scatter_decode, kv_dequant_nvfp4, kv_dequant_q8,
-    q_norm_rope_split_decode, rope_neox, scatter_kv, sdpa_decode,
+    Kv, KvCache, KvFormat, k_norm_rope_scatter_decode, kv_dequant_nvfp4, kv_dequant_q4,
+    kv_dequant_q8, q_norm_rope_split_decode, rope_neox, scatter_kv, sdpa_decode,
     sdpa_decode_split64_bf16_gated, sdpa_prefill, sdpa_split64_scratch_splits,
     split_q_gate,
 };

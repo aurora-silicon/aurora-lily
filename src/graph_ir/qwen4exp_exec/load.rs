@@ -399,7 +399,6 @@ fn compute_longest_context(
     Ok(context)
 }
 
-
 // --- GGUF loading helpers (reversing llama.cpp qwen4exp layout) ------------
 
 fn f32s(g: &Gguf, name: &str) -> Result<(Vec<f32>, TensorInfo)> {
@@ -1770,7 +1769,6 @@ fn dir_load_mtp(loader: &Loader<'_>, config: &Qwen4ExpConfig) -> Result<MtpW> {
     })
 }
 
-
 impl Qwen4ExpGraphExec {
     /// Opens and zero-copy maps a Qwen4 GGUF (`qwen4exp` / `qwen4_exp` /
     /// `qwen4_moe`) using the validated [`ModelGraphSpec`].
@@ -2236,13 +2234,13 @@ impl Qwen4ExpGraphExec {
             false
         };
         #[cfg(target_os = "linux")]
-        let draft_head_bytes =
-            if allow_draft_head && let Ok(t) = gguf.require(&head_name) {
-                (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4)
-                    as u64
-            } else {
-                0
-            };
+        let draft_head_bytes = if allow_draft_head
+            && let Ok(t) = gguf.require(&head_name)
+        {
+            (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4) as u64
+        } else {
+            0
+        };
         #[cfg(not(target_os = "linux"))]
         let draft_head_bytes = 0u64;
         let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
@@ -2313,51 +2311,55 @@ impl Qwen4ExpGraphExec {
         )?;
 
         let recording = ctx.record_buffers()?;
-        let map_with_optional_headroom = |skip_trunk: Option<usize>,
-                                          check_resident_headroom: bool,
-                                          scr_reserve: u64|
-         -> Result<(Mapped, MultimodalTower, u64)> {
-            let before = ctx.current_allocated() as u64;
-            let mapped = Mapped::map_only(ctx, gguf, |t| {
-                t.name != NGRAM_TABLE
-                    && !(paged && t.name == embed_name)
-                    && !COPIED_SUFFIXES.iter().any(|c| t.name.ends_with(c))
-                    && !block_index(&t.name).is_some_and(|il| il >= first_unused)
-                    && !(skip_trunk.is_some_and(|trunk| {
-                        block_index(&t.name).is_some_and(|il| il < trunk)
-                            && GGUF_REGION_NAMES.iter().any(|s| t.name.ends_with(s))
-                    }))
-            })?;
-            let vision = match (&cfg.vision, mmproj_gguf.as_ref()) {
-                (Some(v), Some(mm)) => {
-                    ensure!(
-                        v.head_dim() == ATTN_D,
-                        "vision head dim {} is not the compiled attention head dim {ATTN_D}",
-                        v.head_dim()
-                    );
-                    MultimodalTower::Qwen4 {
-                        cfg: v.clone(),
-                        weights: Box::new(vision_weights::load_gguf(ctx, mm, v)?),
+        let map_with_optional_headroom =
+            |skip_trunk: Option<usize>,
+             check_resident_headroom: bool,
+             scr_reserve: u64|
+             -> Result<(Mapped, MultimodalTower, u64)> {
+                let before = ctx.current_allocated() as u64;
+                let mapped = Mapped::map_only(ctx, gguf, |t| {
+                    t.name != NGRAM_TABLE
+                        && !(paged && t.name == embed_name)
+                        && !COPIED_SUFFIXES.iter().any(|c| t.name.ends_with(c))
+                        && !block_index(&t.name).is_some_and(|il| il >= first_unused)
+                        && !(skip_trunk.is_some_and(|trunk| {
+                            block_index(&t.name).is_some_and(|il| il < trunk)
+                                && GGUF_REGION_NAMES.iter().any(|s| t.name.ends_with(s))
+                        }))
+                })?;
+                let vision = match (&cfg.vision, mmproj_gguf.as_ref()) {
+                    (Some(v), Some(mm)) => {
+                        ensure!(
+                            v.head_dim() == ATTN_D,
+                            "vision head dim {} is not the compiled attention head dim {ATTN_D}",
+                            v.head_dim()
+                        );
+                        MultimodalTower::Qwen4 {
+                            cfg: v.clone(),
+                            weights: Box::new(vision_weights::load_gguf(ctx, mm, v)?),
+                        }
+                    }
+                    _ => MultimodalTower::None,
+                };
+                let used = (ctx.current_allocated() as u64).saturating_sub(before);
+                if check_resident_headroom {
+                    let rem = base_resident_bytes.saturating_sub(used);
+                    let need =
+                        rem.saturating_add(scr_reserve).saturating_add(plan_session);
+                    if need > 0 {
+                        probe_gpu_headroom(ctx, need)?;
                     }
                 }
-                _ => MultimodalTower::None,
+                Ok((mapped, vision, used))
             };
-            let used = (ctx.current_allocated() as u64).saturating_sub(before);
-            if check_resident_headroom {
-                let rem = base_resident_bytes.saturating_sub(used);
-                let need = rem.saturating_add(scr_reserve).saturating_add(plan_session);
-                if need > 0 {
-                    probe_gpu_headroom(ctx, need)?;
-                }
-            }
-            Ok((mapped, vision, used))
-        };
         #[cfg(target_os = "linux")]
-        let check_resident_headroom =
-            planned.is_none() && ane_budget.ane_auto && ane_budget.ane_prefill.is_some();
+        let check_resident_headroom = planned.is_none()
+            && ane_budget.ane_auto
+            && ane_budget.ane_prefill.is_some();
         #[cfg(not(target_os = "linux"))]
         let check_resident_headroom = false;
-        let mut map_state = (&mut ane_budget, &mut planned, check_resident_headroom, false);
+        let mut map_state =
+            (&mut ane_budget, &mut planned, check_resident_headroom, false);
         let (mapped, vision, mapped_bytes) = fit_with_ane_fallback(
             &mut map_state,
             "qwen4 ane",
@@ -2367,7 +2369,11 @@ impl Qwen4ExpGraphExec {
                     *needs_replan = false;
                 }
                 let skip_trunk = p.as_ref().map(|_| trunk_layers);
-                map_with_optional_headroom(skip_trunk, *check_headroom, b.scratch_reserve)
+                map_with_optional_headroom(
+                    skip_trunk,
+                    *check_headroom,
+                    b.scratch_reserve,
+                )
             },
             |(b, _, check_headroom, needs_replan), _| {
                 if !b.drop_auto_ane() {
@@ -2578,8 +2584,10 @@ impl Qwen4ExpGraphExec {
             }
         }
 
-        let slab_addrs =
-            expert_cache.as_ref().map(ExpertCache::buffer_addresses).unwrap_or_default();
+        let slab_addrs = expert_cache
+            .as_ref()
+            .map(ExpertCache::buffer_addresses)
+            .unwrap_or_default();
         let mut weight_buffers: Vec<Buffer> = mapped
             .buffers()
             .into_iter()
@@ -3037,14 +3045,14 @@ impl Qwen4ExpGraphExec {
                         .with_context(|| format!("expert usage {}", path.display()))?,
                     None => UsageRanking::uniform(num_layers, e),
                 };
-                let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
+                let adapt =
+                    std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
                 let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
-                let live =
-                    LiveUsage::new(&ranking, n_slots, cfg.num_experts_per_tok)
-                        .with_half_life(Some(half_life));
+                let live = LiveUsage::new(&ranking, n_slots, cfg.num_experts_per_tok)
+                    .with_half_life(Some(half_life));
                 ensure!(
                     n_slots >= 2 * e,
                     "an expert cache needs at least {} slots (two layers' worth), got {n_slots}",
@@ -3060,7 +3068,8 @@ impl Qwen4ExpGraphExec {
                     num_layers,
                     e,
                 );
-                let policy = SlotPolicy::new(n_slots, num_layers, e, &ranking, lru_share)?;
+                let policy =
+                    SlotPolicy::new(n_slots, num_layers, e, &ranking, lru_share)?;
                 let pinned_slots = policy.pinned();
                 let mut cache = ExpertCache::new(
                     ctx,
@@ -3105,7 +3114,8 @@ impl Qwen4ExpGraphExec {
                         p.describe()
                     );
                 }
-                cache.fill_and_serve(store, policy, live, adapt, usage_out, prefetch)?;
+                cache
+                    .fill_and_serve(store, policy, live, adapt, usage_out, prefetch)?;
                 Some(cache)
             }
             None => {
@@ -3176,8 +3186,10 @@ impl Qwen4ExpGraphExec {
             _ => MultimodalTower::None,
         };
         loader.finish()?;
-        let slab_addrs =
-            expert_cache.as_ref().map(ExpertCache::buffer_addresses).unwrap_or_default();
+        let slab_addrs = expert_cache
+            .as_ref()
+            .map(ExpertCache::buffer_addresses)
+            .unwrap_or_default();
         let mut weight_buffers: Vec<Buffer> = recording
             .finish()
             .into_iter()
@@ -3360,7 +3372,7 @@ impl Qwen4ExpGraphExec {
             && self.mtp.is_some()
             && self.expert_cache.is_none()
             && self.memory_limit.is_none()
-            && self.kv_format() == KvFormat::Q8
+            && matches!(self.kv_format(), KvFormat::Q8 | KvFormat::Q4)
             && self.verify_max_drafts == MAX_DRAFTS;
         if !resident {
             return;
@@ -3608,5 +3620,4 @@ impl Qwen4ExpGraphExec {
         self.acquire_reserve = Some(peak(self, context)?);
         Ok(context)
     }
-
 }
