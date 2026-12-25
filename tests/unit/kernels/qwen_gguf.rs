@@ -11733,3 +11733,87 @@ fn cmat_q8_0_sk8_abba_timing() {
         }
     }
 }
+
+/// Shared GGUF Q4_K / Q8_0 decode micro-benchmark for `hillclimb.py` covering
+/// real Qwen3.5-4B Q4_K (`H=2560`, `m=1` and `m=6` for `d=5`) and Q8_0 shapes
+/// across `LILY_QG_Q4K_MODE`, `LILY_QG_Q4K_SG`, `LILY_QG_Q8_R`, and
+/// `LILY_QG_Q8_SG`.
+#[test]
+#[ignore = "timing only"]
+fn qwen_gguf_decode_hillclimb_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x9600_7100);
+    let iters: usize = std::env::var("LILY_HILLCLIMB_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+
+    let cases: [(&str, GgmlType, usize, usize, usize); 8] = [
+        ("q35_q4k_in_10240x2560_m1", GgmlType::Q4K, 2560, 10240, 1),
+        ("q35_q4k_mlp_up_9216x2560_m1", GgmlType::Q4K, 2560, 9216, 1),
+        ("q35_q4k_mlp_dn_2560x9216_m1", GgmlType::Q4K, 9216, 2560, 1),
+        ("q35_q4k_mlp_up_9216x2560_m6", GgmlType::Q4K, 2560, 9216, 6),
+        ("q35_q4k_mlp_dn_2560x9216_m6", GgmlType::Q4K, 9216, 2560, 6),
+        ("q8_dense_10240x2560_m1", GgmlType::Q8_0, 2560, 10240, 1),
+        ("q8_dense_2560x6144_m1", GgmlType::Q8_0, 6144, 2560, 1),
+        ("q8_dense_10240x2560_m6", GgmlType::Q8_0, 2560, 10240, 6),
+    ];
+
+    let mut q4k_us = 0.0f64;
+    let mut q4k_bytes = 0.0f64;
+    let mut q8_us = 0.0f64;
+    let mut q8_bytes = 0.0f64;
+
+    for (label, ty, cols, rows, m) in cases {
+        let copies = 4usize;
+        let ws: Vec<QWeight> = (0..copies)
+            .map(|_| {
+                let raw = random_blocks(&mut rng, ty, rows * cols);
+                QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+            })
+            .collect();
+        let (_, x) = bf16_input(&ctx, &mut rng, m * cols);
+        let y = Tensor::zeros(&ctx, &[m * rows], DType::BF16).unwrap();
+
+        let mut best_us = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().unwrap();
+            for i in 0..iters {
+                gemv(&ctx, &pass, &ws[i % copies], &x, &y, m).unwrap();
+                pass.level_barrier(&[&y]).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().unwrap().wait_retain().unwrap();
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            best_us = best_us.min(secs * 1e6 / iters as f64);
+        }
+        let bytes = (ws[0].row_bytes * rows) as f64;
+        let gbps = bytes / (best_us * 1e3);
+        eprintln!("HILLCLIMB_METRIC name={label} us={best_us:.3} gbps={gbps:.2}");
+        if ty == GgmlType::Q4K {
+            q4k_us += best_us;
+            q4k_bytes += bytes;
+        } else {
+            q8_us += best_us;
+            q8_bytes += bytes;
+        }
+    }
+    eprintln!(
+        "HILLCLIMB_METRIC name=q4k_total us={q4k_us:.3} gbps={:.2}",
+        q4k_bytes / (q4k_us * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=q8_total us={q8_us:.3} gbps={:.2}",
+        q8_bytes / (q8_us * 1e3)
+    );
+    let total_us = q4k_us + q8_us;
+    eprintln!(
+        "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
+        (q4k_bytes + q8_bytes) / (total_us * 1e3)
+    );
+}

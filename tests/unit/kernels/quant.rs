@@ -3336,3 +3336,130 @@ fn gemv_q8_r1_i8_bf16_conv4_matches_separate() {
         );
     }
 }
+
+/// Shared affine Q8 (`quant_r1_i8` / `quant_r1_i8_sets`) decode micro-benchmark
+/// covering real Qwen4-35B (`H=2048`) and Qwen3.8/Gemma4/GLM5.3 (`H=2560, 4096`)
+/// shapes across `LILY_Q8_R1_SG`, `LILY_Q8_R1_SMALL_SG`, `LILY_Q8_R1_LMHEAD_SG`,
+/// and `LILY_QWEN4_Q8_R4`. Emits `HILLCLIMB_METRIC` lines for `hillclimb.py`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn quant_r1_i8_decode_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x9810_7100);
+    let iters: usize = std::env::var("LILY_HILLCLIMB_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48);
+    let shapes: [(&str, usize, usize, usize, bool); 7] = [
+        ("qwen4_gdn_in_10240x2048", 10240, 2048, 3, false),
+        ("qwen4_attn_o_2048x4096", 2048, 4096, 1, false),
+        ("qwen4_shexp_down_2048x512", 2048, 512, 4, false),
+        ("qwen4_small_512x2048", 512, 2048, 2, false),
+        ("qwen4_lm_head_248320x2048", 248_320, 2048, 1, true),
+        ("gemma4_dense_8192x2560", 8192, 2560, 1, false),
+        ("glm53_dense_4096x4096", 4096, 4096, 1, false),
+    ];
+
+    let mut total_us = 0.0f64;
+    let mut total_bytes = 0.0f64;
+    let mut qwen4_step_us = 0.0f64;
+    let mut qwen4_step_bytes = 0.0f64;
+
+    for (label, n, k, weight_calls, f32_out) in shapes {
+        let copies = if n > 100_000 { 1usize } else { 4usize };
+        let ws: Vec<QuantWeights> =
+            (0..copies).map(|_| random_weights(&ctx, &mut rng, 8, n, k)).collect();
+        let xv: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let x = Tensor::from_f32_as_bf16(&ctx, &xv, &[k]).expect("x");
+        let y =
+            Tensor::zeros(&ctx, &[n], if f32_out { DType::F32 } else { DType::BF16 })
+                .expect("y");
+        let rep_iters = if n > 100_000 { (iters / 3).max(8) } else { iters };
+
+        let mut best_us = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..rep_iters {
+                gemv_quant(&ctx, &pass, &ws[i % copies], &x, &y).expect("gemv");
+                pass.level_barrier(&[&y]).expect("bar");
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            best_us = best_us.min(secs * 1e6 / rep_iters as f64);
+        }
+        let bytes = (n * k + 4 * n * (k / 64)) as f64;
+        let gbps = bytes / (best_us * 1e3);
+        eprintln!("HILLCLIMB_METRIC name={label} us={best_us:.3} gbps={gbps:.2}");
+        total_us += best_us;
+        total_bytes += bytes;
+        if label.starts_with("qwen4_") {
+            qwen4_step_us += best_us * weight_calls as f64;
+            qwen4_step_bytes += bytes * weight_calls as f64;
+        }
+    }
+
+    // Multi-set `gemv_q8_r1_i8_sets` (Qwen4 shared gate_up 1024 + shared_gate 1).
+    {
+        let k = 2048usize;
+        let copies = 4usize;
+        let w0s: Vec<QuantWeights> =
+            (0..copies).map(|_| random_weights(&ctx, &mut rng, 8, 1024, k)).collect();
+        let w1s: Vec<QuantWeights> =
+            (0..copies).map(|_| random_weights(&ctx, &mut rng, 8, 256, k)).collect();
+        let xv: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let x = Tensor::from_f32_as_bf16(&ctx, &xv, &[k]).expect("x");
+        let y0 = Tensor::zeros(&ctx, &[1024], DType::BF16).expect("y0");
+        let y1 = Tensor::zeros(&ctx, &[256], DType::F32).expect("y1");
+        let mut best_us = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..iters {
+                gemv_quant_sets(
+                    &ctx,
+                    &pass,
+                    &x,
+                    &[(&w0s[i % copies], &y0), (&w1s[i % copies], &y1)],
+                )
+                .expect("sets");
+                pass.level_barrier(&[&y0, &y1]).expect("bar");
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            best_us = best_us.min(secs * 1e6 / iters as f64);
+        }
+        let bytes = (1280 * k + 4 * 1280 * (k / 64)) as f64;
+        let gbps = bytes / (best_us * 1e3);
+        eprintln!(
+            "HILLCLIMB_METRIC name=qwen4_sets_1024p256x2048 us={best_us:.3} gbps={gbps:.2}"
+        );
+        total_us += best_us;
+        total_bytes += bytes;
+        qwen4_step_us += best_us * 4.0;
+        qwen4_step_bytes += bytes * 4.0;
+    }
+
+    eprintln!(
+        "HILLCLIMB_METRIC name=qwen4_weighted us={qwen4_step_us:.3} gbps={:.2}",
+        qwen4_step_bytes / (qwen4_step_us * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
+        total_bytes / (total_us * 1e3)
+    );
+}

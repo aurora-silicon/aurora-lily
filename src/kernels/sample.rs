@@ -3,7 +3,7 @@
 
 use anyhow::{Result, ensure};
 
-use crate::kernels::elementwise::{ARGMAX_GROUPS, argmax_f32};
+use crate::kernels::elementwise::{ARGMAX_GROUPS, argmax_f32, argmax_groups_for};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
@@ -12,6 +12,7 @@ const SOURCE: &str = "";
 const TG: usize = 1024;
 const PREP_TG: usize = 256;
 const PREP_GROUPS: usize = 64;
+const PREP_GROUPS_MAX: usize = 256;
 /// Largest candidate set the kernel considers; larger `top_k` values (and
 /// "no top-k") are capped here.
 pub const SAMPLE_K_CAP: usize = 1024;
@@ -101,14 +102,42 @@ const LOCAL_GROUPS: usize = 64;
 const LOCAL_GROUPS_MAX: usize = 256;
 const LOCAL_K_MAX: usize = 64;
 
-fn local_groups() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
+fn prep_groups(ctx: &MetalContext) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        std::env::var("LILY_SAMPLE_PREP_GROUPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=PREP_GROUPS_MAX).contains(n))
+    });
+    // Hill-climbed on M5 Ultra (80-core G17D, 2026-12-24): PREP_GROUPS=256 +
+    // LOCAL_GROUPS=32 cut V=248320 top-k=20 sampling by 19.5% (53.3 -> 42.9 us,
+    // 4/4 interleaved wins).
+    env.unwrap_or_else(|| {
+        #[cfg(target_os = "linux")]
+        if ctx.is_m5_ultra() {
+            return 256;
+        }
+        let _ = ctx;
+        PREP_GROUPS
+    })
+}
+
+fn local_groups(ctx: &MetalContext) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
         std::env::var("LILY_SAMPLE_LOCAL_GROUPS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|n| (1..=LOCAL_GROUPS_MAX).contains(n))
-            .unwrap_or(LOCAL_GROUPS)
+    });
+    env.unwrap_or_else(|| {
+        #[cfg(target_os = "linux")]
+        if ctx.is_m5_ultra() {
+            return 32;
+        }
+        let _ = ctx;
+        LOCAL_GROUPS
     })
 }
 
@@ -132,7 +161,7 @@ impl SamplerScratch {
         Ok(Self {
             adjusted: Tensor::zeros(ctx, &[vocab], DType::F32)?,
             counts: Tensor::zeros(ctx, &[vocab], DType::U32)?,
-            maxima: Tensor::zeros(ctx, &[PREP_GROUPS], DType::F32)?,
+            maxima: Tensor::zeros(ctx, &[PREP_GROUPS_MAX], DType::F32)?,
             argmax_partials: Tensor::zeros(ctx, &[2 * ARGMAX_GROUPS], DType::U32)?,
             local_ids: Tensor::zeros(
                 ctx,
@@ -154,8 +183,8 @@ impl SamplerScratch {
         draws: &Tensor,
         rows: usize,
     ) -> Result<bool> {
-        if rows < 2
-            || rows > self.adjusted.numel().min(self.local_ids.numel()) / ARGMAX_GROUPS
+        let groups = argmax_groups_for(ctx);
+        if rows < 2 || rows > self.adjusted.numel().min(self.local_ids.numel()) / groups
         {
             return Ok(false);
         }
@@ -339,6 +368,7 @@ fn encode_draw(
     params.validate()?;
     let (temperature, top_k) = params.effective();
     let penalties = u32_bytes(usize::from(params.uses_penalties()));
+    let pg = prep_groups(ctx);
     let prepare = ctx.pipeline("sample_prepare_f32", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &prepare,
@@ -355,16 +385,14 @@ fn encode_draw(
             &f32_bytes(params.repetition_penalty),
             &u32_bytes(v),
             &penalties,
+            &u32_bytes(pg),
         ],
-        Grid::Threadgroups {
-            groups: (PREP_GROUPS, 1, 1),
-            threadgroup: (PREP_TG, 1, 1),
-        },
+        Grid::Threadgroups { groups: (pg, 1, 1), threadgroup: (PREP_TG, 1, 1) },
     )?;
     pass.level_barrier(&[&scratch.adjusted, &scratch.maxima])?;
-    // Two phases for small k (the server's top-k 20): 64 threadgroups each
+    // Two phases for small k (the server's top-k 20): threadgroups each
     // select their slice's top-k, and the draw selects over the union.
-    let groups = local_groups();
+    let groups = local_groups(ctx);
     let two_phase = top_k <= LOCAL_K_MAX && v > 4 * groups * top_k && two_phase_on();
     let (select_v, mapped) = if two_phase {
         let local = ctx.pipeline("sample_local_topk_f32", SOURCE, MslVersion::V3_1)?;
@@ -375,7 +403,7 @@ fn encode_draw(
                 scratch.maxima.binding(),
                 scratch.local_ids.binding(),
             ],
-            &[&u32_bytes(top_k), &u32_bytes(v), &u32_bytes(groups)],
+            &[&u32_bytes(top_k), &u32_bytes(v), &u32_bytes(groups), &u32_bytes(pg)],
             Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (TG, 1, 1) },
         )?;
         pass.level_barrier(&[&scratch.local_ids])?;
@@ -429,6 +457,7 @@ fn encode_draw(
             step,
             Param::U32(u32::from(params.uses_penalties())),
             Param::U32(mapped as u32),
+            Param::U32(pg as u32),
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (TG, 1, 1) },
     )

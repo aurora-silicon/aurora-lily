@@ -700,3 +700,116 @@ fn greedy_verification_matches_scalar_for_ragged_rows() -> Result<()> {
     assert!(sampler.counts.to_u32()?.iter().all(|&n| n == 0));
     Ok(())
 }
+
+/// Large-vocabulary (`V = 248_320`) argmax + sampling micro-benchmark for
+/// `hillclimb.py` across `LILY_ARGMAX_GROUPS`, `LILY_ARGMAX_VEC4`,
+/// `LILY_SAMPLE_PREP_GROUPS`, `LILY_SAMPLE_LOCAL_GROUPS`, and
+/// `LILY_SAMPLE_TWO_PHASE`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn argmax_sample_hillclimb_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x5a00_7100);
+    let iters: usize = std::env::var("LILY_HILLCLIMB_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let v = 248_320usize;
+    let logits_v: Vec<f32> = (0..6 * v).map(|_| rng.gen_range(-12.0..6.0)).collect();
+    let t_logits = Tensor::from_f32(&ctx, &logits_v, &[6, v]).expect("logits");
+    let t_row0 = t_logits.view(0, &[v]).expect("row0");
+    let scratch = SamplerScratch::new(&ctx, v).expect("scratch");
+    let out1 = Tensor::zeros(&ctx, &[1], DType::U32).expect("out1");
+    let out6 = Tensor::zeros(&ctx, &[6], DType::U32).expect("out6");
+    let tokens6 = Tensor::zeros(&ctx, &[6], DType::U32).expect("tokens6");
+
+    let time_us = |f: &dyn Fn(&ComputePass<'_>, usize)| -> f64 {
+        let mut best = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..iters {
+                f(&pass, i);
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            best = best.min(secs * 1e6 / iters as f64);
+        }
+        best
+    };
+
+    let argmax_m1 = time_us(&|pass, _| {
+        argmax_f32(&ctx, pass, &t_row0, &scratch.argmax_partials, &out1).unwrap();
+        pass.level_barrier(&[&out1]).unwrap();
+    });
+    let argmax_m4 = time_us(&|pass, _| {
+        VerifySampling {
+            logits: &t_logits.view(0, &[4, v]).unwrap(),
+            tokens: &tokens6.view(0, &[4]).unwrap(),
+            draws: &out6.view(0, &[4]).unwrap(),
+            sampler: &scratch,
+            params: &SamplingParams::greedy(),
+            step0: 0,
+            rows: 4,
+            use_spec: false,
+            barriers: VerifyBarriers::AfterEachLevel,
+        }
+        .encode(&ctx, pass, |_| unreachable!())
+        .unwrap();
+    });
+    let argmax_m6 = time_us(&|pass, _| {
+        VerifySampling {
+            logits: &t_logits,
+            tokens: &tokens6,
+            draws: &out6,
+            sampler: &scratch,
+            params: &SamplingParams::greedy(),
+            step0: 0,
+            rows: 6,
+            use_spec: false,
+            barriers: VerifyBarriers::AfterEachLevel,
+        }
+        .encode(&ctx, pass, |_| unreachable!())
+        .unwrap();
+    });
+    let topk20_params = SamplingParams {
+        temperature: 1.0,
+        top_k: 20,
+        top_p: 0.95,
+        seed: 7,
+        ..SamplingParams::greedy()
+    };
+    let sample_topk20 = time_us(&|pass, i| {
+        sample_f32(&ctx, pass, &t_row0, &scratch, &topk20_params, i, &out1).unwrap();
+        pass.level_barrier(&[&out1]).unwrap();
+    });
+
+    let b1 = (v * 4) as f64;
+    eprintln!(
+        "HILLCLIMB_METRIC name=argmax_m1 us={argmax_m1:.3} gbps={:.2}",
+        b1 / (argmax_m1 * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=argmax_m4 us={argmax_m4:.3} gbps={:.2}",
+        (4.0 * b1) / (argmax_m4 * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=argmax_m6 us={argmax_m6:.3} gbps={:.2}",
+        (6.0 * b1) / (argmax_m6 * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=sample_topk20 us={sample_topk20:.3} gbps={:.2}",
+        (2.0 * b1) / (sample_topk20 * 1e3)
+    );
+    let total_us = argmax_m1 + argmax_m4 + argmax_m6 + sample_topk20;
+    eprintln!(
+        "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
+        (13.0 * b1) / (total_us * 1e3)
+    );
+}

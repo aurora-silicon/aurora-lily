@@ -4087,3 +4087,202 @@ fn moe_q8_timing() {
         }
     }
 }
+
+/// Shared MoE decode micro-benchmark (`moe_gather_gemv_q8_i8` &
+/// `moe_gather_gemv_q4_i8` gate_up + down_combine) for `hillclimb.py` across
+/// `LILY_MOE_GU_SG`, `LILY_MOE_DOWN_ROWS`, and `LILY_QWEN4_MOE_M1_I8`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn moe_decode_hillclimb_timing() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x08be_7100);
+    let iters: usize = std::env::var("LILY_HILLCLIMB_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48);
+    let layers = 4usize;
+
+    // Q8 Qwen4-35B decode shape: E=256, H=2048, inter=512, top_k=8, gs=64.
+    let (e, h, inter, gs, top_k) = (256usize, 2048usize, 512usize, 64usize, 8usize);
+    let q8_stacks: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..layers)
+        .map(|_| {
+            (
+                random_q8_stack_gpu(&ctx, &mut rng, e * inter, h, gs),
+                random_q8_stack_gpu(&ctx, &mut rng, e * inter, h, gs),
+                random_q8_stack_gpu(&ctx, &mut rng, e * h, inter, gs),
+            )
+        })
+        .collect();
+    let routings = 16usize;
+    let q8_inputs: Vec<SmallmInputs> = (0..routings)
+        .map(|_| smallm_inputs(&ctx, &mut rng, e, h, h, 1, top_k, "random"))
+        .collect();
+    let ea = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("ea");
+    let out = Tensor::zeros(&ctx, &[h], DType::BF16).expect("out");
+    let sh_gate = Tensor::zeros(&ctx, &[1], DType::F32).expect("sg");
+
+    let time_us = |f: &dyn Fn(&ComputePass<'_>, usize)| -> f64 {
+        let mut best = f64::INFINITY;
+        for _ in 0..3 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..iters {
+                f(&pass, i);
+            }
+            let t0 = std::time::Instant::now();
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let secs = done
+                .timing()
+                .ok()
+                .map(|t| t.gpu_end_secs - t.gpu_start_secs)
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            best = best.min(secs * 1e6 / iters as f64);
+        }
+        best
+    };
+
+    let q8_gu_us = time_us(&|pass, i| {
+        let (gate, up, _) = &q8_stacks[i % layers];
+        let inp = &q8_inputs[i % routings];
+        moe_gather_gemv_gate_up(&ctx, pass, gate, up, inter, &inp.x, &inp.indices, &ea)
+            .unwrap();
+        pass.level_barrier(&[&ea]).unwrap();
+    });
+    let q8_dn_us = time_us(&|pass, i| {
+        let (_, _, down) = &q8_stacks[i % layers];
+        let inp = &q8_inputs[i % routings];
+        moe_gather_gemv_down_combine(
+            &ctx,
+            pass,
+            down,
+            h,
+            &ea,
+            &inp.indices,
+            &inp.scores,
+            Some((&inp.shared_out, &sh_gate)),
+            &out,
+        )
+        .unwrap();
+        pass.level_barrier(&[&out]).unwrap();
+    });
+    let q8_bytes = |rows: usize, k: usize| (rows * k + 4 * rows * k / gs) as f64;
+    let q8_gu_b = top_k as f64 * 2.0 * q8_bytes(inter, h);
+    let q8_dn_b = top_k as f64 * q8_bytes(h, inter);
+    eprintln!(
+        "HILLCLIMB_METRIC name=q8_gate_up us={q8_gu_us:.3} gbps={:.2}",
+        q8_gu_b / (q8_gu_us * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=q8_down_combine us={q8_dn_us:.3} gbps={:.2}",
+        q8_dn_b / (q8_dn_us * 1e3)
+    );
+    let q8_pair = q8_gu_us + q8_dn_us;
+    eprintln!(
+        "HILLCLIMB_METRIC name=q8_pair us={q8_pair:.3} gbps={:.2}",
+        (q8_gu_b + q8_dn_b) / (q8_pair * 1e3)
+    );
+
+    // Q4 MoE decode shape: E=128, H=2560, inter=768, top_k=10, gs=64.
+    let (e4, h4, inter4, top_k4) = (128usize, 2560usize, 768usize, 10usize);
+    let mk_q4 = |rng: &mut StdRng, rows: usize, k_in: usize| -> QuantWeights {
+        let words = k_in / 8;
+        let groups = k_in / gs;
+        let mut codes = vec![0u32; rows * words];
+        rng.fill(&mut codes[..]);
+        let scales: Vec<bf16> = (0..rows * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(0.01f32..0.1)))
+            .collect();
+        let biases: Vec<bf16> = (0..rows * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(-1.0f32..0.0)))
+            .collect();
+        QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[rows, words],
+                DType::U32,
+            )
+            .expect("q4 codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[rows, groups],
+                DType::BF16,
+            )
+            .expect("q4 scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[rows, groups],
+                DType::BF16,
+            )
+            .expect("q4 biases"),
+            group_size: gs,
+            bits: 4,
+        }
+    };
+    let q4_stacks: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..layers)
+        .map(|_| {
+            (
+                mk_q4(&mut rng, e4 * inter4, h4),
+                mk_q4(&mut rng, e4 * inter4, h4),
+                mk_q4(&mut rng, e4 * h4, inter4),
+            )
+        })
+        .collect();
+    let q4_inputs: Vec<SmallmInputs> = (0..routings)
+        .map(|_| smallm_inputs(&ctx, &mut rng, e4, h4, h4, 1, top_k4, "random"))
+        .collect();
+    let ea4 = Tensor::zeros(&ctx, &[top_k4, inter4], DType::BF16).expect("ea4");
+    let out4 = Tensor::zeros(&ctx, &[h4], DType::BF16).expect("out4");
+    let q4_gu_us = time_us(&|pass, i| {
+        let (gate, up, _) = &q4_stacks[i % layers];
+        let inp = &q4_inputs[i % routings];
+        moe_gather_gemv_gate_up(
+            &ctx,
+            pass,
+            gate,
+            up,
+            inter4,
+            &inp.x,
+            &inp.indices,
+            &ea4,
+        )
+        .unwrap();
+        pass.level_barrier(&[&ea4]).unwrap();
+    });
+    let q4_dn_us = time_us(&|pass, i| {
+        let (_, _, down) = &q4_stacks[i % layers];
+        let inp = &q4_inputs[i % routings];
+        moe_gather_gemv_down_combine(
+            &ctx,
+            pass,
+            down,
+            h4,
+            &ea4,
+            &inp.indices,
+            &inp.scores,
+            Some((&inp.shared_out, &sh_gate)),
+            &out4,
+        )
+        .unwrap();
+        pass.level_barrier(&[&out4]).unwrap();
+    });
+    let q4_bytes = |rows: usize, k: usize| (rows * k / 2 + 4 * rows * k / gs) as f64;
+    let q4_gu_b = top_k4 as f64 * 2.0 * q4_bytes(inter4, h4);
+    let q4_dn_b = top_k4 as f64 * q4_bytes(h4, inter4);
+    eprintln!(
+        "HILLCLIMB_METRIC name=q4_gate_up us={q4_gu_us:.3} gbps={:.2}",
+        q4_gu_b / (q4_gu_us * 1e3)
+    );
+    eprintln!(
+        "HILLCLIMB_METRIC name=q4_down_combine us={q4_dn_us:.3} gbps={:.2}",
+        q4_dn_b / (q4_dn_us * 1e3)
+    );
+    let total_us = q8_pair + q4_gu_us + q4_dn_us;
+    eprintln!(
+        "HILLCLIMB_METRIC name=total us={total_us:.3} gbps={:.2}",
+        (q8_gu_b + q8_dn_b + q4_gu_b + q4_dn_b) / (total_us * 1e3)
+    );
+}
