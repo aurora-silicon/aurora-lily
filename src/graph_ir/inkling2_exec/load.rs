@@ -2724,6 +2724,8 @@ impl Inkling2GraphExec {
         if let Some(df_dir) = &dflash2_dir {
             let q8_codebooks = self.memory_limit.is_some() && !ctx.matrix_units();
             let pack = crate::dflash2::resolve_dflash2_pack(q8_codebooks);
+            // The rings on disk hold what these weights and this config made.
+            let drafter = checkpoint::dir_generation(df_dir).ok();
             let mut df = crate::dflash2::DFlash2Weights::load_with_codebooks(
                 ctx,
                 df_dir,
@@ -2764,6 +2766,13 @@ impl Inkling2GraphExec {
                 1,
                 df.config.max_drafts().min(crate::inkling2::dspark::MAX_DRAFTS),
             );
+            // The state here does not grow a `full_attention` layer's ring with
+            // the context, so there would be rows missing on disk.
+            let drafter = drafter.filter(|_| !df.config.has_full_attention());
+            self.checkpoint_id =
+                self.checkpoint_id.take().zip(drafter).map(|(id, d)| {
+                    format!("{id};dflash2={d}-{}-{q8_codebooks}", pack.label())
+                });
             self.dflash2 = Some(Box::new(df));
             if self.output.ty == GgmlType::Bf16 && self.output.mlx.is_none() {
                 self.draft_output = Some(if self.memory_limit.is_none() {

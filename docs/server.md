@@ -452,10 +452,12 @@ See [Inkling 2 memory and timings](inkling2.md#short-sessions-and-checkpoint-cos
 The session cache keeps recent conversations' state in GPU memory and
 can spill the rest to disk (`--disk-cache-bytes`). All eight generation
 backends support disk reuse for base text checkpoints. The new Gemma 4
-and Inkling 2 formats require GGUF loads without vision, ANE or an
-external drafter. DeepSeek disables reuse with DSpark, and GLM with
-DFlash2. The server keeps incompatible layouts separate by checkpoint
-and execution settings.
+and Inkling 2 formats require GGUF loads without vision or ANE. Gemma 4
+also requires a load without an external drafter. Inkling 2 stores the
+DFlash2 context with the session and disables reuse with DSpark. DeepSeek
+disables reuse with DSpark, and GLM with DFlash2. The server keeps
+incompatible layouts separate by checkpoint, drafter and execution
+settings.
 
 The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 

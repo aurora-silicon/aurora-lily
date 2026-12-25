@@ -1366,7 +1366,8 @@ user message opened before the agreement begins: the position right after
 the last complete `<|im_start|>user\n` (the template's user-turn opener,
 `[248045, 846, 198]` for this tokenizer, found by encoding the opener text
 the way the rendered prompt is encoded; message text cannot spell one,
-since its `<|im_start|>` is plain text) within the agreement, provided it
+since its `<|im_start|>` is plain text; Inkling 2 opens a user message with
+the single token `<|message_user|>`) within the agreement, provided it
 still lies at least `--durable-min-tokens` beyond the resume position;
 otherwise the boundary stays the agreement. The snapped boundary is a prefix
 both prompts share, images included, and never inside an image span (the

@@ -1559,3 +1559,41 @@ fn decoded_media_budget_bounds_inflight_and_wakes_on_drop_or_shutdown() {
     t3.join().unwrap();
     drop(g_hold);
 }
+
+/// The marker the durable boundary looks for, in the templates that have one.
+#[test]
+fn the_user_turn_opener_follows_the_template() {
+    let tokenizer = |markers: &[&str]| {
+        let mut vocab = serde_json::json!({"u": 0, "s": 1, "e": 2, "r": 3, "\n": 4});
+        let mut added = Vec::new();
+        for (i, marker) in markers.iter().enumerate() {
+            vocab[*marker] = (10 + i).into();
+            added.push(serde_json::json!({
+                "id": 10 + i, "content": marker, "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }));
+        }
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": added, "normalizer": null, "post_processor": null,
+            "pre_tokenizer": {
+                "type": "Split", "pattern": {"Regex": "[\\s\\S]"},
+                "behavior": "Isolated", "invert": false
+            },
+            "decoder": {"type": "Fuse"},
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "u"}
+        });
+        let inner = tokenizers::Tokenizer::from_bytes(json.to_string().as_bytes());
+        crate::tokenizer::Tokenizer::new(
+            inner.expect("tokenizer"),
+            &serde_json::Value::Null,
+            "{{ messages[0].content }}".to_owned(),
+        )
+        .expect("template")
+    };
+    assert_eq!(user_turn_opener(&tokenizer(&["<|im_start|>"])), [10, 0, 1, 2, 3, 4]);
+    // Inkling 2 opens a message with one token for its author.
+    let inkling = tokenizer(&["<|message_system|>", "<|message_user|>"]);
+    assert_eq!(user_turn_opener(&inkling), [11]);
+    assert!(user_turn_opener(&tokenizer(&["<|other|>"])).is_empty());
+}

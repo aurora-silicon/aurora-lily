@@ -1481,8 +1481,9 @@ impl Inkling2GraphExec {
 
     /// Persistence format tag binding disk snapshots to this checkpoint and
     /// execution policy. Returns `None` for native safetensors directories or
-    /// when ANE prefill, vision, or speculative drafters are active (matching
-    /// `src/inkling2/engine.rs`).
+    /// when ANE prefill, vision, or DSpark are active. A DFlash2 drafter is part
+    /// of the tag through `checkpoint_id`; one with `full_attention` layers
+    /// takes the id away.
     pub(crate) fn persistence_format(&self) -> Option<String> {
         #[cfg(target_os = "linux")]
         if self.ane.is_some() {
@@ -1495,10 +1496,7 @@ impl Inkling2GraphExec {
             KvFormat::Bf16 => id.clone(),
             other => format!("{id};kv_format={}", other.name()),
         };
-        (!self.vision.disables_persistence()
-            && self.dspark.is_none()
-            && self.dflash2.is_none())
-        .then(|| {
+        (!self.vision.disables_persistence() && self.dspark.is_none()).then(|| {
             checkpoint::tag(
                 "inkling2",
                 &id,
@@ -1514,7 +1512,8 @@ impl Inkling2GraphExec {
         ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<Inkling2GraphSnapshot> {
-        read_recurrent(&self.cfg, self.kv_format, ctx, r)
+        let dflash2 = self.dflash2.as_ref().map(|df| &df.config);
+        read_recurrent(&self.cfg, self.kv_format, dflash2, ctx, r)
     }
 }
 
