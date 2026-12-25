@@ -2800,7 +2800,7 @@ fn gemm_skinny_cmat_m_invariance_bits() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(0xc3a7_0002);
-    let ms = [1usize, 2, 4, 5, 8, 9, 12, 16];
+    let ms = [1usize, 2, 3, 4, 5, 6, 8, 9, 12, 16];
     let max_m = *ms.iter().max().expect("max_m");
     for bits in [8usize, 4] {
         for (gs, k, n) in [
@@ -2922,6 +2922,125 @@ fn gemm_skinny_cmat_stack_matches_slices_bits() {
                         start += width;
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Checks `gemm_skinny_cmat_sets` (2..=4 sets, odd `N`, mixed BF16/F32
+/// outputs) and `gemm_skinny_cmat_hc_inject` (Q4/Q8, `sk = 1/4/8`, odd `H`)
+/// across `M = 1, 2, 3, 4, 6, 8, 12, 16` against individual `dispatch_cmat_sk`
+/// (+ `hc_inject_bf16`) bit-for-bit and against the CPU reference.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_cmat_sets_and_hc_inject_bits() {
+    let ctx = MetalContext::new().expect("vulkan context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping gemm_skinny_cmat_sets_and_hc_inject_bits: no matrix units");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xc3a7_0005);
+    let ms = [1usize, 2, 3, 4, 6, 8, 12, 16];
+
+    // Multi-set cooperative-matrix dispatch: 2, 3, and 4 sets with odd N and
+    // mixed BF16/F32 outputs must be bit-identical to individual cmat dispatches.
+    for bits in [8usize, 4] {
+        for (gs, k) in [(64usize, 512usize), (64, 1024), (32, 256)] {
+            let ns = [63usize, 17, 1, 33];
+            let dts = if bits == 8 {
+                [DType::BF16, DType::BF16, DType::BF16, DType::F32]
+            } else {
+                [DType::BF16, DType::F32, DType::BF16, DType::BF16]
+            };
+            let ws_deq: Vec<(QuantWeights, Vec<f32>)> = ns
+                .iter()
+                .map(|&n| random_quant_cmat(&ctx, &mut rng, n, k, gs, bits))
+                .collect();
+            let sk = cmat_sk(k, gs, bits);
+            for &m in &ms {
+                let a = random_vec(&mut rng, m * k);
+                let a_r = cpu_ref::round_bf16(&a);
+                let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+                for set_cnt in [2usize, 3, 4] {
+                    let cs_fused: Vec<Tensor> = (0..set_cnt)
+                        .map(|s| Tensor::zeros(&ctx, &[m, ns[s]], dts[s]).expect("cf"))
+                        .collect();
+                    let cs_ref: Vec<Tensor> = (0..set_cnt)
+                        .map(|s| Tensor::zeros(&ctx, &[m, ns[s]], dts[s]).expect("cr"))
+                        .collect();
+                    let sets: Vec<(&QuantWeights, &Tensor)> =
+                        (0..set_cnt).map(|s| (&ws_deq[s].0, &cs_fused[s])).collect();
+                    let pass = ctx.begin().expect("pass");
+                    dispatch_cmat_sets_sk(&ctx, &pass, &ta, &sets, sk)
+                        .expect("cmat sets sk");
+                    for s in 0..set_cnt {
+                        dispatch_cmat_sk(
+                            &ctx,
+                            &pass,
+                            &ta,
+                            &ws_deq[s].0,
+                            &cs_ref[s],
+                            (m, k, ns[s]),
+                            sk,
+                        )
+                        .expect("ref cmat");
+                    }
+                    pass.commit_wait().expect("commit");
+                    for s in 0..set_cnt {
+                        assert_eq!(
+                            cs_fused[s].contents(),
+                            cs_ref[s].contents(),
+                            "cmat_sets mismatch bits={bits} gs={gs} k={k} m={m} cnt={set_cnt} s={s}"
+                        );
+                        if m == 6 && set_cnt == 4 {
+                            let expected =
+                                cpu_ref::gemm_nt(&a_r, &ws_deq[s].1, m, k, ns[s]);
+                            cpu_ref::assert_close(
+                                &cs_fused[s].to_f32().expect("f32"),
+                                &expected,
+                                ATOL_REG,
+                                RTOL_REG,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fused cooperative-matrix + HC inject: bit-identical to cmat + hc_inject_bf16.
+    let g = 4usize;
+    for bits in [8usize, 4] {
+        for (gs, k, h) in [(64usize, 512usize, 63usize), (64, 1024, 128)] {
+            let (w, _) = random_quant_cmat(&ctx, &mut rng, h, k, gs, bits);
+            let sk = cmat_sk(k, gs, bits);
+            for &m in &ms {
+                let a = random_vec(&mut rng, m * k);
+                let hv = random_vec(&mut rng, m * g * h);
+                let iv = random_vec(&mut rng, m * g);
+                let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+                let tinj = Tensor::from_f32_as_bf16(&ctx, &iv, &[m, g]).expect("inj");
+                let h_fused =
+                    Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hf");
+                let h_ref =
+                    Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hr");
+                let branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("br");
+                let pass = ctx.begin().expect("pass");
+                gemm_skinny_cmat_hc_inject(&ctx, &pass, &ta, &w, &h_fused, &tinj, m, g)
+                    .expect("cmat hc inject");
+                dispatch_cmat_sk(&ctx, &pass, &ta, &w, &branch, (m, k, h), sk)
+                    .expect("ref cmat");
+                pass.level_barrier(&[&branch]).expect("barrier");
+                crate::kernels::hc::hc_inject_bf16(
+                    &ctx, &pass, &h_ref, &branch, &tinj, h, g,
+                )
+                .expect("ref inject");
+                pass.commit_wait().expect("commit");
+                assert_eq!(
+                    h_fused.contents(),
+                    h_ref.contents(),
+                    "cmat_hc_inject mismatch bits={bits} gs={gs} k={k} h={h} m={m}"
+                );
             }
         }
     }

@@ -607,7 +607,11 @@ pub fn moe_smallm_gate_up(
                 "moe_smallm_q4_gate_up_large"
             }
         } else if i8 {
-            if m <= 4 { "moe_smallm_q8_gate_up_r4_i8" } else { "moe_smallm_q8_gate_up_r8_i8" }
+            if m <= 4 {
+                "moe_smallm_q8_gate_up_r4_i8"
+            } else {
+                "moe_smallm_q8_gate_up_r8_i8"
+            }
         } else {
             name
         };
@@ -700,10 +704,11 @@ pub fn moe_smallm_down_combine(
         if !vulkan_rows {
             ("moe_smallm_q8_down_combine_l", 4)
         } else if ctx.shader_int8() {
-            if large_stack(w) {
-                ("moe_smallm_q8_down_combine_large_i8", 4)
-            } else {
-                ("moe_smallm_q8_down_combine_i8", 4)
+            match (w.in_features() <= 512, large_stack(w)) {
+                (true, true) => ("moe_smallm_q8_down_combine_large_k512_i8", 4),
+                (true, false) => ("moe_smallm_q8_down_combine_k512_i8", 4),
+                (false, true) => ("moe_smallm_q8_down_combine_large_i8", 4),
+                (false, false) => ("moe_smallm_q8_down_combine_i8", 4),
             }
         } else if large_stack(w) {
             ("moe_smallm_q8_down_combine_large", 4)
@@ -874,13 +879,15 @@ pub fn moe_smallm_down_combine_hc_inject(
     crate::kernels::ensure_disjoint(shared_gate, hyper, "moe shared_gate/hyper")?;
     crate::kernels::ensure_disjoint(inj, hyper, "moe inj/hyper")?;
     let inv_g = 1.0f32 / g as f32;
-    let name = match (w.bits, large_stack(w), ctx.shader_int8()) {
-        (8, true, true) => "moe_smallm_q8_down_combine_hc_inject_large_i8",
-        (8, false, true) => "moe_smallm_q8_down_combine_hc_inject_i8",
-        (8, true, false) => "moe_smallm_q8_down_combine_hc_inject_large",
-        (8, false, false) => "moe_smallm_q8_down_combine_hc_inject",
-        (_, true, _) => "moe_smallm_q4_down_combine_hc_inject_large",
-        (_, false, _) => "moe_smallm_q4_down_combine_hc_inject",
+    let name = match (w.bits, large_stack(w), ctx.shader_int8(), k_in <= 512) {
+        (8, true, true, true) => "moe_smallm_q8_down_combine_hc_inject_large_k512_i8",
+        (8, false, true, true) => "moe_smallm_q8_down_combine_hc_inject_k512_i8",
+        (8, true, true, false) => "moe_smallm_q8_down_combine_hc_inject_large_i8",
+        (8, false, true, false) => "moe_smallm_q8_down_combine_hc_inject_i8",
+        (8, true, false, _) => "moe_smallm_q8_down_combine_hc_inject_large",
+        (8, false, false, _) => "moe_smallm_q8_down_combine_hc_inject",
+        (_, true, _, _) => "moe_smallm_q4_down_combine_hc_inject_large",
+        (_, false, _, _) => "moe_smallm_q4_down_combine_hc_inject",
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -978,10 +985,7 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject(
     );
     let x_elems = slots.checked_mul(k_in).context("x element count overflow")?;
     let hyper_elems = g.checked_mul(h).context("hyper element count overflow")?;
-    ensure!(
-        scores.numel() == slots && scores.dtype() == DType::F32,
-        "bad scores"
-    );
+    ensure!(scores.numel() == slots && scores.dtype() == DType::F32, "bad scores");
     ensure!(
         x.numel() == x_elems && x.dtype() == DType::BF16,
         "x must be BF16 [{slots}, {k_in}]"
@@ -990,10 +994,7 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject(
         hyper.numel() == hyper_elems && hyper.dtype() == DType::BF16,
         "hyper must be BF16 [{g} * {h}]"
     );
-    ensure!(
-        inj.numel() == g && inj.dtype() == DType::BF16,
-        "inj must be BF16 [{g}]"
-    );
+    ensure!(inj.numel() == g && inj.dtype() == DType::BF16, "inj must be BF16 [{g}]");
     if let Some((shared_out, gate)) = shared {
         ensure!(
             shared_out.numel() == h && shared_out.dtype() == DType::BF16,
@@ -1543,6 +1544,7 @@ pub fn moe_row_gate_add(
         Grid::Threads { grid: (h, m, 1), threadgroup: (32, 1, 1) },
     )
 }
+
 #[cfg(test)]
 #[path = "../../tests/unit/kernels/moe.rs"]
 mod tests;

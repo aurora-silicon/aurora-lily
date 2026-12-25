@@ -450,6 +450,18 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
         }
     }
     let widths: [usize; N] = std::array::from_fn(|i| projections[i].1.numel() / m);
+    #[cfg(target_os = "linux")]
+    if N >= 2 && skinny::dense_smallm_routes(m) {
+        let affine_sets: Option<Vec<(&QuantWeights, &Tensor)>> = projections
+            .iter()
+            .map(|(w, out)| w.affine().ok().map(|aw| (aw, *out)))
+            .collect();
+        if let Some(sets) = affine_sets
+            && skinny::gemm_skinny_cmat_sets(ctx, pass, a, &sets)?
+        {
+            return Ok(());
+        }
+    }
     if skinny::stack_as_slices(m)
         && stack_fused_view(a, stack_w, stack_c, &widths)?.is_some()
     {
@@ -1082,6 +1094,26 @@ pub(crate) fn prefill_moe(
                 io.x,
                 &[
                     (moe_w.gate.affine()?, &ms.router_logits),
+                    (shared.gate_up_proj.affine()?, &c),
+                    (moe_w.shared_gate.affine()?, &ms.shared_gate),
+                ],
+            )?;
+            Some(c)
+        }
+        Some(c) if skinny_q8(&shared.gate_up_proj) && skinny_q8(&moe_w.shared_gate) => {
+            router_project_rows(
+                ctx,
+                pass,
+                &moe_w.gate,
+                io.x,
+                &ms.router_logits,
+                io.dequant,
+            )?;
+            skinny::gemm_skinny_q8_nt_sets(
+                ctx,
+                pass,
+                io.x,
+                &[
                     (shared.gate_up_proj.affine()?, &c),
                     (moe_w.shared_gate.affine()?, &ms.shared_gate),
                 ],

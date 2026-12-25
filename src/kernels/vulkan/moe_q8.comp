@@ -744,7 +744,17 @@ void main() {
 // bit-identical to standalone down_combine followed by hc_inject_bf16.
 // `_i8` variants decode with `q8_dot16_qx_i8` and pipeline 2 rows (`r += 2`),
 // mirroring `moe_gather_gemv_q8_down_combine_i8` (bit-identical).
+// `_k512_i8` variants compile out the `has_hi` (`K > 512`) branch and its 28
+// live `x4..x7` / `w1` registers for `K <= 512` (e.g. Qwen4 `I = 512`),
+// raising occupancy while staying 100% bit-identical to `_i8`.
 // Grid: (ceil(N / 8), m, 1) x (32 * top_k, 1, 1).
+#if defined(KERNEL_moe_smallm_q8_down_combine_k512_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_large_k512_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_k512_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large_k512_i8)
+#define Q8_SMALLM_DOWN_K512
+#define Q8_SMALLM_DOWN_I8
+#endif
 #if defined(KERNEL_moe_smallm_q8_down_combine_i8) || \
     defined(KERNEL_moe_smallm_q8_down_combine_large_i8) || \
     defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_i8) || \
@@ -752,16 +762,19 @@ void main() {
 #define Q8_SMALLM_DOWN_I8
 #endif
 #if defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large) || \
-    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large_i8)
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large_k512_i8)
 #define Q8_SMALLM_DOWN_LARGE
 #define KERNEL_moe_smallm_q8_down_combine_hc_inject
-#elif defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_i8)
+#elif defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_i8) || \
+      defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_k512_i8)
 #define KERNEL_moe_smallm_q8_down_combine_hc_inject
 #elif defined(KERNEL_moe_smallm_q8_down_combine_large) || \
-      defined(KERNEL_moe_smallm_q8_down_combine_large_i8)
+      defined(KERNEL_moe_smallm_q8_down_combine_large_i8) || \
+      defined(KERNEL_moe_smallm_q8_down_combine_large_k512_i8)
 #define Q8_SMALLM_DOWN_LARGE
 #endif
-#if defined(Q8_SMALLM_DOWN_LARGE) || defined(KERNEL_moe_smallm_q8_down_combine) || defined(KERNEL_moe_smallm_q8_down_combine_i8) || defined(KERNEL_moe_smallm_q8_down_combine_hc_inject)
+#if defined(Q8_SMALLM_DOWN_LARGE) || defined(KERNEL_moe_smallm_q8_down_combine) || defined(KERNEL_moe_smallm_q8_down_combine_i8) || defined(KERNEL_moe_smallm_q8_down_combine_k512_i8) || defined(KERNEL_moe_smallm_q8_down_combine_hc_inject)
 #define SMALLM_DOWN_ROWS 8u
 shared float part[MOE_MAX_K * SMALLM_DOWN_ROWS];
 void main() {
@@ -786,10 +799,12 @@ void main() {
     bool on0 = lane < blocks;
     uint bp0 = on0 ? lane : 0u;
     uint grp0 = q8_group_idx(bp0, bpg, bpg_pow2, bpg_sh);
+#ifndef Q8_SMALLM_DOWN_K512
     bool has_hi = blocks > 32u;
     bool on1 = (lane + 32u) < blocks;
     uint bp1 = on1 ? (lane + 32u) : 0u;
     uint grp1 = q8_group_idx(bp1, bpg, bpg_pow2, bpg_sh);
+#endif
     for (uint k = sg; k < TOPK; k += nsg) {
         uint pair = row * TOPK + k;
         uint xbase = pair * (K / 8u);
@@ -797,6 +812,7 @@ void main() {
         uvec4 xa = xv.v[xat0], xb = xv.v[xat0 + 1u];
         vec4 x0 = bf16x8_lo(xa), x1 = bf16x8_hi(xa), x2 = bf16x8_lo(xb), x3 = bf16x8_hi(xb);
         float xs0 = q8_xsum16(x0, x1, x2, x3);
+#ifndef Q8_SMALLM_DOWN_K512
         vec4 x4 = vec4(0.0), x5 = vec4(0.0), x6 = vec4(0.0), x7 = vec4(0.0);
         float xs1 = 0.0;
         if (has_hi) {
@@ -808,6 +824,7 @@ void main() {
             x7 = bf16x8_hi(xd);
             xs1 = q8_xsum16(x4, x5, x6, x7);
         }
+#endif
 #ifdef Q8_SMALLM_DOWN_LARGE
         uint64_t grow = uint64_t(indices.v[pair]) * N + row0;
         uint64_t wc = grow * blocks * 16u, ws = grow * groups * 2u;
@@ -815,11 +832,15 @@ void main() {
         scales = BF16RO(arg(1) + ws);
         biases = BF16RO(arg(2) + ws);
         uint wat0 = bp0, sat0 = grp0;
+#ifndef Q8_SMALLM_DOWN_K512
         uint wat1 = bp1, sat1 = grp1;
+#endif
 #else
         uint grow = indices.v[pair] * N + row0;
         uint wat0 = grow * blocks + bp0, sat0 = grow * groups + grp0;
+#ifndef Q8_SMALLM_DOWN_K512
         uint wat1 = grow * blocks + bp1, sat1 = grow * groups + grp1;
+#endif
 #endif
 #ifdef Q8_SMALLM_DOWN_I8
         uint r = 0u;
@@ -828,6 +849,7 @@ void main() {
             uvec4 w0_b = codes.v[(r + 1u) * blocks + wat0];
             float s0_a = float(scales.v[r * groups + sat0]), b0_a = float(biases.v[r * groups + sat0]);
             float s0_b = float(scales.v[(r + 1u) * groups + sat0]), b0_b = float(biases.v[(r + 1u) * groups + sat0]);
+#ifndef Q8_SMALLM_DOWN_K512
             uvec4 w1_a = uvec4(0u), w1_b = uvec4(0u);
             float s1_a = 0.0, b1_a = 0.0, s1_b = 0.0, b1_b = 0.0;
             if (has_hi) {
@@ -838,10 +860,12 @@ void main() {
                 s1_b = float(scales.v[(r + 1u) * groups + sat1]);
                 b1_b = float(biases.v[(r + 1u) * groups + sat1]);
             }
+#endif
             float qx0_a = q8_dot16_qx_i8(w0_a, x0, x1, x2, x3);
             float qx0_b = q8_dot16_qx_i8(w0_b, x0, x1, x2, x3);
             float t_a = on0 ? q8_term(s0_a, qx0_a, b0_a, xs0) : 0.0;
             float t_b = on0 ? q8_term(s0_b, qx0_b, b0_b, xs0) : 0.0;
+#ifndef Q8_SMALLM_DOWN_K512
             if (has_hi) {
                 float qx1_a = q8_dot16_qx_i8(w1_a, x4, x5, x6, x7);
                 float qx1_b = q8_dot16_qx_i8(w1_b, x4, x5, x6, x7);
@@ -850,6 +874,7 @@ void main() {
                 t_a = q8_add(t_a, t1_a);
                 t_b = q8_add(t_b, t1_b);
             }
+#endif
             float sum_a = subgroupAdd(t_a);
             float sum_b = subgroupAdd(t_b);
             if (lane == 0u) {
@@ -863,6 +888,7 @@ void main() {
             float b0 = float(biases.v[r * groups + sat0]);
             float qx0 = q8_dot16_qx_i8(w0, x0, x1, x2, x3);
             float t = on0 ? q8_term(s0, qx0, b0, xs0) : 0.0;
+#ifndef Q8_SMALLM_DOWN_K512
             if (has_hi) {
                 uvec4 w1 = codes.v[r * blocks + wat1];
                 float s1 = float(scales.v[r * groups + sat1]);
@@ -871,6 +897,7 @@ void main() {
                 float t1 = on1 ? q8_term(s1, qx1, b1, xs1) : 0.0;
                 t = q8_add(t, t1);
             }
+#endif
             float sum = subgroupAdd(t);
             if (lane == 0u) part[k * SMALLM_DOWN_ROWS + r] = float(bfloat16_t(sum));
         }
@@ -992,3 +1019,4 @@ void main() {
 #undef Q8_DOWN_R4
 #undef Q8_DOWN_PSG
 #endif
+
