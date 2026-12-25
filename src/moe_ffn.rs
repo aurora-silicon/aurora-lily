@@ -1173,9 +1173,9 @@ pub(crate) struct PrefillMoeIo<'a> {
 }
 
 #[cfg(target_os = "linux")]
+#[inline]
 fn qwen_hc_unfused_env() -> bool {
-    static UNFUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *UNFUSED.get_or_init(|| std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some())
+    crate::env_tuning::knobs().qwen_hc_unfused
 }
 
 /// Whether chunked `moe_smallm_q4` execution is enabled for `m = 9..=16` on
@@ -2213,7 +2213,7 @@ pub(crate) fn decode_moe(
         return Ok(false);
     }
     #[cfg(target_os = "linux")]
-    if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+    if !qwen_hc_unfused_env()
         && let Some(hc) = io.hc_inject
         && moe::moe_gather_gemv_q8_down_combine_hc_inject_supported(
             ctx,

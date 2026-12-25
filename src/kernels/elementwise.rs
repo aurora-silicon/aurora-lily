@@ -320,14 +320,7 @@ const ARGMAX_GROUPS_DEFAULT: usize = 64;
 /// `argmax_prob_f32` (`LILY_ARGMAX_GROUPS`: `1..=256`; defaults to `160` on
 /// 80-core M5 Ultra to saturate two full waves, and `64` otherwise).
 pub fn argmax_groups_for(ctx: &MetalContext) -> usize {
-    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        std::env::var("LILY_ARGMAX_GROUPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|n| (1..=ARGMAX_GROUPS).contains(n))
-    });
-    env.unwrap_or_else(|| {
+    crate::env_tuning::knobs().argmax_groups.unwrap_or_else(|| {
         #[cfg(target_os = "linux")]
         if ctx.is_m5_ultra() {
             return 160;
@@ -337,14 +330,9 @@ pub fn argmax_groups_for(ctx: &MetalContext) -> usize {
     })
 }
 
+#[inline]
 fn argmax_vec4_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_ARGMAX_VEC4").ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
-        )
-    })
+    crate::env_tuning::knobs().argmax_vec4
 }
 
 /// Parallel greedy argmax over all `rows` of `logits[rows, vocab]` -> `out[rows]`.

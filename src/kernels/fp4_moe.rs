@@ -31,16 +31,11 @@ pub const fn fp4_plan_words(max_tiles: usize) -> usize {
 }
 
 /// Returns whether `LILY_FP4_MOE_SINGLE_PASS` enables single-pass FP4 MoE
-/// verify dispatch (default OFF; `1` / `true` / `yes` opts in until full-model
-/// cold-DRAM A/B benchmarks validate a net win).
+/// verify dispatch (default OFF; `1` / `true` / `on` / `yes` opts in until
+/// full-model cold-DRAM A/B benchmarks validate a net win).
+#[inline]
 pub fn fp4_single_pass_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LILY_FP4_MOE_SINGLE_PASS").ok().as_deref(),
-            Some("1") | Some("true") | Some("yes")
-        )
-    })
+    crate::env_tuning::knobs().fp4_moe_single_pass
 }
 
 /// Returns whether `rows` belongs on the single-pass FP4 MoE verify path.

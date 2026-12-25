@@ -44,14 +44,9 @@ pub(crate) struct PendingVerifyBlock {
 /// (`B = 4..8` sessions with wide DFlash2/copy draft blocks).
 pub(crate) const BATCH_VERIFY_MAX_ROWS: usize = 64;
 
+#[inline]
 fn batch_verify_max_rows_env() -> usize {
-    static MAX_ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MAX_ROWS.get_or_init(|| {
-        std::env::var("LILY_BATCH_VERIFY_MAX_ROWS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map_or(BATCH_VERIFY_MAX_ROWS, |n| n.clamp(2, BATCH_VERIFY_MAX_ROWS))
-    })
+    crate::env_tuning::knobs().batch_verify_max_rows
 }
 
 /// Reusable GPU scratch for Qwen4 batched DFlash2 drafting and packed
@@ -181,18 +176,13 @@ impl Qwen4BatchDraftScratch {
 /// dense NAX 32-row tile, sorted MoE) on M5 Ultra, plus the sublinear
 /// wide-regime marginal slope ratio reflecting expert-overlap saturation
 /// (`m = 20..=64`).
-const DEFAULT_WIDE_VERIFY_CLIFF: f32 = 0.16;
+#[cfg_attr(not(test), allow(dead_code))]
+const DEFAULT_WIDE_VERIFY_CLIFF: f32 = crate::env_tuning::WIDE_VERIFY_CLIFF_DEFAULT;
 const WIDE_VERIFY_MARGINAL_RATIO: f32 = 0.45;
 
+#[inline]
 fn wide_verify_cliff_env() -> f32 {
-    static CLIFF: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *CLIFF.get_or_init(|| {
-        std::env::var("LILY_WIDE_VERIFY_CLIFF")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(DEFAULT_WIDE_VERIFY_CLIFF)
-    })
+    crate::env_tuning::knobs().wide_verify_cliff
 }
 
 /// Two-regime batched verify budget selector comparing the best narrow
@@ -322,10 +312,9 @@ pub(crate) fn select_wide_verify_budget(
     }
 }
 
+#[inline]
 fn batch_dflash2_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var_os("LILY_BATCH_DFLASH2").is_none_or(|v| v != "0"))
+    crate::env_tuning::knobs().batch_dflash2
 }
 
 fn slice_rows(t: &Tensor, offset: usize, len: usize) -> Result<Tensor> {
@@ -1386,9 +1375,7 @@ impl Qwen4ExpGraphExec {
             g,
         });
 
-        let forced_serial = std::env::var_os("LILY_BATCHED_ENCODER")
-            .as_deref()
-            .is_some_and(|v| v == std::ffi::OsStr::new("serial"));
+        let forced_serial = crate::env_tuning::knobs().batched_encoder.is_serial();
         let pass = if forced_serial {
             ctx.begin()?
         } else if cfg!(target_os = "linux")

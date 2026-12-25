@@ -17,6 +17,7 @@ pub mod base64;
 pub mod chat;
 pub mod config;
 pub mod engine;
+pub mod env_tuning;
 pub mod experts;
 pub mod generate;
 pub mod instance;
@@ -36,6 +37,7 @@ pub fn init_vulkan_env() {
         // SAFETY: called at process entry before any threads are spawned.
         unsafe { std::env::set_var("hk_host_memory_read_only", "true") };
     }
+    env_tuning::log_active_overrides();
 }
 
 /// Diagnostic ablation of decode kernel groups: `LILY_ABLATE=a,b,c` skips the
@@ -46,8 +48,6 @@ pub fn init_vulkan_env() {
 /// `inject`, `gdn_proj`, `gdn_step`, `attn`, `head`, `ple`, `moe`, `router`,
 /// `shared`, `topk`, `gather`, `down`, or `all`.
 pub mod ablate {
-    use std::sync::OnceLock;
-
     /// A kernel group of the decode step.
     #[derive(Clone, Copy)]
     pub enum Group {
@@ -82,25 +82,47 @@ pub mod ablate {
         ("down", Group::Down),
     ];
 
-    static MASK: OnceLock<u32> = OnceLock::new();
-
-    /// Whether `group` is ablated (one bit test after the first call).
-    pub fn on(group: Group) -> bool {
-        let mask = MASK.get_or_init(|| {
-            let Ok(list) = std::env::var("LILY_ABLATE") else { return 0 };
-            let mut mask = 0u32;
-            for name in list.split(',').map(str::trim) {
-                if name == "all" {
-                    return u32::MAX;
-                }
-                match NAMES.iter().find(|(n, _)| *n == name) {
-                    Some((_, g)) => mask |= 1 << *g as u32,
-                    None => eprintln!("LILY_ABLATE: unknown group {name:?}, ignored"),
-                }
+    /// Parses a comma-separated `LILY_ABLATE` group list into a bitmask.
+    pub(crate) fn parse_mask(raw: Option<&str>, warn: bool) -> u32 {
+        let Some(list) = crate::env_tuning::parse_nonempty_str(raw) else {
+            return 0;
+        };
+        let mut mask = 0u32;
+        for name in list.split(',').map(str::trim) {
+            if name.is_empty() {
+                continue;
             }
-            mask
-        });
-        mask & (1 << group as u32) != 0
+            if name.eq_ignore_ascii_case("all") {
+                return u32::MAX;
+            }
+            match NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                Some((_, g)) => mask |= 1 << *g as u32,
+                None if warn => {
+                    eprintln!("LILY_ABLATE: unknown group {name:?}, ignored")
+                }
+                None => {}
+            }
+        }
+        mask
+    }
+
+    /// Formats a non-zero ablation bitmask back into canonical group names.
+    pub(crate) fn format_mask(mask: u32) -> String {
+        if mask == u32::MAX {
+            return "all".to_owned();
+        }
+        NAMES
+            .iter()
+            .filter(|(_, g)| mask & (1 << *g as u32) != 0)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Whether `group` is ablated (one bit test from the cached tuning table).
+    #[inline]
+    pub fn on(group: Group) -> bool {
+        crate::env_tuning::knobs().ablate_mask & (1 << group as u32) != 0
     }
 }
 pub mod deepseek4;

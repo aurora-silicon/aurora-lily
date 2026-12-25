@@ -24,7 +24,6 @@ use crate::kernels::qwen4_tree::{
     TreeSchedule,
 };
 use crate::kernels::sample::samples;
-use crate::spec::control::{tree_min_logp_env, tree_usize_env};
 use crate::spec::tree::{
     TreeAccept, TreeDecision, TreeParams, TreePolicy, VerifyBudget, VerifyTree,
     accept_greedy_tree, select_tree_or_linear_slices,
@@ -32,13 +31,6 @@ use crate::spec::tree::{
 
 use super::state::{PleScratch, PrefillScratch};
 use super::*;
-
-/// Default enable flag for `LILY_QWEN4_TREE` when the environment variable is
-/// unset. Enabled by default after `ewb-m5u` interleaved ABAB calibration
-/// confirmed cost-aware pruning + zero-overhead linear fallback eliminates all
-/// regressions on prose, code, det, and long-context QSA while activating
-/// multi-branch `verify_tree` on high-yield forks (`+4.9%` on `math_hyb0`).
-const QWEN4_TREE_DEFAULT_ENABLED: bool = true;
 
 /// Default node budget for Qwen4 MoE tree selector exploration when
 /// `LILY_QWEN4_TREE_BUDGET` is unset: `GEMV_MAX_ROWS_WIDE` (8) executes at
@@ -52,12 +44,6 @@ const QWEN4_TREE_DEFAULT_BUDGET: usize = GEMV_MAX_ROWS_WIDE;
 /// `dflash2_tree_selector_bf16` when `LILY_QWEN4_TREE_MIN_PROB` is unset.
 const QWEN4_TREE_DEFAULT_MIN_PROB: f32 = 0.05;
 
-/// Default relative step overhead of `verify_tree` vs linear `verify`
-/// (tree kernels + compaction + Pass1->Pass2 sync bubble) when
-/// `LILY_QWEN4_TREE_OVERHEAD` is unset. Calibrated on `ewb-m5u` (measured
-/// `+12.3%` to `+15.7%` fixed step-time overhead).
-const QWEN4_TREE_DEFAULT_OVERHEAD: f32 = 0.14;
-
 /// Marginal MoE cost multiplier for off-primary-chain branching sibling nodes:
 /// on a 256-expert top-8 MoE, sibling tokens at the same depth route to
 /// disjoint experts rather than sharing linear-chain expert cache lines, so
@@ -68,12 +54,9 @@ const QWEN4_TREE_BRANCH_MARGINAL_MULT: f32 = 2.0;
 /// where Qwen4 drops fused HC epilogues and doubles MoE GEMV passes.
 const QWEN4_TREE_WIDE_MARGINAL_MULT: f32 = 2.0;
 
+#[inline]
 pub(super) fn qwen4_tree_overhead() -> f32 {
-    std::env::var("LILY_QWEN4_TREE_OVERHEAD")
-        .ok()
-        .and_then(|s| s.parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(QWEN4_TREE_DEFAULT_OVERHEAD)
+    crate::env_tuning::knobs().qwen4_tree_overhead
 }
 
 /// Tiny (~1 KB) GPU output buffers for `dflash2_tree_selector_bf16`. Allocated
@@ -339,21 +322,18 @@ impl TreeSession {
 }
 
 pub(super) fn qwen4_tree_policy(max_verify: usize) -> TreePolicy {
-    let enabled = match std::env::var("LILY_QWEN4_TREE").ok().as_deref() {
-        Some("1") | Some("true") | Some("yes") => true,
-        Some("0") | Some("false") | Some("no") => false,
-        _ => QWEN4_TREE_DEFAULT_ENABLED,
-    };
+    let k = crate::env_tuning::knobs();
+    let budget_max = max_verify.max(2);
+    let depth_max = max_verify.saturating_sub(1).max(1);
     TreePolicy {
-        enabled,
-        budget_override: tree_usize_env("LILY_QWEN4_TREE_BUDGET", 2, max_verify)
+        enabled: k.qwen4_tree,
+        budget_override: k
+            .qwen4_tree_budget
+            .map(|v| v.clamp(2, budget_max))
             .or_else(|| Some(QWEN4_TREE_DEFAULT_BUDGET.min(max_verify))),
-        depth_override: tree_usize_env(
-            "LILY_QWEN4_TREE_DEPTH",
-            1,
-            max_verify.saturating_sub(1),
-        ),
-        min_logp_override: tree_min_logp_env("LILY_QWEN4_TREE_MIN_PROB")
+        depth_override: k.qwen4_tree_depth.map(|v| v.clamp(1, depth_max)),
+        min_logp_override: k
+            .qwen4_tree_min_logp
             .or_else(|| Some(QWEN4_TREE_DEFAULT_MIN_PROB.ln())),
     }
 }
