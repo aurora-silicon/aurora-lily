@@ -147,7 +147,7 @@ pub struct SamplerScratch {
     adjusted: Tensor,
     /// U32 `[V]`: how often each id was emitted in the current request.
     counts: Tensor,
-    /// F32 `[PREP_GROUPS]`: per-threadgroup maxima of the adjusted logits.
+    /// F32 `[PREP_GROUPS_MAX]`: per-threadgroup maxima of the adjusted logits.
     maxima: Tensor,
     /// Partials for the exact argmax the greedy path uses.
     argmax_partials: Tensor,

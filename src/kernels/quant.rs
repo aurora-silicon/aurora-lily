@@ -322,7 +322,7 @@ pub fn gemv_quant(
                 DType::F32 => "gemv_q8_r1_i8_f32out",
                 _ => anyhow::bail!("gemv output must be BF16 or F32"),
             };
-            let sg = q8_r1_sg_for(n).min(n.max(1));
+            let sg = q8_r1_sg_for(ctx, n).min(n.max(1));
             let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
             return pass.dispatch_at(
                 &pipeline,
@@ -696,22 +696,24 @@ fn q8_r1_sg() -> usize {
 /// `rows <= 2048`), huge LM heads (`LILY_Q8_R1_LMHEAD_SG` for `rows >= 65536`),
 /// and general projections (`LILY_Q8_R1_SG`).
 #[cfg(target_os = "linux")]
-fn q8_r1_sg_for(rows: usize) -> usize {
+fn q8_r1_sg_for(ctx: &MetalContext, rows: usize) -> usize {
     static SMALL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static LMHEAD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    if rows >= 65_536
+    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    let sg = if rows >= 65_536
         && let Some(sg) =
             *LMHEAD.get_or_init(|| parse_q8_r1_sg_env("LILY_Q8_R1_LMHEAD_SG"))
     {
-        return sg;
-    }
-    if rows <= 2_048
+        sg
+    } else if rows <= 2_048
         && let Some(sg) =
             *SMALL.get_or_init(|| parse_q8_r1_sg_env("LILY_Q8_R1_SMALL_SG"))
     {
-        return sg;
-    }
-    q8_r1_sg()
+        sg
+    } else {
+        q8_r1_sg()
+    };
+    sg.min(max_sg)
 }
 
 /// Whether the 1-row/SG `shaderInt8` Q8 GEMV (`gemv_q8_r1_i8_*`) should run:
@@ -789,7 +791,7 @@ pub fn gemv_q8_r1_i8_hc_inject(
     crate::kernels::ensure_disjoint(x, hyper, "gemv hc_inject input/hyper")?;
     crate::kernels::ensure_disjoint(inj, hyper, "gemv hc_inject inj/hyper")?;
     let inv_g = 1.0f32 / g as f32;
-    let sg = q8_r1_sg_for(n).min(n.max(1));
+    let sg = q8_r1_sg_for(ctx, n).min(n.max(1));
     let pipeline = ctx.pipeline("gemv_q8_r1_i8_hc_inject", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -877,7 +879,7 @@ pub fn gemv_q8_r1_i8_from_swiglu(
     crate::kernels::ensure_disjoint_quant(w, y, "gemv from_swiglu weight/out")?;
     crate::kernels::ensure_disjoint(gate, y, "gemv from_swiglu gate/out")?;
     crate::kernels::ensure_disjoint(up, y, "gemv from_swiglu up/out")?;
-    let sg = q8_r1_sg_for(n).min(n.max(1));
+    let sg = q8_r1_sg_for(ctx, n).min(n.max(1));
     let pipeline =
         ctx.pipeline("gemv_q8_r1_i8_from_swiglu", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -1173,7 +1175,7 @@ pub fn gemv_q8_r1_i8_bf16_conv4(
     crate::kernels::ensure_disjoint(conv_win, qkv_conv, "gdn conv4 win/qkv_conv")?;
     crate::kernels::ensure_disjoint(y, qkv_conv, "gdn conv4 y/qkv_conv")?;
     crate::kernels::ensure_disjoint(y, conv_win, "gdn conv4 y/win")?;
-    let sg = q8_r1_sg_for(n).min(n.max(1));
+    let sg = q8_r1_sg_for(ctx, n).min(n.max(1));
     let pipeline =
         ctx.pipeline("gemv_q8_r1_i8_bf16_conv4", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -1343,7 +1345,7 @@ fn gemv_sets_dispatch(
         params[3] = gs_pack;
         if indirect.is_none() {
             let total_rows: usize = sets.iter().map(|(w, _)| w.out_features()).sum();
-            let sg = q8_r1_sg_for(total_rows).min(total_rows.max(1));
+            let sg = q8_r1_sg_for(ctx, total_rows).min(total_rows.max(1));
             grid = Grid::Threadgroups {
                 groups: (total_rows.div_ceil(sg), 1, 1),
                 threadgroup: (32 * sg, 1, 1),

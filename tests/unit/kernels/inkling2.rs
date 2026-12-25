@@ -2829,8 +2829,18 @@ fn router_bucket_and_argmax_spec_accept_match_cpu() {
     alogits[2 * vocab + 17] = 9.5;
     alogits[2 * vocab + 2049] = 9.5;
     let tal = Tensor::from_f32(&ctx, &alogits, &[arows, vocab]).unwrap();
-    let pv = Tensor::zeros(&ctx, &[arows, 64], DType::F32).unwrap();
-    let pi = Tensor::zeros(&ctx, &[arows, 64], DType::U32).unwrap();
+    let pv = Tensor::zeros(
+        &ctx,
+        &[arows, crate::kernels::elementwise::ARGMAX_GROUPS],
+        DType::F32,
+    )
+    .unwrap();
+    let pi = Tensor::zeros(
+        &ctx,
+        &[arows, crate::kernels::elementwise::ARGMAX_GROUPS],
+        DType::U32,
+    )
+    .unwrap();
     let draws = Tensor::zeros(&ctx, &[arows], DType::U32).unwrap();
     run(&ctx, |p| argmax_rows(&ctx, p, &tal, &pv, &pi, &draws, arows, vocab).unwrap());
     let got_draws = draws.to_u32().unwrap();

@@ -8,7 +8,6 @@
 
 #define SAMPLE_TG 1024
 #define SAMPLE_PREP_TG 256
-#define SAMPLE_PREP_GROUPS 64
 #define SAMPLE_K_CAP 1024
 #define SAMPLE_BINS 4096
 

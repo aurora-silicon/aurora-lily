@@ -303,6 +303,9 @@ class Runner:
                 )
 
         if self.hwlock_token:
+            for k in env_overrides:
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                    raise ValueError(f"invalid env var name: {k!r}")
             env_prefix = " ".join(
                 f"{k}={shlex.quote(v)}" for k, v in sorted(env_overrides.items())
             )
@@ -457,6 +460,7 @@ class KbBuilder:
                     )
                 target.write_text(updated, encoding="utf-8")
 
+            build_start_ts = time.time()
             proc = subprocess.run(
                 [
                     "kb",
@@ -478,10 +482,14 @@ class KbBuilder:
                 raise RuntimeError(
                     f"kb build failed ({proc.returncode}): {proc.stderr[-1500:]}"
                 )
-            # Locate fetched artifact in latest kb-out directory.
+            # Locate fetched artifact in latest kb-out directory written by this build.
             kb_out = self.repo_root / "kb-out"
             matches = sorted(
-                kb_out.rglob(Path(self.artifact_relpath).name),
+                (
+                    p
+                    for p in kb_out.rglob(Path(self.artifact_relpath).name)
+                    if p.stat().st_mtime >= build_start_ts - 1.0
+                ),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )

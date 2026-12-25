@@ -13,6 +13,23 @@ const RESIDUAL_H: usize = 2048;
 const SOURCE: &str = "";
 
 #[cfg(target_os = "linux")]
+fn norm_max_tg(ctx: &MetalContext) -> usize {
+    let cap = (ctx.max_workgroup_invocations() as usize).min(512);
+    // Largest power of two <= cap (at least 32 for one subgroup).
+    if cap >= 512 {
+        512
+    } else if cap >= 256 {
+        256
+    } else if cap >= 128 {
+        128
+    } else if cap >= 64 {
+        64
+    } else {
+        32
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn norm_tg(ctx: &MetalContext) -> usize {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let env =
@@ -25,13 +42,9 @@ fn norm_tg(ctx: &MetalContext) -> usize {
         });
     // Hill-climbed on M5 Ultra (80-core G17D, 2026-12-24): TG=512 with vec4
     // beat TG=256 by +27.8% across H=2048..5120 (4/4 interleaved wins).
-    env.unwrap_or_else(|| {
-        if ctx.is_m5_ultra() && ctx.max_workgroup_invocations() >= 512 {
-            512
-        } else {
-            TG
-        }
-    })
+    let max_tg = norm_max_tg(ctx);
+    env.unwrap_or_else(|| if ctx.is_m5_ultra() && max_tg >= 512 { 512 } else { TG })
+        .min(max_tg)
 }
 
 /// Choose a valid power-of-two threadgroup size (`64..=512`) so the kernel's
@@ -44,8 +57,9 @@ fn norm_tg_for_vec(
     max_iters: usize,
     elems_per_iter: usize,
 ) -> usize {
+    let max_tg = norm_max_tg(ctx);
     let min_tg = h.div_ceil(max_iters * elems_per_iter).max(32).next_power_of_two();
-    norm_tg(ctx).max(min_tg).min(512)
+    norm_tg(ctx).max(min_tg).min(max_tg)
 }
 
 #[cfg(target_os = "linux")]

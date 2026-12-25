@@ -1753,8 +1753,16 @@ impl Inkling2GraphScratch {
                 logits_raw: Tensor::zeros(ctx, &[mv, cfg.vocab_padded], DType::F32)?,
                 logits: Tensor::zeros(ctx, &[mv, cfg.vocab_unpadded], DType::F32)?,
                 draws_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
-                argmax_val: Tensor::zeros(ctx, &[mv, 64], DType::F32)?,
-                argmax_idx: Tensor::zeros(ctx, &[mv, 64], DType::U32)?,
+                argmax_val: Tensor::zeros(
+                    ctx,
+                    &[mv, crate::kernels::elementwise::ARGMAX_GROUPS],
+                    DType::F32,
+                )?,
+                argmax_idx: Tensor::zeros(
+                    ctx,
+                    &[mv, crate::kernels::elementwise::ARGMAX_GROUPS],
+                    DType::U32,
+                )?,
                 spec_meta: Tensor::zeros(ctx, &[6], DType::U32)?,
                 pos_gpu: Tensor::zeros(ctx, &[1], DType::U32)?,
                 step_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
