@@ -478,7 +478,9 @@ pub fn qsa_select_blocks<'t>(
         n_sel.numel() >= qb && n_sel.dtype() == DType::U32,
         "n_sel must be U32 [QB]"
     );
-    let name = if cfg!(target_os = "linux") && !select_ballot_enabled() {
+    let name = if cfg!(target_os = "linux")
+        && (!select_ballot_enabled() || ctx.max_workgroup_shared_memory() < 16_464)
+    {
         "qsa_select_blocks_legacy"
     } else {
         "qsa_select_blocks"
@@ -767,6 +769,7 @@ fn qsa_attention_named_inner<'t, 'c>(
     let use_split_q8q = cfg!(target_os = "linux")
         && format == KvFormat::Q8
         && ctx.integer_dot_product()
+        && ctx.shader_int8()
         && qsa_q8q_enabled();
     let (split_name, combine_name) = names.unwrap_or(match format {
         KvFormat::Bf16 => ("qsa_attn_split_bf16", combine),
