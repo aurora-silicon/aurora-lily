@@ -162,42 +162,63 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(7165);
-    let shb = use_shb_gemm();
+    let bf16_override = Bf16GemmOverride::from_env();
+    let shb = shb_gemm_env() == Some(true);
     let r16 = use_r16_gemm().then_some("gemm_bf16_nt_nax_r16");
-    // Default dispatch: split-K for narrow N, r16 for tile-exact shapes
-    // (`shb`/`shb4` are opt-in via LILY_GEMM_SHB=1), and the generic kernel
-    // for ragged N or K.
-    for (m, k, n, expect_kernel) in [
+    let expect_for = |m: usize, n: usize, k: usize| {
+        select_prefill_nax_kernel_with(
+            true,
+            ctx.is_m5_ultra(),
+            ctx.max_workgroup_invocations(),
+            ctx.max_workgroup_shared_memory(),
+            0,
+            0,
+            0,
+            m,
+            n,
+            k,
+            bf16_override,
+            shb_gemm_env(),
+            use_r16_gemm(),
+            use_sk_gemm(),
+        )
+        .map(|(name, _, _, _)| name)
+    };
+    let _ = (shb, r16);
+    // Default dispatch: split-K for narrow N, `shb4` for large saturated
+    // M5 Ultra shapes, `r16` for remaining tile-exact shapes, and the generic
+    // kernel for ragged N or K.
+    for (m, k, n) in [
         // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N)
-        (16, 64, 1, Some("gemm_bf16_nt_nax_sk16")),
-        (17, 256, 4, Some("gemm_bf16_nt_nax_sk16")),
-        (36, 2048, 4, Some("gemm_bf16_nt_nax_sk16")),
-        (65, 192, 16, Some("gemm_bf16_nt_nax_sk16")),
+        (16, 64, 1),
+        (17, 256, 4),
+        (36, 2048, 4),
+        (65, 192, 16),
         // sk32: 17 <= N <= 32 (ssm_a/b, ragged edges)
-        (17, 128, 17, Some("gemm_bf16_nt_nax_sk32")),
-        (36, 2048, 32, Some("gemm_bf16_nt_nax_sk32")),
+        (17, 128, 17),
+        (36, 2048, 32),
         // sk64: 33 <= N <= 256, K >= 1024, M <= 1024 (hc_down, router, idx_k)
-        (17, 1024, 64, Some("gemm_bf16_nt_nax_sk64")),
-        (36, 1024, 128, Some("gemm_bf16_nt_nax_sk64")),
-        (65, 2048, 256, Some("gemm_bf16_nt_nax_sk64")),
-        // Wide tile-exact shapes default to the 16-row kernel (`shb`/`shb4`
-        // are opt-in via LILY_GEMM_SHB=1).
-        (128, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4").or(r16)),
-        (256, 128, 1024, shb.then_some("gemm_bf16_nt_nax_shb").or(r16)),
-        (512, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4").or(r16)),
-        (33, 128, 192, r16),
-        (64, 64, 64, r16),
-        (129, 2048, 2048, shb.then_some("gemm_bf16_nt_nax_shb4").or(r16)),
+        (17, 1024, 64),
+        (36, 1024, 128),
+        (65, 2048, 256),
+        // Wide tile-exact shapes (r16 below M5U threshold, shb4 on large M5U).
+        (128, 128, 512),
+        (256, 128, 1024),
+        (512, 128, 512),
+        (33, 128, 192),
+        (64, 64, 64),
+        (129, 2048, 2048),
         // Ragged N or K: generic position-invariant kernel (or opt-in shb4).
-        (129, 192, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
-        (520, 128, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
-        (576, 144, 576, None),
+        (129, 192, 520),
+        (520, 128, 520),
+        (576, 144, 576),
         // Small-M (`M <= 16`, speculative verify `m = 4..8`) 1-subgroup 16x32
         // NAX kernel, including ragged N = 37 (clamped edge tile).
-        (5, 128, 37, None),
-        (6, 128, 1024, None),
-        (8, 256, 2048, None),
+        (5, 128, 37),
+        (6, 128, 1024),
+        (8, 256, 2048),
     ] {
+        let expect_kernel = expect_for(m, n, k);
         let a = random_vec(&mut rng, m * k);
         let b = random_vec(&mut rng, n * k);
         let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
@@ -717,6 +738,429 @@ fn gemm_bf16_nt_nax_r16_is_bit_identical_and_propagates_nan() {
     let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
     let pass = ctx.begin().expect("pass");
     gemm_bf16_nt_prefill(&ctx, &pass, &ta, &tb, &tc).expect("gemm_bf16_nt_prefill");
+    pass.commit_wait().expect("commit");
+    let got = tc.to_f32().expect("read");
+    assert!(got[..n].iter().all(|v| v.is_nan()), "row 0 should be NaN");
+    assert!(got[n..].iter().all(|v| !v.is_nan()), "other rows should be finite");
+}
+
+/// Pure routing tests for `select_prefill_nax_kernel_with`: M5 Ultra `shb4`
+/// shape thresholds (non-M5U stays on `r16`), shared-memory / workgroup /
+/// alignment / `K % 64` guards, and `LILY_BF16_GEMM` / `LILY_GEMM_SHB`
+/// overrides.
+#[cfg(target_os = "linux")]
+#[test]
+fn select_prefill_nax_kernel_m5u_shb4_thresholds_and_overrides() {
+    let pick = |is_m5u: bool, m: usize, n: usize, k: usize| {
+        select_prefill_nax_kernel_with(
+            true,
+            is_m5u,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            m,
+            n,
+            k,
+            Bf16GemmOverride::Auto,
+            None,
+            true,
+            true,
+        )
+        .map(|(name, _, _, _)| name)
+    };
+    // M5 Ultra routes large saturated shapes (>= 256 `128x64` WGs, M>=512,
+    // N>=512, K>=512; or `lm_head` M>=256, N>=32768) to `shb4`.
+    for (m, n, k) in [
+        (512, 6144, 1024),
+        (512, 6144, 2048),
+        (512, 12288, 2048),
+        (768, 6144, 2048),
+        (1024, 2048, 2048),
+        (1024, 6144, 2048),
+        (1024, 12288, 2048),
+        (2048, 1024, 2048),
+        (2048, 2048, 512),
+        (2048, 6144, 2048),
+        (4096, 512, 2048),
+        (4096, 12288, 2048),
+        (256, 248_320, 2048),
+        // Odd/tail N in large-M regime still safely routes to `shb4`.
+        (1025, 2051, 2048),
+    ] {
+        assert_eq!(
+            pick(true, m, n, k),
+            Some("gemm_bf16_nt_nax_shb4"),
+            "M5U M={m} N={n} K={k} should pick shb4"
+        );
+        // Non-M5U (e.g. M5 Max) stays on `r16` (or None for ragged N).
+        let expect_non_m5u = n.is_multiple_of(64).then_some("gemm_bf16_nt_nax_r16");
+        assert_eq!(
+            pick(false, m, n, k),
+            expect_non_m5u,
+            "non-M5U M={m} N={n} K={k} should stay off shb4"
+        );
+    }
+
+    // Small/underfilled M5 Ultra shapes stay on `r16` or `sk64` (no regression).
+    for (m, n, k, want) in [
+        (32, 2048, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (64, 6144, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (128, 6144, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (128, 248_320, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (256, 6144, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (256, 12288, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (512, 2048, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (768, 2048, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (1024, 1024, 2048, Some("gemm_bf16_nt_nax_r16")),
+        (1024, 2048, 256, Some("gemm_bf16_nt_nax_r16")),
+        (512, 256, 2048, Some("gemm_bf16_nt_nax_sk64")),
+        (4096, 256, 2048, Some("gemm_bf16_nt_nax_r16")),
+    ] {
+        assert_eq!(pick(true, m, n, k), want, "M5U M={m} N={n} K={k}");
+    }
+
+    // Guards: non-matrix-units, K % 64 != 0, unaligned A/B/C, insufficient
+    // shared memory (< 16 KiB), and insufficient workgroup invocations (< 128).
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            false,
+            true,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2048,
+            Bf16GemmOverride::Auto,
+            None,
+            true,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            true,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2000,
+            Bf16GemmOverride::Auto,
+            None,
+            true,
+            true,
+        ),
+        None
+    );
+    for (a_off, b_off, c_off) in [(2, 0, 0), (0, 2, 0), (0, 0, 2)] {
+        assert_eq!(
+            select_prefill_nax_kernel_with(
+                true,
+                true,
+                1024,
+                32_768,
+                a_off,
+                b_off,
+                c_off,
+                2048,
+                6144,
+                2048,
+                Bf16GemmOverride::Auto,
+                None,
+                true,
+                true,
+            ),
+            None,
+            "unaligned ({a_off},{b_off},{c_off}) must fall back"
+        );
+    }
+    // Shared memory < 16 KiB disables `shb4` and falls back cleanly to `r16`.
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            true,
+            1024,
+            8_192,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2048,
+            Bf16GemmOverride::Auto,
+            None,
+            true,
+            true,
+        )
+        .map(|(n, _, _, _)| n),
+        Some("gemm_bf16_nt_nax_r16")
+    );
+    // Max invocations < 128 disables `shb4` and `r16`, falling back to `None`.
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            true,
+            64,
+            32_768,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2048,
+            Bf16GemmOverride::Auto,
+            None,
+            true,
+            true,
+        ),
+        None
+    );
+
+    // Env overrides: `LILY_GEMM_SHB=0` disables M5U `shb4`, `LILY_BF16_GEMM`
+    // forces `shb4`, `shb`, `r16`, or `nax`.
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            true,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2048,
+            Bf16GemmOverride::Auto,
+            Some(false),
+            true,
+            true,
+        )
+        .map(|(n, _, _, _)| n),
+        Some("gemm_bf16_nt_nax_r16")
+    );
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            false,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            64,
+            128,
+            64,
+            Bf16GemmOverride::Shb4,
+            None,
+            true,
+            true,
+        )
+        .map(|(n, _, _, _)| n),
+        Some("gemm_bf16_nt_nax_shb4")
+    );
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            false,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            64,
+            128,
+            64,
+            Bf16GemmOverride::Shb,
+            None,
+            true,
+            true,
+        )
+        .map(|(n, _, _, _)| n),
+        Some("gemm_bf16_nt_nax_shb")
+    );
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            true,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2048,
+            Bf16GemmOverride::R16,
+            None,
+            true,
+            true,
+        )
+        .map(|(n, _, _, _)| n),
+        Some("gemm_bf16_nt_nax_r16")
+    );
+    assert_eq!(
+        select_prefill_nax_kernel_with(
+            true,
+            true,
+            1024,
+            32_768,
+            0,
+            0,
+            0,
+            2048,
+            6144,
+            2048,
+            Bf16GemmOverride::Nax,
+            None,
+            true,
+            true,
+        ),
+        None
+    );
+    assert_eq!(Bf16GemmOverride::parse(Some("shb4")), Bf16GemmOverride::Shb4);
+    assert_eq!(Bf16GemmOverride::parse(Some("r16")), Bf16GemmOverride::R16);
+    assert_eq!(Bf16GemmOverride::parse(Some("nax")), Bf16GemmOverride::Nax);
+    assert_eq!(Bf16GemmOverride::parse(Some("auto")), Bf16GemmOverride::Auto);
+}
+
+/// Thorough CPU-reference correctness test for `gemm_bf16_nt_nax_shb4`
+/// (`128x64` shared-B cooperative-matrix BF16 GEMM) across aligned tiles,
+/// partial subgroups (`M < 32`, `32 < M < 128`), odd/tail `M` and `N`,
+/// multi-step `K` (multiples of 64), unaligned `C` views, and NaN propagation.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_bf16_nt_nax_shb4_matches_cpu_and_edges() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || ctx.max_workgroup_shared_memory() < SHB_SHARED_BYTES
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7167);
+    for (m, k, n) in [
+        // Partial subgroups (1..3 active subgroups out of 4) and tiny odd N.
+        (1usize, 64usize, 1usize),
+        (5, 64, 7),
+        (17, 128, 3),
+        (31, 192, 63),
+        (33, 64, 65),
+        (63, 128, 64),
+        (65, 256, 129),
+        (127, 192, 127),
+        // Aligned and multi-tile + tail M / N / K shapes.
+        (128, 64, 64),
+        (129, 128, 130),
+        (255, 256, 257),
+        (256, 512, 192),
+        (385, 192, 515),
+        (513, 512, 520),
+    ] {
+        let a = random_vec(&mut rng, m * k);
+        let b = random_vec(&mut rng, n * k);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+
+        let pass = ctx.begin().expect("pass");
+        gemm_named(
+            &ctx,
+            &pass,
+            "gemm_bf16_nt_nax_shb4",
+            &ta,
+            &tb,
+            None,
+            &tc,
+            128,
+            (128, 64),
+        )
+        .expect("shb4");
+        pass.commit_wait().expect("commit");
+
+        let expected = cpu_ref::gemm_nt(
+            &cpu_ref::round_bf16(&a),
+            &cpu_ref::round_bf16(&b),
+            m,
+            k,
+            n,
+        );
+        cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+
+    // Exercise offset views (`c_off = 4` bytes, non-zero base offset) with
+    // both `N % 4 == 0` and odd `N` (where odd rows hit `c_tile & 3 == 2` and
+    // scalar tail stores) and confirm no overwrite of sentinel elements.
+    for n in [64usize, 67] {
+        let (m, k) = (131usize, 128usize);
+        let a = random_vec(&mut rng, m * k);
+        let b = random_vec(&mut rng, n * k);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+        let backing =
+            Tensor::from_f32_as_bf16(&ctx, &vec![42.0f32; m * n + 4], &[m * n + 4])
+                .expect("backing");
+        let tc = backing.view(2, &[m, n]).expect("offset c view");
+        assert_eq!(tc.binding().1, 4);
+
+        let pass = ctx.begin().expect("pass");
+        gemm_named(
+            &ctx,
+            &pass,
+            "gemm_bf16_nt_nax_shb4",
+            &ta,
+            &tb,
+            None,
+            &tc,
+            128,
+            (128, 64),
+        )
+        .expect("shb4 offset c");
+        pass.commit_wait().expect("commit");
+
+        let full = backing.to_f32().expect("read backing");
+        assert_eq!(&full[..2], &[42.0, 42.0], "leading sentinels clobbered");
+        assert_eq!(&full[2 + m * n..], &[42.0, 42.0], "trailing sentinels clobbered");
+        let expected = cpu_ref::gemm_nt(
+            &cpu_ref::round_bf16(&a),
+            &cpu_ref::round_bf16(&b),
+            m,
+            k,
+            n,
+        );
+        cpu_ref::assert_close(&full[2..2 + m * n], &expected, 2e-2, 2e-2);
+    }
+
+    // NaN propagation through `shb4`: NaN in row 0 propagates to all of row 0
+    // and leaves all other rows finite (including across subgroup boundaries).
+    let (m, k, n) = (130usize, 128usize, 65usize);
+    let mut a = random_vec(&mut rng, m * k);
+    a[0] = f32::NAN;
+    let b = random_vec(&mut rng, n * k);
+    let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+    let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+    let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+    let pass = ctx.begin().expect("pass");
+    gemm_named(
+        &ctx,
+        &pass,
+        "gemm_bf16_nt_nax_shb4",
+        &ta,
+        &tb,
+        None,
+        &tc,
+        128,
+        (128, 64),
+    )
+    .expect("shb4 nan");
     pass.commit_wait().expect("commit");
     let got = tc.to_f32().expect("read");
     assert!(got[..n].iter().all(|v| v.is_nan()), "row 0 should be NaN");

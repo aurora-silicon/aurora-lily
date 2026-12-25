@@ -350,6 +350,42 @@ fn qsa_q8q_enabled() -> bool {
     *Q8Q.get_or_init(|| std::env::var("LILY_QSA_Q8Q").is_ok_and(|v| v == "1"))
 }
 
+/// Whether QSA prefill should stage quantized KV into the BF16 staging buffer
+/// before running [`qsa_attention_query`].
+///
+/// On 80-core M5 Ultra (`G17D`) with `KvFormat::Q8`, bypassing the full-cache
+/// BF16 dequantization pass and reading Q8 directly inside
+/// `qsa_attn_union_nax_q8` wins across 4K..32K prefill (`+0.42%` at 4K,
+/// `+0.99%` at 8K, `+2.14%` / `-39.6 ms` at 16K, `+0.79%` at 32K, measured
+/// 2026-12-25 on `ewb-m5u`) with bit-identical digests (`qsa_bf16_finite`
+/// matches `kv_dequant_q8` bit for bit). `KvFormat::Q4` and `KvFormat::Nvfp4`
+/// have no native tensor-op union kernel and must retain BF16 staging
+/// (disabling it falls back to scalar `qsa_attn_split_{q4,nvfp4}`, regressing
+/// 8K/16K prefill by `-15%` to `-32%`). `LILY_QSA_STAGE_BF16=1` / `=0`
+/// explicitly overrides this default.
+pub fn qsa_stage_bf16_default(ctx: &MetalContext, kv_format: KvFormat) -> bool {
+    qsa_stage_bf16_for(
+        ctx.is_m5_ultra(),
+        kv_format,
+        std::env::var_os("LILY_QSA_STAGE_BF16").as_deref().map(|v| v != "0"),
+    )
+}
+
+pub(crate) fn qsa_stage_bf16_for(
+    is_m5_ultra: bool,
+    kv_format: KvFormat,
+    env_override: Option<bool>,
+) -> bool {
+    if let Some(force) = env_override {
+        return force;
+    }
+    match kv_format {
+        KvFormat::Bf16 => false,
+        KvFormat::Q8 => !is_m5_ultra,
+        KvFormat::Q4 | KvFormat::Nvfp4 => true,
+    }
+}
+
 /// `scores[qi, b]` for every block visible to query `qi` at `base_pos + qi`;
 /// `nb_max` is the score row stride (blocks visible to the last query).
 #[allow(clippy::too_many_arguments)]
@@ -885,6 +921,10 @@ const QSA_GQA_ROWS: usize = 16;
 /// Workgroup threads of the 8x8x8 cooperative-matrix per-query sparse
 /// attention kernels (`vulkan/qsa_m8.comp`).
 pub(crate) const QSA_M8_THREADS: usize = 256;
+/// Shared-memory footprint (bytes) of `qsa_attn_union_nax[_q8]`:
+/// `u_q_tile` (8192) + `u_s_tile` (8192) + `u_p_tile` (4096) + row stats /
+/// merge ring buffers / step token arrays (1784) = 22,264 B (~21.7 KiB).
+const QSA_UNION_SHARED_BYTES: usize = 22_264;
 /// Exact workgroup shared-memory footprint (bytes) of `qsa_attn_gqa_m8[_q8]`:
 /// `fa_q` (8*260*2 = 4160) + `fa_kv` (64*68*2 = 8704) + `fa_p` (8*68*2 = 1088)
 /// + `fa_s` (8*64*4 = 2048) + `fa_sum`/`fa_corr` (64) + `fa_tok` (256)
@@ -1022,6 +1062,7 @@ pub fn qsa_attention_query<'t, 'c>(
     let use_union = cfg!(target_os = "linux")
         && ctx.matrix_units()
         && ctx.max_workgroup_invocations() >= 256
+        && ctx.max_workgroup_shared_memory() >= QSA_UNION_SHARED_BYTES
         && qb >= 2
         && env_qt != Some(0);
     if use_union {

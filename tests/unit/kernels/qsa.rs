@@ -2609,3 +2609,29 @@ fn qsa_long_context_timing() {
         }
     }
 }
+
+/// Pure policy test for `qsa_stage_bf16_for`: M5 Ultra skips BF16 staging on
+/// `KvFormat::Q8` (reading Q8 directly in `qsa_attn_union_nax_q8`), preserves
+/// staging for `KvFormat::Q4` / `KvFormat::Nvfp4` (which lack native tensor-op
+/// union kernels), keeps non-M5U GPUs unchanged, and honors explicit
+/// `LILY_QSA_STAGE_BF16=0|1` overrides.
+#[test]
+fn qsa_stage_bf16_policy_gates_m5u_q8_and_preserves_q4_nvfp4() {
+    // Unset env: default policy.
+    assert!(!qsa_stage_bf16_for(true, KvFormat::Bf16, None));
+    assert!(!qsa_stage_bf16_for(false, KvFormat::Bf16, None));
+    assert!(!qsa_stage_bf16_for(true, KvFormat::Q8, None));
+    assert!(qsa_stage_bf16_for(false, KvFormat::Q8, None));
+    assert!(qsa_stage_bf16_for(true, KvFormat::Q4, None));
+    assert!(qsa_stage_bf16_for(false, KvFormat::Q4, None));
+    assert!(qsa_stage_bf16_for(true, KvFormat::Nvfp4, None));
+    assert!(qsa_stage_bf16_for(false, KvFormat::Nvfp4, None));
+
+    // Explicit `LILY_QSA_STAGE_BF16=1` and `=0` override every format/GPU.
+    for is_m5u in [false, true] {
+        for fmt in [KvFormat::Bf16, KvFormat::Q8, KvFormat::Q4, KvFormat::Nvfp4] {
+            assert!(qsa_stage_bf16_for(is_m5u, fmt, Some(true)));
+            assert!(!qsa_stage_bf16_for(is_m5u, fmt, Some(false)));
+        }
+    }
+}
