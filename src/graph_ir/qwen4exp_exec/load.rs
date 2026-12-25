@@ -2797,9 +2797,22 @@ impl Qwen4ExpGraphExec {
             draft_gate_force: std::env::var("LILY_DRAFT_GATE")
                 .is_ok_and(|v| v == "force"),
             profile: std::env::var_os("LILY_PROFILE").is_some(),
+            #[cfg(target_os = "linux")]
+            trace_spec: crate::spec::control::trace_spec_env(),
+            #[cfg(target_os = "linux")]
+            tree_policy: super::tree::qwen4_tree_policy(
+                (verify_max_drafts + 1)
+                    .min(crate::kernels::qwen4_tree::TREE_MAX_NODES)
+                    .max(2),
+            ),
+            #[cfg(target_os = "linux")]
+            tree_overhead: super::tree::qwen4_tree_overhead(),
         };
         #[cfg(target_os = "linux")]
-        exec.configure_draft_depth(ctx);
+        {
+            exec.configure_draft_depth(ctx);
+            exec.prewarm_tree_pipelines(ctx)?;
+        }
         if let (Some(limit), Some(_)) = (exec.memory_limit, exec.cfg.gguf_down_cols) {
             let context = exec.fit_context(ctx, limit, checkpoints)?;
             let source = if options.memory_limit.is_some() {
@@ -3421,9 +3434,22 @@ impl Qwen4ExpGraphExec {
             draft_gate_force: std::env::var("LILY_DRAFT_GATE")
                 .is_ok_and(|v| v == "force"),
             profile: std::env::var_os("LILY_PROFILE").is_some(),
+            #[cfg(target_os = "linux")]
+            trace_spec: crate::spec::control::trace_spec_env(),
+            #[cfg(target_os = "linux")]
+            tree_policy: super::tree::qwen4_tree_policy(
+                (verify_max_drafts + 1)
+                    .min(crate::kernels::qwen4_tree::TREE_MAX_NODES)
+                    .max(2),
+            ),
+            #[cfg(target_os = "linux")]
+            tree_overhead: super::tree::qwen4_tree_overhead(),
         };
         #[cfg(target_os = "linux")]
-        exec.configure_draft_depth(ctx);
+        {
+            exec.configure_draft_depth(ctx);
+            exec.prewarm_tree_pipelines(ctx)?;
+        }
         Ok(exec)
     }
 

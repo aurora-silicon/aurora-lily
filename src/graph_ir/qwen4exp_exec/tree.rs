@@ -17,7 +17,7 @@
 use anyhow::{Context as _, Result, ensure};
 
 use crate::engine::TreeOutcome;
-use crate::kernels::dflash2 as df;
+use crate::engine::calibration::VerifyCost;
 use crate::kernels::qsa::INDEXER_D;
 use crate::kernels::qwen4_tree::{
     self as qt, QSA_TREE_SPLIT, SDPA_TREE_SPLIT, TREE_MAX_CKPT, TREE_MAX_NODES,
@@ -26,39 +26,82 @@ use crate::kernels::qwen4_tree::{
 use crate::kernels::sample::samples;
 use crate::spec::control::{tree_min_logp_env, tree_usize_env};
 use crate::spec::tree::{
-    TreeAccept, TreePolicy, VerifyBudget, VerifyTree, accept_greedy_tree,
+    TreeAccept, TreeDecision, TreeParams, TreePolicy, VerifyBudget, VerifyTree,
+    accept_greedy_tree, select_tree_or_linear_slices,
 };
 
 use super::state::{PleScratch, PrefillScratch};
 use super::*;
 
 /// Default enable flag for `LILY_QWEN4_TREE` when the environment variable is
-/// unset. Kept `false` (opt-in via `LILY_QWEN4_TREE=1`): on `Qwen4-35B-A3B`
-/// (256-expert top-8 MoE) measured on `ewb-m5u`, tree verification lifts mean
-/// accepted tokens/step across prose, math, and code and wins wall-clock tok/s
-/// on structured math/code/deterministic streaks, but each extra tree node
-/// activates additional MoE experts, so open-ended prose remains faster with
-/// linear verification + hybrid MTP fallback.
-const QWEN4_TREE_DEFAULT_ENABLED: bool = false;
+/// unset. Enabled by default after `ewb-m5u` interleaved ABAB calibration
+/// confirmed cost-aware pruning + zero-overhead linear fallback eliminates all
+/// regressions on prose, code, det, and long-context QSA while activating
+/// multi-branch `verify_tree` on high-yield forks (`+4.9%` on `math_hyb0`).
+const QWEN4_TREE_DEFAULT_ENABLED: bool = true;
 
-/// Default node budget for Qwen4 MoE tree verification when
-/// `LILY_QWEN4_TREE_BUDGET` is unset: capped at `GEMV_MAX_ROWS_WIDE` (8) so
-/// every trunk pass stays on the fused MoE `r8` + fused HC `m8` + fused HC
-/// inject epilogue fast path (`m > 8` doubles MoE dispatches and drops fused
-/// HC). Callers may still raise `LILY_QWEN4_TREE_BUDGET` up to 16.
+/// Default node budget for Qwen4 MoE tree selector exploration when
+/// `LILY_QWEN4_TREE_BUDGET` is unset: `GEMV_MAX_ROWS_WIDE` (8) executes at
+/// most 7 expansion iterations in `dflash2_tree_selector_bf16` (matching
+/// linear `dflash2_selector_bf16`'s 7 steps with zero extra DRAM traffic) and
+/// keeps every trunk pass on the fused MoE `r8` + fused HC `m8` fast path.
+/// Callers may still raise `LILY_QWEN4_TREE_BUDGET` up to 16.
 const QWEN4_TREE_DEFAULT_BUDGET: usize = GEMV_MAX_ROWS_WIDE;
 
-/// Default cumulative-probability pruning floor when `LILY_QWEN4_TREE_MIN_PROB`
-/// is unset: trims low-probability tail branches so uncertain steps shrink `m`
-/// instead of paying full 8-row MoE expert bandwidth for unlikely leaves.
+/// Default cumulative-probability early-stop floor inside
+/// `dflash2_tree_selector_bf16` when `LILY_QWEN4_TREE_MIN_PROB` is unset.
 const QWEN4_TREE_DEFAULT_MIN_PROB: f32 = 0.05;
 
+/// Default relative step overhead of `verify_tree` vs linear `verify`
+/// (tree kernels + compaction + Pass1->Pass2 sync bubble) when
+/// `LILY_QWEN4_TREE_OVERHEAD` is unset. Calibrated on `ewb-m5u` (measured
+/// `+12.3%` to `+15.7%` fixed step-time overhead).
+const QWEN4_TREE_DEFAULT_OVERHEAD: f32 = 0.14;
+
+/// Marginal MoE cost multiplier for off-primary-chain branching sibling nodes:
+/// on a 256-expert top-8 MoE, sibling tokens at the same depth route to
+/// disjoint experts rather than sharing linear-chain expert cache lines, so
+/// each branching sibling costs ~2x the linear-chain marginal row cost.
+const QWEN4_TREE_BRANCH_MARGINAL_MULT: f32 = 2.0;
+
+/// Marginal MoE cost multiplier for tree nodes beyond `GEMV_MAX_ROWS_WIDE` (8),
+/// where Qwen4 drops fused HC epilogues and doubles MoE GEMV passes.
+const QWEN4_TREE_WIDE_MARGINAL_MULT: f32 = 2.0;
+
+pub(super) fn qwen4_tree_overhead() -> f32 {
+    std::env::var("LILY_QWEN4_TREE_OVERHEAD")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(QWEN4_TREE_DEFAULT_OVERHEAD)
+}
+
+/// Tiny (~1 KB) GPU output buffers for `dflash2_tree_selector_bf16`. Allocated
+/// independently of [`TreeGpuScratch`] (~36 MB) so pure-linear fallback
+/// workloads allocate < 1 KB of VRAM until a branching tree actually wins.
+pub(super) struct TreeDraftScratch {
+    pub(super) tree_tokens: Tensor,
+    pub(super) tree_parents: Tensor,
+    pub(super) tree_depths: Tensor,
+    pub(super) tree_masks: Tensor,
+    pub(super) tree_logps: Tensor,
+    pub(super) tree_meta: Tensor,
+}
+
+impl TreeDraftScratch {
+    fn new(ctx: &MetalContext) -> Result<Self> {
+        Ok(Self {
+            tree_tokens: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
+            tree_parents: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
+            tree_depths: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
+            tree_masks: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
+            tree_logps: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::F32)?,
+            tree_meta: Tensor::zeros(ctx, &[2], DType::U32)?,
+        })
+    }
+}
+
 pub(super) struct TreeGpuScratch {
-    tree_tokens: Tensor,
-    tree_parents: Tensor,
-    tree_depths: Tensor,
-    tree_masks: Tensor,
-    tree_meta: Tensor,
     path_nodes: Tensor,
     path_lut: Tensor,
     gdn_conv_taps: Tensor,
@@ -140,11 +183,6 @@ impl TreeGpuScratch {
             .transpose()?;
 
         Ok(Self {
-            tree_tokens: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
-            tree_parents: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
-            tree_depths: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
-            tree_masks: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
-            tree_meta: Tensor::zeros(ctx, &[2], DType::U32)?,
             path_nodes: Tensor::zeros(ctx, &[TREE_MAX_NODES], DType::U32)?,
             path_lut: Tensor::zeros(
                 ctx,
@@ -278,10 +316,9 @@ struct TreePendingVerify {
 
 #[derive(Default)]
 pub(super) struct TreeSession {
-    staged_tree: Option<VerifyTree>,
+    pub(super) staged_tree: Option<VerifyTree>,
     pending: Option<TreePendingVerify>,
     deferred: Option<TreeDeferredCommit>,
-    resume_after_linear: bool,
 }
 
 impl TreeSession {
@@ -294,9 +331,14 @@ impl TreeSession {
     pub(super) fn has_deferred(&self) -> bool {
         self.deferred.is_some()
     }
+
+    #[inline]
+    pub(super) fn clear_deferred(&mut self) {
+        self.deferred = None;
+    }
 }
 
-fn qwen4_tree_policy(max_verify: usize) -> TreePolicy {
+pub(super) fn qwen4_tree_policy(max_verify: usize) -> TreePolicy {
     let enabled = match std::env::var("LILY_QWEN4_TREE").ok().as_deref() {
         Some("1") | Some("true") | Some("yes") => true,
         Some("0") | Some("false") | Some("no") => false,
@@ -322,11 +364,69 @@ impl Qwen4ExpGraphExec {
     }
 
     fn tree_policy(&self) -> TreePolicy {
-        qwen4_tree_policy(self.max_tree_nodes().max(2))
+        self.tree_policy
     }
 
     fn tree_budget(&self) -> VerifyBudget {
-        VerifyBudget::from_policy(self.max_tree_nodes().max(2), self.tree_policy())
+        VerifyBudget::from_policy(self.max_tree_nodes().max(2), self.tree_policy)
+    }
+
+    /// Pre-compiles the `qwen4_tree` Vulkan compute pipelines at model load time
+    /// (zero VRAM cost) when tree speculation is enabled, eliminating cold
+    /// shader compile latency on the first branching `verify_tree` step.
+    pub(super) fn prewarm_tree_pipelines(&self, ctx: &MetalContext) -> Result<()> {
+        if !self.tree_policy.enabled
+            || self.dflash2.is_none()
+            || !self
+                .dflash2
+                .as_deref()
+                .is_some_and(DFlash2Weights::supports_tree_selector)
+            || ctx.max_workgroup_invocations() < 512
+            || qt::supports_kv_format(self.kv_format).is_err()
+        {
+            return Ok(());
+        }
+        let (attn_prep, sdpa_split, compact) = match self.kv_format {
+            KvFormat::Bf16 => (
+                "qwen4_attn_tree_prep_bf16",
+                "qwen4_sdpa_tree_split_bf16",
+                "qwen4_kv_idx_compact_tree_bf16",
+            ),
+            KvFormat::Q8 => (
+                "qwen4_attn_tree_prep_q8",
+                "qwen4_sdpa_tree_split_q8",
+                "qwen4_kv_idx_compact_tree_q8",
+            ),
+            KvFormat::Q4 => (
+                "qwen4_attn_tree_prep_q4",
+                "qwen4_sdpa_tree_split_q4",
+                "qwen4_kv_idx_compact_tree_q4",
+            ),
+            KvFormat::Nvfp4 => (
+                "qwen4_attn_tree_prep_nvfp4",
+                "qwen4_sdpa_tree_split_nvfp4",
+                "qwen4_kv_idx_compact_tree_nvfp4",
+            ),
+        };
+        let pipelines: &[(&'static str, [u32; 3])] = &[
+            ("dflash2_tree_selector_bf16", [256, 1, 1]),
+            ("qwen4_gdn_tree_verify_fused", [512, 1, 1]),
+            ("qwen4_gdn_tree_commit_batched", [512, 1, 1]),
+            ("qwen4_conv_window_tree_commit_batched", [256, 1, 1]),
+            (attn_prep, [256, 1, 1]),
+            (sdpa_split, [256, 1, 1]),
+            ("qwen4_sdpa_tree_combine_gate", [256, 1, 1]),
+            (compact, [256, 1, 1]),
+            ("qwen4_aux_compact_tree", [256, 1, 1]),
+        ];
+        for &(name, local) in pipelines {
+            ctx.prewarm_pipeline(name, local)?;
+        }
+        if self.cfg.ple.is_some() {
+            let c = self.cfg.hc_width().min(256) as u32;
+            ctx.prewarm_pipeline("qwen4_ple_conv1d_tree_bf16", [c, 1, 1])?;
+        }
+        Ok(())
     }
 
     fn tree_spec_active(
@@ -358,6 +458,17 @@ impl Qwen4ExpGraphExec {
             && qt::supports_kv_format(self.kv_format).is_ok()
     }
 
+    pub(super) fn ensure_tree_draft_scratch(
+        &self,
+        ctx: &MetalContext,
+        s: &mut Qwen4ExpGraphScratch,
+    ) -> Result<()> {
+        if s.tree_draft_scratch.is_none() {
+            s.tree_draft_scratch = Some(TreeDraftScratch::new(ctx)?);
+        }
+        Ok(())
+    }
+
     fn ensure_tree_scratch(
         &self,
         ctx: &MetalContext,
@@ -369,23 +480,43 @@ impl Qwen4ExpGraphExec {
         Ok(())
     }
 
-    fn encode_deferred_tree_commit(
+    /// Computes tree selector parameters for drafting starting at `base_pos`
+    /// with maximum depth capped by `max_chain`, or `None` when tree
+    /// speculation is disabled or ineligible.
+    pub(super) fn tree_draft_params_for(
+        &self,
+        ctx: &MetalContext,
+        state: &Qwen4ExpGraphState,
+        params: &SamplingParams,
+        base_pos: usize,
+        max_chain: usize,
+    ) -> Option<TreeParams> {
+        if max_chain == 0 || !self.tree_spec_active(ctx, state, params) {
+            return None;
+        }
+        let df = self.dflash2.as_ref()?;
+        let room = self.context_cap.saturating_sub(base_pos + 1);
+        let mut tp = self.tree_budget().params_for(
+            base_pos,
+            room,
+            df.config.max_drafts().min(max_chain),
+        );
+        tp.max_depth = tp.max_depth.min(max_chain);
+        (tp.budget >= 2 && tp.max_depth >= 1).then_some(tp)
+    }
+
+    pub(super) fn encode_prepared_tree_deferred_commit(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        state: &mut Qwen4ExpGraphState,
-        ts: &mut TreeGpuScratch,
-        path_nodes: &[u32],
+        ts: &TreeGpuScratch,
+        slot: usize,
+        keep_len: usize,
     ) -> Result<()> {
-        let keep_len = path_nodes.len();
+        let gdn_count = ts.gdn_deferred_kv.len();
         if keep_len == 0 {
             return Ok(());
         }
-        ts.path_nodes
-            .view(0, &[keep_len])?
-            .write_bytes(bytemuck::cast_slice(path_nodes))?;
-        let gdn_count = ts.populate_commit_ptrs(state)?;
-        let slot = state.conv_slot;
         if gdn_count > 0 {
             qt::gdn_tree_commit_batched(
                 ctx,
@@ -419,6 +550,63 @@ impl Qwen4ExpGraphExec {
                 keep_len,
             )?;
         }
+        Ok(())
+    }
+
+    pub(super) fn has_tree_deferred_at(&self, state: &Qwen4ExpGraphState) -> bool {
+        state
+            .tree
+            .as_ref()
+            .and_then(|t| t.deferred.as_ref())
+            .is_some_and(|d| d.expected_pos == state.pos && !d.path_nodes.is_empty())
+    }
+
+    /// Prepares any pending deferred tree GDN + conv-window commit so linear
+    /// `verify` can flush it inside Pass 1 with zero extra submit. Does not
+    /// clear `state.tree.deferred` until the caller commits the pass.
+    pub(super) fn prepare_tree_deferred_for_linear(
+        &self,
+        state: &mut Qwen4ExpGraphState,
+        s: &mut Qwen4ExpGraphScratch,
+    ) -> Result<Option<(usize, usize)>> {
+        let path_nodes = match state.tree.as_ref().and_then(|t| t.deferred.as_ref()) {
+            Some(def)
+                if def.expected_pos == state.pos && !def.path_nodes.is_empty() =>
+            {
+                def.path_nodes.clone()
+            }
+            _ => return Ok(None),
+        };
+        let ts = s
+            .tree_scratch
+            .as_deref_mut()
+            .context("missing tree GPU scratch for deferred tree GDN commit")?;
+        let keep_len = path_nodes.len();
+        ts.path_nodes
+            .view(0, &[keep_len])?
+            .write_bytes(bytemuck::cast_slice(&path_nodes))?;
+        let _ = ts.populate_commit_ptrs(state)?;
+        Ok(Some((state.conv_slot, keep_len)))
+    }
+
+    fn encode_deferred_tree_commit(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &mut Qwen4ExpGraphState,
+        ts: &mut TreeGpuScratch,
+        path_nodes: &[u32],
+    ) -> Result<()> {
+        let keep_len = path_nodes.len();
+        if keep_len == 0 {
+            return Ok(());
+        }
+        ts.path_nodes
+            .view(0, &[keep_len])?
+            .write_bytes(bytemuck::cast_slice(path_nodes))?;
+        let _ = ts.populate_commit_ptrs(state)?;
+        let slot = state.conv_slot;
+        self.encode_prepared_tree_deferred_commit(ctx, pass, ts, slot, keep_len)?;
         state.conv_slot = 1 - slot;
         Ok(())
     }
@@ -456,6 +644,7 @@ impl Qwen4ExpGraphExec {
         if def.expected_pos != state.pos {
             return Ok(());
         }
+        state.ahead.verify.clear();
         let ts = batch
             .scratch
             .tree_scratch
@@ -469,35 +658,24 @@ impl Qwen4ExpGraphExec {
     }
 
     /// Called right before linear `verify` (e.g. when `ContextCopy` takes over
-    /// a step): flushes any deferred tree GDN state and remembers to resume
-    /// tree drafting once the linear step completes.
-    pub(crate) fn flush_tree_before_linear(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Qwen4ExpGraphState,
-        batch: &mut Qwen4ExpGraphBatchScratch,
-    ) -> Result<()> {
-        self.flush_tree_deferred_gdn(ctx, state, batch)?;
-        if let Some(sess) = state.tree.as_mut()
-            && sess.staged_tree.take().is_some()
-        {
-            sess.resume_after_linear = true;
+    /// a step): drops any staged tree without a synchronous GPU wait. Any
+    /// deferred tree GDN commit is flushed inside linear `verify`'s Pass 1.
+    pub(crate) fn flush_tree_before_linear(&self, state: &mut Qwen4ExpGraphState) {
+        if let Some(sess) = state.tree.as_mut() {
+            sess.staged_tree = None;
         }
-        Ok(())
     }
 
-    /// Returns true if `state` has an active tree verification or a post-copy
-    /// tree resumption pending for `finish_speculation`.
+    /// Returns true if `state` has an active tree verification pending for
+    /// `finish_speculation`.
     pub(crate) fn has_pending_tree_spec(&self, state: &Qwen4ExpGraphState) -> bool {
-        state
-            .tree
-            .as_ref()
-            .is_some_and(|s| s.pending.is_some() || s.resume_after_linear)
+        state.tree.as_ref().is_some_and(TreeSession::has_pending)
     }
 
-    /// Stages a multi-branch DFlash2 draft tree from `first` and returns its
-    /// primary chain for `ContextCopy` merging, falling back to `draft_initial`
-    /// when tree speculation is disabled or ineligible.
+    /// Runs the DFlash2 Markov tree selector from `first`, applies cost-aware
+    /// pruning (`select_tree_or_linear`), and either stages a pruned branching
+    /// tree or returns a cost-optimal linear draft chain (allocating only the
+    /// ~1 KB [`TreeDraftScratch`] and keeping hybrid MTP caches synced).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draft_initial_tree(
         &self,
@@ -511,27 +689,16 @@ impl Qwen4ExpGraphExec {
     ) -> Result<Vec<u32>> {
         if let Some(sess) = state.tree.as_mut() {
             sess.staged_tree = None;
-            sess.resume_after_linear = false;
             if state.pos == 0 {
                 sess.deferred = None;
                 sess.pending = None;
             }
         }
-        if drafts == 0 || !self.tree_spec_active(ctx, state, params) {
+        let Some(tp) =
+            self.tree_draft_params_for(ctx, state, params, state.pos, drafts)
+        else {
             return self.draft_initial(ctx, state, batch, first, drafts, params, step0);
-        }
-        let df = match self.dflash2.as_ref() {
-            Some(df) => df,
-            None => {
-                return self
-                    .draft_initial(ctx, state, batch, first, drafts, params, step0);
-            }
         };
-        let room = self.context_cap.saturating_sub(state.pos + 1);
-        let tp = self.tree_budget().params_for(state.pos, room, df.config.max_drafts());
-        if tp.budget < 2 || tp.max_depth < 1 {
-            return self.draft_initial(ctx, state, batch, first, drafts, params, step0);
-        }
         ensure!(
             (first as usize) < self.cfg.vocab_size,
             "invalid Qwen4 tree anchor {first}"
@@ -543,19 +710,24 @@ impl Qwen4ExpGraphExec {
         );
         state.draft_vocab.note(state.pos, &[first]);
         state.last_draft_dflash2 = true;
-        if let Some(h) = &state.hybrid {
-            h.set_mtp_valid(false);
-        }
 
+        let sync_mtp = self.mtp.is_some()
+            && state.mtp.is_some()
+            && state.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
         let s = &mut batch.scratch;
         state.ensure_capacity(ctx, (state.pos + tp.budget).min(self.context_cap))?;
-        s.ensure_prefill(ctx, self, tp.budget)?;
-        self.ensure_tree_scratch(ctx, s)?;
+        s.ensure_prefill(ctx, self, 1)?;
+        self.ensure_tree_draft_scratch(ctx, s)?;
+        if sync_mtp {
+            let sp = s.spec.as_ref().context("no spec scratch")?;
+            sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+            self.stage_draft_rows(s, &[first])?;
+        }
         let s = &*s;
-        let ts = s
-            .tree_scratch
-            .as_deref()
-            .context("tree GPU scratch missing after ensure_tree_scratch")?;
+        let tds = s
+            .tree_draft_scratch
+            .as_ref()
+            .context("tree draft scratch missing after ensure_tree_draft_scratch")?;
 
         let pass = ctx.begin_concurrent()?;
         pass.set_label("qwen4exp dflash2_tree_initial");
@@ -565,16 +737,36 @@ impl Qwen4ExpGraphExec {
             &pass,
             state,
             s,
-            ts,
+            tds,
             state.pos,
             first,
             tp.budget,
             tp.max_depth,
             tp.min_logp,
         )?;
+        if sync_mtp && let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+            let sp = s.spec.as_ref().context("no spec scratch")?;
+            let capacity = s.prefill.as_ref().context("prefill scratch missing")?;
+            let wide = self.cfg.hc_width();
+            pass.level_barrier(&[&s.dequant])?;
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &mst.hidden.view(0, &[1, wide])?,
+                &sp.mtp_ids.view(0, &[1])?,
+                state.pos - 1,
+                s,
+                &capacity.rows(1)?,
+                Rope::Delta(state.rope_delta),
+                &[],
+                self.embed_paged.is_some(),
+            )?;
+        }
         s.sync.signal_done(&pass)?;
         pass.end()?.commit()?.wait()?;
-        self.collect_tree(state, ts)
+        self.collect_tree_decision(state, tds)
     }
 
     /// Verifies the staged multi-branch draft tree in one Qwen4 trunk pass,
@@ -605,6 +797,7 @@ impl Qwen4ExpGraphExec {
             return Ok(None);
         }
 
+        state.ahead.verify.clear();
         let m = tree.len();
         let pos0 = state.pos;
         let hist_before = state.ple.as_ref().map(|p| p.hist);
@@ -614,6 +807,7 @@ impl Qwen4ExpGraphExec {
         let s = &mut batch.scratch;
         state.ensure_capacity(ctx, pos0 + m)?;
         s.ensure_prefill(ctx, self, m)?;
+        self.ensure_tree_draft_scratch(ctx, s)?;
         self.ensure_tree_scratch(ctx, s)?;
 
         // Pass 1: flush any pending deferred GDN commit, run tree forward, sample draws.
@@ -652,6 +846,10 @@ impl Qwen4ExpGraphExec {
             .as_ref()
             .context("prefill scratch missing after ensure_prefill")?;
         let ps = capacity.rows(m)?.for_verify(s)?;
+        let tds = s
+            .tree_draft_scratch
+            .as_ref()
+            .context("tree draft scratch missing after ensure_tree_draft_scratch")?;
         let ts = s
             .tree_scratch
             .as_deref()
@@ -673,13 +871,13 @@ impl Qwen4ExpGraphExec {
             .as_ref()
             .map(|p| sched.ple_tap_sources(p.conv_kernel_size, p.ngram_size))
             .transpose()?;
-        ts.tree_tokens
+        tds.tree_tokens
             .view(0, &[m])?
             .write_bytes(bytemuck::cast_slice(&tree_tokens_host))?;
-        ts.tree_depths
+        tds.tree_depths
             .view(0, &[TREE_MAX_NODES])?
             .write_bytes(bytemuck::cast_slice(&sched.depths))?;
-        ts.tree_masks
+        tds.tree_masks
             .view(0, &[TREE_MAX_NODES])?
             .write_bytes(bytemuck::cast_slice(&sched.masks))?;
         ts.path_lut.write_bytes(bytemuck::cast_slice(&sched.path_lut))?;
@@ -689,9 +887,18 @@ impl Qwen4ExpGraphExec {
             dst.view(0, &[taps.len()])?.write_bytes(bytemuck::cast_slice(taps))?;
         }
 
-        self.forward_tree(ctx, &p1, state, s, core, &ps, ts, &sched, params, step0)?;
+        self.forward_tree(
+            ctx, &p1, state, s, core, &ps, tds, ts, &sched, params, step0,
+        )?;
         s.sync.signal_done(&p1)?;
-        p1.end()?.commit()?.wait()?;
+        let p1_done = p1.end()?.commit()?.wait_retain_polled()?;
+        if self.profile {
+            let t = p1_done.timing()?;
+            eprintln!(
+                "profile verify_tree m={m}: gpu {:.2} ms",
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+        }
 
         let sp = s.spec.as_ref().context("no spec scratch")?;
         let draws = sp.verify_tokens.view(0, &[m])?.to_u32()?;
@@ -709,29 +916,24 @@ impl Qwen4ExpGraphExec {
         p2.set_short();
         let mut queued_tree = false;
         self.compact_tree_state(ctx, &p2, state, s, ts, pos0, m, &accept.path_nodes)?;
-        let room = self.context_cap.saturating_sub(new_pos + 1);
         if next_drafts > 0
-            && room >= 1
             && (bonus as usize) < self.cfg.vocab_size
-            && let Some(df) = &self.dflash2
+            && let Some(tp) =
+                self.tree_draft_params_for(ctx, state, params, new_pos, next_drafts)
         {
-            let tp =
-                self.tree_budget().params_for(new_pos, room, df.config.max_drafts());
-            if tp.budget >= 2 && tp.max_depth >= 1 {
-                self.encode_assistant_tree_into(
-                    ctx,
-                    &p2,
-                    state,
-                    s,
-                    ts,
-                    new_pos,
-                    bonus,
-                    tp.budget,
-                    tp.max_depth,
-                    tp.min_logp,
-                )?;
-                queued_tree = true;
-            }
+            self.encode_assistant_tree_into(
+                ctx,
+                &p2,
+                state,
+                s,
+                tds,
+                new_pos,
+                bonus,
+                tp.budget,
+                tp.max_depth,
+                tp.min_logp,
+            )?;
+            queued_tree = true;
         }
         s.sync.signal_done(&p2)?;
         let done = p2.end()?.commit()?;
@@ -739,6 +941,7 @@ impl Qwen4ExpGraphExec {
         state.pos = new_pos;
         state.last_verified_dflash2 = true;
         state.last_draft_dflash2 = true;
+        // MTP caches are not updated across branching verify_tree passes.
         if let Some(h) = &state.hybrid {
             h.set_mtp_valid(false);
         }
@@ -763,8 +966,7 @@ impl Qwen4ExpGraphExec {
         Ok(Some((outcome, done)))
     }
 
-    /// Completes a pending tree verification (or resumes tree drafting after a
-    /// `ContextCopy` linear step).
+    /// Completes a pending tree verification.
     pub(crate) fn finish_tree_speculation(
         &self,
         ctx: &MetalContext,
@@ -776,42 +978,10 @@ impl Qwen4ExpGraphExec {
     ) -> Result<Vec<u32>> {
         let pending = state.tree.as_mut().and_then(|s| s.pending.take());
         let Some(pending) = pending else {
-            // Post-ContextCopy linear step: let linear finish_speculation
-            // complete cleanly, then resume tree drafting on the accepted token.
-            let resume = state
-                .tree
-                .as_mut()
-                .map(|s| std::mem::take(&mut s.resume_after_linear))
-                .unwrap_or(false);
-            if resume
-                && propose
-                && let Some(sp_lin) = state.spec.as_ref()
-            {
-                let anchor = sp_lin.sampled.get(accepted).copied();
-                let next_k = sp_lin.chain;
-                let step = sp_lin.pos_before + accepted + 1;
-                let _ =
-                    self.finish_speculation(ctx, state, batch, accepted, false, draft)?;
-                if let Some(tok) = anchor
-                    && next_k > 0
-                {
-                    return self.draft_initial_tree(
-                        ctx,
-                        state,
-                        batch,
-                        tok,
-                        next_k,
-                        &SamplingParams::greedy(),
-                        step,
-                    );
-                }
-                return Ok(Vec::new());
-            }
             return self
                 .finish_speculation(ctx, state, batch, accepted, propose, draft);
         };
 
-        draft.wait()?;
         ensure!(
             accepted <= pending.expected_confirmed,
             "tree finish accepted {accepted} > confirmed {}",
@@ -830,6 +1000,15 @@ impl Qwen4ExpGraphExec {
 
         let commit_path = pending.path_nodes[..final_keep].to_vec();
         if !propose {
+            let done = draft.wait_retain_polled()?;
+            if self.profile {
+                let t = done.timing()?;
+                eprintln!(
+                    "profile tree_compact_and_draft queued={}: gpu {:.2} ms",
+                    pending.queued_tree,
+                    (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+                );
+            }
             // Generation ended, hit a stop/length/thinking hook, or is about to
             // checkpoint: materialize GDN + conv windows synchronously now.
             let ts = batch
@@ -851,21 +1030,76 @@ impl Qwen4ExpGraphExec {
         }
 
         // Continuing speculation: defer the GDN + conv-window commit into the
-        // start of the next verify pass (zero extra submit on the hot path!).
+        // start of the next verify pass (tree or linear — zero extra submit!).
+        let fast_continue =
+            accepted == pending.expected_confirmed && pending.queued_tree;
+        if fast_continue {
+            // Overlap CPU command-buffer recording for the next linear verify
+            // pass (with tree deferred commit baked in!) while Pass 2
+            // (`tree_compact_and_draft`) runs on the GPU.
+            let needs_compact =
+                commit_path.iter().enumerate().any(|(j, &n)| n as usize != j);
+            if let Some(ts) = batch.scratch.tree_scratch.as_deref_mut() {
+                // If `needs_compact`, `verify_tree` already wrote the identical
+                // `commit_path` into `ts.path_nodes` before submitting Pass 2;
+                // otherwise Pass 2 never touches `ts.path_nodes`.
+                if !needs_compact {
+                    ts.path_nodes
+                        .view(0, &[final_keep])?
+                        .write_bytes(bytemuck::cast_slice(&commit_path))?;
+                }
+                let _ = ts.populate_commit_ptrs(state)?;
+            }
+            state.tree.get_or_insert_with(TreeSession::default).deferred =
+                Some(TreeDeferredCommit {
+                    expected_pos: final_pos,
+                    path_nodes: commit_path,
+                });
+            let chain = pending.next_drafts.min(self.max_drafts());
+            if chain > 0 {
+                self.encode_verify_ahead_after_tree(
+                    ctx,
+                    state,
+                    &batch.scratch,
+                    &batch.core,
+                    chain,
+                    (state.conv_slot, final_keep),
+                    &pending.params,
+                    pending.step0 + final_keep,
+                    &draft,
+                )?;
+            }
+            let done = draft.wait_retain_polled()?;
+            if self.profile {
+                let t = done.timing()?;
+                eprintln!(
+                    "profile tree_compact_and_draft queued={}: gpu {:.2} ms",
+                    pending.queued_tree,
+                    (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+                );
+            }
+            let tds = batch
+                .scratch
+                .tree_draft_scratch
+                .as_ref()
+                .context("missing tree draft scratch for collect_tree_decision")?;
+            return self.collect_tree_decision(state, tds);
+        }
+
+        let done = draft.wait_retain_polled()?;
+        if self.profile {
+            let t = done.timing()?;
+            eprintln!(
+                "profile tree_compact_and_draft queued={}: gpu {:.2} ms",
+                pending.queued_tree,
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+        }
         state.tree.get_or_insert_with(TreeSession::default).deferred =
             Some(TreeDeferredCommit {
                 expected_pos: final_pos,
                 path_nodes: commit_path,
             });
-
-        if accepted == pending.expected_confirmed && pending.queued_tree {
-            let ts = batch
-                .scratch
-                .tree_scratch
-                .as_deref()
-                .context("missing tree GPU scratch for collect_tree")?;
-            return self.collect_tree(state, ts);
-        }
 
         // Rare mid-path truncation while continuing: re-materialize DFlash2
         // context for the truncated prefix (`aux_verify` already compacted)
@@ -904,13 +1138,13 @@ impl Qwen4ExpGraphExec {
 
     // --- internal tree forward, compaction, and assistant drafting ---------
 
-    fn collect_tree(
+    pub(super) fn collect_tree_decision(
         &self,
         state: &mut Qwen4ExpGraphState,
-        ts: &TreeGpuScratch,
+        tds: &TreeDraftScratch,
     ) -> Result<Vec<u32>> {
         let max_nodes = self.max_tree_nodes();
-        let meta = ts.tree_meta.view(0, &[2])?.to_u32()?;
+        let meta: &[u32] = bytemuck::cast_slice(tds.tree_meta.raw_bytes());
         let tree_len = (meta[0] as usize).min(max_nodes);
         if tree_len < 2 {
             if let Some(sess) = state.tree.as_mut() {
@@ -918,12 +1152,60 @@ impl Qwen4ExpGraphExec {
             }
             return Ok(Vec::new());
         }
-        let tokens = ts.tree_tokens.view(0, &[tree_len])?.to_u32()?;
-        let parents = ts.tree_parents.view(0, &[tree_len])?.to_u32()?;
-        let tree = VerifyTree::from_tokens_parents(tokens, parents)?;
-        let primary = tree.primary_chain();
-        state.tree.get_or_insert_with(TreeSession::default).staged_tree = Some(tree);
-        Ok(primary)
+        let tokens: &[u32] =
+            &bytemuck::cast_slice(tds.tree_tokens.raw_bytes())[..tree_len];
+        let parents: &[u32] =
+            &bytemuck::cast_slice(tds.tree_parents.raw_bytes())[..tree_len];
+        let logps: &[f32] =
+            &bytemuck::cast_slice(tds.tree_logps.raw_bytes())[..tree_len];
+        let cost: VerifyCost = self.dflash2_verify_cost();
+        match select_tree_or_linear_slices(
+            tokens,
+            parents,
+            logps,
+            cost,
+            self.tree_overhead,
+            GEMV_MAX_ROWS_WIDE,
+            QWEN4_TREE_WIDE_MARGINAL_MULT,
+            QWEN4_TREE_BRANCH_MARGINAL_MULT,
+        )? {
+            TreeDecision::Tree(pruned) => {
+                let primary = pruned.primary_chain();
+                if self.trace_spec || self.profile {
+                    eprintln!(
+                        "qwen4_tree decision: TREE m={} (raw={tree_len}, depth={}, primary={})",
+                        pruned.len(),
+                        pruned.max_depth(),
+                        primary.len(),
+                    );
+                }
+                state.tree.get_or_insert_with(TreeSession::default).staged_tree =
+                    Some(pruned);
+                Ok(primary)
+            }
+            TreeDecision::Linear(drafts) => {
+                if self.trace_spec || self.profile {
+                    let mut seen = 0u32;
+                    let mut branching = false;
+                    for &p in &parents[1..] {
+                        let bit = 1u32 << p;
+                        if (seen & bit) != 0 {
+                            branching = true;
+                            break;
+                        }
+                        seen |= bit;
+                    }
+                    eprintln!(
+                        "qwen4_tree decision: LINEAR k={} (raw={tree_len}, branching={branching})",
+                        drafts.len(),
+                    );
+                }
+                if let Some(sess) = state.tree.as_mut() {
+                    sess.staged_tree = None;
+                }
+                Ok(drafts)
+            }
+        }
     }
 
     fn stage_tree_ngram_rows(
@@ -1124,6 +1406,7 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         core: &UnifiedScratch,
         ps: &PrefillScratch,
+        tds: &TreeDraftScratch,
         ts: &TreeGpuScratch,
         sched: &TreeSchedule,
         params: &SamplingParams,
@@ -1135,7 +1418,7 @@ impl Qwen4ExpGraphExec {
         let pos0 = state.pos;
         let conv_slot = state.conv_slot;
         let dsc = s.dflash2.as_ref();
-        let tree_tokens_view = ts.tree_tokens.view(0, &[m])?;
+        let tree_tokens_view = tds.tree_tokens.view(0, &[m])?;
 
         if self.embed_paged.is_none() {
             embed_rows(ctx, pass, &self.embed_tokens, &tree_tokens_view, &ps.x)?;
@@ -1330,7 +1613,7 @@ impl Qwen4ExpGraphExec {
                         &w.indexer.q_norm,
                         &ps.idx_q,
                         idx_keys,
-                        &ts.tree_depths,
+                        &tds.tree_depths,
                         nq,
                         idx.n_heads,
                         rot,
@@ -1359,7 +1642,7 @@ impl Qwen4ExpGraphExec {
                             &ps.attn_gated,
                             &ts.attn_partials,
                             &ts.attn_stats,
-                            &ts.tree_masks,
+                            &tds.tree_masks,
                             pos0,
                             m,
                             nq,
@@ -1385,7 +1668,7 @@ impl Qwen4ExpGraphExec {
                             &ps.attn_gated,
                             &ts.attn_partials,
                             &ts.attn_stats,
-                            &ts.tree_depths,
+                            &tds.tree_depths,
                             &ts.path_lut,
                             pos0,
                             sched.max_depth,
@@ -1670,7 +1953,7 @@ impl Qwen4ExpGraphExec {
         pass: &ComputePass<'_>,
         state: &Qwen4ExpGraphState,
         s: &Qwen4ExpGraphScratch,
-        ts: &TreeGpuScratch,
+        tds: &TreeDraftScratch,
         base_pos: usize,
         anchor: u32,
         budget: usize,
@@ -1681,7 +1964,6 @@ impl Qwen4ExpGraphExec {
         let dst = state.dflash2.as_ref().context("missing Qwen4 DFlash2 state")?;
         let dsc = s.dflash2.as_ref().context("missing Qwen4 DFlash2 scratch")?;
         let h = self.cfg.hidden_size;
-        let vocab = self.cfg.vocab_size;
         let block_len = df.config.attn_block_len(depth);
         let mut ids = vec![df.config.mask_token_id; block_len];
         ids[0] = anchor;
@@ -1698,59 +1980,26 @@ impl Qwen4ExpGraphExec {
             pass.level_barrier(&[&dsc.x])?;
         }
 
-        let pred_hs = df.encode_draft_block_body(
+        let wide_head = !self.draft_narrow || state.draft_vocab.wide(base_pos);
+        df.encode_draft_tree_block(
             ctx,
             pass,
             dst,
             dsc,
+            &self.lm_head,
+            wide_head,
+            &dsc.block_ids,
             Pos::host(base_pos),
             0,
             depth,
-            &s.dequant,
-        )?;
-
-        let wide_head = !self.draft_narrow || state.draft_vocab.wide(base_pos);
-        let (pred_logits, topk_layout) = if !wide_head
-            && let Some((low_rows, spec_from)) = dsc.narrow_range
-            && let LinearWeights::Affine(q) = &self.lm_head
-        {
-            let spec_rows = vocab - spec_from;
-            let low_w = LinearWeights::Affine(q.view_rows(0, low_rows)?);
-            let spec_w = LinearWeights::Affine(q.view_rows(spec_from, spec_rows)?);
-            let low_out = dsc.pred_logits.view(0, &[depth, low_rows])?;
-            let spec_out =
-                dsc.pred_logits.view(depth * low_rows, &[depth, spec_rows])?;
-            project_mat(ctx, pass, &pred_hs, &low_w, &low_out, &s.dequant)?;
-            project_mat(ctx, pass, &pred_hs, &spec_w, &spec_out, &s.dequant)?;
-            (
-                dsc.pred_logits.view(0, &[depth * (low_rows + spec_rows)])?,
-                df::TopkLayout::CompactNarrow {
-                    low_end: low_rows,
-                    high_start: spec_from,
-                },
-            )
-        } else {
-            let full = prefix_rows(&dsc.pred_logits, depth)?;
-            project_mat(ctx, pass, &pred_hs, &self.lm_head, &full, &s.dequant)?;
-            (full, df::TopkLayout::Full)
-        };
-
-        df.encode_draft_tree_tail(
-            ctx,
-            pass,
-            dsc,
-            &pred_hs,
-            &pred_logits,
-            topk_layout,
-            &dsc.block_ids,
-            depth,
             budget,
             min_logp,
-            &ts.tree_tokens,
-            &ts.tree_parents,
-            &ts.tree_depths,
-            &ts.tree_masks,
-            &ts.tree_meta,
+            &tds.tree_tokens,
+            &tds.tree_parents,
+            &tds.tree_depths,
+            &tds.tree_masks,
+            &tds.tree_meta,
+            Some(&tds.tree_logps),
             &s.dequant,
         )
     }

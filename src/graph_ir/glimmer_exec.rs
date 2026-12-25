@@ -3708,6 +3708,7 @@ impl GlimmerGraphExec {
             &sc.tree.depths,
             &sc.tree.masks,
             &sc.tree.meta,
+            None,
             &sc.dequant,
         )
     }

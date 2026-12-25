@@ -35,7 +35,9 @@
 // Params:
 //  11 num_pred (<= 15), 12 tree_budget (2..=16), 13 rank, 14 top_k (<= 16),
 //  15 output_mult (f32), 16 softcap (f32), 17 vocab_size, 18 softcap_after,
-//  19 min_logp (f32, e.g. -6.0; stop expanding if best path logp < min_logp).
+//  19 min_logp (f32, e.g. -6.0; stop expanding if best path logp < min_logp),
+//  20 out_logps_base (u64 via U64(arg(20)).v[0], optional F32 [16] buffer
+//     address for cumulative log-probabilities; 0ul to skip).
 // Grid: (1, 1, 1), threadgroup: (256, 1, 1).
 #ifdef KERNEL_dflash2_tree_selector_bf16
 shared float ts_pred[512];
@@ -76,6 +78,7 @@ void main() {
     const uint vocab_size = arg_u32(17);
     const uint softcap_after = arg_u32(18);
     const float min_logp = arg_f32(19);
+    const uint64_t out_logps_base = U64(arg(20)).v[0];
 
     if (tid < 256u) {
         const uint u = tid >> 4u;
@@ -95,8 +98,10 @@ void main() {
     barrier();
 
     // Expand node 0 (anchor), then greedily pick up to tree_budget - 1 highest-logp
-    // children in topological order.
-    for (uint step = 0u; step < tree_budget; ++step) {
+    // children in topological order. Only nodes 0..tree_budget-2 can spawn a child
+    // within tree_budget, so stopping at step + 1 < tree_budget skips a wasted final
+    // codebook expansion pass.
+    for (uint step = 0u; step + 1u < tree_budget; ++step) {
         if (ts_stop != 0u) break;
         const uint node = ts_cur_node;
         const uint d = ts_depth[node];
@@ -166,9 +171,6 @@ void main() {
             barrier();
         }
 
-        // If this was the last slot in the budget, we're done.
-        if (step + 1u >= tree_budget) break;
-
         // Pick globally best unused (parent, cand) across nodes 0..=step.
         if (tid == 0u) {
             float best_lp = -1.0 / 0.0;
@@ -216,6 +218,9 @@ void main() {
             out_parents.v[i] = ts_parent[i];
             out_depths.v[i] = ts_depth[i];
             out_masks.v[i] = ts_mask[i];
+            if (out_logps_base != 0ul) {
+                F32(out_logps_base).v[i] = ts_logp[i];
+            }
             max_d = max(max_d, ts_depth[i]);
         }
         out_meta.v[0] = tree_len;

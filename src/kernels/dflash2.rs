@@ -935,6 +935,7 @@ pub fn tree_selector_bf16(
     tree_depths: &Tensor,
     tree_masks: &Tensor,
     tree_meta: &Tensor,
+    out_logps: Option<&Tensor>,
     num_pred: usize,
     tree_budget: usize,
     vocab_size: usize,
@@ -980,6 +981,20 @@ pub fn tree_selector_bf16(
             (cand_ids, cand_ids, cand_ids)
         }
     };
+    let out_logps_addr: u64 = match out_logps {
+        Some(lp) => {
+            ensure!(
+                lp.dtype() == DType::F32 && lp.numel() >= tree_budget,
+                "tree_selector_bf16 out_logps must be F32 with >= {tree_budget} elements, got {:?} {:?}",
+                lp.dtype(),
+                lp.shape()
+            );
+            let (b, off) = lp.binding();
+            b.address() + off as u64
+        }
+        None => 0,
+    };
+    let out_logps_bytes = out_logps_addr.to_ne_bytes();
     let p = ctx.pipeline("dflash2_tree_selector_bf16", "", MslVersion::V3_1)?;
     pass.dispatch_with(
         &p,
@@ -1006,6 +1021,7 @@ pub fn tree_selector_bf16(
             Param::U32(vocab_size_u32),
             Param::U32(u32::from(softcap_after)),
             Param::F32(min_logp),
+            Param::Bytes(&out_logps_bytes),
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )

@@ -3621,6 +3621,18 @@ impl MetalContext {
         Ok(Kernel { name: fn_name })
     }
 
+    /// Pre-compiles the Vulkan compute pipeline for `(fn_name, local)` into the
+    /// device pipeline cache so the first dispatch on the hot path pays zero
+    /// shader compile latency.
+    pub(crate) fn prewarm_pipeline(
+        &self,
+        fn_name: &'static str,
+        local: [u32; 3],
+    ) -> Result<()> {
+        let _ = self.dev.pipeline_cached(fn_name, local)?;
+        Ok(())
+    }
+
     /// Pipelines built so far and the seconds that took.
     pub fn build_stats(&self) -> (u64, f64) {
         (

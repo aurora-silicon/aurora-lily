@@ -369,6 +369,7 @@ struct VerifyAhead {
     params: SamplingParams,
     step0: usize,
     begun: u64,
+    has_tree_commit: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -858,6 +859,12 @@ pub(crate) struct Qwen4ExpGraphExec {
     qsa_stage_bf16: bool,
     draft_gate_force: bool,
     profile: bool,
+    #[cfg(target_os = "linux")]
+    trace_spec: bool,
+    #[cfg(target_os = "linux")]
+    tree_policy: crate::spec::tree::TreePolicy,
+    #[cfg(target_os = "linux")]
+    tree_overhead: f32,
 }
 
 impl Qwen4ExpGraphExec {
