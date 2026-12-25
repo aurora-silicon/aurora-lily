@@ -66,7 +66,7 @@ fn checkpoint<Expected: LanguageModel>(
 ) -> Result<()> {
     let path = std::env::var_os(var).with_context(|| format!("set {var}"))?;
     let path = Path::new(&path);
-    let arch = lily::serve::checkpoint_model_type(path)?;
+    let arch = lily::registry::checkpoint_model_type(path)?;
     lily::dispatch_generation_model!(
         arch.as_str(),
         |M| {

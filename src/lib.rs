@@ -4,7 +4,7 @@
 //! Compute shaders (`src/kernels/vulkan/*.comp`) are compiled from GLSL to
 //! SPIR-V at build time by `build.rs` using `glslc`.
 
-mod registry;
+pub mod registry;
 
 pub mod activity;
 /// Apple Neural Engine (`accel/ane`) client for zero-copy Borealis interop.
@@ -13,6 +13,7 @@ pub mod ane;
 pub use ane::ffn as ane_ffn;
 /// Pure-Rust H16/H17 dense linear (`conv1x1`) HWX compiler.
 pub use ane::hwx as ane_hwx;
+pub mod base64;
 pub mod chat;
 pub mod config;
 pub mod engine;
@@ -108,7 +109,7 @@ pub mod dflash2_batch;
 pub mod embeddinggemma2;
 pub mod gemma4;
 pub mod gguf;
-pub mod gguf_tables;
+pub use lily_gguf_tables as gguf_tables;
 pub mod glimmer;
 pub mod glm53;
 pub mod graph_ir;
@@ -124,7 +125,6 @@ pub mod qwen36;
 pub mod qwen4exp;
 pub mod refops;
 pub mod safetensors;
-pub mod serve;
 pub mod sha256;
 pub mod spec;
 pub mod spec_control;

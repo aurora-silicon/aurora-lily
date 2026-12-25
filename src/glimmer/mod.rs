@@ -1,7 +1,7 @@
 //! Muse Glimmer 1.5 30B shared geometry constants and vision tower.
 //! Execution runs through [`crate::graph_ir`].
 
-pub(crate) mod vision;
+pub mod vision;
 #[cfg(target_os = "linux")]
 mod vision_ane;
 

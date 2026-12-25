@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::*;
 use crate::chat::{Conversation, Message, Role};
-use crate::serve::data_uri::encode_base64;
+use crate::base64::encode_base64;
 use crate::tokenizer::{ChatRender, Thinking, Tokenizer};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {

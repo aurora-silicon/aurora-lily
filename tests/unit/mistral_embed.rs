@@ -9,9 +9,8 @@ use super::preprocess::{
     patchify_normalized_bf16, preprocess_rgb, resize_area_f32, sample_frame_indices,
 };
 use super::reference as refops;
-use super::serve::encode_base64;
+use crate::base64::{decode_base64, encode_base64};
 use crate::qwen4exp::image::RgbImage;
-use crate::serve::data_uri::decode_base64;
 
 fn default_cfg() -> Config {
     serde_json::from_str(r#"{"model_type": "mistral_contrastive"}"#).unwrap()

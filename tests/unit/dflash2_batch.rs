@@ -1,6 +1,5 @@
 use super::*;
 use crate::engine::proposals::VerifyCost;
-use crate::serve::batch::verify::{Policy, trim_batch_proposals_to_spare};
 
 #[test]
 fn batch_verify_cost_preserves_solo_and_scales_for_batch() {
@@ -116,44 +115,6 @@ fn apply_batched_dflash2_budget_respects_mixed_spare_and_full_batch_width() {
     );
     assert_eq!(tokens[0].len(), alloc[0]);
     assert_eq!(tokens[1].len(), alloc[1]);
-}
-
-#[test]
-fn serve_batch_verify_policy_respects_overrides_and_auto_dflash2() {
-    // Explicit overrides always win.
-    let off = Policy::select(None, "0", true, true);
-    assert!(!off.uses_neural(true));
-    assert!(!off.uses_neural(false));
-
-    let copy = Policy::select(None, "copy", true, true);
-    assert!(!copy.uses_neural(true));
-    assert!(!copy.uses_neural(false));
-
-    let forced = Policy::select(None, "neural", true, true);
-    assert!(forced.uses_neural(false));
-    assert!(forced.uses_neural(true));
-
-    // Unset mode auto-enables neural only when a DFlash2 batch drafter is ready.
-    let default_pol = Policy::select(None, "", true, true);
-    assert!(!default_pol.uses_neural(false));
-    assert!(default_pol.uses_neural(true));
-
-    // Explicit `--mtp-drafts 0` keeps neural disabled even if DFlash2 flag is passed.
-    let zero = Policy::select(Some(0), "", true, true);
-    assert!(!zero.uses_neural(true));
-}
-
-#[test]
-fn trim_batch_proposals_to_spare_enforces_caps_and_total_budget() {
-    let mut proposals =
-        vec![vec![1, 2, 3, 4, 5, 6], vec![10, 11, 12], vec![20, 21, 22, 23, 24]];
-    trim_batch_proposals_to_spare(&mut proposals, &[5, 2, 5], 8);
-    assert!(proposals[0].len() <= 5);
-    assert!(proposals[1].len() <= 2);
-    assert!(proposals[2].len() <= 5);
-    let total: usize = proposals.iter().map(Vec::len).sum();
-    assert_eq!(total, 8);
-    assert_eq!(proposals[1], vec![10, 11]);
 }
 
 #[cfg(target_os = "linux")]

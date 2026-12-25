@@ -84,7 +84,7 @@ pub fn load(dir: &Path) -> Result<Tokenizer> {
     let mut merges = Vec::new();
     for (i, p) in data.vocab.into_iter().enumerate() {
         ensure!(p.rank == i, "unexpected Tekken rank {}", p.rank);
-        let bytes = crate::serve::data_uri::decode_base64(&p.token_bytes)?;
+        let bytes = crate::base64::decode_base64(&p.token_bytes)?;
         ensure!(
             !bytes.is_empty() && bytes.len() <= 1024,
             "invalid Tekken token length"

@@ -4,10 +4,17 @@ use super::{LanguageModel, scheduling::Schedule};
 use crate::kernels::attention::KvFormat;
 use crate::metal::MetalContext;
 
+/// Recurrent-state checkpoints kept per session (the newest ones).
+pub const CHECKPOINTS_PER_SESSION: usize = 3;
+/// Decode checkpoints a generation holds and a session keeps of its latest
+/// request (113 MB each on the full model): a 2 048-token interval stays at
+/// that spacing up to an 8 192-token answer and thins to 4 096 up to 16 384.
+pub const DECODE_CHECKPOINTS_PER_SESSION: usize = 4;
+
 /// Physical memory of this machine in bytes: the physical pages times the
 /// page size, the RAM the kernel manages (`MemTotal` in `/proc/meminfo`,
 /// which leaves out what the firmware and the kernel image reserved).
-pub(crate) fn physical_memory() -> Option<u64> {
+pub fn physical_memory() -> Option<u64> {
     // SAFETY: sysconf has no preconditions.
     let (pages, page) = unsafe {
         (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE))
@@ -262,12 +269,12 @@ pub(crate) fn cap_limit_to_working_set(limit: u64, working_set: u64) -> u64 {
 /// Left free when the cache budget is derived automatically: room for the OS
 /// and the applications that share the machine with the server (a browser,
 /// containers, an IDE), so a full cache does not push them into swap.
-pub(crate) const BUDGET_HEADROOM_BYTES: usize = 8 << 30;
+pub const BUDGET_HEADROOM_BYTES: usize = 8 << 30;
 /// The default session-cache budget: what the device's recommended working
 /// set leaves after the weights already allocated, the paged weights that
 /// live in the page cache (the n-gram table) and the headroom, floored.
 /// Returns the budget and whether the floor applied.
-pub(crate) fn derive_cache_budget(
+pub fn derive_cache_budget(
     working_set: usize,
     allocated: usize,
     paged: usize,
@@ -285,7 +292,7 @@ pub(crate) fn derive_cache_budget(
 /// what is allocated. The page cache is outside the target, so the paged
 /// weights do not count here. Returns the budget and whether the limit
 /// lowered it.
-pub(crate) fn cap_cache_budget(
+pub fn cap_cache_budget(
     budget: usize,
     limit: Option<u64>,
     allocated: usize,
@@ -312,7 +319,7 @@ pub struct SessionContext {
 /// The derived budget never goes below this with bf16 K/V caches (two full
 /// 131k contexts of the Qwen3.8 caches), whatever the arithmetic says; an
 /// explicit `--cache-bytes` below it refuses to start with bf16.
-pub(crate) const BUDGET_FLOOR_BF16_BYTES: usize = 8 << 30;
+pub const BUDGET_FLOOR_BF16_BYTES: usize = 8 << 30;
 /// The same floor with q8 K/V caches: about the context the bf16 floor
 /// holds (q8 takes 18 304 bytes a token against 30 784), in 3 GiB less
 /// memory. `--cache-bytes` overrides it either way.
@@ -322,7 +329,7 @@ pub(crate) const BUDGET_FLOOR_Q4_BYTES: usize = 4 << 30;
 /// The same floor with nvfp4 K/V caches: ~1.9x smaller K/V than q8.
 pub(crate) const BUDGET_FLOOR_NVFP4_BYTES: usize = 4 << 30;
 /// The derived budget's floor for a K/V format.
-pub(crate) fn budget_floor(format: KvFormat) -> usize {
+pub fn budget_floor(format: KvFormat) -> usize {
     match format {
         KvFormat::Bf16 => BUDGET_FLOOR_BF16_BYTES,
         KvFormat::Q8 => BUDGET_FLOOR_Q8_BYTES,
@@ -332,13 +339,13 @@ pub(crate) fn budget_floor(format: KvFormat) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BudgetSource {
+pub enum BudgetSource {
     Explicit,
     Reserved,
     WorkingSet,
 }
 
-pub(crate) struct ExecutionRequest {
+pub struct ExecutionRequest {
     pub max_seq: usize,
     pub checkpoints: usize,
     pub requested_batch: usize,
@@ -360,7 +367,7 @@ struct Limits {
 
 /// One startup decision for cache eviction, session admission and the
 /// scheduler. Resident bytes already include mapped weights and expert slabs.
-pub(crate) struct ExecutionPlan {
+pub struct ExecutionPlan {
     pub resident: usize,
     pub scratch: usize,
     pub paged: usize,
@@ -430,7 +437,7 @@ impl Limits {
 }
 
 impl ExecutionPlan {
-    pub(crate) fn build<M: LanguageModel>(
+    pub fn build<M: LanguageModel>(
         ctx: &MetalContext,
         model: &M,
         scratch: &mut M::Scratch,
@@ -537,8 +544,7 @@ impl SessionFit {
         let limit =
             cap_limit_to_working_set(limit, ctx.recommended_working_set() as u64);
         let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            CHECKPOINTS_PER_SESSION + DECODE_CHECKPOINTS_PER_SESSION,
         );
         let before = ctx.current_allocated();
         anyhow::ensure!(

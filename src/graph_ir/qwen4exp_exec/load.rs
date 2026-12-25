@@ -2090,8 +2090,8 @@ impl Qwen4ExpGraphExec {
             if repack { gguf_repacked_q8_bytes(gguf, first_unused) } else { 0 };
         let prefill_chunk = configured_prefill_chunk();
         let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         );
         let dflash2_fixed_bytes = dflash2_budget.map_or(0u64, |(f, _)| f);
         let dflash2_ring_bytes = dflash2_budget.map_or(0u64, |(_, r)| r);

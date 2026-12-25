@@ -1175,8 +1175,8 @@ impl Gemma4GraphExec {
         }
 
         let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         );
         let explicit_slots = plan::explicit_slots(options);
         let mut effective_limit = plan::memory_limit(
@@ -1996,8 +1996,8 @@ impl Gemma4GraphExec {
         let context_cap = max_seq.max(1).min(cfg.context_length).min(MAX_SEQ);
         let mlx_buffers = loader.into_buffers();
         let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         );
         let effective_limit = options.memory_limit.map(|limit| {
             #[cfg(target_os = "linux")]
@@ -2590,8 +2590,8 @@ impl Gemma4GraphExec {
     pub(crate) fn rotation_reserve(&self, max_seq: usize) -> usize {
         self.rotation_reserve_with_checkpoints(
             max_seq,
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         )
     }
 

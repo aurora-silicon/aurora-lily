@@ -12,7 +12,7 @@ use lily::engine::{Draw, LanguageModel, LoadOptions, ScratchApi};
 use lily::generate::{Generator, Thinking};
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
-use lily::serve::checkpoint_model_type;
+use lily::registry::checkpoint_model_type;
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]

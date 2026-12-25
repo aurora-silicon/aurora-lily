@@ -140,8 +140,8 @@ impl EmbeddingTokenizer {
         crate::tokenizer::Tokenizer::from_parts_plain(inner)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_raw_parts(
+    #[doc(hidden)]
+    pub fn from_raw_parts(
         mut inner: tokenizers::Tokenizer,
         cfg: &Config,
     ) -> Self {
@@ -166,8 +166,8 @@ impl EmbeddingTokenizer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_test_vocab(cfg: &Config) -> Result<Self> {
+    #[doc(hidden)]
+    pub fn from_test_vocab(cfg: &Config) -> Result<Self> {
         // Minimal ByteLevel BPE tokenizer JSON covering ASCII printable chars +
         // special multimodal tokens so multimodal unit tests run without a GGUF file.
         let mut vocab_map = serde_json::Map::new();

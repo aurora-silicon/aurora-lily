@@ -555,9 +555,44 @@ dependencies = [
  "clap",
  "half",
  "libc",
+ "lily-ane",
+ "lily-gguf-tables",
  "lily-shaders",
  "minijinja",
  "minijinja-contrib",
+ "png",
+ "rand 0.8.8",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "lily-ane"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "libc",
+]
+
+[[package]]
+name = "lily-gguf-tables"
+version = "0.1.0"
+
+[[package]]
+name = "lily-serve"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "clap",
+ "half",
+ "libc",
+ "lily",
+ "minijinja",
  "png",
  "rand 0.8.8",
  "rayon",
@@ -565,7 +600,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
- "zune-jpeg",
 ]
 
 [[package]]

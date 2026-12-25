@@ -1497,8 +1497,8 @@ impl Inkling2GraphExec {
         let mmproj_path = resolve_mmproj_path(dir, cfg.hidden, options)?;
         let ckpt = Checkpoint::open(dir)?;
         let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         );
         let effective_limit = options.memory_limit;
         let stop_ids = if spec.dims.eos_token_ids.is_empty() {
@@ -2304,8 +2304,8 @@ impl Inkling2GraphExec {
         let requested_kv = kv_format_from_env()?.unwrap_or(options.kv_format);
         let kv_format = resolve_kv_format(ctx, requested_kv)?;
         let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
         );
         // Resolve optional external DFlash2 drafter and vision mmproj before
         // memory-limit derivation and resident-vs-streaming sizing so both
