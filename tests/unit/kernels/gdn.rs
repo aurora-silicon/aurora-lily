@@ -837,6 +837,201 @@ fn gdn_prefill_chunked_matches_cpu() {
     }
 }
 
+/// Verifies both V2 C=64 4-block masked Neumann variants (`gdn_chunk_nm` and
+/// reordered-WS `gdn_chunk_tw`) against the per-token CPU reference across
+/// chunk-boundary lengths (1, 15, 16, 32, 64, 65, 128, 1024) and GVA ratios
+/// (1, 2, 3, 4), including extreme decay/beta regimes and collinear keys.
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_prefill_v2_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        return;
+    }
+    let dim = GDN_HEAD_DIM;
+    let scale = 1.0 / (dim as f32).sqrt();
+    let variants = [GDN_CHUNK_NM, GDN_CHUNK_TW];
+
+    // Chunk lengths and GVA ratios (vpk = 1, 2, 3, 4).
+    for (seed, hk, h, ms) in [
+        (101u64, 4usize, 4usize, &[1usize, 15, 16, 32, 64, 65, 128][..]),
+        (103, 2, 4, &[64, 65, 128][..]),
+        (105, 2, 6, &[64, 128][..]),
+        (107, 2, 8, &[64, 128][..]),
+        (109, 16, 48, &[128, 1024][..]),
+    ] {
+        for &m in ms {
+            let mut rng = StdRng::seed_from_u64(seed + m as u64);
+            let c = (2 * hk + h) * dim;
+            let a_log = random_vec(&mut rng, h, -2.0, 0.5);
+            let dt_bias = random_vec(&mut rng, h, -0.5, 0.5);
+            let qkv = random_vec(&mut rng, m * c, -1.0, 1.0);
+            let a = random_vec(&mut rng, m * h, -1.0, 1.0);
+            let b = random_vec(&mut rng, m * h, -1.0, 1.0);
+            let init_state = random_vec(&mut rng, h * dim * dim, -0.5, 0.5);
+
+            let t_a_log = Tensor::from_f32(&ctx, &a_log, &[h]).expect("a_log");
+            let t_dt_bias =
+                Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).expect("dt_bias");
+            let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).expect("qkv");
+            let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).expect("a");
+            let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).expect("b");
+            let st = staging_tensors(&ctx, m, hk, h);
+
+            let (rqkv, ra, rb) = (
+                cpu_ref::round_bf16(&qkv),
+                cpu_ref::round_bf16(&a),
+                cpu_ref::round_bf16(&b),
+            );
+            let rdt = cpu_ref::round_bf16(&dt_bias);
+            let mut ref_state = init_state.clone();
+            let mut expected = Vec::new();
+            for t in 0..m {
+                let row = &rqkv[t * c..(t + 1) * c];
+                let (decay, beta) = cpu_ref::gdn_gates(
+                    &a_log,
+                    &ra[t * h..(t + 1) * h],
+                    &rdt,
+                    &rb[t * h..(t + 1) * h],
+                );
+                expected.extend(cpu_ref::gdn_step(
+                    &row[..hk * dim],
+                    &row[hk * dim..2 * hk * dim],
+                    &row[2 * hk * dim..],
+                    &mut ref_state,
+                    &decay,
+                    &beta,
+                    scale,
+                    h,
+                    hk,
+                    dim,
+                    dim,
+                ));
+            }
+
+            for variant in variants {
+                let staging = st.staging();
+                let state =
+                    Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).expect("state");
+                let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).expect("out");
+                let pass = ctx.begin().expect("pass");
+                gdn_prefill_scan_named(
+                    &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging,
+                    &state, &out, scale, hk, None, variant,
+                )
+                .expect("v2 scan");
+                pass.commit_wait().expect("commit");
+                let got_out = out.to_f32().expect("out");
+                let got_state = state.to_f32().expect("state");
+                assert!(
+                    got_out.iter().all(|x| x.is_finite()),
+                    "{variant} non-finite out hk={hk} h={h} m={m}"
+                );
+                assert!(
+                    got_state.iter().all(|x| x.is_finite()),
+                    "{variant} non-finite state hk={hk} h={h} m={m}"
+                );
+                cpu_ref::assert_close(&got_out, &expected, 5e-2, 5e-2);
+                cpu_ref::assert_close(&got_state, &ref_state, 2e-2, 2e-2);
+            }
+        }
+    }
+
+    // Extreme decay/beta regimes and collinear keys (stress tests the 4-block
+    // masked Neumann inverse and causal decay scaling).
+    let (hk, h, m) = (2usize, 4usize, 64usize);
+    let c = (2 * hk + h) * dim;
+    for (label, a_log_v, dt_v, a_range, b_range, collinear) in [
+        ("near_zero_g", -8.0f32, -8.0f32, (-4.0, -2.0), (-0.5, 4.0), false),
+        ("strong_decay", 2.0, 4.0, (2.0, 8.0), (-2.0, 6.0), false),
+        ("beta_extreme", -1.0, 0.0, (-1.0, 1.0), (-10.0, 10.0), false),
+        ("collinear_g0_b1", -10.0, -10.0, (-4.5, -3.5), (7.5, 8.5), true),
+    ] {
+        let mut rng = StdRng::seed_from_u64(211 + label.len() as u64);
+        let a_log = vec![a_log_v; h];
+        let dt_bias = vec![dt_v; h];
+        let mut qkv = random_vec(&mut rng, m * c, -1.0, 1.0);
+        if collinear {
+            let base_k = random_vec(&mut rng, hk * dim, -1.0, 1.0);
+            for t in 0..m {
+                for d in 0..hk * dim {
+                    qkv[t * c + hk * dim + d] =
+                        base_k[d] + rng.gen_range(-0.02f32..0.02f32);
+                }
+            }
+        }
+        let a = random_vec(&mut rng, m * h, a_range.0, a_range.1);
+        let b = random_vec(&mut rng, m * h, b_range.0, b_range.1);
+        let init_state = random_vec(&mut rng, h * dim * dim, -0.25, 0.25);
+
+        let t_a_log = Tensor::from_f32(&ctx, &a_log, &[h]).expect("a_log");
+        let t_dt_bias =
+            Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).expect("dt_bias");
+        let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).expect("qkv");
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).expect("b");
+        let st = staging_tensors(&ctx, m, hk, h);
+
+        let (rqkv, ra, rb) = (
+            cpu_ref::round_bf16(&qkv),
+            cpu_ref::round_bf16(&a),
+            cpu_ref::round_bf16(&b),
+        );
+        let rdt = cpu_ref::round_bf16(&dt_bias);
+        let mut ref_state = init_state.clone();
+        let mut expected = Vec::new();
+        for t in 0..m {
+            let row = &rqkv[t * c..(t + 1) * c];
+            let (decay, beta) = cpu_ref::gdn_gates(
+                &a_log,
+                &ra[t * h..(t + 1) * h],
+                &rdt,
+                &rb[t * h..(t + 1) * h],
+            );
+            expected.extend(cpu_ref::gdn_step(
+                &row[..hk * dim],
+                &row[hk * dim..2 * hk * dim],
+                &row[2 * hk * dim..],
+                &mut ref_state,
+                &decay,
+                &beta,
+                scale,
+                h,
+                hk,
+                dim,
+                dim,
+            ));
+        }
+
+        for variant in variants {
+            let staging = st.staging();
+            let state =
+                Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).expect("state");
+            let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).expect("out");
+            let pass = ctx.begin().expect("pass");
+            gdn_prefill_scan_named(
+                &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging, &state,
+                &out, scale, hk, None, variant,
+            )
+            .expect("v2 extreme");
+            pass.commit_wait().expect("commit");
+            let got_out = out.to_f32().expect("out");
+            let got_state = state.to_f32().expect("state");
+            assert!(
+                got_out.iter().all(|x| x.is_finite()),
+                "{variant} {label} non-finite out"
+            );
+            assert!(
+                got_state.iter().all(|x| x.is_finite()),
+                "{variant} {label} non-finite state"
+            );
+            let tol = if collinear { 8e-2 } else { 5e-2 };
+            cpu_ref::assert_close(&got_out, &expected, tol, tol);
+            cpu_ref::assert_close(&got_state, &ref_state, tol, tol);
+        }
+    }
+}
+
 /// Chunk-boundary state carry through the regscan kernel: splitting a
 /// sequence into chunks only round-trips the fp32 state through device
 /// memory (which the kernel does at entry/exit anyway), so outputs and
@@ -1486,97 +1681,96 @@ fn gdn_small_m_timing() {
 fn gdn_prefill_scan_timing() {
     let ctx = MetalContext::new_with_profile(true).expect("metal context");
     let mut rng = StdRng::seed_from_u64(61);
-    let (dim, hk, h, m) = (GDN_HEAD_DIM, 16usize, 48usize, 4096usize);
+    let (dim, hk, h) = (GDN_HEAD_DIM, 16usize, 48usize);
     let scale = 1.0 / (dim as f32).sqrt();
     let c = (2 * hk + h) * dim;
-    let a_log = random_vec(&mut rng, h, -2.0, 0.5);
-    let dt_bias = random_vec(&mut rng, h, -0.5, 0.5);
-    let qkv = random_vec(&mut rng, m * c, -1.0, 1.0);
-    let a = random_vec(&mut rng, m * h, -1.0, 1.0);
-    let b = random_vec(&mut rng, m * h, -1.0, 1.0);
-    let t_a_log = Tensor::from_f32(&ctx, &a_log, &[h]).expect("a_log");
-    let t_dt_bias = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).expect("dt_bias");
-    let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).expect("qkv");
-    let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).expect("a");
-    let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).expect("b");
-    let st = staging_tensors(&ctx, m, hk, h);
-    let staging = st.staging();
-    let state = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).expect("state");
-    let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).expect("out");
+    let ms_list: Vec<usize> = std::env::var("LILY_GDN_SCAN_MS")
+        .map(|v| v.split(',').map(|s| s.parse().expect("M")).collect())
+        .unwrap_or_else(|_| vec![1024, 4096, 8192, 16384]);
     let names: Vec<String> = std::env::var("LILY_GDN_SCAN_KERNELS")
         .map(|v| v.split(',').map(str::to_string).collect())
         .unwrap_or_else(|_| {
             vec![
-                "gdn_prefill_regscan".to_string(),
-                "gdn_prefill_regscan_c1".to_string(),
+                GDN_CHUNK_2PASS.to_string(),
+                GDN_CHUNK_NM.to_string(),
+                GDN_CHUNK_TW.to_string(),
             ]
         });
-    // The GPU clock ramps over the first hundred milliseconds of work, so
-    // warm it up before the measured rounds.
-    let rounds = 8;
+    let rounds = 6;
     let warmup = std::env::var("LILY_GDN_SCAN_WARMUP")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(40usize);
-    for round in 0..warmup + rounds {
-        if round == warmup {
-            crate::metal::profile::take();
-        }
-        for k in 0..names.len() {
-            let name = &names[(k + round) % names.len()];
-            let pass = ctx.begin().expect("pass");
-            gdn_prefill_scan_named(
-                &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging, &state,
-                &out, scale, hk, None, name,
-            )
-            .expect("gdn_prefill");
-            pass.commit_wait().expect("commit");
-        }
-    }
-    let passes = crate::metal::profile::take();
-    for name in &names {
-        // The chunked scan is two dispatches per pass; report their sum.
-        let matches = |kernel: &str| {
-            kernel == name.as_str()
-                || (name == GDN_CHUNK_SCAN && kernel.starts_with("gdn_chunk"))
-        };
-        let mut ms: Vec<f64> = passes
-            .iter()
-            .filter_map(|p| {
-                let s: f64 = p
-                    .kernels
-                    .iter()
-                    .filter(|s| matches(s.name))
-                    .map(|s| s.gpu_secs * 1e3)
-                    .sum();
-                (s > 0.0).then_some(s)
-            })
-            .collect();
-        ms.sort_by(|x, y| x.total_cmp(y));
-        let n = ms.len();
-        assert!(n > 0, "no dispatches of {name} recorded");
-        eprintln!(
-            "{name}: min {:.1} ms, median {:.1} ms over {n} dispatches",
-            ms[0],
-            ms[n / 2]
-        );
-        if name == GDN_CHUNK_SCAN {
-            for part in ["gdn_chunk_wy", "gdn_chunk_scan"] {
-                let mut ms: Vec<f64> = passes
-                    .iter()
-                    .flat_map(|p| p.kernels.iter())
-                    .filter(|s| s.name.starts_with(part))
-                    .map(|s| s.gpu_secs * 1e3)
-                    .collect();
-                ms.sort_by(|x, y| x.total_cmp(y));
-                if !ms.is_empty() {
-                    eprintln!(
-                        "  {part}: min {:.2} ms, median {:.2} ms",
-                        ms[0],
-                        ms[ms.len() / 2]
-                    );
+        .unwrap_or(6usize);
+    let a_log = random_vec(&mut rng, h, -2.0, 0.5);
+    let dt_bias = random_vec(&mut rng, h, -0.5, 0.5);
+    let t_a_log = Tensor::from_f32(&ctx, &a_log, &[h]).expect("a_log");
+    let t_dt_bias = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).expect("dt_bias");
+    let state = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).expect("state");
+
+    for &m in &ms_list {
+        let qkv = random_vec(&mut rng, m * c, -1.0, 1.0);
+        let a = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let b = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).expect("qkv");
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).expect("b");
+        let st = staging_tensors(&ctx, m, hk, h);
+        let staging = st.staging();
+        let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).expect("out");
+        eprintln!("=== M={m} HK={hk} H={h} D={dim} ===");
+        let mut by_name: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+        let mut by_wy: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+        let mut by_scan: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+        for round in 0..warmup + rounds {
+            if round == warmup {
+                crate::metal::profile::take();
+            }
+            for k in 0..names.len() {
+                let idx = (k + round) % names.len();
+                let name = &names[idx];
+                let pass = ctx.begin().expect("pass");
+                gdn_prefill_scan_named(
+                    &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging,
+                    &state, &out, scale, hk, None, name,
+                )
+                .expect("gdn_prefill");
+                pass.commit_wait().expect("commit");
+                if round >= warmup {
+                    let passes = crate::metal::profile::take();
+                    let wy_ms: f64 = passes
+                        .iter()
+                        .flat_map(|p| p.kernels.iter())
+                        .filter(|sp| sp.name.starts_with("gdn_chunk_wy"))
+                        .map(|sp| sp.gpu_secs * 1e3)
+                        .sum();
+                    let sc_ms: f64 = passes
+                        .iter()
+                        .flat_map(|p| p.kernels.iter())
+                        .filter(|sp| sp.name.starts_with("gdn_chunk_scan"))
+                        .map(|sp| sp.gpu_secs * 1e3)
+                        .sum();
+                    by_wy[idx].push(wy_ms);
+                    by_scan[idx].push(sc_ms);
+                    by_name[idx].push(wy_ms + sc_ms);
                 }
             }
+        }
+        for (idx, name) in names.iter().enumerate() {
+            let mut ms = by_name[idx].clone();
+            let mut wys = by_wy[idx].clone();
+            let mut scs = by_scan[idx].clone();
+            ms.sort_by(|x, y| x.total_cmp(y));
+            wys.sort_by(|x, y| x.total_cmp(y));
+            scs.sort_by(|x, y| x.total_cmp(y));
+            let n = ms.len();
+            assert!(n > 0, "no dispatches of {name} recorded for M={m}");
+            eprintln!(
+                "  {name:18}: min {:.3} ms, med {:.3} ms (wy {:.3} + scan {:.3})",
+                ms[0],
+                ms[n / 2],
+                wys[n / 2],
+                scs[n / 2],
+            );
         }
     }
 }
