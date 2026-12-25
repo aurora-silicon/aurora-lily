@@ -36,6 +36,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
@@ -366,6 +367,12 @@ pub struct DiskStore {
     gate: Option<ExpiryGate>,
     entries: Vec<DiskEntry>,
     next_id: u64,
+    /// Free bytes of the volume ([`available_bytes`]; tests put their own).
+    available: fn(&Path) -> Option<u64>,
+    /// Deleting entries gave the volume little back the last time it was
+    /// short of space (a snapshot holds their files): no more go for it
+    /// until the volume has the room again.
+    deletes_in_vain: bool,
 }
 
 /// When the disk tier may start expiring entries: once the runtime
@@ -488,6 +495,8 @@ impl DiskStore {
             gate: None,
             entries,
             next_id,
+            available: available_bytes,
+            deletes_in_vain: false,
         })
     }
 
@@ -672,9 +681,10 @@ impl DiskStore {
 
     /// Indexes the files [`write_files`] wrote for `reserved` (`bytes` of
     /// them) as the entry `new` describes: refused (`None`, files deleted)
-    /// when it exceeds the whole budget or the volume is short of space,
-    /// otherwise room is made by least-recently-used eviction (the durable
-    /// cap first for a durable entry) and the meta file written last.
+    /// when it exceeds the whole budget or the volume stays short of space
+    /// ([`Self::make_room`]), otherwise room is made by least-recently-used
+    /// eviction (the durable cap first for a durable entry) and the meta file
+    /// written last.
     pub fn commit(
         &mut self,
         reserved: Reserved,
@@ -715,15 +725,8 @@ impl DiskStore {
         if bytes > self.budget {
             return Ok(None);
         }
-        // Make room, then check the volume can spare it.
-        self.trim(bytes);
-        if let Some(avail) = available_bytes(&self.dir)
-            && avail < FREE_SPACE_MARGIN
-        {
-            eprintln!(
-                "session cache: {:.1} GB free on the volume, not keeping the evicted session",
-                avail as f64 / 1e9
-            );
+        // In the budget and on the volume.
+        if !self.make_room(bytes) {
             return Ok(None);
         }
         let mut positions: Vec<usize> = checkpoints.to_vec();
@@ -836,9 +839,49 @@ impl DiskStore {
         }
     }
 
+    /// Deletes least-recently-used entries until `extra` more bytes fit the
+    /// budget and the volume has [`FREE_SPACE_MARGIN`] free. False when the
+    /// volume stays short: the whole tier holds less than is missing (nothing
+    /// is deleted then), or what was deleted did not free enough.
+    fn make_room(&mut self, extra: u64) -> bool {
+        let missing = self.missing_space();
+        if missing == 0 {
+            self.deletes_in_vain = false;
+            self.trim(extra);
+            return true;
+        }
+        let used = self.used_bytes();
+        if missing <= used && !self.deletes_in_vain {
+            let target = self.budget.saturating_sub(extra).min(used - missing);
+            self.evict_to(target, "to leave free space on the volume");
+            sync_btrfs(&self.dir);
+            let left = self.missing_space();
+            if left == 0 {
+                return true;
+            }
+            self.deletes_in_vain = left > missing / 2;
+        }
+        eprintln!(
+            "session cache: the volume is short of free space, not keeping the evicted session"
+        );
+        false
+    }
+
+    /// Bytes the volume is short of [`FREE_SPACE_MARGIN`].
+    fn missing_space(&self) -> u64 {
+        (self.available)(&self.dir)
+            .map_or(0, |avail| FREE_SPACE_MARGIN.saturating_sub(avail))
+    }
+
     /// Deletes least-recently-used entries until `extra` more bytes fit.
     fn trim(&mut self, extra: u64) {
-        while !self.entries.is_empty() && self.used_bytes() + extra > self.budget {
+        self.evict_to(self.budget.saturating_sub(extra), "to make room");
+    }
+
+    /// Deletes least-recently-used entries until at most `target` bytes are
+    /// left, logging `why`.
+    fn evict_to(&mut self, target: u64, why: &str) {
+        while !self.entries.is_empty() && self.used_bytes() > target {
             let Some(victim) = self
                 .entries
                 .iter()
@@ -849,7 +892,7 @@ impl DiskStore {
                 break;
             };
             let entry = self.entries.swap_remove(victim);
-            eprintln!("{}", eviction_line(&entry, "to make room"));
+            eprintln!("{}", eviction_line(&entry, why));
             let _ = fs::remove_dir_all(self.dir.join(&entry.id));
         }
     }
@@ -866,6 +909,23 @@ fn eviction_line(entry: &DiskEntry, why: &str) -> String {
         if entry.durable { ", durable" } else { "" },
         entry.bytes as f64 / 1e9,
     )
+}
+
+/// Commits the btrfs volume holding `dir`, which counts deleted files as
+/// used until then, so that [`available_bytes`] is right. Other file systems
+/// are left alone: the call flushes all of a volume.
+fn sync_btrfs(dir: &Path) {
+    let Ok(dir) = File::open(dir) else { return };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: an open descriptor and an out-struct of the type the function
+    // writes; it is read only after a successful call filled it.
+    unsafe {
+        if libc::fstatfs(dir.as_raw_fd(), st.as_mut_ptr()) == 0
+            && st.assume_init().f_type == libc::BTRFS_SUPER_MAGIC
+        {
+            libc::syncfs(dir.as_raw_fd());
+        }
+    }
 }
 
 /// Bytes available to this user on the volume holding `path`.
