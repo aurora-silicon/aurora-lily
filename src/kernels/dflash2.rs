@@ -30,6 +30,11 @@ pub fn topk_part_wgs(vocab: usize) -> usize {
 /// Maximum split-K chunks for [`attn_bf16`] given a sliding window.
 pub const ATTN_SPLIT_CHUNKS: usize = 16;
 
+/// Stride in F32 elements per `(row, head, chunk)` partial in [`attn_bf16`]:
+/// 128 accumulator floats + `(m_max, l_sum)` + 2 pad floats for 16-byte
+/// `F32x4` alignment on every chunk.
+pub const ATTN_PARTIAL_STRIDE: usize = 132;
+
 /// Packs `dst_rows` rows of `src` (`BF16 [src_rows, H]`, starting at
 /// `src_row_offset`) into slice `tap_idx` of `dst` (`BF16 [dst_rows, K * H]`).
 #[allow(clippy::too_many_arguments)]
@@ -298,7 +303,23 @@ pub fn grouped_conv_bf16(
     ensure!(x.numel() >= rows * h && out.numel() >= rows * h);
     ensure!(delta.numel() >= rows * 2 * taps * num_groups);
     ensure!(base.numel() >= 2 * taps * h);
-    let p = ctx.pipeline("dflash2_grouped_conv_bf16", SOURCE, MslVersion::V3_1)?;
+    let aligned4 = h.is_multiple_of(4)
+        && group_size.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
+        && base.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4);
+    let (p, grid) = if aligned4 {
+        let h4 = h / 4;
+        (
+            ctx.pipeline("dflash2_grouped_conv_vec4_bf16", SOURCE, MslVersion::V3_1)?,
+            Grid::Threads { grid: (h4, rows, 1), threadgroup: (32.min(h4), 1, 1) },
+        )
+    } else {
+        (
+            ctx.pipeline("dflash2_grouped_conv_bf16", SOURCE, MslVersion::V3_1)?,
+            Grid::Threads { grid: (h, rows, 1), threadgroup: (256.min(h), 1, 1) },
+        )
+    };
     pass.dispatch_with(
         &p,
         &[x.binding(), delta.binding(), base.binding(), out.binding()],
@@ -311,7 +332,7 @@ pub fn grouped_conv_bf16(
             Param::U32(side as u32),
             Param::U32(block_size as u32),
         ],
-        Grid::Threads { grid: (h, rows, 1), threadgroup: (256.min(h), 1, 1) },
+        grid,
     )
 }
 
@@ -356,7 +377,19 @@ pub fn conv_add_rmsnorm_bf16(
     );
     ensure!(delta.numel() >= rows * 2 * taps * num_groups);
     ensure!(base.numel() >= 2 * taps * h);
-    let p = ctx.pipeline("dflash2_conv_add_rmsnorm_bf16", SOURCE, MslVersion::V3_1)?;
+    let kernel = if h.is_multiple_of(4)
+        && group_size.is_multiple_of(4)
+        && y_in.binding().1.is_multiple_of(4)
+        && base.binding().1.is_multiple_of(4)
+        && x_res.binding().1.is_multiple_of(4)
+        && norm_w.binding().1.is_multiple_of(4)
+        && out_norm.binding().1.is_multiple_of(4)
+    {
+        "dflash2_conv_add_rmsnorm_vec4_bf16"
+    } else {
+        "dflash2_conv_add_rmsnorm_bf16"
+    };
+    let p = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &p,
         &[
@@ -444,6 +477,103 @@ pub fn kv_scatter_ring_bf16<'t>(
     )
 }
 
+/// Fused multi-layer (1..=5 layers) per-head RMSNorm + NeoX RoPE + KV ring
+/// scatter. Expects `k_in` and `v_in` to hold `layers.len()` contiguous
+/// `[max_rows, nkv, 128]` slices (all sharing `ring_slots`), saturating
+/// `nkv * max_rows * layers.len()` workgroups in a single dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_scatter_ring_multi_bf16<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    k_in: &Tensor,
+    v_in: &Tensor,
+    layers: &[(&Tensor, &Tensor, &Tensor)],
+    max_rows: usize,
+    valid_rows: impl Into<Arg<'t>>,
+    pos0: usize,
+    rope_delta: i64,
+    nkv: usize,
+    ring_slots: usize,
+    eps: f32,
+    theta: f32,
+) -> Result<()> {
+    let n_layers = layers.len();
+    ensure!(
+        (1..=5).contains(&n_layers),
+        "kv_scatter_ring_multi_bf16 expects 1..=5 layers, got {n_layers}"
+    );
+    ensure!(ring_slots > 0 && max_rows > 0 && max_rows <= ring_slots && nkv > 0);
+    ensure!(
+        k_in.dtype() == DType::BF16
+            && v_in.dtype() == DType::BF16
+            && k_in.binding().1.is_multiple_of(4)
+            && v_in.binding().1.is_multiple_of(4),
+        "kv_scatter_ring_multi_bf16 expects 4B-aligned BF16 k_in/v_in"
+    );
+    ensure!(
+        k_in.numel() >= n_layers * max_rows * nkv * 128
+            && v_in.numel() >= n_layers * max_rows * nkv * 128,
+        "kv_scatter_ring_multi_bf16 k_in/v_in too small"
+    );
+    for &(kn, kr, vr) in layers {
+        ensure!(
+            kn.dtype() == DType::BF16
+                && kr.dtype() == DType::BF16
+                && vr.dtype() == DType::BF16
+                && kr.binding().1.is_multiple_of(4)
+                && vr.binding().1.is_multiple_of(4),
+            "kv_scatter_ring_multi_bf16 expects 4B-aligned BF16 layer tensors"
+        );
+        ensure!(
+            kn.numel() == 128,
+            "kv_scatter_ring_multi_bf16 requires head_dim = 128"
+        );
+        ensure!(
+            kr.numel() >= ring_slots * nkv * 128
+                && vr.numel() >= ring_slots * nkv * 128,
+            "kv_scatter_ring_multi_bf16 ring too small"
+        );
+    }
+    let pos0_u32 = u32::try_from(pos0)?;
+    let delta_bytes = Rope::delta_i32(rope_delta)?.to_ne_bytes();
+    let valid_rows = valid_rows.into();
+    let neg_2log2_over_128 = (-2.0 * (theta as f64).log2() / 128.0) as f32;
+
+    let mut bindings = Vec::with_capacity(17);
+    bindings.push(k_in.binding());
+    bindings.push(v_in.binding());
+    for i in 0..5 {
+        bindings.push(layers.get(i).map_or(layers[0].0, |t| t.0).binding());
+    }
+    for i in 0..5 {
+        bindings.push(layers.get(i).map_or(layers[0].1, |t| t.1).binding());
+    }
+    for i in 0..5 {
+        bindings.push(layers.get(i).map_or(layers[0].2, |t| t.2).binding());
+    }
+    let p =
+        ctx.pipeline("dflash2_kv_scatter_ring_multi_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &bindings,
+        &[
+            valid_rows.param(),
+            Param::U32(pos0_u32),
+            Param::Bytes(&delta_bytes),
+            Param::U32(nkv as u32),
+            Param::U32(max_rows as u32),
+            Param::U32(ring_slots as u32),
+            Param::F32(eps),
+            Param::F32(neg_2log2_over_128),
+            Param::U32(n_layers as u32),
+        ],
+        Grid::Threadgroups {
+            groups: (nkv, max_rows, n_layers),
+            threadgroup: (64, 1, 1),
+        },
+    )
+}
+
 /// In-place per-head RMSNorm (`w_bias = 0`, `head_dim = 128`) + NeoX RoPE on
 /// draft block `q [rows, nq, 128]` and `k [rows, nkv, 128]` at
 /// `base_pos + r + rope_delta`.
@@ -511,12 +641,13 @@ pub fn attn_bf16<'t>(
 ) -> Result<()> {
     ensure!(ring_slots > 0 && ring_slots >= window);
     ensure!(nq > 0 && nkv > 0 && nq.is_multiple_of(nkv));
-    ensure!(rows > 0 && chunks > 0);
+    ensure!(rows > 0 && (1..=32).contains(&chunks));
     for t in [q, k_ring, v_ring, k_blk, v_blk, out] {
         ensure!(t.dtype() == DType::BF16, "attn_bf16 expects BF16");
     }
     ensure!(
-        partial.dtype() == DType::F32 && partial.numel() >= rows * nq * chunks * 130
+        partial.dtype() == DType::F32
+            && partial.numel() >= rows * nq * chunks * ATTN_PARTIAL_STRIDE
     );
     ensure!(
         q.numel() >= rows * nq * 128
@@ -945,6 +1076,112 @@ pub(crate) fn draft_gemm_sets(
         &bindings,
         &params,
         Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (128, 1, 1) },
+    )?;
+    Ok(true)
+}
+
+/// Coalesced NAX 16x16x16 BF16 cooperative-matrix GEMM over 1..=4 repacked
+/// `Q8_0NaxTile16x32` weight sets sharing BF16 input `x` (`m = 1..=16`,
+/// `K >= 32 && K % 32 == 0`, BF16 or F32 outputs). Returns `false` with
+/// nothing encoded when ineligible (non-matrix-unit GPU, non-repacked weight,
+/// `m > 16`, or unsupported dtype/alignment).
+pub(crate) fn draft_cmat_q8_0_repacked_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<bool> {
+    let Some(&(w0, _)) = sets.first() else { return Ok(false) };
+    let k = w0.cols;
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || sets.len() > 4
+        || !(1..=16).contains(&m)
+        || k < 32
+        || !k.is_multiple_of(32)
+        || x.dtype() != DType::BF16
+        || !x.binding().1.is_multiple_of(4)
+        || u32::try_from(k).is_err()
+        || m.checked_mul(k / 4).is_none_or(|n| n > i32::MAX as usize)
+        || ctx.max_workgroup_invocations() < 128
+    {
+        return Ok(false);
+    }
+    let weight_ok = |w: &QWeight| {
+        w.ty == GgmlType::Q8_0
+            && w.layout == QWeightLayout::Q8_0NaxTile16x32
+            && w.cols == k
+            && w.mlx.is_none()
+            && u32::try_from(w.rows).is_ok()
+            && crate::kernels::glm53::repacked_q8_0_fits_u32(w)
+    };
+    if !sets
+        .iter()
+        .all(|(w, y)| weight_ok(w) && matches!(y.dtype(), DType::BF16 | DType::F32))
+    {
+        return Ok(false);
+    }
+    ensure!(x.numel() >= m * k, "draft repacked Q8_0 cmat input of {}", x.numel());
+    let mut bf_mask = 0u32;
+    let mut groups = 0usize;
+    let mut total_rows = 0usize;
+    for (s, (w, y)) in sets.iter().enumerate() {
+        ensure!(
+            y.numel() >= m * w.rows,
+            "draft repacked Q8_0 cmat output of {}",
+            y.numel()
+        );
+        bf_mask |= u32::from(y.dtype() == DType::BF16) << s;
+        groups += w.rows.div_ceil(16);
+        total_rows += w.rows;
+    }
+    let n_blocks = k / 32;
+    // Choose Split-K strictly by shape so narrow projections (conv_proj N=512,
+    // selector hidden_proj N=256, materialize k/v N=512..1024) saturate all
+    // 80 M5 Ultra cores, medium projections (o_proj/down_proj/fc N=2048) hide
+    // load latency, and wide projections (q/k/v N=2560, gate/up N=12288) keep
+    // barrier overhead minimal.
+    let (kernel_name, tg_threads) = if total_rows <= 1024
+        && n_blocks >= 16
+        && ctx.max_workgroup_invocations() >= 512
+    {
+        ("dflash2_cmat_q8_0_repacked_sk16", 512)
+    } else if ((total_rows <= 2048 && n_blocks >= 64)
+        || (total_rows <= 1024 && n_blocks >= 8))
+        && ctx.max_workgroup_invocations() >= 256
+    {
+        ("dflash2_cmat_q8_0_repacked_sk8", 256)
+    } else {
+        ("dflash2_cmat_q8_0_repacked_sk4", 128)
+    };
+
+    let mut bindings = Vec::with_capacity(9);
+    bindings.push(x.binding());
+    for s in 0..4 {
+        bindings.push(sets.get(s).map_or(x, |(w, _)| &w.t).binding());
+    }
+    for s in 0..4 {
+        bindings.push(sets.get(s).map_or(x, |(_, y)| *y).binding());
+    }
+    let params = [
+        Param::U32(k as u32),
+        Param::U32(m as u32),
+        Param::U32(n_blocks as u32),
+        Param::U32(sets.first().map_or(0, |(w, _)| w.rows) as u32),
+        Param::U32(sets.get(1).map_or(0, |(w, _)| w.rows) as u32),
+        Param::U32(sets.get(2).map_or(0, |(w, _)| w.rows) as u32),
+        Param::U32(sets.get(3).map_or(0, |(w, _)| w.rows) as u32),
+        Param::U32(k as u32),
+        Param::U32(0),
+        Param::U32(bf_mask),
+    ];
+    let p = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_with(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg_threads, 1, 1) },
     )?;
     Ok(true)
 }

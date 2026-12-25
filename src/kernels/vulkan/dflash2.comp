@@ -1,10 +1,243 @@
 #version 460
 // DFlash2 parallel block-diffusion speculative drafter kernels
 // (src/kernels/dflash2.rs dispatches them; src/dflash2.rs owns the
-// graph and CPU reference). Uses LILY_BF16_BITS so every kernel runs on GPUs
-// without VK_KHR_shader_bfloat16 (M4, M1-M3, RADV) as well as M5.
+// graph and CPU reference). Non-matrix kernels use LILY_BF16_BITS so every
+// baseline kernel runs on GPUs without VK_KHR_shader_bfloat16 (M4, M1-M3,
+// RADV) as well as M5; repacked Q8_0 cooperative-matrix kernels compile only
+// when their respective macro is defined and are dispatched only on
+// ctx.matrix_units() GPUs.
+#if defined(KERNEL_dflash2_cmat_q8_0_repacked_sk4) || defined(KERNEL_dflash2_cmat_q8_0_repacked_sk8) || defined(KERNEL_dflash2_cmat_q8_0_repacked_sk16)
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+#if defined(KERNEL_dflash2_cmat_q8_0_repacked_sk4)
+#define DF_SK 4
+#elif defined(KERNEL_dflash2_cmat_q8_0_repacked_sk8)
+#define DF_SK 8
+#elif defined(KERNEL_dflash2_cmat_q8_0_repacked_sk16)
+#define DF_SK 16
+#endif
+
+// Coalesced Q8_0NaxTile16x32 NAX cooperative-matrix GEMM for DFlash2
+// projections (M = 1..=16, K % 32 == 0, 1..=4 weight sets sharing BF16 input X).
+// Each subgroup reads 16B uvec4 quants + 8B uvec2 scales per 16x32 tile and
+// executes two 16x16x16 BF16->F32 coopMatMulAdd instructions with exact FP32
+// per-block scaling.
+// Buffers: 0 X (BF16 [M, x_row_stride]), 1..4 W0..W3 (Q8_0NaxTile16x32),
+//          5..8 Y0..Y3 (BF16 or F32 [M, y_stride]).
+// Params:  9 K, 10 M, 11 n_blocks (K/32), 12..15 N0..N3, 16 x_row_stride,
+//          17 y_row_stride (0 = per-set N), 18 bf_mask.
+// Grid:    (sum_s ceil(N_s / 16), 1, 1), threadgroup (32 * DF_SK, 1, 1).
+shared float df_cmat_red[DF_SK][16][16];
+
+#define DF_RQ8_BF16_HALF(mb, wx, wy)                                                                            \
+    {                                                                                                           \
+        const uint px_ = (wx) ^ 0x80808080u;                                                                    \
+        const uint py_ = (wy) ^ 0x80808080u;                                                                    \
+        const f16vec2 x02_ = uint16BitsToFloat16(unpack16(0x64006400u | (px_ & 0x00ff00ffu))) - f16vec2(1152.0); \
+        const f16vec2 x13_ = uint16BitsToFloat16(unpack16(0x64006400u | ((px_ >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0); \
+        const f16vec2 y02_ = uint16BitsToFloat16(unpack16(0x64006400u | (py_ & 0x00ff00ffu))) - f16vec2(1152.0); \
+        const f16vec2 y13_ = uint16BitsToFloat16(unpack16(0x64006400u | ((py_ >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0); \
+        (mb)[0] = bf16_native(float(x02_.x));                                                                   \
+        (mb)[1] = bf16_native(float(x13_.x));                                                                   \
+        (mb)[2] = bf16_native(float(x02_.y));                                                                   \
+        (mb)[3] = bf16_native(float(x13_.y));                                                                   \
+        (mb)[4] = bf16_native(float(y02_.x));                                                                   \
+        (mb)[5] = bf16_native(float(y13_.x));                                                                   \
+        (mb)[6] = bf16_native(float(y02_.y));                                                                   \
+        (mb)[7] = bf16_native(float(y13_.y));                                                                   \
+    }
+
+#define DF_LOAD_A_32(ma0, ma1, xa, a0, a1, k4, r0, r1, odd16)                         \
+    {                                                                                 \
+        const uvec2 v00 = (xa).v[(a0) + (k4) + 0u];                                   \
+        const uvec2 v01 = (xa).v[(a0) + (k4) + 1u];                                   \
+        const uvec2 v02 = (xa).v[(a0) + (k4) + 4u];                                   \
+        const uvec2 v03 = (xa).v[(a0) + (k4) + 5u];                                   \
+        (ma0)[0] = MAT_LO(v00.x >> (odd16));                                          \
+        (ma0)[1] = MAT_LO(v00.y >> (odd16));                                          \
+        (ma0)[2] = MAT_LO(v01.x >> (odd16));                                          \
+        (ma0)[3] = MAT_LO(v01.y >> (odd16));                                          \
+        (ma1)[0] = MAT_LO(v02.x >> (odd16));                                          \
+        (ma1)[1] = MAT_LO(v02.y >> (odd16));                                          \
+        (ma1)[2] = MAT_LO(v03.x >> (odd16));                                          \
+        (ma1)[3] = MAT_LO(v03.y >> (odd16));                                          \
+        if ((r0) == (r1)) {                                                           \
+            (ma0)[4] = (ma0)[0];                                                      \
+            (ma0)[5] = (ma0)[1];                                                      \
+            (ma0)[6] = (ma0)[2];                                                      \
+            (ma0)[7] = (ma0)[3];                                                      \
+            (ma1)[4] = (ma1)[0];                                                      \
+            (ma1)[5] = (ma1)[1];                                                      \
+            (ma1)[6] = (ma1)[2];                                                      \
+            (ma1)[7] = (ma1)[3];                                                      \
+        } else {                                                                      \
+            const uvec2 v10 = (xa).v[(a1) + (k4) + 0u];                               \
+            const uvec2 v11 = (xa).v[(a1) + (k4) + 1u];                               \
+            const uvec2 v12 = (xa).v[(a1) + (k4) + 4u];                               \
+            const uvec2 v13 = (xa).v[(a1) + (k4) + 5u];                               \
+            (ma0)[4] = MAT_LO(v10.x >> (odd16));                                      \
+            (ma0)[5] = MAT_LO(v10.y >> (odd16));                                      \
+            (ma0)[6] = MAT_LO(v11.x >> (odd16));                                      \
+            (ma0)[7] = MAT_LO(v11.y >> (odd16));                                      \
+            (ma1)[4] = MAT_LO(v12.x >> (odd16));                                      \
+            (ma1)[5] = MAT_LO(v12.y >> (odd16));                                      \
+            (ma1)[6] = MAT_LO(v13.x >> (odd16));                                      \
+            (ma1)[7] = MAT_LO(v13.y >> (odd16));                                      \
+        }                                                                             \
+    }
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32_ro(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + 15u) >> 4u;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32_ro(13u + s);
+        }
+    }
+    const uint nt = wg;
+    const uint col0 = nt * 16u;
+    if (col0 >= N) return;
+
+    const uint64_t X_addr = arg(0);
+    const uint64_t W_addr = arg(1u + set);
+    const uint64_t Y_addr = arg(5u + set);
+
+    const uint M = arg_u32_ro(10);
+    const uint n_blocks = arg_u32_ro(11);
+    const uint x_row_stride = arg_u32_ro(16);
+    const uint y_stride_param = arg_u32_ro(17);
+    const uint bf_mask = arg_u32_ro(18);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint d_lane = lane_col >> 2u;
+
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+    const uint x4_stride = x_row_stride >> 2u;
+    const uint a0_base = r0 * x4_stride + 2u * a_half;
+    const uint a1_base = r1 * x4_stride + 2u * a_half;
+
+    U32x2RO xa = U32x2RO(X_addr);
+    RO_U32x4 w4 = RO_U32x4(W_addr);
+    U32x2RO w2 = U32x2RO(W_addr);
+
+    MatC acc = MatC(0.0);
+    const uint wbase = nt * n_blocks * 34u;
+    for (uint blk = sg; blk < n_blocks; blk += uint(DF_SK)) {
+        const uint tu4 = wbase + blk * 34u;
+        const uvec4 q = w4.v[tu4 + lane];
+        const uvec2 dh = w2.v[tu4 * 2u + 64u + d_lane];
+        MatA ma0, ma1;
+        DF_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, blk * 8u, r0, r1, odd16)
+        MatB mb0, mb1;
+        DF_RQ8_BF16_HALF(mb0, q.x, q.y)
+        DF_RQ8_BF16_HALF(mb1, q.z, q.w)
+        const vec2 d01 = unpackHalf2x16(dh.x);
+        const vec2 d23 = unpackHalf2x16(dh.y);
+        MatC b = coopMatMulAdd(ma0, mb0, MatC(0.0));
+        b = coopMatMulAdd(ma1, mb1, b);
+        acc[0] = fma(d01.x, b[0], acc[0]);
+        acc[1] = fma(d01.y, b[1], acc[1]);
+        acc[2] = fma(d23.x, b[2], acc[2]);
+        acc[3] = fma(d23.y, b[3], acc[3]);
+        acc[4] = fma(d01.x, b[4], acc[4]);
+        acc[5] = fma(d01.y, b[5], acc[5]);
+        acc[6] = fma(d23.x, b[6], acc[6]);
+        acc[7] = fma(d23.y, b[7], acc[7]);
+    }
+
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint row = lane_row + h;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                df_cmat_red[sg][row][lane_col + j] = acc[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint total_v4 = M * 4u;
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < total_v4) {
+        const uint row = tid >> 2u;
+        const uint c4 = (tid & 3u) * 4u;
+        const uint col = col0 + c4;
+        if (col < N) {
+            vec4 sum = vec4(0.0);
+            [[unroll]] for (uint s = 0u; s < uint(DF_SK); s++) {
+                sum.x += df_cmat_red[s][row][c4 + 0u];
+                sum.y += df_cmat_red[s][row][c4 + 1u];
+                sum.z += df_cmat_red[s][row][c4 + 2u];
+                sum.w += df_cmat_red[s][row][c4 + 3u];
+            }
+            if (out_bf) {
+                const uint64_t y_row = Y_addr + 2ul * uint64_t(row) * y_stride;
+                if (col + 3u < N && (y_row & 3ul) == 0ul) {
+                    U32x2(y_row).v[col >> 2u] = mat_bf16_words(sum);
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        if (col + j < N) {
+                            U16(y_row + 2ul * uint64_t(col + j)).v[0] = bf16_bits(sum[j]);
+                        }
+                    }
+                }
+            } else {
+                const uint64_t y_row = Y_addr + 4ul * uint64_t(row) * y_stride;
+                if (col + 3u < N && (y_row & 3ul) == 0ul) {
+                    F32x4(y_row).v[col >> 2u] = sum;
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        if (col + j < N) {
+                            F32(y_row + 4ul * uint64_t(col + j)).v[0] = sum[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#else
 #define LILY_BF16_BITS
 #include "common.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer DfF32x2RO { vec2 v[]; };
+
+vec4 df_unpack_bf16x4(uvec2 w) {
+    return vec4(
+        uintBitsToFloat((w.x & 0xFFFFu) << 16u),
+        uintBitsToFloat(w.x & 0xFFFF0000u),
+        uintBitsToFloat((w.y & 0xFFFFu) << 16u),
+        uintBitsToFloat(w.y & 0xFFFF0000u)
+    );
+}
+
+uvec2 df_pack_bf16x4(vec4 f) {
+    uvec4 u = floatBitsToUint(f);
+    uvec4 r = u + 0x7FFFu + ((u >> 16u) & 1u);
+    r = mix(r, u, greaterThan(u & 0x7FFFFFFFu, uvec4(0x7F800000u)));
+    return uvec2((r.x >> 16u) | (r.y & 0xFFFF0000u), (r.z >> 16u) | (r.w & 0xFFFF0000u));
+}
+
+vec4 df_load_bf16x4(uint64_t addr) {
+    return df_unpack_bf16x4(U32x2RO(addr).v[0]);
+}
+
+void df_store_bf16x4(uint64_t addr, vec4 f) {
+    U32x2(addr).v[0] = df_pack_bf16x4(f);
+}
 
 // Packs one tapped [rows, H] BF16 tensor into slice `tap_idx` of a
 // [rows, K * H] BF16 auxiliary feature buffer, starting at `src_row_offset`
@@ -170,6 +403,49 @@ void main() {
 }
 #endif
 
+// Vectorized 4-BF16-per-thread grouped dynamic causal depthwise convolution
+// for H % 4 == 0 && group_size % 4 == 0 (all 4 elements share one conv group).
+// Grid: Threads (H / 4, rows, 1), threadgroup (32, 1, 1) -> 128 WGs at H=2048, rows=8.
+#ifdef KERNEL_dflash2_grouped_conv_vec4_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint c4 = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint rows = arg_u32(4);
+    const uint H = arg_u32(5);
+    const uint num_groups = arg_u32(6);
+    const uint group_size = arg_u32(7);
+    const uint taps = arg_u32(8);
+    const uint side = arg_u32(9);
+    const uint block_size = arg_u32(10);
+    const uint h4 = H >> 2u;
+    if (c4 >= h4 || r >= rows) return;
+
+    const uint64_t x_addr = arg(0);
+    U16 delta = U16(arg(1));
+    const uint64_t base_addr = arg(2);
+    const uint64_t out_addr = arg(3);
+
+    const uint c = c4 << 2u;
+    const uint g = c / group_size;
+    const uint pos_in_blk = r % block_size;
+    const uint delta_base = (r * 2u + side) * taps * num_groups;
+    const uint base_side = side * taps * H;
+
+    const float d0 = bf16_value(delta.v[delta_base + g]);
+    vec4 acc = (df_load_bf16x4(base_addr + 2ul * uint64_t(base_side + c)) + vec4(d0))
+             * df_load_bf16x4(x_addr + 2ul * (uint64_t(r) * uint64_t(H) + uint64_t(c)));
+    for (uint t = 1u; t < taps; ++t) {
+        if (pos_in_blk >= t) {
+            const float dt = bf16_value(delta.v[delta_base + t * num_groups + g]);
+            const vec4 coef = df_load_bf16x4(base_addr + 2ul * uint64_t(base_side + t * H + c)) + vec4(dt);
+            acc += coef * df_load_bf16x4(x_addr + 2ul * (uint64_t(r - t) * uint64_t(H) + uint64_t(c)));
+        }
+    }
+    df_store_bf16x4(out_addr + 2ul * (uint64_t(r) * uint64_t(H) + uint64_t(c)), acc);
+}
+#endif
+
 // Fused side-1 grouped dynamic causal convolution + residual add + RMSNorm
 // (w_bias = 0) for DFlash2 (`H <= 4096`). Replaces grouped_conv_bf16(side=1) +
 // add_rmsnorm_bf16, eliminating 10 dispatches, 10 barriers, and 10 full-tensor
@@ -243,6 +519,85 @@ void main() {
 }
 #endif
 
+// Vectorized 4-BF16-per-iteration fused side-1 grouped dynamic causal conv +
+// residual add + RMSNorm (w_bias = 0) for H <= 4096, H % 4 == 0, group_size % 4 == 0.
+// Cuts global loads/stores and delta reads 4x while preserving exact BF16 boundaries.
+// Grid: Threadgroups (1, rows, 1), threadgroup (256, 1, 1).
+#ifdef KERNEL_dflash2_conv_add_rmsnorm_vec4_bf16
+shared float car4_partial[8];
+shared float car4_inv_rms;
+void main() {
+    const uint r = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex; // 0..255
+    const uint sg = gl_SubgroupID;            // 0..7
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint H = arg_u32(6);
+    const uint num_groups = arg_u32(7);
+    const uint group_size = arg_u32(8);
+    const uint taps = arg_u32(9);
+    const uint side = arg_u32(10);
+    const uint block_size = arg_u32(11);
+    const float eps = arg_f32(12);
+
+    const uint64_t y_addr = arg(0);
+    U16 delta = U16(arg(1));
+    const uint64_t base_addr = arg(2);
+    const uint64_t x_addr = arg(3);
+    const uint64_t nw_addr = arg(4);
+    const uint64_t out_addr = arg(5);
+
+    const uint h4 = H >> 2u;
+    const uint pos_in_blk = r % block_size;
+    const uint delta_base = (r * 2u + side) * taps * num_groups;
+    const uint base_side = side * taps * H;
+
+    uvec2 cached[4];
+    float sq_acc = 0.0;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c4 = tid + j * 256u;
+        if (c4 >= h4) break;
+        const uint c = c4 << 2u;
+        const uint g = c / group_size;
+        const float d0 = bf16_value(delta.v[delta_base + g]);
+        vec4 conv = (df_load_bf16x4(base_addr + 2ul * uint64_t(base_side + c)) + vec4(d0))
+                  * df_load_bf16x4(y_addr + 2ul * (uint64_t(r) * uint64_t(H) + uint64_t(c)));
+        for (uint t = 1u; t < taps; ++t) {
+            if (pos_in_blk >= t) {
+                const float dt = bf16_value(delta.v[delta_base + t * num_groups + g]);
+                const vec4 coef = df_load_bf16x4(base_addr + 2ul * uint64_t(base_side + t * H + c)) + vec4(dt);
+                conv += coef * df_load_bf16x4(y_addr + 2ul * (uint64_t(r - t) * uint64_t(H) + uint64_t(c)));
+            }
+        }
+        const vec4 conv_bf16 = df_unpack_bf16x4(df_pack_bf16x4(conv));
+        const uint64_t row_off = 2ul * (uint64_t(r) * uint64_t(H) + uint64_t(c));
+        const uvec2 sum_w = df_pack_bf16x4(df_load_bf16x4(x_addr + row_off) + conv_bf16);
+        cached[j] = sum_w;
+        U32x2(x_addr + row_off).v[0] = sum_w;
+        const vec4 fv = df_unpack_bf16x4(sum_w);
+        sq_acc += dot(fv, fv);
+    }
+    sq_acc = subgroupAdd(sq_acc);
+    if (lane == 0u) car4_partial[sg] = sq_acc;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint s = 0u; s < 8u; ++s) total += car4_partial[s];
+        car4_inv_rms = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    const float inv = car4_inv_rms;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint c4 = tid + j * 256u;
+        if (c4 >= h4) break;
+        const uint c = c4 << 2u;
+        const vec4 fv = df_unpack_bf16x4(cached[j]);
+        const vec4 nw = df_load_bf16x4(nw_addr + 2ul * uint64_t(c));
+        df_store_bf16x4(out_addr + 2ul * (uint64_t(r) * uint64_t(H) + uint64_t(c)), fv * inv * nw);
+    }
+}
+#endif
+
 // Per-head RMSNorm (w_bias = 0, head_dim = 128) + NeoX RoPE (rot_dim = 128)
 // on k_in [max_rows, nkv, 128], scattering k and v_in into the sliding KV ring
 // [ring_slots, nkv, 128] at slot = (pos0 + r) % ring_slots for r < valid_rows
@@ -284,7 +639,7 @@ void main() {
     k1 = bf16_value(bf16_bits(k1 * inv_rms * bf16_value(k_norm.v[tid + 64u])));
 
     const float pos_f = float(int(pos0 + r) + rope_delta);
-    const float freq = pow(theta, -float(2u * tid) / 128.0);
+    const float freq = exp2(float(tid) * (-2.0 * log2(theta) / 128.0));
     const float angle = pos_f * freq;
     const float cs = cos(angle);
     const float sn = sin(angle);
@@ -294,12 +649,69 @@ void main() {
     const uint slot = (pos0 + r) % ring_slots;
     const uint64_t dst_off = (uint64_t(slot) * uint64_t(nkv) + uint64_t(kv)) * 128ul;
     U16 k_ring = U16(arg(3) + 2ul * dst_off);
-    U16 v_ring = U16(arg(4) + 2ul * dst_off);
 
     k_ring.v[tid] = bf16_bits(rk0);
     k_ring.v[tid + 64u] = bf16_bits(rk1);
-    v_ring.v[tid] = v_in.v[tid];
-    v_ring.v[tid + 64u] = v_in.v[tid + 64u];
+    U32(arg(4) + 2ul * dst_off).v[tid] = U32(arg(1) + 2ul * in_off).v[tid];
+}
+#endif
+
+// Fused multi-layer (up to 5 layers) per-head RMSNorm + NeoX RoPE + KV ring
+// scatter. Saturates all 80 M5 Ultra cores in a single dispatch (nkv * rows * L
+// workgroups instead of L separate tiny dispatches).
+// Buffers: 0 k_in (all layers contiguous), 1 v_in, 2..6 k_norm[0..L],
+//          7..11 k_ring[0..L], 12..16 v_ring[0..L].
+// Params:  17 valid_rows, 18 pos0, 19 rope_delta (i32), 20 nkv, 21 max_rows,
+//          22 ring_slots, 23 eps, 24 neg_2log2_over_128, 25 n_layers.
+// Grid: Threadgroups (nkv, max_rows, n_layers), threadgroup (64, 1, 1).
+#ifdef KERNEL_dflash2_kv_scatter_ring_multi_bf16
+shared float kvm_sg_sum[2];
+void main() {
+    const uint kv = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint l = gl_WorkGroupID.z;
+    const uint valid_rows = arg_u32(17);
+    const uint n_layers = arg_u32(25);
+    if (r >= valid_rows || l >= n_layers) return;
+
+    const uint pos0 = arg_u32(18);
+    const int rope_delta = arg_i32(19);
+    const uint nkv = arg_u32(20);
+    const uint max_rows = arg_u32(21);
+    const uint ring_slots = arg_u32(22);
+    const float eps = arg_f32(23);
+    const float neg_2log2_over_128 = arg_f32(24);
+
+    const uint tid = gl_LocalInvocationIndex; // 0..63
+    const uint sg = gl_SubgroupID;            // 0..1
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint64_t in_off = ((uint64_t(l) * uint64_t(max_rows) + uint64_t(r)) * uint64_t(nkv) + uint64_t(kv)) * 128ul;
+    U16 k_in = U16(arg(0) + 2ul * in_off);
+    U16 k_norm = U16(arg(2u + l));
+
+    float k0 = bf16_value(k_in.v[tid]);
+    float k1 = bf16_value(k_in.v[tid + 64u]);
+    const float s = subgroupAdd(k0 * k0 + k1 * k1);
+    if (lane == 0u) kvm_sg_sum[sg] = s;
+    barrier();
+    const float inv_rms = inversesqrt((kvm_sg_sum[0] + kvm_sg_sum[1]) / 128.0 + eps);
+
+    k0 = bf16_value(bf16_bits(k0 * inv_rms * bf16_value(k_norm.v[tid])));
+    k1 = bf16_value(bf16_bits(k1 * inv_rms * bf16_value(k_norm.v[tid + 64u])));
+
+    const float pos_f = float(int(pos0 + r) + rope_delta);
+    const float freq = exp2(float(tid) * neg_2log2_over_128);
+    const float angle = pos_f * freq;
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+
+    const uint slot = (pos0 + r) % ring_slots;
+    const uint64_t dst_off = (uint64_t(slot) * uint64_t(nkv) + uint64_t(kv)) * 128ul;
+    U16 k_ring = U16(arg(7u + l) + 2ul * dst_off);
+    k_ring.v[tid] = bf16_bits(k0 * cs - k1 * sn);
+    k_ring.v[tid + 64u] = bf16_bits(k1 * cs + k0 * sn);
+    U32(arg(12u + l) + 2ul * dst_off).v[tid] = U32(arg(1) + 2ul * in_off).v[tid];
 }
 #endif
 
@@ -340,7 +752,7 @@ void main() {
     v1 = bf16_value(bf16_bits(v1 * inv_rms * bf16_value(nw.v[tid + 64u])));
 
     const float pos_f = float(int(base_pos + r) + rope_delta);
-    const float freq = pow(theta, -float(2u * tid) / 128.0);
+    const float freq = exp2(float(tid) * (-2.0 * log2(theta) / 128.0));
     const float angle = pos_f * freq;
     const float cs = cos(angle);
     const float sn = sin(angle);
@@ -351,24 +763,14 @@ void main() {
 
 // GQA-shared split-K sliding-window + causal-block attention for head_dim = 128.
 // 8 subgroups (256 threads) per (kv_head, q_row, chunk) cooperatively load
-// 8 K and 8 V vectors per tile into shared memory so all GQA Q heads (nq/nkv = 8)
-// reuse every ring K/V load (8x global traffic reduction) and compute tile-wise
-// online softmax (halving exp() calls). When chunks == 1, writes normalized
-// BF16 directly to arg(5) (out) to skip the combine dispatch and barrier.
+// 8 K and 8 V vectors per tile into 4 KB BF16 shared memory (uvec2, halving
+// SMEM vs vec4 for 2x occupancy) so all GQA Q heads reuse every ring K/V load,
+// using exp2 with pre-scaled LOG2E and 16B-aligned stride-132 F32x4 partials.
+// When chunks == 1, writes normalized BF16x4 directly to arg(5) (out).
 // Grid: Threadgroups (nkv, rows, chunks), threadgroup (256, 1, 1).
 #ifdef KERNEL_dflash2_attn_split_bf16
-shared vec4 attn_sh_k[8][32];
-shared vec4 attn_sh_v[8][32];
-
-vec4 load_bf16x4(uint64_t addr) {
-    const uvec2 w = U32x2(addr).v[0];
-    return vec4(
-        uintBitsToFloat((w.x & 0xFFFFu) << 16u),
-        uintBitsToFloat(w.x & 0xFFFF0000u),
-        uintBitsToFloat((w.y & 0xFFFFu) << 16u),
-        uintBitsToFloat(w.y & 0xFFFF0000u)
-    );
-}
+shared uvec2 attn_sh_k[8][32];
+shared uvec2 attn_sh_v[8][32];
 
 void main() {
     const uint kv = gl_WorkGroupID.x;
@@ -389,11 +791,6 @@ void main() {
 
     const uint gqa = nq / nkv;
     const uint p = base_pos + qr;
-    // Per-query sliding window (`window_size = (window - 1, -1)` for
-    // bidirectional blocks, `(window - 1, 0)` for causal blocks): query `qr`
-    // at position `p = base_pos + qr` sees context keys starting at
-    // `max(0, p + 1 - window)` plus either `0..=qr` (causal) or all `rows`
-    // (bidirectional) in the current block.
     const uint ctx_start = (p + 1u > window) ? (p + 1u - window) : 0u;
     const uint ctx_len = (base_pos > ctx_start) ? (base_pos - ctx_start) : 0u;
     const uint total_keys = ctx_len + ((is_causal != 0u) ? (qr + 1u) : rows);
@@ -405,13 +802,11 @@ void main() {
     if (k0 >= k1) {
         for (uint g = sg; g < gqa; g += 8u) {
             const uint qh = kv * gqa + g;
-            const uint64_t part_off = ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) + uint64_t(ch)) * 130ul;
-            F32 part = F32(arg(5) + 4ul * part_off);
-            part.v[4u * lane + 0u] = 0.0;
-            part.v[4u * lane + 1u] = 0.0;
-            part.v[4u * lane + 2u] = 0.0;
-            part.v[4u * lane + 3u] = 0.0;
+            const uint64_t part_off = ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) + uint64_t(ch)) * 132ul;
+            const uint64_t part_addr = arg(5) + 4ul * part_off;
+            F32x4(part_addr).v[lane] = vec4(0.0);
             if (lane == 0u) {
+                F32 part = F32(part_addr);
                 part.v[128u] = -1e38;
                 part.v[129u] = 0.0;
             }
@@ -425,6 +820,7 @@ void main() {
     const uint64_t v_blk_base = arg(4);
     const uint64_t kv_off_bytes = 2ul * (uint64_t(kv) * 128ul + uint64_t(4u * lane));
     const uint64_t row_stride_bytes = 2ul * uint64_t(nkv) * 128ul;
+    const float scale_log2 = scale * 1.4426950408889634;
 
     for (uint g_base = 0u; g_base < gqa; g_base += 8u) {
         const uint g = g_base + sg;
@@ -434,7 +830,7 @@ void main() {
         vec4 qv = vec4(0.0);
         if (is_active) {
             const uint64_t q_addr = arg(0) + 2ul * ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane));
-            qv = load_bf16x4(q_addr) * scale;
+            qv = df_load_bf16x4(q_addr) * scale_log2;
         }
         vec4 ov = vec4(0.0);
         float m_max = -1e38;
@@ -455,8 +851,8 @@ void main() {
                     k_addr = k_blk_base + row_b;
                     v_addr = v_blk_base + row_b;
                 }
-                attn_sh_k[sg][lane] = load_bf16x4(k_addr);
-                attn_sh_v[sg][lane] = load_bf16x4(v_addr);
+                attn_sh_k[sg][lane] = U32x2RO(k_addr).v[0];
+                attn_sh_v[sg][lane] = U32x2RO(v_addr).v[0];
             }
             slot += 8u;
             if (slot >= ring_slots) {
@@ -469,17 +865,17 @@ void main() {
                 float sc[8];
                 float tile_m = -1e38;
                 for (uint t = 0u; t < cnt; ++t) {
-                    const float s = subgroupAdd(dot(qv, attn_sh_k[t][lane]));
+                    const float s = subgroupAdd(dot(qv, df_unpack_bf16x4(attn_sh_k[t][lane])));
                     sc[t] = s;
                     tile_m = max(tile_m, s);
                 }
                 const float new_m = max(m_max, tile_m);
-                const float alpha = (l_sum > 0.0) ? exp(m_max - new_m) : 0.0;
+                const float alpha = (l_sum > 0.0) ? exp2(m_max - new_m) : 0.0;
                 ov *= alpha;
                 l_sum *= alpha;
                 for (uint t = 0u; t < cnt; ++t) {
-                    const float w = exp(sc[t] - new_m);
-                    ov += attn_sh_v[t][lane] * w;
+                    const float w = exp2(sc[t] - new_m);
+                    ov += df_unpack_bf16x4(attn_sh_v[t][lane]) * w;
                     l_sum += w;
                 }
                 m_max = new_m;
@@ -491,19 +887,13 @@ void main() {
             if (chunks == 1u) {
                 const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
                 const uint64_t out_off = (uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane);
-                U16 out_buf = U16(arg(5) + 2ul * out_off);
-                out_buf.v[0] = bf16_bits(ov.x * inv_l);
-                out_buf.v[1] = bf16_bits(ov.y * inv_l);
-                out_buf.v[2] = bf16_bits(ov.z * inv_l);
-                out_buf.v[3] = bf16_bits(ov.w * inv_l);
+                df_store_bf16x4(arg(5) + 2ul * out_off, ov * inv_l);
             } else {
-                const uint64_t part_off = ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) + uint64_t(ch)) * 130ul;
-                F32 part = F32(arg(5) + 4ul * part_off);
-                part.v[4u * lane + 0u] = ov.x;
-                part.v[4u * lane + 1u] = ov.y;
-                part.v[4u * lane + 2u] = ov.z;
-                part.v[4u * lane + 3u] = ov.w;
+                const uint64_t part_off = ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) + uint64_t(ch)) * 132ul;
+                const uint64_t part_addr = arg(5) + 4ul * part_off;
+                F32x4(part_addr).v[lane] = ov;
                 if (lane == 0u) {
+                    F32 part = F32(part_addr);
                     part.v[128u] = m_max;
                     part.v[129u] = l_sum;
                 }
@@ -513,7 +903,9 @@ void main() {
 }
 #endif
 
-// Combines `chunks` split-K partials [rows, nq, chunks, 130] into [rows, nq, 128] BF16.
+// Combines `chunks` (<= 32) split-K partials [rows, nq, chunks, 132] into
+// [rows, nq, 128] BF16 using parallel subgroup max/exp2, F32x4 loads, and
+// BF16x4 stores.
 // Grid: Threadgroups (nq, rows, 1), threadgroup (32, 1, 1).
 #ifdef KERNEL_dflash2_attn_combine_bf16
 void main() {
@@ -524,46 +916,41 @@ void main() {
     const uint nq = arg_u32(3);
     const uint chunks = arg_u32(4);
 
-    const uint64_t base_off = (uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) * 130ul;
-    F32 part = F32(arg(0) + 4ul * base_off);
+    const uint64_t base_addr = arg(0) + 4ul * (uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) * 132ul;
 
-    float m_max = -1e38;
-    for (uint c = 0u; c < chunks; ++c) {
-        if (part.v[c * 130u + 129u] > 0.0) {
-            m_max = max(m_max, part.v[c * 130u + 128u]);
+    float my_m = -1e38;
+    float my_l = 0.0;
+    if (lane < chunks) {
+        const vec2 ml = DfF32x2RO(base_addr + 4ul * (uint64_t(lane) * 132ul + 128ul)).v[0];
+        if (ml.y > 0.0) {
+            my_m = ml.x;
+            my_l = ml.y;
         }
     }
+    const float m_max = subgroupMax(my_m);
+    const float my_w = (my_l > 0.0) ? exp2(my_m - m_max) : 0.0;
+    const float l_sum = subgroupAdd(my_l * my_w);
+
     vec4 ov = vec4(0.0);
-    float l_sum = 0.0;
     for (uint c = 0u; c < chunks; ++c) {
-        const float lc = part.v[c * 130u + 129u];
-        if (lc > 0.0) {
-            const float w = exp(part.v[c * 130u + 128u] - m_max);
-            ov.x += part.v[c * 130u + 4u * lane + 0u] * w;
-            ov.y += part.v[c * 130u + 4u * lane + 1u] * w;
-            ov.z += part.v[c * 130u + 4u * lane + 2u] * w;
-            ov.w += part.v[c * 130u + 4u * lane + 3u] * w;
-            l_sum += lc * w;
+        const float w = subgroupBroadcast(my_w, c);
+        if (w > 0.0) {
+            ov += F32x4(base_addr + 4ul * uint64_t(c) * 132ul).v[lane] * w;
         }
     }
     const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
     const uint64_t out_off = (uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane);
-    U16 out_buf = U16(arg(1) + 2ul * out_off);
-    out_buf.v[0] = bf16_bits(ov.x * inv_l);
-    out_buf.v[1] = bf16_bits(ov.y * inv_l);
-    out_buf.v[2] = bf16_bits(ov.z * inv_l);
-    out_buf.v[3] = bf16_bits(ov.w * inv_l);
+    df_store_bf16x4(arg(1) + 2ul * out_off, ov * inv_l);
 }
 #endif
 
 // Exact row-wise top-K (K <= 16) over F32 [num_pred, vocab]:
-// Phase 1: each workgroup scans at most 2048 logits (8 per thread in registers)
-// and emits its exact top-K (ties broken by smallest token id).
-// Grid: Threadgroups (part_wgs, num_pred, 1), threadgroup (256, 1, 1).
+// Double-buffered subgroup reduction cuts barriers in half (1 per k instead of
+// 2), and per-thread cached (bv, bi, bj) skips 255/256 threads' 8-element
+// rescans on iterations k >= 1.
 #if defined(KERNEL_dflash2_topk16_part_f32) || defined(KERNEL_dflash2_topk16_merge_f32)
-shared float tk_sg_v[8];
-shared uint tk_sg_id[8];
-shared uint tk_win_id;
+shared float tk_sg_v[2][8];
+shared uint tk_sg_id[2][8];
 const float TK_NEG_INF = -1.0 / 0.0;
 #endif
 
@@ -603,18 +990,36 @@ void main() {
         local_end = min(spec_len, local_begin + 2048u);
         id_base = high_start;
     }
-    F32 logits = F32(arg(0) + 4ul * row_off);
+    const uint64_t row_addr = arg(0) + 4ul * row_off;
+    F32 logits = F32(row_addr);
 
     float v[8];
     uint ids[8];
-    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        const uint idx = local_begin + j * 256u + tid;
-        if (idx < local_end) {
-            v[j] = logits.v[idx];
-            ids[j] = id_base + idx;
-        } else {
-            v[j] = TK_NEG_INF;
-            ids[j] = 0xFFFFFFFFu;
+    if (local_begin + 2048u <= local_end) {
+        const uint i0 = local_begin + 4u * tid;
+        const uint i1 = i0 + 1024u;
+        const vec4 a = F32x4(row_addr + 4ul * uint64_t(i0)).v[0];
+        const vec4 b = F32x4(row_addr + 4ul * uint64_t(i1)).v[0];
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+        ids[0] = id_base + i0 + 0u;
+        ids[1] = id_base + i0 + 1u;
+        ids[2] = id_base + i0 + 2u;
+        ids[3] = id_base + i0 + 3u;
+        ids[4] = id_base + i1 + 0u;
+        ids[5] = id_base + i1 + 1u;
+        ids[6] = id_base + i1 + 2u;
+        ids[7] = id_base + i1 + 3u;
+    } else {
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            const uint idx = local_begin + j * 256u + tid;
+            if (idx < local_end) {
+                v[j] = logits.v[idx];
+                ids[j] = id_base + idx;
+            } else {
+                v[j] = TK_NEG_INF;
+                ids[j] = 0xFFFFFFFFu;
+            }
         }
     }
 
@@ -622,42 +1027,52 @@ void main() {
     F32 out_v = F32(arg(1) + 4ul * out_base);
     U32 out_id = U32(arg(2) + 4ul * out_base);
 
+    float bv = v[0];
+    uint bi = ids[0];
+    uint bj = 0u;
+    bool need_scan = true;
+
     for (uint k = 0u; k < top_k; ++k) {
-        float bv = v[0];
-        uint bi = ids[0];
-        uint bj = 0u;
-        [[unroll]] for (uint j = 1u; j < 8u; ++j) {
-            if (v[j] > bv || (v[j] == bv && ids[j] < bi)) {
-                bv = v[j];
-                bi = ids[j];
-                bj = j;
+        if (need_scan) {
+            bv = v[0];
+            bi = ids[0];
+            bj = 0u;
+            [[unroll]] for (uint j = 1u; j < 8u; ++j) {
+                if (v[j] > bv || (v[j] == bv && ids[j] < bi)) {
+                    bv = v[j];
+                    bi = ids[j];
+                    bj = j;
+                }
             }
+            need_scan = false;
         }
         const float sm = subgroupMax(bv);
         const uint cand = (bv == sm) ? bi : 0xFFFFFFFFu;
         const uint si = subgroupMin(cand);
+        const uint buf = k & 1u;
         if (lane == 0u) {
-            tk_sg_v[sg] = sm;
-            tk_sg_id[sg] = si;
+            tk_sg_v[buf][sg] = sm;
+            tk_sg_id[buf][sg] = si;
         }
         barrier();
-        if (tid == 0u) {
-            float wm = tk_sg_v[0];
-            uint wi = tk_sg_id[0];
-            for (uint s = 1u; s < 8u; ++s) {
-                if (tk_sg_v[s] > wm || (tk_sg_v[s] == wm && tk_sg_id[s] < wi)) {
-                    wm = tk_sg_v[s];
-                    wi = tk_sg_id[s];
-                }
+        float wm = tk_sg_v[buf][0];
+        uint wi = tk_sg_id[buf][0];
+        [[unroll]] for (uint s = 1u; s < 8u; ++s) {
+            const float sv = tk_sg_v[buf][s];
+            const uint sid = tk_sg_id[buf][s];
+            if (sv > wm || (sv == wm && sid < wi)) {
+                wm = sv;
+                wi = sid;
             }
-            tk_win_id = wi;
+        }
+        if (tid == 0u) {
             out_v.v[k] = wm;
             out_id.v[k] = wi;
         }
-        barrier();
-        if (bi == tk_win_id && bi != 0xFFFFFFFFu) {
+        if (bi == wi && bi != 0xFFFFFFFFu) {
             v[bj] = TK_NEG_INF;
             ids[bj] = 0xFFFFFFFFu;
+            need_scan = true;
         }
     }
 }
@@ -693,42 +1108,52 @@ void main() {
         }
     }
 
+    float bv = v[0];
+    uint bi = ids[0];
+    uint bj = 0u;
+    bool need_scan = true;
+
     for (uint k = 0u; k < top_k; ++k) {
-        float bv = v[0];
-        uint bi = ids[0];
-        uint bj = 0u;
-        [[unroll]] for (uint j = 1u; j < 8u; ++j) {
-            if (v[j] > bv || (v[j] == bv && ids[j] < bi)) {
-                bv = v[j];
-                bi = ids[j];
-                bj = j;
+        if (need_scan) {
+            bv = v[0];
+            bi = ids[0];
+            bj = 0u;
+            [[unroll]] for (uint j = 1u; j < 8u; ++j) {
+                if (v[j] > bv || (v[j] == bv && ids[j] < bi)) {
+                    bv = v[j];
+                    bi = ids[j];
+                    bj = j;
+                }
             }
+            need_scan = false;
         }
         const float sm = subgroupMax(bv);
         const uint cand = (bv == sm) ? bi : 0xFFFFFFFFu;
         const uint si = subgroupMin(cand);
+        const uint buf = k & 1u;
         if (lane == 0u) {
-            tk_sg_v[sg] = sm;
-            tk_sg_id[sg] = si;
+            tk_sg_v[buf][sg] = sm;
+            tk_sg_id[buf][sg] = si;
         }
         barrier();
-        if (tid == 0u) {
-            float wm = tk_sg_v[0];
-            uint wi = tk_sg_id[0];
-            for (uint s = 1u; s < 8u; ++s) {
-                if (tk_sg_v[s] > wm || (tk_sg_v[s] == wm && tk_sg_id[s] < wi)) {
-                    wm = tk_sg_v[s];
-                    wi = tk_sg_id[s];
-                }
+        float wm = tk_sg_v[buf][0];
+        uint wi = tk_sg_id[buf][0];
+        [[unroll]] for (uint s = 1u; s < 8u; ++s) {
+            const float sv = tk_sg_v[buf][s];
+            const uint sid = tk_sg_id[buf][s];
+            if (sv > wm || (sv == wm && sid < wi)) {
+                wm = sv;
+                wi = sid;
             }
-            tk_win_id = wi;
+        }
+        if (tid == 0u) {
             out_v.v[k] = wm;
             out_id.v[k] = wi;
         }
-        barrier();
-        if (bi == tk_win_id && bi != 0xFFFFFFFFu) {
+        if (bi == wi && bi != 0xFFFFFFFFu) {
             v[bj] = TK_NEG_INF;
             ids[bj] = 0xFFFFFFFFu;
+            need_scan = true;
         }
     }
 }
@@ -812,6 +1237,20 @@ void main() {
                     }
                     sel_pred[i] = prev_ok ? (pv * bf16_value(hp_row.v[i])) : 0.0;
                 }
+            } else if ((rank & 3u) == 0u && (h_proj_base & 3ul) == 0ul && (pred_cb_base & 3ul) == 0ul) {
+                const uint64_t hp_addr = h_proj_base + 2ul * uint64_t(e) * uint64_t(rank);
+                const uint64_t pred_addr = pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank);
+                const uint r4 = rank >> 2u;
+                for (uint i4 = tid; i4 < r4; i4 += 256u) {
+                    const vec4 p = prev_ok
+                        ? (df_load_bf16x4(pred_addr + 8ul * uint64_t(i4)) * df_load_bf16x4(hp_addr + 8ul * uint64_t(i4)))
+                        : vec4(0.0);
+                    const uint i = i4 << 2u;
+                    sel_pred[i + 0u] = p.x;
+                    sel_pred[i + 1u] = p.y;
+                    sel_pred[i + 2u] = p.z;
+                    sel_pred[i + 3u] = p.w;
+                }
             } else {
                 U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
                 for (uint i = tid; i < rank; i += 256u) {
@@ -834,6 +1273,14 @@ void main() {
                         const uint64_t blk = succ_row_base + uint64_t(i >> 5u) * 34ul;
                         const float d = unpackHalf2x16(uint(U16(blk).v[0])).x;
                         acc += sel_pred[i] * (d * float(I8(blk + 2ul).v[i & 31u]));
+                    }
+                } else if ((rank & 3u) == 0u && (succ_cb_base & 3ul) == 0ul) {
+                    const uint64_t succ_addr = succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank);
+                    const uint r4 = rank >> 2u;
+                    for (uint i4 = lane; i4 < r4; i4 += 32u) {
+                        const uint i = i4 << 2u;
+                        const vec4 sp = vec4(sel_pred[i], sel_pred[i + 1u], sel_pred[i + 2u], sel_pred[i + 3u]);
+                        acc += dot(sp, df_load_bf16x4(succ_addr + 8ul * uint64_t(i4)));
                     }
                 } else {
                     U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank));
@@ -861,7 +1308,25 @@ void main() {
         }
         barrier();
 
-        if (tid == 0u) {
+        if (temperature <= 0.0) {
+            if (sg == 0u) {
+                const float my_s = (lane < top_k) ? sel_scores[lane] : (-1.0 / 0.0);
+                const float top_s = subgroupMax(my_s);
+                const float my_e = (lane < top_k) ? exp(my_s - top_s) : 0.0;
+                const float sum_top = subgroupAdd(my_e);
+                const uint best_c = subgroupMin((lane < top_k && my_s == top_s) ? lane : 32u);
+                if (lane == 0u) {
+                    out_probs.v[e] = (sum_top > 0.0) ? (1.0 / sum_top) : 0.0;
+                    const uint d_off = e * dist_stride;
+                    const uint tok = cand_ids.v[e * top_k + ((best_c < top_k) ? best_c : 0u)];
+                    out_tokens.v[e] = tok;
+                    sel_prev_tok = tok;
+                    dist_ids.v[d_off] = tok;
+                    dist_probs.v[d_off] = 1.0;
+                    dist_counts.v[e] = 1u;
+                }
+            }
+        } else if (tid == 0u) {
             // Top-1 softmax probability over the selector's candidate scores
             // (matches MTP's `sample_draft_prob_f32` confidence signal for
             // DRAFT_GATE truncation in both greedy and sampled modes).
@@ -876,87 +1341,71 @@ void main() {
             out_probs.v[e] = (sum_top > 0.0) ? (1.0 / sum_top) : 0.0;
 
             const uint d_off = e * dist_stride;
-            if (temperature <= 0.0) {
-                uint best_c = 0u;
-                float best_s = sel_scores[0];
-                for (uint c = 1u; c < top_k; ++c) {
-                    if (sel_scores[c] > best_s) {
-                        best_s = sel_scores[c];
-                        best_c = c;
-                    }
+            // Match sample.comp's target filter order: scale by 1/T, sort
+            // descending, truncate to sample_top_k, then apply nucleus
+            // top_p and min_p before normalizing the sparse DraftDists.
+            const float inv_t = 1.0 / temperature;
+            float s_val[32];
+            uint s_ord[32];
+            for (uint c = 0u; c < top_k; ++c) {
+                const float v = sel_scores[c] * inv_t;
+                uint j = c;
+                while (j > 0u && v > s_val[j - 1u]) {
+                    s_val[j] = s_val[j - 1u];
+                    s_ord[j] = s_ord[j - 1u];
+                    j -= 1u;
                 }
-                const uint tok = cand_ids.v[e * top_k + best_c];
-                out_tokens.v[e] = tok;
-                sel_prev_tok = tok;
-                dist_ids.v[d_off] = tok;
-                dist_probs.v[d_off] = 1.0;
-                dist_counts.v[e] = 1u;
-            } else {
-                // Match sample.comp's target filter order: scale by 1/T, sort
-                // descending, truncate to sample_top_k, then apply nucleus
-                // top_p and min_p before normalizing the sparse DraftDists.
-                const float inv_t = 1.0 / temperature;
-                float s_val[32];
-                uint s_ord[32];
-                for (uint c = 0u; c < top_k; ++c) {
-                    const float v = sel_scores[c] * inv_t;
-                    uint j = c;
-                    while (j > 0u && v > s_val[j - 1u]) {
-                        s_val[j] = s_val[j - 1u];
-                        s_ord[j] = s_ord[j - 1u];
-                        j -= 1u;
-                    }
-                    s_val[j] = v;
-                    s_ord[j] = c;
-                }
-                const uint k_cap = (sample_top_k > 0u && sample_top_k < top_k) ? sample_top_k : top_k;
-                const float top_v = s_val[0];
-                float weights[32];
-                float total_mass = 0.0;
-                for (uint r = 0u; r < k_cap; ++r) {
-                    weights[r] = exp(s_val[r] - top_v);
-                    total_mass += weights[r];
-                }
-                const float top_p_limit = (sample_top_p > 0.0 && sample_top_p < 1.0)
-                    ? (sample_top_p * total_mass)
-                    : (total_mass + 1.0);
-                const float min_p_floor = (sample_min_p > 0.0) ? sample_min_p : 0.0;
-                uint n_keep = 0u;
-                float kept_mass = 0.0;
-                float pref_before = 0.0;
-                for (uint r = 0u; r < k_cap; ++r) {
-                    const float w = weights[r];
-                    if (r == 0u || (pref_before < top_p_limit && w >= min_p_floor)) {
-                        n_keep = r + 1u;
-                        kept_mass += w;
-                    } else {
-                        break;
-                    }
-                    pref_before += w;
-                }
-                const float inv_sum = (kept_mass > 0.0) ? (1.0 / kept_mass) : (1.0 / float(n_keep));
-                const float u_draw = sel_uniform(seed_lo, seed_hi, step0 + e);
-                float cum = 0.0;
-                uint pick = s_ord[n_keep - 1u];
-                bool picked = false;
-                for (uint r = 0u; r < n_keep; ++r) {
-                    const uint c = s_ord[r];
-                    const float p = weights[r] * inv_sum;
-                    dist_ids.v[d_off + r] = cand_ids.v[e * top_k + c];
-                    dist_probs.v[d_off + r] = p;
-                    cum += p;
-                    if (!picked && u_draw < cum) {
-                        pick = c;
-                        picked = true;
-                    }
-                }
-                const uint tok = cand_ids.v[e * top_k + pick];
-                out_tokens.v[e] = tok;
-                sel_prev_tok = tok;
-                dist_counts.v[e] = n_keep;
+                s_val[j] = v;
+                s_ord[j] = c;
             }
+            const uint k_cap = (sample_top_k > 0u && sample_top_k < top_k) ? sample_top_k : top_k;
+            const float top_v = s_val[0];
+            float weights[32];
+            float total_mass = 0.0;
+            for (uint r = 0u; r < k_cap; ++r) {
+                weights[r] = exp(s_val[r] - top_v);
+                total_mass += weights[r];
+            }
+            const float top_p_limit = (sample_top_p > 0.0 && sample_top_p < 1.0)
+                ? (sample_top_p * total_mass)
+                : (total_mass + 1.0);
+            const float min_p_floor = (sample_min_p > 0.0) ? sample_min_p : 0.0;
+            uint n_keep = 0u;
+            float kept_mass = 0.0;
+            float pref_before = 0.0;
+            for (uint r = 0u; r < k_cap; ++r) {
+                const float w = weights[r];
+                if (r == 0u || (pref_before < top_p_limit && w >= min_p_floor)) {
+                    n_keep = r + 1u;
+                    kept_mass += w;
+                } else {
+                    break;
+                }
+                pref_before += w;
+            }
+            const float inv_sum = (kept_mass > 0.0) ? (1.0 / kept_mass) : (1.0 / float(n_keep));
+            const float u_draw = sel_uniform(seed_lo, seed_hi, step0 + e);
+            float cum = 0.0;
+            uint pick = s_ord[n_keep - 1u];
+            bool picked = false;
+            for (uint r = 0u; r < n_keep; ++r) {
+                const uint c = s_ord[r];
+                const float p = weights[r] * inv_sum;
+                dist_ids.v[d_off + r] = cand_ids.v[e * top_k + c];
+                dist_probs.v[d_off + r] = p;
+                cum += p;
+                if (!picked && u_draw < cum) {
+                    pick = c;
+                    picked = true;
+                }
+            }
+            const uint tok = cand_ids.v[e * top_k + pick];
+            out_tokens.v[e] = tok;
+            sel_prev_tok = tok;
+            dist_counts.v[e] = n_keep;
         }
         barrier();
     }
 }
+#endif
 #endif

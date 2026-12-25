@@ -973,6 +973,41 @@ pub(crate) fn quantize_bf16_to_q4_k(
     out
 }
 
+/// Parallel CPU repacker from raw GGUF `Q8_0` (`[rows, cols]`) into
+/// `Q8_0NaxTile16x32` 544-byte tiles, delegating each 16-row strip to
+/// [`crate::kernels::glm53::repack_q8_0_nax_tile_cpu`] so layout matches
+/// bit-for-bit while keeping DFlash2 load time under ~30 ms.
+#[cfg(target_os = "linux")]
+pub(crate) fn repack_q8_0_nax_tile_par(
+    raw: &[u8],
+    cols: usize,
+    rows: usize,
+) -> Result<Vec<u8>> {
+    use rayon::prelude::*;
+    let row_bytes = GgmlType::Q8_0.row_bytes(cols)?;
+    let out_bytes = crate::kernels::glm53::repack_q8_0_nax_tile_bytes(cols, rows)?;
+    let tile_strip_bytes = (cols / 32) * 544;
+    let mut out = vec![0u8; out_bytes];
+    out.par_chunks_mut(tile_strip_bytes).enumerate().try_for_each(
+        |(nt, dst_strip)| -> Result<()> {
+            let r0 = nt * 16;
+            let strip_rows = (rows - r0).min(16);
+            let src_strip = &raw[r0 * row_bytes..(r0 + strip_rows) * row_bytes];
+            let rep = crate::kernels::glm53::repack_q8_0_nax_tile_cpu(
+                src_strip, cols, strip_rows,
+            )?;
+            dst_strip.copy_from_slice(&rep);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn dflash2_repack_q8_env() -> bool {
+    std::env::var("LILY_DFLASH2_REPACK").map_or(true, |v| v != "0")
+}
+
 /// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
 fn dflash2_project_sets(
     ctx: &MetalContext,
@@ -981,6 +1016,7 @@ fn dflash2_project_sets(
     sets: &[(&LinearWeights, &Tensor)],
     dequant: &Tensor,
 ) -> Result<()> {
+    let m = a.shape()[0];
     let single = sets
         .iter()
         .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
@@ -988,10 +1024,13 @@ fn dflash2_project_sets(
             _ => None,
         })
         .collect::<Option<Vec<_>>>();
-    if let Some(single) = single
-        && kd::draft_gemm_sets(ctx, pass, a, &single, a.shape()[0])?
-    {
-        return Ok(());
+    if let Some(single) = single {
+        if kd::draft_cmat_q8_0_repacked_sets(ctx, pass, a, &single, m)? {
+            return Ok(());
+        }
+        if kd::draft_gemm_sets(ctx, pass, a, &single, m)? {
+            return Ok(());
+        }
     }
     if !gguf_project_sets(ctx, pass, a, sets)? {
         for &(w, out) in sets {
@@ -1037,6 +1076,8 @@ impl DFlash2Weights {
         q8_codebooks: bool,
     ) -> Result<Self> {
         let cfg = DFlash2Config::from_dir(dir, target)?;
+        #[cfg(target_os = "linux")]
+        crate::engine::calibration::note_m5_ultra(ctx.is_m5_ultra());
         let ckpt = Checkpoint::open(dir).with_context(|| {
             format!("opening DFlash2 safetensors in {}", dir.display())
         })?;
@@ -1103,7 +1144,30 @@ impl DFlash2Weights {
                     }
                     DFlash2Pack::Q4K | DFlash2Pack::Q8_0 if cols.is_multiple_of(32) => {
                         let q8 = quantize_bf16_to_q8_0(&raw, rows, cols);
-                        QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+                        #[cfg(target_os = "linux")]
+                        let repack_ok = ctx.matrix_units()
+                            && dflash2_repack_q8_env()
+                            && rows
+                                .div_ceil(16)
+                                .checked_mul(cols / 32)
+                                .and_then(|v| v.checked_mul(68))
+                                .is_some_and(|v| v <= i32::MAX as usize);
+                        #[cfg(not(target_os = "linux"))]
+                        let repack_ok = false;
+                        #[cfg(target_os = "linux")]
+                        if repack_ok {
+                            let rep = repack_q8_0_nax_tile_par(&q8, cols, rows)?;
+                            let t =
+                                Tensor::from_bytes(ctx, &rep, &[rep.len()], DType::I8)?;
+                            QWeight::new_repacked_q8_0(t, cols, rows)?
+                        } else {
+                            QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = repack_ok;
+                            QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+                        }
                     }
                     _ => QWeight::from_bytes(ctx, &raw, GgmlType::Bf16, cols, rows)?,
                 }
@@ -1442,7 +1506,7 @@ impl DFlash2Weights {
         let k_tmp = prefix_rows(&sc.ctx_k, max_rows)?;
         let v_tmp = prefix_rows(&sc.ctx_v, max_rows)?;
 
-        project_mat(ctx, pass, &aux_rows, &self.fc, &ctx_h, dequant)?;
+        dflash2_project_sets(ctx, pass, &aux_rows, &[(&self.fc, &ctx_h)], dequant)?;
         pass.level_barrier(&[&ctx_h])?;
         rmsnorm_bf16(
             ctx,
@@ -1480,7 +1544,7 @@ impl DFlash2Weights {
             Ok(())
         };
         let n_layers = self.layers.len();
-        if max_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+        if max_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT
             && max_rows * n_layers <= sc.mat_cap
         {
             let mut k_slices = Vec::with_capacity(n_layers);
@@ -1490,7 +1554,7 @@ impl DFlash2Weights {
                 k_slices.push(sc.ctx_k.view(l * layer_elems, &[max_rows, kv_w])?);
                 v_slices.push(sc.ctx_v.view(l * layer_elems, &[max_rows, kv_w])?);
             }
-            // Pair layers into 4-set GEMVs (reading `ctx_h` once per pair and
+            // Pair layers into 4-set GEMMs/GEMVs (reading `ctx_h` once per pair and
             // saturating all GPU cores) with zero barriers between projections.
             let mut l = 0;
             while l < n_layers {
@@ -1501,71 +1565,84 @@ impl DFlash2Weights {
                         (&self.layers[l + 1].k_proj, &k_slices[l + 1]),
                         (&self.layers[l + 1].v_proj, &v_slices[l + 1]),
                     ];
-                    if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
-                        for idx in [l, l + 1] {
-                            let s2 = [
-                                (&self.layers[idx].k_proj, &k_slices[idx]),
-                                (&self.layers[idx].v_proj, &v_slices[idx]),
-                            ];
-                            if !gguf_project_sets(ctx, pass, &ctx_h, &s2)? {
-                                project_mat(
-                                    ctx,
-                                    pass,
-                                    &ctx_h,
-                                    &self.layers[idx].k_proj,
-                                    &k_slices[idx],
-                                    dequant,
-                                )?;
-                                project_mat(
-                                    ctx,
-                                    pass,
-                                    &ctx_h,
-                                    &self.layers[idx].v_proj,
-                                    &v_slices[idx],
-                                    dequant,
-                                )?;
-                            }
-                        }
-                    }
+                    dflash2_project_sets(ctx, pass, &ctx_h, &sets, dequant)?;
                     l += 2;
                 } else {
                     let s2 = [
                         (&self.layers[l].k_proj, &k_slices[l]),
                         (&self.layers[l].v_proj, &v_slices[l]),
                     ];
-                    if !gguf_project_sets(ctx, pass, &ctx_h, &s2)? {
-                        project_mat(
-                            ctx,
-                            pass,
-                            &ctx_h,
-                            &self.layers[l].k_proj,
-                            &k_slices[l],
-                            dequant,
-                        )?;
-                        project_mat(
-                            ctx,
-                            pass,
-                            &ctx_h,
-                            &self.layers[l].v_proj,
-                            &v_slices[l],
-                            dequant,
-                        )?;
-                    }
+                    dflash2_project_sets(ctx, pass, &ctx_h, &s2, dequant)?;
                     l += 1;
                 }
             }
             pass.level_barrier(&[&sc.ctx_k, &sc.ctx_v])?;
-            for l in 0..n_layers {
-                scatter(l, &k_slices[l], &v_slices[l])?;
+            if run_len == max_rows && n_layers > 1 {
+                let (state, pos, delta) = at(0)?;
+                let mut l0 = 0;
+                while l0 < n_layers {
+                    let ring_slots = state.layer_ring_slots[l0];
+                    let mut l1 = l0 + 1;
+                    while l1 < n_layers
+                        && l1 - l0 < 5
+                        && state.layer_ring_slots[l1] == ring_slots
+                    {
+                        l1 += 1;
+                    }
+                    let count = l1 - l0;
+                    if count > 1
+                        && sc.ctx_k.binding().1.is_multiple_of(4)
+                        && sc.ctx_v.binding().1.is_multiple_of(4)
+                        && (l0..l1).all(|idx| {
+                            state.k_rings[idx].binding().1.is_multiple_of(4)
+                                && state.v_rings[idx].binding().1.is_multiple_of(4)
+                        })
+                    {
+                        let layer_refs: Vec<(&Tensor, &Tensor, &Tensor)> = (l0..l1)
+                            .map(|idx| {
+                                (
+                                    &self.layers[idx].k_norm,
+                                    &state.k_rings[idx],
+                                    &state.v_rings[idx],
+                                )
+                            })
+                            .collect();
+                        let k_grp =
+                            sc.ctx_k.view(l0 * layer_elems, &[count * layer_elems])?;
+                        let v_grp =
+                            sc.ctx_v.view(l0 * layer_elems, &[count * layer_elems])?;
+                        kd::kv_scatter_ring_multi_bf16(
+                            ctx,
+                            pass,
+                            &k_grp,
+                            &v_grp,
+                            &layer_refs,
+                            max_rows,
+                            valid_rows,
+                            pos,
+                            delta,
+                            cfg.num_key_value_heads,
+                            ring_slots,
+                            cfg.rms_norm_eps,
+                            cfg.rope_theta,
+                        )?;
+                    } else {
+                        for idx in l0..l1 {
+                            scatter(idx, &k_slices[idx], &v_slices[idx])?;
+                        }
+                    }
+                    l0 = l1;
+                }
+            } else {
+                for l in 0..n_layers {
+                    scatter(l, &k_slices[l], &v_slices[l])?;
+                }
             }
             pass.level_barrier(&[])?;
         } else {
             for (l, layer) in self.layers.iter().enumerate() {
                 let sets = [(&layer.k_proj, &k_tmp), (&layer.v_proj, &v_tmp)];
-                if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
-                    project_mat(ctx, pass, &ctx_h, &layer.k_proj, &k_tmp, dequant)?;
-                    project_mat(ctx, pass, &ctx_h, &layer.v_proj, &v_tmp, dequant)?;
-                }
+                dflash2_project_sets(ctx, pass, &ctx_h, &sets, dequant)?;
                 pass.level_barrier(&[&k_tmp, &v_tmp])?;
                 scatter(l, &k_tmp, &v_tmp)?;
                 pass.level_barrier(&[])?;
@@ -2245,7 +2322,13 @@ impl DFlash2Weights {
         let cfg = &self.config;
         let h_proj_opt = if let Some(sel) = &self.selector {
             let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
-            project_mat(ctx, pass, pred_hs, &sel.hidden_projection, &h_proj, dequant)?;
+            dflash2_project_sets(
+                ctx,
+                pass,
+                pred_hs,
+                &[(&sel.hidden_projection, &h_proj)],
+                dequant,
+            )?;
             pass.level_barrier(&[pred_logits, &h_proj])?;
             Some(h_proj)
         } else {
@@ -2332,7 +2415,13 @@ impl DFlash2Weights {
         let cfg = &self.config;
         let h_proj_opt = if let Some(sel) = &self.selector {
             let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
-            project_mat(ctx, pass, pred_hs, &sel.hidden_projection, &h_proj, dequant)?;
+            dflash2_project_sets(
+                ctx,
+                pass,
+                pred_hs,
+                &[(&sel.hidden_projection, &h_proj)],
+                dequant,
+            )?;
             pass.level_barrier(&[pred_logits, &h_proj])?;
             Some(h_proj)
         } else {
@@ -2980,7 +3069,12 @@ impl DFlash2Scratch {
             v: Tensor::zeros(ctx, &[batch_b, kv_w], bf)?,
             attn_partial: Tensor::zeros(
                 ctx,
-                &[b, cfg.num_attention_heads, kd::ATTN_SPLIT_CHUNKS, 130],
+                &[
+                    b,
+                    cfg.num_attention_heads,
+                    kd::ATTN_SPLIT_CHUNKS,
+                    kd::ATTN_PARTIAL_STRIDE,
+                ],
                 DType::F32,
             )?,
             attn_out: Tensor::zeros(ctx, &[batch_b, q_w], bf)?,
