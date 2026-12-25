@@ -1,0 +1,203 @@
+#version 460
+// Shared runtime LoRA side-branch kernels:
+//   y[m, y_col_off + n] += scale * sum_j (sum_k x[m, k] * A[j, k]) * B[n, j]
+//
+// Two-step low-rank path keeps quantized base weights untouched and adds zero
+// cost when `--lora` is omitted. Every kernel uses 64-bit row offsets and
+// position-invariant per-row reductions so decode (M = 1), verify (M = 2..16),
+// and prefill (M > 16) agree bit-for-bit per row.
+#include "common.glsl"
+
+// Step 1 (BF16 input): H[m, j] = sum_{k=0..K-1} X_bf16[x_row_off + m, k] * A_bf16[j, k].
+// Dispatch: Grid::Threadgroups { groups: (r, m_chunk, 1), threadgroup: (32, 1, 1) }.
+#ifdef KERNEL_lora_proj_a_bf16
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint m_chunk = arg_u32_ro(3);
+    uint k = arg_u32_ro(4);
+    uint r = arg_u32_ro(5);
+    uint x_row_stride = arg_u32_ro(6);
+    uint x_row_off = arg_u32_ro(7);
+    if (j >= r || m >= m_chunk) return;
+
+    uint64_t x_base = arg(0);
+    uint64_t a_base = arg(1);
+    uint64_t x_row = x_base + 2ul * uint64_t(x_row_off + m) * uint64_t(x_row_stride);
+    uint64_t a_row = a_base + 2ul * uint64_t(j) * uint64_t(k);
+
+    float acc = 0.0;
+    if ((x_row_stride & 7u) == 0u
+        && (k & 7u) == 0u
+        && ((x_base | a_base) & 15ul) == 0ul)
+    {
+        uint k8 = k >> 3u;
+        U32x4RO xb = U32x4RO(x_row);
+        U32x4RO ab = U32x4RO(a_row);
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 xv = xb.v[i];
+            uvec4 av = ab.v[i];
+            vec4 x0 = uintBitsToFloat(uvec4(
+                xv.x << 16u, xv.x & 0xffff0000u, xv.y << 16u, xv.y & 0xffff0000u));
+            vec4 a0 = uintBitsToFloat(uvec4(
+                av.x << 16u, av.x & 0xffff0000u, av.y << 16u, av.y & 0xffff0000u));
+            vec4 x1 = uintBitsToFloat(uvec4(
+                xv.z << 16u, xv.z & 0xffff0000u, xv.w << 16u, xv.w & 0xffff0000u));
+            vec4 a1 = uintBitsToFloat(uvec4(
+                av.z << 16u, av.z & 0xffff0000u, av.w << 16u, av.w & 0xffff0000u));
+            acc = fma(x0.x, a0.x, acc);
+            acc = fma(x0.y, a0.y, acc);
+            acc = fma(x0.z, a0.z, acc);
+            acc = fma(x0.w, a0.w, acc);
+            acc = fma(x1.x, a1.x, acc);
+            acc = fma(x1.y, a1.y, acc);
+            acc = fma(x1.z, a1.z, acc);
+            acc = fma(x1.w, a1.w, acc);
+        }
+    } else {
+        U16 xb = U16(x_row);
+        U16 ab = U16(a_row);
+        for (uint i = lane; i < k; i += 32u) {
+            acc = fma(bf16_value(xb.v[i]), bf16_value(ab.v[i]), acc);
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        uint64_t h_row = arg(2) + 4ul * uint64_t(m) * uint64_t(r);
+        F32(h_row).v[j] = acc;
+    }
+}
+#endif
+
+// Step 1 (F32 input): H[m, j] = sum_{k=0..K-1} X_f32[x_row_off + m, k] * A_bf16[j, k].
+// Dispatch: Grid::Threadgroups { groups: (r, m_chunk, 1), threadgroup: (32, 1, 1) }.
+#ifdef KERNEL_lora_proj_a_f32
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+
+    uint m_chunk = arg_u32_ro(3);
+    uint k = arg_u32_ro(4);
+    uint r = arg_u32_ro(5);
+    uint x_row_stride = arg_u32_ro(6);
+    uint x_row_off = arg_u32_ro(7);
+    if (j >= r || m >= m_chunk) return;
+
+    uint64_t x_base = arg(0);
+    uint64_t a_base = arg(1);
+    uint64_t x_row = x_base + 4ul * uint64_t(x_row_off + m) * uint64_t(x_row_stride);
+    uint64_t a_row = a_base + 2ul * uint64_t(j) * uint64_t(k);
+
+    float acc = 0.0;
+    if ((x_row_stride & 3u) == 0u
+        && (k & 3u) == 0u
+        && (x_base & 15ul) == 0ul
+        && (a_base & 3ul) == 0ul)
+    {
+        uint k4 = k >> 2u;
+        F32x4 xb = F32x4(x_row);
+        U32x2RO ab = U32x2RO(a_row);
+        for (uint i = lane; i < k4; i += 32u) {
+            vec4 xv = xb.v[i];
+            uvec2 av = ab.v[i];
+            vec4 a4 = uintBitsToFloat(uvec4(
+                av.x << 16u, av.x & 0xffff0000u, av.y << 16u, av.y & 0xffff0000u));
+            acc = fma(xv.x, a4.x, acc);
+            acc = fma(xv.y, a4.y, acc);
+            acc = fma(xv.z, a4.z, acc);
+            acc = fma(xv.w, a4.w, acc);
+        }
+    } else {
+        F32RO xb = F32RO(x_row);
+        U16 ab = U16(a_row);
+        for (uint i = lane; i < k; i += 32u) {
+            acc = fma(xb.v[i], bf16_value(ab.v[i]), acc);
+        }
+    }
+
+    acc = subgroupAdd(acc);
+    if (lane == 0u) {
+        uint64_t h_row = arg(2) + 4ul * uint64_t(m) * uint64_t(r);
+        F32(h_row).v[j] = acc;
+    }
+}
+#endif
+
+// Step 2 (BF16 or F32 output):
+//   Y[y_row_off + m, y_col_off + col] += scale * sum_{j=0..r-1} H[m, j] * B_bf16[col, j].
+// When delta == 0.0 (e.g. zero-initialized B), Y is left untouched so zero-LoRA
+// is bit-identical to the base projection.
+// Dispatch: Grid::Threadgroups { groups: (n.div_ceil(256), m_chunk, 1), threadgroup: (256, 1, 1) }.
+#if defined(KERNEL_lora_proj_b_add_bf16) || defined(KERNEL_lora_proj_b_add_f32)
+shared float sh_h[1024];
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 256u + tid;
+
+    uint m_chunk = arg_u32_ro(3);
+    uint n = arg_u32_ro(4);
+    uint r = arg_u32_ro(5);
+    float scale = arg_f32_ro(6);
+    uint y_col_off = arg_u32_ro(7);
+    uint y_row_stride = arg_u32_ro(8);
+    uint y_row_off = arg_u32_ro(9);
+
+    uint64_t h_row = arg(0) + 4ul * uint64_t(m) * uint64_t(r);
+    uint sh_lim = min(r, 1024u);
+    if (m < m_chunk) {
+        F32RO hr = F32RO(h_row);
+        for (uint j = tid; j < sh_lim; j += 256u) {
+            sh_h[j] = hr.v[j];
+        }
+    }
+    barrier();
+    if (m >= m_chunk || col >= n) return;
+
+    uint64_t b_base = arg(1);
+    uint64_t b_row = b_base + 2ul * uint64_t(col) * uint64_t(r);
+    float acc = 0.0;
+    if ((r & 3u) == 0u && (b_base & 3ul) == 0ul && r <= 1024u) {
+        U32x2RO br = U32x2RO(b_row);
+        for (uint j = 0u; j < r; j += 4u) {
+            uvec2 bp = br.v[j >> 2u];
+            vec4 b4 = uintBitsToFloat(uvec4(
+                bp.x << 16u, bp.x & 0xffff0000u, bp.y << 16u, bp.y & 0xffff0000u));
+            acc = fma(sh_h[j], b4.x, acc);
+            acc = fma(sh_h[j + 1u], b4.y, acc);
+            acc = fma(sh_h[j + 2u], b4.z, acc);
+            acc = fma(sh_h[j + 3u], b4.w, acc);
+        }
+    } else {
+        U16 br = U16(b_row);
+        for (uint j = 0u; j < sh_lim; ++j) {
+            acc = fma(sh_h[j], bf16_value(br.v[j]), acc);
+        }
+        if (r > sh_lim) {
+            F32RO hr = F32RO(h_row);
+            for (uint j = sh_lim; j < r; ++j) {
+                acc = fma(hr.v[j], bf16_value(br.v[j]), acc);
+            }
+        }
+    }
+
+    float delta = scale * acc;
+    if (delta != 0.0) {
+        uint idx = y_col_off + col;
+#ifdef KERNEL_lora_proj_b_add_bf16
+        uint64_t y_row = arg(2) + 2ul * uint64_t(y_row_off + m) * uint64_t(y_row_stride);
+        U16 yr = U16(y_row);
+        yr.v[idx] = bf16_bits(bf16_value(yr.v[idx]) + delta);
+#else
+        uint64_t y_row = arg(2) + 4ul * uint64_t(y_row_off + m) * uint64_t(y_row_stride);
+        F32 yr = F32(y_row);
+        yr.v[idx] = yr.v[idx] + delta;
+#endif
+    }
+}
+#endif

@@ -2084,7 +2084,7 @@ fn dispatch_gguf_gemv_grouped(
             qwen_gguf::gemv_sets(ctx, pass, x, &group, m, w0.cols, None)?;
         }
     }
-    Ok(())
+    crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2227,21 +2227,21 @@ fn dispatch_qweight(
         dequant_scratch.byte_len(),
         f32_gemm_scratch.numel(),
     );
-    match route {
+    let chosen = match route {
         Some(GgufRoute::Gemv) => {
             qwen_gguf::gemv(ctx, pass, q, x, y, m)?;
-            Ok(GgufRoute::Gemv)
+            GgufRoute::Gemv
         }
         Some(GgufRoute::Glm53Bx) => {
             glm53::gemm_bx(ctx, pass, q, x, y, m)?;
-            Ok(GgufRoute::Glm53Bx)
+            GgufRoute::Glm53Bx
         }
         Some(GgufRoute::Glm53BxToBf16) => {
             let tmp = f32_gemm_scratch.view(0, &[m * q.rows])?;
             glm53::gemm_bx(ctx, pass, q, x, &tmp, m)?;
             pass.level_barrier(&[&tmp])?;
             elementwise::cast_f32_to_bf16(ctx, pass, &tmp, y)?;
-            Ok(GgufRoute::Glm53BxToBf16)
+            GgufRoute::Glm53BxToBf16
         }
         #[cfg(target_os = "linux")]
         Some(GgufRoute::I8Q4k) => {
@@ -2253,7 +2253,7 @@ fn dispatch_qweight(
                 &[(std::slice::from_ref(q), y)],
                 dequant_scratch,
             )?;
-            Ok(GgufRoute::I8Q4k)
+            GgufRoute::I8Q4k
         }
         #[cfg(target_os = "linux")]
         Some(GgufRoute::I8Q8_0) => {
@@ -2265,7 +2265,7 @@ fn dispatch_qweight(
                 &[(std::slice::from_ref(q), y)],
                 dequant_scratch,
             )?;
-            Ok(GgufRoute::I8Q8_0)
+            GgufRoute::I8Q8_0
         }
         Some(GgufRoute::DequantBf16Gemm) => {
             let x2 = x.view(0, &[m, q.cols])?;
@@ -2273,16 +2273,16 @@ fn dispatch_qweight(
             qwen_gguf::dequant_bf16(ctx, pass, q, &staged)?;
             pass.level_barrier(&[&staged])?;
             gemm::gemm_bf16_nt_prefill(ctx, pass, &x2, &staged, y)?;
-            Ok(GgufRoute::DequantBf16Gemm)
+            GgufRoute::DequantBf16Gemm
         }
         Some(GgufRoute::Sgemm) => {
             qwen_gguf::sgemm_part(ctx, pass, x, q, y, m, q.cols, q.rows, 0)?;
-            Ok(GgufRoute::Sgemm)
+            GgufRoute::Sgemm
         }
         Some(GgufRoute::Bf16Gemm) => {
             let x2 = x.view(0, &[m, q.cols])?;
             gemm::gemm_bf16_nt_raw(ctx, pass, &x2, q, y)?;
-            Ok(GgufRoute::Bf16Gemm)
+            GgufRoute::Bf16Gemm
         }
         None => bail!(
             "no GPU route for GGUF {:?} [{}, {}] m={m} out={:?}",
@@ -2291,7 +2291,11 @@ fn dispatch_qweight(
             q.cols,
             y.dtype()
         ),
+    };
+    if let Some(ref lora) = q.lora {
+        crate::lora::apply_lora_single(ctx, pass, lora, x, y, m, q.cols, q.rows)?;
     }
+    Ok(chosen)
 }
 
 /// Returns true when [`dispatch_linear`] encodes GPU kernels into `pass`
@@ -2365,6 +2369,9 @@ fn dispatch_linear_host(
                 y_f[t * total_out + row_off + r] = acc;
             }
         }
+        if let Some(ref lora) = q.lora {
+            crate::lora::apply_lora_host(lora, &x_f, &mut y_f, m, k, row_off, total_out)?;
+        }
         row_off += q.rows;
     }
     if y.dtype() == DType::F32 {
@@ -2372,6 +2379,75 @@ fn dispatch_linear_host(
     } else {
         let y_bf: Vec<bf16> = y_f.into_iter().map(bf16::from_f32).collect();
         y.write_bytes(bytemuck::cast_slice(&y_bf))
+    }
+}
+
+fn dispatch_linear_affine_base(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qw: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+    dequant_scratch: &Tensor,
+) -> Result<()> {
+    if m == 1 {
+        quant::gemv_quant(ctx, pass, qw, x, y)
+    } else if m <= skinny::DENSE_SMALLM_THRESHOLD {
+        let x2 = x.view(0, &[m, qw.in_features()])?;
+        #[cfg(target_os = "linux")]
+        match qw.mode() {
+            QuantMode::Mxfp8 => {
+                return mlx_ext::mlx_gemv_mxfp8(
+                    ctx,
+                    pass,
+                    &qw.codes,
+                    &qw.scales,
+                    qw.in_features(),
+                    qw.out_features(),
+                    &x2,
+                    y,
+                );
+            }
+            QuantMode::Affine if matches!(qw.bits, 2 | 3 | 5 | 6) => {
+                return mlx_ext::mlx_gemv_ext(
+                    ctx,
+                    pass,
+                    &qw.codes,
+                    &qw.scales,
+                    &qw.biases,
+                    qw.bits,
+                    qw.group_size,
+                    qw.in_features(),
+                    qw.out_features(),
+                    &x2,
+                    y,
+                );
+            }
+            _ => {}
+        }
+        match qw.bits {
+            4 if qw.mode() == QuantMode::Affine => {
+                skinny::gemm_skinny_q4_nt(ctx, pass, &x2, qw, y)
+            }
+            8 if qw.mode() == QuantMode::Affine => {
+                skinny::gemm_skinny_q8_nt(ctx, pass, &x2, qw, y)
+            }
+            other => bail!("unsupported quantized linear {:?} {other}-bit", qw.mode()),
+        }
+    } else {
+        let x2 = x.view(0, &[m, qw.in_features()])?;
+        #[cfg(target_os = "linux")]
+        if m >= 128
+            && qw.out_features() >= 512
+            && quant::affine_i8_dense_enabled(ctx)
+            && quant::affine_i8_dense_takes(&x2, qw, y)
+            && quant::i8_b_qs_scratch_bytes(m, qw.in_features())
+                .is_some_and(|need| dequant_scratch.byte_len() >= need)
+        {
+            return quant::gemm_quant_i8_nt(ctx, pass, &x2, qw, y, dequant_scratch);
+        }
+        quant::gemm_quant_bf16_nt(ctx, pass, &x2, qw, y, dequant_scratch)
     }
 }
 
@@ -2388,74 +2464,20 @@ fn dispatch_linear(
 ) -> Result<()> {
     match w {
         LinearWeights::Affine(qw) => {
-            if m == 1 {
-                quant::gemv_quant(ctx, pass, qw, x, y)
-            } else if m <= skinny::DENSE_SMALLM_THRESHOLD {
-                let x2 = x.view(0, &[m, qw.in_features()])?;
-                #[cfg(target_os = "linux")]
-                match qw.mode() {
-                    QuantMode::Mxfp8 => {
-                        return mlx_ext::mlx_gemv_mxfp8(
-                            ctx,
-                            pass,
-                            &qw.codes,
-                            &qw.scales,
-                            qw.in_features(),
-                            qw.out_features(),
-                            &x2,
-                            y,
-                        );
-                    }
-                    QuantMode::Affine if matches!(qw.bits, 2 | 3 | 5 | 6) => {
-                        return mlx_ext::mlx_gemv_ext(
-                            ctx,
-                            pass,
-                            &qw.codes,
-                            &qw.scales,
-                            &qw.biases,
-                            qw.bits,
-                            qw.group_size,
-                            qw.in_features(),
-                            qw.out_features(),
-                            &x2,
-                            y,
-                        );
-                    }
-                    _ => {}
-                }
-                match qw.bits {
-                    4 if qw.mode() == QuantMode::Affine => {
-                        skinny::gemm_skinny_q4_nt(ctx, pass, &x2, qw, y)
-                    }
-                    8 if qw.mode() == QuantMode::Affine => {
-                        skinny::gemm_skinny_q8_nt(ctx, pass, &x2, qw, y)
-                    }
-                    other => bail!(
-                        "unsupported quantized linear {:?} {other}-bit",
-                        qw.mode()
-                    ),
-                }
-            } else {
-                let x2 = x.view(0, &[m, qw.in_features()])?;
-                #[cfg(target_os = "linux")]
-                if m >= 128
-                    && qw.out_features() >= 512
-                    && quant::affine_i8_dense_enabled(ctx)
-                    && quant::affine_i8_dense_takes(&x2, qw, y)
-                    && quant::i8_b_qs_scratch_bytes(m, qw.in_features())
-                        .is_some_and(|need| dequant_scratch.byte_len() >= need)
-                {
-                    return quant::gemm_quant_i8_nt(
-                        ctx,
-                        pass,
-                        &x2,
-                        qw,
-                        y,
-                        dequant_scratch,
-                    );
-                }
-                quant::gemm_quant_bf16_nt(ctx, pass, &x2, qw, y, dequant_scratch)
+            dispatch_linear_affine_base(ctx, pass, qw, x, y, m, dequant_scratch)?;
+            if let Some(ref lora) = qw.lora {
+                crate::lora::apply_lora_single(
+                    ctx,
+                    pass,
+                    lora,
+                    x,
+                    y,
+                    m,
+                    qw.in_features(),
+                    qw.out_features(),
+                )?;
             }
+            Ok(())
         }
         LinearWeights::Gguf(gw) => {
             if gw.parts.len() == 1
@@ -2577,6 +2599,9 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
                         &q4k_sets,
                         &exec.dequant_scratch,
                     )?;
+                    let lora_pairs: Vec<(&QWeight, &Tensor)> =
+                        q4k_sets.iter().map(|&(parts, dst)| (&parts[0], dst)).collect();
+                    crate::lora::apply_lora_qweight_sets(ctx, p, &lora_pairs, inp, m)?;
                     if !q8_sets.is_empty() || !other_parts.is_empty() {
                         p.level_barrier(&[&exec.dequant_scratch])?;
                     }
@@ -2589,6 +2614,9 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
                         &q8_sets,
                         &exec.dequant_scratch,
                     )?;
+                    let lora_pairs: Vec<(&QWeight, &Tensor)> =
+                        q8_sets.iter().map(|&(parts, dst)| (&parts[0], dst)).collect();
+                    crate::lora::apply_lora_qweight_sets(ctx, p, &lora_pairs, inp, m)?;
                     if !other_parts.is_empty() {
                         p.level_barrier(&[&exec.dequant_scratch])?;
                     }
@@ -2653,6 +2681,9 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
             for (tmp, dst) in tmps.iter().zip(out_tensors) {
                 elementwise::cast_f32_to_bf16(ctx, p, tmp, dst)?;
             }
+            let lora_pairs: Vec<(&QWeight, &Tensor)> =
+                gw.parts.iter().zip(out_tensors).collect();
+            crate::lora::apply_lora_qweight_sets(ctx, p, &lora_pairs, inp, m)?;
             true
         } else {
             false

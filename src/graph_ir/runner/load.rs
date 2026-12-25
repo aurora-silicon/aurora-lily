@@ -124,6 +124,16 @@ impl LoadedGraph {
         Self::load_inner(ctx, ckpt, spec, &GraphLoadOptions::default(), false)
     }
 
+    /// Loads all weights described by `spec` from `ckpt` onto `ctx` honoring `options`.
+    pub(crate) fn load_with_options(
+        ctx: &MetalContext,
+        ckpt: Checkpoint,
+        spec: &ModelGraphSpec,
+        options: &GraphLoadOptions,
+    ) -> Result<Self> {
+        Self::load_inner(ctx, ckpt, spec, options, false)
+    }
+
     /// Optimizes and loads a Qwen3.5/3.6 (or general safetensors/MLX)
     /// checkpoint directory described by `spec` with strict tensor coverage
     /// and optional DFlash2 speculative drafter configuration.
@@ -154,6 +164,11 @@ impl LoadedGraph {
         } else {
             Vec::new()
         };
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
         let loader = Loader::new(
             ctx,
             ckpt,
@@ -161,7 +176,8 @@ impl LoadedGraph {
             &skip_refs,
             Box::new(|_| 4),
         )
-        .with_inferred_bits();
+        .with_inferred_bits()
+        .with_lora(lora_set.clone());
         #[cfg(target_os = "linux")]
         let loader = loader.with_native_ext_bits();
 
@@ -883,7 +899,7 @@ impl LoadedGraph {
             .names()
             .filter_map(|n| loader.checkpoint().meta(n).map(|m| m.shard()))
             .collect();
-        let checkpoint_id = if shards.is_empty() {
+        let mut checkpoint_id = if shards.is_empty() {
             compute_checkpoint_id(&spec.name, spec.dims.num_layers as u64, 0)
         } else {
             shards_checkpoint_id(&shards, &spec.name)
@@ -891,6 +907,10 @@ impl LoadedGraph {
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
         drop(loader);
+        if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            checkpoint_id = format!("{checkpoint_id};lora={}", lora.identity());
+        }
         let cached_states = crate::kernels::state_codec::CachedStates::from_env()?
             .unwrap_or(options.cached_states);
         let constrained_memory = options.memory_limit.is_some();
@@ -1531,9 +1551,15 @@ impl LoadedGraph {
         options: &GraphLoadOptions,
     ) -> Result<Self> {
         Self::ensure_generic_runner_supported(spec)?;
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
         let draft_prefix = format!("blk.{}.", spec.dims.num_layers);
         let mapped =
-            gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?;
+            gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?
+                .with_lora(lora_set.clone());
         let h = spec.dims.hidden_size;
         let vocab = spec.dims.vocab_size;
         let mut max_dequant_elems = h * h;
@@ -1847,51 +1873,78 @@ impl LoadedGraph {
                             *conv_kernel,
                             *tiled_key_heads,
                         );
-                        let qkv = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(qkv_weight, layer_idx),
-                                qkv_dim,
-                                h,
-                            )?],
-                        });
-                        let gate = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(gate_weight, layer_idx),
-                                v_dim,
-                                h,
-                            )?],
-                        });
-                        let alpha = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(alpha_weight, layer_idx),
-                                *v_heads,
-                                h,
-                            )?],
-                        });
-                        let beta = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(beta_weight, layer_idx),
-                                *v_heads,
-                                h,
-                            )?],
-                        });
-                        let out = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(out_weight, layer_idx),
-                                h,
-                                v_dim,
-                            )?],
-                        });
+                        let mut qkv_q = load_gguf_qweight(
+                            gguf,
+                            &mapped,
+                            &expand_layer_template(qkv_weight, layer_idx),
+                            qkv_dim,
+                            h,
+                        )?;
+                        let mut gate_q = load_gguf_qweight(
+                            gguf,
+                            &mapped,
+                            &expand_layer_template(gate_weight, layer_idx),
+                            v_dim,
+                            h,
+                        )?;
+                        let mut alpha_q = load_gguf_qweight(
+                            gguf,
+                            &mapped,
+                            &expand_layer_template(alpha_weight, layer_idx),
+                            *v_heads,
+                            h,
+                        )?;
+                        let mut beta_q = load_gguf_qweight(
+                            gguf,
+                            &mapped,
+                            &expand_layer_template(beta_weight, layer_idx),
+                            *v_heads,
+                            h,
+                        )?;
+                        let mut out_q = load_gguf_qweight(
+                            gguf,
+                            &mapped,
+                            &expand_layer_template(out_weight, layer_idx),
+                            h,
+                            v_dim,
+                        )?;
+                        if *tiled_key_heads && *v_heads != *k_heads {
+                            let kd = *k_heads * *head_dim;
+                            if let Some(ref l) = qkv_q.lora {
+                                qkv_q.lora = Some(l.permute_gdn_out_rows(
+                                    ctx,
+                                    2 * kd,
+                                    *k_heads,
+                                    *v_heads,
+                                    *head_dim,
+                                )?);
+                            }
+                            if let Some(ref l) = gate_q.lora {
+                                gate_q.lora = Some(l.permute_gdn_out_rows(
+                                    ctx, 0, *k_heads, *v_heads, *head_dim,
+                                )?);
+                            }
+                            if let Some(ref l) = alpha_q.lora {
+                                alpha_q.lora = Some(l.permute_gdn_out_rows(
+                                    ctx, 0, *k_heads, *v_heads, 1,
+                                )?);
+                            }
+                            if let Some(ref l) = beta_q.lora {
+                                beta_q.lora = Some(l.permute_gdn_out_rows(
+                                    ctx, 0, *k_heads, *v_heads, 1,
+                                )?);
+                            }
+                            if let Some(ref l) = out_q.lora {
+                                out_q.lora = Some(l.permute_gdn_in_cols(
+                                    ctx, *k_heads, *v_heads, *head_dim,
+                                )?);
+                            }
+                        }
+                        let qkv = LinearWeights::Gguf(GgufLinear { parts: vec![qkv_q] });
+                        let gate = LinearWeights::Gguf(GgufLinear { parts: vec![gate_q] });
+                        let alpha = LinearWeights::Gguf(GgufLinear { parts: vec![alpha_q] });
+                        let beta = LinearWeights::Gguf(GgufLinear { parts: vec![beta_q] });
+                        let out = LinearWeights::Gguf(GgufLinear { parts: vec![out_q] });
                         max_linear_k = max_linear_k.max(v_dim);
                         max_out_features = max_out_features
                             .max(qkv_dim)
@@ -2115,6 +2168,7 @@ impl LoadedGraph {
         let act_slots = collect_act_slots(spec, &layers);
         #[cfg(target_os = "linux")]
         let (ane_ffn, ane_gpu_ffn, ane_attn_norms) = if options.enable_ane
+            && options.lora.is_none()
             && spec.arch_family == "qwen35"
             && !has_moe
             && !ctx.matrix_units()
@@ -2275,6 +2329,10 @@ impl LoadedGraph {
         let ane_chunk_m = ane_ffn.as_ref().map(|a| a.chunk_m);
         #[cfg(not(target_os = "linux"))]
         let ane_chunk_m: Option<usize> = None;
+        if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            checkpoint_id = format!("{checkpoint_id};lora={}", lora.identity());
+        }
         let cached_states = crate::kernels::state_codec::CachedStates::from_env()?
             .unwrap_or(options.cached_states);
         let constrained_memory = options.memory_limit.is_some();
@@ -3274,7 +3332,8 @@ fn load_linear_f32_or_affine(
     );
     let vals = load_f32_vec(loader, &w_name)?;
     let t = Tensor::from_f32(ctx, &vals, &[out_rows, in_cols])?;
-    let q = QWeight::new(t, GgmlType::F32, in_cols, out_rows)?;
+    let mut q = QWeight::new(t, GgmlType::F32, in_cols, out_rows)?;
+    q.lora = loader.match_lora(&[(base, out_rows)], in_cols)?;
     Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
 }
 
@@ -3325,7 +3384,8 @@ fn load_linear_any(
                 out_rows * in_cols * 4
             );
             let t = Tensor::from_bytes(ctx, &raw, &[out_rows, in_cols], DType::F32)?;
-            let q = QWeight::new(t, GgmlType::F32, in_cols, out_rows)?;
+            let mut q = QWeight::new(t, GgmlType::F32, in_cols, out_rows)?;
+            q.lora = loader.match_lora(&[(bases[0], out_rows)], in_cols)?;
             return Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }));
         }
         if meta.shape.len() > 2
@@ -3338,7 +3398,8 @@ fn load_linear_any(
                 "{w_name}: [{rows}, {cols}] != expected [{out_rows}, {in_cols}]"
             );
             let t = loader.tensor_bf16(&w_name)?.view(0, &[out_rows, in_cols])?;
-            let q = QWeight::new(t, GgmlType::Bf16, in_cols, out_rows)?;
+            let mut q = QWeight::new(t, GgmlType::Bf16, in_cols, out_rows)?;
+            q.lora = loader.match_lora(&[(bases[0], out_rows)], in_cols)?;
             return Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }));
         }
         return loader.linear_bf16(bases[0], out_rows, in_cols);
@@ -3346,6 +3407,7 @@ fn load_linear_any(
     // Concatenate multiple raw BF16/F16 matrices along the row dimension (converting F16 -> BF16).
     let buf = ctx.new_buffer(out_rows * in_cols * DType::BF16.size())?;
     let mut offset = 0usize;
+    let mut lora_parts: Vec<(&str, usize)> = Vec::with_capacity(bases.len());
     for base in bases {
         let w_name = format!("{base}.weight");
         let meta = loader
@@ -3359,6 +3421,8 @@ fn load_linear_any(
         );
         let is_f16 = meta.dtype == SafetensorsDType::F16;
         let len = meta.byte_len();
+        let part_rows: usize = meta.shape[..meta.shape.len() - 1].iter().product();
+        lora_parts.push((base, part_rows));
         loader.mark_consumed(&w_name);
         loader.checkpoint().read_with(&w_name, |m| {
             let start = offset;
@@ -3384,7 +3448,8 @@ fn load_linear_any(
     }
     ensure!(offset == out_rows * in_cols * 2, "fused BF16 byte count mismatch");
     let t = Tensor::from_buffer(buf, &[out_rows, in_cols], DType::BF16)?;
-    let q = QWeight::new(t, GgmlType::Bf16, in_cols, out_rows)?;
+    let mut q = QWeight::new(t, GgmlType::Bf16, in_cols, out_rows)?;
+    q.lora = loader.match_lora(&lora_parts, in_cols)?;
     Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
 }
 
@@ -3585,12 +3650,20 @@ fn permute_linear_rows(
             } else {
                 qw.biases
             };
+            let lora = qw
+                .lora
+                .as_ref()
+                .map(|l| {
+                    l.permute_gdn_out_rows(ctx, start_row, k_heads, v_heads, head_dim)
+                })
+                .transpose()?;
             Ok(LinearWeights::Affine(QuantWeights {
                 codes,
                 scales,
                 biases,
                 group_size: qw.group_size,
                 bits: qw.bits,
+                lora,
             }))
         }
         LinearWeights::Gguf(mut gw) => {
@@ -3606,7 +3679,14 @@ fn permute_linear_rows(
                 head_dim,
             )?;
             let new_t = Tensor::from_bytes(ctx, &permuted, q.t.shape(), q.t.dtype())?;
-            let new_q = QWeight::new(new_t, q.ty, q.cols, q.rows)?;
+            let mut new_q = QWeight::new(new_t, q.ty, q.cols, q.rows)?;
+            new_q.lora = q
+                .lora
+                .as_ref()
+                .map(|l| {
+                    l.permute_gdn_out_rows(ctx, start_row, k_heads, v_heads, head_dim)
+                })
+                .transpose()?;
             Ok(LinearWeights::Gguf(GgufLinear { parts: vec![new_q] }))
         }
     }
@@ -3653,12 +3733,18 @@ fn permute_linear_cols(
             } else {
                 qw.biases
             };
+            let lora = qw
+                .lora
+                .as_ref()
+                .map(|l| l.permute_gdn_in_cols(ctx, k_heads, v_heads, head_dim))
+                .transpose()?;
             Ok(LinearWeights::Affine(QuantWeights {
                 codes,
                 scales,
                 biases,
                 group_size: qw.group_size,
                 bits: qw.bits,
+                lora,
             }))
         }
         LinearWeights::Gguf(mut gw) => {
@@ -3678,7 +3764,12 @@ fn permute_linear_cols(
                 head_bytes,
             )?;
             let new_t = Tensor::from_bytes(ctx, &permuted, q.t.shape(), q.t.dtype())?;
-            let new_q = QWeight::new(new_t, q.ty, q.cols, q.rows)?;
+            let mut new_q = QWeight::new(new_t, q.ty, q.cols, q.rows)?;
+            new_q.lora = q
+                .lora
+                .as_ref()
+                .map(|l| l.permute_gdn_in_cols(ctx, k_heads, v_heads, head_dim))
+                .transpose()?;
             Ok(LinearWeights::Gguf(GgufLinear { parts: vec![new_q] }))
         }
     }

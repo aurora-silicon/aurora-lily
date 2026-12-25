@@ -153,6 +153,10 @@ struct Cli {
     /// (also enabled via `LILY_REPACK_Q4K=1`).
     #[arg(long, default_value_t = false)]
     repack_q4k: bool,
+    /// Optional runtime LoRA adapter directory (`adapter_config.json` plus
+    /// `adapter_model.safetensors` for PEFT or `adapters.safetensors` for MLX-LM).
+    #[arg(long, value_name = "DIR")]
+    lora: Option<PathBuf>,
     /// OpenAI-compatible chat completions endpoint used to auto-synthesize
     /// `<model>/lily-graph.json` when `--model` is an unknown safetensors
     /// directory without one. Reads `LILY_WIRE_API_KEY` from the environment
@@ -593,6 +597,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             kv_format: cli.kv_cache,
             repack_q8: cli.repack_q8,
             repack_q4k: cli.repack_q4k,
+            lora: cli.lora.clone(),
             cached_states: cli.cached_states,
             ..LoadOptions::default()
         },

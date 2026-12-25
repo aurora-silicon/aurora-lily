@@ -588,6 +588,10 @@ pub struct LoadOptions {
     /// loops the M=1 kernel) at ~11% extra steady-state weight memory
     /// (320-byte tiles vs 288-byte raw `Q4_K` blocks per 16x32 tile).
     pub repack_q4k: bool,
+    /// Optional runtime LoRA adapter directory (`--lora <DIR>`): PEFT
+    /// (`adapter_config.json` + `adapter_model.safetensors`) or MLX-LM
+    /// (`adapter_config.json` + `adapters.safetensors`).
+    pub lora: Option<std::path::PathBuf>,
 }
 
 /// Which draw a decode pass ends with.

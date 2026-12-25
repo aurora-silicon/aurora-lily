@@ -1008,3 +1008,52 @@ pub fn quant_dequant_i8_g32_splash(x: &[f32], k: usize) -> Vec<f32> {
     }
     out
 }
+
+/// Plain-Rust f32 reference for runtime LoRA low-rank side-branch addition:
+/// `y[m, y_col_off + n] = y_base[m, y_col_off + n] + scale * ((x @ A^T) @ B^T)[m, n]`.
+#[allow(clippy::too_many_arguments)]
+pub fn lora_add_ref(
+    y_base: &[f32],
+    x: &[f32],
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    r: usize,
+    scale: f32,
+    y_col_off: usize,
+    y_row_stride: usize,
+) -> Vec<f32> {
+    assert_eq!(x.len(), m * k);
+    assert_eq!(a.len(), r * k);
+    assert_eq!(b.len(), n * r);
+    assert_eq!(y_base.len(), m * y_row_stride);
+    assert!(y_col_off + n <= y_row_stride);
+    let mut out = y_base.to_vec();
+    let mut h = vec![0.0f32; r];
+    for row in 0..m {
+        let xr = &x[row * k..(row + 1) * k];
+        for (j, hj) in h.iter_mut().enumerate() {
+            let ar = &a[j * k..(j + 1) * k];
+            let mut acc = 0.0f32;
+            for (&xv, &av) in xr.iter().zip(ar) {
+                acc += xv * av;
+            }
+            *hj = acc;
+        }
+        let yb = row * y_row_stride + y_col_off;
+        for col in 0..n {
+            let br = &b[col * r..(col + 1) * r];
+            let mut acc = 0.0f32;
+            for (&hj, &bv) in h.iter().zip(br) {
+                acc += hj * bv;
+            }
+            let delta = scale * acc;
+            if delta != 0.0 {
+                out[yb + col] += delta;
+            }
+        }
+    }
+    out
+}

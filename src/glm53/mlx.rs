@@ -376,7 +376,14 @@ impl<'a> MlxReader<'a> {
                 } else {
                     self.read_to_gpu(&b_name, &[s_rows, s_last], DType::BF16)?
                 };
-                let qw = QuantWeights { codes, scales, biases, group_size, bits };
+                let qw = QuantWeights {
+                    codes,
+                    scales,
+                    biases,
+                    group_size,
+                    bits,
+                    lora: None,
+                };
                 return QWeight::from_mlx(qw);
             }
 
@@ -415,7 +422,14 @@ impl<'a> MlxReader<'a> {
             let scales =
                 self.read_to_gpu(&s_name, &[s_rows, expected_cols / 32], DType::I8)?;
             let biases = self.alloc_bytes(&[], &[0], DType::BF16)?;
-            let qw = QuantWeights { codes, scales, biases, group_size: 32, bits: 8 };
+            let qw = QuantWeights {
+                codes,
+                scales,
+                biases,
+                group_size: 32,
+                bits: 8,
+                lora: None,
+            };
             return QWeight::from_mlx(qw);
         }
 

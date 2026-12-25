@@ -191,21 +191,24 @@ impl ProjectionRows {
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
         if self.can_use_i8_q8_0(ctx, sets, x, scratch) {
-            return super::embeddinggemma2::dispatch_i8_q8_0_sets_f32(
+            super::embeddinggemma2::dispatch_i8_q8_0_sets_f32(
                 ctx, pass, x, scratch, sets, self.len,
-            );
+            )?;
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
         }
         #[cfg(target_os = "linux")]
         if self.can_use_i8_q4_k_repacked(ctx, sets, x, scratch) {
-            return super::embeddinggemma2::dispatch_i8_q4_k_repacked_sets_f32(
+            super::embeddinggemma2::dispatch_i8_q4_k_repacked_sets_f32(
                 ctx, pass, x, scratch, sets, self.len,
-            );
+            )?;
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
         }
         #[cfg(target_os = "linux")]
         if self.can_use_i8_kquant_raw(ctx, sets, x, scratch) {
-            return glm53::dispatch_i8_kquant_raw_sets_f32(
+            glm53::dispatch_i8_kquant_raw_sets_f32(
                 ctx, pass, x, scratch, sets, self.len,
-            );
+            )?;
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
         }
         let bf16 = self.prepare(ctx, pass, x, sets[0].0.cols, scratch)?;
         self.project(ctx, pass, sets, x, bf16, mode)
@@ -249,12 +252,13 @@ impl ProjectionRows {
             false,
         );
         if plan == ProjectionPlan::Gemv {
-            return compatible_groups(sets, |group| {
+            compatible_groups(sets, |group| {
                 for chunk in group.chunks(4) {
                     mode.sets_chunked(ctx, pass, chunk, x, self.len)?;
                 }
                 Ok(())
-            });
+            })?;
+            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
         }
         // For short prompt / continuation batches (`gemv_limit < len <= 16`)
         // on Linux matrix-unit GPUs, direct-load NAX cooperative-matrix kernels
@@ -298,7 +302,9 @@ impl ProjectionRows {
                         _ => glm53::gemm(ctx, pass, w, x, y, self.len)?,
                     }
                 }
-                return Ok(());
+                return crate::lora::apply_lora_qweight_sets(
+                    ctx, pass, sets, x, self.len,
+                );
             }
         }
         for &(w, y) in sets {
@@ -309,7 +315,7 @@ impl ProjectionRows {
                 _ => glm53::gemm(ctx, pass, w, x, y, self.len)?,
             }
         }
-        Ok(())
+        crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len)
     }
 }
 
@@ -368,7 +374,8 @@ pub(crate) fn gemv_sets_chunked(
 ) -> Result<()> {
     compatible_groups(sets, |group| {
         GemvMode::Standard.sets_chunked(ctx, pass, group, x, m)
-    })
+    })?;
+    crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, m)
 }
 
 impl GemvMode {

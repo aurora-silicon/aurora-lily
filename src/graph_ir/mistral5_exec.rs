@@ -2751,6 +2751,10 @@ impl Mistral5GraphExec {
             dir.display()
         );
         ensure!(
+            options.lora.is_none(),
+            "--lora is not yet supported for Mistral 5 Nano checkpoints"
+        );
+        ensure!(
             options.mmproj.is_none()
                 && options.dflash2.is_none()
                 && options.loop_sidecar.is_none(),

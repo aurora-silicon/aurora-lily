@@ -174,7 +174,108 @@ pub(crate) fn gguf_gemv_sets(
         qwen_gguf::gemv_sets(ctx, pass, x, &pairs, m, cols, y_stride)?;
         items = rest;
     }
+    if sets.iter().any(|(g, _)| g.has_lora()) {
+        let mut dispatches = Vec::new();
+        for &(g, y) in sets {
+            let n_total = g.out_features();
+            let mut off = 0;
+            for p in &g.parts {
+                if let Some(ref lora) = p.lora {
+                    dispatches.push(crate::lora::LoraDispatch {
+                        lora,
+                        x,
+                        y,
+                        x_row_stride: p.cols,
+                        y_col_offset: off,
+                        y_row_stride: n_total,
+                    });
+                }
+                off += p.rows;
+            }
+        }
+        crate::lora::apply_lora_batch(ctx, pass, &dispatches, m)?;
+    }
     Ok(())
+}
+
+/// Applies runtime LoRA attachments (if any) for a list of `(LinearWeights, y)`
+/// projections sharing input `x` (`m` rows). Zero overhead when none carry LoRA.
+fn apply_linear_sets_lora(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&LinearWeights, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    if !sets.iter().any(|(w, _)| w.has_lora()) {
+        return Ok(());
+    }
+    let mut dispatches = Vec::new();
+    for &(w, y) in sets {
+        match w {
+            LinearWeights::Affine(q) => {
+                if let Some(ref lora) = q.lora {
+                    dispatches.push(crate::lora::LoraDispatch {
+                        lora,
+                        x,
+                        y,
+                        x_row_stride: q.in_features(),
+                        y_col_offset: 0,
+                        y_row_stride: q.out_features(),
+                    });
+                }
+            }
+            LinearWeights::Gguf(g) => {
+                let n_total = g.out_features();
+                let mut off = 0;
+                for p in &g.parts {
+                    if let Some(ref lora) = p.lora {
+                        dispatches.push(crate::lora::LoraDispatch {
+                            lora,
+                            x,
+                            y,
+                            x_row_stride: p.cols,
+                            y_col_offset: off,
+                            y_row_stride: n_total,
+                        });
+                    }
+                    off += p.rows;
+                }
+            }
+        }
+    }
+    crate::lora::apply_lora_batch(ctx, pass, &dispatches, m)
+}
+
+/// Applies runtime LoRA attachments (if any) for one `GgufLinear` into `c`.
+fn apply_gguf_linear_lora(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    g: &GgufLinear,
+    a: &Tensor,
+    c: &Tensor,
+    m: usize,
+) -> Result<()> {
+    if !g.has_lora() {
+        return Ok(());
+    }
+    let n_total = g.out_features();
+    let mut dispatches = Vec::new();
+    let mut off = 0;
+    for p in &g.parts {
+        if let Some(ref lora) = p.lora {
+            dispatches.push(crate::lora::LoraDispatch {
+                lora,
+                x: a,
+                y: c,
+                x_row_stride: p.cols,
+                y_col_offset: off,
+                y_row_stride: n_total,
+            });
+        }
+        off += p.rows;
+    }
+    crate::lora::apply_lora_batch(ctx, pass, &dispatches, m)
 }
 
 /// One row through a linear layer of either storage: `y = W x` (`y`
@@ -187,7 +288,22 @@ pub(crate) fn linear_gemv(
     y: &Tensor,
 ) -> Result<()> {
     match w {
-        LinearWeights::Affine(w) => quant::gemv_quant(ctx, pass, w, x, y),
+        LinearWeights::Affine(w) => {
+            quant::gemv_quant(ctx, pass, w, x, y)?;
+            if let Some(ref lora) = w.lora {
+                crate::lora::apply_lora_single(
+                    ctx,
+                    pass,
+                    lora,
+                    x,
+                    y,
+                    1,
+                    w.in_features(),
+                    w.out_features(),
+                )?;
+            }
+            Ok(())
+        }
         LinearWeights::Gguf(g) => gguf_gemv_sets(ctx, pass, x, &[(g, y)], 1),
     }
 }
@@ -211,6 +327,22 @@ pub(crate) fn linear_gemv_sets(
     }
     if !affine.is_empty() {
         quant::gemv_quant_sets(ctx, pass, x, &affine)?;
+        if affine.iter().any(|(q, _)| q.lora.is_some()) {
+            let mut dispatches = Vec::new();
+            for &(q, y) in &affine {
+                if let Some(ref lora) = q.lora {
+                    dispatches.push(crate::lora::LoraDispatch {
+                        lora,
+                        x,
+                        y,
+                        x_row_stride: q.in_features(),
+                        y_col_offset: 0,
+                        y_row_stride: q.out_features(),
+                    });
+                }
+            }
+            crate::lora::apply_lora_batch(ctx, pass, &dispatches, 1)?;
+        }
     }
     if !gguf.is_empty() {
         gguf_gemv_sets(ctx, pass, x, &gguf, 1)?;
@@ -294,7 +426,7 @@ pub(crate) fn stack_fused_view(
     let LinearWeights::Affine(stack_w) = stack_w else {
         return Ok(None);
     };
-    if stack_w.mode() != QuantMode::Affine {
+    if stack_w.mode() != QuantMode::Affine || stack_w.lora.is_some() {
         return Ok(None);
     }
     // Fusing is bit-identical only when the stack and every slice choose
@@ -388,7 +520,8 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
                 sets.push((g.parts.as_slice(), out));
             }
         }
-        return qwen_gguf::gemm_q4_k_i8_sets(ctx, pass, a, &sets, scratch);
+        qwen_gguf::gemm_q4_k_i8_sets(ctx, pass, a, &sets, scratch)?;
+        return apply_linear_sets_lora(ctx, pass, a, &projections, m);
     }
     #[cfg(target_os = "linux")]
     if m > qwen_gguf::GEMV_MAX_ROWS_WIDE
@@ -417,7 +550,8 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
                 sets.push((g.parts.as_slice(), out));
             }
         }
-        return qwen_gguf::gemm_q8_0_i8_sets(ctx, pass, a, &sets, scratch);
+        qwen_gguf::gemm_q8_0_i8_sets(ctx, pass, a, &sets, scratch)?;
+        return apply_linear_sets_lora(ctx, pass, a, &projections, m);
     }
     #[cfg(target_os = "linux")]
     if m >= AFFINE_I8_DENSE_MIN_M
@@ -507,6 +641,31 @@ pub(crate) fn project_mat(
         LinearWeights::Affine(w) => w,
         LinearWeights::Gguf(g) => return gguf_project_mat(ctx, pass, a, g, c, scratch),
     };
+    project_mat_affine_base(ctx, pass, a, w, c, scratch, m)?;
+    if let Some(ref lora) = w.lora {
+        crate::lora::apply_lora_single(
+            ctx,
+            pass,
+            lora,
+            a,
+            c,
+            m,
+            w.in_features(),
+            w.out_features(),
+        )?;
+    }
+    Ok(())
+}
+
+fn project_mat_affine_base(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    w: &QuantWeights,
+    c: &Tensor,
+    scratch: &Tensor,
+    m: usize,
+) -> Result<()> {
     if skinny::dense_smallm_routes(m) {
         #[cfg(target_os = "linux")]
         match w.mode() {
@@ -608,13 +767,14 @@ fn gguf_project_mat(
             && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, k)
                 .is_some_and(|need| scratch.byte_len() >= need)
         {
-            return qwen_gguf::gemm_q8_0_i8_sets(
+            qwen_gguf::gemm_q8_0_i8_sets(
                 ctx,
                 pass,
                 a,
                 &[(g.parts.as_slice(), c)],
                 scratch,
-            );
+            )?;
+            return apply_gguf_linear_lora(ctx, pass, g, a, c, m);
         }
         for r in (0..m).step_by(qwen_gguf::GEMV_MAX_ROWS_WIDE) {
             let rows = (m - r).min(qwen_gguf::GEMV_MAX_ROWS_WIDE);
@@ -642,13 +802,14 @@ fn gguf_project_mat(
         && qwen_gguf::gemm_q4_k_i8_scratch_bytes(m, k)
             .is_some_and(|need| scratch.byte_len() >= need)
     {
-        return qwen_gguf::gemm_q4_k_i8_sets(
+        qwen_gguf::gemm_q4_k_i8_sets(
             ctx,
             pass,
             a,
             &[(g.parts.as_slice(), c)],
             scratch,
-        );
+        )?;
+        return apply_gguf_linear_lora(ctx, pass, g, a, c, m);
     }
     #[cfg(target_os = "linux")]
     if qwen_gguf::i8_dense_enabled(ctx)
@@ -662,13 +823,14 @@ fn gguf_project_mat(
         && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, k)
             .is_some_and(|need| scratch.byte_len() >= need)
     {
-        return qwen_gguf::gemm_q8_0_i8_sets(
+        qwen_gguf::gemm_q8_0_i8_sets(
             ctx,
             pass,
             a,
             &[(g.parts.as_slice(), c)],
             scratch,
-        );
+        )?;
+        return apply_gguf_linear_lora(ctx, pass, g, a, c, m);
     }
     let direct_bf16 = |p: &qwen_gguf::QWeight| {
         p.ty == crate::gguf::GgmlType::Bf16 && p.row_bytes == p.cols * 2
@@ -685,7 +847,7 @@ fn gguf_project_mat(
             qwen_gguf::sgemm_part(ctx, pass, a, p, c, m, k, n, off)?;
             off += p.rows;
         }
-        return Ok(());
+        return apply_gguf_linear_lora(ctx, pass, g, a, c, m);
     }
     // A stack into bfloat output (the indexer's q | k): each part by the
     // GEMM into the staging past its weights (or straight from contiguous
@@ -718,13 +880,14 @@ fn gguf_project_mat(
             pass.level_barrier(&[c])?;
             off += p.rows;
         }
-        return Ok(());
+        return apply_gguf_linear_lora(ctx, pass, g, a, c, m);
     }
     // Single contiguous BF16 weight into BF16 output: read weights directly
     // (no dequant staging copy, no scratch contention, no barrier against
     // sibling projections).
     if g.parts.len() == 1 && c.dtype() == DType::BF16 && direct_bf16(&g.parts[0]) {
-        return crate::kernels::gemm::gemm_bf16_nt_raw(ctx, pass, a, &g.parts[0], c);
+        crate::kernels::gemm::gemm_bf16_nt_raw(ctx, pass, a, &g.parts[0], c)?;
+        return apply_gguf_linear_lora(ctx, pass, g, a, c, m);
     }
     // The GEMM writes one part's whole bfloat16 rows from a staged copy:
     // anything else (f32 output, a weight larger than the staging, the LM
@@ -746,6 +909,7 @@ fn gguf_project_mat(
     qwen_gguf::dequant_bf16(ctx, pass, w, &staged)?;
     pass.level_barrier(&[&staged])?;
     crate::kernels::gemm::gemm_bf16_nt_prefill(ctx, pass, a, &staged, c)?;
+    apply_gguf_linear_lora(ctx, pass, g, a, c, m)?;
     pass.level_barrier(&[c])
 }
 
@@ -1086,7 +1250,10 @@ pub(crate) fn prefill_moe(
         Some(c)
             if skinny_q8(&moe_w.gate)
                 && skinny_q8(&shared.gate_up_proj)
-                && skinny_q8(&moe_w.shared_gate) =>
+                && skinny_q8(&moe_w.shared_gate)
+                && !moe_w.gate.has_lora()
+                && !shared.gate_up_proj.has_lora()
+                && !moe_w.shared_gate.has_lora() =>
         {
             skinny::gemm_skinny_q8_nt_sets(
                 ctx,
@@ -1743,6 +1910,7 @@ pub(crate) fn decode_moe(
     let fused_shared_down = if !crate::ablate::on(crate::ablate::Group::Shared)
         && !crate::ablate::on(crate::ablate::Group::Topk)
         && moe_w.slot_of.is_none()
+        && !shared.down_proj.has_lora()
         && let Ok(sd_w) = shared.down_proj.affine()
         && quant::gemv_q8_r1_i8_from_swiglu_supported(
             ctx,
@@ -1766,6 +1934,9 @@ pub(crate) fn decode_moe(
         && !crate::ablate::on(crate::ablate::Group::Shared)
         && !crate::ablate::on(crate::ablate::Group::Topk)
         && moe_w.slot_of.is_none()
+        && !moe_w.gate.has_lora()
+        && !shared.gate_up_proj.has_lora()
+        && !moe_w.shared_gate.has_lora()
         && let Some(rg) = moe_w.gate.gguf().filter(|g| g.parts.len() == 1)
         && let (Ok(sgu), Ok(sg)) =
             (shared.gate_up_proj.affine(), moe_w.shared_gate.affine())
@@ -1997,6 +2168,7 @@ fn gguf_decode_moe(
     #[cfg(target_os = "linux")]
     let fused_sh_down = shared.down_proj.gguf().and_then(|d| {
         (d.parts.len() == 1
+            && !d.has_lora()
             && qwen_gguf::gemv_q8_0_from_swiglu_supported(
                 ctx,
                 &d.parts[0],
@@ -2196,6 +2368,7 @@ fn gguf_prefill_moe(
     #[cfg(target_os = "linux")]
     let fused_sh_down = shared.down_proj.gguf().and_then(|d| {
         (d.parts.len() == 1
+            && !d.has_lora()
             && qwen_gguf::gemv_q8_0_from_swiglu_supported(
                 ctx,
                 &d.parts[0],

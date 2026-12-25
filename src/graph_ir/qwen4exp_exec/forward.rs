@@ -767,7 +767,9 @@ impl Qwen4ExpGraphExec {
         hc_inject: Option<HcInjectTarget<'_>>,
     ) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        if let Some(hc) = hc_inject {
+        if let Some(hc) = hc_inject
+            && !w.has_lora()
+        {
             if let Some(g) = w.gguf()
                 && g.parts.len() == 1
                 && crate::kernels::qwen_gguf::gemv_q8_0_hc_inject_supported(
@@ -948,7 +950,8 @@ impl Qwen4ExpGraphExec {
         hc_inject: Option<HcInjectTarget<'_>>,
     ) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        if let Ok(in_w) = w.in_proj.affine()
+        if !w.in_proj.has_lora()
+            && let Ok(in_w) = w.in_proj.affine()
             && crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4_supported(
                 ctx,
                 in_w,

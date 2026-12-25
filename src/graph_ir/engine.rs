@@ -3874,7 +3874,12 @@ impl GraphModel {
         })?;
         let max_seq =
             validated.spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT);
-        let graph = LoadedGraph::load(ctx, ckpt, &validated.spec)?;
+        let graph = LoadedGraph::load_with_options(
+            ctx,
+            ckpt,
+            &validated.spec,
+            &graph_load_options(Some(dir), options),
+        )?;
         Ok(Self::from_graph(ctx, graph, max_seq))
     }
 }
@@ -3888,8 +3893,9 @@ fn graph_load_options(path: Option<&Path>, options: &LoadOptions) -> GraphLoadOp
         cached_states: options.cached_states,
         mtp_drafts: options.mtp_drafts,
         source_path: path.map(Path::to_path_buf),
-        enable_ane: true,
+        enable_ane: options.lora.is_none(),
         kv_format: options.kv_format,
+        lora: options.lora.clone(),
     }
 }
 

@@ -715,7 +715,12 @@ impl Glm53GraphExec {
         validate_spec_against_config(spec, &cfg)?;
         schema::validate(gguf, &cfg)?;
         let generation = checkpoint::file_generation(&gguf.path)?;
-        let mapped = Mapped::map(ctx, gguf)?;
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
+        let mapped = Mapped::map(ctx, gguf)?.with_lora(lora_set.clone());
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
@@ -827,6 +832,12 @@ impl Glm53GraphExec {
         #[cfg(target_os = "linux")]
         let checkpoint_id =
             format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+        let (checkpoint_id, extra_buffers) = if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            (format!("{checkpoint_id};lora={}", lora.identity()), lora.buffers())
+        } else {
+            (checkpoint_id, Vec::new())
+        };
         let stop_ids = tokenizer::stop_ids(gguf).unwrap_or_else(|_| {
             if spec.dims.eos_token_ids.is_empty() {
                 vec![cfg.eos, cfg.eot, cfg.eom]
@@ -840,7 +851,7 @@ impl Glm53GraphExec {
             checkpoint_id,
             fit: None,
             mapped: Some(mapped),
-            extra_buffers: Vec::new(),
+            extra_buffers,
             stop_ids,
             layers,
             nextn,
@@ -885,6 +896,10 @@ impl Glm53GraphExec {
         options: &LoadOptions,
     ) -> Result<Self> {
         let cfg_path = dir.join("config.json");
+        ensure!(
+            options.lora.is_none(),
+            "--lora is currently supported for GGUF GLM 5.3 checkpoints (not native MLX GLM 5.3 directories yet)"
+        );
         let cfg_bytes = std::fs::read(&cfg_path)
             .with_context(|| format!("reading {}", cfg_path.display()))?;
         let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes)

@@ -261,6 +261,7 @@ fn quant_tensors(
         .expect("biases"),
         group_size: gs,
         bits: 4,
+        lora: None,
     }
 }
 
@@ -569,6 +570,7 @@ fn quant_view_rows(q: &QuantWeights, start: usize, rows: usize) -> QuantWeights 
         biases: q.biases.view(start * groups, &[rows, groups]).expect("biases"),
         group_size: q.group_size,
         bits: q.bits,
+        lora: None,
     }
 }
 
@@ -928,6 +930,7 @@ fn gemm_skinny_q8_matches_reference() {
             .expect("biases"),
             group_size: gs,
             bits: 8,
+            lora: None,
         };
         for m in [1usize, 3, 4, 8, 13] {
             let a = random_vec(&mut rng, m * k);
@@ -1045,6 +1048,7 @@ fn random_quant_bits(
         biases: upload(&biases),
         group_size: gs,
         bits,
+        lora: None,
     }
 }
 
@@ -1477,6 +1481,7 @@ fn timing_quant_bits(
         biases: upload(&biases),
         group_size: GROUP_SIZE,
         bits,
+        lora: None,
     }
 }
 
@@ -2611,6 +2616,7 @@ fn gemm_skinny_quant_hc_inject_matches_unfused_bits() {
         biases: Tensor::zeros(&ctx, &[n, k / GROUP_SIZE], DType::BF16).expect("b"),
         group_size: GROUP_SIZE,
         bits: 4,
+        lora: None,
     };
     let a = Tensor::zeros(&ctx, &[m, k], DType::BF16).expect("a");
     let hyper = Tensor::zeros(&ctx, &[m, g * n], DType::BF16).expect("hyper");
@@ -2673,6 +2679,7 @@ fn random_quant_cmat(
         .expect("biases"),
         group_size: gs,
         bits,
+        lora: None,
     };
     (w, dequant)
 }

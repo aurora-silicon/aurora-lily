@@ -1273,11 +1273,17 @@ impl GlimmerGraphExec {
             "Glimmer weights alone exceed memory limit"
         );
 
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
         let mapped = if repack_names.is_empty() {
             Mapped::map(ctx, gguf)?
         } else {
             Mapped::map_only(ctx, gguf, |t| !repack_names.contains(t.name.as_str()))?
-        };
+        }
+        .with_lora(lora_set.clone());
         let mut buffers = mapped.buffers();
         let mut repacked: HashMap<String, QWeight> =
             HashMap::with_capacity(repack_names.len());
@@ -1309,7 +1315,8 @@ impl GlimmerGraphExec {
                     batch.iter().map(String::as_str).collect();
                 let tmp = Mapped::map_only(ctx, gguf, |t| {
                     batch_set.contains(t.name.as_str())
-                })?;
+                })?
+                .with_lora(lora_set.clone());
                 let mut plan = Vec::with_capacity(batch.len());
                 let mut slab_bytes = 0usize;
                 for name in &batch {
@@ -1406,6 +1413,10 @@ impl GlimmerGraphExec {
             take_q(&lm_head_name)?
         };
         let norm = mapped.f32(&norm_name)?;
+        if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            buffers.extend(lora.buffers());
+        }
 
         let embed_gpu_ok = d.hidden_size.is_multiple_of(32)
             && matches!(

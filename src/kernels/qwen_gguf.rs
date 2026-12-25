@@ -5051,7 +5051,14 @@ pub fn quantize_affine_q4_g64(
         },
     )?;
     pass.end()?.commit()?.wait()?;
-    Ok(crate::weights::QuantWeights { codes, scales, biases, group_size: 64, bits: 4 })
+    Ok(crate::weights::QuantWeights {
+        codes,
+        scales,
+        biases,
+        group_size: 64,
+        bits: 4,
+        lora: None,
+    })
 }
 
 /// Fast 3-dispatch SIMT Q8_0 hyper-connection read for `m = 1..=8`:

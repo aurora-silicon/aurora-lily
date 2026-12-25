@@ -600,6 +600,7 @@ impl StMapped {
                     biases,
                     group_size: spec.group_size,
                     bits: spec.bits,
+                    lora: None,
                 })
             }
             "mxfp8" => {
@@ -658,7 +659,14 @@ impl StMapped {
                     1,
                 )?;
                 let biases = codes.view(0, &[0])?;
-                Ok(QuantWeights { codes, scales, biases, group_size: 32, bits: 8 })
+                Ok(QuantWeights {
+                    codes,
+                    scales,
+                    biases,
+                    group_size: 32,
+                    bits: 8,
+                    lora: None,
+                })
             }
             other => bail!(
                 "{prefix}: unsupported dense MLX quantization mode {other:?} (dense nvfp4 is not yet supported by mlx_f32)"
@@ -1477,6 +1485,10 @@ impl Inkling2GraphExec {
         max_seq: usize,
         options: &LoadOptions,
     ) -> Result<Self> {
+        ensure!(
+            options.lora.is_none(),
+            "--lora is currently supported for GGUF Inkling 2 checkpoints (not safetensors Inkling 2 directories yet)"
+        );
         ensure!(dir.is_dir(), "{} is not a directory", dir.display());
         let requested_kv = kv_format_from_env()?.unwrap_or(options.kv_format);
         let kv_format = resolve_kv_format(ctx, requested_kv)?;
@@ -2446,11 +2458,17 @@ impl Inkling2GraphExec {
         } else {
             CtrlRepack::default()
         };
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
+            .transpose()?;
         let mut mapped = Mapped::map_only(ctx, gguf, |t| {
             !(skip_routed_experts && is_routed_expert_tensor(&t.name))
                 && !(paged_embed && t.name == "token_embd.weight")
                 && !repacked.contains(&t.name)
-        })?;
+        })?
+        .with_lora(lora_set.clone());
         // Pinned and counted with the weights they replace.
         mapped.buffers.extend(repacked.take_buffers());
         if let Some(line) = repacked.summary() {
@@ -2480,6 +2498,7 @@ impl Inkling2GraphExec {
                 row_bytes: info.row_bytes(),
                 layout: QWeightLayout::RowMajor,
                 mlx: None,
+                lora: None,
             };
             (placeholder, Some(Arc::new(paged)))
         } else {
@@ -2564,6 +2583,7 @@ impl Inkling2GraphExec {
                     row_bytes: info.row_bytes(),
                     layout: QWeightLayout::RowMajor,
                     mlx: None,
+                    lora: None,
                 };
                 (make_placeholder(gu_info), make_placeholder(dn_info))
             } else {
@@ -2641,6 +2661,13 @@ impl Inkling2GraphExec {
         #[cfg(target_os = "linux")]
         let checkpoint_id =
             format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+        let checkpoint_id = if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            mapped.buffers.extend(lora.buffers());
+            format!("{checkpoint_id};lora={}", lora.identity())
+        } else {
+            checkpoint_id
+        };
         let default_prefill = if ctx.matrix_units() || ctx.matrix8_f16() {
             PREFILL_CHUNK
         } else {

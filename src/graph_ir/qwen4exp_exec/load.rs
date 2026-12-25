@@ -439,13 +439,6 @@ fn exact_bf16_weight(
     }
 }
 
-fn small_weight(ctx: &MetalContext, g: &Gguf, name: &str) -> Result<LinearWeights> {
-    let (v, t) = f32s(g, name)?;
-    Ok(LinearWeights::Gguf(GgufLinear {
-        parts: vec![exact_bf16_weight(ctx, &v, t.row_len(), t.rows())?],
-    }))
-}
-
 fn unfold_norm(ctx: &MetalContext, g: &Gguf, name: &str) -> Result<Tensor> {
     let (v, _) = f32s(g, name)?;
     let w: Vec<f32> = v.iter().map(|&x| x - 1.0).collect();
@@ -632,7 +625,11 @@ fn qweight_row_view(w: &QWeight, start_row: usize, rows: usize) -> Result<QWeigh
         w.rows
     );
     let view = w.t.view(start_row * w.row_bytes, &[rows * w.row_bytes])?;
-    QWeight::new(view, w.ty, w.cols, rows)
+    let mut out = QWeight::new(view, w.ty, w.cols, rows)?;
+    if let Some(ref lora) = w.lora {
+        out.lora = lora.view_rows(start_row, rows)?;
+    }
+    Ok(out)
 }
 
 fn mapped_linear(m: &Mapped, names: &[&str]) -> Result<LinearWeights> {
@@ -742,9 +739,24 @@ struct GgufLoader<'a> {
     /// Repack verified-safe dense Q8_0 weights into `Q8_0NaxTile16x32`
     /// (`LILY_REPACK_Q8=1` / `--repack-q8`, Linux matrix-unit GPUs only).
     repack: bool,
+    lora: Option<Rc<crate::lora::LoraSet>>,
 }
 
 impl GgufLoader<'_> {
+    fn attach_lora(&self, name: &str, mut q: QWeight) -> Result<QWeight> {
+        if let Some(ref lora) = self.lora {
+            q.lora = lora.match_tensor(name, q.rows, q.cols)?;
+        }
+        Ok(q)
+    }
+
+    fn small_weight(&self, name: &str) -> Result<LinearWeights> {
+        let (v, t) = f32s(self.g, name)?;
+        let q = exact_bf16_weight(self.ctx, &v, t.row_len(), t.rows())?;
+        Ok(LinearWeights::Gguf(GgufLinear {
+            parts: vec![self.attach_lora(name, q)?],
+        }))
+    }
     /// Repacks `w` into `Q8_0NaxTile16x32` when repacking is enabled and `w`
     /// is an eligible whole Q8_0 tensor; otherwise returns `w` unchanged.
     /// Only call for weights that only ever go through standard dense
@@ -895,15 +907,20 @@ impl GgufLoader<'_> {
             )?;
             (qkv, z)
         };
-        let out = regrouped(
-            self.ctx,
-            self.g,
+        let qkv = self.attach_lora(&format!("{b}attn_qkv.weight"), qkv)?;
+        let z = self.attach_lora(&format!("{b}attn_gate.weight"), z)?;
+        let out = self.attach_lora(
             &format!("{b}ssm_out.weight"),
-            0,
-            dv,
-            n_k,
-            r,
-            true,
+            regrouped(
+                self.ctx,
+                self.g,
+                &format!("{b}ssm_out.weight"),
+                0,
+                dv,
+                n_k,
+                r,
+                true,
+            )?,
         )?;
         let merged_ba = format!("{b}ssm_beta_alpha.weight");
         let (alpha, beta) = if let Some(t) = self.g.tensor(&merged_ba).cloned() {
@@ -958,6 +975,8 @@ impl GgufLoader<'_> {
             };
             (ab("ssm_alpha")?, ab("ssm_beta")?)
         };
+        let alpha = self.attach_lora(&format!("{b}ssm_alpha.weight"), alpha)?;
+        let beta = self.attach_lora(&format!("{b}ssm_beta.weight"), beta)?;
         let in_proj =
             LinearWeights::Gguf(GgufLinear { parts: vec![qkv, z, alpha, beta] });
         let (conv, _) = f32s(self.g, &format!("{b}ssm_conv1d.weight"))?;
@@ -1035,14 +1054,21 @@ impl GgufLoader<'_> {
             let mut raw = Vec::with_capacity(usize::try_from(tq.bytes + tk.bytes)?);
             raw.extend_from_slice(&self.g.read_bytes(tq.offset, tq.bytes as usize)?);
             raw.extend_from_slice(&self.g.read_bytes(tk.offset, tk.bytes as usize)?);
-            LinearWeights::Gguf(GgufLinear {
-                parts: vec![self.repack_if_eligible(QWeight::from_bytes(
-                    self.ctx,
-                    &raw,
-                    tq.ty,
+            let mut q = QWeight::from_bytes(
+                self.ctx,
+                &raw,
+                tq.ty,
+                tq.row_len(),
+                tq.rows() + tk.rows(),
+            )?;
+            if let Some(ref lora) = self.lora {
+                q.lora = lora.match_fused(
+                    &[(&iq_name, tq.rows()), (&ik_name, tk.rows())],
                     tq.row_len(),
-                    tq.rows() + tk.rows(),
-                )?)?],
+                )?;
+            }
+            LinearWeights::Gguf(GgufLinear {
+                parts: vec![self.repack_if_eligible(q)?],
             })
         } else {
             self.lin_repack(&[&iq_name, &ik_name])?
@@ -1121,7 +1147,7 @@ impl GgufLoader<'_> {
                 }
             };
         let w = Box::new(MoeWeights {
-            gate: small_weight(self.ctx, self.g, &router_name)?,
+            gate: self.small_weight(&router_name)?,
             expert_gate,
             expert_up,
             expert_down,
@@ -1133,7 +1159,7 @@ impl GgufLoader<'_> {
                 gate_up_proj,
                 down_proj: self.lin_repack(&[&n("ffn_down_shexp")])?,
             },
-            shared_gate: small_weight(self.ctx, self.g, &n("ffn_gate_inp_shexp"))?,
+            shared_gate: self.small_weight(&n("ffn_gate_inp_shexp"))?,
         });
         let (e, f, h) = (
             self.cfg.num_experts,
@@ -1213,6 +1239,7 @@ impl GgufLoader<'_> {
                     row_bytes: eh.row_bytes,
                     layout: eh.layout,
                     mlx: None,
+                    lora: None,
                 }],
             }))
         };
@@ -2113,9 +2140,9 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         let ane_driver_key = probe_ane_driver_key();
         #[cfg(target_os = "linux")]
-        let ane_prefill = if loop_core.is_some() {
-            // Looped prefill (`num_passes > 1`) skips ANE prefill, so do not
-            // load or reserve memory for unused ANE programs.
+        let ane_prefill = if loop_core.is_some() || options.lora.is_some() {
+            // Looped prefill (`num_passes > 1`) and runtime `--lora` skip ANE
+            // prefill, so do not load or reserve memory for unused ANE programs.
             None
         } else {
             let max_ane_bytes = if let Some(limit) = effective_limit {
@@ -2475,6 +2502,13 @@ impl Qwen4ExpGraphExec {
             None => None,
         };
 
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(Rc::new))
+            .transpose()?;
+        let mapped = mapped.with_lora(lora_set.clone());
+
         let loader = GgufLoader {
             ctx,
             g: gguf,
@@ -2482,6 +2516,7 @@ impl Qwen4ExpGraphExec {
             cfg: &cfg,
             expert_cache: expert_cache.as_ref(),
             repack,
+            lora: lora_set.clone(),
         };
         let (embed_tokens, embed_paged) = if paged {
             let t = gguf.require(&embed_name)?;
@@ -2621,6 +2656,11 @@ impl Qwen4ExpGraphExec {
         };
 
         let mut checkpoint_id = checkpoint_id;
+        if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            checkpoint_id = format!("{checkpoint_id};lora={}", lora.identity());
+            weight_buffers.extend(lora.buffers());
+        }
         let loop_sidecar = if let Some(ref opts) = loop_opts {
             let sc = LoopSidecarWeights::load(ctx, &cfg, opts)?;
             if sc.num_passes > 1 {
@@ -2942,6 +2982,11 @@ impl Qwen4ExpGraphExec {
                 (DIR_OMLX_PREFIX, DIR_OMLX_LM_HEAD, DIR_SKIP_PREFIXES_OMLX)
             }
         };
+        let lora_set = options
+            .lora
+            .as_deref()
+            .map(|d| crate::lora::LoraSet::load(ctx, d).map(Rc::new))
+            .transpose()?;
         let policy = cfg.storage;
         let mut loader = Loader::new(
             ctx,
@@ -2949,7 +2994,8 @@ impl Qwen4ExpGraphExec {
             cfg.quantization,
             skip,
             Box::new(move |bases| dir_expected_bits(policy, bases)),
-        );
+        )
+        .with_lora(lora_set.clone());
         if layout == CheckpointLayout::Omlx {
             loader = loader.with_inferred_bits();
             #[cfg(target_os = "linux")]
@@ -3216,6 +3262,11 @@ impl Qwen4ExpGraphExec {
         };
 
         let mut checkpoint_id = checkpoint_id;
+        if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            checkpoint_id = format!("{checkpoint_id};lora={}", lora.identity());
+            weight_buffers.extend(lora.buffers());
+        }
         let loop_sidecar = if let Some(ref opts) = loop_opts {
             let sc = LoopSidecarWeights::load(ctx, &cfg, opts)?;
             if sc.num_passes > 1 {

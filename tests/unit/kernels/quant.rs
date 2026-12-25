@@ -102,6 +102,7 @@ fn random_quant(
         .expect("biases"),
         group_size: GROUP_SIZE,
         bits: 4,
+        lora: None,
     };
     (w, dequant)
 }
@@ -235,6 +236,7 @@ fn random_quant_q8_gs(
         .expect("biases"),
         group_size: gs,
         bits: 8,
+        lora: None,
     };
     (w, dequant)
 }
@@ -588,6 +590,7 @@ fn gemm_q4_grouped_i8_matches_cpu() {
             .expect("biases_z"),
         bits: 4,
         group_size: 64,
+        lora: None,
     };
     let blocks_z: [u32; 4] = [0, 0, 0, s_z as u32];
     let ta_z = Tensor::from_f32_as_bf16(&ctx, &a_z, &[s_z, k_z]).expect("ta_z");
@@ -1271,6 +1274,7 @@ fn random_quant_q8(
         .expect("biases"),
         group_size: GROUP_SIZE,
         bits: 8,
+        lora: None,
     };
     (w, dequant)
 }
@@ -1393,6 +1397,7 @@ fn gemv_model_shapes_match_f64_reference() {
             biases: upload(&biases),
             group_size: GROUP_SIZE,
             bits,
+            lora: None,
         };
         let x: Vec<f32> = cpu_ref::round_bf16(
             &(0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
@@ -1661,6 +1666,7 @@ fn gemv_q4_bandwidth_probe() {
                 .expect("biases"),
                 group_size: GROUP_SIZE,
                 bits: 4,
+                lora: None,
             }
         })
         .collect();
@@ -1772,6 +1778,7 @@ fn random_q4_weights(
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),
         group_size: GROUP_SIZE,
         bits: 4,
+        lora: None,
     }
 }
 
@@ -2172,6 +2179,7 @@ fn random_weights(
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),
         group_size: GROUP_SIZE,
         bits: 8,
+        lora: None,
     }
 }
 
@@ -2401,6 +2409,7 @@ fn random_weights_gs(
         biases: upload(bytemuck::cast_slice(&biases), &[rows, groups], DType::BF16),
         group_size: gs,
         bits,
+        lora: None,
     }
 }
 
@@ -2446,6 +2455,7 @@ fn fused_route_limits_and_rejections() {
         biases: pool.view(0, &[n, k / gs]).expect("biases"),
         group_size: gs,
         bits,
+        lora: None,
     };
     let route = |w: &QuantWeights, m: usize| {
         let (n, k) = (w.out_features(), w.in_features());
@@ -2951,6 +2961,7 @@ fn gemv_q8_r1_i8_sets_mixed_group_size_matches_separate() {
             .expect("biases"),
             group_size: gs,
             bits: 8,
+            lora: None,
         }
     };
     let k = 2048usize;
@@ -3022,6 +3033,7 @@ fn gemv_q8_r1_i8_indirect_and_copy_barrier_match_direct() {
             .expect("biases"),
             group_size: gs,
             bits: 8,
+            lora: None,
         }
     };
     let k = 1024usize;
@@ -3145,6 +3157,7 @@ fn gemv_q8_r1_i8_sets_router_bf16_topk_e8_matches_separate() {
             .expect("biases"),
             group_size: gs,
             bits: 8,
+            lora: None,
         }
     };
     let rand_vec = |rng: &mut StdRng, n: usize, lo: f32, hi: f32| -> Vec<f32> {
@@ -3282,6 +3295,7 @@ fn gemv_q8_r1_i8_bf16_conv4_matches_separate() {
             .expect("biases"),
             group_size: gs,
             bits: 8,
+            lora: None,
         }
     };
     let rand_vec = |rng: &mut StdRng, n: usize, lo: f32, hi: f32| -> Vec<f32> {

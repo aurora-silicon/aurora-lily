@@ -120,6 +120,8 @@ pub struct QWeight {
     pub layout: QWeightLayout,
     /// Native MLX/oMLX packed weight (`None` for GGUF weights).
     pub mlx: Option<crate::weights::QuantWeights>,
+    /// Optional runtime LoRA adapter (`None` when `--lora` is not passed).
+    pub lora: Option<crate::lora::LoraAttachment>,
 }
 
 impl QWeight {
@@ -138,6 +140,7 @@ impl QWeight {
             row_bytes,
             layout: QWeightLayout::RowMajor,
             mlx: None,
+            lora: None,
         })
     }
 
@@ -152,6 +155,7 @@ impl QWeight {
     pub fn from_mlx(qw: crate::weights::QuantWeights) -> Result<Self> {
         let (rows, cols) = crate::kernels::mlx_f32::quant_dims(&qw)?;
         let empty = qw.codes.view(0, &[0])?;
+        let lora = qw.lora.clone();
         Ok(Self {
             t: empty,
             ty: GgmlType::F32,
@@ -160,6 +164,7 @@ impl QWeight {
             row_bytes: 0,
             layout: QWeightLayout::RowMajor,
             mlx: Some(qw),
+            lora,
         })
     }
 
@@ -184,6 +189,7 @@ impl QWeight {
             row_bytes,
             layout: QWeightLayout::Q8_0NaxTile16x32,
             mlx: None,
+            lora: None,
         })
     }
 
@@ -208,6 +214,7 @@ impl QWeight {
             row_bytes,
             layout: QWeightLayout::Q4KNaxTile16x32,
             mlx: None,
+            lora: None,
         })
     }
 
@@ -877,7 +884,8 @@ pub fn repack_q8_0_nax_tile_into(
             && u32::try_from(src.row_bytes).is_ok(),
         "repack_q8_0_nax_tile dimensions exceed u32"
     );
-    let dst = QWeight::new_repacked_q8_0(dst_t, src.cols, src.rows)?;
+    let mut dst = QWeight::new_repacked_q8_0(dst_t, src.cols, src.rows)?;
+    dst.lora = src.lora.clone();
     let pipeline =
         ctx.pipeline("glm53_repack_q8_0_nax16x32", SOURCE, MslVersion::V3_1)?;
     let n_blocks = src.cols / 32;
@@ -1012,7 +1020,8 @@ pub fn repack_q4_k_nax_tile_into(
             && u32::try_from(src.row_bytes).is_ok(),
         "repack_q4_k_nax_tile dimensions exceed u32"
     );
-    let dst = QWeight::new_repacked_q4_k(dst_t, src.cols, src.rows)?;
+    let mut dst = QWeight::new_repacked_q4_k(dst_t, src.cols, src.rows)?;
+    dst.lora = src.lora.clone();
     let pipeline =
         ctx.pipeline("glm53_repack_q4_k_nax16x32", SOURCE, MslVersion::V3_1)?;
     let n_blocks = src.cols / 32;
