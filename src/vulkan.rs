@@ -56,8 +56,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use crate::tensor::Tensor;
-
-include!(concat!(env!("OUT_DIR"), "/vulkan_kernels.rs"));
+use lily_shaders::KERNELS;
 
 pub type Pipeline = vk::Pipeline;
 

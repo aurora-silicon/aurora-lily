@@ -555,6 +555,7 @@ dependencies = [
  "clap",
  "half",
  "libc",
+ "lily-shaders",
  "minijinja",
  "minijinja-contrib",
  "png",
@@ -566,6 +567,10 @@ dependencies = [
  "tokenizers",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "lily-shaders"
+version = "0.1.0"
 
 [[package]]
 name = "log"

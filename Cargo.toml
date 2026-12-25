@@ -87,8 +87,12 @@ rayon = "1.12.0"
 rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
 # Vulkan (Borealis on Apple GPUs under Aurora Linux): `src/vulkan.rs` is
 # mounted as `crate::metal`. `ash` is the thin binding; it loads the system's
-# Vulkan loader at run time. The kernels are built by `build.rs` with `glslc`.
+# Vulkan loader at run time. The kernels are built by `crates/lily-shaders`
+# with `glslc`.
 ash = { version = "0.38", features = ["loaded"] }
+# Pre-compiled SPIR-V table kept out of `liblily` so Rust edits do not re-embed
+# 94 MB of shader bytes and shader edits stay isolated to per-shader rebuilds.
+lily-shaders = { path = "crates/lily-shaders" }
 # Stop-signal handling (`pthread_sigmask`/`sigwait`), `getpwuid_r`, `statvfs`,
 # `posix_fadvise`, `setpriority`, and `mmap` helpers.
 libc = "0.2.189"
@@ -100,3 +104,12 @@ rand = { version = "0.8.5", features = ["small_rng"] }
 # The kernels are the product; let LLVM see across module boundaries.
 lto = "thin"
 codegen-units = 1
+
+[profile.release-test]
+# Fast optimized profile for `cargo test --profile release-test`: keeps release
+# optimization level while disabling ThinLTO and single-CGU serialization so
+# unit-test binaries compile across cores without changing `[profile.release]`.
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
