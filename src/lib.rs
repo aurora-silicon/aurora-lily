@@ -104,6 +104,7 @@ pub mod ablate {
 }
 pub mod deepseek4;
 pub mod dflash2;
+pub mod dflash2_batch;
 pub mod embeddinggemma2;
 pub mod gemma4;
 pub mod gguf;

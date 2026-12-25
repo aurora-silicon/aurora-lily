@@ -168,11 +168,14 @@ use crate::weights::{
     expect_shape, infer_affine_bits,
 };
 
+mod batch_draft;
 mod forward;
 mod load;
 mod prefill;
 mod spec;
 mod state;
+
+pub(crate) use batch_draft::Qwen4BatchDraftScratch;
 
 use load::{compute_session_bytes_for, compute_session_peak};
 use state::{CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches};
@@ -1120,8 +1123,7 @@ impl Qwen4ExpGraphExec {
     }
 
     pub(crate) fn max_batch_rows(&self) -> usize {
-        if self.dflash2.is_some()
-            || self.acquire_reserve.is_some()
+        if self.acquire_reserve.is_some()
             || self.expert_cache.is_some()
             || self.loop_sidecar.is_some()
             || self.embed_paged.is_some()
