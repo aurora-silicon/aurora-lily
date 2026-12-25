@@ -1335,7 +1335,16 @@ impl<M: LanguageModel> SessionStore<M> {
                 }))
             {
                 let lcp = shared_prefix(toks, imgs, prompt, images).min(cap);
-                if best.is_none_or(|(b, _)| lcp > b) {
+                // Break equal-LCP ties in favor of the shorter lineage so an
+                // exact-prefix session (`toks.len() == lcp`) always wins over
+                // a longer divergent session and avoids invoking `decode`.
+                let better = match best {
+                    None => true,
+                    Some((b_lcp, b_toks)) => {
+                        lcp > b_lcp || (lcp == b_lcp && toks.len() < b_toks.len())
+                    }
+                };
+                if better {
                     best = Some((lcp, toks));
                 }
             }
@@ -1345,8 +1354,7 @@ impl<M: LanguageModel> SessionStore<M> {
                     toks[lcp..toks.len().min(lcp + DIVERGENT_TAIL_TOKENS)].to_vec(),
                     Some(toks),
                 ),
-                Some((_, toks)) => (0, Vec::new(), Some(toks)),
-                None => (0, Vec::new(), None),
+                _ => (0, Vec::new(), None),
             };
             let divergence = markers.zip(best_tokens).map(|(m, best_toks)| {
                 let mut div = classify_prefix_divergence(best_toks, prompt, m, decode);

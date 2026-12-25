@@ -1732,8 +1732,9 @@ impl Gemma4GraphExec {
             let target_ctx = options
                 .session_context
                 .map(|s| s.max_seq)
-                .unwrap_or(8192)
-                .clamp(4096, 16384);
+                .unwrap_or(model.context_cap)
+                .min(model.context_cap)
+                .max(4096.min(model.context_cap));
             let kv_reserved =
                 model.session_peak(capacity_cap(target_ctx), checkpoints) as u64;
             let vision_reserved = match model.vision_tower() {
@@ -2377,16 +2378,6 @@ impl Gemma4GraphExec {
 
     /// Notifies the active [`ExpertCache`] borrow manager BEFORE committing a
     /// KV allocation for `capacity` tokens (zero cost when `expert_cache` is
-    /// `None`).
-    fn prepare_kv_for_capacity(&self, capacity: usize) -> Result<()> {
-        if let Some(cache) = &self.expert_cache {
-            let kv_bytes =
-                session_bytes_with_ring(&self.cfg, capacity, 0, self.swa_ring_slots);
-            cache.prepare_kv_bytes(kv_bytes)?;
-        }
-        Ok(())
-    }
-
     /// Grows `state` capacity to at least `tokens`, deterministically
     /// reclaiming any conflicting borrowed expert slots BEFORE KV growth on
     /// low-RAM streaming loads.
@@ -2399,13 +2390,23 @@ impl Gemma4GraphExec {
         if tokens <= state.core.capacity() {
             return Ok(());
         }
-        if self.expert_cache.is_some() {
-            let max_cap = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
-            let mut target = state.core.capacity().max(1);
-            while target < tokens && target < max_cap {
-                target = (target * 2).min(max_cap);
+        if let Some(cache) = &self.expert_cache {
+            let (_new_cap, new_bytes) =
+                crate::experts::expert_cache::planned_kv_growth_bytes(
+                    state.core.capacity(),
+                    state.core.max_seq(),
+                    state.core.fixed_bytes(),
+                    state.core.bytes_per_token(),
+                    tokens,
+                );
+            let prev_bytes = state.accounted_kv_bytes;
+            cache.set_state_kv_bytes(state.borrow_state_id, new_bytes)?;
+            if let Err(err) = state.core.ensure_capacity(ctx, tokens) {
+                let _ = cache.set_state_kv_bytes(state.borrow_state_id, prev_bytes);
+                return Err(err);
             }
-            self.prepare_kv_for_capacity(target.min(max_cap))?;
+            state.accounted_kv_bytes = state.core.bytes() as u64;
+            return Ok(());
         }
         state.core.ensure_capacity(ctx, tokens)
     }
@@ -2551,8 +2552,34 @@ impl Gemma4GraphExec {
     ) -> Result<Gemma4GraphState> {
         let max_capacity = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
         let cap = capacity.max(1).min(max_capacity);
-        self.prepare_kv_for_capacity(cap)?;
-        Gemma4GraphState::new_from_plans(ctx, &self.state_plans(), cap, max_capacity)
+        let plans = self.state_plans();
+        if let Some(cache) = &self.expert_cache {
+            let state_id = cache.next_borrow_state_id();
+            let init_bytes =
+                session_bytes_with_ring(&self.cfg, cap, 0, self.swa_ring_slots);
+            cache.set_state_kv_bytes(state_id, init_bytes)?;
+            let mut state = match Gemma4GraphState::new_from_plans(
+                ctx,
+                &plans,
+                cap,
+                max_capacity,
+                state_id,
+                init_bytes,
+            ) {
+                Ok(state) => state,
+                Err(err) => {
+                    let _ = cache.set_state_kv_bytes(state_id, 0);
+                    return Err(err);
+                }
+            };
+            let actual_bytes = state.core.bytes() as u64;
+            if actual_bytes != init_bytes {
+                cache.set_state_kv_bytes(state_id, actual_bytes)?;
+                state.accounted_kv_bytes = actual_bytes;
+            }
+            return Ok(state);
+        }
+        Gemma4GraphState::new_from_plans(ctx, &plans, cap, max_capacity, 0, 0)
     }
 
     /// Allocates reusable scratch buffers sized for `capacity` tokens.
@@ -5079,13 +5106,9 @@ impl Gemma4GraphExec {
         }
         let _vision_guard = if let Some(cache) = &self.expert_cache
             && !media.is_empty()
+            && let Some(VisionTower::Loaded { bytes, .. }) = self.vision_tower()
         {
-            let vision_bytes = match self.vision_tower() {
-                Some(VisionTower::Loaded { bytes, .. }) => {
-                    (bytes as u64).clamp(64 << 20, 256 << 20)
-                }
-                _ => 64 << 20,
-            };
+            let vision_bytes = (bytes as u64).clamp(64 << 20, 256 << 20);
             cache.prepare_vision_bytes(vision_bytes)?;
             VisionBorrowGuard(Some(cache))
         } else {
@@ -5331,6 +5354,11 @@ pub(crate) struct Gemma4GraphState {
     pub(crate) core: UnifiedState,
     /// Index of the trailing `AuxTensor` slot holding F32 `[hidden]` `h_last`.
     h_last_idx: usize,
+    /// Per-state borrow-accounting ID (`0` on resident loads without an
+    /// `ExpertCache`).
+    borrow_state_id: u64,
+    /// Last KV byte footprint reported to `ExpertCache` for `borrow_state_id`.
+    accounted_kv_bytes: u64,
     /// Pending single-session verification pass, until `finish_speculation`.
     pub(crate) spec: Option<(usize, usize, Vec<u32>, usize, SamplingParams, usize)>,
     /// Last proposals whose kept distributions live in `Gemma4GraphDraft`.
@@ -5343,6 +5371,8 @@ impl Gemma4GraphState {
         plans: &[LayerStatePlan],
         capacity: usize,
         max_capacity: usize,
+        borrow_state_id: u64,
+        accounted_kv_bytes: u64,
     ) -> Result<Self> {
         ensure!(
             capacity <= max_capacity && max_capacity <= MAX_SEQ,
@@ -5353,7 +5383,14 @@ impl Gemma4GraphState {
             .checked_sub(1)
             .context("Gemma 4 state plans must include trailing h_last AuxTensor")?;
         let core = UnifiedState::new(ctx, plans, capacity, max_capacity, false)?;
-        Ok(Self { core, h_last_idx, spec: None, last_drafts: Vec::new() })
+        Ok(Self {
+            core,
+            h_last_idx,
+            borrow_state_id,
+            accounted_kv_bytes,
+            spec: None,
+            last_drafts: Vec::new(),
+        })
     }
 
     /// Returns the F32 `[hidden]` post-norm hidden state tensor for the last
@@ -5427,15 +5464,34 @@ impl Gemma4GraphState {
         ctx: &MetalContext,
         tokens: usize,
     ) -> Result<()> {
-        if tokens > self.core.capacity()
+        if tokens <= self.core.capacity() {
+            return Ok(());
+        }
+        if self.borrow_state_id != 0
             && crate::experts::expert_cache::has_active_borrow()
         {
-            let cur_cap = self.core.capacity().max(1);
-            let cur_bytes = self.core.bytes() as u64;
-            let scale = tokens.div_ceil(cur_cap) as u64;
-            let _ = crate::experts::expert_cache::prepare_active_kv_bytes(
-                cur_bytes.saturating_mul(scale.max(1)),
+            let (_new_cap, new_bytes) =
+                crate::experts::expert_cache::planned_kv_growth_bytes(
+                    self.core.capacity(),
+                    self.core.max_seq(),
+                    self.core.fixed_bytes(),
+                    self.core.bytes_per_token(),
+                    tokens,
+                );
+            let prev_bytes = self.accounted_kv_bytes;
+            let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
+                self.borrow_state_id,
+                new_bytes,
             )?;
+            if let Err(err) = self.core.ensure_capacity(ctx, tokens) {
+                let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
+                    self.borrow_state_id,
+                    prev_bytes,
+                );
+                return Err(err);
+            }
+            self.accounted_kv_bytes = self.core.bytes() as u64;
+            return Ok(());
         }
         self.core.ensure_capacity(ctx, tokens)
     }
@@ -5521,8 +5577,14 @@ struct MoeScratch {
 
 impl Drop for Gemma4GraphState {
     fn drop(&mut self) {
-        if crate::experts::expert_cache::has_active_borrow() {
-            let _ = crate::experts::expert_cache::prepare_active_kv_bytes(0);
+        if self.borrow_state_id != 0
+            && self.accounted_kv_bytes > 0
+            && crate::experts::expert_cache::has_active_borrow()
+        {
+            let _ = crate::experts::expert_cache::set_active_state_kv_bytes(
+                self.borrow_state_id,
+                0,
+            );
         }
     }
 }

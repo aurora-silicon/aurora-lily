@@ -947,6 +947,56 @@ fn spec_controller_plan_into_reuses_buffer_and_handles_plain_step_and_gating_syn
     assert!(!ctrl.is_self_gating());
     assert_eq!(ctrl.adaptive().depth(), 3);
 
+    // Hybrid DFlash2 -> MTP switch with `serial_ramp = true` must preserve
+    // the initial depth-2 serial ramp and roll back to 2 on partial acceptance.
+    let mut ramp_ctrl = SpecController::new(policy, true, true, true, false);
+    ramp_ctrl.sync_self_gating(true, false, 7, true);
+    assert_eq!(ramp_ctrl.active_neural_drafter(), Some(DrafterKind::Mtp));
+    assert!(!ramp_ctrl.is_self_gating());
+    assert_eq!(
+        ramp_ctrl.adaptive().depth(),
+        2,
+        "sync_self_gating(..., serial_ramp=true) must start MTP at depth 2"
+    );
+    // Partial accept at depth 2 must not ramp beyond 2.
+    for s in 0..6 {
+        let _ = ramp_ctrl.observe_verify(
+            50 + s,
+            ProposalSource::Neural(DrafterKind::Mtp),
+            2,
+            1,
+            10.0,
+            false,
+        );
+        assert!(ramp_ctrl.adaptive().depth() <= 2);
+    }
+    // Sustained full accepts ramp past 2, and a partial accept rolls back to 2.
+    for s in 0..24 {
+        let k = ramp_ctrl.adaptive().depth();
+        let _ = ramp_ctrl.observe_verify(
+            100 + s,
+            ProposalSource::Neural(DrafterKind::Mtp),
+            k,
+            k,
+            10.0 + k as f64 * 0.25,
+            false,
+        );
+    }
+    assert!(ramp_ctrl.adaptive().depth() > 2);
+    let _ = ramp_ctrl.observe_verify(
+        200,
+        ProposalSource::Neural(DrafterKind::Mtp),
+        3,
+        1,
+        12.0,
+        false,
+    );
+    assert_eq!(
+        ramp_ctrl.adaptive().depth(),
+        2,
+        "serial-ramp partial acceptance above depth 2 must roll back to 2"
+    );
+
     let p2 = ctrl.plan_next_proposals_into(
         &[10, 20, 30],
         false,

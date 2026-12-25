@@ -2,7 +2,7 @@
 //! requests a never-committed pass enqueued (`QueuedRequests`); of the
 //! read pool's dispatch (`run_claimed`); and of the GPU warmer (`Warmer`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -16,6 +16,10 @@ fn service() -> Arc<Service> {
         wake: Condvar::new(),
         control: Mutex::new(None),
         has_control: AtomicBool::new(false),
+        kv_states: Mutex::new(HashMap::new()),
+        live_kv_bytes: AtomicU64::new(0),
+        last_registered_state: AtomicU64::new(0),
+        next_state_id: AtomicU64::new(1),
         cancelled: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
         lookups: AtomicU64::new(0),
@@ -720,4 +724,377 @@ fn plan_single_slab_borrow_and_full_lifecycle_respect_slab_bounds() {
 
     // Slab smaller than or equal to min_base disables borrowing safely.
     assert!(plan_single_slab_borrow(0, 9, 9, slot_bytes, 0, budget).is_none());
+}
+
+#[test]
+fn gemma4_planned_state_kv_bytes_adds_fixed_swa_rings_once() {
+    use super::planned_kv_growth_bytes;
+
+    // Gemma 4 has ~210 MiB of fixed SWA rings + aux tensors and ~16 KiB/token
+    // of global KV. Growing from 4 -> 4096 tokens must NOT multiply the 210 MiB
+    // constant ring bytes by 1024 (~215 GiB); it must add `fixed_bytes` once.
+    const MIB: usize = 1 << 20;
+    const KIB: usize = 1 << 10;
+    let fixed_swa = 210 * MIB;
+    let per_tok = 16 * KIB;
+    let (new_cap, bytes) =
+        planned_kv_growth_bytes(4, 131_072, fixed_swa, per_tok, 4096);
+    assert_eq!(new_cap, 4096);
+    assert_eq!(bytes, (fixed_swa + 4096 * per_tok) as u64);
+
+    // Small increment doubles cur_cap up to max_seq (matching UnifiedState).
+    let (doubled_cap, doubled_bytes) =
+        planned_kv_growth_bytes(512, 1024, fixed_swa, per_tok, 600);
+    assert_eq!(doubled_cap, 1024);
+    assert_eq!(doubled_bytes, (fixed_swa + 1024 * per_tok) as u64);
+
+    // Clamps cleanly at max_seq.
+    let (clamped_cap, clamped_bytes) =
+        planned_kv_growth_bytes(700, 1024, fixed_swa, per_tok, 900);
+    assert_eq!(clamped_cap, 1024);
+    assert_eq!(clamped_bytes, (fixed_swa + 1024 * per_tok) as u64);
+}
+
+#[test]
+fn execute_borrow_control_clamps_kv_growth_past_reserved_without_aborting() {
+    use super::{
+        BorrowBudget, BorrowControl, BorrowReply, ExpertBorrowManager, LiveUsage, NONE,
+        SlotPolicy, UsageRanking, execute_borrow_control, plan_single_slab_borrow,
+    };
+
+    const MIB: u64 = 1 << 20;
+    let slot_bytes = 2 * MIB;
+    let budget = BorrowBudget {
+        total_budget_bytes: 128 * MIB,
+        fixed_resident_bytes: 20 * MIB,
+        kv_reserved_bytes: 16 * MIB,
+        vision_reserved_bytes: 6 * MIB,
+        safety_margin_bytes: 0,
+    };
+    let init = plan_single_slab_borrow(0, 24, 8, slot_bytes, 0, budget).expect("init");
+    let ranking = UsageRanking::uniform(4, 8);
+    let mut policy =
+        SlotPolicy::new(init.plan.base_slots, 4, 8, &ranking, 0.5).expect("policy");
+    let mut usage = LiveUsage::new(&ranking, init.plan.base_slots, 2);
+    let mut mgr = Some(ExpertBorrowManager::new(init.pool, init.plan));
+    let mut table = vec![vec![NONE; 8]; 4];
+
+    // Expand all 11 borrowable slots (8 from KV + 3 from vision).
+    let BorrowReply::Delta(d_grow) = execute_borrow_control(
+        BorrowControl::Expand,
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("expand") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_grow.slots_delta, 11);
+    assert_eq!(policy.borrowed_slots(), 11);
+
+    // Populate a high borrowed slot to verify eviction clears its table entry.
+    policy.assign_borrowed(23, 1, 6, false).expect("assign");
+    table[1][6] = 23;
+
+    // KV grows well past `kv_reserved_bytes` (64 MiB > 16 MiB, e.g. long >16K
+    // context or multiple concurrent sessions): must reclaim all 8 KV-borrowed
+    // slots cleanly WITHOUT returning Err!
+    let BorrowReply::Delta(d_over) = execute_borrow_control(
+        BorrowControl::PrepareKv { new_kv_active: 64 * MIB, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("over-reserved KV growth must reclaim cleanly, not abort") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_over.slots_delta, -8);
+    assert_eq!(table[1][6], NONE);
+    // Vision's 3 idle slots remain borrowed; KV's 8 slots are all reclaimed.
+    assert_eq!(policy.borrowed_slots(), 3);
+    assert_eq!(mgr.as_ref().expect("mgr").pool().idle_kv_bytes(), 0);
+
+    // Dropping KV back to 0 re-expands all 8 KV-borrowed slots.
+    let BorrowReply::Delta(d_back) = execute_borrow_control(
+        BorrowControl::PrepareKv { new_kv_active: 0, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("re-expand") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_back.slots_delta, 8);
+    assert_eq!(policy.borrowed_slots(), 11);
+}
+
+#[test]
+fn drain_prefetcher_for_borrow_quiesces_queued_inflight_and_landed_reads() {
+    use super::super::cache_replay::{NO_PREDICTION, PrefetchReplay};
+    use super::super::expert_prefetch::{
+        Launch, PredictionFile, PrefetchSetup, Prefetcher,
+    };
+    use super::{
+        BorrowBudget, BorrowControl, BorrowReply, ExpertBorrowManager, LiveUsage, NONE,
+        SlotPolicy, UsageRanking, drain_prefetcher_for_borrow, execute_borrow_control,
+        plan_single_slab_borrow,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    const LAYERS: usize = 4;
+    const EXPERTS: usize = 8;
+    const MIB: u64 = 1 << 20;
+
+    // Prediction file predicting cold experts 4, 5, 6, 7 across layers 0..4 at pos 0.
+    let width = 4;
+    let mut ids = vec![NO_PREDICTION; LAYERS * width];
+    for l in 0..LAYERS {
+        let base = l * width;
+        ids[base..base + 4].copy_from_slice(&[4, 5, 6, 7]);
+    }
+    let file = PredictionFile::new(ids, 1, LAYERS, width).expect("file");
+    let plan = PrefetchReplay::parse("0:4").expect("parse").expect("plan");
+    // Depth 2: 2 reads launch concurrently; the rest stay queued.
+    let setup = PrefetchSetup::new(plan, 2, file, LAYERS, EXPERTS).expect("setup");
+
+    let launched = Arc::new(AtomicUsize::new(0));
+    let inflight_finished = Arc::new(AtomicBool::new(false));
+    let launched_c = launched.clone();
+    let inflight_finished_c = inflight_finished.clone();
+    let launch: Launch = Box::new(move |reads, read, _lane| {
+        let idx = launched_c.fetch_add(1, Ordering::Relaxed);
+        if idx == 0 {
+            // Read 0 lands immediately (creates an unpublished landed read).
+            reads.landed(read, Duration::ZERO);
+        } else if idx == 1 {
+            // Read 1 stays in flight briefly on a background thread so
+            // `drain_prefetcher_for_borrow` must wait for it before shrink.
+            let done = inflight_finished_c.clone();
+            let reads = reads.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                done.store(true, Ordering::Release);
+                reads.landed(read, Duration::from_millis(15));
+            });
+        } else {
+            // Any subsequent read launched once lane 0 finishes lands immediately.
+            reads.landed(read, Duration::ZERO);
+        }
+    });
+
+    let slot_bytes = 2 * MIB;
+    let budget = BorrowBudget {
+        total_budget_bytes: 128 * MIB,
+        fixed_resident_bytes: 20 * MIB,
+        kv_reserved_bytes: 16 * MIB,
+        vision_reserved_bytes: 0,
+        safety_margin_bytes: 0,
+    };
+    let init = plan_single_slab_borrow(0, 24, 16, slot_bytes, 0, budget).expect("init");
+    let ranking = UsageRanking {
+        layers: LAYERS,
+        experts: EXPERTS,
+        counts: vec![(0..EXPERTS as u64).rev().map(|c| c + 1).collect(); LAYERS],
+    };
+    let mut policy =
+        SlotPolicy::new(init.plan.base_slots, LAYERS, EXPERTS, &ranking, 0.5)
+            .expect("policy");
+    let mut usage = LiveUsage::new(&ranking, init.plan.base_slots, 2);
+    let mut mgr = Some(ExpertBorrowManager::new(init.pool, init.plan));
+
+    // Expand to all 24 slots (16 base + 8 borrowed).
+    let BorrowReply::Delta(d_grow) = execute_borrow_control(
+        BorrowControl::Expand,
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |_, _| {},
+    )
+    .expect("expand") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_grow.slots_delta, 8);
+    assert_eq!(policy.n_slots(), 24);
+
+    let mut table = vec![vec![NONE; EXPERTS]; LAYERS];
+    for (slot, l, e) in policy.initial_fill() {
+        table[l][e] = slot;
+    }
+
+    let mut pf = Prefetcher::new(setup, LAYERS, EXPERTS, launch);
+    // Issue prefetches for token pos 0: populates landed (read 0), in-flight
+    // (read 1), and queued reads across the expanded 24-slot policy.
+    pf.taken(0, Some(0), 2, &mut policy, 1, 0, &mut |l, e, s| table[l][e] = s);
+
+    let outstanding_before = (0..LAYERS)
+        .flat_map(|l| (0..EXPERTS).map(move |e| (l, e)))
+        .filter(|&(l, e)| pf.is_outstanding(l, e))
+        .count();
+    assert!(
+        outstanding_before >= 2,
+        "expected queued/in-flight/landed prefetches before drain, got {outstanding_before}"
+    );
+
+    // Drain prefetcher BEFORE shrink_borrowed.
+    drain_prefetcher_for_borrow(
+        &mut pf,
+        LAYERS,
+        EXPERTS,
+        &mut policy,
+        &mut |l, e, s| table[l][e] = s,
+    );
+    assert!(
+        inflight_finished.load(Ordering::Acquire),
+        "in-flight background prefetch read must finish before shrink"
+    );
+    for l in 0..LAYERS {
+        for e in 0..EXPERTS {
+            assert!(
+                !pf.is_outstanding(l, e),
+                "layer {l} expert {e} still outstanding after drain"
+            );
+        }
+    }
+
+    // Reclaim all 8 borrowed slots (24 -> 16).
+    let BorrowReply::Delta(d_shrink) = execute_borrow_control(
+        BorrowControl::PrepareKv { new_kv_active: 16 * MIB, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("shrink after drain") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_shrink.slots_delta, -8);
+    assert_eq!(policy.n_slots(), 16);
+
+    // No table entry may point to an evicted slot >= 16, and every resident
+    // table entry must match `policy.slot_of`.
+    for (l, row) in table.iter().enumerate() {
+        for (e, &s) in row.iter().enumerate() {
+            if s != NONE {
+                assert!(
+                    (s as usize) < policy.n_slots(),
+                    "stale table entry layer {l} expert {e} -> slot {s} >= {}",
+                    policy.n_slots()
+                );
+                assert_eq!(policy.slot_of(l, e), Some(s));
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_states_kv_accounting_preserves_surviving_state_on_drop() {
+    use super::{
+        BorrowBudget, BorrowControl, BorrowReply, ExpertBorrowManager, LiveUsage,
+        SlotPolicy, UsageRanking, execute_borrow_control, plan_single_slab_borrow,
+    };
+
+    const MIB: u64 = 1 << 20;
+    let slot_bytes = 2 * MIB;
+    let budget = BorrowBudget {
+        total_budget_bytes: 128 * MIB,
+        fixed_resident_bytes: 20 * MIB,
+        kv_reserved_bytes: 16 * MIB,
+        vision_reserved_bytes: 0,
+        safety_margin_bytes: 0,
+    };
+    let init = plan_single_slab_borrow(0, 24, 16, slot_bytes, 0, budget).expect("init");
+    let ranking = UsageRanking::uniform(4, 8);
+    let mut policy =
+        SlotPolicy::new(init.plan.base_slots, 4, 8, &ranking, 0.5).expect("policy");
+    let mut usage = LiveUsage::new(&ranking, init.plan.base_slots, 2);
+    let mut mgr = Some(ExpertBorrowManager::new(init.pool, init.plan));
+
+    // Start with all 8 borrowable slots expanded.
+    let _ = execute_borrow_control(
+        BorrowControl::Expand,
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |_, _| {},
+    )
+    .expect("expand");
+
+    let svc = service();
+    let svc_worker = svc.clone();
+    let worker = std::thread::spawn(move || {
+        loop {
+            let queue = svc_worker.requests.lock().unwrap();
+            if svc_worker.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if svc_worker.has_control.load(Ordering::Acquire) {
+                let ctrl = svc_worker.control.lock().unwrap().take();
+                svc_worker.has_control.store(false, Ordering::Release);
+                if let Some(ctrl) = ctrl {
+                    drop(queue);
+                    let reply = execute_borrow_control(
+                        ctrl.op,
+                        mgr.as_mut(),
+                        &mut policy,
+                        &mut usage,
+                        |_, _| {},
+                    );
+                    let _ = ctrl.reply.send(reply);
+                    continue;
+                }
+            }
+            drop(svc_worker.wake.wait(queue).unwrap());
+        }
+    });
+
+    let stats_of = |svc: &Service| -> super::ExpertBorrowStats {
+        let BorrowReply::Stats(Some(st)) =
+            svc.send_control(BorrowControl::Stats).expect("stats")
+        else {
+            panic!("expected stats");
+        };
+        st
+    };
+
+    // State 1 allocates 4 MiB KV (2 borrowed slots reclaimed: 8 -> 6).
+    let s1 = svc.next_borrow_state_id();
+    let s2 = svc.next_borrow_state_id();
+    assert_ne!(s1, s2);
+    let d1 = svc.set_state_kv_bytes(s1, 4 * MIB).expect("s1 create");
+    assert_eq!(d1.slots_delta, -2);
+    assert_eq!(svc.live_kv_bytes(), 4 * MIB);
+    assert_eq!(stats_of(&svc).borrowed_slots, 6);
+
+    // State 2 overlaps with 6 MiB KV (aggregate = 10 MiB -> 3 more reclaimed: 6 -> 3).
+    let d2 = svc
+        .ensure_state_kv_registered(s2, 6 * MIB)
+        .expect("s2 register")
+        .expect("delta");
+    assert_eq!(d2.slots_delta, -3);
+    assert_eq!(svc.live_kv_bytes(), 10 * MIB);
+    assert_eq!(stats_of(&svc).borrowed_slots, 3);
+    // Repeated steady-state check for s2 is a no-op.
+    assert!(svc.ensure_state_kv_registered(s2, 6 * MIB).expect("noop").is_none());
+
+    // Dropping State 1 (`0` bytes) MUST preserve State 2's 6 MiB KV accounting
+    // (re-expanding ONLY the 2 slots freed by State 1: 3 -> 5, NOT 3 -> 8!).
+    let d_drop1 = svc.set_state_kv_bytes(s1, 0).expect("s1 drop");
+    assert_eq!(d_drop1.slots_delta, 2);
+    assert_eq!(svc.live_kv_bytes(), 6 * MIB);
+    assert_eq!(stats_of(&svc).borrowed_slots, 5);
+    assert_eq!(stats_of(&svc).idle_kv_bytes, 10 * MIB);
+
+    // Dropping State 2 releases the remaining 6 MiB and re-expands all 8 slots.
+    let d_drop2 = svc.set_state_kv_bytes(s2, 0).expect("s2 drop");
+    assert_eq!(d_drop2.slots_delta, 3);
+    assert_eq!(svc.live_kv_bytes(), 0);
+    assert_eq!(stats_of(&svc).borrowed_slots, 8);
+
+    svc.stop.store(true, Ordering::Release);
+    svc.wake.notify_all();
+    worker.join().expect("worker join");
 }
