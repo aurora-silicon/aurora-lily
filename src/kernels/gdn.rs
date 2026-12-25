@@ -1698,6 +1698,7 @@ pub fn gated_rmsnorm_to_i8_g32_b_qs<'a>(
     eps: f32,
     gate_act: GdnGate,
 ) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    ensure!(ctx.shader_int8(), "gated_rmsnorm_to_i8_g32_b_qs requires shaderInt8");
     let dim = GDN_HEAD_DIM;
     let k = num_heads * dim;
     ensure!(
@@ -1715,8 +1716,9 @@ pub fn gated_rmsnorm_to_i8_g32_b_qs<'a>(
     ensure!(
         x.binding().1.is_multiple_of(4)
             && gate.binding().1.is_multiple_of(4)
-            && w.binding().1.is_multiple_of(4),
-        "gated_rmsnorm_to_i8_g32_b_qs requires 4-byte aligned x/gate/w"
+            && w.binding().1.is_multiple_of(4)
+            && scratch.binding().1.is_multiple_of(4),
+        "gated_rmsnorm_to_i8_g32_b_qs requires 4-byte aligned x/gate/w/scratch"
     );
     let (aq_b, sx_b, qs_b) = crate::kernels::quant::i8_b_qs_bindings(scratch, m, k)?;
     let pipe =
