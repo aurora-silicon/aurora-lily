@@ -101,9 +101,9 @@ libc = "0.2.189"
 rand = { version = "0.8.5", features = ["small_rng"] }
 
 [profile.release]
-# The kernels are the product; let LLVM see across module boundaries.
+# The kernels are the product; ThinLTO already optimizes across module and
+# codegen-unit boundaries without serializing LLVM codegen onto one core.
 lto = "thin"
-codegen-units = 1
 
 [profile.release-test]
 # Fast optimized profile for `cargo test --profile release-test`: keeps release
