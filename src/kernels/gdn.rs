@@ -6,6 +6,9 @@ use crate::kernels::{Pos, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
+#[cfg(target_os = "linux")]
+type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
+
 /// Compiled GDN key/value head dimension.
 pub const GDN_HEAD_DIM: usize = 128;
 
@@ -1671,6 +1674,68 @@ pub fn gated_rmsnorm(
         &[&u32_bytes(d), &eps.to_ne_bytes(), &u32_bytes(gate_act as usize)],
         Grid::Threadgroups { groups: (rows, 1, 1), threadgroup: (256, 1, 1) },
     )
+}
+
+/// Fused producer-side GDN gated RMSNorm (`D == 128`) and Splash-rule dynamic
+/// INT8 `MatB_i8` activation quantization with SoA F32 `(sx_b, qs_b)` row sums
+/// into `scratch`.
+///
+/// Bit-identical to `gated_rmsnorm(x, gate, w, out, eps, gate_act)` followed
+/// by `quant::quant_bf16_to_i8_g32_b_qs(out, scratch)`, eliminating the
+/// intermediate BF16 round-trip, standalone quantize dispatch, and cross-die
+/// barrier before `out_proj` (`gemm_q{4,8}_nt_nax_i8_m128`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gated_rmsnorm_to_i8_g32_b_qs<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    gate: &Tensor,
+    w: &Tensor,
+    scratch: &'a Tensor,
+    m: usize,
+    num_heads: usize,
+    eps: f32,
+    gate_act: GdnGate,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>, BufferBinding<'a>)> {
+    let dim = GDN_HEAD_DIM;
+    let k = num_heads * dim;
+    ensure!(
+        m > 0 && num_heads > 0 && w.numel() == dim && w.dtype() == DType::F32,
+        "gated_rmsnorm_to_i8_g32_b_qs expects m > 0, H > 0, F32 w[{dim}]"
+    );
+    ensure!(
+        x.dtype() == DType::BF16
+            && gate.dtype() == DType::BF16
+            && x.numel() == m * k
+            && gate.numel() == m * k,
+        "gated_rmsnorm_to_i8_g32_b_qs expects BF16 x/gate of {} elems",
+        m * k
+    );
+    ensure!(
+        x.binding().1.is_multiple_of(4)
+            && gate.binding().1.is_multiple_of(4)
+            && w.binding().1.is_multiple_of(4),
+        "gated_rmsnorm_to_i8_g32_b_qs requires 4-byte aligned x/gate/w"
+    );
+    let (aq_b, sx_b, qs_b) = crate::kernels::quant::i8_b_qs_bindings(scratch, m, k)?;
+    let pipe =
+        ctx.pipeline("gated_rmsnorm_to_i8_g32_b_qs", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[x.binding(), gate.binding(), w.binding(), aq_b, sx_b, qs_b],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(num_heads),
+            &eps.to_ne_bytes(),
+            &u32_bytes(gate_act as usize),
+        ],
+        Grid::Threadgroups {
+            groups: (num_heads, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    Ok((aq_b, sx_b, qs_b))
 }
 
 #[cfg(test)]

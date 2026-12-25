@@ -27,6 +27,117 @@ fn qsa_blk_overlap_enabled() -> bool {
     false
 }
 
+/// Whether producer-side fused INT8 activation quantization (`gated_rmsnorm` /
+/// `sigmoid_mul` -> `MatB_i8` + `(sx_b, qs_b)` row sums) before affine Q4/Q8
+/// `out_proj` / `o_proj` is enabled (default ON; opt-out via
+/// `LILY_FUSED_PRODUCER_I8_PREP=0`).
+#[cfg(target_os = "linux")]
+fn fused_producer_i8_prep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_FUSED_PRODUCER_I8_PREP").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Whether `mixer_hc` epilogue fusion (`gemm_skinny_cmat_hc_inject`) extends
+/// up to `m = 16` (`skinny::DENSE_SMALLM_THRESHOLD`, default ON; opt-out via
+/// `LILY_FUSED_MIXER_HC_WIDE=0`).
+#[cfg(target_os = "linux")]
+fn fused_mixer_hc_wide_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_FUSED_MIXER_HC_WIDE").ok().as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Minimum batch rows and output columns matching `moe_ffn::project_mat_affine_base`
+/// for the direct 2x INT8 NAX dense affine Q4/Q8 GEMM (`gemm_q{4,8}_nt_nax_i8_m128`).
+#[cfg(target_os = "linux")]
+const AFFINE_I8_DENSE_MIN_M: usize = 128;
+#[cfg(target_os = "linux")]
+const AFFINE_I8_DENSE_MIN_N: usize = 512;
+
+/// Returns the affine weight when `gemm_q{4,8}_nt_nax_i8_m128` can directly
+/// consume producer-emitted `(aq_b, sx_b, qs_b)` in `dequant` for `w` without
+/// materializing BF16 `sample_a` or running standalone `i8_quant_bf16_to_g32_b_qs`.
+#[cfg(target_os = "linux")]
+fn affine_i8_producer_target<'w>(
+    ctx: &MetalContext,
+    sample_a: &Tensor,
+    w: &'w LinearWeights,
+    branch_out: &Tensor,
+    dequant: &Tensor,
+    m: usize,
+    hc_inject: Option<HcInjectTarget<'_>>,
+) -> Option<&'w QuantWeights> {
+    if !fused_producer_i8_prep_enabled()
+        || m < AFFINE_I8_DENSE_MIN_M
+        || hc_inject.is_some()
+        || w.has_lora()
+    {
+        return None;
+    }
+    let aw = w.affine().ok()?;
+    if aw.out_features() >= AFFINE_I8_DENSE_MIN_N
+        && crate::kernels::quant::affine_i8_dense_enabled(ctx)
+        && crate::kernels::quant::affine_i8_dense_takes(sample_a, aw, branch_out)
+        && crate::kernels::quant::i8_b_qs_scratch_bytes(m, aw.in_features())
+            .is_some_and(|need| dequant.byte_len() >= need)
+    {
+        Some(aw)
+    } else {
+        None
+    }
+}
+
+/// Dispatches `gemm_q{4,8}_nt_nax_i8_m128` directly on pre-quantized
+/// `(aq_b, sx_b, qs_b)` emitted by a fused producer shader (`gated_rmsnorm_to_i8_g32_b_qs`
+/// or `attn_gate_mul_to_i8_g32_b_qs`) into `dequant`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_affine_i8_branch_out(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    branch_out: &Tensor,
+    dequant: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let (n, k) = (w.out_features(), w.in_features());
+    let (aq_b, sx_b, qs_b) = crate::kernels::quant::i8_b_qs_bindings(dequant, m, k)?;
+    let kernel =
+        if w.bits == 8 { "gemm_q8_nt_nax_i8_m128" } else { "gemm_q4_nt_nax_i8_m128" };
+    let pipe = ctx.pipeline(kernel, "", crate::metal::MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[
+            aq_b,
+            sx_b,
+            qs_b,
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            branch_out.binding(),
+        ],
+        &[
+            &(m as u32).to_ne_bytes(),
+            &(n as u32).to_ne_bytes(),
+            &(k as u32).to_ne_bytes(),
+            &(w.group_size as u32).to_ne_bytes(),
+        ],
+        crate::metal::Grid::Threadgroups {
+            groups: (n.div_ceil(64), m.div_ceil(128), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 impl Qwen4ExpGraphExec {
     // --- n-gram staging / gather -------------------------------------------
 
@@ -2295,6 +2406,74 @@ impl Qwen4ExpGraphExec {
             dequant,
         )?;
         pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
+        #[cfg(target_os = "linux")]
+        if ps.m > crate::kernels::gdn::GDN_VERIFY_MAX_ROWS
+            && capture.is_none()
+            && ps.gdn_out.binding().1.is_multiple_of(4)
+            && ps.z.binding().1.is_multiple_of(4)
+            && w.norm_w.binding().1.is_multiple_of(4)
+            && let Some(aw) = affine_i8_producer_target(
+                ctx,
+                &ps.gdn_gated,
+                &w.out_proj,
+                &ps.branch_out,
+                dequant,
+                ps.m,
+                hc_inject,
+            )
+        {
+            let conv_in = &conv_windows[conv_slot];
+            let conv_out = &conv_windows[1 - conv_slot];
+            conv1d_prefill(
+                ctx,
+                pass,
+                conv_in,
+                conv_out,
+                &ps.qkv,
+                &w.conv_w,
+                &ps.qkv_conv,
+            )?;
+            pass.level_barrier(&[&ps.qkv_conv, conv_out])?;
+            let staging = ps.gdn_stage.staging();
+            gdn_prefill_mid(
+                ctx,
+                pass,
+                &ps.qkv_conv,
+                &ps.a,
+                &ps.b,
+                &w.a_log,
+                &w.dt_bias,
+                &staging,
+                gdn_state,
+                &ps.gdn_out,
+                self.gdn_scale,
+                self.cfg.linear_num_key_heads,
+                None,
+            )?;
+            pass.level_barrier(&[&ps.gdn_out, gdn_state])?;
+            crate::kernels::gdn::gated_rmsnorm_to_i8_g32_b_qs(
+                ctx,
+                pass,
+                &ps.gdn_out,
+                &ps.z,
+                &w.norm_w,
+                dequant,
+                ps.m,
+                self.cfg.linear_num_value_heads,
+                self.cfg.rms_norm_eps,
+                self.gdn_gate,
+            )?;
+            pass.level_barrier(&[dequant])?;
+            dispatch_affine_i8_branch_out(
+                ctx,
+                pass,
+                aw,
+                &ps.branch_out,
+                dequant,
+                ps.m,
+            )?;
+            return Ok(false);
+        }
         self.gdn_batched_core(
             ctx,
             pass,
@@ -2365,6 +2544,59 @@ impl Qwen4ExpGraphExec {
             )?;
         }
         pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])?;
+        #[cfg(target_os = "linux")]
+        let i8_target = if ps.gate.binding().1.is_multiple_of(4)
+            && ps.attn_o.binding().1.is_multiple_of(4)
+        {
+            affine_i8_producer_target(
+                ctx,
+                &ps.attn_gated,
+                &w.o_proj,
+                &ps.branch_out,
+                dequant,
+                ps.m,
+                hc_inject,
+            )
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(aw) = i8_target {
+            if self.attn_batched_core_inner(
+                ctx,
+                pass,
+                w,
+                ps,
+                k_cache,
+                v_cache,
+                idx_keys,
+                blk_keys,
+                at,
+                theta,
+                rope,
+                Some(dequant),
+            )? {
+                dispatch_affine_i8_branch_out(
+                    ctx,
+                    pass,
+                    aw,
+                    &ps.branch_out,
+                    dequant,
+                    ps.m,
+                )?;
+                return Ok(false);
+            }
+            return self.project_branch_out(
+                ctx,
+                pass,
+                &ps.attn_gated,
+                &w.o_proj,
+                &ps.branch_out,
+                Some(dequant),
+                ps.m,
+                hc_inject,
+            );
+        }
         self.attn_batched_core(
             ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
         )?;
@@ -2395,6 +2627,34 @@ impl Qwen4ExpGraphExec {
         theta: f32,
         rope: Rope<'_>,
     ) -> Result<()> {
+        let _ = self.attn_batched_core_inner(
+            ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Runs batched attention and its output gate; when `fuse_i8_scratch` is
+    /// `Some(dequant)` and the unfused `sigmoid_mul_bf16` epilogue is reached,
+    /// fuses `attn_gate_mul_to_i8_g32_b_qs` directly into `dequant` and returns
+    /// `Ok(true)` so the caller can dispatch `gemm_q{4,8}_nt_nax_i8_m128`
+    /// without materializing `ps.attn_gated` or taking an extra barrier.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batched_core_inner(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnW,
+        ps: &PrefillScratch,
+        k_cache: &KvCache,
+        v_cache: &KvCache,
+        idx_keys: &Tensor,
+        blk_keys: &Tensor,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
+        fuse_i8_scratch: Option<&Tensor>,
+    ) -> Result<bool> {
         let cfg = &self.cfg;
         let eps = cfg.rms_norm_eps;
         let rot = cfg.rotary_dim();
@@ -2654,34 +2914,62 @@ impl Qwen4ExpGraphExec {
                 }
             }
         };
-        let dense_attn =
-            |q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor| -> Result<()> {
-                #[cfg(target_os = "linux")]
-                if ctx.matrix_units()
-                    && q.shape()[0] <= SDPA_ROWS_SPLIT_MAX_ROWS
-                    && ps.attn_rows_split.numel()
-                        >= sdpa_rows_split_scratch_numel(
-                            q.shape()[0],
-                            nq,
-                            hd,
-                            pos.max + q.shape()[0],
-                        )
+        let dense_attn = |q: &Tensor,
+                          k: &Tensor,
+                          v: &Tensor,
+                          out: &Tensor,
+                          gated_target: Option<(&Tensor, &Tensor)>|
+         -> Result<bool> {
+            #[cfg(target_os = "linux")]
+            if ctx.matrix_units()
+                && q.shape()[0] <= SDPA_ROWS_SPLIT_MAX_ROWS
+                && ps.attn_rows_split.numel()
+                    >= sdpa_rows_split_scratch_numel(
+                        q.shape()[0],
+                        nq,
+                        hd,
+                        pos.max + q.shape()[0],
+                    )
+            {
+                if let Some((g, gated_out)) = gated_target
+                    && g.binding().1.is_multiple_of(4)
+                    && gated_out.binding().1.is_multiple_of(4)
                 {
-                    return sdpa_rows_split(
+                    crate::kernels::attention::sdpa_rows_split_bf16_gated(
                         ctx,
                         pass,
                         q,
                         k,
                         v,
-                        out,
+                        g,
+                        gated_out,
                         pos,
                         self.attn_scale,
                         &ps.attn_rows_split,
-                    );
+                    )?;
+                    return Ok(true);
                 }
-                sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
-            };
-        let try_dense_split_q8 = |q: &Tensor, out: &Tensor| -> Result<bool> {
+                sdpa_rows_split(
+                    ctx,
+                    pass,
+                    q,
+                    k,
+                    v,
+                    out,
+                    pos,
+                    self.attn_scale,
+                    &ps.attn_rows_split,
+                )?;
+                return Ok(false);
+            }
+            let _ = gated_target;
+            sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)?;
+            Ok(false)
+        };
+        let try_dense_split_q8 = |q: &Tensor,
+                                  out: &Tensor,
+                                  gate: Option<&Tensor>|
+         -> Result<bool> {
             #[cfg(target_os = "linux")]
             {
                 let q_rows = q.shape()[0];
@@ -2699,8 +2987,27 @@ impl Qwen4ExpGraphExec {
                             pos.max + q_rows,
                         )
                 {
-                    match k_cache.kv().format()? {
-                        KvFormat::Q8 => {
+                    let g_ok = gate.filter(|g| {
+                        g.binding().1.is_multiple_of(4)
+                            && out.binding().1.is_multiple_of(4)
+                    });
+                    match (k_cache.kv().format()?, g_ok) {
+                        (KvFormat::Q8, Some(g)) => {
+                            crate::kernels::attention::sdpa_rows_split_q8_bf16_gated(
+                                ctx,
+                                pass,
+                                q,
+                                k_cache,
+                                v_cache,
+                                g,
+                                out,
+                                pos,
+                                self.attn_scale,
+                                &ps.attn_rows_split,
+                            )?;
+                            return Ok(true);
+                        }
+                        (KvFormat::Q8, None) => {
                             sdpa_rows_split_q8(
                                 ctx,
                                 pass,
@@ -2714,7 +3021,22 @@ impl Qwen4ExpGraphExec {
                             )?;
                             return Ok(true);
                         }
-                        KvFormat::Q4 => {
+                        (KvFormat::Q4, Some(g)) => {
+                            crate::kernels::attention::sdpa_rows_split_q4_bf16_gated(
+                                ctx,
+                                pass,
+                                q,
+                                k_cache,
+                                v_cache,
+                                g,
+                                out,
+                                pos,
+                                self.attn_scale,
+                                &ps.attn_rows_split,
+                            )?;
+                            return Ok(true);
+                        }
+                        (KvFormat::Q4, None) => {
                             sdpa_rows_split_q4(
                                 ctx,
                                 pass,
@@ -2728,7 +3050,22 @@ impl Qwen4ExpGraphExec {
                             )?;
                             return Ok(true);
                         }
-                        KvFormat::Nvfp4 => {
+                        (KvFormat::Nvfp4, Some(g)) => {
+                            crate::kernels::attention::sdpa_rows_split_nvfp4_bf16_gated(
+                                    ctx,
+                                    pass,
+                                    q,
+                                    k_cache,
+                                    v_cache,
+                                    g,
+                                    out,
+                                    pos,
+                                    self.attn_scale,
+                                    &ps.attn_rows_split,
+                                )?;
+                            return Ok(true);
+                        }
+                        (KvFormat::Nvfp4, None) => {
                             sdpa_rows_split_nvfp4(
                                 ctx,
                                 pass,
@@ -2742,11 +3079,11 @@ impl Qwen4ExpGraphExec {
                             )?;
                             return Ok(true);
                         }
-                        KvFormat::Bf16 => {}
+                        (KvFormat::Bf16, _) => {}
                     }
                 }
             }
-            let _ = (q, out);
+            let _ = (q, out, gate);
             Ok(false)
         };
 
@@ -2780,7 +3117,8 @@ impl Qwen4ExpGraphExec {
                 &ps.attn_rows_split,
             )?;
             if dense_rows == m {
-                return pass.level_barrier(&[&ps.attn_gated]);
+                pass.level_barrier(&[&ps.attn_gated])?;
+                return Ok(false);
             }
             true
         } else {
@@ -2790,9 +3128,25 @@ impl Qwen4ExpGraphExec {
         let dense_gated = false;
 
         if pos.max + m <= idx.dense_limit() {
-            if !try_dense_split_q8(&ps.q, &ps.attn_o)? {
+            let can_gate_in_combine = fuse_i8_scratch.is_none()
+                && ps.gate.binding().1.is_multiple_of(4)
+                && ps.attn_gated.binding().1.is_multiple_of(4);
+            if can_gate_in_combine
+                && try_dense_split_q8(&ps.q, &ps.attn_gated, Some(&ps.gate))?
+            {
+                pass.level_barrier(&[&ps.attn_gated])?;
+                return Ok(false);
+            }
+            if !can_gate_in_combine && try_dense_split_q8(&ps.q, &ps.attn_o, None)? {
+                // falls through to sigmoid_mul or fused i8 prep below
+            } else {
                 let (k_dense, v_dense) = dense_kv(pos.max + m)?;
-                dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+                let gated_target =
+                    can_gate_in_combine.then_some((&ps.gate, &ps.attn_gated));
+                if dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o, gated_target)? {
+                    pass.level_barrier(&[&ps.attn_gated])?;
+                    return Ok(false);
+                }
             }
         } else {
             let sparse_rows = m.saturating_sub(dense_rows);
@@ -2814,12 +3168,12 @@ impl Qwen4ExpGraphExec {
             if dense_rows > 0 && !dense_gated {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
-                if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
+                if staged_kv.is_some() || !try_dense_split_q8(&q, &out, None)? {
                     let (k_dense, v_dense) = match staged_kv {
                         Some(kv) => kv,
                         None => dense_kv(pos.max + dense_rows)?,
                     };
-                    dense_attn(&q, k_dense, v_dense, &out)?;
+                    let _ = dense_attn(&q, k_dense, v_dense, &out, None)?;
                 }
             }
             let mut gated_in_place = false;
@@ -2961,12 +3315,30 @@ impl Qwen4ExpGraphExec {
                 }
             }
             if gated_in_place {
-                return pass.level_barrier(&[&ps.attn_gated]);
+                pass.level_barrier(&[&ps.attn_gated])?;
+                return Ok(false);
             }
         }
         pass.level_barrier(&[&ps.attn_o])?;
+        #[cfg(target_os = "linux")]
+        if let Some(dequant) = fuse_i8_scratch {
+            crate::kernels::attention::attn_gate_mul_to_i8_g32_b_qs(
+                ctx,
+                pass,
+                &ps.gate,
+                &ps.attn_o,
+                dequant,
+                m,
+                nq * hd,
+            )?;
+            pass.level_barrier(&[dequant])?;
+            return Ok(true);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = fuse_i8_scratch;
         sigmoid_mul_bf16(ctx, pass, &ps.gate, &ps.attn_o, &ps.attn_gated)?;
-        pass.level_barrier(&[&ps.attn_gated])
+        pass.level_barrier(&[&ps.attn_gated])?;
+        Ok(false)
     }
 
     /// Encodes a batched trunk pass (prefill or speculative verify) without
@@ -3124,6 +3496,14 @@ impl Qwen4ExpGraphExec {
         };
 
         let fuse_epilogue = m <= GEMV_MAX_ROWS_WIDE;
+        #[cfg(target_os = "linux")]
+        let fuse_mixer_epilogue = if fused_mixer_hc_wide_enabled() {
+            m <= skinny::DENSE_SMALLM_THRESHOLD
+        } else {
+            fuse_epilogue
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fuse_mixer_epilogue = fuse_epilogue;
         let mut pending_inject = false;
         let num_layers = self.layers.len();
         let run_batch_layer = |li: usize,
@@ -3282,7 +3662,7 @@ impl Qwen4ExpGraphExec {
                 )?;
             }
 
-            let mixer_hc = fuse_epilogue.then_some(HcInjectTarget {
+            let mixer_hc = fuse_mixer_epilogue.then_some(HcInjectTarget {
                 hyper: &ps.hyper,
                 inj: &ps.hc.inj,
                 g,

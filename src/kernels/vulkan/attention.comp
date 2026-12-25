@@ -8,18 +8,28 @@
 #if defined(KERNEL_scatter_kv_bf16_bits) || defined(KERNEL_sdpa_decode_split64_bf16_bits) || \
     defined(KERNEL_sdpa_decode_combine_bits) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
     defined(KERNEL_sdpa_decode_combine_bf16_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_256_bits) || defined(KERNEL_sdpa_decode_combine_256_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_256_bf16_gate_bits) || \
     defined(KERNEL_sdpa_prefill_rows) || defined(KERNEL_sdpa_prefill_tiled) || \
     defined(KERNEL_sdpa_rows_split_q8) || defined(KERNEL_sdpa_rows_split_nvfp4) || \
     defined(KERNEL_sdpa_rows_split_q4) || \
-    defined(KERNEL_sdpa_rows_split_combine_bits)
+    defined(KERNEL_sdpa_rows_split_combine_bits) || \
+    defined(KERNEL_sdpa_rows_split_combine_bf16_gate_bits)
 #define LILY_BF16_BITS
 #endif
+#ifdef KERNEL_attn_gate_mul_to_i8_g32_b_qs
+#define LILY_PRECISE_ISOLATED
+#endif
 #include "common.glsl"
+#ifdef KERNEL_attn_gate_mul_to_i8_g32_b_qs
+#include "int8_act.glsl"
+#endif
 #include "attention_common.glsl"
 #include "nvfp4_common.glsl"
 #include "q4_common.glsl"
 #if defined(KERNEL_sdpa_prefill_nax_qdev128) || defined(KERNEL_sdpa_prefill_nax_k64) || \
-    defined(KERNEL_sdpa_rows_split_nax) || defined(KERNEL_sdpa_rows_split_combine)
+    defined(KERNEL_sdpa_rows_split_nax) || defined(KERNEL_sdpa_rows_split_combine) || \
+    defined(KERNEL_sdpa_rows_split_combine_bf16_gate)
 #include "matmul.glsl"
 #endif
 
@@ -1015,71 +1025,136 @@ void main() {
 }
 #endif
 
-// The rows' outputs from sdpa_rows_split_nax's tiles: threadgroup (head,
-// row), a thread per four head dims. The tiles of a row past its keys hold
-// a maximum of -inf and add nothing; tiles past the length were not run.
-#ifdef KERNEL_sdpa_rows_split_combine
+// Ordered shared-max split-K combine for `sdpa_rows_split*` (D = 256, 64
+// threads = 2 subgroups, one vec4 per thread). Computes the shared max across
+// all splits in parallel once, evaluates `exp(sm - m)` once per split in
+// 256-split shared-memory chunks (64x fewer `exp()` calls than per-thread
+// scans), and accumulates `l` and `acc` in strictly ascending split order with
+// 4x split-prefetch `F32x4` loads so speculative verification stays bit-exact.
+// The `_bf16_gate[_bits]` variants fold Qwen4's `sigmoid_mul_bf16(gate, o)`
+// directly into the vectorized epilogue.
+#if defined(KERNEL_sdpa_rows_split_combine) || defined(KERNEL_sdpa_rows_split_combine_bits) || \
+    defined(KERNEL_sdpa_rows_split_combine_bf16_gate) || defined(KERNEL_sdpa_rows_split_combine_bf16_gate_bits)
+shared float rsc_max[2];
+shared float rsc_w[256];
+shared float rsc_l[256];
 void main() {
-    // Arguments: the split kernel's scratch, the output [M, nq, 256].
-    uint base_len = arg_u32(2), M = arg_u32(3), nq = arg_u32(4), splits = arg_u32(5);
-    uint hq = threadgroup_position_in_grid.x, row = threadgroup_position_in_grid.y;
-    uint d4 = thread_index_in_threadgroup;
-    uint n = min(splits, (base_len + M + 127u) / 128u);
-    uint first = (row * nq + hq) * splits;
-    F32 stats = F32(arg(0) + 4 * (uint64_t(M * nq * splits) * 256));
-    float m = NEG_INFINITY;
-    for (uint s = 0; s < n; ++s) m = max(m, stats.v[2 * (first + s)]);
-    float l = 0.0;
-    vec4 acc = vec4(0.0);
-    F32x4 part = F32x4(arg(0));
-    for (uint s = 0; s < n; ++s) {
-        vec2 st = vec2(stats.v[2 * (first + s)], stats.v[2 * (first + s) + 1]);
-        // A tile past a row's keys holds `(-inf, 0)`; skip it (as
-        // `sdpa_rows_split_combine_bits` does) so stale scratch cannot
-        // poison the row through `0.0 * partials`.
-        if (st.y > 0.0) {
-            float w = exp(st.x - m);
-            l += w * st.y;
-            acc += w * part.v[(first + s) * 64 + d4];
-        }
-    }
-    uint64_t o_row = arg(1) + 2 * (uint64_t(row * nq + hq) * 256);
-    U32x2(o_row).v[d4] = mat_bf16_words(acc / l);
-}
+#if defined(KERNEL_sdpa_rows_split_combine_bf16_gate) || defined(KERNEL_sdpa_rows_split_combine_bf16_gate_bits)
+    // Buffers: 0 scratch, 1 gate [M, nq, 256], 2 out [M, nq, 256].
+    const uint base_len = arg_u32(3), M = arg_u32(4), nq = arg_u32(5), splits = arg_u32(6);
+#ifdef LILY_BF16_BITS
+    const uint split_keys = arg_u32(7);
+#else
+    const uint split_keys = 128u;
 #endif
-
-// Non-matrix-unit (LILY_BF16_BITS) combine for `sdpa_rows_split_q8`: reduces
-// `splits` key tiles of `split_keys` keys into BF16 `out [M, nq, 256]`.
-// Guards `st.y > 0.0` so empty causal splits past `base_len + row` need not
-// zero their partial buffer.
-#ifdef KERNEL_sdpa_rows_split_combine_bits
-void main() {
-    const uint base_len = arg_u32(2), M = arg_u32(3), nq = arg_u32(4);
-    const uint splits = arg_u32(5), split_keys = arg_u32(6);
-    const uint hq = threadgroup_position_in_grid.x, row = threadgroup_position_in_grid.y;
-    const uint d4 = thread_index_in_threadgroup;
+    const uint64_t gate_base = arg(1);
+    const uint64_t out_base = arg(2);
+#else
+    // Buffers: 0 scratch, 1 out [M, nq, 256].
+    const uint base_len = arg_u32(2), M = arg_u32(3), nq = arg_u32(4), splits = arg_u32(5);
+#ifdef LILY_BF16_BITS
+    const uint split_keys = arg_u32(6);
+#else
+    const uint split_keys = 128u;
+#endif
+    const uint64_t out_base = arg(1);
+#endif
+    const uint hq = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint d4 = thread_index_in_threadgroup; // 0..63
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
     const uint n = min(splits, (base_len + M + split_keys - 1u) / split_keys);
     const uint first = (row * nq + hq) * splits;
-    F32 stats = F32(arg(0) + 4u * (uint64_t(M * nq * splits) * 256u));
-    float m = NEG_INFINITY;
-    for (uint s = 0u; s < n; ++s) m = max(m, stats.v[2u * (first + s)]);
+    F32 stats = F32(arg(0) + 4u * (uint64_t(M * nq * splits) * 256u + uint64_t(first) * 2u));
+
+    float local_max = NEG_INFINITY;
+    for (uint s = d4; s < n; s += 64u) {
+        local_max = max(local_max, stats.v[2u * s]);
+    }
+    local_max = subgroupMax(local_max);
+    if (lane == 0u) rsc_max[sg] = local_max;
+    barrier();
+    const float m = max(rsc_max[0], rsc_max[1]);
+
     float l = 0.0;
     vec4 acc = vec4(0.0);
-    F32x4 part = F32x4(arg(0));
-    for (uint s = 0u; s < n; ++s) {
-        const float sm = stats.v[2u * (first + s)];
-        const float sl = stats.v[2u * (first + s) + 1u];
-        if (sl > 0.0) {
-            const float w = exp(sm - m);
-            l += w * sl;
-            acc += w * part.v[(first + s) * 64u + d4];
+    const uint64_t part_base = arg(0) + 4u * (uint64_t(first) * 256u + uint64_t(d4) * 4u);
+    for (uint s0 = 0u; s0 < n; s0 += 256u) {
+        const uint cnt = min(256u, n - s0);
+        for (uint j = d4; j < cnt; j += 64u) {
+            const uint s = s0 + j;
+            const float sm = stats.v[2u * s];
+            const float sl = stats.v[2u * s + 1u];
+            if (sl > 0.0) {
+                const float w = exp(sm - m);
+                rsc_w[j] = w;
+                rsc_l[j] = sl;
+            } else {
+                rsc_w[j] = -1.0;
+                rsc_l[j] = 0.0;
+            }
         }
+        barrier();
+
+        F32x4 part = F32x4(part_base + 4u * (uint64_t(s0) * 256u));
+        uint k = 0u;
+        for (; k + 4u <= cnt; k += 4u) {
+            const float w0 = rsc_w[k];
+            const float w1 = rsc_w[k + 1u];
+            const float w2 = rsc_w[k + 2u];
+            const float w3 = rsc_w[k + 3u];
+            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && w3 >= 0.0) {
+                const vec4 p0 = part.v[k * 64u];
+                const vec4 p1 = part.v[(k + 1u) * 64u];
+                const vec4 p2 = part.v[(k + 2u) * 64u];
+                const vec4 p3 = part.v[(k + 3u) * 64u];
+                l = fma(w0, rsc_l[k], l);
+                l = fma(w1, rsc_l[k + 1u], l);
+                l = fma(w2, rsc_l[k + 2u], l);
+                l = fma(w3, rsc_l[k + 3u], l);
+                acc = fma(vec4(w0), p0, acc);
+                acc = fma(vec4(w1), p1, acc);
+                acc = fma(vec4(w2), p2, acc);
+                acc = fma(vec4(w3), p3, acc);
+            } else {
+                if (w0 >= 0.0) { l = fma(w0, rsc_l[k], l);      acc = fma(vec4(w0), part.v[k * 64u], acc); }
+                if (w1 >= 0.0) { l = fma(w1, rsc_l[k + 1u], l); acc = fma(vec4(w1), part.v[(k + 1u) * 64u], acc); }
+                if (w2 >= 0.0) { l = fma(w2, rsc_l[k + 2u], l); acc = fma(vec4(w2), part.v[(k + 2u) * 64u], acc); }
+                if (w3 >= 0.0) { l = fma(w3, rsc_l[k + 3u], l); acc = fma(vec4(w3), part.v[(k + 3u) * 64u], acc); }
+            }
+        }
+        for (; k < cnt; ++k) {
+            const float w = rsc_w[k];
+            if (w >= 0.0) {
+                l = fma(w, rsc_l[k], l);
+                acc = fma(vec4(w), part.v[k * 64u], acc);
+            }
+        }
+        if (s0 + 256u < n) barrier();
     }
+
     const vec4 r = acc / l;
-    const uint64_t o_row = arg(1) + 2u * (uint64_t(row * nq + hq) * 256u);
-    U32x2(o_row).v[d4] = uvec2(
+    const uint64_t row_off = 2u * (uint64_t(row * nq + hq) * 256u);
+#if defined(KERNEL_sdpa_rows_split_combine_bf16_gate) || defined(KERNEL_sdpa_rows_split_combine_bf16_gate_bits)
+    // Round through bf16 before gating so output matches unfused
+    // `sdpa_rows_split_combine` + `sigmoid_mul_bf16` bit for bit.
+    const uvec2 rb = uvec2(
         uint(bf16_bits(r.x)) | (uint(bf16_bits(r.y)) << 16u),
         uint(bf16_bits(r.z)) | (uint(bf16_bits(r.w)) << 16u));
+    const vec4 val = bf4(rb);
+    const vec4 g = bf4(U32x2(gate_base + row_off).v[d4]);
+    const vec4 out4 = val / (vec4(1.0) + exp(-g));
+    U32x2(out_base + row_off).v[d4] = uvec2(
+        uint(bf16_bits(out4.x)) | (uint(bf16_bits(out4.y)) << 16u),
+        uint(bf16_bits(out4.z)) | (uint(bf16_bits(out4.w)) << 16u));
+#elif defined(LILY_BF16_BITS)
+    U32x2(out_base + row_off).v[d4] = uvec2(
+        uint(bf16_bits(r.x)) | (uint(bf16_bits(r.y)) << 16u),
+        uint(bf16_bits(r.z)) | (uint(bf16_bits(r.w)) << 16u));
+#else
+    U32x2(out_base + row_off).v[d4] = mat_bf16_words(r);
+#endif
 }
 #endif
 
@@ -2227,77 +2302,402 @@ void main() {
 }
 #endif
 
+// Ordered shared-max split-K decode & verify combine (256 threads/WG, general
+// D <= 256 including D = 128 and D = 256). Replaces the legacy serial tid==0
+// scans and 256x redundant per-thread `exp()` calls with:
+//   1. Parallel shared max across all splits (`subgroupMax` + 8-SG reduce).
+//   2. Chunked (256 splits/chunk) parallel `exp(sm - m)` cached in shared
+//      memory (`sdc_w` / `sdc_wl`), skipping empty causal splits (`sl <= 0.0`).
+//   3. Strictly ascending split-order accumulation (`s = 0..splits-1`) with 4x
+//      split-prefetch loads so speculative verification remains bit-identical.
+// The `_gate` variants fold Qwen3.6's output gate `bf16(acc * inv_l) *
+// sigmoid(gate)` (F32); the `_bf16_gate` variants fold Qwen4's
+// `bf16(bf16(acc * inv_l) / (1 + exp(-bf16(gate))))` (BF16).
 #if defined(KERNEL_sdpa_decode_combine) || defined(KERNEL_sdpa_decode_combine_bits) || \
     defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
     defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
-// Combine split statistics without per-split scratch. The `_gate` variants
-// fold Qwen3.6's output gate `bf16(acc * inv_l) * sigmoid(gate)` (F32) into the
-// same pass; the `_bf16_gate` variants fold Qwen4's `bf16(bf16(acc * inv_l) /
-// (1 + exp(-bf16(gate))))` (BF16) into the same pass, matching the unfused
-// `sdpa_decode_combine` + `sigmoid_mul_bf16` pair bit for bit.
-shared float m_max;
-shared float inv_l;
+shared float sdc_max[TG / 32];
+shared float sdc_w[TG];
+shared float sdc_l[TG];
+shared float sdc_inv_l;
 void main() {
 #if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
     defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
+    const uint D = arg_u32(4), splits = arg_u32(5);
+#else
+    const uint D = arg_u32(3), splits = arg_u32(4);
+#endif
+    const uint hq = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    F32 stats = F32(arg(1) + 4u * (uint64_t(hq) * splits * 2u));
+
+    float local_max = NEG_INFINITY;
+    for (uint s = tid; s < splits; s += TG) {
+        local_max = max(local_max, stats.v[2u * s]);
+    }
+    local_max = subgroupMax(local_max);
+    if (lane == 0u) sdc_max[sg] = local_max;
+    barrier();
+    const float m = max(
+        max(max(sdc_max[0], sdc_max[1]), max(sdc_max[2], sdc_max[3])),
+        max(max(sdc_max[4], sdc_max[5]), max(sdc_max[6], sdc_max[7]))
+    );
+
+    const uint64_t partials_head = arg(0) + 4u * (uint64_t(hq) * splits * D);
+    for (uint d0 = 0u; d0 < D; d0 += TG) {
+        const uint d = d0 + tid;
+        const bool active_d = (d < D);
+        float l = 0.0;
+        float acc = 0.0;
+        for (uint s0 = 0u; s0 < splits; s0 += TG) {
+            const uint cnt = min(uint(TG), splits - s0);
+            if (tid < cnt) {
+                const uint s = s0 + tid;
+                const float sm = stats.v[2u * s];
+                const float sl = stats.v[2u * s + 1u];
+                if (sl > 0.0) {
+                    const float w = exp(sm - m);
+                    sdc_w[tid] = w;
+                    sdc_l[tid] = sl;
+                } else {
+                    sdc_w[tid] = -1.0;
+                    sdc_l[tid] = 0.0;
+                }
+            }
+            barrier();
+
+            // Keep `l` updates outside `if (active_d)` so `l` stays convergent
+            // (`con 32`) in NIR: avoids vector register pressure and prevents
+            // NIR's divergent algebraic pass from swapping `k+1` before `k`.
+            F32 part = F32(partials_head + 4u * (uint64_t(s0) * D + uint64_t(active_d ? d : 0u)));
+            uint k = 0u;
+            for (; k + 4u <= cnt; k += 4u) {
+                const float w0 = sdc_w[k];
+                const float w1 = sdc_w[k + 1u];
+                const float w2 = sdc_w[k + 2u];
+                const float w3 = sdc_w[k + 3u];
+                if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && w3 >= 0.0) {
+                    l = fma(sdc_l[k], w0, l);
+                    l = fma(sdc_l[k + 1u], w1, l);
+                    l = fma(sdc_l[k + 2u], w2, l);
+                    l = fma(sdc_l[k + 3u], w3, l);
+                    if (active_d) {
+                        const float p0 = part.v[k * D];
+                        const float p1 = part.v[(k + 1u) * D];
+                        const float p2 = part.v[(k + 2u) * D];
+                        const float p3 = part.v[(k + 3u) * D];
+                        acc = fma(w0, p0, acc);
+                        acc = fma(w1, p1, acc);
+                        acc = fma(w2, p2, acc);
+                        acc = fma(w3, p3, acc);
+                    }
+                } else {
+                    if (w0 >= 0.0) { l = fma(sdc_l[k], w0, l);      if (active_d) acc = fma(w0, part.v[k * D], acc); }
+                    if (w1 >= 0.0) { l = fma(sdc_l[k + 1u], w1, l); if (active_d) acc = fma(w1, part.v[(k + 1u) * D], acc); }
+                    if (w2 >= 0.0) { l = fma(sdc_l[k + 2u], w2, l); if (active_d) acc = fma(w2, part.v[(k + 2u) * D], acc); }
+                    if (w3 >= 0.0) { l = fma(sdc_l[k + 3u], w3, l); if (active_d) acc = fma(w3, part.v[(k + 3u) * D], acc); }
+                }
+            }
+            for (; k < cnt; ++k) {
+                const float w = sdc_w[k];
+                if (w >= 0.0) {
+                    l = fma(sdc_l[k], w, l);
+                    if (active_d) acc = fma(w, part.v[k * D], acc);
+                }
+            }
+            if (s0 + TG < splits || d0 + TG < D) barrier();
+        }
+
+        if (tid == 0u) sdc_inv_l = 1.0 / l;
+        barrier();
+        if (active_d) {
+            const float inv_l = sdc_inv_l;
+#if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
+            // Round through bf16 before gating so output matches the unfused
+            // `sdpa_decode_combine` + `qwen36_attn_gate` pair bit for bit.
+#ifdef LILY_BF16_BITS
+            const float val = bf16_value(bf16_bits(acc * inv_l));
+#else
+            const float val = float(bfloat16_t(acc * inv_l));
+#endif
+            const float g = F32(arg(2)).v[hq * 2u * D + D + d];
+            F32(arg(3)).v[hq * D + d] = val * (1.0 / (1.0 + exp(-g)));
+#elif defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
+            // Round through bf16 before gating so output matches the unfused
+            // `sdpa_decode_combine` + `sigmoid_mul_bf16` pair bit for bit.
+#ifdef LILY_BF16_BITS
+            const float val = bf16_value(bf16_bits(acc * inv_l));
+            const float g = bf16_value(U16(arg(2)).v[hq * D + d]);
+            U16(arg(3)).v[hq * D + d] = bf16_bits(val / (1.0 + exp(-g)));
+#else
+            const float val = float(bfloat16_t(acc * inv_l));
+            const float g = float(BF16(arg(2)).v[hq * D + d]);
+            BF16(arg(3)).v[hq * D + d] = bfloat16_t(val / (1.0 + exp(-g)));
+#endif
+#else
+            BF16_STORE(arg(2), hq * D + d, acc * inv_l);
+#endif
+        }
+    }
+}
+#endif
+
+// Ordered shared-max 256-dim vectorized (`F32x4`) split-K decode & verify
+// combine (64 threads = 2 subgroups, one vec4 per thread -> 16-byte coalesced
+// partial loads and 8-byte vectorized BF16 gate loads/stores across all 256
+// head dims, 4x higher WG occupancy per core than 256-thread combine while
+// preserving strictly ascending split order bit for bit).
+#if defined(KERNEL_sdpa_decode_combine_256) || defined(KERNEL_sdpa_decode_combine_256_bits) || \
+    defined(KERNEL_sdpa_decode_combine_256_gate) || defined(KERNEL_sdpa_decode_combine_256_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_256_bf16_gate) || defined(KERNEL_sdpa_decode_combine_256_bf16_gate_bits)
+shared float sdc256_max[2];
+shared float sdc256_w[256];
+shared float sdc256_l[256];
+shared float sdc256_inv_l;
+void main() {
+#if defined(KERNEL_sdpa_decode_combine_256_gate) || defined(KERNEL_sdpa_decode_combine_256_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_256_bf16_gate) || defined(KERNEL_sdpa_decode_combine_256_bf16_gate_bits)
+    const uint splits = arg_u32(5);
+#else
+    const uint splits = arg_u32(4);
+#endif
+    const uint hq = threadgroup_position_in_grid.x;
+    const uint d4 = thread_index_in_threadgroup; // 0..63
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    F32 stats = F32(arg(1) + 4u * (uint64_t(hq) * splits * 2u));
+
+    float local_max = NEG_INFINITY;
+    for (uint s = d4; s < splits; s += 64u) {
+        local_max = max(local_max, stats.v[2u * s]);
+    }
+    local_max = subgroupMax(local_max);
+    if (lane == 0u) sdc256_max[sg] = local_max;
+    barrier();
+    const float m = max(sdc256_max[0], sdc256_max[1]);
+
+    float l = 0.0;
+    vec4 acc = vec4(0.0);
+    const uint64_t part_base = arg(0) + 4u * (uint64_t(hq) * splits * 256u + uint64_t(d4) * 4u);
+    for (uint s0 = 0u; s0 < splits; s0 += 256u) {
+        const uint cnt = min(256u, splits - s0);
+        for (uint j = d4; j < cnt; j += 64u) {
+            const uint s = s0 + j;
+            const float sm = stats.v[2u * s];
+            const float sl = stats.v[2u * s + 1u];
+            if (sl > 0.0) {
+                const float w = exp(sm - m);
+                sdc256_w[j] = w;
+                sdc256_l[j] = sl;
+            } else {
+                sdc256_w[j] = -1.0;
+                sdc256_l[j] = 0.0;
+            }
+        }
+        barrier();
+
+        F32x4 part = F32x4(part_base + 4u * (uint64_t(s0) * 256u));
+        uint k = 0u;
+        for (; k + 4u <= cnt; k += 4u) {
+            const float w0 = sdc256_w[k];
+            const float w1 = sdc256_w[k + 1u];
+            const float w2 = sdc256_w[k + 2u];
+            const float w3 = sdc256_w[k + 3u];
+            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 && w3 >= 0.0) {
+                const vec4 p0 = part.v[k * 64u];
+                const vec4 p1 = part.v[(k + 1u) * 64u];
+                const vec4 p2 = part.v[(k + 2u) * 64u];
+                const vec4 p3 = part.v[(k + 3u) * 64u];
+                l = fma(sdc256_l[k], w0, l);
+                l = fma(sdc256_l[k + 1u], w1, l);
+                l = fma(sdc256_l[k + 2u], w2, l);
+                l = fma(sdc256_l[k + 3u], w3, l);
+                acc = fma(vec4(w0), p0, acc);
+                acc = fma(vec4(w1), p1, acc);
+                acc = fma(vec4(w2), p2, acc);
+                acc = fma(vec4(w3), p3, acc);
+            } else {
+                if (w0 >= 0.0) { l = fma(sdc256_l[k], w0, l);      acc = fma(vec4(w0), part.v[k * 64u], acc); }
+                if (w1 >= 0.0) { l = fma(sdc256_l[k + 1u], w1, l); acc = fma(vec4(w1), part.v[(k + 1u) * 64u], acc); }
+                if (w2 >= 0.0) { l = fma(sdc256_l[k + 2u], w2, l); acc = fma(vec4(w2), part.v[(k + 2u) * 64u], acc); }
+                if (w3 >= 0.0) { l = fma(sdc256_l[k + 3u], w3, l); acc = fma(vec4(w3), part.v[(k + 3u) * 64u], acc); }
+            }
+        }
+        for (; k < cnt; ++k) {
+            const float w = sdc256_w[k];
+            if (w >= 0.0) {
+                l = fma(sdc256_l[k], w, l);
+                acc = fma(vec4(w), part.v[k * 64u], acc);
+            }
+        }
+        if (s0 + 256u < splits) barrier();
+    }
+
+    if (d4 == 0u) sdc256_inv_l = 1.0 / l;
+    barrier();
+    const vec4 r = acc * sdc256_inv_l;
+#if defined(KERNEL_sdpa_decode_combine_256_gate) || defined(KERNEL_sdpa_decode_combine_256_gate_bits)
+    const uvec2 rb = uvec2(
+        uint(bf16_bits(r.x)) | (uint(bf16_bits(r.y)) << 16u),
+        uint(bf16_bits(r.z)) | (uint(bf16_bits(r.w)) << 16u));
+    const vec4 val = bf4(rb);
+    const vec4 g = F32x4(arg(2) + 4u * (uint64_t(hq) * 512u + 256u)).v[d4];
+    F32x4(arg(3) + 4u * (uint64_t(hq) * 256u)).v[d4] = val * (vec4(1.0) / (vec4(1.0) + exp(-g)));
+#elif defined(KERNEL_sdpa_decode_combine_256_bf16_gate) || defined(KERNEL_sdpa_decode_combine_256_bf16_gate_bits)
+    const uvec2 rb = uvec2(
+        uint(bf16_bits(r.x)) | (uint(bf16_bits(r.y)) << 16u),
+        uint(bf16_bits(r.z)) | (uint(bf16_bits(r.w)) << 16u));
+    const vec4 val = bf4(rb);
+    const vec4 g = bf4(U32x2(arg(2) + 2u * (uint64_t(hq) * 256u)).v[d4]);
+    const vec4 out4 = val / (vec4(1.0) + exp(-g));
+    U32x2(arg(3) + 2u * (uint64_t(hq) * 256u)).v[d4] = uvec2(
+        uint(bf16_bits(out4.x)) | (uint(bf16_bits(out4.y)) << 16u),
+        uint(bf16_bits(out4.z)) | (uint(bf16_bits(out4.w)) << 16u));
+#else
+    U32x2(arg(2) + 2u * (uint64_t(hq) * 256u)).v[d4] = uvec2(
+        uint(bf16_bits(r.x)) | (uint(bf16_bits(r.y)) << 16u),
+        uint(bf16_bits(r.z)) | (uint(bf16_bits(r.w)) << 16u));
+#endif
+}
+#endif
+
+// Legacy serial-scan split-K combine kept for `LILY_ATTN_MERGE_OPT=0` A/B
+// comparison and bit-exactness verification in unit tests / timing probes.
+#if defined(KERNEL_sdpa_decode_combine_legacy) || \
+    defined(KERNEL_sdpa_decode_combine_bf16_gate_legacy) || \
+    defined(KERNEL_sdpa_decode_combine_gate_legacy)
+shared float leg_m_max;
+shared float leg_inv_l;
+void main() {
+#if defined(KERNEL_sdpa_decode_combine_bf16_gate_legacy) || defined(KERNEL_sdpa_decode_combine_gate_legacy)
     uint D = arg_u32(4), splits = arg_u32(5);
 #else
     uint D = arg_u32(3), splits = arg_u32(4);
 #endif
     uint hq = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     F32 stats = F32(arg(1));
-
     if (tid == 0) {
         float m = NEG_INFINITY;
         for (uint s = 0; s < splits; ++s) m = max(m, stats.v[(hq * splits + s) * 2]);
         float l = 0.0;
         for (uint s = 0; s < splits; ++s) {
-            // Empty splits write `(-inf, 0)` (and zero `partials`): skip them
-            // here (where stats.y is already loaded) so `exp(-inf - m)` is
-            // never evaluated if every split is empty.
             if (stats.v[(hq * splits + s) * 2 + 1] > 0.0) {
                 float w = stats.v[(hq * splits + s) * 2 + 1] * exp(stats.v[(hq * splits + s) * 2] - m);
                 l += w;
             }
         }
-        m_max = m;
-        inv_l = 1.0 / l;
+        leg_m_max = m;
+        leg_inv_l = 1.0 / l;
     }
     barrier();
-
-    float m = m_max;
-    // Split s of the head, element d: partials.v[s * D + d].
+    float m = leg_m_max;
     F32 partials = F32(arg(0) + 4 * (uint64_t(hq) * splits * D));
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
         for (uint s = 0; s < splits; ++s) {
             acc += exp(stats.v[(hq * splits + s) * 2] - m) * partials.v[s * D + d];
         }
-#if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
-        // Round through bf16 before gating so output matches the unfused
-        // `sdpa_decode_combine` + `qwen36_attn_gate` pair bit for bit.
-#ifdef LILY_BF16_BITS
-        float val = bf16_value(bf16_bits(acc * inv_l));
-#else
-        float val = float(bfloat16_t(acc * inv_l));
-#endif
+#ifdef KERNEL_sdpa_decode_combine_gate_legacy
+        float val = float(bfloat16_t(acc * leg_inv_l));
         float g = F32(arg(2)).v[hq * 2u * D + D + d];
         F32(arg(3)).v[hq * D + d] = val * (1.0 / (1.0 + exp(-g)));
-#elif defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
-        // Round through bf16 before gating so output matches the unfused
-        // `sdpa_decode_combine` + `sigmoid_mul_bf16` pair bit for bit.
-#ifdef LILY_BF16_BITS
-        float val = bf16_value(bf16_bits(acc * inv_l));
-        float g = bf16_value(U16(arg(2)).v[hq * D + d]);
-        U16(arg(3)).v[hq * D + d] = bf16_bits(val / (1.0 + exp(-g)));
-#else
-        float val = float(bfloat16_t(acc * inv_l));
+#elif defined(KERNEL_sdpa_decode_combine_bf16_gate_legacy)
+        float val = float(bfloat16_t(acc * leg_inv_l));
         float g = float(BF16(arg(2)).v[hq * D + d]);
         BF16(arg(3)).v[hq * D + d] = bfloat16_t(val / (1.0 + exp(-g)));
-#endif
 #else
-        BF16_STORE(arg(2), hq * D + d, acc * inv_l);
+        BF16_STORE(arg(2), hq * D + d, acc * leg_inv_l);
 #endif
+    }
+}
+#endif
+
+// Fused producer-side attention output gate (`sigmoid_mul_bf16(gate, attn_o)`)
+// + Splash-rule dynamic INT8 MatB_i8 quantization + SoA F32 `(sx_b, qs_b)`
+// row sums for `gemm_q{4,8}_nt_nax_i8_m128` (`o_proj`).
+// Zero shared memory, zero workgroup barriers, bit-identical to
+// `sigmoid_mul_bf16(gate, attn_o, attn_gated)` followed by
+// `i8_quant_bf16_to_g32_b_qs(attn_gated, aq_b, sx_b, qs_b)`.
+// Buffers: 0 gate (BF16 [M, K]), 1 attn_o (BF16 [M, K]),
+//          2 aq_b (U32x2), 3 sx_b (F32), 4 qs_b (F32).
+// Params:  5 M, 6 K (multiple of 32).
+// Grid:    (K / 32, ceil(M / 16), 1), threadgroup (128, 1, 1).
+#ifdef KERNEL_attn_gate_mul_to_i8_g32_b_qs
+void main() {
+    const uint M = arg_u32_ro(5), K = arg_u32_ro(6);
+    const uint g32 = gl_WorkGroupID.x;
+    const uint m_blk = gl_WorkGroupID.y;
+    const uint K32 = K >> 5u;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_in_sg = lane >> 3u;
+    const uint sub = lane & 7u;
+    const uint row_local = sg * 4u + row_in_sg;
+    const uint m_row = m_blk * 16u + row_local;
+    const uint tile_idx = m_blk * K32 + g32;
+
+    vec4 v = vec4(0.0);
+    bool lane_fault = false;
+    if (m_row < M) {
+        const uint64_t elem_off = uint64_t(m_row) * uint64_t(K) + uint64_t(g32) * 32u;
+        const uvec2 g_raw = U32x2RO(arg(0) + 2u * elem_off).v[sub];
+        const uvec2 o_raw = U32x2RO(arg(1) + 2u * elem_off).v[sub];
+        const vec4 gf = bf4(g_raw);
+        const vec4 of = bf4(o_raw);
+        const vec4 y = of / (vec4(1.0) + exp(-gf));
+        // Round through BF16 first so codes, scales and row sums match
+        // `sigmoid_mul_bf16` + `i8_quant_bf16_to_g32_b_qs` bit for bit.
+        const uvec2 yb = uvec2(
+            uint(bf16_bits(y.x)) | (uint(bf16_bits(y.y)) << 16u),
+            uint(bf16_bits(y.z)) | (uint(bf16_bits(y.w)) << 16u));
+        v = i8a_bf4_bits(yb, lane_fault);
+    }
+
+    const bool fault = i8a_or8(lane_fault);
+    const vec4 vf = lane_fault ? vec4(0.0) : v;
+    const vec4 av = abs(vf);
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+
+    float sx = 0.0;
+    float inv = 0.0;
+    i8a_block(amax, sx, inv);
+    const ivec4 q = i8a_code4(vf, inv);
+    int qsum = q.x + q.y + q.z + q.w;
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+
+    if (sub == 0u) {
+        U32(arg(3)).v[tile_idx * 16u + row_local] = i8a_bits_if_finite(sx, fault);
+        U32(arg(4)).v[tile_idx * 16u + row_local] = i8a_bits_if_finite(float(qsum), fault);
+    }
+
+    // 4x4 byte transpose within each subgroup into MatB_i8 lane order
+    // (matching `i8_quant_bf16_to_g32_b_qs` in quant_dense_i8.comp).
+    const uint w = pack32(i8vec4(q));
+    const uint lo16 = w & 0xffffu;
+    const uint hi16 = w >> 16u;
+    const bool odd_r = (row_in_sg & 1u) != 0u;
+    const uint recv1 = subgroupShuffleXor(odd_r ? lo16 : hi16, 8u);
+    const uint a16 = odd_r ? recv1 : lo16;
+    const uint b16 = odd_r ? hi16 : recv1;
+    const uint ab_k0 = (a16 & 0xffu) | ((b16 & 0xffu) << 8u);
+    const uint ab_k1 = ((a16 >> 8u) & 0xffu) | (b16 & 0xff00u);
+    const uint peer_k0 = subgroupShuffleXor(ab_k0, 16u);
+    const uint peer_k1 = subgroupShuffleXor(ab_k1, 16u);
+    if (row_in_sg < 2u) {
+        const uint col_k0 = ab_k0 | (peer_k0 << 16u);
+        const uint col_k1 = ab_k1 | (peer_k1 << 16u);
+        const uint kh = sub >> 2u;
+        const uint kp8 = ((sub & 3u) << 1u) | row_in_sg;
+        const uint lane_out = ((kp8 & 3u) << 1u) | ((kp8 & 4u) << 2u)
+                            | (sg & 1u) | ((sg & 2u) << 2u);
+        U32x2(arg(2)).v[tile_idx * 64u + kh * 32u + lane_out] = uvec2(col_k0, col_k1);
     }
 }
 #endif
