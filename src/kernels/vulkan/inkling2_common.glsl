@@ -21,25 +21,6 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2U
 #define i2_iq1s_grid_p glm53_iq1s_grid_p
 #define i2_iq2s_grid_p glm53_iq2s_grid_p
 #define i2_iq2xs_grid_p glm53_iq2xs_grid_p
-#ifdef INKLING2_HAS_IQ2_4LUT
-uvec2 i2_iq2_4lut_entry(uint li) {
-    // 0.125 * {8, 25, 43} = {1.0, 3.125, 5.375} = exact FP16 {0x3c00, 0x4240, 0x4560}.
-    const uint mag[4] = uint[4](0x3c00u, 0x4240u, 0x4560u, 0x0000u);
-    return uvec2(
-        mag[li & 3u] | (mag[(li >> 2u) & 3u] << 16u),
-        mag[(li >> 4u) & 3u] | (mag[li >> 6u] << 16u)
-    );
-}
-#endif
-#ifdef INKLING2_HAS_IQ1_4LUT
-uvec2 i2_iq1_4lut_entry(uint li) {
-    // 2-bit signed values {-1, 0, +1} packed as exact FP16 in uvec2 (2 KB shared table).
-    return uvec2(
-        packHalf2x16(vec2(float(bitfieldExtract(int(li), 0, 2)), float(bitfieldExtract(int(li), 2, 2)))),
-        packHalf2x16(vec2(float(bitfieldExtract(int(li), 4, 2)), float(bitfieldExtract(int(li), 6, 2))))
-    );
-}
-#endif
 #ifdef INKLING2_HAS_Q2_4LUT
 uvec2 i2_q2_4lut_entry(uint c) {
     // 2-bit codes {0,1,2,3} - 1 = {-1, 0, +1, +2} packed as exact FP16 in uvec2 (2 KB shared table).
