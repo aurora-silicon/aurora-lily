@@ -175,6 +175,24 @@ fn parse_gpu_split_env_and_chip_defaults_and_token_split() {
         ),
         1024
     );
+    // Edge cases: chunk_m < gpu_tile (no clamp panic) and chunk_m == usize::MAX
+    // (no 2 * chunk_m overflow).
+    assert_eq!(
+        token_split_ane_rows(true, SplitPolicy::Explicit(0.5), 0.75, 32, 64, 16, 48),
+        32
+    );
+    assert_eq!(
+        token_split_ane_rows(
+            true,
+            SplitPolicy::Explicit(0.5),
+            0.75,
+            usize::MAX,
+            64,
+            128,
+            512
+        ),
+        256
+    );
 }
 
 #[test]

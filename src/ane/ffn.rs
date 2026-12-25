@@ -3419,6 +3419,7 @@ impl AneDenseFfn {
             ),
             AneFfnLayer::Split { .. } => {
                 drop(layer);
+                let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
                 let mut cur = pass;
                 let mut row = 0;
                 while row < split {
@@ -3437,6 +3438,30 @@ impl AneDenseFfn {
                         None::<fn(&ComputePass<'a>) -> Result<()>>,
                     )?;
                     row += cm;
+                    if need_retire && row < split {
+                        if let Err(e) = ring.drain() {
+                            if let Some(cell) = self.ffn_layers.get(il) {
+                                match &*cell.borrow() {
+                                    AneFfnLayer::FusedSubgraph(lin) => {
+                                        lin.quarantine();
+                                    }
+                                    AneFfnLayer::Split { gate_up, down } => {
+                                        match gate_up {
+                                            GateUpProj::Fused(gu) => gu.quarantine(),
+                                            GateUpProj::Split { gate, up } => {
+                                                gate.quarantine();
+                                                up.quarantine();
+                                            }
+                                        }
+                                        down.quarantine();
+                                    }
+                                }
+                            }
+                            return Err(e);
+                        }
+                        cur.commit_wait()?;
+                        cur = begin_pass(ctx)?;
+                    }
                 }
                 if split < m {
                     gpu_row_slice(&cur, split, m - split)?;

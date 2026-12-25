@@ -2055,7 +2055,10 @@ pub fn gemm_quant_grouped_i8_nt(
             blocks.binding(),
         ],
         &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(w.group_size)],
-        Grid::Threadgroups { groups: (n_blocks, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups {
+            groups: (n_blocks, 1, 1),
+            threadgroup: (32 * tile.simdgroups(), 1, 1),
+        },
     )
 }
 
@@ -2192,10 +2195,12 @@ pub fn quant_bf16_to_i8_g64_b_qs<'a>(
 pub fn affine_i8_g64_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_AFFINE_I8_G64").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        )
+        std::env::var("LILY_AFFINE_I8_G64").ok().is_none_or(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
     })
 }
 
