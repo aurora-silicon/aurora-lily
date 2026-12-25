@@ -63,9 +63,7 @@ use crate::engine::{
     BatchRow, Draw, LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower,
     checkpoint, expect_layout_end, rows, scheduling,
 };
-use crate::experts::expert_cache::{
-    ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
-};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::experts::expert_prefetch::PrefetchSetup;
 use crate::experts::expert_store::{
     ExpertStore, GGUF_REGION_NAMES, GgufExpertStore, LiveUsage, SlotPolicy,
@@ -100,7 +98,6 @@ use crate::kernels::dflash2::{
 use crate::kernels::elementwise::{
     ARGMAX_GROUPS, add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
 };
-use crate::kernels::loop_sidecar::{loop_hc_syndrome, loop_select_rows};
 use crate::kernels::gdn::{
     GDN_HEAD_DIM, GDN_STATE_DTYPE, GdnChunkStaging, GdnGate, GdnRegscanStaging,
     conv_window_rollback, conv_window_rollback_if_lt, conv1d_prefill, conv1d_step,
@@ -111,6 +108,7 @@ use crate::kernels::hc::{
     hc_mix_bf16, hc_read_down_q8, hc_read_down_q8_rows, hc_read_up_mix_q8,
     hc_read_up_mix_q8_rows, rmsnorm_grouped_bf16, silu_scaled_bf16,
 };
+use crate::kernels::loop_sidecar::{loop_hc_syndrome, loop_select_rows};
 use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::ple;
 use crate::kernels::qsa::{self, INDEXER_D, SparseAttnRoute, SparseSplitScratch};
@@ -123,12 +121,12 @@ use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
     draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32, sample_f32,
 };
-use crate::kernels::state_codec::{self, CachedStates, state_codec_layer_bytes};
 use crate::kernels::skinny;
 use crate::kernels::spec::{
     SLOT_ACCEPTED, SLOT_KEEP, copy_row, ctrl_word, ctrl_words, slot_block, slot_count,
     slot_pos, spec_accept,
 };
+use crate::kernels::state_codec::{self, CachedStates, state_codec_layer_bytes};
 use crate::kernels::vision::ATTN_D;
 use crate::kernels::{Arg, Pos, Rope};
 #[cfg(target_os = "linux")]
@@ -177,11 +175,11 @@ mod spec;
 mod state;
 
 use load::{compute_session_bytes_for, compute_session_peak};
+use state::{CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches};
 pub(crate) use state::{
     LayerState, Qwen4ExpGraphBatchScratch, Qwen4ExpGraphScratch, Qwen4ExpGraphSnapshot,
     Qwen4ExpGraphState,
 };
-use state::{CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches};
 
 /// Every RMSNorm in Qwen4 is zero-centered: gain = 1 + weight. (The GDN
 /// GatedNorm is the exception and uses a plain gain.)
@@ -332,11 +330,21 @@ impl<'t> AttnPos<'t> {
     }
 }
 
-/// Per-layer verify rollback capture (mid-state copies or Linux replay mode).
+/// Pending deferred GDN verify rows awaiting replay into the live state.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DeferredGdnPending {
+    pub(super) m: usize,
+    pub(super) keep: usize,
+}
+
+/// Per-layer verify rollback capture (mid-state copies, replay, or deferred mode).
 struct Capture {
     mid: Option<Tensor>,
     #[cfg(target_os = "linux")]
     state_before: Option<(Tensor, Tensor)>,
+    #[cfg(target_os = "linux")]
+    deferred: Option<(Tensor, Tensor)>,
     conv_in: Tensor,
     ple_conv_in: Option<Tensor>,
 }
@@ -840,7 +848,6 @@ pub(crate) struct Qwen4ExpGraphExec {
     profile: bool,
 }
 
-
 impl Qwen4ExpGraphExec {
     pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
         #[cfg(target_os = "linux")]
@@ -1332,6 +1339,8 @@ impl Qwen4ExpGraphExec {
             last_verified_dflash2: starts_dflash2,
             spec: None,
             #[cfg(target_os = "linux")]
+            deferred_gdn: None,
+            #[cfg(target_os = "linux")]
             ahead: Default::default(),
             draft_vocab: Default::default(),
             kv_format: self.kv_format,
@@ -1357,5 +1366,4 @@ impl Qwen4ExpGraphExec {
     ) -> Result<Qwen4ExpGraphBatchScratch> {
         Qwen4ExpGraphBatchScratch::new(ctx, self, capacity)
     }
-
 }

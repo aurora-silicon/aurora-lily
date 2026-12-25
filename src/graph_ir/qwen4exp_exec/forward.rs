@@ -2090,7 +2090,12 @@ impl Qwen4ExpGraphExec {
         #[cfg(target_os = "linux")]
         let rollback = match capture {
             Some(c) => {
-                if let Some((sb, gates)) = c.state_before.as_ref() {
+                if let Some((kv, gates)) = c.deferred.as_ref() {
+                    crate::kernels::gdn::GdnVerifyRollback::Deferred {
+                        kv_out: kv,
+                        gates_out: gates,
+                    }
+                } else if let Some((sb, gates)) = c.state_before.as_ref() {
                     crate::kernels::gdn::GdnVerifyRollback::Replay {
                         state_before: sb,
                         gates_out: gates,
@@ -2134,8 +2139,8 @@ impl Qwen4ExpGraphExec {
         }
         #[cfg(target_os = "linux")]
         ensure!(
-            capture.is_none_or(|c| c.state_before.is_none()),
-            "GDN replay rollback capture requires fused verify kernel"
+            capture.is_none_or(|c| c.state_before.is_none() && c.deferred.is_none()),
+            "GDN replay/deferred rollback capture requires fused verify kernel"
         );
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
@@ -2942,6 +2947,14 @@ impl Qwen4ExpGraphExec {
             pass.set_short();
         }
         let spec = if verify { s.spec.as_ref() } else { None };
+        #[cfg(target_os = "linux")]
+        if let Some(def) = state.deferred_gdn
+            && let Some(sp) = s.spec.as_ref()
+            && !sp.deferred_kv.is_empty()
+        {
+            self.encode_deferred_gdn_commit(ctx, &pass, state, sp, def.m, def.keep)?;
+            pass.level_barrier(&[])?;
+        }
         let vision = match mode {
             BatchMode::Prefill { vision, .. } => vision,
             BatchMode::Verify { .. } => None,
@@ -3002,10 +3015,14 @@ impl Qwen4ExpGraphExec {
                 match (spec, lstate, capture_gdn) {
                     (Some(sp), LayerState::Gdn { .. }, Some(gi)) => {
                         #[cfg(target_os = "linux")]
-                        let replay_mode = !sp.state_before.is_empty();
+                        let deferred_mode = !sp.deferred_kv.is_empty();
+                        #[cfg(not(target_os = "linux"))]
+                        let deferred_mode = false;
+                        #[cfg(target_os = "linux")]
+                        let replay_mode = !deferred_mode && !sp.state_before.is_empty();
                         #[cfg(not(target_os = "linux"))]
                         let replay_mode = false;
-                        let mid = (m > 1 && !replay_mode)
+                        let mid = (m > 1 && !replay_mode && !deferred_mode)
                             .then(|| {
                                 sp.mid[gi].view(
                                     0,
@@ -3028,10 +3045,29 @@ impl Qwen4ExpGraphExec {
                                 ))
                             })
                             .transpose()?;
+                        #[cfg(target_os = "linux")]
+                        let deferred = (m > 1 && deferred_mode)
+                            .then(|| {
+                                Ok::<_, anyhow::Error>((
+                                    sp.deferred_kv[gi].view(
+                                        0,
+                                        &[
+                                            m,
+                                            2 * cfg.linear_num_value_heads,
+                                            GDN_HEAD_DIM,
+                                        ],
+                                    )?,
+                                    sp.deferred_gates[gi]
+                                        .view(0, &[m, 3, cfg.linear_num_value_heads])?,
+                                ))
+                            })
+                            .transpose()?;
                         Some(Capture {
                             mid,
                             #[cfg(target_os = "linux")]
                             state_before,
+                            #[cfg(target_os = "linux")]
+                            deferred,
                             conv_in: prefix_rows(&sp.conv_in[gi], m)?,
                             ple_conv_in: sp
                                 .ple_conv_in
@@ -3050,6 +3086,8 @@ impl Qwen4ExpGraphExec {
                             mid: None,
                             #[cfg(target_os = "linux")]
                             state_before: None,
+                            #[cfg(target_os = "linux")]
+                            deferred: None,
                             conv_in,
                             ple_conv_in: sp
                                 .ple_conv_in

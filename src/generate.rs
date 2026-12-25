@@ -425,11 +425,7 @@ fn speculate_checkpointed<M: LanguageModel>(
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     let max_k = drafts.min(model.max_drafts()).max(1);
-    let max_copy = if model.max_copy_drafts() > model.max_drafts() {
-        model.max_copy_drafts().max(max_k)
-    } else {
-        max_k
-    };
+    let max_copy = model.max_copy_drafts().max(max_k);
     let greedy = !samples(params);
     let budget =
         DraftBudget { max_tokens, greedy, can_trim: model.can_trim_drafts(max_k) };
@@ -535,8 +531,9 @@ fn speculate_checkpointed<M: LanguageModel>(
             let prefix = VerifiedPrefix { verified: outcome.verified, confirmed };
             (outcome.tokens, draft, prefix)
         } else {
-            let (sampled, draft) = model
-                .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
+            let (sampled, draft) = model.verify(
+                ctx, state, scratch, pending, &proposals, params, step0, next_k,
+            )?;
             let prefix = verified_prefix(&proposals, &sampled)?;
             (sampled, draft, prefix)
         };
@@ -646,11 +643,13 @@ fn speculate_checkpointed<M: LanguageModel>(
             None => {
                 let rest = base + tokens.len() - 1;
                 copy_drafter.ingest(&sampled[..=kept]);
-                copy_drafter.note_outcome_with_mtp(
+                let clamped = used_copy && verified < proposals.len();
+                copy_drafter.note_outcome_clamped(
                     used_copy,
                     verified,
                     kept,
                     adaptive.alpha(),
+                    clamped,
                 );
                 let checkpoint = checkpoints.as_mut().is_some_and(|c| c.due(rest));
                 // With only the final pending input left, finish rollback

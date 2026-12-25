@@ -43,6 +43,15 @@ pub fn context_copy_env() -> bool {
     parse_env_bool_default_on("LILY_CONTEXT_COPY")
 }
 
+/// Optional ceiling override for wide `ContextCopy` bursts
+/// (`LILY_CONTEXT_COPY_MAX`). Defaults to [`CONTEXT_COPY_WIDE_MAX`].
+pub fn context_copy_max_env() -> usize {
+    std::env::var("LILY_CONTEXT_COPY_MAX")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map_or(CONTEXT_COPY_WIDE_MAX, |v| v.clamp(MIN_COPY, CONTEXT_COPY_WIDE_MAX))
+}
+
 /// Whether draft confidence gating is enabled by environment (`LILY_DRAFT_GATE`).
 /// Enabled by default; set `LILY_DRAFT_GATE=0` to verify every proposal.
 pub fn draft_gate_env() -> bool {
@@ -1126,17 +1135,35 @@ impl AdaptiveDepth {
 // ---------------------------------------------------------------------------
 
 /// Zero-compute n-gram suffix drafter over the prompt and generated tokens.
+///
+/// Tracks an active continuation cursor so verbatim copies stay locked onto
+/// the exact source occurrence across duplicate boilerplate lines, breaks
+/// ties up to [`SUFFIX_DEEP_MATCH`] tokens, and escalates through the wide
+/// burst ladder (`15 -> 63 -> 255 -> 511`, clamped by the caller's verify
+/// limit and `LILY_CONTEXT_COPY_MAX`) on sustained full-copy streaks.
 pub struct ContextCopy {
     enabled: bool,
     wide_window: bool,
+    max_copy_cap: usize,
     history: Vec<u32>,
     /// Two most recent 1-based end positions `[latest, previous]` per hash bucket.
     table4: Vec<[u32; 2]>,
     table3: Vec<[u32; 2]>,
     /// Recent end indices (0-based) per packed 3-gram key, capped per bucket.
     buckets3: HashMap<u64, Vec<u32>>,
+    /// Active continuation cursor (0-based end index of the matched occurrence).
+    cursor_end: Option<usize>,
+    /// End index and proposed length from the most recent `propose_suffix` call.
+    last_proposed_end: Cell<Option<usize>>,
+    last_proposed_len: Cell<usize>,
+    /// Consecutive full-copy acceptances driving the escalating wide ladder.
+    whole_copies: usize,
     prev_full_copy: bool,
+    /// True after a verbatim wide copy succeeded; enables fast re-entry after
+    /// a brief edit without slowly re-climbing from [`NARROW_COPY`].
+    proven_wide: bool,
     miss_streak: usize,
+    poor_copy_streak: usize,
     cooldown: usize,
     copy_alpha: f64,
     copy_steps: usize,
@@ -1147,8 +1174,10 @@ const TABLE_MASK: usize = TABLE_SIZE - 1;
 const MAX_HISTORY: usize = 131_072;
 /// Minimum exact backward suffix match length to override MTP with a copy.
 pub const SUFFIX_ENTER_MATCH: usize = 12;
-/// Maximum backward suffix scan length; hitting it unlocks wide 15-token copies.
+/// Fast backward suffix scan cap for normal non-cursor lookup.
 pub const SUFFIX_MAX_MATCH: usize = 64;
+/// Extended backward suffix tie-break cap for repeated code/boilerplate blocks.
+pub const SUFFIX_DEEP_MATCH: usize = 512;
 /// Maximum recent candidate occurrences checked per 3-gram.
 const SUFFIX_CANDIDATES: usize = 32;
 /// Maximum stored end indices per 3-gram bucket (keeps memory bounded).
@@ -1157,7 +1186,12 @@ const BUCKET_CAP: usize = 64;
 pub const NARROW_COPY: usize = 7;
 /// Wide verbatim copy burst length (fits in a 16-row verify window).
 pub const MAX_COPY: usize = 15;
+/// Ceiling for escalating wide verbatim bursts when the verifier supports them.
+pub const CONTEXT_COPY_WIDE_MAX: usize = 511;
 const MIN_COPY: usize = 2;
+/// `(minimum_match_len, burst_width)` ladder indexed by `whole_copies`.
+const WIDE_LADDER: [(usize, usize); 4] =
+    [(MAX_COPY, MAX_COPY), (30, 63), (64, 255), (64, CONTEXT_COPY_WIDE_MAX)];
 
 #[inline]
 fn key3(a: u32, b: u32, c: u32) -> u64 {
@@ -1188,19 +1222,26 @@ impl ContextCopy {
         Self::with_wide_window(enabled, false)
     }
 
-    /// Creates an empty context-copy index, optionally enabling 15-token wide
-    /// verbatim copy windows (`MAX_COPY`).
+    /// Creates an empty context-copy index, optionally enabling wide verbatim
+    /// copy windows (`MAX_COPY` and escalating bursts up to `LILY_CONTEXT_COPY_MAX`).
     pub fn with_wide_window(enabled: bool, wide_window: bool) -> Self {
         if !enabled {
             return Self {
                 enabled: false,
                 wide_window: false,
+                max_copy_cap: context_copy_max_env(),
                 history: Vec::new(),
                 table4: Vec::new(),
                 table3: Vec::new(),
                 buckets3: HashMap::new(),
+                cursor_end: None,
+                last_proposed_end: Cell::new(None),
+                last_proposed_len: Cell::new(0),
+                whole_copies: 0,
                 prev_full_copy: false,
+                proven_wide: false,
                 miss_streak: 0,
+                poor_copy_streak: 0,
                 cooldown: 0,
                 copy_alpha: 0.80,
                 copy_steps: 0,
@@ -1220,12 +1261,19 @@ impl ContextCopy {
         Self {
             enabled: true,
             wide_window: false,
+            max_copy_cap: context_copy_max_env(),
             history: Vec::with_capacity(4096),
             table4: Vec::new(),
             table3: Vec::new(),
             buckets3: HashMap::with_capacity(4096),
+            cursor_end: None,
+            last_proposed_end: Cell::new(None),
+            last_proposed_len: Cell::new(0),
+            whole_copies: 0,
             prev_full_copy: false,
+            proven_wide: false,
             miss_streak: 0,
+            poor_copy_streak: 0,
             cooldown: 0,
             copy_alpha: 0.80,
             copy_steps: 0,
@@ -1264,6 +1312,9 @@ impl ContextCopy {
             self.table3.fill([0, 0]);
             self.table4.fill([0, 0]);
             self.buckets3.clear();
+            self.cursor_end = None;
+            self.last_proposed_end.set(None);
+            self.last_proposed_len.set(0);
             start = 0;
         }
         self.history.extend_from_slice(slice);
@@ -1314,10 +1365,23 @@ impl ContextCopy {
         }
     }
 
-    /// Finds the longest exact earlier match (up to [`SUFFIX_MAX_MATCH`] = 64
-    /// tokens, scanning up to 32 recent 3-gram occurrences) of the current
-    /// history tail.
+    #[inline]
+    fn match_len_back(&self, end: usize, tail: usize, max_match: usize) -> usize {
+        let cap = max_match.min(end + 1);
+        let mut len = 0usize;
+        while len < cap && self.history[end - len] == self.history[tail - len] {
+            len += 1;
+        }
+        len
+    }
+
+    /// Finds the longest exact earlier match of the current history tail,
+    /// checking the active continuation cursor first (O(1) on active verbatim
+    /// copies) and breaking ties among repeated blocks up to
+    /// [`SUFFIX_DEEP_MATCH`].
     pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
+        self.last_proposed_end.set(None);
+        self.last_proposed_len.set(0);
         if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
             return None;
         }
@@ -1326,37 +1390,82 @@ impl ContextCopy {
             return None;
         }
         let tail = n - 1;
-        let k =
-            key3(self.history[tail - 2], self.history[tail - 1], self.history[tail]);
-        let candidates = self.buckets3.get(&k)?;
         let mut best_end: Option<usize> = None;
         let mut best_len = 0usize;
-        let mut checked = 0usize;
-        for &end_u32 in candidates.iter().rev() {
-            let end = end_u32 as usize;
-            if end >= tail || end < 2 {
-                continue;
-            }
-            if checked >= SUFFIX_CANDIDATES {
-                break;
-            }
-            checked += 1;
-            if self.history[end] != self.history[tail]
-                || self.history[end - 1] != self.history[tail - 1]
-                || self.history[end - 2] != self.history[tail - 2]
-            {
-                continue;
-            }
-            let cap = SUFFIX_MAX_MATCH.min(end + 1);
-            let mut len = 3usize;
-            while len < cap && self.history[end - len] == self.history[tail - len] {
-                len += 1;
-            }
-            if len > best_len {
+        let mut cursor_locked = false;
+
+        // Continuation cursor fast path: stays locked on the exact occurrence
+        // being copied even across repeated boilerplate lines.
+        if let Some(cur) = self.cursor_end
+            && cur < tail
+            && cur >= 2
+            && self.history[cur] == self.history[tail]
+            && self.history[cur - 1] == self.history[tail - 1]
+            && self.history[cur - 2] == self.history[tail - 2]
+        {
+            let len = self.match_len_back(cur, tail, SUFFIX_DEEP_MATCH);
+            if len >= SUFFIX_ENTER_MATCH {
+                best_end = Some(cur);
                 best_len = len;
-                best_end = Some(end);
-                if len == SUFFIX_MAX_MATCH {
-                    break;
+                cursor_locked = len >= SUFFIX_MAX_MATCH;
+            }
+        }
+
+        if !cursor_locked {
+            let k = key3(
+                self.history[tail - 2],
+                self.history[tail - 1],
+                self.history[tail],
+            );
+            if let Some(candidates) = self.buckets3.get(&k) {
+                let mut checked = 0usize;
+                for &end_u32 in candidates.iter().rev() {
+                    let end = end_u32 as usize;
+                    if end >= tail || end < 2 || best_end == Some(end) {
+                        continue;
+                    }
+                    if checked >= SUFFIX_CANDIDATES {
+                        break;
+                    }
+                    checked += 1;
+                    if self.history[end] != self.history[tail]
+                        || self.history[end - 1] != self.history[tail - 1]
+                        || self.history[end - 2] != self.history[tail - 2]
+                    {
+                        continue;
+                    }
+                    let cap = SUFFIX_MAX_MATCH.min(end + 1);
+                    let mut len = 3usize;
+                    while len < cap
+                        && self.history[end - len] == self.history[tail - len]
+                    {
+                        len += 1;
+                    }
+                    if len > best_len {
+                        best_len = len;
+                        best_end = Some(end);
+                    } else if len == SUFFIX_MAX_MATCH && best_len >= SUFFIX_MAX_MATCH {
+                        // Tie at SUFFIX_MAX_MATCH: extend both up to
+                        // SUFFIX_DEEP_MATCH to disambiguate duplicate code blocks.
+                        let cur_best = best_end?;
+                        let deep_best = if best_len == SUFFIX_MAX_MATCH {
+                            let d =
+                                self.match_len_back(cur_best, tail, SUFFIX_DEEP_MATCH);
+                            best_len = d;
+                            d
+                        } else {
+                            best_len
+                        };
+                        let deep_cand =
+                            self.match_len_back(end, tail, SUFFIX_DEEP_MATCH);
+                        if deep_cand > deep_best {
+                            best_len = deep_cand;
+                            best_end = Some(end);
+                        }
+                    }
+                    if best_len >= SUFFIX_DEEP_MATCH {
+                        break;
+                    }
                 }
             }
         }
@@ -1364,18 +1473,30 @@ impl ContextCopy {
             return None;
         }
         let end = best_end?;
-        let verbatim =
-            self.wide_window && self.prev_full_copy && best_len == SUFFIX_MAX_MATCH;
-        let take = if verbatim {
-            wide_limit.min(MAX_COPY)
+        let effective_wide = wide_limit.min(self.max_copy_cap);
+        let take = if self.wide_window
+            && ((self.whole_copies > 0 && best_len >= MAX_COPY)
+                || (self.proven_wide && best_len >= MAX_COPY)
+                || (self.prev_full_copy && best_len >= SUFFIX_MAX_MATCH))
+        {
+            let steps = self.whole_copies.clamp(1, WIDE_LADDER.len());
+            let ladder_w = WIDE_LADDER[..steps]
+                .iter()
+                .filter(|&&(need, _)| best_len >= need)
+                .map(|&(_, w)| w)
+                .max()
+                .unwrap_or(NARROW_COPY);
+            effective_wide.min(ladder_w)
         } else {
-            wide_limit.min(NARROW_COPY)
+            effective_wide.min(NARROW_COPY)
         };
         let avail = n - (end + 1);
         let len = take.min(avail);
         if len < MIN_COPY {
             return None;
         }
+        self.last_proposed_end.set(Some(end));
+        self.last_proposed_len.set(len);
         Some((self.history[end + 1..end + 1 + len].to_vec(), best_len))
     }
 
@@ -1503,7 +1624,7 @@ impl ContextCopy {
     }
 
     /// Like [`Self::note_outcome`], tracking full verbatim copy acceptance to
-    /// unlock 15-token wide copies and cooling down after repeated misses.
+    /// unlock wide copy bursts and cooling down after repeated misses.
     pub fn note_outcome_with_mtp(
         &mut self,
         used_copy: bool,
@@ -1511,23 +1632,69 @@ impl ContextCopy {
         accepted: usize,
         mtp_alpha: f64,
     ) {
+        self.note_outcome_clamped(used_copy, drafted, accepted, mtp_alpha, false);
+    }
+
+    /// Like [`Self::note_outcome_with_mtp`], advancing the continuation cursor
+    /// on matching commits and preserving verbatim streaks when `clamped` is
+    /// true (the proposal was trimmed at the context or `max_tokens` boundary).
+    pub fn note_outcome_clamped(
+        &mut self,
+        used_copy: bool,
+        drafted: usize,
+        accepted: usize,
+        mtp_alpha: f64,
+        clamped: bool,
+    ) {
         if !self.enabled {
             return;
         }
-        self.prev_full_copy =
-            used_copy && drafted >= NARROW_COPY && accepted == drafted;
+        let last_end = self.last_proposed_end.take();
+        let _last_len = self.last_proposed_len.replace(0);
         if used_copy {
+            if let Some(end) = last_end {
+                let next_end = end.saturating_add(accepted).saturating_add(1);
+                if (accepted > 0 || clamped)
+                    && next_end < self.history.len()
+                    && self.history.last() == Some(&self.history[next_end])
+                {
+                    self.cursor_end = Some(next_end);
+                } else if accepted < drafted {
+                    self.cursor_end = None;
+                }
+            }
             if drafted == 0 {
                 return;
             }
             let obs = (accepted as f64 / drafted as f64).clamp(0.0, 1.0);
             self.copy_alpha = 0.70 * self.copy_alpha + 0.30 * obs;
             self.copy_steps += 1;
+            let full_accept = accepted == drafted;
+            if full_accept && drafted >= NARROW_COPY {
+                self.whole_copies = self.whole_copies.saturating_add(1);
+                self.prev_full_copy = true;
+                self.proven_wide = self.wide_window;
+                self.miss_streak = 0;
+                self.poor_copy_streak = 0;
+                return;
+            }
+            if clamped && full_accept {
+                // Boundary-clamped full acceptance preserves the active streak
+                // without escalating the ladder prematurely.
+                self.miss_streak = 0;
+                return;
+            }
+            if !clamped {
+                self.whole_copies = 0;
+                self.prev_full_copy = false;
+            }
             if accepted == 0 {
                 self.miss_streak += 1;
                 if self.miss_streak >= 2 {
                     self.cooldown = 4;
                     self.miss_streak = 0;
+                    self.cursor_end = None;
+                    self.proven_wide = false;
                 }
             } else {
                 self.miss_streak = 0;
@@ -1536,12 +1703,19 @@ impl ContextCopy {
                     && mtp_alpha > 0.0
                     && self.copy_alpha + 0.12 < mtp_alpha
                 {
-                    self.cooldown = 8;
+                    self.poor_copy_streak += 1;
+                    self.cooldown = if self.poor_copy_streak >= 2 { 16 } else { 8 };
                     self.copy_steps = 0;
+                    self.cursor_end = None;
+                    self.proven_wide = false;
                 }
             }
-        } else if self.cooldown > 0 {
-            self.cooldown -= 1;
+        } else {
+            self.prev_full_copy = false;
+            self.whole_copies = 0;
+            if self.cooldown > 0 {
+                self.cooldown -= 1;
+            }
         }
     }
 }
