@@ -955,3 +955,33 @@ fn inkling2_json_tool_call_streams_as_tool_event() {
         r#"<|message_model|>bash<|content_invoke_tool_json|>{"name":"bash","args":{"comm"#
     );
 }
+
+#[test]
+fn glimmer_calls_with_an_optional_string_reach_the_client() {
+    let schema = ToolSchema::from_request(&[serde_json::json!({"function": {
+        "name": "ls",
+        "parameters": {"properties": {
+            "path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null}
+        }}
+    }})])
+    .unwrap();
+    let mut p = OutputParser::new(
+        detok(&[]),
+        ParserConfig {
+            thinking_open: false,
+            tools: Some(schema),
+            stop_strings: vec![],
+            raw: false,
+            tool_call_ends_thinking: true,
+        },
+    )
+    .with_tool_grammar(ToolGrammar::Glimmer);
+    let text = " to=ls<|message|><atem:function_calls><atem:invoke name=\"ls\">\
+                <atem:parameter name=\"path\">/tmp</atem:parameter></atem:invoke>\
+                </atem:function_calls>";
+    let ids = text.bytes().map(|b| 1000 + u32::from(b)).collect::<Vec<_>>();
+    let (_, content, calls) = text_of(&run(&mut p, &ids));
+    assert_eq!(content, "");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments, r#"{"path":"/tmp"}"#);
+}
