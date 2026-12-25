@@ -749,6 +749,129 @@ fn qwen4_medium_effort_keeps_medium_budget_across_cli_request_and_kwargs() {
 }
 
 #[test]
+fn a_null_field_reads_as_an_unset_one() {
+    // Every optional field, so that a new one that refuses null shows up here.
+    let shared = [
+        "model",
+        "max_tokens",
+        "stream",
+        "stream_options",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "seed",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "stop",
+        "ignore_eos",
+        "n",
+        "logprobs",
+        "prompt_cache_key",
+        "thinking_budget",
+        "thinking_nudges",
+        "tool_call_ends_thinking",
+        "strict_thinking",
+    ];
+    let chat = [
+        "tools",
+        "tool_choice",
+        "max_completion_tokens",
+        "response_format",
+        "reasoning_effort",
+        "enable_thinking",
+        "chat_template_kwargs",
+    ];
+    let unset = serde_json::json!({"messages": [{"role": "user", "content": "a"}]});
+    let expected: ChatRequest = serde_json::from_value(unset.clone()).unwrap();
+    for field in shared.iter().chain(&chat) {
+        let mut body = unset.clone();
+        body[*field] = Value::Null;
+        let request: ChatRequest = serde_json::from_slice(body.to_string().as_bytes())
+            .unwrap_or_else(|e| panic!("chat {field}: {e}"));
+        assert_eq!(format!("{request:?}"), format!("{expected:?}"), "chat {field}");
+    }
+    let unset = serde_json::json!({"prompt": "a"});
+    let expected: CompletionRequest = serde_json::from_value(unset.clone()).unwrap();
+    for field in shared.iter().chain(&["echo"]) {
+        let mut body = unset.clone();
+        body[*field] = Value::Null;
+        let request: CompletionRequest =
+            serde_json::from_slice(body.to_string().as_bytes())
+                .unwrap_or_else(|e| panic!("completion {field}: {e}"));
+        assert_eq!(
+            format!("{request:?}"),
+            format!("{expected:?}"),
+            "completion {field}"
+        );
+    }
+    // Null is the only addition: another type is still refused.
+    for value in [serde_json::json!("true"), serde_json::json!(1)] {
+        for field in ["stream", "ignore_eos"] {
+            let mut body = unset.clone();
+            body[field] = value.clone();
+            assert!(serde_json::from_value::<CompletionRequest>(body).is_err());
+        }
+    }
+}
+
+#[test]
+fn empty_stop_strings_are_dropped_on_chat_and_completions() {
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"a": 0, " ": 1},
+            "unk_token": " "
+        },
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"Regex": "."},
+            "behavior": "Isolated",
+            "invert": false
+        },
+        "decoder": {"type": "Fuse"}
+    })
+    .to_string();
+    let inner = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let tok = Tokenizer::new(
+        inner,
+        &serde_json::Value::Null,
+        "{{ messages[0].content }}".into(),
+    )
+    .unwrap();
+    let defaults = Defaults {
+        sampling: SamplingParams::greedy(),
+        thinking: false,
+        reasoning_effort: None,
+        thinking_controls: ThinkingDefaults::default(),
+    };
+    let images = ImagePolicy::unavailable("none");
+
+    for (stop, expected) in [
+        (serde_json::json!(""), vec![]),
+        (serde_json::json!([]), vec![]),
+        (serde_json::json!([""]), vec![]),
+        (serde_json::json!(["", "END", ""]), vec!["END"]),
+        // Only the empty string goes: whitespace is a stop string of its own.
+        (serde_json::json!([" ", "\n"]), vec![" ", "\n"]),
+    ] {
+        let chat: ChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "a"}], "stop": stop,
+        }))
+        .unwrap();
+        let chat = prepare_chat(chat, &tok, &defaults, 4096, &images).unwrap();
+        assert_eq!(chat.stop_strings, expected, "chat {stop}");
+        let completion: CompletionRequest =
+            serde_json::from_value(serde_json::json!({"prompt": "a", "stop": stop}))
+                .unwrap();
+        let completion = prepare_completion(completion, &tok, &defaults, 4096).unwrap();
+        assert_eq!(completion.stop_strings, expected, "completion {stop}");
+    }
+}
+
+#[test]
 fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
     let tok_json = serde_json::json!({
         "version": "1.0",

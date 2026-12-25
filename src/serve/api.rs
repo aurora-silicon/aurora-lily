@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use rayon::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::data_uri::{
@@ -64,6 +64,21 @@ impl StringOrVec {
             Self::Many(v) => v,
         }
     }
+}
+
+/// A request's stop strings without the empty ones: `""` is found at the
+/// start of any text, so it would end every answer before its first
+/// character.
+fn stop_strings(stop: Option<StringOrVec>) -> Vec<String> {
+    let mut strings = stop.map(StringOrVec::into_vec).unwrap_or_default();
+    strings.retain(|s| !s.is_empty());
+    strings
+}
+
+/// Reads `null` as `false`, like a field left out: the API's schema makes
+/// `stream` nullable, and clients send the fields they did not set as null.
+fn null_as_false<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -828,7 +843,7 @@ pub struct ChatRequest {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub max_completion_tokens: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_false")]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -836,7 +851,7 @@ pub struct ChatRequest {
     pub sampling: SamplingFields,
     #[serde(default)]
     pub stop: Option<StringOrVec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_false")]
     pub ignore_eos: bool,
     #[serde(default)]
     pub n: Option<usize>,
@@ -1084,7 +1099,7 @@ pub struct CompletionRequest {
     pub prompt: StringOrVec,
     #[serde(default)]
     pub max_tokens: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_false")]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -1092,7 +1107,7 @@ pub struct CompletionRequest {
     pub sampling: SamplingFields,
     #[serde(default)]
     pub stop: Option<StringOrVec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_false")]
     pub ignore_eos: bool,
     #[serde(default)]
     pub n: Option<usize>,
@@ -1653,7 +1668,7 @@ pub fn prepare_chat(
         prompt,
         max_tokens: budget.max_tokens,
         sampling,
-        stop_strings: request.stop.map(StringOrVec::into_vec).unwrap_or_default(),
+        stop_strings: stop_strings(request.stop),
         ignore_eos: request.ignore_eos,
         stream: request.stream,
         include_usage: request
@@ -1720,7 +1735,7 @@ pub fn prepare_completion(
         prompt,
         max_tokens: budget.max_tokens,
         sampling,
-        stop_strings: request.stop.map(StringOrVec::into_vec).unwrap_or_default(),
+        stop_strings: stop_strings(request.stop),
         ignore_eos: request.ignore_eos,
         stream: request.stream,
         include_usage: request
