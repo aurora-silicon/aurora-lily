@@ -918,6 +918,7 @@ fn controlled_settings() -> [ThinkingSettings; 2] {
             grace: 2,
             nudges: true,
             tool_call_ends_thinking: true,
+            strict_thinking: false,
             seed: 3,
         },
     ]
@@ -1133,6 +1134,7 @@ fn thinking_controls_divergence_report() -> Result<()> {
         grace: 2,
         nudges: true,
         tool_call_ends_thinking: true,
+        strict_thinking: false,
         seed: 3,
     };
     let settings_a =

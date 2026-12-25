@@ -4225,6 +4225,7 @@ fn moe_decode_hillclimb_timing() {
             .expect("q4 biases"),
             group_size: gs,
             bits: 4,
+            lora: None,
         }
     };
     let q4_stacks: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..layers)
