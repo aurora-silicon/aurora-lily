@@ -160,7 +160,7 @@ use crate::qwen4exp::vision_weights;
 use crate::safetensors::Checkpoint;
 use crate::spec::accept::RollbackState;
 use crate::spec::control::{
-    NARROW_COPY, adaptive_depth_env, dflash2_hybrid_env, gate_mtp_proposals,
+    adaptive_depth_env, dflash2_hybrid_env, gate_mtp_proposals,
 };
 use crate::tensor::{DType, Tensor};
 use crate::weights::{
@@ -197,9 +197,15 @@ pub(crate) const PREFILL_CHUNK: usize = 4096;
 /// Queries per sparse-attention sub-batch during prefill.
 pub(crate) const QSA_QUERY_BATCH: usize = 256;
 
-/// Most draft tokens a speculative step may verify at once (up to 16 rows
-/// including the pending token, matching wide verbatim `ContextCopy` bursts).
+/// Most draft tokens a neural speculative step may verify at once (up to 16
+/// rows including the pending token). Neural drafters (`MTP`, `DFlash2`,
+/// `DraftDists`) stay sized to this ceiling.
 pub(crate) const MAX_DRAFTS: usize = 15;
+
+/// Most draft tokens a wide verbatim `ContextCopy` burst may verify at once on
+/// Linux Vulkan (`255` drafts = `256` rows, matching `GDN_VERIFY_MAX_ROWS`,
+/// `QSA_QUERY_BATCH`, and DFlash2 `MAT_CHUNK_ROWS`).
+pub(crate) const COPY_VERIFY_MAX: usize = 255;
 
 /// Cache rows a session reserves past its context for speculative lookahead.
 pub(crate) const LOOKAHEAD: usize = 2 * MAX_DRAFTS + 2;
@@ -836,6 +842,7 @@ pub(crate) struct Qwen4ExpGraphExec {
     default_drafts: usize,
     spec_max_drafts: usize,
     verify_max_drafts: usize,
+    copy_verify_max: usize,
     g16_row_invariant: bool,
     mtp_wide_row_invariant: bool,
     wide_row_invariant: bool,
@@ -1010,6 +1017,7 @@ impl Qwen4ExpGraphExec {
             PREFILL_CHUNK * 2
         );
         self.prefill_chunk = chunk;
+        self.copy_verify_max = self.copy_verify_max.min(chunk.saturating_sub(1));
         Ok(())
     }
 
@@ -1066,6 +1074,25 @@ impl Qwen4ExpGraphExec {
                 + INDEXER_D * 2 / cfg.indexer.compress_ratio)
     }
 
+    fn dflash2_ring_slots(&self, df: &DFlash2Weights) -> usize {
+        let slack = crate::dflash2::RING_SLACK_SLOTS
+            .max(self.max_verify_drafts().saturating_add(32));
+        df.config.sliding_window.saturating_add(slack).max(df.config.ring_slots)
+    }
+
+    fn dflash2_ring_bytes(&self) -> u64 {
+        let Some(df) = &self.dflash2 else {
+            return 0;
+        };
+        let slots = self.dflash2_ring_slots(df) as u64;
+        (df.config.num_hidden_layers as u64)
+            .saturating_mul(2)
+            .saturating_mul(slots)
+            .saturating_mul(df.config.num_key_value_heads as u64)
+            .saturating_mul(df.config.head_dim as u64)
+            .saturating_mul(2)
+    }
+
     pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
         let base = compute_session_bytes_for(
             &self.cfg,
@@ -1076,11 +1103,7 @@ impl Qwen4ExpGraphExec {
             checkpoints,
         )
         .unwrap_or(u64::MAX);
-        let df_ring = self
-            .dflash2
-            .as_ref()
-            .and_then(|df| df.config.ring_bytes().ok())
-            .unwrap_or(0);
+        let df_ring = self.dflash2_ring_bytes();
         base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64)) as usize
     }
 
@@ -1093,11 +1116,7 @@ impl Qwen4ExpGraphExec {
             checkpoints,
         )
         .unwrap_or(u64::MAX);
-        let df_ring = self
-            .dflash2
-            .as_ref()
-            .and_then(|df| df.config.ring_bytes().ok())
-            .unwrap_or(0);
+        let df_ring = self.dflash2_ring_bytes();
         base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64)) as usize
     }
 
@@ -1315,7 +1334,10 @@ impl Qwen4ExpGraphExec {
         let dflash2 = self
             .dflash2
             .as_ref()
-            .map(|df| DFlash2State::new(ctx, &df.config))
+            .map(|df| {
+                let slots = self.dflash2_ring_slots(df);
+                DFlash2State::new_with_slots(ctx, &df.config, slots, slots)
+            })
             .transpose()?;
         let hybrid = match (&self.dflash2, &self.mtp) {
             (Some(df), Some(_)) => Some(HybridDrafter::new(df.config.sliding_window)),
@@ -1367,3 +1389,7 @@ impl Qwen4ExpGraphExec {
         Qwen4ExpGraphBatchScratch::new(ctx, self, capacity)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/qwen4_burst_copy.rs"]
+mod burst_copy_tests;

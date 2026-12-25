@@ -753,9 +753,7 @@ impl GgufLoader<'_> {
     fn small_weight(&self, name: &str) -> Result<LinearWeights> {
         let (v, t) = f32s(self.g, name)?;
         let q = exact_bf16_weight(self.ctx, &v, t.row_len(), t.rows())?;
-        Ok(LinearWeights::Gguf(GgufLinear {
-            parts: vec![self.attach_lora(name, q)?],
-        }))
+        Ok(LinearWeights::Gguf(GgufLinear { parts: vec![self.attach_lora(name, q)?] }))
     }
     /// Repacks `w` into `Q8_0NaxTile16x32` when repacking is enabled and `w`
     /// is an eligible whole Q8_0 tensor; otherwise returns `w` unchanged.
@@ -1067,9 +1065,7 @@ impl GgufLoader<'_> {
                     tq.row_len(),
                 )?;
             }
-            LinearWeights::Gguf(GgufLinear {
-                parts: vec![self.repack_if_eligible(q)?],
-            })
+            LinearWeights::Gguf(GgufLinear { parts: vec![self.repack_if_eligible(q)?] })
         } else {
             self.lin_repack(&[&iq_name, &ik_name])?
         };
@@ -2739,6 +2735,15 @@ impl Qwen4ExpGraphExec {
         } else {
             spec_max_drafts
         };
+        let copy_verify_max = resolve_copy_verify_max(
+            ctx,
+            &cfg,
+            has_drafter,
+            wide_verify_ok,
+            verify_max_drafts,
+            prefill_chunk,
+            dflash2.as_deref(),
+        );
         let mut exec = Self {
             cfg,
             checkpoint_id,
@@ -2778,6 +2783,7 @@ impl Qwen4ExpGraphExec {
             default_drafts: if has_drafter { 2 } else { 0 },
             spec_max_drafts,
             verify_max_drafts,
+            copy_verify_max,
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
@@ -3351,6 +3357,15 @@ impl Qwen4ExpGraphExec {
         } else {
             spec_max_drafts
         };
+        let copy_verify_max = resolve_copy_verify_max(
+            ctx,
+            &cfg,
+            has_drafter,
+            wide_verify_ok,
+            verify_max_drafts,
+            prefill_chunk,
+            dflash2.as_deref(),
+        );
         let mut exec = Self {
             cfg,
             checkpoint_id,
@@ -3393,6 +3408,7 @@ impl Qwen4ExpGraphExec {
             default_drafts: if has_drafter { 2 } else { 0 },
             spec_max_drafts,
             verify_max_drafts,
+            copy_verify_max,
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
@@ -3671,4 +3687,94 @@ impl Qwen4ExpGraphExec {
         self.acquire_reserve = Some(peak(self, context)?);
         Ok(context)
     }
+}
+
+/// Resolves the wide `ContextCopy` verification ceiling (`copy_verify_max`),
+/// decoupled from neural `verify_max_drafts` (`<= MAX_DRAFTS`).
+///
+/// Defaults to `COPY_VERIFY_MAX` (`255`) on Linux when `wide_verify_ok` and
+/// deferred GDN verify are available, clamped by `prefill_chunk - 1`,
+/// `GDN_VERIFY_MAX_ROWS - 1`, and DFlash2's `MAT_CHUNK_ROWS - 1`. Honors
+/// `LILY_COPY_VERIFY_MAX=<n>` for A/B sweeps or tighter overrides.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_copy_verify_max_with(
+    env_raw: Option<&str>,
+    has_drafter: bool,
+    wide_verify_ok: bool,
+    gdn_wide_ok: bool,
+    verify_max_drafts: usize,
+    prefill_chunk: usize,
+    gdn_max_rows: usize,
+    dflash2_mat_cap: Option<usize>,
+) -> usize {
+    if !has_drafter {
+        return 0;
+    }
+    let chunk_cap = prefill_chunk.saturating_sub(1);
+    let dflash2_cap = dflash2_mat_cap.map_or(usize::MAX, |cap| cap.saturating_sub(1));
+    let hard_cap = if wide_verify_ok && gdn_wide_ok {
+        COPY_VERIFY_MAX
+            .min(gdn_max_rows.saturating_sub(1))
+            .min(chunk_cap)
+            .min(dflash2_cap)
+            .max(verify_max_drafts)
+    } else {
+        verify_max_drafts
+    };
+    let Some(raw) = env_raw else {
+        return hard_cap;
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(n) => n.min(hard_cap),
+        Err(_) => hard_cap,
+    }
+}
+
+fn resolve_copy_verify_max(
+    ctx: &MetalContext,
+    cfg: &Qwen4ExpConfig,
+    has_drafter: bool,
+    wide_verify_ok: bool,
+    verify_max_drafts: usize,
+    prefill_chunk: usize,
+    dflash2: Option<&DFlash2Weights>,
+) -> usize {
+    let gdn_layers = cfg
+        .layer_types
+        .iter()
+        .filter(|t| matches!(t, LayerType::LinearAttention))
+        .count();
+    #[cfg(target_os = "linux")]
+    let (gdn_wide_ok, gdn_max_rows) = {
+        let heads = cfg.linear_num_value_heads;
+        let ok = gdn_layers == 0
+            || (crate::kernels::gdn::gdn_deferred_enabled(ctx)
+                && cfg.linear_conv_kernel_dim == 4
+                && heads > 0
+                && cfg.linear_num_key_heads > 0
+                && heads.is_multiple_of(cfg.linear_num_key_heads));
+        let max_rows = if gdn_layers == 0 {
+            COPY_VERIFY_MAX + 1
+        } else {
+            crate::kernels::gdn::GDN_VERIFY_MAX_ROWS
+        };
+        (ok, max_rows)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (gdn_wide_ok, gdn_max_rows) = {
+        let _ = (ctx, gdn_layers);
+        (false, MAX_DRAFTS + 1)
+    };
+    let dflash2_mat_cap =
+        dflash2.map(|df| df.config.sliding_window.min(crate::dflash2::MAT_CHUNK_ROWS));
+    resolve_copy_verify_max_with(
+        std::env::var("LILY_COPY_VERIFY_MAX").ok().as_deref(),
+        has_drafter,
+        wide_verify_ok,
+        gdn_wide_ok,
+        verify_max_drafts,
+        prefill_chunk,
+        gdn_max_rows,
+        dflash2_mat_cap,
+    )
 }
