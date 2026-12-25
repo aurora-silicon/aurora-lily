@@ -188,3 +188,122 @@ fn a_conversation_without_assistant_turns_has_no_requests() {
     assert!(t.requests.is_empty());
     assert_eq!(t.tokens.last(), tokenizer.encode("\n").unwrap().last());
 }
+
+#[test]
+fn canonicalize_assistant_text_normalizes_whitespace_and_tool_call_json_keys() {
+    let a = "<think>\nChecking file.\n</think>\n<tool_call>{\"path\": \"src/main.rs\", \"limit\": 5}</tool_call>";
+    let b = "<think>  Checking   file. </think> <tool_call>{\n  \"limit\":5,\n  \"path\":\"src/main.rs\"\n}</tool_call>";
+    assert_eq!(canonicalize_assistant_text(a), canonicalize_assistant_text(b));
+
+    let different = "<think>Checking file.</think><tool_call>{\"limit\": 10, \"path\": \"src/main.rs\"}</tool_call>";
+    assert_ne!(canonicalize_assistant_text(a), canonicalize_assistant_text(different));
+}
+
+#[test]
+fn classify_prefix_divergence_distinguishes_retok_tool_reformat_and_semantic_mismatch()
+{
+    let m = markers();
+    // Synthetic vocabulary decoder for deterministic host testing.
+    let vocab = |id: u32| -> &'static str {
+        match id {
+            30 => "hello ",
+            31 => "world",
+            40 => "<tool_call>",
+            41 => "{\"path\":\"a.rs\",",
+            42 => "\"limit\":5}",
+            43 => "</tool_call>",
+            44 => "{\"limit\": 5, ",
+            45 => "\"path\": \"a.rs\"}",
+            46 => "{\"path\":\"a",
+            47 => ".rs\",\"limit\":5}",
+            48 => "completely different reply",
+            50 => "next user msg",
+            _ => "",
+        }
+    };
+    let decode = |ids: &[u32]| -> Result<String> {
+        Ok(ids.iter().map(|&id| vocab(id)).collect())
+    };
+
+    // Cached session: user1 + live assistant turn (unterminated, as held at rest).
+    let mut cached = user_turn(&[30, 31]);
+    cached.extend_from_slice(&[START, ASSISTANT, NL, 40, 41, 42, 43]);
+
+    // 1. Exact prefix match (next turn appends `<|im_end|>\n` + user2).
+    let mut exact = cached.clone();
+    exact.extend_from_slice(&[END, NL]);
+    exact.extend(user_turn(&[50]));
+    let div_exact = classify_prefix_divergence(&cached, &exact, &m, Some(&decode));
+    assert_eq!(div_exact.kind, DivergenceKind::ExactPrefix);
+    assert_eq!(div_exact.exact_lcp, cached.len());
+    assert_eq!(div_exact.safe_resume_limit, cached.len());
+
+    // 2. Pure BPE re-tokenization drift inside assistant reply (41+42 vs 46+47, identical decoded text).
+    let mut retok = user_turn(&[30, 31]);
+    retok.extend_from_slice(&[START, ASSISTANT, NL, 40, 46, 47, 43, END, NL]);
+    retok.extend(user_turn(&[50]));
+    let div_retok = classify_prefix_divergence(&cached, &retok, &m, Some(&decode));
+    assert_eq!(div_retok.kind, DivergenceKind::RetokenizationDrift);
+    assert_eq!(div_retok.exact_lcp, user_turn(&[30, 31]).len() + 4);
+    assert!(div_retok.safe_resume_limit <= div_retok.exact_lcp);
+
+    // 3. Tool-call JSON reformatting drift (41+42 vs 44+45: reordered keys + spaces).
+    let mut reformat = user_turn(&[30, 31]);
+    reformat.extend_from_slice(&[START, ASSISTANT, NL, 40, 44, 45, 43, END, NL]);
+    reformat.extend(user_turn(&[50]));
+    let div_ref = classify_prefix_divergence(&cached, &reformat, &m, Some(&decode));
+    assert_eq!(div_ref.kind, DivergenceKind::ToolCallReformat);
+    assert_eq!(div_ref.exact_lcp, user_turn(&[30, 31]).len() + 4);
+    assert!(div_ref.safe_resume_limit <= div_ref.exact_lcp);
+
+    // 4. Negative safety: modified user prompt BEFORE assistant turn -> SemanticMismatch,
+    //    and safe_resume_limit MUST stop before the user edit!
+    let mut edited_user = user_turn(&[30, 50]);
+    edited_user.extend_from_slice(&[START, ASSISTANT, NL, 40, 41, 42, 43, END, NL]);
+    let div_user = classify_prefix_divergence(&cached, &edited_user, &m, Some(&decode));
+    assert_eq!(div_user.kind, DivergenceKind::SemanticMismatch);
+    assert_eq!(div_user.exact_lcp, 4);
+    assert_eq!(div_user.safe_resume_limit, 4);
+
+    // 5. Negative safety: semantically different assistant reply -> SemanticMismatch.
+    let mut diff_asst = user_turn(&[30, 31]);
+    diff_asst.extend_from_slice(&[START, ASSISTANT, NL, 48, END, NL]);
+    let div_asst = classify_prefix_divergence(&cached, &diff_asst, &m, Some(&decode));
+    assert_eq!(div_asst.kind, DivergenceKind::SemanticMismatch);
+    assert_eq!(div_asst.exact_lcp, user_turn(&[30, 31]).len() + 3);
+    assert!(div_asst.safe_resume_limit <= div_asst.exact_lcp);
+}
+
+#[test]
+fn classify_prefix_divergence_handles_exact_equal_prompt_and_post_im_end_divergence() {
+    let m = markers();
+    let decode = |ids: &[u32]| -> Result<String> {
+        Ok(ids.iter().map(|id| format!("t{id} ")).collect())
+    };
+
+    // Closed assistant turn followed by a user turn.
+    let mut cached = user_turn(&[30, 31]);
+    cached.extend_from_slice(&[START, ASSISTANT, NL, 40, 41, END, NL]);
+    let asst_turn = last_assistant_boundary(&cached, &m).expect("asst turn");
+    assert!(asst_turn.closed);
+
+    // 1. cached == prompt must classify as ExactPrefix with safe_resume_limit = len - 1.
+    let div_eq = classify_prefix_divergence(&cached, &cached, &m, Some(&decode));
+    assert_eq!(div_eq.kind, DivergenceKind::ExactPrefix);
+    assert_eq!(div_eq.exact_lcp, cached.len());
+    assert_eq!(div_eq.safe_resume_limit, cached.len() - 1);
+
+    // 2. Divergence immediately AFTER `<|im_end|>` (`exact_lcp == asst_turn.turn_end`,
+    //    because `turn_end` is exclusive) must NOT be misclassified as assistant drift
+    //    even though the assistant body itself is identical.
+    let mut post_end = cached[..asst_turn.turn_end].to_vec();
+    post_end.push(777); // diverges right at `turn_end`, replacing trailing NL/next turn
+    post_end.extend(user_turn(&[50]));
+    let div_post = classify_prefix_divergence(&cached, &post_end, &m, Some(&decode));
+    assert_eq!(div_post.exact_lcp, asst_turn.turn_end);
+    assert_eq!(div_post.kind, DivergenceKind::SemanticMismatch);
+    assert_eq!(div_post.enclosing_turn, None);
+    let div_post_no_dec = classify_prefix_divergence(&cached, &post_end, &m, None);
+    assert_eq!(div_post_no_dec.kind, DivergenceKind::SemanticMismatch);
+    assert_eq!(div_post_no_dec.enclosing_turn, None);
+}

@@ -768,7 +768,8 @@ fn ring_2080_wrap_and_rollback_never_alias_live_window() {
             let live_start = (new_pos + 1).saturating_sub(window);
             for t in live_start..new_pos {
                 assert_eq!(
-                    ring[t % slots], t,
+                    ring[t % slots],
+                    t,
                     "rollback aliased live pos {t} at base={base} kept={kept}"
                 );
             }
@@ -835,7 +836,9 @@ fn q4k_pack_uses_q8_0_codebooks_and_saves_92_mib_on_inkling2() {
     // 256-row prefill cap saves > 30 MiB in aux_prefill vs 2048 rows (and keeps
     // total DFlash2 scratch compact at < 25 MiB).
     assert!(cfg.approx_scratch_bytes(256) < 25 * (1 << 20));
-    assert!(cfg.approx_scratch_bytes(256) + (30 << 20) < cfg.approx_scratch_bytes(2048));
+    assert!(
+        cfg.approx_scratch_bytes(256) + (30 << 20) < cfg.approx_scratch_bytes(2048)
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -963,16 +966,7 @@ fn materialize_runs_chunked_matches_unchunked_across_boundaries() -> Result<()> 
             &dequant,
         )?;
         weights.materialize_ctx(
-            &ctx,
-            &pass,
-            &st_wide,
-            &sc_wide,
-            &aux,
-            rows,
-            rows,
-            pos0,
-            -2,
-            &dequant,
+            &ctx, &pass, &st_wide, &sc_wide, &aux, rows, rows, pos0, -2, &dequant,
         )?;
         pass.commit_wait()?;
 
@@ -1068,5 +1062,129 @@ fn dflash2_context_rows_survive_the_disk() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Streaming zero-copy BF16 -> Q8_0NaxTile16x32, Q8_0, and Q4_K quantization
+/// must be bit-identical to full-tensor quantization + repacking across exact
+/// and non-multiple-of-16 row counts while keeping the reusable staging buffer
+/// bounded within `STREAM_STAGE_BYTES`.
+#[test]
+fn streaming_dflash2_quantization_is_bit_identical_and_bounds_stage_ram() -> Result<()>
+{
+    let dir = std::env::temp_dir()
+        .join(format!("lily-dflash2-stream-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    for &(rows, cols) in
+        &[(1usize, 32usize), (15, 64), (16, 256), (17, 256), (133, 256)]
+    {
+        let mut raw = vec![0u8; rows * cols * 2];
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let val = if idx % 29 == 0 {
+                    0.0f32
+                } else {
+                    (((idx as f32) * 0.137).sin() * 2.5) - 0.15
+                };
+                let bits = bf16::from_f32(val).to_bits().to_le_bytes();
+                raw[idx * 2] = bits[0];
+                raw[idx * 2 + 1] = bits[1];
+            }
+        }
+
+        let path = dir.join(format!("t_{rows}x{cols}.bin"));
+        std::fs::write(&path, &raw)?;
+        let file = std::fs::File::open(&path)?;
+
+        // 1. Streaming Q8_0 vs full-tensor Q8_0.
+        let ref_q8 = quantize_bf16_to_q8_0(&raw, rows, cols);
+        let row_bytes_q8 = (cols / 32) * 34;
+        let mut got_q8 = vec![0xAAu8; rows * row_bytes_q8];
+        let mut stage = Vec::new();
+        stream_bf16_chunks(
+            &file,
+            0,
+            rows,
+            cols,
+            &mut stage,
+            |r0, chunk_rows, chunk| {
+                quantize_bf16_to_q8_0_into(
+                    chunk,
+                    chunk_rows,
+                    cols,
+                    &mut got_q8[r0 * row_bytes_q8..(r0 + chunk_rows) * row_bytes_q8],
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(got_q8, ref_q8, "streaming Q8_0 mismatch for {rows}x{cols}");
+        assert!(
+            stage.len() <= STREAM_STAGE_BYTES + 16 * cols * 2,
+            "stage buffer exceeded cap: {}",
+            stage.len()
+        );
+
+        // 2. Streaming Q8_0NaxTile16x32 (pre-filled with 0xCC to catch unzeroed padding!)
+        //    vs full-tensor Q8_0 + repack_q8_0_nax_tile_par.
+        #[cfg(target_os = "linux")]
+        {
+            let ref_rep = repack_q8_0_nax_tile_par(&ref_q8, cols, rows)?;
+            let tile_strip_bytes = (cols / 32) * 544;
+            let mut got_rep = vec![0xCCu8; rows.div_ceil(16) * tile_strip_bytes];
+            stream_bf16_chunks(
+                &file,
+                0,
+                rows,
+                cols,
+                &mut stage,
+                |r0, chunk_rows, chunk| {
+                    let nt0 = r0 / 16;
+                    let n_tiles = chunk_rows.div_ceil(16);
+                    quantize_bf16_to_q8_0_nax_tile_into(
+                        chunk,
+                        cols,
+                        chunk_rows,
+                        &mut got_rep[nt0 * tile_strip_bytes
+                            ..(nt0 + n_tiles) * tile_strip_bytes],
+                    );
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                got_rep, ref_rep,
+                "streaming Q8_0NaxTile16x32 mismatch for {rows}x{cols}"
+            );
+        }
+
+        // 3. Streaming Q4_K vs full-tensor Q4_K.
+        if cols.is_multiple_of(256) {
+            let ref_q4 = quantize_bf16_to_q4_k(&raw, rows, cols);
+            let row_bytes_q4 = (cols / 256) * 144;
+            let mut got_q4 = vec![0x55u8; rows * row_bytes_q4];
+            stream_bf16_chunks(
+                &file,
+                0,
+                rows,
+                cols,
+                &mut stage,
+                |r0, chunk_rows, chunk| {
+                    quantize_bf16_to_q4_k_into(
+                        chunk,
+                        chunk_rows,
+                        cols,
+                        &mut got_q4
+                            [r0 * row_bytes_q4..(r0 + chunk_rows) * row_bytes_q4],
+                    );
+                    Ok(())
+                },
+            )?;
+            assert_eq!(got_q4, ref_q4, "streaming Q4_K mismatch for {rows}x{cols}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

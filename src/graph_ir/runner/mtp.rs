@@ -1,8 +1,8 @@
 //! Companion Qwen3.5/3.6 MTP drafter input assembly, hidden-state
 //! encoding, draft head projection, and verify-block handoff.
 
-use super::*;
 use super::forward::{dispatch_fused_linear_pass, dispatch_linear_pass, run_moe_block};
+use super::*;
 
 impl LoadedGraph {
     /// Projects one normed MTP hidden row (`[hidden]`, F32) through the draft
@@ -99,9 +99,7 @@ impl LoadedGraph {
         let h = self.spec.dims.hidden_size;
         let e_f32 = spec_sc.mtp_e_f32.view(0, &[m * h])?;
         match &self.embed {
-            EmbedTable::Gguf(q)
-                if matches!(q.ty, GgmlType::Q4K | GgmlType::Q8_0) =>
-            {
+            EmbedTable::Gguf(q) if matches!(q.ty, GgmlType::Q4K | GgmlType::Q8_0) => {
                 let p = open_pass(ctx, pass)?;
                 qwen36::embed(ctx, p, q, tokens, &e_f32, m)?;
                 p.memory_barrier()?;
@@ -183,16 +181,7 @@ impl LoadedGraph {
         let cat_bf16 = spec_sc.mtp_cat_bf16.view(0, &[m, 2 * h])?;
         let p = open_pass(ctx, pass)?;
         qwen36::mtp_cat(
-            ctx,
-            p,
-            &e_f32,
-            hin,
-            &w.enorm,
-            &w.hnorm,
-            &cat_f32,
-            m,
-            h,
-            w.rms_eps,
+            ctx, p, &e_f32, hin, &w.enorm, &w.hnorm, &cat_f32, m, h, w.rms_eps,
         )?;
         p.memory_barrier()?;
         elementwise::cast_f32_to_bf16(ctx, p, &cat_f32, &cat_bf16)?;
@@ -229,10 +218,7 @@ impl LoadedGraph {
     ) -> Result<()> {
         let w = self.mtp.as_ref().context("no MTP head loaded")?;
         let h = self.spec.dims.hidden_size;
-        ensure!(
-            keep <= m.min(spec_sc.verify_rows),
-            "{keep} hiddens of {m} MTP pairs"
-        );
+        ensure!(keep <= m.min(spec_sc.verify_rows), "{keep} hiddens of {m} MTP pairs");
         ensure!((1..=exec.max_m).contains(&m), "MTP over {m} pairs");
         ensure!(pos0 + m <= ms.capacity(), "MTP rows past the state's capacity");
         let mut pool = exec.acts.state();
@@ -346,11 +332,8 @@ impl LoadedGraph {
             {
                 let q_stride = sq_nq * sq_hd;
                 let kv_stride = qn_nkv * qn_hd;
-                let qg_t = pool
-                    .get(qg_name, m)?
-                    .view(0, &[m, *sq_nq, 2 * *sq_hd])?;
-                let k_in_t =
-                    pool.get(qn_k, m)?.view(0, &[m, *qn_nkv, *qn_hd])?;
+                let qg_t = pool.get(qg_name, m)?.view(0, &[m, *sq_nq, 2 * *sq_hd])?;
+                let k_in_t = pool.get(qn_k, m)?.view(0, &[m, *qn_nkv, *qn_hd])?;
                 let q_out_t = pool
                     .alloc_out(sq_q, q_stride, m, &[qg_name, qn_k])?
                     .view(0, &[m, *sq_nq, *sq_hd])?;
@@ -358,12 +341,7 @@ impl LoadedGraph {
                     .alloc_out(sq_gate, q_stride, m, &[qg_name, qn_k, sq_q])?
                     .view(0, &[m, *sq_nq, *sq_hd])?;
                 let k_out_t = pool
-                    .alloc_out(
-                        qn_k,
-                        kv_stride,
-                        m,
-                        &[qg_name, qn_k, sq_q, sq_gate],
-                    )?
+                    .alloc_out(qn_k, kv_stride, m, &[qg_name, qn_k, sq_q, sq_gate])?
                     .view(0, &[m, *qn_nkv, *qn_hd])?;
                 let p = open_pass(ctx, pass)?;
                 qwen36::attn_prep_bf16(
@@ -477,21 +455,14 @@ impl LoadedGraph {
                         .alloc_out(k, num_kv_heads * head_dim, m, &[k])?
                         .view(0, &[m * num_kv_heads, *head_dim])?;
                     let p = open_pass(ctx, pass)?;
-                    norm::rmsnorm_bf16(
-                        ctx, p, &q_in, q_weight, &q_out, *eps, *w_bias,
-                    )?;
-                    norm::rmsnorm_bf16(
-                        ctx, p, &k_in, k_weight, &k_out, *eps, *w_bias,
-                    )?;
+                    norm::rmsnorm_bf16(ctx, p, &q_in, q_weight, &q_out, *eps, *w_bias)?;
+                    norm::rmsnorm_bf16(ctx, p, &k_in, k_weight, &k_out, *eps, *w_bias)?;
                     p.memory_barrier()?;
                 }
                 LoadedOp::Rope { q, k, head_dim, num_q_heads, num_kv_heads, rot } => {
-                    let q_v = pool
-                        .get(q, m)?
-                        .view(0, &[m, *num_q_heads, *head_dim])?;
-                    let k_v = pool
-                        .get(k, m)?
-                        .view(0, &[m, *num_kv_heads, *head_dim])?;
+                    let q_v = pool.get(q, m)?.view(0, &[m, *num_q_heads, *head_dim])?;
+                    let k_v =
+                        pool.get(k, m)?.view(0, &[m, *num_kv_heads, *head_dim])?;
                     let p = open_pass(ctx, pass)?;
                     attention::rope_neox(
                         ctx,
@@ -634,12 +605,8 @@ impl LoadedGraph {
                     }
                     p.memory_barrier()?;
                     if !gate_fused && let Some((gate_name, g_t)) = gate_t {
-                        let gated = pool.alloc_out(
-                            output,
-                            q_stride,
-                            m,
-                            &[output, gate_name],
-                        )?;
+                        let gated =
+                            pool.alloc_out(output, q_stride, m, &[output, gate_name])?;
                         let o_flat = out_t.view(0, &[m, q_stride])?;
                         let p = open_pass(ctx, pass)?;
                         elementwise::sigmoid_mul_bf16(ctx, p, &g_t, &o_flat, &gated)?;
@@ -694,16 +661,13 @@ impl LoadedGraph {
                                 );
                                 let p = open_pass(ctx, pass)?;
                                 norm::add_rmsnorm_bf16(
-                                    ctx, p, &x_t, &add_t, weight, &out_t, *eps,
-                                    *w_bias,
+                                    ctx, p, &x_t, &add_t, weight, &out_t, *eps, *w_bias,
                                 )?;
                                 p.memory_barrier()?;
                                 op_idx += 2;
                                 fused_handled = true;
                             }
-                        } else if op_idx + 1 == w.layer.ops.len()
-                            && output == "mtp_x"
-                        {
+                        } else if op_idx + 1 == w.layer.ops.len() && output == "mtp_x" {
                             let x_t = pool.get(x_name, m)?;
                             let add_t = pool.get(addend_name, m)?;
                             let width = x_t.shape()[1];
@@ -778,24 +742,10 @@ impl LoadedGraph {
         if !head_norm_done {
             let x_final = pool.get("mtp_x", m)?;
             let x_tail = x_final.view((m - keep) * h, &[keep, h])?;
-            norm::rmsnorm_bf16(
-                ctx,
-                p,
-                &x_tail,
-                &w.head_norm,
-                &hn_bf,
-                w.rms_eps,
-                0.0,
-            )?;
+            norm::rmsnorm_bf16(ctx, p, &x_tail, &w.head_norm, &hn_bf, w.rms_eps, 0.0)?;
             p.memory_barrier()?;
         }
-        crate::kernels::dflash2::cast_bf16_to_f32(
-            ctx,
-            p,
-            &hn_bf,
-            &hn_dst,
-            keep * h,
-        )?;
+        crate::kernels::dflash2::cast_bf16_to_f32(ctx, p, &hn_bf, &hn_dst, keep * h)?;
         p.memory_barrier()
     }
 
@@ -887,13 +837,7 @@ impl LoadedGraph {
         let norm_bf = spec_sc.mtp_hidden_norm_bf16.view(0, &[m * h])?;
         let norm_dst = spec_sc.mtp_hbuf.view(h, &[m * h])?;
         let p = open_pass(ctx, pass)?;
-        crate::kernels::dflash2::cast_bf16_to_f32(
-            ctx,
-            p,
-            &norm_bf,
-            &norm_dst,
-            m * h,
-        )?;
+        crate::kernels::dflash2::cast_bf16_to_f32(ctx, p, &norm_bf, &norm_dst, m * h)?;
         // No barrier here: `mtp_input`'s embedding gather does not read
         // `mtp_hbuf`, and the barrier after `embed` orders both before `mtp_cat`.
         let hin = spec_sc.mtp_hbuf.view(0, &[m * h])?;
@@ -949,8 +893,7 @@ impl LoadedGraph {
             )?;
             if run.len > 1 {
                 let width = (run.len - 1) * h;
-                let src_bf =
-                    spec_sc.mtp_hidden_norm_bf16.view(start, &[width])?;
+                let src_bf = spec_sc.mtp_hidden_norm_bf16.view(start, &[width])?;
                 let dst_f = spec_sc.mtp_hbuf.view(start + h, &[width])?;
                 crate::kernels::dflash2::cast_bf16_to_f32(
                     ctx, p, &src_bf, &dst_f, width,
@@ -997,8 +940,8 @@ impl LoadedGraph {
             let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
             let skip = usize::from(ms.pos > run.pos);
             if run.len > skip {
-                let k_view =
-                    k_normed.view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
+                let k_view = k_normed
+                    .view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
                 attention::rope_neox(
                     ctx,
                     p,
@@ -1047,9 +990,7 @@ impl LoadedGraph {
         for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
             let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
             if run.len == 1 {
-                let src_bf = spec_sc
-                    .mtp_hidden_norm_bf16
-                    .view(run_off * h, &[h])?;
+                let src_bf = spec_sc.mtp_hidden_norm_bf16.view(run_off * h, &[h])?;
                 crate::kernels::dflash2::cast_bf16_to_f32(
                     ctx,
                     p,
@@ -1100,10 +1041,7 @@ impl LoadedGraph {
             if has_mtp {
                 spec_state.ensure_capacity(ctx, self, pos0 + chunk_len, pos0)?;
                 let m = spec_state.mtp.as_ref().context("missing MTP state")?;
-                spec_sc
-                    .mtp_hbuf
-                    .view(0, &[h])?
-                    .write_bytes(m.pending_h.contents())?;
+                spec_sc.mtp_hbuf.view(0, &[h])?.write_bytes(m.pending_h.contents())?;
                 spec_sc
                     .mtp_tokens_buf
                     .view(0, &[chunk_len])?
@@ -1113,8 +1051,7 @@ impl LoadedGraph {
                 .dflash2
                 .as_ref()
                 .map(|dsc| (&dsc.aux_prefill, 0usize, chunk_len));
-            let mtp_hidden_out =
-                has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
+            let mtp_hidden_out = has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
             let mut pass = None;
             let run = SessionRun { state: &*state, pos: pos0, len: chunk_len };
             self.forward_layout_pass_inner(
@@ -1149,15 +1086,13 @@ impl LoadedGraph {
                 p.commit_wait()?;
             }
             if let Some(ms) = &mut spec_state.mtp {
-                let last_bf = spec_sc
-                    .mtp_hidden_norm_bf16
-                    .view((chunk_len - 1) * h, &[h])?;
-                let last_f32: Vec<f32> = bytemuck::cast_slice::<u8, bf16>(
-                    last_bf.contents(),
-                )
-                .iter()
-                .map(|v| v.to_f32())
-                .collect();
+                let last_bf =
+                    spec_sc.mtp_hidden_norm_bf16.view((chunk_len - 1) * h, &[h])?;
+                let last_f32: Vec<f32> =
+                    bytemuck::cast_slice::<u8, bf16>(last_bf.contents())
+                        .iter()
+                        .map(|v| v.to_f32())
+                        .collect();
                 ms.pending_h.write_bytes(bytemuck::cast_slice(&last_f32))?;
                 ms.pos = pos0 + chunk_len;
             }
@@ -1219,14 +1154,12 @@ impl LoadedGraph {
             && let Some(ms) = &mut spec_state.mtp
         {
             let h = self.spec.dims.hidden_size;
-            let row_bf = spec_sc
-                .mtp_hidden_norm_bf16
-                .view((offset + kept - 1) * h, &[h])?;
-            let row_f32: Vec<f32> =
-                bytemuck::cast_slice::<u8, bf16>(row_bf.contents())
-                    .iter()
-                    .map(|v| v.to_f32())
-                    .collect();
+            let row_bf =
+                spec_sc.mtp_hidden_norm_bf16.view((offset + kept - 1) * h, &[h])?;
+            let row_f32: Vec<f32> = bytemuck::cast_slice::<u8, bf16>(row_bf.contents())
+                .iter()
+                .map(|v| v.to_f32())
+                .collect();
             ms.pending_h.write_bytes(bytemuck::cast_slice(&row_f32))?;
             ms.pos = state.pos();
         }
@@ -1237,4 +1170,31 @@ impl LoadedGraph {
         spec_state.last_drafts.clear();
         Ok(())
     }
+
+    /// Evaluates whether a companion MTP checkpoint should be loaded or skipped
+    /// to avoid wasting VRAM and load time when MTP drafting is idle (oMLX #6852).
+    #[allow(dead_code)]
+    pub(crate) fn decide_companion_mtp_load(
+        has_mtp_file: bool,
+        requested_drafts: usize,
+        has_dflash2: bool,
+        memory_limited: bool,
+        dflash2_window: Option<usize>,
+        max_seq: usize,
+    ) -> std::result::Result<bool, crate::spec::control::MtpSkipReason> {
+        crate::spec::control::decide_mtp_load(
+            has_mtp_file,
+            requested_drafts > 0,
+            has_dflash2,
+            memory_limited,
+            dflash2_window,
+            max_seq,
+            crate::spec::control::dflash2_hybrid_env(),
+            crate::spec::control::dflash2_hybrid_forced_env(),
+        )
+    }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/mtp_skip.rs"]
+mod tests;

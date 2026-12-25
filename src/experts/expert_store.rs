@@ -410,6 +410,9 @@ impl UsageRanking {
     }
 }
 
+/// `(slot, evicted_expert)` pair returned when shrinking borrowed expert slots.
+pub type EvictedSlot = (u32, Option<(usize, usize)>);
+
 /// What [`SlotPolicy::lookup`] found for an expert.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lookup {
@@ -435,6 +438,9 @@ pub enum Lookup {
 #[derive(Clone)]
 pub struct SlotPolicy {
     experts: usize,
+    /// Permanent base capacity (`0..base_slots`); dynamic shrink never drops
+    /// below this floor.
+    base_slots: usize,
     /// Pinned slots; how many, and which (a role that
     /// [`Self::swap_roles`] can move between slots without moving data).
     pinned: usize,
@@ -501,6 +507,7 @@ impl SlotPolicy {
         is_pinned[..pinned].fill(true);
         let mut policy = Self {
             experts,
+            base_slots: n_slots,
             pinned,
             is_pinned,
             slot_of: vec![Self::NONE; layers * experts],
@@ -523,6 +530,140 @@ impl SlotPolicy {
     /// GPU slots.
     pub fn n_slots(&self) -> usize {
         self.slice_in.len()
+    }
+
+    /// Permanent base slots (`0..base_slots`), never reclaimed by dynamic shrink.
+    pub fn base_slots(&self) -> usize {
+        self.base_slots
+    }
+
+    /// Extra slots currently borrowed above [`Self::base_slots`].
+    pub fn borrowed_slots(&self) -> usize {
+        self.n_slots().saturating_sub(self.base_slots)
+    }
+
+    /// Expands the policy by `extra_slots` empty borrowed slots (`old_n..new_n`)
+    /// backed by idle KV/vision headroom. Newly added slots join the LRU victim
+    /// set (class 0 empty) unless `pin_new` is set, and are immediately usable
+    /// for hot experts. Returns the number of slots added.
+    pub fn grow_borrowed(
+        &mut self,
+        extra_slots: usize,
+        pin_new: bool,
+    ) -> Result<usize> {
+        if extra_slots == 0 {
+            return Ok(0);
+        }
+        let old_n = self.n_slots();
+        let new_n = old_n
+            .checked_add(extra_slots)
+            .ok_or_else(|| anyhow::anyhow!("borrowed slot count overflow"))?;
+        ensure!(
+            new_n < Self::NONE as usize,
+            "{new_n} slots do not fit a u32 slot table"
+        );
+        self.is_pinned.resize(new_n, pin_new);
+        self.slice_in.resize(new_n, None);
+        self.last_used.resize(new_n, None);
+        self.from_prefill.resize(new_n, true);
+        if pin_new {
+            self.pinned += extra_slots;
+        } else {
+            for slot in old_n..new_n {
+                self.victims.insert(self.victim_key(slot));
+            }
+        }
+        Ok(extra_slots)
+    }
+
+    /// Places a cold `(layer, expert)` directly into an empty borrowed slot
+    /// (`slot >= base_slots`), optionally pinning it so prefill scans do not
+    /// evict it while the memory remains borrowed.
+    pub fn assign_borrowed(
+        &mut self,
+        slot: u32,
+        layer: usize,
+        expert: usize,
+        pin: bool,
+    ) -> Result<()> {
+        let s = slot as usize;
+        ensure!(
+            s >= self.base_slots && s < self.n_slots(),
+            "slot {slot} is not a borrowed slot ({}..{})",
+            self.base_slots,
+            self.n_slots()
+        );
+        ensure!(self.slice_in[s].is_none(), "borrowed slot {slot} is already occupied");
+        ensure!(
+            self.slot_of(layer, expert).is_none(),
+            "expert ({layer}, {expert}) is already resident"
+        );
+        if !self.is_pinned[s] {
+            self.victims.remove(&self.victim_key(s));
+        }
+        self.assign(s, layer, expert);
+        self.last_used[s] = None;
+        self.from_prefill[s] = false;
+        if pin && !self.is_pinned[s] {
+            self.is_pinned[s] = true;
+            self.pinned += 1;
+        } else if !pin && self.is_pinned[s] {
+            self.is_pinned[s] = false;
+            self.pinned -= 1;
+        }
+        if !self.is_pinned[s] {
+            self.victims.insert(self.victim_key(s));
+        }
+        Ok(())
+    }
+
+    /// Deterministically shrinks the trailing `remove_slots` borrowed slots
+    /// (clamped to [`Self::borrowed_slots`], never below [`Self::base_slots`])
+    /// before KV growth or vision execution reclaims their memory.
+    ///
+    /// Fails without mutating state if any slot in the reclaimed tail was used
+    /// at or after `busy_from` (meaning an in-flight GPU pass may still read it).
+    /// Returns `(slot, evicted_expert)` for every reclaimed slot so the caller
+    /// can clear the corresponding GPU slot-table entries before freeing memory.
+    pub fn shrink_borrowed(
+        &mut self,
+        remove_slots: usize,
+        busy_from: Option<u64>,
+    ) -> Result<Vec<EvictedSlot>> {
+        let actual = remove_slots.min(self.borrowed_slots());
+        if actual == 0 {
+            return Ok(Vec::new());
+        }
+        let old_n = self.n_slots();
+        let new_n = old_n - actual;
+        if let Some(busy) = busy_from {
+            for s in new_n..old_n {
+                if self.last_used[s].is_some_and(|t| t >= busy) {
+                    anyhow::bail!(
+                        "borrowed slot {s} is still busy at tick {:?} >= {busy}",
+                        self.last_used[s]
+                    );
+                }
+            }
+        }
+        let mut evicted = Vec::with_capacity(actual);
+        for s in new_n..old_n {
+            if self.is_pinned[s] {
+                self.pinned -= 1;
+            } else {
+                self.victims.remove(&self.victim_key(s));
+            }
+            let held = self.slice_in[s];
+            if let Some((l, e)) = held {
+                self.slot_of[l * self.experts + e] = Self::NONE;
+            }
+            evicted.push((s as u32, held));
+        }
+        self.is_pinned.truncate(new_n);
+        self.slice_in.truncate(new_n);
+        self.last_used.truncate(new_n);
+        self.from_prefill.truncate(new_n);
+        Ok(evicted)
     }
 
     /// How many slots are pinned: their experts are never evicted by a
@@ -734,12 +875,11 @@ impl SlotPolicy {
     /// lowest slot first), then one untouched since the initial fill (class 1,
     /// highest slot — worst ranked — first), then prefill-only slots (class 2,
     /// by tick), then decode-hot slots (class 3, by tick). Keys are distinct
-    /// per slot.
+    /// per slot and invariant to dynamic `n_slots` growth or shrink.
     fn victim_key(&self, slot: usize) -> (u8, u64, u32) {
-        let n = self.n_slots();
         match (self.slice_in[slot], self.last_used[slot]) {
             (None, _) => (0, 0, slot as u32),
-            (Some(_), None) => (1, 0, (n - slot) as u32),
+            (Some(_), None) => (1, 0, u32::MAX - slot as u32),
             (Some(_), Some(t)) => {
                 (if self.from_prefill[slot] { 2 } else { 3 }, t, slot as u32)
             }
@@ -747,7 +887,7 @@ impl SlotPolicy {
     }
 
     fn slot_of_key(&self, (class, _, x): (u8, u64, u32)) -> usize {
-        if class == 1 { self.n_slots() - x as usize } else { x as usize }
+        if class == 1 { (u32::MAX - x) as usize } else { x as usize }
     }
 
     /// Applies `change` to `slot`'s state, keeping [`Self::victims`] in step.
@@ -904,10 +1044,13 @@ impl LiveUsage {
         tick: u64,
         pending: impl Fn(usize, usize) -> bool,
     ) -> usize {
-        let n_slots = policy.n_slots();
+        // Restrict promotion swaps to permanent base slots (`0..base_slots`) so
+        // base pinned roles never migrate into reclaimable borrowed slots and
+        // get permanently eroded when `shrink_borrowed` evicts them.
+        let base_slots = policy.base_slots();
         let mut pinned: Vec<(u64, u32)> = Vec::new();
         let mut cold: Vec<(u64, u32)> = Vec::new();
-        for slot in 0..n_slots as u32 {
+        for slot in 0..base_slots as u32 {
             let Some((l, e)) = policy.slice_in(slot) else { continue };
             let score = self.score(l, e);
             if policy.is_pinned(slot) {
@@ -955,6 +1098,12 @@ impl LiveUsage {
     /// Experts per token the prior was scaled for.
     pub fn top_k(&self) -> usize {
         self.top_k
+    }
+
+    /// Resizes per-slot promotion protection timestamps in lockstep with
+    /// [`SlotPolicy::grow_borrowed`] and [`SlotPolicy::shrink_borrowed`].
+    pub fn resize_slots(&mut self, new_n_slots: usize) {
+        self.pinned_at.resize(new_n_slots, 0);
     }
 }
 

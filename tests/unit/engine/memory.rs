@@ -94,3 +94,61 @@ fn compressed_session_fit_reserves_lookahead_and_rounds_capacity() {
     assert!(SessionFit::fit(10000, 5279, 8192, 15, |c| Some(c as u64 * 10)).is_err());
     assert!(SessionFit::fit(10000, 9000, 8192, usize::MAX, |_| Some(1)).is_err());
 }
+
+#[test]
+fn idle_memory_pool_borrows_and_enforces_pre_reclaim_before_kv_or_vision_growth() {
+    const MIB: u64 = 1 << 20;
+    // Simulate a 16 GiB constrained Mac:
+    // total=14 GiB, fixed=6 GiB, base_slab=4 GiB, kv_reserved=2.5 GiB,
+    // vision_reserved=1 GiB, safety_margin=0.5 GiB.
+    let mut pool = IdleMemoryPool::new(
+        14 * 1024 * MIB,
+        6 * 1024 * MIB,
+        4 * 1024 * MIB,
+        2560 * MIB,
+        1024 * MIB,
+        512 * MIB,
+    )
+    .expect("pool");
+
+    // Idle KV + idle Vision = 3584 MiB available to borrow.
+    assert_eq!(pool.idle_kv_bytes(), 2560 * MIB);
+    assert_eq!(pool.idle_vision_bytes(), 1024 * MIB);
+    assert_eq!(pool.available_to_borrow(), 3584 * MIB);
+
+    // Borrow 3000 MiB for extra hot experts.
+    assert_eq!(pool.borrow(3000 * MIB), 3000 * MIB);
+    assert_eq!(pool.borrowed_bytes(), 3000 * MIB);
+    assert_eq!(pool.available_to_borrow(), 584 * MIB);
+    assert!(pool.invariant_holds());
+
+    // Attempting to grow KV to 1000 MiB WITHOUT reclaiming first MUST fail.
+    let need_kv = pool.reclaim_needed_for_kv(1000 * MIB);
+    assert_eq!(need_kv, 416 * MIB);
+    assert!(pool.set_kv_active(1000 * MIB).is_err());
+
+    // Reclaim the exact required bytes, then KV growth succeeds.
+    assert_eq!(pool.return_borrowed(need_kv), need_kv);
+    pool.set_kv_active(1000 * MIB).expect("kv grow after reclaim");
+    assert_eq!(pool.kv_active_bytes(), 1000 * MIB);
+    assert!(pool.invariant_holds());
+
+    // Activating a 1024 MiB vision pass requires reclaiming 1024 MiB first.
+    let need_vis = pool.reclaim_needed_for_vision(1024 * MIB);
+    assert_eq!(need_vis, 1024 * MIB);
+    assert!(pool.set_vision_active(1024 * MIB).is_err());
+    assert_eq!(pool.return_borrowed(need_vis), need_vis);
+    pool.set_vision_active(1024 * MIB).expect("vision after reclaim");
+    assert_eq!(pool.borrowed_bytes(), 1560 * MIB);
+    assert!(pool.invariant_holds());
+
+    // Releasing vision immediately restores 1024 MiB to borrowable headroom.
+    pool.set_vision_active(0).expect("vision release");
+    assert_eq!(pool.available_to_borrow(), 1024 * MIB);
+
+    // Checked arithmetic must reject overflowing KV / vision requests cleanly.
+    assert!(pool.can_fit_kv(u64::MAX).is_err());
+    assert!(pool.can_fit_vision(u64::MAX).is_err());
+    assert!(pool.set_kv_active(u64::MAX).is_err());
+    assert!(pool.set_vision_active(u64::MAX).is_err());
+}

@@ -486,6 +486,8 @@ fn an_eviction_names_the_entry_its_size_and_whether_it_was_durable() {
         durable,
         images: vec![],
         lineage: None,
+        block_tokens: Some(PREFIX_BLOCK_TOKENS),
+        turn_boundaries: vec![],
     };
     assert_eq!(
         eviction_line(&entry(true), "to make room"),
@@ -691,4 +693,28 @@ fn opening_the_tier_makes_every_formats_entries_private_and_nothing_else() {
     for dir in [root, outside] {
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn disk_meta_records_prefix_block_granularity_and_loads_legacy_meta() {
+    let root = temp_root("block-meta");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    let id = store_fake(&mut store, &[1, 2, 3, 4], 10, None).expect("stored");
+    assert_eq!(store.entries()[0].block_tokens, Some(PREFIX_BLOCK_TOKENS));
+    assert!(store.entries()[0].turn_boundaries.is_empty());
+
+    // Simulate a legacy meta.json without `block_tokens` or `turn_boundaries`.
+    let meta_path = root.join("fmt").join(&id).join(META);
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&meta_path).expect("read")).expect("json");
+    let obj = val.as_object_mut().expect("object");
+    obj.remove("block_tokens");
+    obj.remove("turn_boundaries");
+    fs::write(&meta_path, serde_json::to_vec(&val).expect("ser")).expect("write");
+
+    let reopened = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("reopen");
+    assert_eq!(reopened.entries().len(), 1);
+    assert_eq!(reopened.entries()[0].block_tokens, None);
+    assert!(reopened.entries()[0].turn_boundaries.is_empty());
+    let _ = fs::remove_dir_all(&root);
 }

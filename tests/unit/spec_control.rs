@@ -791,3 +791,130 @@ fn context_copy_reaches_255_and_reenters_after_mid_block_edit() {
     let (reenter, _) = copy.propose_suffix(255).expect("post-edit re-entry");
     assert_eq!(reenter.len(), MAX_COPY);
 }
+
+#[test]
+fn spec_controller_seamless_context_copy_to_dflash2_handoff_without_wasted_verify() {
+    // Test across BOTH pure DFlash2 (e.g. Glimmer / Gemma4 / wired GraphModel)
+    // and Hybrid DFlash2+MTP (e.g. Qwen4 / GLM-5.3 / Inkling 2): model-agnostic!
+    for policy in [
+        DraftPolicy::DFlash2 { max_drafts: 7, gated: true, tree_enabled: false },
+        DraftPolicy::Hybrid {
+            max_drafts: 7,
+            mtp_max_drafts: 3,
+            gated: true,
+            narrow_head: true,
+            window: 2048,
+        },
+    ] {
+        let mut ctrl = SpecController::new(policy, true, true, true, false);
+        assert_eq!(ctrl.active_neural_drafter(), Some(DrafterKind::DFlash2));
+
+        // Build prompt containing a 60-token verbatim block PLUS an incidental
+        // 4-gram [9001, 9002, 9003, 9004] -> [9005, 9006] so we prove exit does
+        // NOT get hijacked by a spurious 4-gram fallback!
+        let block: Vec<u32> = (1000..1060).collect();
+        let mut hist = vec![9001, 9002, 9003, 9004, 9005, 9006, 9999];
+        hist.extend_from_slice(&block);
+        hist.push(8888);
+        hist.extend_from_slice(&block[..20]); // triggers ContextCopy entry
+        ctrl.ingest(&hist);
+
+        // 1. Copy-entry: overrides neural DFlash2 proposals with 7-token suffix copy.
+        let entry = ctrl.plan_next_proposals(&[55, 56, 57], false, 128, 63, true);
+        let HandoffAction::UseProposals { proposals: p1, source: s1 } = entry else {
+            panic!("expected ContextCopy entry, got {entry:?}");
+        };
+        assert_eq!(s1, ProposalSource::ContextCopy);
+        assert_eq!(p1, (1020..1027).collect::<Vec<u32>>());
+
+        // Full accept enters wide verbatim streak -> next_verify_draft_budget drops to 0!
+        let mut commit1 = p1.clone();
+        commit1.push(1027);
+        ctrl.ingest(&commit1);
+        let tr1 = ctrl.observe_verify(120, s1, p1.len(), p1.len(), 10.0, false);
+        assert_eq!(tr1, HandoffTransition::EnteredCopy);
+        assert!(ctrl.copy().in_verbatim_streak());
+        assert_eq!(ctrl.next_verify_draft_budget(128, true), 0);
+
+        // 2. Wide copy step runs while DFlash2 drafting was skipped (next_k = 0).
+        let wide = ctrl.plan_next_proposals(&[], true, 128, 63, true);
+        let HandoffAction::UseProposals { proposals: p2, source: s2 } = wide else {
+            panic!("expected wide ContextCopy continuation, got {wide:?}");
+        };
+        assert_eq!(s2, ProposalSource::ContextCopy);
+        assert_eq!(p2.len(), MAX_COPY);
+
+        // 3. Copy-exit onto an incidental 4-gram [9001, 9002, 9003, 9004]:
+        //    only 2 tokens matched, then model diverged into that 4-gram.
+        ctrl.ingest(&[p2[0], p2[1], 9001, 9002, 9003, 9004]);
+        let tr2 = ctrl.observe_verify(140, s2, p2.len(), 2, 12.0, false);
+        assert_eq!(tr2, HandoffTransition::ExitedCopyToNeural(DrafterKind::DFlash2));
+        assert!(!ctrl.copy().in_verbatim_streak());
+        assert!(ctrl.copy().exited_verbatim_streak());
+
+        // Crucial check (oMLX #6876): with neural_was_skipped = true and empty
+        // neural_proposals, plan_next_proposals MUST NOT hijack with the
+        // incidental 4-gram [9005, 9006]; it MUST immediately request a fresh
+        // DFlash2 draft so zero verify steps are wasted!
+        let exit_action = ctrl.plan_next_proposals(&[], true, 128, 63, true);
+        assert_eq!(
+            exit_action,
+            HandoffAction::DraftFresh { drafter: DrafterKind::DFlash2, budget: 7 }
+        );
+
+        // 4. Fresh DFlash2 proposals are accepted immediately for the very next verify step.
+        let after = ctrl.plan_next_proposals(&[401, 402, 403], false, 128, 63, true);
+        assert_eq!(
+            after,
+            HandoffAction::UseProposals {
+                proposals: vec![401, 402, 403],
+                source: ProposalSource::Neural(DrafterKind::DFlash2),
+            }
+        );
+        // Verify next_verify_draft_budget is restored immediately for DFlash2.
+        assert_eq!(ctrl.next_verify_draft_budget(128, false), 7);
+    }
+}
+
+#[test]
+fn spec_controller_context_copy_does_not_corrupt_hybrid_drafter_or_mtp_alpha() {
+    let policy = DraftPolicy::Hybrid {
+        max_drafts: 7,
+        mtp_max_drafts: 3,
+        gated: true,
+        narrow_head: true,
+        window: 64,
+    };
+    let mut ctrl = SpecController::new(policy, true, true, true, false);
+    let initial_mtp_alpha = ctrl.adaptive().mtp_alpha();
+
+    // Even past DFlash2's sliding window (pos = 500 > 64), failed ContextCopy
+    // steps must NEVER pollute mtp_alpha or trigger a spurious DFlash2 -> MTP switch.
+    for step in 0..20 {
+        let _ = ctrl.observe_verify(
+            500 + step,
+            ProposalSource::ContextCopy,
+            7,
+            0,
+            15.0,
+            false,
+        );
+    }
+    assert_eq!(ctrl.active_neural_drafter(), Some(DrafterKind::DFlash2));
+    assert!((ctrl.adaptive().mtp_alpha() - initial_mtp_alpha).abs() < 1e-12);
+}
+
+#[test]
+fn spec_controller_plain_policy_reports_plain_step_without_fabricating_drafter() {
+    let mut ctrl = SpecController::new(DraftPolicy::None, false, false, false, false);
+    assert_eq!(ctrl.active_neural_drafter(), None);
+    assert_eq!(
+        ctrl.plan_next_proposals(&[], false, 64, 0, true),
+        HandoffAction::PlainStep
+    );
+    assert_eq!(
+        ctrl.observe_verify(10, ProposalSource::None, 0, 0, 8.0, false),
+        HandoffTransition::PlainStep
+    );
+    assert_eq!(ctrl.active_source(), ProposalSource::None);
+}

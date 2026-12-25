@@ -587,6 +587,257 @@ impl SessionFit {
     }
 }
 
+/// Exact-accounting dynamic memory pool allowing [`crate::experts::ExpertCache`]
+/// to borrow unused KV cache and vision tower headroom on memory-constrained
+/// machines (16–36 GB Macs) when contexts are short and no vision pass is
+/// active, and deterministically reclaim borrowed bytes before KV growth or a
+/// vision run allocates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleMemoryPool {
+    total_budget_bytes: u64,
+    fixed_resident_bytes: u64,
+    base_slab_bytes: u64,
+    kv_reserved_bytes: u64,
+    kv_active_bytes: u64,
+    vision_reserved_bytes: u64,
+    vision_active_bytes: u64,
+    safety_margin_bytes: u64,
+    borrowed_bytes: u64,
+}
+
+impl IdleMemoryPool {
+    /// Creates a dynamic borrow pool with exact byte budgets. Fails if the
+    /// permanent fixed footprint (`fixed_resident + base_slab + safety_margin`)
+    /// already exceeds `total_budget_bytes`.
+    pub fn new(
+        total_budget_bytes: u64,
+        fixed_resident_bytes: u64,
+        base_slab_bytes: u64,
+        kv_reserved_bytes: u64,
+        vision_reserved_bytes: u64,
+        safety_margin_bytes: u64,
+    ) -> anyhow::Result<Self> {
+        let base_floor = fixed_resident_bytes
+            .checked_add(base_slab_bytes)
+            .and_then(|v| v.checked_add(safety_margin_bytes))
+            .ok_or_else(|| anyhow::anyhow!("idle memory pool budget overflow"))?;
+        anyhow::ensure!(
+            base_floor <= total_budget_bytes,
+            "permanent footprint ({base_floor} B) exceeds total budget ({total_budget_bytes} B)"
+        );
+        Ok(Self {
+            total_budget_bytes,
+            fixed_resident_bytes,
+            base_slab_bytes,
+            kv_reserved_bytes,
+            kv_active_bytes: 0,
+            vision_reserved_bytes,
+            vision_active_bytes: 0,
+            safety_margin_bytes,
+            borrowed_bytes: 0,
+        })
+    }
+
+    /// Unused bytes within the worst-case KV reservation.
+    pub fn idle_kv_bytes(&self) -> u64 {
+        self.kv_reserved_bytes.saturating_sub(self.kv_active_bytes)
+    }
+
+    /// Unused bytes within the worst-case vision reservation.
+    pub fn idle_vision_bytes(&self) -> u64 {
+        self.vision_reserved_bytes.saturating_sub(self.vision_active_bytes)
+    }
+
+    /// Bytes currently lent to the expert cache.
+    pub fn borrowed_bytes(&self) -> u64 {
+        self.borrowed_bytes
+    }
+
+    pub fn kv_active_bytes(&self) -> u64 {
+        self.kv_active_bytes
+    }
+
+    pub fn vision_active_bytes(&self) -> u64 {
+        self.vision_active_bytes
+    }
+
+    pub fn total_budget_bytes(&self) -> u64 {
+        self.total_budget_bytes
+    }
+
+    /// Total live committed bytes across fixed weights, base slab, active KV,
+    /// active vision, and borrowed expert slots.
+    pub fn total_committed_bytes(&self) -> u64 {
+        self.fixed_resident_bytes
+            .saturating_add(self.base_slab_bytes)
+            .saturating_add(self.kv_active_bytes)
+            .saturating_add(self.vision_active_bytes)
+            .saturating_add(self.borrowed_bytes)
+    }
+
+    /// Maximum total bytes that may be lent at `kv_active` and `vision_active`
+    /// without violating `total_budget_bytes - safety_margin_bytes` or
+    /// exceeding the idle KV + vision reservations.
+    fn max_borrowable_at(&self, kv_active: u64, vision_active: u64) -> u64 {
+        let idle_kv = self.kv_reserved_bytes.saturating_sub(kv_active);
+        let idle_vision = self.vision_reserved_bytes.saturating_sub(vision_active);
+        let idle_pool = idle_kv.saturating_add(idle_vision);
+        let non_borrowed = self
+            .fixed_resident_bytes
+            .saturating_add(self.base_slab_bytes)
+            .saturating_add(kv_active)
+            .saturating_add(vision_active)
+            .saturating_add(self.safety_margin_bytes);
+        let budget_room = self.total_budget_bytes.saturating_sub(non_borrowed);
+        idle_pool.min(budget_room)
+    }
+
+    /// Maximum total bytes borrowable at the current active KV and vision usage.
+    pub fn max_borrowable_total(&self) -> u64 {
+        self.max_borrowable_at(self.kv_active_bytes, self.vision_active_bytes)
+    }
+
+    /// Additional bytes available to borrow right now.
+    pub fn available_to_borrow(&self) -> u64 {
+        self.max_borrowable_total().saturating_sub(self.borrowed_bytes)
+    }
+
+    /// Borrows up to `requested` bytes from idle KV/vision headroom and returns
+    /// the exact byte count granted.
+    pub fn borrow(&mut self, requested: u64) -> u64 {
+        let granted = requested.min(self.available_to_borrow());
+        self.borrowed_bytes = self.borrowed_bytes.saturating_add(granted);
+        granted
+    }
+
+    /// Returns up to `bytes` of previously borrowed memory to the pool and
+    /// returns the exact byte count returned.
+    pub fn return_borrowed(&mut self, bytes: u64) -> u64 {
+        let returned = bytes.min(self.borrowed_bytes);
+        self.borrowed_bytes -= returned;
+        returned
+    }
+
+    /// Exact borrowed bytes that must be reclaimed BEFORE growing active KV
+    /// usage to `new_kv_active`.
+    pub fn reclaim_needed_for_kv(&self, new_kv_active: u64) -> u64 {
+        let allowed = self.max_borrowable_at(new_kv_active, self.vision_active_bytes);
+        self.borrowed_bytes.saturating_sub(allowed)
+    }
+
+    /// Exact borrowed bytes that must be reclaimed BEFORE activating a vision
+    /// pass needing `new_vision_active` bytes.
+    pub fn reclaim_needed_for_vision(&self, new_vision_active: u64) -> u64 {
+        let allowed = self.max_borrowable_at(self.kv_active_bytes, new_vision_active);
+        self.borrowed_bytes.saturating_sub(allowed)
+    }
+
+    /// Checks that growing active KV usage to `new_kv_active` fits within the
+    /// hard budget once borrowed memory is reclaimed (using checked arithmetic
+    /// to prevent overflow masking).
+    pub fn can_fit_kv(&self, new_kv_active: u64) -> anyhow::Result<()> {
+        let required = self
+            .fixed_resident_bytes
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(new_kv_active))
+            .and_then(|v| v.checked_add(self.vision_active_bytes))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!("KV footprint {new_kv_active} B overflows budget")
+            })?;
+        anyhow::ensure!(
+            required <= self.total_budget_bytes,
+            "KV footprint {new_kv_active} B exceeds total budget ({required} B > {} B)",
+            self.total_budget_bytes
+        );
+        Ok(())
+    }
+
+    /// Checks that activating a vision pass needing `new_vision_active` bytes
+    /// fits within the hard budget once borrowed memory is reclaimed.
+    pub fn can_fit_vision(&self, new_vision_active: u64) -> anyhow::Result<()> {
+        let required = self
+            .fixed_resident_bytes
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(self.kv_active_bytes))
+            .and_then(|v| v.checked_add(new_vision_active))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vision footprint {new_vision_active} B overflows budget"
+                )
+            })?;
+        anyhow::ensure!(
+            required <= self.total_budget_bytes,
+            "vision footprint {new_vision_active} B exceeds total budget ({required} B > {} B)",
+            self.total_budget_bytes
+        );
+        Ok(())
+    }
+
+    /// Commits a new active KV footprint. Fails if borrowed memory has not been
+    /// reclaimed first or if the new KV footprint exceeds the hard budget.
+    pub fn set_kv_active(&mut self, new_kv_active: u64) -> anyhow::Result<()> {
+        let need = self.reclaim_needed_for_kv(new_kv_active);
+        anyhow::ensure!(
+            need == 0,
+            "cannot grow KV to {new_kv_active} B before reclaiming {need} B of borrowed expert cache"
+        );
+        let required = self
+            .fixed_resident_bytes
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(new_kv_active))
+            .and_then(|v| v.checked_add(self.vision_active_bytes))
+            .and_then(|v| v.checked_add(self.borrowed_bytes))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!("KV footprint {new_kv_active} B overflows budget")
+            })?;
+        anyhow::ensure!(
+            required <= self.total_budget_bytes,
+            "KV footprint {new_kv_active} B exceeds total budget ({required} B > {} B)",
+            self.total_budget_bytes
+        );
+        self.kv_active_bytes = new_kv_active;
+        Ok(())
+    }
+
+    /// Commits a new active vision footprint. Fails if borrowed memory has not
+    /// been reclaimed first or if the new vision footprint exceeds the hard budget.
+    pub fn set_vision_active(&mut self, new_vision_active: u64) -> anyhow::Result<()> {
+        let need = self.reclaim_needed_for_vision(new_vision_active);
+        anyhow::ensure!(
+            need == 0,
+            "cannot activate {new_vision_active} B vision before reclaiming {need} B of borrowed expert cache"
+        );
+        let required = self
+            .fixed_resident_bytes
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(self.kv_active_bytes))
+            .and_then(|v| v.checked_add(new_vision_active))
+            .and_then(|v| v.checked_add(self.borrowed_bytes))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vision footprint {new_vision_active} B overflows budget"
+                )
+            })?;
+        anyhow::ensure!(
+            required <= self.total_budget_bytes,
+            "vision footprint {new_vision_active} B exceeds total budget ({required} B > {} B)",
+            self.total_budget_bytes
+        );
+        self.vision_active_bytes = new_vision_active;
+        Ok(())
+    }
+
+    /// Whether the hard memory invariant holds (`committed + safety_margin <= total_budget`).
+    pub fn invariant_holds(&self) -> bool {
+        self.total_committed_bytes().saturating_add(self.safety_margin_bytes)
+            <= self.total_budget_bytes
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/engine/memory.rs"]
 mod tests;
