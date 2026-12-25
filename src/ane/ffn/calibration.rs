@@ -154,12 +154,17 @@ pub fn parse_gpu_split_env(
     gpu_split: Option<&str>,
     ffn_split: Option<&str>,
 ) -> Result<SplitPolicy> {
-    if let Some(raw) = gpu_split
-        && !raw.trim().is_empty()
-    {
-        return parse_split_env_named("LILY_ANE_GPU_SPLIT", Some(raw));
+    if crate::env_tuning::parse_nonempty_str(gpu_split).is_some() {
+        return parse_split_env_named("LILY_ANE_GPU_SPLIT", gpu_split);
     }
     parse_split_env_named("LILY_ANE_FFN_SPLIT", ffn_split)
+}
+
+/// Parses the cached process-wide `LILY_ANE_GPU_SPLIT` / `LILY_ANE_FFN_SPLIT`
+/// policy from [`crate::env_tuning::knobs`].
+pub fn gpu_split_policy_from_env() -> Result<SplitPolicy> {
+    let k = crate::env_tuning::knobs();
+    parse_gpu_split_env(k.ane_gpu_split.as_deref(), k.ane_ffn_split.as_deref())
 }
 
 /// Greatest common divisor (`gcd(0, b) == b`).

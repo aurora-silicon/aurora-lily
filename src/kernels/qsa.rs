@@ -70,19 +70,10 @@ impl SparseSplitPlan {
         if qb > QSA_SMALL_ROWS {
             return Self { split: QSA_SPLIT_BATCHED, head_groups: 1 };
         }
-        static SMALL: std::sync::OnceLock<(usize, bool)> = std::sync::OnceLock::new();
-        let (split, head_split) = *SMALL.get_or_init(|| {
-            let split = std::env::var("LILY_QSA_SPLIT")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .map_or(QSA_SPLIT_SMALL, |v| v.clamp(QSA_SPLIT_MIN, QSA_SPLIT_MAX));
-            let head_split =
-                std::env::var("LILY_QSA_HEAD_SPLIT").map_or(true, |v| v != "0");
-            (split, head_split)
-        });
+        let k = crate::env_tuning::knobs();
         let head_groups =
-            if head_split { group.div_ceil(QSA_HEADS_PER_PASS) } else { 1 };
-        Self { split, head_groups }
+            if k.qsa_head_split { group.div_ceil(QSA_HEADS_PER_PASS) } else { 1 };
+        Self { split: k.qsa_split, head_groups }
     }
 
     pub fn splits(self, k_max: usize, ratio: usize) -> usize {
@@ -320,24 +311,20 @@ pub const SCORE_NAX_MIN_ROWS: usize = 16;
 
 /// `LILY_QSA_SCORES`: `nax64` (default when `qb >= 64` on matrix-unit GPUs),
 /// `nax16` (16-row matrix-unit kernel), or `scalar`.
+#[inline]
 fn score_route_nax() -> bool {
-    static NAX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NAX.get_or_init(|| {
-        std::env::var("LILY_QSA_SCORES").map_or(true, |v| v != "scalar")
-    })
+    crate::env_tuning::knobs().qsa_scores.allows_nax()
 }
 
+#[inline]
 fn score_route_nax64() -> bool {
-    static NAX64: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NAX64.get_or_init(|| {
-        std::env::var("LILY_QSA_SCORES").map_or(true, |v| v != "scalar" && v != "nax16")
-    })
+    crate::env_tuning::knobs().qsa_scores.allows_nax64()
 }
 
 /// `LILY_QSA_BALLOT=0` restores the legacy 4-pass 256-bin radix top-k select.
+#[inline]
 fn select_ballot_enabled() -> bool {
-    static BALLOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BALLOT.get_or_init(|| std::env::var("LILY_QSA_BALLOT").map_or(true, |v| v != "0"))
+    crate::env_tuning::knobs().qsa_ballot
 }
 
 /// `LILY_QSA_Q8Q=1` opts into INT8-query sparse QSA attention on Q8 KV caches.
@@ -345,9 +332,9 @@ fn select_ballot_enabled() -> bool {
 /// `qsa_attn_split_q8q` via `dotPacked4x8EXT` was +20-25% slower than `q8`
 /// and `qsa_attn_union_nax_q8q` was slower than `q8` while shifting the 16K
 /// digest; keeping `q8` default also preserves bit-exact Q8==BF16 parity).
+#[inline]
 fn qsa_q8q_enabled() -> bool {
-    static Q8Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *Q8Q.get_or_init(|| std::env::var("LILY_QSA_Q8Q").is_ok_and(|v| v == "1"))
+    crate::env_tuning::knobs().qsa_q8q
 }
 
 /// Whether QSA prefill should stage quantized KV into the BF16 staging buffer
@@ -367,7 +354,7 @@ pub fn qsa_stage_bf16_default(ctx: &MetalContext, kv_format: KvFormat) -> bool {
     qsa_stage_bf16_for(
         ctx.is_m5_ultra(),
         kv_format,
-        std::env::var_os("LILY_QSA_STAGE_BF16").as_deref().map(|v| v != "0"),
+        crate::env_tuning::knobs().qsa_stage_bf16,
     )
 }
 
@@ -887,14 +874,11 @@ pub enum SparseAttnRoute {
 impl SparseAttnRoute {
     /// `LILY_QSA_ROUTE`: `query` (the default, see docs/architecture.md) or
     /// `split` (the decode-style split kernel for every sub-batch).
+    #[inline]
     pub fn from_env() -> Self {
-        match std::env::var("LILY_QSA_ROUTE").as_deref() {
-            Ok("query") | Err(_) => Self::Query,
-            Ok("split") => Self::Split,
-            Ok(other) => {
-                eprintln!("LILY_QSA_ROUTE={other}: unknown route, using query");
-                Self::Query
-            }
+        match crate::env_tuning::knobs().qsa_route {
+            crate::env_tuning::QsaRouteMode::Query => Self::Query,
+            crate::env_tuning::QsaRouteMode::Split => Self::Split,
         }
     }
 
@@ -928,7 +912,7 @@ const QSA_UNION_SHARED_BYTES: usize = 22_264;
 /// Exact workgroup shared-memory footprint (bytes) of `qsa_attn_gqa_m8[_q8]`:
 /// `fa_q` (8*260*2 = 4160) + `fa_kv` (64*68*2 = 8704) + `fa_p` (8*68*2 = 1088)
 /// + `fa_s` (8*64*4 = 2048) + `fa_sum`/`fa_corr` (64) + `fa_tok` (256)
-/// = 16320 B.
+///   = 16320 B.
 pub(crate) const QSA_M8_SHARED_BYTES: usize = 16_320;
 
 /// Pure capability and limits gate for the 8x8x8 BF16 cooperative-matrix
@@ -1057,8 +1041,7 @@ pub fn qsa_attention_query<'t, 'c>(
         }
     }
     let max_qt = (16 / group).clamp(1, 2);
-    let env_qt: Option<usize> =
-        std::env::var("LILY_QSA_UNION_QTILE").ok().and_then(|v| v.parse().ok());
+    let env_qt: Option<usize> = crate::env_tuning::knobs().qsa_union_qtile;
     let use_union = cfg!(target_os = "linux")
         && ctx.matrix_units()
         && ctx.max_workgroup_invocations() >= 256

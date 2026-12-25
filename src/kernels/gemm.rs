@@ -47,37 +47,8 @@ const SHB_SHARED_BYTES: usize = 16_384;
 #[cfg(target_os = "linux")]
 const M5U_SHB4_MIN_WGS: usize = 256;
 
-/// Explicit BF16 prefill GEMM kernel override (`LILY_BF16_GEMM`).
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bf16GemmOverride {
-    Auto,
-    Shb4,
-    Shb,
-    R16,
-    Nax,
-}
-
-#[cfg(target_os = "linux")]
-impl Bf16GemmOverride {
-    fn parse(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some("shb4") | Some("SHB4") => Self::Shb4,
-            Some("shb") | Some("SHB") => Self::Shb,
-            Some("r16") | Some("R16") => Self::R16,
-            Some("nax") | Some("NAX") => Self::Nax,
-            _ => Self::Auto,
-        }
-    }
-
-    fn from_env() -> Self {
-        static OVERRIDE: OnceLock<Bf16GemmOverride> = OnceLock::new();
-        *OVERRIDE.get_or_init(|| {
-            let val = std::env::var("LILY_BF16_GEMM").ok();
-            Self::parse(val.as_deref())
-        })
-    }
-}
+use crate::env_tuning::Bf16GemmOverride;
 
 /// Shared-B prefill GEMM override (`LILY_GEMM_SHB=1` forces shared-B on all
 /// matrix-unit GPUs; `LILY_GEMM_SHB=0` disables the M5 Ultra `shb4` default).
@@ -85,9 +56,9 @@ impl Bf16GemmOverride {
 /// Qwen4 prefill shapes; on 80-core M5 Ultra (`G17D`, 2026-12-25), `shb4`
 /// (`128x64`) beats `r16` on large saturated shapes (`m5u_shb4_shape`).
 #[cfg(target_os = "linux")]
+#[inline]
 fn shb_gemm_env() -> Option<bool> {
-    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| std::env::var_os("LILY_GEMM_SHB").map(|v| v == "1"))
+    crate::env_tuning::knobs().gemm_shb
 }
 
 /// The 16-row subgroup prefill kernel (`gemm_bf16_nt_nax_r16`), on by
@@ -95,15 +66,15 @@ fn shb_gemm_env() -> Option<bool> {
 /// 32-row kernel for A/B. It accumulates in the same MAT_K64 grouping, so
 /// its outputs are bit-identical to `gemm_bf16_nt_nax`.
 #[cfg(target_os = "linux")]
+#[inline]
 fn use_r16_gemm() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_R16").is_none_or(|v| v != "0"))
+    crate::env_tuning::knobs().gemm_r16
 }
 
 #[cfg(target_os = "linux")]
+#[inline]
 fn use_sk_gemm() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SK").is_none_or(|v| v != "0"))
+    crate::env_tuning::knobs().gemm_sk
 }
 
 /// Whether `(m, n, k)` lies in the large-shape regime where `gemm_bf16_nt_nax_shb4`

@@ -604,6 +604,7 @@ struct WireCli {
 /// on any other error.
 fn main() -> std::process::ExitCode {
     lily::init_vulkan_env();
+    lily::env_tuning::log_active_overrides();
     lily::instance::exit_code(run())
 }
 
