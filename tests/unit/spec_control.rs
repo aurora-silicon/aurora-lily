@@ -143,7 +143,7 @@ fn suffix_only_matches_full_index_through_a_history_rebuild() {
         assert_eq!(suffix.propose(2, true), None);
     }
     assert_eq!(suffix.history.len(), MAX_HISTORY + 16);
-    assert_eq!(suffix.propose_suffix(2), Some((vec![19, 20], SUFFIX_MAX_MATCH)));
+    assert_eq!(suffix.propose_suffix(2), Some((vec![19, 20], SUFFIX_DEEP_MATCH)));
 }
 
 #[test]
@@ -572,4 +572,142 @@ fn serial_ramp_requires_full_acceptance_beyond_two() {
     assert_eq!(ctrl.depth(), 2);
     let fixed = AdaptiveDepth::new(7, false).with_serial_ramp(true);
     assert_eq!(fixed.depth(), 7);
+}
+
+#[test]
+fn context_copy_cursor_locks_and_deep_tie_breaks() {
+    let mut copy = ContextCopy::with_wide_window(true, true);
+    // Two blocks share an identical 80-token boilerplate prefix (> SUFFIX_MAX_MATCH),
+    // followed by distinct continuations (5000.. vs 9000..).
+    let mut prompt = Vec::new();
+    let prefix: Vec<u32> = (100..180).collect();
+    prompt.push(11);
+    prompt.extend_from_slice(&prefix);
+    prompt.extend(5000..5030);
+    prompt.push(22);
+    prompt.extend_from_slice(&prefix);
+    prompt.extend(9000..9030);
+    // Now the output repeats the FIRST block (unique marker 11 + prefix).
+    prompt.push(11);
+    prompt.extend_from_slice(&prefix);
+    copy.ingest(&prompt);
+
+    let (draft, matched) = copy.propose_suffix(63).expect("suffix match");
+    assert!(matched > SUFFIX_MAX_MATCH, "expected deep match, got {matched}");
+    assert_eq!(
+        draft,
+        (5000..5007).collect::<Vec<u32>>(),
+        "deep tie-break must pick the unique earlier block"
+    );
+
+    // Full accept advances the continuation cursor and escalates the wide ladder.
+    let mut committed = draft.clone();
+    committed.push(5007);
+    copy.ingest(&committed);
+    copy.note_outcome_clamped(true, draft.len(), draft.len(), 0.7, false);
+    assert!(copy.cursor_end.is_some());
+    assert!(copy.whole_copies >= 1);
+
+    let (draft2, _) = copy.propose_suffix(63).expect("cursor continuation");
+    assert_eq!(draft2[0], 5008);
+    assert_eq!(draft2.len(), 15);
+    assert!(copy.in_verbatim_streak());
+}
+
+#[test]
+fn context_copy_ladder_escalates_and_respects_cap() {
+    let mut copy = ContextCopy::with_wide_window(true, true);
+    copy.max_copy_cap = 128;
+    let src: Vec<u32> = (1..=1200).collect();
+    let mut hist = src.clone();
+    hist.extend_from_slice(&src[..80]);
+    copy.ingest(&hist);
+
+    // Step 0: conservative NARROW_COPY (7).
+    let (d0, _) = copy.propose_suffix(511).expect("d0");
+    assert_eq!(d0.len(), NARROW_COPY);
+    let mut c0 = d0.clone();
+    c0.push(src[80 + d0.len()]);
+    copy.ingest(&c0);
+    copy.note_outcome_clamped(true, d0.len(), d0.len(), 0.8, false);
+
+    // Step 1: 15.
+    let (d1, _) = copy.propose_suffix(511).expect("d1");
+    assert_eq!(d1.len(), MAX_COPY);
+    let mut c1 = d1.clone();
+    let next1 = d1.last().unwrap() + 1;
+    c1.push(next1);
+    copy.ingest(&c1);
+    copy.note_outcome_clamped(true, d1.len(), d1.len(), 0.8, false);
+
+    // Step 2: 63.
+    let (d2, _) = copy.propose_suffix(511).expect("d2");
+    assert_eq!(d2.len(), 63);
+    let mut c2 = d2.clone();
+    c2.push(d2.last().unwrap() + 1);
+    copy.ingest(&c2);
+    copy.note_outcome_clamped(true, d2.len(), d2.len(), 0.8, false);
+
+    // Step 3: ladder asks for 255, capped by max_copy_cap = 128.
+    let (d3, _) = copy.propose_suffix(511).expect("d3");
+    assert_eq!(d3.len(), 128);
+}
+
+#[test]
+fn context_copy_clamped_preserves_streak_and_mismatch_clears_cursor() {
+    let mut copy = ContextCopy::with_wide_window(true, true);
+    let src: Vec<u32> = (1..=300).collect();
+    let mut hist = src.clone();
+    hist.extend_from_slice(&src[..40]);
+    copy.ingest(&hist);
+
+    // Enter verbatim wide streak.
+    let (d0, _) = copy.propose_suffix(63).expect("d0");
+    let mut c0 = d0.clone();
+    c0.push(src[40 + d0.len()]);
+    copy.ingest(&c0);
+    copy.note_outcome_clamped(true, d0.len(), d0.len(), 0.8, false);
+    assert!(copy.in_verbatim_streak());
+    let prev_whole = copy.whole_copies;
+
+    // Clamped short full-accept preserves streak and cursor.
+    let (d1, _) = copy.propose_suffix(4).expect("clamped");
+    let mut c1 = d1.clone();
+    c1.push(d1.last().unwrap() + 1);
+    copy.ingest(&c1);
+    copy.note_outcome_clamped(true, d1.len(), d1.len(), 0.8, true);
+    assert!(copy.in_verbatim_streak());
+    assert_eq!(copy.whole_copies, prev_whole);
+    assert!(copy.cursor_end.is_some());
+
+    // Mismatch clears cursor and active streak, but proven_wide lets a new match re-enter.
+    let (d2, _) = copy.propose_suffix(63).expect("d2");
+    copy.ingest(&[99999]);
+    copy.note_outcome_clamped(true, d2.len(), 0, 0.8, false);
+    assert!(!copy.in_verbatim_streak());
+    assert!(copy.cursor_end.is_none());
+    assert!(copy.proven_wide);
+
+    // Matching a fresh 20-token verbatim span re-enters wide mode immediately.
+    copy.ingest(&src[..20]);
+    let (d3, _) = copy.propose_suffix(63).expect("re-entry");
+    assert_eq!(d3.len(), MAX_COPY);
+}
+
+#[test]
+fn context_copy_poor_copy_backoff_escalates_cooldown() {
+    let mut copy = ContextCopy::with_wide_window(true, true);
+    for _ in 0..3 {
+        copy.note_outcome_clamped(true, 7, 1, 0.9, false);
+    }
+    assert_eq!(copy.cooldown, 8);
+    assert!(!copy.proven_wide);
+    for _ in 0..8 {
+        copy.note_outcome_clamped(false, 0, 0, 0.9, false);
+    }
+    assert_eq!(copy.cooldown, 0);
+    for _ in 0..3 {
+        copy.note_outcome_clamped(true, 7, 1, 0.9, false);
+    }
+    assert_eq!(copy.cooldown, 16);
 }

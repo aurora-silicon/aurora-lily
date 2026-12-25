@@ -3,10 +3,10 @@
 
 use anyhow::Context as _;
 
-use super::*;
 #[cfg(target_os = "linux")]
 use super::state::PrefillPipelineScratch;
 use super::state::PrefillScratch;
+use super::*;
 
 impl Qwen4ExpGraphExec {
     #[cfg(target_os = "linux")]
@@ -1767,8 +1767,7 @@ impl Qwen4ExpGraphExec {
             (want == Logits::All).then(|| Vec::with_capacity(tokens.len() * vocab));
         let mut fed = 0usize;
 
-        let looped =
-            self.loop_sidecar.as_deref().is_some_and(|sc| sc.num_passes > 1);
+        let looped = self.loop_sidecar.as_deref().is_some_and(|sc| sc.num_passes > 1);
         #[cfg(target_os = "linux")]
         if !looped
             && want != Logits::All
@@ -1840,7 +1839,8 @@ impl Qwen4ExpGraphExec {
                         let chunk_want = if is_last { want } else { Logits::None };
                         if m >= ane.min_rows {
                             self.run_prefill_ane(
-                                ctx, state, s, core, &ps, chunk_want, None, None, 0, ane,
+                                ctx, state, s, core, &ps, chunk_want, None, None, 0,
+                                ane,
                             )?;
                         } else {
                             let mode = BatchMode::Prefill {
@@ -1852,6 +1852,10 @@ impl Qwen4ExpGraphExec {
                             self.encode_batch(ctx, state, s, core, &ps, mode)?
                                 .commit()?
                                 .wait_polled()?;
+                            #[cfg(target_os = "linux")]
+                            {
+                                state.deferred_gdn = None;
+                            }
                         }
                         state.pos += m;
                         fed += m;
@@ -1968,6 +1972,10 @@ impl Qwen4ExpGraphExec {
                 };
                 let pending =
                     self.encode_batch(ctx, state, s, core, &ps, mode)?.commit()?;
+                #[cfg(target_os = "linux")]
+                {
+                    state.deferred_gdn = None;
+                }
                 staged_ahead = false;
                 if ahead
                     && let Some(&next) = chunks.get(ci + 1)
@@ -2001,5 +2009,4 @@ impl Qwen4ExpGraphExec {
             },
         ))
     }
-
 }

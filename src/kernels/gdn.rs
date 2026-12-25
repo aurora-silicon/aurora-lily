@@ -366,6 +366,12 @@ pub fn gdn_step_gated_coalesced_fast(
     Ok(true)
 }
 
+/// Maximum verify width supported by [`gdn_verify_conv_gated_fused`].
+/// Rows are processed in 16-row tiles inside the threadgroup so wide verify
+/// windows reuse the exact same shared memory footprint as `M <= 16`.
+#[cfg(target_os = "linux")]
+pub const GDN_VERIFY_MAX_ROWS: usize = 256;
+
 /// How [`gdn_verify_conv_gated_fused`] captures recurrent state for
 /// speculative rollback.
 #[cfg(target_os = "linux")]
@@ -379,6 +385,12 @@ pub enum GdnVerifyRollback<'a> {
     /// `(decay, beta)` gates (`[M, 2, H]`); partial acceptance replays the
     /// accepted prefix via [`gdn_rollback_replay_batched`].
     Replay { state_before: &'a Tensor, gates_out: &'a Tensor },
+    /// Deferred state commit: leave the live `state` untouched during verify
+    /// and record only compact per-step `(k_norm, v_conv)` BF16 rows
+    /// (`[M, 2 * H, 128]`, contiguous `[k, v]` per `(tr, h)`) and FP32
+    /// `(decay, beta, inv_k)` gates (`[M, 3, H]`). Replay the accepted prefix
+    /// (`keep` rows) into `state` via [`gdn_deferred_commit_batched`].
+    Deferred { kv_out: &'a Tensor, gates_out: &'a Tensor },
 }
 
 /// Whether verify passes save only the pre-verify GDN state and scalar gates
@@ -394,6 +406,18 @@ pub fn gdn_replay_enabled(ctx: &MetalContext) -> bool {
     ctx.max_workgroup_invocations() >= 512
         && !std::env::var_os("LILY_GDN_VERIFY_FUSED").is_some_and(|v| v == "0")
         && !std::env::var_os("LILY_GDN_REPLAY").is_some_and(|v| v == "0")
+}
+
+/// Whether speculative verify uses deferred GDN state commit (skipping both
+/// `state_before` allocation/writes and live `state` writes during verify, and
+/// committing only the accepted prefix via [`gdn_deferred_commit_batched`]).
+///
+/// Enabled by default when [`gdn_replay_enabled`] is true; disable with
+/// `LILY_GDN_DEFERRED=0` to fall back to `Replay` for A/B comparison.
+#[cfg(target_os = "linux")]
+pub fn gdn_deferred_enabled(ctx: &MetalContext) -> bool {
+    gdn_replay_enabled(ctx)
+        && !std::env::var_os("LILY_GDN_DEFERRED").is_some_and(|v| v == "0")
 }
 
 /// Whether [`gdn_verify_conv_gated_fused`] keeps normalized Q/K in FP32 inside
@@ -459,7 +483,7 @@ pub fn gdn_verify_conv_gated_fused(
         return Ok(false);
     }
     let m = a.numel() / num_heads;
-    if m == 0 || m > 16 {
+    if m == 0 || m > GDN_VERIFY_MAX_ROWS {
         return Ok(false);
     }
     let c = (2 * num_k_heads + num_heads) * dim;
@@ -526,6 +550,20 @@ pub fn gdn_verify_conv_gated_fused(
             );
             gate_flags |= 0x20000;
             (state_before, gates_out, 0usize)
+        }
+        GdnVerifyRollback::Deferred { kv_out, gates_out } => {
+            ensure!(
+                kv_out.dtype() == DType::BF16
+                    && kv_out.numel() >= m * 2 * num_heads * dim,
+                "bad deferred kv_out tensor"
+            );
+            ensure!(
+                gates_out.dtype() == DType::F32
+                    && gates_out.numel() >= m * 3 * num_heads,
+                "bad deferred gates_out tensor"
+            );
+            gate_flags |= 0x40000;
+            (kv_out, gates_out, 0usize)
         }
     };
     static GDN_PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -626,6 +664,48 @@ pub fn gdn_rollback_replay_batched<'t>(
             keep.param(),
             Param::U32(u32::from(use_decode)),
         ],
+        Grid::Threadgroups { groups: (num_heads, layers, 1), threadgroup: (512, 1, 1) },
+    )
+}
+
+/// Replays `keep` verified rows (`0 <= keep <= m`, clamped to `m`) recorded by
+/// [`gdn_verify_conv_gated_fused`] with [`GdnVerifyRollback::Deferred`] across
+/// `layers` GDN layers in a single dispatch, updating each layer's live FP32
+/// state in place.
+///
+/// `ptrs` holds `3 * layers` little-endian `u64` device addresses (stored in a
+/// `U32` tensor of `>= 6 * layers` elements): for each layer,
+/// `[state, kv_rows, gates]`.
+///
+/// When `keep == 0`, every threadgroup exits immediately without touching
+/// state memory. Bit-exact with the eager per-row state of
+/// [`gdn_verify_conv_gated_fused`] for both `decode_precision` settings.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_deferred_commit_batched<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ptrs: &Tensor,
+    layers: usize,
+    m: usize,
+    num_heads: usize,
+    keep: impl Into<Pos<'t>>,
+) -> Result<()> {
+    if layers == 0 || m == 0 {
+        return Ok(());
+    }
+    let keep = keep.into();
+    ensure!(num_heads > 0, "bad GDN head count H={num_heads}");
+    ensure!(
+        ptrs.dtype() == DType::U32 && ptrs.numel() >= layers * 6,
+        "gdn_deferred_commit_batched ptrs too small"
+    );
+    let pipeline =
+        ctx.pipeline("gdn_deferred_commit_batched", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &pipeline,
+        &[ptrs.binding()],
+        &[Param::U32(m as u32), Param::U32(num_heads as u32), keep.param()],
         Grid::Threadgroups { groups: (num_heads, layers, 1), threadgroup: (512, 1, 1) },
     )
 }

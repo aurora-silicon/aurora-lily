@@ -115,9 +115,7 @@ impl LoadedGraph {
         &self,
         ctx: &'a MetalContext,
         pass: &mut Option<ComputePass<'a>>,
-        pending: Option<
-            &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
-        >,
+        pending: Option<&mut std::collections::VecDeque<crate::metal::PendingPass<'a>>>,
         runs: &[SessionRun<'_>],
         exec: &ExecScratch,
         tokens_gpu: Option<&Tensor>,
@@ -153,9 +151,7 @@ impl LoadedGraph {
         &self,
         ctx: &'a MetalContext,
         pass: &mut Option<ComputePass<'a>>,
-        pending: Option<
-            &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
-        >,
+        pending: Option<&mut std::collections::VecDeque<crate::metal::PendingPass<'a>>>,
         runs: &[SessionRun<'_>],
         exec: &ExecScratch,
         tokens_gpu: Option<&Tensor>,
@@ -1630,12 +1626,7 @@ impl LoadedGraph {
                     } else {
                         // Fused final norm (m == 1) wrote only `exec.final_norm_out`.
                         let p = open_pass(ctx, pass)?;
-                        elementwise::copy_words(
-                            ctx,
-                            p,
-                            &exec.final_norm_out,
-                            &dst_v,
-                        )?;
+                        elementwise::copy_words(ctx, p, &exec.final_norm_out, &dst_v)?;
                     }
                 }
                 if !final_norm_done {
@@ -2389,9 +2380,7 @@ fn dispatch_linear(
 pub(super) fn dispatch_fused_linear_pass<'a>(
     ctx: &'a MetalContext,
     pass: &mut Option<ComputePass<'a>>,
-    mut pending: Option<
-        &mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
-    >,
+    mut pending: Option<&mut std::collections::VecDeque<crate::metal::PendingPass<'a>>>,
     weight: &LinearWeights,
     inp: &Tensor,
     out_tensors: &[Tensor],
@@ -3177,11 +3166,7 @@ pub(super) fn run_moe_block<'a>(
                 },
             )
             && dq.cols.is_multiple_of(
-                if matches!(dq.ty, GgmlType::Q4K | GgmlType::Q2K) {
-                    256
-                } else {
-                    64
-                },
+                if matches!(dq.ty, GgmlType::Q4K | GgmlType::Q2K) { 256 } else { 64 },
             )
             && gq.t.binding().1.is_multiple_of(2)
             && uq.t.binding().1.is_multiple_of(2)
@@ -3192,8 +3177,12 @@ pub(super) fn run_moe_block<'a>(
             && ms.gguf_group(dq.cols, h).is_some_and(|sc| {
                 sc.capacity() >= m * k
                     && sc.act.binding().1.is_multiple_of(8)
-                    && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), inter, dq.ty)
-                        .is_some_and(|need| sc.act.byte_len() >= need)
+                    && qwen_gguf::moe_grouped_i8_x_bytes_for(
+                        sc.capacity(),
+                        inter,
+                        dq.ty,
+                    )
+                    .is_some_and(|need| sc.act.byte_len() >= need)
             });
         #[cfg(not(target_os = "linux"))]
         let grouped_i8 = false;
@@ -3695,7 +3684,9 @@ fn match_dense_ffn_at<'a>(
 /// Extracts `(gate, up, down)` GGUF `QWeight` references from a dense SwiGLU
 /// layer for ANE/GPU channel-split slicing.
 #[cfg(target_os = "linux")]
-pub(super) fn find_dense_ffn_qweights(ops: &[LoadedOp]) -> Option<(&QWeight, &QWeight, &QWeight)> {
+pub(super) fn find_dense_ffn_qweights(
+    ops: &[LoadedOp],
+) -> Option<(&QWeight, &QWeight, &QWeight)> {
     for op_idx in 0..ops.len() {
         let Some((_, _, consumed)) = match_dense_ffn_at(ops, op_idx) else {
             continue;
@@ -4343,8 +4334,7 @@ fn run_gdn_block_layout<'a>(
                     for run in runs {
                         if run.len <= 4 {
                             let st = gdn_slot(run.state, kv_count, gdn_index)?;
-                            let state =
-                                qwen36::GdnState { conv: st.conv, s: st.state };
+                            let state = qwen36::GdnState { conv: st.conv, s: st.state };
                             let snap = snap_row
                                 .filter(|&row| run.len > 1 && row < run.len)
                                 .and_then(|row| {
@@ -4617,9 +4607,8 @@ fn run_gdn_block_layout<'a>(
                     let mut fallback_runs: Vec<(usize, GdnSlotRef<'_>)> = Vec::new();
                     for (off, run) in runs.iter().enumerate() {
                         let st = gdn_slot(run.state, kv_count, gdn_index)?;
-                        let conv_win = st
-                            .conv_bf16
-                            .context("grouped GDN conv_bf16 missing")?;
+                        let conv_win =
+                            st.conv_bf16.context("grouped GDN conv_bf16 missing")?;
                         let qkv1 = qkv_bf.view(off * qkv_dim, &[qkv_dim])?;
                         let conv_out1 = conv_out_bf.view(off * qkv_dim, &[qkv_dim])?;
                         let gate1 = gate_bf.view(off * v_dim, &[v_dim])?;
@@ -4697,9 +4686,8 @@ fn run_gdn_block_layout<'a>(
                     let mut off = 0usize;
                     for run in runs {
                         let st = gdn_slot(run.state, kv_count, gdn_index)?;
-                        let conv_win = st
-                            .conv_bf16
-                            .context("grouped GDN conv_bf16 missing")?;
+                        let conv_win =
+                            st.conv_bf16.context("grouped GDN conv_bf16 missing")?;
                         if run.len == 1 {
                             let qkv1 = qkv_bf.view(off * qkv_dim, &[qkv_dim])?;
                             let conv_out1 =
@@ -4774,7 +4762,7 @@ fn run_gdn_block_layout<'a>(
                             let y_r = y_bf.view(off * v_dim, &[run.len, v_dim])?;
                             let conv_win_v = conv_win.view(0, &[qkv_dim, 3])?;
                             #[cfg(target_os = "linux")]
-                            let fused_verify = if run.len <= 16 {
+                            let fused_verify = if run.len <= gdn::GDN_VERIFY_MAX_ROWS {
                                 gdn::gdn_verify_conv_gated_fused(
                                     ctx,
                                     p,

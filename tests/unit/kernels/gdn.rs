@@ -3086,8 +3086,16 @@ fn gdn_step_gated_coalesced_fast_matches_conv_gated() {
                 pass.commit_wait().unwrap();
 
                 if h == 2 * hk {
-                    assert_eq!(out_fast.raw_bytes(), out_ref.raw_bytes(), "out hk={hk}");
-                    assert_eq!(st_fast.raw_bytes(), st_ref.raw_bytes(), "state hk={hk}");
+                    assert_eq!(
+                        out_fast.raw_bytes(),
+                        out_ref.raw_bytes(),
+                        "out hk={hk}"
+                    );
+                    assert_eq!(
+                        st_fast.raw_bytes(),
+                        st_ref.raw_bytes(),
+                        "state hk={hk}"
+                    );
                 } else {
                     cpu_ref::assert_close(
                         &out_fast.to_f32().unwrap(),
@@ -3104,5 +3112,537 @@ fn gdn_step_gated_coalesced_fast_matches_conv_gated() {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_deferred_commit_matches_eager_and_mid() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 512 {
+        return;
+    }
+    let dim = GDN_HEAD_DIM;
+    let scale = (dim as f32).sqrt().recip();
+    let eps = 1e-6f32;
+    let layers = 2usize;
+
+    for (hk, h, decode_precision, gate_act) in [
+        (2usize, 4usize, false, GdnGate::Silu),
+        (2usize, 4usize, true, GdnGate::Sigmoid),
+        (2usize, 6usize, false, GdnGate::Sigmoid),
+    ] {
+        if decode_precision && ctx.max_workgroup_invocations() < 1024 {
+            continue;
+        }
+        let c = (2 * hk + h) * dim;
+        let mut rng = StdRng::seed_from_u64(0xDEF0_1234 + (hk * 17 + h) as u64);
+
+        let mut conv_ws = Vec::new();
+        let mut a_logs = Vec::new();
+        let mut dt_biases = Vec::new();
+        let mut norm_ws = Vec::new();
+        for _ in 0..layers {
+            conv_ws.push(
+                Tensor::from_f32_as_bf16(
+                    &ctx,
+                    &random_vec(&mut rng, 4 * c, -0.4, 0.4),
+                    &[4, c],
+                )
+                .unwrap(),
+            );
+            a_logs.push(
+                Tensor::from_f32(&ctx, &random_vec(&mut rng, h, -1.5, 0.5), &[h])
+                    .unwrap(),
+            );
+            dt_biases.push(
+                Tensor::from_f32_as_bf16(
+                    &ctx,
+                    &random_vec(&mut rng, h, -0.5, 0.5),
+                    &[h],
+                )
+                .unwrap(),
+            );
+            norm_ws.push(
+                Tensor::from_f32(&ctx, &random_vec(&mut rng, dim, 0.5, 1.5), &[dim])
+                    .unwrap(),
+            );
+        }
+
+        for m in [4usize, 16, 64] {
+            let mut win_ins = Vec::new();
+            let mut states_init = Vec::new();
+            let mut states_def = Vec::new();
+            let mut states_eager = Vec::new();
+            let mut kv_outs = Vec::new();
+            let mut gates_outs = Vec::new();
+            let mut mids = Vec::new();
+            let mut qkvs = Vec::new();
+            let mut a_vec = Vec::new();
+            let mut b_vec = Vec::new();
+            let mut z_vec = Vec::new();
+
+            for l in 0..layers {
+                let qkv = random_vec(&mut rng, m * c, -0.5, 0.5);
+                let a = random_vec(&mut rng, m * h, -1.0, 1.0);
+                let b = random_vec(&mut rng, m * h, -1.0, 1.0);
+                let z = random_vec(&mut rng, m * h * dim, -1.0, 1.0);
+                let win_init = random_vec(&mut rng, 3 * c, -0.5, 0.5);
+                let st_init = random_vec(&mut rng, h * dim * dim, -0.2, 0.2);
+
+                let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).unwrap();
+                let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
+                let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
+                let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
+                let win_in =
+                    Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+                let win_out_def = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+                let win_out_eager = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+                let t_st_init =
+                    Tensor::from_f32(&ctx, &st_init, &[h, dim, dim]).unwrap();
+                let st_def = Tensor::from_f32(&ctx, &st_init, &[h, dim, dim]).unwrap();
+                let st_eager =
+                    Tensor::from_f32(&ctx, &st_init, &[h, dim, dim]).unwrap();
+                let kv_out =
+                    Tensor::zeros(&ctx, &[m, 2 * h, dim], DType::BF16).unwrap();
+                let gates_out = Tensor::zeros(&ctx, &[m, 3, h], DType::F32).unwrap();
+                let mid = Tensor::zeros(&ctx, &[m, h, dim, dim], DType::F32).unwrap();
+                let out_def = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+                let out_eager = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+
+                let pass = ctx.begin().unwrap();
+                assert!(
+                    gdn_verify_conv_gated_fused(
+                        &ctx,
+                        &pass,
+                        &t_qkv,
+                        &win_in,
+                        &win_out_eager,
+                        &conv_ws[l],
+                        &t_a,
+                        &t_b,
+                        &a_logs[l],
+                        &dt_biases[l],
+                        &st_eager,
+                        &t_z,
+                        &norm_ws[l],
+                        &out_eager,
+                        scale,
+                        hk,
+                        GdnVerifyRollback::Mid(&mid),
+                        None,
+                        decode_precision,
+                        eps,
+                        gate_act,
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    gdn_verify_conv_gated_fused(
+                        &ctx,
+                        &pass,
+                        &t_qkv,
+                        &win_in,
+                        &win_out_def,
+                        &conv_ws[l],
+                        &t_a,
+                        &t_b,
+                        &a_logs[l],
+                        &dt_biases[l],
+                        &st_def,
+                        &t_z,
+                        &norm_ws[l],
+                        &out_def,
+                        scale,
+                        hk,
+                        GdnVerifyRollback::Deferred {
+                            kv_out: &kv_out,
+                            gates_out: &gates_out,
+                        },
+                        None,
+                        decode_precision,
+                        eps,
+                        gate_act,
+                    )
+                    .unwrap()
+                );
+                pass.commit_wait().unwrap();
+
+                // Verify must leave live state untouched in Deferred mode, while
+                // matching eager output and conv window bit for bit.
+                assert_eq!(
+                    st_def.raw_bytes(),
+                    t_st_init.raw_bytes(),
+                    "deferred verify must not mutate live state (m={m} l={l})"
+                );
+                assert_eq!(
+                    win_out_def.raw_bytes(),
+                    win_out_eager.raw_bytes(),
+                    "win_out mismatch (m={m} l={l})"
+                );
+                assert_eq!(
+                    out_def.raw_bytes(),
+                    out_eager.raw_bytes(),
+                    "out mismatch (m={m} l={l})"
+                );
+
+                // For M = 64, also verify the tiled fused output against an
+                // independent CPU reference loop.
+                if m == 64 && l == 0 && !decode_precision {
+                    let (rqkv, ra, rb) = (
+                        cpu_ref::round_bf16(&qkv),
+                        cpu_ref::round_bf16(&a),
+                        cpu_ref::round_bf16(&b),
+                    );
+                    let rdt = cpu_ref::round_bf16(&dt_biases[l].to_f32().unwrap());
+                    let rcw = cpu_ref::round_bf16(&conv_ws[l].to_f32().unwrap());
+                    let rwin = cpu_ref::round_bf16(&win_init);
+                    let ral = a_logs[l].to_f32().unwrap();
+                    let rnw = norm_ws[l].to_f32().unwrap();
+                    let rz = cpu_ref::round_bf16(&z);
+                    let mut ref_st = st_init.clone();
+                    let mut ref_win = rwin;
+                    let mut ref_out = Vec::with_capacity(m * h * dim);
+                    for tr in 0..m {
+                        let row = &rqkv[tr * c..(tr + 1) * c];
+                        let mut conv_row = vec![0.0f32; c];
+                        for ch in 0..c {
+                            let mut acc = 0.0f32;
+                            acc += ref_win[ch * 3] * rcw[ch];
+                            acc += ref_win[ch * 3 + 1] * rcw[c + ch];
+                            acc += ref_win[ch * 3 + 2] * rcw[2 * c + ch];
+                            acc += row[ch] * rcw[3 * c + ch];
+                            let sig = 1.0f32 / (1.0f32 + (-acc).exp());
+                            conv_row[ch] = acc * sig;
+                            ref_win[ch * 3] = ref_win[ch * 3 + 1];
+                            ref_win[ch * 3 + 1] = ref_win[ch * 3 + 2];
+                            ref_win[ch * 3 + 2] = row[ch];
+                        }
+                        let conv_bf = cpu_ref::round_bf16(&conv_row);
+                        let (decay, beta) = cpu_ref::gdn_gates(
+                            &ral,
+                            &ra[tr * h..(tr + 1) * h],
+                            &rdt,
+                            &rb[tr * h..(tr + 1) * h],
+                        );
+                        let raw_o = cpu_ref::gdn_step(
+                            &conv_bf[..hk * dim],
+                            &conv_bf[hk * dim..2 * hk * dim],
+                            &conv_bf[2 * hk * dim..],
+                            &mut ref_st,
+                            &decay,
+                            &beta,
+                            scale,
+                            h,
+                            hk,
+                            dim,
+                            dim,
+                        );
+                        let raw_bf = cpu_ref::round_bf16(&raw_o);
+                        for vh in 0..h {
+                            let base = (tr * h + vh) * dim;
+                            let o_slice = &raw_bf[vh * dim..(vh + 1) * dim];
+                            let ss: f32 = o_slice.iter().map(|v| v * v).sum();
+                            let inv = (ss / dim as f32 + eps).sqrt().recip();
+                            for d in 0..dim {
+                                let g = rz[base + d];
+                                let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                                let act = match gate_act {
+                                    GdnGate::Silu => g * sig,
+                                    GdnGate::Sigmoid => sig,
+                                };
+                                ref_out.push(rnw[d] * o_slice[d] * inv * act);
+                            }
+                        }
+                    }
+                    cpu_ref::assert_close(
+                        &out_def.to_f32().unwrap(),
+                        &ref_out,
+                        2e-2,
+                        2e-2,
+                    );
+                }
+
+                win_ins.push(win_in);
+                states_init.push(t_st_init);
+                states_def.push(st_def);
+                states_eager.push(st_eager);
+                kv_outs.push(kv_out);
+                gates_outs.push(gates_out);
+                mids.push(mid);
+                qkvs.push(t_qkv);
+                a_vec.push(t_a);
+                b_vec.push(t_b);
+                z_vec.push(t_z);
+            }
+
+            let mut addrs: Vec<u64> = Vec::with_capacity(layers * 3);
+            for l in 0..layers {
+                let addr = |t: &Tensor| {
+                    let (b, o) = t.binding();
+                    b.address() + o as u64
+                };
+                addrs.extend_from_slice(&[
+                    addr(&states_def[l]),
+                    addr(&kv_outs[l]),
+                    addr(&gates_outs[l]),
+                ]);
+            }
+            let ptrs = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&addrs),
+                &[layers * 6],
+                DType::U32,
+            )
+            .unwrap();
+
+            let keeps = [0usize, 1, m / 2, m];
+            for (idx, &keep) in keeps.iter().enumerate() {
+                for l in 0..layers {
+                    states_def[l].write_bytes(states_init[l].raw_bytes()).unwrap();
+                }
+                let keep_gpu = Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&[keep as u32]),
+                    &[1],
+                    DType::U32,
+                )
+                .unwrap();
+                let pos = if idx % 2 == 0 {
+                    Pos::gpu(&keep_gpu, 0, m)
+                } else {
+                    Pos::host(keep)
+                };
+                let pass = ctx.begin().unwrap();
+                gdn_deferred_commit_batched(&ctx, &pass, &ptrs, layers, m, h, pos)
+                    .unwrap();
+                pass.commit_wait().unwrap();
+
+                let per_state = h * dim * dim;
+                for l in 0..layers {
+                    if keep == 0 {
+                        assert_eq!(
+                            states_def[l].raw_bytes(),
+                            states_init[l].raw_bytes(),
+                            "keep=0 must leave state untouched (m={m} l={l})"
+                        );
+                    } else if keep == m {
+                        assert_eq!(
+                            states_def[l].raw_bytes(),
+                            states_eager[l].raw_bytes(),
+                            "keep=m mismatch (m={m} l={l} dp={decode_precision})"
+                        );
+                    } else {
+                        let expected = mids[l]
+                            .view((keep - 1) * per_state, &[h, dim, dim])
+                            .unwrap();
+                        assert_eq!(
+                            states_def[l].raw_bytes(),
+                            expected.raw_bytes(),
+                            "keep={keep} mismatch (m={m} l={l} dp={decode_precision})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_deferred_back_to_back_and_single_token_fallback() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let (hk, h, dim) = (2usize, 4usize, GDN_HEAD_DIM);
+    let c = (2 * hk + h) * dim;
+    let scale = (dim as f32).sqrt().recip();
+    let eps = 1e-6f32;
+    let mut rng = StdRng::seed_from_u64(0xB2B_2026);
+
+    let conv_w = Tensor::from_f32_as_bf16(
+        &ctx,
+        &random_vec(&mut rng, 4 * c, -0.4, 0.4),
+        &[4, c],
+    )
+    .unwrap();
+    let a_log =
+        Tensor::from_f32(&ctx, &random_vec(&mut rng, h, -1.5, 0.5), &[h]).unwrap();
+    let dt_bias =
+        Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, h, -0.5, 0.5), &[h])
+            .unwrap();
+    let norm_w =
+        Tensor::from_f32(&ctx, &random_vec(&mut rng, dim, 0.5, 1.5), &[dim]).unwrap();
+    let st_init = random_vec(&mut rng, h * dim * dim, -0.15, 0.15);
+    let win_init = random_vec(&mut rng, 3 * c, -0.4, 0.4);
+
+    let st_def = Tensor::from_f32(&ctx, &st_init, &[h, dim, dim]).unwrap();
+    let st_ref = Tensor::from_f32(&ctx, &st_init, &[h, dim, dim]).unwrap();
+    let mut win_def = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+    let mut win_ref = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+
+    // Run two back-to-back deferred verifies (m=16 keep=7, m=64 keep=23) then
+    // fall back to a single-token decode step (m=1).
+    for (m, keep) in [(16usize, 7usize), (64usize, 23usize), (1usize, 1usize)] {
+        let qkv = random_vec(&mut rng, m * c, -0.5, 0.5);
+        let a = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let b = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let z = random_vec(&mut rng, m * h * dim, -1.0, 1.0);
+        let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).unwrap();
+        let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
+        let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
+        let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
+        let out_def = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+        let win_out_def = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        if m > 1 {
+            let kv_out = Tensor::zeros(&ctx, &[m, 2 * h, dim], DType::BF16).unwrap();
+            let gates_out = Tensor::zeros(&ctx, &[m, 3, h], DType::F32).unwrap();
+            assert!(
+                gdn_verify_conv_gated_fused(
+                    &ctx,
+                    &pass,
+                    &t_qkv,
+                    &win_def,
+                    &win_out_def,
+                    &conv_w,
+                    &t_a,
+                    &t_b,
+                    &a_log,
+                    &dt_bias,
+                    &st_def,
+                    &t_z,
+                    &norm_w,
+                    &out_def,
+                    scale,
+                    hk,
+                    GdnVerifyRollback::Deferred {
+                        kv_out: &kv_out,
+                        gates_out: &gates_out,
+                    },
+                    None,
+                    true,
+                    eps,
+                    GdnGate::Sigmoid,
+                )
+                .unwrap()
+            );
+            let addr = |t: &Tensor| {
+                let (buf, off) = t.binding();
+                buf.address() + off as u64
+            };
+            let ptrs = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&[addr(&st_def), addr(&kv_out), addr(&gates_out)]),
+                &[6],
+                DType::U32,
+            )
+            .unwrap();
+            pass.level_barrier(&[&kv_out, &gates_out]).unwrap();
+            gdn_deferred_commit_batched(&ctx, &pass, &ptrs, 1, m, h, Pos::host(keep))
+                .unwrap();
+            pass.commit_wait().unwrap();
+            let next_win = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+            let p2 = ctx.begin().unwrap();
+            conv_window_rollback(&ctx, &p2, &win_def, &t_qkv, &next_win, keep).unwrap();
+            p2.commit_wait().unwrap();
+            win_def = next_win;
+        } else {
+            assert!(
+                gdn_verify_conv_gated_fused(
+                    &ctx,
+                    &pass,
+                    &t_qkv,
+                    &win_def,
+                    &win_out_def,
+                    &conv_w,
+                    &t_a,
+                    &t_b,
+                    &a_log,
+                    &dt_bias,
+                    &st_def,
+                    &t_z,
+                    &norm_w,
+                    &out_def,
+                    scale,
+                    hk,
+                    GdnVerifyRollback::None,
+                    None,
+                    true,
+                    eps,
+                    GdnGate::Sigmoid,
+                )
+                .unwrap()
+            );
+            pass.commit_wait().unwrap();
+            win_def = win_out_def;
+        }
+
+        // Reference: advance `st_ref` and `win_ref` row-by-row for the `keep`
+        // committed rows using `gdn_verify_conv_gated_fused(M=1)`.
+        for r in 0..keep {
+            let qkv_r =
+                Tensor::from_f32_as_bf16(&ctx, &qkv[r * c..(r + 1) * c], &[1, c])
+                    .unwrap();
+            let a_r = Tensor::from_f32_as_bf16(&ctx, &a[r * h..(r + 1) * h], &[1, h])
+                .unwrap();
+            let b_r = Tensor::from_f32_as_bf16(&ctx, &b[r * h..(r + 1) * h], &[1, h])
+                .unwrap();
+            let z_r = Tensor::from_f32_as_bf16(
+                &ctx,
+                &z[r * h * dim..(r + 1) * h * dim],
+                &[1, h, dim],
+            )
+            .unwrap();
+            let out_r = Tensor::zeros(&ctx, &[1, h, dim], DType::BF16).unwrap();
+            let win_next = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+            let pass_r = ctx.begin().unwrap();
+            assert!(
+                gdn_verify_conv_gated_fused(
+                    &ctx,
+                    &pass_r,
+                    &qkv_r,
+                    &win_ref,
+                    &win_next,
+                    &conv_w,
+                    &a_r,
+                    &b_r,
+                    &a_log,
+                    &dt_bias,
+                    &st_ref,
+                    &z_r,
+                    &norm_w,
+                    &out_r,
+                    scale,
+                    hk,
+                    GdnVerifyRollback::None,
+                    None,
+                    true,
+                    eps,
+                    GdnGate::Sigmoid,
+                )
+                .unwrap()
+            );
+            pass_r.commit_wait().unwrap();
+            win_ref = win_next;
+            let got_row = out_def.view(r * h * dim, &[h, dim]).unwrap();
+            assert_eq!(
+                got_row.raw_bytes(),
+                out_r.raw_bytes(),
+                "out row mismatch m={m} r={r}"
+            );
+        }
+        assert_eq!(
+            st_def.raw_bytes(),
+            st_ref.raw_bytes(),
+            "state mismatch after m={m} keep={keep}"
+        );
+        assert_eq!(
+            win_def.raw_bytes(),
+            win_ref.raw_bytes(),
+            "conv window mismatch after m={m} keep={keep}"
+        );
     }
 }

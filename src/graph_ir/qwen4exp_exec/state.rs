@@ -274,6 +274,8 @@ pub(crate) struct Qwen4ExpGraphState {
     pub(super) last_verified_dflash2: bool,
     pub(super) spec: Option<SpecPending>,
     #[cfg(target_os = "linux")]
+    pub(super) deferred_gdn: Option<DeferredGdnPending>,
+    #[cfg(target_os = "linux")]
     pub(super) ahead: SpecAhead,
     pub(super) draft_vocab: DraftVocab,
     pub(super) kv_format: KvFormat,
@@ -333,6 +335,7 @@ impl Qwen4ExpGraphState {
         self.spec = None;
         #[cfg(target_os = "linux")]
         {
+            self.deferred_gdn = None;
             self.ahead.drawn = None;
             self.ahead.verify.clear();
         }
@@ -459,6 +462,11 @@ impl Qwen4ExpGraphState {
 
     pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<Qwen4ExpGraphSnapshot> {
         ensure!(self.spec.is_none(), "snapshot while a speculative step is pending");
+        #[cfg(target_os = "linux")]
+        ensure!(
+            self.deferred_gdn.is_none(),
+            "snapshot while deferred GDN verify rows are unflushed"
+        );
         let slot = self.conv_slot;
         let gdn_state_refs: Vec<&Tensor> = self
             .layers
@@ -638,6 +646,7 @@ impl Qwen4ExpGraphState {
         self.spec = None;
         #[cfg(target_os = "linux")]
         {
+            self.deferred_gdn = None;
             self.ahead.drawn = None;
             self.ahead.verify.clear();
         }
@@ -948,7 +957,11 @@ pub(super) struct HcScratch {
 }
 
 impl HcScratch {
-    pub(super) fn new(ctx: &MetalContext, cfg: &Qwen4ExpConfig, rows: usize) -> Result<Self> {
+    pub(super) fn new(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        rows: usize,
+    ) -> Result<Self> {
         let (h, wide, g) = (cfg.hidden_size, cfg.hc_width(), cfg.hc_count);
         let bf = DType::BF16;
         Ok(Self {
@@ -983,7 +996,12 @@ pub(super) struct GdnStageScratch {
 }
 
 impl GdnStageScratch {
-    pub(super) fn new(ctx: &MetalContext, m: usize, hk: usize, heads: usize) -> Result<Self> {
+    pub(super) fn new(
+        ctx: &MetalContext,
+        m: usize,
+        hk: usize,
+        heads: usize,
+    ) -> Result<Self> {
         let chunk = if ctx.matrix_units() {
             let [w, u, p, g] = gdn_chunk_staging_shapes(m, heads);
             Some([
@@ -1043,6 +1061,14 @@ pub(super) struct SpecScratch {
     pub(super) state_before: Vec<Tensor>,
     #[cfg(target_os = "linux")]
     pub(super) gdn_gates: Vec<Tensor>,
+    #[cfg(target_os = "linux")]
+    pub(super) deferred_kv: Vec<Tensor>,
+    #[cfg(target_os = "linux")]
+    pub(super) deferred_gates: Vec<Tensor>,
+    #[cfg(target_os = "linux")]
+    pub(super) deferred_commit_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) deferred_ptrs_tag: AtomicU64,
     pub(super) conv_in: Vec<Tensor>,
     pub(super) ple_conv_in: Option<Tensor>,
     pub(super) logits: Tensor,
@@ -1086,14 +1112,19 @@ impl SpecScratch {
             .count();
         let rows = max_drafts + 1;
         #[cfg(target_os = "linux")]
-        let use_replay = gdn_layers > 0
+        let replay_capable = gdn_layers > 0
             && crate::kernels::gdn::gdn_replay_enabled(ctx)
             && cfg.linear_conv_kernel_dim == 4
             && heads > 0
             && cfg.linear_num_key_heads > 0
             && heads.is_multiple_of(cfg.linear_num_key_heads);
+        #[cfg(target_os = "linux")]
+        let use_deferred =
+            replay_capable && crate::kernels::gdn::gdn_deferred_enabled(ctx);
+        #[cfg(target_os = "linux")]
+        let use_replay = replay_capable && !use_deferred;
         #[cfg(not(target_os = "linux"))]
-        let use_replay = false;
+        let (use_replay, use_deferred) = (false, false);
         Ok(Self {
             verify_gates: if cfg!(target_os = "linux") && cfg.gguf_down_cols.is_some() {
                 Some((
@@ -1103,7 +1134,7 @@ impl SpecScratch {
             } else {
                 None
             },
-            mid: if use_replay {
+            mid: if use_replay || use_deferred {
                 Vec::new()
             } else {
                 (0..gdn_layers)
@@ -1138,6 +1169,36 @@ impl SpecScratch {
             } else {
                 Vec::new()
             },
+            #[cfg(target_os = "linux")]
+            deferred_kv: if use_deferred {
+                (0..gdn_layers)
+                    .map(|_| {
+                        Tensor::zeros(
+                            ctx,
+                            &[rows, 2 * heads, GDN_HEAD_DIM],
+                            DType::BF16,
+                        )
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
+            #[cfg(target_os = "linux")]
+            deferred_gates: if use_deferred {
+                (0..gdn_layers)
+                    .map(|_| Tensor::zeros(ctx, &[rows, 3, heads], DType::F32))
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
+            #[cfg(target_os = "linux")]
+            deferred_commit_ptrs: Tensor::zeros(
+                ctx,
+                &[(gdn_layers * 6).max(6)],
+                DType::U32,
+            )?,
+            #[cfg(target_os = "linux")]
+            deferred_ptrs_tag: AtomicU64::new(0),
             conv_in: (0..gdn_layers)
                 .map(|_| Tensor::zeros(ctx, &[rows, c], DType::BF16))
                 .collect::<Result<_>>()?,
@@ -1905,4 +1966,3 @@ impl rows::BatchScratch for Qwen4ExpGraphBatchScratch {
         rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
-

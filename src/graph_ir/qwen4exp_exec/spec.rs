@@ -1,8 +1,8 @@
 //! MTP draft head, DFlash2 drafting, speculative verification, rollback, and
 //! loop sidecar hooks for [`Qwen4ExpGraphExec`].
 
-use super::*;
 use super::state::{PrefillScratch, SpecPending};
+use super::*;
 
 impl Qwen4ExpGraphExec {
     // --- MTP draft head ----------------------------------------------------
@@ -368,24 +368,13 @@ impl Qwen4ExpGraphExec {
                 copy_words(ctx, pass, &shifted, &ps_rows.x)?;
             }
             self.mtp_block_caches(
-                ctx,
-                pass,
-                mtp,
-                mst,
-                &hidden,
-                &ids,
-                pos0,
-                s,
-                &ps_rows,
-                rope,
-                &overrides,
-                x_staged,
+                ctx, pass, mtp, mst, &hidden, &ids, pos0, s, &ps_rows, rope,
+                &overrides, x_staged,
             )?;
         }
         copy_words(ctx, pass, &ps.hyper.view((m - 1) * wide, &[wide])?, &mst.hidden)?;
         pass.level_barrier(&[&mst.hidden])
     }
-
 
     // --- speculation (MTP blk.{n_layer}, DFlash2, HybridDrafter, ContextCopy) ---
 
@@ -1017,6 +1006,114 @@ impl Qwen4ExpGraphExec {
         Ok((gdn_count, conv_ok))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_deferred_gdn(&self, s: &Qwen4ExpGraphScratch) -> bool {
+        s.spec.as_ref().is_some_and(|sp| !sp.deferred_kv.is_empty())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn has_deferred_gdn(&self, _s: &Qwen4ExpGraphScratch) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn populate_deferred_commit_ptrs(
+        &self,
+        state: &Qwen4ExpGraphState,
+        sp: &SpecScratch,
+    ) -> Result<(usize, bool)> {
+        let cfg = &self.cfg;
+        let gdn_count = sp.deferred_kv.len();
+        if gdn_count == 0 {
+            return Ok((0, false));
+        }
+        let conv_c = cfg.gdn_conv_channels();
+        let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+        let (kv0_buf, kv0_off) = sp.deferred_kv[0].binding();
+        let raw_tag = state.id ^ (kv0_buf.address() + kv0_off as u64).rotate_left(19);
+        let tag = if raw_tag == 0 { 1 } else { raw_tag };
+        let mut conv_ok = conv_c.is_multiple_of(4);
+        if conv_ok {
+            for (idx, lstate) in state
+                .layers
+                .iter()
+                .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                .enumerate()
+            {
+                if let LayerState::Gdn { conv_windows, .. } = lstate {
+                    let (_, xo) = sp.conv_in[idx].binding();
+                    let (_, w0o) = conv_windows[0].binding();
+                    let (_, w1o) = conv_windows[1].binding();
+                    if !xo.is_multiple_of(4)
+                        || !w0o.is_multiple_of(4)
+                        || !w1o.is_multiple_of(4)
+                        || conv_windows[0].shape() != [conv_c, conv_s]
+                    {
+                        conv_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if sp.deferred_ptrs_tag.load(Ordering::Relaxed) != tag {
+            let mut commit_addrs = Vec::with_capacity(gdn_count * 3);
+            let mut conv_addrs =
+                [Vec::with_capacity(gdn_count * 3), Vec::with_capacity(gdn_count * 3)];
+            let mut gi = 0usize;
+            for lstate in &state.layers {
+                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                    let (stb, sto) = st.binding();
+                    let (kvb, kvo) = sp.deferred_kv[gi].binding();
+                    let (gb, go) = sp.deferred_gates[gi].binding();
+                    let (xb, xo) = sp.conv_in[gi].binding();
+                    let (w0b, w0o) = conv_windows[0].binding();
+                    let (w1b, w1o) = conv_windows[1].binding();
+                    let x_addr = xb.address() + xo as u64;
+                    let w0_addr = w0b.address() + w0o as u64;
+                    let w1_addr = w1b.address() + w1o as u64;
+                    commit_addrs.extend_from_slice(&[
+                        stb.address() + sto as u64,
+                        kvb.address() + kvo as u64,
+                        gb.address() + go as u64,
+                    ]);
+                    conv_addrs[0].extend_from_slice(&[w1_addr, x_addr, w0_addr]);
+                    conv_addrs[1].extend_from_slice(&[w0_addr, x_addr, w1_addr]);
+                    gi += 1;
+                }
+            }
+            ensure!(gi == gdn_count, "GDN layer count mismatch in deferred table");
+            sp.deferred_commit_ptrs.write_bytes(bytemuck::cast_slice(&commit_addrs))?;
+            sp.rollback_conv_ptrs[0]
+                .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+            sp.rollback_conv_ptrs[1]
+                .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+            sp.deferred_ptrs_tag.store(tag, Ordering::Relaxed);
+        }
+        Ok((gdn_count, conv_ok))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn encode_deferred_gdn_commit(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &Qwen4ExpGraphState,
+        sp: &SpecScratch,
+        m: usize,
+        keep: usize,
+    ) -> Result<()> {
+        let (gdn_count, _) = self.populate_deferred_commit_ptrs(state, sp)?;
+        crate::kernels::gdn::gdn_deferred_commit_batched(
+            ctx,
+            pass,
+            &sp.deferred_commit_ptrs,
+            gdn_count,
+            m,
+            self.cfg.linear_num_value_heads,
+            Pos::host(keep),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_trunk_rollback_selected(
         &self,
@@ -1035,7 +1132,44 @@ impl Qwen4ExpGraphExec {
         let heads = cfg.linear_num_value_heads;
         let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
         #[cfg(target_os = "linux")]
-        let replay_done = if !sp.state_before.is_empty() {
+        let replay_done = if !sp.deferred_kv.is_empty() {
+            // In deferred mode, the live GDN state stays untouched until the
+            // exact accepted count is committed in `encode_batch` or
+            // `encode_trunk_rollback_host`. Roll back only the conv windows here.
+            let (gdn_count, conv_ok) = self.populate_deferred_commit_ptrs(state, sp)?;
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            if conv_ok {
+                crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                    ctx,
+                    pass,
+                    &sp.rollback_conv_ptrs[state.conv_slot],
+                    gdn_count,
+                    conv_c,
+                    conv_s,
+                    Pos::gpu(keep_rows, 1, m),
+                    m,
+                )?;
+            } else {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { conv_windows, .. } = lstate {
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback_if_lt(
+                            ctx,
+                            pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            Pos::gpu(keep_rows, 1, m),
+                            m,
+                        )?;
+                        gdn_index += 1;
+                    }
+                }
+            }
+            true
+        } else if !sp.state_before.is_empty() {
             let (gdn_count, conv_ok) = self.populate_replay_rollback_ptrs(state, sp)?;
             let conv_c = cfg.gdn_conv_channels();
             let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
@@ -1244,7 +1378,49 @@ impl Qwen4ExpGraphExec {
         let heads = cfg.linear_num_value_heads;
         let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
         #[cfg(target_os = "linux")]
-        let replay_done = if !sp.state_before.is_empty() {
+        let replay_done = if !sp.deferred_kv.is_empty() {
+            let (gdn_count, conv_ok) = self.populate_deferred_commit_ptrs(state, sp)?;
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            crate::kernels::gdn::gdn_deferred_commit_batched(
+                ctx,
+                pass,
+                &sp.deferred_commit_ptrs,
+                gdn_count,
+                m,
+                heads,
+                Pos::host(accepted + 1),
+            )?;
+            if conv_ok {
+                crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                    ctx,
+                    pass,
+                    &sp.rollback_conv_ptrs[state.conv_slot],
+                    gdn_count,
+                    conv_c,
+                    conv_s,
+                    Pos::host(accepted + 1),
+                    m,
+                )?;
+            } else {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { conv_windows, .. } = lstate {
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback(
+                            ctx,
+                            pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            accepted + 1,
+                        )?;
+                        gdn_index += 1;
+                    }
+                }
+            }
+            true
+        } else if !sp.state_before.is_empty() {
             let (gdn_count, conv_ok) = self.populate_replay_rollback_ptrs(state, sp)?;
             let conv_c = cfg.gdn_conv_channels();
             let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
@@ -2263,6 +2439,10 @@ impl Qwen4ExpGraphExec {
                 BatchMode::Verify { params, step0 },
             )?,
         };
+        #[cfg(target_os = "linux")]
+        {
+            state.deferred_gdn = None;
+        }
         let committed = encoded.commit()?;
         state.pos += m;
         if let Some(pst) = &mut state.ple {
@@ -2405,9 +2585,13 @@ impl Qwen4ExpGraphExec {
 
         if !propose {
             self.collect_drafts(s, draft, 0, &pending)?;
-            if accepted < gpu_accepted {
+            let needs_deferred = m > 1 && self.has_deferred_gdn(s);
+            if accepted < gpu_accepted || needs_deferred {
                 let s = &*s;
-                if pending.drafted_dflash2 || self.mtp.is_none() {
+                if pending.drafted_dflash2
+                    || self.mtp.is_none()
+                    || (accepted == gpu_accepted && needs_deferred)
+                {
                     self.encode_trunk_rollback_only(ctx, state, s, accepted, m)?
                         .commit()?
                         .wait()?;
@@ -2438,12 +2622,21 @@ impl Qwen4ExpGraphExec {
                     .wait()?;
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                state.deferred_gdn = None;
+            }
             return Ok(Vec::new());
         }
         ensure!(
             accepted == gpu_accepted,
             "the step continues past a row the GPU did not confirm"
         );
+        #[cfg(target_os = "linux")]
+        {
+            state.deferred_gdn = (m > 1 && self.has_deferred_gdn(s))
+                .then_some(DeferredGdnPending { m, keep: accepted + 1 });
+        }
         if chain == 0 {
             self.collect_drafts(s, draft, 0, &pending)?;
             return Ok(Vec::new());
@@ -2462,5 +2655,4 @@ impl Qwen4ExpGraphExec {
         )?;
         self.collect_drafts(s, draft, chain, &pending)
     }
-
 }
