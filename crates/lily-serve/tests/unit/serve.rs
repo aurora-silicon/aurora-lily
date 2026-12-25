@@ -1598,3 +1598,92 @@ fn the_user_turn_opener_follows_the_template() {
     assert_eq!(user_turn_opener(&inkling), [11]);
     assert!(user_turn_opener(&tokenizer(&["<|other|>"])).is_empty());
 }
+
+#[test]
+fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explicit_cli()
+{
+    use dashboard::settings::FlagValue;
+
+    let make_opts = |tokens: usize, flag: Option<FlagValue>| ServeOptions {
+        bind: "127.0.0.1:8000".to_owned(),
+        max_seq: 4096,
+        cache_bytes: None,
+        kv_format: None,
+        cached_states: None,
+        max_sessions: 4,
+        ngram_storage: NgramStorage::Paged,
+        ngram_checkpoint: None,
+        ngram_preload: false,
+        ngram_lock: false,
+        mtp_drafts: None,
+        dflash2: None,
+        loop_sidecar: None,
+        repack_q8: false,
+        repack_q4k: false,
+        lora: None,
+        memory_limit: None,
+        vision: VisionMode::Off,
+        mmproj: None,
+        image_max_pixels: 0,
+        image_min_pixels: 0,
+        disk_cache_dir: None,
+        disk_cache_bytes: 0,
+        disk_cache_ttl_secs: 0,
+        durable_min_tokens: 0,
+        decode_checkpoint_tokens: tokens,
+        checkpoints_per_session: CHECKPOINTS_PER_SESSION,
+        thinking: false,
+        reasoning_effort: None,
+        thinking_controls: api::ThinkingDefaults::default(),
+        thinking_texts: None,
+        queue: 4,
+        max_batch: None,
+        sampling: SamplingOverrides::default(),
+        idle_unload_secs: 0,
+        pin_weights: pin::PinMode::Off,
+        pin_hold_secs: 0,
+        inject_metal_fault: None,
+        flags: flag.into_iter().collect(),
+        stats_db: None,
+        machine_stats: machine::MachineStats::Off,
+        api_key: None,
+    };
+
+    // Disabled when 0.
+    assert_eq!(decode_checkpoint_interval(&make_opts(0, None)), None);
+
+    // Default CLI value (not explicitly given) enables 64-token prefix blocks.
+    let default_flag = FlagValue {
+        name: "decode_checkpoint_tokens".to_owned(),
+        given: None,
+        default: Some("2048".to_owned()),
+    };
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(2048, Some(default_flag))),
+        Some(disk::PREFIX_BLOCK_TOKENS)
+    );
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(2048, None)),
+        Some(disk::PREFIX_BLOCK_TOKENS)
+    );
+
+    // Explicit CLI flag (even if set to 2048 or a custom value) is preserved.
+    let explicit_2048 = FlagValue {
+        name: "decode_checkpoint_tokens".to_owned(),
+        given: Some("2048".to_owned()),
+        default: Some("2048".to_owned()),
+    };
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(2048, Some(explicit_2048))),
+        Some(2048)
+    );
+    let explicit_512 = FlagValue {
+        name: "decode_checkpoint_tokens".to_owned(),
+        given: Some("512".to_owned()),
+        default: Some("2048".to_owned()),
+    };
+    assert_eq!(
+        decode_checkpoint_interval(&make_opts(512, Some(explicit_512))),
+        Some(512)
+    );
+}

@@ -58,6 +58,7 @@ fn busy() -> Facts {
         n: 31_200,
         reused: 9_000,
         agreement: 15_649,
+        divergence: None,
         cut_back: None,
         forked: true,
         from_disk: Some(Duration::from_millis(1_234)),
@@ -842,4 +843,55 @@ fn the_checkpoint_goes_to_the_generation_header_only_when_it_can() {
     assert_eq!(header_checkpoint(100, 6, 40, 95, true), None, "image after");
     assert_eq!(header_checkpoint(6, 6, 0, 0, true), None, "position 0");
     assert_eq!(header_checkpoint(5, 6, 0, 0, true), None, "longer than the prompt");
+}
+
+#[test]
+fn answer_line_logs_canonical_retok_and_tool_call_drift_only_when_classified() {
+    let outcome = Outcome {
+        generated: 32,
+        decode_secs: 1.0,
+        speculation: None,
+        decode_checkpoints: 1,
+        decode_checkpoint_secs: 0.01,
+        cancelled_by: None,
+        cancelled_at: None,
+        batch: None,
+        thinking: None,
+    };
+    let store = store_line(1, 1_000_000_000, 8_000_000_000, None);
+    let base =
+        Facts { n: 400, reused: 320, agreement: 350, cut_back: Some(40), ..plain() };
+    let exact = answer_line(
+        "chatcmpl-1-1",
+        &Facts { divergence: Some(DivergenceKind::ExactPrefix), ..base.clone() },
+        &outcome,
+        "stop",
+        &store,
+        "",
+    );
+    let none = answer_line("chatcmpl-1-1", &base, &outcome, "stop", &store, "");
+    assert_eq!(exact, none, "ExactPrefix must not alter the standard answer line");
+
+    let retok = answer_line(
+        "chatcmpl-1-2",
+        &Facts {
+            divergence: Some(DivergenceKind::RetokenizationDrift),
+            ..base.clone()
+        },
+        &outcome,
+        "stop",
+        &store,
+        "",
+    );
+    assert!(retok.contains(", retokenization drift)"));
+
+    let tool = answer_line(
+        "chatcmpl-1-3",
+        &Facts { divergence: Some(DivergenceKind::ToolCallReformat), ..base },
+        &outcome,
+        "stop",
+        &store,
+        "",
+    );
+    assert!(tool.contains(", tool-call reformat)"));
 }

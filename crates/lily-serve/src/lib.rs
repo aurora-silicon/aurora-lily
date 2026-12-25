@@ -114,6 +114,34 @@ pub use lily::registry::{
     SamplingOverrides, checkpoint_model_type, needs_auto_wire, read_config,
     read_graph_dims, sampling_defaults, sampling_unvalidated,
 };
+/// CLI default of `--decode-checkpoint-tokens` when no explicit value is given.
+const DEFAULT_DECODE_CHECKPOINT_TOKENS: usize = 2048;
+
+/// Resolves the initial decode-checkpoint spacing for a server's
+/// [`SessionStore`].
+///
+/// `0` disables decode checkpoints. An explicit `--decode-checkpoint-tokens`
+/// flag (or non-default programmatic value) is honored verbatim; otherwise
+/// default checkpointing uses 64-token prefix blocks
+/// ([`disk::PREFIX_BLOCK_TOKENS`]) so normal-length assistant turns get
+/// fine-grained re-tokenization resume without increasing steady-state RAM.
+fn decode_checkpoint_interval(options: &ServeOptions) -> Option<usize> {
+    if options.decode_checkpoint_tokens == 0 {
+        return None;
+    }
+    let explicit =
+        match options.flags.iter().find(|f| f.name == "decode_checkpoint_tokens") {
+            Some(flag) => flag.given.is_some(),
+            None => {
+                options.decode_checkpoint_tokens != DEFAULT_DECODE_CHECKPOINT_TOKENS
+            }
+        };
+    if explicit {
+        Some(options.decode_checkpoint_tokens)
+    } else {
+        Some(disk::PREFIX_BLOCK_TOKENS)
+    }
+}
 /// Completed requests `GET /v1/timings` remembers (a ring buffer; a client
 /// polls it right after its request, so a handful of entries is plenty).
 const TIMINGS_LOG_CAPACITY: usize = 32;
@@ -1225,6 +1253,11 @@ impl<M: LanguageModel> Engine<M> {
             options.checkpoints_per_session,
         )
         .with_lineages(board.lineages());
+        if let Ok(markers) =
+            transcript::TurnMarkers::from_tokenizer(generator.tokenizer())
+        {
+            sessions = sessions.with_turn_markers(markers);
+        }
         let max_batch = schedule.max_active;
         if let Some(bytes) = schedule.rr_reserve {
             sessions = sessions.with_acquire_reserve(bytes);
@@ -1282,14 +1315,21 @@ impl<M: LanguageModel> Engine<M> {
                     "session cache: no decode checkpoints (the expert cache budgets one session with {CHECKPOINTS_PER_SESSION} checkpoints)"
                 );
             }
-        } else if options.decode_checkpoint_tokens > 0 {
-            sessions = sessions.with_decode_checkpoints(
-                options.decode_checkpoint_tokens,
-                DECODE_CHECKPOINTS_PER_SESSION,
-            );
+        } else if let Some(interval) = decode_checkpoint_interval(options) {
+            if interval == disk::PREFIX_BLOCK_TOKENS {
+                sessions = sessions
+                    .with_prefix_block_checkpoints(DECODE_CHECKPOINTS_PER_SESSION);
+            } else {
+                sessions = sessions
+                    .with_decode_checkpoints(interval, DECODE_CHECKPOINTS_PER_SESSION);
+            }
             eprintln!(
-                "session cache: decode checkpoints every {} generated tokens, at most {DECODE_CHECKPOINTS_PER_SESSION} per session{}",
-                options.decode_checkpoint_tokens,
+                "session cache: decode checkpoints every {interval} generated tokens{}, at most {DECODE_CHECKPOINTS_PER_SESSION} per session{}",
+                if interval == disk::PREFIX_BLOCK_TOKENS {
+                    " (64-token prefix blocks)"
+                } else {
+                    ""
+                },
                 model
                     .session_bytes(max_seq, 1)
                     .zip(model.session_bytes(max_seq, 0))

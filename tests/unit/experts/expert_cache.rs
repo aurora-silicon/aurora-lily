@@ -14,6 +14,8 @@ fn service() -> Arc<Service> {
     Arc::new(Service {
         requests: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
+        control: Mutex::new(None),
+        has_control: AtomicBool::new(false),
         cancelled: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
         lookups: AtomicU64::new(0),
@@ -347,6 +349,7 @@ fn gguf_ranking_prefers_explicit_then_persisted_then_shipped() {
         checkpoint: &checkpoint,
         usage: None,
         usage_out: Some(saved.clone()),
+        borrow_budget: None,
     };
     let ranking = |n| UsageRanking { layers: 1, experts: 2, counts: vec![vec![n, 0]] };
     assert!(builder.ranking(1, 2).unwrap().is_uniform());
@@ -593,4 +596,128 @@ fn prepare_kv_and_vision_over_budget_fail_without_evicting_borrowed_slots() {
     assert_eq!(policy.n_slots(), slots_before);
     assert_eq!(policy.slot_of(3, 7), Some(27));
     assert_eq!(mgr.pool().borrowed_bytes(), borrowed_before);
+}
+
+#[test]
+fn plan_single_slab_borrow_and_full_lifecycle_respect_slab_bounds() {
+    use super::{
+        BorrowBudget, BorrowControl, BorrowReply, ExpertBorrowManager, LiveUsage, NONE,
+        SlotPolicy, UsageRanking, execute_borrow_control, plan_single_slab_borrow,
+    };
+
+    const MIB: u64 = 1 << 20;
+    let slot_bytes = 2 * MIB;
+    // 4 layers x 8 experts = 32 slices; allocated GPU slab holds 24 slots,
+    // permanent floor min_base = 9 slots, KV reserve = 16 MiB (8 slots),
+    // vision reserve = 6 MiB (3 slots).
+    let budget = BorrowBudget {
+        total_budget_bytes: 128 * MIB,
+        fixed_resident_bytes: 40 * MIB,
+        kv_reserved_bytes: 16 * MIB,
+        vision_reserved_bytes: 6 * MIB,
+        safety_margin_bytes: 4 * MIB,
+    };
+    let init =
+        plan_single_slab_borrow(0, 24, 9, slot_bytes, 0, budget).expect("borrow init");
+    // Borrowable = (16 + 6) / 2 = 11 slots; base_slots = 24 - 11 = 13 >= 9.
+    assert_eq!(init.plan.base_slots, 13);
+    assert_eq!(init.plan.max_total_slots, 24);
+    assert!(init.plan.max_total_slots <= 24, "never exceeds GPU slab capacity");
+
+    let ranking = UsageRanking::uniform(4, 8);
+    let mut policy =
+        SlotPolicy::new(init.plan.base_slots, 4, 8, &ranking, 1.0).expect("policy");
+    let mut usage = LiveUsage::new(&ranking, init.plan.base_slots, 2);
+    let mut mgr = Some(ExpertBorrowManager::new(init.pool, init.plan));
+    let mut table = vec![vec![NONE; 8]; 4];
+
+    // 1. Grow into idle KV + vision headroom -> all 24 slab slots active.
+    let BorrowReply::Delta(d_grow) = execute_borrow_control(
+        BorrowControl::Expand,
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("expand") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_grow.slots_delta, 11);
+    assert_eq!((policy.n_slots(), policy.borrowed_slots()), (24, 11));
+
+    // 2. Simulate decode populating a high borrowed slot (slot 23 -> layer 2, expert 5).
+    policy.assign_borrowed(23, 2, 5, false).expect("assign");
+    table[2][5] = 23;
+
+    // 3. KV growth to 10 MiB reclaims 5 borrowed slots and clears slot 23 in `table`.
+    let BorrowReply::Delta(d_kv) = execute_borrow_control(
+        BorrowControl::PrepareKv { new_kv_active: 10 * MIB, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("kv reclaim") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_kv.slots_delta, -5);
+    assert_eq!(table[2][5], NONE, "reclaimed slot must be cleared in slot table");
+    assert_eq!((policy.n_slots(), policy.borrowed_slots()), (19, 6));
+
+    // 4. Vision pass (6 MiB) reclaims 3 more slots.
+    let BorrowReply::Delta(d_vis) = execute_borrow_control(
+        BorrowControl::PrepareVision { new_vision_active: 6 * MIB, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("vision reclaim") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_vis.slots_delta, -3);
+    assert_eq!((policy.n_slots(), policy.borrowed_slots()), (16, 3));
+
+    // 5. Vision finishes (0 B) + KV drops (0 B) -> re-expands all the way back to 24.
+    let BorrowReply::Delta(d_vis_done) = execute_borrow_control(
+        BorrowControl::PrepareVision { new_vision_active: 0, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("vision release") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_vis_done.slots_delta, 3);
+    let BorrowReply::Delta(d_kv_done) = execute_borrow_control(
+        BorrowControl::PrepareKv { new_kv_active: 0, busy_from: None },
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |l, e| table[l][e] = NONE,
+    )
+    .expect("kv release") else {
+        panic!("expected delta");
+    };
+    assert_eq!(d_kv_done.slots_delta, 5);
+    assert_eq!((policy.n_slots(), policy.borrowed_slots()), (24, 11));
+
+    let BorrowReply::Stats(Some(stats)) = execute_borrow_control(
+        BorrowControl::Stats,
+        mgr.as_mut(),
+        &mut policy,
+        &mut usage,
+        |_, _| {},
+    )
+    .expect("stats") else {
+        panic!("expected stats");
+    };
+    assert_eq!(stats.base_slots, 13);
+    assert_eq!(stats.active_slots, 24);
+    assert_eq!(stats.reclaims, 2);
+    assert_eq!(stats.evicted_experts, 1);
+
+    // Slab smaller than or equal to min_base disables borrowing safely.
+    assert!(plan_single_slab_borrow(0, 9, 9, slot_bytes, 0, budget).is_none());
 }

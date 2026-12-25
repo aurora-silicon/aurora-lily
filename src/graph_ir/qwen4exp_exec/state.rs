@@ -475,6 +475,16 @@ impl Qwen4ExpGraphState {
             return Ok(());
         }
         let capacity = round_capacity(tokens)?.min(self.max_capacity);
+        // On low-RAM streaming loads with an active ExpertBorrowManager,
+        // deterministically reclaim any conflicting borrowed expert slots
+        // BEFORE allocating the grown KV buffers. Resident loads pay zero cost
+        // (`has_active_borrow()` is false and never reached on steady-state
+        // decode steps where `tokens <= self.capacity`).
+        if crate::experts::expert_cache::has_active_borrow() {
+            crate::experts::expert_cache::prepare_active_kv_bytes(
+                self.cache_bytes(capacity) as u64,
+            )?;
+        }
         let mut layers = std::mem::take(&mut self.layers);
         for lstate in &mut layers {
             self.grow_attn(ctx, lstate, capacity)?;
@@ -857,6 +867,14 @@ impl Qwen4ExpGraphState {
 }
 
 // --- scratch structs -------------------------------------------------------
+
+impl Drop for Qwen4ExpGraphState {
+    fn drop(&mut self) {
+        if crate::experts::expert_cache::has_active_borrow() {
+            let _ = crate::experts::expert_cache::prepare_active_kv_bytes(0);
+        }
+    }
+}
 
 pub(super) struct QsaScratch {
     pub(super) scores: Tensor,
@@ -1804,7 +1822,7 @@ impl Qwen4ExpGraphScratch {
         capacity: usize,
     ) -> Result<Self> {
         let cfg = &exec.cfg;
-        let capacity = capacity.max(1).min(MAX_SEQ);
+        let capacity = capacity.clamp(1, MAX_SEQ);
         let splits =
             sdpa_split64_scratch_splits(capacity.min(cfg.indexer.dense_limit()));
         let h = cfg.hidden_size;

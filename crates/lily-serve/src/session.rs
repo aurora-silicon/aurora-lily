@@ -1115,11 +1115,21 @@ impl<M: LanguageModel> SessionStore<M> {
         self
     }
 
+    /// Initial token spacing between decode checkpoints (`0` when disabled).
+    pub fn decode_interval(&self) -> usize {
+        self.decode_interval
+    }
+
     /// Attaches chat-template [`TurnMarkers`] so [`Self::acquire`] classifies
     /// assistant-boundary re-tokenization drift against the matched lineage.
     pub fn with_turn_markers(mut self, markers: TurnMarkers) -> Self {
         self.turn_markers = Some(markers);
         self
+    }
+
+    /// Configured chat-template [`TurnMarkers`], if any.
+    pub fn turn_markers(&self) -> Option<&TurnMarkers> {
+        self.turn_markers.as_ref()
     }
 
     /// The decode checkpoints of a generation whose prefill ended with a
@@ -1261,6 +1271,30 @@ impl<M: LanguageModel> SessionStore<M> {
         )
     }
 
+    /// Like [`Self::acquire`], supplying a token decoder closure invoked only
+    /// when `turn_markers` are configured and the prompt diverges inside a
+    /// cached assistant turn (never called on exact prefix hits).
+    pub fn acquire_with_decoder(
+        &mut self,
+        ctx: &MetalContext,
+        model: &M,
+        prompt: &[u32],
+        images: &[CachedImage],
+        cache_key: Option<&str>,
+        decode: TokenDecoder<'_>,
+    ) -> Result<Acquired<M>> {
+        let markers = self.turn_markers.clone();
+        self.acquire_with_retokenization(
+            ctx,
+            model,
+            prompt,
+            images,
+            cache_key,
+            markers.as_ref(),
+            Some(decode),
+        )
+    }
+
     /// Like [`Self::acquire`], additionally running exact-invariant
     /// assistant-boundary and canonicalized re-tokenization analysis when
     /// `markers` (and optionally `decode`) are supplied.
@@ -1286,22 +1320,10 @@ impl<M: LanguageModel> SessionStore<M> {
         if let Some(disk) = self.disk.as_mut() {
             disk.expire();
         }
-        let (agreement, divergent_tail) = agreement(
-            prompt,
-            images,
-            self.entries
-                .iter()
-                .chain(self.parked())
-                .map(|s| (s.tokens.as_slice(), s.images.as_slice()))
-                .chain(self.disk.iter().flat_map(|d| {
-                    d.entries()
-                        .iter()
-                        .map(|e| (e.tokens.as_slice(), e.images.as_slice()))
-                })),
-        );
-        let divergence = markers.and_then(|m| {
+        let (agreement, divergent_tail, divergence) = {
             let cap = prompt.len().saturating_sub(1);
-            let best_tokens = self
+            let mut best: Option<(usize, &[u32])> = None;
+            for (toks, imgs) in self
                 .entries
                 .iter()
                 .chain(self.parked())
@@ -1311,24 +1333,38 @@ impl<M: LanguageModel> SessionStore<M> {
                         .iter()
                         .map(|e| (e.tokens.as_slice(), e.images.as_slice()))
                 }))
-                .max_by_key(|&(toks, imgs)| {
-                    shared_prefix(toks, imgs, prompt, images).min(cap)
-                })
-                .map(|(toks, _)| toks)?;
-            let mut div = classify_prefix_divergence(best_tokens, prompt, m, decode);
-            // Images can cap the shared prefix earlier than raw tokens; when
-            // that happens before `cap`, the divergence is an image mismatch
-            // rather than a text/assistant-turn drift.
-            if div.exact_lcp > agreement {
-                div.exact_lcp = agreement;
-                div.safe_resume_limit = agreement.min(cap);
-                if agreement < cap {
-                    div.kind = DivergenceKind::SemanticMismatch;
-                    div.enclosing_turn = None;
+            {
+                let lcp = shared_prefix(toks, imgs, prompt, images).min(cap);
+                if best.is_none_or(|(b, _)| lcp > b) {
+                    best = Some((lcp, toks));
                 }
             }
-            Some(div)
-        });
+            let (agreement, divergent_tail, best_tokens) = match best {
+                Some((lcp, toks)) if lcp > 0 => (
+                    lcp,
+                    toks[lcp..toks.len().min(lcp + DIVERGENT_TAIL_TOKENS)].to_vec(),
+                    Some(toks),
+                ),
+                Some((_, toks)) => (0, Vec::new(), Some(toks)),
+                None => (0, Vec::new(), None),
+            };
+            let divergence = markers.zip(best_tokens).map(|(m, best_toks)| {
+                let mut div = classify_prefix_divergence(best_toks, prompt, m, decode);
+                // Images can cap the shared prefix earlier than raw tokens; when
+                // that happens before `cap`, the divergence is an image mismatch
+                // rather than a text/assistant-turn drift.
+                if div.exact_lcp > agreement {
+                    div.exact_lcp = agreement;
+                    div.safe_resume_limit = agreement.min(cap);
+                    if agreement < cap {
+                        div.kind = DivergenceKind::SemanticMismatch;
+                        div.enclosing_turn = None;
+                    }
+                }
+                div
+            });
+            (agreement, divergent_tail, divergence)
+        };
         let mut acquired =
             self.acquire_resumable(ctx, model, prompt, images, cache_key)?;
         // A session taken as is or cut back grows from here: what stays
