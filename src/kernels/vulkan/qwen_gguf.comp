@@ -326,6 +326,58 @@ float qg_dot_q5k_stream(uint64_t b, uint pg, uint h, uint64_t xi) {
 }
 #endif
 
+#if defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_q6_k_m2) || \
+    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_q6_k_m4) || \
+    defined(KERNEL_qg_moe_gate_up_q6_k) || defined(KERNEL_qg_moe_gate_up2_q6_k) || \
+    defined(KERNEL_qg_moe_down_q6_k) || defined(KERNEL_qg_moe_down2_q6_k)
+#define QG_STREAM_Q6_K 1
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgQ6U16x4 { u16vec4 v[]; };
+
+// Streaming Q6_K 32-value task dot product: avoids materializing `float w[32]`
+// and hoists the two 16-element scales `s0`/`s1` out of the inner FMA loop
+// (2 scale multiplies instead of 32). Zero Float16/Int8/BFloat16 capabilities.
+float qg_dot_q6k_task(uint64_t row, uint t, in vec4 xv[8]) {
+    const uint64_t b = row + uint64_t(t >> 3u) * 210u;
+    const uint n = (t >> 2u) & 1u, q = t & 3u;
+    const float d = glm53_h2f(uint(U16(b).v[104]));
+    const uint sw = uint(U16(b + 192u).v[4u * n + q]);
+    GLM53_PRECISE_MUL(s0, d, float(int(sw << 24) >> 24));
+    GLM53_PRECISE_MUL(s1, d, float(int(sw << 16) >> 24));
+    const uint64_t ql = b + 64u * n + 32u * (q & 1u);
+    const uint64_t qh = b + 128u + 32u * n;
+    const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const u16vec4 lv = QgQ6U16x4(ql).v[g];
+        const u16vec4 hv = QgQ6U16x4(qh).v[g];
+        const uint p0 = ((pack32(lv.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hv.xy) >> hshift) & 0x03030303u) << 4u);
+        const uint p1 = ((pack32(lv.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hv.zw) >> hshift) & 0x03030303u) << 4u);
+        const vec4 wl = vec4(
+            float(int(p0 & 0x3fu) - 32),
+            float(int((p0 >> 8u) & 0x3fu) - 32),
+            float(int((p0 >> 16u) & 0x3fu) - 32),
+            float(int((p0 >> 24u) & 0x3fu) - 32)
+        );
+        const vec4 wh = vec4(
+            float(int(p1 & 0x3fu) - 32),
+            float(int((p1 >> 8u) & 0x3fu) - 32),
+            float(int((p1 >> 16u) & 0x3fu) - 32),
+            float(int((p1 >> 24u) & 0x3fu) - 32)
+        );
+        if (g < 2u) {
+            a0 = fma(wl, xv[2u * g], a0);
+            a0 = fma(wh, xv[2u * g + 1u], a0);
+        } else {
+            a1 = fma(wl, xv[2u * g], a1);
+            a1 = fma(wh, xv[2u * g + 1u], a1);
+        }
+    }
+    const float sum0 = (a0.x + a0.y) + (a0.z + a0.w);
+    const float sum1 = (a1.x + a1.y) + (a1.z + a1.w);
+    return fma(s1, sum1, s0 * sum0);
+}
+#endif
+
 // Round to bfloat16 and widen back to f32 without using bfloat16_t.
 float qg_round_bf16(float f) { return bf16_value(bf16_bits(f)); }
 
@@ -561,6 +613,72 @@ void main() {
         if (m > 1u) { qg_load_x(X + xs, t, xv); acc1 += d * qg_dot32(w, xv); }
         if (m > 2u) { qg_load_x(X + 2u * xs, t, xv); acc2 += d * qg_dot32(w, xv); }
         if (m > 3u) { qg_load_x(X + 3u * xs, t, xv); acc3 += d * qg_dot32(w, xv); }
+#elif defined(KERNEL_qg_gemv_q6_k_m1) || defined(KERNEL_qg_gemv_q6_k_m2) || \
+    defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_q6_k_m4)
+        // Streaming Q6_K: decode each 32-value task once and reuse across m=1..4
+        // activation rows with zero `float w[32]` array and 2 scale multiplies.
+        const uint64_t b = row + uint64_t(t >> 3u) * 210u;
+        const uint nh = (t >> 2u) & 1u, q = t & 3u;
+        const float d = glm53_h2f(uint(U16(b).v[104]));
+        const uint sw = uint(U16(b + 192u).v[4u * nh + q]);
+        GLM53_PRECISE_MUL(s0, d, float(int(sw << 24) >> 24));
+        GLM53_PRECISE_MUL(s1, d, float(int(sw << 16) >> 24));
+        const uint64_t ql = b + 64u * nh + 32u * (q & 1u);
+        const uint64_t qh = b + 128u + 32u * nh;
+        const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
+        vec4 a0_0 = vec4(0.0), a1_0 = vec4(0.0);
+        vec4 a0_1 = vec4(0.0), a1_1 = vec4(0.0);
+        vec4 a0_2 = vec4(0.0), a1_2 = vec4(0.0);
+        vec4 a0_3 = vec4(0.0), a1_3 = vec4(0.0);
+        const uint64_t xt = X + uint64_t(t) * 64u;
+        [[unroll]] for (uint g = 0u; g < 4u; g++) {
+            const u16vec4 lv = QgQ6U16x4(ql).v[g];
+            const u16vec4 hv = QgQ6U16x4(qh).v[g];
+            const uint p0 = ((pack32(lv.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hv.xy) >> hshift) & 0x03030303u) << 4u);
+            const uint p1 = ((pack32(lv.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hv.zw) >> hshift) & 0x03030303u) << 4u);
+            const vec4 wl = vec4(
+                float(int(p0 & 0x3fu) - 32),
+                float(int((p0 >> 8u) & 0x3fu) - 32),
+                float(int((p0 >> 16u) & 0x3fu) - 32),
+                float(int((p0 >> 24u) & 0x3fu) - 32)
+            );
+            const vec4 wh = vec4(
+                float(int(p1 & 0x3fu) - 32),
+                float(int((p1 >> 8u) & 0x3fu) - 32),
+                float(int((p1 >> 16u) & 0x3fu) - 32),
+                float(int((p1 >> 24u) & 0x3fu) - 32)
+            );
+            const uvec4 v0 = U32x4(xt + 16u * g).v[0];
+            const vec4 x0l = vec4(uintBitsToFloat(v0.x << 16u), uintBitsToFloat(v0.x & 0xffff0000u), uintBitsToFloat(v0.y << 16u), uintBitsToFloat(v0.y & 0xffff0000u));
+            const vec4 x0h = vec4(uintBitsToFloat(v0.z << 16u), uintBitsToFloat(v0.z & 0xffff0000u), uintBitsToFloat(v0.w << 16u), uintBitsToFloat(v0.w & 0xffff0000u));
+            if (g < 2u) { a0_0 = fma(wl, x0l, a0_0); a0_0 = fma(wh, x0h, a0_0); }
+            else { a1_0 = fma(wl, x0l, a1_0); a1_0 = fma(wh, x0h, a1_0); }
+            if (m > 1u) {
+                const uvec4 v1 = U32x4(xt + xs + 16u * g).v[0];
+                const vec4 x1l = vec4(uintBitsToFloat(v1.x << 16u), uintBitsToFloat(v1.x & 0xffff0000u), uintBitsToFloat(v1.y << 16u), uintBitsToFloat(v1.y & 0xffff0000u));
+                const vec4 x1h = vec4(uintBitsToFloat(v1.z << 16u), uintBitsToFloat(v1.z & 0xffff0000u), uintBitsToFloat(v1.w << 16u), uintBitsToFloat(v1.w & 0xffff0000u));
+                if (g < 2u) { a0_1 = fma(wl, x1l, a0_1); a0_1 = fma(wh, x1h, a0_1); }
+                else { a1_1 = fma(wl, x1l, a1_1); a1_1 = fma(wh, x1h, a1_1); }
+            }
+            if (m > 2u) {
+                const uvec4 v2 = U32x4(xt + 2u * xs + 16u * g).v[0];
+                const vec4 x2l = vec4(uintBitsToFloat(v2.x << 16u), uintBitsToFloat(v2.x & 0xffff0000u), uintBitsToFloat(v2.y << 16u), uintBitsToFloat(v2.y & 0xffff0000u));
+                const vec4 x2h = vec4(uintBitsToFloat(v2.z << 16u), uintBitsToFloat(v2.z & 0xffff0000u), uintBitsToFloat(v2.w << 16u), uintBitsToFloat(v2.w & 0xffff0000u));
+                if (g < 2u) { a0_2 = fma(wl, x2l, a0_2); a0_2 = fma(wh, x2h, a0_2); }
+                else { a1_2 = fma(wl, x2l, a1_2); a1_2 = fma(wh, x2h, a1_2); }
+            }
+            if (m > 3u) {
+                const uvec4 v3 = U32x4(xt + 3u * xs + 16u * g).v[0];
+                const vec4 x3l = vec4(uintBitsToFloat(v3.x << 16u), uintBitsToFloat(v3.x & 0xffff0000u), uintBitsToFloat(v3.y << 16u), uintBitsToFloat(v3.y & 0xffff0000u));
+                const vec4 x3h = vec4(uintBitsToFloat(v3.z << 16u), uintBitsToFloat(v3.z & 0xffff0000u), uintBitsToFloat(v3.w << 16u), uintBitsToFloat(v3.w & 0xffff0000u));
+                if (g < 2u) { a0_3 = fma(wl, x3l, a0_3); a0_3 = fma(wh, x3h, a0_3); }
+                else { a1_3 = fma(wl, x3l, a1_3); a1_3 = fma(wh, x3h, a1_3); }
+            }
+        }
+        acc0 += fma(s1, (a1_0.x + a1_0.y) + (a1_0.z + a1_0.w), s0 * ((a0_0.x + a0_0.y) + (a0_0.z + a0_0.w)));
+        if (m > 1u) acc1 += fma(s1, (a1_1.x + a1_1.y) + (a1_1.z + a1_1.w), s0 * ((a0_1.x + a0_1.y) + (a0_1.z + a0_1.w)));
+        if (m > 2u) acc2 += fma(s1, (a1_2.x + a1_2.y) + (a1_2.z + a1_2.w), s0 * ((a0_2.x + a0_2.y) + (a0_2.z + a0_2.w)));
+        if (m > 3u) acc3 += fma(s1, (a1_3.x + a1_3.y) + (a1_3.z + a1_3.w), s0 * ((a0_3.x + a0_3.y) + (a0_3.z + a0_3.w)));
 #else
         qg_decode(QG_TYPE, row, t, w);
         qg_load_x(X, t, xv);
@@ -884,6 +1002,9 @@ void main() {
 #elif defined(QG_GU_DOT_IQ4_NL)
         ag += qg_dot_iq4_nl(gate, t, xv);
         au += qg_dot_iq4_nl(up, t, xv);
+#elif defined(KERNEL_qg_moe_gate_up_q6_k)
+        ag += qg_dot_q6k_task(gate, t, xv);
+        au += qg_dot_q6k_task(up, t, xv);
 #else
         float w[32];
         glm53_decode(QG_GU_TYPE, gate, t, w);
@@ -1006,6 +1127,9 @@ void main() {
 #elif defined(QG_GU2_DOT_IQ4_NL)
         ag += qg_dot_iq4_nl(gate, t, xv);
         au += qg_dot_iq4_nl(up, t, xv);
+#elif defined(KERNEL_qg_moe_gate_up2_q6_k)
+        ag += qg_dot_q6k_task(gate, t, xv);
+        au += qg_dot_q6k_task(up, t, xv);
 #else
         float w[32];
         glm53_decode(QG_GU2_TYPE, gate, t, w);
@@ -1430,6 +1554,8 @@ void main() {
         const float acc = qg_dot_iq4_xs(row, t, xv);
 #elif defined(QG_DOWN2_DOT_IQ4_NL)
         const float acc = qg_dot_iq4_nl(row, t, xv);
+#elif defined(KERNEL_qg_moe_down2_q6_k)
+        const float acc = qg_dot_q6k_task(row, t, xv);
 #else
         float w[32];
         qg_decode(QG_DOWN2_TYPE, row, t, w);
@@ -1534,6 +1660,8 @@ void main() {
             acc += qg_dot_iq4_xs(row, t, xv);
 #elif defined(QG_DOWN_DOT_IQ4_NL)
             acc += qg_dot_iq4_nl(row, t, xv);
+#elif defined(KERNEL_qg_moe_down_q6_k)
+            acc += qg_dot_q6k_task(row, t, xv);
 #else
             float w[32];
             qg_decode(QG_DOWN_TYPE, row, t, w);

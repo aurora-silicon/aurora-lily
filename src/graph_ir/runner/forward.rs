@@ -1246,7 +1246,46 @@ impl LoadedGraph {
                                     || sliding_window
                                         .is_some_and(|w| run.pos + run.len > w);
                                 if need_masked_sdpa {
-                                    if is_q4 {
+                                    #[cfg(target_os = "linux")]
+                                    let use_row_own_swa = !ctx.matrix_units()
+                                        && *head_dim <= 256
+                                        && if is_q4 {
+                                            head_dim
+                                                .is_multiple_of(attention::KV_Q4_GROUP)
+                                        } else {
+                                            head_dim.is_multiple_of(4)
+                                        };
+                                    #[cfg(not(target_os = "linux"))]
+                                    let use_row_own_swa = false;
+                                    if use_row_own_swa {
+                                        if is_q4 {
+                                            crate::kernels::vision::sdpa_swa_non_nax_q4(
+                                                ctx,
+                                                p,
+                                                &q_v,
+                                                kv_k,
+                                                kv_v,
+                                                &out_v,
+                                                run.pos,
+                                                *scale,
+                                                *sliding_window,
+                                                *logit_softcap,
+                                            )?;
+                                        } else {
+                                            crate::kernels::vision::sdpa_swa_non_nax_bf16(
+                                                ctx,
+                                                p,
+                                                &q_v,
+                                                kv_k,
+                                                kv_v,
+                                                &out_v,
+                                                run.pos,
+                                                *scale,
+                                                *sliding_window,
+                                                *logit_softcap,
+                                            )?;
+                                        }
+                                    } else if is_q4 {
                                         attention::sdpa_masked_q4(
                                             ctx,
                                             p,
@@ -2129,6 +2168,18 @@ pub(super) fn qweight_route(
         && q.cols > 0
         && q.row_bytes == q.cols * 2
     {
+        // On non-matrix-unit GPUs without BF16 8x8 matrix ops (M1/M2 G13/G14),
+        // route multi-row BF16 prompt projections through the FP16-operand
+        // tiled `qg_sgemm_bf16` kernel (2x FP16 FMA throughput with automatic
+        // exact-FP32 overflow/subnormal fallback) instead of FP32 scalar GEMM.
+        #[cfg(target_os = "linux")]
+        if !ctx.matrix_units()
+            && !ctx.matrix8_bf16()
+            && m > qwen_gguf::GEMV_MAX_ROWS_CMAT
+            && q.cols.is_multiple_of(32)
+        {
+            return Some(GgufRoute::Sgemm);
+        }
         return Some(GgufRoute::Bf16Gemm);
     }
     if ctx.matrix_units() && m > qwen_gguf::GEMV_MAX_ROWS_CMAT {
@@ -2370,7 +2421,9 @@ fn dispatch_linear_host(
             }
         }
         if let Some(ref lora) = q.lora {
-            crate::lora::apply_lora_host(lora, &x_f, &mut y_f, m, k, row_off, total_out)?;
+            crate::lora::apply_lora_host(
+                lora, &x_f, &mut y_f, m, k, row_off, total_out,
+            )?;
         }
         row_off += q.rows;
     }

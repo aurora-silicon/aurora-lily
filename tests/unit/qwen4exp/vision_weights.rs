@@ -1,6 +1,7 @@
-//! Vision tower loading: a tiny synthetic checkpoint checks the shape
-//! contract and the conv flattening; the four-layer conversion with the
-//! tower (`LILY_MODEL_DIR_FLASH`) checks the real tensors.
+//! Vision tower loading: synthetic BF16 and MLX affine-quantized checkpoints
+//! verify the shape contract, conv flattening, prefix auto-detection, and
+//! affine weight dequantization; the four-layer conversion with the tower
+//! (`LILY_MODEL_DIR_FLASH`) checks the real tensors.
 
 use std::io::Write as _;
 
@@ -75,6 +76,27 @@ fn tower_shapes(v: &VisionConfig) -> Vec<(String, Vec<usize>)> {
     out
 }
 
+/// Packs a `[rows, in_f]` table of integer codes (`bits` wide) into LSB-first
+/// `u32` words matching MLX's packed affine layout.
+fn pack_affine_u32(codes: &[u32], rows: usize, in_f: usize, bits: usize) -> Vec<u32> {
+    let packed_cols = (in_f * bits) / 32;
+    let mask = (1u32 << bits) - 1;
+    let mut out = vec![0u32; rows * packed_cols];
+    for r in 0..rows {
+        for c in 0..in_f {
+            let q = codes[r * in_f + c] & mask;
+            let bit_pos = c * bits;
+            let w_idx = bit_pos / 32;
+            let bit_off = bit_pos % 32;
+            out[r * packed_cols + w_idx] |= q << bit_off;
+            if bit_off + bits > 32 {
+                out[r * packed_cols + w_idx + 1] |= q >> (32 - bit_off);
+            }
+        }
+    }
+    out
+}
+
 /// Writes a one-shard checkpoint holding `tensors` (bf16 values `i * 0.5`
 /// in element order) and returns its directory.
 fn write_checkpoint(tag: &str, tensors: &[(String, Vec<usize>)]) -> std::path::PathBuf {
@@ -115,6 +137,127 @@ fn write_checkpoint(tag: &str, tensors: &[(String, Vec<usize>)]) -> std::path::P
     dir
 }
 
+/// Writes a synthetic MLX affine-quantized vision checkpoint under `prefix`
+/// with linear weights packed at `bits` and `group_size`.
+fn write_affine_checkpoint(
+    tag: &str,
+    prefix: &str,
+    v: &VisionConfig,
+    bits: usize,
+    group_size: usize,
+) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!("lily-vision-affine-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut weight_map = serde_json::Map::new();
+
+    let mut push_tensor =
+        |full: String, dtype: &str, shape: Vec<usize>, bytes: &[u8]| {
+            header.insert(
+                full.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [data.len(), data.len() + bytes.len()],
+                }),
+            );
+            data.extend_from_slice(bytes);
+            weight_map.insert(full, "vision-00001-of-00001.safetensors".into());
+        };
+
+    type PushFn<'a> = &'a mut dyn FnMut(String, &str, Vec<usize>, &[u8]);
+    let push_bf16 = |push: PushFn<'_>, name: &str, shape: Vec<usize>| {
+        let numel: usize = shape.iter().product();
+        let bytes: Vec<u8> = (0..numel)
+            .flat_map(|i| bf16::from_f32((i % 7) as f32 * 0.25 - 0.5).to_le_bytes())
+            .collect();
+        push(format!("{prefix}{name}"), "BF16", shape, &bytes);
+    };
+
+    let push_affine = |push: PushFn<'_>, base: &str, out_f: usize, in_f: usize| {
+        let max_code = (1u32 << bits) - 1;
+        let codes: Vec<u32> =
+            (0..out_f * in_f).map(|i| (i as u32 * 5 + 3) % (max_code + 1)).collect();
+        let packed = pack_affine_u32(&codes, out_f, in_f, bits);
+        let packed_cols = (in_f * bits) / 32;
+        let groups = in_f / group_size;
+        let scales: Vec<u8> = (0..out_f * groups)
+            .flat_map(|i| bf16::from_f32(0.125 + (i % 4) as f32 * 0.0625).to_le_bytes())
+            .collect();
+        let biases: Vec<u8> = (0..out_f * groups)
+            .flat_map(|i| bf16::from_f32(-0.5 + (i % 3) as f32 * 0.25).to_le_bytes())
+            .collect();
+        push(
+            format!("{prefix}{base}.weight"),
+            "U32",
+            vec![out_f, packed_cols],
+            bytemuck::cast_slice(&packed),
+        );
+        push(format!("{prefix}{base}.scales"), "BF16", vec![out_f, groups], &scales);
+        push(format!("{prefix}{base}.biases"), "BF16", vec![out_f, groups], &biases);
+    };
+
+    let h = v.hidden_size;
+    let m = v.merge_dim();
+    push_bf16(
+        &mut push_tensor,
+        "patch_embed.proj.weight",
+        vec![h, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size],
+    );
+    push_bf16(&mut push_tensor, "patch_embed.proj.bias", vec![h]);
+    push_bf16(&mut push_tensor, "pos_embed.weight", vec![v.num_position_embeddings, h]);
+    for i in 0..v.depth {
+        let p = format!("blocks.{i}.");
+        push_bf16(&mut push_tensor, &format!("{p}norm1.weight"), vec![h]);
+        push_bf16(&mut push_tensor, &format!("{p}norm1.bias"), vec![h]);
+        push_affine(&mut push_tensor, &format!("{p}attn.qkv"), 3 * h, h);
+        push_bf16(&mut push_tensor, &format!("{p}attn.qkv.bias"), vec![3 * h]);
+        push_affine(&mut push_tensor, &format!("{p}attn.proj"), h, h);
+        push_bf16(&mut push_tensor, &format!("{p}attn.proj.bias"), vec![h]);
+        push_bf16(&mut push_tensor, &format!("{p}norm2.weight"), vec![h]);
+        push_bf16(&mut push_tensor, &format!("{p}norm2.bias"), vec![h]);
+        push_affine(
+            &mut push_tensor,
+            &format!("{p}mlp.linear_fc1"),
+            v.intermediate_size,
+            h,
+        );
+        push_bf16(
+            &mut push_tensor,
+            &format!("{p}mlp.linear_fc1.bias"),
+            vec![v.intermediate_size],
+        );
+        push_affine(
+            &mut push_tensor,
+            &format!("{p}mlp.linear_fc2"),
+            h,
+            v.intermediate_size,
+        );
+        push_bf16(&mut push_tensor, &format!("{p}mlp.linear_fc2.bias"), vec![h]);
+    }
+    push_bf16(&mut push_tensor, "merger.norm.weight", vec![h]);
+    push_bf16(&mut push_tensor, "merger.norm.bias", vec![h]);
+    push_affine(&mut push_tensor, "merger.linear_fc1", m, m);
+    push_bf16(&mut push_tensor, "merger.linear_fc1.bias", vec![m]);
+    push_affine(&mut push_tensor, "merger.linear_fc2", v.out_hidden_size, m);
+    push_bf16(&mut push_tensor, "merger.linear_fc2.bias", vec![v.out_hidden_size]);
+
+    let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut f = std::fs::File::create(dir.join("vision-00001-of-00001.safetensors"))
+        .expect("shard");
+    f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(&header).unwrap();
+    f.write_all(&data).unwrap();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+    )
+    .expect("index");
+    dir
+}
+
 fn loader<'a>(ctx: &'a MetalContext, dir: &std::path::Path) -> Loader<'a> {
     Loader::new(
         ctx,
@@ -137,15 +280,16 @@ fn a_synthetic_tower_loads_with_every_shape_checked() {
     // Nothing under the prefix is left unread.
     l.finish().expect("every tensor consumed");
 
+    assert!(!w.has_quantized_weights());
     assert_eq!(w.blocks.len(), v.depth);
     assert_eq!(w.patch_proj_w.shape(), &[v.hidden_size, v.patch_dim()]);
     assert_eq!(w.patch_proj_b.shape(), &[v.hidden_size]);
     assert_eq!(w.pos_embed.shape(), &[v.num_position_embeddings, v.hidden_size]);
-    assert_eq!(w.blocks[1].qkv_w.shape(), &[3 * v.hidden_size, v.hidden_size]);
-    assert_eq!(w.blocks[1].fc1_w.shape(), &[v.intermediate_size, v.hidden_size]);
-    assert_eq!(w.blocks[1].fc2_w.shape(), &[v.hidden_size, v.intermediate_size]);
-    assert_eq!(w.merger_fc1_w.shape(), &[v.merge_dim(), v.merge_dim()]);
-    assert_eq!(w.merger_fc2_w.shape(), &[v.out_hidden_size, v.merge_dim()]);
+    assert_eq!(w.blocks[1].qkv_w.shape(), [3 * v.hidden_size, v.hidden_size]);
+    assert_eq!(w.blocks[1].fc1_w.shape(), [v.intermediate_size, v.hidden_size]);
+    assert_eq!(w.blocks[1].fc2_w.shape(), [v.hidden_size, v.intermediate_size]);
+    assert_eq!(w.merger_fc1_w.shape(), [v.merge_dim(), v.merge_dim()]);
+    assert_eq!(w.merger_fc2_w.shape(), [v.out_hidden_size, v.merge_dim()]);
     assert_eq!(w.merger_fc2_b.shape(), &[v.out_hidden_size]);
     let total: usize =
         shapes.iter().map(|(_, s)| 2 * s.iter().product::<usize>()).sum();
@@ -161,6 +305,56 @@ fn a_synthetic_tower_loads_with_every_shape_checked() {
         assert_eq!(flat[o * v.patch_dim() + col], src as f32 * 0.5);
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn affine_quantized_mlx_vision_tower_loads_for_4bit_and_6bit_and_omlx_prefix() {
+    let ctx = MetalContext::new().expect("metal");
+    // Use hidden_size = 16 so 6-bit (elem_align = 16) and 4-bit (elem_align = 8)
+    // both pack cleanly into U32 words.
+    let mut v = tiny_config();
+    v.hidden_size = 16;
+    v.intermediate_size = 32;
+    v.out_hidden_size = 32;
+
+    for (tag, prefix, bits, gs) in [
+        ("q4-visual", VISION_PREFIX, 4usize, 8usize),
+        ("q6-omlx", OMLX_VISION_PREFIX, 6usize, 16usize),
+        ("q8-visual", VISION_PREFIX, 8usize, 8usize),
+    ] {
+        let dir = write_affine_checkpoint(tag, prefix, &v, bits, gs);
+        let l = loader(&ctx, &dir);
+        let w = load(&l, &v).expect("affine tower loads");
+        l.finish().expect("every affine tensor consumed");
+        assert!(w.has_quantized_weights());
+        assert_eq!(w.blocks[0].qkv_w.shape(), [3 * v.hidden_size, v.hidden_size]);
+        let qw = w.blocks[0].qkv_w.affine().expect("qkv is affine");
+        assert_eq!(qw.bits, bits);
+        assert_eq!(qw.group_size, gs);
+        assert_eq!(w.merger_fc1_w.shape(), [v.merge_dim(), v.merge_dim()]);
+        assert_eq!(w.merger_fc2_w.shape(), [v.out_hidden_size, v.merge_dim()]);
+
+        // Verify host dequant matches packed formula.
+        let deq = w.blocks[0].qkv_w.to_f32().expect("deq");
+        let max_code = (1u32 << bits) - 1;
+        let groups = v.hidden_size / gs;
+        for r in 0..(3 * v.hidden_size) {
+            for c in 0..v.hidden_size {
+                let idx = r * v.hidden_size + c;
+                let code = ((idx as u32 * 5 + 3) % (max_code + 1)) as f32;
+                let g = r * groups + c / gs;
+                let sc = bf16::from_f32(0.125 + (g % 4) as f32 * 0.0625).to_f32();
+                let bi = bf16::from_f32(-0.5 + (g % 3) as f32 * 0.25).to_f32();
+                let want = code.mul_add(sc, bi);
+                assert!(
+                    (deq[idx] - want).abs() < 1e-6,
+                    "{tag} mismatch at [{r},{c}]: got {} want {want}",
+                    deq[idx]
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[test]
@@ -221,7 +415,7 @@ fn the_four_layer_checkpoint_tower_matches_the_source() {
         assert_eq!(meta.dtype, crate::safetensors::SafetensorsDType::BF16, "{full}");
     }
     assert_eq!(w.patch_proj_w.shape(), &[1152, 1536]);
-    assert_eq!(w.merger_fc2_w.shape(), &[2560, 4608]);
+    assert_eq!(w.merger_fc2_w.shape(), [2560, 4608]);
 
     // The flattened conv weight is the checkpoint's bytes unchanged.
     let raw = l

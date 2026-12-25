@@ -9,10 +9,11 @@
 use std::rc::Rc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use half::bf16;
 
 use crate::embeddinggemma2::audio::{AudioScratch, DEFAULT_AUDIO_MAX_FRAMES};
-use crate::embeddinggemma2::media::{AudioMelChunk, VisionInput as EmbeddingVisionInput};
+use crate::embeddinggemma2::media::{
+    AudioMelChunk, VisionInput as EmbeddingVisionInput,
+};
 use crate::embeddinggemma2::multimodal::MmProj;
 use crate::embeddinggemma2::vision::{MAX_VISION_PATCHES, VisionScratch};
 use crate::engine::VisionTower;
@@ -20,23 +21,16 @@ use crate::engine::media::{ImageEmbeds, MediaPayload, MediaSpan, PreparedMedia};
 use crate::glimmer::vision::GlimmerVision;
 use crate::inkling2::vision::Inkling2Vision;
 use crate::kernels::Rope;
-use crate::kernels::elementwise::{Gelu, add_bf16, copy_words, gelu_bf16};
-use crate::kernels::gemm::gemm_bf16_nt_bias;
-use crate::kernels::norm::layernorm_bf16;
-use crate::kernels::vision::{
-    ATTN_D, attention_full_bf16, patch_pos_embed_bf16, qkv_rope_2d_bf16,
-};
+use crate::kernels::elementwise::copy_words;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::qwen4exp::config::VisionConfig as Qwen4VisionConfig;
-use crate::qwen4exp::vision_weights::VisionWeights as Qwen4VisionWeights;
+use crate::qwen4exp::vision::{
+    VisionScratch as Qwen4VisionScratch, forward_with as qwen4_vision_forward_with,
+};
+use crate::qwen4exp::vision_weights::{
+    VisionLinearWeight as Qwen4VisionLinearWeight, VisionWeights as Qwen4VisionWeights,
+};
 use crate::tensor::{DType, Tensor};
-
-/// Rotary base for the Qwen4 vision tower's 2-D rotary embeddings (matches
-/// `src/qwen4exp/vision.rs`).
-const QWEN4_VISION_ROPE_THETA: f32 = 10_000.0;
-
-/// LayerNorm epsilon used throughout the Qwen4 vision tower (`nn.LayerNorm`).
-const QWEN4_VISION_LAYERNORM_EPS: f32 = 1e-6;
 
 /// Multimodal tower attached to a loaded `GraphModel`.
 ///
@@ -47,24 +41,16 @@ pub(crate) enum MultimodalTower {
     /// No vision or audio tower is loaded.
     #[default]
     None,
-    /// Resident BF16 Qwen4 vision tower and its configuration.
-    Qwen4 {
-        cfg: Qwen4VisionConfig,
-        weights: Box<Qwen4VisionWeights>,
-    },
+    /// Resident BF16 or MLX affine-quantized Qwen4 vision tower and its
+    /// configuration.
+    Qwen4 { cfg: Qwen4VisionConfig, weights: Box<Qwen4VisionWeights> },
     /// Companion Gemma 4 `mmproj` GGUF carrying optional `gemma4v` vision and
     /// `gemma4a` audio encoders.
-    Gemma4 {
-        mmproj: Box<MmProj>,
-    },
+    Gemma4 { mmproj: Box<MmProj> },
     /// Companion Muse Glimmer `mmproj` GGUF vision encoder.
-    Glimmer {
-        vision: Box<GlimmerVision>,
-    },
+    Glimmer { vision: Box<GlimmerVision> },
     /// Companion Inkling 2 (`inkling2v`) `mmproj` GGUF vision encoder.
-    Inkling2 {
-        vision: Box<Inkling2Vision>,
-    },
+    Inkling2 { vision: Box<Inkling2Vision> },
 }
 
 /// Lazily allocated per-tower encoder scratch buffers.
@@ -104,9 +90,10 @@ impl MultimodalTower {
                 let bytes = vision.weight_buffers().iter().map(|b| b.length()).sum();
                 Some(VisionTower::Loaded { bytes, blocks: vision.cfg.n_layer })
             }
-            Self::Inkling2 { vision } => {
-                Some(VisionTower::Loaded { bytes: vision.bytes, blocks: vision.cfg.n_layer })
-            }
+            Self::Inkling2 { vision } => Some(VisionTower::Loaded {
+                bytes: vision.bytes,
+                blocks: vision.cfg.n_layer,
+            }),
         }
     }
 
@@ -127,7 +114,10 @@ impl MultimodalTower {
                 };
                 Some(VisionTower::Loaded { bytes, blocks: acfg.n_layer })
             }
-            Self::None | Self::Qwen4 { .. } | Self::Glimmer { .. } | Self::Inkling2 { .. } => None,
+            Self::None
+            | Self::Qwen4 { .. }
+            | Self::Glimmer { .. }
+            | Self::Inkling2 { .. } => None,
         }
     }
 
@@ -139,7 +129,10 @@ impl MultimodalTower {
     pub(crate) fn has_non_causal_vision(&self) -> bool {
         match self {
             Self::Gemma4 { mmproj } => mmproj.vision.is_some(),
-            Self::None | Self::Qwen4 { .. } | Self::Glimmer { .. } | Self::Inkling2 { .. } => false,
+            Self::None
+            | Self::Qwen4 { .. }
+            | Self::Glimmer { .. }
+            | Self::Inkling2 { .. } => false,
         }
     }
 
@@ -219,7 +212,9 @@ impl MultimodalTower {
             ),
             Self::Inkling2 { vision } => vision.encode(ctx, pixels, grid_h, grid_w),
             Self::Gemma4 { .. } | Self::Glimmer { .. } => {
-                bail!("this multimodal tower uses encode_media rather than encode_image")
+                bail!(
+                    "this multimodal tower uses encode_media rather than encode_image"
+                )
             }
             Self::None => bail!("this model has no vision tower loaded"),
         }
@@ -243,10 +238,14 @@ impl MultimodalTower {
             return Ok(Vec::new());
         }
         match self {
-            Self::Gemma4 { mmproj } => encode_gemma4_media(ctx, mmproj, scratch, &uncached),
+            Self::Gemma4 { mmproj } => {
+                encode_gemma4_media(ctx, mmproj, scratch, &uncached)
+            }
             Self::Glimmer { vision } => encode_glimmer_media(ctx, vision, &uncached),
             Self::Qwen4 { .. } | Self::Inkling2 { .. } => {
-                bail!("this multimodal tower uses encode_image rather than encode_media")
+                bail!(
+                    "this multimodal tower uses encode_image rather than encode_media"
+                )
             }
             Self::None => bail!("this model has no multimodal towers loaded"),
         }
@@ -293,7 +292,8 @@ pub(crate) fn row_overrides(
             continue;
         }
         ensure!(
-            image.rows.shape() == [image.span.len, h] && image.rows.dtype() == DType::BF16,
+            image.rows.shape() == [image.span.len, h]
+                && image.rows.dtype() == DType::BF16,
             "image rows are {:?} {:?}, the span at {} needs bf16 [{}, {h}]",
             image.rows.shape(),
             image.rows.dtype(),
@@ -324,90 +324,56 @@ pub(crate) fn override_rows(
 }
 
 /// Collects deduplicated GPU buffer handles covering every tensor in a Qwen4
-/// vision tower.
+/// vision tower (including `codes`, `scales`, and `biases` for MLX
+/// affine-quantized linear weights).
 fn qwen4_weight_buffers(w: &Qwen4VisionWeights) -> Vec<Buffer> {
-    let mut out: Vec<Buffer> = Vec::new();
-    let mut push = |t: &Tensor| {
+    fn push(out: &mut Vec<Buffer>, t: &Tensor) {
         let buf = t.shared_buffer();
         if !out.iter().any(|existing| Rc::ptr_eq(existing, &buf)) {
             out.push(buf);
         }
-    };
-    push(&w.patch_proj_w);
-    push(&w.patch_proj_b);
-    push(&w.pos_embed);
-    for b in &w.blocks {
-        push(&b.norm1_w);
-        push(&b.norm1_b);
-        push(&b.qkv_w);
-        push(&b.qkv_b);
-        push(&b.proj_w);
-        push(&b.proj_b);
-        push(&b.norm2_w);
-        push(&b.norm2_b);
-        push(&b.fc1_w);
-        push(&b.fc1_b);
-        push(&b.fc2_w);
-        push(&b.fc2_b);
     }
-    push(&w.merger_norm_w);
-    push(&w.merger_norm_b);
-    push(&w.merger_fc1_w);
-    push(&w.merger_fc1_b);
-    push(&w.merger_fc2_w);
-    push(&w.merger_fc2_b);
+    fn push_linear(out: &mut Vec<Buffer>, lw: &Qwen4VisionLinearWeight) {
+        match lw {
+            Qwen4VisionLinearWeight::Bf16(t) => push(out, t),
+            Qwen4VisionLinearWeight::Affine(q) => {
+                push(out, &q.codes);
+                push(out, &q.scales);
+                push(out, &q.biases);
+            }
+        }
+    }
+    let mut out: Vec<Buffer> = Vec::new();
+    push(&mut out, &w.patch_proj_w);
+    push(&mut out, &w.patch_proj_b);
+    push(&mut out, &w.pos_embed);
+    for b in &w.blocks {
+        push(&mut out, &b.norm1_w);
+        push(&mut out, &b.norm1_b);
+        push_linear(&mut out, &b.qkv_w);
+        push(&mut out, &b.qkv_b);
+        push_linear(&mut out, &b.proj_w);
+        push(&mut out, &b.proj_b);
+        push(&mut out, &b.norm2_w);
+        push(&mut out, &b.norm2_b);
+        push_linear(&mut out, &b.fc1_w);
+        push(&mut out, &b.fc1_b);
+        push_linear(&mut out, &b.fc2_w);
+        push(&mut out, &b.fc2_b);
+    }
+    push(&mut out, &w.merger_norm_w);
+    push(&mut out, &w.merger_norm_b);
+    push_linear(&mut out, &w.merger_fc1_w);
+    push(&mut out, &w.merger_fc1_b);
+    push_linear(&mut out, &w.merger_fc2_w);
+    push(&mut out, &w.merger_fc2_b);
     out
 }
 
-/// Lazily allocated Qwen4 vision-tower intermediates for up to `capacity`
-/// patches. Mirrors `src/qwen4exp/vision.rs::VisionScratch`.
-struct Qwen4VisionScratch {
-    capacity: usize,
-    pixels: Tensor,
-    x: Tensor,
-    h: Tensor,
-    qkv: Tensor,
-    attn: Tensor,
-    tmp: Tensor,
-    mlp: Tensor,
-    merged: Tensor,
-}
-
-impl Qwen4VisionScratch {
-    fn new(ctx: &MetalContext, v: &Qwen4VisionConfig, capacity: usize) -> Result<Self> {
-        let (h, i) = (v.hidden_size, v.intermediate_size);
-        ensure!(h <= i, "the merger intermediate does not fit the MLP scratch");
-        let z = |shape: &[usize]| Tensor::zeros(ctx, shape, DType::BF16);
-        Ok(Self {
-            capacity,
-            pixels: z(&[capacity, v.patch_dim()])?,
-            x: z(&[capacity, h])?,
-            h: z(&[capacity, h])?,
-            qkv: z(&[capacity, 3 * h])?,
-            attn: z(&[capacity, h])?,
-            tmp: z(&[capacity, h])?,
-            mlp: z(&[capacity, i])?,
-            merged: z(&[capacity / 4, v.out_hidden_size])?,
-        })
-    }
-
-    fn ensure(
-        ctx: &MetalContext,
-        slot: &mut Option<Self>,
-        v: &Qwen4VisionConfig,
-        n: usize,
-    ) -> Result<()> {
-        let have = slot.as_ref().map_or(0, |s| s.capacity);
-        if have < n {
-            *slot = None;
-            *slot = Some(Self::new(ctx, v, n.div_ceil(4) * 4)?);
-        }
-        Ok(())
-    }
-}
-
-/// Runs the Qwen4 vision tower over preprocessed float32 patch rows and
-/// returns an owned BF16 `[grid_h * grid_w / 4, out_hidden_size]` tensor.
+/// Runs the Qwen4 vision tower over preprocessed float32 patch rows via
+/// `qwen4exp::vision::forward_with` (covering both BF16 and MLX affine-quantized
+/// checkpoints with the full fused GPU pipeline) and returns an owned BF16
+/// `[grid_h * grid_w / 4, out_hidden_size]` tensor.
 fn run_qwen4_vision_forward(
     ctx: &MetalContext,
     config: &Qwen4VisionConfig,
@@ -417,84 +383,24 @@ fn run_qwen4_vision_forward(
     gh: usize,
     gw: usize,
 ) -> Result<Tensor> {
-    let v = config;
-    ensure!(
-        v.head_dim() == ATTN_D,
-        "vision head dim {} is not the compiled attention head dim {ATTN_D}",
-        v.head_dim()
-    );
-    let (hid, patch_dim, heads) = (v.hidden_size, v.patch_dim(), v.num_heads);
-    let merge = v.spatial_merge_size * v.spatial_merge_size;
-    let n = gh * gw;
-    ensure!(
-        gh >= 2 && gw >= 2 && gh.is_multiple_of(2) && gw.is_multiple_of(2),
-        "grid ({gh}, {gw}) is not made of 2 x 2 merge blocks"
-    );
-    ensure!(
-        pixels.len() == n * patch_dim,
-        "pixel_values has {} elements, grid ({gh}, {gw}) x {patch_dim} needs {}",
-        pixels.len(),
-        n * patch_dim
-    );
-    let scale = (v.head_dim() as f32).powf(-0.5);
-    let merge_dim = v.merge_dim();
-    let out_hidden = v.out_hidden_size;
-    Qwen4VisionScratch::ensure(ctx, scratch, config, n)?;
-    let s = scratch.as_ref().context("vision scratch missing after allocation")?;
-    let w = weights;
-
-    let px = s.pixels.view(0, &[n, patch_dim])?;
-    let x = s.x.view(0, &[n, hid])?;
-    let h = s.h.view(0, &[n, hid])?;
-    let qkv = s.qkv.view(0, &[n, 3 * hid])?;
-    let attn = s.attn.view(0, &[n, hid])?;
-    let tmp = s.tmp.view(0, &[n, hid])?;
-    let mlp = s.mlp.view(0, &[n, v.intermediate_size])?;
-    let h4 = s.h.view(0, &[n / merge, merge_dim])?;
-    let mlp4 = s.mlp.view(0, &[n / merge, merge_dim])?;
-    let merged = s.merged.view(0, &[n / merge, out_hidden])?;
-
-    let cast: Vec<bf16> = pixels.iter().map(|&p| bf16::from_f32(p)).collect();
-    px.write_bytes(bytemuck::cast_slice(&cast))?;
-
-    let pass = ctx.begin()?;
-    pass.set_label("vision");
-    gemm_bf16_nt_bias(ctx, &pass, &px, &w.patch_proj_w, &w.patch_proj_b, &x)?;
-    patch_pos_embed_bf16(ctx, &pass, &x, &w.pos_embed, gh, gw)?;
-    for b in &w.blocks {
-        layernorm_bf16(ctx, &pass, &x, &b.norm1_w, &b.norm1_b, &h, QWEN4_VISION_LAYERNORM_EPS)?;
-        gemm_bf16_nt_bias(ctx, &pass, &h, &b.qkv_w, &b.qkv_b, &qkv)?;
-        qkv_rope_2d_bf16(ctx, &pass, &qkv, heads, gh, gw, QWEN4_VISION_ROPE_THETA)?;
-        attention_full_bf16(ctx, &pass, &qkv, &attn, heads, scale)?;
-        gemm_bf16_nt_bias(ctx, &pass, &attn, &b.proj_w, &b.proj_b, &tmp)?;
-        add_bf16(ctx, &pass, &x, &tmp, &x)?;
-        layernorm_bf16(ctx, &pass, &x, &b.norm2_w, &b.norm2_b, &h, QWEN4_VISION_LAYERNORM_EPS)?;
-        gemm_bf16_nt_bias(ctx, &pass, &h, &b.fc1_w, &b.fc1_b, &mlp)?;
-        gelu_bf16(ctx, &pass, &mlp, Gelu::Tanh)?;
-        gemm_bf16_nt_bias(ctx, &pass, &mlp, &b.fc2_w, &b.fc2_b, &tmp)?;
-        add_bf16(ctx, &pass, &x, &tmp, &x)?;
-    }
-    layernorm_bf16(
+    let out = qwen4_vision_forward_with(
         ctx,
-        &pass,
-        &x,
-        &w.merger_norm_w,
-        &w.merger_norm_b,
-        &h,
-        QWEN4_VISION_LAYERNORM_EPS,
+        config,
+        weights,
+        scratch,
+        pixels,
+        gh,
+        gw,
+        config.depth,
     )?;
-    gemm_bf16_nt_bias(ctx, &pass, &h4, &w.merger_fc1_w, &w.merger_fc1_b, &mlp4)?;
-    gelu_bf16(ctx, &pass, &mlp4, Gelu::Erf)?;
-    gemm_bf16_nt_bias(ctx, &pass, &mlp4, &w.merger_fc2_w, &w.merger_fc2_b, &merged)?;
-    pass.commit()?.wait_retain()?;
-
-    let shape = [n / merge, out_hidden];
+    let merge = config.spatial_merge_size * config.spatial_merge_size;
+    let shape = [(gh * gw) / merge, config.out_hidden_size];
     ensure!(
-        merged.shape() == shape,
+        out.merged.shape() == shape,
         "the tower produced {:?} rows for a ({gh}, {gw}) grid, expected {shape:?}",
-        merged.shape()
+        out.merged.shape()
     );
-    Tensor::from_bytes(ctx, merged.raw_bytes(), &shape, DType::BF16)
+    Tensor::from_bytes(ctx, out.merged.raw_bytes(), &shape, DType::BF16)
 }
 
 /// Encodes Gemma 4 image inputs as a single packed batch through `gemma4v`.
@@ -504,8 +410,10 @@ fn encode_gemma4_vision(
     scratch: &mut Option<VisionScratch>,
     inputs: &[&EmbeddingVisionInput],
 ) -> Result<(Vec<f32>, usize)> {
-    let vcfg = mmproj.cfg.vision.as_ref().context("loaded mmproj has no vision encoder")?;
-    let tower = mmproj.vision.as_ref().context("loaded mmproj has no vision encoder")?;
+    let vcfg =
+        mmproj.cfg.vision.as_ref().context("loaded mmproj has no vision encoder")?;
+    let tower =
+        mmproj.vision.as_ref().context("loaded mmproj has no vision encoder")?;
     let v_sc = match scratch {
         Some(s) => s,
         None => scratch.insert(tower.new_scratch(ctx, MAX_VISION_PATCHES.min(4096))?),
@@ -521,7 +429,8 @@ fn encode_gemma4_audio(
     scratch: &mut Option<AudioScratch>,
     chunk: &AudioMelChunk,
 ) -> Result<(Vec<f32>, usize)> {
-    let acfg = mmproj.cfg.audio.as_ref().context("loaded mmproj has no audio encoder")?;
+    let acfg =
+        mmproj.cfg.audio.as_ref().context("loaded mmproj has no audio encoder")?;
     let tower = mmproj.audio.as_ref().context("loaded mmproj has no audio encoder")?;
     let a_sc = match scratch {
         Some(s) => s,
@@ -557,8 +466,10 @@ fn encode_gemma4_media(
                 .spans
                 .first()
                 .with_context(|| format!("image media item {idx} has no span"))?;
-            let len = span.len.checked_mul(h).context("vision embedding length overflow")?;
-            let end = off.checked_add(len).context("vision embedding offset overflow")?;
+            let len =
+                span.len.checked_mul(h).context("vision embedding length overflow")?;
+            let end =
+                off.checked_add(len).context("vision embedding offset overflow")?;
             ensure!(
                 end <= all_embs.len(),
                 "vision encoder output truncated ({off} + {len} > {})",

@@ -1,8 +1,9 @@
 #version 460
-// The kernels of src/kernels/metal/vision.metal: the vision tower's
-// position-embedding blend, the 2-D rotary over the fused qkv rows, and full
-// bidirectional attention over the patches of one image. The comments there
-// say why each is as it is; this is the same arithmetic in the same order.
+// The kernels of the Qwen4 vision tower: position-embedding blend, 2-D rotary
+// over fused qkv rows, single-read register-cached LayerNorm, MLX affine
+// dequantization (2/3/4/5/6/8-bit), full bidirectional attention (NAX 16x16,
+// M8 8x8, and matrix-free row-own/scalar), and fused-epilogue vision GEMMs
+// (bias, bias+GELU_tanh, bias+GELU_erf, bias+residual_add).
 #include "common.glsl"
 
 uvec2 vision_grid_coords(uint r, uint gw) {
@@ -13,6 +14,34 @@ uvec2 vision_grid_coords(uint r, uint gw) {
     uint bh = r / (4 * blocks_w);
     return uvec2(bh * 2 + ih, bw * 2 + iw);
 }
+
+#if defined(KERNEL_vision_gemm_nax_p32) || defined(KERNEL_vision_gemm_nax_shb8) || \
+    defined(KERNEL_vision_gemm_m8) || defined(KERNEL_vision_gemm_fp16)
+float vision_erf_f32(float x) {
+    float sign = x < 0.0 ? -1.0 : 1.0;
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    return sign * (1.0 - poly * exp(-a * a));
+}
+
+float vision_gelu_tanh(float v) {
+    float u = 0.79788456080286536 * (v + 0.044715 * v * v * v);
+    return v / (1.0 + exp(-2.0 * u));
+}
+
+float vision_gelu_erf(float v) {
+    return 0.5 * v * (1.0 + vision_erf_f32(v * 0.70710678118654752));
+}
+
+float vision_apply_epilogue1(float acc_plus_bias, float prev_c, uint epilogue) {
+    if (epilogue == 0u) return acc_plus_bias;
+    float v = bf16_value(bf16_bits(acc_plus_bias));
+    if (epilogue == 1u) return vision_gelu_tanh(v);
+    if (epilogue == 2u) return vision_gelu_erf(v);
+    return prev_c + v;
+}
+#endif
 
 #ifdef KERNEL_vision_patch_pos_bf16
 void vision_pos_axis_taps(uint i, uint n, uint side, out uvec2 taps, out vec2 w) {
@@ -50,29 +79,40 @@ void main() {
 
 #ifdef KERNEL_vision_qkv_rope_bf16
 // Grid::Threads (H, N): one thread per rotate_half pair of q and of k.
+// Precomputes `inv_freq[0..quarter)` once per workgroup into shared memory so
+// `pow(theta, ...)` runs `quarter` times per WG instead of per thread.
+shared float rope_inv_freq[64];
+
 void main() {
-    if (!LILY_THREAD_IN_GRID) return;
     uint H = arg_u32(1), D = arg_u32(2), gw = arg_u32(3);
     float theta = arg_f32(4);
+    uint half_d = D / 2u;
+    uint quarter = half_d / 2u;
+    uint lid = gl_LocalInvocationIndex;
+    if (quarter <= 64u) {
+        if (lid < quarter) {
+            rope_inv_freq[lid] = 1.0 / pow(theta, float(2u * lid) / float(half_d));
+        }
+        barrier();
+    }
+    if (!LILY_THREAD_IN_GRID) return;
     uint j = thread_position_in_grid.x;
     uint r = thread_position_in_grid.y;
-    uint half_h = H / 2;
-    if (j >= 2 * half_h) return;
+    uint half_h = H / 2u;
+    if (j >= 2u * half_h) return;
     uint which = j / half_h;  // 0 q, 1 k
     uint within = j % half_h;
-    uint half_d = D / 2;
     uint head = within / half_d;
     uint i = within % half_d;
     uint col0 = which * H + head * D + i;
     uint col1 = col0 + half_d;
-    U16 qkv = U16(arg(0) + 2 * uint64_t(r) * 3 * H);
+    U16 qkv = U16(arg(0) + 2u * uint64_t(r) * 3u * H);
     float x0 = bf16_value(qkv.v[col0]);
     float x1 = bf16_value(qkv.v[col1]);
     uvec2 rc = vision_grid_coords(r, gw);
-    uint quarter = half_d / 2;
     uint fi = i % quarter;
     float pos = float(i < quarter ? rc.x : rc.y);
-    float inv_freq = 1.0 / pow(theta, float(2 * fi) / float(half_d));
+    float inv_freq = (quarter <= 64u) ? rope_inv_freq[fi] : (1.0 / pow(theta, float(2u * fi) / float(half_d)));
     float ang = pos * inv_freq;
     float c = cos(ang);
     float s = sin(ang);
@@ -81,212 +121,651 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_vision_attn_nax_d72
-// The tensor-op flash kernel: one 32-query tile and head per threadgroup of
-// four subgroups, 64-key tiles, online softmax in f32. Metal's two matmul2d
-// become 16x16x16 cooperative matrices (matmul.glsl):
-//
-// - QK^T: S [32, 64] in 2 x 4 blocks; subgroup s computes key columns
-//   16 s.. for both query row blocks, walking D = 72 in five depth blocks
-//   (the last 8 wide). Q's ten blocks stay in registers for the whole key
-//   walk; blocks that cross D or the image's last row are staged with zeros
-//   (Metal's tensor slices bounds-check them).
-// - PV: O [32, 72] in 2 x 5 blocks over 64 keys. Subgroup s owns columns
-//   16 s.. of both row blocks; the 8 columns past 64 come from a block over
-//   columns 56..71 (inside the head, so no staging), which subgroups 0 and 1
-//   compute for row block s and of which they keep columns 64.. only.
+#ifdef KERNEL_vision_layernorm_bf16
+// Single-read register-cached LayerNorm for H <= 2048 (e.g. H = 1152):
+// caches each thread's <= 8 elements in registers so `x` is read from DRAM
+// once instead of three times and uses 4 workgroup barriers (two mean/var
+// reductions).
+// Buffers: 0 x [N, H], 1 w [H], 2 b [H], 3 dst [N, H]. Params: 4 H, 5 eps.
+// Grid: (N, 1, 1), threadgroup: (256, 1, 1).
+shared float vln_part[8];
+shared float vln_stat;
+
+void main() {
+    uint H = arg_u32(4);
+    float eps = arg_f32(5);
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    U16 x = U16(arg(0) + 2u * uint64_t(row) * uint64_t(H));
+    U16 w = U16(arg(1));
+    U16 b = U16(arg(2));
+    U16 dst = U16(arg(3) + 2u * uint64_t(row) * uint64_t(H));
+
+    float cached[8];
+    float acc = 0.0;
+    uint cnt = 0u;
+    for (uint i = tid; i < H; i += 256u) {
+        float v = bf16_value(x.v[i]);
+        cached[cnt++] = v;
+        acc += v;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) vln_part[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float total = (vln_part[0] + vln_part[1]) + (vln_part[2] + vln_part[3])
+                    + (vln_part[4] + vln_part[5]) + (vln_part[6] + vln_part[7]);
+        vln_stat = total / float(H);
+    }
+    barrier();
+    float mean = vln_stat;
+
+    float sq = 0.0;
+    for (uint k = 0u; k < cnt; ++k) {
+        float d = cached[k] - mean;
+        sq = fma(d, d, sq);
+    }
+    sq = subgroupAdd(sq);
+    if (lane == 0u) vln_part[sg] = sq;
+    barrier();
+    if (tid == 0u) {
+        float total = (vln_part[0] + vln_part[1]) + (vln_part[2] + vln_part[3])
+                    + (vln_part[4] + vln_part[5]) + (vln_part[6] + vln_part[7]);
+        vln_stat = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    float inv_std = vln_stat;
+
+    for (uint k = 0u; k < cnt; ++k) {
+        uint i = tid + k * 256u;
+        float v = (cached[k] - mean) * inv_std;
+        dst.v[i] = bf16_bits(fma(v, bf16_value(w.v[i]), bf16_value(b.v[i])));
+    }
+}
+#endif
+
+#ifdef KERNEL_vision_dequant_affine_bf16
+// Dequantizes an MLX affine-quantized linear weight (`bits` in {2,3,4,5,6,8},
+// LSB-first packed U32 codes + BF16 scales + BF16 biases) into BF16 [out, in].
+// Zero BFloat16/CooperativeMatrix/Int8 SPIR-V capabilities.
+// Buffers: 0 codes (U32), 1 scales (BF16), 2 biases (BF16), 3 dst (BF16).
+// Params: 4 out_features, 5 in_features, 6 bits, 7 group_size, 8 packed_cols.
+// Grid::Threads (in_features, out_features, 1).
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint col = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    uint out_f = arg_u32(4), in_f = arg_u32(5);
+    uint bits = arg_u32(6), gs = arg_u32(7), packed_cols = arg_u32(8);
+    if (col >= in_f || row >= out_f) return;
+
+    uint bit_pos = col * bits;
+    uint w_idx = bit_pos >> 5u;
+    uint bit_off = bit_pos & 31u;
+    uint mask = (1u << bits) - 1u;
+    uint64_t row_w_bytes = uint64_t(row) * uint64_t(packed_cols) * 4u;
+    uint q = (U32RO(arg(0) + row_w_bytes).v[w_idx] >> bit_off) & mask;
+    if (bit_off + bits > 32u) {
+        q |= (U32RO(arg(0) + row_w_bytes).v[w_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    uint groups = in_f / gs;
+    uint64_t g_bytes = (uint64_t(row) * uint64_t(groups) + uint64_t(col / gs)) * 2u;
+    float sc = bf16_value(U16(arg(1) + g_bytes).v[0]);
+    float bi = bf16_value(U16(arg(2) + g_bytes).v[0]);
+    uint64_t dst_bytes = (uint64_t(row) * uint64_t(in_f) + uint64_t(col)) * 2u;
+    U16(arg(3) + dst_bytes).v[0] = bf16_bits(fma(float(q), sc, bi));
+}
+#endif
+
+#if defined(KERNEL_vision_attn_nax_d72) || defined(KERNEL_vision_gemm_nax_p32) || defined(KERNEL_vision_gemm_nax_shb8)
 #include "matmul.glsl"
+#endif
 
-#define D 72
-#define BQ 32
-#define BK 64
-#define SG 4
-#define LANES ((32 * SG) / BQ)
-#define DEPTH_BLOCKS ((D + 15) / 16)
-#define TAIL_COL0 (D - 16)
+#ifdef KERNEL_vision_attn_nax_d72
+// Zero-barrier, zero-shared-memory register-shuffle NAX bidirectional vision
+// attention for D = 72:
+// - 2 subgroups/WG (64 threads), each subgroup owns 16 query rows x all 72
+//   output columns (BQ = 32 rows/WG), 100% load-balanced with zero idle tail
+//   subgroups and zero workgroup barriers across the entire K/V loop.
+// - QK^T uses `MAT_K64_A` / `MAT_K64_B` (4x 16-byte `MAT_VECTOR` loads for
+//   D = 0..63 instead of 16x 4-byte `MAT_PAIR` loads) + 1x tail block D = 64..71.
+// - Online softmax runs completely in registers across the 4 lanes per row
+//   (`subgroupShuffleXor` by 1 and 8) over BK = 32 keys per step, then converts
+//   `MatC` weights straight into `MatA` operands via 4 subgroup shuffles — zero
+//   `s_tile`, zero `p_tile`, zero shared memory.
+// - PV issues all 5 V column-block `MAT_HALF` loads up front in parallel before
+//   consuming them across the 5 `coopMatMulAdd`s.
+// Grid: (ceil(N / 32), heads, 1), threadgroup: (64, 1, 1).
+#define D 72u
+#define BQ 32u
+#define BK 32u
+#define TAIL_COL0 (D - 16u)
 
-shared float s_tile[BQ * BK];
-shared bfloat16_t p_tile[BQ * BK];
-shared float row_max[BQ], row_sum[BQ], row_alpha[BQ];
-shared bfloat16_t mat_stage[MAT_STAGE_ELEMENTS(SG)];
+uint va_pack2_bf16(float a, float b) {
+    return uint(bf16_bits(a)) | (uint(bf16_bits(b)) << 16u);
+}
+
+MatA va_probs_to_mata(vec4 p0, vec4 p1, uint src0, uint src1, bool is_odd) {
+    uint r0_e = va_pack2_bf16(p0.x, p0.z);
+    uint r0_o = va_pack2_bf16(p0.y, p0.w);
+    uint r1_e = va_pack2_bf16(p1.x, p1.z);
+    uint r1_o = va_pack2_bf16(p1.y, p1.w);
+    uint r0_e0 = subgroupShuffle(r0_e, src0), r0_e1 = subgroupShuffle(r0_e, src1);
+    uint r0_o0 = subgroupShuffle(r0_o, src0), r0_o1 = subgroupShuffle(r0_o, src1);
+    uint r1_e0 = subgroupShuffle(r1_e, src0), r1_e1 = subgroupShuffle(r1_e, src1);
+    uint r1_o0 = subgroupShuffle(r1_o, src0), r1_o1 = subgroupShuffle(r1_o, src1);
+    uint w0_lo = is_odd ? r0_o0 : r0_e0;
+    uint w0_hi = is_odd ? r0_o1 : r0_e1;
+    uint w1_lo = is_odd ? r1_o0 : r1_e0;
+    uint w1_hi = is_odd ? r1_o1 : r1_e1;
+    MatA m;
+    m[0] = MAT_LO(w0_lo); m[1] = MAT_HI(w0_lo); m[2] = MAT_LO(w0_hi); m[3] = MAT_HI(w0_hi);
+    m[4] = MAT_LO(w1_lo); m[5] = MAT_HI(w1_lo); m[6] = MAT_LO(w1_hi); m[7] = MAT_HI(w1_hi);
+    return m;
+}
 
 void main() {
     uint64_t qkv = arg(0), out_addr = arg(1);
     uint N = arg_u32(2), H = arg_u32(3);
     float scale = arg_f32(4);
-    uint tid = thread_index_in_threadgroup;
     uint s = gl_SubgroupID;
-    if (threads_per_threadgroup.x != 32 * SG) return;
-    int q0 = int(threadgroup_position_in_grid.x) * BQ;
-    uint head = threadgroup_position_in_grid.y;
-    int len = int(N);
-    uint stride = 3 * H;
+    uint q0 = gl_WorkGroupID.x * BQ + 16u * s;
+    uint head = gl_WorkGroupID.y;
+    if (q0 >= N) return;
+    uint last_row = N - 1u;
+    uint stride = 3u * H;
 
-    if (tid < BQ) {
-        row_max[tid] = -1.0 / 0.0;
-        row_sum[tid] = 0.0;
+    uint64_t q_head = qkv + 2u * uint64_t(head * D);
+    uint64_t k_head = qkv + 2u * uint64_t(H + head * D);
+    uint64_t v_head = qkv + 2u * uint64_t(2u * H + head * D);
+    bool wide = ((qkv & 3u) == 0u) && ((stride & 7u) == 0u);
+    bool wide_out = ((out_addr & 3u) == 0u) && ((H & 3u) == 0u);
+
+    uint lane = gl_SubgroupInvocationID;
+    uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    bool is_odd = mat_a_odd() != 0u;
+    uint base_lane = lane & ~9u;
+    uint src0 = base_lane | (a_half << 3u);
+    uint src1 = src0 | 1u;
+    uint b_vec_off = 8u * (lane_row >> 1u);
+
+    // Load Q[16, 72] once into 5 MatA registers: qa0..qa3 in MAT_K64 pairing
+    // for D = 0..63, qa4 in K-order for D = 64..71 (cols 72..79 zero).
+    uint qr0 = min(q0 + lane_row, last_row);
+    uint qr1 = min(q0 + lane_row + 1u, last_row);
+    uint64_t a_r0 = q_head + 2u * uint64_t(qr0) * uint64_t(stride);
+    uint64_t a_r1 = q_head + 2u * uint64_t(qr1) * uint64_t(stride);
+    uint q_off0 = 32u * a_half;
+    uvec4 v00, v01, v02, v03, v10, v11, v12, v13, v0t, v1t;
+    if (wide) {
+        v00 = MAT_VECTOR(a_r0, q_off0);       v01 = MAT_VECTOR(a_r0, q_off0 + 8u);
+        v02 = MAT_VECTOR(a_r0, q_off0 + 16u); v03 = MAT_VECTOR(a_r0, q_off0 + 24u);
+        v10 = MAT_VECTOR(a_r1, q_off0);       v11 = MAT_VECTOR(a_r1, q_off0 + 8u);
+        v12 = MAT_VECTOR(a_r1, q_off0 + 16u); v13 = MAT_VECTOR(a_r1, q_off0 + 24u);
+        v0t = (a_half == 0u) ? MAT_VECTOR(a_r0, 64u) : uvec4(0u);
+        v1t = (a_half == 0u) ? MAT_VECTOR(a_r1, 64u) : uvec4(0u);
+    } else {
+        v00 = MAT_VECTOR_UNALIGNED(a_r0, q_off0);       v01 = MAT_VECTOR_UNALIGNED(a_r0, q_off0 + 8u);
+        v02 = MAT_VECTOR_UNALIGNED(a_r0, q_off0 + 16u); v03 = MAT_VECTOR_UNALIGNED(a_r0, q_off0 + 24u);
+        v10 = MAT_VECTOR_UNALIGNED(a_r1, q_off0);       v11 = MAT_VECTOR_UNALIGNED(a_r1, q_off0 + 8u);
+        v12 = MAT_VECTOR_UNALIGNED(a_r1, q_off0 + 16u); v13 = MAT_VECTOR_UNALIGNED(a_r1, q_off0 + 24u);
+        v0t = (a_half == 0u) ? MAT_VECTOR_UNALIGNED(a_r0, 64u) : uvec4(0u);
+        v1t = (a_half == 0u) ? MAT_VECTOR_UNALIGNED(a_r1, 64u) : uvec4(0u);
+    }
+    MatA qa0, qa1, qa2, qa3, qa4;
+    MAT_K64_A(qa0, qa1, qa2, qa3, v00, v01, v02, v03, v10, v11, v12, v13, odd16)
+    MAT_A_OF_ROWS(qa4, v0t, v1t, odd16)
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0), acc2 = MatC(0.0), acc3 = MatC(0.0), acc4 = MatC(0.0);
+    float m0 = -1.0 / 0.0, l0 = 0.0;
+    float m1 = -1.0 / 0.0, l1 = 0.0;
+
+    for (uint k0 = 0u; k0 < N; k0 += BK) {
+        // 1. QK^T for two 16-key blocks [k0..k0+15] and [k0+16..k0+31].
+        MatC sacc0 = MatC(0.0);
+        MatC sacc1 = MatC(0.0);
+        {
+            uvec4 keys0 = min(uvec4(k0) + lane_col + uvec4(0u, 1u, 2u, 3u), uvec4(last_row));
+            uint64_t kr0 = k_head + 2u * uint64_t(keys0.x) * uint64_t(stride);
+            uint64_t kr1 = k_head + 2u * uint64_t(keys0.y) * uint64_t(stride);
+            uint64_t kr2 = k_head + 2u * uint64_t(keys0.z) * uint64_t(stride);
+            uint64_t kr3 = k_head + 2u * uint64_t(keys0.w) * uint64_t(stride);
+            uvec4 w0, w1, w2, w3;
+            uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+            if (wide) {
+                w0 = MAT_VECTOR(kr0, b_vec_off); w1 = MAT_VECTOR(kr1, b_vec_off);
+                w2 = MAT_VECTOR(kr2, b_vec_off); w3 = MAT_VECTOR(kr3, b_vec_off);
+                if (lane_row < 8u) {
+                    uint off = 64u + lane_row;
+                    p0 = MAT_PAIR(kr0, off); p1 = MAT_PAIR(kr1, off);
+                    p2 = MAT_PAIR(kr2, off); p3 = MAT_PAIR(kr3, off);
+                }
+            } else {
+                w0 = MAT_VECTOR_UNALIGNED(kr0, b_vec_off); w1 = MAT_VECTOR_UNALIGNED(kr1, b_vec_off);
+                w2 = MAT_VECTOR_UNALIGNED(kr2, b_vec_off); w3 = MAT_VECTOR_UNALIGNED(kr3, b_vec_off);
+                if (lane_row < 8u) {
+                    uint off = 64u + lane_row;
+                    p0 = MAT_PAIR_UNALIGNED(kr0, off); p1 = MAT_PAIR_UNALIGNED(kr1, off);
+                    p2 = MAT_PAIR_UNALIGNED(kr2, off); p3 = MAT_PAIR_UNALIGNED(kr3, off);
+                }
+            }
+            MatB kb;
+            MAT_K64_B(kb, 0, w0, w1, w2, w3) sacc0 = coopMatMulAdd(qa0, kb, sacc0);
+            MAT_K64_B(kb, 1, w0, w1, w2, w3) sacc0 = coopMatMulAdd(qa1, kb, sacc0);
+            MAT_K64_B(kb, 2, w0, w1, w2, w3) sacc0 = coopMatMulAdd(qa2, kb, sacc0);
+            MAT_K64_B(kb, 3, w0, w1, w2, w3) sacc0 = coopMatMulAdd(qa3, kb, sacc0);
+            MAT_B_OF_PAIRS(kb, p0, p1, p2, p3) sacc0 = coopMatMulAdd(qa4, kb, sacc0);
+        }
+        bool has_k1 = (k0 + 16u) < N;
+        if (has_k1) {
+            uvec4 keys1 = min(uvec4(k0 + 16u) + lane_col + uvec4(0u, 1u, 2u, 3u), uvec4(last_row));
+            uint64_t kr0 = k_head + 2u * uint64_t(keys1.x) * uint64_t(stride);
+            uint64_t kr1 = k_head + 2u * uint64_t(keys1.y) * uint64_t(stride);
+            uint64_t kr2 = k_head + 2u * uint64_t(keys1.z) * uint64_t(stride);
+            uint64_t kr3 = k_head + 2u * uint64_t(keys1.w) * uint64_t(stride);
+            uvec4 w0, w1, w2, w3;
+            uint p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+            if (wide) {
+                w0 = MAT_VECTOR(kr0, b_vec_off); w1 = MAT_VECTOR(kr1, b_vec_off);
+                w2 = MAT_VECTOR(kr2, b_vec_off); w3 = MAT_VECTOR(kr3, b_vec_off);
+                if (lane_row < 8u) {
+                    uint off = 64u + lane_row;
+                    p0 = MAT_PAIR(kr0, off); p1 = MAT_PAIR(kr1, off);
+                    p2 = MAT_PAIR(kr2, off); p3 = MAT_PAIR(kr3, off);
+                }
+            } else {
+                w0 = MAT_VECTOR_UNALIGNED(kr0, b_vec_off); w1 = MAT_VECTOR_UNALIGNED(kr1, b_vec_off);
+                w2 = MAT_VECTOR_UNALIGNED(kr2, b_vec_off); w3 = MAT_VECTOR_UNALIGNED(kr3, b_vec_off);
+                if (lane_row < 8u) {
+                    uint off = 64u + lane_row;
+                    p0 = MAT_PAIR_UNALIGNED(kr0, off); p1 = MAT_PAIR_UNALIGNED(kr1, off);
+                    p2 = MAT_PAIR_UNALIGNED(kr2, off); p3 = MAT_PAIR_UNALIGNED(kr3, off);
+                }
+            }
+            MatB kb;
+            MAT_K64_B(kb, 0, w0, w1, w2, w3) sacc1 = coopMatMulAdd(qa0, kb, sacc1);
+            MAT_K64_B(kb, 1, w0, w1, w2, w3) sacc1 = coopMatMulAdd(qa1, kb, sacc1);
+            MAT_K64_B(kb, 2, w0, w1, w2, w3) sacc1 = coopMatMulAdd(qa2, kb, sacc1);
+            MAT_K64_B(kb, 3, w0, w1, w2, w3) sacc1 = coopMatMulAdd(qa3, kb, sacc1);
+            MAT_B_OF_PAIRS(kb, p0, p1, p2, p3) sacc1 = coopMatMulAdd(qa4, kb, sacc1);
+        }
+
+        // 2. In-register online softmax across all 32 keys (zero shared memory,
+        //    zero workgroup barriers).
+        const float neg_inf = -1.0 / 0.0;
+        bvec4 v0_ok = lessThan(uvec4(k0 + lane_col) + uvec4(0u, 1u, 2u, 3u), uvec4(N));
+        bvec4 v1_ok = lessThan(uvec4(k0 + 16u + lane_col) + uvec4(0u, 1u, 2u, 3u), uvec4(N));
+        vec4 s0_a = mix(vec4(neg_inf), vec4(sacc0[0], sacc0[1], sacc0[2], sacc0[3]) * scale, v0_ok);
+        vec4 s0_b = mix(vec4(neg_inf), vec4(sacc1[0], sacc1[1], sacc1[2], sacc1[3]) * scale, v1_ok);
+        vec4 s1_a = mix(vec4(neg_inf), vec4(sacc0[4], sacc0[5], sacc0[6], sacc0[7]) * scale, v0_ok);
+        vec4 s1_b = mix(vec4(neg_inf), vec4(sacc1[4], sacc1[5], sacc1[6], sacc1[7]) * scale, v1_ok);
+
+        float bm0 = max(max(max(s0_a.x, s0_a.y), max(s0_a.z, s0_a.w)),
+                        max(max(s0_b.x, s0_b.y), max(s0_b.z, s0_b.w)));
+        bm0 = max(bm0, subgroupShuffleXor(bm0, 1u));
+        bm0 = max(bm0, subgroupShuffleXor(bm0, 8u));
+        float mn0 = max(m0, bm0);
+        float a0 = (l0 > 0.0) ? exp(m0 - mn0) : 0.0;
+        vec4 p0_a = mix(vec4(0.0), exp(s0_a - vec4(mn0)), v0_ok);
+        vec4 p0_b = mix(vec4(0.0), exp(s0_b - vec4(mn0)), v1_ok);
+        float ps0 = (p0_a.x + p0_a.y) + (p0_a.z + p0_a.w) + (p0_b.x + p0_b.y) + (p0_b.z + p0_b.w);
+        ps0 += subgroupShuffleXor(ps0, 1u);
+        ps0 += subgroupShuffleXor(ps0, 8u);
+        l0 = l0 * a0 + ps0;
+        m0 = mn0;
+
+        float bm1 = max(max(max(s1_a.x, s1_a.y), max(s1_a.z, s1_a.w)),
+                        max(max(s1_b.x, s1_b.y), max(s1_b.z, s1_b.w)));
+        bm1 = max(bm1, subgroupShuffleXor(bm1, 1u));
+        bm1 = max(bm1, subgroupShuffleXor(bm1, 8u));
+        float mn1 = max(m1, bm1);
+        float a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+        vec4 p1_a = mix(vec4(0.0), exp(s1_a - vec4(mn1)), v0_ok);
+        vec4 p1_b = mix(vec4(0.0), exp(s1_b - vec4(mn1)), v1_ok);
+        float ps1 = (p1_a.x + p1_a.y) + (p1_a.z + p1_a.w) + (p1_b.x + p1_b.y) + (p1_b.z + p1_b.w);
+        ps1 += subgroupShuffleXor(ps1, 1u);
+        ps1 += subgroupShuffleXor(ps1, 8u);
+        l1 = l1 * a1 + ps1;
+        m1 = mn1;
+
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            acc0[j] *= a0; acc1[j] *= a0; acc2[j] *= a0; acc3[j] *= a0; acc4[j] *= a0;
+            acc0[4u + j] *= a1; acc1[4u + j] *= a1; acc2[4u + j] *= a1; acc3[4u + j] *= a1; acc4[4u + j] *= a1;
+        }
+
+        // 3. Convert P directly into MatA registers and multiply O += P V
+        //    with all 5 V column-block loads issued in flight together.
+        MatA pa0 = va_probs_to_mata(p0_a, p1_a, src0, src1, is_odd);
+        {
+            uint vr0 = min(k0 + lane_row, last_row);
+            uint vr1 = min(k0 + lane_row + 1u, last_row);
+            uint64_t v_r0 = v_head + 2u * uint64_t(vr0) * uint64_t(stride);
+            uint64_t v_r1 = v_head + 2u * uint64_t(vr1) * uint64_t(stride);
+            uvec2 vh00, vh01, vh10, vh11, vh20, vh21, vh30, vh31, vh40, vh41;
+            if (wide) {
+                vh00 = MAT_HALF(v_r0, lane_col);             vh01 = MAT_HALF(v_r1, lane_col);
+                vh10 = MAT_HALF(v_r0, 16u + lane_col);       vh11 = MAT_HALF(v_r1, 16u + lane_col);
+                vh20 = MAT_HALF(v_r0, 32u + lane_col);       vh21 = MAT_HALF(v_r1, 32u + lane_col);
+                vh30 = MAT_HALF(v_r0, 48u + lane_col);       vh31 = MAT_HALF(v_r1, 48u + lane_col);
+                vh40 = MAT_HALF(v_r0, TAIL_COL0 + lane_col); vh41 = MAT_HALF(v_r1, TAIL_COL0 + lane_col);
+            } else {
+                vh00 = MAT_HALF_UNALIGNED(v_r0, lane_col);             vh01 = MAT_HALF_UNALIGNED(v_r1, lane_col);
+                vh10 = MAT_HALF_UNALIGNED(v_r0, 16u + lane_col);       vh11 = MAT_HALF_UNALIGNED(v_r1, 16u + lane_col);
+                vh20 = MAT_HALF_UNALIGNED(v_r0, 32u + lane_col);       vh21 = MAT_HALF_UNALIGNED(v_r1, 32u + lane_col);
+                vh30 = MAT_HALF_UNALIGNED(v_r0, 48u + lane_col);       vh31 = MAT_HALF_UNALIGNED(v_r1, 48u + lane_col);
+                vh40 = MAT_HALF_UNALIGNED(v_r0, TAIL_COL0 + lane_col); vh41 = MAT_HALF_UNALIGNED(v_r1, TAIL_COL0 + lane_col);
+            }
+            MatB vb;
+            MAT_B_OF_ROWS(vb, vh00, vh01) acc0 = coopMatMulAdd(pa0, vb, acc0);
+            MAT_B_OF_ROWS(vb, vh10, vh11) acc1 = coopMatMulAdd(pa0, vb, acc1);
+            MAT_B_OF_ROWS(vb, vh20, vh21) acc2 = coopMatMulAdd(pa0, vb, acc2);
+            MAT_B_OF_ROWS(vb, vh30, vh31) acc3 = coopMatMulAdd(pa0, vb, acc3);
+            MAT_B_OF_ROWS(vb, vh40, vh41) acc4 = coopMatMulAdd(pa0, vb, acc4);
+        }
+        if (has_k1) {
+            MatA pa1 = va_probs_to_mata(p0_b, p1_b, src0, src1, is_odd);
+            uint vr0 = min(k0 + 16u + lane_row, last_row);
+            uint vr1 = min(k0 + 16u + lane_row + 1u, last_row);
+            uint64_t v_r0 = v_head + 2u * uint64_t(vr0) * uint64_t(stride);
+            uint64_t v_r1 = v_head + 2u * uint64_t(vr1) * uint64_t(stride);
+            uvec2 vh00, vh01, vh10, vh11, vh20, vh21, vh30, vh31, vh40, vh41;
+            if (wide) {
+                vh00 = MAT_HALF(v_r0, lane_col);             vh01 = MAT_HALF(v_r1, lane_col);
+                vh10 = MAT_HALF(v_r0, 16u + lane_col);       vh11 = MAT_HALF(v_r1, 16u + lane_col);
+                vh20 = MAT_HALF(v_r0, 32u + lane_col);       vh21 = MAT_HALF(v_r1, 32u + lane_col);
+                vh30 = MAT_HALF(v_r0, 48u + lane_col);       vh31 = MAT_HALF(v_r1, 48u + lane_col);
+                vh40 = MAT_HALF(v_r0, TAIL_COL0 + lane_col); vh41 = MAT_HALF(v_r1, TAIL_COL0 + lane_col);
+            } else {
+                vh00 = MAT_HALF_UNALIGNED(v_r0, lane_col);             vh01 = MAT_HALF_UNALIGNED(v_r1, lane_col);
+                vh10 = MAT_HALF_UNALIGNED(v_r0, 16u + lane_col);       vh11 = MAT_HALF_UNALIGNED(v_r1, 16u + lane_col);
+                vh20 = MAT_HALF_UNALIGNED(v_r0, 32u + lane_col);       vh21 = MAT_HALF_UNALIGNED(v_r1, 32u + lane_col);
+                vh30 = MAT_HALF_UNALIGNED(v_r0, 48u + lane_col);       vh31 = MAT_HALF_UNALIGNED(v_r1, 48u + lane_col);
+                vh40 = MAT_HALF_UNALIGNED(v_r0, TAIL_COL0 + lane_col); vh41 = MAT_HALF_UNALIGNED(v_r1, TAIL_COL0 + lane_col);
+            }
+            MatB vb;
+            MAT_B_OF_ROWS(vb, vh00, vh01) acc0 = coopMatMulAdd(pa1, vb, acc0);
+            MAT_B_OF_ROWS(vb, vh10, vh11) acc1 = coopMatMulAdd(pa1, vb, acc1);
+            MAT_B_OF_ROWS(vb, vh20, vh21) acc2 = coopMatMulAdd(pa1, vb, acc2);
+            MAT_B_OF_ROWS(vb, vh30, vh31) acc3 = coopMatMulAdd(pa1, vb, acc3);
+            MAT_B_OF_ROWS(vb, vh40, vh41) acc4 = coopMatMulAdd(pa1, vb, acc4);
+        }
+    }
+
+    // 4. Normalize and store output [N, H].
+    float inv0 = 1.0 / l0;
+    float inv1 = 1.0 / l1;
+#define VA_STORE_BLK(acc, col_off) \
+    { \
+        uint r_a = q0 + lane_row; \
+        if (r_a < N) { \
+            uint64_t o_row = out_addr + 2u * (uint64_t(r_a) * uint64_t(H) + uint64_t(head * D)); \
+            vec4 v = vec4(acc[0], acc[1], acc[2], acc[3]) * inv0; \
+            if (wide_out) MAT_STORE_HALF(o_row, (col_off) + lane_col, v); \
+            else MAT_STORE_HALF_UNALIGNED(o_row, (col_off) + lane_col, v); \
+        } \
+        uint r_b = q0 + lane_row + 1u; \
+        if (r_b < N) { \
+            uint64_t o_row = out_addr + 2u * (uint64_t(r_b) * uint64_t(H) + uint64_t(head * D)); \
+            vec4 v = vec4(acc[4], acc[5], acc[6], acc[7]) * inv1; \
+            if (wide_out) MAT_STORE_HALF(o_row, (col_off) + lane_col, v); \
+            else MAT_STORE_HALF_UNALIGNED(o_row, (col_off) + lane_col, v); \
+        } \
+    }
+    VA_STORE_BLK(acc0, 0u)
+    VA_STORE_BLK(acc1, 16u)
+    VA_STORE_BLK(acc2, 32u)
+    VA_STORE_BLK(acc3, 48u)
+    if (lane_col >= 8u) {
+        VA_STORE_BLK(acc4, TAIL_COL0)
+    }
+#undef VA_STORE_BLK
+}
+#endif
+
+#ifdef KERNEL_vision_attn_m8_d72
+// Hardware 8x8x8 BF16 cooperative-matrix FlashAttention for D = 72 on non-NAX
+// GPUs exposing `matrix8_bf16()` (Apple M4 G16G):
+// - 4 subgroups/WG (128 threads), 8 query rows/SG -> BQ = 32 rows/WG.
+// - Walks BK = 32 keys per tile with coalesced K/V staging in shared memory
+//   (32x72 BF16 each = 9.2 KB total), 8x8x8 BF16 coopMatMulAdd for both QK^T
+//   and PV, 32-wide subgroup online softmax, and lazy O-accumulator rescaling
+//   (skipped completely whenever row max is unchanged for the tile).
+// Grid: (ceil(N / 32), heads, 1), threadgroup: (128, 1, 1).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+#define VAM8_A coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define VAM8_B coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define VAM8_C coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define VAM8_D 72u
+#define VAM8_BQ 32u
+#define VAM8_BK 32u
+#define VAM8_STRIDE 72u
+
+shared bfloat16_t vam8_k[VAM8_BK * VAM8_STRIDE];
+shared bfloat16_t vam8_v[VAM8_BK * VAM8_STRIDE];
+shared float vam8_s[4u * 8u * VAM8_BK];
+shared bfloat16_t vam8_p[4u * 8u * VAM8_BK];
+
+bfloat16_t vam8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t vam8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+
+void main() {
+    uint64_t qkv = arg(0), out_addr = arg(1);
+    uint N = arg_u32(2), H = arg_u32(3);
+    float scale = arg_f32(4);
+    uint q_wg = gl_WorkGroupID.x * VAM8_BQ;
+    uint head = gl_WorkGroupID.y;
+    if (q_wg >= N) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint last_row = N - 1u;
+    uint stride = 3u * H;
+    bool aligned4 = ((qkv & 3u) == 0u) && ((stride & 1u) == 0u);
+
+    uint64_t q_head = qkv + 2u * uint64_t(head * VAM8_D);
+    uint64_t k_head = qkv + 2u * uint64_t(H + head * VAM8_D);
+    uint64_t v_head = qkv + 2u * uint64_t(2u * H + head * VAM8_D);
+
+    // 128 threads stage 32x72 = 1152 bf16 pairs (9 pairs/thread: row = tid/4,
+    // 4 threads/row covering 36 pairs -> 9 pairs each).
+    uint ld_row = tid >> 2u;
+    uint ld_t = tid & 3u;
+    uint ld_c0 = ld_t * 18u;
+
+    // Prologue: load Q[q_wg .. q_wg+31, 0..71] into vam8_k, then into q_frag[9].
+    {
+        uint qr = min(q_wg + ld_row, last_row);
+        uint64_t qa = q_head + 2u * uint64_t(qr) * uint64_t(stride);
+        uint dst = ld_row * VAM8_STRIDE + ld_c0;
+        if (aligned4) {
+            [[unroll]] for (uint p = 0u; p < 9u; ++p) {
+                uint w = U32RO(qa).v[(ld_c0 >> 1u) + p];
+                vam8_k[dst + 2u * p] = vam8_lo(w);
+                vam8_k[dst + 2u * p + 1u] = vam8_hi(w);
+            }
+        } else {
+            [[unroll]] for (uint c = 0u; c < 18u; ++c) {
+                vam8_k[dst + c] = BF16(qa).v[ld_c0 + c];
+            }
+        }
     }
     barrier();
 
-    uint64_t q_head = qkv + 2 * (uint64_t(q0) * stride + head * D);
-    uint64_t k_head = qkv + 2 * uint64_t(H + head * D);
-    uint64_t v_head = qkv + 2 * uint64_t(2 * H + head * D);
+    VAM8_A q_frag[9];
+    [[unroll]] for (uint d = 0u; d < 9u; ++d) {
+        coopMatLoad(q_frag[d], vam8_k, (sg * 8u) * VAM8_STRIDE + 8u * d, VAM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
 
-    MatA qa[2][DEPTH_BLOCKS];
-    for (uint r = 0; r < 2; ++r) {
-        uint rows = uint(clamp(len - q0 - int(16 * r), 0, 16));
-        uint64_t q_rows = q_head + 2 * uint64_t(16 * r) * stride;
-        for (uint d0 = 0; d0 < DEPTH_BLOCKS; ++d0) {
-            uint depth = min(16u, D - 16 * d0);
-            if (rows < 16 || depth < 16) {
-                MAT_STAGE(q_rows + 2 * (16 * d0), stride, rows, depth)
-                MAT_LOAD_STAGED_A(qa[r][d0]);
-            } else {
-                MAT_LOAD_A(qa[r][d0], BF16(q_rows).v, 16 * d0, stride);
-            }
-        }
+    VAM8_C o_frag[9];
+    [[unroll]] for (uint d = 0u; d < 9u; ++d) o_frag[d] = VAM8_C(0.0);
+    float m_row[8], l_row[8];
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        m_row[r] = -1.0 / 0.0;
+        l_row[r] = 0.0;
     }
 
-    MatC acc[3];
-    for (uint i = 0; i < 3; ++i) acc[i] = MatC(0.0);
-    // acc[0], acc[1]: columns 16 s.. of row blocks 0, 1; acc[2]: columns
-    // TAIL_COL0.. of row block s (subgroups 0 and 1).
-    bool has_tail = s < 2;
+    uint sg_base = sg * 256u;
+    uint e0 = 2u * lane, lr0 = e0 >> 3u, e1 = e0 + 1u, lr1 = e1 >> 3u;
 
-    uint row = tid / LANES;
-    uint lane = tid % LANES;
-    const uint cols = BK / LANES;
-    uint j0 = lane * cols;
-
-    for (int k0 = 0; k0 < len; k0 += BK) {
-        // S = Q K^T, this subgroup's key columns.
+    for (uint k0 = 0u; k0 < N; k0 += VAM8_BK) {
+        // Stage K and V [k0 .. k0+31, 0..71] into shared memory.
         {
-            int kb = k0 + int(16 * s);
-            uint keys = uint(clamp(len - kb, 0, 16));
-            MatC sacc[2];
-            sacc[0] = MatC(0.0);
-            sacc[1] = MatC(0.0);
-            if (keys > 0) {
-                uint64_t k_rows = k_head + 2 * uint64_t(kb) * stride;
-                for (uint d0 = 0; d0 < DEPTH_BLOCKS; ++d0) {
-                    uint depth = min(16u, D - 16 * d0);
-                    MatB kb_m;
-                    if (keys < 16 || depth < 16) {
-                        MAT_STAGE(k_rows + 2 * (16 * d0), stride, keys, depth)
-                        MAT_LOAD_STAGED_B(kb_m);
-                    } else {
-                        MAT_LOAD_B(kb_m, BF16(k_rows).v, 16 * d0, stride);
-                    }
-                    sacc[0] = coopMatMulAdd(qa[0][d0], kb_m, sacc[0]);
-                    sacc[1] = coopMatMulAdd(qa[1][d0], kb_m, sacc[1]);
+            uint kr = min(k0 + ld_row, last_row);
+            uint64_t ka = k_head + 2u * uint64_t(kr) * uint64_t(stride);
+            uint64_t va = v_head + 2u * uint64_t(kr) * uint64_t(stride);
+            uint dst = ld_row * VAM8_STRIDE + ld_c0;
+            if (aligned4) {
+                [[unroll]] for (uint p = 0u; p < 9u; ++p) {
+                    uint kw = U32RO(ka).v[(ld_c0 >> 1u) + p];
+                    uint vw = U32RO(va).v[(ld_c0 >> 1u) + p];
+                    vam8_k[dst + 2u * p] = vam8_lo(kw);
+                    vam8_k[dst + 2u * p + 1u] = vam8_hi(kw);
+                    vam8_v[dst + 2u * p] = vam8_lo(vw);
+                    vam8_v[dst + 2u * p + 1u] = vam8_hi(vw);
                 }
-            }
-            for (uint r = 0; r < 2; ++r) {
-                for (uint e = 0; e < 8; ++e) {
-                    s_tile[(16 * r + mat_row(e)) * BK + 16 * s + mat_col(e)] = sacc[r][e];
-                }
-            }
-        }
-        barrier();
-
-        // Every key of the image is visible: only the ragged last tile masks.
-        int limit = min(len - k0, BK);
-        float prev_max = row_max[row];
-        float local_m = prev_max;
-        for (uint j = j0; j < j0 + cols; ++j) {
-            if (int(j) < limit) local_m = max(local_m, s_tile[row * BK + j] * scale);
-        }
-        for (uint off = 1u; off < LANES; off <<= 1) {
-            local_m = max(local_m, subgroupShuffleXor(local_m, off));
-        }
-        float mx = local_m;
-        float alpha = exp(prev_max - mx);
-        float psum = 0.0;
-        for (uint j = j0; j < j0 + cols; ++j) {
-            float p = 0.0;
-            if (int(j) < limit) p = exp(s_tile[row * BK + j] * scale - mx);
-            p_tile[row * BK + j] = bfloat16_t(p);
-            psum += p;
-        }
-        for (uint off = 1u; off < LANES; off <<= 1) {
-            psum += subgroupShuffleXor(psum, off);
-        }
-        if (lane == 0u) {
-            row_sum[row] = row_sum[row] * alpha + psum;
-            row_max[row] = mx;
-            row_alpha[row] = alpha;
-        }
-        barrier();
-
-        for (uint e = 0; e < 8; ++e) {
-            acc[0][e] *= row_alpha[mat_row(e)];
-            acc[1][e] *= row_alpha[16 + mat_row(e)];
-            if (has_tail) acc[2][e] *= row_alpha[16 * s + mat_row(e)];
-        }
-        // O += P V over the tile's keys.
-        for (uint kk = 0; kk < BK / 16; ++kk) {
-            int kb = k0 + int(16 * kk);
-            uint keys = uint(clamp(len - kb, 0, 16));
-            if (keys == 0) break;
-            uint64_t v_rows = v_head + 2 * uint64_t(kb) * stride;
-            MatA pa0, pa1;
-            coopMatLoad(pa0, p_tile, 16 * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(pa1, p_tile, 16 * BK + 16 * kk, BK, gl_CooperativeMatrixLayoutRowMajor);
-            // V's rows are the keys (B's rows here, not its columns).
-            MatB vb;
-            if (keys < 16) {
-                MAT_STAGE(v_rows + 2 * (16 * s), stride, keys, 16)
-                coopMatLoad(vb, mat_stage, gl_SubgroupID * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
             } else {
-                coopMatLoad(vb, BF16(v_rows).v, 16 * s, stride, gl_CooperativeMatrixLayoutRowMajor);
-            }
-            acc[0] = coopMatMulAdd(pa0, vb, acc[0]);
-            acc[1] = coopMatMulAdd(pa1, vb, acc[1]);
-            if (has_tail) {
-                if (keys < 16) {
-                    MAT_STAGE(v_rows + 2 * TAIL_COL0, stride, keys, 16)
-                    coopMatLoad(vb, mat_stage, gl_SubgroupID * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
-                } else {
-                    coopMatLoad(vb, BF16(v_rows).v, TAIL_COL0, stride, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint c = 0u; c < 18u; ++c) {
+                    vam8_k[dst + c] = BF16(ka).v[ld_c0 + c];
+                    vam8_v[dst + c] = BF16(va).v[ld_c0 + c];
                 }
-                if (s == 0) acc[2] = coopMatMulAdd(pa0, vb, acc[2]);
-                else acc[2] = coopMatMulAdd(pa1, vb, acc[2]);
             }
         }
-        // Finish with p_tile and s_tile before the next tile rewrites them.
+        barrier();
+
+        // QK^T: S[8, 32] = Q[8, 72] * K[32, 72]^T using 8x8x8 BF16 coopmat.
+        VAM8_C s_acc[4];
+        [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) s_acc[kb] = VAM8_C(0.0);
+        [[unroll]] for (uint d = 0u; d < 9u; ++d) {
+            [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+                VAM8_B kf;
+                coopMatLoad(kf, vam8_k, (kb * 8u) * VAM8_STRIDE + 8u * d, VAM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                s_acc[kb] = coopMatMulAdd(q_frag[d], kf, s_acc[kb]);
+            }
+        }
+        [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+            coopMatStore(s_acc[kb], vam8_s, sg_base + 8u * kb, VAM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+        // Online softmax across 32 keys (lane == key col 0..31), 8 rows/SG.
+        float alpha_r[8];
+        bool need_rescale = false;
+        bool col_valid = (k0 + lane) < N;
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            float sc = col_valid ? (vam8_s[sg_base + r * VAM8_BK + lane] * scale) : (-1.0 / 0.0);
+            float bmax = subgroupMax(sc);
+            float mn = max(m_row[r], bmax);
+            float alpha = (l_row[r] > 0.0) ? exp(m_row[r] - mn) : 0.0;
+            float w = col_valid ? exp(sc - mn) : 0.0;
+            float rsum = subgroupAdd(w);
+            l_row[r] = l_row[r] * alpha + rsum;
+            m_row[r] = mn;
+            alpha_r[r] = alpha;
+            if (k0 > 0u && alpha != 1.0) need_rescale = true;
+            vam8_p[sg_base + r * VAM8_BK + lane] = bfloat16_t(w);
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+        // Lazy rescale of o_frag[0..9] through private per-SG vam8_s slice
+        // (skipped completely whenever all 8 rows kept their running max).
+        if (need_rescale) {
+            [[unroll]] for (uint d = 0u; d < 9u; ++d) {
+                coopMatStore(o_frag[d], vam8_s, sg_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                vam8_s[sg_base + e0] *= alpha_r[lr0];
+                vam8_s[sg_base + e1] *= alpha_r[lr1];
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                coopMatLoad(o_frag[d], vam8_s, sg_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+
+        // PV: O[8, 72] += P[8, 32] * V[32, 72].
+        [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+            VAM8_A pf;
+            coopMatLoad(pf, vam8_p, sg_base + 8u * kb, VAM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint d = 0u; d < 9u; ++d) {
+                VAM8_B vf;
+                coopMatLoad(vf, vam8_v, (kb * 8u) * VAM8_STRIDE + 8u * d, VAM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                o_frag[d] = coopMatMulAdd(pf, vf, o_frag[d]);
+            }
+        }
         barrier();
     }
 
-    for (uint b = 0; b < 3; ++b) {
-        if (b == 2 && !has_tail) break;
-        uint r0 = b == 2 ? 16 * s : 16 * b;
-        uint c0 = b == 2 ? TAIL_COL0 : 16 * s;
-        for (uint e = 0; e < 8; ++e) {
-            uint r = r0 + mat_row(e), col = c0 + mat_col(e);
-            // The tail block keeps the columns past the four full blocks.
-            if (b == 2 && col < 64) continue;
-            if (q0 + int(r) < len) {
-                BF16 o = BF16(out_addr + 2 * (uint64_t(q0 + int(r)) * H + head * D));
-                o.v[col] = bfloat16_t(acc[b][e] / row_sum[r]);
-            }
+    // Epilogue: normalize and store O[8, 72] to BF16 out[N, H].
+    uint r0_g = q_wg + sg * 8u + lr0;
+    uint r1_g = q_wg + sg * 8u + lr1;
+    uint lc0 = e0 & 7u, lc1 = e1 & 7u;
+    float inv0 = (l_row[lr0] > 0.0) ? (1.0 / l_row[lr0]) : 0.0;
+    float inv1 = (l_row[lr1] > 0.0) ? (1.0 / l_row[lr1]) : 0.0;
+    [[unroll]] for (uint d = 0u; d < 9u; ++d) {
+        coopMatStore(o_frag[d], vam8_s, sg_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        if (r0_g < N) {
+            uint64_t oa = out_addr + 2u * (uint64_t(r0_g) * uint64_t(H) + uint64_t(head * VAM8_D + 8u * d + lc0));
+            U16(oa).v[0] = bf16_bits(vam8_s[sg_base + e0] * inv0);
         }
+        if (r1_g < N) {
+            uint64_t oa = out_addr + 2u * (uint64_t(r1_g) * uint64_t(H) + uint64_t(head * VAM8_D + 8u * d + lc1));
+            U16(oa).v[0] = bf16_bits(vam8_s[sg_base + e1] * inv1);
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     }
 }
 #endif
 
 #ifdef KERNEL_vision_attn_scalar_d72
-// Non-matrix-unit fallback for full bidirectional vision attention (D = 72).
-// One 128-thread workgroup per (query_row, head), walking 64-key tiles with
-// f32 online softmax and zero BFloat16/CooperativeMatrix SPIR-V capabilities.
+// Non-matrix-unit bidirectional vision attention (D = 72), exact original
+// (N, heads, 1) x (128, 1, 1) grid with 4-subgroup K-split:
+// zero barriers inside the K/V loop and 1 single barrier at the end to merge
+// the 4 subgroups' online-softmax partials (replaces 4 barriers/64-key tile
+// and single-thread softmax). Zero BFloat16/CooperativeMatrix capabilities.
 #define D 72u
-#define BK 64u
 
-shared float q_sh[D];
-shared float s_part[128];
-shared float s_tile[BK];
-shared float p_tile[BK];
-shared float sh_alpha;
-shared float sh_l;
+shared float va_sc_m[4];
+shared float va_sc_l[4];
+shared vec2 va_sc_lo[4 * 32];
+shared vec2 va_sc_hi[4 * 4];
+
+vec2 va_bf16_v2(uint w) {
+    return vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xffff0000u));
+}
+
+vec2 va_load_bf16_v2(uint64_t addr, uint idx, bool al4) {
+    if (al4) {
+        return va_bf16_v2(U32RO(addr).v[idx]);
+    }
+    U16 p = U16(addr);
+    return vec2(bf16_value(p.v[2u * idx]), bf16_value(p.v[2u * idx + 1u]));
+}
+
+void va_store_bf16_v2(uint64_t addr, uint idx, vec2 v, bool al4) {
+    uint16_t b0 = bf16_bits(v.x);
+    uint16_t b1 = bf16_bits(v.y);
+    if (al4) {
+        U32(addr).v[idx] = uint(b0) | (uint(b1) << 16u);
+    } else {
+        U16 p = U16(addr);
+        p.v[2u * idx] = b0;
+        p.v[2u * idx + 1u] = b1;
+    }
+}
 
 void main() {
     uint64_t qkv = arg(0), out_addr = arg(1);
@@ -294,73 +773,880 @@ void main() {
     float scale = arg_f32(4);
     uint q0 = threadgroup_position_in_grid.x;
     uint head = threadgroup_position_in_grid.y;
-    uint tid = thread_index_in_threadgroup;
     if (q0 >= N) return;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    bool qkv_al4 = (uint(qkv) & 3u) == 0u;
+    bool out_al4 = (uint(out_addr) & 3u) == 0u;
 
     uint stride = 3u * H;
-    uint64_t q_addr = qkv + 2 * (uint64_t(q0) * stride + head * D);
-    uint64_t k_head = qkv + 2 * uint64_t(H + head * D);
-    uint64_t v_head = qkv + 2 * uint64_t(2u * H + head * D);
+    uint64_t q_addr = qkv + 2u * (uint64_t(q0) * uint64_t(stride) + uint64_t(head * D));
+    uint64_t k_head = qkv + 2u * uint64_t(H + head * D);
+    uint64_t v_head = qkv + 2u * uint64_t(2u * H + head * D);
 
-    if (tid < D) {
-        q_sh[tid] = bf16_value(U16(q_addr).v[tid]);
+    vec2 q_lo = va_load_bf16_v2(q_addr, lane, qkv_al4);
+    vec2 q_hi = (lane < 4u) ? va_load_bf16_v2(q_addr, 32u + lane, qkv_al4) : vec2(0.0);
+
+    uint per_sg = (N + 3u) >> 2u;
+    uint my_start = sg * per_sg;
+    uint my_end = min(my_start + per_sg, N);
+
+    float rmax = -1.0 / 0.0;
+    float rsum = 0.0;
+    vec2 acc_lo = vec2(0.0);
+    vec2 acc_hi = vec2(0.0);
+
+    uint k = my_start;
+    uint64_t stride_bytes = uint64_t(stride) * 2u;
+    for (; k + 4u <= my_end; k += 4u) {
+        float sc[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t ka = k_head + uint64_t(k + j) * stride_bytes;
+            vec2 k_lo = va_load_bf16_v2(ka, lane, qkv_al4);
+            vec2 k_hi = (lane < 4u) ? va_load_bf16_v2(ka, 32u + lane, qkv_al4) : vec2(0.0);
+            float dp = dot(q_lo, k_lo) + dot(q_hi, k_hi);
+            sc[j] = subgroupAdd(dp) * scale;
+        }
+        float bmax = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+        float m_new = max(rmax, bmax);
+        float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
+        vec4 w = vec4(exp(sc[0] - m_new), exp(sc[1] - m_new), exp(sc[2] - m_new), exp(sc[3] - m_new));
+        rsum = rsum * alpha + ((w.x + w.y) + (w.z + w.w));
+        rmax = m_new;
+        acc_lo *= alpha;
+        acc_hi *= alpha;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t va = v_head + uint64_t(k + j) * stride_bytes;
+            acc_lo = fma(vec2(w[j]), va_load_bf16_v2(va, lane, qkv_al4), acc_lo);
+            if (lane < 4u) acc_hi = fma(vec2(w[j]), va_load_bf16_v2(va, 32u + lane, qkv_al4), acc_hi);
+        }
     }
+    for (; k < my_end; ++k) {
+        uint64_t off_b = uint64_t(k) * stride_bytes;
+        vec2 k_lo = va_load_bf16_v2(k_head + off_b, lane, qkv_al4);
+        vec2 k_hi = (lane < 4u) ? va_load_bf16_v2(k_head + off_b, 32u + lane, qkv_al4) : vec2(0.0);
+        float s = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * scale;
+        float m_new = max(rmax, s);
+        float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
+        float w = exp(s - m_new);
+        rsum = rsum * alpha + w;
+        rmax = m_new;
+        acc_lo = fma(vec2(w), va_load_bf16_v2(v_head + off_b, lane, qkv_al4), acc_lo * alpha);
+        if (lane < 4u) acc_hi = fma(vec2(w), va_load_bf16_v2(v_head + off_b, 32u + lane, qkv_al4), acc_hi * alpha);
+    }
+
+    if (lane == 0u) {
+        va_sc_m[sg] = rmax;
+        va_sc_l[sg] = rsum;
+    }
+    va_sc_lo[sg * 32u + lane] = acc_lo;
+    if (lane < 4u) va_sc_hi[sg * 4u + lane] = acc_hi;
     barrier();
 
-    float acc = 0.0;
-    float m_cur = -1.0 / 0.0;
-    float l_cur = 0.0;
+    if (sg != 0u) return;
 
-    for (uint k0 = 0u; k0 < N; k0 += BK) {
-        uint limit = min(N - k0, BK);
-        uint kj = tid >> 1u;
-        uint half_idx = tid & 1u;
-        if (kj < limit) {
-            U16 k_row = U16(k_head + 2 * uint64_t(k0 + kj) * stride);
-            uint d_lo = half_idx * (D / 2u);
-            float dot = 0.0;
-            for (uint d = d_lo; d < d_lo + (D / 2u); ++d) {
-                dot += q_sh[d] * bf16_value(k_row.v[d]);
+    float g_max = -1.0 / 0.0;
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        if (va_sc_l[s] > 0.0) g_max = max(g_max, va_sc_m[s]);
+    }
+    float g_sum = 0.0;
+    vec2 out_lo = vec2(0.0);
+    vec2 out_hi = vec2(0.0);
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        float ls = va_sc_l[s];
+        if (ls > 0.0) {
+            float f = exp(va_sc_m[s] - g_max);
+            g_sum += ls * f;
+            out_lo = fma(vec2(f), va_sc_lo[s * 32u + lane], out_lo);
+            if (lane < 4u) out_hi = fma(vec2(f), va_sc_hi[s * 4u + lane], out_hi);
+        }
+    }
+    float inv = g_sum > 0.0 ? (1.0 / g_sum) : 0.0;
+    uint64_t o_addr = out_addr + 2u * (uint64_t(q0) * uint64_t(H) + uint64_t(head * D));
+    va_store_bf16_v2(o_addr, lane, out_lo * inv, out_al4);
+    if (lane < 4u) {
+        va_store_bf16_v2(o_addr, 32u + lane, out_hi * inv, out_al4);
+    }
+}
+#endif
+
+#ifdef KERNEL_vision_attn_row4_d72
+// Matrix-free 4-query-rows-per-subgroup bidirectional vision attention (D = 72):
+// 4 subgroups/WG = 16 query rows/WG, zero barriers, zero shared memory, 4x KV
+// bandwidth reuse across 4 query rows in registers, 4-key unrolled online
+// softmax. Works on M1 G13G through M4 G16G with zero BFloat16/CoopMat caps.
+// Grid: (ceil(N / 16), heads, 1), threadgroup: (128, 1, 1).
+#define D 72u
+
+vec2 var4_bf16_v2(uint w) {
+    return vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xffff0000u));
+}
+
+void main() {
+    uint64_t qkv = arg(0), out_addr = arg(1);
+    uint N = arg_u32(2), H = arg_u32(3);
+    float scale = arg_f32(4);
+    uint q_base = (gl_WorkGroupID.x * 4u + gl_SubgroupID) * 4u;
+    uint head = gl_WorkGroupID.y;
+    if (q_base >= N) return;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint stride = 3u * H;
+    uint64_t q_head = qkv + 2u * uint64_t(head * D);
+    uint64_t k_head = qkv + 2u * uint64_t(H + head * D);
+    uint64_t v_head = qkv + 2u * uint64_t(2u * H + head * D);
+
+    vec2 q_lo[4], q_hi[4];
+    float rmax[4], rsum[4];
+    vec2 acc_lo[4], acc_hi[4];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        uint qr = min(q_base + r, N - 1u);
+        uint64_t qa = q_head + 2u * uint64_t(qr) * uint64_t(stride);
+        q_lo[r] = var4_bf16_v2(U32RO(qa).v[lane]);
+        q_hi[r] = (lane < 4u) ? var4_bf16_v2(U32RO(qa).v[32u + lane]) : vec2(0.0);
+        rmax[r] = -1.0 / 0.0;
+        rsum[r] = 0.0;
+        acc_lo[r] = vec2(0.0);
+        acc_hi[r] = vec2(0.0);
+    }
+
+    uint k = 0u;
+    uint64_t stride_bytes = uint64_t(stride) * 2u;
+    for (; k + 4u <= N; k += 4u) {
+        vec4 sc[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t ka = k_head + uint64_t(k + j) * stride_bytes;
+            vec2 k_lo = var4_bf16_v2(U32RO(ka).v[lane]);
+            vec2 k_hi = (lane < 4u) ? var4_bf16_v2(U32RO(ka).v[32u + lane]) : vec2(0.0);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                sc[r][j] = subgroupAdd(dot(q_lo[r], k_lo) + dot(q_hi[r], k_hi)) * scale;
             }
-            s_part[tid] = dot;
         }
-        barrier();
-
-        if (tid < limit) {
-            s_tile[tid] = (s_part[2u * tid] + s_part[2u * tid + 1u]) * scale;
+        vec4 w[4];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            float bmax = max(max(sc[r].x, sc[r].y), max(sc[r].z, sc[r].w));
+            float m_new = max(rmax[r], bmax);
+            float alpha = (rsum[r] > 0.0) ? exp(rmax[r] - m_new) : 0.0;
+            w[r] = exp(sc[r] - vec4(m_new));
+            rsum[r] = rsum[r] * alpha + ((w[r].x + w[r].y) + (w[r].z + w[r].w));
+            rmax[r] = m_new;
+            acc_lo[r] *= alpha;
+            acc_hi[r] *= alpha;
         }
-        barrier();
-
-        if (tid == 0u) {
-            float mx = m_cur;
-            for (uint j = 0u; j < limit; ++j) mx = max(mx, s_tile[j]);
-            float alpha = (m_cur == -1.0 / 0.0) ? 0.0 : exp(m_cur - mx);
-            float psum = 0.0;
-            for (uint j = 0u; j < limit; ++j) {
-                float p = exp(s_tile[j] - mx);
-                p_tile[j] = p;
-                psum += p;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t va = v_head + uint64_t(k + j) * stride_bytes;
+            vec2 v_lo = var4_bf16_v2(U32RO(va).v[lane]);
+            vec2 v_hi = (lane < 4u) ? var4_bf16_v2(U32RO(va).v[32u + lane]) : vec2(0.0);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                acc_lo[r] = fma(vec2(w[r][j]), v_lo, acc_lo[r]);
+                if (lane < 4u) acc_hi[r] = fma(vec2(w[r][j]), v_hi, acc_hi[r]);
             }
-            sh_alpha = alpha;
-            m_cur = mx;
-            l_cur = l_cur * alpha + psum;
-            sh_l = l_cur;
+        }
+    }
+    for (; k < N; ++k) {
+        uint64_t off_b = uint64_t(k) * stride_bytes;
+        vec2 k_lo = var4_bf16_v2(U32RO(k_head + off_b).v[lane]);
+        vec2 k_hi = (lane < 4u) ? var4_bf16_v2(U32RO(k_head + off_b).v[32u + lane]) : vec2(0.0);
+        vec2 v_lo = var4_bf16_v2(U32RO(v_head + off_b).v[lane]);
+        vec2 v_hi = (lane < 4u) ? var4_bf16_v2(U32RO(v_head + off_b).v[32u + lane]) : vec2(0.0);
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            float s = subgroupAdd(dot(q_lo[r], k_lo) + dot(q_hi[r], k_hi)) * scale;
+            float m_new = max(rmax[r], s);
+            float alpha = (rsum[r] > 0.0) ? exp(rmax[r] - m_new) : 0.0;
+            float w = exp(s - m_new);
+            rsum[r] = rsum[r] * alpha + w;
+            rmax[r] = m_new;
+            acc_lo[r] = fma(vec2(w), v_lo, acc_lo[r] * alpha);
+            if (lane < 4u) acc_hi[r] = fma(vec2(w), v_hi, acc_hi[r] * alpha);
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        uint qr = q_base + r;
+        if (qr < N) {
+            float inv = rsum[r] > 0.0 ? (1.0 / rsum[r]) : 0.0;
+            uint64_t o_addr = out_addr + 2u * (uint64_t(qr) * uint64_t(H) + uint64_t(head * D));
+            vec2 r_lo = acc_lo[r] * inv;
+            U32(o_addr).v[lane] = uint(bf16_bits(r_lo.x)) | (uint(bf16_bits(r_lo.y)) << 16u);
+            if (lane < 4u) {
+                vec2 r_hi = acc_hi[r] * inv;
+                U32(o_addr).v[32u + lane] = uint(bf16_bits(r_hi.x)) | (uint(bf16_bits(r_hi.y)) << 16u);
+            }
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// Fused-epilogue vision GEMMs:
+//   C[M, N] = epilogue(A[M, K] * B[N, K]^T + bias[N], C[M, N])
+//   epilogue = 0: bias only
+//   epilogue = 1: bf16(gelu_tanh(bf16(acc + bias)))
+//   epilogue = 2: bf16(gelu_erf(bf16(acc + bias)))
+//   epilogue = 3: bf16(C[row, col] + bf16(acc + bias))   (in-place residual add)
+// Buffers: 0 A (BF16 [M, K]), 1 B (BF16 [N, K]), 2 C (BF16 [M, N]), 3 bias (BF16 [N]).
+// Params: 4 K, 5 N, 6 M, 7 epilogue.
+// ===========================================================================
+
+#ifdef KERNEL_vision_gemm_nax_p32
+// High-throughput 2-subgroup 64x64 NAX BF16 vision GEMM (32x64 per subgroup,
+// 8 MatC accumulators = 1.0 load/MMA, pipelined B loads overlapped with MMA,
+// 8-wide N-strip L2 tile swizzle, K % 64 tail in 16-elem steps, wide U32x2
+// bias/residual loads, and fused bias/GELU/residual epilogues).
+// Grid: (ceil(N / 64), ceil(M / 64), 1), threadgroup: (64, 1, 1).
+#define VGP_A_LOAD(m, at0, at1) \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1], m##02 = aw.v[(at0) + 2], m##03 = aw.v[(at0) + 3]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1], m##12 = aw.v[(at1) + 2], m##13 = aw.v[(at1) + 3];
+#define VGP_A_BLOCK(m, v) \
+    MatA m##0, m##1, m##2, m##3; \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+#define VGP_B_LOAD(bb, at) \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)], w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define VGP_B_STEP(bb, t) \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3) \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb); \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define VGP_B_BLOCK(bb) VGP_B_STEP(bb, 0) VGP_B_STEP(bb, 1) VGP_B_STEP(bb, 2) VGP_B_STEP(bb, 3)
+#define VGP_GROUP(at) { \
+    VGP_A_LOAD(va, a00 + g, a01 + g) \
+    VGP_A_BLOCK(ma, va) \
+    VGP_A_LOAD(vc, a10 + g, a11 + g) \
+    VGP_B_LOAD(0, at) \
+    VGP_A_BLOCK(mc, vc) \
+    MatB mb; \
+    VGP_B_LOAD(1, at) VGP_B_BLOCK(0) \
+    VGP_B_LOAD(2, at) VGP_B_BLOCK(1) \
+    VGP_B_LOAD(3, at) VGP_B_BLOCK(2) \
+    VGP_B_BLOCK(3) \
+}
+#define VGP_B_INSIDE(bb, j) (b_at + g + (16u * bb + j) * K8)
+#define VGP_B_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K8 + b_vec + g)
+
+vec4 vgp_bf16_v4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+
+void main() {
+    uint64_t a = arg(0), b = arg(1), c = arg(2), bias_addr = arg(3);
+    uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), epilogue = arg_u32(7);
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    uint num_x = gl_NumWorkGroups.x;
+    uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        uint linear = tile_y * num_x + tile_x;
+        uint strip_size = SW * num_y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+    uint row0 = tile_y * 64u + 32u * gl_SubgroupID;
+    uint col0 = tile_x * 64u;
+    if (row0 >= M || col0 >= N) return;
+    uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+    uint K64 = K & ~63u;
+    uint K8 = K >> 3u, G8 = K64 >> 3u;
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    uint a_vec = 4u * a_half;
+    uint r00 = min(row0 + lane_row, M - 1u), r01 = min(row0 + lane_row + 1u, M - 1u);
+    uint r10 = min(row0 + 16u + lane_row, M - 1u), r11 = min(row0 + 16u + lane_row + 1u, M - 1u);
+    uint a00 = r00 * K8 + a_vec, a01 = r01 * K8 + a_vec;
+    uint a10 = r10 * K8 + a_vec, a11 = r11 * K8 + a_vec;
+    uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    uint b_at = b_col * K8 + b_vec;
+    if (col0 + 64u <= N) {
+        for (uint g = 0u; g < G8; g += 8u) VGP_GROUP(VGP_B_INSIDE)
+    } else {
+        for (uint g = 0u; g < G8; g += 8u) VGP_GROUP(VGP_B_CLAMPED)
+    }
+
+    // Handle K % 64 tail in 16-element steps (e.g. fc2 K = 4304 = 67*64 + 16).
+    for (uint k0 = K64; k0 < K; k0 += 16u) {
+        uint64_t ar00 = a + 2u * uint64_t(r00) * uint64_t(K);
+        uint64_t ar01 = a + 2u * uint64_t(r01) * uint64_t(K);
+        uint64_t ar10 = a + 2u * uint64_t(r10) * uint64_t(K);
+        uint64_t ar11 = a + 2u * uint64_t(r11) * uint64_t(K);
+        MatA ta0, ta1;
+        MAT_A_OF_ROWS(ta0, MAT_VECTOR(ar00, k0 + 8u * a_half), MAT_VECTOR(ar01, k0 + 8u * a_half), odd16)
+        MAT_A_OF_ROWS(ta1, MAT_VECTOR(ar10, k0 + 8u * a_half), MAT_VECTOR(ar11, k0 + 8u * a_half), odd16)
+        [[unroll]] for (uint bb = 0u; bb < 4u; ++bb) {
+            uint c_b = col0 + 16u * bb + lane_col;
+            uint64_t br0 = b + 2u * uint64_t(min(c_b, N - 1u)) * uint64_t(K);
+            uint64_t br1 = b + 2u * uint64_t(min(c_b + 1u, N - 1u)) * uint64_t(K);
+            uint64_t br2 = b + 2u * uint64_t(min(c_b + 2u, N - 1u)) * uint64_t(K);
+            uint64_t br3 = b + 2u * uint64_t(min(c_b + 3u, N - 1u)) * uint64_t(K);
+            uint off = k0 + lane_row;
+            MatB tb;
+            MAT_B_OF_PAIRS(tb, MAT_PAIR(br0, off), MAT_PAIR(br1, off), MAT_PAIR(br2, off), MAT_PAIR(br3, off))
+            if (bb == 0u) { acc00 = coopMatMulAdd(ta0, tb, acc00); acc10 = coopMatMulAdd(ta1, tb, acc10); }
+            else if (bb == 1u) { acc01 = coopMatMulAdd(ta0, tb, acc01); acc11 = coopMatMulAdd(ta1, tb, acc11); }
+            else if (bb == 2u) { acc02 = coopMatMulAdd(ta0, tb, acc02); acc12 = coopMatMulAdd(ta1, tb, acc12); }
+            else { acc03 = coopMatMulAdd(ta0, tb, acc03); acc13 = coopMatMulAdd(ta1, tb, acc13); }
+        }
+    }
+
+    uint64_t c_tile = c + uint64_t(row0) * (2u * uint64_t(N));
+    bool c_wide = ((N & 3u) == 0u) && ((c_tile & 3u) == 0u);
+    bool b_wide = ((N & 3u) == 0u) && ((bias_addr & 3u) == 0u);
+#define VGP_STORE(acc, i, bb) \
+    { \
+        uint col = col0 + 16u * (bb) + lane_col; \
+        if (col < N) { \
+            vec4 bv = vec4(0.0); \
+            if (b_wide) { \
+                bv = vgp_bf16_v4(U32x2RO(bias_addr).v[col >> 2u]); \
+            } else { \
+                for (uint j = 0u; j < 4u && col + j < N; ++j) bv[j] = bf16_value(U16(bias_addr).v[col + j]); \
+            } \
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) { \
+                uint row = 16u * (i) + lane_row + h; \
+                if (row0 + row >= M) continue; \
+                uint64_t c_row = c_tile + 2u * uint64_t(row) * uint64_t(N); \
+                vec4 v = vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]) + bv; \
+                if (epilogue == 3u) { \
+                    vec4 pv = c_wide ? vgp_bf16_v4(U32x2RO(c_row).v[col >> 2u]) : vec4(0.0); \
+                    if (!c_wide) { \
+                        for (uint j = 0u; j < 4u && col + j < N; ++j) pv[j] = bf16_value(U16(c_row).v[col + j]); \
+                    } \
+                    v = vec4(vision_apply_epilogue1(v.x, pv.x, 3u), vision_apply_epilogue1(v.y, pv.y, 3u), \
+                             vision_apply_epilogue1(v.z, pv.z, 3u), vision_apply_epilogue1(v.w, pv.w, 3u)); \
+                } else if (epilogue != 0u) { \
+                    v = vec4(vision_apply_epilogue1(v.x, 0.0, epilogue), vision_apply_epilogue1(v.y, 0.0, epilogue), \
+                             vision_apply_epilogue1(v.z, 0.0, epilogue), vision_apply_epilogue1(v.w, 0.0, epilogue)); \
+                } \
+                if (c_wide) { \
+                    MAT_STORE_HALF(c_row, col, v); \
+                } else { \
+                    for (uint j = 0u; j < 4u && col + j < N; ++j) U16(c_row).v[col + j] = bf16_bits(v[j]); \
+                } \
+            } \
+        } \
+    }
+    VGP_STORE(acc00, 0u, 0u) VGP_STORE(acc01, 0u, 1u) VGP_STORE(acc02, 0u, 2u) VGP_STORE(acc03, 0u, 3u)
+    VGP_STORE(acc10, 1u, 0u) VGP_STORE(acc11, 1u, 1u) VGP_STORE(acc12, 1u, 2u) VGP_STORE(acc13, 1u, 3u)
+#undef VGP_STORE
+}
+#endif
+
+#ifdef KERNEL_vision_gemm_nax_shb8
+// Shared-B 256x64 NAX BF16 vision GEMM for 80-core M5 Ultra (`shb8` layout,
+// 8 subgroups = 256 threads sharing one double-buffered 64x64 B tile -> 8x
+// lower B DRAM bandwidth, 8-wide N-strip L2 swizzle, K % 16 == 0 tail, wide
+// bias/residual loads, and fused bias/GELU/residual epilogue).
+// Grid: (ceil(N / 64), ceil(M / 256), 1), threadgroup: (256, 1, 1).
+#define VSHB_SG 8u
+#define VSHB_WR 2u
+#define VSHB_SUB 32u
+#define VSHB_STEP 64u
+shared uvec4 vshb_tile[2u * VSHB_STEP * 8u];
+
+vec4 vshb_bf16_v4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+
+void main() {
+    const uint64_t a = arg(0), b = arg(1), c = arg(2), bias_addr = arg(3);
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), epilogue = arg_u32(7);
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    uint num_x = gl_NumWorkGroups.x;
+    uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 4u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        uint linear = tile_y * num_x + tile_x;
+        uint strip_size = SW * num_y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+    const uint m0 = tile_y * (VSHB_SG * VSHB_SUB);
+    const uint n0 = tile_x * 64u;
+    if (m0 >= M || n0 >= N) return;
+    const uint sg = gl_SubgroupID;
+    const uint tid = sg * gl_SubgroupSize + gl_SubgroupInvocationID;
+    const uint q = tid & (64u / VSHB_WR - 1u);
+    const uint k8 = tid / (64u / VSHB_WR);
+    const uint K64 = K & ~63u;
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    uint w_row[VSHB_WR];
+    [[unroll]] for (uint r = 0u; r < VSHB_WR; r++) {
+        w_row[r] = min(n0 + VSHB_WR * q + r, N - 1u) * K8;
+    }
+    const uint rows = min(VSHB_SG * VSHB_SUB, M - m0);
+    const uint row0 = VSHB_SUB * sg;
+    const bool working = row0 < rows;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    uint r_cl[4];
+    uint xi[4];
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        r_cl[h] = m0 + min(row0 + 16u * (h >> 1u) + lane_row + (h & 1u), rows - 1u);
+        xi[h] = r_cl[h] * K8 + a_half;
+    }
+    const uint lane_at = lane_row * 8u + (lane_col >> 2u);
+    MatC acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = MatC(0.0);
+    }
+    for (uint k0 = 0u; k0 < K64; k0 += VSHB_STEP) {
+        const uint tile_at = ((k0 >> 6u) & 1u) * (VSHB_STEP * 8u);
+        const uint k_vec = (k0 >> 3u) + k8;
+        const uvec4 v0 = bw.v[w_row[0] + k_vec];
+        const uvec4 v1 = bw.v[w_row[1] + k_vec];
+        const uint at = tile_at + 64u * k8 + (q >> 1u);
+        const uint half_q = q & 1u;
+        // Pack 2 consecutive weight rows per thread; combine pairs of threads
+        // via subgroupShuffleXor(1) so each thread writes 2 uvec4 entries.
+        const uvec4 p0 = uvec4(
+            (v0[0] & 0xffffu) | (v1[0] << 16u),
+            (v0[1] & 0xffffu) | (v1[1] << 16u),
+            (v0[2] & 0xffffu) | (v1[2] << 16u),
+            (v0[3] & 0xffffu) | (v1[3] << 16u));
+        const uvec4 p1 = uvec4(
+            (v0[0] >> 16u) | (v1[0] & 0xffff0000u),
+            (v0[1] >> 16u) | (v1[1] & 0xffff0000u),
+            (v0[2] >> 16u) | (v1[2] & 0xffff0000u),
+            (v0[3] >> 16u) | (v1[3] & 0xffff0000u));
+        const uvec4 o0 = subgroupShuffleXor(p0, 1u);
+        const uvec4 o1 = subgroupShuffleXor(p1, 1u);
+        if (half_q == 0u) {
+            vshb_tile[at]       = uvec4(p0.x, o0.x, p1.x, o1.x);
+            vshb_tile[at + 16u] = uvec4(p0.y, o0.y, p1.y, o1.y);
+        } else {
+            vshb_tile[at + 32u] = uvec4(o0.z, p0.z, o1.z, p1.z);
+            vshb_tile[at + 48u] = uvec4(o0.w, p0.w, o1.w, p1.w);
+        }
+        barrier();
+        if (working) {
+            [[unroll]] for (uint kk = 0u; kk < VSHB_STEP; kk += 16u) {
+                const uint a_at = (k0 + kk) >> 3u;
+                const uint b_at = tile_at + lane_at + kk * 8u;
+                const uvec4 a0 = aw.v[xi[0] + a_at], a1 = aw.v[xi[1] + a_at];
+                const uvec4 a2 = aw.v[xi[2] + a_at], a3 = aw.v[xi[3] + a_at];
+                const uvec4 b0 = vshb_tile[b_at], b1 = vshb_tile[b_at + 4u];
+                const uvec4 b2 = vshb_tile[b_at + 8u], b3 = vshb_tile[b_at + 12u];
+                MatA ma0, ma1;
+                MatB mb;
+                MAT_A_OF_ROWS(ma0, a0, a1, odd16)
+                MAT_A_OF_ROWS(ma1, a2, a3, odd16)
+                MAT_OF_WORDS(mb, b0)
+                acc[0][0] = coopMatMulAdd(ma0, mb, acc[0][0]);
+                acc[1][0] = coopMatMulAdd(ma1, mb, acc[1][0]);
+                MAT_OF_WORDS(mb, b1)
+                acc[0][1] = coopMatMulAdd(ma0, mb, acc[0][1]);
+                acc[1][1] = coopMatMulAdd(ma1, mb, acc[1][1]);
+                MAT_OF_WORDS(mb, b2)
+                acc[0][2] = coopMatMulAdd(ma0, mb, acc[0][2]);
+                acc[1][2] = coopMatMulAdd(ma1, mb, acc[1][2]);
+                MAT_OF_WORDS(mb, b3)
+                acc[0][3] = coopMatMulAdd(ma0, mb, acc[0][3]);
+                acc[1][3] = coopMatMulAdd(ma1, mb, acc[1][3]);
+            }
+        }
+    }
+    if (!working) return;
+    // Handle K % 64 tail in 16-element steps (e.g. fc2 K = 4304).
+    for (uint k0 = K64; k0 < K; k0 += 16u) {
+        const uint a_at = k0 >> 3u;
+        MatA ta0, ta1;
+        MAT_A_OF_ROWS(ta0, aw.v[xi[0] + a_at], aw.v[xi[1] + a_at], odd16)
+        MAT_A_OF_ROWS(ta1, aw.v[xi[2] + a_at], aw.v[xi[3] + a_at], odd16)
+        [[unroll]] for (uint bb = 0u; bb < 4u; ++bb) {
+            uint c_b = n0 + 16u * bb + lane_col;
+            uint64_t br0 = b + 2u * uint64_t(min(c_b, N - 1u)) * uint64_t(K);
+            uint64_t br1 = b + 2u * uint64_t(min(c_b + 1u, N - 1u)) * uint64_t(K);
+            uint64_t br2 = b + 2u * uint64_t(min(c_b + 2u, N - 1u)) * uint64_t(K);
+            uint64_t br3 = b + 2u * uint64_t(min(c_b + 3u, N - 1u)) * uint64_t(K);
+            uint off = k0 + lane_row;
+            MatB tb;
+            MAT_B_OF_PAIRS(tb, MAT_PAIR(br0, off), MAT_PAIR(br1, off), MAT_PAIR(br2, off), MAT_PAIR(br3, off))
+            acc[0][bb] = coopMatMulAdd(ta0, tb, acc[0][bb]);
+            acc[1][bb] = coopMatMulAdd(ta1, tb, acc[1][bb]);
+        }
+    }
+    bool c_wide = ((N & 3u) == 0u) && ((c & 3u) == 0u);
+    bool b_wide = ((N & 3u) == 0u) && ((bias_addr & 3u) == 0u);
+    [[unroll]] for (uint bb = 0u; bb < 4u; ++bb) {
+        uint col = n0 + 16u * bb + lane_col;
+        if (col >= N) continue;
+        vec4 bv = vec4(0.0);
+        if (b_wide) {
+            bv = vshb_bf16_v4(U32x2RO(bias_addr).v[col >> 2u]);
+        } else {
+            for (uint j = 0u; j < 4u && col + j < N; ++j) bv[j] = bf16_value(U16(bias_addr).v[col + j]);
+        }
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                uint r = m0 + row0 + 16u * i + lane_row + h;
+                if (r >= M) continue;
+                uint64_t c_row = c + 2u * uint64_t(r) * uint64_t(N);
+                vec4 v = vec4(acc[i][bb][4u * h], acc[i][bb][4u * h + 1u], acc[i][bb][4u * h + 2u], acc[i][bb][4u * h + 3u]) + bv;
+                if (epilogue == 3u) {
+                    vec4 pv = c_wide ? vshb_bf16_v4(U32x2RO(c_row).v[col >> 2u]) : vec4(0.0);
+                    if (!c_wide) {
+                        for (uint j = 0u; j < 4u && col + j < N; ++j) pv[j] = bf16_value(U16(c_row).v[col + j]);
+                    }
+                    v = vec4(vision_apply_epilogue1(v.x, pv.x, 3u), vision_apply_epilogue1(v.y, pv.y, 3u),
+                             vision_apply_epilogue1(v.z, pv.z, 3u), vision_apply_epilogue1(v.w, pv.w, 3u));
+                } else if (epilogue != 0u) {
+                    v = vec4(vision_apply_epilogue1(v.x, 0.0, epilogue), vision_apply_epilogue1(v.y, 0.0, epilogue),
+                             vision_apply_epilogue1(v.z, 0.0, epilogue), vision_apply_epilogue1(v.w, 0.0, epilogue));
+                }
+                if (c_wide) {
+                    MAT_STORE_HALF(c_row, col, v);
+                } else {
+                    for (uint j = 0u; j < 4u && col + j < N; ++j) U16(c_row).v[col + j] = bf16_bits(v[j]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_vision_gemm_m8
+// Cooperative-matrix 8x8x8 BF16 -> F32 tiled vision GEMM with fused epilogues
+// for non-NAX GPUs exposing `matrix8_bf16()` (Apple M4 G16G).
+// Buffers: 0 A, 1 B, 2 C, 3 bias. Params: 4 K, 5 N, 6 M, 7 epilogue.
+// Grid: (ceil(N / 64), ceil(M / 64), 1), threadgroup: (128, 1, 1).
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+#define VMatA8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define VMatB8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define VMatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+#define VM8_S 40u
+
+shared bfloat16_t vm8_sa[64u * VM8_S];
+shared bfloat16_t vm8_sb[64u * VM8_S];
+shared float vm8_out[4u * 64u];
+
+bfloat16_t vm8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t vm8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+
+void main() {
+    const uint64_t A = arg(0), B = arg(1), C = arg(2), bias_addr = arg(3);
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), epilogue = arg_u32(7);
+    const uint n0 = gl_WorkGroupID.x * 64u;
+    const uint m0 = gl_WorkGroupID.y * 64u;
+    if (n0 >= N || m0 >= M) return;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_loc = tid >> 1u;
+    const uint col_loc = (tid & 1u) * 16u;
+    const uint mr = m0 + row_loc;
+    const uint nr = n0 + row_loc;
+    const uint64_t a_row = A + 2u * uint64_t(min(mr, M - 1u)) * uint64_t(K);
+    const uint64_t b_row = B + 2u * uint64_t(min(nr, N - 1u)) * uint64_t(K);
+    const bool fast_aligned = ((K & 7u) == 0u) && ((uint(A) & 3u) == 0u) && ((uint(B) & 3u) == 0u);
+    const uint sg_m = (sg >> 1u) * 32u;
+    const uint sg_n = (sg & 1u) * 32u;
+
+    VMatC8 acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        [[unroll]] for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = VMatC8(0.0);
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uint s_base = row_loc * VM8_S + col_loc;
+        if (fast_aligned && k0 + 32u <= K) {
+            const uint64_t ap = a_row + 2u * uint64_t(k0 + col_loc);
+            const uint64_t bp = b_row + 2u * uint64_t(k0 + col_loc);
+            const uvec4 av0 = U32x4(ap).v[0], av1 = U32x4(ap + 16u).v[0];
+            const uvec4 bv0 = U32x4(bp).v[0], bv1 = U32x4(bp + 16u).v[0];
+            vm8_sa[s_base + 0u] = vm8_lo(av0.x); vm8_sa[s_base + 1u] = vm8_hi(av0.x);
+            vm8_sa[s_base + 2u] = vm8_lo(av0.y); vm8_sa[s_base + 3u] = vm8_hi(av0.y);
+            vm8_sa[s_base + 4u] = vm8_lo(av0.z); vm8_sa[s_base + 5u] = vm8_hi(av0.z);
+            vm8_sa[s_base + 6u] = vm8_lo(av0.w); vm8_sa[s_base + 7u] = vm8_hi(av0.w);
+            vm8_sa[s_base + 8u] = vm8_lo(av1.x); vm8_sa[s_base + 9u] = vm8_hi(av1.x);
+            vm8_sa[s_base + 10u] = vm8_lo(av1.y); vm8_sa[s_base + 11u] = vm8_hi(av1.y);
+            vm8_sa[s_base + 12u] = vm8_lo(av1.z); vm8_sa[s_base + 13u] = vm8_hi(av1.z);
+            vm8_sa[s_base + 14u] = vm8_lo(av1.w); vm8_sa[s_base + 15u] = vm8_hi(av1.w);
+            vm8_sb[s_base + 0u] = vm8_lo(bv0.x); vm8_sb[s_base + 1u] = vm8_hi(bv0.x);
+            vm8_sb[s_base + 2u] = vm8_lo(bv0.y); vm8_sb[s_base + 3u] = vm8_hi(bv0.y);
+            vm8_sb[s_base + 4u] = vm8_lo(bv0.z); vm8_sb[s_base + 5u] = vm8_hi(bv0.z);
+            vm8_sb[s_base + 6u] = vm8_lo(bv0.w); vm8_sb[s_base + 7u] = vm8_hi(bv0.w);
+            vm8_sb[s_base + 8u] = vm8_lo(bv1.x); vm8_sb[s_base + 9u] = vm8_hi(bv1.x);
+            vm8_sb[s_base + 10u] = vm8_lo(bv1.y); vm8_sb[s_base + 11u] = vm8_hi(bv1.y);
+            vm8_sb[s_base + 12u] = vm8_lo(bv1.z); vm8_sb[s_base + 13u] = vm8_hi(bv1.z);
+            vm8_sb[s_base + 14u] = vm8_lo(bv1.w); vm8_sb[s_base + 15u] = vm8_hi(bv1.w);
+        } else {
+            [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+                const uint k = k0 + col_loc + c;
+                const bool in_k = k < K;
+                vm8_sa[s_base + c] = (mr < M && in_k) ? BF16(a_row).v[k] : bfloat16_t(0.0);
+                vm8_sb[s_base + c] = (nr < N && in_k) ? BF16(b_row).v[k] : bfloat16_t(0.0);
+            }
         }
         barrier();
 
-        if (tid < D) {
-            acc *= sh_alpha;
-            for (uint j = 0u; j < limit; ++j) {
-                U16 v_row = U16(v_head + 2 * uint64_t(k0 + j) * stride);
-                acc += p_tile[j] * bf16_value(v_row.v[tid]);
+        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+            VMatA8 ma[4];
+            VMatB8 mb[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                coopMatLoad(ma[i], vm8_sa, (sg_m + 8u * i) * VM8_S + ks, VM8_S, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < 4u; ++j)
+                coopMatLoad(mb[j], vm8_sb, (sg_n + 8u * j) * VM8_S + ks, VM8_S, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                [[unroll]] for (uint j = 0u; j < 4u; ++j)
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+        }
+        barrier();
+    }
+
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane, lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint e1 = e0 + 1u, lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint r0 = m0 + sg_m + 8u * i + lr0;
+        const uint r1 = m0 + sg_m + 8u * i + lr1;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            coopMatStore(acc[i][j], vm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            const uint c0 = n0 + sg_n + 8u * j + lc0;
+            if (r0 < M && c0 < N) {
+                uint64_t crow = C + 2u * uint64_t(r0) * uint64_t(N);
+                float v = vm8_out[out_base + e0] + bf16_value(U16(bias_addr).v[c0]);
+                float pv = (epilogue == 3u) ? bf16_value(U16(crow).v[c0]) : 0.0;
+                U16(crow).v[c0] = bf16_bits(vision_apply_epilogue1(v, pv, epilogue));
+            }
+            const uint c1 = n0 + sg_n + 8u * j + lc1;
+            if (r1 < M && c1 < N) {
+                uint64_t crow = C + 2u * uint64_t(r1) * uint64_t(N);
+                float v = vm8_out[out_base + e1] + bf16_value(U16(bias_addr).v[c1]);
+                float pv = (epilogue == 3u) ? bf16_value(U16(crow).v[c1]) : 0.0;
+                U16(crow).v[c1] = bf16_bits(vision_apply_epilogue1(v, pv, epilogue));
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_vision_gemm_fp16
+// Matrix-free FP16-FMA tiled vision GEMM with automatic exact-FP32 overflow
+// fallback and fused bias/GELU/residual epilogue (M1/M2 G13/G14).
+// Zero BFloat16/CooperativeMatrix/Int8 SPIR-V capabilities.
+// Buffers: 0 A, 1 B, 2 C, 3 bias. Params: 4 K, 5 N, 6 M, 7 epilogue.
+// Grid: (ceil(N / 128), ceil(M / 64), 1), threadgroup: (256, 1, 1).
+#extension GL_KHR_shader_subgroup_vote : require
+
+shared f16vec4 vfp_w[32 * 33];
+shared f16vec4 vfp_x[32 * 17];
+shared uint vfp_oob[2];
+
+bool vfp_bf16_u16_oob(uint16_t b) {
+    uint mag = uint(b) & 0x7fffu;
+    return (mag != 0u) && (mag < 0x3380u || mag > 0x477fu);
+}
+
+bool vfp_bf16_uvec4_oob(uvec4 raw) {
+    uvec4 lo = raw & 0x7fffu;
+    uvec4 hi = (raw >> 16u) & 0x7fffu;
+    bvec4 lb = bvec4(
+        (lo.x != 0u) && (lo.x < 0x3380u || lo.x > 0x477fu),
+        (lo.y != 0u) && (lo.y < 0x3380u || lo.y > 0x477fu),
+        (lo.z != 0u) && (lo.z < 0x3380u || lo.z > 0x477fu),
+        (lo.w != 0u) && (lo.w < 0x3380u || lo.w > 0x477fu)
+    );
+    bvec4 hb = bvec4(
+        (hi.x != 0u) && (hi.x < 0x3380u || hi.x > 0x477fu),
+        (hi.y != 0u) && (hi.y < 0x3380u || hi.y > 0x477fu),
+        (hi.z != 0u) && (hi.z < 0x3380u || hi.z > 0x477fu),
+        (hi.w != 0u) && (hi.w < 0x3380u || hi.w > 0x477fu)
+    );
+    return any(lb) || any(hb);
+}
+
+vec4 vfp_bf16_v4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+
+bool vfp_f16vec4_ovf(f16vec4 v) {
+    return any(greaterThanEqual(
+        float16BitsToUint16(v) & u16vec4(uint16_t(0x7fffu)),
+        u16vec4(uint16_t(0x7bffu))
+    ));
+}
+
+void main() {
+    const uint64_t A = arg(0), B = arg(1), C = arg(2), bias_addr = arg(3);
+    const uint K = arg_u32(4), N = arg_u32(5), M = arg_u32(6), epilogue = arg_u32(7);
+    const uint n0 = gl_WorkGroupID.x * 128u;
+    const uint m0 = gl_WorkGroupID.y * 64u;
+    if (n0 >= N || m0 >= M) return;
+    const uint rows = min(M - m0, 64u);
+
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint tid = sg * 32u + lane;
+    if (tid == 0u) {
+        vfp_oob[0] = 0u;
+        vfp_oob[1] = 0u;
+    }
+    barrier();
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint dk = 16u * kh;
+    const uint64_t b_row = B + 2u * uint64_t(n0 + min(dr, N - 1u - n0)) * uint64_t(K);
+    const uint mg = sg;
+    const uint m_lo = 8u * mg;
+    const uint xm = tid >> 2u;
+    const uint xk = (tid & 3u) * 8u;
+    const uint64_t a_row = A + 2u * uint64_t(m0 + min(xm, rows - 1u)) * uint64_t(K);
+
+    vec4 acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) acc[i] = vec4(0.0);
+
+    const bool fast_vec = ((K & 7u) == 0u) && ((uint(A) & 3u) == 0u) && ((uint(B) & 3u) == 0u);
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uint oob_slot = (k0 >> 5u) & 1u;
+        bool tile_oob = false;
+        if (fast_vec && k0 + 32u <= K) {
+            if (n0 + dr < N) {
+                const uvec4 vb0 = U32x4RO(b_row + 2u * uint64_t(k0 + dk)).v[0];
+                const uvec4 vb1 = U32x4RO(b_row + 2u * uint64_t(k0 + dk + 8u)).v[0];
+                tile_oob = tile_oob || vfp_bf16_uvec4_oob(vb0) || vfp_bf16_uvec4_oob(vb1);
+                const f16vec4 w0 = f16vec4(vfp_bf16_v4(vb0.xy)), w1 = f16vec4(vfp_bf16_v4(vb0.zw));
+                const f16vec4 w2 = f16vec4(vfp_bf16_v4(vb1.xy)), w3 = f16vec4(vfp_bf16_v4(vb1.zw));
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vfp_w[(dk + j) * 33u + (dr >> 2u)][dr & 3u] = w0[j];
+                    vfp_w[(dk + 4u + j) * 33u + (dr >> 2u)][dr & 3u] = w1[j];
+                    vfp_w[(dk + 8u + j) * 33u + (dr >> 2u)][dr & 3u] = w2[j];
+                    vfp_w[(dk + 12u + j) * 33u + (dr >> 2u)][dr & 3u] = w3[j];
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                    vfp_w[(dk + j) * 33u + (dr >> 2u)][dr & 3u] = float16_t(0.0);
+                }
+            }
+            if (xm < rows) {
+                const uvec4 va = U32x4RO(a_row + 2u * uint64_t(k0 + xk)).v[0];
+                tile_oob = tile_oob || vfp_bf16_uvec4_oob(va);
+                const f16vec4 x0 = f16vec4(vfp_bf16_v4(va.xy)), x1 = f16vec4(vfp_bf16_v4(va.zw));
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    vfp_x[(xk + j) * 17u + (xm >> 2u)][xm & 3u] = x0[j];
+                    vfp_x[(xk + 4u + j) * 17u + (xm >> 2u)][xm & 3u] = x1[j];
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                    vfp_x[(xk + j) * 17u + (xm >> 2u)][xm & 3u] = float16_t(0.0);
+                }
+            }
+        } else {
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                uint k = k0 + dk + j;
+                uint16_t bits = (k < K && n0 + dr < N) ? U16(b_row).v[k] : uint16_t(0u);
+                tile_oob = tile_oob || vfp_bf16_u16_oob(bits);
+                vfp_w[(dk + j) * 33u + (dr >> 2u)][dr & 3u] = float16_t(bf16_value(bits));
+            }
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                uint k = k0 + xk + j;
+                uint16_t bits = (k < K && xm < rows) ? U16(a_row).v[k] : uint16_t(0u);
+                tile_oob = tile_oob || vfp_bf16_u16_oob(bits);
+                vfp_x[(xk + j) * 17u + (xm >> 2u)][xm & 3u] = float16_t(bf16_value(bits));
+            }
+        }
+        if (subgroupAny(tile_oob) && lane == 0u) {
+            atomicOr(vfp_oob[oob_slot], 1u);
+        }
+        barrier();
+        const bool any_oob = vfp_oob[oob_slot] != 0u;
+        if (tid == 0u) vfp_oob[oob_slot ^ 1u] = 0u;
+        if (m_lo < rows) {
+            f16vec4 a16[8];
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) a16[i] = f16vec4(0.0);
+            [[unroll]] for (uint k = 0u; k < 32u; k += 2u) {
+                const f16vec4 w0 = vfp_w[k * 33u + lane];
+                const f16vec4 xa0 = vfp_x[k * 17u + 2u * mg];
+                const f16vec4 xb0 = vfp_x[k * 17u + 2u * mg + 1u];
+                const f16vec4 w1 = vfp_w[(k + 1u) * 33u + lane];
+                const f16vec4 xa1 = vfp_x[(k + 1u) * 17u + 2u * mg];
+                const f16vec4 xb1 = vfp_x[(k + 1u) * 17u + 2u * mg + 1u];
+                a16[0] = fma(f16vec4(xa0.x), w0, a16[0]);
+                a16[1] = fma(f16vec4(xa0.y), w0, a16[1]);
+                a16[2] = fma(f16vec4(xa0.z), w0, a16[2]);
+                a16[3] = fma(f16vec4(xa0.w), w0, a16[3]);
+                a16[4] = fma(f16vec4(xb0.x), w0, a16[4]);
+                a16[5] = fma(f16vec4(xb0.y), w0, a16[5]);
+                a16[6] = fma(f16vec4(xb0.z), w0, a16[6]);
+                a16[7] = fma(f16vec4(xb0.w), w0, a16[7]);
+                a16[0] = fma(f16vec4(xa1.x), w1, a16[0]);
+                a16[1] = fma(f16vec4(xa1.y), w1, a16[1]);
+                a16[2] = fma(f16vec4(xa1.z), w1, a16[2]);
+                a16[3] = fma(f16vec4(xa1.w), w1, a16[3]);
+                a16[4] = fma(f16vec4(xb1.x), w1, a16[4]);
+                a16[5] = fma(f16vec4(xb1.y), w1, a16[5]);
+                a16[6] = fma(f16vec4(xb1.z), w1, a16[6]);
+                a16[7] = fma(f16vec4(xb1.w), w1, a16[7]);
+            }
+            bool ovf = any_oob;
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) ovf = ovf || vfp_f16vec4_ovf(a16[i]);
+            if (ovf) {
+                uint k_end = min(k0 + 32u, K);
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint col = n0 + 4u * lane + c;
+                    if (col >= N) continue;
+                    uint64_t bw_row = B + 2u * uint64_t(col) * uint64_t(K);
+                    for (uint i = 0u; i < 8u; ++i) {
+                        uint r = m_lo + i;
+                        if (r >= rows) continue;
+                        uint64_t ax_row = A + 2u * uint64_t(m0 + r) * uint64_t(K);
+                        float s = acc[i][c];
+                        for (uint k = k0; k < k_end; ++k) {
+                            s = fma(bf16_value(U16(bw_row).v[k]), bf16_value(U16(ax_row).v[k]), s);
+                        }
+                        acc[i][c] = s;
+                    }
+                }
+            } else {
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) acc[i] += vec4(a16[i]);
             }
         }
         barrier();
     }
 
-    if (tid < D) {
-        U16 o = U16(out_addr + 2 * (uint64_t(q0) * H + head * D));
-        o.v[tid] = bf16_bits(acc / sh_l);
+    const uint n = n0 + 4u * lane;
+    if (n >= N) return;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint r = m_lo + i;
+        if (r < rows) {
+            uint64_t crow = C + 2u * uint64_t(m0 + r) * uint64_t(N);
+            for (uint j = 0u; j < 4u && n + j < N; ++j) {
+                uint col = n + j;
+                float v = acc[i][j] + bf16_value(U16(bias_addr).v[col]);
+                float pv = (epilogue == 3u) ? bf16_value(U16(crow).v[col]) : 0.0;
+                U16(crow).v[col] = bf16_bits(vision_apply_epilogue1(v, pv, epilogue));
+            }
+        }
     }
 }
 #endif

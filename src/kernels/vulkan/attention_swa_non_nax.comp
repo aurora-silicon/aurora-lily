@@ -1,0 +1,697 @@
+#version 460
+// Non-NAX (M1-M4, G13-G16) row-own sliding-window attention (SWA) kernels for
+// BF16 and affine Q4 block-32 KV caches, with optional logit softcap.
+//
+// When context exceeds the sliding window (`window > 0` and `pos + m > window`),
+// `sdpa_masked_{bf16,q4}` in attention.comp loops one key at a time with two
+// workgroup barriers per KV position (8,192 barriers at window = 4096) and
+// scalar 2-byte loads. These kernels assign rows directly over each query's
+// bounded `[max(0, q_pos + 1 - window) .. q_pos]` range with coalesced vector
+// loads, 4-key unrolled online softmax, and zero in-loop workgroup barriers:
+//
+// - `sdpa_swa_row_own_{bf16,q4}`: prefill / multi-row SWA (`m > 4` or short
+//   windows). 4 subgroups (128 threads) per workgroup; each subgroup owns 2
+//   consecutive query rows of one head `hq`, reusing every K and V load across
+//   both rows in registers with zero barriers in the entire kernel.
+// - `sdpa_swa_decode_{bf16,q4}`: decode / small-m SWA (`m <= 4`, long window).
+//   8 subgroups (256 threads) per `(hq, row)`; each subgroup walks a contiguous
+//   1/8th slice of `[start .. q_pos]` with zero in-loop barriers, merging the
+//   8 online-softmax partials once at the end through shared memory (1 barrier).
+//
+// Zero BFloat16TypeKHR, CooperativeMatrix, or Int8 SPIR-V capabilities so
+// every Apple Silicon GPU (M1 G13G through M5 G17D) runs them natively.
+#define LILY_BF16_BITS
+#include "common.glsl"
+
+#define SWA_NEG_INF (-1.0 / 0.0)
+
+vec4 swa_bf16_v4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+
+uvec2 swa_pack_bf16_v4(vec4 f) {
+    uint b0 = uint(bf16_bits(f.x));
+    uint b1 = uint(bf16_bits(f.y));
+    uint b2 = uint(bf16_bits(f.z));
+    uint b3 = uint(bf16_bits(f.w));
+    return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
+
+float swa_apply_cap(float s, float cap) {
+    if (cap > 0.0) {
+        return cap * tanh(clamp(s / cap, -20.0, 20.0));
+    }
+    return s;
+}
+
+#if defined(KERNEL_sdpa_swa_row_own_q4) || defined(KERNEL_sdpa_swa_decode_q4)
+// Decodes 4 packed Q4 codes from a 16-bit word (`dim 2j` low nibble, `2j+1`
+// high nibble) using packed `(scale_f16 | min_f16 << 16)`.
+vec4 swa_q4_decode4(uint packed16, uint sm_packed) {
+    if ((sm_packed & 0x7FFFu) > 0x7C00u) {
+        return vec4(uintBitsToFloat(0x7FC00000u));
+    }
+    vec2 sm = unpackHalf2x16(sm_packed);
+    vec4 codes = vec4(
+        float(packed16 & 0xFu),
+        float((packed16 >> 4u) & 0xFu),
+        float((packed16 >> 8u) & 0xFu),
+        float((packed16 >> 12u) & 0xFu)
+    );
+    return fma(codes, vec4(sm.x), vec4(sm.y));
+}
+#endif
+
+// ===========================================================================
+// 1. Row-own prefill / multi-row SWA over BF16 KV cache (0 barriers total)
+//    Buffers: 0 q [m, nq, D], 1 k_cache [kvh, max_seq, D],
+//             2 v_cache [kvh, max_seq, D], 3 out [m, nq, D].
+//    Params: 4 D (<= 256, % 4 == 0), 5 max_seq, 6 base_pos, 7 m, 8 nq,
+//            9 group, 10 scale (f32), 11 window, 12 cap (f32).
+//    Grid: (nq, ceil(m / 8), 1), threadgroup: (128, 1, 1).
+// ===========================================================================
+#ifdef KERNEL_sdpa_swa_row_own_bf16
+void main() {
+    uint D = arg_u32(4), max_seq = arg_u32(5), base_pos = arg_u32(6);
+    uint m = arg_u32(7), nq = arg_u32(8), group = arg_u32(9);
+    float scale = arg_f32(10);
+    uint window = arg_u32(11);
+    float cap = arg_f32(12);
+
+    uint hq = gl_WorkGroupID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r0 = gl_WorkGroupID.y * 8u + sg * 2u;
+    if (hq >= nq || r0 >= m) return;
+    bool has_r1 = (r0 + 1u) < m;
+    uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    uint hk = hq / group;
+    uint d_lo = lane * 4u;
+    uint d_hi = 128u + d_lo;
+    bool act_lo = d_lo < D;
+    bool act_hi = d_hi < D;
+    bool has_hi = D > 128u;
+    uint64_t row_bytes = uint64_t(D) * 2u;
+
+    uint64_t q0_addr = arg(0) + 2u * (uint64_t(r0 * nq + hq) * D);
+    uint64_t q1_addr = arg(0) + 2u * (uint64_t(r1 * nq + hq) * D);
+    uint64_t k_base = arg(1) + 2u * (uint64_t(hk) * max_seq * D);
+    uint64_t v_base = arg(2) + 2u * (uint64_t(hk) * max_seq * D);
+
+    vec4 q0_lo = act_lo ? swa_bf16_v4(U32x2RO(q0_addr).v[lane]) : vec4(0.0);
+    vec4 q0_hi = act_hi ? swa_bf16_v4(U32x2RO(q0_addr).v[32u + lane]) : vec4(0.0);
+    vec4 q1_lo = (has_r1 && act_lo) ? swa_bf16_v4(U32x2RO(q1_addr).v[lane]) : vec4(0.0);
+    vec4 q1_hi = (has_r1 && act_hi) ? swa_bf16_v4(U32x2RO(q1_addr).v[32u + lane]) : vec4(0.0);
+
+    uint qp0 = base_pos + r0;
+    uint qp1 = base_pos + r1;
+    uint start0 = (window > 0u && qp0 + 1u > window) ? (qp0 + 1u - window) : 0u;
+    uint start1 = (window > 0u && qp1 + 1u > window) ? (qp1 + 1u - window) : 0u;
+
+    float m0 = SWA_NEG_INF, l0 = 0.0;
+    float m1 = SWA_NEG_INF, l1 = 0.0;
+    vec4 acc0_lo = vec4(0.0), acc0_hi = vec4(0.0);
+    vec4 acc1_lo = vec4(0.0), acc1_hi = vec4(0.0);
+
+    // Optional single leading key visible to r0 only (when start1 == start0 + 1).
+    uint cur = start0;
+    if (has_r1 && start1 > start0) {
+        uint64_t off_b = uint64_t(cur) * row_bytes;
+        vec4 k_lo = act_lo ? swa_bf16_v4(U32x2RO(k_base + off_b).v[lane]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_bf16_v4(U32x2RO(k_base + off_b).v[32u + lane]) : vec4(0.0);
+        float dp0 = dot(q0_lo, k_lo) + (has_hi ? dot(q0_hi, k_hi) : 0.0);
+        float s0 = swa_apply_cap(subgroupAdd(dp0) * scale, cap);
+        m0 = s0;
+        l0 = 1.0;
+        if (act_lo) acc0_lo = swa_bf16_v4(U32x2RO(v_base + off_b).v[lane]);
+        if (act_hi) acc0_hi = swa_bf16_v4(U32x2RO(v_base + off_b).v[32u + lane]);
+        cur += 1u;
+    }
+
+    // Shared interior range [cur .. qp0]: every key is valid for both r0 and r1.
+    // Unrolled 4 keys per step for 4x fewer softmax rescales.
+    uint end_shared = qp0 + 1u;
+    for (; cur + 4u <= end_shared; cur += 4u) {
+        float sc0[4];
+        float sc1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t ka = k_base + uint64_t(cur + j) * row_bytes;
+            vec4 k_lo = act_lo ? swa_bf16_v4(U32x2RO(ka).v[lane]) : vec4(0.0);
+            vec4 k_hi = act_hi ? swa_bf16_v4(U32x2RO(ka).v[32u + lane]) : vec4(0.0);
+            float d0 = dot(q0_lo, k_lo) + (has_hi ? dot(q0_hi, k_hi) : 0.0);
+            sc0[j] = swa_apply_cap(subgroupAdd(d0) * scale, cap);
+            if (has_r1) {
+                float d1 = dot(q1_lo, k_lo) + (has_hi ? dot(q1_hi, k_hi) : 0.0);
+                sc1[j] = swa_apply_cap(subgroupAdd(d1) * scale, cap);
+            }
+        }
+        float bmax0 = max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3]));
+        float mn0 = max(m0, bmax0);
+        float a0 = (l0 > 0.0) ? exp(m0 - mn0) : 0.0;
+        vec4 w0 = vec4(exp(sc0[0] - mn0), exp(sc0[1] - mn0), exp(sc0[2] - mn0), exp(sc0[3] - mn0));
+        l0 = l0 * a0 + ((w0.x + w0.y) + (w0.z + w0.w));
+        m0 = mn0;
+        acc0_lo *= a0;
+        if (has_hi) acc0_hi *= a0;
+
+        vec4 w1 = vec4(0.0);
+        if (has_r1) {
+            float bmax1 = max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3]));
+            float mn1 = max(m1, bmax1);
+            float a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+            w1 = vec4(exp(sc1[0] - mn1), exp(sc1[1] - mn1), exp(sc1[2] - mn1), exp(sc1[3] - mn1));
+            l1 = l1 * a1 + ((w1.x + w1.y) + (w1.z + w1.w));
+            m1 = mn1;
+            acc1_lo *= a1;
+            if (has_hi) acc1_hi *= a1;
+        }
+
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t va = v_base + uint64_t(cur + j) * row_bytes;
+            if (act_lo) {
+                vec4 v_lo = swa_bf16_v4(U32x2RO(va).v[lane]);
+                acc0_lo = fma(vec4(w0[j]), v_lo, acc0_lo);
+                if (has_r1) acc1_lo = fma(vec4(w1[j]), v_lo, acc1_lo);
+            }
+            if (act_hi) {
+                vec4 v_hi = swa_bf16_v4(U32x2RO(va).v[32u + lane]);
+                acc0_hi = fma(vec4(w0[j]), v_hi, acc0_hi);
+                if (has_r1) acc1_hi = fma(vec4(w1[j]), v_hi, acc1_hi);
+            }
+        }
+    }
+
+    // Remainder keys in [cur .. qp0] (at most 3).
+    for (; cur < end_shared; ++cur) {
+        uint64_t off_b = uint64_t(cur) * row_bytes;
+        vec4 k_lo = act_lo ? swa_bf16_v4(U32x2RO(k_base + off_b).v[lane]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_bf16_v4(U32x2RO(k_base + off_b).v[32u + lane]) : vec4(0.0);
+        float d0 = dot(q0_lo, k_lo) + (has_hi ? dot(q0_hi, k_hi) : 0.0);
+        float s0 = swa_apply_cap(subgroupAdd(d0) * scale, cap);
+        float mn0 = max(m0, s0);
+        float a0 = (l0 > 0.0) ? exp(m0 - mn0) : 0.0;
+        float w0 = exp(s0 - mn0);
+        l0 = l0 * a0 + w0;
+        m0 = mn0;
+
+        float a1 = 1.0, w1 = 0.0;
+        if (has_r1) {
+            float d1 = dot(q1_lo, k_lo) + (has_hi ? dot(q1_hi, k_hi) : 0.0);
+            float s1 = swa_apply_cap(subgroupAdd(d1) * scale, cap);
+            float mn1 = max(m1, s1);
+            a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+            w1 = exp(s1 - mn1);
+            l1 = l1 * a1 + w1;
+            m1 = mn1;
+        }
+        if (act_lo) {
+            vec4 v_lo = swa_bf16_v4(U32x2RO(v_base + off_b).v[lane]);
+            acc0_lo = fma(vec4(w0), v_lo, acc0_lo * a0);
+            if (has_r1) acc1_lo = fma(vec4(w1), v_lo, acc1_lo * a1);
+        }
+        if (act_hi) {
+            vec4 v_hi = swa_bf16_v4(U32x2RO(v_base + off_b).v[32u + lane]);
+            acc0_hi = fma(vec4(w0), v_hi, acc0_hi * a0);
+            if (has_r1) acc1_hi = fma(vec4(w1), v_hi, acc1_hi * a1);
+        }
+    }
+
+    // Optional single trailing key visible to r1 only (qp1 == qp0 + 1).
+    if (has_r1) {
+        uint64_t off_b = uint64_t(qp1) * row_bytes;
+        vec4 k_lo = act_lo ? swa_bf16_v4(U32x2RO(k_base + off_b).v[lane]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_bf16_v4(U32x2RO(k_base + off_b).v[32u + lane]) : vec4(0.0);
+        float d1 = dot(q1_lo, k_lo) + (has_hi ? dot(q1_hi, k_hi) : 0.0);
+        float s1 = swa_apply_cap(subgroupAdd(d1) * scale, cap);
+        float mn1 = max(m1, s1);
+        float a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+        float w1 = exp(s1 - mn1);
+        l1 = l1 * a1 + w1;
+        m1 = mn1;
+        if (act_lo) acc1_lo = fma(vec4(w1), swa_bf16_v4(U32x2RO(v_base + off_b).v[lane]), acc1_lo * a1);
+        if (act_hi) acc1_hi = fma(vec4(w1), swa_bf16_v4(U32x2RO(v_base + off_b).v[32u + lane]), acc1_hi * a1);
+    }
+
+    uint64_t o0_addr = arg(3) + 2u * (uint64_t(r0 * nq + hq) * D);
+    float inv0 = l0 > 0.0 ? (1.0 / l0) : 0.0;
+    if (act_lo) U32x2(o0_addr).v[lane] = swa_pack_bf16_v4(acc0_lo * inv0);
+    if (act_hi) U32x2(o0_addr).v[32u + lane] = swa_pack_bf16_v4(acc0_hi * inv0);
+    if (has_r1) {
+        uint64_t o1_addr = arg(3) + 2u * (uint64_t(r1 * nq + hq) * D);
+        float inv1 = l1 > 0.0 ? (1.0 / l1) : 0.0;
+        if (act_lo) U32x2(o1_addr).v[lane] = swa_pack_bf16_v4(acc1_lo * inv1);
+        if (act_hi) U32x2(o1_addr).v[32u + lane] = swa_pack_bf16_v4(acc1_hi * inv1);
+    }
+}
+#endif
+
+// ===========================================================================
+// 2. Decode / small-m SWA over BF16 KV cache (8 subgroups/WG, 1 barrier total)
+//    Same buffers and params as `sdpa_swa_row_own_bf16`.
+//    Grid: (nq, m, 1), threadgroup: (256, 1, 1).
+// ===========================================================================
+#ifdef KERNEL_sdpa_swa_decode_bf16
+shared float swa_sh_m[8];
+shared float swa_sh_l[8];
+shared vec4 swa_sh_lo[8 * 32];
+shared vec4 swa_sh_hi[8 * 32];
+
+void main() {
+    uint D = arg_u32(4), max_seq = arg_u32(5), base_pos = arg_u32(6);
+    uint m = arg_u32(7), nq = arg_u32(8), group = arg_u32(9);
+    float scale = arg_f32(10);
+    uint window = arg_u32(11);
+    float cap = arg_f32(12);
+
+    uint hq = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (hq >= nq || row >= m) return;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint hk = hq / group;
+    uint d_lo = lane * 4u;
+    uint d_hi = 128u + d_lo;
+    bool act_lo = d_lo < D;
+    bool act_hi = d_hi < D;
+    bool has_hi = D > 128u;
+    uint64_t row_bytes = uint64_t(D) * 2u;
+
+    uint64_t q_addr = arg(0) + 2u * (uint64_t(row * nq + hq) * D);
+    uint64_t k_base = arg(1) + 2u * (uint64_t(hk) * max_seq * D);
+    uint64_t v_base = arg(2) + 2u * (uint64_t(hk) * max_seq * D);
+
+    vec4 q_lo = act_lo ? swa_bf16_v4(U32x2RO(q_addr).v[lane]) : vec4(0.0);
+    vec4 q_hi = act_hi ? swa_bf16_v4(U32x2RO(q_addr).v[32u + lane]) : vec4(0.0);
+
+    uint qp = base_pos + row;
+    uint start = (window > 0u && qp + 1u > window) ? (qp + 1u - window) : 0u;
+    uint total_keys = qp + 1u - start;
+    uint per_sg = (total_keys + 7u) >> 3u;
+    uint my_start = start + sg * per_sg;
+    uint my_end = min(my_start + per_sg, qp + 1u);
+
+    float rmax = SWA_NEG_INF;
+    float rsum = 0.0;
+    vec4 acc_lo = vec4(0.0);
+    vec4 acc_hi = vec4(0.0);
+
+    uint cur = my_start;
+    for (; cur + 4u <= my_end; cur += 4u) {
+        float sc[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t ka = k_base + uint64_t(cur + j) * row_bytes;
+            vec4 k_lo = act_lo ? swa_bf16_v4(U32x2RO(ka).v[lane]) : vec4(0.0);
+            vec4 k_hi = act_hi ? swa_bf16_v4(U32x2RO(ka).v[32u + lane]) : vec4(0.0);
+            float dp = dot(q_lo, k_lo) + (has_hi ? dot(q_hi, k_hi) : 0.0);
+            sc[j] = swa_apply_cap(subgroupAdd(dp) * scale, cap);
+        }
+        float bmax = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+        float m_new = max(rmax, bmax);
+        float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
+        vec4 w = vec4(exp(sc[0] - m_new), exp(sc[1] - m_new), exp(sc[2] - m_new), exp(sc[3] - m_new));
+        rsum = rsum * alpha + ((w.x + w.y) + (w.z + w.w));
+        rmax = m_new;
+        acc_lo *= alpha;
+        if (has_hi) acc_hi *= alpha;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t va = v_base + uint64_t(cur + j) * row_bytes;
+            if (act_lo) acc_lo = fma(vec4(w[j]), swa_bf16_v4(U32x2RO(va).v[lane]), acc_lo);
+            if (act_hi) acc_hi = fma(vec4(w[j]), swa_bf16_v4(U32x2RO(va).v[32u + lane]), acc_hi);
+        }
+    }
+    for (; cur < my_end; ++cur) {
+        uint64_t off_b = uint64_t(cur) * row_bytes;
+        vec4 k_lo = act_lo ? swa_bf16_v4(U32x2RO(k_base + off_b).v[lane]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_bf16_v4(U32x2RO(k_base + off_b).v[32u + lane]) : vec4(0.0);
+        float dp = dot(q_lo, k_lo) + (has_hi ? dot(q_hi, k_hi) : 0.0);
+        float s = swa_apply_cap(subgroupAdd(dp) * scale, cap);
+        float m_new = max(rmax, s);
+        float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
+        float w = exp(s - m_new);
+        rsum = rsum * alpha + w;
+        rmax = m_new;
+        if (act_lo) acc_lo = fma(vec4(w), swa_bf16_v4(U32x2RO(v_base + off_b).v[lane]), acc_lo * alpha);
+        if (act_hi) acc_hi = fma(vec4(w), swa_bf16_v4(U32x2RO(v_base + off_b).v[32u + lane]), acc_hi * alpha);
+    }
+
+    if (lane == 0u) {
+        swa_sh_m[sg] = rmax;
+        swa_sh_l[sg] = rsum;
+    }
+    swa_sh_lo[sg * 32u + lane] = acc_lo;
+    if (has_hi) swa_sh_hi[sg * 32u + lane] = acc_hi;
+    barrier();
+
+    if (sg != 0u) return;
+
+    float g_max = SWA_NEG_INF;
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        if (swa_sh_l[s] > 0.0) g_max = max(g_max, swa_sh_m[s]);
+    }
+    float g_sum = 0.0;
+    vec4 out_lo = vec4(0.0);
+    vec4 out_hi = vec4(0.0);
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        float ls = swa_sh_l[s];
+        if (ls > 0.0) {
+            float f = exp(swa_sh_m[s] - g_max);
+            g_sum += ls * f;
+            out_lo = fma(vec4(f), swa_sh_lo[s * 32u + lane], out_lo);
+            if (has_hi) out_hi = fma(vec4(f), swa_sh_hi[s * 32u + lane], out_hi);
+        }
+    }
+    uint64_t o_addr = arg(3) + 2u * (uint64_t(row * nq + hq) * D);
+    float inv = g_sum > 0.0 ? (1.0 / g_sum) : 0.0;
+    if (act_lo) U32x2(o_addr).v[lane] = swa_pack_bf16_v4(out_lo * inv);
+    if (act_hi) U32x2(o_addr).v[32u + lane] = swa_pack_bf16_v4(out_hi * inv);
+}
+#endif
+
+// ===========================================================================
+// 3. Row-own prefill / multi-row SWA over Q4 block-32 KV cache (0 barriers)
+//    Buffers: 0 q [m, nq, D], 1 k_vals [kvh, max_seq, D/2],
+//             2 k_scales [kvh, max_seq, D/16], 3 v_vals [kvh, max_seq, D/2],
+//             4 v_scales [kvh, max_seq, D/16], 5 out [m, nq, D].
+//    Params: 6 D (<= 256, % 32 == 0), 7 max_seq, 8 base_pos, 9 m, 10 nq,
+//            11 group, 12 scale (f32), 13 window, 14 cap (f32).
+//    Grid: (nq, ceil(m / 8), 1), threadgroup: (128, 1, 1).
+// ===========================================================================
+#ifdef KERNEL_sdpa_swa_row_own_q4
+void main() {
+    uint D = arg_u32(6), max_seq = arg_u32(7), base_pos = arg_u32(8);
+    uint m = arg_u32(9), nq = arg_u32(10), group = arg_u32(11);
+    float scale = arg_f32(12);
+    uint window = arg_u32(13);
+    float cap = arg_f32(14);
+
+    uint hq = gl_WorkGroupID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r0 = gl_WorkGroupID.y * 8u + sg * 2u;
+    if (hq >= nq || r0 >= m) return;
+    bool has_r1 = (r0 + 1u) < m;
+    uint r1 = has_r1 ? (r0 + 1u) : r0;
+
+    uint hk = hq / group;
+    uint d_lo = lane * 4u;
+    uint d_hi = 128u + d_lo;
+    bool act_lo = d_lo < D;
+    bool act_hi = d_hi < D;
+    bool has_hi = D > 128u;
+    uint64_t code_bytes = uint64_t(D >> 1u);
+    uint64_t sc_bytes = uint64_t(D >> 5u) * 4u;
+    uint g_lo = lane >> 3u;
+    uint g_hi = 4u + g_lo;
+
+    uint64_t q0_addr = arg(0) + 2u * (uint64_t(r0 * nq + hq) * D);
+    uint64_t q1_addr = arg(0) + 2u * (uint64_t(r1 * nq + hq) * D);
+    uint64_t head_row = uint64_t(hk) * uint64_t(max_seq);
+    uint64_t k_base = arg(1) + head_row * code_bytes;
+    uint64_t ks_base = arg(2) + head_row * sc_bytes;
+    uint64_t v_base = arg(3) + head_row * code_bytes;
+    uint64_t vs_base = arg(4) + head_row * sc_bytes;
+
+    vec4 q0_lo = act_lo ? swa_bf16_v4(U32x2RO(q0_addr).v[lane]) : vec4(0.0);
+    vec4 q0_hi = act_hi ? swa_bf16_v4(U32x2RO(q0_addr).v[32u + lane]) : vec4(0.0);
+    vec4 q1_lo = (has_r1 && act_lo) ? swa_bf16_v4(U32x2RO(q1_addr).v[lane]) : vec4(0.0);
+    vec4 q1_hi = (has_r1 && act_hi) ? swa_bf16_v4(U32x2RO(q1_addr).v[32u + lane]) : vec4(0.0);
+
+    uint qp0 = base_pos + r0;
+    uint qp1 = base_pos + r1;
+    uint start0 = (window > 0u && qp0 + 1u > window) ? (qp0 + 1u - window) : 0u;
+    uint start1 = (window > 0u && qp1 + 1u > window) ? (qp1 + 1u - window) : 0u;
+
+    float m0 = SWA_NEG_INF, l0 = 0.0;
+    float m1 = SWA_NEG_INF, l1 = 0.0;
+    vec4 acc0_lo = vec4(0.0), acc0_hi = vec4(0.0);
+    vec4 acc1_lo = vec4(0.0), acc1_hi = vec4(0.0);
+
+    uint cur = start0;
+    if (has_r1 && start1 > start0) {
+        uint64_t cb = uint64_t(cur) * code_bytes;
+        uint64_t sb = uint64_t(cur) * sc_bytes;
+        vec4 k_lo = act_lo ? swa_q4_decode4(uint(U16(k_base + cb).v[lane]), RO_U32(ks_base + sb).v[g_lo]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_q4_decode4(uint(U16(k_base + cb).v[32u + lane]), RO_U32(ks_base + sb).v[g_hi]) : vec4(0.0);
+        float dp0 = dot(q0_lo, k_lo) + (has_hi ? dot(q0_hi, k_hi) : 0.0);
+        m0 = swa_apply_cap(subgroupAdd(dp0) * scale, cap);
+        l0 = 1.0;
+        if (act_lo) acc0_lo = swa_q4_decode4(uint(U16(v_base + cb).v[lane]), RO_U32(vs_base + sb).v[g_lo]);
+        if (act_hi) acc0_hi = swa_q4_decode4(uint(U16(v_base + cb).v[32u + lane]), RO_U32(vs_base + sb).v[g_hi]);
+        cur += 1u;
+    }
+
+    uint end_shared = qp0 + 1u;
+    for (; cur + 4u <= end_shared; cur += 4u) {
+        float sc0[4];
+        float sc1[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t cb = uint64_t(cur + j) * code_bytes;
+            uint64_t sb = uint64_t(cur + j) * sc_bytes;
+            vec4 k_lo = act_lo ? swa_q4_decode4(uint(U16(k_base + cb).v[lane]), RO_U32(ks_base + sb).v[g_lo]) : vec4(0.0);
+            vec4 k_hi = act_hi ? swa_q4_decode4(uint(U16(k_base + cb).v[32u + lane]), RO_U32(ks_base + sb).v[g_hi]) : vec4(0.0);
+            float d0 = dot(q0_lo, k_lo) + (has_hi ? dot(q0_hi, k_hi) : 0.0);
+            sc0[j] = swa_apply_cap(subgroupAdd(d0) * scale, cap);
+            if (has_r1) {
+                float d1 = dot(q1_lo, k_lo) + (has_hi ? dot(q1_hi, k_hi) : 0.0);
+                sc1[j] = swa_apply_cap(subgroupAdd(d1) * scale, cap);
+            }
+        }
+        float bmax0 = max(max(sc0[0], sc0[1]), max(sc0[2], sc0[3]));
+        float mn0 = max(m0, bmax0);
+        float a0 = (l0 > 0.0) ? exp(m0 - mn0) : 0.0;
+        vec4 w0 = vec4(exp(sc0[0] - mn0), exp(sc0[1] - mn0), exp(sc0[2] - mn0), exp(sc0[3] - mn0));
+        l0 = l0 * a0 + ((w0.x + w0.y) + (w0.z + w0.w));
+        m0 = mn0;
+        acc0_lo *= a0;
+        if (has_hi) acc0_hi *= a0;
+
+        vec4 w1 = vec4(0.0);
+        if (has_r1) {
+            float bmax1 = max(max(sc1[0], sc1[1]), max(sc1[2], sc1[3]));
+            float mn1 = max(m1, bmax1);
+            float a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+            w1 = vec4(exp(sc1[0] - mn1), exp(sc1[1] - mn1), exp(sc1[2] - mn1), exp(sc1[3] - mn1));
+            l1 = l1 * a1 + ((w1.x + w1.y) + (w1.z + w1.w));
+            m1 = mn1;
+            acc1_lo *= a1;
+            if (has_hi) acc1_hi *= a1;
+        }
+
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t cb = uint64_t(cur + j) * code_bytes;
+            uint64_t sb = uint64_t(cur + j) * sc_bytes;
+            if (act_lo) {
+                vec4 v_lo = swa_q4_decode4(uint(U16(v_base + cb).v[lane]), RO_U32(vs_base + sb).v[g_lo]);
+                acc0_lo = fma(vec4(w0[j]), v_lo, acc0_lo);
+                if (has_r1) acc1_lo = fma(vec4(w1[j]), v_lo, acc1_lo);
+            }
+            if (act_hi) {
+                vec4 v_hi = swa_q4_decode4(uint(U16(v_base + cb).v[32u + lane]), RO_U32(vs_base + sb).v[g_hi]);
+                acc0_hi = fma(vec4(w0[j]), v_hi, acc0_hi);
+                if (has_r1) acc1_hi = fma(vec4(w1[j]), v_hi, acc1_hi);
+            }
+        }
+    }
+
+    for (; cur < end_shared; ++cur) {
+        uint64_t cb = uint64_t(cur) * code_bytes;
+        uint64_t sb = uint64_t(cur) * sc_bytes;
+        vec4 k_lo = act_lo ? swa_q4_decode4(uint(U16(k_base + cb).v[lane]), RO_U32(ks_base + sb).v[g_lo]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_q4_decode4(uint(U16(k_base + cb).v[32u + lane]), RO_U32(ks_base + sb).v[g_hi]) : vec4(0.0);
+        float d0 = dot(q0_lo, k_lo) + (has_hi ? dot(q0_hi, k_hi) : 0.0);
+        float s0 = swa_apply_cap(subgroupAdd(d0) * scale, cap);
+        float mn0 = max(m0, s0);
+        float a0 = (l0 > 0.0) ? exp(m0 - mn0) : 0.0;
+        float w0 = exp(s0 - mn0);
+        l0 = l0 * a0 + w0;
+        m0 = mn0;
+
+        float a1 = 1.0, w1 = 0.0;
+        if (has_r1) {
+            float d1 = dot(q1_lo, k_lo) + (has_hi ? dot(q1_hi, k_hi) : 0.0);
+            float s1 = swa_apply_cap(subgroupAdd(d1) * scale, cap);
+            float mn1 = max(m1, s1);
+            a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+            w1 = exp(s1 - mn1);
+            l1 = l1 * a1 + w1;
+            m1 = mn1;
+        }
+        if (act_lo) {
+            vec4 v_lo = swa_q4_decode4(uint(U16(v_base + cb).v[lane]), RO_U32(vs_base + sb).v[g_lo]);
+            acc0_lo = fma(vec4(w0), v_lo, acc0_lo * a0);
+            if (has_r1) acc1_lo = fma(vec4(w1), v_lo, acc1_lo * a1);
+        }
+        if (act_hi) {
+            vec4 v_hi = swa_q4_decode4(uint(U16(v_base + cb).v[32u + lane]), RO_U32(vs_base + sb).v[g_hi]);
+            acc0_hi = fma(vec4(w0), v_hi, acc0_hi * a0);
+            if (has_r1) acc1_hi = fma(vec4(w1), v_hi, acc1_hi * a1);
+        }
+    }
+
+    if (has_r1) {
+        uint64_t cb = uint64_t(qp1) * code_bytes;
+        uint64_t sb = uint64_t(qp1) * sc_bytes;
+        vec4 k_lo = act_lo ? swa_q4_decode4(uint(U16(k_base + cb).v[lane]), RO_U32(ks_base + sb).v[g_lo]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_q4_decode4(uint(U16(k_base + cb).v[32u + lane]), RO_U32(ks_base + sb).v[g_hi]) : vec4(0.0);
+        float d1 = dot(q1_lo, k_lo) + (has_hi ? dot(q1_hi, k_hi) : 0.0);
+        float s1 = swa_apply_cap(subgroupAdd(d1) * scale, cap);
+        float mn1 = max(m1, s1);
+        float a1 = (l1 > 0.0) ? exp(m1 - mn1) : 0.0;
+        float w1 = exp(s1 - mn1);
+        l1 = l1 * a1 + w1;
+        m1 = mn1;
+        if (act_lo) acc1_lo = fma(vec4(w1), swa_q4_decode4(uint(U16(v_base + cb).v[lane]), RO_U32(vs_base + sb).v[g_lo]), acc1_lo * a1);
+        if (act_hi) acc1_hi = fma(vec4(w1), swa_q4_decode4(uint(U16(v_base + cb).v[32u + lane]), RO_U32(vs_base + sb).v[g_hi]), acc1_hi * a1);
+    }
+
+    uint64_t o0_addr = arg(5) + 2u * (uint64_t(r0 * nq + hq) * D);
+    float inv0 = l0 > 0.0 ? (1.0 / l0) : 0.0;
+    if (act_lo) U32x2(o0_addr).v[lane] = swa_pack_bf16_v4(acc0_lo * inv0);
+    if (act_hi) U32x2(o0_addr).v[32u + lane] = swa_pack_bf16_v4(acc0_hi * inv0);
+    if (has_r1) {
+        uint64_t o1_addr = arg(5) + 2u * (uint64_t(r1 * nq + hq) * D);
+        float inv1 = l1 > 0.0 ? (1.0 / l1) : 0.0;
+        if (act_lo) U32x2(o1_addr).v[lane] = swa_pack_bf16_v4(acc1_lo * inv1);
+        if (act_hi) U32x2(o1_addr).v[32u + lane] = swa_pack_bf16_v4(acc1_hi * inv1);
+    }
+}
+#endif
+
+// ===========================================================================
+// 4. Decode / small-m SWA over Q4 block-32 KV cache (8 SGs/WG, 1 barrier)
+//    Same buffers and params as `sdpa_swa_row_own_q4`.
+//    Grid: (nq, m, 1), threadgroup: (256, 1, 1).
+// ===========================================================================
+#ifdef KERNEL_sdpa_swa_decode_q4
+shared float swa_q4_sh_m[8];
+shared float swa_q4_sh_l[8];
+shared vec4 swa_q4_sh_lo[8 * 32];
+shared vec4 swa_q4_sh_hi[8 * 32];
+
+void main() {
+    uint D = arg_u32(6), max_seq = arg_u32(7), base_pos = arg_u32(8);
+    uint m = arg_u32(9), nq = arg_u32(10), group = arg_u32(11);
+    float scale = arg_f32(12);
+    uint window = arg_u32(13);
+    float cap = arg_f32(14);
+
+    uint hq = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (hq >= nq || row >= m) return;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint hk = hq / group;
+    uint d_lo = lane * 4u;
+    uint d_hi = 128u + d_lo;
+    bool act_lo = d_lo < D;
+    bool act_hi = d_hi < D;
+    bool has_hi = D > 128u;
+    uint64_t code_bytes = uint64_t(D >> 1u);
+    uint64_t sc_bytes = uint64_t(D >> 5u) * 4u;
+    uint g_lo = lane >> 3u;
+    uint g_hi = 4u + g_lo;
+
+    uint64_t q_addr = arg(0) + 2u * (uint64_t(row * nq + hq) * D);
+    uint64_t head_row = uint64_t(hk) * uint64_t(max_seq);
+    uint64_t k_base = arg(1) + head_row * code_bytes;
+    uint64_t ks_base = arg(2) + head_row * sc_bytes;
+    uint64_t v_base = arg(3) + head_row * code_bytes;
+    uint64_t vs_base = arg(4) + head_row * sc_bytes;
+
+    vec4 q_lo = act_lo ? swa_bf16_v4(U32x2RO(q_addr).v[lane]) : vec4(0.0);
+    vec4 q_hi = act_hi ? swa_bf16_v4(U32x2RO(q_addr).v[32u + lane]) : vec4(0.0);
+
+    uint qp = base_pos + row;
+    uint start = (window > 0u && qp + 1u > window) ? (qp + 1u - window) : 0u;
+    uint total_keys = qp + 1u - start;
+    uint per_sg = (total_keys + 7u) >> 3u;
+    uint my_start = start + sg * per_sg;
+    uint my_end = min(my_start + per_sg, qp + 1u);
+
+    float rmax = SWA_NEG_INF;
+    float rsum = 0.0;
+    vec4 acc_lo = vec4(0.0);
+    vec4 acc_hi = vec4(0.0);
+
+    uint cur = my_start;
+    for (; cur + 4u <= my_end; cur += 4u) {
+        float sc[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t cb = uint64_t(cur + j) * code_bytes;
+            uint64_t sb = uint64_t(cur + j) * sc_bytes;
+            vec4 k_lo = act_lo ? swa_q4_decode4(uint(U16(k_base + cb).v[lane]), RO_U32(ks_base + sb).v[g_lo]) : vec4(0.0);
+            vec4 k_hi = act_hi ? swa_q4_decode4(uint(U16(k_base + cb).v[32u + lane]), RO_U32(ks_base + sb).v[g_hi]) : vec4(0.0);
+            float dp = dot(q_lo, k_lo) + (has_hi ? dot(q_hi, k_hi) : 0.0);
+            sc[j] = swa_apply_cap(subgroupAdd(dp) * scale, cap);
+        }
+        float bmax = max(max(sc[0], sc[1]), max(sc[2], sc[3]));
+        float m_new = max(rmax, bmax);
+        float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
+        vec4 w = vec4(exp(sc[0] - m_new), exp(sc[1] - m_new), exp(sc[2] - m_new), exp(sc[3] - m_new));
+        rsum = rsum * alpha + ((w.x + w.y) + (w.z + w.w));
+        rmax = m_new;
+        acc_lo *= alpha;
+        if (has_hi) acc_hi *= alpha;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint64_t cb = uint64_t(cur + j) * code_bytes;
+            uint64_t sb = uint64_t(cur + j) * sc_bytes;
+            if (act_lo) acc_lo = fma(vec4(w[j]), swa_q4_decode4(uint(U16(v_base + cb).v[lane]), RO_U32(vs_base + sb).v[g_lo]), acc_lo);
+            if (act_hi) acc_hi = fma(vec4(w[j]), swa_q4_decode4(uint(U16(v_base + cb).v[32u + lane]), RO_U32(vs_base + sb).v[g_hi]), acc_hi);
+        }
+    }
+    for (; cur < my_end; ++cur) {
+        uint64_t cb = uint64_t(cur) * code_bytes;
+        uint64_t sb = uint64_t(cur) * sc_bytes;
+        vec4 k_lo = act_lo ? swa_q4_decode4(uint(U16(k_base + cb).v[lane]), RO_U32(ks_base + sb).v[g_lo]) : vec4(0.0);
+        vec4 k_hi = act_hi ? swa_q4_decode4(uint(U16(k_base + cb).v[32u + lane]), RO_U32(ks_base + sb).v[g_hi]) : vec4(0.0);
+        float dp = dot(q_lo, k_lo) + (has_hi ? dot(q_hi, k_hi) : 0.0);
+        float s = swa_apply_cap(subgroupAdd(dp) * scale, cap);
+        float m_new = max(rmax, s);
+        float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
+        float w = exp(s - m_new);
+        rsum = rsum * alpha + w;
+        rmax = m_new;
+        if (act_lo) acc_lo = fma(vec4(w), swa_q4_decode4(uint(U16(v_base + cb).v[lane]), RO_U32(vs_base + sb).v[g_lo]), acc_lo * alpha);
+        if (act_hi) acc_hi = fma(vec4(w), swa_q4_decode4(uint(U16(v_base + cb).v[32u + lane]), RO_U32(vs_base + sb).v[g_hi]), acc_hi * alpha);
+    }
+
+    if (lane == 0u) {
+        swa_q4_sh_m[sg] = rmax;
+        swa_q4_sh_l[sg] = rsum;
+    }
+    swa_q4_sh_lo[sg * 32u + lane] = acc_lo;
+    if (has_hi) swa_q4_sh_hi[sg * 32u + lane] = acc_hi;
+    barrier();
+
+    if (sg != 0u) return;
+
+    float g_max = SWA_NEG_INF;
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        if (swa_q4_sh_l[s] > 0.0) g_max = max(g_max, swa_q4_sh_m[s]);
+    }
+    float g_sum = 0.0;
+    vec4 out_lo = vec4(0.0);
+    vec4 out_hi = vec4(0.0);
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        float ls = swa_q4_sh_l[s];
+        if (ls > 0.0) {
+            float f = exp(swa_q4_sh_m[s] - g_max);
+            g_sum += ls * f;
+            out_lo = fma(vec4(f), swa_q4_sh_lo[s * 32u + lane], out_lo);
+            if (has_hi) out_hi = fma(vec4(f), swa_q4_sh_hi[s * 32u + lane], out_hi);
+        }
+    }
+    uint64_t o_addr = arg(5) + 2u * (uint64_t(row * nq + hq) * D);
+    float inv = g_sum > 0.0 ? (1.0 / g_sum) : 0.0;
+    if (act_lo) U32x2(o_addr).v[lane] = swa_pack_bf16_v4(out_lo * inv);
+    if (act_hi) U32x2(o_addr).v[32u + lane] = swa_pack_bf16_v4(out_hi * inv);
+}
+#endif

@@ -1,19 +1,114 @@
-//! The vision tower's weights (`model.visual.*`), resident bf16 on the GPU
-//! exactly as the converter copied them (`docs/qwen38-flash-next-checkpoint-format.md`).
+//! The vision tower's weights (`model.visual.*` or `vision_tower.*`),
+//! resident on the GPU in either BF16 (`docs/qwen38-flash-next-checkpoint-format.md`)
+//! or MLX affine-quantized (`*.weight` + `*.scales` + `*.biases`) form.
 //! Every shape is checked against `VisionConfig`, so a checkpoint whose
-//! `config.json` and tensors disagree fails at load. Loading only: the
-//! compute is `docs/architecture.md`, "The vision tower", and the layouts here are
-//! the ones it will consume (`tools/reference/VISION.md`, "The tower").
+//! `config.json` and tensors disagree fails at load.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
 
 use crate::gguf::{GgmlType, Gguf};
 use crate::metal::MetalContext;
+use crate::safetensors::SafetensorsDType;
 use crate::tensor::{DType, Tensor};
-use crate::weights::{Loader, expect_shape};
+use crate::weights::{Loader, QuantWeights, expect_shape, infer_affine_bits};
 
-use super::config::{VISION_PREFIX, VisionConfig};
+use super::config::{OMLX_VISION_PREFIX, VISION_PREFIX, VisionConfig};
+
+/// One linear layer's weight matrix in the vision tower: either resident BF16
+/// `[out, in]` or MLX affine-quantized (`U32` codes + `BF16` scales/biases).
+pub enum VisionLinearWeight {
+    Bf16(Tensor),
+    Affine(QuantWeights),
+}
+
+impl VisionLinearWeight {
+    pub fn out_features(&self) -> usize {
+        match self {
+            Self::Bf16(t) => t.shape()[0],
+            Self::Affine(q) => q.out_features(),
+        }
+    }
+
+    pub fn in_features(&self) -> usize {
+        match self {
+            Self::Bf16(t) => t.shape()[1],
+            Self::Affine(q) => q.in_features(),
+        }
+    }
+
+    /// Logical `[out_features, in_features]` shape.
+    pub fn shape(&self) -> [usize; 2] {
+        [self.out_features(), self.in_features()]
+    }
+
+    /// Resident GPU byte footprint.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Bf16(t) => t.byte_len(),
+            Self::Affine(q) => {
+                q.codes.byte_len() + q.scales.byte_len() + q.biases.byte_len()
+            }
+        }
+    }
+
+    pub fn bf16(&self) -> Option<&Tensor> {
+        match self {
+            Self::Bf16(t) => Some(t),
+            Self::Affine(_) => None,
+        }
+    }
+
+    pub fn affine(&self) -> Option<&QuantWeights> {
+        match self {
+            Self::Bf16(_) => None,
+            Self::Affine(q) => Some(q),
+        }
+    }
+
+    pub fn is_quantized(&self) -> bool {
+        matches!(self, Self::Affine(_))
+    }
+
+    /// Reads the logical `[out, in]` matrix into host `f32`, dequantizing
+    /// affine weights in `f32` (`w = scale * q + bias`).
+    pub fn to_f32(&self) -> Result<Vec<f32>> {
+        match self {
+            Self::Bf16(t) => t.to_f32(),
+            Self::Affine(q) => dequant_affine_host(q),
+        }
+    }
+}
+
+/// CPU reference dequantization of an MLX affine-quantized matrix.
+fn dequant_affine_host(q: &QuantWeights) -> Result<Vec<f32>> {
+    let out_f = q.out_features();
+    let in_f = q.in_features();
+    let packed_cols = q.codes.shape()[1];
+    let groups = in_f / q.group_size;
+    let codes = q.codes.to_u32()?;
+    let scales = q.scales.to_f32()?;
+    let biases = q.biases.to_f32()?;
+    let mask = (1u32 << q.bits) - 1;
+    let mut out = vec![0.0f32; out_f * in_f];
+    for r in 0..out_f {
+        let c_row = &codes[r * packed_cols..(r + 1) * packed_cols];
+        let s_row = &scales[r * groups..(r + 1) * groups];
+        let b_row = &biases[r * groups..(r + 1) * groups];
+        for col in 0..in_f {
+            let bit_pos = col * q.bits;
+            let w_idx = bit_pos / 32;
+            let bit_off = bit_pos % 32;
+            let mut code = (c_row[w_idx] >> bit_off) & mask;
+            if bit_off + q.bits > 32 {
+                code |= (c_row[w_idx + 1] << (32 - bit_off)) & mask;
+            }
+            let g = col / q.group_size;
+            out[r * in_f + col] = (code as f32).mul_add(s_row[g], b_row[g]);
+        }
+    }
+    Ok(out)
+}
 
 /// One transformer block: pre-norm attention and pre-norm MLP, both
 /// LayerNorm with bias, every projection with bias.
@@ -22,19 +117,19 @@ pub struct VisionBlockWeights {
     pub norm1_w: Tensor,
     pub norm1_b: Tensor,
     /// `[3 * hidden, hidden]`: q | k | v rows.
-    pub qkv_w: Tensor,
+    pub qkv_w: VisionLinearWeight,
     /// `[3 * hidden]`.
     pub qkv_b: Tensor,
     /// `[hidden, hidden]`.
-    pub proj_w: Tensor,
+    pub proj_w: VisionLinearWeight,
     pub proj_b: Tensor,
     pub norm2_w: Tensor,
     pub norm2_b: Tensor,
     /// `[intermediate, hidden]`.
-    pub fc1_w: Tensor,
+    pub fc1_w: VisionLinearWeight,
     pub fc1_b: Tensor,
     /// `[hidden, intermediate]`.
-    pub fc2_w: Tensor,
+    pub fc2_w: VisionLinearWeight,
     pub fc2_b: Tensor,
 }
 
@@ -55,12 +150,12 @@ pub struct VisionWeights {
     pub merger_norm_w: Tensor,
     pub merger_norm_b: Tensor,
     /// `[merge_dim, merge_dim]` with `merge_dim = hidden * merge * merge`.
-    pub merger_fc1_w: Tensor,
+    pub merger_fc1_w: VisionLinearWeight,
     pub merger_fc1_b: Tensor,
     /// `[out_hidden, merge_dim]`: lands in the text model's hidden size.
-    pub merger_fc2_w: Tensor,
+    pub merger_fc2_w: VisionLinearWeight,
     pub merger_fc2_b: Tensor,
-    bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 impl VisionWeights {
@@ -68,24 +163,166 @@ impl VisionWeights {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Whether any linear projection in the tower uses affine quantization.
+    pub fn has_quantized_weights(&self) -> bool {
+        self.max_quantized_numel() > 0
+    }
+
+    /// Largest logical `out * in` element count across all quantized linear
+    /// weights (0 when every linear weight is resident BF16).
+    pub fn max_quantized_numel(&self) -> usize {
+        let mut max_n = 0usize;
+        let mut consider = |w: &VisionLinearWeight| {
+            if w.is_quantized() {
+                max_n = max_n.max(w.out_features() * w.in_features());
+            }
+        };
+        for b in &self.blocks {
+            consider(&b.qkv_w);
+            consider(&b.proj_w);
+            consider(&b.fc1_w);
+            consider(&b.fc2_w);
+        }
+        consider(&self.merger_fc1_w);
+        consider(&self.merger_fc2_w);
+        max_n
+    }
+}
+
+/// Loads one vision linear projection: auto-detects MLX affine quantization
+/// (`{full_base}.scales` present alongside `U32` `{full_base}.weight` and
+/// `{full_base}.biases`) vs unquantized BF16/F16 `{full_base}.weight`.
+fn load_linear(
+    loader: &Loader<'_>,
+    full_base: &str,
+    out_features: usize,
+    in_features: usize,
+) -> Result<VisionLinearWeight> {
+    let w_name = format!("{full_base}.weight");
+    let s_name = format!("{full_base}.scales");
+    let b_name = format!("{full_base}.biases");
+    if let Some(sm) = loader.checkpoint().meta(&s_name) {
+        let wm = loader
+            .checkpoint()
+            .meta(&w_name)
+            .with_context(|| format!("tensor {w_name} not in checkpoint"))?;
+        let bm = loader
+            .checkpoint()
+            .meta(&b_name)
+            .with_context(|| format!("tensor {b_name} not in checkpoint"))?;
+        ensure!(
+            wm.dtype == SafetensorsDType::U32,
+            "{w_name} is {:?}, expected U32 packed affine codes",
+            wm.dtype
+        );
+        ensure!(
+            matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                && matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{full_base} scales/biases must be BF16 or F16, got {:?}/{:?}",
+            sm.dtype,
+            bm.dtype
+        );
+        ensure!(
+            wm.shape.len() == 2 && wm.shape[0] == out_features,
+            "{w_name} shape {:?} != expected [{out_features}, packed_cols]",
+            wm.shape
+        );
+        let packed_cols = wm.shape[1];
+        let bits = infer_affine_bits(packed_cols, in_features).with_context(|| {
+            format!(
+                "cannot infer affine bit width for {w_name} ({packed_cols} packed cols, in={in_features})"
+            )
+        })?;
+        ensure!(
+            sm.shape.len() == 2 && sm.shape[0] == out_features && bm.shape == sm.shape,
+            "{full_base} scales {:?} / biases {:?} mismatch [{out_features}, groups]",
+            sm.shape,
+            bm.shape
+        );
+        let groups = sm.shape[1];
+        ensure!(
+            groups > 0 && in_features.is_multiple_of(groups),
+            "{full_base}: in_features {in_features} not divisible by scale cols {groups}"
+        );
+        let group_size = in_features / groups;
+        ensure!(
+            group_size.is_power_of_two() && group_size >= 8,
+            "{full_base}: inferred group size {group_size} must be a power of 2 >= 8"
+        );
+        let codes = loader.tensor(&w_name)?;
+        let scales = loader.tensor_bf16(&s_name)?;
+        let biases = loader.tensor_bf16(&b_name)?;
+        Ok(VisionLinearWeight::Affine(QuantWeights {
+            codes,
+            scales,
+            biases,
+            group_size,
+            bits,
+            lora: None,
+        }))
+    } else {
+        let meta = loader
+            .checkpoint()
+            .meta(&w_name)
+            .with_context(|| format!("tensor {w_name} not in checkpoint"))?;
+        ensure!(
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{w_name} is {:?}, expected BF16/F16 (or affine U32 with .scales/.biases)",
+            meta.dtype
+        );
+        let t = loader.tensor_bf16(&w_name)?;
+        expect_shape(&t, &[out_features, in_features], &w_name)?;
+        Ok(VisionLinearWeight::Bf16(t))
+    }
 }
 
 /// Reads every tower tensor into GPU memory, checking dtype and shape.
+/// Supports both unquantized BF16/F16 checkpoints and MLX affine-quantized
+/// vision towers (`*.weight` + `*.scales` + `*.biases` per linear layer),
+/// under either `model.visual.` or `vision_tower.`.
 pub(crate) fn load(loader: &Loader<'_>, v: &VisionConfig) -> Result<VisionWeights> {
+    let prefix = if loader
+        .checkpoint()
+        .meta(&format!("{VISION_PREFIX}patch_embed.proj.weight"))
+        .is_some()
+    {
+        VISION_PREFIX
+    } else if loader
+        .checkpoint()
+        .meta(&format!("{OMLX_VISION_PREFIX}patch_embed.proj.weight"))
+        .is_some()
+    {
+        OMLX_VISION_PREFIX
+    } else {
+        VISION_PREFIX
+    };
+
     let h = v.hidden_size;
     let bytes = std::cell::Cell::new(0usize);
     let tensor = |name: &str, shape: &[usize]| -> Result<Tensor> {
-        let full = format!("{VISION_PREFIX}{name}");
-        let t = loader.tensor(&full)?;
+        let full = format!("{prefix}{name}");
+        let meta = loader
+            .checkpoint()
+            .meta(&full)
+            .with_context(|| format!("tensor {full} not in checkpoint"))?;
         ensure!(
-            t.dtype() == DType::BF16,
-            "{full} is {:?}, expected BF16 (the tower is stored unquantized)",
-            t.dtype()
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{full} is {:?}, expected BF16 or F16",
+            meta.dtype
         );
+        let t = loader.tensor_bf16(&full)?;
         expect_shape(&t, shape, &full)?;
         bytes.set(bytes.get() + t.byte_len());
         Ok(t)
     };
+    let linear =
+        |base: &str, out_f: usize, in_f: usize| -> Result<VisionLinearWeight> {
+            let full = format!("{prefix}{base}");
+            let w = load_linear(loader, &full, out_f, in_f)?;
+            bytes.set(bytes.get() + w.byte_len());
+            Ok(w)
+        };
 
     let conv = tensor(
         "patch_embed.proj.weight",
@@ -101,21 +338,15 @@ pub(crate) fn load(loader: &Loader<'_>, v: &VisionConfig) -> Result<VisionWeight
         blocks.push(VisionBlockWeights {
             norm1_w: tensor(&format!("{p}norm1.weight"), &[h])?,
             norm1_b: tensor(&format!("{p}norm1.bias"), &[h])?,
-            qkv_w: tensor(&format!("{p}attn.qkv.weight"), &[3 * h, h])?,
+            qkv_w: linear(&format!("{p}attn.qkv"), 3 * h, h)?,
             qkv_b: tensor(&format!("{p}attn.qkv.bias"), &[3 * h])?,
-            proj_w: tensor(&format!("{p}attn.proj.weight"), &[h, h])?,
+            proj_w: linear(&format!("{p}attn.proj"), h, h)?,
             proj_b: tensor(&format!("{p}attn.proj.bias"), &[h])?,
             norm2_w: tensor(&format!("{p}norm2.weight"), &[h])?,
             norm2_b: tensor(&format!("{p}norm2.bias"), &[h])?,
-            fc1_w: tensor(
-                &format!("{p}mlp.linear_fc1.weight"),
-                &[v.intermediate_size, h],
-            )?,
+            fc1_w: linear(&format!("{p}mlp.linear_fc1"), v.intermediate_size, h)?,
             fc1_b: tensor(&format!("{p}mlp.linear_fc1.bias"), &[v.intermediate_size])?,
-            fc2_w: tensor(
-                &format!("{p}mlp.linear_fc2.weight"),
-                &[h, v.intermediate_size],
-            )?,
+            fc2_w: linear(&format!("{p}mlp.linear_fc2"), h, v.intermediate_size)?,
             fc2_b: tensor(&format!("{p}mlp.linear_fc2.bias"), &[h])?,
         });
     }
@@ -123,9 +354,9 @@ pub(crate) fn load(loader: &Loader<'_>, v: &VisionConfig) -> Result<VisionWeight
     let m = v.merge_dim();
     let merger_norm_w = tensor("merger.norm.weight", &[h])?;
     let merger_norm_b = tensor("merger.norm.bias", &[h])?;
-    let merger_fc1_w = tensor("merger.linear_fc1.weight", &[m, m])?;
+    let merger_fc1_w = linear("merger.linear_fc1", m, m)?;
     let merger_fc1_b = tensor("merger.linear_fc1.bias", &[m])?;
-    let merger_fc2_w = tensor("merger.linear_fc2.weight", &[v.out_hidden_size, m])?;
+    let merger_fc2_w = linear("merger.linear_fc2", v.out_hidden_size, m)?;
     let merger_fc2_b = tensor("merger.linear_fc2.bias", &[v.out_hidden_size])?;
 
     Ok(VisionWeights {
@@ -194,12 +425,8 @@ pub(crate) fn validate_gguf_tensors(g: &Gguf, v: &VisionConfig) -> Result<()> {
     let inter = v.intermediate_size as u64;
     let m = v.merge_dim() as u64;
     let out_h = v.out_hidden_size as u64;
-    let patch_dims = [
-        v.patch_size as u64,
-        v.patch_size as u64,
-        v.in_channels as u64,
-        h,
-    ];
+    let patch_dims =
+        [v.patch_size as u64, v.patch_size as u64, v.in_channels as u64, h];
     let check = |name: &str, expected_dims: &[u64]| -> Result<()> {
         let info = g.require(name)?;
         ensure!(
@@ -314,48 +541,52 @@ pub(crate) fn load_gguf(
         blocks.push(VisionBlockWeights {
             norm1_w: load_tensor(&format!("{p}ln1.weight"), &[h as u64], &[h])?,
             norm1_b: load_tensor(&format!("{p}ln1.bias"), &[h as u64], &[h])?,
-            qkv_w: load_tensor(
+            qkv_w: VisionLinearWeight::Bf16(load_tensor(
                 &format!("{p}attn_qkv.weight"),
                 &[h as u64, (3 * h) as u64],
                 &[3 * h, h],
-            )?,
+            )?),
             qkv_b: load_tensor(
                 &format!("{p}attn_qkv.bias"),
                 &[(3 * h) as u64],
                 &[3 * h],
             )?,
-            proj_w: load_tensor(
+            proj_w: VisionLinearWeight::Bf16(load_tensor(
                 &format!("{p}attn_out.weight"),
                 &[h as u64, h as u64],
                 &[h, h],
-            )?,
+            )?),
             proj_b: load_tensor(&format!("{p}attn_out.bias"), &[h as u64], &[h])?,
             norm2_w: load_tensor(&format!("{p}ln2.weight"), &[h as u64], &[h])?,
             norm2_b: load_tensor(&format!("{p}ln2.bias"), &[h as u64], &[h])?,
-            fc1_w: load_tensor(
+            fc1_w: VisionLinearWeight::Bf16(load_tensor(
                 &format!("{p}ffn_up.weight"),
                 &[h as u64, inter as u64],
                 &[inter, h],
-            )?,
+            )?),
             fc1_b: load_tensor(&format!("{p}ffn_up.bias"), &[inter as u64], &[inter])?,
-            fc2_w: load_tensor(
+            fc2_w: VisionLinearWeight::Bf16(load_tensor(
                 &format!("{p}ffn_down.weight"),
                 &[inter as u64, h as u64],
                 &[h, inter],
-            )?,
+            )?),
             fc2_b: load_tensor(&format!("{p}ffn_down.bias"), &[h as u64], &[h])?,
         });
     }
 
     let merger_norm_w = load_tensor("v.post_ln.weight", &[h as u64], &[h])?;
     let merger_norm_b = load_tensor("v.post_ln.bias", &[h as u64], &[h])?;
-    let merger_fc1_w = load_tensor("mm.0.weight", &[m as u64, m as u64], &[m, m])?;
+    let merger_fc1_w = VisionLinearWeight::Bf16(load_tensor(
+        "mm.0.weight",
+        &[m as u64, m as u64],
+        &[m, m],
+    )?);
     let merger_fc1_b = load_tensor("mm.0.bias", &[m as u64], &[m])?;
-    let merger_fc2_w = load_tensor(
+    let merger_fc2_w = VisionLinearWeight::Bf16(load_tensor(
         "mm.2.weight",
         &[m as u64, v.out_hidden_size as u64],
         &[v.out_hidden_size, m],
-    )?;
+    )?);
     let merger_fc2_b =
         load_tensor("mm.2.bias", &[v.out_hidden_size as u64], &[v.out_hidden_size])?;
 
