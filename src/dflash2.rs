@@ -2410,6 +2410,7 @@ impl DFlash2Weights {
         tree_depths: &Tensor,
         tree_masks: &Tensor,
         tree_meta: &Tensor,
+        tree_logps: Option<&Tensor>,
         dequant: &Tensor,
     ) -> Result<()> {
         let cfg = &self.config;
@@ -2466,6 +2467,7 @@ impl DFlash2Weights {
             tree_depths,
             tree_masks,
             tree_meta,
+            tree_logps,
             num_pred,
             tree_budget,
             cfg.valid_vocab_size,
@@ -2476,52 +2478,42 @@ impl DFlash2Weights {
             cfg.softcap_mode == SoftcapMode::AfterCorrection,
             min_logp,
         )?;
-        pass.level_barrier(&[
-            tree_tokens,
-            tree_parents,
-            tree_depths,
-            tree_masks,
-            tree_meta,
-        ])
+        if let Some(lp) = tree_logps {
+            pass.level_barrier(&[
+                tree_tokens,
+                tree_parents,
+                tree_depths,
+                tree_masks,
+                tree_meta,
+                lp,
+            ])
+        } else {
+            pass.level_barrier(&[
+                tree_tokens,
+                tree_parents,
+                tree_depths,
+                tree_masks,
+                tree_meta,
+            ])
+        }
     }
 
-    /// Runs the 5-layer DFlash2 block for `num_pred` proposals (`1..=max_drafts()`),
-    /// projects `pred_hs` through `target_lm_head` (narrow when allowed) and
-    /// `candidate_selector.hidden_projection`, selects top-K candidates, and
-    /// walks the bilinear Markov selector into `out_tokens` + `dists`.
-    ///
-    /// Expects `sc.x[0..cfg.attn_block_len(num_pred)]` to already hold the
-    /// target embeddings of `[anchor, mask_id, ..., mask_id]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_draft_block<'t>(
+    fn encode_draft_lm_head(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        state: &DFlash2State,
         sc: &DFlash2Scratch,
+        pred_hs: &Tensor,
         target_lm_head: &LinearWeights,
         wide_head: bool,
-        block_ids: &Tensor,
-        base_pos: Pos<'t>,
-        rope_delta: i64,
         num_pred: usize,
-        params: &SamplingParams,
-        step0: usize,
-        out_tokens: &Tensor,
-        out_probs: &Tensor,
-        dists: &DraftDists,
         dequant: &Tensor,
-    ) -> Result<()> {
+    ) -> Result<(Tensor, kd::TopkLayout)> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
         let vocab = cfg.vocab_size;
-        let pred_hs = self.encode_draft_block_body(
-            ctx, pass, state, sc, base_pos, rope_delta, num_pred, dequant,
-        )?;
-
-        let (pred_logits, topk_layout) = if !wide_head
-            && let Some((low_rows, spec_from)) = sc.narrow_range
-        {
+        if !wide_head && let Some((low_rows, spec_from)) = sc.narrow_range {
             let spec_rows = vocab - spec_from;
             if let (Some(narrow_buf), Some(gguf)) =
                 (&sc.pred_logits_narrow, target_lm_head.gguf())
@@ -2554,7 +2546,7 @@ impl DFlash2Weights {
                     crate::kernels::qwen_gguf::gemv_sets(
                         ctx,
                         pass,
-                        &pred_hs,
+                        pred_hs,
                         &[(&low_w, &y_low), (&spec_w, &y_spec)],
                         num_pred,
                         h,
@@ -2585,39 +2577,138 @@ impl DFlash2Weights {
                         )?;
                     }
                 }
-                (
+                return Ok((
                     prefix_rows(narrow_buf, num_pred)?,
                     kd::TopkLayout::StridedNarrow {
                         low_end: low_rows,
                         high_start: spec_from,
                     },
-                )
+                ));
             } else if let LinearWeights::Affine(q) = target_lm_head {
                 let low_w = LinearWeights::Affine(q.view_rows(0, low_rows)?);
                 let spec_w = LinearWeights::Affine(q.view_rows(spec_from, spec_rows)?);
                 let low_out = sc.pred_logits.view(0, &[num_pred, low_rows])?;
                 let spec_out =
                     sc.pred_logits.view(num_pred * low_rows, &[num_pred, spec_rows])?;
-                project_mat(ctx, pass, &pred_hs, &low_w, &low_out, dequant)?;
-                project_mat(ctx, pass, &pred_hs, &spec_w, &spec_out, dequant)?;
-                (
+                project_mat(ctx, pass, pred_hs, &low_w, &low_out, dequant)?;
+                project_mat(ctx, pass, pred_hs, &spec_w, &spec_out, dequant)?;
+                return Ok((
                     sc.pred_logits.view(0, &[num_pred * (low_rows + spec_rows)])?,
                     kd::TopkLayout::CompactNarrow {
                         low_end: low_rows,
                         high_start: spec_from,
                     },
-                )
-            } else {
-                let full = prefix_rows(&sc.pred_logits, num_pred)?;
-                project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
-                (full, kd::TopkLayout::Full)
+                ));
             }
-        } else {
-            let full = prefix_rows(&sc.pred_logits, num_pred)?;
-            project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
-            (full, kd::TopkLayout::Full)
-        };
+        }
+        let full = prefix_rows(&sc.pred_logits, num_pred)?;
+        project_mat(ctx, pass, pred_hs, target_lm_head, &full, dequant)?;
+        Ok((full, kd::TopkLayout::Full))
+    }
 
+    /// Runs the 5-layer DFlash2 block for `num_pred` proposals (`1..=max_drafts()`),
+    /// projects `pred_hs` through `target_lm_head` (narrow when allowed) and
+    /// `candidate_selector.hidden_projection`, selects top-K candidates, and
+    /// builds a <=16-node Markov draft tree (writing optional cumulative
+    /// `tree_logps`).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_tree_block<'t>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DFlash2State,
+        sc: &DFlash2Scratch,
+        target_lm_head: &LinearWeights,
+        wide_head: bool,
+        anchor_buf: &Tensor,
+        base_pos: Pos<'t>,
+        rope_delta: i64,
+        num_pred: usize,
+        tree_budget: usize,
+        min_logp: f32,
+        tree_tokens: &Tensor,
+        tree_parents: &Tensor,
+        tree_depths: &Tensor,
+        tree_masks: &Tensor,
+        tree_meta: &Tensor,
+        tree_logps: Option<&Tensor>,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let pred_hs = self.encode_draft_block_body(
+            ctx, pass, state, sc, base_pos, rope_delta, num_pred, dequant,
+        )?;
+        let (pred_logits, topk_layout) = self.encode_draft_lm_head(
+            ctx,
+            pass,
+            sc,
+            &pred_hs,
+            target_lm_head,
+            wide_head,
+            num_pred,
+            dequant,
+        )?;
+        self.encode_draft_tree_tail(
+            ctx,
+            pass,
+            sc,
+            &pred_hs,
+            &pred_logits,
+            topk_layout,
+            anchor_buf,
+            num_pred,
+            tree_budget,
+            min_logp,
+            tree_tokens,
+            tree_parents,
+            tree_depths,
+            tree_masks,
+            tree_meta,
+            tree_logps,
+            dequant,
+        )
+    }
+
+    /// Runs the 5-layer DFlash2 block for `num_pred` proposals (`1..=max_drafts()`),
+    /// projects `pred_hs` through `target_lm_head` (narrow when allowed) and
+    /// `candidate_selector.hidden_projection`, selects top-K candidates, and
+    /// walks the bilinear Markov selector into `out_tokens` + `dists`.
+    ///
+    /// Expects `sc.x[0..cfg.attn_block_len(num_pred)]` to already hold the
+    /// target embeddings of `[anchor, mask_id, ..., mask_id]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_block<'t>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DFlash2State,
+        sc: &DFlash2Scratch,
+        target_lm_head: &LinearWeights,
+        wide_head: bool,
+        block_ids: &Tensor,
+        base_pos: Pos<'t>,
+        rope_delta: i64,
+        num_pred: usize,
+        params: &SamplingParams,
+        step0: usize,
+        out_tokens: &Tensor,
+        out_probs: &Tensor,
+        dists: &DraftDists,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let pred_hs = self.encode_draft_block_body(
+            ctx, pass, state, sc, base_pos, rope_delta, num_pred, dequant,
+        )?;
+        let (pred_logits, topk_layout) = self.encode_draft_lm_head(
+            ctx,
+            pass,
+            sc,
+            &pred_hs,
+            target_lm_head,
+            wide_head,
+            num_pred,
+            dequant,
+        )?;
         self.encode_draft_block_tail(
             ctx,
             pass,

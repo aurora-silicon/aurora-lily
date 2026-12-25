@@ -1459,7 +1459,16 @@ impl Qwen4ExpGraphExec {
         mut park: Option<u64>,
     ) -> Result<ComputePass<'c>> {
         #[cfg(target_os = "linux")]
-        ensure!(state.deferred_gdn.is_none(), "deferred GDN state is still pending");
+        {
+            ensure!(
+                state.deferred_gdn.is_none(),
+                "deferred GDN state is still pending"
+            );
+            ensure!(
+                state.tree.as_ref().is_none_or(|t| !t.has_deferred()),
+                "deferred tree GDN state is still pending"
+            );
+        }
         ensure!(state.pos < state.capacity, "sequence full ({})", state.capacity);
         ensure!(
             token_buf.dtype() == DType::U32 && token_buf.numel() >= 1,
@@ -1972,7 +1981,16 @@ impl Qwen4ExpGraphExec {
         token: u32,
     ) -> Result<Vec<f32>> {
         #[cfg(target_os = "linux")]
-        ensure!(state.deferred_gdn.is_none(), "deferred GDN state is still pending");
+        {
+            ensure!(
+                state.deferred_gdn.is_none(),
+                "deferred GDN state is still pending"
+            );
+            ensure!(
+                state.tree.as_ref().is_none_or(|t| !t.has_deferred()),
+                "deferred tree GDN state is still pending"
+            );
+        }
         let core = &scratch.core;
         let scratch = &mut scratch.scratch;
         check_tokens(&[token], self.cfg.vocab_size)?;
@@ -2963,13 +2981,34 @@ impl Qwen4ExpGraphExec {
         ps: &PrefillScratch,
         mode: BatchMode<'_>,
     ) -> Result<EncodedPass<'a>> {
+        self.encode_batch_with_tree_commit(ctx, state, s, core, ps, mode, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_batch_with_tree_commit<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        core: &UnifiedScratch,
+        ps: &PrefillScratch,
+        mode: BatchMode<'_>,
+        tree_commit: Option<(usize, usize)>,
+    ) -> Result<EncodedPass<'a>> {
         let m = ps.m;
         let pass = begin_batched(ctx, m)?;
         ensure!(state.pos + m <= state.capacity, "sequence full ({})", state.capacity);
         let cfg = &self.cfg;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let pos = state.pos;
-        let conv_slot = state.conv_slot;
+        #[cfg(target_os = "linux")]
+        let conv_slot =
+            if tree_commit.is_some() { 1 - state.conv_slot } else { state.conv_slot };
+        #[cfg(not(target_os = "linux"))]
+        let conv_slot = {
+            let _ = tree_commit;
+            state.conv_slot
+        };
         let verify = matches!(mode, BatchMode::Verify { .. });
         pass.set_label(if verify { "verify" } else { "qwen4exp graph prefill" });
         self.set_cache_position(verify.then_some(pos));
@@ -2989,17 +3028,45 @@ impl Qwen4ExpGraphExec {
         }
         let spec = if verify { s.spec.as_ref() } else { None };
         #[cfg(target_os = "linux")]
-        if let Some(def) = state.deferred_gdn {
-            let sp =
-                s.spec.as_ref().filter(|sp| !sp.deferred_kv.is_empty()).ok_or_else(
-                    || {
+        {
+            ensure!(
+                state.deferred_gdn.is_none() || tree_commit.is_none(),
+                "linear and tree deferred GDN commits cannot both be pending"
+            );
+            let mut flushed = false;
+            if let Some(def) = state.deferred_gdn {
+                let sp = s
+                    .spec
+                    .as_ref()
+                    .filter(|sp| !sp.deferred_kv.is_empty())
+                    .ok_or_else(|| {
                         anyhow::anyhow!(
                             "deferred GDN state pending without deferred scratch"
                         )
-                    },
+                    })?;
+                self.encode_deferred_gdn_commit(
+                    ctx, &pass, state, sp, def.m, def.keep,
                 )?;
-            self.encode_deferred_gdn_commit(ctx, &pass, state, sp, def.m, def.keep)?;
-            pass.level_barrier(&[])?;
+                flushed = true;
+            }
+            if let Some((commit_slot, keep_len)) = tree_commit {
+                let ts = s.tree_scratch.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "deferred tree GDN state pending without tree scratch"
+                    )
+                })?;
+                self.encode_prepared_tree_deferred_commit(
+                    ctx,
+                    &pass,
+                    ts,
+                    commit_slot,
+                    keep_len,
+                )?;
+                flushed = true;
+            }
+            if flushed {
+                pass.level_barrier(&[])?;
+            }
         }
         let vision = match mode {
             BatchMode::Prefill { vision, .. } => vision,
@@ -3784,6 +3851,10 @@ impl Qwen4ExpGraphExec {
             ensure!(
                 state.deferred_gdn.is_none(),
                 "deferred GDN state is still pending"
+            );
+            ensure!(
+                state.tree.as_ref().is_none_or(|t| !t.has_deferred()),
+                "deferred tree GDN state is still pending"
             );
         }
         let layout = ExecLayout {

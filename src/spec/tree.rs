@@ -9,6 +9,8 @@
 use anyhow::{Result, ensure};
 use std::collections::BinaryHeap;
 
+use crate::engine::calibration::VerifyCost;
+
 use super::control::{tree_enabled_env, tree_min_logp_env, tree_usize_env};
 
 /// Maximum nodes supported by a 32-bit `ancestor_mask`.
@@ -62,11 +64,32 @@ impl VerifyTree {
     /// emitted by GPU tree selectors such as `dflash2_tree_selector_bf16`.
     /// Computes node depths and 32-bit ancestor masks in a single forward pass.
     pub fn from_tokens_parents(tokens: Vec<u32>, parents: Vec<u32>) -> Result<Self> {
+        let n = tokens.len();
         ensure!(
-            !tokens.is_empty() && tokens.len() == parents.len(),
-            "tree tokens ({}) and parents ({}) mismatch or empty",
-            tokens.len(),
+            n == parents.len(),
+            "tree tokens ({n}) and parents ({}) mismatch",
             parents.len()
+        );
+        Self::from_tokens_parents_logps(tokens, parents, vec![0.0; n])
+    }
+
+    /// Constructs a [`VerifyTree`] from parallel `(tokens, parents, log_probs)`
+    /// arrays emitted by `dflash2_tree_selector_bf16`, storing each node's
+    /// cumulative log-probability from root alongside computed depths and
+    /// 32-bit ancestor masks.
+    pub fn from_tokens_parents_logps(
+        tokens: Vec<u32>,
+        parents: Vec<u32>,
+        log_probs: Vec<f32>,
+    ) -> Result<Self> {
+        ensure!(
+            !tokens.is_empty()
+                && tokens.len() == parents.len()
+                && tokens.len() == log_probs.len(),
+            "tree tokens ({}), parents ({}), and log_probs ({}) mismatch or empty",
+            tokens.len(),
+            parents.len(),
+            log_probs.len()
         );
         let n = tokens.len();
         ensure!(
@@ -79,7 +102,7 @@ impl VerifyTree {
             parent: None,
             depth: 0,
             slot: 0,
-            log_prob: 0.0,
+            log_prob: if log_probs[0].is_finite() { log_probs[0] } else { 0.0 },
             ancestor_mask: 1,
         });
         for i in 1..n {
@@ -93,11 +116,38 @@ impl VerifyTree {
                 parent: Some(p as u32),
                 depth,
                 slot: depth,
-                log_prob: 0.0,
+                log_prob: log_probs[i],
                 ancestor_mask,
             });
         }
         Ok(Self { rows })
+    }
+
+    /// Returns `true` when at least one node has two or more children
+    /// (genuinely branching rather than a single linear chain).
+    #[inline]
+    pub fn is_branching(&self) -> bool {
+        let mut seen_parents = 0u32;
+        for row in self.rows.iter().skip(1) {
+            let Some(p) = row.parent else { continue };
+            let bit = 1u32 << p;
+            if (seen_parents & bit) != 0 {
+                return true;
+            }
+            seen_parents |= bit;
+        }
+        false
+    }
+
+    /// Returns the connected prefix subtree `rows[0..len]`. Valid because
+    /// preorder layout guarantees every parent precedes its children.
+    pub fn truncate(&self, len: usize) -> Result<Self> {
+        ensure!(
+            (1..=self.rows.len()).contains(&len),
+            "tree truncate len {len} out of 1..={}",
+            self.rows.len()
+        );
+        Ok(Self { rows: self.rows[..len].to_vec() })
     }
 
     #[inline]
@@ -811,6 +861,289 @@ impl VerifyBudget {
 
     pub fn mean_yield(&self) -> Option<f64> {
         (self.observations > 0).then_some(self.ewma_acc_per_budget)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cost-aware tree pruning & linear fallback
+// ---------------------------------------------------------------------------
+
+/// Decision returned by [`select_tree_or_linear`]: either fall back to fast
+/// linear speculative verification with a cost-optimal draft chain, or run
+/// multi-branch `verify_tree` on a pruned genuinely branching subtree.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TreeDecision {
+    Linear(Vec<u32>),
+    Tree(VerifyTree),
+}
+
+/// Chooses between a pruned branching [`VerifyTree`] and a cost-optimal linear
+/// draft chain from `tree.primary_chain()` using the target's calibrated
+/// [`VerifyCost`] curve.
+///
+/// Because `dflash2_tree_selector_bf16` expands nodes in best-first descending
+/// order of cumulative `log_prob`, every prefix `rows[0..m]` is a valid
+/// connected subtree maximizing expected accepted tokens for width `m`, and
+/// `primary_chain()` is the exact greedy linear chain.
+///
+/// Each node's expected acceptance contribution is calibrated by `0.85^depth`
+/// (matching `gate_dflash2_proposals_with_cost` so linear fallback picks the
+/// exact same chain length as the linear DFlash2 gate):
+/// - Linear step cost: `C_lin(1) = 1.0`,
+///   `C_lin(m) = cost.first + cost.marginal * (m - 2)` for `m >= 2`.
+/// - Tree step cost (for genuinely branching prefixes `m >= 3`):
+///   `C_tree(m) = (C_lin(m) + extra_wide_cost(m)) * (1.0 + tree_overhead)`,
+///   where `extra_wide_cost(m) = (wide_marginal_mult - 1.0) * cost.marginal *
+///   m.saturating_sub(moe_wide_cap)`.
+///
+/// Returns `TreeDecision::Tree` strictly when the best genuinely branching
+/// Evaluates a GPU-selected best-first draft tree against the model's
+/// calibrated [`VerifyCost`] curve, choosing a pruned branching subtree only
+/// when it beats the optimal linear chain (and `1.0`) after accounting for
+/// `tree_overhead`, `branch_marginal_mult` (extra MoE expert fan-out for
+/// off-primary-chain sibling tokens), and `wide_marginal_mult` above
+/// `moe_wide_cap`.
+///
+/// Otherwise returns `TreeDecision::Linear` with at least one draft token
+/// whenever `primary_chain()` is non-empty, matching linear `Proposals::read`.
+#[allow(dead_code)]
+pub(crate) fn select_tree_or_linear(
+    tree: &VerifyTree,
+    cost: VerifyCost,
+    tree_overhead: f32,
+    moe_wide_cap: usize,
+    wide_marginal_mult: f32,
+    branch_marginal_mult: f32,
+) -> TreeDecision {
+    const CAL: f32 = 0.85;
+    let calibrated_prob = |row: &VerifyTreeRow| -> f32 {
+        if !row.log_prob.is_finite() {
+            return 0.0;
+        }
+        let raw = row.log_prob.exp().clamp(0.0, 1.0);
+        raw * CAL.powi(i32::from(row.depth))
+    };
+
+    if tree.rows.len() < 2 {
+        return TreeDecision::Linear(Vec::new());
+    }
+
+    let overhead = if tree_overhead.is_finite() { tree_overhead.max(0.0) } else { 0.0 };
+    let wide_mult =
+        if wide_marginal_mult.is_finite() { wide_marginal_mult.max(1.0) } else { 1.0 };
+    let branch_mult = if branch_marginal_mult.is_finite() {
+        branch_marginal_mult.max(1.0)
+    } else {
+        1.0
+    };
+    let first = if cost.first.is_finite() { cost.first.max(1e-6) } else { 1.0 };
+    let marginal = if cost.marginal.is_finite() { cost.marginal.max(0.0) } else { 0.0 };
+
+    // Collect primary chain node indices starting at root (index 0).
+    let mut primary_indices = Vec::with_capacity(tree.rows.len());
+    primary_indices.push(0usize);
+    let mut primary_mask = 1u32;
+    let mut cur = 0usize;
+    while let Some(child) = tree.children_of(cur).next() {
+        primary_indices.push(child);
+        primary_mask |= 1u32 << child;
+        cur = child;
+    }
+
+    // Best linear prefix m_lin* in 2..=primary_indices.len() (always keep >= 1
+    // draft when available, matching `gate_dflash2_proposals_with_cost` with
+    // `allow_zero = false`, while requiring any tree to beat `max(R_lin*, 1.0)`).
+    let mut e_lin = 1.0f32;
+    let mut best_lin_m = 1usize;
+    let mut best_lin_r = 0.0f32;
+    for (k, &idx) in primary_indices.iter().enumerate().skip(1) {
+        let m = k + 1;
+        e_lin += calibrated_prob(&tree.rows[idx]);
+        let c_lin = (first + marginal * (m - 2) as f32).max(1e-6);
+        let r_lin = e_lin / c_lin;
+        if m == 2 || r_lin > best_lin_r {
+            best_lin_r = r_lin;
+            best_lin_m = m;
+        }
+    }
+    let lin_threshold = best_lin_r.max(1.0);
+
+    // Best genuinely branching prefix rows[0..m] for m in 3..=tree.len().
+    let mut e_tree = 1.0f32;
+    let mut seen_parents = 0u32;
+    let mut branching = false;
+    let mut branch_nodes = 0usize;
+    let mut best_tree_m = 0usize;
+    let mut best_tree_r = lin_threshold;
+    for (i, row) in tree.rows.iter().enumerate().skip(1) {
+        if let Some(p) = row.parent {
+            let bit = 1u32 << p;
+            if (seen_parents & bit) != 0 {
+                branching = true;
+            }
+            seen_parents |= bit;
+        }
+        if (primary_mask & (1u32 << i)) == 0 {
+            branch_nodes += 1;
+        }
+        e_tree += calibrated_prob(row);
+        let m = i + 1;
+        if m >= 3 && branching {
+            let c_lin = first + marginal * (m - 2) as f32;
+            let extra_branch = (branch_mult - 1.0) * marginal * (branch_nodes as f32);
+            let extra_wide =
+                (wide_mult - 1.0) * marginal * (m.saturating_sub(moe_wide_cap) as f32);
+            let c_tree =
+                ((c_lin + extra_branch + extra_wide) * (1.0 + overhead)).max(1e-6);
+            let r_tree = e_tree / c_tree;
+            if r_tree > best_tree_r {
+                best_tree_r = r_tree;
+                best_tree_m = m;
+            }
+        }
+    }
+
+    if best_tree_m >= 3 {
+        TreeDecision::Tree(VerifyTree { rows: tree.rows[..best_tree_m].to_vec() })
+    } else {
+        let drafts = primary_indices[1..best_lin_m]
+            .iter()
+            .map(|&idx| tree.rows[idx].token)
+            .collect();
+        TreeDecision::Linear(drafts)
+    }
+}
+
+/// Zero-allocation slice entry point matching [`select_tree_or_linear`]:
+/// evaluates raw `(tokens, parents, log_probs)` buffers from GPU memory and
+/// only allocates a [`VerifyTree`] when a genuinely branching subtree wins.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_tree_or_linear_slices(
+    tokens: &[u32],
+    parents: &[u32],
+    log_probs: &[f32],
+    cost: VerifyCost,
+    tree_overhead: f32,
+    moe_wide_cap: usize,
+    wide_marginal_mult: f32,
+    branch_marginal_mult: f32,
+) -> Result<TreeDecision> {
+    const CAL: f32 = 0.85;
+    let n = tokens.len();
+    ensure!(
+        n <= MAX_TREE_NODES && n == parents.len() && n == log_probs.len(),
+        "tree slice length mismatch: tokens={n}, parents={}, log_probs={}",
+        parents.len(),
+        log_probs.len()
+    );
+    if n < 2 {
+        return Ok(TreeDecision::Linear(Vec::new()));
+    }
+
+    // Compute depths and first-child pointers on the stack without allocating.
+    let mut depths = [0u16; MAX_TREE_NODES];
+    let mut first_child = [0u8; MAX_TREE_NODES];
+    for i in 1..n {
+        let p = parents[i] as usize;
+        ensure!(p < i, "tree parent {p} must precede child {i}");
+        depths[i] = depths[p].saturating_add(1);
+        if first_child[p] == 0 {
+            first_child[p] = i as u8;
+        }
+    }
+
+    let cal_prob = |idx: usize| -> f32 {
+        let lp = log_probs[idx];
+        if !lp.is_finite() {
+            return 0.0;
+        }
+        lp.exp().clamp(0.0, 1.0) * CAL.powi(i32::from(depths[idx]))
+    };
+
+    let overhead = if tree_overhead.is_finite() { tree_overhead.max(0.0) } else { 0.0 };
+    let wide_mult =
+        if wide_marginal_mult.is_finite() { wide_marginal_mult.max(1.0) } else { 1.0 };
+    let branch_mult = if branch_marginal_mult.is_finite() {
+        branch_marginal_mult.max(1.0)
+    } else {
+        1.0
+    };
+    let first = if cost.first.is_finite() { cost.first.max(1e-6) } else { 1.0 };
+    let marginal = if cost.marginal.is_finite() { cost.marginal.max(0.0) } else { 0.0 };
+
+    // Primary chain on the stack (`primary_indices[0] = 0`).
+    let mut primary_indices = [0usize; MAX_TREE_NODES];
+    let mut primary_len = 1usize;
+    let mut primary_mask = 1u32;
+    let mut cur = 0usize;
+    while first_child[cur] != 0 {
+        let child = first_child[cur] as usize;
+        primary_indices[primary_len] = child;
+        primary_mask |= 1u32 << child;
+        primary_len += 1;
+        cur = child;
+    }
+
+    let mut e_lin = 1.0f32;
+    let mut best_lin_m = 1usize;
+    let mut best_lin_r = 0.0f32;
+    for (k, &idx) in primary_indices[..primary_len].iter().enumerate().skip(1) {
+        let m = k + 1;
+        e_lin += cal_prob(idx);
+        let c_lin = (first + marginal * (m - 2) as f32).max(1e-6);
+        let r_lin = e_lin / c_lin;
+        if m == 2 || r_lin > best_lin_r {
+            best_lin_r = r_lin;
+            best_lin_m = m;
+        }
+    }
+    let lin_threshold = best_lin_r.max(1.0);
+
+    let mut e_tree = 1.0f32;
+    let mut seen_parents = 0u32;
+    let mut branching = false;
+    let mut branch_nodes = 0usize;
+    let mut best_tree_m = 0usize;
+    let mut best_tree_r = lin_threshold;
+    for i in 1..n {
+        let bit = 1u32 << parents[i];
+        if (seen_parents & bit) != 0 {
+            branching = true;
+        }
+        seen_parents |= bit;
+        if (primary_mask & (1u32 << i)) == 0 {
+            branch_nodes += 1;
+        }
+        e_tree += cal_prob(i);
+        let m = i + 1;
+        if m >= 3 && branching {
+            let c_lin = first + marginal * (m - 2) as f32;
+            let extra_branch = (branch_mult - 1.0) * marginal * (branch_nodes as f32);
+            let extra_wide =
+                (wide_mult - 1.0) * marginal * (m.saturating_sub(moe_wide_cap) as f32);
+            let c_tree =
+                ((c_lin + extra_branch + extra_wide) * (1.0 + overhead)).max(1e-6);
+            let r_tree = e_tree / c_tree;
+            if r_tree > best_tree_r {
+                best_tree_r = r_tree;
+                best_tree_m = m;
+            }
+        }
+    }
+
+    if best_tree_m >= 3 {
+        let tree = VerifyTree::from_tokens_parents_logps(
+            tokens[..best_tree_m].to_vec(),
+            parents[..best_tree_m].to_vec(),
+            log_probs[..best_tree_m].to_vec(),
+        )?;
+        Ok(TreeDecision::Tree(tree))
+    } else {
+        let mut drafts = Vec::with_capacity(best_lin_m.saturating_sub(1));
+        for &idx in &primary_indices[1..best_lin_m] {
+            drafts.push(tokens[idx]);
+        }
+        Ok(TreeDecision::Linear(drafts))
     }
 }
 

@@ -138,6 +138,8 @@ pub(super) struct SpecPending {
     pub(super) chain: usize,
     pub(super) verified_dflash2: bool,
     pub(super) drafted_dflash2: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) drafted_tree_selector: bool,
     pub(super) verify_gpu_end: Option<f64>,
 }
 
@@ -1788,6 +1790,8 @@ pub(crate) struct Qwen4ExpGraphScratch {
     pub(super) spec: Option<SpecScratch>,
     pub(super) dflash2: Option<DFlash2Scratch>,
     #[cfg(target_os = "linux")]
+    pub(super) tree_draft_scratch: Option<super::tree::TreeDraftScratch>,
+    #[cfg(target_os = "linux")]
     pub(super) tree_scratch: Option<Box<super::tree::TreeGpuScratch>>,
     pub(super) loop_decode: Option<LoopDecodeScratch>,
     pub(super) vision_positions: Option<Tensor>,
@@ -1906,6 +1910,8 @@ impl Qwen4ExpGraphScratch {
                     DFlash2Scratch::new(ctx, &df.config, rows, narrow)
                 })
                 .transpose()?,
+            #[cfg(target_os = "linux")]
+            tree_draft_scratch: None,
             #[cfg(target_os = "linux")]
             tree_scratch: None,
             loop_decode: exec

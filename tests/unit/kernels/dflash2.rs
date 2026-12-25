@@ -1151,6 +1151,7 @@ fn tree_selector_bf16_rejects_non_bf16_or_bad_shape_codebooks() {
             &ids,
             &ids,
             &ids,
+            None,
             1,
             4,
             vocab,
@@ -1164,6 +1165,149 @@ fn tree_selector_bf16_rejects_non_bf16_or_bad_shape_codebooks() {
         pass.commit_wait().unwrap();
         let err = got.expect_err("invalid tree_selector_bf16 input accepted");
         assert!(err.to_string().contains(want), "expected '{want}', got '{err}'");
+    }
+}
+
+/// Verifies `tree_selector_bf16` writes exact cumulative log-probabilities
+/// into `out_logps` when `Some(...)` (matching CPU `build_tree_from_candidates`)
+/// and leaves `out_logps` untouched when `None`.
+#[test]
+fn tree_selector_bf16_emits_exact_cumulative_logps() {
+    use crate::spec::tree::{
+        MarkovScorer, TreeBuildConfig, build_tree_from_candidates,
+    };
+
+    let ctx = MetalContext::new().unwrap();
+    let (num_pred, tree_budget, vocab, rank, top_k) =
+        (4usize, 8usize, 16usize, 32usize, 4usize);
+    let mut rng = 0x5EED_1234u64;
+    let mut cand_ids_v = Vec::with_capacity(num_pred * top_k);
+    let mut cand_vals_v = Vec::with_capacity(num_pred * top_k);
+    let mut cpu_cands = Vec::with_capacity(num_pred);
+    for _ in 0..num_pred {
+        let mut row = Vec::with_capacity(top_k);
+        for c in 0..top_k {
+            let tok = (c * 3 + 1) as u32;
+            let val = 2.0 - 0.35 * c as f32 + lcg(&mut rng) * 0.1;
+            cand_ids_v.push(tok);
+            cand_vals_v.push(val);
+            row.push((tok, val));
+        }
+        cpu_cands.push(row);
+    }
+    let h_proj_v: Vec<f32> =
+        (0..num_pred * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.4)).collect();
+    let pred_cb_v: Vec<f32> =
+        (0..vocab * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.4)).collect();
+    let succ_cb_v: Vec<f32> =
+        (0..vocab * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.4)).collect();
+
+    let cand_ids = u32_tensor(&ctx, &cand_ids_v, &[num_pred, top_k]).unwrap();
+    let cand_vals = Tensor::from_f32(&ctx, &cand_vals_v, &[num_pred, top_k]).unwrap();
+    let h_proj = bf16_tensor(&ctx, &h_proj_v, &[num_pred, rank]);
+    let pred_cb = bf16_tensor(&ctx, &pred_cb_v, &[vocab, rank]);
+    let succ_cb = bf16_tensor(&ctx, &succ_cb_v, &[vocab, rank]);
+    let anchor = 2u32;
+    let anchor_buf = u32_tensor(&ctx, &[anchor], &[1]).unwrap();
+    let out_tokens = Tensor::zeros(&ctx, &[16], DType::U32).unwrap();
+    let out_parents = Tensor::zeros(&ctx, &[16], DType::U32).unwrap();
+    let out_depths = Tensor::zeros(&ctx, &[16], DType::U32).unwrap();
+    let out_masks = Tensor::zeros(&ctx, &[16], DType::U32).unwrap();
+    let out_meta = Tensor::zeros(&ctx, &[2], DType::U32).unwrap();
+    let out_logps = Tensor::from_f32(&ctx, &[-99.0; 16], &[16]).unwrap();
+
+    // Passing `None` must not touch `out_logps`.
+    let pass = ctx.begin().unwrap();
+    crate::kernels::dflash2::tree_selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        Some((&h_proj, &pred_cb, &succ_cb)),
+        &anchor_buf,
+        &out_tokens,
+        &out_parents,
+        &out_depths,
+        &out_masks,
+        &out_meta,
+        None,
+        num_pred,
+        tree_budget,
+        vocab,
+        rank,
+        top_k,
+        1.0,
+        0.0,
+        false,
+        -10.0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert_eq!(out_logps.to_f32().unwrap()[0], -99.0);
+
+    // Passing `Some(&out_logps)` writes exact cumulative log_probs matching CPU.
+    let pass = ctx.begin().unwrap();
+    crate::kernels::dflash2::tree_selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        Some((&h_proj, &pred_cb, &succ_cb)),
+        &anchor_buf,
+        &out_tokens,
+        &out_parents,
+        &out_depths,
+        &out_masks,
+        &out_meta,
+        Some(&out_logps),
+        num_pred,
+        tree_budget,
+        vocab,
+        rank,
+        top_k,
+        1.0,
+        0.0,
+        false,
+        -10.0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let meta = out_meta.to_u32().unwrap();
+    let len = meta[0] as usize;
+    assert_eq!(len, tree_budget);
+    let gpu_toks = &out_tokens.to_u32().unwrap()[..len];
+    let gpu_parents = &out_parents.to_u32().unwrap()[..len];
+    let gpu_logps = &out_logps.to_f32().unwrap()[..len];
+
+    let scorer = MarkovScorer {
+        hidden_proj: &h_proj_v,
+        pred_cb: &pred_cb_v,
+        succ_cb: &succ_cb_v,
+        vocab_size: vocab,
+        rank,
+        output_mult: 1.0,
+        softcap: 0.0,
+        softcap_after: false,
+    };
+    let cpu = build_tree_from_candidates(
+        anchor,
+        &cpu_cands,
+        Some(&scorer),
+        TreeBuildConfig { budget: tree_budget, max_depth: num_pred, min_logp: -10.0 },
+    );
+    assert_eq!(cpu.len(), len);
+    assert_eq!(gpu_toks, cpu.tokens().as_slice());
+    assert_eq!(gpu_parents, cpu.parents().as_slice());
+    assert_eq!(gpu_logps[0], 0.0);
+    for (i, row) in cpu.rows.iter().enumerate() {
+        let diff = (gpu_logps[i] - row.log_prob).abs();
+        assert!(
+            diff < 1e-4,
+            "node {i} logp mismatch: gpu={} cpu={} diff={diff}",
+            gpu_logps[i],
+            row.log_prob
+        );
     }
 }
 

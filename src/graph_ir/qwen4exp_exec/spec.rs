@@ -276,7 +276,7 @@ impl Qwen4ExpGraphExec {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mtp_block_caches(
+    pub(super) fn mtp_block_caches(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
@@ -537,6 +537,7 @@ impl Qwen4ExpGraphExec {
         m: usize,
         params: &SamplingParams,
         step0: usize,
+        has_tree_commit: bool,
     ) -> Result<Option<EncodedPass<'a>>> {
         state.ahead.drawn = Some((*params, step0));
         let cached = std::mem::take(&mut state.ahead.verify);
@@ -547,12 +548,85 @@ impl Qwen4ExpGraphExec {
                 && ahead.m == m
                 && ahead.params == *params
                 && ahead.step0 == step0
-                && ahead.begun == begun_now;
+                && ahead.begun == begun_now
+                && ahead.has_tree_commit == has_tree_commit;
             if same {
                 return ahead.pass.attach(ctx).map(Some);
             }
         }
         Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_verify_ahead_after_tree(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen4ExpGraphState,
+        s: &Qwen4ExpGraphScratch,
+        core: &UnifiedScratch,
+        chain: usize,
+        tree_commit: (usize, usize),
+        params: &SamplingParams,
+        step0: usize,
+        draft: &PendingPass<'_>,
+    ) -> Result<()> {
+        state.ahead.verify.clear();
+        if ctx.profiling() {
+            return Ok(());
+        }
+        let Some(capacity) = s.prefill.as_ref() else { return Ok(()) };
+        let max_m = (1 + chain).min(capacity.m);
+        if max_m < 2 || state.pos + max_m + self.verify_max_drafts() > state.capacity()
+        {
+            return Ok(());
+        }
+        // Most linear steps following a tree fork pick k=2, 3, 1, 4 (m=3, 4, 2, 5).
+        let mut order = [0usize; MAX_DRAFTS];
+        let mut n_order = 0usize;
+        for preferred in [3usize, 4, 2, 5] {
+            if preferred <= max_m {
+                order[n_order] = preferred;
+                n_order += 1;
+            }
+        }
+        for m in (6..=max_m).rev() {
+            order[n_order] = m;
+            n_order += 1;
+        }
+        let mut encoded_list = Vec::with_capacity(n_order);
+        for (idx, &m) in order[..n_order].iter().enumerate() {
+            if idx > 0 && draft.is_done() {
+                break;
+            }
+            let ps = capacity.rows(m)?.for_verify(s)?;
+            let pass = self
+                .encode_batch_with_tree_commit(
+                    ctx,
+                    state,
+                    s,
+                    core,
+                    &ps,
+                    BatchMode::Verify { params, step0 },
+                    Some(tree_commit),
+                )?
+                .detach();
+            encoded_list.push((m, pass));
+        }
+        let begun = ctx.passes_begun();
+        for (m, pass) in encoded_list {
+            state.ahead.verify.push(VerifyAhead {
+                pass,
+                pos: state.pos,
+                conv_slot: state.conv_slot,
+                m,
+                params: *params,
+                step0,
+                begun,
+                has_tree_commit: true,
+            });
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -631,6 +705,7 @@ impl Qwen4ExpGraphExec {
                 params,
                 step0,
                 begun,
+                has_tree_commit: false,
             });
         }
         Ok(())
@@ -884,6 +959,16 @@ impl Qwen4ExpGraphExec {
         Ok(out.clone())
     }
 
+    pub(super) fn dflash2_verify_cost(&self) -> crate::dflash2::VerifyCost {
+        use crate::dflash2::VerifyCost;
+        let fallback = if self.cfg.num_experts >= 512 {
+            VerifyCost::LARGE_MOE
+        } else {
+            VerifyCost::DEFAULT
+        };
+        fallback.gate(true, self.dflash2.as_deref()).unwrap_or(fallback)
+    }
+
     fn collect_dflash2_proposals(
         &self,
         sp: &SpecScratch,
@@ -903,6 +988,7 @@ impl Qwen4ExpGraphExec {
 
     fn collect_drafts(
         &self,
+        state: &mut Qwen4ExpGraphState,
         s: &Qwen4ExpGraphScratch,
         committed: PendingPass<'_>,
         drafts: usize,
@@ -925,7 +1011,18 @@ impl Qwen4ExpGraphExec {
             );
         }
         if drafts == 0 {
+            #[cfg(target_os = "linux")]
+            if let Some(sess) = state.tree.as_mut() {
+                sess.staged_tree = None;
+            }
             return Ok(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        if pending.drafted_tree_selector {
+            let tds = s.tree_draft_scratch.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("tree draft scratch missing after tree selector pass")
+            })?;
+            return self.collect_tree_decision(state, tds);
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         if pending.drafted_dflash2 {
@@ -2166,6 +2263,7 @@ impl Qwen4ExpGraphExec {
         chain: usize,
         params: &SamplingParams,
         x_pre_staged: bool,
+        #[cfg(target_os = "linux")] tree_params: Option<crate::spec::tree::TreeParams>,
     ) -> Result<EncodedPass<'a>> {
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
@@ -2234,7 +2332,11 @@ impl Qwen4ExpGraphExec {
         )?;
 
         if let Some(pos_word) = slot0_pos {
-            let block_len = df.config.attn_block_len(chain);
+            #[cfg(target_os = "linux")]
+            let effective_depth = tree_params.map_or(chain, |tp| tp.max_depth);
+            #[cfg(not(target_os = "linux"))]
+            let effective_depth = chain;
+            let block_len = df.config.attn_block_len(effective_depth);
             if !x_pre_staged {
                 fill_block_ids_u32(
                     ctx,
@@ -2255,27 +2357,81 @@ impl Qwen4ExpGraphExec {
                 pass.level_barrier(&[&dsc.x])?;
             }
             let base_pos = Pos::gpu(&pos_word, pos0 + 1, pos0 + m);
-            let rng_step = dst.next_rng_step(chain);
-            df.encode_draft_block(
-                ctx,
-                &pass,
-                dst,
-                dsc,
-                &self.lm_head,
-                self.draft_wide(state),
-                &dsc.block_ids,
-                base_pos,
-                0,
-                chain,
-                params,
-                rng_step,
-                &sp.draft_tokens,
-                &sp.draft_probs,
-                &sp.dists,
-                &s.dequant,
-            )?;
+            #[cfg(target_os = "linux")]
+            if let Some(tp) = tree_params {
+                let tds = s.tree_draft_scratch.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "tree draft scratch missing for encode_dflash2_selected"
+                    )
+                })?;
+                df.encode_draft_tree_block(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    &self.lm_head,
+                    self.draft_wide(state),
+                    &dsc.block_ids,
+                    base_pos,
+                    0,
+                    tp.max_depth,
+                    tp.budget,
+                    tp.min_logp,
+                    &tds.tree_tokens,
+                    &tds.tree_parents,
+                    &tds.tree_depths,
+                    &tds.tree_masks,
+                    &tds.tree_meta,
+                    Some(&tds.tree_logps),
+                    &s.dequant,
+                )?;
+            } else {
+                let rng_step = dst.next_rng_step(chain);
+                df.encode_draft_block(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    &self.lm_head,
+                    self.draft_wide(state),
+                    &dsc.block_ids,
+                    base_pos,
+                    0,
+                    chain,
+                    params,
+                    rng_step,
+                    &sp.draft_tokens,
+                    &sp.draft_probs,
+                    &sp.dists,
+                    &s.dequant,
+                )?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let rng_step = dst.next_rng_step(chain);
+                df.encode_draft_block(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    &self.lm_head,
+                    self.draft_wide(state),
+                    &dsc.block_ids,
+                    base_pos,
+                    0,
+                    chain,
+                    params,
+                    rng_step,
+                    &sp.draft_tokens,
+                    &sp.draft_probs,
+                    &sp.dists,
+                    &s.dequant,
+                )?;
+            }
         }
-        if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp) {
+        if let (Some(mtp), Some(mst)) = (&self.mtp, &state.mtp)
+            && state.hybrid.as_ref().is_none_or(|h| h.mtp_valid())
+        {
             let wide = cfg.hc_width();
             let rope = Rope::Delta(state.rope_delta);
             let x_staged = self.embed_paged.is_some();
@@ -2476,6 +2632,30 @@ impl Qwen4ExpGraphExec {
         let m = tokens.len();
         let chain = next_drafts.min(self.max_drafts());
         self.ensure_room(ctx, state, s, m)?;
+        let pos_before = state.pos;
+        #[cfg(target_os = "linux")]
+        let has_tree_deferred = self.has_tree_deferred_at(state);
+        #[cfg(target_os = "linux")]
+        let ahead =
+            Self::take_verify_ahead(ctx, state, m, params, step0, has_tree_deferred)?;
+        #[cfg(not(target_os = "linux"))]
+        let ahead: Option<EncodedPass<'a>> = None;
+        #[cfg(target_os = "linux")]
+        let tree_commit = if ahead.is_none() && has_tree_deferred {
+            self.prepare_tree_deferred_for_linear(state, s)?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let tree_draft_params = if state.use_dflash2() {
+            self.tree_draft_params_for(ctx, state, params, pos_before + m, chain)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if tree_draft_params.is_some() {
+            self.ensure_tree_draft_scratch(ctx, s)?;
+        }
         let s = &*s;
         let capacity = s.prefill.as_ref().expect("prefill scratch just ensured");
         let ps = capacity.chunk(&tokens)?.for_verify(s)?;
@@ -2483,33 +2663,59 @@ impl Qwen4ExpGraphExec {
         if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
             self.stage_ngram(w, p, &tokens, pst.hist)?;
         }
-        let pos_before = state.pos;
         let hist_before = state.ple.as_ref().map(|p| p.hist);
-        #[cfg(target_os = "linux")]
-        let ahead = Self::take_verify_ahead(ctx, state, m, params, step0)?;
-        #[cfg(not(target_os = "linux"))]
-        let ahead: Option<EncodedPass<'a>> = None;
         let encoded = match ahead {
             Some(encoded) => encoded,
-            None => self.encode_batch(
-                ctx,
-                state,
-                s,
-                core,
-                &ps,
-                BatchMode::Verify { params, step0 },
-            )?,
+            None => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.encode_batch_with_tree_commit(
+                        ctx,
+                        state,
+                        s,
+                        core,
+                        &ps,
+                        BatchMode::Verify { params, step0 },
+                        tree_commit,
+                    )?
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.encode_batch(
+                        ctx,
+                        state,
+                        s,
+                        core,
+                        &ps,
+                        BatchMode::Verify { params, step0 },
+                    )?
+                }
+            }
         };
         #[cfg(target_os = "linux")]
         {
             state.deferred_gdn = None;
+            if let Some(sess) = state.tree.as_mut() {
+                sess.clear_deferred();
+            }
         }
         let committed = encoded.commit()?;
         state.pos += m;
         if let Some(pst) = &mut state.ple {
             pst.hist = NgramHasher::advance(pst.hist, &tokens);
         }
-        state.conv_slot = 1 - state.conv_slot;
+        #[cfg(target_os = "linux")]
+        {
+            // When `has_tree_deferred` ran inside Pass 1 it flipped conv_slot once
+            // (S -> 1-S), and Pass 1's trunk layers flipped it back (1-S -> S).
+            if !has_tree_deferred {
+                state.conv_slot = 1 - state.conv_slot;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            state.conv_slot = 1 - state.conv_slot;
+        }
 
         let verified_dflash2 = state.last_draft_dflash2;
         let drafted_dflash2 = state.use_dflash2();
@@ -2531,7 +2737,12 @@ impl Qwen4ExpGraphExec {
                     .dflash2
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
-                let block_len = df.config.attn_block_len(chain);
+                #[cfg(target_os = "linux")]
+                let effective_depth =
+                    tree_draft_params.map_or(chain, |tp| tp.max_depth);
+                #[cfg(not(target_os = "linux"))]
+                let effective_depth = chain;
+                let block_len = df.config.attn_block_len(effective_depth);
                 let mut block_ids_host = vec![df.config.mask_token_id; block_len];
                 block_ids_host[0] = sampled[gpu_accepted];
                 dsc.block_ids
@@ -2544,14 +2755,34 @@ impl Qwen4ExpGraphExec {
             }
             let draft = self
                 .encode_dflash2_selected(
-                    ctx, state, s, pos_before, pending, m, chain, params, true,
+                    ctx,
+                    state,
+                    s,
+                    pos_before,
+                    pending,
+                    m,
+                    chain,
+                    params,
+                    true,
+                    #[cfg(target_os = "linux")]
+                    tree_draft_params,
                 )?
                 .commit()?;
             (done, sampled, draft)
         } else {
             let draft_pass = if drafted_dflash2 {
                 self.encode_dflash2_selected(
-                    ctx, state, s, pos_before, pending, m, chain, params, false,
+                    ctx,
+                    state,
+                    s,
+                    pos_before,
+                    pending,
+                    m,
+                    chain,
+                    params,
+                    false,
+                    #[cfg(target_os = "linux")]
+                    tree_draft_params,
                 )?
             } else {
                 let mtp_draw0 = match &state.hybrid {
@@ -2595,6 +2826,8 @@ impl Qwen4ExpGraphExec {
             chain,
             verified_dflash2,
             drafted_dflash2,
+            #[cfg(target_os = "linux")]
+            drafted_tree_selector: tree_draft_params.is_some(),
             verify_gpu_end,
         });
         Ok((sampled, draft))
@@ -2645,7 +2878,7 @@ impl Qwen4ExpGraphExec {
         }
 
         if !propose {
-            self.collect_drafts(s, draft, 0, &pending)?;
+            self.collect_drafts(state, s, draft, 0, &pending)?;
             let needs_deferred = m > 1 && self.has_deferred_gdn(s);
             if accepted < gpu_accepted || needs_deferred {
                 let s = &*s;
@@ -2699,7 +2932,7 @@ impl Qwen4ExpGraphExec {
                 .then_some(DeferredGdnPending { m, keep: accepted + 1 });
         }
         if chain == 0 {
-            self.collect_drafts(s, draft, 0, &pending)?;
+            self.collect_drafts(state, s, draft, 0, &pending)?;
             return Ok(Vec::new());
         }
         #[cfg(target_os = "linux")]
@@ -2714,7 +2947,7 @@ impl Qwen4ExpGraphExec {
             pending.drafted_dflash2,
             &draft,
         )?;
-        self.collect_drafts(s, draft, chain, &pending)
+        self.collect_drafts(state, s, draft, chain, &pending)
     }
 
     /// Flushes any pending scratch-backed deferred GDN commit into `state`'s

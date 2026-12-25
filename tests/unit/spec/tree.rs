@@ -213,3 +213,262 @@ fn verify_budget_matches_glimmer_schedule_and_records_step_costs() {
     let y = b.mean_yield().unwrap();
     assert!(y > 0.0 && y < 1.0);
 }
+
+#[test]
+fn verify_tree_from_tokens_parents_logps_branching_and_truncate() {
+    let linear = VerifyTree::from_tokens_parents_logps(
+        vec![10, 20, 30, 40],
+        vec![0, 0, 1, 2],
+        vec![0.0, -0.05, -0.10, -0.15],
+    )
+    .unwrap();
+    assert!(!linear.is_branching());
+    assert!((linear.rows[2].log_prob - (-0.10)).abs() < 1e-6);
+
+    let branching = VerifyTree::from_tokens_parents_logps(
+        vec![10, 20, 30, 40, 50],
+        vec![0, 0, 0, 1, 2],
+        vec![0.0, -0.5, -0.7, -0.8, -1.0],
+    )
+    .unwrap();
+    assert!(branching.is_branching());
+    assert!(!branching.truncate(2).unwrap().is_branching());
+    let t3 = branching.truncate(3).unwrap();
+    assert!(t3.is_branching());
+    assert_eq!(t3.tokens(), vec![10, 20, 30]);
+    assert_eq!(t3.ancestor_masks(), vec![0b001, 0b011, 0b101]);
+    assert!(branching.truncate(0).is_err());
+    assert!(branching.truncate(6).is_err());
+    assert!(
+        VerifyTree::from_tokens_parents_logps(vec![10, 20], vec![0, 0], vec![0.0])
+            .is_err()
+    );
+}
+
+#[test]
+fn select_tree_or_linear_falls_back_to_linear_on_high_confidence_det_chain() {
+    // High-confidence deterministic chain (p=0.99 per step) with a tiny sibling (p=0.01):
+    // linear verification should win and keep the full primary chain.
+    let tree = VerifyTree::from_tokens_parents_logps(
+        vec![1, 10, 11, 12, 13, 14, 15, 99],
+        vec![0, 0, 1, 2, 3, 4, 5, 0],
+        vec![
+            0.0,
+            0.99f32.ln(),
+            (0.99f32.powi(2)).ln(),
+            (0.99f32.powi(3)).ln(),
+            (0.99f32.powi(4)).ln(),
+            (0.99f32.powi(5)).ln(),
+            (0.99f32.powi(6)).ln(),
+            0.01f32.ln(),
+        ],
+    )
+    .unwrap();
+    let dec = select_tree_or_linear(&tree, VerifyCost::DEFAULT, 0.08, 8, 2.0, 2.0);
+    // Matches `gate_dflash2_proposals_with_cost` with `CAL = 0.85` on a 6-token
+    // p=0.99 chain (keeps 5 drafts and never launches a branching tree).
+    let expected = crate::spec::control::gate_dflash2_proposals_with_cost(
+        vec![10, 11, 12, 13, 14, 15],
+        &[0.99; 6],
+        VerifyCost::DEFAULT.first,
+        VerifyCost::DEFAULT.marginal,
+        false,
+    );
+    assert_eq!(dec, TreeDecision::Linear(expected));
+}
+
+#[test]
+fn select_tree_or_linear_falls_back_to_linear_on_low_prob_prose_branches() {
+    // Uncertain prose fork: two weak children at depth 1 (0.35, 0.25) and weak
+    // grandchildren (0.12, 0.09). Tree overhead + marginal cost outweigh the
+    // tiny extra mass, so linear fallback should win and trim the chain.
+    let tree = VerifyTree::from_tokens_parents_logps(
+        vec![1, 10, 20, 11, 21],
+        vec![0, 0, 0, 1, 2],
+        vec![0.0, 0.35f32.ln(), 0.25f32.ln(), 0.12f32.ln(), 0.09f32.ln()],
+    )
+    .unwrap();
+    let dec = select_tree_or_linear(&tree, VerifyCost::DEFAULT, 0.10, 8, 2.0, 2.0);
+    assert_eq!(dec, TreeDecision::Linear(vec![10]));
+}
+
+#[test]
+fn select_tree_or_linear_picks_pruned_tree_on_high_prob_math_fork() {
+    // High-confidence 2-way math fork (e.g. `= 2` vs `= 3`), each continuing
+    // cleanly for 2 more tokens, plus a low-prob tail node (0.04) that should
+    // be pruned off the winning tree.
+    let tree = VerifyTree::from_tokens_parents_logps(
+        vec![1, 10, 20, 11, 21, 12, 22, 99],
+        vec![0, 0, 0, 1, 2, 3, 4, 0],
+        vec![
+            0.0,
+            0.50f32.ln(),
+            0.46f32.ln(),
+            0.48f32.ln(),
+            0.44f32.ln(),
+            0.46f32.ln(),
+            0.42f32.ln(),
+            0.04f32.ln(),
+        ],
+    )
+    .unwrap();
+    let dec = select_tree_or_linear(&tree, VerifyCost::DEFAULT, 0.06, 8, 2.0, 1.0);
+    match dec {
+        TreeDecision::Tree(pruned) => {
+            assert!(pruned.is_branching());
+            // Tail node 99 (p=0.04) must be pruned away.
+            assert_eq!(pruned.len(), 7);
+            assert_eq!(pruned.tokens(), vec![1, 10, 20, 11, 21, 12, 22]);
+        }
+        TreeDecision::Linear(drafts) => {
+            panic!(
+                "expected branching tree win on strong math fork, got Linear({drafts:?})"
+            )
+        }
+    }
+}
+
+#[test]
+fn select_tree_or_linear_respects_tree_overhead_and_moe_wide_cap() {
+    // Strong 10-node 3-way depth-3 fork (each branch has high depth-1..3 mass
+    // so wide nodes 9..10 remain profitable when marginal cost stays flat, but
+    // are pruned back to <= moe_wide_cap when wide_marginal_mult > 1).
+    let tree = VerifyTree::from_tokens_parents_logps(
+        vec![1, 10, 20, 30, 11, 21, 31, 12, 22, 32],
+        vec![0, 0, 0, 0, 1, 2, 3, 4, 5, 6],
+        vec![
+            0.0,
+            0.35f32.ln(),
+            0.33f32.ln(),
+            0.31f32.ln(),
+            0.34f32.ln(),
+            0.32f32.ln(),
+            0.30f32.ln(),
+            0.33f32.ln(),
+            0.31f32.ln(),
+            0.29f32.ln(),
+        ],
+    )
+    .unwrap();
+
+    // Very high tree overhead must force linear fallback.
+    assert!(matches!(
+        select_tree_or_linear(&tree, VerifyCost::DENSE, 0.80, 8, 2.0, 1.0),
+        TreeDecision::Linear(_)
+    ));
+
+    // With steep wide penalty above moe_wide_cap = 8, tree stays capped at <= 8.
+    let capped = select_tree_or_linear(&tree, VerifyCost::DENSE, 0.04, 8, 4.0, 1.0);
+    match capped {
+        TreeDecision::Tree(pruned) => {
+            assert!(
+                pruned.len() <= 8,
+                "expected moe_wide_cap=8 with 4x penalty to cap len <= 8, got {}",
+                pruned.len()
+            );
+        }
+        TreeDecision::Linear(_) => panic!("expected tree win at low overhead"),
+    }
+
+    // With flat wide cost (wide_marginal_mult = 1.0), tree expands past 8.
+    let uncapped = select_tree_or_linear(&tree, VerifyCost::DENSE, 0.04, 8, 1.0, 1.0);
+    match uncapped {
+        TreeDecision::Tree(pruned) => {
+            assert!(
+                pruned.len() > 8,
+                "expected wide_marginal_mult=1.0 to expand past 8, got {}",
+                pruned.len()
+            );
+        }
+        TreeDecision::Linear(_) => panic!("expected tree win at low overhead"),
+    }
+}
+
+#[test]
+fn select_tree_or_linear_linear_fallback_matches_gate_dflash2_length() {
+    // Pure linear chain with conditional probs [0.70, 0.60, 0.40, 0.25, 0.15].
+    let cond = [0.70f32, 0.60, 0.40, 0.25, 0.15];
+    let mut logps = vec![0.0f32];
+    let mut acc_lp = 0.0f32;
+    for &p in &cond {
+        acc_lp += p.ln();
+        logps.push(acc_lp);
+    }
+    let tokens = vec![1, 10, 11, 12, 13, 14];
+    let parents = vec![0, 0, 1, 2, 3, 4];
+    let tree = VerifyTree::from_tokens_parents_logps(tokens, parents, logps).unwrap();
+    let dec = select_tree_or_linear(&tree, VerifyCost::DEFAULT, 0.10, 8, 2.0, 2.0);
+    let expected = crate::spec::control::gate_dflash2_proposals_with_cost(
+        vec![10, 11, 12, 13, 14],
+        &cond,
+        VerifyCost::DEFAULT.first,
+        VerifyCost::DEFAULT.marginal,
+        false,
+    );
+    assert_eq!(dec, TreeDecision::Linear(expected));
+}
+
+#[test]
+fn select_tree_or_linear_slices_matches_struct_entry_point() {
+    let tokens = vec![1, 10, 20, 11, 21, 12, 22, 99];
+    let parents = vec![0, 0, 0, 1, 2, 3, 4, 0];
+    let logps = vec![
+        0.0,
+        0.50f32.ln(),
+        0.46f32.ln(),
+        0.48f32.ln(),
+        0.44f32.ln(),
+        0.46f32.ln(),
+        0.42f32.ln(),
+        0.04f32.ln(),
+    ];
+    let tree = VerifyTree::from_tokens_parents_logps(
+        tokens.clone(),
+        parents.clone(),
+        logps.clone(),
+    )
+    .unwrap();
+    for ov in [0.02f32, 0.06, 0.14, 0.25] {
+        for bm in [1.0f32, 2.0] {
+            let d_struct =
+                select_tree_or_linear(&tree, VerifyCost::DEFAULT, ov, 8, 2.0, bm);
+            let d_slices = select_tree_or_linear_slices(
+                &tokens,
+                &parents,
+                &logps,
+                VerifyCost::DEFAULT,
+                ov,
+                8,
+                2.0,
+                bm,
+            )
+            .unwrap();
+            assert_eq!(
+                d_struct, d_slices,
+                "mismatch at overhead={ov} branch_mult={bm}"
+            );
+        }
+    }
+}
+
+#[test]
+fn select_tree_or_linear_prices_moe_branch_siblings_on_m5_ultra() {
+    // Moderate wide fork under VerifyCost::M5_ULTRA (marginal = 0.08): without
+    // sibling MoE branch pricing (branch_mult = 1.0) this 6-node fork looks
+    // profitable at ov = 0.14, but charging 2x marginal for disjoint MoE
+    // sibling experts correctly rejects it back to linear.
+    let tree = VerifyTree::from_tokens_parents_logps(
+        vec![1, 10, 20, 30, 11, 21],
+        vec![0, 0, 0, 0, 1, 2],
+        vec![0.0, 0.45f32.ln(), 0.32f32.ln(), 0.22f32.ln(), 0.30f32.ln(), 0.24f32.ln()],
+    )
+    .unwrap();
+    assert!(matches!(
+        select_tree_or_linear(&tree, VerifyCost::M5_ULTRA, 0.14, 8, 2.0, 1.0),
+        TreeDecision::Tree(_)
+    ));
+    assert!(matches!(
+        select_tree_or_linear(&tree, VerifyCost::M5_ULTRA, 0.14, 8, 2.0, 2.0),
+        TreeDecision::Linear(_)
+    ));
+}
