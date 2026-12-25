@@ -2787,8 +2787,7 @@ impl Qwen4ExpGraphExec {
             hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
             fused_qk_rows: std::env::var_os("LILY_FUSED_QK_ROWS")
                 .is_none_or(|v| v != "0"),
-            qsa_stage_bf16: std::env::var_os("LILY_QSA_STAGE_BF16")
-                .is_none_or(|v| v != "0"),
+            qsa_stage_bf16: qsa::qsa_stage_bf16_default(ctx, kv_format),
             draft_gate_force: std::env::var("LILY_DRAFT_GATE")
                 .is_ok_and(|v| v == "force"),
             profile: std::env::var_os("LILY_PROFILE").is_some(),
@@ -3402,8 +3401,7 @@ impl Qwen4ExpGraphExec {
             hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
             fused_qk_rows: std::env::var_os("LILY_FUSED_QK_ROWS")
                 .is_none_or(|v| v != "0"),
-            qsa_stage_bf16: std::env::var_os("LILY_QSA_STAGE_BF16")
-                .is_none_or(|v| v != "0"),
+            qsa_stage_bf16: qsa::qsa_stage_bf16_default(ctx, kv_format),
             draft_gate_force: std::env::var("LILY_DRAFT_GATE")
                 .is_ok_and(|v| v == "force"),
             profile: std::env::var_os("LILY_PROFILE").is_some(),
