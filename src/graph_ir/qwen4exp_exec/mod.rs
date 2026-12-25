@@ -173,6 +173,8 @@ mod load;
 mod prefill;
 mod spec;
 mod state;
+#[cfg(target_os = "linux")]
+mod tree;
 
 use load::{compute_session_bytes_for, compute_session_peak};
 use state::{CachedGdnStates, MtpState, PleState, SpecScratch, alloc_attn_caches};
@@ -1362,6 +1364,8 @@ impl Qwen4ExpGraphExec {
             spec: None,
             #[cfg(target_os = "linux")]
             deferred_gdn: None,
+            #[cfg(target_os = "linux")]
+            tree: None,
             #[cfg(target_os = "linux")]
             ahead: Default::default(),
             draft_vocab: Default::default(),

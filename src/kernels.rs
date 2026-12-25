@@ -37,6 +37,8 @@ pub(crate) mod projection;
 pub mod qsa;
 pub mod quant;
 pub mod qwen36;
+#[cfg(target_os = "linux")]
+pub mod qwen4_tree;
 pub mod qwen_gguf;
 pub mod sample;
 pub mod skinny;
