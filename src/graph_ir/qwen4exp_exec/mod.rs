@@ -1343,6 +1343,8 @@ impl Qwen4ExpGraphExec {
             #[cfg(target_os = "linux")]
             deferred_gdn: None,
             #[cfg(target_os = "linux")]
+            tree: None,
+            #[cfg(target_os = "linux")]
             ahead: Default::default(),
             draft_vocab: Default::default(),
             kv_format: self.kv_format,

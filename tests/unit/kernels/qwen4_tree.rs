@@ -154,21 +154,23 @@ fn tree_schedule_linear_chain_uses_zero_checkpoints() {
     }
 }
 
-#[test]
-fn tree_schedule_dfs_branch_checkpointing_is_exact() {
-    let tree = sample_branching_tree_16();
-    let sched = TreeSchedule::build(&tree).expect("schedule");
+fn verify_dfs_schedule_simulation(
+    tree: &VerifyTree,
+    max_expected_slots: usize,
+) -> usize {
+    let sched = TreeSchedule::build(tree).expect("schedule");
     assert!(
-        sched.peak_ckpt_slots <= 4 && sched.peak_ckpt_slots <= TREE_MAX_CKPT,
-        "peak ckpt slots {} exceeded bound",
+        sched.peak_ckpt_slots <= max_expected_slots
+            && sched.peak_ckpt_slots <= TREE_MAX_CKPT,
+        "peak ckpt slots {} exceeded bound {max_expected_slots}",
         sched.peak_ckpt_slots
     );
 
     // Simulate state evolution with integer tags: state_of(node) = (state_of(parent) * 31 + node + 1).
     let mut cur_state = 7u64;
     let mut ckpt = [0u64; TREE_MAX_CKPT];
-    let mut visited = [false; 16];
-    let mut final_state = [0u64; 16];
+    let mut visited = vec![false; sched.m];
+    let mut final_state = vec![0u64; sched.m];
 
     for step in 0..sched.m {
         let op = sched.gdn_dfs_ops[step];
@@ -200,6 +202,40 @@ fn tree_schedule_dfs_branch_checkpointing_is_exact() {
             "DFS checkpoint simulation mismatch at node {node}"
         );
     }
+    sched.peak_ckpt_slots
+}
+
+#[test]
+fn tree_schedule_dfs_branch_checkpointing_is_exact() {
+    verify_dfs_schedule_simulation(&sample_branching_tree_16(), 4);
+
+    // 1-node degenerate tree: zero checkpoints.
+    let single = VerifyTree::from_tokens_parents(vec![42], vec![0]).expect("1-node");
+    assert_eq!(verify_dfs_schedule_simulation(&single, 0), 0);
+
+    // Depth-1 star with 15 children (16 nodes total): root checkpoint reused by all 15 leaves.
+    let star =
+        VerifyTree::from_tokens_parents((0..16).collect(), vec![0; 16]).expect("star");
+    assert_eq!(verify_dfs_schedule_simulation(&star, 1), 1);
+
+    // 7-branch caterpillar (16 nodes: spine 0->1->...->8, each of 0..7 also has a leaf).
+    let mut cat_parents = vec![0u32; 16];
+    for i in 1..=8 {
+        cat_parents[i] = (i - 1) as u32;
+    }
+    for i in 0..7 {
+        cat_parents[9 + i] = i as u32;
+    }
+    let caterpillar =
+        VerifyTree::from_tokens_parents((0..16).collect(), cat_parents).expect("cat");
+    assert_eq!(verify_dfs_schedule_simulation(&caterpillar, 1), 1);
+
+    // 16-node complete binary tree (parents[i] = (i - 1) / 2): peak_ckpt_slots == 3.
+    let bin_parents: Vec<u32> =
+        (0..16u32).map(|i| if i == 0 { 0 } else { (i - 1) / 2 }).collect();
+    let binary =
+        VerifyTree::from_tokens_parents((0..16).collect(), bin_parents).expect("bin");
+    assert_eq!(verify_dfs_schedule_simulation(&binary, 3), 3);
 }
 
 #[test]
@@ -882,12 +918,13 @@ fn attn_dense_tree_and_compact_match_serial_nvfp4() {
     run_dense_attn_tree_parity(KvFormat::Nvfp4);
 }
 
-fn run_qsa_sparse_tree_parity(format: KvFormat) {
+fn run_qsa_sparse_tree_parity(format: KvFormat, rope_delta: i64) {
     let ctx = MetalContext::new().expect("vulkan context");
     if ctx.max_workgroup_invocations() < 512 {
         return;
     }
-    let mut rng = StdRng::seed_from_u64(420 + format as u64);
+    let mut rng =
+        StdRng::seed_from_u64(420 + format as u64 + rope_delta.unsigned_abs());
     let tree = sample_branching_tree_12();
     let sched = TreeSchedule::build(&tree).expect("schedule");
     let (m, nq, nkv, d, rot, n_idx) =
@@ -958,7 +995,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
             rot,
             theta,
             eps,
-            Rope::Delta(0),
+            Rope::Delta(rope_delta),
         )
         .expect("pre blk");
         pass.commit_wait().expect("commit");
@@ -1008,7 +1045,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
     attn_tree_prep(
         &ctx, &pass, &t_qg, &t_qn, &t_q, &t_gate, &t_k, &t_kn, &kc_tree, &t_v,
         &vc_tree, &t_iqk, &t_iqn, &t_iq, &idx_tree, &t_depths, nq, n_idx, rot, pos0, m,
-        theta, eps, 0,
+        theta, eps, rope_delta,
     )
     .expect("prep");
     pass.memory_barrier().expect("barrier");
@@ -1042,7 +1079,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
         rot,
         theta,
         eps,
-        0,
+        rope_delta,
         scale,
     )
     .expect("qsa tree");
@@ -1091,7 +1128,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
             Pos::host(pos0),
             theta,
             eps,
-            0,
+            rope_delta,
         )
         .expect("q prep");
         k_norm_rope_scatter_rows(
@@ -1104,7 +1141,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
             Pos::host(pos0),
             theta,
             eps,
-            0,
+            rope_delta,
         )
         .expect("k prep");
         scatter_kv(&ctx, &pass, &vc_s, &t_v_p, Pos::host(pos0)).expect("v scat");
@@ -1119,7 +1156,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
             Pos::host(pos0),
             theta,
             eps,
-            Rope::Delta(0),
+            Rope::Delta(rope_delta),
         )
         .expect("qsa prep q");
         qsa_scatter_keys(&ctx, &pass, &t_iqk_p, &idx_s, n_idx, Pos::host(pos0))
@@ -1140,7 +1177,7 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
                 rot,
                 theta,
                 eps,
-                Rope::Delta(0),
+                Rope::Delta(rope_delta),
             )
             .expect("blk");
             pass.memory_barrier().expect("barrier");
@@ -1209,12 +1246,27 @@ fn run_qsa_sparse_tree_parity(format: KvFormat) {
 
 #[test]
 fn qsa_sparse_tree_matches_serial_every_path_q8() {
-    run_qsa_sparse_tree_parity(KvFormat::Q8);
+    run_qsa_sparse_tree_parity(KvFormat::Q8, 0);
 }
 
 #[test]
 fn qsa_sparse_tree_matches_serial_every_path_bf16() {
-    run_qsa_sparse_tree_parity(KvFormat::Bf16);
+    run_qsa_sparse_tree_parity(KvFormat::Bf16, 0);
+}
+
+#[test]
+fn qsa_sparse_tree_matches_serial_every_path_q4() {
+    run_qsa_sparse_tree_parity(KvFormat::Q4, 0);
+}
+
+#[test]
+fn qsa_sparse_tree_matches_serial_every_path_nvfp4() {
+    run_qsa_sparse_tree_parity(KvFormat::Nvfp4, 0);
+}
+
+#[test]
+fn qsa_sparse_tree_matches_serial_every_path_q8_rope_delta() {
+    run_qsa_sparse_tree_parity(KvFormat::Q8, -17);
 }
 
 #[test]

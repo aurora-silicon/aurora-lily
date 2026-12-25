@@ -535,7 +535,7 @@ pub fn attn_tree_prep(
         KvFormat::Nvfp4 => "qwen4_attn_tree_prep_nvfp4",
     };
     let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
-    let delta_i32 = i32::try_from(rope_delta).unwrap_or(0);
+    let delta_i32 = crate::kernels::Rope::delta_i32(rope_delta)?;
     pass.dispatch_at(
         &pipe,
         &[
@@ -706,10 +706,14 @@ pub fn qsa_tree_attention_gated(
         (1..=TREE_MAX_NODES).contains(&m) && pos0 + m <= max_seq,
         "qsa_tree_attention_gated range pos0={pos0} m={m} exceeds max_seq={max_seq}"
     );
+    ensure!(
+        n_idx > 0 && n_idx <= 4 && ratio > 0,
+        "qsa_tree_attention_gated requires 1 <= n_idx <= 4 and ratio > 0, got n_idx={n_idx} ratio={ratio}"
+    );
     let nb_prefix = pos0 / ratio;
     let nb_max = (pos0 + max_depth + 1) / ratio;
     let max_extra = nb_max.saturating_sub(nb_prefix);
-    let delta_i32 = i32::try_from(rope_delta).unwrap_or(0);
+    let delta_i32 = crate::kernels::Rope::delta_i32(rope_delta)?;
 
     if max_extra > 0 {
         ensure!(
@@ -873,6 +877,10 @@ pub fn kv_idx_compact_tree(
     let format = Kv::pair_format(&k_cache.kv(), &v_cache.kv())?;
     let (nkv, max_seq, d) = k_cache.kv().shape();
     ensure!(
+        keep_len <= TREE_MAX_NODES && pos0 + keep_len <= max_seq,
+        "kv_idx_compact_tree range pos0={pos0} keep_len={keep_len} exceeds TREE_MAX_NODES/max_seq={max_seq}"
+    );
+    ensure!(
         d <= 256 && d.is_multiple_of(32),
         "kv_idx_compact_tree requires head_dim <= 256 multiple of 32, got {d}"
     );
@@ -918,6 +926,11 @@ pub fn aux_compact_tree(
     if keep_len <= 1 {
         return Ok(());
     }
+    ensure!(
+        keep_len <= TREE_MAX_NODES && aux_buf.numel() >= keep_len * row_bf16_elems,
+        "aux_compact_tree keep_len={keep_len} row_bf16_elems={row_bf16_elems} exceeds aux_buf numel={}",
+        aux_buf.numel()
+    );
     ensure!(
         row_bf16_elems.is_multiple_of(2),
         "aux_compact_tree requires even BF16 row width, got {row_bf16_elems}"

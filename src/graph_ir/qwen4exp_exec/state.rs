@@ -276,6 +276,8 @@ pub(crate) struct Qwen4ExpGraphState {
     #[cfg(target_os = "linux")]
     pub(super) deferred_gdn: Option<DeferredGdnPending>,
     #[cfg(target_os = "linux")]
+    pub(super) tree: Option<super::tree::TreeSession>,
+    #[cfg(target_os = "linux")]
     pub(super) ahead: SpecAhead,
     pub(super) draft_vocab: DraftVocab,
     pub(super) kv_format: KvFormat,
@@ -336,6 +338,7 @@ impl Qwen4ExpGraphState {
         #[cfg(target_os = "linux")]
         {
             self.deferred_gdn = None;
+            self.tree = None;
             self.ahead.drawn = None;
             self.ahead.verify.clear();
         }
@@ -466,6 +469,11 @@ impl Qwen4ExpGraphState {
         ensure!(
             self.deferred_gdn.is_none(),
             "snapshot while deferred GDN verify rows are unflushed"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            self.tree.as_ref().is_none_or(|t| !t.has_pending() && !t.has_deferred()),
+            "snapshot while tree verification or deferred tree GDN rows are pending"
         );
         let slot = self.conv_slot;
         let gdn_state_refs: Vec<&Tensor> = self
@@ -647,6 +655,7 @@ impl Qwen4ExpGraphState {
         #[cfg(target_os = "linux")]
         {
             self.deferred_gdn = None;
+            self.tree = None;
             self.ahead.drawn = None;
             self.ahead.verify.clear();
         }
@@ -658,6 +667,11 @@ impl Qwen4ExpGraphState {
         ensure!(self.spec.is_none(), "a speculative step is still pending");
         #[cfg(target_os = "linux")]
         ensure!(self.deferred_gdn.is_none(), "deferred GDN state is still pending");
+        #[cfg(target_os = "linux")]
+        ensure!(
+            self.tree.as_ref().is_none_or(|t| !t.has_pending() && !t.has_deferred()),
+            "tree verification or deferred tree GDN state is still pending"
+        );
         ensure!(
             self.dflash2.is_none(),
             "sessions with DFlash2 do not persist to the disk tier"
@@ -1661,6 +1675,8 @@ pub(crate) struct Qwen4ExpGraphScratch {
     pub(super) prefill_pipe: Option<PrefillPipelineScratch>,
     pub(super) spec: Option<SpecScratch>,
     pub(super) dflash2: Option<DFlash2Scratch>,
+    #[cfg(target_os = "linux")]
+    pub(super) tree_scratch: Option<Box<super::tree::TreeGpuScratch>>,
     pub(super) loop_decode: Option<LoopDecodeScratch>,
     pub(super) vision_positions: Option<Tensor>,
 }
@@ -1782,6 +1798,8 @@ impl Qwen4ExpGraphScratch {
                     )
                 })
                 .transpose()?,
+            #[cfg(target_os = "linux")]
+            tree_scratch: None,
             loop_decode: exec
                 .loop_sidecar
                 .as_deref()

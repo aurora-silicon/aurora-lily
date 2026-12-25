@@ -14,9 +14,6 @@
 //!   taps along the winning path, plus deferred batched GDN + conv-window
 //!   commit so exact rollback holds even when generation stops mid-path.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use anyhow::{Context as _, Result, ensure};
 
 use crate::engine::TreeOutcome;
@@ -56,24 +53,7 @@ const QWEN4_TREE_DEFAULT_BUDGET: usize = GEMV_MAX_ROWS_WIDE;
 /// instead of paying full 8-row MoE expert bandwidth for unlikely leaves.
 const QWEN4_TREE_DEFAULT_MIN_PROB: f32 = 0.05;
 
-/// Key identifying a `TreeGpuScratch` instance compatible with one
-/// `(MetalContext, Qwen4ExpConfig)` geometry.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ScratchKey {
-    ctx_ptr: usize,
-    gdn_layers: usize,
-    gdn_heads: usize,
-    conv_c: usize,
-    nq: usize,
-    head_dim: usize,
-    dense_limit: usize,
-    qsa_budget: usize,
-    qsa_ratio: usize,
-    ple_wide: usize,
-    ple_kd: usize,
-}
-
-struct TreeGpuScratch {
+pub(super) struct TreeGpuScratch {
     tree_tokens: Tensor,
     tree_parents: Tensor,
     tree_depths: Tensor,
@@ -99,30 +79,6 @@ struct TreeGpuScratch {
 }
 
 impl TreeGpuScratch {
-    fn key(ctx: &MetalContext, exec: &Qwen4ExpGraphExec) -> ScratchKey {
-        let cfg = &exec.cfg;
-        let gdn_layers = cfg
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, LayerType::LinearAttention))
-            .count();
-        let (ple_wide, ple_kd) =
-            cfg.ple.as_ref().map_or((0, 0), |p| (cfg.hc_width(), p.conv_kernel_size));
-        ScratchKey {
-            ctx_ptr: ctx as *const MetalContext as usize,
-            gdn_layers,
-            gdn_heads: cfg.linear_num_value_heads,
-            conv_c: cfg.gdn_conv_channels(),
-            nq: cfg.num_attention_heads,
-            head_dim: cfg.head_dim,
-            dense_limit: cfg.indexer.dense_limit(),
-            qsa_budget: cfg.indexer.budget,
-            qsa_ratio: cfg.indexer.compress_ratio,
-            ple_wide,
-            ple_kd,
-        }
-    }
-
     fn new(ctx: &MetalContext, exec: &Qwen4ExpGraphExec) -> Result<Self> {
         let cfg = &exec.cfg;
         let gdn_layers = cfg
@@ -305,7 +261,6 @@ impl TreeGpuScratch {
 struct TreeDeferredCommit {
     expected_pos: usize,
     path_nodes: Vec<u32>,
-    scratch_key: ScratchKey,
 }
 
 struct TreePendingVerify {
@@ -319,29 +274,26 @@ struct TreePendingVerify {
     next_drafts: usize,
     params: SamplingParams,
     step0: usize,
-    scratch_key: ScratchKey,
 }
 
 #[derive(Default)]
-struct TreeSession {
+pub(super) struct TreeSession {
     staged_tree: Option<VerifyTree>,
     pending: Option<TreePendingVerify>,
     deferred: Option<TreeDeferredCommit>,
     resume_after_linear: bool,
 }
 
-#[derive(Default)]
-struct TreeStore {
-    scratches: HashMap<ScratchKey, TreeGpuScratch>,
-    sessions: HashMap<u64, TreeSession>,
-}
+impl TreeSession {
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
 
-thread_local! {
-    static TREE_STORE: RefCell<TreeStore> = RefCell::new(TreeStore::default());
-}
-
-fn with_store<R>(f: impl FnOnce(&mut TreeStore) -> R) -> R {
-    TREE_STORE.with(|cell| f(&mut cell.borrow_mut()))
+    #[inline]
+    pub(super) fn has_deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
 }
 
 fn qwen4_tree_policy(max_verify: usize) -> TreePolicy {
@@ -399,20 +351,22 @@ impl Qwen4ExpGraphExec {
             && cfg.linear_num_value_heads > 0
             && cfg.linear_num_key_heads > 0
             && cfg.linear_num_value_heads.is_multiple_of(cfg.linear_num_key_heads)
+            && cfg.indexer.n_heads > 0
+            && cfg.indexer.n_heads <= 4
+            && cfg.indexer.compress_ratio > 0
             && ctx.max_workgroup_invocations() >= 512
             && qt::supports_kv_format(self.kv_format).is_ok()
     }
 
-    fn ensure_tree_scratch(&self, ctx: &MetalContext) -> Result<ScratchKey> {
-        let key = TreeGpuScratch::key(ctx, self);
-        let need_alloc = with_store(|st| !st.scratches.contains_key(&key));
-        if need_alloc {
-            let sc = TreeGpuScratch::new(ctx, self)?;
-            with_store(|st| {
-                st.scratches.insert(key, sc);
-            });
+    fn ensure_tree_scratch(
+        &self,
+        ctx: &MetalContext,
+        s: &mut Qwen4ExpGraphScratch,
+    ) -> Result<()> {
+        if s.tree_scratch.is_none() {
+            s.tree_scratch = Some(Box::new(TreeGpuScratch::new(ctx, self)?));
         }
-        Ok(key)
+        Ok(())
     }
 
     fn encode_deferred_tree_commit(
@@ -474,26 +428,16 @@ impl Qwen4ExpGraphExec {
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         state: &mut Qwen4ExpGraphState,
-        key: ScratchKey,
+        ts: &mut TreeGpuScratch,
     ) -> Result<bool> {
-        let def = with_store(|st| {
-            let sess = st.sessions.get_mut(&state.id)?;
-            sess.deferred.take()
-        });
+        let def = state.tree.as_mut().and_then(|t| t.deferred.take());
         let Some(def) = def else {
             return Ok(false);
         };
         if def.expected_pos != state.pos {
             return Ok(false);
         }
-        let commit_key = def.scratch_key;
-        ensure!(commit_key == key, "tree deferred commit scratch key mismatch");
-        with_store(|st| {
-            let ts = st.scratches.get_mut(&commit_key).ok_or_else(|| {
-                anyhow::anyhow!("missing tree GPU scratch for commit")
-            })?;
-            self.encode_deferred_tree_commit(ctx, pass, state, ts, &def.path_nodes)
-        })?;
+        self.encode_deferred_tree_commit(ctx, pass, state, ts, &def.path_nodes)?;
         Ok(true)
     }
 
@@ -503,26 +447,24 @@ impl Qwen4ExpGraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Qwen4ExpGraphState,
+        batch: &mut Qwen4ExpGraphBatchScratch,
     ) -> Result<()> {
-        let def = with_store(|st| {
-            st.sessions.get_mut(&state.id).and_then(|s| s.deferred.take())
-        });
+        let def = state.tree.as_mut().and_then(|t| t.deferred.take());
         let Some(def) = def else {
             return Ok(());
         };
         if def.expected_pos != state.pos {
             return Ok(());
         }
+        let ts = batch
+            .scratch
+            .tree_scratch
+            .as_deref_mut()
+            .context("missing tree GPU scratch for deferred tree GDN flush")?;
         let pass = ctx.begin_concurrent()?;
         pass.set_label("qwen4exp tree_gdn_flush");
         pass.set_short();
-        with_store(|st| {
-            let ts = st
-                .scratches
-                .get_mut(&def.scratch_key)
-                .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch for flush"))?;
-            self.encode_deferred_tree_commit(ctx, &pass, state, ts, &def.path_nodes)
-        })?;
+        self.encode_deferred_tree_commit(ctx, &pass, state, ts, &def.path_nodes)?;
         pass.commit()?.wait()
     }
 
@@ -533,26 +475,24 @@ impl Qwen4ExpGraphExec {
         &self,
         ctx: &MetalContext,
         state: &mut Qwen4ExpGraphState,
+        batch: &mut Qwen4ExpGraphBatchScratch,
     ) -> Result<()> {
-        self.flush_tree_deferred_gdn(ctx, state)?;
-        with_store(|st| {
-            if let Some(sess) = st.sessions.get_mut(&state.id)
-                && sess.staged_tree.take().is_some()
-            {
-                sess.resume_after_linear = true;
-            }
-        });
+        self.flush_tree_deferred_gdn(ctx, state, batch)?;
+        if let Some(sess) = state.tree.as_mut()
+            && sess.staged_tree.take().is_some()
+        {
+            sess.resume_after_linear = true;
+        }
         Ok(())
     }
 
     /// Returns true if `state` has an active tree verification or a post-copy
     /// tree resumption pending for `finish_speculation`.
     pub(crate) fn has_pending_tree_spec(&self, state: &Qwen4ExpGraphState) -> bool {
-        with_store(|st| {
-            st.sessions
-                .get(&state.id)
-                .is_some_and(|s| s.pending.is_some() || s.resume_after_linear)
-        })
+        state
+            .tree
+            .as_ref()
+            .is_some_and(|s| s.pending.is_some() || s.resume_after_linear)
     }
 
     /// Stages a multi-branch DFlash2 draft tree from `first` and returns its
@@ -569,16 +509,14 @@ impl Qwen4ExpGraphExec {
         params: &SamplingParams,
         step0: usize,
     ) -> Result<Vec<u32>> {
-        with_store(|st| {
-            if let Some(sess) = st.sessions.get_mut(&state.id) {
-                sess.staged_tree = None;
-                sess.resume_after_linear = false;
-                if state.pos == 0 {
-                    sess.deferred = None;
-                    sess.pending = None;
-                }
+        if let Some(sess) = state.tree.as_mut() {
+            sess.staged_tree = None;
+            sess.resume_after_linear = false;
+            if state.pos == 0 {
+                sess.deferred = None;
+                sess.pending = None;
             }
-        });
+        }
         if drafts == 0 || !self.tree_spec_active(ctx, state, params) {
             return self.draft_initial(ctx, state, batch, first, drafts, params, step0);
         }
@@ -610,34 +548,33 @@ impl Qwen4ExpGraphExec {
         }
 
         let s = &mut batch.scratch;
-        state.ensure_capacity(ctx, state.pos + tp.budget + self.verify_max_drafts())?;
+        state.ensure_capacity(ctx, (state.pos + tp.budget).min(self.context_cap))?;
         s.ensure_prefill(ctx, self, tp.budget)?;
-        let key = self.ensure_tree_scratch(ctx)?;
+        self.ensure_tree_scratch(ctx, s)?;
+        let s = &*s;
+        let ts = s
+            .tree_scratch
+            .as_deref()
+            .context("tree GPU scratch missing after ensure_tree_scratch")?;
 
         let pass = ctx.begin_concurrent()?;
         pass.set_label("qwen4exp dflash2_tree_initial");
         pass.set_short();
-        with_store(|st| {
-            let ts = st
-                .scratches
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch"))?;
-            self.encode_assistant_tree_into(
-                ctx,
-                &pass,
-                state,
-                s,
-                ts,
-                state.pos,
-                first,
-                tp.budget,
-                tp.max_depth,
-                tp.min_logp,
-            )
-        })?;
+        self.encode_assistant_tree_into(
+            ctx,
+            &pass,
+            state,
+            s,
+            ts,
+            state.pos,
+            first,
+            tp.budget,
+            tp.max_depth,
+            tp.min_logp,
+        )?;
         s.sync.signal_done(&pass)?;
         pass.end()?.commit()?.wait()?;
-        self.collect_tree(state.id, key)
+        self.collect_tree(state, ts)
     }
 
     /// Verifies the staged multi-branch draft tree in one Qwen4 trunk pass,
@@ -655,9 +592,7 @@ impl Qwen4ExpGraphExec {
         step0: usize,
         next_drafts: usize,
     ) -> Result<Option<(TreeOutcome, PendingPass<'a>)>> {
-        let tree = with_store(|st| {
-            st.sessions.get_mut(&state.id).and_then(|s| s.staged_tree.take())
-        });
+        let tree = state.tree.as_mut().and_then(|s| s.staged_tree.take());
         let Some(tree) = tree else {
             return Ok(None);
         };
@@ -674,54 +609,12 @@ impl Qwen4ExpGraphExec {
         let pos0 = state.pos;
         let hist_before = state.ple.as_ref().map(|p| p.hist);
         let sched = TreeSchedule::build(&tree)?;
-        let key = self.ensure_tree_scratch(ctx)?;
 
         let core = &batch.core;
         let s = &mut batch.scratch;
-        state.ensure_capacity(ctx, pos0 + m + self.verify_max_drafts())?;
+        state.ensure_capacity(ctx, pos0 + m)?;
         s.ensure_prefill(ctx, self, m)?;
-        let s = &*s;
-        let capacity = s.prefill.as_ref().expect("prefill scratch just ensured");
-        let ps = capacity.rows(m)?.for_verify(s)?;
-
-        // Stage tree schedules + tokens on GPU and PLE n-grams along tree parent chains.
-        let tree_tokens_host = tree.tokens();
-        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
-        if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
-            let hists = TreeSchedule::ple_node_hists(&tree, pst.hist);
-            self.stage_tree_ngram_rows(w, p, &tree_tokens_host, &hists)?;
-        }
-        if let Some(paged) = &self.embed_paged {
-            paged.fill(&tree_tokens_host, &ps.x)?;
-        }
-        let ple_taps_host = self
-            .cfg
-            .ple
-            .as_ref()
-            .map(|p| sched.ple_tap_sources(p.conv_kernel_size, p.ngram_size))
-            .transpose()?;
-        with_store(|st| -> Result<()> {
-            let ts = st
-                .scratches
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch"))?;
-            ts.tree_tokens
-                .view(0, &[m])?
-                .write_bytes(bytemuck::cast_slice(&tree_tokens_host))?;
-            ts.tree_depths
-                .view(0, &[TREE_MAX_NODES])?
-                .write_bytes(bytemuck::cast_slice(&sched.depths))?;
-            ts.tree_masks
-                .view(0, &[TREE_MAX_NODES])?
-                .write_bytes(bytemuck::cast_slice(&sched.masks))?;
-            ts.path_lut.write_bytes(bytemuck::cast_slice(&sched.path_lut))?;
-            ts.gdn_conv_taps.write_bytes(bytemuck::cast_slice(&sched.gdn_conv_taps))?;
-            ts.gdn_dfs_ops.write_bytes(bytemuck::cast_slice(&sched.gdn_dfs_ops))?;
-            if let (Some(taps), Some(dst)) = (&ple_taps_host, &ts.ple_tap_src) {
-                dst.view(0, &[taps.len()])?.write_bytes(bytemuck::cast_slice(taps))?;
-            }
-            Ok(())
-        })?;
+        self.ensure_tree_scratch(ctx, s)?;
 
         // Pass 1: flush any pending deferred GDN commit, run tree forward, sample draws.
         let p1 = ctx.begin_concurrent()?;
@@ -740,24 +633,67 @@ impl Qwen4ExpGraphExec {
             self.encode_deferred_gdn_commit(ctx, &p1, state, sp, def.m, def.keep)?;
             flushed_gdn = true;
         }
-        if self.flush_tree_deferred_into_pass(ctx, &p1, state, key)? {
-            flushed_gdn = true;
+        {
+            let ts = s
+                .tree_scratch
+                .as_deref_mut()
+                .context("tree GPU scratch missing after ensure_tree_scratch")?;
+            if self.flush_tree_deferred_into_pass(ctx, &p1, state, ts)? {
+                flushed_gdn = true;
+            }
         }
         if flushed_gdn {
             p1.level_barrier(&[])?;
         }
 
-        with_store(|st| {
-            let ts = st
-                .scratches
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch"))?;
-            self.forward_tree(ctx, &p1, state, s, core, &ps, ts, &sched, params, step0)
-        })?;
+        let s = &*s;
+        let capacity = s
+            .prefill
+            .as_ref()
+            .context("prefill scratch missing after ensure_prefill")?;
+        let ps = capacity.rows(m)?.for_verify(s)?;
+        let ts = s
+            .tree_scratch
+            .as_deref()
+            .context("tree GPU scratch missing after ensure_tree_scratch")?;
+
+        // Stage tree schedules + tokens on GPU and PLE n-grams along tree parent chains.
+        let tree_tokens_host = tree.tokens();
+        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
+        if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
+            let hists = TreeSchedule::ple_node_hists(&tree, pst.hist);
+            self.stage_tree_ngram_rows(w, p, &tree_tokens_host, &hists)?;
+        }
+        if let Some(paged) = &self.embed_paged {
+            paged.fill(&tree_tokens_host, &ps.x)?;
+        }
+        let ple_taps_host = self
+            .cfg
+            .ple
+            .as_ref()
+            .map(|p| sched.ple_tap_sources(p.conv_kernel_size, p.ngram_size))
+            .transpose()?;
+        ts.tree_tokens
+            .view(0, &[m])?
+            .write_bytes(bytemuck::cast_slice(&tree_tokens_host))?;
+        ts.tree_depths
+            .view(0, &[TREE_MAX_NODES])?
+            .write_bytes(bytemuck::cast_slice(&sched.depths))?;
+        ts.tree_masks
+            .view(0, &[TREE_MAX_NODES])?
+            .write_bytes(bytemuck::cast_slice(&sched.masks))?;
+        ts.path_lut.write_bytes(bytemuck::cast_slice(&sched.path_lut))?;
+        ts.gdn_conv_taps.write_bytes(bytemuck::cast_slice(&sched.gdn_conv_taps))?;
+        ts.gdn_dfs_ops.write_bytes(bytemuck::cast_slice(&sched.gdn_dfs_ops))?;
+        if let (Some(taps), Some(dst)) = (&ple_taps_host, &ts.ple_tap_src) {
+            dst.view(0, &[taps.len()])?.write_bytes(bytemuck::cast_slice(taps))?;
+        }
+
+        self.forward_tree(ctx, &p1, state, s, core, &ps, ts, &sched, params, step0)?;
         s.sync.signal_done(&p1)?;
         p1.end()?.commit()?.wait()?;
 
-        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let sp = s.spec.as_ref().context("no spec scratch")?;
         let draws = sp.verify_tokens.view(0, &[m])?.to_u32()?;
         let accept: TreeAccept = accept_greedy_tree(&tree, &draws)?;
         let keep_len = accept.path_nodes.len();
@@ -772,41 +708,31 @@ impl Qwen4ExpGraphExec {
         p2.set_label("qwen4exp tree_compact_and_draft");
         p2.set_short();
         let mut queued_tree = false;
-        with_store(|st| -> Result<()> {
-            let ts = st
-                .scratches
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch"))?;
-            self.compact_tree_state(ctx, &p2, state, s, ts, pos0, &accept.path_nodes)?;
-            let room = self.context_cap.saturating_sub(new_pos + 1);
-            if next_drafts > 0
-                && room >= 1
-                && (bonus as usize) < self.cfg.vocab_size
-                && let Some(df) = &self.dflash2
-            {
-                let tp = self.tree_budget().params_for(
+        self.compact_tree_state(ctx, &p2, state, s, ts, pos0, m, &accept.path_nodes)?;
+        let room = self.context_cap.saturating_sub(new_pos + 1);
+        if next_drafts > 0
+            && room >= 1
+            && (bonus as usize) < self.cfg.vocab_size
+            && let Some(df) = &self.dflash2
+        {
+            let tp =
+                self.tree_budget().params_for(new_pos, room, df.config.max_drafts());
+            if tp.budget >= 2 && tp.max_depth >= 1 {
+                self.encode_assistant_tree_into(
+                    ctx,
+                    &p2,
+                    state,
+                    s,
+                    ts,
                     new_pos,
-                    room,
-                    df.config.max_drafts(),
-                );
-                if tp.budget >= 2 && tp.max_depth >= 1 {
-                    self.encode_assistant_tree_into(
-                        ctx,
-                        &p2,
-                        state,
-                        s,
-                        ts,
-                        new_pos,
-                        bonus,
-                        tp.budget,
-                        tp.max_depth,
-                        tp.min_logp,
-                    )?;
-                    queued_tree = true;
-                }
+                    bonus,
+                    tp.budget,
+                    tp.max_depth,
+                    tp.min_logp,
+                )?;
+                queued_tree = true;
             }
-            Ok(())
-        })?;
+        }
         s.sync.signal_done(&p2)?;
         let done = p2.end()?.commit()?;
 
@@ -820,9 +746,8 @@ impl Qwen4ExpGraphExec {
         let out_tokens = accept.out_tokens.clone();
         let path_nodes = accept.path_nodes.clone();
         let outcome = accept.into_outcome(m);
-        with_store(|st| {
-            let sess = st.sessions.entry(state.id).or_default();
-            sess.pending = Some(TreePendingVerify {
+        state.tree.get_or_insert_with(TreeSession::default).pending =
+            Some(TreePendingVerify {
                 pos_before: pos0,
                 hist_before,
                 path_nodes,
@@ -833,9 +758,7 @@ impl Qwen4ExpGraphExec {
                 next_drafts,
                 params: *params,
                 step0,
-                scratch_key: key,
             });
-        });
 
         Ok(Some((outcome, done)))
     }
@@ -851,18 +774,15 @@ impl Qwen4ExpGraphExec {
         propose: bool,
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
-        let pending = with_store(|st| {
-            st.sessions.get_mut(&state.id).and_then(|s| s.pending.take())
-        });
+        let pending = state.tree.as_mut().and_then(|s| s.pending.take());
         let Some(pending) = pending else {
             // Post-ContextCopy linear step: let linear finish_speculation
             // complete cleanly, then resume tree drafting on the accepted token.
-            let resume = with_store(|st| {
-                st.sessions
-                    .get_mut(&state.id)
-                    .map(|s| std::mem::take(&mut s.resume_after_linear))
-                    .unwrap_or(false)
-            });
+            let resume = state
+                .tree
+                .as_mut()
+                .map(|s| std::mem::take(&mut s.resume_after_linear))
+                .unwrap_or(false);
             if resume
                 && propose
                 && let Some(sp_lin) = state.spec.as_ref()
@@ -912,40 +832,39 @@ impl Qwen4ExpGraphExec {
         if !propose {
             // Generation ended, hit a stop/length/thinking hook, or is about to
             // checkpoint: materialize GDN + conv windows synchronously now.
+            let ts = batch
+                .scratch
+                .tree_scratch
+                .as_deref_mut()
+                .context("missing tree GPU scratch for tree GDN commit")?;
             let pass = ctx.begin_concurrent()?;
             pass.set_label("qwen4exp tree_gdn_commit_stop");
             pass.set_short();
-            with_store(|st| {
-                let ts = st
-                    .scratches
-                    .get_mut(&pending.scratch_key)
-                    .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch"))?;
-                self.encode_deferred_tree_commit(ctx, &pass, state, ts, &commit_path)
-            })?;
+            self.encode_deferred_tree_commit(ctx, &pass, state, ts, &commit_path)?;
             batch.scratch.sync.signal_done(&pass)?;
             pass.end()?.commit()?.wait()?;
-            with_store(|st| {
-                if let Some(sess) = st.sessions.get_mut(&state.id) {
-                    sess.staged_tree = None;
-                    sess.deferred = None;
-                }
-            });
+            if let Some(sess) = state.tree.as_mut() {
+                sess.staged_tree = None;
+                sess.deferred = None;
+            }
             return Ok(Vec::new());
         }
 
         // Continuing speculation: defer the GDN + conv-window commit into the
         // start of the next verify pass (zero extra submit on the hot path!).
-        with_store(|st| {
-            let sess = st.sessions.entry(state.id).or_default();
-            sess.deferred = Some(TreeDeferredCommit {
+        state.tree.get_or_insert_with(TreeSession::default).deferred =
+            Some(TreeDeferredCommit {
                 expected_pos: final_pos,
                 path_nodes: commit_path,
-                scratch_key: pending.scratch_key,
             });
-        });
 
         if accepted == pending.expected_confirmed && pending.queued_tree {
-            return self.collect_tree(state.id, pending.scratch_key);
+            let ts = batch
+                .scratch
+                .tree_scratch
+                .as_deref()
+                .context("missing tree GPU scratch for collect_tree")?;
+            return self.collect_tree(state, ts);
         }
 
         // Rare mid-path truncation while continuing: re-materialize DFlash2
@@ -985,35 +904,25 @@ impl Qwen4ExpGraphExec {
 
     // --- internal tree forward, compaction, and assistant drafting ---------
 
-    fn collect_tree(&self, state_id: u64, key: ScratchKey) -> Result<Vec<u32>> {
+    fn collect_tree(
+        &self,
+        state: &mut Qwen4ExpGraphState,
+        ts: &TreeGpuScratch,
+    ) -> Result<Vec<u32>> {
         let max_nodes = self.max_tree_nodes();
-        let pair = with_store(|st| -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-            let ts = st
-                .scratches
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("missing tree GPU scratch"))?;
-            let meta = ts.tree_meta.view(0, &[2])?.to_u32()?;
-            let tree_len = (meta[0] as usize).min(max_nodes);
-            if tree_len < 2 {
-                return Ok(None);
+        let meta = ts.tree_meta.view(0, &[2])?.to_u32()?;
+        let tree_len = (meta[0] as usize).min(max_nodes);
+        if tree_len < 2 {
+            if let Some(sess) = state.tree.as_mut() {
+                sess.staged_tree = None;
             }
-            let tokens = ts.tree_tokens.view(0, &[tree_len])?.to_u32()?;
-            let parents = ts.tree_parents.view(0, &[tree_len])?.to_u32()?;
-            Ok(Some((tokens, parents)))
-        })?;
-        let Some((tokens, parents)) = pair else {
-            with_store(|st| {
-                if let Some(sess) = st.sessions.get_mut(&state_id) {
-                    sess.staged_tree = None;
-                }
-            });
             return Ok(Vec::new());
-        };
+        }
+        let tokens = ts.tree_tokens.view(0, &[tree_len])?.to_u32()?;
+        let parents = ts.tree_parents.view(0, &[tree_len])?.to_u32()?;
         let tree = VerifyTree::from_tokens_parents(tokens, parents)?;
         let primary = tree.primary_chain();
-        with_store(|st| {
-            st.sessions.entry(state_id).or_default().staged_tree = Some(tree);
-        });
+        state.tree.get_or_insert_with(TreeSession::default).staged_tree = Some(tree);
         Ok(primary)
     }
 
@@ -1024,7 +933,7 @@ impl Qwen4ExpGraphExec {
         tokens: &[u32],
         hists: &[[u32; 2]],
     ) -> Result<()> {
-        let hasher = self.hasher.as_ref().expect("PLE weights without hasher");
+        let hasher = self.hasher.as_ref().context("PLE weights without hasher")?;
         let mut ids = Vec::with_capacity(tokens.len() * hasher.heads());
         for (&token, &hist) in tokens.iter().zip(hists) {
             hasher.ids(&[token], hist, &mut ids);
@@ -1032,7 +941,7 @@ impl Qwen4ExpGraphExec {
         match &w.table {
             NgramTable::Resident(_) => p.ids.write_bytes(bytemuck::cast_slice(&ids)),
             NgramTable::Paged(table) => {
-                let stage = p.stage.as_ref().expect("paged table without staging");
+                let stage = p.stage.as_ref().context("paged table without staging")?;
                 stage.fill(table, &ids)
             }
         }
@@ -1046,13 +955,13 @@ impl Qwen4ExpGraphExec {
         p: &PleScratch,
         rows: usize,
     ) -> Result<()> {
-        let heads = self.cfg.ple.as_ref().expect("PLE config").ngram_heads();
+        let heads = self.cfg.ple.as_ref().context("PLE config missing")?.ngram_heads();
         match &w.table {
             NgramTable::Resident(table) => {
                 ple::ple_gather_quant(ctx, pass, table, &p.ids, heads, &p.emb)
             }
             NgramTable::Paged(_) => {
-                let stage = p.stage.as_ref().expect("paged table without staging");
+                let stage = p.stage.as_ref().context("paged table without staging")?;
                 if stage.is_gguf() {
                     let q = stage.as_qweight(rows * heads)?;
                     dequant_bf16(ctx, pass, &q, &p.emb)
@@ -1135,7 +1044,8 @@ impl Qwen4ExpGraphExec {
         m: usize,
         ts: &TreeGpuScratch,
     ) -> Result<()> {
-        let ple_cfg = self.cfg.ple.as_ref().expect("PLE weights without PLE config");
+        let ple_cfg =
+            self.cfg.ple.as_ref().context("PLE weights without PLE config")?;
         let (h, g, eps) =
             (self.cfg.hidden_size, self.cfg.hc_count, self.cfg.rms_norm_eps);
         self.gather_tree_ngram(ctx, pass, w, p, m)?;
@@ -1660,13 +1570,11 @@ impl Qwen4ExpGraphExec {
         s: &Qwen4ExpGraphScratch,
         ts: &TreeGpuScratch,
         pos0: usize,
+        m: usize,
         path_nodes: &[u32],
     ) -> Result<()> {
+        qt::validate_path_nodes(path_nodes, m)?;
         let keep_len = path_nodes.len();
-        ensure!(
-            (1..=TREE_MAX_NODES).contains(&keep_len),
-            "invalid tree keep_len={keep_len}"
-        );
         let needs_compact =
             path_nodes.iter().enumerate().any(|(j, &n)| n as usize != j);
         if needs_compact {
@@ -1796,7 +1704,7 @@ impl Qwen4ExpGraphExec {
             dst,
             dsc,
             Pos::host(base_pos),
-            state.rope_delta,
+            0,
             depth,
             &s.dequant,
         )?;

@@ -1606,10 +1606,13 @@ impl Speculation for GraphModel {
             state.ensure_capacity(ctx, need)?;
         }
         #[cfg(target_os = "linux")]
-        if let (GraphBackend::Qwen4Exp(exec), GraphStateInner::Qwen4Exp(st)) =
-            (&self.backend, &mut state.inner)
+        if let (
+            GraphBackend::Qwen4Exp(exec),
+            GraphStateInner::Qwen4Exp(st),
+            GraphScratchInner::Qwen4Exp(batch),
+        ) = (&self.backend, &mut state.inner, &mut scratch.inner)
         {
-            exec.flush_tree_before_linear(ctx, st)?;
+            exec.flush_tree_before_linear(ctx, st, batch)?;
         }
         dispatch_triple!(
             &self.backend,
@@ -1751,7 +1754,7 @@ impl Speculation for GraphModel {
         ) = (&self.backend, &mut state.inner, &mut scratch.inner)
         {
             #[cfg(target_os = "linux")]
-            exec.flush_tree_deferred_gdn(ctx, st)?;
+            exec.flush_tree_deferred_gdn(ctx, st, b)?;
             exec.flush_deferred_gdn(ctx, st, b)?;
         }
         Ok(())
