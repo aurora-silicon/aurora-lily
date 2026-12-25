@@ -190,7 +190,9 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
     let valid_t = u32_tensor(&ctx, &[valid_ctx as u32], &[1]).unwrap();
     let base_pos = pos0 + valid_ctx;
     let base_pos_t = u32_tensor(&ctx, &[base_pos as u32], &[1]).unwrap();
-    let partial = Tensor::zeros(&ctx, &[blk_rows, nq, 4, 130], DType::F32).unwrap();
+    let partial =
+        Tensor::zeros(&ctx, &[blk_rows, nq, 4, ATTN_PARTIAL_STRIDE], DType::F32)
+            .unwrap();
     let out = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
 
     // First populate positions 0..pos0 with deterministic entries so sliding window reads valid slots.
@@ -1209,7 +1211,9 @@ fn dflash2_non_pow2_ring_kv_and_attention_match_cpu_ref() {
     let q_norm = bf16_tensor(&ctx, &q_norm_v, &[hd]);
     let k_norm = bf16_tensor(&ctx, &k_norm_v, &[hd]);
     let base_pos = pos0 + ctx_rows;
-    let partial = Tensor::zeros(&ctx, &[blk_rows, nq, 4, 130], DType::F32).unwrap();
+    let partial =
+        Tensor::zeros(&ctx, &[blk_rows, nq, 4, ATTN_PARTIAL_STRIDE], DType::F32)
+            .unwrap();
     let out = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
 
     let pass = ctx.begin().unwrap();
@@ -1339,12 +1343,14 @@ fn dflash2_non_pow2_ring_kv_and_attention_match_cpu_ref() {
             let mut vs: Vec<&[f32]> = Vec::new();
             for t in ctx_start..base_pos {
                 let kvec = &cpu_k[t][kv * hd..(kv + 1) * hd];
-                scores.push(qv.iter().zip(kvec).map(|(a, b)| a * b).sum::<f32>() * scale);
+                scores
+                    .push(qv.iter().zip(kvec).map(|(a, b)| a * b).sum::<f32>() * scale);
                 vs.push(&cpu_v[t][kv * hd..(kv + 1) * hd]);
             }
             for (j, kb_row) in cpu_kb.iter().enumerate() {
                 let kvec = &kb_row[kv * hd..(kv + 1) * hd];
-                scores.push(qv.iter().zip(kvec).map(|(a, b)| a * b).sum::<f32>() * scale);
+                scores
+                    .push(qv.iter().zip(kvec).map(|(a, b)| a * b).sum::<f32>() * scale);
                 let off = (j * nkv + kv) * hd;
                 vs.push(&v_blk_raw[off..off + hd]);
             }
@@ -1359,10 +1365,7 @@ fn dflash2_non_pow2_ring_kv_and_attention_match_cpu_ref() {
             }
         }
     }
-    assert!(
-        max_err < 0.02,
-        "non-pow2 ring_slots=24 attention max_err={max_err}"
-    );
+    assert!(max_err < 0.02, "non-pow2 ring_slots=24 attention max_err={max_err}");
 }
 
 /// Verifies `selector_bf16` with `Q8_0` (`DType::I8`) codebooks against an
@@ -1385,14 +1388,22 @@ fn dflash2_selector_bf16_q8_0_codebooks_matches_cpu_ref() {
     }
     let h_proj_v: Vec<f32> =
         (0..rows * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
-    let pred_bf16_v: Vec<u16> =
-        (0..vocab * rank).map(|_| bf16::from_f32(lcg(&mut rng) * 0.6).to_bits()).collect();
-    let succ_bf16_v: Vec<u16> =
-        (0..vocab * rank).map(|_| bf16::from_f32(lcg(&mut rng) * 0.6).to_bits()).collect();
-    let pred_q8 =
-        crate::dflash2::quantize_bf16_to_q8_0(bytemuck::cast_slice(&pred_bf16_v), vocab, rank);
-    let succ_q8 =
-        crate::dflash2::quantize_bf16_to_q8_0(bytemuck::cast_slice(&succ_bf16_v), vocab, rank);
+    let pred_bf16_v: Vec<u16> = (0..vocab * rank)
+        .map(|_| bf16::from_f32(lcg(&mut rng) * 0.6).to_bits())
+        .collect();
+    let succ_bf16_v: Vec<u16> = (0..vocab * rank)
+        .map(|_| bf16::from_f32(lcg(&mut rng) * 0.6).to_bits())
+        .collect();
+    let pred_q8 = crate::dflash2::quantize_bf16_to_q8_0(
+        bytemuck::cast_slice(&pred_bf16_v),
+        vocab,
+        rank,
+    );
+    let succ_q8 = crate::dflash2::quantize_bf16_to_q8_0(
+        bytemuck::cast_slice(&succ_bf16_v),
+        vocab,
+        rank,
+    );
     let dequant_q8 = |raw: &[u8]| -> Vec<f32> {
         let mut out = vec![0.0f32; vocab * rank];
         for r in 0..vocab {
@@ -1412,8 +1423,10 @@ fn dflash2_selector_bf16_q8_0_codebooks_matches_cpu_ref() {
     let cand_ids = u32_tensor(&ctx, &cand_ids_v, &[rows, top_k]).unwrap();
     let cand_vals = Tensor::from_f32(&ctx, &cand_vals_v, &[rows, top_k]).unwrap();
     let h_proj = bf16_tensor(&ctx, &h_proj_v, &[rows, rank]);
-    let pred_cb = Tensor::from_bytes(&ctx, &pred_q8, &[vocab, row_bytes], DType::I8).unwrap();
-    let succ_cb = Tensor::from_bytes(&ctx, &succ_q8, &[vocab, row_bytes], DType::I8).unwrap();
+    let pred_cb =
+        Tensor::from_bytes(&ctx, &pred_q8, &[vocab, row_bytes], DType::I8).unwrap();
+    let succ_cb =
+        Tensor::from_bytes(&ctx, &succ_q8, &[vocab, row_bytes], DType::I8).unwrap();
     let anchor = 7u32;
     let block_ids = u32_tensor(&ctx, &[anchor, 0, 0, 0, 0], &[rows + 1]).unwrap();
 
@@ -1491,15 +1504,35 @@ fn dflash2_selector_bf16_q8_0_codebooks_matches_cpu_ref() {
     let mut nan_hp = h_proj_v.clone();
     nan_hp[0] = f32::NAN;
     let h_proj_nan = bf16_tensor(&ctx, &nan_hp, &[rows, rank]);
-    let oob_block = u32_tensor(&ctx, &[vocab as u32 + 5, 0, 0, 0, 0], &[rows + 1]).unwrap();
+    let oob_block =
+        u32_tensor(&ctx, &[vocab as u32 + 5, 0, 0, 0, 0], &[rows + 1]).unwrap();
     let out_oob = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
     let probs_oob = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
     let dists_oob = DraftDists::new(&ctx, rows).unwrap();
     let pass = ctx.begin().unwrap();
     selector_bf16(
-        &ctx, &pass, &cand_ids, &cand_vals, Some((&h_proj_nan, &pred_cb, &succ_cb)),
-        &oob_block, &out_oob, &probs_oob, &dists_oob, rows, vocab, rank, top_k, 0.0, 0,
-        1.0, 0.0, 1.0, 0.0, false, 0, 0,
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        Some((&h_proj_nan, &pred_cb, &succ_cb)),
+        &oob_block,
+        &out_oob,
+        &probs_oob,
+        &dists_oob,
+        rows,
+        vocab,
+        rank,
+        top_k,
+        0.0,
+        0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        false,
+        0,
+        0,
     )
     .unwrap();
     pass.commit_wait().unwrap();
@@ -1518,12 +1551,34 @@ fn dflash2_selector_bf16_q8_0_codebooks_matches_cpu_ref() {
     ] {
         let pass = ctx.begin().unwrap();
         let res = selector_bf16(
-            &ctx, &pass, &cand_ids, &cand_vals, Some((hp, pc, sc)), &block_ids,
-            &out_oob, &probs_oob, &dists_oob, rows, vocab, r_check, top_k, 0.0, 0, 1.0,
-            0.0, 1.0, 0.0, false, 0, 0,
+            &ctx,
+            &pass,
+            &cand_ids,
+            &cand_vals,
+            Some((hp, pc, sc)),
+            &block_ids,
+            &out_oob,
+            &probs_oob,
+            &dists_oob,
+            rows,
+            vocab,
+            r_check,
+            top_k,
+            0.0,
+            0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            false,
+            0,
+            0,
         );
         pass.commit_wait().unwrap();
-        assert!(res.is_err(), "expected selector_bf16 to reject invalid Q8_0 codebooks");
+        assert!(
+            res.is_err(),
+            "expected selector_bf16 to reject invalid Q8_0 codebooks"
+        );
     }
 }
 
@@ -1569,11 +1624,15 @@ fn dflash2_draft_gemm_matches_cpu() {
                 })
                 .collect();
             let sets: Vec<_> = weights.iter().map(|(w, _)| w).zip(&outs).collect();
-            let half = Tensor::zeros(&ctx, &[m, weights[0].0.rows], DType::F16).unwrap();
+            let half =
+                Tensor::zeros(&ctx, &[m, weights[0].0.rows], DType::F16).unwrap();
             let pass = ctx.begin().unwrap();
             let done = draft_gemm_sets(&ctx, &pass, &x, &sets, m).unwrap();
             let other = [(&weights[0].0, &half)];
-            assert!(!draft_gemm_sets(&ctx, &pass, &x, &other, m).unwrap(), "F16 output");
+            assert!(
+                !draft_gemm_sets(&ctx, &pass, &x, &other, m).unwrap(),
+                "F16 output"
+            );
             pass.commit_wait().unwrap();
             assert_eq!(done, (5..=8).contains(&m), "m={m}");
             if !done {
@@ -1604,5 +1663,399 @@ fn dflash2_draft_gemm_matches_cpu() {
                 }
             }
         }
+    }
+}
+
+/// Verifies `draft_cmat_q8_0_repacked_sets` across `m = 1..=16`, 1..=4 sets,
+/// non-multiple-of-16 heights, BF16/F32 outputs, and all Split-K regimes
+/// (`sk4`, `sk8`, `sk16`) against an exact f64 CPU reference.
+#[test]
+fn dflash2_draft_cmat_q8_0_repacked_matches_cpu() {
+    let ctx = MetalContext::new().unwrap();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = 0xD1A5_F201_u64;
+    let make_repacked = |rows: usize, cols: usize, rng: &mut u64| {
+        let vals: Vec<f32> =
+            (0..rows * cols).map(|_| f32_to_bf16_round(lcg(rng) * 0.75)).collect();
+        let bf_bits: Vec<u16> =
+            vals.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let q8 = crate::dflash2::quantize_bf16_to_q8_0(
+            bytemuck::cast_slice(&bf_bits),
+            rows,
+            cols,
+        );
+        let mut deq = vec![0.0f32; rows * cols];
+        crate::gguf::dequantize(GgmlType::Q8_0, &q8, &mut deq).unwrap();
+        let rep = crate::dflash2::repack_q8_0_nax_tile_par(&q8, cols, rows).unwrap();
+        let rep_ref =
+            crate::kernels::glm53::repack_q8_0_nax_tile_cpu(&q8, cols, rows).unwrap();
+        assert_eq!(rep, rep_ref, "parallel repacker must match reference bit-for-bit");
+        let t = Tensor::from_bytes(&ctx, &rep, &[rep.len()], DType::I8).unwrap();
+        (QWeight::new_repacked_q8_0(t, cols, rows).unwrap(), deq)
+    };
+
+    // Cover sk16 (total_rows <= 1024, n_blocks >= 16), sk8 (total_rows <= 2048,
+    // n_blocks >= 64), and sk4 (wide total_rows > 2048), plus odd non-16 heights.
+    let cases: &[(&[usize], usize)] = &[
+        (&[33, 19, 64, 17], 512),  // sk16, 4 sets, odd heights
+        (&[256, 256], 2048),       // sk16, 2 sets (materialize k/v)
+        (&[1024, 512], 2048),      // sk8, 2 sets
+        (&[2048, 256, 256], 2048), // sk4, 3 sets (q/k/v)
+    ];
+    for &(heights, cols) in cases {
+        let weights: Vec<_> =
+            heights.iter().map(|&r| make_repacked(r, cols, &mut rng)).collect();
+        for &m in &[1usize, 2, 5, 7, 8, 12, 16] {
+            let xv: Vec<f32> =
+                (0..m * cols).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
+            let x = bf16_tensor(&ctx, &xv, &[m, cols]);
+            let outs: Vec<Tensor> = weights
+                .iter()
+                .enumerate()
+                .map(|(s, (w, _))| {
+                    let ty = if (s + m) % 2 == 0 { DType::BF16 } else { DType::F32 };
+                    Tensor::zeros(&ctx, &[m, w.rows], ty).unwrap()
+                })
+                .collect();
+            let sets: Vec<(&QWeight, &Tensor)> =
+                weights.iter().map(|(w, _)| w).zip(&outs).collect();
+            let pass = ctx.begin().unwrap();
+            let ran = draft_cmat_q8_0_repacked_sets(&ctx, &pass, &x, &sets, m).unwrap();
+            pass.commit_wait().unwrap();
+            assert!(
+                ran,
+                "expected draft_cmat_q8_0_repacked_sets to run for m={m} cols={cols}"
+            );
+
+            for ((w, deq), y) in weights.iter().zip(&outs) {
+                let got = if y.dtype() == DType::BF16 {
+                    read_bf16(y)
+                } else {
+                    y.to_f32().unwrap()
+                };
+                for r in 0..m {
+                    for n in 0..w.rows {
+                        let mut want = 0.0f64;
+                        let mut l2 = 0.0f64;
+                        for k in 0..cols {
+                            let p = f64::from(deq[n * cols + k])
+                                * f64::from(xv[r * cols + k]);
+                            want += p;
+                            l2 += p * p;
+                        }
+                        let g = f64::from(got[r * w.rows + n]);
+                        let tol = if y.dtype() == DType::BF16 {
+                            want.abs() * 0.01 + l2.sqrt() * 0.004 + 1e-3
+                        } else {
+                            want.abs() * 1e-3 + l2.sqrt() * 1e-3 + 1e-3
+                        };
+                        assert!(
+                            (g - want).abs() <= tol,
+                            "heights={heights:?} cols={cols} m={m} r={r} n={n} dtype={:?}: got {g} want {want} tol {tol}",
+                            y.dtype()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verifies fused 5-layer `kv_scatter_ring_multi_bf16` (including dynamic
+/// `Arg::Gpu` valid rows and wrap across non-power-of-two `ring_slots = 24`)
+/// against the exact CPU RMSNorm + NeoX RoPE reference.
+#[test]
+fn dflash2_kv_scatter_ring_multi_matches_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (n_layers, nkv, hd, ring_slots) = (5usize, 2, 128, 24);
+    let (pos0, max_rows, valid_rows) = (20usize, 8, 6);
+    let eps = 1e-6f32;
+    let theta = 10_000_000.0f32;
+    let rope_delta = -2i64;
+    let mut rng = 0x5CA7_7E12_u64;
+
+    let layer_elems = max_rows * nkv * hd;
+    let k_raw: Vec<f32> =
+        (0..n_layers * layer_elems).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let v_raw: Vec<f32> =
+        (0..n_layers * layer_elems).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let kn_raw: Vec<Vec<f32>> = (0..n_layers)
+        .map(|_| {
+            (0..hd).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect()
+        })
+        .collect();
+
+    let k_in = bf16_tensor(&ctx, &k_raw, &[n_layers * layer_elems]);
+    let v_in = bf16_tensor(&ctx, &v_raw, &[n_layers * layer_elems]);
+    let k_norms: Vec<Tensor> =
+        kn_raw.iter().map(|w| bf16_tensor(&ctx, w, &[hd])).collect();
+    let k_rings: Vec<Tensor> = (0..n_layers)
+        .map(|_| Tensor::zeros(&ctx, &[ring_slots, nkv, hd], DType::BF16).unwrap())
+        .collect();
+    let v_rings: Vec<Tensor> = (0..n_layers)
+        .map(|_| Tensor::zeros(&ctx, &[ring_slots, nkv, hd], DType::BF16).unwrap())
+        .collect();
+    let valid_t = u32_tensor(&ctx, &[valid_rows as u32], &[1]).unwrap();
+    let refs: Vec<(&Tensor, &Tensor, &Tensor)> =
+        (0..n_layers).map(|l| (&k_norms[l], &k_rings[l], &v_rings[l])).collect();
+
+    let pass = ctx.begin().unwrap();
+    kv_scatter_ring_multi_bf16(
+        &ctx,
+        &pass,
+        &k_in,
+        &v_in,
+        &refs,
+        max_rows,
+        Arg::Gpu(&valid_t),
+        pos0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    for l in 0..n_layers {
+        let got_k = read_bf16(&k_rings[l]);
+        let got_v = read_bf16(&v_rings[l]);
+        for r in 0..max_rows {
+            let slot = (pos0 + r) % ring_slots;
+            for kv in 0..nkv {
+                let dst = (slot * nkv + kv) * hd;
+                if r < valid_rows {
+                    let src = l * layer_elems + (r * nkv + kv) * hd;
+                    let kn = rmsnorm_head_cpu(&k_raw[src..src + hd], &kn_raw[l], eps);
+                    let kr = rope_neox_cpu(
+                        &kn,
+                        (pos0 + r) as i32 + rope_delta as i32,
+                        theta,
+                    );
+                    for d in 0..hd {
+                        assert!(
+                            (got_k[dst + d] - kr[d]).abs() <= 2e-2,
+                            "layer={l} r={r} kv={kv} d={d}: got {} exp {}",
+                            got_k[dst + d],
+                            kr[d]
+                        );
+                        assert_eq!(got_v[dst + d], v_raw[src + d]);
+                    }
+                } else {
+                    for d in 0..hd {
+                        assert_eq!(got_k[dst + d], 0.0, "uncommitted row wrote k_ring");
+                        assert_eq!(got_v[dst + d], 0.0, "uncommitted row wrote v_ring");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Verifies `attn_bf16` with full 16-chunk split-K (exercising the parallel
+/// subgroup `dflash2_attn_combine_bf16` and stride-132 `F32x4` partials) plus
+/// vectorized `topk16_f32` over full 2048-element chunks and `selector_bf16`
+/// at `rank = 256` against exact CPU references.
+#[test]
+fn dflash2_attn_16chunk_and_vec4_topk_selector_match_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    // 1. 16-chunk attention over 64 ring keys + 6 block keys
+    let (nq, nkv, hd, window, ring_slots, base_pos, blk_rows) =
+        (16usize, 2, 128, 64, 80, 64, 6);
+    let mut rng = 0x16C4_0A11_u64;
+    let k_ring_v: Vec<f32> = (0..ring_slots * nkv * hd)
+        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5))
+        .collect();
+    let v_ring_v: Vec<f32> = (0..ring_slots * nkv * hd)
+        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5))
+        .collect();
+    let q_v: Vec<f32> = (0..blk_rows * nq * hd)
+        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5))
+        .collect();
+    let k_blk_v: Vec<f32> = (0..blk_rows * nkv * hd)
+        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5))
+        .collect();
+    let v_blk_v: Vec<f32> = (0..blk_rows * nkv * hd)
+        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5))
+        .collect();
+
+    let k_ring = bf16_tensor(&ctx, &k_ring_v, &[ring_slots, nkv, hd]);
+    let v_ring = bf16_tensor(&ctx, &v_ring_v, &[ring_slots, nkv, hd]);
+    let q = bf16_tensor(&ctx, &q_v, &[blk_rows, nq, hd]);
+    let k_blk = bf16_tensor(&ctx, &k_blk_v, &[blk_rows, nkv, hd]);
+    let v_blk = bf16_tensor(&ctx, &v_blk_v, &[blk_rows, nkv, hd]);
+    let partial = Tensor::zeros(
+        &ctx,
+        &[blk_rows, nq, ATTN_SPLIT_CHUNKS, ATTN_PARTIAL_STRIDE],
+        DType::F32,
+    )
+    .unwrap();
+    let out16 = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+    let out1 = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out16,
+        blk_rows,
+        Pos::host(base_pos),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        ATTN_SPLIT_CHUNKS,
+        true,
+    )
+    .unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out1,
+        blk_rows,
+        Pos::host(base_pos),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        1,
+        true,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let g16 = read_bf16(&out16);
+    let g1 = read_bf16(&out1);
+    let diff = g16.iter().zip(&g1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff < 2e-2, "16-chunk vs 1-chunk attention max diff={diff}");
+
+    // 2. Vectorized rank=256 selector + multi-chunk vec4 topk16 with ties
+    let (rows, vocab, top_k, rank) = (7usize, 6200, 16, 256);
+    let mut logits_v: Vec<f32> =
+        (0..rows * vocab).map(|_| lcg(&mut rng) * 4.0).collect();
+    logits_v[2047] = 12.0;
+    logits_v[2048] = 12.0;
+    logits_v[4095] = 12.0;
+    let logits = Tensor::from_f32(&ctx, &logits_v, &[rows, vocab]).unwrap();
+    let part_wgs = topk_part_wgs(vocab);
+    let part_vals = Tensor::zeros(&ctx, &[rows, part_wgs * top_k], DType::F32).unwrap();
+    let part_ids = Tensor::zeros(&ctx, &[rows, part_wgs * top_k], DType::U32).unwrap();
+    let cand_vals = Tensor::zeros(&ctx, &[rows, top_k], DType::F32).unwrap();
+    let cand_ids = Tensor::zeros(&ctx, &[rows, top_k], DType::U32).unwrap();
+    let hp_v: Vec<f32> =
+        (0..rows * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.4)).collect();
+    let pcb_v: Vec<f32> =
+        (0..vocab * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.4)).collect();
+    let scb_v: Vec<f32> =
+        (0..vocab * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.4)).collect();
+    let hp = bf16_tensor(&ctx, &hp_v, &[rows, rank]);
+    let pcb = bf16_tensor(&ctx, &pcb_v, &[vocab, rank]);
+    let scb = bf16_tensor(&ctx, &scb_v, &[vocab, rank]);
+    let block_ids = u32_tensor(&ctx, &[42, 0, 0, 0, 0, 0, 0, 0], &[rows + 1]).unwrap();
+    let out_toks = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let out_probs = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+    let dists = DraftDists::new(&ctx, rows).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    topk16_f32(
+        &ctx,
+        &pass,
+        &logits,
+        &part_vals,
+        &part_ids,
+        &cand_vals,
+        &cand_ids,
+        rows,
+        vocab,
+        top_k,
+        TopkLayout::Full,
+    )
+    .unwrap();
+    selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        Some((&hp, &pcb, &scb)),
+        &block_ids,
+        &out_toks,
+        &out_probs,
+        &dists,
+        rows,
+        vocab,
+        rank,
+        top_k,
+        0.0,
+        0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        false,
+        0,
+        0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let got_ids = cand_ids.to_u32().unwrap();
+    let got_vals = cand_vals.to_f32().unwrap();
+    for r in 0..rows {
+        let mut pairs: Vec<(f32, u32)> =
+            (0..vocab).map(|i| (logits_v[r * vocab + i], i as u32)).collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for k in 0..top_k {
+            assert_eq!(got_ids[r * top_k + k], pairs[k].1, "vec4 topk row {r} k={k}");
+            assert_eq!(
+                got_vals[r * top_k + k],
+                pairs[k].0,
+                "vec4 topk val row {r} k={k}"
+            );
+        }
+    }
+    let got_toks = out_toks.to_u32().unwrap();
+    let got_probs = out_probs.to_f32().unwrap();
+    let mut prev = 42usize;
+    for e in 0..rows {
+        let mut best_c = 0usize;
+        let mut best_s = f32::NEG_INFINITY;
+        let mut scores = vec![0.0f32; top_k];
+        for c in 0..top_k {
+            let cid = got_ids[e * top_k + c] as usize;
+            let dot: f32 = (0..rank)
+                .map(|i| {
+                    pcb_v[prev * rank + i] * hp_v[e * rank + i] * scb_v[cid * rank + i]
+                })
+                .sum();
+            let s = got_vals[e * top_k + c] + dot;
+            scores[c] = s;
+            if s > best_s {
+                best_s = s;
+                best_c = c;
+            }
+        }
+        let sum_e: f32 = scores.iter().map(|&s| (s - best_s).exp()).sum();
+        assert_eq!(got_toks[e], got_ids[e * top_k + best_c], "rank256 tok slot {e}");
+        assert!(
+            (got_probs[e] - 1.0 / sum_e).abs() < 1e-4,
+            "rank256 prob slot {e}: got {} exp {}",
+            got_probs[e],
+            1.0 / sum_e
+        );
+        prev = got_toks[e] as usize;
     }
 }

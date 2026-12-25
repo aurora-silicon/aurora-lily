@@ -156,7 +156,7 @@ impl Cache {
         if m.uses_single_session_expert_plan() || m.expert_cache_slots().is_some() {
             return Ok(());
         }
-        let width = m.max_drafts().min(5);
+        let width = m.max_drafts().min(7);
         if width >= 2
             && crate::dflash2::draft_gate_env()
             && m.max_position_embeddings() >= 128
@@ -281,11 +281,23 @@ fn verify<M: LanguageModel>(ctx: &MetalContext, m: &M, width: usize) -> Result<P
     let mut state = m.new_state(ctx, 32)?;
     let mut s = m.new_scratch_with_capacity(ctx, 32)?;
     let params = SamplingParams::greedy();
+    let draft_pool = [6, 7, 8, 9, 10, 11, 12];
+    let wide = width.min(draft_pool.len());
+    // Pre-warm both verify shapes once before Pairs::measure so cold pipeline
+    // builds and GPU clock ramp do not poison the first recorded sample.
+    for w in [1usize, wide] {
+        state.reset()?;
+        s.begin_request();
+        m.prefill(ctx, &mut state, &mut s, &[1, 2, 3, 4], None)?;
+        let (_, pending) =
+            m.verify(ctx, &mut state, &mut s, 5, &draft_pool[..w], &params, 1, 0)?;
+        m.finish_speculation(ctx, &mut state, &mut s, 0, false, pending)?;
+    }
     Pairs::measure(|side| {
         state.reset()?;
         s.begin_request();
         m.prefill(ctx, &mut state, &mut s, &[1, 2, 3, 4], None)?;
-        let drafts = &[6, 7, 8, 9, 10][..if side == 0 { 1 } else { width }];
+        let drafts = &draft_pool[..if side == 0 { 1 } else { wide }];
         let start = Instant::now();
         let (_, pending) =
             m.verify(ctx, &mut state, &mut s, 5, drafts, &params, 1, 0)?;
