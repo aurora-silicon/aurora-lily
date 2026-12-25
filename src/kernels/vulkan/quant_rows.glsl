@@ -100,6 +100,17 @@ float qr_fold(float acc, float s, float qx, float b, float xs) {
     precise float r = dot(vec3(acc, s, b), vec3(1.0, qx, xs));
     return r;
 }
+#ifdef QR_I8
+float qr_i8_dot4(vec4 q, vec4 x) {
+    vec4 p = q * x;
+    precise float r = (p.x + p.y) + (p.z + p.w);
+    return r;
+}
+float qr_i8_sum4(vec4 x) {
+    precise float r = (x.x + x.y) + (x.z + x.w);
+    return r;
+}
+#endif
 
 #ifdef QR_SETS
 #define QR_PARAMS 17
@@ -172,6 +183,48 @@ void main() {
             [[unroll]] for (uint r = 0; r < QR_RR; ++r) qx[r][i] = 0.0;
         }
         // Eight elements per step: one 16-byte activation load per row.
+#if defined(QR_I8) && QR_BITS == 8
+        [[unroll]] for (uint st = 0; st < QR_STEPS; ++st) {
+            uvec4 raw[QR_MB];
+            [[unroll]] for (uint i = 0; i < QR_MB; ++i) raw[i] = a.v[i * (K >> 3) + blk * QR_STEPS + st];
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                vec4 q[QR_RR];
+                [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
+                    q[r] = vec4(u8vec4(unpack8(wv[r][2u * st + h])));
+                }
+                [[unroll]] for (uint i = 0; i < QR_MB; ++i) {
+                    vec4 x = bf4_bits(h == 0u ? raw[i].xy : raw[i].zw);
+                    xs[i] = qr_add(xs[i], qr_i8_sum4(x));
+                    [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
+                        qx[r][i] = qr_add(qx[r][i], qr_i8_dot4(q[r], x));
+                    }
+                }
+            }
+        }
+#elif defined(QR_I8) && QR_BITS == 4
+        // Hardware shaderInt8 4-bit nibble unpack: even nibbles (elems 0,2,4,6)
+        // align directly with `raw[i] << 16u`, odd nibbles (elems 1,3,5,7) with
+        // `raw[i] & 0xFFFF0000u`. Cuts 32 scalar shifts/casts/FMAs per block to
+        // 2 `unpack8` + 2 `vec4` dots per 8 elements.
+        [[unroll]] for (uint st = 0; st < QR_STEPS; ++st) {
+            uvec4 raw[QR_MB];
+            [[unroll]] for (uint i = 0; i < QR_MB; ++i) raw[i] = a.v[i * (K >> 3) + blk * QR_STEPS + st];
+            vec4 qe[QR_RR], qo[QR_RR];
+            [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
+                uint w32 = wv[r][st];
+                qe[r] = vec4(u8vec4(unpack8(w32 & 0x0f0f0f0fu)));
+                qo[r] = vec4(u8vec4(unpack8((w32 >> 4u) & 0x0f0f0f0fu)));
+            }
+            [[unroll]] for (uint i = 0; i < QR_MB; ++i) {
+                vec4 xe = uintBitsToFloat(raw[i] << 16u);
+                vec4 xo = uintBitsToFloat(raw[i] & 0xFFFF0000u);
+                xs[i] = qr_add(xs[i], qr_add(qr_i8_sum4(xe), qr_i8_sum4(xo)));
+                [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
+                    qx[r][i] = qr_add(qx[r][i], qr_add(qr_i8_dot4(qe[r], xe), qr_i8_dot4(qo[r], xo)));
+                }
+            }
+        }
+#else
         [[unroll]] for (uint st = 0; st < QR_STEPS; ++st) {
             uvec4 raw[QR_MB];
             [[unroll]] for (uint i = 0; i < QR_MB; ++i) raw[i] = a.v[i * (K >> 3) + blk * QR_STEPS + st];
@@ -193,6 +246,7 @@ void main() {
                 }
             }
         }
+#endif
         [[unroll]] for (uint r = 0; r < QR_RR; ++r) {
             [[unroll]] for (uint i = 0; i < QR_MB; ++i) acc[r][i] = qr_fold(acc[r][i], s[r], qx[r][i], b[r], xs[i]);
         }

@@ -276,13 +276,27 @@ fn linear_bx(
     // workgroups and skip the BF16 copy on 64-row `gemm`.
     if rows > 16
         && w.rows >= 256
-        && ctx.matrix_units()
-        && k::gemm_bx_takes(w)
         && let Some(xb) = xb
     {
-        k::to_bf16(ctx, pass, x, xb, rows * w.cols)?;
-        pass.memory_barrier()?;
-        return k::gemm_bx(ctx, pass, w, xb, y, rows);
+        #[cfg(target_os = "linux")]
+        {
+            let policy = ProjectionRows { len: rows, gemv_limit: 16 };
+            if policy.can_use_i8_q8_0(ctx, &[(w, y)], x, xb) {
+                return policy.project_with_scratch(
+                    ctx,
+                    pass,
+                    xb,
+                    x,
+                    &[(w, y)],
+                    k::GemvMode::Standard,
+                );
+            }
+        }
+        if ctx.matrix_units() && k::gemm_bx_takes(w) {
+            k::to_bf16(ctx, pass, x, xb, rows * w.cols)?;
+            pass.memory_barrier()?;
+            return k::gemm_bx(ctx, pass, w, xb, y, rows);
+        }
     }
     linear(ctx, pass, w, x, y, rows)
 }
@@ -300,16 +314,67 @@ fn linear_multi_bx(
         && let Some(xb) = xb
         && let Some((first_w, _)) =
             sets.iter().find(|(w, _)| w.rows >= 256 && k::gemm_bx_takes(w))
-        && let Some(xb) = policy.prepare(ctx, pass, x, first_w.cols, xb)?
     {
-        for &(w, y) in sets {
-            if k::gemm_bx_takes(w) && w.cols == first_w.cols {
-                k::gemm_bx(ctx, pass, w, xb, y, rows)?;
-            } else {
-                linear(ctx, pass, w, x, y, rows)?;
+        #[cfg(target_os = "linux")]
+        if let Some((i8_first, _)) = sets.iter().find(|&&(w, y)| {
+            w.rows >= 256 && policy.can_use_i8_q8_0(ctx, &[(w, y)], x, xb)
+        }) {
+            let mut i8_sets = Vec::with_capacity(sets.len());
+            let mut rest = Vec::new();
+            for &(w, y) in sets {
+                let compatible = w.ty == GgmlType::Q8_0
+                    && w.layout == i8_first.layout
+                    && w.cols == i8_first.cols
+                    && w.row_bytes == i8_first.row_bytes
+                    && y.dtype() == DType::F32
+                    && (w.layout != QWeightLayout::Q8_0NaxTile16x32
+                        || k::repacked_q8_0_fits_u32(w));
+                if compatible {
+                    i8_sets.push((w, y));
+                } else {
+                    rest.push((w, y));
+                }
             }
+            policy.project_with_scratch(
+                ctx,
+                pass,
+                xb,
+                x,
+                &i8_sets,
+                k::GemvMode::Standard,
+            )?;
+            if !rest.is_empty() {
+                if let Some((r0, _)) =
+                    rest.iter().find(|(w, _)| w.rows >= 256 && k::gemm_bx_takes(w))
+                {
+                    pass.memory_barrier()?;
+                    if let Some(rxb) = policy.prepare(ctx, pass, x, r0.cols, xb)? {
+                        for &(w, y) in &rest {
+                            if k::gemm_bx_takes(w) && w.cols == r0.cols {
+                                k::gemm_bx(ctx, pass, w, rxb, y, rows)?;
+                            } else {
+                                linear(ctx, pass, w, x, y, rows)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+                for &(w, y) in &rest {
+                    linear(ctx, pass, w, x, y, rows)?;
+                }
+            }
+            return Ok(());
         }
-        return Ok(());
+        if let Some(xb) = policy.prepare(ctx, pass, x, first_w.cols, xb)? {
+            for &(w, y) in sets {
+                if k::gemm_bx_takes(w) && w.cols == first_w.cols {
+                    k::gemm_bx(ctx, pass, w, xb, y, rows)?;
+                } else {
+                    linear(ctx, pass, w, x, y, rows)?;
+                }
+            }
+            return Ok(());
+        }
     }
     linear_multi(ctx, pass, x, sets, rows)
 }
@@ -389,9 +454,10 @@ struct LoopCtrlW {
 struct LoopCoreW {
     msg_query: Tensor,
     ctrl: [LoopCtrlW; 4],
-    /// The controllers are BF16 repacked losslessly from F32: the BF16 kernels
-    /// sum in the F32 kernels' order, and runs those kernels do not take widen
-    /// the weights back to F32 first.
+    /// The controllers are BF16 repacked losslessly from F32: the 1..=4 row
+    /// BF16 kernels sum in the F32 kernels' order, 5..=8 row full-norm kernels
+    /// on matrix-unit GPUs accumulate eight-wide in F32 (within rounding of
+    /// F32), and runs over 8 rows widen the weights back to F32 first.
     bf16_from_f32: bool,
 }
 
@@ -1167,8 +1233,7 @@ impl Inkling2GraphExec {
     }
 
     fn needs_rel_table(&self, ctx: &MetalContext) -> bool {
-        let all_f32 =
-            self.layers.iter().all(|l| l.attn_rel_bias.ty == GgmlType::F32);
+        let all_f32 = self.layers.iter().all(|l| l.attn_rel_bias.ty == GgmlType::F32);
         needs_rel_table_for_ctx(ctx, &self.cfg, all_f32)
     }
 
@@ -1451,7 +1516,6 @@ impl Inkling2GraphExec {
     ) -> Result<Inkling2GraphSnapshot> {
         read_recurrent(&self.cfg, self.kv_format, ctx, r)
     }
-
 }
 
 /// Reusable per-engine working activations for [`Inkling2GraphExec`].

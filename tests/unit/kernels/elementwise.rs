@@ -167,13 +167,18 @@ fn memory_bandwidth_probe() {
         pass.commit_wait().expect("fill");
     }
     let read = ctx.pipeline("bw_read_u4", TEST_SOURCE, MslVersion::V3_1).expect("read");
+    let read_ro =
+        ctx.pipeline("bw_read_u4_ro", TEST_SOURCE, MslVersion::V3_1).expect("read_ro");
     let copy = ctx.pipeline("bw_copy_u4", TEST_SOURCE, MslVersion::V3_1).expect("copy");
-    for (name, kernel, traffic) in [("read", &read, bytes), ("copy", &copy, 2 * bytes)]
-    {
+    for (name, kernel, traffic) in [
+        ("read", &read, bytes),
+        ("read_ro", &read_ro, bytes),
+        ("copy", &copy, 2 * bytes),
+    ] {
         let mut times = Vec::new();
         for _ in 0..5 {
             let pass = ctx.begin().expect("pass");
-            let second: &Tensor = if name == "read" { &out } else { &dst };
+            let second: &Tensor = if name == "copy" { &dst } else { &out };
             pass.dispatch_at(
                 kernel,
                 &[src.binding(), second.binding()],

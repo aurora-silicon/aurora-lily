@@ -275,6 +275,99 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
     Ok(NAMES[m - 1])
 }
 
+/// Selects the `shaderInt8` Q8_0 GEMV kernel family (`LILY_GLM53_Q8_MODE`:
+/// `base`, `r1`, `r4`, or `r2`). Unset defaults to `base` for `m <= 4`
+/// (measured faster on M5 Max Gemma-4 and GLM-5.3 decode) and `r4` for `m > 4`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Q8GemvMode {
+    R1,
+    R4,
+    R2,
+    Base,
+}
+
+fn glm53_q8_gemv_mode(m: usize) -> Q8GemvMode {
+    static OVERRIDE: std::sync::OnceLock<Option<Q8GemvMode>> =
+        std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("LILY_GLM53_Q8_MODE").ok().as_deref() {
+            None | Some("") => None,
+            Some("r1") => Some(Q8GemvMode::R1),
+            Some("r4") => Some(Q8GemvMode::R4),
+            Some("r2") => Some(Q8GemvMode::R2),
+            Some("base") => Some(Q8GemvMode::Base),
+            Some(other) => {
+                eprintln!(
+                    "LILY_GLM53_Q8_MODE={other}: unknown value (expected r1, r4, r2, or base), using default"
+                );
+                None
+            }
+        }
+    });
+    ov.unwrap_or(if m <= 4 { Q8GemvMode::Base } else { Q8GemvMode::R4 })
+}
+
+/// Hardware `shaderInt8` one-weight-row-per-subgroup Q8_0 GEMV of `m` (1 to
+/// 4) activation rows.
+fn gemv_q8_0_r1_i8_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; GEMV_MAX_ROWS] = [
+        "glm53_gemv_q8_0_r1_i8_m1",
+        "glm53_gemv_q8_0_r1_i8_m2",
+        "glm53_gemv_q8_0_r1_i8_m3",
+        "glm53_gemv_q8_0_r1_i8_m4",
+    ];
+    ensure!((1..=GEMV_MAX_ROWS).contains(&m), "one-row int8 Q8_0 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
+/// Hardware `shaderInt8` two-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
+fn gemv_r2_i8_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_q8_0_r2_i8_m1",
+        "glm53_gemv_q8_0_r2_i8_m2",
+        "glm53_gemv_q8_0_r2_i8_m3",
+        "glm53_gemv_q8_0_r2_i8_m4",
+        "glm53_gemv_q8_0_r2_i8_m5",
+        "glm53_gemv_q8_0_r2_i8_m6",
+        "glm53_gemv_q8_0_r2_i8_m7",
+        "glm53_gemv_q8_0_r2_i8_m8",
+    ];
+    ensure!((1..=8).contains(&m), "two-row int8 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
+/// Hardware `shaderInt8` four-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
+fn gemv_q8_0_r4_i8_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_q8_0_r4_i8_m1",
+        "glm53_gemv_q8_0_r4_i8_m2",
+        "glm53_gemv_q8_0_r4_i8_m3",
+        "glm53_gemv_q8_0_r4_i8_m4",
+        "glm53_gemv_q8_0_r4_i8_m5",
+        "glm53_gemv_q8_0_r4_i8_m6",
+        "glm53_gemv_q8_0_r4_i8_m7",
+        "glm53_gemv_q8_0_r4_i8_m8",
+    ];
+    ensure!((1..=8).contains(&m), "four-row int8 Q8_0 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
+/// Streaming two-weight-rows F16 GEMV of `m` (1 to 8) activation rows.
+fn gemv_f16_r2_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_f16_r2_m1",
+        "glm53_gemv_f16_r2_m2",
+        "glm53_gemv_f16_r2_m3",
+        "glm53_gemv_f16_r2_m4",
+        "glm53_gemv_f16_r2_m5",
+        "glm53_gemv_f16_r2_m6",
+        "glm53_gemv_f16_r2_m7",
+        "glm53_gemv_f16_r2_m8",
+    ];
+    ensure!((1..=8).contains(&m), "two-row F16 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
 /// The generic `glm53_gemv_*` kernel of a type and row count (`m` in
 /// `1..=generic_gemv_max_rows(ty)`: the count is a compile-time constant of
 /// each kernel). IQ4_XS takes `m = 5..=8` only through `g16_gemv_iq4_xs_m*`
@@ -944,6 +1037,186 @@ pub fn repack_q4_k_nax_tile(
     let buf = ctx.new_buffer_uninit(out_bytes)?;
     let dst_t = Tensor::from_buffer(buf, &[out_bytes], DType::I8)?;
     repack_q4_k_nax_tile_into(ctx, pass, src, dst_t)
+}
+
+/// Minimum scratch bytes for raw K-quant (`Q4_K` / `Q5_K` / `Q6_K`) F32-I/O
+/// INT8 NAX prefill (`glm53_quant_f32_to_i8_g32_a_qs_m32` +
+/// `glm53_i8_{q4_k,q5_k,q6_k}_sets_*`): `aq_a` codes plus 256-byte-aligned
+/// `am_a` (`sx`) and `qs_a` (`qsum`) F32 buffers.
+#[cfg(target_os = "linux")]
+pub(crate) fn i8_kquant_scratch_bytes(m: usize, k: usize) -> Option<usize> {
+    if !k.is_multiple_of(32) || m == 0 || k == 0 {
+        return None;
+    }
+    let m_pad = m.div_ceil(16).checked_mul(16)?;
+    let aq_bytes = m_pad.checked_mul(k)?;
+    let am_off = aq_bytes.checked_add(255)? & !255;
+    let meta_bytes = m_pad.checked_mul(k / 32)?.checked_mul(4)?;
+    let qs_off = am_off.checked_add(meta_bytes)?.checked_add(255)? & !255;
+    qs_off.checked_add(meta_bytes)
+}
+
+/// Whether `w` can execute through the raw K-quant F32-I/O INT8 NAX kernels
+/// in `glm53_kquant_i8.comp` (`Q4_K`, `Q5_K`, or `Q6_K`, row-major,
+/// `K >= 256 && K % 256 == 0`, 2-byte aligned).
+#[cfg(target_os = "linux")]
+pub(crate) fn i8_kquant_raw_takes(w: &QWeight) -> bool {
+    w.mlx.is_none()
+        && w.layout == QWeightLayout::RowMajor
+        && matches!(w.ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+        && w.cols >= 256
+        && w.cols.is_multiple_of(256)
+        && w.ty.row_bytes(w.cols).ok() == Some(w.row_bytes)
+        && w.t.binding().1.is_multiple_of(2)
+        && u32::try_from(w.rows).is_ok()
+        && u32::try_from(w.cols).is_ok()
+        && u32::try_from(w.row_bytes).is_ok()
+}
+
+/// Quantizes F32 `x_f32 [m, k]` once via `glm53_quant_f32_to_i8_g32_a_qs_m32`
+/// into `scratch` and dispatches raw `Q4_K` / `Q5_K` / `Q6_K` weights (in
+/// compatible groups of up to 4 sets) through `glm53_kquant_i8.comp`, writing
+/// F32 outputs.
+///
+/// Requires `ctx.matrix16_int8()`, `m >= 16`, `k >= 256 && k % 256 == 0`,
+/// `scratch` aligned to 16 bytes with at least
+/// [`i8_kquant_scratch_bytes`]`(m, k)` bytes, and `x_f32` aligned to 4 bytes.
+#[cfg(target_os = "linux")]
+pub(crate) fn dispatch_i8_kquant_raw_sets_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    scratch: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "i8 kquant raw sets empty");
+    ensure!(
+        ctx.matrix16_int8(),
+        "i8 kquant raw GEMM requires 16x16x16 INT8 cooperative matrices"
+    );
+    let k = sets[0].0.cols;
+    ensure!(m >= 16, "i8 kquant raw GEMM requires m >= 16, got {m}");
+    ensure!(
+        k >= 256 && k.is_multiple_of(256),
+        "i8 kquant raw GEMM requires K % 256 == 0, got {k}"
+    );
+    ensure!(
+        x_f32.dtype() == DType::F32
+            && x_f32.numel() >= m * k
+            && aligned_offset(x_f32, 4),
+        "i8 kquant raw F32 input invalid"
+    );
+    let need = i8_kquant_scratch_bytes(m, k)
+        .ok_or_else(|| anyhow::anyhow!("invalid i8 kquant scratch shape {m}x{k}"))?;
+    ensure!(
+        scratch.byte_len() >= need && aligned_offset(scratch, 16),
+        "i8 kquant scratch {} (aligned={}) insufficient for {need}",
+        scratch.byte_len(),
+        aligned_offset(scratch, 16)
+    );
+    let m16 = m.div_ceil(16);
+    let k32 = k / 32;
+    ensure!(
+        m16.checked_mul(k32)
+            .and_then(|v| v.checked_mul(32))
+            .is_some_and(|v| v <= i32::MAX as usize),
+        "i8 kquant tile index overflow for {m}x{k}"
+    );
+    crate::kernels::ensure_disjoint(x_f32, scratch, "glm53 quant_i8_kq x/scratch")?;
+    let m_pad = m16 * 16;
+    let am_off = (m_pad * k + 255) & !255;
+    let meta_bytes = m_pad * k32 * 4;
+    let qs_off = (am_off + meta_bytes + 255) & !255;
+    let (sbuf, sbase) = scratch.binding();
+    let aq = (sbuf, sbase);
+    let am = (sbuf, sbase + am_off);
+    let qs = (sbuf, sbase + qs_off);
+
+    let q_pipe =
+        ctx.pipeline("glm53_quant_f32_to_i8_g32_a_qs_m32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &q_pipe,
+        &[x_f32.binding(), aq, am, qs],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k32, m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+
+    let use_m16 = m <= 16;
+    let (tile_n, groups_y, tg) = if use_m16 {
+        (16usize, m16, 32usize)
+    } else {
+        (64usize, m.div_ceil(64), 128usize)
+    };
+    for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        if !sets.iter().any(|&(w, _)| w.ty == ty) {
+            continue;
+        }
+        let name = match (ty, use_m16) {
+            (GgmlType::Q4K, false) => "glm53_i8_q4_k_sets_m64n64",
+            (GgmlType::Q4K, true) => "glm53_i8_q4_k_sets_m16",
+            (GgmlType::Q5K, false) => "glm53_i8_q5_k_sets_m64n64",
+            (GgmlType::Q5K, true) => "glm53_i8_q5_k_sets_m16",
+            (GgmlType::Q6K, false) => "glm53_i8_q6_k_sets_m64n64",
+            (GgmlType::Q6K, true) => "glm53_i8_q6_k_sets_m16",
+            _ => continue,
+        };
+        let gemm_pipe = ctx.pipeline(name, SOURCE, MslVersion::V4_0)?;
+        let matching: Vec<(&QWeight, &Tensor)> =
+            sets.iter().copied().filter(|&(w, _)| w.ty == ty).collect();
+        let row_bytes = matching[0].0.row_bytes;
+        for chunk in matching.chunks(4) {
+            let w0b = chunk[0].0.t.binding();
+            let y0b = chunk[0].1.binding();
+            let mut w_binds = [w0b; 4];
+            let mut y_binds = [y0b; 4];
+            let mut ns = [0usize; 4];
+            let mut groups_x = 0usize;
+            for (s, &(w, y)) in chunk.iter().enumerate() {
+                ensure!(
+                    i8_kquant_raw_takes(w) && w.cols == k && w.row_bytes == row_bytes,
+                    "i8 kquant raw weight mismatch for {ty:?}"
+                );
+                check_f32(&[y])?;
+                ensure!(
+                    y.numel() >= m * w.rows && aligned_offset(y, 4),
+                    "i8 kquant raw output invalid"
+                );
+                crate::kernels::ensure_disjoint(scratch, y, "i8 kquant raw scratch/y")?;
+                crate::kernels::ensure_disjoint(&w.t, y, "i8 kquant raw w/y")?;
+                w_binds[s] = w.t.binding();
+                y_binds[s] = y.binding();
+                ns[s] = w.rows;
+                groups_x += w.rows.div_ceil(tile_n);
+            }
+            let params = [
+                &u32_bytes(k)[..],
+                &u32_bytes(m),
+                &u32_bytes(ns[0]),
+                &u32_bytes(ns[1]),
+                &u32_bytes(ns[2]),
+                &u32_bytes(ns[3]),
+                &u32_bytes(row_bytes),
+            ];
+            pass.dispatch_at(
+                &gemm_pipe,
+                &[
+                    aq, am, qs, w_binds[0], w_binds[1], w_binds[2], w_binds[3],
+                    y_binds[0], y_binds[1], y_binds[2], y_binds[3],
+                ],
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups_x, groups_y, 1),
+                    threadgroup: (tg, 1, 1),
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) -> bool {
@@ -3344,9 +3617,64 @@ fn gemv_dispatch(
         && w0.ty == GgmlType::Q8_0
         && tasks == 32
         && l.x_group.is_multiple_of(2);
+    let q8_mode = glm53_q8_gemv_mode(m);
+    let q8_base_ok = g16.is_none()
+        && ctx.shader_int8()
+        && w0.ty == GgmlType::Q8_0
+        && tasks >= 32
+        && x.binding().1.is_multiple_of(4)
+        && sets.iter().all(|(w, _)| {
+            w.t.binding().1.is_multiple_of(2) && w.row_bytes == tasks * 34
+        });
+    // Hardware `shaderInt8` R=1 Q8_0 GEMV (exact same 256 thr/WG, 8 rows/WG
+    // geometry and grid as `base`, using `unpack8` + `u16vec4` + readonly
+    // loads), bit-exact with `base` across `m = 1..=4`. Opt-in via
+    // `LILY_GLM53_Q8_MODE=r1` (default for `m <= 4` is `base`).
+    let q8_r1_i8 = !r2 && q8_base_ok && m <= GEMV_MAX_ROWS && q8_mode == Q8GemvMode::R1;
+    // Hardware `shaderInt8` paired Q8_0 R2 kernel (256 threads/WG, 16 rows/WG,
+    // `unpack8` + `u16vec4`, no `w[32]` register arrays), bit-exact across
+    // `m = 1..=8`.
+    let q8_r2_i8 = if r2 {
+        q8_mode != Q8GemvMode::Base
+            && ctx.shader_int8()
+            && x.binding().1.is_multiple_of(4)
+            && sets.iter().all(|(w, _)| {
+                w.t.binding().1.is_multiple_of(2) && w.row_bytes == tasks * 34
+            })
+    } else {
+        q8_base_ok
+            && q8_mode == Q8GemvMode::R2
+            && (l.x_group >= max_rows || l.x_group.is_multiple_of(2))
+    };
+    // Hardware `shaderInt8` 4-rows/thread Q8_0 GEMV (64 threads/WG, 8 rows/WG,
+    // 32 lanes/row coalesced reads, 4x X reuse at m = 1..2, 2x at m = 3..4),
+    // bit-exact across `m = 1..=8` and single-set vs multi-set dispatches.
+    let q8_r4_i8 = !r2
+        && q8_base_ok
+        && q8_mode == Q8GemvMode::R4
+        && (l.x_group >= max_rows || l.x_group.is_multiple_of(4));
+    // Streaming 2-rows/subgroup F16 GEMV for m >= 2 (m = 1 keeps baseline
+    // glm53_gemv_f16_m1, which is faster on M5 Max DeepSeek-V4 decode).
+    let f16_r2 = !r2
+        && !q8_r1_i8
+        && !q8_r2_i8
+        && !q8_r4_i8
+        && g16.is_none()
+        && w0.ty == GgmlType::F16
+        && m >= 2
+        && tasks >= 32
+        && (l.x_group >= max_rows || l.x_group.is_multiple_of(2))
+        && x.binding().1.is_multiple_of(4)
+        && sets.iter().all(|(w, _)| {
+            w.t.binding().1.is_multiple_of(4) && w.row_bytes == w.cols * 2
+        });
     // Two-row BF16 streaming GEMV for m >= 2 (cuts X load issue traffic 2x while
     // keeping 16 rows/TG for full GPU occupancy on N >= 1024).
     let bf16_r2 = !r2
+        && !q8_r1_i8
+        && !q8_r2_i8
+        && !q8_r4_i8
+        && !f16_r2
         && g16.is_none()
         && w0.ty == GgmlType::Bf16
         && m >= 2
@@ -3355,6 +3683,10 @@ fn gemv_dispatch(
         && total_rows >= 1024;
     // Four-row Q4_0 m=1 GEMV for wide LM heads (shares X loads and -8*sum(x) across 4 rows).
     let q4_0_r4 = !r2
+        && !q8_r1_i8
+        && !q8_r2_i8
+        && !q8_r4_i8
+        && !f16_r2
         && !bf16_r2
         && g16.is_none()
         && w0.ty == GgmlType::Q4_0
@@ -3364,7 +3696,16 @@ fn gemv_dispatch(
         && max_rows >= GEMV_R2_MIN_ROWS;
     // Two rows a subgroup share one input row, so grouped inputs (GLM's
     // per-head attn_k_b) take one; the G16 kernels set their own rows.
-    let r = if !r2 && !bf16_r2 && !q4_0_r4 && g16.is_none() && l.x_group >= max_rows {
+    let r = if !r2
+        && !q8_r1_i8
+        && !q8_r2_i8
+        && !q8_r4_i8
+        && !f16_r2
+        && !bf16_r2
+        && !q4_0_r4
+        && g16.is_none()
+        && l.x_group >= max_rows
+    {
         let fallback = gemv_rows_per_subgroup(w0.ty, m, total_rows);
         #[cfg(target_os = "linux")]
         if let Some(profile) = &ctx.gemv_profile
@@ -3389,15 +3730,24 @@ fn gemv_dispatch(
     };
     let rows_per_tg = if let Some((_, rtg, _)) = g16 {
         rtg
-    } else if r2 || bf16_r2 {
+    } else if r2 || q8_r2_i8 || bf16_r2 {
         16
+    } else if q8_r4_i8 {
+        8
+    } else if f16_r2 {
+        2
     } else if q4_0_r4 {
         32
     } else {
         let per_sg = 32 / tasks.min(32);
         8 * per_sg * r
     };
-    let threads_per_tg = g16.map_or(256, |(_, _, tg)| tg);
+    let threads_per_tg = match g16 {
+        Some((_, _, tg)) => tg,
+        None if q8_r4_i8 => 64,
+        None if f16_r2 => 32,
+        None => 256,
+    };
     let mut groups = 0;
     for &(w, _) in sets {
         groups += w.rows.div_ceil(rows_per_tg);
@@ -3412,7 +3762,11 @@ fn gemv_dispatch(
     let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
     let name = match g16 {
         Some((name, _, _)) => name,
+        None if q8_r2_i8 => gemv_r2_i8_name(m)?,
         None if r2 => gemv_r2_name(m)?,
+        None if q8_r4_i8 => gemv_q8_0_r4_i8_name(m)?,
+        None if q8_r1_i8 => gemv_q8_0_r1_i8_name(m)?,
+        None if f16_r2 => gemv_f16_r2_name(m)?,
         None if bf16_r2 => gemv_bf16_r2_name(m)?,
         None if q4_0_r4 => "glm53_gemv_q4_0_m1_r4",
         None if r == 2 => match w0.ty {
@@ -3553,12 +3907,19 @@ pub fn gemm_with(
     if !ctx.matrix_units() {
         let small =
             ctx.prefer_small_m8() || n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
-        if ctx.matrix8_f16()
-            && let Some(m8) = sgemm_m8_name(w.ty, small)
-        {
-            let (tile, threads) =
-                if small { ((32, 64), 128) } else { ((64, 128), 256) };
-            return gemm_any(ctx, pass, w, x, y, m, n, l, m8, tile, threads);
+        if ctx.matrix8_f16() {
+            if !small
+                && m > 32
+                && m8_pingpong_enabled()
+                && let Some(m8) = sgemm_m8_t64_name(w.ty)
+            {
+                return gemm_any(ctx, pass, w, x, y, m, n, l, m8, (64, 64), 256);
+            }
+            if let Some(m8) = sgemm_m8_name(w.ty, small) {
+                let (tile, threads) =
+                    if small { ((32, 64), 128) } else { ((64, 128), 256) };
+                return gemm_any(ctx, pass, w, x, y, m, n, l, m8, tile, threads);
+            }
         }
         return gemm_any(
             ctx,
@@ -3608,6 +3969,30 @@ pub fn gemm_bf16_m8(
         return gemm_any(ctx, pass, w, x, y, m, n, l, name, tile, threads);
     }
     gemm(ctx, pass, w, x, y, m)
+}
+
+/// Whether ping-pong double-buffered 8x8x8 cooperative-matrix kernels
+/// (`_t64` dense / `_t32` MoE) are enabled. Default ON; set
+/// `LILY_M8_PINGPONG=0` to fall back to the legacy `64x128` kernels for A/B.
+pub(crate) fn m8_pingpong_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LILY_M8_PINGPONG")
+            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true)
+    })
+}
+
+/// Cooperative-matrix 8x8x8 FP16 -> F32 ping-pong double-buffered dense
+/// prefill GEMM (`sgemm_m8.comp`, `64M x 64N x 32K`, 256 threads).
+fn sgemm_m8_t64_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q4K => "sgemm_q4_k_m8_t64",
+        GgmlType::Q5K => "sgemm_q5_k_m8_t64",
+        GgmlType::Q6K => "sgemm_q6_k_m8_t64",
+        GgmlType::Q8_0 => "sgemm_q8_0_m8_t64",
+        _ => return None,
+    })
 }
 
 /// Cooperative-matrix 8x8x8 FP16 -> F32 dense prefill GEMM (`sgemm_m8.comp`).
@@ -3748,7 +4133,7 @@ pub fn gemm_bx_with(
             || !w.cols.is_multiple_of(64)
             || ctx.max_workgroup_invocations() < 256;
         let (kname, tile_m, tg) = if use_bx4 {
-            ("glm53_gemm_q8_0_repacked_bx4", 128usize, 128usize)
+            ("glm53_gemm_q8_0_repacked_bx4", 64usize, 128usize)
         } else {
             ("glm53_gemm_q8_0_repacked_bx", 256usize, 256usize)
         };
@@ -5168,6 +5553,20 @@ fn kda_wy(
     );
     kda_prepare(ctx, pass, p, x, conv_state, rows, None, KDA_CHUNK, true)?;
     pass.memory_barrier()?;
+    static KDA_SCAN_NAX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let kda_scan_nax_opt_in = *KDA_SCAN_NAX.get_or_init(|| {
+        matches!(
+            std::env::var("LILY_KDA_SCAN_NAX").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    });
+    let use_nax = kda_scan_nax_opt_in
+        && ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 128
+        && KDA_CHUNK.is_multiple_of(16)
+        && [x.q, x.k, x.v, x.gate, scratch, state, out]
+            .iter()
+            .all(|t| aligned_offset(t, 16));
     let wy = ctx.pipeline("glm53_kda_chunk_wy", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &wy,
@@ -5183,7 +5582,13 @@ fn kda_wy(
         Grid::Threadgroups { groups: (chunks, p.heads, 1), threadgroup: (128, 1, 1) },
     )?;
     pass.memory_barrier()?;
-    let scan = ctx.pipeline("glm53_kda_chunk_scan", SOURCE, MslVersion::V3_1)?;
+    const _: () = assert!(KDA_CHUNK == 32);
+    let (scan_name, scan_groups) = if use_nax {
+        ("glm53_kda_chunk_scan_nax", 8)
+    } else {
+        ("glm53_kda_chunk_scan", 4)
+    };
+    let scan = ctx.pipeline(scan_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &scan,
         &[
@@ -5196,7 +5601,10 @@ fn kda_wy(
             out.binding(),
         ],
         &[&u32_bytes(p.heads), &u32_bytes(rows)],
-        Grid::Threadgroups { groups: (4, p.heads, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups {
+            groups: (scan_groups, p.heads, 1),
+            threadgroup: (128, 1, 1),
+        },
     )?;
     pass.memory_barrier()?;
     kda_output(ctx, pass, p, x, out, rows)

@@ -5,6 +5,14 @@
 #ifdef KERNEL_inkling2_moe_down_sum8_nvfp4
 #define KERNEL_inkling2_moe_down_sum_nvfp4
 #endif
+#ifdef KERNEL_inkling2_moe_gu_situ_q8_0_i8
+#define KERNEL_inkling2_moe_gu_situ_q8_0
+#define I2MD_Q8_I8
+#endif
+#ifdef KERNEL_inkling2_moe_down_sum_q8_0_i8
+#define KERNEL_inkling2_moe_down_sum_q8_0
+#define I2MD_Q8_I8
+#endif
 #if defined(KERNEL_inkling2_embed_iq2_s) || \
     defined(KERNEL_inkling2_embed_iq4_nl) || \
     defined(KERNEL_inkling2_embed_q4_0) || \
@@ -228,6 +236,21 @@
 #define INKLING2_HAS_NVFP4
 #endif
 #include "inkling2_common.glsl"
+#if defined(KERNEL_inkling2_moe_gu_situ_q8_0) || defined(KERNEL_inkling2_moe_down_sum_q8_0)
+// Read-only U16 buffer ref for Q8_0 block scales in ungated (zero Int8 cap) decode kernels.
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2mdU16RO { uint16_t v[]; };
+#ifdef I2MD_Q8_I8
+// Hardware shaderInt8 8-byte signed int8 -> f32 unpack (exact for [-128, 127],
+// bit-identical to i2_q8_unpack8). Only enabled for *_i8 variants so base
+// kernels emit zero OpCapability Int8.
+void i2md_q8_unpack8(u16vec4 p, out vec4 lo, out vec4 hi) {
+    lo = vec4(i8vec4(unpack8(int(pack32(p.xy)))));
+    hi = vec4(i8vec4(unpack8(int(pack32(p.zw)))));
+}
+#else
+#define i2md_q8_unpack8 i2_q8_unpack8
+#endif
+#endif
 
 
 // ---------------------------------------------------------------------------
@@ -918,42 +941,43 @@ float gu_dot_task(uint64_t row, uint t, in vec4 xv[8]) {
 
 #if defined(KERNEL_inkling2_moe_gu_situ_nvfp4)
 void main() {
-    // 16 pairs/sg (2 lanes/pair) x 2 subgroups (64 threads/WG) = 32 pairs/WG:
-    // 2x grid occupancy (288 WGs at ff=1152, k=8) + single-pass gate+up over full
-    // 64-element NVFP4 blocks (1x X load, 36/2 = 18 exact waves).
-    const uint pair_in_sg = gl_SubgroupInvocationID >> 1u;
-    const uint lane_t = gl_SubgroupInvocationID & 1u;
-    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupID * 16u + pair_in_sg;
+    // 8 pairs/sg (4 lanes/pair) x 2 subgroups (64 threads/WG) = 16 pairs/WG:
+    // 2x grid occupancy (576 WGs = 1,152 SGs = 14.4 SGs/core on 80-core M5 Ultra
+    // at ff=1152, k=8) + single-pass fused gate+up via i2_nvfp4_dot64_pair
+    // (halving X loads; 36/4 = 9 exact waves at KK=2304).
+    const uint pair_in_sg = gl_SubgroupInvocationID >> 2u;
+    const uint lane_t = gl_SubgroupInvocationID & 3u;
+    const uint j = gl_WorkGroupID.x * 16u + gl_SubgroupID * 8u + pair_in_sg;
     const uint rk = gl_WorkGroupID.y;
-    const uint ff = arg_u32(5);
+    const uint ff = arg_u32_ro(5);
     if (j >= ff) return;
-    const uint KK = arg_u32(6);
-    const uint row_bytes = arg_u32(7);
-    const uint K_exp = arg_u32(8);
+    const uint KK = arg_u32_ro(6);
+    const uint row_bytes = arg_u32_ro(7);
+    const uint K_exp = arg_u32_ro(8);
     const uint x_idx = rk / K_exp;
     const uint64_t x_row = arg(0) + uint64_t(x_idx) * uint64_t(KK) * 4u;
 
-    const uint e = U32(arg(2)).v[rk];
+    const uint e = U32RO(arg(2)).v[rk];
     const uint64_t w_exp = arg(1) + uint64_t(e) * uint64_t(2u * ff) * uint64_t(row_bytes);
     const uint64_t w_g = w_exp + uint64_t(j) * uint64_t(row_bytes);
     const uint64_t w_u = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
     const uint n_blks64 = KK >> 6u;
 
     float ag = 0.0;
-    for (uint b = lane_t; b < n_blks64; b += 2u) {
-        i2_nvfp4_dot64_single(w_g + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, ag);
-    }
-    ag += subgroupShuffleXor(ag, 1u);
     float au = 0.0;
-    for (uint b = lane_t; b < n_blks64; b += 2u) {
-        i2_nvfp4_dot64_single(w_u + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, au);
+    for (uint b = lane_t; b < n_blks64; b += 4u) {
+        const uint64_t wb = uint64_t(b) * 36u;
+        i2_nvfp4_dot64_pair(w_g + wb, w_u + wb, x_row + uint64_t(b) * 256u, ag, au);
     }
+    ag += subgroupShuffleXor(ag, 2u);
+    ag += subgroupShuffleXor(ag, 1u);
+    au += subgroupShuffleXor(au, 2u);
     au += subgroupShuffleXor(au, 1u);
     if (lane_t == 0u) {
-        const float beta = arg_f32(10);
-        const float lb = arg_f32(11);
-        const uint sm = arg_u32(9);
-        const float sc = sm == 2u ? F32(arg(3)).v[rk] : (sm != 0u ? F32(arg(3)).v[e] : 1.0);
+        const float beta = arg_f32_ro(10);
+        const float lb = arg_f32_ro(11);
+        const uint sm = arg_u32_ro(9);
+        const float sc = sm == 2u ? F32RO(arg(3)).v[rk] : (sm != 0u ? F32RO(arg(3)).v[e] : 1.0);
         const float g0 = ag * sc;
         const float u0 = au * sc;
         const float a0 = beta * tanh(g0 / beta) / (1.0 + exp(-g0));
@@ -988,6 +1012,82 @@ void main() {
     const uint tasks = KK >> 5u;
 
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+#if defined(KERNEL_inkling2_moe_gu_situ_q8_0)
+    // Hoist `has1` out of the K loop, advance pointers instead of multiplying
+    // `t * 34` / `t * 128` each step, batch all 4 rows' readonly Q8_0 loads per
+    // slice alongside readonly `x0, x1`, and unpack (gate, up) scales in pairs.
+    // Keeps exact i2_q8_unpack8 + pairwise vec4 order and zero OpCapability Int8.
+    uint64_t xt = x_row + uint64_t(lane_t) * 128ul;
+    uint64_t bg0 = w_g0 + uint64_t(lane_t) * 34ul;
+    uint64_t bu0 = w_u0 + uint64_t(lane_t) * 34ul;
+    const uint64_t rb64 = uint64_t(row_bytes);
+    if (has1) {
+        for (uint t = lane_t; t < tasks; t += 8u) {
+            const uint64_t bg1 = bg0 + rb64;
+            const uint64_t bu1 = bu0 + rb64;
+            const uint16_t dg0_r = I2mdU16RO(bg0).v[0];
+            const uint16_t du0_r = I2mdU16RO(bu0).v[0];
+            const uint16_t dg1_r = I2mdU16RO(bg1).v[0];
+            const uint16_t du1_r = I2mdU16RO(bu1).v[0];
+            Q8Pairs qg0 = Q8Pairs(bg0 + 2ul);
+            Q8Pairs qu0 = Q8Pairs(bu0 + 2ul);
+            Q8Pairs qg1 = Q8Pairs(bg1 + 2ul);
+            Q8Pairs qu1 = Q8Pairs(bu1 + 2ul);
+            vec4 sg0 = vec4(0.0), su0 = vec4(0.0), sg1 = vec4(0.0), su1 = vec4(0.0);
+            [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                const u16vec4 pg0 = qg0.v[h];
+                const u16vec4 pu0 = qu0.v[h];
+                const u16vec4 pg1 = qg1.v[h];
+                const u16vec4 pu1 = qu1.v[h];
+                const vec4 x0 = I2ROF32x4(xt + 32ul * uint64_t(h)).v[0];
+                const vec4 x1 = I2ROF32x4(xt + 32ul * uint64_t(h) + 16ul).v[0];
+                vec4 wa, wb;
+                i2md_q8_unpack8(pg0, wa, wb);
+                sg0 = fma(wa, x0, sg0); sg0 = fma(wb, x1, sg0);
+                i2md_q8_unpack8(pu0, wa, wb);
+                su0 = fma(wa, x0, su0); su0 = fma(wb, x1, su0);
+                i2md_q8_unpack8(pg1, wa, wb);
+                sg1 = fma(wa, x0, sg1); sg1 = fma(wb, x1, sg1);
+                i2md_q8_unpack8(pu1, wa, wb);
+                su1 = fma(wa, x0, su1); su1 = fma(wb, x1, su1);
+            }
+            const vec2 d0 = unpackHalf2x16(uint(dg0_r) | (uint(du0_r) << 16u));
+            const vec2 d1 = unpackHalf2x16(uint(dg1_r) | (uint(du1_r) << 16u));
+            ag0 = fma(d0.x, i2_q8_sum(sg0), ag0);
+            au0 = fma(d0.y, i2_q8_sum(su0), au0);
+            ag1 = fma(d1.x, i2_q8_sum(sg1), ag1);
+            au1 = fma(d1.y, i2_q8_sum(su1), au1);
+            bg0 += 272ul;
+            bu0 += 272ul;
+            xt += 1024ul;
+        }
+    } else {
+        for (uint t = lane_t; t < tasks; t += 8u) {
+            const uint16_t dg0_r = I2mdU16RO(bg0).v[0];
+            const uint16_t du0_r = I2mdU16RO(bu0).v[0];
+            Q8Pairs qg0 = Q8Pairs(bg0 + 2ul);
+            Q8Pairs qu0 = Q8Pairs(bu0 + 2ul);
+            vec4 sg0 = vec4(0.0), su0 = vec4(0.0);
+            [[unroll]] for (uint h = 0u; h < 4u; h++) {
+                const u16vec4 pg0 = qg0.v[h];
+                const u16vec4 pu0 = qu0.v[h];
+                const vec4 x0 = I2ROF32x4(xt + 32ul * uint64_t(h)).v[0];
+                const vec4 x1 = I2ROF32x4(xt + 32ul * uint64_t(h) + 16ul).v[0];
+                vec4 wa, wb;
+                i2md_q8_unpack8(pg0, wa, wb);
+                sg0 = fma(wa, x0, sg0); sg0 = fma(wb, x1, sg0);
+                i2md_q8_unpack8(pu0, wa, wb);
+                su0 = fma(wa, x0, su0); su0 = fma(wb, x1, su0);
+            }
+            const vec2 d0 = unpackHalf2x16(uint(dg0_r) | (uint(du0_r) << 16u));
+            ag0 = fma(d0.x, i2_q8_sum(sg0), ag0);
+            au0 = fma(d0.y, i2_q8_sum(su0), au0);
+            bg0 += 272ul;
+            bu0 += 272ul;
+            xt += 1024ul;
+        }
+    }
+#else
     for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
         const uint t = t0 + lane_t;
         if (t < tasks) {
@@ -1002,6 +1102,7 @@ void main() {
             }
         }
     }
+#endif
     ag0 = gu_group_sum8(ag0);
     au0 = gu_group_sum8(au0);
     if (has1) {
@@ -1154,19 +1255,16 @@ vec2 ds_q2_0_pair(uint q, uint j) {
                 - f16vec2(1025.0));
 }
 
-// The code-space dot of one 32-value Q2_0 task (codes q0: values 0..15,
-// q1: values 16..31) with its activations xv, in one fixed order.
-float ds_q2_0_dot(uint q0, uint q1, in vec4 xv[8]) {
-    float s = 0.0;
-    [[unroll]] for (uint w = 0u; w < 2u; w++) {
-        const uint q = w == 0u ? q0 : q1;
-        [[unroll]] for (uint j = 0u; j < 8u; j++) {
-            const vec2 p = ds_q2_0_pair(q, j);
-            s = fma(p.x, xv[4u * w + (j >> 2u)][j & 3u], s);
-            s = fma(p.y, xv[4u * w + 2u + (j >> 2u)][j & 3u], s);
-        }
-    }
-    return s;
+// Accumulates 8 values from half-word `h` (0: codes 0..3 & 8..11, 1: codes 4..7 & 12..15)
+// of a 16-code Q2_0 word into a vec4 accumulator for 4x ILP.
+void ds_q2_0_dot8(uint q, uint h, vec4 xlo, vec4 xhi, inout vec4 acc) {
+    const uint j0 = 4u * h;
+    const vec2 p0 = ds_q2_0_pair(q, j0);
+    const vec2 p1 = ds_q2_0_pair(q, j0 + 1u);
+    const vec2 p2 = ds_q2_0_pair(q, j0 + 2u);
+    const vec2 p3 = ds_q2_0_pair(q, j0 + 3u);
+    acc = fma(vec4(p0.x, p1.x, p2.x, p3.x), xlo, acc);
+    acc = fma(vec4(p0.y, p1.y, p2.y, p3.y), xhi, acc);
 }
 #endif
 void ds_store_out(uint r, uint n, uint H, float xr) {
@@ -1206,10 +1304,10 @@ void main() {
     vec2 acc = vec2(0.0);
     if (n < H) {
         const uint rk = r * 8u + k;
-        const uint e = U32(arg(2)).v[rk];
-        float wk = F32(arg(3)).v[rk];
-        if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
-        else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+        const uint e = U32RO(arg(2)).v[rk];
+        float wk = F32RO(arg(3)).v[rk];
+        if (has_scale == 2u) wk *= F32RO(arg(4)).v[rk];
+        else if (has_scale != 0u) wk *= F32RO(arg(4)).v[e];
         const uint64_t w0 = arg(1) + (uint64_t(e) * H + n) * row_bytes;
         // Repeat the last live row for odd H so both lanes always read in bounds.
         const uint64_t w1 = n + 1u < H ? w0 + row_bytes : w0;
@@ -1218,8 +1316,7 @@ void main() {
         for (uint b = lane_t; b < n_blks64; b += 2u) {
             const uint64_t wb = uint64_t(b) * 36u;
             const uint64_t xb = x_row + uint64_t(b) * 256u;
-            i2_nvfp4_dot64_single(w0 + wb, xb, k0);
-            i2_nvfp4_dot64_single(w1 + wb, xb, k1);
+            i2_nvfp4_dot64_pair(w0 + wb, w1 + wb, xb, k0, k1);
         }
         acc = wk * vec2(k0, k1);
     }
@@ -1285,17 +1382,32 @@ void main() {
             const uint t = t0 + lane_t;
             const uint tr = min(t, tasks - 1u);
             const uint64_t xt = x_row + uint64_t(tr) * 128u;
-            vec4 xv[8];
-            [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
             const uint64_t blk = w_exp + uint64_t(tr >> 1u) * 18u;
             const uint qoff = 2u + 8u * (tr & 1u);
+            float d_r[DSQ2_R];
+            uvec2 q_r[DSQ2_R];
+            vec4 sv[DSQ2_R];
             [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) {
                 const uint64_t b = blk + row_off[i];
                 // Selected, not branched: a load inside the ternary compiles to a jump.
                 const float scale = glm53_h2f(uint(U16(b).v[0]));
-                const float d = mix(0.0, scale, t < tasks);
+                d_r[i] = mix(0.0, scale, t < tasks);
                 const u16vec4 qv = I2U16x4(b + qoff).v[0];
-                ka[i] = fma(d, ds_q2_0_dot(pack32(qv.xy), pack32(qv.zw), xv), ka[i]);
+                q_r[i] = uvec2(pack32(qv.xy), pack32(qv.zw));
+                sv[i] = vec4(0.0);
+            }
+            // Stream 2 vec4s of X per word-half instead of keeping vec4 xv[8] (32 GPRs) live.
+            [[unroll]] for (uint w = 0u; w < 2u; w++) {
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    const vec4 xlo = F32x4(xt + 64u * w + 16u * h).v[0];
+                    const vec4 xhi = F32x4(xt + 64u * w + 32u + 16u * h).v[0];
+                    [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) {
+                        ds_q2_0_dot8(w == 0u ? q_r[i].x : q_r[i].y, h, xlo, xhi, sv[i]);
+                    }
+                }
+            }
+            [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) {
+                ka[i] = fma(d_r[i], (sv[i].x + sv[i].y) + (sv[i].z + sv[i].w), ka[i]);
             }
         }
         [[unroll]] for (uint i = 0u; i < DSQ2_R; i++) acc[i] = fma(wk, ka[i], acc[i]);
@@ -1308,6 +1420,52 @@ void main() {
     }
 }
 #elif defined(KERNEL_inkling2_moe_down_sum_q8_0) || defined(KERNEL_inkling2_moe_down_sum_nvfp4)
+#if defined(KERNEL_inkling2_moe_down_sum_q8_0)
+// Burst-loads both Q8_0 rows' full 34-byte blocks (scales + 4x u16vec4 each)
+// upfront to maximize DRAM MLP, unpacks both scales in one unpackHalf2x16,
+// and streams readonly x0/x1 slices in exact pairwise vec4 order (~52 GPRs).
+void i2md_q8_pair_burst(uint64_t b0, uint64_t b1, uint64_t xt, inout float k0, inout float k1) {
+    const uint16_t d0_r = I2mdU16RO(b0).v[0];
+    const uint16_t d1_r = I2mdU16RO(b1).v[0];
+    Q8Pairs q0 = Q8Pairs(b0 + 2ul);
+    Q8Pairs q1 = Q8Pairs(b1 + 2ul);
+    const u16vec4 p00 = q0.v[0], p01 = q0.v[1], p02 = q0.v[2], p03 = q0.v[3];
+    const u16vec4 p10 = q1.v[0], p11 = q1.v[1], p12 = q1.v[2], p13 = q1.v[3];
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+    vec4 wa, wb, x0, x1;
+    x0 = I2ROF32x4(xt +  0ul).v[0]; x1 = I2ROF32x4(xt + 16ul).v[0];
+    i2md_q8_unpack8(p00, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p10, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    x0 = I2ROF32x4(xt + 32ul).v[0]; x1 = I2ROF32x4(xt + 48ul).v[0];
+    i2md_q8_unpack8(p01, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p11, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    x0 = I2ROF32x4(xt + 64ul).v[0]; x1 = I2ROF32x4(xt + 80ul).v[0];
+    i2md_q8_unpack8(p02, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p12, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    x0 = I2ROF32x4(xt + 96ul).v[0]; x1 = I2ROF32x4(xt + 112ul).v[0];
+    i2md_q8_unpack8(p03, wa, wb); s0 = fma(wa, x0, s0); s0 = fma(wb, x1, s0);
+    i2md_q8_unpack8(p13, wa, wb); s1 = fma(wa, x0, s1); s1 = fma(wb, x1, s1);
+    const vec2 d = unpackHalf2x16(uint(d0_r) | (uint(d1_r) << 16u));
+    k0 = fma(d.x, i2_q8_sum(s0), k0);
+    k1 = fma(d.y, i2_q8_sum(s1), k1);
+}
+
+void i2md_q8_single_burst(uint64_t b0, uint64_t xt, inout float k0) {
+    const uint16_t d0_r = I2mdU16RO(b0).v[0];
+    Q8Pairs q0 = Q8Pairs(b0 + 2ul);
+    const u16vec4 p00 = q0.v[0], p01 = q0.v[1], p02 = q0.v[2], p03 = q0.v[3];
+    vec4 s0 = vec4(0.0), wa, wb;
+    i2md_q8_unpack8(p00, wa, wb);
+    s0 = fma(wa, I2ROF32x4(xt +  0ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 16ul).v[0], s0);
+    i2md_q8_unpack8(p01, wa, wb);
+    s0 = fma(wa, I2ROF32x4(xt + 32ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 48ul).v[0], s0);
+    i2md_q8_unpack8(p02, wa, wb);
+    s0 = fma(wa, I2ROF32x4(xt + 64ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 80ul).v[0], s0);
+    i2md_q8_unpack8(p03, wa, wb);
+    s0 = fma(wa, I2ROF32x4(xt + 96ul).v[0], s0); s0 = fma(wb, I2ROF32x4(xt + 112ul).v[0], s0);
+    k0 = fma(unpackHalf2x16(uint(d0_r)).x, i2_q8_sum(s0), k0);
+}
+#endif
 void main() {
     // 4 subgroups (128 threads) x 2 adjacent output rows/subgroup = 8 rows/WG
     // (288 WGs for H=2304). With K_exp=8, 4 lanes per expert run all 8 experts in
@@ -1322,16 +1480,18 @@ void main() {
     const uint K_exp = arg_u32(15);
     const uint has_scale = arg_u32(16);
 
-    if (gl_LocalInvocationIndex < K_exp) {
-        const uint k = gl_LocalInvocationIndex;
-        const uint e = U32(arg(2)).v[r * K_exp + k];
-        float w = F32(arg(3)).v[r * K_exp + k];
-        if (has_scale == 2u) w *= F32(arg(4)).v[r * K_exp + k];
-        else if (has_scale != 0u) w *= F32(arg(4)).v[e];
-        ds_exp[k] = e;
-        ds_w[k] = w;
+    if (K_exp > 8u) {
+        if (gl_LocalInvocationIndex < K_exp) {
+            const uint k = gl_LocalInvocationIndex;
+            const uint e = U32(arg(2)).v[r * K_exp + k];
+            float w = F32(arg(3)).v[r * K_exp + k];
+            if (has_scale == 2u) w *= F32(arg(4)).v[r * K_exp + k];
+            else if (has_scale != 0u) w *= F32(arg(4)).v[e];
+            ds_exp[k] = e;
+            ds_w[k] = w;
+        }
+        barrier();
     }
-    barrier();
     if (n0 >= H) return;
     const bool has1 = n1 < H;
     const uint tasks = KK >> 5u;
@@ -1339,50 +1499,88 @@ void main() {
     if (K_exp == 8u) {
         const uint k = gl_SubgroupInvocationID >> 2u;
         const uint lane_t = gl_SubgroupInvocationID & 3u;
-        const uint e = ds_exp[k];
-        const float wk = ds_w[k];
+        const uint rk = r * 8u + k;
+        const uint e = U32(arg(2)).v[rk];
+        float wk = F32(arg(3)).v[rk];
+        if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+        else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
         const uint64_t w0 = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n0)) * uint64_t(row_bytes);
         const uint64_t w1 = has1 ? (w0 + uint64_t(row_bytes)) : w0;
-        const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
+        const uint64_t x_row = arg(0) + uint64_t(rk) * uint64_t(KK) * 4u;
         float k0 = 0.0, k1 = 0.0;
+#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
         for (uint t0 = 0u; t0 < tasks; t0 += 4u) {
             const uint t = t0 + lane_t;
             if (t < tasks) {
-                const uint64_t xt = x_row + uint64_t(t) * 128u;
-#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
-                i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, xt, k0, k1);
-#else
-                vec4 xv[8];
-                [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
-                k0 += i2_q8_dot_xv(w0, t, xv);
-                if (has1) k1 += i2_q8_dot_xv(w1, t, xv);
-#endif
+                i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, x_row + uint64_t(t) * 128u, k0, k1);
             }
         }
+#else
+        uint64_t b0 = w0 + uint64_t(lane_t) * 34ul;
+        uint64_t xt = x_row + uint64_t(lane_t) * 128ul;
+        if (has1) {
+            uint64_t b1 = w1 + uint64_t(lane_t) * 34ul;
+            for (uint t = lane_t; t < tasks; t += 4u) {
+                i2md_q8_pair_burst(b0, b1, xt, k0, k1);
+                b0 += 136ul;
+                b1 += 136ul;
+                xt += 512ul;
+            }
+        } else {
+            for (uint t = lane_t; t < tasks; t += 4u) {
+                i2md_q8_single_burst(b0, xt, k0);
+                b0 += 136ul;
+                xt += 512ul;
+            }
+        }
+#endif
         acc0 = wk * k0;
         if (has1) acc1 = wk * k1;
     } else {
         for (uint k = 0u; k < K_exp; k++) {
-            const uint e = ds_exp[k];
-            const float wk = ds_w[k];
+            uint e;
+            float wk;
+            if (K_exp > 8u) {
+                e = ds_exp[k];
+                wk = ds_w[k];
+            } else {
+                const uint rk = r * K_exp + k;
+                e = U32(arg(2)).v[rk];
+                wk = F32(arg(3)).v[rk];
+                if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+                else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+            }
             const uint64_t w0 = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n0)) * uint64_t(row_bytes);
             const uint64_t w1 = has1 ? (w0 + uint64_t(row_bytes)) : w0;
             const uint64_t x_row = arg(0) + uint64_t(r * K_exp + k) * uint64_t(KK) * 4u;
             float k0 = 0.0, k1 = 0.0;
+#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
             for (uint t0 = 0u; t0 < tasks; t0 += 32u) {
                 const uint t = t0 + gl_SubgroupInvocationID;
                 if (t < tasks) {
-                    const uint64_t xt = x_row + uint64_t(t) * 128u;
-#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
-                    i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, xt, k0, k1);
-#else
-                    vec4 xv[8];
-                    [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
-                    k0 += i2_q8_dot_xv(w0, t, xv);
-                    if (has1) k1 += i2_q8_dot_xv(w1, t, xv);
-#endif
+                    i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, x_row + uint64_t(t) * 128u, k0, k1);
                 }
             }
+#else
+            const uint lane = gl_SubgroupInvocationID;
+            uint64_t b0 = w0 + uint64_t(lane) * 34ul;
+            uint64_t xt = x_row + uint64_t(lane) * 128ul;
+            if (has1) {
+                uint64_t b1 = w1 + uint64_t(lane) * 34ul;
+                for (uint t = lane; t < tasks; t += 32u) {
+                    i2md_q8_pair_burst(b0, b1, xt, k0, k1);
+                    b0 += 1088ul;
+                    b1 += 1088ul;
+                    xt += 4096ul;
+                }
+            } else {
+                for (uint t = lane; t < tasks; t += 32u) {
+                    i2md_q8_single_burst(b0, xt, k0);
+                    b0 += 1088ul;
+                    xt += 4096ul;
+                }
+            }
+#endif
             acc0 += wk * k0;
             if (has1) acc1 += wk * k1;
         }

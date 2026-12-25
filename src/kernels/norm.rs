@@ -54,37 +54,51 @@ pub fn add_rmsnorm_bf16(
         );
     }
     #[cfg(target_os = "linux")]
-    if h == 2560
-        && x.binding().1.is_multiple_of(4)
-        && b.binding().1.is_multiple_of(4)
-        && w.binding().1.is_multiple_of(4)
-        && out.binding().1.is_multiple_of(4)
     {
-        let pipeline =
-            ctx.pipeline("add_rmsnorm_bf16_h2560", SOURCE, MslVersion::V3_1)?;
-        return pass.dispatch_at(
-            &pipeline,
-            &[x.binding(), b.binding(), w.binding(), out.binding()],
-            &[&eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
-            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
-        );
-    }
-    #[cfg(target_os = "linux")]
-    if h.is_multiple_of(2)
-        && h <= 4096
-        && x.binding().1.is_multiple_of(4)
-        && b.binding().1.is_multiple_of(4)
-        && w.binding().1.is_multiple_of(4)
-        && out.binding().1.is_multiple_of(4)
-    {
-        let pipeline =
-            ctx.pipeline("add_rmsnorm_bf16_vec2", SOURCE, MslVersion::V3_1)?;
-        return pass.dispatch_at(
-            &pipeline,
-            &[x.binding(), b.binding(), w.binding(), out.binding()],
-            &[&u32_bytes(h), &eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
-            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
-        );
+        let aligned4 = x.binding().1.is_multiple_of(4)
+            && b.binding().1.is_multiple_of(4)
+            && w.binding().1.is_multiple_of(4)
+            && out.binding().1.is_multiple_of(4);
+        if aligned4 && h == 2560 {
+            let pipeline =
+                ctx.pipeline("add_rmsnorm_bf16_h2560", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[x.binding(), b.binding(), w.binding(), out.binding()],
+                &[&eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
+            );
+        }
+        if aligned4 && h == 5120 {
+            let pipeline =
+                ctx.pipeline("add_rmsnorm_bf16_h5120", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[x.binding(), b.binding(), w.binding(), out.binding()],
+                &[&eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
+            );
+        }
+        if aligned4 && h.is_multiple_of(4) && (1024..=8192).contains(&h) {
+            let pipeline =
+                ctx.pipeline("add_rmsnorm_bf16_vec4", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[x.binding(), b.binding(), w.binding(), out.binding()],
+                &[&u32_bytes(h), &eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
+            );
+        }
+        if aligned4 && h.is_multiple_of(2) && h <= 4096 {
+            let pipeline =
+                ctx.pipeline("add_rmsnorm_bf16_vec2", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[x.binding(), b.binding(), w.binding(), out.binding()],
+                &[&u32_bytes(h), &eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
+            );
+        }
     }
     let pipeline = ctx.pipeline("add_rmsnorm_bf16_any", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -125,6 +139,23 @@ pub fn rmsnorm_bf16(
                 groups: (m.div_ceil(4), 1, 1),
                 threadgroup: (128, 1, 1),
             },
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if m > 0
+        && h > 0
+        && h.is_multiple_of(2)
+        && h <= 8192
+        && x.binding().1.is_multiple_of(4)
+        && w.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        let pipeline = ctx.pipeline("rmsnorm_bf16_vec2", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[x.binding(), w.binding(), out.binding()],
+            &[&u32_bytes(h), &eps.to_ne_bytes(), &w_bias.to_ne_bytes()],
+            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (TG, 1, 1) },
         );
     }
     let pipeline = ctx.pipeline("rmsnorm_bf16", SOURCE, MslVersion::V3_1)?;

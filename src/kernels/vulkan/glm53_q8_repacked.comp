@@ -478,12 +478,14 @@ void main() {
 
 // ===========================================================================
 // 3. Zero-SMEM, zero-barrier BF16-activation prefill GEMM over repacked Q8_0
-//    (128 M x 64 N, 4 subgroups; fastest for short prompts M <= 64 or K % 64 != 0)
+//    (64 M x 64 N, 4 subgroups x 16 rows, 4 MatC accumulators per subgroup:
+//     0:0 spills, 175 GPRs, 576 threads; fastest for short prompts M <= 64
+//     or K % 64 != 0, activating all 4 subgroups at M <= 64).
 // ===========================================================================
 // Buffers: 0 X (BF16 [M, ldx]), 1 W (repacked Q8_0NaxTile16x32), 2 Y (F32 [M, ldy]).
 // Params:  3 M, 4 N, 5 K (multiple of 32), 6 n_blocks (= K/32), 7 ldx, 8 ldy,
 //          9 x_batch, 10 w_batch_tiles, 11 y_batch.
-// Grid:    (ceil(N / 64), ceil(M / 128), batches), threadgroup (128, 1, 1).
+// Grid:    (ceil(N / 64), ceil(M / 64), batches), threadgroup (128, 1, 1).
 #if defined(KERNEL_glm53_gemm_q8_0_repacked_bx4)
 #define RQ8_BF16_HALF(mb, wx, wy)                                                                              \
     {                                                                                                          \
@@ -530,12 +532,12 @@ void main() {
         tile_x = strip * SW + (rem - tile_y * strip_w);
     }
 
-    const uint m0 = tile_y * 128u;
+    const uint m0 = tile_y * 64u;
     const uint n0 = tile_x * 64u;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint rows = min(128u, M - m0);
-    const uint row0 = 32u * sg;
+    const uint rows = min(64u, M - m0);
+    const uint row0 = 16u * sg;
     if (row0 >= rows) return;
 
     const uint lane_row = mat_lane_row();
@@ -544,10 +546,9 @@ void main() {
     const uint odd16 = 16u * mat_a_odd();
     const uint d_lane = lane_col >> 2u;
 
-    uint xi[4];
-    [[unroll]] for (uint h = 0u; h < 4u; h++) {
-        xi[h] = (m0 + min(row0 + 16u * (h >> 1u) + lane_row + (h & 1u), rows - 1u))
-              * (ldx >> 3u) + a_half;
+    uint xi[2];
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        xi[h] = (m0 + min(row0 + lane_row + h, rows - 1u)) * (ldx >> 3u) + a_half;
     }
 
     const uint n_tiles = (N + 15u) >> 4u;
@@ -560,32 +561,20 @@ void main() {
         wbase[c] = min((n0 >> 4u) + c, n_tiles - 1u) * n_blocks * 34u;
     }
 
-    MatC acc[2][4];
-    [[unroll]] for (uint i = 0u; i < 2u; i++) {
-        [[unroll]] for (uint c = 0u; c < 4u; c++) acc[i][c] = MatC(0.0);
-    }
+    MatC acc[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) acc[c] = MatC(0.0);
 
     for (uint blk = 0u; blk < n_blocks; blk++) {
         const uint at0 = blk * 4u;
         const uint at1 = at0 + 2u;
-        MatA ma0[2], ma1[2];
-        // One row pair at a time: only its two X vectors are live while
-        // its MatA is built, instead of all eight vectors at once.
+        MatA ma0, ma1;
         {
             const uvec4 v00 = xa.v[xi[0] + at0], v01 = xa.v[xi[1] + at0];
-            MAT_A_OF_ROWS(ma0[0], v00, v01, odd16)
-        }
-        {
-            const uvec4 v02 = xa.v[xi[2] + at0], v03 = xa.v[xi[3] + at0];
-            MAT_A_OF_ROWS(ma0[1], v02, v03, odd16)
+            MAT_A_OF_ROWS(ma0, v00, v01, odd16)
         }
         {
             const uvec4 v10 = xa.v[xi[0] + at1], v11 = xa.v[xi[1] + at1];
-            MAT_A_OF_ROWS(ma1[0], v10, v11, odd16)
-        }
-        {
-            const uvec4 v12 = xa.v[xi[2] + at1], v13 = xa.v[xi[3] + at1];
-            MAT_A_OF_ROWS(ma1[1], v12, v13, odd16)
+            MAT_A_OF_ROWS(ma1, v10, v11, odd16)
         }
         const uint boff_u4 = blk * 34u;
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
@@ -597,32 +586,28 @@ void main() {
             RQ8_BF16_HALF(mb1, q.z, q.w)
             const vec2 d01 = unpackHalf2x16(dh.x);
             const vec2 d23 = unpackHalf2x16(dh.y);
-            [[unroll]] for (uint i = 0u; i < 2u; i++) {
-                MatC b = coopMatMulAdd(ma0[i], mb0, MatC(0.0));
-                b = coopMatMulAdd(ma1[i], mb1, b);
-                acc[i][c][0] = fma(d01.x, b[0], acc[i][c][0]);
-                acc[i][c][1] = fma(d01.y, b[1], acc[i][c][1]);
-                acc[i][c][2] = fma(d23.x, b[2], acc[i][c][2]);
-                acc[i][c][3] = fma(d23.y, b[3], acc[i][c][3]);
-                acc[i][c][4] = fma(d01.x, b[4], acc[i][c][4]);
-                acc[i][c][5] = fma(d01.y, b[5], acc[i][c][5]);
-                acc[i][c][6] = fma(d23.x, b[6], acc[i][c][6]);
-                acc[i][c][7] = fma(d23.y, b[7], acc[i][c][7]);
-            }
+            MatC b = coopMatMulAdd(ma0, mb0, MatC(0.0));
+            b = coopMatMulAdd(ma1, mb1, b);
+            acc[c][0] = fma(d01.x, b[0], acc[c][0]);
+            acc[c][1] = fma(d01.y, b[1], acc[c][1]);
+            acc[c][2] = fma(d23.x, b[2], acc[c][2]);
+            acc[c][3] = fma(d23.y, b[3], acc[c][3]);
+            acc[c][4] = fma(d01.x, b[4], acc[c][4]);
+            acc[c][5] = fma(d01.y, b[5], acc[c][5]);
+            acc[c][6] = fma(d23.x, b[6], acc[c][6]);
+            acc[c][7] = fma(d23.y, b[7], acc[c][7]);
         }
     }
 
     const uint col = n0 + lane_col;
-    [[unroll]] for (uint i = 0u; i < 2u; i++) {
-        [[unroll]] for (uint h = 0u; h < 2u; h++) {
-            const uint r = row0 + 16u * i + lane_row + h;
-            if (r < rows) {
-                const uint64_t y = Y + 4ul * uint64_t(m0 + r) * uint64_t(ldy);
-                [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                        if (col + 16u * c + j < N) {
-                            F32(y).v[col + 16u * c + j] = acc[i][c][4u * h + j];
-                        }
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint r = row0 + lane_row + h;
+        if (r < rows) {
+            const uint64_t y = Y + 4ul * uint64_t(m0 + r) * uint64_t(ldy);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (col + 16u * c + j < N) {
+                        F32(y).v[col + 16u * c + j] = acc[c][4u * h + j];
                     }
                 }
             }

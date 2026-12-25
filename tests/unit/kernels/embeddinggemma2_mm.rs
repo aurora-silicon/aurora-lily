@@ -1308,3 +1308,121 @@ fn audio_fused_ffn_up_silu_and_conv_pw1_glu_bf16_match_unfused() {
         );
     }
 }
+
+/// Interleaved A/B timing for the BF16 `_m64` audio FFN-up+SiLU and vision
+/// QKV+2D-RoPE kernels. Compare two full binaries (base vs candidate) because
+/// the Rust threadgroup size changes from 64 to 128. Prints median/best ms and
+/// an FNV-1a output hash for bit-exact verification.
+#[test]
+#[ignore = "timing only"]
+fn eg2_mm_bf16_m64_ab_timing() {
+    use crate::gguf::GgmlType;
+    use crate::kernels::glm53::QWeight;
+
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xE62B_2026);
+    let fnv = |v: &[f32]| {
+        v.iter().fold(0xcbf2_9ce4_8422_2325u64, |a, x| {
+            (a ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+
+    // 1. Audio fused ffn_up + clamp(silu(clamp)) at Conformer width (K=1024, N=4096).
+    {
+        let (k, n) = (1024usize, 4096usize);
+        let w_f32 = f32s(&mut rng, n * k, -0.1, 0.1);
+        let w_bf: Vec<bf16> = w_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+        let w_up = QWeight::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&w_bf),
+            GgmlType::Bf16,
+            k,
+            n,
+        )
+        .unwrap();
+        for (m, calls) in [(256usize, 16usize), (512, 8)] {
+            let x_bf = bf16_tensor(&ctx, &f32s(&mut rng, m * k, -1.0, 1.0), &[m, k]);
+            let y_bf = Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+            let mut ms = Vec::new();
+            for rep in 0..32 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..calls {
+                    audio_ffn_up_silu_bf16(
+                        &ctx, &pass, &x_bf, &w_up, &y_bf, m, -3.5, 4.0, -0.25, 2.5,
+                    )
+                    .unwrap();
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                if rep >= 6 {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+                }
+            }
+            ms.sort_by(f64::total_cmp);
+            let hash = fnv(&y_bf.to_f32().unwrap());
+            eprintln!(
+                "AB eg2_aud_ffn_bf16 m={m} median {:.4} best {:.4} ms hash {hash:016x}",
+                ms[ms.len() / 2],
+                ms[0]
+            );
+        }
+    }
+
+    // 2. Vision fused QKV + RMSNorm + 2D RoPE at EmbeddingGemma 2 Vision width (12x64 = 768).
+    {
+        let (n_head, d) = (12usize, 64usize);
+        let h = n_head * d;
+        let inv_freq: Vec<f32> =
+            (0..16).map(|i| 1.0 / 100.0f32.powf((2 * i) as f32 / 32.0)).collect();
+        let invf_t = Tensor::from_f32(&ctx, &inv_freq, &[16]).unwrap();
+        let qn_t = Tensor::from_f32(&ctx, &f32s(&mut rng, d, 0.5, 1.5), &[d]).unwrap();
+        let kn_t = Tensor::from_f32(&ctx, &f32s(&mut rng, d, 0.5, 1.5), &[d]).unwrap();
+        let mk_w = |rng: &mut StdRng| {
+            let v: Vec<bf16> =
+                f32s(rng, h * h, -0.15, 0.15).into_iter().map(bf16::from_f32).collect();
+            QWeight::from_bytes(&ctx, bytemuck::cast_slice(&v), GgmlType::Bf16, h, h)
+                .unwrap()
+        };
+        let w_q = mk_w(&mut rng);
+        let w_k = mk_w(&mut rng);
+        let w_v = mk_w(&mut rng);
+        for (m, calls) in [(280usize, 16usize), (1120, 4)] {
+            let x_bf = bf16_tensor(&ctx, &f32s(&mut rng, m * h, -0.5, 0.5), &[m, h]);
+            let pos_x: Vec<u32> = (0..m).map(|i| (i % 28) as u32).collect();
+            let pos_y: Vec<u32> = (0..m).map(|i| (i / 28) as u32).collect();
+            let px_t = u32_tensor(&ctx, &pos_x);
+            let py_t = u32_tensor(&ctx, &pos_y);
+            let q_out = Tensor::zeros(&ctx, &[m * h], DType::F16).unwrap();
+            let k_out = Tensor::zeros(&ctx, &[m * h], DType::F16).unwrap();
+            let v_out = Tensor::zeros(&ctx, &[m * h], DType::F16).unwrap();
+            let mut ms = Vec::new();
+            for rep in 0..32 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..calls {
+                    vision_qkv_rope2d_bf16(
+                        &ctx, &pass, &x_bf, &w_q, &w_k, &w_v, &qn_t, &kn_t, &invf_t,
+                        &px_t, &py_t, &q_out, &k_out, &v_out, n_head, m, 1e-6,
+                    )
+                    .unwrap();
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                if rep >= 6 {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+                }
+            }
+            ms.sort_by(f64::total_cmp);
+            let hash = fnv(&q_out.to_f32().unwrap())
+                ^ fnv(&k_out.to_f32().unwrap()).rotate_left(17)
+                ^ fnv(&v_out.to_f32().unwrap()).rotate_left(33);
+            eprintln!(
+                "AB eg2_vis_qkv_bf16 m={m} median {:.4} best {:.4} ms hash {hash:016x}",
+                ms[ms.len() / 2],
+                ms[0]
+            );
+        }
+    }
+}

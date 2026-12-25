@@ -1108,6 +1108,50 @@ fn moe_down_partial_rows_match_cpu() {
     }
 }
 
+/// Q8_0 `moe_down` tail iterations where `0 < (used * (F / 32)) % 32 < used`:
+/// `subgroupShuffle(my_e, s)` must remain uniform across all 32 lanes so tail
+/// lanes never read from inactive lanes.
+#[test]
+fn moe_down_q8_0_tail_shuffle_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(35);
+    const UNWRITTEN: f32 = 1234.5;
+    for &(ff, ne, used, hid) in &[(128usize, 12usize, 9usize, 37usize), (192, 10, 6, 41)] {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, ne * hid * ff);
+        let dn = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, ff, ne * hid).unwrap();
+        let dnw = decode(GgmlType::Q8_0, &raw);
+        let m = 2usize;
+        let mid = f32s(&mut rng, m * used * ff, -1.0, 1.0);
+        let sel: Vec<u32> = (0..m * used)
+            .map(|k| ((3 * (k / used) + k % used) % ne) as u32)
+            .collect();
+        let wts = f32s(&mut rng, m * used, 0.1, 0.5);
+        let out = tensor(&ctx, &vec![UNWRITTEN; m * hid + 64]);
+        let tmid = tensor(&ctx, &mid);
+        let tsel = u32s(&ctx, &sel);
+        let twts = tensor(&ctx, &wts);
+        run(&ctx, |p| {
+            moe_down(&ctx, p, &dn, hid, &tmid, &tsel, &twts, &out, m, used).unwrap()
+        });
+        let mut want = vec![UNWRITTEN; m * hid + 64];
+        for i in 0..m {
+            for r in 0..hid {
+                want[i * hid + r] = (0..used)
+                    .map(|s| {
+                        let (k, e) = (i * used + s, sel[i * used + s] as usize);
+                        wts[k]
+                            * dot(
+                                &dnw[(e * hid + r) * ff..][..ff],
+                                &mid[k * ff..][..ff],
+                            )
+                    })
+                    .sum();
+            }
+        }
+        assert_close(&out.to_f32().unwrap(), &want, 1e-4, 1e-4);
+    }
+}
+
 /// The grouped experts of a prompt run against a CPU reference that rounds
 /// as the kernels do: weights to bfloat to nearest with ties away from zero,
 /// the input and the weighted GeGLU output to nearest even, f32 sums. Each
@@ -1127,11 +1171,21 @@ fn moe_grouped_matches_a_bf16_reference() {
     let (hid, ff, ne, used, m) = (512, 128, 12, 8, 140);
     let bf = |v: f32| half::bf16::from_f32(v).to_f32();
     let bfw = bf;
+    let i8_moe = cfg!(target_os = "linux")
+        && crate::kernels::moe_dispatch::int8_moe_gguf_enabled(
+            crate::kernels::linear::GpuCaps::from_ctx(&ctx),
+        );
     for (gt, dt) in [
         (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
         (GgmlType::Iq2S, GgmlType::Iq4Nl),
         (GgmlType::Q5K, GgmlType::Q8_0),
     ] {
+        // On matrix16_int8 Linux GPUs with INT8 MoE enabled, Q5_K/Q8_0 routes
+        // through the INT8 NAX kernel (verified by `moe_grouped_i8_matches_cpu_splash`)
+        // rather than the BF16 path.
+        if i8_moe && (moe_i8_takes(gt, hid) || moe_i8_takes(dt, ff)) {
+            continue;
+        }
         let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
         let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
         let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).unwrap();
@@ -3282,5 +3336,382 @@ fn moe_down_iq4_nl_xh_multirow_timing() {
             us[0] / us[2],
             gbs[2],
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod i8_nax_tests {
+    use super::*;
+
+    const I8A_MIN_AMAX: f32 = f32::from_bits(0x0d80_0000);
+
+    fn splash_quant_group32(src: &[f32]) -> ([i8; 32], f32, f32) {
+        assert_eq!(src.len(), 32);
+        if src.iter().any(|v| !v.is_finite()) {
+            return ([0i8; 32], f32::NAN, f32::NAN);
+        }
+        let amax = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        if amax <= I8A_MIN_AMAX || amax.is_nan() {
+            return ([0i8; 32], 0.0, 0.0);
+        }
+        let sx = amax / 127.0;
+        let inv = 127.0 / amax;
+        let mut codes = [0i8; 32];
+        let mut qsum = 0i32;
+        for i in 0..32 {
+            let q = (src[i] * inv).clamp(-127.0, 127.0).round_ties_even() as i32;
+            codes[i] = q as i8;
+            qsum += q;
+        }
+        (codes, sx, qsum as f32)
+    }
+
+    fn splash_dequant_row(row: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(row.len());
+        for g in row.chunks_exact(32) {
+            let (q, sx, _) = splash_quant_group32(g);
+            for c in q {
+                out.push(sx * c as f32);
+            }
+        }
+        out
+    }
+
+    fn unpack_mat_i8_g32(
+        raw: &[u8],
+        m: usize,
+        k: usize,
+    ) -> (Vec<i8>, Vec<(f32, f32)>) {
+        let k32 = k / 32;
+        let mut codes = vec![0i8; m * k];
+        let mut meta = vec![(0.0f32, 0.0f32); m * k32];
+        let meta_base = m * k;
+        for row in 0..m {
+            for g in 0..k32 {
+                let g_base = row * k + g * 32;
+                // Reconstruct 32 contiguous codes from `i8a_quant_group_g32_x4`
+                // layout: 4 uvec2 pairs at pair_idx = 0,1,2,3.
+                for pair_idx in 0..4usize {
+                    let odd = pair_idx >> 1;
+                    let half = pair_idx & 1;
+                    let off = g_base + pair_idx * 8;
+                    for kh in 0..2usize {
+                        let word = u32::from_le_bytes(
+                            raw[off + kh * 4..off + kh * 4 + 4].try_into().unwrap(),
+                        );
+                        for j in 0..4usize {
+                            let c = (word >> (8 * j)) as i8;
+                            let idx = kh * 16 + half * 8 + odd + 2 * j;
+                            codes[row * k + g * 32 + idx] = c;
+                        }
+                    }
+                }
+                let m_off = meta_base + (row * k32 + g) * 8;
+                let sx = f32::from_le_bytes(raw[m_off..m_off + 4].try_into().unwrap());
+                let qs = f32::from_le_bytes(raw[m_off + 4..m_off + 8].try_into().unwrap());
+                meta[row * k32 + g] = (sx, qs);
+            }
+        }
+        (codes, meta)
+    }
+
+    #[test]
+    fn moe_i8_takes_matches_block_constraints() {
+        assert!(!moe_i8_takes(GgmlType::Q4K, 704));
+        assert!(!moe_i8_takes(GgmlType::Q5K, 704));
+        assert!(!moe_i8_takes(GgmlType::Q6K, 704));
+        assert!(moe_i8_takes(GgmlType::Q8_0, 704));
+        assert!(moe_i8_takes(GgmlType::Q4K, 2816));
+        assert!(moe_i8_takes(GgmlType::Q5K, 2816));
+        assert!(moe_i8_takes(GgmlType::Q6K, 2816));
+        assert!(moe_i8_takes(GgmlType::Q8_0, 2816));
+        assert!(!moe_i8_takes(GgmlType::Iq4Nl, 2816));
+        assert!(!moe_i8_takes(GgmlType::Iq2Xxs, 2816));
+    }
+
+    #[test]
+    fn i8_kquant_dense_matches_cpu_splash() {
+        let ctx = ctx();
+        if !ctx.matrix16_int8() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x55AA_1234);
+        for &(m, k, n) in &[(16, 256, 64), (17, 512, 73), (64, 256, 128), (73, 512, 100)]
+        {
+            let mut x = f32s(&mut rng, m * k, -1.5, 1.5);
+            // Exercise near-zero zeroing (amax <= 2^-100) and NaN propagation.
+            if m >= 16 && k >= 256 {
+                for c in 0..32 {
+                    x[k + 32 + c] = 1e-35;
+                }
+                x[2 * k + 5] = f32::NAN;
+                x[3 * k + 7] = f32::INFINITY;
+            }
+            let tx = tensor(&ctx, &x);
+            let scratch_len =
+                crate::kernels::glm53::i8_kquant_scratch_bytes(m, k).unwrap();
+            let scratch = Tensor::zeros(&ctx, &[scratch_len], DType::I8).unwrap();
+
+            let tys = [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K];
+            let mut raws = Vec::new();
+            let mut weights = Vec::new();
+            let mut outs = Vec::new();
+            let mut wants = Vec::new();
+            for (ti, &ty) in tys.iter().enumerate() {
+                let raw = random_blocks(&mut rng, ty, n * k);
+                // Shift weight buffer by 4 bytes on alternating cases to test
+                // non-zero view offsets (`Tensor::view` enforces 4-byte offset
+                // alignment; odd Q6_K/Q8_0 rows still hit 2-byte-aligned reads).
+                let pad = if ti == 1 { 4usize } else { 0usize };
+                let mut padded = vec![0xA5u8; pad];
+                padded.extend_from_slice(&raw);
+                let buf =
+                    Tensor::from_bytes(&ctx, &padded, &[padded.len()], DType::I8).unwrap();
+                let view = buf.view(pad, &[raw.len()]).unwrap();
+                let w = QWeight::new(view, ty, k, n).unwrap();
+                let w_f32 = decode(ty, &raw);
+                let mut want = vec![0.0f32; m * n];
+                for r in 0..m {
+                    let xq = splash_dequant_row(&x[r * k..(r + 1) * k]);
+                    for c in 0..n {
+                        want[r * n + c] = dot(&xq, &w_f32[c * k..(c + 1) * k]);
+                    }
+                }
+                raws.push(buf);
+                weights.push(w);
+                outs.push(zeros(&ctx, m * n));
+                wants.push(want);
+            }
+            let sets: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&outs).collect();
+            let policy = crate::kernels::projection::ProjectionRows {
+                len: m,
+                gemv_limit: 8,
+            };
+            assert!(policy.can_use_i8_kquant_raw(&ctx, &sets, &tx, &scratch));
+            run(&ctx, |p| {
+                policy
+                    .project_with_scratch(
+                        &ctx,
+                        p,
+                        &scratch,
+                        &tx,
+                        &sets,
+                        crate::kernels::glm53::GemvMode::Standard,
+                    )
+                    .unwrap();
+            });
+            for (ti, &ty) in tys.iter().enumerate() {
+                let got = outs[ti].to_f32().unwrap();
+                let want = &wants[ti];
+                for r in 0..m {
+                    for c in 0..n {
+                        let g = got[r * n + c];
+                        let wv = want[r * n + c];
+                        if r == 2 || r == 3 {
+                            assert!(
+                                g.is_nan(),
+                                "{ty:?} m={m} k={k} n={n} row={r} col={c}: expected NaN, got {g}"
+                            );
+                        } else {
+                            let tol = 2e-3 + 2e-3 * wv.abs();
+                            assert!(
+                                (g - wv).abs() <= tol,
+                                "{ty:?} m={m} k={k} n={n} row={r} col={c}: got {g} want {wv}"
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = raws;
+        }
+    }
+
+    #[test]
+    fn moe_i8_quant_and_geglu_match_cpu_splash() {
+        let ctx = ctx();
+        if !ctx.matrix16_int8() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0xCAFE_0102);
+        let (m, k) = (9, 128);
+        let mut x = f32s(&mut rng, m * k, -2.0, 2.0);
+        for c in 0..32 {
+            x[k + 32 + c] = 1e-35;
+        }
+        x[2 * k + 11] = f32::NAN;
+        let tx = tensor(&ctx, &x);
+        let out_bytes = m * k + m * (k / 32) * 8;
+        let out_i8 = Tensor::zeros(&ctx, &[out_bytes], DType::I8).unwrap();
+        run(&ctx, |p| {
+            quant_f32_to_i8_g32_moe_qs(&ctx, p, &tx, &out_i8, m, k).unwrap();
+        });
+        let (codes, meta) = unpack_mat_i8_g32(out_i8.raw_bytes(), m, k);
+        for row in 0..m {
+            for g in 0..(k / 32) {
+                let (wq, wsx, wqs) =
+                    splash_quant_group32(&x[row * k + g * 32..row * k + (g + 1) * 32]);
+                let (gsx, gqs) = meta[row * (k / 32) + g];
+                if wsx.is_nan() {
+                    assert!(gsx.is_nan() && gqs.is_nan(), "row {row} g {g}");
+                } else {
+                    assert_eq!(gsx.to_bits(), wsx.to_bits(), "sx row {row} g {g}");
+                    assert_eq!(gqs.to_bits(), wqs.to_bits(), "qs row {row} g {g}");
+                    assert_eq!(
+                        &codes[row * k + g * 32..row * k + (g + 1) * 32],
+                        &wq[..],
+                        "codes row {row} g {g}"
+                    );
+                }
+            }
+        }
+
+        // Fused GeGLU -> MAT_I8_G32
+        let (pairs, ff) = (7, 128);
+        let mut gu = f32s(&mut rng, pairs * 2 * ff, -3.0, 3.0);
+        gu[3 * 2 * ff + 9] = f32::NAN;
+        let wts = f32s(&mut rng, pairs, 0.05, 0.9);
+        let tgu = tensor(&ctx, &gu);
+        let tw = tensor(&ctx, &wts);
+        let mid_i8 =
+            Tensor::zeros(&ctx, &[pairs * ff + pairs * (ff / 32) * 8], DType::I8)
+                .unwrap();
+        run(&ctx, |p| {
+            moe_geglu_to_i8_g32(&ctx, p, &tgu, &tw, &mid_i8, ff, pairs).unwrap();
+        });
+        let (mcodes, mmeta) = unpack_mat_i8_g32(mid_i8.raw_bytes(), pairs, ff);
+        for p in 0..pairs {
+            let mut ref_mid = vec![0.0f32; ff];
+            for j in 0..ff {
+                let g = gu[p * 2 * ff + j];
+                let u = gu[p * 2 * ff + ff + j];
+                ref_mid[j] = wts[p] * (gelu(g) * u);
+            }
+            for g in 0..(ff / 32) {
+                let (wq, wsx, wqs) =
+                    splash_quant_group32(&ref_mid[g * 32..(g + 1) * 32]);
+                let (gsx, gqs) = mmeta[p * (ff / 32) + g];
+                if wsx.is_nan() {
+                    assert!(gsx.is_nan() && gqs.is_nan(), "pair {p} g {g}");
+                } else {
+                    assert!(
+                        (gsx - wsx).abs() <= 1e-6 + 1e-5 * wsx.abs(),
+                        "geglu sx p={p} g={g}: {gsx} vs {wsx}"
+                    );
+                    assert_eq!(gqs.to_bits(), wqs.to_bits(), "geglu qs p={p} g={g}");
+                    assert_eq!(
+                        &mcodes[p * ff + g * 32..p * ff + (g + 1) * 32],
+                        &wq[..],
+                        "geglu codes p={p} g={g}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_grouped_i8_matches_cpu_splash() {
+        let ctx = ctx();
+        if !ctx.matrix16_int8() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0xB00B_5678);
+        for &(gt, dt, hid, ff, ne, used, m) in &[
+            (GgmlType::Q5K, GgmlType::Q8_0, 256, 64, 6, 4, 17),
+            (GgmlType::Q5K, GgmlType::Q8_0, 512, 128, 12, 8, 140),
+            (GgmlType::Q5K, GgmlType::Q8_0, 512, 704, 4, 2, 18),
+            (GgmlType::Q4K, GgmlType::Q6K, 256, 256, 6, 4, 19),
+            (GgmlType::Q6K, GgmlType::Q5K, 256, 256, 6, 4, 16),
+            (GgmlType::Q5K, GgmlType::Iq4Nl, 256, 64, 6, 4, 17),
+        ] {
+            let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
+            let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
+            let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).unwrap();
+            let dn = QWeight::from_bytes(&ctx, &dn_raw, dt, ff, ne * hid).unwrap();
+            let guw = decode(gt, &gu_raw);
+            let dnw = decode(dt, &dn_raw);
+            let x = f32s(&mut rng, m * hid, -1.0, 1.0);
+            let sel: Vec<u32> = (0..m * used)
+                .map(|i| ((i / used * 3 + (i % used) * 2) % ne) as u32)
+                .collect();
+            let wts = f32s(&mut rng, m * used, 0.1, 0.5);
+            let tx = tensor(&ctx, &x);
+            let ts = u32s(&ctx, &sel);
+            let tw = tensor(&ctx, &wts);
+            let out = zeros(&ctx, m * hid);
+            let sc = MoeGroupScratch::new(&ctx, m, used, ne, ff, hid).unwrap();
+            run(&ctx, |p| {
+                moe_grouped(
+                    &ctx, p, &gu, &dn, ff, &tx, &ts, &tw, &out, &sc, m, used, ne,
+                )
+                .unwrap();
+            });
+            let dn_uses_i8 = moe_i8_takes(dt, ff);
+            let mut want = vec![0.0f32; m * hid];
+            // Bound for borderline `±1` int8 code flips in `moe_geglu_to_i8_g32`
+            // caused by F32 summation-order / tanh differences in `gate_up`
+            // crossing a `.5` rounding tie.
+            let mut step_bound = vec![0.0f32; m * hid];
+            for i in 0..m {
+                let xq = splash_dequant_row(&x[i * hid..(i + 1) * hid]);
+                for s in 0..used {
+                    let e = sel[i * used + s] as usize;
+                    let w = wts[i * used + s];
+                    let mut mid = vec![0.0f32; ff];
+                    for r in 0..ff {
+                        let g = dot(&guw[(e * 2 * ff + r) * hid..][..hid], &xq);
+                        let u = dot(&guw[(e * 2 * ff + ff + r) * hid..][..hid], &xq);
+                        mid[r] = w * (gelu(g) * u);
+                    }
+                    let (mid_q, mid_sx) = if dn_uses_i8 {
+                        let mut q = Vec::with_capacity(ff);
+                        let mut sxs = Vec::with_capacity(ff / 32);
+                        for g in mid.chunks_exact(32) {
+                            let (codes, sx, _) = splash_quant_group32(g);
+                            sxs.push(sx);
+                            for c in codes {
+                                q.push(sx * c as f32);
+                            }
+                        }
+                        (q, sxs)
+                    } else {
+                        (
+                            mid.into_iter()
+                                .map(|v| half::bf16::from_f32(v).to_f32())
+                                .collect(),
+                            Vec::new(),
+                        )
+                    };
+                    for r in 0..hid {
+                        let d_row = &dnw[(e * hid + r) * ff..][..ff];
+                        if dn_uses_i8 {
+                            want[i * hid + r] += dot(d_row, &mid_q);
+                            let max_step = d_row
+                                .iter()
+                                .enumerate()
+                                .map(|(j, &dv)| dv.abs() * mid_sx[j / 32])
+                                .fold(0.0f32, f32::max);
+                            step_bound[i * hid + r] += max_step;
+                        } else {
+                            // Non-INT8 down (`glm53_gemm_moe_*`) rounds weights
+                            // to BF16 in `GM_STORE_TILE2` before MMA.
+                            let d_bf16: Vec<f32> = d_row
+                                .iter()
+                                .map(|&v| half::bf16::from_f32(v).to_f32())
+                                .collect();
+                            want[i * hid + r] += dot(&d_bf16, &mid_q);
+                        }
+                    }
+                }
+            }
+            let got = out.to_f32().unwrap();
+            let base_tol = if dn_uses_i8 { 5e-3 } else { 2e-2 };
+            for (idx, (&a, &e)) in got.iter().zip(&want).enumerate() {
+                let tol = base_tol + base_tol * e.abs() + step_bound[idx];
+                assert!(
+                    (a - e).abs() <= tol,
+                    "{gt:?}/{dt:?} m={m} ff={ff} mismatch at {idx}: actual={a} expected={e} (tol {tol})"
+                );
+            }
+        }
     }
 }

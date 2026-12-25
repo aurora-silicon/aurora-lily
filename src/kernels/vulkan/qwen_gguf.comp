@@ -10,7 +10,13 @@
 #define LILY_BF16_BITS
 #if defined(KERNEL_qg_moe_down2_q4_k) || defined(KERNEL_qg_moe_down2_q5_k) || \
     defined(KERNEL_qg_moe_gate_up2_q4_k) || defined(KERNEL_qg_moe_gate_up2_q5_k) || \
-    defined(KERNEL_qg_moe_gate_up2_iq4_xs)
+    defined(KERNEL_qg_moe_gate_up2_iq4_xs) || \
+    defined(KERNEL_qg_moe_down3_q2_k) || \
+    defined(KERNEL_qg_moe_gate_up2_iq2_xxs) || \
+    defined(KERNEL_qg_hc_read_down_f16) || defined(KERNEL_qg_hc_read_down_f16_m2) || \
+    defined(KERNEL_qg_hc_read_down_f16_m3) || defined(KERNEL_qg_hc_read_down_f16_m4) || \
+    defined(KERNEL_qg_hc_read_up_mix_f16) || defined(KERNEL_qg_hc_read_up_mix_f16_m2) || \
+    defined(KERNEL_qg_hc_read_up_mix_f16_m3) || defined(KERNEL_qg_hc_read_up_mix_f16_m4)
 #define LILY_PRECISE_ISOLATED
 #endif
 
@@ -53,12 +59,68 @@
 #define GLM53_INKLING_TYPES
 #endif
 
-#if !defined(KERNEL_qg_moe_gate_up_iq2_xxs) && !defined(KERNEL_qg_moe_gate_up2_iq2_xxs)
+#if !defined(KERNEL_qg_moe_gate_up_iq2_xxs)
 #define GLM53_NO_IQ2_XXS_DOT
 #endif
 
 #include "common.glsl"
 #include "glm53_quant.glsl"
+
+// Parameter-only precise helpers (contained under LILY_PRECISE_ISOLATED) so
+// glslang does not propagate NoContraction back through buffer references.
+#if defined(KERNEL_qg_moe_down3_q2_k) || defined(KERNEL_qg_moe_gate_up2_iq2_xxs) || \
+    defined(KERNEL_qg_hc_read_down_f16) || defined(KERNEL_qg_hc_read_down_f16_m2) || \
+    defined(KERNEL_qg_hc_read_down_f16_m3) || defined(KERNEL_qg_hc_read_down_f16_m4) || \
+    defined(KERNEL_qg_hc_read_up_mix_f16) || defined(KERNEL_qg_hc_read_up_mix_f16_m2) || \
+    defined(KERNEL_qg_hc_read_up_mix_f16_m3) || defined(KERNEL_qg_hc_read_up_mix_f16_m4)
+float qg_padd(float a, float b) { precise float r = a + b; return r; }
+float qg_pmul(float a, float b) { precise float r = a * b; return r; }
+float qg_sigmoid(float x) { precise float r = 1.0 / (1.0 + exp(-x)); return r; }
+float qg_silu(float x) { precise float r = x / (1.0 + exp(-x)); return r; }
+float qg_scaled_silu(float x, float scale) {
+    precise float d = x * scale;
+    precise float r = d / (1.0 + exp(-d));
+    return r;
+}
+float qg_p_sum4(vec4 v) { return (v.x + v.y) + (v.z + v.w); }
+#endif
+
+#if defined(KERNEL_qg_moe_gate_up2_iq2_xxs)
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgU16x4 { u16vec4 v[]; };
+shared uvec4 qg_gu2_iq2_grid[256];
+
+float qg_iq2_xxs_finish(float d, uint aux1, float s) {
+    precise float k = 0.125 * d * float(2u * (aux1 >> 28u) + 1u);
+    precise float r = k * s;
+    return r;
+}
+
+// IQ2_XXS task t dot using shared grid LUT, ALU signs (GLM53_SIGN_ALU formula,
+// bit-identical to glm53_iq2xxs_signs_h), QgU16x4 8-byte weight loads, and
+// parameter-only precise scale/product so the inner loop keeps full FMAs.
+float qg_dot_iq2_xxs_smem(uint64_t row, uint t, in vec4 xv[8]) {
+    const uint bw = (t >> 3u) * 33u;
+    const uint qw = bw + 1u + 4u * (t & 7u);
+    const float d = glm53_h2f(uint(U16(row).v[bw]));
+    const u16vec4 aux = QgU16x4(row + 2u * uint64_t(qw)).v[0];
+    const uint aux0 = pack32(aux.xy);
+    const uint aux1 = pack32(aux.zw);
+    vec4 s_v = vec4(0.0);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint gi = (aux0 >> (8u * l)) & 0xffu;
+        const uint si = (aux1 >> (7u * l)) & 127u;
+        const uint q = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+        const uvec4 sg = (uvec4(q) << uvec4(15u, 14u, 13u, 12u)) & 0x80008000u;
+        const uvec4 g = qg_gu2_iq2_grid[gi] ^ sg;
+        const vec4 a = xv[2u * l], b = xv[2u * l + 1u];
+        const vec2 p0 = unpackHalf2x16(g.x), p1 = unpackHalf2x16(g.y);
+        const vec2 p2 = unpackHalf2x16(g.z), p3 = unpackHalf2x16(g.w);
+        s_v = fma(vec4(p0.x, p1.x, p2.x, p3.x), a, s_v);
+        s_v = fma(vec4(p0.y, p1.y, p2.y, p3.y), b, s_v);
+    }
+    return qg_iq2_xxs_finish(d, aux1, qg_p_sum4(s_v));
+}
+#endif
 
 #if defined(KERNEL_qg_moe_gate_up_iq4_xs) || defined(KERNEL_qg_moe_gate_up2_iq4_xs) || \
     defined(KERNEL_qg_moe_down_iq4_xs) || defined(KERNEL_qg_moe_down2_iq4_xs) || \
@@ -883,6 +945,10 @@ void main() {
 void main() {
 #ifdef QG_USE_IQ4_LUT
     qg_init_iq4_lut();
+#elif defined(KERNEL_qg_moe_gate_up2_iq2_xxs)
+    qg_gu2_iq2_grid[gl_LocalInvocationIndex] =
+        RO_U32x4(lily_iq_luts() + GLM53_LUT_IQ2XXS_GRID_H).v[gl_LocalInvocationIndex];
+    barrier();
 #endif
     const uint K = arg_u32(5);
     const uint F = arg_u32(6);
@@ -932,8 +998,8 @@ void main() {
         vec4 xv[8];
         qg_load_x(X, t, xv);
 #ifdef QG_GU2_DOT_IQ2_XXS
-        ag += glm53_dot_iq2_xxs(gate, t, xv);
-        au += glm53_dot_iq2_xxs(up, t, xv);
+        ag += qg_dot_iq2_xxs_smem(gate, t, xv);
+        au += qg_dot_iq2_xxs_smem(up, t, xv);
 #elif defined(QG_GU2_DOT_IQ4_XS)
         ag += qg_dot_iq4_xs(gate, t, xv);
         au += qg_dot_iq4_xs(up, t, xv);
@@ -956,9 +1022,13 @@ void main() {
     if (sub == 0u && r < F) {
         const float g = qg_round_bf16(hi == 0u ? g0 : g1);
         const float u = qg_round_bf16(hi == 0u ? u0 : u1);
+#ifdef KERNEL_qg_moe_gate_up2_iq2_xxs
+        BF16_STORE(arg(4) + 2u * (uint64_t(slot) * F), r, qg_pmul(qg_silu(g), u));
+#else
         precise float sv = g / (1.0 + exp(-g));
         precise float act = sv * u;
         BF16_STORE(arg(4) + 2u * (uint64_t(slot) * F), r, act);
+#endif
     }
 }
 #endif
@@ -972,11 +1042,250 @@ void main() {
 // combined in slot order as qg_moe_down_* combines them. Grid (ceil(H / 8),
 // 1), 256 threads; same buffers and parameters, plus 13 m (at most 4).
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_qg_moe_down3_q2_k) || defined(KERNEL_qg_moe_down3_mxfp4) || \
-    defined(KERNEL_qg_moe_down3_q8_0)
-#if defined(KERNEL_qg_moe_down3_q2_k)
-#define QG_DOWN3_TYPE GLM53_Q2_K
-#elif defined(KERNEL_qg_moe_down3_q8_0)
+// qg_moe_down3_q2_k: optimized Q2_K down+combine for F = 640 (10 chunks of
+// 64 elements per slot, 2.5 Q2_K blocks). 8 subgroups (256 threads) compute
+// 16 output rows per WG (2 rows/subgroup: r0, r1). For used <= 10, each token
+// row's activations (up to 10 * 640 * 2 = 12,800 B) are loaded cooperatively
+// once into shared memory (`qg_d3_x`) instead of reloading per output row.
+// Full 3-slot rounds decode X once in registers across both rows with U32x4
+// weight loads and dual-rate biased-FP16 2-bit unpacking (zero Int8 cap, full
+// FMAs via LILY_PRECISE_ISOLATED). When a final round has 1 leftover slot
+// (e.g. slot 9 at used = 10), grp 0 handles r0 and grp 1 handles r1 in
+// parallel in one round instead of wasting 22/32 lanes across two rows.
+// Grid (ceil(H / 16), 1), 256 threads; same buffers and parameters as down3_*.
+#ifdef KERNEL_qg_moe_down3_q2_k
+#define QG_D3_LANES 10u
+#define QG_D3_GROUPS 3u
+shared uvec4 qg_d3_x[800];
+
+void qg_q2k_acc_pair(
+    uvec4 xa, uvec4 xc, uvec4 qw0, uvec4 qw1, uvec2 sw0, uvec2 sw1,
+    float d0, float dmin0, float d1, float dmin1, uint c, uint jj,
+    inout float acc0, inout float acc1
+) {
+    const uint sh = 2u * jj;
+    vec4 sq0 = vec4(0.0), sq1 = vec4(0.0);
+    float xs = 0.0;
+    [[unroll]] for (uint w = 0u; w < 4u; w++) {
+        const uint xe = (w == 0u) ? xa.x : ((w == 1u) ? xa.z : ((w == 2u) ? xc.x : xc.z));
+        const uint xo = (w == 0u) ? xa.y : ((w == 1u) ? xa.w : ((w == 2u) ? xc.y : xc.w));
+        const vec4 x0213 = vec4(
+            uintBitsToFloat(xe << 16u),
+            uintBitsToFloat(xo << 16u),
+            uintBitsToFloat(xe & 0xffff0000u),
+            uintBitsToFloat(xo & 0xffff0000u));
+        xs += (x0213.x + x0213.y) + (x0213.z + x0213.w);
+        const uint pw0 = qw0[w];
+        const f16vec2 a02 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> sh) & 0x00030003u))) - f16vec2(1024.0);
+        const f16vec2 a13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> (sh + 8u)) & 0x00030003u))) - f16vec2(1024.0);
+        sq0 = fma(vec4(a02, a13), x0213, sq0);
+        const uint pw1 = qw1[w];
+        const f16vec2 b02 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> sh) & 0x00030003u))) - f16vec2(1024.0);
+        const f16vec2 b13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> (sh + 8u)) & 0x00030003u))) - f16vec2(1024.0);
+        sq1 = fma(vec4(b02, b13), x0213, sq1);
+    }
+    const uint sc_sh = 8u * (c + 2u * (jj & 1u));
+    const uint sc0 = (sw0[jj >> 1u] >> sc_sh) & 0xffu;
+    const uint sc1 = (sw1[jj >> 1u] >> sc_sh) & 0xffu;
+    acc0 = fma(d0 * float(sc0 & 0xfu), qg_p_sum4(sq0), fma(-(dmin0 * float(sc0 >> 4u)), xs, acc0));
+    acc1 = fma(d1 * float(sc1 & 0xfu), qg_p_sum4(sq1), fma(-(dmin1 * float(sc1 >> 4u)), xs, acc1));
+}
+
+void qg_q2k_dot_pair(
+    uint64_t row0,
+    uint64_t row1,
+    uint64_t x_slot,
+    uint s,
+    bool use_smem,
+    uint j,
+    out float acc0,
+    out float acc1
+) {
+    const uint b = j >> 2u, h = (j >> 1u) & 1u, c = j & 1u;
+    const uint64_t blk0 = row0 + 84u * b;
+    const uint64_t blk1 = row1 + 84u * b;
+    const uint qb_off = 16u + 32u * h + 16u * c;
+    const uvec4 qw0 = U32x4(blk0 + qb_off).v[0];
+    const uvec4 qw1 = U32x4(blk1 + qb_off).v[0];
+    const uvec2 sw0 = U32x2(blk0 + 8u * h).v[0];
+    const uvec2 sw1 = U32x2(blk1 + 8u * h).v[0];
+    const uint dd0 = U32(blk0 + 80u).v[0];
+    const uint dd1 = U32(blk1 + 80u).v[0];
+    const float d0 = glm53_h2f(dd0 & 0xffffu), dmin0 = glm53_h2f(dd0 >> 16u);
+    const float d1 = glm53_h2f(dd1 & 0xffffu), dmin1 = glm53_h2f(dd1 >> 16u);
+    const uint v0 = 256u * b + 128u * h + 16u * c;
+    acc0 = 0.0;
+    acc1 = 0.0;
+    if (use_smem) {
+        // Straight-line branchless inner loop over shared X so all loads and FMAs schedule freely.
+        const uint u_base = s * 80u + (v0 >> 3u);
+        [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
+            qg_q2k_acc_pair(qg_d3_x[u_base + 4u * jj], qg_d3_x[u_base + 4u * jj + 1u],
+                            qw0, qw1, sw0, sw1, d0, dmin0, d1, dmin1, c, jj, acc0, acc1);
+        }
+    } else {
+        [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
+            const uint64_t xb = x_slot + 2u * uint64_t(v0 + 32u * jj);
+            qg_q2k_acc_pair(U32x4(xb).v[0], U32x4(xb + 16u).v[0],
+                            qw0, qw1, sw0, sw1, d0, dmin0, d1, dmin1, c, jj, acc0, acc1);
+        }
+    }
+}
+
+void qg_q2k_acc_single(
+    uvec4 xa, uvec4 xc, uvec4 qw, uvec2 sw, float d, float dmin, uint c, uint jj, inout float acc
+) {
+    const uint sh = 2u * jj;
+    vec4 sq = vec4(0.0);
+    float xs = 0.0;
+    [[unroll]] for (uint w = 0u; w < 4u; w++) {
+        const uint xe = (w == 0u) ? xa.x : ((w == 1u) ? xa.z : ((w == 2u) ? xc.x : xc.z));
+        const uint xo = (w == 0u) ? xa.y : ((w == 1u) ? xa.w : ((w == 2u) ? xc.y : xc.w));
+        const vec4 x0213 = vec4(
+            uintBitsToFloat(xe << 16u),
+            uintBitsToFloat(xo << 16u),
+            uintBitsToFloat(xe & 0xffff0000u),
+            uintBitsToFloat(xo & 0xffff0000u));
+        xs += (x0213.x + x0213.y) + (x0213.z + x0213.w);
+        const uint pw = qw[w];
+        const f16vec2 a02 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> sh) & 0x00030003u))) - f16vec2(1024.0);
+        const f16vec2 a13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> (sh + 8u)) & 0x00030003u))) - f16vec2(1024.0);
+        sq = fma(vec4(a02, a13), x0213, sq);
+    }
+    const uint sc_sh = 8u * (c + 2u * (jj & 1u));
+    const uint sc = (sw[jj >> 1u] >> sc_sh) & 0xffu;
+    acc = fma(d * float(sc & 0xfu), qg_p_sum4(sq), fma(-(dmin * float(sc >> 4u)), xs, acc));
+}
+
+float qg_q2k_dot_single(uint64_t row, uint64_t x_slot, uint s, bool use_smem, uint j) {
+    const uint b = j >> 2u, h = (j >> 1u) & 1u, c = j & 1u;
+    const uint64_t blk = row + 84u * b;
+    const uint qb_off = 16u + 32u * h + 16u * c;
+    const uvec4 qw = U32x4(blk + qb_off).v[0];
+    const uvec2 sw = U32x2(blk + 8u * h).v[0];
+    const uint dd = U32(blk + 80u).v[0];
+    const float d = glm53_h2f(dd & 0xffffu), dmin = glm53_h2f(dd >> 16u);
+    const uint v0 = 256u * b + 128u * h + 16u * c;
+    float acc = 0.0;
+    if (use_smem) {
+        const uint u_base = s * 80u + (v0 >> 3u);
+        [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
+            qg_q2k_acc_single(qg_d3_x[u_base + 4u * jj], qg_d3_x[u_base + 4u * jj + 1u],
+                              qw, sw, d, dmin, c, jj, acc);
+        }
+    } else {
+        [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
+            const uint64_t xb = x_slot + 2u * uint64_t(v0 + 32u * jj);
+            qg_q2k_acc_single(U32x4(xb).v[0], U32x4(xb + 16u).v[0],
+                              qw, sw, d, dmin, c, jj, acc);
+        }
+    }
+    return acc;
+}
+
+void main() {
+    const uint F = arg_u32(7);
+    const uint H = arg_u32(8);
+    const uint row_bytes = arg_u32(9);
+    const uint used = arg_u32(10);
+    const uint flags = arg_u32(11);
+    const uint E_last = arg_u32(12) - 1u;
+    const uint m = arg_u32(13);
+    const uint r0 = gl_WorkGroupID.x * 16u + gl_SubgroupID * 2u;
+    const uint r1 = r0 + 1u;
+    const uint r0_s = min(r0, H - 1u);
+    const uint r1_s = min(r1, H - 1u);
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane / QG_D3_LANES, j = lane % QG_D3_LANES;
+    const bool use_smem = used <= 10u;
+    float combined0[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float combined1[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    const uint rounds = (used + QG_D3_GROUPS - 1u) / QG_D3_GROUPS;
+    for (uint ri = 0u; ri < m; ri++) {
+        if (use_smem) {
+            if (ri > 0u) barrier();
+            const uint64_t x_base = arg(1) + 2u * uint64_t(ri * used * F);
+            const uint n_vec = used * 80u;
+            for (uint idx = tid; idx < n_vec; idx += 256u) {
+                qg_d3_x[idx] = U32x4(x_base).v[idx];
+            }
+            barrier();
+        }
+        for (uint rd = 0u; rd < rounds; rd++) {
+            const uint s0 = rd * QG_D3_GROUPS;
+            const uint rem = used - s0;
+            const uint k0 = ri * used + s0;
+            if (rem == 1u) {
+                // Single leftover slot (e.g. slot 9 at used = 10): grp 0 handles
+                // row r0 and grp 1 handles row r1 simultaneously in one round.
+                const uint k = k0;
+                const uint e = min(U32(arg(2)).v[k], E_last);
+                const uint64_t e_base = arg(0) + uint64_t(e) * uint64_t(H) * uint64_t(row_bytes);
+                const uint64_t row = e_base + uint64_t(grp == 1u ? r1_s : r0_s) * uint64_t(row_bytes);
+                const uint64_t x_slot = arg(1) + 2u * uint64_t(k) * F;
+                const float acc = qg_q2k_dot_single(row, x_slot, s0, use_smem, j);
+                const float sum0 = subgroupAdd(grp == 0u ? acc : 0.0);
+                const float sum1 = subgroupAdd(grp == 1u ? acc : 0.0);
+                const float sc = F32(arg(3)).v[k];
+                const float v0 = qg_pmul(sc, qg_round_bf16(sum0));
+                const float v1 = qg_pmul(sc, qg_round_bf16(sum1));
+                [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
+                    if (ii == ri) {
+                        combined0[ii] = qg_padd(combined0[ii], v0);
+                        combined1[ii] = qg_padd(combined1[ii], v1);
+                    }
+                }
+            } else {
+                const uint s = min(s0 + grp, used - 1u);
+                const uint slot = ri * used + s;
+                const uint e = min(U32(arg(2)).v[slot], E_last);
+                const uint64_t e_base = arg(0) + uint64_t(e) * uint64_t(H) * uint64_t(row_bytes);
+                const uint64_t row0 = e_base + uint64_t(r0_s) * uint64_t(row_bytes);
+                const uint64_t row1 = e_base + uint64_t(r1_s) * uint64_t(row_bytes);
+                const uint64_t x_slot = arg(1) + 2u * uint64_t(slot) * F;
+                float acc0, acc1;
+                qg_q2k_dot_pair(row0, row1, x_slot, s, use_smem, j, acc0, acc1);
+                [[unroll]] for (uint g = 0u; g < QG_D3_GROUPS; g++) {
+                    const float sum0 = subgroupAdd(grp == g ? acc0 : 0.0);
+                    const float sum1 = subgroupAdd(grp == g ? acc1 : 0.0);
+                    const uint k = k0 + g;
+                    if (s0 + g < used) {
+                        const float sc = F32(arg(3)).v[k];
+                        const float v0 = qg_pmul(sc, qg_round_bf16(sum0));
+                        const float v1 = qg_pmul(sc, qg_round_bf16(sum1));
+                        [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
+                            if (ii == ri) {
+                                combined0[ii] = qg_padd(combined0[ii], v0);
+                                combined1[ii] = qg_padd(combined1[ii], v1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
+            if (ii < m) {
+                float c0 = combined0[ii];
+                float c1 = combined1[ii];
+                if ((flags & 1u) != 0u) {
+                    const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ii) : F32(arg(5)).v[ii];
+                    const float gate = qg_sigmoid(gl);
+                    if (r0 < H) c0 = qg_padd(c0, qg_pmul(gate, BF16_LOAD(arg(4), ii * H + r0)));
+                    if (r1 < H) c1 = qg_padd(c1, qg_pmul(gate, BF16_LOAD(arg(4), ii * H + r1)));
+                }
+                if (r0 < H) BF16_STORE(arg(6), ii * H + r0, c0);
+                if (r1 < H) BF16_STORE(arg(6), ii * H + r1, c1);
+            }
+        }
+    }
+}
+#endif
+
+#if defined(KERNEL_qg_moe_down3_mxfp4) || defined(KERNEL_qg_moe_down3_q8_0)
+#if defined(KERNEL_qg_moe_down3_q8_0)
 #define QG_DOWN3_TYPE GLM53_Q8_0
 #else
 #define QG_DOWN3_TYPE QG_MXFP4
@@ -1007,39 +1316,6 @@ void main() {
         const uint64_t row = arg(0) + (uint64_t(e) * H + r) * row_bytes;
         const uint64_t X = arg(1) + 2u * uint64_t(slot) * F;
         float acc = 0.0;
-#ifdef KERNEL_qg_moe_down3_q2_k
-        {
-            const uint b = j >> 2u, h = (j >> 1u) & 1u, c = j & 1u;
-            const uint64_t blk = row + 84u * b;
-            const uint qb = 4u + 8u * h + 4u * c;
-            const uvec4 qw = uvec4(U32(blk).v[qb], U32(blk).v[qb + 1u], U32(blk).v[qb + 2u],
-                                   U32(blk).v[qb + 3u]);
-            const uint v0 = 256u * b + 128u * h + 16u * c;
-            float sq[4] = float[4](0.0, 0.0, 0.0, 0.0);
-            vec4 xs = vec4(0.0);
-            [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
-                const uint64_t xb = X + 2u * uint64_t(v0 + 32u * jj);
-                const uvec4 xa = U32x4(xb).v[0], xc = U32x4(xb + 16u).v[0];
-                const uint xw[8] = uint[8](xa.x, xa.y, xa.z, xa.w, xc.x, xc.y, xc.z, xc.w);
-                [[unroll]] for (uint w = 0u; w < 4u; w++) {
-                    const vec4 x4 = vec4(uintBitsToFloat(xw[2u * w] << 16u),
-                                         uintBitsToFloat(xw[2u * w] & 0xffff0000u),
-                                         uintBitsToFloat(xw[2u * w + 1u] << 16u),
-                                         uintBitsToFloat(xw[2u * w + 1u] & 0xffff0000u));
-                    xs[jj] += (x4.x + x4.y) + (x4.z + x4.w);
-                    [[unroll]] for (uint n = 0u; n < 4u; n++)
-                        sq[jj] += float((qw[w] >> (8u * n + 2u * jj)) & 3u) * x4[n];
-                }
-            }
-            const uint dd = U32(blk).v[20];
-            const float d = glm53_h2f(dd & 0xffffu), dmin = glm53_h2f(dd >> 16u);
-            const uvec2 sw = uvec2(U32(blk).v[2u * h], U32(blk).v[2u * h + 1u]);
-            [[unroll]] for (uint jj = 0u; jj < 4u; jj++) {
-                const uint sc = (sw[jj >> 1u] >> (8u * (c + 2u * (jj & 1u)))) & 0xffu;
-                acc += d * float(sc & 0xfu) * sq[jj] - dmin * float(sc >> 4u) * xs[jj];
-            }
-        }
-#else
         [[unroll]] for (uint q = 0u; q < 2u; q++) {
             const uint t = j + q * QG_D3_LANES;
             float w[32];
@@ -1048,7 +1324,6 @@ void main() {
             qg_load_x(X, t, xv);
             acc += qg_dot32(w, xv);
         }
-#endif
         [[unroll]] for (uint g = 0u; g < QG_D3_GROUPS; g++) {
             const float sum = subgroupAdd(grp == g ? acc : 0.0);
             const uint k = k0 + g;
@@ -1315,107 +1590,154 @@ void main() {
 
 #if defined(KERNEL_qg_hc_read_down_f16) || defined(KERNEL_qg_hc_read_down_f16_m2) || \
     defined(KERNEL_qg_hc_read_down_f16_m3) || defined(KERNEL_qg_hc_read_down_f16_m4)
-shared float qg_part[8u * HC_M];
+// RPT = 2 rows per WG: hyper, norm, and x^2 are loaded and computed once for
+// both weight rows, halving the 3:1 load ratio and WG count. Vectorized vec4
+// FMAs with LILY_PRECISE_ISOLATED and parameter-only qg_scaled_silu.
+shared float qg_part[2u * 8u * HC_M];
 shared float qg_rms[8u * HC_M];
 void main() {
     const uint H = arg_u32(7), G = arg_u32(8), R = arg_u32(9), NI = arg_u32(10);
     const float eps = arg_f32(11), w_bias = arg_f32(12);
-    const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+    const uint total_rows = R + NI;
+    const uint row0 = gl_WorkGroupID.x * 2u;
+    const uint row1 = row0 + 1u;
+    const uint tid = gl_LocalInvocationIndex;
     const uint g = gl_SubgroupID, lane = gl_SubgroupInvocationID;
-    if (row >= R + NI) return;
-    const bool is_inj = row >= R;
-    const uint r = is_inj ? row - R : row;
+    if (row0 >= total_rows) return;
+    const bool has1 = row1 < total_rows;
+    const bool is_inj0 = row0 >= R;
+    const uint r0 = is_inj0 ? row0 - R : row0;
+    const bool is_inj1 = row1 >= R;
+    const uint r1 = is_inj1 ? row1 - R : row1;
     const uint wide = G * H;
-    const uint64_t W = (is_inj ? arg(3) : arg(2)) + uint64_t(r) * (is_inj ? arg_u32(14) : arg_u32(13));
-    U32x4 nw = U32x4(arg(1)), ww = U32x4(W);
-    float acc_w[HC_M], acc_x2[HC_M];
-    [[unroll]] for (uint i = 0u; i < HC_M; i++) { acc_w[i] = 0.0; acc_x2[i] = 0.0; }
+    const uint64_t W0 = (is_inj0 ? arg(3) : arg(2)) + uint64_t(r0) * uint64_t(is_inj0 ? arg_u32(14) : arg_u32(13));
+    const uint64_t W1 = has1
+        ? ((is_inj1 ? arg(3) : arg(2)) + uint64_t(r1) * uint64_t(is_inj1 ? arg_u32(14) : arg_u32(13)))
+        : W0;
+    U32x4 nw = U32x4(arg(1)), ww0 = U32x4(W0), ww1 = U32x4(W1);
+    vec4 acc_w0[HC_M], acc_w1[HC_M], acc_x2[HC_M];
+    [[unroll]] for (uint i = 0u; i < HC_M; i++) {
+        acc_w0[i] = vec4(0.0);
+        acc_w1[i] = vec4(0.0);
+        acc_x2[i] = vec4(0.0);
+    }
     const uint blocks = H / 8u;
     for (uint b = g * blocks + lane; b < (g + 1u) * blocks; b += 32u) {
-        const uvec4 nv = nw.v[b], wv = ww.v[b];
+        const uvec4 nv = nw.v[b];
+        const uvec4 wv0 = ww0.v[b];
+        const uvec4 wv1 = has1 ? ww1.v[b] : uvec4(0u);
+        const vec4 wn0 = vec4(
+            uintBitsToFloat(nv.x << 16u), uintBitsToFloat(nv.x & 0xffff0000u),
+            uintBitsToFloat(nv.y << 16u), uintBitsToFloat(nv.y & 0xffff0000u)) + w_bias;
+        const vec4 wn1 = vec4(
+            uintBitsToFloat(nv.z << 16u), uintBitsToFloat(nv.z & 0xffff0000u),
+            uintBitsToFloat(nv.w << 16u), uintBitsToFloat(nv.w & 0xffff0000u)) + w_bias;
+        const vec4 w0_lo = vec4(unpackHalf2x16(wv0.x), unpackHalf2x16(wv0.y));
+        const vec4 w0_hi = vec4(unpackHalf2x16(wv0.z), unpackHalf2x16(wv0.w));
+        const vec4 w1_lo = vec4(unpackHalf2x16(wv1.x), unpackHalf2x16(wv1.y));
+        const vec4 w1_hi = vec4(unpackHalf2x16(wv1.z), unpackHalf2x16(wv1.w));
         [[unroll]] for (uint i = 0u; i < HC_M; i++) {
             const uvec4 xv = U32x4(arg(0) + 2u * uint64_t(i * wide)).v[b];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                const vec2 x = vec2(uintBitsToFloat(xv[c] << 16u), uintBitsToFloat(xv[c] & 0xffff0000u));
-                const vec2 n = vec2(uintBitsToFloat(nv[c] << 16u), uintBitsToFloat(nv[c] & 0xffff0000u));
-                const vec2 w = unpackHalf2x16(wv[c]);
-                const vec2 xn = x * (w_bias + n);
-                acc_w[i] += w.x * xn.x + w.y * xn.y;
-                acc_x2[i] += x.x * x.x + x.y * x.y;
-            }
+            const vec4 x0 = vec4(
+                uintBitsToFloat(xv.x << 16u), uintBitsToFloat(xv.x & 0xffff0000u),
+                uintBitsToFloat(xv.y << 16u), uintBitsToFloat(xv.y & 0xffff0000u));
+            const vec4 x1 = vec4(
+                uintBitsToFloat(xv.z << 16u), uintBitsToFloat(xv.z & 0xffff0000u),
+                uintBitsToFloat(xv.w << 16u), uintBitsToFloat(xv.w & 0xffff0000u));
+            const vec4 xn0 = x0 * wn0;
+            const vec4 xn1 = x1 * wn1;
+            acc_w0[i] = fma(w0_lo, xn0, fma(w0_hi, xn1, acc_w0[i]));
+            if (has1) acc_w1[i] = fma(w1_lo, xn0, fma(w1_hi, xn1, acc_w1[i]));
+            acc_x2[i] = fma(x0, x0, fma(x1, x1, acc_x2[i]));
         }
     }
     [[unroll]] for (uint i = 0u; i < HC_M; i++) {
-        const float sw = subgroupAdd(acc_w[i]);
-        const float sx = subgroupAdd(acc_x2[i]);
+        const float sw0 = subgroupAdd(qg_p_sum4(acc_w0[i]));
+        const float sw1 = has1 ? subgroupAdd(qg_p_sum4(acc_w1[i])) : 0.0;
+        const float sx = subgroupAdd(qg_p_sum4(acc_x2[i]));
         if (lane == 0u) {
             const float inv = inversesqrt(sx / float(H) + eps);
-            qg_part[i * 8u + g] = sw * inv;
+            qg_part[i * 8u + g] = sw0 * inv;
+            if (has1) qg_part[8u * HC_M + i * 8u + g] = sw1 * inv;
             qg_rms[i * 8u + g] = inv;
         }
     }
     barrier();
     if (tid < HC_M) {
-        float total = 0.0;
-        for (uint s = 0u; s < G; s++) total += qg_part[tid * 8u + s];
-        if (is_inj) {
-            BF16_STORE(arg(5), tid * NI + r, total);
+        float total0 = 0.0;
+        for (uint s = 0u; s < G; s++) total0 = qg_padd(total0, qg_part[tid * 8u + s]);
+        if (is_inj0) {
+            BF16_STORE(arg(5), tid * NI + r0, total0);
         } else {
-            // The up kernel's input: the scaled SiLU of the bfloat down
-            // value, once here instead of in every up lane that reads it.
-            precise float d = qg_round_bf16(total) * (1.0 / float(G));
-            precise float a = d / (1.0 + exp(-d));
-            BF16_STORE(arg(4), tid * R + r, a);
+            BF16_STORE(arg(4), tid * R + r0, qg_scaled_silu(qg_round_bf16(total0), 1.0 / float(G)));
+        }
+        if (has1) {
+            float total1 = 0.0;
+            for (uint s = 0u; s < G; s++) total1 = qg_padd(total1, qg_part[8u * HC_M + tid * 8u + s]);
+            if (is_inj1) {
+                BF16_STORE(arg(5), tid * NI + r1, total1);
+            } else {
+                BF16_STORE(arg(4), tid * R + r1, qg_scaled_silu(qg_round_bf16(total1), 1.0 / float(G)));
+            }
         }
     }
-    if (row == 0u && tid < G * HC_M) F32(arg(6)).v[tid] = qg_rms[(tid / G) * 8u + tid % G];
+    if (row0 == 0u && tid < G * HC_M) F32(arg(6)).v[tid] = qg_rms[(tid / G) * 8u + tid % G];
 }
 #endif
 
 #if defined(KERNEL_qg_hc_read_up_mix_f16) || defined(KERNEL_qg_hc_read_up_mix_f16_m2) || \
     defined(KERNEL_qg_hc_read_up_mix_f16_m3) || defined(KERNEL_qg_hc_read_up_mix_f16_m4)
+// 4 lanes per (c, g) stream, 2 columns per subgroup (16 columns per 256-thread
+// WG), zero shared memory, parallel per-stream sigmoid+mix with 2 shuffle XORs
+// (matching qg_hc_read_up_mix_bf16), halving out_down L1 reloads.
 void main() {
     const uint H = arg_u32(6), G = arg_u32(7), R = arg_u32(8), row_bytes = arg_u32(9);
     const float w_bias = arg_f32(10);
-    const uint c = gl_WorkGroupID.x * 8u + gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID, g = lane >> 3u, sub = lane & 7u;
-    if (c >= H) return;
-    float acc[HC_M];
-    [[unroll]] for (uint i = 0u; i < HC_M; i++) acc[i] = 0.0;
-    if (g < G) {
-        U32x4 ww = U32x4(arg(0) + uint64_t(g * H + c) * row_bytes);
-        for (uint b = sub; b < R / 8u; b += 8u) {
-            const uvec4 wv = ww.v[b];
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sub = lane & 3u;
+    const uint g = (lane >> 2u) & 3u;
+    const uint col_in_sg = lane >> 4u;
+    const uint c = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u + col_in_sg;
+    const uint r8 = R >> 3u;
+    vec4 acc[HC_M];
+    [[unroll]] for (uint i = 0u; i < HC_M; i++) acc[i] = vec4(0.0);
+    if (c < H && g < G) {
+        const uint64_t w_row = arg(0) + uint64_t(g * H + c) * uint64_t(row_bytes);
+        for (uint b = sub; b < r8; b += 4u) {
+            const uvec4 wv = U32x4(w_row + 16u * uint64_t(b)).v[0];
+            const vec4 w0 = vec4(unpackHalf2x16(wv.x), unpackHalf2x16(wv.y));
+            const vec4 w1 = vec4(unpackHalf2x16(wv.z), unpackHalf2x16(wv.w));
             [[unroll]] for (uint i = 0u; i < HC_M; i++) {
                 // The down kernel stored the activation bf16(silu(d / G)).
-                const uvec4 dv = U32x4(arg(1) + 2u * uint64_t(i * R)).v[b];
-                [[unroll]] for (uint q = 0u; q < 4u; q++) {
-                    const vec2 a = vec2(uintBitsToFloat(dv[q] << 16u), uintBitsToFloat(dv[q] & 0xffff0000u));
-                    const vec2 w = unpackHalf2x16(wv[q]);
-                    acc[i] += w.x * a.x + w.y * a.y;
-                }
+                const uvec4 dv = U32x4(arg(1) + 2u * uint64_t(i * R) + 16u * uint64_t(b)).v[0];
+                const vec4 d0 = vec4(
+                    uintBitsToFloat(dv.x << 16u), uintBitsToFloat(dv.x & 0xffff0000u),
+                    uintBitsToFloat(dv.y << 16u), uintBitsToFloat(dv.y & 0xffff0000u));
+                const vec4 d1 = vec4(
+                    uintBitsToFloat(dv.z << 16u), uintBitsToFloat(dv.z & 0xffff0000u),
+                    uintBitsToFloat(dv.w << 16u), uintBitsToFloat(dv.w & 0xffff0000u));
+                acc[i] = fma(w0, d0, fma(w1, d1, acc[i]));
             }
         }
     }
+    const uint wide = G * H;
     [[unroll]] for (uint i = 0u; i < HC_M; i++) {
-        float v = acc[i];
-        v += subgroupShuffleXor(v, 4u);
-        v += subgroupShuffleXor(v, 2u);
-        v += subgroupShuffleXor(v, 1u);
-        float up[4];
-        [[unroll]] for (uint s = 0u; s < 4u; s++) up[s] = subgroupBroadcast(v, 8u * s);
-        if (lane == 0u) {
-            const uint wide = G * H;
-            precise float m = 0.0;
-            for (uint s = 0u; s < G; s++) {
-                const float logit = qg_round_bf16(up[s]);
-                const float gate = 1.0 / (1.0 + exp(-logit));
-                const float x = BF16_LOAD(arg(2) + 2u * uint64_t(i * wide), s * H + c);
-                const float n = BF16_LOAD(arg(3), s * H + c);
-                const float hn = qg_round_bf16(x * F32(arg(4)).v[i * G + s] * (w_bias + n));
-                m = fma(gate, hn, m);
-            }
-            BF16_STORE(arg(5) + 2u * uint64_t(i * H), c, m / float(G));
+        float v = qg_p_sum4(acc[i]);
+        v = qg_padd(v, subgroupShuffleXor(v, 2u));
+        v = qg_padd(v, subgroupShuffleXor(v, 1u));
+        float term = 0.0;
+        if (sub == 0u && c < H && g < G) {
+            const float logit = qg_round_bf16(v);
+            const float gate = qg_sigmoid(logit);
+            const float x = BF16_LOAD(arg(2) + 2u * uint64_t(i * wide), g * H + c);
+            const float n = BF16_LOAD(arg(3), g * H + c);
+            const float hn = qg_round_bf16(qg_pmul(qg_pmul(x, F32(arg(4)).v[i * G + g]), qg_padd(w_bias, n)));
+            term = qg_pmul(gate, hn);
+        }
+        term = qg_padd(term, subgroupShuffleXor(term, 4u));
+        term = qg_padd(term, subgroupShuffleXor(term, 8u));
+        if ((lane & 15u) == 0u && c < H) {
+            BF16_STORE(arg(5) + 2u * uint64_t(i * H), c, qg_pmul(term, 1.0 / float(G)));
         }
     }
 }

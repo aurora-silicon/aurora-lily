@@ -3,8 +3,29 @@
 
 use anyhow::Context as _;
 
-use super::*;
 use super::state::{HcScratch, PleScratch, PrefillScratch};
+use super::*;
+
+/// Whether to overlap `qsa_block_keys` with dense `sdpa_decode` (opt-out via
+/// `LILY_QSA_BLK_OVERLAP=0`): in dense mode (`len <= dense_limit()`), SDPA
+/// does not read `blk_keys`, so deferring its barrier into the post-SDPA
+/// barrier eliminates up to 10 cross-die barriers on every `compress_ratio`-th
+/// decode step with zero shader or memory overhead.
+#[cfg(target_os = "linux")]
+fn qsa_blk_overlap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_QSA_BLK_OVERLAP").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn qsa_blk_overlap_enabled() -> bool {
+    false
+}
 
 impl Qwen4ExpGraphExec {
     // --- n-gram staging / gather -------------------------------------------
@@ -128,7 +149,11 @@ impl Qwen4ExpGraphExec {
         copy_words(ctx, pass, &ps.branch_out, &ps.x)
     }
 
-    pub(super) fn stage_draft_rows(&self, s: &Qwen4ExpGraphScratch, ids: &[u32]) -> Result<()> {
+    pub(super) fn stage_draft_rows(
+        &self,
+        s: &Qwen4ExpGraphScratch,
+        ids: &[u32],
+    ) -> Result<()> {
         if let (Some(e), Some(ps)) = (&self.embed_paged, &s.prefill) {
             e.fill(ids, &ps.x)?;
         }
@@ -764,6 +789,30 @@ impl Qwen4ExpGraphExec {
                 return Ok(true);
             }
             if !self.hc_unfused
+                && m == 1
+                && let Ok(aw) = w.affine()
+                && crate::kernels::quant::gemv_q8_r1_i8_hc_inject_supported(
+                    ctx, aw, x, hc.g,
+                )
+            {
+                crate::kernels::quant::gemv_q8_r1_i8_hc_inject(
+                    ctx, pass, aw, x, hc.hyper, hc.inj, hc.g,
+                )?;
+                return Ok(true);
+            }
+            if !self.hc_unfused
+                && m == 1
+                && let Ok(aw) = w.affine()
+                && crate::kernels::quant::gemv_q8_r4_i8_hc_inject_supported(
+                    ctx, aw, x, hc.g,
+                )
+            {
+                crate::kernels::quant::gemv_q8_r4_i8_hc_inject(
+                    ctx, pass, aw, x, hc.hyper, hc.inj, hc.g,
+                )?;
+                return Ok(true);
+            }
+            if !self.hc_unfused
                 && let Ok(aw) = w.affine()
                 && skinny::gemm_skinny_quant_hc_inject_supported(aw, x, m, hc.g)
             {
@@ -889,6 +938,72 @@ impl Qwen4ExpGraphExec {
         conv_window: &Tensor,
         hc_inject: Option<HcInjectTarget<'_>>,
     ) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Ok(in_w) = w.in_proj.affine()
+            && crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4_supported(
+                ctx,
+                in_w,
+                &s.hc.mixed,
+                &s.gdn_in,
+                conv_window,
+                &w.conv_w,
+                &s.qkv_conv,
+            )
+            && crate::kernels::gdn::gdn_step_gated_coalesced_fast_supported(
+                ctx,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.cfg.linear_num_key_heads,
+            )
+        {
+            crate::kernels::quant::gemv_q8_r1_i8_bf16_conv4(
+                ctx,
+                pass,
+                in_w,
+                &s.hc.mixed,
+                &s.gdn_in,
+                conv_window,
+                &w.conv_w,
+                &s.qkv_conv,
+            )?;
+            pass.level_barrier(&[&s.qkv_conv, &s.gdn_in, conv_window])?;
+            let did_fast = crate::kernels::gdn::gdn_step_gated_coalesced_fast(
+                ctx,
+                pass,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.gdn_scale,
+                self.cfg.linear_num_key_heads,
+                self.cfg.rms_norm_eps,
+                self.gdn_gate,
+            )?;
+            ensure!(did_fast, "gdn_step_gated_coalesced_fast unexpectedly declined");
+            pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
+            return self.project_branch_out(
+                ctx,
+                pass,
+                &s.gdn_gated,
+                &w.out_proj,
+                &s.branch_out,
+                None,
+                1,
+                hc_inject,
+            );
+        }
         linear_gemv(ctx, pass, &w.in_proj, &s.hc.mixed, &s.gdn_in)?;
         pass.level_barrier(&[&s.gdn_in])?;
         #[cfg(target_os = "linux")]
@@ -1042,6 +1157,7 @@ impl Qwen4ExpGraphExec {
             &s.idx_q,
             idx_keys,
         ])?;
+        let mut deferred_blk_keys = false;
         if len.is_multiple_of(idx.compress_ratio) {
             let block = len / idx.compress_ratio - 1;
             qsa::qsa_block_keys(
@@ -1058,7 +1174,11 @@ impl Qwen4ExpGraphExec {
                 eps,
                 Rope::Delta(rope_delta),
             )?;
-            pass.level_barrier(&[blk_keys])?;
+            if len <= idx.dense_limit() && qsa_blk_overlap_enabled() {
+                deferred_blk_keys = true;
+            } else {
+                pass.level_barrier(&[blk_keys])?;
+            }
         }
         if len <= idx.dense_limit() {
             sdpa_decode_split64_bf16_gated(
@@ -1120,7 +1240,11 @@ impl Qwen4ExpGraphExec {
                 self.attn_scale,
             )?;
         }
-        pass.level_barrier(&[&s.attn_gated])?;
+        if deferred_blk_keys {
+            pass.level_barrier(&[&s.attn_gated, blk_keys])?;
+        } else {
+            pass.level_barrier(&[&s.attn_gated])?;
+        }
         self.project_branch_out(
             ctx,
             pass,
@@ -1457,7 +1581,15 @@ impl Qwen4ExpGraphExec {
                 if sidecar.adaptive {
                     if pass_idx == 0 {
                         copy_words(ctx, &pass, &scratch.hyper, &ld.s_prev)?;
-                        loop_hc_syndrome(ctx, &pass, &scratch.hyper, &ld.syn2, 1, h, g)?;
+                        loop_hc_syndrome(
+                            ctx,
+                            &pass,
+                            &scratch.hyper,
+                            &ld.syn2,
+                            1,
+                            h,
+                            g,
+                        )?;
                         loop_select_rows(
                             ctx,
                             &pass,
@@ -1562,10 +1694,8 @@ impl Qwen4ExpGraphExec {
         token: u32,
         draw: Draw<'_>,
     ) -> Result<Option<PendingPass<'a>>> {
-        let Some(sidecar) = self
-            .loop_sidecar
-            .as_deref()
-            .filter(|sc| sc.uses_adaptive_decode())
+        let Some(sidecar) =
+            self.loop_sidecar.as_deref().filter(|sc| sc.uses_adaptive_decode())
         else {
             return Ok(None);
         };
@@ -1831,9 +1961,7 @@ impl Qwen4ExpGraphExec {
         let scratch = &mut scratch.scratch;
         check_tokens(&[token], self.cfg.vocab_size)?;
         state.ensure_capacity(ctx, state.pos + 1)?;
-        core.next_token
-            .view(0, &[1])?
-            .write_bytes(bytemuck::cast_slice(&[token]))?;
+        core.next_token.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[token]))?;
         self.prepare_step_inputs(state, scratch, token)?;
         let token_buf = core.next_token.view(0, &[1])?;
         let pending =
@@ -3429,7 +3557,6 @@ impl Qwen4ExpGraphExec {
         }
         Ok(())
     }
-
 
     // --- continuous batching (rows::DeviceGraph) ---------------------------
 

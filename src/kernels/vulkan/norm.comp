@@ -126,6 +126,129 @@ void main() {
 }
 #endif
 
+// Single-barrier unrolled vectorized fused add + RMSNorm for H == 5120
+// (5 U32x2 = 10 packed BF16 pairs/thread at TG = 256, zero dynamic loop
+// bounds so `cached[5]` stays strictly in registers).
+#ifdef KERNEL_add_rmsnorm_bf16_h5120
+void main() {
+    const uint H5120 = 5120u;
+    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    float eps = arg_f32(4), w_bias = arg_f32(5);
+    uint64_t row_off = 2u * uint64_t(row) * uint64_t(H5120);
+    U32x2 x = U32x2(arg(0) + row_off), b = U32x2(arg(1) + row_off);
+    U32x2 w = U32x2(arg(2)), dst = U32x2(arg(3) + row_off);
+    uvec2 cached[5];
+
+    float acc = 0.0;
+    [[unroll]] for (uint j = 0u; j < 5u; ++j) {
+        uint i = tid + j * TG;
+        uvec2 xv = x.v[i];
+        uvec2 bv = b.v[i];
+        uint16_t y0 = bf16_bits(uintBitsToFloat(xv.x << 16u) + uintBitsToFloat(bv.x << 16u));
+        uint16_t y1 = bf16_bits(uintBitsToFloat(xv.x & 0xffff0000u) + uintBitsToFloat(bv.x & 0xffff0000u));
+        uint16_t y2 = bf16_bits(uintBitsToFloat(xv.y << 16u) + uintBitsToFloat(bv.y << 16u));
+        uint16_t y3 = bf16_bits(uintBitsToFloat(xv.y & 0xffff0000u) + uintBitsToFloat(bv.y & 0xffff0000u));
+        uvec2 packed = uvec2(uint(y0) | (uint(y1) << 16u), uint(y2) | (uint(y3) << 16u));
+        x.v[i] = packed;
+        cached[j] = packed;
+        float v0 = bf16_value(y0);
+        float v1 = bf16_value(y1);
+        float v2 = bf16_value(y2);
+        float v3 = bf16_value(y3);
+        acc += v0 * v0 + v1 * v1;
+        acc += v2 * v2 + v3 * v3;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) partial[sg] = acc;
+    barrier();
+    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
+    total = subgroupAdd(total);
+    float inv = inversesqrt(total / float(H5120) + eps);
+    [[unroll]] for (uint j = 0u; j < 5u; ++j) {
+        uint i = tid + j * TG;
+        uvec2 cv = cached[j];
+        uvec2 wv = w.v[i];
+        float v0 = uintBitsToFloat(cv.x << 16u);
+        float v1 = uintBitsToFloat(cv.x & 0xffff0000u);
+        float v2 = uintBitsToFloat(cv.y << 16u);
+        float v3 = uintBitsToFloat(cv.y & 0xffff0000u);
+        float w0 = uintBitsToFloat(wv.x << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+        float w2 = uintBitsToFloat(wv.y << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+        uint o0 = uint(bf16_bits(v0 * inv * (w_bias + w0)));
+        uint o1 = uint(bf16_bits(v1 * inv * (w_bias + w1)));
+        uint o2 = uint(bf16_bits(v2 * inv * (w_bias + w2)));
+        uint o3 = uint(bf16_bits(v3 * inv * (w_bias + w3)));
+        dst.v[i] = uvec2(o0 | (o1 << 16u), o2 | (o3 << 16u));
+    }
+}
+#endif
+
+// Single-barrier vectorized fused add + RMSNorm for H % 4 == 0 in [4, 8192]
+// with 4-byte-aligned x, b, w, and dst. Caches the updated BF16 quads in
+// registers so the second pass does not re-read `x` from memory.
+#ifdef KERNEL_add_rmsnorm_bf16_vec4
+void main() {
+    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint H = arg_u32(4);
+    uint quarter_h = H >> 2u;
+    float eps = arg_f32(5), w_bias = arg_f32(6);
+    uint64_t row_off = 2u * uint64_t(row) * uint64_t(H);
+    U32x2 x = U32x2(arg(0) + row_off), b = U32x2(arg(1) + row_off);
+    U32x2 w = U32x2(arg(2)), dst = U32x2(arg(3) + row_off);
+    uvec2 cached[8];
+
+    float acc = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint i = tid + j * TG;
+        if (i >= quarter_h) break;
+        uvec2 xv = x.v[i];
+        uvec2 bv = b.v[i];
+        uint16_t y0 = bf16_bits(uintBitsToFloat(xv.x << 16u) + uintBitsToFloat(bv.x << 16u));
+        uint16_t y1 = bf16_bits(uintBitsToFloat(xv.x & 0xffff0000u) + uintBitsToFloat(bv.x & 0xffff0000u));
+        uint16_t y2 = bf16_bits(uintBitsToFloat(xv.y << 16u) + uintBitsToFloat(bv.y << 16u));
+        uint16_t y3 = bf16_bits(uintBitsToFloat(xv.y & 0xffff0000u) + uintBitsToFloat(bv.y & 0xffff0000u));
+        uvec2 packed = uvec2(uint(y0) | (uint(y1) << 16u), uint(y2) | (uint(y3) << 16u));
+        x.v[i] = packed;
+        cached[j] = packed;
+        float v0 = bf16_value(y0);
+        float v1 = bf16_value(y1);
+        float v2 = bf16_value(y2);
+        float v3 = bf16_value(y3);
+        acc += v0 * v0 + v1 * v1;
+        acc += v2 * v2 + v3 * v3;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) partial[sg] = acc;
+    barrier();
+    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
+    total = subgroupAdd(total);
+    float inv = inversesqrt(total / float(H) + eps);
+    for (uint j = 0u; j < 8u; ++j) {
+        uint i = tid + j * TG;
+        if (i >= quarter_h) break;
+        uvec2 cv = cached[j];
+        uvec2 wv = w.v[i];
+        float v0 = uintBitsToFloat(cv.x << 16u);
+        float v1 = uintBitsToFloat(cv.x & 0xffff0000u);
+        float v2 = uintBitsToFloat(cv.y << 16u);
+        float v3 = uintBitsToFloat(cv.y & 0xffff0000u);
+        float w0 = uintBitsToFloat(wv.x << 16u);
+        float w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+        float w2 = uintBitsToFloat(wv.y << 16u);
+        float w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+        uint o0 = uint(bf16_bits(v0 * inv * (w_bias + w0)));
+        uint o1 = uint(bf16_bits(v1 * inv * (w_bias + w1)));
+        uint o2 = uint(bf16_bits(v2 * inv * (w_bias + w2)));
+        uint o3 = uint(bf16_bits(v3 * inv * (w_bias + w3)));
+        dst.v[i] = uvec2(o0 | (o1 << 16u), o2 | (o3 << 16u));
+    }
+}
+#endif
+
 // Single-barrier vectorized fused add + RMSNorm for even H in [2, 4096] with
 // 4-byte-aligned x, b, w, and dst. Caches the updated BF16 pair in registers
 // so the second pass does not re-read `x` from memory.
@@ -211,6 +334,53 @@ void main() {
     [[unroll]] for (uint j = 0u; j < SG_N; j++) {
         const uint i = 32u * j + lane;
         dst.v[i] = bf16_bits(xv[j] * inv_rms * (w_bias + bf16_value(w.v[i])));
+    }
+}
+#endif
+
+// Single-barrier vectorized RMSNorm for even H in [2, 8192] with
+// 4-byte-aligned x, w, and dst. Caches packed BF16 pairs in registers so the
+// second pass does not re-read `x` from memory (safe for exact in-place
+// x == dst).
+#ifdef KERNEL_rmsnorm_bf16_vec2
+void main() {
+    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint H = arg_u32(3);
+    uint half_h = H >> 1u;
+    float eps = arg_f32(4), w_bias = arg_f32(5);
+    uint64_t row_off = 2u * uint64_t(row) * uint64_t(H);
+    U32 x = U32(arg(0) + row_off), w = U32(arg(1)), dst = U32(arg(2) + row_off);
+    uint cached[16];
+
+    float acc = 0.0;
+    for (uint j = 0u; j < 16u; ++j) {
+        uint i = tid + j * TG;
+        if (i >= half_h) break;
+        uint xp = x.v[i];
+        cached[j] = xp;
+        float v0 = uintBitsToFloat(xp << 16u);
+        float v1 = uintBitsToFloat(xp & 0xffff0000u);
+        acc += v0 * v0 + v1 * v1;
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) partial[sg] = acc;
+    barrier();
+    float total = lane < (TG / 32u) ? partial[lane] : 0.0;
+    total = subgroupAdd(total);
+    float inv = inversesqrt(total / float(H) + eps);
+    for (uint j = 0u; j < 16u; ++j) {
+        uint i = tid + j * TG;
+        if (i >= half_h) break;
+        uint cp = cached[j];
+        uint wp = w.v[i];
+        float v0 = uintBitsToFloat(cp << 16u);
+        float v1 = uintBitsToFloat(cp & 0xffff0000u);
+        float w0 = uintBitsToFloat(wp << 16u);
+        float w1 = uintBitsToFloat(wp & 0xffff0000u);
+        uint o0 = uint(bf16_bits(v0 * inv * (w_bias + w0)));
+        uint o1 = uint(bf16_bits(v1 * inv * (w_bias + w1)));
+        dst.v[i] = o0 | (o1 << 16u);
     }
 }
 #endif

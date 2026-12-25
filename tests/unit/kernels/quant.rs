@@ -2714,3 +2714,510 @@ fn dense_quant_gemm_timing() {
         eprintln!("{line}");
     }
 }
+
+/// `gemv_q8_r1_i8_hc_inject` is bit-identical to `gemv_quant` followed by
+/// `hc_inject_bf16`, including odd row counts and multi-subgroup WGs.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_hc_inject_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x981c_0001);
+    for (n, k, g) in [(17usize, 512usize, 4usize), (35, 1024, 4), (2048, 2048, 4)] {
+        let (w, _) = random_quant_q8(&ctx, &mut rng, n, k);
+        let x: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let hyper_init: Vec<f32> =
+            (0..g * n).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let inj_v: Vec<f32> = (0..g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k]).expect("x");
+        let tinj = Tensor::from_f32_as_bf16(&ctx, &inj_v, &[1, g]).expect("inj");
+        let hyper_fused =
+            Tensor::from_f32_as_bf16(&ctx, &hyper_init, &[1, g * n]).expect("hf");
+        let hyper_ref =
+            Tensor::from_f32_as_bf16(&ctx, &hyper_init, &[1, g * n]).expect("hr");
+        let branch = Tensor::zeros(&ctx, &[1, n], DType::BF16).expect("branch");
+        let pass = ctx.begin().expect("pass");
+        gemv_q8_r1_i8_hc_inject(&ctx, &pass, &w, &tx, &hyper_fused, &tinj, g)
+            .expect("fused");
+        gemv_quant(&ctx, &pass, &w, &tx, &branch.view(0, &[n]).expect("view"))
+            .expect("ref gemv");
+        crate::kernels::hc::hc_inject_bf16(
+            &ctx, &pass, &hyper_ref, &branch, &tinj, n, g,
+        )
+        .expect("ref inject");
+        pass.commit_wait().expect("commit");
+        let got = output_bits(&hyper_fused);
+        let want = output_bits(&hyper_ref);
+        assert_eq!(got, want, "n={n} k={k} g={g}: fused hc_inject differs");
+    }
+}
+
+/// `gemv_q8_r1_i8_from_swiglu` matches `silu_mul_bf16` followed by
+/// `gemv_quant` (bf16-rounded SwiGLU activation), including odd row counts.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_from_swiglu_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x981c_0002);
+    for (n, k) in [(17usize, 512usize), (35, 1024), (2048, 512)] {
+        let (w, _) = random_quant_q8(&ctx, &mut rng, n, k);
+        let mut gate: Vec<f32> = (0..k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        // Cover saturation, exp(-x) overflow, and signed zero.
+        for (i, &edge) in [-100.0f32, -20.0, -0.0, 0.0, 20.0, 100.0].iter().enumerate()
+        {
+            gate[i] = edge;
+        }
+        let up: Vec<f32> = (0..k).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let tgate = Tensor::from_f32_as_bf16(&ctx, &gate, &[k]).expect("gate");
+        let tup = Tensor::from_f32_as_bf16(&ctx, &up, &[k]).expect("up");
+        let act = Tensor::zeros(&ctx, &[k], DType::BF16).expect("act");
+        let y_fused = Tensor::zeros(&ctx, &[n], DType::BF16).expect("yf");
+        let y_ref = Tensor::zeros(&ctx, &[n], DType::BF16).expect("yr");
+        let pass = ctx.begin().expect("pass");
+        gemv_q8_r1_i8_from_swiglu(&ctx, &pass, &w, &tgate, &tup, &y_fused)
+            .expect("fused");
+        crate::kernels::elementwise::silu_mul_bf16(&ctx, &pass, &tgate, &tup, &act)
+            .expect("ref silu_mul");
+        gemv_quant(&ctx, &pass, &w, &act, &y_ref).expect("ref gemv");
+        pass.commit_wait().expect("commit");
+        let got = output_bits(&y_fused);
+        let want = output_bits(&y_ref);
+        assert_eq!(got, want, "n={n} k={k}: fused from_swiglu differs");
+    }
+}
+
+/// `gemv_quant_sets` fuses affine Q8 weights with different group sizes (e.g.
+/// `shared.gate_up_proj` at `gs=128` BF16 + `shared_expert_gate` at `gs=64`
+/// F32) bit-identically to separate `gemv_quant` calls.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_sets_mixed_group_size_matches_separate() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x981c_0003);
+    let make_q8 = |rng: &mut StdRng, n: usize, k: usize, gs: usize| -> QuantWeights {
+        let words = k / 4;
+        let groups = k / gs;
+        let codes: Vec<u32> = (0..n * words).map(|_| rng.r#gen()).collect();
+        let scales: Vec<bf16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(0.01f32..0.2)))
+            .collect();
+        let biases: Vec<bf16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(-1.0f32..0.0)))
+            .collect();
+        QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[n, words],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("biases"),
+            group_size: gs,
+            bits: 8,
+        }
+    };
+    let k = 2048usize;
+    let w0 = make_q8(&mut rng, 37, k, 128);
+    let w1 = make_q8(&mut rng, 1, k, 64);
+    let w2 = make_q8(&mut rng, 19, k, 32);
+    let x: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k]).expect("x");
+    let y0_s = Tensor::zeros(&ctx, &[37], DType::BF16).expect("y0s");
+    let y1_s = Tensor::zeros(&ctx, &[1], DType::F32).expect("y1s");
+    let y2_s = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y2s");
+    let y0_r = Tensor::zeros(&ctx, &[37], DType::BF16).expect("y0r");
+    let y1_r = Tensor::zeros(&ctx, &[1], DType::F32).expect("y1r");
+    let y2_r = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y2r");
+    let pass = ctx.begin().expect("pass");
+    gemv_quant_sets(&ctx, &pass, &tx, &[(&w0, &y0_s), (&w1, &y1_s), (&w2, &y2_s)])
+        .expect("sets");
+    gemv_quant(&ctx, &pass, &w0, &tx, &y0_r).expect("r0");
+    gemv_quant(&ctx, &pass, &w1, &tx, &y1_r).expect("r1");
+    gemv_quant(&ctx, &pass, &w2, &tx, &y2_r).expect("r2");
+    pass.commit_wait().expect("commit");
+    assert_eq!(output_bits(&y0_s), output_bits(&y0_r), "set 0 (gs=128) mismatch");
+    assert_eq!(output_bits(&y1_s), output_bits(&y1_r), "set 1 (gs=64 f32) mismatch");
+    assert_eq!(output_bits(&y2_s), output_bits(&y2_r), "set 2 (gs=32) mismatch");
+}
+
+/// Indirect single-set and heterogeneous-`group_size` two-set `gemv_q8_r1_i8`
+/// dispatches (including concurrent `copy_buffer` -> `level_barrier` /
+/// `memory_barrier_indirect` synchronization) match direct `gemv_quant` bits.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_indirect_and_copy_barrier_match_direct() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x981c_0004);
+    let make_q8 = |rng: &mut StdRng, n: usize, k: usize, gs: usize| -> QuantWeights {
+        let words = k / 4;
+        let groups = k / gs;
+        let codes: Vec<u32> = (0..n * words).map(|_| rng.r#gen()).collect();
+        let scales: Vec<bf16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(0.01f32..0.2)))
+            .collect();
+        let biases: Vec<bf16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(-1.0f32..0.0)))
+            .collect();
+        QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[n, words],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("biases"),
+            group_size: gs,
+            bits: 8,
+        }
+    };
+    let k = 1024usize;
+    let w0 = make_q8(&mut rng, 19, k, 128);
+    let w1 = make_q8(&mut rng, 5, k, 64);
+    let x_vals: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let x_src = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[k]).expect("x_src");
+    let x_dst = Tensor::zeros(&ctx, &[k], DType::BF16).expect("x_dst");
+
+    let gx_single = gemv_quant_groups_x(&w0).expect("gx_single") as u32;
+    let y0_ind = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y0_ind");
+    let y0_sets = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y0_sets");
+    let y1_sets = Tensor::zeros(&ctx, &[5], DType::F32).expect("y1_sets");
+    let gx_sets = gemv_quant_sets_groups_x(&x_dst, &[(&w0, &y0_sets), (&w1, &y1_sets)])
+        .expect("gx_sets") as u32;
+
+    let cmd_single_src = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[gx_single, 1u32, 1u32]),
+        &[3],
+        DType::U32,
+    )
+    .expect("cmd_single_src");
+    let cmd_single_dst = Tensor::zeros(&ctx, &[3], DType::U32).expect("cmd_single_dst");
+    let cmd_sets_src = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[gx_sets, 1u32, 1u32]),
+        &[3],
+        DType::U32,
+    )
+    .expect("cmd_sets_src");
+    let cmd_sets_dst = Tensor::zeros(&ctx, &[3], DType::U32).expect("cmd_sets_dst");
+
+    let y0_ref = Tensor::zeros(&ctx, &[19], DType::BF16).expect("y0_ref");
+    let y1_ref = Tensor::zeros(&ctx, &[5], DType::F32).expect("y1_ref");
+
+    let pass = ctx.begin_concurrent().expect("pass");
+    // Exercise both:
+    //  1) concurrent copy_buffer -> level_barrier -> compute + chained indirect barrier, and
+    //  2) concurrent copy_buffer -> memory_barrier_indirect directly.
+    pass.copy_buffer(x_src.buffer(), 0, x_dst.buffer(), 0, x_src.byte_len())
+        .expect("copy x");
+    pass.copy_buffer(
+        cmd_single_src.buffer(),
+        0,
+        cmd_single_dst.buffer(),
+        0,
+        cmd_single_src.byte_len(),
+    )
+    .expect("copy cmd single");
+    pass.level_barrier(&[&x_dst, &cmd_single_dst]).expect("level_barrier");
+    pass.copy_buffer(
+        cmd_sets_src.buffer(),
+        0,
+        cmd_sets_dst.buffer(),
+        0,
+        cmd_sets_src.byte_len(),
+    )
+    .expect("copy cmd sets");
+    pass.memory_barrier_indirect().expect("barrier_indirect");
+    gemv_quant_indirect(&ctx, &pass, &w0, &x_dst, &y0_ind, &cmd_single_dst)
+        .expect("indirect single");
+    gemv_quant_sets_indirect(
+        &ctx,
+        &pass,
+        &x_dst,
+        &[(&w0, &y0_sets), (&w1, &y1_sets)],
+        &cmd_sets_dst,
+    )
+    .expect("indirect sets");
+    gemv_quant(&ctx, &pass, &w0, &x_src, &y0_ref).expect("ref 0");
+    gemv_quant(&ctx, &pass, &w1, &x_src, &y1_ref).expect("ref 1");
+    pass.commit_wait().expect("commit");
+
+    assert_eq!(output_bits(&y0_ind), output_bits(&y0_ref), "indirect single mismatch");
+    assert_eq!(output_bits(&y0_sets), output_bits(&y0_ref), "indirect set 0 mismatch");
+    assert_eq!(output_bits(&y1_sets), output_bits(&y1_ref), "indirect set 1 mismatch");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_sets_router_bf16_topk_e8_matches_separate() {
+    use crate::gguf::GgmlType;
+    use crate::kernels::moe::moe_router_topk;
+    use crate::kernels::qwen_gguf::{QWeight, gemv_sets as gguf_gemv_sets};
+
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let make_q8 = |rng: &mut StdRng, n: usize, k: usize, gs: usize| -> QuantWeights {
+        let groups = k / gs;
+        let codes: Vec<u32> = (0..n * (k / 4)).map(|_| rng.r#gen::<u32>()).collect();
+        let scales: Vec<u16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(0.001f32..0.02)).to_bits())
+            .collect();
+        let biases: Vec<u16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(-0.5f32..0.5)).to_bits())
+            .collect();
+        QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[n, k / 4],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("biases"),
+            group_size: gs,
+            bits: 8,
+        }
+    };
+    let rand_vec = |rng: &mut StdRng, n: usize, lo: f32, hi: f32| -> Vec<f32> {
+        (0..n).map(|_| rng.gen_range(lo..hi)).collect()
+    };
+    let mut rng = StdRng::seed_from_u64(0xB1F6_E801);
+    let (k, n0, n1) = (2048usize, 1024usize, 1usize);
+    let x_f = cpu_ref::round_bf16(&rand_vec(&mut rng, k, -1.0, 1.0));
+    let w0 = make_q8(&mut rng, n0, k, 128);
+    let w1 = make_q8(&mut rng, n1, k, 64);
+    let x = Tensor::from_f32_as_bf16(&ctx, &x_f, &[k]).expect("x");
+    for (e, top_k, renorm) in
+        [(256usize, 8usize, true), (256, 8, false), (130, 6, true)]
+    {
+        let rw_f = cpu_ref::round_bf16(&rand_vec(&mut rng, e * k, -0.25, 0.25));
+        let rw_t = Tensor::from_f32_as_bf16(&ctx, &rw_f, &[e, k]).expect("rw");
+        let rw = QWeight::new(rw_t, GgmlType::Bf16, k, e).expect("qweight");
+        let y0_ref = Tensor::zeros(&ctx, &[n0], DType::BF16).expect("y0_ref");
+        let y1_ref = Tensor::zeros(&ctx, &[n1], DType::F32).expect("y1_ref");
+        let logits_ref = Tensor::zeros(&ctx, &[e], DType::F32).expect("logits_ref");
+        let idx_ref = Tensor::zeros(&ctx, &[top_k], DType::U32).expect("idx_ref");
+        let sc_ref = Tensor::zeros(&ctx, &[top_k], DType::F32).expect("sc_ref");
+
+        let y0_f = Tensor::zeros(&ctx, &[n0], DType::BF16).expect("y0_f");
+        let y1_f = Tensor::zeros(&ctx, &[n1], DType::F32).expect("y1_f");
+        let logits_f = Tensor::zeros(&ctx, &[e], DType::F32).expect("logits_f");
+        let idx_f = Tensor::zeros(&ctx, &[top_k], DType::U32).expect("idx_f");
+        let sc_f = Tensor::zeros(&ctx, &[top_k], DType::F32).expect("sc_f");
+        let done = Tensor::zeros(&ctx, &[1], DType::U32).expect("done");
+
+        let target = RouterBf16TopkTarget {
+            w: &rw,
+            logits: &logits_f,
+            indices: &idx_f,
+            scores: &sc_f,
+            done: &done,
+            renorm,
+        };
+        assert!(gemv_q8_r1_i8_sets_router_bf16_topk_e8_supported(
+            &ctx,
+            &x,
+            (&w0, &y0_f),
+            (&w1, &y1_f),
+            &target,
+        ));
+
+        let pass = ctx.begin().expect("pass");
+        gemv_quant_sets(&ctx, &pass, &x, &[(&w0, &y0_ref), (&w1, &y1_ref)])
+            .expect("ref q8 sets");
+        gguf_gemv_sets(&ctx, &pass, &x, &[(&rw, &logits_ref)], 1, k, None)
+            .expect("ref bf16 router");
+        pass.level_barrier(&[&logits_ref]).expect("bar");
+        moe_router_topk(&ctx, &pass, &logits_ref, &idx_ref, &sc_ref, renorm)
+            .expect("ref topk");
+
+        for _ in 0..4 {
+            gemv_q8_r1_i8_sets_router_bf16_topk_e8(
+                &ctx,
+                &pass,
+                &x,
+                (&w0, &y0_f),
+                (&w1, &y1_f),
+                &target,
+            )
+            .expect("fused");
+            pass.level_barrier(&[&y0_f, &y1_f, &logits_f, &idx_f, &sc_f, &done])
+                .expect("bar");
+        }
+        pass.commit_wait().expect("wait");
+
+        assert_eq!(
+            output_bits(&y0_f),
+            output_bits(&y0_ref),
+            "y0 e={e} renorm={renorm}"
+        );
+        assert_eq!(
+            output_bits(&y1_f),
+            output_bits(&y1_ref),
+            "y1 e={e} renorm={renorm}"
+        );
+        assert_eq!(
+            logits_f.raw_bytes(),
+            logits_ref.raw_bytes(),
+            "logits e={e} renorm={renorm}"
+        );
+        assert_eq!(idx_f.raw_bytes(), idx_ref.raw_bytes(), "idx e={e} renorm={renorm}");
+        assert_eq!(
+            sc_f.raw_bytes(),
+            sc_ref.raw_bytes(),
+            "scores e={e} renorm={renorm}"
+        );
+        assert_eq!(done.raw_bytes(), &[0u8; 4], "done counter not reset");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_q8_r1_i8_bf16_conv4_matches_separate() {
+    use crate::kernels::gdn::conv1d_step;
+
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let make_q8 = |rng: &mut StdRng, n: usize, k: usize, gs: usize| -> QuantWeights {
+        let groups = k / gs;
+        let codes: Vec<u32> = (0..n * (k / 4)).map(|_| rng.r#gen::<u32>()).collect();
+        let scales: Vec<u16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(0.001f32..0.02)).to_bits())
+            .collect();
+        let biases: Vec<u16> = (0..n * groups)
+            .map(|_| bf16::from_f32(rng.gen_range(-0.5f32..0.5)).to_bits())
+            .collect();
+        QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[n, k / 4],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[n, groups],
+                DType::BF16,
+            )
+            .expect("biases"),
+            group_size: gs,
+            bits: 8,
+        }
+    };
+    let rand_vec = |rng: &mut StdRng, n: usize, lo: f32, hi: f32| -> Vec<f32> {
+        (0..n).map(|_| rng.gen_range(lo..hi)).collect()
+    };
+    let mut rng = StdRng::seed_from_u64(0xC04F_0004);
+    let (k, conv_c, n) = (512usize, 128usize, 256usize);
+    let w = make_q8(&mut rng, n, k, 64);
+    let x_f = cpu_ref::round_bf16(&rand_vec(&mut rng, k, -1.0, 1.0));
+    let win_f = cpu_ref::round_bf16(&rand_vec(&mut rng, 3 * conv_c, -1.0, 1.0));
+    let cw_f = cpu_ref::round_bf16(&rand_vec(&mut rng, 4 * conv_c, -0.5, 0.5));
+
+    let x = Tensor::from_f32_as_bf16(&ctx, &x_f, &[k]).expect("x");
+    let cw = Tensor::from_f32_as_bf16(&ctx, &cw_f, &[4, conv_c]).expect("cw");
+
+    let win_ref =
+        Tensor::from_f32_as_bf16(&ctx, &win_f, &[conv_c, 3]).expect("win_ref");
+    let y_ref = Tensor::zeros(&ctx, &[n], DType::BF16).expect("y_ref");
+    let qkv_ref = Tensor::zeros(&ctx, &[conv_c], DType::BF16).expect("qkv_ref");
+
+    let win_f_t = Tensor::from_f32_as_bf16(&ctx, &win_f, &[conv_c, 3]).expect("win_f");
+    let y_f = Tensor::zeros(&ctx, &[n], DType::BF16).expect("y_f");
+    let qkv_f = Tensor::zeros(&ctx, &[conv_c], DType::BF16).expect("qkv_f");
+
+    assert!(gemv_q8_r1_i8_bf16_conv4_supported(
+        &ctx, &w, &x, &y_f, &win_f_t, &cw, &qkv_f
+    ));
+    for step in 0..3 {
+        let x_step = cpu_ref::round_bf16(&rand_vec(&mut rng, k, -1.0, 1.0));
+        let x_t = Tensor::from_f32_as_bf16(&ctx, &x_step, &[k]).expect("x_t");
+        let pass = ctx.begin().expect("pass");
+        gemv_quant(&ctx, &pass, &w, &x_t, &y_ref).expect("ref gemv");
+        pass.level_barrier(&[&y_ref]).expect("bar");
+        let qkv_in_ref = y_ref.view(0, &[conv_c]).expect("view");
+        conv1d_step(&ctx, &pass, &win_ref, &qkv_in_ref, &cw, &qkv_ref)
+            .expect("ref conv");
+
+        gemv_q8_r1_i8_bf16_conv4(&ctx, &pass, &w, &x_t, &y_f, &win_f_t, &cw, &qkv_f)
+            .expect("fused");
+        pass.commit_wait().expect("wait");
+
+        assert_eq!(win_f_t.raw_bytes(), win_ref.raw_bytes(), "conv window step={step}");
+        assert_eq!(
+            &y_f.raw_bytes()[conv_c * 2..],
+            &y_ref.raw_bytes()[conv_c * 2..],
+            "y tail step={step}"
+        );
+        assert_eq!(
+            qkv_f.raw_bytes(),
+            qkv_ref.raw_bytes(),
+            "qkv_conv bit-exact step={step}"
+        );
+    }
+}

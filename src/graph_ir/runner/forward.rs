@@ -1979,14 +1979,14 @@ fn dispatch_gguf_gemv_grouped(
             continue;
         }
         group.clear();
-        let (w0, y0) = sets[i];
-        let key = (w0.ty, w0.layout, w0.cols, w0.row_bytes, y0.dtype());
+        let (w0, _y0) = sets[i];
+        let key = (w0.ty, w0.layout, w0.cols, w0.row_bytes);
         for j in i..sets.len() {
             if done[j] {
                 continue;
             }
             let (wj, yj) = sets[j];
-            if (wj.ty, wj.layout, wj.cols, wj.row_bytes, yj.dtype()) == key {
+            if (wj.ty, wj.layout, wj.cols, wj.row_bytes) == key {
                 done[j] = true;
                 group.push((wj, yj));
                 if group.len() == 4 {
@@ -2061,6 +2061,7 @@ pub(super) fn qweight_route(
             #[cfg(target_os = "linux")]
             {
                 if q.ty == GgmlType::Q4K
+                    && q.layout == glm53::QWeightLayout::RowMajor
                     && qwen_gguf::i8_q4k_dense_enabled(ctx)
                     && q.cols.is_multiple_of(256)
                     && q.t.binding().1.is_multiple_of(2)
@@ -2441,8 +2442,11 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
             && ctx.matrix_units()
             && m > qwen_gguf::GEMV_MAX_ROWS_CMAT
         {
-            let all_q4k = gw.parts.iter().zip(out_tensors).all(|(part, dst)| {
-                qweight_route(
+            let mut q4k_sets: Vec<(&[QWeight], &Tensor)> = Vec::new();
+            let mut q8_sets: Vec<(&[QWeight], &Tensor)> = Vec::new();
+            let mut other_parts: Vec<(&QWeight, &Tensor)> = Vec::new();
+            for (part, dst) in gw.parts.iter().zip(out_tensors) {
+                match qweight_route(
                     ctx,
                     part,
                     inp,
@@ -2450,43 +2454,60 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
                     dst.dtype(),
                     scratch_bytes,
                     f32_scratch_elems,
-                ) == Some(GgufRoute::I8Q4k)
-            });
-            let all_q8_0 = !all_q4k
-                && gw.parts.iter().zip(out_tensors).all(|(part, dst)| {
-                    qweight_route(
-                        ctx,
-                        part,
-                        inp,
-                        m,
-                        dst.dtype(),
-                        scratch_bytes,
-                        f32_scratch_elems,
-                    ) == Some(GgufRoute::I8Q8_0)
-                });
-            if all_q4k || all_q8_0 {
-                let sets: Vec<(&[QWeight], &Tensor)> = gw
-                    .parts
-                    .iter()
-                    .zip(out_tensors)
-                    .map(|(part, dst)| (std::slice::from_ref(part), dst))
-                    .collect();
-                if all_q4k {
+                ) {
+                    Some(GgufRoute::I8Q4k) => {
+                        q4k_sets.push((std::slice::from_ref(part), dst));
+                    }
+                    Some(GgufRoute::I8Q8_0) => {
+                        q8_sets.push((std::slice::from_ref(part), dst));
+                    }
+                    _ => other_parts.push((part, dst)),
+                }
+            }
+            if !q4k_sets.is_empty() || !q8_sets.is_empty() {
+                if !q4k_sets.is_empty() {
                     qwen_gguf::gemm_q4_k_i8_sets(
                         ctx,
                         p,
                         inp,
-                        &sets,
+                        &q4k_sets,
                         &exec.dequant_scratch,
                     )?;
-                } else {
+                    if !q8_sets.is_empty() || !other_parts.is_empty() {
+                        p.level_barrier(&[&exec.dequant_scratch])?;
+                    }
+                }
+                if !q8_sets.is_empty() {
                     qwen_gguf::gemm_q8_0_i8_sets(
                         ctx,
                         p,
                         inp,
-                        &sets,
+                        &q8_sets,
                         &exec.dequant_scratch,
                     )?;
+                    if !other_parts.is_empty() {
+                        p.level_barrier(&[&exec.dequant_scratch])?;
+                    }
+                }
+                let last_idx = other_parts.len().saturating_sub(1);
+                for (i, &(part, dst)) in other_parts.iter().enumerate() {
+                    let route = dispatch_qweight(
+                        ctx,
+                        p,
+                        part,
+                        inp,
+                        dst,
+                        m,
+                        &exec.dequant_scratch,
+                        &exec.f32_gemm_scratch,
+                    )?;
+                    if i < last_idx {
+                        if route_uses_f32_scratch(route) {
+                            p.level_barrier(&[dst, &exec.f32_gemm_scratch])?;
+                        } else if route_uses_dequant_scratch(route) {
+                            p.level_barrier(&[dst, &exec.dequant_scratch])?;
+                        }
+                    }
                 }
                 true
             } else {
@@ -2549,7 +2570,7 @@ pub(super) fn dispatch_fused_linear_pass<'a>(
                     if route_uses_f32_scratch(route) {
                         p.level_barrier(&[dst, &exec.f32_gemm_scratch])?;
                     } else if route_uses_dequant_scratch(route) {
-                        p.level_barrier(&[dst])?;
+                        p.level_barrier(&[dst, &exec.dequant_scratch])?;
                     }
                 }
             }
@@ -2761,17 +2782,160 @@ pub(super) fn run_moe_block<'a>(
     let shared_gate_f32 = ms.shared_gate_f32.view(0, &[m])?;
     let shared_gate_open = ms.shared_gate_open.view(0, &[m])?;
 
-    dispatch_linear_pass(
-        ctx,
-        pass,
-        &m_cfg.router,
-        inp,
-        &router_logits,
-        m,
-        dequant_scratch,
-        f32_gemm_scratch,
-    )?;
-    {
+    let scratch_bytes = dequant_scratch.byte_len();
+    let f32_scratch_elems = f32_gemm_scratch.numel();
+
+    // Decode/verify MoE wave fusion: when router and shared expert input
+    // projections all route through GGUF GEMV (zero scratch usage), launch them
+    // in one unbarriered wave, then overlap top-k selection with either fused
+    // SwiGLU+Q8_0 shared_down or shared silu_mul_bf16 before a single barrier.
+    let mut shared_act_ready: Option<Tensor> = None;
+    let mut shared_down_done = false;
+    let fused_wave1 = if let (Some(sg), Some(su), Some(sd)) =
+        (&m_cfg.shared_gate, &m_cfg.shared_up, &m_cfg.shared_down)
+        && let (Some(rq), Some(sgq), Some(suq)) = (
+            gguf_part_if_gemv(
+                ctx,
+                &m_cfg.router,
+                inp,
+                m,
+                DType::F32,
+                scratch_bytes,
+                f32_scratch_elems,
+            ),
+            gguf_part_if_gemv(
+                ctx,
+                sg,
+                inp,
+                m,
+                DType::BF16,
+                scratch_bytes,
+                f32_scratch_elems,
+            ),
+            gguf_part_if_gemv(
+                ctx,
+                su,
+                inp,
+                m,
+                DType::BF16,
+                scratch_bytes,
+                f32_scratch_elems,
+            ),
+        ) {
+        let seg_part = match &m_cfg.shared_expert_gate {
+            Some(seg) => gguf_part_if_gemv(
+                ctx,
+                seg,
+                inp,
+                m,
+                DType::F32,
+                scratch_bytes,
+                f32_scratch_elems,
+            ),
+            None => None,
+        };
+        if m_cfg.shared_expert_gate.is_none() || seg_part.is_some() {
+            let si = sg.out_features();
+            let g_s = ms
+                .shared_g
+                .as_ref()
+                .context("shared_g scratch missing")?
+                .view(0, &[m, si])?;
+            let u_s = ms
+                .shared_u
+                .as_ref()
+                .context("shared_u scratch missing")?
+                .view(0, &[m, si])?;
+            let a_s = ms
+                .shared_a
+                .as_ref()
+                .context("shared_a scratch missing")?
+                .view(0, &[m, si])?;
+            let mut wave1: Vec<(&QWeight, &Tensor)> = Vec::with_capacity(4);
+            wave1.push((rq, &router_logits));
+            wave1.push((sgq, &g_s));
+            wave1.push((suq, &u_s));
+            if let Some(segq) = seg_part {
+                wave1.push((segq, &shared_gate_f32));
+            }
+            let p = open_pass(ctx, pass)?;
+            dispatch_gguf_gemv_grouped(ctx, p, inp, &wave1, m)?;
+            if seg_part.is_some() {
+                p.level_barrier(&[&router_logits, &g_s, &u_s, &shared_gate_f32])?;
+            } else {
+                p.level_barrier(&[&router_logits, &g_s, &u_s])?;
+            }
+            if m == 1 {
+                let rl1 = router_logits.view(0, &[e])?;
+                let idx1 = topk_idx.view(0, &[k])?;
+                let sc1 = topk_scores.view(0, &[k])?;
+                moe::moe_router_topk(ctx, p, &rl1, &idx1, &sc1, m_cfg.norm_topk_prob)?;
+            } else {
+                moe::moe_router_topk_rows(
+                    ctx,
+                    p,
+                    &router_logits,
+                    &topk_idx,
+                    &topk_scores,
+                    m_cfg.norm_topk_prob,
+                )?;
+            }
+            #[cfg(target_os = "linux")]
+            let fused_sd = match sd {
+                LinearWeights::Gguf(gw)
+                    if gw.parts.len() == 1
+                        && qwen_gguf::gemv_q8_0_from_swiglu_supported(
+                            ctx,
+                            &gw.parts[0],
+                            &g_s,
+                            &u_s,
+                            m,
+                        ) =>
+                {
+                    Some(&gw.parts[0])
+                }
+                _ => None,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let fused_sd: Option<&QWeight> = None;
+            if let Some(sdq) = fused_sd {
+                #[cfg(target_os = "linux")]
+                qwen_gguf::gemv_q8_0_from_swiglu(
+                    ctx,
+                    p,
+                    &g_s,
+                    &u_s,
+                    sdq,
+                    &shared_buf,
+                    m,
+                )?;
+                let _ = sdq;
+                shared_down_done = true;
+                p.level_barrier(&[&topk_idx, &topk_scores, &shared_buf])?;
+            } else {
+                elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
+                p.level_barrier(&[&topk_idx, &topk_scores, &a_s])?;
+                shared_act_ready = Some(a_s);
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !fused_wave1 {
+        dispatch_linear_pass(
+            ctx,
+            pass,
+            &m_cfg.router,
+            inp,
+            &router_logits,
+            m,
+            dequant_scratch,
+            f32_gemm_scratch,
+        )?;
         let p = open_pass(ctx, pass)?;
         if m == 1 {
             let rl1 = router_logits.view(0, &[e])?;
@@ -2790,6 +2954,38 @@ pub(super) fn run_moe_block<'a>(
         }
         p.level_barrier(&[&topk_idx, &topk_scores])?;
     }
+
+    let finish_shared = |pass: &mut Option<ComputePass<'a>>| -> Result<bool> {
+        if shared_down_done {
+            return Ok(true);
+        }
+        if let Some(a_s) = &shared_act_ready {
+            let sd = m_cfg.shared_down.as_ref().context("shared_down missing")?;
+            dispatch_linear_pass(
+                ctx,
+                pass,
+                sd,
+                a_s,
+                &shared_buf,
+                m,
+                dequant_scratch,
+                f32_gemm_scratch,
+            )?;
+            return Ok(true);
+        }
+        dispatch_shared_expert(
+            ctx,
+            pass,
+            m_cfg,
+            inp,
+            m,
+            dequant_scratch,
+            f32_gemm_scratch,
+            &shared_buf,
+            &shared_gate_f32,
+            ms,
+        )
+    };
 
     #[cfg(target_os = "linux")]
     let ext_moe_ok = match (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down) {
@@ -2841,18 +3037,7 @@ pub(super) fn run_moe_block<'a>(
             )?;
             p.level_barrier(&[&expert_act])?;
         }
-        let has_shared = dispatch_shared_expert(
-            ctx,
-            pass,
-            m_cfg,
-            inp,
-            m,
-            dequant_scratch,
-            f32_gemm_scratch,
-            &shared_buf,
-            &shared_gate_f32,
-            ms,
-        )?;
+        let has_shared = finish_shared(pass)?;
         let shared_gate = if m_cfg.shared_expert_gate.is_some() {
             &shared_gate_f32
         } else {
@@ -2932,18 +3117,7 @@ pub(super) fn run_moe_block<'a>(
             )?;
             p.level_barrier(&[&expert_act])?;
         }
-        let has_shared = dispatch_shared_expert(
-            ctx,
-            pass,
-            m_cfg,
-            inp,
-            1,
-            dequant_scratch,
-            f32_gemm_scratch,
-            &shared_buf,
-            &shared_gate_f32,
-            ms,
-        )?;
+        let has_shared = finish_shared(pass)?;
         let shared_gate = if m_cfg.shared_expert_gate.is_some() {
             &shared_gate_f32
         } else {
@@ -2985,6 +3159,44 @@ pub(super) fn run_moe_block<'a>(
             && inter > 0
             && h > 0
             && e > 0;
+        #[cfg(target_os = "linux")]
+        let grouped_i8 = m >= 16
+            && shapes_match
+            && e <= 512
+            && ctx.matrix16_int8()
+            && qwen_gguf::i8_moe_enabled(ctx)
+            && qwen_gguf::moe_grouped_i8_supports(gq.ty, dq.ty)
+            && inter == dq.cols
+            && inter.is_multiple_of(if dq.ty == GgmlType::Q2K { 64 } else { 32 })
+            && h.is_multiple_of(64)
+            && gq.cols.is_multiple_of(
+                if matches!(gq.ty, GgmlType::Q4K | GgmlType::Q2K | GgmlType::Iq2Xxs) {
+                    256
+                } else {
+                    64
+                },
+            )
+            && dq.cols.is_multiple_of(
+                if matches!(dq.ty, GgmlType::Q4K | GgmlType::Q2K) {
+                    256
+                } else {
+                    64
+                },
+            )
+            && gq.t.binding().1.is_multiple_of(2)
+            && uq.t.binding().1.is_multiple_of(2)
+            && dq.t.binding().1.is_multiple_of(2)
+            && dequant_scratch.binding().1.is_multiple_of(8)
+            && qwen_gguf::moe_grouped_i8_x_bytes_for(m, gq.cols, gq.ty)
+                .is_some_and(|need| dequant_scratch.byte_len() >= need)
+            && ms.gguf_group(dq.cols, h).is_some_and(|sc| {
+                sc.capacity() >= m * k
+                    && sc.act.binding().1.is_multiple_of(8)
+                    && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), inter, dq.ty)
+                        .is_some_and(|need| sc.act.byte_len() >= need)
+            });
+        #[cfg(not(target_os = "linux"))]
+        let grouped_i8 = false;
         let grouped_cmat = m > 1
             && shapes_match
             && e <= 512
@@ -3003,19 +3215,8 @@ pub(super) fn run_moe_block<'a>(
             && gq.cols.is_multiple_of(32)
             && dq.cols.is_multiple_of(32)
             && ms.gguf_group(dq.cols, h).is_some_and(|sc| sc.capacity() >= m * k);
-        if grouped_cmat || grouped_sgemm {
-            let has_shared = dispatch_shared_expert(
-                ctx,
-                pass,
-                m_cfg,
-                inp,
-                m,
-                dequant_scratch,
-                f32_gemm_scratch,
-                &shared_buf,
-                &shared_gate_f32,
-                ms,
-            )?;
+        if grouped_i8 || grouped_cmat || grouped_sgemm {
+            let has_shared = finish_shared(pass)?;
             let shared = if has_shared {
                 let sg = if m_cfg.shared_expert_gate.is_some() {
                     &shared_gate_f32
@@ -3028,6 +3229,30 @@ pub(super) fn run_moe_block<'a>(
             };
             let sc = ms.gguf_group(dq.cols, h).context("MoE group scratch missing")?;
             let p = open_pass(ctx, pass)?;
+            #[cfg(target_os = "linux")]
+            if grouped_i8 {
+                qwen_gguf::moe_grouped_i8(
+                    ctx,
+                    p,
+                    gq,
+                    uq,
+                    dq,
+                    inter,
+                    h,
+                    inp,
+                    &topk_idx,
+                    &topk_scores,
+                    shared,
+                    out,
+                    sc,
+                    dequant_scratch,
+                    None,
+                    m,
+                    k,
+                    e,
+                )?;
+                return p.memory_barrier();
+            }
             if grouped_cmat {
                 qwen_gguf::moe_grouped(
                     ctx,
@@ -3077,7 +3302,7 @@ pub(super) fn run_moe_block<'a>(
             && gq.cols.is_multiple_of(32)
             && inter.is_multiple_of(32);
         if ungrouped_ok {
-            {
+            let has_shared = if shared_down_done {
                 let p = open_pass(ctx, pass)?;
                 qwen_gguf::moe_gate_up(
                     ctx,
@@ -3092,19 +3317,63 @@ pub(super) fn run_moe_block<'a>(
                     k,
                 )?;
                 p.level_barrier(&[&expert_act])?;
-            }
-            let has_shared = dispatch_shared_expert(
-                ctx,
-                pass,
-                m_cfg,
-                inp,
-                m,
-                dequant_scratch,
-                f32_gemm_scratch,
-                &shared_buf,
-                &shared_gate_f32,
-                ms,
-            )?;
+                true
+            } else if let Some(a_s) = &shared_act_ready
+                && let Some(sd) = &m_cfg.shared_down
+                && linear_uses_gpu_for(
+                    ctx,
+                    sd,
+                    a_s,
+                    m,
+                    shared_buf.dtype(),
+                    scratch_bytes,
+                    f32_scratch_elems,
+                )
+            {
+                let p = open_pass(ctx, pass)?;
+                qwen_gguf::moe_gate_up(
+                    ctx,
+                    p,
+                    gq,
+                    uq,
+                    inter,
+                    inp,
+                    &topk_idx,
+                    &expert_act,
+                    m,
+                    k,
+                )?;
+                dispatch_linear(
+                    ctx,
+                    p,
+                    sd,
+                    a_s,
+                    &shared_buf,
+                    m,
+                    dequant_scratch,
+                    f32_gemm_scratch,
+                )?;
+                p.level_barrier(&[&expert_act, &shared_buf])?;
+                true
+            } else {
+                {
+                    let p = open_pass(ctx, pass)?;
+                    qwen_gguf::moe_gate_up(
+                        ctx,
+                        p,
+                        gq,
+                        uq,
+                        inter,
+                        inp,
+                        &topk_idx,
+                        &expert_act,
+                        m,
+                        k,
+                    )?;
+                    p.level_barrier(&[&expert_act])?;
+                }
+                finish_shared(pass)?
+            };
             let shared = has_shared.then(|| {
                 let sg = if m_cfg.shared_expert_gate.is_some() {
                     &shared_gate_f32
@@ -4504,57 +4773,98 @@ fn run_gdn_block_layout<'a>(
                                 .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
                             let y_r = y_bf.view(off * v_dim, &[run.len, v_dim])?;
                             let conv_win_v = conv_win.view(0, &[qkv_dim, 3])?;
-                            let qk_norm = gs
-                                .qk_norm_bf16
-                                .view(off * qk_stride, &[run.len, qk_stride])?;
-                            let decay = gs
-                                .decay_f32
-                                .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
-                            let beta_f = gs
-                                .beta_f32
-                                .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
-                            let staging = gdn::GdnRegscanStaging {
-                                qk_norm: &qk_norm,
-                                decay: &decay,
-                                beta: &beta_f,
-                                chunk: None,
+                            #[cfg(target_os = "linux")]
+                            let fused_verify = if run.len <= 16 {
+                                gdn::gdn_verify_conv_gated_fused(
+                                    ctx,
+                                    p,
+                                    &qkv_r,
+                                    &conv_win_v,
+                                    &win_out,
+                                    &gdn.conv_w_bf16_kc,
+                                    &alpha_r,
+                                    &beta_r,
+                                    &gdn.a_log_f32,
+                                    &gdn.dt_bias_bf16,
+                                    st.state,
+                                    &gate_r,
+                                    &gdn.norm_w_f32,
+                                    &y_r,
+                                    scale,
+                                    gdn.k_heads,
+                                    gdn::GdnVerifyRollback::None,
+                                    None,
+                                    true,
+                                    gdn.eps,
+                                    gdn::GdnGate::Silu,
+                                )?
+                            } else {
+                                false
                             };
-                            gdn::conv1d_prefill(
-                                ctx,
-                                p,
-                                &conv_win_v,
-                                &win_out,
-                                &qkv_r,
-                                &gdn.conv_w_bf16_kc,
-                                &conv_out_r,
-                            )?;
-                            p.memory_barrier()?;
-                            elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
-                            gdn::gdn_prefill(
-                                ctx,
-                                p,
-                                &conv_out_r,
-                                &alpha_r,
-                                &beta_r,
-                                &gdn.a_log_f32,
-                                &gdn.dt_bias_bf16,
-                                &staging,
-                                st.state,
-                                &y_r,
-                                scale,
-                                gdn.k_heads,
-                            )?;
-                            p.memory_barrier()?;
-                            gdn::gated_rmsnorm(
-                                ctx,
-                                p,
-                                &y_r,
-                                &gate_r,
-                                &gdn.norm_w_f32,
-                                &y_r,
-                                gdn.eps,
-                                gdn::GdnGate::Silu,
-                            )?;
+                            #[cfg(not(target_os = "linux"))]
+                            let fused_verify = false;
+                            if fused_verify {
+                                p.memory_barrier()?;
+                                elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
+                                if off + run.len < m {
+                                    p.memory_barrier()?;
+                                }
+                            } else {
+                                let qk_norm = gs
+                                    .qk_norm_bf16
+                                    .view(off * qk_stride, &[run.len, qk_stride])?;
+                                let decay = gs
+                                    .decay_f32
+                                    .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
+                                let beta_f = gs
+                                    .beta_f32
+                                    .view(off * gdn.v_heads, &[run.len, gdn.v_heads])?;
+                                let staging = gdn::GdnRegscanStaging {
+                                    qk_norm: &qk_norm,
+                                    decay: &decay,
+                                    beta: &beta_f,
+                                    chunk: None,
+                                };
+                                gdn::conv1d_prefill(
+                                    ctx,
+                                    p,
+                                    &conv_win_v,
+                                    &win_out,
+                                    &qkv_r,
+                                    &gdn.conv_w_bf16_kc,
+                                    &conv_out_r,
+                                )?;
+                                p.memory_barrier()?;
+                                elementwise::copy_words(ctx, p, &win_out, &conv_win_v)?;
+                                gdn::gdn_prefill(
+                                    ctx,
+                                    p,
+                                    &conv_out_r,
+                                    &alpha_r,
+                                    &beta_r,
+                                    &gdn.a_log_f32,
+                                    &gdn.dt_bias_bf16,
+                                    &staging,
+                                    st.state,
+                                    &y_r,
+                                    scale,
+                                    gdn.k_heads,
+                                )?;
+                                p.memory_barrier()?;
+                                gdn::gated_rmsnorm(
+                                    ctx,
+                                    p,
+                                    &y_r,
+                                    &gate_r,
+                                    &gdn.norm_w_f32,
+                                    &y_r,
+                                    gdn.eps,
+                                    gdn::GdnGate::Silu,
+                                )?;
+                                if off + run.len < m {
+                                    p.memory_barrier()?;
+                                }
+                            }
                         }
                         off += run.len;
                     }

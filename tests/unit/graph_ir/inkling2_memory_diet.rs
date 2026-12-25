@@ -181,8 +181,7 @@ fn want_stream_accounts_for_vision_tower_bytes() {
         est_no_vision.total_bytes() as f64 / (1u64 << 30) as f64
     );
 
-    let est_with_vision =
-        ResidentEstimate { vision_bytes: 600 * MIB, ..est_no_vision };
+    let est_with_vision = ResidentEstimate { vision_bytes: 600 * MIB, ..est_no_vision };
     assert!(
         est_with_vision.should_stream(limit_8_2_gib),
         "UD-IQ2_XXS + 600 MiB vision (Q8 KV, 1 ckpt, no drafter, {:.2} GiB) must stream under 8.2 GiB",

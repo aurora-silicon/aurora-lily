@@ -1,0 +1,135 @@
+#version 460
+// DFlash2 draft-block projections on 8x8x8 cooperative matrices.
+//
+// A draft pass runs every layer over the whole block (5 to 8 rows), so its
+// GEMMs do up to eight times the arithmetic of a one-row GEMV over the same
+// weights. The row-exact GEMVs (qwen_gguf_g16_gemv.comp) spend that on
+// widening the activations for each weight row; here BF16 -> F32 matrices take
+// them as they are. Weights round to BF16, as in the prefill GEMMs, so a
+// result differs from the GEMV's in the last bits: fine for a proposal, not
+// for a verify pass.
+//
+// Buffers: 0 X (bf16 [m, K]), 1..4 W (Q4_K [N_s, K]), 5..8 Y (bf16 or f32
+// [m, N_s]). Params: 9 K (% 256 == 0), 10..13 row bytes, 14..17 N_s, 18 m
+// (<= 8), 19 mask of the bf16 outputs.
+//
+// 128 threads: four subgroups over the same 32 weight rows, each with its own
+// 64 values of every 256-value block, summed at the end.
+#define LILY_PRECISE_ISOLATED
+#define LILY_BF16_BITS
+#include "common.glsl"
+#include "glm53_quant.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+#ifdef KERNEL_dflash2_gemm_q4_k
+#define MatA8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+// Per subgroup: 32 weight rows and 8 activation rows of 32 values.
+shared bfloat16_t dg_w[4u * 32u * 32u];
+shared bfloat16_t dg_x[4u * 8u * 32u];
+shared float dg_part[4u * 4u * 64u];
+
+// Round to nearest with ties away from zero; `x` is finite.
+bfloat16_t dg_bf16(float x) {
+    return uintBitsToBFloat16EXT(uint16_t((floatBitsToUint(x) + 0x8000u) >> 16u));
+}
+
+void dg_subgroup_barrier() {
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+}
+
+void main() {
+    const uint K = arg_u32(9);
+    const uint m = arg_u32(18);
+    uint tg = gl_WorkGroupID.x, set = 0u, N = arg_u32(14);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + 31u) / 32u;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(15u + s);
+        }
+    }
+    const uint n0 = tg * 32u;
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint64_t w_row = arg(1u + set) + uint64_t(min(n0 + lane, N - 1u)) * uint64_t(arg_u32(10u + set));
+    const uint xi = lane >> 2u, xk = (lane & 3u) * 8u;
+    const uint64_t x_row = arg(0) + 2u * (uint64_t(min(xi, m - 1u)) * uint64_t(K) + uint64_t(64u * sg + xk));
+    const uint wb = sg * 1024u, xb = sg * 256u;
+    const uint ssh = 16u * (sg & 1u);
+
+    MatC8 acc[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) acc[j] = MatC8(0.0);
+    for (uint b = 0u; b < K >> 8u; b++) {
+        U32x4 w = U32x4(w_row);
+        const uvec4 hd = w.v[9u * b];
+        const uvec4 q0 = w.v[9u * b + 1u + 2u * sg], q1 = w.v[9u * b + 2u + 2u * sg];
+        const uint sa = hd.y >> ssh, sm = hd.z >> ssh, sx = hd.w >> ssh;
+        const uint scales = sg >= 2u ? (sx & 0x0f0fu) | ((sa >> 2u) & 0x3030u) : sa & 0x3f3fu;
+        const uint mins = sg >= 2u ? ((sx >> 4u) & 0x0f0fu) | ((sm >> 2u) & 0x3030u) : sm & 0x3f3fu;
+        const float d = glm53_h2f(hd.x & 0xffffu), dm = glm53_h2f(hd.x >> 16u);
+        // The low nibbles are the first 32 of the 64 values, the high ones the rest.
+        [[unroll]] for (uint hf = 0u; hf < 2u; hf++) {
+            const float fx = d * float(hf == 0u ? scales & 63u : scales >> 8u);
+            const float fy = dm * float(hf == 0u ? mins & 63u : mins >> 8u);
+            [[unroll]] for (uint c = 0u; c < 8u; c++) {
+                const uint v = c < 4u ? q0[c] : q1[c - 4u];
+                // Codes 0..15 as FP16 by their bits: 1024 + code, or 64 + code in place.
+                f16vec2 e, o;
+                if (hf == 0u) {
+                    e = uint16BitsToFloat16(unpack16(0x64006400u | (v & 0x000f000fu))) - f16vec2(1024.0);
+                    o = uint16BitsToFloat16(unpack16(0x64006400u | ((v >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
+                } else {
+                    e = uint16BitsToFloat16(unpack16(0x54005400u | (v & 0x00f000f0u))) - f16vec2(64.0);
+                    o = uint16BitsToFloat16(unpack16(0x54005400u | ((v >> 8u) & 0x00f000f0u))) - f16vec2(64.0);
+                }
+                const uint dst = wb + lane * 32u + 4u * c;
+                dg_w[dst] = dg_bf16(fma(fx, float(e.x), -fy));
+                dg_w[dst + 1u] = dg_bf16(fma(fx, float(o.x), -fy));
+                dg_w[dst + 2u] = dg_bf16(fma(fx, float(e.y), -fy));
+                dg_w[dst + 3u] = dg_bf16(fma(fx, float(o.y), -fy));
+            }
+            const uvec4 xv = xi < m ? U32x4(x_row + 512u * uint64_t(b) + 64u * hf).v[0] : uvec4(0u);
+            const uint xd = xb + xi * 32u + xk;
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                dg_x[xd + 2u * c] = uintBitsToBFloat16EXT(uint16_t(xv[c]));
+                dg_x[xd + 2u * c + 1u] = uintBitsToBFloat16EXT(uint16_t(xv[c] >> 16u));
+            }
+            dg_subgroup_barrier();
+            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                MatA8 ma;
+                coopMatLoad(ma, dg_x, xb + ks, 32u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    MatB8 mb;
+                    coopMatLoad(mb, dg_w, wb + 256u * j + ks, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[j] = coopMatMulAdd(ma, mb, acc[j]);
+                }
+            }
+            dg_subgroup_barrier();
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        coopMatStore(acc[j], dg_part, (sg * 4u + j) * 64u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    // 8 x 32 outputs over 128 threads.
+    const uint64_t Y = arg(5u + set);
+    const bool out_bf = ((arg_u32(19) >> set) & 1u) != 0u;
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint e = gl_LocalInvocationIndex + 128u * h;
+        const uint r = (e >> 3u) & 7u, n = n0 + 8u * (e >> 6u) + (e & 7u);
+        const float v = (dg_part[e] + dg_part[256u + e]) + (dg_part[512u + e] + dg_part[768u + e]);
+        if (n < N && r < m) {
+            const uint64_t idx = uint64_t(r) * uint64_t(N) + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(v);
+            else F32(Y + 4u * idx).v[0] = v;
+        }
+    }
+}
+#endif

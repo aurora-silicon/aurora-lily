@@ -8799,7 +8799,9 @@ fn gemm_q8_0_repacked_bx_matches_reference() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(0x5250_0803);
-    for (m, n, k) in [(17usize, 53usize, 64usize), (131, 256, 256), (512, 1024, 512)] {
+    for (m, n, k) in
+        [(17usize, 53usize, 64usize), (131, 256, 96), (131, 256, 256), (512, 1024, 512)]
+    {
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
         let cpu = mat(GgmlType::Q8_0, &raw, n, k);
         let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
@@ -8813,27 +8815,47 @@ fn gemm_q8_0_repacked_bx_matches_reference() {
         let txb = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
         let y_rep = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
         let y_raw = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+        let check_raw = k.is_multiple_of(64);
         run(&ctx, |p| {
             to_bf16(&ctx, p, &tx, &txb, m * k).unwrap();
             p.memory_barrier().unwrap();
             gemm_bx(&ctx, p, &w_rep, &txb, &y_rep, m).unwrap();
-            gemm_bx(&ctx, p, &w_raw, &txb, &y_raw, m).unwrap();
+            if check_raw {
+                gemm_bx(&ctx, p, &w_raw, &txb, &y_raw, m).unwrap();
+            }
         });
         let got_rep = y_rep.to_f32().unwrap();
-        let got_raw = y_raw.to_f32().unwrap();
-        let mut max_rep = 0.0f32;
-        let mut max_raw = 0.0f32;
-        for r in 0..m {
-            let want = cpu.mv(&x_f32[r * k..(r + 1) * k]);
-            for c in 0..n {
-                max_rep = max_rep.max((got_rep[r * n + c] - want[c]).abs());
-                max_raw = max_raw.max((got_raw[r * n + c] - want[c]).abs());
+        if check_raw {
+            let got_raw = y_raw.to_f32().unwrap();
+            let mut max_rep = 0.0f32;
+            let mut max_raw = 0.0f32;
+            for r in 0..m {
+                let want = cpu.mv(&x_f32[r * k..(r + 1) * k]);
+                for c in 0..n {
+                    max_rep = max_rep.max((got_rep[r * n + c] - want[c]).abs());
+                    max_raw = max_raw.max((got_raw[r * n + c] - want[c]).abs());
+                }
             }
+            assert!(
+                max_rep <= max_raw * 1.15 + 0.05,
+                "repacked bx max_err={max_rep} worse than raw bx max_err={max_raw} at M={m} N={n} K={k}"
+            );
+        } else {
+            // Raw gemm_bx requires K % 64 == 0; check repacked _bx4 directly against
+            // the CPU reference over the BF16-rounded input.
+            let xb_f32 = txb.to_f32().unwrap();
+            let mut max_rep = 0.0f32;
+            for r in 0..m {
+                let want = cpu.mv(&xb_f32[r * k..(r + 1) * k]);
+                for c in 0..n {
+                    max_rep = max_rep.max((got_rep[r * n + c] - want[c]).abs());
+                }
+            }
+            assert!(
+                max_rep < 1e-2,
+                "repacked bx4 max_err={max_rep} against BF16 CPU ref at M={m} N={n} K={k}"
+            );
         }
-        assert!(
-            max_rep <= max_raw * 1.15 + 0.05,
-            "repacked bx max_err={max_rep} worse than raw bx max_err={max_raw} at M={m} N={n} K={k}"
-        );
     }
 }
 
@@ -9486,5 +9508,146 @@ fn g16_q8_0_q6_k_rows_timing() {
                 bytes / best / 1e9
             );
         }
+    }
+}
+
+/// Interleaved A/B timing for `glm53_kda_prefill_recurrence` (rows 8, 32, 512;
+/// no matrix-unit dependency) and repacked Q8_0 `_bx4` (`m = 32`, `m = 64`, and
+/// multi-tile `K % 64 != 0` at `m = 256, k = 4064`). Compare two full binaries
+/// (base vs candidate) because `_bx4` changes the Rust dispatch grid. Prints
+/// median/best ms and an FNV-1a output hash for bit-exact verification.
+#[test]
+#[ignore = "timing only"]
+fn glm53_kda_and_bx_ab_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x6153_2026);
+    // 1. KDA prefill recurrence (16 heads across short 8/32-row and 512-row runs).
+    {
+        let heads = 16usize;
+        let p = heads * 128;
+        let max_rows = 512usize;
+        let q = tensor(&ctx, &f32s(&mut rng, max_rows * p, -0.25, 0.25));
+        let k = tensor(&ctx, &f32s(&mut rng, max_rows * p, -0.25, 0.25));
+        let v = tensor(&ctx, &f32s(&mut rng, max_rows * p, -0.25, 0.25));
+        let decay = tensor(&ctx, &f32s(&mut rng, max_rows * p, 0.85, 0.99));
+        let beta = tensor(&ctx, &f32s(&mut rng, max_rows * heads, 0.0, 0.25));
+        let state = zeros(&ctx, heads * 128 * 128);
+        let out = zeros(&ctx, max_rows * p);
+        let snap = zeros(&ctx, heads * 128 * 128);
+        let rec = ctx
+            .pipeline("glm53_kda_prefill_recurrence", SOURCE, MslVersion::V3_1)
+            .unwrap();
+        for (rows, calls) in [(8usize, 16usize), (32, 8), (512, 1)] {
+            let mut ms = Vec::new();
+            for rep in 0..32 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..calls {
+                    pass.dispatch_at(
+                        &rec,
+                        &[
+                            q.binding(),
+                            k.binding(),
+                            v.binding(),
+                            decay.binding(),
+                            beta.binding(),
+                            state.binding(),
+                            out.binding(),
+                            snap.binding(),
+                        ],
+                        &[&u32_bytes(heads), &u32_bytes(rows), &u32_bytes(rows)],
+                        Grid::Threadgroups {
+                            groups: (heads, 32, 1),
+                            threadgroup: (128, 1, 1),
+                        },
+                    )
+                    .unwrap();
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                if rep >= 6 {
+                    ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+                }
+            }
+            ms.sort_by(f64::total_cmp);
+            let st0 = zeros(&ctx, heads * 128 * 128);
+            let out0 = zeros(&ctx, rows * p);
+            run(&ctx, |pass| {
+                pass.dispatch_at(
+                    &rec,
+                    &[
+                        q.binding(),
+                        k.binding(),
+                        v.binding(),
+                        decay.binding(),
+                        beta.binding(),
+                        st0.binding(),
+                        out0.binding(),
+                        snap.binding(),
+                    ],
+                    &[&u32_bytes(heads), &u32_bytes(rows), &u32_bytes(rows)],
+                    Grid::Threadgroups {
+                        groups: (heads, 32, 1),
+                        threadgroup: (128, 1, 1),
+                    },
+                )
+                .unwrap();
+            });
+            let hash = out0
+                .to_f32()
+                .unwrap()
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |a, val| {
+                    (a ^ u64::from(val.to_bits())).wrapping_mul(0x100_0000_01b3)
+                });
+            eprintln!(
+                "AB glm53_kda_rec rows={rows} median {:.4} best {:.4} ms hash {hash:016x}",
+                ms[ms.len() / 2],
+                ms[0]
+            );
+        }
+    }
+    if !ctx.matrix_units() {
+        return;
+    }
+    // 2. Repacked Q8_0 _bx4 across single-tile (m=32, m=64) and multi-tile K%64!=0 (m=256, k=4064).
+    for (m, n, k, calls) in [
+        (32usize, 4096usize, 4096usize, 16usize),
+        (64, 4096, 4096, 16),
+        (256, 4096, 4064, 4),
+    ] {
+        let raw_q8 = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+        let w_q8_raw =
+            QWeight::from_bytes(&ctx, &raw_q8, GgmlType::Q8_0, k, n).unwrap();
+        let mut w_q8_rep = None;
+        run(&ctx, |p| {
+            w_q8_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_q8_raw).unwrap());
+        });
+        let w_q8_rep = w_q8_rep.unwrap();
+        let x = tensor(&ctx, &f32s(&mut rng, m * k, -1.0, 1.0));
+        let xb = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+        let y = zeros(&ctx, m * n);
+        run(&ctx, |p| to_bf16(&ctx, p, &x, &xb, m * k).unwrap());
+        let mut ms = Vec::new();
+        for rep in 0..32 {
+            let pass = ctx.begin().unwrap();
+            for _ in 0..calls {
+                gemm_bx(&ctx, &pass, &w_q8_rep, &xb, &y, m).unwrap();
+            }
+            let t = std::time::Instant::now();
+            pass.commit_wait().unwrap();
+            if rep >= 6 {
+                ms.push(t.elapsed().as_secs_f64() * 1e3 / calls as f64);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let hash =
+            y.to_f32().unwrap().iter().fold(0xcbf2_9ce4_8422_2325u64, |a, val| {
+                (a ^ u64::from(val.to_bits())).wrapping_mul(0x100_0000_01b3)
+            });
+        eprintln!(
+            "AB glm53_rq8_bx4 m={m} k={k} median {:.4} best {:.4} ms hash {hash:016x}",
+            ms[ms.len() / 2],
+            ms[0]
+        );
     }
 }

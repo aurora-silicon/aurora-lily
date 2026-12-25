@@ -1,8 +1,13 @@
 #version 460
-// M5-family (16x16x16 SINT8 x SINT8 -> SINT32 cooperative-matrix) direct
-// zero-shared-memory Q4_K dense prefill GEMM:
-// - qg_gemm_q4_k_nt_nax_i8_direct: 64 N x 64 M tile (4 subgroups/WG, 128
-//   threads/WG), zero shared memory, zero barriers, zero subgroup shuffles.
+// M5-family (16x16x16 SINT8 x SINT8 -> SINT32 cooperative-matrix) Q4_K dense
+// prefill GEMMs with cooperative coalesced weight staging into shared memory:
+// - qg_gemm_q4_k_nt_nax_i8_m256:   64 N x 256 M tile (8 subgroups/WG, 256
+//   threads/WG, 4x2 = 64 N x 32 M per subgroup, 10 KiB double-buffered K=64
+//   SMEM, 4 barriers per 256-K superblock, 32 MMAs/SG/barrier) for M >= 256.
+// - qg_gemm_q4_k_nt_nax_i8_m128:   64 N x 128 M tile (8 subgroups/WG, 256
+//   threads/WG, 2x2 = 32 N x 32 M per subgroup) for 64 < M < 256.
+// - qg_gemm_q4_k_nt_nax_i8_direct: 64 N x  64 M tile (4 subgroups/WG, 128
+//   threads/WG, 2x2 = 32 N x 32 M per subgroup) for 16 < M <= 64.
 // - qg_gemm_q4_k_nt_nax_i8_direct_m16: 16 N x 16 M tile (1 subgroup/WG, 32
 //   threads/WG) for M <= 16.
 //
@@ -11,19 +16,29 @@
 //   0 aq_b (U32x2), 1 sx_b (F32), 2 qs_b (F32), 3 W (Q4_K), 4 C (BF16 [M, ldc])
 // Params: 5 M, 6 N, 7 K (multiple of 256), 8 row_bytes, 9 ldc, 10 c_col_off.
 //
-// Each Q4_K chunk (32 bytes) holds BOTH sub-block 2*c (low nibbles) and
-// sub-block 2*c+1 (high nibbles). Each lane loads q00/q01/q10/q11 once via
-// 64-bit Q4kU16x4RO loads and reuses them for both sub-blocks! Raw 4-bit codes
-// (0..15) fit directly in signed int8_t with zero flip and zero FP dequant.
+// Cooperative staging uses double-buffered shared memory of MatA_i8-ordered
+// raw 4-bit codes + pre-decoded (d*sc, dm*mn) factors:
+//   - m256: 10 KiB (8 KiB 2x64Nx64K codes + 2 KiB factors), 1 barrier per 64 K.
+//   - m128/direct: 5 KiB (4 KiB 2x64Nx32K codes + 1 KiB factors), 1 barrier/32 K.
+// In all cooperative variants:
+//   - All 64 rows' 16-byte headers are loaded ONCE per 256-K superblock
+//     (instead of 16x per lane), and factors are unpacked once per row.
+//   - All threads cooperatively issue coalesced 8B (m256/m128) or 16B (direct)
+//     loads for each 64-K chunk (2 KiB total) ONCE into registers, unpack both
+//     sub-blocks (low & high nibbles) in exact MatA_i8 lane order with one
+//     subgroupShuffleXor, and prefetch the next chunk ahead of MMAs.
+//   - m256 assigns 4x2 tiles (64 N x 32 M, 64 FP32 acc regs) per subgroup,
+//     halving aq_b/sx_b/qs_b loads and barriers relative to m128 (2x2 tiles,
+//     32 N x 32 M, 32 FP32 acc regs).
 //
-// Per 32-element sub-block j:
+// Raw 4-bit codes (0..15) fit directly in signed int8_t with zero flip and
+// zero FP dequant. Per 32-element sub-block j:
 //   acc += sx * fma(d * sc[j], float(iacc), -(dmin * mn[j]) * qs)
 // Max |iacc| per sub-block: 32 * 127 * 15 = 60,960 << 2^31.
 #define LILY_PRECISE_ISOLATED
 #include "common.glsl"
 #include "matmul.glsl"
 
-layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q4kU16RO { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q4kU16x4RO { u16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32x4RO { vec4 v[]; };
 
@@ -41,25 +56,43 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32
     }
 
 #if defined(KERNEL_qg_gemm_q4_k_nt_nax_i8_direct) || \
+    defined(KERNEL_qg_gemm_q4_k_nt_nax_i8_m128) || \
+    defined(KERNEL_qg_gemm_q4_k_nt_nax_i8_m256) || \
     defined(KERNEL_qg_gemm_q4_k_nt_nax_i8_direct_m16)
 
 #ifdef KERNEL_qg_gemm_q4_k_nt_nax_i8_direct_m16
 #define Q4K_M16 1
 #endif
+#ifdef KERNEL_qg_gemm_q4_k_nt_nax_i8_m128
+#define Q4K_M128 1
+#endif
+#ifdef KERNEL_qg_gemm_q4_k_nt_nax_i8_m256
+#define Q4K_M256 1
+#endif
 
-// Alignment-safe header read (8 u16s = 16 bytes) for 2-byte-aligned Q4_K rows.
-uvec4 q4k_load_hdr(uint64_t b) {
-    if ((b & 3ul) == 0ul) {
-        return U32x4RO(b).v[0];
-    }
+// Alignment-safe reads for 2-byte-aligned Q4_K rows (row_bytes = (K/256)*144
+// is always a multiple of 16, so (ptr & 3) == (W_base & 3) everywhere).
+uvec2 q4k_load_u32x2_u16(uint64_t b) {
+    const u16vec4 q = Q4kU16x4RO(b).v[0];
+    return uvec2(
+        uint(q.x) | (uint(q.y) << 16u),
+        uint(q.z) | (uint(q.w) << 16u)
+    );
+}
+
+uvec4 q4k_load_u32x4_u16(uint64_t b) {
     const u16vec4 h0 = Q4kU16x4RO(b).v[0];
-    const u16vec4 h1 = Q4kU16x4RO(b + 8u).v[0];
+    const u16vec4 h1 = Q4kU16x4RO(b + 8ul).v[0];
     return uvec4(
         uint(h0.x) | (uint(h0.y) << 16u),
         uint(h0.z) | (uint(h0.w) << 16u),
         uint(h1.x) | (uint(h1.y) << 16u),
         uint(h1.z) | (uint(h1.w) << 16u)
     );
+}
+
+uvec4 q4k_load_hdr(uint64_t b, bool align4) {
+    return align4 ? U32x4RO(b).v[0] : q4k_load_u32x4_u16(b);
 }
 
 vec2 q4k_factors(uvec4 hdr, float d, float dm, uint j) {
@@ -94,6 +127,7 @@ void q4k_store_block(uint64_t c_base, uint ldc, uint c_col_off, uint M, uint N,
     }
 }
 
+#ifdef Q4K_M16
 void q4k_unpack_ma(u16vec4 q00, u16vec4 q01, u16vec4 q10, u16vec4 q11, uint16_t sh,
                    out MatA_i8 ma0, out MatA_i8 ma1) {
     const u16vec4 m = u16vec4(0x0fu);
@@ -112,28 +146,8 @@ void main() {
     const uint row_bytes = arg_u32_ro(8), ldc = arg_u32_ro(9), c_col_off = arg_u32_ro(10);
     if (M == 0u || N == 0u) return;
 
-#ifdef Q4K_M16
     const uint n0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 16u;
-    const uint m0 = 0u;
-#else
-    uint tile_x = gl_WorkGroupID.x;
-    uint tile_y = gl_WorkGroupID.y;
-    const uint num_x = gl_NumWorkGroups.x;
-    const uint num_y = gl_NumWorkGroups.y;
-    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
-        const uint SW = 8u;
-        const uint linear = tile_y * num_x + tile_x;
-        const uint strip_size = SW * num_y;
-        const uint strip = linear / strip_size;
-        const uint rem = linear - strip * strip_size;
-        const uint strip_w = min(SW, num_x - strip * SW);
-        tile_y = rem / strip_w;
-        tile_x = strip * SW + (rem - tile_y * strip_w);
-    }
-    const uint n0 = tile_x * 64u + 16u * gl_SubgroupID;
-    const uint m0 = tile_y * 64u;
-#endif
-    if (n0 >= N || m0 >= M) return;
+    if (n0 >= N) return;
 
     const uint lane = gl_SubgroupInvocationID;
     const uint lr = mat_lane_row(), lc = mat_lane_col();
@@ -144,6 +158,7 @@ void main() {
     const uint lc4 = lc >> 2u;
 
     const uint64_t W_base = arg(3);
+    const bool w_align4 = (W_base & 3ul) == 0ul;
     const uint64_t wr0 = W_base + uint64_t(min(n0 + lr, N - 1u)) * uint64_t(row_bytes);
     const uint64_t wr1 = W_base + uint64_t(min(n0 + lr + 1u, N - 1u)) * uint64_t(row_bytes);
 
@@ -151,25 +166,23 @@ void main() {
     F32x4RO sx_b = F32x4RO(arg(1));
     F32x4RO qs_b = F32x4RO(arg(2));
     const uint n_sb = K >> 8u;
-    const uint K32 = K >> 5u;
 
-#ifdef Q4K_M16
     vec4 acc0 = vec4(0.0);
     vec4 acc1 = vec4(0.0);
     for (uint sb = 0u; sb < n_sb; ++sb) {
-        const uint64_t b0 = wr0 + uint64_t(sb) * 144u;
-        const uint64_t b1 = wr1 + uint64_t(sb) * 144u;
-        const uvec4 hdr0 = q4k_load_hdr(b0);
-        const uvec4 hdr1 = q4k_load_hdr(b1);
+        const uint64_t b0 = wr0 + uint64_t(sb) * 144ul;
+        const uint64_t b1 = wr1 + uint64_t(sb) * 144ul;
+        const uvec4 hdr0 = q4k_load_hdr(b0, w_align4);
+        const uvec4 hdr1 = q4k_load_hdr(b1, w_align4);
         const float d0 = unpackHalf2x16(hdr0.x).x, dm0 = unpackHalf2x16(hdr0.x).y;
         const float d1 = unpackHalf2x16(hdr1.x).x, dm1 = unpackHalf2x16(hdr1.x).y;
         [[unroll]] for (uint c = 0u; c < 4u; ++c) {
             const uint64_t qp0 = b0 + q_off0 + 32u * c;
             const uint64_t qp1 = b1 + q_off0 + 32u * c;
             const u16vec4 q00 = Q4kU16x4RO(qp0).v[0];
-            const u16vec4 q01 = Q4kU16x4RO(qp0 + 16u).v[0];
+            const u16vec4 q01 = Q4kU16x4RO(qp0 + 16ul).v[0];
             const u16vec4 q10 = Q4kU16x4RO(qp1).v[0];
-            const u16vec4 q11 = Q4kU16x4RO(qp1 + 16u).v[0];
+            const u16vec4 q11 = Q4kU16x4RO(qp1 + 16ul).v[0];
             [[unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
                 const uint j = 2u * c + hi;
                 const uint g32 = sb * 8u + j;
@@ -193,67 +206,491 @@ void main() {
         }
     }
     q4k_store_block(arg(4), ldc, c_col_off, M, N, n0 + lr, lc, acc0, acc1);
+}
 #else
-    const uint M16 = (M + 15u) >> 4u;
-    const uint mb0 = min(tile_y * 4u,      M16 - 1u) * K32;
-    const uint mb1 = min(tile_y * 4u + 1u, M16 - 1u) * K32;
-    const uint mb2 = min(tile_y * 4u + 2u, M16 - 1u) * K32;
-    const uint mb3 = min(tile_y * 4u + 3u, M16 - 1u) * K32;
+#ifdef Q4K_M256
+// Double-buffered 64 N x 64 K raw 4-bit codes in exact MatA_i8 lane order
+// (8 KiB = 2 buffers x 2 sub-blocks x 256 uvec2) + pre-decoded vec2(d*sc, dm*mn)
+// factors (2 KiB = 2 buffers x 2 sub-blocks x 64 rows) = 10,240 B total.
+shared uvec2 q4k_sm_w[1024];
+shared vec2  q4k_sm_f[256];
+#else
+// Double-buffered 64 N x 32 K raw 4-bit codes in exact MatA_i8 lane order
+// (4 KiB) + pre-decoded vec2(d*sc, dm*mn) factors (1 KiB) = 5,120 B total.
+shared uvec2 q4k_sm_w[512];
+shared vec2  q4k_sm_f[128];
+#endif
 
-    vec4 acc0[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
-    vec4 acc1[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+void q4k_stage_pair(uvec2 raw, uint sh, bool odd_r, uint xor_mask, uint out_idx) {
+    const uint x = raw.x >> sh;
+    const uint y = raw.y >> sh;
+    const uint even_w = (x & 0x0000000fu)
+                      | ((x >> 8u)  & 0x00000f00u)
+                      | ((y << 16u) & 0x000f0000u)
+                      | ((y << 8u)  & 0x0f000000u);
+    const uint odd_w  = ((x >> 8u)  & 0x0000000fu)
+                      | ((x >> 16u) & 0x00000f00u)
+                      | ((y << 8u)  & 0x000f0000u)
+                      | (y          & 0x0f000000u);
+    const uint recv = subgroupShuffleXor(odd_r ? even_w : odd_w, xor_mask);
+    const uint w_r0 = odd_r ? recv : even_w;
+    const uint w_r1 = odd_r ? odd_w : recv;
+    q4k_sm_w[out_idx] = uvec2(w_r0, w_r1);
+}
 
-#define Q4K_M_STEP(idx, mb_base)                                                              \
+#ifdef Q4K_M256
+#define Q4K_LOAD_RAW_256(ptr, align4) ((align4) ? U32x2RO(ptr).v[0] : q4k_load_u32x2_u16(ptr))
+#define Q4K_STAGE_CHUNK(buf, raw, c_idx)                                                      \
     {                                                                                         \
-        const uint t_idx = (mb_base) + g32;                                                   \
-        const uvec2 bv0 = aq_b.v[t_idx * 64u + lane];                                         \
-        const uvec2 bv1 = aq_b.v[t_idx * 64u + 32u + lane];                                   \
-        const vec4 sx = sx_b.v[t_idx * 4u + lc4];                                             \
-        const vec4 qs = qs_b.v[t_idx * 4u + lc4];                                             \
+        q4k_stage_pair((raw), 0u, odd_r, 4u, (buf) * 512u + st_w_off);                        \
+        q4k_stage_pair((raw), 4u, odd_r, 4u, (buf) * 512u + 256u + st_w_off);                 \
+        if (st_hdr_load) {                                                                    \
+            const vec2 q4k_dd = unpackHalf2x16(cur_hdr.x);                                    \
+            q4k_sm_f[(buf) * 128u + st_row] =                                                 \
+                q4k_factors(cur_hdr, q4k_dd.x, q4k_dd.y, 2u * (c_idx));                       \
+            q4k_sm_f[(buf) * 128u + 64u + st_row] =                                           \
+                q4k_factors(cur_hdr, q4k_dd.x, q4k_dd.y, 2u * (c_idx) + 1u);                  \
+        }                                                                                     \
+    }
+
+#define Q4K_M256_NT_MT(sw_hi, sf_hi, nt, mb_lo, mb_hi, sx, qs, a0, a1)                        \
+    {                                                                                         \
+        const uint q4k_sw = (sw_hi) + (nt) * 64u;                                             \
+        const uint q4k_sf = (sf_hi) + (nt) * 16u;                                             \
+        const uvec2 q4k_w0 = q4k_sm_w[q4k_sw];                                                \
+        const uvec2 q4k_w1 = q4k_sm_w[q4k_sw + 32u];                                          \
+        const vec2 q4k_f0 = q4k_sm_f[q4k_sf];                                                 \
+        const vec2 q4k_f1 = q4k_sm_f[q4k_sf + 1u];                                            \
+        MatA_i8 q4k_ma0, q4k_ma1;                                                             \
+        MAT_I8_OF_VEC2(q4k_ma0, q4k_w0)                                                       \
+        MAT_I8_OF_VEC2(q4k_ma1, q4k_w1)                                                       \
+        MatC_i32 q4k_ia = MatC_i32(0);                                                        \
+        q4k_ia = coopMatMulAdd(q4k_ma0, (mb_lo), q4k_ia);                                     \
+        q4k_ia = coopMatMulAdd(q4k_ma1, (mb_hi), q4k_ia);                                     \
+        (a0) = fma((sx), fma(vec4(q4k_f0.x), vec4(q4k_ia[0], q4k_ia[1], q4k_ia[2], q4k_ia[3]), -q4k_f0.y * (qs)), (a0)); \
+        (a1) = fma((sx), fma(vec4(q4k_f1.x), vec4(q4k_ia[4], q4k_ia[5], q4k_ia[6], q4k_ia[7]), -q4k_f1.y * (qs)), (a1)); \
+    }
+
+#define Q4K_M256_MT_PASS(sw_hi, sf_hi, t_idx, a00, a10, a01, a11, a02, a12, a03, a13)         \
+    {                                                                                         \
+        const uvec2 bv0 = aq_b.v[(t_idx) * 64u + lane];                                       \
+        const uvec2 bv1 = aq_b.v[(t_idx) * 64u + 32u + lane];                                 \
+        const vec4 sx = sx_b.v[(t_idx) * 4u + lc4];                                           \
+        const vec4 qs = qs_b.v[(t_idx) * 4u + lc4];                                           \
         MatB_i8 mb_lo, mb_hi;                                                                 \
         MAT_I8_OF_VEC2(mb_lo, bv0)                                                            \
         MAT_I8_OF_VEC2(mb_hi, bv1)                                                            \
-        MatC_i32 ia = MatC_i32(0);                                                            \
-        ia = coopMatMulAdd(ma0, mb_lo, ia);                                                   \
-        ia = coopMatMulAdd(ma1, mb_hi, ia);                                                   \
-        acc0[idx] = fma(sx, fma(vec4(f0.x), vec4(ia[0], ia[1], ia[2], ia[3]), -f0.y * qs), acc0[idx]); \
-        acc1[idx] = fma(sx, fma(vec4(f1.x), vec4(ia[4], ia[5], ia[6], ia[7]), -f1.y * qs), acc1[idx]); \
+        Q4K_M256_NT_MT(sw_hi, sf_hi, 0u, mb_lo, mb_hi, sx, qs, a00, a10)                      \
+        Q4K_M256_NT_MT(sw_hi, sf_hi, 1u, mb_lo, mb_hi, sx, qs, a01, a11)                      \
+        Q4K_M256_NT_MT(sw_hi, sf_hi, 2u, mb_lo, mb_hi, sx, qs, a02, a12)                      \
+        Q4K_M256_NT_MT(sw_hi, sf_hi, 3u, mb_lo, mb_hi, sx, qs, a03, a13)                      \
     }
 
+// Compute one 32-K sub-block for a subgroup's 4x2 tiles (64 N x 32 M) using
+// staged weights in q4k_sm_w[buf] / q4k_sm_f[buf]. Process M-tile 0 first,
+// then M-tile 1, reusing the same MatB/sx/qs registers across both passes to
+// match glm53_gemm_q4_k_bx's ~72-GPR footprint and eliminate spilling.
+#define Q4K_COMPUTE_SUB(buf, hi, g32)                                                         \
+    if (working) {                                                                            \
+        const uint sw_hi = (buf) * 512u + (hi) * 256u + lane;                                 \
+        const uint sf_hi = (buf) * 128u + (hi) * 64u + lr;                                    \
+        Q4K_M256_MT_PASS(sw_hi, sf_hi, mb0 + (g32),                                           \
+                         acc0_00, acc1_00, acc0_10, acc1_10,                                  \
+                         acc0_20, acc1_20, acc0_30, acc1_30)                                  \
+        Q4K_M256_MT_PASS(sw_hi, sf_hi, mb1 + (g32),                                           \
+                         acc0_01, acc1_01, acc0_11, acc1_11,                                  \
+                         acc0_21, acc1_21, acc0_31, acc1_31)                                  \
+    }
+
+void main() {
+    const uint M = arg_u32_ro(5), N = arg_u32_ro(6), K = arg_u32_ro(7);
+    const uint row_bytes = arg_u32_ro(8), ldc = arg_u32_ro(9), c_col_off = arg_u32_ro(10);
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    const uint num_x = gl_NumWorkGroups.x;
+    const uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        const uint linear = tile_y * num_x + tile_x;
+        const uint strip_size = SW * num_y;
+        const uint strip = linear / strip_size;
+        const uint rem = linear - strip * strip_size;
+        const uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+
+    const uint n_wg = tile_x * 64u;
+    const uint m_wg = tile_y * 256u;
+    // Workgroup-uniform early exit so all remaining subgroups reach barrier().
+    if (n_wg >= N || m_wg >= M) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * gl_SubgroupSize + lane;
+    const uint n0 = n_wg;
+    const uint m0 = m_wg + sg * 32u;
+    const bool working = (m0 < M);
+
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint lc4 = lc >> 2u;
+
+    const uint64_t W_base = arg(3);
+    const bool w_align4 = (W_base & 3ul) == 0ul;
+
+    const uint st_row = tid >> 2u;
+    const uint q8 = tid & 3u;
+    const uint st_kh = q8 >> 1u;
+    const uint st_ah = q8 & 1u;
+    const bool odd_r = (st_row & 1u) != 0u;
+    const uint st_ao = odd_r ? 1u : 0u;
+    const uint st_lr = st_row & 14u;
+    const uint st_nt = st_row >> 4u;
+    const uint st_lane_m = ((st_lr & 8u) << 1u) | (st_ao << 3u) | (st_lr & 6u) | st_ah;
+    const uint st_w_off = st_nt * 64u + st_kh * 32u + st_lane_m;
+    const uint64_t st_q_byte = 16ul + uint64_t(8u * q8);
+    const bool st_hdr_load = (q8 == 0u);
+    const uint64_t st_wr = W_base + uint64_t(min(n_wg + st_row, N - 1u)) * uint64_t(row_bytes);
+
+    U32x2RO aq_b = U32x2RO(arg(0));
+    F32x4RO sx_b = F32x4RO(arg(1));
+    F32x4RO qs_b = F32x4RO(arg(2));
+    const uint n_sb = K >> 8u;
+    const uint K32 = K >> 5u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint mt_base = (m0 >> 4u);
+    const uint mb0 = min(mt_base,      M16 - 1u) * K32;
+    const uint mb1 = min(mt_base + 1u, M16 - 1u) * K32;
+
+    // 4x2 FP32 accumulators per subgroup (acc{row0/1}_{nt}{mt}) = 64 GPRs,
+    // matching glm53_gemm_q4_k_bx.
+    vec4 acc0_00 = vec4(0.0), acc1_00 = vec4(0.0);
+    vec4 acc0_01 = vec4(0.0), acc1_01 = vec4(0.0);
+    vec4 acc0_10 = vec4(0.0), acc1_10 = vec4(0.0);
+    vec4 acc0_11 = vec4(0.0), acc1_11 = vec4(0.0);
+    vec4 acc0_20 = vec4(0.0), acc1_20 = vec4(0.0);
+    vec4 acc0_21 = vec4(0.0), acc1_21 = vec4(0.0);
+    vec4 acc0_30 = vec4(0.0), acc1_30 = vec4(0.0);
+    vec4 acc0_31 = vec4(0.0), acc1_31 = vec4(0.0);
+
+    // Prologue: load first superblock header + chunk 0 raw bytes and stage
+    // both sub-blocks (0 and 1) into buf 0.
+    uvec4 cur_hdr = uvec4(0u);
+    if (st_hdr_load) {
+        cur_hdr = q4k_load_hdr(st_wr, w_align4);
+    }
+    const uvec2 init_raw = Q4K_LOAD_RAW_256(st_wr + st_q_byte, w_align4);
+    Q4K_STAGE_CHUNK(0u, init_raw, 0u)
+    barrier();
+
     for (uint sb = 0u; sb < n_sb; ++sb) {
-        const uint64_t b0 = wr0 + uint64_t(sb) * 144u;
-        const uint64_t b1 = wr1 + uint64_t(sb) * 144u;
-        const uvec4 hdr0 = q4k_load_hdr(b0);
-        const uvec4 hdr1 = q4k_load_hdr(b1);
-        const float d0 = unpackHalf2x16(hdr0.x).x, dm0 = unpackHalf2x16(hdr0.x).y;
-        const float d1 = unpackHalf2x16(hdr1.x).x, dm1 = unpackHalf2x16(hdr1.x).y;
-        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
-            const uint64_t qp0 = b0 + q_off0 + 32u * c;
-            const uint64_t qp1 = b1 + q_off0 + 32u * c;
-            const u16vec4 q00 = Q4kU16x4RO(qp0).v[0];
-            const u16vec4 q01 = Q4kU16x4RO(qp0 + 16u).v[0];
-            const u16vec4 q10 = Q4kU16x4RO(qp1).v[0];
-            const u16vec4 q11 = Q4kU16x4RO(qp1 + 16u).v[0];
-            [[unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
-                const uint j = 2u * c + hi;
-                const uint g32 = sb * 8u + j;
-                const vec2 f0 = q4k_factors(hdr0, d0, dm0, j);
-                const vec2 f1 = q4k_factors(hdr1, d1, dm1, j);
-                MatA_i8 ma0, ma1;
-                q4k_unpack_ma(q00, q01, q10, q11, hi == 0u ? sh_lo : sh_hi, ma0, ma1);
-                Q4K_M_STEP(0u, mb0)
-                Q4K_M_STEP(1u, mb1)
-                Q4K_M_STEP(2u, mb2)
-                Q4K_M_STEP(3u, mb3)
+        const uint64_t sb_off = uint64_t(sb) * 144ul;
+        const bool has_next_sb = (sb + 1u < n_sb);
+        [[dont_unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const uint cur_buf = c & 1u;
+            const uint nxt_buf = cur_buf ^ 1u;
+            const uint g32_lo = sb * 8u + 2u * c;
+            const bool has_next = (c < 3u) || has_next_sb;
+
+            // Stage next chunk into nxt_buf BEFORE computing cur_buf so zero
+            // prefetch raw GPRs stay live across the MMAs (matching
+            // glm53_gemm_q4_k_bx and keeping peak GPRs near ~76).
+            if (has_next) {
+                const uint64_t next_off = (c < 3u)
+                    ? (sb_off + uint64_t(32u * (c + 1u)) + st_q_byte)
+                    : (sb_off + 144ul + st_q_byte);
+                const uvec2 next_raw = Q4K_LOAD_RAW_256(st_wr + next_off, w_align4);
+                if (c == 3u && st_hdr_load) {
+                    cur_hdr = q4k_load_hdr(st_wr + sb_off + 144ul, w_align4);
+                }
+                const uint next_c = (c < 3u) ? (c + 1u) : 0u;
+                Q4K_STAGE_CHUNK(nxt_buf, next_raw, next_c)
+            }
+
+            [[dont_unroll]] for (uint hi = 0u; hi < 2u; ++hi) {
+                Q4K_COMPUTE_SUB(cur_buf, hi, g32_lo + hi)
+            }
+
+            if (has_next) {
+                barrier();
             }
         }
     }
-#undef Q4K_M_STEP
 
+#undef Q4K_COMPUTE_SUB
+#undef Q4K_M256_MT_PASS
+#undef Q4K_M256_NT_MT
+#undef Q4K_STAGE_CHUNK
+#undef Q4K_LOAD_RAW_256
+
+    if (!working) return;
     const uint64_t c_base = arg(4);
-    [[unroll]] for (uint mb = 0u; mb < 4u; ++mb) {
-        q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + lr, m0 + 16u * mb + lc, acc0[mb], acc1[mb]);
+    [[dont_unroll]] for (uint blk = 0u; blk < 8u; ++blk) {
+        const uint n_out = n0 + ((blk >> 1u) * 16u) + lr;
+        const uint m_out = m0 + ((blk & 1u) * 16u) + lc;
+        vec4 a0 = acc0_00, a1 = acc1_00;
+        if (blk == 1u) { a0 = acc0_01; a1 = acc1_01; }
+        else if (blk == 2u) { a0 = acc0_10; a1 = acc1_10; }
+        else if (blk == 3u) { a0 = acc0_11; a1 = acc1_11; }
+        else if (blk == 4u) { a0 = acc0_20; a1 = acc1_20; }
+        else if (blk == 5u) { a0 = acc0_21; a1 = acc1_21; }
+        else if (blk == 6u) { a0 = acc0_30; a1 = acc1_30; }
+        else if (blk == 7u) { a0 = acc0_31; a1 = acc1_31; }
+        q4k_store_block(c_base, ldc, c_col_off, M, N, n_out, m_out, a0, a1);
+    }
+}
+#else
+#ifdef Q4K_M128
+#define Q4K_WG_M 128u
+#define Q4K_RAW_T uvec2
+#define Q4K_LOAD_RAW(ptr, align4) ((align4) ? U32x2RO(ptr).v[0] : q4k_load_u32x2_u16(ptr))
+#define Q4K_STAGE_SUB(buf, raw, hi, j)                                                        \
+    {                                                                                         \
+        const uint sh = (hi) * 4u;                                                            \
+        q4k_stage_pair((raw), sh, odd_r, 4u, (buf) * 256u + st_w_off);                        \
+        if (q8 == 0u) {                                                                       \
+            q4k_sm_f[(buf) * 64u + st_row] = q4k_factors(cur_hdr, cur_d, cur_dm, (j));        \
+        }                                                                                     \
+    }
+#else
+#define Q4K_WG_M 64u
+#define Q4K_RAW_T uvec4
+#define Q4K_LOAD_RAW(ptr, align4) ((align4) ? U32x4RO(ptr).v[0] : q4k_load_u32x4_u16(ptr))
+#define Q4K_STAGE_SUB(buf, raw, hi, j)                                                        \
+    {                                                                                         \
+        const uint sh = (hi) * 4u;                                                            \
+        q4k_stage_pair((raw).xy, sh, odd_r, 2u, (buf) * 256u + st_w_off0);                    \
+        q4k_stage_pair((raw).zw, sh, odd_r, 2u, (buf) * 256u + st_w_off1);                    \
+        if (st_kh == 0u) {                                                                    \
+            q4k_sm_f[(buf) * 64u + st_row] = q4k_factors(cur_hdr, cur_d, cur_dm, (j));        \
+        }                                                                                     \
     }
 #endif
+
+// Compute one 32-K sub-block for a subgroup's 2x2 tiles (32 N x 32 M) using
+// staged weights in q4k_sm_w[buf] / q4k_sm_f[buf]. All global and SMEM loads
+// are issued ahead of the first use so latencies overlap in flight.
+#define Q4K_COMPUTE_G32(buf, g32)                                                             \
+    if (working) {                                                                            \
+        const uint t0 = mb0 + (g32);                                                          \
+        const uint t1 = mb1 + (g32);                                                          \
+        const uvec2 bv00 = aq_b.v[t0 * 64u + lane];                                           \
+        const uvec2 bv01 = aq_b.v[t0 * 64u + 32u + lane];                                     \
+        const uvec2 bv10 = aq_b.v[t1 * 64u + lane];                                           \
+        const uvec2 bv11 = aq_b.v[t1 * 64u + 32u + lane];                                     \
+        const vec4 sx0 = sx_b.v[t0 * 4u + lc4];                                               \
+        const vec4 qs0 = qs_b.v[t0 * 4u + lc4];                                               \
+        const vec4 sx1 = sx_b.v[t1 * 4u + lc4];                                               \
+        const vec4 qs1 = qs_b.v[t1 * 4u + lc4];                                               \
+        const uint sw_base = (buf) * 256u + sg_n * 128u + lane;                               \
+        const uvec2 w00 = q4k_sm_w[sw_base];                                                  \
+        const uvec2 w01 = q4k_sm_w[sw_base + 32u];                                            \
+        const uvec2 w10 = q4k_sm_w[sw_base + 64u];                                            \
+        const uvec2 w11 = q4k_sm_w[sw_base + 96u];                                            \
+        const uint sf_base = (buf) * 64u + sg_n * 32u + lr;                                   \
+        const vec2 f00 = q4k_sm_f[sf_base];                                                   \
+        const vec2 f01 = q4k_sm_f[sf_base + 1u];                                              \
+        const vec2 f10 = q4k_sm_f[sf_base + 16u];                                             \
+        const vec2 f11 = q4k_sm_f[sf_base + 17u];                                             \
+        MatB_i8 mb00, mb01, mb10, mb11;                                                       \
+        MAT_I8_OF_VEC2(mb00, bv00)                                                            \
+        MAT_I8_OF_VEC2(mb01, bv01)                                                            \
+        MAT_I8_OF_VEC2(mb10, bv10)                                                            \
+        MAT_I8_OF_VEC2(mb11, bv11)                                                            \
+        {                                                                                     \
+            MatA_i8 ma00, ma01;                                                               \
+            MAT_I8_OF_VEC2(ma00, w00)                                                         \
+            MAT_I8_OF_VEC2(ma01, w01)                                                         \
+            MatC_i32 ia0 = MatC_i32(0);                                                       \
+            ia0 = coopMatMulAdd(ma00, mb00, ia0);                                             \
+            ia0 = coopMatMulAdd(ma01, mb01, ia0);                                             \
+            acc000 = fma(sx0, fma(vec4(f00.x), vec4(ia0[0], ia0[1], ia0[2], ia0[3]), -f00.y * qs0), acc000); \
+            acc100 = fma(sx0, fma(vec4(f01.x), vec4(ia0[4], ia0[5], ia0[6], ia0[7]), -f01.y * qs0), acc100); \
+            MatC_i32 ia1 = MatC_i32(0);                                                       \
+            ia1 = coopMatMulAdd(ma00, mb10, ia1);                                             \
+            ia1 = coopMatMulAdd(ma01, mb11, ia1);                                             \
+            acc010 = fma(sx1, fma(vec4(f00.x), vec4(ia1[0], ia1[1], ia1[2], ia1[3]), -f00.y * qs1), acc010); \
+            acc110 = fma(sx1, fma(vec4(f01.x), vec4(ia1[4], ia1[5], ia1[6], ia1[7]), -f01.y * qs1), acc110); \
+        }                                                                                     \
+        {                                                                                     \
+            MatA_i8 ma10, ma11;                                                               \
+            MAT_I8_OF_VEC2(ma10, w10)                                                         \
+            MAT_I8_OF_VEC2(ma11, w11)                                                         \
+            MatC_i32 ia0 = MatC_i32(0);                                                       \
+            ia0 = coopMatMulAdd(ma10, mb00, ia0);                                             \
+            ia0 = coopMatMulAdd(ma11, mb01, ia0);                                             \
+            acc001 = fma(sx0, fma(vec4(f10.x), vec4(ia0[0], ia0[1], ia0[2], ia0[3]), -f10.y * qs0), acc001); \
+            acc101 = fma(sx0, fma(vec4(f11.x), vec4(ia0[4], ia0[5], ia0[6], ia0[7]), -f11.y * qs0), acc101); \
+            MatC_i32 ia1 = MatC_i32(0);                                                       \
+            ia1 = coopMatMulAdd(ma10, mb10, ia1);                                             \
+            ia1 = coopMatMulAdd(ma11, mb11, ia1);                                             \
+            acc011 = fma(sx1, fma(vec4(f10.x), vec4(ia1[0], ia1[1], ia1[2], ia1[3]), -f10.y * qs1), acc011); \
+            acc111 = fma(sx1, fma(vec4(f11.x), vec4(ia1[4], ia1[5], ia1[6], ia1[7]), -f11.y * qs1), acc111); \
+        }                                                                                     \
+    }
+
+void main() {
+    const uint M = arg_u32_ro(5), N = arg_u32_ro(6), K = arg_u32_ro(7);
+    const uint row_bytes = arg_u32_ro(8), ldc = arg_u32_ro(9), c_col_off = arg_u32_ro(10);
+    if (M == 0u || N == 0u || K == 0u) return;
+
+    uint tile_x = gl_WorkGroupID.x;
+    uint tile_y = gl_WorkGroupID.y;
+    const uint num_x = gl_NumWorkGroups.x;
+    const uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
+        const uint SW = 8u;
+        const uint linear = tile_y * num_x + tile_x;
+        const uint strip_size = SW * num_y;
+        const uint strip = linear / strip_size;
+        const uint rem = linear - strip * strip_size;
+        const uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+
+    const uint n_wg = tile_x * 64u;
+    const uint m_wg = tile_y * Q4K_WG_M;
+    // Workgroup-uniform early exit so all remaining subgroups reach barrier().
+    if (n_wg >= N || m_wg >= M) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * gl_SubgroupSize + lane;
+    const uint sg_n = sg & 1u;
+    const uint sg_m = sg >> 1u;
+    const uint n0 = n_wg + sg_n * 32u;
+    const uint m0 = m_wg + sg_m * 32u;
+    const bool working = (n0 < N) && (m0 < M);
+
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint lc4 = lc >> 2u;
+
+    const uint64_t W_base = arg(3);
+    const bool w_align4 = (W_base & 3ul) == 0ul;
+
+#ifdef Q4K_M128
+    const uint st_row = tid >> 2u;
+    const uint q8 = tid & 3u;
+    const uint st_kh = q8 >> 1u;
+    const uint st_ah = q8 & 1u;
+    const bool odd_r = (st_row & 1u) != 0u;
+    const uint st_ao = odd_r ? 1u : 0u;
+    const uint st_lr = st_row & 14u;
+    const uint st_nt = st_row >> 4u;
+    const uint st_lane_m = ((st_lr & 8u) << 1u) | (st_ao << 3u) | (st_lr & 6u) | st_ah;
+    const uint st_w_off = st_nt * 64u + st_kh * 32u + st_lane_m;
+    const uint64_t st_q_byte = 16ul + uint64_t(8u * q8);
+    const bool st_hdr_load = (q8 == 0u);
+#else
+    const uint st_row = tid >> 1u;
+    const uint st_kh = tid & 1u;
+    const bool odd_r = (st_row & 1u) != 0u;
+    const uint st_ao = odd_r ? 1u : 0u;
+    const uint st_lr = st_row & 14u;
+    const uint st_nt = st_row >> 4u;
+    const uint st_lane_base = ((st_lr & 8u) << 1u) | (st_ao << 3u) | (st_lr & 6u);
+    const uint st_w_off0 = st_nt * 64u + st_kh * 32u + st_lane_base;
+    const uint st_w_off1 = st_w_off0 + 1u;
+    const uint64_t st_q_byte = 16ul + uint64_t(16u * st_kh);
+    const bool st_hdr_load = (st_kh == 0u);
+#endif
+    const uint64_t st_wr = W_base + uint64_t(min(n_wg + st_row, N - 1u)) * uint64_t(row_bytes);
+
+    U32x2RO aq_b = U32x2RO(arg(0));
+    F32x4RO sx_b = F32x4RO(arg(1));
+    F32x4RO qs_b = F32x4RO(arg(2));
+    const uint n_sb = K >> 8u;
+    const uint K32 = K >> 5u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint mt_base = (m0 >> 4u);
+    const uint mb0 = min(mt_base,      M16 - 1u) * K32;
+    const uint mb1 = min(mt_base + 1u, M16 - 1u) * K32;
+
+    // 2x2 FP32 accumulators per subgroup (acc{row0/1}{m0/1}{n0/1}) = 32 GPRs.
+    vec4 acc000 = vec4(0.0), acc100 = vec4(0.0);
+    vec4 acc001 = vec4(0.0), acc101 = vec4(0.0);
+    vec4 acc010 = vec4(0.0), acc110 = vec4(0.0);
+    vec4 acc011 = vec4(0.0), acc111 = vec4(0.0);
+
+    // Prologue: load first superblock header + chunk 0 raw bytes and stage g32=0.
+    uvec4 cur_hdr = uvec4(0u);
+    float cur_d = 0.0, cur_dm = 0.0;
+    if (st_hdr_load) {
+        cur_hdr = q4k_load_hdr(st_wr, w_align4);
+        const vec2 dd = unpackHalf2x16(cur_hdr.x);
+        cur_d = dd.x;
+        cur_dm = dd.y;
+    }
+    Q4K_RAW_T cur_raw = Q4K_LOAD_RAW(st_wr + st_q_byte, w_align4);
+    Q4K_STAGE_SUB(0u, cur_raw, 0u, 0u)
+    barrier();
+
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        const uint64_t sb_off = uint64_t(sb) * 144ul;
+        const bool has_next_sb = (sb + 1u < n_sb);
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            const uint g32_lo = sb * 8u + 2u * c;
+            const bool has_next = (c < 3u) || has_next_sb;
+
+            // Stage sub-block 2c+1 from cur_raw (already in registers) into buf 1.
+            Q4K_STAGE_SUB(1u, cur_raw, 1u, 2u * c + 1u)
+
+            // Prefetch next chunk's raw bytes (and next superblock header on c==3)
+            // ahead of sub-block 2c's MMAs so DRAM latency hides behind compute.
+            Q4K_RAW_T next_raw;
+            uvec4 next_hdr = cur_hdr;
+            float next_d = cur_d, next_dm = cur_dm;
+            if (has_next) {
+                const uint64_t next_off = (c < 3u)
+                    ? (sb_off + uint64_t(32u * (c + 1u)) + st_q_byte)
+                    : (sb_off + 144ul + st_q_byte);
+                next_raw = Q4K_LOAD_RAW(st_wr + next_off, w_align4);
+                if (c == 3u && st_hdr_load) {
+                    next_hdr = q4k_load_hdr(st_wr + sb_off + 144ul, w_align4);
+                    const vec2 dd = unpackHalf2x16(next_hdr.x);
+                    next_d = dd.x;
+                    next_dm = dd.y;
+                }
+            }
+
+            Q4K_COMPUTE_G32(0u, g32_lo)
+            barrier();
+
+            // Stage next chunk's sub-block 0 into buf 0 while computing 2c+1 from buf 1.
+            if (has_next) {
+                cur_raw = next_raw;
+                if (c == 3u) {
+                    cur_hdr = next_hdr;
+                    cur_d = next_d;
+                    cur_dm = next_dm;
+                }
+                const uint next_j = (c < 3u) ? (2u * (c + 1u)) : 0u;
+                Q4K_STAGE_SUB(0u, cur_raw, 0u, next_j)
+            }
+
+            Q4K_COMPUTE_G32(1u, g32_lo + 1u)
+            if (has_next) {
+                barrier();
+            }
+        }
+    }
+
+#undef Q4K_COMPUTE_G32
+#undef Q4K_STAGE_SUB
+#undef Q4K_LOAD_RAW
+#undef Q4K_RAW_T
+#undef Q4K_WG_M
+
+    if (!working) return;
+    const uint64_t c_base = arg(4);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + lr,       m0 + lc,       acc000, acc100);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + 16u + lr, m0 + lc,       acc001, acc101);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + lr,       m0 + 16u + lc, acc010, acc110);
+    q4k_store_block(c_base, ldc, c_col_off, M, N, n0 + 16u + lr, m0 + 16u + lc, acc011, acc111);
 }
+#endif
+#endif
 #endif

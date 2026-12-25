@@ -37,6 +37,15 @@ float q8_dot16_qx(uvec4 w4, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
     return qx;
 }
 
+// Hardware shaderInt8 unsigned byte unpack: exact IEEE-754 match to q8_dot16_qx.
+float q8_dot16_qx_i8(uvec4 w4, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    precise float qx = dot(vec4(u8vec4(unpack8(w4.x))), x0);
+    qx += dot(vec4(u8vec4(unpack8(w4.y))), x1);
+    qx += dot(vec4(u8vec4(unpack8(w4.z))), x2);
+    qx += dot(vec4(u8vec4(unpack8(w4.w))), x3);
+    return qx;
+}
+
 float q8_xsum16(vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
     precise float xs = dot(x0, vec4(1.0));
     xs += dot(x1, vec4(1.0));
@@ -133,6 +142,76 @@ void main() {
         float gv = float(bfloat16_t(gate_sum));
         float uv = float(bfloat16_t(up_sum));
         BF16(arg(8) + 2u * (uint64_t(slot) * N)).v[row] = bfloat16_t(q8_silu_mul(gv, uv));
+    }
+}
+#endif
+
+// Hardware shaderInt8 fused gate + up + SwiGLU: 2 output rows per subgroup
+// sharing every 16-byte activation load pair, unpack, and `q8_xsum16` across
+// all 4 weight vectors (`gate0`, `up0`, `gate1`, `up1`), with
+// `vec4(u8vec4(unpack8(word)))` decode (exact IEEE-754 match to
+// `q8_dot16_qx`). Keeps the identical block iteration and reduction order as
+// `moe_gather_gemv_q8_gate_up` (bit-identical output).
+// Grid:     (ceil(N / 2), slots, 1) x (32, 1, 1).
+#ifdef KERNEL_moe_gather_gemv_q8_gate_up_i8
+void main() {
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11);
+    uint row0 = threadgroup_position_in_grid.x * 2u, slot = threadgroup_position_in_grid.y;
+    uint lane = thread_index_in_simdgroup;
+    bool has_row1 = (row0 + 1u) < N;
+    uint grow0 = U32RO(arg(7)).v[slot] * N + row0;
+    uint blocks = K / 16u, bpg = GS / 16u, groups = K / GS;
+    bool bpg_pow2 = (bpg & (bpg - 1u)) == 0u;
+    uint bpg_sh = uint(findLSB(bpg));
+    uint r1_coff = has_row1 ? blocks : 0u;
+    uint r1_soff = has_row1 ? groups : 0u;
+    uint64_t wrow = uint64_t(grow0) * (blocks * 16u);
+    uint64_t srow = uint64_t(grow0) * (groups * 2u);
+    U32x4RO gate_wrow = U32x4RO(arg(0) + wrow);
+    U32x4RO up_wrow = U32x4RO(arg(3) + wrow);
+    BF16RO gate_scales = BF16RO(arg(1) + srow), gate_biases = BF16RO(arg(2) + srow);
+    BF16RO up_scales = BF16RO(arg(4) + srow), up_biases = BF16RO(arg(5) + srow);
+    U32x4RO xv = U32x4RO(arg(6));
+    float gate_sum0 = 0.0, up_sum0 = 0.0;
+    float gate_sum1 = 0.0, up_sum1 = 0.0;
+    for (uint i = lane; i < blocks; i += 32u) {
+        uint g = q8_group_idx(i, bpg, bpg_pow2, bpg_sh);
+        // Issue both rows' weight, scale/bias, and activation loads together
+        // to overlap DRAM latency across all 4 weight vectors.
+        uvec4 gate_w0 = gate_wrow.v[i];
+        uvec4 up_w0 = up_wrow.v[i];
+        uvec4 gate_w1 = gate_wrow.v[r1_coff + i];
+        uvec4 up_w1 = up_wrow.v[r1_coff + i];
+        float gs0 = float(gate_scales.v[g]), gb0 = float(gate_biases.v[g]);
+        float us0 = float(up_scales.v[g]), ub0 = float(up_biases.v[g]);
+        float gs1 = float(gate_scales.v[r1_soff + g]), gb1 = float(gate_biases.v[r1_soff + g]);
+        float us1 = float(up_scales.v[r1_soff + g]), ub1 = float(up_biases.v[r1_soff + g]);
+        uvec4 xa = xv.v[2u * i], xb = xv.v[2u * i + 1u];
+        vec4 x0 = bf16x8_lo(xa), x1 = bf16x8_hi(xa), x2 = bf16x8_lo(xb), x3 = bf16x8_hi(xb);
+        float xs = q8_xsum16(x0, x1, x2, x3);
+        float gqx0 = q8_dot16_qx_i8(gate_w0, x0, x1, x2, x3);
+        float uqx0 = q8_dot16_qx_i8(up_w0, x0, x1, x2, x3);
+        float gqx1 = q8_dot16_qx_i8(gate_w1, x0, x1, x2, x3);
+        float uqx1 = q8_dot16_qx_i8(up_w1, x0, x1, x2, x3);
+        gate_sum0 = q8_fold(gate_sum0, gs0, gqx0, gb0, xs);
+        up_sum0 = q8_fold(up_sum0, us0, uqx0, ub0, xs);
+        gate_sum1 = q8_fold(gate_sum1, gs1, gqx1, gb1, xs);
+        up_sum1 = q8_fold(up_sum1, us1, uqx1, ub1, xs);
+    }
+    gate_sum0 = subgroupAdd(gate_sum0);
+    up_sum0 = subgroupAdd(up_sum0);
+    gate_sum1 = subgroupAdd(gate_sum1);
+    up_sum1 = subgroupAdd(up_sum1);
+    if (lane == 0u) {
+        BF16 yrow = BF16(arg(8) + 2u * (uint64_t(slot) * N));
+        float gv0 = float(bfloat16_t(gate_sum0));
+        float uv0 = float(bfloat16_t(up_sum0));
+        yrow.v[row0] = bfloat16_t(q8_silu_mul(gv0, uv0));
+        if (has_row1) {
+            float gv1 = float(bfloat16_t(gate_sum1));
+            float uv1 = float(bfloat16_t(up_sum1));
+            yrow.v[row0 + 1u] = bfloat16_t(q8_silu_mul(gv1, uv1));
+        }
     }
 }
 #endif
@@ -284,6 +363,100 @@ void main() {
             combined = q8_add_mul(combined, gate, float(BF16RO(arg(6)).v[row]));
         }
         BF16(arg(8)).v[row] = bfloat16_t(combined);
+    }
+}
+#endif
+
+// Hardware shaderInt8 fast down + combine for K <= 512: same bitrev4 mapping
+// and exact summation order as `moe_gather_gemv_q8_down_combine` / `_sg1` /
+// `_sg4` (bit-identical), with `u8vec4(unpack8(word))` decode and 2-row
+// pipelined weight loads so DRAM requests overlap `subgroupAdd`.
+// `_hc_inject_i8` fuses `hc_inject_bf16` in place into `hyper[G * H]` via
+// `inj[G]` (bindings: 8 hyper, 9 inj; params: 10 K, 11 GS, 12 H, 13 S,
+// 14 has_shared, 15 G, 16 inv_g), bit-identical to standalone down_combine
+// followed by `hc_inject_bf16`.
+#if defined(KERNEL_moe_gather_gemv_q8_down_combine_i8) || defined(KERNEL_moe_gather_gemv_q8_down_combine_hc_inject_i8)
+#define DOWN_ROWS 16u
+shared float xchg[MOE_MAX_K * DOWN_ROWS];
+void main() {
+#ifdef KERNEL_moe_gather_gemv_q8_down_combine_hc_inject_i8
+    uint K = arg_u32_ro(10), GS = arg_u32_ro(11), H = arg_u32_ro(12), S = arg_u32_ro(13), has_shared = arg_u32_ro(14);
+#else
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), H = arg_u32_ro(11), S = arg_u32_ro(12), has_shared = arg_u32_ro(13);
+#endif
+    uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2);
+    U32x4RO xv = U32x4RO(arg(3));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
+    uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint nsg = threads_per_threadgroup.x / 32u;
+    uint row0 = threadgroup_position_in_grid.x * DOWN_ROWS;
+    uint nrows = min(DOWN_ROWS, H - row0);
+    uint blocks = K / 16u, groups = K / GS, bpg = GS / 16u;
+    bool bpg_pow2 = (bpg & (bpg - 1u)) == 0u;
+    uint bpg_sh = uint(findLSB(bpg));
+    uint k = lane >> 1u;
+    uint i = (((k & 1u) << 3u) | ((k & 2u) << 1u) | ((k & 4u) >> 1u) | ((k & 8u) >> 3u)) + 16u * (lane & 1u);
+    bool on = i < blocks;
+    i = on ? i : 0u;
+    uint g = q8_group_idx(i, bpg, bpg_pow2, bpg_sh);
+    for (uint slot = sg; slot < S; slot += nsg) {
+        uint xat = slot * (K / 8u) + 2u * i;
+        uvec4 xa = xv.v[xat], xb = xv.v[xat + 1u];
+        vec4 x0 = bf16x8_lo(xa), x1 = bf16x8_hi(xa), x2 = bf16x8_lo(xb), x3 = bf16x8_hi(xb);
+        float xs = q8_xsum16(x0, x1, x2, x3);
+        uint grow = indices.v[slot] * H + row0;
+        U32x4RO wrow = U32x4RO(codes + uint64_t(grow) * (blocks * 16u));
+        uint64_t srow = uint64_t(grow) * (groups * 2u);
+        BF16RO scales = BF16RO(scales_at + srow), biases = BF16RO(biases_at + srow);
+        uint r = 0u;
+        [[dont_unroll]] for (; r + 1u < nrows; r += 2u) {
+            uvec4 w4_0 = wrow.v[r * blocks + i];
+            uvec4 w4_1 = wrow.v[(r + 1u) * blocks + i];
+            float s0 = float(scales.v[r * groups + g]), b0 = float(biases.v[r * groups + g]);
+            float s1 = float(scales.v[(r + 1u) * groups + g]), b1 = float(biases.v[(r + 1u) * groups + g]);
+            float qx0 = q8_dot16_qx_i8(w4_0, x0, x1, x2, x3);
+            float qx1 = q8_dot16_qx_i8(w4_1, x0, x1, x2, x3);
+            float sum0 = subgroupAdd(on ? q8_term(s0, qx0, b0, xs) : 0.0);
+            float sum1 = subgroupAdd(on ? q8_term(s1, qx1, b1, xs) : 0.0);
+            if (lane == 0u) {
+                xchg[slot * DOWN_ROWS + r] = float(bfloat16_t(sum0));
+                xchg[slot * DOWN_ROWS + r + 1u] = float(bfloat16_t(sum1));
+            }
+        }
+        if (r < nrows) {
+            uvec4 w4_0 = wrow.v[r * blocks + i];
+            float s0 = float(scales.v[r * groups + g]), b0 = float(biases.v[r * groups + g]);
+            float qx0 = q8_dot16_qx_i8(w4_0, x0, x1, x2, x3);
+            float sum0 = subgroupAdd(on ? q8_term(s0, qx0, b0, xs) : 0.0);
+            if (lane == 0u) xchg[slot * DOWN_ROWS + r] = float(bfloat16_t(sum0));
+        }
+    }
+    barrier();
+    if (sg == 0u && lane < nrows) {
+        uint row = row0 + lane;
+        float combined = 0.0;
+        for (uint slot = 0u; slot < S; ++slot) {
+            combined = q8_acc_score(combined, scores.v[slot], xchg[slot * DOWN_ROWS + lane]);
+        }
+        if (has_shared != 0u) {
+            float gate = q8_sigmoid(F32RO(arg(7)).v[0]);
+            combined = q8_add_mul(combined, gate, float(BF16RO(arg(6)).v[row]));
+        }
+#ifdef KERNEL_moe_gather_gemv_q8_down_combine_hc_inject_i8
+        float bv = float(bfloat16_t(combined));
+        uint G = arg_u32_ro(15);
+        float inv_g = arg_f32_ro(16);
+        BF16RO inj = BF16RO(arg(9));
+        for (uint g_idx = 0u; g_idx < G; ++g_idx) {
+            float logit = float(inj.v[g_idx]) * inv_g;
+            float w_inj = 2.0 / (1.0 + exp(-logit));
+            uint64_t hp = arg(8) + uint64_t(2) * (uint64_t(g_idx) * uint64_t(H) + uint64_t(row));
+            BF16(hp).v[0] = bfloat16_t(fma(bv, w_inj, float(BF16(hp).v[0])));
+        }
+#else
+        BF16(arg(8)).v[row] = bfloat16_t(combined);
+#endif
     }
 }
 #endif
@@ -469,6 +642,97 @@ void main() {
 }
 #endif
 
+// Hardware shaderInt8 small-M gate + up + SwiGLU (K > 512, pair-parallel):
+// 2 output rows per half-subgroup (4 rows per subgroup) sharing every 16 B
+// activation load pair, unpack, and `q8_xsum16` across all 4 weight vectors
+// (`gate0`, `up0`, `gate1`, `up1`), using `q8_dot16_qx_i8` (bit-identical to
+// `moe_smallm_q8_gate_up_{r4,r8,large}`).
+// Grid: (ceil(N / 4), S, 1) x (32, 1, 1).
+#if defined(KERNEL_moe_smallm_q8_gate_up_large_i8) || defined(KERNEL_moe_smallm_q8_gate_up_r4_i8) || defined(KERNEL_moe_smallm_q8_gate_up_r8_i8)
+void main() {
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), TOPK = arg_u32_ro(13);
+    U32RO indices = U32RO(arg(7));
+    uvec2 tg = threadgroup_position_in_grid.xy;
+    uint lane = thread_index_in_simdgroup, hr = lane >> 4u, g = lane & 15u;
+    uint p = tg.y;
+    uint e = indices.v[p];
+    uint row0 = (tg.x * 2u + hr) * 2u;
+    bool has_r0 = row0 < N;
+    bool has_r1 = (row0 + 1u) < N;
+    uint r0 = has_r0 ? row0 : (N - 1u);
+    uint blocks = K / 16u, groups = K / GS, bpg = GS / 16u;
+    bool bpg_pow2 = (bpg & (bpg - 1u)) == 0u;
+    uint bpg_sh = uint(findLSB(bpg));
+    U32x4RO xw = U32x4RO(arg(6));
+    uint64_t y = arg(8);
+#ifdef KERNEL_moe_smallm_q8_gate_up_large_i8
+    uint64_t grow0 = uint64_t(e) * N + r0;
+    uint64_t wc0 = grow0 * blocks * 16u, ws0 = grow0 * groups * 2u;
+    uint64_t wc1 = wc0 + (has_r1 ? uint64_t(blocks) * 16u : uint64_t(0));
+    uint64_t ws1 = ws0 + (has_r1 ? uint64_t(groups) * 2u : uint64_t(0));
+    U32x4RO g_codes0 = U32x4RO(arg(0) + wc0), u_codes0 = U32x4RO(arg(3) + wc0);
+    U32x4RO g_codes1 = U32x4RO(arg(0) + wc1), u_codes1 = U32x4RO(arg(3) + wc1);
+    BF16RO g_scales0 = BF16RO(arg(1) + ws0), g_biases0 = BF16RO(arg(2) + ws0);
+    BF16RO u_scales0 = BF16RO(arg(4) + ws0), u_biases0 = BF16RO(arg(5) + ws0);
+    BF16RO g_scales1 = BF16RO(arg(1) + ws1), g_biases1 = BF16RO(arg(2) + ws1);
+    BF16RO u_scales1 = BF16RO(arg(4) + ws1), u_biases1 = BF16RO(arg(5) + ws1);
+    const uint wat0 = 0u, sat0 = 0u, wat1 = 0u, sat1 = 0u;
+#else
+    uint grow0 = e * N + r0;
+    uint wat0 = grow0 * blocks, sat0 = grow0 * groups;
+    uint wat1 = wat0 + (has_r1 ? blocks : 0u);
+    uint sat1 = sat0 + (has_r1 ? groups : 0u);
+    U32x4RO g_codes0 = U32x4RO(arg(0)), u_codes0 = U32x4RO(arg(3));
+    U32x4RO g_codes1 = g_codes0, u_codes1 = u_codes0;
+    BF16RO g_scales0 = BF16RO(arg(1)), g_biases0 = BF16RO(arg(2));
+    BF16RO u_scales0 = BF16RO(arg(4)), u_biases0 = BF16RO(arg(5));
+    BF16RO g_scales1 = g_scales0, g_biases1 = g_biases0;
+    BF16RO u_scales1 = u_scales0, u_biases1 = u_biases0;
+#endif
+    uint xrow = (p / TOPK) * (K / 8u);
+    float ag0 = 0.0, au0 = 0.0;
+    float ag1 = 0.0, au1 = 0.0;
+    for (uint blk = g; blk < blocks; blk += 16u) {
+        uint grp = q8_group_idx(blk, bpg, bpg_pow2, bpg_sh);
+        uvec4 gw0 = g_codes0.v[wat0 + blk], uw0 = u_codes0.v[wat0 + blk];
+        uvec4 gw1 = g_codes1.v[wat1 + blk], uw1 = u_codes1.v[wat1 + blk];
+        float gs0 = float(g_scales0.v[sat0 + grp]), gb0 = float(g_biases0.v[sat0 + grp]);
+        float us0 = float(u_scales0.v[sat0 + grp]), ub0 = float(u_biases0.v[sat0 + grp]);
+        float gs1 = float(g_scales1.v[sat1 + grp]), gb1 = float(g_biases1.v[sat1 + grp]);
+        float us1 = float(u_scales1.v[sat1 + grp]), ub1 = float(u_biases1.v[sat1 + grp]);
+        uint xat = xrow + 2u * blk;
+        uvec4 xa = xw.v[xat], xb = xw.v[xat + 1u];
+        vec4 x0 = bf16x8_lo(xa), x1 = bf16x8_hi(xa), x2 = bf16x8_lo(xb), x3 = bf16x8_hi(xb);
+        float xs = q8_xsum16(x0, x1, x2, x3);
+        float gqx0 = q8_dot16_qx_i8(gw0, x0, x1, x2, x3);
+        float uqx0 = q8_dot16_qx_i8(uw0, x0, x1, x2, x3);
+        float gqx1 = q8_dot16_qx_i8(gw1, x0, x1, x2, x3);
+        float uqx1 = q8_dot16_qx_i8(uw1, x0, x1, x2, x3);
+        ag0 = q8_fold(ag0, gs0, gqx0, gb0, xs);
+        au0 = q8_fold(au0, us0, uqx0, ub0, xs);
+        ag1 = q8_fold(ag1, gs1, gqx1, gb1, xs);
+        au1 = q8_fold(au1, us1, uqx1, ub1, xs);
+    }
+    float g0_lo = subgroupAdd(hr == 0u ? ag0 : 0.0), g0_hi = subgroupAdd(hr == 0u ? 0.0 : ag0);
+    float u0_lo = subgroupAdd(hr == 0u ? au0 : 0.0), u0_hi = subgroupAdd(hr == 0u ? 0.0 : au0);
+    float g1_lo = subgroupAdd(hr == 0u ? ag1 : 0.0), g1_hi = subgroupAdd(hr == 0u ? 0.0 : ag1);
+    float u1_lo = subgroupAdd(hr == 0u ? au1 : 0.0), u1_hi = subgroupAdd(hr == 0u ? 0.0 : au1);
+    if (g == 0u) {
+        BF16 yrow = BF16(y + 2u * (uint64_t(p) * N));
+        if (has_r0) {
+            float gv0 = float(bfloat16_t(hr == 0u ? g0_lo : g0_hi));
+            float uv0 = float(bfloat16_t(hr == 0u ? u0_lo : u0_hi));
+            yrow.v[row0] = bfloat16_t(q8_silu_mul(gv0, uv0));
+        }
+        if (has_r1) {
+            float gv1 = float(bfloat16_t(hr == 0u ? g1_lo : g1_hi));
+            float uv1 = float(bfloat16_t(hr == 0u ? u1_lo : u1_hi));
+            yrow.v[row0 + 1u] = bfloat16_t(q8_silu_mul(gv1, uv1));
+        }
+    }
+}
+#endif
+
 // ---- Small-M down + combine (+ optional hc_inject), K <= 1024 --------------
 // One threadgroup per (8 output columns, token row), one subgroup per routed
 // pair. Each lane holds 1 block of 16 BF16 activations for K <= 512 (100%
@@ -478,11 +742,26 @@ void main() {
 //
 // `_hc_inject` / `_hc_inject_large` fuse the `hc_inject_bf16` epilogue,
 // bit-identical to standalone down_combine followed by hc_inject_bf16.
+// `_i8` variants decode with `q8_dot16_qx_i8` and pipeline 2 rows (`r += 2`),
+// mirroring `moe_gather_gemv_q8_down_combine_i8` (bit-identical).
 // Grid: (ceil(N / 8), m, 1) x (32 * top_k, 1, 1).
-#ifdef KERNEL_moe_smallm_q8_down_combine_hc_inject_large
-#define KERNEL_moe_smallm_q8_down_combine_hc_inject
+#if defined(KERNEL_moe_smallm_q8_down_combine_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_large_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_i8) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large_i8)
+#define Q8_SMALLM_DOWN_I8
 #endif
-#if defined(KERNEL_moe_smallm_q8_down_combine_large) || defined(KERNEL_moe_smallm_q8_down_combine) || defined(KERNEL_moe_smallm_q8_down_combine_hc_inject)
+#if defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large) || \
+    defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large_i8)
+#define Q8_SMALLM_DOWN_LARGE
+#define KERNEL_moe_smallm_q8_down_combine_hc_inject
+#elif defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_i8)
+#define KERNEL_moe_smallm_q8_down_combine_hc_inject
+#elif defined(KERNEL_moe_smallm_q8_down_combine_large) || \
+      defined(KERNEL_moe_smallm_q8_down_combine_large_i8)
+#define Q8_SMALLM_DOWN_LARGE
+#endif
+#if defined(Q8_SMALLM_DOWN_LARGE) || defined(KERNEL_moe_smallm_q8_down_combine) || defined(KERNEL_moe_smallm_q8_down_combine_i8) || defined(KERNEL_moe_smallm_q8_down_combine_hc_inject)
 #define SMALLM_DOWN_ROWS 8u
 shared float part[MOE_MAX_K * SMALLM_DOWN_ROWS];
 void main() {
@@ -529,7 +808,7 @@ void main() {
             x7 = bf16x8_hi(xd);
             xs1 = q8_xsum16(x4, x5, x6, x7);
         }
-#if defined(KERNEL_moe_smallm_q8_down_combine_large) || defined(KERNEL_moe_smallm_q8_down_combine_hc_inject_large)
+#ifdef Q8_SMALLM_DOWN_LARGE
         uint64_t grow = uint64_t(indices.v[pair]) * N + row0;
         uint64_t wc = grow * blocks * 16u, ws = grow * groups * 2u;
         codes = U32x4RO(arg(0) + wc);
@@ -542,6 +821,60 @@ void main() {
         uint wat0 = grow * blocks + bp0, sat0 = grow * groups + grp0;
         uint wat1 = grow * blocks + bp1, sat1 = grow * groups + grp1;
 #endif
+#ifdef Q8_SMALLM_DOWN_I8
+        uint r = 0u;
+        [[dont_unroll]] for (; r + 1u < nrows; r += 2u) {
+            uvec4 w0_a = codes.v[r * blocks + wat0];
+            uvec4 w0_b = codes.v[(r + 1u) * blocks + wat0];
+            float s0_a = float(scales.v[r * groups + sat0]), b0_a = float(biases.v[r * groups + sat0]);
+            float s0_b = float(scales.v[(r + 1u) * groups + sat0]), b0_b = float(biases.v[(r + 1u) * groups + sat0]);
+            uvec4 w1_a = uvec4(0u), w1_b = uvec4(0u);
+            float s1_a = 0.0, b1_a = 0.0, s1_b = 0.0, b1_b = 0.0;
+            if (has_hi) {
+                w1_a = codes.v[r * blocks + wat1];
+                w1_b = codes.v[(r + 1u) * blocks + wat1];
+                s1_a = float(scales.v[r * groups + sat1]);
+                b1_a = float(biases.v[r * groups + sat1]);
+                s1_b = float(scales.v[(r + 1u) * groups + sat1]);
+                b1_b = float(biases.v[(r + 1u) * groups + sat1]);
+            }
+            float qx0_a = q8_dot16_qx_i8(w0_a, x0, x1, x2, x3);
+            float qx0_b = q8_dot16_qx_i8(w0_b, x0, x1, x2, x3);
+            float t_a = on0 ? q8_term(s0_a, qx0_a, b0_a, xs0) : 0.0;
+            float t_b = on0 ? q8_term(s0_b, qx0_b, b0_b, xs0) : 0.0;
+            if (has_hi) {
+                float qx1_a = q8_dot16_qx_i8(w1_a, x4, x5, x6, x7);
+                float qx1_b = q8_dot16_qx_i8(w1_b, x4, x5, x6, x7);
+                float t1_a = on1 ? q8_term(s1_a, qx1_a, b1_a, xs1) : 0.0;
+                float t1_b = on1 ? q8_term(s1_b, qx1_b, b1_b, xs1) : 0.0;
+                t_a = q8_add(t_a, t1_a);
+                t_b = q8_add(t_b, t1_b);
+            }
+            float sum_a = subgroupAdd(t_a);
+            float sum_b = subgroupAdd(t_b);
+            if (lane == 0u) {
+                part[k * SMALLM_DOWN_ROWS + r] = float(bfloat16_t(sum_a));
+                part[k * SMALLM_DOWN_ROWS + r + 1u] = float(bfloat16_t(sum_b));
+            }
+        }
+        if (r < nrows) {
+            uvec4 w0 = codes.v[r * blocks + wat0];
+            float s0 = float(scales.v[r * groups + sat0]);
+            float b0 = float(biases.v[r * groups + sat0]);
+            float qx0 = q8_dot16_qx_i8(w0, x0, x1, x2, x3);
+            float t = on0 ? q8_term(s0, qx0, b0, xs0) : 0.0;
+            if (has_hi) {
+                uvec4 w1 = codes.v[r * blocks + wat1];
+                float s1 = float(scales.v[r * groups + sat1]);
+                float b1 = float(biases.v[r * groups + sat1]);
+                float qx1 = q8_dot16_qx_i8(w1, x4, x5, x6, x7);
+                float t1 = on1 ? q8_term(s1, qx1, b1, xs1) : 0.0;
+                t = q8_add(t, t1);
+            }
+            float sum = subgroupAdd(t);
+            if (lane == 0u) part[k * SMALLM_DOWN_ROWS + r] = float(bfloat16_t(sum));
+        }
+#else
         [[dont_unroll]] for (uint r = 0u; r < nrows; ++r) {
             uvec4 w0 = codes.v[r * blocks + wat0];
             float s0 = float(scales.v[r * groups + sat0]);
@@ -559,6 +892,7 @@ void main() {
             float sum = subgroupAdd(t);
             if (lane == 0u) part[k * SMALLM_DOWN_ROWS + r] = float(bfloat16_t(sum));
         }
+#endif
     }
     barrier();
     if (sg == 0u && lane < nrows) {

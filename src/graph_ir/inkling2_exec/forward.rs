@@ -296,7 +296,8 @@ impl Inkling2GraphExec {
         token_buf: &Tensor,
         out_logits: &Tensor,
     ) -> Result<PendingPass<'c>> {
-        self.encode_decode_pass(ctx, state, batch_scratch, token_buf, out_logits)?.commit()
+        self.encode_decode_pass(ctx, state, batch_scratch, token_buf, out_logits)?
+            .commit()
     }
 
     /// Encodes a continuous batch matching [`rows::DeviceGraph::encode_batch`]
@@ -409,7 +410,6 @@ impl Inkling2GraphExec {
             self.encode_exec_layout(ctx, batch_scratch, &exec_layout, &sc.ids)?;
         pass.commit()
     }
-
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_forward_rows_pass<'a, 'b>(
@@ -712,7 +712,8 @@ impl Inkling2GraphExec {
                             && lc.ctrl[j].forget.ty == ctrl_ty
                     });
                 let rank = self.cfg.loop_gate_rank;
-                if rows <= 8
+                if rows > 4
+                    && rows <= 8
                     && all_fused
                     && ctx.matrix_units()
                     && ik::ctrl_full3_norm_supported(ctx, h, rank).is_some()
@@ -1358,7 +1359,7 @@ impl Inkling2GraphExec {
                 self.cfg.rel_len == 16 && layer.attn_rel_bias.ty == GgmlType::F32;
             let fused = |sub: usize| {
                 can_fuse
-                    && if sub <= ATTN_SPLIT_MAX_ROWS { mu || m8 } else { m8_prefill }
+                    && (mu || if sub <= ATTN_SPLIT_MAX_ROWS { m8 } else { m8_prefill })
             };
             let extent = |pos: usize, sub: usize| {
                 if layer.is_swa
@@ -1654,6 +1655,62 @@ impl Inkling2GraphExec {
                             la,
                         )?;
                     }
+                } else if mu && can_fuse {
+                    ensure!(
+                        slot_cache.k.dtype() == DType::F16
+                            && slot_cache.v.dtype() == DType::F16,
+                        "inkling2_attn_mu_rel_f32 requires F16 KV cache"
+                    );
+                    ensure!(
+                        nh.is_multiple_of(nkv),
+                        "inkling2_attn_mu_rel_f32 H={nh} kvh={nkv}"
+                    );
+                    let g = nh / nkv;
+                    let p = ctx.pipeline(
+                        "inkling2_attn_mu_rel_f32",
+                        "",
+                        crate::metal::MslVersion::V3_1,
+                    )?;
+                    cp.dispatch_at(
+                        &p,
+                        &[
+                            q_sub.binding(),
+                            slot_cache.k.binding(),
+                            slot_cache.v.binding(),
+                            r_sub.binding(),
+                            sinks_sub.binding(),
+                            ao_sub.binding(),
+                            gate_sub.binding(),
+                            layer.attn_q_clip.binding(),
+                            r_sub.binding(),
+                            layer.attn_rel_bias.t.binding(),
+                            layer.attn_rel_clip.binding(),
+                        ],
+                        &[
+                            &crate::kernels::u32_bytes(nh),
+                            &crate::kernels::u32_bytes(nkv),
+                            &crate::kernels::u32_bytes(sub_pos0),
+                            &crate::kernels::u32_bytes(slot_cache.slots),
+                            &crate::kernels::u32_bytes(usize::from(layer.is_swa)),
+                            &crate::kernels::u32_bytes(self.cfg.window),
+                            &crate::kernels::u32_bytes(active_ext),
+                            &crate::kernels::u32_bytes(sub),
+                            &crate::kernels::u32_bytes(1),
+                            &crate::kernels::u32_bytes(1),
+                            &crate::kernels::f32_bytes(self.cfg.qk_clip),
+                            &crate::kernels::u32_bytes(lf),
+                            &crate::kernels::f32_bytes(la),
+                            &crate::kernels::u32_bytes(0),
+                            &crate::kernels::f32_bytes(self.cfg.rel_clip),
+                            &crate::kernels::u32_bytes(usize::from(
+                                ao_sub.dtype() == DType::BF16,
+                            )),
+                        ],
+                        crate::metal::Grid::Threadgroups {
+                            groups: ((sub * g).div_ceil(16), nkv, 1),
+                            threadgroup: (128, 1, 1),
+                        },
+                    )?;
                 } else if mu {
                     let table = table.as_deref().context(
                         "rel_table scratch missing for matrix-unit prefill attention",
@@ -1934,23 +1991,24 @@ impl Inkling2GraphExec {
 
             let (ffn_off, ffn_n_states) = plan.ffn_ptrs;
             let ffn_ptrs = sc.ptrs_table.view(ffn_off, &[32])?;
-            let ffn_mix_ctrl_fused = if has_msg && rows <= 8 && ctx.matrix_units() {
-                layer.loop_core.as_ref().is_some_and(|lc| {
-                    let ty = lc.ctrl[3].down.ty;
-                    matches!(ty, GgmlType::F32 | GgmlType::Bf16)
-                        && lc.ctrl[3].gain.ty == ty
-                        && lc.ctrl[3].forget.ty == ty
-                        && ik::ctrl_full_norm_supported(
-                            ctx,
-                            h,
-                            self.cfg.loop_gate_rank,
-                            ffn_n_states,
-                        )
-                        .is_some()
-                })
-            } else {
-                false
-            };
+            let ffn_mix_ctrl_fused =
+                if has_msg && rows > 4 && rows <= 8 && ctx.matrix_units() {
+                    layer.loop_core.as_ref().is_some_and(|lc| {
+                        let ty = lc.ctrl[3].down.ty;
+                        matches!(ty, GgmlType::F32 | GgmlType::Bf16)
+                            && lc.ctrl[3].gain.ty == ty
+                            && lc.ctrl[3].forget.ty == ty
+                            && ik::ctrl_full_norm_supported(
+                                ctx,
+                                h,
+                                self.cfg.loop_gate_rank,
+                                ffn_n_states,
+                            )
+                            .is_some()
+                    })
+                } else {
+                    false
+                };
 
             let mut ffn_norm_fused = !has_msg;
             if ffn_mix_ctrl_fused {
@@ -2010,7 +2068,8 @@ impl Inkling2GraphExec {
                 let msg_ffn = sc.msg_out.view(3 * row_elems, &[rows, h])?;
                 let rank = self.cfg.loop_gate_rank;
                 let ffn_ctrl_ty = lc.ctrl[3].down.ty;
-                if rows <= 8
+                if rows > 4
+                    && rows <= 8
                     && ctx.matrix_units()
                     && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
                     && lc.ctrl[3].gain.ty == ffn_ctrl_ty
@@ -2418,33 +2477,77 @@ impl Inkling2GraphExec {
                 )
             {
                 let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
-                ik::moe_grouped_mu_slotted(
+                let use_moe_i8 = ik::moe_grouped_mu_i8_supported(
                     ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    xb,
                     &layer.gate_up_exps,
-                    layer.gate_up_scale.as_ref(),
                     &layer.down_exps,
+                    layer.gate_up_scale.as_ref(),
                     layer.down_scale.as_ref(),
-                    &sc.exp_ids,
-                    &sc.exp_w,
-                    &sc.sorted_rk,
-                    gtiles,
-                    &sc.moe_n_tiles,
-                    mid_bf16,
-                    &sc.down_out,
-                    &sc.moe_out,
                     slot_arg,
                     rows,
                     h,
                     self.cfg.ff_expert,
-                    self.cfg.n_expert,
                     self.cfg.n_expert_used,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                    None,
-                )?;
+                ) && ik::moe_i8_act_bytes(rows, h)
+                    .is_some_and(|need| xb.byte_len() >= need)
+                    && ik::moe_i8_act_bytes(rows_k, self.cfg.ff_expert)
+                        .is_some_and(|need| mid_bf16.byte_len() >= need);
+                if use_moe_i8 {
+                    ik::moe_grouped_mu_i8_slotted(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        xb,
+                        &layer.gate_up_exps,
+                        layer.gate_up_scale.as_ref(),
+                        &layer.down_exps,
+                        layer.down_scale.as_ref(),
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        &sc.sorted_rk,
+                        gtiles,
+                        &sc.moe_n_tiles,
+                        mid_bf16,
+                        &sc.down_out,
+                        &sc.moe_out,
+                        slot_arg,
+                        rows,
+                        h,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                } else {
+                    ik::moe_grouped_mu_slotted(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        xb,
+                        &layer.gate_up_exps,
+                        layer.gate_up_scale.as_ref(),
+                        &layer.down_exps,
+                        layer.down_scale.as_ref(),
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        &sc.sorted_rk,
+                        gtiles,
+                        &sc.moe_n_tiles,
+                        mid_bf16,
+                        &sc.down_out,
+                        &sc.moe_out,
+                        slot_arg,
+                        rows,
+                        h,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                        None,
+                    )?;
+                }
             } else if use_moe_sgemm && let Some(gtiles) = sc.moe_group_tiles.as_ref() {
                 let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
                 ik::moe_grouped_sgemm_slotted(
@@ -2665,7 +2768,9 @@ impl Inkling2GraphExec {
             }
             if compute_logits {
                 let (count, raw, logits) = match logits_mode {
-                    Logits::All if sessions => (rows, &sc.logits_raw, &core.batch_logits),
+                    Logits::All if sessions => {
+                        (rows, &sc.logits_raw, &core.batch_logits)
+                    }
                     Logits::All if verify_mode => {
                         let vs = sc.verify.as_ref().ok_or_else(|| {
                             anyhow::anyhow!("verify logits requested without scratch")
@@ -2713,7 +2818,15 @@ impl Inkling2GraphExec {
                         count,
                     )?;
                 } else {
-                    linear(ctx, cp, &self.output, &input, raw, count)?;
+                    linear_bx(
+                        ctx,
+                        cp,
+                        &self.output,
+                        &input,
+                        sc.xb.as_ref(),
+                        raw,
+                        count,
+                    )?;
                 }
                 cp.memory_barrier()?;
                 ik::softcap(

@@ -127,12 +127,14 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   and auto-ANE takes only the memory above 75% expert residency, skipping
   when there is none, unless `LILY_ANE_PREFILL` is set).
 - Unsloth GGUFs store the loop controllers in F32 although every value is
-  exactly BF16. On GPUs without matrix units the loader repacks each looped
-  layer whose 12 controller tensors pass that check to BF16 and leaves their
-  F32 ranges unmapped (-54 MiB pinned for UD-Q2_K_XL, half the controller
-  bytes read per token). The BF16 controller kernels then sum in the F32
-  kernels' order, and runs over 8 rows widen the weights back to F32 first, so
-  the logits stay bit-identical (`src/inkling2/repack.rs`).
+  exactly BF16. The loader repacks each looped layer whose 12 controller
+  tensors pass that check to BF16 and leaves their F32 ranges unmapped
+  (-54 MiB pinned for UD-Q2_K_XL, half the controller bytes read per token).
+  The 1..=4 row BF16 controller kernels sum in the F32 kernels' order and
+  runs over 8 rows widen the weights back to F32 first (exact bit-identity
+  on 1..=4 and >8 rows; 5..=8 row full-norm verify steps on matrix-unit GPUs
+  accumulate eight-wide in F32, differing only in rounding;
+  `src/inkling2/repack.rs`).
   `LILY_INKLING2_REPACK_BF16=0` keeps the F32 tensors for an A/B on one binary.
 - Under `--memory-limit-gb` (or the automatic 16 GB limit) on GPUs without
   matrix units, Inkling 2 keeps `token_embd.weight` file-backed via shared

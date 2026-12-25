@@ -583,7 +583,10 @@ fn moe_down_matches_glm53() {
             )
             .unwrap();
         });
-        assert_close(&a.to_f32().unwrap(), &b.to_f32().unwrap(), 1e-5, 1e-4);
+        // glm53_q8_0_dot accumulates in 4-wide tree-summed lanes (closer to f64
+        // than qwen36's 32-step scalar chain), so Q8_0 sums over 8*512 terms can
+        // differ by ~4e-5 in f32 rounding.
+        assert_close(&a.to_f32().unwrap(), &b.to_f32().unwrap(), 5e-5, 1e-4);
         // The wide kernel (8 slots of 512) against the lane-walk one: the
         // same sums regrouped.
         if ff == 512 {
@@ -917,7 +920,9 @@ fn gemv_q8_0_k4096_matches_glm53() {
         });
         let (a, b) = (unguard(&a, m * rows, &format!("m {m}")), b.to_f32().unwrap());
         assert!(a.iter().chain(&b).all(|v| v.is_finite()), "m {m}: non-finite output");
-        assert_close(&a, &b, 1e-5, 1e-5);
+        // glm53_q8_0_dot accumulates in 4-wide tree-summed lanes vs qwen36's
+        // scalar chain, shifting K=4096 f32 rounding by ~1.2e-5.
+        assert_close(&a, &b, 3e-5, 1e-5);
         if let Some(y) = routed {
             // The G16 kernel applies each scale before the FMA. Compare
             // both accumulation orders to the same dequantized f64 dot.
@@ -1170,8 +1175,11 @@ fn gemv_k2048_matches_gemv_sets() {
                         assert_eq!(u.to_bits(), v.to_bits(), "{at} row {i} output {k}");
                     }
                 }
+                // g16_gemv_q8_0's 4-wide tree-summed accumulation reduces GLM's
+                // f64 error below qwen36's ~1e-5 scalar floor, so floor the
+                // comparison at 1.5e-5 while keeping GLM strictly <= 2e-5.
                 assert!(
-                    err_y <= 2.0 * err_r + 1e-6,
+                    err_y <= (2.0 * err_r).max(1.5e-5) + 1e-6 && err_r <= 2e-5,
                     "{at}: error {err_y} vs GLM's {err_r}"
                 );
             }

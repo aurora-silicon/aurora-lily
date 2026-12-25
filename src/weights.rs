@@ -878,10 +878,17 @@ impl Loader<'_> {
 
         let has_q6 = src_bits.iter().any(|&(b, _)| b == 6);
         let has_q8 = src_bits.iter().any(|&(b, _)| b == 8);
-        let unpack_q6 = has_q6 && (!native_ext_bits || has_q8);
+        let mixed_bits = src_bits.iter().any(|&(b, _)| b != src_bits[0].0);
+        let all_unpackable =
+            src_bits.iter().all(|&(b, _)| matches!(b, 4 | 5 | 6 | 8));
+        // Losslessly unpack sub-8-bit parts to 8-bit whenever a fused stack
+        // mixes bit widths (e.g. oMLX 4-bit in_proj_qkv + 5-bit in_proj_z) or
+        // contains 6-bit parts on a backend without native 6-bit kernels.
+        let unpack_to_q8 = all_unpackable
+            && ((has_q6 && (!native_ext_bits || has_q8)) || mixed_bits);
         let mut target_bits: Option<usize> = None;
         for (i, &(b_raw, _)) in src_bits.iter().enumerate() {
-            let b_eff = if unpack_q6 && b_raw == 6 { 8 } else { b_raw };
+            let b_eff = if unpack_to_q8 { 8 } else { b_raw };
             if let Some(prev) = target_bits {
                 ensure!(
                     prev == b_eff,
@@ -908,7 +915,7 @@ impl Loader<'_> {
             "in_features {k} not divisible by group size {min_gs}"
         );
 
-        let codes = if unpack_q6 {
+        let codes = if unpack_to_q8 {
             let dst_words = k / 4;
             let buf =
                 self.ctx.new_buffer(total_rows * dst_words * DType::U32.size())?;
@@ -918,7 +925,7 @@ impl Loader<'_> {
                 let (b_raw, _) = src_bits[i];
                 let rows = rows_per_part[i];
                 let dst_bytes = rows * dst_words * 4;
-                if b_raw == 6 {
+                if b_raw != 8 {
                     let raw = self.ckpt.read(&weights[i])?;
                     // SAFETY: freshly allocated shared buffer; disjoint row range.
                     let dst = unsafe {
@@ -927,7 +934,15 @@ impl Loader<'_> {
                             dst_bytes,
                         )
                     };
-                    unpack_q6_to_q8_bytes(&raw, dst, rows, k)?;
+                    match b_raw {
+                        4 => unpack_q4_to_q8_bytes(&raw, dst, rows, k)?,
+                        5 => unpack_q5_to_q8_bytes(&raw, dst, rows, k)?,
+                        6 => unpack_q6_to_q8_bytes(&raw, dst, rows, k)?,
+                        other => anyhow::bail!(
+                            "{}: cannot unpack {other}-bit codes to 8-bit in fuse",
+                            bases[i]
+                        ),
+                    }
                 } else {
                     self.ckpt.read_with(&weights[i], |meta| {
                         let start = byte_offset;
@@ -1077,6 +1092,78 @@ pub(crate) fn unpack_qbits_u32_row(words: &[u32], k: usize, bits: usize) -> Vec<
         out.push(q);
     }
     out
+}
+
+/// Losslessly unpacks MLX 4-bit affine codes (little-endian 2 codes per byte)
+/// into 8-bit affine codes (1 byte per element, keeping identical scales and
+/// biases) for mixed-width fused projections.
+pub(crate) fn unpack_q4_to_q8_bytes(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(k.is_multiple_of(8), "4-bit unpack requires k ({k}) divisible by 8");
+    let src_row_bytes = k / 2;
+    ensure!(
+        src.len() == rows * src_row_bytes,
+        "4-bit source len {} != expected {}",
+        src.len(),
+        rows * src_row_bytes
+    );
+    ensure!(
+        dst.len() == rows * k,
+        "8-bit dest len {} != expected {}",
+        dst.len(),
+        rows * k
+    );
+    for (&b, out) in src.iter().zip(dst.chunks_exact_mut(2)) {
+        out[0] = b & 0x0F;
+        out[1] = b >> 4;
+    }
+    Ok(())
+}
+
+/// Losslessly unpacks MLX 5-bit affine codes (little-endian 32 codes per 5
+/// `u32` words = 20 bytes) into 8-bit affine codes (1 byte per element, keeping
+/// identical scales and biases) for mixed-width fused projections.
+pub(crate) fn unpack_q5_to_q8_bytes(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(k.is_multiple_of(32), "5-bit unpack requires k ({k}) divisible by 32");
+    let src_row_bytes = (k / 32) * 20;
+    ensure!(
+        src.len() == rows * src_row_bytes,
+        "5-bit source len {} != expected {}",
+        src.len(),
+        rows * src_row_bytes
+    );
+    ensure!(
+        dst.len() == rows * k,
+        "8-bit dest len {} != expected {}",
+        dst.len(),
+        rows * k
+    );
+    for (src_chunk, dst_chunk) in src.chunks_exact(20).zip(dst.chunks_exact_mut(32)) {
+        let mut words = [0u32; 5];
+        for (w, bytes) in words.iter_mut().zip(src_chunk.chunks_exact(4)) {
+            *w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        for (j, out) in dst_chunk.iter_mut().enumerate() {
+            let bit = j * 5;
+            let wi = bit / 32;
+            let sh = bit % 32;
+            let mut val = words[wi] >> sh;
+            if sh > 27 {
+                val |= words[wi + 1] << (32 - sh);
+            }
+            *out = (val & 0x1F) as u8;
+        }
+    }
+    Ok(())
 }
 
 /// Losslessly unpacks MLX 6-bit affine codes (little-endian 16 codes per 3

@@ -825,6 +825,10 @@ struct Dev {
     /// `sgemm_*_m8_small` (32x64, 128 threads, 8 MatC8 accumulators/subgroup)
     /// over the 64x128 16-accumulator tile (+33% prefill on M1 Air, 2026-12-06).
     prefer_small_m8: bool,
+    /// Whether the GPU is an Apple M5 Ultra (G17D dual-die, 80 cores): selects
+    /// wider workgroup packing where it boosts M5 Ultra DRAM bandwidth without
+    /// regressing 40-core M5 Max.
+    is_m5_ultra: bool,
     /// Whether every pipeline requests 32-lane subgroups. The kernels are
     /// written for 32 lanes, the only width Apple's GPUs have; a device
     /// that defaults to another width (RADV runs RDNA compute in wave64) but
@@ -985,8 +989,7 @@ impl Dev {
             let has_bf16_ext = has(BFLOAT16_EXTENSION);
             let want_matrix_units =
                 has_cmat_ext && has_bf16_ext && matrix16(&coop_props);
-            let want_matrix16_int8 =
-                want_matrix_units && matrix16_int8(&coop_props);
+            let want_matrix16_int8 = want_matrix_units && matrix16_int8(&coop_props);
             let want_matrix8_bf16 =
                 has_cmat_ext && has_bf16_ext && matrix8_bf16(&coop_props);
             let want_matrix8_f16 = has_cmat_ext && matrix8_f16(&coop_props);
@@ -1122,8 +1125,10 @@ impl Dev {
                 && bfloat.shader_bfloat16_cooperative_matrix == vk::TRUE;
             let matrix_units =
                 want_matrix_units && coop_ok && bf16_ok && v12_vulkan_memory_model;
-            let matrix16_int8_features =
-                want_matrix16_int8 && matrix_units && shader_int8 && storage_buffer8_bit_access;
+            let matrix16_int8_features = want_matrix16_int8
+                && matrix_units
+                && shader_int8
+                && storage_buffer8_bit_access;
             let matrix8_bf16 =
                 want_matrix8_bf16 && coop_ok && bf16_ok && v12_vulkan_memory_model;
             let matrix8_f16 = want_matrix8_f16
@@ -1344,6 +1349,8 @@ impl Dev {
                 .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
             let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
+            let is_m5_ultra = dev_name_bytes.windows(5).any(|w| w == b"(G17D")
+                || dev_name_bytes.windows(8).any(|w| w == b"M5 Ultra");
             let calibrated = calibrate.then(|| {
                 ash::khr::calibrated_timestamps::Device::new(&instance, &device)
             });
@@ -1458,6 +1465,7 @@ impl Dev {
                 cooperative_matrix_register_ops,
                 g16,
                 prefer_small_m8,
+                is_m5_ultra,
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
@@ -1529,7 +1537,9 @@ impl Dev {
             && !(self.matrix16_int8_hw && name == "cmat_i8_layout_probe")
             && spirv_needs_matrix16_int8(&words)
         {
-            bail!("kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks");
+            bail!(
+                "kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks"
+            );
         }
         // SAFETY: `words` is a SPIR-V module.
         let module = unsafe {
@@ -3952,6 +3962,11 @@ impl MetalContext {
         self.dev.prefer_small_m8
     }
 
+    /// Whether the GPU is an Apple M5 Ultra (dual-die G17D).
+    pub fn is_m5_ultra(&self) -> bool {
+        self.dev.is_m5_ultra
+    }
+
     /// Whether kernel `name` was built into the crate (one that needs a
     /// shader extension the build's glslc lacks is left out).
     pub fn has_kernel(&self, name: &str) -> bool {
@@ -4012,6 +4027,7 @@ impl MetalContext {
             slot: RefCell::new(slot),
             on_abandon: RefCell::new(AbandonHooks::default()),
             indirect_gate: RefCell::new(None),
+            xfer_written: Cell::new(false),
             trace,
             trace_ns: Cell::new((0, 0)),
         })
@@ -4433,6 +4449,14 @@ pub struct ComputePass<'a> {
     /// 12-byte slots of `buf` and records each dispatch's `(gx, gy, gz)` for
     /// the caller to write into the gate spec table before commit.
     indirect_gate: RefCell<Option<IndirectGate>>,
+    /// Whether a transfer command (currently `vkCmdCopyBuffer`) has been
+    /// encoded on this pass since the last barrier that included `TRANSFER`
+    /// in `src_stages`. Every transfer command added to `ComputePass` must
+    /// set this flag; it covers both write-after-write/read-after-write on
+    /// transfer destinations and write-after-read on transfer sources. Kept
+    /// per pass (not per command-buffer segment) so a barrier in a later
+    /// segment still covers a copy from an earlier segment.
+    xfer_written: Cell<bool>,
     /// The pass's number in the trace, and the nanoseconds its encoding
     /// spent in the driver's recording calls and in `dispatch_with`.
     trace: u64,
@@ -4475,14 +4499,32 @@ pub enum Grid {
     Threadgroups { groups: (usize, usize, usize), threadgroup: (usize, usize, usize) },
 }
 
-fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let stages =
-        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-    let barriers = [vk::MemoryBarrier::default()
-        .src_access_mask(
-            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+fn compute_only_barrier_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LILY_COMPUTE_ONLY_BARRIER").ok().as_deref(),
+            Some("0") | Some("false") | Some("no")
         )
-        .dst_access_mask(
+    })
+}
+
+fn barrier(device: &ash::Device, cmd: vk::CommandBuffer, include_transfer: bool) {
+    let flush_xfer = include_transfer || !compute_only_barrier_enabled();
+    let src_stages = if flush_xfer {
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER
+    } else {
+        vk::PipelineStageFlags::COMPUTE_SHADER
+    };
+    let dst_stages =
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+    let src_access = if flush_xfer {
+        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
+    } else {
+        vk::AccessFlags::SHADER_WRITE
+    };
+    let barriers =
+        [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(
             vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
                 | vk::AccessFlags::TRANSFER_READ
@@ -4492,8 +4534,8 @@ fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     unsafe {
         device.cmd_pipeline_barrier(
             cmd,
-            stages,
-            stages,
+            src_stages,
+            dst_stages,
             vk::DependencyFlags::empty(),
             &barriers,
             &[],
@@ -4502,15 +4544,27 @@ fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
     };
 }
 
-fn barrier_indirect(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let src_stages =
-        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-    let dst_stages = src_stages | vk::PipelineStageFlags::DRAW_INDIRECT;
-    let barriers = [vk::MemoryBarrier::default()
-        .src_access_mask(
-            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-        )
-        .dst_access_mask(
+fn barrier_indirect(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    include_transfer: bool,
+) {
+    let flush_xfer = include_transfer || !compute_only_barrier_enabled();
+    let src_stages = if flush_xfer {
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER
+    } else {
+        vk::PipelineStageFlags::COMPUTE_SHADER
+    };
+    let dst_stages = vk::PipelineStageFlags::COMPUTE_SHADER
+        | vk::PipelineStageFlags::TRANSFER
+        | vk::PipelineStageFlags::DRAW_INDIRECT;
+    let src_access = if flush_xfer {
+        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
+    } else {
+        vk::AccessFlags::SHADER_WRITE
+    };
+    let barriers =
+        [vk::MemoryBarrier::default().src_access_mask(src_access).dst_access_mask(
             vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
                 | vk::AccessFlags::TRANSFER_READ
@@ -4672,12 +4726,10 @@ impl<'a> ComputePass<'a> {
         indirect: (&GpuBuffer, usize),
         cap: usize,
     ) -> Result<()> {
+        ensure!(self.indirect_gate.borrow().is_none(), "nested indirect gate region");
         ensure!(
-            self.indirect_gate.borrow().is_none(),
-            "nested indirect gate region"
-        );
-        ensure!(
-            indirect.1.is_multiple_of(4) && indirect.1 + cap * 12 <= indirect.0.length(),
+            indirect.1.is_multiple_of(4)
+                && indirect.1 + cap * 12 <= indirect.0.length(),
             "indirect gate buffer too small for {cap} slots at byte {} (len {})",
             indirect.1,
             indirect.0.length()
@@ -4850,7 +4902,8 @@ impl<'a> ComputePass<'a> {
                 }
             }
             if serial {
-                barrier(device, seg.cmd);
+                barrier(device, seg.cmd, self.xfer_written.get());
+                self.xfer_written.set(false);
             }
             if let Some(recording) = recording {
                 let (driver, whole) = self.trace_ns.get();
@@ -4946,7 +4999,8 @@ impl<'a> ComputePass<'a> {
                 );
             }
             if serial {
-                barrier(device, seg.cmd);
+                barrier(device, seg.cmd, self.xfer_written.get());
+                self.xfer_written.set(false);
             }
             if let Some(recording) = recording {
                 let (driver, whole) = self.trace_ns.get();
@@ -4985,7 +5039,10 @@ impl<'a> ComputePass<'a> {
                 device.cmd_copy_buffer(seg.cmd, src.buffer, dst.buffer, &regions)
             };
             if serial {
-                barrier(device, seg.cmd);
+                barrier(device, seg.cmd, true);
+                self.xfer_written.set(false);
+            } else {
+                self.xfer_written.set(true);
             }
             seg.dispatches += 1;
             seg.kernel = "copy_buffer";
@@ -5151,7 +5208,12 @@ impl<'a> ComputePass<'a> {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
                 let recording = trace::on().then(Instant::now);
-                barrier_indirect(&self.ctx.dev.device, seg.cmd);
+                barrier_indirect(
+                    &self.ctx.dev.device,
+                    seg.cmd,
+                    self.xfer_written.get(),
+                );
+                self.xfer_written.set(false);
                 if let Some(recording) = recording {
                     let (driver, whole) = self.trace_ns.get();
                     self.trace_ns
@@ -5170,7 +5232,8 @@ impl<'a> ComputePass<'a> {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
                 let recording = trace::on().then(Instant::now);
-                barrier(&self.ctx.dev.device, seg.cmd);
+                barrier(&self.ctx.dev.device, seg.cmd, self.xfer_written.get());
+                self.xfer_written.set(false);
                 if let Some(recording) = recording {
                     let (driver, whole) = self.trace_ns.get();
                     self.trace_ns

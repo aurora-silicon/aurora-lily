@@ -2680,6 +2680,317 @@ pub fn moe_grouped_mu_slotted(
     moe_sum(ctx, pass, down_out, exp_ids, exp_w, down_scale, moe_out, rows, k_exp, h)
 }
 
+/// Minimum byte size of a `MAT_I8_G32` activation buffer holding `[rows, k]`
+/// (`rows * k` int8 codes + `rows * (k / 32) * 8` bytes of `vec2(sx, qsum)`
+/// metadata).
+pub fn moe_i8_act_bytes(rows: usize, k: usize) -> Option<usize> {
+    if !k.is_multiple_of(32) {
+        return None;
+    }
+    let aq = rows.checked_mul(k)?;
+    let meta = rows.checked_mul(k / 32)?.checked_mul(8)?;
+    aq.checked_add(meta)
+}
+
+/// Whether [`moe_grouped_mu_i8_slotted`] can run this Inkling 2 MoE call on
+/// M5-family 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative matrices
+/// (`inkling2_gemm_i8.comp`). Respects `LILY_INT8_MOE=0` and the PR #280
+/// streamed-layer scale guard.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_mu_i8_supported(
+    ctx: &MetalContext,
+    gate_up: &QWeight,
+    down: &QWeight,
+    gate_up_scale: Option<&Tensor>,
+    down_scale: Option<&Tensor>,
+    slot_of: Option<(&Tensor, usize)>,
+    rows: usize,
+    h: usize,
+    ff: usize,
+    k_exp: usize,
+) -> bool {
+    ctx.matrix16_int8()
+        && crate::kernels::qwen_gguf::i8_moe_enabled(ctx)
+        && gate_up.ty == GgmlType::Q8_0
+        && down.ty == GgmlType::Q8_0
+        && gate_up.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+        && down.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+        && rows > 0
+        && h > 0
+        && ff > 0
+        && k_exp > 0
+        && h.is_multiple_of(64)
+        && ff.is_multiple_of(64)
+        && !(slot_of.is_some() && (gate_up_scale.is_some() || down_scale.is_some()))
+}
+
+/// M5-family 2x INT8 NAX grouped MoE for Inkling 2 Mini `Q8_0` prefill
+/// (`inkling2_gemm_i8.comp`):
+/// `GroupTiles` (64-row or 128-row tiles via `select_r128_tile`; disable r128
+/// with `LILY_I2_MOE_I8_R128=0`) + `inkling2_quant_f32_to_i8_g32_moe` (direct
+/// F32 -> `MAT_I8_G32` into `x_i8`, skipping the BF16 round-trip) +
+/// `inkling2_gemm_moe_gu_situ_i8_q8_0[_r128]` (fused gate/up + optional
+/// `gate_up_scale` + exact SITU + register-only `MAT_I8_G32` quant into
+/// `mid_i8`) + `inkling2_gemm_moe_down_i8_q8_0[_r128]` (F32 `down_out`) +
+/// `inkling2_moe_sum` (applies optional `down_scale`).
+///
+/// `x_i8` and `mid_i8` may alias the existing BF16 `xb` and `moe_mid_bf16`
+/// scratch buffers (`MAT_I8_G32` is 1.25 bytes/elem vs BF16's 2.0 bytes/elem).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_mu_i8_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    x_i8: &Tensor,
+    gate_up: &QWeight,
+    gate_up_scale: Option<&Tensor>,
+    down: &QWeight,
+    down_scale: Option<&Tensor>,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    pairs: &Tensor,
+    tiles: &Tensor,
+    tile_count: &Tensor,
+    mid_i8: &Tensor,
+    down_out: &Tensor,
+    moe_out: &Tensor,
+    slot_of: Option<(&Tensor, usize)>,
+    rows: usize,
+    h: usize,
+    ff: usize,
+    n_expert: usize,
+    k_exp: usize,
+    beta: f32,
+    linear_beta: f32,
+) -> Result<()> {
+    ensure!(ctx.matrix16_int8(), "moe_grouped_mu_i8 requires matrix16_int8");
+    ensure!(
+        crate::kernels::qwen_gguf::i8_moe_enabled(ctx),
+        "moe_grouped_mu_i8 disabled by LILY_INT8_MOE"
+    );
+    ensure!(
+        gate_up.ty == GgmlType::Q8_0 && down.ty == GgmlType::Q8_0,
+        "moe_grouped_mu_i8 requires Q8_0 weights, got {:?}/{:?}",
+        gate_up.ty,
+        down.ty
+    );
+    ensure!(
+        gate_up.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+            && down.layout == crate::kernels::glm53::QWeightLayout::RowMajor,
+        "moe_grouped_mu_i8 requires RowMajor Q8_0 weights"
+    );
+    ensure!(
+        h > 0 && ff > 0 && h.is_multiple_of(64) && ff.is_multiple_of(64),
+        "moe_grouped_mu_i8 requires H={h} and ff={ff} positive multiples of 64"
+    );
+    ensure!(
+        rows > 0 && k_exp > 0 && n_expert > 0,
+        "moe_grouped_mu_i8 requires positive rows={rows}, k_exp={k_exp}, n_expert={n_expert}"
+    );
+    if slot_of.is_some() {
+        ensure!(
+            gate_up_scale.is_none() && down_scale.is_none(),
+            "moe_grouped_mu_i8_slotted does not support per-expert scale tensors"
+        );
+    }
+    let total_pairs = rows
+        .checked_mul(k_exp)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 pair count overflow"))?;
+    let n_slots = slot_of.map_or(n_expert, |(_, s)| s);
+    let gu_need_rows = n_slots
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(ff))
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 gate_up rows overflow"))?;
+    let dn_need_rows = n_slots
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 down rows overflow"))?;
+    ensure!(
+        gate_up.cols == h && gate_up.rows >= gu_need_rows,
+        "moe_grouped_mu_i8 gate_up shape {}x{} < {gu_need_rows}x{h}",
+        gate_up.rows,
+        gate_up.cols
+    );
+    ensure!(
+        down.cols == ff && down.rows >= dn_need_rows,
+        "moe_grouped_mu_i8 down shape {}x{} < {dn_need_rows}x{ff}",
+        down.rows,
+        down.cols
+    );
+    let x_need = rows
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 x numel overflow"))?;
+    let dn_need = total_pairs
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 down_out numel overflow"))?;
+    let x_i8_need = moe_i8_act_bytes(rows, h)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 x_i8 size overflow"))?;
+    let mid_i8_need = moe_i8_act_bytes(total_pairs, ff)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 mid_i8 size overflow"))?;
+    ensure!(
+        x.dtype() == DType::F32
+            && x.numel() >= x_need
+            && x.binding().1.is_multiple_of(4),
+        "moe_grouped_mu_i8 requires 4-byte-aligned F32 x with >= {x_need} elems"
+    );
+    ensure!(
+        x_i8.byte_len() >= x_i8_need && x_i8.binding().1.is_multiple_of(4),
+        "moe_grouped_mu_i8 x_i8 bytes {} < {x_i8_need} or unaligned",
+        x_i8.byte_len()
+    );
+    ensure!(
+        mid_i8.byte_len() >= mid_i8_need && mid_i8.binding().1.is_multiple_of(4),
+        "moe_grouped_mu_i8 mid_i8 bytes {} < {mid_i8_need} or unaligned",
+        mid_i8.byte_len()
+    );
+    ensure!(
+        down_out.dtype() == DType::F32
+            && down_out.numel() >= dn_need
+            && down_out.binding().1.is_multiple_of(4),
+        "moe_grouped_mu_i8 requires 4-byte-aligned F32 down_out with >= {dn_need} elems"
+    );
+    if let Some(sc) = gate_up_scale {
+        ensure!(
+            sc.dtype() == DType::F32 && sc.numel() >= n_expert,
+            "moe_grouped_mu_i8 gate_up_scale must be F32 with >= {n_expert} elems"
+        );
+    }
+    if let Some(sc) = down_scale {
+        ensure!(
+            sc.dtype() == DType::F32 && sc.numel() >= n_expert,
+            "moe_grouped_mu_i8 down_scale must be F32 with >= {n_expert} elems"
+        );
+    }
+    ensure!(
+        u32::try_from(rows).is_ok()
+            && u32::try_from(h).is_ok()
+            && u32::try_from(ff).is_ok()
+            && u32::try_from(total_pairs).is_ok()
+            && u32::try_from(gate_up.row_bytes).is_ok()
+            && u32::try_from(down.row_bytes).is_ok()
+            && u32::try_from(n_expert).is_ok()
+            && u32::try_from(k_exp).is_ok(),
+        "moe_grouped_mu_i8 dimensions exceed u32"
+    );
+    crate::kernels::ensure_disjoint(x, x_i8, "inkling2 moe_i8 x/x_i8")?;
+    crate::kernels::ensure_disjoint(x_i8, mid_i8, "inkling2 moe_i8 x_i8/mid_i8")?;
+    crate::kernels::ensure_disjoint(mid_i8, down_out, "inkling2 moe_i8 mid_i8/down_out")?;
+    crate::kernels::ensure_disjoint(down_out, moe_out, "inkling2 moe_i8 down_out/moe_out")?;
+
+    let r128 = crate::kernels::linear::env_flag_default_on("LILY_I2_MOE_I8_R128")
+        && ctx.max_workgroup_invocations() >= 256
+        && crate::kernels::moe_dispatch::select_r128_tile(
+            total_pairs,
+            n_expert,
+            None,
+        );
+    let tile_rows = if r128 { 128 } else { 64 };
+    let max_tiles_need = total_pairs
+        .div_ceil(tile_rows)
+        .checked_add(n_expert)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 max_tiles overflow"))?;
+    let tiles_need = max_tiles_need
+        .checked_mul(3)
+        .ok_or_else(|| anyhow::anyhow!("moe_grouped_mu_i8 tiles size overflow"))?;
+    ensure!(
+        tiles.dtype() == DType::U32 && tiles.numel() >= tiles_need,
+        "moe_grouped_mu_i8 tiles len {} < {tiles_need}",
+        tiles.numel()
+    );
+    let max_tiles = GroupTiles { pairs, tiles, tile_count }.dispatch(
+        ctx,
+        pass,
+        exp_ids,
+        slot_of,
+        total_pairs,
+        n_expert,
+        tile_rows,
+        Grouping::Fixed,
+    )?;
+
+    let p_q =
+        ctx.pipeline("inkling2_quant_f32_to_i8_g32_moe", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p_q,
+        &[x.binding(), x_i8.binding()],
+        &[&u32_bytes(rows), &u32_bytes(h)],
+        Grid::Threadgroups {
+            groups: ((h / 32).div_ceil(16), rows.min(32768), rows.div_ceil(32768)),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+
+    let x_shift = crate::kernels::moe_dispatch::pair_row_shift(k_exp)?;
+    let (gu_name, dn_name, tg_x) = if r128 {
+        (
+            "inkling2_gemm_moe_gu_situ_i8_q8_0_r128",
+            "inkling2_gemm_moe_down_i8_q8_0_r128",
+            256,
+        )
+    } else {
+        (
+            "inkling2_gemm_moe_gu_situ_i8_q8_0",
+            "inkling2_gemm_moe_down_i8_q8_0",
+            128,
+        )
+    };
+    let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p_gu,
+        &[
+            x_i8.binding(),
+            gate_up.t.binding(),
+            mid_i8.binding(),
+            pairs.binding(),
+            tiles.binding(),
+            tile_count.binding(),
+            gate_up_scale.unwrap_or(x).binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(h),
+            &u32_bytes(gate_up.row_bytes),
+            &u32_bytes(x_shift),
+            &u32_bytes(rows),
+            &u32_bytes(total_pairs),
+            &u32_bytes(usize::from(gate_up_scale.is_some())),
+            &f32_bytes(beta),
+            &f32_bytes(linear_beta),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(32), max_tiles, 1),
+            threadgroup: (tg_x, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+
+    let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p_dn,
+        &[
+            mid_i8.binding(),
+            down.t.binding(),
+            down_out.binding(),
+            pairs.binding(),
+            tiles.binding(),
+            tile_count.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(ff),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(total_pairs),
+        ],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(64), max_tiles, 1),
+            threadgroup: (tg_x, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+
+    moe_sum(ctx, pass, down_out, exp_ids, exp_w, down_scale, moe_out, rows, k_exp, h)
+}
+
 /// Whether `sgemm.comp`'s grouped MoE kernel supports weights of `ty`.
 pub fn sgemm_moe_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
@@ -2700,6 +3011,24 @@ pub fn sgemm_moe_name(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Iq1M => "sgemm_moe_iq1_m",
         GgmlType::Iq4Xs => "sgemm_moe_iq4_xs",
         GgmlType::Bf16 => "sgemm_moe_bf16",
+        _ => return None,
+    })
+}
+
+/// Whether `sgemm_m8.comp`'s ping-pong double-buffered `32M x 64N x 32K`
+/// grouped 8x8x8 FP16 cooperative-matrix MoE kernel supports weights of `ty`.
+pub(crate) fn sgemm_moe_m8_t32_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q8_0 => "sgemm_moe_q8_0_m8_t32",
+        GgmlType::Q4K => "sgemm_moe_q4_k_m8_t32",
+        GgmlType::Q5K => "sgemm_moe_q5_k_m8_t32",
+        GgmlType::Q6K => "sgemm_moe_q6_k_m8_t32",
+        GgmlType::Iq4Nl => "sgemm_moe_iq4_nl_m8_t32",
+        GgmlType::Iq2Xxs => "sgemm_moe_iq2_xxs_m8_t32",
+        GgmlType::Iq2S => "sgemm_moe_iq2_s_m8_t32",
+        GgmlType::Iq1S => "sgemm_moe_iq1_s_m8_t32",
+        GgmlType::Q2K => "sgemm_moe_q2_k_m8_t32",
+        GgmlType::Q2_0 => "sgemm_moe_q2_0_m8_t32",
         _ => return None,
     })
 }
@@ -2837,8 +3166,21 @@ pub fn moe_grouped_sgemm_slotted(
             && k_exp.is_power_of_two(),
         "moe_grouped_sgemm requires H={h}, ff={ff} multiples of 64, 2*ff <= H, power-of-2 k_exp={k_exp}"
     );
+    let total_pairs = rows * k_exp;
     let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
-    let gu_m8 = can_m8.then(|| sgemm_moe_m8_name(gate_up.ty)).flatten();
+    // On Inkling-2-Mini-Q2 (M4), legacy 32M x 128N `sgemm_moe_*_m8` beats
+    // 32M x 64N `_t32` by ~15% on IQ2_S/IQ1_S/Q2_0 (94.3 vs 87.5 tok/s), while
+    // dense projections still gain 10-16% from `_t64`. Keep `_t32` opt-in here
+    // via `LILY_I2_M8_MOE_T32=1` (Gemma-4 keeps `_t32` on in `gemma4.rs`).
+    let pingpong = can_m8
+        && crate::kernels::glm53::m8_pingpong_enabled()
+        && std::env::var("LILY_I2_M8_MOE_T32").ok().as_deref() == Some("1");
+    let gu_m8 = can_m8
+        .then(|| {
+            if pingpong { sgemm_moe_m8_t32_name(gate_up.ty) } else { None }
+                .or_else(|| sgemm_moe_m8_name(gate_up.ty))
+        })
+        .flatten();
     let use_situ_f16 = can_m8
         && ctx.max_workgroup_invocations() >= 256
         && beta > 0.0
@@ -2849,7 +3191,12 @@ pub fn moe_grouped_sgemm_slotted(
     let dn_m8 = if use_situ_f16 {
         sgemm_moe_m8_x16_name(down.ty)
     } else {
-        can_m8.then(|| sgemm_moe_m8_name(down.ty)).flatten()
+        can_m8
+            .then(|| {
+                if pingpong { sgemm_moe_m8_t32_name(down.ty) } else { None }
+                    .or_else(|| sgemm_moe_m8_name(down.ty))
+            })
+            .flatten()
     };
     let gu_name = match gu_m8 {
         Some(name) => name,
@@ -2862,7 +3209,6 @@ pub fn moe_grouped_sgemm_slotted(
         None => sgemm_moe_name(down.ty)
             .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", down.ty))?,
     };
-    let total_pairs = rows * k_exp;
     let tiles_32 = total_pairs.div_ceil(32) + n_expert;
     let tile_rows =
         if gu_m8.is_some() && dn_m8.is_some() && tiles.numel() >= 3 * tiles_32 {
@@ -2947,6 +3293,8 @@ pub fn moe_grouped_sgemm_slotted(
         )?;
         pass.memory_barrier()?;
     } else {
+        let (gu_tile_n, gu_threads) =
+            if gu_name.ends_with("_t32") { (64, 128) } else { (128, 256) };
         let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &p_gu,
@@ -2965,8 +3313,8 @@ pub fn moe_grouped_sgemm_slotted(
                 &u32_bytes(k_exp.trailing_zeros() as usize),
             ],
             Grid::Threadgroups {
-                groups: ((2 * ff).div_ceil(128), max_tiles, 1),
-                threadgroup: (256, 1, 1),
+                groups: ((2 * ff).div_ceil(gu_tile_n), max_tiles, 1),
+                threadgroup: (gu_threads, 1, 1),
             },
         )?;
         pass.memory_barrier()?;
@@ -3001,6 +3349,8 @@ pub fn moe_grouped_sgemm_slotted(
         pass.memory_barrier()?;
     }
 
+    let (dn_tile_n, dn_threads) =
+        if dn_name.ends_with("_t32") { (64, 128) } else { (128, 256) };
     let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_dn,
@@ -3014,8 +3364,8 @@ pub fn moe_grouped_sgemm_slotted(
         ],
         &[&u32_bytes(h), &u32_bytes(ff), &u32_bytes(down.row_bytes), &u32_bytes(0)],
         Grid::Threadgroups {
-            groups: (h.div_ceil(128), max_tiles, 1),
-            threadgroup: (256, 1, 1),
+            groups: (h.div_ceil(dn_tile_n), max_tiles, 1),
+            threadgroup: (dn_threads, 1, 1),
         },
     )?;
     pass.memory_barrier()?;
@@ -5448,8 +5798,17 @@ pub fn embed(
     )
 }
 
-fn moe_gu_situ_name(ty: GgmlType) -> Result<&'static str> {
+fn moe_q8_i8_enabled(ctx: &MetalContext) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ctx.shader_int8()
+        && *ON.get_or_init(|| {
+            crate::kernels::linear::env_flag_default_on("LILY_I2_MOE_Q8_I8")
+        })
+}
+
+fn moe_gu_situ_name(ty: GgmlType, q8_i8: bool) -> Result<&'static str> {
     Ok(match ty {
+        GgmlType::Q8_0 if q8_i8 => "inkling2_moe_gu_situ_q8_0_i8",
         GgmlType::Q8_0 => "inkling2_moe_gu_situ_q8_0",
         GgmlType::Q4K => "inkling2_moe_gu_situ_q4_k",
         GgmlType::Q2K => "inkling2_moe_gu_situ_q2_k",
@@ -5476,8 +5835,9 @@ fn moe_gu_situ_name(ty: GgmlType) -> Result<&'static str> {
     })
 }
 
-fn moe_down_sum_name(ty: GgmlType) -> Result<&'static str> {
+fn moe_down_sum_name(ty: GgmlType, q8_i8: bool) -> Result<&'static str> {
     Ok(match ty {
+        GgmlType::Q8_0 if q8_i8 => "inkling2_moe_down_sum_q8_0_i8",
         GgmlType::Q8_0 => "inkling2_moe_down_sum_q8_0",
         GgmlType::Q4K => "inkling2_moe_down_sum_q4_k",
         GgmlType::Q2K => "inkling2_moe_down_sum_q2_k",
@@ -5590,9 +5950,10 @@ pub fn moe_gate_up_situ_ex(
     beta: f32,
     linear_beta: f32,
 ) -> Result<()> {
-    let p = ctx.pipeline(moe_gu_situ_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
+    let q8_i8 = w.ty == GgmlType::Q8_0 && moe_q8_i8_enabled(ctx);
+    let p = ctx.pipeline(moe_gu_situ_name(w.ty, q8_i8)?, SOURCE, MslVersion::V3_1)?;
     let (gx, tg) = match w.ty {
-        GgmlType::Nvfp4 => (ff.div_ceil(32), 64),
+        GgmlType::Nvfp4 => (ff.div_ceil(16), 64),
         _ => (ff.div_ceil(64), 256),
     };
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
@@ -5749,7 +6110,8 @@ pub(crate) fn moe_down_rows(
     } else {
         let tg =
             if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4) { 128 } else { 256 };
-        (moe_down_sum_name(w.ty)?, h.div_ceil(8), tg)
+        let q8_i8 = w.ty == GgmlType::Q8_0 && moe_q8_i8_enabled(ctx);
+        (moe_down_sum_name(w.ty, q8_i8)?, h.div_ceil(8), tg)
     };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
