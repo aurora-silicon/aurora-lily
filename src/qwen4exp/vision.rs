@@ -260,9 +260,15 @@ fn dispatch_vision_bf16_linear(
     let k = a.shape()[1];
     #[cfg(target_os = "linux")]
     let can_fuse = if ctx.matrix_units() {
+        let m = a.shape()[0];
+        let n = w.shape()[0];
+        let k8 = k / 8;
+        let idx32_ok = m.checked_mul(k8).is_some_and(|v| v <= u32::MAX as usize)
+            && n.checked_mul(k8).is_some_and(|v| v <= u32::MAX as usize);
         k.is_multiple_of(16)
             && a.binding().1.is_multiple_of(4)
             && w.binding().1.is_multiple_of(4)
+            && idx32_ok
     } else {
         ctx.matrix8_bf16() || ctx.max_workgroup_invocations() >= 256
     };
@@ -322,7 +328,7 @@ fn dispatch_vision_linear(
 /// the engine's, so the tower is not loaded twice. `scratch` grows to the
 /// image's patch count and is kept for the next image.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn forward_with(
+pub(crate) fn forward_with(
     ctx: &MetalContext,
     config: &VisionConfig,
     weights: &VisionWeights,
@@ -335,6 +341,11 @@ pub(super) fn forward_with(
     let started = Instant::now();
     ensure!(blocks <= config.depth, "{blocks} blocks exceed depth {}", config.depth);
     let v = config;
+    ensure!(
+        v.head_dim() == ATTN_D,
+        "vision head dim {} is not the compiled attention head dim {ATTN_D}",
+        v.head_dim()
+    );
     let (hid, patch_dim, heads) = (v.hidden_size, v.patch_dim(), v.num_heads);
     let merge = v.spatial_merge_size * v.spatial_merge_size;
     let n = gh * gw;
@@ -354,7 +365,7 @@ pub(super) fn forward_with(
     let out_hidden = v.out_hidden_size;
     let dequant_numel = weights.max_quantized_numel();
     VisionTower::ensure_scratch(ctx, scratch, config, n, dequant_numel)?;
-    let s = scratch.as_ref().expect("scratch allocated");
+    let s = scratch.as_ref().context("scratch allocated")?;
     let w = weights;
     let dq = s.dequant.as_ref();
 

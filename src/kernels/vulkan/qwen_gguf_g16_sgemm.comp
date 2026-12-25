@@ -157,12 +157,16 @@ void qg_sg_decode8(uint64_t row, uint k, out float w[8]) {
     defined(KERNEL_qg_sgemm_bf16) || defined(KERNEL_qg_sgemm_f16) || \
     defined(KERNEL_qg_sgemm_f32) || defined(KERNEL_qg_sgemm_iq4_nl)
 
-// Two-tier BF16-to-FP16 range check for one unsigned 15-bit BF16 magnitude:
+// Three-bit BF16-to-FP16 range check for one unsigned 15-bit BF16 magnitude:
 // - bit 0 (`1u`): hard OOB (`> 65280`, Inf/NaN, or `< 2^-24` flush-to-zero)
 // - bit 1 (`2u`): subnormal mantissa loss in `[2^-24 (0x3380), 2^-17 (0x3700))`
-//   (only requires FP32 replay when the tile accumulator itself is tiny).
+//   (triggers FP32 replay when paired with a large operand or a tiny output)
+// - bit 2 (`4u`): large normal operand (`|v| > 16.0`, i.e., `mag > 0x4180u`) so
+//   a subnormal multiplied by a huge factor (e.g. `0x1.7ep-24 * 32768.0`) can
+//   never bypass replay even if the resulting output exceeds `0.01`.
 uint qg_sg_bf16_mag_oob_flags(uint mag) {
-    if (mag == 0u || (mag >= 0x3700u && mag <= 0x477fu)) return 0u;
+    if (mag == 0u || (mag >= 0x3700u && mag <= 0x4180u)) return 0u;
+    if (mag > 0x4180u && mag <= 0x477fu) return 4u;
     if (mag < 0x3380u || mag > 0x477fu) return 1u;
     const uint discarded = 110u - (mag >> 7u);
     return ((mag & ((1u << discarded) - 1u)) != 0u) ? 2u : 0u;
@@ -258,7 +262,7 @@ uint qg_sg_decode16_f16(uint64_t row, uint k0, uint kh, out f16vec4 w16[4]) {
     const uint64_t b = row + 2u * uint64_t(k0 + 16u * kh);
     uint oob = 0u;
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
-        const uvec4 v = RO_U32x4(b + 16u * i).v[0];
+        const uvec4 v = U32x4RO(b + 16u * i).v[0];
         oob |= qg_sg_bf16_uvec4_oob_flags(v);
         w16[2u * i] = f16vec4(qg16_bf16_vec4(v.xy));
         w16[2u * i + 1u] = f16vec4(qg16_bf16_vec4(v.zw));
@@ -293,7 +297,9 @@ uint qg_sg_decode16_f16(uint64_t row, uint k0, uint kh, out f16vec4 w16[4]) {
 
 shared f16vec4 qg_sg_w[32 * 33];
 shared f16vec4 qg_sg_x[32 * 17];
-shared uint qg_sg_oob[2];
+// Double-buffered per-K-tile flags: [0] = oob_flags (bits 1/2/4),
+// [1..2] = 64-bit X-row subnormal mask, [3..6] = 128-bit W-col subnormal mask.
+shared uint qg_sg_flags[2][7];
 
 void main() {
     const uint M = arg_u32(3);
@@ -313,9 +319,8 @@ void main() {
 
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint tid = sg * 32u + lane;
-    if (tid == 0u) {
-        qg_sg_oob[0] = 0u;
-        qg_sg_oob[1] = 0u;
+    if (tid < 14u) {
+        qg_sg_flags[tid / 7u][tid % 7u] = 0u;
     }
     barrier();
     const uint dr = tid >> 1u;
@@ -334,28 +339,42 @@ void main() {
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
         const uint oob_slot = (k0 >> 5u) & 1u;
         f16vec4 w16[4];
-        uint tile_oob = qg_sg_decode16_f16(w_row, k0, kh, w16);
+        uint w_oob = qg_sg_decode16_f16(w_row, k0, kh, w16);
+#ifndef QG_SG_BF16
+        if (any(greaterThan(abs(w16[0]), f16vec4(16.0)))
+            || any(greaterThan(abs(w16[1]), f16vec4(16.0)))
+            || any(greaterThan(abs(w16[2]), f16vec4(16.0)))
+            || any(greaterThan(abs(w16[3]), f16vec4(16.0)))) {
+            w_oob |= 4u;
+        }
+#endif
+        if ((w_oob & 2u) != 0u) {
+            atomicOr(qg_sg_flags[oob_slot][3u + (dr >> 5u)], 1u << (dr & 31u));
+        }
         [[unroll]] for (uint g = 0u; g < 4u; g++) {
             [[unroll]] for (uint j = 0u; j < 4u; j++) {
                 qg_sg_w[(dk + 4u * g + j) * 33u + (dr >> 2u)][dr & 3u] = w16[g][j];
             }
         }
-        const uvec4 raw_x = RO_U32x4(x_load + 2u * uint64_t(k0)).v[0];
-        tile_oob |= qg_sg_bf16_uvec4_oob_flags(raw_x);
+        const uvec4 raw_x = U32x4RO(x_load + 2u * uint64_t(k0)).v[0];
+        const uint x_oob = qg_sg_bf16_uvec4_oob_flags(raw_x);
+        if ((x_oob & 2u) != 0u) {
+            atomicOr(qg_sg_flags[oob_slot][1u + (xm >> 5u)], 1u << (xm & 31u));
+        }
         const f16vec4 xv0 = f16vec4(qg16_bf16_vec4(raw_x.xy));
         const f16vec4 xv1 = f16vec4(qg16_bf16_vec4(raw_x.zw));
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
             qg_sg_x[(xk + k) * 17u + (xm >> 2u)][xm & 3u] = xv0[k];
             qg_sg_x[(xk + 4u + k) * 17u + (xm >> 2u)][xm & 3u] = xv1[k];
         }
-        const uint sg_oob = subgroupOr(tile_oob);
+        const uint sg_oob = subgroupOr(w_oob | x_oob);
         if (sg_oob != 0u && lane == 0u) {
-            atomicOr(qg_sg_oob[oob_slot], sg_oob);
+            atomicOr(qg_sg_flags[oob_slot][0], sg_oob);
         }
         barrier();
-        const uint oob_flags = qg_sg_oob[oob_slot];
-        if (tid == 0u) {
-            qg_sg_oob[oob_slot ^ 1u] = 0u;
+        const uint oob_flags = qg_sg_flags[oob_slot][0];
+        if (tid < 7u) {
+            qg_sg_flags[oob_slot ^ 1u][tid] = 0u;
         }
         if (m_lo < rows) {
             f16vec4 a16[8];
@@ -385,25 +404,46 @@ void main() {
                 a16[7] = fma(f16vec4(xb1.w), w1, a16[7]);
             }
             bool ovf = (oob_flags & 1u) != 0u;
-            float16_t max_a = float16_t(0.0);
             [[unroll]] for (uint i = 0u; i < 8u; i++) {
                 ovf = ovf || qg16_f16vec4_acc_ovf(a16[i]);
-                const f16vec4 ab = abs(a16[i]);
-                max_a = max(max_a, max(max(ab.x, ab.y), max(ab.z, ab.w)));
             }
-            if ((oob_flags & 2u) != 0u && max_a < float16_t(0.001)) {
-                ovf = true;
+            uint replay_mask = ovf ? 0xffffffffu : 0u;
+            if (!ovf && (oob_flags & 2u) != 0u) {
+                const uint x_sub = (qg_sg_flags[oob_slot][1u + (mg >> 2u)] >> ((mg & 3u) * 8u)) & 0xffu;
+                const uint w_sub = (qg_sg_flags[oob_slot][3u + (lane >> 3u)] >> ((lane & 7u) * 4u)) & 0xfu;
+                if ((x_sub | w_sub) != 0u) {
+                    const bool has_large = (oob_flags & 4u) != 0u;
+                    const uint col_base = 4u * lane;
+                    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                        if (n0 + col_base + c < N) {
+                            const bool c_sub = ((w_sub >> c) & 1u) != 0u;
+                            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                                if (m_lo + i < rows
+                                    && (c_sub || (((x_sub >> i) & 1u) != 0u))
+                                    && (has_large || abs(a16[i][c]) < float16_t(0.01))) {
+                                    replay_mask |= (1u << (8u * c + i));
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if (ovf) {
+            if (replay_mask != 0u) {
                 const uint col_base = 4u * lane;
                 for (uint c = 0u; c < 4u; c++) {
+                    const uint rmask = (replay_mask >> (8u * c)) & 0xffu;
+                    if (rmask == 0u) {
+                        [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i][c] += float(a16[i][c]);
+                        continue;
+                    }
                     const uint64_t cw = W + uint64_t(min(col_base + c, N - 1u - n0)) * row_bytes;
                     for (uint q = 0u; q < 4u; q++) {
                         float wc[8];
                         qg_sg_decode8(cw, k0 + 8u * q, wc);
                         for (uint i = 0u; i < 8u; i++) {
+                            if (((rmask >> i) & 1u) == 0u) continue;
                             const uint64_t xp = arg(0) + 2u * (uint64_t(m0 + min(m_lo + i, rows - 1u)) * ldx + k0 + 8u * q);
-                            const uvec4 rx = U32x4(xp).v[0];
+                            const uvec4 rx = U32x4RO(xp).v[0];
                             const vec4 x0 = qg16_bf16_vec4(rx.xy);
                             const vec4 x1 = qg16_bf16_vec4(rx.zw);
                             float s = acc[i][c];
@@ -412,6 +452,11 @@ void main() {
                             s = fma(wc[4], x1.x, s); s = fma(wc[5], x1.y, s);
                             s = fma(wc[6], x1.z, s); s = fma(wc[7], x1.w, s);
                             acc[i][c] = s;
+                        }
+                    }
+                    if (rmask != 0xffu) {
+                        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                            if (((rmask >> i) & 1u) == 0u) acc[i][c] += float(a16[i][c]);
                         }
                     }
                 }

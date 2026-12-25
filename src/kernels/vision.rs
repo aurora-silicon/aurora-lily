@@ -170,6 +170,13 @@ pub fn dequant_affine_vision_bf16(
     let in_f = w.in_features();
     let packed_cols = w.codes.shape()[1];
     ensure!(
+        out_f > 0
+            && in_f > 0
+            && packed_cols.checked_mul(32) == in_f.checked_mul(w.bits),
+        "vision affine dequant invalid dimensions out={out_f} in={in_f} bits={} packed_cols={packed_cols}",
+        w.bits
+    );
+    ensure!(
         matches!(w.bits, 2 | 3 | 4 | 5 | 6 | 8),
         "vision affine dequant unsupported bit width {}",
         w.bits
@@ -279,8 +286,8 @@ pub fn attention_full_bf16(
 /// `C[M, N] = epilogue(A[M, K] * B[N, K]^T + bias[N], C[M, N])`.
 ///
 /// Routes to:
-/// - `vision_gemm_nax_shb4` on 80-core M5 Ultra for large saturated shapes,
-/// - `vision_gemm_nax_r16` (spill-free 4-subgroup 64x64) on M5/M5U when
+/// - `vision_gemm_nax_shb8` on 80-core M5 Ultra for large saturated shapes,
+/// - `vision_gemm_nax_p32` (2-subgroup 64x64) on M5/M5U when
 ///   `K % 16 == 0` and 4-byte aligned,
 /// - `vision_gemm_m8` (8x8x8 BF16 coopmat) on M4 (`matrix8_bf16`),
 /// - `vision_gemm_fp16` (FP16-FMA with exact-FP32 fallback) on M1/M2.
@@ -443,11 +450,19 @@ pub fn sdpa_swa_non_nax_bf16(
         "sdpa_swa_non_nax_bf16 expects BF16 q and out"
     );
     ensure!(
+        q.binding().1.is_multiple_of(4) && out.binding().1.is_multiple_of(4),
+        "sdpa_swa_non_nax_bf16 expects 4-byte-aligned q and out buffers"
+    );
+    ensure!(
         q.shape().len() == 3 && out.shape() == q.shape(),
         "sdpa_swa_non_nax_bf16 expects matching [m, nq, D] q and out"
     );
     let (m, nq, qd) = (q.shape()[0], q.shape()[1], q.shape()[2]);
     ensure!(m > 0 && nq > 0 && qd == d, "sdpa_swa_non_nax_bf16 q shape mismatch");
+    ensure!(
+        nq <= u16::MAX as usize && m <= u16::MAX as usize,
+        "sdpa_swa_non_nax_bf16 grid dimensions nq={nq}, m={m} exceed 65535"
+    );
     ensure!(kvh > 0 && nq.is_multiple_of(kvh), "nq {nq} not a multiple of kvh {kvh}");
     let end = base_pos
         .checked_add(m)
@@ -527,11 +542,19 @@ pub fn sdpa_swa_non_nax_q4(
         "sdpa_swa_non_nax_q4 expects BF16 q and out"
     );
     ensure!(
+        q.binding().1.is_multiple_of(4) && out.binding().1.is_multiple_of(4),
+        "sdpa_swa_non_nax_q4 expects 4-byte-aligned q and out buffers"
+    );
+    ensure!(
         q.shape().len() == 3 && out.shape() == q.shape(),
         "sdpa_swa_non_nax_q4 expects matching [m, nq, D] q and out"
     );
     let (m, nq, qd) = (q.shape()[0], q.shape()[1], q.shape()[2]);
     ensure!(m > 0 && nq > 0 && qd == d, "sdpa_swa_non_nax_q4 q shape mismatch");
+    ensure!(
+        nq <= u16::MAX as usize && m <= u16::MAX as usize,
+        "sdpa_swa_non_nax_q4 grid dimensions nq={nq}, m={m} exceed 65535"
+    );
     ensure!(kvh > 0 && nq.is_multiple_of(kvh), "nq {nq} not a multiple of kvh {kvh}");
     let end = base_pos
         .checked_add(m)

@@ -754,6 +754,57 @@ fn d5_timing_vision_tower_1024() {
 }
 
 #[test]
+fn graph_ir_qwen4_multimodal_tower_supports_affine_weights() {
+    use crate::graph_ir::vision::{MultimodalScratch, MultimodalTower};
+
+    let ctx = MetalContext::new().expect("metal");
+    let cfg = VisionConfig {
+        depth: 2,
+        hidden_size: 144,
+        num_heads: 2,
+        intermediate_size: 272,
+        patch_size: 4,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        in_channels: 3,
+        num_position_embeddings: 16,
+        out_hidden_size: 128,
+        hidden_act: "gelu_pytorch_tanh".to_string(),
+        deepstack_visual_indexes: vec![],
+        image_token_id: 1,
+        video_token_id: 2,
+        vision_start_token_id: 3,
+        vision_end_token_id: 4,
+        tensors: 3 + 12 * 2 + 6,
+    };
+    let (gh, gw) = (4usize, 4usize);
+    let mut rng = StdRng::seed_from_u64(914);
+    let pixels = rand_vec(&mut rng, gh * gw * cfg.patch_dim(), -0.5, 0.5);
+    let synth = build_synthetic_tower(&ctx, &cfg, Some((4usize, 16usize)), 913);
+    let cpu = cpu_vision_forward(&synth, &pixels, gh, gw);
+
+    let tower =
+        MultimodalTower::Qwen4 { cfg: cfg.clone(), weights: Box::new(synth.weights) };
+    let bufs = tower.weight_buffers();
+    // Must collect all resident buffers including affine codes/scales/biases
+    // (10 linear layers * 3 tensors + 23 non-linear tensors = 53 distinct buffers
+    // for depth=2).
+    assert_eq!(
+        bufs.len(),
+        53,
+        "expected affine vision weight_buffers to include all 53 buffers (codes/scales/biases)"
+    );
+
+    let mut scratch = MultimodalScratch::new();
+    let merged = tower
+        .encode_image(&ctx, &mut scratch, &pixels, gh, gw)
+        .expect("graph_ir MultimodalTower::encode_image with affine weights");
+    assert_eq!(merged.shape(), &[gh * gw / 4, cfg.out_hidden_size]);
+    let got = merged.to_f32().expect("read merged");
+    cpu_ref::assert_close(&got, &cpu, 5e-2, 5e-2);
+}
+
+#[test]
 #[ignore = "requires LILY_MODEL_DIR_FLASH with the vision tower and goldens/large/*.npy"]
 fn the_tower_reproduces_the_333x777_golden_sample() {
     let Ok(dir) = std::env::var("LILY_MODEL_DIR_FLASH") else { return };

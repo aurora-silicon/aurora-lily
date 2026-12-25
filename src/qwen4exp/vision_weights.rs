@@ -80,22 +80,6 @@ impl VisionLinearWeight {
     }
 }
 
-/// Allows unquantized BF16 callers (such as `graph_ir::vision`) to borrow a
-/// [`VisionLinearWeight`] as `&Tensor` without changing their call sites. For
-/// `Affine` weights this borrows the packed `codes` tensor (so buffer inventory
-/// sees the resident allocation, and BF16-only kernels reject the `U32` dtype
-/// cleanly rather than panicking).
-impl std::ops::Deref for VisionLinearWeight {
-    type Target = Tensor;
-
-    fn deref(&self) -> &Tensor {
-        match self {
-            Self::Bf16(t) => t,
-            Self::Affine(q) => &q.codes,
-        }
-    }
-}
-
 /// CPU reference dequantization of an MLX affine-quantized matrix.
 fn dequant_affine_host(q: &QuantWeights) -> Result<Vec<f32>> {
     let out_f = q.out_features();

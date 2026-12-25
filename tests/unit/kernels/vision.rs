@@ -724,6 +724,93 @@ fn q6_k_g16_gemv_and_sgemm_match_cpu_and_preserve_m1_invariance() {
     }
 }
 
+/// Verifies `qg_sgemm_bf16` replays to exact FP32 on both:
+/// 1. Cross-column masking (`oob_flags == 2u`, no large operand): col 0 has a
+///    subnormal BF16 dot (`0x1.4p-23`) in the same 4-column thread vector as
+///    cols 1..3 (`1.0`).
+/// 2. Large-multiplier bypass (`oob_flags == 6u`, all active outputs `> 0.02`
+///    so `any_tiny == false`): a BF16 subnormal (`0x1.7ep-24`, losing 6
+///    mantissa bits in FP16) multiplied by `32768.0` in either `W` or `X`.
+#[cfg(target_os = "linux")]
+#[test]
+fn qg_sgemm_subnormal_cross_column_and_large_multiplier_match_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let pipe = ctx.pipeline("qg_sgemm_bf16", SOURCE, MslVersion::V3_1).unwrap();
+    let run_case = |label: &str, m: usize, n: usize, k: usize, x: &[f32], w: &[f32]| {
+        let tx = Tensor::from_f32_as_bf16(&ctx, x, &[m, k]).unwrap();
+        let tw = Tensor::from_f32_as_bf16(&ctx, w, &[n, k]).unwrap();
+        let ty = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        pass.dispatch_at(
+            &pipe,
+            &[tx.binding(), tw.binding(), ty.binding()],
+            &[
+                &u32_bytes(m),
+                &u32_bytes(n),
+                &u32_bytes(k),
+                &u32_bytes(2 * k),
+                &u32_bytes(k),
+                &u32_bytes(n),
+                &u32_bytes(0),
+                &u32_bytes(0),
+            ],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(128), m.div_ceil(64), 1),
+                threadgroup: (256, 1, 1),
+            },
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        let got = ty.to_f32().unwrap();
+        for r in 0..m {
+            for c in 0..n {
+                let mut want = 0.0f32;
+                for t in 0..k {
+                    want += x[r * k + t] * w[c * k + t];
+                }
+                let g = got[r * n + c];
+                let tol = 1e-6 * want.abs();
+                assert!(
+                    (g - want).abs() <= tol,
+                    "{label} (r={r}, c={c}): got={g:e} want={want:e} (diff={:e} > tol={tol:e})",
+                    (g - want).abs()
+                );
+            }
+        }
+    };
+
+    let (m, n, k) = (1usize, 4usize, 64usize);
+    let sub_col0 = half::bf16::from_bits(0x3420).to_f32(); // 0x1.4p-23
+    let sub_huge = half::bf16::from_bits(0x33bf).to_f32(); // 0x1.7ep-24
+
+    // Case 1: cross-column masking (all operands <= 1.0, so bit 4u is 0;
+    // cols 1..3 are 1.0, only col 0 is subnormal -> exercises `any_tiny`).
+    let mut x1 = vec![0.0f32; m * k];
+    let mut w1 = vec![0.0f32; n * k];
+    x1[0] = sub_col0;
+    x1[1] = 1.0;
+    w1[0] = 1.0;
+    for c in 1..4 {
+        w1[c * k + 1] = 1.0;
+    }
+    run_case("cross_column_masking", m, n, k, &x1, &w1);
+
+    // Case 2: large-multiplier bypass (every active output is >= 0.023 > 0.01,
+    // so `any_tiny == false`; only bit 4u triggers FP32 replay!).
+    let mut x2 = vec![0.0f32; m * k];
+    let mut w2 = vec![0.0f32; n * k];
+    for t in 0..8 {
+        x2[t] = sub_huge;
+        w2[t] = 32768.0; // col 0: X subnormal * W large
+        x2[8 + t] = 32768.0;
+        w2[k + 8 + t] = sub_huge; // col 1: X large * W subnormal
+    }
+    x2[16] = 1.0;
+    w2[2 * k + 16] = 1.0;
+    w2[3 * k + 16] = 1.0;
+    run_case("large_multiplier_bypass", m, n, k, &x2, &w2);
+}
+
 /// Every Vulkan kernel dispatched by the non-matrix-unit vision tower and
 /// non-NAX SWA/GEMV/SGEMM paths must avoid BFloat16/CooperativeMatrix SPIR-V
 /// capabilities.

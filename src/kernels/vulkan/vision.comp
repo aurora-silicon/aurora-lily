@@ -124,7 +124,8 @@ void main() {
 #ifdef KERNEL_vision_layernorm_bf16
 // Single-read register-cached LayerNorm for H <= 2048 (e.g. H = 1152):
 // caches each thread's <= 8 elements in registers so `x` is read from DRAM
-// once instead of three times and uses 2 workgroup barriers instead of 5.
+// once instead of three times and uses 4 workgroup barriers (two mean/var
+// reductions).
 // Buffers: 0 x [N, H], 1 w [H], 2 b [H], 3 dst [N, H]. Params: 4 H, 5 eps.
 // Grid: (N, 1, 1), threadgroup: (256, 1, 1).
 shared float vln_part[8];
@@ -687,6 +688,8 @@ void main() {
                 controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                                gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 coopMatLoad(o_frag[d], vam8_s, sg_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             }
         }
 
@@ -744,6 +747,26 @@ vec2 va_bf16_v2(uint w) {
     return vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xffff0000u));
 }
 
+vec2 va_load_bf16_v2(uint64_t addr, uint idx, bool al4) {
+    if (al4) {
+        return va_bf16_v2(U32RO(addr).v[idx]);
+    }
+    U16 p = U16(addr);
+    return vec2(bf16_value(p.v[2u * idx]), bf16_value(p.v[2u * idx + 1u]));
+}
+
+void va_store_bf16_v2(uint64_t addr, uint idx, vec2 v, bool al4) {
+    uint16_t b0 = bf16_bits(v.x);
+    uint16_t b1 = bf16_bits(v.y);
+    if (al4) {
+        U32(addr).v[idx] = uint(b0) | (uint(b1) << 16u);
+    } else {
+        U16 p = U16(addr);
+        p.v[2u * idx] = b0;
+        p.v[2u * idx + 1u] = b1;
+    }
+}
+
 void main() {
     uint64_t qkv = arg(0), out_addr = arg(1);
     uint N = arg_u32(2), H = arg_u32(3);
@@ -754,14 +777,16 @@ void main() {
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
 
+    bool qkv_al4 = (uint(qkv) & 3u) == 0u;
+    bool out_al4 = (uint(out_addr) & 3u) == 0u;
+
     uint stride = 3u * H;
-    uint stride_u32 = stride >> 1u;
     uint64_t q_addr = qkv + 2u * (uint64_t(q0) * uint64_t(stride) + uint64_t(head * D));
     uint64_t k_head = qkv + 2u * uint64_t(H + head * D);
     uint64_t v_head = qkv + 2u * uint64_t(2u * H + head * D);
 
-    vec2 q_lo = va_bf16_v2(U32RO(q_addr).v[lane]);
-    vec2 q_hi = (lane < 4u) ? va_bf16_v2(U32RO(q_addr).v[32u + lane]) : vec2(0.0);
+    vec2 q_lo = va_load_bf16_v2(q_addr, lane, qkv_al4);
+    vec2 q_hi = (lane < 4u) ? va_load_bf16_v2(q_addr, 32u + lane, qkv_al4) : vec2(0.0);
 
     uint per_sg = (N + 3u) >> 2u;
     uint my_start = sg * per_sg;
@@ -778,8 +803,8 @@ void main() {
         float sc[4];
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             uint64_t ka = k_head + uint64_t(k + j) * stride_bytes;
-            vec2 k_lo = va_bf16_v2(U32RO(ka).v[lane]);
-            vec2 k_hi = (lane < 4u) ? va_bf16_v2(U32RO(ka).v[32u + lane]) : vec2(0.0);
+            vec2 k_lo = va_load_bf16_v2(ka, lane, qkv_al4);
+            vec2 k_hi = (lane < 4u) ? va_load_bf16_v2(ka, 32u + lane, qkv_al4) : vec2(0.0);
             float dp = dot(q_lo, k_lo) + dot(q_hi, k_hi);
             sc[j] = subgroupAdd(dp) * scale;
         }
@@ -793,22 +818,22 @@ void main() {
         acc_hi *= alpha;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             uint64_t va = v_head + uint64_t(k + j) * stride_bytes;
-            acc_lo = fma(vec2(w[j]), va_bf16_v2(U32RO(va).v[lane]), acc_lo);
-            if (lane < 4u) acc_hi = fma(vec2(w[j]), va_bf16_v2(U32RO(va).v[32u + lane]), acc_hi);
+            acc_lo = fma(vec2(w[j]), va_load_bf16_v2(va, lane, qkv_al4), acc_lo);
+            if (lane < 4u) acc_hi = fma(vec2(w[j]), va_load_bf16_v2(va, 32u + lane, qkv_al4), acc_hi);
         }
     }
     for (; k < my_end; ++k) {
         uint64_t off_b = uint64_t(k) * stride_bytes;
-        vec2 k_lo = va_bf16_v2(U32RO(k_head + off_b).v[lane]);
-        vec2 k_hi = (lane < 4u) ? va_bf16_v2(U32RO(k_head + off_b).v[32u + lane]) : vec2(0.0);
+        vec2 k_lo = va_load_bf16_v2(k_head + off_b, lane, qkv_al4);
+        vec2 k_hi = (lane < 4u) ? va_load_bf16_v2(k_head + off_b, 32u + lane, qkv_al4) : vec2(0.0);
         float s = subgroupAdd(dot(q_lo, k_lo) + dot(q_hi, k_hi)) * scale;
         float m_new = max(rmax, s);
         float alpha = (rsum > 0.0) ? exp(rmax - m_new) : 0.0;
         float w = exp(s - m_new);
         rsum = rsum * alpha + w;
         rmax = m_new;
-        acc_lo = fma(vec2(w), va_bf16_v2(U32RO(v_head + off_b).v[lane]), acc_lo * alpha);
-        if (lane < 4u) acc_hi = fma(vec2(w), va_bf16_v2(U32RO(v_head + off_b).v[32u + lane]), acc_hi * alpha);
+        acc_lo = fma(vec2(w), va_load_bf16_v2(v_head + off_b, lane, qkv_al4), acc_lo * alpha);
+        if (lane < 4u) acc_hi = fma(vec2(w), va_load_bf16_v2(v_head + off_b, 32u + lane, qkv_al4), acc_hi * alpha);
     }
 
     if (lane == 0u) {
@@ -839,11 +864,9 @@ void main() {
     }
     float inv = g_sum > 0.0 ? (1.0 / g_sum) : 0.0;
     uint64_t o_addr = out_addr + 2u * (uint64_t(q0) * uint64_t(H) + uint64_t(head * D));
-    vec2 r_lo = out_lo * inv;
-    U32(o_addr).v[lane] = uint(bf16_bits(r_lo.x)) | (uint(bf16_bits(r_lo.y)) << 16u);
+    va_store_bf16_v2(o_addr, lane, out_lo * inv, out_al4);
     if (lane < 4u) {
-        vec2 r_hi = out_hi * inv;
-        U32(o_addr).v[32u + lane] = uint(bf16_bits(r_hi.x)) | (uint(bf16_bits(r_hi.y)) << 16u);
+        va_store_bf16_v2(o_addr, 32u + lane, out_hi * inv, out_al4);
     }
 }
 #endif
@@ -870,7 +893,6 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
 
     uint stride = 3u * H;
-    uint stride_u32 = stride >> 1u;
     uint64_t q_head = qkv + 2u * uint64_t(head * D);
     uint64_t k_head = qkv + 2u * uint64_t(H + head * D);
     uint64_t v_head = qkv + 2u * uint64_t(2u * H + head * D);
@@ -1510,8 +1532,8 @@ void main() {
         bool tile_oob = false;
         if (fast_vec && k0 + 32u <= K) {
             if (n0 + dr < N) {
-                const uvec4 vb0 = RO_U32x4(b_row + 2u * uint64_t(k0 + dk)).v[0];
-                const uvec4 vb1 = RO_U32x4(b_row + 2u * uint64_t(k0 + dk + 8u)).v[0];
+                const uvec4 vb0 = U32x4RO(b_row + 2u * uint64_t(k0 + dk)).v[0];
+                const uvec4 vb1 = U32x4RO(b_row + 2u * uint64_t(k0 + dk + 8u)).v[0];
                 tile_oob = tile_oob || vfp_bf16_uvec4_oob(vb0) || vfp_bf16_uvec4_oob(vb1);
                 const f16vec4 w0 = f16vec4(vfp_bf16_v4(vb0.xy)), w1 = f16vec4(vfp_bf16_v4(vb0.zw));
                 const f16vec4 w2 = f16vec4(vfp_bf16_v4(vb1.xy)), w3 = f16vec4(vfp_bf16_v4(vb1.zw));
@@ -1527,7 +1549,7 @@ void main() {
                 }
             }
             if (xm < rows) {
-                const uvec4 va = RO_U32x4(a_row + 2u * uint64_t(k0 + xk)).v[0];
+                const uvec4 va = U32x4RO(a_row + 2u * uint64_t(k0 + xk)).v[0];
                 tile_oob = tile_oob || vfp_bf16_uvec4_oob(va);
                 const f16vec4 x0 = f16vec4(vfp_bf16_v4(va.xy)), x1 = f16vec4(vfp_bf16_v4(va.zw));
                 [[unroll]] for (uint j = 0u; j < 4u; ++j) {
