@@ -99,7 +99,11 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::disk::{self, DiskStore, NewEntry, Reserved};
+use super::disk::{self, DiskStore, NewEntry, PREFIX_BLOCK_TOKENS, Reserved};
+use super::transcript::{
+    PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder, TurnMarkers,
+    classify_prefix_divergence,
+};
 use crate::engine::{
     DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout,
 };
@@ -431,6 +435,12 @@ fn keep_newest<S>(checkpoints: &mut Vec<Checkpoint<S>>, decode: bool, max: usize
     });
 }
 
+/// Snaps a token position down to the nearest [`PREFIX_BLOCK_TOKENS`] (64-token)
+/// prefix block boundary.
+pub fn snap_to_prefix_block(pos: usize) -> usize {
+    pos - (pos % PREFIX_BLOCK_TOKENS)
+}
+
 /// The most decode checkpoints a generation holds at once over its first
 /// `tokens` draws, with a checkpoint every `interval` tokens (0: none) and
 /// at most `max` held ([`DecodeCheckpoints`]). After draw `j` the state is
@@ -480,6 +490,14 @@ impl<S: DecodeStateApi> DecodeCheckpoints<S> {
             taken: 0,
             secs: 0.0,
         }
+    }
+
+    /// Fine-grained prefix-block decode checkpoints starting at
+    /// [`PREFIX_BLOCK_TOKENS`] (64 tokens) past `start` and thinning by
+    /// powers of two up to at most `max` snapshots. Gives 64-token resume
+    /// granularity for normal-length assistant replies with zero extra RAM.
+    pub fn with_prefix_blocks(max: usize, start: usize) -> Self {
+        Self::new(PREFIX_BLOCK_TOKENS, max, start)
     }
 
     /// Where the next checkpoint is due.
@@ -809,6 +827,9 @@ pub struct Acquired<M: LanguageModel> {
     pub in_reply_header: bool,
     /// What making room for the session cost (part of the session phase).
     pub evictions: Evictions,
+    /// Optional exact-invariant divergence analysis against the matched
+    /// lineage when [`TurnMarkers`] were supplied or configured on the store.
+    pub divergence: Option<PrefixDivergence>,
 }
 
 /// What evicting sessions cost one acquire or release: how many went, how
@@ -948,6 +969,7 @@ impl<M: LanguageModel> Acquired<M> {
             divergent_tail: Vec::new(),
             in_reply_header: false,
             evictions: Evictions::default(),
+            divergence: None,
         }
     }
 }
@@ -982,6 +1004,9 @@ pub struct SessionStore<M: LanguageModel> {
     /// to its full context with its checkpoints (0: none,
     /// [`Self::with_acquire_reserve`]).
     acquire_reserve: usize,
+    /// Optional chat-template turn markers for assistant-boundary
+    /// re-tokenization diagnostics during [`Self::acquire`].
+    turn_markers: Option<TurnMarkers>,
     /// Where new sessions' lineage ids come from.
     lineages: Arc<Lineages>,
     /// The lineages of the sessions requests hold checked out.
@@ -1013,6 +1038,7 @@ impl<M: LanguageModel> SessionStore<M> {
             evictions: Evictions::default(),
             in_flight_bytes: 0,
             acquire_reserve: 0,
+            turn_markers: None,
             lineages: Arc::new(Lineages::default()),
             checked_out: CheckedOut::default(),
             #[cfg(test)]
@@ -1078,6 +1104,21 @@ impl<M: LanguageModel> SessionStore<M> {
     pub fn with_decode_checkpoints(mut self, interval: usize, max: usize) -> Self {
         self.decode_interval = interval;
         self.max_decode_checkpoints = max;
+        self
+    }
+
+    /// Configures fine-grained [`PREFIX_BLOCK_TOKENS`] (64-token) decode
+    /// checkpoints capped at `max` snapshots per session.
+    pub fn with_prefix_block_checkpoints(mut self, max: usize) -> Self {
+        self.decode_interval = PREFIX_BLOCK_TOKENS;
+        self.max_decode_checkpoints = max;
+        self
+    }
+
+    /// Attaches chat-template [`TurnMarkers`] so [`Self::acquire`] classifies
+    /// assistant-boundary re-tokenization drift against the matched lineage.
+    pub fn with_turn_markers(mut self, markers: TurnMarkers) -> Self {
+        self.turn_markers = Some(markers);
         self
     }
 
@@ -1208,6 +1249,36 @@ impl<M: LanguageModel> SessionStore<M> {
         images: &[CachedImage],
         cache_key: Option<&str>,
     ) -> Result<Acquired<M>> {
+        let markers = self.turn_markers.clone();
+        self.acquire_with_retokenization(
+            ctx,
+            model,
+            prompt,
+            images,
+            cache_key,
+            markers.as_ref(),
+            None,
+        )
+    }
+
+    /// Like [`Self::acquire`], additionally running exact-invariant
+    /// assistant-boundary and canonicalized re-tokenization analysis when
+    /// `markers` (and optionally `decode`) are supplied.
+    ///
+    /// Safety invariant: `acquired.reused` NEVER exceeds `exact_lcp` (nor
+    /// `agreement`); any mismatched suffix after the resumed checkpoint is
+    /// cleanly re-prefilled by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_retokenization(
+        &mut self,
+        ctx: &MetalContext,
+        model: &M,
+        prompt: &[u32],
+        images: &[CachedImage],
+        cache_key: Option<&str>,
+        markers: Option<&TurnMarkers>,
+        decode: Option<TokenDecoder<'_>>,
+    ) -> Result<Acquired<M>> {
         ensure!(!prompt.is_empty(), "empty prompt");
         self.evictions = Evictions::default();
         self.collect_finished();
@@ -1228,12 +1299,42 @@ impl<M: LanguageModel> SessionStore<M> {
                         .map(|e| (e.tokens.as_slice(), e.images.as_slice()))
                 })),
         );
+        let divergence = markers.and_then(|m| {
+            let cap = prompt.len().saturating_sub(1);
+            let best_tokens = self
+                .entries
+                .iter()
+                .chain(self.parked())
+                .map(|s| (s.tokens.as_slice(), s.images.as_slice()))
+                .chain(self.disk.iter().flat_map(|d| {
+                    d.entries()
+                        .iter()
+                        .map(|e| (e.tokens.as_slice(), e.images.as_slice()))
+                }))
+                .max_by_key(|&(toks, imgs)| {
+                    shared_prefix(toks, imgs, prompt, images).min(cap)
+                })
+                .map(|(toks, _)| toks)?;
+            let mut div = classify_prefix_divergence(best_tokens, prompt, m, decode);
+            // Images can cap the shared prefix earlier than raw tokens.
+            if div.exact_lcp > agreement {
+                div.exact_lcp = agreement;
+                div.safe_resume_limit = agreement.min(cap);
+            }
+            Some(div)
+        });
         let mut acquired =
             self.acquire_resumable(ctx, model, prompt, images, cache_key)?;
         // A session taken as is or cut back grows from here: what stays
         // resident leaves it the reserve.
         self.keep_reserve(ctx);
         debug_assert!(acquired.reused <= agreement, "resumed past the agreement");
+        if let Some(div) = divergence {
+            debug_assert!(
+                acquired.reused <= div.safe_resume_limit,
+                "resumed past exact-invariant safe_resume_limit"
+            );
+        }
         // Whatever the request appends lies past where it resumed.
         // Cut back to the generation header the lineage's latest request
         // checkpointed, the prompt parts from it before that request's
@@ -1246,6 +1347,7 @@ impl<M: LanguageModel> SessionStore<M> {
         acquired.session.prompt_end = prompt.len();
         acquired.agreement = agreement;
         acquired.divergent_tail = divergent_tail;
+        acquired.divergence = divergence;
         acquired.evictions = std::mem::take(&mut self.evictions);
         acquired.session.checkout =
             Some(Checkout::new(&self.checked_out, acquired.session.lineage.id));
@@ -1279,7 +1381,8 @@ impl<M: LanguageModel> SessionStore<M> {
                 let entry = &self.entries[i];
                 let key_match =
                     cache_key.is_some_and(|k| entry.cache_key.as_deref() == Some(k));
-                (p, key_match, entry.last_used)
+                let lcp = shared_prefix(&entry.tokens, &entry.images, prompt, images);
+                (p, key_match, lcp, entry.last_used)
             });
 
         // The disk tier competes on resume position; ties go to the GPU.
@@ -1295,16 +1398,20 @@ impl<M: LanguageModel> SessionStore<M> {
                         prompt,
                         images,
                     )
-                    .map(|p| (e.id.clone(), p, e.tokens.len()))
+                    .map(|p| {
+                        let lcp = shared_prefix(&e.tokens, &e.images, prompt, images);
+                        (e.id.clone(), p, e.tokens.len(), lcp)
+                    })
                 })
-                .max_by_key(|(id, p, _)| {
+                .max_by_key(|(id, p, _, lcp)| {
                     let key_match = cache_key.is_some_and(|k| {
                         disk.entries()
                             .iter()
                             .any(|e| &e.id == id && e.cache_key.as_deref() == Some(k))
                     });
-                    (*p, key_match)
+                    (*p, key_match, *lcp)
                 })
+                .map(|(id, p, len, _)| (id, p, len))
         });
         if let Some((id, pos, len)) = best_disk
             && best.is_none_or(|(_, gpu_pos)| pos > gpu_pos)
@@ -1330,16 +1437,22 @@ impl<M: LanguageModel> SessionStore<M> {
             return Ok(Acquired { reused: resume_at, ..Acquired::fresh(session) });
         }
 
-        if resume_at >= self.entries[index].answer_start {
+        let answer_start = self.entries[index].answer_start;
+        let request_start = self.entries[index].request_start;
+        let in_retok_boundary_slack = resume_at > request_start
+            && answer_start.saturating_sub(resume_at) <= RETOKENIZATION_BOUNDARY_SLACK;
+        if resume_at >= answer_start || in_retok_boundary_slack {
             // Everything the prompt discards is what the session's latest
-            // request generated (and its generation header): the client
-            // re-sent that conversation with its answer tokenized
-            // differently, or its opener rendered anew, and the lineage it
-            // replaces is never resumed again. Rewind in place rather than
-            // copy. Measured from the answer, not from where the request
-            // resumed: a second conversation that shares only the first one's
-            // resumed prefix (a durable preamble) must fork, or it would
-            // discard the first one's whole prompt.
+            // request generated (and its generation header, or a small BPE
+            // re-tokenization merge within `RETOKENIZATION_BOUNDARY_SLACK`
+            // strictly after `request_start`): the client re-sent that
+            // conversation with its answer tokenized differently, or its
+            // opener rendered anew, and the lineage it replaces is never
+            // resumed again. Rewind in place rather than copy. Measured from
+            // the answer (and strictly past `request_start`), not from where
+            // the request resumed: a second conversation that shares only the
+            // first one's resumed prefix (a durable preamble) must fork, or it
+            // would discard the first one's whole prompt.
             let mut session = self.entries.swap_remove(index);
             let dropped = session.tokens.len() - resume_at;
             session.cut_back(ctx, resume_at)?;

@@ -1644,4 +1644,141 @@ mod store {
         let now = Lineages::default().next().id;
         assert!((1_760_000_000_000_000..1 << 53).contains(&now));
     }
+
+    #[test]
+    fn prefix_block_decode_checkpoints_give_64_token_resume_under_retok_drift() {
+        let mut f = fixture("retok-block64", 10_000_000, None);
+        f.store = std::mem::replace(&mut f.store, SessionStore::new(10_000_000, 16, 3))
+            .with_prefix_block_checkpoints(4);
+        // Turn 1: 300-token prompt + 240-token assistant reply. With 64-token
+        // prefix block checkpoints (vs 2048-token default), checkpoints land at
+        // 363, 427, 491, keeping wasted re-prefill <= 64 tokens when tool-call
+        // JSON near the end of the reply re-tokenizes differently.
+        let p1 = prompt(1, 300);
+        let reply1 = prompt(5, 240);
+        serve_generating(&mut f, &p1, &reply1);
+        let lineage = [p1, reply1[..239].to_vec()].concat();
+        assert_eq!(positions_of(&f, 1), [299, 363, 427, 491]);
+
+        // Turn 2: re-tokenization drift 20 tokens before the end of reply1 (at 519).
+        let next = diverging(&lineage, 519);
+        let (acquired, _) = serve(&mut f, &next);
+        // Resumes at 491 (only 28 tokens before divergence) instead of rewinding
+        // all the way to 299 (220 tokens wasted).
+        assert_eq!(acquired.reused, 491);
+        assert_eq!(acquired.cut_back, Some(lineage.len() - 491));
+        assert!(!acquired.forked);
+        assert_eq!(acquired.agreement, 519);
+        let served = f.store.entries.iter().find(|s| s.tokens == next).expect("served");
+        assert_holds(&served.state, &next);
+    }
+
+    #[test]
+    fn multi_turn_retokenization_resume_enforces_exact_prefix_invariant() {
+        use crate::serve::transcript::{DivergenceKind, TurnMarkers};
+
+        let markers =
+            TurnMarkers { im_start: 901, im_end: 902, assistant: vec![903, 904] };
+        let mut f = fixture("retok-multiturn", 10_000_000, None);
+        f.store = std::mem::replace(&mut f.store, SessionStore::new(10_000_000, 16, 3))
+            .with_prefix_block_checkpoints(4)
+            .with_turn_markers(markers.clone());
+
+        // Turn 1: system + user1 (200 tokens) + assistant header + 160-token reply.
+        let mut p1 = prompt(1, 197);
+        p1.extend_from_slice(&[901, 903, 904]); // <|im_start|>assistant\n
+        let reply1 = prompt(2, 160);
+        serve_generating(&mut f, &p1, &reply1);
+        let lineage = [p1.clone(), reply1[..159].to_vec()].concat();
+
+        // Turn 2a: drift inside assistant reply (token 340) -> cuts back in place
+        // to the 64-token checkpoint at 327 (199 + 128), NEVER past exact_lcp (340).
+        let mut t2_drift = lineage[..340].to_vec();
+        t2_drift.extend_from_slice(&[8888, 8889, 902, 904, 700, 701]);
+        let acq = f
+            .store
+            .acquire_with_retokenization(
+                &f.ctx,
+                &Model,
+                &t2_drift,
+                &[],
+                None,
+                Some(&markers),
+                None,
+            )
+            .expect("acquire drift");
+        assert_eq!(acq.reused, 327);
+        assert!(acq.cut_back.is_some());
+        let div = acq.divergence.expect("divergence");
+        assert_eq!(div.kind, DivergenceKind::AssistantBoundaryDrift);
+        assert_eq!(div.exact_lcp, 340);
+        assert!(acq.reused <= div.safe_resume_limit);
+        // Complete turn 2a and release back into store.
+        let mut s = acq.session;
+        s.state.feed(&t2_drift[acq.reused..t2_drift.len() - 1]);
+        let snap = s.state.snapshot(&f.ctx).expect("snap");
+        s.add_checkpoint(snap);
+        s.state.feed(&t2_drift[t2_drift.len() - 1..]);
+        s.tokens.truncate(acq.reused);
+        s.tokens.extend_from_slice(&t2_drift[acq.reused..]);
+        f.store.release(&f.ctx, s, &[], None);
+
+        // Negative test: edit inside the user message (token 50, before any
+        // checkpoint) MUST NOT resume across divergent prior context.
+        let mut edited = t2_drift.clone();
+        edited[50] = 99_999;
+        let acq_neg = f
+            .store
+            .acquire_with_retokenization(
+                &f.ctx,
+                &Model,
+                &edited,
+                &[],
+                None,
+                Some(&markers),
+                None,
+            )
+            .expect("acquire neg");
+        assert_eq!(acq_neg.reused, 0);
+        let div_neg = acq_neg.divergence.expect("divergence neg");
+        assert_eq!(div_neg.kind, DivergenceKind::SemanticMismatch);
+        assert_eq!(div_neg.exact_lcp, 50);
+        assert!(acq_neg.reused <= div_neg.safe_resume_limit);
+    }
+
+    #[test]
+    fn opener_retokenization_within_boundary_slack_cuts_back_in_place() {
+        let mut f = fixture("retok-opener-slack", 10_000_000, None);
+        // First request creates a 300-token session (ckpt at 299).
+        let p1 = prompt(1, 300);
+        serve(&mut f, &p1);
+        // Second request extends by 100 tokens (request_start=300, answer_start=399),
+        // also recording a checkpoint at 390 (9 tokens before answer_start, right
+        // before the assistant opener) and generating 50 tokens.
+        let mut p2 = p1.clone();
+        p2.extend(prompt(2, 100));
+        let acq = f.store.acquire(&f.ctx, &Model, &p2, &[], None).expect("acq p2");
+        let mut session = acq.session;
+        session.state.feed(&p2[300..390]);
+        session.add_checkpoint(session.state.snapshot(&f.ctx).expect("hdr ckpt"));
+        session.state.feed(&p2[390..399]);
+        session.add_checkpoint(session.state.snapshot(&f.ctx).expect("end ckpt"));
+        session.state.feed(&p2[399..]);
+        let generated = prompt(3, 50);
+        session.state.feed(&generated);
+        session.tokens.extend_from_slice(&p2[300..]);
+        session.tokens.extend_from_slice(&generated);
+        f.store.release(&f.ctx, session, &[], None);
+
+        // Next turn's tokenizer merged tokens at 396 (3 tokens before answer_start=399).
+        // Checkpoint 390 is > request_start (300) and within RETOKENIZATION_BOUNDARY_SLACK (64)
+        // of answer_start (399), so it cuts back in place instead of forking!
+        let mut p3 = p2[..396].to_vec();
+        p3.extend(prompt(4, 20));
+        let (acq3, _) = serve(&mut f, &p3);
+        assert_eq!(acq3.reused, 390);
+        assert!(!acq3.forked);
+        assert_eq!(acq3.cut_back, Some(450 - 390));
+        assert_eq!(f.store.len(), 1);
+    }
 }

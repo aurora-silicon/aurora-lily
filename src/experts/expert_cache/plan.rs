@@ -189,3 +189,66 @@ impl PrefillPolicy {
         })
     }
 }
+
+/// Converts between idle KV/vision memory bytes and dynamic borrowed expert
+/// cache slot counts for memory-constrained machines (16–36 GB Macs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorrowPlan {
+    /// Permanent base slots guaranteed even under worst-case KV + vision load.
+    pub base_slots: usize,
+    /// Upper cap on total slots (`base_slots + borrowed <= max_total_slots`),
+    /// never exceeding the model's total routed experts.
+    pub max_total_slots: usize,
+    /// GPU byte cost of one expert slot in the slab.
+    pub bytes_per_slot: u64,
+}
+
+impl BorrowPlan {
+    pub fn new(
+        base_slots: usize,
+        total_experts: usize,
+        bytes_per_slot: u64,
+    ) -> Result<Self> {
+        anyhow::ensure!(bytes_per_slot > 0, "bytes_per_slot must be positive");
+        Ok(Self {
+            base_slots: base_slots.min(total_experts),
+            max_total_slots: total_experts,
+            bytes_per_slot,
+        })
+    }
+
+    /// Maximum additional borrowed slots permitted above `current_total_slots`.
+    pub fn remaining_slot_headroom(&self, current_total_slots: usize) -> usize {
+        self.max_total_slots.saturating_sub(current_total_slots)
+    }
+
+    /// Whole borrowed slots that fit inside `available_bytes`, capped by the
+    /// model's remaining uncached expert count.
+    pub fn slots_for_bytes(
+        &self,
+        current_total_slots: usize,
+        available_bytes: u64,
+    ) -> usize {
+        let by_bytes = (available_bytes / self.bytes_per_slot) as usize;
+        by_bytes.min(self.remaining_slot_headroom(current_total_slots))
+    }
+
+    /// Exact number of borrowed slots to evict so at least `reclaim_bytes` are
+    /// returned to the pool (ceiling division, clamped to `current_borrowed`).
+    pub fn slots_to_reclaim(
+        &self,
+        current_borrowed: usize,
+        reclaim_bytes: u64,
+    ) -> usize {
+        if reclaim_bytes == 0 || current_borrowed == 0 {
+            return 0;
+        }
+        let need = reclaim_bytes.div_ceil(self.bytes_per_slot) as usize;
+        need.min(current_borrowed)
+    }
+
+    /// Exact byte cost of `slots` expert slots.
+    pub fn bytes_for_slots(&self, slots: usize) -> u64 {
+        (slots as u64).saturating_mul(self.bytes_per_slot)
+    }
+}

@@ -504,3 +504,43 @@ fn prefill_scan_mru_preserves_early_layers_and_decode_working_set() {
     assert_eq!(evicted, Some((0, 0)), "class-3 fallback must evict oldest (0,0)");
     assert!(p2.slot_of(2, 3).is_some(), "newest decode-hot (2,3) must survive");
 }
+
+#[test]
+fn slot_policy_dynamic_borrow_grow_assign_and_shrink_respects_base_floor_and_busy_tick()
+{
+    let r = UsageRanking::uniform(4, 4);
+    let mut p = SlotPolicy::new(6, 4, 4, &r, 0.5).expect("policy");
+    assert_eq!((p.base_slots(), p.n_slots(), p.borrowed_slots()), (6, 6, 0));
+
+    // Grow by 4 borrowed slots (slots 6..10).
+    assert_eq!(p.grow_borrowed(4, false).expect("grow"), 4);
+    assert_eq!((p.n_slots(), p.borrowed_slots()), (10, 4));
+
+    // Assign hot cold experts into borrowed slots 8 and 9 (pinning slot 9).
+    p.assign_borrowed(8, 3, 2, false).expect("assign 8");
+    p.assign_borrowed(9, 3, 3, true).expect("assign 9 pinned");
+    assert_eq!(p.slot_of(3, 2), Some(8));
+    assert_eq!(p.slot_of(3, 3), Some(9));
+    assert!(p.is_pinned(9));
+
+    // Touch slot 9 at tick 42; shrink with busy_from = Some(42) MUST refuse without mutating.
+    assert_eq!(p.lookup(3, 3, 42), Lookup::Hit(9));
+    assert!(p.shrink_borrowed(2, Some(42)).is_err());
+    assert_eq!(p.n_slots(), 10);
+    assert_eq!(p.slot_of(3, 3), Some(9));
+
+    // Once tick 42 has completed (busy_from = Some(43)), shrinking 2 slots deterministically
+    // evicts slots 8 and 9 and clears their slot_of entries + pinned count.
+    let pinned_before = p.pinned();
+    let evicted = p.shrink_borrowed(2, Some(43)).expect("shrink");
+    assert_eq!(evicted, vec![(8, Some((3, 2))), (9, Some((3, 3)))]);
+    assert_eq!((p.n_slots(), p.borrowed_slots()), (8, 2));
+    assert_eq!(p.pinned(), pinned_before - 1);
+    assert_eq!(p.slot_of(3, 2), None);
+    assert_eq!(p.slot_of(3, 3), None);
+
+    // Asking to shrink more than borrowed_slots clamps cleanly at base_slots.
+    let rest = p.shrink_borrowed(100, None).expect("shrink all borrowed");
+    assert_eq!(rest.len(), 2);
+    assert_eq!((p.n_slots(), p.borrowed_slots()), (6, 0));
+}

@@ -224,10 +224,13 @@ fn native_footprint_limit(
     if cap < target.unwrap_or(u64::MAX) { Some(cap) } else { limit }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn auto_expert_slots(
     ckpt: &Checkpoint,
     config: &Qwen4ExpConfig,
     storage: NgramStorage,
+    load_mtp: bool,
+    load_vision: bool,
     ram: Option<u64>,
     limit: Option<u64>,
     session: u64,
@@ -242,6 +245,14 @@ fn auto_expert_slots(
     let (mut experts, mut other) = (0u64, 0u64);
     for name in ckpt.names() {
         let bytes = ckpt.meta(name)?.byte_len() as u64;
+        if !load_mtp && name.starts_with(DIR_MTP_PREFIX) {
+            continue;
+        }
+        if !load_vision
+            && (name.starts_with(VISION_PREFIX) || name.starts_with(OMLX_VISION_PREFIX))
+        {
+            continue;
+        }
         if (name.starts_with(DIR_PREFIX) || name.starts_with(DIR_OMLX_PREFIX))
             && (name.contains(".mlp.experts.") || name.contains(".mlp.switch_mlp."))
         {
@@ -1934,9 +1945,30 @@ impl Qwen4ExpGraphExec {
         let repack = cfg!(target_os = "linux")
             && ctx.matrix_units()
             && crate::kernels::linear::repack_q8_enabled(options.repack_q8);
-        let plan_first_unused =
-            cfg.num_hidden_layers + usize::from(with_mtp && cfg.mtp.is_some());
-        let repack_q8_bytes =
+        let context_cap = max_seq
+            .max(1)
+            .min(cfg.max_position_embeddings)
+            .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
+        let dflash2_cfg = match &dflash2_dir {
+            Some(df_dir) => Some(DFlash2Config::from_dir(df_dir, &cfg)?),
+            None => None,
+        };
+        let dflash2_window = dflash2_cfg.as_ref().map(|c| c.sliding_window);
+        let hybrid_env = dflash2_hybrid_env();
+        let hybrid_forced = crate::spec::control::dflash2_hybrid_forced_env();
+        let plan_load_mtp = crate::spec::control::decide_mtp_load(
+            cfg.mtp.is_some(),
+            with_mtp,
+            dflash2_dir.is_some(),
+            options.memory_limit.is_some(),
+            dflash2_window,
+            context_cap,
+            hybrid_env,
+            hybrid_forced,
+        )
+        .is_ok();
+        let plan_first_unused = cfg.num_hidden_layers + usize::from(plan_load_mtp);
+        let plan_repack_q8_bytes =
             if repack { gguf_repacked_q8_bytes(gguf, plan_first_unused) } else { 0 };
 
         let working_set = ctx.recommended_working_set() as u64;
@@ -1972,7 +2004,7 @@ impl Qwen4ExpGraphExec {
                 let mut file_bytes = std::fs::metadata(&gguf.path)
                     .ok()?
                     .len()
-                    .saturating_add(repack_q8_bytes);
+                    .saturating_add(plan_repack_q8_bytes);
                 if let Some(mp) = mmproj_path.as_deref()
                     && let Ok(meta) = std::fs::metadata(mp)
                 {
@@ -1994,13 +2026,32 @@ impl Qwen4ExpGraphExec {
                 )
             });
 
-        let hybrid_mtp = with_mtp
-            && dflash2_dir.is_some()
+        let mtp_decision = crate::spec::control::decide_mtp_load(
+            cfg.mtp.is_some(),
+            with_mtp,
+            dflash2_dir.is_some(),
+            effective_limit.is_some(),
+            dflash2_window,
+            context_cap,
+            hybrid_env,
+            hybrid_forced,
+        );
+        let load_mtp = mtp_decision.is_ok();
+        if let Err(reason) = mtp_decision
             && cfg.mtp.is_some()
-            && dflash2_hybrid_env()
-            && effective_limit.is_none();
-        let load_mtp =
-            with_mtp && cfg.mtp.is_some() && (dflash2_dir.is_none() || hybrid_mtp);
+        {
+            let mtp_blk = cfg.num_hidden_layers;
+            let (skipped_tensors, skipped_bytes) = gguf
+                .tensors
+                .iter()
+                .filter(|t| block_index(&t.name) == Some(mtp_blk))
+                .fold((0usize, 0u64), |(n, b), t| (n + 1, b.saturating_add(t.bytes)));
+            eprintln!(
+                "qwen4 mtp: skipped loading idle MTP head ({skipped_tensors} tensors, {:.1} MiB; {})",
+                skipped_bytes as f64 / (1024.0 * 1024.0),
+                reason.describe(),
+            );
+        }
         validate_schema(gguf, &cfg, load_mtp)?;
 
         let generation = checkpoint::file_generation(&gguf.path)?;
@@ -2026,9 +2077,8 @@ impl Qwen4ExpGraphExec {
 
         let dflash2_pack =
             resolve_dflash2_pack(effective_limit.is_some() && !ctx.matrix_units());
-        let dflash2_budget = match &dflash2_dir {
-            Some(df_dir) => {
-                let df_cfg = DFlash2Config::from_dir(df_dir, &cfg)?;
+        let dflash2_budget = match &dflash2_cfg {
+            Some(df_cfg) => {
                 Some((df_cfg.approx_fixed_bytes(dflash2_pack)?, df_cfg.ring_bytes()?))
             }
             None => None,
@@ -2036,11 +2086,9 @@ impl Qwen4ExpGraphExec {
 
         let trunk_layers = cfg.num_hidden_layers;
         let first_unused = if load_mtp { trunk_layers + 1 } else { trunk_layers };
+        let repack_q8_bytes =
+            if repack { gguf_repacked_q8_bytes(gguf, first_unused) } else { 0 };
         let prefill_chunk = configured_prefill_chunk();
-        let context_cap = max_seq
-            .max(1)
-            .min(cfg.max_position_embeddings)
-            .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
         let checkpoints = options.session_checkpoints.unwrap_or(
             crate::serve::CHECKPOINTS_PER_SESSION
                 + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
@@ -2802,8 +2850,7 @@ impl Qwen4ExpGraphExec {
             #[cfg(target_os = "linux")]
             tree_policy: super::tree::qwen4_tree_policy(
                 (verify_max_drafts + 1)
-                    .min(crate::kernels::qwen4_tree::TREE_MAX_NODES)
-                    .max(2),
+                    .clamp(2, crate::kernels::qwen4_tree::TREE_MAX_NODES),
             ),
             #[cfg(target_os = "linux")]
             tree_overhead: super::tree::qwen4_tree_overhead(),
@@ -2947,13 +2994,25 @@ impl Qwen4ExpGraphExec {
             }
         });
 
-        let hybrid_mtp = with_mtp
-            && dflash2_dir.is_some()
-            && cfg.mtp.is_some()
-            && dflash2_hybrid_env()
-            && effective_limit.is_none();
-        let load_mtp =
-            with_mtp && cfg.mtp.is_some() && (dflash2_dir.is_none() || hybrid_mtp);
+        let dflash2_window = match &dflash2_dir {
+            Some(df_dir) => Some(DFlash2Config::from_dir(df_dir, &cfg)?.sliding_window),
+            None => None,
+        };
+        let dir_context_cap = max_seq
+            .max(1)
+            .min(cfg.max_position_embeddings)
+            .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
+        let mtp_decision = crate::spec::control::decide_mtp_load(
+            cfg.mtp.is_some(),
+            with_mtp,
+            dflash2_dir.is_some(),
+            effective_limit.is_some(),
+            dflash2_window,
+            dir_context_cap,
+            dflash2_hybrid_env(),
+            crate::spec::control::dflash2_hybrid_forced_env(),
+        );
+        let load_mtp = mtp_decision.is_ok();
         let checkpoint_id = checkpoint_identity(dir)?;
 
         let dflash2_pack =
@@ -2968,6 +3027,22 @@ impl Qwen4ExpGraphExec {
         let load_vision = options.vision == VisionMode::Auto && cfg.vision.is_some();
         let recording = ctx.record_buffers()?;
         let ckpt = Checkpoint::open(dir)?;
+        if let Err(reason) = mtp_decision
+            && cfg.mtp.is_some()
+        {
+            let (skipped_tensors, skipped_bytes) = ckpt
+                .names()
+                .filter(|n| n.starts_with(DIR_MTP_PREFIX))
+                .fold((0usize, 0u64), |(cnt, bytes), n| {
+                    let b = ckpt.meta(n).map_or(0u64, |m| m.byte_len() as u64);
+                    (cnt + 1, bytes.saturating_add(b))
+                });
+            eprintln!(
+                "qwen4 mtp: skipped loading idle MTP head ({skipped_tensors} tensors, {:.1} MiB; {})",
+                skipped_bytes as f64 / (1024.0 * 1024.0),
+                reason.describe(),
+            );
+        }
         let layout = cfg.checkpoint_layout;
         let (prefix, lm_head_name, skip) = match layout {
             CheckpointLayout::Lily => {
@@ -3073,6 +3148,8 @@ impl Qwen4ExpGraphExec {
                 loader.checkpoint(),
                 &cfg,
                 options.ngram_storage,
+                load_mtp,
+                load_vision,
                 machine_memory,
                 memory_limit,
                 session,
@@ -3439,8 +3516,7 @@ impl Qwen4ExpGraphExec {
             #[cfg(target_os = "linux")]
             tree_policy: super::tree::qwen4_tree_policy(
                 (verify_max_drafts + 1)
-                    .min(crate::kernels::qwen4_tree::TREE_MAX_NODES)
-                    .max(2),
+                    .clamp(2, crate::kernels::qwen4_tree::TREE_MAX_NODES),
             ),
             #[cfg(target_os = "linux")]
             tree_overhead: super::tree::qwen4_tree_overhead(),

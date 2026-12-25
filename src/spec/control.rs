@@ -64,6 +64,86 @@ pub fn dflash2_hybrid_env() -> bool {
     std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
 }
 
+/// Whether the user explicitly forced hybrid DFlash2/MTP fallback on via
+/// `LILY_DFLASH2_HYBRID=1` (or `true`/`on`).
+pub fn dflash2_hybrid_forced_env() -> bool {
+    std::env::var("LILY_DFLASH2_HYBRID")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "TRUE" | "ON"))
+}
+
+/// Why a checkpoint's built-in MTP head weights were skipped at load (oMLX #6852).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MtpSkipReason {
+    /// Checkpoint carries no MTP head.
+    NoMtpInCheckpoint,
+    /// Drafting disabled (`--mtp-drafts 0`).
+    DraftsDisabled,
+    /// Superseded by `--dflash2` with hybrid fallback disabled (`LILY_DFLASH2_HYBRID=0`).
+    SupersededByDFlash2HybridOff,
+    /// Superseded by `--dflash2` under a memory limit (VRAM reserved for trunk/cache).
+    SupersededByDFlash2MemoryLimit,
+    /// Superseded by `--dflash2` and `max_seq <= dflash2_window`, so
+    /// [`HybridDrafter`] can never trigger an MTP probe.
+    SupersededByDFlash2FitsWindow,
+}
+
+impl MtpSkipReason {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::NoMtpInCheckpoint => "checkpoint has no MTP head",
+            Self::DraftsDisabled => "--mtp-drafts 0",
+            Self::SupersededByDFlash2HybridOff => {
+                "superseded by --dflash2 (LILY_DFLASH2_HYBRID=0)"
+            }
+            Self::SupersededByDFlash2MemoryLimit => {
+                "superseded by --dflash2 under memory limit"
+            }
+            Self::SupersededByDFlash2FitsWindow => {
+                "superseded by --dflash2 (context fits within sliding window)"
+            }
+        }
+    }
+}
+
+/// Decides whether to load a checkpoint's built-in MTP head weights or skip
+/// them to save VRAM and startup time (oMLX #6852).
+///
+/// Preserves MTP whenever `--mtp-drafts > 0` without `--dflash2`, and preserves
+/// hybrid DFlash2+MTP fallback when `--dflash2` is unconstrained, hybrid mode
+/// is enabled, and either `max_seq` exceeds DFlash2's sliding window or the
+/// user explicitly forced `LILY_DFLASH2_HYBRID=1`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_mtp_load(
+    has_mtp_in_checkpoint: bool,
+    with_mtp: bool,
+    has_dflash2: bool,
+    memory_limited: bool,
+    dflash2_window: Option<usize>,
+    max_seq: usize,
+    hybrid_enabled: bool,
+    hybrid_forced: bool,
+) -> Result<bool, MtpSkipReason> {
+    if !has_mtp_in_checkpoint {
+        return Err(MtpSkipReason::NoMtpInCheckpoint);
+    }
+    if !with_mtp {
+        return Err(MtpSkipReason::DraftsDisabled);
+    }
+    if !has_dflash2 {
+        return Ok(false);
+    }
+    if !hybrid_enabled {
+        return Err(MtpSkipReason::SupersededByDFlash2HybridOff);
+    }
+    if memory_limited {
+        return Err(MtpSkipReason::SupersededByDFlash2MemoryLimit);
+    }
+    if !hybrid_forced && dflash2_window.is_some_and(|win| max_seq <= win) {
+        return Err(MtpSkipReason::SupersededByDFlash2FitsWindow);
+    }
+    Ok(true)
+}
+
 /// Whether the narrow draft vocabulary head is enabled (`LILY_DRAFT_HEAD`).
 /// Set `LILY_DRAFT_HEAD=full` to force the whole LM head.
 pub fn narrow_head_env() -> bool {
@@ -1158,6 +1238,12 @@ pub struct ContextCopy {
     /// Consecutive full-copy acceptances driving the escalating wide ladder.
     whole_copies: usize,
     prev_full_copy: bool,
+    /// True right after a wide verbatim copy streak ended on a partial/zero
+    /// acceptance while neural drafting was suppressed (`next_k == 0`), so
+    /// [`Self::merge_with_alpha`] hands off immediately to a fresh neural
+    /// (DFlash2/MTP) draft instead of hijacking the exit with a low-confidence
+    /// 4-gram fallback (oMLX #6876).
+    exited_verbatim_streak: bool,
     /// True after a verbatim wide copy succeeded; enables fast re-entry after
     /// a brief edit without slowly re-climbing from [`NARROW_COPY`].
     proven_wide: bool,
@@ -1237,6 +1323,7 @@ impl ContextCopy {
                 last_proposed_end: Cell::new(None),
                 whole_copies: 0,
                 prev_full_copy: false,
+                exited_verbatim_streak: false,
                 proven_wide: false,
                 miss_streak: 0,
                 poor_copy_streak: 0,
@@ -1268,6 +1355,7 @@ impl ContextCopy {
             last_proposed_end: Cell::new(None),
             whole_copies: 0,
             prev_full_copy: false,
+            exited_verbatim_streak: false,
             proven_wide: false,
             miss_streak: 0,
             poor_copy_streak: 0,
@@ -1287,9 +1375,16 @@ impl ContextCopy {
     }
 
     /// True when the drafter is locked onto a wide verbatim suffix streak so
-    /// the caller can skip neural MTP chaining (`next_k = 0`) on the next step.
+    /// the caller can skip neural drafting (`next_k = 0`) on the next step.
     pub fn in_verbatim_streak(&self) -> bool {
         self.enabled && self.wide_window && self.prev_full_copy && self.cooldown == 0
+    }
+
+    /// True immediately after a wide verbatim copy streak exited with a
+    /// partial or zero acceptance, indicating that neural drafting (DFlash2 or
+    /// MTP) should resume immediately without a wasted fallback verify step.
+    pub fn exited_verbatim_streak(&self) -> bool {
+        self.exited_verbatim_streak
     }
 
     /// Index the new suffixes and any short matches needed by greedy drafting.
@@ -1583,6 +1678,14 @@ impl ContextCopy {
         if let Some((suffix_copy, _match_len)) = self.propose_suffix(wide_limit) {
             return (suffix_copy, true);
         }
+        // Seamless ContextCopy -> DFlash2/MTP handoff (oMLX #6876): when a
+        // wide verbatim copy streak just exited while neural drafting was
+        // suppressed (`mtp_capped.is_empty()`), return empty proposals instead
+        // of hijacking with a low-confidence 4-gram fallback so the caller
+        // immediately runs a fresh DFlash2/MTP draft with zero wasted verify step.
+        if self.exited_verbatim_streak && mtp_capped.is_empty() {
+            return (Vec::new(), false);
+        }
         if !allow_short_greedy || mtp_limit == 0 {
             return (mtp_capped.to_vec(), false);
         }
@@ -1644,6 +1747,8 @@ impl ContextCopy {
             return;
         }
         let last_end = self.last_proposed_end.take();
+        let was_verbatim_streak = self.in_verbatim_streak();
+        self.exited_verbatim_streak = false;
         if used_copy {
             if let Some(end) = last_end {
                 let next_end = end.saturating_add(accepted).saturating_add(1);
@@ -1678,6 +1783,9 @@ impl ContextCopy {
                 return;
             }
             if !clamped {
+                if was_verbatim_streak {
+                    self.exited_verbatim_streak = true;
+                }
                 self.whole_copies = 0;
                 self.prev_full_copy = false;
             }
@@ -1710,6 +1818,294 @@ impl ContextCopy {
                 self.cooldown -= 1;
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified model-agnostic SpecController (ContextCopy <-> DFlash2/MTP handoff)
+// ---------------------------------------------------------------------------
+
+/// Source of speculative proposals verified in a decoding step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalSource {
+    None,
+    Neural(DrafterKind),
+    ContextCopy,
+}
+
+/// Next action decided by [`SpecController::plan_next_proposals`] after a
+/// verify step completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffAction {
+    /// Proposals are ready for the next verify pass.
+    UseProposals { proposals: Vec<u32>, source: ProposalSource },
+    /// A verbatim `ContextCopy` streak exited while neural drafting was
+    /// suppressed: run a fresh neural draft (DFlash2 or MTP) immediately
+    /// before the next verify pass so zero verify steps are wasted.
+    DraftFresh { drafter: DrafterKind, budget: usize },
+    /// No speculative proposals should be verified on the next step.
+    PlainStep,
+}
+
+/// Transition emitted by [`SpecController::observe_verify`] for telemetry and
+/// testing of `ContextCopy` <-> DFlash2/MTP handoffs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffTransition {
+    StayedNeural(DrafterKind),
+    EnteredCopy,
+    ContinuedCopy,
+    ExitedCopyToNeural(DrafterKind),
+    SwitchedDrafter(DrafterKind),
+}
+
+/// Model-agnostic speculative decoding controller unifying [`DraftPolicy`],
+/// [`AdaptiveDepth`], [`HybridDrafter`], and [`ContextCopy`] for seamless
+/// `ContextCopy` <-> DFlash2/MTP handoff across all model families (oMLX #6876).
+pub struct SpecController {
+    policy: DraftPolicy,
+    adaptive: AdaptiveDepth,
+    copy: ContextCopy,
+    hybrid: Option<HybridDrafter>,
+    active_source: ProposalSource,
+}
+
+impl SpecController {
+    /// Constructs a controller for any model's [`DraftPolicy`].
+    pub fn new(
+        policy: DraftPolicy,
+        allow_copy: bool,
+        wide_copy: bool,
+        adaptive_enabled: bool,
+        plain_steps: bool,
+    ) -> Self {
+        let max_drafts = policy.max_drafts().max(1);
+        let serial_ramp = matches!(policy, DraftPolicy::Mtp { serial_ramp: true, .. });
+        let adaptive = AdaptiveDepth::new(max_drafts, adaptive_enabled)
+            .with_plain_steps(plain_steps)
+            .with_serial_ramp(serial_ramp);
+        let copy = ContextCopy::with_wide_window(
+            allow_copy && !matches!(policy, DraftPolicy::None),
+            wide_copy,
+        );
+        let hybrid = match policy {
+            DraftPolicy::Hybrid { window, .. } => Some(HybridDrafter::new(window)),
+            _ => None,
+        };
+        let active_source = match policy {
+            DraftPolicy::None => ProposalSource::None,
+            DraftPolicy::ContextCopy { .. } => ProposalSource::ContextCopy,
+            DraftPolicy::Mtp { .. } => ProposalSource::Neural(DrafterKind::Mtp),
+            DraftPolicy::DFlash2 { .. } | DraftPolicy::Hybrid { .. } => {
+                ProposalSource::Neural(DrafterKind::DFlash2)
+            }
+        };
+        Self { policy, adaptive, copy, hybrid, active_source }
+    }
+
+    pub fn policy(&self) -> DraftPolicy {
+        self.policy
+    }
+
+    pub fn copy(&self) -> &ContextCopy {
+        &self.copy
+    }
+
+    pub fn copy_mut(&mut self) -> &mut ContextCopy {
+        &mut self.copy
+    }
+
+    pub fn adaptive(&self) -> &AdaptiveDepth {
+        &self.adaptive
+    }
+
+    pub fn hybrid(&self) -> Option<&HybridDrafter> {
+        self.hybrid.as_ref()
+    }
+
+    pub fn active_source(&self) -> ProposalSource {
+        self.active_source
+    }
+
+    /// Currently active neural drafter (`DFlash2` or `Mtp`), if the policy has
+    /// one.
+    pub fn active_neural_drafter(&self) -> Option<DrafterKind> {
+        match self.policy {
+            DraftPolicy::DFlash2 { .. } => Some(DrafterKind::DFlash2),
+            DraftPolicy::Mtp { .. } => Some(DrafterKind::Mtp),
+            DraftPolicy::Hybrid { .. } => Some(
+                self.hybrid
+                    .as_ref()
+                    .map_or(DrafterKind::DFlash2, HybridDrafter::active),
+            ),
+            DraftPolicy::None | DraftPolicy::ContextCopy { .. } => None,
+        }
+    }
+
+    /// Whether the currently active neural drafter self-gates its proposals
+    /// (DFlash2 confidence gating) rather than relying on [`AdaptiveDepth`].
+    pub fn is_self_gating(&self) -> bool {
+        self.policy.is_gated()
+            && self.active_neural_drafter() == Some(DrafterKind::DFlash2)
+    }
+
+    /// Ingests prompt or newly committed tokens into the `ContextCopy` index.
+    pub fn ingest(&mut self, tokens: &[u32]) {
+        self.copy.ingest(tokens);
+    }
+
+    /// Computes how many neural draft proposals to pipeline inside the next
+    /// verify pass (`next_k`). Returns `0` while locked inside a wide verbatim
+    /// `ContextCopy` streak so DFlash2/MTP draft compute is skipped cleanly.
+    pub fn next_verify_draft_budget(
+        &self,
+        remaining_budget: usize,
+        used_copy: bool,
+    ) -> usize {
+        if remaining_budget == 0 {
+            return 0;
+        }
+        let Some(drafter) = self.active_neural_drafter() else {
+            return 0;
+        };
+        if used_copy && self.copy.in_verbatim_streak() {
+            return 0;
+        }
+        let cap = self.policy.effective_draft_cap(drafter);
+        let want =
+            if self.is_self_gating() { cap } else { self.adaptive.depth().min(cap) };
+        want.min(remaining_budget)
+    }
+
+    /// Observes a completed verify step, updating `ContextCopy`,
+    /// `AdaptiveDepth` (without polluting `mtp_alpha` on copy steps), and
+    /// `HybridDrafter` (never mistaking copy steps for neural drafter failure).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_verify(
+        &mut self,
+        pos: usize,
+        source: ProposalSource,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        clamped: bool,
+    ) -> HandoffTransition {
+        let used_copy = source == ProposalSource::ContextCopy;
+        let was_copy = self.active_source == ProposalSource::ContextCopy;
+        self.copy.note_outcome_clamped(
+            used_copy,
+            proposed,
+            accepted,
+            self.adaptive.alpha(),
+            clamped,
+        );
+        if !used_copy && proposed > 0 {
+            if self.is_self_gating() {
+                self.adaptive.observe_alpha_only(proposed, accepted, false);
+            } else {
+                self.adaptive.observe(proposed, accepted, step_ms);
+            }
+        }
+        let prev_drafter = self.active_neural_drafter();
+        if let (Some(hybrid), ProposalSource::Neural(verified)) =
+            (&mut self.hybrid, source)
+        {
+            let cap = self.policy.effective_draft_cap(verified);
+            let next =
+                hybrid.observe(pos, verified, cap, proposed, accepted, step_ms, false);
+            if prev_drafter == Some(DrafterKind::DFlash2) && next == DrafterKind::Mtp {
+                self.adaptive.reset_for_drafter_switch();
+            }
+        }
+        let now_drafter = self.active_neural_drafter();
+        if used_copy {
+            if self.copy.in_verbatim_streak() {
+                self.active_source = ProposalSource::ContextCopy;
+                if was_copy {
+                    HandoffTransition::ContinuedCopy
+                } else {
+                    HandoffTransition::EnteredCopy
+                }
+            } else if let Some(d) = now_drafter {
+                self.active_source = ProposalSource::Neural(d);
+                HandoffTransition::ExitedCopyToNeural(d)
+            } else {
+                self.active_source = ProposalSource::ContextCopy;
+                HandoffTransition::ContinuedCopy
+            }
+        } else if prev_drafter != now_drafter
+            && let Some(d) = now_drafter
+        {
+            self.active_source = ProposalSource::Neural(d);
+            HandoffTransition::SwitchedDrafter(d)
+        } else if let Some(d) = now_drafter {
+            self.active_source = ProposalSource::Neural(d);
+            HandoffTransition::StayedNeural(d)
+        } else {
+            self.active_source = ProposalSource::None;
+            HandoffTransition::StayedNeural(DrafterKind::Mtp)
+        }
+    }
+
+    /// Selects the next proposals (or triggers an immediate fresh DFlash2/MTP
+    /// draft with zero wasted verify step when exiting a copy streak whose
+    /// pipelined neural draft was skipped).
+    pub fn plan_next_proposals(
+        &mut self,
+        neural_proposals: &[u32],
+        neural_was_skipped: bool,
+        remaining_budget: usize,
+        copy_limit: usize,
+        greedy: bool,
+    ) -> HandoffAction {
+        if remaining_budget == 0 || matches!(self.policy, DraftPolicy::None) {
+            self.active_source = ProposalSource::None;
+            return HandoffAction::PlainStep;
+        }
+        let neural_drafter = self.active_neural_drafter();
+        let target_k = match neural_drafter {
+            Some(d) => {
+                let cap = self.policy.effective_draft_cap(d);
+                let want = if self.is_self_gating() {
+                    cap
+                } else {
+                    self.adaptive.depth().min(cap)
+                };
+                want.min(remaining_budget)
+            }
+            None => 0,
+        };
+        let (proposals, used_copy) = self.copy.merge_with_alpha(
+            neural_proposals,
+            target_k,
+            copy_limit.min(remaining_budget),
+            self.adaptive.alpha(),
+            greedy,
+        );
+        if used_copy && !proposals.is_empty() {
+            self.active_source = ProposalSource::ContextCopy;
+            return HandoffAction::UseProposals {
+                proposals,
+                source: ProposalSource::ContextCopy,
+            };
+        }
+        if !proposals.is_empty()
+            && let Some(d) = neural_drafter
+        {
+            self.active_source = ProposalSource::Neural(d);
+            return HandoffAction::UseProposals {
+                proposals,
+                source: ProposalSource::Neural(d),
+            };
+        }
+        if neural_was_skipped
+            && target_k > 0
+            && let Some(d) = neural_drafter
+        {
+            self.active_source = ProposalSource::Neural(d);
+            return HandoffAction::DraftFresh { drafter: d, budget: target_k };
+        }
+        self.active_source = ProposalSource::None;
+        HandoffAction::PlainStep
     }
 }
 

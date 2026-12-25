@@ -594,11 +594,7 @@ impl DFlash2Config {
     }
 
     pub fn conv_num_groups(&self) -> usize {
-        if self.conv_group_size == 0 {
-            0
-        } else {
-            self.hidden_size / self.conv_group_size
-        }
+        self.hidden_size.checked_div(self.conv_group_size).unwrap_or(0)
     }
 
     pub fn conv_proj_out(&self) -> usize {
@@ -842,20 +838,27 @@ pub struct DFlash2Weights {
     pub bytes: usize,
 }
 
-/// Quantizes row-major BF16 `[rows, cols]` (`cols % 32 == 0`) into GGML `Q8_0`
-/// blocks (34 bytes per 32 elements: f16 scale + 32 i8 values).
-pub(crate) fn quantize_bf16_to_q8_0(
+/// Target byte cap for the reusable host staging buffer during streaming
+/// tensor-by-tensor DFlash2 quantization (`~4 MiB`, keeping peak transient
+/// host RAM tiny compared to loading full BF16 weights into memory).
+const STREAM_STAGE_BYTES: usize = 4 << 20;
+
+/// Quantizes row-major BF16 `[rows, cols]` (`cols % 32 == 0`) directly into
+/// `dst` (`rows * (cols / 32) * 34` bytes) as GGML `Q8_0` blocks.
+pub(crate) fn quantize_bf16_to_q8_0_into(
     src_bytes: &[u8],
     rows: usize,
     cols: usize,
-) -> Vec<u8> {
+    dst: &mut [u8],
+) {
     use rayon::prelude::*;
     assert!(cols.is_multiple_of(32));
     let n_blocks = cols / 32;
     let row_bytes = n_blocks * 34;
+    assert_eq!(src_bytes.len(), rows * cols * 2);
+    assert_eq!(dst.len(), rows * row_bytes);
     let src_u16: &[u16] = bytemuck::cast_slice(src_bytes);
-    let mut out = vec![0u8; rows * row_bytes];
-    out.par_chunks_mut(row_bytes).enumerate().for_each(|(r, dst_row)| {
+    dst.par_chunks_mut(row_bytes).enumerate().for_each(|(r, dst_row)| {
         let row = &src_u16[r * cols..(r + 1) * cols];
         for b in 0..n_blocks {
             let block = &row[b * 32..(b + 1) * 32];
@@ -877,24 +880,38 @@ pub(crate) fn quantize_bf16_to_q8_0(
             }
         }
     });
-    out
 }
 
-/// Quantizes row-major BF16 `[rows, cols]` (`cols % 256 == 0`) into GGML
-/// `Q4_K` super-blocks (144 bytes per 256 elements: f16 d, f16 dmin, 12 bytes
-/// of 6-bit sub-block scales/mins, 128 bytes of 4-bit nibbles).
-pub(crate) fn quantize_bf16_to_q4_k(
+/// Quantizes row-major BF16 `[rows, cols]` (`cols % 32 == 0`) into GGML `Q8_0`
+/// blocks (34 bytes per 32 elements: f16 scale + 32 i8 values).
+pub(crate) fn quantize_bf16_to_q8_0(
     src_bytes: &[u8],
     rows: usize,
     cols: usize,
 ) -> Vec<u8> {
+    assert!(cols.is_multiple_of(32));
+    let row_bytes = (cols / 32) * 34;
+    let mut out = vec![0u8; rows * row_bytes];
+    quantize_bf16_to_q8_0_into(src_bytes, rows, cols, &mut out);
+    out
+}
+
+/// Quantizes row-major BF16 `[rows, cols]` (`cols % 256 == 0`) directly into
+/// `dst` (`rows * (cols / 256) * 144` bytes) as GGML `Q4_K` super-blocks.
+pub(crate) fn quantize_bf16_to_q4_k_into(
+    src_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    dst: &mut [u8],
+) {
     use rayon::prelude::*;
     assert!(cols.is_multiple_of(256));
     let n_blocks = cols / 256;
     let row_bytes = n_blocks * 144;
+    assert_eq!(src_bytes.len(), rows * cols * 2);
+    assert_eq!(dst.len(), rows * row_bytes);
     let src_u16: &[u16] = bytemuck::cast_slice(src_bytes);
-    let mut out = vec![0u8; rows * row_bytes];
-    out.par_chunks_mut(row_bytes).enumerate().for_each(|(r, dst_row)| {
+    dst.par_chunks_mut(row_bytes).enumerate().for_each(|(r, dst_row)| {
         let row = &src_u16[r * cols..(r + 1) * cols];
         for b in 0..n_blocks {
             let block = &row[b * 256..(b + 1) * 256];
@@ -970,14 +987,144 @@ pub(crate) fn quantize_bf16_to_q4_k(
             }
         }
     });
+}
+
+/// Quantizes row-major BF16 `[rows, cols]` (`cols % 256 == 0`) into GGML
+/// `Q4_K` super-blocks (144 bytes per 256 elements: f16 d, f16 dmin, 12 bytes
+/// of 6-bit sub-block scales/mins, 128 bytes of 4-bit nibbles).
+#[cfg(test)]
+pub(crate) fn quantize_bf16_to_q4_k(
+    src_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Vec<u8> {
+    assert!(cols.is_multiple_of(256));
+    let row_bytes = (cols / 256) * 144;
+    let mut out = vec![0u8; rows * row_bytes];
+    quantize_bf16_to_q4_k_into(src_bytes, rows, cols, &mut out);
     out
+}
+
+/// Directly quantizes a chunk of BF16 rows (`[chunk_rows, cols]`, `cols % 32 == 0`)
+/// into `Q8_0NaxTile16x32` 544-byte tiles inside `dst`, without allocating any
+/// intermediate `Q8_0` or repacked buffer. Bit-identical to
+/// `repack_q8_0_nax_tile_par(&quantize_bf16_to_q8_0(src, chunk_rows, cols), cols, chunk_rows)`.
+pub(crate) fn quantize_bf16_to_q8_0_nax_tile_into(
+    src_bytes: &[u8],
+    cols: usize,
+    chunk_rows: usize,
+    dst: &mut [u8],
+) {
+    use rayon::prelude::*;
+    assert!(cols.is_multiple_of(32));
+    let n_blocks = cols / 32;
+    let tile_strip_bytes = n_blocks * 544;
+    let n_tiles = chunk_rows.div_ceil(16);
+    assert_eq!(src_bytes.len(), chunk_rows * cols * 2);
+    assert_eq!(dst.len(), n_tiles * tile_strip_bytes);
+    let src_u16: &[u16] = bytemuck::cast_slice(src_bytes);
+
+    dst.par_chunks_mut(tile_strip_bytes).enumerate().for_each(|(nt, dst_strip)| {
+        let r0 = nt * 16;
+        let strip_rows = (chunk_rows - r0).min(16);
+        for blk in 0..n_blocks {
+            let mut q_rows = [[0u8; 32]; 16];
+            let mut d_rows = [[0u8; 2]; 16];
+            for r_in in 0..strip_rows {
+                let row = &src_u16[(r0 + r_in) * cols + blk * 32..][..32];
+                let mut vals = [0.0f32; 32];
+                let mut amax = 0.0f32;
+                for i in 0..32 {
+                    let f = bf16::from_bits(row[i]).to_f32();
+                    vals[i] = f;
+                    amax = amax.max(f.abs());
+                }
+                let d = amax / 127.0;
+                let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                d_rows[r_in] = half::f16::from_f32(d).to_bits().to_le_bytes();
+                for i in 0..32 {
+                    let q = (vals[i] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                    q_rows[r_in][i] = q as u8;
+                }
+            }
+            let tile_base = blk * 544;
+            for lane in 0..32usize {
+                let lane_row = (lane & 6) | ((lane >> 1) & 8);
+                let lane_col = ((lane & 1) << 2) | (lane & 8);
+                let q_dst = tile_base + lane * 16;
+                for c in 0..4usize {
+                    let r_in = lane_col + c;
+                    if r_in < strip_rows {
+                        dst_strip[q_dst + c] = q_rows[r_in][lane_row];
+                        dst_strip[q_dst + 4 + c] = q_rows[r_in][lane_row + 1];
+                        dst_strip[q_dst + 8 + c] = q_rows[r_in][16 + lane_row];
+                        dst_strip[q_dst + 12 + c] = q_rows[r_in][16 + lane_row + 1];
+                    } else {
+                        dst_strip[q_dst + c] = 0;
+                        dst_strip[q_dst + 4 + c] = 0;
+                        dst_strip[q_dst + 8 + c] = 0;
+                        dst_strip[q_dst + 12 + c] = 0;
+                    }
+                }
+            }
+            let d_dst = tile_base + 512;
+            for r_in in 0..16usize {
+                if r_in < strip_rows {
+                    dst_strip[d_dst + 2 * r_in] = d_rows[r_in][0];
+                    dst_strip[d_dst + 2 * r_in + 1] = d_rows[r_in][1];
+                } else {
+                    dst_strip[d_dst + 2 * r_in] = 0;
+                    dst_strip[d_dst + 2 * r_in + 1] = 0;
+                }
+            }
+        }
+    });
+}
+
+/// Computes a 16-row-aligned streaming strip count whose BF16 bytes fit within
+/// [`STREAM_STAGE_BYTES`] (at least 16 rows).
+fn stream_chunk_rows(cols: usize) -> usize {
+    let row_bytes = cols.saturating_mul(2).max(2);
+    let raw = (STREAM_STAGE_BYTES / row_bytes).max(16);
+    (raw & !15).max(16)
+}
+
+/// Streams a BF16 tensor from `file` at `base_offset` in bounded 16-row-aligned
+/// chunks into `stage` (dropping OS page-cache pages immediately after each
+/// chunk), invoking `process(r0, chunk_rows, chunk_bytes)` per chunk.
+fn stream_bf16_chunks(
+    file: &std::fs::File,
+    base_offset: u64,
+    rows: usize,
+    cols: usize,
+    stage: &mut Vec<u8>,
+    mut process: impl FnMut(usize, usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let chunk_rows_cap = stream_chunk_rows(cols);
+    let row_bytes = cols * 2;
+    let max_bytes = chunk_rows_cap.min(rows.max(1)) * row_bytes;
+    if stage.len() < max_bytes {
+        stage.resize(max_bytes, 0);
+    }
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let chunk_rows = (rows - r0).min(chunk_rows_cap);
+        let nbytes = chunk_rows * row_bytes;
+        let off = base_offset + (r0 * row_bytes) as u64;
+        file.read_exact_at(&mut stage[..nbytes], off)?;
+        crate::safetensors::drop_cached(file, off, nbytes);
+        process(r0, chunk_rows, &stage[..nbytes])?;
+        r0 += chunk_rows;
+    }
+    Ok(())
 }
 
 /// Parallel CPU repacker from raw GGUF `Q8_0` (`[rows, cols]`) into
 /// `Q8_0NaxTile16x32` 544-byte tiles, delegating each 16-row strip to
 /// [`crate::kernels::glm53::repack_q8_0_nax_tile_cpu`] so layout matches
 /// bit-for-bit while keeping DFlash2 load time under ~30 ms.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) fn repack_q8_0_nax_tile_par(
     raw: &[u8],
     cols: usize,
@@ -1085,6 +1232,14 @@ impl DFlash2Weights {
         let recording = ctx.record_buffers()?;
         let consumed = std::cell::RefCell::new(HashSet::<String>::new());
         let bytes = std::cell::Cell::new(0usize);
+        // Reusable shard handles and small (~4 MiB) BF16 staging buffer so we
+        // stream-quantize/repack tensor-by-tensor straight into GPU buffers
+        // with zero full-tensor BF16/Q8/repack host copies (oMLX #6853).
+        let shard_files = std::cell::RefCell::new(std::collections::HashMap::<
+            PathBuf,
+            std::fs::File,
+        >::new());
+        let stage = std::cell::RefCell::new(Vec::<u8>::new());
 
         let resolve_name = |base: &str| -> Result<String> {
             if ckpt.meta(base).is_some() {
@@ -1097,10 +1252,28 @@ impl DFlash2Weights {
             anyhow::bail!("DFlash2 checkpoint missing tensor {base}");
         };
 
+        let with_shard = |shard_path: &Path,
+                          f: &mut dyn FnMut(&std::fs::File) -> Result<()>|
+         -> Result<()> {
+            let mut files = shard_files.borrow_mut();
+            if !files.contains_key(shard_path) {
+                let opened = std::fs::File::open(shard_path).with_context(|| {
+                    format!("opening DFlash2 shard {}", shard_path.display())
+                })?;
+                files.insert(shard_path.to_path_buf(), opened);
+            }
+            let file = files.get(shard_path).with_context(|| {
+                format!("missing cached shard {}", shard_path.display())
+            })?;
+            f(file)
+        };
+
         let load_bf16_tensor =
             |base: &str, expected_shape: &[usize]| -> Result<Tensor> {
                 let name = resolve_name(base)?;
-                let meta = ckpt.meta(&name).expect("checked");
+                let meta = ckpt
+                    .meta(&name)
+                    .with_context(|| format!("missing DFlash2 tensor {name}"))?;
                 ensure!(
                     meta.dtype == SafetensorsDType::BF16,
                     "DFlash2 tensor {name} has dtype {:?}, expected BF16",
@@ -1111,8 +1284,12 @@ impl DFlash2Weights {
                     "DFlash2 tensor {name} shape {:?} != expected {expected_shape:?}",
                     meta.shape
                 );
-                let raw = ckpt.read(&name)?;
-                let t = Tensor::from_bytes(ctx, &raw, expected_shape, DType::BF16)?;
+                let t = Tensor::uninit(ctx, expected_shape, DType::BF16)?;
+                // SAFETY: `t` is freshly allocated, uniquely owned here, and idle.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(t.contents_ptr(), t.byte_len())
+                };
+                ckpt.read_with(&name, |_| Ok(dst))?;
                 bytes.set(bytes.get() + t.byte_len());
                 consumed.borrow_mut().insert(name);
                 Ok(t)
@@ -1124,7 +1301,9 @@ impl DFlash2Weights {
                            allow_q8: bool|
          -> Result<LinearWeights> {
             let name = resolve_name(base)?;
-            let meta = ckpt.meta(&name).expect("checked");
+            let meta = ckpt
+                .meta(&name)
+                .with_context(|| format!("missing DFlash2 linear {name}"))?;
             ensure!(
                 meta.dtype == SafetensorsDType::BF16,
                 "DFlash2 linear {name} has dtype {:?}, expected BF16",
@@ -1135,15 +1314,41 @@ impl DFlash2Weights {
                 "DFlash2 linear {name} shape {:?} != [{rows}, {cols}]",
                 meta.shape
             );
-            let raw = ckpt.read(&name)?;
             let qw = if allow_q8 {
                 match pack {
                     DFlash2Pack::Q4K if cols.is_multiple_of(256) => {
-                        let q4 = quantize_bf16_to_q4_k(&raw, rows, cols);
-                        QWeight::from_bytes(ctx, &q4, GgmlType::Q4K, cols, rows)?
+                        let row_bytes = (cols / 256) * 144;
+                        let t = Tensor::uninit(ctx, &[rows * row_bytes], DType::I8)?;
+                        // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                t.contents_ptr(),
+                                t.byte_len(),
+                            )
+                        };
+                        let mut stage_buf = stage.borrow_mut();
+                        with_shard(meta.shard(), &mut |file| {
+                            stream_bf16_chunks(
+                                file,
+                                meta.start(),
+                                rows,
+                                cols,
+                                &mut stage_buf,
+                                |r0, chunk_rows, chunk| {
+                                    quantize_bf16_to_q4_k_into(
+                                        chunk,
+                                        chunk_rows,
+                                        cols,
+                                        &mut dst[r0 * row_bytes
+                                            ..(r0 + chunk_rows) * row_bytes],
+                                    );
+                                    Ok(())
+                                },
+                            )
+                        })?;
+                        QWeight::new(t, GgmlType::Q4K, cols, rows)?
                     }
                     DFlash2Pack::Q4K | DFlash2Pack::Q8_0 if cols.is_multiple_of(32) => {
-                        let q8 = quantize_bf16_to_q8_0(&raw, rows, cols);
                         #[cfg(target_os = "linux")]
                         let repack_ok = ctx.matrix_units()
                             && dflash2_repack_q8_env()
@@ -1156,23 +1361,132 @@ impl DFlash2Weights {
                         let repack_ok = false;
                         #[cfg(target_os = "linux")]
                         if repack_ok {
-                            let rep = repack_q8_0_nax_tile_par(&q8, cols, rows)?;
-                            let t =
-                                Tensor::from_bytes(ctx, &rep, &[rep.len()], DType::I8)?;
+                            let out_bytes =
+                                crate::kernels::glm53::repack_q8_0_nax_tile_bytes(
+                                    cols, rows,
+                                )?;
+                            let tile_strip_bytes = (cols / 32) * 544;
+                            let t = Tensor::uninit(ctx, &[out_bytes], DType::I8)?;
+                            // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    t.contents_ptr(),
+                                    t.byte_len(),
+                                )
+                            };
+                            let mut stage_buf = stage.borrow_mut();
+                            with_shard(meta.shard(), &mut |file| {
+                                stream_bf16_chunks(
+                                    file,
+                                    meta.start(),
+                                    rows,
+                                    cols,
+                                    &mut stage_buf,
+                                    |r0, chunk_rows, chunk| {
+                                        let nt0 = r0 / 16;
+                                        let n_tiles = chunk_rows.div_ceil(16);
+                                        quantize_bf16_to_q8_0_nax_tile_into(
+                                            chunk,
+                                            cols,
+                                            chunk_rows,
+                                            &mut dst[nt0 * tile_strip_bytes
+                                                ..(nt0 + n_tiles) * tile_strip_bytes],
+                                        );
+                                        Ok(())
+                                    },
+                                )
+                            })?;
                             QWeight::new_repacked_q8_0(t, cols, rows)?
                         } else {
-                            QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+                            let row_bytes = (cols / 32) * 34;
+                            let t =
+                                Tensor::uninit(ctx, &[rows * row_bytes], DType::I8)?;
+                            // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    t.contents_ptr(),
+                                    t.byte_len(),
+                                )
+                            };
+                            let mut stage_buf = stage.borrow_mut();
+                            with_shard(meta.shard(), &mut |file| {
+                                stream_bf16_chunks(
+                                    file,
+                                    meta.start(),
+                                    rows,
+                                    cols,
+                                    &mut stage_buf,
+                                    |r0, chunk_rows, chunk| {
+                                        quantize_bf16_to_q8_0_into(
+                                            chunk,
+                                            chunk_rows,
+                                            cols,
+                                            &mut dst[r0 * row_bytes
+                                                ..(r0 + chunk_rows) * row_bytes],
+                                        );
+                                        Ok(())
+                                    },
+                                )
+                            })?;
+                            QWeight::new(t, GgmlType::Q8_0, cols, rows)?
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
                             let _ = repack_ok;
-                            QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+                            let row_bytes = (cols / 32) * 34;
+                            let t =
+                                Tensor::uninit(ctx, &[rows * row_bytes], DType::I8)?;
+                            // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    t.contents_ptr(),
+                                    t.byte_len(),
+                                )
+                            };
+                            let mut stage_buf = stage.borrow_mut();
+                            with_shard(meta.shard(), &mut |file| {
+                                stream_bf16_chunks(
+                                    file,
+                                    meta.start(),
+                                    rows,
+                                    cols,
+                                    &mut stage_buf,
+                                    |r0, chunk_rows, chunk| {
+                                        quantize_bf16_to_q8_0_into(
+                                            chunk,
+                                            chunk_rows,
+                                            cols,
+                                            &mut dst[r0 * row_bytes
+                                                ..(r0 + chunk_rows) * row_bytes],
+                                        );
+                                        Ok(())
+                                    },
+                                )
+                            })?;
+                            QWeight::new(t, GgmlType::Q8_0, cols, rows)?
                         }
                     }
-                    _ => QWeight::from_bytes(ctx, &raw, GgmlType::Bf16, cols, rows)?,
+                    _ => {
+                        let t = Tensor::uninit(ctx, &[rows * cols * 2], DType::I8)?;
+                        // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                        let dst = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                t.contents_ptr(),
+                                t.byte_len(),
+                            )
+                        };
+                        ckpt.read_with(&name, |_| Ok(dst))?;
+                        QWeight::new(t, GgmlType::Bf16, cols, rows)?
+                    }
                 }
             } else {
-                QWeight::from_bytes(ctx, &raw, GgmlType::Bf16, cols, rows)?
+                let t = Tensor::uninit(ctx, &[rows * cols * 2], DType::I8)?;
+                // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(t.contents_ptr(), t.byte_len())
+                };
+                ckpt.read_with(&name, |_| Ok(dst))?;
+                QWeight::new(t, GgmlType::Bf16, cols, rows)?
             };
             bytes.set(bytes.get() + qw.t.byte_len());
             consumed.borrow_mut().insert(name);
@@ -1273,7 +1587,9 @@ impl DFlash2Weights {
         let selector = if cfg.has_selector() {
             let load_codebook = |base: &str| -> Result<Tensor> {
                 let name = resolve_name(base)?;
-                let meta = ckpt.meta(&name).expect("checked");
+                let meta = ckpt
+                    .meta(&name)
+                    .with_context(|| format!("missing DFlash2 codebook {name}"))?;
                 ensure!(
                     meta.dtype == SafetensorsDType::BF16,
                     "DFlash2 tensor {name} has dtype {:?}, expected BF16",
@@ -1286,24 +1602,47 @@ impl DFlash2Weights {
                     cfg.vocab_size,
                     cfg.selector_rank
                 );
-                let raw = ckpt.read(&name)?;
                 let t = if cfg.uses_q8_codebooks(pack, q8_codebooks) {
-                    let q8 =
-                        quantize_bf16_to_q8_0(&raw, cfg.vocab_size, cfg.selector_rank);
                     let row_bytes = (cfg.selector_rank / 32) * 34;
-                    Tensor::from_bytes(
-                        ctx,
-                        &q8,
-                        &[cfg.vocab_size, row_bytes],
-                        DType::I8,
-                    )?
+                    let t =
+                        Tensor::uninit(ctx, &[cfg.vocab_size, row_bytes], DType::I8)?;
+                    // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(t.contents_ptr(), t.byte_len())
+                    };
+                    let mut stage_buf = stage.borrow_mut();
+                    with_shard(meta.shard(), &mut |file| {
+                        stream_bf16_chunks(
+                            file,
+                            meta.start(),
+                            cfg.vocab_size,
+                            cfg.selector_rank,
+                            &mut stage_buf,
+                            |r0, chunk_rows, chunk| {
+                                quantize_bf16_to_q8_0_into(
+                                    chunk,
+                                    chunk_rows,
+                                    cfg.selector_rank,
+                                    &mut dst
+                                        [r0 * row_bytes..(r0 + chunk_rows) * row_bytes],
+                                );
+                                Ok(())
+                            },
+                        )
+                    })?;
+                    t
                 } else {
-                    Tensor::from_bytes(
+                    let t = Tensor::uninit(
                         ctx,
-                        &raw,
                         &[cfg.vocab_size, cfg.selector_rank],
                         DType::BF16,
-                    )?
+                    )?;
+                    // SAFETY: `t` is freshly allocated, uniquely owned, and idle.
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(t.contents_ptr(), t.byte_len())
+                    };
+                    ckpt.read_with(&name, |_| Ok(dst))?;
+                    t
                 };
                 bytes.set(bytes.get() + t.byte_len());
                 consumed.borrow_mut().insert(name);

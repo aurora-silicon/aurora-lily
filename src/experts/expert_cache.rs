@@ -50,17 +50,194 @@ use super::expert_prefetch::{
     Launch, PrefetchCounts, PrefetchSetup, Prefetcher, Read, Reads,
 };
 use super::expert_store::{
-    ExpertStore, GGUF_REGIONS, GgufExpertStore, LiveUsage, Lookup, REGIONS, SlotPolicy,
-    UsageRanking,
+    EvictedSlot, ExpertStore, GGUF_REGIONS, GgufExpertStore, LiveUsage, Lookup,
+    REGIONS, SlotPolicy, UsageRanking,
 };
 use crate::config::QuantizationConfig;
 use crate::engine::LoadOptions;
+use crate::engine::memory::IdleMemoryPool;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::metal::{MetalContext, SharedEvent};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
 pub(crate) mod plan;
+
+use plan::BorrowPlan;
+
+/// Outcome of a dynamic borrow expand or pressure-triggered shrink step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BorrowDelta {
+    /// Positive when slots were added; negative when slots were reclaimed.
+    pub slots_delta: isize,
+    /// Positive when bytes were borrowed; negative when bytes were returned.
+    pub bytes_delta: i64,
+    /// `(slot, evicted_expert)` pairs cleared during a shrink.
+    pub evicted: Vec<EvictedSlot>,
+}
+
+/// Snapshot of [`ExpertBorrowManager`] accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertBorrowStats {
+    pub base_slots: usize,
+    pub active_slots: usize,
+    pub borrowed_slots: usize,
+    pub borrowed_bytes: u64,
+    pub idle_kv_bytes: u64,
+    pub idle_vision_bytes: u64,
+    pub reclaims: u64,
+    pub evicted_experts: u64,
+}
+
+/// Coordinates dynamic [`ExpertCache`] borrowing of idle KV cache and vision
+/// tower headroom on memory-constrained Macs (16–36 GB).
+///
+/// Expands [`SlotPolicy`] + [`LiveUsage`] into unused KV/vision bytes to keep
+/// more hot experts resident while contexts are short and no vision pass runs,
+/// and deterministically shrinks/evicts borrowed slots (clearing GPU slot table
+/// entries via the caller's callback) BEFORE a KV growth or vision pass commits
+/// its allocation.
+pub struct ExpertBorrowManager {
+    pool: IdleMemoryPool,
+    plan: BorrowPlan,
+    reclaims: u64,
+    evicted_experts: u64,
+}
+
+impl ExpertBorrowManager {
+    pub fn new(pool: IdleMemoryPool, plan: BorrowPlan) -> Self {
+        Self { pool, plan, reclaims: 0, evicted_experts: 0 }
+    }
+
+    pub fn pool(&self) -> &IdleMemoryPool {
+        &self.pool
+    }
+
+    pub fn plan(&self) -> BorrowPlan {
+        self.plan
+    }
+
+    pub fn stats(&self, policy: &SlotPolicy) -> ExpertBorrowStats {
+        ExpertBorrowStats {
+            base_slots: self.plan.base_slots,
+            active_slots: policy.n_slots(),
+            borrowed_slots: policy.borrowed_slots(),
+            borrowed_bytes: self.pool.borrowed_bytes(),
+            idle_kv_bytes: self.pool.idle_kv_bytes(),
+            idle_vision_bytes: self.pool.idle_vision_bytes(),
+            reclaims: self.reclaims,
+            evicted_experts: self.evicted_experts,
+        }
+    }
+
+    /// Expands `policy` and `usage` into any currently idle KV/vision headroom,
+    /// borrowing exact slot-aligned bytes from [`IdleMemoryPool`].
+    pub fn expand_into_idle(
+        &mut self,
+        policy: &mut SlotPolicy,
+        usage: &mut LiveUsage,
+    ) -> Result<BorrowDelta> {
+        let avail = self.pool.available_to_borrow();
+        let add = self.plan.slots_for_bytes(policy.n_slots(), avail);
+        if add == 0 {
+            return Ok(BorrowDelta::default());
+        }
+        let need_bytes = self.plan.bytes_for_slots(add);
+        let granted = self.pool.borrow(need_bytes);
+        ensure!(
+            granted == need_bytes,
+            "idle memory pool granted {granted} B for {add} slots needing {need_bytes} B"
+        );
+        let added = policy.grow_borrowed(add, false)?;
+        usage.resize_slots(policy.n_slots());
+        debug_assert!(self.pool.invariant_holds());
+        Ok(BorrowDelta {
+            slots_delta: added as isize,
+            bytes_delta: granted as i64,
+            evicted: Vec::new(),
+        })
+    }
+
+    /// Deterministically shrinks borrowed slots to reclaim at least
+    /// `reclaim_bytes`, clearing each evicted expert's slot-table entry via
+    /// `clear_table` before returning the bytes to [`IdleMemoryPool`].
+    fn shrink_by_bytes(
+        &mut self,
+        reclaim_bytes: u64,
+        policy: &mut SlotPolicy,
+        usage: &mut LiveUsage,
+        busy_from: Option<u64>,
+        mut clear_table: impl FnMut(usize, usize),
+    ) -> Result<BorrowDelta> {
+        let drop_slots =
+            self.plan.slots_to_reclaim(policy.borrowed_slots(), reclaim_bytes);
+        if drop_slots == 0 {
+            return Ok(BorrowDelta::default());
+        }
+        let evicted = policy.shrink_borrowed(drop_slots, busy_from)?;
+        for &(_, held) in &evicted {
+            if let Some((l, e)) = held {
+                clear_table(l, e);
+                self.evicted_experts += 1;
+            }
+        }
+        usage.resize_slots(policy.n_slots());
+        let freed_bytes = self.plan.bytes_for_slots(evicted.len());
+        let returned = self.pool.return_borrowed(freed_bytes);
+        self.reclaims += 1;
+        debug_assert!(self.pool.invariant_holds());
+        Ok(BorrowDelta {
+            slots_delta: -(evicted.len() as isize),
+            bytes_delta: -(returned as i64),
+            evicted,
+        })
+    }
+
+    /// Reclaims any conflicting borrowed expert slots BEFORE committing a KV
+    /// cache resize to `new_kv_active`. If KV shrank, expands into newly freed
+    /// headroom instead.
+    pub fn prepare_kv_bytes(
+        &mut self,
+        new_kv_active: u64,
+        policy: &mut SlotPolicy,
+        usage: &mut LiveUsage,
+        busy_from: Option<u64>,
+        clear_table: impl FnMut(usize, usize),
+    ) -> Result<BorrowDelta> {
+        let need = self.pool.reclaim_needed_for_kv(new_kv_active);
+        if need > 0 {
+            let delta =
+                self.shrink_by_bytes(need, policy, usage, busy_from, clear_table)?;
+            self.pool.set_kv_active(new_kv_active)?;
+            return Ok(delta);
+        }
+        self.pool.set_kv_active(new_kv_active)?;
+        self.expand_into_idle(policy, usage)
+    }
+
+    /// Reclaims any conflicting borrowed expert slots BEFORE activating a
+    /// vision pass needing `new_vision_active` bytes. When `new_vision_active`
+    /// drops (for example back to `0` after image encoding finishes), expands
+    /// back into the freed headroom.
+    pub fn prepare_vision_bytes(
+        &mut self,
+        new_vision_active: u64,
+        policy: &mut SlotPolicy,
+        usage: &mut LiveUsage,
+        busy_from: Option<u64>,
+        clear_table: impl FnMut(usize, usize),
+    ) -> Result<BorrowDelta> {
+        let need = self.pool.reclaim_needed_for_vision(new_vision_active);
+        if need > 0 {
+            let delta =
+                self.shrink_by_bytes(need, policy, usage, busy_from, clear_table)?;
+            self.pool.set_vision_active(new_vision_active)?;
+            return Ok(delta);
+        }
+        self.pool.set_vision_active(new_vision_active)?;
+        self.expand_into_idle(policy, usage)
+    }
+}
 
 /// The slot-table entry of an expert that is not resident.
 pub const NONE: u32 = u32::MAX;

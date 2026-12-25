@@ -49,6 +49,11 @@ use serde::{Deserialize, Serialize};
 
 use super::session::{CachedImage, Lineage};
 
+/// Fine-grained prefix checkpoint block size in tokens (oMLX #6913): 64-token
+/// alignment bounds wasted re-prefill after re-tokenization drift without
+/// bloating RAM or breaking compatibility with existing disk entries.
+pub const PREFIX_BLOCK_TOKENS: usize = 64;
+
 /// Free space to leave on the volume after a write.
 const FREE_SPACE_MARGIN: u64 = 8 << 30;
 const META: &str = "meta.json";
@@ -85,6 +90,14 @@ struct Meta {
     /// no history.
     #[serde(default)]
     lineage: Option<Lineage>,
+    /// Optional prefix block granularity recorded with this entry (for example
+    /// [`PREFIX_BLOCK_TOKENS`]). Older meta files deserialize as `None`.
+    #[serde(default)]
+    block_tokens: Option<usize>,
+    /// Optional assistant-turn boundary positions within `tokens` (ascending).
+    /// Older meta files deserialize as empty.
+    #[serde(default)]
+    turn_boundaries: Vec<usize>,
 }
 
 /// One persisted session (its token list stays in memory for prefix matching).
@@ -101,6 +114,10 @@ pub struct DiskEntry {
     pub images: Vec<CachedImage>,
     /// The session's lineage; `None` for an entry written before lineage ids.
     pub lineage: Option<Lineage>,
+    /// Prefix block granularity used when checkpointing this entry, if any.
+    pub block_tokens: Option<usize>,
+    /// Recorded assistant-turn boundaries within `tokens`, if available.
+    pub turn_boundaries: Vec<usize>,
 }
 
 /// What a store describes about the entry it writes.
@@ -453,6 +470,8 @@ impl DiskStore {
                         durable: meta.durable,
                         images: meta.images,
                         lineage: meta.lineage,
+                        block_tokens: meta.block_tokens,
+                        turn_boundaries: meta.turn_boundaries,
                     });
                 }
                 Err(error) => {
@@ -720,6 +739,8 @@ impl DiskStore {
             durable,
             images: images.to_vec(),
             lineage,
+            block_tokens: Some(PREFIX_BLOCK_TOKENS),
+            turn_boundaries: Vec::new(),
         };
         write_private(&reserved.path.join(META), &serde_json::to_vec(&meta)?)?;
         Ok(Some(DiskEntry {
@@ -732,6 +753,8 @@ impl DiskStore {
             durable,
             images: meta.images,
             lineage,
+            block_tokens: meta.block_tokens,
+            turn_boundaries: meta.turn_boundaries,
         }))
     }
 
@@ -776,6 +799,8 @@ impl DiskStore {
                 durable: entry.durable,
                 images: entry.images.clone(),
                 lineage: entry.lineage,
+                block_tokens: entry.block_tokens,
+                turn_boundaries: entry.turn_boundaries.clone(),
             };
             if let Ok(json) = serde_json::to_vec(&meta) {
                 let _ = write_private(&dir.join(id).join(META), &json);
