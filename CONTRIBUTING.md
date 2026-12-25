@@ -8,19 +8,22 @@ cargo fmt
 cargo clippy --release --locked --all-targets --all-features -- -D warnings
 ```
 
-`rust-toolchain.toml` pins the compiler. Formatting is `rustfmt.toml`:
+`rust-toolchain.toml` pins the compiler. Compute shaders in
+`src/kernels/vulkan/*.comp` are compiled from GLSL to SPIR-V at build time by
+`crates/lily-shaders/build.rs` with `glslc`. Formatting is `rustfmt.toml`:
 88 columns, edition-2024 style.
 
 ## Tests
 
 ```sh
-cargo test --locked --lib                      # Rust/Metal kernel checks
-cargo test --locked --test test_shader_compile # every kernel builds a pipeline
+cargo test --profile release-test --locked --lib                      # Rust/Vulkan kernel checks
+cargo test --profile release-test --locked --test test_shader_compile # every kernel builds a pipeline
 ```
 
-Those two need a Metal device and nothing else. The checkpoint-backed
-tokenizer and Qwen3.8-Flash-Next tests read `LILY_MODEL_DIR_FLASH` and are
-ignored when it is unset; the README lists the invocations.
+Those two need a Vulkan device (Mesa Borealis on Aurora Linux) and nothing
+else. The checkpoint-backed tokenizer and Qwen3.8-Flash-Next tests read
+`LILY_MODEL_DIR_FLASH` and are ignored when it is unset; the README lists the
+invocations.
 
 Two things to know before trusting a green run:
 

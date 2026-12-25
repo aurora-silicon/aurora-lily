@@ -4,7 +4,7 @@ lily serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) directly
 from [Unsloth's published GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 through the `qwen4exp` engine (`src/qwen4exp/`, `src/kernels/qwen_gguf.rs`,
 `src/kernels/vulkan/qwen_gguf.comp`, `qwen_gguf_gemm.comp`,
-`qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`, `gemm_scalar.comp`).
+`qwen_gguf_g16_{gemv,sgemm,hc,moe_iq,moe_q8}.comp`, `qwen_gguf_sgemm_moe.comp`, `gemm_scalar.comp`).
 It runs on both M5-family GPUs (using direct-BF16 shared-B and split-K
 cooperative-matrix prompt GEMMs, 8-subgroup union-block sparse Flash Attention
 with BF16 KV staging, fused BF16 prefill hyper-connection up+mix and fused
@@ -564,10 +564,9 @@ evicted past DFlash2's 2,048-token sliding window:
   picks the per-step verify depth. All 11 custom GLSL kernels use
   `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
   capabilities.
-- **Platform & server notes:** Currently Linux Vulkan only (no Metal MSL
-  shaders yet; macOS rejects `--dflash2` at load time). Sessions with DFlash2
-  do not persist to the disk tier and serve single-stream (`--max-batch` is
-  clamped to 1) while the sliding KV ring is active.
+- **Server notes:** Sessions with DFlash2 do not persist to the disk tier.
+  Resident Qwen4 loads with DFlash2 support continuous batching and wide
+  batched verification (`m = 17..=64`); see [docs/server.md](server.md#batching).
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`
   with Dec 7 grafted MTP, 2026-12-08, rebased on `7d12e07`, stock defaults:
   `DRAFT_GATE` + `self_gating_drafts` + `ContextCopy` + hybrid MTP ON, fans

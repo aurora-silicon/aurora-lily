@@ -16,9 +16,9 @@ support file published beside it. The implementation follows antirez's ds4
 - DSpark: `DeepSeek-V4-Flash-DSpark-support-0731.gguf` (6.0 GB), found
   beside the model (any `*DSpark*.gguf` in its directory) or named by
   `LILY_DS4_DSPARK`.
-- Backend: Vulkan only (GLSL kernels in `src/kernels/vulkan/deepseek4.comp`,
+- Backend: Linux Vulkan (GLSL kernels in `src/kernels/vulkan/deepseek4.comp`,
   plus GLM 5.3's GEMV, GEMM, MoE and hyper-connection kernels), written and
-  measured on an M5 Max under Honeykrisp.
+  measured on an M5 Max under Mesa Borealis.
 - The weights are mapped read-only from the page cache, not copied. Run with
   `hk_host_memory_read_only=true hk_host_memory_import_read_only=true`.
 
@@ -59,9 +59,10 @@ Memory: the weights in the page cache, about 3 GB of prompt scratch (runs of
 ## What runs
 
 `src/deepseek4/` holds the configuration (checked against ds4's shape for
-the Flash model), the schema check, the model, the DSpark drafter, the engine
-interface, the tokenizer and template built from the GGUF, and a CPU
-reference of every operation (`reference.rs`, after ds4.c's CPU path).
+the Flash model), the schema check (`schema.rs`), the MLX/GGUF helpers, the
+tokenizer and template built from the GGUF, and a CPU reference of every
+operation (`reference.rs`, after ds4.c's CPU path). Execution and DSpark
+drafting run through `GraphModel` (`src/graph_ir/deepseek4_exec.rs`).
 
 The trunk: 43 layers of multi-query attention (64 heads of 512, one KV head,
 RoPE on the last 64 dimensions) over a 128-row raw window plus compressed
@@ -121,13 +122,9 @@ LILY_DS4_GGUF=<path> cargo test --release --lib -- --ignored deepseek4
 
 The CPU reference's QAT, RoPE and compressor ops are checked against goldens
 computed by ds4's own C functions (`tools/reference/deepseek4/ops_golden.c`).
-`lily-ds4` (`src/bin/lily-ds4.rs`) compares the GPU with the CPU reference
-layer by layer (`compare`), scores ds4's official DeepSeek V4 Flash
-continuations from its `gguf-tools/quality-testing` (`score`), measures the
-NLL of long texts past a long prompt (`ppl`: the official cases' prompts
-are short), generates greedy text (`generate`) and measures prefill, decode
-and DSpark (`bench`, with `LILY_KERNEL_PROFILE=1` for a per-kernel
-profile; `spec`).
+Use `lily-probe` to dump step-by-step logits and `lily-bench` (with
+`--kernel-profile` for per-kernel timings and `--drafts 5` for DSpark) to
+measure prefill, decode, and speculative throughput.
 
 Measured on the M5 Max, 2026-11-15 (Mesa with the night round's compiler
 changes): ds4's 100 official cases NLL 0.399 per token and 55/100 first
