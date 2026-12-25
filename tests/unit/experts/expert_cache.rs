@@ -515,3 +515,82 @@ fn expert_borrow_manager_expands_into_idle_kv_vision_and_reclaims_under_pressure
     assert_eq!(stats.reclaims, 2);
     assert_eq!(stats.evicted_experts, 1);
 }
+
+#[test]
+fn expand_into_idle_rolls_back_pool_on_grow_error() {
+    use super::plan::BorrowPlan;
+    use super::{ExpertBorrowManager, LiveUsage, SlotPolicy, UsageRanking};
+    use crate::engine::memory::IdleMemoryPool;
+
+    // Engineer a BorrowPlan whose byte-aligned slot addition overflows `u32::MAX`
+    // inside `SlotPolicy::grow_borrowed` so we verify rollback of `borrowed_bytes`.
+    let slot_bytes = 1u64;
+    let huge_slots = u32::MAX as usize;
+    let pool =
+        IdleMemoryPool::new((huge_slots as u64) + 100, 10, 6, huge_slots as u64, 0, 10)
+            .expect("pool");
+    let plan = BorrowPlan::new(6, huge_slots + 10, slot_bytes).expect("plan");
+    let mut mgr = ExpertBorrowManager::new(pool, plan);
+
+    let ranking = UsageRanking::uniform(2, 4);
+    let mut policy = SlotPolicy::new(6, 2, 4, &ranking, 0.5).expect("policy");
+    let mut usage = LiveUsage::new(&ranking, 6, 2);
+
+    assert!(mgr.expand_into_idle(&mut policy, &mut usage).is_err());
+    assert_eq!(
+        mgr.pool().borrowed_bytes(),
+        0,
+        "pool borrowed_bytes must roll back on grow_borrowed error"
+    );
+    assert_eq!(policy.n_slots(), 6);
+}
+
+#[test]
+fn prepare_kv_and_vision_over_budget_fail_without_evicting_borrowed_slots() {
+    use super::plan::BorrowPlan;
+    use super::{ExpertBorrowManager, LiveUsage, SlotPolicy, UsageRanking};
+    use crate::engine::memory::IdleMemoryPool;
+
+    const MIB: u64 = 1 << 20;
+    let slot_bytes = 100 * MIB;
+    let pool = IdleMemoryPool::new(
+        4000 * MIB,
+        1000 * MIB,
+        12 * slot_bytes,
+        1000 * MIB,
+        600 * MIB,
+        200 * MIB,
+    )
+    .expect("pool");
+    let plan = BorrowPlan::new(12, 32, slot_bytes).expect("plan");
+    let mut mgr = ExpertBorrowManager::new(pool, plan);
+
+    let ranking = UsageRanking::uniform(4, 8);
+    let mut policy = SlotPolicy::new(12, 4, 8, &ranking, 0.5).expect("policy");
+    let mut usage = LiveUsage::new(&ranking, 12, 2);
+
+    mgr.expand_into_idle(&mut policy, &mut usage).expect("expand");
+    policy.assign_borrowed(27, 3, 7, false).expect("assign borrowed");
+    let slots_before = policy.n_slots();
+    let borrowed_before = mgr.pool().borrowed_bytes();
+
+    // Non-borrowed footprint = 1000 + 1200 + 200 = 2400 MiB, leaving only 1600 MiB max.
+    // Requesting 2000 MiB KV or 2000 MiB vision MUST fail BEFORE evicting any borrowed slot.
+    let mut cleared = Vec::new();
+    assert!(
+        mgr.prepare_kv_bytes(2000 * MIB, &mut policy, &mut usage, None, |l, e| {
+            cleared.push((l, e));
+        })
+        .is_err()
+    );
+    assert!(
+        mgr.prepare_vision_bytes(2000 * MIB, &mut policy, &mut usage, None, |l, e| {
+            cleared.push((l, e));
+        })
+        .is_err()
+    );
+    assert!(cleared.is_empty(), "over-budget request must not clear borrowed slots");
+    assert_eq!(policy.n_slots(), slots_before);
+    assert_eq!(policy.slot_of(3, 7), Some(27));
+    assert_eq!(mgr.pool().borrowed_bytes(), borrowed_before);
+}

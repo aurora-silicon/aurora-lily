@@ -273,3 +273,37 @@ fn classify_prefix_divergence_distinguishes_retok_tool_reformat_and_semantic_mis
     assert_eq!(div_asst.exact_lcp, user_turn(&[30, 31]).len() + 3);
     assert!(div_asst.safe_resume_limit <= div_asst.exact_lcp);
 }
+
+#[test]
+fn classify_prefix_divergence_handles_exact_equal_prompt_and_post_im_end_divergence() {
+    let m = markers();
+    let decode = |ids: &[u32]| -> Result<String> {
+        Ok(ids.iter().map(|id| format!("t{id} ")).collect())
+    };
+
+    // Closed assistant turn followed by a user turn.
+    let mut cached = user_turn(&[30, 31]);
+    cached.extend_from_slice(&[START, ASSISTANT, NL, 40, 41, END, NL]);
+    let asst_turn = last_assistant_boundary(&cached, &m).expect("asst turn");
+    assert!(asst_turn.closed);
+
+    // 1. cached == prompt must classify as ExactPrefix with safe_resume_limit = len - 1.
+    let div_eq = classify_prefix_divergence(&cached, &cached, &m, Some(&decode));
+    assert_eq!(div_eq.kind, DivergenceKind::ExactPrefix);
+    assert_eq!(div_eq.exact_lcp, cached.len());
+    assert_eq!(div_eq.safe_resume_limit, cached.len() - 1);
+
+    // 2. Divergence immediately AFTER `<|im_end|>` (`exact_lcp == asst_turn.turn_end`,
+    //    because `turn_end` is exclusive) must NOT be misclassified as assistant drift
+    //    even though the assistant body itself is identical.
+    let mut post_end = cached[..asst_turn.turn_end].to_vec();
+    post_end.push(777); // diverges right at `turn_end`, replacing trailing NL/next turn
+    post_end.extend(user_turn(&[50]));
+    let div_post = classify_prefix_divergence(&cached, &post_end, &m, Some(&decode));
+    assert_eq!(div_post.exact_lcp, asst_turn.turn_end);
+    assert_eq!(div_post.kind, DivergenceKind::SemanticMismatch);
+    assert_eq!(div_post.enclosing_turn, None);
+    let div_post_no_dec = classify_prefix_divergence(&cached, &post_end, &m, None);
+    assert_eq!(div_post_no_dec.kind, DivergenceKind::SemanticMismatch);
+    assert_eq!(div_post_no_dec.enclosing_turn, None);
+}

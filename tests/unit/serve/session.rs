@@ -1781,4 +1781,68 @@ mod store {
         assert_eq!(acq3.cut_back, Some(450 - 390));
         assert_eq!(f.store.len(), 1);
     }
+
+    #[test]
+    fn acquire_with_retokenization_resets_divergence_kind_on_image_mismatch() {
+        use super::super::CachedImage;
+        use crate::serve::transcript::{DivergenceKind, TurnMarkers};
+
+        let markers =
+            TurnMarkers { im_start: 901, im_end: 902, assistant: vec![903, 904] };
+        let mut f = fixture("retok-img-mismatch", 10_000_000, None);
+        f.store = std::mem::replace(&mut f.store, SessionStore::new(10_000_000, 16, 3))
+            .with_turn_markers(markers.clone());
+
+        // Cached turn: 20 text tokens + 10 image placeholders (digest [1; 32]) + assistant turn.
+        let mut tokens = prompt(1, 20);
+        tokens.extend(std::iter::repeat_n(99u32, 10));
+        tokens.extend_from_slice(&[901, 903, 904, 501, 502, 503]);
+        let img_a = [CachedImage {
+            start: 20,
+            len: 10,
+            grid_h: 2,
+            grid_w: 20,
+            digest: [1u8; 32],
+        }];
+        let acq1 =
+            f.store.acquire(&f.ctx, &Model, &tokens, &img_a, None).expect("acq1");
+        let mut s = acq1.session;
+        s.state.feed(&tokens[..tokens.len() - 1]);
+        s.add_checkpoint(s.state.snapshot(&f.ctx).expect("snap"));
+        s.state.feed(&tokens[tokens.len() - 1..]);
+        s.tokens = tokens.clone();
+        f.store.release(&f.ctx, s, &img_a, None);
+
+        // Next turn has identical tokens extending the assistant reply, but a DIFFERENT image
+        // digest at position 20: agreement is capped at 20 (< cap), so divergence must be
+        // downgraded from ExactPrefix to SemanticMismatch with enclosing_turn = None!
+        let mut next = tokens.clone();
+        next.extend_from_slice(&[902, 904, 601, 602]);
+        let img_b = [CachedImage {
+            start: 20,
+            len: 10,
+            grid_h: 2,
+            grid_w: 20,
+            digest: [2u8; 32],
+        }];
+        let acq2 = f
+            .store
+            .acquire_with_retokenization(
+                &f.ctx,
+                &Model,
+                &next,
+                &img_b,
+                None,
+                Some(&markers),
+                None,
+            )
+            .expect("acq2");
+        assert_eq!(acq2.agreement, 20);
+        assert_eq!(acq2.reused, 0);
+        let div = acq2.divergence.expect("divergence");
+        assert_eq!(div.exact_lcp, 20);
+        assert_eq!(div.safe_resume_limit, 20);
+        assert_eq!(div.kind, DivergenceKind::SemanticMismatch);
+        assert_eq!(div.enclosing_turn, None);
+    }
 }

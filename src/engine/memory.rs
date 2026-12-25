@@ -732,6 +732,49 @@ impl IdleMemoryPool {
         self.borrowed_bytes.saturating_sub(allowed)
     }
 
+    /// Checks that growing active KV usage to `new_kv_active` fits within the
+    /// hard budget once borrowed memory is reclaimed (using checked arithmetic
+    /// to prevent overflow masking).
+    pub fn can_fit_kv(&self, new_kv_active: u64) -> anyhow::Result<()> {
+        let required = self
+            .fixed_resident_bytes
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(new_kv_active))
+            .and_then(|v| v.checked_add(self.vision_active_bytes))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!("KV footprint {new_kv_active} B overflows budget")
+            })?;
+        anyhow::ensure!(
+            required <= self.total_budget_bytes,
+            "KV footprint {new_kv_active} B exceeds total budget ({required} B > {} B)",
+            self.total_budget_bytes
+        );
+        Ok(())
+    }
+
+    /// Checks that activating a vision pass needing `new_vision_active` bytes
+    /// fits within the hard budget once borrowed memory is reclaimed.
+    pub fn can_fit_vision(&self, new_vision_active: u64) -> anyhow::Result<()> {
+        let required = self
+            .fixed_resident_bytes
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(self.kv_active_bytes))
+            .and_then(|v| v.checked_add(new_vision_active))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vision footprint {new_vision_active} B overflows budget"
+                )
+            })?;
+        anyhow::ensure!(
+            required <= self.total_budget_bytes,
+            "vision footprint {new_vision_active} B exceeds total budget ({required} B > {} B)",
+            self.total_budget_bytes
+        );
+        Ok(())
+    }
+
     /// Commits a new active KV footprint. Fails if borrowed memory has not been
     /// reclaimed first or if the new KV footprint exceeds the hard budget.
     pub fn set_kv_active(&mut self, new_kv_active: u64) -> anyhow::Result<()> {
@@ -742,15 +785,17 @@ impl IdleMemoryPool {
         );
         let required = self
             .fixed_resident_bytes
-            .saturating_add(self.base_slab_bytes)
-            .saturating_add(new_kv_active)
-            .saturating_add(self.vision_active_bytes)
-            .saturating_add(self.borrowed_bytes)
-            .saturating_add(self.safety_margin_bytes);
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(new_kv_active))
+            .and_then(|v| v.checked_add(self.vision_active_bytes))
+            .and_then(|v| v.checked_add(self.borrowed_bytes))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!("KV footprint {new_kv_active} B overflows budget")
+            })?;
         anyhow::ensure!(
             required <= self.total_budget_bytes,
-            "KV footprint {new_kv_active} B exceeds total budget ({} B > {} B)",
-            required,
+            "KV footprint {new_kv_active} B exceeds total budget ({required} B > {} B)",
             self.total_budget_bytes
         );
         self.kv_active_bytes = new_kv_active;
@@ -767,15 +812,19 @@ impl IdleMemoryPool {
         );
         let required = self
             .fixed_resident_bytes
-            .saturating_add(self.base_slab_bytes)
-            .saturating_add(self.kv_active_bytes)
-            .saturating_add(new_vision_active)
-            .saturating_add(self.borrowed_bytes)
-            .saturating_add(self.safety_margin_bytes);
+            .checked_add(self.base_slab_bytes)
+            .and_then(|v| v.checked_add(self.kv_active_bytes))
+            .and_then(|v| v.checked_add(new_vision_active))
+            .and_then(|v| v.checked_add(self.borrowed_bytes))
+            .and_then(|v| v.checked_add(self.safety_margin_bytes))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vision footprint {new_vision_active} B overflows budget"
+                )
+            })?;
         anyhow::ensure!(
             required <= self.total_budget_bytes,
-            "vision footprint {new_vision_active} B exceeds total budget ({} B > {} B)",
-            required,
+            "vision footprint {new_vision_active} B exceeds total budget ({required} B > {} B)",
             self.total_budget_bytes
         );
         self.vision_active_bytes = new_vision_active;

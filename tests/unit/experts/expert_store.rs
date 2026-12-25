@@ -544,3 +544,36 @@ fn slot_policy_dynamic_borrow_grow_assign_and_shrink_respects_base_floor_and_bus
     assert_eq!(rest.len(), 2);
     assert_eq!((p.n_slots(), p.borrowed_slots()), (6, 0));
 }
+
+#[test]
+fn grow_promote_shrink_preserves_base_pinned_capacity() {
+    let mut r = UsageRanking::uniform(4, 4);
+    for l in 0..4 {
+        for e in 0..4 {
+            r.counts[l][e] = (16 - (l * 4 + e)) as u64;
+        }
+    }
+    let mut policy = SlotPolicy::new(6, 4, 4, &r, 0.5).expect("policy");
+    let base_pinned = policy.pinned();
+    assert_eq!(base_pinned, 3);
+    let mut usage = LiveUsage::new(&r, 6, 2);
+
+    // Grow by 4 borrowed slots and place a very hot expert in borrowed slot 6.
+    policy.grow_borrowed(4, false).expect("grow");
+    usage.resize_slots(policy.n_slots());
+    policy.assign_borrowed(6, 3, 3, false).expect("assign borrowed");
+    for _ in 0..200 {
+        usage.record(3, 3, true);
+    }
+
+    // Promotion must never migrate a base pinned role into a borrowed slot.
+    let _ = usage.promote(&mut policy, 50_000);
+    assert!(!policy.is_pinned(6), "borrowed slot 6 must never take a base pinned role");
+    assert_eq!(policy.pinned(), base_pinned);
+
+    // Shrinking all borrowed slots must leave base pinned capacity intact.
+    policy.shrink_borrowed(4, None).expect("shrink");
+    usage.resize_slots(policy.n_slots());
+    assert_eq!(policy.n_slots(), 6);
+    assert_eq!(policy.pinned(), base_pinned);
+}

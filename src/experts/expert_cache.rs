@@ -148,7 +148,13 @@ impl ExpertBorrowManager {
             granted == need_bytes,
             "idle memory pool granted {granted} B for {add} slots needing {need_bytes} B"
         );
-        let added = policy.grow_borrowed(add, false)?;
+        let added = match policy.grow_borrowed(add, false) {
+            Ok(added) => added,
+            Err(err) => {
+                self.pool.return_borrowed(granted);
+                return Err(err);
+            }
+        };
         usage.resize_slots(policy.n_slots());
         debug_assert!(self.pool.invariant_holds());
         Ok(BorrowDelta {
@@ -204,6 +210,9 @@ impl ExpertBorrowManager {
         busy_from: Option<u64>,
         clear_table: impl FnMut(usize, usize),
     ) -> Result<BorrowDelta> {
+        // Validate hard budget before evicting any borrowed slots so an
+        // impossible KV request never destroys warm borrowed experts.
+        self.pool.can_fit_kv(new_kv_active)?;
         let need = self.pool.reclaim_needed_for_kv(new_kv_active);
         if need > 0 {
             let delta =
@@ -227,6 +236,9 @@ impl ExpertBorrowManager {
         busy_from: Option<u64>,
         clear_table: impl FnMut(usize, usize),
     ) -> Result<BorrowDelta> {
+        // Validate hard budget before evicting any borrowed slots so an
+        // impossible vision request leaves warm borrowed experts intact.
+        self.pool.can_fit_vision(new_vision_active)?;
         let need = self.pool.reclaim_needed_for_vision(new_vision_active);
         if need > 0 {
             let delta =

@@ -240,7 +240,7 @@ pub fn classify_prefix_divergence(
 ) -> PrefixDivergence {
     let exact_lcp = cached.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     let safe_resume_limit = exact_lcp.min(prompt.len().saturating_sub(1));
-    if exact_lcp == cached.len() && cached.len() < prompt.len() {
+    if exact_lcp == cached.len() && cached.len() <= prompt.len() {
         return PrefixDivergence {
             exact_lcp,
             kind: DivergenceKind::ExactPrefix,
@@ -253,7 +253,7 @@ pub fn classify_prefix_divergence(
     let last_turn = cached_turns.last().copied();
     let enclosing_turn = cached_turns.iter().copied().find(|t| {
         let slack_start = t.header_start.saturating_sub(RETOKENIZATION_BOUNDARY_SLACK);
-        if exact_lcp < slack_start || exact_lcp > t.turn_end {
+        if exact_lcp < slack_start || exact_lcp >= t.turn_end {
             return false;
         }
         // Never attribute a divergence inside a preceding user/system turn

@@ -832,10 +832,7 @@ fn spec_controller_seamless_context_copy_to_dflash2_handoff_without_wasted_verif
         commit1.push(1027);
         ctrl.ingest(&commit1);
         let tr1 = ctrl.observe_verify(120, s1, p1.len(), p1.len(), 10.0, false);
-        assert!(matches!(
-            tr1,
-            HandoffTransition::EnteredCopy | HandoffTransition::ContinuedCopy
-        ));
+        assert_eq!(tr1, HandoffTransition::EnteredCopy);
         assert!(ctrl.copy().in_verbatim_streak());
         assert_eq!(ctrl.next_verify_draft_budget(128, true), 0);
 
@@ -905,4 +902,19 @@ fn spec_controller_context_copy_does_not_corrupt_hybrid_drafter_or_mtp_alpha() {
     }
     assert_eq!(ctrl.active_neural_drafter(), Some(DrafterKind::DFlash2));
     assert!((ctrl.adaptive().mtp_alpha() - initial_mtp_alpha).abs() < 1e-12);
+}
+
+#[test]
+fn spec_controller_plain_policy_reports_plain_step_without_fabricating_drafter() {
+    let mut ctrl = SpecController::new(DraftPolicy::None, false, false, false, false);
+    assert_eq!(ctrl.active_neural_drafter(), None);
+    assert_eq!(
+        ctrl.plan_next_proposals(&[], false, 64, 0, true),
+        HandoffAction::PlainStep
+    );
+    assert_eq!(
+        ctrl.observe_verify(10, ProposalSource::None, 0, 0, 8.0, false),
+        HandoffTransition::PlainStep
+    );
+    assert_eq!(ctrl.active_source(), ProposalSource::None);
 }

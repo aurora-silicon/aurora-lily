@@ -1856,6 +1856,7 @@ pub enum HandoffTransition {
     ContinuedCopy,
     ExitedCopyToNeural(DrafterKind),
     SwitchedDrafter(DrafterKind),
+    PlainStep,
 }
 
 /// Model-agnostic speculative decoding controller unifying [`DraftPolicy`],
@@ -1867,6 +1868,10 @@ pub struct SpecController {
     copy: ContextCopy,
     hybrid: Option<HybridDrafter>,
     active_source: ProposalSource,
+    /// Proposal source of the most recently completed verify step, kept
+    /// separate from `active_source` (the planned next source) so copy entry
+    /// is detected accurately in [`Self::observe_verify`].
+    last_verified_source: ProposalSource,
 }
 
 impl SpecController {
@@ -1899,7 +1904,14 @@ impl SpecController {
                 ProposalSource::Neural(DrafterKind::DFlash2)
             }
         };
-        Self { policy, adaptive, copy, hybrid, active_source }
+        Self {
+            policy,
+            adaptive,
+            copy,
+            hybrid,
+            active_source,
+            last_verified_source: ProposalSource::None,
+        }
     }
 
     pub fn policy(&self) -> DraftPolicy {
@@ -1990,7 +2002,8 @@ impl SpecController {
         clamped: bool,
     ) -> HandoffTransition {
         let used_copy = source == ProposalSource::ContextCopy;
-        let was_copy = self.active_source == ProposalSource::ContextCopy;
+        let was_copy = self.last_verified_source == ProposalSource::ContextCopy;
+        self.last_verified_source = source;
         self.copy.note_outcome_clamped(
             used_copy,
             proposed,
@@ -2030,7 +2043,11 @@ impl SpecController {
                 HandoffTransition::ExitedCopyToNeural(d)
             } else {
                 self.active_source = ProposalSource::ContextCopy;
-                HandoffTransition::ContinuedCopy
+                if was_copy {
+                    HandoffTransition::ContinuedCopy
+                } else {
+                    HandoffTransition::EnteredCopy
+                }
             }
         } else if prev_drafter != now_drafter
             && let Some(d) = now_drafter
@@ -2042,7 +2059,7 @@ impl SpecController {
             HandoffTransition::StayedNeural(d)
         } else {
             self.active_source = ProposalSource::None;
-            HandoffTransition::StayedNeural(DrafterKind::Mtp)
+            HandoffTransition::PlainStep
         }
     }
 

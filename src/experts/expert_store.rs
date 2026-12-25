@@ -1044,10 +1044,13 @@ impl LiveUsage {
         tick: u64,
         pending: impl Fn(usize, usize) -> bool,
     ) -> usize {
-        let n_slots = policy.n_slots();
+        // Restrict promotion swaps to permanent base slots (`0..base_slots`) so
+        // base pinned roles never migrate into reclaimable borrowed slots and
+        // get permanently eroded when `shrink_borrowed` evicts them.
+        let base_slots = policy.base_slots();
         let mut pinned: Vec<(u64, u32)> = Vec::new();
         let mut cold: Vec<(u64, u32)> = Vec::new();
-        for slot in 0..n_slots as u32 {
+        for slot in 0..base_slots as u32 {
             let Some((l, e)) = policy.slice_in(slot) else { continue };
             let score = self.score(l, e);
             if policy.is_pinned(slot) {

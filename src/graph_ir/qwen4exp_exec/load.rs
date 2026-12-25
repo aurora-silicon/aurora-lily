@@ -2998,7 +2998,7 @@ impl Qwen4ExpGraphExec {
             Some(df_dir) => Some(DFlash2Config::from_dir(df_dir, &cfg)?.sliding_window),
             None => None,
         };
-        let dir_context_cap = max_seq
+        let context_cap = max_seq
             .max(1)
             .min(cfg.max_position_embeddings)
             .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
@@ -3008,7 +3008,7 @@ impl Qwen4ExpGraphExec {
             dflash2_dir.is_some(),
             effective_limit.is_some(),
             dflash2_window,
-            dir_context_cap,
+            context_cap,
             dflash2_hybrid_env(),
             crate::spec::control::dflash2_hybrid_forced_env(),
         );
@@ -3393,10 +3393,6 @@ impl Qwen4ExpGraphExec {
         };
 
         let prefill_chunk = configured_prefill_chunk();
-        let context_cap = max_seq
-            .max(1)
-            .min(cfg.max_position_embeddings)
-            .min(MAX_SEQ.saturating_sub(LOOKAHEAD));
 
         let hasher = match &cfg.ple {
             Some(p) => Some(NgramHasher::new(

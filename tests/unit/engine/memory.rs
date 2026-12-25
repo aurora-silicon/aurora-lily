@@ -145,4 +145,10 @@ fn idle_memory_pool_borrows_and_enforces_pre_reclaim_before_kv_or_vision_growth(
     // Releasing vision immediately restores 1024 MiB to borrowable headroom.
     pool.set_vision_active(0).expect("vision release");
     assert_eq!(pool.available_to_borrow(), 1024 * MIB);
+
+    // Checked arithmetic must reject overflowing KV / vision requests cleanly.
+    assert!(pool.can_fit_kv(u64::MAX).is_err());
+    assert!(pool.can_fit_vision(u64::MAX).is_err());
+    assert!(pool.set_kv_active(u64::MAX).is_err());
+    assert!(pool.set_vision_active(u64::MAX).is_err());
 }

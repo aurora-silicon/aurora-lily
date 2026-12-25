@@ -101,8 +101,8 @@ use serde::{Deserialize, Serialize};
 
 use super::disk::{self, DiskStore, NewEntry, PREFIX_BLOCK_TOKENS, Reserved};
 use super::transcript::{
-    PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder, TurnMarkers,
-    classify_prefix_divergence,
+    DivergenceKind, PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder,
+    TurnMarkers, classify_prefix_divergence,
 };
 use crate::engine::{
     DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout,
@@ -1316,10 +1316,16 @@ impl<M: LanguageModel> SessionStore<M> {
                 })
                 .map(|(toks, _)| toks)?;
             let mut div = classify_prefix_divergence(best_tokens, prompt, m, decode);
-            // Images can cap the shared prefix earlier than raw tokens.
+            // Images can cap the shared prefix earlier than raw tokens; when
+            // that happens before `cap`, the divergence is an image mismatch
+            // rather than a text/assistant-turn drift.
             if div.exact_lcp > agreement {
                 div.exact_lcp = agreement;
                 div.safe_resume_limit = agreement.min(cap);
+                if agreement < cap {
+                    div.kind = DivergenceKind::SemanticMismatch;
+                    div.enclosing_turn = None;
+                }
             }
             Some(div)
         });
