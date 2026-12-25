@@ -1700,6 +1700,23 @@ impl Speculation for GraphModel {
             mismatch: "graph_ir backend/state/scratch mismatch during finish_speculation"
         )
     }
+
+    fn flush_deferred_gdn(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GraphState,
+        scratch: &mut GraphScratch,
+    ) -> Result<()> {
+        if let (
+            GraphBackend::Qwen4Exp(exec),
+            GraphStateInner::Qwen4Exp(st),
+            GraphScratchInner::Qwen4Exp(b),
+        ) = (&self.backend, &mut state.inner, &mut scratch.inner)
+        {
+            exec.flush_deferred_gdn(ctx, st, b)?;
+        }
+        Ok(())
+    }
 }
 
 impl GraphModel {
