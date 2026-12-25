@@ -17,6 +17,8 @@
 //! value is kept as a string or parsed as JSON (numbers, booleans, objects,
 //! arrays), the way the reference parser in Qwen's own server does.
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Map, Value};
 
@@ -24,8 +26,138 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone)]
 pub struct ToolSchema {
     pub name: String,
-    /// `parameters.properties`, if the schema has any.
-    pub properties: Map<String, Value>,
+    /// How to read each of `parameters.properties`, if the schema has any.
+    pub properties: HashMap<String, ParamKind>,
+}
+
+/// How the text a model wrote for a parameter is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    /// A string, whatever it looks like.
+    Text,
+    /// A string, or `null` where the text is exactly that (Pydantic's
+    /// `Optional[str]`).
+    NullableText,
+    /// JSON, or a string where it does not parse (`Union[int, str]`).
+    JsonOrText,
+    /// JSON.
+    Json,
+}
+
+impl ParamKind {
+    /// The kind of a parameter with `schema`, whose `$ref`s point into
+    /// `root` (the tool's `parameters`).
+    fn of(schema: &Value, root: &Value) -> Self {
+        let mut admits = Admits::default();
+        let schema = admits.follow(schema, root);
+        match schema.get("type") {
+            Some(Value::String(t)) if t == "string" => return Self::Text,
+            Some(Value::String(_)) => return Self::Json,
+            Some(Value::Array(ts)) => {
+                // Nullable strings are common: ["string", "null"].
+                let text = ts.iter().any(|t| t == "string") && ts.len() <= 2;
+                return if text { Self::Text } else { Self::Json };
+            }
+            // No type: an enum is mostly one of strings.
+            _ if schema.get("enum").is_some() => return Self::Text,
+            _ => {}
+        }
+        admits.add(schema, root);
+        match (admits.string, admits.other, admits.null) {
+            (true, true, _) => Self::JsonOrText,
+            (true, false, true) => Self::NullableText,
+            (false, true, _) | (false, false, true) => Self::Json,
+            // A string, or nothing says: text is the safe read.
+            (true, false, false) | (false, false, false) => Self::Text,
+        }
+    }
+
+    /// The value the model wrote as `text`; an error where the schema takes
+    /// no string and `text` is not JSON.
+    fn read(self, text: &str) -> serde_json::Result<Value> {
+        let string = || Value::String(text.to_string());
+        match self {
+            Self::NullableText if text.trim() == "null" => Ok(Value::Null),
+            Self::Text | Self::NullableText => Ok(string()),
+            Self::JsonOrText => {
+                Ok(serde_json::from_str(text).unwrap_or_else(|_| string()))
+            }
+            Self::Json => serde_json::from_str(text),
+        }
+    }
+}
+
+/// The JSON types a schema without a `type` admits through its branches.
+#[derive(Default)]
+struct Admits<'a> {
+    string: bool,
+    null: bool,
+    other: bool,
+    /// The references followed, each once: a definition may name itself.
+    seen: Vec<&'a str>,
+}
+
+impl<'a> Admits<'a> {
+    /// The schema `schema` refers to, or itself. A reference that leads
+    /// nowhere, or was followed already, stays.
+    fn follow(&mut self, mut schema: &'a Value, root: &'a Value) -> &'a Value {
+        while let Some(name) = schema.get("$ref").and_then(Value::as_str)
+            && !self.seen.contains(&name)
+            && let Some(target) = name.strip_prefix('#').and_then(|p| root.pointer(p))
+        {
+            self.seen.push(name);
+            schema = target;
+        }
+        schema
+    }
+
+    fn add_type(&mut self, name: &str) {
+        match name {
+            "string" => self.string = true,
+            "null" => self.null = true,
+            _ => self.other = true,
+        }
+    }
+
+    /// Adds what `schema` admits; false where it names no type at all.
+    fn add(&mut self, schema: &'a Value, root: &'a Value) -> bool {
+        let schema = self.follow(schema, root);
+        match schema.get("type") {
+            Some(Value::String(t)) => {
+                self.add_type(t);
+                return true;
+            }
+            Some(Value::Array(ts)) => {
+                ts.iter().filter_map(Value::as_str).for_each(|t| self.add_type(t));
+                return true;
+            }
+            _ => {}
+        }
+        let mut named = false;
+        // Enums and constants may give their values without a type.
+        let values = schema.get("enum").and_then(Value::as_array);
+        for value in values.into_iter().flatten().chain(schema.get("const")) {
+            self.add_type(match value {
+                Value::String(_) => "string",
+                Value::Null => "null",
+                _ => "other",
+            });
+            named = true;
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            let branches = schema.get(key).and_then(Value::as_array);
+            for branch in branches.into_iter().flatten() {
+                if self.add(branch, root) {
+                    named = true;
+                } else if key != "allOf" {
+                    // An alternative without a type takes anything; a part
+                    // of `allOf` without one only narrows the others.
+                    (self.string, self.other, named) = (true, true, true);
+                }
+            }
+        }
+        named
+    }
 }
 
 impl ToolSchema {
@@ -43,31 +175,22 @@ impl ToolSchema {
                     .and_then(Value::as_str)
                     .context("each tool function needs a `name`")?
                     .to_string();
-                let properties = function
-                    .get("parameters")
-                    .and_then(|p| p.get("properties"))
+                let root = function.get("parameters").unwrap_or(&Value::Null);
+                let properties = root
+                    .get("properties")
                     .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, schema)| (key.clone(), ParamKind::of(schema, root)))
+                    .collect();
                 Ok(Self { name, properties })
             })
             .collect()
     }
 
-    fn param_is_string(&self, key: &str) -> bool {
-        let Some(schema) = self.properties.get(key) else {
-            // Unknown parameter: keep the text.
-            return true;
-        };
-        match schema.get("type") {
-            Some(Value::String(t)) => t == "string",
-            Some(Value::Array(ts)) => {
-                // Nullable strings are common: ["string", "null"].
-                ts.iter().any(|t| t == "string") && ts.len() <= 2
-            }
-            // No type: enum-of-strings or anything else; text is the safe read.
-            _ => schema.get("enum").is_some() || schema.get("anyOf").is_none(),
-        }
+    /// How to read parameter `key`; an unknown one keeps its text.
+    fn param_kind(&self, key: &str) -> ParamKind {
+        self.properties.get(key).copied().unwrap_or(ParamKind::Text)
     }
 }
 
@@ -245,12 +368,9 @@ pub fn parse_tool_call(block: &str, tools: &[ToolSchema]) -> Result<ParsedToolCa
         // The template writes one newline around the value; strip exactly that.
         let value = raw.strip_prefix('\n').unwrap_or(raw);
         let value = value.strip_suffix('\n').unwrap_or(value);
-        let typed = match schema {
-            Some(s) if s.param_is_string(key) => Value::String(value.to_string()),
-            Some(_) => serde_json::from_str(value)
-                .unwrap_or_else(|_| Value::String(value.to_string())),
-            None => Value::String(value.to_string()),
-        };
+        let typed = schema
+            .and_then(|s| s.param_kind(key).read(value).ok())
+            .unwrap_or_else(|| Value::String(value.to_string()));
         arguments.insert(key.trim().to_string(), typed);
         cursor = &after[end + "</parameter>".len()..];
     }
@@ -402,7 +522,7 @@ pub fn parse_gemma_tool_call(
     if let Some(schema) = tools.iter().find(|t| t.name == name) {
         for (key, value) in arguments.iter_mut() {
             if let Value::String(text) = value
-                && !schema.param_is_string(key)
+                && schema.param_kind(key) == ParamKind::Json
                 && let Ok(v) = serde_json::from_str::<Value>(text)
             {
                 *value = v;
@@ -446,12 +566,9 @@ pub fn parse_glm_tool_call(
         let (value, rest) =
             rest.split_once("</arg_value>").context("unterminated <arg_value>")?;
         let key = key.trim();
-        let typed = match schema {
-            Some(s) if s.param_is_string(key) => Value::String(value.to_string()),
-            Some(_) => serde_json::from_str(value)
-                .unwrap_or_else(|_| Value::String(value.to_string())),
-            None => Value::String(value.to_string()),
-        };
+        let typed = schema
+            .and_then(|s| s.param_kind(key).read(value).ok())
+            .unwrap_or_else(|| Value::String(value.to_string()));
         arguments.insert(key.to_string(), typed);
         cursor = rest;
     }
@@ -525,11 +642,7 @@ fn parse_atem(block: &str, tools: &[ToolSchema]) -> Result<ParsedToolCall> {
             .split_once("</atem:parameter>")
             .context("unfinished ATEM parameter")?;
         let key = attr(key);
-        let value = if schema.param_is_string(&key) {
-            Value::String(value.into())
-        } else {
-            serde_json::from_str(value)?
-        };
+        let value = schema.param_kind(&key).read(value)?;
         ensure!(args.insert(key, value).is_none(), "duplicate ATEM parameter");
         rest = tail.trim_start();
     }
@@ -576,12 +689,12 @@ pub fn parse_dsml_tool_calls(
             };
             let (value, p) =
                 p.split_once(PARAM_END).context("unterminated DSML parameter")?;
-            let typed = if is_string || schema.is_some_and(|s| s.param_is_string(key)) {
-                Value::String(value.to_string())
-            } else {
-                serde_json::from_str(value)
-                    .unwrap_or_else(|_| Value::String(value.to_string()))
-            };
+            let typed = match schema {
+                _ if is_string => None,
+                Some(s) => s.param_kind(key).read(value).ok(),
+                None => serde_json::from_str(value).ok(),
+            }
+            .unwrap_or_else(|| Value::String(value.to_string()));
             arguments.insert(key.to_string(), typed);
             params = p.trim_start();
         }

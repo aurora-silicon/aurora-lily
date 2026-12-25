@@ -325,3 +325,113 @@ fn malformed_gemma_calls_are_errors_promptly() {
         }
     }
 }
+
+/// The schema Pydantic (and so FastMCP) writes for
+/// `f(note: str | None, count: int | None, id: int | str, opts: Opts, ...)`.
+fn pydantic_schemas() -> Vec<ToolSchema> {
+    ToolSchema::from_request(&[serde_json::json!({"type": "function", "function": {
+        "name": "f",
+        "parameters": {
+            "type": "object",
+            "$defs": {
+                "Opts": {"type": "object", "properties": {"deep": {"type": "boolean"}}},
+                "Color": {"type": "string", "enum": ["red", "7"]},
+                "Loop": {"$ref": "#/$defs/Loop"}
+            },
+            "properties": {
+                "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+                "count": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "id": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+                "opts": {"$ref": "#/$defs/Opts"},
+                "wrapped": {"allOf": [{"$ref": "#/$defs/Opts"}], "description": "d"},
+                "color": {"$ref": "#/$defs/Color"},
+                "maybe_color": {"anyOf": [{"$ref": "#/$defs/Color"}, {"type": "null"}]},
+                "one": {"oneOf": [{"type": "integer"}, {"type": "boolean"}]},
+                "any": {"anyOf": [{}, {"type": "null"}]},
+                "shape": {"anyOf": [{"properties": {}}, {"type": "string"}]},
+                "bounded": {"allOf": [{"type": "string"}, {"maxLength": 3}]},
+                "loop": {"$ref": "#/$defs/Loop"},
+                "lost": {"$ref": "#/$defs/Missing"}
+            }
+        }
+    }})])
+    .expect("schemas")
+}
+
+/// `(parameter, text the model wrote, the argument the client must get)`.
+fn pydantic_values() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        ("note", "123", "123".into()),
+        ("note", "true", "true".into()),
+        ("note", "[draft]", "[draft]".into()),
+        ("note", "/src/main.rs", "/src/main.rs".into()),
+        ("note", "null", Value::Null),
+        ("count", "5", 5.into()),
+        ("count", "null", Value::Null),
+        ("id", "5", 5.into()),
+        ("id", "a5", "a5".into()),
+        ("opts", r#"{"deep": true}"#, serde_json::json!({"deep": true})),
+        ("wrapped", r#"{"deep": true}"#, serde_json::json!({"deep": true})),
+        ("color", "7", "7".into()),
+        ("maybe_color", "7", "7".into()),
+        ("one", "3", 3.into()),
+        ("any", "3", 3.into()),
+        ("any", "a b", "a b".into()),
+        ("shape", r#"{"a": 1}"#, serde_json::json!({"a": 1})),
+        ("bounded", "5", "5".into()),
+        ("loop", "3", "3".into()),
+        ("lost", "3", "3".into()),
+    ]
+}
+
+#[test]
+fn optional_strings_and_references_keep_the_type_of_the_schema() {
+    let tools = pydantic_schemas();
+    for (key, text, want) in pydantic_values() {
+        for (grammar, block) in [
+            (
+                ToolGrammar::Qwen,
+                format!(
+                    "<function=f>\n<parameter={key}>\n{text}\n</parameter>\n</function>"
+                ),
+            ),
+            (
+                ToolGrammar::Glm,
+                format!("f<arg_key>{key}</arg_key><arg_value>{text}</arg_value>"),
+            ),
+            (
+                ToolGrammar::Glimmer,
+                format!(
+                    "<atem:invoke name=\"f\"><atem:parameter name=\"{key}\">{text}\
+                     </atem:parameter></atem:invoke>"
+                ),
+            ),
+            (
+                ToolGrammar::Dsml,
+                format!(
+                    "<｜DSML｜invoke name=\"f\"><｜DSML｜parameter name=\"{key}\" \
+                     string=\"false\">{text}</｜DSML｜parameter></｜DSML｜invoke>"
+                ),
+            ),
+        ] {
+            let call = parse_tool_call_as(grammar, &block, &tools)
+                .unwrap_or_else(|e| panic!("{grammar:?} {key}={text}: {e:#}"));
+            let args: Value = serde_json::from_str(&call.arguments).unwrap();
+            assert_eq!(args[key], want, "{grammar:?} {key}={text}");
+        }
+    }
+}
+
+#[test]
+fn a_string_gemma_quotes_stays_one_where_the_schema_takes_strings() {
+    let call = parse_gemma_tool_call(
+        r#"call:f{note:<|"|>123<|"|>,id:<|"|>5<|"|>,count:<|"|>5<|"|>,maybe_color:null}"#,
+        &pydantic_schemas(),
+    )
+    .expect("parse");
+    let args: Value = serde_json::from_str(&call.arguments).unwrap();
+    assert_eq!(
+        args,
+        serde_json::json!({"note": "123", "id": "5", "count": 5, "maybe_color": null})
+    );
+}
