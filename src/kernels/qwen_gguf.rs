@@ -530,6 +530,19 @@ fn q4k_gemv_mode() -> Q4kGemvMode {
     })
 }
 
+fn q4k_r2_sg(is_m5_ultra: bool) -> usize {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        match std::env::var("LILY_QG_Q4K_SG").ok().as_deref() {
+            Some("2") => Some(2),
+            Some("4") => Some(4),
+            Some("8") => Some(8),
+            _ => None,
+        }
+    });
+    ov.unwrap_or(if is_m5_ultra { 4 } else { 2 })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Q8GemvR {
     R1,
@@ -547,6 +560,7 @@ fn q8_gemv_r() -> Q8GemvR {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn g16_gemv_name(
     ty: GgmlType,
     k: usize,
@@ -555,6 +569,7 @@ fn g16_gemv_name(
     w_aligned4: bool,
     shader_int8: bool,
     matrix_units: bool,
+    is_m5_ultra: bool,
 ) -> Option<(&'static str, usize, usize)> {
     macro_rules! rows8 {
         ($t:literal) => {
@@ -609,7 +624,14 @@ fn g16_gemv_name(
     let (t, rows_per_tg, tg_threads) = match ty {
         GgmlType::Q4K if k.is_multiple_of(256) && matrix_units => match q4k_gemv_mode()
         {
-            Q4kGemvMode::K4I8R2 if shader_int8 => (15, 4, 64),
+            Q4kGemvMode::K4I8R2 if shader_int8 => {
+                let sg = if m >= 2 && total_rows >= 256 {
+                    q4k_r2_sg(is_m5_ultra)
+                } else {
+                    2
+                };
+                (15, 2 * sg, 32 * sg)
+            }
             _ => {
                 if m <= 4 {
                     (11, 8, 32)
@@ -758,6 +780,7 @@ fn gemv_supports_g16_wide(
             false,
             ctx.shader_int8(),
             ctx.matrix_units(),
+            ctx.is_m5_ultra(),
         )
         .is_some()
 }
@@ -1003,6 +1026,7 @@ pub fn gemv_sets_groups_x(
                 w_aligned4,
                 ctx.shader_int8(),
                 ctx.matrix_units(),
+                ctx.is_m5_ultra(),
             )
         }
     } else {
@@ -1442,6 +1466,7 @@ fn gemv_sets_inner(
                                 other_w_aligned4,
                                 ctx.shader_int8(),
                                 ctx.matrix_units(),
+                                ctx.is_m5_ultra(),
                             )
                             .is_some()
                     });
@@ -1549,6 +1574,7 @@ fn gemv_sets_inner(
                 w_aligned4,
                 ctx.shader_int8(),
                 ctx.matrix_units(),
+                ctx.is_m5_ultra(),
             )
         }
     } else {

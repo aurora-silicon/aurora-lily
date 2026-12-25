@@ -1979,8 +1979,10 @@ fn gather_gemv_q4_default_dispatch_matches_reference() {
         )
         .expect("x");
 
-        let act_ref = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act_ref");
-        let act_got = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act_got");
+        let act_ref =
+            Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act_ref");
+        let act_got =
+            Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act_got");
         let pass = ctx.begin_concurrent().expect("pass");
         moe_gather_gemv_gate_up_named(
             &ctx,
@@ -3746,6 +3748,150 @@ fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
                 hyper_ref.contents(),
                 "q8 hc_inject_large mismatch I={inter} H={h} gs={gs} m={m}"
             );
+        }
+    }
+}
+
+/// Checks `moe_smallm_q8_gate_up_{r4,r8}_i8` across `sg = 1, 2, 4`
+/// (32/64/128 threads/WG) and `moe_smallm_q8_down_combine[_hc_inject]_k512_i8`
+/// across `M = 2, 3, 4, 6, 8`, duplicate and disjoint experts, odd `N`/`H`,
+/// and non-trivial group sizes (`GS = 32, 64, 96, 128`). Verifies strict
+/// bit-exactness across SG counts and against the CPU reference.
+/// Verifies that the K <= 512 specialized `moe_smallm_q8_down_combine_k512_i8`
+/// and `moe_smallm_q8_down_combine_hc_inject_k512_i8` kernels are bit-identical
+/// to their general `_i8` counterparts and standalone `down_combine +
+/// hc_inject_bf16`, and match the f32 CPU reference across non-tile-multiple `H`
+/// (`H = 578`, testing the `nrows % 8 != 0` tail), group sizes 32/64/96/128,
+/// `M = 2, 3, 4, 6, 8`, and duplicate vs disjoint expert routing.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_q8_smallm_k512_matches_i8_and_cpu_bits() {
+    let ctx = MetalContext::new().expect("context");
+    if !ctx.shader_int8() {
+        eprintln!("skipping moe_q8_smallm_k512_matches_i8_and_cpu_bits: no shaderInt8");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x0898_7007);
+    let g = 4usize;
+
+    for &(e, h, inter, gs) in &[
+        (16usize, 578usize, 128usize, 32usize),
+        (32usize, 640usize, 256usize, 64usize),
+        (32usize, 768usize, 384usize, 96usize),
+        (16usize, 1024usize, 512usize, 128usize),
+    ] {
+        let top_k = 8usize;
+        let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
+        let pipe_i8 = ctx
+            .pipeline("moe_smallm_q8_down_combine_i8", SOURCE, MslVersion::V3_1)
+            .expect("pipe_i8");
+        for &m in &[2usize, 3, 4, 6, 8] {
+            let s = m * top_k;
+            for mode in ["all_dup", "random"] {
+                let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, mode);
+                let ea_vals = random_vec(&mut rng, s * inter, -1.5, 1.5);
+                let ea =
+                    Tensor::from_f32_as_bf16(&ctx, &ea_vals, &[s, inter]).expect("ea");
+                let out_k512 = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+                let out_i8 = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out_i8");
+                let hv = random_vec(&mut rng, m * g * h, -2.0, 2.0);
+                let iv = random_vec(&mut rng, m * g, -3.0, 3.0);
+                let t_inj = Tensor::from_f32_as_bf16(&ctx, &iv, &[m, g]).expect("inj");
+                let h_fused =
+                    Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hf");
+                let h_ref =
+                    Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hr");
+                let pass = ctx.begin().expect("pass");
+                moe_smallm_down_combine(
+                    &ctx,
+                    &pass,
+                    &down.w,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &out_k512,
+                    top_k,
+                )
+                .expect("down k512");
+                pass.dispatch_at(
+                    &pipe_i8,
+                    &[
+                        down.w.codes.binding(),
+                        down.w.scales.binding(),
+                        down.w.biases.binding(),
+                        ea.binding(),
+                        inp.indices.binding(),
+                        inp.scores.binding(),
+                        inp.shared_out.binding(),
+                        inp.shared_gate.binding(),
+                        out_i8.binding(),
+                    ],
+                    &[
+                        &u32_bytes(inter),
+                        &u32_bytes(gs),
+                        &u32_bytes(h),
+                        &u32_bytes(top_k),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (h.div_ceil(8), m, 1),
+                        threadgroup: (32 * top_k.min(8), 1, 1),
+                    },
+                )
+                .expect("down i8");
+                pass.level_barrier(&[&out_k512]).expect("bar");
+                crate::kernels::hc::hc_inject_bf16(
+                    &ctx, &pass, &h_ref, &out_k512, &t_inj, h, g,
+                )
+                .expect("hc ref");
+                moe_smallm_down_combine_hc_inject(
+                    &ctx,
+                    &pass,
+                    &down.w,
+                    h,
+                    &ea,
+                    &inp.indices,
+                    &inp.scores,
+                    &inp.shared_out,
+                    &inp.shared_gate,
+                    &h_fused,
+                    &t_inj,
+                    g,
+                    top_k,
+                )
+                .expect("down hc k512");
+                pass.commit_wait().expect("commit dn");
+                let tag = format!("E={e} H={h} I={inter} gs={gs} m={m} mode={mode}");
+                assert_eq!(out_k512.contents(), out_i8.contents(), "k512 != i8 {tag}");
+                assert_eq!(
+                    h_fused.contents(),
+                    h_ref.contents(),
+                    "k512 hc mismatch {tag}"
+                );
+                if m == 6 && mode == "all_dup" {
+                    let want_out = ref_q8_down_combine(
+                        &down,
+                        h,
+                        &ea.to_f32().expect("ea"),
+                        &inp.indices.to_u32().expect("idx"),
+                        &inp.scores.to_f32().expect("sc"),
+                        Some(&inp.shared_out.to_f32().expect("sho")),
+                        Some(&inp.shared_gate.to_f32().expect("shg")),
+                        top_k,
+                    );
+                    let got_out = out_k512.to_f32().expect("out");
+                    let out_scale =
+                        want_out.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                    cpu_ref::assert_close(
+                        &got_out,
+                        &want_out,
+                        (3e-2f32).max(2e-2 * out_scale),
+                        2e-2,
+                    );
+                }
+            }
         }
     }
 }

@@ -814,6 +814,15 @@ impl Qwen4ExpGraphExec {
             }
             if !self.hc_unfused
                 && let Ok(aw) = w.affine()
+                && skinny::gemm_skinny_cmat_hc_inject_supported(ctx, aw, x, m, hc.g)
+            {
+                skinny::gemm_skinny_cmat_hc_inject(
+                    ctx, pass, x, aw, hc.hyper, hc.inj, m, hc.g,
+                )?;
+                return Ok(true);
+            }
+            if !self.hc_unfused
+                && let Ok(aw) = w.affine()
                 && skinny::gemm_skinny_quant_hc_inject_supported(aw, x, m, hc.g)
             {
                 skinny::gemm_skinny_quant_hc_inject(

@@ -8563,6 +8563,7 @@ fn qg_cmat_bf16_timing() {
                     true,
                     ctx.shader_int8(),
                     ctx.matrix_units(),
+                    ctx.is_m5_ultra(),
                 )
                 .unwrap();
                 let g16_pipe =
@@ -9160,6 +9161,7 @@ fn qg_cmat_q8_0_timing() {
                     true,
                     ctx.shader_int8(),
                     ctx.matrix_units(),
+                    ctx.is_m5_ultra(),
                 )
                 .unwrap();
                 let g16_pipe =
@@ -10977,6 +10979,18 @@ fn g16_gemv_q4_k_k4_i8_matches_cpu_and_invariant_m1_to_m8() {
             dispatch_k4_i8(name, rpt, tg, &tx, &[(&w0, &y_single)], cols);
             let got_single = y_single.to_f32().unwrap();
             assert_close(&got_single, &e0, 1e-4, 1e-4);
+
+            if m >= 2 {
+                for sg in [4usize, 8] {
+                    let y_sg = Tensor::zeros(&ctx, &[m * ns[0]], DType::F32).unwrap();
+                    dispatch_k4_i8(name, 2 * sg, 32 * sg, &tx, &[(&w0, &y_sg)], cols);
+                    assert_eq!(
+                        y_sg.raw_bytes(),
+                        y_single.raw_bytes(),
+                        "{name} sg={sg} K={cols} m={m} differs from sg=2"
+                    );
+                }
+            }
 
             let bits: Vec<u32> =
                 got_single[..ns[0]].iter().map(|v| v.to_bits()).collect();

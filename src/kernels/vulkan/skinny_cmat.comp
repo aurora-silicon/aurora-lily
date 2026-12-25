@@ -1,6 +1,7 @@
 #version 460
 // NAX cooperative-matrix small-M GEMM kernels (m = 1..=16) for MLX affine
-// Q8 and Q4 weights with BF16 activations and BF16 or F32 output.
+// Q8 and Q4 weights with BF16 activations and BF16, F32, or fused HC-inject
+// output, in single-weight and up-to-4 multi-weight (`_sets_`) forms.
 //
 // Activations A [M, K] are already BF16, and every unsigned affine code
 // (0..=255 for Q8, 0..=15 for Q4) is 100% exact in bfloat16_t (1 implicit +
@@ -11,33 +12,22 @@
 // ops (^ 1, ^ 8), and folds scale/bias once per group:
 //   acc = fma(scale, blk, fma(bias, sum_x, acc))
 //
-// Load scheduling stays within AGX3's 9-load flight queue:
-// - GS >= 64 (GS % 64 == 0): K64 permutation (4 MMAs per 64-element chunk),
-//   sharing 1 u32 (Q4) or 1 uvec2 (Q8) weight load per column and 4 uvec4 A
-//   loads per row across all 4 MMAs (Batch 1: 4 W + 4 A_r0 = 8 loads;
-//   Batch 2: 4 A_r1 loads when r0 != r1; Batch 3: 4 scale + 4 bias = 8 loads).
-// - GS == 32: K32 permutation (2 MMAs per 32-element group), 1 u16 (Q4) or
-//   1 u32 (Q8) weight load per column and 2 uvec4 A loads per row.
-// - GS == 16: K-order 16-element group, 1 u8 (Q4) or 1 u16 (Q8) weight load
-//   per column and 1 uvec4 A load per row.
+// Variants (16 output rows per WG, SK=4 -> 128 threads/WG, SK=8 -> 256):
+//   - gemm_skinny_q{8,4}_{bf16,f32}_cmat_sk{4,8}
+//   - gemm_skinny_q{8,4}_hc_inject_cmat_sk{4,8}
+//   - gemm_skinny_q{8,4}_cmat_sets_sk{4,8}
 //
-// Bit-exactness:
-// - Every valid output row computes the exact same instruction sequence and
-//   fixed pairwise Split-K reduction tree over cmat_red[SK][16][16], making
-//   outputs strictly bit-identical across m = 1..=16 and between fused stacks
-//   and individual slices (host selects sk4 vs sk8 strictly from (K, GS, bits),
-//   never from N).
-//
-// Kernels (16 output rows/WG; SK=4 -> 128 threads/WG, SK=8 -> 256 threads/WG):
-//   - gemm_skinny_q8_bf16_cmat_sk4 / _sk8
-//   - gemm_skinny_q8_f32_cmat_sk4  / _sk8
-//   - gemm_skinny_q4_bf16_cmat_sk4 / _sk8
-//   - gemm_skinny_q4_f32_cmat_sk4  / _sk8
-//
-// Buffers: 0 codes (U32, byte offset % 4 == 0), 1 scales (BF16), 2 biases (BF16),
-//          3 A (BF16, byte offset % 4 == 0), 4 C (BF16 or F32).
-// Params:  5 K, 6 N, 7 GS (power of 2, >= 16, K % GS == 0), 8 M (1..=16).
-// Grid:    (ceil(N / 16), 1, 1), 32 * SK threads.
+// Single-weight buffers:
+//   0 codes (U32, byte offset % 4 == 0), 1 scales (BF16), 2 biases (BF16),
+//   3 A (BF16, byte offset % 4 == 0), 4 C (BF16 or F32) [or 4 hyper, 5 inj].
+// Single-weight params (from P = 5, or 6 for hc_inject):
+//   P K, P+1 N, P+2 GS (power of 2 >= 16, K % GS == 0), P+3 M (1..=16)
+//   [, P+4 G, P+5 inv_g for hc_inject].
+// Multi-set (`_sets_`) buffers:
+//   0 A, 1..4 (codes0, scales0, biases0, C0), 5..8 (set 1),
+//   9..12 (set 2), 13..16 (set 3).
+// Multi-set params:
+//   17 K, 18 GS, 19 M, 20..23 N0..N3 (0 = unused), 24 f32_mask.
 #include "common.glsl"
 #include "matmul.glsl"
 
@@ -72,6 +62,38 @@ layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Cma
 #define CMAT_BITS 4
 #define CMAT_SK 8
 #define CMAT_F32
+#elif defined(KERNEL_gemm_skinny_q8_hc_inject_cmat_sk4)
+#define CMAT_BITS 8
+#define CMAT_SK 4
+#define CMAT_HC_INJECT
+#elif defined(KERNEL_gemm_skinny_q8_hc_inject_cmat_sk8)
+#define CMAT_BITS 8
+#define CMAT_SK 8
+#define CMAT_HC_INJECT
+#elif defined(KERNEL_gemm_skinny_q4_hc_inject_cmat_sk4)
+#define CMAT_BITS 4
+#define CMAT_SK 4
+#define CMAT_HC_INJECT
+#elif defined(KERNEL_gemm_skinny_q4_hc_inject_cmat_sk8)
+#define CMAT_BITS 4
+#define CMAT_SK 8
+#define CMAT_HC_INJECT
+#elif defined(KERNEL_gemm_skinny_q8_cmat_sets_sk4)
+#define CMAT_BITS 8
+#define CMAT_SK 4
+#define CMAT_SETS
+#elif defined(KERNEL_gemm_skinny_q8_cmat_sets_sk8)
+#define CMAT_BITS 8
+#define CMAT_SK 8
+#define CMAT_SETS
+#elif defined(KERNEL_gemm_skinny_q4_cmat_sets_sk4)
+#define CMAT_BITS 4
+#define CMAT_SK 4
+#define CMAT_SETS
+#elif defined(KERNEL_gemm_skinny_q4_cmat_sets_sk8)
+#define CMAT_BITS 4
+#define CMAT_SK 8
+#define CMAT_SETS
 #endif
 
 #ifdef CMAT_SK
@@ -152,21 +174,78 @@ void cmat_fold_group(inout MatC acc, MatC blk, float sc[4], float bi[4], float s
     }
 }
 
+#ifdef CMAT_HC_INJECT
+void cmat_hc_inject_store(
+    uint64_t hyper_addr,
+    uint64_t inj_addr,
+    uint row,
+    uint col,
+    uint N,
+    uint G,
+    float inv_g,
+    float sum
+) {
+    const float bv = float(bfloat16_t(sum));
+    BF16RO inj = BF16RO(inj_addr + uint64_t(2) * uint64_t(row) * uint64_t(G));
+    for (uint g = 0u; g < G; ++g) {
+        const float logit = float(inj.v[g]) * inv_g;
+        const float w_inj = 2.0 / (1.0 + exp(-logit));
+        const uint64_t hp = hyper_addr
+            + uint64_t(2) * ((uint64_t(row) * uint64_t(G) + uint64_t(g)) * uint64_t(N) + uint64_t(col));
+        BF16(hp).v[0] = bfloat16_t(fma(bv, w_inj, float(BF16(hp).v[0])));
+    }
+}
+#endif
+
 void main() {
+#ifdef CMAT_SETS
+    const uint64_t a_addr = arg(0);
+    const uint K = arg_u32_ro(17);
+    const uint GS = arg_u32_ro(18);
+    const uint M = arg_u32_ro(19);
+    const uint f32_mask = arg_u32_ro(24);
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32_ro(20);
+    [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+        const uint g = (N + 15u) >> 4u;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32_ro(21u + s);
+        }
+    }
+    const uint64_t codes_addr  = arg(1u + 4u * set);
+    const uint64_t scales_addr = arg(2u + 4u * set);
+    const uint64_t biases_addr = arg(3u + 4u * set);
+    const uint64_t c_addr      = arg(4u + 4u * set);
+    const bool f32_out = ((f32_mask >> set) & 1u) != 0u;
+    const uint col0 = wg * 16u;
+#else
     const uint64_t codes_addr = arg(0);
     const uint64_t scales_addr = arg(1);
     const uint64_t biases_addr = arg(2);
     const uint64_t a_addr = arg(3);
     const uint64_t c_addr = arg(4);
+#ifdef CMAT_HC_INJECT
+    const uint64_t inj_addr = arg(5);
+    const uint K = arg_u32_ro(6);
+    const uint N = arg_u32_ro(7);
+    const uint GS = arg_u32_ro(8);
+    const uint M = arg_u32_ro(9);
+    const uint G = arg_u32_ro(10);
+    const float inv_g = arg_f32_ro(11);
+#else
     const uint K = arg_u32_ro(5);
     const uint N = arg_u32_ro(6);
     const uint GS = arg_u32_ro(7);
     const uint M = arg_u32_ro(8);
-
-    const uint sg = gl_SubgroupID;
+#endif
     const uint col0 = gl_WorkGroupID.x * 16u;
+#endif
     if (col0 >= N) return;
 
+    const uint sg = gl_SubgroupID;
     const uint lane_row = mat_lane_row();
     const uint lane_col = mat_lane_col();
     const uint r = lane_row >> 1u;
@@ -231,9 +310,8 @@ void main() {
                 cmat_load_a_k64_row(xa, a0_base, voff, odd16, a0_0, a0_1, a0_2, a0_3, sx0);
 
                 // Batch 2 (4 loads when M > 1): r1 activation loads. Branching
-                // on uniform `M == 1u` instead of per-lane `r0 == r1` avoids
-                // subgroup divergence for `m = 2..15` while keeping m=1 free
-                // of redundant loads.
+                // on uniform `M == 1u` instead of per-lane `lane_row < M` avoids
+                // subgroup divergence inside the K-loop across `m = 2..15`.
                 bf16vec4 a1_0, a1_1, a1_2, a1_3;
                 if (M == 1u) {
                     a1_0 = a0_0; a1_1 = a0_1; a1_2 = a0_2; a1_3 = a0_3;
@@ -335,7 +413,6 @@ void main() {
         for (uint g = sg; g < n_groups; g += uint(CMAT_SK)) {
             const uint voff = g << 2u;
             const uint woff = g << 3u;
-            // Batch 1 (6 loads <= 9): 4 weight loads + 2 r0 activation loads.
             uint wv[4];
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
 #if CMAT_BITS == 8
@@ -363,7 +440,8 @@ void main() {
             bf16vec4 a1_0, a1_1;
             float sx1 = 0.0;
             if (M == 1u) {
-                a1_0 = a0_0; a1_1 = a0_1;
+                a1_0 = a0_0;
+                a1_1 = a0_1;
                 sx1 = sx0;
             } else {
                 const uvec4 v10 = xa.v[a1_base + voff + 0u];
@@ -535,8 +613,16 @@ void main() {
             const float s47 = s45 + s67;
             const float sum = s03 + s47;
 #endif
-#ifdef CMAT_F32
+#ifdef CMAT_SETS
+            if (f32_out) {
+                F32(c_addr + 4ul * uint64_t(row) * uint64_t(N)).v[col] = sum;
+            } else {
+                U16(c_addr + 2ul * uint64_t(row) * uint64_t(N)).v[col] = bf16_bits(sum);
+            }
+#elif defined(CMAT_F32)
             F32(c_addr + 4ul * uint64_t(row) * uint64_t(N)).v[col] = sum;
+#elif defined(CMAT_HC_INJECT)
+            cmat_hc_inject_store(c_addr, inj_addr, row, col, N, G, inv_g, sum);
 #else
             U16(c_addr + 2ul * uint64_t(row) * uint64_t(N)).v[col] = bf16_bits(sum);
 #endif
