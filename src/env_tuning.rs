@@ -352,6 +352,9 @@ pub struct RuntimeKnobs {
 
     /// `LILY_QWEN4_MOE_M1_I8`: INT8 M=1 MoE gather-GEMV path (default `true`).
     pub qwen4_moe_m1_i8: bool,
+    /// `LILY_INT8_MOE_GU_FUSE`: fused grouped INT8 MoE Gate+Up + direct
+    /// SiLU/mul/quant path (default `true`).
+    pub int8_moe_gu_fuse: bool,
     /// `LILY_MOE_GU_SG`: optional gate/up subgroups per WG (`1`, `2`, `4`, or `8`).
     pub moe_gu_sg: Option<usize>,
     /// `LILY_MOE_DOWN_ROWS`: optional down-combine rows per WG (`4`, `8`, or `16`).
@@ -415,6 +418,7 @@ impl Default for RuntimeKnobs {
             argmax_groups: None,
             argmax_vec4: true,
             qwen4_moe_m1_i8: true,
+            int8_moe_gu_fuse: true,
             moe_gu_sg: None,
             moe_down_rows: None,
             moe_sorted_nax: true,
@@ -511,6 +515,8 @@ impl RuntimeKnobs {
         let argmax_vec4 = parse_bool(get("LILY_ARGMAX_VEC4").as_deref(), true);
 
         let qwen4_moe_m1_i8 = parse_bool(get("LILY_QWEN4_MOE_M1_I8").as_deref(), true);
+        let int8_moe_gu_fuse =
+            parse_bool(get("LILY_INT8_MOE_GU_FUSE").as_deref(), true);
         let moe_gu_sg =
             parse_usize_in_set(get("LILY_MOE_GU_SG").as_deref(), &[1, 2, 4, 8]);
         let moe_down_rows =
@@ -580,6 +586,7 @@ impl RuntimeKnobs {
             argmax_groups,
             argmax_vec4,
             qwen4_moe_m1_i8,
+            int8_moe_gu_fuse,
             moe_gu_sg,
             moe_down_rows,
             moe_sorted_nax,
@@ -681,6 +688,9 @@ impl RuntimeKnobs {
         }
         if self.qwen4_moe_m1_i8 != d.qwen4_moe_m1_i8 {
             out.push(("LILY_QWEN4_MOE_M1_I8", bool_str(self.qwen4_moe_m1_i8)));
+        }
+        if self.int8_moe_gu_fuse != d.int8_moe_gu_fuse {
+            out.push(("LILY_INT8_MOE_GU_FUSE", bool_str(self.int8_moe_gu_fuse)));
         }
         if let Some(v) = self.moe_gu_sg {
             out.push(("LILY_MOE_GU_SG", v.to_string()));

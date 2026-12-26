@@ -2102,13 +2102,7 @@ pub fn gemm_quant_grouped_i8_nt(
 /// separate Gate/Up grouped GEMMs + `silu_mul_quant_i8_g32`.
 #[cfg(target_os = "linux")]
 pub fn grouped_i8_gu_fused_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_INT8_MOE_GU_FUSE").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    crate::env_tuning::knobs().int8_moe_gu_fuse
 }
 
 /// Paired Gate+Up block-mapped grouped Q4/Q8 affine INT8 GEMM
@@ -2193,6 +2187,7 @@ pub fn gemm_quant_grouped_gu_i8_nt(
         "grouped i8 gu gate/output",
     )?;
     crate::kernels::ensure_disjoint_quant(up_w, out_packed, "grouped i8 gu up/output")?;
+    crate::kernels::ensure_disjoint(blocks, out_packed, "grouped i8 gu blocks/output")?;
     let kernel = if gate_w.bits == 4 {
         tile.nax_i8_gu_kernel()
     } else {

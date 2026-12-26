@@ -203,6 +203,7 @@ fn setting_knobs_to_their_defaults_reports_no_non_default_overrides() {
         ("LILY_FP4_MOE_SINGLE_PASS", "false"),
         ("LILY_ARGMAX_VEC4", "1"),
         ("LILY_QWEN4_MOE_M1_I8", "1"),
+        ("LILY_INT8_MOE_GU_FUSE", "1"),
         ("LILY_MOE_SORTED_NAX", "1"),
         ("LILY_MOE_SORTED_NAX_MIN_M", "17"),
         ("LILY_MOE_SORTED_NAX_MAX_M", "64"),
@@ -240,6 +241,7 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
         ("LILY_ARGMAX_GROUPS", "128"),
         ("LILY_ARGMAX_VEC4", "0"),
         ("LILY_QWEN4_MOE_M1_I8", "false"),
+        ("LILY_INT8_MOE_GU_FUSE", "0"),
         ("LILY_MOE_GU_SG", "8"),
         ("LILY_MOE_DOWN_ROWS", "4"),
         ("LILY_MOE_SORTED_NAX", "off"),
@@ -283,6 +285,7 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
     assert_eq!(k.argmax_groups, Some(128));
     assert!(!k.argmax_vec4);
     assert!(!k.qwen4_moe_m1_i8);
+    assert!(!k.int8_moe_gu_fuse);
     assert_eq!(k.moe_gu_sg, Some(8));
     assert_eq!(k.moe_down_rows, Some(4));
     assert!(!k.moe_sorted_nax);
@@ -308,10 +311,10 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
     );
 
     let overrides = k.active_overrides();
-    // `LILY_ANE_GPU_SPLIT` takes precedence over `LILY_ANE_FFN_SPLIT`, so 35
+    // `LILY_ANE_GPU_SPLIT` takes precedence over `LILY_ANE_FFN_SPLIT`, so 36
     // effective overrides are reported here; fallback to `LILY_ANE_FFN_SPLIT`
     // is verified separately below.
-    assert_eq!(overrides.len(), 35);
+    assert_eq!(overrides.len(), 36);
     assert!(overrides.iter().any(|(n, v)| *n == "LILY_ANE_GPU_SPLIT" && v == "0.6"));
     assert!(!overrides.iter().any(|(n, _)| *n == "LILY_ANE_FFN_SPLIT"));
     let formatted = format_active_overrides(&overrides).unwrap();
