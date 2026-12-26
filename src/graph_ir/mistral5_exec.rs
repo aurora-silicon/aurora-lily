@@ -111,6 +111,20 @@ const MQA_SPLIT_MAX_RUN_LEN: usize = 4;
 const MQA_PARTIAL_ROWS: usize = ROWS;
 const MQA_PARTIAL_ROW_WORDS: usize = 16 * MQA_SPLITS * 258;
 const MQA_PARTIAL_WORDS: usize = MQA_PARTIAL_ROWS * MQA_PARTIAL_ROW_WORDS;
+// Sharded exact radix top-2048 selection scratch (matching `radix_select.glsl`):
+// up to SELECT_MAX_TOTAL_SHARDS active (row, shard) 2048-bin histograms,
+// per-row 40-word metadata (threshold + up to 32 shard offsets), and up to
+// SELECT_MAX_SURVIVORS uvec2(key, idx) ordered survivors per row.
+const SELECT_HIST_BINS: usize = 2048;
+const SELECT_MAX_SHARDS_PER_ROW: usize = 16;
+const SELECT_MAX_TOTAL_SHARDS: usize = 128;
+const SELECT_META_STRIDE: usize = 40;
+const SELECT_MAX_SURVIVORS: usize = 8192;
+// Crossover measured on M5/M5U: the 12-bit candidate-compacted single-WG
+// kernel runs in 12–28 us up to 16K, beating the 4-dispatch sharded path's
+// fixed barrier overhead until >= 16K (short runs) or >= 24K (32-row prefill).
+const SELECT_SHARD_MIN_LEN_SHORT: usize = 16384;
+const SELECT_SHARD_MIN_LEN_WIDE: usize = 24576;
 const RECURRENT: usize = 32 * GDP_WORDS;
 const KV_WIDTHS: [usize; 3] = [256, 256, 128];
 const KV_LAYERS: usize = 8;
@@ -212,6 +226,23 @@ fn nano_mqa_split_enabled() -> bool {
 
 fn env_usize(key: &str) -> Option<usize> {
     std::env::var(key).ok()?.parse().ok()
+}
+
+/// Number of histogram/gather shards per row for exact sparse index selection.
+/// Returns `1` to use the single-workgroup `nano_select` kernel when context
+/// length or scratch budget does not justify the multi-dispatch sharded path.
+fn nano_select_shards(end: usize, row_span: usize) -> usize {
+    let min_len = if row_span <= ROWS {
+        SELECT_SHARD_MIN_LEN_SHORT
+    } else {
+        SELECT_SHARD_MIN_LEN_WIDE
+    };
+    if end < min_len || row_span == 0 || row_span > ane::SCORE_ROWS {
+        return 1;
+    }
+    let by_len = end / 2048;
+    let by_budget = SELECT_MAX_TOTAL_SHARDS / row_span;
+    by_len.min(by_budget).clamp(1, SELECT_MAX_SHARDS_PER_ROW)
 }
 
 /// Each pending token plus one draft needs two activation rows and one
@@ -1789,6 +1820,9 @@ pub(crate) struct Mistral5GraphScratch {
     iw: Tensor,
     scores: Tensor,
     selected: Tensor,
+    select_hist: Tensor,
+    select_meta: Tensor,
+    select_surv: Tensor,
     router: Tensor,
     ids: Tensor,
     weights: Tensor,
@@ -1861,6 +1895,7 @@ impl Mistral5GraphBatchScratch {
             batch_draws,
             sampler,
         );
+        let select_rows = rows.min(ane::SCORE_ROWS);
         let scratch = Mistral5GraphScratch {
             spec: exec
                 .w
@@ -1886,6 +1921,9 @@ impl Mistral5GraphBatchScratch {
             iw: f(4)?,
             scores,
             selected: u(rows * 2048)?,
+            select_hist: u(SELECT_MAX_TOTAL_SHARDS * SELECT_HIST_BINS)?,
+            select_meta: u(select_rows * SELECT_META_STRIDE)?,
+            select_surv: u(select_rows * SELECT_MAX_SURVIVORS * 2)?,
             router: f(512)?,
             ids: u(rows * 10)?,
             weights: f(10)?,
@@ -2425,33 +2463,136 @@ impl Graph<'_> {
                     })
                 };
                 let mut any = false;
+                let mut max_end = 0usize;
+                let mut row_span = 0usize;
                 for (run, kv, n, rows, end) in active() {
                     any = true;
+                    max_end = max_end.max(end);
+                    row_span = row_span.max(run.offset + rows);
                     let off = run.offset + first;
                     let iq = s.iq.view(off * 512, &[rows * 512])?;
                     let iw = s.iw.view(off * 4, &[rows * 4])?;
-                    self.dispatch(
-                        "nano_scores",
-                        &[&kv[2], &iq, &iw, &*run.packed(&s.scores, CONTEXT)?],
-                        &[n],
-                        (end.div_ceil(8).min(32768), end.div_ceil(262144), rows),
-                        256,
-                    )?;
+                    let scores = run.packed(&s.scores, CONTEXT)?;
+                    if rows >= 2 {
+                        self.dispatch(
+                            "nano_scores_tile",
+                            &[&kv[2], &iq, &iw, &*scores],
+                            &[n, rows],
+                            (
+                                end.div_ceil(8).min(32768),
+                                end.div_ceil(262144),
+                                rows.div_ceil(8),
+                            ),
+                            256,
+                        )?;
+                    } else {
+                        self.dispatch(
+                            "nano_scores",
+                            &[&kv[2], &iq, &iw, &*scores],
+                            &[n],
+                            (end.div_ceil(8).min(32768), end.div_ceil(262144), rows),
+                            256,
+                        )?;
+                    }
                 }
                 if !any {
                     continue;
                 }
                 self.pass.memory_barrier()?;
-                for (run, _, n, rows, _) in active() {
-                    let selected =
-                        s.selected.view((first + run.offset) * 2048, &[rows * 2048])?;
-                    self.dispatch(
-                        "nano_select",
-                        &[&*run.packed(&s.scores, CONTEXT)?, &selected],
-                        &[n],
-                        (1, 1, rows),
-                        256,
-                    )?;
+                let shards = nano_select_shards(max_end, row_span);
+                if shards >= 2
+                    && row_span * shards * SELECT_HIST_BINS <= s.select_hist.numel()
+                    && row_span * SELECT_META_STRIDE <= s.select_meta.numel()
+                    && row_span * SELECT_MAX_SURVIVORS * 2 <= s.select_surv.numel()
+                {
+                    for (run, _, n, rows, _) in active() {
+                        let hist = s.select_hist.view(
+                            run.offset * shards * SELECT_HIST_BINS,
+                            &[rows * shards * SELECT_HIST_BINS],
+                        )?;
+                        self.dispatch(
+                            "nano_select_hist",
+                            &[&*run.packed(&s.scores, CONTEXT)?, &hist],
+                            &[n, shards],
+                            (shards, 1, rows),
+                            256,
+                        )?;
+                    }
+                    self.pass.memory_barrier()?;
+                    for (run, _, n, rows, _) in active() {
+                        let hist = s.select_hist.view(
+                            run.offset * shards * SELECT_HIST_BINS,
+                            &[rows * shards * SELECT_HIST_BINS],
+                        )?;
+                        let meta = s.select_meta.view(
+                            run.offset * SELECT_META_STRIDE,
+                            &[rows * SELECT_META_STRIDE],
+                        )?;
+                        self.dispatch(
+                            "nano_select_thresh",
+                            &[&hist, &meta],
+                            &[n, shards],
+                            (1, 1, rows),
+                            256,
+                        )?;
+                    }
+                    self.pass.memory_barrier()?;
+                    for (run, _, n, rows, _) in active() {
+                        let meta = s.select_meta.view(
+                            run.offset * SELECT_META_STRIDE,
+                            &[rows * SELECT_META_STRIDE],
+                        )?;
+                        let surv = s.select_surv.view(
+                            run.offset * SELECT_MAX_SURVIVORS * 2,
+                            &[rows * SELECT_MAX_SURVIVORS * 2],
+                        )?;
+                        self.dispatch(
+                            "nano_select_gather",
+                            &[&*run.packed(&s.scores, CONTEXT)?, &meta, &surv],
+                            &[n, shards],
+                            (shards, 1, rows),
+                            256,
+                        )?;
+                    }
+                    self.pass.memory_barrier()?;
+                    for (run, _, n, rows, _) in active() {
+                        let meta = s.select_meta.view(
+                            run.offset * SELECT_META_STRIDE,
+                            &[rows * SELECT_META_STRIDE],
+                        )?;
+                        let surv = s.select_surv.view(
+                            run.offset * SELECT_MAX_SURVIVORS * 2,
+                            &[rows * SELECT_MAX_SURVIVORS * 2],
+                        )?;
+                        let selected = s
+                            .selected
+                            .view((first + run.offset) * 2048, &[rows * 2048])?;
+                        self.dispatch(
+                            "nano_select_finish",
+                            &[
+                                &*run.packed(&s.scores, CONTEXT)?,
+                                &meta,
+                                &surv,
+                                &selected,
+                            ],
+                            &[n],
+                            (1, 1, rows),
+                            256,
+                        )?;
+                    }
+                } else {
+                    for (run, _, n, rows, _) in active() {
+                        let selected = s
+                            .selected
+                            .view((first + run.offset) * 2048, &[rows * 2048])?;
+                        self.dispatch(
+                            "nano_select",
+                            &[&*run.packed(&s.scores, CONTEXT)?, &selected],
+                            &[n],
+                            (1, 1, rows),
+                            256,
+                        )?;
+                    }
                 }
                 self.pass.memory_barrier()?;
             }
@@ -2892,7 +3033,7 @@ impl Mistral5GraphExec {
             .min(options.memory_limit.unwrap_or(u64::MAX).saturating_sub(extra as u64))
             .saturating_sub(ctx.current_allocated() as u64 + reserve + scratch_bytes);
         let per_token = (TOKEN_BYTES + usize::from(mtp) * LAYER_BYTES) as u64;
-        let context = max_seq.max(1).min(CONTEXT).min((available / per_token) as usize);
+        let context = max_seq.clamp(1, CONTEXT).min((available / per_token) as usize);
         ensure!(context >= 4, "no room for a Nano session");
 
         Ok(Self {
@@ -3566,6 +3707,7 @@ impl Mistral5GraphExec {
     }
 
     /// Encodes a continuous batch from extracted `(state, offset, len)` runs.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_batch_runs<'c>(
         &self,
         ctx: &'c MetalContext,

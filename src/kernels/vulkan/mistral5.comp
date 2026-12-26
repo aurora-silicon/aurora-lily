@@ -721,84 +721,483 @@ void main() {
 void main() {
     // Eight subgroups work on eight keys. Use grid Y for a long
     // context without requiring a 1024-thread workgroup.
-    uint t = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 8 + gl_SubgroupID;
+    uint t = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 8u + gl_SubgroupID;
     if (t >= arg_u32_ro(4) + TOKEN)
         return;
-    vec4 k = F32x4(arg(0)).v[t * 32 + LANE];
-    float sum = 0;
-    for (uint h = 0; h < 4; h++) {
-        vec4 q = F32x4(arg(1)).v[TOKEN * 128 + h * 32 + LANE];
-        sum += max(0.0, subgroupAdd(dot(q, k))) * R(2, h, 4);
+    vec4 k = F32x4RO(arg(0)).v[t * 32u + LANE];
+    vec4 w = F32x4RO(arg(2)).v[TOKEN];
+    float sum = 0.0;
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        vec4 q = F32x4RO(arg(1)).v[TOKEN * 128u + h * 32u + LANE];
+        sum += max(0.0, subgroupAdd(dot(q, k))) * w[h];
     }
     // The positive common scale doesn't affect top-k.
-    if (LANE == 0)
+    if (LANE == 0u)
         R(3, t, 1048576) = sum;
 }
 #endif
 
-#ifdef KERNEL_nano_select
-// Four radix passes locate the exact threshold. Two stable prefix scans
-// put all strictly better keys first, then fill remaining slots in time order.
-shared uint bins[256], prefix, mask_bits, rank_left, count_selected;
-shared uint offsets[8];
-uint key(uint i) {
-    uint b = floatBitsToUint(R(0, i, 1048576));
-    return (b >> 31) != 0 ? ~b : b ^ 0x80000000u;
+#ifdef KERNEL_nano_scores_tile
+// Tiled multi-row indexer scoring: each subgroup loads one key `t` once and
+// scores up to 8 consecutive query rows against it, cutting key-cache traffic
+// up to 8x during prefill/verify while preserving bit-identical dot products
+// and accumulation order vs `nano_scores`.
+// Buffers: 0 kv_idx [T][128], 1 iq [rows][4][128], 2 iw [rows][4],
+//          3 scores [rows][1048576].
+// Params: 4 n0 (row 0 key count), 5 total_rows.
+void main() {
+    uint t = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 8u + gl_SubgroupID;
+    uint n0 = arg_u32_ro(4);
+    uint total_rows = arg_u32_ro(5);
+    uint r0 = TOKEN * 8u;
+    uint r_end = min(r0 + 8u, total_rows);
+    if (r0 >= total_rows || t >= n0 + r_end - 1u)
+        return;
+    vec4 k = F32x4RO(arg(0)).v[t * 32u + LANE];
+    for (uint r = r0; r < r_end; r++) {
+        if (t >= n0 + r)
+            continue;
+        vec4 w = F32x4RO(arg(2)).v[r];
+        float sum = 0.0;
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            vec4 q = F32x4RO(arg(1)).v[r * 128u + h * 32u + LANE];
+            sum += max(0.0, subgroupAdd(dot(q, k))) * w[h];
+        }
+        if (LANE == 0u)
+            F(3, r * 1048576u + t) = sum;
+    }
 }
+#endif
+
+#if defined(KERNEL_nano_select) || defined(KERNEL_nano_select_thresh) || defined(KERNEL_nano_select_finish)
+#define RADIX_SELECT_WG_SCRATCH
+#include "radix_select.glsl"
+#elif defined(KERNEL_nano_select_hist) || defined(KERNEL_nano_select_gather)
+#include "radix_select.glsl"
+#endif
+
+#ifdef KERNEL_nano_select
+// Single-workgroup parallel exact top-2048 radix selection (256 threads).
+// Pass 0 uses a 12-bit (4096-bin) histogram with parallel subgroup-scan
+// threshold search. When the threshold bin holds at most 3072 candidates,
+// candidate keys are compacted into shared memory and resolved in shared
+// memory with zero extra score DRAM reads; heavy-tie inputs fall back cleanly
+// to 10-bit DRAM passes. Final scatter runs in a single two-stage pass
+// (1024 elements/barrier) preserving exact ascending order of `k > thresh`
+// followed by earliest `k == thresh`.
 void main() {
     uint n = arg_u32_ro(2) + TOKEN;
-    if (n <= 2048)
+    if (n <= 2048u)
         return;
-    if (TID == 0) {
-        prefix = 0;
-        mask_bits = 0;
-        rank_left = 2048;
-        count_selected = 0;
-    }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        bins[TID] = 0;
+    uint64_t scores_row = arg(0) + uint64_t(TOKEN) * 1048576u * 4u;
+    uint64_t out_row = arg(1) + uint64_t(TOKEN) * 2048u * 4u;
+
+    // Pass 0: top 12 bits (bits 31..20, 4096 bins).
+    radix_clear_bins(4096u);
+    radix_hist_scores_pass(scores_row, n, 0u, 0u, 20u, 4095u);
+    radix_find_bin4096(2048u);
+
+    uint bin0 = rs_scalar[0];
+    uint rank_left = rs_scalar[1];
+    uint bin0_count = rs_scalar[2];
+    uint prefix = bin0 << 20u;
+    uint thresh;
+    uint n_gt;
+    uint eq_needed;
+
+    if (bin0_count <= RADIX_SINGLE_CAND_MAX) {
+        // Fast path: collect candidate keys from `bin0` into `rs_mem[1024..4095]`.
+        if (TID == 0u)
+            rs_scalar[3] = 0u;
         barrier();
-        for (uint i = TID; i < n; i += 256) {
-            uint k = key(i);
-            if ((k & mask_bits) == prefix)
-                atomicAdd(bins[(k >> shift) & 255], 1);
-        }
-        barrier();
-        if (TID == 0) {
-            for (int b = 255; b >= 0; b--) {
-                if (rank_left <= bins[b]) {
-                    prefix |= uint(b) << shift;
-                    mask_bits |= 255u << shift;
-                    break;
+        uint quads = n >> 2u;
+        for (uint base = 0u; base < quads; base += 256u) {
+            uint q = base + TID;
+            bool valid = q < quads;
+            vec4 s4 = valid ? RadixF32x4RO(scores_row).v[q] : vec4(0.0);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                uint k = valid ? radix_float_key(s4[c]) : 0u;
+                bool hit = valid && ((k >> 20u) == bin0);
+                uvec4 bal = subgroupBallot(hit);
+                uint cnt = subgroupBallotBitCount(bal);
+                if (cnt != 0u) {
+                    uint sg_base = 0u;
+                    if (LANE == 0u)
+                        sg_base = atomicAdd(rs_scalar[3], cnt);
+                    sg_base = subgroupShuffle(sg_base, 0u);
+                    if (hit)
+                        rs_mem[RADIX_SINGLE_CAND_OFF + sg_base + subgroupBallotExclusiveBitCount(bal)] = k;
                 }
-                rank_left -= bins[b];
+            }
+        }
+        uint tail = quads << 2u;
+        uint rem = n & 3u;
+        if (rem != 0u) {
+            bool valid = TID < rem;
+            uint k = valid ? radix_float_key(F32RO(scores_row).v[tail + TID]) : 0u;
+            bool hit = valid && ((k >> 20u) == bin0);
+            uvec4 bal = subgroupBallot(hit);
+            uint cnt = subgroupBallotBitCount(bal);
+            if (cnt != 0u) {
+                uint sg_base = 0u;
+                if (LANE == 0u)
+                    sg_base = atomicAdd(rs_scalar[3], cnt);
+                sg_base = subgroupShuffle(sg_base, 0u);
+                if (hit)
+                    rs_mem[RADIX_SINGLE_CAND_OFF + sg_base + subgroupBallotExclusiveBitCount(bal)] = k;
             }
         }
         barrier();
-    }
-    for (uint pass = 0; pass < 2; pass++) {
-        for (uint base = 0; base < n; base += 256) {
-            uint i = base + gl_SubgroupID * 32 + LANE;
-            uint k = i < n ? key(i) : 0;
-            uint take = uint(i < n && (pass == 0 ? k > prefix : k == prefix));
-            uint cnt = subgroupAdd(take);
-            uint off = subgroupExclusiveAdd(take);
-            if (LANE == 0)
-                offsets[gl_SubgroupID] = cnt;
-            barrier();
-            if (TID == 0) {
-                for (uint j = 0; j < 8; j++) {
-                    uint c = offsets[j];
-                    offsets[j] = count_selected;
-                    count_selected += c;
-                }
+
+        if (rank_left == bin0_count) {
+            // Exact boundary: every candidate in `bin0` is selected; the
+            // exact threshold is the minimum key among them.
+            uint local_min = 0xffffffffu;
+            for (uint j = TID; j < bin0_count; j += 256u) {
+                local_min = min(local_min, rs_mem[RADIX_SINGLE_CAND_OFF + j]);
+            }
+            thresh = radix_wg_min256(local_min);
+            uint local_eq = 0u;
+            for (uint j = TID; j < bin0_count; j += 256u) {
+                local_eq += uint(rs_mem[RADIX_SINGLE_CAND_OFF + j] == thresh);
+            }
+            eq_needed = radix_wg_sum256(local_eq);
+            n_gt = 2048u - eq_needed;
+        } else {
+            // Pass 1 in shared memory: bits 19..10 (1024 bins in `rs_mem[0..1023]`).
+            radix_clear_bins(1024u);
+            for (uint j = TID; j < bin0_count; j += 256u) {
+                uint k = rs_mem[RADIX_SINGLE_CAND_OFF + j];
+                atomicAdd(rs_mem[(k >> 10u) & 1023u], 1u);
             }
             barrier();
-            uint dst = offsets[gl_SubgroupID] + off;
-            if (take != 0 && dst < 2048)
-                U32(arg(1)).v[TOKEN * 2048 + dst] = i;
+            radix_find_bin1024(rank_left);
+            uint bin1 = rs_scalar[0];
+            rank_left = rs_scalar[1];
+            prefix |= bin1 << 10u;
+
+            // Pass 2 in shared memory: bits 9..0 (1024 bins in `rs_mem[0..1023]`).
+            radix_clear_bins(1024u);
+            for (uint j = TID; j < bin0_count; j += 256u) {
+                uint k = rs_mem[RADIX_SINGLE_CAND_OFF + j];
+                if ((k & 0xfffffc00u) == prefix)
+                    atomicAdd(rs_mem[k & 1023u], 1u);
+            }
             barrier();
+            radix_find_bin1024(rank_left);
+            thresh = prefix | rs_scalar[0];
+            eq_needed = rs_scalar[1];
+            n_gt = 2048u - eq_needed;
         }
+    } else {
+        // Heavy-tie fallback: resolve remaining 20 bits (10 + 10) directly over DRAM.
+        uint mask = 0xfff00000u;
+        radix_clear_bins(1024u);
+        radix_hist_scores_pass(scores_row, n, prefix, mask, 10u, 1023u);
+        radix_find_bin1024(rank_left);
+        prefix |= rs_scalar[0] << 10u;
+        mask |= 1023u << 10u;
+        rank_left = rs_scalar[1];
+
+        radix_clear_bins(1024u);
+        radix_hist_scores_pass(scores_row, n, prefix, mask, 0u, 1023u);
+        radix_find_bin1024(rank_left);
+        thresh = prefix | rs_scalar[0];
+        eq_needed = rs_scalar[1];
+        n_gt = 2048u - eq_needed;
+    }
+
+    radix_scatter_scores_two_stage(scores_row, out_row, n, thresh, n_gt, eq_needed);
+}
+#endif
+
+#ifdef KERNEL_nano_select_hist
+// Sharded exact radix select, Pass 1: each shard computes an 11-bit (2048-bin)
+// histogram over its 32-element-aligned contiguous slice of `scores[row]`.
+// Uses 8 KiB shared memory (high occupancy, minimal clear/writeback overhead)
+// with per-subgroup `+0.0f` coalescing to eliminate ReLU zero-bin contention.
+// Grid: (shards, 1, rows), 256 threads.
+// Buffers: 0 scores [rows][1048576], 1 shard_hist [rows * shards][2048].
+// Params: 2 n0, 3 shards.
+shared uint sh_hist[RADIX_SHARD_BINS];
+void main() {
+    uint n = arg_u32_ro(2) + TOKEN;
+    if (n <= 2048u)
+        return;
+    uint shards = arg_u32_ro(3);
+    uint shard = gl_WorkGroupID.x;
+    uint per = (((n + shards - 1u) / shards) + 31u) & ~31u;
+    uint start_s = min(shard * per, n);
+    uint end_s = min(start_s + per, n);
+
+    for (uint b = TID; b < RADIX_SHARD_BINS; b += 256u) {
+        sh_hist[b] = 0u;
+    }
+    barrier();
+
+    if (start_s < end_s) {
+        uint64_t scores_row = arg(0) + uint64_t(TOKEN) * 1048576u * 4u;
+        uint len = end_s - start_s;
+        uint quads = len >> 2u;
+        uint base4 = start_s >> 2u;
+        uint zero_cnt = 0u;
+        for (uint q = TID; q < quads; q += 256u) {
+            vec4 s4 = RadixF32x4RO(scores_row).v[base4 + q];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                uint k = radix_float_key(s4[c]);
+                if (k == RADIX_POS_ZERO_KEY) {
+                    zero_cnt++;
+                } else {
+                    atomicAdd(sh_hist[k >> RADIX_SHARD_SHIFT], 1u);
+                }
+            }
+        }
+        uint tail = start_s + (quads << 2u);
+        if (TID < (len & 3u)) {
+            uint k = radix_float_key(F32RO(scores_row).v[tail + TID]);
+            if (k == RADIX_POS_ZERO_KEY) {
+                zero_cnt++;
+            } else {
+                atomicAdd(sh_hist[k >> RADIX_SHARD_SHIFT], 1u);
+            }
+        }
+        zero_cnt = subgroupAdd(zero_cnt);
+        if (LANE == 0u && zero_cnt != 0u) {
+            atomicAdd(sh_hist[RADIX_POS_ZERO_KEY >> RADIX_SHARD_SHIFT], zero_cnt);
+        }
+    }
+    barrier();
+
+    uint64_t out_hist = arg(1) + uint64_t((TOKEN * shards + shard) * RADIX_SHARD_BINS) * 4u;
+    for (uint b = TID; b < RADIX_SHARD_BINS; b += 256u) {
+        U32(out_hist).v[b] = sh_hist[b];
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_select_thresh
+// Sharded exact radix select, Pass 2: reduces per-shard 2048-bin histograms,
+// finds the exact 11-bit threshold bin via parallel subgroup scan, and
+// computes exact per-shard survivor offsets so Pass 3 gathers survivors in
+// strict ascending index order with zero cross-shard atomics.
+// Grid: (1, 1, rows), 256 threads.
+// Buffers: 0 shard_hist [rows * shards][2048], 1 meta [rows][40].
+// Params: 2 n0, 3 shards.
+void main() {
+    uint n = arg_u32_ro(2) + TOKEN;
+    if (n <= 2048u)
+        return;
+    uint shards = arg_u32_ro(3);
+    uint64_t hist_base = arg(0) + uint64_t(TOKEN * shards * RADIX_SHARD_BINS) * 4u;
+    for (uint b = TID; b < RADIX_SHARD_BINS; b += 256u) {
+        uint sum = 0u;
+        for (uint s = 0u; s < shards; s++) {
+            sum += U32RO(hist_base).v[s * RADIX_SHARD_BINS + b];
+        }
+        rs_mem[b] = sum;
+    }
+    barrier();
+
+    radix_find_bin2048(2048u);
+    uint bin0 = rs_scalar[0];
+    uint rank_left = rs_scalar[1];
+    uint bin0_count = rs_scalar[2];
+    uint total_surv = (2048u - rank_left) + bin0_count;
+    uint64_t meta_row = arg(1) + uint64_t(TOKEN * RADIX_SHARD_META_STRIDE) * 4u;
+
+    if (TID == 0u) {
+        U32(meta_row).v[0] = bin0;
+        U32(meta_row).v[1] = rank_left;
+        U32(meta_row).v[2] = bin0_count;
+        U32(meta_row).v[3] = total_surv;
+    }
+
+    if (total_surv <= RADIX_SHARD_MAX_SURVIVORS) {
+        // Sum bins >= bin0 per shard across 8 parallel subgroups, then
+        // exclusive-scan the <= 32 shard counts in subgroup 0.
+        for (uint s = gl_SubgroupID; s < shards; s += 8u) {
+            uint64_t sh = hist_base + uint64_t(s * RADIX_SHARD_BINS) * 4u;
+            uint sum = 0u;
+            for (uint b = bin0 + LANE; b < RADIX_SHARD_BINS; b += 32u) {
+                sum += U32RO(sh).v[b];
+            }
+            sum = subgroupAdd(sum);
+            if (LANE == 0u)
+                rs_mem[s] = sum;
+        }
+        barrier();
+        if (gl_SubgroupID == 0u) {
+            uint c = LANE < shards ? rs_mem[LANE] : 0u;
+            uint off = subgroupExclusiveAdd(c);
+            if (LANE < shards)
+                U32(meta_row).v[4u + LANE] = off;
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_select_gather
+// Sharded exact radix select, Pass 3: each shard streams its contiguous slice
+// once and writes every `(key, idx)` with `(key >> 21) >= bin0` in strict
+// ascending index order to its pre-computed disjoint slice of `survivors`.
+// Grid: (shards, 1, rows), 256 threads (64 B shared memory).
+// Buffers: 0 scores [rows][1048576], 1 meta [rows][40],
+//          2 survivors [rows][8192] (uvec2).
+// Params: 3 n0, 4 shards.
+shared uint sg_cnt[2][8];
+void main() {
+    uint n = arg_u32_ro(3) + TOKEN;
+    if (n <= 2048u)
+        return;
+    uint64_t meta_row = arg(1) + uint64_t(TOKEN * RADIX_SHARD_META_STRIDE) * 4u;
+    uint total_surv = U32RO(meta_row).v[3];
+    if (total_surv > RADIX_SHARD_MAX_SURVIVORS)
+        return;
+
+    uint shards = arg_u32_ro(4);
+    uint shard = gl_WorkGroupID.x;
+    uint per = (((n + shards - 1u) / shards) + 31u) & ~31u;
+    uint start_s = min(shard * per, n);
+    uint end_s = min(start_s + per, n);
+    if (start_s >= end_s)
+        return;
+
+    uint bin0 = U32RO(meta_row).v[0];
+    uint out_cursor = U32RO(meta_row).v[4u + shard];
+    uint64_t scores_row = arg(0) + uint64_t(TOKEN) * 1048576u * 4u;
+    uint64_t surv_row = arg(2) + uint64_t(TOKEN * RADIX_SHARD_MAX_SURVIVORS) * 8u;
+
+    uint sg = gl_SubgroupID;
+    uint iter = 0u;
+    for (uint base = start_s; base < end_s; base += 1024u, iter++) {
+        uint ping = iter & 1u;
+        uint sg_start = base + sg * 128u;
+        uint local_cnt = 0u;
+        uint keep_bits = 0u;
+        uint offs_packed = 0u;
+        uint k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            uint i = sg_start + c * 32u + LANE;
+            bool valid = i < end_s;
+            uint k = valid ? radix_float_key(F32RO(scores_row).v[i]) : 0u;
+            if (c == 0u) k0 = k;
+            else if (c == 1u) k1 = k;
+            else if (c == 2u) k2 = k;
+            else k3 = k;
+            bool keep = valid && ((k >> RADIX_SHARD_SHIFT) >= bin0);
+            uvec4 bal = subgroupBallot(keep);
+            if (keep) {
+                keep_bits |= (1u << c);
+                offs_packed |= ((local_cnt + subgroupBallotExclusiveBitCount(bal)) << (c * 8u));
+            }
+            local_cnt += subgroupBallotBitCount(bal);
+        }
+        if (LANE == 0u)
+            sg_cnt[ping][sg] = local_cnt;
+        barrier();
+        uint v = LANE < 8u ? sg_cnt[ping][LANE] : 0u;
+        uint sg_base = out_cursor + subgroupShuffle(subgroupExclusiveAdd(v), sg);
+        out_cursor += subgroupAdd(v);
+        if (keep_bits != 0u) {
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                if (((keep_bits >> c) & 1u) != 0u) {
+                    uint k = c == 0u ? k0 : (c == 1u ? k1 : (c == 2u ? k2 : k3));
+                    uint dst = sg_base + ((offs_packed >> (c * 8u)) & 255u);
+                    U32x2(surv_row).v[dst] = uvec2(k, sg_start + c * 32u + LANE);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_select_finish
+// Sharded exact radix select, Pass 4: resolves the remaining 21 bits on the
+// ordered `survivors` buffer (<= 8192 entries) and emits the exact two-stage
+// `selected` list. If heavy ties caused `total_surv > 8192`, falls back to
+// finishing bits 20..0 directly over `scores` starting from `bin0`.
+// Grid: (1, 1, rows), 256 threads.
+// Buffers: 0 scores [rows][1048576], 1 meta [rows][40],
+//          2 survivors [rows][8192] (uvec2), 3 selected [rows][2048].
+// Params: 4 n0.
+void main() {
+    uint n = arg_u32_ro(4) + TOKEN;
+    if (n <= 2048u)
+        return;
+    uint64_t scores_row = arg(0) + uint64_t(TOKEN) * 1048576u * 4u;
+    uint64_t meta_row = arg(1) + uint64_t(TOKEN * RADIX_SHARD_META_STRIDE) * 4u;
+    uint64_t surv_row = arg(2) + uint64_t(TOKEN * RADIX_SHARD_MAX_SURVIVORS) * 8u;
+    uint64_t out_row = arg(3) + uint64_t(TOKEN) * 2048u * 4u;
+
+    uint bin0 = U32RO(meta_row).v[0];
+    uint rank_left = U32RO(meta_row).v[1];
+    uint bin0_count = U32RO(meta_row).v[2];
+    uint total_surv = U32RO(meta_row).v[3];
+    uint prefix = bin0 << RADIX_SHARD_SHIFT;
+    uint thresh;
+    uint n_gt;
+    uint eq_needed;
+
+    if (total_surv <= RADIX_SHARD_MAX_SURVIVORS) {
+        if (rank_left == bin0_count) {
+            uint local_min = 0xffffffffu;
+            for (uint j = TID; j < total_surv; j += 256u) {
+                uint k = U32x2RO(surv_row).v[j].x;
+                if ((k >> RADIX_SHARD_SHIFT) == bin0)
+                    local_min = min(local_min, k);
+            }
+            thresh = radix_wg_min256(local_min);
+            uint local_eq = 0u;
+            for (uint j = TID; j < total_surv; j += 256u) {
+                local_eq += uint(U32x2RO(surv_row).v[j].x == thresh);
+            }
+            eq_needed = radix_wg_sum256(local_eq);
+            n_gt = 2048u - eq_needed;
+        } else {
+            // Pass 1 on survivors: bits 20..10 (11 bits, 2048 bins).
+            radix_clear_bins(2048u);
+            for (uint j = TID; j < total_surv; j += 256u) {
+                uint k = U32x2RO(surv_row).v[j].x;
+                if ((k & RADIX_SHARD_MASK) == prefix)
+                    atomicAdd(rs_mem[(k >> 10u) & 2047u], 1u);
+            }
+            barrier();
+            radix_find_bin2048(rank_left);
+            uint bin1 = rs_scalar[0];
+            rank_left = rs_scalar[1];
+            prefix |= bin1 << 10u;
+
+            // Pass 2 on survivors: bits 9..0 (10 bits, 1024 bins).
+            radix_clear_bins(1024u);
+            for (uint j = TID; j < total_surv; j += 256u) {
+                uint k = U32x2RO(surv_row).v[j].x;
+                if ((k & 0xfffffc00u) == prefix)
+                    atomicAdd(rs_mem[k & 1023u], 1u);
+            }
+            barrier();
+            radix_find_bin1024(rank_left);
+            thresh = prefix | rs_scalar[0];
+            eq_needed = rs_scalar[1];
+            n_gt = 2048u - eq_needed;
+        }
+        radix_scatter_survivors_two_stage(surv_row, out_row, total_surv, thresh, n_gt, eq_needed);
+    } else {
+        // Heavy-tie fallback directly over `scores_row` starting from `bin0`.
+        uint mask = RADIX_SHARD_MASK;
+        radix_clear_bins(2048u);
+        radix_hist_scores_pass(scores_row, n, prefix, mask, 10u, 2047u);
+        radix_find_bin2048(rank_left);
+        prefix |= rs_scalar[0] << 10u;
+        mask |= 2047u << 10u;
+        rank_left = rs_scalar[1];
+
+        radix_clear_bins(1024u);
+        radix_hist_scores_pass(scores_row, n, prefix, mask, 0u, 1023u);
+        radix_find_bin1024(rank_left);
+        thresh = prefix | rs_scalar[0];
+        eq_needed = rs_scalar[1];
+        n_gt = 2048u - eq_needed;
+        radix_scatter_scores_two_stage(scores_row, out_row, n, thresh, n_gt, eq_needed);
     }
 }
 #endif
