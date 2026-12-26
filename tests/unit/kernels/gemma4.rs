@@ -1116,15 +1116,16 @@ fn moe_down_q8_0_tail_shuffle_matches_cpu() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(35);
     const UNWRITTEN: f32 = 1234.5;
-    for &(ff, ne, used, hid) in &[(128usize, 12usize, 9usize, 37usize), (192, 10, 6, 41)] {
+    for &(ff, ne, used, hid) in
+        &[(128usize, 12usize, 9usize, 37usize), (192, 10, 6, 41)]
+    {
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, ne * hid * ff);
         let dn = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, ff, ne * hid).unwrap();
         let dnw = decode(GgmlType::Q8_0, &raw);
         let m = 2usize;
         let mid = f32s(&mut rng, m * used * ff, -1.0, 1.0);
-        let sel: Vec<u32> = (0..m * used)
-            .map(|k| ((3 * (k / used) + k % used) % ne) as u32)
-            .collect();
+        let sel: Vec<u32> =
+            (0..m * used).map(|k| ((3 * (k / used) + k % used) % ne) as u32).collect();
         let wts = f32s(&mut rng, m * used, 0.1, 0.5);
         let out = tensor(&ctx, &vec![UNWRITTEN; m * hid + 64]);
         let tmid = tensor(&ctx, &mid);
@@ -3377,11 +3378,7 @@ mod i8_nax_tests {
         out
     }
 
-    fn unpack_mat_i8_g32(
-        raw: &[u8],
-        m: usize,
-        k: usize,
-    ) -> (Vec<i8>, Vec<(f32, f32)>) {
+    fn unpack_mat_i8_g32(raw: &[u8], m: usize, k: usize) -> (Vec<i8>, Vec<(f32, f32)>) {
         let k32 = k / 32;
         let mut codes = vec![0i8; m * k];
         let mut meta = vec![(0.0f32, 0.0f32); m * k32];
@@ -3408,7 +3405,8 @@ mod i8_nax_tests {
                 }
                 let m_off = meta_base + (row * k32 + g) * 8;
                 let sx = f32::from_le_bytes(raw[m_off..m_off + 4].try_into().unwrap());
-                let qs = f32::from_le_bytes(raw[m_off + 4..m_off + 8].try_into().unwrap());
+                let qs =
+                    f32::from_le_bytes(raw[m_off + 4..m_off + 8].try_into().unwrap());
                 meta[row * k32 + g] = (sx, qs);
             }
         }
@@ -3436,7 +3434,8 @@ mod i8_nax_tests {
             return;
         }
         let mut rng = StdRng::seed_from_u64(0x55AA_1234);
-        for &(m, k, n) in &[(16, 256, 64), (17, 512, 73), (64, 256, 128), (73, 512, 100)]
+        for &(m, k, n) in
+            &[(16, 256, 64), (17, 512, 73), (64, 256, 128), (73, 512, 100)]
         {
             let mut x = f32s(&mut rng, m * k, -1.5, 1.5);
             // Exercise near-zero zeroing (amax <= 2^-100) and NaN propagation.
@@ -3465,8 +3464,8 @@ mod i8_nax_tests {
                 let pad = if ti == 1 { 4usize } else { 0usize };
                 let mut padded = vec![0xA5u8; pad];
                 padded.extend_from_slice(&raw);
-                let buf =
-                    Tensor::from_bytes(&ctx, &padded, &[padded.len()], DType::I8).unwrap();
+                let buf = Tensor::from_bytes(&ctx, &padded, &[padded.len()], DType::I8)
+                    .unwrap();
                 let view = buf.view(pad, &[raw.len()]).unwrap();
                 let w = QWeight::new(view, ty, k, n).unwrap();
                 let w_f32 = decode(ty, &raw);
@@ -3483,10 +3482,8 @@ mod i8_nax_tests {
                 wants.push(want);
             }
             let sets: Vec<(&QWeight, &Tensor)> = weights.iter().zip(&outs).collect();
-            let policy = crate::kernels::projection::ProjectionRows {
-                len: m,
-                gemv_limit: 8,
-            };
+            let policy =
+                crate::kernels::projection::ProjectionRows { len: m, gemv_limit: 8 };
             assert!(policy.can_use_i8_kquant_raw(&ctx, &sets, &tx, &scratch));
             run(&ctx, |p| {
                 policy
@@ -3712,6 +3709,687 @@ mod i8_nax_tests {
                     "{gt:?}/{dt:?} m={m} ff={ff} mismatch at {idx}: actual={a} expected={e} (tol {tol})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn moe_gu_i8_matches_unfused_bit_exact() {
+        let ctx = ctx();
+        if !ctx.matrix16_int8() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x11A0_2026);
+        let cases: &[(GgmlType, GgmlType, usize, usize, usize, usize, usize)] = &[
+            // Q8_0 odd multiples of 32 (exercises h32=1 guard and F%64==32).
+            (GgmlType::Q8_0, GgmlType::Q8_0, 96, 96, 5, 4, 19),
+            // Q8_0 single-row and multi-tile shapes.
+            (GgmlType::Q8_0, GgmlType::Q8_0, 256, 64, 6, 4, 1),
+            (GgmlType::Q8_0, GgmlType::Q8_0, 256, 64, 6, 4, 73),
+            // Gemma4-26B-A4B F=704 with Q5_K gate_up and Q8_0 down.
+            (GgmlType::Q5K, GgmlType::Q8_0, 512, 704, 4, 2, 18),
+            // Eligible K-quant gate_up + K-quant down.
+            (GgmlType::Q4K, GgmlType::Q6K, 256, 256, 6, 4, 19),
+            (GgmlType::Q6K, GgmlType::Q5K, 256, 256, 6, 4, 17),
+            (GgmlType::Q5K, GgmlType::Q4K, 256, 256, 5, 4, 35),
+        ];
+
+        for &(gt, dt, hid, ff, ne, used, m) in cases {
+            let pairs = m * used;
+            let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
+            let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
+            let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).unwrap();
+            let dn = QWeight::from_bytes(&ctx, &dn_raw, dt, ff, ne * hid).unwrap();
+            let x = f32s(&mut rng, m * hid, -1.5, 1.5);
+            let sel: Vec<u32> = (0..pairs)
+                .map(|i| ((i / used * 3 + (i % used) * 2) % ne) as u32)
+                .collect();
+            let wts = f32s(&mut rng, pairs, 0.05, 0.8);
+            let tx = tensor(&ctx, &x);
+            let ts = u32s(&ctx, &sel);
+            let tw = tensor(&ctx, &wts);
+
+            let max_tiles = pairs.div_ceil(64) + ne;
+            let t_pairs = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
+            let t_tiles = Tensor::zeros(&ctx, &[3 * max_tiles], DType::U32).unwrap();
+            let t_count = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+            let x_i8 = Tensor::zeros(&ctx, &[m * hid + m * (hid / 32) * 8], DType::I8)
+                .unwrap();
+            let gu_f32 = zeros(&ctx, pairs * 2 * ff);
+            let mid_bytes = pairs * ff + pairs * (ff / 32) * 8;
+            let mid_unfused = Tensor::zeros(&ctx, &[mid_bytes], DType::I8).unwrap();
+            let mid_fused = Tensor::zeros(&ctx, &[mid_bytes], DType::I8).unwrap();
+            let dn_unfused = zeros(&ctx, pairs * hid);
+            let dn_fused = zeros(&ctx, pairs * hid);
+
+            let x_shift = used.trailing_zeros() as usize;
+            let outputs =
+                GroupTiles { pairs: &t_pairs, tiles: &t_tiles, tile_count: &t_count };
+            run(&ctx, |p| {
+                let mt = outputs
+                    .dispatch(&ctx, p, &ts, None, pairs, ne, 64, Grouping::Fixed)
+                    .unwrap();
+                quant_f32_to_i8_g32_moe_qs(&ctx, p, &tx, &x_i8, m, hid).unwrap();
+                p.memory_barrier().unwrap();
+                // Unfused: gemm_moe_i8 -> barrier -> moe_geglu_to_i8_g32.
+                gemm_moe_i8(
+                    &ctx,
+                    p,
+                    &gu,
+                    &x_i8,
+                    &gu_f32,
+                    &t_pairs,
+                    &t_tiles,
+                    &t_count,
+                    mt,
+                    2 * ff,
+                    x_shift,
+                    m,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+                moe_geglu_to_i8_g32(&ctx, p, &gu_f32, &tw, &mid_unfused, ff, pairs)
+                    .unwrap();
+                // Fused: single gemm_moe_gu_i8 dispatch.
+                gemm_moe_gu_i8(
+                    &ctx, p, &gu, &x_i8, &tw, &mid_fused, &t_pairs, &t_tiles, &t_count,
+                    mt, ff, x_shift, m, pairs,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+                gemm_moe_i8(
+                    &ctx,
+                    p,
+                    &dn,
+                    &mid_unfused,
+                    &dn_unfused,
+                    &t_pairs,
+                    &t_tiles,
+                    &t_count,
+                    mt,
+                    hid,
+                    0,
+                    pairs,
+                )
+                .unwrap();
+                gemm_moe_i8(
+                    &ctx, p, &dn, &mid_fused, &dn_fused, &t_pairs, &t_tiles, &t_count,
+                    mt, hid, 0, pairs,
+                )
+                .unwrap();
+            });
+
+            // 1. Exact packed codes, scale bits, and qsum bits (full raw bytes).
+            let u_raw = mid_unfused.raw_bytes();
+            let f_raw = mid_fused.raw_bytes();
+            let (u_codes, u_meta) = unpack_mat_i8_g32(u_raw, pairs, ff);
+            let (f_codes, f_meta) = unpack_mat_i8_g32(f_raw, pairs, ff);
+            assert_eq!(
+                f_codes, u_codes,
+                "{gt:?}/{dt:?} hid={hid} ff={ff} m={m}: packed int8 codes differ"
+            );
+            for (idx, (&(fsx, fqs), &(usx, uqs))) in
+                f_meta.iter().zip(&u_meta).enumerate()
+            {
+                assert_eq!(
+                    fsx.to_bits(),
+                    usx.to_bits(),
+                    "{gt:?}/{dt:?} hid={hid} ff={ff} m={m} meta[{idx}] sx bits differ"
+                );
+                assert_eq!(
+                    fqs.to_bits(),
+                    uqs.to_bits(),
+                    "{gt:?}/{dt:?} hid={hid} ff={ff} m={m} meta[{idx}] qsum bits differ"
+                );
+            }
+            assert_eq!(
+                f_raw, u_raw,
+                "{gt:?}/{dt:?} hid={hid} ff={ff} m={m}: raw MAT_I8_G32 bytes differ"
+            );
+
+            // 2. Exact final Down GEMM output bits.
+            let du = dn_unfused.to_f32().unwrap();
+            let df = dn_fused.to_f32().unwrap();
+            for (idx, (&a, &b)) in df.iter().zip(&du).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{gt:?}/{dt:?} hid={hid} ff={ff} m={m} down[{idx}] bits differ ({a} vs {b})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moe_gu_i8_edge_cases_bit_exact() {
+        let ctx = ctx();
+        if !ctx.matrix16_int8() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0xED6E_5511);
+
+        // Part A: Slotted missing experts (`u32::MAX`), duplicated routes
+        // (same token selecting the same expert across multiple slots with
+        // distinct routing weights), nonfinite inputs (NaN / +Inf / -Inf in x
+        // and weights), and tiny underflow values (`<= 2^-100`).
+        for &gt in &[GgmlType::Q8_0, GgmlType::Q5K] {
+            let (hid, ff, ne, n_slots, used, m) = (256, 64, 6, 4, 4, 21);
+            let pairs = m * used;
+            let gu_raw = random_blocks(&mut rng, gt, n_slots * 2 * ff * hid);
+            let dn_raw = random_blocks(&mut rng, GgmlType::Q8_0, n_slots * hid * ff);
+            let gu =
+                QWeight::from_bytes(&ctx, &gu_raw, gt, hid, n_slots * 2 * ff).unwrap();
+            let dn =
+                QWeight::from_bytes(&ctx, &dn_raw, GgmlType::Q8_0, ff, n_slots * hid)
+                    .unwrap();
+
+            let mut x = f32s(&mut rng, m * hid, -1.2, 1.2);
+            // Row 1: tiny subnormal/underflow values (below 2^-100).
+            for c in 0..hid {
+                x[hid + c] = 1e-35;
+            }
+            // Row 2: NaN in one group, finite elsewhere.
+            x[2 * hid + 13] = f32::NAN;
+            // Row 3: +Inf and -Inf.
+            x[3 * hid + 7] = f32::INFINITY;
+            x[3 * hid + 41] = f32::NEG_INFINITY;
+
+            // Experts 2 and 5 are missing (`u32::MAX`); experts 0, 1, 3, 4 map
+            // to slots 0, 1, 2, 3.
+            let slot_map: Vec<u32> = vec![0, 1, u32::MAX, 2, 3, u32::MAX];
+            // Include duplicated routes: token 0 picks expert 0 in all 4 slots,
+            // token 4 picks missing expert 2 twice and expert 1 twice.
+            let mut sel: Vec<u32> =
+                (0..pairs).map(|i| ((i / used * 5 + (i % used)) % ne) as u32).collect();
+            sel[0..4].copy_from_slice(&[0, 0, 0, 0]);
+            sel[4 * used..4 * used + 4].copy_from_slice(&[2, 2, 1, 1]);
+
+            let mut wts = f32s(&mut rng, pairs, 0.1, 0.9);
+            // Distinct weights on duplicated routes of token 0.
+            wts[0] = 0.125;
+            wts[1] = -0.375;
+            wts[2] = 0.75;
+            wts[3] = 1e-38; // tiny weight forcing amax <= 2^-100 underflow
+            // Non-finite weights on a live expert AND on a missing expert slot.
+            wts[4 * used] = f32::NAN; // missing expert 2 with NaN weight
+            wts[4 * used + 1] = 0.5; // missing expert 2 with finite weight
+            wts[5 * used + 2] = f32::INFINITY; // live expert with +Inf weight
+
+            let tx = tensor(&ctx, &x);
+            let ts = u32s(&ctx, &sel);
+            let t_slots = u32s(&ctx, &slot_map);
+            let tw = tensor(&ctx, &wts);
+
+            let max_tiles = pairs.div_ceil(64) + ne;
+            let t_pairs = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
+            let t_tiles = Tensor::zeros(&ctx, &[3 * max_tiles], DType::U32).unwrap();
+            let t_count = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+            let x_i8 = Tensor::zeros(&ctx, &[m * hid + m * (hid / 32) * 8], DType::I8)
+                .unwrap();
+            let gu_f32 = zeros(&ctx, pairs * 2 * ff);
+            let mid_bytes = pairs * ff + pairs * (ff / 32) * 8;
+            let mid_unfused = Tensor::zeros(&ctx, &[mid_bytes], DType::I8).unwrap();
+            let mid_fused = Tensor::zeros(&ctx, &[mid_bytes], DType::I8).unwrap();
+            let dn_unfused = zeros(&ctx, pairs * hid);
+            let dn_fused = zeros(&ctx, pairs * hid);
+
+            let x_shift = used.trailing_zeros() as usize;
+            let outputs =
+                GroupTiles { pairs: &t_pairs, tiles: &t_tiles, tile_count: &t_count };
+            run(&ctx, |p| {
+                let mt = outputs
+                    .dispatch(
+                        &ctx,
+                        p,
+                        &ts,
+                        Some((&t_slots, n_slots)),
+                        pairs,
+                        ne,
+                        64,
+                        Grouping::Fixed,
+                    )
+                    .unwrap();
+                quant_f32_to_i8_g32_moe_qs(&ctx, p, &tx, &x_i8, m, hid).unwrap();
+                p.memory_barrier().unwrap();
+                gemm_moe_i8(
+                    &ctx,
+                    p,
+                    &gu,
+                    &x_i8,
+                    &gu_f32,
+                    &t_pairs,
+                    &t_tiles,
+                    &t_count,
+                    mt,
+                    2 * ff,
+                    x_shift,
+                    m,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+                moe_geglu_to_i8_g32(&ctx, p, &gu_f32, &tw, &mid_unfused, ff, pairs)
+                    .unwrap();
+                gemm_moe_gu_i8(
+                    &ctx, p, &gu, &x_i8, &tw, &mid_fused, &t_pairs, &t_tiles, &t_count,
+                    mt, ff, x_shift, m, pairs,
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+                gemm_moe_i8(
+                    &ctx,
+                    p,
+                    &dn,
+                    &mid_unfused,
+                    &dn_unfused,
+                    &t_pairs,
+                    &t_tiles,
+                    &t_count,
+                    mt,
+                    hid,
+                    0,
+                    pairs,
+                )
+                .unwrap();
+                gemm_moe_i8(
+                    &ctx, p, &dn, &mid_fused, &dn_fused, &t_pairs, &t_tiles, &t_count,
+                    mt, hid, 0, pairs,
+                )
+                .unwrap();
+            });
+
+            let u_raw = mid_unfused.raw_bytes();
+            let f_raw = mid_fused.raw_bytes();
+            let (u_codes, u_meta) = unpack_mat_i8_g32(u_raw, pairs, ff);
+            let (f_codes, f_meta) = unpack_mat_i8_g32(f_raw, pairs, ff);
+            assert_eq!(f_codes, u_codes, "{gt:?} edge-case packed codes differ");
+            for (idx, (&(fsx, fqs), &(usx, uqs))) in
+                f_meta.iter().zip(&u_meta).enumerate()
+            {
+                assert_eq!(
+                    fsx.to_bits(),
+                    usx.to_bits(),
+                    "{gt:?} edge-case meta[{idx}] sx bits differ"
+                );
+                assert_eq!(
+                    fqs.to_bits(),
+                    uqs.to_bits(),
+                    "{gt:?} edge-case meta[{idx}] qsum bits differ"
+                );
+            }
+            // Spot-check NaN hygiene on row 2, row 3, and NaN/Inf weights.
+            for p_idx in [2 * used, 3 * used, 4 * used, 5 * used + 2] {
+                for g in 0..(ff / 32) {
+                    let (sx, qs) = f_meta[p_idx * (ff / 32) + g];
+                    assert_eq!(
+                        sx.to_bits(),
+                        0x7fc0_0000,
+                        "{gt:?} expected qNaN sx on pair {p_idx} g {g}"
+                    );
+                    assert_eq!(
+                        qs.to_bits(),
+                        0x7fc0_0000,
+                        "{gt:?} expected qNaN qsum on pair {p_idx} g {g}"
+                    );
+                }
+            }
+            // Spot-check tiny-value underflow zeroing on row 1 and pair 3.
+            for p_idx in [used, 3, 4 * used + 1] {
+                for g in 0..(ff / 32) {
+                    let (sx, qs) = f_meta[p_idx * (ff / 32) + g];
+                    assert_eq!(
+                        sx.to_bits(),
+                        0,
+                        "{gt:?} expected 0.0 sx on pair {p_idx} g {g}"
+                    );
+                    assert_eq!(
+                        qs.to_bits(),
+                        0,
+                        "{gt:?} expected 0.0 qsum on pair {p_idx} g {g}"
+                    );
+                    assert!(
+                        f_codes[p_idx * ff + g * 32..p_idx * ff + (g + 1) * 32]
+                            .iter()
+                            .all(|&c| c == 0),
+                        "{gt:?} expected all-zero codes on pair {p_idx} g {g}"
+                    );
+                }
+            }
+
+            let du = dn_unfused.to_f32().unwrap();
+            let df = dn_fused.to_f32().unwrap();
+            for (idx, (&a, &b)) in df.iter().zip(&du).enumerate() {
+                if a.is_nan() && b.is_nan() {
+                    continue;
+                }
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{gt:?} edge-case down[{idx}] bits differ ({a} vs {b})"
+                );
+            }
+        }
+
+        // Part B: Explicitly shuffled non-monotonic `pairs[]` across odd
+        // partial tile heights (1, 2, 15, 16, 17, 33, 63, 64) plus a missing
+        // slot tile (`u32::MAX`).
+        let tile_sizes: &[usize] = &[1, 2, 15, 16, 17, 33, 63, 64, 5];
+        let pairs: usize = tile_sizes.iter().sum(); // 216
+        let used = 4usize;
+        let m = pairs / used; // 54
+        let (hid, ff, ne) = (256, 64, 4);
+        let gu_raw = random_blocks(&mut rng, GgmlType::Q8_0, ne * 2 * ff * hid);
+        let gu = QWeight::from_bytes(&ctx, &gu_raw, GgmlType::Q8_0, hid, ne * 2 * ff)
+            .unwrap();
+        let x = f32s(&mut rng, m * hid, -1.0, 1.0);
+        let wts = f32s(&mut rng, pairs, -0.7, 0.7);
+
+        // Deterministic Fisher-Yates shuffle of 0..pairs.
+        let mut perm: Vec<u32> = (0..pairs as u32).collect();
+        for i in (1..pairs).rev() {
+            let j = rng.gen_range(0..=i);
+            perm.swap(i, j);
+        }
+        let mut tiles_host: Vec<u32> = Vec::new();
+        let mut off = 0usize;
+        for (ti, &sz) in tile_sizes.iter().enumerate() {
+            let exp =
+                if ti == tile_sizes.len() - 1 { u32::MAX } else { (ti % ne) as u32 };
+            tiles_host.extend_from_slice(&[exp, off as u32, sz as u32]);
+            off += sz;
+        }
+        let n_tiles = tile_sizes.len();
+        let tx = tensor(&ctx, &x);
+        let tw = tensor(&ctx, &wts);
+        let t_pairs = u32s(&ctx, &perm);
+        let t_tiles = u32s(&ctx, &tiles_host);
+        let t_count = u32s(&ctx, &[n_tiles as u32]);
+        let x_i8 =
+            Tensor::zeros(&ctx, &[m * hid + m * (hid / 32) * 8], DType::I8).unwrap();
+        let gu_f32 = zeros(&ctx, pairs * 2 * ff);
+        let mid_bytes = pairs * ff + pairs * (ff / 32) * 8;
+        let mid_unfused = Tensor::zeros(&ctx, &[mid_bytes], DType::I8).unwrap();
+        let mid_fused = Tensor::zeros(&ctx, &[mid_bytes], DType::I8).unwrap();
+        let x_shift = used.trailing_zeros() as usize;
+        run(&ctx, |p| {
+            quant_f32_to_i8_g32_moe_qs(&ctx, p, &tx, &x_i8, m, hid).unwrap();
+            p.memory_barrier().unwrap();
+            gemm_moe_i8(
+                &ctx,
+                p,
+                &gu,
+                &x_i8,
+                &gu_f32,
+                &t_pairs,
+                &t_tiles,
+                &t_count,
+                n_tiles,
+                2 * ff,
+                x_shift,
+                m,
+            )
+            .unwrap();
+            p.memory_barrier().unwrap();
+            moe_geglu_to_i8_g32(&ctx, p, &gu_f32, &tw, &mid_unfused, ff, pairs)
+                .unwrap();
+            gemm_moe_gu_i8(
+                &ctx, p, &gu, &x_i8, &tw, &mid_fused, &t_pairs, &t_tiles, &t_count,
+                n_tiles, ff, x_shift, m, pairs,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            mid_fused.raw_bytes(),
+            mid_unfused.raw_bytes(),
+            "shuffled-pairs partial tiles raw MAT_I8_G32 bytes differ"
+        );
+    }
+
+    /// Isolated interleaved 5x ABAB GPU timing benchmark comparing unfused
+    /// (`gemm_moe_i8` + barrier + `moe_geglu_to_i8_g32`) vs fused
+    /// (`gemm_moe_gu_i8`), both for the Gate+Up+GeGLU stage and the full
+    /// grouped MoE FFN on Gemma4-26B-A4B shapes (`H=2816, F=704, E=128, top8`).
+    #[test]
+    #[ignore = "timing only"]
+    fn moe_grouped_gu_i8_timing() {
+        let ctx = ctx();
+        if !ctx.matrix16_int8() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x64_7171);
+        let (hid, ff, ne, used) = (2816usize, 704usize, 128usize, 8usize);
+        let x_shift = used.trailing_zeros() as usize;
+
+        for &(label, gt, dt, m) in &[
+            ("q8_m1024", GgmlType::Q8_0, GgmlType::Q8_0, 1024usize),
+            ("q8_m4096", GgmlType::Q8_0, GgmlType::Q8_0, 4096usize),
+            ("q5k_q8_m1024", GgmlType::Q5K, GgmlType::Q8_0, 1024usize),
+            ("q5k_q8_m4096", GgmlType::Q5K, GgmlType::Q8_0, 4096usize),
+        ] {
+            let pairs = m * used;
+            let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
+            let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
+            let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).unwrap();
+            let dn = QWeight::from_bytes(&ctx, &dn_raw, dt, ff, ne * hid).unwrap();
+            let x = f32s(&mut rng, m * hid, -1.0, 1.0);
+            let sel: Vec<u32> =
+                (0..pairs).map(|i| ((i * 7 + (i / used) * 13) % ne) as u32).collect();
+            let wts = f32s(&mut rng, pairs, 0.05, 0.4);
+            let tx = tensor(&ctx, &x);
+            let ts = u32s(&ctx, &sel);
+            let tw = tensor(&ctx, &wts);
+            let out = zeros(&ctx, m * hid);
+            let sc = MoeGroupScratch::new(&ctx, m, used, ne, ff, hid).unwrap();
+            // Prepare `sc.pairs`, `sc.tiles`, `sc.tile_count`, `sc.xb` once for
+            // the Gate+Up-only measurement.
+            let mut max_tiles = 0usize;
+            run(&ctx, |p| {
+                max_tiles = GroupTiles {
+                    pairs: &sc.pairs,
+                    tiles: &sc.tiles,
+                    tile_count: &sc.tile_count,
+                }
+                .dispatch(&ctx, p, &ts, None, pairs, ne, 64, Grouping::Fixed)
+                .unwrap();
+                quant_f32_to_i8_g32_moe_qs(&ctx, p, &tx, &sc.xb, m, hid).unwrap();
+            });
+
+            let iters = if m >= 4096 { 3usize } else { 6usize };
+
+            // 1. Gate+Up (+ GeGLU + quant) stage only.
+            let run_gu_unfused = || -> f64 {
+                let pass = ctx.begin_concurrent().unwrap();
+                for _ in 0..iters {
+                    gemm_moe_i8(
+                        &ctx,
+                        &pass,
+                        &gu,
+                        &sc.xb,
+                        &sc.gate_up,
+                        &sc.pairs,
+                        &sc.tiles,
+                        &sc.tile_count,
+                        max_tiles,
+                        2 * ff,
+                        x_shift,
+                        m,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                    moe_geglu_to_i8_g32(
+                        &ctx,
+                        &pass,
+                        &sc.gate_up,
+                        &tw,
+                        &sc.mid,
+                        ff,
+                        pairs,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                }
+                let done = pass.commit().unwrap().wait_retain().unwrap();
+                let t = done.timing().unwrap();
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+            };
+            let run_gu_fused = || -> f64 {
+                let pass = ctx.begin_concurrent().unwrap();
+                for _ in 0..iters {
+                    gemm_moe_gu_i8(
+                        &ctx,
+                        &pass,
+                        &gu,
+                        &sc.xb,
+                        &tw,
+                        &sc.mid,
+                        &sc.pairs,
+                        &sc.tiles,
+                        &sc.tile_count,
+                        max_tiles,
+                        ff,
+                        x_shift,
+                        m,
+                        pairs,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                }
+                let done = pass.commit().unwrap().wait_retain().unwrap();
+                let t = done.timing().unwrap();
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+            };
+
+            // 2. Full grouped MoE FFN (GroupTiles + quant X + Gate+Up + Down + combine).
+            let run_ffn = |fused: bool| -> f64 {
+                let combine = ctx
+                    .pipeline("gemma4_moe_combine", SOURCE, MslVersion::V3_1)
+                    .unwrap();
+                let pass = ctx.begin_concurrent().unwrap();
+                for _ in 0..iters {
+                    let mt = GroupTiles {
+                        pairs: &sc.pairs,
+                        tiles: &sc.tiles,
+                        tile_count: &sc.tile_count,
+                    }
+                    .dispatch(&ctx, &pass, &ts, None, pairs, ne, 64, Grouping::Fixed)
+                    .unwrap();
+                    quant_f32_to_i8_g32_moe_qs(&ctx, &pass, &tx, &sc.xb, m, hid)
+                        .unwrap();
+                    pass.memory_barrier().unwrap();
+                    if fused {
+                        gemm_moe_gu_i8(
+                            &ctx,
+                            &pass,
+                            &gu,
+                            &sc.xb,
+                            &tw,
+                            &sc.mid,
+                            &sc.pairs,
+                            &sc.tiles,
+                            &sc.tile_count,
+                            mt,
+                            ff,
+                            x_shift,
+                            m,
+                            pairs,
+                        )
+                        .unwrap();
+                    } else {
+                        gemm_moe_i8(
+                            &ctx,
+                            &pass,
+                            &gu,
+                            &sc.xb,
+                            &sc.gate_up,
+                            &sc.pairs,
+                            &sc.tiles,
+                            &sc.tile_count,
+                            mt,
+                            2 * ff,
+                            x_shift,
+                            m,
+                        )
+                        .unwrap();
+                        pass.memory_barrier().unwrap();
+                        moe_geglu_to_i8_g32(
+                            &ctx,
+                            &pass,
+                            &sc.gate_up,
+                            &tw,
+                            &sc.mid,
+                            ff,
+                            pairs,
+                        )
+                        .unwrap();
+                    }
+                    pass.memory_barrier().unwrap();
+                    gemm_moe_i8(
+                        &ctx,
+                        &pass,
+                        &dn,
+                        &sc.mid,
+                        &sc.down,
+                        &sc.pairs,
+                        &sc.tiles,
+                        &sc.tile_count,
+                        mt,
+                        hid,
+                        0,
+                        pairs,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                    pass.dispatch_at(
+                        &combine,
+                        &[sc.down.binding(), out.binding()],
+                        &[&u32_bytes(hid), &u32_bytes(used)],
+                        Grid::Threads { grid: (hid, m, 1), threadgroup: (256, 1, 1) },
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                }
+                let done = pass.commit().unwrap().wait_retain().unwrap();
+                let t = done.timing().unwrap();
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+            };
+
+            for _ in 0..3 {
+                let _ = run_gu_unfused();
+                let _ = run_gu_fused();
+            }
+            let (mut gu_u, mut gu_f) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                gu_u.push(run_gu_unfused());
+                gu_f.push(run_gu_fused());
+            }
+            let (gu_u_raw, gu_f_raw) = (gu_u.clone(), gu_f.clone());
+            gu_u.sort_by(f64::total_cmp);
+            gu_f.sort_by(f64::total_cmp);
+            let gu_um = gu_u[2];
+            let gu_fm = gu_f[2];
+            eprintln!(
+                "G4_GU_ONLY {label}: unfused={gu_um:.3}ms fused={gu_fm:.3}ms saved={:.3}ms ({:+.2}%) raw_u={gu_u_raw:.3?} raw_f={gu_f_raw:.3?}",
+                gu_um - gu_fm,
+                (gu_um - gu_fm) / gu_um * 100.0,
+            );
+
+            for _ in 0..2 {
+                let _ = run_ffn(false);
+                let _ = run_ffn(true);
+            }
+            let (mut ffn_u, mut ffn_f) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                ffn_u.push(run_ffn(false));
+                ffn_f.push(run_ffn(true));
+            }
+            let (ffn_u_raw, ffn_f_raw) = (ffn_u.clone(), ffn_f.clone());
+            ffn_u.sort_by(f64::total_cmp);
+            ffn_f.sort_by(f64::total_cmp);
+            let ffn_um = ffn_u[2];
+            let ffn_fm = ffn_f[2];
+            eprintln!(
+                "G4_FFN_FULL {label}: unfused={ffn_um:.3}ms fused={ffn_fm:.3}ms saved={:.3}ms ({:+.2}%) raw_u={ffn_u_raw:.3?} raw_f={ffn_f_raw:.3?}",
+                ffn_um - ffn_fm,
+                (ffn_um - ffn_fm) / ffn_um * 100.0,
+            );
         }
     }
 }
