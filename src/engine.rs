@@ -11,7 +11,7 @@ pub(crate) mod draft_vocab;
 pub mod media;
 pub mod memory;
 pub mod ngram;
-pub(crate) mod prefill;
+pub mod prefill;
 pub(crate) mod proposals;
 pub(crate) mod rows;
 pub mod scheduling;
@@ -1170,6 +1170,59 @@ pub trait Prefill: ModelState {
     ) -> Result<Vec<(media::MediaSpan, Vec<f32>)>> {
         let _ = (ctx, scratch, media, reused);
         anyhow::bail!("this model has no multimodal towers loaded")
+    }
+
+    /// Safe sub-chunk slicing bounds for decode-contended prefill scheduling.
+    ///
+    /// Returns `None` for backends that do not opt into bounded prefill
+    /// slicing; callers then fall back to full [`Self::prefill_until`] chunks.
+    fn prefill_chunk_constraints(&self) -> Option<prefill::PrefillChunkConstraints> {
+        None
+    }
+
+    /// Runs a single bounded prefill slice of at most `max_tokens` from
+    /// `tokens` without a draw, stopping before executing if `stop()` returns
+    /// true. The state is left at a valid resumable boundary with all
+    /// assistant/speculative context updated for the fed slice.
+    ///
+    /// The default implementation ignores `max_tokens` and runs one full chunk
+    /// via [`Self::prefill_until`].
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_step_bounded(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        tokens: &[u32],
+        vision: Option<&media::VisionInput<'_>>,
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let _ = max_tokens;
+        let first = std::cell::Cell::new(true);
+        let one_chunk = || stop() || !first.replace(false);
+        self.prefill_until(ctx, state, scratch, tokens, vision, &one_chunk)
+    }
+
+    /// Bounded single-slice counterpart of [`Self::prefill_until_media`] for
+    /// multimodal prompts carrying soft-token embedding spans. Backends with
+    /// indivisible non-causal media spans keep each such span intact rather
+    /// than splitting across it.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_step_media_bounded(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        tokens: &[u32],
+        media: &[(media::MediaSpan, &[f32])],
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let _ = max_tokens;
+        let first = std::cell::Cell::new(true);
+        let one_chunk = || stop() || !first.replace(false);
+        self.prefill_until_media(ctx, state, scratch, tokens, media, &one_chunk)
     }
 
     /// [`Self::prefill_until`] for a multimodal prompt carrying
