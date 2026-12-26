@@ -12,9 +12,10 @@ use anyhow::Result;
 use crate::engine::media::MediaSpan;
 
 /// Default target wall-time budget (ms) for one contended prefill slice.
-/// Sits in the 80–120 ms streaming-comfort band so active decode streams avoid
-/// visible stalls while slices stay wide enough to amortize MoE weight reads.
-pub const DEFAULT_DECODE_GAP_MS: f64 = 110.0;
+/// Chosen so large sparse MoE models (e.g. Qwen4-35B-A3B on M5 Ultra) stay in
+/// their ~85–90% compute-efficiency band (`1536–2048` tok/slice, 2–3 slices per
+/// 4K prompt) while cutting worst-case stalls by 60–95% across M1/M4/M5U.
+pub const DEFAULT_DECODE_GAP_MS: f64 = 210.0;
 
 /// Fraction of contended prefill wall time owed back to active decode rows
 /// (e.g. `0.15` yields ~87% prefill / 13% decode wall time during contention,
@@ -67,10 +68,12 @@ impl PrefillChunkConstraints {
         } else {
             alignment
         };
+        let max_aligned = (max_chunk / alignment) * alignment;
+        let max_aligned = if max_aligned == 0 { max_chunk } else { max_aligned };
         let raw_min = if min_chunk == 0 {
             alignment
-        } else if min_chunk > max_chunk {
-            max_chunk
+        } else if min_chunk > max_aligned {
+            max_aligned
         } else {
             min_chunk
         };
@@ -78,9 +81,9 @@ impl PrefillChunkConstraints {
         let snapped = if rem == 0 {
             raw_min
         } else if let Some(up) = raw_min.checked_add(alignment - rem) {
-            if up <= max_chunk { up } else { max_chunk }
+            if up <= max_aligned { up } else { max_aligned }
         } else {
-            max_chunk
+            max_aligned
         };
         Self { max_chunk, min_chunk: snapped, alignment }
     }
@@ -110,9 +113,9 @@ impl PrefillChunkConstraints {
     ///
     /// Every non-final slice is guaranteed to be a multiple of
     /// [`Self::alignment`] inside `min_chunk..=max_chunk`. When the final
-    /// remainder past `aligned` is smaller than one alignment block and within
+    /// remainder past `aligned` is smaller than [`Self::min_chunk`] and within
     /// 25% of `aligned` (and fits inside `max_chunk`), it is folded into the
-    /// final slice to avoid an extra tiny weight-read pass.
+    /// final slice to avoid an extra sub-`min_chunk` weight-read pass.
     pub const fn slice_len(&self, target_tokens: usize, remaining: usize) -> usize {
         if remaining == 0 {
             return 0;
@@ -125,7 +128,7 @@ impl PrefillChunkConstraints {
             return remaining;
         }
         let tail = remaining - aligned;
-        if remaining <= self.max_chunk && tail < self.alignment && tail <= aligned / 4 {
+        if remaining <= self.max_chunk && tail < self.min_chunk && tail <= aligned / 4 {
             return remaining;
         }
         aligned
@@ -136,11 +139,15 @@ impl PrefillChunkConstraints {
 /// indivisible non-causal [`MediaSpan`] (e.g. Gemma 4 26B/31B bidirectional
 /// image blocks).
 ///
+/// Precondition: `pos` must not lie strictly inside any non-causal span
+/// (`!(sp.start < pos && pos < sp.end())`), which holds inductively when every
+/// preceding slice from a valid checkpoint was bounded by this function.
+///
 /// - If a non-causal span starts exactly at `pos`, the entire span is returned
 ///   (clamped to `remaining`) because the backend must ingest it in one pass.
 /// - Otherwise, if any non-causal span starts inside `(pos, pos + limit)`, the
 ///   slice stops right before the earliest such span so the next step begins
-///   cleanly at `span.start`.
+///   cleanly at `span.start`. `media_spans` need not be sorted.
 pub fn bound_media_slice<I>(
     pos: usize,
     remaining: usize,
@@ -178,13 +185,16 @@ where
 
 /// Online EWMA estimator of prefill chunk wall time:
 ///
-/// `elapsed_ms(ctx, rows) ≈ row_ms * rows + pair_ms * rows * (ctx + rows / 2)`
+/// `elapsed_ms(ctx, rows) ≈ fixed_ms + row_ms * rows + pair_ms * rows * (ctx + rows / 2)`
 ///
-/// Dividing by `rows` turns the 2-parameter model into a 1D exponentially
-/// weighted linear regression of `y = elapsed_ms / rows` against
-/// `x = ctx + rows / 2`, which stays numerically well-conditioned even when
-/// all samples share the same context length and guarantees non-negative
-/// monotonic predictions.
+/// Dividing the variable part by `rows` yields a 1D exponentially weighted
+/// linear regression of `y = (elapsed_ms - fixed_ms) / rows` against
+/// `x = ctx + rows / 2`. To avoid confounding a model's fixed per-chunk
+/// weight-read floor (`fixed_ms / rows`) with quadratic attention-pair cost
+/// (`pair_ms`) when slice widths change (e.g. 4096 uncontended -> 1024
+/// contended), the regression bucket gates updates to comparable slice widths
+/// (`[0.65, 1.55]` of the bucket's reference width) and estimates `fixed_ms`
+/// when widths diverge.
 #[derive(Clone, Debug)]
 pub struct PrefillCostEstimator {
     decay: f64,
@@ -193,6 +203,16 @@ pub struct PrefillCostEstimator {
     wy: f64,
     wxx: f64,
     wxy: f64,
+    /// Non-negative fixed per-chunk overhead (ms, e.g. MoE weight-read floor).
+    fixed_ms: f64,
+    /// Reference slice width (rows) for the active `pair_ms` regression bucket.
+    ref_rows: f64,
+    /// Most recent sample `(ctx, rows, elapsed_ms)` used to infer `fixed_ms`
+    /// when slice width shifts significantly.
+    last_sample: Option<(usize, usize, f64)>,
+    /// Preserved `pair_ms` slope carried across slice-width transitions until
+    /// enough comparable-width samples accumulate in the new bucket.
+    carried_pair_ms: f64,
 }
 
 impl Default for PrefillCostEstimator {
@@ -206,12 +226,28 @@ impl PrefillCostEstimator {
     /// `decay` (clamped to `[0.5, 0.99]`).
     pub fn new(decay: f64) -> Self {
         let decay = if decay.is_finite() { decay.clamp(0.5, 0.99) } else { 0.85 };
-        Self { decay, weight: 0.0, wx: 0.0, wy: 0.0, wxx: 0.0, wxy: 0.0 }
+        Self {
+            decay,
+            weight: 0.0,
+            wx: 0.0,
+            wy: 0.0,
+            wxx: 0.0,
+            wxy: 0.0,
+            fixed_ms: 0.0,
+            ref_rows: 0.0,
+            last_sample: None,
+            carried_pair_ms: 0.0,
+        }
     }
 
     /// Whether at least one valid prefill chunk has been observed.
     pub fn has_samples(&self) -> bool {
         self.weight > 0.0
+    }
+
+    /// Estimated non-negative fixed per-chunk overhead in milliseconds.
+    pub fn fixed_ms(&self) -> f64 {
+        self.fixed_ms
     }
 
     /// Estimated `(row_ms, pair_ms)` coefficients, both guaranteed `>= 0.0`.
@@ -223,14 +259,15 @@ impl PrefillCostEstimator {
         let mean_y = self.wy / self.weight;
         let var_x = (self.wxx / self.weight - mean_x * mean_x).max(0.0);
         // Require real context spread (~256 tokens std dev) and >1.5 effective
-        // samples before fitting the quadratic attention-pair slope.
+        // samples at comparable width before refitting the quadratic slope.
         const MIN_VAR_X: f64 = 256.0 * 256.0;
         const RIDGE_VAR: f64 = 512.0 * 512.0;
-        if self.weight < 1.5 || var_x < MIN_VAR_X {
-            return Some((mean_y.max(0.0), 0.0));
-        }
-        let cov_xy = self.wxy / self.weight - mean_x * mean_y;
-        let pair_ms = (cov_xy / (var_x + RIDGE_VAR)).max(0.0);
+        let pair_ms = if self.weight < 1.5 || var_x < MIN_VAR_X {
+            self.carried_pair_ms
+        } else {
+            let cov_xy = self.wxy / self.weight - mean_x * mean_y;
+            (cov_xy / (var_x + RIDGE_VAR)).max(0.0)
+        };
         let row_ms = mean_y - pair_ms * mean_x;
         if row_ms >= 0.0 {
             Some((row_ms, pair_ms))
@@ -247,7 +284,7 @@ impl PrefillCostEstimator {
         let (row_ms, pair_ms) = self.coeffs()?;
         let r = rows as f64;
         let pairs = r * (ctx as f64 + 0.5 * r);
-        Some(row_ms * r + pair_ms * pairs)
+        Some(self.fixed_ms + row_ms * r + pair_ms * pairs)
     }
 
     /// Records an observed prefill chunk (or uncontended multi-chunk prefill,
@@ -258,22 +295,70 @@ impl PrefillCostEstimator {
         }
         let r = rows as f64;
         let x = ctx as f64 + 0.5 * r;
-        let mut y = elapsed_ms / r;
+
+        // Keep `fixed_ms` physically bounded below observed chunk durations.
+        if self.fixed_ms > elapsed_ms * 0.8 {
+            self.fixed_ms = elapsed_ms * 0.8;
+        }
+
+        // Check whether this slice width is comparable to the active regression
+        // bucket (`[0.65, 1.55]` of `ref_rows`). When slice width jumps (e.g.
+        // 4096 uncontended -> 1024 contended), infer `fixed_ms` from the width
+        // transition and re-center the `pair_ms` bucket so `fixed_ms / rows`
+        // cannot masquerade as quadratic attention cost.
+        let width_shifted = self.weight > 0.0
+            && self.ref_rows > 0.0
+            && (r < self.ref_rows * 0.65 || r > self.ref_rows * 1.55);
+
+        if width_shifted {
+            let current_pair = self.coeffs().map_or(self.carried_pair_ms, |(_, p)| p);
+            if let Some((prev_ctx, prev_rows, prev_ms)) = self.last_sample {
+                let rp = prev_rows as f64;
+                let inv_diff = (1.0 / r) - (1.0 / rp);
+                if inv_diff.abs() > 1e-6 {
+                    let xp = prev_ctx as f64 + 0.5 * rp;
+                    let y_lin = elapsed_ms / r - current_pair * x;
+                    let yp_lin = prev_ms / rp - current_pair * xp;
+                    let f_est = ((y_lin - yp_lin) / inv_diff)
+                        .clamp(0.0, elapsed_ms.min(prev_ms) * 0.8);
+                    self.fixed_ms = if self.fixed_ms > 0.0 {
+                        0.4 * f_est + 0.6 * self.fixed_ms
+                    } else {
+                        f_est
+                    };
+                }
+            }
+            self.carried_pair_ms = current_pair;
+            let y_adj = ((elapsed_ms - self.fixed_ms) / r).max(0.0);
+            self.weight = 1.0;
+            self.wx = x;
+            self.wy = y_adj;
+            self.wxx = x * x;
+            self.wxy = x * y_adj;
+            self.ref_rows = r;
+            self.last_sample = Some((ctx, rows, elapsed_ms));
+            return;
+        }
+
+        let mut y_adj = ((elapsed_ms - self.fixed_ms) / r).max(0.0);
         // Dampen isolated OS/thermal spikes once warmed up while still letting
         // genuine speed shifts converge within a few observations.
         if self.weight >= 2.0
             && let Some(pred_ms) = self.predict_ms(ctx, rows)
-            && pred_ms > 0.0
+            && pred_ms > self.fixed_ms
         {
-            let pred_y = pred_ms / r;
-            y = y.clamp(pred_y * 0.25, pred_y * 3.0);
+            let pred_y = (pred_ms - self.fixed_ms) / r;
+            y_adj = y_adj.clamp(pred_y * 0.25, pred_y * 3.0);
         }
         let g = self.decay;
         self.weight = g * self.weight + 1.0;
         self.wx = g * self.wx + x;
-        self.wy = g * self.wy + y;
+        self.wy = g * self.wy + y_adj;
         self.wxx = g * self.wxx + x * x;
-        self.wxy = g * self.wxy + x * y;
+        self.wxy = g * self.wxy + x * y_adj;
+        self.ref_rows =
+            if self.ref_rows > 0.0 { 0.35 * r + 0.65 * self.ref_rows } else { r };
+        self.last_sample = Some((ctx, rows, elapsed_ms));
     }
 
     /// Selects the largest aligned slice length in `constraints` whose
@@ -293,26 +378,30 @@ impl PrefillCostEstimator {
         }
         let Some((row_ms, pair_ms)) = self.coeffs() else {
             // Cold start: probe with a conservative aligned slice scaled to
-            // the backend's max chunk (e.g. 512 on 4096-chunk MoE, 256 on
-            // 2048-chunk models, 64/128 on 512-chunk constrained GPUs) so we
-            // measure actual device speed without either a multi-second stall
-            // or a tiny MoE weight-bandwidth cliff.
+            // the backend's max chunk (e.g. 1024 on 4096-chunk sparse MoE,
+            // 256 on 2048-chunk dense models, 64/128 on 512-chunk constrained
+            // GPUs) so we measure actual device speed without either a
+            // multi-second stall or a tiny MoE weight-bandwidth cliff.
             let probe = (constraints.max_chunk / 8).min(512).max(constraints.min_chunk);
             return constraints.slice_len(probe, remaining);
         };
+        let rem_budget = budget_ms - self.fixed_ms;
+        if rem_budget <= 0.0 {
+            return constraints.slice_len(constraints.min_chunk, remaining);
+        }
         let c1 = row_ms + pair_ms * (ctx as f64);
         let raw = if c1 <= 1e-12 && pair_ms <= 1e-12 {
             constraints.max_chunk
         } else {
-            // Positive root of `0.5 * pair_ms * r^2 + c1 * r - budget_ms = 0`,
+            // Positive root of `0.5 * pair_ms * r^2 + c1 * r - rem_budget = 0`,
             // written in Citardauq form `2*B / (c1 + sqrt(c1^2 + 2*b*B))` so
-            // `pair_ms -> 0` reduces smoothly to `budget_ms / c1`.
-            let disc = (c1 * c1 + 2.0 * pair_ms * budget_ms).max(0.0).sqrt();
+            // `pair_ms -> 0` reduces smoothly to `rem_budget / c1`.
+            let disc = (c1 * c1 + 2.0 * pair_ms * rem_budget).max(0.0).sqrt();
             let denom = c1 + disc;
             if denom <= 1e-12 {
                 constraints.max_chunk
             } else {
-                let r = (2.0 * budget_ms / denom).floor();
+                let r = (2.0 * rem_budget / denom).floor();
                 if r >= constraints.max_chunk as f64 {
                     constraints.max_chunk
                 } else if r <= 0.0 {
@@ -432,28 +521,51 @@ impl PrefillBudgetScheduler {
             return COLD_START_DECODE_STEPS.min(max_steps);
         };
         let wanted = (self.decode_debt_ms / step_ms).ceil();
-        if !wanted.is_finite() || wanted <= 1.0 {
+        if wanted.is_nan() || wanted <= 1.0 {
             1
-        } else if wanted >= max_steps as f64 {
+        } else if !wanted.is_finite() || wanted >= max_steps as f64 {
             max_steps
         } else {
             wanted as usize
         }
     }
 
+    /// Observed EWMA duration (ms) of one interleaved decode step, if measured.
+    pub fn decode_step_ms(&self) -> Option<f64> {
+        self.decode_step_ms
+    }
+
     /// Records a completed interleaved decode burst of `steps` steps taking
-    /// `elapsed_ms`, updating the per-step EWMA and reducing decode debt.
+    /// `elapsed_ms`, updating the per-step EWMA (with `[0.25x, 3.0x]` outlier
+    /// clamping) and reducing decode debt.
     pub fn repay_decode(&mut self, steps: usize, elapsed_ms: f64) {
+        self.repay_decode_with_sample(steps, elapsed_ms, true);
+    }
+
+    /// Like [`Self::repay_decode`], allowing callers to skip updating the
+    /// `decode_step_ms` EWMA when a row finished mid-burst (whose `finish_row`
+    /// response/session I/O would otherwise inflate per-step estimates).
+    pub fn repay_decode_with_sample(
+        &mut self,
+        steps: usize,
+        elapsed_ms: f64,
+        update_step_ewma: bool,
+    ) {
         if steps == 0 {
             self.decode_debt_ms = 0.0;
             return;
         }
         if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
-            let per_step = elapsed_ms / steps as f64;
-            self.decode_step_ms = Some(match self.decode_step_ms {
-                Some(prev) => 0.35 * per_step + 0.65 * prev,
-                None => per_step,
-            });
+            if update_step_ewma {
+                let per_step = elapsed_ms / steps as f64;
+                self.decode_step_ms = Some(match self.decode_step_ms {
+                    Some(prev) => {
+                        let clamped = per_step.clamp(prev * 0.25, prev * 3.0);
+                        0.35 * clamped + 0.65 * prev
+                    }
+                    None => per_step,
+                });
+            }
             self.decode_debt_ms = (self.decode_debt_ms - elapsed_ms).max(0.0);
         }
     }

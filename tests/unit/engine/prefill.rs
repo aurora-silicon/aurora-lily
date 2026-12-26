@@ -66,15 +66,21 @@ fn constraints_sanitize_align_and_handle_tails() {
     assert_eq!(c.slice_len(500, 4096), 448);
     // Remaining shorter than aligned finishes in one pass.
     assert_eq!(c.slice_len(512, 300), 300);
-    // Tiny tail (< alignment and <= 25% of aligned) folds into the final slice.
+    // Tail shorter than min_chunk and <= 25% of aligned folds into the final slice.
     assert_eq!(c.slice_len(512, 512 + 40), 552);
-    // Larger tail (> 25% of aligned or >= alignment) splits cleanly at alignment.
+    assert_eq!(c.slice_len(512, 512 + 120), 632);
+    // Sparse MoE (min_chunk = 1024): folds sub-min_chunk tail <= 25% of aligned.
+    let moe = PrefillChunkConstraints::new(4096, 1024, 64);
+    assert_eq!(moe.slice_len(1536, 1536 + 384), 1920);
+    // Larger tail (> 25% of aligned or >= min_chunk) splits cleanly at alignment.
     assert_eq!(c.slice_len(128, 128 + 48), 128);
-    assert_eq!(c.slice_len(512, 512 + 64), 512);
+    assert_eq!(c.slice_len(512, 512 + 128), 512);
+    assert_eq!(moe.slice_len(1536, 1536 + 448), 1536);
     // Zero remaining yields zero.
     assert_eq!(c.slice_len(512, 0), 0);
 
-    // Edge cases: alignment > max_chunk, min_chunk unaligned, zero inputs.
+    // Edge cases: alignment > max_chunk, min_chunk unaligned, max_chunk not
+    // divisible by alignment (must snap down so min_chunk stays aligned).
     let small = PrefillChunkConstraints::new(32, 10, 64);
     assert_eq!(small.max_chunk, 32);
     assert_eq!(small.alignment, 32);
@@ -82,6 +88,12 @@ fn constraints_sanitize_align_and_handle_tails() {
 
     let unaligned_min = PrefillChunkConstraints::new(512, 70, 64);
     assert_eq!(unaligned_min.min_chunk, 128);
+
+    let non_multiple_max = PrefillChunkConstraints::new(100, 80, 64);
+    assert_eq!(non_multiple_max.max_chunk, 100);
+    assert_eq!(non_multiple_max.alignment, 64);
+    assert_eq!(non_multiple_max.min_chunk, 64);
+    assert!(non_multiple_max.align_down(90).is_multiple_of(64));
 }
 
 #[test]
@@ -98,6 +110,12 @@ fn bound_media_slice_never_splits_non_causal_spans() {
     assert_eq!(bound_media_slice(356, 644, 128, spans), 128);
     // Non-causal span strictly beyond the requested slice does not affect it.
     assert_eq!(bound_media_slice(0, 1000, 64, spans), 64);
+    // Unsorted media spans still stop at the earliest non-causal span.
+    let unsorted = [
+        MediaSpan { start: 300, len: 64, non_causal: true },
+        MediaSpan { start: 120, len: 64, non_causal: true },
+    ];
+    assert_eq!(bound_media_slice(0, 1000, 512, unsorted), 120);
 }
 
 #[test]
@@ -129,8 +147,9 @@ fn contended_estimator_shrinks_by_measured_speed_and_context_length() {
         let r = rows as f64;
         0.09 * r + 4.0e-6 * r * (ctx as f64 + 0.5 * r)
     };
-    // Observe across increasing contexts so both linear and quadratic terms fit.
-    for &(ctx, rows) in &[(0, 1024), (2048, 1024), (8192, 512), (16384, 512)] {
+    // Observe across increasing contexts at comparable width so both linear
+    // and quadratic terms fit cleanly.
+    for &(ctx, rows) in &[(0, 1024), (2048, 1024), (8192, 1024), (16384, 1024)] {
         sched.observe_prefill(ctx, rows, true_ms(ctx, rows));
     }
 
@@ -164,6 +183,71 @@ fn contended_estimator_shrinks_by_measured_speed_and_context_length() {
     let mut m1_sched = PrefillBudgetScheduler::default();
     m1_sched.observe_prefill(0, 512, 4400.0);
     assert_eq!(m1_sched.plan_slice(m1_c, 1, 0, 4096), 64);
+}
+
+#[test]
+fn fixed_moe_weight_floor_is_not_misattributed_to_quadratic_pair_cost() {
+    // Pure linear + fixed MoE weight-read floor (`F = 50 ms`, `row_ms = 0.11`,
+    // `pair_ms = 0.0`). Moving from an uncontended 4096-row pass at ctx=0 to a
+    // smaller 1024-row contended slice at ctx=4096 must infer `fixed_ms` rather
+    // than attributing `F / rows` to `pair_ms`.
+    let mut est = PrefillCostEstimator::default();
+    let true_ms = |rows: usize| 50.0 + 0.11 * rows as f64;
+    est.observe(0, 4096, true_ms(4096));
+    est.observe(4096, 1024, true_ms(1024));
+
+    let (row_ms, pair_ms) = est.coeffs().unwrap_or((0.0, f64::INFINITY));
+    assert!(
+        pair_ms < 1e-9,
+        "fixed weight floor leaked into quadratic pair_ms: {pair_ms}"
+    );
+    assert!(
+        (est.fixed_ms() - 50.0).abs() < 2.0,
+        "expected fixed_ms ~50 ms, got {:.2}",
+        est.fixed_ms()
+    );
+    assert!((row_ms - 0.11).abs() < 0.01, "expected row_ms ~0.11, got {row_ms:.4}");
+    // At 32K context, predicted cost should stay close to true ~162.6 ms.
+    let pred_32k = est.predict_ms(32768, 1024).unwrap_or(0.0);
+    assert!(
+        (pred_32k - true_ms(1024)).abs() < 5.0,
+        "32K prediction drifted: {pred_32k:.1} ms vs {:.1} ms",
+        true_ms(1024)
+    );
+}
+
+#[test]
+fn decode_step_ewma_clamps_outliers_skips_dirty_samples_and_handles_inf() {
+    let mut sched = PrefillBudgetScheduler::new(PrefillBudgetConfig {
+        target_gap_ms: 210.0,
+        decode_share: 0.15,
+        max_debt_ms: 315.0,
+        max_decode_steps: 8,
+    });
+
+    // Establish baseline 10 ms/step.
+    sched.accrue_prefill_debt(200.0);
+    sched.repay_decode(2, 20.0);
+    assert_eq!(sched.decode_step_ms(), Some(10.0));
+
+    // A burst where a row finished (`update_step_ewma = false`) still repays
+    // debt but does not pollute `decode_step_ms`.
+    sched.accrue_prefill_debt(200.0);
+    sched.repay_decode_with_sample(1, 250.0, false);
+    assert_eq!(sched.decode_step_ms(), Some(10.0));
+    assert!(!sched.owes_decode());
+
+    // Even when `update_step_ewma = true`, a 50x spike is clamped to 3x prev.
+    sched.accrue_prefill_debt(200.0);
+    sched.repay_decode(1, 500.0);
+    let step_ms = sched.decode_step_ms().unwrap_or(0.0);
+    assert!(step_ms <= 17.5, "expected 3x-clamped EWMA <= 17.0 ms, got {step_ms:.2}");
+
+    // Subnormal/tiny step_ms causing `debt / step_ms == +Inf` maps to max_steps.
+    let mut inf_sched = PrefillBudgetScheduler::default();
+    inf_sched.repay_decode(1, f64::MIN_POSITIVE);
+    inf_sched.accrue_prefill_debt(200.0);
+    assert_eq!(inf_sched.decode_steps_for_debt(), MAX_INTERLEAVED_DECODE_STEPS);
 }
 
 #[test]
