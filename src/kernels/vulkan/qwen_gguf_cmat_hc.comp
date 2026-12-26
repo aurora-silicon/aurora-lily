@@ -28,46 +28,33 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Cma
 float cmathc_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 
 // Load a full 32-element Q8_0 block's worth of BF16 activations (two MatA
-// 16x16 tiles: `ma0` for K slice 0..15 and `ma1` for K slice 16..31) at
-// vec2-of-u32 offset `k4` (K element offset `4 * k4`). `r0 == r1` skips half
-// the X loads for small M (all lanes for M == 1, 75% of lanes for M <= 6).
-#define QG_CMATHC_LOAD_A_32(ma0, ma1, xa, a0, a1, k4, r0, r1, odd16)                  \
+// 16x16 tiles: `ma0` for K slice 0..15 and `ma1` for K slice 16..31) via 16B
+// U32x4RO loads (K % 32 == 0 guarantees K8 = K / 8 is a multiple of 4 and the
+// 4B-aligned activation base supports U32x4RO). Branchless unconditional r1
+// loads keep all 12 weight loads and 4 activation loads in one basic block
+// (when r0 == r1, a1 hits the exact same L1 cache line as a0).
+#define QG_CMATHC_LOAD_A_32(ma0, ma1, xa4, a0, a1, k8, odd16)                         \
     {                                                                                 \
-        const uvec2 v00 = (xa).v[(a0) + (k4) + 0u];                                   \
-        const uvec2 v01 = (xa).v[(a0) + (k4) + 1u];                                   \
-        const uvec2 v02 = (xa).v[(a0) + (k4) + 4u];                                   \
-        const uvec2 v03 = (xa).v[(a0) + (k4) + 5u];                                   \
+        const uvec4 v00 = (xa4).v[(a0) + (k8) + 0u];                                  \
+        const uvec4 v01 = (xa4).v[(a0) + (k8) + 2u];                                  \
+        const uvec4 v10 = (xa4).v[(a1) + (k8) + 0u];                                  \
+        const uvec4 v11 = (xa4).v[(a1) + (k8) + 2u];                                  \
         (ma0)[0] = MAT_LO(v00.x >> (odd16));                                          \
         (ma0)[1] = MAT_LO(v00.y >> (odd16));                                          \
-        (ma0)[2] = MAT_LO(v01.x >> (odd16));                                          \
-        (ma0)[3] = MAT_LO(v01.y >> (odd16));                                          \
-        (ma1)[0] = MAT_LO(v02.x >> (odd16));                                          \
-        (ma1)[1] = MAT_LO(v02.y >> (odd16));                                          \
-        (ma1)[2] = MAT_LO(v03.x >> (odd16));                                          \
-        (ma1)[3] = MAT_LO(v03.y >> (odd16));                                          \
-        if ((r0) == (r1)) {                                                           \
-            (ma0)[4] = (ma0)[0];                                                      \
-            (ma0)[5] = (ma0)[1];                                                      \
-            (ma0)[6] = (ma0)[2];                                                      \
-            (ma0)[7] = (ma0)[3];                                                      \
-            (ma1)[4] = (ma1)[0];                                                      \
-            (ma1)[5] = (ma1)[1];                                                      \
-            (ma1)[6] = (ma1)[2];                                                      \
-            (ma1)[7] = (ma1)[3];                                                      \
-        } else {                                                                      \
-            const uvec2 v10 = (xa).v[(a1) + (k4) + 0u];                               \
-            const uvec2 v11 = (xa).v[(a1) + (k4) + 1u];                               \
-            const uvec2 v12 = (xa).v[(a1) + (k4) + 4u];                               \
-            const uvec2 v13 = (xa).v[(a1) + (k4) + 5u];                               \
-            (ma0)[4] = MAT_LO(v10.x >> (odd16));                                      \
-            (ma0)[5] = MAT_LO(v10.y >> (odd16));                                      \
-            (ma0)[6] = MAT_LO(v11.x >> (odd16));                                      \
-            (ma0)[7] = MAT_LO(v11.y >> (odd16));                                      \
-            (ma1)[4] = MAT_LO(v12.x >> (odd16));                                      \
-            (ma1)[5] = MAT_LO(v12.y >> (odd16));                                      \
-            (ma1)[6] = MAT_LO(v13.x >> (odd16));                                      \
-            (ma1)[7] = MAT_LO(v13.y >> (odd16));                                      \
-        }                                                                             \
+        (ma0)[2] = MAT_LO(v00.z >> (odd16));                                          \
+        (ma0)[3] = MAT_LO(v00.w >> (odd16));                                          \
+        (ma1)[0] = MAT_LO(v01.x >> (odd16));                                          \
+        (ma1)[1] = MAT_LO(v01.y >> (odd16));                                          \
+        (ma1)[2] = MAT_LO(v01.z >> (odd16));                                          \
+        (ma1)[3] = MAT_LO(v01.w >> (odd16));                                          \
+        (ma0)[4] = MAT_LO(v10.x >> (odd16));                                          \
+        (ma0)[5] = MAT_LO(v10.y >> (odd16));                                          \
+        (ma0)[6] = MAT_LO(v10.z >> (odd16));                                          \
+        (ma0)[7] = MAT_LO(v10.w >> (odd16));                                          \
+        (ma1)[4] = MAT_LO(v11.x >> (odd16));                                          \
+        (ma1)[5] = MAT_LO(v11.y >> (odd16));                                          \
+        (ma1)[6] = MAT_LO(v11.z >> (odd16));                                          \
+        (ma1)[7] = MAT_LO(v11.w >> (odd16));                                          \
     }
 
 // Exact signed int8 -> BF16 conversion (every integer in [-128, 127] is exact
@@ -76,9 +63,9 @@ float cmathc_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 #define QG_CMATHC_Q8_RAW_HALF(mb, q_arr)                                              \
     {                                                                                 \
         [[unroll]] for (uint c = 0u; c < 4u; c++) {                                   \
-            const int q = int((q_arr)[c]);                                            \
-            (mb)[c]      = bf16_native(float(bitfieldExtract(q, 0, 8)));              \
-            (mb)[4u + c] = bf16_native(float(bitfieldExtract(q, 8, 8)));              \
+            const i8vec4 qv = unpack8(int((q_arr)[c]));                               \
+            (mb)[c]      = bf16_native(float(qv.x));                                  \
+            (mb)[4u + c] = bf16_native(float(qv.y));                                  \
         }                                                                             \
     }
 
@@ -134,7 +121,10 @@ float cmathc_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 #endif
 
 #ifdef HC_DOWN_N
-shared float hc_down_red[HC_DOWN_SK][16][HC_DOWN_N];
+// Vectorized split-K reduction storage: 16 rows x 2 vec4 cols (8 floats/row)
+// padded to 33 vec4s per subgroup so consecutive s strides by 132 floats
+// (avoiding power-of-2 shared-memory bank conflicts on reduction reads).
+shared vec4 hc_down_red[HC_DOWN_SK][33];
 
 void main() {
     const uint K = arg_u32_ro(5);
@@ -166,37 +156,38 @@ void main() {
 
 #ifdef HC_DOWN_Q8
     const uint row_bytes = is_inj ? arg_u32_ro(10) : arg_u32_ro(9);
-    const uint K4 = K >> 2u;
-    const uint a0_base = r0 * K4 + 2u * a_half;
-    const uint a1_base = r1 * K4 + 2u * a_half;
-    U32x2RO xa = U32x2RO(HN_addr);
+    const uint K8 = K >> 3u;
+    const uint a0_base = r0 * K8 + a_half;
+    const uint a1_base = r1 * K8 + a_half;
+    U32x4RO xa4 = U32x4RO(HN_addr);
     CmatHcU16RO w16 = CmatHcU16RO(W_addr);
 
     const uint row_stride_idx = row_bytes >> 1u;
-    uint wrow[4];
-    [[unroll]] for (uint c = 0u; c < 4u; c++) {
-        wrow[c] = min(col0 + lc_eff + c, N - 1u) * row_stride_idx;
-    }
-
-    const uint n_blocks = K >> 5u;
     const uint q_lane_u16 = 1u + (lane_row >> 1u);
+    const uint n_blocks = K >> 5u;
+    uint w_d[4], w_q0[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint rb = min(col0 + lc_eff + c, N - 1u) * row_stride_idx + sg * 17u;
+        w_d[c]  = rb;
+        w_q0[c] = rb + q_lane_u16;
+    }
+    const uint w_step = HC_DOWN_SK * 17u;
+    uint k8 = sg * 4u;
     // Batch the full 32-element Q8_0 block (all 12 u16 weight loads for
-    // dh/pq0/pq1, then all activation loads for r0/r1) before the cooperative
-    // matrix multiplies so memory latency overlaps across the whole block.
+    // dh/pq0/pq1 and all 4 U32x4RO activation loads for r0/r1) ahead of the
+    // cooperative matrix multiplies with pre-stepped loop indices.
     for (uint blk = sg; blk < n_blocks; blk += HC_DOWN_SK) {
-        const uint boff = blk * 17u;
-        const uint q0o = boff + q_lane_u16;
-        const uint q1o = q0o + 8u;
-        const uint k4 = blk * 8u;
         uint dh[4], pq0[4], pq1[4];
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            const uint rb = wrow[c];
-            dh[c]  = uint(w16.v[rb + boff]);
-            pq0[c] = uint(w16.v[rb + q0o]);
-            pq1[c] = uint(w16.v[rb + q1o]);
+            dh[c]  = uint(w16.v[w_d[c]]);
+            pq0[c] = uint(w16.v[w_q0[c]]);
+            pq1[c] = uint(w16.v[w_q0[c] + 8u]);
+            w_d[c]  += w_step;
+            w_q0[c] += w_step;
         }
         MatA ma0, ma1;
-        QG_CMATHC_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, k4, r0, r1, odd16)
+        QG_CMATHC_LOAD_A_32(ma0, ma1, xa4, a0_base, a1_base, k8, odd16)
+        k8 += HC_DOWN_SK * 4u;
         MatB mb0, mb1;
         QG_CMATHC_Q8_RAW_HALF(mb0, pq0)
         QG_CMATHC_Q8_RAW_HALF(mb1, pq1)
@@ -244,35 +235,44 @@ void main() {
 #endif
 
     if (lane_col < HC_DOWN_N) {
-        [[unroll]] for (uint h = 0u; h < 2u; h++) {
-            const uint row = lane_row + h;
-            if (row < M) {
-                [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                    hc_down_red[sg][row][lane_col + j] = acc[4u * h + j];
-                }
-            }
+        const uint c4 = lane_col >> 2u;
+        if (lane_row < M) {
+            hc_down_red[sg][(lane_row << 1u) | c4] = vec4(acc[0], acc[1], acc[2], acc[3]);
+        }
+        if (lane_row + 1u < M) {
+            hc_down_red[sg][((lane_row + 1u) << 1u) | c4] = vec4(acc[4], acc[5], acc[6], acc[7]);
         }
     }
     barrier();
-    const uint total_out = M * HC_DOWN_N;
-    for (uint idx = gl_LocalInvocationIndex; idx < total_out; idx += HC_DOWN_SK * 32u) {
-        const uint row = idx / HC_DOWN_N;
-        const uint lc = idx % HC_DOWN_N;
-        const uint col = col0 + lc;
+    const uint total_c4 = M * (HC_DOWN_N >> 2u);
+    const uint64_t OUT_addr = is_inj ? arg(4) : arg(3);
+    for (uint idx = gl_LocalInvocationIndex; idx < total_c4; idx += HC_DOWN_SK * 32u) {
+        const uint row = idx >> 1u;
+        const uint c4 = idx & 1u;
+        const uint col = col0 + (c4 << 2u);
         if (col < N) {
-            float sum = 0.0;
+            vec4 sum = vec4(0.0);
             [[unroll]] for (uint s = 0u; s < HC_DOWN_SK; s += 4u) {
-                const float s01 = hc_down_red[s + 0u][row][lc] + hc_down_red[s + 1u][row][lc];
-                const float s23 = hc_down_red[s + 2u][row][lc] + hc_down_red[s + 3u][row][lc];
+                const vec4 s01 = hc_down_red[s + 0u][idx] + hc_down_red[s + 1u][idx];
+                const vec4 s23 = hc_down_red[s + 2u][idx] + hc_down_red[s + 3u][idx];
                 sum += s01 + s23;
             }
-            if (is_inj) {
-                U16(arg(4) + 2u * (uint64_t(row) * uint64_t(NI) + uint64_t(col))).v[0] =
-                    bf16_bits(sum);
+            vec4 out_v = sum;
+            if (!is_inj) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    const float v = bf16_value(bf16_bits(sum[j])) * inv_g;
+                    out_v[j] = v / (1.0 + exp(-v));
+                }
+            }
+            const uint64_t base_off = uint64_t(row) * uint64_t(N) + uint64_t(col);
+            if (col + 3u < N && ((uint(OUT_addr) & 3u) == 0u) && ((N & 1u) == 0u)) {
+                U32x2(OUT_addr + 2u * base_off).v[0] = mat_bf16_words(out_v);
             } else {
-                const float v = bf16_value(bf16_bits(sum)) * inv_g;
-                U16(arg(3) + 2u * (uint64_t(row) * uint64_t(R) + uint64_t(col))).v[0] =
-                    bf16_bits(v / (1.0 + exp(-v)));
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (col + j < N) {
+                        U16(OUT_addr + 2u * (base_off + uint64_t(j))).v[0] = bf16_bits(out_v[j]);
+                    }
+                }
             }
         }
     }
@@ -293,7 +293,7 @@ void main() {
 #endif
 
 #if defined(HC_UP_BF16) || defined(HC_UP_Q8)
-shared float hc_up_red[4][16][16];
+shared vec4 hc_up_red[4][16][4];
 
 void main() {
     const uint H = arg_u32_ro(4);
@@ -331,16 +331,17 @@ void main() {
     const uint b_vec = lane_row >> 1u;
 #else
     const uint up_rb = arg_u32_ro(8);
-    const uint R4 = R >> 2u;
-    const uint a0_base = r0 * R4 + 2u * a_half;
-    const uint a1_base = r1 * R4 + 2u * a_half;
-    U32x2RO xa = U32x2RO(ACT_addr);
+    const uint R8 = R >> 3u;
+    const uint a0_base = r0 * R8 + a_half;
+    const uint a1_base = r1 * R8 + a_half;
+    U32x4RO xa4 = U32x4RO(ACT_addr);
     CmatHcU16RO w16 = CmatHcU16RO(UP_addr);
     const uint row_stride_idx = up_rb >> 1u;
     const uint n_blocks = R >> 5u;
     const uint q_lane_u16 = 1u + (lane_row >> 1u);
 #endif
 
+    const bool vec_hn = (col0 + 16u <= H) && ((H & 3u) == 0u) && ((uint(HN_addr) & 3u) == 0u);
     for (uint g = sg; g < G; g += 4u) {
         MatC acc = MatC(0.0);
         const uint g_base = g * H;
@@ -370,27 +371,28 @@ void main() {
             }
         }
 #else
-        uint wrow[4];
+        uint w_d[4], w_q0[4];
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            wrow[c] = (g_base + min(col0 + lane_col + c, H - 1u)) * row_stride_idx;
+            const uint rb = (g_base + min(col0 + lane_col + c, H - 1u)) * row_stride_idx;
+            w_d[c]  = rb;
+            w_q0[c] = rb + q_lane_u16;
         }
+        uint k8 = 0u;
         // Batch the full 32-element Q8_0 block (all 12 u16 weight loads for
-        // dh/pq0/pq1, then all activation loads for r0/r1) before the
-        // cooperative matrix multiplies.
+        // dh/pq0/pq1 and all 4 U32x4RO activation loads for r0/r1) ahead of
+        // the cooperative matrix multiplies.
         for (uint blk = 0u; blk < n_blocks; blk++) {
-            const uint boff = blk * 17u;
-            const uint q0o = boff + q_lane_u16;
-            const uint q1o = q0o + 8u;
-            const uint k4 = blk * 8u;
             uint dh[4], pq0[4], pq1[4];
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                const uint rb = wrow[c];
-                dh[c]  = uint(w16.v[rb + boff]);
-                pq0[c] = uint(w16.v[rb + q0o]);
-                pq1[c] = uint(w16.v[rb + q1o]);
+                dh[c]  = uint(w16.v[w_d[c]]);
+                pq0[c] = uint(w16.v[w_q0[c]]);
+                pq1[c] = uint(w16.v[w_q0[c] + 8u]);
+                w_d[c]  += 17u;
+                w_q0[c] += 17u;
             }
             MatA ma0, ma1;
-            QG_CMATHC_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, k4, r0, r1, odd16)
+            QG_CMATHC_LOAD_A_32(ma0, ma1, xa4, a0_base, a1_base, k8, odd16)
+            k8 += 4u;
             MatB mb0, mb1;
             QG_CMATHC_Q8_RAW_HALF(mb0, pq0)
             QG_CMATHC_Q8_RAW_HALF(mb1, pq1)
@@ -407,39 +409,60 @@ void main() {
             const uint row = lane_row + h;
             if (row < M) {
                 const uint64_t hn_row = HN_addr + 2u * uint64_t(row * G + g) * uint64_t(H);
-                [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                    const uint col = col0 + lane_col + j;
-                    if (col < H) {
+                if (vec_hn) {
+                    const uvec2 hv = U32x2RO(hn_row + 2u * uint64_t(col0 + lane_col)).v[0];
+                    const float h0 = uintBitsToFloat(hv.x << 16u);
+                    const float h1 = uintBitsToFloat(hv.x & 0xffff0000u);
+                    const float h2 = uintBitsToFloat(hv.y << 16u);
+                    const float h3 = uintBitsToFloat(hv.y & 0xffff0000u);
+                    const float hvs[4] = float[4](h0, h1, h2, h3);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
                         const float logit = bf16_value(bf16_bits(acc[4u * h + j]));
                         const float w = 1.0 / (1.0 + exp(-logit));
-                        const float hn_v = bf16_value(CmatHcU16RO(hn_row).v[col]);
-                        term[4u * h + j] += w * hn_v;
+                        term[4u * h + j] += w * hvs[j];
+                    }
+                } else {
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        const uint col = col0 + lane_col + j;
+                        if (col < H) {
+                            const float logit = bf16_value(bf16_bits(acc[4u * h + j]));
+                            const float w = 1.0 / (1.0 + exp(-logit));
+                            const float hn_v = bf16_value(CmatHcU16RO(hn_row).v[col]);
+                            term[4u * h + j] += w * hn_v;
+                        }
                     }
                 }
             }
         }
     }
 
-    [[unroll]] for (uint h = 0u; h < 2u; h++) {
-        const uint row = lane_row + h;
-        if (row < M) {
-            [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                hc_up_red[sg][row][lane_col + j] = term[4u * h + j];
-            }
-        }
+    const uint c4 = lane_col >> 2u;
+    if (lane_row < M) {
+        hc_up_red[sg][lane_row][c4] = vec4(term[0], term[1], term[2], term[3]);
+    }
+    if (lane_row + 1u < M) {
+        hc_up_red[sg][lane_row + 1u][c4] = vec4(term[4], term[5], term[6], term[7]);
     }
     barrier();
-    const uint total_out = M * 16u;
-    for (uint idx = gl_LocalInvocationIndex; idx < total_out; idx += 128u) {
-        const uint row = idx >> 4u;
-        const uint lc = idx & 15u;
-        const uint col = col0 + lc;
+    const uint total_c4 = M * 4u;
+    for (uint idx = gl_LocalInvocationIndex; idx < total_c4; idx += 128u) {
+        const uint row = idx >> 2u;
+        const uint lc4 = idx & 3u;
+        const uint col = col0 + (lc4 << 2u);
         if (col < H) {
-            const float s01 = hc_up_red[0][row][lc] + hc_up_red[1][row][lc];
-            const float s23 = hc_up_red[2][row][lc] + hc_up_red[3][row][lc];
-            const float sum = s01 + s23;
-            U16(MIXED_addr + 2u * (uint64_t(row) * uint64_t(H) + uint64_t(col))).v[0] =
-                bf16_bits(sum * inv_g);
+            const vec4 s01 = hc_up_red[0][row][lc4] + hc_up_red[1][row][lc4];
+            const vec4 s23 = hc_up_red[2][row][lc4] + hc_up_red[3][row][lc4];
+            const vec4 sum = (s01 + s23) * inv_g;
+            const uint64_t base_off = uint64_t(row) * uint64_t(H) + uint64_t(col);
+            if (col + 3u < H && ((uint(MIXED_addr) & 3u) == 0u) && ((H & 1u) == 0u)) {
+                U32x2(MIXED_addr + 2u * base_off).v[0] = mat_bf16_words(sum);
+            } else {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (col + j < H) {
+                        U16(MIXED_addr + 2u * (base_off + uint64_t(j))).v[0] = bf16_bits(sum[j]);
+                    }
+                }
+            }
         }
     }
 }
