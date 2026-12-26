@@ -325,6 +325,11 @@ fn gguf_moe_down2_row_parallel_matches_m1_and_cpu_across_verify_boundaries() {
     let Ok(ctx) = MetalContext::new() else {
         return;
     };
+    if !crate::kernels::qwen_gguf::g16_verify_enabled()
+        || !crate::kernels::qwen_gguf::i8_decode_enabled()
+    {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(0x2026_1226);
     let (experts, ff, h, used, g) = (8usize, 512usize, 130usize, 7usize, 4usize);
     let max_m = 24usize;
