@@ -303,6 +303,68 @@ fn remove_deletes_files() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Free bytes of a volume that holds the margin, room for two of the tests'
+/// 308-byte entries and nothing but the tier.
+fn small_volume(dir: &Path) -> Option<u64> {
+    let mut held = 0;
+    for entry in children(dir, Kind::Dir) {
+        for file in children(&entry, Kind::File) {
+            if file.file_name().is_some_and(|name| name != META) {
+                held += fs::metadata(&file).ok()?.len();
+            }
+        }
+    }
+    Some((FREE_SPACE_MARGIN + 700).saturating_sub(held))
+}
+
+#[test]
+fn a_volume_short_of_space_loses_the_oldest_entry_and_not_the_new_one() {
+    let root = temp_root("short-volume");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    store.available = small_volume;
+    let a = store_fake(&mut store, &[1], 300, None).expect("a");
+    let b = store_fake(&mut store, &[2], 300, None).expect("b");
+    store.entries[0].last_used -= 60;
+    let c = store_fake(&mut store, &[3], 300, None).expect("the newest is kept");
+    assert_eq!(ids(&store), vec![b, c]);
+    assert!(!root.join("fmt").join(&a).exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_volume_that_others_filled_costs_no_entry() {
+    let root = temp_root("full-volume");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    let a = store_fake(&mut store, &[1], 300, None).expect("a");
+    // More is missing than the whole tier holds.
+    store.available = |_| Some(FREE_SPACE_MARGIN - 1000);
+    assert_eq!(store_fake(&mut store, &[2], 300, None), None);
+    assert_eq!(ids(&store), vec![a]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deletes_that_free_little_stop_and_the_margin_stays() {
+    let root = temp_root("pinned-volume");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    for i in 1..=3 {
+        store_fake(&mut store, &[i], 300, None).expect("kept");
+    }
+    // A snapshot holds the files: an entry deleted gives 8 bytes back.
+    store.available = |dir| {
+        Some(FREE_SPACE_MARGIN - 100 - 8 * fs::read_dir(dir).unwrap().count() as u64)
+    };
+    assert_eq!(store_fake(&mut store, &[4], 300, None), None);
+    assert_eq!(store.len(), 2, "one entry was tried");
+    assert_eq!(store_fake(&mut store, &[5], 300, None), None);
+    assert_eq!(store.len(), 2, "no further entry goes for nothing");
+    // With the room back the tier works as before.
+    store.available = |_| Some(FREE_SPACE_MARGIN);
+    assert!(store_fake(&mut store, &[6], 300, None).is_some());
+    assert!(!store.deletes_in_vain);
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Backdates an entry's last use by rewriting its meta file.
 fn backdate(root: &Path, id: &str, seconds: u64) {
     let path = root.join("fmt").join(id).join(META);
