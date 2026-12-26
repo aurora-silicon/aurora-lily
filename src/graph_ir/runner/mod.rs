@@ -745,6 +745,14 @@ struct GdnTiledScratch {
     /// Optional staging for `qwen36::gdn` chunked WY matrix-unit prefill.
     gchunk: Option<[Tensor; 5]>,
     gchunk_max_m: usize,
+    /// Precomputed `(decay, beta)` or `(log_decay, beta)` gate pairs for
+    /// hoisted `qwen36::gdn_with_prep` (`[max_m_pad * max_v_heads * 2]` F32).
+    gates_f32: Tensor,
+    /// Optional 5-tensor staging for non-NAX M8 32-row two-pass chunked GDN
+    /// prefill (`qwen36_gdn_wy_m8` + `qwen36_gdn_scan_m8`), gated by hardware
+    /// capability (`qwen36::gdn_m8_chunk_supported`).
+    m8_chunk: Option<[Tensor; 5]>,
+    m8_max_m: usize,
 }
 
 struct GdnGroupedScratch {
@@ -780,6 +788,26 @@ impl GdnScratch {
             } else {
                 (None, 0)
             };
+            let (m8_chunk, m8_max_m) = if max_m >= qwen36::GDN_M8_CHUNK_MIN_ROWS
+                && cfg.max_k_heads > 0
+                && cfg.max_v_heads > 0
+                && qwen36::gdn_m8_chunk_supported(ctx)
+            {
+                let shapes = qwen36::gdn_m8_chunk_shapes(
+                    max_m,
+                    cfg.max_k_heads,
+                    cfg.max_v_heads,
+                );
+                let t = |i: usize| Tensor::zeros(ctx, &[shapes[i].0], shapes[i].1);
+                (Some([t(0)?, t(1)?, t(2)?, t(3)?, t(4)?]), max_m)
+            } else {
+                (None, 0)
+            };
+            let gates_rows = if m8_chunk.is_some() {
+                max_m.next_multiple_of(qwen36::GDN_M8_CHUNK)
+            } else {
+                max_m
+            };
             Some(GdnTiledScratch {
                 qkv_f32: Tensor::zeros(ctx, &[max_m * cfg.max_qkv_dim], DType::F32)?,
                 gate_f32: Tensor::zeros(ctx, &[max_m * cfg.max_v_dim], DType::F32)?,
@@ -798,6 +826,13 @@ impl GdnScratch {
                 )?,
                 gchunk,
                 gchunk_max_m,
+                gates_f32: Tensor::zeros(
+                    ctx,
+                    &[gates_rows * cfg.max_v_heads.max(1) * 2],
+                    DType::F32,
+                )?,
+                m8_chunk,
+                m8_max_m,
             })
         } else {
             None

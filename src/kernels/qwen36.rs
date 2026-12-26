@@ -143,6 +143,68 @@ pub struct GdnChunk<'a> {
 pub const GDN_CHUNK: usize = 64;
 /// Rows from which a prompt run takes the chunked delta rule.
 pub const GDN_CHUNK_MIN_ROWS: usize = 128;
+/// Tokens a chunk of the non-NAX M8 chunked delta rule takes (`M8_C` in
+/// `qwen36_gdn_m8.comp`).
+pub const GDN_M8_CHUNK: usize = 32;
+/// Minimum rows from which a non-NAX prompt run without a snapshot takes the
+/// M8 32-row chunked delta rule (`qwen36_gdn_wy_m8` + `qwen36_gdn_scan_m8`).
+pub const GDN_M8_CHUNK_MIN_ROWS: usize = 64;
+
+/// Whether the device can run the non-NAX 32-row M8 chunked GDN scan
+/// (`qwen36_gdn_wy_m8` + `qwen36_gdn_scan_m8`): subgroup 8x8x8 FP16 -> FP32
+/// cooperative matrices without 16x16 matrix units, and workgroups of at
+/// least 128 threads and 16 KiB shared memory.
+pub fn gdn_m8_chunk_supported(ctx: &MetalContext) -> bool {
+    !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 128
+        && ctx.max_workgroup_shared_memory() >= 16_384
+}
+
+/// Staging for the non-NAX M8 32-row two-pass chunked GDN scan (`qwen36_gdn_m8.comp`).
+pub struct GdnM8Chunk<'a> {
+    /// F16 `[m_pad][C]`: L2-normed q, L2-normed k, raw v (zero-padded past `m`).
+    pub qkv_f16: &'a Tensor,
+    /// F16 `[m_pad/32][H][32][32]`: lower-triangular WY matrix `T_w`.
+    pub tw_f16: &'a Tensor,
+    /// F16 `[m_pad][H][128]`: `U = T_u * V`.
+    pub u_f16: &'a Tensor,
+    /// F16 `[m_pad/32][H][32][32]`: lower-triangular decayed `Q * K^T`.
+    pub p_f16: &'a Tensor,
+    /// F32 `[m_pad][H]`: per-chunk cumulative log-decay `G`.
+    pub g_cum: &'a Tensor,
+}
+
+/// Optional hoisted preparation and M8 chunked scan staging for
+/// [`gdn_with_prep`].
+pub struct GdnPrep<'a> {
+    /// F32 `[rows][H][2]` (or `[m_pad][H][2]` when `m8` is `Some`): `(decay,
+    /// beta)` for the exact Phase 1 serial scan or `(log_decay, beta)` for the
+    /// Phase 2 M8 chunked scan.
+    pub gates: &'a Tensor,
+    /// Optional 5-tensor staging for the non-NAX M8 32-row two-pass chunked
+    /// scan (`qwen36_gdn_wy_m8` + `qwen36_gdn_scan_m8`).
+    pub m8: Option<&'a GdnM8Chunk<'a>>,
+}
+
+/// Element counts and types of [`GdnM8Chunk`]'s 5 tensors (`qkv_f16`,
+/// `tw_f16`, `u_f16`, `p_f16`, `g_cum`) for `rows` rows (padded up to a
+/// multiple of [`GDN_M8_CHUNK`]) of `k_heads` key and `h` value heads.
+pub fn gdn_m8_chunk_shapes(
+    rows: usize,
+    k_heads: usize,
+    h: usize,
+) -> [(usize, DType); 5] {
+    let m_pad = rows.next_multiple_of(GDN_M8_CHUNK);
+    let ch = (2 * k_heads + h) * GDN_DIM;
+    [
+        (m_pad * ch, DType::F16),
+        (m_pad * h * GDN_M8_CHUNK, DType::F16),
+        (m_pad * h * GDN_DIM, DType::F16),
+        (m_pad * h * GDN_M8_CHUNK, DType::F16),
+        (m_pad * h, DType::F32),
+    ]
+}
 
 /// Element counts and types of [`GdnChunk`]'s tensors (`qkv`, `w`, `u`,
 /// `p`, `g`) for `rows` rows of `k_heads` key and `h` value heads.
@@ -173,6 +235,46 @@ pub fn gdn(
     st: &GdnState<'_>,
     snap: Option<&GdnSnapshot<'_>>,
     chunk: Option<&GdnChunk<'_>>,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    z: &Tensor,
+    c: &Tensor,
+    o: &Tensor,
+    y: &Tensor,
+    m: usize,
+    k_heads: usize,
+    eps: f32,
+) -> Result<()> {
+    gdn_with_prep(
+        ctx, pass, p, st, snap, chunk, None, qkv, alpha, beta, z, c, o, y, m, k_heads,
+        eps,
+    )
+}
+
+/// [`gdn`] with optional hoisted gate preparation and non-NAX M8 8-row
+/// chunked scan staging (`prep`).
+///
+/// For `m > 4` on non-NAX GPUs:
+/// - When `snap.is_none()`, `m >= GDN_M8_CHUNK_MIN_ROWS`,
+///   [`gdn_m8_chunk_supported`] holds, `prep` provides `qkv_f16`, and
+///   `LILY_GDN_SCAN_KERNEL` is not `"serial"`, runs `qwen36_gdn_conv_rows_prep_f16`
+///   and `qwen36_gdn_chunk_m8` (8-row FP16->FP32 cooperative-matrix WY scan with
+///   FP32 recurrent state, handling ragged tails in-kernel).
+/// - Otherwise runs the exact Phase 1 path (`qwen36_gdn_conv_rows_prep_f32` and
+///   `qwen36_gdn_scan_prepped_gates` when `prep` is given, or
+///   `qwen36_gdn_scan_prepped` when `prep` is `None`), which hoists Q/K L2
+///   normalization and scalar gate math out of the 32 value-column subgroups
+///   while preserving the exact FP32 recurrence and reduction order.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_with_prep(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    p: &GdnParams<'_>,
+    st: &GdnState<'_>,
+    snap: Option<&GdnSnapshot<'_>>,
+    chunk: Option<&GdnChunk<'_>>,
+    prep: Option<&GdnPrep<'_>>,
     qkv: &Tensor,
     alpha: &Tensor,
     beta: &Tensor,
@@ -232,12 +334,47 @@ pub fn gdn(
         std::sync::OnceLock::new();
     let forced_mode =
         Q36_SCAN_MODE.get_or_init(|| std::env::var("LILY_GDN_SCAN_KERNEL").ok());
+    let m8_allowed = match forced_mode.as_deref() {
+        Some("serial") => false,
+        Some("gdn_chunk_m8") => true,
+        _ => true,
+    };
+    let m8_chunk = if chunk.is_none()
+        && rows
+        && snap.is_none()
+        && m8_allowed
+        && m >= GDN_M8_CHUNK_MIN_ROWS
+        && gdn_m8_chunk_supported(ctx)
+        && let Some(pr) = prep
+        && let Some(mc) = pr.m8
+    {
+        Some((pr.gates, mc))
+    } else {
+        None
+    };
+    let m_pad = m.next_multiple_of(GDN_M8_CHUNK);
+    let prep_gates = prep.map(|pr| pr.gates);
+    if let Some(g) = prep_gates {
+        check(&[(g, DType::F32)])?;
+        let need_rows = if m8_chunk.is_some() { m_pad } else { m };
+        ensure!(g.numel() >= need_rows * h * 2, "GDN prep gates of {need_rows} rows");
+    }
+    if let Some((_, mc)) = m8_chunk {
+        for (t, (n, ty)) in [mc.qkv_f16, mc.tw_f16, mc.u_f16, mc.p_f16, mc.g_cum]
+            .into_iter()
+            .zip(gdn_m8_chunk_shapes(m, k_heads, h))
+        {
+            ensure!(
+                t.numel() >= n && t.dtype() == ty,
+                "GDN M8 chunk staging of {m} rows"
+            );
+        }
+    }
     let (wy_name, scan_name) = match forced_mode.as_deref() {
         Some("gdn_chunk_2pass") => ("gdn_chunk_wy3_q36", "gdn_chunk_scan_q36"),
         Some("gdn_chunk_nm") => ("gdn_chunk_wy3_nm_q36", "gdn_chunk_scan_v2_q36"),
-        Some("gdn_chunk") | Some("gdn_chunk_tw") | None => {
-            ("gdn_chunk_wy3_tw_q36", "gdn_chunk_scan_tw_q36")
-        }
+        Some("gdn_chunk") | Some("gdn_chunk_tw") | Some("gdn_chunk_m8")
+        | Some("serial") | None => ("gdn_chunk_wy3_tw_q36", "gdn_chunk_scan_tw_q36"),
         Some(other) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
@@ -276,13 +413,65 @@ pub fn gdn(
                 threadgroup: (256, 1, 1),
             },
         )?;
-    } else if rows {
-        let conv = ctx.pipeline("qwen36_gdn_conv_rows", SOURCE, MslVersion::V3_1)?;
+    } else if let Some((gates, mc)) = m8_chunk {
+        let conv =
+            ctx.pipeline("qwen36_gdn_conv_rows_prep_f16", SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &conv,
-            &conv_bindings,
-            &conv_params,
-            Grid::Threads { grid: (ch, m, 1), threadgroup: (256, 1, 1) },
+            &[
+                qkv.binding(),
+                p.conv_w.binding(),
+                st.conv.binding(),
+                mc.qkv_f16.binding(),
+                alpha.binding(),
+                beta.binding(),
+                p.ssm_a.binding(),
+                p.dt_bias.binding(),
+                gates.binding(),
+            ],
+            &[
+                &u32_bytes(ch),
+                &u32_bytes(k_heads),
+                &u32_bytes(h),
+                &f32_bytes(eps),
+                &u32_bytes(1),
+                &u32_bytes(m),
+            ],
+            Grid::Threadgroups {
+                groups: ((2 * k_heads + h).div_ceil(8), m_pad, 1),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+    } else if rows {
+        let write_gates = u32::from(prep_gates.is_some());
+        let gates_buf = prep_gates.unwrap_or(alpha);
+        let conv =
+            ctx.pipeline("qwen36_gdn_conv_rows_prep_f32", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &conv,
+            &[
+                qkv.binding(),
+                p.conv_w.binding(),
+                st.conv.binding(),
+                c.binding(),
+                alpha.binding(),
+                beta.binding(),
+                p.ssm_a.binding(),
+                p.dt_bias.binding(),
+                gates_buf.binding(),
+            ],
+            &[
+                &u32_bytes(ch),
+                &u32_bytes(k_heads),
+                &u32_bytes(h),
+                &f32_bytes(eps),
+                &write_gates.to_ne_bytes(),
+                &u32_bytes(m),
+            ],
+            Grid::Threadgroups {
+                groups: ((2 * k_heads + h).div_ceil(8), m, 1),
+                threadgroup: (256, 1, 1),
+            },
         )?;
     } else {
         let conv = ctx.pipeline("qwen36_gdn_conv", SOURCE, MslVersion::V3_1)?;
@@ -304,8 +493,10 @@ pub fn gdn(
             Grid::Threads { grid: (ch, 1, 1), threadgroup: (256, 1, 1) },
         )?;
     }
-    // The token-serial scan of rows `t0..m`.
-    let serial = |t0: usize| -> Result<()> {
+    // The token-serial scan of unnormalized `c` rows `t0..m` (used for `m <= 4`
+    // and for the NAX chunked ragged tail where `qwen36_gdn_conv_rows_prep`
+    // leaves `c` unnormalized).
+    let serial_raw = |t0: usize| -> Result<()> {
         let n = m - t0;
         let (cv, av, bv, ov) = (
             c.view(t0 * ch, &[n * ch])?,
@@ -388,13 +579,200 @@ pub fn gdn(
         )?;
         pass.memory_barrier()?;
         if m_main < m {
-            serial(m_main)?;
+            serial_raw(m_main)?;
             pass.memory_barrier()?;
         }
+    } else if let Some((gates, mc)) = m8_chunk {
+        // Beside the window move: parallel 32-row WY preparation.
+        let wy = ctx.pipeline("qwen36_gdn_wy_m8", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &wy,
+            &[
+                mc.qkv_f16.binding(),
+                gates.binding(),
+                mc.tw_f16.binding(),
+                mc.u_f16.binding(),
+                mc.p_f16.binding(),
+                mc.g_cum.binding(),
+            ],
+            &[&u32_bytes(k_heads), &u32_bytes(h), &u32_bytes(m_pad)],
+            Grid::Threadgroups {
+                groups: (m_pad / GDN_M8_CHUNK, k_heads, 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()?;
+        let scan = ctx.pipeline("qwen36_gdn_scan_m8", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &scan,
+            &[
+                mc.qkv_f16.binding(),
+                mc.tw_f16.binding(),
+                mc.u_f16.binding(),
+                mc.p_f16.binding(),
+                mc.g_cum.binding(),
+                st.s.binding(),
+                o.binding(),
+            ],
+            &[&u32_bytes(k_heads), &u32_bytes(h), &u32_bytes(m), &u32_bytes(m_pad)],
+            Grid::Threadgroups {
+                groups: (GDN_DIM / 16, h, 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()?;
+    } else if rows {
+        let (scan_kernel, b1) = if let Some(gates) = prep_gates {
+            ("qwen36_gdn_scan_prepped_gates", gates.binding())
+        } else {
+            ("qwen36_gdn_scan_prepped", alpha.binding())
+        };
+        let scan = ctx.pipeline(scan_kernel, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &scan,
+            &[
+                c.binding(),
+                b1,
+                beta.binding(),
+                p.ssm_a.binding(),
+                p.dt_bias.binding(),
+                st.s.binding(),
+                o.binding(),
+                snap.map_or(st.s, |s| s.s).binding(),
+            ],
+            &[
+                &u32_bytes(k_heads),
+                &u32_bytes(h),
+                &u32_bytes(m),
+                &snap_row.to_ne_bytes(),
+            ],
+            Grid::Threadgroups {
+                groups: (h, GDN_DIM / GDN_SCAN_COLS, 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()?;
     } else {
-        serial(0)?;
+        serial_raw(0)?;
         pass.memory_barrier()?;
     }
+    let out_rows = m * h;
+    let out_name =
+        if y.dtype() == DType::BF16 { "qwen36_gdn_out_bf16" } else { "qwen36_gdn_out" };
+    let out = ctx.pipeline(out_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &out,
+        &[o.binding(), z.binding(), p.norm.binding(), y.binding()],
+        &[&u32_bytes(out_rows), &f32_bytes(eps)],
+        Grid::Threadgroups {
+            groups: (out_rows.div_ceil(4), 1, 1),
+            threadgroup: (GDN_DIM, 1, 1),
+        },
+    )
+}
+
+/// Direct dispatch of the non-NAX M8 32-row two-pass chunked GDN path (for any
+/// `m >= 1` without a snapshot, bypassing `GDN_M8_CHUNK_MIN_ROWS` and
+/// `LILY_GDN_SCAN_KERNEL`), used by unit tests and microbenchmarks.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_m8_chunk_direct(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    p: &GdnParams<'_>,
+    st: &GdnState<'_>,
+    mc: &GdnM8Chunk<'_>,
+    gates: &Tensor,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    z: &Tensor,
+    o: &Tensor,
+    y: &Tensor,
+    m: usize,
+    k_heads: usize,
+    eps: f32,
+) -> Result<()> {
+    let h = p.ssm_a.numel();
+    let ch = (2 * k_heads + h) * GDN_DIM;
+    let m_pad = m.next_multiple_of(GDN_M8_CHUNK);
+    ensure!(gdn_m8_chunk_supported(ctx), "M8 chunked GDN not supported on this GPU");
+    let conv =
+        ctx.pipeline("qwen36_gdn_conv_rows_prep_f16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &conv,
+        &[
+            qkv.binding(),
+            p.conv_w.binding(),
+            st.conv.binding(),
+            mc.qkv_f16.binding(),
+            alpha.binding(),
+            beta.binding(),
+            p.ssm_a.binding(),
+            p.dt_bias.binding(),
+            gates.binding(),
+        ],
+        &[
+            &u32_bytes(ch),
+            &u32_bytes(k_heads),
+            &u32_bytes(h),
+            &f32_bytes(eps),
+            &u32_bytes(1),
+            &u32_bytes(m),
+        ],
+        Grid::Threadgroups {
+            groups: ((2 * k_heads + h).div_ceil(8), m_pad, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let window = ctx.pipeline("qwen36_gdn_conv_window", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &window,
+        &[
+            qkv.binding(),
+            p.conv_w.binding(),
+            st.conv.binding(),
+            qkv.binding(),
+            st.conv.binding(),
+        ],
+        &[&u32_bytes(ch), &u32_bytes(m), &NO_SNAPSHOT.to_ne_bytes()],
+        Grid::Threads { grid: (ch, 1, 1), threadgroup: (256, 1, 1) },
+    )?;
+    let wy = ctx.pipeline("qwen36_gdn_wy_m8", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &wy,
+        &[
+            mc.qkv_f16.binding(),
+            gates.binding(),
+            mc.tw_f16.binding(),
+            mc.u_f16.binding(),
+            mc.p_f16.binding(),
+            mc.g_cum.binding(),
+        ],
+        &[&u32_bytes(k_heads), &u32_bytes(h), &u32_bytes(m_pad)],
+        Grid::Threadgroups {
+            groups: (m_pad / GDN_M8_CHUNK, k_heads, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let scan = ctx.pipeline("qwen36_gdn_scan_m8", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &scan,
+        &[
+            mc.qkv_f16.binding(),
+            mc.tw_f16.binding(),
+            mc.u_f16.binding(),
+            mc.p_f16.binding(),
+            mc.g_cum.binding(),
+            st.s.binding(),
+            o.binding(),
+        ],
+        &[&u32_bytes(k_heads), &u32_bytes(h), &u32_bytes(m), &u32_bytes(m_pad)],
+        Grid::Threadgroups { groups: (GDN_DIM / 16, h, 1), threadgroup: (128, 1, 1) },
+    )?;
+    pass.memory_barrier()?;
     let out_rows = m * h;
     let out_name =
         if y.dtype() == DType::BF16 { "qwen36_gdn_out_bf16" } else { "qwen36_gdn_out" };
