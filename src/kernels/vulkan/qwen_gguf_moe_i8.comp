@@ -1383,11 +1383,7 @@ void main() {
             qgm_stage_iq2_tile(wr0, wr1, wr2, wr3, quad, k_off_idx, k0, tile_at, sc_at);
             barrier();
             if (working) {
-#ifdef QGM_Q6_K
-                [[dont_unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
-#else
                 [[unroll]] for (uint h32 = 0u; h32 < 2u; ++h32) {
-#endif
                     const uint g32 = (k0 >> 5u) + h32;
                     const uvec2 va0 = aq0.v[g32 * 4u];
                     const uvec2 va1 = aq1.v[g32 * 4u];
