@@ -192,6 +192,16 @@ void main() {
 // Dense affine Q8 / Q4 2x INT8 NAX prefill GEMMs (`64 N x 128 M`, 8 SGs/WG):
 //   - gemm_q8_nt_nax_i8_m128 / gemm_q8_nt_nax_i8_g64_m128: affine uint8
 //     weights (q_i8 = q_u8 ^ 0x80, bias_eff = bias + 128 * scale)
+//   - gemm_q8_nt_nax_i8_g64_m128_full: compile-time full-tile Q8/g64
+//     specialization for M % 128 == 0, N % 64 == 0, and 4-byte-aligned C.
+//     Removes per-step `working` checks, row/tile clamps, partial output
+//     stores, and `has_next` loop branches (peeled final K64 step); hoists
+//     current-step activation loads (`4x uvec2`, `sx`, `qs`) ahead of next-step
+//     weight code prefetch in a single branchless burst and defers `q8 == 0`
+//     scale/bias loads between N-tile pairs 0/1 and 2/3. Drops GPRs from 224
+//     to 208 (doubling occupancy from 448 threads / 1 WG/core to 512 threads /
+//     2 WGs/core), eliminates the loop CF drain (1 -> 0), keeps 0:0 spills:fills
+//     and 0 scratch, and preserves exact K64 rescale order and 1 barrier/step.
 //   - gemm_q4_nt_nax_i8_m128 / gemm_q4_nt_nax_i8_g64_m128: affine uint4
 //     weights (0..15 fits in int8_t)
 //
@@ -211,16 +221,22 @@ void main() {
 // Grid:    (ceil(N / 64), ceil(M / 128), 1), threadgroup (256, 1, 1).
 // ===========================================================================
 #if defined(KERNEL_gemm_q8_nt_nax_i8_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_m128) || \
-    defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_g64_m128)
+    defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_g64_m128) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128_full)
 #include "matmul.glsl"
 
-#if defined(KERNEL_gemm_q8_nt_nax_i8_m128) || defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128)
+#if defined(KERNEL_gemm_q8_nt_nax_i8_m128) || defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128_full)
 #define QDI_BITS 8
 #else
 #define QDI_BITS 4
 #endif
-#if defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_g64_m128)
+#if defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128) || defined(KERNEL_gemm_q4_nt_nax_i8_g64_m128) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128_full)
 #define QDI_G64 1
+#endif
+#if defined(KERNEL_gemm_q8_nt_nax_i8_g64_m128_full)
+#define QDI_FULL_TILE 1
 #endif
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer QdiF32x4RO { vec4 v[]; };
@@ -272,6 +288,20 @@ void qdi_stage_w(uvec2 raw, bool odd_r, uint out_base, uint swz, uint lane_m0) {
 }
 #endif
 
+#ifdef QDI_FULL_TILE
+void qdi_store_block_full(uint64_t c_base, uint N,
+                          uint n_out, uint m_out, vec4 a0, vec4 a1) {
+    const uvec2 lo = mat_bf16_words(vec4(a0.x, a1.x, a0.y, a1.y));
+    const uvec2 hi = mat_bf16_words(vec4(a0.z, a1.z, a0.w, a1.w));
+    const uint64_t at0 = uint64_t(m_out) * uint64_t(N) + uint64_t(n_out);
+    const uint64_t stride = 2u * uint64_t(N);
+    uint64_t ptr = c_base + 2u * at0;
+    U32(ptr).v[0] = lo.x; ptr += stride;
+    U32(ptr).v[0] = lo.y; ptr += stride;
+    U32(ptr).v[0] = hi.x; ptr += stride;
+    U32(ptr).v[0] = hi.y;
+}
+#else
 void qdi_store_block(uint64_t c_base, uint M, uint N,
                      uint n_out, uint m_out, vec4 a0, vec4 a1) {
     if (n_out >= N) return;
@@ -293,6 +323,7 @@ void qdi_store_block(uint64_t c_base, uint M, uint N,
         }
     }
 }
+#endif
 
 #ifdef QDI_G64
 // Runs all 4 K-16 MMAs across a pair of N-tiles (nt0, nt1) before a single
@@ -365,7 +396,11 @@ void qdi_store_block(uint64_t c_base, uint M, uint N,
 
 void main() {
     const uint M = arg_u32_ro(7), N = arg_u32_ro(8), K = arg_u32_ro(9), GS = arg_u32_ro(10);
+#ifdef QDI_FULL_TILE
+    if (K == 0u) return;
+#else
     if (M == 0u || N == 0u || K == 0u) return;
+#endif
 
     uint tile_x = gl_WorkGroupID.x;
     uint tile_y = gl_WorkGroupID.y;
@@ -384,13 +419,17 @@ void main() {
 
     const uint n_wg = tile_x * 64u;
     const uint m_wg = tile_y * 128u;
+#ifndef QDI_FULL_TILE
     if (n_wg >= N || m_wg >= M) return;
+#endif
 
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
     const uint tid = sg * gl_SubgroupSize + lane;
     const uint m0 = m_wg + sg * 16u;
+#ifndef QDI_FULL_TILE
     const bool working = (m0 < M);
+#endif
 
     const uint lr = mat_lane_row(), lc = mat_lane_col();
     const uint lc4 = lc >> 2u;
@@ -411,7 +450,11 @@ void main() {
 
     const uint g_shift = uint(findLSB(GS));
     const uint groups = K >> g_shift;
+#ifdef QDI_FULL_TILE
+    const uint w_row_clamped = n_wg + st_row;
+#else
     const uint w_row_clamped = min(n_wg + st_row, N - 1u);
+#endif
     const uint st_sb_base = w_row_clamped * groups;
     const uint K32 = K >> 5u;
     const uint K64 = K >> 6u;
@@ -429,11 +472,23 @@ void main() {
     QdiF32x4RO sx_b = QdiF32x4RO(arg(1));
     QdiF32x4RO qs_b = QdiF32x4RO(arg(2));
 
+#ifdef QDI_FULL_TILE
+    const uint m_tile = m0 >> 4u;
+#else
     const uint M16 = (M + 15u) >> 4u;
     const uint m_tile = min(m0 >> 4u, M16 - 1u);
+#endif
     const uint mb0 = m_tile * K32;
 #ifdef QDI_G64
     const uint mb0_64 = m_tile * K64;
+    const uint lane_00 = lane;
+    const uint lane_01 = lane ^ 16u;
+    const uint lane_10 = lane ^ 1u;
+    const uint lane_11 = lane ^ 17u;
+#endif
+#ifdef QDI_FULL_TILE
+    const uint aq_base = mb0 * 64u + lane;
+    const uint meta_base = mb0_64 * 4u + lc4;
 #endif
 
     // 4 N-tiles x 1 M-tile = 32 FP32 acc regs (half of m256 -> zero spill).
@@ -457,6 +512,76 @@ void main() {
         barrier();
     }
 
+#ifdef QDI_FULL_TILE
+    // Full-tile Q8/g64 single-barrier ping-pong K-loop (peeled final step,
+    // zero `working` or `has_next` branches inside the loop):
+    // 1. Issue all 7 branchless device loads upfront (current-step compact
+    //    `4x uvec2` activation codes + `sx`/`qs` metadata FIRST, followed by
+    //    next-step `uvec4` weight codes) so next-step weight fetches overlap
+    //    both N-tile MMA pairs without materializing extra cooperative matrices.
+    // 2. Defer `q8 == 0` scale/bias loads between N-tile pairs 0/1 and 2/3 so
+    //    their live ranges stay short (208 GPRs -> 512 threads = 2 WGs/core,
+    //    0:0 spills:fills, 0 scratch, 0 loop CF drains) while hiding behind
+    //    pair 2/3's 8 MMAs.
+    // 3. Consume `ns`, `nb`, and `next_raw` before `barrier()` so no device
+    //    load stays in flight across the workgroup barrier (see hc.comp:952).
+    [[dont_unroll]] for (uint g64 = 0u; g64 + 1u < K64; ++g64) {
+        const uint cur_buf = g64 & 1u;
+        const uint nxt_buf = cur_buf ^ 1u;
+        const uint next_g64 = g64 + 1u;
+
+        const uint aq_at = aq_base + g64 * 128u;
+        const uvec2 bv00 = aq_b.v[aq_at];
+        const uvec2 bv01 = aq_b.v[aq_at + 32u];
+        const uvec2 bv10 = aq_b.v[aq_at + 64u];
+        const uvec2 bv11 = aq_b.v[aq_at + 96u];
+        const uint meta_at = meta_base + g64 * 4u;
+        const vec4 sx = sx_b.v[meta_at];
+        const vec4 qs = qs_b.v[meta_at];
+        const uvec4 next_raw = codes.v[st_c_base + next_g64 * 4u];
+
+        const uint sb_base = cur_buf * 64u + lr;
+        const uint sw_buf = cur_buf * 512u;
+        QDI_NT_PAIR_G64(sw_buf, sb_base, 0u, 1u, bv00, bv01, bv10, bv11, sx, qs,
+                        acc0_0, acc1_0, acc0_1, acc1_1)
+
+        bfloat16_t ns = bfloat16_t(0.0), nb = bfloat16_t(0.0);
+        if (q8 == 0u) {
+            const uint sb_idx = st_sb_base + ((next_g64 << 6u) >> g_shift);
+            ns = scales.v[sb_idx];
+            nb = biases.v[sb_idx];
+        }
+
+        QDI_NT_PAIR_G64(sw_buf, sb_base, 2u, 3u, bv00, bv01, bv10, bv11, sx, qs,
+                        acc0_2, acc1_2, acc0_3, acc1_3)
+
+        if (q8 == 0u) {
+            const float s = float(ns);
+            const float b = float(nb);
+            qdi_sm_sb[nxt_buf * 64u + st_row] = vec2(s, fma(128.0, s, b));
+        }
+        qdi_stage_w(next_raw, odd_r, nxt_buf * 512u + st_w_off, st_swz, st_lane_m0);
+        barrier();
+    }
+    {
+        const uint g64 = K64 - 1u;
+        const uint cur_buf = g64 & 1u;
+        const uint aq_at = aq_base + g64 * 128u;
+        const uvec2 bv00 = aq_b.v[aq_at];
+        const uvec2 bv01 = aq_b.v[aq_at + 32u];
+        const uvec2 bv10 = aq_b.v[aq_at + 64u];
+        const uvec2 bv11 = aq_b.v[aq_at + 96u];
+        const uint meta_at = meta_base + g64 * 4u;
+        const vec4 sx = sx_b.v[meta_at];
+        const vec4 qs = qs_b.v[meta_at];
+        const uint sb_base = cur_buf * 64u + lr;
+        const uint sw_buf = cur_buf * 512u;
+        QDI_NT_PAIR_G64(sw_buf, sb_base, 0u, 1u, bv00, bv01, bv10, bv11, sx, qs,
+                        acc0_0, acc1_0, acc0_1, acc1_1)
+        QDI_NT_PAIR_G64(sw_buf, sb_base, 2u, 3u, bv00, bv01, bv10, bv11, sx, qs,
+                        acc0_2, acc1_2, acc0_3, acc1_3)
+    }
+#else
     // Single-barrier ping-pong K-loop: issue global weight prefetch BEFORE
     // computing cur_buf so DRAM/L2 latency hides behind all 16 MMAs.
     [[dont_unroll]] for (uint g64 = 0u; g64 < K64; ++g64) {
@@ -493,10 +618,6 @@ void main() {
             const vec4 sx = sx_b.v[t64 * 4u + lc4];
             const vec4 qs = qs_b.v[t64 * 4u + lc4];
             const uint sw_buf = cur_buf * 512u;
-            const uint lane_00 = lane;
-            const uint lane_01 = lane ^ 16u;
-            const uint lane_10 = lane ^ 1u;
-            const uint lane_11 = lane ^ 17u;
             QDI_NT_PAIR_G64(sw_buf, sb_base, 0u, 1u, bv00, bv01, bv10, bv11, sx, qs,
                             acc0_0, acc1_0, acc0_1, acc1_1)
             QDI_NT_PAIR_G64(sw_buf, sb_base, 2u, 3u, bv00, bv01, bv10, bv11, sx, qs,
@@ -536,6 +657,7 @@ void main() {
             barrier();
         }
     }
+#endif
 
 #ifdef QDI_G64
 #undef QDI_NT_PAIR_G64
@@ -543,11 +665,18 @@ void main() {
 #undef QDI_NT_G32
 #endif
 
-    if (!working) return;
     const uint64_t c_base = arg(6);
+#ifdef QDI_FULL_TILE
+    qdi_store_block_full(c_base, N, n_wg + lr,       m0 + lc, acc0_0, acc1_0);
+    qdi_store_block_full(c_base, N, n_wg + 16u + lr, m0 + lc, acc0_1, acc1_1);
+    qdi_store_block_full(c_base, N, n_wg + 32u + lr, m0 + lc, acc0_2, acc1_2);
+    qdi_store_block_full(c_base, N, n_wg + 48u + lr, m0 + lc, acc0_3, acc1_3);
+#else
+    if (!working) return;
     qdi_store_block(c_base, M, N, n_wg + lr,       m0 + lc, acc0_0, acc1_0);
     qdi_store_block(c_base, M, N, n_wg + 16u + lr, m0 + lc, acc0_1, acc1_1);
     qdi_store_block(c_base, M, N, n_wg + 32u + lr, m0 + lc, acc0_2, acc1_2);
     qdi_store_block(c_base, M, N, n_wg + 48u + lr, m0 + lc, acc0_3, acc1_3);
+#endif
 }
 #endif
