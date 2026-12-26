@@ -735,16 +735,13 @@ pub fn moe_gate_up_q8x(
         other => anyhow::bail!("no Gemma expert gate/up over {other:?}"),
     };
     // On a G16 GPU (an M4) IQ2_XXS takes the G16 kernel.
-    let (name, rows_per_tg, threads_per_tg) =
-        if ctx.g16() && gate_up.ty == GgmlType::Iq2Xxs {
-            (
-                "g16_moe_gate_up_iq2_xxs",
-                G16_GATE_UP_ROWS_PER_TG,
-                G16_GATE_UP_THREADS_PER_TG,
-            )
-        } else {
-            (name, 8, 256)
-        };
+    let (name, rows_per_tg, threads_per_tg) = if ctx.g16()
+        && gate_up.ty == GgmlType::Iq2Xxs
+    {
+        ("g16_moe_gate_up_iq2_xxs", G16_GATE_UP_ROWS_PER_TG, G16_GATE_UP_THREADS_PER_TG)
+    } else {
+        (name, 8, 256)
+    };
     let mut bindings =
         vec![gate_up.t.binding(), x.binding(), sel.binding(), mid.binding()];
     let (name, rows_per_tg) = if gate_up.ty == GgmlType::Q5K && !ctx.g16() {
@@ -782,7 +779,9 @@ pub fn moe_gate_up_q8x(
 /// while retaining the packed int8 dot product).
 fn moe_q5k_r2_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LILY_G4_MOE_Q5K_R2").ok().as_deref() == Some("1"))
+    *ENABLED.get_or_init(|| {
+        std::env::var("LILY_G4_MOE_Q5K_R2").ok().as_deref() == Some("1")
+    })
 }
 
 /// Subgroups per workgroup for `gemma4_moe_down_q8_0_i8` (`LILY_G4_MOE_DOWN_SG`
@@ -1321,11 +1320,8 @@ pub(crate) fn quant_f32_to_i8_g32_moe_qs(
         "gemma4 quant_i8_moe buffers must be 4-byte aligned"
     );
     let groups = k / 32;
-    let p = ctx.pipeline(
-        "gemma4_quant_f32_to_i8_g32_moe_qs",
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
+    let p =
+        ctx.pipeline("gemma4_quant_f32_to_i8_g32_moe_qs", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[x.binding(), out_i8.binding()],
@@ -1448,6 +1444,133 @@ pub(crate) fn gemm_moe_i8(
     )
 }
 
+/// Dispatches fused grouped MoE INT8 NAX Gate+Up GEMM + weighted F32 GeGLU +
+/// direct `MAT_I8_G32` quantization (`gemma4_gemm_moe_gu_i8_*`), reading
+/// `MAT_I8_G32` activations `x_i8` (with `a_row_cap` rows before `meta`) and
+/// writing quantized `w[p] * (gelu(gate) * up)` directly into `out_i8` (with
+/// `out_row_cap` rows before `meta`) for the Down grouped INT8 GEMM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_moe_gu_i8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x_i8: &Tensor,
+    weights: &Tensor,
+    out_i8: &Tensor,
+    pairs: &Tensor,
+    tiles: &Tensor,
+    tile_count: &Tensor,
+    max_tiles: usize,
+    ff: usize,
+    x_shift: usize,
+    a_row_cap: usize,
+    out_row_cap: usize,
+) -> Result<()> {
+    ensure!(
+        moe_i8_takes(w.ty, w.cols),
+        "gemma4 gemm_moe_gu_i8 unsupported type {:?} with K={}",
+        w.ty,
+        w.cols
+    );
+    ensure!(
+        ff >= 32 && ff.is_multiple_of(32) && a_row_cap > 0 && out_row_cap > 0,
+        "gemma4 gemm_moe_gu_i8 invalid shape ff={ff} a_rows={a_row_cap} out_rows={out_row_cap}"
+    );
+    ensure!(
+        w.ty.row_bytes(w.cols).ok() == Some(w.row_bytes)
+            && w.t.binding().1.is_multiple_of(2),
+        "gemma4 gemm_moe_gu_i8 weight layout/alignment mismatch"
+    );
+    check_f32(&[weights])?;
+    let x_need = a_row_cap
+        .checked_mul(w.cols)
+        .and_then(|aq| {
+            aq.checked_add(a_row_cap.checked_mul(w.cols / 32)?.checked_mul(8)?)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "gemma4 gemm_moe_gu_i8 input size overflow {a_row_cap}x{}",
+                w.cols
+            )
+        })?;
+    let out_need = out_row_cap
+        .checked_mul(ff)
+        .and_then(|aq| {
+            aq.checked_add(out_row_cap.checked_mul(ff / 32)?.checked_mul(8)?)
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "gemma4 gemm_moe_gu_i8 output size overflow {out_row_cap}x{ff}"
+            )
+        })?;
+    ensure!(
+        x_i8.byte_len() >= x_need
+            && weights.numel() >= out_row_cap
+            && out_i8.byte_len() >= out_need,
+        "gemma4 gemm_moe_gu_i8 buffer too small for {out_row_cap}x{ff}"
+    );
+    ensure!(
+        x_i8.binding().1.is_multiple_of(4)
+            && weights.binding().1.is_multiple_of(4)
+            && out_i8.binding().1.is_multiple_of(4),
+        "gemma4 gemm_moe_gu_i8 buffer alignment mismatch"
+    );
+    crate::kernels::ensure_disjoint(out_i8, x_i8, "gemma4 gemm_moe_gu_i8 out_i8/x_i8")?;
+    crate::kernels::ensure_disjoint(out_i8, &w.t, "gemma4 gemm_moe_gu_i8 out_i8/w")?;
+    crate::kernels::ensure_disjoint(
+        out_i8,
+        weights,
+        "gemma4 gemm_moe_gu_i8 out_i8/weights",
+    )?;
+    crate::kernels::ensure_disjoint(
+        out_i8,
+        pairs,
+        "gemma4 gemm_moe_gu_i8 out_i8/pairs",
+    )?;
+    crate::kernels::ensure_disjoint(
+        out_i8,
+        tiles,
+        "gemma4 gemm_moe_gu_i8 out_i8/tiles",
+    )?;
+    crate::kernels::ensure_disjoint(
+        out_i8,
+        tile_count,
+        "gemma4 gemm_moe_gu_i8 out_i8/tile_count",
+    )?;
+    let name = match w.ty {
+        GgmlType::Q4K => "gemma4_gemm_moe_gu_i8_q4_k",
+        GgmlType::Q5K => "gemma4_gemm_moe_gu_i8_q5_k",
+        GgmlType::Q6K => "gemma4_gemm_moe_gu_i8_q6_k",
+        GgmlType::Q8_0 => "gemma4_gemm_moe_gu_i8_q8_0",
+        other => anyhow::bail!("no gemma4_gemm_moe_gu_i8 kernel for {other:?}"),
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            x_i8.binding(),
+            w.t.binding(),
+            out_i8.binding(),
+            pairs.binding(),
+            tiles.binding(),
+            tile_count.binding(),
+            weights.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(w.cols),
+            &u32_bytes(w.row_bytes),
+            &u32_bytes(x_shift),
+            &u32_bytes(a_row_cap),
+            &u32_bytes(out_row_cap),
+        ],
+        Grid::Threadgroups {
+            groups: (ff / 32, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
 /// Like [`moe_grouped`], with an optional `(slot_of, n_slots)` expert-cache
 /// remapping table so `gate_up` and `down` can live in a shared slab of
 /// `n_slots` slots while `sel` carries global expert ids `0..experts`.
@@ -1477,7 +1600,8 @@ pub fn moe_grouped_slotted(
             crate::kernels::linear::GpuCaps::from_ctx(ctx),
         );
     let i8_bytes = |rows: usize, cols: usize| -> Option<usize> {
-        rows.checked_mul(cols)?.checked_add(rows.checked_mul(cols / 32)?.checked_mul(8)?)
+        rows.checked_mul(cols)?
+            .checked_add(rows.checked_mul(cols / 32)?.checked_mul(8)?)
     };
     let gu_i8 = i8_moe
         && gate_up.mlx.is_none()
@@ -1621,40 +1745,63 @@ pub fn moe_grouped_slotted(
         )
     };
     let x_shift = used.trailing_zeros() as usize;
-    if gu_i8 {
-        gemm_moe_i8(
+    let fused_gu_i8 = gu_i8
+        && dn_i8
+        && crate::env_tuning::knobs().int8_moe_gu_fuse
+        && weights.binding().1.is_multiple_of(4);
+    if fused_gu_i8 {
+        gemm_moe_gu_i8(
             ctx,
             pass,
             gate_up,
             &sc.xb,
-            &sc.gate_up,
+            weights,
+            &sc.mid,
             &sc.pairs,
             &sc.tiles,
             &sc.tile_count,
             max_tiles,
-            2 * ff,
+            ff,
             x_shift,
             m,
+            pairs,
         )?;
     } else {
-        let xin = if mu { &sc.xb } else { x };
-        gemm(gate_up, xin, &sc.gate_up, 2 * ff, x_shift, gu_m8)?;
-    }
-    pass.memory_barrier()?;
-    if dn_i8 {
-        moe_geglu_to_i8_g32(ctx, pass, &sc.gate_up, weights, &sc.mid, ff, pairs)?;
-    } else {
-        let geglu = ctx.pipeline(
-            if mu { "gemma4_moe_geglu" } else { "gemma4_moe_geglu_f32" },
-            SOURCE,
-            MslVersion::V3_1,
-        )?;
-        pass.dispatch_at(
-            &geglu,
-            &[sc.gate_up.binding(), weights.binding(), sc.mid.binding()],
-            &[&u32_bytes(ff)],
-            Grid::Threads { grid: (ff, pairs, 1), threadgroup: (64, 1, 1) },
-        )?;
+        if gu_i8 {
+            gemm_moe_i8(
+                ctx,
+                pass,
+                gate_up,
+                &sc.xb,
+                &sc.gate_up,
+                &sc.pairs,
+                &sc.tiles,
+                &sc.tile_count,
+                max_tiles,
+                2 * ff,
+                x_shift,
+                m,
+            )?;
+        } else {
+            let xin = if mu { &sc.xb } else { x };
+            gemm(gate_up, xin, &sc.gate_up, 2 * ff, x_shift, gu_m8)?;
+        }
+        pass.memory_barrier()?;
+        if dn_i8 {
+            moe_geglu_to_i8_g32(ctx, pass, &sc.gate_up, weights, &sc.mid, ff, pairs)?;
+        } else {
+            let geglu = ctx.pipeline(
+                if mu { "gemma4_moe_geglu" } else { "gemma4_moe_geglu_f32" },
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &geglu,
+                &[sc.gate_up.binding(), weights.binding(), sc.mid.binding()],
+                &[&u32_bytes(ff)],
+                Grid::Threads { grid: (ff, pairs, 1), threadgroup: (64, 1, 1) },
+            )?;
+        }
     }
     pass.memory_barrier()?;
     if dn_i8 {

@@ -17,12 +17,28 @@
 //     K=64 raw int8 tile + scales shared across all 4 subgroups so each
 //     expert's weights are unpacked once per tile and software-pipelined
 //     across the single barrier per 64 K), writing F32 Y[pairs[k], N].
+// - gemma4_gemm_moe_gu_i8_{q4_k,q5_k,q6_k,q8_0}:
+//     Fused grouped Gate+Up INT8 MoE GEMM + weighted F32 GeGLU
+//     (`w[p] * (gelu(gate) * up)`) + direct MAT_I8_G32 quantization into
+//     sc.mid. Reinterprets the 64 output columns as 32 gate (quads 0..7,
+//     acc0/1) + 32 up (quads 8..15, acc2/3) over the `[gate F; up F]`
+//     expert weight layout, keeping the exact same K-loop, SMEM budget,
+//     and accumulator count while eliminating the F32 gate_up round-trip,
+//     the separate GeGLU+quant dispatch, and its preceding barrier.
 //
 // Exact ABI for gemma4_gemm_moe_i8_*:
 //   Buffers: 0 X_i8 (MAT_I8_G32), 1 W, 2 Y (F32), 3 pairs (U32),
 //            4 tiles (U32 [3 per tile]), 5 tile_count (U32).
 //   Params:  6 N, 7 K, 8 row_bytes, 9 x_shift, 10 a_row_cap.
 //   Grid:    (ceil(N / 64), max_tiles, 1), threadgroup (128, 1, 1).
+//
+// Exact ABI for gemma4_gemm_moe_gu_i8_*:
+//   Buffers: 0 X_i8 (MAT_I8_G32), 1 W ([slots * 2*F, K]), 2 out_i8 (MAT_I8_G32),
+//            3 pairs (U32), 4 tiles (U32 [3 per tile]), 5 tile_count (U32),
+//            6 weights (F32 [out_row_cap]).
+//   Params:  7 F (multiple of 32), 8 K, 9 row_bytes, 10 x_shift,
+//            11 a_row_cap, 12 out_row_cap.
+//   Grid:    (F / 32, max_tiles, 1), threadgroup (128, 1, 1).
 #define LILY_PRECISE_ISOLATED
 #include "common.glsl"
 #include "int8_act.glsl"
@@ -61,15 +77,11 @@ void main() {
 }
 #endif
 
-// ===========================================================================
-// 2. Fused F32 GeGLU -> MAT_I8_G32 activation quantizer (Splash rules)
-// ===========================================================================
-// Computes mid[p][j] = w[p] * gelu(y[p][j]) * y[p][F + j] in F32 and writes
-// MAT_I8_G32 directly into out_i8 (aq at 0, meta at pairs * F bytes).
-// Buffers: 0 y (F32 [pairs, 2*F]), 1 weights (F32 [pairs]), 2 out_i8.
-// Params:  3 F (multiple of 32), 4 pairs.
-// Grid: (ceil(F/32 / 16), min(pairs, 32768), ceil(pairs/32768)), tg (128, 1, 1).
-#ifdef KERNEL_gemma4_moe_geglu_to_i8_g32
+#if defined(KERNEL_gemma4_moe_geglu_to_i8_g32) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q4_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q5_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q6_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q8_0)
 float g4m_tanh(float x) {
     const float t = exp(-2.0 * abs(x));
     const float r = (1.0 - t) / (1.0 + t);
@@ -82,6 +94,26 @@ vec4 g4m_gelu4(vec4 g) {
                           1.0 + g4m_tanh(s.z), 1.0 + g4m_tanh(s.w));
 }
 
+// Matches `gemma4_moe_geglu_to_i8_g32`'s exact AGX NIR lowering
+// (`u * (((0.5 * w) * g) * (1.0 + tanh(s)))`), where `0.5 * w` is hoisted
+// because `w` is subgroup-uniform in the unfused kernel.
+vec4 g4m_weighted_geglu4(vec4 g, vec4 u, float hw) {
+    const vec4 s = 0.79788456080286535587989211986876 * g * (1.0 + 0.044715 * g * g);
+    const vec4 t = vec4(1.0 + g4m_tanh(s.x), 1.0 + g4m_tanh(s.y),
+                        1.0 + g4m_tanh(s.z), 1.0 + g4m_tanh(s.w));
+    return ((hw * g) * t) * u;
+}
+#endif
+
+// ===========================================================================
+// 2. Fused F32 GeGLU -> MAT_I8_G32 activation quantizer (Splash rules)
+// ===========================================================================
+// Computes mid[p][j] = w[p] * gelu(y[p][j]) * y[p][F + j] in F32 and writes
+// MAT_I8_G32 directly into out_i8 (aq at 0, meta at pairs * F bytes).
+// Buffers: 0 y (F32 [pairs, 2*F]), 1 weights (F32 [pairs]), 2 out_i8.
+// Params:  3 F (multiple of 32), 4 pairs.
+// Grid: (ceil(F/32 / 16), min(pairs, 32768), ceil(pairs/32768)), tg (128, 1, 1).
+#ifdef KERNEL_gemma4_moe_geglu_to_i8_g32
 void main() {
     const uint F = arg_u32_ro(3), pairs = arg_u32_ro(4);
     const uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
@@ -110,20 +142,32 @@ void main() {
 #endif
 
 // ===========================================================================
-// 3. Grouped MoE INT8 GEMMs (Q4_K, Q5_K, Q6_K, Q8_0)
+// 3. Grouped MoE INT8 GEMMs (Q4_K, Q5_K, Q6_K, Q8_0) + fused Gate+Up GeGLU
 // ===========================================================================
 #if defined(KERNEL_gemma4_gemm_moe_i8_q4_k) || \
     defined(KERNEL_gemma4_gemm_moe_i8_q5_k) || \
     defined(KERNEL_gemma4_gemm_moe_i8_q6_k) || \
-    defined(KERNEL_gemma4_gemm_moe_i8_q8_0)
+    defined(KERNEL_gemma4_gemm_moe_i8_q8_0) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q4_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q5_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q6_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q8_0)
 
 #include "matmul.glsl"
 
-#if defined(KERNEL_gemma4_gemm_moe_i8_q4_k)
+#if defined(KERNEL_gemma4_gemm_moe_gu_i8_q4_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q5_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q6_k) || \
+    defined(KERNEL_gemma4_gemm_moe_gu_i8_q8_0)
+#define G4M_FUSED_GU 1
+#include "int8_act_tile.glsl"
+#endif
+
+#if defined(KERNEL_gemma4_gemm_moe_i8_q4_k) || defined(KERNEL_gemma4_gemm_moe_gu_i8_q4_k)
 #define G4M_Q4_K 1
-#elif defined(KERNEL_gemma4_gemm_moe_i8_q5_k)
+#elif defined(KERNEL_gemma4_gemm_moe_i8_q5_k) || defined(KERNEL_gemma4_gemm_moe_gu_i8_q5_k)
 #define G4M_Q5_K 1
-#elif defined(KERNEL_gemma4_gemm_moe_i8_q6_k)
+#elif defined(KERNEL_gemma4_gemm_moe_i8_q6_k) || defined(KERNEL_gemma4_gemm_moe_gu_i8_q6_k)
 #define G4M_Q6_K 1
 #else
 #define G4M_Q8_0 1
@@ -352,6 +396,7 @@ void g4m_stage_tile(uint64_t wr0, uint64_t wr1, uint64_t wr2, uint64_t wr3,
 #endif
 }
 
+#ifndef G4M_FUSED_GU
 void g4m_store_f32_row4(uint64_t Y_addr, uint N, uint n_col, vec4 a) {
     if (n_col >= N) return;
     if (n_col + 3u < N && ((Y_addr + 4ul * uint64_t(n_col)) & 3ul) == 0ul) {
@@ -364,9 +409,21 @@ void g4m_store_f32_row4(uint64_t Y_addr, uint N, uint n_col, vec4 a) {
         }
     }
 }
+#endif
 
 void main() {
     if (gl_WorkGroupID.y >= U32RO(arg(5)).v[0]) return;
+#ifdef G4M_FUSED_GU
+    const uint F = arg_u32_ro(7);
+    const uint K = arg_u32_ro(8);
+    const uint row_bytes = arg_u32_ro(9);
+    const uint x_shift = arg_u32_ro(10);
+    const uint a_row_cap = arg_u32_ro(11);
+    const uint out_row_cap = arg_u32_ro(12);
+    const uint g32_out = gl_WorkGroupID.x;
+    const uint f0 = g32_out * 32u;
+    if (f0 >= F) return;
+#else
     const uint N = arg_u32_ro(6);
     const uint K = arg_u32_ro(7);
     const uint row_bytes = arg_u32_ro(8);
@@ -374,6 +431,7 @@ void main() {
     const uint a_row_cap = arg_u32_ro(10);
     const uint n0 = gl_WorkGroupID.x * 64u;
     if (n0 >= N) return;
+#endif
 
     const uint expert = U32RO(arg(4)).v[3u * gl_WorkGroupID.y];
     const uint first = U32RO(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
@@ -386,10 +444,23 @@ void main() {
     const uint quad = tid & 15u;
     const uint safe_expert = (expert == 0xffffffffu) ? 0u : expert;
 
+#ifdef G4M_FUSED_GU
+    // Expert weights live as [gate F; up F] (2 * F rows per expert).
+    // Quads 0..7 stage 32 gate rows [f0..f0+31] (acc0/acc1); quads 8..15
+    // stage 32 up rows [F + f0..F + f0+31] (acc2/acc3), keeping the exact
+    // same K-loop, SMEM layout, and occupancy as the unfused GEMM.
+    const uint kind_off = (quad >= 8u) ? F : 0u;
+    const uint64_t W_base = arg(1)
+        + (uint64_t(safe_expert) * (2ul * uint64_t(F)) + uint64_t(kind_off) + uint64_t(f0))
+            * uint64_t(row_bytes);
+    const uint q_row = 4u * (quad & 7u);
+    const uint max_r = F - 1u - f0;
+#else
     const uint64_t W_base = arg(1)
         + (uint64_t(safe_expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
     const uint q_row = 4u * quad;
     const uint max_r = N - 1u - n0;
+#endif
     const uint64_t wr0 = W_base + uint64_t(min(q_row,      max_r)) * uint64_t(row_bytes);
     const uint64_t wr1 = W_base + uint64_t(min(q_row + 1u, max_r)) * uint64_t(row_bytes);
     const uint64_t wr2 = W_base + uint64_t(min(q_row + 2u, max_r)) * uint64_t(row_bytes);
@@ -549,10 +620,10 @@ void main() {
                         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                             const float d0 = g4m_sc[sb_base + j];
                             const float d1 = g4m_sc[sb_base + 16u + j];
-                            acc0[j]      = fma(sx0, d0 * float(ia0[j]),      acc0[j]);
-                            acc0[4u + j] = fma(sx1, d0 * float(ia0[4u + j]), acc0[4u + j]);
-                            acc1[j]      = fma(sx0, d1 * float(ia1[j]),      acc1[j]);
-                            acc1[4u + j] = fma(sx1, d1 * float(ia1[4u + j]), acc1[4u + j]);
+                            acc0[j]      = fma(sx0 * d0, float(ia0[j]),      acc0[j]);
+                            acc0[4u + j] = fma(sx1 * d0, float(ia0[4u + j]), acc0[4u + j]);
+                            acc1[j]      = fma(sx0 * d1, float(ia1[j]),      acc1[j]);
+                            acc1[4u + j] = fma(sx1 * d1, float(ia1[4u + j]), acc1[4u + j]);
                         }
                     }
                     {
@@ -567,10 +638,10 @@ void main() {
                         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                             const float d2 = g4m_sc[sb_base + 32u + j];
                             const float d3 = g4m_sc[sb_base + 48u + j];
-                            acc2[j]      = fma(sx0, d2 * float(ia2[j]),      acc2[j]);
-                            acc2[4u + j] = fma(sx1, d2 * float(ia2[4u + j]), acc2[4u + j]);
-                            acc3[j]      = fma(sx0, d3 * float(ia3[j]),      acc3[j]);
-                            acc3[4u + j] = fma(sx1, d3 * float(ia3[4u + j]), acc3[4u + j]);
+                            acc2[j]      = fma(sx0 * d2, float(ia2[j]),      acc2[j]);
+                            acc2[4u + j] = fma(sx1 * d2, float(ia2[4u + j]), acc2[4u + j]);
+                            acc3[j]      = fma(sx0 * d3, float(ia3[j]),      acc3[j]);
+                            acc3[4u + j] = fma(sx1 * d3, float(ia3[4u + j]), acc3[4u + j]);
                         }
                     }
 #endif
@@ -584,6 +655,37 @@ void main() {
     }
 
     if (!working) return;
+#ifdef G4M_FUSED_GU
+    const uint out_groups = F >> 5u;
+    const uint64_t out_aq_base = arg(2);
+    const uint64_t out_meta_base = out_aq_base + uint64_t(out_row_cap) * uint64_t(F);
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        const uint r = row0 + lane_row + h;
+        const bool live = (r < rows);
+        const uint h4 = 4u * h;
+        vec4 v0 = vec4(0.0);
+        vec4 v1 = vec4(0.0);
+        bool f0 = false;
+        bool f1 = false;
+        uint64_t aq_row = 0ul;
+        uint64_t meta_row = 0ul;
+        if (live) {
+            const uint p = U32RO(arg(3)).v[first + r];
+            const float hw = 0.5 * F32RO(arg(6)).v[p];
+            const vec4 gv0 = vec4(acc0[h4], acc0[h4 + 1u], acc0[h4 + 2u], acc0[h4 + 3u]);
+            const vec4 gv1 = vec4(acc1[h4], acc1[h4 + 1u], acc1[h4 + 2u], acc1[h4 + 3u]);
+            const vec4 uv0 = vec4(acc2[h4], acc2[h4 + 1u], acc2[h4 + 2u], acc2[h4 + 3u]);
+            const vec4 uv1 = vec4(acc3[h4], acc3[h4 + 1u], acc3[h4 + 2u], acc3[h4 + 3u]);
+            v0 = g4m_weighted_geglu4(gv0, uv0, hw);
+            v1 = g4m_weighted_geglu4(gv1, uv1, hw);
+            f0 = i8a_f32x4_not_finite(v0);
+            f1 = i8a_f32x4_not_finite(v1);
+            aq_row = out_aq_base + uint64_t(p) * uint64_t(F);
+            meta_row = out_meta_base + uint64_t(p) * uint64_t(8u * out_groups);
+        }
+        i8a_quant_store_g32_tile4(v0, f0, v1, f1, live, lane, aq_row, meta_row, g32_out);
+    }
+#else
     const uint col = n0 + lane_col;
     [[unroll]] for (uint h = 0u; h < 2u; ++h) {
         const uint r = row0 + lane_row + h;
@@ -596,5 +698,6 @@ void main() {
             g4m_store_f32_row4(y_row, N, col + 48u,  vec4(acc3[h4], acc3[h4 + 1u], acc3[h4 + 2u], acc3[h4 + 3u]));
         }
     }
+#endif
 }
 #endif
