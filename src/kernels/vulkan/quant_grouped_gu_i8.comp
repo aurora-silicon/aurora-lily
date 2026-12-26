@@ -1,0 +1,21 @@
+#version 460
+// Fused grouped affine Q4/Q8 INT8 NAX Gate+Up + BF16-rounded SiLU*up + direct
+// MAT_I8_G32 activation quantization for M5-family GPUs (matrix16_int8).
+//
+// Each workgroup computes one 32-column output group (1 G32 quant group) of
+// BOTH W_gate and W_up over a grouped row tile (32 rows for t32x4, 64 rows
+// for t64x4), applies exact RNE BF16 rounding before SiLU(gate) * up, and
+// quantizes directly into MAT_I8_G32 codes + (sx, qsum) metadata for the Down
+// grouped GEMM — bit-identical to unfused Gate GEMM + Up GEMM +
+// silu_mul_quant_i8_g32 with zero global BF16 intermediate round-trip.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "int8_act.glsl"
+#include "matmul.glsl"
+
+#if defined(KERNEL_gemm_q4_nt_nax_i8_grouped_gu_t32x4) || \
+    defined(KERNEL_gemm_q4_nt_nax_i8_grouped_gu_t64x4) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_grouped_gu_t32x4) || \
+    defined(KERNEL_gemm_q8_nt_nax_i8_grouped_gu_t64x4)
+#include "quant_grouped_gu_i8.glsl"
+#endif

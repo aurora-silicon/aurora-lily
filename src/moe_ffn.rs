@@ -1794,32 +1794,55 @@ pub(crate) fn prefill_moe(
     let nb_dn = ms.tile_capacity * (h / 64);
     #[cfg(target_os = "linux")]
     if use_i8_grouped {
-        quant::gemm_quant_grouped_i8_nt(
-            ctx,
-            pass,
-            &ms.gx,
-            s_slots,
-            moe_w.expert_gate.affine()?,
-            &ms.eg,
-            &ms.blocks_gu,
-            nb_gu,
-            tile,
-        )?;
-        quant::gemm_quant_grouped_i8_nt(
-            ctx,
-            pass,
-            &ms.gx,
-            s_slots,
-            moe_w.expert_up.affine()?,
-            &ms.eu,
-            &ms.blocks_gu,
-            nb_gu,
-            tile,
-        )?;
-        pass.level_barrier(&[&ms.eg, &ms.eu])?;
-        quant::silu_mul_quant_i8_g32(
-            ctx, pass, &ms.eg, &ms.eu, &ms.ea, s_slots, inter,
-        )?;
+        let gate_w = moe_w.expert_gate.affine()?;
+        let up_w = moe_w.expert_up.affine()?;
+        if quant::grouped_i8_gu_fused_enabled()
+            && ctx.matrix16_int8()
+            && gate_w.bits == up_w.bits
+            && gate_w.group_size == up_w.group_size
+            && inter.is_multiple_of(32)
+        {
+            quant::gemm_quant_grouped_gu_i8_nt(
+                ctx,
+                pass,
+                &ms.gx,
+                s_slots,
+                gate_w,
+                up_w,
+                &ms.ea,
+                inter,
+                &ms.blocks_gu,
+                nb_gu,
+                tile,
+            )?;
+        } else {
+            quant::gemm_quant_grouped_i8_nt(
+                ctx,
+                pass,
+                &ms.gx,
+                s_slots,
+                gate_w,
+                &ms.eg,
+                &ms.blocks_gu,
+                nb_gu,
+                tile,
+            )?;
+            quant::gemm_quant_grouped_i8_nt(
+                ctx,
+                pass,
+                &ms.gx,
+                s_slots,
+                up_w,
+                &ms.eu,
+                &ms.blocks_gu,
+                nb_gu,
+                tile,
+            )?;
+            pass.level_barrier(&[&ms.eg, &ms.eu])?;
+            quant::silu_mul_quant_i8_g32(
+                ctx, pass, &ms.eg, &ms.eu, &ms.ea, s_slots, inter,
+            )?;
+        }
         pass.level_barrier(&[&ms.ea])?;
         quant::gemm_quant_grouped_i8_nt(
             ctx,
