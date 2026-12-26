@@ -1238,8 +1238,8 @@ fn gemm_quant_grouped_gu_i8_nan_and_underflow_hygiene() {
     for bits in [4usize, 8] {
         let words = k / (32 / bits);
         // Group 0 (cols 0..31): exact zero-weight affine cancellation (scale=1, bias=-max_q, code=max_q).
-        // Group 1 (cols 32..63): tiny positive weight (scale=2^-55, bias=0, code=1) so row 6
-        // produces ~2^-99 * 2^-55 -> <= 2^-100 underflow, while row 0 produces finite nonzero.
+        // Group 1 (cols 32..63): tiny positive weight (scale=2^-55, bias=0, code=1) so
+        // row 6 underflows before SiLU and row 0 underflows <= 2^-100 after SiLU(gate)*up.
         let mut codes = vec![0u32; inter * words];
         let mut scales = vec![0.0f32; inter];
         let mut biases = vec![0.0f32; inter];
