@@ -16,8 +16,10 @@ const HC_MAX_G: usize = 8;
 /// Output columns per threadgroup of the fused up kernel (one simdgroup each);
 /// timing is flat from 4 to 16.
 const HC_UP_COLS: usize = 8;
-/// Elements of activation (`rows * lowrank`) the fused up kernels stage in
-/// threadgroup memory on Vulkan (`UP_ACT` vec4s in hc.comp).
+/// Elements of activation (`rows * lowrank`) the generic fused up kernels
+/// stage in threadgroup memory on Vulkan (`UP_ACT` vec4s in hc.comp). The
+/// fixed-rank `UP_TURNS` specializations size `up_act` to `rows * lowrank`
+/// (`UP_MB * UP_TURNS * 16` vec4s).
 #[cfg(target_os = "linux")]
 const HC_UP_ACT_MAX: usize = 4096;
 /// Rows per dispatch the fused small-batch read-gate kernels
@@ -333,6 +335,12 @@ fn dispatch_read_down(
     };
     #[cfg(target_os = "linux")]
     {
+        if name == "hc_read_down_q8_g4_h2048_gs64_i8" {
+            ensure!(
+                h == 2048 && groups == 4 && down.group_size == 64 && act_out.is_none(),
+                "{name} requires H=2048, G=4, GS=64, single-row decode"
+            );
+        }
         let mut outs = vec![down_out, inv_rms];
         if inject.is_some() {
             outs.push(inj_out);
@@ -452,6 +460,8 @@ pub fn hc_read_down_q8(
     #[cfg(target_os = "linux")]
     let name = if ctx.shader_int8() && hc_r4w_enabled() {
         "hc_read_down_q8_i8_t2"
+    } else if ctx.shader_int8() && h == 2048 && groups == 4 && down.group_size == 64 {
+        "hc_read_down_q8_g4_h2048_gs64_i8"
     } else if ctx.shader_int8() {
         "hc_read_down_q8_i8"
     } else {
@@ -689,6 +699,25 @@ fn dispatch_read_up_mix(
             rows * r <= HC_UP_ACT_MAX,
             "{rows} rows of low rank {r} exceed the staged activation ({HC_UP_ACT_MAX})"
         );
+        if name.contains("_r4w") {
+            ensure!(
+                groups == 4
+                    && r == 256
+                    && gs == 64
+                    && up.scales.binding().1.is_multiple_of(4)
+                    && up.biases.binding().1.is_multiple_of(4),
+                "{name} requires G=4, R=256, GS=64, and 4-byte aligned scales/biases"
+            );
+        } else if name.contains("_r5w") {
+            ensure!(
+                groups == 4
+                    && r == 320
+                    && gs == 64
+                    && up.scales.binding().1.is_multiple_of(4)
+                    && up.biases.binding().1.is_multiple_of(4),
+                "{name} requires G=4, R=320, GS=64, and 4-byte aligned scales/biases"
+            );
+        }
         let bshift = (gs / 16).trailing_zeros() as usize;
         let words: [[u8; 4]; 8] = [
             u32_bytes(h),
@@ -702,7 +731,7 @@ fn dispatch_read_up_mix(
         ];
         let _ = (&params, with_inv_g);
         let cols = HC_UP_COLS * (8 / groups);
-        return pass.dispatch_at(
+        pass.dispatch_at(
             &pipeline,
             &buffers,
             &[words.as_flattened()],
@@ -710,7 +739,7 @@ fn dispatch_read_up_mix(
                 groups: (h.div_ceil(cols), 1, 1),
                 threadgroup: (HC_UP_COLS * 32, 1, 1),
             },
-        );
+        )
     }
     #[cfg(not(target_os = "linux"))]
     pass.dispatch_at(
@@ -783,7 +812,16 @@ pub fn hc_read_up_mix_q8(
         8 => "hc_read_up_mix_q8_g8",
         _ => anyhow::bail!("streams {groups} outside 1..={HC_MAX_G}"),
     };
-    let name = up_mix_shape_kernel(ctx, name, groups, down.numel(), up.group_size);
+    let scales_aligned = up.scales.binding().1.is_multiple_of(4)
+        && up.biases.binding().1.is_multiple_of(4);
+    let name = up_mix_shape_kernel(
+        ctx,
+        name,
+        groups,
+        down.numel(),
+        up.group_size,
+        scales_aligned,
+    );
     dispatch_read_up_mix(
         ctx, pass, name, up, down, hyper, w, inv_rms, mixed, h, groups, 1, true, w_bias,
     )
@@ -791,18 +829,20 @@ pub fn hc_read_up_mix_q8(
 
 /// The up kernel specialized for the model's shape where one is built: on
 /// Vulkan, 4 streams at low rank 320 (`_r5w`) or 256 (`_r4w`) in quant groups
-/// of 64 take straight-line unrolled turns (with `shaderInt8` byte unpack when
-/// available), bit-identical to the generic kernel. `r` is the low rank, `gs`
-/// the up weight's group size.
+/// of 64 (with 4-byte aligned scales and biases) take straight-line unrolled
+/// turns with exact staging footprint and constant-folded metadata (with
+/// `shaderInt8` byte unpack when available), bit-identical to the generic
+/// kernel. `r` is the low rank, `gs` the up weight's group size.
 fn up_mix_shape_kernel(
     ctx: &MetalContext,
     name: &'static str,
     groups: usize,
     r: usize,
     gs: usize,
+    scales_aligned: bool,
 ) -> &'static str {
     #[cfg(target_os = "linux")]
-    if groups == 4 && r == 320 && gs == 64 {
+    if scales_aligned && groups == 4 && r == 320 && gs == 64 {
         return match name {
             "hc_read_up_mix_q8_g4" if ctx.shader_int8() => {
                 "hc_read_up_mix_q8_g4_r5w_i8"
@@ -816,7 +856,7 @@ fn up_mix_shape_kernel(
         };
     }
     #[cfg(target_os = "linux")]
-    if groups == 4 && r == 256 && gs == 64 {
+    if scales_aligned && groups == 4 && r == 256 && gs == 64 {
         let i8 = ctx.shader_int8();
         return match (name, i8) {
             ("hc_read_up_mix_q8_g4", true) => "hc_read_up_mix_q8_g4_r4w_i8",
@@ -832,7 +872,7 @@ fn up_mix_shape_kernel(
             _ => name,
         };
     }
-    let _ = (ctx, groups, r, gs);
+    let _ = (ctx, groups, r, gs, scales_aligned);
     name
 }
 
@@ -897,12 +937,15 @@ pub fn hc_read_up_mix_q8_rows(
             w_bias,
         );
     }
+    let scales_aligned = up.scales.binding().1.is_multiple_of(4)
+        && up.biases.binding().1.is_multiple_of(4);
     let name = up_mix_shape_kernel(
         ctx,
         HC_UP_MIX_ROWS_FNS[groups - 1][rows - 1],
         groups,
         act.numel() / rows,
         up.group_size,
+        scales_aligned,
     );
     dispatch_read_up_mix(
         ctx, pass, name, up, act, hyper, w, inv_rms, mixed, h, groups, rows, false,

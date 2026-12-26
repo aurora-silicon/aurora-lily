@@ -332,6 +332,97 @@ void main() {
 }
 #endif
 
+// Straight-line 4-iteration unrolled M1 read-gate down specialization for
+// Qwen4's exact geometry (G = 4, H = 2048, GS = 64 -> 128 stream blocks,
+// exactly 4 iterations per 32-lane subgroup). Parameter-only `precise` helpers
+// preserve `hc_read_down_q8_i8`'s exact per-word FMA and summation order so
+// outputs (`down`, `inj`, `inv_rms`) are bit-identical while eliminating the
+// 4 loop branches that stall loads on AGX3.
+#ifdef KERNEL_hc_read_down_q8_g4_h2048_gs64_i8
+float hc_down_dot_q(vec4 q, vec4 xn) {
+    precise float d = q.w * xn.w;
+    d = fma(q.z, xn.z, d);
+    d = fma(q.y, xn.y, d);
+    d = fma(q.x, xn.x, d);
+    return d;
+}
+float hc_down_sum_xn(vec4 xn) {
+    precise float t = xn.x + xn.y;
+    t = t + xn.z;
+    t = xn.w + t;
+    return t;
+}
+float hc_down_acc_w(float acc, float s, float dq, float b, float sx) {
+    precise float r = fma(s, dq, acc);
+    r = fma(b, sx, r);
+    return r;
+}
+float hc_down_acc_x2(float acc, vec4 x) {
+    precise float r = fma(x.w, x.w, acc);
+    r = fma(x.z, x.z, r);
+    r = fma(x.y, x.y, r);
+    r = fma(x.x, x.x, r);
+    return r;
+}
+float hc_down_seq_add(float a, float b) {
+    precise float r = a + b;
+    return r;
+}
+shared float part[4];
+shared float rms[4];
+void main() {
+    uint R = arg_u32_ro(13), NI = arg_u32_ro(14);
+    float eps = arg_f32_ro(16), w_bias = arg_f32_ro(17);
+    uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    uint g = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    if (row >= R + NI) return;  // whole threadgroup
+    bool is_inj = row >= R;
+    uint r = is_inj ? row - R : row;
+    const uint H = 2048u;
+    const uint G = 4u;
+    const uint words = 2048u;
+    const uint groups = 128u;
+    const uint stream_blocks = 128u;
+    U32x4RO wrow = U32x4RO(arg(is_inj ? 5 : 2) + uint64_t(4) * uint64_t(r) * uint64_t(words));
+    BF16RO scales = BF16RO(arg(is_inj ? 6 : 3) + uint64_t(2) * uint64_t(r) * uint64_t(groups));
+    BF16RO biases = BF16RO(arg(is_inj ? 7 : 4) + uint64_t(2) * uint64_t(r) * uint64_t(groups));
+
+    float acc_w = 0.0;
+    float acc_x2 = 0.0;
+    [[unroll]] for (uint iter = 0u; iter < 4u; ++iter) {
+        uint i = g * stream_blocks + iter * 32u + lane;
+        uint q = i >> 2u;
+        float s = float(scales.v[q]);
+        float b = float(biases.v[q]);
+        uvec4 w4 = wrow.v[i];
+        vec4 xb[4], nb[4];
+        hc_load_block(arg(0), i, xb);
+        hc_load_block(arg(1), i, nb);
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            vec4 x = xb[j];
+            vec4 xn = x * (w_bias + nb[j]);
+            vec4 qf = hc_unpack_q8_i8(w4[j]);
+            acc_w = hc_down_acc_w(acc_w, s, hc_down_dot_q(qf, xn), b, hc_down_sum_xn(xn));
+            acc_x2 = hc_down_acc_x2(acc_x2, x);
+        }
+    }
+    acc_w = subgroupAdd(acc_w);
+    acc_x2 = subgroupAdd(acc_x2);
+    if (lane == 0u) {
+        float inv = inversesqrt(acc_x2 / float(H) + eps);
+        part[g] = acc_w * inv;
+        rms[g] = inv;
+    }
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        [[unroll]] for (uint s = 0u; s < G; ++s) total = hc_down_seq_add(total, part[s]);
+        BF16(arg(is_inj ? 9 : 8)).v[r] = bf16_rne(total);
+    }
+    if (row == 0u && tid < G) F32(arg(10)).v[tid] = rms[tid];
+}
+#endif
+
 // hc_read_down_q8 over MB rows (hc_read_down_q8_rows_body). Metal calls the
 // body in two branches (inject, down); here the branch only picks the
 // operands and one body is compiled.
@@ -745,6 +836,31 @@ void main() {
 #define GG 4
 #define UP_TURNS 5
 #define UP_DEBUG_TOTAL
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_r5w_i8_dbg)
+#define GG 4
+#define UP_TURNS 5
+#define UP_USE_I8
+#define UP_DEBUG_TOTAL
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_r4w_dbg)
+#define GG 4
+#define UP_TURNS 4
+#define UP_DEBUG_TOTAL
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_r4w_i8_dbg)
+#define GG 4
+#define UP_TURNS 4
+#define UP_USE_I8
+#define UP_DEBUG_TOTAL
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m3_r4w_dbg)
+#define GG 4
+#define MB 3
+#define UP_TURNS 4
+#define UP_DEBUG_TOTAL
+#elif defined(KERNEL_hc_read_up_mix_q8_g4_m3_r4w_i8_dbg)
+#define GG 4
+#define MB 3
+#define UP_TURNS 4
+#define UP_USE_I8
+#define UP_DEBUG_TOTAL
 // The model's shape (4 streams, low rank 320 in 64-code groups: five turns,
 // five quant groups a row): the turn count and the scale window as
 // constants (hc.rs: `up_mix_shape_kernel`).
@@ -867,7 +983,15 @@ void main() {
 #define UP_SILU
 #endif
 #define UP_CPS (8 / GG)  // columns of a subgroup
+#ifdef UP_TURNS
+// Fixed-rank specialization (R = 64 * UP_TURNS, GS = 64): exact staging
+// footprint is UP_MB * (R / 4) = UP_MB * UP_TURNS * 16 vec4s (1 KiB for
+// R256 M1, 4 KiB for R256 M4, 1.25 KiB for R320 M1, 5 KiB for R320 M4)
+// rather than the 16 KiB generic buffer.
+#define UP_ACT (UP_MB * UP_TURNS * 16)
+#else
 #define UP_ACT 1024      // vec4s of staged activation (hc.rs: `HC_UP_ACT_MAX`)
+#endif
 shared vec4 up_act[UP_ACT];
 
 // A turn's sum for one row: the quad lane's block of 16 codes (q0..q3, one
@@ -916,16 +1040,30 @@ float hc_turn_sum(vec4 q0, vec4 q1, vec4 q2, vec4 q3, float s, float bi,
 
 void main() {
     // The params are one struct (hc.rs: `dispatch_read_up_mix`), two loads.
+    // Keep non-RO buffer references in this kernel: switching `codes`/params to
+    // `readonly` regressed Borealis/AGX3 up-mix scheduling by +0.7 us/layer.
     uvec4 p0 = U32x4(arg(8)).v[0], p1 = U32x4(arg(8)).v[1];
+#ifdef UP_TURNS
+    uint H = p0.x;
+    // Fixed-rank specialization (hc.rs: `up_mix_shape_kernel`): R = 64 * UP_TURNS,
+    // GS = 64 -> blocks = 4 * UP_TURNS, groups = UP_TURNS, bshift = 2,
+    // activation row stride = R / 4 = 16 * UP_TURNS vec4s.
+    const uint R = UP_TURNS * 64u;
+    const uint groups = UP_TURNS;
+    const uint blocks = UP_TURNS * 4u;
+    const uint act_stride = UP_TURNS * 16u;
+#else
     // bshift: log2 of the 16-code blocks per quant group; groups: per row.
     uint H = p0.x, R = p0.y, bshift = p0.z, groups = p0.w;
+    uint blocks = R >> 4, turns = R >> 6;
+    uint act_stride = R >> 2;
+#endif
     float w_bias = uintBitsToFloat(p1.x);
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint quad = lane >> 2, p = lane & 3u;
     uint c = quad / GG, g = quad - c * GG;
     uint col = (threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + sg) * UP_CPS + c;
     bool live = c < UP_CPS && col < H;
-    uint blocks = R >> 4, turns = R >> 6;
     uint K = GG * H;
     // A quad past the columns (or past 8 / GG whole columns) runs on row 0
     // and stores nothing: no branch on it in what follows.
@@ -933,6 +1071,21 @@ void main() {
 
     // Subgroup m stages row m of the activation.
     if (sg < UP_MB) {
+#ifdef UP_TURNS
+        // blocks <= 20 < 32, so each active lane loads at most one block.
+        if (lane < blocks) {
+            vec4 a[4];
+            hc_load_block(arg(3), sg * blocks + lane, a);
+#ifdef UP_SILU
+            float inv_g = uintBitsToFloat(p1.y);
+            [[unroll]] for (uint j = 0; j < 4; ++j) {
+                vec4 v = a[j] * inv_g;
+                a[j] = vec4(bf16_rne(v / (1.0 + exp(-v))));
+            }
+#endif
+            [[unroll]] for (uint j = 0; j < 4; ++j) up_act[sg * act_stride + 4u * lane + j] = a[j];
+        }
+#else
         for (uint i = lane; i < blocks; i += 32) {
             vec4 a[4];
             hc_load_block(arg(3), sg * blocks + i, a);
@@ -942,25 +1095,18 @@ void main() {
                 a[j] = vec4(bf16_rne(v / (1.0 + exp(-v))));
             }
 #endif
-            [[unroll]] for (uint j = 0; j < 4; ++j) up_act[sg * (R >> 2) + 4 * i + j] = a[j];
+            [[unroll]] for (uint j = 0; j < 4; ++j) up_act[sg * act_stride + 4 * i + j] = a[j];
         }
+#endif
     }
     // Meanwhile a quad's lanes load what is its row's alone: the scales and
     // biases (up to seven groups fit a 16-byte window on a 4-byte boundary
     // that stays inside the tensor; more are loaded per turn) and the
     // normalized stream value of its column.
-#ifdef UP_TURNS
-    // Specialized kernels: R = 64 * UP_TURNS, at most seven groups a row.
-    // The window is loaded after the barrier: without the branch, nothing
-    // would use these loads before it, and a device load still in flight
-    // when a workgroup barrier executes can return wrong data on this GPU.
-    const bool window = true;
-#else
+#ifndef UP_TURNS
     bool window = groups <= 7u;
-#endif
     uvec4 sw = uvec4(0), bw = uvec4(0);
     uint sh = 0;
-#ifndef UP_TURNS
     if (window) {
         uint e = wrow * groups;
         uint e0 = min(e & ~1u, K * groups - 8u);
@@ -974,14 +1120,21 @@ void main() {
     [[unroll]] for (uint m = 0; m < UP_MB; ++m)
         hn[m] = float(bf16_rne(float(BF16(arg(4)).v[m * K + wrow]) * F32(arg(6)).v[m * GG + g] * gain));
     barrier();
-#ifdef UP_TURNS
-    {
-        uint e = wrow * groups;
-        uint e0 = min(e & ~1u, K * groups - 8u);
-        sh = e - e0;
-        sw = U32x4(arg(1) + 2 * uint64_t(e0)).v[0];
-        bw = U32x4(arg(2) + 2 * uint64_t(e0)).v[0];
-    }
+#if defined(UP_TURNS) && UP_TURNS == 4
+    // Specialized R = 256 / GS = 64: 4 BF16 scales and 4 BF16 biases per row
+    // (8 bytes each, 4-byte aligned via hc.rs), loaded after the barrier so no
+    // device load is in flight across barrier().
+    uvec2 sw2 = U32x2(arg(1) + uint64_t(8) * uint64_t(wrow)).v[0];
+    uvec2 bw2 = U32x2(arg(2) + uint64_t(8) * uint64_t(wrow)).v[0];
+#elif defined(UP_TURNS)
+    // Specialized kernels with groups > 4 (R = 320 / GS = 64): load the
+    // 16-byte window after the barrier so no device load is in flight across
+    // barrier().
+    uint e = wrow * groups;
+    uint e0 = min(e & ~1u, K * groups - 8u);
+    uint sh = e - e0;
+    uvec4 sw = U32x4(arg(1) + uint64_t(2) * uint64_t(e0)).v[0];
+    uvec4 bw = U32x4(arg(2) + uint64_t(2) * uint64_t(e0)).v[0];
 #endif
 
     // Turn j: block 4j + p of the row (hc.rs keeps R to the eight turns of
@@ -991,11 +1144,17 @@ void main() {
 #ifdef UP_TURNS
     float qs[UP_TURNS * UP_MB];
     [[unroll]] for (uint j = 0; j < UP_TURNS; ++j) {
-        uint b = 4 * j + p;
+        uint b = 4u * j + p;
         uvec4 w4 = codes.v[co + b];
-        uint q = b >> bshift;
-        float s = hc_half(sw, sh + q);
-        float bi = hc_half(bw, sh + q);
+#if UP_TURNS == 4
+        uint sw_word = j < 2u ? sw2.x : sw2.y;
+        uint bw_word = j < 2u ? bw2.x : bw2.y;
+        float s = uintBitsToFloat((j & 1u) != 0u ? (sw_word & 0xFFFF0000u) : (sw_word << 16u));
+        float bi = uintBitsToFloat((j & 1u) != 0u ? (bw_word & 0xFFFF0000u) : (bw_word << 16u));
+#else
+        float s = hc_half(sw, sh + j);
+        float bi = hc_half(bw, sh + j);
+#endif
 #ifdef UP_USE_I8
         vec4 q0 = hc_unpack_q8_i8(w4.x);
         vec4 q1 = hc_unpack_q8_i8(w4.y);
@@ -1008,9 +1167,9 @@ void main() {
         vec4 q3 = hc_unpack_q8(w4.w);
 #endif
         [[unroll]] for (uint m = 0; m < UP_MB; ++m) {
-            uint at = m * (R >> 2) + 4 * b;
-            float am = hc_turn_sum(q0, q1, q2, q3, s, bi, up_act[at], up_act[at + 1],
-                                   up_act[at + 2], up_act[at + 3]);
+            uint at = m * act_stride + 4u * b;
+            float am = hc_turn_sum(q0, q1, q2, q3, s, bi, up_act[at], up_act[at + 1u],
+                                   up_act[at + 2u], up_act[at + 3u]);
             qs[j * UP_MB + m] = subgroupClusteredAdd(am, 4);
         }
     }
