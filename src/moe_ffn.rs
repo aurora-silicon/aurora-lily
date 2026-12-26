@@ -2590,8 +2590,9 @@ pub(crate) enum GgufMoeRoute {
 }
 
 /// Pure host routing decision for [`gguf_prefill_moe`], kept separate from
-/// GPU handles so unit tests can verify `m = 1..=8`, `m = 9..=23` (chunked
-/// `down2`), and `m >= 24` (grouped NAX) directly.
+/// GPU handles so unit tests can verify `m = 1..=23` (direct row-parallel
+/// `down2` or `<= 4`-row fallback chunked `down2`) and `m >= 24` (grouped NAX)
+/// directly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_gguf_moe_route(
     m: usize,
@@ -2603,6 +2604,7 @@ pub(crate) fn select_gguf_moe_route(
     inline_slot: bool,
     down_ty: crate::gguf::GgmlType,
     inter: usize,
+    g16_down2_unified: bool,
 ) -> GgufMoeRoute {
     if verify_grouped_ok {
         return GgufMoeRoute::VerifyGrouped;
@@ -2622,8 +2624,9 @@ pub(crate) fn select_gguf_moe_route(
         }
     }
     if !inline_slot
-        && m > qwen_gguf::GEMV_MAX_ROWS_WIDE
-        && gguf_ungrouped_down_chunk_rows(down_ty, inter, true).is_some()
+        && let Some(chunk) =
+            gguf_ungrouped_down_chunk_rows(down_ty, inter, g16_down2_unified)
+        && m > chunk
     {
         GgufMoeRoute::UngroupedChunkedDown
     } else {
@@ -2632,30 +2635,74 @@ pub(crate) fn select_gguf_moe_route(
 }
 
 /// Maximum rows per chunk for ungrouped `moe_down_slotted` / `moe_down_hc_inject`
-/// when `m > GEMV_MAX_ROWS_WIDE` (`m = 9..=23`) so `Q6_K` (`<= 4` rows) and
-/// `Q4_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`BF16` (`<= 8` rows) stay on the fast
-/// `qg_g16_moe_down2_*` kernels instead of falling onto scalar
+/// when `m` exceeds the direct `down2` limit, preventing fallbacks to scalar
 /// `qg_moe_down_*`.
+///
+/// When `g16_down2_unified` is true, row-parallel `qg_g16_moe_down2_*` kernels
+/// (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `BF16` at `inter == 512`) handle
+/// `m = 1..=MOE_DOWN2_MAX_ROWS` in a single `gl_WorkGroupID.y` dispatch (no
+/// chunking needed, returning `None`). When `g16_down2_unified` is false
+/// (e.g. `LILY_G16_KERNELS=0`, `LILY_QWEN_I8_DECODE=0`, or packed-4 `down2`
+/// types), returns `Some(GEMV_MAX_ROWS)` (`4`) so `m >= 5` stays on `down2`
+/// rather than falling onto scalar `qg_moe_down_*`.
 pub(crate) fn gguf_ungrouped_down_chunk_rows(
     down_ty: crate::gguf::GgmlType,
     inter: usize,
-    g16_moe: bool,
+    g16_down2_unified: bool,
 ) -> Option<usize> {
     if inter != 512 {
         return None;
     }
     match down_ty {
-        crate::gguf::GgmlType::Q6K => Some(qwen_gguf::GEMV_MAX_ROWS),
+        crate::gguf::GgmlType::Q8_0
+        | crate::gguf::GgmlType::Q4K
+        | crate::gguf::GgmlType::Q5K
+        | crate::gguf::GgmlType::Q6K
+        | crate::gguf::GgmlType::Iq4Xs
+        | crate::gguf::GgmlType::Bf16 => {
+            if g16_down2_unified {
+                None
+            } else {
+                Some(qwen_gguf::GEMV_MAX_ROWS)
+            }
+        }
+        crate::gguf::GgmlType::Q2K
+        | crate::gguf::GgmlType::Mxfp4
+        | crate::gguf::GgmlType::Iq4Nl
+        | crate::gguf::GgmlType::Iq3Xxs
+        | crate::gguf::GgmlType::Iq2S
+        | crate::gguf::GgmlType::Iq2Xs
+        | crate::gguf::GgmlType::Iq2Xxs => Some(qwen_gguf::GEMV_MAX_ROWS),
+        _ => None,
+    }
+}
+
+/// Whether `down` at `inter` can run directly in a single row-parallel
+/// `qg_g16_moe_down2_*` dispatch without chunking.
+fn gguf_g16_down2_unified_ok(
+    down: &qwen_gguf::QWeight,
+    inter: usize,
+    act: &Tensor,
+    m: usize,
+    used: usize,
+) -> bool {
+    if !qwen_gguf::g16_verify_enabled()
+        || inter != 512
+        || !(1..=qwen_gguf::MOE_DOWN2_MAX_ROWS).contains(&m)
+        || m.checked_mul(used).is_none_or(|n| u32::try_from(n).is_err())
+    {
+        return false;
+    }
+    match down.ty {
         crate::gguf::GgmlType::Q8_0
         | crate::gguf::GgmlType::Q4K
         | crate::gguf::GgmlType::Q5K
         | crate::gguf::GgmlType::Iq4Xs
-        | crate::gguf::GgmlType::Bf16 => Some(if g16_moe {
-            qwen_gguf::GEMV_MAX_ROWS_WIDE
-        } else {
-            qwen_gguf::GEMV_MAX_ROWS
-        }),
-        _ => None,
+        | crate::gguf::GgmlType::Bf16 => true,
+        crate::gguf::GgmlType::Q6K => {
+            qwen_gguf::i8_decode_enabled() && act.binding().1.is_multiple_of(4)
+        }
+        _ => false,
     }
 }
 
@@ -2988,6 +3035,7 @@ fn gguf_prefill_moe(
     });
     let inline_slot = moe_w.slot_of.is_some()
         && qwen_gguf::moe_supports_inline_slot_of(gate, down, inter, m);
+    let g16_down2_unified = gguf_g16_down2_unified_ok(down, inter, &ms.ea, m, k);
     let route = select_gguf_moe_route(
         m,
         verify_grouped_sc.is_some(),
@@ -2998,6 +3046,7 @@ fn gguf_prefill_moe(
         inline_slot,
         down.ty,
         inter,
+        g16_down2_unified,
     );
     match route {
         GgufMoeRoute::VerifyGrouped => {
@@ -3227,7 +3276,7 @@ fn gguf_prefill_moe(
         Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate });
     if route == GgufMoeRoute::UngroupedChunkedDown
         && let Some(down_chunk) =
-            gguf_ungrouped_down_chunk_rows(down.ty, inter, qwen_gguf::use_g16_moe(ctx))
+            gguf_ungrouped_down_chunk_rows(down.ty, inter, g16_down2_unified)
     {
         #[cfg(target_os = "linux")]
         let use_hc = io.hc_inject.is_some_and(|hc| {

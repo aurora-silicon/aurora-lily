@@ -35,6 +35,10 @@ pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 /// Activation rows a cooperative-matrix BF16 GEMV (`qwen_gguf_cmat_bf16.comp`)
 /// takes in one dispatch on matrix-unit GPUs.
 pub const GEMV_MAX_ROWS_CMAT: usize = 16;
+/// Maximum activation rows a row-parallel `qg_g16_moe_down2_*` kernel takes
+/// in a single dispatch along `gl_WorkGroupID.y` (bounded by Vulkan's
+/// guaranteed `maxComputeWorkGroupCount[1]`).
+pub const MOE_DOWN2_MAX_ROWS: usize = u16::MAX as usize;
 
 /// Whether the cooperative-matrix BF16 GEMV/small-batch GEMM kernels
 /// (`qwen_gguf_cmat_bf16.comp`) are enabled (on whenever the device has
@@ -508,7 +512,7 @@ pub(crate) fn use_verify_grouped_moe_for(
         && (moe_verify_grouped_min_rows(gate, down)..=GEMV_MAX_ROWS_WIDE).contains(&m)
 }
 
-fn i8_decode_enabled() -> bool {
+pub(crate) fn i8_decode_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("LILY_QWEN_I8_DECODE").is_none_or(|v| v != "0")
@@ -2271,7 +2275,8 @@ pub fn moe_down_slotted(
         (n, true, rpt, 256, false)
     } else if g16_kernels_enabled()
         && ff == 512
-        && m <= GEMV_MAX_ROWS_WIDE
+        && (1..=MOE_DOWN2_MAX_ROWS).contains(&m)
+        && m.checked_mul(used).is_some_and(|n| u32::try_from(n).is_ok())
         && !old_moe()
         && matches!(
             down.ty,
@@ -2300,12 +2305,13 @@ pub fn moe_down_slotted(
     } else if g16_kernels_enabled()
         && i8_decode_enabled()
         && ff == 512
-        && m <= GEMV_MAX_ROWS
+        && (1..=MOE_DOWN2_MAX_ROWS).contains(&m)
+        && m.checked_mul(used).is_some_and(|n| u32::try_from(n).is_ok())
         && act.binding().1.is_multiple_of(4)
         && !old_moe()
         && down.ty == GgmlType::Q6K
     {
-        ("qg_g16_moe_down2_q6_k", true, 8, 256, false)
+        ("qg_g16_moe_down2_q6_k", false, 8, 256, false)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -2434,7 +2440,7 @@ pub fn moe_down_hc_inject_supported(
         && i8_decode_enabled()
         && down.ty == GgmlType::Q6K
         && ff == 512
-        && (1..=GEMV_MAX_ROWS).contains(&m)
+        && (1..=MOE_DOWN2_MAX_ROWS).contains(&m)
         && (1..=32).contains(&g)
         && act.binding().1.is_multiple_of(4)
         && !old_moe()
@@ -2461,6 +2467,10 @@ pub fn moe_down_hc_inject(
     ensure!(
         moe_down_hc_inject_supported(down, ff, act, m, hc.g),
         "moe_down_hc_inject unsupported shape"
+    );
+    ensure!(
+        m.checked_mul(used).is_some_and(|n| u32::try_from(n).is_ok()),
+        "moe_down_hc_inject m * used overflows u32"
     );
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
     ensure!(ff <= down.cols, "down rows of {} for {ff} activations", down.cols);
@@ -2520,7 +2530,7 @@ pub fn moe_down_hc_inject(
             &inv_g.to_le_bytes(),
         ],
         Grid::Threadgroups {
-            groups: (hidden.div_ceil(8), 1, 1),
+            groups: (hidden.div_ceil(8), m, 1),
             threadgroup: (256, 1, 1),
         },
     )

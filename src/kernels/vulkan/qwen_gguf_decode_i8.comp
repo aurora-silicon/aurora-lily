@@ -258,6 +258,10 @@ void main() {
 // ===========================================================================
 // 2. Streaming 16-lane/slot biased-FP16 Q6_K MoE down+combine (F = 512, 8 rows/WG)
 // ===========================================================================
+// Row-parallel along gl_WorkGroupID.y: grid (ceil(H / 8), m, 1), 256 threads.
+// Each subgroup owns one output row and processes 2 expert slots per round
+// (16 lanes/slot), preserving exact slot accumulation order, BF16 rounding
+// before score weighting, shared addition, and optional in-place HC injection.
 #if defined(KERNEL_qg_g16_moe_down2_q6_k) || defined(KERNEL_qg_g16_moe_down2_q6_k_hc_inject)
 void main() {
 #ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject
@@ -273,7 +277,7 @@ void main() {
     const uint used = arg_u32(P + 3u);
     const uint flags = arg_u32(P + 4u);
     const uint experts = arg_u32(P + 5u);
-    const uint m = arg_u32(P + 6u);
+    const uint ri = gl_WorkGroupID.y;
     const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (r >= H) return;
     const uint lane = gl_SubgroupInvocationID;
@@ -285,10 +289,10 @@ void main() {
     const uint qh_rel = 128u + 32u * n;
     const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
 
-    float combined[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float combined = 0.0;
     const uint rounds = (used + 1u) >> 1u;
-    for (uint rnd = 0u; rnd < m * rounds; rnd++) {
-        const uint ri = rnd / rounds, s0 = (rnd % rounds) * 2u;
+    for (uint rnd = 0u; rnd < rounds; rnd++) {
+        const uint s0 = rnd * 2u;
         const uint k0 = ri * used + s0;
         const uint slot = ri * used + min(s0 + grp, used - 1u);
         const uint e = min(U32(arg(2)).v[slot], experts - 1u);
@@ -300,51 +304,42 @@ void main() {
         const float sum1 = subgroupBroadcast(acc, 16u);
         if (lane == 0u) {
             const float v0 = qgd_pmul(F32(arg(3)).v[k0], qgd_round_bf16(sum0));
-            const float v1 = s0 + 1u < used ? qgd_pmul(F32(arg(3)).v[k0 + 1u], qgd_round_bf16(sum1)) : 0.0;
-            [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
-                if (ii == ri) {
-                    combined[ii] = qgd_padd(combined[ii], v0);
-                    if (s0 + 1u < used) combined[ii] = qgd_padd(combined[ii], v1);
-                }
+            combined = qgd_padd(combined, v0);
+            if (s0 + 1u < used) {
+                const float v1 = qgd_pmul(F32(arg(3)).v[k0 + 1u], qgd_round_bf16(sum1));
+                combined = qgd_padd(combined, v1);
             }
         }
     }
 #ifdef KERNEL_qg_g16_moe_down2_q6_k_hc_inject
-    [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
-        if (ii < m) {
-            float c = 0.0;
-            if (lane == 0u) {
-                c = combined[ii];
-                if ((flags & 1u) != 0u) {
-                    const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ii) : F32(arg(5)).v[ii];
-                    const float gate = 1.0 / (1.0 + exp(-gl));
-                    c = qgd_padd(c, qgd_pmul(gate, BF16_LOAD(arg(4), ii * H + r)));
-                }
-                c = qgd_round_bf16(c);
-            }
-            const float b_val = subgroupBroadcastFirst(c);
-            if (lane < G) {
-                const float logit = BF16_LOAD(arg(7), ii * G + lane) * inv_g;
-                const float weight = 2.0 / (1.0 + exp(-logit));
-                const uint64_t hidx = (uint64_t(ii) * uint64_t(G) + uint64_t(lane)) * uint64_t(H) + uint64_t(r);
-                const float hval = bf16_value(U16(arg(6) + 2u * hidx).v[0]);
-                U16(arg(6) + 2u * hidx).v[0] = bf16_bits(hval + b_val * weight);
-            }
+    float c = 0.0;
+    if (lane == 0u) {
+        c = combined;
+        if ((flags & 1u) != 0u) {
+            const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ri) : F32(arg(5)).v[ri];
+            const float gate = 1.0 / (1.0 + exp(-gl));
+            const float sh_v = bf16_value(U16(arg(4) + 2u * (uint64_t(ri) * uint64_t(H) + uint64_t(r))).v[0]);
+            c = qgd_padd(c, qgd_pmul(gate, sh_v));
         }
+        c = qgd_round_bf16(c);
+    }
+    const float b_val = subgroupBroadcastFirst(c);
+    if (lane < G) {
+        const float logit = BF16_LOAD(arg(7), ri * G + lane) * inv_g;
+        const float weight = 2.0 / (1.0 + exp(-logit));
+        const uint64_t hidx = (uint64_t(ri) * uint64_t(G) + uint64_t(lane)) * uint64_t(H) + uint64_t(r);
+        const float hval = bf16_value(U16(arg(6) + 2u * hidx).v[0]);
+        U16(arg(6) + 2u * hidx).v[0] = bf16_bits(hval + b_val * weight);
     }
 #else
     if (lane == 0u) {
-        [[unroll]] for (uint ii = 0u; ii < 4u; ii++) {
-            if (ii < m) {
-                float c = combined[ii];
-                if ((flags & 1u) != 0u) {
-                    const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ii) : F32(arg(5)).v[ii];
-                    const float gate = 1.0 / (1.0 + exp(-gl));
-                    c = qgd_padd(c, qgd_pmul(gate, BF16_LOAD(arg(4), ii * H + r)));
-                }
-                U16(arg(6) + 2u * (uint64_t(ii) * H + r)).v[0] = bf16_bits(c);
-            }
+        if ((flags & 1u) != 0u) {
+            const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ri) : F32(arg(5)).v[ri];
+            const float gate = 1.0 / (1.0 + exp(-gl));
+            const float sh_v = bf16_value(U16(arg(4) + 2u * (uint64_t(ri) * uint64_t(H) + uint64_t(r))).v[0]);
+            combined = qgd_padd(combined, qgd_pmul(gate, sh_v));
         }
+        U16(arg(6) + 2u * (uint64_t(ri) * uint64_t(H) + uint64_t(r))).v[0] = bf16_bits(combined);
     }
 #endif
 }
