@@ -761,6 +761,65 @@ void main() {
 }
 #endif
 
+// Grouped in-place per-head RMSNorm (w_bias = 0, head_dim = 128) + NeoX RoPE
+// across `num_lanes` concurrent draft blocks in one dispatch.
+// Per-lane descriptor (16 u32 words = 64 bytes, DFlash2AttnLaneDesc):
+//   [4] base_pos, [5] rope_delta (i32), [8] row_offset, [9] row_count.
+// Buffers: 0 q, 1 k, 2 q_norm, 3 k_norm, 4 lane_descs.
+// Params:  5 nq, 6 nkv, 7 eps, 8 theta.
+// Grid: Threadgroups (nq + nkv, max_rows_per_lane, num_lanes), threadgroup (64, 1, 1).
+#ifdef KERNEL_dflash2_qk_norm_rope_batched_bf16
+shared float qkb_sg_sum[2];
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint lane_idx = gl_WorkGroupID.z;
+
+    U32RO desc_buf = U32RO(arg(4));
+    const uint d0 = lane_idx * 16u;
+    const uint row_count = desc_buf.v[d0 + 9u];
+    if (r >= row_count) return;
+
+    const uint base_pos = desc_buf.v[d0 + 4u];
+    const int rope_delta = int(desc_buf.v[d0 + 5u]);
+    const uint row_offset = desc_buf.v[d0 + 8u];
+    const uint nq = arg_u32_ro(5);
+    const uint nkv = arg_u32_ro(6);
+    const float eps = arg_f32_ro(7);
+    const float theta = arg_f32_ro(8);
+
+    const bool is_q = h < nq;
+    const uint head = is_q ? h : (h - nq);
+    const uint stride_h = is_q ? nq : nkv;
+    const uint global_r = row_offset + r;
+    const uint64_t off = (uint64_t(global_r) * uint64_t(stride_h) + uint64_t(head)) * 128ul;
+    U16 buf = U16((is_q ? arg(0) : arg(1)) + 2ul * off);
+    U16 nw = U16(is_q ? arg(2) : arg(3));
+
+    const uint tid = gl_LocalInvocationIndex; // 0..63
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    float v0 = bf16_value(buf.v[tid]);
+    float v1 = bf16_value(buf.v[tid + 64u]);
+    const float s = subgroupAdd(v0 * v0 + v1 * v1);
+    if (lane == 0u) qkb_sg_sum[sg] = s;
+    barrier();
+    const float inv_rms = inversesqrt((qkb_sg_sum[0] + qkb_sg_sum[1]) / 128.0 + eps);
+
+    v0 = bf16_value(bf16_bits(v0 * inv_rms * bf16_value(nw.v[tid])));
+    v1 = bf16_value(bf16_bits(v1 * inv_rms * bf16_value(nw.v[tid + 64u])));
+
+    const float pos_f = float(int(base_pos + r) + rope_delta);
+    const float freq = exp2(float(tid) * (-2.0 * log2(theta) / 128.0));
+    const float angle = pos_f * freq;
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+    buf.v[tid] = bf16_bits(v0 * cs - v1 * sn);
+    buf.v[tid + 64u] = bf16_bits(v1 * cs + v0 * sn);
+}
+#endif
+
 // GQA-shared split-K sliding-window + causal-block attention for head_dim = 128.
 // 8 subgroups (256 threads) per (kv_head, q_row, chunk) cooperatively load
 // 8 K and 8 V vectors per tile into 4 KB BF16 shared memory (uvec2, halving
@@ -940,6 +999,226 @@ void main() {
     }
     const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
     const uint64_t out_off = (uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane);
+    df_store_bf16x4(arg(1) + 2ul * out_off, ov * inv_l);
+}
+#endif
+
+// Grouped GQA-shared split-K sliding-window + causal/bidirectional block
+// attention (head_dim = 128) across `num_lanes` concurrent sessions.
+// Each lane reads its own KV ring addresses, base_pos, ring_slots, window,
+// row_offset, row_count, split count, and disjoint partial offset from
+// `lane_descs` (16 u32 words = 64 bytes per lane).
+// Lanes with `chunks == 1` write normalized BF16x4 directly to `out`; lanes
+// with `chunks > 1` write stride-132 F32x4 partials into their disjoint slice
+// of `partial` for `dflash2_attn_combine_batched_bf16`.
+// Buffers: 0 q, 1 k_blk, 2 v_blk, 3 partial, 4 out, 5 lane_descs.
+// Params:  6 nq, 7 nkv, 8 scale, 9 is_causal.
+// Grid: Threadgroups (max_rows_per_lane, num_lanes * nkv, max_chunks), threadgroup (256, 1, 1).
+#ifdef KERNEL_dflash2_attn_split_batched_bf16
+shared uvec2 attn_b_sh_k[8][32];
+shared uvec2 attn_b_sh_v[8][32];
+
+void main() {
+    const uint qr = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y;
+    const uint ch = gl_WorkGroupID.z;
+    const uint sg = gl_SubgroupID;             // 0..7
+    const uint lane = gl_SubgroupInvocationID; // 0..31
+
+    const uint nq = arg_u32_ro(6);
+    const uint nkv = arg_u32_ro(7);
+    const uint lane_idx = y / nkv;
+    const uint kv = y - lane_idx * nkv;
+
+    U32RO desc_buf = U32RO(arg(5));
+    const uint d0 = lane_idx * 16u;
+    const uint row_count = desc_buf.v[d0 + 9u];
+    const uint chunks = desc_buf.v[d0 + 10u];
+    if (qr >= row_count || ch >= chunks) return;
+
+    const uint64_t k_ring_base = uint64_t(desc_buf.v[d0 + 0u]) | (uint64_t(desc_buf.v[d0 + 1u]) << 32ul);
+    const uint64_t v_ring_base = uint64_t(desc_buf.v[d0 + 2u]) | (uint64_t(desc_buf.v[d0 + 3u]) << 32ul);
+    const uint base_pos = desc_buf.v[d0 + 4u];
+    const uint ring_slots = desc_buf.v[d0 + 6u];
+    const uint window = desc_buf.v[d0 + 7u];
+    const uint row_offset = desc_buf.v[d0 + 8u];
+    const uint partial_offset = desc_buf.v[d0 + 11u];
+    const float scale = arg_f32_ro(8);
+    const uint is_causal = arg_u32_ro(9);
+
+    const uint gqa = nq / nkv;
+    const uint global_qr = row_offset + qr;
+    const uint p = base_pos + qr;
+    const uint ctx_start = (p + 1u > window) ? (p + 1u - window) : 0u;
+    const uint ctx_len = (base_pos > ctx_start) ? (base_pos - ctx_start) : 0u;
+    const uint total_keys = ctx_len + ((is_causal != 0u) ? (qr + 1u) : row_count);
+
+    const uint k_per = (total_keys + chunks - 1u) / chunks;
+    const uint k0 = ch * k_per;
+    const uint k1 = min(total_keys, k0 + k_per);
+
+    if (k0 >= k1) {
+        if (chunks == 1u) {
+            for (uint g = sg; g < gqa; g += 8u) {
+                const uint qh = kv * gqa + g;
+                const uint64_t out_off = (uint64_t(global_qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane);
+                df_store_bf16x4(arg(4) + 2ul * out_off, vec4(0.0));
+            }
+        } else {
+            for (uint g = sg; g < gqa; g += 8u) {
+                const uint qh = kv * gqa + g;
+                const uint64_t part_off = uint64_t(partial_offset)
+                    + ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) + uint64_t(ch)) * 132ul;
+                const uint64_t part_addr = arg(3) + 4ul * part_off;
+                F32x4(part_addr).v[lane] = vec4(0.0);
+                if (lane == 0u) {
+                    F32 part = F32(part_addr);
+                    part.v[128u] = -1e38;
+                    part.v[129u] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    const uint64_t row_stride_bytes = 2ul * uint64_t(nkv) * 128ul;
+    const uint64_t blk_lane_bytes = uint64_t(row_offset) * row_stride_bytes;
+    const uint64_t k_blk_base = arg(1) + blk_lane_bytes;
+    const uint64_t v_blk_base = arg(2) + blk_lane_bytes;
+    const uint64_t kv_off_bytes = 2ul * (uint64_t(kv) * 128ul + uint64_t(4u * lane));
+    const float scale_log2 = scale * 1.4426950408889634;
+
+    for (uint g_base = 0u; g_base < gqa; g_base += 8u) {
+        const uint g = g_base + sg;
+        const bool is_active = g < gqa;
+        const uint qh = kv * gqa + g;
+
+        vec4 qv = vec4(0.0);
+        if (is_active) {
+            const uint64_t q_addr = arg(0) + 2ul * ((uint64_t(global_qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane));
+            qv = df_load_bf16x4(q_addr) * scale_log2;
+        }
+        vec4 ov = vec4(0.0);
+        float m_max = -1e38;
+        float l_sum = 0.0;
+
+        uint slot = (ctx_start + k0 + sg) % ring_slots;
+        for (uint kb = k0; kb < k1; kb += 8u) {
+            const uint idx = kb + sg;
+            if (idx < k1) {
+                uint64_t k_addr, v_addr;
+                if (idx < ctx_len) {
+                    const uint64_t row_b = uint64_t(slot) * row_stride_bytes + kv_off_bytes;
+                    k_addr = k_ring_base + row_b;
+                    v_addr = v_ring_base + row_b;
+                } else {
+                    const uint bj = idx - ctx_len;
+                    const uint64_t row_b = uint64_t(bj) * row_stride_bytes + kv_off_bytes;
+                    k_addr = k_blk_base + row_b;
+                    v_addr = v_blk_base + row_b;
+                }
+                attn_b_sh_k[sg][lane] = U32x2RO(k_addr).v[0];
+                attn_b_sh_v[sg][lane] = U32x2RO(v_addr).v[0];
+            }
+            slot += 8u;
+            if (slot >= ring_slots) {
+                slot = (slot < 2u * ring_slots) ? (slot - ring_slots) : (slot % ring_slots);
+            }
+            barrier();
+
+            if (is_active) {
+                const uint cnt = min(8u, k1 - kb);
+                float sc[8];
+                float tile_m = -1e38;
+                for (uint t = 0u; t < cnt; ++t) {
+                    const float s = subgroupAdd(dot(qv, df_unpack_bf16x4(attn_b_sh_k[t][lane])));
+                    sc[t] = s;
+                    tile_m = max(tile_m, s);
+                }
+                const float new_m = max(m_max, tile_m);
+                const float alpha = (l_sum > 0.0) ? exp2(m_max - new_m) : 0.0;
+                ov *= alpha;
+                l_sum *= alpha;
+                for (uint t = 0u; t < cnt; ++t) {
+                    const float w = exp2(sc[t] - new_m);
+                    ov += df_unpack_bf16x4(attn_b_sh_v[t][lane]) * w;
+                    l_sum += w;
+                }
+                m_max = new_m;
+            }
+            barrier();
+        }
+
+        if (is_active) {
+            if (chunks == 1u) {
+                const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+                const uint64_t out_off = (uint64_t(global_qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane);
+                df_store_bf16x4(arg(4) + 2ul * out_off, ov * inv_l);
+            } else {
+                const uint64_t part_off = uint64_t(partial_offset)
+                    + ((uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) + uint64_t(ch)) * 132ul;
+                const uint64_t part_addr = arg(3) + 4ul * part_off;
+                F32x4(part_addr).v[lane] = ov;
+                if (lane == 0u) {
+                    F32 part = F32(part_addr);
+                    part.v[128u] = m_max;
+                    part.v[129u] = l_sum;
+                }
+            }
+        }
+    }
+}
+#endif
+
+// Grouped split-K combine across `num_lanes` concurrent sessions.
+// Skips inactive lanes (`qr >= row_count`) and single-chunk lanes (`chunks <= 1`),
+// combining each `chunks > 1` lane's disjoint partial slice into `out` in the
+// exact same FP32 reduction order as `dflash2_attn_combine_bf16`.
+// Buffers: 0 partial, 1 out, 2 lane_descs.
+// Params:  3 nq.
+// Grid: Threadgroups (nq, max_rows_per_lane, num_lanes), threadgroup (32, 1, 1).
+#ifdef KERNEL_dflash2_attn_combine_batched_bf16
+void main() {
+    const uint qh = gl_WorkGroupID.x;
+    const uint qr = gl_WorkGroupID.y;
+    const uint lane_idx = gl_WorkGroupID.z;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nq = arg_u32_ro(3);
+
+    U32RO desc_buf = U32RO(arg(2));
+    const uint d0 = lane_idx * 16u;
+    const uint row_count = desc_buf.v[d0 + 9u];
+    const uint chunks = desc_buf.v[d0 + 10u];
+    if (qr >= row_count || chunks <= 1u) return;
+
+    const uint row_offset = desc_buf.v[d0 + 8u];
+    const uint partial_offset = desc_buf.v[d0 + 11u];
+    const uint64_t base_addr = arg(0)
+        + 4ul * (uint64_t(partial_offset)
+                 + (uint64_t(qr) * uint64_t(nq) + uint64_t(qh)) * uint64_t(chunks) * 132ul);
+
+    float my_m = -1e38;
+    float my_l = 0.0;
+    if (lane < chunks) {
+        const vec2 ml = DfF32x2RO(base_addr + 4ul * (uint64_t(lane) * 132ul + 128ul)).v[0];
+        if (ml.y > 0.0) {
+            my_m = ml.x;
+            my_l = ml.y;
+        }
+    }
+    const float m_max = subgroupMax(my_m);
+    const float my_w = (my_l > 0.0) ? exp2(my_m - m_max) : 0.0;
+    const float l_sum = subgroupAdd(my_l * my_w);
+
+    vec4 ov = vec4(0.0);
+    for (uint c = 0u; c < chunks; ++c) {
+        const float w = subgroupBroadcast(my_w, c);
+        if (w > 0.0) {
+            ov += F32x4(base_addr + 4ul * uint64_t(c) * 132ul).v[lane] * w;
+        }
+    }
+    const float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+    const uint64_t out_off = (uint64_t(row_offset + qr) * uint64_t(nq) + uint64_t(qh)) * 128ul + uint64_t(4u * lane);
     df_store_bf16x4(arg(1) + 2ul * out_off, ov * inv_l);
 }
 #endif

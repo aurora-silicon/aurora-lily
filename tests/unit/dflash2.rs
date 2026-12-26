@@ -1188,3 +1188,325 @@ fn streaming_dflash2_quantization_is_bit_identical_and_bounds_stage_ram() -> Res
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn attn_lane_desc_layout_and_inactive_sentinel() {
+    assert_eq!(std::mem::size_of::<kd::DFlash2AttnLaneDesc>(), 64);
+    assert_eq!(kd::ATTN_LANE_DESC_U32S, 16);
+    let empty = kd::DFlash2AttnLaneDesc::inactive();
+    assert_eq!(empty.row_count, 0);
+    assert_eq!(empty.chunks, 0);
+    let sample = kd::DFlash2AttnLaneDesc {
+        k_ring_lo: 0x1111_2222,
+        k_ring_hi: 0x3333_4444,
+        v_ring_lo: 0x5555_6666,
+        v_ring_hi: 0x7777_8888,
+        base_pos: 16_384,
+        rope_delta: -7,
+        ring_slots: 2080,
+        window: 2048,
+        row_offset: 24,
+        row_count: 6,
+        chunks: 16,
+        partial_offset: 132 * 16,
+        _pad: [0; 4],
+    };
+    let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&sample));
+    assert_eq!(words.len(), 16);
+    assert_eq!(words[0], 0x1111_2222);
+    assert_eq!(words[1], 0x3333_4444);
+    assert_eq!(words[2], 0x5555_6666);
+    assert_eq!(words[3], 0x7777_8888);
+    assert_eq!(words[4], 16_384);
+    assert_eq!(words[5] as i32, -7);
+    assert_eq!(words[6], 2080);
+    assert_eq!(words[7], 2048);
+    assert_eq!(words[8], 24);
+    assert_eq!(words[9], 6);
+    assert_eq!(words[10], 16);
+    assert_eq!(words[11], 132 * 16);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batched_grouped_qk_norm_rope_and_ring_attn_bit_exact_vs_solo() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let nq = 16usize;
+    let nkv = 2usize;
+    let hd = 128usize;
+    let eps = 1e-6f32;
+    let theta = 10_000_000.0f32;
+
+    let mut seed = 0xfeed_beef_cafe_babe_u64;
+    let mut next_bf16 = |scale: f32| -> u16 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let f =
+            (((seed >> 33) as u32) as f32 / (u32::MAX as f32)) * 2.0 * scale - scale;
+        bf16::from_f32(f).to_bits()
+    };
+    let mut make_bf16 = |shape: &[usize], scale: f32| -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        let data: Vec<u16> = (0..n).map(|_| next_bf16(scale)).collect();
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&data), shape, DType::BF16)
+    };
+
+    let q_norm = make_bf16(&[hd], 1.2)?;
+    let k_norm = make_bf16(&[hd], 1.2)?;
+
+    // Test heterogeneous lanes across B = 1, 2, 4, 8 including mixed context
+    // positions (short < 256, medium 512, 1K, 4K, 16K), ring wraps, different
+    // per-lane ring capacities/windows, variable row counts M_lane, negative
+    // and positive rope deltas, and inactive (M_lane = 0) lanes.
+    struct LaneCfg {
+        pos: usize,
+        rope_delta: i64,
+        ring_slots: usize,
+        window: usize,
+        row_count: usize,
+    }
+    let all_lanes = [
+        LaneCfg { pos: 7, rope_delta: 0, ring_slots: 2080, window: 2048, row_count: 3 },
+        LaneCfg {
+            pos: 512,
+            rope_delta: -2,
+            ring_slots: 2080,
+            window: 2048,
+            row_count: 8,
+        },
+        LaneCfg {
+            pos: 1024,
+            rope_delta: 3,
+            ring_slots: 2080,
+            window: 2048,
+            row_count: 5,
+        },
+        LaneCfg { pos: 0, rope_delta: 0, ring_slots: 2080, window: 2048, row_count: 0 },
+        LaneCfg {
+            pos: 2079,
+            rope_delta: -5,
+            ring_slots: 2080,
+            window: 2048,
+            row_count: 7,
+        },
+        LaneCfg {
+            pos: 4096,
+            rope_delta: 1,
+            ring_slots: 4096,
+            window: 4088,
+            row_count: 4,
+        },
+        LaneCfg { pos: 0, rope_delta: 0, ring_slots: 2080, window: 2048, row_count: 0 },
+        LaneCfg {
+            pos: 16_384,
+            rope_delta: -1,
+            ring_slots: 2080,
+            window: 2048,
+            row_count: 6,
+        },
+    ];
+
+    let mut k_rings = Vec::with_capacity(all_lanes.len());
+    let mut v_rings = Vec::with_capacity(all_lanes.len());
+    for lc in &all_lanes {
+        k_rings.push(make_bf16(&[lc.ring_slots, nkv, hd], 0.35)?);
+        v_rings.push(make_bf16(&[lc.ring_slots, nkv, hd], 0.35)?);
+    }
+
+    for &is_causal in &[true, false] {
+        for &batch in &[1usize, 2, 4, 8] {
+            let lanes = &all_lanes[..batch];
+            let block_stride = 8usize;
+            let total_rows = batch * block_stride;
+            let q_init = make_bf16(&[total_rows, nq, hd], 0.5)?;
+            let k_init = make_bf16(&[total_rows, nkv, hd], 0.5)?;
+            let v_init = make_bf16(&[total_rows, nkv, hd], 0.5)?;
+
+            // Sentinel pattern in output buffers to verify inactive lanes and
+            // unused tail rows are never overwritten.
+            let sentinel = vec![0x7E55u16; total_rows * nq * hd];
+            let q_solo = Tensor::from_bytes(
+                &ctx,
+                q_init.raw_bytes(),
+                &[total_rows, nq, hd],
+                DType::BF16,
+            )?;
+            let k_solo = Tensor::from_bytes(
+                &ctx,
+                k_init.raw_bytes(),
+                &[total_rows, nkv, hd],
+                DType::BF16,
+            )?;
+            let out_solo = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sentinel),
+                &[total_rows, nq, hd],
+                DType::BF16,
+            )?;
+            let partial_solo = Tensor::zeros(
+                &ctx,
+                &[block_stride, nq, kd::ATTN_SPLIT_CHUNKS, kd::ATTN_PARTIAL_STRIDE],
+                DType::F32,
+            )?;
+
+            // 1. Per-session solo reference loop.
+            let pass_solo = ctx.begin_concurrent()?;
+            for (bi, lc) in lanes.iter().enumerate() {
+                if lc.row_count == 0 {
+                    continue;
+                }
+                let row_off = bi * block_stride;
+                let qb = q_solo.view(row_off * nq * hd, &[lc.row_count, nq, hd])?;
+                let kb = k_solo.view(row_off * nkv * hd, &[lc.row_count, nkv, hd])?;
+                let vb = v_init.view(row_off * nkv * hd, &[lc.row_count, nkv, hd])?;
+                let ob = out_solo.view(row_off * nq * hd, &[lc.row_count, nq, hd])?;
+                kd::qk_norm_rope_bf16(
+                    &ctx,
+                    &pass_solo,
+                    &qb,
+                    &kb,
+                    &q_norm,
+                    &k_norm,
+                    lc.row_count,
+                    Pos::host(lc.pos),
+                    lc.rope_delta,
+                    nq,
+                    nkv,
+                    eps,
+                    theta,
+                )?;
+                pass_solo.level_barrier(&[&q_solo, &k_solo])?;
+                let chunks = attention_chunks(lc.pos);
+                kd::attn_bf16(
+                    &ctx,
+                    &pass_solo,
+                    &qb,
+                    &k_rings[bi],
+                    &v_rings[bi],
+                    &kb,
+                    &vb,
+                    &partial_solo,
+                    &ob,
+                    lc.row_count,
+                    Pos::host(lc.pos),
+                    nq,
+                    nkv,
+                    lc.ring_slots,
+                    lc.window,
+                    chunks,
+                    is_causal,
+                )?;
+                if bi + 1 < batch && chunks > 1 {
+                    pass_solo.level_barrier(&[&partial_solo])?;
+                }
+            }
+            pass_solo.end()?.commit()?.wait_polled()?;
+
+            // 2. Grouped batched dispatches (1 QK-norm + 1 split + <=1 combine).
+            let q_batch = Tensor::from_bytes(
+                &ctx,
+                q_init.raw_bytes(),
+                &[total_rows, nq, hd],
+                DType::BF16,
+            )?;
+            let k_batch = Tensor::from_bytes(
+                &ctx,
+                k_init.raw_bytes(),
+                &[total_rows, nkv, hd],
+                DType::BF16,
+            )?;
+            let out_batch = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sentinel),
+                &[total_rows, nq, hd],
+                DType::BF16,
+            )?;
+            let partial_batch = Tensor::zeros(
+                &ctx,
+                &[total_rows, nq, kd::ATTN_SPLIT_CHUNKS, kd::ATTN_PARTIAL_STRIDE],
+                DType::F32,
+            )?;
+            let partial_per_row = nq * kd::ATTN_SPLIT_CHUNKS * kd::ATTN_PARTIAL_STRIDE;
+            let mut descs = Vec::with_capacity(batch);
+            let mut max_rows = 0usize;
+            let mut max_chunks = 0usize;
+            for (bi, lc) in lanes.iter().enumerate() {
+                let row_off = bi * block_stride;
+                let chunks =
+                    if lc.row_count == 0 { 0 } else { attention_chunks(lc.pos) };
+                descs.push(kd::DFlash2AttnLaneDesc::new(
+                    &k_rings[bi],
+                    &v_rings[bi],
+                    lc.pos,
+                    lc.rope_delta,
+                    lc.ring_slots,
+                    lc.window,
+                    row_off,
+                    lc.row_count,
+                    chunks,
+                    row_off * partial_per_row,
+                    nkv,
+                )?);
+                max_rows = max_rows.max(lc.row_count);
+                max_chunks = max_chunks.max(chunks);
+            }
+            let lane_descs = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&descs),
+                &[batch * kd::ATTN_LANE_DESC_U32S],
+                DType::U32,
+            )?;
+
+            let pass_batch = ctx.begin_concurrent()?;
+            kd::qk_norm_rope_batched_bf16(
+                &ctx,
+                &pass_batch,
+                &q_batch,
+                &k_batch,
+                &q_norm,
+                &k_norm,
+                &lane_descs,
+                batch,
+                max_rows,
+                nq,
+                nkv,
+                eps,
+                theta,
+            )?;
+            pass_batch.level_barrier(&[&q_batch, &k_batch])?;
+            kd::attn_batched_bf16(
+                &ctx,
+                &pass_batch,
+                &q_batch,
+                &k_batch,
+                &v_init,
+                &partial_batch,
+                &out_batch,
+                &lane_descs,
+                batch,
+                max_rows,
+                max_chunks,
+                nq,
+                nkv,
+                is_causal,
+            )?;
+            pass_batch.end()?.commit()?.wait_polled()?;
+
+            assert_eq!(
+                q_batch.raw_bytes(),
+                q_solo.raw_bytes(),
+                "Q mismatch (is_causal={is_causal}, B={batch})"
+            );
+            assert_eq!(
+                k_batch.raw_bytes(),
+                k_solo.raw_bytes(),
+                "K mismatch (is_causal={is_causal}, B={batch})"
+            );
+            assert_eq!(
+                out_batch.raw_bytes(),
+                out_solo.raw_bytes(),
+                "attn_out mismatch (is_causal={is_causal}, B={batch})"
+            );
+        }
+    }
+    Ok(())
+}

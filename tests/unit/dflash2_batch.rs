@@ -544,4 +544,232 @@ mod gpu_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn batched_dflash2_b1_b2_b4_b8_mixed_pos_wraps_joins_and_departures() -> Result<()>
+    {
+        for is_causal in [true, false] {
+            let fx = SyntheticFixture::new(is_causal, true)?;
+            let params = SamplingParams::greedy();
+            let max_batch = 8usize;
+            let batch_sc =
+                DFlash2BatchScratch::new(&fx.ctx, &fx.cfg, max_batch, None, false)?;
+            let dists: Vec<DraftDists> = (0..max_batch)
+                .map(|_| DraftDists::new(&fx.ctx, fx.cfg.max_drafts()))
+                .collect::<Result<_>>()?;
+
+            // Simulate dynamic joins, departures, inactive (drafts = 0) slots,
+            // mixed positions (short, 1K, 4K, 16K across ring wrap boundaries),
+            // and varying draft lengths reusing ONE preallocated scratch.
+            type SessionSpec = (usize, i64, u32, usize);
+            let steps: &[(&[SessionSpec], &str)] = &[
+                (&[(12, 0, 7, 4)], "step1 B=1 solo fast path"),
+                (&[(12, 0, 7, 4), (1024, -1, 41, 7)], "step2 B=2 join 1K"),
+                (
+                    &[
+                        (16, 0, 9, 3),
+                        (1030, -1, 42, 7),
+                        (4096, 2, 83, 5),
+                        (16_384, -3, 121, 2),
+                    ],
+                    "step3 B=4 join 4K + 16K",
+                ),
+                (
+                    &[
+                        (20, 0, 10, 5),
+                        (543, 1, 22, 0), // inactive/empty slot at wrap edge
+                        (544, -2, 33, 6),
+                        (1035, 0, 44, 3),
+                        (2048, 3, 55, 7),
+                        (4100, -1, 66, 4),
+                        (8192, 0, 77, 0), // second inactive/empty slot
+                        (16_390, 2, 88, 7),
+                    ],
+                    "step4 B=8 mixed 1K/4K/16K + wraps + empty lanes",
+                ),
+                (
+                    &[(545, -2, 34, 7), (4108, -1, 67, 2), (16_400, 2, 89, 5)],
+                    "step5 B=3 after departures",
+                ),
+                (&[(4115, -1, 68, 6)], "step6 B=1 return to solo after B=8"),
+            ];
+
+            for &(sessions, label) in steps {
+                let states: Vec<DFlash2State> = sessions
+                    .iter()
+                    .map(|&(pos, delta, _, _)| fx.make_populated_state(pos, delta))
+                    .collect::<Result<_>>()?;
+
+                let mut expected = Vec::with_capacity(sessions.len());
+                for (st, &(pos, delta, first, drafts)) in states.iter().zip(sessions) {
+                    if drafts == 0 {
+                        expected.push(DFlash2BatchProposal {
+                            tokens: Vec::new(),
+                            probs: Vec::new(),
+                        });
+                    } else {
+                        st.reset_rng();
+                        expected.push(
+                            fx.run_single(st, pos, delta, first, drafts, params)?,
+                        );
+                    }
+                }
+
+                for st in &states {
+                    st.reset_rng();
+                }
+                let reqs: Vec<DFlash2BatchRequest<'_>> = states
+                    .iter()
+                    .zip(sessions.iter())
+                    .zip(dists.iter())
+                    .map(|((st, &(pos, delta, first, drafts)), d)| {
+                        DFlash2BatchRequest {
+                            state: st,
+                            pos,
+                            rope_delta: delta,
+                            first,
+                            drafts,
+                            params,
+                            wide_head: true,
+                            dists: d,
+                        }
+                    })
+                    .collect();
+
+                let actual = run_dflash2_draft_batch(
+                    &fx.weights,
+                    &fx.ctx,
+                    &fx.lm_head,
+                    &batch_sc,
+                    &batch_sc.dequant,
+                    &reqs,
+                    |pass, ids, x| embed_rows(&fx.ctx, pass, &fx.embed_tokens, ids, x),
+                )?;
+
+                let active_count =
+                    sessions.iter().filter(|&&(_, _, _, d)| d > 0).count();
+                let block_len = sessions
+                    .iter()
+                    .filter(|&&(_, _, _, d)| d > 0)
+                    .map(|&(_, _, _, d)| fx.cfg.attn_block_len(d))
+                    .max()
+                    .unwrap_or(0);
+                let total_rows = active_count * block_len;
+
+                assert_eq!(actual.len(), expected.len());
+                for (bi, (got, exp)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        got.tokens, exp.tokens,
+                        "token mismatch (is_causal={is_causal}, {label}, session {bi})"
+                    );
+                    if total_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT {
+                        let got_bits: Vec<u32> =
+                            got.probs.iter().map(|p| p.to_bits()).collect();
+                        let exp_bits: Vec<u32> =
+                            exp.probs.iter().map(|p| p.to_bits()).collect();
+                        assert_eq!(
+                            got_bits, exp_bits,
+                            "prob bit mismatch (is_causal={is_causal}, {label}, session {bi})"
+                        );
+                    } else {
+                        for (j, (&gp, &ep)) in
+                            got.probs.iter().zip(&exp.probs).enumerate()
+                        {
+                            assert!(
+                                (gp - ep).abs() <= 1e-4,
+                                "prob mismatch > 1e-4 (is_causal={is_causal}, {label}, session {bi}, pos {j}): got {gp} vs exp {ep}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encode_draft_block_body_batch_glimmer_path_matches_solo_b1_to_b8() -> Result<()>
+    {
+        for is_causal in [true, false] {
+            let fx = SyntheticFixture::new(is_causal, true)?;
+            let max_batch = 8usize;
+            let sc = DFlash2Scratch::new_with_batch(
+                &fx.ctx,
+                &fx.cfg,
+                fx.cfg.block_size,
+                fx.cfg.block_size,
+                max_batch,
+                None,
+            )?;
+            let dequant = Tensor::zeros(
+                &fx.ctx,
+                &[fx.cfg.dequant_scratch_elems(max_batch * fx.cfg.block_size)],
+                DType::BF16,
+            )?;
+            let sc_solo =
+                DFlash2Scratch::new(&fx.ctx, &fx.cfg, fx.cfg.block_size, None)?;
+
+            let positions = [7usize, 300, 544, 1024, 2080, 4096, 8192, 16_384];
+            let states: Vec<DFlash2State> = positions
+                .iter()
+                .map(|&pos| fx.make_populated_state(pos, -2))
+                .collect::<Result<_>>()?;
+
+            for &batch in &[1usize, 2, 4, 8] {
+                let block_len = fx.cfg.block_size;
+                let total_rows = batch * block_len;
+                let h = fx.cfg.hidden_size;
+                let x_in = fx.random_bf16(&[total_rows, h])?;
+
+                // Run solo per-session reference using encode_draft_block_body_batch(B=1).
+                let mut expected_bytes = Vec::with_capacity(total_rows * h * 2);
+                for bi in 0..batch {
+                    let row_bytes = block_len * h * 2;
+                    sc_solo.x.view(0, &[block_len, h])?.write_bytes(
+                        &x_in.raw_bytes()[bi * row_bytes..(bi + 1) * row_bytes],
+                    )?;
+                    let pass = fx.ctx.begin_concurrent()?;
+                    let out = fx.weights.encode_draft_block_body_batch(
+                        &fx.ctx,
+                        &pass,
+                        &[(&states[bi], positions[bi])],
+                        &sc_solo,
+                        -2,
+                        &dequant,
+                    )?;
+                    pass.end()?.commit()?.wait_polled()?;
+                    expected_bytes.extend_from_slice(out.raw_bytes());
+                }
+
+                // Run batched path across all `batch` sessions.
+                sc.x.view(0, &[total_rows, h])?.write_bytes(x_in.raw_bytes())?;
+                let state_pos: Vec<(&DFlash2State, usize)> =
+                    (0..batch).map(|bi| (&states[bi], positions[bi])).collect();
+                let pass = fx.ctx.begin_concurrent()?;
+                let out_batch = fx.weights.encode_draft_block_body_batch(
+                    &fx.ctx, &pass, &state_pos, &sc, -2, &dequant,
+                )?;
+                pass.end()?.commit()?.wait_polled()?;
+
+                if total_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT {
+                    assert_eq!(
+                        out_batch.raw_bytes(),
+                        expected_bytes.as_slice(),
+                        "body_batch bit mismatch (is_causal={is_causal}, B={batch})"
+                    );
+                } else {
+                    let got = out_batch.to_f32()?;
+                    let exp_u16: &[u16] = bytemuck::cast_slice(&expected_bytes);
+                    for (idx, (&g, &eb)) in got.iter().zip(exp_u16).enumerate() {
+                        let e = bf16::from_bits(eb).to_f32();
+                        assert!(
+                            (g - e).abs() <= 2e-2,
+                            "body_batch mismatch > 2e-2 (is_causal={is_causal}, B={batch}, idx={idx}): got {g} vs exp {e}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

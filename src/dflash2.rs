@@ -1675,15 +1675,19 @@ impl DFlash2Weights {
         );
         let buffers = recording.finish();
 
-        // Pre-warm the split-K combine pipeline alongside load so the first
-        // long-context (`pos >= 256`) request pays zero cold compile latency
-        // even though server `warm_up` runs at `pos < 256` (single-pass).
+        // Pre-warm the split-K combine and batched ring-attention pipelines
+        // alongside load so the first long-context (`pos >= 256`) or concurrent
+        // request pays zero cold compile latency even though server `warm_up`
+        // runs single-session at `pos < 256`.
         #[cfg(target_os = "linux")]
-        let _ = ctx.pipeline(
-            "dflash2_attn_combine_bf16",
-            "",
-            crate::metal::MslVersion::V3_1,
-        )?;
+        for (name, local) in [
+            ("dflash2_attn_combine_bf16", [32, 1, 1]),
+            ("dflash2_qk_norm_rope_batched_bf16", [64, 1, 1]),
+            ("dflash2_attn_split_batched_bf16", [256, 1, 1]),
+            ("dflash2_attn_combine_batched_bf16", [32, 1, 1]),
+        ] {
+            ctx.prewarm_pipeline(name, local)?;
+        }
 
         Ok(Self {
             config: cfg,
@@ -2340,8 +2344,6 @@ impl DFlash2Weights {
         let nq = cfg.num_attention_heads;
         let nkv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        let q_w = nq * hd;
-        let kv_w = nkv * hd;
 
         let x = prefix_rows(&sc.x, total_rows)?;
         let x_norm = prefix_rows(&sc.x_norm, total_rows)?;
@@ -2356,6 +2358,16 @@ impl DFlash2Weights {
         let mlp_up = prefix_rows(&sc.mlp_up, total_rows)?;
         let mlp_act = prefix_rows(&sc.mlp_act, total_rows)?;
         let mlp_out = prefix_rows(&sc.mlp_out, total_rows)?;
+
+        let batch_plan = if batch > 1 {
+            let mut lanes = Vec::with_capacity(batch);
+            for (bi, &(state, pos)) in states.iter().enumerate() {
+                lanes.push((state, pos, rope_delta, bi * block_len, block_len));
+            }
+            Some(write_batched_attn_descs(cfg, sc, &lanes)?)
+        } else {
+            None
+        };
 
         rmsnorm_bf16(
             ctx,
@@ -2403,9 +2415,50 @@ impl DFlash2Weights {
             dflash2_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
             pass.level_barrier(&[&q, &k, &v])?;
 
-            for (bi, &(_, pos)) in states.iter().enumerate() {
-                let qb = q.view(bi * block_len * q_w, &[block_len, nq, hd])?;
-                let kb = k.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
+            if let Some((max_rows_per_lane, max_chunks)) = batch_plan {
+                let layer_descs = sc.attn_lane_descs.view(
+                    l * batch * kd::ATTN_LANE_DESC_U32S,
+                    &[batch * kd::ATTN_LANE_DESC_U32S],
+                )?;
+                kd::qk_norm_rope_batched_bf16(
+                    ctx,
+                    pass,
+                    &q,
+                    &k,
+                    &layer.q_norm,
+                    &layer.k_norm,
+                    &layer_descs,
+                    batch,
+                    max_rows_per_lane,
+                    nq,
+                    nkv,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+                pass.level_barrier(&[&q, &k])?;
+
+                kd::attn_batched_bf16(
+                    ctx,
+                    pass,
+                    &q,
+                    &k,
+                    &v,
+                    &sc.attn_partial,
+                    &attn_out,
+                    &layer_descs,
+                    batch,
+                    max_rows_per_lane,
+                    max_chunks,
+                    nq,
+                    nkv,
+                    cfg.layer_is_causal[l],
+                )?;
+            } else {
+                let (state, pos) = states[0];
+                let qb = q.view(0, &[block_len, nq, hd])?;
+                let kb = k.view(0, &[block_len, nkv, hd])?;
+                let vb = v.view(0, &[block_len, nkv, hd])?;
+                let ob = attn_out.view(0, &[block_len, nq, hd])?;
                 kd::qk_norm_rope_bf16(
                     ctx,
                     pass,
@@ -2421,14 +2474,8 @@ impl DFlash2Weights {
                     cfg.rms_norm_eps,
                     cfg.rope_theta,
                 )?;
-            }
-            pass.level_barrier(&[&q, &k])?;
+                pass.level_barrier(&[&q, &k])?;
 
-            for (bi, &(state, pos)) in states.iter().enumerate() {
-                let qb = q.view(bi * block_len * q_w, &[block_len, nq, hd])?;
-                let kb = k.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
-                let vb = v.view(bi * block_len * kv_w, &[block_len, nkv, hd])?;
-                let ob = attn_out.view(bi * block_len * q_w, &[block_len, nq, hd])?;
                 let layer_ring = state.layer_ring_slots[l];
                 let layer_window = cfg.layer_sliding_window[l]
                     .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
@@ -2452,9 +2499,6 @@ impl DFlash2Weights {
                     chunks,
                     cfg.layer_is_causal[l],
                 )?;
-                if bi + 1 < batch && chunks > 1 {
-                    pass.level_barrier(&[&sc.attn_partial])?;
-                }
             }
 
             dflash2_project_sets(
@@ -3403,6 +3447,7 @@ pub struct DFlash2Scratch {
     pub k: Tensor,
     pub v: Tensor,
     pub attn_partial: Tensor,
+    pub attn_lane_descs: Tensor,
     pub attn_out: Tensor,
     pub o_out: Tensor,
     pub mlp_gate: Tensor,
@@ -3500,12 +3545,17 @@ impl DFlash2Scratch {
             attn_partial: Tensor::zeros(
                 ctx,
                 &[
-                    b,
+                    batch_b,
                     cfg.num_attention_heads,
                     kd::ATTN_SPLIT_CHUNKS,
                     kd::ATTN_PARTIAL_STRIDE,
                 ],
                 DType::F32,
+            )?,
+            attn_lane_descs: Tensor::zeros(
+                ctx,
+                &[cfg.num_hidden_layers, max_batch, kd::ATTN_LANE_DESC_U32S],
+                DType::U32,
             )?,
             attn_out: Tensor::zeros(ctx, &[batch_b, q_w], bf)?,
             o_out: Tensor::zeros(ctx, &[batch_b, h], bf)?,
@@ -3539,6 +3589,97 @@ impl DFlash2Scratch {
             cand_ids: Tensor::zeros(ctx, &[max_pred, top_k], DType::U32)?,
         })
     }
+}
+
+/// Populates `sc.attn_lane_descs` for all layers of a batched DFlash2 pass in
+/// one contiguous write, assigning each active lane a strictly disjoint slice
+/// of `sc.attn_partial`.
+///
+/// Each entry in `lanes` is `(state, pos, rope_delta, row_offset, row_count)`.
+/// Returns `(max_rows_per_lane, max_chunks)` across all lanes.
+pub(crate) fn write_batched_attn_descs(
+    cfg: &DFlash2Config,
+    sc: &DFlash2Scratch,
+    lanes: &[(&DFlash2State, usize, i64, usize, usize)],
+) -> Result<(usize, usize)> {
+    let num_lanes = lanes.len();
+    let num_layers = cfg.num_hidden_layers;
+    ensure!(
+        num_lanes <= sc.max_batch,
+        "DFlash2 batched attn lanes={num_lanes} exceeds scratch max_batch={}",
+        sc.max_batch
+    );
+    let max_total_rows = sc.max_batch * cfg.block_size;
+    let partial_per_row =
+        cfg.num_attention_heads * kd::ATTN_SPLIT_CHUNKS * kd::ATTN_PARTIAL_STRIDE;
+    let total_descs = num_layers * num_lanes;
+
+    let mut max_rows_per_lane = 0usize;
+    let mut max_chunks = 0usize;
+    let mut fill = |dst: &mut [kd::DFlash2AttnLaneDesc]| -> Result<()> {
+        for l in 0..num_layers {
+            for (bi, &(state, pos, rope_delta, row_offset, row_count)) in
+                lanes.iter().enumerate()
+            {
+                let idx = l * num_lanes + bi;
+                if row_count == 0 {
+                    dst[idx] = kd::DFlash2AttnLaneDesc::inactive();
+                    continue;
+                }
+                ensure!(
+                    row_offset + row_count <= max_total_rows,
+                    "DFlash2 lane {bi} rows {row_offset}..{} exceed scratch {max_total_rows}",
+                    row_offset + row_count
+                );
+                let chunks = attention_chunks(pos);
+                let partial_offset = row_offset * partial_per_row;
+                let partial_end = partial_offset
+                    + row_count
+                        * cfg.num_attention_heads
+                        * chunks
+                        * kd::ATTN_PARTIAL_STRIDE;
+                ensure!(
+                    partial_end <= sc.attn_partial.numel(),
+                    "DFlash2 lane {bi} partial_end={partial_end} exceeds attn_partial={}",
+                    sc.attn_partial.numel()
+                );
+                let layer_ring = state.layer_ring_slots[l];
+                let layer_window = cfg.layer_sliding_window[l]
+                    .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
+                dst[idx] = kd::DFlash2AttnLaneDesc::new(
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    pos,
+                    rope_delta,
+                    layer_ring,
+                    layer_window,
+                    row_offset,
+                    row_count,
+                    chunks,
+                    partial_offset,
+                    cfg.num_key_value_heads,
+                )?;
+                if l == 0 {
+                    max_rows_per_lane = max_rows_per_lane.max(row_count);
+                    max_chunks = max_chunks.max(chunks);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let dst_view =
+        sc.attn_lane_descs.view(0, &[total_descs * kd::ATTN_LANE_DESC_U32S])?;
+    if total_descs <= 64 {
+        let mut stack_buf = [kd::DFlash2AttnLaneDesc::inactive(); 64];
+        fill(&mut stack_buf[..total_descs])?;
+        dst_view.write_bytes(bytemuck::cast_slice(&stack_buf[..total_descs]))?;
+    } else {
+        let mut heap_buf = vec![kd::DFlash2AttnLaneDesc::inactive(); total_descs];
+        fill(&mut heap_buf)?;
+        dst_view.write_bytes(bytemuck::cast_slice(&heap_buf))?;
+    }
+    Ok((max_rows_per_lane, max_chunks))
 }
 
 #[cfg(test)]
