@@ -13,21 +13,22 @@ use anyhow::{Context as _, Result, ensure};
 
 use crate::dflash2::{
     DFlash2Config, DFlash2Scratch, DFlash2State, DFlash2Weights, attention_chunks,
-    write_batched_attn_descs,
+    dflash2_project_sets, write_batched_attn_descs,
 };
 use crate::engine::proposals::VerifyCost;
 use crate::kernels::Pos;
 use crate::kernels::dflash2 as kd;
 use crate::kernels::elementwise::{add_bf16, copy_words, silu_mul_bf16};
+use crate::kernels::glm53::QWeightLayout;
 use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::qwen_gguf::{
     GEMV_MAX_ROWS, GEMV_MAX_ROWS_CMAT, GEMV_MAX_ROWS_WIDE, gemv_sets,
-    gemv_supports_wide,
+    gemv_supports_part,
 };
 use crate::kernels::sample::{DraftDists, SamplingParams};
 use crate::kernels::skinny::DENSE_SMALLM_THRESHOLD;
 use crate::metal::{ComputePass, MetalContext};
-use crate::moe_ffn::{gguf_project_sets, prefix_rows, project_mat};
+use crate::moe_ffn::{prefix_rows, project_mat};
 use crate::spec::control::allocate_batched_dflash2_budget;
 use crate::tensor::{DType, Tensor};
 use crate::weights::LinearWeights;
@@ -121,34 +122,6 @@ impl DFlash2BatchScratch {
             dequant,
         })
     }
-}
-
-/// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
-fn dflash2_batch_project_sets(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    a: &Tensor,
-    sets: &[(&LinearWeights, &Tensor)],
-    dequant: &Tensor,
-) -> Result<()> {
-    let single = sets
-        .iter()
-        .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
-            [part] => Some((part, y)),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(single) = single
-        && kd::draft_gemm_sets(ctx, pass, a, &single, a.shape()[0])?
-    {
-        return Ok(());
-    }
-    if !gguf_project_sets(ctx, pass, a, sets)? {
-        for &(w, out) in sets {
-            project_mat(ctx, pass, a, w, out, dequant)?;
-        }
-    }
-    Ok(())
 }
 
 /// Runs DFlash2's transformer layers across `states.len()` concurrent sessions
@@ -284,7 +257,7 @@ fn encode_draft_block_body_batch_lanes(
 
     for (l, layer) in weights.layers.iter().enumerate() {
         let qkv_in = if let Some(aconv) = &layer.attention_conv {
-            dflash2_batch_project_sets(
+            dflash2_project_sets(
                 ctx,
                 pass,
                 &x_norm,
@@ -313,7 +286,7 @@ fn encode_draft_block_body_batch_lanes(
         };
 
         let qkv_sets = [(&layer.q_proj, &q), (&layer.k_proj, &k), (&layer.v_proj, &v)];
-        dflash2_batch_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
+        dflash2_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
         pass.level_barrier(&[&q, &k, &v])?;
 
         if let Some((max_rows_per_lane, max_chunks)) = batch_plan {
@@ -406,7 +379,7 @@ fn encode_draft_block_body_batch_lanes(
             }
         }
 
-        dflash2_batch_project_sets(
+        dflash2_project_sets(
             ctx,
             pass,
             &attn_out,
@@ -480,7 +453,7 @@ fn encode_draft_block_body_batch_lanes(
         }
 
         let mlp_in = if let Some(mconv) = &layer.mlp_conv {
-            dflash2_batch_project_sets(
+            dflash2_project_sets(
                 ctx,
                 pass,
                 &x_norm,
@@ -509,11 +482,11 @@ fn encode_draft_block_body_batch_lanes(
         };
 
         let gu_sets = [(&layer.gate_proj, &mlp_gate), (&layer.up_proj, &mlp_up)];
-        dflash2_batch_project_sets(ctx, pass, mlp_in, &gu_sets, dequant)?;
+        dflash2_project_sets(ctx, pass, mlp_in, &gu_sets, dequant)?;
         pass.level_barrier(&[&mlp_gate, &mlp_up])?;
         silu_mul_bf16(ctx, pass, &mlp_gate, &mlp_up, &mlp_act)?;
         pass.level_barrier(&[&mlp_act])?;
-        dflash2_batch_project_sets(
+        dflash2_project_sets(
             ctx,
             pass,
             &mlp_act,
@@ -740,6 +713,7 @@ where
         if let (Some(narrow_buf), Some(gguf)) =
             (&sc.batch_pred_logits_narrow, target_lm_head.gguf())
             && gguf.parts.len() == 1
+            && gguf.parts[0].layout == QWeightLayout::RowMajor
         {
             let p = &gguf.parts[0];
             let mut low_w = p.clone();
@@ -748,25 +722,22 @@ where
             let mut spec_w = p.clone();
             spec_w.t = p.t.view(spec_from * p.row_bytes, &[spec_rows * p.row_bytes])?;
             spec_w.rows = spec_rows;
-            let wide_step = if gemv_supports_wide(
-                ctx,
-                p.ty,
-                p.cols,
-                low_w.rows,
-                GEMV_MAX_ROWS_WIDE,
-            ) && gemv_supports_wide(
-                ctx,
-                p.ty,
-                p.cols,
-                spec_w.rows,
-                GEMV_MAX_ROWS_WIDE,
-            ) {
-                GEMV_MAX_ROWS_WIDE
-            } else {
-                GEMV_MAX_ROWS
-            };
-            for r in (0..total_pred).step_by(wide_step) {
-                let rows = (total_pred - r).min(wide_step);
+            let mut r = 0usize;
+            while r < total_pred {
+                let rem = total_pred - r;
+                let a_rem = sc.batch_pred_hs.view(r * h, &[rem, h])?;
+                let rows = [
+                    rem.min(GEMV_MAX_ROWS_CMAT),
+                    rem.min(GEMV_MAX_ROWS_WIDE),
+                    rem.min(GEMV_MAX_ROWS),
+                ]
+                .into_iter()
+                .find(|&cand| {
+                    cand <= GEMV_MAX_ROWS
+                        || (gemv_supports_part(ctx, &low_w, &a_rem, cand)
+                            && gemv_supports_part(ctx, &spec_w, &a_rem, cand))
+                })
+                .unwrap_or_else(|| rem.min(GEMV_MAX_ROWS));
                 let a_r = sc.batch_pred_hs.view(r * h, &[rows, h])?;
                 let base = r * vocab;
                 let y_low = narrow_buf.view(base, &[narrow_buf.numel() - base])?;
@@ -781,6 +752,7 @@ where
                     h,
                     Some(vocab),
                 )?;
+                r += rows;
             }
             BatchLogitsMode::StridedNarrow { low_rows, spec_from }
         } else if let LinearWeights::Affine(q) = target_lm_head {

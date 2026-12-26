@@ -1156,7 +1156,7 @@ fn dflash2_repack_q8_env() -> bool {
 }
 
 /// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
-fn dflash2_project_sets(
+pub(crate) fn dflash2_project_sets(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     a: &Tensor,
