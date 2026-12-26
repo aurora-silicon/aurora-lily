@@ -153,11 +153,11 @@ pub const GDN_M8_CHUNK_MIN_ROWS: usize = 64;
 /// Whether the device can run the non-NAX 32-row M8 chunked GDN scan
 /// (`qwen36_gdn_wy_m8` + `qwen36_gdn_scan_m8`): subgroup 8x8x8 FP16 -> FP32
 /// cooperative matrices without 16x16 matrix units, and workgroups of at
-/// least 128 threads and 16 KiB shared memory.
+/// least 256 threads and 16 KiB shared memory.
 pub fn gdn_m8_chunk_supported(ctx: &MetalContext) -> bool {
     !ctx.matrix_units()
         && ctx.matrix8_f16()
-        && ctx.max_workgroup_invocations() >= 128
+        && ctx.max_workgroup_invocations() >= 256
         && ctx.max_workgroup_shared_memory() >= 16_384
 }
 
@@ -252,15 +252,16 @@ pub fn gdn(
     )
 }
 
-/// [`gdn`] with optional hoisted gate preparation and non-NAX M8 8-row
-/// chunked scan staging (`prep`).
+/// [`gdn`] with optional hoisted gate preparation and non-NAX M8 32-row
+/// two-pass chunked scan staging (`prep`).
 ///
 /// For `m > 4` on non-NAX GPUs:
 /// - When `snap.is_none()`, `m >= GDN_M8_CHUNK_MIN_ROWS`,
-///   [`gdn_m8_chunk_supported`] holds, `prep` provides `qkv_f16`, and
+///   [`gdn_m8_chunk_supported`] holds, `prep` provides [`GdnPrep::m8`], and
 ///   `LILY_GDN_SCAN_KERNEL` is not `"serial"`, runs `qwen36_gdn_conv_rows_prep_f16`
-///   and `qwen36_gdn_chunk_m8` (8-row FP16->FP32 cooperative-matrix WY scan with
-///   FP32 recurrent state, handling ragged tails in-kernel).
+///   (zero-padding ragged tails up to `m_pad`), `qwen36_gdn_wy_m8`, and
+///   `qwen36_gdn_scan_m8` (32-row FP16->FP32 cooperative-matrix WY scan with
+///   FP32 recurrent state).
 /// - Otherwise runs the exact Phase 1 path (`qwen36_gdn_conv_rows_prep_f32` and
 ///   `qwen36_gdn_scan_prepped_gates` when `prep` is given, or
 ///   `qwen36_gdn_scan_prepped` when `prep` is `None`), which hoists Q/K L2
@@ -330,11 +331,8 @@ pub fn gdn_with_prep(
     let chunk = chunk.filter(|_| {
         rows && snap.is_none() && m >= GDN_CHUNK_MIN_ROWS && ctx.matrix_units()
     });
-    static Q36_SCAN_MODE: std::sync::OnceLock<Option<String>> =
-        std::sync::OnceLock::new();
-    let forced_mode =
-        Q36_SCAN_MODE.get_or_init(|| std::env::var("LILY_GDN_SCAN_KERNEL").ok());
-    let m8_allowed = match forced_mode.as_deref() {
+    let forced_mode = crate::env_tuning::knobs().gdn_scan_kernel.as_deref();
+    let m8_allowed = match forced_mode {
         Some("serial") => false,
         Some("gdn_chunk_m8") => true,
         _ => true,
@@ -370,7 +368,7 @@ pub fn gdn_with_prep(
             );
         }
     }
-    let (wy_name, scan_name) = match forced_mode.as_deref() {
+    let (wy_name, scan_name) = match forced_mode {
         Some("gdn_chunk_2pass") => ("gdn_chunk_wy3_q36", "gdn_chunk_scan_q36"),
         Some("gdn_chunk_nm") => ("gdn_chunk_wy3_nm_q36", "gdn_chunk_scan_v2_q36"),
         Some("gdn_chunk") | Some("gdn_chunk_tw") | Some("gdn_chunk_m8")
