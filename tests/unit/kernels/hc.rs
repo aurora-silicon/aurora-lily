@@ -1274,40 +1274,32 @@ fn fused_read_kernels_dispatch_timing() {
 /// The decode read gate as decode runs it: a chain of (down, barrier, up,
 /// barrier) over 64 distinct weight sets in one concurrent pass, plus the
 /// down-only and up-only chains, for every `down:up` kernel pair in
-/// `LILY_HC_KERNELS` (comma separated; default the shipped pair). Prints
-/// microseconds per level, best of several passes, order rotated. Run with
+/// `LILY_HC_KERNELS` (comma separated; default the generic and specialized
+/// pairs for each shape) across both `2560/4/320` and `2048/4/256` (Qwen4's
+/// geometry; override with `LILY_HC_SHAPES=HxGxR,...`). Prints microseconds
+/// per level, best of several passes, order rotated. Run with
 /// `--ignored --nocapture`.
 #[test]
 #[ignore = "timing only"]
 fn hc_read_chain_timing() {
     let ctx = MetalContext::new().expect("metal context");
-    let mut rng = StdRng::seed_from_u64(25);
-    let (h, g, r) = (2560usize, 4usize, 320usize);
-    let k = g * h;
-    let sets = 64;
-    let hyper = cpu_ref::round_bf16(&random(&mut rng, k, -3.0, 3.0));
-    let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
-    let weights: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..sets)
-        .map(|_| {
-            (
-                random_q8(&ctx, &mut rng, r, k).0,
-                random_q8(&ctx, &mut rng, k, r).0,
-                random_q8(&ctx, &mut rng, g, k).0,
-            )
+    let shapes: Vec<(usize, usize, usize)> = std::env::var("LILY_HC_SHAPES")
+        .map(|v| {
+            v.split(',')
+                .map(|s| {
+                    let mut parts = s.split(['x', '/']);
+                    let h = parts.next().expect("h").parse().expect("h");
+                    let g = parts.next().expect("g").parse().expect("g");
+                    let r = parts.next().expect("r").parse().expect("r");
+                    (h, g, r)
+                })
+                .collect()
         })
-        .collect();
-    let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[k]).expect("hyper");
-    let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
-    let zeros =
-        |shape: &[usize], dtype| Tensor::zeros(&ctx, shape, dtype).expect("scratch");
-    let down = zeros(&[r], DType::BF16);
-    let inj = zeros(&[g], DType::BF16);
-    let mixed = zeros(&[h], DType::BF16);
-    let inv_rms = zeros(&[g], DType::F32);
+        .unwrap_or_else(|_| vec![(2560, 4, 320), (2048, 4, 256)]);
     // LILY_HC_NO_INJECT: the read of the final mixer, which has no inject rows.
     let with_inject = std::env::var_os("LILY_HC_NO_INJECT").is_none();
-    let pairs: Vec<(&'static str, &'static str)> = std::env::var("LILY_HC_KERNELS")
-        .map(|v| {
+    let custom_pairs: Option<Vec<(&'static str, &'static str)>> =
+        std::env::var("LILY_HC_KERNELS").ok().map(|v| {
             v.split(',')
                 .map(|pair| {
                     let (d, u) = pair.split_once(':').expect("down:up");
@@ -1317,61 +1309,130 @@ fn hc_read_chain_timing() {
                     )
                 })
                 .collect()
-        })
-        .unwrap_or_else(|_| vec![("hc_read_down_q8", "hc_read_up_mix_q8_g4")]);
-    // (label, run down, run up)
-    let modes = [("pair", true, true), ("down", true, false), ("up", false, true)];
-    let mut best = vec![[f64::INFINITY; 3]; pairs.len()];
-    for round in 0..6 {
-        for k_pair in 0..pairs.len() {
-            let which = (round + k_pair) % pairs.len();
-            let (dname, uname) = pairs[which];
-            for (m, &(_, run_down, run_up)) in modes.iter().enumerate() {
-                let pass = ctx.begin_concurrent().expect("pass");
-                for (d, u, j) in &weights {
-                    if run_down {
-                        let j = with_inject.then_some(j);
-                        let dims = check_read_down(
-                            &t_hyper, &t_norm, d, j, &down, &inj, &inv_rms, h, g, 1,
-                        )
-                        .unwrap();
-                        dispatch_read_down(
-                            &ctx, &pass, dname, &t_hyper, &t_norm, d, j, &down, &inj,
-                            &inv_rms, None, dims, h, g, 1e-6, 1.0,
-                        )
-                        .unwrap();
-                        pass.level_barrier(&[&down]).unwrap();
-                    }
-                    if run_up {
-                        dispatch_read_up_mix(
-                            &ctx, &pass, uname, u, &down, &t_hyper, &t_norm, &inv_rms,
-                            &mixed, h, g, 1, true, 1.0,
-                        )
-                        .unwrap();
-                        pass.level_barrier(&[&mixed]).unwrap();
+        });
+    for (shape_idx, &(h, g, r)) in shapes.iter().enumerate() {
+        let mut rng = StdRng::seed_from_u64(25 + shape_idx as u64);
+        let k = g * h;
+        let sets = 64;
+        let hyper = cpu_ref::round_bf16(&random(&mut rng, k, -3.0, 3.0));
+        let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
+        let weights: Vec<(QuantWeights, QuantWeights, QuantWeights)> = (0..sets)
+            .map(|_| {
+                (
+                    random_q8(&ctx, &mut rng, r, k).0,
+                    random_q8(&ctx, &mut rng, k, r).0,
+                    random_q8(&ctx, &mut rng, g, k).0,
+                )
+            })
+            .collect();
+        let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[k]).expect("hyper");
+        let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
+        let zeros = |shape: &[usize], dtype| {
+            Tensor::zeros(&ctx, shape, dtype).expect("scratch")
+        };
+        let down = zeros(&[r], DType::BF16);
+        let inj = zeros(&[g], DType::BF16);
+        let mixed = zeros(&[h], DType::BF16);
+        let inv_rms = zeros(&[g], DType::F32);
+        let pairs: Vec<(&'static str, &'static str)> = match &custom_pairs {
+            Some(p) => p
+                .iter()
+                .copied()
+                .filter(|&(_, u)| {
+                    (!u.contains("_r4w") || r == 256)
+                        && (!u.contains("_r5w") || r == 320)
+                })
+                .collect(),
+            None => {
+                let mut v = vec![("hc_read_down_q8", "hc_read_up_mix_q8_g4")];
+                #[cfg(target_os = "linux")]
+                {
+                    let d = if ctx.shader_int8() && h == 2048 && g == 4 {
+                        "hc_read_down_q8_g4_h2048_gs64_i8"
+                    } else if ctx.shader_int8() {
+                        "hc_read_down_q8_i8"
+                    } else {
+                        "hc_read_down_q8"
+                    };
+                    let u = up_mix_shape_kernel(
+                        &ctx,
+                        "hc_read_up_mix_q8_g4",
+                        g,
+                        r,
+                        64,
+                        true,
+                    );
+                    if (d, u) != v[0] {
+                        v.push((d, u));
                     }
                 }
-                let done = pass.commit().expect("commit").wait_retain().expect("wait");
-                let t = done.timing().expect("timing");
-                if round > 0 {
-                    best[which][m] = best[which][m]
-                        .min((t.gpu_end_secs - t.gpu_start_secs) / sets as f64);
+                v
+            }
+        };
+        if pairs.is_empty() {
+            continue;
+        }
+        // (label, run down, run up)
+        let modes = [("pair", true, true), ("down", true, false), ("up", false, true)];
+        let env = |k: &str, d: usize| -> usize {
+            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+        };
+        let (repeat, rounds) = (env("LILY_HC_REPEAT", 1), env("LILY_HC_ROUNDS", 6));
+        let mut best = vec![[f64::INFINITY; 3]; pairs.len()];
+        for round in 0..rounds {
+            for k_pair in 0..pairs.len() {
+                let which = (round + k_pair) % pairs.len();
+                let (dname, uname) = pairs[which];
+                for (m, &(_, run_down, run_up)) in modes.iter().enumerate() {
+                    let pass = ctx.begin_concurrent().expect("pass");
+                    for (d, u, j) in weights.iter().cycle().take(repeat * sets) {
+                        if run_down {
+                            let j = with_inject.then_some(j);
+                            let dims = check_read_down(
+                                &t_hyper, &t_norm, d, j, &down, &inj, &inv_rms, h, g, 1,
+                            )
+                            .unwrap();
+                            dispatch_read_down(
+                                &ctx, &pass, dname, &t_hyper, &t_norm, d, j, &down,
+                                &inj, &inv_rms, None, dims, h, g, 1e-6, 1.0,
+                            )
+                            .unwrap();
+                            pass.level_barrier(&[&down]).unwrap();
+                        }
+                        if run_up {
+                            dispatch_read_up_mix(
+                                &ctx, &pass, uname, u, &down, &t_hyper, &t_norm,
+                                &inv_rms, &mixed, h, g, 1, true, 1.0,
+                            )
+                            .unwrap();
+                            pass.level_barrier(&[&mixed]).unwrap();
+                        }
+                    }
+                    let done =
+                        pass.commit().expect("commit").wait_retain().expect("wait");
+                    let t = done.timing().expect("timing");
+                    if round > 0 {
+                        best[which][m] = best[which][m].min(
+                            (t.gpu_end_secs - t.gpu_start_secs)
+                                / (repeat * sets) as f64,
+                        );
+                    }
                 }
             }
         }
-    }
-    let mb = |bytes: usize| bytes as f64 / 1e6;
-    let down_bytes = mb(r * k + g * k + 2 * (r + g) * k / 64 * 2);
-    let up_bytes = mb(k * r + 2 * k * r / 64 * 2);
-    for ((dname, uname), b) in pairs.iter().zip(&best) {
-        eprintln!(
-            "{dname} + {uname}: pair {:.2} us per layer | down alone {:.2} us ({:.0} GB/s) | up alone {:.2} us ({:.0} GB/s)",
-            b[0] * 1e6,
-            b[1] * 1e6,
-            down_bytes / b[1] / 1e3,
-            b[2] * 1e6,
-            up_bytes / b[2] / 1e3,
-        );
+        let mb = |bytes: usize| bytes as f64 / 1e6;
+        let down_bytes = mb(r * k + g * k + 2 * (r + g) * k / 64 * 2);
+        let up_bytes = mb(k * r + 2 * k * r / 64 * 2);
+        for ((dname, uname), b) in pairs.iter().zip(&best) {
+            eprintln!(
+                "[{h}/{g}/{r}] {dname} + {uname}: pair {:.2} us per layer | down alone {:.2} us ({:.0} GB/s) | up alone {:.2} us ({:.0} GB/s)",
+                b[0] * 1e6,
+                b[1] * 1e6,
+                down_bytes / b[1] / 1e3,
+                b[2] * 1e6,
+                up_bytes / b[2] / 1e3,
+            );
+        }
     }
 }
 
@@ -1770,6 +1831,55 @@ fn inject_chain_timing() {
     }
 }
 
+/// Straight-line 4-iteration M1 read-gate down kernel for Qwen4's geometry
+/// (`H = 2048, G = 4, GS = 64`) matches `hc_read_down_q8_i8` bit for bit on
+/// `down`, `inj`, and `inv_rms`, both with and without inject rows.
+#[cfg(target_os = "linux")]
+#[test]
+fn down_h2048_unrolled_matches_generic_bits() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x6863_2048);
+    let (h, g, r) = (2048usize, 4usize, 256usize);
+    let k = g * h;
+    let hyper = cpu_ref::round_bf16(&random(&mut rng, k, -3.0, 3.0));
+    let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
+    let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[k]).expect("hyper");
+    let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
+    let down_w = random_q8(&ctx, &mut rng, r, k).0;
+    let inj_w = random_q8(&ctx, &mut rng, g, k).0;
+    let bits = |t: &Tensor| -> Vec<u32> {
+        t.to_f32().expect("read").iter().map(|v| v.to_bits()).collect()
+    };
+    for with_inject in [true, false] {
+        let j = with_inject.then_some(&inj_w);
+        let run = |name: &'static str| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+            let down_out = Tensor::zeros(&ctx, &[r], DType::BF16).expect("down");
+            let inj_out = Tensor::zeros(&ctx, &[g], DType::BF16).expect("inj");
+            let inv_rms = Tensor::zeros(&ctx, &[g], DType::F32).expect("inv_rms");
+            let dims = check_read_down(
+                &t_hyper, &t_norm, &down_w, j, &down_out, &inj_out, &inv_rms, h, g, 1,
+            )
+            .expect("dims");
+            let pass = ctx.begin().expect("pass");
+            dispatch_read_down(
+                &ctx, &pass, name, &t_hyper, &t_norm, &down_w, j, &down_out, &inj_out,
+                &inv_rms, None, dims, h, g, 1e-6, 1.0,
+            )
+            .expect("dispatch");
+            pass.commit_wait().expect("commit");
+            (bits(&down_out), bits(&inj_out), bits(&inv_rms))
+        };
+        let (a_d, a_i, a_r) = run("hc_read_down_q8_i8");
+        let (b_d, b_i, b_r) = run("hc_read_down_q8_g4_h2048_gs64_i8");
+        assert_eq!(a_d, b_d, "down bits differ (with_inject={with_inject})");
+        assert_eq!(a_i, b_i, "inj bits differ (with_inject={with_inject})");
+        assert_eq!(a_r, b_r, "inv_rms bits differ (with_inject={with_inject})");
+    }
+}
+
 /// The up kernels specialized for the model's shape (`_r5w`: 4 streams, low
 /// rank 320, five turns) against the generic kernels, bit for bit, for the
 /// single-row kernel (which applies the SiLU itself) and every row count,
@@ -1830,8 +1940,21 @@ fn up_mix_shape_kernels_match_generic() {
             } else {
                 HC_UP_MIX_ROWS_FNS[g - 1][m - 1]
             };
-            let special = up_mix_shape_kernel(&ctx, generic, g, r, up.group_size);
+            let special = up_mix_shape_kernel(
+                &ctx,
+                generic,
+                g,
+                r,
+                up.group_size,
+                up.scales.binding().1.is_multiple_of(4)
+                    && up.biases.binding().1.is_multiple_of(4),
+            );
             assert_ne!(special, generic, "no specialized kernel for {generic} (r={r})");
+            assert_eq!(
+                up_mix_shape_kernel(&ctx, generic, g, r, up.group_size, false),
+                generic,
+                "unaligned scales/biases must stay on generic kernel for {generic} (r={r})"
+            );
             let a = run(generic);
             let b = run(special);
             let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
@@ -1841,14 +1964,14 @@ fn up_mix_shape_kernels_match_generic() {
                 "{special} (r={r}): {diff} of {} differ from {generic}",
                 a.len()
             );
-            // Also verify the non-i8 `_r4w` fallback directly on shaderInt8 GPUs.
-            if r == 256 && let Some(base_r4w) = special.strip_suffix("_i8") {
-                let c = run(base_r4w);
+            // Also verify the non-i8 fallback directly on shaderInt8 GPUs.
+            if let Some(base_spec) = special.strip_suffix("_i8") {
+                let c = run(base_spec);
                 let diff = a.iter().zip(&c).filter(|(x, y)| x != y).count();
                 assert_eq!(
                     diff,
                     0,
-                    "{base_r4w} (r={r}): {diff} of {} differ from {generic}",
+                    "{base_spec} (r={r}): {diff} of {} differ from {generic}",
                     a.len()
                 );
             }
@@ -1858,118 +1981,143 @@ fn up_mix_shape_kernels_match_generic() {
 
 /// The up kernels' f32 logits, before rounding (the `_dbg` builds store
 /// them), are the Q8 GEMV's (`gemv_quant` with an f32 output) bit for bit:
-/// the generic and the `_r5w` kernels, single-row and three-row. The bf16
-/// outputs hide most differences in summation order (a turn's sum in
-/// another order changed 18% of these logits, and the tokens, while every
-/// bf16 comparison passed), so the order is checked here. hc.comp writes it
-/// out (`hc_turn_sum`).
+/// the generic, `_r5w` (`R = 320`), and `_r4w` (`R = 256`) kernels, single-row
+/// and three-row (including `_i8` variants when `shaderInt8` is available). The
+/// bf16 outputs hide most differences in summation order (a turn's sum in
+/// another order changed 18% of these logits, and the tokens, while every bf16
+/// comparison passed), so the order is checked here. hc.comp writes it out
+/// (`hc_turn_sum`).
 #[cfg(target_os = "linux")]
 #[test]
 fn up_mix_logits_are_the_gemv_bits() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(77);
-    let (h, g, r, m) = (2560usize, 4usize, 320usize, 3usize);
-    let k = g * h;
-    for _ in 0..4 {
-        let up = random_q8(&ctx, &mut rng, k, r).0;
-        let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
-        let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
-        let down = cpu_ref::round_bf16(&random(&mut rng, m * r, -8.0, 8.0));
-        let t_down = Tensor::from_f32_as_bf16(&ctx, &down, &[m, r]).expect("down");
-        let t_act = Tensor::zeros(&ctx, &[m, r], DType::BF16).expect("act");
-        let hyper = cpu_ref::round_bf16(&random(&mut rng, m * k, -3.0, 3.0));
-        let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[m, k]).expect("hyper");
-        let inv: Vec<f32> = (0..m * g).map(|_| rng.gen_range(0.3f32..2.0)).collect();
-        let t_inv = Tensor::from_f32(&ctx, &inv, &[m, g]).expect("inv");
-        let pass = ctx.begin().expect("pass");
-        silu_scaled_bf16(&ctx, &pass, &t_down, &t_act, 1.0 / g as f32).expect("silu");
-        pass.commit_wait().expect("commit");
-        // The single-row kernels take each row's logits (and apply the
-        // SiLU), the three-row ones the activation.
-        let run = |name: &'static str, single: bool| -> Vec<f32> {
-            let out = Tensor::zeros(&ctx, &[m, k], DType::F32).expect("out");
-            let pipeline =
-                ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect("pipeline");
-            let words: [[u8; 4]; 8] = [
-                u32_bytes(h),
-                u32_bytes(r),
-                u32_bytes(2),
-                u32_bytes(r / 64),
-                1.0f32.to_ne_bytes(),
-                (1.0f32 / g as f32).to_ne_bytes(),
-                u32_bytes(0),
-                u32_bytes(0),
-            ];
-            let grid = Grid::Threadgroups {
-                groups: (h.div_ceil(HC_UP_COLS * 2), 1, 1),
-                threadgroup: (HC_UP_COLS * 32, 1, 1),
-            };
+    let (g, m) = (4usize, 3usize);
+    for (h, r) in [(2560usize, 320usize), (2048usize, 256usize)] {
+        let k = g * h;
+        for _ in 0..4 {
+            let up = random_q8(&ctx, &mut rng, k, r).0;
+            let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
+            let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
+            let down = cpu_ref::round_bf16(&random(&mut rng, m * r, -8.0, 8.0));
+            let t_down = Tensor::from_f32_as_bf16(&ctx, &down, &[m, r]).expect("down");
+            let t_act = Tensor::zeros(&ctx, &[m, r], DType::BF16).expect("act");
+            let hyper = cpu_ref::round_bf16(&random(&mut rng, m * k, -3.0, 3.0));
+            let t_hyper =
+                Tensor::from_f32_as_bf16(&ctx, &hyper, &[m, k]).expect("hyper");
+            let inv: Vec<f32> =
+                (0..m * g).map(|_| rng.gen_range(0.3f32..2.0)).collect();
+            let t_inv = Tensor::from_f32(&ctx, &inv, &[m, g]).expect("inv");
             let pass = ctx.begin().expect("pass");
-            let calls: Vec<[Tensor; 4]> = if single {
-                let v =
-                    |t: &Tensor, row: usize, n: usize| t.view(row * n, &[n]).unwrap();
-                (0..m)
-                    .map(|row| {
-                        [
-                            v(&t_down, row, r),
-                            v(&t_hyper, row, k),
-                            v(&t_inv, row, g),
-                            v(&out, row, k),
-                        ]
-                    })
-                    .collect()
-            } else {
-                vec![[t_act.clone(), t_hyper.clone(), t_inv.clone(), out.clone()]]
+            silu_scaled_bf16(&ctx, &pass, &t_down, &t_act, 1.0 / g as f32)
+                .expect("silu");
+            pass.commit_wait().expect("commit");
+            // The single-row kernels take each row's logits (and apply the
+            // SiLU), the three-row ones the activation.
+            let run = |name: &'static str, single: bool| -> Vec<f32> {
+                let out = Tensor::zeros(&ctx, &[m, k], DType::F32).expect("out");
+                let pipeline =
+                    ctx.pipeline(name, SOURCE, MslVersion::V3_1).expect("pipeline");
+                let words: [[u8; 4]; 8] = [
+                    u32_bytes(h),
+                    u32_bytes(r),
+                    u32_bytes(2),
+                    u32_bytes(r / 64),
+                    1.0f32.to_ne_bytes(),
+                    (1.0f32 / g as f32).to_ne_bytes(),
+                    u32_bytes(0),
+                    u32_bytes(0),
+                ];
+                let grid = Grid::Threadgroups {
+                    groups: (h.div_ceil(HC_UP_COLS * 2), 1, 1),
+                    threadgroup: (HC_UP_COLS * 32, 1, 1),
+                };
+                let pass = ctx.begin().expect("pass");
+                let calls: Vec<[Tensor; 4]> = if single {
+                    let v = |t: &Tensor, row: usize, n: usize| {
+                        t.view(row * n, &[n]).unwrap()
+                    };
+                    (0..m)
+                        .map(|row| {
+                            [
+                                v(&t_down, row, r),
+                                v(&t_hyper, row, k),
+                                v(&t_inv, row, g),
+                                v(&out, row, k),
+                            ]
+                        })
+                        .collect()
+                } else {
+                    vec![[t_act.clone(), t_hyper.clone(), t_inv.clone(), out.clone()]]
+                };
+                for [act, hy, iv, o] in &calls {
+                    pass.dispatch_at(
+                        &pipeline,
+                        &[
+                            up.codes.binding(),
+                            up.scales.binding(),
+                            up.biases.binding(),
+                            act.binding(),
+                            hy.binding(),
+                            t_norm.binding(),
+                            iv.binding(),
+                            o.binding(),
+                        ],
+                        &[words.as_flattened()],
+                        grid,
+                    )
+                    .expect("dispatch");
+                }
+                pass.commit_wait().expect("commit");
+                out.to_f32().expect("read")
             };
-            for [act, hy, iv, o] in &calls {
-                pass.dispatch_at(
-                    &pipeline,
-                    &[
-                        up.codes.binding(),
-                        up.scales.binding(),
-                        up.biases.binding(),
-                        act.binding(),
-                        hy.binding(),
-                        t_norm.binding(),
-                        iv.binding(),
-                        o.binding(),
-                    ],
-                    &[words.as_flattened()],
-                    grid,
+            // The GEMV on each row's activation.
+            let gemv = Tensor::zeros(&ctx, &[m, k], DType::F32).expect("gemv");
+            let pass = ctx.begin().expect("pass");
+            for row in 0..m {
+                gemv_quant(
+                    &ctx,
+                    &pass,
+                    &up,
+                    &t_act.view(row * r, &[r]).expect("row"),
+                    &gemv.view(row * k, &[k]).expect("row"),
                 )
-                .expect("dispatch");
+                .expect("gemv");
             }
             pass.commit_wait().expect("commit");
-            out.to_f32().expect("read")
-        };
-        // The GEMV on each row's activation.
-        let gemv = Tensor::zeros(&ctx, &[m, k], DType::F32).expect("gemv");
-        let pass = ctx.begin().expect("pass");
-        for row in 0..m {
-            gemv_quant(
-                &ctx,
-                &pass,
-                &up,
-                &t_act.view(row * r, &[r]).expect("row"),
-                &gemv.view(row * k, &[k]).expect("row"),
-            )
-            .expect("gemv");
-        }
-        pass.commit_wait().expect("commit");
-        let base = gemv.to_f32().expect("read");
-        for (name, single) in [
-            ("hc_read_up_mix_q8_g4_dbg", true),
-            ("hc_read_up_mix_q8_g4_m3_dbg", false),
-            ("hc_read_up_mix_q8_g4_r5w_dbg", true),
-            ("hc_read_up_mix_q8_g4_m3_r5w_dbg", false),
-        ] {
-            let got = run(name, single);
-            let diff = base
-                .iter()
-                .zip(&got)
-                .filter(|(x, y)| x.to_bits() != y.to_bits())
-                .count();
-            assert_eq!(diff, 0, "{name}: {diff} of {} logits differ", base.len());
+            let base = gemv.to_f32().expect("read");
+            let mut cases: Vec<(&'static str, bool)> = vec![
+                ("hc_read_up_mix_q8_g4_dbg", true),
+                ("hc_read_up_mix_q8_g4_m3_dbg", false),
+            ];
+            if r == 320 {
+                cases.push(("hc_read_up_mix_q8_g4_r5w_dbg", true));
+                cases.push(("hc_read_up_mix_q8_g4_m3_r5w_dbg", false));
+                if ctx.shader_int8() {
+                    cases.push(("hc_read_up_mix_q8_g4_r5w_i8_dbg", true));
+                }
+            } else {
+                cases.push(("hc_read_up_mix_q8_g4_r4w_dbg", true));
+                cases.push(("hc_read_up_mix_q8_g4_m3_r4w_dbg", false));
+                if ctx.shader_int8() {
+                    cases.push(("hc_read_up_mix_q8_g4_r4w_i8_dbg", true));
+                    cases.push(("hc_read_up_mix_q8_g4_m3_r4w_i8_dbg", false));
+                }
+            }
+            for (name, single) in cases {
+                let got = run(name, single);
+                let diff = base
+                    .iter()
+                    .zip(&got)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                assert_eq!(
+                    diff,
+                    0,
+                    "{name} (r={r}): {diff} of {} logits differ",
+                    base.len()
+                );
+            }
         }
     }
 }
