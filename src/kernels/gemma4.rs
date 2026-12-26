@@ -1467,21 +1467,46 @@ pub(crate) fn gemm_moe_gu_i8(
     out_row_cap: usize,
 ) -> Result<()> {
     ensure!(
+        ctx.matrix16_int8(),
+        "gemma4 gemm_moe_gu_i8 requires 16x16x16 INT8/UINT8 cooperative matrices"
+    );
+    ensure!(
         moe_i8_takes(w.ty, w.cols),
         "gemma4 gemm_moe_gu_i8 unsupported type {:?} with K={}",
         w.ty,
         w.cols
     );
     ensure!(
-        ff >= 32 && ff.is_multiple_of(32) && a_row_cap > 0 && out_row_cap > 0,
-        "gemma4 gemm_moe_gu_i8 invalid shape ff={ff} a_rows={a_row_cap} out_rows={out_row_cap}"
+        ff >= 32
+            && ff.is_multiple_of(32)
+            && a_row_cap > 0
+            && out_row_cap > 0
+            && max_tiles > 0,
+        "gemma4 gemm_moe_gu_i8 invalid shape ff={ff} a_rows={a_row_cap} out_rows={out_row_cap} tiles={max_tiles}"
     );
+    let two_ff = ff
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("gemma4 gemm_moe_gu_i8 2*ff overflow"))?;
     ensure!(
-        w.ty.row_bytes(w.cols).ok() == Some(w.row_bytes)
+        w.layout == crate::kernels::glm53::QWeightLayout::RowMajor
+            && w.rows >= two_ff
+            && w.ty.row_bytes(w.cols).ok() == Some(w.row_bytes)
             && w.t.binding().1.is_multiple_of(2),
         "gemma4 gemm_moe_gu_i8 weight layout/alignment mismatch"
     );
     check_f32(&[weights])?;
+    let tiles_need = max_tiles
+        .checked_mul(3)
+        .ok_or_else(|| anyhow::anyhow!("gemma4 gemm_moe_gu_i8 tiles overflow"))?;
+    ensure!(
+        pairs.dtype() == DType::U32
+            && tiles.dtype() == DType::U32
+            && tile_count.dtype() == DType::U32
+            && pairs.numel() >= out_row_cap
+            && tiles.numel() >= tiles_need
+            && tile_count.numel() >= 1,
+        "gemma4 gemm_moe_gu_i8 routing/tile buffer mismatch"
+    );
     let x_need = a_row_cap
         .checked_mul(w.cols)
         .and_then(|aq| {
@@ -1515,28 +1540,39 @@ pub(crate) fn gemm_moe_gu_i8(
             && out_i8.binding().1.is_multiple_of(4),
         "gemma4 gemm_moe_gu_i8 buffer alignment mismatch"
     );
-    crate::kernels::ensure_disjoint(out_i8, x_i8, "gemma4 gemm_moe_gu_i8 out_i8/x_i8")?;
-    crate::kernels::ensure_disjoint(out_i8, &w.t, "gemma4 gemm_moe_gu_i8 out_i8/w")?;
-    crate::kernels::ensure_disjoint(
-        out_i8,
-        weights,
-        "gemma4 gemm_moe_gu_i8 out_i8/weights",
-    )?;
-    crate::kernels::ensure_disjoint(
-        out_i8,
-        pairs,
-        "gemma4 gemm_moe_gu_i8 out_i8/pairs",
-    )?;
-    crate::kernels::ensure_disjoint(
-        out_i8,
-        tiles,
-        "gemma4 gemm_moe_gu_i8 out_i8/tiles",
-    )?;
-    crate::kernels::ensure_disjoint(
-        out_i8,
-        tile_count,
-        "gemma4 gemm_moe_gu_i8 out_i8/tile_count",
-    )?;
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint(
+            out_i8,
+            x_i8,
+            "gemma4 gemm_moe_gu_i8 out_i8/x_i8",
+        )?;
+        crate::kernels::ensure_disjoint(
+            out_i8,
+            &w.t,
+            "gemma4 gemm_moe_gu_i8 out_i8/w",
+        )?;
+        crate::kernels::ensure_disjoint(
+            out_i8,
+            weights,
+            "gemma4 gemm_moe_gu_i8 out_i8/weights",
+        )?;
+        crate::kernels::ensure_disjoint(
+            out_i8,
+            pairs,
+            "gemma4 gemm_moe_gu_i8 out_i8/pairs",
+        )?;
+        crate::kernels::ensure_disjoint(
+            out_i8,
+            tiles,
+            "gemma4 gemm_moe_gu_i8 out_i8/tiles",
+        )?;
+        crate::kernels::ensure_disjoint(
+            out_i8,
+            tile_count,
+            "gemma4 gemm_moe_gu_i8 out_i8/tile_count",
+        )?;
+    }
     let name = match w.ty {
         GgmlType::Q4K => "gemma4_gemm_moe_gu_i8_q4_k",
         GgmlType::Q5K => "gemma4_gemm_moe_gu_i8_q5_k",
