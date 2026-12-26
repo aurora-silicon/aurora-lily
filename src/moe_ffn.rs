@@ -367,6 +367,10 @@ pub(crate) const GGUF_CMAT_CHUNK_MAX_ROWS: usize = 64;
 /// full 16-row CMAT chunk with a fast `1..=3`-row tail.
 #[cfg(target_os = "linux")]
 pub(crate) fn gguf_cmat_chunk_plan(m: usize) -> ([usize; 4], usize) {
+    debug_assert!(
+        m <= GGUF_CMAT_CHUNK_MAX_ROWS,
+        "gguf_cmat_chunk_plan requires m <= {GGUF_CMAT_CHUNK_MAX_ROWS}, got {m}"
+    );
     let mut chunks = [0usize; 4];
     let mut len = 0usize;
     let mut rem = m;
@@ -408,7 +412,9 @@ fn gguf_project_sets_cmat_chunked(
         return Ok(false);
     }
     let k = a.shape()[1];
-    if !k.is_multiple_of(32) || !gguf.iter().all(|(_, y)| y.dtype() == DType::BF16) {
+    if !k.is_multiple_of(32)
+        || !gguf.iter().all(|(_, y)| matches!(y.dtype(), DType::BF16 | DType::F32))
+    {
         return Ok(false);
     }
     let (chunks, n_chunks) = gguf_cmat_chunk_plan(m);
@@ -2617,7 +2623,7 @@ pub(crate) fn select_gguf_moe_route(
     }
     if !inline_slot
         && m > qwen_gguf::GEMV_MAX_ROWS_WIDE
-        && gguf_ungrouped_down_chunk_rows(down_ty, inter).is_some()
+        && gguf_ungrouped_down_chunk_rows(down_ty, inter, true).is_some()
     {
         GgufMoeRoute::UngroupedChunkedDown
     } else {
@@ -2633,6 +2639,7 @@ pub(crate) fn select_gguf_moe_route(
 pub(crate) fn gguf_ungrouped_down_chunk_rows(
     down_ty: crate::gguf::GgmlType,
     inter: usize,
+    g16_moe: bool,
 ) -> Option<usize> {
     if inter != 512 {
         return None;
@@ -2643,7 +2650,11 @@ pub(crate) fn gguf_ungrouped_down_chunk_rows(
         | crate::gguf::GgmlType::Q4K
         | crate::gguf::GgmlType::Q5K
         | crate::gguf::GgmlType::Iq4Xs
-        | crate::gguf::GgmlType::Bf16 => Some(qwen_gguf::GEMV_MAX_ROWS_WIDE),
+        | crate::gguf::GgmlType::Bf16 => Some(if g16_moe {
+            qwen_gguf::GEMV_MAX_ROWS_WIDE
+        } else {
+            qwen_gguf::GEMV_MAX_ROWS
+        }),
         _ => None,
     }
 }
@@ -2712,7 +2723,8 @@ fn gguf_prefill_moe(
             io.dequant,
         )?;
         #[cfg(target_os = "linux")]
-        let shared_i8_batched = qwen_gguf::i8_dense_enabled(ctx)
+        let shared_i8_batched = m > GGUF_CMAT_CHUNK_MAX_ROWS
+            && qwen_gguf::i8_dense_enabled(ctx)
             && io.x.dtype() == DType::BF16
             && io.x.shape().len() == 2
             && io.x.shape()[1].is_multiple_of(64)
@@ -3124,7 +3136,7 @@ fn gguf_prefill_moe(
                 return Ok(false);
             }
             #[cfg(not(target_os = "linux"))]
-            unreachable!("GroupedI8 is disabled on non-Linux");
+            anyhow::bail!("GroupedI8 is disabled on non-Linux");
         }
         GgufMoeRoute::GroupedMixedDownI8 => {
             #[cfg(target_os = "linux")]
@@ -3157,7 +3169,7 @@ fn gguf_prefill_moe(
                 return Ok(false);
             }
             #[cfg(not(target_os = "linux"))]
-            unreachable!("GroupedMixedDownI8 is disabled on non-Linux");
+            anyhow::bail!("GroupedMixedDownI8 is disabled on non-Linux");
         }
         GgufMoeRoute::GroupedBf16 => {
             let sc = ms
@@ -3214,7 +3226,8 @@ fn gguf_prefill_moe(
     let shared_add =
         Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate });
     if route == GgufMoeRoute::UngroupedChunkedDown
-        && let Some(down_chunk) = gguf_ungrouped_down_chunk_rows(down.ty, inter)
+        && let Some(down_chunk) =
+            gguf_ungrouped_down_chunk_rows(down.ty, inter, qwen_gguf::use_g16_moe(ctx))
     {
         #[cfg(target_os = "linux")]
         let use_hc = io.hc_inject.is_some_and(|hc| {

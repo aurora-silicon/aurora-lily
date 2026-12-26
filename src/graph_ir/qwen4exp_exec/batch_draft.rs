@@ -201,13 +201,16 @@ pub(crate) const GGUF_BATCH_VERIFY_COST: VerifyCost =
 /// `lm_head` reads in `run_dflash2_draft_batch` while keeping full 7-draft
 /// depth at `c <= 2` (`16` rows) and optimal 3-draft depth at `c = 4` (`16`
 /// rows).
+/// `committed_rows` includes both `batch_width` base rows and any copy/preserved
+/// draft rows already reserved by `packed_step` before neural drafting runs, so
+/// mixed copy + neural batches stay strictly inside `n <= 16`.
 pub(crate) fn gguf_batch_draft_plan(
     total_spare: usize,
-    batch_width: usize,
+    committed_rows: usize,
     active_count: usize,
 ) -> (usize, usize) {
     let narrow_spare =
-        crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT.saturating_sub(batch_width);
+        crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT.saturating_sub(committed_rows);
     let effective_spare = total_spare.min(narrow_spare);
     if effective_spare == 0 || active_count == 0 {
         return (0, 0);
@@ -632,22 +635,30 @@ impl Qwen4ExpGraphExec {
             }
             None => (total_rows.saturating_sub(requests.len()), requests.len()),
         };
-        let total_spare =
-            if self.cfg.gguf_down_cols.is_some() && self.wide_row_invariant {
-                let (eff_spare, per_req_cap) =
-                    gguf_batch_draft_plan(raw_spare, batch_width, active_count);
-                if eff_spare == 0 || per_req_cap == 0 {
-                    return Ok(None);
-                }
-                max_n = 0;
-                for c in &mut caps {
-                    *c = (*c).min(per_req_cap);
-                    max_n = max_n.max(*c);
-                }
-                eff_spare
-            } else {
-                raw_spare
-            };
+        let total_spare = if self.cfg.gguf_down_cols.is_some()
+            && self.wide_row_invariant
+        {
+            if raw_spare == 0 {
+                return Ok(None);
+            }
+            let committed_rows = batch_width.max(total_rows.saturating_sub(raw_spare));
+            let (eff_spare, per_req_cap) =
+                gguf_batch_draft_plan(raw_spare, committed_rows, active_count);
+            if eff_spare == 0 || per_req_cap == 0 {
+                // Base + copy/preserved rows already fill the 16-row single-pass
+                // CMAT ceiling; return empty neural proposals rather than `None`
+                // so `packed_step` does not fall back to sequential solo drafting.
+                return Ok(Some(vec![Vec::new(); requests.len()]));
+            }
+            max_n = 0;
+            for c in &mut caps {
+                *c = (*c).min(per_req_cap);
+                max_n = max_n.max(*c);
+            }
+            eff_spare
+        } else {
+            raw_spare
+        };
 
         let mut df_reqs = Vec::with_capacity(requests.len());
         for (req, &cap) in requests.iter().zip(&caps) {

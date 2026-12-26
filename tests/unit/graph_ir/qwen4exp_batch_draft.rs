@@ -209,9 +209,10 @@ fn gguf_moe_routing_eliminates_m9_to_m23_cliff_and_preserves_solo_m8() {
         select_gguf_moe_route,
     };
 
-    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 512), Some(8));
-    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q6K, 512), Some(4));
-    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 640), None);
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 512, true), Some(8));
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 512, false), Some(4));
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q6K, 512, true), Some(4));
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 640, true), None);
 
     // Solo verify (m = 1..=8) on NAX stays on UngroupedDirect for exact parity.
     for m in 1..=8 {
@@ -336,6 +337,19 @@ fn gguf_batch_draft_plan_and_verify_cost_keep_c4_in_single_cmat_pass() {
     assert_eq!(gguf_batch_draft_plan(62, 2, 2), (14, 7));
     // c=3: 16 total rows -> 13 spare, 5 drafts/req cap.
     assert_eq!(gguf_batch_draft_plan(61, 3, 3), (13, 5));
+    // Mixed copy+neural batch (c=4, 1 request has 5 copy rows -> committed=9,
+    // 3 neural requests): leaves 7 neural rows so total stays <= 16.
+    assert_eq!(gguf_batch_draft_plan(55, 9, 3), (7, 3));
+    // Copy/preserved rows already fill >= 16 rows -> 0 neural drafts allowed.
+    assert_eq!(gguf_batch_draft_plan(48, 16, 3), (0, 0));
+    assert_eq!(gguf_batch_draft_plan(44, 20, 3), (0, 0));
+
+    // Verify chunk size respects g16_moe toggle.
+    use crate::gguf::GgmlType;
+    use crate::moe_ffn::gguf_ungrouped_down_chunk_rows;
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 512, true), Some(8));
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q5K, 512, false), Some(4));
+    assert_eq!(gguf_ungrouped_down_chunk_rows(GgmlType::Q6K, 512, true), Some(4));
 
     // Under GGUF_BATCH_VERIFY_COST, high-confidence c=4 coding batches fill
     // the full 12-draft (16-row) single-pass budget rather than over-pruning.
